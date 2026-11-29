@@ -518,7 +518,7 @@ C	1	crates/inf-server/src/plane/conn.rs	expect	argc fits u32	argv is a parsed fr
 I	1	crates/inf-server/src/plane/json_gather.rs	assert	a gather's window fits the connection's	compile-time const assertion (JSON_GATHER_LEGS_IN_FLIGHT_MAX ≤ REMOTE_WINDOW) — never executes
 I	1	crates/inf-server/src/plane/json_gather.rs	assert	a leg's argv fits the codec's argument cap	compile-time const assertion (the client parser's argument cap ≤ MAX_APPLY_ARGS, so a leg, a subset of a client's argv, always encodes) — never executes
 C	2	crates/inf-server/src/plane/fabric.rs	expect	argc fits u32	argv is a parsed frame: `crates/inf-wire/src/parser.rs:parse_multibulk` bounds `argc` to `ParserLimits::max_args` (1024) and the frame to `max_frame_bytes`
-I	1	crates/inf-server/src/plane/cell_loop.rs	expect	Backfilling → Ready is an ADR-0075 D3 edge	`idx_fleet_candidates` yields only Backfilling indexes (the registry's own state), and the flip is the ADR-0075 D3 edge from that state
+I	1	crates/inf-server/src/plane/cell_loop.rs	expect	Backfilling → Ready is an ADR-0075 D3 edge	`idx_fleet_candidates` yields only Backfilling indexes (the registry's own state), and the flip is the ADR-0216 D2 edge from that state
 C	2	crates/inf-server/src/plane/fabric.rs	expect	block fits u32	a staged block is one parsed frame: `crates/inf-wire/src/parser.rs:parse_multibulk` bounds it to `ParserLimits::max_frame_bytes` (bulk cap + 64 KiB; 16 MiB + 64 KiB default — ADR-0122)
 I	1	crates/inf-server/src/plane/fabric.rs	expect	block header	the block was written by `stage_argv_block` with a 4-byte header
 I	1	crates/inf-server/src/plane.rs	assert	a gated verdict fits a parked entry	compile-time const assertion on `size_of::<Gated>()` (ADR-0177 D6's 40 B entry) — never executes
@@ -656,8 +656,8 @@ I	1	crates/inf-store/src/extents.rs	expect	a mapped reference has an extent	exte
 I	1	crates/inf-store/src/extents.rs	expect	reclaim_deferred for a candidate reclaim_work handed out	extent reference table invariants (refs ⇄ extents; reclaim candidates handed out by `reclaim_work`)
 I	1	crates/inf-store/src/extents.rs	expect	reclaim_done for a candidate reclaim_work handed out	extent reference table invariants (refs ⇄ extents; reclaim candidates handed out by `reclaim_work`)
 I	1	crates/inf-store/src/extents.rs	expect	reclaim_quarantined for a candidate reclaim_work handed out	extent reference table invariants (refs ⇄ extents; reclaim candidates handed out by `reclaim_work`)
-I	1	crates/inf-store/src/index_backfill.rs	expect	Backfilling → Ready is an ADR-0075 D3 edge	index registry state-machine edges (ADR-0075 D3) — the registry's own state
-I	2	crates/inf-store/src/index_backfill.rs	expect	Declared → Backfilling is an ADR-0075 D3 edge	index registry state-machine edges (ADR-0075 D3) — the registry's own state
+I	1	crates/inf-store/src/index_backfill.rs	expect	Backfilling → Ready is an ADR-0075 D3 edge	index registry state-machine edges (ADR-0216 D2) — the registry's own state
+I	2	crates/inf-store/src/index_backfill.rs	expect	Declared → Backfilling is an ADR-0075 D3 edge	index registry state-machine edges (ADR-0216 D2) — the registry's own state
 C	1	crates/inf-store/src/index_key.rs	unreachable	coerce admitted null	`crates/inf-store/src/index_key.rs:index_scalar_coerce` rejects Null before any encode
 I	1	crates/inf-store/src/index_key.rs	unreachable	utf8 is not fixed8	key-type dispatch invariant (utf8 keys are never fixed8; nonempty checked in the preceding statement)
 C	1	crates/inf-store/src/index_maint.rs	expect	registry validated the program	`crates/inf-store/src/index_registry.rs:validate_index_program` — called by `crates/inf-store/src/keyspace/index.rs:Keyspace::idx_create` and by `crates/inf-store/src/catalog.rs:decode_index_record`; `IndexRegistry::create` does not call it
@@ -673,9 +673,9 @@ I	1	crates/inf-store/src/index.rs	expect	group-aligned	fixed-width sub-slice of 
 I	1	crates/inf-store/src/index.rs	expect	remove target present	the (hash, addr) pair was read from this index's own lookup earlier in the same mutation
 I	1	crates/inf-store/src/index.rs	expect	replace target present	the (hash, addr) pair was read from this index's own lookup earlier in the same mutation
 I	2	crates/inf-store/src/index.rs	expect	slot addr is 48-bit by masking	the slot's addr field is masked to 48 bits on store
-I	1	crates/inf-store/src/index_sidecar.rs	assert	sections after the checkpoint footer	sidecar loader state machine / registry edges (ADR-0075 D3)
-I	1	crates/inf-store/src/index_sidecar.rs	expect	a seeded index is Backfilling; Backfilling → Ready is a D3 edge	sidecar loader state machine / registry edges (ADR-0075 D3)
-I	1	crates/inf-store/src/index_sidecar.rs	unreachable	finish_load discarded every open stream	sidecar loader state machine / registry edges (ADR-0075 D3)
+I	1	crates/inf-store/src/index_sidecar.rs	assert	sections after the checkpoint footer	sidecar loader state machine / registry edges (ADR-0216 D2)
+I	1	crates/inf-store/src/index_sidecar.rs	expect	a seeded index is Backfilling; Backfilling → Ready is a D3 edge	sidecar loader state machine / registry edges (ADR-0216 D2)
+I	1	crates/inf-store/src/index_sidecar.rs	unreachable	finish_load discarded every open stream	sidecar loader state machine / registry edges (ADR-0216 D2)
 C	1	crates/inf-store/src/keyspace.rs	assert	db index validated at the command layer	`crates/inf-server/src/admin.rs:default_db_index` (SELECT / COPY DB / MOVE parse n < DEFAULT_DBS); the connection's selected db is stored only from it
 C	1	crates/inf-store/src/keyspace.rs	expect	catalog decode validated the record	`crates/inf-store/src/catalog.rs:decode_index_record` runs `validate_index_program` on every decoded index record
 I	1	crates/inf-store/src/keyspace.rs	expect	just created	same-function sequencing: the entry was materialized / checked in the preceding statement

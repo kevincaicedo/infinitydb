@@ -1151,8 +1151,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                 cx.charge(GroupClass::Maintenance, units);
             }
         }
-        // ---- index backfill (M4.5-S05, ADR-0077): budgeted walk slices
-        // on the Maintenance class, then readiness publication and the D6
+        // ---- index backfill (M4.5-S05, ADR-0216 D16): budgeted walk slices
+        // on the Maintenance class, then readiness publication and the D7
         // catalog flip. Guarded on registry emptiness (one Vec-len load
         // when the feature is unused) and on recovery completion — replay
         // maintains nothing by default (ADR-0076 D7), so a walk over a
@@ -1293,8 +1293,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:
-    ///  index backfill (M4.5-S05, ADR-0077): budgeted walk slices
-    /// on the Maintenance class, then readiness publication and the D6
+    ///  index backfill (M4.5-S05, ADR-0216 D16): budgeted walk slices
+    /// on the Maintenance class, then readiness publication and the D7
     /// catalog flip. Guarded on registry emptiness (one Vec-len load
     #[cfg_attr(not(feature = "doc"), allow(unused_variables, reason = "the walk is doc-only"))]
     fn maintain_backfill(&mut self, cx: &mut LoopCx<'_>) {
@@ -1318,15 +1318,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 if let Some(control) = self.shared.control.borrow().as_ref() {
                     let board = control.index_board();
                     let cell = self.shared.cell.0;
-                    // Republish every tick (ADR-0077 D4): ≤ 64 relaxed
-                    // stores, and it makes the D5 rank rule self-healing.
+                    // Republish every tick (ADR-0216 D7): ≤ 64 relaxed
+                    // stores, and it makes the D17 rank rule self-healing.
                     for (slot, generation) in store.idx_ready_reports() {
                         board.publish_ready(cell, slot, generation);
                     }
                     let mut flipped = false;
                     for (id, slot, generation) in store.idx_fleet_candidates() {
                         if board.fleet_ready(slot, generation) {
-                            // The ADR-0077 D6 flip: monotone, per cell,
+                            // The ADR-0216 D7 flip: monotone, per cell,
                             // generation-exact.
                             store
                                 .idx_registry_mut()
@@ -1336,7 +1336,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                         }
                     }
                     // One writer persists the flip (cell 0) — the durable
-                    // `ready` is the ADR-0075 D4 rebuild-class hint S06's
+                    // `ready` is the ADR-0216 D8 rebuild-class hint S06's
                     // sidecar load reads at the next boot.
                     if flipped && cell == 0 {
                         control.request_persist(store.export_catalog(

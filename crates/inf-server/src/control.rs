@@ -964,7 +964,7 @@ pub struct MemoryGauges {
     pub doc_slack_bytes: u64,
     pub doc_scratch_bytes: u64,
     pub doc_path_cache_bytes: u64,
-    /// Index-tree domains (M4.5-S03, ADR-0075 D6 — L5).
+    /// Index-tree domains (M4.5-S03, ADR-0216 D12 — L5).
     pub idx_tree_bytes: u64,
     pub idx_slack_bytes: u64,
     /// Per-db live keys and keys with a deadline (ADR-0122 A2): the
@@ -1092,16 +1092,17 @@ impl MemoryBoard {
     }
 }
 
-/// Per-cell × per-index-slot readiness board (M4.5-S03, ADR-0075 D5):
+/// Per-cell × per-index-slot readiness board (M4.5-S03, ADR-0216 D7):
 /// each owning cell publishes the **generation** it last reported ready
 /// for the index occupying a slot (0 = none) — the CkptBoard L1
 /// carve-out class, single writer per (cell, slot). The catalog flips
 /// `backfilling → ready` only when [`fleet_ready`] holds; generation-
 /// exact matching makes a stale report (a cell still on the pre-rebuild
-/// generation) read as not-ready — ABA-safe by construction. Slots are
-/// assigned by the control plane at create, freed at drop completion,
-/// and never persisted (boot reassigns from the seeded catalog; the
-/// zeroed board at boot *is* the ADR-0075 D4 readiness regression).
+/// generation) read as not-ready — ABA-safe by construction. A slot is
+/// the index id's rank among the live catalog ids, computed at each use
+/// and never persisted (ADR-0216 D17): boot re-derives it from the
+/// seeded catalog, and the zeroed board at boot *is* the ADR-0216 D8
+/// readiness regression.
 ///
 /// [`fleet_ready`]: IndexBoard::fleet_ready
 #[derive(Debug)]
@@ -1786,7 +1787,7 @@ pub struct ControlHandle {
     /// writer, when it accepts the `CREATE` that reserved it;
     /// [`NS_IDS_EXHAUSTED`] once the last id is issued.
     next_ns_id: AtomicU32,
-    /// Index-id + generation allocators (M4.5-S03, ADR-0075 D1): both
+    /// Index-id + generation allocators (M4.5-S03, ADR-0216 D10): both
     /// node-unique, allocated once, never reused — the ns-id discipline.
     next_index_id: AtomicU32,
     next_index_generation: AtomicU64,
@@ -1807,7 +1808,7 @@ pub struct ControlHandle {
     recovery: Arc<RecoveryBoard>,
     /// Per-cell memory gauges for node-scope `INFO` (M3-S25 fix).
     memory_board: Arc<MemoryBoard>,
-    /// Per-cell index readiness (M4.5-S03, ADR-0075 D5).
+    /// Per-cell index readiness (M4.5-S03, ADR-0216 D7).
     index_board: Arc<IndexBoard>,
     /// The catalog writer's node gauges and counters (ADR-0189 D11),
     /// shared with every cell's `INFO`.
@@ -1999,7 +2000,7 @@ impl ControlHandle {
         self.next_ns_id.load(Ordering::Acquire)
     }
 
-    /// Allocates one index id (never reused — ADR-0075 D1).
+    /// Allocates one index id (never reused — ADR-0216 D10).
     pub fn alloc_index_id(&self) -> u32 {
         self.next_index_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -2009,7 +2010,7 @@ impl ControlHandle {
         self.next_index_id.load(Ordering::Relaxed)
     }
 
-    /// Allocates one index generation (create + rebuild — ADR-0075 D3).
+    /// Allocates one index generation (create + rebuild — ADR-0216 D10).
     pub fn alloc_index_generation(&self) -> u64 {
         self.next_index_generation.fetch_add(1, Ordering::Relaxed)
     }
@@ -2019,7 +2020,7 @@ impl ControlHandle {
         self.next_index_generation.load(Ordering::Relaxed)
     }
 
-    /// The index readiness board (M4.5-S03, ADR-0075 D5).
+    /// The index readiness board (M4.5-S03, ADR-0216 D7).
     #[must_use]
     pub fn index_board(&self) -> &Arc<IndexBoard> {
         &self.index_board
@@ -2067,7 +2068,7 @@ impl ControlHandle {
     }
 
     /// Queues a `META` shaped from `export` with no answer to wait for
-    /// (cell 0's index-readiness persist, ADR-0075 D4). The bounded channel
+    /// (cell 0's index-readiness persist, ADR-0216 D8). The bounded channel
     /// makes admission explicit: a full queue blocks the *sender* briefly
     /// (DDL-rate traffic, never the data path of other connections — the
     /// pump yields between commands).
@@ -2454,7 +2455,7 @@ impl CatalogWriter {
     /// The payload, from an export and the writer's state (ADR-0189 D3
     /// step 5; ADR-0182 D1's strip): counters cover their allocators so
     /// ids and generations never regress across restart (ADR-0015 D2,
-    /// ADR-0075 D1); a pending `CREATE` joins the entries if its id is
+    /// ADR-0216 D10); a pending `CREATE` joins the entries if its id is
     /// absent; a pending `DROP`'s id and every tombstoned id lose their
     /// entry and every index record naming them; `dropped` is the set.
     fn shape(&self, mut catalog: NsCatalog) -> NsCatalog {
@@ -2697,7 +2698,7 @@ impl ControlHandle {
 
     /// A detached control plane seeded from a recovered catalog (the
     /// reboot path: ids never regress across restart — ADR-0015 D2;
-    /// index counters follow the same rule, ADR-0075 D1).
+    /// index counters follow the same rule, ADR-0216 D10).
     ///
     /// # Errors
     /// [`ControlBootRefused`]: the catalog is refused before any cell.

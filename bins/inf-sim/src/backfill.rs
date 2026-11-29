@@ -1,4 +1,4 @@
-//! `m45-backfill` (M4.5-S05, ADR-0077): crash-at-every-backfill-phase
+//! `m45-backfill` (M4.5-S05, ADR-0216 D8, D15): crash-at-every-backfill-phase
 //! under the deterministic full-node driver — the S05 AC 3 scenario.
 //!
 //! One seeded life: boot → durable-ns DDL → a document corpus → an
@@ -6,8 +6,8 @@
 //! then one power cut **at each backfill phase** (before the walk, mid-
 //! walk, after a cell reported ready, after the fleet flipped), each
 //! followed by a reboot that must regress every index to `backfilling`
-//! (ADR-0075 D4), refuse bindings typed while rebuilding, restart the
-//! walk from zero (ADR-0077 D2 — no watermark survives), and re-converge.
+//! (ADR-0216 D8), refuse bindings typed while rebuilding, restart the
+//! walk from zero (ADR-0216 D15 — no watermark survives), and re-converge.
 //! Foreground mutations race the mid-walk leg through the real plane
 //! bracket.
 //!
@@ -284,7 +284,7 @@ fn any_walk_open(node: &Node, cells: u16) -> bool {
     (0..usize::from(cells)).any(|cell| node.plane(cell).keyspace().idx_backfill_info().walking > 0)
 }
 
-/// The post-reboot serving contract (ADR-0075 D4 + the S05 AC): the
+/// The post-reboot serving contract (ADR-0216 D8 + the S05 AC): the
 /// declarations survived, no state reads `declared` (the seed regresses
 /// through `backfilling`), and — the load-bearing half — **a binding
 /// that validates implies oracle-verified contents**, while a rebuild in
@@ -436,8 +436,8 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
     };
     // Declarations enter through the production persistence path (the
     // catalog `META` swap); the DDL fan is S10's — boot-seeding is
-    // exactly the ADR-0075 D4 path this scenario must exercise. One
-    // pre-crash-`ready` entry rides along to cover the D4 hint class.
+    // exactly the ADR-0216 D8 path this scenario must exercise. One
+    // pre-crash-`ready` entry rides along to cover the D8 hint class.
     let mut catalog = node.plane(0).keyspace().export_catalog(node.control.next_ns_id(), 3, 3);
     for &(id, path, key_type) in INDEXES {
         let program = compile(path.as_bytes()).expect("valid index path").as_bytes().to_vec();

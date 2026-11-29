@@ -115,7 +115,7 @@ pub enum AccessStep {
     PkGet { key: Vec<u8> },
     /// One `ready` index, one byte-space interval. The `{index,
     /// generation}` binding makes drop/rebuild-staleness a typed error
-    /// at the executing cell (`validate_binding`, ADR-0075 D7);
+    /// at the executing cell (`validate_binding`, ADR-0216 D13);
     /// `key_type` lets the cell pair-assert its registry entry at the
     /// trust boundary. An interval with `lo` above `hi` is valid and
     /// empty (reversed BETWEEN) — never an error, never normalized away

@@ -1,4 +1,4 @@
-//! Backfill state machine (M4.5-S05, ADR-0077): `INF.IDX CREATE` on a
+//! Backfill state machine (M4.5-S05, ADR-0216 D7, D14–D19): `INF.IDX CREATE` on a
 //! populated namespace builds its tree in budgeted MAINTAIN slices —
 //! resumable across slices, crash-restartable, never blocking foreground.
 //!
@@ -8,14 +8,14 @@
 //! is **always on** for the whole build — so the walk inserts what it
 //! sees, the hook fixes what changes, and idempotent entry ops
 //! (insert-if-absent / remove-if-present, ADR-0072 D5) make every
-//! interleaving converge without membership decisions (ADR-0077 D1; the
+//! interleaving converge without membership decisions (ADR-0216 D14; the
 //! case analysis is written out in `tests/index_backfill_storm.rs`).
 //!
 //! The watermark (the cursor on a [`BackfillJob`]) exists **only** for
 //! resuming the next slice: it is never consulted for entry membership
 //! (rehash moves table positions mid-walk — the M1 SCAN lesson), it is
-//! never persisted, and a crash restarts the build from zero (ADR-0077
-//! D2 — correct because ops are idempotent and `ready` only follows a
+//! never persisted, and a crash restarts the build from zero (ADR-0216
+//! D15 — correct because ops are idempotent and `ready` only follows a
 //! completed walk; the S06 sidecar, not a watermark, answers expensive
 //! re-walks).
 
@@ -31,7 +31,7 @@ use crate::record::TypeTag;
 #[cfg(feature = "doc")]
 use crate::store::{CellStore, next_rev_cursor, record_at};
 
-/// Budget for one backfill MAINTAIN tick (ADR-0077 D3). Both axes bound
+/// Budget for one backfill MAINTAIN tick (ADR-0216 D16). Both axes bound
 /// the tick: `max_docs` caps evaluated documents (the cost driver — the
 /// foreground-p99.9 co-gate is won by this bound riding the Maintenance
 /// deficit class), `max_steps` caps home-group visits (bounded even when
@@ -62,19 +62,19 @@ pub struct BackfillTickStats {
     pub steps: u32,
     /// Jobs whose walk completed this tick (cell state now `Ready`).
     pub completed: u32,
-    /// Jobs parked degraded this tick (ADR-0077 D7 — typed, counted).
+    /// Jobs parked degraded this tick (ADR-0216 D18 — typed, counted).
     pub parked: u32,
     /// Walking jobs remaining after the tick.
     pub active: u32,
 }
 
-/// One build's observable phase (ADR-0077 D8).
+/// One build's observable phase (ADR-0216 D19).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BackfillPhase {
     /// Slices are consuming the walk.
     Walking,
     /// Degraded mid-build — no slices, no convergence, no publication;
-    /// rebuild resets (ADR-0077 D4/D7).
+    /// rebuild resets (ADR-0216 D7, D18).
     Parked,
     /// This cell completed and reported ready; the row retires when the
     /// catalog flips `ready` (the fleet caught up).
@@ -114,7 +114,7 @@ pub struct BackfillInfo {
     pub entries_inserted_total: u64,
 }
 
-/// One per-index build on this cell (ADR-0077 D3: one job per
+/// One per-index build on this cell (ADR-0216 D16: one job per
 /// `(ns, id, generation)` — two concurrent builds are two cursors).
 /// Volatile by design: boot re-derives jobs from the seeded registry.
 #[derive(Debug)]
@@ -122,7 +122,7 @@ pub(crate) struct BackfillJob {
     ns: NsId,
     id: IndexId,
     generation: u64,
-    /// The resume-only watermark (module docs; ADR-0077 D2). Slices are
+    /// The resume-only watermark (module docs; ADR-0216 D15). Slices are
     /// doc-gated, so the slim build never reads it.
     #[cfg_attr(not(feature = "doc"), allow(dead_code))]
     cursor: u64,
@@ -145,15 +145,15 @@ pub(crate) struct BackfillSliceOutcome {
 
 #[cfg(feature = "doc")]
 impl CellStore {
-    /// One budgeted walk slice for the backfilling index `id` (ADR-0077
-    /// D1): resize-stable home-group enumeration from `cursor`, reaping
+    /// One budgeted walk slice for the backfilling index `id` (ADR-0216
+    /// D14): resize-stable home-group enumeration from `cursor`, reaping
     /// expired records on encounter (the `SCAN` semantics — keeps the
     /// ADR-0076 D4 physical-view invariant so post-convergence death
     /// removals always find their entries), evaluating each live
     /// document through the attach block's idempotent insert. Returns
     /// the next cursor and the slice outcome; `done` means the cursor
     /// wrapped (walk complete), `tripped` means the index degraded
-    /// (ADR-0077 D7) and the caller parks the build.
+    /// (ADR-0216 D18) and the caller parks the build.
     ///
     /// Any partial (non-`done`, non-`tripped`) return has visited at
     /// least one home group — the tick's budget loop terminates on that
@@ -226,7 +226,7 @@ impl CellStore {
 }
 
 impl Keyspace {
-    /// One budgeted backfill MAINTAIN tick (ADR-0077 D3): sync jobs from
+    /// One budgeted backfill MAINTAIN tick (ADR-0216 D16): sync jobs from
     /// the registry (create / rebuild-reset / drop / park), then spend
     /// the budget on walking jobs, rotating at tick end so no job
     /// starves. **Serving cells only** — callers must not tick while
@@ -234,7 +234,7 @@ impl Keyspace {
     /// D7, so a walk over a half-replayed store would go stale
     /// silently; the plane gates on recovery completion).
     ///
-    /// Completion (ADR-0077 D4): store materialized → converged flag
+    /// Completion (ADR-0216 D7): store materialized → converged flag
     /// armed → cell machine `Ready` — publication to the `IndexBoard`
     /// is the plane's half (it owns the cell id and the board).
     pub fn idx_backfill_tick(&mut self, now: Nanos, budget: BackfillBudget) -> BackfillTickStats {
@@ -297,7 +297,7 @@ impl Keyspace {
                     stats.completed += 1;
                 }
             }
-            // Tick-granularity round-robin (ADR-0077 D3): rotate so the
+            // Tick-granularity round-robin (ADR-0216 D16): rotate so the
             // next tick starts from the next job.
             if self.backfill.len() > 1 {
                 self.backfill.rotate_left(1);
@@ -313,16 +313,16 @@ impl Keyspace {
     }
 
     /// Reconciles the job list against the registry — the one place
-    /// jobs are created, reset, retired, or parked (ADR-0077 D3/D4):
+    /// jobs are created, reset, retired, or parked (ADR-0216 D7, D16):
     ///
     /// - entry gone / catalog `dropping` / generation moved (rebuild) ⇒
     ///   the job is dropped (a rebuild's fresh job restarts at zero —
     ///   old-generation evaluations must never enter a new-generation
-    ///   tree, ADR-0077 D2);
+    ///   tree, ADR-0216 D15);
     /// - `published` jobs retire once the catalog flips `ready`;
     /// - cell state `declared`/`backfilling` without a job ⇒ a job is
     ///   created, flipping `declared → backfilling` at both scopes (the
-    ///   ADR-0077 D6 local start edge);
+    ///   ADR-0216 D7 local start edge);
     /// - the `degraded` veto parks a walking job (set by the hook
     ///   between slices — the walk half observes it here).
     fn idx_backfill_sync(&mut self, stats: &mut BackfillTickStats) {
@@ -395,7 +395,7 @@ impl Keyspace {
         }
     }
 
-    /// Progress rows for every live build on this cell (ADR-0077 D8).
+    /// Progress rows for every live build on this cell (ADR-0216 D19).
     pub fn idx_backfill_progress(&self) -> Vec<BackfillProgress> {
         self.backfill
             .iter()
@@ -424,7 +424,7 @@ impl Keyspace {
     }
 
     /// The board slot for `id`: its rank among live catalog ids on this
-    /// cell (ADR-0077 D5 — derived, never stored; every cell computes
+    /// cell (ADR-0216 D17 — derived, never stored; every cell computes
     /// the same rank from the same replicated declaration set, and boot
     /// re-derives it from the seeded catalog). Always < `INDEX_SLOTS`.
     pub fn idx_slot_of(&self, id: IndexId) -> Option<usize> {
@@ -446,7 +446,7 @@ impl Keyspace {
 
     /// `(slot, generation)` for every index this cell has completed —
     /// the plane publishes these to the `IndexBoard` **every** MAINTAIN
-    /// tick (ADR-0077 D4: republication makes D5's rank drift
+    /// tick (ADR-0216 D7: republication makes D17's rank drift
     /// self-healing).
     pub fn idx_ready_reports(&self) -> Vec<(usize, u64)> {
         let ranks = self.idx_slot_ranks();
@@ -459,7 +459,7 @@ impl Keyspace {
     }
 
     /// `(id, slot, generation)` for every catalog entry still
-    /// `backfilling` — the plane's ADR-0077 D6 flip candidates: observe
+    /// `backfilling` — the plane's ADR-0216 D7 flip candidates: observe
     /// `fleet_ready(slot, generation)` and transition the local catalog
     /// entry to `ready`.
     pub fn idx_fleet_candidates(&self) -> Vec<(IndexId, usize, u64)> {

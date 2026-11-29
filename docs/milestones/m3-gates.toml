@@ -50,7 +50,7 @@ comparator = ">="
 unit = "x plain SET ops/s, same box/run config"
 tier = "linux-reference-box"
 source = "external:bench-m3-wire jset-1k/set-1k ops ratio"
-measured_by = "bench-m3-wire.sh; dev-tier 2026-07-17 after ADR-0049 emit region + jset-server L1: blessed-protocol run 0.7252 as measured, 0.6985 excluding one collapsed SET rep — ON THE 0.70 LINE inside the dev box's noise band (trajectory 0.6020 -> 0.6234 -> 0.6556 -> 0.6900 -> ~0.70); parse staging AND server-side pool both exhausted with full attribution (.artifacts/m3/jset-server-20260717/); the reference box owns the verdict"
+measured_by = "bench-m3-wire.sh; dev-tier 2026-07-17 after ADR-0049 emit region + jset-server L1: blessed-protocol run 0.7252 as measured, 0.6985 excluding one collapsed SET rep — ON THE 0.70 LINE inside the dev box's noise band (trajectory 0.6020 -> 0.6234 -> 0.6556 -> 0.6900 -> ~0.70); parse staging AND server-side pool both exhausted with full attribution (.artifacts/m3/jset-server-20260717/); the reference box owns the verdict; reference box 2026-11-27 at a1a69c9e: 0.6984 FAIL (JSON.SET 1.243 M against SET 1.780 M)"
 
 [[gate]]
 id = "doc_rss_vs_serialized"

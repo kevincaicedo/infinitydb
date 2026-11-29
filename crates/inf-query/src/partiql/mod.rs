@@ -27,7 +27,7 @@ use crate::predicate::PredicateVm;
 pub const STATEMENT_BYTES_CEILING: usize = 8192;
 
 /// The compiler's catalog input (ADR-0080 D5): planning reads **catalog**
-/// state only (ADR-0075 D3) — per-cell machine states never influence
+/// state only (ADR-0216 D13) — per-cell machine states never influence
 /// compilation. `inf-server` implements this over the real namespace
 /// catalog + `IndexRegistry` (S10/S11); tests implement it over
 /// fixtures. Monomorphized — no data-plane dispatch.

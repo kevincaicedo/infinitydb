@@ -10,12 +10,12 @@ Status column tracks arrival.
 |-----------|-------|--------|
 | Ordered-map API (insert/remove/range-cursor over (typed key bytes, ref); re-seek cursors, never pinned) | `inf-store` | implemented (M4.5-S01 — `OrderedMap` over the `Fixed8`/`VarKey` schemes, `OrderedCursor`; arena/node layout internal) |
 | Typed index-key encoding v1 (order-preserving; version bound out-of-band) | `inf-store` | implemented (M4.5-S02, ADR-0074 — `index_key`; `INDEX_KEY_ENCODING_VERSION = 1` binds in the registry + sidecar header, never in key bytes) |
-| Index registry entry `{id, generation, ns, path program bytes, key type, state}` | `inf-store` | implemented (M4.5-S03, ADR-0075 D1 — `IndexSpec`/`IndexRegistry`, per cell; `INDEXES_PER_NODE_MAX = 64`) |
-| Index catalog persistence (namespace-catalog payload **v3**; v2 byte-identical while pristine) | `inf-store` (encoding) / `inf-server` (swap) | implemented (M4.5-S03, ADR-0075 D2 — index records + never-regressing id/generation counters ride the `META` swap; `fuzz_catalog` in the same PR) |
+| Index registry entry `{id, generation, ns, path program bytes, key type, state}` | `inf-store` | implemented (M4.5-S03, ADR-0216 D10 — `IndexSpec`/`IndexRegistry`, per cell; `INDEXES_PER_NODE_MAX = 64`) |
+| Index catalog persistence (namespace-catalog payload **v3**; v2 byte-identical while pristine) | `inf-store` (encoding) / `inf-server` (swap) | implemented (M4.5-S03, ADR-0216 D11 — index records + never-regressing id/generation counters ride the `META` swap; `fuzz_catalog` in the same PR) |
 | Declaration lifecycle {declared → backfilling → ready → dropping} + fleet-readiness aggregation | `inf-store` / `inf-server::control` | implemented (M4.5-S03, ADR-0075 D3–D5 — explicit invalid-transition rejection; `IndexBoard` per-cell × per-slot ready generations; catalog `ready` ⟺ every cell reports the exact generation) |
-| Cursor/compile binding gate `{ns, index id, generation}` | `inf-store` | implemented (M4.5-S03, ADR-0075 D7 — `IndexRegistry::validate_binding`, typed `{UnknownIndex, StaleGeneration, NotReady}`; S09/S11 consult it) |
+| Cursor/compile binding gate `{ns, index id, generation}` | `inf-store` | implemented (M4.5-S03, ADR-0216 D13 — `IndexRegistry::validate_binding`, typed `{UnknownIndex, StaleGeneration, NotReady}`; S09/S11 consult it) |
 | At-mutation maintenance hook (a bracket around each indexed write — pre-image evaluation and node reservation before the mutation applies, post-image diff and tree ops after its effect stages, ADR-0072 D3 — plus the record-death removal sites) | `inf-store`/`inf-server` | implemented (M4.5-S04; mechanics ADR-0139 — alias-group identity, coverage by entry point and full key, bounded enumeration; attach-block custody, the keyed-hash pk ref (`KeyHasher`, ADR-0094 — `hash64(key)` before 2026-08-28), the numbered-db funnel bracket, death hook + truncate + replay arm) |
-| Backfill state machine (MAINTAIN slices, resumable watermark) | `inf-store` | implemented (M4.5-S05, ADR-0077 — store-resident walk, volatile resume-only watermark (crash ⇒ restart), per-index jobs, slot = id-rank, MAINTAIN-edge catalog flip) |
+| Backfill state machine (MAINTAIN slices, resumable watermark) | `inf-store` | implemented (M4.5-S05, ADR-0216 D7, D14–D17 — store-resident walk, volatile resume-only watermark (crash ⇒ restart), per-index jobs, slot = id-rank, MAINTAIN-edge catalog flip) |
 | Index checkpoint sidecar v1 (`.ick` v2 tag 0x06) | `inf-log` | implemented (M4.5-S06, ADR-0078; tag 0x06 on `.ick` v2, framed `{tag, body_len, entry_count}` before the footer like every section, CRCs in the footer's digest chain, outside the per-namespace entry counts, one namespace per section, each body bound to `{index id, generation}` and the key-encoding version, ADR-0073 — 36-byte self-describing body meta `{ns, index id, generation, key-encoding version, key scheme, flags, entries_before, total_entries}` + strictly-ascending `(typed key bytes, entry_ref)` pairs, FINAL-closed streams; the only *soft* body class: damage rebuilds one projection, never refuses a boot) |
 | Access-program form v1 | `inf-query` | implemented (M4.5-S09, ADR-0080 — `access::AccessProgram`: one access step + residual + page spec, serialized/versioned, `from_bytes` trust boundary; EXPLAIN rendering golden-pinned) |
 | PartiQL subset v1 (grammar + total compiler + statement cache) | `inf-query` | implemented (M4.5-S09, ADR-0080 — `partiql::compile`/`StatementCache`/`CatalogView`; contract: `docs/partiql-subset.md` + the 303-case golden suite) |
@@ -24,7 +24,7 @@ Status column tracks arrival.
 | `QueryOp` codec (fabric v1.2) | `inf-fabric` | pending (M4.5-S11) |
 | Cursor wire format (opaque, CRC + version + shape + {index id, generation} binding) | `inf-server` | pending (M4.5-S11 — the binding half exists as `validate_binding`, S03) |
 
-## Registration surface (M4.5-S03; ADR-0075, ADR-0072 D2)
+## Registration surface (M4.5-S03; ADR-0216 D10, ADR-0072 D2)
 
 - **Per-cell registry:** `Keyspace::idx_create / idx_drop_finish /
   idx_registry[_mut] / ns_has_indexes` in `inf-store`. DDL-rate only; the
@@ -42,7 +42,7 @@ Status column tracks arrival.
   edge with retirement, a durable catalog write that removes the
   declaration, followed by per-cell reclamation of the retired
   `{id, generation}`'s tree in maintenance slices, and admits a rebuild from
-  `backfilling` as well as from `ready` (ADR-0075 A1); it is not built.
+  `backfilling` as well as from `ready` (ADR-0216 D2, D9); it is not built.
 - **Persistence:** declarations ride the namespace catalog (payload v3)
   through the existing control-thread `META` swap — persist-then-ack
   unchanged; `ControlHandle` allocates index ids and generations
@@ -51,11 +51,11 @@ Status column tracks arrival.
   `inf-server::IndexBoard` from MAINTAIN (S05); the catalog flips
   `backfilling → ready` only on `fleet_ready` — generation-exact, so
   stale reports after a rebuild read as not-ready.
-- **Restart (ADR-0075 D4):** declarations survive as catalog records;
+- **Restart (ADR-0216 D8):** declarations survive as catalog records;
   runtime state regresses to `backfilling` (the pre-crash-`ready` hint
   retained for S06's sidecar load); `dropping` resumes its drop;
   generations never bump at boot.
-- **Accounting (ADR-0075 D6):** `idx_tree_bytes`/`idx_slack_bytes` are
+- **Accounting (ADR-0216 D12):** `idx_tree_bytes`/`idx_slack_bytes` are
   L5 domains folded into `MemoryReport`, `INFO memory`, and the
   namespace budget comparison (`MAXMEMORY` counts index bytes).
 
@@ -162,7 +162,7 @@ Status column tracks arrival.
   `Keyspace::idx_counters[_total]`; `INFO stats` renders the fold as
   `idx_*`; `INF.IDX LIST` (S10) renders per-index detail.
 
-## Backfill surface (M4.5-S05, ADR-0077 — the backfill machine as built)
+## Backfill surface (M4.5-S05, ADR-0216 D7, D14–D19 — the backfill machine as built)
 
 - **The tick:** `Keyspace::idx_backfill_tick(now, BackfillBudget)` —
   registry sync (job create / rebuild-reset / drop / park) then budgeted
@@ -172,24 +172,24 @@ Status column tracks arrival.
   the reverse-binary home-group enumeration (the SCAN guarantee), reaps
   expired records on encounter, and inserts via the attach block's
   idempotent `backfill_insert_doc`.
-- **Watermark (ADR-0077 D2):** the cursor is volatile and resume-only —
+- **Watermark (ADR-0216 D15):** the cursor is volatile and resume-only —
   never consulted for membership, never persisted; **crash ⇒ restart the
   walk**. Boot clears jobs (`seed_catalog`); rebuild (generation bump)
   resets them.
-- **Completion (D4):** store materialized → `idx_set_converged` →
+- **Completion (D7):** store materialized → `idx_set_converged` →
   cell machine `Ready`; the plane republishes `(slot, generation)` to
   `IndexBoard` **every** MAINTAIN tick. `slot = idx_slot_of(id)` — the
-  id's rank among live declarations (D5; derived, never stored; false
+  id's rank among live declarations (D17; derived, never stored; false
   `fleet_ready` impossible — generations are globally unique).
-- **The catalog flip (D6):** each cell flips its local entry
+- **The catalog flip (D7):** each cell flips its local entry
   `backfilling → ready` on observing `fleet_ready(slot, generation)` in
   MAINTAIN (`idx_fleet_candidates` → `set_catalog_state`); cell 0 alone
-  persists on its flip edge (the ADR-0075 D4 `was_ready` hint for S06).
-- **Failure (D7):** eval overflow or tree-capacity exhaustion mid-walk
+  persists on its flip edge (the ADR-0216 D8 `was_ready` hint for S06).
+- **Failure (D18):** eval overflow or tree-capacity exhaustion mid-walk
   degrades the index and **parks** the build (`BackfillPhase::Parked`) —
   no convergence, no publication; rebuild resets. Fault point
   `idx_backfill_trip`.
-- **Progress (D8):** `idx_backfill_progress()` (per-job rows) and
+- **Progress (D19):** `idx_backfill_progress()` (per-job rows) and
   `idx_backfill_info()` (phase counts + cumulative totals); `INFO stats`
   renders `idx_backfill_*`; per-index rendering rides S10's
   `INF.IDX LIST`. DST: `inf-sim --scenario m45-backfill`.
@@ -242,7 +242,7 @@ Status column tracks arrival.
   `SidecarRebuildReason`); `INFO stats` renders the fold
   (`idx_sidecar_{loaded,rebuilt,entries_loaded,damaged}`); a
   `was_ready` index that ends rebuilt logs its serving downgrade
-  loudly. Crash ⇒ restart (ADR-0077 D2) is untouched — no sidecar means
+  loudly. Crash ⇒ restart (ADR-0216 D15) is untouched — no sidecar means
   the S05 machine rebuilds. DST: `inf-sim --scenario m45-sidecar`;
   crash rows: `tests/crash-matrix/tests/sidecar.rs`.
 
@@ -258,7 +258,7 @@ Status column tracks arrival.
   form.
 - **Catalog input:** the `partiql::CatalogView` trait (`resolve_ns`,
   `index_by_name`, `indexes`, `catalog_epoch`) — planning reads catalog
-  state only (ADR-0075 D3); `inf-server` implements it over the real
+  state only (ADR-0216 D13); `inf-server` implements it over the real
   catalog at S10/S11. `IndexRegistry::epoch()` (new, additive) backs
   the epoch; server views fold namespace DDL in.
 - **Access-program form v1:** `inf_query::access` —

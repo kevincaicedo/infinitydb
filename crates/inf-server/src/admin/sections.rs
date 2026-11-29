@@ -222,7 +222,7 @@ fn memory_section(
     push(text, &format!("used_memory_doc_scratch:{}", g.doc_scratch_bytes));
     push(text, &format!("used_memory_doc_path_cache:{}", g.doc_path_cache_bytes));
     push(text, &format!("docs_live:{}", g.docs_live));
-    // Index-tree domains (M4.5-S03, ADR-0075 D6): counted in
+    // Index-tree domains (M4.5-S03, ADR-0216 D12): counted in
     // used_memory and the namespace budgets — never a second ledger.
     push(text, &format!("used_memory_idx_tree:{}", g.idx_tree_bytes));
     push(text, &format!("used_memory_idx_slack:{}", g.idx_slack_bytes));
@@ -879,7 +879,7 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_gate_forget:{}", idx.gate_forget));
         push(text, &format!("idx_prune_void:{}", idx.prune_void));
     }
-    // M4.5-S05 (ADR-0077 D8): backfill progress, cell-scope fold —
+    // M4.5-S05 (ADR-0216 D19): backfill progress, cell-scope fold —
     // phase counts plus cumulative walk totals (same per-boot
     // cumulative deviation as the idx_* lines above).
     {

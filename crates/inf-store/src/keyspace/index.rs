@@ -4,7 +4,7 @@
 use super::*;
 
 impl Keyspace {
-    // ---- index declarations (M4.5-S03, ADR-0075) ----
+    // ---- index declarations (M4.5-S03, ADR-0216 D2, D10) ----
 
     /// Registers an index declaration on this cell (the DDL fan's apply
     /// leg and the S10 origin leg share this path). The namespace-mode
@@ -56,7 +56,7 @@ impl Keyspace {
     }
 
     /// Rebuild on this cell: the catalog transition (generation bump,
-    /// ADR-0075 D3) and the attach tree reset (ADR-0076 D1) together.
+    /// ADR-0216 D2) and the attach tree reset (ADR-0076 D1) together.
     ///
     /// # Errors
     /// `Unknown` / `InvalidTransition` (only `Ready` rebuilds).

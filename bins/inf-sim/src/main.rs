@@ -324,7 +324,7 @@ fn main() {
         std::process::exit(exit.code());
     }
     // The M4.5-S05 backfill scenario (crash at every backfill phase;
-    // ready only with oracle-verified contents — ADR-0077).
+    // ready only with oracle-verified contents — ADR-0216 D7, D14).
     if scenario_name == "m45-backfill" {
         let run_one =
             |seed| inf_sim::run_backfill_scenario(&inf_sim::BackfillScenario::m45_backfill(seed));

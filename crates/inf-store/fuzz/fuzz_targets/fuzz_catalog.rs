@@ -1,4 +1,4 @@
-//! Catalog-payload fuzz (M4.5-S03, ADR-0075 D2, L9): the `META` payload
+//! Catalog-payload fuzz (M4.5-S03, ADR-0216 D11, L9): the `META` payload
 //! decoder grew the v3 index section, so the whole decoder gets its
 //! target in the same PR. Laws:
 //!
@@ -10,7 +10,7 @@
 //!   `decode(encode(decode(b))) == decode(b)`.
 //! - **Version pivot:** the normalized payload is v4 exactly when a drop
 //!   tombstone is live (ADR-0100 D1), else v3 exactly when the index
-//!   feature has been used (ADR-0075 D2.2), v2 otherwise.
+//!   feature has been used (ADR-0216 D11.2), v2 otherwise.
 
 #![no_main]
 

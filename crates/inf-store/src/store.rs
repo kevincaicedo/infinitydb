@@ -577,7 +577,7 @@ pub struct MemoryReport {
     pub doc_scratch_bytes: u64,
     /// One bounded path-program cache per cell; zero in a store-only report.
     pub doc_path_cache_bytes: u64,
-    /// Index-tree reserved bytes (M4.5-S03 L5 domain, ADR-0075 D6). The
+    /// Index-tree reserved bytes (M4.5-S03 L5 domain, ADR-0216 D12). The
     /// registry is keyspace-owned, so a store-only report holds zero;
     /// [`Keyspace::report`](crate::Keyspace::report) folds it in.
     pub idx_tree_bytes: u64,

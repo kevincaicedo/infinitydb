@@ -625,7 +625,7 @@ const MAX_EXPIRY_FIRES_PER_SLICE: u32 = 4096;
 /// and costs a unit by itself (ADR-0008 A1 rule 6).
 const EXPIRY_WALK_PER_UNIT: u32 = 64;
 
-/// Hard caps on one backfill MAINTAIN tick (M4.5-S05, ADR-0077 D3): the
+/// Hard caps on one backfill MAINTAIN tick (M4.5-S05, ADR-0216 D16): the
 /// deficit budget scales the slice, these bound its worst case — the
 /// docs cap keeps one tick well under the 2 ms foreground co-gate at
 /// the measured per-document walk cost.

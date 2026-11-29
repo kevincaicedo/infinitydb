@@ -1,4 +1,4 @@
-//! Per-cell index registry (M4.5-S03, ADR-0075; registration surface
+//! Per-cell index registry (M4.5-S03, ADR-0216 D10; registration surface
 //! ADR-0072 D2): the §3.2-frozen entry `{index id, generation, ns, path
 //! program bytes, key type, state}`, one [`OrderedMap`] tree per entry
 //! (scheme chosen by [`IndexKeyType::fixed8`]), the lifecycle state
@@ -25,13 +25,13 @@ use crate::ordered::{
 };
 
 /// First allocatable index id; `IndexId(0)` is reserved (the board's
-/// "no report" null — ADR-0075 D1).
+/// "no report" null — ADR-0216 D10).
 pub const FIRST_INDEX_ID: u32 = 1;
 
 /// First generation; 0 is reserved like the id null.
 pub const FIRST_INDEX_GENERATION: u64 = 1;
 
-/// Live index declarations per node (ADR-0075 D1): a typed refusal at
+/// Live index declarations per node (ADR-0216 D10): a typed refusal at
 /// create, the readiness board's fixed size, and a documented limit —
 /// 3× the DynamoDB per-table GSI cap.
 pub const INDEXES_PER_NODE_MAX: usize = 64;
@@ -69,7 +69,7 @@ impl IndexState {
         }
     }
 
-    /// The D3 edge set. `Ready → Backfilling` is legal only as a rebuild
+    /// The ADR-0075 D3 edge set. `Ready → Backfilling` is legal only as a rebuild
     /// (the caller bumps the generation first — asserted in
     /// [`IndexRegistry::set_catalog_state`]).
     fn can_transition(self, to: IndexState) -> bool {
@@ -91,7 +91,7 @@ impl IndexState {
 pub struct IndexSpec {
     pub id: IndexId,
     /// Bumps on create and rebuild under the same name (never at boot —
-    /// ADR-0075 D4; sidecars bind it exactly, ADR-0073 D5.1).
+    /// ADR-0216 D8; sidecars bind it exactly, ADR-0073 D5.1).
     pub generation: u64,
     /// The indexed namespace; ids `0..16` are the default dbs.
     pub ns: NsId,
@@ -116,9 +116,9 @@ pub enum IndexError {
     /// default dbs `0..16` are implicit; checked by the keyspace layer).
     UnknownNamespace(u32),
     InvalidName,
-    /// The [`INDEXES_PER_NODE_MAX`] cap (documented limit, ADR-0075 D1).
+    /// The [`INDEXES_PER_NODE_MAX`] cap (documented limit, ADR-0216 D10).
     TooManyIndexes,
-    /// A D3-illegal lifecycle edge — explicit, never a silent no-op.
+    /// An ADR-0075 D3-illegal lifecycle edge — explicit, never a silent no-op.
     InvalidTransition {
         from: IndexState,
         to: IndexState,
@@ -130,7 +130,7 @@ pub enum IndexError {
     TierRefusesIndexes,
 }
 
-/// Why a cursor/compile binding failed (ADR-0075 D7) — S09's compile
+/// Why a cursor/compile binding failed (ADR-0216 D13) — S09's compile
 /// check and S11's cursor decode consult this; a wrong page is
 /// unrepresentable through the seam.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -378,7 +378,7 @@ struct RegEntry {
     /// This cell's machine state (backfill progress) — never replicated,
     /// never consulted by planning.
     cell_state: IndexState,
-    /// ADR-0075 D4 rebuild-class hint: the pre-crash persisted state was
+    /// ADR-0216 D8 rebuild-class hint: the pre-crash persisted state was
     /// `ready`. S06 reads it for *severity*, not outcome (ADR-0078 D6):
     /// a was-ready index that ends rebuilt was serving before the crash
     /// and now is not — that downgrade is named loudly in the boot log.
@@ -388,8 +388,9 @@ struct RegEntry {
     sidecar_boot: Option<SidecarBootDecision>,
 }
 
-/// The per-cell registry (ADR-0072 D2): every declaration replicated,
-/// this cell's trees and machine states beside them. Linear scans
+/// The per-cell registry (ADR-0072 D2; ADR-0216 D10): every declaration
+/// replicated, with this cell's machine state beside it; the trees live
+/// in the stores' attach blocks (ADR-0139 D1). Linear scans
 /// everywhere — the entry count is ≤ [`INDEXES_PER_NODE_MAX`] and no
 /// lookup is on the data plane.
 #[derive(Default)]
@@ -401,7 +402,7 @@ pub struct IndexRegistry {
     /// Monotone catalog epoch (ADR-0080 D5): bumps on every mutation
     /// that can change what a statement compiles to — create, remove,
     /// catalog-state flip, rebuild. Cell-machine state changes do not
-    /// bump it (planning reads catalog state only, ADR-0075 D3). The
+    /// bump it (planning reads catalog state only, ADR-0216 D13). The
     /// S09 statement cache guards entries with it.
     epoch: u64,
 }
@@ -409,7 +410,7 @@ pub struct IndexRegistry {
 impl IndexRegistry {
     /// Registers a declaration and creates its empty tree. `was_ready`
     /// marks a boot-seeded entry whose pre-crash state was `ready`
-    /// (ADR-0075 D4); live DDL passes `false`.
+    /// (ADR-0216 D8); live DDL passes `false`.
     ///
     /// # Errors
     /// `InvalidName` / `InvalidProgram` / `TooManyIndexes` / `Exists` —
@@ -463,7 +464,7 @@ impl IndexRegistry {
         removed
     }
 
-    /// One catalog-state transition, D3-checked. A rebuild
+    /// One catalog-state transition, ADR-0075 D3-checked. A rebuild
     /// (`Ready → Backfilling`) must arrive with its generation already
     /// bumped by the caller — asserted, because a same-generation rebuild
     /// would let stale cursors and sidecars bind the new contents.
@@ -481,7 +482,7 @@ impl IndexRegistry {
         Ok(())
     }
 
-    /// Rebuild (S05/S10 consume; the surface is D3's): `Ready →
+    /// Rebuild (S05/S10 consume; the surface is ADR-0075 D3's): `Ready →
     /// Backfilling` with the fresh generation from the catalog allocator.
     /// The keyspace resets the owning store's attach tree in the same
     /// transition (ADR-0076 D1 — custody lives with the store).
@@ -503,7 +504,7 @@ impl IndexRegistry {
     }
 
     /// One cell-machine transition (this cell's backfill progress),
-    /// same D3 edge set.
+    /// same ADR-0075 D3 edge set.
     ///
     /// # Errors
     /// `Unknown` / the explicit `InvalidTransition`.
@@ -517,7 +518,7 @@ impl IndexRegistry {
         Ok(())
     }
 
-    /// The ADR-0075 D7 binding gate — the one function compile checks
+    /// The ADR-0216 D13 binding gate — the one function compile checks
     /// and cursor decodes consult. Catalog state only (§3.1).
     ///
     /// # Errors
@@ -558,7 +559,7 @@ impl IndexRegistry {
         self.entries.iter().find(|e| e.spec.id == id).map(|e| e.cell_state)
     }
 
-    /// The D4 sidecar-eligibility hint (S06 reads it at boot).
+    /// The ADR-0216 D8 sidecar-eligibility hint (S06 reads it at boot).
     pub fn was_ready(&self, id: IndexId) -> Option<bool> {
         self.entries.iter().find(|e| e.spec.id == id).map(|e| e.was_ready)
     }
@@ -623,7 +624,7 @@ impl IndexRegistry {
     }
 }
 
-/// The one program gauntlet (ADR-0075 D2.4), shared by catalog decode
+/// The one program gauntlet (ADR-0216 D11.4), shared by catalog decode
 /// and the DDL path: byte-valid M3 bytecode v1, inside the §3.1
 /// indexable-path fence. Doc-build only — a slim build refuses
 /// index-bearing catalogs before ever reaching this.
@@ -676,7 +677,7 @@ mod tests {
 
     /// The catalog epoch (ADR-0080 D5) moves on exactly the mutations
     /// that can change what a statement compiles to — and not on
-    /// cell-machine progress, which planning never reads (ADR-0075 D3).
+    /// cell-machine progress, which planning never reads (ADR-0216 D13).
     #[test]
     fn epoch_moves_on_catalog_mutations_only() {
         let mut reg = IndexRegistry::default();
@@ -700,7 +701,7 @@ mod tests {
         assert_eq!(reg.epoch(), 7);
     }
 
-    /// Every D3-legal edge transitions; every illegal edge is the
+    /// Every ADR-0075 D3-legal edge transitions; every illegal edge is the
     /// explicit typed rejection — at both state scopes.
     #[test]
     fn lifecycle_edges_are_exactly_the_d3_set() {
@@ -769,7 +770,7 @@ mod tests {
         );
     }
 
-    /// The D7 binding gate: unknown, stale-generation, and non-`ready`
+    /// The ADR-0216 D13 binding gate: unknown, stale-generation, and non-`ready`
     /// bindings each fail with their own typed error — the
     /// drop-during-query and rebuild-during-query verdicts at the seam.
     #[test]

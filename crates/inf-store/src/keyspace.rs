@@ -210,14 +210,15 @@ pub struct Keyspace {
     /// The parked markers as addresses, handed to the replay entry with
     /// their paired mutation (capacity retained: no allocation per record).
     displace_scratch: Vec<LogicalAddr>,
-    /// Per-cell index registry (M4.5-S03, ADR-0075/ADR-0072 D2):
-    /// declarations replicated by the DDL fan, this cell's trees and
-    /// machine states beside them. Consulted at DDL/MAINTAIN rate only —
-    /// the mutation path reads a cached flag (S04).
+    /// Per-cell index registry (M4.5-S03, ADR-0216 D10, ADR-0072 D2):
+    /// declarations replicated by the DDL fan, with this cell's machine
+    /// states beside them; the trees live in the stores' attach blocks
+    /// (ADR-0139 D1). Consulted at DDL/MAINTAIN rate only — the mutation
+    /// path reads a cached flag (S04).
     indexes: IndexRegistry,
-    /// Per-cell backfill jobs (M4.5-S05, ADR-0077): volatile by design —
+    /// Per-cell backfill jobs (M4.5-S05, ADR-0216 D16): volatile by design —
     /// nothing here is durable or recovery-load-bearing; boot re-derives
-    /// jobs from the seeded registry (D2: crash ⇒ restart the walk).
+    /// jobs from the seeded registry (D15: crash ⇒ restart the walk).
     pub(crate) backfill: Vec<BackfillJob>,
     /// Cumulative walk totals for INFO (per boot, like the S04 `idx_*`
     /// counter lines).
@@ -629,8 +630,8 @@ impl Keyspace {
     /// Reclaim authority differs per store: budget-less memory stores
     /// join the global hand, budgeted ones own their per-namespace pass,
     /// and durable/tiered stores never evict, so their sustained pressure
-    /// resolves as honest OOM refusals. Index trees count too (ADR-0075
-    /// D6: an unattributed byte is a lie) — eviction shrinks them back
+    /// resolves as honest OOM refusals. Index trees count too (ADR-0216
+    /// D12: an unattributed byte is a lie) — eviction shrinks them back
     /// through the S04 removal hook, never directly.
     pub fn used_bytes(&self) -> u64 {
         let named: u64 = self.named_stores.iter().map(|e| e.store.used_bytes()).sum();
@@ -667,8 +668,8 @@ impl Keyspace {
     /// (ADR-0068 D5: the per-ns flags cache at the same touch points).
     /// Called after mutations (cheap: a few loads per materialized store;
     /// the global half short-circuits when no limit is set). Per-ns
-    /// comparisons include the namespace's index-tree bytes (ADR-0075
-    /// D6 — index growth tightens the document budget).
+    /// comparisons include the namespace's index-tree bytes (ADR-0216
+    /// D12 — index growth tightens the document budget).
     #[inline]
     pub fn refresh_pressure(&mut self) {
         self.over_limit =
@@ -718,7 +719,7 @@ impl Keyspace {
             return Some(Ok(()));
         }
         // The store-side target leaves room for the namespace's index
-        // trees (ADR-0075 D6: the flag compares store + idx vs share).
+        // trees (ADR-0216 D12: the flag compares store + idx vs share).
         let idx = self.named_stores[i].store.idx_memory().idx_tree_bytes;
         let target = self.named_stores[i].budget_share.saturating_sub(idx);
         self.evict_ns_toward(i, target, INLINE_MAX_EVICTIONS, now);
@@ -760,7 +761,7 @@ impl Keyspace {
             let share = self.named_stores[i].budget_share;
             if share != 0 {
                 // Store-side watermark: the share minus the namespace's
-                // index-tree bytes (ADR-0075 D6 accounting).
+                // index-tree bytes (ADR-0216 D12 accounting).
                 let idx = self.named_stores[i].store.idx_memory().idx_tree_bytes;
                 let target = (share - share / 16).saturating_sub(idx);
                 let step = self.evict_ns_toward(i, target, left, now);
@@ -1225,7 +1226,7 @@ impl Keyspace {
     /// standing wiring obligation, and no live-node write can predate it
     /// (the D8 `USE` refusal keeps the data plane unreachable).
     ///
-    /// Index declarations seed per ADR-0075 D4: `dropping` entries resume
+    /// Index declarations seed per ADR-0216 D8: `dropping` entries resume
     /// their drop (not seeded — removal persists with the next swap);
     /// every other entry survives with id/generation/program/type intact
     /// and regresses to `backfilling` (contents are projections and must
@@ -1259,7 +1260,7 @@ impl Keyspace {
         self.indexes = IndexRegistry::default();
         self.dropped_ns = cat.dropped.iter().map(|&id| NsId(id)).collect();
         self.seed_normalized_thresholds = 0;
-        // Boot restarts every build (ADR-0077 D2): jobs re-derive from
+        // Boot restarts every build (ADR-0216 D15): jobs re-derive from
         // the seeded registry at the first MAINTAIN tick.
         self.backfill.clear();
         for spec in &cat.entries {
@@ -1290,7 +1291,7 @@ impl Keyspace {
             }
             let was_ready = spec.state == IndexState::Ready;
             let seeded = IndexSpec { state: IndexState::Backfilling, ..spec.clone() };
-            // Decode already ran every record rule (ADR-0075 D2.4), so a
+            // Decode already ran every record rule (ADR-0216 D11.4), so a
             // refusal here is a violated invariant, not an operating error.
             self.indexes.create(seeded, was_ready).expect("catalog decode validated the record");
         }
@@ -1809,7 +1810,7 @@ fn install_ns_attaches(indexes: &IndexRegistry, ns: NsId, store: &mut CellStore)
     }
 }
 
-/// The DDL-side program gauntlet (ADR-0075 D2.4) — byte-valid M3
+/// The DDL-side program gauntlet (ADR-0216 D11.4) — byte-valid M3
 /// bytecode inside the indexable-path fence. A doc-less build refuses:
 /// it could not maintain the projection it would be declaring (L8).
 #[cfg(feature = "doc")]
@@ -2355,7 +2356,7 @@ mod tests {
         assert_eq!(node.ns_drop(&receipt), Ok(DropApplied::Absent), "a second apply finds none");
     }
 
-    // ---- M4.5-S03 (ADR-0075): index registry + catalog + accounting ----
+    // ---- M4.5-S03 (ADR-0216 D10–D12): index registry + catalog + accounting ----
 
     #[cfg(feature = "doc")]
     fn idx_spec(id: u32, generation: u64, ns: u32, name: &[u8], state: IndexState) -> IndexSpec {
@@ -2408,7 +2409,7 @@ mod tests {
         assert!(!ks.ns_has_indexes(NsId(17)));
     }
 
-    /// The ADR-0075 D4 restart semantics: `dropping` resumes its drop
+    /// The ADR-0216 D8 restart semantics: `dropping` resumes its drop
     /// (gone after seed, gone from the next export); every other state
     /// survives with id/generation intact and regresses to
     /// `backfilling`, with the pre-crash-`ready` hint retained for S06.
@@ -2453,7 +2454,7 @@ mod tests {
         fresh.idx_registry().validate_binding(NsId(16), IndexId(1), 10).expect("ready again");
     }
 
-    /// ADR-0075 D6 (the ADR-0072 D8c decision): `idx_tree_bytes` counts
+    /// ADR-0216 D12 (the ADR-0072 D8c decision): `idx_tree_bytes` counts
     /// toward the namespace's `MAXMEMORY` used bytes — index growth
     /// tightens the document budget, and the OOM verdict is honest when
     /// nothing evictable remains below `share − idx`.
