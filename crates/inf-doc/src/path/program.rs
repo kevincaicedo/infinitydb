@@ -162,7 +162,7 @@ impl PathProgram {
     /// fence: dot/bracket child steps, array index, and the `[*]`
     /// wildcard. Recursive descent, slices, and unions are outside it —
     /// `..` makes per-mutation index maintenance cost proportional to
-    /// document size regardless of relevance (ADR-0075 D2.4; growing
+    /// document size regardless of relevance (ADR-0216 D11.4; growing
     /// the fence is ADR-per-extension). Zero-allocation walk over the
     /// validated bytes, the `simple_steps` shape.
     pub fn within_index_fence(&self) -> bool {

@@ -1,5 +1,5 @@
 //! Namespace-catalog encoding **v2/v3/v4** (M2-S08/ADR-0015 D3 shape;
-//! M4-S19/ADR-0062 D6 adds the tier block; M4.5-S03/ADR-0075 D2 adds the
+//! M4-S19/ADR-0062 D6 adds the tier block; M4.5-S03/ADR-0216 D11 adds the
 //! v3 index section; ADR-0100 D1 adds the v4 drop-tombstone section):
 //! the bytes that ride `inf-log`'s `META` envelope.
 //! The envelope (write/fsync/rename swap, CRC, version tag) is
@@ -14,7 +14,7 @@
 //!                                  # above every entry's and tombstone's id
 //!            count:   u32          # entry count
 //!            entry*count
-//!            [index_section]       # v3+ (ADR-0075 D2); always present in v4
+//!            [index_section]       # v3+ (ADR-0216 D11); always present in v4
 //!            [dropped_section]     # v4 only (ADR-0100 D1)
 //! dropped_section := dropped_count: u32      # ≤ DROPPED_IDS_MAX
 //!                    dropped_id: u32 * dropped_count
@@ -52,7 +52,7 @@
 //!               tail_stall_timeout_ms: u32
 //! ```
 //!
-//! **v1, v2 and v3 decode forever** (ADR-0062 D6 / ADR-0075 D2 /
+//! **v1, v2 and v3 decode forever** (ADR-0062 D6 / ADR-0216 D11 /
 //! ADR-0100 D1): v1 is v2 without the tier byte; v2 is v3 without the
 //! index section; v3 is v4 without the drop-tombstone section — each
 //! decodes with the later sections absent. The writer emits **v4 iff a
@@ -112,7 +112,7 @@ const CATALOG_VERSION_V4: u8 = 4;
 /// Format bound on the tombstone section (the writer's own bound,
 /// `DROPPED_NS_MAX`, is smaller — a payload above this is corrupt).
 pub const DROPPED_IDS_MAX: usize = 4096;
-/// v3 = v2 + the index section (M4.5-S03, ADR-0075 D2).
+/// v3 = v2 + the index section (M4.5-S03, ADR-0216 D11).
 const CATALOG_VERSION_V3: u8 = 3;
 const CATALOG_VERSION: u8 = 2;
 /// The last version whose payloads this decoder still accepts (v1 = the
@@ -121,7 +121,7 @@ const CATALOG_VERSION_V1: u8 = 1;
 /// Fixed tier-block size (ADR-0062 D6).
 const TIER_BLOCK_BYTES: usize = 46;
 
-/// The index half of the catalog (ADR-0075 D2): the two never-regressing
+/// The index half of the catalog (ADR-0216 D11): the two never-regressing
 /// allocator counters plus every live index declaration. Pristine (never
 /// used) ⇒ the payload stays v2 byte-identically.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -146,7 +146,7 @@ impl Default for IndexCatalog {
 
 impl IndexCatalog {
     /// True while the index feature has never been used — the writer's
-    /// v2-vs-v3 pivot (ADR-0075 D2.2).
+    /// v2-vs-v3 pivot (ADR-0216 D11.2).
     #[must_use]
     pub fn is_pristine(&self) -> bool {
         self.entries.is_empty()
@@ -165,7 +165,7 @@ pub struct NsCatalog {
     /// above every live and tombstoned id, `u32::MAX` once none is left.
     pub next_id: u32,
     pub entries: Vec<NsSpec>,
-    /// Index declarations + counters (M4.5-S03, ADR-0075 D2).
+    /// Index declarations + counters (M4.5-S03, ADR-0216 D11).
     pub index: IndexCatalog,
     /// Drop tombstones (ADR-0100 D1/D2): ids of durable namespaces whose
     /// `DROP` is durable but whose per-cell `MANIFEST`/checkpoint residue
@@ -211,7 +211,7 @@ pub enum CatalogError {
     /// catalog holding it is corrupt or foreign.
     TierOwnsBudget(u32),
     /// An index record violates a byte-level or range rule (M4.5-S03,
-    /// ADR-0075 D2.4); the reason names it.
+    /// ADR-0216 D11.4); the reason names it.
     InvalidIndexRecord(&'static str),
     /// An index record's key-encoding version is not the one this binary
     /// writes — a future-encoding catalog needs a future binary
@@ -306,7 +306,7 @@ impl NsCatalog {
 
     /// Encodes the catalog (see module docs): v4 when a drop tombstone is
     /// live, v3 when the index feature has been used, v2 byte-identically
-    /// otherwise (ADR-0075 D2.2, ADR-0100 D1). Durable entries always
+    /// otherwise (ADR-0216 D11.2, ADR-0100 D1). Durable entries always
     /// encode a resolved fsync class (`None` → `everysec`).
     ///
     /// # Panics
@@ -518,7 +518,7 @@ fn encode_index_section(index: &IndexCatalog, out: &mut Vec<u8>) {
 }
 
 /// Decodes the v3 index section against the already-decoded namespace
-/// entries (the cross-field rules of ADR-0075 D2.4). Fail-stop strict:
+/// entries (the cross-field rules of ADR-0216 D11.4). Fail-stop strict:
 /// nothing is skipped or repaired.
 fn decode_index_section(
     r: &mut Cursor<'_>,
@@ -1210,7 +1210,7 @@ mod tests {
         assert_eq!(NsCatalog::decode(&buf), Err(CatalogError::TrailingBytes));
     }
 
-    // ---- M4.5-S03 (ADR-0075 D2): the v3 index section ----
+    // ---- M4.5-S03 (ADR-0216 D11): the v3 index section ----
 
     /// Compiled program bytes for index-record tests (the gauntlet needs
     /// real M3 bytecode, so this block is doc-build scoped like the
@@ -1294,7 +1294,7 @@ mod tests {
             assert_eq!(NsCatalog::decode(&buf), Ok(cat));
         }
 
-        /// The degenerate case is absence (ADR-0075 D2.2): a pristine
+        /// The degenerate case is absence (ADR-0216 D11.2): a pristine
         /// index catalog encodes byte-identically to the pre-index v2
         /// writer — never-indexed nodes are downgrade-unaffected.
         #[test]

@@ -399,7 +399,7 @@ fn eviction_churn_holds_equivalence() {
     assert!(ks.used_bytes() < used, "pressure evicted something");
     // The inline (write-blocking) escalation path too. An OOM verdict
     // here is legal and honest: tree pool reservations do not shrink
-    // when their entries evict (ADR-0075 D6 — index capacity tightens
+    // when their entries evict (ADR-0216 D12 — index capacity tightens
     // the document budget), so the verdict depends on the corpus.
     let _ = ks.free_for_write(now);
     assert_equivalence(&mut ks, ns, now, "after inline eviction");

@@ -2,11 +2,11 @@
     clippy::disallowed_methods,
     reason = "test-only: filesystem fixtures outside cell code (ADR-0144 D5)"
 )]
-//! M4.5-S03 (ADR-0075): the index declaration lifecycle across the
+//! M4.5-S03 (ADR-0216 D7, D8, D13): the index declaration lifecycle across the
 //! control plane — the 8-cell propagation race (no planning before the
 //! last owning cell reports ready), drop-during-query typed binding
 //! failure, and the restart path through the real `META` swap (catalog
-//! persist → load → seed, the ADR-0075 D4 semantics over actual files).
+//! persist → load → seed, the ADR-0216 D8 semantics over actual files).
 
 #![cfg(feature = "doc")]
 
@@ -161,8 +161,8 @@ fn drop_during_query_fails_the_binding_typed() {
 
 /// The restart AC over the real control-plane store: persist through
 /// the `META` swap (the inbox drain — the exact control-thread code
-/// path), load, seed — declarations survive, states map per ADR-0075
-/// D4, allocator counters never regress, and driving the rebuild to
+/// path), load, seed — declarations survive, states map per ADR-0216
+/// D8, allocator counters never regress, and driving the rebuild to
 /// completion restores `ready`.
 #[test]
 fn declarations_survive_restart_through_the_meta_swap() {

@@ -368,8 +368,8 @@ impl<F: SegmentFs + Clone> IckWalk<io::Error> for IckWalker<'_, F> {
             }
             Ok(())
         }
-        // A slim build refuses index-bearing catalogs at seed (ADR-0075
-        // D2.5), so this arm is typed, never reached on a healthy node.
+        // A slim build refuses index-bearing catalogs at seed (ADR-0216
+        // D11.5), so this arm is typed, never reached on a healthy node.
         #[cfg(not(feature = "doc"))]
         {
             let at = match step {

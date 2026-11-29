@@ -61,7 +61,7 @@ pub struct SidecarBootInfo {
 pub struct SidecarBootRow {
     pub ns: NsId,
     pub id: IndexId,
-    /// The ADR-0075 D4 hint: `true` + a rebuild decision is the loud
+    /// The ADR-0216 D8 hint: `true` + a rebuild decision is the loud
     /// case — the index was serving before the crash and now is not.
     pub was_ready: bool,
     pub decision: SidecarBootDecision,
@@ -243,7 +243,7 @@ impl SidecarLoader {
     }
 
     /// End of tail replay: loaded trees are caught up — commit them
-    /// (converged + cell `Ready`; the ADR-0077 D4 completion protocol,
+    /// (converged + cell `Ready`; the ADR-0216 D7 completion protocol,
     /// entered sideways), disarm replay maintenance, and record every
     /// index's decision (L10). A loaded tree whose veto rose during the
     /// tail commits as `Rebuilt { Degraded }` instead (ADR-0078 A1): it

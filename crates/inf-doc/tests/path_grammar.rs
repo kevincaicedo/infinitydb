@@ -324,7 +324,7 @@ fn arb_path() -> impl Strategy<Value = PathAst> {
         .prop_map(|(legacy, segments)| PathAst { legacy, segments })
 }
 
-/// M4.5 §3.1 indexable-path fence (ADR-0075 D2.4): child steps, `[*]`,
+/// The indexable-path fence (ADR-0216 D11.4): child steps, `[*]`,
 /// and array indices are inside; recursive descent, slices, and unions
 /// are outside — each case pinned on the compiled program, the exact
 /// bytes the index catalog stores.

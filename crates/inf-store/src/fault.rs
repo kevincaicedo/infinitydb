@@ -15,7 +15,7 @@
 //!   mutation
 //!   stands, and serving refuses typed until rebuild (ADR-0072 D7.2 — wrong results are never
 //!   served)
-//! - `idx_backfill_trip` — `CellIndexes::backfill_insert_doc` (the M4.5-S05 walk, ADR-0077 D7) — a
+//! - `idx_backfill_trip` — `CellIndexes::backfill_insert_doc` (the M4.5-S05 walk, ADR-0216 D18) — a
 //!   walked document the tree has no headroom for: the index marks `degraded` (counted), the build
 //!   parks — the cell never reports ready for an unservable tree; rebuild resets
 //! - `idx_scratch_refuse` — `index_maint::grow` (every bracket and death-hook scratch growth the

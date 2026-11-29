@@ -27,7 +27,7 @@
 //! write-set key); any other death is covered iff its full key is in the
 //! write set and no index is pruned. The hook is `doc`-gated throughout:
 //! a slim build compiles it out entirely (it refuses index-bearing
-//! catalogs, ADR-0075 D2.5).
+//! catalogs, ADR-0216 D11.5).
 
 #[cfg(feature = "doc")]
 use crate::index_key::KeySkip;
@@ -217,7 +217,7 @@ mod imp {
         has_wildcard: bool,
         pub(crate) tree: IndexTree,
         /// The ADR-0072 D7.2 serving veto — cell-local, cleared only by
-        /// rebuild. Not a lifecycle state (ADR-0075 D3 is untouched).
+        /// rebuild. Not a lifecycle state: a fact beside it (ADR-0216 D5).
         pub(crate) degraded: bool,
         /// This cell reported the index ready (S05 sets it; rebuild and
         /// restart clear it). Scopes the `Strict` found/fresh asserts —
@@ -534,7 +534,7 @@ mod imp {
         /// equality on the run. `Err` = the document cannot be evaluated
         /// whole (match cap, key-bytes cap, scratch growth): it cannot
         /// enter or leave the index whole either, and the caller
-        /// degrades the index (ADR-0077 D7).
+        /// degrades the index (ADR-0216 D18).
         fn collect_death_keys(
             &mut self,
             entry: &mut AttachedIndex,
@@ -796,7 +796,7 @@ mod imp {
         }
 
         /// Installs one index (DDL create, seed, or store
-        /// materialization). `program_bytes` passed the ADR-0075 D2.4
+        /// materialization). `program_bytes` passed the ADR-0216 D11.4
         /// gauntlet upstream — failure here is a violated invariant.
         pub(crate) fn install(
             &mut self,
@@ -925,7 +925,7 @@ mod imp {
 
         /// Discharges a veto raised during boot replay (ADR-0078 A1):
         /// the tree empties and the veto clears — the boot-fresh state
-        /// the no-sidecar path has (ADR-0075 D4's rebuild without a
+        /// the no-sidecar path has (ADR-0216 D8's rebuild without a
         /// generation bump); the S05 walk starts from zero. `true` iff
         /// the veto was set. Never a live-path repair: a serving cell's
         /// veto clears only through the rebuild edge.
@@ -1179,7 +1179,7 @@ mod imp {
         }
 
         /// One walked document's inserts for the backfilling index `id`
-        /// (M4.5-S05, ADR-0077 D1/D7): evaluate, encode, dedup per
+        /// (M4.5-S05, ADR-0216 D14, D18): evaluate, encode, dedup per
         /// document, insert-if-absent — the walk half of the convergence
         /// argument (the always-on bracket is the other half). Returns
         /// the fresh-insert count; re-emitted documents are no-ops by
@@ -1194,7 +1194,7 @@ mod imp {
         /// sequential with the walk on the single-threaded cell).
         ///
         /// # Errors
-        /// `Err(())` after degrading the index (ADR-0077 D7).
+        /// `Err(())` after degrading the index (ADR-0216 D18).
         pub(crate) fn backfill_insert_doc(
             &mut self,
             id: IndexId,
@@ -1275,7 +1275,7 @@ mod imp {
     /// matches exceed the cap cannot be indexed whole, and a corpus that
     /// outgrew the tree's structural limits (or the planted trip) cannot
     /// be indexed at all: degrade rather than serve a partial projection
-    /// (the death-hook rule, ADR-0077 D7).
+    /// (the death-hook rule, ADR-0216 D18).
     fn backfill_insert_keys(
         entry: &mut AttachedIndex,
         scratch: &mut MaintScratch,
@@ -1499,7 +1499,7 @@ mod imp {
                         });
                     entry.counters.alias_held_marks += marks;
                     // A member that cannot be evaluated whole cannot
-                    // have been inserted whole (ADR-0077 D7).
+                    // have been inserted whole (ADR-0216 D18).
                     if marked.is_err() {
                         entry.degrade();
                     }
@@ -1776,7 +1776,7 @@ pub(crate) use imp::programs_disjoint;
 pub(crate) use imp::{AliasCtx, CellIndexes, DeathHook};
 
 /// Slim-build stub: no `doc`, no documents, no maintainable projections
-/// (a slim build refuses index-bearing catalogs — ADR-0075 D2.5). The
+/// (a slim build refuses index-bearing catalogs — ADR-0216 D11.5). The
 /// inlined `false` folds every call site away, so slim binaries carry
 /// zero added instructions (the S04 degenerate-case AC).
 #[cfg(not(feature = "doc"))]

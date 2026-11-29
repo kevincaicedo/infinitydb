@@ -1,5 +1,5 @@
 //! M4.5-S05 — the backfill state machine's correctness suite (plan S05
-//! ACs; mechanics ADR-0077, consuming ADR-0072 D5 idempotence and the
+//! ACs; mechanics ADR-0216 D7 and D14–D19, consuming ADR-0072 D5 idempotence and the
 //! S04 always-on hook).
 //!
 //! # The interleaving case table (written before the tests — plan S05)
@@ -495,8 +495,8 @@ fn eviction_during_backfill_converges() {
     let _ = rng;
 }
 
-/// The restart regression (S05 AC 3's keyspace-level leg; ADR-0075 D4 +
-/// ADR-0077 D2): a "boot" mid-walk regresses every index to
+/// The restart regression (S05 AC 3's keyspace-level leg; ADR-0216 D8 +
+/// D15): a "boot" mid-walk regresses every index to
 /// `backfilling`, the binding gate refuses typed while rebuilding, the
 /// walk restarts from zero (never resumes a stale cursor), and the
 /// rebuilt fleet re-reports ready with oracle-verified contents. The
@@ -548,7 +548,7 @@ fn restart_regresses_and_rebuilds_cleanly() {
     assert_equivalence(&mut ks, ns, now, "after ready-regression rebuild");
 }
 
-/// ADR-0077 D7 + the fault point: a planted headroom trip mid-walk
+/// ADR-0216 D18 + the fault point: a planted headroom trip mid-walk
 /// degrades the index, parks the build, and never reports ready; the
 /// untripped indexes complete normally; rebuild resets the parked one
 /// and it converges.
@@ -587,7 +587,7 @@ fn planted_backfill_trip_parks_and_rebuild_recovers() {
     receipt::verified("idx_backfill_trip", "parks-and-rebuild-recovers");
 }
 
-/// ADR-0077 D7's other class: a pre-declaration document whose wildcard
+/// ADR-0216 D18's other class: a pre-declaration document whose wildcard
 /// matches exceed the eval cap cannot be indexed whole — the build
 /// degrades typed instead of serving a partial projection.
 #[test]
@@ -620,7 +620,7 @@ fn eval_overflow_doc_degrades_the_build() {
     }
 }
 
-/// ADR-0077 D5/D6 surfaces: slots are id-rank, ready reports carry the
+/// ADR-0216 D17 and D7 surfaces: slots are id-rank, ready reports carry the
 /// exact generation, fleet candidates are the backfilling catalog
 /// entries, and a drop shifts later ranks without inventing state.
 #[test]
@@ -648,7 +648,7 @@ fn slots_reports_and_candidates_track_the_registry() {
     assert!(ks.idx_backfill_progress().is_empty(), "published rows retire on the flip");
     assert_eq!(ks.idx_ready_reports().len(), INDEXES.len(), "republication continues");
     // Dropping index 2 shifts later ranks; generation-exact matching
-    // keeps stale board words harmless (ADR-0077 D5 — asserted at the
+    // keeps stale board words harmless (ADR-0216 D17 — asserted at the
     // board level in inf-server's tests).
     ks.idx_registry_mut().set_catalog_state(IndexId(2), IndexState::Dropping).expect("edge");
     ks.idx_drop_finish(IndexId(2)).expect("drop");
@@ -658,7 +658,7 @@ fn slots_reports_and_candidates_track_the_registry() {
     assert_eq!(ks.idx_slot_of(IndexId(2)), None, "dropped id has no slot");
 }
 
-/// An index on an empty namespace converges in one tick (ADR-0077 D4
+/// An index on an empty namespace converges in one tick (ADR-0216 D7
 /// materializes the store so the converged flag has a home), and a
 /// mid-walk `FLUSH` empties the corpus out from under the walk without
 /// breaking convergence.
@@ -721,7 +721,7 @@ fn empty_and_flushed_namespaces_converge() {
     }
 }
 
-/// Rebuild mid-fleet (ADR-0077 D2's generation rule): a rebuild bumps
+/// Rebuild mid-fleet (ADR-0216 D15's generation rule): a rebuild bumps
 /// the generation, the old job dies with its watermark, and the fresh
 /// walk converges at the new generation only.
 #[test]
@@ -751,7 +751,7 @@ fn rebuild_resets_the_job_at_the_new_generation() {
     assert_equivalence(&mut ks, ns, now, "after double rebuild");
 }
 
-/// ADR-0077 D8: progress rows and the INFO fold move with the walk.
+/// ADR-0216 D19: progress rows and the INFO fold move with the walk.
 #[test]
 fn progress_and_info_track_the_walk() {
     let ns = NsId(0);
