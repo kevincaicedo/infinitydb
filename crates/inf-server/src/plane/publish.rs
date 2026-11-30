@@ -34,39 +34,34 @@ pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clo
         send_sub_delta(shared, units, kind, name, 1, &mut legs).await;
     }
     while legs.oldest().await.is_some() {}
-    let confirmed = shared.with_conn(key, |conn| {
-        conn.confirm(drained, &mut shared.pubsub.borrow_mut(), reservation, &frames)
-    });
+    let step = ConfirmStep::Subscribe { reservation, frames: &frames };
+    let confirmed =
+        shared.with_conn(key, |conn| conn.confirm(drained, &mut shared.pubsub.borrow_mut(), step));
     shared.recycle_reply_buf(frames.into_bytes());
     confirmed.is_some()
 }
 
 /// `UNSUBSCRIBE` and `PUNSUBSCRIBE` at their place in the pipeline (ADR-0218
-/// D1). Returns `false` when the connection is gone.
+/// D1): one step ends the subscriptions and writes the confirmations; then
+/// the 1→0 deltas ship, and their acks are awaited before the pump's next
+/// command. Returns `false` when the connection is gone.
 pub(super) async fn unsubscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
     key: ConnKey,
     kind: SubKind,
     names: &[&[u8]],
-    _drained: Drained<'_>,
+    drained: Drained<'_>,
 ) -> bool {
-    let mut frames = OpenReply::new(shared.take_reply_buf());
     let names = (!names.is_empty()).then_some(names);
-    let Some(changes) = shared.with_conn(key, |conn| {
-        pubsub::apply_unsubscribe(names, kind, &mut conn.cx, frames.reply())
-    }) else {
+    let step = ConfirmStep::Unsubscribe { key, kind, names };
+    let Some(notes) =
+        shared.with_conn(key, |conn| conn.confirm(drained, &mut shared.pubsub.borrow_mut(), step))
+    else {
         return false;
     };
-    let mut notes = SubNotes::new();
-    for (name, changed) in changes {
-        if changed && shared.pubsub.borrow_mut().leave(kind, &name, key) {
-            notes.push((kind, name, -1));
-        }
-    }
     flush_sub_deltas(shared, units, notes).await;
-    let emitted = shared.with_conn(key, |conn| conn.emit(&frames.finish()));
-    emitted.is_some()
+    true
 }
 
 /// Pump-side dispatch for the pub/sub commands off the barrier. PUBLISH
@@ -243,12 +238,13 @@ async fn send_delta_leg<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + '
     }
 }
 
-/// A closed connection's cell-level 1→0 transitions: kind, name and delta.
+/// A connection's cell-level 1→0 transitions: kind, name and delta.
 pub(super) type SubNotes = Vec<(SubKind, Vec<u8>, i32)>;
 
-/// Close-path subscription cleanup, on the closed connection's own pump:
-/// ships the 1→0 deltas and consumes the acks (nothing awaits them, but
-/// every fabric op replies — credit and orphan-tripwire hygiene).
+/// The 1→0 deltas of an unsubscription, or of a closed connection, shipped
+/// by the connection's own pump, which consumes their acks: every fabric op
+/// replies (credit and orphan-tripwire hygiene), and no later command of the
+/// connection overtakes them.
 pub(super) async fn flush_sub_deltas<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,

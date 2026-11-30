@@ -402,6 +402,17 @@ pub(super) struct ParseTarget<'a> {
     pub(super) draining: bool,
 }
 
+/// What a subscribe-family command's confirm step publishes.
+pub(super) enum ConfirmStep<'a> {
+    /// A subscription, every delta it sent acknowledged: its reserved names
+    /// become delivery targets. Its confirmations were rendered as its
+    /// context gained the names.
+    Subscribe { reservation: Reservation<ConnKey>, frames: &'a OwnedReply },
+    /// An unsubscription of `names`, `None` the bare form: the context and
+    /// the delivery lists drop them, before its deltas ship.
+    Unsubscribe { key: ConnKey, kind: SubKind, names: Option<&'a [&'a [u8]]> },
+}
+
 /// What a `Peer` run-out found (ADR-0196 D2, A1.1).
 pub(super) enum RunOut {
     /// A take completed since the slot entered its `Peer` state: the
@@ -447,19 +458,41 @@ impl Conn {
         }
     }
 
-    /// A subscription's confirm step (ADR-0218 D1): its reservation's names
-    /// become delivery targets and its confirmations enter `out`, with no
-    /// suspension between them, so no push of the subscription precedes its
-    /// confirmation. A slot that cannot send drops the confirmations.
+    /// A subscribe-family command's confirm step (ADR-0218 D1): its
+    /// registrations change and its confirmations enter `out`, with no
+    /// suspension between them. So no push of a subscription precedes its
+    /// confirmation, and a publish that missed an ended one is ordered after
+    /// its `unsubscribe`. A slot that cannot send drops the confirmations.
+    /// Returns the names that went 1→0 on the cell.
     pub(super) fn confirm(
         &mut self,
         drained: Drained<'_>,
         registry: &mut PubSubCell<ConnKey>,
-        reservation: Reservation<ConnKey>,
-        frames: &OwnedReply,
-    ) -> Emitted {
-        registry.commit(reservation, &drained);
-        self.emit(frames)
+        step: ConfirmStep<'_>,
+    ) -> SubNotes {
+        match step {
+            ConfirmStep::Subscribe { reservation, frames } => {
+                registry.commit(reservation, &drained);
+                self.emit(frames);
+                SubNotes::new()
+            }
+            ConfirmStep::Unsubscribe { key, kind, names } => {
+                let mut dropped = OpenReply::new(Vec::new());
+                let out = match &mut self.slot {
+                    ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => {
+                        link.out.open()
+                    }
+                    ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => dropped.reply(),
+                };
+                let mut notes = SubNotes::new();
+                for (name, removed) in pubsub::apply_unsubscribe(names, kind, &mut self.cx, out) {
+                    if removed && registry.leave(kind, &name, key) {
+                        notes.push((kind, name, -1));
+                    }
+                }
+                notes
+            }
+        }
     }
 
     /// PARSE's one match on an entry's slot (ADR-0196 D1, D2, A1.1): the

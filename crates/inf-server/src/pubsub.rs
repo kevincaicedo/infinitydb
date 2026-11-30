@@ -19,7 +19,8 @@
 //!   own-subscription introspection — which is exactly the observable Redis
 //!   behavior for one client on one server, so the oracle diff stays
 //!   byte-exact through `execute` alone.
-//! - **[`PubSubCell`]**: the per-cell registries — local subscriber lists,
+//! - **[`PubSubCell`]**: the per-cell registries — local subscriber lists
+//!   and the reserved sets of subscriptions not yet confirmed (ADR-0218 D1),
 //!   owner-side per-cell subscriber counts, the replicated pattern index —
 //!   with incremental byte accounting (L5). All maps are `BTreeMap` and all
 //!   lists are insertion-ordered `Vec`s: iteration order is deterministic

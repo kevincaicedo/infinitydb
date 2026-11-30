@@ -103,6 +103,11 @@ fn reserved_skips(rig: &Rig) -> u64 {
     rig.cells[NEAR].plane.shared.node.pubsub_reserved_skips.get()
 }
 
+/// What every cell's lists, reserved sets and counts hold.
+fn pubsub_bytes(rig: &Rig) -> usize {
+    rig.cells.iter().map(|cell| cell.plane.shared.pubsub.borrow().state_bytes()).sum()
+}
+
 /// `commands` from `client`, and what it reads once the running cells settled.
 fn exchange(rig: &mut Rig, client: &mut Client, commands: &[&[&[u8]]]) -> String {
     client.send(rig, commands);
@@ -494,32 +499,24 @@ fn unsubscribe_amid_a_publisher(proto: Protocol, lane: &Lane) {
 }
 
 #[test]
-#[ignore = "an UNSUBSCRIBE leaves the lists at its dispatch and is confirmed after its delta's \
-            ack; red until one step does both (ADR-0218 D1)"]
 fn unsubscribe_amid_a_publisher_channel_resp2() {
     let lane = Lane { n_owner: 1, m_owner: 1, pattern: false };
     unsubscribe_amid_a_publisher(Protocol::Resp2, &lane);
 }
 
 #[test]
-#[ignore = "an UNSUBSCRIBE leaves the lists at its dispatch and is confirmed after its delta's \
-            ack; red until one step does both (ADR-0218 D1)"]
 fn unsubscribe_amid_a_publisher_channel_resp3() {
     let lane = Lane { n_owner: 1, m_owner: 1, pattern: false };
     unsubscribe_amid_a_publisher(Protocol::Resp3, &lane);
 }
 
 #[test]
-#[ignore = "a PUNSUBSCRIBE leaves the lists at its dispatch and is confirmed after its deltas' \
-            acks; red until one step does both (ADR-0218 D1)"]
 fn unsubscribe_amid_a_publisher_pattern_resp2() {
     let lane = Lane { n_owner: 1, m_owner: 1, pattern: true };
     unsubscribe_amid_a_publisher(Protocol::Resp2, &lane);
 }
 
 #[test]
-#[ignore = "a PUNSUBSCRIBE leaves the lists at its dispatch and is confirmed after its deltas' \
-            acks; red until one step does both (ADR-0218 D1)"]
 fn unsubscribe_amid_a_publisher_pattern_resp3() {
     let lane = Lane { n_owner: 1, m_owner: 1, pattern: true };
     unsubscribe_amid_a_publisher(Protocol::Resp3, &lane);
@@ -543,6 +540,35 @@ fn unsubscribe_with_no_delta_in_flight_reads_the_same() {
     for proto in [Protocol::Resp2, Protocol::Resp3] {
         let lane = Lane { n_owner: 0, m_owner: 1, pattern: false };
         unsubscribe_amid_a_publisher(proto, &lane);
+    }
+}
+
+/// An `UNSUBSCRIBE` whose delta waits on a frozen owner is confirmed at once, and the command behind
+/// it waits for the delta's ack; a peer that resets meanwhile leaves nothing behind.
+#[test]
+fn an_unsubscribe_is_confirmed_ahead_of_its_deltas_ack() {
+    for (proto, reset) in
+        [(Protocol::Resp2, false), (Protocol::Resp3, false), (Protocol::Resp2, true)]
+    {
+        let mut rig = Rig::new(2);
+        let mut a = Client::connect(&mut rig, NEAR, 100, proto);
+        let mut publisher = Client::connect(&mut rig, OWNER, 101, Protocol::Resp2);
+        let n = rig.key_on(1, "n");
+        let entered = exchange(&mut rig, &mut a, &[&[b"SUBSCRIBE", &n]]);
+        assert_eq!(entered, a.confirmed("subscribe", &n, 1));
+        rig.freeze(OWNER, true);
+        let left = exchange(&mut rig, &mut a, &[&[b"UNSUBSCRIBE", &n], &[b"PING"]]);
+        assert_eq!(left, a.confirmed("unsubscribe", &n, 0), "the PING waits for the delta's ack");
+        if reset {
+            rig.reset(a.cell, a.fd);
+            rig.rounds(SETTLE_ROUNDS);
+        }
+        rig.freeze(OWNER, false);
+        rig.rounds(SETTLE_ROUNDS);
+        assert_eq!(a.taken(&rig), if reset { "" } else { "+PONG\r\n" });
+        let none = exchange(&mut rig, &mut publisher, &[&[b"PUBLISH", &n, b"late"]]);
+        assert_eq!(none, ":0\r\n");
+        assert_eq!(pubsub_bytes(&rig), 0, "no list, reserved set or count holds the name");
     }
 }
 
@@ -570,6 +596,7 @@ fn a_reset_inside_the_window_leaves_no_subscriber() {
             &[&[b"PUBSUB", b"NUMSUB", &ch], &[b"PUBLISH", &ch, b"late"]],
         );
         assert_eq!(none, format!("*2\r\n{}:0\r\n:0\r\n", bulk(&ch)), "behind a GET: {behind_get}");
+        assert_eq!(pubsub_bytes(&rig), 0, "behind a GET: {behind_get}");
     }
 }
 

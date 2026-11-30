@@ -99,8 +99,8 @@ mod split;
 
 pub use conn::OwnedOutcome;
 use conn::{
-    CONN_SLOT_CAP, ClosedBy, ConnAdmission, ConnSlab, ConnSlot, Emitted, Idleness, Link,
-    MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, RecvArm, RunOut, Sink, SweepClock,
+    CONN_SLOT_CAP, ClosedBy, ConfirmStep, ConnAdmission, ConnSlab, ConnSlot, Emitted, Idleness,
+    Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, RecvArm, RunOut, Sink, SweepClock,
 };
 use credit::{FanLegs, FanReserve, PlaneFabric, PointOp, PubFanArgv};
 pub use credit::{MeshConfigRefused, checked_mesh_config};
