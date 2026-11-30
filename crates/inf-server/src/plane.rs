@@ -2400,6 +2400,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         (ps.live_owned_channel_count(), ps.live_pattern_count(), ps.state_bytes())
     }
 
+    /// Names this cell holds reserved for a subscription not yet confirmed
+    /// (ADR-0218 D1): between two of its iterations, one whose delta a peer
+    /// has not acknowledged. The simulator's engagement counter reads it.
+    pub fn pubsub_reserved_names_for_sim(&self) -> usize {
+        self.shared.pubsub.borrow().reserved_names()
+    }
+
     /// Drains active expiry at a frozen `now`, ignoring slice budgets,
     /// until the drain predicate holds (ADR-0008 A1 O3): every wheel has
     /// caught up and every sweep is idle or completed a pass that began at

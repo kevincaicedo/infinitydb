@@ -1599,7 +1599,8 @@ ordered_rows=(
   # A subscribe-family command's place in the pipeline (ADR-0218 D1), on the rig's frozen cells and
   # on two cells' sockets: the bytes of the subscriber's wire and the publisher's counts. Planted,
   # `effective_at_dispatch` is every effective point the decision replaced, and each other plant one
-  # step of the order taken early, late or not at all.
+  # step of the order taken early, late or not at all; `sim_never_stalls` and `skips_uncounted` take
+  # an engagement away, which the scenario's clause for it reports.
   "inf_canary_push_await_without_delta crate-test inf-server lib a_subscription_that_sends_no_delta_is_answered wire.complete: every command is answered"
   "inf_canary_push_await_without_delta m45-push-order wire.complete"
   "inf_canary_push_confirm_before_ack crate-test inf-server lib a_publish_run_after_a_confirmation_reaches_the_subscriber order.reach_after_confirm: a publish run after the confirmation"
@@ -1618,6 +1619,8 @@ ordered_rows=(
   "inf_canary_push_no_barrier m45-push-order wire.reply_order"
   "inf_canary_push_self_direct crate-test inf-server lib a_subscriber_reads_its_own_publish_after_the_count order.self_after_reply: the own frame follows its count"
   "inf_canary_push_self_direct m45-push-order order.self_after_reply"
+  "inf_canary_push_sim_never_stalls m45-push-order deltas-stalled"
+  "inf_canary_push_skips_uncounted m45-push-order reserved-skips"
   "inf_canary_push_unsub_at_dispatch crate-test inf-server lib unsubscribe_amid_a_publisher_channel_resp2 no push ordered after the unsubscribe precedes it"
   "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point"
   "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"

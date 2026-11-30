@@ -748,7 +748,8 @@ fn deliver_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     defer: Option<ConnKey>,
 ) -> (i64, Option<SelfFrames>) {
     let mut delivered: i64 = 0;
-    if shared.pubsub.borrow().meets_reserved(channel) {
+    // Canary: a publish that met a reservation is not counted.
+    if !cfg!(inf_canary_push_skips_uncounted) && shared.pubsub.borrow().meets_reserved(channel) {
         let skips = &shared.node.pubsub_reserved_skips_cell;
         skips.set(skips.get() + 1);
     }

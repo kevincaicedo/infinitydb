@@ -2124,6 +2124,7 @@ struct PushOrderFold {
     own: u64,
     missed: u64,
     excluded: u64,
+    stalled: u64,
 }
 
 impl Fold for PushOrderFold {
@@ -2137,22 +2138,23 @@ impl Fold for PushOrderFold {
         self.own += report.reached.own_frames;
         self.missed += report.reached.unsub_missed;
         self.excluded += report.reached.excluded_c46;
+        self.stalled += report.reached.deltas_stalled;
     }
 
     fn coverage(&self) -> String {
-        let Self { holds, skips, reach, ahead, own, missed, excluded } = self;
+        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled } = self;
         format!(
             "{holds} barrier holds, {skips} reserved skips, {reach} publishes judged to reach, \
              {ahead} pushes ahead of a reply, {own} own frames, {missed} unsubscriptions missed, \
-             {excluded} excluded_c46"
+             {stalled} delta steps stalled, {excluded} publishes excluded_c46"
         )
     }
 
     fn manifest_tail(&self) -> String {
-        let Self { holds, skips, reach, ahead, own, missed, excluded } = self;
+        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled } = self;
         format!(
             "holds={holds} skips={skips} reach_judged={reach} ahead={ahead} own={own} \
-             unsub_missed={missed} excluded_c46={excluded}"
+             unsub_missed={missed} deltas_stalled={stalled} excluded_c46={excluded}"
         )
     }
 

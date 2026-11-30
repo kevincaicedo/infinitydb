@@ -577,6 +577,11 @@ impl<K: Copy + Eq> PubSubCell<K> {
             || (!patterns.is_empty() && patterns.keys().any(|pat| glob_match(pat, channel, false)))
     }
 
+    /// The names with a reserved entry, of both kinds.
+    pub(crate) fn reserved_names(&self) -> usize {
+        self.channel_names.reserved.len() + self.pattern_names.reserved.len()
+    }
+
     /// Local subscribers of one channel (delivery order = subscription
     /// order). Cloned out so delivery can borrow connections freely.
     pub(crate) fn channel_receivers(&self, channel: &[u8]) -> Vec<PushTarget<K>> {

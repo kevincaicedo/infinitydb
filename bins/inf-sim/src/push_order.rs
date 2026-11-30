@@ -6,12 +6,13 @@
 //! what its peers sent it waits in its rings and is drained at once.
 //!
 //! The oracle is the eight properties of the push-order model, read from each subscriber's wire,
-//! its commands and the steps the publisher's commands were sent; it reads nothing of the node. A
-//! subscription whose window overlaps another's of the name on its cell may be confirmed before
-//! the owner knows the cell (ADR-0185 C4.6), so the properties that take a publish as reaching it
-//! do not judge a publish sent before the other window's confirmation is read: `excluded_c46`
-//! counts those publishes. The overlap is taken from the send of the command, not its dispatch, so
-//! it covers every such window and some that are none.
+//! its commands and the steps the publisher's commands were sent. Of the node it reads the
+//! registries' bytes once every connection is closed, and the engagement clauses read its counters
+//! and reserved sets. A subscription whose window overlaps another's of the name on its cell may be
+//! confirmed before the owner knows the cell (ADR-0185 C4.6), so the properties that take a publish
+//! as reaching it do not judge a publish sent before the other window's confirmation is read:
+//! `excluded_c46` counts those publishes. The overlap is taken from the send of the command, not
+//! its dispatch, so it covers every such window and some that are none.
 
 use std::os::fd::RawFd;
 use std::rc::Rc;
@@ -290,6 +291,8 @@ impl Subscriber {
 pub struct Reached {
     pub barrier_holds: u64,
     pub reserved_skips: u64,
+    /// Steps in which a subscription's delta was in flight and its cell or its owner stalled.
+    pub deltas_stalled: u64,
     pub reach_judged: u64,
     pub pushes_ahead_of_reply: u64,
     pub own_frames: u64,
@@ -329,6 +332,8 @@ struct Run {
     cells: Vec<Cell>,
     clock: Rc<VirtualClock>,
     rng: SplitMix64,
+    /// The episode's names' owner.
+    owner: usize,
     step: u64,
     trace: Vec<u8>,
     violations: Violations,
@@ -373,6 +378,7 @@ fn boot(seed: u64) -> Run {
         cells: built.collect(),
         clock,
         rng: SplitMix64::new(seed ^ 0x9054_0000),
+        owner: 0,
         step: 0,
         trace: Vec::new(),
         violations: Violations::new(),
@@ -420,18 +426,27 @@ impl Run {
     /// One scheduler step: each cell runs one iteration unless the seed stalls it.
     fn step(&mut self, stalls: bool) {
         self.step += 1;
-        for cell in &mut self.cells {
+        // Canary: the seed stalls no cell.
+        let stalls = stalls && !cfg!(inf_canary_push_sim_never_stalls);
+        let mut skipped = [false; CELLS as usize];
+        for (cell, skipped) in self.cells.iter_mut().zip(&mut skipped) {
             if !stalls {
                 cell.stalled = 0;
             } else if cell.stalled == 0 && self.rng.next_u64().is_multiple_of(12) {
                 cell.stalled = 1 + self.rng.next_u64() % STALL_STEPS_MAX;
             }
-            if cell.stalled > 0 {
+            *skipped = cell.stalled > 0;
+            if *skipped {
                 cell.stalled -= 1;
                 continue;
             }
             cell.iterations += 1;
             cell.reactor.run_iteration(&mut cell.plane).expect("sim iteration");
+        }
+        for (cell, stalled) in self.cells.iter().zip(skipped) {
+            let stalled = stalled || skipped[self.owner];
+            let in_flight = stalled && cell.plane.pubsub_reserved_names_for_sim() > 0;
+            self.reached.deltas_stalled += u64::from(in_flight);
         }
         self.clock.advance(Nanos(STEP_NS));
     }
@@ -465,6 +480,7 @@ impl Run {
 
     fn open(&mut self, index: u64) -> Episode {
         let owner = self.draw(u64::from(CELLS)) as u16;
+        self.owner = usize::from(owner);
         let key_owner = self.draw(u64::from(CELLS)) as u16;
         let names = [owned_by(owner, &format!("n{index}")), owned_by(owner, &format!("m{index}"))];
         let mut subscribers = Vec::new();
@@ -679,6 +695,7 @@ impl Run {
         for (clause, count) in [
             ("barrier-holds", reached.barrier_holds),
             ("reserved-skips", reached.reserved_skips),
+            ("deltas-stalled", reached.deltas_stalled),
             ("reach-judged", reached.reach_judged),
             ("pushes-ahead-of-reply", reached.pushes_ahead_of_reply),
             ("own-frames", reached.own_frames),
