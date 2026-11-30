@@ -2577,3 +2577,36 @@ fn a_subscribe_behind_a_publish_takes_no_own_frame_like_redis() {
     }
     assert!(failures.is_empty(), "push order differs from Redis:\n{}", failures.join("\n"));
 }
+
+/// Two subscribers of one channel on one cell, as `NUMSUB` and a `PUBLISH` count them.
+fn two_subscribers_of_one_cell(server: &TcpStream, channel: &str) -> (Vec<u8>, Vec<u8>) {
+    let mut first = sibling(server);
+    let cell = cell_of(&mut first);
+    let mut second = on_cell(server, cell);
+    for subscriber in [&mut first, &mut second] {
+        let reply = cmd(subscriber, &mut Vec::new(), &["SUBSCRIBE", channel]);
+        assert!(reply.ends_with(b":1\r\n"), "a confirmation");
+    }
+    let mut asker = sibling(server);
+    let numsub = cmd(&mut asker, &mut Vec::new(), &["PUBSUB", "NUMSUB", channel]);
+    let count = cmd(&mut asker, &mut Vec::new(), &["PUBLISH", channel, "x"]);
+    (numsub, count)
+}
+
+/// The compatibility matrix's `PUBSUB` note, at the topology it speaks of: a channel's `NUMSUB`
+/// counts the cells that hold a subscriber, where `PUBLISH` counts the subscribers and Redis
+/// counts them for both. The deviation is M4.5-S51's, which inverts this test.
+#[test]
+fn numsub_counts_cells_as_the_matrix_says() {
+    const MATRIX: &str = include_str!("../../../docs/compat-matrix.md");
+    let row = MATRIX.lines().find(|line| line.starts_with("| `PUBSUB` |")).expect("its row");
+    assert!(row.contains("NUMSUB counts each cell that holds a subscriber once"), "{row}");
+    let Some((_node_guard, node)) = infinityd(2, scratch_base()) else {
+        eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+        return;
+    };
+    let (_oracle_guard, oracle) = oracle();
+    let read = |counted: u64| format!("*2\r\n$6\r\nnumsub\r\n:{counted}\r\n").into_bytes();
+    assert_eq!(two_subscribers_of_one_cell(&oracle, "numsub"), (read(2), b":2\r\n".to_vec()));
+    assert_eq!(two_subscribers_of_one_cell(&node, "numsub"), (read(1), b":2\r\n".to_vec()));
+}

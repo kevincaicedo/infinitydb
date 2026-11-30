@@ -8807,7 +8807,7 @@ fn cross_cell_self_publish_reply_precedes_push() {
     want.extend(push_message(&ch, b"selfmsg"));
     read_exactly(&mut c, &want);
     // Channel and pattern frames both ride the reply: message, then
-    // pmessage, after the count — Redis order (ADR-0010 §5).
+    // pmessage, after the count — Redis order (ADR-0218 D10).
     c.write_all(&cmd(&[b"PSUBSCRIBE", b"ch:*"])).expect("write");
     read_exactly(&mut c, b">3\r\n$10\r\npsubscribe\r\n$4\r\nch:*\r\n:2\r\n");
     c.write_all(&cmd(&[b"PUBLISH", &ch, b"both"])).expect("write");
@@ -11708,6 +11708,38 @@ fn publish_then_subscribe_reds(node: &Node, owner: u16) -> Vec<String> {
         }
     }
     reds
+}
+
+/// A `SUBSCRIBE` behind another cell's `GET` waits at the barrier: `INFO stats` counts it for the
+/// cell that held it and, on every cell, for the node.
+#[test]
+fn a_held_subscribe_is_counted_for_its_cell_and_the_node() {
+    let node = Node::start(2);
+    let mut client = conn_on_cell(&node, 0);
+    let key = channel_for_cell(2, 1);
+    let mut pipeline = cmd(&[b"GET", &key]);
+    pipeline.extend(cmd(&[b"SUBSCRIBE", b"held"]));
+    client.write_all(&pipeline).expect("write");
+    read_exactly(&mut client, b"$-1\r\n*3\r\n$9\r\nsubscribe\r\n$4\r\nheld\r\n:1\r\n");
+    for (cell, held) in [(0, 1), (1, 0)] {
+        let mut probe = conn_on_cell(&node, cell);
+        let want = [
+            format!("pubsub_barrier_holds_cell:{held}\r\n"),
+            "pubsub_barrier_holds:1\r\n".to_string(),
+            "pubsub_reserved_skips_cell:0\r\n".to_string(),
+            "pubsub_reserved_skips:0\r\n".to_string(),
+        ];
+        // A peer's count is its last publication's, so the probe reads until it is.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let info = info_text(&mut probe, b"stats");
+            if want.iter().all(|line| info.contains(line)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "cell {cell}: {info}");
+        }
+    }
+    node.stop();
 }
 
 /// Another cell owning the channel, the publish and the subscription's delta reach the owner in

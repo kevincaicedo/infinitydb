@@ -391,7 +391,9 @@ pub static DECLARED: &[Declared] = &[
         "PUBSUB",
         Status::Partial,
         "M1",
-        "SHARDCHANNELS / SHARDNUMSUB arrive with sharded pub/sub (M3 cut line)",
+        "NUMSUB counts each cell that holds a subscriber once: two subscribers of a channel on one \
+         cell read 1, Redis 2 (M4.5-S51, at the latest 2026-12-31); SHARDCHANNELS / SHARDNUMSUB \
+         arrive with sharded pub/sub (M3 cut line)",
     ),
     d(
         "INF.NS",
