@@ -165,7 +165,7 @@ fn both(
 const SITES_MAX: u32 = 8;
 
 /// The order of a write's refusals (ADR-0169 D1): the site whose replacement
-/// takes the plan's bytes past the body cap is `TooLarge` there, ahead of a
+/// takes the planned bytes past the body cap is `TooLarge` there, ahead of a
 /// later site's own error. `ahead` holds that site first, `behind` the erring
 /// one, each write's cap its document's own length; with the cap away `ahead`
 /// answers `error` too, so the row holds the order and not the fixture.
