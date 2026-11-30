@@ -30,7 +30,7 @@ use inf_log::{
     BootDirs, Due, FRAME_ALIGN, FillSource, FrameBarrier, FrameBuilder, FrameId, FramePlan,
     FsyncClass, FsyncTicket, GroupCommit, Hold, IdxSidecarMeta, LedgerClass, LogGeometry, Lsn,
     MutationEffect, NsId, RecordView, SealPlan, SealedDisposal, SegmentRotor, StagingRing,
-    ZERO_FILL_SLICE_BYTES, build_recycle_sentinel,
+    SyncAsker, ZERO_FILL_SLICE_BYTES, build_recycle_sentinel,
 };
 use inf_runtime::{
     Cancelled, ClassCounters, ClassSlice, CompletionToken, DeviceBudget, DeviceModel, IoClass,
@@ -1647,7 +1647,7 @@ impl<F: SegmentFs> DurableCell<F> {
         self.acks_last_sec = self.acks_gated - self.tick_acks_prev;
         self.tick_acks_prev = self.acks_gated;
         self.check_barrier_class_tripwire();
-        self.commit.note_everysec_tick();
+        self.commit.owe_through_now(SyncAsker::Tick);
     }
 
     /// The stop drain's final sync (ADR-0199 D3): the everysec tick's
@@ -1657,7 +1657,7 @@ impl<F: SegmentFs> DurableCell<F> {
     /// whose every queued byte is under an entry in flight owes nothing new,
     /// and that entry is the final sync; a clean one is free (counted idle).
     pub fn request_final_sync(&mut self) {
-        self.commit.note_everysec_tick();
+        self.commit.owe_through_now(SyncAsker::Stop);
     }
 
     /// `Ok` when nothing durable is in motion: nothing staged, no frame in

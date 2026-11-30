@@ -940,7 +940,7 @@ ops or sockets. The plane translates (choreography table in ADR-0013 D2 and
 the module docs; `inf-server` adopts it at S08):
 
 - Inputs: `note_staged(FsyncClass{Everysec,Always})` (EXECUTE),
-  `note_everysec_tick()` (plane-armed injected timer — idle ticks free;
+  `owe_through_now(Tick)` (plane-armed injected timer — idle ticks free;
   a tick over staged records is never idle),
   `register_seal_fsync(SealHandoff)` (deferred rotation, ADR-0013 D4).
 - LOG: `frame_plan(..)` before the seal (a `Wait(hold)` holds the frame,
@@ -2281,7 +2281,7 @@ durable-state corruption** (an ack for a byte that was never fsync-covered).
 | 1.8 | done-prefix advance: watermark only moves through contiguous `done && !failed` front entries | A failed/pending entry must freeze everything behind it (fsyncgate) | by-construction (loop breaks on `!done \|\| failed`) commit.rs:549–556 | keep |
 | 1.9 | `register_completion_fsync`: `always_discharged_at_written()` before issuing | A completion-issued sync that does not cover an owed `always` record acks it early | `debug_assert!` commit.rs:477 (guarded by `completion_fsync_due` at call site) | keep — call-site predicate is the real guard; debug_assert is the pair |
 | 1.10 | `with_sync_pipeline`: `bound ∈ 1..=2` — the pipeline is bounded, never a queue (L3) | An unbounded in-flight sync count is the batch=1.0 disease reborn | `assert!` **release** commit.rs:230 | keep (per-construction) |
-| 1.11 | `note_everysec_tick`: a tick over a clean ledger (queued = durable, nothing staged) issues no sync (`idle_ticks`); a tick whose every queued byte is under the coverage tail, with nothing staged, owes nothing (`covered_ticks`); a record still in the staging builder (a held frame: fill, group hold, extent barrier, `NextNotReady`) is dirty (the ledger's staged facts, cleared by `note_frame_queued`) | A sync on a clean tick is wasted device work, not a correctness bug | by construction (the due's target, ADR-0199) | keep |
+| 1.11 | `owe_through_now`: a tick over a clean ledger (queued = durable, nothing staged) issues no sync (`idle_ticks`); a tick whose every queued byte is under the coverage tail, with nothing staged, owes nothing (`covered_ticks`); a record still in the staging builder (a held frame: fill, group hold, extent barrier, `NextNotReady`) is dirty (the ledger's staged facts, cleared by `note_frame_queued`) | A sync on a clean tick is wasted device work, not a correctness bug | by construction (the due's target, ADR-0199) | keep |
 | 1.12 | `register_prealloc_barrier`: coverage-neutral — enters at the current coverage tail, never advances past real data | A dir sync that claimed data coverage would advance the watermark past unfsynced frames | by-construction (copies tail `covers_*`) commit.rs:386–394; pinned by `prealloc_barrier_is_coverage_neutral` test | keep |
 
 **Verdict:** exceptionally well-asserted machine (32 `assert!` / 34

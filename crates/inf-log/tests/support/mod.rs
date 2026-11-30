@@ -530,7 +530,7 @@ impl CellPlane for DurablePlane {
 
     fn on_timer<'n>(&mut self, cx: &mut LoopCx<'_>, notice: &'n TimerNotice) -> TimerOutcome<'n> {
         assert_eq!(notice.arm().position(), self.everysec_owner.position(), "the everysec owner");
-        self.commit.note_everysec_tick();
+        self.commit.owe_through_now(inf_log::SyncAsker::Tick);
         let deadline = cx.now + Nanos::from_secs(1);
         let next = cx.timers().successor(notice, deadline).expect("armed");
         TimerOutcome::Successor(next)

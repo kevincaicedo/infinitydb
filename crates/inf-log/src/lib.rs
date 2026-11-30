@@ -59,8 +59,8 @@ pub use ckpt::{
 };
 pub use commit::{
     CommitStats, Due, ExtentRegistration, ExtentSync, FrameBarrier, FrameId, FramePlan,
-    FrameQueued, FsyncClass, FsyncTicket, GroupCommit, Hold, LedgerClass, SealPlan, SyncReason,
-    WrittenFrame,
+    FrameQueued, FsyncClass, FsyncTicket, GroupCommit, Hold, LedgerClass, SealPlan, SyncAsker,
+    SyncReason, WrittenFrame,
 };
 pub use effect::MutationEffect;
 pub use flush::{
