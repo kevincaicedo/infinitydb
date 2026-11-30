@@ -1650,6 +1650,37 @@ ordered_rows=(
   # Planted, it sends none, and a waiting worker sleeps with the message
   # queued.
   "inf_canary_post_rings_no_wake loom inf-foundation loom_the_worker_never_waits_with_a_job_published_or_a_message_queued LOST_WAKE:"
+  # A subscribe-family command's place in the pipeline (ADR-0218 D1), on the rig's frozen cells and
+  # on two cells' sockets: the bytes of the subscriber's wire and the publisher's counts. Planted,
+  # `effective_at_dispatch` is every effective point the decision replaced, and each other plant one
+  # step of the order taken early, late or not at all; `sim_never_stalls` and `skips_uncounted` take
+  # an engagement away, which the scenario's clause for it reports.
+  "inf_canary_push_await_without_delta crate-test inf-server lib a_subscription_that_sends_no_delta_is_answered wire.complete: every command is answered"
+  "inf_canary_push_await_without_delta m45-push-order wire.complete"
+  "inf_canary_push_confirm_before_ack crate-test inf-server lib a_publish_run_after_a_confirmation_reaches_the_subscriber order.reach_after_confirm: a publish run after the confirmation"
+  "inf_canary_push_confirm_before_ack m45-push-order order.reach_after_confirm"
+  "inf_canary_push_confirm_queued crate-test inf-server lib a_fan_behind_the_deltas_ack_channel_resp2 the confirmation alone"
+  "inf_canary_push_confirm_queued m45-push-order order.confirm_first"
+  "inf_canary_push_effective_at_dispatch crate-test inf-server lib subscribe_behind_a_frozen_get_cross_cell_resp2 nothing precedes the GET's reply"
+  "inf_canary_push_effective_at_dispatch crate-test inf-server lib unsubscribe_amid_a_publisher_channel_resp2 no push ordered after the unsubscribe precedes it"
+  "inf_canary_push_effective_at_dispatch crate-test inf-server test:node_e2e pipelined_subscribe_behind_a_publish_takes_no_own_frame of 4 legs differ from Redis"
+  "inf_canary_push_effective_at_dispatch m45-push-order order.after_earlier"
+  "inf_canary_push_flushing_confirm_dropped crate-test inf-server lib a_half_closed_peer_is_written_the_confirmation_it_waits_for the half-closed peer's confirmation"
+  "inf_canary_push_flushing_confirm_dropped crate-test inf-server lib a_peer_half_closed_inside_its_window_is_written_the_confirmation the half-closed peer's confirmation"
+  "inf_canary_push_hold_behind_pending crate-test inf-server lib a_push_to_a_confirmed_subscription_precedes_a_later_frozen_get order.no_hold: written at once"
+  "inf_canary_push_hold_behind_pending m45-push-order order.no_hold"
+  "inf_canary_push_leave_always_empties crate-test inf-server lib a_transition_is_judged_over_the_list_and_the_reserved_set while B's reservation stands"
+  "inf_canary_push_leave_always_empties m45-push-order order.reach_after_confirm"
+  "inf_canary_push_no_barrier crate-test inf-server lib replies_and_confirmations_leave_in_command_order wire.reply_order: no confirmation precedes"
+  "inf_canary_push_no_barrier m45-push-order wire.reply_order"
+  "inf_canary_push_self_direct crate-test inf-server lib a_subscriber_reads_its_own_publish_after_the_count order.self_after_reply: the own frame follows its count"
+  "inf_canary_push_self_direct m45-push-order order.self_after_reply"
+  "inf_canary_push_sim_never_stalls m45-push-order deltas-stalled"
+  "inf_canary_push_skips_uncounted m45-push-order reserved-skips"
+  "inf_canary_push_unsub_at_dispatch crate-test inf-server lib unsubscribe_amid_a_publisher_channel_resp2 no push ordered after the unsubscribe precedes it"
+  "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point"
+  "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"
+  "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
   # behind the QUIT run.
   "inf_canary_quit_keeps_queue m0-capacity post-quit-ran --close-leg deferred-quit"

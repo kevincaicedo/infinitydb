@@ -24,22 +24,6 @@ impl Staging<'_> {
     }
 }
 
-/// What a parsing slot's replies are written into: an open slot's `out`, or
-/// a closing or draining parser's recycled sink, discarded at the entry's
-/// end.
-enum Sink<'a> {
-    Out(&'a mut ReplyStream),
-    Dropped(&'a mut ReplyStream),
-}
-
-impl Sink<'_> {
-    fn stream(&mut self) -> &mut ReplyStream {
-        match self {
-            Sink::Out(out) | Sink::Dropped(out) => out,
-        }
-    }
-}
-
 /// Where a reply PARSE writes goes: `Out`, the one borrow of the slot's
 /// output PARSE takes, when the pump owes the connection nothing; else
 /// `Owed`, behind the replies owed before it.
@@ -62,58 +46,22 @@ impl ParseInto<'_> {
     /// the connection a reply or a command of this buffer deferred, else
     /// the sink. Returns it beside the queue the entry fills.
     fn route(&mut self) -> (ReplyRoute<'_>, &mut Vec<Queued>) {
-        let route = if self.pump_busy || !self.deferred.is_empty() {
-            ReplyRoute::Owed
-        } else {
-            ReplyRoute::Out(self.sink.stream())
+        let owed = self.pump_busy || !self.deferred.is_empty();
+        let route = match &mut self.sink {
+            Sink::Out(out) | Sink::Dropped(out) if !owed => ReplyRoute::Out(out),
+            Sink::Out(_) | Sink::Dropped(_) | Sink::Owed => ReplyRoute::Owed,
         };
         (route, &mut self.deferred)
     }
-}
 
-/// PARSE's one match on an entry's slot (ADR-0196 D1, D2, A1.1): the
-/// parser and the sink of a slot that holds one, and whether it is a
-/// draining slot's; `None` for a slot that releases the entry. An active or
-/// half-closed slot writes into its `out`, and its received buffer stores
-/// `timeout`'s clock (ADR-0193 D2); a closing or draining parser renders
-/// into a recycled sink, made by `make_sink`.
-fn parse_target<'s>(
-    slot: &'s mut ConnSlot,
-    dropped_out: &'s mut Option<ReplyStream>,
-    now: Nanos,
-    make_sink: impl FnOnce() -> ReplyStream,
-) -> Option<(&'s mut ConnParser, Sink<'s>, bool)> {
-    // Canary: PARSE releases a `Peer` entry unparsed, flushing or closing.
-    #[cfg(inf_canary_closing_inbox_released)]
-    if let ConnSlot::Flushing { .. } | ConnSlot::Closing { .. } = slot {
-        return None;
-    }
-    // Canary: PARSE releases a draining `Peer` entry unparsed.
-    #[cfg(inf_canary_draining_releases_held_entry)]
-    if let ConnSlot::Draining { .. } = slot {
-        return None;
-    }
-    match slot {
-        ConnSlot::Active { link, parser, .. }
-        | ConnSlot::Flushing {
-            link,
-            stream: PeerStream::Ended { by: ClosedBy::Peer { parser, .. } },
-        } => {
-            link.touch(now);
-            Some((parser, Sink::Out(&mut link.out), false))
-        }
-        ConnSlot::Closing { by: ClosedBy::Peer { parser, .. } } => {
-            Some((parser, Sink::Dropped(dropped_out.insert(make_sink())), false))
-        }
-        ConnSlot::Draining { by: ClosedBy::Peer { parser, .. } } => {
-            Some((parser, Sink::Dropped(dropped_out.insert(make_sink())), true))
-        }
-        ConnSlot::Flushing {
-            stream: PeerStream::Open | PeerStream::Ended { by: ClosedBy::Plane },
-            ..
-        }
-        | ConnSlot::Closing { by: ClosedBy::Plane }
-        | ConnSlot::Draining { by: ClosedBy::Plane } => None,
+    /// Canary: the reply is written into the lent output whatever the route.
+    #[cfg(inf_canary_parse_reply_around_queue)]
+    fn around_queue(&mut self) -> (ReplyRoute<'_>, &mut Vec<Queued>) {
+        let route = match &mut self.sink {
+            Sink::Out(out) | Sink::Dropped(out) => ReplyRoute::Out(out),
+            Sink::Owed => ReplyRoute::Owed,
+        };
+        (route, &mut self.deferred)
     }
 }
 
@@ -253,17 +201,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let (commands, draining) = {
             let mut conns = self.shared.conns.borrow_mut();
             let Some(conn) = conns.get_mut(key) else { return 0 };
-            // While the pump is not parked it owns the connection's
-            // order: every command defers behind what it holds.
-            let pump_busy = !conn.pump_parked;
-            let now = cx.now;
-            let Conn { cx: conn_cx, slot, .. } = &mut *conn;
             let make_sink = || ReplyStream::new(self.shared.take_reply_buf());
-            let Some((parser, sink, draining)) =
-                parse_target(slot, &mut dropped_out, now, make_sink)
-            else {
+            let Some(target) = conn.parse_sink(&mut dropped_out, cx.now, make_sink) else {
                 return 0;
             };
+            let ParseTarget { parser, cx: conn_cx, sink, pump_busy, draining } = target;
             let mut into = ParseInto { sink, pump_busy, deferred: Vec::new() };
             let data = &cx.pool.bytes(buf)[..len as usize];
             let parsed = self.parse_buffer(key, parser, conn_cx, &mut into, data, staging);
@@ -420,9 +362,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         if let Sink::Dropped(_) = into.sink {
             return;
         }
-        // Canary: the reply is written into `out` whatever the route.
         #[cfg(inf_canary_parse_reply_around_queue)]
-        let (route, deferred) = (ReplyRoute::Out(into.sink.stream()), &mut into.deferred);
+        let (route, deferred) = into.around_queue();
         #[cfg(not(inf_canary_parse_reply_around_queue))]
         let (route, deferred) = into.route();
         match route {
@@ -513,13 +454,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// One `Send` from a slot's staged output, when a send buffer is free
     /// and no send is in flight. The offer stores `timeout`'s clock.
     fn send_out(cx: &mut LoopCx<'_>, key: ConnKey, link: &mut Link) {
-        if link.out.is_empty() || link.send_inflight() {
+        if link.out_is_empty() || link.send_inflight() {
             return;
         }
         let Some(buf) = cx.pool.try_lease(LeaseKind::Send) else { return };
-        let n = link.out.len().min(cx.pool.buf_size());
-        cx.pool.bytes_mut(buf)[..n].copy_from_slice(&link.out.as_bytes()[..n]);
-        link.out.consume(n);
+        let unsent = link.unsent();
+        let n = unsent.len().min(cx.pool.buf_size());
+        cx.pool.bytes_mut(buf)[..n].copy_from_slice(&unsent[..n]);
+        link.sent(n);
         link.send_issued(cx.now);
         cx.push(IoOp::Send {
             fd: link.fd,
@@ -675,7 +617,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                 #[cfg(inf_canary_conn_owner_lost)]
                 if let Some(Some(pump)) = self.shared.with_conn(key, |conn| {
                     let sent = match &conn.slot {
-                        ConnSlot::Active { link, .. } => link.out.is_empty(),
+                        ConnSlot::Active { link, .. } => link.out_is_empty(),
                         ConnSlot::Flushing { .. }
                         | ConnSlot::Closing { .. }
                         | ConnSlot::Draining { .. } => false,
@@ -1226,7 +1168,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                         if let (ConnSlot::Closing { .. }, Some(fd)) = (&conn.slot, conn.closing_fd)
                         {
                             let mut link = Link::new(fd, 0);
-                            RespWriter::new(link.out.open(), Protocol::Resp2).simple("OK");
+                            link.test_reply(Protocol::Resp2).simple("OK");
                             Self::send_out(cx, key, &mut link);
                         }
                         return None;

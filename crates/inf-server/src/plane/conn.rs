@@ -129,12 +129,35 @@ pub(super) enum ConnSlot {
     Draining { by: ClosedBy },
 }
 
+impl ConnSlot {
+    fn link_mut(&mut self) -> Option<&mut Link> {
+        match self {
+            ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => Some(link),
+            ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => None,
+        }
+    }
+
+    /// The link a confirmation is written into: a flushing slot sends what
+    /// it owes (ADR-0196), a confirmation like any reply.
+    fn confirm_link(&mut self) -> Option<&mut Link> {
+        // Canary: a flushing slot's confirmation is dropped.
+        #[cfg(inf_canary_push_flushing_confirm_dropped)]
+        if let ConnSlot::Flushing { .. } = self {
+            return None;
+        }
+        self.link_mut()
+    }
+}
+
 /// What a slot that can still send holds: the descriptor, the staged
 /// replies and the inputs of the output cap and of `timeout`.
 pub(super) struct Link {
     pub(super) fd: RawFd,
     /// Staged reply bytes awaiting RESPOND, one reply opened at a time.
-    pub(super) out: ReplyStream,
+    /// Private to this file, so the writers are [`Conn::emit`],
+    /// [`Conn::confirm`], [`Conn::push`], the stream [`Conn::parse_sink`] lends PARSE, and a
+    /// test's [`Link::test_reply`] (ADR-0218 D1).
+    out: ReplyStream,
     /// One in-flight Send max: two outstanding sends on one socket have no
     /// kernel ordering guarantee. Written only by [`Link::send_issued`] and
     /// [`Link::send_completed`], which store `timeout`'s clock with it.
@@ -154,7 +177,11 @@ pub(super) struct Link {
     /// sequence; the pump emits each right after that publish's count
     /// reply (ADR-0101 D3/D4). Bounded by the in-flight window and empty
     /// for every connection that is not a self-subscribed publisher.
-    pub(super) self_push: Vec<(u64, Vec<u8>)>,
+    /// Written by [`ConnSlab::stash_self_push`].
+    self_push: Vec<(u64, Vec<u8>)>,
+    /// Canary: the pushes held behind the replies the pump owes.
+    #[cfg(inf_canary_push_hold_behind_pending)]
+    held_push: Vec<OwnedReply>,
 }
 
 impl Link {
@@ -167,11 +194,39 @@ impl Link {
             cob_kill_sent: false,
             last_active_ms: now_ms,
             self_push: Vec::new(),
+            #[cfg(inf_canary_push_hold_behind_pending)]
+            held_push: Vec::new(),
         }
     }
 
     fn bytes(&self) -> usize {
         self.out.capacity() + self.self_push.iter().map(|(_, f)| f.capacity() + 32).sum::<usize>()
+    }
+
+    /// The staged bytes, the ones RESPOND offers next first.
+    pub(super) fn unsent(&self) -> &[u8] {
+        self.out.as_bytes()
+    }
+
+    /// The first `n` staged bytes were offered to a send.
+    pub(super) fn sent(&mut self, n: usize) {
+        self.out.consume(n);
+    }
+
+    /// The staged bytes' count, which the output cap judges.
+    pub(super) fn out_len(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Whether nothing is staged.
+    pub(super) fn out_is_empty(&self) -> bool {
+        self.out.is_empty()
+    }
+
+    /// One staged reply, written outside the pump's order.
+    #[cfg(any(test, inf_canary_closing_slot_sends))]
+    pub(super) fn test_reply(&mut self, proto: Protocol) -> RespWriter<'_> {
+        RespWriter::new(self.out.open(), proto)
     }
 
     /// Whether a send of this slot's bytes is in flight.
@@ -348,6 +403,135 @@ pub(super) enum Emitted {
     Vacant,
 }
 
+/// What a parsing slot's replies are written into.
+pub(super) enum Sink<'a> {
+    /// An open slot's `out`, its pump owing the connection nothing.
+    Out(&'a mut ReplyStream),
+    /// An open slot's pump owes the connection a reply, so PARSE is lent no
+    /// output: what it would write queues behind that reply.
+    Owed,
+    /// A closing or draining parser's recycled sink, discarded at the
+    /// entry's end.
+    Dropped(&'a mut ReplyStream),
+}
+
+/// One inbox entry's parse: the slot's parser and context, the sink, and
+/// what PARSE asks of the slot beside them.
+pub(super) struct ParseTarget<'a> {
+    pub(super) parser: &'a mut ConnParser,
+    pub(super) cx: &'a mut ConnCx,
+    pub(super) sink: Sink<'a>,
+    /// The pump owes the connection a reply, or holds a command of it.
+    pub(super) pump_busy: bool,
+    /// The slot is draining: its entry is counted.
+    pub(super) draining: bool,
+}
+
+/// The confirm step's permit: [`ConnSlab::confirm`] alone makes one, from the
+/// barrier's receipt, so a registration enters the delivery lists only in the
+/// step that writes its confirmation (ADR-0218 D1).
+pub(crate) struct Confirming<'w> {
+    _drained: Drained<'w>,
+}
+
+impl Confirming<'_> {
+    /// A permit for a registry with no connection above it, or for a canary
+    /// that subscribes outside the confirm step.
+    #[cfg(any(test, inf_canary_push_effective_at_dispatch))]
+    pub(crate) fn over_no_window() -> Confirming<'static> {
+        Confirming { _drained: Drained::over_no_window() }
+    }
+}
+
+/// What one delivery frame is rendered into, opened only for a delivery
+/// target: in its connection's output by [`Conn::push`], or among the
+/// publisher's own frames by [`Receiver::hold_own`].
+pub(crate) struct MessageFrame<'a> {
+    out: &'a mut ReplyBuf,
+    proto: Protocol,
+}
+
+impl<'a> MessageFrame<'a> {
+    pub(crate) fn writer(self) -> RespWriter<'a> {
+        RespWriter::new(self.out, self.proto)
+    }
+}
+
+/// The publishing connection's own frames, held back to follow its publish's
+/// reply (ADR-0101 D3, D4), and the target's connection they are for.
+pub(super) struct SelfFrames {
+    conn: ConnKey,
+    frames: OpenReply,
+}
+
+impl SelfFrames {
+    pub(super) fn into_reply(self) -> OwnedReply {
+        self.frames.finish()
+    }
+}
+
+/// A delivery target with its own connection: what a delivery reads, and
+/// what it writes into, is that connection's and no other's.
+pub(super) struct Receiver<'c, 'w> {
+    conn: &'c mut Conn,
+    target: PushTarget<'w, ConnKey>,
+}
+
+impl<'c> Receiver<'c, '_> {
+    pub(super) fn slot(&self) -> &ConnSlot {
+        &self.conn.slot
+    }
+
+    pub(super) fn client_id(&self) -> u64 {
+        self.conn.cx.id
+    }
+
+    /// Whether this is the connection `key` names.
+    pub(super) fn is(&self, key: Option<ConnKey>) -> bool {
+        key == Some(self.target.conn())
+    }
+
+    /// Writes the push, at once: [`Conn::push`].
+    pub(super) fn push(self, write: impl FnOnce(MessageFrame<'_>)) -> Option<&'c mut Link> {
+        self.conn.push(self.target, write)
+    }
+
+    /// Adds a frame to the publisher's own, which ride its reply.
+    pub(super) fn hold_own(
+        self,
+        own: &mut Option<SelfFrames>,
+        write: impl FnOnce(MessageFrame<'_>),
+    ) {
+        let (conn, proto) = (self.target.conn(), self.conn.cx.proto);
+        let open = || SelfFrames { conn, frames: OpenReply::new(Vec::new()) };
+        let own = own.get_or_insert_with(open);
+        debug_assert!(own.conn == conn, "own frames are one connection's");
+        write(MessageFrame { out: own.frames.reply(), proto });
+    }
+}
+
+/// What a subscribe-family command's confirm step publishes.
+pub(super) enum ConfirmStep<'a> {
+    /// A subscription, every delta it sent acknowledged: its reserved names
+    /// become delivery targets. Its confirmations were rendered as its
+    /// context gained the names.
+    Subscribe { reservation: Reservation<ConnKey>, frames: &'a OwnedReply },
+    /// An unsubscription of `names`, `None` the bare form: the context and
+    /// the delivery lists drop them, before its deltas ship.
+    Unsubscribe { key: ConnKey, kind: SubKind, names: Option<&'a [&'a [u8]]> },
+}
+
+impl ConfirmStep<'_> {
+    /// The connection whose step this is: its reservation's, or the one that
+    /// leaves.
+    fn conn(&self) -> ConnKey {
+        match self {
+            ConfirmStep::Subscribe { reservation, .. } => reservation.conn(),
+            ConfirmStep::Unsubscribe { key, .. } => *key,
+        }
+    }
+}
+
 /// What a `Peer` run-out found (ADR-0196 D2, A1.1).
 pub(super) enum RunOut {
     /// A take completed since the slot entered its `Peer` state: the
@@ -376,10 +560,7 @@ impl Conn {
 
     /// The descriptor and staged output of a slot that can still send.
     pub(super) fn link_mut(&mut self) -> Option<&mut Link> {
-        match &mut self.slot {
-            ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => Some(link),
-            ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => None,
-        }
+        self.slot.link_mut()
     }
 
     /// The pump's emit: `Written` where `out` lives, else `Dropped`.
@@ -387,9 +568,138 @@ impl Conn {
         match self.link_mut() {
             Some(link) => {
                 link.out.emit(reply);
+                #[cfg(inf_canary_push_hold_behind_pending)]
+                for held in core::mem::take(&mut link.held_push) {
+                    link.out.emit(&held);
+                }
                 Emitted::Written
             }
             None => Emitted::Dropped,
+        }
+    }
+
+    /// A subscribe-family command's confirm step (ADR-0218 D1): its
+    /// registrations change and its confirmations enter `out`, with no
+    /// suspension between them. So no push of a subscription precedes its
+    /// confirmation, and a publish that missed an ended one is ordered after
+    /// its `unsubscribe`. A slot that cannot send drops the confirmations.
+    /// Returns the names that went 1→0 on the cell.
+    fn confirm(
+        &mut self,
+        permit: &Confirming<'_>,
+        registry: &mut PubSubCell<ConnKey>,
+        step: ConfirmStep<'_>,
+    ) -> (Emitted, SubNotes) {
+        match step {
+            ConfirmStep::Subscribe { reservation, frames } => {
+                registry.commit(reservation, permit);
+                match self.slot.confirm_link() {
+                    Some(_) => (self.emit(frames), SubNotes::new()),
+                    None => (Emitted::Dropped, SubNotes::new()),
+                }
+            }
+            ConfirmStep::Unsubscribe { key, kind, names } => {
+                let mut dropped = OpenReply::new(Vec::new());
+                let (out, emitted) = match self.slot.confirm_link() {
+                    Some(link) => (link.out.open(), Emitted::Written),
+                    None => (dropped.reply(), Emitted::Dropped),
+                };
+                let mut notes = SubNotes::new();
+                for (name, removed) in pubsub::apply_unsubscribe(names, kind, &mut self.cx, out) {
+                    if removed && registry.leave(kind, &name, key) {
+                        notes.push((kind, name, -1));
+                    }
+                }
+                (emitted, notes)
+            }
+        }
+    }
+
+    /// PARSE's one match on an entry's slot (ADR-0196 D1, D2, A1.1): the
+    /// parser and the sink of a slot that holds one, `None` for a slot that
+    /// releases the entry. An active or half-closed slot lends its `out`
+    /// only while its pump is parked, owing nothing, and its received buffer
+    /// stores `timeout`'s clock (ADR-0193 D2); a closing or draining parser
+    /// renders into a recycled sink, made by `make_sink`.
+    pub(super) fn parse_sink<'a>(
+        &'a mut self,
+        dropped_out: &'a mut Option<ReplyStream>,
+        now: Nanos,
+        make_sink: impl FnOnce() -> ReplyStream,
+    ) -> Option<ParseTarget<'a>> {
+        // Canary: PARSE releases a `Peer` entry unparsed, flushing or closing.
+        #[cfg(inf_canary_closing_inbox_released)]
+        if let ConnSlot::Flushing { .. } | ConnSlot::Closing { .. } = self.slot {
+            return None;
+        }
+        // Canary: PARSE releases a draining `Peer` entry unparsed.
+        #[cfg(inf_canary_draining_releases_held_entry)]
+        if let ConnSlot::Draining { .. } = self.slot {
+            return None;
+        }
+        // While the pump is not parked it owns the connection's order:
+        // every command defers behind what it holds.
+        let pump_busy = !self.pump_parked;
+        let (parser, sink, draining) = match &mut self.slot {
+            ConnSlot::Active { link, parser, .. }
+            | ConnSlot::Flushing {
+                link,
+                stream: PeerStream::Ended { by: ClosedBy::Peer { parser, .. } },
+            } => {
+                link.touch(now);
+                // Canary: the output is lent whatever the pump owes.
+                let lent = !pump_busy || cfg!(inf_canary_parse_reply_around_queue);
+                (parser, if lent { Sink::Out(&mut link.out) } else { Sink::Owed }, false)
+            }
+            ConnSlot::Closing { by: ClosedBy::Peer { parser, .. } } => {
+                (parser, Sink::Dropped(dropped_out.insert(make_sink())), false)
+            }
+            ConnSlot::Draining { by: ClosedBy::Peer { parser, .. } } => {
+                (parser, Sink::Dropped(dropped_out.insert(make_sink())), true)
+            }
+            ConnSlot::Flushing {
+                stream: PeerStream::Open | PeerStream::Ended { by: ClosedBy::Plane },
+                ..
+            }
+            | ConnSlot::Closing { by: ClosedBy::Plane }
+            | ConnSlot::Draining { by: ClosedBy::Plane } => return None,
+        };
+        Some(ParseTarget { parser, cx: &mut self.cx, sink, pump_busy, draining })
+    }
+
+    /// The one push writer (ADR-0218 D1): one frame into an active slot's
+    /// output, at once, whatever reply a later command is owed. Called for a
+    /// [`Receiver`], so `self` is its target's connection. Returns the link
+    /// written, whose output cap the caller enforces; a push is written into
+    /// no other state (ADR-0196 D4).
+    fn push(
+        &mut self,
+        _: PushTarget<'_, ConnKey>,
+        write: impl FnOnce(MessageFrame<'_>),
+    ) -> Option<&mut Link> {
+        let proto = self.cx.proto;
+        match &mut self.slot {
+            ConnSlot::Active { link, .. } => {
+                // Canary: the push waits behind the replies the pump owes.
+                #[cfg(inf_canary_push_hold_behind_pending)]
+                if !self.pump_parked {
+                    let mut held = OpenReply::new(Vec::new());
+                    write(MessageFrame { out: held.reply(), proto });
+                    link.held_push.push(held.finish());
+                    return Some(link);
+                }
+                write(MessageFrame { out: link.out.open(), proto });
+                Some(link)
+            }
+            // Canary: the delivery is written into a flushing slot.
+            #[cfg(inf_canary_flushing_takes_delivery)]
+            ConnSlot::Flushing { link, .. } => {
+                write(MessageFrame { out: link.out.open(), proto });
+                Some(link)
+            }
+            #[cfg(not(inf_canary_flushing_takes_delivery))]
+            ConnSlot::Flushing { .. } => None,
+            ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => None,
         }
     }
 
@@ -514,7 +824,7 @@ impl Conn {
         #[cfg(inf_canary_mark_applied_late)]
         if self.late_mark
             && let ConnSlot::Active { link, .. } = &self.slot
-            && link.out.is_empty()
+            && link.out_is_empty()
             && !link.send_inflight
             && self.pump_parked
         {
@@ -527,7 +837,7 @@ impl Conn {
             PeerStream::Open | PeerStream::Ended { by: ClosedBy::Plane } => true,
             PeerStream::Ended { by: ClosedBy::Peer { .. } } => false,
         };
-        if !no_parser || !link.out.is_empty() || link.send_inflight || !self.pump_parked {
+        if !no_parser || !link.out_is_empty() || link.send_inflight || !self.pump_parked {
             return None;
         }
         let fd = link.fd;
@@ -670,6 +980,8 @@ impl Conn {
             cob_kill_sent: _,
             last_active_ms,
             self_push: _,
+            #[cfg(inf_canary_push_hold_behind_pending)]
+                held_push: _,
         } = link;
         let stalled = clock.now < clock.stall_end;
         let unoffered = !out.is_empty() && !*send_inflight;
@@ -881,6 +1193,55 @@ impl<T: DrainingEntry> ConnSlab<T> {
 }
 
 impl ConnSlab<Conn> {
+    /// The delivery target's own connection, `None` where its slot is vacant
+    /// or another generation's.
+    pub(super) fn receiver<'c, 'w>(
+        &'c mut self,
+        target: PushTarget<'w, ConnKey>,
+    ) -> Option<Receiver<'c, 'w>> {
+        let conn = self.get_mut(target.conn())?;
+        Some(Receiver { conn, target })
+    }
+
+    /// Stashes the publisher's own frames of remote publish `seq`, which
+    /// the pump emits after that publish's reply (ADR-0101 D3). A slot that
+    /// cannot send, or that is gone, gives the frames back.
+    pub(super) fn stash_self_push(&mut self, seq: u64, own: SelfFrames) -> Option<Vec<u8>> {
+        let SelfFrames { conn, frames } = own;
+        let frames = frames.finish().into_bytes();
+        match self.get_mut(conn).and_then(Conn::link_mut) {
+            Some(link) => {
+                link.self_push.push((seq, frames));
+                None
+            }
+            None => Some(frames),
+        }
+    }
+
+    /// A subscribe-family command's confirm step, on the connection it names:
+    /// [`Conn::confirm`]. A vacant slot's reservation ends here, so none
+    /// stands for a connection that left ahead of its step: its 1→0 deltas
+    /// are the caller's to ship.
+    pub(super) fn confirm(
+        &mut self,
+        drained: Drained<'_>,
+        registry: &mut PubSubCell<ConnKey>,
+        step: ConfirmStep<'_>,
+    ) -> (Emitted, SubNotes) {
+        if let Some(conn) = self.get_mut(step.conn()) {
+            return conn.confirm(&Confirming { _drained: drained }, registry, step);
+        }
+        let notes = match step {
+            ConfirmStep::Subscribe { reservation, .. } => {
+                let kind = reservation.kind();
+                let names = registry.abandon(reservation).into_iter();
+                names.map(|name| (kind, name, -1)).collect()
+            }
+            ConfirmStep::Unsubscribe { .. } => SubNotes::new(),
+        };
+        (Emitted::Vacant, notes)
+    }
+
     /// `Closed` on `key`: the slot's move from `Closing` into `Draining`,
     /// counted here, its one way in. Returns whether the slot moved; a
     /// stale or vacant key moves nothing.

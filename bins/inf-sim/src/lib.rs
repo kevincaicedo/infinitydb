@@ -74,6 +74,7 @@ pub mod nsddl;
 pub mod nsdrop;
 pub mod nslifetimes;
 pub mod pressure;
+pub mod push_order;
 pub mod recovery;
 pub mod resp;
 pub mod sidecar;
@@ -102,6 +103,7 @@ pub use nsddl::{NsDdlRaceReport, run_ns_ddl_race_scenario};
 pub use nsdrop::{DropCut, NsDropWindowReport, run_ns_drop_window_scenario};
 pub use nslifetimes::{LifetimesLeg, NsLifetimesReport, run_ns_lifetimes_scenario};
 pub use pressure::{PressureLeg, PressureReport, PressureScenario, run_pressure_scenario};
+pub use push_order::{PushOrderReport, run_push_order_scenario};
 pub use recovery::{
     RecoveryReport, RecoveryScenario, SealCensus, SeedClass, SpecVariant, run_recovery_scenario,
 };
@@ -158,6 +160,7 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::single("m4-extent-window").with_leg(Leg::ExtentWindow),
     ScenarioRow::single("m45-backfill"),
     ScenarioRow::single("m45-sidecar"),
+    ScenarioRow::sweeps("m45-push-order"),
     ScenarioRow::single("m1-pub-cross").with_default_leg(LegValue::PubTarget(PubTarget::Next)),
 ];
 
