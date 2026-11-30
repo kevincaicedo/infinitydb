@@ -74,21 +74,6 @@ pub(crate) fn dict_region_span(dict: &[u8], id: usize) -> Option<(usize, usize)>
     Some((off + 2, off + 2 + len))
 }
 
-/// Find a key's id in a raw table region. O(table) — paid once per lookup
-/// on interned tapes, never on plain tapes.
-pub(crate) fn dict_region_find(dict: &[u8], key: &[u8]) -> Option<u16> {
-    let count = u16::from_le_bytes([*dict.first()?, *dict.get(1)?]) as usize;
-    let mut off = 2;
-    for id in 0..count {
-        let len = u16::from_le_bytes([dict[off], dict[off + 1]]) as usize;
-        if &dict[off + 2..off + 2 + len] == key {
-            return Some(id as u16);
-        }
-        off += 2 + len;
-    }
-    None
-}
-
 /// The largest intern table the format can name: the table count field
 /// and every `0xA9 id:u16` ref are `u16`, so 65 535 entries is the last
 /// representable table (review of 2026-08-30, F-L10-05 / C12).
@@ -326,7 +311,7 @@ pub fn uninterned_len(bytes: &[u8]) -> usize {
 /// shrink — interning can never cost bytes at rest.
 pub fn intern(plain: &[u8]) -> Option<Vec<u8>> {
     debug_assert!(
-        TapeDoc::from_bytes(plain).is_ok_and(|d| d.dict().is_empty()),
+        TapeDoc::from_bytes(plain).is_ok_and(|d| d.is_plain()),
         "intern takes validated plain tapes"
     );
     let body = &plain[HEADER_LEN..];
@@ -430,7 +415,7 @@ pub fn unintern_into(bytes: &[u8], out: &mut Vec<u8>) {
     let body_len = out.len() - HEADER_LEN;
     header::patch(out, 0, body_len as u32);
     debug_assert!(
-        TapeDoc::from_bytes(out).is_ok_and(|d| d.dict().is_empty()),
+        TapeDoc::from_bytes(out).is_ok_and(|d| d.is_plain()),
         "unintern output is a valid plain tape"
     );
     debug_assert_eq!(out.len(), plain_len);
@@ -501,13 +486,13 @@ mod tests {
         let interned = intern(&plain).expect("interns");
         let doc = TapeDoc::from_bytes(&interned).expect("validates");
         let crate::tape::ValueRef::Arr(arr) = doc.root_ref() else { panic!("array root") };
-        let crate::tape::ValueRef::Obj(first) = arr.index(0).expect("element") else {
+        let Some(crate::tape::ValueRef::Obj(first)) = arr.iter().next() else {
             panic!("object element")
         };
-        assert!(matches!(first.get(b"identifier"), Some(crate::tape::ValueRef::I64(0))));
-        let keys: Vec<_> = first.iter().map(|(k, _)| k.as_bytes().to_vec()).collect();
-        assert_eq!(keys, vec![b"identifier".to_vec(), b"display_name".to_vec()]);
-        assert!(first.get(b"missing").is_none());
+        let entries: Vec<_> = first.iter().map(|(k, v)| (k.as_bytes().to_vec(), v)).collect();
+        let keys: Vec<_> = entries.iter().map(|(key, _)| key.as_slice()).collect();
+        assert_eq!(keys, [b"identifier".as_slice(), b"display_name".as_slice()]);
+        assert!(matches!(entries[0].1, crate::tape::ValueRef::I64(0)));
     }
 
     #[test]
@@ -557,15 +542,13 @@ mod tests {
     fn plain_encoding_of_a_tabled_key_rejects() {
         let plain = wide(8);
         let interned = intern(&plain).expect("interns");
-        let doc = TapeDoc::from_bytes(&interned).expect("validates");
-        let dict_len = doc.dict().len();
+        TapeDoc::from_bytes(&interned).expect("validates");
         // Replace the LAST keyref with the plain encoding of table[0]
         // ("identifier", 10 bytes = fixstr 0x8A + bytes = 11 B vs 3 B ref);
         // splice keeps every container length consistent by rebuilding via
         // rewrite: simpler here — hand-splice and fix the two enclosing
         // lengths is brittle, so instead build a fresh doc that pairs one
         // ref with one plain occurrence of the same tabled key.
-        let _ = (doc, dict_len);
         let mut tail = Vec::new();
         tail.extend_from_slice(&1u16.to_le_bytes());
         tail.extend_from_slice(&10u16.to_le_bytes());
@@ -636,8 +619,8 @@ mod tests {
             "count field carries the full table"
         );
         assert_eq!(
-            dict_region_find(dict, format!("{:04x}", INTERN_TABLE_MAX - 1).as_bytes()),
-            Some(u16::MAX - 1),
+            dict_region_get(dict, INTERN_TABLE_MAX - 1),
+            Some(format!("{:04x}", INTERN_TABLE_MAX - 1).as_bytes()),
             "the last key holds the last representable id"
         );
     }

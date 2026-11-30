@@ -17,8 +17,9 @@ use inf_doc::limits::DEPTH_MAX;
 use inf_doc::model::{self, Value};
 use inf_doc::path::{EntryMeter, EvalLimits, compile, eval_located};
 use inf_doc::{
-    CanonicalDoc, DeltaDecodeError, DeltaOpcode, DocLimits, DocValue, JsonParser, TapeDoc, Written,
-    decode_apply_op, encode_apply_op, serialize_canonical_into,
+    CanonicalDoc, DeltaDecodeError, DeltaOpcode, DocLimits, JsonParser, MatchValue, SerializeOpts,
+    TapeDoc, Written, decode_apply_op, encode_apply_op, serialize_canonical_into,
+    serialize_into_bounded,
 };
 use proptest::prelude::*;
 
@@ -26,10 +27,24 @@ fn tape_of(json: &str) -> Vec<u8> {
     JsonParser::new().parse(json.as_bytes()).expect("test corpus parses")
 }
 
+/// One value's text, under a meter that refuses nothing.
+fn text_of(value: MatchValue<'_>) -> Vec<u8> {
+    let mut text = Vec::new();
+    serialize_into_bounded(
+        value,
+        &SerializeOpts::default(),
+        &mut text,
+        usize::MAX,
+        &mut EntryMeter::replay(),
+    )
+    .expect("no limit and a meter that refuses nothing");
+    text
+}
+
 fn json_of(idoc: &[u8]) -> String {
     let doc = TapeDoc::from_bytes(idoc).expect("apply output validates");
     let mut out = Vec::new();
-    serialize_canonical_into(DocValue::from(doc.root()), &mut out);
+    serialize_canonical_into(&doc, &mut out);
     String::from_utf8(out).expect("serializer emits UTF-8")
 }
 
@@ -873,9 +888,7 @@ fn arrpop_resolves_popped_values_via_value_at() {
     )
     .expect("pop succeeds");
     let MatchResult::Popped(at) = outcome.results[0] else { panic!("array match pops") };
-    let mut text = Vec::new();
-    inf_doc::serialize_into(doc.value_at(at).into(), &inf_doc::SerializeOpts::default(), &mut text);
-    assert_eq!(text, br#"{"k":"v"}"#);
+    assert_eq!(text_of(doc.value_at(at)), br#"{"k":"v"}"#);
     assert_eq!(
         json_of(outcome.document.as_ref().expect("edit applied").as_bytes()),
         r#"{"a":[1,3]}"#
@@ -1037,8 +1050,7 @@ fn contained_array_sites_answer_from_the_pre_image() {
     let doc = TapeDoc::from_bytes(&bytes).expect("validates");
     let popped = |result: &MatchResult| match result {
         MatchResult::Popped(at) => {
-            let mut text = Vec::new();
-            serialize_canonical_into(doc.value_at(*at).into(), &mut text);
+            let text = text_of(doc.value_at(*at));
             Some(String::from_utf8(text).expect("serializer emits UTF-8"))
         }
         other => {

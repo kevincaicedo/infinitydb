@@ -11,7 +11,7 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use inf_doc::path::{self, EntryMeter, EvalLimits, PathProgram, VisitEnd};
-use inf_doc::{DocValue, JsonParser, TapeDoc};
+use inf_doc::{JsonParser, MatchValue, TapeDoc};
 
 struct Row {
     name: &'static str,
@@ -44,22 +44,20 @@ fn fixture() -> String {
     )
 }
 
-fn scalar(value: DocValue<'_>) -> i64 {
-    let DocValue::I64(value) = value else {
+fn scalar(value: MatchValue<'_>) -> i64 {
+    let MatchValue::I64(value) = value else {
         panic!("fixture answers are integers");
     };
     value
 }
 
-fn verify(row: &Row, root: DocValue<'_>) {
-    let evaluation =
-        path::eval(&row.program, root.into(), &EvalLimits::default(), &mut EntryMeter::new())
-            .expect("complete walk");
-    let actual: Vec<_> =
-        evaluation.values().iter().map(|&value| scalar(DocValue::from(value))).collect();
+fn verify(row: &Row, root: MatchValue<'_>) {
+    let evaluation = path::eval(&row.program, root, &EvalLimits::default(), &mut EntryMeter::new())
+        .expect("complete walk");
+    let actual: Vec<_> = evaluation.values().iter().map(|&value| scalar(value)).collect();
     assert_eq!(actual, row.expected, "{} materialized answers", row.name);
     let mut visited = Vec::new();
-    let outcome = path::eval_visit(&row.program, root, u64::MAX, |value| {
+    let outcome = path::eval_visit(&row.program, root, u64::MAX, |value, _| {
         visited.push(scalar(value));
         ControlFlow::Continue(())
     });
@@ -71,7 +69,7 @@ fn verify(row: &Row, root: DocValue<'_>) {
 fn bench_path_eval(c: &mut Criterion) {
     let bytes = JsonParser::new().parse(fixture().as_bytes()).expect("fixture parses");
     let doc = TapeDoc::from_bytes(&bytes).expect("fixture validates");
-    let root = DocValue::from(doc.root());
+    let root = doc.root();
     let mut rows = rows();
     if std::env::var_os("INF_BENCH_PATH_CANARY").is_some() {
         rows[0].expected[0] = -1;
@@ -85,7 +83,7 @@ fn bench_path_eval(c: &mut Criterion) {
             b.iter(|| {
                 black_box(path::eval(
                     &row.program,
-                    black_box(root).into(),
+                    black_box(root),
                     &EvalLimits::default(),
                     &mut EntryMeter::new(),
                 ))
@@ -98,7 +96,7 @@ fn bench_path_eval(c: &mut Criterion) {
     for row in &rows {
         group.bench_function(row.name, |b| {
             b.iter(|| {
-                black_box(path::eval_visit(&row.program, black_box(root), u64::MAX, |value| {
+                black_box(path::eval_visit(&row.program, black_box(root), u64::MAX, |value, _| {
                     black_box(value);
                     ControlFlow::Continue(())
                 }))

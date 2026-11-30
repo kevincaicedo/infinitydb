@@ -11,7 +11,7 @@
 //!   (`freeze(morph(t)) == t`, the M4 demotion contract).
 //! - **Read layer** ([`MatchValue`] and its views): form-agnostic reads,
 //!   each loop of them charged to the command's meter (ADR-0217 D8), over
-//!   the raw cursors ([`DocValue`], [`ObjCursor`], [`ArrCursor`]).
+//!   raw cursors the crate keeps to itself.
 //! - **JSON text boundary** ([`JsonParser`] in, [`ser`] out — M3-S05/S06):
 //!   SIMD-assisted parse to canonical tape; cursor-driven serialization to
 //!   wire buffers with RedisJSON formatting options and the canonical
@@ -23,8 +23,8 @@
 //!   sink takes (ADR-0169 D4).
 //! - **Program cache** ([`path::ProgramCache`] — M3-S10): one bounded,
 //!   counted, deterministic LRU per cell.
-//! - **Reference model** ([`model`]): an owned tree for tests,
-//!   differential oracles, and goldens — never on the data plane.
+//! - **Reference model** (`model`, under `test-support`): an owned tree for
+//!   tests, differential oracles, and goldens — never on the data plane.
 //!
 //! Boundary rules (milestone §3.3): depends only on `inf-foundation`,
 //! `inf-simd` (from S05), `inf-alloc`; never sees RESP, sockets, records,
@@ -57,14 +57,17 @@ pub mod intern;
 pub mod json;
 pub mod limits;
 mod merge;
+#[cfg(any(test, fuzzing, feature = "test-support"))]
 pub mod model;
 pub mod path;
 pub mod ser;
 // The serializer as it stood before the resumable walk, and the tests that
 // hold the walk to it: test-only files, declared here so every gate that
 // reads production code leaves them out.
+#[allow(clippy::disallowed_methods, reason = "test-only: the oracle walks raw values")]
 #[cfg(test)]
 mod ser_frozen;
+#[allow(clippy::disallowed_methods, reason = "test-only: raw values and their own meter")]
 #[cfg(test)]
 mod ser_tests;
 pub mod tape;
@@ -75,25 +78,23 @@ pub use apply::{
 };
 pub use arena::{ArenaDoc, DocMemReport, DocRef, FreezeScratch};
 pub use build::TapeBuilder;
-pub use cursor::{
-    ArrCursor, DocValue, MatchArr, MatchArrIter, MatchObj, MatchObjIter, MatchStr, MatchValue,
-    ObjCursor,
-};
+pub use cursor::{MatchArr, MatchArrIter, MatchObj, MatchObjIter, MatchStr, MatchValue, StrSink};
 pub use delta::{DeltaDecodeError, DeltaOpcode, decode_apply_op, encode_apply_op};
 pub use error::DocError;
 pub use header::{FLAG_INTERNED, HEADER_LEN, MAGIC, VERSION};
 pub use json::{JsonErrorKind, JsonParseError, JsonParser, ParseLimits, parse_number_token};
 pub use limits::DocLimits;
-pub use path::{Matches, PathError, PathErrorKind, PathProgram, PathStep, PathSteps, ProgramCache};
+#[cfg(any(test, fuzzing, feature = "test-support"))]
+pub use path::Matches;
+pub use path::{PathError, PathErrorKind, PathProgram, PathStep, PathSteps, ProgramCache};
 pub use ser::{
     Check, CheckStep, Emit, EmitError, EmitSink, EmitStep, Measure, MeasureStep, OwnedEmit, Reply,
-    ReplyTooLarge, SerializeOpts, StepBudget, serialize_canonical_into, serialize_into,
-    serialize_into_bounded, serialize_number_text, serialize_reply_into,
-    serialize_reply_into_bounded,
+    ReplyTooLarge, SerializeOpts, SerializeStop, StepBudget, serialize_canonical_into,
+    serialize_into, serialize_into_bounded, serialize_number_text, serialize_reply_into_bounded,
 };
 #[cfg(any(test, fuzzing))]
 pub use ser::{SlicedStep, measure_sliced, serialize_sliced};
-pub use tape::{CanonicalDoc, DocStr, TapeDoc};
+pub use tape::{CanonicalDoc, TapeDoc};
 
 /// The build profile keeps what this crate's tests check. The workspace
 /// manifest builds inf-doc at opt-level 1 in its dev and test profiles, and

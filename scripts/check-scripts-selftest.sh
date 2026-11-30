@@ -2891,6 +2891,8 @@ inf-store = { workspace = true, features = ["test-support"] }
 EOF
 root=$(printf '%s' "$body" | manifest ship-test-support)
 expect red "shipping: a normal edge requests inf-store's test-support (ADR-0139 D2)" env INF_CHECK_ROOT="$root" $SHIP
+root=$(printf '%s' "${body/inf-store/inf-doc}" | manifest ship-doc-test-support)
+expect red "shipping: a normal edge requests inf-doc's test-support (ADR-0217 D8)" env INF_CHECK_ROOT="$root" $SHIP
 
 IFS= read -r -d '' body <<'EOF' || true
 [package]
@@ -2946,7 +2948,7 @@ expect green "shipping: the resolver pass reads a clean graph" \
     env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= SHIP_PLANT_ONE= $SHIP
 for plant in inf-foundation:collision-oracle inf-foundation:fault-points \
     inf-store:collision-oracle inf-store:test-support inf-runtime:fault-points \
-    inf-server:fault-points; do
+    inf-server:fault-points inf-doc:test-support; do
     expect_red_because "shipping: the resolver pass reads $plant enabled" \
         "enables a banned ${plant%%:*} feature" \
         env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT="$plant" \

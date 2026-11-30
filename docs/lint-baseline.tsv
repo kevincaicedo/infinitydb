@@ -2,7 +2,7 @@
 # One row per (family, file); scripts/check-lint-ratchet.sh keeps every row
 # equal to the tree and the totals below their approved copies.
 # family<TAB>count<TAB>file
-arith	48	crates/inf-doc/src/arena.rs
+arith	46	crates/inf-doc/src/arena.rs
 arith	11	crates/inf-doc/src/path/cache.rs
 arith	19	crates/inf-doc/src/path/eval.rs
 arith	64	crates/inf-log/src/tier.rs

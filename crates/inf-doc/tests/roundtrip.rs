@@ -56,7 +56,7 @@ proptest! {
         let baseline = arena.report().live_bytes as usize;
         let adoc = ArenaDoc::from_tape(&doc, &mut arena).expect("morphs");
         // The arena cursors see the same document.
-        prop_assert_eq!(model::from_cursor(adoc.root_value(&arena).into()), v.clone());
+        prop_assert_eq!(model::from_cursor(adoc.root_value(&arena)), v.clone());
         // Canonical stability: freezing the projection reproduces the
         // durable bytes exactly (D8 — the M4 demotion contract).
         let frozen = adoc.freeze(&arena).expect("freezes");

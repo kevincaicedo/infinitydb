@@ -259,7 +259,7 @@ fn walk(program: &PathProgram, root: MatchValue<'_>, meter: &impl Fn() -> EntryM
     assert_eq!(read_meter.left(), located_meter.left(), "a read spends what a located walk does");
     assert_eq!(read.as_ref().err(), located.as_ref().err(), "a read ends as a located walk does");
     let decoded = |values: &[MatchValue<'_>]| -> Vec<Value> {
-        values.iter().map(|&value| model::from_cursor(value.into())).collect()
+        values.iter().map(|&value| model::from_cursor(value)).collect()
     };
     let values = read.map(|evaluation| decoded(evaluation.values())).unwrap_or_default();
     let spent = before - read_meter.left();

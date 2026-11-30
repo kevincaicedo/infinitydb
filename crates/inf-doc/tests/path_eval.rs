@@ -18,7 +18,7 @@ use inf_doc::path::{
     self, EntryMeter, EvalError, EvalLimits, EvalStep, Matches, Member, PathAst, PathProgram,
     Segment, SliceSpec, compile, eval_budgeted, eval_visit,
 };
-use inf_doc::{ArenaDoc, DocValue, MatchValue, TapeDoc};
+use inf_doc::{ArenaDoc, MatchValue, TapeDoc};
 use proptest::prelude::*;
 
 // ---------------------------------------------------------------------
@@ -366,8 +366,8 @@ fn visited(text: &str, value: &Value) -> Vec<i64> {
     let bytes = tape_root_of(value);
     let tape = TapeDoc::from_bytes(&bytes).expect("validates");
     let mut seen = Vec::new();
-    let outcome = eval_visit(&program, DocValue::from(tape.root()), u64::MAX, |node| {
-        let DocValue::I64(v) = node else { panic!("integer array fixture") };
+    let outcome = eval_visit(&program, tape.root(), u64::MAX, |node, _| {
+        let MatchValue::I64(v) = node else { panic!("integer array fixture") };
         seen.push(v);
         std::ops::ControlFlow::Continue(())
     });
@@ -625,9 +625,9 @@ proptest! {
         let evaluation =
             path::eval(&program, root, &EvalLimits::default(), &mut meter).expect("ok");
         let expected: Vec<Value> =
-            evaluation.values().iter().map(|&value| model::from_cursor(value.into())).collect();
+            evaluation.values().iter().map(|&value| model::from_cursor(value)).collect();
         let mut streamed: Vec<Value> = Vec::new();
-        let outcome = eval_visit(&program, root.into(), u64::MAX, |v| {
+        let outcome = eval_visit(&program, root, u64::MAX, |v, _| {
             streamed.push(model::from_cursor(v));
             core::ops::ControlFlow::Continue(())
         });
@@ -636,7 +636,7 @@ proptest! {
         // Budget congruence: eval_visit exhausts exactly where
         // eval_budgeted yields (same meter, ADR-0040 D6), and a
         // completing walk reports nodes within the budget.
-        let bounded = eval_visit(&program, root.into(), budget, |_| {
+        let bounded = eval_visit(&program, root, budget, |_, _| {
             core::ops::ControlFlow::Continue(())
         });
         let step = eval_budgeted(&program, root, &EvalLimits::default(), budget, None).expect("ok");
@@ -662,7 +662,7 @@ proptest! {
         let root = tape.root();
         let total = eval(&program, root, &EvalLimits::default()).expect("ok").len();
         let mut seen = 0usize;
-        let outcome = eval_visit(&program, root.into(), u64::MAX, |_| {
+        let outcome = eval_visit(&program, root, u64::MAX, |_, _| {
             seen += 1;
             core::ops::ControlFlow::Break(())
         });

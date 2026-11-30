@@ -134,19 +134,25 @@ fn key_of(i: u64) -> Vec<u8> {
 /// The `(typed key, hash)` entries one document contributes to `path`.
 fn entries_of(idoc: &[u8], key: &[u8], path: &str, key_type: IndexKeyType) -> Vec<(Vec<u8>, u64)> {
     use inf_doc::path::{EntryMeter, EvalLimits, eval};
-    use inf_doc::{DocValue, TapeDoc};
+    use inf_doc::{MatchValue, TapeDoc};
     let program = compile(path.as_bytes()).expect("path");
     let tape = TapeDoc::from_validated_bytes(idoc);
-    let evaluation = eval(&program, tape.root(), &EvalLimits::default(), &mut EntryMeter::new())
-        .expect("small doc");
+    let mut meter = EntryMeter::new();
+    let evaluation =
+        eval(&program, tape.root(), &EvalLimits::default(), &mut meter).expect("small doc");
     let hash = inf_store::KeyHasher::default().hash(key);
     let mut buf = IndexKeyBuf::new();
+    let mut text = Vec::new();
     let mut out = Vec::new();
     for &value in evaluation.values() {
-        let scalar = match DocValue::from(value) {
-            DocValue::I64(v) => IndexScalar::I64(v),
-            DocValue::F64(f) => IndexScalar::F64(f),
-            DocValue::Str(s) => IndexScalar::Utf8(s.to_str()),
+        let scalar = match value {
+            MatchValue::I64(v) => IndexScalar::I64(v),
+            MatchValue::F64(f) => IndexScalar::F64(f),
+            MatchValue::Str(s) => {
+                text.clear();
+                s.copy_into(&mut text, &mut meter).expect("under the ceiling");
+                IndexScalar::Utf8(std::str::from_utf8(&text).expect("a document's text"))
+            }
             _ => continue,
         };
         if index_key_encode(key_type, scalar, &mut buf).is_ok() {

@@ -13,7 +13,7 @@
 //! Release lane: `PROPTEST_CASES=1000000 cargo test --release -p
 //! inf-query --test partiql_bounds` (the ledger's 10⁶ row).
 
-use inf_doc::{DocValue, JsonParser, TapeDoc, path};
+use inf_doc::{JsonParser, TapeDoc, path};
 use inf_query::access::AccessStep;
 use inf_query::partiql::{CatalogView, compile};
 use inf_query::predicate::{CmpOp, Constant, Predicate, PredicateVm, encode};
@@ -205,7 +205,7 @@ fn check(key_type: IndexKeyType, op: &Op, value: &DocScalar) -> Option<(bool, bo
     let json = value.json();
     let bytes = JsonParser::new().parse(json.as_bytes()).expect("fixture docs parse");
     let tape = TapeDoc::from_bytes(&bytes).expect("parser emits valid idoc");
-    let verdict = vm.eval(DocValue::from(tape.root()), u64::MAX).expect("unbounded fuel").verdict;
+    let verdict = vm.eval(tape.root(), u64::MAX).expect("unbounded fuel").verdict;
     Some((in_range, verdict))
 }
 
@@ -529,7 +529,7 @@ fn check_fold(key_type: IndexKeyType, a: &Op, b: &Op, value: &DocScalar) -> Opti
     let json = value.json();
     let bytes = JsonParser::new().parse(json.as_bytes()).expect("fixture docs parse");
     let tape = TapeDoc::from_bytes(&bytes).expect("parser emits valid idoc");
-    let verdict = vm.eval(DocValue::from(tape.root()), u64::MAX).expect("unbounded fuel").verdict;
+    let verdict = vm.eval(tape.root(), u64::MAX).expect("unbounded fuel").verdict;
     Some((in_range, verdict))
 }
 

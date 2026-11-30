@@ -18,7 +18,7 @@
 
 use std::cmp::Ordering;
 
-use inf_doc::{DocValue, JsonParser, TapeDoc, path};
+use inf_doc::{JsonParser, TapeDoc, path};
 use inf_query::predicate::{
     CmpOp, Constant, EvalFlags, Predicate, PredicateProgram, PredicateVm, encode,
 };
@@ -481,7 +481,7 @@ fn check_case(tp: &Tp, doc: &Value) -> Result<(), TestCaseError> {
     let text = doc.to_string();
     let bytes = JsonParser::new().parse(text.as_bytes()).expect("generated docs parse");
     let tape = TapeDoc::from_bytes(&bytes).expect("parser emits valid idoc");
-    let root = DocValue::from(tape.root());
+    let root = tape.root();
 
     let outcome = vm.eval(root, u64::MAX).expect("unbounded fuel completes");
     prop_assert_eq!(outcome.verdict, ref_verdict, "verdict: {:?} over {}", tp, text);

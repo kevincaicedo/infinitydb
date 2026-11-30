@@ -4,6 +4,7 @@
 //! the arena projection yields the canonical plain bytes, and interning
 //! never grows a document.
 #![cfg(feature = "doc-intern-keys")]
+#![allow(clippy::disallowed_methods, reason = "test target: its own meter")]
 
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -11,7 +12,8 @@ use proptest::prelude::*;
 use inf_alloc::arena::{Arena, ArenaConfig};
 use inf_doc::intern;
 use inf_doc::model::{self, Value};
-use inf_doc::{ArenaDoc, DocValue, TapeDoc};
+use inf_doc::path::EntryMeter;
+use inf_doc::{ArenaDoc, MatchValue, TapeDoc};
 
 /// Documents with a small key alphabet so repeated keys — the shape
 /// interning exists for — occur constantly; scalars keep full generality.
@@ -59,7 +61,7 @@ proptest! {
         // never reaches a comparator (the E8 oracle's precondition).
         let mut arena = Arena::new(ArenaConfig::default());
         let adoc = ArenaDoc::from_tape(&idoc, &mut arena).expect("morphs");
-        prop_assert_eq!(model::from_cursor(adoc.root_value(&arena).into()), v);
+        prop_assert_eq!(model::from_cursor(adoc.root_value(&arena)), v);
         let frozen = adoc.freeze(&arena).expect("freezes");
         prop_assert_eq!(frozen, plain);
         adoc.free(&mut arena);
@@ -74,12 +76,12 @@ proptest! {
         let Some(interned) = intern::intern(&plain) else { return Ok(()) };
         let pdoc = TapeDoc::from_bytes(&plain).expect("validates");
         let idoc = TapeDoc::from_bytes(&interned).expect("validates");
-        if let (DocValue::Obj(po), DocValue::Obj(io)) = (pdoc.root().into(), idoc.root().into())
-        {
-            let plain_hit = po.get(probe.as_bytes()).is_some();
-            let interned_hit = io.get(probe.as_bytes()).is_some();
+        if let (MatchValue::Obj(po), MatchValue::Obj(io)) = (pdoc.root(), idoc.root()) {
+            let meter = &mut EntryMeter::replay();
+            let plain_hit = po.get(probe.as_bytes(), meter).expect("not refused").is_some();
+            let interned_hit = io.get(probe.as_bytes(), meter).expect("not refused").is_some();
             prop_assert_eq!(plain_hit, interned_hit, "lookup parity for {:?}", probe);
-            prop_assert_eq!(po.len(), io.len());
+            prop_assert_eq!(po.len(meter), io.len(meter));
         }
     }
 }

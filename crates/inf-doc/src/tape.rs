@@ -79,17 +79,31 @@ pub(crate) fn read_u24(bytes: &[u8], off: usize) -> usize {
 /// A validated string slice out of a tape or arena cell. UTF-8 was checked
 /// at the trust boundary; comparisons stay memcmp (`as_bytes`), and the
 /// `&str` view re-asserts the invariant instead of re-paying it per hop.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct DocStr<'a>(pub(crate) &'a [u8]);
+///
+/// It has no `==`: a compare is a call, which the raw tier's lint sees.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct DocStr<'a>(&'a [u8]);
 
 impl<'a> DocStr<'a> {
+    /// Over bytes the trust boundary validated as UTF-8.
     #[inline]
-    pub fn as_bytes(&self) -> &'a [u8] {
-        self.0
+    pub(crate) fn new(validated: &'a [u8]) -> DocStr<'a> {
+        DocStr(validated)
     }
 
     #[inline]
-    pub fn to_str(&self) -> &'a str {
+    pub(crate) fn as_bytes(&self) -> &'a [u8] {
+        self.0
+    }
+
+    /// Byte equality, the pinned key rule (ADR-0036 D5).
+    #[inline]
+    pub(crate) fn same_bytes(&self, other: &[u8]) -> bool {
+        self.0 == other
+    }
+
+    #[inline]
+    pub(crate) fn to_str(self) -> &'a str {
         str::from_utf8(self.0).expect("DocStr holds boundary-validated UTF-8 (ADR-0036 D6)")
     }
 }
@@ -97,7 +111,7 @@ impl<'a> DocStr<'a> {
 /// A decoded tape value. Containers borrow their exact body region, so
 /// iteration needs no bounds beyond the slice itself.
 #[derive(Copy, Clone, Debug)]
-pub enum ValueRef<'a> {
+pub(crate) enum ValueRef<'a> {
     Null,
     Bool(bool),
     I64(i64),
@@ -112,7 +126,7 @@ pub enum ValueRef<'a> {
 /// pointer alone at ~4% on the depth-4 budget row, so default builds keep
 /// the pre-S04 cursor layout byte-for-byte and only opt-in builds pay.
 #[derive(Copy, Clone, Debug)]
-pub struct Dict<'a> {
+pub(crate) struct Dict<'a> {
     #[cfg(feature = "doc-intern-keys")]
     table: &'a [u8],
     #[cfg(not(feature = "doc-intern-keys"))]
@@ -133,15 +147,8 @@ impl<'a> Dict<'a> {
 
     #[cfg(feature = "doc-intern-keys")]
     #[inline]
-    pub(crate) fn new(table: &'a [u8]) -> Dict<'a> {
+    fn new(table: &'a [u8]) -> Dict<'a> {
         Dict { table }
-    }
-
-    /// The raw table region (empty on plain tapes).
-    #[cfg(feature = "doc-intern-keys")]
-    #[inline]
-    pub(crate) fn region(&self) -> &'a [u8] {
-        self.table
     }
 
     #[inline]
@@ -181,35 +188,22 @@ impl<'a> Dict<'a> {
             None
         }
     }
-
-    /// Find a key's id (`None` on plain tapes or non-tabled keys).
-    fn find(&self, key: &[u8]) -> Option<u16> {
-        #[cfg(feature = "doc-intern-keys")]
-        {
-            crate::intern::dict_region_find(self.table, key)
-        }
-        #[cfg(not(feature = "doc-intern-keys"))]
-        {
-            let _ = key;
-            None
-        }
-    }
 }
 
 /// Object view: `entries` is the exact `(key value)*` region; `dict` is
 /// the document's interned-key table (empty on plain tapes — ADR-0038 D5).
 #[derive(Copy, Clone, Debug)]
-pub struct ObjRef<'a> {
-    pub(crate) entries: &'a [u8],
-    pub(crate) dict: Dict<'a>,
+pub(crate) struct ObjRef<'a> {
+    entries: &'a [u8],
+    dict: Dict<'a>,
 }
 
 /// Array view: `body` is the exact `value*` region; `dict` propagates to
 /// nested objects.
 #[derive(Copy, Clone, Debug)]
-pub struct ArrRef<'a> {
-    pub(crate) body: &'a [u8],
-    pub(crate) dict: Dict<'a>,
+pub(crate) struct ArrRef<'a> {
+    body: &'a [u8],
+    dict: Dict<'a>,
 }
 
 /// A validated document: header checked, body walked once (D6). Traversal
@@ -264,26 +258,30 @@ impl<'a> TapeDoc<'a> {
         TapeDoc { body: tail, dict: Dict::empty() }
     }
 
-    /// The root-value bytes (no header, no dict) — what fragment
-    /// comparisons and the S17 `DocFull` payload framing operate on.
-    /// Meaningful for comparison only on plain tapes (interned bytes never
-    /// reach a comparator — ADR-0038 D3).
+    /// The root value's bytes (no header, no dict), for the crate's one-pass
+    /// uses over a plain tape.
     #[inline]
-    pub fn body(&self) -> &'a [u8] {
+    pub(crate) fn body(&self) -> &'a [u8] {
         self.body
     }
 
-    /// The interned-key table region; empty on plain tapes.
+    /// Whether the document is the plain form: no interned-key table.
+    #[inline]
+    pub fn is_plain(&self) -> bool {
+        self.dict.is_empty()
+    }
+
+    /// The length of the interned-key table: 0 on plain tapes.
     #[cfg(feature = "doc-intern-keys")]
     #[inline]
-    pub fn dict(&self) -> &'a [u8] {
-        self.dict.region()
+    pub fn dict_len(&self) -> usize {
+        self.dict.bytes().len()
     }
 
     /// The root value, as a command reads it.
     #[inline]
     pub fn root(&self) -> MatchValue<'a> {
-        MatchValue::from(self.root_ref())
+        MatchValue::of_tape(self.root_ref())
     }
 
     /// The raw root, for the crate's one-pass uses.
@@ -299,9 +297,9 @@ impl<'a> TapeDoc<'a> {
     /// free (ADR-0217 D8); one against another document is a programmer
     /// error.
     pub fn value_at(&self, at: PoppedAt) -> MatchValue<'a> {
-        let offset = at.offset() as usize;
+        let offset = at.byte_offset();
         debug_assert!(offset < self.body.len(), "offsets come from this document's own plan");
-        MatchValue::from(read_value(self.body, self.dict, offset).0)
+        MatchValue::of_tape(read_value(self.body, self.dict, offset).0)
     }
 }
 
@@ -761,7 +759,7 @@ fn check_str_window(
 
 /// Validate one plain canonical headerless idoc value and return its root.
 /// This is the trust boundary for `DocDelta` operands (ADR-0043 D4).
-pub fn canonical_fragment(bytes: &[u8]) -> Result<ValueRef<'_>, DocError> {
+pub(crate) fn canonical_fragment(bytes: &[u8]) -> Result<ValueRef<'_>, DocError> {
     validate_body(bytes, &[])?;
     let (value, end) = read_value(bytes, Dict::empty(), 0);
     debug_assert_eq!(end, bytes.len());
@@ -988,7 +986,7 @@ pub(crate) fn read_value<'a>(body: &'a [u8], dict: Dict<'a>, off: usize) -> (Val
         ValueAt::Bool(b) => ValueRef::Bool(b),
         ValueAt::I64(i) => ValueRef::I64(i),
         ValueAt::F64(f) => ValueRef::F64(f),
-        ValueAt::Str { start } => ValueRef::Str(DocStr(&body[start..next])),
+        ValueAt::Str { start } => ValueRef::Str(DocStr::new(&body[start..next])),
         ValueAt::Obj { start } => ValueRef::Obj(ObjRef { entries: &body[start..next], dict }),
         ValueAt::Arr { start } => ValueRef::Arr(ArrRef { body: &body[start..next], dict }),
     };
@@ -1054,8 +1052,8 @@ pub(crate) fn value_at(body: &[u8], off: usize) -> (ValueAt, usize) {
 /// resolved against the dict. [`key_at`]'s positions as a borrowed view.
 fn read_key<'a>(body: &'a [u8], dict: Dict<'a>, off: usize) -> (DocStr<'a>, usize) {
     match key_at(body, dict, off) {
-        (KeyAt::Body { start, end }, next) => (DocStr(&body[start..end]), next),
-        (KeyAt::Dict { start, end }, next) => (DocStr(&dict.bytes()[start..end]), next),
+        (KeyAt::Body { start, end }, next) => (DocStr::new(&body[start..end]), next),
+        (KeyAt::Dict { start, end }, next) => (DocStr::new(&dict.bytes()[start..end]), next),
     }
 }
 
@@ -1070,8 +1068,7 @@ pub(crate) enum KeyAt {
 /// One validated object key at `off` as positions — where its bytes lie —
 /// and the offset of its value: the one decode of a key token. A key is a
 /// string form or a table reference; its extent is read from its tag
-/// inline, as [`ObjRef::get`] reads it. [`read_key`] hands the positions
-/// out as a view.
+/// inline. [`read_key`] hands the positions out as a view.
 #[inline(always)]
 #[allow(
     clippy::arithmetic_side_effects,
@@ -1114,93 +1111,30 @@ fn keyref_at(body: &[u8], dict: Dict<'_>, off: usize) -> (KeyAt, usize) {
 
 impl<'a> ObjRef<'a> {
     /// The entry region: where the object lives (ADR-0217 D5).
-    #[cfg(any(debug_assertions, test))]
+    #[inline]
     pub(crate) fn extent(&self) -> &'a [u8] {
         self.entries
     }
 
-    /// Entry count — walks the entries (no stored count, ADR-0036 D3; the
-    /// arena form stores counts natively, and tape-sized documents make
-    /// this walk a handful of O(1) skips).
-    pub fn len(&self) -> usize {
-        self.iter().count()
+    /// The document's key table, for a walker of [`Self::extent`].
+    #[inline]
+    pub(crate) fn dict(&self) -> Dict<'a> {
+        self.dict
     }
 
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     #[inline]
-    pub fn iter(&self) -> ObjIter<'a> {
+    pub(crate) fn iter(&self) -> ObjIter<'a> {
         ObjIter { entries: self.entries, dict: self.dict, off: 0 }
-    }
-
-    /// First entry whose key equals `key` (memcmp). Canonical writers emit
-    /// unique keys; on a non-canonical duplicate-carrying tape this is the
-    /// pinned first-match rule (ADR-0036 D5, golden-tested).
-    ///
-    /// This lookup is the hot half of the depth-N fetch behind the
-    /// `JSON.GET ≤ 1.5× GET` gate. The scan is fused (key extent computed
-    /// from the tag inline, length compared before bytes — ~20% over
-    /// delegating to `read_str`, S02 ledger artifact). Interned tapes
-    /// resolve the *needle* to its id once, then compare ids per tabled
-    /// entry (ADR-0038 D5); plain tapes pay one predicted branch.
-    ///
-    /// `#[inline]` (with `skip_value`/`read_value` below) so callers
-    /// integrate the scan: out-of-line, every level of a path fetch paid
-    /// call/PLT overhead plus a 32-byte `Option<ValueRef>` sret stack
-    /// copy — together ~25% of the S02 criterion row (perf annotate).
-    /// A/B log (`.artifacts/m3/s02-traverse-opt-20260711/`): this
-    /// inlining is the whole win (216 → 164 ns); a word-compare needle
-    /// scan (masked 8-byte tag+key test) and a window-fused value skip
-    /// were both **Rejected** on top of it (+4.0% and +5.2% respectively
-    /// — the inlined loop is instruction-throughput-bound, and the extra
-    /// shift/mask work beats the loads it saves; branch-misses ≈ 0).
-    #[inline]
-    #[allow(
-        clippy::arithmetic_side_effects,
-        reason = "bound: e[off] is indexed under the loop guard, so off < e.len() <= isize::MAX; \
-                  every addend is a const <= 4 or a u8 or u24 length, so each sum fits the \
-                  64-bit usize inf-foundation const-asserts; `tag - FIXSTR_BASE` is under its \
-                  `FIXSTR_BASE..=0x9F` guard"
-    )]
-    pub fn get(&self, key: &[u8]) -> Option<ValueRef<'a>> {
-        let needle_id = if self.dict.is_empty() { None } else { self.dict.find(key) };
-        let e = self.entries;
-        let mut off = 0;
-        while off < e.len() {
-            let tag = e[off];
-            if tag == TAG_KEYREF {
-                let id = u16::from_le_bytes([e[off + 1], e[off + 2]]);
-                let val_at = off + 3;
-                if Some(id) == needle_id {
-                    return Some(read_value(e, self.dict, val_at).0);
-                }
-                off = skip_value(e, val_at);
-                continue;
-            }
-            // Keys are string forms; fixstr (≤ 31 bytes) dominates.
-            let (key_at, key_len) = if (FIXSTR_BASE..=0x9F).contains(&tag) {
-                (off + 1, (tag - FIXSTR_BASE) as usize)
-            } else if tag == TAG_STR8 {
-                (off + 2, e[off + 1] as usize)
-            } else {
-                debug_assert_eq!(tag, TAG_STR24, "validated key positions hold strings");
-                (off + 4, read_u24(e, off + 1))
-            };
-            let val_at = key_at + key_len;
-            if key_len == key.len() && &e[key_at..val_at] == key {
-                return Some(read_value(e, self.dict, val_at).0);
-            }
-            off = skip_value(e, val_at);
-        }
-        None
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct ObjIter<'a> {
+pub(crate) struct ObjIter<'a> {
     entries: &'a [u8],
     dict: Dict<'a>,
     off: usize,
@@ -1222,47 +1156,27 @@ impl<'a> Iterator for ObjIter<'a> {
 
 impl<'a> ArrRef<'a> {
     /// The element region: where the array lives (ADR-0217 D5).
-    #[cfg(any(debug_assertions, test))]
+    #[inline]
     pub(crate) fn extent(&self) -> &'a [u8] {
         self.body
     }
 
-    /// Element count — walks the body (see `ObjRef::len`).
-    pub fn len(&self) -> usize {
-        self.iter().count()
+    /// The document's key table, for a walker of [`Self::extent`].
+    #[inline]
+    pub(crate) fn dict(&self) -> Dict<'a> {
+        self.dict
     }
 
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.body.is_empty()
     }
 
     #[inline]
-    pub fn iter(&self) -> ArrIter<'a> {
+    pub(crate) fn iter(&self) -> ArrIter<'a> {
         ArrIter { body: self.body, dict: self.dict, off: 0 }
     }
 
-    /// Element at `index` — `index` skips, each O(1). Negative-index
-    /// commands resolve against `len()` at the command layer.
-    #[allow(
-        clippy::arithmetic_side_effects,
-        reason = "bound: `remaining == 0` returns on the line above the decrement"
-    )]
-    pub fn index(&self, index: usize) -> Option<ValueRef<'a>> {
-        let mut off = 0;
-        let mut remaining = index;
-        while off < self.body.len() {
-            if remaining == 0 {
-                return Some(read_value(self.body, self.dict, off).0);
-            }
-            off = skip_value(self.body, off);
-            remaining -= 1;
-        }
-        None
-    }
-}
-
-impl<'a> ArrRef<'a> {
     /// The element at `ordinal` and the entries passed to it, or the array's
     /// entries when it has none. The walk stops one entry past
     /// `entries_max`, with no element.
@@ -1293,7 +1207,7 @@ impl<'a> ArrRef<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub struct ArrIter<'a> {
+pub(crate) struct ArrIter<'a> {
     body: &'a [u8],
     dict: Dict<'a>,
     off: usize,
@@ -1528,6 +1442,7 @@ pub(crate) mod frozen {
 mod tests {
     use super::*;
     use crate::model::{self, Value};
+    use crate::path::EntryMeter;
 
     #[test]
     fn u24_reader_checks_the_last_full_word() {
@@ -1718,13 +1633,19 @@ mod tests {
         ]);
         let bytes = model::encode(&v).expect("encodes");
         let doc = TapeDoc::from_bytes(&bytes).expect("validates");
-        let ValueRef::Obj(obj) = doc.root_ref() else { panic!("root is an object") };
-        assert_eq!(obj.len(), 3);
-        assert!(matches!(obj.get(b"price"), Some(ValueRef::I64(4999))));
-        let Some(ValueRef::Arr(tags)) = obj.get(b"tags") else { panic!("tags is an array") };
-        assert_eq!(tags.len(), 1);
-        assert!(matches!(tags.index(0), Some(ValueRef::Str(s)) if s.as_bytes() == b"optics"));
-        assert!(tags.index(1).is_none());
-        assert!(obj.get(b"missing").is_none());
+        let meter = &mut EntryMeter::new();
+        let MatchValue::Obj(obj) = doc.root() else { panic!("root is an object") };
+        assert_eq!(obj.len(meter), Ok(3));
+        assert!(matches!(obj.get(b"price", meter), Ok(Some(MatchValue::I64(4999)))));
+        let Ok(Some(MatchValue::Arr(tags))) = obj.get(b"tags", meter) else {
+            panic!("tags is an array")
+        };
+        assert_eq!(tags.len(meter), Ok(1));
+        let Ok(Some(MatchValue::Str(tag))) = tags.index(0, meter) else {
+            panic!("a string element")
+        };
+        assert_eq!(tag.eq(b"optics", meter), Ok(true));
+        assert!(matches!(tags.index(1, meter), Ok(None)));
+        assert!(matches!(obj.get(b"missing", meter), Ok(None)));
     }
 }

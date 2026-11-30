@@ -20,7 +20,7 @@
 )]
 
 use crate::build::TapeBuilder;
-use crate::cursor::{DocValue, ObjCursor};
+use crate::cursor::{DocValue, MatchValue, ObjCursor};
 use crate::error::DocError;
 use crate::tape::TapeDoc;
 
@@ -121,7 +121,7 @@ fn emit_value<'v>(
 
 /// Rebuild a `Value` from a validated tape.
 pub fn from_tape(doc: &TapeDoc<'_>) -> Value {
-    from_cursor(DocValue::from(doc.root_ref()))
+    from_cursor(doc.root())
 }
 
 /// One in-flight container during the iterative decode walk. Children
@@ -139,10 +139,10 @@ enum BuildFrame<'a> {
 }
 
 /// Rebuild a `Value` from any cursor (tape or arena) — iterative.
-pub fn from_cursor(root: DocValue<'_>) -> Value {
+pub fn from_cursor(root: MatchValue<'_>) -> Value {
     let mut stack: Vec<BuildFrame<'_>> = Vec::new();
     // `completed` carries a finished value up to its parent frame (or out).
-    let mut completed: Option<Value> = begin(root, &mut stack);
+    let mut completed: Option<Value> = begin(root.raw(), &mut stack);
     loop {
         let Some(top) = stack.last_mut() else {
             return completed.expect("walk ends with exactly the root value");

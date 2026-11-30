@@ -185,14 +185,7 @@ pub fn decode_apply_op(tag: u8, bytes: &[u8]) -> Result<ApplyOp<'_>, DeltaDecode
         }
         DeltaOpcode::NumIncrBy => ApplyOp::NumIncrBy(number(bytes)?),
         DeltaOpcode::NumMultBy => ApplyOp::NumMultBy(number(bytes)?),
-        DeltaOpcode::StrAppend => {
-            let ValueRef::Str(value) =
-                canonical_fragment(bytes).map_err(DeltaDecodeError::BadFragment)?
-            else {
-                return Err(DeltaDecodeError::WrongOperandKind);
-            };
-            ApplyOp::StrAppend(value.as_bytes())
-        }
+        DeltaOpcode::StrAppend => ApplyOp::StrAppend(text(bytes)?),
         DeltaOpcode::Toggle => {
             require_empty(bytes)?;
             ApplyOp::Toggle
@@ -228,6 +221,14 @@ pub fn decode_apply_op(tag: u8, bytes: &[u8]) -> Result<ApplyOp<'_>, DeltaDecode
 fn fragment(bytes: &[u8]) -> Result<&[u8], DeltaDecodeError> {
     canonical_fragment(bytes).map_err(DeltaDecodeError::BadFragment)?;
     Ok(bytes)
+}
+
+fn text(bytes: &[u8]) -> Result<&[u8], DeltaDecodeError> {
+    let ValueRef::Str(text) = canonical_fragment(bytes).map_err(DeltaDecodeError::BadFragment)?
+    else {
+        return Err(DeltaDecodeError::WrongOperandKind);
+    };
+    Ok(text.as_bytes())
 }
 
 fn number(bytes: &[u8]) -> Result<Number, DeltaDecodeError> {
@@ -274,6 +275,7 @@ fn encode_number(number: Number, out: &mut Vec<u8>) {
     }
 }
 
+#[allow(clippy::disallowed_methods, reason = "test-only: the fixture is checked as an operand")]
 #[cfg(test)]
 mod tests {
     use super::*;

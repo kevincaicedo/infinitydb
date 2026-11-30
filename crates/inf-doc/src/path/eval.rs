@@ -22,7 +22,7 @@
 
 use core::ops::ControlFlow;
 
-use crate::cursor::{DocValue, MatchArr, MatchArrIter, MatchObjIter, MatchValue};
+use crate::cursor::{MatchArr, MatchArrIter, MatchObj, MatchObjIter, MatchValue};
 use crate::limits::{ENTRY_COMPARE_BYTES, PATH_WALK_ENTRIES_MAX};
 
 use super::PathProgram;
@@ -134,6 +134,13 @@ impl EntryMeter {
         }
     }
 
+    /// The last byte of a buffer, now `begin` long, that a writer ahead of
+    /// its charge may reach: the blocks [`Self::reach`] pays for.
+    pub(crate) fn reach_end(&self, begin: usize) -> usize {
+        let blocks = usize::try_from(self.reach()).unwrap_or(usize::MAX);
+        begin.saturating_add(blocks.saturating_mul(ENTRY_COMPARE_BYTES))
+    }
+
     /// Spends `entries`, or refuses and spends nothing.
     #[inline]
     pub(crate) fn charge(&mut self, entries: u64) -> Result<(), EvalError> {
@@ -161,6 +168,16 @@ pub(crate) fn compare_charge(compared_bytes: usize) -> u64 {
 /// What a copy of `bytes` charges.
 pub(crate) fn blocks_of(bytes: usize) -> u64 {
     bytes.div_ceil(ENTRY_COMPARE_BYTES) as u64
+}
+
+/// `Child(key)`: the entry's ordinal beside its value, each entry the search
+/// passes charged with its compare.
+fn select_child<'a>(
+    object: MatchObj<'a>,
+    key: &[u8],
+    meter: &mut EntryMeter,
+) -> Result<Option<(u32, MatchValue<'a>)>, EvalError> {
+    object.find(key, meter)
 }
 
 /// `Index(i)`: a negative one adds the length (the RedisJSON rule), charged
@@ -216,6 +233,10 @@ impl core::fmt::Debug for Evaluation<'_> {
 #[derive(Debug)]
 pub struct Located<'a> {
     pub matches: Matches,
+    #[cfg_attr(
+        not(any(test, fuzzing, feature = "test-support")),
+        expect(dead_code, reason = "the plan still reads its sites from the raw tier")
+    )]
     pub values: Vec<MatchValue<'a>>,
 }
 
@@ -796,9 +817,10 @@ pub struct VisitOutcome {
 }
 
 /// Streaming evaluation (M4.5-S08): every match is handed to `on_match`
-/// as a live cursor instead of being recorded as a location path — the
-/// predicate VM tests values existentially and never materializes the
-/// match set (no `Evaluation`, no step trail).
+/// as a live view, with the meter the walk holds to read it by, instead of
+/// being recorded as a location path — the predicate VM tests values
+/// existentially and never materializes the match set (no `Evaluation`, no
+/// step trail).
 /// Selector semantics are [`advance`], the same core [`eval`] and
 /// [`eval_budgeted`] drive, so this cannot diverge from the frozen
 /// ADR-0040 order/dedup rules — this loop differs only in match
@@ -812,14 +834,13 @@ pub struct VisitOutcome {
 /// spine; deeper general walks spill.
 pub fn eval_visit<'a, F>(
     program: &PathProgram,
-    root: DocValue<'a>,
+    root: MatchValue<'a>,
     budget_nodes: u64,
     mut on_match: F,
 ) -> VisitOutcome
 where
-    F: FnMut(DocValue<'a>) -> ControlFlow<()>,
+    F: FnMut(MatchValue<'a>, &mut EntryMeter) -> ControlFlow<()>,
 {
-    let root = MatchValue::from(root);
     // It refuses nothing; a spent one would end a walk as spent fuel does.
     #[allow(clippy::disallowed_methods, reason = "meter: the caller's fuel bounds this walk")]
     let mut meter = EntryMeter::replay();
@@ -835,7 +856,7 @@ where
     // the run() convention, so a completing walk consumes exactly the
     // nodes eval_budgeted would (the congruence tests pin it).
     let staged = Item { node: root, pc: 3, cont: cont_of(program, 3), step: None };
-    if stage_visit(staged, &mut frames, end, &mut on_match).is_break() {
+    if stage_visit(staged, &mut frames, end, &mut meter, &mut on_match).is_break() {
         return VisitOutcome { end: VisitEnd::Stopped, nodes_visited };
     }
     loop {
@@ -858,7 +879,7 @@ where
         }
         budget -= 1;
         nodes_visited += 1;
-        if stage_visit(item, &mut frames, end, &mut on_match).is_break() {
+        if stage_visit(item, &mut frames, end, &mut meter, &mut on_match).is_break() {
             return VisitOutcome { end: VisitEnd::Stopped, nodes_visited };
         }
     }
@@ -878,7 +899,7 @@ fn visit_simple<'a, F>(
     mut on_match: F,
 ) -> VisitOutcome
 where
-    F: FnMut(DocValue<'a>) -> ControlFlow<()>,
+    F: FnMut(MatchValue<'a>, &mut EntryMeter) -> ControlFlow<()>,
 {
     let mut node = root;
     let mut budget = budget_nodes;
@@ -886,7 +907,7 @@ where
     for step in steps {
         let child = match (step, node) {
             (super::program::SimpleStep::Child(key), MatchValue::Obj(object)) => {
-                object.find(key, meter)
+                select_child(object, key, meter)
             }
             (super::program::SimpleStep::Index(index), MatchValue::Arr(array)) => {
                 select_index(array, index, meter)
@@ -919,11 +940,7 @@ where
         nodes_visited += 1;
         node = child;
     }
-    let end = if on_match(DocValue::from(node)).is_break() {
-        VisitEnd::Stopped
-    } else {
-        VisitEnd::Complete
-    };
+    let end = if on_match(node, meter).is_break() { VisitEnd::Stopped } else { VisitEnd::Complete };
     VisitOutcome { end, nodes_visited }
 }
 
@@ -934,13 +951,14 @@ fn stage_visit<'a, F>(
     item: Item<'a>,
     frames: &mut VisitFrames<'a>,
     end: u32,
+    meter: &mut EntryMeter,
     on_match: &mut F,
 ) -> ControlFlow<()>
 where
-    F: FnMut(DocValue<'a>) -> ControlFlow<()>,
+    F: FnMut(MatchValue<'a>, &mut EntryMeter) -> ControlFlow<()>,
 {
     if item.pc == end {
-        return on_match(DocValue::from(item.node));
+        return on_match(item.node, meter);
     }
     frames.push(Frame {
         op_at: item.pc,
@@ -988,7 +1006,7 @@ fn advance<'a>(
                 return Ok(None);
             }
             let MatchValue::Obj(object) = frame.node else { return Ok(None) };
-            let found = object.find(key, meter)?;
+            let found = select_child(object, key, meter)?;
             Ok(found.map(|(ord, value)| child_item(frame, program, value, ord)))
         }
         Op::Index(index) => {
@@ -1394,7 +1412,7 @@ mod charge_tests {
 
     fn visit(program: &PathProgram, root: MatchValue<'_>, meter: &mut EntryMeter) -> VisitOutcome {
         let steps = program.simple_steps().expect("a plain chain");
-        visit_simple(steps, root, u64::MAX, meter, |_| ControlFlow::Continue(()))
+        visit_simple(steps, root, u64::MAX, meter, |_, _| ControlFlow::Continue(()))
     }
 
     /// The simple lane and the frame walk charge one path alike: a key found
@@ -1498,7 +1516,7 @@ mod ident_tests {
                     eval(&program, root, &EvalLimits::default(), &mut EntryMeter::new())
                         .expect("under the ceiling");
                 let [a, b] = *evaluation.values() else { panic!("two values") };
-                let decoded = |value: MatchValue<'_>| model::from_cursor(value.into());
+                let decoded = |value: MatchValue<'_>| model::from_cursor(value);
                 assert_eq!(decoded(a), decoded(b), "{json} on the {form}: equal values");
                 assert_ne!(a.ident(), b.ident(), "{json} on the {form}: one place each");
                 assert_eq!(a.ident(), a.ident(), "{json} on the {form}: a place is itself");
@@ -1567,11 +1585,30 @@ mod view_tests {
     use inf_alloc::arena::{Arena, ArenaConfig};
 
     use super::{EntryMeter, EvalError, PATH_WALK_ENTRIES_MAX};
-    use crate::cursor::{MatchStr, MatchValue};
+    use crate::cursor::{MatchStr, MatchValue, StrSink};
+    use crate::ser::{
+        Reply, ReplyTooLarge, SerializeOpts, SerializeStop, serialize_into_bounded,
+        serialize_reply_into_bounded,
+    };
     use crate::{ArenaDoc, JsonParser, TapeDoc};
 
     fn tape(json: &str) -> Vec<u8> {
         JsonParser::new().parse(json.as_bytes()).expect("fixture parses")
+    }
+
+    /// Counts what it is lent and keeps none of it.
+    #[derive(Default)]
+    struct CountingSink {
+        lent: usize,
+    }
+
+    impl StrSink for CountingSink {
+        type Out = usize;
+
+        fn take(&mut self, text: &str) -> usize {
+            self.lent += 1;
+            text.len()
+        }
     }
 
     /// What `read` spends on the document's root, on both forms alike.
@@ -1630,6 +1667,80 @@ mod view_tests {
         assert_eq!(copied(0), (Ok(1), 0));
         assert_eq!(copied(64), (Ok(65), 1));
         assert_eq!(copied(65), (Ok(66), 2));
+    }
+
+    #[test]
+    fn a_sink_is_lent_the_text_once_and_charged_its_length() {
+        let lent = |len: usize| {
+            compared(&"a".repeat(len), |s, m| {
+                let mut sink = CountingSink::default();
+                let text = s.text_into(&mut sink, m)?;
+                Ok((sink.lent, text))
+            })
+        };
+        assert_eq!(lent(0), (Ok((1, 0)), 0));
+        assert_eq!(lent(64), (Ok((1, 64)), 1), "entries charged");
+        assert_eq!(lent(65), (Ok((1, 65)), 2));
+        let refused = compared(&"a".repeat(65), |s, _| {
+            let mut sink = CountingSink::default();
+            let refusal = s.text_into(&mut sink, &mut EntryMeter::with_limit(1));
+            assert_eq!(sink.lent, 0, "a refused string is not lent");
+            refusal
+        });
+        assert_eq!(refused, (Err(EvalError::TooManyEntries), 0));
+    }
+
+    /// A caller's own limit buys no free byte: what a bounded serialization
+    /// writes is charged, and it stops where the meter can pay no more.
+    #[test]
+    fn a_bounded_serialization_is_charged_the_bytes_it_writes() {
+        let doc = tape(&format!("\"{}\"", "a".repeat(4 << 20)));
+        let value = TapeDoc::from_bytes(&doc).expect("a valid document").root();
+        let opts = SerializeOpts::default();
+        let mut meter = EntryMeter::new();
+        let mut out = Vec::new();
+        for call in 1..=63u64 {
+            out.clear();
+            serialize_into_bounded(value, &opts, &mut out, usize::MAX, &mut meter)
+                .unwrap_or_else(|stop| panic!("call {call}: {stop:?}"));
+            assert_eq!(out.len(), (4 << 20) + 2);
+            assert_eq!(PATH_WALK_ENTRIES_MAX - meter.left(), 65_537 * call, "entries charged");
+        }
+        let left = meter.left();
+        out.clear();
+        assert_eq!(
+            serialize_into_bounded(value, &opts, &mut out, usize::MAX, &mut meter),
+            Err(SerializeStop::TooManyEntries)
+        );
+        assert_eq!(meter.left(), left, "a refusal spends nothing");
+        assert!(out.len() < (4 << 20) + 2, "the refused text stops where the meter could pay");
+        let reply = Reply::Array(vec![Reply::Value(value)]);
+        assert_eq!(
+            serialize_reply_into_bounded(&reply, &opts, &mut out, usize::MAX, &mut meter),
+            Err(SerializeStop::TooManyEntries)
+        );
+    }
+
+    /// The nearer of the two bounds names the refusal, at its exact edge.
+    #[test]
+    fn a_serialization_refusal_names_the_bound_it_met() {
+        let doc = tape(&format!("[{}0]", "0,".repeat(99)));
+        let value = TapeDoc::from_bytes(&doc).expect("a valid document").root();
+        let opts = SerializeOpts::default();
+        // 100 digits, 99 commas, 2 brackets: 201 bytes, 4 blocks.
+        let write = |limit: usize, meter: &mut EntryMeter| {
+            let mut out = b"already here".to_vec();
+            serialize_into_bounded(value, &opts, &mut out, 12 + limit, meter)
+        };
+        let mut meter = EntryMeter::with_limit(4);
+        assert_eq!(write(201, &mut meter), Ok(()));
+        assert_eq!(meter.left(), 0);
+        let too_large = Err(SerializeStop::TooLarge(ReplyTooLarge));
+        assert_eq!(write(200, &mut EntryMeter::with_limit(4)), too_large);
+        let spent = Err(SerializeStop::TooManyEntries);
+        assert_eq!(write(201, &mut EntryMeter::with_limit(3)), spent);
+        assert_eq!(write(usize::MAX - 12, &mut EntryMeter::with_limit(0)), spent);
+        assert_eq!(write(usize::MAX - 12, &mut EntryMeter::replay()), Ok(()));
     }
 
     #[test]

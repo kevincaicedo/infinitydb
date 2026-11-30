@@ -507,7 +507,8 @@ impl JsonParser {
         self.trim_scratch();
         result?;
         let out: &'o Vec<u8> = out;
-        Ok(CanonicalDoc::parsed(out))
+        let parsed = CanonicalDoc::parsed(out);
+        Ok(parsed)
     }
 
     /// Full parse over the scalar stage-1 tier (the portability fallback)

@@ -353,7 +353,7 @@ impl ArenaDoc {
 
     /// The root value, as a command reads it.
     pub fn root_value<'a>(&self, arena: &'a Arena) -> crate::cursor::MatchValue<'a> {
-        crate::cursor::MatchValue::from(deref(arena, self.root))
+        crate::cursor::MatchValue::of(deref(arena, self.root))
     }
 
     #[inline]
@@ -898,7 +898,7 @@ fn morph_begin<'t>(
 
 /// Object cursor (arena arm). `len()` is O(1) — the node stores its count.
 #[derive(Copy, Clone, Debug)]
-pub struct ObjRef<'a> {
+pub(crate) struct ObjRef<'a> {
     arena: &'a Arena,
     addr: ArenaAddr,
     count: u32,
@@ -907,7 +907,7 @@ pub struct ObjRef<'a> {
 
 /// Array cursor (arena arm). `index()` is O(1) — slots are an array.
 #[derive(Copy, Clone, Debug)]
-pub struct ArrRef<'a> {
+pub(crate) struct ArrRef<'a> {
     arena: &'a Arena,
     addr: ArenaAddr,
     count: u32,
@@ -924,7 +924,7 @@ pub(crate) fn deref(arena: &Arena, r: DocRef) -> crate::cursor::DocValue<'_> {
         RefTag::IntInline => DocValue::I64(r.as_inline_int()),
         RefTag::IntHeap => DocValue::I64(num_bits(arena, r).cast_signed()),
         RefTag::F64 => DocValue::F64(f64::from_bits(num_bits(arena, r))),
-        RefTag::Str => DocValue::Str(DocStr(str_bytes(arena, r))),
+        RefTag::Str => DocValue::Str(DocStr::new(str_bytes(arena, r))),
         RefTag::Obj => {
             let (count, cap) = read_header(arena, r.addr());
             DocValue::Obj(crate::cursor::ObjCursor::Arena(ObjRef {
@@ -954,12 +954,12 @@ impl<'a> ObjRef<'a> {
     }
 
     #[inline]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.count as usize
     }
 
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.count == 0
     }
 
@@ -969,39 +969,16 @@ impl<'a> ObjRef<'a> {
         let at = NODE_HDR + i as usize * OBJ_ENTRY;
         let key = read_ref_at(self.arena, self.addr, bytes, at);
         let val = read_ref_at(self.arena, self.addr, bytes, at + 8);
-        (DocStr(str_bytes(self.arena, key)), deref(self.arena, val))
+        (DocStr::new(str_bytes(self.arena, key)), deref(self.arena, val))
     }
 
-    pub fn iter(&self) -> ObjIter<'a> {
+    pub(crate) fn iter(&self) -> ObjIter<'a> {
         ObjIter { obj: *self, idx: 0 }
-    }
-
-    /// First entry whose key equals `key` — the same pinned rule as the
-    /// tape arm (ADR-0036 D5).
-    /// First entry whose key equals `key`. Scans keys only — the value
-    /// slot is read and dereferenced once, on the match: `entry(i)` per
-    /// scanned entry paid a second slot read plus a full value `deref`
-    /// (`DocValue` construction, header reads for containers) that the
-    /// non-matching case throws away (~49%/17% of the S02 arena
-    /// criterion row in `entry`/`deref` — perf annotate; A/B −38%:
-    /// `.artifacts/m3/s02-traverse-opt-20260711/`).
-    #[inline]
-    pub fn get(&self, key: &[u8]) -> Option<crate::cursor::DocValue<'a>> {
-        let bytes = node_len(self.cap, OBJ_ENTRY);
-        for i in 0..self.count {
-            let at = NODE_HDR + i as usize * OBJ_ENTRY;
-            let key_ref = read_ref_at(self.arena, self.addr, bytes, at);
-            if str_bytes(self.arena, key_ref) == key {
-                let val_ref = read_ref_at(self.arena, self.addr, bytes, at + 8);
-                return Some(deref(self.arena, val_ref));
-            }
-        }
-        None
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct ObjIter<'a> {
+pub(crate) struct ObjIter<'a> {
     obj: ObjRef<'a>,
     idx: u32,
 }
@@ -1027,16 +1004,11 @@ impl<'a> ArrRef<'a> {
     }
 
     #[inline]
-    pub fn len(&self) -> usize {
-        self.count as usize
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.count == 0
     }
 
-    pub fn index(&self, i: usize) -> Option<crate::cursor::DocValue<'a>> {
+    fn index(&self, i: usize) -> Option<crate::cursor::DocValue<'a>> {
         if i >= self.count as usize {
             return None;
         }
@@ -1053,13 +1025,13 @@ impl<'a> ArrRef<'a> {
         (value, ordinal.saturating_add(1).min(count))
     }
 
-    pub fn iter(&self) -> ArrIter<'a> {
+    pub(crate) fn iter(&self) -> ArrIter<'a> {
         ArrIter { arr: *self, idx: 0 }
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct ArrIter<'a> {
+pub(crate) struct ArrIter<'a> {
     arr: ArrRef<'a>,
     idx: u32,
 }

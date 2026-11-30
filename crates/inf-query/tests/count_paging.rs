@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use inf_doc::{DocValue, JsonParser, TapeDoc, path};
+use inf_doc::{JsonParser, TapeDoc, path};
 use inf_query::access::{AccessStep, RangeEdge};
 use inf_query::page::{PageError, PageOutcome, PageResume, RangePager};
 use inf_query::partiql::{CatalogView, CompiledStatement, compile};
@@ -116,7 +116,7 @@ fn run_page(
             None => true,
             Some(vm) => {
                 let tape = TapeDoc::from_bytes(doc).expect("valid idoc");
-                vm.eval(DocValue::from(tape.root()), 10_000).expect("fuel suffices").verdict
+                vm.eval(tape.root(), 10_000).expect("fuel suffices").verdict
             }
         };
         if matched {

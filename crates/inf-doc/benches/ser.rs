@@ -54,6 +54,7 @@ use criterion::{Criterion, criterion_group};
 use std::hint::black_box;
 use std::process::ExitCode;
 
+use inf_doc::path::EntryMeter;
 use inf_doc::ser::{Reply, SerializeOpts, serialize_into_bounded, serialize_reply_into_bounded};
 use inf_doc::{CanonicalDoc, JsonParser, MatchValue, TapeDoc};
 
@@ -166,7 +167,8 @@ fn reply_op<const NOPS: u8>(
 ) -> usize {
     plant::<NOPS>();
     out.clear();
-    serialize_reply_into_bounded(reply, opts, out, REPLY_BYTES_MAX).expect("within the budget");
+    serialize_reply_into_bounded(reply, opts, out, REPLY_BYTES_MAX, &mut EntryMeter::new())
+        .expect("within the budget");
     out.len()
 }
 
@@ -178,7 +180,8 @@ fn arrpop_op<const NOPS: u8>(
 ) -> usize {
     plant::<NOPS>();
     out.clear();
-    serialize_into_bounded(value, opts, out, REPLY_BYTES_MAX).expect("within the budget");
+    serialize_into_bounded(value, opts, out, REPLY_BYTES_MAX, &mut EntryMeter::new())
+        .expect("within the budget");
     out.len()
 }
 

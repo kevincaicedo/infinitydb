@@ -1,6 +1,7 @@
 #![allow(
+    clippy::disallowed_methods,
     clippy::disallowed_types,
-    reason = "test target: std containers in test code, outside cell code (ADR-0163 D2)"
+    reason = "test target: its own meter and std containers in test code, outside cell code (ADR-0163 D2)"
 )]
 //! M3-S06 serializer ACs:
 //!
@@ -28,7 +29,11 @@ use proptest::prelude::*;
 use inf_alloc::arena::{Arena, ArenaConfig};
 use inf_doc::arena::ArenaDoc;
 use inf_doc::model::{self, Value};
-use inf_doc::{JsonParser, SerializeOpts, TapeDoc, serialize_canonical_into, serialize_into};
+use inf_doc::path::EntryMeter;
+use inf_doc::{
+    JsonParser, SerializeOpts, TapeDoc, serialize_canonical_into, serialize_into,
+    serialize_into_bounded,
+};
 
 /// Model documents over the full scalar range (bit-exact f64 included).
 fn value_strategy() -> impl Strategy<Value = Value> {
@@ -81,7 +86,7 @@ fn tape_of(v: &Value) -> Vec<u8> {
 fn canonical_text(bytes: &[u8]) -> Vec<u8> {
     let doc = TapeDoc::from_bytes(bytes).expect("validates");
     let mut out = Vec::new();
-    serialize_canonical_into(doc.root().into(), &mut out);
+    serialize_canonical_into(&doc, &mut out);
     out
 }
 
@@ -119,7 +124,14 @@ proptest! {
         let mut arena = Arena::new(ArenaConfig::default());
         let morphed = ArenaDoc::from_tape(&doc, &mut arena).expect("morphs");
         let mut arena_text = Vec::new();
-        serialize_canonical_into(morphed.root_value(&arena).into(), &mut arena_text);
+        serialize_into_bounded(
+            morphed.root_value(&arena),
+            &SerializeOpts::default(),
+            &mut arena_text,
+            usize::MAX,
+            &mut EntryMeter::replay(),
+        )
+        .expect("no limit and a meter that refuses nothing");
         prop_assert_eq!(tape_text, arena_text);
     }
 
@@ -143,7 +155,7 @@ proptest! {
         let doc = TapeDoc::from_bytes(&bytes).expect("validates");
         let opts = SerializeOpts { indent: b"  ", newline: b"\n", space: b" " };
         let mut ours = Vec::new();
-        serialize_into(doc.root().into(), &opts, &mut ours);
+        serialize_into(&doc, &opts, &mut ours);
         let serde_text = serde_json::to_string_pretty(&serde_of(&v)).expect("serializes");
         prop_assert_eq!(
             String::from_utf8(ours).expect("valid UTF-8"),
@@ -196,7 +208,7 @@ fn empty_containers_print_compact() {
         let doc = TapeDoc::from_bytes(&bytes).expect("validates");
         let opts = SerializeOpts { indent: b"\t", newline: b"\n", space: b" " };
         let mut pretty = Vec::new();
-        serialize_into(doc.root().into(), &opts, &mut pretty);
+        serialize_into(&doc, &opts, &mut pretty);
         assert_eq!(pretty, expected.as_bytes());
     }
 }
@@ -210,7 +222,7 @@ fn options_are_arbitrary_bytes() {
     let doc = TapeDoc::from_bytes(&bytes).expect("validates");
     let opts = SerializeOpts { indent: b"><", newline: b"|", space: b"_" };
     let mut out = Vec::new();
-    serialize_into(doc.root().into(), &opts, &mut out);
+    serialize_into(&doc, &opts, &mut out);
     assert_eq!(String::from_utf8(out).expect("valid UTF-8"), "{|><\"a\":_[|><><1,|><><2|><]|}");
 }
 
@@ -222,7 +234,7 @@ fn serializer_appends_to_existing_buffer() {
     let doc = TapeDoc::from_bytes(&bytes).expect("validates");
     let mut out = b"$XXXXXXXX\r\n".to_vec();
     let reserved = out.len();
-    serialize_canonical_into(doc.root().into(), &mut out);
+    serialize_canonical_into(&doc, &mut out);
     assert_eq!(&out[..reserved], b"$XXXXXXXX\r\n");
     assert_eq!(&out[reserved..], b"42");
 }

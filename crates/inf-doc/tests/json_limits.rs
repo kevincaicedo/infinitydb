@@ -134,7 +134,7 @@ fn buffer_reuse_survives_rejection() {
     p.parse_into(b"{\"ok\":true}", &mut out).expect("parses after a rejection");
     let doc = inf_doc::TapeDoc::from_bytes(&out).expect("valid canonical idoc");
     let mut text = Vec::new();
-    inf_doc::serialize_canonical_into(doc.root().into(), &mut text);
+    inf_doc::serialize_canonical_into(&doc, &mut text);
     assert_eq!(text, b"{\"ok\":true}");
 }
 

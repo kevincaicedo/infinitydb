@@ -13,7 +13,7 @@
 
 use std::sync::OnceLock;
 
-use inf_doc::{DocValue, JsonParser, TapeDoc};
+use inf_doc::{JsonParser, TapeDoc};
 use inf_query::predicate::{PredicateEvalError, PredicateProgram, PredicateVm, encode};
 use libfuzzer_sys::fuzz_target;
 
@@ -48,7 +48,7 @@ fuzz_target!(|data: &[u8]| {
         let vm = PredicateVm::new(&program);
         for bytes in corpus() {
             let tape = TapeDoc::from_validated_bytes(bytes);
-            let root = DocValue::from(tape.root());
+            let root = tape.root();
             let first = vm.eval(root, 10_000);
             let second = vm.eval(root, 10_000);
             assert_eq!(first, second, "evaluation must be deterministic (L7)");

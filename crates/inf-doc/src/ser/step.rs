@@ -67,6 +67,9 @@ use super::{
     Atom, CountingSink, EmitSink, Root, SeparatorPosition, SerializeOpts, TapeSource, put_atom,
     put_escaped, put_separator, put_separator_window,
 };
+use crate::cursor::DocValue;
+#[cfg(any(test, fuzzing))]
+use crate::cursor::MatchValue;
 use crate::error::DocError;
 use crate::header::{self, FLAG_INTERNED, HEADER_LEN};
 #[cfg(any(test, fuzzing))]
@@ -902,7 +905,7 @@ impl DocRoot {
     fn of(doc: &[u8]) -> Result<DocRoot, DocError> {
         let wide_doc = DocError::TooLarge { bytes: doc.len() };
         let (value, _) = read_value(&doc[HEADER_LEN..], Dict::empty(), 0);
-        match Root::of(value.into()) {
+        match Root::of(DocValue::of_tape(value)) {
             Root::Atom(atom) => {
                 let region_at = u32::try_from(doc.len()).map_err(|_| wide_doc)?;
                 Ok(DocRoot { origin: Origin::Atom(atom), region_at })
@@ -1205,12 +1208,9 @@ pub struct SlicedStep<'a> {
 /// A value's root for a sliced run; `None` for a tree-form value, which
 /// no step walks.
 #[cfg(any(test, fuzzing))]
-fn sliced_root<'a>(
-    value: crate::DocValue<'a>,
-    base_depth: usize,
-) -> Option<(Emitter, TapeSource<'a>)> {
+fn sliced_root<'a>(value: MatchValue<'a>, base_depth: usize) -> Option<(Emitter, TapeSource<'a>)> {
     let mut emitter = Emitter::new();
-    match Root::of(value) {
+    match Root::of(value.raw()) {
         Root::Atom(atom) => {
             emitter.begin(Origin::Atom(atom), 0);
             Some((emitter, TapeSource { region: &[], dict: Dict::empty() }))
@@ -1230,7 +1230,7 @@ fn sliced_root<'a>(
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
 pub fn serialize_sliced(
-    value: crate::DocValue<'_>,
+    value: MatchValue<'_>,
     opts: &SerializeOpts<'_>,
     base_depth: usize,
     out: &mut Vec<u8>,
@@ -1262,7 +1262,7 @@ pub fn serialize_sliced(
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
 pub fn measure_sliced(
-    value: crate::DocValue<'_>,
+    value: MatchValue<'_>,
     opts: &SerializeOpts<'_>,
     base_depth: usize,
     budgets: &mut dyn FnMut() -> StepBudget,
@@ -1285,7 +1285,7 @@ pub fn measure_sliced(
 mod tests {
     use super::*;
     use crate::ser_frozen as frozen;
-    use crate::{DocValue, JsonParser, TapeDoc};
+    use crate::{JsonParser, TapeDoc};
 
     const COMPACT: SerializeOpts<'static> = SerializeOpts { indent: b"", newline: b"", space: b"" };
     /// Separators of several bytes, one multi-byte: a step edge falls inside each.
@@ -1304,7 +1304,7 @@ mod tests {
     /// A document's root container, as a walk is rooted at it.
     fn container(doc: &[u8]) -> (TapeSource<'_>, Opener) {
         let root = TapeDoc::from_bytes(doc).expect("the fixture validates").root();
-        let Root::Tape { source, opener } = Root::of(DocValue::from(root)) else {
+        let Root::Tape { source, opener } = Root::of(root.raw()) else {
             panic!("the fixture is a tape container");
         };
         (source, opener)
@@ -1314,7 +1314,7 @@ mod tests {
     fn frozen_bytes(doc: &[u8], opts: &SerializeOpts<'_>) -> Vec<u8> {
         let root = TapeDoc::from_bytes(doc).expect("the fixture validates").root();
         let mut out = Vec::new();
-        frozen::serialize_into(DocValue::from(root), opts, &mut out);
+        frozen::serialize_into(root.raw(), opts, &mut out);
         out
     }
 

@@ -264,17 +264,23 @@ fn oracle_entries(
     let program = compile(path.as_bytes()).expect("valid path");
     for key in &keys {
         let Ok(Some(read)) = store.json_get(key, now) else { continue };
-        let evaluation = eval(&program, read.root, &EvalLimits::default(), &mut EntryMeter::new())
+        let mut meter = EntryMeter::new();
+        let evaluation = eval(&program, read.root, &EvalLimits::default(), &mut meter)
             .expect("test docs are small");
         let hash = KeyHasher::default().hash(key);
         let mut buf = IndexKeyBuf::new();
+        let mut text = Vec::new();
         for &value in evaluation.values() {
-            let scalar = match inf_doc::DocValue::from(value) {
-                inf_doc::DocValue::Null => IndexScalar::Null,
-                inf_doc::DocValue::Bool(b) => IndexScalar::Bool(b),
-                inf_doc::DocValue::I64(v) => IndexScalar::I64(v),
-                inf_doc::DocValue::F64(f) => IndexScalar::F64(f),
-                inf_doc::DocValue::Str(s) => IndexScalar::Utf8(s.to_str()),
+            let scalar = match value {
+                inf_doc::MatchValue::Null => IndexScalar::Null,
+                inf_doc::MatchValue::Bool(b) => IndexScalar::Bool(b),
+                inf_doc::MatchValue::I64(v) => IndexScalar::I64(v),
+                inf_doc::MatchValue::F64(f) => IndexScalar::F64(f),
+                inf_doc::MatchValue::Str(s) => {
+                    text.clear();
+                    s.copy_into(&mut text, &mut meter).expect("under the ceiling");
+                    IndexScalar::Utf8(std::str::from_utf8(&text).expect("a document's text"))
+                }
                 _ => continue,
             };
             if index_key_encode(key_type, scalar, &mut buf).is_ok() {

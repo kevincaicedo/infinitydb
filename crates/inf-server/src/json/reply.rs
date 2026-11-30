@@ -26,7 +26,8 @@ use inf_doc::apply::{ApplyError, Number, Unapplied};
 use inf_doc::json::{JsonErrorKind, JsonParseError};
 use inf_doc::path::{EntryMeter, EvalError, PathError};
 use inf_doc::ser::{
-    Reply, ReplyTooLarge, SerializeOpts, serialize_into_bounded, serialize_reply_into_bounded,
+    Reply, ReplyTooLarge, SerializeOpts, SerializeStop, serialize_into_bounded,
+    serialize_reply_into_bounded,
 };
 use inf_doc::{MatchStr, MatchValue};
 use inf_store::{OpError, ReplyLimit};
@@ -109,6 +110,15 @@ pub(super) enum ReplyStop<'a> {
 impl From<ReplyTooLarge> for ReplyStop<'_> {
     fn from(refusal: ReplyTooLarge) -> Self {
         ReplyStop::Refused(refusal)
+    }
+}
+
+impl From<SerializeStop> for ReplyStop<'_> {
+    fn from(stop: SerializeStop) -> Self {
+        match stop {
+            SerializeStop::TooLarge(refusal) => ReplyStop::from(refusal),
+            SerializeStop::TooManyEntries => ReplyStop::from(EvalError::TooManyEntries),
+        }
     }
 }
 
@@ -330,22 +340,26 @@ impl<'w, 'b> JsonReply<'w, 'b> {
         }
     }
 
-    /// One value serialized as a bulk of JSON text.
+    /// One value serialized as a bulk of JSON text, its blocks charged to
+    /// the meter.
     pub(super) fn document(
         &mut self,
         value: MatchValue<'_>,
         opts: &SerializeOpts<'_>,
-    ) -> Result<(), ReplyTooLarge> {
-        self.patched(|out, limit| serialize_into_bounded(value, opts, out, limit))
+    ) -> Result<(), ReplyStop<'static>> {
+        self.patched(|out, limit, meter| serialize_into_bounded(value, opts, out, limit, meter))
     }
 
-    /// A reply tree serialized as one bulk of JSON text.
+    /// A reply tree serialized as one bulk of JSON text, its blocks charged
+    /// to the meter.
     pub(super) fn reply_tree(
         &mut self,
         reply: &Reply<'_>,
         opts: &SerializeOpts<'_>,
-    ) -> Result<(), ReplyTooLarge> {
-        self.patched(|out, limit| serialize_reply_into_bounded(reply, opts, out, limit))
+    ) -> Result<(), ReplyStop<'static>> {
+        self.patched(|out, limit, meter| {
+            serialize_reply_into_bounded(reply, opts, out, limit, meter)
+        })
     }
 
     /// A patched bulk under the account. The payload is written ahead of
@@ -355,28 +369,29 @@ impl<'w, 'b> JsonReply<'w, 'b> {
     /// rolled back when it crossed.
     fn patched(
         &mut self,
-        serialize: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), ReplyTooLarge>,
-    ) -> Result<(), ReplyTooLarge> {
+        serialize: impl FnOnce(&mut Vec<u8>, usize, &mut EntryMeter) -> Result<(), SerializeStop>,
+    ) -> Result<(), ReplyStop<'static>> {
         let frame_at = self.writer.buffered_bytes();
         let frame = self.writer.mark();
         let stop = self.limit.serializer_stop(PATCHED_HEADER_SLACK_BYTES);
         let limit = self.start_offset_bytes.saturating_add(stop);
         let mut built_bytes = 0;
-        let written = self.writer.try_bulk_patched(|out| {
-            let result = serialize(out, limit);
+        let JsonReply { writer, meter, .. } = self;
+        let written = writer.try_bulk_patched(|out| {
+            let result = serialize(out, limit, meter);
             if result.is_err() {
                 built_bytes = out.len() - frame_at;
             }
             result
         });
-        if let Err(refusal) = written {
+        if let Err(stop) = written {
             self.discarded_bytes += built_bytes;
-            return Err(refusal);
+            return Err(stop.into());
         }
         if let Err(refusal) = self.limit.admits(self.written_bytes()) {
             self.discarded_bytes += self.writer.buffered_bytes() - frame_at;
             self.writer.rollback(&frame);
-            return Err(refusal);
+            return Err(refusal.into());
         }
         Ok(())
     }

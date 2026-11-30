@@ -179,12 +179,24 @@ pub enum MatchResult {
 /// A popped element's byte offset into the body its plan ran on. A plan
 /// makes one and nothing else does: an integer a caller chooses cannot become
 /// a place to read (ADR-0217 D8).
+///
+/// ```compile_fail,E0423
+/// let _ = inf_doc::PoppedAt(0u32);
+/// ```
+/// ```compile_fail,E0277
+/// let _ = inf_doc::PoppedAt::from(0u32);
+/// ```
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PoppedAt(u32);
 
 impl PoppedAt {
+    #[cfg(any(test, fuzzing, feature = "test-support"))]
     pub fn offset(self) -> u32 {
         self.0
+    }
+
+    pub(crate) fn byte_offset(self) -> usize {
+        self.0 as usize
     }
 }
 
@@ -403,8 +415,7 @@ pub fn apply(
     if program.is_root() && matches!(op, ApplyOp::Del) {
         return Err(ApplyError::RootDelete);
     }
-    #[cfg(feature = "doc-intern-keys")]
-    debug_assert!(doc.dict().is_empty(), "apply requires the plain canonical form (ADR-0038 D3)");
+    debug_assert!(doc.is_plain(), "apply requires the plain canonical form (ADR-0038 D3)");
     let body = doc.body();
     let matches = eval_located(program, doc.root(), limits, meter)?.matches;
     let canon = matches.canonical();
@@ -424,7 +435,8 @@ pub fn apply(
     }
     check_depth(&kept, op, doc_limits.depth_max())?;
     let bytes = build_output(body, &kept, doc_limits.body_bytes_max())?;
-    Ok(ApplyOutcome { document: Some(CanonicalDoc::emitted(bytes)), results, applied })
+    let document = CanonicalDoc::emitted(bytes);
+    Ok(ApplyOutcome { document: Some(document), results, applied })
 }
 
 /// Refuse, before any output byte exists, a kept edit whose enclosing
@@ -780,7 +792,8 @@ fn plan_member_set(body: &[u8], site: &Site, key: &[u8], fragment: &[u8]) -> Ver
             _ => unreachable!("validated object key positions hold strings"),
         };
         let val_end = skip_value(body, val_at);
-        if entry_key.as_bytes() == key {
+        let found = entry_key.same_bytes(key);
+        if found {
             return Verdict::Apply {
                 result: MatchResult::Set,
                 edit: Some(Edit {

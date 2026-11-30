@@ -647,7 +647,7 @@ fn get_build<'a>(
         1 => members.swap_remove(0).1,
         _ => Reply::Object(members),
     };
-    Ok(reply.reply_tree(&tree, &args.opts)?)
+    reply.reply_tree(&tree, &args.opts)
 }
 
 /// One path's reply subtree: `$` mode wraps every match in an array;
@@ -950,7 +950,7 @@ fn number_reply<'a>(
             None => Reply::Value(MatchValue::Null),
         })
         .collect();
-    Ok(reply.reply_tree(&Reply::Array(members), &SerializeOpts::default())?)
+    reply.reply_tree(&Reply::Array(members), &SerializeOpts::default())
 }
 
 fn number_of(result: &MatchResult) -> Option<Number> {

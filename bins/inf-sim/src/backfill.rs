@@ -25,13 +25,13 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use inf_doc::path::{EntryMeter, EvalLimits, compile, eval};
-use inf_doc::{DocValue, PathProgram, TapeDoc};
+use inf_doc::{MatchValue, PathProgram, TapeDoc};
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_log::fs::sim::{SimDisk, StallConfig};
 use inf_store::{
-    CheckpointImage, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState,
-    Keyspace, NsId, OrderedCursor, index_key_encode,
+    CheckpointImage, IndexId, IndexKeyBuf, IndexKeySink, IndexKeyType, IndexScalar, IndexSpec,
+    IndexState, Keyspace, NsId, OrderedCursor, index_key_encode,
 };
 
 use crate::durable::{
@@ -193,15 +193,21 @@ pub(crate) fn cell_truth(
             };
             let hash = ks.hasher().hash(key);
             for &value in evaluation.values() {
-                let scalar = match DocValue::from(value) {
-                    DocValue::Null => IndexScalar::Null,
-                    DocValue::Bool(b) => IndexScalar::Bool(b),
-                    DocValue::I64(v) => IndexScalar::I64(v),
-                    DocValue::F64(f) => IndexScalar::F64(f),
-                    DocValue::Str(s) => IndexScalar::Utf8(s.to_str()),
-                    DocValue::Obj(_) | DocValue::Arr(_) => continue,
+                let key = match value {
+                    MatchValue::Null => index_key_encode(key_type, IndexScalar::Null, &mut buf),
+                    MatchValue::Bool(b) => {
+                        index_key_encode(key_type, IndexScalar::Bool(b), &mut buf)
+                    }
+                    MatchValue::I64(v) => index_key_encode(key_type, IndexScalar::I64(v), &mut buf),
+                    MatchValue::F64(f) => index_key_encode(key_type, IndexScalar::F64(f), &mut buf),
+                    MatchValue::Str(text) => {
+                        let mut sink = IndexKeySink::new(key_type, &mut buf);
+                        let Ok(key) = text.text_into(&mut sink, &mut meter) else { return };
+                        key
+                    }
+                    MatchValue::Obj(_) | MatchValue::Arr(_) => continue,
                 };
-                if index_key_encode(key_type, scalar, &mut buf).is_ok() {
+                if key.is_ok() {
                     out.insert((buf.as_bytes().to_vec(), hash));
                 }
             }

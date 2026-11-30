@@ -75,7 +75,7 @@ pub(crate) fn corpus_documents() -> &'static [CorpusDoc] {
             let Ok(idoc) = parser.parse(&bytes) else { continue };
             let doc = TapeDoc::from_bytes(&idoc).expect("parser output validates");
             let mut text = Vec::new();
-            serialize_canonical_into(doc.root().into(), &mut text);
+            serialize_canonical_into(&doc, &mut text);
             if text.is_empty() || text.len() > CORPUS_CANONICAL_MAX {
                 continue;
             }
@@ -391,7 +391,7 @@ fn document_images(store: &inf_store::CellStore, now: Nanos) -> BTreeMap<Vec<u8>
 fn canonical_text(idoc: &[u8]) -> Result<Vec<u8>, String> {
     let doc = TapeDoc::from_bytes(idoc).map_err(|e| format!("{e:?}"))?;
     let mut text = Vec::new();
-    serialize_canonical_into(doc.root().into(), &mut text);
+    serialize_canonical_into(&doc, &mut text);
     Ok(text)
 }
 

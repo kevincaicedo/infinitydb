@@ -9,7 +9,7 @@
 //! frames under perf).
 
 use inf_alloc::CountingAllocator;
-use inf_doc::{DocValue, JsonParser, TapeDoc, path};
+use inf_doc::{JsonParser, TapeDoc, path};
 use inf_query::predicate::{CmpOp, Constant, Predicate, PredicateVm, encode};
 
 #[global_allocator]
@@ -49,7 +49,7 @@ fn eval_path_allocates_nothing() {
         .parse(br#"{"price":20,"status":"open","tags":[1,2,3],"nested":{"a":1}}"#)
         .expect("fixture parses");
     let tape = TapeDoc::from_bytes(&bytes).expect("parser emits valid idoc");
-    let root = DocValue::from(tape.root());
+    let root = tape.root();
 
     // Warm every VM once before observing the counter.
     for vm in &vms {

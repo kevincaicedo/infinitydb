@@ -6,7 +6,7 @@
 //! - **RESP replies** (S11): a bulk string needs its byte length *before*
 //!   its bytes, and measuring serialized length costs as much as
 //!   serializing — so the wire layer reserves the maximal length-header
-//!   width, calls [`serialize_into`] once (it appends), back-patches the
+//!   width, calls [`serialize_into_bounded`] once (it appends), back-patches the
 //!   actual length, and adjusts the iovec start. Never serialize twice;
 //!   never build an intermediate string. This module owns the append
 //!   contract; the reserve/back-patch half lands with the S11 seam.
@@ -49,7 +49,7 @@
 //! thresholds) starts **empty** and grows only from S21 oracle diffs
 //! (L8: deviations are measured, never guessed). NaN/±Inf are
 //! unrepresentable in idoc (validator-enforced at the trust boundary),
-//! so `format_finite`'s precondition holds for every `DocValue::F64`.
+//! so `format_finite`'s precondition holds for every double.
 //!
 //! String escaping is serde_json-parity: `"` and `\` get two-byte
 //! escapes; control bytes < 0x20 get `\b \t \n \f \r` or `\u00xx`
@@ -72,7 +72,8 @@ use core::num::NonZeroU32;
 use crate::apply::Number;
 use crate::cursor::{ArrCursor, ArrEntries, DocValue, MatchValue, ObjCursor, ObjEntries};
 use crate::limits::{ESCAPE_BYTES_MAX, I64_TEXT_BYTES_MAX};
-use crate::tape::Dict;
+use crate::path::{EntryMeter, blocks_of};
+use crate::tape::{Dict, TapeDoc};
 
 mod step;
 
@@ -110,6 +111,15 @@ impl SerializeOpts<'_> {
 /// an explicit budget instead of building an unbounded buffer.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ReplyTooLarge;
+
+/// Why a bounded serialization stopped.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum SerializeStop {
+    /// The text passes the caller's byte limit.
+    TooLarge(ReplyTooLarge),
+    /// The command's meter cannot pay for the text (ADR-0217 D6).
+    TooManyEntries,
+}
 
 /// Where serialized text goes: bytes appended in order, and nothing read
 /// back. A sink of fixed capacity sizes itself to its step's byte budget
@@ -190,33 +200,61 @@ impl EmitSink for CountingSink {
     }
 }
 
-/// Serialize `value` as JSON text, appending to `out`.
-pub fn serialize_into(value: DocValue<'_>, opts: &SerializeOpts<'_>, out: &mut Vec<u8>) {
+/// Serialize a whole document as JSON text, appending to `out`. It takes no
+/// value, so a caller cannot run it uncharged once a match (ADR-0217 D8).
+pub fn serialize_into(doc: &TapeDoc<'_>, opts: &SerializeOpts<'_>, out: &mut Vec<u8>) {
     let mut emitter = Emitter::new();
     let compact_mode = opts.is_compact();
+    let value = DocValue::of_tape(doc.root_ref());
     let Ok(()) = value_text::<false>(&mut emitter, value, opts, compact_mode, 0, out, 0) else {
         unreachable!("unbounded serialization never refuses");
     };
 }
 
-/// [`serialize_into`] under a byte budget: refuses once `out` would pass
+/// One value as JSON text under a byte budget: refuses once `out` would pass
 /// `limit` (counted over the whole buffer, so a caller measures from its
-/// own baseline by passing `out.len() + budget`). On `Err` the buffer
-/// holds a truncated prefix — callers roll the frame back
-/// (`RespWriter::try_bulk_patched`) and answer an error. The prefix ends
-/// at most [`EMIT_OVERSHOOT_BYTES_MAX`](crate::limits::EMIT_OVERSHOOT_BYTES_MAX)
-/// past `limit`: one escape sequence or one number, boolean or `null`
-/// token, never a string or a separator.
+/// own baseline by passing `out.len() + budget`). Each block of the text
+/// written is charged to `meter`, and the text stops where the meter can
+/// pay no more, so a `limit` of `usize::MAX` buys no free byte. On `Err` the
+/// buffer holds a truncated prefix — callers roll the frame back
+/// (`RespWriter::try_bulk_patched`) and answer an error — and nothing is
+/// charged. The prefix ends at most
+/// [`EMIT_OVERSHOOT_BYTES_MAX`](crate::limits::EMIT_OVERSHOOT_BYTES_MAX)
+/// past where it stopped: one escape sequence or one number, boolean or
+/// `null` token, never a string or a separator.
 pub fn serialize_into_bounded(
     value: MatchValue<'_>,
     opts: &SerializeOpts<'_>,
     out: &mut Vec<u8>,
     limit: usize,
-) -> Result<(), ReplyTooLarge> {
-    let mut emitter = Emitter::new();
-    let value = DocValue::from(value);
-    value_text::<true>(&mut emitter, value, opts, opts.is_compact(), 0, out, limit)?;
-    check::<true>(out, limit)
+    meter: &mut EntryMeter,
+) -> Result<(), SerializeStop> {
+    charged(out, limit, meter, |out, stop| {
+        let mut emitter = Emitter::new();
+        value_text::<true>(&mut emitter, value.raw(), opts, opts.is_compact(), 0, out, stop)?;
+        check::<true>(out, stop)
+    })
+}
+
+/// One bounded write: it stops at the caller's `limit`, or at the last byte
+/// `meter` can pay for when that is nearer, and what it wrote is charged.
+#[inline(always)]
+fn charged(
+    out: &mut Vec<u8>,
+    limit: usize,
+    meter: &mut EntryMeter,
+    write: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), ReplyTooLarge>,
+) -> Result<(), SerializeStop> {
+    let begin = out.len();
+    let paid_to = meter.reach_end(begin);
+    match write(out, limit.min(paid_to)) {
+        Ok(()) => {
+            let written = out.get(begin..).unwrap_or_default();
+            meter.charge(blocks_of(written.len())).map_err(|_| SerializeStop::TooManyEntries)
+        }
+        Err(refusal) if limit <= paid_to => Err(SerializeStop::TooLarge(refusal)),
+        Err(_) => Err(SerializeStop::TooManyEntries),
+    }
 }
 
 /// A reply-shaped JSON tree (M3-S11; ADR-0041 D7): `$`-mode replies wrap
@@ -234,60 +272,55 @@ pub enum Reply<'a> {
     Object(Vec<(&'a [u8], Reply<'a>)>),
 }
 
-/// Serialize a reply tree, appending to `out` (see [`Reply`]).
-pub fn serialize_reply_into(reply: &Reply<'_>, opts: &SerializeOpts<'_>, out: &mut Vec<u8>) {
-    let Ok(()) = reply_text::<false>(reply, opts, out, 0) else {
-        unreachable!("unbounded serialization never refuses");
-    };
-}
-
-/// [`serialize_reply_into`] under a byte budget — the contract of
-/// [`serialize_into_bounded`], for the reply-wrapper tree.
+/// A reply tree under a byte budget and the command's meter — the contract
+/// of [`serialize_into_bounded`], for the reply-wrapper tree.
 pub fn serialize_reply_into_bounded(
     reply: &Reply<'_>,
     opts: &SerializeOpts<'_>,
     out: &mut Vec<u8>,
     limit: usize,
-) -> Result<(), ReplyTooLarge> {
-    reply_text::<true>(reply, opts, out, limit)
+    meter: &mut EntryMeter,
+) -> Result<(), SerializeStop> {
+    charged(out, limit, meter, |out, stop| reply_text(reply, opts, out, stop))
 }
 
 /// A reply's text. A reply of one value has no wrapper, so it never enters
 /// the wrapper's walk: nothing is stacked for it. Each arm is one call, the
 /// entry's last, so either kind of reply pays for its own walk alone.
 #[inline(always)]
-fn reply_text<const BOUNDED: bool>(
+fn reply_text(
     reply: &Reply<'_>,
     opts: &SerializeOpts<'_>,
     out: &mut Vec<u8>,
     limit: usize,
 ) -> Result<(), ReplyTooLarge> {
     match reply {
-        Reply::Value(value) => reply_value::<BOUNDED>(DocValue::from(*value), opts, out, limit),
-        Reply::Array(_) | Reply::Object(_) => reply_walk::<BOUNDED>(reply, opts, out, limit),
+        Reply::Value(value) => reply_value(value.raw(), opts, out, limit),
+        Reply::Array(_) | Reply::Object(_) => reply_walk(reply, opts, out, limit),
     }
 }
 
 /// A reply of one value: what [`reply_walk`] does for it, the budget
 /// checked before the value and after, with no wrapper to keep.
 #[inline(never)]
-fn reply_value<const BOUNDED: bool>(
+fn reply_value(
     value: DocValue<'_>,
     opts: &SerializeOpts<'_>,
     out: &mut Vec<u8>,
     limit: usize,
 ) -> Result<(), ReplyTooLarge> {
-    check::<BOUNDED>(out, limit)?;
+    check::<true>(out, limit)?;
     let mut emitter = Emitter::new();
-    value_text::<BOUNDED>(&mut emitter, value, opts, opts.is_compact(), 0, out, limit)?;
-    check::<BOUNDED>(out, limit)
+    value_text::<true>(&mut emitter, value, opts, opts.is_compact(), 0, out, limit)?;
+    check::<true>(out, limit)
 }
 
-/// Canonical mode: compact, fixed number formatting — the byte-exact
-/// comparator for the E8 replay-equivalence oracle and the default
-/// (option-less) reply shape.
-pub fn serialize_canonical_into(value: DocValue<'_>, out: &mut Vec<u8>) {
+/// Canonical mode, over a whole document: compact, fixed number formatting —
+/// the byte-exact comparator for the E8 replay-equivalence oracle and the
+/// default (option-less) reply shape.
+pub fn serialize_canonical_into(doc: &TapeDoc<'_>, out: &mut Vec<u8>) {
     let mut emitter = Emitter::new();
+    let value = DocValue::of_tape(doc.root_ref());
     let opts = SerializeOpts::default();
     let Ok(()) = value_text::<false>(&mut emitter, value, &opts, true, 0, out, 0) else {
         unreachable!("unbounded serialization never refuses");
@@ -311,7 +344,7 @@ enum Wrap<'a, 'r> {
     reason = "bound: `at` counts the items of a slice below its length; `depth - 1` is under \
               a frame on the stack, so depth >= 1"
 )]
-fn reply_walk<const BOUNDED: bool>(
+fn reply_walk(
     reply: &Reply<'_>,
     opts: &SerializeOpts<'_>,
     out: &mut Vec<u8>,
@@ -322,21 +355,13 @@ fn reply_walk<const BOUNDED: bool>(
     let mut emitter = Emitter::new();
     let mut next: Option<&Reply<'_>> = Some(reply);
     loop {
-        check::<BOUNDED>(out, limit)?;
+        check::<true>(out, limit)?;
         if let Some(r) = next.take() {
             match r {
                 Reply::Value(v) => {
                     let depth = stack.len();
-                    let value = DocValue::from(*v);
-                    value_text::<BOUNDED>(
-                        &mut emitter,
-                        value,
-                        opts,
-                        compact_mode,
-                        depth,
-                        out,
-                        limit,
-                    )?;
+                    let value = v.raw();
+                    value_text::<true>(&mut emitter, value, opts, compact_mode, depth, out, limit)?;
                 }
                 Reply::Array(items) => {
                     out.push(b'[');
@@ -359,7 +384,7 @@ fn reply_walk<const BOUNDED: bool>(
         };
         if *at == count {
             if !compact_mode && count > 0 {
-                break_whole::<BOUNDED>(opts, depth - 1, out, limit)?;
+                break_whole::<true>(opts, depth - 1, out, limit)?;
             }
             out.push(closer);
             stack.pop();
@@ -371,16 +396,16 @@ fn reply_walk<const BOUNDED: bool>(
         let index = *at;
         *at += 1;
         if !compact_mode {
-            break_whole::<BOUNDED>(opts, depth, out, limit)?;
+            break_whole::<true>(opts, depth, out, limit)?;
         }
         next = Some(match frame {
             Wrap::Arr { items, .. } => &items[index],
             Wrap::Obj { items, .. } => {
                 let (key, item) = &items[index];
-                string_whole::<BOUNDED>(out, key, limit)?;
+                string_whole::<true>(out, key, limit)?;
                 out.push(b':');
                 if !compact_mode {
-                    space_whole::<BOUNDED>(opts, out, limit)?;
+                    space_whole::<true>(opts, out, limit)?;
                 }
                 item
             }
@@ -438,11 +463,11 @@ impl<'a> Root<'a> {
                 Root::Tape { source, opener: Opener::Str }
             }
             DocValue::Obj(ObjCursor::Tape(o)) => {
-                let source = TapeSource { region: o.entries, dict: o.dict };
+                let source = TapeSource { region: o.extent(), dict: o.dict() };
                 Root::Tape { source, opener: Opener::Obj }
             }
             DocValue::Arr(ArrCursor::Tape(a)) => {
-                let source = TapeSource { region: a.body, dict: a.dict };
+                let source = TapeSource { region: a.extent(), dict: a.dict() };
                 Root::Tape { source, opener: Opener::Arr }
             }
             tree @ (DocValue::Obj(ObjCursor::Arena(_)) | DocValue::Arr(ArrCursor::Arena(_))) => {

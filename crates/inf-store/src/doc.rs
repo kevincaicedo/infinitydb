@@ -297,7 +297,7 @@ fn decode_tree_handle(value: &[u8]) -> (DocRef, DocMemReport, u32) {
 /// Interned key-table region length of stored idoc bytes (0 when plain).
 #[cfg(all(feature = "doc", feature = "doc-intern-keys"))]
 fn dict_len_of(idoc: &[u8]) -> u32 {
-    TapeDoc::from_validated_bytes(idoc).dict().len() as u32
+    TapeDoc::from_validated_bytes(idoc).dict_len() as u32
 }
 
 #[cfg(all(feature = "doc", not(feature = "doc-intern-keys")))]

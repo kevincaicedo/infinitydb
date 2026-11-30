@@ -15,10 +15,16 @@ mod program;
 
 pub use ast::{Member, PathAst, Segment, SliceSpec};
 pub use cache::{PROGRAM_CACHE_DEFAULT_ENTRIES, ProgramCache};
+// The located walk is `apply`'s; its step stream is the determinism oracle's
+// input, so tests and the fuzz crate compare it too (ADR-0217 D5).
+#[cfg(any(test, fuzzing, feature = "test-support"))]
+pub use eval::{CanonicalMatches, Located, Matches, eval_located};
 pub use eval::{
-    CanonicalMatches, EntryMeter, EvalError, EvalLimits, EvalState, EvalStep, Evaluation, Located,
-    Matches, VisitEnd, VisitOutcome, eval, eval_budgeted, eval_located, eval_visit,
+    EntryMeter, EvalError, EvalLimits, EvalState, EvalStep, Evaluation, VisitEnd, VisitOutcome,
+    eval, eval_budgeted, eval_visit,
 };
+#[cfg(not(any(test, fuzzing, feature = "test-support")))]
+pub(crate) use eval::{Matches, eval_located};
 pub(crate) use eval::{blocks_of, compare_charge};
 pub(crate) use program::SimpleStep;
 pub use program::{PathProgram, PathStep, PathSteps};

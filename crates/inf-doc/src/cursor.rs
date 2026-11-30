@@ -3,12 +3,13 @@
 //! dispatch, not `dyn` — two inlined arms, no hot-path vtables
 //! (INFINITY_STYLE §Performance).
 //!
-//! Two tiers (ADR-0217 D8). The raw cursors ([`DocValue`], [`ObjCursor`],
-//! [`ArrCursor`]) read uncharged: they serve the crate's one-pass uses. A
-//! command reads through the views ([`MatchValue`], [`MatchObj`],
-//! [`MatchArr`], [`MatchStr`]): every read of theirs that loops takes the
-//! command's [`EntryMeter`] and charges it, and what they give free is O(1)
-//! on both forms.
+//! Two tiers (ADR-0217 D8). The raw cursors (`DocValue`, `ObjCursor`,
+//! `ArrCursor`) read uncharged: they are the crate's own, for uses that are
+//! one pass over one body a command, and each of their functions is a lint
+//! outside those uses (`scripts/check-raw-tier.sh`). A command reads through
+//! the views ([`MatchValue`], [`MatchObj`], [`MatchArr`], [`MatchStr`]):
+//! every read of theirs that loops takes the command's [`EntryMeter`] and
+//! charges it, and what they give free is O(1) on both forms.
 
 use core::cmp::Ordering;
 
@@ -18,7 +19,7 @@ use crate::tape::{self, DocStr, ValueRef};
 
 /// A document value behind either physical form.
 #[derive(Copy, Clone, Debug)]
-pub enum DocValue<'a> {
+pub(crate) enum DocValue<'a> {
     Null,
     Bool(bool),
     I64(i64),
@@ -28,8 +29,9 @@ pub enum DocValue<'a> {
     Arr(ArrCursor<'a>),
 }
 
-impl<'a> From<ValueRef<'a>> for DocValue<'a> {
-    fn from(v: ValueRef<'a>) -> DocValue<'a> {
+impl<'a> DocValue<'a> {
+    #[inline]
+    pub(crate) fn of_tape(v: ValueRef<'a>) -> DocValue<'a> {
         match v {
             ValueRef::Null => DocValue::Null,
             ValueRef::Bool(b) => DocValue::Bool(b),
@@ -43,21 +45,13 @@ impl<'a> From<ValueRef<'a>> for DocValue<'a> {
 }
 
 #[derive(Copy, Clone, Debug)]
-pub enum ObjCursor<'a> {
+pub(crate) enum ObjCursor<'a> {
     Tape(tape::ObjRef<'a>),
     Arena(arena::ObjRef<'a>),
 }
 
 impl<'a> ObjCursor<'a> {
-    /// Entry count. Tape walks (no stored count, D3); arena reads it.
-    pub fn len(&self) -> usize {
-        match self {
-            ObjCursor::Tape(o) => o.len(),
-            ObjCursor::Arena(o) => o.len(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         match self {
             ObjCursor::Tape(o) => o.is_empty(),
             ObjCursor::Arena(o) => o.is_empty(),
@@ -79,16 +73,7 @@ impl<'a> ObjCursor<'a> {
         }
     }
 
-    /// First entry matching `key` (memcmp; the pinned D5 rule).
-    #[inline]
-    pub fn get(&self, key: &[u8]) -> Option<DocValue<'a>> {
-        match self {
-            ObjCursor::Tape(o) => o.get(key).map(DocValue::from),
-            ObjCursor::Arena(o) => o.get(key),
-        }
-    }
-
-    pub fn iter(&self) -> ObjEntries<'a> {
+    pub(crate) fn iter(&self) -> ObjEntries<'a> {
         match self {
             ObjCursor::Tape(o) => ObjEntries::Tape(o.iter()),
             ObjCursor::Arena(o) => ObjEntries::Arena(o.iter()),
@@ -97,7 +82,7 @@ impl<'a> ObjCursor<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub enum ObjEntries<'a> {
+pub(crate) enum ObjEntries<'a> {
     Tape(tape::ObjIter<'a>),
     Arena(arena::ObjIter<'a>),
 }
@@ -107,40 +92,23 @@ impl<'a> Iterator for ObjEntries<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            ObjEntries::Tape(it) => it.next().map(|(k, v)| (k, DocValue::from(v))),
+            ObjEntries::Tape(it) => it.next().map(|(k, v)| (k, DocValue::of_tape(v))),
             ObjEntries::Arena(it) => it.next(),
         }
     }
 }
 
 #[derive(Copy, Clone, Debug)]
-pub enum ArrCursor<'a> {
+pub(crate) enum ArrCursor<'a> {
     Tape(tape::ArrRef<'a>),
     Arena(arena::ArrRef<'a>),
 }
 
 impl<'a> ArrCursor<'a> {
-    /// Element count. Tape walks; arena reads it.
-    pub fn len(&self) -> usize {
-        match self {
-            ArrCursor::Tape(a) => a.len(),
-            ArrCursor::Arena(a) => a.len(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         match self {
             ArrCursor::Tape(a) => a.is_empty(),
             ArrCursor::Arena(a) => a.is_empty(),
-        }
-    }
-
-    /// Element at `index`. Tape: `index` O(1) skips; arena: O(1).
-    /// Negative-index commands resolve against `len()` upstream.
-    pub fn index(&self, index: usize) -> Option<DocValue<'a>> {
-        match self {
-            ArrCursor::Tape(a) => a.index(index).map(DocValue::from),
-            ArrCursor::Arena(a) => a.index(index),
         }
     }
 
@@ -155,13 +123,13 @@ impl<'a> ArrCursor<'a> {
         match self {
             ArrCursor::Tape(a) => {
                 let (value, passed) = a.index_within(ordinal, entries_max);
-                (value.map(DocValue::from), passed)
+                (value.map(DocValue::of_tape), passed)
             }
             ArrCursor::Arena(a) => a.index_within(ordinal),
         }
     }
 
-    pub fn iter(&self) -> ArrEntries<'a> {
+    pub(crate) fn iter(&self) -> ArrEntries<'a> {
         match self {
             ArrCursor::Tape(a) => ArrEntries::Tape(a.iter()),
             ArrCursor::Arena(a) => ArrEntries::Arena(a.iter()),
@@ -170,7 +138,7 @@ impl<'a> ArrCursor<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub enum ArrEntries<'a> {
+pub(crate) enum ArrEntries<'a> {
     Tape(tape::ArrIter<'a>),
     Arena(arena::ArrIter<'a>),
 }
@@ -180,7 +148,7 @@ impl<'a> Iterator for ArrEntries<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            ArrEntries::Tape(it) => it.next().map(DocValue::from),
+            ArrEntries::Tape(it) => it.next().map(DocValue::of_tape),
             ArrEntries::Arena(it) => it.next(),
         }
     }
@@ -190,7 +158,25 @@ impl<'a> Iterator for ArrEntries<'a> {
 
 /// A document value as a command reads it.
 ///
-/// A copy is a borrow's: it reads no entry and starts no meter.
+/// A copy is a borrow's: it reads no entry and starts no meter. It has no
+/// `==` and no hash, each of which would read a whole value free, and the raw
+/// value behind it is not to be named.
+///
+/// ```compile_fail,E0369
+/// fn same(a: inf_doc::MatchValue<'_>, b: inf_doc::MatchValue<'_>) -> bool {
+///     a == b
+/// }
+/// ```
+/// ```compile_fail,E0277
+/// fn hashed<T: core::hash::Hash>() {}
+/// hashed::<inf_doc::MatchValue<'static>>();
+/// ```
+/// ```compile_fail,E0603
+/// use inf_doc::cursor::DocValue;
+/// ```
+/// ```compile_fail,E0432
+/// use inf_doc::DocValue;
+/// ```
 #[derive(Copy, Clone)]
 pub enum MatchValue<'a> {
     Null,
@@ -207,9 +193,10 @@ const MATCH_VALUE_BYTES_MAX: usize = 48;
 const _: () =
     assert!(size_of::<MatchValue<'_>>() <= MATCH_VALUE_BYTES_MAX, "a kept value fits its entry");
 
-impl<'a> From<DocValue<'a>> for MatchValue<'a> {
+impl<'a> MatchValue<'a> {
+    /// A raw value's view.
     #[inline]
-    fn from(value: DocValue<'a>) -> MatchValue<'a> {
+    pub(crate) fn of(value: DocValue<'a>) -> MatchValue<'a> {
         match value {
             DocValue::Null => MatchValue::Null,
             DocValue::Bool(b) => MatchValue::Bool(b),
@@ -220,21 +207,17 @@ impl<'a> From<DocValue<'a>> for MatchValue<'a> {
             DocValue::Arr(a) => MatchValue::Arr(MatchArr { raw: a }),
         }
     }
-}
 
-impl<'a> From<ValueRef<'a>> for MatchValue<'a> {
     #[inline]
-    fn from(value: ValueRef<'a>) -> MatchValue<'a> {
-        MatchValue::from(DocValue::from(value))
+    pub(crate) fn of_tape(value: ValueRef<'a>) -> MatchValue<'a> {
+        MatchValue::of(DocValue::of_tape(value))
     }
-}
 
-/// The raw value behind a view, for the readers that are not a command's
-/// handler: the serializer, the predicate VM, index maintenance and tests.
-impl<'a> From<MatchValue<'a>> for DocValue<'a> {
+    /// The raw value behind the view, for the bounded serializer, which
+    /// charges the bytes it writes.
     #[inline]
-    fn from(value: MatchValue<'a>) -> DocValue<'a> {
-        match value {
+    pub(crate) fn raw(self) -> DocValue<'a> {
+        match self {
             MatchValue::Null => DocValue::Null,
             MatchValue::Bool(b) => DocValue::Bool(b),
             MatchValue::I64(i) => DocValue::I64(i),
@@ -306,7 +289,23 @@ impl MatchValue<'_> {
     }
 }
 
-/// A string: its byte length is free, its bytes a charged compare's or copy's.
+/// A string: its byte length is free, its bytes a charged compare's, copy's
+/// or sink's. It lends no slice.
+///
+/// ```compile_fail,E0599
+/// fn bytes(text: inf_doc::MatchStr<'_>) -> usize {
+///     text.as_bytes().len()
+/// }
+/// ```
+/// ```compile_fail,E0369
+/// fn same(a: inf_doc::MatchStr<'_>, b: inf_doc::MatchStr<'_>) -> bool {
+///     a == b
+/// }
+/// ```
+/// ```compile_fail,E0277
+/// fn hashed<T: core::hash::Hash>() {}
+/// hashed::<inf_doc::MatchStr<'static>>();
+/// ```
 #[derive(Copy, Clone)]
 pub struct MatchStr<'a> {
     raw: DocStr<'a>,
@@ -335,7 +334,7 @@ impl MatchStr<'_> {
     pub fn eq(&self, other: &[u8], meter: &mut EntryMeter) -> Result<bool, EvalError> {
         let compared = if self.len() == other.len() { other.len() } else { 0 };
         meter.charge(compare_charge(compared))?;
-        Ok(self.raw.as_bytes() == other)
+        Ok(self.raw.same_bytes(other))
     }
 
     /// Byte order (memcmp, then the length), charged the shorter of the two.
@@ -357,6 +356,27 @@ impl MatchStr<'_> {
         out.extend_from_slice(self.raw.as_bytes());
         Ok(())
     }
+
+    /// Lends the text to `sink` once, each block of it charged, whatever the
+    /// sink keeps.
+    pub fn text_into<S: StrSink>(
+        &self,
+        sink: &mut S,
+        meter: &mut EntryMeter,
+    ) -> Result<S::Out, EvalError> {
+        meter.charge(blocks_of(self.len()))?;
+        Ok(sink.take(self.raw.to_str()))
+    }
+}
+
+/// Where a string's text goes without a copy: lent once, its blocks charged
+/// (ADR-0217 D8). `scripts/check-raw-tier.sh` holds its impls to the index-key
+/// encoder's and one test's; that the encoder keeps no text but a key is
+/// review's.
+pub trait StrSink {
+    type Out;
+
+    fn take(&mut self, text: &str) -> Self::Out;
 }
 
 /// An object, entered through the meter.
@@ -404,12 +424,12 @@ impl<'a> MatchObj<'a> {
     ) -> Result<Option<(u32, MatchValue<'a>)>, EvalError> {
         let compared = compare_charge(key.len());
         for (ordinal, (name, value)) in (0u32..).zip(self.raw.iter()) {
-            let name = name.as_bytes();
             // Equal lengths are compared first: a key of another length
             // reads no byte of this one.
-            meter.charge(if name.len() == key.len() { compared } else { 1 })?;
-            if name == key {
-                return Ok(Some((ordinal, MatchValue::from(value))));
+            let same_length = name.as_bytes().len() == key.len();
+            meter.charge(if same_length { compared } else { 1 })?;
+            if name.same_bytes(key) {
+                return Ok(Some((ordinal, MatchValue::of(value))));
             }
         }
         Ok(None)
@@ -440,7 +460,7 @@ impl<'a> MatchObjIter<'a> {
     ) -> Result<Option<(MatchStr<'a>, MatchValue<'a>)>, EvalError> {
         let Some((key, value)) = self.raw.next() else { return Ok(None) };
         meter.charge(1)?;
-        Ok(Some((MatchStr { raw: key }, MatchValue::from(value))))
+        Ok(Some((MatchStr { raw: key }, MatchValue::of(value))))
     }
 }
 
@@ -482,7 +502,7 @@ impl<'a> MatchArr<'a> {
     ) -> Result<Option<MatchValue<'a>>, EvalError> {
         let (value, passed) = self.raw.index_within(ordinal, meter.reach());
         meter.charge(passed)?;
-        Ok(value.map(MatchValue::from))
+        Ok(value.map(MatchValue::of))
     }
 
     /// Its elements in order, each charged as it is yielded.
@@ -492,6 +512,12 @@ impl<'a> MatchArr<'a> {
 }
 
 /// Not an `Iterator`: an adapter (`count`, `nth`, `find`) would step it free.
+///
+/// ```compile_fail,E0599
+/// fn elements(array: inf_doc::MatchArr<'_>) -> usize {
+///     array.elements().count()
+/// }
+/// ```
 pub struct MatchArrIter<'a> {
     raw: ArrEntries<'a>,
 }
@@ -507,6 +533,6 @@ impl<'a> MatchArrIter<'a> {
     pub fn next(&mut self, meter: &mut EntryMeter) -> Result<Option<MatchValue<'a>>, EvalError> {
         let Some(value) = self.raw.next() else { return Ok(None) };
         meter.charge(1)?;
-        Ok(Some(MatchValue::from(value)))
+        Ok(Some(MatchValue::of(value)))
     }
 }

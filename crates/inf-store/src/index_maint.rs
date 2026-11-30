@@ -186,8 +186,8 @@ impl IdxCounters {
 
 #[cfg(feature = "doc")]
 mod imp {
-    use inf_doc::path::{EntryMeter, EvalLimits, eval};
-    use inf_doc::{DocValue, MatchValue, PathProgram, PathStep};
+    use inf_doc::path::{EntryMeter, EvalError, EvalLimits, eval};
+    use inf_doc::{MatchValue, PathProgram, PathStep};
     use inf_foundation::{KeyHasher, fault};
 
     use super::{
@@ -197,7 +197,9 @@ mod imp {
     use crate::doc;
     use crate::index::Index;
     use crate::index_alias::{AliasView, AliasWalk, Candidate, alias_view};
-    use crate::index_key::{IndexKeyBuf, IndexKeyType, IndexScalar, index_key_encode};
+    use crate::index_key::{
+        IndexKeyBuf, IndexKeySink, IndexKeyType, IndexScalar, KeySkip, index_key_encode,
+    };
     use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexMemory, IndexTree};
     use crate::limits::BRACKET_KEY_BYTES_MAX;
     use crate::ordered::PkRef;
@@ -423,13 +425,9 @@ mod imp {
         let evaluation = eval(&entry.program, root, limits, &mut meter)
             .map_err(|_| IdxMaintRefusal::EntryFlood)?;
         for &value in evaluation.values() {
-            let Some(scalar) = scalar_of(DocValue::from(value)) else {
-                if skips == Skips::Counted {
-                    entry.counters.skipped_sparse += 1;
-                }
-                continue;
-            };
-            match index_key_encode(entry.key_type, scalar, key_buf) {
+            let key = match_key(entry.key_type, value, key_buf, &mut meter)
+                .map_err(|_| IdxMaintRefusal::EntryFlood)?;
+            match key {
                 Ok(()) => sink(key_buf.as_bytes())?,
                 Err(skip) if skips == Skips::Counted => entry.counters.note_skip(skip),
                 Err(_) => {}
@@ -1582,17 +1580,25 @@ mod imp {
         }
     }
 
-    /// Scalar view of a matched value (containers are never indexable —
-    /// sparse semantics, plan S04).
-    fn scalar_of(value: DocValue<'_>) -> Option<IndexScalar<'_>> {
-        Some(match value {
-            DocValue::Null => IndexScalar::Null,
-            DocValue::Bool(b) => IndexScalar::Bool(b),
-            DocValue::I64(v) => IndexScalar::I64(v),
-            DocValue::F64(f) => IndexScalar::F64(f),
-            DocValue::Str(s) => IndexScalar::Utf8(s.to_str()),
-            DocValue::Obj(_) | DocValue::Arr(_) => return None,
-        })
+    /// A matched value's key, a string's text charged to `meter` (containers
+    /// are never indexable — sparse semantics, plan S04).
+    fn match_key(
+        key_type: IndexKeyType,
+        value: MatchValue<'_>,
+        out: &mut IndexKeyBuf,
+        meter: &mut EntryMeter,
+    ) -> Result<Result<(), KeySkip>, EvalError> {
+        let scalar = match value {
+            MatchValue::Null => IndexScalar::Null,
+            MatchValue::Bool(b) => IndexScalar::Bool(b),
+            MatchValue::I64(v) => IndexScalar::I64(v),
+            MatchValue::F64(f) => IndexScalar::F64(f),
+            MatchValue::Str(text) => {
+                return text.text_into(&mut IndexKeySink::new(key_type, out), meter);
+            }
+            MatchValue::Obj(_) | MatchValue::Arr(_) => return Ok(Err(KeySkip::Sparse)),
+        };
+        Ok(index_key_encode(key_type, scalar, out))
     }
 
     // ---- CellStore-level bracket wrappers (the split borrows live here) ----
