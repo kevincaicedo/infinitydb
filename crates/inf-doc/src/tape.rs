@@ -307,9 +307,10 @@ impl<'a> TapeDoc<'a> {
         value
     }
 
-    /// A popped element of this document (ADR-0042 D4). It takes the plan's
-    /// own offset type, so no loop over integers reads values free
-    /// (ADR-0217 D8); one against another document is a programmer error.
+    /// A popped element of this document (ADR-0042 D4). It takes the offset
+    /// type only a planned pop makes, so no loop over integers reads values
+    /// free (ADR-0217 D8); one against another document is a programmer
+    /// error.
     pub fn value_at(&self, at: PoppedAt) -> MatchValue<'a> {
         let offset = at.offset() as usize;
         debug_assert!(offset < self.body.len(), "offsets come from this document's own plan");

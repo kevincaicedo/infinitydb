@@ -6,8 +6,8 @@
 //! members, step order for slices — the frozen raw order, D4). A read keeps
 //! each match's **value**; a mutation's walk also keeps its **location
 //! path** — entry-ordinal steps from the root — the form-agnostic identity
-//! that makes document-order sorting, dedup, and §3.4 R5 prefix-overlap
-//! detection pure integer work (D3). Both are one `run` (D5).
+//! that makes document-order sorting, dedup and the overlap of an ancestor
+//! with its descendant pure integer work (D3). Both are one `run` (D5).
 //!
 //! Bounded everything (L9/L5): every entry a selection passes is charged to
 //! the command's [`EntryMeter`], whose end is a typed refusal (ADR-0217
