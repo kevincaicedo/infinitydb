@@ -514,7 +514,9 @@ that silently checks nothing gives false confidence.
   gate's output: `denylist-allow: <why>`, `panic-policy-allow: <why>`,
   and for the clippy-resolved bans `#[allow(clippy::disallowed_methods,
   reason = "<why>")]` on the statement or function, never on a crate or
-  file inside cell code.
+  file inside cell code. One exception: a `raw:` allow of inf-doc's raw
+  tier may sit on a declared module (`mod x;`) for its whole file, where
+  `scripts/check-raw-tier.sh`'s table names that file (ADR-0217 D8).
 - **A gate that cannot go red is not a gate.**
   `scripts/check-scripts-selftest.sh` runs a planted violation through
   each gate inside `just check`.
