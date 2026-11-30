@@ -35,9 +35,11 @@ const EPISODE_STEPS_MAX: u64 = 4_000;
 /// Rounds of every cell in which nothing the node owes is left unsent.
 const SETTLE_ROUNDS: usize = 64;
 /// Iterations of a subscriber's cell after a publish's count in which its push is on the wire.
-const PUSH_ITERATIONS: u64 = 16;
+const PUSH_ITERATIONS: u64 = 4;
 /// A stall's longest, in steps.
-const STALL_STEPS_MAX: u64 = 24;
+const STALL_STEPS_MAX: u64 = 64;
+/// Publishes sent and not yet counted, at most: they overlap every step of a window.
+const PUBLISHES_IN_FLIGHT_MAX: usize = 24;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Name {
@@ -60,17 +62,31 @@ use Name::{M, N};
 /// that is subscribed runs no `GET` and no `PUBLISH`.
 struct Program {
     resp3_only: bool,
+    /// Names of the same owner ahead of `n` in its `SUBSCRIBE`: past a connection's window of 32
+    /// deltas, the last leaves once the first are acknowledged.
+    fillers: usize,
     first: &'static [Command],
     second: &'static [Command],
 }
 
-const PROGRAMS: [Program; 6] = [
-    Program { resp3_only: false, first: &[Get, Subscribe(N)], second: &[] },
-    Program { resp3_only: false, first: &[Subscribe(M), Subscribe(N)], second: &[Unsubscribe(N)] },
-    Program { resp3_only: false, first: &[Publish, Subscribe(N)], second: &[] },
-    Program { resp3_only: true, first: &[Subscribe(N)], second: &[Publish, Get] },
-    Program { resp3_only: true, first: &[Subscribe(N), Get], second: &[] },
-    Program { resp3_only: true, first: &[Subscribe(N)], second: &[Get, Unsubscribe(N)] },
+const PROGRAMS: [Program; 7] = [
+    Program { resp3_only: false, fillers: 40, first: &[Subscribe(N)], second: &[] },
+    Program { resp3_only: false, fillers: 0, first: &[Get, Subscribe(N)], second: &[] },
+    Program {
+        resp3_only: false,
+        fillers: 0,
+        first: &[Subscribe(M), Subscribe(N)],
+        second: &[Unsubscribe(N)],
+    },
+    Program { resp3_only: false, fillers: 0, first: &[Publish, Subscribe(N)], second: &[] },
+    Program { resp3_only: true, fillers: 0, first: &[Subscribe(N)], second: &[Publish, Get] },
+    Program { resp3_only: true, fillers: 0, first: &[Subscribe(N), Get], second: &[] },
+    Program {
+        resp3_only: true,
+        fillers: 0,
+        first: &[Subscribe(N)],
+        second: &[Get, Unsubscribe(N)],
+    },
 ];
 
 /// What a connection's wire carries.
@@ -123,6 +139,14 @@ fn classify(raw: &[u8]) -> Frame {
     }
 }
 
+/// Whether a frame confirms one of a wide `SUBSCRIBE`'s names ahead of `n`.
+fn filler(frame: &Frame) -> bool {
+    match frame {
+        Frame::Confirmed { verb, name } => verb == "subscribe" && name.starts_with(b"f"),
+        Frame::Nil | Frame::Count | Frame::Message { .. } | Frame::Other(_) => false,
+    }
+}
+
 /// One publish of the outside publisher: its name, and the step its bytes were sent.
 struct Published {
     name: Name,
@@ -136,6 +160,8 @@ struct Subscriber {
     label: String,
     /// What its own `PUBLISH` carries; a peer's is another's publish.
     own_payload: String,
+    /// Its fillers' confirmations not yet read.
+    fillers_owed: usize,
     program: &'static Program,
     rx: Vec<u8>,
     answered: usize,
@@ -179,13 +205,18 @@ impl Subscriber {
             Frame::Confirmed { verb, name: got } => verb == want && *got == names[at(name)],
             Frame::Nil | Frame::Count | Frame::Message { .. } | Frame::Other(_) => false,
         };
-        let answers = match wanted {
-            Some(Get) => *frame == Frame::Nil,
-            Some(Publish) => *frame == Frame::Count,
-            Some(Subscribe(name)) => named(name, "subscribe"),
-            Some(Unsubscribe(name)) => named(name, "unsubscribe"),
-            None => false,
-        };
+        if self.fillers_owed > 0 && wanted == Some(Subscribe(N)) && filler(frame) {
+            self.fillers_owed -= 1;
+            return Ok(());
+        }
+        let answers = self.fillers_owed == 0
+            && match wanted {
+                Some(Get) => *frame == Frame::Nil,
+                Some(Publish) => *frame == Frame::Count,
+                Some(Subscribe(name)) => named(name, "subscribe"),
+                Some(Unsubscribe(name)) => named(name, "unsubscribe"),
+                None => false,
+            };
         if !answers {
             return Err(format!("wire.reply_order: {frame:?} where {wanted:?} is answered"));
         }
@@ -368,6 +399,7 @@ fn owned_by(owner: u16, stem: &str) -> Vec<u8> {
 /// One episode's clients and what the publisher has sent.
 struct Episode {
     names: [Vec<u8>; 2],
+    fillers: Vec<Vec<u8>>,
     key: Vec<u8>,
     subscribers: Vec<Subscriber>,
     publisher: (usize, RawFd),
@@ -445,6 +477,7 @@ impl Run {
                 fd,
                 label: format!("episode {index} subscriber {number} {:?}", program.first),
                 own_payload: own_payload(number as usize),
+                fillers_owed: program.fillers,
                 program,
                 rx: Vec::new(),
                 answered: 0,
@@ -462,6 +495,7 @@ impl Run {
         let publisher = (cell, self.connect(cell, false));
         Episode {
             names,
+            fillers: (0..40).map(|n| owned_by(owner, &format!("f{index}-{n}"))).collect(),
             key: owned_by(key_owner, &format!("k{index}")),
             subscribers,
             publisher,
@@ -489,10 +523,10 @@ impl Run {
                 self.send(cell, fd, &pipeline);
             }
         }
-        if publish && episode.published.len() == episode.counted {
-            let pairs = 1 + self.draw(3);
+        let in_flight = episode.published.len() - episode.counted;
+        if publish && in_flight < PUBLISHES_IN_FLIGHT_MAX && self.draw(3) == 0 {
             let mut commands = Vec::new();
-            for name in [N, M].into_iter().cycle().take(2 * pairs as usize) {
+            for name in [N, M] {
                 let payload = episode.published.len().to_string();
                 commands.push(wire(&[b"PUBLISH", &episode.names[at(name)], payload.as_bytes()]));
                 episode.published.push(Published { name, sent: self.step });
@@ -686,7 +720,13 @@ fn pipeline(commands: &[Command], episode: &Episode, number: usize) -> Vec<Vec<u
     let encode = |command: &Command| match *command {
         Get => wire(&[b"GET", &episode.key]),
         Publish => wire(&[b"PUBLISH", name(N), payload.as_bytes()]),
-        Subscribe(subscribed) => wire(&[b"SUBSCRIBE", name(subscribed)]),
+        Subscribe(subscribed) => {
+            let fillers = &episode.fillers[..episode.subscribers[number].fillers_owed];
+            let mut argv: Vec<&[u8]> = vec![b"SUBSCRIBE"];
+            argv.extend(fillers.iter().map(Vec::as_slice));
+            argv.push(name(subscribed));
+            wire(&argv)
+        }
         Unsubscribe(left) => wire(&[b"UNSUBSCRIBE", name(left)]),
     };
     commands.iter().map(encode).collect()
