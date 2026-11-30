@@ -136,6 +136,84 @@ fn each_inner_replacement_is_admitted_at_its_outputs_own_length() {
     inner("[1,2]", "$", &ApplyOp::ArrPop { index: 0 }, 0, header + 1);
 }
 
+/// `op` at `path` with `body_max` as its body cap, live and as replay applies
+/// its record (its witness, replay's meter): the two answers, live first.
+fn both(
+    json: &str,
+    path: &str,
+    op: &ApplyOp<'_>,
+    body_max: usize,
+) -> [Result<Vec<u8>, ApplyError>; 2] {
+    let pre = tape(json);
+    let pre = TapeDoc::from_bytes(&pre).expect("validates");
+    let program = compile(path.as_bytes()).expect("path compiles");
+    let write = |op: &ApplyOp<'_>, limits: EvalLimits, mut meter: EntryMeter| {
+        let doc_limits = DocLimits::new(DEPTH_MAX, body_max);
+        apply(&pre, &program, op, &limits, doc_limits, &mut meter).map(document)
+    };
+    let mut operand = Vec::new();
+    let opcode = encode_apply_op(op, &mut operand);
+    let recorded = decode_apply_op(opcode as u8, &operand).expect("a recorded op decodes");
+    let witness = EvalLimits { max_matches: SITES_MAX };
+    [
+        write(op, EvalLimits::default(), EntryMeter::new()),
+        write(&recorded, witness, EntryMeter::replay()),
+    ]
+}
+
+/// A bound on the sites of each row below.
+const SITES_MAX: u32 = 8;
+
+/// The order of a write's refusals (ADR-0169 D1): the site whose replacement
+/// takes the plan's bytes past the body cap is `TooLarge` there, ahead of a
+/// later site's own error. `ahead` holds that site first, `behind` the erring
+/// one, each write's cap its document's own length; with the cap away `ahead`
+/// answers `error` too, so the row holds the order and not the fixture.
+fn assert_too_large_ahead_of(error: ApplyError, ahead: &str, behind: &str, op: &ApplyOp<'_>) {
+    let cap = |json: &str| tape(json).len() - HEADER_LEN;
+    let write = |json: &str, body_max| both(json, "$[*]", op, body_max);
+    let at = format!("{op:?} over {ahead}");
+    assert_eq!(write(ahead, cap(ahead)), refused(ApplyError::TooLarge), "{at}");
+    assert_eq!(write(behind, cap(behind)), refused(error), "{at}: the erring site first");
+    assert_eq!(write(ahead, usize::MAX), refused(error), "{at}: with the cap away");
+}
+
+/// One refusal, live and replayed.
+fn refused(error: ApplyError) -> [Result<Vec<u8>, ApplyError>; 2] {
+    [Err(error), Err(error)]
+}
+
+#[test]
+fn too_large_answers_ahead_of_a_later_sites_index_out_of_bounds() {
+    let value = fragment(&text(40));
+    let elements = array_operand(&[&value[..]]).expect("operand");
+    let insert = ApplyOp::ArrInsert { index: 1, elements: &elements };
+    assert_too_large_ahead_of(ApplyError::OutOfBounds, "[[0],[]]", "[[],[0]]", &insert);
+}
+
+#[test]
+fn too_large_answers_ahead_of_a_later_sites_overflow() {
+    let add = ApplyOp::NumIncrBy(Number::I64(1 << 40));
+    let (ahead, behind) = ("[0,0,0,0,9223372036854775807]", "[9223372036854775807,0,0,0,0]");
+    assert_too_large_ahead_of(ApplyError::Overflow, ahead, behind, &add);
+}
+
+#[test]
+fn too_large_answers_ahead_of_a_later_sites_result_that_is_not_a_number() {
+    let times = ApplyOp::NumMultBy(Number::F64(1e308));
+    assert_too_large_ahead_of(ApplyError::NotANumber, "[0,0,1e308]", "[1e308,0,0]", &times);
+}
+
+/// The depth check follows the whole plan, so no site order puts it first: the
+/// cap away is its control.
+#[test]
+fn too_large_answers_ahead_of_the_depth_check() {
+    let deep = fragment(&format!("{}{}", "[".repeat(DEPTH_MAX), "]".repeat(DEPTH_MAX)));
+    let set = ApplyOp::SetReplace { fragment: &deep };
+    assert_eq!(both("[0]", "$[0]", &set, deep.len() - 1), refused(ApplyError::TooLarge));
+    assert_eq!(both("[0]", "$[0]", &set, deep.len()), refused(ApplyError::DepthExceeded));
+}
+
 /// `$..a` finds the outer value and one inside it: the inner site is planned
 /// no edit and is set all the same.
 #[test]

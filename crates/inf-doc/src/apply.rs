@@ -2,11 +2,13 @@
 //! plan/apply per milestone §3.4 R4/R5, over plain canonical tape bytes.
 //!
 //! **Plan** resolves the full match set against the pre-mutation state
-//! (canonical order — document order, deduplicated, ADR-0217 D4),
-//! validates every per-match operation (type checks, i64 range, non-finite
-//! results), then the kept edits' composed depth and the post-edit body
-//! bound (ADR-0169 D1/D3), and computes each edit's exact
-//! byte range and replacement. **Apply** then streams one new tape in a
+//! (canonical order — document order, deduplicated, ADR-0217 D4) and
+//! plans the sites in that order: each one's operation is validated (type
+//! checks, i64 range, non-finite results, index bounds), its edit's exact
+//! byte range computed and its replacement counted. A site that takes the
+//! replacements past the body cap is `TooLarge` there, ahead of a later
+//! site's own error. The kept edits' composed depth follows, then the
+//! post-edit body bound (ADR-0169 D1/D3). **Apply** then streams one new tape in a
 //! single pass. Any validation failure returns before a byte of output
 //! exists — there is no rollback path because nothing partial ever starts
 //! (R4). A site inside an earlier planned edit's range is superseded by it
@@ -446,9 +448,11 @@ impl From<EvalError> for ApplyError {
 /// `doc` must be the **plain** canonical form (never interned — the
 /// store's freeze path guarantees it; ADR-0038 D3 keeps interning
 /// storage-local). `doc_limits` bounds the output: the kept edits'
-/// composed depth, then its body bytes (ADR-0169 D1/D3), which the plan also
-/// holds its replacements to (ADR-0217 D9). The walk and the plan are charged
-/// to the command's `meter` (ADR-0217 D6); a spent one leaves no output.
+/// composed depth, then its body bytes (ADR-0169 D1/D3). The plan holds its
+/// replacements to the body bytes first, site by site (ADR-0217 D9), so a
+/// write whose replacements pass them is `TooLarge` whatever a later site or
+/// the depth would answer. The walk and the plan are charged to the command's
+/// `meter` (ADR-0217 D6); a spent one leaves no output.
 pub fn apply(
     doc: &TapeDoc<'_>,
     program: &PathProgram,
