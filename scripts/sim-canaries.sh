@@ -923,6 +923,18 @@ rows=(
   # checkpoint with it.
   "inf_canary_ckpt_footer_owes_no_sync crate-test inf-sim lib a_quiet_cells_swap_waits_for_no_tick barrier ended the swap"
   "inf_canary_ckpt_footer_owes_no_sync crate-test inf-sim lib a_stops_checkpoint_waits_for_no_tick barrier ended the stop"
+  # ADR-0221 D4: an attempt that ends before its name is durable hands back
+  # what began it, as that cause. Planted, whatever began it is handed back as
+  # a request; or the rename discharges it, so an abandon finds none.
+  "inf_canary_ckpt_abandon_requests crate-test inf-server lib an_ended_attempt_hands_back_what_began_it the latch, (Interval,"
+  "inf_canary_ckpt_discharge_at_rename crate-test inf-server lib an_ended_attempt_hands_back_what_began_it the latch, (Request, Abandon,"
+  "inf_canary_ckpt_discharge_at_rename crate-test inf-sim lib an_ended_attempts_interval_is_due_still the interval was lost"
+  # ADR-0221 D4: a failed barrier of the `.ick`'s directory is asked no second
+  # time. Planted, it is, and its answer believed: the cut takes the name the
+  # first owed. A directory that cannot be opened asked none: planted, its
+  # refusal abandons the image and the dataset is walked again.
+  "inf_canary_swap_retry_believed crate-test inf-sim lib a_failed_directory_barrier_is_not_believed the boot refused"
+  "inf_canary_ckpt_open_abandons crate-test inf-sim lib a_refused_open_keeps_its_image a second walk"
   # ADR-0221 D3: the same build, the pool-wait class's ring as large as its
   # segment. A frame over three quarters of one meets the rotor waiting, and
   # the rotation makes its own next segment on the append path.

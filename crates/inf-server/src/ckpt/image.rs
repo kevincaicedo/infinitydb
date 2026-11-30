@@ -14,6 +14,8 @@ pub(crate) struct PendingImage {
     id: u64,
     begin: Lsn,
     end: ImageEnd,
+    /// The `.ick`'s bytes.
+    bytes: u64,
 }
 
 /// One whose name its directory's barrier covered.
@@ -29,8 +31,17 @@ pub(crate) struct CoveredImage {
 
 impl PendingImage {
     /// The rename's receipt: the `.ick` is whole and durable, and named.
-    pub(super) fn renamed(id: u64, begin: Lsn, end: ImageEnd) -> PendingImage {
-        PendingImage { id, begin, end }
+    pub(super) fn renamed(id: u64, begin: Lsn, end: ImageEnd, bytes: u64) -> PendingImage {
+        PendingImage { id, begin, end, bytes }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The begin marker's position: an abandoned attempt's, for the next.
+    pub(crate) fn begin(&self) -> Lsn {
+        self.begin
     }
 
     /// Its directory's barrier landed.
@@ -40,13 +51,17 @@ impl PendingImage {
 }
 
 impl NamedImage {
+    pub(super) fn bytes(&self) -> u64 {
+        self.0.bytes
+    }
+
     /// The gate: the image back where the log is not yet durable through its
     /// end. What it captured past the durable log, a power cut takes.
     pub(super) fn cover(self, durable_seq: u64) -> Result<CoveredImage, NamedImage> {
         if !self.0.end.covered_by(durable_seq) {
             return Err(self);
         }
-        let PendingImage { id, begin, end: _ } = self.0;
+        let PendingImage { id, begin, end: _, bytes: _ } = self.0;
         Ok(CoveredImage { id, begin })
     }
 }
@@ -88,7 +103,7 @@ mod tests {
         let begin = Lsn::new(SegmentId(3), 40);
         for end in [1, 2, 7, u64::MAX] {
             for seq in [0, 1, end.saturating_sub(1), end, end.saturating_add(1), u64::MAX] {
-                let named = PendingImage::renamed(5, begin, ImageEnd::at(end)).named();
+                let named = PendingImage::renamed(5, begin, ImageEnd::at(end), 4096).named();
                 match named.cover(seq) {
                     Ok(image) => {
                         assert!(seq >= end, "covered through {end} at {seq}");

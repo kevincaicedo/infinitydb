@@ -58,6 +58,7 @@ use super::{
     m2_stall_config,
 };
 
+mod forgetful;
 mod oversized;
 mod raised;
 mod sidecar;

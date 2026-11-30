@@ -586,6 +586,8 @@ pub struct DurableStats {
     /// Footers pushed, where the canary asks for no sync.
     #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
     pub ckpt_footers: u64,
+    /// Images whose `.ick` directory's barrier failed (ADR-0221 D4).
+    pub manifest_abandoned: u64,
     /// ADR-0221 D3: attempts that began at an ended attempt's marker.
     pub ckpt_marker_reuses: u64,
     /// ADR-0178 D5: the longest injected-time wait of one checkpoint
@@ -1819,6 +1821,7 @@ impl<F: SegmentFs> DurableCell<F> {
             staging_resident_bytes: self.staging.resident_bytes() as u64,
             manifests_published: manifest.published,
             manifests_aborted: manifest.aborted,
+            manifest_abandoned: manifest.abandoned,
             fsyncs_per_sec: self.fsyncs_last_sec,
             acks_per_sec: self.acks_last_sec,
             fsync_p50_us: self.commit.fsync_latency_hist().percentile(50.0),

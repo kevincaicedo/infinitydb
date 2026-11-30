@@ -522,34 +522,20 @@ impl<F: SegmentFs> DurableCell<F> {
             return 1;
         }
         let cfg = self.ckpt.cfg;
-        // Publish once the completion fdatasync landed (rename+dir-fsync).
-        // A published `.ick` hands off to the MANIFEST driver: the swap
-        // waits until the log is durable through the image's end (ADR-0221
-        // D1), then runs in `manifest_slice`.
-        let finish = match &self.ckpt.phase {
-            CkptPhase::Stream(st) => Some(st.finish),
-            CkptPhase::Idle | CkptPhase::AwaitBeginLsn { .. } | CkptPhase::Begun { .. } => None,
-        };
-        if matches!(finish, Some(Finish::Synced(_))) {
-            let CkptPhase::Stream(st) = std::mem::replace(&mut self.ckpt.phase, CkptPhase::Idle)
-            else {
-                unreachable!("matched above")
-            };
-            let id = st.id;
-            let unix_now = anchor.unix_from_internal(cx.now);
-            match self.ckpt.publish(st, unix_now) {
-                Ok(image) => {
-                    // F-L03-04 witness: every tiered table this walk
-                    // covered began under `id` (pass 0 owns the pin).
-                    let behind = ks
-                        .tiered_namespaces()
-                        .filter(|(_, table)| table.walk_ckpt_id().is_some_and(|w| w < id))
-                        .count() as u64;
-                    self.ckpt.note_walks_behind(behind);
-                    let epoch = self.ckpt.epoch_in_flight;
-                    self.manifest.note_published_ick(image, epoch);
-                }
-                Err(err) => self.ckpt.abort("publish", &err.to_string()),
+        // Publish once the completion fdatasync landed (rename). A published
+        // `.ick` hands off to the MANIFEST driver: its directory's barrier,
+        // then the swap once the log is durable through the image's end
+        // (ADR-0221 D1), in `manifest_slice`.
+        if self.ckpt.finished() {
+            if let Some(image) = self.ckpt.publish(anchor.unix_from_internal(cx.now)) {
+                // F-L03-04 witness: every tiered table this walk covered
+                // began under its id (pass 0 owns the pin).
+                let behind = ks
+                    .tiered_namespaces()
+                    .filter(|(_, table)| table.walk_ckpt_id().is_some_and(|w| w < image.id()))
+                    .count() as u64;
+                self.ckpt.note_walks_behind(behind);
+                self.manifest.note_published_ick(image, self.ckpt.epoch_in_flight);
             }
             return 1;
         }
@@ -873,6 +859,10 @@ impl<F: SegmentFs> DurableCell<F> {
         let before = self.manifest.stats();
         let mut units =
             self.manifest.swap_slice(cx, durable_seq, self.rotor.active_segment(), ks, tier);
+        #[cfg(inf_canary_ckpt_open_abandons)]
+        if let Some(image) = self.manifest.open_abandoned.take() {
+            self.ckpt.hand_back(Some(image.begin()));
+        }
         // ADR-0088 D5/D7: the swap's barriers and the MANIFEST envelope are
         // metered under `Checkpoint`, never deferred (a checkpoint that
         // wrote its bytes must publish).
@@ -945,15 +935,21 @@ impl<F: SegmentFs> DurableCell<F> {
     }
 
     /// REAP: a MANIFEST-swap barrier (`TokenClass::ManifestSync`) landed —
-    /// phase flip only; follow-up metadata ops run next MAINTAIN slice.
+    /// phase flip only; follow-up metadata ops run next MAINTAIN slice. The
+    /// `.ick`'s name durable, what began its attempt is discharged.
     pub fn on_manifest_synced(&mut self) {
-        self.manifest.on_synced();
+        if let Some(named) = self.manifest.on_synced() {
+            self.ckpt.discharge(named);
+        }
     }
 
     /// REAP: a MANIFEST-swap barrier failed — the old recovery unit stays
-    /// authoritative (the checkpoint-abort class, ADR-0017).
+    /// authoritative (the checkpoint-abort class, ADR-0221 D15). An image it
+    /// abandons hands back what began it, and its marker.
     pub fn on_manifest_error(&mut self, errno: i32) {
-        self.manifest.on_sync_error(errno);
+        if let Some(image) = self.manifest.on_sync_error(errno) {
+            self.ckpt.hand_back(Some(image.begin()));
+        }
     }
 
     /// Manual trigger latch (`INF.CKPT`/`BGSAVE`, M2-S20): `epoch` is the

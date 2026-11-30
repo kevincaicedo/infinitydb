@@ -1,0 +1,630 @@
+//! A checkpoint directory that refuses, and one that forgets.
+//!
+//! A failed directory barrier is not asked again: the device may mark what it
+//! failed to write clean, so the next answer proves nothing about it. Before
+//! the `.ick`'s name is durable such a failure abandons the attempt, which
+//! hands back what began it; a directory that cannot be opened asked no
+//! barrier, so the image stays (ADR-0221 D4). The fault is a file system of
+//! this leg's own over [`SimDisk`]: armed, it refuses the checkpoint
+//! directory's open, its barrier or an `.ick`'s rename, and the names a failed
+//! barrier owed leave the image after the cut, unless a later rename made them
+//! again. [`SimDisk`] itself forgets nothing.
+
+use std::cell::RefCell;
+use std::io;
+use std::os::fd::RawFd;
+use std::sync::Arc;
+
+use inf_alloc::BufferPool;
+use inf_foundation::CellId;
+use inf_log::fs::sim::SimFile;
+use inf_log::fs::{OpenedDir, SegmentFile, SegmentFs, TierIoMode};
+use inf_runtime::{CellLoop, LoopConfig};
+use inf_server::{FinalClose, NodeInfo, ServerPlane, load_catalog_from};
+use inf_store::{KeyspaceSeed, StoreConfig};
+
+use crate::durable::{SimDriver, SimLoop, durable_config, encode, node_hasher, reply_len};
+use crate::net::{CellNet, listener_fd};
+
+use super::*;
+
+/// What the next operations on the checkpoint directory meet.
+#[derive(Default)]
+struct Faults {
+    refuse_opens: u32,
+    fail_barriers: u32,
+    refuse_renames: u32,
+    /// `.ick` names no barrier of the directory has been asked over.
+    owed: BTreeSet<PathBuf>,
+    /// Those a failed barrier was asked over: the cut takes them.
+    forgotten: BTreeSet<PathBuf>,
+}
+
+#[derive(Clone)]
+struct ForgetfulDirFs {
+    disk: SimDisk,
+    faults: Rc<RefCell<Faults>>,
+}
+
+fn is_ckpt_dir(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "ckpt")
+}
+
+fn is_ick(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "ick")
+}
+
+/// A refused draw on one of [`Faults`]'s counts.
+fn taken(count: &mut u32) -> bool {
+    let armed = *count > 0;
+    *count = count.saturating_sub(1);
+    armed
+}
+
+impl ForgetfulDirFs {
+    fn new(disk: SimDisk) -> ForgetfulDirFs {
+        ForgetfulDirFs { disk, faults: Rc::default() }
+    }
+
+    fn arm(&self, set: impl FnOnce(&mut Faults)) {
+        set(&mut self.faults.borrow_mut());
+    }
+
+    /// Nothing armed is left to fire.
+    fn spent(&self) -> bool {
+        let faults = self.faults.borrow();
+        (faults.refuse_opens, faults.fail_barriers, faults.refuse_renames) == (0, 0, 0)
+    }
+
+    /// The cut's own part: the names a failed barrier owed, gone.
+    fn forget(&self) {
+        let forgotten = std::mem::take(&mut self.faults.borrow_mut().forgotten);
+        for name in forgotten {
+            if self.disk.contents(&name).is_some() {
+                self.disk.remove_file(&name).expect("the forgotten name");
+                self.disk.sync_dir(name.parent().expect("a directory")).expect("the image");
+            }
+        }
+    }
+}
+
+/// A file of the disk's, or a directory whose barrier fails: its descriptor
+/// is closed, so the driver's sync of it errs.
+enum ForgetfulFile {
+    Disk(SimFile),
+    Closed(RawFd),
+}
+
+impl ForgetfulFile {
+    fn disk(&self) -> io::Result<&SimFile> {
+        match self {
+            ForgetfulFile::Disk(file) => Ok(file),
+            ForgetfulFile::Closed(_) => Err(io::Error::from_raw_os_error(9)),
+        }
+    }
+
+    fn disk_mut(&mut self) -> io::Result<&mut SimFile> {
+        match self {
+            ForgetfulFile::Disk(file) => Ok(file),
+            ForgetfulFile::Closed(_) => Err(io::Error::from_raw_os_error(9)),
+        }
+    }
+}
+
+impl SegmentFile for ForgetfulFile {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.disk_mut()?.write_at(offset, data)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.disk()?.read_at(offset, buf)
+    }
+
+    fn file_size(&self) -> io::Result<u64> {
+        self.disk()?.file_size()
+    }
+
+    fn truncate(&mut self, len: u64) -> io::Result<()> {
+        self.disk_mut()?.truncate(len)
+    }
+
+    fn sync_data(&mut self) -> io::Result<()> {
+        self.disk_mut()?.sync_data()
+    }
+
+    fn raw_fd(&self) -> Option<RawFd> {
+        match self {
+            ForgetfulFile::Disk(file) => file.raw_fd(),
+            ForgetfulFile::Closed(fd) => Some(*fd),
+        }
+    }
+
+    fn fully_allocated(&self) -> io::Result<bool> {
+        self.disk()?.fully_allocated()
+    }
+}
+
+impl FinalClose for ForgetfulFile {
+    fn final_close(self) -> io::Result<()> {
+        match self {
+            ForgetfulFile::Disk(file) => file.final_close(),
+            ForgetfulFile::Closed(_) => Ok(()),
+        }
+    }
+}
+
+impl SegmentFs for ForgetfulDirFs {
+    type File = ForgetfulFile;
+    type DirStream = <SimDisk as SegmentFs>::DirStream;
+
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+        self.disk.create_dir_all(dir)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.disk.sync_dir(dir)
+    }
+
+    fn open_listing(&self, dir: &Path) -> io::Result<OpenedDir<Self::DirStream>> {
+        self.disk.open_listing(dir)
+    }
+
+    fn create_segment(&self, path: &Path, prealloc_bytes: u64) -> io::Result<ForgetfulFile> {
+        self.disk.create_segment(path, prealloc_bytes).map(ForgetfulFile::Disk)
+    }
+
+    fn create_tier(&self, path: &Path, mode: TierIoMode) -> io::Result<ForgetfulFile> {
+        self.disk.create_tier(path, mode).map(ForgetfulFile::Disk)
+    }
+
+    fn open_tier(&self, path: &Path, mode: TierIoMode) -> io::Result<ForgetfulFile> {
+        self.disk.open_tier(path, mode).map(ForgetfulFile::Disk)
+    }
+
+    fn create_segment_unsynced(&self, path: &Path, bytes: u64) -> io::Result<ForgetfulFile> {
+        self.disk.create_segment_unsynced(path, bytes).map(ForgetfulFile::Disk)
+    }
+
+    fn create_segment_direct(&self, path: &Path, bytes: u64) -> io::Result<ForgetfulFile> {
+        self.disk.create_segment_direct(path, bytes).map(ForgetfulFile::Disk)
+    }
+
+    fn open_segment_append(&self, path: &Path, mode: SegmentIoMode) -> io::Result<ForgetfulFile> {
+        self.disk.open_segment_append(path, mode).map(ForgetfulFile::Disk)
+    }
+
+    fn create_meta(&self, path: &Path) -> io::Result<ForgetfulFile> {
+        self.disk.create_meta(path).map(ForgetfulFile::Disk)
+    }
+
+    fn create_meta_direct(&self, path: &Path) -> io::Result<ForgetfulFile> {
+        self.disk.create_meta_direct(path).map(ForgetfulFile::Disk)
+    }
+
+    fn open_dir(&self, dir: &Path) -> io::Result<ForgetfulFile> {
+        let mut faults = self.faults.borrow_mut();
+        if !is_ckpt_dir(dir) {
+            return self.disk.open_dir(dir).map(ForgetfulFile::Disk);
+        }
+        if taken(&mut faults.refuse_opens) {
+            return Err(io::Error::from_raw_os_error(24)); // EMFILE
+        }
+        let file = self.disk.open_dir(dir)?;
+        let owed = std::mem::take(&mut faults.owed);
+        if taken(&mut faults.fail_barriers) {
+            faults.forgotten.extend(owed);
+            return Ok(ForgetfulFile::Closed(file.raw_fd().expect("the directory's")));
+        }
+        Ok(ForgetfulFile::Disk(file))
+    }
+
+    fn open_write(&self, path: &Path) -> io::Result<ForgetfulFile> {
+        self.disk.open_write(path).map(ForgetfulFile::Disk)
+    }
+
+    fn open_read(&self, path: &Path) -> io::Result<ForgetfulFile> {
+        self.disk.open_read(path).map(ForgetfulFile::Disk)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if is_ick(to) {
+            let mut faults = self.faults.borrow_mut();
+            if taken(&mut faults.refuse_renames) {
+                return Err(io::Error::from_raw_os_error(28)); // ENOSPC
+            }
+            faults.forgotten.remove(to);
+            faults.owed.insert(to.to_path_buf());
+        }
+        self.disk.rename(from, to)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.disk.remove_file(path)
+    }
+
+    fn unlink_tier(&self, path: &Path) -> io::Result<()> {
+        self.disk.unlink_tier(path)
+    }
+}
+
+type ForgetfulPlane = ServerPlane<TraceObserver, ForgetfulDirFs>;
+
+/// One client connection.
+struct Client {
+    fd: RawFd,
+    rx: Vec<u8>,
+}
+
+/// One cell's life over the forgetful file system.
+struct Rig {
+    cell: (SimLoop, ForgetfulPlane),
+    net: Rc<RefCell<CellNet>>,
+    control: Arc<inf_server::ControlHandle>,
+    inbox: inf_server::ControlInbox,
+    _ckpt_host: inf_server::CkptQuota,
+    tier: inf_server::DetachedTier<ForgetfulFile>,
+    observer: TraceObserver,
+    clock: Rc<VirtualClock>,
+    rng: SplitMix64,
+    fs: ForgetfulDirFs,
+    scenario: DurableScenario,
+}
+
+impl Drop for Rig {
+    /// A process exit for the tier transport, as the node's.
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.cell.1.cut_tier_part(self.tier.worker());
+        }
+    }
+}
+
+/// `everysec` checkpoints by command, and by interval where `interval` is not
+/// 0.
+fn scenario(seed: u64, interval: u64) -> DurableScenario {
+    DurableScenario { ckpt_interval_bytes: interval, ..Shape::everysec(seed).scenario() }
+}
+
+impl Rig {
+    fn first(scenario: DurableScenario) -> Rig {
+        let clock = Rc::new(VirtualClock::new(Nanos(1)));
+        let fs = ForgetfulDirFs::new(build_disk(scenario.seed, scenario.stall.as_ref()));
+        let rng = SplitMix64::new(scenario.seed ^ 0x9A7E_0011);
+        let mut rig = Rig::boot(scenario, fs, clock, rng).expect("the first boot");
+        rig.until("recovery", |rig| rig.control.recovery_board().all_ready()).expect("booted");
+        rig
+    }
+
+    fn boot(
+        scenario: DurableScenario,
+        fs: ForgetfulDirFs,
+        clock: Rc<VirtualClock>,
+        rng: SplitMix64,
+    ) -> io::Result<Rig> {
+        let other = io::Error::other::<String>;
+        let data_dir = PathBuf::from("node");
+        let cells = inf_foundation::CellCount::new(1).expect("one cell");
+        let catalog = load_catalog_from(&fs, &data_dir)?;
+        let observer = TraceObserver::default();
+        let (control, inbox, issuers, mut tier) =
+            inf_server::ControlHandle::detached_with_catalog::<ForgetfulDirFs>(
+                catalog.as_ref(),
+                cells,
+                clock.now().as_millis(),
+            )
+            .map_err(|refused| other(refused.to_string()))?;
+        let inf_server::CkptIssuers { host, cells: issuers } = issuers;
+        let fabric = inf_fabric::Mesh::new(1, crate::harness::FROZEN_MESH).pop();
+        let net = CellNet::new(0, scenario.seed, scenario.plant);
+        let driver =
+            SimDriver::with_disk_stall(Rc::clone(&net), fs.disk.clone(), Rc::clone(&clock));
+        let (info, admission) = NodeInfo::try_default().expect("fixture cache allocation");
+        info.rng_state.set(scenario.seed ^ 0xA11D_0000);
+        let seed = KeyspaceSeed::Cataloged {
+            cfg: StoreConfig { hasher: node_hasher(scenario.seed), ..Default::default() },
+            catalog: catalog.unwrap_or_else(inf_store::NsCatalog::empty),
+        };
+        let (mut plane, serve_mark, timers, executor) = ForgetfulPlane::new(
+            CellId(0),
+            1,
+            listener_fd(0),
+            seed,
+            fabric.expect("one cell's fabric"),
+            Rc::new(info),
+            admission,
+            observer.clone(),
+            false,
+        )
+        .map_err(io::Error::other)?;
+        plane.hold_tier_part(tier.take_part(0).expect("one cell's transport part"));
+        let cell_loop = CellLoop::new(
+            driver,
+            Rc::clone(&clock),
+            BufferPool::new(128, 1024),
+            LoopConfig { spin_iters: scenario.spin_iters, ..Default::default() },
+            serve_mark,
+            timers,
+            executor,
+        );
+        let issuer = issuers.into_iter().next().expect("one cell's issuer");
+        plane.set_control(Arc::clone(&control), issuer).expect("the cell's own issuer");
+        let cfg = durable_config(&scenario, &data_dir);
+        plane.begin_recovery(fs.clone(), &cfg, 0, clock.now());
+        Ok(Rig {
+            cell: (cell_loop, plane),
+            net,
+            control,
+            inbox,
+            _ckpt_host: host,
+            tier,
+            observer,
+            clock,
+            rng,
+            fs,
+            scenario,
+        })
+    }
+
+    fn step(&mut self) -> io::Result<()> {
+        self.fs.disk.mark(inf_log::fs::sim::DiskPhase::Cell(CellId(0)), self.clock.now());
+        let (cell_loop, plane) = &mut self.cell;
+        cell_loop.run_iteration(plane).expect("sim iteration");
+        if let Some(err) = plane.take_boot_error() {
+            return Err(err);
+        }
+        self.inbox.drain(&self.fs, Path::new("node"))?;
+        self.fs.disk.mark(inf_log::fs::sim::DiskPhase::Worker, self.clock.now());
+        self.tier.iterate(&self.fs);
+        self.clock.advance(Nanos(50_000 + self.rng.next_below(self.scenario.step_ns_max)));
+        Ok(())
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Rig) -> bool) -> io::Result<()> {
+        for _ in 0..STEPS_MAX {
+            if done(self) {
+                return Ok(());
+            }
+            self.step()?;
+        }
+        panic!("stalled: {what}");
+    }
+
+    /// The same, within `within` of virtual time.
+    fn ends_in(&mut self, within: Nanos, done: impl Fn(&Rig) -> bool) -> bool {
+        let by = self.clock.now().saturating_add(within);
+        self.until("the clock", |rig| done(rig) || rig.clock.now() >= by).expect("a served step");
+        done(self)
+    }
+
+    fn connect(&mut self) -> Client {
+        let fd = self.net.borrow_mut().connect();
+        Client { fd, rx: Vec::new() }
+    }
+
+    fn send(&mut self, client: &Client, argv: &[&[u8]]) {
+        self.net.borrow_mut().client_send(client.fd, &encode(argv));
+    }
+
+    fn recv(&mut self, client: &mut Client) -> Option<Vec<u8>> {
+        client.rx.extend_from_slice(&self.net.borrow_mut().client_recv(client.fd));
+        reply_len(&client.rx).map(|n| client.rx.drain(..n).collect())
+    }
+
+    fn call(&mut self, client: &mut Client, argv: &[&[u8]]) -> Vec<u8> {
+        self.send(client, argv);
+        for _ in 0..STEPS_MAX {
+            self.step().expect("a served step");
+            if let Some(reply) = self.recv(client) {
+                return reply;
+            }
+        }
+        panic!("stalled: {argv:?}");
+    }
+
+    fn ok(&mut self, client: &mut Client, argv: &[&[u8]]) {
+        assert_eq!(self.call(client, argv), b"+OK\r\n", "{argv:?}");
+    }
+
+    fn stats(&self) -> inf_server::DurableStats {
+        self.cell.1.durable_stats().expect("the cell's durable plane")
+    }
+
+    fn published(&self) -> u64 {
+        self.stats().manifests_published
+    }
+
+    fn ckpts(&self) -> inf_server::CkptStats {
+        self.cell.1.ckpt_stats().expect("the cell's durable plane")
+    }
+
+    /// Attempts that ended before their name was durable.
+    fn ended(&self) -> u64 {
+        self.ckpts().aborted + self.stats().manifest_abandoned
+    }
+
+    /// The namespace `gate`, `keys` of it settled, and a base checkpoint
+    /// published where the cell takes none of its own.
+    fn loaded(scenario: DurableScenario) -> (Rig, Client, State) {
+        let interval = scenario.ckpt_interval_bytes;
+        let mut rig = Rig::first(scenario);
+        let mut client = rig.connect();
+        let create: &[&[u8]] =
+            &[b"INF.NS", b"CREATE", b"gate", b"MODE", b"durable", b"FSYNC", b"everysec"];
+        rig.ok(&mut client, create);
+        rig.ok(&mut client, &[b"INF.NS", b"USE", b"gate"]);
+        let mut model = State::new();
+        rig.write(&mut client, &mut model, 100);
+        assert!(!rig.ends_in(SETTLED, |_| false));
+        if interval == 0 {
+            rig.ok(&mut client, &[b"INF.CKPT"]);
+            rig.until("the base checkpoint", |rig| rig.published() == 1).expect("a served step");
+        }
+        (rig, client, model)
+    }
+
+    fn write(&mut self, client: &mut Client, model: &mut State, keys: usize) {
+        for _ in 0..keys {
+            let n = model.len();
+            let (key, value) = (format!("k:{n}").into_bytes(), padded("v", n, VALUE_BYTES));
+            self.ok(client, &[b"SET", &key, &value]);
+            model.insert(key, value);
+        }
+    }
+
+    /// The power cut, the forgotten names gone with it, and the boot over what
+    /// is left: its error where it refuses.
+    fn cut_and_reboot(self) -> io::Result<Rig> {
+        self.observer.power_cut(&self.fs.disk, self.clock.now(), self.scenario.seed ^ 0x9A7E_0012);
+        let (scenario, fs) = (self.scenario.clone(), self.fs.clone());
+        let (clock, rng) = (Rc::clone(&self.clock), self.rng.clone());
+        drop(self);
+        fs.forget();
+        let mut rig = Rig::boot(scenario, fs, clock, rng)?;
+        rig.until("recovery", |rig| rig.control.recovery_board().all_ready())?;
+        Ok(rig)
+    }
+
+    /// Every value of `model`, read over the wire.
+    fn holds(&mut self, model: &State) {
+        let mut client = self.connect();
+        self.ok(&mut client, &[b"INF.NS", b"USE", b"gate"]);
+        for (key, value) in model {
+            let want = [format!("${}\r\n", value.len()).as_bytes(), value, b"\r\n"].concat();
+            assert_eq!(self.call(&mut client, &[b"GET", key]), want, "{}", label(key));
+        }
+    }
+}
+
+/// What a swap, a request or an attempt's successor may take.
+const ENDS_IN: Nanos = Nanos(10_000_000_000);
+/// The base checkpoint's successor published.
+const COMMITTED: u64 = 2;
+
+/// A checkpoint directory that cannot be opened asked no barrier: the image
+/// stays, with no second walk, and commits once it opens. The control refuses
+/// none.
+#[test]
+fn a_refused_open_keeps_its_image() {
+    for refused in [0, 1, 16] {
+        let (mut rig, mut client, model) = Rig::loaded(scenario(u64::from(refused), 0));
+        rig.fs.arm(|faults| faults.refuse_opens = refused);
+        rig.ok(&mut client, &[b"INF.CKPT"]);
+        assert!(rig.ends_in(ENDS_IN, |rig| rig.published() == COMMITTED), "{refused}: no commit");
+        assert!(rig.fs.spent(), "VACUOUS refused-open: {refused} armed, some left");
+        let stats = rig.stats();
+        let walks = rig.ckpts().completed;
+        assert_eq!(walks, COMMITTED, "{refused} refused: a second walk");
+        assert_eq!((stats.manifest_abandoned, stats.ckpt_marker_reuses), (0, 0), "{refused}");
+        assert_eq!(stats.manifests_aborted, u64::from(refused), "each is counted");
+        rig.cut_and_reboot().expect("booted").holds(&model);
+    }
+}
+
+/// Its barrier fails and the next one answers Ok, the failed one's name lost:
+/// the MANIFEST names an `.ick` a truthful barrier covered, or the old unit
+/// stands. The cut is in the first step that reads the attempt ended, and in
+/// the one that reads the next commit; the control fails none.
+#[test]
+fn a_failed_directory_barrier_is_not_believed() {
+    let (mut failures, mut abandoned) = (0, 0);
+    for seed in 0..8 {
+        for (failed, cut_at) in [(1, 1), (1, COMMITTED), (0, COMMITTED)] {
+            let row = format!("seed {seed}, {failed} failed, cut at {cut_at} published");
+            let (mut rig, mut client, model) = Rig::loaded(scenario(seed, 0));
+            rig.fs.arm(|faults| faults.fail_barriers = failed);
+            rig.ok(&mut client, &[b"INF.CKPT"]);
+            let ended =
+                |rig: &Rig| rig.fs.spent() && rig.stats().manifests_aborted == u64::from(failed);
+            assert!(rig.ends_in(ENDS_IN, ended), "VACUOUS failed-barrier: {row}");
+            if cut_at == COMMITTED {
+                assert!(rig.ends_in(ENDS_IN, |rig| rig.published() == COMMITTED), "{row}");
+            }
+            assert_eq!(rig.published(), cut_at, "{row}");
+            failures += u64::from(failed);
+            abandoned += rig.stats().manifest_abandoned;
+            match rig.cut_and_reboot() {
+                Ok(mut rig) => rig.holds(&model),
+                Err(refused) => panic!("{row}: the boot refused: {refused}"),
+            }
+        }
+    }
+    assert_eq!(abandoned, failures, "each failed barrier abandons its attempt");
+}
+
+/// How an attempt ends before its name is durable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ends {
+    RefusedRename,
+    Abandoned,
+}
+
+impl Ends {
+    fn arm(self, rig: &Rig) {
+        rig.fs.arm(|faults| match self {
+            Ends::RefusedRename => faults.refuse_renames = 1,
+            Ends::Abandoned => faults.fail_barriers = 1,
+        });
+    }
+}
+
+/// A request whose attempt ends is answered by the next attempt's commit, and
+/// a second one sent meanwhile by the same.
+#[test]
+fn an_ended_attempts_request_is_answered_by_the_next() {
+    for (ends, requests) in [
+        (Ends::RefusedRename, 1),
+        (Ends::RefusedRename, 2),
+        (Ends::Abandoned, 1),
+        (Ends::Abandoned, 2),
+    ] {
+        for seed in 0..4 {
+            let row = format!("{ends:?}, {requests} requests, seed {seed}");
+            let (mut rig, _, model) = Rig::loaded(scenario(seed, 0));
+            let mut clients: Vec<Client> = (0..requests).map(|_| rig.connect()).collect();
+            ends.arm(&rig);
+            rig.send(&clients[0], &[b"INF.CKPT", b"WAIT"]);
+            let ended = |rig: &Rig| rig.fs.spent() && rig.stats().ckpt_in_progress == 0;
+            assert!(rig.ends_in(ENDS_IN, ended), "VACUOUS attempt-ended: {row}");
+            for second in &clients[1..] {
+                rig.send(second, &[b"INF.CKPT", b"WAIT"]);
+            }
+            let committed = rig.ends_in(ENDS_IN, |rig| rig.published() == COMMITTED);
+            assert!(committed, "the request was lost: {row}");
+            assert!(!rig.ends_in(Nanos(200_000_000), |_| false));
+            for client in &mut clients {
+                let reply = rig.recv(client).expect("answered by the one commit");
+                assert!(!reply.starts_with(b"-"), "{row}: {reply:?}");
+            }
+            assert_eq!((rig.published(), rig.ended()), (COMMITTED, 1), "{row}: one commit");
+            rig.cut_and_reboot().expect("booted").holds(&model);
+        }
+    }
+}
+
+/// An automatic attempt that ends is due still, with no new interval and no
+/// request: the next commits after its back-off.
+#[test]
+fn an_ended_attempts_interval_is_due_still() {
+    for ends in [Ends::RefusedRename, Ends::Abandoned] {
+        for seed in 0..4 {
+            // The preload's bytes pass the interval once.
+            let shape = scenario(seed, 8 << 10);
+            let mut rig = Rig::first(shape);
+            let mut client = rig.connect();
+            let create: &[&[u8]] =
+                &[b"INF.NS", b"CREATE", b"gate", b"MODE", b"durable", b"FSYNC", b"everysec"];
+            rig.ok(&mut client, create);
+            rig.ok(&mut client, &[b"INF.NS", b"USE", b"gate"]);
+            ends.arm(&rig);
+            let mut model = State::new();
+            while rig.ended() == 0 && rig.published() == 0 {
+                rig.write(&mut client, &mut model, 1);
+            }
+            let first = (rig.ended(), rig.published());
+            assert_eq!(first, (1, 0), "VACUOUS attempt-ended: {ends:?} seed {seed}");
+            let again = rig.ends_in(ENDS_IN, |rig| rig.published() == 1);
+            assert!(again, "{ends:?} seed {seed}: the interval was lost");
+            rig.cut_and_reboot().expect("booted").holds(&model);
+        }
+    }
+}
