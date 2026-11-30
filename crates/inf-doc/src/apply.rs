@@ -764,7 +764,10 @@ impl<'a> Plan<'a> {
             Verdict::Keep(result) => self.results.push(result),
             Verdict::Edit(result, edit) => {
                 self.results.push(result);
-                self.open.open(&edit);
+                // Behind the last site there is none to hold.
+                if site.value_start < self.last_start {
+                    self.open.open(&edit);
+                }
                 self.edits.push(edit);
             }
         }
