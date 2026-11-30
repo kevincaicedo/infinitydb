@@ -1573,6 +1573,14 @@ ordered_rows=(
   "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_string_append_is_charged_its_copy_and_a_scalar_nothing entries charged"
   "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_merge_is_charged_its_sites_and_its_index_once entries charged"
   "inf_canary_path_meter_off crate-test inf-doc test:apply_plan_alloc a_merge_that_changes_nothing_is_charged_at_every_site past the ceiling"
+  "inf_canary_path_meter_off crate-test inf-query lib two_paths_of_one_predicate_spend_one_meter two paths, one meter"
+  "inf_canary_path_meter_off crate-test inf-query lib a_path_or_a_compare_that_spends_the_meter_refuses_with_fuel_left entries charged"
+  "inf_canary_path_meter_off crate-test inf-query lib a_compare_reached_many_times_spends_the_meter an equal string at many arrivals"
+  "inf_canary_path_meter_off crate-test inf-query lib fuel_and_the_meter_end_an_evaluation_apart entries charged"
+  # ADR-0217 D7: replay's meter counts and refuses nothing. Planted, it starts
+  # as a command's and refuses past the ceiling, and a delta the log holds
+  # fails at boot.
+  "inf_canary_replay_meter_refuses crate-test inf-store test:doc_durability a_delta_whose_walk_passes_the_ceiling_replays TooManyEntries"
   # ADR-0217 D5: a read keeps each match's value one place late, its first
   # twice and its last dropped. Its count and its spend hold, so only the
   # identities against the located walk's can see it.

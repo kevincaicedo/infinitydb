@@ -272,6 +272,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_replay_charge_dropped)',
     'cfg(inf_canary_replay_del_no_verify)',
     'cfg(inf_canary_replay_handles_dropped)',
+    'cfg(inf_canary_replay_meter_refuses)',
     'cfg(inf_canary_replay_no_demote)',
     'cfg(inf_canary_replay_no_end_settle)',
     'cfg(inf_canary_replay_no_pad)',

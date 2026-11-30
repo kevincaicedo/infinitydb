@@ -108,6 +108,11 @@ impl EntryMeter {
     /// Replay's: it counts and has no refusing path, so no build can refuse
     /// a write the log holds (ADR-0217 D7).
     pub fn replay() -> EntryMeter {
+        // The planted canary starts it as a command's: a delta whose walk
+        // passes the ceiling is refused at boot.
+        if cfg!(inf_canary_replay_meter_refuses) {
+            return EntryMeter { left: PATH_WALK_ENTRIES_MAX, spent: Spent::Refuses };
+        }
         EntryMeter { left: u64::MAX, spent: Spent::Counts }
     }
 
