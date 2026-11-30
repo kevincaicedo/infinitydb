@@ -1336,6 +1336,16 @@ impl<F: SegmentFs> SegmentRotor<F> {
         self.space_exhausted
     }
 
+    /// Whether a frame of `frame_len` (unpadded) bytes has a segment: the
+    /// next one is in hand, or the active one has room for it. Past the
+    /// exhaustion row 5 of the geometry keeps a block for the frame of a
+    /// checkpoint's begin marker, which asks this in the place of the
+    /// space's verdict (ADR-0221 D3).
+    #[must_use]
+    pub fn frame_has_segment(&self, frame_len: u32) -> bool {
+        self.next.is_some() || self.fits(frame_len)
+    }
+
     /// Reserve space for one frame of `frame_len` (unpadded) bytes,
     /// rotating first if its padded length does not fit the active
     /// segment. Hot path: the fit check is one compare; rotation itself is

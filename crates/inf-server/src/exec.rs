@@ -486,6 +486,9 @@ pub struct NodeState {
     pub ckpt_walks_behind: Cell<u64>,
     /// ADR-0117: sections sealed for the section bound (cell scope).
     pub ckpt_bound_splits: Cell<u64>,
+    /// ADR-0221 D3: MAINTAIN slices that found a checkpoint due and no
+    /// place for its begin marker (cell scope).
+    pub ckpt_begins_unplaced: Cell<u64>,
     pub ckpts_aborted: Cell<u64>,
     pub ckpt_last_unix_ms: Cell<u64>,
     pub ckpt_last_begin_lsn: Cell<u64>,

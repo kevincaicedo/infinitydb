@@ -846,6 +846,7 @@ fn ckpt_gauge_lines(text: &mut String, node: &NodeInfo) {
     // ADR-0117 D1/D2: sections sealed because the next image would
     // have breached the loader bound (the walk resumed at it).
     push(text, &format!("ckpt_bound_splits:{}", node.ckpt_bound_splits.get()));
+    push(text, &format!("ckpt_begins_unplaced:{}", node.ckpt_begins_unplaced.get()));
     push(text, &format!("ckpt_last_unix_ms:{}", node.ckpt_last_unix_ms.get()));
     push(text, &format!("ckpt_last_begin_lsn:{}", node.ckpt_last_begin_lsn.get()));
     push(text, &format!("ckpt_buffer_bytes:{}", node.ckpt_buffer_bytes.get()));

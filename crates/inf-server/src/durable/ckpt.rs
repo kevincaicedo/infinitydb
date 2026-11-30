@@ -383,6 +383,26 @@ fn offer_ckpt_block(
 }
 
 impl<F: SegmentFs> DurableCell<F> {
+    /// Stages checkpoint `id`'s begin marker, which [`Self::admit_marker`]
+    /// admitted in this step: one record, its frame sealed at this
+    /// iteration's LOG step. `frame_bytes` is the log's on-disk total.
+    fn stage_marker(&mut self, id: u64, marker: &MutationEffect<'_>, frame_bytes: u64) {
+        let at = self.staging.stage(marker).expect("admission pre-checked");
+        self.commit.note_staged(FsyncClass::Everysec);
+        self.records_appended += 1;
+        self.last_seq += 1;
+        self.ckpt.consume_request();
+        // The epoch this checkpoint satisfies (M2-S20) — one transition in
+        // flight, so a single value suffices.
+        self.ckpt.epoch_in_flight = self.ckpt.req_epoch;
+        // Trigger re-base is begin-anchored (`bytes_at_last` docs):
+        // everything staged after this instant is tail the new checkpoint
+        // does not cover.
+        self.ckpt.bytes_at_begin = frame_bytes;
+        self.ckpt.records_at_begin = self.records_appended;
+        self.ckpt.phase = CkptPhase::AwaitBeginLsn { id, at };
+    }
+
     /// One fuzzy-checkpoint slice (M2-S10, ADR-0016 D5): runs under the
     /// `GroupClass::Checkpoint` deficit — `budget_units` convert at
     /// 1 unit ≈ 1 KiB streamed, hard-capped by `CkptConfig::slice_bytes`.
@@ -420,21 +440,11 @@ impl<F: SegmentFs> DurableCell<F> {
             if self.manifest.idle() && self.ckpt.should_begin(total, self.records_appended) {
                 let id = self.ckpt.pending_id();
                 let effect = MutationEffect::CkptBegin { ckpt_id: id };
-                if self.staging.would_fit(effect.encoded_len()) {
-                    let at = self.staging.stage(&effect).expect("admission pre-checked");
-                    self.commit.note_staged(FsyncClass::Everysec);
-                    self.records_appended += 1;
-                    self.last_seq += 1;
-                    self.ckpt.consume_request();
-                    // The epoch this checkpoint satisfies (M2-S20) — one
-                    // transition in flight, so a single value suffices.
-                    self.ckpt.epoch_in_flight = self.ckpt.req_epoch;
-                    // Trigger re-base is begin-anchored (`bytes_at_last`
-                    // docs): everything staged after this instant is tail
-                    // the new checkpoint does not cover.
-                    self.ckpt.bytes_at_begin = total;
-                    self.ckpt.records_at_begin = self.records_appended;
-                    self.ckpt.phase = CkptPhase::AwaitBeginLsn { id, at };
+                match self.admit_marker(effect.encoded_len()) {
+                    LogAdmission::Fits => self.stage_marker(id, &effect, total),
+                    LogAdmission::Oversized | LogAdmission::Full | LogAdmission::NoSpace => {
+                        self.ckpt.note_begin_unplaced();
+                    }
                 }
             }
             return 0;

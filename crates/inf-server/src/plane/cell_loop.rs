@@ -1470,6 +1470,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             node.ckpts_completed.set(ckpt.completed);
             node.ckpt_walks_behind.set(ckpt.walks_behind);
             node.ckpt_bound_splits.set(ckpt.bound_splits);
+            node.ckpt_begins_unplaced.set(ckpt.begins_unplaced);
             node.ckpts_aborted.set(ckpt.aborted);
             node.ckpt_last_unix_ms.set(ckpt.last_unix_ms);
             node.ckpt_last_begin_lsn.set(ckpt.last_begin_lsn);

@@ -315,10 +315,9 @@ ignores its unaddressable suffix.
   — zero acks for the affected batch, proven by the child-process
   fsyncgate test).
 
-  > **Accepted 2026-11-30, implementation open — ADR-0221:** after the exhaustion nothing is staged but a
-  > begin marker whose frame has a segment, and every staged frame has one
-  > (D3). `NoSpace` on a frame's write is claimed for `MemFs` alone (ADR-0168
-  > D11).
+  > After the exhaustion nothing is staged but a begin marker whose frame has a
+  > segment, and every staged frame has one (ADR-0221 D3). `NoSpace` on a
+  > frame's write is claimed for `MemFs` alone (ADR-0168 D11).
 
 - Append protocol: `begin_frame(len, now) -> FrameSlot` (rotates if
   needed, reserves the base LSN) →
@@ -351,12 +350,11 @@ those driver ops against the same `SimDisk`.
 > **ADR-0191 (2026-10-29):** `SegmentConfig::assert_valid` is gone.
 > `Direct` still requires `segment_bytes % 4096 == 0`; the check is row 4
 > of `LogGeometry::new`, the one constructor of the log's checked pair (the
-> log staging domain section, below), which also requires
-> `segment_bytes ≥ max_sealed_frame_bytes(staging, io_mode)`: a segment holds
-> at least the largest frame the staging ring can seal as it lies on the
-> device — `capacity_bytes` packed on a `Buffered` segment, `align_up(
-> capacity_bytes, 4096)` on a `Direct` one — and under `Direct` the two rows
-> together read `segment_bytes ≥ capacity_bytes`. `SegmentRotor::create_fresh`,
+> log staging domain section, below), whose row 5 (below) is over
+> `max_sealed_frame_bytes(staging, io_mode)`, the largest frame the staging
+> ring can seal as it lies on the device — `capacity_bytes` packed on a
+> `Buffered` segment, `align_up(capacity_bytes, 4096)` on a `Direct` one.
+> `SegmentRotor::create_fresh`,
 > `create_fresh_deferred` and `open_existing` take a `LogGeometry` in place of a
 > `SegmentConfig` and keep `geometry.segment()` as their configuration; no
 > other constructor takes a `SegmentConfig`. A refused pair is a
@@ -369,12 +367,12 @@ those driver ops against the same `SimDisk`.
 > (`Buffered → Packed`, `Direct → Aligned`). The bullets below state the
 > rest of the shape (ADR-0191 D1, D3, D4).
 
-> **Accepted 2026-11-30, implementation open — ADR-0221:** row 5 is `segment_bytes ≥
-> 2·max_sealed_frame_bytes + pool_wait_bytes() + FRAME_ALIGN` (D3).
-> `SegmentBelowFrame` carries the least legal segment.
+> Row 5 is `segment_bytes ≥ 2·max_sealed_frame_bytes + pool_wait_bytes() +
+> FRAME_ALIGN`. `SegmentBelowFrame` carries the least legal segment.
 > `max_sealed_frame_bytes` stays the bound of one frame. `DurableCell::admit`
 > answers `Oversized`, `Full`, `NoSpace` or `Fits`, the ring before the space,
-> and `admit_marker` reads `frame_has_segment` in the space's place (D3).
+> and `admit_marker` reads `frame_has_segment` in the space's place (ADR-0221
+> D3).
 
 - `SegmentIoMode::{Buffered, Direct}` on `SegmentConfig::io_mode`
   (default `Buffered` — the M2 path byte-for-byte) plus
@@ -559,9 +557,9 @@ is the K = 1 constructor tests and tooling use.
 > numbers, a `capacity_bytes` below `MIN_FRAME_LEN` (48) or above
 > `DEFAULT_MAX_FRAME_LEN` (64 MiB), a `frames_in_flight` outside
 > `1..=MAX_FRAMES_IN_FLIGHT` (8), a `Direct` `segment_bytes` that is not a
-> multiple of `FRAME_ALIGN`, and a `segment_bytes` below the largest frame the
-> ring can seal as it lies on the device, `max_sealed_frame_bytes(staging,
-> io_mode)` — `capacity_bytes` on a `Buffered` segment (packed),
+> multiple of `FRAME_ALIGN`, and a `segment_bytes` below row 5's bound (below)
+> over the largest frame the ring can seal as it lies on the device,
+> `max_sealed_frame_bytes(staging, io_mode)` — `capacity_bytes` on a `Buffered` segment (packed),
 > `align_up(capacity_bytes, 4096)` on a `Direct` one (aligned); nothing is
 > allocated before the check. `LogGeometry::DEFAULT` is `new` of the two
 > defaults, evaluated at compile time; `with_staging(staging)` is `new` with
@@ -574,12 +572,12 @@ is the K = 1 constructor tests and tooling use.
 > domain is `1..=DEFAULT_MAX_FRAME_LEN >> 20`, written from the constant.
 > The bullets below state the ring's steps (ADR-0191 D1, D3).
 
-> **Accepted 2026-11-30, implementation open — ADR-0221:** row 5 is `segment_bytes ≥
-> 2·max_sealed_frame_bytes + pool_wait_bytes() + FRAME_ALIGN` (D3).
-> `SegmentBelowFrame` carries the least legal segment.
+> Row 5 is `segment_bytes ≥ 2·max_sealed_frame_bytes + pool_wait_bytes() +
+> FRAME_ALIGN`. `SegmentBelowFrame` carries the least legal segment.
 > `max_sealed_frame_bytes` stays the bound of one frame. `DurableCell::admit`
 > answers `Oversized`, `Full`, `NoSpace` or `Fits`, the ring before the space,
-> and `admit_marker` reads `frame_has_segment` in the space's place (D3).
+> and `admit_marker` reads `frame_has_segment` in the space's place (ADR-0221
+> D3).
 
 - EXECUTE: `stage(&MutationEffect) -> Result<StagedAt, StagingFull>` —
   in-place encode, zero steady-state allocation (counting-allocator

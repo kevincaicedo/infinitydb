@@ -155,11 +155,18 @@ fn enospc_surfaces_in_maintain_before_writes_need_it() {
     };
     assert!(matches!(err, LogError::NoSpace { segment: SegmentId(1) }), "got {err}");
 
+    // A frame has a segment while the active one has room for it, to the byte.
+    let used = rotor.active_written();
+    assert!(used > 0, "the frames above lie on the active segment");
+    assert!(rotor.frame_has_segment(SEGMENT_BYTES - used));
+    assert!(!rotor.frame_has_segment(SEGMENT_BYTES - used + 1), "no room and no next segment");
+
     // Space returns → maintain recovers, appends flow again.
     fs.set_capacity(None);
     let report = rotor.maintain(0).expect("maintain");
     assert_eq!(report.preallocated, Some(SegmentId(1)));
     assert!(!rotor.space_exhausted());
+    assert!(rotor.frame_has_segment(SEGMENT_BYTES - used + 1), "the next segment is in hand");
     append_frame(&mut rotor, 600, 0);
     assert_eq!(rotor.active_segment(), SegmentId(1));
 }

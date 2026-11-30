@@ -573,6 +573,9 @@ pub struct DurableStats {
     /// ADR-0117: sections sealed for the section bound (the DST's
     /// engagement witness for the in-chain resume).
     pub ckpt_bound_splits: u64,
+    /// ADR-0221 D3: MAINTAIN slices that found a checkpoint due and no
+    /// place for its begin marker.
+    pub ckpt_begins_unplaced: u64,
     /// ADR-0178 D5: the longest injected-time wait of one checkpoint
     /// block on this cell's device budget over the cell's life, a
     /// pending block's age included — cell scope.
@@ -1875,6 +1878,7 @@ impl<F: SegmentFs> DurableCell<F> {
             ckpt_io_mode_buffered: ckpt.io_mode_buffered,
             ckpt_io_mode_downgrades: ckpt.io_mode_downgrades,
             ckpt_bound_splits: ckpt.bound_splits,
+            ckpt_begins_unplaced: ckpt.begins_unplaced,
             ckpt_block_wait_ns_max: ckpt.block_wait_ns_max,
             write_amp_milli_log_checkpoint: write_amp,
             write_amp_log_checkpoint_undefined: undefined,

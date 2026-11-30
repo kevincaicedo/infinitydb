@@ -3,8 +3,9 @@
 //!
 //! What is staged needs a segment before a checkpoint can publish, and only a
 //! published checkpoint frees one. So from the MAINTAIN that finds no space
-//! for a next segment nothing more is staged, and the geometry's row 5 leaves
-//! room for what already is (`LogGeometry::new`).
+//! for a next segment nothing more is staged but a begin marker whose frame
+//! has a segment, and the geometry's row 5 leaves room for what already is
+//! and for that marker (`LogGeometry::new`).
 
 use super::*;
 
@@ -54,6 +55,26 @@ impl<F: SegmentFs> DurableCell<F> {
     /// admitted before the log ran out of space is staged after it.
     pub fn admit(&self, bytes: usize) -> LogAdmission {
         LogAdmission::judge(&self.staging, bytes, || !self.rotor.space_exhausted())
+    }
+
+    /// The admission of a checkpoint's begin marker, `bytes` encoded: the
+    /// ring's two arms, then whether the frame that would carry it has a
+    /// segment. Past the exhaustion a marker has the block the geometry
+    /// keeps, since a checkpoint is what frees a segment.
+    pub fn admit_marker(&self, bytes: usize) -> LogAdmission {
+        // A marker's bytes are the varints of two small ids.
+        let marker_len = u32::try_from(bytes).unwrap_or(u32::MAX);
+        // Canary: at the exhaustion the marker asks the segment alone.
+        if cfg!(inf_canary_ckpt_marker_skips_ring)
+            && self.rotor.space_exhausted()
+            && self.rotor.frame_has_segment(marker_len)
+        {
+            return LogAdmission::Fits;
+        }
+        LogAdmission::judge(&self.staging, bytes, || {
+            let frame_len = self.staging.pending_frame_len().saturating_add(marker_len);
+            self.rotor.frame_has_segment(frame_len)
+        })
     }
 }
 

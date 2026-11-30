@@ -128,6 +128,10 @@ pub struct CkptStats {
     /// image). Zero unless a chunk sums past the bound — or the DST
     /// lowers the bound; its engagement witness.
     pub bound_splits: u64,
+    /// MAINTAIN slices that found a checkpoint due and no place for its
+    /// begin marker: the ring full, or no segment for the marker's frame
+    /// (ADR-0221 D3). The begin waits, and nothing is staged.
+    pub begins_unplaced: u64,
     /// 1 when the staging mode in force is `Buffered` (ADR-0088 D3 as
     /// amended) — the disclosed fallback, probed at boot or downgraded
     /// in-band (`io_mode_downgrades`, 0 or 1 per cell life).
@@ -540,6 +544,11 @@ impl<F: SegmentFs> CkptCell<F> {
     pub fn consume_request(&mut self) {
         self.serving_request = self.requested;
         self.requested = false;
+    }
+
+    /// A checkpoint is due and its marker has no place in this slice.
+    pub fn note_begin_unplaced(&mut self) {
+        self.stats.begins_unplaced += 1;
     }
 
     /// The publication `id` walked `behind` tiered tables under an older
