@@ -1282,3 +1282,34 @@ fn raw_order_results(
     }
     results
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::JsonParser;
+    use crate::tape::VALUES_SKIPPED;
+
+    /// A splice's operand is the request's, so its elements are charged to no
+    /// meter: whatever its sites, a command passes them once for their count
+    /// and once for their nesting.
+    #[test]
+    fn a_splices_operand_is_passed_once_a_command() {
+        const ELEMENTS: usize = 1000;
+        const SITES: usize = 64;
+        let tape = |json: &str| JsonParser::new().parse(json.as_bytes()).expect("fixture parses");
+        let zero = tape("0");
+        let operand = array_operand(&[&zero[HEADER_LEN..]; ELEMENTS]).expect("operand");
+        let bytes = tape(&format!("[{}]", vec!["[]"; SITES].join(",")));
+        let doc = TapeDoc::from_validated_bytes(&bytes);
+        let program = crate::path::compile(b"$[*]").expect("path compiles");
+        let op = ApplyOp::ArrAppend { elements: &operand };
+        let mut meter = EntryMeter::new();
+        let before = VALUES_SKIPPED.get();
+        let outcome =
+            apply(&doc, &program, &op, &EvalLimits::default(), DocLimits::FORMAT, &mut meter);
+        let skipped = VALUES_SKIPPED.get() - before;
+        assert_eq!(outcome.expect("within the cap").applied, SITES as u32);
+        assert!(skipped >= 2 * ELEMENTS as u64, "VACUOUS: {skipped} values skipped");
+        assert!(skipped < 3 * ELEMENTS as u64, "{skipped} values skipped");
+    }
+}

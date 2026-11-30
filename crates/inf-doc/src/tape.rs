@@ -1067,6 +1067,12 @@ fn str_extent(body: &[u8], off: usize, limit: usize) -> Result<(usize, usize), D
     Ok((data_at, end))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// The values this thread has skipped: a walk with no meter to count it.
+    pub(crate) static VALUES_SKIPPED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
 /// Skip one validated value; O(1) for containers via the u24 length.
 #[inline]
 #[allow(
@@ -1078,6 +1084,8 @@ fn str_extent(body: &[u8], off: usize, limit: usize) -> Result<(usize, usize), D
 )]
 pub(crate) fn skip_value(body: &[u8], off: usize) -> usize {
     debug_assert!(off < body.len());
+    #[cfg(test)]
+    VALUES_SKIPPED.with(|skipped| skipped.set(skipped.get() + 1));
     let tag = body[off];
     if tag.cast_signed() >= FIXINT_MIN_TAG {
         return off + 1;

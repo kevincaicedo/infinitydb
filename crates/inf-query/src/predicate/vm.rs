@@ -1068,6 +1068,52 @@ mod tests {
         }
     }
 
+    /// A leaf short of both bounds is short of fuel: what its walk and its
+    /// tests took is settled ahead of the meter's refusal, which falls here at
+    /// each step of the walk and at each compare inside a test.
+    #[test]
+    fn a_leaf_short_of_both_bounds_is_short_of_fuel() {
+        const ELEMENTS: u64 = 3;
+        let text = |last: char| format!("{}{last}", "s".repeat(BLOCK_BYTES));
+        let predicate = Predicate::In {
+            path: p("$[*]"),
+            members: vec![Constant::Utf8(text('x').into()), Constant::Utf8(text('y').into())],
+        };
+        let doc = tape_of(&format!(r#"["{0}","{0}","{0}"]"#, text('z')));
+        let tape = TapeDoc::from_bytes(&doc).expect("valid idoc");
+        let vm = vm_of(&predicate);
+        // Each charge of the meter, with the fuel taken ahead of it: the op's
+        // decode, a node an element yielded and a unit a member tested.
+        let charges: Vec<(u64, u64)> = (0..ELEMENTS)
+            .flat_map(|element| {
+                let taken = 1 + 3 * element;
+                [(1, taken), (2, taken + 2), (2, taken + 3)]
+            })
+            .collect();
+        let charged: u64 = charges.iter().map(|(entries, _)| entries).sum();
+        let (whole, spent) = met(&predicate, &doc, u64::MAX);
+        let fuel_whole = whole.expect("completes").fuel_used;
+        assert_eq!((fuel_whole, spent), (1 + 3 * ELEMENTS, charged));
+        for limit in 0..charged {
+            let mut left = limit;
+            let refused = charges.iter().find(|(entries, _)| {
+                let short = left < *entries;
+                left = left.saturating_sub(*entries);
+                short
+            });
+            let &(_, taken) = refused.expect("a limit short of the whole is refused a charge");
+            for fuel in 0..=fuel_whole {
+                let want = if fuel < taken {
+                    PredicateEvalError::FuelExhausted
+                } else {
+                    PredicateEvalError::TooManyEntries
+                };
+                let result = vm.eval(tape.root(), fuel, &mut EntryMeter::with_limit(limit));
+                assert_eq!(result, Err(want), "{fuel} fuel, {limit} entries");
+            }
+        }
+    }
+
     // -- Structure ----------------------------------------------------
 
     #[test]
