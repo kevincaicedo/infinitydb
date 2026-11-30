@@ -1335,7 +1335,10 @@ mkdir -p "$WS_ROOT/target"
 pwork=$(mktemp -d "$WS_ROOT/target/lint-scope-probe.XXXXXX")
 [ -n "$pwork" ] && [ -d "$pwork" ] || { echo "LINT-SCOPES SCOPE ERROR: mktemp failed"; exit 2; }
 trap '[ -n "$pwork" ] && [ -d "$pwork" ] && rm -rf "$pwork"' EXIT
-cp -R "$PROBE_SRC/." "$pwork/probe"
+source_copy "$PROBE_SRC" "$pwork/probe" || {
+    echo "LINT-SCOPES SCOPE ERROR: the probe crate at $PROBE_SRC was not copied (scripts/source-files.sh, above)"
+    exit 2
+}
 # The await and discard plants hold the engine's own slot types, the listing
 # plants call its whole listings (ADR-0202 D7) and the meter plants start its
 # entry meter (ADR-0217 D6): the copy depends on crates/inf-foundation,

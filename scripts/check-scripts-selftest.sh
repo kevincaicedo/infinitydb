@@ -98,6 +98,39 @@ walk_forms() {
         }' "$@"
 }
 
+# copy_forms <file>…: each line of the gates' scripts that copies a whole directory, as
+# `<file>:<line>: <form>: <text>`, and status 1; with none, a count line and status 0. Comment
+# lines are not code, and fx_copy's own line, as the lib spells it, is the one admitted. The
+# forms: cp with a recursive flag anywhere in its command (-R, -r, -a in any group, --recursive,
+# --archive), rsync, ditto, cpio, pax and tar, and Python's copytree. Such a copy takes what git
+# ignores with the sources: a fuzz workspace's target directory went into a fixture in memory,
+# a gigabyte a group, seven groups at once. A source directory goes through tree_copy (the files
+# git lists), a probe crate through source_copy, a fixture through fx_copy. A copy that names
+# its files one by one is no such form. Written for BSD awk, as walk_forms is.
+copy_forms() {
+    awk '
+        BEGIN {
+            word = "(^|[^A-Za-z0-9_$./-])"
+            recursive = "(-[A-Za-z]*[Rra][A-Za-z]*|--recursive|--archive)([ \t;|&)\"'\'']|$)"
+            copier = word "(/bin/|/usr/bin/|command[ \t]+)?cp([ \t][^;&|]*)?[ \t]" recursive
+            archiver = word "(rsync|ditto|cpio|pax|tar)([ \t]+[^ \t]|$)"
+            found = 0
+        }
+        /^[ \t]*#/ { next }
+        /^    c[p] -a "[$]1" "[$]2"$/ && FILENAME ~ /selftest-lib[.]sh$/ { next }
+        {
+            form = ""
+            if ($0 ~ copier) form = "a recursive cp"
+            else if ($0 ~ archiver) form = "a tool that copies a directory"
+            else if ($0 ~ /copytree[(]/) form = "copytree"
+            if (form != "") { print FILENAME ":" FNR ": " form ": " $0; found++ }
+        }
+        END {
+            if (found) exit 1
+            print "copy forms: " ARGC - 1 " files, " NR " lines read, none found"
+        }' "$@"
+}
+
 group_self_test() {
 expect green "self-test: every git command on a fixture root goes through fx_git" \
     fx_only "$SCRIPT_DIR/check-scripts-selftest.sh"
@@ -208,6 +241,111 @@ expect green "self-test: a comment, an os.walk with onerror, git_listing and pro
     walk_forms "$work/walk-form-ok.sh"
 }
 
+group_copies() {
+# The copies of whole directories: one helper a kind, and nothing else in the gates' scripts
+# copies a directory (copy_forms). Every script and Python file of scripts/ is read, the
+# self-test and its lib among them, so a plant below spells its verb through a variable.
+copy_scope=("$SCRIPT_DIR"/*.sh "$SCRIPT_DIR"/*.py)
+expect green "copies: no script of the gates copies a directory but through its helper" \
+    copy_forms "${copy_scope[@]}"
+expect_output "copies: the scan reads every script of the gates" \
+    "copy forms: ${#copy_scope[@]} files, " copy_forms "${copy_scope[@]}"
+cv=cp
+ct=copytree
+cf_n=0
+for cf_line in "    $cv -R \"crates/\$ls_crate\" \"\$LS_GATE/crates/\$ls_crate\"" "$cv -r a b" "$cv -pR a b" \
+    "$cv -a a b" "$cv -p -R a b" "$cv a b -R" "$cv --recursive a b" "$cv --archive a b" \
+    "cd x && $cv -R a b" "out=\$($cv -a a b)" "command $cv -R a b" "r""sync a/ b/" "t""ar -cf - a" \
+    "    shutil.$ct(a, b)"; do
+    cf_n=$((cf_n + 1))
+    cp "$SCRIPT_DIR/check-refusal-text.sh" "$work/copy-form-$cf_n.sh"
+    printf '%s\n' "$cf_line" >>"$work/copy-form-$cf_n.sh"
+    expect_red_because "copies: the form '$cf_line' is refused (canary)" \
+        "copy-form-$cf_n.sh:[0-9]*: " copy_forms "$work/copy-form-$cf_n.sh"
+done
+# fx_copy's line is admitted in the lib alone.
+cp "$SCRIPT_DIR/check-refusal-text.sh" "$work/copy-form-own.sh"
+sed -n '/^fx_copy() {$/,/^}$/p' "$SCRIPT_DIR/selftest-lib.sh" >>"$work/copy-form-own.sh"
+expect_red_because "copies: fx_copy's own line outside the lib is refused (canary)" \
+    "copy-form-own.sh:[0-9]*: a recursive" copy_forms "$work/copy-form-own.sh"
+cp "$SCRIPT_DIR/check-refusal-text.sh" "$work/copy-form-ok.sh"
+printf '%s\n' "# $cv -R a b" "$cv a b" "$cv -p a-R b" "s$cv -r a b" "\$$cv -R a b" 'tree_copy a b' \
+    "started=1" "grep -r $cv a" >>"$work/copy-form-ok.sh"
+expect green "copies: a comment, a file's copy, another command and a name ending in -R are not refused" \
+    copy_forms "$work/copy-form-ok.sh"
+# tree_copy: the fixture crate holds a tracked file, an untracked one, one gone from the work
+# tree and, ignored, a fuzz workspace's target.
+tc="$work/tc"
+mkdir -p "$tc/crates/fake/src" "$tc/crates/fake/fuzz/target/debug"
+git -C "$tc" init -q
+printf 'target\n' >"$tc/crates/fake/fuzz/.gitignore"
+printf 'fn main() {}\n' >"$tc/crates/fake/src/lib.rs"
+: >"$tc/crates/fake/src/gone.rs"
+printf '#!/bin/sh\n' >"$tc/crates/fake/run.sh"
+chmod +x "$tc/crates/fake/run.sh"
+fx_git "$tc" add -A
+rm -f "$tc/crates/fake/src/gone.rs"
+printf 'fn new() {}\n' >"$tc/crates/fake/src/new file.rs"
+printf 'a build output\n' >"$tc/crates/fake/fuzz/target/debug/big.o"
+tc_holds() { # <copy>: exactly the four files git lists, run.sh still executable
+    local held
+    held=$(cd "$1" && find . -type f | LC_ALL=C sort) || return
+    printf '%s\n' "$held"
+    [ "$held" = "./fuzz/.gitignore
+./run.sh
+./src/lib.rs
+./src/new file.rs" ] && [ -x "$1/run.sh" ] && cmp "$1/src/lib.rs" "$tc/crates/fake/src/lib.rs"
+}
+tree_copy "$tc/crates/fake" "$work/tc-copy"
+expect green "copies: tree_copy takes the files git lists, without an ignored fuzz/target" \
+    tc_holds "$work/tc-copy"
+mkdir -p "$work/tc-whole"
+"$cv" -R "$tc/crates/fake/." "$work/tc-whole"
+expect red "copies: a recursive copy of that crate takes the fuzz/target (canary)" tc_holds "$work/tc-whole"
+tc_empty() (tree_copy "$tc/crates/fake/fuzz/target" "$work/tc-empty")
+expect_red_because "copies: tree_copy of a directory git lists nothing under is refused" \
+    "SOURCE-FILES SCOPE ERROR: git lists no file under" tc_empty
+mkdir -p "$work/tc-nogit"
+: >"$work/tc-nogit/a"
+tc_nogit() (tree_copy "$work/tc-nogit" "$work/tc-nogit-copy")
+expect_red_because "copies: tree_copy outside a git work tree is refused" \
+    "SOURCE-FILES SCOPE ERROR: git -C .*/tc-nogit ls-files .* wrote to stderr" tc_nogit
+tc_unnamed() (tree_copy "$tc/crates/fake" "")
+expect_red_because "copies: tree_copy with no target is refused" "tree_copy: needs a directory and a target" \
+    tc_unnamed
+# fx_copy: a fixture as it stands; a source tree, or a path already there, is none.
+fx_copy "$tc/crates/fake" "$work/tc-fixture"
+expect green "copies: fx_copy takes a fixture whole" test -f "$work/tc-fixture/fuzz/target/debug/big.o"
+tc_source() (fx_copy "$SCRIPT_DIR/../crates/inf-doc" "$work/tc-source")
+expect_red_because "copies: fx_copy of a source tree is refused" "is not a fixture to a new path under" tc_source
+tc_over() (fx_copy "$tc/crates/fake" "$work/tc-copy")
+expect_red_because "copies: fx_copy onto a path already there is refused" \
+    "is not a fixture to a new path under" tc_over
+# source_copy, the gates' copy of a probe crate, needs no git and leaves a build's output out.
+# shellcheck source=source-files.sh
+. "$SCRIPT_DIR/source-files.sh"
+mkdir -p "$work/sc/src" "$work/sc/target/debug"
+printf '[package]\n' >"$work/sc/Cargo.toml"
+printf 'fn main() {}\n' >"$work/sc/src/lib.rs"
+printf 'Signature: 8a477f597d28d172789f06886806bc55\n' >"$work/sc/target/CACHEDIR.TAG"
+: >"$work/sc/target/debug/big.o"
+sc_holds() { # <copy>: the two source files and nothing else
+    local held
+    held=$(cd "$1" && find . -type f | LC_ALL=C sort) || return
+    printf '%s\n' "$held"
+    [ "$held" = "./Cargo.toml
+./src/lib.rs" ] && cmp "$1/src/lib.rs" "$work/sc/src/lib.rs"
+}
+source_copy "$work/sc" "$work/sc-copy"
+expect green "copies: source_copy takes a probe's sources, without its target" sc_holds "$work/sc-copy"
+fx_copy "$work/sc" "$work/sc-whole"
+expect red "copies: a whole copy of that probe holds its target (canary)" sc_holds "$work/sc-whole"
+mkdir -p "$work/sc-empty"
+sc_empty() (source_copy "$work/sc-empty" "$work/sc-none")
+expect_red_because "copies: source_copy of a directory with no file is refused" "holds no file to copy" \
+    sc_empty
+}
+
 group_driver() {
 # The driver itself, on fixture scripts that source the lib: each shape it must
 # refuse is red naming its cause, and its control is green. A fixture's groups
@@ -309,7 +447,10 @@ f=$(drv_fixture forms 'mk_whole() { local name=$1; mkdir -p "$work/$name"; }' \
     'group_r_mktemp() {' \
     'mktemp "$work/x.XXXXXX" >/dev/null && expect red "x" test -e "$work/x"' '}' \
     'group_r_git() {' 'git init -q "$work/y" && expect red "x" test -e "$work/x"' '}' \
-    'group_r_copy() {' 'cp -R "$work/x" "$work/y" 2>/dev/null || :' '}' \
+    'group_r_copy() {' 'cp "$work/x" "$work/y" 2>/dev/null || :' '}' \
+    'group_r_fx_copy() {' 'fx_copy "$work/x" "$work/y"' '}' \
+    'group_r_tree_copy() {' 'tree_copy "$SELFTEST_LIB_DIR/clock-ban-probe" "$work/y"' \
+    'expect red "x" test -e "$work/x"' '}' \
     'group_r_assign() {' 'INF_X="$work/x" true' '}' \
     'group_r_builder() {' 'fx_build_y' 'expect red "fx_build_x" test -e "$work/x"' '}' \
     'group_r_late() {' 'expect red "x" test -e "$work/x"' 'mkdir -p "$work/x"' '}' \
@@ -333,8 +474,12 @@ f=$(drv_fixture forms 'mk_whole() { local name=$1; mkdir -p "$work/$name"; }' \
     'group_g_mktemp() {' 'mktemp -d "$work/m.XXXXXX" >/dev/null' \
     'expect green "m.*" ls -d "$work"/m.*' '}' \
     'group_g_git() {' 'git init -q "$work/x"' 'expect green "x" test -d "$work/x/.git"' '}' \
-    'group_g_copy() {' 'mkdir -p "$work/x"' 'cp -R "$work/x" "$work/y"' \
+    'group_g_copy() {' ': >"$work/x"' 'cp "$work/x" "$work/y"' \
+    'expect green "y" test -f "$work/y"' '}' \
+    'group_g_fx_copy() {' 'mkdir -p "$work/x"' 'fx_copy "$work/x" "$work/y"' \
     'expect green "y" test -d "$work/y"' '}' \
+    'group_g_tree_copy() {' 'tree_copy "$SELFTEST_LIB_DIR/clock-ban-probe" "$work/y"' \
+    'expect green "y" test -f "$work/y/Cargo.toml"' '}' \
     'group_g_assign() {' 'local d="$work/x"' 'mkdir -p "$d"' \
     'expect green "x" test -d "$work/x"' '}' \
     'group_g_builder() {' 'fx_build_y' 'expect green "fx_build_y made y" test -d "$work/y"' '}' \
@@ -355,10 +500,10 @@ drv_forms_red() { # the lint is red, naming each r_ group once and no g_ group
             return 1
         }
     done
-    [ "$n" -eq 18 ] && ! grep -q '^SELFTEST LINT: group_g_' <<<"$out" &&
+    [ "$n" -eq 20 ] && ! grep -q '^SELFTEST LINT: group_g_' <<<"$out" &&
         grep -qx "selftest lint: .* calls followed, $n unbuilt fixture(s)" <<<"$out"
 }
-expect green "driver: the lint refuses the unbuilt read of each of 18 forms, naming its group" \
+expect green "driver: the lint refuses the unbuilt read of each of 20 forms, naming its group" \
     drv_forms_red "$f"
 drv_forms_green() { # each g_ group runs green: what the lint counts as made exists
     local g n=0
@@ -370,9 +515,9 @@ drv_forms_green() { # each g_ group runs green: what the lint counts as made exi
             return 1
         }
     done
-    [ "$n" -eq 17 ]
+    [ "$n" -eq 19 ]
 }
-expect green "driver: each of 17 forms the lint counts as making makes what it reads (controls)" \
+expect green "driver: each of 19 forms the lint counts as making makes what it reads (controls)" \
     drv_forms_green "$f"
 # Two groups at once: each waits until the other has started (so they overlap),
 # then finds its own fixture and not the other's, and its own case log only.
@@ -661,7 +806,7 @@ group_stage() {
 stg_dir() { # <name>: a scripts directory holding the stage and its take, the whole scripts/
     local dir="$work/stg-$1/scripts"
     mkdir -p "$dir"
-    cp -R "$SCRIPT_DIR/." "$dir/"
+    tree_copy "$SCRIPT_DIR" "$dir"
     echo "$dir"
 }
 stg_gate() { # <dir> <name> <line…>: the executable gate check-<name>.sh holding those lines
@@ -1014,7 +1159,7 @@ fx_scripts_copy() {
     [ -n "$1" ] && [ -n "$work" ] || { echo "fx_scripts_copy: empty name or work dir" >&2; exit 2; }
     rm -rf "${work:?}/${1:?}"
     mkdir -p "$work/$1"
-    cp -R "$SCRIPT_DIR/." "$work/$1/"
+    tree_copy "$SCRIPT_DIR" "$work/$1"
 }
 
 # fx_root_key <dir>: the target-root key of a checkout at <dir>, the first 16
@@ -2632,7 +2777,7 @@ expect_red_because "node-spawn: a root outside a git work tree is a scope error"
 NS_ROOT="$NSW/empty"
 mkdir -p "$NS_ROOT"
 git -C "$NS_ROOT" init -q
-cp -R "$NSW/base/bins" "$NS_ROOT/"
+fx_copy "$NSW/base/bins" "$NS_ROOT/bins"
 printf '*.rs\n' | ns_put .gitignore
 expect_red_because "node-spawn: an empty scan is a scope error" \
     "SCOPE ERROR: no \*.rs file to scan" ns "$NS_ROOT"
@@ -2739,7 +2884,7 @@ raw_fixture() {
     root="$work/$name"
     [ -e "$root" ] && rm -rf "$root"
     mkdir -p "$root/crates/inf-doc" "$root/crates/inf-store/src" "$root/bins/fake/src"
-    cp -R crates/inf-doc/src "$root/crates/inf-doc/src"
+    tree_copy crates/inf-doc/src "$root/crates/inf-doc/src"
     cp crates/inf-store/src/index_key.rs "$root/crates/inf-store/src/index_key.rs"
     cp clippy.toml "$root/clippy.toml"
     echo "$root"
@@ -4630,7 +4775,7 @@ builds_lane() { # <name> <row>…: a fixture checkout with the lane, its rows, a
     mkdir -p "$dir/scripts" "$dir/.config"
     # The whole scripts/ directory, so the lane and every gate it runs read what they read in the
     # tree: a list of the files would leave the copy dying on the next import.
-    cp -R "$SCRIPT_DIR/." "$dir/scripts/"
+    tree_copy "$SCRIPT_DIR" "$dir/scripts"
     printf '%s\n' "$@" >"$dir/rows"
     printf '%s\n' '[profile.default]' 'leak-timeout = { period = "100ms", result = "fail" }' \
         >"$dir/.config/nextest.toml"
@@ -5775,7 +5920,7 @@ expect green "waker probe: the arm64 Linux shape passes" env INF_WAKER_ASM="$tre
 mkdir -p "$work/wk/scripts"
 # The whole scripts/ directory, the probe among it: a list of the files the gate reads would
 # leave the copy dying on the next one.
-cp -R scripts/. "$work/wk/scripts/"
+tree_copy scripts "$work/wk/scripts"
 sed -i.bak '/WAKER-PROBE: expect-clean/d; /WAKER-PROBE: expect-unscanned/d' \
     "$work/wk/scripts/waker-atomics-probe/src/lib.rs"
 expect_red_because "waker probe: a probe whose controls were deleted is red" \
@@ -5839,7 +5984,7 @@ expect green "waker probe: the nested crate's codegen landing last leaves the pr
 mkdir -p "$work/wk-old/scripts"
 cp scripts/asm-waker-scan.awk scripts/probe-target.sh scripts/source-files.sh \
     scripts/target-root.sh "$work/wk-old/scripts/"
-cp -R scripts/waker-atomics-probe "$work/wk-old/scripts/"
+tree_copy scripts/waker-atomics-probe "$work/wk-old/scripts/waker-atomics-probe"
 awk '/target_root_cargo_fresh "\$work\/ptarget" cargo rustc/ {
         print "        target_root_cargo_fresh \"$work/ptarget\" env RUSTFLAGS=\"--emit asm=$PASM\" cargo build --release --quiet --target \"$target\" \\"
         print "            --manifest-path \"$work/probe/Cargo.toml\" >\"$work/probe.log\" 2>&1 || {"
@@ -6741,12 +6886,12 @@ printf '> **GENERATED — do not edit.**\n' >"$doc_root/docs/compat-matrix.md"
 expect green "docs: standalone workspace" env INF_CHECK_ROOT="$doc_root" $DOCS
 # An untracked directory git cannot open fails the published-link scan (git_listing), never a
 # shorter one: a broken link there is unread.
-cp -R "$doc_root" "$work/doc-git-locked"
+fx_copy "$doc_root" "$work/doc-git-locked"
 fx_walk_lock "docs: an untracked directory git cannot open fails the gate" \
     "DOC SCOPE ERROR: git -C .* ls-files .* wrote to stderr" "$work/doc-git-locked" docs/locked \
     x.md '[gone](missing.md)' $DOCS
 # A tracked Markdown file the gate cannot stat fails it, never an unpublished file.
-cp -R "$doc_root" "$work/doc-held"
+fx_copy "$doc_root" "$work/doc-held"
 fx_held "docs: a tracked file the gate cannot stat fails the gate" \
     "DOC SCOPE ERROR: .*/docs/held/x.md cannot be read" "$work/doc-held" docs/held x.md \
     '[gone](missing.md)' $DOCS
@@ -6779,7 +6924,7 @@ expect_output "docs: governance scope names its ADR count" "1 ADR numbers" env I
 # A record directory the listing cannot read fails the gate, never an empty or shorter set: a
 # milestone plan or an ADR there is unread.
 for doc_lock in milestones adr; do
-    cp -R "$doc_case" "$work/doc-locked-$doc_lock"
+    fx_copy "$doc_case" "$work/doc-locked-$doc_lock"
     fx_walk_lock "docs: docs/$doc_lock, which the listing cannot read, fails the gate" \
         "DOC SCOPE ERROR: .*/docs/$doc_lock cannot be read" \
         "$work/doc-locked-$doc_lock" "docs/$doc_lock" m1.md '# M1' \
@@ -6844,7 +6989,7 @@ done
 ls_setup() {
 LS_GATE="$work/gate"
 mkdir -p "$LS_GATE/crates"
-cp -R "$SCRIPT_DIR" "$LS_GATE/scripts"
+tree_copy "$SCRIPT_DIR" "$LS_GATE/scripts"
 cp rust-toolchain.toml clippy.toml "$LS_GATE/"
 # The probe's slot plants depend on the engine's inf-foundation (ADR-0144
 # A2), its listing plants on inf-log (ADR-0202 D7) and its meter plants on
@@ -6852,7 +6997,7 @@ cp rust-toolchain.toml clippy.toml "$LS_GATE/"
 # a workspace whose members are those crates and their own (each manifest
 # inherits from the workspace).
 for ls_crate in inf-foundation inf-simd inf-log inf-alloc inf-doc; do
-    cp -R "crates/$ls_crate" "$LS_GATE/crates/$ls_crate"
+    tree_copy "crates/$ls_crate" "$LS_GATE/crates/$ls_crate"
     rm -rf "$LS_GATE/crates/$ls_crate/fuzz"
 done
 sed 's|^members = .*|members = ["crates/*"]|' Cargo.toml >"$LS_GATE/Cargo.toml"
@@ -8322,7 +8467,7 @@ ls_setup
 ls_gate 0 0
 root=$(ls_root ls-probe)
 expect green "lint-scopes: stable plants draw their lints and the unstable call is refused" ls_probe "$SCRIPT_DIR/lint-scope-probe"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-inert"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-inert"
 sed -i.bak 's|Three::B \| Three::C => 0, // CONTROL|Three::B \| Three::C => 0, // PLANT clippy::wildcard_enum_match_arm|' "$work/probe-inert/src/lib.rs"
 expect red "lint-scopes: a plant that compiles clean" ls_probe "$work/probe-inert"
 }
@@ -8330,10 +8475,10 @@ expect red "lint-scopes: a plant that compiles clean" ls_probe "$work/probe-iner
 group_lint_scopes_probe_diagnostics() {
 ls_setup
 root=$(ls_root ls-probe)
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-broken"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-broken"
 printf 'pub fn broken() -> u8 {\n    "not a u8"\n}\n' >>"$work/probe-broken/src/lib.rs"
 expect red "lint-scopes: a probe that fails for an unrelated reason" ls_probe "$work/probe-broken"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unmarked"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unmarked"
 sed -i.bak 's|_ => 0, // PLANT clippy::match_wildcard_for_single_variants|_ => 0,|' "$work/probe-unmarked/src/lib.rs"
 expect red "lint-scopes: a diagnostic on a line with no marker" ls_probe "$work/probe-unmarked"
 }
@@ -8341,13 +8486,13 @@ expect red "lint-scopes: a diagnostic on a line with no marker" ls_probe "$work/
 group_lint_scopes_probe_config() {
 ls_setup
 root=$(ls_root ls-probe)
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-wrong-path"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-wrong-path"
 sed -i.bak 's|PLANT clippy::disallowed_methods std::fs::read$|PLANT clippy::disallowed_methods std::fs::write|' "$work/probe-wrong-path/src/filesystem.rs"
 expect red "lint-scopes: the right lint naming the wrong API is red" ls_probe "$work/probe-wrong-path"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-missing-api"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-missing-api"
 sed -i.bak '/pub fn write/,/^    }/d' "$work/probe-missing-api/src/filesystem.rs"
 expect red "lint-scopes: a config entry without a plant is red" ls_probe "$work/probe-missing-api"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unreachable-api"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unreachable-api"
 sed 's|std::fs::write|std::fs::no_such_fn|' clippy.toml >"$work/probe-unreachable-api/clippy.toml"
 expect_red_because "lint-scopes: an unreachable config entry is red" \
     'unresolved config entry: `std::fs::no_such_fn`' ls_probe "$work/probe-unreachable-api"
@@ -8359,11 +8504,11 @@ expect_red_because "lint-scopes: an unreachable config entry is red" \
 group_lint_scopes_probe_environment() {
 ls_setup
 root=$(ls_root ls-probe)
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-env-unplanted"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-env-unplanted"
 sed -i.bak '/pub fn temp_dir/,/^}/d' "$work/probe-env-unplanted/src/environment.rs"
 expect_red_because "lint-scopes: a std::env entry without a plant is red" \
     "config path std::env::temp_dir has no exact-path plant" ls_probe "$work/probe-env-unplanted"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-env-unconfigured"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-env-unconfigured"
 grep -v 'path = "std::env::home_dir"' clippy.toml >"$work/probe-env-unconfigured/clippy.toml"
 expect_red_because "lint-scopes: a std::env plant whose entry is gone draws nothing" \
     "did NOT draw clippy::disallowed_methods std::env::home_dir" ls_probe "$work/probe-env-unconfigured"
@@ -8375,7 +8520,7 @@ expect_output "lint-scopes: ... and the census of 11 is red" \
 group_lint_scopes_probe_environment_listed() {
 ls_setup
 root=$(ls_root ls-probe)
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-env-unlisted"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-env-unlisted"
 sed -i.bak 's|std::env::args(); // CONTROL|std::env::args(); // PLANT clippy::disallowed_methods std::env::args|' \
     "$work/probe-env-unlisted/src/environment.rs"
 expect_red_because "lint-scopes: a std::env plant with no config entry is red" \
@@ -8386,11 +8531,11 @@ expect_red_because "lint-scopes: a std::env plant with no config entry is red" \
 group_lint_scopes_probe_libc() {
 ls_setup
 root=$(ls_root ls-probe)
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-libc-misspelled"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-libc-misspelled"
 sed 's|path = "libc::getenv"|path = "libc::getenvx"|' clippy.toml >"$work/probe-libc-misspelled/clippy.toml"
 expect_red_because "lint-scopes: a libc entry that does not resolve is red" \
     'unresolved config entry: `libc::getenvx`' ls_probe "$work/probe-libc-misspelled"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-libc-fifth"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-libc-fifth"
 awk '{ print } /path = "libc::putenv"/ { print "    { path = \"libc::clearenv\", reason = \"a fifth\" }," }' \
     clippy.toml >"$work/probe-libc-fifth/clippy.toml"
 expect_red_because "lint-scopes: a fifth libc environment entry, which has no plant, is red" \
@@ -8400,12 +8545,12 @@ expect_red_because "lint-scopes: a fifth libc environment entry, which has no pl
 group_lint_scopes_probe_libc_listed() {
 ls_setup
 root=$(ls_root ls-probe)
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-libc-planted"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-libc-planted"
 sed -i.bak 's|std::env::var("X"); // PLANT clippy::disallowed_methods std::env::var$|std::env::var("X"); // PLANT clippy::disallowed_methods libc::getenv|' \
     "$work/probe-libc-planted/src/environment.rs"
 expect_red_because "lint-scopes: a plant naming a resolved-only libc entry is red" \
     "plant path libc::getenv names a resolved-only entry" ls_probe "$work/probe-libc-planted"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-libc-missing"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-libc-missing"
 grep -v 'path = "libc::unsetenv"' clippy.toml >"$work/probe-libc-missing/clippy.toml"
 expect_red_because "lint-scopes: a resolved-only libc entry missing from the config is red" \
     "resolved-only path libc::unsetenv has no config entry" ls_probe "$work/probe-libc-missing"
@@ -8416,12 +8561,12 @@ expect_red_because "lint-scopes: a resolved-only libc entry missing from the con
 group_lint_scopes_probe_meter() {
 ls_setup
 root=$(ls_root ls-probe)
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-meter-unplanted"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-meter-unplanted"
 sed -i.bak '/pub fn limited/,/^}/d' "$work/probe-meter-unplanted/src/meters.rs"
 expect_red_because "lint-scopes: an entry meter start without a plant is red" \
     "config path inf_doc::path::EntryMeter::with_limit has no exact-path plant" \
     ls_probe "$work/probe-meter-unplanted"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-meter-misspelled"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-meter-misspelled"
 sed 's|path = "inf_doc::path::EntryMeter::scratch"|path = "inf_doc::path::EntryMeter::scratchx"|' \
     clippy.toml >"$work/probe-meter-misspelled/clippy.toml"
 expect_red_because "lint-scopes: an entry meter entry that does not resolve is red" \
@@ -8433,7 +8578,7 @@ expect_output "lint-scopes: ... and scratch's own entry is missing" \
 }
 
 ls_arch_probe() { # <name> <entry fields>: the production config plus one entry
-    cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/$1"
+    tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/$1"
     awk -v row="    { $2 }," '{ print } $0 == "disallowed-methods = [" { print row }' clippy.toml \
         >"$work/$1/clippy.toml"
 }
@@ -8674,13 +8819,13 @@ group_lint_scopes_unstable() {
 ls_setup
 root=$(ls_root ls-probe)
 # ADR-0144 A1: keep the unstable refusal distinct from Clippy witnesses.
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unstable-stable"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unstable-stable"
 sed -i.bak 's|std::fs::set_times(path, std::fs::FileTimes::new())|std::fs::metadata(path)|' "$work/probe-unstable-stable/unstable/set_times.rs"
 expect red "lint-scopes: replacing the unstable call with a stable operation is red" ls_probe "$work/probe-unstable-stable"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unstable-type"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unstable-type"
 printf 'pub fn unrelated() -> u8 { "not a u8" }\n' >>"$work/probe-unstable-type/unstable/set_times.rs"
 expect red "lint-scopes: an unrelated error alongside the unstable refusal is red" ls_probe "$work/probe-unstable-type"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unstable-missing"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unstable-missing"
 sed -i.bak '/let _ =/d' "$work/probe-unstable-missing/unstable/set_times.rs"
 expect red "lint-scopes: removing the unstable call is red" ls_probe "$work/probe-unstable-missing"
 }
@@ -8689,13 +8834,13 @@ group_lint_scopes_unstable_census() {
 ls_setup
 root=$(ls_root ls-probe)
 # ADR-0144 A1, as above: the unstable call's configured path, its feature, its census.
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unstable-config"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unstable-config"
 sed 's|std::fs::set_times|std::fs::File::set_times|' clippy.toml >"$work/probe-unstable-config/clippy.toml"
 expect red "lint-scopes: changing the configured unstable path is red" ls_probe "$work/probe-unstable-config"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unstable-feature"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unstable-feature"
 sed -i.bak 's|E0658 fs_set_times |E0658 wrong_feature |' "$work/probe-unstable-feature/unstable/set_times.rs"
 expect red "lint-scopes: the unstable feature must match its census" ls_probe "$work/probe-unstable-feature"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unstable-extra"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-unstable-extra"
 cp "$work/probe-unstable-extra/unstable/set_times.rs" "$work/probe-unstable-extra/unstable/extra.rs"
 expect red "lint-scopes: the unstable census cannot grow" ls_probe "$work/probe-unstable-extra"
 }
@@ -8707,11 +8852,11 @@ root=$(ls_root ls-probe)
 # their path under the production config (the green case above). A config
 # that loses a path, the backing without its one allow, and a two-span plant
 # over a line holding one container are each red for their own reason.
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-containers-unconfigured"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-containers-unconfigured"
 grep -v 'path = "std::collections::VecDeque"' clippy.toml >"$work/probe-containers-unconfigured/clippy.toml"
 expect_red_because "lint-scopes: a config without one container path" \
     "config needs 3 distinct container disallowed-types, found 2" ls_probe "$work/probe-containers-unconfigured"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-containers-backing"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-containers-backing"
 sed -i.bak '/reason = "container: capped-backing"/d' "$work/probe-containers-backing/src/containers.rs"
 expect_red_because "lint-scopes: the backing without its one allow draws on its field" \
     "control drew \[('clippy::disallowed_types', 'std::collections::VecDeque')\]" ls_probe "$work/probe-containers-backing"
@@ -8720,11 +8865,11 @@ expect_red_because "lint-scopes: the backing without its one allow draws on its 
 group_lint_scopes_container_spans() {
 ls_setup
 root=$(ls_root ls-probe)
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-containers-one-span"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-containers-one-span"
 sed -i.bak 's|(std::collections::VecDeque<u8>, std::collections::VecDeque<u8>)|(std::collections::VecDeque<u8>, u8)|; s|pair.1.capacity()|usize::from(pair.1)|' "$work/probe-containers-one-span/src/containers.rs"
 expect_red_because "lint-scopes: a two-span plant over a line that holds one container" \
     "wants 2 distinct spans of clippy::disallowed_types" ls_probe "$work/probe-containers-one-span"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-containers-new"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-containers-new"
 printf 'pub struct Added {\n    pub value: std::collections::HashMap<u8, u8>,\n}\n' >>"$work/probe-containers-new/src/containers.rs"
 expect_red_because "lint-scopes: a new container with no plant marker is red by its lint and path" \
     "unmarked diagnostic \[('clippy::disallowed_types', 'std::collections::HashMap')\]" ls_probe "$work/probe-containers-new"
@@ -8739,15 +8884,15 @@ root=$(ls_root ls-probe)
 # type of a live local. A config without either slot type, a plant whose slot
 # or answer is consumed before the await, and a discarded publish that is not
 # discarded are each red for their own reason.
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-await-unconfigured"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-await-unconfigured"
 grep -v 'path = "inf_foundation::bounded::DequeSlot"' clippy.toml >"$work/probe-await-unconfigured/clippy.toml"
 expect_red_because "lint-scopes: a config without the slot type" \
     "config needs 11 distinct slot type await-holding-invalid-types, found 10" ls_probe "$work/probe-await-unconfigured"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-await-unconfigured-answer"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-await-unconfigured-answer"
 grep -v 'path = "inf_foundation::bounded::Reserved"' clippy.toml >"$work/probe-await-unconfigured-answer/clippy.toml"
 expect_red_because "lint-scopes: a config without the answer that carries the slot" \
     "plant path inf_foundation::bounded::Reserved has no config entry" ls_probe "$work/probe-await-unconfigured-answer"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-await-consumed"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-await-consumed"
 sed -i.bak 's|            yield_once().await;|            slot.publish(0);|; s|            slot.publish(1);|            yield_once().await;|' "$work/probe-await-consumed/src/awaits.rs"
 expect_red_because "lint-scopes: a slot consumed before the await draws nothing on the plant" \
     "did NOT draw clippy::await_holding_invalid_type inf_foundation::bounded::DequeSlot" ls_probe "$work/probe-await-consumed"
@@ -8759,11 +8904,11 @@ root=$(ls_root ls-probe)
 # ADR-0144 A2, as above: the answer's plant and the discard plant.
 # The answer's plant at four columns: the slot's lines above sit at twelve,
 # so the anchored edits reach only the answer's await and its match.
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-await-answer-matched"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-await-answer-matched"
 sed -i.bak 's|^    yield_once().await;$|    publish_one(reserved); // matched first|; s|^    publish_one(reserved);$|    yield_once().await;|' "$work/probe-await-answer-matched/src/awaits.rs"
 expect_red_because "lint-scopes: an answer matched before the await draws nothing on the plant" \
     "did NOT draw clippy::await_holding_invalid_type inf_foundation::bounded::Reserved" ls_probe "$work/probe-await-answer-matched"
-cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-discard-published"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-discard-published"
 sed -i.bak 's|        let _ = slot.publish(1); // PLANT clippy::let_unit_value|        slot.publish(1); // PLANT clippy::let_unit_value|' "$work/probe-discard-published/src/discards.rs"
 expect_red_because "lint-scopes: a publish that is not discarded draws no discard lint" \
     "did NOT draw clippy::let_unit_value" ls_probe "$work/probe-discard-published"
@@ -9064,7 +9209,7 @@ fz_root() {
     fz_manifest "$root" bins/b b_parse
     printf 'fn main() {}\n' >"$root/crates/a/fuzz/fuzz_targets/t_one.rs"
     printf '%s' "$FZ_TARGET" >"$root/bins/b/fuzz/fuzz_targets/b_parse.rs"
-    cp -R "$SCRIPT_DIR/fuzz-check-probe" "$root/scripts/fuzz-check-probe"
+    tree_copy "$SCRIPT_DIR/fuzz-check-probe" "$root/scripts/fuzz-check-probe"
     for probe in clock-ban-probe lint-scope-probe waker-atomics-probe; do
         mkdir -p "$root/scripts/$probe"
         printf '[package]\nname = "%s"\nversion = "0.0.0"\n\n[workspace]\n' "$probe" \
@@ -10269,7 +10414,7 @@ cm_copy() {
     CM_ROOT="$work/cm-$1"
     rm -rf "${CM_ROOT:?}"
     mkdir -p "$CM_ROOT/.github"
-    cp -R .github/workflows "$CM_ROOT/.github/workflows"
+    tree_copy .github/workflows "$CM_ROOT/.github/workflows"
     cp justfile "$CM_ROOT/justfile"
 }
 # cm_plant <name> <file> <text> <replacement>: the copy with one exact edit; a
@@ -10561,7 +10706,7 @@ printf '%s' "$body" >"$TR_BIN/cargo"
 chmod +x "$TR_BIN/cargo"
 tr_checkout() { # <dir>: a fixture checkout holding the helper, among the whole scripts/
     mkdir -p "$1/scripts"
-    cp -R "$SCRIPT_DIR/." "$1/scripts/"
+    tree_copy "$SCRIPT_DIR" "$1/scripts"
 }
 tr_phys() { (cd "$1" && pwd -P); }
 tr_key() { fx_root_key "$1"; }
@@ -10854,7 +10999,7 @@ tr_checkout "$TR_OK"
 mkdir -p "$TR_OK/target/fuzz-check-0123456789abcdef"
 expect green "target-root: another checkout's kept directory is output no marker names" \
     tr_refused "$TR_OK" - "holds fuzz-check-0123456789abcdef but no marker"
-cp -a "$TR_A" "$TRW/copy"
+fx_copy "$TR_A" "$TRW/copy"
 expect green "target-root: a checkout copied with its target is refused, naming both paths" \
     tr_refused "$TRW/copy" - "holds the outputs of the checkout at $TR_PA, not of this one at $(tr_phys "$TRW/copy")"
 expect green "target-root: the copy's refusal prints its own --clean alone" tr_one_command "$TRW/err"
@@ -11271,7 +11416,7 @@ tr_mutant() { # <name> <sed expression> <case function> <what the copy does>
 tr_copy_case() { # <helper dir>: its copy, copied with a marked target, is refused
     tr_prints "$1" - "$(tr_phys "$1")/target" || return 1
     rm -rf "${1:?}-copy"
-    cp -a "$1" "$1-copy"
+    fx_copy "$1" "$1-copy"
     tr_refused "$1-copy" - "a checkout copied or moved with its target"
 }
 tr_outputs_case() { # <helper dir>: outputs with no marker are refused
