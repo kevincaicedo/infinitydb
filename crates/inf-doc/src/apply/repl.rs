@@ -25,12 +25,13 @@ enum Bytes<'a> {
         value: &'a [u8],
     },
     /// An array of these elements, its header written with the output.
-    Window(Vec<u8>),
+    Window(Box<[u8]>),
     Number {
         encoded: [u8; emit::I64_MAX_LEN],
         len: usize,
     },
-    Owned(Vec<u8>),
+    /// Boxed, as a window is: what the count admitted is what the plan holds.
+    Owned(Box<[u8]>),
 }
 
 impl Repl<'_> {
@@ -125,7 +126,7 @@ impl ReplBudget {
         emit::str_header(&mut bytes, len);
         old.copy_into(&mut bytes, meter)?;
         bytes.extend_from_slice(payload);
-        Ok(Repl { bytes: Bytes::Owned(bytes) })
+        Ok(Repl { bytes: Bytes::Owned(bytes.into_boxed_slice()) })
     }
 
     /// An array of the elements in `range` of `array`, their copy charged.
@@ -140,11 +141,11 @@ impl ReplBudget {
         let mut elements = Vec::with_capacity(len);
         #[allow(clippy::disallowed_methods, reason = "raw: each byte copied is charged")]
         array.copy_range_into(range, &mut elements, meter)?;
-        Ok(Repl { bytes: Bytes::Window(elements) })
+        Ok(Repl { bytes: Bytes::Window(elements.into_boxed_slice()) })
     }
 
     /// A merge's bytes, which its own bound held to [`Self::left`].
-    pub(super) fn merged<'a>(&mut self, bytes: Vec<u8>) -> Result<Repl<'a>, ApplyError> {
+    pub(super) fn merged<'a>(&mut self, bytes: Box<[u8]>) -> Result<Repl<'a>, ApplyError> {
         self.take(bytes.len())?;
         Ok(Repl { bytes: Bytes::Owned(bytes) })
     }

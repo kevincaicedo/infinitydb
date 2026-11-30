@@ -90,7 +90,9 @@ pub(crate) enum Merged<'a> {
     Unchanged,
     /// A patch that is no object, as it is.
     Literal(&'a [u8]),
-    Object(Vec<u8>),
+    /// At its own length: a plan holds a site's merge until it writes the
+    /// output.
+    Object(Box<[u8]>),
 }
 
 /// A command's patch: what its sites share. Each of its objects is indexed
@@ -104,8 +106,8 @@ pub(crate) struct MergePatch<'a> {
     stack: Vec<Frame<'a>>,
     /// The open `Target` frames' marks, one bit a patch entry, innermost last.
     marks: Vec<u64>,
-    /// The buffer of a merge that came to its site's own bytes.
-    spare: Vec<u8>,
+    /// The one buffer its sites' merges are written in.
+    buffer: Vec<u8>,
 }
 
 /// A bit a patch entry, at a frame's base: whether the target held its key.
@@ -267,19 +269,21 @@ impl<'a> MergePatch<'a> {
             index_at: BTreeMap::new(),
             stack: Vec::new(),
             marks: Vec::new(),
-            spare: Vec::new(),
+            buffer: Vec::new(),
         }
     }
 
     /// `MergePatch(site, patch)` as canonical body bytes. `site_bytes` is the
     /// site's own length and `bytes_max` the replacement bytes its command may
     /// still plan: a merge longer than both is neither the site's bytes nor
-    /// admitted, so it is refused as it passes them.
+    /// admitted, so it is refused as it passes them. `last` is the command's
+    /// last site.
     pub(crate) fn merge(
         &mut self,
         site: MatchValue<'a>,
         site_bytes: usize,
         bytes_max: usize,
+        last: bool,
         meter: &mut EntryMeter,
     ) -> Result<Merged<'a>, ApplyError> {
         let MatchValue::Obj(patch) = self.root else {
@@ -289,34 +293,46 @@ impl<'a> MergePatch<'a> {
             }
             return Ok(Merged::Literal(self.fragment));
         };
-        let mut out = self.buffer(site_bytes, bytes_max);
+        let target = object_of(site);
+        // Each of the site's bytes and each of the patch's is written at most
+        // once, the header of two objects once for both.
+        let whole = match target {
+            Some(_) => site_bytes.saturating_add(self.fragment.len() - CONTAINER_OPEN_LEN),
+            None => self.fragment.len(),
+        };
+        let mut out = self.open_buffer(whole, bytes_max.max(site_bytes));
         self.stack.clear();
         self.marks.clear();
-        self.enter(object_of(site), patch, CONTAINER_OPEN_LEN as u32, &mut out, meter)?;
+        self.enter(target, patch, CONTAINER_OPEN_LEN as u32, &mut out, meter)?;
         self.run(&mut out, meter)?;
-        let mut bytes = out.bytes;
-        if unchanged(site, &bytes) {
-            self.spare = bytes;
-            return Ok(Merged::Unchanged);
-        }
-        // A patch can strip to far less than it is, and a plan holds a site's
-        // merge until it writes the output.
-        if bytes.capacity() - bytes.len() > bytes.len() {
-            bytes.shrink_to_fit();
-        }
-        Ok(Merged::Object(bytes))
+        let merged = if unchanged(site, &out.bytes) {
+            Merged::Unchanged
+        } else if last {
+            // No site needs the buffer behind it: the one site most commands
+            // have is written once.
+            return Ok(Merged::Object(out.bytes.into_boxed_slice()));
+        } else {
+            // Copied out: a patch can strip to far less than it is, and what
+            // a site reserves is the next one's too.
+            Merged::Object(out.bytes.as_slice().into())
+        };
+        self.buffer = out.bytes;
+        Ok(merged)
     }
 
-    /// Reserved whole: a merge writes each of the site's bytes and each of the
-    /// patch's at most once.
-    fn buffer(&mut self, site_bytes: usize, bytes_max: usize) -> MergeOut {
-        let bytes_max = bytes_max.max(site_bytes);
-        let reserved = site_bytes.saturating_add(self.fragment.len()).min(bytes_max);
-        let mut bytes = core::mem::take(&mut self.spare);
-        if bytes.capacity() < reserved {
-            bytes = Vec::with_capacity(reserved);
-        }
+    /// The buffer, with `whole` bytes of it reserved up to the bound. It grows
+    /// by doubling, so that sites each longer than the last do not reserve a
+    /// buffer each.
+    fn open_buffer(&mut self, whole: usize, bytes_max: usize) -> MergeOut {
+        let reserved = whole.min(bytes_max);
+        let mut bytes = core::mem::take(&mut self.buffer);
         bytes.clear();
+        if bytes.capacity() < reserved {
+            let doubled = bytes.capacity().saturating_mul(2).min(bytes_max);
+            // The outgrown buffer is freed first: one is held at a time.
+            bytes = Vec::new();
+            bytes.reserve_exact(reserved.max(doubled));
+        }
         MergeOut { bytes, bytes_max }
     }
 
@@ -610,8 +626,8 @@ mod tests {
         model::encode_fragment(value).expect("the model encodes")
     }
 
-    /// One site's merge, and what it spent: its bytes, the site's own when it
-    /// came to them.
+    /// One site's merge, with sites behind it, and what it spent: its bytes,
+    /// the site's own when it came to them.
     fn merged<'a>(
         patch: &mut MergePatch<'a>,
         target: &'a [u8],
@@ -620,13 +636,13 @@ mod tests {
         let site = &target[crate::HEADER_LEN..];
         let root = TapeDoc::from_bytes(target).expect("a valid document").root();
         let mut meter = EntryMeter::new();
-        let merged = patch.merge(root, site.len(), bytes_max, &mut meter);
+        let merged = patch.merge(root, site.len(), bytes_max, false, &mut meter);
         let bytes = merged.map(|merged| match merged {
             Merged::Unchanged => site.to_vec(),
             Merged::Literal(bytes) => bytes.to_vec(),
             Merged::Object(bytes) => {
-                assert_ne!(bytes, site, "an unchanged merge is told apart");
-                bytes
+                assert_ne!(&bytes[..], site, "an unchanged merge is told apart");
+                bytes.into_vec()
             }
         });
         (bytes, PATH_WALK_ENTRIES_MAX - meter.left())
@@ -771,6 +787,38 @@ mod tests {
         assert_eq!(unchanged.expect("no edit"), target[crate::HEADER_LEN..]);
     }
 
+    /// A merge whose last write is an object's header is refused at each
+    /// length short of it, the header's own bytes as a copy's.
+    #[test]
+    fn a_merge_is_refused_at_every_length_short_of_its_own() {
+        let patched = |members: Vec<(&str, Value)>| {
+            Value::Obj(members.into_iter().map(|(key, value)| (key.into(), value)).collect())
+        };
+        let empty = || Value::Obj(Vec::new());
+        let one = || patched(vec![("z", Value::I64(1))]);
+        for (target, patch) in [
+            (empty(), patched(vec![("o", empty())])),
+            (patched(vec![("o", one())]), patched(vec![("o", patched(vec![("z", Value::Null)]))])),
+            (one(), patched(vec![("o", patched(vec![("i", empty())]))])),
+        ] {
+            let (target, patch) =
+                (model::encode(&target).expect("the model encodes"), fragment(&patch));
+            let whole = searched(&target, &patch);
+            let site = target.len() - crate::HEADER_LEN;
+            let at = |bytes_max| merged(&mut MergePatch::new(&patch), &target, bytes_max).0;
+            assert_eq!(at(whole.len()).as_ref(), Ok(&whole));
+            for short in 0..whole.len() {
+                // A site's own length is admitted whatever is left.
+                let want = if short.max(site) < whole.len() {
+                    Err(ApplyError::TooLarge)
+                } else {
+                    Ok(whole.clone())
+                };
+                assert_eq!(at(short), want, "{short} bytes left of {}", whole.len());
+            }
+        }
+    }
+
     /// A spent meter stops a merge at whichever charge it meets.
     #[test]
     fn a_merge_is_refused_at_the_charge_that_spends_the_meter() {
@@ -782,7 +830,7 @@ mod tests {
         for limit in 0..=total {
             let mut meter = EntryMeter::with_limit(limit);
             let merged =
-                MergePatch::new(&patch).merge(root, target.len(), DOC_BYTES_MAX, &mut meter);
+                MergePatch::new(&patch).merge(root, target.len(), DOC_BYTES_MAX, true, &mut meter);
             let refused = matches!(merged, Err(ApplyError::Eval(EvalError::TooManyEntries)));
             assert_eq!(refused, limit < total, "a limit of {limit}");
         }

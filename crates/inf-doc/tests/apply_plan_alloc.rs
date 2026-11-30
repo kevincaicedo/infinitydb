@@ -107,7 +107,61 @@ fn a_merge_builds_no_site_inside_an_earlier_edit() {
     let (outcome, requested) = measured(&chain(16), "$..a", &ApplyOp::Merge { patch: &patch });
     let outcome = outcome.expect("one kept merge fits the cap");
     assert_eq!(outcome.results, vec![MatchResult::Set; 16]);
-    assert!(requested < 3 * 12 * MIB, "{requested} bytes requested");
+    // The buffer it is written in, the site's own copy and the output.
+    assert!(requested < 3 * 12 * MIB + MIB, "{requested} bytes requested");
+}
+
+/// The bytes a command requests for `apply` to merge `patch` at each of
+/// `sites` empty objects.
+fn merged_at_empty_objects(sites: usize, patch: &str) -> (ApplyOutcome, u64) {
+    let patch = fragment(patch);
+    let op = ApplyOp::Merge { patch: &patch };
+    let (outcome, requested) = measured(&array(sites, "{}"), "$[*]", &op);
+    (outcome.expect("the merge fits the cap"), requested)
+}
+
+/// A site's merge is held at its own length, so a plan's sum to at most the
+/// output: 4,000 of 4,010 bytes, whose sites reserve twice that, and 65,536
+/// of 7 bytes under a patch whose one long key deletes nothing.
+#[test]
+fn a_merge_is_held_at_its_own_length() {
+    let (long, text) = ("k".repeat(3960), "v".repeat(4000));
+    let (outcome, requested) =
+        merged_at_empty_objects(4_000, &format!(r#"{{"{long}":null,"x":"{text}"}}"#));
+    assert_eq!(outcome.applied, 4_000);
+    assert!(requested < 36 * MIB, "{requested} bytes requested");
+
+    let long = "k".repeat(1 << 20);
+    let (outcome, requested) =
+        merged_at_empty_objects(65_536, &format!(r#"{{"{long}":null,"x":1}}"#));
+    assert_eq!(outcome.applied, 65_536);
+    assert!(requested < 48 * MIB, "{requested} bytes requested");
+}
+
+/// Sites each a little longer than the last: the buffer they are written in
+/// grows by doubling.
+#[test]
+fn a_merge_of_ever_longer_sites_reserves_one_buffer() {
+    let sites: Vec<String> =
+        (0..4_000).map(|len| format!(r#"{{"s":"{}"}}"#, "s".repeat(len))).collect();
+    let patch = fragment(r#"{"x":1}"#);
+    let op = ApplyOp::Merge { patch: &patch };
+    let json = format!("[{}]", sites.join(","));
+    let (outcome, requested) = measured(&json, "$[*]", &op);
+    assert_eq!(outcome.expect("within the cap").applied, 4_000);
+    // Two copies of the 8 MB: each site's own, and the output.
+    assert!(requested < 18 * MIB, "{requested} bytes requested");
+}
+
+/// 12 MiB merged with 8 MiB is past the cap: refused before a byte past it
+/// is written, in a buffer reserved to the cap.
+#[test]
+fn a_merge_past_the_body_cap_is_refused_before_its_bytes_exist() {
+    let json = format!(r#"{{"a":"{}"}}"#, "x".repeat(12 << 20));
+    let patch = fragment(&format!(r#"{{"b":"{}"}}"#, "y".repeat(8 << 20)));
+    let (outcome, requested) = measured(&json, "$", &ApplyOp::Merge { patch: &patch });
+    assert_eq!(outcome.expect_err("past the cap"), ApplyError::TooLarge);
+    assert!(requested < 17 * MIB, "{requested} bytes requested before the refusal");
 }
 
 /// A chain of `depth` `a`s above a string of 12 MiB.

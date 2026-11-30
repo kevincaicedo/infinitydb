@@ -468,13 +468,16 @@ pub fn apply(
     let sites = locate_all(body, &matches, &canon.ids);
     debug_assert_eq!(sites.len(), canon.ids.len(), "every match locates on its own tape");
 
-    let mut plan = Plan::new(op, doc_limits.body_bytes_max());
+    let mut plan = Plan::new(op, sites.len(), doc_limits.body_bytes_max());
     for (site, &id) in sites.iter().zip(&canon.ids) {
         plan.add(site, values[id as usize], meter)?;
     }
-    let results = raw_order_results(&matches, &canon.ids, &plan.results);
+    let Plan { op: planned, results, edits, .. } = plan;
+    // A merge's buffer and indexes are not held beside the output.
+    drop(planned);
+    let results = raw_order_results(&matches, &canon.ids, &results);
     let applied = results.iter().filter(|r| !matches!(r, MatchResult::Skipped)).count() as u32;
-    let kept = in_stream_order(plan.edits);
+    let kept = in_stream_order(edits);
     if kept.is_empty() {
         return Ok(ApplyOutcome { document: None, results, applied });
     }
@@ -711,6 +714,8 @@ struct SiteRead<'a, 's> {
     value: MatchValue<'a>,
     /// An earlier planned edit's range holds it: it is planned no edit.
     contained: bool,
+    /// The command's last in document order: no site is read behind it.
+    last: bool,
 }
 
 enum Verdict<'a> {
@@ -722,6 +727,7 @@ enum Verdict<'a> {
 
 struct Plan<'a> {
     op: SiteOp<'a>,
+    sites_left: usize,
     budget: ReplBudget,
     open: OpenRanges,
     results: Vec<MatchResult>,
@@ -729,9 +735,10 @@ struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    fn new(op: &ApplyOp<'a>, body_bytes_max: usize) -> Plan<'a> {
+    fn new(op: &ApplyOp<'a>, sites: usize, body_bytes_max: usize) -> Plan<'a> {
         Plan {
             op: SiteOp::of(op),
+            sites_left: sites,
             budget: ReplBudget::new(body_bytes_max),
             open: OpenRanges::default(),
             results: Vec::new(),
@@ -747,7 +754,8 @@ impl<'a> Plan<'a> {
         meter: &mut EntryMeter,
     ) -> Result<(), ApplyError> {
         let contained = self.open.hold(site);
-        let read = SiteRead { site, value, contained };
+        self.sites_left -= 1;
+        let read = SiteRead { site, value, contained, last: self.sites_left == 0 };
         match plan_site(&mut self.op, &read, &mut self.budget, meter)? {
             Verdict::Skip => self.results.push(MatchResult::Skipped),
             Verdict::Keep(result) => self.results.push(result),
@@ -770,7 +778,7 @@ fn plan_site<'a>(
     budget: &mut ReplBudget,
     meter: &mut EntryMeter,
 ) -> Result<Verdict<'a>, ApplyError> {
-    let &SiteRead { site, value, contained } = read;
+    let &SiteRead { site, value, contained, last } = read;
     // The planted canary drops a contained site's answer with its edit.
     if cfg!(inf_canary_plan_contained_skipped) && contained {
         return Ok(Verdict::Skip);
@@ -825,17 +833,20 @@ fn plan_site<'a>(
         // semantics, not merely a reverse-order equivalence (an ancestor's
         // merge depends on descendant values, so the two readings differ).
         SiteOp::Merge(_) if contained => Verdict::Keep(MatchResult::Set),
-        SiteOp::Merge(patch) => match patch.merge(value, site.bytes(), budget.left(), meter)? {
-            // Byte-equal (`{}` into anything): the ADR-0041 D8 no-op
-            // discipline — uncounted, no rewrite, no version.
-            Merged::Unchanged => Verdict::Skip,
-            Merged::Literal(patch) => {
-                Verdict::Edit(MatchResult::Set, site.replaced(budget.borrowed(patch)?))
+        SiteOp::Merge(patch) => {
+            let site_bytes = site.bytes();
+            match patch.merge(value, site_bytes, budget.left(), last, meter)? {
+                // Byte-equal (`{}` into anything): the ADR-0041 D8 no-op
+                // discipline — uncounted, no rewrite, no version.
+                Merged::Unchanged => Verdict::Skip,
+                Merged::Literal(patch) => {
+                    Verdict::Edit(MatchResult::Set, site.replaced(budget.borrowed(patch)?))
+                }
+                Merged::Object(bytes) => {
+                    Verdict::Edit(MatchResult::Set, site.replaced(budget.merged(bytes)?))
+                }
             }
-            Merged::Object(bytes) => {
-                Verdict::Edit(MatchResult::Set, site.replaced(budget.merged(bytes)?))
-            }
-        },
+        }
     })
 }
 
