@@ -543,8 +543,8 @@ fn unsubscribe_with_no_delta_in_flight_reads_the_same() {
     }
 }
 
-/// An `UNSUBSCRIBE` whose delta waits on a frozen owner is confirmed at once, and the command behind
-/// it waits for the delta's ack; a peer that resets meanwhile leaves nothing behind.
+/// An `UNSUBSCRIBE` whose delta waits on a frozen owner is confirmed at once, and the command
+/// behind it waits for the delta's ack; a peer that resets meanwhile leaves nothing behind.
 #[test]
 fn an_unsubscribe_is_confirmed_ahead_of_its_deltas_ack() {
     for (proto, reset) in
