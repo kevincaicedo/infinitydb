@@ -2406,7 +2406,8 @@ mod tests {
         let (phase, due_second, deadline) = role_of(&run);
         assert!(
             run.clock.now() < armed,
-            "TF1: the older file's Retry ({:?}) was consumed at {:?}, past the first deadline {armed:?}",
+            "TF1: the older file's Retry ({:?}) was consumed at {:?}, past the first deadline \
+             {armed:?}",
             second.mark,
             run.clock.now()
         );

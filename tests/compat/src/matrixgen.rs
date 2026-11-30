@@ -204,10 +204,10 @@ pub static DECLARED: &[Declared] = &[
              succeeds and, when no local pair failed, sends each remote pair to its owner, which \
              applies or refuses it on its own, and a tiered `MSET` refuses a pair above \
              the namespace's BLOB-MAX, or one no empty log staging buffer holds, before its \
-             first pair, then applies pair by pair and stops at the first other error (the log out of space among them), so either \
-             can answer an error after applying some of the pairs (on a tiered namespace, a \
-             prefix); an out-of-memory refusal part-way keeps the pairs already applied on \
-             every path",
+             first pair, then applies pair by pair and stops at the first other error (the \
+             log out of space among them), so either can answer an error after applying \
+             some of the pairs (on a tiered namespace, a prefix); an out-of-memory refusal \
+             part-way keeps the pairs already applied on every path",
     ),
     d(
         "MSETNX",
