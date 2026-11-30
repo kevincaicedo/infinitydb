@@ -1562,11 +1562,32 @@ ordered_rows=(
   "inf_canary_path_meter_off crate-test inf-doc lib a_spent_meter_refuses_every_read_that_loops a spent meter refuses"
   "inf_canary_path_meter_off crate-test inf-doc lib a_bounded_serialization_is_charged_the_bytes_it_writes entries charged"
   "inf_canary_path_meter_off crate-test inf-doc lib a_sink_is_lent_the_text_once_and_charged_its_length entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_located_read_is_charged_as_its_twin entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_range_names_its_entrys_bytes_on_the_tape_alone entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_merge_of_many_keys_is_charged_its_entries_probes_and_bytes entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_linear_merge_writes_the_searched_merges_bytes entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_merge_is_refused_at_the_charge_that_spends_the_meter entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_splice_is_charged_the_length_and_its_element entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_pop_and_a_trim_are_charged_the_elements_they_pass entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_member_set_is_charged_its_search entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_string_append_is_charged_its_copy_and_a_scalar_nothing entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_merge_is_charged_its_sites_and_its_index_once entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_plan_alloc a_merge_that_changes_nothing_is_charged_at_every_site past the ceiling"
   # ADR-0217 D5: a read keeps each match's value one place late, its first
   # twice and its last dropped. Its count and its spend hold, so only the
   # identities against the located walk's can see it.
   "inf_canary_path_read_shift crate-test inf-doc lib a_read_keeps_the_places_the_located_walk_does a read's identities are"
   "inf_canary_path_read_shift crate-test inf-doc lib a_read_is_the_located_walk_less_its_paths a read's identities are"
+  # ADR-0217 D9: a site inside an earlier planned edit's range is planned no
+  # edit. Planted, no range holds a site, so the plan's own order finds an edit
+  # inside another, and a contained merge builds its bytes into the sum.
+  "inf_canary_plan_contained_edits crate-test inf-doc test:json_apply contained_sites_keep_their_verdicts_and_the_outer_edits_document an edit lies inside an earlier planned one"
+  "inf_canary_plan_contained_edits crate-test inf-doc test:json_apply contained_array_sites_answer_from_the_pre_image an edit lies inside an earlier planned one"
+  "inf_canary_plan_contained_edits crate-test inf-doc test:apply_plan_alloc a_merge_builds_no_site_inside_an_earlier_edit one kept merge fits the cap"
+  # ADR-0217 D9: such a site answers what it answers alone. Planted, its answer
+  # is dropped with its edit: the documents hold, the replies do not.
+  "inf_canary_plan_contained_skipped crate-test inf-doc test:json_apply contained_sites_keep_their_verdicts_and_the_outer_edits_document right: 6"
+  "inf_canary_plan_contained_skipped crate-test inf-doc test:json_apply contained_array_sites_answer_from_the_pre_image right: [Some("
   # ADR-0156 D3: a control post sends the worker's wake after its message.
   # Planted, it sends none, and a waiting worker sleeps with the message
   # queued.
