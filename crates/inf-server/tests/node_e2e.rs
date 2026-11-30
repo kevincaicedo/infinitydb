@@ -915,6 +915,8 @@ impl Node {
             }
             None => (None, None, Vec::new(), Vec::new()),
         };
+        // One hold for the node, as its boot's: each cell's ring keeps it.
+        let hold = boot.as_ref().map(|(dir, ..)| inf_server::hold_for_test(dir).expect("hold"));
         let mut handles = Vec::new();
         let clock_gates: Vec<Arc<ClockGate>> =
             (0..cells).map(|_| Arc::new(ClockGate::new())).collect();
@@ -929,6 +931,7 @@ impl Node {
             let stop_phases = Arc::clone(&stop_phases);
             let stop_holds = Arc::clone(&stop_holds);
             let boot = boot.clone();
+            let hold = hold.clone();
             let issuer = cell_issuers.get_mut(i).and_then(Option::take);
             let part = cell_parts.get_mut(i).and_then(Option::take);
             let faults = faults.clone();
@@ -954,9 +957,12 @@ impl Node {
                 // op consumes, and its pinned pages would hold most of an
                 // 8 MiB RLIMIT_MEMLOCK, so a sibling test node's ring
                 // creation fails with ENOMEM. The rings alone fit.
-                let driver =
-                    UringDriver::new(256, inf_runtime::UringConfig::from_lookup(std::env::var_os))
-                        .expect("uring");
+                let selections = inf_runtime::UringConfig::from_lookup(std::env::var_os);
+                let driver = match hold {
+                    Some(hold) => UringDriver::pinned(256, selections, hold),
+                    None => UringDriver::new(256, selections),
+                }
+                .expect("uring");
                 let mut config = inf_server::ConfigStore::default();
                 if let Some(maxclients) = extras.maxclients {
                     let cells = inf_foundation::CellCount::new(cells).expect("a node's cells");
@@ -1024,17 +1030,13 @@ impl Node {
                 plane.set_fabric_apply_prefetch(apply_prefetch);
                 plane.set_parse_batch_prefetch(parse_prefetch);
                 plane.set_deasync_dispatch(deasync_dispatch);
+                let mut recovers = None;
                 if let Some((cfg, control)) = durable {
                     // Loop-resident recovery (M2-S15): the cell serves
                     // -LOADING while MAINTAIN replays its log.
                     let issuer = issuer.expect("one checkpoint issuer per cell");
                     plane.set_control(control, issuer).expect("the issuer of this cell");
-                    plane.begin_recovery(
-                        inf_server::StdSegmentFs,
-                        &cfg,
-                        i as u16,
-                        StdClock::new().now(),
-                    );
+                    recovers = Some(cfg);
                 }
                 let config = LoopConfig {
                     park_default: inf_runtime::ParkCeiling::new(Duration::from_millis(5))
@@ -1047,6 +1049,15 @@ impl Node {
                 };
                 let mut cell_loop =
                     CellLoop::new(driver, clock, pool, config, serve_mark, timer_set, executor);
+                if let Some(cfg) = recovers {
+                    plane.begin_recovery(
+                        inf_server::StdSegmentFs,
+                        &cfg,
+                        i as u16,
+                        StdClock::new().now(),
+                        cell_loop.pinned().expect("a durable node's ring is pinned"),
+                    );
+                }
                 let (mut counted_quiet, mut counted) = (false, false);
                 let mut at_default = NsNames::new();
                 while !stop.load(Ordering::Relaxed) {

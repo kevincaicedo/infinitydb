@@ -2312,7 +2312,7 @@ pub(crate) fn boot_meshed(
         node.nets.push(net);
         node.cells.push((cell_loop, plane));
         node.iter_stats.push(None);
-        let (_, plane) = node.cells.last_mut().expect("the cell just pushed");
+        let (cell_loop, plane) = node.cells.last_mut().expect("the cell just pushed");
         let cfg = durable_config(scenario, &data_dir);
         let issuer = cell_issuers.next().ok_or_else(|| {
             std::io::Error::other("the partition minted one checkpoint issuer per cell")
@@ -2320,7 +2320,8 @@ pub(crate) fn boot_meshed(
         plane
             .set_control(std::sync::Arc::clone(&node.control), issuer)
             .map_err(|refused| std::io::Error::other(refused.to_string()))?;
-        plane.begin_recovery(disk.clone(), &cfg, i as u16, clock.now());
+        let pinned = cell_loop.pinned().expect("the simulator's driver is pinned");
+        plane.begin_recovery(disk.clone(), &cfg, i as u16, clock.now(), pinned);
     }
     Ok(node)
 }

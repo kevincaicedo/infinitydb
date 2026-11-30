@@ -459,9 +459,6 @@ fn a_frame_that_lands_before_the_boot_is_part_of_the_log() {
 }
 
 #[test]
-#[ignore = "red until ADR-0222 is built: a dead process's frame that lands after the next boot's \
-            scan is replayed by the boot after it, below the second life's own frames, and the \
-            second life's acknowledged delta is skipped as stale"]
 fn a_frame_still_in_flight_at_the_boot_never_undoes_an_acknowledged_delta() {
     let crash = Crash::of("late-delta", deltas);
     crash.unland(crash.all());
@@ -484,9 +481,6 @@ fn a_frame_whose_head_never_lands_is_truncated_and_costs_nothing() {
 }
 
 #[test]
-#[ignore = "red until ADR-0222 is built: the next boot reopens the torn segment in place and writes \
-            at the hole a dead process's frame still has in flight; the frame's head lands over \
-            the second life's finished writes"]
 fn a_frames_head_still_in_flight_at_the_boot_never_overwrites_acknowledged_values() {
     let crash = Crash::of("late-big", big);
     crash.unland(crash.head());
@@ -511,9 +505,6 @@ fn a_next_segments_zeros_that_never_land_cost_the_second_life_nothing() {
 }
 
 #[test]
-#[ignore = "red until ADR-0222 is built: the next boot keeps the empty next segment as its tail and \
-            writes there while a dead process's zeros for it are still in flight; they land over \
-            the second life's finished writes"]
 fn a_next_segments_zeros_still_in_flight_at_the_boot_never_erase_acknowledged_values() {
     let crash = Zerofill::of("late-zeros");
     let life = |server: &Server| {

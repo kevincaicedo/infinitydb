@@ -32,7 +32,8 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use inf_runtime::{
-    FileSystem, NamedDirectory, OwnerHold, PathNames, file_system_of, open_directory, open_lock_at,
+    FileSystem, NamedDirectory, OwnerHold, PathNames, Pinned, file_system_of, open_directory,
+    open_lock_at,
 };
 
 use crate::limits::PROC_LOCKS_READ_BYTES_MAX;
@@ -244,9 +245,38 @@ impl DataDirLock {
     }
 }
 
+/// A harness's hold of `data_dir`: its own lock, waited for in the kernel
+/// while it frees the rings of a life before this one, without `LOCK`, which
+/// lives of one test process would contend for.
+///
+/// # Errors
+/// The directory's open, lock or `fstat`.
+#[cfg(feature = "test-support")]
+pub fn hold_for_test(data_dir: &Path) -> io::Result<OwnerHold> {
+    let held = open_directory(data_dir)?;
+    held.lock()?;
+    let named = NamedDirectory::of(data_dir, &held)?;
+    Ok(OwnerHold::raw(Some((held, named))))
+}
+
+/// Whether the path still names the directory that `pinned`'s ring holds: the
+/// second check of ADR-0222 D1, as a cell begins its recovery. The device
+/// probe lies between the first and here.
+pub(crate) fn still_owned(pinned: &Pinned) -> Result<(), DataDirLockError> {
+    let path = || pinned.path().to_path_buf();
+    match pinned.still_named() {
+        Ok(PathNames::Same) => Ok(()),
+        Ok(names @ (PathNames::Another | PathNames::Nothing)) => {
+            Err(DataDirLockError::DirectoryReplaced { path: path(), names })
+        }
+        Err(err) => Err(DataDirLockError::Io { path: path(), err }),
+    }
+}
+
 /// The flock holder of the inode `at`, read from `proc`'s `locks`. A line is
 /// `1: FLOCK  ADVISORY  WRITE <pid> <major>:<minor>:<inode> 0 EOF`; a
 /// waiter's has `->` after its number.
+#[allow(clippy::disallowed_types, reason = "boot: a refusal's text, before serving")]
 fn lock_holder(proc: &Path, at: &str) -> Option<LockHolder> {
     let locks = File::open(proc.join("locks")).ok()?;
     let mut text = String::new();
@@ -264,6 +294,7 @@ fn lock_holder(proc: &Path, at: &str) -> Option<LockHolder> {
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, reason = "test-only: real filesystem fixtures")]
+#[allow(clippy::disallowed_types, reason = "test-only: real filesystem fixtures")]
 mod tests {
     use super::*;
 

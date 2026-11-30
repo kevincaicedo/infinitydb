@@ -63,6 +63,8 @@ pub use control::{
     RecoveryBoard, SpawnedControl, SweepStep, TombstoneGauges, load_catalog, load_catalog_from,
     spawn as spawn_control, spawn_in as spawn_control_in,
 };
+#[cfg(feature = "test-support")]
+pub use data_dir_lock::hold_for_test;
 pub use data_dir_lock::{
     DataDirLock, DataDirLockError, LOCK_FILE, LockHolder, TryHold, holder_text,
 };
