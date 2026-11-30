@@ -93,6 +93,11 @@ fn bulk(part: &[u8]) -> String {
     format!("${}\r\n{}\r\n", part.len(), std::str::from_utf8(part).expect("a text name"))
 }
 
+/// The subscribe-family commands the barrier held on the subscriber's cell.
+fn barrier_holds(rig: &Rig) -> u64 {
+    rig.cells[NEAR].plane.shared.node.pubsub_barrier_holds.get()
+}
+
 /// `commands` from `client`, and what it reads once the running cells settled.
 fn exchange(rig: &mut Rig, client: &mut Client, commands: &[&[&[u8]]]) -> String {
     client.send(rig, commands);
@@ -121,6 +126,7 @@ fn subscribe_behind_a_frozen_get(proto: Protocol, channel_owner: u16) {
     rig.freeze(OWNER, true);
     let held = exchange(&mut rig, &mut a, &[&[b"GET", &key], &[b"SUBSCRIBE", &ch]]);
     assert_eq!(held, "", "engagement: the GET waits on its frozen owner");
+    assert_eq!(barrier_holds(&rig), 1, "engagement: the SUBSCRIBE is held, once");
     let early = exchange(&mut rig, &mut publisher, &[&[b"PUBLISH", &ch, b"early"]]);
     assert_eq!(a.taken(&rig), "", "nothing precedes the GET's reply (publisher read {early:?})");
     assert_eq!(early, ":0\r\n", "the SUBSCRIBE has not taken effect");
@@ -135,29 +141,21 @@ fn subscribe_behind_a_frozen_get(proto: Protocol, channel_owner: u16) {
 }
 
 #[test]
-#[ignore = "a SUBSCRIBE receives from its dispatch, ahead of the replies its connection is owed; \
-            red until the subscribe family waits at the pump's barrier (ADR-0218 D1)"]
 fn subscribe_behind_a_frozen_get_same_cell_resp2() {
     subscribe_behind_a_frozen_get(Protocol::Resp2, 0);
 }
 
 #[test]
-#[ignore = "a SUBSCRIBE receives from its dispatch, ahead of the replies its connection is owed; \
-            red until the subscribe family waits at the pump's barrier (ADR-0218 D1)"]
 fn subscribe_behind_a_frozen_get_same_cell_resp3() {
     subscribe_behind_a_frozen_get(Protocol::Resp3, 0);
 }
 
 #[test]
-#[ignore = "a SUBSCRIBE receives from its dispatch, ahead of the replies its connection is owed; \
-            red until the subscribe family waits at the pump's barrier (ADR-0218 D1)"]
 fn subscribe_behind_a_frozen_get_cross_cell_resp2() {
     subscribe_behind_a_frozen_get(Protocol::Resp2, 2);
 }
 
 #[test]
-#[ignore = "a SUBSCRIBE receives from its dispatch, ahead of the replies its connection is owed; \
-            red until the subscribe family waits at the pump's barrier (ADR-0218 D1)"]
 fn subscribe_behind_a_frozen_get_cross_cell_resp3() {
     subscribe_behind_a_frozen_get(Protocol::Resp3, 2);
 }
@@ -179,6 +177,31 @@ fn subscribe_behind_an_answered_get_reads_the_same() {
     }
 }
 
+/// A `SUBSCRIBE` and a `PSUBSCRIBE` with no name wait at the barrier like any other, behind 254
+/// owed replies, and are refused at their place; each is one held command.
+#[test]
+fn a_subscribe_of_no_name_is_refused_at_its_place() {
+    const PINGS: usize = 253;
+    for proto in [Protocol::Resp2, Protocol::Resp3] {
+        let (mut rig, mut a, _, key, _) = blocked_get_node(proto, 0);
+        rig.freeze(OWNER, true);
+        let get: [&[u8]; 2] = [b"GET", &key];
+        let mut pipeline: Vec<&[&[u8]]> = vec![&get];
+        pipeline.extend(std::iter::repeat_n::<&[&[u8]]>(&[b"PING"], PINGS));
+        pipeline.extend::<[&[&[u8]]; 2]>([&[b"SUBSCRIBE"], &[b"PSUBSCRIBE"]]);
+        let held = exchange(&mut rig, &mut a, &pipeline);
+        assert_eq!(held, "", "engagement: the GET waits on its frozen owner");
+        rig.freeze(OWNER, false);
+        rig.rounds(SETTLE_ROUNDS);
+        let refused =
+            |verb: &str| format!("-ERR wrong number of arguments for '{verb}' command\r\n");
+        let want =
+            a.nil() + &"+PONG\r\n".repeat(PINGS) + &refused("subscribe") + &refused("psubscribe");
+        assert_eq!(a.taken(&rig), want);
+        assert_eq!(barrier_holds(&rig), 2, "each command held counts once");
+    }
+}
+
 /// `GET k` + `UNSUBSCRIBE ch` while the key's owner is frozen: the subscription stands until the
 /// `UNSUBSCRIBE`'s place, so a publish meanwhile reaches it at once, ahead of the `GET`'s reply.
 /// RESP3 alone: a subscribed RESP2 connection runs no `GET`.
@@ -189,6 +212,7 @@ fn unsubscribe_behind_a_frozen_get(channel_owner: u16) {
     rig.freeze(OWNER, true);
     let held = exchange(&mut rig, &mut a, &[&[b"GET", &key], &[b"UNSUBSCRIBE", &ch]]);
     assert_eq!(held, "", "engagement: the GET waits on its frozen owner");
+    assert_eq!(barrier_holds(&rig), 1, "engagement: the UNSUBSCRIBE is held, once");
     let during = exchange(&mut rig, &mut publisher, &[&[b"PUBLISH", &ch, b"during"]]);
     let pushed = a.taken(&rig);
     assert_eq!(pushed, a.message(&ch, b"during"), "written at once (publisher read {during:?})");
@@ -203,15 +227,11 @@ fn unsubscribe_behind_a_frozen_get(channel_owner: u16) {
 }
 
 #[test]
-#[ignore = "an UNSUBSCRIBE leaves the lists at its dispatch, ahead of the replies its connection \
-            is owed; red until the subscribe family waits at the pump's barrier (ADR-0218 D1)"]
 fn unsubscribe_behind_a_frozen_get_same_cell_resp3() {
     unsubscribe_behind_a_frozen_get(0);
 }
 
 #[test]
-#[ignore = "an UNSUBSCRIBE leaves the lists at its dispatch, ahead of the replies its connection \
-            is owed; red until the subscribe family waits at the pump's barrier (ADR-0218 D1)"]
 fn unsubscribe_behind_a_frozen_get_cross_cell_resp3() {
     unsubscribe_behind_a_frozen_get(2);
 }
@@ -337,6 +357,7 @@ fn a_widest_subscribe_behind_a_frozen_get(proto: Protocol) {
         want.push_str(&a.confirmed("subscribe", name, at + 1));
     }
     assert_eq!(a.taken(&rig), want);
+    assert_eq!(barrier_holds(&rig), 1, "engagement: the SUBSCRIBE was held, once");
     let late = exchange(&mut rig, &mut publisher, &[&[b"PUBLISH", &names[NAMES - 1], b"late"]]);
     assert_eq!(late, ":1\r\n");
     let delivered = a.taken(&rig);
@@ -344,15 +365,11 @@ fn a_widest_subscribe_behind_a_frozen_get(proto: Protocol) {
 }
 
 #[test]
-#[ignore = "a SUBSCRIBE receives from its dispatch, ahead of the replies its connection is owed; \
-            red until the subscribe family waits at the pump's barrier (ADR-0218 D1)"]
 fn a_widest_subscribe_behind_a_frozen_get_resp2() {
     a_widest_subscribe_behind_a_frozen_get(Protocol::Resp2);
 }
 
 #[test]
-#[ignore = "a SUBSCRIBE receives from its dispatch, ahead of the replies its connection is owed; \
-            red until the subscribe family waits at the pump's barrier (ADR-0218 D1)"]
 fn a_widest_subscribe_behind_a_frozen_get_resp3() {
     a_widest_subscribe_behind_a_frozen_get(Protocol::Resp3);
 }

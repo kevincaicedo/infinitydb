@@ -252,6 +252,9 @@ pub struct NodeState {
     pub pubsub_fan_msgs: Cell<u64>,
     pub pubsub_delivered: Cell<u64>,
     pub cob_disconnections: Cell<u64>,
+    /// Subscribe-family commands the pump's barrier held behind a reply
+    /// owed before them, one count a command (ADR-0218 D1).
+    pub pubsub_barrier_holds: Cell<u64>,
     /// The work this cell parks for its peers (ADR-0177 D6; cell scope,
     /// `# Tripwires`): the lengths, not the capacities, of the request and
     /// reply bytes behind the entries now in the three per-origin deques

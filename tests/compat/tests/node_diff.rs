@@ -2537,9 +2537,6 @@ fn publish_then_subscribe(
 /// the subscription behind the `PUBLISH`, which takes no own frame. A run is engaged when another
 /// cell owns its channel, about three in four.
 #[test]
-#[ignore = "a SUBSCRIBE's delta overtakes the PUBLISH ahead of it at the channel's owner, so the \
-            connection reads its own frame before the count; red until the subscribe family waits \
-            at the pump's barrier (ADR-0218 D1)"]
 fn a_subscribe_behind_a_publish_takes_no_own_frame_like_redis() {
     const CELLS: u16 = 4;
     const CHANNELS: usize = 64;

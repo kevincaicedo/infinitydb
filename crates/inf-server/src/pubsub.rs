@@ -80,6 +80,27 @@ impl SubKind {
     }
 }
 
+/// What a subscribe-family command does to its names.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum SubVerb {
+    Subscribe,
+    Unsubscribe,
+}
+
+/// The subscribe family, one row a command.
+const SUBSCRIBE_FAMILY: [(CommandId, SubVerb, SubKind); 4] = [
+    (CommandId::Subscribe, SubVerb::Subscribe, SubKind::Channel),
+    (CommandId::Psubscribe, SubVerb::Subscribe, SubKind::Pattern),
+    (CommandId::Unsubscribe, SubVerb::Unsubscribe, SubKind::Channel),
+    (CommandId::Punsubscribe, SubVerb::Unsubscribe, SubKind::Pattern),
+];
+
+/// A subscribe-family command's row, `None` for any other command.
+pub(crate) fn subscribe_family(id: CommandId) -> Option<(SubVerb, SubKind)> {
+    let row = SUBSCRIBE_FAMILY.iter().find(|(command, ..)| *command == id);
+    row.map(|&(_, verb, kind)| (verb, kind))
+}
+
 /// The six public pub/sub commands — the plane defers them all to the pump
 /// (registries and delivery are plane state, and subscriber registration
 /// must reach the owner cell before the confirmation frame is emitted).

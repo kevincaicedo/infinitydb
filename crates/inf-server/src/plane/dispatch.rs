@@ -560,19 +560,32 @@ fn quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     Popped::Park
 }
 
-/// Commands that mutate connection execution state must observe — and be
-/// observed by — their exact pipeline position (HELLO switches the protocol
-/// every later reply serializes under; SELECT switches the database every
-/// later command routes to — M1-S08).
+/// The barrier's one match. Commands that mutate connection state must
+/// observe — and be observed by — their exact pipeline position (HELLO
+/// switches the protocol every later reply serializes under; SELECT switches
+/// the database every later command routes to; the subscribe family switches
+/// what the connection receives, ADR-0218 D1), so each runs only when its
+/// connection is owed no earlier reply.
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column conn_state")]
 fn is_conn_state(owned: &OwnedCmd) -> bool {
     lookup(owned.arg(0)).is_some_and(|m| match m.id {
         CommandId::Hello | CommandId::Select => true,
+        CommandId::Subscribe
+        | CommandId::Psubscribe
+        | CommandId::Unsubscribe
+        | CommandId::Punsubscribe => true,
         // `INF.NS USE` switches the namespace every later command routes
         // to — the SELECT barrier class (M2-S08).
         CommandId::InfNs => owned.argc() > 1 && owned.arg(1).eq_ignore_ascii_case(b"USE"),
         _ => false,
     })
+}
+
+/// Counts a subscribe-family command the barrier held (ADR-0218 D1).
+fn note_barrier_hold(node: &NodeInfo, held: &OwnedCmd) {
+    if lookup(held.arg(0)).is_some_and(|meta| pubsub::subscribe_family(meta.id).is_some()) {
+        node.pubsub_barrier_holds.set(node.pubsub_barrier_holds.get() + 1);
+    }
 }
 
 /// Outcome of the de-async dispatch fast path (ADR-0030 D4).
@@ -786,6 +799,7 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     loop {
         // ---- dispatch: fill the window in pipeline order.
         while pending.len() < PENDING_REPLIES_MAX && units.free() > 0 {
+            let fresh = held.is_none();
             let cmd = match held.take() {
                 Some(cmd) => cmd,
                 None => match pop_or_quiesce(&shared, key, pending.is_empty()) {
@@ -810,6 +824,9 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 },
             };
             if is_conn_state(&cmd) && !pending.is_empty() {
+                if fresh {
+                    note_barrier_hold(&shared.node, &cmd);
+                }
                 held = Some(cmd);
                 break;
             }
@@ -1536,5 +1553,42 @@ pub(super) fn render_outcome<O: PlaneObserver + 'static, F: SegmentFs + Clone + 
             }
             reply.finish()
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_types, reason = "test-only: the barrier's table")]
+mod barrier_tests {
+    use super::*;
+
+    fn command(argv: &[&[u8]]) -> OwnedCmd {
+        let mut block = Vec::new();
+        stage_argv_block(&mut block, argv);
+        OwnedCmd::from_staged(block)
+    }
+
+    /// The barrier's match holds exactly the commands that change connection state by name; of a
+    /// container's forms, `INF.NS USE` alone.
+    #[test]
+    fn the_barrier_holds_the_four_subscribe_commands_hello_and_select_by_name() {
+        let held = |names: &[&str], held: &dyn Fn(&inf_wire::CommandMeta) -> bool| {
+            let mut found: Vec<&str> =
+                inf_wire::COMMANDS.iter().filter(|meta| held(meta)).map(|meta| meta.name).collect();
+            found.sort_unstable();
+            assert_eq!(found, names);
+        };
+        held(&["PSUBSCRIBE", "PUNSUBSCRIBE", "SUBSCRIBE", "UNSUBSCRIBE"], &|meta| {
+            pubsub::subscribe_family(meta.id).is_some()
+        });
+        let by_name = ["HELLO", "PSUBSCRIBE", "PUNSUBSCRIBE", "SELECT", "SUBSCRIBE", "UNSUBSCRIBE"];
+        for argv in [&[b"x"][..], &[]] {
+            held(&by_name, &|meta| {
+                let mut command_argv: Vec<&[u8]> = vec![meta.name.as_bytes()];
+                command_argv.extend(argv.iter().map(|arg| &arg[..]));
+                is_conn_state(&command(&command_argv))
+            });
+        }
+        assert!(is_conn_state(&command(&[b"INF.NS", b"use", b"ns"])));
+        assert!(is_conn_state(&command(&[b"unsubscribe"])), "a name in any case");
     }
 }

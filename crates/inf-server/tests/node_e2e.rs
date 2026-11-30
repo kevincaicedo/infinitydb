@@ -11712,9 +11712,6 @@ fn publish_then_subscribe_reds(node: &Node, owner: u16) -> Vec<String> {
 /// Another cell owning the channel, the publish and the subscription's delta reach the owner in
 /// one drain, which applies the delta before it runs the parked publish.
 #[test]
-#[ignore = "a SUBSCRIBE's delta overtakes the PUBLISH ahead of it at the channel's owner, so the \
-            connection reads its own frame before the count; red until the subscribe family waits \
-            at the pump's barrier (ADR-0218 D1)"]
 fn pipelined_subscribe_behind_a_publish_takes_no_own_frame() {
     let node = Node::start(2);
     let reds = publish_then_subscribe_reds(&node, 1);
