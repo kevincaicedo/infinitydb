@@ -26,7 +26,8 @@
 //! reference against its extent: both emitted after the images they must
 //! agree with. [`oversized`] is no checkpoint's: it asks what a tiered write
 //! above an empty staging ring answers. [`space`] runs a checkpoint on a cell
-//! whose log cannot make its next segment.
+//! whose log cannot make its next segment. [`raised`] boots a directory at a
+//! larger segment than it was written with.
 //!
 //! Engagement: the walk captured a record the log had not made durable when
 //! the finished `.ick` was handed to the swap. It is read at the hand-off,
@@ -49,9 +50,13 @@ use inf_log::{ReaderConfig, RecordView, SegmentReader, read_manifest, scan_log_d
 use inf_server::SimDisk;
 use inf_store::{CheckpointImage, NsId};
 
-use super::{DurableScenario, MiniClient, Node, TraceObserver, boot, build_disk, m2_stall_config};
+use super::{
+    DurableScenario, MiniClient, Node, SegmentIoMode, TraceObserver, boot, build_disk,
+    m2_stall_config,
+};
 
 mod oversized;
+mod raised;
 mod sidecar;
 mod space;
 mod tiered;
@@ -112,6 +117,8 @@ struct Shape {
     section_bytes: u32,
     /// The log's segments, and with them the ring the harness rule derives.
     segment_bytes: u32,
+    /// The segments' mode; `None` keeps the seed's.
+    io_mode: Option<SegmentIoMode>,
     /// Commands the one connection keeps unanswered.
     pipeline: usize,
     /// Holds every log barrier from a seeded point of the walk on: a device
@@ -132,6 +139,7 @@ impl Shape {
             pace: 40_000 + u32::try_from(seed % 5).expect("small") * 10_000,
             section_bytes: 4096,
             segment_bytes: SEGMENT_BYTES,
+            io_mode: None,
             pipeline: 1,
             hold_log: false,
         }
@@ -144,16 +152,18 @@ impl Shape {
     }
 
     fn scenario(&self) -> DurableScenario {
+        let durable = DurableScenario::m2_durable(self.seed);
         DurableScenario {
             cells: 1,
             segment_bytes: self.segment_bytes,
+            io_mode: self.io_mode.unwrap_or(durable.io_mode),
             // Checkpoints by command alone.
             ckpt_interval_bytes: 0,
             ckpt_stream_bytes_per_sec: Some(self.pace),
             ckpt_section_bytes: Some(self.section_bytes),
             ckpt_section_bound: None,
             stall: Some(m2_stall_config()),
-            ..DurableScenario::m2_durable(self.seed)
+            ..durable
         }
     }
 }

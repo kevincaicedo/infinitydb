@@ -771,7 +771,7 @@ impl<F: SegmentFs> SegmentRotor<F> {
         let cfg = geometry.segment();
         let id = SegmentId(0);
         let file = create_prealloc(&fs, &log_dir, id, &cfg)?;
-        let active = activate(id, file, 0, cfg.io_mode)?;
+        let active = activate(id, file, 0, cfg.io_mode, cfg.segment_bytes)?;
         Ok(SegmentRotor {
             fs,
             log_dir,
@@ -806,7 +806,7 @@ impl<F: SegmentFs> SegmentRotor<F> {
         let cfg = geometry.segment();
         let id = SegmentId(0);
         let file = create_prealloc_deferred(&fs, &log_dir, id, &cfg)?;
-        let active = activate(id, file, 0, cfg.io_mode)?;
+        let active = activate(id, file, 0, cfg.io_mode, cfg.segment_bytes)?;
         Ok(SegmentRotor {
             fs,
             log_dir,
@@ -882,7 +882,7 @@ impl<F: SegmentFs> SegmentRotor<F> {
         let file = fs
             .open_segment_append(&path, tail_mode)
             .map_err(|source| LogError::Io { segment: tail, source })?;
-        let active = activate(tail, file, tail_offset, tail_mode)?;
+        let active = activate(tail, file, tail_offset, tail_mode, cfg.segment_bytes)?;
         // Sealed segments of an earlier life: never recycling candidates
         // (whether their bytes were all written is not known here, and
         // the pool refills from this life's seals within one checkpoint
@@ -1870,17 +1870,23 @@ fn next_state<File: SegmentFile>(
 }
 
 /// Build the active-segment record, reading the pre-zeroed fact from the
-/// file (ADR-0086 D4 — never assumed).
+/// file (ADR-0086 D4 — never assumed): storage behind every byte the segment
+/// may take. A file of an earlier boot's smaller segment ends short of them,
+/// and a frame past its end has no allocation to write through.
 fn activate<File: SegmentFile>(
     id: SegmentId,
     file: File,
     written: u32,
     io_mode: SegmentIoMode,
+    segment_bytes: u32,
 ) -> Result<ActiveSegment<File>, LogError> {
+    let allocated = || -> std::io::Result<bool> {
+        Ok(file.file_size()? >= u64::from(segment_bytes) && file.fully_allocated()?)
+    };
     let prezeroed = match io_mode {
         SegmentIoMode::Buffered => false,
         SegmentIoMode::Direct => {
-            file.fully_allocated().map_err(|source| LogError::Io { segment: id, source })?
+            allocated().map_err(|source| LogError::Io { segment: id, source })?
         }
     };
     Ok(ActiveSegment { id, file, written, first_append_at_ms: None, io_mode, prezeroed })
