@@ -581,6 +581,31 @@ fn is_conn_state(owned: &OwnedCmd) -> bool {
     })
 }
 
+/// The barrier's receipt that a subscribe-family command runs at its place
+/// (ADR-0218 D1): its connection is owed no earlier reply. Minted over an
+/// empty window, which it borrows, so no reply joins the window while it
+/// lives, and only for a command the barrier's match holds. A registration
+/// enters the delivery lists, and a confirmation the output, only with one.
+#[derive(Debug)]
+pub(crate) struct Drained<'w> {
+    window: core::marker::PhantomData<&'w mut ()>,
+}
+
+impl<'w> Drained<'w> {
+    /// `None` over a window that owes a reply, where the barrier holds the
+    /// command, and for a command it does not hold.
+    fn mint(owned: &OwnedCmd, window: &'w mut [PendingReply<'_>]) -> Option<Drained<'w>> {
+        let drained = is_conn_state(owned) && window.is_empty();
+        drained.then_some(Drained { window: core::marker::PhantomData })
+    }
+
+    /// A receipt for a registry with no pump above it.
+    #[cfg(test)]
+    pub(crate) fn over_no_window() -> Drained<'static> {
+        Drained { window: core::marker::PhantomData }
+    }
+}
+
 /// Counts a subscribe-family command the barrier held (ADR-0218 D1).
 fn note_barrier_hold(node: &NodeInfo, held: &OwnedCmd) {
     if lookup(held.arg(0)).is_some_and(|meta| pubsub::subscribe_family(meta.id).is_some()) {
@@ -1084,6 +1109,18 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
     let owner_of = |k: &[u8]| shared.router.cell_of(SlotRouter::slot_of(k));
     match meta {
         Some(meta) if well_formed && pubsub::is_plane_pubsub(meta.id) => {
+            if let Some((verb, kind)) = pubsub::subscribe_family(meta.id)
+                && let Some(drained) = Drained::mint(owned, pending.make_contiguous())
+            {
+                return match verb {
+                    SubVerb::Subscribe => {
+                        subscribe(shared, units, key, kind, &argv[1..], drained).await
+                    }
+                    SubVerb::Unsubscribe => {
+                        unsubscribe(shared, units, key, kind, &argv[1..], drained).await
+                    }
+                };
+            }
             return dispatch_pubsub(shared, units, key, meta.id, argv, proto, pending).await;
         }
         // Namespace DDL (M2-S08, ADR-0015 D2/D3): each subcommand in its

@@ -135,7 +135,7 @@ pub(super) struct Link {
     pub(super) fd: RawFd,
     /// Staged reply bytes awaiting RESPOND, one reply opened at a time.
     /// Private to this file, so the writers are [`Conn::emit`],
-    /// [`Conn::push`], the stream [`Conn::parse_sink`] lends PARSE, and a
+    /// [`Conn::confirm`], [`Conn::push`], the stream [`Conn::parse_sink`] lends PARSE, and a
     /// test's [`Link::test_reply`] (ADR-0218 D1).
     out: ReplyStream,
     /// One in-flight Send max: two outstanding sends on one socket have no
@@ -445,6 +445,21 @@ impl Conn {
             }
             None => Emitted::Dropped,
         }
+    }
+
+    /// A subscription's confirm step (ADR-0218 D1): its reservation's names
+    /// become delivery targets and its confirmations enter `out`, with no
+    /// suspension between them, so no push of the subscription precedes its
+    /// confirmation. A slot that cannot send drops the confirmations.
+    pub(super) fn confirm(
+        &mut self,
+        drained: Drained<'_>,
+        registry: &mut PubSubCell<ConnKey>,
+        reservation: Reservation<ConnKey>,
+        frames: &OwnedReply,
+    ) -> Emitted {
+        registry.commit(reservation, &drained);
+        self.emit(frames)
     }
 
     /// PARSE's one match on an entry's slot (ADR-0196 D1, D2, A1.1): the

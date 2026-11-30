@@ -98,6 +98,11 @@ fn barrier_holds(rig: &Rig) -> u64 {
     rig.cells[NEAR].plane.shared.node.pubsub_barrier_holds.get()
 }
 
+/// The publishes that met a subscription not yet confirmed on the subscriber's cell.
+fn reserved_skips(rig: &Rig) -> u64 {
+    rig.cells[NEAR].plane.shared.node.pubsub_reserved_skips.get()
+}
+
 /// `commands` from `client`, and what it reads once the running cells settled.
 fn exchange(rig: &mut Rig, client: &mut Client, commands: &[&[&[u8]]]) -> String {
     client.send(rig, commands);
@@ -312,20 +317,16 @@ fn psubscribe_behind_a_full_window(proto: Protocol) {
     assert_eq!(a.taken(&rig), want, "publisher read {counts:?}");
     assert!(counts.starts_with(":0\r\n:0\r\n"), "a held PSUBSCRIBE counts nowhere: {counts:?}");
     assert!(counts.ends_with(":1\r\n"), "engagement: the pattern receives in the end: {counts:?}");
+    assert_eq!(barrier_holds(&rig), 1, "engagement: the PSUBSCRIBE was held, once");
+    assert!(reserved_skips(&rig) > 0, "engagement: a publish met the pattern's window");
 }
 
 #[test]
-#[ignore = "a PSUBSCRIBE receives from its dispatch, ahead of the replies its connection is owed \
-            and of its confirmation; red until it waits at the pump's barrier and receives from \
-            the step that confirms it (ADR-0218 D1)"]
 fn psubscribe_behind_a_full_window_resp2() {
     psubscribe_behind_a_full_window(Protocol::Resp2);
 }
 
 #[test]
-#[ignore = "a PSUBSCRIBE receives from its dispatch, ahead of the replies its connection is owed \
-            and of its confirmation; red until it waits at the pump's barrier and receives from \
-            the step that confirms it (ADR-0218 D1)"]
 fn psubscribe_behind_a_full_window_resp3() {
     psubscribe_behind_a_full_window(Protocol::Resp3);
 }
@@ -387,6 +388,7 @@ fn a_publish_inside_a_subscribes_window(proto: Protocol) {
     let early = exchange(&mut rig, &mut publisher, &[&[b"PUBLISH", &n, b"early"]]);
     assert_eq!(a.taken(&rig), "", "nothing precedes the confirmation (publisher {early:?})");
     assert_eq!(early, ":0\r\n", "the subscription is not confirmed");
+    assert_eq!(reserved_skips(&rig), 1, "engagement: the publish met the window");
     rig.freeze(OWNER, false);
     rig.rounds(SETTLE_ROUNDS);
     let thawed = a.taken(&rig);
@@ -398,15 +400,11 @@ fn a_publish_inside_a_subscribes_window(proto: Protocol) {
 }
 
 #[test]
-#[ignore = "a subscription receives from its dispatch, ahead of its confirmation; red until it \
-            receives from the step that writes its confirmation (ADR-0218 D1)"]
 fn a_publish_inside_a_subscribes_window_same_cell_resp2() {
     a_publish_inside_a_subscribes_window(Protocol::Resp2);
 }
 
 #[test]
-#[ignore = "a subscription receives from its dispatch, ahead of its confirmation; red until it \
-            receives from the step that writes its confirmation (ADR-0218 D1)"]
 fn a_publish_inside_a_subscribes_window_same_cell_resp3() {
     a_publish_inside_a_subscribes_window(Protocol::Resp3);
 }
@@ -431,6 +429,7 @@ fn a_fan_behind_the_deltas_ack(proto: Protocol, verb: &'static [u8]) {
     let early = publisher.taken(&rig);
     assert_eq!(a.taken(&rig), confirmation, "the confirmation alone (publisher read {early:?})");
     assert_eq!(early, ":0\r\n", "the subscription was not confirmed");
+    assert_eq!(reserved_skips(&rig), 1, "engagement: the fan met the window");
     let late = exchange(&mut rig, &mut publisher, &[&[b"PUBLISH", &ch, b"late"]]);
     assert_eq!(late, ":1\r\n");
     let want = if pattern { a.pmessage(name, &ch, b"late") } else { a.message(&ch, b"late") };
@@ -438,29 +437,21 @@ fn a_fan_behind_the_deltas_ack(proto: Protocol, verb: &'static [u8]) {
 }
 
 #[test]
-#[ignore = "a subscription receives from its dispatch, ahead of its confirmation; red until it \
-            receives from the step that writes its confirmation (ADR-0218 D1)"]
 fn a_fan_behind_the_deltas_ack_channel_resp2() {
     a_fan_behind_the_deltas_ack(Protocol::Resp2, b"SUBSCRIBE");
 }
 
 #[test]
-#[ignore = "a subscription receives from its dispatch, ahead of its confirmation; red until it \
-            receives from the step that writes its confirmation (ADR-0218 D1)"]
 fn a_fan_behind_the_deltas_ack_channel_resp3() {
     a_fan_behind_the_deltas_ack(Protocol::Resp3, b"SUBSCRIBE");
 }
 
 #[test]
-#[ignore = "a subscription receives from its dispatch, ahead of its confirmation; red until it \
-            receives from the step that writes its confirmation (ADR-0218 D1)"]
 fn a_fan_behind_the_deltas_ack_pattern_resp2() {
     a_fan_behind_the_deltas_ack(Protocol::Resp2, b"PSUBSCRIBE");
 }
 
 #[test]
-#[ignore = "a subscription receives from its dispatch, ahead of its confirmation; red until it \
-            receives from the step that writes its confirmation (ADR-0218 D1)"]
 fn a_fan_behind_the_deltas_ack_pattern_resp3() {
     a_fan_behind_the_deltas_ack(Protocol::Resp3, b"PSUBSCRIBE");
 }

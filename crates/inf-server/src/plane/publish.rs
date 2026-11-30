@@ -7,12 +7,71 @@ use super::*;
 
 // ---- pub/sub plane programs (M1-S10/S11) ----------------------------------------
 
-/// Pump-side dispatch for the six public pub/sub commands. Subscribe-family
-/// ops mutate the connection state, sync this cell's registries, and ship
-/// the 0→1/1→0 transition deltas — **awaited before the confirmation frames
-/// are emitted**, so once a client sees its confirmation, a PUBLISH from
-/// anywhere reaches it. PUBLISH routes to the channel's owner; PUBSUB is an
-/// introspection program over the owner views.
+/// `SUBSCRIBE` and `PSUBSCRIBE` at their place in the pipeline (ADR-0218
+/// D1). At dispatch the context gains the names and the cell reserves them,
+/// a delivery target of none; the 0→1 deltas are acknowledged; then one step
+/// makes them delivery targets and writes the confirmations. Returns `false`
+/// when the connection is gone.
+pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &'u Rc<Shared<O, F>>,
+    units: &'u GateUnits,
+    key: ConnKey,
+    kind: SubKind,
+    names: &[&[u8]],
+    drained: Drained<'_>,
+) -> bool {
+    let mut frames = OpenReply::new(shared.take_reply_buf());
+    let Some(changes) = shared
+        .with_conn(key, |conn| pubsub::apply_subscribe(names, kind, &mut conn.cx, frames.reply()))
+    else {
+        return false;
+    };
+    let frames = frames.finish();
+    let added = changes.into_iter().filter(|(_, added)| *added).map(|(name, _)| name).collect();
+    let reservation = shared.pubsub.borrow_mut().reserve(kind, added, key);
+    let mut legs = Legs::new();
+    for name in reservation.transitions() {
+        send_sub_delta(shared, units, kind, name, 1, &mut legs).await;
+    }
+    while legs.oldest().await.is_some() {}
+    let confirmed = shared.with_conn(key, |conn| {
+        conn.confirm(drained, &mut shared.pubsub.borrow_mut(), reservation, &frames)
+    });
+    shared.recycle_reply_buf(frames.into_bytes());
+    confirmed.is_some()
+}
+
+/// `UNSUBSCRIBE` and `PUNSUBSCRIBE` at their place in the pipeline (ADR-0218
+/// D1). Returns `false` when the connection is gone.
+pub(super) async fn unsubscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &'u Rc<Shared<O, F>>,
+    units: &'u GateUnits,
+    key: ConnKey,
+    kind: SubKind,
+    names: &[&[u8]],
+    _drained: Drained<'_>,
+) -> bool {
+    let mut frames = OpenReply::new(shared.take_reply_buf());
+    let names = (!names.is_empty()).then_some(names);
+    let Some(changes) = shared.with_conn(key, |conn| {
+        pubsub::apply_unsubscribe(names, kind, &mut conn.cx, frames.reply())
+    }) else {
+        return false;
+    };
+    let mut notes = SubNotes::new();
+    for (name, changed) in changes {
+        if changed && shared.pubsub.borrow_mut().leave(kind, &name, key) {
+            notes.push((kind, name, -1));
+        }
+    }
+    flush_sub_deltas(shared, units, notes).await;
+    let emitted = shared.with_conn(key, |conn| conn.emit(&frames.finish()));
+    emitted.is_some()
+}
+
+/// Pump-side dispatch for the pub/sub commands off the barrier. PUBLISH
+/// routes to the channel's owner; PUBSUB is an introspection program over
+/// the owner views.
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column pubsub")]
 #[allow(clippy::disallowed_types, reason = "container: A")]
 pub(super) async fn dispatch_pubsub<
@@ -29,52 +88,6 @@ pub(super) async fn dispatch_pubsub<
     pending: &mut VecDeque<PendingReply<'u>>,
 ) -> bool {
     match id {
-        CommandId::Subscribe
-        | CommandId::Psubscribe
-        | CommandId::Unsubscribe
-        | CommandId::Punsubscribe => {
-            let kind = if matches!(id, CommandId::Subscribe | CommandId::Unsubscribe) {
-                SubKind::Channel
-            } else {
-                SubKind::Pattern
-            };
-            let adding = matches!(id, CommandId::Subscribe | CommandId::Psubscribe);
-            let names: Vec<&[u8]> = argv[1..].to_vec();
-            let mut frames = OpenReply::new(shared.take_reply_buf());
-            let Some(changes) = shared.with_conn(key, |conn| {
-                if adding {
-                    pubsub::apply_subscribe(&names, kind, &mut conn.cx, frames.reply())
-                } else {
-                    let names = (!names.is_empty()).then_some(names.as_slice());
-                    pubsub::apply_unsubscribe(names, kind, &mut conn.cx, frames.reply())
-                }
-            }) else {
-                return false;
-            };
-            let mut notes: Vec<(SubKind, Vec<u8>, i32)> = Vec::new();
-            {
-                let mut ps = shared.pubsub.borrow_mut();
-                for (name, changed) in &changes {
-                    if !changed {
-                        continue;
-                    }
-                    let transition = if adding {
-                        ps.local_add(kind, name, key)
-                    } else {
-                        ps.local_remove(kind, name, key)
-                    };
-                    if transition {
-                        notes.push((kind, name.clone(), if adding { 1 } else { -1 }));
-                    }
-                }
-            }
-            let mut legs = Legs::new();
-            for (kind, name, delta) in &notes {
-                send_sub_delta(shared, units, *kind, name, *delta, &mut legs).await;
-            }
-            while legs.oldest().await.is_some() {}
-            pending.push_back(PendingReply::Done(frames.finish()));
-        }
         CommandId::Publish => {
             let (channel, payload) = (argv[1], argv[2]);
             let owner = if shared.route_local_only {
@@ -166,7 +179,7 @@ pub(super) async fn dispatch_pubsub<
             let reply = program_pubsub(shared, units, proto, argv).await;
             pending.push_back(PendingReply::Done(reply));
         }
-        _ => unreachable!("is_plane_pubsub covers exactly the arms above"),
+        _ => unreachable!("the barrier drains the subscribe family's window"),
     }
     true
 }
@@ -263,12 +276,12 @@ pub(super) fn unsubscribe_closed_conn<
     let mut notes = Vec::new();
     let mut ps = shared.pubsub.borrow_mut();
     for channel in cx.sub_channels.drain(..) {
-        if ps.local_remove(SubKind::Channel, &channel, key) {
+        if ps.release(SubKind::Channel, &channel, key) {
             notes.push((SubKind::Channel, channel, -1));
         }
     }
     for pattern in cx.sub_patterns.drain(..) {
-        if ps.local_remove(SubKind::Pattern, &pattern, key) {
+        if ps.release(SubKind::Pattern, &pattern, key) {
             notes.push((SubKind::Pattern, pattern, -1));
         }
     }
@@ -731,6 +744,10 @@ fn deliver_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     defer: Option<ConnKey>,
 ) -> (i64, Option<SelfFrames>) {
     let mut delivered: i64 = 0;
+    if shared.pubsub.borrow().meets_reserved(channel) {
+        let skips = &shared.node.pubsub_reserved_skips;
+        skips.set(skips.get() + 1);
+    }
     // The publisher's own frames, held back to follow the publish reply:
     // pushes, whose outcome nothing reads. The common publisher is not
     // itself subscribed and opens none.

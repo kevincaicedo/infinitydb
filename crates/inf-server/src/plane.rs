@@ -104,6 +104,7 @@ use conn::{
 };
 use credit::{FanLegs, FanReserve, PlaneFabric, PointOp, PubFanArgv};
 pub use credit::{MeshConfigRefused, checked_mesh_config};
+pub(crate) use dispatch::Drained;
 use dispatch::{
     CountedLegs, LegWindow, Legs, OrderedLegs, PendingReply, close_after_reply, is_scatter, pump,
     render_outcome, send_windowed,
@@ -120,7 +121,7 @@ use ns_ddl::{
 };
 use publish::{
     SubNotes, dispatch_pubsub, enforce_output_cap, flush_sub_deltas, handle_pubsub_apply,
-    owner_pub_pump, unsubscribe_closed_conn,
+    owner_pub_pump, subscribe, unsubscribe, unsubscribe_closed_conn,
 };
 use pumps::{compact_pump, gated_pump, ns_apply_pump, shadow_pump};
 use scatter::{
@@ -161,7 +162,7 @@ use crate::exec::{
     TierFlushGauge, execute, execute_slices, stall_request, unavailable_default_allows,
 };
 use crate::limits::ACCEPT_RETRY;
-use crate::pubsub::{self, PubSubCell, PushTarget, SubKind};
+use crate::pubsub::{self, PubSubCell, PushTarget, Reservation, SubKind, SubVerb};
 use crate::recover::{RecoverPhase, Recovery, RecoveryProgress};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
