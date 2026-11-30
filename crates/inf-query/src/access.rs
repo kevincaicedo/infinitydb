@@ -1,7 +1,7 @@
 //! Access-program form v1 (M4.5-S09, ADR-0080 D2) — the compiled
 //! statement: exactly **one** access step (the ADR-0024 D2 planner
 //! fence as a type), an optional residual predicate program, and the
-//! page spec. The serialized bytes ARE the program (the ADR-0040/0079
+//! page spec. The serialized bytes ARE the program (the ADR-0217/0079
 //! rule): compiler output, `QueryOp` fabric payload (S11), and EXPLAIN
 //! input (S12) are one representation. `from_bytes` is the trust
 //! boundary — fabric arrivals revalidate everything, including the
@@ -591,7 +591,7 @@ fn validate_tag(bytes: &[u8], at: &mut usize, allowed: &[u8]) -> Result<u8, Acce
 }
 
 /// Length-prefixed region with the overflow-safe end computation (the
-/// ADR-0040 validator rule: attacker lengths reject, never wrap).
+/// ADR-0217 D2 validator rule: attacker lengths reject, never wrap).
 fn validate_region<'b>(bytes: &'b [u8], at: &mut usize) -> Result<&'b [u8], AccessError> {
     let len = validate_varint(bytes, at)?;
     let start = *at;

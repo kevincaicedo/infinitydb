@@ -183,7 +183,7 @@ pub enum PredicateErrorKind {
     /// A constant that cannot decode: bad tag, bool byte, non-finite
     /// or `-0.0` f64 pattern, invalid UTF-8.
     BadConstant,
-    /// An embedded path failing ADR-0040 validation, or one carrying
+    /// An embedded path failing ADR-0217 validation, or one carrying
     /// the legacy flag (ADR-0079 D1).
     BadPath,
     /// A pool reference at or past its pool's length.
@@ -515,7 +515,7 @@ fn read_varint_at(bytes: &[u8], at: &mut usize) -> Result<u64, PredicateError> {
 
 /// Bounds-checked end offset for a length-prefixed region: an
 /// attacker-controlled length must reject on overflow or overrun,
-/// never wrap (the ADR-0040 validator rule).
+/// never wrap (the ADR-0217 D2 validator rule).
 fn region_end(len: u64, start: usize, total: usize) -> Option<usize> {
     usize::try_from(len).ok().and_then(|l| l.checked_add(start)).filter(|e| *e <= total)
 }

@@ -97,7 +97,7 @@ fn ref_select<'v>(
         }
         Segment::Descend(inner) => {
             // Pre-order: the node itself, then descendants in document
-            // order (grammar §3; ADR-0040 D4).
+            // order (ADR-0217 D4).
             ref_select(inner, steps, node, out);
             match node {
                 Value::Obj(entries) => {
@@ -176,7 +176,7 @@ fn eval_both_forms(text: &str, value: &Value) -> Vec<Vec<u32>> {
     let adoc = ArenaDoc::from_tape(&doc, &mut arena).expect("morphs");
     let arena_matches =
         eval(&program, adoc.root_value(&arena), &EvalLimits::default()).expect("eval");
-    assert_eq!(tape_matches, arena_matches, "tape ≡ arena for {text:?} (ADR-0040 D5)");
+    assert_eq!(tape_matches, arena_matches, "tape ≡ arena for {text:?} (ADR-0217 D5)");
     adoc.free(&mut arena);
     matches_as_vecs(&tape_matches)
 }

@@ -1772,7 +1772,7 @@ fn parse_array_operand(
 
 /// The shared mutation prologue: compile, freeze, apply. Returns the
 /// compiled program too — reply shaping branches on its recorded mode
-/// (ADR-0040: mode lives on the program, never re-derived from text).
+/// (ADR-0217 D2: mode lives on the program, never re-derived from text).
 fn mutate(
     store: &mut CellStore,
     cx: &ConnCx,

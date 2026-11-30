@@ -1084,14 +1084,14 @@ impl CellStore {
         inf_doc::ParseLimits { doc: self.doc_limits(), max_text: self.cfg.doc_max_bytes }
     }
 
-    /// Namespace-resolved path-text cap (ADR-0040 D6; the S10 cache
+    /// Namespace-resolved path-text cap (ADR-0217 D12; the S10 cache
     /// enforces it before the lookup).
     #[inline]
     pub fn doc_max_path_bytes(&self) -> usize {
         self.cfg.doc_max_path_bytes
     }
 
-    /// Namespace-resolved match-set cap (ADR-0040 D6's declared product
+    /// Namespace-resolved match-set cap (ADR-0217 D6's declared product
     /// limit — S22 documents it in the matrix).
     #[inline]
     pub fn doc_max_path_matches(&self) -> u32 {

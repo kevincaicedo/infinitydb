@@ -66,7 +66,7 @@ fn render(segs: &[Seg]) -> String {
     text
 }
 
-/// Reference path resolution: the ADR-0040 selector subset the
+/// Reference path resolution: the ADR-0217 selector subset the
 /// generator emits (member, index, wildcard, descend-member), as plain
 /// recursion over `Value`. Order and duplicates are irrelevant — every
 /// consumer below is existential over the value multiset.
@@ -108,7 +108,7 @@ fn resolve<'v>(value: &'v Value, segs: &[Seg], out: &mut Vec<&'v Value>) {
 }
 
 /// `..k`: apply `.k` to every node in pre-order — self first, then all
-/// children recursively (the ADR-0040 descend shape).
+/// children recursively (the ADR-0217 descend shape).
 fn descend<'v>(value: &'v Value, key: &str, rest: &[Seg], out: &mut Vec<&'v Value>) {
     if let Value::Object(map) = value
         && let Some(child) = map.get(key)

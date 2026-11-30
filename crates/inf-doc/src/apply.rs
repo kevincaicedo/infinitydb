@@ -2,7 +2,7 @@
 //! plan/apply per milestone §3.4 R4/R5, over plain canonical tape bytes.
 //!
 //! **Plan** resolves the full match set against the pre-mutation state
-//! (canonical order — document order, deduplicated, ADR-0040 D4),
+//! (canonical order — document order, deduplicated, ADR-0217 D4),
 //! validates every per-match operation (type checks, i64 range, non-finite
 //! results), then the kept edits' composed depth and the post-edit body
 //! bound (ADR-0169 D1/D3), and computes each edit's exact
@@ -27,7 +27,7 @@
 //! 1:1 onto delta opcodes; operand fragments are canonical idoc, §3.4
 //! R6).
 //!
-//! Purity fence (§3.4, ADR-0040 D5): `apply` is a pure function of
+//! Purity fence (ADR-0217 D5): `apply` is a pure function of
 //! (tape bytes, program, op) — positional iteration only, `BTreeMap` for
 //! the patch set (deterministic order), no clocks, no randomness, no
 //! hash-map iteration. Replay depends on it (L7).
@@ -162,7 +162,7 @@ impl<'a> ApplyOp<'a> {
 }
 
 /// Per-match outcome, in **raw (program) order** — replies echo raw
-/// order (ADR-0040 D4) even though edits apply in document order.
+/// order (ADR-0217 D4) even though edits apply in document order.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum MatchResult {
     /// Type mismatch for the op (or a no-op `CLEAR`): untouched,
@@ -1246,7 +1246,7 @@ fn build_output(body: &[u8], kept: &[Edit<'_>], max_body: usize) -> Result<Vec<u
 // ---- results ---------------------------------------------------------------
 
 /// Map canonical-order results back onto the raw match order (replies
-/// echo raw order — ADR-0040 D4). Duplicate raw matches (union members
+/// echo raw order — ADR-0217 D4). Duplicate raw matches (union members
 /// selecting one node) share their canonical twin's result.
 fn raw_order_results(
     matches: &Matches,

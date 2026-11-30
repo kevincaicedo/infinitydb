@@ -442,7 +442,7 @@ fn configured_limits_carry_their_pinned_phrasing() {
     // Post-edit growth trips the same cap through the apply engine.
     let tail = format!("\"{}\"", "y".repeat(80));
     assert_reply(&mut db, &["JSON.STRAPPEND", "k", ".s", &tail], "-ERR document too large\r\n");
-    // The match-set cap is a declared product limit (ADR-0040 D6).
+    // The match-set cap is a declared product limit (ADR-0217 D6).
     db.run_str(&["JSON.SET", "m", "$", r#"[1,2,3]"#]);
     assert_reply(&mut db, &["JSON.GET", "m", "$[*]"], "-ERR path matched too many values\r\n");
 }

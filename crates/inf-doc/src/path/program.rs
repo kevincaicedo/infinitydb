@@ -1,4 +1,4 @@
-//! Path-program bytecode v1 (ADR-0040 D1/D2): the serialized bytes ARE
+//! Path-program bytecode v1 (ADR-0217 D1/D2): the serialized bytes ARE
 //! the program — compiled output, S10 cache value, and `DocDelta`
 //! payload are one representation. `PathProgram::from_bytes` is the
 //! trust boundary (replay revalidates); `read_op` trusts validated
@@ -466,7 +466,7 @@ fn verr<T>(kind: PathErrorKind, offset: usize) -> Result<T, PathError> {
     Err(PathError { offset, kind })
 }
 
-/// The validating walk (trust boundary): every rule from ADR-0040 D2.
+/// The validating walk (trust boundary): every rule from ADR-0217 D2.
 /// Iterative; bounded by the byte length and `SEGMENTS_MAX`.
 #[allow(
     clippy::arithmetic_side_effects,
