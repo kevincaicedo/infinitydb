@@ -1560,6 +1560,8 @@ ordered_rows=(
   "inf_canary_path_meter_off crate-test inf-doc lib a_string_compare_is_charged_the_bytes_it_may_read entries charged"
   "inf_canary_path_meter_off crate-test inf-doc lib a_container_read_is_charged_the_entries_it_passes entries charged"
   "inf_canary_path_meter_off crate-test inf-doc lib a_spent_meter_refuses_every_read_that_loops a spent meter refuses"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_bounded_serialization_is_charged_the_bytes_it_writes entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_sink_is_lent_the_text_once_and_charged_its_length entries charged"
   # ADR-0217 D5: a read keeps each match's value one place late, its first
   # twice and its last dropped. Its count and its spend hold, so only the
   # identities against the located walk's can see it.
