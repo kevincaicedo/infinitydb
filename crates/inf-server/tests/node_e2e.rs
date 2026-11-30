@@ -8316,6 +8316,20 @@ fn direct_segments_converge_to_fua_and_survive_restart() {
     assert!(info_field(&after, "fua_latency_p50_us") > 0, "{after}");
     assert!(info_field(&after, "log_padding_bytes") > 0, "v3 padding is disclosed");
     assert_eq!(info_field(&after, "barrier_class_degraded"), 0);
+    // The boot's tail is the highest-numbered segment, the one preallocated
+    // behind the active: a stop inside its zero-fill leaves it sparse, and
+    // it then reopens FLUSH-class (ADR-0086 D4: the fact is read from the
+    // file). Both fills have ended before this stop.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let info = info_persistence(&mut c);
+        if info_field(&info, "zero_fill_bytes") >= 16 << 20 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the next segment's zero-fill never ended:\n{info}");
+        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
+        std::thread::sleep(Duration::from_millis(2));
+    }
     drop(c);
     node.stop();
 
