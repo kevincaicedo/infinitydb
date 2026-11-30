@@ -49,9 +49,11 @@ use crate::io_properties::IoProvenance;
 use crate::log_bytes;
 
 pub(crate) mod ack_class;
+mod admission;
 mod ckpt;
 mod extent_window;
 
+pub(crate) use admission::{LOG_SPACE_ERROR, LogAdmission};
 pub(crate) use extent_window::{Arrival, ExtentTurn, ExtentWaiters};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
@@ -935,12 +937,6 @@ impl<F: SegmentFs> DurableCell<F> {
         }
     }
 
-    /// Admission check for one command's worth of effects (the caller's
-    /// conservative byte estimate). `false` = park on [`Self::drained`].
-    pub fn would_fit(&self, bytes: usize) -> bool {
-        self.staging.would_fit(bytes)
-    }
-
     /// Current aggregate append budget and the absolute single-record
     /// ceiling. Durable document handlers use both before committing an
     /// exact planned full image (ADR-0043 D8).
@@ -949,12 +945,12 @@ impl<F: SegmentFs> DurableCell<F> {
         (self.staging.remaining_capacity() as usize, self.staging.max_record_len() as usize)
     }
 
-    /// Stage one effect. Admission was checked via [`Self::would_fit`]
-    /// with a conservative estimate, so refusal here is an invariant
-    /// violation, not backpressure. Returns the record's durable seq.
+    /// Stage one effect. [`Self::admit`] answered `Fits` to a conservative
+    /// estimate, so refusal here is an invariant violation, not
+    /// backpressure. Returns the record's durable seq.
     pub fn stage(&mut self, effect: &MutationEffect<'_>, class: FsyncClass) -> u64 {
         assert!(!self.failed, "staging into a failed durable cell");
-        let _at = self.staging.stage(effect).expect("admission pre-checked by would_fit");
+        let _at = self.staging.stage(effect).expect("admission pre-checked by admit");
         self.commit.note_staged(class);
         self.records_appended += 1;
         self.last_seq += 1;
@@ -974,7 +970,7 @@ impl<F: SegmentFs> DurableCell<F> {
     ) -> u64 {
         assert!(!self.failed, "staging into a failed durable cell");
         let _at =
-            table.stage_wal(&mut self.staging, effect).expect("admission pre-checked by would_fit");
+            table.stage_wal(&mut self.staging, effect).expect("admission pre-checked by admit");
         self.commit.note_staged(class);
         self.records_appended += 1;
         self.last_seq += 1;
@@ -1043,8 +1039,8 @@ impl<F: SegmentFs> DurableCell<F> {
             Ok((_report, None)) => {}
             Err(err) => {
                 // ENOSPC discipline (S02): surfaced before any write needs
-                // the space; `space_exhausted()` gates admission at the
-                // command layer. Other I/O errors are fail-stop territory.
+                // the space; `admit` refuses from here on (ADR-0221 D3).
+                // Other I/O errors are fail-stop territory.
                 if !self.rotor.space_exhausted() {
                     self.fail_stop("segment maintain", &err.to_string());
                 }
@@ -1905,12 +1901,6 @@ impl<F: SegmentFs> DurableCell<F> {
     /// Manifest/truncation gauges (tests, INFO).
     pub fn manifest_stats(&self) -> ManifestStats {
         self.manifest.stats()
-    }
-
-    /// Admission gate for durable writes when preallocation failed
-    /// (ENOSPC — degrade loudly, never corrupt).
-    pub fn space_exhausted(&self) -> bool {
-        self.rotor.space_exhausted()
     }
 }
 

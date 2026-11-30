@@ -399,9 +399,9 @@ impl StagingRing {
 
     /// The largest record an *empty* ring can stage. A record above this
     /// bound can never be staged by any drain: admission must reject it
-    /// with a documented error, never retry it (see [`StagingFull`]).
-    /// Boot configuration owns the invariant that this bound covers the
-    /// store's maximum record encoding.
+    /// with a documented error, never retry it (see [`StagingFull`]). A store
+    /// may hold a larger one (a tiered inline value runs up to its
+    /// `BLOB-THRESHOLD`), so nothing at boot makes the bound cover it.
     #[must_use]
     pub fn max_record_len(&self) -> u32 {
         self.capacity_bytes - (FRAME_HEADER_LEN + FRAME_TRAILER_LEN) as u32

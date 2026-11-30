@@ -66,12 +66,6 @@ impl Load for BlobStorm {
     }
 }
 
-fn padded(tag: &str, n: usize, bytes: usize) -> Vec<u8> {
-    let mut value = format!("{tag}{n}").into_bytes();
-    value.resize(bytes, b'.');
-    value
-}
-
 /// What a tiered image references: cold records, each hash's address, and
 /// the addresses whose extents it lists.
 #[derive(Default)]

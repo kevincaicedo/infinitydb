@@ -908,6 +908,13 @@ rows=(
   # first met (4 MiB of staging beside 64 KiB segments) is built, and the
   # geometry's own oracle reads the missing refusal.
   "inf_canary_log_geometry_unchecked crate-test inf-log test:geometry segment_below_the_largest_frame_is_refused expected SegmentBelowFrame"
+  # ADR-0221 D3: a tiered write above an empty staging ring is refused.
+  # Planted, `Oversized` answers `Full` to the tiered arms, so each of the
+  # four writers parks on a release that never makes room.
+  "inf_canary_log_oversized_parks crate-test inf-sim lib a_set_above_an_empty_ring_is_refused unanswered: SET of"
+  "inf_canary_log_oversized_parks crate-test inf-sim lib a_shadow_write_above_an_empty_ring_is_refused unanswered: SET of"
+  "inf_canary_log_oversized_parks crate-test inf-sim lib an_append_above_an_empty_ring_is_refused unanswered: APPEND of"
+  "inf_canary_log_oversized_parks crate-test inf-sim lib an_mset_above_an_empty_ring_is_refused_before_its_first_pair unanswered: MSET of"
   # ADR-0199 D1: the sync due is a coverage target. Planted, a tick over a
   # covering entry, once counted covered, owes one byte past the queue: the
   # due a flag kept, which no barrier on a quiet cell discharges.

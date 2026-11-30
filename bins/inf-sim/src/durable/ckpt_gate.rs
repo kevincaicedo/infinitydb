@@ -24,7 +24,8 @@
 //!
 //! [`sidecar`] reads an index against its table, [`tiered`] a blob's
 //! reference against its extent: both emitted after the images they must
-//! agree with.
+//! agree with. [`oversized`] is no checkpoint's: it asks what a tiered write
+//! above an empty staging ring answers.
 //!
 //! Engagement: the walk captured a record the log had not made durable when
 //! the finished `.ick` was handed to the swap. It is read at the hand-off,
@@ -49,6 +50,7 @@ use inf_store::{CheckpointImage, NsId};
 
 use super::{DurableScenario, MiniClient, Node, TraceObserver, boot, build_disk, m2_stall_config};
 
+mod oversized;
 mod sidecar;
 mod tiered;
 
@@ -106,6 +108,8 @@ struct Shape {
     /// The image's paced rate, bytes a virtual second.
     pace: u32,
     section_bytes: u32,
+    /// The log's segments, and with them the ring the harness rule derives.
+    segment_bytes: u32,
     /// Commands the one connection keeps unanswered.
     pipeline: usize,
     /// Holds every log barrier from a seeded point of the walk on: a device
@@ -125,6 +129,7 @@ impl Shape {
             cut: Cut::AtCommit,
             pace: 40_000 + u32::try_from(seed % 5).expect("small") * 10_000,
             section_bytes: 4096,
+            segment_bytes: SEGMENT_BYTES,
             pipeline: 1,
             hold_log: false,
         }
@@ -139,7 +144,7 @@ impl Shape {
     fn scenario(&self) -> DurableScenario {
         DurableScenario {
             cells: 1,
-            segment_bytes: SEGMENT_BYTES,
+            segment_bytes: self.segment_bytes,
             // Checkpoints by command alone.
             ckpt_interval_bytes: 0,
             ckpt_stream_bytes_per_sec: Some(self.pace),
@@ -254,6 +259,13 @@ fn sweep(seeds: u64, shape: impl Fn(u64) -> Shape, run: impl Fn(&Shape) -> Run) 
         "VACUOUS walk-covered: no seed's image held a record past the durable log when it was \
          handed to the swap"
     );
+}
+
+/// A value of `bytes`, its identity first.
+fn padded(tag: &str, n: usize, bytes: usize) -> Vec<u8> {
+    let mut value = format!("{tag}{n}").into_bytes();
+    value.resize(bytes, b'.');
+    value
 }
 
 /// A key or value's identity: the bytes before its padding.

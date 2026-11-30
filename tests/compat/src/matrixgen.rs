@@ -202,10 +202,12 @@ pub static DECLARED: &[Declared] = &[
              value over its limit) implies no mutation on a single-cell, non-tiered path only: \
              a cross-cell `MSET` skips the bounds pre-pass, applies each local pair whose `SET` \
              succeeds and, when no local pair failed, sends each remote pair to its owner, which \
-             applies or refuses it on its own, and a tiered `MSET` applies pair by pair and \
-             stops at the first error, so either can answer an error after applying some of \
-             the pairs (on a tiered namespace, a prefix); an out-of-memory refusal part-way \
-             keeps the pairs already applied on every path",
+             applies or refuses it on its own, and a tiered `MSET` refuses a pair no \
+             empty log staging buffer holds before its first pair, then applies pair by pair \
+             and stops at the first other error (the log out of space among them), so either \
+             can answer an error after applying some of the pairs (on a tiered namespace, a \
+             prefix); an out-of-memory refusal part-way keeps the pairs already applied on \
+             every path",
     ),
     d(
         "MSETNX",
@@ -1001,15 +1003,20 @@ pub fn render() -> String {
     push("admission and the tiered cold-read queue cap, both counted");
     push("(`log_admission_busy`) and expected ≈ 0 — a climbing rate is a finding,");
     push("not designed behaviour. A durable write whose record can never fit the");
-    push("staging domain refuses up front with typed");
+    push("staging domain, plain or tiered, refuses up front with typed");
     push("`ERR write exceeds durable log staging capacity` — non-retryable by");
-    push("design (ADR-0083 D2; retrying it is a livelock). That bound is the");
-    push("staging buffer minus the frame framing: **4 MiB − 56 B per record at the");
-    push("default `--log-staging-mib 4`** (2 MiB − 56 B under the measured");
+    push("design (ADR-0083 D2, ADR-0221 D3; retrying it is a livelock). That bound is");
+    push("the staging buffer minus the frame framing: **4 MiB − 44 B per record at the");
+    push("default `--log-staging-mib 4`** (2 MiB − 44 B under the measured");
     push("`--frames-in-flight 3 --log-staging-mib 2` arm, ADR-0087 D1) — below the");
     push("16 MiB − 1 record-format cap memory namespaces honour in full; tiered");
-    push("namespaces route values at or above `BLOB-THRESHOLD` out of line and are");
-    push("not bound by it. The barrier class (`--barrier-class`, ADR-0086) and the");
+    push("namespaces route values at or above `BLOB-THRESHOLD` out of line, where the");
+    push("record is a 24-byte reference, and a value between the bound and the threshold");
+    push("is refused. When the log cannot make its next segment, every durable write is");
+    push("refused `ERR durable write refused: log storage exhausted (NOSPACE)` until a");
+    push("truncation frees one; a write that meets a full buffer first waits for the");
+    push("frames already staged and is then refused (ADR-0221 D3). Reads and memory");
+    push("namespaces serve on. The barrier class (`--barrier-class`, ADR-0086) and the");
     push("frame pipeline depth do not move the bound; only the staging buffer size does.");
     push("The pipeline depth is class-derived since the ADR-0087 fourth amendment");
     push("(2026-08-22): `--frames-in-flight auto` resolves to 3 under the FUA class and 1");

@@ -8,10 +8,53 @@ use inf_log::ExtentRegistration;
 
 // ---- the write funnel ----
 
+/// The log's answer to a tiered writer's whole worst case: the one admission
+/// every tiered stager asks (ADR-0221 D3).
+fn tiered_admission<F: SegmentFs>(cell: &DurableCell<F>, bytes: usize) -> LogAdmission {
+    match cell.admit(bytes) {
+        // Canary: the tiered arms stage on past the exhaustion.
+        LogAdmission::NoSpace if cfg!(inf_canary_log_writer_ignores_space) => LogAdmission::Fits,
+        // Canary: a write above an empty ring parks on its drain.
+        LogAdmission::Oversized if cfg!(inf_canary_log_oversized_parks) => LogAdmission::Full,
+        admission @ (LogAdmission::Oversized
+        | LogAdmission::Full
+        | LogAdmission::NoSpace
+        | LogAdmission::Fits) => admission,
+    }
+}
+
+/// What the log's answer blocks of a tiered write: nothing, a park on a
+/// frame's release, or the refusal.
+fn unblocked<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    admission: LogAdmission,
+    proto: Protocol,
+) -> Result<(), WriteBlock> {
+    match shared.settle_admission(admission) {
+        DurableAdmission::Admit => Ok(()),
+        DurableAdmission::Park => Err(WriteBlock::StagingFull),
+        DurableAdmission::Refuse(line) => Err(WriteBlock::Reply(error_bytes(shared, proto, line))),
+    }
+}
+
+/// The most a write of `value` at `key` stages: its record, the 24-byte
+/// reference for a blob and never the value's bytes, behind the most markers
+/// one displacement takes.
+fn staged_worst(ns: NsId, key: &[u8], value: &[u8], blob: bool) -> usize {
+    let record = if blob {
+        MutationEffect::StringSetExtent { ns, key, extent_id: u64::MAX, offset: 0, len: u64::MAX }
+            .encoded_len()
+    } else {
+        MutationEffect::StringSet { ns, key, value }.encoded_len()
+    };
+    let marker = MutationEffect::ColdDisplace { ns, old_addr: (1u64 << 48) - 1 }.encoded_len();
+    4 * marker + record
+}
+
 /// One synchronous write attempt: admission → apply → take origins →
 /// stage markers-then-record (ADR-0057 D4 order). Returns the staged
 /// mutation seq. Apply precedes staging so a typed apply failure stages
-/// nothing; staging is infallible after `would_fit` (no await between).
+/// nothing; staging is infallible after the admission (no await between).
 /// `turn` is the writer's place in the extent-seal window's order, which a
 /// blob write reserves with and spends at its publish (ADR-0163 D2).
 #[allow(clippy::too_many_arguments)] // one internal write funnel
@@ -67,18 +110,8 @@ fn try_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     if blob && value.len() as u64 > table.blob_config().max_bytes {
         return Err(WriteBlock::Reply(error_bytes(shared, proto, ERR_TOO_LARGE)));
     }
-    // Admission worst-fit: the staged record for a blob write is the
-    // 24-byte reference, never the value bytes.
-    let staged_len = if blob {
-        MutationEffect::StringSetExtent { ns, key, extent_id: u64::MAX, offset: 0, len: u64::MAX }
-            .encoded_len()
-    } else {
-        MutationEffect::StringSet { ns, key, value }.encoded_len()
-    };
-    let marker = MutationEffect::ColdDisplace { ns, old_addr: (1u64 << 48) - 1 }.encoded_len();
-    if !cell.would_fit(4 * marker + staged_len) {
-        return Err(WriteBlock::StagingFull);
-    }
+    let worst = staged_worst(ns, key, value, blob);
+    unblocked(shared, tiered_admission(cell, worst), proto)?;
     // ADR-0063 D2: admission consults the cached verdict before any
     // new-byte placement reaches `stage_wal` — and before
     // `ExtentWriter::create`, so a full device is never probed with a
@@ -196,7 +229,7 @@ fn try_shadow_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         }
     };
     // The pinned-suffix arithmetic wants the RAM record's size (header
-    // + key + value — the TTL-less string layout); `would_fit` below
+    // + key + value — the TTL-less string layout); the admission below
     // wants the WAL record's.
     let record_len = TieredTable::RECORD_HEADER_LEN + key.len() + value.len();
     if let Some(cold) = cold
@@ -213,9 +246,11 @@ fn try_shadow_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         return ShadowAttempt::Blocked(WriteBlock::Reply(error_bytes(shared, proto, ERR_FAILED)));
     }
     // Staging (D2 step 7): the record alone — no markers are staged.
-    if !cell.would_fit(encoded_len) {
-        shared.node.shadow_fallback_staging.set(shared.node.shadow_fallback_staging.get() + 1);
-        return ShadowAttempt::Blocked(WriteBlock::StagingFull);
+    if let Err(block) = unblocked(shared, tiered_admission(cell, encoded_len), proto) {
+        if matches!(block, WriteBlock::StagingFull) {
+            shared.node.shadow_fallback_staging.set(shared.node.shadow_fallback_staging.get() + 1);
+        }
+        return ShadowAttempt::Blocked(block);
     }
     if let Some(cause) = table.disk_full() {
         return ShadowAttempt::Blocked(WriteBlock::Reply(diskfull_bytes(shared, proto, cause)));
@@ -1312,7 +1347,7 @@ enum Staged {
     Applied(u64),
     /// The key moved underneath the walk: re-resolve.
     Moved,
-    /// The staging window cannot fit the worst-case run: wait drained.
+    /// The staging window has no room for the worst-case run: wait drained.
     NoRoom,
 }
 
@@ -1423,8 +1458,10 @@ fn stage_delete<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let records = twins.len + 1;
     let worst = records * (inf_store::RELOC_ORIGIN_CAP + 1) * marker
         + MutationEffect::Delete { ns, key }.encoded_len();
-    if !cell.would_fit(worst) {
-        return Ok(Staged::NoRoom);
+    match shared.settle_admission(tiered_admission(cell, worst)) {
+        DurableAdmission::Admit => {}
+        DurableAdmission::Park => return Ok(Staged::NoRoom),
+        DurableAdmission::Refuse(line) => return Err(error_bytes(shared, proto, line)),
     }
     let Some(table) = ks.tiered_store_mut(ns) else {
         return Err(error_bytes(
@@ -1513,6 +1550,9 @@ pub(super) async fn mset<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     if argv.len() < 3 || !(argv.len() - 1).is_multiple_of(2) {
         return done_error(shared, proto, "ERR wrong number of arguments for 'mset' command");
     }
+    if let Some(refusal) = mset_oversized(shared, ns, argv, proto) {
+        return TierWrite::Done(refusal);
+    }
     let mut last_seq = 0;
     let mut i = 1;
     while i + 1 < argv.len() {
@@ -1537,6 +1577,30 @@ pub(super) async fn mset<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     let mut reply = OpenReply::new(shared.take_reply_buf());
     RespWriter::new(reply.reply(), proto).simple("OK");
     TierWrite::Staged { reply: reply.finish(), seq: last_seq }
+}
+
+/// The refusal of an `MSET` with a pair no empty staging buffer holds, judged
+/// over every pair before the first applies: an `Oversized` answer is a
+/// function of the request alone. The other answers are the cell's state at
+/// each pair's turn, so a later pair's refusal keeps the earlier ones.
+fn mset_oversized<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    ns: NsId,
+    argv: &[&[u8]],
+    proto: Protocol,
+) -> Option<OwnedReply> {
+    let ks = shared.store.borrow();
+    let durable = shared.durable.borrow();
+    let (table, cell) = (ks.tiered_store(ns)?, durable.as_ref()?);
+    let threshold = table.blob_config().threshold_bytes as usize;
+    let oversized = argv[1..].chunks_exact(2).any(|pair| {
+        let blob = pair[1].len() >= threshold;
+        match tiered_admission(cell, staged_worst(ns, pair[0], pair[1], blob)) {
+            LogAdmission::Oversized => true,
+            LogAdmission::Full | LogAdmission::NoSpace | LogAdmission::Fits => false,
+        }
+    });
+    oversized.then(|| error_bytes(shared, proto, shared.refuse_oversized()))
 }
 
 #[cfg(test)]

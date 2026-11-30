@@ -1,0 +1,117 @@
+//! A durable write's admission (ADR-0221 D3): the ring's room first, then the
+//! log's space, one typed answer every stager matches.
+//!
+//! What is staged needs a segment before a checkpoint can publish, and only a
+//! published checkpoint frees one. So from the MAINTAIN that finds no space
+//! for a next segment nothing more is staged, and the geometry's row 5 leaves
+//! room for what already is (`LogGeometry::new`).
+
+use super::*;
+
+/// Typed refusal while the log cannot make its next segment: the writer's
+/// whole worst case fits the ring, and no frame that would carry it has a
+/// segment (ADR-0221 D3).
+pub(crate) const LOG_SPACE_ERROR: &str =
+    "ERR durable write refused: log storage exhausted (NOSPACE)";
+
+/// What the log answers a stager that asks for its whole worst case: the
+/// first arm that holds, in this order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[must_use]
+pub(crate) enum LogAdmission {
+    /// Above an empty ring (`StagingRing::max_record_len`): no drain cures
+    /// it.
+    Oversized,
+    /// Above what the staging buffer has left. Every staged frame has a
+    /// segment, so its release comes, and the stager asks again.
+    Full,
+    /// The log cannot make its next segment: truncation ends it, or an
+    /// operator.
+    NoSpace,
+    /// The stager stages now, before anything else does.
+    Fits,
+}
+
+impl LogAdmission {
+    /// The rule: `bytes` against `ring`, then `has_space`, which is asked of
+    /// bytes the ring takes alone.
+    fn judge(ring: &StagingRing, bytes: usize, has_space: impl FnOnce() -> bool) -> LogAdmission {
+        if bytes > ring.max_record_len() as usize {
+            LogAdmission::Oversized
+        } else if !ring.would_fit(bytes) {
+            LogAdmission::Full
+        } else if has_space() {
+            LogAdmission::Fits
+        } else {
+            LogAdmission::NoSpace
+        }
+    }
+}
+
+impl<F: SegmentFs> DurableCell<F> {
+    /// The one admission of a durable write whose effects encode to at most
+    /// `bytes`. On `Fits` the writer stages in this same poll, so nothing
+    /// admitted before the log ran out of space is staged after it.
+    pub fn admit(&self, bytes: usize) -> LogAdmission {
+        LogAdmission::judge(&self.staging, bytes, || !self.rotor.space_exhausted())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use inf_log::{LogGeometry, StagingConfig};
+
+    use super::*;
+
+    const RING_BYTES: u32 = 64 << 10;
+    /// What a sealed frame adds to its records: a 40-byte header and a 4-byte
+    /// trailer (record format v1).
+    const FRAMING_BYTES: usize = 44;
+
+    /// A ring whose staging buffer holds `staged` record bytes.
+    fn ring(staged: usize) -> StagingRing {
+        let geometry = LogGeometry::with_staging(StagingConfig::with_capacity(RING_BYTES));
+        let mut ring = StagingRing::new(geometry.expect("a legal ring"));
+        if staged > 0 {
+            let value = vec![b'v'; staged];
+            let effect = |len: usize| MutationEffect::StringSet {
+                ns: NsId(16),
+                key: b"k",
+                value: &value[..len],
+            };
+            let len = (0..staged).rev().find(|&len| effect(len).encoded_len() == staged);
+            ring.stage(&effect(len.expect("a value of that record"))).expect("an empty ring");
+        }
+        assert_eq!(ring.staged_bytes() as usize, staged, "the fixture's builder");
+        ring
+    }
+
+    /// Every crossing of the ring's two bounds, with the space and without:
+    /// the ring is judged first, and only what it takes reads the space.
+    #[test]
+    fn the_first_arm_that_holds_is_the_answer() {
+        let empty = RING_BYTES as usize - FRAMING_BYTES;
+        for staged in [0, 200, empty - 1, empty] {
+            let ring = ring(staged);
+            let left = empty - staged;
+            let sizes = [0, 1, left.saturating_sub(1), left, left + 1, empty - 1, empty, empty + 1];
+            for bytes in sizes.into_iter().chain([u32::MAX as usize, usize::MAX]) {
+                for space in [true, false] {
+                    let want = match (bytes > empty, bytes > left, space) {
+                        (true, _, _) => LogAdmission::Oversized,
+                        (false, true, _) => LogAdmission::Full,
+                        (false, false, false) => LogAdmission::NoSpace,
+                        (false, false, true) => LogAdmission::Fits,
+                    };
+                    let mut asked = false;
+                    let got = LogAdmission::judge(&ring, bytes, || {
+                        asked = true;
+                        space
+                    });
+                    assert_eq!(got, want, "{bytes} bytes over {staged} staged, space {space}");
+                    assert_eq!(asked, bytes <= left, "the space is asked last: {bytes} bytes");
+                }
+            }
+        }
+    }
+}

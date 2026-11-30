@@ -175,7 +175,7 @@ fn durable_full_fits(cx: &ConnCx, key: &[u8], idoc: &[u8]) -> Result<(), ReplyEr
         return Err(ReplyError::Line("ERR document too large for durable log staging"));
     }
     if full.saturating_add(expiry) > admission.budget {
-        // Counted with the owner-side `would_fit` refusals
+        // Counted with the owner-side admission refusals
         // (`log_admission_busy`): same typed reply, same
         // invisible-to-staging pre-check shape.
         cx.node.log_admission_busy.set(cx.node.log_admission_busy.get() + 1);
