@@ -192,8 +192,9 @@ and changes nothing: no partial match set is served, and `INFO` counts the
 refusal in `json_path_walks_refused`. The limit is a ceiling that no build or
 configuration raises. Every path and every key a command names on that cell
 spends it together. A `JSON.MGET` whose keys lie on several cells spends one
-limit on each, so whether it is refused depends on how its keys spread.
-Replaying the log refuses nothing.
+limit on each, so whether it is refused depends on how its keys spread. A
+write the log holds is replayed whatever its walk charges. A walk does not
+yield: it ends, or it is refused.
 
 Short paths that pass it: six nested `..name` over a 40-deep object; six
 nested 16-member unions over a 40-deep nest; one `..` over about 1.4 million
