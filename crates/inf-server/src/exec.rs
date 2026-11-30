@@ -253,11 +253,13 @@ pub struct NodeState {
     pub pubsub_delivered: Cell<u64>,
     pub cob_disconnections: Cell<u64>,
     /// Subscribe-family commands the pump's barrier held behind a reply
-    /// owed before them, one count a command (ADR-0218 D1).
-    pub pubsub_barrier_holds: Cell<u64>,
+    /// owed before them, one count a command (ADR-0218 D1; cell scope, the
+    /// node's sum is the board's).
+    pub pubsub_barrier_holds_cell: Cell<u64>,
     /// Publishes delivered on this cell that met a subscription not yet
-    /// confirmed, which each is ordered before (ADR-0218 D1).
-    pub pubsub_reserved_skips: Cell<u64>,
+    /// confirmed, which each is ordered before (ADR-0218 D1; cell scope, the
+    /// node's sum is the board's).
+    pub pubsub_reserved_skips_cell: Cell<u64>,
     /// The work this cell parks for its peers (ADR-0177 D6; cell scope,
     /// `# Tripwires`): the lengths, not the capacities, of the request and
     /// reply bytes behind the entries now in the three per-origin deques
@@ -625,6 +627,8 @@ pub(crate) fn memory_gauges_of(
         doc_path_cache_bytes: report.doc_path_cache_bytes,
         idx_tree_bytes: report.idx_tree_bytes,
         idx_slack_bytes: report.idx_slack_bytes,
+        pubsub_barrier_holds: node.pubsub_barrier_holds_cell.get(),
+        pubsub_reserved_skips: node.pubsub_reserved_skips_cell.get(),
         db_keys,
         db_expires,
     }

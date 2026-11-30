@@ -741,7 +741,7 @@ fn deliver_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) -> (i64, Option<SelfFrames>) {
     let mut delivered: i64 = 0;
     if shared.pubsub.borrow().meets_reserved(channel) {
-        let skips = &shared.node.pubsub_reserved_skips;
+        let skips = &shared.node.pubsub_reserved_skips_cell;
         skips.set(skips.get() + 1);
     }
     // The publisher's own frames, held back to follow the publish reply:

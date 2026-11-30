@@ -609,7 +609,7 @@ impl<'w> Drained<'w> {
 /// Counts a subscribe-family command the barrier held (ADR-0218 D1).
 fn note_barrier_hold(node: &NodeInfo, held: &OwnedCmd) {
     if lookup(held.arg(0)).is_some_and(|meta| pubsub::subscribe_family(meta.id).is_some()) {
-        node.pubsub_barrier_holds.set(node.pubsub_barrier_holds.get() + 1);
+        node.pubsub_barrier_holds_cell.set(node.pubsub_barrier_holds_cell.get() + 1);
     }
 }
 

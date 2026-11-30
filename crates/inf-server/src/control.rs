@@ -967,6 +967,10 @@ pub struct MemoryGauges {
     /// Index-tree domains (M4.5-S03, ADR-0216 D12 — L5).
     pub idx_tree_bytes: u64,
     pub idx_slack_bytes: u64,
+    /// ADR-0218 D12's counters, which `INFO stats` reports for the node: they
+    /// ride the publication each cell already makes.
+    pub pubsub_barrier_holds: u64,
+    pub pubsub_reserved_skips: u64,
     /// Per-db live keys and keys with a deadline (ADR-0122 A2): the
     /// `# Keyspace` fold, so `INFO keyspace` counts what `DBSIZE` counts.
     pub db_keys: [u64; inf_store::DEFAULT_DBS],
@@ -992,6 +996,8 @@ pub struct MemorySlot {
     doc_path_cache_bytes: AtomicU64,
     idx_tree_bytes: AtomicU64,
     idx_slack_bytes: AtomicU64,
+    pubsub_barrier_holds: AtomicU64,
+    pubsub_reserved_skips: AtomicU64,
     db_keys: [AtomicU64; inf_store::DEFAULT_DBS],
     db_expires: [AtomicU64; inf_store::DEFAULT_DBS],
 }
@@ -1010,6 +1016,8 @@ impl MemorySlot {
         self.doc_path_cache_bytes.store(g.doc_path_cache_bytes, Ordering::Relaxed);
         self.idx_tree_bytes.store(g.idx_tree_bytes, Ordering::Relaxed);
         self.idx_slack_bytes.store(g.idx_slack_bytes, Ordering::Relaxed);
+        self.pubsub_barrier_holds.store(g.pubsub_barrier_holds, Ordering::Relaxed);
+        self.pubsub_reserved_skips.store(g.pubsub_reserved_skips, Ordering::Relaxed);
         for (slot, v) in self.db_keys.iter().zip(g.db_keys) {
             slot.store(v, Ordering::Relaxed);
         }
@@ -1032,6 +1040,8 @@ impl MemorySlot {
             doc_path_cache_bytes: self.doc_path_cache_bytes.load(Ordering::Relaxed),
             idx_tree_bytes: self.idx_tree_bytes.load(Ordering::Relaxed),
             idx_slack_bytes: self.idx_slack_bytes.load(Ordering::Relaxed),
+            pubsub_barrier_holds: self.pubsub_barrier_holds.load(Ordering::Relaxed),
+            pubsub_reserved_skips: self.pubsub_reserved_skips.load(Ordering::Relaxed),
             db_keys: core::array::from_fn(|i| self.db_keys[i].load(Ordering::Relaxed)),
             db_expires: core::array::from_fn(|i| self.db_expires[i].load(Ordering::Relaxed)),
         }
@@ -1081,6 +1091,8 @@ impl MemoryBoard {
             t.doc_path_cache_bytes += g.doc_path_cache_bytes;
             t.idx_tree_bytes += g.idx_tree_bytes;
             t.idx_slack_bytes += g.idx_slack_bytes;
+            t.pubsub_barrier_holds += g.pubsub_barrier_holds;
+            t.pubsub_reserved_skips += g.pubsub_reserved_skips;
             for (sum, v) in t.db_keys.iter_mut().zip(g.db_keys) {
                 *sum += v;
             }

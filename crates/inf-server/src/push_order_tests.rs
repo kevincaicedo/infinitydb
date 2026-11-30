@@ -95,12 +95,12 @@ fn bulk(part: &[u8]) -> String {
 
 /// The subscribe-family commands the barrier held on the subscriber's cell.
 fn barrier_holds(rig: &Rig) -> u64 {
-    rig.cells[NEAR].plane.shared.node.pubsub_barrier_holds.get()
+    rig.cells[NEAR].plane.shared.node.pubsub_barrier_holds_cell.get()
 }
 
 /// The publishes that met a subscription not yet confirmed on the subscriber's cell.
 fn reserved_skips(rig: &Rig) -> u64 {
-    rig.cells[NEAR].plane.shared.node.pubsub_reserved_skips.get()
+    rig.cells[NEAR].plane.shared.node.pubsub_reserved_skips_cell.get()
 }
 
 /// What every cell's lists, reserved sets and counts hold.
