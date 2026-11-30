@@ -258,7 +258,7 @@ fn a_push_to_a_confirmed_subscription_precedes_a_later_frozen_get() {
         let count = exchange(&mut rig, &mut publisher, &[&[b"PUBLISH", &ch, b"during"]]);
         assert_eq!(count, ":1\r\n");
         let pushed = a.taken(&rig);
-        assert_eq!(pushed, a.message(&ch, b"during"));
+        assert_eq!(pushed, a.message(&ch, b"during"), "order.no_hold: written at once");
         rig.freeze(OWNER, false);
         rig.rounds(SETTLE_ROUNDS);
         let thawed = a.taken(&rig);
@@ -274,7 +274,8 @@ fn a_subscriber_reads_its_own_publish_after_the_count() {
     let mut a = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
     let ch = rig.key_on(1, "ch");
     let read = exchange(&mut rig, &mut a, &[&[b"SUBSCRIBE", &ch], &[b"PUBLISH", &ch, b"self"]]);
-    assert_eq!(read, a.confirmed("subscribe", &ch, 1) + ":1\r\n" + &a.message(&ch, b"self"));
+    let want = a.confirmed("subscribe", &ch, 1) + ":1\r\n" + &a.message(&ch, b"self");
+    assert_eq!(read, want, "order.self_after_reply: the own frame follows its count");
 }
 
 /// `PSUBSCRIBE *` as the window's last command, behind 255 owed replies, with a publish a round
@@ -679,5 +680,95 @@ fn a_bare_unsubscribe_ends_every_name_amid_publishes() {
             assert!(counted > 0, "engagement: the name received before it was left");
             assert!(!after.contains(&message), "a push for {name:?} follows its unsubscribe");
         }
+    }
+}
+
+/// `GET k` + `SUBSCRIBE ch` while the key's owner is frozen, the channel's owner running: the
+/// delta's ack comes first, and the replies leave in command order nonetheless.
+#[test]
+fn replies_and_confirmations_leave_in_command_order() {
+    for proto in [Protocol::Resp2, Protocol::Resp3] {
+        let (mut rig, mut a, _, key, ch) = blocked_get_node(proto, 2);
+        rig.freeze(OWNER, true);
+        let held = exchange(&mut rig, &mut a, &[&[b"GET", &key], &[b"SUBSCRIBE", &ch]]);
+        assert_eq!(held, "", "wire.reply_order: no confirmation precedes the GET's reply");
+        rig.freeze(OWNER, false);
+        rig.rounds(SETTLE_ROUNDS);
+        let thawed = a.taken(&rig);
+        assert_eq!(thawed, a.nil() + &a.confirmed("subscribe", &ch, 1));
+    }
+}
+
+/// A `GET` + `SUBSCRIBE ch` on a cell whose other subscriber already bears `ch`, so no delta is
+/// sent and none is awaited, with two publishes to the subscriber it joins.
+#[test]
+fn a_subscription_that_sends_no_delta_is_answered() {
+    for proto in [Protocol::Resp2, Protocol::Resp3] {
+        let (mut rig, mut a, mut publisher, key, ch) = blocked_get_node(proto, 2);
+        let mut other = Client::connect(&mut rig, NEAR, 102, proto);
+        let entered = exchange(&mut rig, &mut other, &[&[b"SUBSCRIBE", &ch]]);
+        assert_eq!(entered, other.confirmed("subscribe", &ch, 1));
+        let read = exchange(&mut rig, &mut a, &[&[b"GET", &key], &[b"SUBSCRIBE", &ch]]);
+        let want = a.nil() + &a.confirmed("subscribe", &ch, 1);
+        assert_eq!(read, want, "wire.complete: every command is answered");
+        let counts = exchange(&mut rig, &mut publisher, &[&[b"PUBLISH", &ch, b"both"]]);
+        assert_eq!(counts, ":2\r\n");
+        let (first, second) = (a.taken(&rig), other.taken(&rig));
+        assert_eq!((&first, &second), (&a.message(&ch, b"both"), &other.message(&ch, b"both")));
+    }
+}
+
+/// A `SUBSCRIBE` of more names than the connection's delta window while their owner is frozen, and
+/// a publish the owner runs, as it thaws, before the last name's delta is sent: it reaches the
+/// subscriber if that name's confirmation is on its wire.
+#[test]
+fn a_publish_run_after_a_confirmation_reaches_the_subscriber() {
+    const NAMES: usize = 2 * crate::limits::GATE_UNITS_PER_CONN_TASK as usize;
+    for proto in [Protocol::Resp2, Protocol::Resp3] {
+        let mut rig = Rig::new(2);
+        let mut a = Client::connect(&mut rig, NEAR, 100, proto);
+        let mut publisher = Client::connect(&mut rig, OWNER, 101, Protocol::Resp2);
+        let names = rig.keys_on(1, "n", NAMES);
+        let last = names.last().expect("a name");
+        rig.freeze(OWNER, true);
+        let mut subscribe: Vec<&[u8]> = vec![b"SUBSCRIBE"];
+        subscribe.extend(names.iter().map(Vec::as_slice));
+        let window = exchange(&mut rig, &mut a, &[&subscribe]);
+        let confirmed = window.contains(&a.confirmed("subscribe", last, NAMES));
+        rig.freeze(OWNER, false);
+        let early = exchange(&mut rig, &mut publisher, &[&[b"PUBLISH", last, b"early"]]);
+        rig.rounds(SETTLE_ROUNDS);
+        let reached = a.taken(&rig).contains(&a.message(last, b"early"));
+        assert!(
+            reached || !confirmed,
+            "order.reach_after_confirm: a publish run after the confirmation (read {early:?})"
+        );
+        assert_eq!(early, ":0\r\n", "engagement: the publish ran before the last name's delta");
+        assert_eq!(window, "", "engagement: the command waits on its deltas");
+        let late = exchange(&mut rig, &mut publisher, &[&[b"PUBLISH", last, b"late"]]);
+        assert_eq!(late, ":1\r\n");
+        let delivered = a.taken(&rig);
+        assert_eq!(delivered, a.message(last, b"late"));
+    }
+}
+
+/// Subscribed to two names of one owner, an `UNSUBSCRIBE` of one: the other's publishes go on
+/// reaching the subscriber.
+#[test]
+fn an_unsubscribe_leaves_the_connections_other_name_reached() {
+    for proto in [Protocol::Resp2, Protocol::Resp3] {
+        let mut rig = Rig::new(2);
+        let mut a = Client::connect(&mut rig, NEAR, 100, proto);
+        let mut publisher = Client::connect(&mut rig, OWNER, 101, Protocol::Resp2);
+        let (n, m) = (rig.key_on(1, "n"), rig.key_on(1, "m"));
+        let entered = exchange(&mut rig, &mut a, &[&[b"SUBSCRIBE", &m], &[b"SUBSCRIBE", &n]]);
+        assert_eq!(entered, a.confirmed("subscribe", &m, 1) + &a.confirmed("subscribe", &n, 2));
+        let left = exchange(&mut rig, &mut a, &[&[b"UNSUBSCRIBE", &n]]);
+        assert_eq!(left, a.confirmed("unsubscribe", &n, 1));
+        let count = exchange(&mut rig, &mut publisher, &[&[b"PUBLISH", &m, b"kept"]]);
+        let delivered = a.taken(&rig);
+        let reach = "order.reach_after_confirm: a publish run after the confirmation";
+        assert_eq!(delivered, a.message(&m, b"kept"), "{reach} (read {count:?})");
+        assert_eq!(count, ":1\r\n");
     }
 }

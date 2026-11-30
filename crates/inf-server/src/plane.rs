@@ -82,7 +82,14 @@ mod dispatch;
 mod fabric;
 mod ns_ddl;
 mod publish;
+// The subscribe family's canaries that are another order of its steps.
 mod pumps;
+#[cfg(any(
+    inf_canary_push_confirm_before_ack,
+    inf_canary_push_effective_at_dispatch,
+    inf_canary_push_unsub_at_dispatch
+))]
+mod push_plants;
 mod scatter;
 #[cfg(test)]
 #[path = "seed_tests.rs"]

@@ -159,6 +159,9 @@ pub(super) struct Link {
     /// for every connection that is not a self-subscribed publisher.
     /// Written by [`Conn::stash_self_push`].
     self_push: Vec<(u64, Vec<u8>)>,
+    /// Canary: the pushes held behind the replies the pump owes.
+    #[cfg(inf_canary_push_hold_behind_pending)]
+    held_push: Vec<OwnedReply>,
 }
 
 impl Link {
@@ -171,6 +174,8 @@ impl Link {
             cob_kill_sent: false,
             last_active_ms: now_ms,
             self_push: Vec::new(),
+            #[cfg(inf_canary_push_hold_behind_pending)]
+            held_push: Vec::new(),
         }
     }
 
@@ -452,6 +457,10 @@ impl Conn {
         match self.link_mut() {
             Some(link) => {
                 link.out.emit(reply);
+                #[cfg(inf_canary_push_hold_behind_pending)]
+                for held in core::mem::take(&mut link.held_push) {
+                    link.out.emit(&held);
+                }
                 Emitted::Written
             }
             None => Emitted::Dropped,
@@ -559,6 +568,14 @@ impl Conn {
         let proto = self.cx.proto;
         match &mut self.slot {
             ConnSlot::Active { link, .. } => {
+                // Canary: the push waits behind the replies the pump owes.
+                #[cfg(inf_canary_push_hold_behind_pending)]
+                if !self.pump_parked {
+                    let mut held = OpenReply::new(Vec::new());
+                    write(held.reply(), proto);
+                    link.held_push.push(held.finish());
+                    return Some(link);
+                }
                 write(link.out.open(), proto);
                 Some(link)
             }
@@ -869,6 +886,8 @@ impl Conn {
             cob_kill_sent: _,
             last_active_ms,
             self_push: _,
+            #[cfg(inf_canary_push_hold_behind_pending)]
+                held_push: _,
         } = link;
         let stalled = clock.now < clock.stall_end;
         let unoffered = !out.is_empty() && !*send_inflight;

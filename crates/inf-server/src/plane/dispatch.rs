@@ -570,6 +570,8 @@ fn quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 fn is_conn_state(owned: &OwnedCmd) -> bool {
     lookup(owned.arg(0)).is_some_and(|m| match m.id {
         CommandId::Hello | CommandId::Select => true,
+        // Canaries: the subscribe family off the barrier.
+        #[cfg(not(any(inf_canary_push_effective_at_dispatch, inf_canary_push_no_barrier)))]
         CommandId::Subscribe
         | CommandId::Psubscribe
         | CommandId::Unsubscribe
@@ -595,12 +597,15 @@ impl<'w> Drained<'w> {
     /// `None` over a window that owes a reply, where the barrier holds the
     /// command, and for a command it does not hold.
     fn mint(owned: &OwnedCmd, window: &'w mut [PendingReply<'_>]) -> Option<Drained<'w>> {
-        let drained = is_conn_state(owned) && window.is_empty();
+        // Canary: a receipt whatever the window owes.
+        let drained =
+            cfg!(inf_canary_push_no_barrier) || (is_conn_state(owned) && window.is_empty());
         drained.then_some(Drained { window: core::marker::PhantomData })
     }
 
-    /// A receipt for a registry with no pump above it.
-    #[cfg(test)]
+    /// A receipt for a registry with no pump above it, or for a canary that
+    /// subscribes outside the barrier.
+    #[cfg(any(test, inf_canary_push_effective_at_dispatch))]
     pub(crate) fn over_no_window() -> Drained<'static> {
         Drained { window: core::marker::PhantomData }
     }
@@ -1109,13 +1114,41 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
     let owner_of = |k: &[u8]| shared.router.cell_of(SlotRouter::slot_of(k));
     match meta {
         Some(meta) if well_formed && pubsub::is_plane_pubsub(meta.id) => {
+            // Canary: the command takes effect at its dispatch, and its
+            // confirmation waits for its turn in the window.
+            #[cfg(inf_canary_push_effective_at_dispatch)]
+            if let Some((verb, kind)) = pubsub::subscribe_family(meta.id) {
+                let step = (verb, kind, &argv[1..]);
+                return push_plants::effective_at_dispatch(shared, units, key, step, pending).await;
+            }
             if let Some((verb, kind)) = pubsub::subscribe_family(meta.id)
                 && let Some(drained) = Drained::mint(owned, pending.make_contiguous())
             {
                 return match verb {
+                    // Canary: confirmed ahead of its deltas.
+                    #[cfg(inf_canary_push_confirm_before_ack)]
+                    SubVerb::Subscribe => {
+                        push_plants::confirm_before_ack(
+                            shared,
+                            units,
+                            key,
+                            kind,
+                            &argv[1..],
+                            drained,
+                        )
+                        .await
+                    }
+                    #[cfg(not(inf_canary_push_confirm_before_ack))]
                     SubVerb::Subscribe => {
                         subscribe(shared, units, key, kind, &argv[1..], drained).await
                     }
+                    // Canary: out of the lists at its dispatch, confirmed
+                    // behind its deltas' acks.
+                    #[cfg(inf_canary_push_unsub_at_dispatch)]
+                    SubVerb::Unsubscribe => {
+                        push_plants::unsub_at_dispatch(shared, units, key, kind, &argv[1..]).await
+                    }
+                    #[cfg(not(inf_canary_push_unsub_at_dispatch))]
                     SubVerb::Unsubscribe => {
                         unsubscribe(shared, units, key, kind, &argv[1..], drained).await
                     }

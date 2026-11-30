@@ -516,7 +516,12 @@ impl<K: Copy + Eq> PubSubCell<K> {
         let mut billed = 0;
         let reserve = |name: Vec<u8>| {
             let first = !local.bears(&name);
-            billed += enter(&mut local.reserved, &name, conn);
+            // Canary: a delivery target from its dispatch.
+            #[cfg(inf_canary_push_confirm_queued)]
+            let set = &mut local.receiving;
+            #[cfg(not(inf_canary_push_confirm_queued))]
+            let set = &mut local.reserved;
+            billed += enter(set, &name, conn);
             ReservedName { name, first }
         };
         let names = names.into_iter().map(reserve).collect();
@@ -529,6 +534,8 @@ impl<K: Copy + Eq> PubSubCell<K> {
     /// barrier's receipt says the connection is owed no earlier reply.
     pub(crate) fn commit(&mut self, reservation: Reservation<K>, _: &Drained<'_>) {
         let Reservation { kind, conn, names } = reservation;
+        // Canary: the lists hold the names since their dispatch.
+        let names = if cfg!(inf_canary_push_confirm_queued) { Vec::new() } else { names };
         for ReservedName { name, first: _ } in names {
             let local = self.names_mut(kind);
             let freed = withdraw(&mut local.reserved, &name, conn);
@@ -593,6 +600,11 @@ impl<K: Copy + Eq> PubSubCell<K> {
     /// transition when this cell is the owner / for its own pattern slot).
     pub(crate) fn apply_delta(&mut self, kind: SubKind, name: &[u8], cell: u16, delta: i32) {
         let cells = self.cells;
+        // Canary: a channel's 1→0 leaves the cell bearing no channel.
+        #[cfg(inf_canary_push_unsub_drops_cell)]
+        if kind == SubKind::Channel && delta < 0 {
+            self.owned.values_mut().for_each(|counts| counts[usize::from(cell)] = 0);
+        }
         let map = match kind {
             SubKind::Channel => &mut self.owned,
             SubKind::Pattern => &mut self.patterns,

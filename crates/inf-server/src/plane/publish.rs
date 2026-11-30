@@ -29,6 +29,11 @@ pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clo
     let frames = frames.finish();
     let added = changes.into_iter().filter(|(_, added)| *added).map(|(name, _)| name).collect();
     let reservation = shared.pubsub.borrow_mut().reserve(kind, added, key);
+    // Canary: an ack awaited that no delta asked for.
+    #[cfg(inf_canary_push_await_without_delta)]
+    if reservation.transitions().next().is_none() {
+        core::future::pending::<()>().await;
+    }
     let mut legs = Legs::new();
     for name in reservation.transitions() {
         send_sub_delta(shared, units, kind, name, 1, &mut legs).await;
@@ -657,8 +662,11 @@ pub(super) fn handle_pubsub_apply<O: PlaneObserver + 'static, F: SegmentFs + Clo
         // into its stash instead of its output, still counted; the
         // pump emits them right after that publish's reply.
         let tag = (argv.len() == 5).then(|| parse_publisher_tag(argv[3], argv[4])).flatten();
+        // Canary: the tag unread, so the publisher's own frames are written
+        // like any subscriber's.
+        let own = if cfg!(inf_canary_push_self_direct) { None } else { tag };
         let (delivered, self_frames) =
-            deliver_local(shared, argv[1], argv[2], tag.map(|(conn, _)| conn));
+            deliver_local(shared, argv[1], argv[2], own.map(|(conn, _)| conn));
         if let (Some((_, seq)), Some(SelfFrames { target, frames })) = (tag, self_frames) {
             let frames = frames.finish().into_bytes();
             let dropped =
