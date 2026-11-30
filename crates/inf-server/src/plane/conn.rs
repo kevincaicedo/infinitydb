@@ -129,6 +129,26 @@ pub(super) enum ConnSlot {
     Draining { by: ClosedBy },
 }
 
+impl ConnSlot {
+    fn link_mut(&mut self) -> Option<&mut Link> {
+        match self {
+            ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => Some(link),
+            ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => None,
+        }
+    }
+
+    /// The link a confirmation is written into: a flushing slot sends what
+    /// it owes (ADR-0196), a confirmation like any reply.
+    fn confirm_link(&mut self) -> Option<&mut Link> {
+        // Canary: a flushing slot's confirmation is dropped.
+        #[cfg(inf_canary_push_flushing_confirm_dropped)]
+        if let ConnSlot::Flushing { .. } = self {
+            return None;
+        }
+        self.link_mut()
+    }
+}
+
 /// What a slot that can still send holds: the descriptor, the staged
 /// replies and the inputs of the output cap and of `timeout`.
 pub(super) struct Link {
@@ -540,10 +560,7 @@ impl Conn {
 
     /// The descriptor and staged output of a slot that can still send.
     pub(super) fn link_mut(&mut self) -> Option<&mut Link> {
-        match &mut self.slot {
-            ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => Some(link),
-            ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => None,
-        }
+        self.slot.link_mut()
     }
 
     /// The pump's emit: `Written` where `out` lives, else `Dropped`.
@@ -576,17 +593,16 @@ impl Conn {
         match step {
             ConfirmStep::Subscribe { reservation, frames } => {
                 registry.commit(reservation, permit);
-                (self.emit(frames), SubNotes::new())
+                match self.slot.confirm_link() {
+                    Some(_) => (self.emit(frames), SubNotes::new()),
+                    None => (Emitted::Dropped, SubNotes::new()),
+                }
             }
             ConfirmStep::Unsubscribe { key, kind, names } => {
                 let mut dropped = OpenReply::new(Vec::new());
-                let (out, emitted) = match &mut self.slot {
-                    ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => {
-                        (link.out.open(), Emitted::Written)
-                    }
-                    ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => {
-                        (dropped.reply(), Emitted::Dropped)
-                    }
+                let (out, emitted) = match self.slot.confirm_link() {
+                    Some(link) => (link.out.open(), Emitted::Written),
+                    None => (dropped.reply(), Emitted::Dropped),
                 };
                 let mut notes = SubNotes::new();
                 for (name, removed) in pubsub::apply_unsubscribe(names, kind, &mut self.cx, out) {

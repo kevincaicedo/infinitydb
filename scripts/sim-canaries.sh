@@ -1611,6 +1611,8 @@ ordered_rows=(
   "inf_canary_push_effective_at_dispatch crate-test inf-server lib unsubscribe_amid_a_publisher_channel_resp2 no push ordered after the unsubscribe precedes it"
   "inf_canary_push_effective_at_dispatch crate-test inf-server test:node_e2e pipelined_subscribe_behind_a_publish_takes_no_own_frame of 4 legs differ from Redis"
   "inf_canary_push_effective_at_dispatch m45-push-order order.after_earlier"
+  "inf_canary_push_flushing_confirm_dropped crate-test inf-server lib a_half_closed_peer_is_written_the_confirmation_it_waits_for the half-closed peer's confirmation"
+  "inf_canary_push_flushing_confirm_dropped crate-test inf-server lib a_peer_half_closed_inside_its_window_is_written_the_confirmation the half-closed peer's confirmation"
   "inf_canary_push_hold_behind_pending crate-test inf-server lib a_push_to_a_confirmed_subscription_precedes_a_later_frozen_get order.no_hold: written at once"
   "inf_canary_push_hold_behind_pending m45-push-order order.no_hold"
   "inf_canary_push_leave_always_empties crate-test inf-server lib a_transition_is_judged_over_the_list_and_the_reserved_set while B's reservation stands"

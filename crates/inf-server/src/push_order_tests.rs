@@ -794,3 +794,53 @@ fn a_vacant_slots_reservation_ends_at_its_confirm_step() {
     assert_eq!(notes, [(SubKind::Channel, b"n".to_vec(), -1)]);
     assert_eq!(registry.state_bytes(), standing_bytes, "the reservation is released");
 }
+
+/// Nothing of `ch` stands once its subscriber has gone: another cell's client counts none.
+fn assert_unsubscribed(rig: &mut Rig, other: &mut Client, ch: &[u8], leg: &str) {
+    let read = exchange(rig, other, &[&[b"PUBSUB", b"NUMSUB", ch], &[b"PUBLISH", ch, b"late"]]);
+    assert_eq!(read, format!("*2\r\n{}:0\r\n:0\r\n", bulk(ch)), "{leg}");
+    assert_eq!(pubsub_bytes(rig), 0, "{leg}");
+}
+
+/// A peer that half-closes while its command is held behind a frozen owner's `GET` is owed the
+/// command's confirmation, which the flushing slot sends (ADR-0196).
+#[test]
+fn a_half_closed_peer_is_written_the_confirmation_it_waits_for() {
+    for (verb, before, left) in [(&b"SUBSCRIBE"[..], false, 1), (&b"UNSUBSCRIBE"[..], true, 0)] {
+        let leg = String::from_utf8_lossy(verb).to_lowercase();
+        let mut rig = Rig::new(2);
+        let mut a = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+        let mut other = Client::connect(&mut rig, NEAR, 101, Protocol::Resp2);
+        let (key, ch) = (rig.key_on(1, "k"), rig.key_on(1, "ch"));
+        if before {
+            exchange(&mut rig, &mut a, &[&[b"SUBSCRIBE", &ch]]);
+        }
+        rig.freeze(OWNER, true);
+        assert_eq!(exchange(&mut rig, &mut a, &[&[b"GET", &key], &[verb, &ch]]), "", "{leg}");
+        rig.eof(a.cell, a.fd);
+        rig.rounds(SETTLE_ROUNDS);
+        rig.freeze(OWNER, false);
+        rig.rounds(SETTLE_ROUNDS);
+        let confirmed = a.nil() + &a.confirmed(&leg, &ch, left);
+        assert_eq!(a.taken(&rig), confirmed, "the half-closed peer's confirmation: {leg}");
+        assert_unsubscribed(&mut rig, &mut other, &ch, &leg);
+    }
+}
+
+/// The same with the delta in flight: the slot is flushing at the confirm step of a reservation.
+#[test]
+fn a_peer_half_closed_inside_its_window_is_written_the_confirmation() {
+    let mut rig = Rig::new(2);
+    let mut a = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+    let mut other = Client::connect(&mut rig, NEAR, 101, Protocol::Resp2);
+    let ch = rig.key_on(1, "ch");
+    rig.freeze(OWNER, true);
+    assert_eq!(exchange(&mut rig, &mut a, &[&[b"SUBSCRIBE", &ch]]), "");
+    rig.eof(a.cell, a.fd);
+    rig.rounds(SETTLE_ROUNDS);
+    rig.freeze(OWNER, false);
+    rig.rounds(SETTLE_ROUNDS);
+    let confirmed = a.confirmed("subscribe", &ch, 1);
+    assert_eq!(a.taken(&rig), confirmed, "the half-closed peer's confirmation");
+    assert_unsubscribed(&mut rig, &mut other, &ch, "reserved");
+}
