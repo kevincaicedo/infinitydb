@@ -536,6 +536,23 @@ fn replay_delta(pre: &[u8], program: &inf_doc::PathProgram, op: &ApplyOp<'_>, po
     Ok(())
 }
 
+/// A delta whose walk passes 14.6 million entries, three times the meter a
+/// live command spends (ADR-0217 D6), replays: replay's meter cannot refuse a
+/// write the log holds (D7).
+#[test]
+fn a_delta_whose_walk_passes_the_ceiling_replays() {
+    // Forty nested `{"a":…}`, the fifth holding the `zz` the path finds once.
+    let chain = |zz: i64| {
+        let deep = format!("{}{{}}{}", r#"{"a":"#.repeat(35), "}".repeat(35));
+        let fifth = format!(r#"{{"zz":{zz},"a":{deep}}}"#);
+        let text = format!("{}{fifth}{}", r#"{"a":"#.repeat(5), "}".repeat(5));
+        JsonParser::new().parse(text.as_bytes()).expect("fixture")
+    };
+    let program = compile(b"$..a..a..a..a..a..zz").expect("path");
+    replay_delta(&chain(1), &program, &ApplyOp::NumIncrBy(Number::I64(1)), &chain(2))
+        .expect("the delta replays");
+}
+
 fn size_row(body: usize) -> SizeRow {
     let string_len = body - S_DOC_BODY_OVERHEAD;
     let pre = s_doc(string_len - SIZE_ROW_PAYLOAD);

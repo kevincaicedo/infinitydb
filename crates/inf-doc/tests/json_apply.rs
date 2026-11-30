@@ -996,6 +996,52 @@ fn arrtrim_overlapping_sites_pin_snapshot_semantics() {
     assert_eq!(json, r#"[[[null]]]"#);
 }
 
+/// Sites inside an earlier site's edit (ADR-0217 D9): each keeps the verdict
+/// it has planned alone, and the document is the outer edits'. `CLEAR`'s and
+/// `DEL`'s counts are their replies.
+#[test]
+fn contained_sites_keep_their_verdicts_and_the_outer_edits_document() {
+    let doc = r#"{"a":{"b":1,"c":[2,{"e":3}]},"d":0,"f":"s"}"#;
+    let (json, outcome) = applied_json(doc, "$..*", &ApplyOp::Clear);
+    assert_eq!(json, r#"{"a":{},"d":0,"f":"s"}"#);
+    assert_eq!(outcome.applied, 6);
+    let (json, outcome) = applied_json(doc, "$..*", &ApplyOp::Del);
+    assert_eq!(json, "{}");
+    assert_eq!(outcome.applied, 8);
+    let merged = merge_json(r#"{"a":{"a":{"q":1}}}"#, "$..a", r#"{"z":1}"#);
+    assert_eq!(merged, r#"{"a":{"a":{"q":1},"z":1}}"#);
+}
+
+/// `ARRPOP`'s and `ARRTRIM`'s contained sites: an inner array answers its own
+/// element or kept count from the pre-image, though the outer edit holds it.
+#[test]
+fn contained_array_sites_answer_from_the_pre_image() {
+    let nest = r#"{"x":[[1,2],[3]]}"#;
+    let (json, outcome) = applied_json(nest, "$..*", &ApplyOp::ArrPop { index: -1 });
+    assert_eq!(json, r#"{"x":[[1]]}"#);
+    let bytes = tape_of(nest);
+    let doc = TapeDoc::from_bytes(&bytes).expect("validates");
+    let popped = |result: &MatchResult| match result {
+        MatchResult::Popped(at) => {
+            let mut text = Vec::new();
+            serialize_canonical_into(DocValue::from(doc.value_at(*at as usize)), &mut text);
+            Some(String::from_utf8(text).expect("serializer emits UTF-8"))
+        }
+        other => {
+            assert_eq!(*other, MatchResult::Skipped, "a scalar site");
+            None
+        }
+    };
+    let replies: Vec<Option<String>> = outcome.results.iter().map(popped).collect();
+    let want = [Some("[3]"), Some("2"), Some("3"), None, None, None];
+    assert_eq!(replies, want.map(|text| text.map(String::from)));
+
+    let (json, outcome) = applied_json(nest, "$..*", &ApplyOp::ArrTrim { start: 0, stop: 0 });
+    assert_eq!(json, r#"{"x":[[1,2]]}"#);
+    let (kept, skipped) = (MatchResult::Len(1), MatchResult::Skipped);
+    assert_eq!(outcome.results, vec![kept, kept, kept, skipped, skipped, skipped]);
+}
+
 #[test]
 fn merge_of_empty_patch_is_a_no_op() {
     let patch_doc = tape_of("{}");
