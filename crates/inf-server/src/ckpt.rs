@@ -542,6 +542,12 @@ impl<F: SegmentFs> CkptCell<F> {
         Ok(())
     }
 
+    /// Canary: whether a stream's footer is still to be pushed.
+    #[cfg(inf_canary_stage_past_footer)]
+    pub fn walks(&self) -> bool {
+        matches!(&self.phase, CkptPhase::Stream(stream) if stream.finish == Finish::Streaming)
+    }
+
     /// The stream is whole and durable: its publication is owed.
     pub fn finished(&self) -> bool {
         match &self.phase {

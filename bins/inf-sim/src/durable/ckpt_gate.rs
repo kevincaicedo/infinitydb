@@ -231,6 +231,10 @@ struct Run {
     vanished: Vec<Vec<u8>>,
     /// The leg's own failed clauses.
     failed: Vec<String>,
+    /// Effects the canary staged past the watched walk's footer: its
+    /// engagement.
+    #[cfg(inf_canary_stage_past_footer)]
+    past_footer: u64,
 }
 
 impl Run {
@@ -271,11 +275,17 @@ impl Run {
 fn sweep(seeds: u64, shape: impl Fn(u64) -> Shape, run: impl Fn(&Shape) -> Run) {
     let (mut red, mut engaged, mut past) = (Vec::new(), 0u64, 0u64);
     let (mut broken, mut vanished) = (0u64, 0u64);
+    #[cfg(inf_canary_stage_past_footer)]
+    let mut held = 0u64;
     for seed in 0..seeds {
         let shape = shape(seed);
         let run = run(&shape);
         engaged += u64::from(run.captured_at_handoff > 0);
         past += u64::from(run.captured_at_commit > 0);
+        #[cfg(inf_canary_stage_past_footer)]
+        {
+            held += run.past_footer;
+        }
         broken += u64::from(run.broken);
         vanished += u64::from(!run.vanished.is_empty());
         if run.red() {
@@ -288,6 +298,8 @@ fn sweep(seeds: u64, shape: impl Fn(u64) -> Shape, run: impl Fn(&Shape) -> Run) 
          swap's commit",
         red.len(),
     );
+    #[cfg(inf_canary_stage_past_footer)]
+    assert!(held > 0, "VACUOUS stage-past-footer: no seed held an effect past a footer");
     assert!(red.is_empty(), "{}", red.join("\n"));
     assert!(
         engaged > 0,
@@ -839,6 +851,8 @@ fn through_cut(
     }
     let written = log.read(&life.disk);
     let durable = below(&written, life.stats().last_durable_lsn);
+    #[cfg(inf_canary_stage_past_footer)]
+    let past_footer = life.stats().effects_past_footer;
     let life = life.cut_and_reboot(shape, observer, 0x9A7E_0003);
     let survived = log.read(&life.disk);
     assert!(survived.len() >= durable, "the device kept the durable log");
@@ -851,6 +865,8 @@ fn through_cut(
         resume: survived.len(),
         durable,
         written: written.len(),
+        #[cfg(inf_canary_stage_past_footer)]
+        past_footer,
         ..Run::default()
     };
     (life, written.into_iter().map(|(_, record)| record).collect(), run)

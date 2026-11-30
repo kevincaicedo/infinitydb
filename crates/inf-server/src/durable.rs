@@ -52,6 +52,8 @@ pub(crate) mod ack_class;
 mod admission;
 mod ckpt;
 mod extent_window;
+#[cfg(inf_canary_stage_past_footer)]
+mod past_footer;
 
 pub(crate) use admission::{LOG_SPACE_ERROR, LogAdmission};
 pub(crate) use ckpt::{DurableThrough, ImageEnd};
@@ -586,6 +588,9 @@ pub struct DurableStats {
     /// Footers pushed, where the canary asks for no sync.
     #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
     pub ckpt_footers: u64,
+    /// Effects the canary staged past the footer of the walk they ran under.
+    #[cfg(inf_canary_stage_past_footer)]
+    pub effects_past_footer: u64,
     /// From a footer's push to its image's end durable, summed.
     pub ckpt_end_sync_ns_sum: u64,
     /// Swaps the gate held, and their waits, named to covered (ADR-0221 D6).
@@ -704,6 +709,9 @@ pub(crate) struct DurableCell<F: SegmentFs> {
     pub staging: StagingRing,
     pub rotor: SegmentRotor<F>,
     pub commit: GroupCommit<F::File>,
+    /// Canary: the effects a walk's polls applied and did not stage.
+    #[cfg(inf_canary_stage_past_footer)]
+    past_footer: past_footer::PastFooter,
     /// Ack gate keyed by durable seq (see module docs).
     pub ack_gate: WatermarkGate,
     /// Wakes pump futures parked on staging backpressure (`StagingFull`)
@@ -883,6 +891,8 @@ impl<F: SegmentFs> DurableCell<F> {
             staging,
             rotor,
             commit: GroupCommit::with_flush_bound(usize::from(flush_bound), census),
+            #[cfg(inf_canary_stage_past_footer)]
+            past_footer: past_footer::PastFooter::default(),
             ack_gate: WatermarkGate::build(ack_seat),
             drained: WaitList::unit(nodes),
             extent_waiters: ExtentWaiters::new(nodes),
@@ -977,6 +987,19 @@ impl<F: SegmentFs> DurableCell<F> {
     /// estimate, so refusal here is an invariant violation, not
     /// backpressure. Returns the record's durable seq.
     pub fn stage(&mut self, effect: &MutationEffect<'_>, class: FsyncClass) -> u64 {
+        // Canary: an effect applied under a walk is staged past its footer.
+        #[cfg(inf_canary_stage_past_footer)]
+        {
+            self.stage_past_footer();
+            if self.hold_past_footer(effect, class) {
+                return self.last_seq;
+            }
+        }
+        self.stage_now(effect, class)
+    }
+
+    /// [`Self::stage`]'s body.
+    fn stage_now(&mut self, effect: &MutationEffect<'_>, class: FsyncClass) -> u64 {
         assert!(!self.failed, "staging into a failed durable cell");
         let _at = self.staging.stage(effect).expect("admission pre-checked by admit");
         self.commit.note_staged(class);
@@ -1040,6 +1063,9 @@ impl<F: SegmentFs> DurableCell<F> {
         if self.failed {
             return;
         }
+        // The poll behind a footer's push, when no write came first.
+        #[cfg(inf_canary_stage_past_footer)]
+        self.stage_past_footer();
         // ADR-0178 D2: one refill per MAINTAIN entry, injected clock.
         self.budget.refill(cx.now);
         // ADR-0178 D5: a pending checkpoint block ages on that clock even
@@ -1918,6 +1944,8 @@ impl<F: SegmentFs> DurableCell<F> {
             ckpt_end_syncs: self.commit.stats().footer_syncs_asked,
             #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
             ckpt_footers: self.ckpt.footers,
+            #[cfg(inf_canary_stage_past_footer)]
+            effects_past_footer: self.past_footer.staged,
             ckpt_marker_reuses: ckpt.marker_reuses,
             ckpt_block_wait_ns_max: ckpt.block_wait_ns_max,
             write_amp_milli_log_checkpoint: write_amp,
