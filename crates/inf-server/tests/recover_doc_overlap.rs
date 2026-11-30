@@ -32,9 +32,9 @@ const LINEAGE_2: DocLineage = match DocLineage::new(2) {
 fn config() -> DurableConfig {
     DurableConfig {
         data_dir: PathBuf::from("data"),
-        // A staging ring no larger than one segment (the harness rule).
+        // A quarter of the segment: two frames and a block fit it (ADR-0221 D3).
         geometry: LogGeometry::new(
-            StagingConfig::with_capacity(1 << 16),
+            StagingConfig::with_capacity(16 << 10),
             SegmentConfig { segment_bytes: 1 << 16, ..Default::default() },
         )
         .expect("the fixture's log geometry"),

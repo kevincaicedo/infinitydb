@@ -1016,6 +1016,11 @@ impl DurableScenario {
         // barrier orders, checkpoints on — the sidecar-commit arm needs
         // a published checkpoint before the lifted tail).
         scenario.lift_regime = seed % 4 == 2;
+        // The lift regime's documents reach 6 KiB, past the 4 KiB ring a
+        // 16 KiB `Direct` segment holds (ADR-0221 D3).
+        if scenario.lift_regime {
+            scenario.segment_bytes = 32 << 10;
+        }
         scenario
     }
 
@@ -2117,21 +2122,11 @@ pub(crate) struct Node {
     pub(crate) hold_retire: u64,
 }
 
-/// One cell's durable configuration for `scenario` (every cell of a node
-/// gets the same one).
-///
-/// The staging ring is `min(4 MiB, segment_bytes)` per buffer, so every
-/// frame it can seal fits one of the scenario's segments (the harness rule,
-/// ADR-0191). A scenario's pair is harness data: a wrong literal fails the
-/// run here, at construction, never as a stop while serving.
-fn durable_config(
-    scenario: &DurableScenario,
-    data_dir: &std::path::Path,
-) -> inf_server::DurableConfig {
-    let staging = inf_server::StagingConfig {
-        capacity_bytes: scenario.segment_bytes.min(inf_log::DEFAULT_STAGING_BYTES),
-        frames_in_flight: scenario.frames_in_flight,
-    };
+/// A scenario's log: its segments, and the largest ring they hold beside the
+/// pool wait and a block, at most 4 MiB per buffer (the harness rule, ADR-0221
+/// D3). A scenario's pair is harness data: a wrong literal fails the run here,
+/// at construction, never as a stop while serving.
+fn log_geometry(scenario: &DurableScenario) -> inf_server::LogGeometry {
     let segment = inf_server::SegmentConfig {
         segment_bytes: scenario.segment_bytes,
         io_mode: scenario.io_mode,
@@ -2139,10 +2134,28 @@ fn durable_config(
         prealloc: scenario.prealloc,
         ..Default::default()
     };
+    let staging = inf_server::StagingConfig {
+        capacity_bytes: inf_log::max_staging_capacity_bytes(segment)
+            .min(inf_log::DEFAULT_STAGING_BYTES),
+        frames_in_flight: scenario.frames_in_flight,
+    };
+    inf_server::LogGeometry::new(staging, segment).expect("a scenario's log geometry")
+}
+
+/// The largest frame `scenario`'s ring seals, as it lies on a segment.
+fn largest_frame_bytes(scenario: &DurableScenario) -> u32 {
+    inf_log::max_sealed_frame_bytes(log_geometry(scenario).staging(), scenario.io_mode)
+}
+
+/// One cell's durable configuration for `scenario` (every cell of a node
+/// gets the same one).
+fn durable_config(
+    scenario: &DurableScenario,
+    data_dir: &std::path::Path,
+) -> inf_server::DurableConfig {
     inf_server::DurableConfig {
         data_dir: data_dir.to_path_buf(),
-        geometry: inf_server::LogGeometry::new(staging, segment)
-            .expect("a scenario's log geometry"),
+        geometry: log_geometry(scenario),
         ckpt: inf_server::CkptConfig {
             interval_bytes: scenario.ckpt_interval_bytes,
             stream_bytes_per_sec: scenario

@@ -31,7 +31,7 @@ fn stamp(seq: u64) -> FrameStamp {
     FrameStamp { epoch: 1, seq, covered_lsn: 0 }
 }
 
-const SEGMENT_BYTES: u32 = 4096;
+const SEGMENT_BYTES: u32 = 16 << 10;
 
 fn cfg() -> SegmentConfig {
     SegmentConfig { segment_bytes: SEGMENT_BYTES, ..Default::default() }

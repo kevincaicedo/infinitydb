@@ -37,11 +37,13 @@ pub fn cfg() -> DurableConfig {
     cfg_with(SegmentConfig { segment_bytes: 1 << 16, ..Default::default() })
 }
 
-/// The fixture's geometry for `segment`: a staging ring no larger than one
-/// segment, `min(4 MiB, segment_bytes)`, so every frame it seals fits (the
-/// harness rule, ADR-0191). A fixture that needs a smaller ring names its own.
+/// The fixture's geometry for `segment`: the largest ring it holds, at most
+/// 4 MiB (the harness rule, ADR-0221 D3). A fixture that needs a smaller ring
+/// names its own.
 pub fn geometry(segment: SegmentConfig) -> LogGeometry {
-    let staging = StagingConfig::with_capacity(segment.segment_bytes.min(DEFAULT_STAGING_BYTES));
+    let staging = StagingConfig::with_capacity(
+        inf_log::max_staging_capacity_bytes(segment).min(DEFAULT_STAGING_BYTES),
+    );
     LogGeometry::new(staging, segment).expect("a fixture's log geometry")
 }
 

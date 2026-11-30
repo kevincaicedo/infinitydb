@@ -130,12 +130,10 @@ fn run_seed(seed: u64) {
     // The real log pipeline on the fault-injectable MemFs.
     let fs = MemFs::new();
     let dirs = create_cell_dirs(&fs, Path::new("/shard-0")).expect("dirs");
-    // A staging ring of one segment's worth (the harness rule, ADR-0191).
-    let geometry = LogGeometry::new(
-        StagingConfig::with_capacity(32 << 10),
-        SegmentConfig { segment_bytes: 32 << 10, ..Default::default() },
-    )
-    .expect("geometry");
+    // The largest ring a 32 KiB segment holds (the harness rule, ADR-0221 D3).
+    let segment = SegmentConfig { segment_bytes: 32 << 10, ..Default::default() };
+    let staging = StagingConfig::with_capacity(inf_log::max_staging_capacity_bytes(segment));
+    let geometry = LogGeometry::new(staging, segment).expect("geometry");
     let mut rotor =
         SegmentRotor::create_fresh(fs.clone(), dirs.log.clone(), geometry).expect("rotor");
     let mut staging = StagingRing::new(geometry);

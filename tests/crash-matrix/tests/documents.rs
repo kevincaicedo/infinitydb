@@ -296,7 +296,7 @@ fn torn_doc_full() {
 
 fn checkpoint_before_segment_truncation() {
     let fixtures = Fixtures::new();
-    let cfg = config(512);
+    let cfg = config(8 << 10);
     let fs = MemFs::new();
     let mut log = LogBuilder::new(fs.clone(), &cfg);
     let full = log.frame(&[fixtures.full(b"doc", 1, &fixtures.v1)], 0);
@@ -305,7 +305,7 @@ fn checkpoint_before_segment_truncation() {
     // Fill only with one overwritable key until the document's old log
     // segment is below the checkpoint floor. Its final image joins the
     // checkpoint, so the fixture remains a valid recovery unit.
-    let filler = vec![b'x'; 220];
+    let filler = vec![b'x'; 1800];
     for _ in 0..8 {
         if log.active_segment() > SegmentId(0) {
             break;

@@ -234,8 +234,8 @@ pub fn workload(name: &str) -> Workload {
         // Fat values + tiny segments: seals, preallocs, rotations.
         "rotation_heavy" => Workload {
             name: "rotation_heavy",
-            segment_bytes: 4 << 10,
-            ops: 160,
+            segment_bytes: 8 << 10,
+            ops: 320,
             value_max: 512,
             ckpts: 0,
         },
@@ -251,16 +251,18 @@ pub fn workload(name: &str) -> Workload {
     }
 }
 
-/// The matrix's geometry for `segment`: a staging ring no larger than one
-/// segment, `min(4 MiB, segment_bytes)`, so every frame it seals fits (the
-/// harness rule, ADR-0191). A row that needs a smaller ring names its own.
+/// The matrix's geometry for `segment`: the largest ring it holds, at most
+/// 4 MiB (the harness rule, ADR-0221 D3). A row that needs a smaller ring
+/// names its own.
 ///
 /// # Panics
 /// If the pair is not a legal log geometry — a wrong literal fails the row
 /// at construction.
 #[must_use]
 pub fn geometry(segment: SegmentConfig) -> LogGeometry {
-    let staging = StagingConfig::with_capacity(segment.segment_bytes.min(DEFAULT_STAGING_BYTES));
+    let staging = StagingConfig::with_capacity(
+        inf_log::max_staging_capacity_bytes(segment).min(DEFAULT_STAGING_BYTES),
+    );
     LogGeometry::new(staging, segment).expect("a crash-matrix log geometry")
 }
 

@@ -382,7 +382,7 @@ fn flush_into_releases_the_lease_when_the_write_fails() {
     fault::disarm_all();
     let fs = MemFs::new();
     // A ring no larger than one segment (the harness rule).
-    let (mut rotor, mut ring, _) = mem_log(&fs, StagingConfig::with_capacity(1 << 20), 1 << 20);
+    let (mut rotor, mut ring, _) = mem_log(&fs, StagingConfig::with_capacity(1 << 20), 4 << 20);
     ring.stage(&MutationEffect::StringSet { ns: NsId(1), key: b"k", value: b"v" }).expect("stage");
     fault::arm(inf_log::fault::LOG_APPEND_SHORT_WRITE, FaultSpec::Nth(1));
     let err = ring.flush_into(&mut rotor, 0).expect_err("the short write fails the append");

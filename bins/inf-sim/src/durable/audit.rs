@@ -770,12 +770,12 @@ pub(super) fn budget_oracles(
         // cut caught between push and submit (`LoopCx::push` queues; the
         // driver drains at the *next* iteration's `submit_and_reap`, and
         // the cut eats that queue by design): at most one op per class
-        // and one op's bytes (a segment for frames, a block for
+        // and one op's bytes (the ring's largest frame, a block for
         // checkpoint and zero-fill), never fewer than the driver saw.
         // The two cold-read classes together match the driver's reads.
         let one_op_bytes = |class: IoClass| -> u64 {
             match class {
-                IoClass::LogFrame => u64::from(scenario.segment_bytes),
+                IoClass::LogFrame => u64::from(super::largest_frame_bytes(scenario)),
                 IoClass::ZeroFill => 256 << 10,
                 IoClass::Checkpoint => ckpt_block as u64,
                 IoClass::BlobWrite

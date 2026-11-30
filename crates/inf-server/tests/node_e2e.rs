@@ -993,15 +993,7 @@ impl Node {
                 if let Some((dir, _catalog, control)) = &boot {
                     let cfg = inf_server::DurableConfig {
                         data_dir: dir.clone(),
-                        geometry: inf_log::LogGeometry::new(
-                            staging.unwrap_or_default(),
-                            inf_log::SegmentConfig {
-                                segment_bytes: 8 << 20, // small: tests rotate
-                                io_mode,
-                                ..Default::default()
-                            },
-                        )
-                        .expect("the node's log geometry"),
+                        geometry: node_geometry(staging.unwrap_or_default(), io_mode),
                         ckpt: ckpt.config(),
                         recover,
                         flush_bound: 1,
@@ -1369,6 +1361,19 @@ type StopHolds = Arc<Vec<std::sync::Mutex<Option<inf_server::StopHold>>>>;
 
 /// A cell's stop phase as one byte, so the cell publishes it without a
 /// lock; 0 is a cell that has not read its phase since the stop began.
+/// A node's log: 8 MiB segments, so tests rotate, and the ring asked for, or
+/// the largest those segments hold where it asks for more (the harness rule,
+/// ADR-0221 D3).
+fn node_geometry(
+    staging: inf_log::StagingConfig,
+    io_mode: inf_log::SegmentIoMode,
+) -> inf_log::LogGeometry {
+    let segment = inf_log::SegmentConfig { segment_bytes: 8 << 20, io_mode, ..Default::default() };
+    let capacity_bytes = staging.capacity_bytes.min(inf_log::max_staging_capacity_bytes(segment));
+    let staging = inf_log::StagingConfig { capacity_bytes, ..staging };
+    inf_log::LogGeometry::new(staging, segment).expect("the node's log geometry")
+}
+
 fn stop_phase_byte(phase: inf_server::StopPhase) -> u8 {
     use inf_server::StopPhase as P;
     match phase {

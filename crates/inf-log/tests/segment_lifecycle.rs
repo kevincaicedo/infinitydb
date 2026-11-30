@@ -20,7 +20,7 @@ use std::path::PathBuf;
 mod rotor_geometry;
 use rotor_geometry::geometry;
 
-const SEGMENT_BYTES: u32 = 4096;
+const SEGMENT_BYTES: u32 = 8192;
 
 /// Canonical v2 stamp for hand-built test frames (epoch 1, covered 0 —
 /// attests nothing). `seq` matters only where a test builds sequential

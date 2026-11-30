@@ -53,6 +53,20 @@ pub const fn max_sealed_frame_bytes(staging: StagingConfig, io_mode: SegmentIoMo
     io_mode.layout().padded_len(staging.capacity_bytes)
 }
 
+/// The largest staging capacity that leaves `segment` room for two of the
+/// ring's largest frames, the pool wait's bound and one block (ADR-0221 D3):
+/// `(S − W − FRAME_ALIGN) / 2`, rounded down to a block under `Direct`,
+/// where a frame is padded to one. Zero for a segment that holds no ring.
+#[must_use]
+pub const fn max_staging_capacity_bytes(segment: SegmentConfig) -> u32 {
+    let kept = segment.pool_wait_bytes().saturating_add(FRAME_ALIGN);
+    let frame_bytes = segment.segment_bytes.saturating_sub(kept) / 2;
+    match segment.io_mode {
+        SegmentIoMode::Buffered => frame_bytes,
+        SegmentIoMode::Direct => frame_bytes - frame_bytes % FRAME_ALIGN,
+    }
+}
+
 /// The log's checked pair (ADR-0191 D1): a staging configuration and a
 /// segment configuration that fit each other. Private fields and one
 /// constructor, [`LogGeometry::new`], so a value of this type is a pair that

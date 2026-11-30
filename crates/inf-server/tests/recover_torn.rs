@@ -23,6 +23,12 @@ use inf_server::{DurableConfig, open_cell_log};
 mod support;
 use support::*;
 
+/// A segment three of [`VALUE`]'s frames fill, beside the largest ring it
+/// holds.
+const SMALL_SEGMENT: u32 = 16 << 10;
+/// The value of the rows that rotate: a frame is a third of a segment.
+static VALUE: [u8; 4900] = [b'v'; 4900];
+
 #[test]
 fn torn_final_frame_recovers_minus_the_torn_frame() {
     let fs = MemFs::new();
@@ -110,7 +116,7 @@ fn interior_corruption_refuses_to_start_naming_segment_and_offset() {
     assert!(msg.contains("validating frame follows"), "names the evidence: {msg}");
 }
 
-/// Twenty one-record frames across several 256-byte segments through the
+/// Twenty one-record frames across several small segments through the
 /// synchronous tier (frames stamp `covered_lsn = 0` — they attest
 /// nothing), then corrupt the `nth` frame of sealed segment 1. Returns
 /// the corrupted frame's base and every frame base in order.
@@ -127,7 +133,7 @@ fn sealed_volume_with_a_corrupt_frame(
     for i in 0..20u32 {
         let key = format!("k:{i}");
         let at = ring
-            .stage(&MutationEffect::StringSet { ns: NS, key: key.as_bytes(), value: b"vvvvvvvv" })
+            .stage(&MutationEffect::StringSet { ns: NS, key: key.as_bytes(), value: &VALUE })
             .expect("stage");
         rotor.maintain(0).expect("maintain");
         let lease = ring.flush_into(&mut rotor, 0).expect("flush").expect("frame");
@@ -155,7 +161,7 @@ fn unattested_hole_in_a_sealed_segment_truncates_and_discards_later_segments() {
     // there, discards every later segment unreplayed, and resumes — the
     // availability refusal ADR-0086 recorded is gone.
     let fs = MemFs::new();
-    let config = cfg_with(SegmentConfig { segment_bytes: 256, ..Default::default() });
+    let config = cfg_with(SegmentConfig { segment_bytes: SMALL_SEGMENT, ..Default::default() });
     let (victim, frame_bases) = sealed_volume_with_a_corrupt_frame(&fs, &config, 1);
     assert!(victim.offset > 0, "a mid-segment hole: the segment keeps its own prefix");
 
@@ -194,7 +200,7 @@ fn unattested_hole_in_a_sealed_segment_truncates_and_discards_later_segments() {
         "first boot saw later segments"
     );
     assert_eq!(stats2.torn_segments_removed, 0, "later segments are already gone");
-    assert_eq!(get(&mut ks2, b"k:0").as_deref(), Some(&b"vvvvvvvv"[..]));
+    assert_eq!(get(&mut ks2, b"k:0").as_deref(), Some(&VALUE[..]));
 }
 
 #[test]
@@ -205,7 +211,7 @@ fn unattested_hole_at_a_sealed_segments_first_frame_resumes_in_the_previous_segm
     // hole's segment is removed like any trailing one (the pristine
     // prealloc invariant, as for a torn tail).
     let fs = MemFs::new();
-    let config = cfg_with(SegmentConfig { segment_bytes: 256, ..Default::default() });
+    let config = cfg_with(SegmentConfig { segment_bytes: SMALL_SEGMENT, ..Default::default() });
     let (victim, frame_bases) = sealed_volume_with_a_corrupt_frame(&fs, &config, 0);
     assert_eq!(victim.offset, 0);
     let previous_end = data_end_of(
@@ -249,12 +255,12 @@ fn attested_hole_in_a_sealed_segment_refuses_to_start() {
     // in a later segment attests coverage past the corrupted one — the
     // device lost covered data, and boot refuses naming segment 1.
     let fs = MemFs::new();
-    let config = cfg_with(SegmentConfig { segment_bytes: 256, ..Default::default() });
+    let config = cfg_with(SegmentConfig { segment_bytes: SMALL_SEGMENT, ..Default::default() });
     let mut log = LogBuilder::new(&fs, &config);
     let mut bases = Vec::new();
     for i in 0..20u32 {
         let key = format!("k:{i}");
-        let (base, _) = log.set_frame(key.as_bytes(), b"vvvvvvvv");
+        let (base, _) = log.set_frame(key.as_bytes(), &VALUE);
         bases.push(base);
     }
     assert!(log.rotor.active_segment().0 >= 2, "the volume must have rotated");
@@ -418,7 +424,7 @@ fn garbage_in_sealed_slack_is_tolerated_and_counted() {
     // It must never fail-stop (that would poison every boot after a
     // benign torn tail) — but it is counted, never silent.
     let fs = MemFs::new();
-    let config = cfg_with(SegmentConfig { segment_bytes: 256, ..Default::default() });
+    let config = cfg_with(SegmentConfig { segment_bytes: SMALL_SEGMENT, ..Default::default() });
     let dirs = create_cell_dirs(&fs, Path::new("data/shard-0")).expect("dirs");
     let mut rotor =
         SegmentRotor::create_fresh(fs.clone(), dirs.log.clone(), config.geometry).expect("rotor");
@@ -427,7 +433,7 @@ fn garbage_in_sealed_slack_is_tolerated_and_counted() {
     for i in 0..12u32 {
         let key = format!("k:{i}");
         let at = ring
-            .stage(&MutationEffect::StringSet { ns: NS, key: key.as_bytes(), value: b"vvvvvvvv" })
+            .stage(&MutationEffect::StringSet { ns: NS, key: key.as_bytes(), value: &VALUE })
             .expect("stage");
         rotor.maintain(0).expect("maintain");
         let lease = ring.flush_into(&mut rotor, 0).expect("flush").expect("frame");
@@ -449,7 +455,7 @@ fn garbage_in_sealed_slack_is_tolerated_and_counted() {
             .expect("sealed-slack remnants must not fail the boot");
     assert_eq!(stats.sealed_slack_remnants, 1, "remnants counted, never silent");
     assert_eq!(stats.torn_truncated_at, None, "the tail itself is clean");
-    assert_eq!(get(&mut ks, b"k:11").as_deref(), Some(&b"vvvvvvvv"[..]));
+    assert_eq!(get(&mut ks, b"k:11").as_deref(), Some(&VALUE[..]));
 }
 
 #[test]
