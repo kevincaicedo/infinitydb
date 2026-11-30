@@ -25,7 +25,8 @@
 //! [`sidecar`] reads an index against its table, [`tiered`] a blob's
 //! reference against its extent: both emitted after the images they must
 //! agree with. [`oversized`] is no checkpoint's: it asks what a tiered write
-//! above an empty staging ring answers.
+//! above an empty staging ring answers. [`space`] runs a checkpoint on a cell
+//! whose log cannot make its next segment.
 //!
 //! Engagement: the walk captured a record the log had not made durable when
 //! the finished `.ick` was handed to the swap. It is read at the hand-off,
@@ -52,6 +53,7 @@ use super::{DurableScenario, MiniClient, Node, TraceObserver, boot, build_disk, 
 
 mod oversized;
 mod sidecar;
+mod space;
 mod tiered;
 
 /// Keys loaded and made durable before the checkpoint begins.

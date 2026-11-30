@@ -918,6 +918,14 @@ rows=(
   # ADR-0221 D3: an ended attempt's marker begins the next while no record
   # follows it. Planted, every attempt stages a marker of its own.
   "inf_canary_ckpt_marker_per_attempt crate-test inf-server lib an_ended_attempts_marker_begins_the_next_until_a_record_follows_it attempt 2"
+  # ADR-0221 D3: nothing is staged past the exhaustion but a begin marker whose
+  # frame has a segment, one a life, behind a ring with room. Planted: the
+  # tiered arms stage on; a document above the ring's estimate reads no space;
+  # each attempt stages a marker; a marker asks the segment alone.
+  "inf_canary_log_writer_ignores_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it tiered SET at the exhaustion answered +OK"
+  "inf_canary_log_doc_skips_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it over the ring's estimate at the exhaustion answered +OK"
+  "inf_canary_ckpt_marker_per_attempt crate-test inf-sim lib a_closed_cell_spends_one_marker_a_life_whatever_its_attempts 1 ended attempts spent 2 markers"
+  "inf_canary_ckpt_marker_skips_ring crate-test inf-sim lib a_begin_waits_for_the_full_buffer_the_exhaustion_is_found_over admission pre-checked: StagingFull"
   # ADR-0199 D1: the sync due is a coverage target. Planted, a tick over a
   # covering entry, once counted covered, owes one byte past the queue: the
   # due a flag kept, which no barrier on a quiet cell discharges.
