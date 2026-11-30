@@ -1792,8 +1792,8 @@ mod view_tests {
         assert_eq!(in_object(walked), (Some(2), 2));
     }
 
-    /// The plan's and the merge's reads spend what their public twins do, on
-    /// both forms.
+    /// The reads a write plans and merges by spend what their public twins
+    /// do, on both forms.
     #[test]
     fn a_located_read_is_charged_as_its_twin() {
         let object = format!(r#"{{"a":1,"{0}y":[2],"{0}x":3}}"#, "k".repeat(99));

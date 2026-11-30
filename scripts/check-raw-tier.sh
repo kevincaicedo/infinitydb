@@ -67,7 +67,7 @@ ALLOWED = {
     "apply.rs::arr_nth_offset", "apply.rs::locate_all", "apply.rs::build_output",
     "apply.rs::array_operand", "apply.rs::check_depth", "apply.rs::apply",
     "apply.rs::merge_absent_document",
-    # the plan's located twins and its copy, each charged
+    # the located twins and the copy a write is planned with, each charged
     "apply.rs::element_range", "apply.rs::member_range", "apply/repl.rs::window",
     # the merge of a patch into nothing, and a patch's root: the request alone
     "merge.rs::merge_absent", "merge.rs::patch_root",

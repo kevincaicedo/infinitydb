@@ -258,7 +258,7 @@ fn patch_root(fragment: &[u8]) -> MatchValue<'_> {
 }
 
 impl<'a> MergePatch<'a> {
-    /// Over a whole canonical fragment (§3.4 R6: plain form, never interned).
+    /// Over a whole canonical fragment: plain form, never interned.
     pub(crate) fn new(fragment: &'a [u8]) -> MergePatch<'a> {
         MergePatch {
             fragment,

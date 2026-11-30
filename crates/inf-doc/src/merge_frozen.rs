@@ -29,7 +29,7 @@ enum Frame {
 }
 
 /// Append `MergePatch(target value at t_at, patch)` to `out` as canonical
-/// body bytes. `patch` is a whole canonical fragment (§3.4 R6 — plain
+/// body bytes. `patch` is a whole canonical fragment (plain
 /// form, never interned); non-object patches replace literally.
 pub(crate) fn merge_value(t_body: &[u8], t_at: usize, patch: &[u8], out: &mut Vec<u8>) {
     if patch[0] != TAG_OBJ {

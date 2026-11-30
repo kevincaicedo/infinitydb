@@ -61,8 +61,8 @@ fn a_replace_past_the_body_cap_is_refused_before_its_bytes_exist() {
     assert!(requested < 8 * MIB, "{requested} bytes requested before the refusal");
 }
 
-/// A string appended to at each of 128 sites: each new string is the plan's
-/// own, refused on the sum before the one past it is built.
+/// A string appended to at each of 128 sites: each new string is planned as
+/// bytes of its own, refused on the sum before the one past it is built.
 #[test]
 fn a_string_append_past_the_body_cap_is_refused_before_its_bytes_exist() {
     let payload = vec![b'x'; 1 << 20];

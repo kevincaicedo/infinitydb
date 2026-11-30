@@ -1579,7 +1579,7 @@ ordered_rows=(
   "inf_canary_path_read_shift crate-test inf-doc lib a_read_keeps_the_places_the_located_walk_does a read's identities are"
   "inf_canary_path_read_shift crate-test inf-doc lib a_read_is_the_located_walk_less_its_paths a read's identities are"
   # ADR-0217 D9: a site inside an earlier planned edit's range is planned no
-  # edit. Planted, no range holds a site, so the plan's own order finds an edit
+  # edit. Planted, no range holds a site, so the order of the edits finds one
   # inside another, and a contained merge builds its bytes into the sum.
   "inf_canary_plan_contained_edits crate-test inf-doc test:json_apply contained_sites_keep_their_verdicts_and_the_outer_edits_document an edit lies inside an earlier planned one"
   "inf_canary_plan_contained_edits crate-test inf-doc test:json_apply contained_array_sites_answer_from_the_pre_image an edit lies inside an earlier planned one"

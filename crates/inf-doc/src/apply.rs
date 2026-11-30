@@ -762,7 +762,7 @@ impl<'a> Plan<'a> {
 }
 
 /// Validate one op against one pre-mutation site and compute its edit: every
-/// error path returns before any output byte exists (§3.4 R4). A contained
+/// error path returns before any output byte exists. A contained
 /// site answers what it answers alone and is planned nothing (ADR-0217 D9).
 fn plan_site<'a>(
     op: &mut SiteOp<'a>,
@@ -1141,7 +1141,7 @@ fn locate_all(body: &[u8], matches: &Matches, canon_ids: &[u32]) -> Vec<Site> {
 
 // ---- apply -----------------------------------------------------------------
 
-/// The plan's edits in stream order, which is not site order: a popped
+/// The planned edits in stream order, which is not site order: a popped
 /// element lies behind the sites inside the ones before it. Every planned
 /// edit is kept, since none is planned inside an earlier one.
 fn in_stream_order(mut edits: Vec<Edit<'_>>) -> Vec<Edit<'_>> {
