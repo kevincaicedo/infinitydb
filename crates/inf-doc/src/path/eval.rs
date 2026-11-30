@@ -11,9 +11,8 @@
 //!
 //! Bounded everything (L9/L5): every entry a selection passes is charged to
 //! the command's [`EntryMeter`], whose end is a typed refusal (ADR-0217
-//! D6); the match set is capped with a typed error. A node budget yields
-//! an **owned, borrow-free** [`EvalState`] on exhaustion (cursors never
-//! cross a suspension boundary; resume re-derives them).
+//! D6); the match set is capped with a typed error. A walk has no
+//! suspension point.
 
 #![cfg_attr(
     not(test),
@@ -28,7 +27,7 @@ use crate::limits::{ENTRY_COMPARE_BYTES, PATH_WALK_ENTRIES_MAX};
 use super::PathProgram;
 use super::program::{Op, read_op};
 
-/// Evaluation bounds (ADR-0040 D6). `max_matches` is a product limit
+/// Evaluation bounds (ADR-0217 D6). `max_matches` is a product limit
 /// (documented at S22): the pathological `$..*` over a 16 MiB document
 /// otherwise builds an unbounded plan set.
 #[derive(Copy, Clone, Debug)]
@@ -376,7 +375,7 @@ fn assert_same_values(kept: &[MatchValue<'_>], again: &[MatchValue<'_>]) {
 }
 
 /// The match set: location paths flattened into one arena (no per-match
-/// allocation). Raw order is the frozen program order (ADR-0040 D4);
+/// allocation). Raw order is the frozen program order (ADR-0217 D4);
 /// [`Matches::canonical`] derives the document-order view §3.4 R5
 /// consumes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -396,6 +395,7 @@ impl Matches {
         self.spans.len()
     }
 
+    #[cfg(any(test, fuzzing, feature = "test-support"))]
     pub fn is_empty(&self) -> bool {
         self.spans.is_empty()
     }
@@ -406,6 +406,7 @@ impl Matches {
         &self.steps[span.at as usize..span.at as usize + span.len as usize]
     }
 
+    #[cfg(any(test, fuzzing, feature = "test-support"))]
     pub fn iter(&self) -> impl Iterator<Item = &[u32]> {
         (0..self.len()).map(|i| self.get(i))
     }
@@ -535,43 +536,6 @@ impl<'a> ProgramView<'a> {
     }
 }
 
-pub enum EvalStep {
-    Done(Matches),
-    /// Budget exhausted: owned state, **no document borrows** (the
-    /// INFINITY_STYLE suspension rule) — resume via [`eval_budgeted`].
-    Yield(Box<EvalState>),
-}
-
-/// Owned suspension state (ADR-0040 D6): frame progress as counters,
-/// the step trail, and matches so far. Cursors are re-derived on resume
-/// by replaying the trail from the root — O(depth × container width)
-/// once per yield, not per node.
-#[derive(Clone, Debug)]
-pub struct EvalState {
-    frames: Vec<SavedFrame>,
-    path: Vec<u32>,
-    matches: Matches,
-}
-
-#[derive(Copy, Clone, Debug)]
-struct SavedFrame {
-    op_at: u32,
-    next_pc: u32,
-    stepped: bool,
-    progress: SavedProgress,
-}
-
-#[derive(Copy, Clone, Debug)]
-enum SavedProgress {
-    Fresh,
-    Done,
-    Iter { next_ord: u32 },
-    SliceForward { ord: u32, next: u32, stop: u32, step: u32 },
-    SliceBackward { next: i64, stop: i64, step: i64 },
-    Union { member: u8 },
-    DescendIter { next_ord: u32 },
-}
-
 /// A read's evaluation: each match's value, every selection charged to the
 /// command's `meter` (ADR-0217 D3, D6).
 pub fn eval<'a>(
@@ -610,11 +574,11 @@ fn run<'a, R: Recorder<'a> + Default>(
     #[allow(clippy::disallowed_methods, reason = "meter: the debug re-run's own (ADR-0217 D6)")]
     let mut scratch = meter.scratch();
     let mut kept = R::default();
-    let ended = walk_whole(program, root, limits, meter, &mut kept);
+    let ended = walk(program, root, limits, meter, &mut kept);
     #[cfg(debug_assertions)]
     {
         let mut again = R::default();
-        let end_again = walk_whole(program, root, limits, &mut scratch, &mut again);
+        let end_again = walk(program, root, limits, &mut scratch, &mut again);
         debug_assert_eq!(ended, end_again, "a re-run ends as the first run did");
         debug_assert_eq!(meter.left, scratch.left, "a re-run spends what the first run spent");
         kept.assert_same(&again);
@@ -622,95 +586,34 @@ fn run<'a, R: Recorder<'a> + Default>(
     ended.map(|()| kept)
 }
 
-fn walk_whole<'a, R: Recorder<'a>>(
-    program: &PathProgram,
-    root: MatchValue<'a>,
-    limits: &EvalLimits,
-    meter: &mut EntryMeter,
-    kept: &mut R,
-) -> Result<(), EvalError> {
-    let program = ProgramView::new(program);
-    let mut stack = Vec::new();
-    open_walk(program, root, &mut stack, kept, limits)?;
-    walk(program, u64::MAX, meter, &mut stack, kept, limits).map(drop)
-}
-
-/// Evaluate under a node budget; `resume` continues a prior yield.
-/// The budget is decremented once per visited node (the §4.1 `Descend`
-/// yield row: the caller's slice budget is M).
-pub fn eval_budgeted<'a>(
-    program: &PathProgram,
-    root: MatchValue<'a>,
-    limits: &EvalLimits,
-    budget_nodes: u64,
-    resume: Option<Box<EvalState>>,
-) -> Result<EvalStep, EvalError> {
-    #[allow(clippy::disallowed_methods, reason = "meter: a node budget bounds this walk")]
-    let mut meter = EntryMeter::replay();
-    let program = ProgramView::new(program);
-    let mut kept = Trail::default();
-    let mut stack = Vec::new();
-    match resume {
-        Some(state) => {
-            let state = *state;
-            stack = rebuild_frames(&state.frames, &state.path, root, &mut meter)?;
-            kept = Trail { path: state.path, matches: state.matches };
-        }
-        None => open_walk(program, root, &mut stack, &mut kept, limits)?,
-    }
-    match walk(program, budget_nodes, &mut meter, &mut stack, &mut kept, limits)? {
-        WalkEnd::Done => Ok(EvalStep::Done(kept.matches)),
-        WalkEnd::Yielded => Ok(EvalStep::Yield(Box::new(save(&stack, kept.path, kept.matches)))),
-    }
-}
-
-/// The Root op (offset 2) selects the root node once.
-fn open_walk<'a, R: Recorder<'a>>(
-    program: ProgramView<'_>,
-    root: MatchValue<'a>,
-    stack: &mut Vec<Frame<'a>>,
-    kept: &mut R,
-    limits: &EvalLimits,
-) -> Result<(), EvalError> {
-    let item = Item { node: root, pc: 3, cont: cont_of(program, 3), step: None };
-    consume(item, stack, kept, program_end(program), limits)
-}
-
-/// How a [`walk`] under a node budget ended.
-enum WalkEnd {
-    Done,
-    Yielded,
-}
-
 fn walk<'a, R: Recorder<'a>>(
-    program: ProgramView<'_>,
-    mut budget: u64,
-    meter: &mut EntryMeter,
-    stack: &mut Vec<Frame<'a>>,
-    kept: &mut R,
+    program: &PathProgram,
+    root: MatchValue<'a>,
     limits: &EvalLimits,
-) -> Result<WalkEnd, EvalError> {
+    meter: &mut EntryMeter,
+    kept: &mut R,
+) -> Result<(), EvalError> {
+    let program = ProgramView::new(program);
     let end = program_end(program);
-    loop {
-        let Some(top) = stack.last_mut() else {
-            return Ok(WalkEnd::Done);
-        };
-        let Some(item) = advance(top, program, meter)? else {
-            let frame = stack.pop().expect("stack top exists");
-            if frame.stepped {
-                kept.leave();
+    let mut stack = Vec::new();
+    consume(root_item(program, root), &mut stack, kept, end, limits)?;
+    while let Some(top) = stack.last_mut() {
+        match advance(top, program, meter)? {
+            Some(item) => consume(item, &mut stack, kept, end, limits)?,
+            None => {
+                if top.stepped {
+                    kept.leave();
+                }
+                stack.pop();
             }
-            continue;
-        };
-        // An item cannot be handed back to its parent's iterator, so it is
-        // staged as a fresh frame before the yield: the saved state resumes
-        // exactly here.
-        consume(item, stack, kept, end, limits)?;
-        if budget == 0 {
-            return Ok(WalkEnd::Yielded);
         }
-        budget -= 1;
     }
+    Ok(())
+}
+
+/// The Root op (offset 2) selects the root node once, and no node counts.
+fn root_item<'a>(program: ProgramView<'_>, root: MatchValue<'a>) -> Item<'a> {
+    Item { node: root, pc: 3, cont: cont_of(program, 3), step: None }
 }
 
 /// Record a finished item as a match, or push its frame.
@@ -809,76 +712,86 @@ pub enum VisitEnd {
     Complete,
     /// The visitor broke early.
     Stopped,
-    /// The node budget ran out. There is no yield state: a predicate
-    /// eval either completes within fuel or the caller surfaces the
-    /// typed fuel error (ADR-0079 D6).
+    /// The node budget ran out, the whole of it used: a predicate eval
+    /// either completes within fuel or the caller surfaces the typed fuel
+    /// error (ADR-0079 D6).
     Exhausted,
+    /// The caller's meter refused a selection, whatever fuel is left
+    /// (ADR-0217 D11).
+    EntriesSpent,
 }
 
 /// [`eval_visit`]'s result: how the walk ended plus the nodes it
-/// consumed — the ADR-0040 D6 budget unit, the caller's fuel charge.
-#[derive(Copy, Clone, Debug)]
+/// consumed, the caller's fuel charge.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct VisitOutcome {
     pub end: VisitEnd,
     pub nodes_visited: u64,
 }
 
 /// Streaming evaluation (M4.5-S08): every match is handed to `on_match`
-/// as a live view, with the meter the walk holds to read it by, instead of
+/// as a live view, with the caller's meter to read it by, instead of
 /// being recorded as a location path — the predicate VM tests values
 /// existentially and never materializes the match set (no `Evaluation`, no
 /// step trail).
-/// Selector semantics are [`advance`], the same core [`eval`] and
-/// [`eval_budgeted`] drive, so this cannot diverge from the frozen
-/// ADR-0040 order/dedup rules — this loop differs only in match
+/// Selector semantics and charges are [`advance`], the same core [`eval`]
+/// drives, so this cannot diverge from the frozen order/dedup rules
+/// (ADR-0217 D4) — this loop differs only in match
 /// delivery and storage discipline; plain `Child`/`Index` chains take
 /// the established ADR-0043 D1 simple lane ([`visit_simple`]) with
 /// identical accounting. Matches stream in raw program order,
 /// duplicates included ([`Matches::canonical`] is where dedup lives);
 /// existential consumers are insensitive to both. The `max_matches`
-/// cap does not apply — nothing accumulates; the node budget is the
-/// bound. Zero heap allocation up to a [`VISIT_FRAMES_HOT`]-deep frame
-/// spine; deeper general walks spill.
+/// cap does not apply — nothing accumulates; the node budget and the
+/// meter are the bounds (ADR-0217 D11). Zero heap allocation up to a
+/// [`VISIT_FRAMES_HOT`]-deep frame spine; deeper general walks spill.
 pub fn eval_visit<'a, F>(
     program: &PathProgram,
     root: MatchValue<'a>,
     budget_nodes: u64,
+    meter: &mut EntryMeter,
+    on_match: F,
+) -> VisitOutcome
+where
+    F: FnMut(MatchValue<'a>, &mut EntryMeter) -> ControlFlow<()>,
+{
+    match program.simple_steps() {
+        Some(steps) => visit_simple(steps, root, budget_nodes, meter, on_match),
+        None => visit_frames(program, root, budget_nodes, meter, on_match),
+    }
+}
+
+/// The general lane: the recorded walk's loop over [`VisitFrames`].
+fn visit_frames<'a, F>(
+    program: &PathProgram,
+    root: MatchValue<'a>,
+    budget_nodes: u64,
+    meter: &mut EntryMeter,
     mut on_match: F,
 ) -> VisitOutcome
 where
     F: FnMut(MatchValue<'a>, &mut EntryMeter) -> ControlFlow<()>,
 {
-    // It refuses nothing; a spent one would end a walk as spent fuel does.
-    #[allow(clippy::disallowed_methods, reason = "meter: the caller's fuel bounds this walk")]
-    let mut meter = EntryMeter::replay();
-    if let Some(steps) = program.simple_steps() {
-        return visit_simple(steps, root, budget_nodes, &mut meter, on_match);
-    }
     let program = ProgramView::new(program);
     let end = program_end(program);
     let mut frames = VisitFrames::new();
     let mut budget = budget_nodes;
     let mut nodes_visited: u64 = 0;
-    // The Root op (offset 2) selects the root node once, unbudgeted —
-    // the run() convention, so a completing walk consumes exactly the
-    // nodes eval_budgeted would (the congruence tests pin it).
-    let staged = Item { node: root, pc: 3, cont: cont_of(program, 3), step: None };
-    if stage_visit(staged, &mut frames, end, &mut meter, &mut on_match).is_break() {
+    let staged = root_item(program, root);
+    if stage_visit(staged, &mut frames, end, meter, &mut on_match).is_break() {
         return VisitOutcome { end: VisitEnd::Stopped, nodes_visited };
     }
     loop {
         let Some(top) = frames.last_mut() else {
             return VisitOutcome { end: VisitEnd::Complete, nodes_visited };
         };
-        let item = match advance(top, program, &mut meter) {
+        let item = match advance(top, program, meter) {
             Ok(Some(item)) => item,
             Ok(None) => {
                 frames.pop_discard();
                 continue;
             }
-            Err(EvalError::TooManyMatches | EvalError::TooManyEntries) => {
-                return VisitOutcome { end: VisitEnd::Exhausted, nodes_visited };
-            }
+            Err(refused) => return refused_visit(refused, nodes_visited),
         };
         if budget == 0 {
             debug_assert_eq!(nodes_visited, budget_nodes, "exhaustion consumes the exact budget");
@@ -886,8 +799,18 @@ where
         }
         budget -= 1;
         nodes_visited += 1;
-        if stage_visit(item, &mut frames, end, &mut meter, &mut on_match).is_break() {
+        if stage_visit(item, &mut frames, end, meter, &mut on_match).is_break() {
             return VisitOutcome { end: VisitEnd::Stopped, nodes_visited };
+        }
+    }
+}
+
+/// A refused selection ends the visit apart from its fuel. A visit records
+/// no match, so the match cap is no end of its.
+fn refused_visit(refused: EvalError, nodes_visited: u64) -> VisitOutcome {
+    match refused {
+        EvalError::TooManyEntries | EvalError::TooManyMatches => {
+            VisitOutcome { end: VisitEnd::EntriesSpent, nodes_visited }
         }
     }
 }
@@ -896,8 +819,8 @@ where
 /// no frames, no op re-decode — at most one match by construction.
 /// Accounting is item-for-item what the general loop would do (each
 /// successful hop is the one item [`advance`] would produce, checked
-/// against the budget before it is consumed); the congruence proptest
-/// pins the equivalence across both lanes.
+/// against the budget before it is consumed); `charge_tests` pins the
+/// equivalence across both lanes, at every budget and every limit.
 fn visit_simple<'a, F>(
     steps: super::program::SimpleSteps<'_>,
     root: MatchValue<'a>,
@@ -935,9 +858,7 @@ where
             // A failed hop is an empty match set — no item was produced, so
             // no node counts (the general loop's accounting, exactly).
             Ok(None) => return VisitOutcome { end: VisitEnd::Complete, nodes_visited },
-            Err(EvalError::TooManyMatches | EvalError::TooManyEntries) => {
-                return VisitOutcome { end: VisitEnd::Exhausted, nodes_visited };
-            }
+            Err(refused) => return refused_visit(refused, nodes_visited),
         };
         if budget == 0 {
             debug_assert_eq!(nodes_visited, budget_nodes, "exhaustion consumes the exact budget");
@@ -952,7 +873,7 @@ where
 }
 
 /// Deliver a finished item to the visitor, or push its frame. The step
-/// trail run() maintains does not exist here — no caller reads location
+/// trail the recorded walk keeps does not exist here — no caller reads location
 /// paths, so `stepped` is dead weight kept false.
 fn stage_visit<'a, F>(
     item: Item<'a>,
@@ -1255,179 +1176,30 @@ fn resolve_slice(spec: &super::ast::SliceSpec, len: i64) -> (i64, i64, i64) {
     }
 }
 
-/// Serialize the live stack into owned counters. The trail and the match
-/// set move in unchanged — a yield costs O(frames), never O(matches)
-/// (ADR-0040 D6). Cloning the match set here made every yield pay for
-/// every match so far: at a per-slice budget the churn is
-/// O(nodes / budget × matches) — the `path_program` nightly OOM of
-/// 2026-09-12 (three `..[union]..[union]` inputs on a 20-node fixture,
-/// 139 MiB churned for 1,872 matches at budget 3).
-fn save(stack: &[Frame<'_>], path: Vec<u32>, matches: Matches) -> EvalState {
-    let frames = stack
-        .iter()
-        .map(|f| SavedFrame {
-            op_at: f.op_at,
-            next_pc: f.next_pc,
-            stepped: f.stepped,
-            progress: match &f.progress {
-                Progress::Fresh => SavedProgress::Fresh,
-                Progress::Done => SavedProgress::Done,
-                Progress::Obj { next_ord, .. } | Progress::Arr { next_ord, .. } => {
-                    SavedProgress::Iter { next_ord: *next_ord }
-                }
-                Progress::SliceForward { it: _, ord, next, stop, step } => {
-                    SavedProgress::SliceForward { ord: *ord, next: *next, stop: *stop, step: *step }
-                }
-                Progress::SliceBackward { next, stop, step } => {
-                    SavedProgress::SliceBackward { next: *next, stop: *stop, step: *step }
-                }
-                Progress::Union { member } => SavedProgress::Union { member: *member },
-                Progress::DescendObj { next_ord, .. } | Progress::DescendArr { next_ord, .. } => {
-                    SavedProgress::DescendIter { next_ord: *next_ord }
-                }
-            },
-        })
-        .collect();
-    EvalState { frames, path, matches }
-}
-
-/// Re-derive live frames from saved counters: each frame's node comes
-/// from its parent's node plus the step it pushed (the path trail holds
-/// them in stack order); iterators are recreated and fast-forwarded.
-fn rebuild_frames<'a>(
-    saved: &[SavedFrame],
-    path: &[u32],
-    root: MatchValue<'a>,
-    meter: &mut EntryMeter,
-) -> Result<Vec<Frame<'a>>, EvalError> {
-    let mut frames = Vec::with_capacity(saved.len());
-    let mut node = root;
-    let mut step_idx = 0usize;
-    for sf in saved {
-        if sf.stepped {
-            let step = path[step_idx];
-            step_idx += 1;
-            let child = child_at(node, step, meter)?;
-            node = child.expect("saved path resolves against the same document");
-        }
-        let progress = match sf.progress {
-            SavedProgress::Fresh => Progress::Fresh,
-            SavedProgress::Done => Progress::Done,
-            SavedProgress::Iter { next_ord } => match node {
-                MatchValue::Obj(o) => {
-                    let mut it = o.entries();
-                    for _ in 0..next_ord {
-                        it.next(meter)?.expect("saved ordinal within container");
-                    }
-                    Progress::Obj { it, next_ord }
-                }
-                MatchValue::Arr(a) => {
-                    let mut it = a.elements();
-                    for _ in 0..next_ord {
-                        it.next(meter)?.expect("saved ordinal within container");
-                    }
-                    Progress::Arr { it, next_ord }
-                }
-                MatchValue::Null
-                | MatchValue::Bool(_)
-                | MatchValue::I64(_)
-                | MatchValue::F64(_)
-                | MatchValue::Str(_) => unreachable!("iterating frame on a container"),
-            },
-            SavedProgress::SliceForward { ord, next, stop, step } => {
-                let MatchValue::Arr(a) = node else { unreachable!("slice progress on array") };
-                let mut it = a.elements();
-                for _ in 0..ord {
-                    if it.next(meter)?.is_none() {
-                        break;
-                    }
-                }
-                Progress::SliceForward { it, ord, next, stop, step }
-            }
-            SavedProgress::SliceBackward { next, stop, step } => {
-                Progress::SliceBackward { next, stop, step }
-            }
-            SavedProgress::Union { member } => Progress::Union { member },
-            SavedProgress::DescendIter { next_ord } => match node {
-                MatchValue::Obj(o) => {
-                    let mut it = o.entries();
-                    for _ in 0..next_ord {
-                        it.next(meter)?.expect("saved ordinal within container");
-                    }
-                    Progress::DescendObj { it, next_ord }
-                }
-                MatchValue::Arr(a) => {
-                    let mut it = a.elements();
-                    for _ in 0..next_ord {
-                        it.next(meter)?.expect("saved ordinal within container");
-                    }
-                    Progress::DescendArr { it, next_ord }
-                }
-                MatchValue::Null
-                | MatchValue::Bool(_)
-                | MatchValue::I64(_)
-                | MatchValue::F64(_)
-                | MatchValue::Str(_) => unreachable!("descend-iterating frame on a container"),
-            },
-        };
-        frames.push(Frame {
-            op_at: sf.op_at,
-            next_pc: sf.next_pc,
-            node,
-            stepped: sf.stepped,
-            progress,
-        });
-    }
-    debug_assert_eq!(step_idx, path.len(), "every path step belongs to a frame");
-    Ok(frames)
-}
-
-/// A container's entry by ordinal: a saved step's.
-fn child_at<'a>(
-    node: MatchValue<'a>,
-    step: u32,
-    meter: &mut EntryMeter,
-) -> Result<Option<MatchValue<'a>>, EvalError> {
-    match node {
-        MatchValue::Obj(object) => {
-            let mut entries = object.entries();
-            for _ in 0..step {
-                entries.next(meter)?;
-            }
-            Ok(entries.next(meter)?.map(|(_, value)| value))
-        }
-        MatchValue::Arr(array) => array.index(u64::from(step), meter),
-        MatchValue::Null
-        | MatchValue::Bool(_)
-        | MatchValue::I64(_)
-        | MatchValue::F64(_)
-        | MatchValue::Str(_) => Ok(None),
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, reason = "test-only: each walk starts its own meter")]
 mod charge_tests {
     use core::ops::ControlFlow;
 
     use super::{
-        EntryMeter, EvalLimits, PATH_WALK_ENTRIES_MAX, VisitEnd, VisitOutcome, eval, visit_simple,
+        EntryMeter, EvalLimits, PATH_WALK_ENTRIES_MAX, VisitEnd, VisitOutcome, eval, eval_visit,
+        visit_frames, visit_simple,
     };
     use crate::cursor::MatchValue;
     use crate::path::{PathProgram, compile};
     use crate::{JsonParser, TapeDoc};
 
+    const TEXT: &[u8] = br#"{"a":0,"b":[[1,2,3],{"c":[4,5]}],"d":{}}"#;
+
     fn visit(program: &PathProgram, root: MatchValue<'_>, meter: &mut EntryMeter) -> VisitOutcome {
-        let steps = program.simple_steps().expect("a plain chain");
-        visit_simple(steps, root, u64::MAX, meter, |_, _| ControlFlow::Continue(()))
+        eval_visit(program, root, u64::MAX, meter, |_, _| ControlFlow::Continue(()))
     }
 
     /// The simple lane and the frame walk charge one path alike: a key found
     /// and absent, an index from either end and past it, a failed hop.
     #[test]
     fn the_simple_lane_charges_what_the_frame_walk_does() {
-        let text = br#"{"a":0,"b":[[1,2,3],{"c":[4,5]}],"d":{}}"#;
-        let bytes = JsonParser::new().parse(text).expect("fixture");
+        let bytes = JsonParser::new().parse(TEXT).expect("fixture");
         let doc = TapeDoc::from_bytes(&bytes).expect("validates");
         let root = doc.root();
         for (path, charged) in [
@@ -1450,9 +1222,58 @@ mod charge_tests {
             assert_eq!(lane.left(), frames.left(), "{path}: the frame walk's charge");
             if let Some(short) = u64::checked_sub(charged, 1) {
                 let mut short = EntryMeter::with_limit(short);
-                assert_eq!(visit(&program, root, &mut short).end, VisitEnd::Exhausted, "{path}");
+                assert_eq!(visit(&program, root, &mut short).end, VisitEnd::EntriesSpent, "{path}");
             }
         }
+    }
+
+    /// Both lanes over one plain chain, at every node budget and every limit
+    /// up to what the whole walk takes: they end alike, and the two bounds
+    /// end a walk apart (ADR-0217 D11). Spent fuel is the whole budget;
+    /// a spent meter leaves what its refused charge would have passed.
+    #[test]
+    fn the_lanes_end_alike_at_every_budget_and_every_limit() {
+        let bytes = JsonParser::new().parse(TEXT).expect("fixture");
+        let doc = TapeDoc::from_bytes(&bytes).expect("validates");
+        let root = doc.root();
+        let (mut fuel_ends, mut meter_ends) = (0, 0);
+        for path in ["$", "$.b", "$.zz", "$.b[0][2]", "$.b[-1].c[-2]", "$.b[0][-9].zz", "$.a.b"] {
+            let program = compile(path.as_bytes()).expect("compiles");
+            let whole = visit(&program, root, &mut EntryMeter::new());
+            for (budget, limit) in (0..=4).flat_map(|b| (0..=12).map(move |limit| (b, limit))) {
+                let mut seen = [Vec::new(), Vec::new()];
+                let mut meters = [EntryMeter::with_limit(limit), EntryMeter::with_limit(limit)];
+                let steps = program.simple_steps().expect("a plain chain");
+                let [of_lane, of_frames] = &mut seen;
+                let lane = visit_simple(steps, root, budget, &mut meters[0], |value, _| {
+                    of_lane.push(value.ident());
+                    ControlFlow::Continue(())
+                });
+                let frames = visit_frames(&program, root, budget, &mut meters[1], |value, _| {
+                    of_frames.push(value.ident());
+                    ControlFlow::Continue(())
+                });
+                let at = format!("{path} at {budget} nodes, {limit} entries");
+                assert_eq!(lane, frames, "{at}: ends");
+                assert_eq!(meters[0].left(), meters[1].left(), "{at}: charges");
+                assert_eq!(seen[0], seen[1], "{at}: matches");
+                match lane.end {
+                    VisitEnd::Complete => assert_eq!(lane, whole, "{at}: the whole walk"),
+                    VisitEnd::Exhausted => {
+                        fuel_ends += 1;
+                        assert_eq!(lane.nodes_visited, budget, "{at}: the exact fuel");
+                        assert!(budget < whole.nodes_visited, "{at}: fuel short of the walk");
+                    }
+                    VisitEnd::EntriesSpent => {
+                        meter_ends += 1;
+                        assert!(lane.nodes_visited <= budget, "{at}: no more than its fuel");
+                    }
+                    VisitEnd::Stopped => panic!("{at}: no visitor broke"),
+                }
+            }
+        }
+        assert!(fuel_ends > 0, "VACUOUS: no walk spent its fuel");
+        assert!(meter_ends > 0, "VACUOUS: no walk spent its meter");
     }
 }
 

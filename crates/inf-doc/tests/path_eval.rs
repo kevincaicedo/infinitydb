@@ -2,7 +2,7 @@
 //! reference interpreter (nodelist-at-a-time over `model::Value` — a
 //! deliberately different algorithm from the frame-stack DFS), the
 //! determinism and form-agnosticism properties, the §3.4 R5 overlap
-//! corpus, and the budget/yield/resume contract (ADR-0040 D4–D6).
+//! corpus, and the streaming walk's bounds (ADR-0217 D4–D6, D11).
 //!
 //! RedisJSON reply parity for these shapes is S21's (oracle-pending, the
 //! recorded blocker); this suite pins *our* frozen semantics.
@@ -15,8 +15,8 @@
 use inf_alloc::arena::{Arena, ArenaConfig};
 use inf_doc::model::{self, Value};
 use inf_doc::path::{
-    self, EntryMeter, EvalError, EvalLimits, EvalStep, Matches, Member, PathAst, PathProgram,
-    Segment, SliceSpec, compile, eval_budgeted, eval_visit,
+    self, EntryMeter, EvalError, EvalLimits, Matches, Member, PathAst, PathProgram, Segment,
+    SliceSpec, VisitEnd, VisitOutcome, compile, eval_visit,
 };
 use inf_doc::{ArenaDoc, MatchValue, TapeDoc};
 use proptest::prelude::*;
@@ -313,37 +313,6 @@ fn match_cap_is_a_typed_error() {
     assert_eq!(err, path::EvalError::TooManyMatches);
 }
 
-/// The §4.1 budget row: `Descend` yields every M nodes; resume completes
-/// with matches identical to the unbudgeted run, and the yielded state
-/// is owned (no document borrows — it outlives this scope trivially).
-#[test]
-fn budgeted_descend_yields_and_resumes() {
-    let doc = store();
-    let bytes = model::encode(&doc).expect("encodes");
-    let tape = TapeDoc::from_bytes(&bytes).expect("validates");
-    let root = tape.root();
-    let program = compile(b"$..*").expect("compiles");
-    let unbudgeted = eval(&program, root, &EvalLimits::default()).expect("ok");
-    for budget in 1..=8u64 {
-        let mut state = None;
-        let mut rounds = 0usize;
-        let matches = loop {
-            match eval_budgeted(&program, root, &EvalLimits::default(), budget, state.take())
-                .expect("ok")
-            {
-                EvalStep::Done(m) => break m,
-                EvalStep::Yield(s) => {
-                    state = Some(s);
-                    rounds += 1;
-                    assert!(rounds < 10_000, "budgeted eval must terminate");
-                }
-            }
-        };
-        assert!(rounds > 0, "budget {budget} must yield at least once on $..*");
-        assert_eq!(matches, unbudgeted, "resume ≡ straight run at budget {budget}");
-    }
-}
-
 // ---------------------------------------------------------------------
 // Integer-width bounds (review C10 / C11): the parser admits any i64;
 // the evaluator must treat every out-of-array value as no match and
@@ -366,13 +335,64 @@ fn visited(text: &str, value: &Value) -> Vec<i64> {
     let bytes = tape_root_of(value);
     let tape = TapeDoc::from_bytes(&bytes).expect("validates");
     let mut seen = Vec::new();
-    let outcome = eval_visit(&program, tape.root(), u64::MAX, |node, _| {
+    let mut meter = EntryMeter::new();
+    let outcome = eval_visit(&program, tape.root(), u64::MAX, &mut meter, |node, _| {
         let MatchValue::I64(v) = node else { panic!("integer array fixture") };
         seen.push(v);
         std::ops::ControlFlow::Continue(())
     });
-    assert_eq!(outcome.end, path::VisitEnd::Complete, "{text}");
+    assert_eq!(outcome.end, VisitEnd::Complete, "{text}");
     seen
+}
+
+/// What `eval_visit` delivers under a node budget, and what it leaves of a
+/// whole meter.
+fn streamed_under(
+    program: &PathProgram,
+    root: MatchValue<'_>,
+    budget_nodes: u64,
+) -> (VisitOutcome, Vec<Value>, u64) {
+    let mut meter = EntryMeter::new();
+    let mut streamed = Vec::new();
+    let outcome = eval_visit(program, root, budget_nodes, &mut meter, |value, _| {
+        streamed.push(model::from_cursor(value));
+        core::ops::ControlFlow::Continue(())
+    });
+    (outcome, streamed, meter.left())
+}
+
+/// A walk's nodes are fuel's schedule (ADR-0079 D6), counted by hand: one a
+/// selection, a union's member and a descent's own node among them, and none
+/// for the root, a failed hop or an entry passed on the way.
+#[test]
+fn a_visit_counts_one_node_a_selection() {
+    let doc = Value::Obj(vec![
+        ("a".into(), Value::Arr(vec![Value::I64(1), Value::I64(2), Value::I64(3)])),
+        ("b".into(), Value::Obj(vec![("a".into(), Value::I64(4))])),
+    ]);
+    let bytes = model::encode(&doc).expect("encodes");
+    let tape = TapeDoc::from_bytes(&bytes).expect("validates");
+    for (text, matches, nodes) in [
+        ("$", 1, 0),
+        ("$.b.a", 1, 2),
+        ("$.b.zz", 0, 1),
+        ("$.a[-1]", 1, 2),
+        ("$.a[*]", 3, 1 + 3),
+        ("$.a[::2]", 2, 1 + 2),
+        ("$['a','b']", 2, 2 + 2),
+        // Seven nodes descended, each visited itself and as a child of its
+        // parent's descent but the root, and the two `a`s selected.
+        ("$..a", 2, 7 + 6 + 2),
+    ] {
+        let program = compile(text.as_bytes()).expect("compiles");
+        let (outcome, streamed, _) = streamed_under(&program, tape.root(), u64::MAX);
+        assert_eq!(
+            outcome,
+            VisitOutcome { end: VisitEnd::Complete, nodes_visited: nodes },
+            "{text}"
+        );
+        assert_eq!(streamed.len(), matches, "{text}");
+    }
 }
 
 #[test]
@@ -431,39 +451,6 @@ fn giant_slice_steps_yield_the_python_index_set_and_terminate() {
     let empty = Value::Arr(vec![]);
     for text in ["$[::9223372036854775807]", "$[::-9223372036854775808]", "$[1::4294967296]"] {
         assert!(eval_both_forms(text, &empty).is_empty(), "{text} on []");
-    }
-}
-
-/// The saved `Progress::Slice` cursor crosses a yield at the extreme:
-/// resuming after the first element must end the slice, never re-walk it.
-#[test]
-fn giant_slice_step_resumes_across_a_yield() {
-    let doc = three();
-    let bytes = tape_root_of(&doc);
-    let tape = TapeDoc::from_bytes(&bytes).expect("validates");
-    let root = tape.root();
-    for text in
-        ["$[1::9223372036854775807]", "$[::-9223372036854775808]", "$[*][::9223372036854775807]"]
-    {
-        let program = compile(text.as_bytes()).expect("compiles");
-        let straight = eval(&program, root, &EvalLimits::default()).expect("ok");
-        for budget in 1..=3u64 {
-            let mut state = None;
-            let mut rounds = 0;
-            let resumed = loop {
-                match eval_budgeted(&program, root, &EvalLimits::default(), budget, state.take())
-                    .expect("ok")
-                {
-                    EvalStep::Done(m) => break m,
-                    EvalStep::Yield(s) => {
-                        state = Some(s);
-                        rounds += 1;
-                        assert!(rounds < 64, "{text} must terminate at budget {budget}");
-                    }
-                }
-            };
-            assert_eq!(resumed, straight, "{text} at budget {budget}");
-        }
     }
 }
 
@@ -574,42 +561,12 @@ proptest! {
         prop_assert_eq!(first, second);
     }
 
-    /// Budgeted evaluation converges to the straight run for any budget.
-    #[test]
-    fn budgeted_eval_matches_unbudgeted(
-        value in arb_value(),
-        ast in arb_path_ast(),
-        budget in 1u64..16,
-    ) {
-        let text = path::ast::print(&ast);
-        let program = compile(text.as_bytes()).expect("compiles");
-        let bytes = model::encode(&value).expect("encodes");
-        let tape = TapeDoc::from_bytes(&bytes).expect("validates");
-        let root = tape.root();
-        let unbudgeted = eval(&program, root, &EvalLimits::default()).expect("ok");
-        let mut state = None;
-        let mut rounds = 0usize;
-        let resumed = loop {
-            match eval_budgeted(&program, root, &EvalLimits::default(), budget, state.take())
-                .expect("ok")
-            {
-                EvalStep::Done(m) => break m,
-                EvalStep::Yield(s) => {
-                    state = Some(s);
-                    rounds += 1;
-                    prop_assert!(rounds < 100_000, "must terminate");
-                }
-            }
-        };
-        prop_assert_eq!(resumed, unbudgeted);
-    }
-
     /// M4.5-S08 congruence pair-assertion: the streaming entry
     /// (`eval_visit`) delivers exactly the values the recording entry
-    /// (`eval`) locates — same multiset, same raw order — and its node
-    /// accounting matches `eval_budgeted`'s yield behavior at every
-    /// budget. Two walks over one `advance` core must agree everywhere
-    /// or the predicate VM's verdicts fork from path semantics.
+    /// (`eval`) keeps — same multiset, same raw order — for the same
+    /// charge, and a node budget cuts that walk at exactly its nodes. Two
+    /// walks over one `advance` core must agree everywhere or the predicate
+    /// VM's verdicts fork from path semantics.
     #[test]
     fn visit_streams_the_recorded_matches(
         value in arb_value(),
@@ -626,29 +583,18 @@ proptest! {
             path::eval(&program, root, &EvalLimits::default(), &mut meter).expect("ok");
         let expected: Vec<Value> =
             evaluation.values().iter().map(|&value| model::from_cursor(value)).collect();
-        let mut streamed: Vec<Value> = Vec::new();
-        let outcome = eval_visit(&program, root, u64::MAX, |v, _| {
-            streamed.push(model::from_cursor(v));
-            core::ops::ControlFlow::Continue(())
-        });
-        prop_assert_eq!(outcome.end, path::VisitEnd::Complete);
+        let (whole, streamed, left) = streamed_under(&program, root, u64::MAX);
+        prop_assert_eq!(whole.end, VisitEnd::Complete);
         prop_assert_eq!(&streamed, &expected, "visit ≡ eval for {}", text);
-        // Budget congruence: eval_visit exhausts exactly where
-        // eval_budgeted yields (same meter, ADR-0040 D6), and a
-        // completing walk reports nodes within the budget.
-        let bounded = eval_visit(&program, root, budget, |_, _| {
-            core::ops::ControlFlow::Continue(())
-        });
-        let step = eval_budgeted(&program, root, &EvalLimits::default(), budget, None).expect("ok");
-        match step {
-            EvalStep::Done(_) => {
-                prop_assert_eq!(bounded.end, path::VisitEnd::Complete);
-                prop_assert!(bounded.nodes_visited <= budget);
-            }
-            EvalStep::Yield(_) => {
-                prop_assert_eq!(bounded.end, path::VisitEnd::Exhausted);
-                prop_assert_eq!(bounded.nodes_visited, budget);
-            }
+        prop_assert_eq!(left, meter.left(), "visit charges as eval for {}", text);
+        let (bounded, prefix, _) = streamed_under(&program, root, budget);
+        if budget < whole.nodes_visited {
+            let cut = VisitOutcome { end: VisitEnd::Exhausted, nodes_visited: budget };
+            prop_assert_eq!(bounded, cut);
+            prop_assert!(expected.starts_with(&prefix), "a cut walk's matches for {}", text);
+        } else {
+            prop_assert_eq!(bounded, whole);
+            prop_assert_eq!(&prefix, &expected, "a walk its budget covers for {}", text);
         }
     }
 
@@ -662,15 +608,15 @@ proptest! {
         let root = tape.root();
         let total = eval(&program, root, &EvalLimits::default()).expect("ok").len();
         let mut seen = 0usize;
-        let outcome = eval_visit(&program, root, u64::MAX, |_, _| {
+        let outcome = eval_visit(&program, root, u64::MAX, &mut EntryMeter::new(), |_, _| {
             seen += 1;
             core::ops::ControlFlow::Break(())
         });
         if total == 0 {
-            prop_assert_eq!(outcome.end, path::VisitEnd::Complete);
+            prop_assert_eq!(outcome.end, VisitEnd::Complete);
             prop_assert_eq!(seen, 0);
         } else {
-            prop_assert_eq!(outcome.end, path::VisitEnd::Stopped);
+            prop_assert_eq!(outcome.end, VisitEnd::Stopped);
             prop_assert_eq!(seen, 1);
         }
     }

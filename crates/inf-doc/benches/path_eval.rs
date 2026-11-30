@@ -57,7 +57,8 @@ fn verify(row: &Row, root: MatchValue<'_>) {
     let actual: Vec<_> = evaluation.values().iter().map(|&value| scalar(value)).collect();
     assert_eq!(actual, row.expected, "{} materialized answers", row.name);
     let mut visited = Vec::new();
-    let outcome = path::eval_visit(&row.program, root, u64::MAX, |value, _| {
+    let mut meter = EntryMeter::new();
+    let outcome = path::eval_visit(&row.program, root, u64::MAX, &mut meter, |value, _| {
         visited.push(scalar(value));
         ControlFlow::Continue(())
     });
@@ -96,7 +97,9 @@ fn bench_path_eval(c: &mut Criterion) {
     for row in &rows {
         group.bench_function(row.name, |b| {
             b.iter(|| {
-                black_box(path::eval_visit(&row.program, black_box(root), u64::MAX, |value, _| {
+                let meter = &mut EntryMeter::new();
+                let root = black_box(root);
+                black_box(path::eval_visit(&row.program, root, u64::MAX, meter, |value, _| {
                     black_box(value);
                     ControlFlow::Continue(())
                 }))

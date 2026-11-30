@@ -4,10 +4,9 @@
 //!
 //! Program arm: arbitrary bytes never panic; accepted programs are
 //! canonically stable (decode → re-encode is byte-identity — programs
-//! ship inside `DocDelta` records forever, ADR-0040 D2) and evaluate
+//! ship inside `DocDelta` records forever, ADR-0217 D2) and evaluate
 //! against a fixed document without panicking, with deterministic
-//! matches and a borrow-free yield/resume path that converges to the
-//! straight run.
+//! matches, a read keeping a value a match.
 //!
 //! Text arm: arbitrary bytes never panic the parser; accepted text
 //! prints canonically, reparses to the identical AST, and compiles to
@@ -19,7 +18,7 @@ use libfuzzer_sys::fuzz_target;
 use std::sync::OnceLock;
 
 use inf_doc::model::{self, Value};
-use inf_doc::path::{self, EntryMeter, EvalLimits, EvalStep, PathProgram};
+use inf_doc::path::{self, EntryMeter, EvalLimits, PathProgram};
 use inf_doc::TapeDoc;
 
 /// A fixed evaluation substrate with every container shape a selector
@@ -67,15 +66,6 @@ fn exercise(program: &PathProgram) {
         .expect("fixture is far below the cap");
     assert_eq!(read.len(), matches.len(), "a read keeps a value a match");
     assert_eq!(located.values.len(), matches.len(), "a located match keeps its value");
-    // Budgeted run converges to the straight run through owned yields.
-    let mut state = None;
-    let resumed = loop {
-        match path::eval_budgeted(program, root, &limits, 3, state.take()).expect("in cap") {
-            EvalStep::Done(m) => break m,
-            EvalStep::Yield(s) => state = Some(s),
-        }
-    };
-    assert_eq!(resumed, matches, "yield/resume must converge to the straight run");
 }
 
 fuzz_target!(|data: &[u8]| {

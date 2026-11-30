@@ -7,12 +7,15 @@
 //! same meaning would be a silent divergence class. Accepted programs
 //! are then **evaluated** (S08) against a small document corpus under a
 //! finite fuel budget: no panic, termination structural, the only error
-//! `FuelExhausted`, and the outcome deterministic (L7).
+//! `FuelExhausted` under a whole meter, and the outcome deterministic (L7).
+//! A short meter refuses typed, or it answers as the whole one does
+//! (ADR-0217 D11).
 
 #![no_main]
 
 use std::sync::OnceLock;
 
+use inf_doc::path::EntryMeter;
 use inf_doc::{JsonParser, TapeDoc};
 use inf_query::predicate::{PredicateEvalError, PredicateProgram, PredicateVm, encode};
 use libfuzzer_sys::fuzz_target;
@@ -49,11 +52,19 @@ fuzz_target!(|data: &[u8]| {
         for bytes in corpus() {
             let tape = TapeDoc::from_validated_bytes(bytes);
             let root = tape.root();
-            let first = vm.eval(root, 10_000);
-            let second = vm.eval(root, 10_000);
+            let mut meter = EntryMeter::new();
+            let first = vm.eval(root, 10_000, &mut meter);
+            let mut again = EntryMeter::new();
+            let second = vm.eval(root, 10_000, &mut again);
             assert_eq!(first, second, "evaluation must be deterministic (L7)");
+            assert_eq!(meter.left(), again.left(), "and so must its charge");
             if let Err(error) = first {
                 assert_eq!(error, PredicateEvalError::FuelExhausted, "the one typed error");
+            }
+            // Short enough that a predicate of two or three leaves passes it.
+            let short = vm.eval(root, 10_000, &mut EntryMeter::with_limit(16));
+            if short != Err(PredicateEvalError::TooManyEntries) {
+                assert_eq!(short, first, "a meter refuses and decides nothing else");
             }
         }
     }

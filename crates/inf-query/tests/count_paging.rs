@@ -2,6 +2,10 @@
     clippy::disallowed_types,
     reason = "test target: std containers in test code, outside cell code (ADR-0163 D2)"
 )]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
 //! The S09 COUNT(*) paging AC (plan AC 2): page counts sum to
 //! scan-derived truth under mutation load, per-page work is bounded by
 //! the scan budget (counters asserted), and resume is exact — mid-key
@@ -12,6 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use inf_doc::path::EntryMeter;
 use inf_doc::{JsonParser, TapeDoc, path};
 use inf_query::access::{AccessStep, RangeEdge};
 use inf_query::page::{PageError, PageOutcome, PageResume, RangePager};
@@ -116,7 +121,8 @@ fn run_page(
             None => true,
             Some(vm) => {
                 let tape = TapeDoc::from_bytes(doc).expect("valid idoc");
-                vm.eval(tape.root(), 10_000).expect("fuel suffices").verdict
+                let meter = &mut EntryMeter::new();
+                vm.eval(tape.root(), 10_000, meter).expect("fuel suffices").verdict
             }
         };
         if matched {
