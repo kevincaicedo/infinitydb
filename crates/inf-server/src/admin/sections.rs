@@ -350,6 +350,7 @@ fn pubsub_sum_lines(text: &mut String, scope: &str, totals: &crate::control::Mem
     push(text, &format!("pubsub_sums_scope:{scope}"));
     push(text, &format!("pubsub_barrier_holds:{}", totals.pubsub_barrier_holds));
     push(text, &format!("pubsub_reserved_skips:{}", totals.pubsub_reserved_skips));
+    text.push_str("\r\n");
 }
 
 /// `INFO` — the stats lines.
