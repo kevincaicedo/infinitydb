@@ -908,6 +908,9 @@ rows=(
   # first met (4 MiB of staging beside 64 KiB segments) is built, and the
   # geometry's own oracle reads the missing refusal.
   "inf_canary_log_geometry_unchecked crate-test inf-log test:geometry segment_below_the_largest_frame_is_refused expected SegmentBelowFrame"
+  # ADR-0199 D1: the sync due is a coverage target. Planted, a tick over a
+  # covering entry, once counted covered, owes one byte past the queue: the
+  # due a flag kept, which no barrier on a quiet cell discharges.
   "inf_canary_due_outlives_coverage crate-test inf-log lib a_tick_over_a_covering_standalone_owes_nothing a due with nothing to cover outlives every barrier"
   # ADR-0199 D2.4: only coverage that reaches the target discharges it.
   # Planted, the target reads covered while any entry is unfolded, so a
