@@ -1547,6 +1547,9 @@ mod ident_tests {
     }
 
     proptest! {
+        // The canary's planted reds would write their seeds into the tree.
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
+
         #[test]
         fn a_read_is_the_located_walk_less_its_paths(value in arb_value(), path in arb_path()) {
             let program = compile(path.as_bytes()).expect("compiles");
