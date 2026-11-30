@@ -4,7 +4,10 @@
 //! The ring seals frames of up to `capacity_bytes`; the rotor stores each in
 //! one segment. A pair whose segment cannot hold the largest frame the ring
 //! can seal would boot, serve, and stop the node at the first LOG step that
-//! sealed such a frame. [`LogGeometry`] makes that pair unrepresentable: its
+//! sealed such a frame. One that holds it and little more can be left, when
+//! the disk refuses the next segment, with a staged frame no segment takes: a
+//! checkpoint's swap waits for that frame and holds the truncation that would
+//! free the space. [`LogGeometry`] makes both unrepresentable: its
 //! one constructor judges five rows and refuses with a typed
 //! [`LogGeometryError`] naming the numbers, and [`StagingRing::new`] and the
 //! [`SegmentRotor`] constructors take nothing else. Configuration validates
@@ -38,13 +41,6 @@ use crate::staging::{MAX_FRAMES_IN_FLIGHT, StagingConfig};
 /// recycle sentinel is one block of a file's previous life, overwritten like
 /// any other.
 ///
-/// Under `Direct` a segment is a multiple of [`FRAME_ALIGN`] (row 4 of
-/// [`LogGeometry::new`]), and `align_up(C)` is the least such multiple at or
-/// above `C`, so there `segment_bytes ≥ align_up(C)` holds exactly when
-/// `segment_bytes ≥ C`: both modes ask a segment to hold the capacity. The
-/// bound is still taken per layout, so it is exact: a `Buffered` segment
-/// smaller than one block is legal when it holds `C`.
-///
 /// Exact for every `capacity_bytes ≤ DEFAULT_MAX_FRAME_LEN`. Above
 /// `u32::MAX − 4095` the aligned length saturates at `u32::MAX`, which no
 /// geometry reaches: [`LogGeometry::new`] judges row 2 before row 5.
@@ -53,10 +49,28 @@ pub const fn max_sealed_frame_bytes(staging: StagingConfig, io_mode: SegmentIoMo
     io_mode.layout().padded_len(staging.capacity_bytes)
 }
 
-/// The largest staging capacity that leaves `segment` room for two of the
-/// ring's largest frames, the pool wait's bound and one block (ADR-0221 D3):
-/// `(S − W − FRAME_ALIGN) / 2`, rounded down to a block under `Direct`,
-/// where a frame is padded to one. Zero for a segment that holds no ring.
+/// The least legal segment beside a ring of `staging` (ADR-0221 D3): row 5 of
+/// [`LogGeometry::new`] solved for `S`, where the pool wait's bound is a
+/// fraction of it. A multiple of [`FRAME_ALIGN`] under `Direct` (row 4).
+#[must_use]
+pub const fn least_segment_bytes(staging: StagingConfig, segment: SegmentConfig) -> u64 {
+    let kept = 2 * max_sealed_frame_bytes(staging, segment.io_mode) as u64 + FRAME_ALIGN as u64;
+    let least = match segment.pool_wait() {
+        Some(bound) => {
+            let waits = bound.divisor() as u64;
+            (kept * waits).div_ceil(waits - 1)
+        }
+        None => kept,
+    };
+    match segment.io_mode {
+        SegmentIoMode::Buffered => least,
+        SegmentIoMode::Direct => least.next_multiple_of(FRAME_ALIGN as u64),
+    }
+}
+
+/// The largest staging capacity `segment` is legal beside, by the same row:
+/// `(S − W − FRAME_ALIGN) / 2`, rounded down to a block under `Direct`, where
+/// a frame is padded to one. Zero for a segment that holds no ring.
 #[must_use]
 pub const fn max_staging_capacity_bytes(segment: SegmentConfig) -> u32 {
     let kept = segment.pool_wait_bytes().saturating_add(FRAME_ALIGN);
@@ -98,10 +112,13 @@ impl LogGeometry {
     /// 4. under `Direct`, `segment_bytes` is a multiple of `FRAME_ALIGN`: an
     ///    aligned frame needs an aligned segment end, or the last frame's
     ///    padding would run past the preallocation (ADR-0086 D3).
-    /// 5. `segment_bytes ≥ max_sealed_frame_bytes(staging, io_mode)`: a
-    ///    segment holds the largest frame the ring can seal. It subsumes a
-    ///    zero segment in both modes and, with row 4, any `Direct` segment
-    ///    under one block.
+    /// 5. `segment_bytes ≥ 2 × max_sealed_frame_bytes(staging, io_mode) +
+    ///    pool_wait_bytes() + FRAME_ALIGN` (ADR-0221 D3), in `u64`. The
+    ///    MAINTAIN that finds no space for the next segment sees at most a
+    ///    frame and the wait's bound in the active one and at most a frame
+    ///    in the builder: that frame still fits, and a block is left for
+    ///    the begin marker whose checkpoint frees the space. It subsumes a
+    ///    zero segment in both modes.
     ///
     /// # Errors
     /// The [`LogGeometryError`] of the first row the pair fails, carrying
@@ -136,12 +153,14 @@ impl LogGeometry {
             return Err(LogGeometryError::SegmentNotAligned { segment_bytes, align: FRAME_ALIGN });
         }
         let frame_bytes = max_sealed_frame_bytes(staging, segment.io_mode);
+        let row = 2 * frame_bytes as u64 + segment.pool_wait_bytes() as u64 + FRAME_ALIGN as u64;
         // The canary build skips this row alone (ADR-0090 D5); the shipped
         // pair passes it either way, so `DEFAULT` still evaluates.
         let checked = !cfg!(inf_canary_log_geometry_unchecked);
-        if checked && segment_bytes < frame_bytes {
+        if checked && (segment_bytes as u64) < row {
             return Err(LogGeometryError::SegmentBelowFrame {
                 segment_bytes,
+                least_segment_bytes: least_segment_bytes(staging, segment),
                 frame_bytes,
                 capacity_bytes,
                 layout: segment.io_mode.layout(),
@@ -190,10 +209,13 @@ pub enum LogGeometryError {
     FramesInFlightOutOfRange { frames_in_flight: u8, max: u8 },
     /// Row 4: a `Direct` segment that does not end on a block.
     SegmentNotAligned { segment_bytes: u32, align: u32 },
-    /// Row 5: a segment smaller than the largest frame the ring can seal,
-    /// `frame_bytes`, taken from `capacity_bytes` under `layout`.
+    /// Row 5: a segment without room for two of the largest frame the ring
+    /// can seal (`frame_bytes`, taken from `capacity_bytes` under `layout`),
+    /// the pool wait's bound and one block. `least_segment_bytes` is the
+    /// least legal segment beside this ring.
     SegmentBelowFrame {
         segment_bytes: u32,
+        least_segment_bytes: u64,
         frame_bytes: u32,
         capacity_bytes: u32,
         layout: FrameLayout,
@@ -225,21 +247,23 @@ impl fmt::Display for LogGeometryError {
             ),
             LogGeometryError::SegmentBelowFrame {
                 segment_bytes,
+                least_segment_bytes,
                 frame_bytes,
                 capacity_bytes,
                 layout,
             } => {
                 write!(
                     f,
-                    "segment_bytes {segment_bytes} is below the largest frame the staging ring \
-                     can seal, {frame_bytes} bytes (a capacity of {capacity_bytes} bytes of \
-                     records and framing, "
+                    "segment_bytes {segment_bytes} is below the least legal segment, \
+                     {least_segment_bytes} bytes: a segment holds two of the largest frame the \
+                     staging ring can seal, {frame_bytes} bytes (a capacity of {capacity_bytes} \
+                     bytes of records and framing, "
                 )?;
                 match layout {
                     FrameLayout::Packed => f.write_str("packed")?,
                     FrameLayout::Aligned => write!(f, "padded to {FRAME_ALIGN}-byte blocks")?,
                 }
-                f.write_str("): a segment holds at least one frame")
+                write!(f, "), the wait for a recycled segment and one {FRAME_ALIGN}-byte block")
             }
         }
     }
@@ -267,18 +291,21 @@ mod tests {
     fn each_refusal_states_its_rule_and_numbers() {
         let below = LogGeometryError::SegmentBelowFrame {
             segment_bytes: 65_536,
+            least_segment_bytes: 8_392_704,
             frame_bytes: 4_194_304,
             capacity_bytes: 4_194_304,
             layout: FrameLayout::Packed,
         };
         assert_eq!(
             below.to_string(),
-            "segment_bytes 65536 is below the largest frame the staging ring can seal, 4194304 \
-             bytes (a capacity of 4194304 bytes of records and framing, packed): a segment \
-             holds at least one frame"
+            "segment_bytes 65536 is below the least legal segment, 8392704 bytes: a segment \
+             holds two of the largest frame the staging ring can seal, 4194304 bytes (a capacity \
+             of 4194304 bytes of records and framing, packed), the wait for a recycled segment \
+             and one 4096-byte block"
         );
         let aligned = LogGeometryError::SegmentBelowFrame {
             segment_bytes: 0,
+            least_segment_bytes: 16_384,
             frame_bytes: 4096,
             capacity_bytes: 48,
             layout: FrameLayout::Aligned,

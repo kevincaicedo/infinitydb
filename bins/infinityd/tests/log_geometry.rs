@@ -145,14 +145,20 @@ fn assert_refused(boot: &Boot, words: &[&str]) {
 /// frame no segment holds.
 #[test]
 fn a_segment_below_the_staging_frame_is_refused_before_listen() {
-    let boot = boot("ledger-pair", &["--segment-bytes", "65536", "--log-staging-mib", "4"]);
-    assert_refused(&boot, &["65536", "4194304", "raise --segment-bytes to at least 4194304"]);
+    let pair = ["--segment-bytes", "65536", "--log-staging-mib", "4", "--barrier-class"];
+    for (class, least) in [("flush", "8392704"), ("fua", "11190272")] {
+        let boot = boot("ledger-pair", &[&pair[..], &[class]].concat());
+        let cure = format!("raise --segment-bytes to at least {least}");
+        assert_refused(&boot, &["65536", "4194304", &cure]);
+    }
 }
 
-/// The control leg: the floor pair, a segment exactly one frame long, serves.
+/// The control leg: the least legal segment under the flush class, two frames
+/// and a block (ADR-0221 D3), serves.
 #[test]
-fn a_segment_of_one_staging_frame_serves() {
-    let boot = boot("floor", &["--segment-bytes", "4194304", "--log-staging-mib", "4"]);
+fn the_least_legal_segment_serves() {
+    let flush = ["--log-staging-mib", "4", "--barrier-class", "flush"];
+    let boot = boot("floor", &[&["--segment-bytes", "8392704"], &flush[..]].concat());
     assert_eq!(boot.outcome, Outcome::Served, "the floor pair did not serve: {boot:?}");
 }
 
@@ -161,9 +167,9 @@ fn a_segment_of_one_staging_frame_serves() {
 fn one_byte_below_the_floor_is_refused() {
     let boot = boot(
         "one-short",
-        &["--segment-bytes", "4194303", "--log-staging-mib", "4", "--barrier-class", "flush"],
+        &["--segment-bytes", "8392703", "--log-staging-mib", "4", "--barrier-class", "flush"],
     );
-    assert_refused(&boot, &["4194303", "4194304"]);
+    assert_refused(&boot, &["8392703", "8392704"]);
 }
 
 /// The same value under the fua class meets the alignment row first: an

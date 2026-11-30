@@ -110,9 +110,14 @@ impl PoolWaitBound {
     /// `Direct` segment size is a multiple of `FRAME_ALIGN` (4 KiB).
     #[must_use]
     pub const fn bytes(self, segment_bytes: u32) -> u32 {
+        segment_bytes / self.divisor()
+    }
+
+    /// The segment is this many waits long.
+    pub(crate) const fn divisor(self) -> u32 {
         match self {
-            PoolWaitBound::Quarter => segment_bytes / 4,
-            PoolWaitBound::Eighth => segment_bytes / 8,
+            PoolWaitBound::Quarter => 4,
+            PoolWaitBound::Eighth => 8,
         }
     }
 }
@@ -240,17 +245,25 @@ impl SegmentConfig {
     /// the room the geometry left for it.
     #[must_use]
     pub const fn pool_wait_bytes(self) -> u32 {
+        match self.pool_wait() {
+            Some(bound) => bound.bytes(self.segment_bytes),
+            None => 0,
+        }
+    }
+
+    /// The bound a pool wait runs to, where one can start at all.
+    pub(crate) const fn pool_wait(self) -> Option<PoolWaitBound> {
         match (self.prealloc, self.io_mode) {
             (PreallocPolicy::WaitForPool { bound }, SegmentIoMode::Direct)
                 if self.recycle_slots > 0 && self.seal_after_ms.is_none() =>
             {
-                bound.bytes(self.segment_bytes)
+                Some(bound)
             }
             (
                 PreallocPolicy::WaitForPool { .. },
                 SegmentIoMode::Direct | SegmentIoMode::Buffered,
             )
-            | (PreallocPolicy::Immediate, SegmentIoMode::Direct | SegmentIoMode::Buffered) => 0,
+            | (PreallocPolicy::Immediate, SegmentIoMode::Direct | SegmentIoMode::Buffered) => None,
         }
     }
 }
@@ -388,7 +401,7 @@ impl FrameSlot {
 /// (`StagingRing::stage`); the ring and the rotor are built from one
 /// geometry, by construction and not by type (the server builds a cell's
 /// rotor and its ring from one configuration); and that geometry holds a
-/// segment of at least the largest frame its capacity seals under the
+/// segment of at least two of the largest frame its capacity seals under the
 /// configured mode (`LogGeometry::new`, row 5), so no sealed frame reaches
 /// the other branch.
 /// Release, not debug: a frame reserved past the preallocation is written

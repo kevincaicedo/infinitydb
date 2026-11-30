@@ -76,7 +76,8 @@ pub use frame::{
 };
 pub use fs::{SegmentIoMode, TierIoMode, is_storage_exhausted};
 pub use geometry::{
-    LogGeometry, LogGeometryError, max_sealed_frame_bytes, max_staging_capacity_bytes,
+    LogGeometry, LogGeometryError, least_segment_bytes, max_sealed_frame_bytes,
+    max_staging_capacity_bytes,
 };
 pub use limits::{REORDER_WINDOW_FRAMES, WRITE_THROUGH_WINDOW_ENTRIES};
 pub use lsn::{Lsn, MAX_SEGMENT_LEN, SegmentId, check_segment_len};
