@@ -777,13 +777,14 @@ impl DurableScenario {
             scenario.clean_stop = true;
             scenario.double_cut = false;
             scenario.cells = 4;
-            scenario.segment_bytes = 64 << 10;
-            scenario.ckpt_interval_bytes = 32 << 10;
-            scenario.ops_per_writer = 300;
-            // Frames of one to four blocks (four `always` writers batch
-            // at most ~48 KiB, under the 64 KiB segment): the last
-            // residue frame's body spans several aligned offsets, so a
-            // stop's data end lands inside one on a fair share of boots.
+            scenario.segment_bytes = 96 << 10;
+            scenario.ckpt_interval_bytes = 48 << 10;
+            scenario.ops_per_writer = 450;
+            // Frames of one to eight blocks (the ring beside these segments
+            // is 32 KiB at least): the last residue frame's body spans
+            // several aligned offsets, so a stop's data end lands inside one
+            // on a fair share of boots. A 64 KiB segment leaves a ring of 20
+            // KiB, where an everysec write of 12 KB parks behind the device.
             scenario.value_pad_max = 12_000;
         }
         scenario
