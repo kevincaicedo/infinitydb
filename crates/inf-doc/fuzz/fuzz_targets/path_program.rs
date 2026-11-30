@@ -154,8 +154,9 @@ fn exercise_metered(program: &PathProgram) {
         let doc = TapeDoc::from_validated_bytes(&fixture.bytes);
         let mut meter = EntryMeter::with_limit(WALK_ENTRIES_MAX);
         let read = path::eval(program, doc.root(), &limits, &mut meter);
-        let read = (read.map(|read| read.len()), WALK_ENTRIES_MAX - meter.left());
-        assert_eq!(read, (want, walker.spent), "{}: a read's end and charges", fixture.name);
+        let read = (read.map(|read| read.len()), meter.left());
+        let want = (want, WALK_ENTRIES_MAX - walker.spent);
+        assert_eq!(read, want, "{}: a read's end and the entries left", fixture.name);
     }
 }
 
