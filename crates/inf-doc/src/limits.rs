@@ -89,7 +89,7 @@ impl DocLimits {
 /// Document entries one command may pass on one cell: the ceiling every
 /// `EntryMeter` starts at or under, which no build or configuration raises
 /// (ADR-0217 D6). Crossing: the command answers `ERR path examined too many
-/// entries`, nothing is written, and the cell's `json_path_walks_refused`
+/// entries`, nothing is written, and the cell's `json_path_walks_refused_cell`
 /// counts it.
 pub const PATH_WALK_ENTRIES_MAX: u64 = 1 << 22;
 /// Bytes of a compare one charge covers (ADR-0217 D6). Crossing: none; a

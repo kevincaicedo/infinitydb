@@ -189,7 +189,7 @@ ERR path examined too many entries
 ```
 
 and changes nothing: no partial match set is served, and the refusing cell's
-`json_path_walks_refused` (`INFO stats`) counts it. The limit is a ceiling
+`json_path_walks_refused_cell` (`INFO stats`) counts it. The limit is a ceiling
 that no build or configuration raises. Every path and every key a command names on that cell
 spends it together. A `JSON.MGET` whose keys lie on several cells spends one
 limit on each, so whether it is refused depends on how its keys spread. A

@@ -226,7 +226,7 @@ pub(crate) fn execute_json(
         "a declined reply refused nothing"
     );
     fold_reply_refusals(&cx.node, settled.refusals(), settled.refused_bytes());
-    let walks_refused = &cx.node.json_path_walks_refused;
+    let walks_refused = &cx.node.json_path_walks_refused_cell;
     walks_refused.set(walks_refused.get().saturating_add(settled.walks_refused()));
 }
 

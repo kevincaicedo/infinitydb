@@ -403,7 +403,10 @@ fn stats_section(
         let refused_bytes = node.json_reply_refused_bytes_cell.get();
         push(text, &format!("json_reply_refused_bytes_cell:{refused_bytes}"));
         // ADR-0217 D6: commands a spent meter refused (cell scope).
-        push(text, &format!("json_path_walks_refused:{}", node.json_path_walks_refused.get()));
+        push(
+            text,
+            &format!("json_path_walks_refused_cell:{}", node.json_path_walks_refused_cell.get()),
+        );
     }
     push(text, "latest_fork_usec:0");
 }

@@ -55,7 +55,7 @@ const SETUP_BOUND: Duration = Duration::from_secs(60);
 const REFUSED: &[u8] = b"-ERR path examined too many entries\r\n";
 
 /// `INFO stats`' count of commands a spent meter refused, cell scope.
-const REFUSED_COUNTER: &str = "json_path_walks_refused:";
+const REFUSED_COUNTER: &str = "json_path_walks_refused_cell:";
 
 /// `$`-mode `JSON.GET` of no match.
 const EMPTY: &[u8] = b"$2\r\n[]\r\n";
