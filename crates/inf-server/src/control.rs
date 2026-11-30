@@ -3512,7 +3512,7 @@ mod tests {
 
     use super::{
         BoardObservation, BoardSweep, CkptBoard, CkptSlot, CkptSpace, CkptTarget, ControlHandle,
-        LastSave, SweepStep,
+        LastSave, MemoryBoard, MemoryGauges, SweepStep,
     };
     use crate::exec::NodeInfo;
 
@@ -3522,6 +3522,61 @@ mod tests {
 
     fn headroom(units: u64) -> NonZeroU64 {
         NonZeroU64::new(units).expect("nonzero")
+    }
+
+    /// Gauges with a value of its own in every field, `base` apart per cell. A field the struct
+    /// gains is a compile error here: no `..Default`.
+    fn gauges(base: u64) -> MemoryGauges {
+        MemoryGauges {
+            used_bytes: base + 1,
+            pool_used_bytes: base + 2,
+            docs_live: base + 3,
+            doc_tape_bytes: base + 4,
+            doc_arena_bytes: base + 5,
+            doc_resident_bytes: base + 6,
+            doc_intern_bytes: base + 7,
+            doc_slack_bytes: base + 8,
+            doc_scratch_bytes: base + 9,
+            doc_path_cache_bytes: base + 10,
+            idx_tree_bytes: base + 11,
+            idx_slack_bytes: base + 12,
+            pubsub_barrier_holds: base + 13,
+            pubsub_reserved_skips: base + 14,
+            db_keys: core::array::from_fn(|i| base + 15 + i as u64),
+            db_expires: core::array::from_fn(|i| base + 100 + i as u64),
+        }
+    }
+
+    /// Every field a cell publishes is in the node's sum, its own field: no test of a section
+    /// reads a sum of each.
+    #[test]
+    fn a_memory_boards_totals_sum_every_field_of_every_cell() {
+        let board = MemoryBoard::new(2);
+        board.slot(0).publish(gauges(1_000));
+        board.slot(1).publish(gauges(5_000));
+        let [a, b] = [gauges(1_000), gauges(5_000)];
+        let want = MemoryGauges {
+            used_bytes: a.used_bytes + b.used_bytes,
+            pool_used_bytes: a.pool_used_bytes + b.pool_used_bytes,
+            docs_live: a.docs_live + b.docs_live,
+            doc_tape_bytes: a.doc_tape_bytes + b.doc_tape_bytes,
+            doc_arena_bytes: a.doc_arena_bytes + b.doc_arena_bytes,
+            doc_resident_bytes: a.doc_resident_bytes + b.doc_resident_bytes,
+            doc_intern_bytes: a.doc_intern_bytes + b.doc_intern_bytes,
+            doc_slack_bytes: a.doc_slack_bytes + b.doc_slack_bytes,
+            doc_scratch_bytes: a.doc_scratch_bytes + b.doc_scratch_bytes,
+            doc_path_cache_bytes: a.doc_path_cache_bytes + b.doc_path_cache_bytes,
+            idx_tree_bytes: a.idx_tree_bytes + b.idx_tree_bytes,
+            idx_slack_bytes: a.idx_slack_bytes + b.idx_slack_bytes,
+            pubsub_barrier_holds: a.pubsub_barrier_holds + b.pubsub_barrier_holds,
+            pubsub_reserved_skips: a.pubsub_reserved_skips + b.pubsub_reserved_skips,
+            db_keys: core::array::from_fn(|i| a.db_keys[i] + b.db_keys[i]),
+            db_expires: core::array::from_fn(|i| a.db_expires[i] + b.db_expires[i]),
+        };
+        assert_eq!(board.totals(), want);
+        // A cell's later publication takes its own slot's place, never adds to it.
+        board.slot(0).publish(gauges(1_000));
+        assert_eq!(board.totals(), want);
     }
 
     /// The pre-change folds, one whole-board pass at one instant: the
