@@ -1287,6 +1287,7 @@ fn raw_order_results(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "a test starts its own meter, not cell code")]
 mod tests {
     use super::*;
     use crate::JsonParser;
