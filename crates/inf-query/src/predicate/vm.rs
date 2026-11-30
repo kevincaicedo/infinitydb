@@ -1077,7 +1077,7 @@ mod tests {
         let text = |last: char| format!("{}{last}", "s".repeat(BLOCK_BYTES));
         let predicate = Predicate::In {
             path: p("$[*]"),
-            members: vec![Constant::Utf8(text('x').into()), Constant::Utf8(text('y').into())],
+            members: vec![Constant::Utf8(text('x')), Constant::Utf8(text('y'))],
         };
         let doc = tape_of(&format!(r#"["{0}","{0}","{0}"]"#, text('z')));
         let tape = TapeDoc::from_bytes(&doc).expect("valid idoc");
