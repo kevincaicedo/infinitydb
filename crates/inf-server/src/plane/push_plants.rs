@@ -16,7 +16,7 @@ pub(super) async fn effective_at_dispatch<
     units: &'u GateUnits,
     key: ConnKey,
     (verb, kind, names): (SubVerb, SubKind, &[&[u8]]),
-    pending: &mut VecDeque<PendingReply<'u>>,
+    pending: &mut impl Extend<PendingReply<'u>>,
 ) -> bool {
     let mut frames = OpenReply::new(shared.take_reply_buf());
     let Some(changes) = shared.with_conn(key, |conn| match verb {
@@ -45,7 +45,7 @@ pub(super) async fn effective_at_dispatch<
         }
     }
     flush_sub_deltas(shared, units, notes).await;
-    pending.push_back(PendingReply::Done(frames.finish()));
+    pending.extend([PendingReply::Done(frames.finish())]);
     true
 }
 
