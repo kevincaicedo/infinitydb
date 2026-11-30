@@ -8,9 +8,10 @@
 //! The oracle is the eight properties of the push-order model, read from each subscriber's wire,
 //! its commands and the steps the publisher's commands were sent; it reads nothing of the node. A
 //! subscription whose window overlaps another's of the name on its cell may be confirmed before
-//! the owner knows the cell (ADR-0185 C4.6), so the properties that take its publishes as reaching
-//! it do not judge it: `excluded_c46` counts those. The overlap is taken from the send of the
-//! command, not its dispatch, so it covers every such window and some that are none.
+//! the owner knows the cell (ADR-0185 C4.6), so the properties that take a publish as reaching it
+//! do not judge a publish sent before the other window's confirmation is read: `excluded_c46`
+//! counts those publishes. The overlap is taken from the send of the command, not its dispatch, so
+//! it covers every such window and some that are none.
 
 use std::os::fd::RawFd;
 use std::rc::Rc;
@@ -570,8 +571,8 @@ impl Run {
             if cells[subscriber.cell].iterations < by {
                 return true;
             }
-            let name = published[publish].name;
-            if !excluded(subscribers, number, name) && !subscriber.received.contains(&publish) {
+            let judged = !excluded(subscribers, number, &published[publish]);
+            if judged && !subscriber.received.contains(&publish) {
                 violations.push(format!(
                     "{}: order.no_hold: publish {publish} is counted and not on the wire",
                     subscriber.label
@@ -621,13 +622,15 @@ impl Run {
             let mut missed = None;
             for (publish, published) in episode.published.iter().enumerate() {
                 let got = subscriber.received.iter().filter(|id| **id == publish).count();
-                let judged = !excluded(&episode.subscribers, number, published.name);
-                if got > 1 || (got == 0 && judged && subscriber.reached_by(published)) {
+                let reached = subscriber.reached_by(published);
+                let judged = !excluded(&episode.subscribers, number, published);
+                if got > 1 || (got == 0 && judged && reached) {
                     self.violations.push(format!(
                         "{label}: order.reach_after_confirm: publish {publish} received {got} times"
                     ));
                 }
-                self.reached.reach_judged += u64::from(judged && subscriber.reached_by(published));
+                self.reached.reach_judged += u64::from(reached && judged);
+                self.reached.excluded_c46 += u64::from(reached && !judged);
                 let after = subscriber.confirmed[0].is_some_and(|read| read < published.sent);
                 let left = subscriber.place(Unsubscribe(N)).is_some() && published.name == N;
                 if left && judged && after && got == 0 {
@@ -644,11 +647,6 @@ impl Run {
                     ));
                 }
             }
-            let excluded = [N, M].into_iter().filter(|name| {
-                subscriber.place(Subscribe(*name)).is_some()
-                    && excluded(&episode.subscribers, number, *name)
-            });
-            self.reached.excluded_c46 += excluded.count() as u64;
         }
     }
 
@@ -694,19 +692,22 @@ impl Run {
     }
 }
 
-/// Whether another subscriber's window of `name` on the cell overlaps `number`'s: from the send of
-/// its pipeline to its confirmation's read.
-fn excluded(subscribers: &[Subscriber], number: usize, name: Name) -> bool {
+/// Whether another subscriber's window of the publish's name on the cell overlaps `number`'s, each
+/// from the send of its pipeline to its confirmation's read, and still stood as the publish was
+/// sent: the owner may not know the cell yet. Past the window's end it does.
+fn excluded(subscribers: &[Subscriber], number: usize, published: &Published) -> bool {
     let window = |subscriber: &Subscriber| {
-        subscriber.place(Subscribe(name))?;
-        Some((subscriber.first_sent, subscriber.confirmed[at(name)].unwrap_or(u64::MAX)))
+        subscriber.place(Subscribe(published.name))?;
+        let confirmed = subscriber.confirmed[at(published.name)];
+        Some((subscriber.first_sent, confirmed.unwrap_or(u64::MAX)))
     };
     let own = &subscribers[number];
     let Some((from, to)) = window(own) else { return false };
     subscribers.iter().enumerate().any(|(other, subscriber)| {
         other != number
             && subscriber.cell == own.cell
-            && window(subscriber).is_some_and(|(start, end)| start <= to && from <= end)
+            && window(subscriber)
+                .is_some_and(|(start, end)| start <= to && from <= end && published.sent <= end)
     })
 }
 

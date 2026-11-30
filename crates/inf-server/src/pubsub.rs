@@ -550,7 +550,8 @@ impl<K: Copy + Eq> PubSubCell<K> {
     pub(crate) fn leave(&mut self, kind: SubKind, name: &[u8], conn: K) -> bool {
         let local = self.names_mut(kind);
         let Some(freed) = withdraw(&mut local.receiving, name, conn) else { return false };
-        let emptied = !local.bears(name);
+        // Canary: a 1→0 whatever still bears the name.
+        let emptied = cfg!(inf_canary_push_leave_always_empties) || !local.bears(name);
         self.bytes = self.bytes.saturating_sub(freed);
         emptied
     }

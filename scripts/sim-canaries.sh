@@ -1612,6 +1612,8 @@ ordered_rows=(
   "inf_canary_push_effective_at_dispatch m45-push-order order.after_earlier"
   "inf_canary_push_hold_behind_pending crate-test inf-server lib a_push_to_a_confirmed_subscription_precedes_a_later_frozen_get order.no_hold: written at once"
   "inf_canary_push_hold_behind_pending m45-push-order order.no_hold"
+  "inf_canary_push_leave_always_empties crate-test inf-server lib a_transition_is_judged_over_the_list_and_the_reserved_set while B's reservation stands"
+  "inf_canary_push_leave_always_empties m45-push-order order.reach_after_confirm"
   "inf_canary_push_no_barrier crate-test inf-server lib replies_and_confirmations_leave_in_command_order wire.reply_order: no confirmation precedes"
   "inf_canary_push_no_barrier m45-push-order wire.reply_order"
   "inf_canary_push_self_direct crate-test inf-server lib a_subscriber_reads_its_own_publish_after_the_count order.self_after_reply: the own frame follows its count"

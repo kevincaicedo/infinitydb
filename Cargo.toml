@@ -247,6 +247,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_push_confirm_queued)',
     'cfg(inf_canary_push_effective_at_dispatch)',
     'cfg(inf_canary_push_hold_behind_pending)',
+    'cfg(inf_canary_push_leave_always_empties)',
     'cfg(inf_canary_push_no_barrier)',
     'cfg(inf_canary_push_self_direct)',
     'cfg(inf_canary_push_unsub_at_dispatch)',
