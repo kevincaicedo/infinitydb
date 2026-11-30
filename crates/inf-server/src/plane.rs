@@ -82,8 +82,8 @@ mod dispatch;
 mod fabric;
 mod ns_ddl;
 mod publish;
-// The subscribe family's canaries that are another order of its steps.
 mod pumps;
+// The subscribe family's canaries that are another order of its steps.
 #[cfg(any(
     inf_canary_push_confirm_before_ack,
     inf_canary_push_effective_at_dispatch,
