@@ -157,7 +157,7 @@ pub(super) struct Link {
     /// sequence; the pump emits each right after that publish's count
     /// reply (ADR-0101 D3/D4). Bounded by the in-flight window and empty
     /// for every connection that is not a self-subscribed publisher.
-    /// Written by [`Conn::stash_self_push`].
+    /// Written by [`ConnSlab::stash_self_push`].
     self_push: Vec<(u64, Vec<u8>)>,
     /// Canary: the pushes held behind the replies the pump owes.
     #[cfg(inf_canary_push_hold_behind_pending)]
@@ -407,6 +407,89 @@ pub(super) struct ParseTarget<'a> {
     pub(super) draining: bool,
 }
 
+/// The confirm step's permit: [`ConnSlab::confirm`] alone makes one, from the
+/// barrier's receipt, so a registration enters the delivery lists only in the
+/// step that writes its confirmation (ADR-0218 D1).
+pub(crate) struct Confirming<'w> {
+    _drained: Drained<'w>,
+}
+
+impl Confirming<'_> {
+    /// A permit for a registry with no connection above it, or for a canary
+    /// that subscribes outside the confirm step.
+    #[cfg(any(test, inf_canary_push_effective_at_dispatch))]
+    pub(crate) fn over_no_window() -> Confirming<'static> {
+        Confirming { _drained: Drained::over_no_window() }
+    }
+}
+
+/// What one delivery frame is rendered into, opened only for a delivery
+/// target: in its connection's output by [`Conn::push`], or among the
+/// publisher's own frames by [`Receiver::hold_own`].
+pub(crate) struct MessageFrame<'a> {
+    out: &'a mut ReplyBuf,
+    proto: Protocol,
+}
+
+impl<'a> MessageFrame<'a> {
+    pub(crate) fn writer(self) -> RespWriter<'a> {
+        RespWriter::new(self.out, self.proto)
+    }
+}
+
+/// The publishing connection's own frames, held back to follow its publish's
+/// reply (ADR-0101 D3, D4), and the target's connection they are for.
+pub(super) struct SelfFrames {
+    conn: ConnKey,
+    frames: OpenReply,
+}
+
+impl SelfFrames {
+    pub(super) fn into_reply(self) -> OwnedReply {
+        self.frames.finish()
+    }
+}
+
+/// A delivery target with its own connection: what a delivery reads, and
+/// what it writes into, is that connection's and no other's.
+pub(super) struct Receiver<'c, 'w> {
+    conn: &'c mut Conn,
+    target: PushTarget<'w, ConnKey>,
+}
+
+impl<'c> Receiver<'c, '_> {
+    pub(super) fn slot(&self) -> &ConnSlot {
+        &self.conn.slot
+    }
+
+    pub(super) fn client_id(&self) -> u64 {
+        self.conn.cx.id
+    }
+
+    /// Whether this is the connection `key` names.
+    pub(super) fn is(&self, key: Option<ConnKey>) -> bool {
+        key == Some(self.target.conn())
+    }
+
+    /// Writes the push, at once: [`Conn::push`].
+    pub(super) fn push(self, write: impl FnOnce(MessageFrame<'_>)) -> Option<&'c mut Link> {
+        self.conn.push(self.target, write)
+    }
+
+    /// Adds a frame to the publisher's own, which ride its reply.
+    pub(super) fn hold_own(
+        self,
+        own: &mut Option<SelfFrames>,
+        write: impl FnOnce(MessageFrame<'_>),
+    ) {
+        let (conn, proto) = (self.target.conn(), self.conn.cx.proto);
+        let open = || SelfFrames { conn, frames: OpenReply::new(Vec::new()) };
+        let own = own.get_or_insert_with(open);
+        debug_assert!(own.conn == conn, "own frames are one connection's");
+        write(MessageFrame { out: own.frames.reply(), proto });
+    }
+}
+
 /// What a subscribe-family command's confirm step publishes.
 pub(super) enum ConfirmStep<'a> {
     /// A subscription, every delta it sent acknowledged: its reserved names
@@ -416,6 +499,17 @@ pub(super) enum ConfirmStep<'a> {
     /// An unsubscription of `names`, `None` the bare form: the context and
     /// the delivery lists drop them, before its deltas ship.
     Unsubscribe { key: ConnKey, kind: SubKind, names: Option<&'a [&'a [u8]]> },
+}
+
+impl ConfirmStep<'_> {
+    /// The connection whose step this is: its reservation's, or the one that
+    /// leaves.
+    fn conn(&self) -> ConnKey {
+        match self {
+            ConfirmStep::Subscribe { reservation, .. } => reservation.conn(),
+            ConfirmStep::Unsubscribe { key, .. } => *key,
+        }
+    }
 }
 
 /// What a `Peer` run-out found (ADR-0196 D2, A1.1).
@@ -473,25 +567,26 @@ impl Conn {
     /// confirmation, and a publish that missed an ended one is ordered after
     /// its `unsubscribe`. A slot that cannot send drops the confirmations.
     /// Returns the names that went 1→0 on the cell.
-    pub(super) fn confirm(
+    fn confirm(
         &mut self,
-        drained: Drained<'_>,
+        permit: &Confirming<'_>,
         registry: &mut PubSubCell<ConnKey>,
         step: ConfirmStep<'_>,
-    ) -> SubNotes {
+    ) -> (Emitted, SubNotes) {
         match step {
             ConfirmStep::Subscribe { reservation, frames } => {
-                registry.commit(reservation, &drained);
-                self.emit(frames);
-                SubNotes::new()
+                registry.commit(reservation, permit);
+                (self.emit(frames), SubNotes::new())
             }
             ConfirmStep::Unsubscribe { key, kind, names } => {
                 let mut dropped = OpenReply::new(Vec::new());
-                let out = match &mut self.slot {
+                let (out, emitted) = match &mut self.slot {
                     ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => {
-                        link.out.open()
+                        (link.out.open(), Emitted::Written)
                     }
-                    ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => dropped.reply(),
+                    ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => {
+                        (dropped.reply(), Emitted::Dropped)
+                    }
                 };
                 let mut notes = SubNotes::new();
                 for (name, removed) in pubsub::apply_unsubscribe(names, kind, &mut self.cx, out) {
@@ -499,7 +594,7 @@ impl Conn {
                         notes.push((kind, name, -1));
                     }
                 }
-                notes
+                (emitted, notes)
             }
         }
     }
@@ -557,13 +652,14 @@ impl Conn {
     }
 
     /// The one push writer (ADR-0218 D1): one frame into an active slot's
-    /// output, at once, whatever reply a later command is owed. Returns the
-    /// link written, whose output cap the caller enforces; a push is written
-    /// into no other state (ADR-0196 D4).
-    pub(super) fn push(
+    /// output, at once, whatever reply a later command is owed. Called for a
+    /// [`Receiver`], so `self` is its target's connection. Returns the link
+    /// written, whose output cap the caller enforces; a push is written into
+    /// no other state (ADR-0196 D4).
+    fn push(
         &mut self,
-        _: PushTarget<ConnKey>,
-        write: impl FnOnce(&mut ReplyBuf, Protocol),
+        _: PushTarget<'_, ConnKey>,
+        write: impl FnOnce(MessageFrame<'_>),
     ) -> Option<&mut Link> {
         let proto = self.cx.proto;
         match &mut self.slot {
@@ -572,40 +668,22 @@ impl Conn {
                 #[cfg(inf_canary_push_hold_behind_pending)]
                 if !self.pump_parked {
                     let mut held = OpenReply::new(Vec::new());
-                    write(held.reply(), proto);
+                    write(MessageFrame { out: held.reply(), proto });
                     link.held_push.push(held.finish());
                     return Some(link);
                 }
-                write(link.out.open(), proto);
+                write(MessageFrame { out: link.out.open(), proto });
                 Some(link)
             }
             // Canary: the delivery is written into a flushing slot.
             #[cfg(inf_canary_flushing_takes_delivery)]
             ConnSlot::Flushing { link, .. } => {
-                write(link.out.open(), proto);
+                write(MessageFrame { out: link.out.open(), proto });
                 Some(link)
             }
             #[cfg(not(inf_canary_flushing_takes_delivery))]
             ConnSlot::Flushing { .. } => None,
             ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => None,
-        }
-    }
-
-    /// Stashes the publisher's own frames of remote publish `seq`, which
-    /// the pump emits after that publish's reply (ADR-0101 D3). A slot that
-    /// cannot send gives the frames back.
-    pub(super) fn stash_self_push(
-        &mut self,
-        _: PushTarget<ConnKey>,
-        seq: u64,
-        frames: Vec<u8>,
-    ) -> Option<Vec<u8>> {
-        match self.link_mut() {
-            Some(link) => {
-                link.self_push.push((seq, frames));
-                None
-            }
-            None => Some(frames),
         }
     }
 
@@ -1099,6 +1177,55 @@ impl<T: DrainingEntry> ConnSlab<T> {
 }
 
 impl ConnSlab<Conn> {
+    /// The delivery target's own connection, `None` where its slot is vacant
+    /// or another generation's.
+    pub(super) fn receiver<'c, 'w>(
+        &'c mut self,
+        target: PushTarget<'w, ConnKey>,
+    ) -> Option<Receiver<'c, 'w>> {
+        let conn = self.get_mut(target.conn())?;
+        Some(Receiver { conn, target })
+    }
+
+    /// Stashes the publisher's own frames of remote publish `seq`, which
+    /// the pump emits after that publish's reply (ADR-0101 D3). A slot that
+    /// cannot send, or that is gone, gives the frames back.
+    pub(super) fn stash_self_push(&mut self, seq: u64, own: SelfFrames) -> Option<Vec<u8>> {
+        let SelfFrames { conn, frames } = own;
+        let frames = frames.finish().into_bytes();
+        match self.get_mut(conn).and_then(Conn::link_mut) {
+            Some(link) => {
+                link.self_push.push((seq, frames));
+                None
+            }
+            None => Some(frames),
+        }
+    }
+
+    /// A subscribe-family command's confirm step, on the connection it names:
+    /// [`Conn::confirm`]. A vacant slot's reservation ends here, so none
+    /// stands for a connection that left ahead of its step: its 1→0 deltas
+    /// are the caller's to ship.
+    pub(super) fn confirm(
+        &mut self,
+        drained: Drained<'_>,
+        registry: &mut PubSubCell<ConnKey>,
+        step: ConfirmStep<'_>,
+    ) -> (Emitted, SubNotes) {
+        if let Some(conn) = self.get_mut(step.conn()) {
+            return conn.confirm(&Confirming { _drained: drained }, registry, step);
+        }
+        let notes = match step {
+            ConfirmStep::Subscribe { reservation, .. } => {
+                let kind = reservation.kind();
+                let names = registry.abandon(reservation).into_iter();
+                names.map(|name| (kind, name, -1)).collect()
+            }
+            ConfirmStep::Unsubscribe { .. } => SubNotes::new(),
+        };
+        (Emitted::Vacant, notes)
+    }
+
     /// `Closed` on `key`: the slot's move from `Closing` into `Draining`,
     /// counted here, its one way in. Returns whether the slot moved; a
     /// stale or vacant key moves nothing.

@@ -107,11 +107,13 @@ mod split;
 pub use conn::OwnedOutcome;
 use conn::{
     CONN_SLOT_CAP, ClosedBy, ConfirmStep, ConnAdmission, ConnSlab, ConnSlot, Emitted, Idleness,
-    Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, RecvArm, RunOut, Sink, SweepClock,
+    Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, RecvArm, RunOut, SelfFrames, Sink,
+    SweepClock,
 };
+pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{FanLegs, FanReserve, PlaneFabric, PointOp, PubFanArgv};
 pub use credit::{MeshConfigRefused, checked_mesh_config};
-pub(crate) use dispatch::Drained;
+use dispatch::Drained;
 use dispatch::{
     CountedLegs, LegWindow, Legs, OrderedLegs, PendingReply, close_after_reply, is_scatter, pump,
     render_outcome, send_windowed,

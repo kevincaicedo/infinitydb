@@ -35,7 +35,7 @@ pub(super) async fn effective_at_dispatch<
             SubVerb::Subscribe => {
                 let reservation = registry.reserve(kind, vec![name], key);
                 notes.extend(reservation.transitions().map(|name| (kind, name.to_vec(), 1)));
-                registry.commit(reservation, &Drained::over_no_window());
+                registry.commit(reservation, &Confirming::over_no_window());
             }
             SubVerb::Unsubscribe => {
                 if registry.leave(kind, &name, key) {
@@ -74,10 +74,10 @@ pub(super) async fn confirm_before_ack<
     let reservation = shared.pubsub.borrow_mut().reserve(kind, added, key);
     let notes = reservation.transitions().map(|name| (kind, name.to_vec(), 1)).collect();
     let step = ConfirmStep::Subscribe { reservation, frames: &frames };
-    let confirmed =
-        shared.with_conn(key, |conn| conn.confirm(drained, &mut shared.pubsub.borrow_mut(), step));
+    let (emitted, _) =
+        shared.conns.borrow_mut().confirm(drained, &mut shared.pubsub.borrow_mut(), step);
     flush_sub_deltas(shared, units, notes).await;
-    confirmed.is_some()
+    emitted != Emitted::Vacant
 }
 
 /// An unsubscription out of the lists at its dispatch and confirmed once its

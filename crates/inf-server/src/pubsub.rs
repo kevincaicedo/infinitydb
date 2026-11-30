@@ -33,13 +33,14 @@
 //! per-message wakeups, no allocation per delivery beyond the output bytes.
 //! The `WaitList` stays the blocking-read primitive (BLPOP/XREAD, M3/M5).
 
+use core::marker::PhantomData;
 use std::collections::BTreeMap;
 
 use inf_wire::{CommandId, Protocol, ReplyBuf, RespWriter};
 
 use crate::exec::ConnCx;
 use crate::glob::glob_match;
-use crate::plane::Drained;
+use crate::plane::{Confirming, MessageFrame};
 
 // ---- subscription kinds --------------------------------------------------------
 
@@ -273,27 +274,37 @@ pub(crate) fn apply_unsubscribe(
 
 // ---- message frames --------------------------------------------------------------
 
-/// `[message, channel, payload]` delivery frame (push in RESP3).
-pub(crate) fn write_message(out: &mut ReplyBuf, proto: Protocol, channel: &[u8], payload: &[u8]) {
-    let mut w = RespWriter::new(out, proto);
-    w.push_header(3);
-    w.bulk(b"message");
-    w.bulk(channel);
-    w.bulk(payload);
+/// The subscription a message reaches its receiver by.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum Matched<'p> {
+    Channel,
+    Pattern(&'p [u8]),
 }
 
-/// `[pmessage, pattern, channel, payload]` delivery frame (push in RESP3).
-pub(crate) fn write_pmessage(
-    out: &mut ReplyBuf,
-    proto: Protocol,
-    pattern: &[u8],
+/// One delivery frame, a push in RESP3: `[message, channel, payload]`, or
+/// `[pmessage, pattern, channel, payload]`. The frame it fills is opened for
+/// a delivery target alone (ADR-0218 D1).
+pub(crate) fn write_message(
+    frame: MessageFrame<'_>,
+    matched: Matched<'_>,
     channel: &[u8],
     payload: &[u8],
 ) {
-    let mut w = RespWriter::new(out, proto);
-    w.push_header(4);
-    w.bulk(b"pmessage");
-    w.bulk(pattern);
+    message(frame.writer(), matched, channel, payload);
+}
+
+fn message(mut w: RespWriter<'_>, matched: Matched<'_>, channel: &[u8], payload: &[u8]) {
+    match matched {
+        Matched::Channel => {
+            w.push_header(3);
+            w.bulk(b"message");
+        }
+        Matched::Pattern(pattern) => {
+            w.push_header(4);
+            w.bulk(b"pmessage");
+            w.bulk(pattern);
+        }
+    }
     w.bulk(channel);
     w.bulk(payload);
 }
@@ -317,10 +328,11 @@ pub(crate) fn publish_fallback(
     let receivers = i64::from(on_channel) + patterns.len() as i64;
     RespWriter::new(out, cx.proto).int(receivers);
     if on_channel {
-        write_message(out, cx.proto, channel, payload);
+        message(RespWriter::new(out, cx.proto), Matched::Channel, channel, payload);
     }
     for pattern in patterns {
-        write_pmessage(out, cx.proto, pattern, channel, payload);
+        let matched = Matched::Pattern(pattern);
+        message(RespWriter::new(out, cx.proto), matched, channel, payload);
     }
 }
 
@@ -394,7 +406,17 @@ struct ReservedName {
     first: bool,
 }
 
-impl<K> Reservation<K> {
+impl<K: Copy> Reservation<K> {
+    pub(crate) fn kind(&self) -> SubKind {
+        self.kind
+    }
+
+    /// The connection the names are reserved for, which its confirm step
+    /// writes to.
+    pub(crate) fn conn(&self) -> K {
+        self.conn
+    }
+
     /// The names this reservation took 0→1 on its cell, whose deltas are
     /// acknowledged before it commits.
     pub(crate) fn transitions(&self) -> impl Iterator<Item = &[u8]> {
@@ -403,14 +425,19 @@ impl<K> Reservation<K> {
 }
 
 /// A connection the delivery lists hold for one name: what a push is
-/// written for (ADR-0218 D1). Its field is this file's, so only the lists'
-/// receiver iterators make one, one a registration.
+/// written for (ADR-0218 D1). Its fields are this file's, so only the lists'
+/// walk makes one, one a registration. `'w` is the walk's one call of its
+/// closure, so a target is spent inside it and none outlives a suspension.
 #[derive(Debug)]
-pub(crate) struct PushTarget<K>(K);
+pub(crate) struct PushTarget<'w, K> {
+    conn: K,
+    walk: PhantomData<&'w ()>,
+}
 
-impl<K: Copy> PushTarget<K> {
+impl<K: Copy> PushTarget<'_, K> {
+    /// The connection the push is for.
     pub(crate) fn conn(&self) -> K {
-        self.0
+        self.conn
     }
 }
 
@@ -530,9 +557,9 @@ impl<K: Copy + Eq> PubSubCell<K> {
     }
 
     /// The delivery lists' one adder, at the subscription's confirm step:
-    /// every reserved name moves from its reserved set to its list. The
-    /// barrier's receipt says the connection is owed no earlier reply.
-    pub(crate) fn commit(&mut self, reservation: Reservation<K>, _: &Drained<'_>) {
+    /// every reserved name moves from its reserved set to its list. Only the
+    /// confirm step has a permit, and it writes the confirmation.
+    pub(crate) fn commit(&mut self, reservation: Reservation<K>, _: &Confirming<'_>) {
         let Reservation { kind, conn, names } = reservation;
         // Canary: the lists hold the names since their dispatch.
         let names = if cfg!(inf_canary_push_confirm_queued) { Vec::new() } else { names };
@@ -543,6 +570,14 @@ impl<K: Copy + Eq> PubSubCell<K> {
             debug_assert!(freed.is_some(), "a reservation stands until its commit");
             self.bytes = self.bytes.saturating_sub(freed.unwrap_or(0)) + billed;
         }
+    }
+
+    /// Ends a reservation whose connection left ahead of its confirm step.
+    /// Returns the names that went 1→0 on this cell.
+    pub(crate) fn abandon(&mut self, reservation: Reservation<K>) -> Vec<Vec<u8>> {
+        let Reservation { kind, conn, names } = reservation;
+        let names = names.into_iter().map(|reserved| reserved.name);
+        names.filter(|name| self.release(kind, name, conn)).collect()
     }
 
     /// Takes a confirmed subscription out of `name`'s list. Returns true on
@@ -582,24 +617,26 @@ impl<K: Copy + Eq> PubSubCell<K> {
         self.channel_names.reserved.len() + self.pattern_names.reserved.len()
     }
 
-    /// Local subscribers of one channel (delivery order = subscription
-    /// order). Cloned out so delivery can borrow connections freely.
-    pub(crate) fn channel_receivers(&self, channel: &[u8]) -> Vec<PushTarget<K>> {
-        self.channel_names.receiving.get(channel).map(|conns| receivers(conns)).unwrap_or_default()
-    }
-
-    /// Local pattern subscriptions matching `channel`, in pattern
-    /// (BTreeMap) order — deterministic delivery order (L7).
-    pub(crate) fn matching_pattern_receivers(
+    /// Every delivery target of a publish to `channel`: the channel's
+    /// subscriptions in subscription order, then those of each matching
+    /// pattern in pattern (BTreeMap) order, so delivery order is
+    /// deterministic (L7). A target lives for its one call of `deliver`.
+    pub(crate) fn each_target(
         &self,
         channel: &[u8],
-    ) -> Vec<(Vec<u8>, Vec<PushTarget<K>>)> {
-        self.pattern_names
-            .receiving
-            .iter()
-            .filter(|(pat, _)| glob_match(pat, channel, false))
-            .map(|(pat, conns)| (pat.clone(), receivers(conns)))
-            .collect()
+        mut deliver: impl FnMut(PushTarget<'_, K>, Matched<'_>),
+    ) {
+        let target = |conn| PushTarget { conn, walk: PhantomData };
+        for &conn in self.channel_names.receiving.get(channel).into_iter().flatten() {
+            deliver(target(conn), Matched::Channel);
+        }
+        for (pattern, conns) in &self.pattern_names.receiving {
+            if glob_match(pattern, channel, false) {
+                for &conn in conns {
+                    deliver(target(conn), Matched::Pattern(pattern));
+                }
+            }
+        }
     }
 
     /// Applies an `INF.SUBD` count delta from `cell` (or a local
@@ -692,11 +729,6 @@ impl<K: Copy + Eq> PubSubCell<K> {
     }
 }
 
-/// A delivery list's connections as push targets.
-fn receivers<K: Copy>(conns: &[K]) -> Vec<PushTarget<K>> {
-    conns.iter().copied().map(PushTarget).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,17 +814,28 @@ mod tests {
     fn subscribe(ps: &mut PubSubCell<u32>, kind: SubKind, name: &[u8], conn: u32) -> usize {
         let reservation = reserve(ps, kind, name, conn);
         let transitions = reservation.transitions().count();
-        ps.commit(reservation, &Drained::over_no_window());
+        ps.commit(reservation, &Confirming::over_no_window());
         transitions
     }
 
     fn channel_conns(ps: &PubSubCell<u32>, channel: &[u8]) -> Vec<u32> {
-        ps.channel_receivers(channel).iter().map(PushTarget::conn).collect()
+        let mut conns = Vec::new();
+        ps.each_target(channel, |target, matched| {
+            if let Matched::Channel = matched {
+                conns.push(target.conn());
+            }
+        });
+        conns
     }
 
     fn pattern_conns(ps: &PubSubCell<u32>, channel: &[u8]) -> Vec<u32> {
-        let matching = ps.matching_pattern_receivers(channel);
-        matching.iter().flat_map(|(_, targets)| targets.iter().map(PushTarget::conn)).collect()
+        let mut conns = Vec::new();
+        ps.each_target(channel, |target, matched| {
+            if let Matched::Pattern(_) = matched {
+                conns.push(target.conn());
+            }
+        });
+        conns
     }
 
     /// B reserves a name C, confirmed on it, then leaves: the cell bears the name for B, so no 1→0
@@ -811,7 +854,7 @@ mod tests {
                 assert!(!ps.leave(kind, b"n", C), "no 1→0 while B's reservation stands");
                 assert_eq!(ps.state_bytes(), held);
                 if committed {
-                    ps.commit(window, &Drained::over_no_window());
+                    ps.commit(window, &Confirming::over_no_window());
                     assert_eq!(
                         ps.state_bytes(),
                         held,
@@ -842,8 +885,8 @@ mod tests {
         assert!(pattern_conns(&ps, b"news.b").is_empty());
         assert!(ps.meets_reserved(b"news.b"));
         assert!(!ps.meets_reserved(b"olds"));
-        ps.commit(channel, &Drained::over_no_window());
-        ps.commit(pattern, &Drained::over_no_window());
+        ps.commit(channel, &Confirming::over_no_window());
+        ps.commit(pattern, &Confirming::over_no_window());
         assert_eq!(channel_conns(&ps, b"news.a"), [1, 3, 2]);
         assert_eq!(pattern_conns(&ps, b"news.b"), [4]);
         assert!(!ps.meets_reserved(b"news.a"), "no window is open");
@@ -858,8 +901,8 @@ mod tests {
             let reservation = ps.reserve(SubKind::Channel, names.clone(), 1);
             assert!(reservation.transitions().eq(names.iter().map(|name| &name[..])));
             assert!(names.iter().all(|name| ps.meets_reserved(name)));
-            assert!(names.iter().all(|name| ps.channel_receivers(name).is_empty()));
-            ps.commit(reservation, &Drained::over_no_window());
+            assert!(names.iter().all(|name| channel_conns(&ps, name).is_empty()));
+            ps.commit(reservation, &Confirming::over_no_window());
             assert!(names.iter().all(|name| channel_conns(&ps, name) == [1]));
             assert!(names.iter().all(|name| ps.release(SubKind::Channel, name, 1)));
             assert_eq!(ps.state_bytes(), 0);

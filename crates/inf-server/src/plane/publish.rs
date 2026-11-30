@@ -40,10 +40,14 @@ pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clo
     }
     while legs.oldest().await.is_some() {}
     let step = ConfirmStep::Subscribe { reservation, frames: &frames };
-    let confirmed =
-        shared.with_conn(key, |conn| conn.confirm(drained, &mut shared.pubsub.borrow_mut(), step));
+    let (emitted, notes) =
+        shared.conns.borrow_mut().confirm(drained, &mut shared.pubsub.borrow_mut(), step);
     shared.recycle_reply_buf(frames.into_bytes());
-    confirmed.is_some()
+    if emitted == Emitted::Vacant {
+        flush_sub_deltas(shared, units, notes).await;
+        return false;
+    }
+    true
 }
 
 /// `UNSUBSCRIBE` and `PUNSUBSCRIBE` at their place in the pipeline (ADR-0218
@@ -60,13 +64,10 @@ pub(super) async fn unsubscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + C
 ) -> bool {
     let names = (!names.is_empty()).then_some(names);
     let step = ConfirmStep::Unsubscribe { key, kind, names };
-    let Some(notes) =
-        shared.with_conn(key, |conn| conn.confirm(drained, &mut shared.pubsub.borrow_mut(), step))
-    else {
-        return false;
-    };
+    let (emitted, notes) =
+        shared.conns.borrow_mut().confirm(drained, &mut shared.pubsub.borrow_mut(), step);
     flush_sub_deltas(shared, units, notes).await;
-    true
+    emitted != Emitted::Vacant
 }
 
 /// Pump-side dispatch for the pub/sub commands off the barrier. PUBLISH
@@ -486,7 +487,7 @@ fn leg_tag(item: &OwnerPub, origin: CellId, cell: u16) -> Option<(&[u8], &[u8])>
 /// A publisher subscribed to its own channel reads its frames after its
 /// count reply (Redis order), as a trailing reply.
 fn trailing_self_frames(own: Option<SelfFrames>) -> Option<PendingReply<'static>> {
-    own.map(|own| PendingReply::Done(own.frames.finish()))
+    own.map(|own| PendingReply::Done(own.into_reply()))
 }
 
 /// PUBSUB introspection over the cell registries: CHANNELS merges the owner
@@ -667,13 +668,10 @@ pub(super) fn handle_pubsub_apply<O: PlaneObserver + 'static, F: SegmentFs + Clo
         let own = if cfg!(inf_canary_push_self_direct) { None } else { tag };
         let (delivered, self_frames) =
             deliver_local(shared, argv[1], argv[2], own.map(|(conn, _)| conn));
-        if let (Some((_, seq)), Some(SelfFrames { target, frames })) = (tag, self_frames) {
-            let frames = frames.finish().into_bytes();
-            let dropped =
-                shared.with_conn(target.conn(), |conn| conn.stash_self_push(target, seq, frames));
-            if let Some(Some(frames)) = dropped {
-                shared.recycle_reply_buf(frames);
-            }
+        if let (Some((_, seq)), Some(own)) = (tag, self_frames)
+            && let Some(dropped) = shared.conns.borrow_mut().stash_self_push(seq, own)
+        {
+            shared.recycle_reply_buf(dropped);
         }
         staged.push((from, token, StagedReply::Int(delivered)));
         true
@@ -727,13 +725,6 @@ pub(super) fn handle_pubsub_apply<O: PlaneObserver + 'static, F: SegmentFs + Clo
     }
 }
 
-/// The publishing connection's own frames, held back to follow its
-/// publish's reply, and the receipt of the registration they are for.
-struct SelfFrames {
-    target: PushTarget<ConnKey>,
-    frames: OpenReply,
-}
-
 /// Delivers one published message to this cell's local subscribers:
 /// complete frames append to each subscriber connection's staged output
 /// (per-connection protocol — RESP3 push, RESP2 array), channel
@@ -757,19 +748,12 @@ fn deliver_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     // pushes, whose outcome nothing reads. The common publisher is not
     // itself subscribed and opens none.
     let mut deferred = None;
-    for target in shared.pubsub.borrow().channel_receivers(channel) {
-        delivered += i64::from(deliver_one(shared, target, defer, &mut deferred, |out, proto| {
-            pubsub::write_message(out, proto, channel, payload);
-        }));
-    }
-    for (pattern, targets) in shared.pubsub.borrow().matching_pattern_receivers(channel) {
-        for target in targets {
-            let write = |out: &mut ReplyBuf, proto| {
-                pubsub::write_pmessage(out, proto, &pattern, channel, payload);
-            };
-            delivered += i64::from(deliver_one(shared, target, defer, &mut deferred, write));
-        }
-    }
+    shared.pubsub.borrow().each_target(channel, |target, matched| {
+        let write = |frame: MessageFrame<'_>| {
+            pubsub::write_message(frame, matched, channel, payload);
+        };
+        delivered += i64::from(deliver_one(shared, target, defer, &mut deferred, write));
+    });
     let node = &shared.node;
     node.pubsub_delivered.set(node.pubsub_delivered.get() + delivered.unsigned_abs());
     (delivered, deferred)
@@ -777,70 +761,66 @@ fn deliver_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 
 fn deliver_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
-    target: PushTarget<ConnKey>,
+    target: PushTarget<'_, ConnKey>,
     defer: Option<ConnKey>,
     deferred: &mut Option<SelfFrames>,
-    write: impl FnOnce(&mut ReplyBuf, Protocol),
+    write: impl FnOnce(MessageFrame<'_>),
 ) -> bool {
-    let key = target.conn();
     let now_ms = shared.now.get().as_millis();
     let caps = shared.knobs.get().cob_pubsub;
-    shared
-        .with_conn(key, |conn| {
-            let (proto, id) = (conn.cx.proto, conn.cx.id);
-            match &conn.slot {
-                // A closing or draining slot is not a receiver.
-                ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => false,
-                // Canary: a flushing slot's answer before the defer branch,
-                // so the publisher's own frames are dropped.
-                #[cfg(inf_canary_flushing_drops_own_frame)]
-                ConnSlot::Flushing { stream, .. } => matches!(stream, PeerStream::Open),
-                // The publisher's own frames ride the reply path instead
-                // (emitted right after the receiver count), in Active and
-                // Flushing alike (ADR-0101).
-                ConnSlot::Active { .. } | ConnSlot::Flushing { .. } if defer == Some(key) => {
-                    let open = || SelfFrames { target, frames: OpenReply::new(Vec::new()) };
-                    write(deferred.get_or_insert_with(open).frames.reply(), proto);
-                    true
-                }
-                ConnSlot::Active { .. } => {
-                    if let Some(link) = conn.push(target, write) {
-                        enforce_output_cap(&shared.node, link, id, now_ms, caps);
-                    }
-                    true
-                }
-                // Canary: the delivery is written into a flushing slot.
-                #[cfg(inf_canary_flushing_takes_delivery)]
-                ConnSlot::Flushing { .. } => {
-                    let _ = conn.push(target, write);
-                    true
-                }
-                // A flushing slot is written nothing that arrives after its
-                // mark or its end of stream, and counts as a receiver until
-                // the server reads its end of stream (ADR-0196 D4, A1.2).
-                #[cfg(not(inf_canary_flushing_takes_delivery))]
-                ConnSlot::Flushing { stream, .. } => {
-                    let node = &shared.node;
-                    let dropped = node.flushing_deliveries_dropped.get() + 1;
-                    node.flushing_deliveries_dropped.set(dropped);
-                    // Canary: the count reads the parser, not the stream, so
-                    // a flushing `Ended` slot whose parser ended is counted.
-                    #[cfg(inf_canary_half_closed_counted)]
-                    return !matches!(stream, PeerStream::Ended { by: ClosedBy::Peer { .. } });
-                    #[cfg(not(inf_canary_half_closed_counted))]
-                    match stream {
-                        // Canary: a marked slot whose stream is open is not
-                        // counted.
-                        #[cfg(inf_canary_marked_slot_uncounted)]
-                        PeerStream::Open => false,
-                        #[cfg(not(inf_canary_marked_slot_uncounted))]
-                        PeerStream::Open => true,
-                        PeerStream::Ended { .. } => false,
-                    }
-                }
+    let mut conns = shared.conns.borrow_mut();
+    let Some(receiver) = conns.receiver(target) else { return false };
+    match receiver.slot() {
+        // A closing or draining slot is not a receiver.
+        ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => false,
+        // Canary: a flushing slot's answer before the defer branch,
+        // so the publisher's own frames are dropped.
+        #[cfg(inf_canary_flushing_drops_own_frame)]
+        ConnSlot::Flushing { stream, .. } => matches!(stream, PeerStream::Open),
+        // The publisher's own frames ride the reply path instead
+        // (emitted right after the receiver count), in Active and
+        // Flushing alike (ADR-0101).
+        ConnSlot::Active { .. } | ConnSlot::Flushing { .. } if receiver.is(defer) => {
+            receiver.hold_own(deferred, write);
+            true
+        }
+        ConnSlot::Active { .. } => {
+            let id = receiver.client_id();
+            if let Some(link) = receiver.push(write) {
+                enforce_output_cap(&shared.node, link, id, now_ms, caps);
             }
-        })
-        .unwrap_or(false)
+            true
+        }
+        // Canary: the delivery is written into a flushing slot.
+        #[cfg(inf_canary_flushing_takes_delivery)]
+        ConnSlot::Flushing { .. } => {
+            let _ = receiver.push(write);
+            true
+        }
+        // A flushing slot is written nothing that arrives after its
+        // mark or its end of stream, and counts as a receiver until
+        // the server reads its end of stream (ADR-0196 D4, A1.2).
+        #[cfg(not(inf_canary_flushing_takes_delivery))]
+        ConnSlot::Flushing { stream, .. } => {
+            let node = &shared.node;
+            let dropped = node.flushing_deliveries_dropped.get() + 1;
+            node.flushing_deliveries_dropped.set(dropped);
+            // Canary: the count reads the parser, not the stream, so
+            // a flushing `Ended` slot whose parser ended is counted.
+            #[cfg(inf_canary_half_closed_counted)]
+            return !matches!(stream, PeerStream::Ended { by: ClosedBy::Peer { .. } });
+            #[cfg(not(inf_canary_half_closed_counted))]
+            match stream {
+                // Canary: a marked slot whose stream is open is not
+                // counted.
+                #[cfg(inf_canary_marked_slot_uncounted)]
+                PeerStream::Open => false,
+                #[cfg(not(inf_canary_marked_slot_uncounted))]
+                PeerStream::Open => true,
+                PeerStream::Ended { .. } => false,
+            }
+        }
+    }
 }
 
 /// `client-output-buffer-limit pubsub` (M1-S11): the hard cap kills at

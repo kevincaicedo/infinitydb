@@ -772,3 +772,25 @@ fn an_unsubscribe_leaves_the_connections_other_name_reached() {
         assert_eq!(count, ":1\r\n");
     }
 }
+
+/// A connection gone ahead of its confirm step leaves nothing reserved: the step on its vacant slot
+/// ends the reservation and names the 1→0 its deltas are owed, a name another connection reserved
+/// aside.
+#[test]
+fn a_vacant_slots_reservation_ends_at_its_confirm_step() {
+    let key = |slot| ConnKey { slot, generation: 1 };
+    let mut slab: ConnSlab = ConnSlab::new(1);
+    let mut registry = PubSubCell::new(2);
+    let _standing = registry.reserve(SubKind::Channel, vec![b"m".to_vec()], key(1));
+    let standing_bytes = registry.state_bytes();
+    let names = vec![b"n".to_vec(), b"m".to_vec()];
+    let reservation = registry.reserve(SubKind::Channel, names, key(0));
+    let mut frames = OpenReply::new(Vec::new());
+    RespWriter::new(frames.reply(), Protocol::Resp2).int(1);
+    let frames = frames.finish();
+    let step = ConfirmStep::Subscribe { reservation, frames: &frames };
+    let (emitted, notes) = slab.confirm(Drained::over_no_window(), &mut registry, step);
+    assert_eq!(emitted, Emitted::Vacant);
+    assert_eq!(notes, [(SubKind::Channel, b"n".to_vec(), -1)]);
+    assert_eq!(registry.state_bytes(), standing_bytes, "the reservation is released");
+}
