@@ -280,7 +280,7 @@ bytes or post-state differ by an understood, reviewed design decision. What ever
 
 ### The `JSON.*` family
 
-What every `JSON.*` command shares, and what makes each `partial` at least.
+What every `JSON.*` command shares; it makes each with a path `partial` at least.
 
 - **The entry limit, permanent.** A command may pass 4,194,304 (2²²) document entries on a cell, each loop over document data charged by the entries it passes ([jsonpath-subset.md](jsonpath-subset.md), *The entry limit*). Past them it answers `ERR path examined too many entries` and changes nothing; RedisJSON answers any path, however long it runs. Refused: six nested `..name` over a 40-deep object; six nested 16-member unions over a 40-deep nest; one `..` over about 1.4 million entries; a negative index into about 2.1 million elements; a negative-step slice over about 2,900; `JSON.ARRLEN` or `JSON.OBJLEN` of a container over the limit; `JSON.ARRINDEX` over about half of it (a third for strings of the needle's length), or against a 4 MiB string of that length more than about 63 times; a `JSON.MERGE` of about 115,000 keys a side, of one key into about 2 million, or whose sites write more than about 256 MiB. A reply of b bytes leaves b / 64 fewer entries to its command's paths: at 128 MiB, half. No build or configuration raises the limit (ADR-0217 D13).
 - **The entry limit and the cells, permanent.** The limit holds a command on each cell it runs on: a `JSON.MGET` whose keys lie on several cells spends one on each, so whether it is refused depends on how its keys spread. One limit across cells would be state the cells share (ADR-0217 D13).

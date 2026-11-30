@@ -984,7 +984,7 @@ pub fn render() -> String {
     }
     push("### The `JSON.*` family");
     push("");
-    push("What every `JSON.*` command shares, and what makes each `partial` at least.");
+    push("What every `JSON.*` command shares; it makes each with a path `partial` at least.");
     push("");
     for why in json_family_deviations(&refusal) {
         push(&format!("- {why}"));
