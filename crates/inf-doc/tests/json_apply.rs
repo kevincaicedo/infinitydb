@@ -15,7 +15,7 @@
 use inf_doc::apply::{ApplyError, ApplyOp, ApplyOutcome, MatchResult, Number, apply};
 use inf_doc::limits::DEPTH_MAX;
 use inf_doc::model::{self, Value};
-use inf_doc::path::{EntryMeter, EvalLimits, compile, eval};
+use inf_doc::path::{EntryMeter, EvalLimits, compile, eval_located};
 use inf_doc::{
     CanonicalDoc, DeltaDecodeError, DeltaOpcode, DocLimits, DocValue, JsonParser, TapeDoc, Written,
     decode_apply_op, encode_apply_op, serialize_canonical_into,
@@ -687,8 +687,9 @@ proptest! {
         let program = compile(path.as_bytes()).expect("compiles");
         // Root matches make Del a command-layer case — skip that pairing.
         let (limits, mut meter) = (EvalLimits::default(), EntryMeter::new());
-        let matches = eval(&program, DocValue::from(doc.root()), &limits, &mut meter)
-            .expect("eval succeeds");
+        let matches = eval_located(&program, doc.root(), &limits, &mut meter)
+            .expect("eval succeeds")
+            .matches;
         let canon = matches.canonical();
         prop_assume!(!(matches!(op, OwnedOp::Del)
             && canon.ids.iter().any(|&id| matches.get(id as usize).is_empty())));
@@ -829,19 +830,28 @@ fn arrinsert_out_of_bounds_aborts_the_whole_command() {
     assert_eq!(err, ApplyError::OutOfBounds);
 }
 
+/// Where each popped element lay in the pre-image.
+fn popped_offsets(outcome: &ApplyOutcome) -> Vec<Option<u32>> {
+    let offset = |result: &MatchResult| match result {
+        MatchResult::Popped(at) => Some(at.offset()),
+        _ => None,
+    };
+    outcome.results.iter().map(offset).collect()
+}
+
 #[test]
 fn arrpop_defaults_clamps_and_reports_pre_image_offsets() {
     // [10,20,30]: fixint elements at body offsets 4, 5, 6.
     let (json, outcome) = applied_json(r#"[10,20,30]"#, "$", &ApplyOp::ArrPop { index: -1 });
     assert_eq!(json, r#"[10,20]"#);
-    assert_eq!(outcome.results, vec![MatchResult::Popped(6)]);
+    assert_eq!(popped_offsets(&outcome), [Some(6)]);
     // Out-of-range rounds to the nearest end (ADR-0042 D3).
     let (json, outcome) = applied_json(r#"[10,20,30]"#, "$", &ApplyOp::ArrPop { index: 99 });
     assert_eq!(json, r#"[10,20]"#);
-    assert_eq!(outcome.results, vec![MatchResult::Popped(6)]);
+    assert_eq!(popped_offsets(&outcome), [Some(6)]);
     let (json, outcome) = applied_json(r#"[10,20,30]"#, "$", &ApplyOp::ArrPop { index: -99 });
     assert_eq!(json, r#"[20,30]"#);
-    assert_eq!(outcome.results, vec![MatchResult::Popped(4)]);
+    assert_eq!(popped_offsets(&outcome), [Some(4)]);
     // Empty arrays pop nothing and mutate nothing.
     let outcome = run(r#"[]"#, "$", &ApplyOp::ArrPop { index: -1 }).expect("empty pop succeeds");
     assert!(outcome.document.is_none());
@@ -864,11 +874,7 @@ fn arrpop_resolves_popped_values_via_value_at() {
     .expect("pop succeeds");
     let MatchResult::Popped(at) = outcome.results[0] else { panic!("array match pops") };
     let mut text = Vec::new();
-    inf_doc::serialize_into(
-        inf_doc::DocValue::from(doc.value_at(at as usize)),
-        &inf_doc::SerializeOpts::default(),
-        &mut text,
-    );
+    inf_doc::serialize_into(doc.value_at(at).into(), &inf_doc::SerializeOpts::default(), &mut text);
     assert_eq!(text, br#"{"k":"v"}"#);
     assert_eq!(
         json_of(outcome.document.as_ref().expect("edit applied").as_bytes()),
@@ -1032,7 +1038,7 @@ fn contained_array_sites_answer_from_the_pre_image() {
     let popped = |result: &MatchResult| match result {
         MatchResult::Popped(at) => {
             let mut text = Vec::new();
-            serialize_canonical_into(DocValue::from(doc.value_at(*at as usize)), &mut text);
+            serialize_canonical_into(doc.value_at(*at).into(), &mut text);
             Some(String::from_utf8(text).expect("serializer emits UTF-8"))
         }
         other => {

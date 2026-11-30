@@ -50,7 +50,9 @@ fn interning_on_and_off_are_observationally_identical() {
     // Cursor reads agree.
     for store in [&mut off, &mut on] {
         let read = store.json_get(b"k", now()).expect("doc").expect("present");
-        let inf_doc::DocValue::Arr(arr) = read.root else { panic!("array root") };
+        let inf_doc::DocValue::Arr(arr) = inf_doc::DocValue::from(read.root) else {
+            panic!("array root")
+        };
         assert_eq!(arr.len(), 40);
         let Some(inf_doc::DocValue::Obj(first)) = arr.index(0) else { panic!("object") };
         assert!(matches!(first.get(b"identifier"), Some(inf_doc::DocValue::I64(0))));
@@ -122,7 +124,9 @@ fn oversized_intern_table_stays_readable() {
     .expect("set");
     assert_eq!(on.doc_domain().intern_bytes, 0, "no table representable — stored plain");
     let read = on.json_get(b"k", now()).expect("doc").expect("present");
-    let inf_doc::DocValue::Arr(arr) = read.root else { panic!("array root") };
+    let inf_doc::DocValue::Arr(arr) = inf_doc::DocValue::from(read.root) else {
+        panic!("array root")
+    };
     assert_eq!(arr.len(), 4);
     let frozen = on.json_freeze(b"k", now()).expect("doc").expect("present");
     assert_eq!(frozen, doc, "canonical emission is the plain input");

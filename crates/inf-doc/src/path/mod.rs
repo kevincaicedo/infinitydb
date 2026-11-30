@@ -16,9 +16,10 @@ mod program;
 pub use ast::{Member, PathAst, Segment, SliceSpec};
 pub use cache::{PROGRAM_CACHE_DEFAULT_ENTRIES, ProgramCache};
 pub use eval::{
-    CanonicalMatches, EntryMeter, EvalError, EvalLimits, EvalState, EvalStep, Matches, VisitEnd,
-    VisitOutcome, eval, eval_budgeted, eval_visit, resolve,
+    CanonicalMatches, EntryMeter, EvalError, EvalLimits, EvalState, EvalStep, Evaluation, Located,
+    Matches, VisitEnd, VisitOutcome, eval, eval_budgeted, eval_located, eval_visit,
 };
+pub(crate) use eval::{blocks_of, compare_charge};
 pub(crate) use program::SimpleStep;
 pub use program::{PathProgram, PathStep, PathSteps};
 

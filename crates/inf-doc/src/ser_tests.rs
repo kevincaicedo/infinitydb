@@ -293,7 +293,7 @@ proptest! {
 fn hold_bounded(value: DocValue<'_>, opts: &SerializeOpts<'_>, prefix: usize, limit: usize) {
     let mut got = vec![b'#'; prefix];
     let mut want = got.clone();
-    let verdict = serialize_into_bounded(value, opts, &mut got, limit);
+    let verdict = serialize_into_bounded(value.into(), opts, &mut got, limit);
     let frozen_verdict = frozen::serialize_into_bounded(value, opts, &mut want, limit);
     assert!(verdict == frozen_verdict, "the bounded verdict differs at limit {limit}");
     if verdict.is_ok() {
@@ -355,19 +355,22 @@ fn a_reply_over_a_lowered_budget_is_refused_as_the_frozen_walker_refuses_it() {
 
 /// A `$` path's reply over one match.
 fn matches(value: DocValue<'_>) -> Reply<'_> {
-    Reply::Array(vec![Reply::Value(value)])
+    Reply::Array(vec![Reply::Value(value.into())])
 }
 
 /// The three shapes `JSON.GET` builds: a legacy path (base 0), one `$`
 /// path (base 1), and two paths (base 2).
 fn shapes(value: DocValue<'_>) -> [Reply<'_>; 3] {
     [
-        Reply::Value(value),
-        Reply::Array(vec![Reply::Value(value), Reply::Value(value)]),
+        Reply::Value(value.into()),
+        Reply::Array(vec![Reply::Value(value.into()), Reply::Value(value.into())]),
         Reply::Object(vec![
             (b"$.a".as_slice(), matches(value)),
             (b"$[\"quoted\"]".as_slice(), Reply::Array(vec![])),
-            (b"$..b".as_slice(), Reply::Array(vec![Reply::Value(value), Reply::Value(value)])),
+            (
+                b"$..b".as_slice(),
+                Reply::Array(vec![Reply::Value(value.into()), Reply::Value(value.into())]),
+            ),
         ]),
     ]
 }
@@ -399,7 +402,7 @@ fn the_reply_walk_agrees_with_the_frozen_walker() {
         let mut arena = Arena::new(ArenaConfig::default());
         let doc = TapeDoc::from_bytes(&idoc).expect("the fixture validates");
         let tree = ArenaDoc::from_tape(&doc, &mut arena).expect("the fixture morphs");
-        hold_reply(tree.root_value(&arena));
+        hold_reply(tree.root_value(&arena).into());
         tree.free(&mut arena);
     }
 }
@@ -512,11 +515,12 @@ fn hold_root_string(idoc: &[u8], encoded_len: usize) {
     let length = len_u64(&want);
     assert_eq!(measured(value, &COMPACT, 0, slice, length), length, "the measure differs");
     let mut bounded = Vec::new();
-    serialize_into_bounded(value, &COMPACT, &mut bounded, want.len()).expect("exactly its budget");
+    serialize_into_bounded(value.into(), &COMPACT, &mut bounded, want.len())
+        .expect("exactly its budget");
     assert!(bounded == want, "the bounded root string differs");
     bounded.clear();
     let limit = want.len() - 1;
-    assert!(serialize_into_bounded(value, &COMPACT, &mut bounded, limit).is_err());
+    assert!(serialize_into_bounded(value.into(), &COMPACT, &mut bounded, limit).is_err());
     assert!(bounded.len() <= limit + EMIT_OVERSHOOT_BYTES_MAX, "a refusal left a string");
     let (emitted, length) = owned(idoc, &COMPACT, slice, want.len());
     assert!(emitted == want, "the owned root string differs");
@@ -654,7 +658,7 @@ fn the_measure_equals_the_emitted_length() {
                 assert_eq!(got, want, "the measure differs");
             }
             // A value under two wrapper levels: its breaks carry the base.
-            let reply = Reply::Array(vec![Reply::Array(vec![Reply::Value(value)])]);
+            let reply = Reply::Array(vec![Reply::Array(vec![Reply::Value(value.into())])]);
             let mut wrapped = Vec::new();
             frozen::serialize_reply_into(&reply, &opts, &mut wrapped);
             // The wrappers' own text: four brackets, four breaks, at depths 1, 2, 1 and 0.

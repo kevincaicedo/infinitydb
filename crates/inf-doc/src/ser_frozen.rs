@@ -77,9 +77,9 @@ fn reply_walk<const BOUNDED: bool>(
             match r {
                 Reply::Value(v) => {
                     if compact_mode {
-                        compact::<BOUNDED>(*v, out, limit)?;
+                        compact::<BOUNDED>(DocValue::from(*v), out, limit)?;
                     } else {
-                        formatted::<BOUNDED>(*v, opts, out, stack.len(), limit)?;
+                        formatted::<BOUNDED>(DocValue::from(*v), opts, out, stack.len(), limit)?;
                     }
                 }
                 Reply::Array(items) => {

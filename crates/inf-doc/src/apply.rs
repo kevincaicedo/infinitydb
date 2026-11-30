@@ -30,10 +30,11 @@
 
 use std::collections::BTreeMap;
 
-use crate::cursor::DocValue;
 use crate::header::HEADER_LEN;
 use crate::limits::{DEPTH_MAX, DOC_BYTES_MAX, DocLimits};
-use crate::path::{EntryMeter, EvalError, EvalLimits, Matches, PathProgram, SimpleStep, eval};
+use crate::path::{
+    EntryMeter, EvalError, EvalLimits, Matches, PathProgram, SimpleStep, eval_located,
+};
 use crate::tape::{
     CanonicalDoc, Dict, TAG_ARR, TAG_FALSE, TAG_OBJ, TAG_TRUE, TapeDoc, ValueRef, nesting_depth,
     read_u24, read_value, skip_value,
@@ -166,14 +167,25 @@ pub enum MatchResult {
     Cleared,
     Removed,
     Set,
-    /// Popped element's byte offset into the **pre-mutation** body
-    /// (`JSON.ARRPOP`): the caller resolves it against the frozen
-    /// pre-image via [`TapeDoc::value_at`] — offsets are meaningful only
-    /// against the exact document this apply ran on (ADR-0042 D4).
-    Popped(u32),
+    /// Where `JSON.ARRPOP`'s element lies in the **pre-mutation** body: the
+    /// caller reads it from the frozen pre-image via [`TapeDoc::value_at`]
+    /// (ADR-0042 D4).
+    Popped(PoppedAt),
     /// `JSON.ARRPOP` on an empty array: a real array match that pops
     /// nothing — no edit, no version bump, `null` reply element.
     PoppedEmpty,
+}
+
+/// A popped element's byte offset into the body its plan ran on. A plan
+/// makes one and nothing else does: an integer a caller chooses cannot become
+/// a place to read (ADR-0217 D8).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PoppedAt(u32);
+
+impl PoppedAt {
+    pub fn offset(self) -> u32 {
+        self.0
+    }
 }
 
 /// The apply verdict. `document` is the complete new document, the
@@ -394,7 +406,7 @@ pub fn apply(
     #[cfg(feature = "doc-intern-keys")]
     debug_assert!(doc.dict().is_empty(), "apply requires the plain canonical form (ADR-0038 D3)");
     let body = doc.body();
-    let matches = eval(program, DocValue::from(doc.root()), limits, meter)?;
+    let matches = eval_located(program, doc.root(), limits, meter)?.matches;
     let canon = matches.canonical();
     let sites = locate_all(body, &matches, &canon.ids);
     debug_assert_eq!(sites.len(), canon.ids.len(), "every match locates on its own tape");
@@ -625,7 +637,7 @@ fn plan_site(body: &[u8], site: &Site, op: &ApplyOp<'_>) -> Result<Verdict, Appl
             let element_start = arr_nth_offset(body, at, resolved);
             let element_end = skip_value(body, element_start);
             Verdict::Apply {
-                result: MatchResult::Popped(element_start as u32),
+                result: MatchResult::Popped(PoppedAt(element_start as u32)),
                 edit: Some(Edit {
                     start: element_start as u32,
                     end: element_end as u32,

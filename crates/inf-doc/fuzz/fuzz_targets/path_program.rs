@@ -20,7 +20,7 @@ use std::sync::OnceLock;
 
 use inf_doc::model::{self, Value};
 use inf_doc::path::{self, EntryMeter, EvalLimits, EvalStep, PathProgram};
-use inf_doc::{DocValue, TapeDoc};
+use inf_doc::TapeDoc;
 
 /// A fixed evaluation substrate with every container shape a selector
 /// can touch (objects, nested arrays, scalars, empties).
@@ -51,20 +51,22 @@ fn doc_bytes() -> &'static [u8] {
 fn exercise(program: &PathProgram) {
     let bytes = doc_bytes();
     let doc = TapeDoc::from_validated_bytes(bytes);
-    let root = DocValue::from(doc.root());
+    let root = doc.root();
     let limits = EvalLimits::default();
-    let matches = path::eval(program, root, &limits, &mut EntryMeter::replay())
+    let located = path::eval_located(program, root, &limits, &mut EntryMeter::replay())
         .expect("fixture is far below the cap");
+    let matches = located.matches;
     // Determinism (L7) + the canonical view never panics.
-    let again = path::eval(program, root, &limits, &mut EntryMeter::replay())
+    let again = path::eval_located(program, root, &limits, &mut EntryMeter::replay())
         .expect("deterministic");
-    assert_eq!(matches, again, "evaluation must be deterministic");
+    assert_eq!(matches, again.matches, "evaluation must be deterministic");
     let canonical = matches.canonical();
     assert!(canonical.ids.len() <= matches.len());
-    // Every match resolves back to a node (location paths are real).
-    for steps in matches.iter() {
-        assert!(path::resolve(root, steps).is_some(), "match path must resolve");
-    }
+    // Each match keeps its value, in a read's walk as in the located one.
+    let read = path::eval(program, root, &limits, &mut EntryMeter::replay())
+        .expect("fixture is far below the cap");
+    assert_eq!(read.len(), matches.len(), "a read keeps a value a match");
+    assert_eq!(located.values.len(), matches.len(), "a located match keeps its value");
     // Budgeted run converges to the straight run through owned yields.
     let mut state = None;
     let resumed = loop {

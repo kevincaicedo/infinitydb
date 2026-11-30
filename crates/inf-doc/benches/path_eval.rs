@@ -52,12 +52,11 @@ fn scalar(value: DocValue<'_>) -> i64 {
 }
 
 fn verify(row: &Row, root: DocValue<'_>) {
-    let matches = path::eval(&row.program, root, &EvalLimits::default(), &mut EntryMeter::new())
-        .expect("complete walk");
-    let actual: Vec<_> = matches
-        .iter()
-        .map(|steps| scalar(path::resolve(root, steps).expect("match resolves")))
-        .collect();
+    let evaluation =
+        path::eval(&row.program, root.into(), &EvalLimits::default(), &mut EntryMeter::new())
+            .expect("complete walk");
+    let actual: Vec<_> =
+        evaluation.values().iter().map(|&value| scalar(DocValue::from(value))).collect();
     assert_eq!(actual, row.expected, "{} materialized answers", row.name);
     let mut visited = Vec::new();
     let outcome = path::eval_visit(&row.program, root, u64::MAX, |value| {
@@ -86,7 +85,7 @@ fn bench_path_eval(c: &mut Criterion) {
             b.iter(|| {
                 black_box(path::eval(
                     &row.program,
-                    black_box(root),
+                    black_box(root).into(),
                     &EvalLimits::default(),
                     &mut EntryMeter::new(),
                 ))

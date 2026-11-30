@@ -1,13 +1,13 @@
 //! Deterministic path evaluation (ADR-0217 D3–D6).
 //!
-//! A frame-stack DFS over [`DocValue`] cursors: each frame applies one
-//! op to one node and iterates its selections; pops emit **program
-//! order** (document order within every selector, member order across
-//! union members, step order for slices — the frozen raw order, D4).
-//! Matches are identified by **location paths** — entry-ordinal steps
-//! from the root — the form-agnostic identity that makes document-order
-//! sorting, dedup, and §3.4 R5 prefix-overlap detection pure integer
-//! work (D3).
+//! A frame-stack DFS over the metered views: each frame applies one op to
+//! one node and iterates its selections; pops emit **program order**
+//! (document order within every selector, member order across union
+//! members, step order for slices — the frozen raw order, D4). A read keeps
+//! each match's **value**; a mutation's walk also keeps its **location
+//! path** — entry-ordinal steps from the root — the form-agnostic identity
+//! that makes document-order sorting, dedup, and §3.4 R5 prefix-overlap
+//! detection pure integer work (D3). Both are one `run` (D5).
 //!
 //! Bounded everything (L9/L5): every entry a selection passes is charged to
 //! the command's [`EntryMeter`], whose end is a typed refusal (ADR-0217
@@ -22,7 +22,7 @@
 
 use core::ops::ControlFlow;
 
-use crate::cursor::{ArrCursor, ArrEntries, DocValue, ObjCursor, ObjEntries};
+use crate::cursor::{DocValue, MatchArr, MatchArrIter, MatchObjIter, MatchValue};
 use crate::limits::{ENTRY_COMPARE_BYTES, PATH_WALK_ENTRIES_MAX};
 
 use super::PathProgram;
@@ -127,7 +127,7 @@ impl EntryMeter {
 
     /// Entries a walk may pass ahead of its charge: what is left, so the
     /// charge past it is refused, and any number where none is.
-    fn reach(&self) -> u64 {
+    pub(crate) fn reach(&self) -> u64 {
         match self.spent {
             Spent::Refuses if !cfg!(inf_canary_path_meter_off) => self.left,
             Spent::Refuses | Spent::Counts => u64::MAX,
@@ -152,67 +152,199 @@ impl EntryMeter {
 
 // ---- the charge rule: what one selection passes (ADR-0217 D6) -----------------
 
-/// What a key compare of `compared_bytes` charges with its entry: the entry's
-/// one covers the first block.
-fn compare_charge(compared_bytes: usize) -> u64 {
-    compared_bytes.div_ceil(ENTRY_COMPARE_BYTES).max(1) as u64
+/// What a compare of `compared_bytes` charges: its blocks, and one when it
+/// reads none. A key search's covers its entry too.
+pub(crate) fn compare_charge(compared_bytes: usize) -> u64 {
+    blocks_of(compared_bytes).max(1)
 }
 
-/// The entry `key` names and its ordinal. Each entry the search passes is
-/// charged, with the bytes its compare may read: none when the two lengths
-/// differ, as equal lengths are compared first.
-fn select_key<'a>(
-    object: ObjCursor<'a>,
-    key: &[u8],
-    meter: &mut EntryMeter,
-) -> Result<Option<(u32, DocValue<'a>)>, EvalError> {
-    let compared = compare_charge(key.len());
-    for (ord, (name, value)) in (0u32..).zip(object.iter()) {
-        let name = name.as_bytes();
-        meter.charge(if name.len() == key.len() { compared } else { 1 })?;
-        if name == key {
-            return Ok(Some((ord, value)));
-        }
-    }
-    Ok(None)
-}
-
-/// The array's length, charged: both forms count it as the tape walks it.
-fn charged_len(array: ArrCursor<'_>, meter: &mut EntryMeter) -> Result<u64, EvalError> {
-    let (_, passed) = array.index_within(u64::MAX, meter.reach());
-    meter.charge(passed)?;
-    Ok(passed)
-}
-
-/// The element at `ordinal`, the entries up to it charged, or the whole
-/// array's when it has none. The walk stops one entry past what is left, so
-/// a refused one is bounded by the meter before the charge is.
-fn select_ordinal<'a>(
-    array: ArrCursor<'a>,
-    ordinal: u64,
-    meter: &mut EntryMeter,
-) -> Result<Option<(u32, DocValue<'a>)>, EvalError> {
-    let (value, passed) = array.index_within(ordinal, meter.reach());
-    meter.charge(passed)?;
-    // A found ordinal is below an element count, which is a `u32`.
-    Ok(value.and_then(|value| Some((u32::try_from(ordinal).ok()?, value))))
+/// What a copy of `bytes` charges.
+pub(crate) fn blocks_of(bytes: usize) -> u64 {
+    bytes.div_ceil(ENTRY_COMPARE_BYTES) as u64
 }
 
 /// `Index(i)`: a negative one adds the length (the RedisJSON rule), charged
 /// beside its element's ordinal.
 fn select_index<'a>(
-    array: ArrCursor<'a>,
+    array: MatchArr<'a>,
     index: i64,
     meter: &mut EntryMeter,
-) -> Result<Option<(u32, DocValue<'a>)>, EvalError> {
+) -> Result<Option<(u32, MatchValue<'a>)>, EvalError> {
     let ordinal = match u64::try_from(index) {
         Ok(ordinal) => ordinal,
-        Err(_) => match charged_len(array, meter)?.checked_add_signed(index) {
+        Err(_) => match array.len(meter)?.checked_add_signed(index) {
             Some(ordinal) => ordinal,
             None => return Ok(None),
         },
     };
-    select_ordinal(array, ordinal, meter)
+    let value = array.index(ordinal, meter)?;
+    // A found ordinal is below an element count, which is a `u32`.
+    Ok(value.and_then(|value| Some((u32::try_from(ordinal).ok()?, value))))
+}
+
+/// A read's matches, each one's value in raw order (ADR-0217 D3): a value is
+/// its item's view, so no reader walks to a match again.
+pub struct Evaluation<'a> {
+    values: Vec<MatchValue<'a>>,
+}
+
+impl<'a> Evaluation<'a> {
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn values(&self) -> &[MatchValue<'a>] {
+        &self.values
+    }
+
+    pub fn into_values(self) -> Vec<MatchValue<'a>> {
+        self.values
+    }
+}
+
+impl core::fmt::Debug for Evaluation<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Evaluation({} values)", self.values.len())
+    }
+}
+
+/// A mutation's matches: each one's location path and its value.
+#[derive(Debug)]
+pub struct Located<'a> {
+    pub matches: Matches,
+    pub values: Vec<MatchValue<'a>>,
+}
+
+/// What a walk keeps of its matches. Walks that keep differently share every
+/// selection and every charge (ADR-0217 D5).
+trait Recorder<'a> {
+    /// A frame is entered by `step`, or by none when it stays on its node.
+    fn enter(&mut self, step: Option<u32>);
+    /// A frame that pushed a step is left.
+    fn leave(&mut self);
+    fn record(
+        &mut self,
+        value: MatchValue<'a>,
+        step: Option<u32>,
+        cap: u32,
+    ) -> Result<(), EvalError>;
+    /// A second walk of one program over one document kept the same.
+    #[cfg(debug_assertions)]
+    fn assert_same(&self, again: &Self);
+}
+
+/// A read's: each match's value and no path.
+#[derive(Default)]
+struct Values<'a> {
+    kept: Vec<MatchValue<'a>>,
+    /// The planted canary keeps each value one place late, its first twice
+    /// and its last dropped: the count and the spend hold, the identities do
+    /// not.
+    #[cfg(inf_canary_path_read_shift)]
+    late: Option<MatchValue<'a>>,
+}
+
+impl<'a> Recorder<'a> for Values<'a> {
+    fn enter(&mut self, _step: Option<u32>) {}
+
+    fn leave(&mut self) {}
+
+    fn record(
+        &mut self,
+        value: MatchValue<'a>,
+        _step: Option<u32>,
+        cap: u32,
+    ) -> Result<(), EvalError> {
+        if self.kept.len() >= cap as usize {
+            return Err(EvalError::TooManyMatches);
+        }
+        #[cfg(inf_canary_path_read_shift)]
+        let value = self.late.replace(value).unwrap_or(value);
+        self.kept.push(value);
+        Ok(())
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_same(&self, again: &Self) {
+        assert_same_values(&self.kept, &again.kept);
+    }
+}
+
+/// The location paths: the open frames' steps and the matches' so far.
+#[derive(Default)]
+struct Trail {
+    path: Vec<u32>,
+    matches: Matches,
+}
+
+impl<'a> Recorder<'a> for Trail {
+    fn enter(&mut self, step: Option<u32>) {
+        self.path.extend(step);
+    }
+
+    fn leave(&mut self) {
+        self.path.pop();
+    }
+
+    fn record(
+        &mut self,
+        _value: MatchValue<'a>,
+        step: Option<u32>,
+        cap: u32,
+    ) -> Result<(), EvalError> {
+        self.matches.record(&self.path, step, cap)
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_same(&self, again: &Self) {
+        debug_assert_eq!(self.matches, again.matches, "evaluation is deterministic (L7)");
+    }
+}
+
+/// The located walk's: both.
+#[derive(Default)]
+struct Placed<'a> {
+    trail: Trail,
+    values: Vec<MatchValue<'a>>,
+}
+
+impl<'a> Recorder<'a> for Placed<'a> {
+    fn enter(&mut self, step: Option<u32>) {
+        Recorder::enter(&mut self.trail, step);
+    }
+
+    fn leave(&mut self) {
+        Recorder::leave(&mut self.trail);
+    }
+
+    fn record(
+        &mut self,
+        value: MatchValue<'a>,
+        step: Option<u32>,
+        cap: u32,
+    ) -> Result<(), EvalError> {
+        self.trail.record(value, step, cap)?;
+        self.values.push(value);
+        Ok(())
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_same(&self, again: &Self) {
+        Recorder::assert_same(&self.trail, &again.trail);
+        assert_same_values(&self.values, &again.values);
+    }
+}
+
+#[cfg(debug_assertions)]
+fn assert_same_values(kept: &[MatchValue<'_>], again: &[MatchValue<'_>]) {
+    debug_assert_eq!(kept.len(), again.len(), "a re-run matches as many");
+    for (value, twin) in kept.iter().zip(again) {
+        debug_assert_eq!(value.ident(), twin.ident(), "a re-run matches the same places (L7)");
+    }
 }
 
 /// The match set: location paths flattened into one arena (no per-match
@@ -301,31 +433,13 @@ pub struct CanonicalMatches {
     pub any_overlap: bool,
 }
 
-/// Resolve a location path against a root — O(depth) hops (each hop an
-/// ordinal walk within one container).
-pub fn resolve<'a>(root: DocValue<'a>, steps: &[u32]) -> Option<DocValue<'a>> {
-    let mut node = root;
-    for &step in steps {
-        node = match node {
-            DocValue::Obj(o) => o.iter().nth(step as usize)?.1,
-            DocValue::Arr(a) => a.index(step as usize)?,
-            DocValue::Null
-            | DocValue::Bool(_)
-            | DocValue::I64(_)
-            | DocValue::F64(_)
-            | DocValue::Str(_) => return None,
-        };
-    }
-    Some(node)
-}
-
 /// One live frame: `op_at` applies to `node`; selections continue at
 /// `next_pc`. `stepped` marks whether entering this frame pushed one
 /// step onto the shared path trail.
 struct Frame<'a> {
     op_at: u32,
     next_pc: u32,
-    node: DocValue<'a>,
+    node: MatchValue<'a>,
     stepped: bool,
     progress: Progress<'a>,
 }
@@ -335,17 +449,17 @@ enum Progress<'a> {
     /// One-shot op already fired.
     Done,
     Obj {
-        it: ObjEntries<'a>,
+        it: MatchObjIter<'a>,
         next_ord: u32,
     },
     Arr {
-        it: ArrEntries<'a>,
+        it: MatchArrIter<'a>,
         next_ord: u32,
     },
     /// A slice of a positive step: one pass from the array's start, entry
     /// `ord` next; the bounds are ordinals, `u32::MAX` past every array.
     SliceForward {
-        it: ArrEntries<'a>,
+        it: MatchArrIter<'a>,
         ord: u32,
         next: u32,
         stop: u32,
@@ -362,11 +476,11 @@ enum Progress<'a> {
     },
     /// Descend: the self item was emitted; children iterate below.
     DescendObj {
-        it: ObjEntries<'a>,
+        it: MatchObjIter<'a>,
         next_ord: u32,
     },
     DescendArr {
-        it: ArrEntries<'a>,
+        it: MatchArrIter<'a>,
         next_ord: u32,
     },
 }
@@ -374,7 +488,7 @@ enum Progress<'a> {
 /// A produced work item: apply the op at `pc` to `node` (`pc == end`
 /// means `node` is a match); `cont` is that op's continuation.
 struct Item<'a> {
-    node: DocValue<'a>,
+    node: MatchValue<'a>,
     pc: u32,
     cont: u32,
     step: Option<u32>,
@@ -430,39 +544,67 @@ enum SavedProgress {
     DescendIter { next_ord: u32 },
 }
 
-/// Evaluate, every selection charged to the command's `meter`. In debug
-/// builds the whole run is executed twice and compared, its spend too — the
-/// determinism invariant (ADR-0217 D5), absent from release hot paths (the
-/// DST fleet consumes [`Matches`] equality directly).
+/// A read's evaluation: each match's value, every selection charged to the
+/// command's `meter` (ADR-0217 D3, D6).
 pub fn eval<'a>(
     program: &PathProgram,
-    root: DocValue<'a>,
+    root: MatchValue<'a>,
     limits: &EvalLimits,
     meter: &mut EntryMeter,
-) -> Result<Matches, EvalError> {
+) -> Result<Evaluation<'a>, EvalError> {
+    let kept: Values<'a> = run(program, root, limits, meter)?;
+    Ok(Evaluation { values: kept.kept })
+}
+
+/// A mutation's: each match's value and its location path, the step stream
+/// the DST fleet compares (ADR-0217 D5). It selects and charges as [`eval`]
+/// does.
+pub fn eval_located<'a>(
+    program: &PathProgram,
+    root: MatchValue<'a>,
+    limits: &EvalLimits,
+    meter: &mut EntryMeter,
+) -> Result<Located<'a>, EvalError> {
+    let kept: Placed<'a> = run(program, root, limits, meter)?;
+    Ok(Located { matches: kept.trail.matches, values: kept.values })
+}
+
+/// One whole walk. In debug builds it runs twice, and the two agree in their
+/// end, their spend and what they kept: the determinism invariant, absent
+/// from release hot paths (ADR-0217 D5).
+fn run<'a, R: Recorder<'a> + Default>(
+    program: &PathProgram,
+    root: MatchValue<'a>,
+    limits: &EvalLimits,
+    meter: &mut EntryMeter,
+) -> Result<R, EvalError> {
     #[cfg(debug_assertions)]
     #[allow(clippy::disallowed_methods, reason = "meter: the debug re-run's own (ADR-0217 D6)")]
     let mut scratch = meter.scratch();
-    let result = run_to_end(program, root, limits, meter);
+    let mut kept = R::default();
+    let ended = walk_whole(program, root, limits, meter, &mut kept);
     #[cfg(debug_assertions)]
     {
-        let again = run_to_end(program, root, limits, &mut scratch);
-        debug_assert_eq!(result, again, "evaluation is deterministic (L7)");
+        let mut again = R::default();
+        let end_again = walk_whole(program, root, limits, &mut scratch, &mut again);
+        debug_assert_eq!(ended, end_again, "a re-run ends as the first run did");
         debug_assert_eq!(meter.left, scratch.left, "a re-run spends what the first run spent");
+        kept.assert_same(&again);
     }
-    result
+    ended.map(|()| kept)
 }
 
-fn run_to_end<'a>(
+fn walk_whole<'a, R: Recorder<'a>>(
     program: &PathProgram,
-    root: DocValue<'a>,
+    root: MatchValue<'a>,
     limits: &EvalLimits,
     meter: &mut EntryMeter,
-) -> Result<Matches, EvalError> {
-    match run(program, root, limits, u64::MAX, None, meter)? {
-        EvalStep::Done(matches) => Ok(matches),
-        EvalStep::Yield(_) => unreachable!("unbounded budget cannot yield"),
-    }
+    kept: &mut R,
+) -> Result<(), EvalError> {
+    let program = ProgramView::new(program);
+    let mut stack = Vec::new();
+    open_walk(program, root, &mut stack, kept, limits)?;
+    walk(program, u64::MAX, meter, &mut stack, kept, limits).map(drop)
 }
 
 /// Evaluate under a node budget; `resume` continues a prior yield.
@@ -470,83 +612,91 @@ fn run_to_end<'a>(
 /// yield row: the caller's slice budget is M).
 pub fn eval_budgeted<'a>(
     program: &PathProgram,
-    root: DocValue<'a>,
+    root: MatchValue<'a>,
     limits: &EvalLimits,
     budget_nodes: u64,
     resume: Option<Box<EvalState>>,
 ) -> Result<EvalStep, EvalError> {
     #[allow(clippy::disallowed_methods, reason = "meter: a node budget bounds this walk")]
     let mut meter = EntryMeter::replay();
-    run(program, root, limits, budget_nodes, resume, &mut meter)
-}
-
-fn run<'a>(
-    program: &PathProgram,
-    root: DocValue<'a>,
-    limits: &EvalLimits,
-    mut budget: u64,
-    resume: Option<Box<EvalState>>,
-    meter: &mut EntryMeter,
-) -> Result<EvalStep, EvalError> {
     let program = ProgramView::new(program);
-    let end = program_end(program);
-    let mut path: Vec<u32>;
-    let mut matches: Matches;
-    let mut stack: Vec<Frame<'a>>;
+    let mut kept = Trail::default();
+    let mut stack = Vec::new();
     match resume {
         Some(state) => {
             let state = *state;
-            path = state.path;
-            matches = state.matches;
-            stack = rebuild_frames(&state.frames, &path, root);
+            stack = rebuild_frames(&state.frames, &state.path, root, &mut meter)?;
+            kept = Trail { path: state.path, matches: state.matches };
         }
-        None => {
-            path = Vec::new();
-            matches = Matches::default();
-            stack = Vec::new();
-            // The Root op (offset 2) selects the root node once.
-            let item = Item { node: root, pc: 3, cont: cont_of(program, 3), step: None };
-            consume(item, &mut stack, &mut path, &mut matches, end, limits)?;
-        }
+        None => open_walk(program, root, &mut stack, &mut kept, limits)?,
     }
+    match walk(program, budget_nodes, &mut meter, &mut stack, &mut kept, limits)? {
+        WalkEnd::Done => Ok(EvalStep::Done(kept.matches)),
+        WalkEnd::Yielded => Ok(EvalStep::Yield(Box::new(save(&stack, kept.path, kept.matches)))),
+    }
+}
+
+/// The Root op (offset 2) selects the root node once.
+fn open_walk<'a, R: Recorder<'a>>(
+    program: ProgramView<'_>,
+    root: MatchValue<'a>,
+    stack: &mut Vec<Frame<'a>>,
+    kept: &mut R,
+    limits: &EvalLimits,
+) -> Result<(), EvalError> {
+    let item = Item { node: root, pc: 3, cont: cont_of(program, 3), step: None };
+    consume(item, stack, kept, program_end(program), limits)
+}
+
+/// How a [`walk`] under a node budget ended.
+enum WalkEnd {
+    Done,
+    Yielded,
+}
+
+fn walk<'a, R: Recorder<'a>>(
+    program: ProgramView<'_>,
+    mut budget: u64,
+    meter: &mut EntryMeter,
+    stack: &mut Vec<Frame<'a>>,
+    kept: &mut R,
+    limits: &EvalLimits,
+) -> Result<WalkEnd, EvalError> {
+    let end = program_end(program);
     loop {
         let Some(top) = stack.last_mut() else {
-            return Ok(EvalStep::Done(matches));
+            return Ok(WalkEnd::Done);
         };
         let Some(item) = advance(top, program, meter)? else {
             let frame = stack.pop().expect("stack top exists");
             if frame.stepped {
-                path.pop();
+                kept.leave();
             }
             continue;
         };
+        // An item cannot be handed back to its parent's iterator, so it is
+        // staged as a fresh frame before the yield: the saved state resumes
+        // exactly here.
+        consume(item, stack, kept, end, limits)?;
         if budget == 0 {
-            // Re-stage the item: rewinding the parent iterator is not
-            // possible, so the item becomes a Fresh frame first — the
-            // saved state then resumes exactly here.
-            consume(item, &mut stack, &mut path, &mut matches, end, limits)?;
-            return Ok(EvalStep::Yield(Box::new(save(&stack, path, matches))));
+            return Ok(WalkEnd::Yielded);
         }
         budget -= 1;
-        consume(item, &mut stack, &mut path, &mut matches, end, limits)?;
     }
 }
 
 /// Record a finished item as a match, or push its frame.
-fn consume<'a>(
+fn consume<'a, R: Recorder<'a>>(
     item: Item<'a>,
     stack: &mut Vec<Frame<'a>>,
-    path: &mut Vec<u32>,
-    matches: &mut Matches,
+    kept: &mut R,
     end: u32,
     limits: &EvalLimits,
 ) -> Result<(), EvalError> {
     if item.pc == end {
-        return matches.record(path, item.step, limits.max_matches);
+        return kept.record(item.node, item.step, limits.max_matches);
     }
-    if let Some(step) = item.step {
-        path.push(step);
-    }
+    kept.enter(item.step);
     stack.push(Frame {
         op_at: item.pc,
         next_pc: item.cont,
@@ -581,7 +731,7 @@ impl<'a> VisitFrames<'a> {
         let dummy = || Frame {
             op_at: 0,
             next_pc: 0,
-            node: DocValue::Null,
+            node: MatchValue::Null,
             stepped: false,
             progress: Progress::Fresh,
         };
@@ -648,7 +798,7 @@ pub struct VisitOutcome {
 /// Streaming evaluation (M4.5-S08): every match is handed to `on_match`
 /// as a live cursor instead of being recorded as a location path — the
 /// predicate VM tests values existentially and never materializes the
-/// match set (no `Matches`, no step trail, no second `resolve` walk).
+/// match set (no `Evaluation`, no step trail).
 /// Selector semantics are [`advance`], the same core [`eval`] and
 /// [`eval_budgeted`] drive, so this cannot diverge from the frozen
 /// ADR-0040 order/dedup rules — this loop differs only in match
@@ -669,6 +819,7 @@ pub fn eval_visit<'a, F>(
 where
     F: FnMut(DocValue<'a>) -> ControlFlow<()>,
 {
+    let root = MatchValue::from(root);
     // It refuses nothing; a spent one would end a walk as spent fuel does.
     #[allow(clippy::disallowed_methods, reason = "meter: the caller's fuel bounds this walk")]
     let mut meter = EntryMeter::replay();
@@ -721,7 +872,7 @@ where
 /// pins the equivalence across both lanes.
 fn visit_simple<'a, F>(
     steps: super::program::SimpleSteps<'_>,
-    root: DocValue<'a>,
+    root: MatchValue<'a>,
     budget_nodes: u64,
     meter: &mut EntryMeter,
     mut on_match: F,
@@ -734,21 +885,21 @@ where
     let mut nodes_visited: u64 = 0;
     for step in steps {
         let child = match (step, node) {
-            (super::program::SimpleStep::Child(key), DocValue::Obj(object)) => {
-                select_key(object, key, meter)
+            (super::program::SimpleStep::Child(key), MatchValue::Obj(object)) => {
+                object.find(key, meter)
             }
-            (super::program::SimpleStep::Index(index), DocValue::Arr(array)) => {
+            (super::program::SimpleStep::Index(index), MatchValue::Arr(array)) => {
                 select_index(array, index, meter)
             }
             (
                 super::program::SimpleStep::Child(_) | super::program::SimpleStep::Index(_),
-                DocValue::Null
-                | DocValue::Bool(_)
-                | DocValue::I64(_)
-                | DocValue::F64(_)
-                | DocValue::Str(_)
-                | DocValue::Obj(_)
-                | DocValue::Arr(_),
+                MatchValue::Null
+                | MatchValue::Bool(_)
+                | MatchValue::I64(_)
+                | MatchValue::F64(_)
+                | MatchValue::Str(_)
+                | MatchValue::Obj(_)
+                | MatchValue::Arr(_),
             ) => Ok(None),
         };
         let child = match child {
@@ -768,7 +919,11 @@ where
         nodes_visited += 1;
         node = child;
     }
-    let end = if on_match(node).is_break() { VisitEnd::Stopped } else { VisitEnd::Complete };
+    let end = if on_match(DocValue::from(node)).is_break() {
+        VisitEnd::Stopped
+    } else {
+        VisitEnd::Complete
+    };
     VisitOutcome { end, nodes_visited }
 }
 
@@ -785,7 +940,7 @@ where
     F: FnMut(DocValue<'a>) -> ControlFlow<()>,
 {
     if item.pc == end {
-        return on_match(item.node);
+        return on_match(DocValue::from(item.node));
     }
     frames.push(Frame {
         op_at: item.pc,
@@ -832,15 +987,15 @@ fn advance<'a>(
             if !take_once(frame) {
                 return Ok(None);
             }
-            let DocValue::Obj(object) = frame.node else { return Ok(None) };
-            let found = select_key(object, key, meter)?;
+            let MatchValue::Obj(object) = frame.node else { return Ok(None) };
+            let found = object.find(key, meter)?;
             Ok(found.map(|(ord, value)| child_item(frame, program, value, ord)))
         }
         Op::Index(index) => {
             if !take_once(frame) {
                 return Ok(None);
             }
-            let DocValue::Arr(array) = frame.node else { return Ok(None) };
+            let MatchValue::Arr(array) = frame.node else { return Ok(None) };
             let found = select_index(array, index, meter)?;
             Ok(found.map(|(ord, value)| child_item(frame, program, value, ord)))
         }
@@ -896,18 +1051,18 @@ fn advance_child_any<'a>(
 ) -> Result<Option<Item<'a>>, EvalError> {
     if let Progress::Fresh = frame.progress {
         frame.progress = match frame.node {
-            DocValue::Obj(o) => Progress::Obj { it: o.iter(), next_ord: 0 },
-            DocValue::Arr(a) => Progress::Arr { it: a.iter(), next_ord: 0 },
-            DocValue::Null
-            | DocValue::Bool(_)
-            | DocValue::I64(_)
-            | DocValue::F64(_)
-            | DocValue::Str(_) => Progress::Done,
+            MatchValue::Obj(o) => Progress::Obj { it: o.entries(), next_ord: 0 },
+            MatchValue::Arr(a) => Progress::Arr { it: a.elements(), next_ord: 0 },
+            MatchValue::Null
+            | MatchValue::Bool(_)
+            | MatchValue::I64(_)
+            | MatchValue::F64(_)
+            | MatchValue::Str(_) => Progress::Done,
         };
     }
     let (value, next_ord) = match &mut frame.progress {
-        Progress::Obj { it, next_ord } => (it.next().map(|(_, value)| value), next_ord),
-        Progress::Arr { it, next_ord } => (it.next(), next_ord),
+        Progress::Obj { it, next_ord } => (it.next(meter)?.map(|(_, value)| value), next_ord),
+        Progress::Arr { it, next_ord } => (it.next(meter)?, next_ord),
         Progress::Fresh
         | Progress::Done
         | Progress::SliceForward { .. }
@@ -917,7 +1072,6 @@ fn advance_child_any<'a>(
         | Progress::DescendArr { .. } => return Ok(None),
     };
     let Some(value) = value else { return Ok(None) };
-    meter.charge(1)?;
     let ord = *next_ord;
     *next_ord += 1;
     Ok(Some(child_item(frame, program, value, ord)))
@@ -933,21 +1087,20 @@ fn advance_slice<'a>(
 ) -> Result<Option<Item<'a>>, EvalError> {
     if let Progress::Fresh = frame.progress {
         frame.progress = match frame.node {
-            DocValue::Arr(array) => open_slice(array, spec, meter)?,
-            DocValue::Null
-            | DocValue::Bool(_)
-            | DocValue::I64(_)
-            | DocValue::F64(_)
-            | DocValue::Str(_)
-            | DocValue::Obj(_) => Progress::Done,
+            MatchValue::Arr(array) => open_slice(array, spec, meter)?,
+            MatchValue::Null
+            | MatchValue::Bool(_)
+            | MatchValue::I64(_)
+            | MatchValue::F64(_)
+            | MatchValue::Str(_)
+            | MatchValue::Obj(_) => Progress::Done,
         };
     }
     match &mut frame.progress {
         Progress::SliceForward { it, ord, next, stop, step } => {
             while *ord < *stop
-                && let Some(value) = it.next()
+                && let Some(value) = it.next(meter)?
             {
-                meter.charge(1)?;
                 let at = *ord;
                 *ord = at.saturating_add(1);
                 if at == *next {
@@ -967,7 +1120,9 @@ fn advance_slice<'a>(
             // (`i64::MIN <= stop`), so the guard above ends the slice on the
             // next call and keeps `at` inside `[0, len)`.
             *next = at.saturating_add(*step);
-            let DocValue::Arr(array) = frame.node else { unreachable!("slice progress on array") };
+            let MatchValue::Arr(array) = frame.node else {
+                unreachable!("slice progress on array")
+            };
             let found = select_index(array, at, meter)?;
             let (ord, value) = found.expect("resolved slice indices are in range");
             Ok(Some(child_item(frame, program, value, ord)))
@@ -985,7 +1140,7 @@ fn advance_slice<'a>(
 /// The length is taken, and charged, only for a bound or a step that needs
 /// it: a forward slice of non-negative bounds ends where its iterator does.
 fn open_slice<'a>(
-    array: ArrCursor<'a>,
+    array: MatchArr<'a>,
     spec: &super::ast::SliceSpec,
     meter: &mut EntryMeter,
 ) -> Result<Progress<'a>, EvalError> {
@@ -993,7 +1148,7 @@ fn open_slice<'a>(
     let from_end = [spec.start, spec.end].into_iter().flatten().any(|bound| bound < 0);
     // An array's element count is a `u32`.
     let len = match backward || from_end {
-        true => i64::try_from(charged_len(array, meter)?).unwrap_or(i64::MAX),
+        true => i64::try_from(array.len(meter)?).unwrap_or(i64::MAX),
         false => i64::MAX,
     };
     let (next, stop, step) = resolve_slice(spec, len);
@@ -1002,7 +1157,7 @@ fn open_slice<'a>(
     }
     let ordinal = |bound: i64| u32::try_from(bound).unwrap_or(u32::MAX);
     Ok(Progress::SliceForward {
-        it: array.iter(),
+        it: array.elements(),
         ord: 0,
         next: ordinal(next),
         stop: ordinal(stop),
@@ -1022,19 +1177,21 @@ fn advance_descend<'a>(
         Progress::Fresh => {
             meter.charge(1)?;
             frame.progress = match frame.node {
-                DocValue::Obj(o) => Progress::DescendObj { it: o.iter(), next_ord: 0 },
-                DocValue::Arr(a) => Progress::DescendArr { it: a.iter(), next_ord: 0 },
-                DocValue::Null
-                | DocValue::Bool(_)
-                | DocValue::I64(_)
-                | DocValue::F64(_)
-                | DocValue::Str(_) => Progress::Done,
+                MatchValue::Obj(o) => Progress::DescendObj { it: o.entries(), next_ord: 0 },
+                MatchValue::Arr(a) => Progress::DescendArr { it: a.elements(), next_ord: 0 },
+                MatchValue::Null
+                | MatchValue::Bool(_)
+                | MatchValue::I64(_)
+                | MatchValue::F64(_)
+                | MatchValue::Str(_) => Progress::Done,
             };
             let cont = cont_of(program, sel_at);
             return Ok(Some(Item { node: frame.node, pc: sel_at, cont, step: None }));
         }
-        Progress::DescendObj { it, next_ord } => (it.next().map(|(_, value)| value), next_ord),
-        Progress::DescendArr { it, next_ord } => (it.next(), next_ord),
+        Progress::DescendObj { it, next_ord } => {
+            (it.next(meter)?.map(|(_, value)| value), next_ord)
+        }
+        Progress::DescendArr { it, next_ord } => (it.next(meter)?, next_ord),
         Progress::Done
         | Progress::Obj { .. }
         | Progress::Arr { .. }
@@ -1043,7 +1200,6 @@ fn advance_descend<'a>(
         | Progress::Union { .. } => return Ok(None),
     };
     let Some(value) = value else { return Ok(None) };
-    meter.charge(1)?;
     let ord = *next_ord;
     *next_ord += 1;
     Ok(Some(Item { node: value, pc: frame.op_at, cont: sel_at, step: Some(ord) }))
@@ -1052,7 +1208,7 @@ fn advance_descend<'a>(
 fn child_item<'a>(
     frame: &Frame<'a>,
     program: ProgramView<'_>,
-    value: DocValue<'a>,
+    value: MatchValue<'a>,
     ord: u32,
 ) -> Item<'a> {
     Item { node: value, pc: frame.next_pc, cont: cont_of(program, frame.next_pc), step: Some(ord) }
@@ -1113,7 +1269,12 @@ fn save(stack: &[Frame<'_>], path: Vec<u32>, matches: Matches) -> EvalState {
 /// Re-derive live frames from saved counters: each frame's node comes
 /// from its parent's node plus the step it pushed (the path trail holds
 /// them in stack order); iterators are recreated and fast-forwarded.
-fn rebuild_frames<'a>(saved: &[SavedFrame], path: &[u32], root: DocValue<'a>) -> Vec<Frame<'a>> {
+fn rebuild_frames<'a>(
+    saved: &[SavedFrame],
+    path: &[u32],
+    root: MatchValue<'a>,
+    meter: &mut EntryMeter,
+) -> Result<Vec<Frame<'a>>, EvalError> {
     let mut frames = Vec::with_capacity(saved.len());
     let mut node = root;
     let mut step_idx = 0usize;
@@ -1121,36 +1282,41 @@ fn rebuild_frames<'a>(saved: &[SavedFrame], path: &[u32], root: DocValue<'a>) ->
         if sf.stepped {
             let step = path[step_idx];
             step_idx += 1;
-            node = resolve(node, &[step]).expect("saved path resolves against the same document");
+            let child = child_at(node, step, meter)?;
+            node = child.expect("saved path resolves against the same document");
         }
         let progress = match sf.progress {
             SavedProgress::Fresh => Progress::Fresh,
             SavedProgress::Done => Progress::Done,
             SavedProgress::Iter { next_ord } => match node {
-                DocValue::Obj(o) => {
-                    let mut it = o.iter();
+                MatchValue::Obj(o) => {
+                    let mut it = o.entries();
                     for _ in 0..next_ord {
-                        it.next().expect("saved ordinal within container");
+                        it.next(meter)?.expect("saved ordinal within container");
                     }
                     Progress::Obj { it, next_ord }
                 }
-                DocValue::Arr(a) => {
-                    let mut it = a.iter();
+                MatchValue::Arr(a) => {
+                    let mut it = a.elements();
                     for _ in 0..next_ord {
-                        it.next().expect("saved ordinal within container");
+                        it.next(meter)?.expect("saved ordinal within container");
                     }
                     Progress::Arr { it, next_ord }
                 }
-                DocValue::Null
-                | DocValue::Bool(_)
-                | DocValue::I64(_)
-                | DocValue::F64(_)
-                | DocValue::Str(_) => unreachable!("iterating frame on a container"),
+                MatchValue::Null
+                | MatchValue::Bool(_)
+                | MatchValue::I64(_)
+                | MatchValue::F64(_)
+                | MatchValue::Str(_) => unreachable!("iterating frame on a container"),
             },
             SavedProgress::SliceForward { ord, next, stop, step } => {
-                let DocValue::Arr(a) = node else { unreachable!("slice progress on array") };
-                let mut it = a.iter();
-                it.by_ref().take(ord as usize).for_each(drop);
+                let MatchValue::Arr(a) = node else { unreachable!("slice progress on array") };
+                let mut it = a.elements();
+                for _ in 0..ord {
+                    if it.next(meter)?.is_none() {
+                        break;
+                    }
+                }
                 Progress::SliceForward { it, ord, next, stop, step }
             }
             SavedProgress::SliceBackward { next, stop, step } => {
@@ -1158,25 +1324,25 @@ fn rebuild_frames<'a>(saved: &[SavedFrame], path: &[u32], root: DocValue<'a>) ->
             }
             SavedProgress::Union { member } => Progress::Union { member },
             SavedProgress::DescendIter { next_ord } => match node {
-                DocValue::Obj(o) => {
-                    let mut it = o.iter();
+                MatchValue::Obj(o) => {
+                    let mut it = o.entries();
                     for _ in 0..next_ord {
-                        it.next().expect("saved ordinal within container");
+                        it.next(meter)?.expect("saved ordinal within container");
                     }
                     Progress::DescendObj { it, next_ord }
                 }
-                DocValue::Arr(a) => {
-                    let mut it = a.iter();
+                MatchValue::Arr(a) => {
+                    let mut it = a.elements();
                     for _ in 0..next_ord {
-                        it.next().expect("saved ordinal within container");
+                        it.next(meter)?.expect("saved ordinal within container");
                     }
                     Progress::DescendArr { it, next_ord }
                 }
-                DocValue::Null
-                | DocValue::Bool(_)
-                | DocValue::I64(_)
-                | DocValue::F64(_)
-                | DocValue::Str(_) => unreachable!("descend-iterating frame on a container"),
+                MatchValue::Null
+                | MatchValue::Bool(_)
+                | MatchValue::I64(_)
+                | MatchValue::F64(_)
+                | MatchValue::Str(_) => unreachable!("descend-iterating frame on a container"),
             },
         };
         frames.push(Frame {
@@ -1188,7 +1354,30 @@ fn rebuild_frames<'a>(saved: &[SavedFrame], path: &[u32], root: DocValue<'a>) ->
         });
     }
     debug_assert_eq!(step_idx, path.len(), "every path step belongs to a frame");
-    frames
+    Ok(frames)
+}
+
+/// A container's entry by ordinal: a saved step's.
+fn child_at<'a>(
+    node: MatchValue<'a>,
+    step: u32,
+    meter: &mut EntryMeter,
+) -> Result<Option<MatchValue<'a>>, EvalError> {
+    match node {
+        MatchValue::Obj(object) => {
+            let mut entries = object.entries();
+            for _ in 0..step {
+                entries.next(meter)?;
+            }
+            Ok(entries.next(meter)?.map(|(_, value)| value))
+        }
+        MatchValue::Arr(array) => array.index(u64::from(step), meter),
+        MatchValue::Null
+        | MatchValue::Bool(_)
+        | MatchValue::I64(_)
+        | MatchValue::F64(_)
+        | MatchValue::Str(_) => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -1199,11 +1388,11 @@ mod charge_tests {
     use super::{
         EntryMeter, EvalLimits, PATH_WALK_ENTRIES_MAX, VisitEnd, VisitOutcome, eval, visit_simple,
     };
-    use crate::cursor::DocValue;
+    use crate::cursor::MatchValue;
     use crate::path::{PathProgram, compile};
     use crate::{JsonParser, TapeDoc};
 
-    fn visit(program: &PathProgram, root: DocValue<'_>, meter: &mut EntryMeter) -> VisitOutcome {
+    fn visit(program: &PathProgram, root: MatchValue<'_>, meter: &mut EntryMeter) -> VisitOutcome {
         let steps = program.simple_steps().expect("a plain chain");
         visit_simple(steps, root, u64::MAX, meter, |_| ControlFlow::Continue(()))
     }
@@ -1215,7 +1404,7 @@ mod charge_tests {
         let text = br#"{"a":0,"b":[[1,2,3],{"c":[4,5]}],"d":{}}"#;
         let bytes = JsonParser::new().parse(text).expect("fixture");
         let doc = TapeDoc::from_bytes(&bytes).expect("validates");
-        let root = DocValue::from(doc.root());
+        let root = doc.root();
         for (path, charged) in [
             ("$", 0),
             ("$.b", 2),
@@ -1238,6 +1427,292 @@ mod charge_tests {
                 let mut short = EntryMeter::with_limit(short);
                 assert_eq!(visit(&program, root, &mut short).end, VisitEnd::Exhausted, "{path}");
             }
+        }
+    }
+}
+
+/// A value's identity, and the read walk held to the located one by it
+/// (ADR-0217 D5).
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: each walk starts its own meter")]
+mod ident_tests {
+    use inf_alloc::arena::{Arena, ArenaConfig};
+    use proptest::prelude::*;
+
+    use super::{EntryMeter, EvalLimits, eval, eval_located};
+    use crate::cursor::{MatchValue, ValueIdent};
+    use crate::model::{self, Value};
+    use crate::path::{PathProgram, compile};
+    use crate::{ArenaDoc, JsonParser, TapeDoc};
+
+    fn tape(json: &str) -> Vec<u8> {
+        JsonParser::new().parse(json.as_bytes()).expect("fixture parses")
+    }
+
+    fn idents(values: &[MatchValue<'_>]) -> Vec<ValueIdent> {
+        values.iter().map(MatchValue::ident).collect()
+    }
+
+    /// Runs `check` on the document's root, on the tape and on the arena.
+    fn on_both_forms(doc: &[u8], mut check: impl FnMut(&str, MatchValue<'_>)) {
+        let tape = TapeDoc::from_bytes(doc).expect("a valid document");
+        check("tape", tape.root());
+        let mut arena = Arena::new(ArenaConfig::default());
+        let built = ArenaDoc::from_tape(&tape, &mut arena).expect("morphs");
+        check("arena", built.root_value(&arena));
+        built.free(&mut arena);
+    }
+
+    /// A read keeps the places the located walk does, for the same spend.
+    fn hold_read_to_located(program: &PathProgram, doc: &[u8]) {
+        on_both_forms(doc, |form, root| {
+            let limits = EvalLimits::default();
+            let (mut read_meter, mut located_meter) = (EntryMeter::new(), EntryMeter::new());
+            let read = eval(program, root, &limits, &mut read_meter);
+            let located = eval_located(program, root, &limits, &mut located_meter);
+            assert_eq!(read_meter.left(), located_meter.left(), "on the {form}: spends");
+            assert_eq!(read.as_ref().err(), located.as_ref().err(), "on the {form}: ends");
+            if let (Ok(read), Ok(located)) = (read, located) {
+                assert_eq!(
+                    idents(read.values()),
+                    idents(&located.values),
+                    "on the {form}: a read's identities are the located walk's"
+                );
+            }
+        });
+    }
+
+    /// Equal values in different places: without it the re-run's identity
+    /// check compares what it must tell apart.
+    #[test]
+    fn equal_values_in_different_places_have_different_identities() {
+        for (json, matched) in [
+            (r#"{"a":[1],"b":[1]}"#, "$.*"),
+            (r#"{"a":{"k":1},"b":{"k":1}}"#, "$.*"),
+            (r#"{"a":"same text","b":"same text"}"#, "$.*"),
+            (r#"{"a":[],"b":[]}"#, "$.*"),
+        ] {
+            let program = compile(matched.as_bytes()).expect("compiles");
+            on_both_forms(&tape(json), |form, root| {
+                let evaluation =
+                    eval(&program, root, &EvalLimits::default(), &mut EntryMeter::new())
+                        .expect("under the ceiling");
+                let [a, b] = *evaluation.values() else { panic!("two values") };
+                let decoded = |value: MatchValue<'_>| model::from_cursor(value.into());
+                assert_eq!(decoded(a), decoded(b), "{json} on the {form}: equal values");
+                assert_ne!(a.ident(), b.ident(), "{json} on the {form}: one place each");
+                assert_eq!(a.ident(), a.ident(), "{json} on the {form}: a place is itself");
+            });
+        }
+    }
+
+    /// The planted recorder that keeps each value a place late is red here.
+    #[test]
+    fn a_read_keeps_the_places_the_located_walk_does() {
+        let program = compile(b"$.*").expect("compiles");
+        hold_read_to_located(&program, &tape(r#"{"a":[1],"b":[1]}"#));
+    }
+
+    fn arb_value() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            (-3i64..3).prop_map(Value::I64),
+            "[ab]{0,3}".prop_map(Value::Str),
+        ];
+        leaf.prop_recursive(4, 48, 5, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..5).prop_map(Value::Arr),
+                prop::collection::btree_map("[abc]", inner, 0..4)
+                    .prop_map(|members| Value::Obj(members.into_iter().collect())),
+            ]
+        })
+    }
+
+    fn arb_path() -> impl Strategy<Value = String> {
+        let segment = prop_oneof![
+            Just(".a"),
+            Just(".b"),
+            Just(".*"),
+            Just("..a"),
+            Just("..*"),
+            Just("[0]"),
+            Just("[-1]"),
+            Just("[0,0,-1]"),
+            Just("[1:]"),
+            Just("[::-1]"),
+            Just("['a','b','a']"),
+        ];
+        prop::collection::vec(segment, 0..4).prop_map(|parts| format!("${}", parts.concat()))
+    }
+
+    proptest! {
+        #[test]
+        fn a_read_is_the_located_walk_less_its_paths(value in arb_value(), path in arb_path()) {
+            let program = compile(path.as_bytes()).expect("compiles");
+            hold_read_to_located(&program, &model::encode(&value).expect("encodes"));
+        }
+    }
+}
+
+/// The views' charges, and what they print.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: each walk starts its own meter")]
+mod view_tests {
+    use core::cmp::Ordering;
+
+    use inf_alloc::arena::{Arena, ArenaConfig};
+
+    use super::{EntryMeter, EvalError, PATH_WALK_ENTRIES_MAX};
+    use crate::cursor::{MatchStr, MatchValue};
+    use crate::{ArenaDoc, JsonParser, TapeDoc};
+
+    fn tape(json: &str) -> Vec<u8> {
+        JsonParser::new().parse(json.as_bytes()).expect("fixture parses")
+    }
+
+    /// What `read` spends on the document's root, on both forms alike.
+    fn spent<T: PartialEq + core::fmt::Debug>(
+        json: &str,
+        read: impl Fn(MatchValue<'_>, &mut EntryMeter) -> T,
+    ) -> (T, u64) {
+        let doc = tape(json);
+        let tape = TapeDoc::from_bytes(&doc).expect("a valid document");
+        let mut meter = EntryMeter::new();
+        let answer = read(tape.root(), &mut meter);
+        let charged = PATH_WALK_ENTRIES_MAX - meter.left();
+        let mut arena = Arena::new(ArenaConfig::default());
+        let built = ArenaDoc::from_tape(&tape, &mut arena).expect("morphs");
+        let mut meter = EntryMeter::new();
+        assert_eq!(read(built.root_value(&arena), &mut meter), answer, "the arena's answer");
+        assert_eq!(PATH_WALK_ENTRIES_MAX - meter.left(), charged, "the arena's charge");
+        built.free(&mut arena);
+        (answer, charged)
+    }
+
+    /// What a compare of a string charges.
+    fn compared<T: PartialEq + core::fmt::Debug>(
+        text: &str,
+        read: impl Fn(MatchStr<'_>, &mut EntryMeter) -> Result<T, EvalError>,
+    ) -> (Result<T, EvalError>, u64) {
+        spent(&format!("\"{text}\""), |value, meter| match value {
+            MatchValue::Str(s) => read(s, meter),
+            _ => panic!("a string"),
+        })
+    }
+
+    #[test]
+    fn a_string_compare_is_charged_the_bytes_it_may_read() {
+        let long = "a".repeat(4 << 20);
+        let differs = format!("{}b", &long[1..]);
+        let eq = |other: &str| compared(&long, |s, m| s.eq(other.as_bytes(), m));
+        assert_eq!(eq(&differs), (Ok(false), 65_536), "entries charged");
+        assert_eq!(eq(&long[1..]), (Ok(false), 1), "another length reads no byte");
+        let short = "a".repeat(65);
+        let cmp = |other: &str| compared(&short, |s, m| s.cmp(other.as_bytes(), m));
+        assert_eq!(cmp(&short), (Ok(Ordering::Equal), 2));
+        assert_eq!(cmp("b"), (Ok(Ordering::Less), 1));
+        assert_eq!(cmp(""), (Ok(Ordering::Greater), 1), "k needles cost at least k");
+        let starts = |prefix: &str| compared(&short, |s, m| s.starts_with(prefix.as_bytes(), m));
+        assert_eq!(starts(&short), (Ok(true), 2));
+        assert_eq!(starts(&"a".repeat(64)), (Ok(true), 1));
+        assert_eq!(starts(&"a".repeat(66)), (Ok(false), 1), "a longer prefix reads no byte");
+        let copied = |len: usize| {
+            compared(&"a".repeat(len), |s, m| {
+                let mut out = b"-".to_vec();
+                s.copy_into(&mut out, m)?;
+                Ok(out.len())
+            })
+        };
+        assert_eq!(copied(0), (Ok(1), 0));
+        assert_eq!(copied(64), (Ok(65), 1));
+        assert_eq!(copied(65), (Ok(66), 2));
+    }
+
+    #[test]
+    fn a_container_read_is_charged_the_entries_it_passes() {
+        let array = "[10,20,30]";
+        let in_array = |read: fn(&crate::cursor::MatchArr<'_>, &mut EntryMeter) -> Option<u64>| {
+            spent(array, |value, meter| match value {
+                MatchValue::Arr(a) => read(&a, meter),
+                _ => panic!("an array"),
+            })
+        };
+        assert_eq!(in_array(|a, m| a.len(m).ok()), (Some(3), 3), "entries charged");
+        assert_eq!(in_array(|a, m| a.index(1, m).ok()?.map(|_| 0)), (Some(0), 2));
+        assert_eq!(in_array(|a, m| a.index(3, m).ok()?.map(|_| 0)), (None, 3));
+        let stepped = |a: &crate::cursor::MatchArr<'_>, m: &mut EntryMeter| {
+            let mut elements = a.elements();
+            let mut count = 0;
+            while elements.next(m).ok()?.is_some() {
+                count += 1;
+            }
+            Some(count)
+        };
+        assert_eq!(in_array(stepped), (Some(3), 3), "the end is free");
+        let object = r#"{"a":1,"b":2}"#;
+        let in_object = |read: fn(&crate::cursor::MatchObj<'_>, &mut EntryMeter) -> Option<u64>| {
+            spent(object, |value, meter| match value {
+                MatchValue::Obj(o) => read(&o, meter),
+                _ => panic!("an object"),
+            })
+        };
+        assert_eq!(in_object(|o, m| o.len(m).ok()), (Some(2), 2));
+        assert_eq!(in_object(|o, m| o.get(b"b", m).ok()?.map(|_| 0)), (Some(0), 2));
+        assert_eq!(in_object(|o, m| o.get(b"c", m).ok()?.map(|_| 0)), (None, 2));
+        let walked = |o: &crate::cursor::MatchObj<'_>, m: &mut EntryMeter| {
+            let mut entries = o.entries();
+            let mut count = 0;
+            while entries.next(m).ok()?.is_some() {
+                count += 1;
+            }
+            Some(count)
+        };
+        assert_eq!(in_object(walked), (Some(2), 2));
+    }
+
+    /// Each looping read is refused at a spent meter, and what is free is not.
+    #[test]
+    fn a_spent_meter_refuses_every_read_that_loops() {
+        let doc = tape(r#"{"a":[1],"s":"t"}"#);
+        let tape = TapeDoc::from_bytes(&doc).expect("a valid document");
+        let MatchValue::Obj(object) = tape.root() else { panic!("an object") };
+        let mut meter = EntryMeter::new();
+        let array = object.get(b"a", &mut meter).expect("under the ceiling");
+        let Some(MatchValue::Arr(array)) = array else { panic!("an array") };
+        let text = object.get(b"s", &mut meter).expect("under the ceiling");
+        let Some(MatchValue::Str(text)) = text else { panic!("a string") };
+        let none = &mut EntryMeter::with_limit(0);
+        let refused = Err(EvalError::TooManyEntries);
+        assert_eq!(object.len(none), refused, "a spent meter refuses");
+        assert_eq!(object.get(b"a", none).map(|_| ()), refused.map(|_: u64| ()));
+        assert_eq!(object.entries().next(none).map(|_| ()), refused.map(|_: u64| ()));
+        assert_eq!(array.len(none), refused);
+        assert_eq!(array.index(0, none).map(|_| ()), refused.map(|_: u64| ()));
+        assert_eq!(array.elements().next(none).map(|_| ()), refused.map(|_: u64| ()));
+        assert_eq!(text.eq(b"t", none), Err(EvalError::TooManyEntries));
+        assert_eq!(text.cmp(b"t", none), Err(EvalError::TooManyEntries));
+        assert_eq!(text.starts_with(b"t", none), Err(EvalError::TooManyEntries));
+        assert_eq!(text.copy_into(&mut Vec::new(), none), Err(EvalError::TooManyEntries));
+        assert!(!object.is_empty());
+        assert!(!array.is_empty());
+        assert_eq!(text.len(), 1);
+    }
+
+    /// `Debug` is O(1): a reply and a read derive one over a value.
+    #[test]
+    fn a_value_prints_its_variant_and_no_document_data() {
+        let string = tape(&format!("\"{}\"", "a".repeat(4 << 20)));
+        let array = tape(&format!("[{}0]", "0,".repeat(999_999)));
+        let object = tape(r#"{"key":1}"#);
+        for (doc, want) in [(&string, "Str(4194304 bytes)"), (&array, "Arr"), (&object, "Obj")] {
+            let tape = TapeDoc::from_bytes(doc).expect("a valid document");
+            let printed = format!("{:?}", tape.root());
+            assert_eq!(printed, want);
+            assert!(printed.len() <= 64);
+        }
+        for scalar in [MatchValue::F64(f64::MIN), MatchValue::I64(i64::MIN), MatchValue::Null] {
+            assert!(format!("{scalar:?}").len() <= 64, "{scalar:?}");
         }
     }
 }

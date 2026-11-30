@@ -86,9 +86,9 @@ fn reevaluation_allocations(ks: &mut Keyspace, key: &[u8]) -> u64 {
     let read = ks.db_mut(0).json_get(key, T0).expect("read").expect("present");
     let root_read = ALLOC.thread_allocations() - before;
     for program in &programs {
-        let matches =
+        let evaluation =
             eval(program, read.root, &limits, &mut EntryMeter::new()).expect("small document");
-        std::hint::black_box(matches.iter().count());
+        std::hint::black_box(evaluation.len());
     }
     let total = ALLOC.thread_allocations() - before;
     assert!(total > root_read, "the control is live: `eval` allocates its match set today");

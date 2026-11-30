@@ -22,13 +22,13 @@
 //! | `decline` | to the mark | the command's error line | `Declined` |
 //! | `FixedReply::write` | nothing | the one fixed value | `Served` |
 
-use inf_doc::DocValue;
 use inf_doc::apply::{ApplyError, Number, Unapplied};
 use inf_doc::json::{JsonErrorKind, JsonParseError};
 use inf_doc::path::{EntryMeter, EvalError, PathError};
 use inf_doc::ser::{
     Reply, ReplyTooLarge, SerializeOpts, serialize_into_bounded, serialize_reply_into_bounded,
 };
+use inf_doc::{MatchStr, MatchValue};
 use inf_store::{OpError, ReplyLimit};
 use inf_wire::limits::PATCHED_HEADER_SLACK_BYTES;
 use inf_wire::{Protocol, ReplyMark, RespWriter};
@@ -115,6 +115,12 @@ impl From<ReplyTooLarge> for ReplyStop<'_> {
 impl<'a> From<ReplyError<'a>> for ReplyStop<'a> {
     fn from(error: ReplyError<'a>) -> Self {
         ReplyStop::Declined(error)
+    }
+}
+
+impl From<EvalError> for ReplyStop<'_> {
+    fn from(error: EvalError) -> Self {
+        ReplyStop::Declined(ReplyError::Eval(error))
     }
 }
 
@@ -282,18 +288,29 @@ impl<'w, 'b> JsonReply<'w, 'b> {
     }
 
     pub(super) fn bulk(&mut self, payload: &[u8]) -> Result<(), ReplyTooLarge> {
+        self.charge_bulk(payload.len())?;
+        self.writer.bulk(payload);
+        Ok(())
+    }
+
+    /// A document's string as a bulk, its copy charged to the meter.
+    pub(super) fn text(&mut self, text: &MatchStr<'_>) -> Result<(), ReplyStop<'static>> {
+        self.charge_bulk(text.len())?;
+        let JsonReply { writer, meter, .. } = self;
+        Ok(writer.try_bulk_patched(|out| text.copy_into(out, meter))?)
+    }
+
+    fn charge_bulk(&self, payload_bytes: usize) -> Result<(), ReplyTooLarge> {
         // The two planted canaries stop charging the bulk's bytes or its
         // framing; the reply oracle must see each (ADR-0099 A1 §Oracle).
         let frame_bytes = if cfg!(inf_canary_json_reply_uncharged) {
             0
         } else if cfg!(inf_canary_json_reply_framing_uncharged) {
-            payload.len()
+            payload_bytes
         } else {
-            bulk_frame_bytes(payload.len())
+            bulk_frame_bytes(payload_bytes)
         };
-        self.charge(frame_bytes)?;
-        self.writer.bulk(payload);
-        Ok(())
+        self.charge(frame_bytes)
     }
 
     /// A number value: RESP3 native, RESP2 the JSON number text as a bulk.
@@ -316,7 +333,7 @@ impl<'w, 'b> JsonReply<'w, 'b> {
     /// One value serialized as a bulk of JSON text.
     pub(super) fn document(
         &mut self,
-        value: DocValue<'_>,
+        value: MatchValue<'_>,
         opts: &SerializeOpts<'_>,
     ) -> Result<(), ReplyTooLarge> {
         self.patched(|out, limit| serialize_into_bounded(value, opts, out, limit))

@@ -16,9 +16,9 @@ use inf_alloc::arena::{Arena, ArenaConfig};
 use inf_doc::model::{self, Value};
 use inf_doc::path::{
     self, EntryMeter, EvalError, EvalLimits, EvalStep, Matches, Member, PathAst, PathProgram,
-    Segment, SliceSpec, compile, eval_budgeted, eval_visit, resolve,
+    Segment, SliceSpec, compile, eval_budgeted, eval_visit,
 };
-use inf_doc::{ArenaDoc, DocValue, TapeDoc};
+use inf_doc::{ArenaDoc, DocValue, MatchValue, TapeDoc};
 use proptest::prelude::*;
 
 // ---------------------------------------------------------------------
@@ -155,10 +155,10 @@ fn ref_slice_indices(spec: &SliceSpec, len: i64) -> Vec<i64> {
 /// One evaluation under a command's whole ceiling.
 fn eval(
     program: &PathProgram,
-    root: DocValue<'_>,
+    root: MatchValue<'_>,
     limits: &EvalLimits,
 ) -> Result<Matches, EvalError> {
-    path::eval(program, root, limits, &mut EntryMeter::new())
+    path::eval_located(program, root, limits, &mut EntryMeter::new()).map(|located| located.matches)
 }
 
 fn matches_as_vecs(matches: &Matches) -> Vec<Vec<u32>> {
@@ -171,8 +171,7 @@ fn eval_both_forms(text: &str, value: &Value) -> Vec<Vec<u32>> {
     let program = compile(text.as_bytes()).expect("path compiles");
     let bytes = model::encode(value).expect("doc encodes");
     let doc = TapeDoc::from_bytes(&bytes).expect("validates");
-    let tape_matches =
-        eval(&program, DocValue::from(doc.root()), &EvalLimits::default()).expect("eval");
+    let tape_matches = eval(&program, doc.root(), &EvalLimits::default()).expect("eval");
     let mut arena = Arena::new(ArenaConfig::default());
     let adoc = ArenaDoc::from_tape(&doc, &mut arena).expect("morphs");
     let arena_matches =
@@ -266,7 +265,7 @@ fn overlap_corpus_ancestor_descendant() {
     let program = compile(b"$..a").expect("compiles");
     let bytes = model::encode(&doc).expect("encodes");
     let tape = TapeDoc::from_bytes(&bytes).expect("validates");
-    let matches = eval(&program, DocValue::from(tape.root()), &EvalLimits::default()).expect("ok");
+    let matches = eval(&program, tape.root(), &EvalLimits::default()).expect("ok");
     // Raw: pre-order self-first — root.a, then inside it a.a, a.a.a,
     // then the array element's a.
     assert_eq!(matches_as_vecs(&matches), vec![vec![0], vec![0, 0], vec![0, 0, 0], vec![1, 0, 0]]);
@@ -277,30 +276,31 @@ fn overlap_corpus_ancestor_descendant() {
 
     // Disjoint matches carry no overlap flag.
     let program = compile(b"$.*").expect("compiles");
-    let matches = eval(&program, DocValue::from(tape.root()), &EvalLimits::default()).expect("ok");
+    let matches = eval(&program, tape.root(), &EvalLimits::default()).expect("ok");
     assert!(!matches.canonical().any_overlap);
 
     // Union duplicates dedup in the canonical view, keep raw arity.
     let program = compile(b"$['a','a']").expect("compiles");
-    let matches = eval(&program, DocValue::from(tape.root()), &EvalLimits::default()).expect("ok");
+    let matches = eval(&program, tape.root(), &EvalLimits::default()).expect("ok");
     assert_eq!(matches.len(), 2);
     assert_eq!(matches.canonical().ids.len(), 1);
 }
 
 #[test]
-fn resolve_walks_location_paths() {
+fn a_match_keeps_its_value_beside_its_location_path() {
     let doc = store();
     let bytes = model::encode(&doc).expect("encodes");
     let tape = TapeDoc::from_bytes(&bytes).expect("validates");
-    let root = DocValue::from(tape.root());
+    let root = tape.root();
     let program = compile(b"$..isbn").expect("compiles");
-    let matches = eval(&program, root, &EvalLimits::default()).expect("ok");
-    assert_eq!(matches.len(), 1);
-    let Some(DocValue::Str(s)) = resolve(root, matches.get(0)) else {
-        panic!("isbn resolves to a string");
+    let mut meter = EntryMeter::new();
+    let located =
+        path::eval_located(&program, root, &EvalLimits::default(), &mut meter).expect("ok");
+    assert_eq!(located.matches.len(), 1);
+    let [MatchValue::Str(s)] = located.values[..] else {
+        panic!("isbn is a string");
     };
-    assert_eq!(s.as_bytes(), b"0-553-21311-3");
-    assert!(resolve(root, &[9, 9]).is_none());
+    assert!(s.eq(b"0-553-21311-3", &mut meter).expect("under the ceiling"));
 }
 
 #[test]
@@ -309,8 +309,7 @@ fn match_cap_is_a_typed_error() {
     let bytes = model::encode(&doc).expect("encodes");
     let tape = TapeDoc::from_bytes(&bytes).expect("validates");
     let program = compile(b"$[*]").expect("compiles");
-    let err = eval(&program, DocValue::from(tape.root()), &EvalLimits { max_matches: 63 })
-        .expect_err("caps");
+    let err = eval(&program, tape.root(), &EvalLimits { max_matches: 63 }).expect_err("caps");
     assert_eq!(err, path::EvalError::TooManyMatches);
 }
 
@@ -322,7 +321,7 @@ fn budgeted_descend_yields_and_resumes() {
     let doc = store();
     let bytes = model::encode(&doc).expect("encodes");
     let tape = TapeDoc::from_bytes(&bytes).expect("validates");
-    let root = DocValue::from(tape.root());
+    let root = tape.root();
     let program = compile(b"$..*").expect("compiles");
     let unbudgeted = eval(&program, root, &EvalLimits::default()).expect("ok");
     for budget in 1..=8u64 {
@@ -442,7 +441,7 @@ fn giant_slice_step_resumes_across_a_yield() {
     let doc = three();
     let bytes = tape_root_of(&doc);
     let tape = TapeDoc::from_bytes(&bytes).expect("validates");
-    let root = DocValue::from(tape.root());
+    let root = tape.root();
     for text in
         ["$[1::9223372036854775807]", "$[::-9223372036854775808]", "$[*][::9223372036854775807]"]
     {
@@ -569,7 +568,7 @@ proptest! {
         let program = compile(text.as_bytes()).expect("compiles");
         let bytes = model::encode(&value).expect("encodes");
         let tape = TapeDoc::from_bytes(&bytes).expect("validates");
-        let root = DocValue::from(tape.root());
+        let root = tape.root();
         let first = eval(&program, root, &EvalLimits::default()).expect("ok");
         let second = eval(&program, root, &EvalLimits::default()).expect("ok");
         prop_assert_eq!(first, second);
@@ -586,7 +585,7 @@ proptest! {
         let program = compile(text.as_bytes()).expect("compiles");
         let bytes = model::encode(&value).expect("encodes");
         let tape = TapeDoc::from_bytes(&bytes).expect("validates");
-        let root = DocValue::from(tape.root());
+        let root = tape.root();
         let unbudgeted = eval(&program, root, &EvalLimits::default()).expect("ok");
         let mut state = None;
         let mut rounds = 0usize;
@@ -621,14 +620,14 @@ proptest! {
         let program = compile(text.as_bytes()).expect("compiles");
         let bytes = model::encode(&value).expect("encodes");
         let tape = TapeDoc::from_bytes(&bytes).expect("validates");
-        let root = DocValue::from(tape.root());
-        let matches = eval(&program, root, &EvalLimits::default()).expect("ok");
-        let expected: Vec<Value> = matches
-            .iter()
-            .map(|steps| model::from_cursor(path::resolve(root, steps).expect("match resolves")))
-            .collect();
+        let root = tape.root();
+        let mut meter = EntryMeter::new();
+        let evaluation =
+            path::eval(&program, root, &EvalLimits::default(), &mut meter).expect("ok");
+        let expected: Vec<Value> =
+            evaluation.values().iter().map(|&value| model::from_cursor(value.into())).collect();
         let mut streamed: Vec<Value> = Vec::new();
-        let outcome = eval_visit(&program, root, u64::MAX, |v| {
+        let outcome = eval_visit(&program, root.into(), u64::MAX, |v| {
             streamed.push(model::from_cursor(v));
             core::ops::ControlFlow::Continue(())
         });
@@ -637,7 +636,7 @@ proptest! {
         // Budget congruence: eval_visit exhausts exactly where
         // eval_budgeted yields (same meter, ADR-0040 D6), and a
         // completing walk reports nodes within the budget.
-        let bounded = eval_visit(&program, root, budget, |_| {
+        let bounded = eval_visit(&program, root.into(), budget, |_| {
             core::ops::ControlFlow::Continue(())
         });
         let step = eval_budgeted(&program, root, &EvalLimits::default(), budget, None).expect("ok");
@@ -660,10 +659,10 @@ proptest! {
         let program = compile(text.as_bytes()).expect("compiles");
         let bytes = model::encode(&value).expect("encodes");
         let tape = TapeDoc::from_bytes(&bytes).expect("validates");
-        let root = DocValue::from(tape.root());
+        let root = tape.root();
         let total = eval(&program, root, &EvalLimits::default()).expect("ok").len();
         let mut seen = 0usize;
-        let outcome = eval_visit(&program, root, u64::MAX, |_| {
+        let outcome = eval_visit(&program, root.into(), u64::MAX, |_| {
             seen += 1;
             core::ops::ControlFlow::Break(())
         });

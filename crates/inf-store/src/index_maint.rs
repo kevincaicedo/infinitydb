@@ -186,8 +186,8 @@ impl IdxCounters {
 
 #[cfg(feature = "doc")]
 mod imp {
-    use inf_doc::path::{EntryMeter, EvalLimits, eval, resolve};
-    use inf_doc::{DocValue, PathProgram, PathStep};
+    use inf_doc::path::{EntryMeter, EvalLimits, eval};
+    use inf_doc::{DocValue, MatchValue, PathProgram, PathStep};
     use inf_foundation::{KeyHasher, fault};
 
     use super::{
@@ -354,7 +354,7 @@ mod imp {
             }
         }
 
-        fn doc_root(&self, addr: inf_alloc::ArenaAddr) -> Option<DocValue<'_>> {
+        fn doc_root(&self, addr: inf_alloc::ArenaAddr) -> Option<MatchValue<'_>> {
             let len = record_at(self.arena, addr).encoded_len();
             doc::doc_root_at(self.arena, self.docs, addr, len)
         }
@@ -412,7 +412,7 @@ mod imp {
     /// enter or leave the index whole.
     fn eval_keys(
         entry: &mut AttachedIndex,
-        root: DocValue<'_>,
+        root: MatchValue<'_>,
         limits: &EvalLimits,
         key_buf: &mut IndexKeyBuf,
         skips: Skips,
@@ -420,14 +420,10 @@ mod imp {
     ) -> Result<(), IdxMaintRefusal> {
         #[allow(clippy::disallowed_methods, reason = "meter: counts only; ADR-0219 D15 owns it")]
         let mut meter = EntryMeter::replay();
-        let matches = eval(&entry.program, root, limits, &mut meter)
+        let evaluation = eval(&entry.program, root, limits, &mut meter)
             .map_err(|_| IdxMaintRefusal::EntryFlood)?;
-        for steps in matches.iter() {
-            let Some(value) = resolve(root, steps) else {
-                debug_assert!(false, "eval yielded an unresolvable location path");
-                continue;
-            };
-            let Some(scalar) = scalar_of(value) else {
+        for &value in evaluation.values() {
+            let Some(scalar) = scalar_of(DocValue::from(value)) else {
                 if skips == Skips::Counted {
                     entry.counters.skipped_sparse += 1;
                 }
@@ -541,7 +537,7 @@ mod imp {
             &mut self,
             entry: &mut AttachedIndex,
             hash: u64,
-            root: DocValue<'_>,
+            root: MatchValue<'_>,
             limits: &EvalLimits,
         ) -> Result<(), IdxMaintRefusal> {
             self.death_bytes.clear();
@@ -1049,7 +1045,7 @@ mod imp {
             &mut self,
             phase: Phase,
             hash: u64,
-            root: Option<DocValue<'_>>,
+            root: Option<MatchValue<'_>>,
             max_matches: u32,
         ) -> Result<(), IdxMaintRefusal> {
             let Some(root) = root else { return Ok(()) };
@@ -1201,7 +1197,7 @@ mod imp {
             &mut self,
             id: IndexId,
             hash: u64,
-            root: DocValue<'_>,
+            root: MatchValue<'_>,
             max_matches: u32,
         ) -> Result<u32, ()> {
             debug_assert!(!self.scratch.open, "backfill slices never run inside a bracket");
@@ -1282,7 +1278,7 @@ mod imp {
         entry: &mut AttachedIndex,
         scratch: &mut MaintScratch,
         hash: u64,
-        root: DocValue<'_>,
+        root: MatchValue<'_>,
         limits: &EvalLimits,
     ) -> Result<u32, ()> {
         let collected = scratch.collect_death_keys(entry, hash, root, limits).is_ok();
@@ -1765,7 +1761,7 @@ mod imp {
         docs: &'a doc::DocStore,
         key: &[u8],
         hash: u64,
-    ) -> Option<DocValue<'a>> {
+    ) -> Option<MatchValue<'a>> {
         let addr = index.find(hash, |addr| record_at(arena, addr).key() == key)?;
         let len = record_at(arena, addr).encoded_len();
         doc::doc_root_at(arena, docs, addr, len)

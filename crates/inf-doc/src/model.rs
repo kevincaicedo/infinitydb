@@ -121,7 +121,7 @@ fn emit_value<'v>(
 
 /// Rebuild a `Value` from a validated tape.
 pub fn from_tape(doc: &TapeDoc<'_>) -> Value {
-    from_cursor(DocValue::from(doc.root()))
+    from_cursor(DocValue::from(doc.root_ref()))
 }
 
 /// One in-flight container during the iterative decode walk. Children

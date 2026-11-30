@@ -426,8 +426,6 @@ fn a_refused_write_changes_nothing() {
 
 /// 65,536 arrivals at a 1,000,000-element array, its length taken at each.
 #[test]
-#[ignore = "JSON.ARRLEN walks a matched array uncounted, once a duplicate match; red until a \
-            value's length is charged its entries"]
 fn an_array_length_reached_many_times_is_refused() {
     let json = nest(4, &array(1_000_000, "0"));
     let path = arrivals_path(4, 4, "");
@@ -436,8 +434,6 @@ fn an_array_length_reached_many_times_is_refused() {
 
 /// The same arrivals, each scanning the array for an absent element.
 #[test]
-#[ignore = "JSON.ARRINDEX walks a matched array uncounted, once a duplicate match; red until a \
-            value's scan is charged its entries"]
 fn an_array_scan_reached_many_times_is_refused() {
     let json = nest(4, &array(1_000_000, "0"));
     let path = arrivals_path(4, 4, "");
@@ -446,8 +442,6 @@ fn an_array_scan_reached_many_times_is_refused() {
 
 /// The same arrivals at a 500,000-key object, its length taken at each.
 #[test]
-#[ignore = "JSON.OBJLEN walks a matched object uncounted, once a duplicate match; red until a \
-            value's length is charged its entries"]
 fn an_object_length_reached_many_times_is_refused() {
     let json = nest(4, &object(500_000, "k", "0"));
     let path = arrivals_path(4, 4, "");
@@ -462,8 +456,6 @@ fn long_string(depth: usize) -> String {
 /// 4,096 arrivals at a 4 MiB string, each compared with a needle of its
 /// length that differs in its last byte: 2²⁸ blocks of 64 compared bytes.
 #[test]
-#[ignore = "JSON.ARRINDEX compares a string's bytes uncounted, once a duplicate match; red until \
-            a compare is charged by the 64-byte blocks it may read"]
 fn an_equal_length_compare_reached_many_times_is_refused() {
     let needle = format!("\"{}y\"", "x".repeat((4 << 20) - 1));
     let path = arrivals_path(3, 4, "");
@@ -476,8 +468,6 @@ fn an_equal_length_compare_reached_many_times_is_refused() {
 /// 65,536 matches past 4,000,000 leading elements: 4.13 million entries,
 /// under the ceiling, and every value.
 #[test]
-#[ignore = "each match is walked to again from the root for its value, 2.7 × 10¹¹ skips here; red \
-            until an evaluation carries its matches' values"]
 fn matches_past_four_million_elements_answer_their_values() {
     let dir = dir("late-matches");
     let server = Server::start(&dir);

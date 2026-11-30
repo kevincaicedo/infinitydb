@@ -500,7 +500,7 @@ mod tests {
         let plain = wide(8);
         let interned = intern(&plain).expect("interns");
         let doc = TapeDoc::from_bytes(&interned).expect("validates");
-        let crate::tape::ValueRef::Arr(arr) = doc.root() else { panic!("array root") };
+        let crate::tape::ValueRef::Arr(arr) = doc.root_ref() else { panic!("array root") };
         let crate::tape::ValueRef::Obj(first) = arr.index(0).expect("element") else {
             panic!("object element")
         };

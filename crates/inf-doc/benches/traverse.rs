@@ -44,7 +44,7 @@ fn bench_traverse(c: &mut Criterion) {
         b.iter(|| black_box(fetch_depth4(DocValue::from(black_box(doc.root())))))
     });
     group.bench_function("arena", |b| {
-        b.iter(|| black_box(fetch_depth4(black_box(adoc.root_value(&arena)))))
+        b.iter(|| black_box(fetch_depth4(black_box(adoc.root_value(&arena).into()))))
     });
     group.finish();
 

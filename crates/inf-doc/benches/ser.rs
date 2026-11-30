@@ -55,7 +55,7 @@ use std::hint::black_box;
 use std::process::ExitCode;
 
 use inf_doc::ser::{Reply, SerializeOpts, serialize_into_bounded, serialize_reply_into_bounded};
-use inf_doc::{CanonicalDoc, DocValue, JsonParser, TapeDoc};
+use inf_doc::{CanonicalDoc, JsonParser, MatchValue, TapeDoc};
 
 #[allow(dead_code, unused_imports)] // shared generator also contains its CLI and witness tests
 #[path = "../../../bins/inf-bench/src/doc_corpus.rs"]
@@ -125,7 +125,7 @@ impl Fixture {
         Fixture { idoc, call, opts: if formatted { FORMATTED } else { COMPACT } }
     }
 
-    fn reply<'a>(&self, root: DocValue<'a>) -> Reply<'a> {
+    fn reply<'a>(&self, root: MatchValue<'a>) -> Reply<'a> {
         let matches = |value| Reply::Array(vec![Reply::Value(value)]);
         match self.call {
             Call::Dollar => matches(root),
@@ -172,7 +172,7 @@ fn reply_op<const NOPS: u8>(
 
 #[inline(never)]
 fn arrpop_op<const NOPS: u8>(
-    value: DocValue<'_>,
+    value: MatchValue<'_>,
     opts: &SerializeOpts<'_>,
     out: &mut Vec<u8>,
 ) -> usize {
@@ -194,7 +194,7 @@ fn validate_op<const NOPS: u8>(idoc: &[u8]) -> usize {
 #[derive(Copy, Clone)]
 struct Ops {
     reply: fn(&Reply<'_>, &SerializeOpts<'_>, &mut Vec<u8>) -> usize,
-    arrpop: fn(DocValue<'_>, &SerializeOpts<'_>, &mut Vec<u8>) -> usize,
+    arrpop: fn(MatchValue<'_>, &SerializeOpts<'_>, &mut Vec<u8>) -> usize,
     validate: fn(&[u8]) -> usize,
 }
 
@@ -211,7 +211,7 @@ impl Ops {
 #[inline(never)]
 fn drive(fixture: &Fixture, plant: Ops, ops: u64, doubled: bool) -> (u64, u64) {
     let doc = TapeDoc::from_bytes(&fixture.idoc).expect("fixture validates");
-    let root = DocValue::from(doc.root());
+    let root = doc.root();
     let reply = fixture.reply(root);
     let plant = black_box(plant);
     let mut out = Vec::new();
@@ -250,7 +250,7 @@ fn bench_ser(c: &mut Criterion) {
     for (name, shape, call, formatted) in ROWS {
         let fixture = Fixture::new(shape, call, formatted);
         let doc = TapeDoc::from_bytes(&fixture.idoc).expect("fixture validates");
-        let root = DocValue::from(doc.root());
+        let root = doc.root();
         let reply = fixture.reply(root);
         let mut out = Vec::new();
         group.bench_function(name, |b| {

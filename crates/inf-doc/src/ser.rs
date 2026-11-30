@@ -70,7 +70,7 @@
 use core::num::NonZeroU32;
 
 use crate::apply::Number;
-use crate::cursor::{ArrCursor, ArrEntries, DocValue, ObjCursor, ObjEntries};
+use crate::cursor::{ArrCursor, ArrEntries, DocValue, MatchValue, ObjCursor, ObjEntries};
 use crate::limits::{ESCAPE_BYTES_MAX, I64_TEXT_BYTES_MAX};
 use crate::tape::Dict;
 
@@ -208,12 +208,13 @@ pub fn serialize_into(value: DocValue<'_>, opts: &SerializeOpts<'_>, out: &mut V
 /// past `limit`: one escape sequence or one number, boolean or `null`
 /// token, never a string or a separator.
 pub fn serialize_into_bounded(
-    value: DocValue<'_>,
+    value: MatchValue<'_>,
     opts: &SerializeOpts<'_>,
     out: &mut Vec<u8>,
     limit: usize,
 ) -> Result<(), ReplyTooLarge> {
     let mut emitter = Emitter::new();
+    let value = DocValue::from(value);
     value_text::<true>(&mut emitter, value, opts, opts.is_compact(), 0, out, limit)?;
     check::<true>(out, limit)
 }
@@ -227,7 +228,7 @@ pub fn serialize_into_bounded(
 /// JSON string escaping for the path keys).
 #[derive(Debug)]
 pub enum Reply<'a> {
-    Value(DocValue<'a>),
+    Value(MatchValue<'a>),
     Array(Vec<Reply<'a>>),
     /// Keys are raw path text; escaped like any JSON string.
     Object(Vec<(&'a [u8], Reply<'a>)>),
@@ -262,7 +263,7 @@ fn reply_text<const BOUNDED: bool>(
     limit: usize,
 ) -> Result<(), ReplyTooLarge> {
     match reply {
-        Reply::Value(value) => reply_value::<BOUNDED>(*value, opts, out, limit),
+        Reply::Value(value) => reply_value::<BOUNDED>(DocValue::from(*value), opts, out, limit),
         Reply::Array(_) | Reply::Object(_) => reply_walk::<BOUNDED>(reply, opts, out, limit),
     }
 }
@@ -326,7 +327,16 @@ fn reply_walk<const BOUNDED: bool>(
             match r {
                 Reply::Value(v) => {
                     let depth = stack.len();
-                    value_text::<BOUNDED>(&mut emitter, *v, opts, compact_mode, depth, out, limit)?;
+                    let value = DocValue::from(*v);
+                    value_text::<BOUNDED>(
+                        &mut emitter,
+                        value,
+                        opts,
+                        compact_mode,
+                        depth,
+                        out,
+                        limit,
+                    )?;
                 }
                 Reply::Array(items) => {
                     out.push(b'[');

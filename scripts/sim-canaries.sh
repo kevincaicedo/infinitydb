@@ -1544,6 +1544,7 @@ ordered_rows=(
   "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_key_search_is_charged_its_compares_by_the_block entries charged"
   "inf_canary_path_meter_off crate-test inf-doc test:path_meter an_array_selection_is_charged_the_entries_it_passes entries charged"
   "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_limit_lowers_the_ceiling_and_never_raises_it a limit of zero"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_view_read_spends_what_the_model_comes_to the tape's"
   "inf_canary_path_meter_off crate-test infinityd test:json_path_budget nested_descends_over_a_deep_chain_are_refused nested-descends"
   "inf_canary_path_meter_off crate-test infinityd test:json_path_budget nested_unions_over_a_deep_nest_are_refused nested-unions"
   "inf_canary_path_meter_off crate-test infinityd test:json_path_budget a_wide_key_search_reached_many_times_is_refused key-search"
@@ -1552,6 +1553,18 @@ ordered_rows=(
   "inf_canary_path_meter_off crate-test infinityd test:json_path_budget the_paths_of_one_get_spend_one_meter get-paths"
   "inf_canary_path_meter_off crate-test infinityd test:json_path_budget the_keys_of_one_mget_on_a_cell_spend_one_meter mget-keys"
   "inf_canary_path_meter_off crate-test infinityd test:json_path_budget a_refused_write_changes_nothing refused-write"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget an_array_length_reached_many_times_is_refused array-length"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget an_array_scan_reached_many_times_is_refused array-scan"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget an_object_length_reached_many_times_is_refused object-length"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget an_equal_length_compare_reached_many_times_is_refused equal-length-compare"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_string_compare_is_charged_the_bytes_it_may_read entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_container_read_is_charged_the_entries_it_passes entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_spent_meter_refuses_every_read_that_loops a spent meter refuses"
+  # ADR-0217 D5: a read keeps each match's value one place late, its first
+  # twice and its last dropped. Its count and its spend hold, so only the
+  # identities against the located walk's can see it.
+  "inf_canary_path_read_shift crate-test inf-doc lib a_read_keeps_the_places_the_located_walk_does a read's identities are"
+  "inf_canary_path_read_shift crate-test inf-doc lib a_read_is_the_located_walk_less_its_paths a read's identities are"
   # ADR-0156 D3: a control post sends the worker's wake after its message.
   # Planted, it sends none, and a waiting worker sleeps with the message
   # queued.

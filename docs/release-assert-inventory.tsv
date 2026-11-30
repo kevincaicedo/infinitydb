@@ -82,6 +82,7 @@ I	1	crates/inf-doc/src/build.rs	assert	builder misuse: second root value	the bui
 I	1	crates/inf-doc/src/build.rs	assert	builder misuse: value emitted where a key is due	the builder's own parity/single-root/nesting typestate (`BFrame` stack, `expects_key`, `root_done`); every driver is this crate's own walker (`freeze_walk`, `model.rs` `emit`) — `TapeBuilder` is used nowhere outside inf-doc
 I	1	crates/inf-doc/src/build.rs	expect	builder misuse: end() with no open container	the builder's own parity/single-root/nesting typestate (`BFrame` stack, `expects_key`, `root_done`); every driver is this crate's own walker (`freeze_walk`, `model.rs` `emit`) — `TapeBuilder` is used nowhere outside inf-doc
 I	1	crates/inf-doc/src/build.rs	expect	builder misuse: key outside an object	the builder's own parity/single-root/nesting typestate (`BFrame` stack, `expects_key`, `root_done`); every driver is this crate's own walker (`freeze_walk`, `model.rs` `emit`) — `TapeBuilder` is used nowhere outside inf-doc
+I	1	crates/inf-doc/src/cursor.rs	assert	a kept value fits its entry	compile-time `const _: () = assert!` on `size_of::<MatchValue>()` (ADR-0217 D3's 48 B) — never executes
 I	1	crates/inf-doc/src/delta.rs	expect	8-byte prefix	`bytes.get(..8)` on the line above returned `Some`
 I	1	crates/inf-doc/src/emit.rs	expect	8-byte chunk	`chunks_exact(8)` / `i + 8 <= len` loop bound — the sub-slice is exactly 8 bytes
 I	1	crates/inf-doc/src/intern.rs	expect	key implies open object	own scope stack: `expects_key` is set only on an open object frame, checked on the line above
@@ -120,7 +121,6 @@ I	1	crates/inf-doc/src/path/eval.rs	unreachable	descend-iterating frame on a con
 I	1	crates/inf-doc/src/path/eval.rs	unreachable	iterating frame on a container	`SavedProgress::Iter` is saved only from an `Obj`/`Arr` frame, whose node is a container
 I	1	crates/inf-doc/src/path/eval.rs	unreachable	Root never becomes a frame	`Op::Root` is consumed at pc 0 by `run`; frames are opened for selector ops only
 I	2	crates/inf-doc/src/path/eval.rs	unreachable	slice progress on array	a slice's progress is created only for an array node (`open_slice`), live or saved
-I	1	crates/inf-doc/src/path/eval.rs	unreachable	unbounded budget cannot yield	`run` yields only when `budget_nodes` (here `u64::MAX`) is exhausted
 I	1	crates/inf-doc/src/path/parse.rs	expect	one member	`members.len() == 1` on the line above
 I	1	crates/inf-doc/src/path/parse.rs	expect	surrogates handled; scalar remains	both surrogate ranges returned `BadEscape` or combined into a supplementary scalar above
 I	3	crates/inf-doc/src/path/program.rs	expect	validated varint	`PathProgram` holds validated bytes by type: built only by `crates/inf-doc/src/path/mod.rs:compile_with_max_bytes` (this crate's compiler) or `PathProgram::from_bytes` (`validate` runs first); fields are private
@@ -499,8 +499,6 @@ I	1	crates/inf-server/src/durable/ckpt.rs	unreachable	matched above	the `matches
 C	1	crates/inf-server/src/exec.rs	unreachable	keyspace-level and pub/sub commands dispatch in execute()	`crates/inf-server/src/exec.rs:execute` routes those `CommandId`s before `execute_db`; a table-iterating compat test covers every registry row
 I	2	crates/inf-server/src/json.rs	expect	a prefix of an accepted program encodes under the ceiling	the same function compiled `path` a few lines above (the ceiling check is the encoder's); the parent AST is that program's segments minus the last, so its encoding is a strict byte prefix of bytes the ceiling admitted
 I	2	crates/inf-server/src/json.rs	expect	compile above accepted this text	the same function compiled `path` a few lines above; `parse_ast` accepts what the compiler accepted
-I	1	crates/inf-server/src/json.rs	expect	matches resolve on their document	`matches` was just evaluated on `read.root`; `resolve` walks the same tape
-I	1	crates/inf-server/src/json.rs	expect	matches resolve on their own document	`matches` was just evaluated on `root`; `resolve` walks the same tape
 C	1	crates/inf-server/src/json.rs	expect	one document is bounded far below i64::MAX	a document is one arena record: `crates/inf-store/src/store.rs:check_bounds` bounds record length to the store's record cap (≪ 2^63); `json_memory_usage` sums that record and its attributed pools
 C	1	crates/inf-server/src/json.rs	unreachable	execute_db routes exactly the JSON family here	`crates/inf-server/src/exec.rs:execute_db` dispatches the `Json*` ids to this function and nothing else
 I	1	crates/inf-server/src/json.rs	unreachable	numeric ops apply numbers	`mutate_with` under a numeric `ApplyOp` yields `MatchResult::Num`/`Skipped` only (the applier's own typestate)

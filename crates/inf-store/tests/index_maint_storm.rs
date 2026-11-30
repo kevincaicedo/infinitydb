@@ -27,7 +27,7 @@ mod receipt;
 
 use std::collections::BTreeSet;
 
-use inf_doc::path::{EntryMeter, EvalLimits, compile, eval, resolve};
+use inf_doc::path::{EntryMeter, EvalLimits, compile, eval};
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::KeyHasher;
@@ -159,13 +159,12 @@ fn doc_entries(
 ) {
     let Ok(Some(read)) = store.json_get(key, now) else { return };
     let program = compile(path.as_bytes()).expect("valid path");
-    let matches = eval(&program, read.root, &EvalLimits::default(), &mut EntryMeter::new())
+    let evaluation = eval(&program, read.root, &EvalLimits::default(), &mut EntryMeter::new())
         .expect("test docs are small");
     let hash = KeyHasher::default().hash(key);
     let mut buf = IndexKeyBuf::new();
-    for steps in matches.iter() {
-        let Some(value) = resolve(read.root, steps) else { continue };
-        let scalar = match value {
+    for &value in evaluation.values() {
+        let scalar = match inf_doc::DocValue::from(value) {
             inf_doc::DocValue::Null => IndexScalar::Null,
             inf_doc::DocValue::Bool(b) => IndexScalar::Bool(b),
             inf_doc::DocValue::I64(v) => IndexScalar::I64(v),

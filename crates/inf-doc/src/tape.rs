@@ -34,6 +34,8 @@ use std::borrow::Cow;
 
 use inf_foundation::varint;
 
+use crate::apply::PoppedAt;
+use crate::cursor::MatchValue;
 use crate::error::DocError;
 use crate::header::{FLAG_INTERNED, HEADER_LEN};
 use crate::limits::{CHAR_BYTES_MAX, DEPTH_MAX};
@@ -291,20 +293,27 @@ impl<'a> TapeDoc<'a> {
         self.dict.region()
     }
 
+    /// The root value, as a command reads it.
     #[inline]
-    pub fn root(&self) -> ValueRef<'a> {
+    pub fn root(&self) -> MatchValue<'a> {
+        MatchValue::from(self.root_ref())
+    }
+
+    /// The raw root, for the crate's one-pass uses.
+    #[inline]
+    pub(crate) fn root_ref(&self) -> ValueRef<'a> {
         let (value, next) = read_value(self.body, self.dict, 0);
         debug_assert_eq!(next, self.body.len(), "validated root spans the body exactly");
         value
     }
 
-    /// The value starting at `offset` into [`Self::body`] — the
-    /// `MatchResult::Popped` resolution surface (M3-S13, ADR-0042 D4).
-    /// Offsets are meaningful only against the exact pre-mutation
-    /// document that produced them; anything else is a programmer error.
-    pub fn value_at(&self, offset: usize) -> ValueRef<'a> {
+    /// A popped element of this document (ADR-0042 D4). It takes the plan's
+    /// own offset type, so no loop over integers reads values free
+    /// (ADR-0217 D8); one against another document is a programmer error.
+    pub fn value_at(&self, at: PoppedAt) -> MatchValue<'a> {
+        let offset = at.offset() as usize;
         debug_assert!(offset < self.body.len(), "offsets come from this document's own plan");
-        read_value(self.body, self.dict, offset).0
+        MatchValue::from(read_value(self.body, self.dict, offset).0)
     }
 }
 
@@ -1116,6 +1125,12 @@ fn keyref_at(body: &[u8], dict: Dict<'_>, off: usize) -> (KeyAt, usize) {
 }
 
 impl<'a> ObjRef<'a> {
+    /// The entry region: where the object lives (ADR-0217 D5).
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn extent(&self) -> &'a [u8] {
+        self.entries
+    }
+
     /// Entry count — walks the entries (no stored count, ADR-0036 D3; the
     /// arena form stores counts natively, and tape-sized documents make
     /// this walk a handful of O(1) skips).
@@ -1218,6 +1233,12 @@ impl<'a> Iterator for ObjIter<'a> {
 }
 
 impl<'a> ArrRef<'a> {
+    /// The element region: where the array lives (ADR-0217 D5).
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn extent(&self) -> &'a [u8] {
+        self.body
+    }
+
     /// Element count — walks the body (see `ObjRef::len`).
     pub fn len(&self) -> usize {
         self.iter().count()
@@ -1719,7 +1740,7 @@ mod tests {
         ]);
         let bytes = model::encode(&v).expect("encodes");
         let doc = TapeDoc::from_bytes(&bytes).expect("validates");
-        let ValueRef::Obj(obj) = doc.root() else { panic!("root is an object") };
+        let ValueRef::Obj(obj) = doc.root_ref() else { panic!("root is an object") };
         assert_eq!(obj.len(), 3);
         assert!(matches!(obj.get(b"price"), Some(ValueRef::I64(4999))));
         let Some(ValueRef::Arr(tags)) = obj.get(b"tags") else { panic!("tags is an array") };

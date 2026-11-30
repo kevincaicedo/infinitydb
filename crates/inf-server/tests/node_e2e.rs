@@ -7829,9 +7829,11 @@ fn json_mget_on_a_tiered_namespace_is_one_line() {
 /// ADR-0099 A1 at the shipped topology and the default budget (128 MiB):
 /// a 133-byte path of four 16-member duplicate unions selects 65,536 raw
 /// matches of one node. Over a 4 KiB string element `ARRPOP` would answer
-/// 65,536 × 4,107 ≈ 269 MB, and over a 400-key object `OBJKEYS` would
-/// answer 65,536 × 4,006 ≈ 262 MB. Both answer the error instead, the pop
-/// does not happen, and the connection keeps serving. The element key is
+/// 65,536 × 4,107 ≈ 269 MB, and over an object of one 3,776-byte key
+/// `OBJKEYS` would answer 65,536 × 3,790 ≈ 248 MB, its 61 charges an arrival
+/// under the entry meter's ceiling (ADR-0217 D6), so the account is what
+/// refuses. Both answer the error instead, the pop does not happen, and the
+/// connection keeps serving. The element key is
 /// owned by the accepting cell and the object key by the other one, so
 /// both the local and the forwarded reply paths refuse.
 #[test]
@@ -7844,8 +7846,7 @@ fn json_amplified_replies_refuse_at_the_wire() {
     let path = format!("${}", union.repeat(4));
     assert_eq!(path.len(), 133, "four unions of 16 members");
     let element = format!("[[[[[\"{}\"]]]]]", "x".repeat(4_096));
-    let keys: Vec<String> = (0..400).map(|i| format!("\"k{i:03}\":0")).collect();
-    let object = format!("[[[[{{{}}}]]]]", keys.join(","));
+    let object = format!("[[[[{{\"{}\":0}}]]]]", "k".repeat(59 * 64));
     let mut pipeline = Vec::new();
     pipeline.extend(cmd(&[b"JSON.SET", &local, b"$", element.as_bytes()]));
     pipeline.extend(cmd(&[b"JSON.SET", &remote, b"$", object.as_bytes()]));

@@ -119,7 +119,7 @@ proptest! {
         let mut arena = Arena::new(ArenaConfig::default());
         let morphed = ArenaDoc::from_tape(&doc, &mut arena).expect("morphs");
         let mut arena_text = Vec::new();
-        serialize_canonical_into(morphed.root_value(&arena), &mut arena_text);
+        serialize_canonical_into(morphed.root_value(&arena).into(), &mut arena_text);
         prop_assert_eq!(tape_text, arena_text);
     }
 

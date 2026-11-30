@@ -314,7 +314,7 @@ impl ArenaDoc {
     pub fn from_tape(doc: &TapeDoc<'_>, arena: &mut Arena) -> Result<ArenaDoc, DocError> {
         let mut mem = DocMemReport::default();
         let mut stack: Vec<MorphFrame<'_>> = Vec::new();
-        match morph_walk(doc.root(), arena, &mut mem, &mut stack) {
+        match morph_walk(doc.root_ref(), arena, &mut mem, &mut stack) {
             Ok(root) => Ok(ArenaDoc { root, mem }),
             Err(e) => {
                 // Leak-free abort: release everything staged in open frames.
@@ -351,9 +351,9 @@ impl ArenaDoc {
         self.mem
     }
 
-    /// Root as a unified cursor value.
-    pub fn root_value<'a>(&self, arena: &'a Arena) -> crate::cursor::DocValue<'a> {
-        deref(arena, self.root)
+    /// The root value, as a command reads it.
+    pub fn root_value<'a>(&self, arena: &'a Arena) -> crate::cursor::MatchValue<'a> {
+        crate::cursor::MatchValue::from(deref(arena, self.root))
     }
 
     #[inline]
@@ -947,6 +947,12 @@ pub(crate) fn deref(arena: &Arena, r: DocRef) -> crate::cursor::DocValue<'_> {
 }
 
 impl<'a> ObjRef<'a> {
+    /// Where the container lives (ADR-0217 D5).
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn addr(&self) -> ArenaAddr {
+        self.addr
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.count as usize
@@ -1014,6 +1020,12 @@ impl<'a> Iterator for ObjIter<'a> {
 }
 
 impl<'a> ArrRef<'a> {
+    /// Where the container lives (ADR-0217 D5).
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn addr(&self) -> ArenaAddr {
+        self.addr
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.count as usize

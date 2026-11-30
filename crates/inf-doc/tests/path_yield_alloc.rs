@@ -21,7 +21,7 @@
 use inf_alloc::CountingAllocator;
 use inf_doc::model::{self, Value};
 use inf_doc::path::{self, EntryMeter, EvalLimits, EvalStep, PathProgram};
-use inf_doc::{DocValue, TapeDoc};
+use inf_doc::{MatchValue, TapeDoc};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator::new();
@@ -75,7 +75,7 @@ struct Churn {
 
 /// Drive a budgeted run to completion and account this thread's
 /// allocation churn across every yield/resume.
-fn churn(program: &PathProgram, root: DocValue<'_>, budget: u64) -> Churn {
+fn churn(program: &PathProgram, root: MatchValue<'_>, budget: u64) -> Churn {
     let limits = EvalLimits::default();
     let bytes0 = ALLOC.thread_bytes();
     let allocs0 = ALLOC.thread_allocations();
@@ -105,7 +105,7 @@ const PER_YIELD_BYTES_MAX: u64 = 4096;
 fn nightly_inputs_yield_in_constant_bytes_per_yield() {
     let bytes = fuzz_fixture();
     let doc = TapeDoc::from_validated_bytes(&bytes);
-    let root = DocValue::from(doc.root());
+    let root = doc.root();
     for text in NIGHTLY_INPUTS {
         let program = path::compile(text).expect("nightly input compiles");
         let matches = path::eval(&program, root, &EvalLimits::default(), &mut EntryMeter::new())
@@ -138,7 +138,7 @@ fn yield_churn_scales_linearly_with_the_match_set() {
     let run = |n: i64| {
         let bytes = model::encode(&Value::Arr((0..n).map(Value::I64).collect())).expect("encodes");
         let doc = TapeDoc::from_validated_bytes(&bytes);
-        let root = DocValue::from(doc.root());
+        let root = doc.root();
         let c = churn(&program, root, 1);
         assert!(c.yields >= n as u64, "at least one yield per element at budget 1");
         c
