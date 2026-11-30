@@ -5,7 +5,7 @@
 use super::*;
 
 use inf_foundation::FileOffsetRefused;
-use inf_log::{IckStream, SectionLease};
+use inf_log::{IckStream, SectionLease, SegmentId};
 
 use super::ack_class::AckClasses;
 use crate::ckpt::Finish;
@@ -396,9 +396,30 @@ impl ImageEnd {
         ImageEnd(seq)
     }
 
-    /// Whether a log durable through `durable_seq` completes the image.
-    pub(crate) fn covered_by(self, durable_seq: u64) -> bool {
-        durable_seq >= self.0
+    /// Whether a log durable through `durable` completes the image.
+    pub(crate) fn covered_by(self, durable: DurableThrough) -> bool {
+        durable.seq >= self.0
+    }
+}
+
+/// What the log is durable through, read in one step: its last durable seq,
+/// and the segment the durable watermark stands in (ADR-0221 D5). The ledger
+/// registers a segment's log-directory barrier ahead of every ticket of its
+/// frames, so that segment's name is durable too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DurableThrough {
+    seq: u64,
+    segment: SegmentId,
+}
+
+impl DurableThrough {
+    #[cfg(test)]
+    pub(crate) fn at(seq: u64, segment: SegmentId) -> DurableThrough {
+        DurableThrough { seq, segment }
+    }
+
+    pub(crate) fn segment(self) -> SegmentId {
+        self.segment
     }
 }
 
@@ -413,6 +434,18 @@ impl<F: SegmentFs> DurableCell<F> {
         return ImageEnd(self.ckpt.marker_seq);
         #[cfg(not(inf_canary_ckpt_begin_gate))]
         ImageEnd(self.last_seq)
+    }
+
+    /// `None` until this life's first barrier completes.
+    fn durable_through(&self) -> Option<DurableThrough> {
+        let segment = self.commit.watermark()?.segment;
+        // Canary: the list runs through the active segment.
+        #[cfg(inf_canary_manifest_lists_active)]
+        let segment = {
+            let _ = segment;
+            self.rotor.active_segment()
+        };
+        Some(DurableThrough { seq: self.durable_seq(), segment })
     }
 
     /// Stages checkpoint `id`'s begin marker, which [`Self::admit_marker`]
@@ -855,10 +888,9 @@ impl<F: SegmentFs> DurableCell<F> {
         if self.failed {
             return 0;
         }
-        let durable_seq = self.durable_seq();
+        let durable = self.durable_through();
         let before = self.manifest.stats();
-        let mut units =
-            self.manifest.swap_slice(cx, durable_seq, self.rotor.active_segment(), ks, tier);
+        let mut units = self.manifest.swap_slice(cx, durable, ks, tier);
         #[cfg(inf_canary_ckpt_open_abandons)]
         if let Some(image) = self.manifest.open_abandoned.take() {
             self.ckpt.hand_back(Some(image.begin()));

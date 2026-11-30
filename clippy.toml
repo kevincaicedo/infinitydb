@@ -20,6 +20,10 @@ disallowed-types = [
     { path = "std::collections::VecDeque", reason = "cell code holds no growable std container: use `inf_foundation::bounded::{CappedDeque, CappedSlab, CappedMap}` over a `limits` const (ADR-0163 D2)" },
 ]
 disallowed-methods = [
+    # ADR-0221 D5: a MANIFEST is written of a covered image alone, whose one
+    # caller holds the reasoned allow; a test root writes its fixtures'.
+    { path = "inf_log::manifest_envelope", reason = "a MANIFEST names a covered image: CoveredImage::manifest's caller alone (ADR-0221 D5)" },
+    { path = "inf_log::write_manifest", reason = "a MANIFEST names a covered image: CoveredImage::manifest's caller alone (ADR-0221 D5)" },
     { path = "std::thread::sleep", reason = "cells park via the backend driver idle strategy, never thread::sleep" },
     # Review 2026-08-30 F-L18-05 (batch 14, ADR-0106 first amendment): the
     # ambient-clock ban is type-resolved — `use std::time::Instant;` and a

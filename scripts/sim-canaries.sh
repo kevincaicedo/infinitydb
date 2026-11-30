@@ -935,6 +935,11 @@ rows=(
   # refusal abandons the image and the dataset is walked again.
   "inf_canary_swap_retry_believed crate-test inf-sim lib a_failed_directory_barrier_is_not_believed the boot refused"
   "inf_canary_ckpt_open_abandons crate-test inf-sim lib a_refused_open_keeps_its_image a second walk"
+  # ADR-0221 D5: the list ends at the durable watermark's segment. Planted, it
+  # runs through the active one, whose name a cut can take, or ends at the
+  # begin's, short of the image's end.
+  "inf_canary_manifest_lists_active crate-test inf-sim lib a_manifest_lists_the_durable_log the boot refused the list"
+  "inf_canary_manifest_lists_begin crate-test inf-sim lib a_manifest_lists_the_durable_log the list ends at"
   # ADR-0221 D3: the same build, the pool-wait class's ring as large as its
   # segment. A frame over three quarters of one meets the rotor waiting, and
   # the rotation makes its own next segment on the append path.

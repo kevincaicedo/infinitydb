@@ -10,6 +10,10 @@
 //! unlogged-relocation replay proofs); `get_promote` models the plane's
 //! S08 read path — resolve, cold-fetch, key-verify, then offer the
 //! verbatim image (ADR-0085 D1).
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: its fixtures' own MANIFEST (ADR-0221 D5)"
+)]
 
 use std::collections::BTreeMap;
 use std::path::Path;

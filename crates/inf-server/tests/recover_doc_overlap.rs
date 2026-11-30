@@ -2,6 +2,10 @@
 //! contain a newer document image than an early tail delta, or omit a key
 //! whose later delete it observed. Recovery counts both skips and reaches
 //! the same canonical state/version as live execution.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: its fixtures' own MANIFEST (ADR-0221 D5)"
+)]
 #![cfg(feature = "doc")]
 
 use std::path::{Path, PathBuf};

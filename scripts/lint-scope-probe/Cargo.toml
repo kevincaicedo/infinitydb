@@ -14,7 +14,8 @@ publish = false
 path = "src/lib.rs"
 
 # The await and discard plants hold the engine's own slot types, the listing
-# plants call its whole listings and the meter plants start its entry meter.
+# plants call its whole listings, the manifest plants its writes of a MANIFEST
+# and the meter plants start its entry meter.
 # The gate rewrites each path to the workspace's absolute one in the copy it
 # builds.
 [dependencies]

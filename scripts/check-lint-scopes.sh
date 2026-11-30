@@ -166,7 +166,7 @@ LINTS = {
     # tier is one of its uses, on a statement, a function or a declared module
     # (its whole file), where check-raw-tier.sh's table says.
     "disallowed_methods": ("statement", ("clock:", "fs-seam:", "boot:", "control-thread:", "listing:",
-                                         "meter:", "raw:")),
+                                         "meter:", "raw:", "manifest:")),
     "disallowed_types": ("item", ("fs-seam:", "boot:", "control-thread:", "container:")),
     # ADR-0144 A2: a reservation is consumed before any await; no class, so
     # no allow. clippy.toml's `await-holding-invalid-types` lists the types.
@@ -795,8 +795,10 @@ if diagnostics:
             "libc::clock_gettime", "libc::gettimeofday", "libc::time"
         }
         container = code == "disallowed_types" and path in CONTAINER_PATHS
-        # ADR-0202 D7: clippy.toml's `inf_log::` entries are whole listings.
-        listing = path.startswith("inf_log::")
+        # ADR-0221 D5: clippy.toml's two writes of a MANIFEST; ADR-0202 D7: its
+        # other `inf_log::` entries are whole listings.
+        manifest = path in {"inf_log::manifest_envelope", "inf_log::write_manifest"}
+        listing = path.startswith("inf_log::") and not manifest
         # ADR-0217 D6: clippy.toml's `EntryMeter` entries are a meter's starts;
         # D8: those of the three tiers are the raw tier's reads.
         meter = path.startswith("inf_doc::path::EntryMeter::")
@@ -814,6 +816,8 @@ if diagnostics:
             classes = {"clock"}
         elif container:
             classes = {"container"}
+        elif manifest:
+            classes = {"manifest"}
         elif listing:
             classes = {"listing"}
         elif meter:
@@ -1340,8 +1344,9 @@ source_copy "$PROBE_SRC" "$pwork/probe" || {
     exit 2
 }
 # The await and discard plants hold the engine's own slot types, the listing
-# plants call its whole listings (ADR-0202 D7) and the meter plants start its
-# entry meter (ADR-0217 D6): the copy depends on crates/inf-foundation,
+# plants call its whole listings (ADR-0202 D7), the manifest plants its writes
+# of a MANIFEST (ADR-0221 D5) and the meter plants start its entry meter
+# (ADR-0217 D6): the copy depends on crates/inf-foundation,
 # crates/inf-log and crates/inf-doc by the workspace's absolute path.
 for crate in inf-foundation inf-log inf-doc; do
     [ -f "$WS_ROOT/crates/$crate/Cargo.toml" ] ||

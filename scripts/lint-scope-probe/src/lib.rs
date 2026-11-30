@@ -14,6 +14,7 @@ pub mod discards;
 pub mod environment;
 pub mod filesystem;
 pub mod listing;
+pub mod manifests;
 pub mod meters;
 
 pub enum Three {

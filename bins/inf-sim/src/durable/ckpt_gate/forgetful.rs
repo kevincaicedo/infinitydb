@@ -30,10 +30,15 @@ use super::*;
 
 /// What the next operations on the checkpoint directory meet.
 #[derive(Default)]
-struct Faults {
+pub(super) struct Faults {
     refuse_opens: u32,
     fail_barriers: u32,
     refuse_renames: u32,
+    /// The log directory's barriers are kept in the device's queue: each is
+    /// asked of a file of [`HELD`] instead, whose syncs the leg's hold names,
+    /// so the directory's names stay its own to lose.
+    pub(super) hold_log_dir: bool,
+    held: u32,
     /// `.ick` names no barrier of the directory has been asked over.
     owed: BTreeSet<PathBuf>,
     /// Those a failed barrier was asked over: the cut takes them.
@@ -41,8 +46,8 @@ struct Faults {
 }
 
 #[derive(Clone)]
-struct ForgetfulDirFs {
-    disk: SimDisk,
+pub(super) struct ForgetfulDirFs {
+    pub(super) disk: SimDisk,
     faults: Rc<RefCell<Faults>>,
 }
 
@@ -52,6 +57,13 @@ fn is_ckpt_dir(path: &Path) -> bool {
 
 fn is_ick(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "ick")
+}
+
+/// The directory, beside the node's, of the files held barriers are asked of.
+const HELD: &str = "held";
+
+pub(super) fn is_held_dir(path: &Path) -> bool {
+    path.starts_with(HELD)
 }
 
 /// A refused draw on one of [`Faults`]'s counts.
@@ -66,7 +78,7 @@ impl ForgetfulDirFs {
         ForgetfulDirFs { disk, faults: Rc::default() }
     }
 
-    fn arm(&self, set: impl FnOnce(&mut Faults)) {
+    pub(super) fn arm(&self, set: impl FnOnce(&mut Faults)) {
         set(&mut self.faults.borrow_mut());
     }
 
@@ -90,7 +102,7 @@ impl ForgetfulDirFs {
 
 /// A file of the disk's, or a directory whose barrier fails: its descriptor
 /// is closed, so the driver's sync of it errs.
-enum ForgetfulFile {
+pub(super) enum ForgetfulFile {
     Disk(SimFile),
     Closed(RawFd),
 }
@@ -203,6 +215,12 @@ impl SegmentFs for ForgetfulDirFs {
 
     fn open_dir(&self, dir: &Path) -> io::Result<ForgetfulFile> {
         let mut faults = self.faults.borrow_mut();
+        if faults.hold_log_dir && dir.file_name().is_some_and(|name| name == "log") {
+            let held = Path::new(HELD).join(faults.held.to_string());
+            faults.held += 1;
+            self.disk.create_dir_all(Path::new(HELD))?;
+            return self.disk.create_meta(&held).map(ForgetfulFile::Disk);
+        }
         if !is_ckpt_dir(dir) {
             return self.disk.open_dir(dir).map(ForgetfulFile::Disk);
         }
@@ -250,13 +268,13 @@ impl SegmentFs for ForgetfulDirFs {
 type ForgetfulPlane = ServerPlane<TraceObserver, ForgetfulDirFs>;
 
 /// One client connection.
-struct Client {
+pub(super) struct Client {
     fd: RawFd,
     rx: Vec<u8>,
 }
 
 /// One cell's life over the forgetful file system.
-struct Rig {
+pub(super) struct Rig {
     cell: (SimLoop, ForgetfulPlane),
     net: Rc<RefCell<CellNet>>,
     control: Arc<inf_server::ControlHandle>,
@@ -264,9 +282,9 @@ struct Rig {
     _ckpt_host: inf_server::CkptQuota,
     tier: inf_server::DetachedTier<ForgetfulFile>,
     observer: TraceObserver,
-    clock: Rc<VirtualClock>,
+    pub(super) clock: Rc<VirtualClock>,
     rng: SplitMix64,
-    fs: ForgetfulDirFs,
+    pub(super) fs: ForgetfulDirFs,
     scenario: DurableScenario,
 }
 
@@ -281,7 +299,7 @@ impl Drop for Rig {
 
 /// `everysec` checkpoints by command, and by interval where `interval` is not
 /// 0.
-fn scenario(seed: u64, interval: u64) -> DurableScenario {
+pub(super) fn scenario(seed: u64, interval: u64) -> DurableScenario {
     DurableScenario { ckpt_interval_bytes: interval, ..Shape::everysec(seed).scenario() }
 }
 
@@ -365,7 +383,7 @@ impl Rig {
         })
     }
 
-    fn step(&mut self) -> io::Result<()> {
+    pub(super) fn step(&mut self) -> io::Result<()> {
         self.fs.disk.mark(inf_log::fs::sim::DiskPhase::Cell(CellId(0)), self.clock.now());
         let (cell_loop, plane) = &mut self.cell;
         cell_loop.run_iteration(plane).expect("sim iteration");
@@ -379,7 +397,7 @@ impl Rig {
         Ok(())
     }
 
-    fn until(&mut self, what: &str, done: impl Fn(&Rig) -> bool) -> io::Result<()> {
+    pub(super) fn until(&mut self, what: &str, done: impl Fn(&Rig) -> bool) -> io::Result<()> {
         for _ in 0..STEPS_MAX {
             if done(self) {
                 return Ok(());
@@ -390,22 +408,22 @@ impl Rig {
     }
 
     /// The same, within `within` of virtual time.
-    fn ends_in(&mut self, within: Nanos, done: impl Fn(&Rig) -> bool) -> bool {
+    pub(super) fn ends_in(&mut self, within: Nanos, done: impl Fn(&Rig) -> bool) -> bool {
         let by = self.clock.now().saturating_add(within);
         self.until("the clock", |rig| done(rig) || rig.clock.now() >= by).expect("a served step");
         done(self)
     }
 
-    fn connect(&mut self) -> Client {
+    pub(super) fn connect(&mut self) -> Client {
         let fd = self.net.borrow_mut().connect();
         Client { fd, rx: Vec::new() }
     }
 
-    fn send(&mut self, client: &Client, argv: &[&[u8]]) {
+    pub(super) fn send(&mut self, client: &Client, argv: &[&[u8]]) {
         self.net.borrow_mut().client_send(client.fd, &encode(argv));
     }
 
-    fn recv(&mut self, client: &mut Client) -> Option<Vec<u8>> {
+    pub(super) fn recv(&mut self, client: &mut Client) -> Option<Vec<u8>> {
         client.rx.extend_from_slice(&self.net.borrow_mut().client_recv(client.fd));
         reply_len(&client.rx).map(|n| client.rx.drain(..n).collect())
     }
@@ -421,15 +439,15 @@ impl Rig {
         panic!("stalled: {argv:?}");
     }
 
-    fn ok(&mut self, client: &mut Client, argv: &[&[u8]]) {
+    pub(super) fn ok(&mut self, client: &mut Client, argv: &[&[u8]]) {
         assert_eq!(self.call(client, argv), b"+OK\r\n", "{argv:?}");
     }
 
-    fn stats(&self) -> inf_server::DurableStats {
+    pub(super) fn stats(&self) -> inf_server::DurableStats {
         self.cell.1.durable_stats().expect("the cell's durable plane")
     }
 
-    fn published(&self) -> u64 {
+    pub(super) fn published(&self) -> u64 {
         self.stats().manifests_published
     }
 
@@ -444,7 +462,7 @@ impl Rig {
 
     /// The namespace `gate`, `keys` of it settled, and a base checkpoint
     /// published where the cell takes none of its own.
-    fn loaded(scenario: DurableScenario) -> (Rig, Client, State) {
+    pub(super) fn loaded(scenario: DurableScenario) -> (Rig, Client, State) {
         let interval = scenario.ckpt_interval_bytes;
         let mut rig = Rig::first(scenario);
         let mut client = rig.connect();
@@ -473,7 +491,7 @@ impl Rig {
 
     /// The power cut, the forgotten names gone with it, and the boot over what
     /// is left: its error where it refuses.
-    fn cut_and_reboot(self) -> io::Result<Rig> {
+    pub(super) fn cut_and_reboot(self) -> io::Result<Rig> {
         self.observer.power_cut(&self.fs.disk, self.clock.now(), self.scenario.seed ^ 0x9A7E_0012);
         let (scenario, fs) = (self.scenario.clone(), self.fs.clone());
         let (clock, rng) = (Rc::clone(&self.clock), self.rng.clone());
@@ -485,7 +503,7 @@ impl Rig {
     }
 
     /// Every value of `model`, read over the wire.
-    fn holds(&mut self, model: &State) {
+    pub(super) fn holds(&mut self, model: &State) {
         let mut client = self.connect();
         self.ok(&mut client, &[b"INF.NS", b"USE", b"gate"]);
         for (key, value) in model {
@@ -496,9 +514,9 @@ impl Rig {
 }
 
 /// What a swap, a request or an attempt's successor may take.
-const ENDS_IN: Nanos = Nanos(10_000_000_000);
+pub(super) const ENDS_IN: Nanos = Nanos(10_000_000_000);
 /// The base checkpoint's successor published.
-const COMMITTED: u64 = 2;
+pub(super) const COMMITTED: u64 = 2;
 
 /// A checkpoint directory that cannot be opened asked no barrier: the image
 /// stays, with no second walk, and commits once it opens. The control refuses

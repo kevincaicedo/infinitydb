@@ -25,7 +25,7 @@ use inf_log::{CkptConfig, IckStream, Lsn, SectionLease, SegmentId, StagedAt};
 use inf_runtime::{CompletionToken, TokenClass};
 use inf_store::Keyspace;
 
-use crate::durable::ImageEnd;
+use crate::durable::{DurableThrough, ImageEnd};
 
 mod image;
 
@@ -1016,15 +1016,13 @@ impl<F: SegmentFs> ManifestCell<F> {
         ckpt_token(TokenClass::ManifestSync, self.sync_seq)
     }
 
-    /// One MAINTAIN slice of the swap machine. `durable_seq` is what the log
-    /// is durable through ([`crate::durable::AckClasses`]); `active` the
-    /// rotor's tail segment. Returns Maintenance units (≈ one per file op).
-    /// Every arm does O(1) file ops and queues at most one barrier.
+    /// One MAINTAIN slice of the swap machine. `durable` is what the log is
+    /// durable through. Returns Maintenance units (≈ one per file op). Every
+    /// arm does O(1) file ops and queues at most one barrier.
     pub fn swap_slice(
         &mut self,
         cx: &mut inf_runtime::LoopCx<'_>,
-        durable_seq: u64,
-        active: SegmentId,
+        durable: Option<DurableThrough>,
         ks: &mut Keyspace,
         tier: Option<&mut crate::tier_cell::TierCell<F>>,
     ) -> u32 {
@@ -1035,14 +1033,14 @@ impl<F: SegmentFs> ManifestCell<F> {
                 self.phase = SwapPhase::IckDirOwed { image, slices: slices - 1 };
                 0
             }
-            SwapPhase::Named { image } => match image.cover(durable_seq) {
-                Ok(image) => self.stage(cx, image, active, ks, tier),
+            SwapPhase::Named { image } => match image.cover(durable) {
+                Ok(image) => self.stage(cx, image, ks, tier),
                 Err(image) => {
                     self.phase = SwapPhase::Named { image };
                     0
                 }
             },
-            SwapPhase::Backoff { image, slices: 0 } => self.stage(cx, image, active, ks, tier),
+            SwapPhase::Backoff { image, slices: 0 } => self.stage(cx, image, ks, tier),
             SwapPhase::Backoff { image, slices } => {
                 self.phase = SwapPhase::Backoff { image, slices: slices - 1 };
                 0
@@ -1109,7 +1107,6 @@ impl<F: SegmentFs> ManifestCell<F> {
         &mut self,
         cx: &mut inf_runtime::LoopCx<'_>,
         image: CoveredImage,
-        active: SegmentId,
         ks: &Keyspace,
         tier: Option<&mut crate::tier_cell::TierCell<F>>,
     ) -> u32 {
@@ -1134,7 +1131,11 @@ impl<F: SegmentFs> ManifestCell<F> {
                 }
             }
         }
-        let manifest = image.manifest(active, tiers, self.key_hash_id);
+        let manifest = image.manifest(tiers, self.key_hash_id);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "manifest: the one envelope, of a covered image (ADR-0221 D5)"
+        )]
         let staged_write = self.fs.create_meta(&staged).and_then(|mut file| {
             let envelope = inf_log::manifest_envelope(&manifest);
             file.write_at(0, &envelope)?;

@@ -5,6 +5,10 @@
 //! region — refuses to start with a `LogCorruption` naming segment and
 //! offset (§8.4). Scan mechanics live in `inf-log/tests/tail_scan.rs`;
 //! crash-matrix rows over these paths bind at M2-S17.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: its fixtures' own MANIFEST (ADR-0221 D5)"
+)]
 
 use std::path::Path;
 

@@ -218,6 +218,8 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_log_oversized_parks)',
     'cfg(inf_canary_log_writer_ignores_space)',
     'cfg(inf_canary_maint_room_short)',
+    'cfg(inf_canary_manifest_lists_active)',
+    'cfg(inf_canary_manifest_lists_begin)',
     'cfg(inf_canary_mark_applied_late)',
     'cfg(inf_canary_mark_keeps_disarmed)',
     'cfg(inf_canary_marked_slot_uncounted)',

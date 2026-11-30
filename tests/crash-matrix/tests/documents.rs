@@ -1,6 +1,10 @@
 //! M3-S18 document crash rows. Each row feeds production idoc/path/delta
 //! bytes through the real log frame and recovery implementations. The
 //! tests vary only the cut location; there is no parallel replay model.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: its fixtures' own MANIFEST (ADR-0221 D5)"
+)]
 
 use std::path::{Path, PathBuf};
 

@@ -6,6 +6,10 @@
 //! boundary resume through `open_cell_log`) live in
 //! `inf-server/tests/fault_recovery.rs`; the crash matrix drives both at
 //! M2-S17.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: its fixtures' own MANIFEST (ADR-0221 D5)"
+)]
 
 use std::path::PathBuf;
 

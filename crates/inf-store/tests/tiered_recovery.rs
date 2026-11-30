@@ -10,6 +10,10 @@
 //! segment plumbing around them is unchanged machinery; what S12 adds
 //! and what this test proves is the record *application* semantics.
 //! Oracles compare content and versions, never addresses (§3.1).
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: its fixtures' own MANIFEST (ADR-0221 D5)"
+)]
 
 use std::collections::BTreeMap;
 use std::path::Path;

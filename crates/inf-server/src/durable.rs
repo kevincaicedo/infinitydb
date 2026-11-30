@@ -54,7 +54,7 @@ mod ckpt;
 mod extent_window;
 
 pub(crate) use admission::{LOG_SPACE_ERROR, LogAdmission};
-pub(crate) use ckpt::ImageEnd;
+pub(crate) use ckpt::{DurableThrough, ImageEnd};
 pub(crate) use extent_window::{Arrival, ExtentTurn, ExtentWaiters};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------

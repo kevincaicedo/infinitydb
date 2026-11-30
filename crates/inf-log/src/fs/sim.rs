@@ -1136,6 +1136,13 @@ impl SimDisk {
         self.state.borrow().os_names.keys().filter(|name| named(name)).cloned().collect()
     }
 
+    /// Whether `name` is in the durable image: its directory's barrier covered
+    /// its creation, whatever the OS view holds.
+    #[must_use]
+    pub fn name_durable(&self, name: &Path) -> bool {
+        self.state.borrow().durable_names.contains_key(name)
+    }
+
     /// Holds every standalone fdatasync on a file whose OS name `named`
     /// accepts until the hold is lifted with `None`: a device that keeps one
     /// class of barrier in its queue, the driver submitting the op only once
