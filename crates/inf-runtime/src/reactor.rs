@@ -41,6 +41,7 @@ use inf_foundation::time::{Clock, Nanos};
 use crate::cold::{ColdDeliveryBudget, ColdPreparationBudget};
 use crate::driver::{BackendDriver, Completion, IoOp, Wait};
 use crate::executor::{CellExecutor, ExecutorProgress};
+use crate::hold::{HoldsRing, Pinned};
 use crate::limits::{PARK_CEILING_MAX, TIMER_DELIVERIES_PER_TURN};
 use crate::sched::{GroupClass, GroupScheduler};
 use crate::timer::{Consumed, TimerNotice, TimerOutcome, TimerSet, Timers};
@@ -285,6 +286,12 @@ pub trait CellPlane {
         false
     }
 }
+
+/// A cell loop's word that it speaks for the driver it owns: made only here,
+/// so a driver gives its pin to its own loop and to nothing else (ADR-0222
+/// D3).
+#[derive(Debug)]
+pub struct LoopSeal(());
 
 /// The cell reactor. Owns the driver, buffer pool, executor, timers,
 /// scheduler, and the always-on iteration histogram. `run_iteration` is a
@@ -609,6 +616,16 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
     /// holds none of them. Population: this cell's loop.
     pub fn next_submit_ops(&self) -> &[IoOp] {
         &self.ops
+    }
+
+    /// This loop's driver as a cell's recovery takes it (ADR-0222 D3): the
+    /// one way to a `&Pinned`, so a cell recovers only over the ring its own
+    /// loop drives. None where the driver was built without a hold.
+    pub fn pinned(&self) -> Option<&Pinned>
+    where
+        D: HoldsRing,
+    {
+        self.driver.pin(&LoopSeal(()))
     }
 
     pub fn driver(&self) -> &D {

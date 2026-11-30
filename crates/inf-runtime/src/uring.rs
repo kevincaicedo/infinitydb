@@ -58,6 +58,8 @@ use crate::driver::{
     AcceptFailure, BackendDriver, Capabilities, Completion, CompletionResult, IoOp, RawFd,
     StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
 };
+use crate::hold::{HoldsRing, OwnerHold, Pinned};
+use crate::reactor::LoopSeal;
 use crate::token::CompletionToken;
 
 /// Provided-buffer group id used by this driver (one cell = one ring = one
@@ -333,6 +335,9 @@ pub struct UringDriver {
     /// `register_tier_pool`, consumed by `arm_tier_read` to upgrade
     /// in-range reads to the fixed-buffer opcode.
     tier_fixed: Option<TierFixed>,
+    /// The data directory's hold, in the ring's registered-file table from
+    /// before its first request (ADR-0222 D3); none on a memory-only node.
+    pinned: Option<Pinned>,
     stats: SubmitStats,
 }
 
@@ -430,8 +435,28 @@ impl UringDriver {
             provided: HashMap::default(),
             wake_fd: None,
             tier_fixed: None,
+            pinned: None,
             stats: SubmitStats::default(),
         })
+    }
+
+    /// As [`Self::new`], over `hold`: the directory's locked descriptor is
+    /// the one entry of the ring's file table before any request of the ring
+    /// exists, so the lock outlives the process until the last of them has
+    /// ended. A refused registration is no driver: nothing recovers over a
+    /// ring that does not hold the directory.
+    ///
+    /// # Errors
+    /// As [`Self::new`], or the registration's; `InvalidInput` for a hold
+    /// over no directory.
+    pub fn pinned(entries: u32, config: UringConfig, hold: OwnerHold) -> io::Result<UringDriver> {
+        let mut driver = UringDriver::new(entries, config)?;
+        let directory = hold.descriptor().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "a ring's hold is over no directory")
+        })?;
+        driver.ring.submitter().register_files(&[directory])?;
+        driver.pinned = Some(Pinned::over(&hold));
+        Ok(driver)
     }
 
     /// Adopts the watch side of a [`crate::net::wake_pair`] eventfd. A
@@ -1317,6 +1342,12 @@ impl UringDriver {
                 result: CompletionResult::Error { errno: -result, buf: None },
             });
         }
+    }
+}
+
+impl HoldsRing for UringDriver {
+    fn pin(&self, _seal: &LoopSeal) -> Option<&Pinned> {
+        self.pinned.as_ref()
     }
 }
 

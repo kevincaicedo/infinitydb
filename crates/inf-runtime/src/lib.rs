@@ -34,6 +34,8 @@ mod driver;
 mod executor;
 pub mod gate;
 pub mod heap;
+#[allow(unsafe_code)]
+mod hold;
 pub mod limits;
 #[allow(unsafe_code)]
 pub mod net;
@@ -74,8 +76,12 @@ pub use gate::{
     GateUnits, GateWait, IoGate, KeyedAdmission, KeyedGate, KeyedPermit, KeyedWait, KeysRefused,
     WaitList, WaitNodes, WaitPool, WaitingView, WatermarkGate, WatermarkSeat, WatermarkWait,
 };
+pub use hold::{
+    FileSystem, HoldsRing, NamedDirectory, OwnerHold, PathNames, Pinned, file_system_of,
+    open_directory, open_lock_at,
+};
 pub use reactor::{
-    CellLoop, CellPlane, IterStats, LoopConfig, LoopCx, ParkCeiling, ParkCeilingTooLong,
+    CellLoop, CellPlane, IterStats, LoopConfig, LoopCx, LoopSeal, ParkCeiling, ParkCeilingTooLong,
 };
 pub use sched::{GroupClass, GroupScheduler};
 pub use timer::{

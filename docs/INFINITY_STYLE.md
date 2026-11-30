@@ -452,8 +452,8 @@ measured cost, the unsafe version is wrong. Target: under 2% of lines.
   exactly the audited `mod` items, or one whole-file inner allow, never
   on a function or block:
   - the audited leaves: `inf-simd`, `inf-alloc`, `inf-fabric`, and
-    `inf-runtime`'s `affinity`, `cold`, `driver`, `executor`, `net`,
-    `kqueue`, `uring` and `signal` modules;
+    `inf-runtime`'s `affinity`, `cold`, `driver`, `executor`, `hold`,
+    `net`, `kqueue`, `uring` and `signal` modules;
   - the module-scoped regions `inf_doc::emit`, `inf_server::log_bytes`,
     `inf_probe::evict` and `inf_sim::{net, steel}`.
 - **What the gate sees.** It refuses a root with no attribute, a `deny`

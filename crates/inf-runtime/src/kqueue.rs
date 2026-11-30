@@ -33,6 +33,8 @@ use crate::driver::{
     AcceptFailure, BackendDriver, Capabilities, Completion, CompletionResult, IoOp, RawFd,
     StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
 };
+use crate::hold::{HoldsRing, OwnerHold, Pinned};
+use crate::reactor::LoopSeal;
 use crate::token::CompletionToken;
 
 const ACCEPT_BATCH: usize = 32;
@@ -83,6 +85,8 @@ pub struct KqueueDriver {
     recvs: HashMap<RawFd, RecvState>,
     sends: HashMap<RawFd, SendQueue>,
     events: Vec<libc::kevent>,
+    /// The data directory's hold (ADR-0222 D3); none on a memory-only node.
+    pinned: Option<Pinned>,
     stats: SubmitStats,
 }
 
@@ -104,8 +108,21 @@ impl KqueueDriver {
             recvs: HashMap::new(),
             sends: HashMap::new(),
             events: vec![zero_event(); 256],
+            pinned: None,
             stats: SubmitStats::default(),
         })
+    }
+
+    /// As [`Self::new`], over `hold`. Nothing is registered: every file write
+    /// of this driver is a `pwrite` on the loop's thread, over before the
+    /// process is dead, so the owner lock is the whole proof here.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn pinned(hold: OwnerHold) -> io::Result<KqueueDriver> {
+        let mut driver = KqueueDriver::new()?;
+        driver.pinned = Some(Pinned::over(&hold));
+        Ok(driver)
     }
 
     fn push_change(&mut self, fd: RawFd, filter: i16, flags: u16) {
@@ -508,6 +525,12 @@ impl KqueueDriver {
         if errno != libc::EAGAIN && errno != libc::EINTR {
             out.push(Completion { token, result: CompletionResult::Error { errno, buf: None } });
         }
+    }
+}
+
+impl HoldsRing for KqueueDriver {
+    fn pin(&self, _seal: &LoopSeal) -> Option<&Pinned> {
+        self.pinned.as_ref()
     }
 }
 
