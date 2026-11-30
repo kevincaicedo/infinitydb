@@ -11,7 +11,7 @@ use proptest::prelude::*;
 use inf_alloc::arena::{Arena, ArenaConfig};
 use inf_doc::intern;
 use inf_doc::model::{self, Value};
-use inf_doc::{ArenaDoc, TapeDoc};
+use inf_doc::{ArenaDoc, DocValue, TapeDoc};
 
 /// Documents with a small key alphabet so repeated keys — the shape
 /// interning exists for — occur constantly; scalars keep full generality.
@@ -59,7 +59,7 @@ proptest! {
         // never reaches a comparator (the E8 oracle's precondition).
         let mut arena = Arena::new(ArenaConfig::default());
         let adoc = ArenaDoc::from_tape(&idoc, &mut arena).expect("morphs");
-        prop_assert_eq!(model::from_cursor(adoc.root_value(&arena)), v);
+        prop_assert_eq!(model::from_cursor(adoc.root_value(&arena).into()), v);
         let frozen = adoc.freeze(&arena).expect("freezes");
         prop_assert_eq!(frozen, plain);
         adoc.free(&mut arena);
@@ -74,8 +74,7 @@ proptest! {
         let Some(interned) = intern::intern(&plain) else { return Ok(()) };
         let pdoc = TapeDoc::from_bytes(&plain).expect("validates");
         let idoc = TapeDoc::from_bytes(&interned).expect("validates");
-        if let (inf_doc::tape::ValueRef::Obj(po), inf_doc::tape::ValueRef::Obj(io)) =
-            (pdoc.root(), idoc.root())
+        if let (DocValue::Obj(po), DocValue::Obj(io)) = (pdoc.root().into(), idoc.root().into())
         {
             let plain_hit = po.get(probe.as_bytes()).is_some();
             let interned_hit = io.get(probe.as_bytes()).is_some();
