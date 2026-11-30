@@ -314,6 +314,12 @@ ignores its unaddressable suffix.
   `inf_server::EXIT_DURABLE_FAILSTOP` (= 3) after freezing the watermark
   — zero acks for the affected batch, proven by the child-process
   fsyncgate test).
+
+  > **ADR-0221 (2026-11-30):** after the exhaustion nothing is staged but a
+  > begin marker whose frame has a segment, and every staged frame has one
+  > (D3). `NoSpace` on a frame's write is claimed for `MemFs` alone (ADR-0168
+  > D11).
+
 - Append protocol: `begin_frame(len, now) -> FrameSlot` (rotates if
   needed, reserves the base LSN) →
   `FrameBuilder::finalize(slot.first_record_lsn())` → `commit_frame(slot,
@@ -362,6 +368,13 @@ those driver ops against the same `SimDisk`.
 > `SegmentIoMode::layout()` names the mode's `FrameLayout` once
 > (`Buffered → Packed`, `Direct → Aligned`). The bullets below state the
 > rest of the shape (ADR-0191 D1, D3, D4).
+
+> **ADR-0221 (2026-11-30):** row 5 is `segment_bytes ≥
+> 2·max_sealed_frame_bytes + pool_wait_bytes() + FRAME_ALIGN` (D3).
+> `SegmentBelowFrame` carries the least legal segment.
+> `max_sealed_frame_bytes` stays the bound of one frame. `DurableCell::admit`
+> answers `Oversized`, `Full`, `NoSpace` or `Fits`, the ring before the space,
+> and `admit_marker` reads `frame_has_segment` in the space's place (D3).
 
 - `SegmentIoMode::{Buffered, Direct}` on `SegmentConfig::io_mode`
   (default `Buffered` — the M2 path byte-for-byte) plus
@@ -560,6 +573,13 @@ is the K = 1 constructor tests and tooling use.
 > naming `--segment-bytes` and `--log-staging-mib`; `--log-staging-mib`'s own
 > domain is `1..=DEFAULT_MAX_FRAME_LEN >> 20`, written from the constant.
 > The bullets below state the ring's steps (ADR-0191 D1, D3).
+
+> **ADR-0221 (2026-11-30):** row 5 is `segment_bytes ≥
+> 2·max_sealed_frame_bytes + pool_wait_bytes() + FRAME_ALIGN` (D3).
+> `SegmentBelowFrame` carries the least legal segment.
+> `max_sealed_frame_bytes` stays the bound of one frame. `DurableCell::admit`
+> answers `Oversized`, `Full`, `NoSpace` or `Fits`, the ring before the space,
+> and `admit_marker` reads `frame_has_segment` in the space's place (D3).
 
 - EXECUTE: `stage(&MutationEffect) -> Result<StagedAt, StagingFull>` —
   in-place encode, zero steady-state allocation (counting-allocator
@@ -828,6 +848,10 @@ discipline:
 > covers it, and `request_final_sync()`, which runs the tick's rule, leaves a quiet cell
 > quiescent once its last barrier completes.
 
+> **ADR-0221 (2026-11-30):** ADR-0199 D2.2's rule has three callers, the
+> everysec tick, the stop's final sync and the checkpoint footer, through
+> `owe_through_now`, each counted apart (D2). No rule of the due moves.
+
 **The ledger's classes (2026-10-29).** Every `SyncReason` belongs to one
 `LedgerClass`, and each class holds at most its budget of entries unfolded:
 boot 5 (`BootDirs`' at most four directory handles and the fresh
@@ -1024,6 +1048,14 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
   footer-complete; `.new` orphans are S11 GC's job. S11's MANIFEST is the
   only authority that *names* checkpoints and must enforce
   `begin-LSN ≤ durability watermark` before publishing.
+
+  > **ADR-0221 (2026-11-30):** the MANIFEST is staged only when the log is
+  > durable through the image's end, the last durable seq staged when the
+  > footer is pushed (D1), which subsumes `begin-LSN ≤ watermark`. The slice
+  > that pushes the footer owes the log's sync (D2). An attempt that aborts or
+  > is abandoned keeps its resolved marker for the next while it is the log's
+  > last record (D3).
+
 - Loader `read_ick`: validate-then-yield per section, footer audit
   (counts + digest + no trailing bytes); every structural error is typed
   and fail-stop for recovery. Fuzz target `ick_decode`, fuzzed by the full
@@ -1128,6 +1160,17 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
   (polled in MAINTAIN — the persisted-epoch pattern). One checkpoint in
   flight per cell; triggers latch, never stack. `INF.CKPT`/`BGSAVE` ride
   this.
+
+  > **ADR-0221 (2026-11-30):** a begin needs `admit_marker` to answer `Fits`,
+  > or the kept marker of an attempt that ended before its commit, in the
+  > place of staging room for the begin marker (D3). What began an attempt is
+  > discharged when its `.ick`'s name is durable, not at the rename: the
+  > request served is cleared, the trigger's base moves to the marker's
+  > totals, `ckpt_bytes_last` is the image's, the interval is derived. An
+  > attempt that ends before that hands its cause back as that cause: a
+  > request to the latch, an interval left due, never an interval or a
+  > relocation pressure as a request (D4).
+
 - Manual requests are issued, never counted (ADR-0159 D1, A1):
   - A boot's partition (`inf_foundation::issue`) mints `N + 1` quotas of
     `floor((u64::MAX − N) / (N + 1))` units — one per cell, one for the
@@ -1226,6 +1269,15 @@ the cap, which bounds recovery); `derive_interval` release-asserts
 > yields the floor. `replay_bytes_per_s` is the probed read rows' per-cell
 > share (1 GiB/s only on an unprobed node). `interval_bytes = 0` disables
 > the interval cause only; the relocation-pressure cause is not built.
+
+> **ADR-0221 (2026-11-30):** a begin needs `admit_marker` to answer `Fits`, or
+> the kept marker of an attempt that ended before its commit, in the place of
+> staging room for the begin marker (D3). What began an attempt is discharged
+> when its `.ick`'s name is durable, not at the rename: the request served is
+> cleared, the trigger's base moves to the marker's totals, `ckpt_bytes_last`
+> is the image's, the interval is derived. An attempt that ends before that
+> hands its cause back as that cause: a request to the latch, an interval left
+> due, never an interval or a relocation pressure as a request (D4).
 
 ## Device budget (`inf-runtime::budget`, M4.5-S36 — ADR-0088 D1/D2b, ADR-0178)
 
@@ -1577,6 +1629,15 @@ count the arrivals that found it full.
   ever; the interval trigger re-bases to the **begin-time** staging total
   (a publish-time rebase lets a paced walk's lag escape the trigger —
   unbounded retained log; ADR-0017 D2).
+
+  > **ADR-0221 (2026-11-30):** the guard is `durable_seq ≥ end`, not
+  > `watermark ≥ begin-LSN` (D1). The list runs from the begin's segment
+  > through the durable watermark's, never an active segment whose directory
+  > entry is owed (D5). A failed barrier before the `.ick`'s name is durable
+  > abandons the attempt, and a refused open of its directory is asked again;
+  > a failure after it stages, renames and syncs anew (D4). The writer emits
+  > epoch 3 alone (ADR-0094 D6), where this section still says 1.
+
 - Truncation: sealed segments below the durable floor are forgotten by
   the rotor and their unlinks **delegated to the control thread**
   (freeing pages is O(size) — a measured loop stall); `.ick` GC keeps
@@ -2158,6 +2219,10 @@ a comment).
 
 ## 1. `GroupCommit` — submission-ordered fsync ledger (`inf-log/src/commit.rs`)
 
+> **ADR-0221 (2026-11-30):** ADR-0199 D2.2's rule has three callers, the
+> everysec tick, the stop's final sync and the checkpoint footer, through
+> `owe_through_now`, each counted apart (D2). No rule of the due moves.
+
 The watermark-honesty core: the watermark advances only through the
 **done-prefix** of a submission-ordered ledger whose coverage is monotone.
 Every durable ack (`WatermarkGate`) and every MANIFEST publication gates on
@@ -2287,6 +2352,10 @@ model chapter for this whole audit. Nothing to promote.
 ---
 
 ## 4. Checkpoint + MANIFEST swap (`inf-server/src/ckpt.rs`)
+
+> **ADR-0221 (2026-11-30):** the swap takes a `CoveredImage`, made by `cover`
+> at `durable_seq ≥ end`: a type, not a checked branch (D1). Row 4.2's
+> `idle()` assert stays.
 
 `CkptPhase` (stream) and `SwapPhase` (recovery-unit transition). Failure
 policy here is **abort, never fail-stop** (nothing is acked against an
