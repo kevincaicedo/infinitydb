@@ -1,0 +1,113 @@
+//! The subscribe family's canaries (ADR-0218 D1), each another order of the
+//! steps [`publish`](super::publish) takes: none is in a plain build.
+
+use super::*;
+
+/// The effective points ADR-0218 D1 replaced: off the barrier, a delivery
+/// target, or out of the lists, at dispatch, the confirmation queued behind
+/// the replies owed once the deltas are acknowledged.
+#[cfg(inf_canary_push_effective_at_dispatch)]
+pub(super) async fn effective_at_dispatch<
+    'u,
+    O: PlaneObserver + 'static,
+    F: SegmentFs + Clone + 'static,
+>(
+    shared: &'u Rc<Shared<O, F>>,
+    units: &'u GateUnits,
+    key: ConnKey,
+    (verb, kind, names): (SubVerb, SubKind, &[&[u8]]),
+    pending: &mut impl Extend<PendingReply<'u>>,
+) -> bool {
+    let mut frames = OpenReply::new(shared.take_reply_buf());
+    let Some(changes) = shared.with_conn(key, |conn| match verb {
+        SubVerb::Subscribe => pubsub::apply_subscribe(names, kind, &mut conn.cx, frames.reply()),
+        SubVerb::Unsubscribe => {
+            let names = (!names.is_empty()).then_some(names);
+            pubsub::apply_unsubscribe(names, kind, &mut conn.cx, frames.reply())
+        }
+    }) else {
+        return false;
+    };
+    let mut notes = SubNotes::new();
+    for (name, _) in changes.into_iter().filter(|(_, changed)| *changed) {
+        let mut registry = shared.pubsub.borrow_mut();
+        match verb {
+            SubVerb::Subscribe => {
+                let reservation = registry.reserve(kind, vec![name], key);
+                notes.extend(reservation.transitions().map(|name| (kind, name.to_vec(), 1)));
+                registry.commit(reservation, &Confirming::over_no_window());
+            }
+            SubVerb::Unsubscribe => {
+                if registry.leave(kind, &name, key) {
+                    notes.push((kind, name, -1));
+                }
+            }
+        }
+    }
+    flush_sub_deltas(shared, units, notes).await;
+    pending.extend([PendingReply::Done(frames.finish())]);
+    true
+}
+
+/// A subscription confirmed at its dispatch, its deltas shipped after.
+#[cfg(inf_canary_push_confirm_before_ack)]
+pub(super) async fn confirm_before_ack<
+    'u,
+    O: PlaneObserver + 'static,
+    F: SegmentFs + Clone + 'static,
+>(
+    shared: &'u Rc<Shared<O, F>>,
+    units: &'u GateUnits,
+    key: ConnKey,
+    kind: SubKind,
+    names: &[&[u8]],
+    drained: Drained<'_>,
+) -> bool {
+    let mut frames = OpenReply::new(shared.take_reply_buf());
+    let Some(changes) = shared
+        .with_conn(key, |conn| pubsub::apply_subscribe(names, kind, &mut conn.cx, frames.reply()))
+    else {
+        return false;
+    };
+    let frames = frames.finish();
+    let added = changes.into_iter().filter(|(_, added)| *added).map(|(name, _)| name).collect();
+    let reservation = shared.pubsub.borrow_mut().reserve(kind, added, key);
+    let notes = reservation.transitions().map(|name| (kind, name.to_vec(), 1)).collect();
+    let step = ConfirmStep::Subscribe { reservation, frames: &frames };
+    let (emitted, _) =
+        shared.conns.borrow_mut().confirm(drained, &mut shared.pubsub.borrow_mut(), step);
+    flush_sub_deltas(shared, units, notes).await;
+    emitted != Emitted::Vacant
+}
+
+/// An unsubscription out of the lists at its dispatch and confirmed once its
+/// deltas are acknowledged.
+#[cfg(inf_canary_push_unsub_at_dispatch)]
+pub(super) async fn unsub_at_dispatch<
+    'u,
+    O: PlaneObserver + 'static,
+    F: SegmentFs + Clone + 'static,
+>(
+    shared: &'u Rc<Shared<O, F>>,
+    units: &'u GateUnits,
+    key: ConnKey,
+    kind: SubKind,
+    names: &[&[u8]],
+) -> bool {
+    let names = (!names.is_empty()).then_some(names);
+    let mut frames = OpenReply::new(shared.take_reply_buf());
+    let Some(changes) = shared.with_conn(key, |conn| {
+        pubsub::apply_unsubscribe(names, kind, &mut conn.cx, frames.reply())
+    }) else {
+        return false;
+    };
+    let mut notes = SubNotes::new();
+    for (name, removed) in changes {
+        if removed && shared.pubsub.borrow_mut().leave(kind, &name, key) {
+            notes.push((kind, name, -1));
+        }
+    }
+    flush_sub_deltas(shared, units, notes).await;
+    let frames = frames.finish();
+    shared.with_conn(key, |conn| conn.emit(&frames)).is_some()
+}

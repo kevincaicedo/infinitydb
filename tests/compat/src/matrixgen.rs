@@ -176,7 +176,8 @@ pub static DECLARED: &[Declared] = &[
              family under `used_memory_*`, `used_memory_pool` = the figure `maxmemory` compares \
              against (ADR-0068 A2), the process-wide `process_rss`; `# Keyspace` lags a peer's \
              publish by ≤ one period, `DBSIZE` is exact), `# Stats` carries `expiry_debt_ms` (the \
-             worst wheel debt across every store); `# Tiering` and `# Tripwires` are this \
+             worst wheel debt across every store) and two pub/sub sums, the same fold under \
+             `pubsub_sums_scope`; `# Tiering` and `# Tripwires` are this \
              cell's slice only (`tripwire_scope:cell`; ADR-0122 D3 + A1 + A2); `# Persistence` \
              is this cell's slice except the values it renders from node state, among them \
              `loading` and the `loading_*` fields, the catalog writer's `ns_drop_*`, `ns_ddl_*` \
@@ -391,7 +392,9 @@ pub static DECLARED: &[Declared] = &[
         "PUBSUB",
         Status::Partial,
         "M1",
-        "SHARDCHANNELS / SHARDNUMSUB arrive with sharded pub/sub (M3 cut line)",
+        "NUMSUB counts each cell that holds a subscriber once: two subscribers of a channel on one \
+         cell read 1, Redis 2 (M4.5-S51, at the latest 2026-12-31); SHARDCHANNELS / SHARDNUMSUB \
+         arrive with sharded pub/sub (M3 cut line)",
     ),
     d(
         "INF.NS",

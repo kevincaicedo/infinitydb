@@ -83,6 +83,13 @@ mod fabric;
 mod ns_ddl;
 mod publish;
 mod pumps;
+// The subscribe family's canaries that are another order of its steps.
+#[cfg(any(
+    inf_canary_push_confirm_before_ack,
+    inf_canary_push_effective_at_dispatch,
+    inf_canary_push_unsub_at_dispatch
+))]
+mod push_plants;
 mod scatter;
 #[cfg(test)]
 #[path = "seed_tests.rs"]
@@ -99,11 +106,14 @@ mod split;
 
 pub use conn::OwnedOutcome;
 use conn::{
-    CONN_SLOT_CAP, ClosedBy, ConnAdmission, ConnSlab, ConnSlot, Emitted, Idleness, Link,
-    MAXCLIENTS_REFUSAL, OwnedCmd, PeerStream, RecvArm, RunOut, SweepClock,
+    CONN_SLOT_CAP, ClosedBy, ConfirmStep, ConnAdmission, ConnSlab, ConnSlot, Emitted, Idleness,
+    Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, RecvArm, RunOut, SelfFrames, Sink,
+    SweepClock,
 };
+pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{FanLegs, FanReserve, PlaneFabric, PointOp, PubFanArgv};
 pub use credit::{MeshConfigRefused, checked_mesh_config};
+use dispatch::Drained;
 use dispatch::{
     CountedLegs, LegWindow, Legs, OrderedLegs, PendingReply, close_after_reply, is_scatter, pump,
     render_outcome, send_windowed,
@@ -120,7 +130,7 @@ use ns_ddl::{
 };
 use publish::{
     SubNotes, dispatch_pubsub, enforce_output_cap, flush_sub_deltas, handle_pubsub_apply,
-    owner_pub_pump, unsubscribe_closed_conn,
+    owner_pub_pump, subscribe, unsubscribe, unsubscribe_closed_conn,
 };
 use pumps::{compact_pump, gated_pump, ns_apply_pump, shadow_pump};
 use scatter::{
@@ -161,7 +171,7 @@ use crate::exec::{
     TierFlushGauge, execute, execute_slices, stall_request, unavailable_default_allows,
 };
 use crate::limits::ACCEPT_RETRY;
-use crate::pubsub::{self, PubSubCell, SubKind};
+use crate::pubsub::{self, PubSubCell, PushTarget, Reservation, SubKind, SubVerb};
 use crate::recover::{RecoverPhase, Recovery, RecoveryProgress};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
@@ -2392,6 +2402,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         (ps.live_owned_channel_count(), ps.live_pattern_count(), ps.state_bytes())
     }
 
+    /// Names this cell holds reserved for a subscription not yet confirmed
+    /// (ADR-0218 D1): between two of its iterations, one whose delta a peer
+    /// has not acknowledged. The simulator's engagement counter reads it.
+    pub fn pubsub_reserved_names_for_sim(&self) -> usize {
+        self.shared.pubsub.borrow().reserved_names()
+    }
+
     /// Drains active expiry at a frozen `now`, ignoring slice budgets,
     /// until the drain predicate holds (ADR-0008 A1 O3): every wheel has
     /// caught up and every sweep is idle or completed a pass that began at
@@ -2611,3 +2628,7 @@ mod capacity_tests;
 #[cfg(test)]
 #[path = "window_tests.rs"]
 mod window_tests;
+
+#[cfg(test)]
+#[path = "push_order_tests.rs"]
+mod push_order_tests;

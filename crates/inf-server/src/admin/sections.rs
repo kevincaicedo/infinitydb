@@ -84,8 +84,8 @@ pub(crate) fn info(
     // publishes its fresh gauges and folds the board (peers lag their
     // MAINTAIN publish by at most one period); without a board (bare
     // harness) the sections render cell scope and say so. One fold serves
-    // `# Memory` and `# Keyspace` (ADR-0122 A2).
-    let fold = if wants("memory") || wants("keyspace") {
+    // `# Memory`, `# Keyspace` (ADR-0122 A2) and `# Stats`' pub/sub sums.
+    let fold = if wants("memory") || wants("keyspace") || wants("stats") {
         let local = crate::exec::memory_gauges_of(&report, node, ks);
         Some(match node.publish_and_total_memory(local) {
             Some(totals) => ("node", totals),
@@ -109,6 +109,9 @@ pub(crate) fn info(
     let stats = ks.stats();
     if wants("stats") {
         stats_section(&mut text, node, ks, &stats, now);
+    }
+    if let Some((scope, totals)) = fold.filter(|_| wants("stats")) {
+        pubsub_sum_lines(&mut text, scope, &totals);
     }
     if wants("replication") {
         replication_section(&mut text, node);
@@ -340,6 +343,16 @@ fn persistence_section(text: &mut String, node: &NodeInfo, now: Nanos) {
     text.push_str("\r\n");
 }
 
+/// ADR-0218 D12's two sums, scope first as `# Memory` and `# Keyspace` say
+/// theirs (ADR-0122 A2): `node` is every cell's counts, a peer's as of its
+/// last publication; `cell` is the serving cell's, on a node with no board.
+fn pubsub_sum_lines(text: &mut String, scope: &str, totals: &crate::control::MemoryGauges) {
+    push(text, &format!("pubsub_sums_scope:{scope}"));
+    push(text, &format!("pubsub_barrier_holds:{}", totals.pubsub_barrier_holds));
+    push(text, &format!("pubsub_reserved_skips:{}", totals.pubsub_reserved_skips));
+    text.push_str("\r\n");
+}
+
 /// `INFO` — the stats lines.
 fn stats_section(
     text: &mut String,
@@ -379,6 +392,11 @@ fn stats_section(
     index_stat_lines(text, ks);
     push(text, &format!("pubsub_channels:{}", node.pubsub_channels.get()));
     push(text, &format!("pubsub_patterns:{}", node.pubsub_patterns.get()));
+    // ADR-0218 D12 (cell scope; `pubsub_sum_lines` renders the sums).
+    let holds = node.pubsub_barrier_holds_cell.get();
+    push(text, &format!("pubsub_barrier_holds_cell:{holds}"));
+    let skips = node.pubsub_reserved_skips_cell.get();
+    push(text, &format!("pubsub_reserved_skips_cell:{skips}"));
     push(
         text,
         &format!("client_output_buffer_limit_disconnections:{}", node.cob_disconnections.get()),

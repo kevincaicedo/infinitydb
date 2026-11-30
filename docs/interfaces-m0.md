@@ -1138,9 +1138,12 @@ sentence as "typed error on every command").
 > into `Draining`, and the local registries drop the connection when the
 > pump reads its queue empty, after its last command. The output buffer
 > and the descriptor exist only in `Active` and `Flushing`, so no reply
-> byte reaches a closed socket; every writer into the output buffer (the
-> pump, the parse's replies, pub/sub delivery, a publisher's own frames)
-> answers from the slot's state.
+> byte reaches a closed socket. The output buffer is private to the
+> connection's own file, so its writers are its methods, each answering from
+> the slot's state: the pump's reply (an owner-local publisher's own frames
+> among them), a subscribe-family command's confirm step, a push to a
+> connection the delivery lists name, a remote publisher's own frames, and
+> the stream lent to the parse while the pump owes nothing (ADR-0218 D1).
 
 > **Accepted 2026-10-30, built — ADR-0196 and its A1:** the bytes a
 > connection read before its end of stream run in whatever state parses
@@ -1323,7 +1326,7 @@ fabric codec is unchanged; `Op::Apply`'s `cmd` byte packs
 two spare flag bits became the CLOCK reference counter (layout
 untouched; ADR-0009).
 
-**M1-E5 extension note (2026-06-12, ADR-0010):** all deltas additive. The
+**M1-E5 extension note (2026-06-12; ADR-0218):** all deltas additive. The
 registry grew 58 → 64 (SUBSCRIBE/UNSUBSCRIBE/PSUBSCRIBE/PUNSUBSCRIBE/
 PUBLISH/PUBSUB; channels are not keys — `KeySpec::NONE`); the perfect-hash
 multipliers were re-searched (the build's collision proof fired as
@@ -1335,7 +1338,7 @@ designed). `RespWriter` + `push_header` (RESP3 push / RESP2 array).
 unchanged: the pub/sub fan-out vocabulary (`INF.PUB`/`INF.PUBFAN`/
 `INF.SUBD`/`INF.PUBSUB`) rides `Op::Apply` as unregistered argv programs
 intercepted by the plane ahead of `execute` — invisible to clients,
-reserved names for the fabric (ADR-0010). **ADR-0101 (2026-09-01):** `INF.PUB`
+reserved names for the fabric (ADR-0218 D7). **ADR-0101 (2026-09-01):** `INF.PUB`
 and the owner's `INF.PUBFAN` leg *to the origin cell* carry two optional
 trailing arguments — the publisher tag `conn seq` (the origin's packed
 connection key and its remote-publish sequence, decimal, opaque to the
@@ -1343,7 +1346,24 @@ owner) — present iff the publishing connection holds a subscription. The
 tagged leg stashes the publisher's own frames on that connection; the pump
 emits them right after the count reply, so the remote-owner arm now
 matches Redis's reply-then-push order. Every other leg keeps the three-arg
-form; the codec is untouched.
+form; the codec is untouched. **ADR-0218 D1 (2026-11-30):** each
+subscribe-family command takes effect in one step at its place in the
+pipeline, as Redis runs it. The four are connection-state barriers on the
+pump: one runs only when its connection is owed no earlier reply. A
+`SUBSCRIBE` or `PSUBSCRIBE` gains its names in the context and in the cell's
+reserved set, where a fan neither writes nor counts it, awaits its 0→1
+deltas' acks, and then, in one step, enters the delivery lists and writes
+its confirmations. An `UNSUBSCRIBE` or `PUNSUBSCRIBE` leaves the lists and
+writes its confirmations in one step, then ships its 1→0 deltas and awaits
+their acks before the next command. A cell's 0→1 and 1→0 of a name are
+judged over its delivery list and its reserved set together, so no 1→0 ships
+while a reservation stands. A delivery target's push is written at once,
+ahead of any later command's reply. `INFO stats` carries
+`pubsub_barrier_holds` (subscribe-family commands the barrier held) and
+`pubsub_reserved_skips` (publishes that met a reservation), each also with a
+`_cell` suffix for the cell that answers. `pubsub_sums_scope` says what the
+two cover, as `memory_scope` does for `# Memory`: `node`, every cell's counts,
+on a node with a data directory; `cell`, the answering cell's, without one.
 
 **Linux-validation note (updated 2026-06-11):** the io_uring backend is now
 exercised on real Linux (kernel 7.0): conformance suite green in probed

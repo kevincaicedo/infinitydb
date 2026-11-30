@@ -6,8 +6,8 @@ use super::{SeedReport, SimSeconds, Verdict, Violations};
 use crate::{
     BackfillReport, BootStormReport, CapacityReport, ColdStormReport, CombinedReport,
     DiskfullReport, DurableReport, ExtentWindowReport, NsCreateWindowReport, NsDdlRaceReport,
-    NsDropWindowReport, NsLifetimesReport, PressureReport, RecoveryReport, SidecarReport,
-    SimReport, SteelReport, TieredNodeReport, WakeReport,
+    NsDropWindowReport, NsLifetimesReport, PressureReport, PushOrderReport, RecoveryReport,
+    SidecarReport, SimReport, SteelReport, TieredNodeReport, WakeReport,
 };
 
 impl SeedReport for SimReport {
@@ -216,6 +216,7 @@ hashed!(
     SidecarReport,
     DiskfullReport,
     PressureReport,
+    PushOrderReport,
     RecoveryReport,
     ColdStormReport,
     BootStormReport,

@@ -624,7 +624,7 @@ fn stream_of(conn: &Conn) -> &'static str {
 /// The bytes staged in the slot's `out`.
 fn out_len(conn: &Conn) -> usize {
     match &conn.slot {
-        ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => link.out.len(),
+        ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => link.out_len(),
         ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => 0,
     }
 }
@@ -857,9 +857,9 @@ fn replies_one_sent(rig: &Rig, replies: usize, at_ms: u64) {
     on_conn(rig, |conn| {
         let link = link(conn);
         for _ in 0..replies {
-            RespWriter::new(link.out.open(), Protocol::Resp2).simple("OK");
+            link.test_reply(Protocol::Resp2).simple("OK");
         }
-        link.out.consume(b"+OK\r\n".len());
+        link.sent(b"+OK\r\n".len());
         link.send_issued(Nanos::from_millis(at_ms));
     });
 }
@@ -930,7 +930,7 @@ fn idle_rows() -> Vec<IdleRow> {
             "a reply in out, no send in flight",
             |rig| {
                 on_conn(rig, |conn| {
-                    RespWriter::new(link(conn).out.open(), Protocol::Resp2).simple("OK");
+                    link(conn).test_reply(Protocol::Resp2).simple("OK");
                 });
             },
             1_000,

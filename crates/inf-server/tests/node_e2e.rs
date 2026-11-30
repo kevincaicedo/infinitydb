@@ -8807,7 +8807,7 @@ fn cross_cell_self_publish_reply_precedes_push() {
     want.extend(push_message(&ch, b"selfmsg"));
     read_exactly(&mut c, &want);
     // Channel and pattern frames both ride the reply: message, then
-    // pmessage, after the count — Redis order (ADR-0010 §5).
+    // pmessage, after the count — Redis order (ADR-0218 D10).
     c.write_all(&cmd(&[b"PSUBSCRIBE", b"ch:*"])).expect("write");
     read_exactly(&mut c, b">3\r\n$10\r\npsubscribe\r\n$4\r\nch:*\r\n:2\r\n");
     c.write_all(&cmd(&[b"PUBLISH", &ch, b"both"])).expect("write");
@@ -11638,3 +11638,143 @@ mod ns_fail_stop;
 /// refuses the next boot of the directory unless the test stated the loss.
 #[path = "node_e2e/dir_marks.rs"]
 mod dir_marks;
+
+// ---------------------------------------------------------------------
+// ADR-0218 — a subscribe-family command takes effect at its place in the pipeline.
+// ---------------------------------------------------------------------
+
+/// A subscribe-family confirmation: the verb, the channel and the subscriptions left.
+fn confirmed(resp3: bool, verb: &[u8], ch: &[u8], count: u8) -> Vec<u8> {
+    let mut out = if resp3 { b">3\r\n".to_vec() } else { b"*3\r\n".to_vec() };
+    out.extend(bulk_frame(verb));
+    out.extend(bulk_frame(ch));
+    out.extend_from_slice(format!(":{count}\r\n").as_bytes());
+    out
+}
+
+/// Reads through the first `marker`.
+fn read_through(stream: &mut TcpStream, marker: &[u8]) -> Vec<u8> {
+    let mut read = Vec::new();
+    let mut byte = [0u8; 1];
+    while !read.ends_with(marker) {
+        if let Err(err) = stream.read_exact(&mut byte) {
+            let read = String::from_utf8_lossy(&read);
+            panic!("no {:?} behind {read:?}: {err}", String::from_utf8_lossy(marker));
+        }
+        read.push(byte[0]);
+    }
+    read
+}
+
+/// `PUBLISH ch self` + `SUBSCRIBE ch` pipelined on cell 0, `owner` owning `ch`, alone or after a
+/// subscriber of `ch` on the same cell: the differences from the count (which excludes the
+/// pipeline's own connection), the confirmation and no own frame, as Redis 8.0.5 answers. An
+/// `UNSUBSCRIBE` sent once the confirmation is read ends what is read.
+fn publish_then_subscribe_reds(node: &Node, owner: u16) -> Vec<String> {
+    let mut reds = Vec::new();
+    for resp3 in [false, true] {
+        for peer in [false, true] {
+            let stem = format!("order-{owner}-{resp3}-{peer}");
+            let ch = key_for_cell_prefixed(2, owner, &stem);
+            let mut waiting = peer.then(|| {
+                let mut peer = conn_on_cell(node, 0);
+                peer.write_all(&cmd(&[b"SUBSCRIBE", &ch])).expect("write");
+                read_exactly(&mut peer, &confirmed(false, b"subscribe", &ch, 1));
+                peer
+            });
+            let mut a = conn_on_cell(node, 0);
+            if resp3 {
+                hello3(&mut a);
+            }
+            let mut pipeline = cmd(&[b"PUBLISH", &ch, b"self"]);
+            pipeline.extend(cmd(&[b"SUBSCRIBE", &ch]));
+            a.write_all(&pipeline).expect("write");
+            let entered = confirmed(resp3, b"subscribe", &ch, 1);
+            let left = confirmed(resp3, b"unsubscribe", &ch, 0);
+            let mut read = read_through(&mut a, &entered);
+            a.write_all(&cmd(&[b"UNSUBSCRIBE", &ch])).expect("write");
+            read.extend(read_through(&mut a, &left));
+            let count = format!(":{}\r\n", u8::from(peer)).into_bytes();
+            let want = [count, entered, left].concat();
+            if read != want {
+                reds.push(format!("{stem}: {:?}", String::from_utf8_lossy(&read)));
+            }
+            if let Some(peer) = waiting.as_mut() {
+                let mut message = b"*3\r\n$7\r\nmessage\r\n".to_vec();
+                message.extend(bulk_frame(&ch));
+                message.extend(bulk_frame(b"self"));
+                read_exactly(peer, &message);
+            }
+        }
+    }
+    reds
+}
+
+/// `lines` of `INFO stats` as `probe` reads it. A peer's count is its last publication's, so the
+/// read repeats until they are there.
+fn read_stats(probe: &mut TcpStream, lines: &[String], shape: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let info = info_text(probe, b"stats");
+        if lines.iter().all(|line| info.contains(line)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{shape}: no {lines:?} in {info}");
+    }
+}
+
+/// A `SUBSCRIBE` behind another cell's `GET` waits at the barrier, on every node shape. `INFO
+/// stats` counts it for the cell that held it, and the sums cover what their scope says, the word
+/// `# Memory` reads: on a node with a data directory every cell's counts, without one the
+/// answering cell's.
+#[test]
+fn a_held_subscribe_is_counted_for_its_cell_and_the_node() {
+    let dir = temp_data_dir("held-subscribe");
+    let shapes = [
+        ("memory-only", "cell", Node::start(2)),
+        ("durable", "node", Node::start_durable(2, &dir)),
+    ];
+    for (shape, scope, node) in shapes {
+        let mut client = conn_on_cell(&node, 0);
+        let key = channel_for_cell(2, 1);
+        let mut pipeline = cmd(&[b"GET", &key]);
+        pipeline.extend(cmd(&[b"SUBSCRIBE", b"held"]));
+        client.write_all(&pipeline).expect("write");
+        read_exactly(&mut client, b"$-1\r\n*3\r\n$9\r\nsubscribe\r\n$4\r\nheld\r\n:1\r\n");
+        for (cell, held) in [(0, 1), (1, 0)] {
+            let mut probe = conn_on_cell(&node, cell);
+            let sum = if scope == "node" { 1 } else { held };
+            let lines = [
+                format!("pubsub_barrier_holds_cell:{held}\r\n"),
+                "pubsub_reserved_skips_cell:0\r\n".to_string(),
+                format!("pubsub_sums_scope:{scope}\r\n"),
+                format!("pubsub_barrier_holds:{sum}\r\n"),
+                "pubsub_reserved_skips:0\r\n".to_string(),
+            ];
+            read_stats(&mut probe, &lines, &format!("{shape}, cell {cell}"));
+            let memory = info_text(&mut probe, b"memory");
+            assert!(memory.contains(&format!("memory_scope:{scope}\r\n")), "{shape}: {memory}");
+        }
+        node.stop();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Another cell owning the channel, the publish and the subscription's delta reach the owner in
+/// one drain, which applies the delta before it runs the parked publish.
+#[test]
+fn pipelined_subscribe_behind_a_publish_takes_no_own_frame() {
+    let node = Node::start(2);
+    let reds = publish_then_subscribe_reds(&node, 1);
+    node.stop();
+    assert!(reds.is_empty(), "{} of 4 legs differ from Redis:\n{}", reds.len(), reds.join("\n"));
+}
+
+/// The control: the subscriber's own cell owning the channel, the publish runs in its dispatch.
+#[test]
+fn a_subscribe_behind_a_publish_its_own_cell_owns_takes_no_own_frame() {
+    let node = Node::start(2);
+    let reds = publish_then_subscribe_reds(&node, 0);
+    node.stop();
+    assert!(reds.is_empty(), "{} of 4 legs differ from Redis:\n{}", reds.len(), reds.join("\n"));
+}
