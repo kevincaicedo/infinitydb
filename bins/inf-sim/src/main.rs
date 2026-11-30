@@ -372,6 +372,26 @@ fn main() {
         });
         std::process::exit(exit.code());
     }
+    // ADR-0218 D1: the subscribe family under a delayed fabric.
+    if scenario_name == "m45-push-order" {
+        let run_one = inf_sim::run_push_order_scenario;
+        if let Some(sweep) = &sweep {
+            let fold = PushOrderFold::default();
+            std::process::exit(driver::run_sweep("m45-push-order", sweep, fold, run_one).code());
+        }
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            let mut fold = PushOrderFold::default();
+            fold.absorb(report);
+            println!(
+                "inf-sim: scenario m45-push-order seed {seed:#x}: {}, {} steps, hash {:#018x}",
+                fold.coverage(),
+                report.scheduler_steps,
+                report.trace_hash
+            );
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
     // The M4-S21 disk-budget admission scenario (typed DISKFULL, refusal
     // purity, the compaction reserve, automatic recovery — ADR-0063).
     if scenario_name == "m4-diskfull" {
@@ -2086,6 +2106,53 @@ impl Fold for NsDdlFold {
         format!(
             "crossings={crossings} drops_found={found} phantom_namespaces={phantoms} \
              partial_served={partial} unknown_ns_skips={skips}"
+        )
+    }
+
+    fn shard_end_clauses(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// `m45-push-order`'s shard: what its episodes reached, each clause a seed's own.
+#[derive(Default)]
+struct PushOrderFold {
+    holds: u64,
+    skips: u64,
+    reach: u64,
+    ahead: u64,
+    own: u64,
+    missed: u64,
+    excluded: u64,
+}
+
+impl Fold for PushOrderFold {
+    type Report = inf_sim::PushOrderReport;
+
+    fn absorb(&mut self, report: &Self::Report) {
+        self.holds += report.reached.barrier_holds;
+        self.skips += report.reached.reserved_skips;
+        self.reach += report.reached.reach_judged;
+        self.ahead += report.reached.pushes_ahead_of_reply;
+        self.own += report.reached.own_frames;
+        self.missed += report.reached.unsub_missed;
+        self.excluded += report.reached.excluded_c46;
+    }
+
+    fn coverage(&self) -> String {
+        let Self { holds, skips, reach, ahead, own, missed, excluded } = self;
+        format!(
+            "{holds} barrier holds, {skips} reserved skips, {reach} publishes judged to reach, \
+             {ahead} pushes ahead of a reply, {own} own frames, {missed} unsubscriptions missed, \
+             {excluded} excluded_c46"
+        )
+    }
+
+    fn manifest_tail(&self) -> String {
+        let Self { holds, skips, reach, ahead, own, missed, excluded } = self;
+        format!(
+            "holds={holds} skips={skips} reach_judged={reach} ahead={ahead} own={own} \
+             unsub_missed={missed} excluded_c46={excluded}"
         )
     }
 
