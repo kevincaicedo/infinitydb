@@ -161,8 +161,10 @@ LINTS = {
     # ADR-0125 D2's opt-out, audited here since the ratchet absorbed it.
     "too_many_lines": ("fn", ("shape:",)),
     # ADR-0202 D7: `listing:` names a whole directory listing's directory
-    # and its population's bound.
-    "disallowed_methods": ("statement", ("clock:", "fs-seam:", "boot:", "control-thread:", "listing:")),
+    # and its population's bound. ADR-0217 D6: `meter:` names whose meter a
+    # start of the entry meter is.
+    "disallowed_methods": ("statement", ("clock:", "fs-seam:", "boot:", "control-thread:", "listing:",
+                                         "meter:")),
     "disallowed_types": ("item", ("fs-seam:", "boot:", "control-thread:", "container:")),
     # ADR-0144 A2: a reservation is consumed before any await; no class, so
     # no allow. clippy.toml's `await-holding-invalid-types` lists the types.
@@ -776,6 +778,8 @@ if diagnostics:
         container = code == "disallowed_types" and path in CONTAINER_PATHS
         # ADR-0202 D7: clippy.toml's `inf_log::` entries are whole listings.
         listing = path.startswith("inf_log::")
+        # ADR-0217 D6: clippy.toml's `EntryMeter` entries are a meter's starts.
+        meter = path.startswith("inf_doc::path::EntryMeter::")
         # ADR-0209 D3: the process environment, a named row with no class, so
         # no allow sanctions a cell production read or write of it.
         environment = path.startswith("std::env::") or path in {
@@ -791,6 +795,8 @@ if diagnostics:
             classes = {"container"}
         elif listing:
             classes = {"listing"}
+        elif meter:
+            classes = {"meter"}
         else:
             classes = set()
         for span in d["spans"]:
@@ -1307,10 +1313,11 @@ pwork=$(mktemp -d "$WS_ROOT/target/lint-scope-probe.XXXXXX")
 [ -n "$pwork" ] && [ -d "$pwork" ] || { echo "LINT-SCOPES SCOPE ERROR: mktemp failed"; exit 2; }
 trap '[ -n "$pwork" ] && [ -d "$pwork" ] && rm -rf "$pwork"' EXIT
 cp -R "$PROBE_SRC/." "$pwork/probe"
-# The await and discard plants hold the engine's own slot types, and the
-# listing plants call its whole listings (ADR-0202 D7): the copy depends on
-# crates/inf-foundation and crates/inf-log by the workspace's absolute path.
-for crate in inf-foundation inf-log; do
+# The await and discard plants hold the engine's own slot types, the listing
+# plants call its whole listings (ADR-0202 D7) and the meter plants start its
+# entry meter (ADR-0217 D6): the copy depends on crates/inf-foundation,
+# crates/inf-log and crates/inf-doc by the workspace's absolute path.
+for crate in inf-foundation inf-log inf-doc; do
     [ -f "$WS_ROOT/crates/$crate/Cargo.toml" ] ||
         { echo "LINT-SCOPES SCOPE ERROR: $WS_ROOT/crates/$crate is missing; the probe's plants need it"; exit 1; }
     sed -i.bak "s|path = \"../../crates/$crate\"|path = \"$WS_ROOT/crates/$crate\"|" "$pwork/probe/Cargo.toml"

@@ -10,7 +10,7 @@ use core::ops::ControlFlow;
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use inf_doc::path::{self, EvalLimits, PathProgram, VisitEnd};
+use inf_doc::path::{self, EntryMeter, EvalLimits, PathProgram, VisitEnd};
 use inf_doc::{DocValue, JsonParser, TapeDoc};
 
 struct Row {
@@ -52,7 +52,8 @@ fn scalar(value: DocValue<'_>) -> i64 {
 }
 
 fn verify(row: &Row, root: DocValue<'_>) {
-    let matches = path::eval(&row.program, root, &EvalLimits::default()).expect("complete walk");
+    let matches = path::eval(&row.program, root, &EvalLimits::default(), &mut EntryMeter::new())
+        .expect("complete walk");
     let actual: Vec<_> = matches
         .iter()
         .map(|steps| scalar(path::resolve(root, steps).expect("match resolves")))
@@ -83,8 +84,13 @@ fn bench_path_eval(c: &mut Criterion) {
     for row in &rows {
         group.bench_function(row.name, |b| {
             b.iter(|| {
-                black_box(path::eval(&row.program, black_box(root), &EvalLimits::default()))
-                    .expect("complete walk")
+                black_box(path::eval(
+                    &row.program,
+                    black_box(root),
+                    &EvalLimits::default(),
+                    &mut EntryMeter::new(),
+                ))
+                .expect("complete walk")
             });
         });
     }

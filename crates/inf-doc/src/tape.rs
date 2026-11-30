@@ -1253,6 +1253,36 @@ impl<'a> ArrRef<'a> {
     }
 }
 
+impl<'a> ArrRef<'a> {
+    /// The element at `ordinal` and the entries passed to it, or the array's
+    /// entries when it has none. The walk stops one entry past
+    /// `entries_max`, with no element.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "bound: each entry passed is at least one byte of `body`, so \
+                  passed <= body.len() <= isize::MAX, which a u64 holds"
+    )]
+    pub(crate) fn index_within(
+        &self,
+        ordinal: u64,
+        entries_max: u64,
+    ) -> (Option<ValueRef<'a>>, u64) {
+        let mut off = 0;
+        let mut passed: u64 = 0;
+        while off < self.body.len() {
+            passed += 1;
+            if passed > entries_max {
+                return (None, passed);
+            }
+            if passed > ordinal {
+                return (Some(read_value(self.body, self.dict, off).0), passed);
+            }
+            off = skip_value(self.body, off);
+        }
+        (None, passed)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ArrIter<'a> {
     body: &'a [u8],

@@ -25,7 +25,7 @@
 use inf_doc::DocValue;
 use inf_doc::apply::{ApplyError, Number, Unapplied};
 use inf_doc::json::{JsonErrorKind, JsonParseError};
-use inf_doc::path::{EvalError, PathError};
+use inf_doc::path::{EntryMeter, EvalError, PathError};
 use inf_doc::ser::{
     Reply, ReplyTooLarge, SerializeOpts, serialize_into_bounded, serialize_reply_into_bounded,
 };
@@ -51,6 +51,9 @@ pub(super) struct JsonReply<'w, 'b> {
     /// Bytes a crossing document bulk built before the account refused it:
     /// with what the rollback discards, the refusal's cost in bytes.
     discarded_bytes: usize,
+    /// The command's one meter (ADR-0217 D6): the reply is the one value a
+    /// handler holds from its start to its end, so no handler needs another.
+    meter: EntryMeter,
 }
 
 /// How a handler's reply ended (ADR-0099 A1). Only the consuming ends of
@@ -61,6 +64,7 @@ pub(super) struct Settled {
     verdict: ReplyVerdict,
     refusals: u64,
     refused_bytes: u64,
+    walks_refused: u64,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -86,6 +90,11 @@ impl Settled {
     /// Reply bytes the refusals built and then discarded.
     pub(super) fn refused_bytes(&self) -> u64 {
         self.refused_bytes
+    }
+
+    /// Commands a spent meter refused: one for a reply declined with it.
+    pub(super) fn walks_refused(&self) -> u64 {
+        self.walks_refused
     }
 }
 
@@ -135,6 +144,29 @@ pub(super) enum ReplyError<'a> {
 }
 
 impl ReplyError<'_> {
+    /// Whether the command's meter is spent (ADR-0217 D6).
+    fn is_spent_meter(&self) -> bool {
+        match self {
+            ReplyError::Eval(error) | ReplyError::Apply(ApplyError::Eval(error)) => {
+                *error == EvalError::TooManyEntries
+            }
+            ReplyError::Apply(
+                ApplyError::Overflow
+                | ApplyError::NotANumber
+                | ApplyError::TooLarge
+                | ApplyError::DepthExceeded
+                | ApplyError::OutOfBounds
+                | ApplyError::RootDelete,
+            )
+            | ReplyError::Line(_)
+            | ReplyError::Path(_)
+            | ReplyError::Json(_)
+            | ReplyError::Op(_)
+            | ReplyError::PathMissing(_)
+            | ReplyError::NotContaining { .. } => false,
+        }
+    }
+
     fn write(self, w: &mut RespWriter<'_>) {
         match self {
             ReplyError::Line(line) => w.error(line),
@@ -188,12 +220,21 @@ fn json_error(error: &JsonParseError, w: &mut RespWriter<'_>) {
 }
 
 impl<'w, 'b> JsonReply<'w, 'b> {
-    /// Opens the command's account at the writer's current end. Called by
-    /// `execute_json` alone, once per command (ADR-0099 A1).
-    pub(super) fn open(writer: &'w mut RespWriter<'b>, limit: ReplyLimit) -> Self {
+    /// Opens the command's account at the writer's current end, with its
+    /// meter. Called by `execute_json` alone, once per command (ADR-0099 A1).
+    pub(super) fn open(
+        writer: &'w mut RespWriter<'b>,
+        limit: ReplyLimit,
+        meter: EntryMeter,
+    ) -> Self {
         let start_offset_bytes = writer.buffered_bytes();
         let mark = writer.mark();
-        JsonReply { writer, mark, start_offset_bytes, limit, discarded_bytes: 0 }
+        JsonReply { writer, mark, start_offset_bytes, limit, discarded_bytes: 0, meter }
+    }
+
+    /// The command's meter, lent to one evaluation, view read or plan.
+    pub(super) fn meter(&mut self) -> &mut EntryMeter {
+        &mut self.meter
     }
 
     /// The reply's bytes so far, from the command's own mark.
@@ -331,7 +372,7 @@ impl<'w, 'b> JsonReply<'w, 'b> {
             cfg!(inf_canary_json_reply_uncharged) || cfg!(inf_canary_json_reply_framing_uncharged);
         let within = self.limit.admits(self.written_bytes()).is_ok();
         debug_assert!(planted || within, "charged writes stay in");
-        Settled { verdict: ReplyVerdict::Served, refusals: 0, refused_bytes: 0 }
+        Settled { verdict: ReplyVerdict::Served, refusals: 0, refused_bytes: 0, walks_refused: 0 }
     }
 
     /// Rolls the whole reply back and answers `ERR reply too large`.
@@ -340,14 +381,15 @@ impl<'w, 'b> JsonReply<'w, 'b> {
         self.writer.rollback(&self.mark);
         self.writer.error(REPLY_TOO_LARGE);
         let refused_bytes = u64::try_from(written + self.discarded_bytes).unwrap_or(u64::MAX);
-        Settled { verdict: ReplyVerdict::Refused, refusals: 1, refused_bytes }
+        Settled { verdict: ReplyVerdict::Refused, refusals: 1, refused_bytes, walks_refused: 0 }
     }
 
     /// Rolls the whole reply back and answers the command's error line.
     pub(super) fn decline(self, error: ReplyError<'_>) -> Settled {
+        let walks_refused = u64::from(error.is_spent_meter());
         self.writer.rollback(&self.mark);
         error.write(self.writer);
-        Settled { verdict: ReplyVerdict::Declined, refusals: 0, refused_bytes: 0 }
+        Settled { verdict: ReplyVerdict::Declined, refusals: 0, refused_bytes: 0, walks_refused }
     }
 
     /// Ends a builder's run: `Built` stands, the other two consume.

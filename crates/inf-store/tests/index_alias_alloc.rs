@@ -12,10 +12,14 @@
 //! equality. Counts are per thread (a process-wide delta captures
 //! harness noise it cannot attribute).
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
 #![cfg(feature = "doc")]
 
 use inf_alloc::CountingAllocator;
-use inf_doc::path::{EvalLimits, compile, eval};
+use inf_doc::path::{EntryMeter, EvalLimits, compile, eval};
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::{
@@ -82,7 +86,8 @@ fn reevaluation_allocations(ks: &mut Keyspace, key: &[u8]) -> u64 {
     let read = ks.db_mut(0).json_get(key, T0).expect("read").expect("present");
     let root_read = ALLOC.thread_allocations() - before;
     for program in &programs {
-        let matches = eval(program, read.root, &limits).expect("small document");
+        let matches =
+            eval(program, read.root, &limits, &mut EntryMeter::new()).expect("small document");
         std::hint::black_box(matches.iter().count());
     }
     let total = ALLOC.thread_allocations() - before;

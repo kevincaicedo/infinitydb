@@ -23,13 +23,19 @@
 //! whole reply inside [`commit_delta`] before its commit, so a reply over
 //! the account refuses before anything changed; a reply known only after
 //! its effect reserves its fixed shape's maximum before that effect.
+//!
+//! Every loop over document data a command runs is charged to its one
+//! [`EntryMeter`] (ADR-0217 D6), which the reply carries; a spent meter is
+//! the command's error, before anything is written.
 
 mod reply;
 
 use std::num::NonZeroU32;
 
 use inf_doc::apply::{ApplyError, ApplyOp, ApplyOutcome, MatchResult, Number, apply};
-use inf_doc::path::{EvalLimits, Matches, PathProgram, Segment, eval, resolve};
+use inf_doc::path::{
+    EntryMeter, EvalError, EvalLimits, Matches, PathProgram, Segment, eval, resolve,
+};
 use inf_doc::ser::{Reply, ReplyTooLarge, SerializeOpts};
 use inf_doc::{CanonicalDoc, DeltaOpcode, DocValue, ObjCursor, TapeDoc, encode_apply_op};
 use inf_foundation::time::Nanos;
@@ -187,7 +193,9 @@ pub(crate) fn execute_json(
     now: Nanos,
     w: &mut RespWriter<'_>,
 ) {
-    let reply = JsonReply::open(w, store.doc_reply_limit());
+    #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
+    let meter = EntryMeter::new();
+    let reply = JsonReply::open(w, store.doc_reply_limit(), meter);
     let settled = match id {
         CommandId::JsonSet => set(argv, store, cx, now, reply),
         CommandId::JsonGet => get(argv, store, cx, now, reply),
@@ -218,6 +226,8 @@ pub(crate) fn execute_json(
         "a declined reply refused nothing"
     );
     fold_reply_refusals(&cx.node, settled.refusals(), settled.refused_bytes());
+    let walks_refused = &cx.node.json_path_walks_refused;
+    walks_refused.set(walks_refused.get().saturating_add(settled.walks_refused()));
 }
 
 /// The one fold of a reply's refusal figures into this cell's counters
@@ -485,7 +495,7 @@ struct SetTarget<'t> {
 
 /// Path sets run replace-or-create per ADR-0041 D6.
 fn set_path(
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
     store: &mut CellStore,
     target: &SetTarget<'_>,
     cx: &ConnCx,
@@ -497,7 +507,7 @@ fn set_path(
     };
     let doc = TapeDoc::from_validated_bytes(&frozen);
     let limits = eval_limits(store);
-    let matches = match eval(target.program, DocValue::from(doc.root()), &limits) {
+    let matches = match eval(target.program, DocValue::from(doc.root()), &limits, reply.meter()) {
         Ok(matches) => matches,
         Err(error) => return reply.decline(ReplyError::Eval(error)),
     };
@@ -532,7 +542,7 @@ fn set_path(
 
 #[allow(clippy::too_many_arguments)]
 fn set_apply(
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
     store: &mut CellStore,
     target: &SetTarget<'_>,
     doc: &TapeDoc<'_>,
@@ -541,7 +551,8 @@ fn set_apply(
     cx: &ConnCx,
     now: Nanos,
 ) -> Settled {
-    match apply(doc, program, op, &eval_limits(store), store.doc_limits()) {
+    let limits = eval_limits(store);
+    match apply(doc, program, op, &limits, store.doc_limits(), reply.meter()) {
         Ok(outcome) if outcome.document.is_some() => {
             let edit = PathEdit { key: target.key, program, op, outcome: &outcome };
             commit_delta(reply, &edit, store, cx, now, |reply| Ok(reply.ok()?))
@@ -626,7 +637,7 @@ fn get_build<'a>(
     };
     let mut match_sets: Vec<Matches> = Vec::with_capacity(programs.len());
     for (program, path) in programs.iter().zip(&args.paths) {
-        let matches = eval(program, read.root, &limits).map_err(ReplyError::Eval)?;
+        let matches = eval(program, read.root, &limits, reply.meter()).map_err(ReplyError::Eval)?;
         if program.is_legacy() && matches.is_empty() {
             return Err(ReplyError::PathMissing(path).into());
         }
@@ -694,10 +705,15 @@ fn mget_build(
         // match, `$` paths the full match array ("[]" when none). A null
         // is content, not a refusal.
         let element = match store.json_get(argv.arg(i), now) {
-            Ok(Some(read)) => match eval(program, read.root, &limits) {
+            Ok(Some(read)) => match eval(program, read.root, &limits, reply.meter()) {
                 Ok(m) if program.is_legacy() && m.is_empty() => None,
                 Ok(m) => Some(path_reply(read.root, program, &m)),
-                Err(_) => None,
+                // The cell's keys share one meter: its end is the command's
+                // (ADR-0217 D6), never one key's null.
+                Err(error @ EvalError::TooManyEntries) => {
+                    return Err(ReplyError::Eval(error).into());
+                }
+                Err(EvalError::TooManyMatches) => None,
             },
             Ok(None) | Err(_) => None,
         };
@@ -716,7 +732,7 @@ fn del(
     store: &mut CellStore,
     cx: &ConnCx,
     now: Nanos,
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
 ) -> Settled {
     let key = argv.arg(1);
     let path: &[u8] = if argv.len() > 2 { argv.arg(2) } else { b"." };
@@ -734,7 +750,8 @@ fn del(
     };
     let doc = TapeDoc::from_validated_bytes(&frozen);
     let op = ApplyOp::Del;
-    match apply(&doc, &program, &op, &eval_limits(store), store.doc_limits()) {
+    let limits = eval_limits(store);
+    match apply(&doc, &program, &op, &limits, store.doc_limits(), reply.meter()) {
         Ok(outcome) => {
             let applied = i64::from(outcome.applied);
             let edit = PathEdit { key, program: &program, op: &op, outcome: &outcome };
@@ -800,7 +817,7 @@ fn type_of_build<'a>(
     let Some(read) = read_doc(store, argv.arg(1), now)? else {
         return Ok(reply.null()?);
     };
-    let matches = eval(&program, read.root, &limits).map_err(ReplyError::Eval)?;
+    let matches = eval(&program, read.root, &limits, reply.meter()).map_err(ReplyError::Eval)?;
     let name = |i: usize| {
         type_name(resolve(read.root, matches.get(i)).expect("matches resolve on their document"))
     };
@@ -897,8 +914,8 @@ fn num_op(
         Err(OpError::NanOrInf) => return fixed.decline(ReplyError::Apply(ApplyError::NotANumber)),
         Err(error) => return fixed.decline(ReplyError::Op(error)),
     };
-    let reply = fixed.reopen(unapplied);
-    let outcome = match mutate_with(store, key, &program, &op, now) {
+    let mut reply = fixed.reopen(unapplied);
+    let outcome = match mutate_with(store, key, &program, &op, now, reply.meter()) {
         Ok(outcome) => outcome,
         Err(error) => return reply.decline(error),
     };
@@ -1068,7 +1085,7 @@ fn int_read_build<'a>(
     let Some(read) = read_doc(store, argv.arg(1), now)? else {
         return Ok(reply.null()?);
     };
-    let matches = eval(&program, read.root, &limits).map_err(ReplyError::Eval)?;
+    let matches = eval(&program, read.root, &limits, reply.meter()).map_err(ReplyError::Eval)?;
     let value_of = |i: usize| resolve(read.root, matches.get(i)).and_then(&project);
     if program.is_legacy() {
         if matches.is_empty() {
@@ -1129,8 +1146,8 @@ fn toggle(
         Ok(None) => return fixed.decline(ReplyError::Line(MISSING_KEY)),
         Err(error) => return fixed.decline(ReplyError::Op(error)),
     };
-    let reply = fixed.reopen(unapplied);
-    let outcome = match mutate_with(store, key, &program, &op, now) {
+    let mut reply = fixed.reopen(unapplied);
+    let outcome = match mutate_with(store, key, &program, &op, now, reply.meter()) {
         Ok(outcome) => outcome,
         Err(error) => return reply.decline(error),
     };
@@ -1178,12 +1195,12 @@ fn clear(
     store: &mut CellStore,
     cx: &ConnCx,
     now: Nanos,
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
 ) -> Settled {
     let key = argv.arg(1);
     let path: &[u8] = if argv.len() > 2 { argv.arg(2) } else { b"." };
     let op = ApplyOp::Clear;
-    let (program, outcome) = match mutate(store, cx, key, path, &op, now) {
+    let (program, outcome) = match mutate(store, cx, key, path, &op, now, reply.meter()) {
         Ok(planned) => planned,
         Err(error) => return reply.decline(error),
     };
@@ -1269,7 +1286,7 @@ fn arr_pop(
     store: &mut CellStore,
     cx: &ConnCx,
     now: Nanos,
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
 ) -> Settled {
     let key = argv.arg(1);
     let path: &[u8] = if argv.len() > 2 { argv.arg(2) } else { b"." };
@@ -1290,7 +1307,8 @@ fn arr_pop(
     };
     let doc = TapeDoc::from_validated_bytes(&frozen);
     let op = ApplyOp::ArrPop { index };
-    let outcome = match apply(&doc, &program, &op, &eval_limits(store), store.doc_limits()) {
+    let limits = eval_limits(store);
+    let outcome = match apply(&doc, &program, &op, &limits, store.doc_limits(), reply.meter()) {
         Ok(outcome) => outcome,
         Err(error) => return reply.decline(ReplyError::Apply(error)),
     };
@@ -1446,7 +1464,7 @@ fn arr_index_build<'a>(
     let Some(read) = read_doc(store, key, now)? else {
         return Ok(reply.null()?);
     };
-    let matches = eval(&program, read.root, &limits).map_err(ReplyError::Eval)?;
+    let matches = eval(&program, read.root, &limits, reply.meter()).map_err(ReplyError::Eval)?;
     let index_of = |i: usize| match resolve(read.root, matches.get(i)) {
         Some(DocValue::Arr(a)) => Some(array_search(&a, search.needle, search.start, search.stop)),
         _ => None,
@@ -1539,7 +1557,7 @@ fn obj_keys_build<'a>(
     let Some(read) = read_doc(store, argv.arg(1), now)? else {
         return Ok(reply.null()?);
     };
-    let matches = eval(&program, read.root, &limits).map_err(ReplyError::Eval)?;
+    let matches = eval(&program, read.root, &limits, reply.meter()).map_err(ReplyError::Eval)?;
     let object_of = |i: usize| match resolve(read.root, matches.get(i)) {
         Some(DocValue::Obj(o)) => Some(o),
         _ => None,
@@ -1600,7 +1618,7 @@ fn merge(
 /// null-stripped patch.
 #[allow(clippy::too_many_arguments)]
 fn merge_parsed(
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
     store: &mut CellStore,
     key: &[u8],
     path: &[u8],
@@ -1621,7 +1639,8 @@ fn merge_parsed(
     };
     let doc = TapeDoc::from_validated_bytes(&frozen);
     let target = MergeTarget { key, path, doc: &doc };
-    let matches = match eval(program, DocValue::from(doc.root()), &eval_limits(store)) {
+    let limits = eval_limits(store);
+    let matches = match eval(program, DocValue::from(doc.root()), &limits, reply.meter()) {
         Ok(matches) => matches,
         Err(error) => return reply.decline(ReplyError::Eval(error)),
     };
@@ -1696,7 +1715,7 @@ struct MergeTarget<'t> {
 /// Run one merge-family apply + commit; a no-op merge (byte-equal
 /// output, ADR-0041 D8) is still `+OK`.
 fn merge_apply(
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
     store: &mut CellStore,
     target: &MergeTarget<'_>,
     program: &PathProgram,
@@ -1704,7 +1723,8 @@ fn merge_apply(
     cx: &ConnCx,
     now: Nanos,
 ) -> Settled {
-    match apply(target.doc, program, op, &eval_limits(store), store.doc_limits()) {
+    let limits = eval_limits(store);
+    match apply(target.doc, program, op, &limits, store.doc_limits(), reply.meter()) {
         Ok(outcome) => {
             if matches!(op, ApplyOp::SetMember { .. }) && outcome.document.is_none() {
                 // Zero eligible parents: the oracle's path error arm.
@@ -1747,9 +1767,10 @@ fn mutate(
     path: &[u8],
     op: &ApplyOp<'_>,
     now: Nanos,
+    meter: &mut EntryMeter,
 ) -> Result<(PathProgram, ApplyOutcome), ReplyError<'static>> {
     let program = compile(store, cx, path)?;
-    let outcome = mutate_with(store, key, &program, op, now)?;
+    let outcome = mutate_with(store, key, &program, op, now, meter)?;
     Ok((program, outcome))
 }
 
@@ -1762,10 +1783,12 @@ fn mutate_with(
     program: &PathProgram,
     op: &ApplyOp<'_>,
     now: Nanos,
+    meter: &mut EntryMeter,
 ) -> Result<ApplyOutcome, ReplyError<'static>> {
     let frozen = frozen_doc(store, key, now, MISSING_KEY)?;
     let doc = TapeDoc::from_validated_bytes(&frozen);
-    apply(&doc, program, op, &eval_limits(store), store.doc_limits()).map_err(ReplyError::Apply)
+    apply(&doc, program, op, &eval_limits(store), store.doc_limits(), meter)
+        .map_err(ReplyError::Apply)
 }
 
 /// How a counting mutation (`STRAPPEND`, `ARRAPPEND`, `ARRINSERT`,
@@ -1779,7 +1802,7 @@ struct PerMatchCount {
 /// Plan a counting mutation and commit it with its per-match reply.
 #[allow(clippy::too_many_arguments)]
 fn mutate_counting(
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
     store: &mut CellStore,
     cx: &ConnCx,
     key: &[u8],
@@ -1788,7 +1811,7 @@ fn mutate_counting(
     now: Nanos,
     count: PerMatchCount,
 ) -> Settled {
-    let (program, outcome) = match mutate(store, cx, key, path, op, now) {
+    let (program, outcome) = match mutate(store, cx, key, path, op, now, reply.meter()) {
         Ok(planned) => planned,
         Err(error) => return reply.decline(error),
     };
@@ -2153,7 +2176,10 @@ mod tests {
         assert_eq!(set, b"+OK\r\n");
         cx.node.doc_log.borrow_mut().clear();
         let op = ApplyOp::Clear;
-        let Ok((program, mut outcome)) = mutate(&mut store, &cx, b"doc", b"$.arr", &op, now) else {
+        #[allow(clippy::disallowed_methods, reason = "test-only: the planned command's meter")]
+        let mut meter = EntryMeter::new();
+        let planned = mutate(&mut store, &cx, b"doc", b"$.arr", &op, now, &mut meter);
+        let Ok((program, mut outcome)) = planned else {
             panic!("the fixture edit plans");
         };
         assert!(outcome.document.is_some(), "the fixture edit applies");

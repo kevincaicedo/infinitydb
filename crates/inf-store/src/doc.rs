@@ -899,7 +899,9 @@ impl CellStore {
         let frozen = self.frozen_bytes_of(view).map_err(ReplayError::Store)?;
         let doc = TapeDoc::from_validated_bytes(&frozen);
         let limits = inf_doc::path::EvalLimits { max_matches: witness.match_count };
-        let outcome = inf_doc::apply::apply(&doc, program, op, &limits, doc_limits)
+        #[allow(clippy::disallowed_methods, reason = "meter: replay never refuses (ADR-0217 D7)")]
+        let mut meter = inf_doc::path::EntryMeter::replay();
+        let outcome = inf_doc::apply::apply(&doc, program, op, &limits, doc_limits, &mut meter)
             .map_err(ReplayError::InvalidMutation)?;
         let Some(document) = outcome.document else {
             return Err(ReplayError::CorruptDocument("document delta produced no canonical edit"));

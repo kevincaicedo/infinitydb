@@ -133,12 +133,13 @@ fn key_of(i: u64) -> Vec<u8> {
 
 /// The `(typed key, hash)` entries one document contributes to `path`.
 fn entries_of(idoc: &[u8], key: &[u8], path: &str, key_type: IndexKeyType) -> Vec<(Vec<u8>, u64)> {
-    use inf_doc::path::{EvalLimits, eval, resolve};
+    use inf_doc::path::{EntryMeter, EvalLimits, eval, resolve};
     use inf_doc::{DocValue, TapeDoc};
     let program = compile(path.as_bytes()).expect("path");
     let tape = TapeDoc::from_validated_bytes(idoc);
     let root = DocValue::from(tape.root());
-    let matches = eval(&program, root, &EvalLimits::default()).expect("small doc");
+    let matches =
+        eval(&program, root, &EvalLimits::default(), &mut EntryMeter::new()).expect("small doc");
     let hash = inf_store::KeyHasher::default().hash(key);
     let mut buf = IndexKeyBuf::new();
     let mut out = Vec::new();

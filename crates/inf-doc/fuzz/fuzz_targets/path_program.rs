@@ -19,7 +19,7 @@ use libfuzzer_sys::fuzz_target;
 use std::sync::OnceLock;
 
 use inf_doc::model::{self, Value};
-use inf_doc::path::{self, EvalLimits, EvalStep, PathProgram};
+use inf_doc::path::{self, EntryMeter, EvalLimits, EvalStep, PathProgram};
 use inf_doc::{DocValue, TapeDoc};
 
 /// A fixed evaluation substrate with every container shape a selector
@@ -53,9 +53,11 @@ fn exercise(program: &PathProgram) {
     let doc = TapeDoc::from_validated_bytes(bytes);
     let root = DocValue::from(doc.root());
     let limits = EvalLimits::default();
-    let matches = path::eval(program, root, &limits).expect("fixture is far below the cap");
+    let matches = path::eval(program, root, &limits, &mut EntryMeter::replay())
+        .expect("fixture is far below the cap");
     // Determinism (L7) + the canonical view never panics.
-    let again = path::eval(program, root, &limits).expect("deterministic");
+    let again = path::eval(program, root, &limits, &mut EntryMeter::replay())
+        .expect("deterministic");
     assert_eq!(matches, again, "evaluation must be deterministic");
     let canonical = matches.canonical();
     assert!(canonical.ids.len() <= matches.len());

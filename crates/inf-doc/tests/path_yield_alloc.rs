@@ -13,9 +13,14 @@
 //! Thread-local counters for the same reason as `scalar_patch_alloc.rs`:
 //! the process-global one cannot attribute an allocation to this path.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
+
 use inf_alloc::CountingAllocator;
 use inf_doc::model::{self, Value};
-use inf_doc::path::{self, EvalLimits, EvalStep, PathProgram};
+use inf_doc::path::{self, EntryMeter, EvalLimits, EvalStep, PathProgram};
 use inf_doc::{DocValue, TapeDoc};
 
 #[global_allocator]
@@ -103,7 +108,8 @@ fn nightly_inputs_yield_in_constant_bytes_per_yield() {
     let root = DocValue::from(doc.root());
     for text in NIGHTLY_INPUTS {
         let program = path::compile(text).expect("nightly input compiles");
-        let matches = path::eval(&program, root, &EvalLimits::default()).expect("in cap");
+        let matches = path::eval(&program, root, &EvalLimits::default(), &mut EntryMeter::new())
+            .expect("in cap");
         // The fuzz target's budget, then the worst ratio (one yield per node).
         for budget in [3u64, 1] {
             let c = churn(&program, root, budget);

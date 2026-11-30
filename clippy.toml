@@ -109,6 +109,14 @@ disallowed-methods = [
     { path = "libc::setenv", reason = "writing the process environment in cell code (ADR-0209 D3) — the libc spelling" },
     { path = "libc::unsetenv", reason = "writing the process environment in cell code (ADR-0209 D3) — the libc spelling" },
     { path = "libc::putenv", reason = "writing the process environment in cell code (ADR-0209 D3) — the libc spelling" },
+    # ADR-0217 D6: one meter a command on each cell it runs on, so a handler
+    # never takes a fresh budget. A start compiles only under a statement
+    # allow whose reason reads `meter: <whose>`. `scratch` is crate-private,
+    # so the probe's plants name the other three and its entry resolves only.
+    { path = "inf_doc::path::EntryMeter::new", reason = "a meter is started once a command and lent (ADR-0217 D6)" },
+    { path = "inf_doc::path::EntryMeter::with_limit", reason = "a meter is started once a command and lent (ADR-0217 D6)" },
+    { path = "inf_doc::path::EntryMeter::replay", reason = "a meter that refuses nothing is replay's alone (ADR-0217 D7)" },
+    { path = "inf_doc::path::EntryMeter::scratch", reason = "a second meter is the debug re-run's alone (ADR-0217 D6)" },
 ]
 
 # ADR-0144 A2: a reservation is consumed in the step that made it; held

@@ -24,7 +24,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use inf_doc::path::{EvalLimits, compile, eval, resolve};
+use inf_doc::path::{EntryMeter, EvalLimits, compile, eval, resolve};
 use inf_doc::{DocValue, PathProgram, TapeDoc};
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
@@ -186,7 +186,11 @@ pub(crate) fn cell_truth(
             let CheckpointImage::JsonDoc { idoc, .. } = image else { return };
             let tape = TapeDoc::from_validated_bytes(idoc);
             let root = DocValue::from(tape.root());
-            let Ok(matches) = eval(program, root, &EvalLimits::default()) else { return };
+            #[allow(clippy::disallowed_methods, reason = "meter: one a document of the truth scan")]
+            let mut meter = EntryMeter::new();
+            let Ok(matches) = eval(program, root, &EvalLimits::default(), &mut meter) else {
+                return;
+            };
             let hash = ks.hasher().hash(key);
             for steps in matches.iter() {
                 let Some(value) = resolve(root, steps) else { continue };

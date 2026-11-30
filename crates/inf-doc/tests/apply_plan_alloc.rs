@@ -7,9 +7,14 @@
 //! Each shape's unbounded plan is 100 to 200 MiB: large against its bound,
 //! small against a test box.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
+
 use inf_alloc::CountingAllocator;
 use inf_doc::apply::{ApplyError, ApplyOp, ApplyOutcome, MatchResult, apply, array_operand};
-use inf_doc::path::{EvalLimits, compile};
+use inf_doc::path::{EntryMeter, EvalLimits, compile};
 use inf_doc::{DocLimits, HEADER_LEN, JsonParser, TapeDoc};
 
 #[global_allocator]
@@ -34,7 +39,14 @@ fn measured(json: &str, path: &str, op: &ApplyOp<'_>) -> (Result<ApplyOutcome, A
     let doc = TapeDoc::from_validated_bytes(&bytes);
     let program = compile(path.as_bytes()).expect("path compiles");
     let before = ALLOC.thread_bytes();
-    let outcome = apply(&doc, &program, op, &EvalLimits::default(), DocLimits::FORMAT);
+    let outcome = apply(
+        &doc,
+        &program,
+        op,
+        &EvalLimits::default(),
+        DocLimits::FORMAT,
+        &mut EntryMeter::new(),
+    );
     (outcome, ALLOC.thread_bytes() - before)
 }
 

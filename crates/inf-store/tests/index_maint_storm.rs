@@ -16,6 +16,10 @@
 //! both eviction shapes — removal sites are mutation sources, proven,
 //! not assumed (plan §3.3).
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
 #![cfg(feature = "doc")]
 
 #[path = "../../../tests/crash-matrix/receipt.rs"]
@@ -23,7 +27,7 @@ mod receipt;
 
 use std::collections::BTreeSet;
 
-use inf_doc::path::{EvalLimits, compile, eval, resolve};
+use inf_doc::path::{EntryMeter, EvalLimits, compile, eval, resolve};
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::KeyHasher;
@@ -155,7 +159,8 @@ fn doc_entries(
 ) {
     let Ok(Some(read)) = store.json_get(key, now) else { return };
     let program = compile(path.as_bytes()).expect("valid path");
-    let matches = eval(&program, read.root, &EvalLimits::default()).expect("test docs are small");
+    let matches = eval(&program, read.root, &EvalLimits::default(), &mut EntryMeter::new())
+        .expect("test docs are small");
     let hash = KeyHasher::default().hash(key);
     let mut buf = IndexKeyBuf::new();
     for steps in matches.iter() {

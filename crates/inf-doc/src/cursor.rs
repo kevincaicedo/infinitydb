@@ -120,6 +120,23 @@ impl<'a> ArrCursor<'a> {
         }
     }
 
+    /// The element at `ordinal`, and the entries a walk from the start passes
+    /// to it, or the whole array's when it has none. The tape's walk stops
+    /// one entry past `entries_max`; the arena reports what that walk passes.
+    pub(crate) fn index_within(
+        &self,
+        ordinal: u64,
+        entries_max: u64,
+    ) -> (Option<DocValue<'a>>, u64) {
+        match self {
+            ArrCursor::Tape(a) => {
+                let (value, passed) = a.index_within(ordinal, entries_max);
+                (value.map(DocValue::from), passed)
+            }
+            ArrCursor::Arena(a) => a.index_within(ordinal),
+        }
+    }
+
     pub fn iter(&self) -> ArrEntries<'a> {
         match self {
             ArrCursor::Tape(a) => ArrEntries::Tape(a.iter()),

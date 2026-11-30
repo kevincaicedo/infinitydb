@@ -7,10 +7,15 @@
 //! which the engine realizes as a containment drop; equal bytes prove
 //! the realization faithful.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
+
 use inf_doc::apply::{ApplyError, ApplyOp, ApplyOutcome, MatchResult, Number, apply};
 use inf_doc::limits::DEPTH_MAX;
 use inf_doc::model::{self, Value};
-use inf_doc::path::{EvalLimits, compile, eval};
+use inf_doc::path::{EntryMeter, EvalLimits, compile, eval};
 use inf_doc::{
     CanonicalDoc, DeltaDecodeError, DeltaOpcode, DocLimits, DocValue, JsonParser, TapeDoc, Written,
     decode_apply_op, encode_apply_op, serialize_canonical_into,
@@ -32,7 +37,7 @@ fn run(json: &str, path: &str, op: &ApplyOp<'_>) -> Result<ApplyOutcome, ApplyEr
     let bytes = tape_of(json);
     let doc = TapeDoc::from_bytes(&bytes).expect("validates");
     let program = compile(path.as_bytes()).expect("test path compiles");
-    apply(&doc, &program, op, &EvalLimits::default(), DocLimits::FORMAT)
+    apply(&doc, &program, op, &EvalLimits::default(), DocLimits::FORMAT, &mut EntryMeter::new())
 }
 
 fn applied_json(json: &str, path: &str, op: &ApplyOp<'_>) -> (String, ApplyOutcome) {
@@ -339,6 +344,7 @@ fn post_edit_size_cap_aborts_before_output_exists() {
         &ApplyOp::StrAppend(&payload),
         &EvalLimits::default(),
         DocLimits::new(DEPTH_MAX, bytes.len()), // a cap the grown document must exceed
+        &mut EntryMeter::new(),
     )
     .expect_err("cap binds");
     assert_eq!(err, ApplyError::TooLarge);
@@ -680,14 +686,15 @@ proptest! {
         let doc = TapeDoc::from_bytes(&bytes).expect("validates");
         let program = compile(path.as_bytes()).expect("compiles");
         // Root matches make Del a command-layer case — skip that pairing.
-        let matches = eval(&program, DocValue::from(doc.root()), &EvalLimits::default())
+        let (limits, mut meter) = (EvalLimits::default(), EntryMeter::new());
+        let matches = eval(&program, DocValue::from(doc.root()), &limits, &mut meter)
             .expect("eval succeeds");
         let canon = matches.canonical();
         prop_assume!(!(matches!(op, OwnedOp::Del)
             && canon.ids.iter().any(|&id| matches.get(id as usize).is_empty())));
 
         let applied =
-            apply(&doc, &program, &op.borrow(), &EvalLimits::default(), DocLimits::FORMAT);
+            apply(&doc, &program, &op.borrow(), &limits, DocLimits::FORMAT, &mut EntryMeter::new());
         let outcome = match applied {
             Ok(outcome) => outcome,
             Err(ApplyError::OutOfBounds) => {
@@ -852,6 +859,7 @@ fn arrpop_resolves_popped_values_via_value_at() {
         &ApplyOp::ArrPop { index: 1 },
         &EvalLimits::default(),
         DocLimits::FORMAT,
+        &mut EntryMeter::new(),
     )
     .expect("pop succeeds");
     let MatchResult::Popped(at) = outcome.results[0] else { panic!("array match pops") };
@@ -1411,7 +1419,14 @@ fn observe(case: &AgreementCase) -> Observed {
     let bytes = model::encode(&case.doc).expect("the generator stays within the format");
     let doc = TapeDoc::from_bytes(&bytes).expect("validates");
     let program = compile(case.path.as_bytes()).expect("generated path compiles");
-    match apply(&doc, &program, &case.op.borrow(), &EvalLimits::default(), DocLimits::FORMAT) {
+    match apply(
+        &doc,
+        &program,
+        &case.op.borrow(),
+        &EvalLimits::default(),
+        DocLimits::FORMAT,
+        &mut EntryMeter::new(),
+    ) {
         Ok(ApplyOutcome { document: Some(document), .. }) => {
             Observed::Document(document.as_bytes().to_vec())
         }
@@ -1455,7 +1470,14 @@ fn judge(case: &AgreementCase, observed: Observed) -> Result<Judgement, Violatio
     let program = compile(case.path.as_bytes()).expect("generated path compiles");
     // Replay's bound: the recorded idoc length less the header (ADR-0169 D2).
     let recorded = DocLimits::new(DEPTH_MAX, bytes.len() - inf_doc::HEADER_LEN);
-    let replayed = apply(&pre, &program, &decoded, &EvalLimits { max_matches: 1 }, recorded);
+    let replayed = apply(
+        &pre,
+        &program,
+        &decoded,
+        &EvalLimits { max_matches: 1 },
+        recorded,
+        &mut EntryMeter::replay(),
+    );
     let again = replayed.ok().and_then(|outcome| outcome.document);
     if again.as_ref().map(CanonicalDoc::as_bytes) != Some(&bytes[..]) {
         return Err(Violation::ReplayDiffers);

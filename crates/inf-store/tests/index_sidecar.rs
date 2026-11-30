@@ -33,12 +33,16 @@
 //! live path runs `Strict` — the post-commit mutations at the end of
 //! leg 1 would fire the found/fresh debug asserts on any divergence.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
 #![cfg(feature = "doc")]
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use inf_doc::path::{EvalLimits, compile, eval, resolve};
+use inf_doc::path::{EntryMeter, EvalLimits, compile, eval, resolve};
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_log::ckpt::{IckReaderConfig, SyncIckWriter, ick_file_name, read_ick_hybrid};
@@ -260,8 +264,8 @@ fn oracle_entries(
     let program = compile(path.as_bytes()).expect("valid path");
     for key in &keys {
         let Ok(Some(read)) = store.json_get(key, now) else { continue };
-        let matches =
-            eval(&program, read.root, &EvalLimits::default()).expect("test docs are small");
+        let matches = eval(&program, read.root, &EvalLimits::default(), &mut EntryMeter::new())
+            .expect("test docs are small");
         let hash = KeyHasher::default().hash(key);
         let mut buf = IndexKeyBuf::new();
         for steps in matches.iter() {

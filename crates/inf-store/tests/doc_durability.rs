@@ -1,6 +1,10 @@
 //! M3-S17 document durability contracts: deterministic cadence, modular
 //! exactly-once replay, typed checkpoint images, and version-bearing state
 //! digests (ADR-0043 D5–D7).
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
 #![cfg(feature = "doc")]
 
 use inf_doc::apply::{ApplyError, ApplyOp, Number};
@@ -564,8 +568,15 @@ fn size_row(body: usize) -> SizeRow {
     let before = stored(&mut store);
     let doc = inf_doc::TapeDoc::from_validated_bytes(&before.0);
     let limits = inf_doc::path::EvalLimits::default();
-    let live = inf_doc::apply::apply(&doc, &program, &op, &limits, store.doc_limits())
-        .map(|outcome| outcome.document.expect("the append edits"));
+    let live = inf_doc::apply::apply(
+        &doc,
+        &program,
+        &op,
+        &limits,
+        store.doc_limits(),
+        &mut inf_doc::path::EntryMeter::new(),
+    )
+    .map(|outcome| outcome.document.expect("the append edits"));
     if let Ok(post) = &live {
         assert!(store.json_replace(b"doc", post, NOW).expect("commit"), "the key is live");
     }

@@ -33,7 +33,7 @@ use std::collections::BTreeMap;
 use crate::cursor::DocValue;
 use crate::header::HEADER_LEN;
 use crate::limits::{DEPTH_MAX, DOC_BYTES_MAX, DocLimits};
-use crate::path::{EvalError, EvalLimits, Matches, PathProgram, SimpleStep, eval};
+use crate::path::{EntryMeter, EvalError, EvalLimits, Matches, PathProgram, SimpleStep, eval};
 use crate::tape::{
     CanonicalDoc, Dict, TAG_ARR, TAG_FALSE, TAG_OBJ, TAG_TRUE, TapeDoc, ValueRef, nesting_depth,
     read_u24, read_value, skip_value,
@@ -378,13 +378,15 @@ impl From<EvalError> for ApplyError {
 /// `doc` must be the **plain** canonical form (never interned — the
 /// store's freeze path guarantees it; ADR-0038 D3 keeps interning
 /// storage-local). `doc_limits` bounds the output: the kept edits'
-/// composed depth, then its body bytes (ADR-0169 D1/D3).
+/// composed depth, then its body bytes (ADR-0169 D1/D3). The walk is charged
+/// to the command's `meter` (ADR-0217 D6); a spent one plans nothing.
 pub fn apply(
     doc: &TapeDoc<'_>,
     program: &PathProgram,
     op: &ApplyOp<'_>,
     limits: &EvalLimits,
     doc_limits: DocLimits,
+    meter: &mut EntryMeter,
 ) -> Result<ApplyOutcome, ApplyError> {
     if program.is_root() && matches!(op, ApplyOp::Del) {
         return Err(ApplyError::RootDelete);
@@ -392,7 +394,7 @@ pub fn apply(
     #[cfg(feature = "doc-intern-keys")]
     debug_assert!(doc.dict().is_empty(), "apply requires the plain canonical form (ADR-0038 D3)");
     let body = doc.body();
-    let matches = eval(program, DocValue::from(doc.root()), limits)?;
+    let matches = eval(program, DocValue::from(doc.root()), limits, meter)?;
     let canon = matches.canonical();
     let sites = locate_all(body, &matches, &canon.ids);
     debug_assert_eq!(sites.len(), canon.ids.len(), "every match locates on its own tape");

@@ -186,7 +186,7 @@ impl IdxCounters {
 
 #[cfg(feature = "doc")]
 mod imp {
-    use inf_doc::path::{EvalLimits, eval, resolve};
+    use inf_doc::path::{EntryMeter, EvalLimits, eval, resolve};
     use inf_doc::{DocValue, PathProgram, PathStep};
     use inf_foundation::{KeyHasher, fault};
 
@@ -418,8 +418,10 @@ mod imp {
         skips: Skips,
         mut sink: impl FnMut(&[u8]) -> Result<(), IdxMaintRefusal>,
     ) -> Result<(), IdxMaintRefusal> {
-        let matches =
-            eval(&entry.program, root, limits).map_err(|_| IdxMaintRefusal::EntryFlood)?;
+        #[allow(clippy::disallowed_methods, reason = "meter: counts only; ADR-0219 D15 owns it")]
+        let mut meter = EntryMeter::replay();
+        let matches = eval(&entry.program, root, limits, &mut meter)
+            .map_err(|_| IdxMaintRefusal::EntryFlood)?;
         for steps in matches.iter() {
             let Some(value) = resolve(root, steps) else {
                 debug_assert!(false, "eval yielded an unresolvable location path");

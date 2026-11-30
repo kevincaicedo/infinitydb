@@ -19,7 +19,7 @@
 use inf_alloc::arena::{Arena, ArenaConfig};
 use inf_doc::apply::{ApplyOp, apply};
 use inf_doc::model::{self, Value};
-use inf_doc::path::{EvalLimits, compile};
+use inf_doc::path::{EntryMeter, EvalLimits, compile};
 use inf_doc::{ArenaDoc, DocLimits, JsonParser, TapeDoc};
 
 #[allow(dead_code, unused_imports)] // shared generator also contains its CLI and witness tests
@@ -49,8 +49,15 @@ fn splice_storm_keeps_arena_slack_at_zero() {
     for round in 0..12 {
         let doc = TapeDoc::from_bytes(&bytes).expect("storm output revalidates");
         let limits = EvalLimits::default();
-        let outcome = apply(&doc, &program, &ops[round % ops.len()], &limits, DocLimits::FORMAT)
-            .expect("storm ops stay in range");
+        let outcome = apply(
+            &doc,
+            &program,
+            &ops[round % ops.len()],
+            &limits,
+            DocLimits::FORMAT,
+            &mut EntryMeter::new(),
+        )
+        .expect("storm ops stay in range");
         if let Some(document) = outcome.document {
             bytes = document.as_bytes().to_vec();
         }

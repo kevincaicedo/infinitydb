@@ -6694,10 +6694,11 @@ mkdir -p "$LS_GATE/crates"
 cp -R "$SCRIPT_DIR" "$LS_GATE/scripts"
 cp rust-toolchain.toml clippy.toml "$LS_GATE/"
 # The probe's slot plants depend on the engine's inf-foundation (ADR-0144
-# A2) and its listing plants on inf-log (ADR-0202 D7): the gate copy
-# resolves them under its own root, with a workspace whose members are those
-# crates and inf-log's own (each manifest inherits from the workspace).
-for ls_crate in inf-foundation inf-simd inf-log; do
+# A2), its listing plants on inf-log (ADR-0202 D7) and its meter plants on
+# inf-doc (ADR-0217 D6): the gate copy resolves them under its own root, with
+# a workspace whose members are those crates and their own (each manifest
+# inherits from the workspace).
+for ls_crate in inf-foundation inf-simd inf-log inf-alloc inf-doc; do
     cp -R "crates/$ls_crate" "$LS_GATE/crates/$ls_crate"
     rm -rf "$LS_GATE/crates/$ls_crate/fuzz"
 done
@@ -6927,6 +6928,22 @@ ls_case green "listing statement over a filesystem call fixture" 'pub fn f() {
 }'
 ls_api_diag std::fs::read 2
 expect red "lint-scopes: a listing allow cannot hide a filesystem call" ls_api_run
+# ADR-0217 D6: an entry meter is started only under `meter:`, and `meter:`
+# admits no other API.
+ls_case green "meter statement fixture" 'pub fn f() {
+    #[allow(clippy::disallowed_methods, reason = "meter: one a command")]
+    let _ = EntryMeter::new();
+}'
+ls_api_diag inf_doc::path::EntryMeter::new 2
+expect green "lint-scopes: a meter started under meter" ls_api_run
+ls_api_diag std::fs::read 2
+expect red "lint-scopes: a meter allow cannot hide a filesystem call" ls_api_run
+ls_case green "boot statement over a meter fixture" 'pub fn f() {
+    #[allow(clippy::disallowed_methods, reason = "boot: a fresh meter")]
+    let _ = EntryMeter::replay();
+}'
+ls_api_diag inf_doc::path::EntryMeter::replay 2
+expect red "lint-scopes: a boot allow cannot hide a meter start" ls_api_run
 for group in clippy::pedantic clippy::restriction clippy::style clippy::all warnings; do
     ls_case red "group suppression $group" "#[allow($group)]
 pub fn f() {}"
@@ -8102,8 +8119,9 @@ expect_red_because "lint-scopes: containers — a committed raise is red against
     "record T counts sum to 4, above the introducing commit's 3" lc_run "$root"
 }
 
-# Each probe case is a cold clippy build of about 3 s, so the probe's cases sit
-# in groups of at most four, by the cut rule above.
+# Each probe case is a cold clippy build of about 3 s alone and 5 s beside the
+# other groups, so the probe's cases sit in groups of at most three, by the cut
+# rule above.
 group_lint_scopes_probe() {
 ls_setup
 # the probe's judge: a plant that compiles clean, and a plant that fails
@@ -8114,6 +8132,11 @@ expect green "lint-scopes: stable plants draw their lints and the unstable call 
 cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-inert"
 sed -i.bak 's|Three::B \| Three::C => 0, // CONTROL|Three::B \| Three::C => 0, // PLANT clippy::wildcard_enum_match_arm|' "$work/probe-inert/src/lib.rs"
 expect red "lint-scopes: a plant that compiles clean" ls_probe "$work/probe-inert"
+}
+
+group_lint_scopes_probe_diagnostics() {
+ls_setup
+root=$(ls_root ls-probe)
 cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-broken"
 printf 'pub fn broken() -> u8 {\n    "not a u8"\n}\n' >>"$work/probe-broken/src/lib.rs"
 expect red "lint-scopes: a probe that fails for an unrelated reason" ls_probe "$work/probe-broken"
@@ -8154,6 +8177,11 @@ expect_red_because "lint-scopes: a std::env plant whose entry is gone draws noth
 expect_output "lint-scopes: ... and the census of 11 is red" \
     "config needs 12 distinct environment disallowed-methods, found 11" \
     ls_probe "$work/probe-env-unconfigured"
+}
+
+group_lint_scopes_probe_environment_listed() {
+ls_setup
+root=$(ls_root ls-probe)
 cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-env-unlisted"
 sed -i.bak 's|std::env::args(); // CONTROL|std::env::args(); // PLANT clippy::disallowed_methods std::env::args|' \
     "$work/probe-env-unlisted/src/environment.rs"
@@ -8174,6 +8202,11 @@ awk '{ print } /path = "libc::putenv"/ { print "    { path = \"libc::clearenv\",
     clippy.toml >"$work/probe-libc-fifth/clippy.toml"
 expect_red_because "lint-scopes: a fifth libc environment entry, which has no plant, is red" \
     "config needs 12 distinct environment disallowed-methods, found 13" ls_probe "$work/probe-libc-fifth"
+}
+
+group_lint_scopes_probe_libc_listed() {
+ls_setup
+root=$(ls_root ls-probe)
 cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-libc-planted"
 sed -i.bak 's|std::env::var("X"); // PLANT clippy::disallowed_methods std::env::var$|std::env::var("X"); // PLANT clippy::disallowed_methods libc::getenv|' \
     "$work/probe-libc-planted/src/environment.rs"
@@ -8183,6 +8216,51 @@ cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-libc-missing"
 grep -v 'path = "libc::unsetenv"' clippy.toml >"$work/probe-libc-missing/clippy.toml"
 expect_red_because "lint-scopes: a resolved-only libc entry missing from the config is red" \
     "resolved-only path libc::unsetenv has no config entry" ls_probe "$work/probe-libc-missing"
+}
+
+# ADR-0217 D6: the entry meter's three starts planted, and `scratch`, which no
+# probe can name, resolved-only.
+group_lint_scopes_probe_meter() {
+ls_setup
+root=$(ls_root ls-probe)
+cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-meter-unplanted"
+sed -i.bak '/pub fn limited/,/^}/d' "$work/probe-meter-unplanted/src/meters.rs"
+expect_red_because "lint-scopes: an entry meter start without a plant is red" \
+    "config path inf_doc::path::EntryMeter::with_limit has no exact-path plant" \
+    ls_probe "$work/probe-meter-unplanted"
+cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-meter-misspelled"
+sed 's|path = "inf_doc::path::EntryMeter::scratch"|path = "inf_doc::path::EntryMeter::scratchx"|' \
+    clippy.toml >"$work/probe-meter-misspelled/clippy.toml"
+expect_red_because "lint-scopes: an entry meter entry that does not resolve is red" \
+    'unresolved config entry: `inf_doc::path::EntryMeter::scratchx`' \
+    ls_probe "$work/probe-meter-misspelled"
+expect_output "lint-scopes: ... and scratch's own entry is missing" \
+    "resolved-only path inf_doc::path::EntryMeter::scratch has no config entry" \
+    ls_probe "$work/probe-meter-misspelled"
+}
+
+ls_arch_probe() { # <name> <entry fields>: the production config plus one entry
+    cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/$1"
+    awk -v row="    { $2 }," '{ print } $0 == "disallowed-methods = [" { print row }' clippy.toml \
+        >"$work/$1/clippy.toml"
+}
+ls_discloses() { # <probe> <pattern>: green, and the verdict names the pattern
+    local out
+    out=$(ls_probe "$1" 2>&1) || { printf '%s\n' "$out"; return 1; }
+    printf '%s\n' "$out"
+    grep -q -- "$2" <<<"$out"
+}
+# The architecture cases' probe target, and the other leg's.
+ls_arch_setup() {
+root=$(ls_root ls-probe)
+# shellcheck source=probe-target.sh
+. "$SCRIPT_DIR/probe-target.sh"
+probe_target || { echo "selftest: the probe's target architecture is unknown" >&2; exit 2; }
+LS_ARCH=$PROBE_ARCH
+LS_OTHER=
+for ls_a in $PROBE_LEG_ARCHES; do
+    if [ "$ls_a" != "$LS_ARCH" ]; then LS_OTHER=$ls_a && break; fi
+done
 }
 
 group_lint_scopes_probe_arch() {
@@ -8229,29 +8307,18 @@ expect_red_because "probe-target: a host arch uname -m disagrees with is red" \
     "aarch64, which disagrees with uname -m (x86_64)" pt_run x86_64 arm64e-apple-darwin aarch64
 expect_red_because "probe-target: a target rustc names no arch for is red" \
     "names no target_arch for target 'no-such-target'" pt_run arm64 arm64e-apple-darwin aarch64 no-such-target
-probe_target || { echo "selftest: the probe's target architecture is unknown" >&2; exit 2; }
-LS_ARCH=$PROBE_ARCH
-LS_OTHER=
-for ls_a in $PROBE_LEG_ARCHES; do
-    if [ "$ls_a" != "$LS_ARCH" ]; then LS_OTHER=$ls_a && break; fi
-done
-ls_arch_probe() { # <name> <entry fields>: the production config plus one entry
-    cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/$1"
-    awk -v row="    { $2 }," '{ print } $0 == "disallowed-methods = [" { print row }' clippy.toml \
-        >"$work/$1/clippy.toml"
-}
-ls_discloses() { # <probe> <pattern>: green, and the verdict names the pattern
-    local out
-    out=$(ls_probe "$1" 2>&1) || { printf '%s\n' "$out"; return 1; }
-    printf '%s\n' "$out"
-    grep -q -- "$2" <<<"$out"
-}
+ls_arch_setup
 ls_arch_probe probe-arch-own "path = \"core::arch::$LS_ARCH::_no_such_intrinsic\", reason = \"plant\""
 expect_red_because "lint-scopes: an unresolved entry under the probe target's own architecture is red" \
     "unresolved config entry: \`core::arch::$LS_ARCH::_no_such_intrinsic\`" ls_probe "$work/probe-arch-own"
 ls_arch_probe probe-arch-typo 'path = "core::arch::x86_46::_rdtsc", reason = "plant"'
 expect_red_because "lint-scopes: an entry under a module no leg compiles for is red on every leg" \
     'unresolved config entry: `core::arch::x86_46::_rdtsc`' ls_probe "$work/probe-arch-typo"
+}
+
+group_lint_scopes_probe_arch_foreign() {
+ls_setup
+ls_arch_setup
 ls_arch_probe probe-arch-other "path = \"core::arch::$LS_OTHER::_no_such_intrinsic\", reason = \"plant\""
 expect green "lint-scopes: an entry under the other leg's architecture is disclosed, not red" \
     ls_discloses "$work/probe-arch-other" \
@@ -8455,6 +8522,11 @@ cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-containers-backing"
 sed -i.bak '/reason = "container: capped-backing"/d' "$work/probe-containers-backing/src/containers.rs"
 expect_red_because "lint-scopes: the backing without its one allow draws on its field" \
     "control drew \[('clippy::disallowed_types', 'std::collections::VecDeque')\]" ls_probe "$work/probe-containers-backing"
+}
+
+group_lint_scopes_container_spans() {
+ls_setup
+root=$(ls_root ls-probe)
 cp -R "$SCRIPT_DIR/lint-scope-probe" "$work/probe-containers-one-span"
 sed -i.bak 's|(std::collections::VecDeque<u8>, std::collections::VecDeque<u8>)|(std::collections::VecDeque<u8>, u8)|; s|pair.1.capacity()|usize::from(pair.1)|' "$work/probe-containers-one-span/src/containers.rs"
 expect_red_because "lint-scopes: a two-span plant over a line that holds one container" \

@@ -64,7 +64,14 @@ def listing(path):
 # a probe that names no third-party crate cannot plant (A1.1, a deviation from
 # ADR-0106 D7.5), are each in the config and resolve, and no plant names one.
 # A fifth libc environment entry has no plant, so it is red as any other.
-RESOLVED_ONLY = {"libc::getenv", "libc::setenv", "libc::unsetenv", "libc::putenv"}
+# ADR-0217 D6: the entry meter's `scratch` is crate-private, so no probe names
+# it either; its entry must be in the config and resolve.
+RESOLVED_ONLY = {"libc::getenv", "libc::setenv", "libc::unsetenv", "libc::putenv",
+                 "inf_doc::path::EntryMeter::scratch"}
+
+
+def meter(path):
+    return path.startswith("inf_doc::path::EntryMeter::")
 
 
 def environment(path):
@@ -87,10 +94,12 @@ for key in ("disallowed-methods", "disallowed-types", "await-holding-invalid-typ
 # lint matches the outermost type of a live local, so each is listed and
 # each lands with its own plant (the lint-scopes gate requires the entry for
 # every public type of `bounded` with a lifetime parameter). A whole
-# directory listing is an `inf_log::` method of its own family (ADR-0202 D7).
+# directory listing is an `inf_log::` method of its own family (ADR-0202 D7),
+# and a start of the entry meter an `EntryMeter` method of its (ADR-0217 D6).
 CENSUS = (("disallowed-methods", "disallowed_methods", filesystem, "filesystem", 37),
           ("disallowed-methods", "disallowed_methods", listing, "listing", 3),
           ("disallowed-methods", "disallowed_methods", environment, "environment", 12),
+          ("disallowed-methods", "disallowed_methods", meter, "entry meter", 4),
           ("disallowed-types", "disallowed_types", filesystem, "filesystem", 5),
           ("disallowed-types", "disallowed_types", container, "container", 3),
           ("await-holding-invalid-types", "await_holding_invalid_type", slot, "slot type", 11))
@@ -103,12 +112,13 @@ for key, lint, family, label, count in CENSUS:
     unstable = {p for p in UNSTABLE if family(p)} if lint == "disallowed_methods" else set()
     for path in sorted(unstable - set(paths)):
         errors.append(f"unstable path {path} has no config entry")
-    resolved_only = RESOLVED_ONLY if family is environment else set()
+    resolved_only = {p for p in RESOLVED_ONLY if family(p)}
     for path in sorted(resolved_only - set(paths)):
         errors.append(f"resolved-only path {path} has no config entry")
     for path in sorted(witnesses & resolved_only):
         errors.append(f"plant path {path} names a resolved-only entry: libc's four take no plant "
-                      "in a probe that names no third-party crate (ADR-0209 A1)")
+                      "in a probe that names no third-party crate (ADR-0209 A1), nor does a "
+                      "crate-private method")
     for path in sorted(set(paths) - witnesses - unstable - resolved_only):
         errors.append(f"config path {path} has no exact-path plant")
     for path in sorted(witnesses - set(paths)):
@@ -169,9 +179,10 @@ for at, codes in sorted(seen.items()):
         errors.append(f"{at}: unmarked diagnostic {sorted(codes)}")
 # nine decoder/enum, 41 stable APIs, two alias/UFCS bypasses, 11 containers,
 # 11 slot types across an await, three discarded publishes, three whole
-# listings, eight std::env functions and two of their bypasses
-if len(plants) < 90:
-    errors.append(f"{len(plants)} plants; expected at least 90")
+# listings, eight std::env functions and two of their bypasses, three entry
+# meter starts
+if len(plants) < 93:
+    errors.append(f"{len(plants)} plants; expected at least 93")
 if messages == 0:
     errors.append("clippy produced no diagnostics; the probe did not run")
 
@@ -243,7 +254,8 @@ if errors:
         print(f"lint-scopes probe: {disclosed[2:]}")
     sys.exit(1)
 print(f"lint-scopes probe OK: {len(plants)} exact lint/path plants, "
-      f"{len(controls)} clean controls; 36 stable filesystem methods, three whole listings, eight "
+      f"{len(controls)} clean controls; 36 stable filesystem methods, three whole listings, three "
+      "entry meter starts (scratch resolved-only), eight "
       f"std::env functions (four libc environment entries resolved-only), five filesystem types, "
       f"three containers and 11 slot types across an await covered{disclosed}")
 print("lint-scopes unstable probe OK: 1/1 pinned-stable refusal (E0658 fs_set_times); "

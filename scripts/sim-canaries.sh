@@ -1533,6 +1533,25 @@ ordered_rows=(
   # whatever the route, ahead of the owed replies: the plane test and the DST leg.
   "inf_canary_parse_reply_around_queue crate-test inf-server lib protocol_error_answers_after_deferred reply-order"
   "inf_canary_parse_reply_around_queue m0-capacity reply-order --close-leg protocol-order"
+  # ADR-0217 D6: the entry meter spends nothing. Each charge row of the walk
+  # reads another count, and each refused wire row answers or meets its hang
+  # bound: its witness is the row's name, which both messages carry.
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_walk_spends_what_the_reference_walker_charges entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter nested_descends_over_a_deep_chain_spend_the_walkers_count entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_refused_walk_spends_exactly_the_charges_before_its_refusal on the tape: answered"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter an_index_at_the_ceiling_answers_and_one_past_it_is_refused entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_slice_past_the_end_is_charged_the_array_at_each_arrival entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_key_search_is_charged_its_compares_by_the_block entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter an_array_selection_is_charged_the_entries_it_passes entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_limit_lowers_the_ceiling_and_never_raises_it a limit of zero"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget nested_descends_over_a_deep_chain_are_refused nested-descends"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget nested_unions_over_a_deep_nest_are_refused nested-unions"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget a_wide_key_search_reached_many_times_is_refused key-search"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget a_negative_index_reached_many_times_is_refused negative-index"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget an_empty_slice_tail_reached_many_times_is_refused slice-tail"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget the_paths_of_one_get_spend_one_meter get-paths"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget the_keys_of_one_mget_on_a_cell_spend_one_meter mget-keys"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget a_refused_write_changes_nothing refused-write"
   # ADR-0156 D3: a control post sends the worker's wake after its message.
   # Planted, it sends none, and a waiting worker sleeps with the message
   # queued.

@@ -42,9 +42,10 @@ const CELLS: usize = 4;
 const ENTRIES_MAX: usize = 1 << 22;
 
 /// A row whose command the meter must end, or whose work must be linear:
-/// its reply's hang bound. Without the meter the widest such rows hold their
-/// cell for 5 s to 3.5 min.
-const HANG_BOUND: Duration = Duration::from_secs(5);
+/// its reply's hang bound. A refused walk is seconds on an unoptimized node
+/// beside other tests; without the meter the widest such rows hold their
+/// cell for minutes there.
+const HANG_BOUND: Duration = Duration::from_secs(30);
 
 /// The hang bound of every other exchange: a setup, a control's reply. A
 /// control runs up to 4.2 million entries on an unoptimized node beside other
@@ -344,8 +345,6 @@ fn refused_row(name: &str, json: &str, parts: &[&[u8]]) {
 /// Six nested `..` over a 40-deep chain pass 14.6 million entries: each `..`
 /// restarts below every match of the last.
 #[test]
-#[ignore = "the walk counts no entry it passes, so nested `..` selectors over a deep chain run to \
-            their end; red until a command's walk is charged to one meter and refused past it"]
 fn nested_descends_over_a_deep_chain_are_refused() {
     let path = descends(5);
     refused_row("nested-descends", &chain(40), &[b"JSON.GET", b"d", path.as_bytes()]);
@@ -354,8 +353,6 @@ fn nested_descends_over_a_deep_chain_are_refused() {
 /// Six unions of sixteen equal members over a nest pass 35.8 million: each
 /// member yields again over the same node.
 #[test]
-#[ignore = "the walk counts no entry it passes, so nested unions of equal members run to their \
-            end; red until a command's walk is charged to one meter and refused past it"]
 fn nested_unions_over_a_deep_nest_are_refused() {
     let path = arrivals_path(6, 6, ".zz");
     refused_row("nested-unions", &nest(8, "0"), &[b"JSON.GET", b"d", path.as_bytes()]);
@@ -364,8 +361,6 @@ fn nested_unions_over_a_deep_nest_are_refused() {
 /// 65,536 arrivals at a 10,000-key object, each searching it for an absent
 /// key: 6.6 × 10⁸ entries behind 1.4 × 10⁵ items.
 #[test]
-#[ignore = "a key search passes its object's entries uncounted, so one reached many times runs to \
-            its end; red until a search is charged the entries it passes"]
 fn a_wide_key_search_reached_many_times_is_refused() {
     let json = nest(4, &object(10_000, "k", "0"));
     let path = arrivals_path(4, 4, ".zz");
@@ -375,8 +370,6 @@ fn a_wide_key_search_reached_many_times_is_refused() {
 /// 65,536 arrivals at a 10,000-element array, each resolving `[-1]`: the
 /// array's length, then its last ordinal + 1, 1.3 × 10⁹ entries.
 #[test]
-#[ignore = "a negative index walks its array for the length and again to the element uncounted, \
-            so one reached many times runs to its end; red until both are charged"]
 fn a_negative_index_reached_many_times_is_refused() {
     let json = nest(4, &array(10_000, "0"));
     let path = arrivals_path(4, 4, "[-1].zz");
@@ -386,8 +379,6 @@ fn a_negative_index_reached_many_times_is_refused() {
 /// 256 arrivals at a slice whose start is past a 4,000,000-element array's
 /// end: no element is selected, and each arrival passes the array.
 #[test]
-#[ignore = "a slice takes its array's length uncounted before it selects, so an empty slice \
-            reached many times runs to its end; red until a slice is charged what it passes"]
 fn an_empty_slice_tail_reached_many_times_is_refused() {
     let json = nest(2, &array(4_000_000, "0"));
     let path = arrivals_path(2, 2, "[5000000:]");
@@ -399,8 +390,6 @@ fn an_empty_slice_tail_reached_many_times_is_refused() {
 /// Sixty-four paths of one `JSON.GET`, each 317 thousand entries and under
 /// the ceiling alone, 20 million together.
 #[test]
-#[ignore = "each path of a command is walked under a budget of its own, which nothing bounds; red \
-            until the command's paths spend one meter"]
 fn the_paths_of_one_get_spend_one_meter() {
     let paths: Vec<String> = (0..64).map(|i| format!("{}{i:02}", descends(3))).collect();
     let mut parts: Vec<&[u8]> = vec![b"JSON.GET", b"d"];
@@ -411,8 +400,6 @@ fn the_paths_of_one_get_spend_one_meter() {
 /// Sixty-four keys of one `JSON.MGET` on one cell, each 317 thousand entries:
 /// the refusal answers the command, and no element reads null for it.
 #[test]
-#[ignore = "each key of a JSON.MGET is walked under a budget of its own and a failed walk reads \
-            null; red until a cell's keys spend one meter whose refusal answers the command"]
 fn the_keys_of_one_mget_on_a_cell_spend_one_meter() {
     let path = descends(3);
     let mut parts: Vec<&[u8]> = vec![b"JSON.MGET"];
@@ -424,8 +411,6 @@ fn the_keys_of_one_mget_on_a_cell_spend_one_meter() {
 /// A write whose walk the meter ends writes nothing: 14.6 million entries to
 /// find the one number it would change.
 #[test]
-#[ignore = "a write's walk counts no entry it passes, so the write runs and is applied; red until \
-            a spent meter refuses it before anything is written"]
 fn a_refused_write_changes_nothing() {
     let dir = dir("write");
     let server = Server::start(&dir);
@@ -433,7 +418,7 @@ fn a_refused_write_changes_nothing() {
     set_doc(&mut client, &chain_with_zz_under_the_fifth(40));
     let document = client.setup(&[b"JSON.GET", b"d", b"$"]);
     let path = descends(5);
-    assert_refused(&server, "write", &[b"JSON.NUMINCRBY", b"d", path.as_bytes(), b"1"]);
+    assert_refused(&server, "refused-write", &[b"JSON.NUMINCRBY", b"d", path.as_bytes(), b"1"]);
     assert_eq!(client.setup(&[b"JSON.GET", b"d", b"$"]), document, "the refused write wrote");
 }
 

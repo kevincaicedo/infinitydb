@@ -7,11 +7,16 @@
 //! RedisJSON reply parity for these shapes is S21's (oracle-pending, the
 //! recorded blocker); this suite pins *our* frozen semantics.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
+
 use inf_alloc::arena::{Arena, ArenaConfig};
 use inf_doc::model::{self, Value};
 use inf_doc::path::{
-    self, EvalLimits, EvalStep, Matches, Member, PathAst, Segment, SliceSpec, compile, eval,
-    eval_budgeted, eval_visit, resolve,
+    self, EntryMeter, EvalError, EvalLimits, EvalStep, Matches, Member, PathAst, PathProgram,
+    Segment, SliceSpec, compile, eval_budgeted, eval_visit, resolve,
 };
 use inf_doc::{ArenaDoc, DocValue, TapeDoc};
 use proptest::prelude::*;
@@ -146,6 +151,15 @@ fn ref_slice_indices(spec: &SliceSpec, len: i64) -> Vec<i64> {
 
 // ---------------------------------------------------------------------
 // Harness helpers.
+
+/// One evaluation under a command's whole ceiling.
+fn eval(
+    program: &PathProgram,
+    root: DocValue<'_>,
+    limits: &EvalLimits,
+) -> Result<Matches, EvalError> {
+    path::eval(program, root, limits, &mut EntryMeter::new())
+}
 
 fn matches_as_vecs(matches: &Matches) -> Vec<Vec<u32>> {
     matches.iter().map(|s| s.to_vec()).collect()

@@ -13,13 +13,17 @@
 //!
 //! Entries are counted by hand: 1 for each child `[*]` passes, a key search's
 //! entries up to the key or all of them, an index's ordinal + 1.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
 #![cfg(feature = "doc")]
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use inf_doc::apply::{ApplyOp, apply};
-use inf_doc::path::{EvalLimits, compile};
+use inf_doc::path::{EntryMeter, EvalLimits, compile};
 use inf_doc::{CanonicalDoc, DocLimits, HEADER_LEN, JsonParser, TapeDoc};
 use inf_foundation::time::Nanos;
 use inf_store::{
@@ -111,7 +115,14 @@ fn edit(ks: &mut Keyspace, path: &str, program: &str, op: &ApplyOp<'_>) -> bool 
     let frozen = ks.db_mut(0).json_freeze(KEY, NOW).expect("a document").expect("live");
     let doc = TapeDoc::from_validated_bytes(&frozen);
     let program = compile(program.as_bytes()).expect("path compiles");
-    let Ok(outcome) = apply(&doc, &program, op, &EvalLimits::default(), DocLimits::FORMAT) else {
+    let Ok(outcome) = apply(
+        &doc,
+        &program,
+        op,
+        &EvalLimits::default(),
+        DocLimits::FORMAT,
+        &mut EntryMeter::new(),
+    ) else {
         return false;
     };
     let Some(document) = outcome.document else { return false };

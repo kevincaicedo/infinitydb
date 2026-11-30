@@ -1033,6 +1033,14 @@ impl<'a> ArrRef<'a> {
         Some(deref(self.arena, slot))
     }
 
+    /// The element at `ordinal` and the entries the tape's walk passes to it:
+    /// its ordinal + 1, or every element's when it has none.
+    pub(crate) fn index_within(&self, ordinal: u64) -> (Option<crate::cursor::DocValue<'a>>, u64) {
+        let count = u64::from(self.count);
+        let value = usize::try_from(ordinal).ok().and_then(|i| self.index(i));
+        (value, ordinal.saturating_add(1).min(count))
+    }
+
     pub fn iter(&self) -> ArrIter<'a> {
         ArrIter { arr: *self, idx: 0 }
     }
