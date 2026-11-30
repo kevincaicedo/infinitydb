@@ -61,8 +61,10 @@ pub(crate) fn merge_value(t_body: &[u8], t_at: usize, patch: &[u8], out: &mut Ve
     }
     let mut stack: Vec<Frame> = Vec::new();
     let hdr_at = open_object(out);
+    #[allow(clippy::disallowed_methods, reason = "raw: a site the merge reads")]
     let p_end = skip_value(patch, 0);
     if t_body[t_at] == TAG_OBJ {
+        #[allow(clippy::disallowed_methods, reason = "raw: a site the merge reads")]
         let t_end = skip_value(t_body, t_at);
         stack.push(Frame::Merge {
             t_start: t_at + 4,
@@ -83,6 +85,7 @@ pub(crate) fn merge_value(t_body: &[u8], t_at: usize, patch: &[u8], out: &mut Ve
 /// `MergePatch` against an **absent** target (ADR-0042 D6): object
 /// patches merge into `{}` (nulls stripped through object chains);
 /// everything else is literal. Appends canonical body bytes to `out`.
+#[allow(clippy::disallowed_methods, reason = "raw: the request's own operand, once a command")]
 pub(crate) fn merge_absent(patch: &[u8], out: &mut Vec<u8>) {
     if patch[0] != TAG_OBJ {
         out.extend_from_slice(patch);
@@ -106,6 +109,7 @@ fn run(t_body: &[u8], patch: &[u8], out: &mut Vec<u8>, stack: &mut Vec<Frame>) {
                     continue;
                 }
                 let (_, val_at) = entry_key(patch, p_off);
+                #[allow(clippy::disallowed_methods, reason = "raw: a site the merge reads")]
                 let val_end = skip_value(patch, val_at);
                 stack[top] = Frame::Strip { p_off: val_end, p_end, hdr_at };
                 match patch[val_at] {
@@ -147,6 +151,7 @@ fn run(t_body: &[u8], patch: &[u8], out: &mut Vec<u8>, stack: &mut Vec<Frame>) {
                         continue;
                     }
                     let (key, val_at) = entry_key(t_body, t_off);
+                    #[allow(clippy::disallowed_methods, reason = "raw: a site the merge reads")]
                     let val_end = skip_value(t_body, val_at);
                     stack[top] = Frame::Merge {
                         t_start,
@@ -200,6 +205,7 @@ fn run(t_body: &[u8], patch: &[u8], out: &mut Vec<u8>, stack: &mut Vec<Frame>) {
                         continue;
                     }
                     let (key, val_at) = entry_key(patch, p_off);
+                    #[allow(clippy::disallowed_methods, reason = "raw: a site the merge reads")]
                     let val_end = skip_value(patch, val_at);
                     stack[top] = Frame::Merge {
                         t_start,
@@ -252,6 +258,7 @@ fn close_object(out: &mut [u8], hdr_at: usize) {
 
 /// Key bytes + value offset of the object entry at `off` (validated
 /// object bodies hold a string key at every entry position).
+#[allow(clippy::disallowed_methods, reason = "raw: a site the merge reads")]
 fn entry_key(body: &[u8], off: usize) -> (&[u8], usize) {
     match read_value(body, Dict::empty(), off) {
         (ValueRef::Str(s), val_at) => (s.as_bytes(), val_at),
@@ -261,6 +268,7 @@ fn entry_key(body: &[u8], off: usize) -> (&[u8], usize) {
 
 /// First entry of the object body `[start, end)` whose key equals `key`
 /// → its value's byte extents (canonical bodies hold each key once).
+#[allow(clippy::disallowed_methods, reason = "raw: a site the merge reads")]
 fn find_member(body: &[u8], start: usize, end: usize, key: &[u8]) -> Option<(usize, usize)> {
     let mut off = start;
     while off < end {

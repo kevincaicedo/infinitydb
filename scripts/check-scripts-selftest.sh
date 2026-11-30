@@ -2727,6 +2727,153 @@ fx_walk_lock "refusal-text: a listed file the gate cannot read fails the gate" \
     "$root" crates/inf-server/src/z.rs '' 'pub const E: &str = "ERR planted limit reached";' $REFUSAL
 }
 
+# ---------------------------------------------------------------- raw tier
+group_raw_tier() {
+# ADR-0217 D8: the raw tier's lint list is complete, its allows sit where the
+# table says, and a string's text has one sink. Each fixture is the tree's own
+# inf-doc sources, the encoder's file and clippy.toml, with one plant.
+RAWTIER=./scripts/check-raw-tier.sh
+raw_fixture() {
+    local name=$1 root
+    [ -n "$name" ] && [ -n "$work" ] || { echo "raw_fixture: empty name or work dir" >&2; exit 2; }
+    root="$work/$name"
+    [ -e "$root" ] && rm -rf "$root"
+    mkdir -p "$root/crates/inf-doc" "$root/crates/inf-store/src" "$root/bins/fake/src"
+    cp -R crates/inf-doc/src "$root/crates/inf-doc/src"
+    cp crates/inf-store/src/index_key.rs "$root/crates/inf-store/src/index_key.rs"
+    cp clippy.toml "$root/clippy.toml"
+    echo "$root"
+}
+raw_run() { env INF_CHECK_ROOT="$1" $RAWTIER; }
+# A plant is one line appended to a file of the fixture, or one line replaced
+# (a plant that replaces nothing would read green for the wrong reason).
+raw_append() {
+    local root=$1 file=$2
+    shift 2
+    printf '%s\n' "$@" >>"$root/$file"
+}
+raw_replace() {
+    local root=$1 file=$2 from=$3 to=$4
+    grep -qF -- "$from" "$root/$file" || { echo "raw_replace: '$from' is not in $file" >&2; exit 2; }
+    python3 -B - "$root/$file" "$from" "$to" <<'PY'
+import sys
+path, old, new = sys.argv[1:]
+text = open(path, encoding="utf-8").read()
+open(path, "w", encoding="utf-8").write(text.replace(old, new, 1))
+PY
+}
+
+root=$(raw_fixture rawclean)
+expect green "raw-tier: the tree's own sources" raw_run "$root"
+expect_output "raw-tier: the scope line discloses the scan" "functions of tape, arena, cursor listed" raw_run "$root"
+raw_append "$root" crates/inf-doc/src/lib.rs '// impl StrSink for Comment, use inf_doc::StrSink as Other;' \
+    'pub const TEXT: &str = "impl StrSink for Text";' '#[cfg(test)]' 'mod probe { pub(crate) fn unlisted() {} }'
+expect green "raw-tier: a comment, a string and a file outside the tiers are no site" raw_run "$root"
+
+root=$(raw_fixture rawunlisted)
+raw_append "$root" crates/inf-doc/src/tape.rs 'pub(crate) fn unlisted(body: &[u8]) -> u8 { body[0] }'
+expect_red_because "raw-tier: an unlisted pub(crate) fn in tape.rs" \
+    "\`inf_doc::tape::unlisted\` is a raw-tier function with no" raw_run "$root"
+root=$(raw_fixture rawsuper)
+raw_append "$root" crates/inf-doc/src/arena.rs "impl<'a> ObjRef<'a> { pub(super) fn first(&self) -> u32 { self.count } }"
+expect_red_because "raw-tier: an unlisted pub(super) method in arena.rs" \
+    "\`inf_doc::arena::ObjRef::first\` is a raw-tier function with no" raw_run "$root"
+root=$(raw_fixture rawconst)
+raw_append "$root" crates/inf-doc/src/cursor.rs 'mod inner { pub(in crate::cursor) const fn zero() -> u8 { 0 } }'
+expect_red_because "raw-tier: an unlisted pub(in) const fn of a nested module" \
+    "\`inf_doc::cursor::inner::zero\` is a raw-tier function with no" raw_run "$root"
+root=$(raw_fixture rawtest)
+raw_append "$root" crates/inf-doc/src/tape.rs '#[cfg(any(test, fuzzing))]' 'pub(crate) fn tallied() -> u8 { 0 }'
+expect green "raw-tier: a function for tests and the fuzz crate alone needs no entry" raw_run "$root"
+root=$(raw_fixture rawfeature)
+raw_append "$root" crates/inf-doc/src/tape.rs '#[cfg(feature = "doc-intern-keys")]' 'pub(crate) fn gated() -> u8 { 0 }'
+expect_red_because "raw-tier: a feature-gated function cannot be listed" "\`gated\` is behind a feature" raw_run "$root"
+root=$(raw_fixture rawdropped)
+raw_replace "$root" clippy.toml 'inf_doc::tape::skip_value' 'inf_doc::tape::skip_gone'
+expect_red_because "raw-tier: an entry dropped from clippy.toml" \
+    "\`inf_doc::tape::skip_value\` is a raw-tier function with no" raw_run "$root"
+expect_red_because "raw-tier: an entry that names nothing" \
+    "\`inf_doc::tape::skip_gone\` names no raw-tier function" raw_run "$root"
+root=$(raw_fixture rawbody)
+raw_replace "$root" crates/inf-doc/src/tape.rs "pub(crate) fn body(&self) -> &'a [u8] {" "pub fn body(&self) -> &'a [u8] {"
+expect_red_because "raw-tier: a public TapeDoc::body" "TapeDoc::body is no restricted function" raw_run "$root"
+
+root=$(raw_fixture rawfield)
+raw_replace "$root" crates/inf-doc/src/tape.rs "    entries: &'a [u8]," "    pub(crate) entries: &'a [u8],"
+expect_red_because "raw-tier: a visible field of a borrowing type" \
+    "\`ObjRef\` borrows document bytes and has a visible field" raw_run "$root"
+root=$(raw_fixture rawtuple)
+raw_replace "$root" crates/inf-doc/src/tape.rs "struct DocStr<'a>(&'a [u8]);" "struct DocStr<'a>(pub(crate) &'a [u8]);"
+expect_red_because "raw-tier: a visible tuple field" \
+    "\`DocStr\` borrows document bytes and has a visible field" raw_run "$root"
+root=$(raw_fixture rawderive)
+raw_replace "$root" crates/inf-doc/src/tape.rs "#[derive(Copy, Clone, Debug)]
+pub(crate) struct DocStr" "#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DocStr"
+expect_red_because "raw-tier: DocStr with an operator compare" "\`DocStr\` derives Eq, PartialEq" raw_run "$root"
+root=$(raw_fixture rawhash)
+raw_replace "$root" crates/inf-doc/src/cursor.rs "#[derive(Copy, Clone)]
+pub struct MatchStr" "#[derive(Copy, Clone, Hash)]
+pub struct MatchStr"
+expect_red_because "raw-tier: a view that hashes" "\`MatchStr\` derives Hash" raw_run "$root"
+
+root=$(raw_fixture rawallow)
+raw_replace "$root" crates/inf-doc/src/path/eval.rs "fn advance<'a>(" \
+    '#[allow(clippy::disallowed_methods, reason = "raw: one more")]
+fn advance<'"'"'a>('
+expect_red_because "raw-tier: an allow at a place the table does not name" \
+    "a \`raw:\` allow at path/eval.rs::advance" raw_run "$root"
+root=$(raw_fixture rawmod)
+raw_replace "$root" crates/inf-doc/src/lib.rs "mod merge;" \
+    '#[allow(clippy::disallowed_methods, reason = "raw: a whole file")]
+mod merge;'
+expect_red_because "raw-tier: a whole file the table does not name" "a \`raw:\` allow at merge.rs," raw_run "$root"
+root=$(raw_fixture rawother)
+raw_append "$root" bins/fake/src/main.rs '#[allow(clippy::disallowed_methods, reason = "raw: elsewhere")]' 'fn main() {}'
+expect_red_because "raw-tier: an allow outside inf-doc" "a \`raw:\` allow at bins/fake/src/main.rs::main" raw_run "$root"
+root=$(raw_fixture rawstale)
+raw_replace "$root" crates/inf-doc/src/json.rs 'reason = "raw: ' 'reason = "boot: '
+expect_red_because "raw-tier: a row of the table that holds no allow" "ALLOWED: json.rs::" raw_run "$root"
+
+root=$(raw_fixture rawsink)
+raw_append "$root" bins/fake/src/main.rs 'struct Hold; impl StrSink for Hold { type Out = (); fn take(&mut self, _: &str) {} }'
+expect_red_because "raw-tier: a second StrSink impl" "\`impl StrSink for Hold\`" raw_run "$root"
+root=$(raw_fixture rawsinkpath)
+raw_append "$root" bins/fake/src/main.rs "struct Hold<'a>(&'a str);" \
+    "impl<'a> inf_doc::cursor::StrSink" "    for Hold<'a> { type Out = (); fn take(&mut self, _: &str) {} }"
+expect_red_because "raw-tier: a path-qualified StrSink impl over two lines" "\`impl StrSink for Hold\`" raw_run "$root"
+root=$(raw_fixture rawsinkrename)
+raw_append "$root" bins/fake/src/main.rs 'use inf_doc::StrSink as Sink;'
+expect_red_because "raw-tier: a renamed StrSink" "\`StrSink as\`" raw_run "$root"
+root=$(raw_fixture rawsinkreexport)
+raw_append "$root" bins/fake/src/main.rs 'pub use inf_doc::{MatchStr, StrSink as _};'
+expect_red_because "raw-tier: a StrSink re-exported under no name" "\`StrSink as\`" raw_run "$root"
+root=$(raw_fixture rawsinkfuzz)
+mkdir -p "$root/crates/fake/fuzz/fuzz_targets"
+raw_append "$root" crates/fake/fuzz/fuzz_targets/t.rs 'impl inf_doc::StrSink for Hold { type Out = (); fn take(&mut self, _: &str) {} }'
+expect_red_because "raw-tier: a StrSink impl in a fuzz crate" "crates/fake/fuzz/fuzz_targets/t.rs:1: \`impl StrSink" raw_run "$root"
+root=$(raw_fixture rawsinktwice)
+raw_append "$root" crates/inf-store/src/index_key.rs 'impl StrSink for IndexKeySink { type Out = (); fn take(&mut self, _: &str) {} }'
+expect_red_because "raw-tier: the encoder's impl written twice" "is written twice" raw_run "$root"
+root=$(raw_fixture rawsinkgone)
+raw_replace "$root" crates/inf-store/src/index_key.rs "impl StrSink for IndexKeySink" "impl Encode for IndexKeySink"
+expect_red_because "raw-tier: the encoder's impl gone" "\`impl StrSink for IndexKeySink\` is gone" raw_run "$root"
+root=$(raw_fixture rawsinkprod)
+raw_replace "$root" crates/inf-doc/src/path/eval.rs "    impl StrSink for CountingSink {" "    impl Other for CountingSink {"
+raw_append "$root" crates/inf-doc/src/path/eval.rs 'impl StrSink for CountingSink { type Out = (); fn take(&mut self, _: &str) {} }'
+expect_red_because "raw-tier: the test sink in production code" "the test sink is outside a test module" raw_run "$root"
+
+root=$(raw_fixture rawnotier)
+mv "$root/crates/inf-doc/src/cursor.rs" "$root/cursor.rs.away"
+expect_red_because "raw-tier: a missing tier is a scope error" "RAW-TIER SCOPE ERROR: crates/inf-doc/src/cursor.rs is missing" raw_run "$root"
+root=$(raw_fixture rawnoconfig)
+mv "$root/clippy.toml" "$root/clippy.toml.away"
+expect_red_because "raw-tier: a missing clippy.toml is a scope error" "RAW-TIER SCOPE ERROR: clippy.toml is missing" raw_run "$root"
+root=$(raw_fixture rawlocked)
+fx_walk_lock "raw-tier: a directory the walk cannot read fails the gate" "RAW-TIER SCOPE ERROR" \
+    "$root" bins/fake/src/locked bad.rs 'use inf_doc::StrSink as Sink;' $RAWTIER
+}
+
 # ---------------------------------------------------------------- run-sweep
 group_run_sweep() {
 # A stub simulator driven by env: which shard exits non-zero, which shard
@@ -6946,6 +7093,46 @@ ls_case green "boot statement over a meter fixture" 'pub fn f() {
 }'
 ls_api_diag inf_doc::path::EntryMeter::replay 2
 expect red "lint-scopes: a boot allow cannot hide a meter start" ls_api_run
+# ADR-0217 D8: a raw-tier read is allowed only under `raw:`, on a statement, a
+# function or a declared module, and `raw:` admits no other API.
+ls_case green "raw function fixture" '#[allow(clippy::disallowed_methods, reason = "raw: one pass a command")]
+pub fn f() {
+    let _ = skip_value(body, 0);
+}'
+ls_api_diag inf_doc::tape::skip_value 2
+expect green "lint-scopes: a raw read under raw" ls_api_run
+ls_api_diag std::fs::read 2
+expect red "lint-scopes: a raw allow cannot hide a filesystem call" ls_api_run
+ls_api_diag inf_doc::path::EntryMeter::new 2
+expect red "lint-scopes: a raw allow cannot hide a meter start" ls_api_run
+ls_case green "boot statement over a raw read fixture" 'pub fn f() {
+    #[allow(clippy::disallowed_methods, reason = "boot: a read at boot")]
+    let _ = skip_value(body, 0);
+}'
+for raw_path in inf_doc::tape::skip_value inf_doc::arena::deref inf_doc::cursor::ObjCursor::iter; do
+    ls_api_diag "$raw_path" 2
+    expect red "lint-scopes: a boot allow cannot hide $raw_path" ls_api_run
+done
+ls_case red "a raw allow on an inline module" '#[allow(clippy::disallowed_methods, reason = "raw: one pass a command")]
+mod inner {
+    pub fn f() {}
+}'
+ls_case red "a meter allow on a function" '#[allow(clippy::disallowed_methods, reason = "meter: one a command")]
+pub fn f() {}'
+ls_case red "a listing allow on a declared module" '#[allow(clippy::disallowed_methods, reason = "listing: ckpt/: a fixture bound")]
+pub mod tier;'
+ls_case green "raw on a declared module" '#[allow(clippy::disallowed_methods, reason = "raw: the tier itself")]
+pub mod tier;
+pub fn f() {
+    let _ = skip_value(body, 0);
+}'
+printf '%s\n' 'pub fn g() {' '    let _ = skip_value(body, 0);' '}' >"$root/crates/fake/src/tier.rs"
+ls_api_diag inf_doc::tape::skip_value 2
+expect red "lint-scopes: a module's raw allow does not cover the file that declares it" ls_api_run
+sed -i.bak 's|crates/fake/src/lib.rs|crates/fake/src/tier.rs|; s|"line_start": [0-9]*|"line_start": 2|' "$root/api.json"
+expect green "lint-scopes: a module's raw allow covers the declared file" ls_api_run
+sed -i.bak 's|inf_doc::tape::skip_value|std::fs::read|' "$root/api.json"
+expect red "lint-scopes: a module's raw allow hides no filesystem call of its file" ls_api_run
 for group in clippy::pedantic clippy::restriction clippy::style clippy::all warnings; do
     ls_case red "group suppression $group" "#[allow($group)]
 pub fn f() {}"

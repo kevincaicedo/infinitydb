@@ -41,8 +41,10 @@
 )]
 
 pub mod apply;
+#[allow(clippy::disallowed_methods, reason = "raw: the tier itself")]
 pub mod arena;
 mod build;
+#[allow(clippy::disallowed_methods, reason = "raw: the tier itself")]
 pub mod cursor;
 pub mod delta;
 // The ADR-0049 audited unsafe region: reserve-once/write-unchecked emit
@@ -53,13 +55,19 @@ mod emit;
 mod error;
 mod header;
 #[cfg(feature = "doc-intern-keys")]
+#[allow(clippy::disallowed_methods, reason = "raw: one pass over one body a transform")]
 pub mod intern;
 pub mod json;
 pub mod limits;
 mod merge;
 #[cfg(any(test, fuzzing, feature = "test-support"))]
+#[allow(clippy::disallowed_methods, reason = "raw: the test model decodes a whole value")]
 pub mod model;
 pub mod path;
+#[allow(
+    clippy::disallowed_methods,
+    reason = "raw: whole documents, or bytes charged as they are written"
+)]
 pub mod ser;
 // The serializer as it stood before the resumable walk, and the tests that
 // hold the walk to it: test-only files, declared here so every gate that
@@ -70,6 +78,7 @@ mod ser_frozen;
 #[allow(clippy::disallowed_methods, reason = "test-only: raw values and their own meter")]
 #[cfg(test)]
 mod ser_tests;
+#[allow(clippy::disallowed_methods, reason = "raw: the tier itself")]
 pub mod tape;
 
 pub use apply::{

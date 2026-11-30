@@ -75,6 +75,7 @@ use crate::limits::{ESCAPE_BYTES_MAX, I64_TEXT_BYTES_MAX};
 use crate::path::{EntryMeter, blocks_of};
 use crate::tape::{Dict, TapeDoc};
 
+#[allow(clippy::disallowed_methods, reason = "raw: an owned document, under its own step budget")]
 mod step;
 
 use step::{Bytes, Emitter, Opener, Unbounded};

@@ -172,6 +172,7 @@ pub(crate) fn blocks_of(bytes: usize) -> u64 {
 
 /// `Child(key)`: the entry's ordinal beside its value, each entry the search
 /// passes charged with its compare.
+#[allow(clippy::disallowed_methods, reason = "raw: the search charges each entry it passes")]
 fn select_child<'a>(
     object: MatchObj<'a>,
     key: &[u8],
@@ -361,6 +362,10 @@ impl<'a> Recorder<'a> for Placed<'a> {
 }
 
 #[cfg(debug_assertions)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "raw: the re-run's identities, O(1) and reading no entry"
+)]
 fn assert_same_values(kept: &[MatchValue<'_>], again: &[MatchValue<'_>]) {
     debug_assert_eq!(kept.len(), again.len(), "a re-run matches as many");
     for (value, twin) in kept.iter().zip(again) {

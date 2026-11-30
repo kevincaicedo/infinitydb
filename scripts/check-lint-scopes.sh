@@ -162,9 +162,11 @@ LINTS = {
     "too_many_lines": ("fn", ("shape:",)),
     # ADR-0202 D7: `listing:` names a whole directory listing's directory
     # and its population's bound. ADR-0217 D6: `meter:` names whose meter a
-    # start of the entry meter is.
+    # start of the entry meter is; D8: `raw:` says why a read of inf-doc's raw
+    # tier is one of its uses, on a statement, a function or a declared module
+    # (its whole file), where check-raw-tier.sh's table says.
     "disallowed_methods": ("statement", ("clock:", "fs-seam:", "boot:", "control-thread:", "listing:",
-                                         "meter:")),
+                                         "meter:", "raw:")),
     "disallowed_types": ("item", ("fs-seam:", "boot:", "control-thread:", "container:")),
     # ADR-0144 A2: a reservation is consumed before any await; no class, so
     # no allow. clippy.toml's `await-holding-invalid-types` lists the types.
@@ -427,6 +429,16 @@ def module_declarations(path):
         test_decls.setdefault(str(path), set()).add(i)
 
 
+def declared_file(path, item):
+    """The file an out-of-line `mod x;` names, as rustc resolves it without a
+    `#[path]`, or None for any other item and for a module it cannot find."""
+    if not MOD_DECL.match(item):
+        return None
+    name = MOD_TOKEN.search(item).group(1)
+    base = path.parent if path.name in ("lib.rs", "main.rs", "mod.rs") else path.parent / path.stem
+    return next((c for c in (base / f"{name}.rs", base / name / "mod.rs") if c.is_file()), None)
+
+
 def container_names(lines):
     """(line, column, name, path), 1-based, of each banned name in the code of
     `lines` (comments, strings and char literals are not code) and of each use
@@ -565,8 +577,11 @@ def audit(path, exempt_sites):
                     if scope == "fn" and not fn:
                         errors.append(f"{site}: allow of {lint} is not on a function")
                         valid = False
-                    if scope == "statement" and (fn or ITEM.match(item)) and not (fn and why.startswith("clock:")):
-                        errors.append(f"{site}: {lint} needs a statement; only clock: permits a function")
+                    if scope == "statement" and (fn or ITEM.match(item)) and not (
+                            (fn and why.startswith(("clock:", "raw:")))
+                            or (MOD_DECL.match(item) and why.startswith("raw:"))):
+                        errors.append(f"{site}: {lint} needs a statement; only clock: and raw: permit a "
+                                      "function, only raw: a declared module")
                         valid = False
                     kind = ITEM.match(item)
                     if scope == "item" and not fn and (not kind or kind.group(2) in ("impl", "mod", "trait", "type")):
@@ -577,11 +592,15 @@ def audit(path, exempt_sites):
                     api = set(named) & API_LINTS
                     if api:
                         first = next_item_at(lines, end)
-                        last = scope_table._body_end(lines, first, statement=not bool(fn))
+                        declared = declared_file(path, item)
+                        if declared is not None:
+                            where, first, last = declared, 0, len(declared.read_text(encoding="utf-8").split("\n"))
+                        else:
+                            where, last = path, scope_table._body_end(lines, first, statement=not bool(fn))
                         if last is None or last < first:
                             errors.append(f"{site}: API allow has no narrow scope the audit can close")
                         else:
-                            api_sites.append((str(path), first + 1, last + 1, api, why.split(":", 1)[0]))
+                            api_sites.append((str(where), first + 1, last + 1, api, why.split(":", 1)[0]))
                             if "disallowed_types" in api and why.startswith("container:"):
                                 record = why.partition(":")[2].strip()
                                 key = item_key(lines, first, last)
@@ -778,8 +797,10 @@ if diagnostics:
         container = code == "disallowed_types" and path in CONTAINER_PATHS
         # ADR-0202 D7: clippy.toml's `inf_log::` entries are whole listings.
         listing = path.startswith("inf_log::")
-        # ADR-0217 D6: clippy.toml's `EntryMeter` entries are a meter's starts.
+        # ADR-0217 D6: clippy.toml's `EntryMeter` entries are a meter's starts;
+        # D8: those of the three tiers are the raw tier's reads.
         meter = path.startswith("inf_doc::path::EntryMeter::")
+        raw = path.startswith(("inf_doc::tape::", "inf_doc::arena::", "inf_doc::cursor::"))
         # ADR-0209 D3: the process environment, a named row with no class, so
         # no allow sanctions a cell production read or write of it.
         environment = path.startswith("std::env::") or path in {
@@ -797,6 +818,8 @@ if diagnostics:
             classes = {"listing"}
         elif meter:
             classes = {"meter"}
+        elif raw:
+            classes = {"raw"}
         else:
             classes = set()
         for span in d["spans"]:

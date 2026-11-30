@@ -65,7 +65,9 @@ def listing(path):
 # ADR-0106 D7.5), are each in the config and resolve, and no plant names one.
 # A fifth libc environment entry has no plant, so it is red as any other.
 # ADR-0217 D6: the entry meter's `scratch` is crate-private, so no probe names
-# it either; its entry must be in the config and resolve.
+# it either; its entry must be in the config and resolve. So must each entry
+# of inf-doc's raw tier (D8), all crate-private: check-raw-tier.sh holds that
+# list, so the census below counts none of it.
 RESOLVED_ONLY = {"libc::getenv", "libc::setenv", "libc::unsetenv", "libc::putenv",
                  "inf_doc::path::EntryMeter::scratch"}
 

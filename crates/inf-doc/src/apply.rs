@@ -268,6 +268,7 @@ impl Unapplied {
 /// Allocation-free same-width scalar patch over a plain stored tape.
 /// Only simple Child/Index paths enter; all other shapes fall through
 /// before a byte changes (ADR-0043 D1).
+#[allow(clippy::disallowed_methods, reason = "raw: the scalar probe, one simple path a command")]
 pub fn patch_scalar_in_place(
     idoc: &mut [u8],
     program: &PathProgram,
@@ -333,6 +334,7 @@ fn locate_simple<'a>(body: &[u8], steps: impl Iterator<Item = SimpleStep<'a>>) -
     Some(at)
 }
 
+#[allow(clippy::disallowed_methods, reason = "raw: the scalar probe, one simple path a command")]
 fn locate_child(body: &[u8], at: usize, key: &[u8]) -> Option<usize> {
     if body[at] != TAG_OBJ {
         return None;
@@ -416,6 +418,7 @@ pub fn apply(
         return Err(ApplyError::RootDelete);
     }
     debug_assert!(doc.is_plain(), "apply requires the plain canonical form (ADR-0038 D3)");
+    #[allow(clippy::disallowed_methods, reason = "raw: a slice, for the two one-pass uses below")]
     let body = doc.body();
     let matches = eval_located(program, doc.root(), limits, meter)?.matches;
     let canon = matches.canonical();
@@ -435,6 +438,7 @@ pub fn apply(
     }
     check_depth(&kept, op, doc_limits.depth_max())?;
     let bytes = build_output(body, &kept, doc_limits.body_bytes_max())?;
+    #[allow(clippy::disallowed_methods, reason = "raw: O(1), it wraps the bytes it is given")]
     let document = CanonicalDoc::emitted(bytes);
     Ok(ApplyOutcome { document: Some(document), results, applied })
 }
@@ -443,6 +447,7 @@ pub fn apply(
 /// containers plus the nesting its op writes pass `depth_max` (ADR-0169
 /// D3). Only kept edits count, so a superseded descendant cannot refuse an
 /// output that never contains it; the operand is walked once per command.
+#[allow(clippy::disallowed_methods, reason = "raw: the request's own operand, once a command")]
 fn check_depth(kept: &[Edit], op: &ApplyOp<'_>, depth_max: usize) -> Result<(), ApplyError> {
     let below = match op.written() {
         Written::WithinPreImage => return Ok(()),
@@ -464,6 +469,7 @@ fn check_depth(kept: &[Edit], op: &ApplyOp<'_>, depth_max: usize) -> Result<(), 
 /// ADR-0169 D3), and a combined operand past the u24/document ceiling is
 /// `TooLarge`. The command layer calls it while the operands parse, ahead
 /// of path compile and key lookup.
+#[allow(clippy::disallowed_methods, reason = "raw: the request's own operand, once a command")]
 pub fn array_operand(fragments: &[&[u8]]) -> Result<Vec<u8>, ApplyError> {
     debug_assert!(!fragments.is_empty(), "command arity guarantees at least one value");
     if fragments.iter().any(|fragment| nesting_depth(fragment) >= DEPTH_MAX) {
@@ -488,6 +494,7 @@ pub fn array_operand(fragments: &[&[u8]]) -> Result<Vec<u8>, ApplyError> {
 /// (header + body), ready for `json_set`. The receipt rests on a
 /// canonical patch (ADR-0169 D4's trusted input): its nesting equals the
 /// patch's.
+#[allow(clippy::disallowed_methods, reason = "raw: O(1), it wraps the bytes it is given")]
 pub fn merge_absent_document(patch_fragment: &[u8]) -> CanonicalDoc<'static> {
     let mut out = vec![0u8; HEADER_LEN];
     merge::merge_absent(patch_fragment, &mut out);
@@ -554,6 +561,7 @@ impl Plan {
 /// Every error path returns before any output byte exists (§3.4 R4).
 fn plan_site(body: &[u8], site: &Site, op: &ApplyOp<'_>) -> Result<Verdict, ApplyError> {
     let at = site.value_start as usize;
+    #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
     let value = read_value(body, Dict::empty(), at).0;
     let replace = |repl: Vec<u8>, result: MatchResult| Verdict::Apply {
         result,
@@ -594,6 +602,7 @@ fn plan_site(body: &[u8], site: &Site, op: &ApplyOp<'_>) -> Result<Verdict, Appl
         }
         ApplyOp::StrAppend(payload) => {
             let ValueRef::Str(s) = value else { return Ok(Verdict::Skip) };
+            #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
             let old = s.as_bytes();
             let new_len = old.len() + payload.len();
             let mut repl = Vec::with_capacity(4 + new_len);
@@ -607,6 +616,7 @@ fn plan_site(body: &[u8], site: &Site, op: &ApplyOp<'_>) -> Result<Verdict, Appl
             replace(vec![if b { TAG_FALSE } else { TAG_TRUE }], MatchResult::Toggled(!b))
         }
         ApplyOp::Clear => {
+            #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
             let repl = match value {
                 ValueRef::Obj(o) if !o.is_empty() => vec![TAG_OBJ, 0, 0, 0],
                 ValueRef::Arr(a) if !a.is_empty() => vec![TAG_ARR, 0, 0, 0],
@@ -647,6 +657,7 @@ fn plan_site(body: &[u8], site: &Site, op: &ApplyOp<'_>) -> Result<Verdict, Appl
             // Out-of-range indices round to the nearest end (ADR-0042 D3).
             let resolved = resolve_index(*index, len).clamp(0, len as i64 - 1) as usize;
             let element_start = arr_nth_offset(body, at, resolved);
+            #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
             let element_end = skip_value(body, element_start);
             Verdict::Apply {
                 result: MatchResult::Popped(PoppedAt(element_start as u32)),
@@ -692,6 +703,7 @@ fn plan_arr_splice(body: &[u8], site: &Site, position: usize, elements: &[u8]) -
     let insert_at = arr_nth_offset(body, at, position);
     let added = arr_len(elements, 0);
     debug_assert!(added > 0, "command arity guarantees at least one value");
+    #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
     let element_bytes = &elements[4..skip_value(elements, 0)];
     Verdict::Apply {
         result: MatchResult::Len((arr_len(body, at) + added) as u64),
@@ -756,6 +768,7 @@ fn resolve_index(index: i64, len: usize) -> i64 {
 
 /// Element count of the array value at `at` (tape arrays store no count
 /// — ADR-0036 D3; the walk is O(elements), plan-phase only).
+#[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
 fn arr_len(body: &[u8], at: usize) -> usize {
     debug_assert_eq!(body[at], TAG_ARR);
     let end = skip_value(body, at);
@@ -770,6 +783,7 @@ fn arr_len(body: &[u8], at: usize) -> usize {
 
 /// Byte offset of element `n` of the array at `at` (`n == len` is the
 /// end-of-body append position).
+#[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
 fn arr_nth_offset(body: &[u8], at: usize, n: usize) -> usize {
     let mut off = at + 4;
     for _ in 0..n {
@@ -787,11 +801,14 @@ fn plan_member_set(body: &[u8], site: &Site, key: &[u8], fragment: &[u8]) -> Ver
     let end = site.value_end as usize;
     let mut off = hdr + 4;
     while off < end {
+        #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
         let (entry_key, val_at) = match read_value(body, Dict::empty(), off) {
             (ValueRef::Str(s), next) => (s, next),
             _ => unreachable!("validated object key positions hold strings"),
         };
+        #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
         let val_end = skip_value(body, val_at);
+        #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
         let found = entry_key.same_bytes(key);
         if found {
             return Verdict::Apply {
@@ -907,6 +924,7 @@ fn locate_root(
     Some(k)
 }
 
+#[allow(clippy::disallowed_methods, reason = "raw: one merged pass in canonical order a command")]
 fn locate_all(body: &[u8], matches: &Matches, canon_ids: &[u32]) -> Vec<Site> {
     let mut sites: Vec<Site> = Vec::with_capacity(canon_ids.len());
     let Some(mut k) = locate_root(body, matches, canon_ids, &mut sites) else {
@@ -1010,6 +1028,7 @@ fn inside(edit: &Edit, (start, end): (u32, u32)) -> bool {
 
 /// Stream the new document in one pass: gaps memcpy, ancestor headers
 /// re-cover their new body length, edit ranges emit their replacement.
+#[allow(clippy::disallowed_methods, reason = "raw: one pass over one body a command")]
 fn build_output(body: &[u8], kept: &[Edit], max_body: usize) -> Result<Vec<u8>, ApplyError> {
     // Per-header delta sums (BTreeMap: deterministic order, offsets are
     // walk order). Only kept edits contribute — a superseded edit's
