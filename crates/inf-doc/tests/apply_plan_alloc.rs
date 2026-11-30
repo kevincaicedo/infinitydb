@@ -163,6 +163,19 @@ fn a_merge_past_the_body_cap_is_refused_before_its_bytes_exist() {
     assert!(requested < 17 * MIB, "{requested} bytes requested before the refusal");
 }
 
+/// A merge no longer than its site, which the plan has not the bytes left to
+/// hold: 8 MiB of the 16 are planned at the first site and the second merges
+/// to 11 MiB. Refused without the copy a site before the last is held in.
+#[test]
+fn a_merge_within_its_own_length_and_past_the_plans_is_refused_before_its_copy() {
+    let (kept, patched) = ("x".repeat(8 << 20), "y".repeat(8 << 20));
+    let json = format!(r#"[{{}},{{"x":"{kept}","d":1,"b":"{}"}},{{}}]"#, "b".repeat(3 << 20));
+    let patch = fragment(&format!(r#"{{"x":"{patched}","d":null}}"#));
+    let (outcome, requested) = measured(&json, "$[*]", &ApplyOp::Merge { patch: &patch });
+    assert_eq!(outcome.expect_err("past the cap"), ApplyError::TooLarge);
+    assert!(requested < 32 * MIB, "{requested} bytes requested before the refusal");
+}
+
 /// A chain of `depth` `a`s above a string of 12 MiB.
 fn chain(depth: usize) -> String {
     let string = format!("\"{}\"", "x".repeat(12 << 20));

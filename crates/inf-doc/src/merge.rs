@@ -276,7 +276,8 @@ impl<'a> MergePatch<'a> {
     /// `MergePatch(site, patch)` as canonical body bytes. `site_bytes` is the
     /// site's own length and `bytes_max` the replacement bytes its command may
     /// still plan: a merge longer than both is neither the site's bytes nor
-    /// admitted, so it is refused as it passes them. `last` is a site whose
+    /// admitted, so it is refused as it passes them, and one that changed the
+    /// site and is longer than `bytes_max` once it is whole. `last` is a site whose
     /// edit leaves the command no merge behind it.
     pub(crate) fn merge(
         &mut self,
@@ -307,6 +308,10 @@ impl<'a> MergePatch<'a> {
         self.run(&mut out, meter)?;
         let merged = if unchanged(site, &out.bytes) {
             Merged::Unchanged
+        } else if out.bytes.len() > bytes_max {
+            // Within the site's own length, past what the plan may hold:
+            // refused before its copy (ADR-0217 D9).
+            return Err(ApplyError::TooLarge);
         } else if last {
             // Nothing is written behind it: the one site most commands have
             // is not copied.
@@ -804,16 +809,11 @@ mod tests {
             let (target, patch) =
                 (model::encode(&target).expect("the model encodes"), fragment(&patch));
             let whole = searched(&target, &patch);
-            let site = target.len() - crate::HEADER_LEN;
             let at = |bytes_max| merged(&mut MergePatch::new(&patch), &target, bytes_max).0;
             assert_eq!(at(whole.len()).as_ref(), Ok(&whole));
             for short in 0..whole.len() {
-                // A site's own length is admitted whatever is left.
-                let want = if short.max(site) < whole.len() {
-                    Err(ApplyError::TooLarge)
-                } else {
-                    Ok(whole.clone())
-                };
+                // One within the site's own length is written whole, then refused.
+                let want = Err(ApplyError::TooLarge);
                 assert_eq!(at(short), want, "{short} bytes left of {}", whole.len());
             }
         }
