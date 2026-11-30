@@ -63,20 +63,20 @@ ALLOWED = {
     "delta.rs::text", "delta.rs::fragment", "delta.rs::number", "delta.rs::require_array",
     # apply: the scalar probe, the one merged pass that places every site, the
     # one that writes the output, the request's operand, and O(1) wraps
-    "apply.rs::patch_scalar_in_place", "apply.rs::locate_child", "apply.rs::locate_all",
-    "apply.rs::build_output", "apply.rs::array_operand", "apply.rs::check_depth", "apply.rs::apply",
+    "apply.rs::patch_scalar_in_place", "apply.rs::locate_child", "apply.rs::arr_len",
+    "apply.rs::arr_nth_offset", "apply.rs::locate_all", "apply.rs::build_output",
+    "apply.rs::array_operand", "apply.rs::check_depth", "apply.rs::apply",
     "apply.rs::merge_absent_document",
-    # the merge of a patch into nothing: the request alone
-    "merge.rs::merge_absent",
+    # the plan's located twins and its copy, each charged
+    "apply.rs::element_range", "apply.rs::member_range", "apply/repl.rs::window",
+    # the merge of a patch into nothing, and a patch's root: the request alone
+    "merge.rs::merge_absent", "merge.rs::patch_root",
+    # the linear merge's located twins, key index and copies, each charged, and
+    # the compare of the bytes it charged
+    "merge.rs::copy", "merge.rs::unchanged", "merge.rs::enter", "merge.rs::index_of",
+    "merge.rs::target_step", "merge.rs::patch_step",
     # the walk's key search, charged, and the re-run's identities, O(1)
     "path/eval.rs::select_child", "path/eval.rs::assert_same_values",
-}
-# The plan and the merge read their sites raw until they read them through the
-# views' located twins; each row goes with that change.
-INTERIM = {
-    "apply.rs::plan_site", "apply.rs::plan_arr_splice", "apply.rs::arr_len", "apply.rs::arr_nth_offset",
-    "apply.rs::plan_member_set", "merge.rs::merge_value", "merge.rs::run", "merge.rs::entry_key",
-    "merge.rs::find_member",
 }
 # `impl StrSink` by file: the encoder's, and one test's.
 SINKS = {"crates/inf-store/src/index_key.rs": "IndexKeySink",
@@ -265,7 +265,7 @@ for path in files:
             line = text.count("\n", 0, m.start()) + 1
             place = allow_place(path, text, m)
             sites.setdefault(place, []).append(f"{path}:{line}")
-            if place not in ALLOWED | INTERIM:
+            if place not in ALLOWED:
                 errors.append(f"{path}:{line}: a `raw:` allow at {place}, which is no place the raw tier is "
                               "read at (ALLOWED in scripts/check-raw-tier.sh)")
     if "StrSink" in text:
@@ -275,7 +275,7 @@ for path in files:
                           "impl the scan cannot see")
         for m in re.finditer(r"\bimpl\b[^{};]*?\bStrSink\s*(?:<[^{};]*?>)?\s+for\s+(?:\w+\s*::\s*)*(\w+)", code):
             sinks.append((str(path), m.group(1), code.count("\n", 0, m.start()) + 1))
-for place in sorted((ALLOWED | INTERIM) - set(sites)):
+for place in sorted(ALLOWED - set(sites)):
     errors.append(f"ALLOWED: {place} holds no `raw:` allow — delete the row")
 
 # ---- the sinks
@@ -296,8 +296,7 @@ if errors:
         print(f"RAW-TIER violation: {e}")
     print(f"raw tier: FAILED ({len(errors)} problem(s))")
     sys.exit(1)
-interim = sum(len(sites[p]) for p in INTERIM)
 print(f"raw tier OK: {len(functions)} functions of {', '.join(TIERS)} listed; "
-      f"{sum(len(s) for s in sites.values())} `raw:` allows at {len(ALLOWED)} places and {len(INTERIM)} interim "
-      f"({interim} allows); {len(sinks)} StrSink impls in {len(files)} files")
+      f"{sum(len(s) for s in sites.values())} `raw:` allows at {len(ALLOWED)} places; "
+      f"{len(sinks)} StrSink impls in {len(files)} files")
 PY

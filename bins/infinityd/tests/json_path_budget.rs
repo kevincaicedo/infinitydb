@@ -484,8 +484,6 @@ fn matches_past_four_million_elements_answer_their_values() {
 /// 40,000 keys merged into 40,000 others at the root: 1.4 million entries of
 /// a linear merge.
 #[test]
-#[ignore = "a merge searches the patch for each target key and the target for each patch key, \
-            3.2 × 10⁹ entries here; red until the merge is linear"]
 fn a_merge_of_disjoint_keys_answers() {
     const KEYS: usize = 40_000;
     let dir = dir("merge");

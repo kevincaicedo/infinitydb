@@ -9,11 +9,15 @@
 //! byte range and replacement. **Apply** then streams one new tape in a
 //! single pass. Any validation failure returns before a byte of output
 //! exists — there is no rollback path because nothing partial ever starts
-//! (R4). Edits that land inside an edited ancestor's range are superseded
-//! by it (the reverse-document-order apply semantics of R5, realized as a
-//! containment drop — byte-equivalent for every op except `Merge`, where
-//! the containment reading IS the pinned contract: ADR-0042 D6) while
-//! their per-match results still report against the pre-mutation state.
+//! (R4). A site inside an earlier planned edit's range is superseded by it
+//! (the reverse-document-order apply semantics of R5, realized as
+//! containment — byte-equivalent for every op except `Merge`, where the
+//! containment reading IS the pinned contract: ADR-0042 D6): it is planned
+//! no edit, while its result still reports against the pre-mutation state.
+//!
+//! A plan is bounded as it is built (ADR-0217 D9): its replacements' bytes
+//! are summed against the body cap before they exist, an operand is
+//! borrowed, and every read of a site charges the command's meter.
 //!
 //! **Backend v1 is a splice-rebuild** — O(document bytes) per command:
 //! correct first. The L6 fast path (in-place tape/arena writes, slack
@@ -30,16 +34,23 @@
 
 use std::collections::BTreeMap;
 
+use crate::cursor::{MatchArr, MatchObj, MatchValue, TapeRange};
+use crate::emit::CONTAINER_OPEN_LEN;
 use crate::header::HEADER_LEN;
 use crate::limits::{DEPTH_MAX, DOC_BYTES_MAX, DocLimits};
+use crate::merge::{MergePatch, Merged, on_tape};
 use crate::path::{
-    EntryMeter, EvalError, EvalLimits, Matches, PathProgram, SimpleStep, eval_located,
+    EntryMeter, EvalError, EvalLimits, Located, Matches, PathProgram, SimpleStep, eval_located,
 };
 use crate::tape::{
     CanonicalDoc, Dict, TAG_ARR, TAG_FALSE, TAG_OBJ, TAG_TRUE, TapeDoc, ValueRef, nesting_depth,
     read_u24, read_value, skip_value,
 };
 use crate::{emit, header, merge};
+
+mod repl;
+
+use repl::{Repl, ReplBudget};
 
 /// A computed JSON number: the i64/f64 split is part of the durable
 /// contract (integers preserved exactly — ADR-0036 D4).
@@ -287,10 +298,16 @@ pub fn patch_scalar_in_place(
     match *op {
         ApplyOp::NumIncrBy(operand) | ApplyOp::NumMultBy(operand) => {
             let (value, end) = read_value(body, Dict::empty(), at);
-            let (ValueRef::I64(_) | ValueRef::F64(_)) = value else {
-                return Ok(ScalarPatch::Skipped);
+            let current = match value {
+                ValueRef::I64(v) => Number::I64(v),
+                ValueRef::F64(v) => Number::F64(v),
+                ValueRef::Null
+                | ValueRef::Bool(_)
+                | ValueRef::Str(_)
+                | ValueRef::Obj(_)
+                | ValueRef::Arr(_) => return Ok(ScalarPatch::Skipped),
             };
-            let result = num_op(value, operand, matches!(op, ApplyOp::NumMultBy(_)))?;
+            let result = number_op(current, operand, matches!(op, ApplyOp::NumMultBy(_)))?;
             let mut encoded = [0u8; emit::I64_MAX_LEN];
             let len = encode_number(result, &mut encoded);
             if len != end - at {
@@ -358,11 +375,36 @@ fn locate_index(body: &[u8], at: usize, index: i64) -> Option<usize> {
         return None;
     }
     let len = arr_len(body, at);
-    let index = resolve_index(index, len);
-    if !(0..len as i64).contains(&index) {
-        return None;
+    let ordinal = u64::try_from(resolve_index(index, len)).ok().filter(|&n| n < len)?;
+    Some(arr_nth_offset(body, at, ordinal))
+}
+
+/// Element count of the array value at `at` (tape arrays store no count —
+/// ADR-0036 D3).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "raw: the scalar probe's array and the request's operand, each once a command"
+)]
+fn arr_len(body: &[u8], at: usize) -> u64 {
+    debug_assert_eq!(body[at], TAG_ARR);
+    let end = skip_value(body, at);
+    let mut off = at + CONTAINER_OPEN_LEN;
+    let mut count = 0;
+    while off < end {
+        off = skip_value(body, off);
+        count += 1;
     }
-    Some(arr_nth_offset(body, at, index as usize))
+    count
+}
+
+/// Byte offset of element `n` of the array at `at`.
+#[allow(clippy::disallowed_methods, reason = "raw: the scalar probe, one simple path a command")]
+fn arr_nth_offset(body: &[u8], at: usize, n: u64) -> usize {
+    let mut off = at + CONTAINER_OPEN_LEN;
+    for _ in 0..n {
+        off = skip_value(body, off);
+    }
+    off
 }
 
 fn encode_number(number: Number, out: &mut [u8; emit::I64_MAX_LEN]) -> usize {
@@ -404,8 +446,9 @@ impl From<EvalError> for ApplyError {
 /// `doc` must be the **plain** canonical form (never interned — the
 /// store's freeze path guarantees it; ADR-0038 D3 keeps interning
 /// storage-local). `doc_limits` bounds the output: the kept edits'
-/// composed depth, then its body bytes (ADR-0169 D1/D3). The walk is charged
-/// to the command's `meter` (ADR-0217 D6); a spent one plans nothing.
+/// composed depth, then its body bytes (ADR-0169 D1/D3), which the plan also
+/// holds its replacements to (ADR-0217 D9). The walk and the plan are charged
+/// to the command's `meter` (ADR-0217 D6); a spent one leaves no output.
 pub fn apply(
     doc: &TapeDoc<'_>,
     program: &PathProgram,
@@ -420,19 +463,18 @@ pub fn apply(
     debug_assert!(doc.is_plain(), "apply requires the plain canonical form (ADR-0038 D3)");
     #[allow(clippy::disallowed_methods, reason = "raw: a slice, for the two one-pass uses below")]
     let body = doc.body();
-    let matches = eval_located(program, doc.root(), limits, meter)?.matches;
+    let Located { matches, values } = eval_located(program, doc.root(), limits, meter)?;
     let canon = matches.canonical();
     let sites = locate_all(body, &matches, &canon.ids);
     debug_assert_eq!(sites.len(), canon.ids.len(), "every match locates on its own tape");
 
-    let mut plan = Plan::default();
-    for site in &sites {
-        let verdict = plan_site(body, site, op)?;
-        plan.push(verdict);
+    let mut plan = Plan::new(op, doc_limits.body_bytes_max());
+    for (site, &id) in sites.iter().zip(&canon.ids) {
+        plan.add(site, values[id as usize], meter)?;
     }
     let results = raw_order_results(&matches, &canon.ids, &plan.results);
     let applied = results.iter().filter(|r| !matches!(r, MatchResult::Skipped)).count() as u32;
-    let kept = drop_superseded(&mut plan.edits);
+    let kept = in_stream_order(plan.edits);
     if kept.is_empty() {
         return Ok(ApplyOutcome { document: None, results, applied });
     }
@@ -445,10 +487,11 @@ pub fn apply(
 
 /// Refuse, before any output byte exists, a kept edit whose enclosing
 /// containers plus the nesting its op writes pass `depth_max` (ADR-0169
-/// D3). Only kept edits count, so a superseded descendant cannot refuse an
-/// output that never contains it; the operand is walked once per command.
+/// D3). Every planned edit is kept, so no site inside an earlier one can
+/// refuse an output that never contains it; the operand is walked once per
+/// command.
 #[allow(clippy::disallowed_methods, reason = "raw: the request's own operand, once a command")]
-fn check_depth(kept: &[Edit], op: &ApplyOp<'_>, depth_max: usize) -> Result<(), ApplyError> {
+fn check_depth(kept: &[Edit<'_>], op: &ApplyOp<'_>, depth_max: usize) -> Result<(), ApplyError> {
     let below = match op.written() {
         Written::WithinPreImage => return Ok(()),
         Written::Value(value) => nesting_depth(value),
@@ -518,203 +561,374 @@ struct Site {
     ancestors: Vec<u32>,
 }
 
+impl Site {
+    /// A range of this site's own container, as body offsets.
+    fn inside(&self, range: TapeRange) -> (u32, u32) {
+        let entries_at = self.value_start + CONTAINER_OPEN_LEN as u32;
+        (entries_at + range.begin, entries_at + range.end)
+    }
+
+    fn bytes(&self) -> usize {
+        (self.value_end - self.value_start) as usize
+    }
+
+    /// The edit of the whole value.
+    fn replaced<'a>(&self, repl: Repl<'a>) -> Edit<'a> {
+        Edit {
+            start: self.value_start,
+            end: self.value_end,
+            depth: self.ancestors.len() as u16,
+            repl,
+            patch: self.ancestors.clone(),
+        }
+    }
+
+    /// An edit of the container's own entries, `below` it.
+    fn edited<'a>(&self, (start, end): (u32, u32), below: u16, repl: Repl<'a>) -> Edit<'a> {
+        let mut patch = Vec::with_capacity(self.ancestors.len() + 1);
+        patch.extend_from_slice(&self.ancestors);
+        patch.push(self.value_start);
+        Edit { start, end, depth: self.ancestors.len() as u16 + below, repl, patch }
+    }
+}
+
 /// One planned byte edit. `depth` orders same-offset inserts:
 /// a deeper container's append must land before its ancestor's
 /// (both extend the same byte position; the deeper bytes belong to the
 /// inner extent).
-struct Edit {
+struct Edit<'a> {
     start: u32,
     end: u32,
     depth: u16,
-    repl: Vec<u8>,
+    repl: Repl<'a>,
     /// Headers to grow/shrink by this edit's delta (site ancestors, plus
     /// the container itself for member inserts).
     patch: Vec<u32>,
 }
 
+/// The planned non-empty ranges a later site may still lie inside: the last
+/// is the first one the sites, in document order, come to the end of.
 #[derive(Default)]
-struct Plan {
-    results: Vec<MatchResult>,
-    edits: Vec<Edit>,
+struct OpenRanges {
+    open: Vec<(u32, u32)>,
 }
 
-enum Verdict {
-    Skip,
-    Apply { result: MatchResult, edit: Option<Edit> },
-}
-
-impl Plan {
-    fn push(&mut self, verdict: Verdict) {
-        match verdict {
-            Verdict::Skip => self.results.push(MatchResult::Skipped),
-            Verdict::Apply { result, edit } => {
-                self.results.push(result);
-                if let Some(e) = edit {
-                    self.edits.push(e);
-                }
-            }
+impl OpenRanges {
+    /// Whether an earlier planned edit's range holds `site`'s value. The
+    /// ranges the sites have passed close here.
+    fn hold(&mut self, site: &Site) -> bool {
+        while self.open.last().is_some_and(|&(_, end)| end <= site.value_start) {
+            self.open.pop();
         }
+        // The planted canary holds no site, so each inside an earlier edit is
+        // planned one of its own.
+        if cfg!(inf_canary_plan_contained_edits) {
+            return false;
+        }
+        self.open
+            .last()
+            .is_some_and(|&(start, end)| start <= site.value_start && site.value_end <= end)
+    }
+
+    /// A range planned for the site just seen: it lies before every range
+    /// still open, or in none.
+    fn open(&mut self, edit: &Edit<'_>) {
+        if edit.start == edit.end {
+            return;
+        }
+        debug_assert!(
+            cfg!(inf_canary_plan_contained_edits)
+                || self.open.last().is_none_or(|&(start, _)| edit.end <= start),
+            "a planned range lies before the ones still open"
+        );
+        self.open.push((edit.start, edit.end));
+        debug_assert!(self.open.len() <= DEPTH_MAX + 1, "at most one a container that is open");
     }
 }
 
-/// Validate one op against one pre-mutation site and compute its edit.
-/// Every error path returns before any output byte exists (§3.4 R4).
-fn plan_site(body: &[u8], site: &Site, op: &ApplyOp<'_>) -> Result<Verdict, ApplyError> {
-    let at = site.value_start as usize;
-    #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
-    let value = read_value(body, Dict::empty(), at).0;
-    let replace = |repl: Vec<u8>, result: MatchResult| Verdict::Apply {
-        result,
-        edit: Some(Edit {
-            start: site.value_start,
-            end: site.value_end,
-            depth: site.ancestors.len() as u16,
-            repl,
-            patch: site.ancestors.clone(),
-        }),
-    };
+/// An op as its sites take it: what its operand comes to is worked out once a
+/// command, however many sites there are.
+enum SiteOp<'a> {
+    Replace(&'a [u8]),
+    Member {
+        key: &'a [u8],
+        value: &'a [u8],
+    },
+    Del,
+    Number {
+        operand: Number,
+        mul: bool,
+    },
+    StrAppend(&'a [u8]),
+    Toggle,
+    Clear,
+    /// An insert at `index`, or at the end.
+    Splice {
+        index: Option<i64>,
+        elements: &'a [u8],
+        added: u64,
+    },
+    Pop {
+        index: i64,
+    },
+    Trim {
+        start: i64,
+        stop: i64,
+    },
+    Merge(MergePatch<'a>),
+}
+
+impl<'a> SiteOp<'a> {
+    fn of(op: &ApplyOp<'a>) -> SiteOp<'a> {
+        match *op {
+            ApplyOp::SetReplace { fragment } => SiteOp::Replace(fragment),
+            ApplyOp::SetMember { key, fragment } => SiteOp::Member { key, value: fragment },
+            ApplyOp::Del => SiteOp::Del,
+            ApplyOp::NumIncrBy(operand) => SiteOp::Number { operand, mul: false },
+            ApplyOp::NumMultBy(operand) => SiteOp::Number { operand, mul: true },
+            ApplyOp::StrAppend(payload) => SiteOp::StrAppend(payload),
+            ApplyOp::Toggle => SiteOp::Toggle,
+            ApplyOp::Clear => SiteOp::Clear,
+            ApplyOp::ArrAppend { elements } => SiteOp::splice(None, elements),
+            ApplyOp::ArrInsert { index, elements } => SiteOp::splice(Some(index), elements),
+            ApplyOp::ArrPop { index } => SiteOp::Pop { index },
+            ApplyOp::ArrTrim { start, stop } => SiteOp::Trim { start, stop },
+            ApplyOp::Merge { patch } => SiteOp::Merge(MergePatch::new(patch)),
+        }
+    }
+
+    /// Over the one canonical array fragment of ADR-0042 D2.
+    fn splice(index: Option<i64>, operand: &'a [u8]) -> SiteOp<'a> {
+        let added = arr_len(operand, 0);
+        debug_assert!(added > 0, "command arity guarantees at least one value");
+        SiteOp::Splice { index, elements: &operand[CONTAINER_OPEN_LEN..], added }
+    }
+}
+
+/// A site as the plan reads it.
+struct SiteRead<'a, 's> {
+    site: &'s Site,
+    value: MatchValue<'a>,
+    /// An earlier planned edit's range holds it: it is planned no edit.
+    contained: bool,
+}
+
+enum Verdict<'a> {
+    Skip,
+    /// A result and no edit.
+    Keep(MatchResult),
+    Edit(MatchResult, Edit<'a>),
+}
+
+struct Plan<'a> {
+    op: SiteOp<'a>,
+    budget: ReplBudget,
+    open: OpenRanges,
+    results: Vec<MatchResult>,
+    edits: Vec<Edit<'a>>,
+}
+
+impl<'a> Plan<'a> {
+    fn new(op: &ApplyOp<'a>, body_bytes_max: usize) -> Plan<'a> {
+        Plan {
+            op: SiteOp::of(op),
+            budget: ReplBudget::new(body_bytes_max),
+            open: OpenRanges::default(),
+            results: Vec::new(),
+            edits: Vec::new(),
+        }
+    }
+
+    /// Plans the next site in document order.
+    fn add(
+        &mut self,
+        site: &Site,
+        value: MatchValue<'a>,
+        meter: &mut EntryMeter,
+    ) -> Result<(), ApplyError> {
+        let contained = self.open.hold(site);
+        let read = SiteRead { site, value, contained };
+        match plan_site(&mut self.op, &read, &mut self.budget, meter)? {
+            Verdict::Skip => self.results.push(MatchResult::Skipped),
+            Verdict::Keep(result) => self.results.push(result),
+            Verdict::Edit(result, edit) => {
+                self.results.push(result);
+                self.open.open(&edit);
+                self.edits.push(edit);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validate one op against one pre-mutation site and compute its edit: every
+/// error path returns before any output byte exists (§3.4 R4). A contained
+/// site answers what it answers alone and is planned nothing (ADR-0217 D9).
+fn plan_site<'a>(
+    op: &mut SiteOp<'a>,
+    read: &SiteRead<'a, '_>,
+    budget: &mut ReplBudget,
+    meter: &mut EntryMeter,
+) -> Result<Verdict<'a>, ApplyError> {
+    let &SiteRead { site, value, contained } = read;
+    // The planted canary drops a contained site's answer with its edit.
+    if cfg!(inf_canary_plan_contained_skipped) && contained {
+        return Ok(Verdict::Skip);
+    }
     Ok(match op {
-        ApplyOp::SetReplace { fragment } => replace(fragment.to_vec(), MatchResult::Set),
-        ApplyOp::SetMember { key, fragment } => {
-            let ValueRef::Obj(_) = value else { return Ok(Verdict::Skip) };
-            return Ok(plan_member_set(body, site, key, fragment));
+        SiteOp::Replace(_) if contained => Verdict::Keep(MatchResult::Set),
+        SiteOp::Replace(fragment) => {
+            Verdict::Edit(MatchResult::Set, site.replaced(budget.borrowed(fragment)?))
         }
-        ApplyOp::Del => Verdict::Apply {
-            result: MatchResult::Removed,
-            edit: Some(Edit {
-                start: site.entry_start,
-                end: site.value_end,
-                depth: site.ancestors.len() as u16,
-                repl: Vec::new(),
-                patch: site.ancestors.clone(),
-            }),
+        SiteOp::Member { key, value } => plan_member_set(read, key, value, budget, meter)?,
+        SiteOp::Del if contained => Verdict::Keep(MatchResult::Removed),
+        SiteOp::Del => {
+            let edit = Edit { start: site.entry_start, ..site.replaced(budget.removal()) };
+            Verdict::Edit(MatchResult::Removed, edit)
+        }
+        SiteOp::Number { operand, mul } => plan_number(read, *operand, *mul, budget)?,
+        SiteOp::StrAppend(payload) => {
+            let MatchValue::Str(old) = value else { return Ok(Verdict::Skip) };
+            let result = MatchResult::Len((old.len() + payload.len()) as u64);
+            Verdict::Edit(result, site.replaced(budget.appended(old, payload, meter)?))
+        }
+        SiteOp::Toggle => {
+            let MatchValue::Bool(b) = value else { return Ok(Verdict::Skip) };
+            let toggled: &[u8] = if b { &[TAG_FALSE] } else { &[TAG_TRUE] };
+            Verdict::Edit(MatchResult::Toggled(!b), site.replaced(budget.borrowed(toggled)?))
+        }
+        SiteOp::Clear => match cleared(value) {
+            None => Verdict::Skip,
+            Some(_) if contained => Verdict::Keep(MatchResult::Cleared),
+            Some(empty) => {
+                Verdict::Edit(MatchResult::Cleared, site.replaced(budget.borrowed(empty)?))
+            }
         },
-        ApplyOp::NumIncrBy(operand) | ApplyOp::NumMultBy(operand) => {
-            let (ValueRef::I64(_) | ValueRef::F64(_)) = value else { return Ok(Verdict::Skip) };
-            let mul = matches!(op, ApplyOp::NumMultBy(_));
-            let result = num_op(value, *operand, mul)?;
-            let mut repl = Vec::with_capacity(emit::I64_MAX_LEN);
-            match result {
-                Number::I64(v) => emit::i64(&mut repl, v),
-                Number::F64(v) => emit::f64(&mut repl, v),
+        SiteOp::Splice { index, elements, added } => {
+            let MatchValue::Arr(array) = value else { return Ok(Verdict::Skip) };
+            let len = array.len(meter)?;
+            let at = splice_at(site, array, *index, len, meter)?;
+            let edit = site.edited((at, at), 1, budget.borrowed(elements)?);
+            Verdict::Edit(MatchResult::Len(len + *added), edit)
+        }
+        SiteOp::Pop { index } => {
+            let MatchValue::Arr(array) = value else { return Ok(Verdict::Skip) };
+            plan_arr_pop(read, array, *index, budget, meter)?
+        }
+        SiteOp::Trim { start, stop } => {
+            let MatchValue::Arr(array) = value else { return Ok(Verdict::Skip) };
+            plan_arr_trim(read, array, (*start, *stop), budget, meter)?
+        }
+        // Overlap contract (ADR-0042 D6): every site's merge is a pure
+        // function of the pre-mutation snapshot, and a site inside a changed
+        // ancestor is superseded by it — for Merge the containment IS the
+        // semantics, not merely a reverse-order equivalence (an ancestor's
+        // merge depends on descendant values, so the two readings differ).
+        SiteOp::Merge(_) if contained => Verdict::Keep(MatchResult::Set),
+        SiteOp::Merge(patch) => match patch.merge(value, site.bytes(), budget.left(), meter)? {
+            // Byte-equal (`{}` into anything): the ADR-0041 D8 no-op
+            // discipline — uncounted, no rewrite, no version.
+            Merged::Unchanged => Verdict::Skip,
+            Merged::Literal(patch) => {
+                Verdict::Edit(MatchResult::Set, site.replaced(budget.borrowed(patch)?))
             }
-            replace(repl, MatchResult::Num(result))
-        }
-        ApplyOp::StrAppend(payload) => {
-            let ValueRef::Str(s) = value else { return Ok(Verdict::Skip) };
-            #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
-            let old = s.as_bytes();
-            let new_len = old.len() + payload.len();
-            let mut repl = Vec::with_capacity(4 + new_len);
-            emit::str_header(&mut repl, new_len);
-            repl.extend_from_slice(old);
-            repl.extend_from_slice(payload);
-            replace(repl, MatchResult::Len(new_len as u64))
-        }
-        ApplyOp::Toggle => {
-            let ValueRef::Bool(b) = value else { return Ok(Verdict::Skip) };
-            replace(vec![if b { TAG_FALSE } else { TAG_TRUE }], MatchResult::Toggled(!b))
-        }
-        ApplyOp::Clear => {
-            #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
-            let repl = match value {
-                ValueRef::Obj(o) if !o.is_empty() => vec![TAG_OBJ, 0, 0, 0],
-                ValueRef::Arr(a) if !a.is_empty() => vec![TAG_ARR, 0, 0, 0],
-                // Numbers zero to the canonical integer 0 (fixint); the
-                // already-clear arms skip — a no-op edit must not bump
-                // versions or (S17) log records (ADR-0041 D8).
-                ValueRef::I64(v) if v != 0 => vec![0x00],
-                ValueRef::F64(f) if f != 0.0 => vec![0x00],
-                ValueRef::Null
-                | ValueRef::Bool(_)
-                | ValueRef::I64(_)
-                | ValueRef::F64(_)
-                | ValueRef::Str(_)
-                | ValueRef::Obj(_)
-                | ValueRef::Arr(_) => return Ok(Verdict::Skip),
-            };
-            replace(repl, MatchResult::Cleared)
-        }
-        ApplyOp::ArrAppend { elements } => {
-            let ValueRef::Arr(_) = value else { return Ok(Verdict::Skip) };
-            return Ok(plan_arr_splice(body, site, arr_len(body, at), elements));
-        }
-        ApplyOp::ArrInsert { index, elements } => {
-            let ValueRef::Arr(_) = value else { return Ok(Verdict::Skip) };
-            let len = arr_len(body, at);
-            let resolved = resolve_index(*index, len);
-            if !(0..=len as i64).contains(&resolved) {
-                return Err(ApplyError::OutOfBounds);
+            Merged::Object(bytes) => {
+                Verdict::Edit(MatchResult::Set, site.replaced(budget.merged(bytes)?))
             }
-            return Ok(plan_arr_splice(body, site, resolved as usize, elements));
-        }
-        ApplyOp::ArrPop { index } => {
-            let ValueRef::Arr(_) = value else { return Ok(Verdict::Skip) };
-            let len = arr_len(body, at);
-            if len == 0 {
-                return Ok(Verdict::Apply { result: MatchResult::PoppedEmpty, edit: None });
-            }
-            // Out-of-range indices round to the nearest end (ADR-0042 D3).
-            let resolved = resolve_index(*index, len).clamp(0, len as i64 - 1) as usize;
-            let element_start = arr_nth_offset(body, at, resolved);
-            #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
-            let element_end = skip_value(body, element_start);
-            Verdict::Apply {
-                result: MatchResult::Popped(PoppedAt(element_start as u32)),
-                edit: Some(Edit {
-                    start: element_start as u32,
-                    end: element_end as u32,
-                    depth: site.ancestors.len() as u16,
-                    repl: Vec::new(),
-                    patch: with_self(&site.ancestors, site.value_start),
-                }),
-            }
-        }
-        ApplyOp::ArrTrim { start, stop } => {
-            let ValueRef::Arr(_) = value else { return Ok(Verdict::Skip) };
-            return Ok(plan_arr_trim(body, site, *start, *stop));
-        }
-        ApplyOp::Merge { patch } => {
-            // Overlap contract (ADR-0042 D6): every site's merge is a
-            // pure function of the pre-mutation snapshot, and a site
-            // contained in a changed ancestor is superseded by it — for
-            // Merge the containment drop IS the semantics, not merely a
-            // reverse-order equivalence (an ancestor's merge depends on
-            // descendant values, so the two readings genuinely differ).
-            //
-            let mut repl = Vec::new();
-            merge::merge_value(body, at, patch, &mut repl);
-            if repl[..] == body[at..site.value_end as usize] {
-                // Byte-equal merge (`{}` into anything): the ADR-0041 D8
-                // no-op discipline — uncounted, no rewrite, no version.
-                return Ok(Verdict::Skip);
-            }
-            replace(repl, MatchResult::Set)
-        }
+        },
     })
 }
 
-/// Splice an array operand's element bytes in before element `position`
-/// (`position == len` appends). The operand is the ADR-0042 D2 canonical
-/// array fragment.
-fn plan_arr_splice(body: &[u8], site: &Site, position: usize, elements: &[u8]) -> Verdict {
-    debug_assert_eq!(elements[0], TAG_ARR, "the operand is a canonical array fragment");
-    let at = site.value_start as usize;
-    let insert_at = arr_nth_offset(body, at, position);
-    let added = arr_len(elements, 0);
-    debug_assert!(added > 0, "command arity guarantees at least one value");
-    #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
-    let element_bytes = &elements[4..skip_value(elements, 0)];
-    Verdict::Apply {
-        result: MatchResult::Len((arr_len(body, at) + added) as u64),
-        edit: Some(Edit {
-            start: insert_at as u32,
-            end: insert_at as u32,
-            depth: site.ancestors.len() as u16 + 1,
-            repl: element_bytes.to_vec(),
-            patch: with_self(&site.ancestors, site.value_start),
-        }),
+fn plan_number<'a>(
+    read: &SiteRead<'a, '_>,
+    operand: Number,
+    mul: bool,
+    budget: &mut ReplBudget,
+) -> Result<Verdict<'a>, ApplyError> {
+    let current = match read.value {
+        MatchValue::I64(v) => Number::I64(v),
+        MatchValue::F64(v) => Number::F64(v),
+        MatchValue::Null
+        | MatchValue::Bool(_)
+        | MatchValue::Str(_)
+        | MatchValue::Obj(_)
+        | MatchValue::Arr(_) => return Ok(Verdict::Skip),
+    };
+    let result = number_op(current, operand, mul)?;
+    Ok(Verdict::Edit(MatchResult::Num(result), read.site.replaced(budget.number(result)?)))
+}
+
+/// What `CLEAR` leaves of a value, O(1): an empty container, or the canonical
+/// integer 0 (fixint). An already-clear one has none — a no-op edit must not
+/// bump versions or (S17) log records (ADR-0041 D8).
+fn cleared(value: MatchValue<'_>) -> Option<&'static [u8]> {
+    match value {
+        MatchValue::Obj(o) if !o.is_empty() => Some(&[TAG_OBJ, 0, 0, 0]),
+        MatchValue::Arr(a) if !a.is_empty() => Some(&[TAG_ARR, 0, 0, 0]),
+        MatchValue::I64(v) if v != 0 => Some(&[0x00]),
+        MatchValue::F64(f) if f != 0.0 => Some(&[0x00]),
+        MatchValue::Null
+        | MatchValue::Bool(_)
+        | MatchValue::I64(_)
+        | MatchValue::F64(_)
+        | MatchValue::Str(_)
+        | MatchValue::Obj(_)
+        | MatchValue::Arr(_) => None,
     }
+}
+
+/// Where a splice's elements land. Negatives resolve against the length; the
+/// legal resolved range is `0..=len` (ADR-0042 D3).
+fn splice_at(
+    site: &Site,
+    array: MatchArr<'_>,
+    index: Option<i64>,
+    len: u64,
+    meter: &mut EntryMeter,
+) -> Result<u32, ApplyError> {
+    let ordinal = match index {
+        None => len,
+        Some(index) => u64::try_from(resolve_index(index, len))
+            .ok()
+            .filter(|&ordinal| ordinal <= len)
+            .ok_or(ApplyError::OutOfBounds)?,
+    };
+    if ordinal == len {
+        return Ok(site.value_end);
+    }
+    Ok(site.inside(element_range(array, ordinal, meter)?).0)
+}
+
+/// Where element `ordinal`, below the length, lies.
+#[allow(clippy::disallowed_methods, reason = "raw: each element passed is charged")]
+fn element_range(
+    array: MatchArr<'_>,
+    ordinal: u64,
+    meter: &mut EntryMeter,
+) -> Result<TapeRange, ApplyError> {
+    let found = array.index_located(ordinal, meter)?;
+    Ok(on_tape(found.and_then(|(_, range)| range)))
+}
+
+fn plan_arr_pop<'a>(
+    read: &SiteRead<'a, '_>,
+    array: MatchArr<'a>,
+    index: i64,
+    budget: &ReplBudget,
+    meter: &mut EntryMeter,
+) -> Result<Verdict<'a>, ApplyError> {
+    let len = array.len(meter)?;
+    if len == 0 {
+        return Ok(Verdict::Keep(MatchResult::PoppedEmpty));
+    }
+    // Out-of-range indices round to the nearest end (ADR-0042 D3).
+    let ordinal = resolve_index(index, len).clamp(0, len as i64 - 1) as u64;
+    let element = read.site.inside(element_range(array, ordinal, meter)?);
+    let result = MatchResult::Popped(PoppedAt(element.0));
+    if read.contained {
+        return Ok(Verdict::Keep(result));
+    }
+    Ok(Verdict::Edit(result, read.site.edited(element, 0, budget.removal())))
 }
 
 /// `ARRTRIM` keeps the inclusive `[start, stop]` window after negative
@@ -723,146 +937,86 @@ fn plan_arr_splice(body: &[u8], site: &Site, position: usize, elements: &[u8]) -
 ///
 /// Overlap contract (ADR-0042 D6): the kept window copies
 /// **pre-mutation** bytes, so — like `Merge` — a matched descendant
-/// inside an edited trim is superseded by it; the containment drop is
-/// the pinned semantics, not a reverse-order equivalence.
-fn plan_arr_trim(body: &[u8], site: &Site, start: i64, stop: i64) -> Verdict {
-    let at = site.value_start as usize;
-    let len = arr_len(body, at);
-    let no_edit =
-        |kept: usize| Verdict::Apply { result: MatchResult::Len(kept as u64), edit: None };
-    if len == 0 {
-        return no_edit(0);
-    }
+/// inside an edited trim is superseded by it; containment is the pinned
+/// semantics, not a reverse-order equivalence.
+fn plan_arr_trim<'a>(
+    read: &SiteRead<'a, '_>,
+    array: MatchArr<'a>,
+    (start, stop): (i64, i64),
+    budget: &mut ReplBudget,
+    meter: &mut EntryMeter,
+) -> Result<Verdict<'a>, ApplyError> {
+    let len = array.len(meter)?;
+    let kept = |count: u64| MatchResult::Len(count);
     let first = resolve_index(start, len).max(0);
     let last = resolve_index(stop, len).min(len as i64 - 1);
-    if first == 0 && last == len as i64 - 1 {
-        return no_edit(len);
+    if len == 0 || (first == 0 && last == len as i64 - 1) {
+        return Ok(Verdict::Keep(kept(len)));
     }
-    let mut repl = vec![TAG_ARR, 0, 0, 0];
-    let mut kept = 0usize;
-    if first <= last {
-        let keep_start = arr_nth_offset(body, at, first as usize);
-        let keep_end = arr_nth_offset(body, at, last as usize + 1);
-        repl.extend_from_slice(&body[keep_start..keep_end]);
-        let body_len = (keep_end - keep_start) as u32;
-        repl[1..4].copy_from_slice(&body_len.to_le_bytes()[..3]);
-        kept = (last - first + 1) as usize;
+    let (count, window) = if first <= last {
+        ((last - first) as u64 + 1, Some((first as u64, last as u64)))
+    } else {
+        (0, None)
+    };
+    if read.contained {
+        return Ok(Verdict::Keep(kept(count)));
     }
-    Verdict::Apply {
-        result: MatchResult::Len(kept as u64),
-        edit: Some(Edit {
-            start: site.value_start,
-            end: site.value_end,
-            depth: site.ancestors.len() as u16,
-            repl,
-            patch: site.ancestors.clone(),
-        }),
-    }
+    let range = match window {
+        Some((first, last)) => {
+            let begin = element_range(array, first, meter)?.begin;
+            TapeRange { begin, end: element_range(array, last, meter)?.end }
+        }
+        None => TapeRange { begin: 0, end: 0 },
+    };
+    let repl = budget.window(array, range, meter)?;
+    Ok(Verdict::Edit(kept(count), read.site.replaced(repl)))
 }
 
 /// Negative array indices resolve against the length (the RedisJSON
 /// rule); callers decide clamping vs rejection per op (ADR-0042 D3).
-fn resolve_index(index: i64, len: usize) -> i64 {
-    if index < 0 { index + len as i64 } else { index }
-}
-
-/// Element count of the array value at `at` (tape arrays store no count
-/// — ADR-0036 D3; the walk is O(elements), plan-phase only).
-#[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
-fn arr_len(body: &[u8], at: usize) -> usize {
-    debug_assert_eq!(body[at], TAG_ARR);
-    let end = skip_value(body, at);
-    let mut off = at + 4;
-    let mut count = 0;
-    while off < end {
-        off = skip_value(body, off);
-        count += 1;
-    }
-    count
-}
-
-/// Byte offset of element `n` of the array at `at` (`n == len` is the
-/// end-of-body append position).
-#[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
-fn arr_nth_offset(body: &[u8], at: usize, n: usize) -> usize {
-    let mut off = at + 4;
-    for _ in 0..n {
-        off = skip_value(body, off);
-    }
-    off
+fn resolve_index(index: i64, len: u64) -> i64 {
+    if index < 0 { index.saturating_add_unsigned(len) } else { index }
 }
 
 /// `SetMember` on one matched parent object: replace the first entry
 /// whose key matches (the pinned first-match rule, ADR-0036 D5) or
 /// append a new entry at the end of the object body.
-fn plan_member_set(body: &[u8], site: &Site, key: &[u8], fragment: &[u8]) -> Verdict {
-    let hdr = site.value_start as usize;
-    debug_assert_eq!(body[hdr], TAG_OBJ, "caller matched an object");
-    let end = site.value_end as usize;
-    let mut off = hdr + 4;
-    while off < end {
-        #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
-        let (entry_key, val_at) = match read_value(body, Dict::empty(), off) {
-            (ValueRef::Str(s), next) => (s, next),
-            _ => unreachable!("validated object key positions hold strings"),
-        };
-        #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
-        let val_end = skip_value(body, val_at);
-        #[allow(clippy::disallowed_methods, reason = "raw: a site the plan reads")]
-        let found = entry_key.same_bytes(key);
-        if found {
-            return Verdict::Apply {
-                result: MatchResult::Set,
-                edit: Some(Edit {
-                    start: val_at as u32,
-                    end: val_end as u32,
-                    depth: site.ancestors.len() as u16 + 1,
-                    repl: fragment.to_vec(),
-                    patch: with_self(&site.ancestors, site.value_start),
-                }),
-            };
+fn plan_member_set<'a>(
+    read: &SiteRead<'a, '_>,
+    key: &'a [u8],
+    value: &'a [u8],
+    budget: &mut ReplBudget,
+    meter: &mut EntryMeter,
+) -> Result<Verdict<'a>, ApplyError> {
+    let MatchValue::Obj(object) = read.value else { return Ok(Verdict::Skip) };
+    if read.contained {
+        return Ok(Verdict::Keep(MatchResult::Set));
+    }
+    let site = read.site;
+    let edit = match member_range(object, key, meter)? {
+        Some(range) => site.edited(site.inside(range), 1, budget.borrowed(value)?),
+        None => {
+            let end = (site.value_end, site.value_end);
+            site.edited(end, 1, budget.member(key, value)?)
         }
-        off = val_end;
-    }
-    let mut repl = Vec::with_capacity(4 + key.len() + fragment.len());
-    emit::str(&mut repl, key);
-    repl.extend_from_slice(fragment);
-    Verdict::Apply {
-        result: MatchResult::Set,
-        edit: Some(Edit {
-            start: end as u32,
-            end: end as u32,
-            depth: site.ancestors.len() as u16 + 1,
-            repl,
-            patch: with_self(&site.ancestors, site.value_start),
-        }),
-    }
+    };
+    Ok(Verdict::Edit(MatchResult::Set, edit))
 }
 
-fn with_self(ancestors: &[u32], own: u32) -> Vec<u32> {
-    let mut v = Vec::with_capacity(ancestors.len() + 1);
-    v.extend_from_slice(ancestors);
-    v.push(own);
-    v
+/// Where the member `key`'s value lies, each entry the search passes charged.
+#[allow(clippy::disallowed_methods, reason = "raw: each entry passed is charged")]
+fn member_range(
+    object: MatchObj<'_>,
+    key: &[u8],
+    meter: &mut EntryMeter,
+) -> Result<Option<TapeRange>, ApplyError> {
+    Ok(object.get_located(key, meter)?.map(|(_, range)| on_tape(range)))
 }
 
 /// RedisJSON numeric model (ADR-0041 D8): i64 while both sides are
 /// integers and the result is in range; f64 otherwise. i64 overflow and
 /// non-finite f64 results abort the whole command — the oracle's error
 /// arms, pinned `oracle-pending` until S21's container byte-diffs them.
-fn num_op(value: ValueRef<'_>, operand: Number, mul: bool) -> Result<Number, ApplyError> {
-    let current = match value {
-        ValueRef::I64(v) => Number::I64(v),
-        ValueRef::F64(v) => Number::F64(v),
-        ValueRef::Null
-        | ValueRef::Bool(_)
-        | ValueRef::Str(_)
-        | ValueRef::Obj(_)
-        | ValueRef::Arr(_) => unreachable!("caller checked the numeric arms"),
-    };
-    number_op(current, operand, mul)
-}
-
 pub(crate) fn number_op(current: Number, operand: Number, mul: bool) -> Result<Number, ApplyError> {
     if let (Number::I64(a), Number::I64(b)) = (current, operand) {
         let exact = if mul { a.checked_mul(b) } else { a.checked_add(b) };
@@ -987,39 +1141,38 @@ fn locate_all(body: &[u8], matches: &Matches, canon_ids: &[u32]) -> Vec<Site> {
 
 // ---- apply -----------------------------------------------------------------
 
-/// Sort edits into stream order and drop those contained in an edited
-/// ancestor's range — the containment realization of reverse-document-
-/// order apply (module docs): the ancestor's replacement supersedes
-/// every edit inside it, byte-for-byte.
-fn drop_superseded(edits: &mut Vec<Edit>) -> Vec<Edit> {
+/// The plan's edits in stream order, which is not site order: a popped
+/// element lies behind the sites inside the ones before it. Every planned
+/// edit is kept, since none is planned inside an earlier one.
+fn in_stream_order(mut edits: Vec<Edit<'_>>) -> Vec<Edit<'_>> {
     // Ascending start; same-offset inserts deepest-first (module docs on
     // `Edit::depth`).
     use core::cmp::Reverse;
     edits.sort_by_key(|e| (e.start, Reverse(e.depth)));
-    let mut kept: Vec<Edit> = Vec::with_capacity(edits.len());
-    // The last kept non-empty range, as `(start, end)`.
+    debug_assert!(disjoint(&edits), "an edit lies inside an earlier planned one");
+    edits
+}
+
+fn disjoint(edits: &[Edit<'_>]) -> bool {
+    // The last non-empty range, as `(start, end)`.
     let mut covered: Option<(u32, u32)> = None;
-    for edit in edits.drain(..) {
-        if covered.is_some_and(|range| inside(&edit, range)) {
-            continue;
-        }
+    edits.iter().all(|edit| {
+        let free = !covered.is_some_and(|range| inside(edit, range));
         if edit.end > edit.start {
             covered = Some((edit.start, edit.end));
         }
-        kept.push(edit);
-    }
-    kept
+        free
+    })
 }
 
-/// Whether `edit` lies inside the kept range `(start, end)`. Edits arrive
+/// Whether `edit` lies inside the range `(start, end)`. Edits arrive
 /// in ascending start order, so one that starts before `end` is inside.
 /// An insert at `end` itself is inside when the container it inserts into
 /// is: an append to an object ends on the byte the object ends on, so its
 /// offset cannot tell it from a sibling that follows the range. An
-/// insert's last patched header is its own container (`with_self`).
-fn inside(edit: &Edit, (start, end): (u32, u32)) -> bool {
+/// insert's last patched header is its own container (`Site::edited`).
+fn inside(edit: &Edit<'_>, (start, end): (u32, u32)) -> bool {
     if edit.start < end {
-        debug_assert!(edit.end <= end, "value extents nest, never straddle");
         return true;
     }
     let insert_at_end = edit.start == end && edit.end == edit.start;
@@ -1029,10 +1182,9 @@ fn inside(edit: &Edit, (start, end): (u32, u32)) -> bool {
 /// Stream the new document in one pass: gaps memcpy, ancestor headers
 /// re-cover their new body length, edit ranges emit their replacement.
 #[allow(clippy::disallowed_methods, reason = "raw: one pass over one body a command")]
-fn build_output(body: &[u8], kept: &[Edit], max_body: usize) -> Result<Vec<u8>, ApplyError> {
+fn build_output(body: &[u8], kept: &[Edit<'_>], max_body: usize) -> Result<Vec<u8>, ApplyError> {
     // Per-header delta sums (BTreeMap: deterministic order, offsets are
-    // walk order). Only kept edits contribute — a superseded edit's
-    // bytes vanish inside its ancestor's replacement.
+    // walk order).
     let mut patches: BTreeMap<u32, i64> = BTreeMap::new();
     let mut total: i64 = 0;
     for edit in kept {
@@ -1067,7 +1219,7 @@ fn build_output(body: &[u8], kept: &[Edit], max_body: usize) -> Result<Vec<u8>, 
             }
             let e = edit_iter.next().expect("peeked");
             out.extend_from_slice(&body[pos..e.start as usize]);
-            out.extend_from_slice(&e.repl);
+            e.repl.write_into(&mut out);
             pos = e.end as usize;
         }
         debug_assert!(pos <= hdr as usize, "patched headers lie outside kept edit ranges");
@@ -1081,7 +1233,7 @@ fn build_output(body: &[u8], kept: &[Edit], max_body: usize) -> Result<Vec<u8>, 
     }
     for e in edit_iter {
         out.extend_from_slice(&body[pos..e.start as usize]);
-        out.extend_from_slice(&e.repl);
+        e.repl.write_into(&mut out);
         pos = e.end as usize;
     }
     out.extend_from_slice(&body[pos..]);

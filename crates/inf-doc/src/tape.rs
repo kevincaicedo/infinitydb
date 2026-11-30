@@ -1109,6 +1109,19 @@ fn keyref_at(body: &[u8], dict: Dict<'_>, off: usize) -> (KeyAt, usize) {
     (KeyAt::Dict { start, end }, off + 3)
 }
 
+/// One validated object entry at `off` of an entry region: its key, its value,
+/// and the offsets of its value and of the entry behind it.
+#[inline]
+fn read_entry<'a>(
+    entries: &'a [u8],
+    dict: Dict<'a>,
+    off: usize,
+) -> (DocStr<'a>, ValueRef<'a>, usize, usize) {
+    let (key, value_at) = read_key(entries, dict, off);
+    let (value, next) = read_value(entries, dict, value_at);
+    (key, value, value_at, next)
+}
+
 impl<'a> ObjRef<'a> {
     /// The entry region: where the object lives (ADR-0217 D5).
     #[inline]
@@ -1131,6 +1144,18 @@ impl<'a> ObjRef<'a> {
     pub(crate) fn iter(&self) -> ObjIter<'a> {
         ObjIter { entries: self.entries, dict: self.dict, off: 0 }
     }
+
+    /// The key of the entry an iterator of this object passed at `off`.
+    #[inline]
+    pub(crate) fn key_from(&self, off: usize) -> DocStr<'a> {
+        read_key(self.entries, self.dict, off).0
+    }
+
+    /// The entries from `off`, where an iterator of this object passed one.
+    #[inline]
+    pub(crate) fn iter_from(&self, off: usize) -> ObjIter<'a> {
+        ObjIter { entries: self.entries, dict: self.dict, off }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1147,10 +1172,24 @@ impl<'a> Iterator for ObjIter<'a> {
         if self.off == self.entries.len() {
             return None;
         }
-        let (key, val_at) = read_key(self.entries, self.dict, self.off);
-        let (value, next) = read_value(self.entries, self.dict, val_at);
+        let (key, value, _, next) = read_entry(self.entries, self.dict, self.off);
         self.off = next;
         Some((key, value))
+    }
+}
+
+impl<'a> ObjIter<'a> {
+    /// The next entry, with the offsets of its key, of its value and of its
+    /// end in [`ObjRef::extent`].
+    #[inline]
+    pub(crate) fn next_located(&mut self) -> Option<(DocStr<'a>, ValueRef<'a>, [usize; 3])> {
+        if self.off == self.entries.len() {
+            return None;
+        }
+        let (key, value, value_at, next) = read_entry(self.entries, self.dict, self.off);
+        let at = [self.off, value_at, next];
+        self.off = next;
+        Some((key, value, at))
     }
 }
 
@@ -1177,19 +1216,21 @@ impl<'a> ArrRef<'a> {
         ArrIter { body: self.body, dict: self.dict, off: 0 }
     }
 
-    /// The element at `ordinal` and the entries passed to it, or the array's
-    /// entries when it has none. The walk stops one entry past
-    /// `entries_max`, with no element.
+    /// The element at `ordinal`, with the offsets of its start and its end in
+    /// [`Self::extent`], and the entries passed to it, or the array's entries
+    /// when it has none. The walk stops one entry past `entries_max`, with no
+    /// element.
     #[allow(
         clippy::arithmetic_side_effects,
         reason = "bound: each entry passed is at least one byte of `body`, so \
                   passed <= body.len() <= isize::MAX, which a u64 holds"
     )]
-    pub(crate) fn index_within(
+    #[inline]
+    pub(crate) fn locate_within(
         &self,
         ordinal: u64,
         entries_max: u64,
-    ) -> (Option<ValueRef<'a>>, u64) {
+    ) -> (Option<(ValueRef<'a>, [usize; 2])>, u64) {
         let mut off = 0;
         let mut passed: u64 = 0;
         while off < self.body.len() {
@@ -1198,11 +1239,22 @@ impl<'a> ArrRef<'a> {
                 return (None, passed);
             }
             if passed > ordinal {
-                return (Some(read_value(self.body, self.dict, off).0), passed);
+                let (value, next) = read_value(self.body, self.dict, off);
+                return (Some((value, [off, next])), passed);
             }
             off = skip_value(self.body, off);
         }
         (None, passed)
+    }
+
+    /// [`Self::locate_within`]'s element alone.
+    pub(crate) fn index_within(
+        &self,
+        ordinal: u64,
+        entries_max: u64,
+    ) -> (Option<ValueRef<'a>>, u64) {
+        let (found, passed) = self.locate_within(ordinal, entries_max);
+        (found.map(|(value, _)| value), passed)
     }
 }
 

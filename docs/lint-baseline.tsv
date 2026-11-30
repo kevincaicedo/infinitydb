@@ -46,9 +46,7 @@ fn_length	3	bins/inf-sim/src/txmodel/acquisition.rs
 fn_length	1	bins/inf-sim/src/txmodel/durable.rs
 fn_length	1	bins/inf-sim/src/txmodel/watch.rs
 fn_length	1	bins/inf/src/main.rs
-fn_length	1	crates/inf-doc/src/apply.rs
 fn_length	1	crates/inf-doc/src/json.rs
-fn_length	1	crates/inf-doc/src/merge.rs
 fn_length	1	crates/inf-doc/src/path/eval.rs
 fn_length	1	crates/inf-doc/src/tape.rs
 fn_length	1	crates/inf-log/src/ckpt/read.rs

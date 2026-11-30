@@ -14,8 +14,8 @@
 use core::cmp::Ordering;
 
 use crate::arena;
-use crate::path::{EntryMeter, EvalError, blocks_of, compare_charge};
-use crate::tape::{self, DocStr, ValueRef};
+use crate::path::{EntryMeter, EvalError, append_charge, blocks_of, compare_charge};
+use crate::tape::{self, Dict, DocStr, ValueRef, read_value};
 
 /// A document value behind either physical form.
 #[derive(Copy, Clone, Debug)]
@@ -98,6 +98,26 @@ impl<'a> Iterator for ObjEntries<'a> {
     }
 }
 
+impl<'a> ObjEntries<'a> {
+    /// The next entry, with where it lies on the tape.
+    pub(crate) fn next_located(
+        &mut self,
+    ) -> Option<(DocStr<'a>, DocValue<'a>, Option<EntryRange>)> {
+        match self {
+            ObjEntries::Tape(it) => {
+                it.next_located().map(|(key, value, [begin, value_at, end])| {
+                    let at = EntryRange {
+                        key: TapeRange::of(begin, value_at),
+                        value: TapeRange::of(value_at, end),
+                    };
+                    (key, DocValue::of_tape(value), Some(at))
+                })
+            }
+            ObjEntries::Arena(it) => it.next().map(|(key, value)| (key, value, None)),
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum ArrCursor<'a> {
     Tape(tape::ArrRef<'a>),
@@ -129,6 +149,27 @@ impl<'a> ArrCursor<'a> {
         }
     }
 
+    /// [`Self::index_within`], with where the element lies on the tape.
+    pub(crate) fn locate_within(
+        &self,
+        ordinal: u64,
+        entries_max: u64,
+    ) -> (Option<(DocValue<'a>, Option<TapeRange>)>, u64) {
+        match self {
+            ArrCursor::Tape(a) => {
+                let (found, passed) = a.locate_within(ordinal, entries_max);
+                let located = found.map(|(value, [begin, end])| {
+                    (DocValue::of_tape(value), Some(TapeRange::of(begin, end)))
+                });
+                (located, passed)
+            }
+            ArrCursor::Arena(a) => {
+                let (found, passed) = a.index_within(ordinal);
+                (found.map(|value| (value, None)), passed)
+            }
+        }
+    }
+
     pub(crate) fn iter(&self) -> ArrEntries<'a> {
         match self {
             ArrCursor::Tape(a) => ArrEntries::Tape(a.iter()),
@@ -152,6 +193,66 @@ impl<'a> Iterator for ArrEntries<'a> {
             ArrEntries::Arena(it) => it.next(),
         }
     }
+}
+
+// ---- where a value lies: a plan's and a merge's (ADR-0217 D8) --------------------
+
+/// Where bytes of a tape container lie: offsets from its first entry,
+/// half-open. Two integers that index nothing: the container they came from
+/// alone copies them, charged.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TapeRange {
+    pub(crate) begin: u32,
+    pub(crate) end: u32,
+}
+
+impl TapeRange {
+    /// A container's extent is a u24 length, so both offsets fit.
+    fn of(begin: usize, end: usize) -> TapeRange {
+        debug_assert!(begin <= end);
+        TapeRange { begin: begin as u32, end: end as u32 }
+    }
+}
+
+/// Where an object's entry lies: its key, and its value right behind it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EntryRange {
+    pub(crate) key: TapeRange,
+    pub(crate) value: TapeRange,
+}
+
+/// Appends a range of a container's own extent to `out`, the blocks `out`
+/// grows by charged.
+fn copy_extent(
+    extent: &[u8],
+    range: TapeRange,
+    out: &mut Vec<u8>,
+    meter: &mut EntryMeter,
+) -> Result<(), EvalError> {
+    let bytes = &extent[range.begin as usize..range.end as usize];
+    meter.charge(append_charge(out.len(), bytes.len()))?;
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// The first entry of `key` (memcmp) among an object's, with its ordinal, each
+/// entry the search passes charged with its compare.
+fn search<'a, T>(
+    entries: impl Iterator<Item = (DocStr<'a>, T)>,
+    key: &[u8],
+    meter: &mut EntryMeter,
+) -> Result<Option<(u32, T)>, EvalError> {
+    let compared = compare_charge(key.len());
+    for (ordinal, (name, value)) in (0u32..).zip(entries) {
+        // Equal lengths are compared first: a key of another length reads no
+        // byte of this one.
+        let same_length = name.as_bytes().len() == key.len();
+        meter.charge(if same_length { compared } else { 1 })?;
+        if name.same_bytes(key) {
+            return Ok(Some((ordinal, value)));
+        }
+    }
+    Ok(None)
 }
 
 // ---- the read layer: views that charge the command's meter (ADR-0217 D8) ---------
@@ -225,6 +326,36 @@ impl<'a> MatchValue<'a> {
             MatchValue::Str(s) => DocValue::Str(s.raw),
             MatchValue::Obj(o) => DocValue::Obj(o.raw),
             MatchValue::Arr(a) => DocValue::Arr(a.raw),
+        }
+    }
+}
+
+impl MatchValue<'_> {
+    /// Whether `written`, one value's canonical bytes, encodes this value. The
+    /// caller charged those bytes as it wrote them, and the compare reads no
+    /// more; one value has one encoding (ADR-0036), so equal values are equal
+    /// bytes. A value on the arena form has none.
+    pub(crate) fn is_written_as(&self, written: &[u8]) -> bool {
+        use ValueRef as Written;
+        let written = read_value(written, Dict::empty(), 0).0;
+        match self {
+            MatchValue::Null => matches!(written, Written::Null),
+            MatchValue::Bool(b) => matches!(written, Written::Bool(w) if w == *b),
+            MatchValue::I64(i) => matches!(written, Written::I64(w) if w == *i),
+            MatchValue::F64(f) => {
+                matches!(written, Written::F64(w) if w.to_bits() == f.to_bits())
+            }
+            MatchValue::Str(s) => {
+                matches!(written, Written::Str(w) if s.raw.same_bytes(w.as_bytes()))
+            }
+            MatchValue::Obj(MatchObj { raw: ObjCursor::Tape(o) }) => {
+                matches!(written, Written::Obj(w) if o.extent() == w.extent())
+            }
+            MatchValue::Arr(MatchArr { raw: ArrCursor::Tape(a) }) => {
+                matches!(written, Written::Arr(w) if a.extent() == w.extent())
+            }
+            MatchValue::Obj(MatchObj { raw: ObjCursor::Arena(_) })
+            | MatchValue::Arr(MatchArr { raw: ArrCursor::Arena(_) }) => false,
         }
     }
 }
@@ -422,17 +553,50 @@ impl<'a> MatchObj<'a> {
         key: &[u8],
         meter: &mut EntryMeter,
     ) -> Result<Option<(u32, MatchValue<'a>)>, EvalError> {
-        let compared = compare_charge(key.len());
-        for (ordinal, (name, value)) in (0u32..).zip(self.raw.iter()) {
-            // Equal lengths are compared first: a key of another length
-            // reads no byte of this one.
-            let same_length = name.as_bytes().len() == key.len();
-            meter.charge(if same_length { compared } else { 1 })?;
-            if name.same_bytes(key) {
-                return Ok(Some((ordinal, MatchValue::of(value))));
-            }
+        let found = search(self.raw.iter(), key, meter)?;
+        Ok(found.map(|(ordinal, value)| (ordinal, MatchValue::of(value))))
+    }
+
+    /// [`MatchObj::get`], with where the value lies: none on the arena form.
+    pub(crate) fn get_located(
+        &self,
+        key: &[u8],
+        meter: &mut EntryMeter,
+    ) -> Result<Option<(MatchValue<'a>, Option<TapeRange>)>, EvalError> {
+        let mut raw = self.raw.iter();
+        let entries = core::iter::from_fn(|| {
+            raw.next_located().map(|(name, value, at)| (name, (value, at.map(|at| at.value))))
+        });
+        let found = search(entries, key, meter)?;
+        Ok(found.map(|(_, (value, at))| (MatchValue::of(value), at)))
+    }
+
+    /// Appends the bytes of a range of this object's own entries to `out`,
+    /// the blocks `out` grows by charged: ⌈b/64⌉ for b bytes in all, however
+    /// many copies write them.
+    pub(crate) fn copy_range_into(
+        &self,
+        range: TapeRange,
+        out: &mut Vec<u8>,
+        meter: &mut EntryMeter,
+    ) -> Result<(), EvalError> {
+        let extent = match self.raw {
+            ObjCursor::Tape(o) => o.extent(),
+            ObjCursor::Arena(_) => &[],
+        };
+        copy_extent(extent, range, out, meter)
+    }
+
+    /// Its entries by key, charged a binary search a key: none on the arena
+    /// form.
+    pub(crate) fn key_index(
+        &self,
+        meter: &mut EntryMeter,
+    ) -> Result<Option<KeyIndex<'a>>, EvalError> {
+        match self.raw {
+            ObjCursor::Tape(object) => KeyIndex::build(object, meter).map(Some),
+            ObjCursor::Arena(_) => Ok(None),
         }
-        Ok(None)
     }
 
     /// Its entries in document order, each charged as it is yielded.
@@ -461,6 +625,91 @@ impl<'a> MatchObjIter<'a> {
         let Some((key, value)) = self.raw.next() else { return Ok(None) };
         meter.charge(1)?;
         Ok(Some((MatchStr { raw: key }, MatchValue::of(value))))
+    }
+}
+
+impl<'a> MatchObjIter<'a> {
+    /// [`MatchObjIter::next`], with where the entry lies: none on the arena
+    /// form.
+    #[allow(clippy::type_complexity, reason = "the twin's item, and where it lies")]
+    pub(crate) fn next_located(
+        &mut self,
+        meter: &mut EntryMeter,
+    ) -> Result<Option<(MatchStr<'a>, MatchValue<'a>, Option<EntryRange>)>, EvalError> {
+        let Some((key, value, at)) = self.raw.next_located() else { return Ok(None) };
+        meter.charge(1)?;
+        Ok(Some((MatchStr { raw: key }, MatchValue::of(value), at)))
+    }
+}
+
+/// An object's entries sorted by their keys (memcmp), so that a lookup costs a
+/// binary search and not a walk (ADR-0217 D10). A canonical object holds each
+/// key once.
+pub(crate) struct KeyIndex<'a> {
+    object: tape::ObjRef<'a>,
+    by_key: Vec<KeyedEntry>,
+}
+
+#[derive(Copy, Clone)]
+struct KeyedEntry {
+    /// Its offset in the object's extent.
+    at: u32,
+    ordinal: u32,
+}
+
+impl<'a> KeyIndex<'a> {
+    fn build(object: tape::ObjRef<'a>, meter: &mut EntryMeter) -> Result<KeyIndex<'a>, EvalError> {
+        let mut by_key = Vec::with_capacity(object.iter().count());
+        let mut blocks: u64 = 0;
+        let mut entries = object.iter();
+        while let Some((key, _, [begin, ..])) = entries.next_located() {
+            blocks += compare_charge(key.as_bytes().len());
+            by_key.push(KeyedEntry { at: begin as u32, ordinal: by_key.len() as u32 });
+        }
+        let mut index = KeyIndex { object, by_key };
+        meter.charge(index.probes() * blocks)?;
+        let key_of = |entry: &KeyedEntry| object.key_from(entry.at as usize).as_bytes();
+        index.by_key.sort_unstable_by(|a, b| key_of(a).cmp(key_of(b)));
+        Ok(index)
+    }
+
+    /// ⌈log₂(p + 1)⌉: the keys a binary search of p compares at most.
+    fn probes(&self) -> u64 {
+        u64::from(usize::BITS - self.by_key.len().leading_zeros())
+    }
+
+    /// How many entries the object holds.
+    pub(crate) fn count(&self) -> usize {
+        self.by_key.len()
+    }
+
+    /// The entry of `key`: its ordinal, its value and where that lies, each
+    /// probe charged the key's blocks, whatever the probe reads.
+    #[allow(clippy::type_complexity, reason = "a search's item, and where it lies")]
+    pub(crate) fn find(
+        &self,
+        key: MatchStr<'_>,
+        meter: &mut EntryMeter,
+    ) -> Result<Option<(u32, MatchValue<'a>, TapeRange)>, EvalError> {
+        let needle = key.raw.as_bytes();
+        meter.charge(self.probes() * compare_charge(needle.len()))?;
+        let (mut begin, mut end) = (0, self.by_key.len());
+        while begin < end {
+            let middle = begin + (end - begin) / 2;
+            let entry = self.by_key[middle];
+            match self.object.key_from(entry.at as usize).as_bytes().cmp(needle) {
+                Ordering::Less => begin = middle + 1,
+                Ordering::Greater => end = middle,
+                Ordering::Equal => return Ok(self.entry(entry)),
+            }
+        }
+        Ok(None)
+    }
+
+    fn entry(&self, entry: KeyedEntry) -> Option<(u32, MatchValue<'a>, TapeRange)> {
+        let (_, value, [_, begin, end]) =
+            self.object.iter_from(entry.at as usize).next_located()?;
+        Some((entry.ordinal, MatchValue::of_tape(value), TapeRange::of(begin, end)))
     }
 }
 
@@ -503,6 +752,33 @@ impl<'a> MatchArr<'a> {
         let (value, passed) = self.raw.index_within(ordinal, meter.reach());
         meter.charge(passed)?;
         Ok(value.map(MatchValue::of))
+    }
+
+    /// [`MatchArr::index`], with where the element lies: none on the arena
+    /// form.
+    pub(crate) fn index_located(
+        &self,
+        ordinal: u64,
+        meter: &mut EntryMeter,
+    ) -> Result<Option<(MatchValue<'a>, Option<TapeRange>)>, EvalError> {
+        let (found, passed) = self.raw.locate_within(ordinal, meter.reach());
+        meter.charge(passed)?;
+        Ok(found.map(|(value, at)| (MatchValue::of(value), at)))
+    }
+
+    /// Appends the bytes of a range of this array's own elements to `out`,
+    /// the blocks `out` grows by charged.
+    pub(crate) fn copy_range_into(
+        &self,
+        range: TapeRange,
+        out: &mut Vec<u8>,
+        meter: &mut EntryMeter,
+    ) -> Result<(), EvalError> {
+        let extent = match self.raw {
+            ArrCursor::Tape(a) => a.extent(),
+            ArrCursor::Arena(_) => &[],
+        };
+        copy_extent(extent, range, out, meter)
     }
 
     /// Its elements in order, each charged as it is yielded.

@@ -170,6 +170,12 @@ pub(crate) fn blocks_of(bytes: usize) -> u64 {
     bytes.div_ceil(ENTRY_COMPARE_BYTES) as u64
 }
 
+/// What `added` bytes charge behind the `written` a buffer holds: ⌈b/64⌉ for
+/// b bytes in all, however many copies write them.
+pub(crate) fn append_charge(written: usize, added: usize) -> u64 {
+    blocks_of(written.saturating_add(added)).saturating_sub(blocks_of(written))
+}
+
 /// `Child(key)`: the entry's ordinal beside its value, each entry the search
 /// passes charged with its compare.
 #[allow(clippy::disallowed_methods, reason = "raw: the search charges each entry it passes")]
@@ -234,10 +240,6 @@ impl core::fmt::Debug for Evaluation<'_> {
 #[derive(Debug)]
 pub struct Located<'a> {
     pub matches: Matches,
-    #[cfg_attr(
-        not(any(test, fuzzing, feature = "test-support")),
-        expect(dead_code, reason = "the plan still reads its sites from the raw tier")
-    )]
     pub values: Vec<MatchValue<'a>>,
 }
 
@@ -1788,6 +1790,85 @@ mod view_tests {
             Some(count)
         };
         assert_eq!(in_object(walked), (Some(2), 2));
+    }
+
+    /// The plan's and the merge's reads spend what their public twins do, on
+    /// both forms.
+    #[test]
+    fn a_located_read_is_charged_as_its_twin() {
+        let object = format!(r#"{{"a":1,"{0}y":[2],"{0}x":3}}"#, "k".repeat(99));
+        let long = format!("{}x", "k".repeat(99));
+        for (key, charged) in [("a", 1), (long.as_str(), 1 + 2 + 2), ("z", 3)] {
+            let twins = |value: MatchValue<'_>, meter: &mut EntryMeter| {
+                let MatchValue::Obj(object) = value else { panic!("an object") };
+                let start = meter.left();
+                let read = object.get(key.as_bytes(), meter).expect("a whole meter").is_some();
+                let middle = meter.left();
+                let located = object.get_located(key.as_bytes(), meter).expect("a whole meter");
+                (read, located.is_some(), start - middle, middle - meter.left())
+            };
+            let (read, located, plain, twin) = spent(&object, twins).0;
+            assert_eq!((read, plain), (located, twin), "{key}: entries charged");
+            assert_eq!(plain, charged, "{key}: entries charged");
+        }
+        for ordinal in [0, 2, 3] {
+            let twins = |value: MatchValue<'_>, meter: &mut EntryMeter| {
+                let MatchValue::Arr(array) = value else { panic!("an array") };
+                let start = meter.left();
+                let read = array.index(ordinal, meter).expect("a whole meter").is_some();
+                let middle = meter.left();
+                let located = array.index_located(ordinal, meter).expect("a whole meter");
+                (read, located.is_some(), start - middle, middle - meter.left())
+            };
+            let (read, located, plain, twin) = spent("[10,20,30]", twins).0;
+            assert_eq!((read, plain), (located, twin), "{ordinal}: entries charged");
+        }
+        let walked = |value: MatchValue<'_>, meter: &mut EntryMeter| {
+            let MatchValue::Obj(object) = value else { panic!("an object") };
+            let mut entries = object.entries();
+            let mut count = 0;
+            while entries.next_located(meter).expect("a whole meter").is_some() {
+                count += 1;
+            }
+            count
+        };
+        assert_eq!(spent(&object, walked), (3, 3), "entries charged");
+    }
+
+    /// A range names its entry's own bytes, which a copy charges by the block
+    /// its buffer grows by; on the arena form there is none, and no key index.
+    #[test]
+    fn a_range_names_its_entrys_bytes_on_the_tape_alone() {
+        let json = format!(r#"{{"a":[1,2],"b":"{}","c":7}}"#, "s".repeat(100));
+        let doc = tape(&json);
+        let tape_doc = TapeDoc::from_bytes(&doc).expect("a valid document");
+        let body = &doc[crate::HEADER_LEN..];
+        let MatchValue::Obj(object) = tape_doc.root() else { panic!("an object") };
+        let mut meter = EntryMeter::new();
+        let mut entries = object.entries();
+        let mut copied = Vec::new();
+        while let Some((_, _, at)) = entries.next_located(&mut meter).expect("a whole meter") {
+            let at = at.expect("the tape form");
+            assert_eq!(at.key.end, at.value.begin, "a value adjoins its key");
+            for range in [at.key, at.value] {
+                object.copy_range_into(range, &mut copied, &mut meter).expect("a whole meter");
+            }
+        }
+        assert_eq!(copied, &body[4..], "the entries' bytes in order");
+        let charged = PATH_WALK_ENTRIES_MAX - meter.left();
+        assert_eq!(charged, 3 + (body.len() as u64 - 4).div_ceil(64), "entries charged");
+
+        let mut arena = Arena::new(ArenaConfig::default());
+        let built = ArenaDoc::from_tape(&tape_doc, &mut arena).expect("morphs");
+        let MatchValue::Obj(object) = built.root_value(&arena) else { panic!("an object") };
+        let found = object.get_located(b"a", &mut meter).expect("a whole meter");
+        let (value, range) = found.expect("a member");
+        assert!(range.is_none());
+        let MatchValue::Arr(array) = value else { panic!("an array") };
+        let element = array.index_located(1, &mut meter).expect("a whole meter");
+        assert!(element.expect("an element").1.is_none());
+        assert!(object.key_index(&mut meter).expect("a whole meter").is_none());
+        built.free(&mut arena);
     }
 
     /// Each looping read is refused at a spent meter, and what is free is not.

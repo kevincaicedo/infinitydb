@@ -60,6 +60,10 @@ pub mod intern;
 pub mod json;
 pub mod limits;
 mod merge;
+// The merge as it stood before it became linear: the linear one's oracle.
+#[allow(clippy::disallowed_methods, reason = "test-only: the oracle walks raw values")]
+#[cfg(test)]
+mod merge_frozen;
 #[cfg(any(test, fuzzing, feature = "test-support"))]
 #[allow(clippy::disallowed_methods, reason = "raw: the test model decodes a whole value")]
 pub mod model;
