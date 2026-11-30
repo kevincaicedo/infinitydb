@@ -69,6 +69,8 @@ mod marks;
 mod mget_audit;
 #[cfg(test)]
 mod park;
+#[cfg(test)]
+mod pool_wait;
 mod run;
 mod stop_tick;
 mod tier_budget;
@@ -1353,6 +1355,7 @@ pub struct DurableReport {
     pub frames_in_flight_max: u64,
     pub frame_waits_barrier: u64,
     pub frame_waits_rotation: u64,
+    pub frame_waits_space: u64,
     /// Reorder-window hold episodes (ADR-0087 D2 as amended), scraped at
     /// the cut — the `m2-reorder-window` oracle's observable.
     pub frame_waits_reorder: u64,
@@ -2135,9 +2138,15 @@ fn log_geometry(scenario: &DurableScenario) -> inf_server::LogGeometry {
         prealloc: scenario.prealloc,
         ..Default::default()
     };
+    // Canary: the pool-wait classes' ring is the segment itself, a pair the
+    // unchecked geometry alone builds.
+    let ring_bytes = if cfg!(inf_canary_log_geometry_unchecked) && scenario.recycle_oracle {
+        scenario.segment_bytes
+    } else {
+        inf_log::max_staging_capacity_bytes(segment)
+    };
     let staging = inf_server::StagingConfig {
-        capacity_bytes: inf_log::max_staging_capacity_bytes(segment)
-            .min(inf_log::DEFAULT_STAGING_BYTES),
+        capacity_bytes: ring_bytes.min(inf_log::DEFAULT_STAGING_BYTES),
         frames_in_flight: scenario.frames_in_flight,
     };
     inf_server::LogGeometry::new(staging, segment).expect("a scenario's log geometry")

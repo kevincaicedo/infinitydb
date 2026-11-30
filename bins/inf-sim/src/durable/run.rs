@@ -43,6 +43,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         frames_in_flight_max: 0,
         frame_waits_barrier: 0,
         frame_waits_rotation: 0,
+        frame_waits_space: 0,
         frame_waits_reorder: 0,
         frame_waits_ledger: 0,
         frame_waits_ack_map: 0,
@@ -852,6 +853,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 report.frames_in_flight_max.max(stats.frames_in_flight_max);
             report.frame_waits_barrier += stats.frame_waits_barrier;
             report.frame_waits_rotation += stats.frame_waits_rotation;
+            report.frame_waits_space += stats.frame_waits_space;
             report.frame_waits_reorder += stats.frame_waits_reorder;
             if scenario.reorder_oracle && stats.frame_waits_reorder > 0 {
                 frame_queue_filled(scenario.seed, cell, &node, &mut report);
@@ -887,6 +889,18 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                         stats.recycle_waits_started,
                         stats.recycle_waits_satisfied,
                         stats.recycle_waits_expired
+                    ),
+                );
+            }
+            // Every staged frame has a segment (ADR-0221 D3): no rotation
+            // makes its own next segment, and none waits for one.
+            if stats.segment_inline_preallocs + stats.frame_waits_space > 0 {
+                fail(
+                    &mut report,
+                    format!(
+                        "FRAME WITHOUT A SEGMENT seed {:#x} cell {cell}: {} inline preallocs, {} \
+                         frames that waited for space",
+                        scenario.seed, stats.segment_inline_preallocs, stats.frame_waits_space
                     ),
                 );
             }

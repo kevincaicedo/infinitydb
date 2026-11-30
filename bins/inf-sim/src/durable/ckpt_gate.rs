@@ -449,6 +449,14 @@ impl Life {
 
     /// The power cut, and the node booted from what survived it.
     fn cut_and_reboot(self, shape: &Shape, observer: &TraceObserver, salt: u64) -> Life {
+        // Every staged frame has a segment (ADR-0221 D3): no rotation makes
+        // its own next segment, and none waits for one.
+        let stats = self.stats();
+        assert_eq!(
+            (stats.segment_inline_preallocs, stats.frame_waits_space),
+            (0, 0),
+            "FRAME WITHOUT A SEGMENT: inline preallocs, frames that waited for space"
+        );
         let Life { node, rng, clock, disk, .. } = self;
         drop(node); // the process dies: in-flight state vanishes
         disk.hold_barriers(None);

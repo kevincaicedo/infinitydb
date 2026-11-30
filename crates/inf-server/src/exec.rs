@@ -451,6 +451,9 @@ pub struct NodeState {
     pub frame_waits_barrier: Cell<u64>,
     pub frame_waits_rotation: Cell<u64>,
     pub frame_waits_reorder: Cell<u64>,
+    /// Staged frames that found no segment and could make none, once per held
+    /// frame, cell scope: no legal log geometry holds one (ADR-0221 D3).
+    pub frame_waits_space: Cell<u64>,
     /// The fsync ledger's holds, cell scope, once per held frame: a frame
     /// held for the rotation's unfolded seal, and one held for a full ack
     /// map; and MAINTAIN ticks that skipped a prealloc or zero-fill barrier

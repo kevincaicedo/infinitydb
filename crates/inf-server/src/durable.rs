@@ -478,6 +478,10 @@ pub struct DurableStats {
     /// episode like the other two; a non-zero value names a wedging
     /// device, never an engine regression.
     pub frame_waits_reorder: u64,
+    /// Staged frames that found no segment and could make none, once per
+    /// held frame. On a legal geometry every staged frame has a segment
+    /// (ADR-0221 D3), so a non-zero value is a defect.
+    pub frame_waits_space: u64,
     /// The fsync ledger's holds, cell scope, once per held frame whatever
     /// held it first: a staged frame held because it needs a rotation and
     /// the previous rotation's seal has not folded (the rotation class's
@@ -640,14 +644,16 @@ pub struct DurableStats {
     pub write_stall_max_us: u64,
 }
 
-/// The fsync ledger's two holds a held frame was counted for. Each counts
-/// once per held frame, whatever held the frame first: a frame that needs
-/// a rotation may wait for its drain, then for the previous seal's fold, in
-/// one episode, and the episode's first reason would hide the seal's.
+/// The holds a held frame was counted for: the fsync ledger's two and the
+/// wait for a segment. Each counts once per held frame, whatever held the
+/// frame first: a frame that needs a rotation may wait for its drain, then
+/// for the previous seal's fold, in one episode, and the episode's first
+/// reason would hide the seal's.
 #[derive(Copy, Clone, Debug, Default)]
-struct LedgerHoldsCounted {
+struct FrameHoldsCounted {
     seal: bool,
     ack_map: bool,
+    space: bool,
 }
 
 /// One point of the ack map: a queued frame's exclusive end and the last
@@ -728,14 +734,16 @@ pub(crate) struct DurableCell<F: SegmentFs> {
     frame_waits_barrier: u64,
     frame_waits_rotation: u64,
     frame_waits_reorder: u64,
+    /// Frames held for a segment none could make.
+    frame_waits_space: u64,
     /// Frames held for an unfolded seal (the rotation class) and for a full
-    /// ack map, each once per held frame (`ledger_holds_counted`); MAINTAIN
+    /// ack map, each once per held frame (`frame_holds_counted`); MAINTAIN
     /// ticks that skipped a prealloc or zero-fill barrier at its class's
     /// budget.
     frame_waits_ledger: u64,
     frame_waits_ack_map: u64,
     ledger_prealloc_deferrals: u64,
-    ledger_holds_counted: LedgerHoldsCounted,
+    frame_holds_counted: FrameHoldsCounted,
     /// Frames held for an outstanding extent barrier, per episode: the
     /// holds that closed the extent-seal window.
     frame_waits_extent: u64,
@@ -879,10 +887,11 @@ impl<F: SegmentFs> DurableCell<F> {
             frame_waits_barrier: 0,
             frame_waits_rotation: 0,
             frame_waits_reorder: 0,
+            frame_waits_space: 0,
             frame_waits_ledger: 0,
             frame_waits_ack_map: 0,
             ledger_prealloc_deferrals: 0,
-            ledger_holds_counted: LedgerHoldsCounted::default(),
+            frame_holds_counted: FrameHoldsCounted::default(),
             frame_waits_extent: 0,
             frame_held: false,
             timers,
@@ -1182,8 +1191,8 @@ impl<F: SegmentFs> DurableCell<F> {
             // this step, so a full map holds the frame (derived never to
             // occur: the map is at most the queue, the ledger and one).
             if !self.ack_map_admits() {
-                self.frame_waits_ack_map += u64::from(!self.ledger_holds_counted.ack_map);
-                self.ledger_holds_counted.ack_map = true;
+                self.frame_waits_ack_map += u64::from(!self.frame_holds_counted.ack_map);
+                self.frame_holds_counted.ack_map = true;
                 self.frame_held = true;
                 return;
             }
@@ -1228,6 +1237,11 @@ impl<F: SegmentFs> DurableCell<F> {
                     if self.rotor.space_exhausted() {
                         // Typed refusal already gates new admissions; the
                         // staged frame waits for space (maintain retries).
+                        // No legal geometry reaches it: row 5 leaves the
+                        // active segment room for what is staged (ADR-0221
+                        // D3).
+                        self.frame_waits_space += u64::from(!self.frame_holds_counted.space);
+                        self.frame_holds_counted.space = true;
                         return;
                     }
                     self.fail_stop("frame reserve", &err.to_string());
@@ -1281,8 +1295,8 @@ impl<F: SegmentFs> DurableCell<F> {
             Hold::ReorderWindow => self.frame_waits_reorder += u64::from(!self.frame_held),
             Hold::Barrier => self.frame_waits_barrier += u64::from(!self.frame_held),
             Hold::SealUnfolded => {
-                self.frame_waits_ledger += u64::from(!self.ledger_holds_counted.seal);
-                self.ledger_holds_counted.seal = true;
+                self.frame_waits_ledger += u64::from(!self.frame_holds_counted.seal);
+                self.frame_holds_counted.seal = true;
             }
         }
     }
@@ -1322,7 +1336,7 @@ impl<F: SegmentFs> DurableCell<F> {
     /// it was delivered, so no episode leaves a timer behind.
     fn note_issued(&mut self, cx: &mut LoopCx<'_>) {
         self.frame_held = false;
-        self.ledger_holds_counted = LedgerHoldsCounted::default();
+        self.frame_holds_counted = FrameHoldsCounted::default();
         let ended = [self.fill_episode.take(), self.group_episode.take()];
         let mut timers = cx.timers();
         for episode in ended.into_iter().flatten() {
@@ -1837,6 +1851,7 @@ impl<F: SegmentFs> DurableCell<F> {
             frame_waits_barrier: self.frame_waits_barrier,
             frame_waits_rotation: self.frame_waits_rotation,
             frame_waits_reorder: self.frame_waits_reorder,
+            frame_waits_space: self.frame_waits_space,
             frame_waits_ledger: self.frame_waits_ledger,
             frame_waits_ack_map: self.frame_waits_ack_map,
             ledger_prealloc_deferrals: self.ledger_prealloc_deferrals,

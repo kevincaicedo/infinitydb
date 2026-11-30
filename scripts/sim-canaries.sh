@@ -908,6 +908,10 @@ rows=(
   # first met (4 MiB of staging beside 64 KiB segments) is built, and the
   # geometry's own oracle reads the missing refusal.
   "inf_canary_log_geometry_unchecked crate-test inf-log test:geometry segment_below_the_largest_frame_is_refused expected SegmentBelowFrame"
+  # ADR-0221 D3: the same build, the pool-wait class's ring as large as its
+  # segment. A frame over three quarters of one meets the rotor waiting, and
+  # the rotation makes its own next segment on the append path.
+  "inf_canary_log_geometry_unchecked crate-test inf-sim lib a_frame_of_the_rings_most_strands_no_rotation POOL WAIT STRANDED A ROTATION"
   # ADR-0221 D3: a tiered write above an empty staging ring is refused.
   # Planted, `Oversized` answers `Full` to the tiered arms, so each of the
   # four writers parks on a release that never makes room.
