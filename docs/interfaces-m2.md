@@ -32,7 +32,7 @@ Formats defined by ADR-0011 unless noted.
 | Fault-point registry | `inf-foundation`/`inf-log`/`inf-server` | implemented (M2-S16/S17, ADR-0019/0020 — thread-local, feature-gated `fault-points`, deterministic triggers; 8 points wired + CI inventory check across all decl modules) |
 | Crash matrix (definition-as-data + runner) | `tests/crash-matrix` | implemented (M2-S17, ADR-0020 — `m2.toml` rows × policies × workloads × seeds, kill-and-recover on `MemFs`; fsyncgate child-process row; per-PR via workspace tests + expanded-seed nightly) |
 | Sim disk (lose/tear/reorder) | `inf-log::fs::sim` | implemented (M2-S18, ADR-0020 — `SimDisk`: volatile-until-fsync data, dir-fsync-ordered metadata, seeded sector-granular power cuts; driver ops executed by the `inf-sim` `SimDriver`) |
-| Durable plane over `SegmentFs` (generic) | `inf-server` | implemented (M2-S19, ADR-0021 D1 — `ServerPlane<O, F = StdSegmentFs>`, `DurableCell/CkptCell/ManifestCell/BootRecovery<F>`; `begin_recovery(fs, …)`; monomorphized, zero std-tier change) |
+| Durable plane over `SegmentFs` (generic) | `inf-server` | implemented (M2-S19, ADR-0021 D1 — `ServerPlane<O, F = StdSegmentFs>`, `DurableCell/CkptCell/ManifestCell/BootRecovery<F>`; `begin_recovery(fs, …)`; monomorphized, zero std-tier change); **accepted 2026-11-30, implementation open — ADR-0222:** begin_recovery also takes the &Pinned of the loop that drives the cell |
 | Detached control plane (`ControlInbox`) | `inf-server` | implemented (M2-S19, ADR-0021 D2 — `ControlHandle::detached[_with_catalog]` + inline `drain(fs, dir)`: catalog swaps + unlinks inside the deterministic sim loop; `load_catalog_from<F>`); the detached and spawned control planes take the cell's file system and return the worker and each cell's tier-file transport part (ADR-0156 D3, D5) |
 | Durability oracle + sweep (`m2-durable`) | `inf-sim` | implemented (M2-S19, ADR-0021 D3-D5 — ack-stream oracle incl. the survival audit on taxonomy-refused boots; `--sweep/--shard/--out`; 10k-seed gate artifact green; `Plant::FsyncLies` canary) |
 | Checkpoint board (`CkptBoard`/`CkptSlot`) | `inf-server::control` | implemented (M2-S20, ADR-0021 D6 — per-cell request/publication epoch slots; publication at the MANIFEST swap's dir-fsync commit; aborted swaps retry after backoff so `WAIT` cannot hang. ADR-0159 A1: an all-cell request word beside the slots, requests issued only by partition credits, cells observe the board through a bounded sweep) |
@@ -768,6 +768,10 @@ discipline:
   `SegmentRotor::maintain_deferred` (next-segment prealloc), both reactor
   tiers only; the synchronous tier (`open_cell_log`, tests, tooling)
   keeps blocking creates + dir-fsyncs.
+
+  > **Accepted 2026-11-30, implementation open — ADR-0222:** `open_cell_log`
+  > is then built under `test-support` alone, which no shipping build enables.
+
 - **Boot/prealloc metadata barriers** (`GroupCommit::register_boot_barrier`
   / `register_prealloc_barrier`, `SyncReason::{BootBarrier,
   PreallocBarrier}`): driver-ridden fdatasyncs on dir handles (held by the
@@ -1444,6 +1448,11 @@ debug assertion carrying `unsliced-drop`, outside an unwind. Dropped while
 `Assembling` it is an abandoned assembly, once `Stopping` process teardown;
 neither counts.
 
+> **Accepted 2026-11-30, implementation open — ADR-0222:** `Recovery::new` is
+> then crate-private. `ServerPlane::begin_recovery` takes no census: it passes
+> a clone of its plane's. A host passes its own only under `test-support`, to
+> `Recovery::unpinned` or `open_cell_log`.
+
 `INFO caps`, cell scope (a node fold is the reader's sum):
 `caps_scope:cell`, `cap_census_phase` (`assembling`, `serving`,
 `stopping`), `cap_assembly_violations`, `cap_unsliced_drops`, `cap_rows`,
@@ -1507,6 +1516,11 @@ count the arrivals that found it full.
   server's step tests and the sliced end-to-end tests.
   `IckReader` is the pull-based `.ick` loader (`read_ick` reimplemented
   on it; same audit, same fuzz target).
+
+  > **Accepted 2026-11-30, implementation open — ADR-0222:** a shipping build
+  > drives this machine through `ServerPlane::begin_recovery` alone;
+  > `open_cell_log` is then `test-support`'s.
+
 - > **Accepted 2026-10-04, implementation open — ADR-0174 A1:** the bound
   > above then reads: a checkpoint or replay step, and each step of the
   > tiered boot, is bounded by its budget, counted in charged work (the
@@ -1526,6 +1540,30 @@ count the arrivals that found it full.
   the prealloc-slack credits progress also carries). Unthrottled boots
   never park (`before_park`); recovery failure surfaces via
   `take_boot_error` → the assembly fail-stops the process.
+
+  > **Accepted 2026-11-30, implementation open — ADR-0222:** a durable boot
+  > owns its directory before it reads it. The directory is made if absent and
+  > opened once; its file system is read from that descriptor; `LOCK` is
+  > opened relative to it and locked, or refused at once; the directory's own
+  > lock is taken, waited for at most 60 s; the path must still name it
+  > (`owned`). Nothing else of the directory is read, written, made or
+  > unlinked before `owned`. Then, as before: the port check, the key-hash
+  > secret and its MANIFEST scan, the topology, the catalog, the control
+  > thread, the device probe; each cell's ring, the directory's descriptor in
+  > its registered-file table; its loop; `begin_recovery`. `begin_recovery`
+  > requires the `&Pinned` of the loop that will drive this cell, and asks it
+  > whether the path still names the directory before its first read. Where it
+  > does not (gone, another directory, or a `stat` that fails),
+  > `begin_recovery` still returns nothing: it starts no recovery, the cell
+  > stays loading, and `take_boot_error` hands the assembly the typed error,
+  > which fail-stops the process before this cell's first read. In the
+  > simulator, which has no directory, the answer is always yes, with no
+  > system call. A driver that keeps a file write past the system call that
+  > made it mints a `Pinned` only over a hold it keeps until its last request
+  > ends; one that does not mints it freely, and says so. At a clean stop
+  > `CellLoop::release` consumes the loop and gives the hold back once no file
+  > write or sync is in its ring. Not built.
+
 - **`-LOADING` gate (wire layer):** `CmdFlags::LOADING` in the command
   registry — membership pinned to *observed* Redis 8.0.5 behavior
   (captured 2026-07-03; notably **PING is gated** there). While `RecoveryBoard::all_ready()`
@@ -1674,6 +1712,10 @@ count the arrivals that found it full.
   full-replay fallback. `open_cell_log` is generic over `SegmentFs` (DST
   seam); recovery is digest-deterministic (`Keyspace::state_digest`,
   same-files ⇒ same digest + same resume LSN, CI-asserted).
+
+  > **Accepted 2026-11-30, implementation open — ADR-0222:** `open_cell_log`
+  > is then `test-support`'s; the digest rule is unchanged.
+
   ADR-0137 adds the simulator's separate `state_hash`: event/step clocks,
   boot/ready/end boundaries, recovered keyspace digests and disk-image
   names/bytes. The apply-trace encoding and release trace baselines stay
