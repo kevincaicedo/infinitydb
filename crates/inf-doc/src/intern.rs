@@ -14,6 +14,7 @@
 
 use crate::error::DocError;
 use crate::header::{self, FLAG_INTERNED, HEADER_LEN};
+use crate::path::SearchCharge;
 use crate::tape::{
     self, FIXSTR_BASE, FIXSTR_MAX_LEN, STR24_MIN_LEN, TAG_ARR, TAG_KEYREF, TAG_OBJ, TAG_STR8,
     TAG_STR24, TapeDoc, read_u24,
@@ -48,43 +49,49 @@ pub(crate) fn split_dict(tail: &[u8]) -> Result<(&[u8], &[u8]), DocError> {
     Ok(tail.split_at(off))
 }
 
-/// Resolve id → key bytes against a raw table region. O(id) walk — dicts
-/// are small (a document's distinct repeated keys); the hot lookup path
-/// resolves the *needle* once, then compares ids (ADR-0038 D5).
-pub(crate) fn dict_region_get(dict: &[u8], id: usize) -> Option<&[u8]> {
-    let (start, end) = dict_region_span(dict, id)?;
-    Some(&dict[start..end])
+/// Where a table region's first entry begins: behind the count.
+pub(crate) const TABLE_ENTRIES_AT: usize = 2;
+
+/// The table entry at `off` of a raw table region: where its key lies,
+/// `start..end`, the next entry beginning at `end`.
+#[inline]
+pub(crate) fn table_entry(dict: &[u8], off: usize) -> (usize, usize) {
+    let len = u16::from_le_bytes([dict[off], dict[off + 1]]) as usize;
+    (off + 2, off + 2 + len)
 }
 
-/// Where id's key bytes lie in a raw table region, `start..end`: the
-/// position a serializer keeps across a suspension in place of the borrow.
-/// The same O(id) walk as [`dict_region_get`], which reads through it.
-#[inline]
-pub(crate) fn dict_region_span(dict: &[u8], id: usize) -> Option<(usize, usize)> {
+/// Resolve id → key bytes against a raw table region, for the transforms
+/// and the validator. O(id) walk — dicts are small (a document's distinct
+/// repeated keys); the hot lookup path resolves the *needle* once, then
+/// compares ids (ADR-0038 D5).
+pub(crate) fn dict_region_get(dict: &[u8], id: usize) -> Option<&[u8]> {
     let count = u16::from_le_bytes([*dict.first()?, *dict.get(1)?]) as usize;
     if id >= count {
         return None;
     }
-    let mut off = 2;
+    let mut off = TABLE_ENTRIES_AT;
     for _ in 0..id {
-        let len = u16::from_le_bytes([dict[off], dict[off + 1]]) as usize;
-        off += 2 + len;
+        off = table_entry(dict, off).1;
     }
-    let len = u16::from_le_bytes([dict[off], dict[off + 1]]) as usize;
-    Some((off + 2, off + 2 + len))
+    let (start, end) = table_entry(dict, off);
+    Some(&dict[start..end])
 }
 
-/// Find a key's id in a raw table region. O(table) — paid once per lookup
-/// on interned tapes, never on plain tapes.
-pub(crate) fn dict_region_find(dict: &[u8], key: &[u8]) -> Option<u16> {
-    let count = u16::from_le_bytes([*dict.first()?, *dict.get(1)?]) as usize;
-    let mut off = 2;
-    for id in 0..count {
-        let len = u16::from_le_bytes([dict[off], dict[off + 1]]) as usize;
-        if &dict[off + 2..off + 2 + len] == key {
-            return Some(id as u16);
+/// Find a key's id in a raw table region: one walk a lookup, on interned
+/// tapes alone. Each entry it passes is charged with its compare; a refused
+/// walk ends.
+pub(crate) fn dict_region_find(dict: &[u8], key: &[u8], charge: &mut SearchCharge) -> Option<u16> {
+    let mut off = TABLE_ENTRIES_AT;
+    let mut id: u16 = 0;
+    while off < dict.len() {
+        let (start, end) = table_entry(dict, off);
+        let same_length = end - start == key.len();
+        charge.pass_table(same_length)?;
+        if same_length && dict[start..end] == *key {
+            return Some(id);
         }
-        off += 2 + len;
+        off = end;
+        id += 1;
     }
     None
 }
@@ -326,7 +333,7 @@ pub fn uninterned_len(bytes: &[u8]) -> usize {
 /// shrink — interning can never cost bytes at rest.
 pub fn intern(plain: &[u8]) -> Option<Vec<u8>> {
     debug_assert!(
-        TapeDoc::from_bytes(plain).is_ok_and(|d| d.dict().is_empty()),
+        TapeDoc::from_bytes(plain).is_ok_and(|d| d.is_plain()),
         "intern takes validated plain tapes"
     );
     let body = &plain[HEADER_LEN..];
@@ -430,7 +437,7 @@ pub fn unintern_into(bytes: &[u8], out: &mut Vec<u8>) {
     let body_len = out.len() - HEADER_LEN;
     header::patch(out, 0, body_len as u32);
     debug_assert!(
-        TapeDoc::from_bytes(out).is_ok_and(|d| d.dict().is_empty()),
+        TapeDoc::from_bytes(out).is_ok_and(|d| d.is_plain()),
         "unintern output is a valid plain tape"
     );
     debug_assert_eq!(out.len(), plain_len);
@@ -500,14 +507,14 @@ mod tests {
         let plain = wide(8);
         let interned = intern(&plain).expect("interns");
         let doc = TapeDoc::from_bytes(&interned).expect("validates");
-        let crate::tape::ValueRef::Arr(arr) = doc.root() else { panic!("array root") };
-        let crate::tape::ValueRef::Obj(first) = arr.index(0).expect("element") else {
+        let crate::tape::ValueRef::Arr(arr) = doc.root_ref() else { panic!("array root") };
+        let Some(crate::tape::ValueRef::Obj(first)) = arr.iter().next() else {
             panic!("object element")
         };
-        assert!(matches!(first.get(b"identifier"), Some(crate::tape::ValueRef::I64(0))));
-        let keys: Vec<_> = first.iter().map(|(k, _)| k.as_bytes().to_vec()).collect();
-        assert_eq!(keys, vec![b"identifier".to_vec(), b"display_name".to_vec()]);
-        assert!(first.get(b"missing").is_none());
+        let entries: Vec<_> = first.iter().map(|(k, v)| (k.as_bytes().to_vec(), v)).collect();
+        let keys: Vec<_> = entries.iter().map(|(key, _)| key.as_slice()).collect();
+        assert_eq!(keys, [b"identifier".as_slice(), b"display_name".as_slice()]);
+        assert!(matches!(entries[0].1, crate::tape::ValueRef::I64(0)));
     }
 
     #[test]
@@ -557,15 +564,13 @@ mod tests {
     fn plain_encoding_of_a_tabled_key_rejects() {
         let plain = wide(8);
         let interned = intern(&plain).expect("interns");
-        let doc = TapeDoc::from_bytes(&interned).expect("validates");
-        let dict_len = doc.dict().len();
+        TapeDoc::from_bytes(&interned).expect("validates");
         // Replace the LAST keyref with the plain encoding of table[0]
         // ("identifier", 10 bytes = fixstr 0x8A + bytes = 11 B vs 3 B ref);
         // splice keeps every container length consistent by rebuilding via
         // rewrite: simpler here — hand-splice and fix the two enclosing
         // lengths is brittle, so instead build a fresh doc that pairs one
         // ref with one plain occurrence of the same tabled key.
-        let _ = (doc, dict_len);
         let mut tail = Vec::new();
         tail.extend_from_slice(&1u16.to_le_bytes());
         tail.extend_from_slice(&10u16.to_le_bytes());
@@ -636,8 +641,8 @@ mod tests {
             "count field carries the full table"
         );
         assert_eq!(
-            dict_region_find(dict, format!("{:04x}", INTERN_TABLE_MAX - 1).as_bytes()),
-            Some(u16::MAX - 1),
+            dict_region_get(dict, INTERN_TABLE_MAX - 1),
+            Some(format!("{:04x}", INTERN_TABLE_MAX - 1).as_bytes()),
             "the last key holds the last representable id"
         );
     }

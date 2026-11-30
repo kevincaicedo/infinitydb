@@ -185,14 +185,7 @@ pub fn decode_apply_op(tag: u8, bytes: &[u8]) -> Result<ApplyOp<'_>, DeltaDecode
         }
         DeltaOpcode::NumIncrBy => ApplyOp::NumIncrBy(number(bytes)?),
         DeltaOpcode::NumMultBy => ApplyOp::NumMultBy(number(bytes)?),
-        DeltaOpcode::StrAppend => {
-            let ValueRef::Str(value) =
-                canonical_fragment(bytes).map_err(DeltaDecodeError::BadFragment)?
-            else {
-                return Err(DeltaDecodeError::WrongOperandKind);
-            };
-            ApplyOp::StrAppend(value.as_bytes())
-        }
+        DeltaOpcode::StrAppend => ApplyOp::StrAppend(text(bytes)?),
         DeltaOpcode::Toggle => {
             require_empty(bytes)?;
             ApplyOp::Toggle
@@ -225,11 +218,22 @@ pub fn decode_apply_op(tag: u8, bytes: &[u8]) -> Result<ApplyOp<'_>, DeltaDecode
     })
 }
 
+#[allow(clippy::disallowed_methods, reason = "raw: a delta's operand, checked where it enters")]
 fn fragment(bytes: &[u8]) -> Result<&[u8], DeltaDecodeError> {
     canonical_fragment(bytes).map_err(DeltaDecodeError::BadFragment)?;
     Ok(bytes)
 }
 
+#[allow(clippy::disallowed_methods, reason = "raw: a delta's operand, checked where it enters")]
+fn text(bytes: &[u8]) -> Result<&[u8], DeltaDecodeError> {
+    let ValueRef::Str(text) = canonical_fragment(bytes).map_err(DeltaDecodeError::BadFragment)?
+    else {
+        return Err(DeltaDecodeError::WrongOperandKind);
+    };
+    Ok(text.as_bytes())
+}
+
+#[allow(clippy::disallowed_methods, reason = "raw: a delta's operand, checked where it enters")]
 fn number(bytes: &[u8]) -> Result<Number, DeltaDecodeError> {
     match canonical_fragment(bytes).map_err(DeltaDecodeError::BadFragment)? {
         ValueRef::I64(value) => Ok(Number::I64(value)),
@@ -244,6 +248,7 @@ fn number(bytes: &[u8]) -> Result<Number, DeltaDecodeError> {
 
 /// The one array operand `ArrAppend` and `ArrInsert` carry: a canonical
 /// array of at least one element, what `array_operand` writes.
+#[allow(clippy::disallowed_methods, reason = "raw: a delta's operand, checked where it enters")]
 fn require_array(bytes: &[u8]) -> Result<(), DeltaDecodeError> {
     match canonical_fragment(bytes).map_err(DeltaDecodeError::BadFragment)? {
         ValueRef::Arr(elements) if elements.is_empty() => Err(DeltaDecodeError::EmptyArrayOperand),
@@ -274,6 +279,7 @@ fn encode_number(number: Number, out: &mut Vec<u8>) {
     }
 }
 
+#[allow(clippy::disallowed_methods, reason = "test-only: the fixture is checked as an operand")]
 #[cfg(test)]
 mod tests {
     use super::*;

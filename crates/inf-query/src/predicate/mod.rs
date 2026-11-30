@@ -4,7 +4,7 @@
 //!
 //! A predicate is a flat, non-Turing-complete boolean expression over
 //! path-resolved document values: a prefix-encoded op stream over two
-//! pools (embedded ADR-0040 path programs; typed constants). There is
+//! pools (embedded ADR-0217 path programs; typed constants). There is
 //! no jump opcode — control flow is the expression tree's shape, so
 //! termination is structural, not an evaluator promise (ADR-0079 D2/D8).
 //! `program` owns the serialized form (S07); `vm` owns evaluation

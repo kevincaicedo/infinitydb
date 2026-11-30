@@ -92,6 +92,10 @@ jobs:
       # ADR-0172 D2: a pre-effect refusal's text is inf_wire::Refusal's alone.
       - name: refusal-text gate (ADR-0172 D2)
         run: ./scripts/check-refusal-text.sh
+      # ADR-0217 D8: inf-doc's raw tier is linted whole and allowed only where
+      # its table says, and a document string's text has one sink.
+      - name: raw tier (ADR-0217 D8)
+        run: ./scripts/check-raw-tier.sh
       # ADR-0107 D2: release asserts justified by a claim about a caller are
       # an inventory, gated.
       - name: release-assert inventory (ADR-0107 D2)

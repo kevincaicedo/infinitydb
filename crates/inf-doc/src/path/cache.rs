@@ -2,7 +2,7 @@
 //!
 //! One instance per cell, shared by every connection and namespace the
 //! cell serves: a compiled program is a pure function of the path text
-//! (ADR-0040 D2 — mode is the first byte, escapes normalize away), so
+//! (ADR-0217 D2 — mode is the first byte, escapes normalize away), so
 //! the raw text IS the mode-qualified key. Compilation cost leaves the
 //! hot path here: the MRU entry gets one length/memcmp; other hits pay one
 //! fixed-seed hash + chain probe before moving to the front.
@@ -390,7 +390,7 @@ mod tests {
     #[test]
     fn distinct_texts_are_distinct_keys_even_when_programs_agree() {
         // `['a']` and `.a` compile to identical programs (escape
-        // insensitivity, ADR-0040 D2) but cache under their own texts.
+        // insensitivity, ADR-0217 D2) but cache under their own texts.
         let mut cache = cache_with_capacity(8);
         let bracket = cache.get_or_compile(b"$['a']", 4096).expect("compiles").clone();
         let dot = cache.get_or_compile(b"$.a", 4096).expect("compiles").clone();

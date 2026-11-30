@@ -50,6 +50,8 @@ check:
     # ADR-0107 (review 2026-08-30, F-L16-01): no normal dependency edge may
     # request fault-points/collision-oracle — a workspace build would link
     # infinityd against a colliding hasher.
+    # ADR-0217 D8: inf-doc's raw tier is linted whole and allowed only where
+    # its table says, and a document string's text has one sink.
     # ADR-0198: every fuzz target compiles, on the pinned toolchain with
     # warnings denied, under its committed lock and cfg(fuzzing), and a probe
     # of planted reds proves the gate sees each shape it guards.
@@ -63,7 +65,7 @@ check:
     # run-alone or long test has its nextest override, CI installs the nextest
     # the config requires, and no test file reads free space or leaves a
     # tiered namespace's stall bound unstated.
-    ./scripts/check-stage.sh check-doc-artifacts.sh check-dep-dag.sh check-cell-denylist.sh check-fault-points.sh check-fsync-fail-stop.sh check-panic-policy.sh check-reply-outcome.sh check-node-spawn.sh check-refusal-text.sh check-release-asserts.sh check-safety-inventory.sh check-file-length.sh check-line-width.sh check-lint-ratchet.sh check-lint-scopes.sh check-arith-spellings.sh check-unsafe-roots.sh check-shipping-features.sh check-fuzz-targets.sh check-clock-ban.sh check-waker-atomics.sh check-nextest-config.sh
+    ./scripts/check-stage.sh check-doc-artifacts.sh check-dep-dag.sh check-cell-denylist.sh check-fault-points.sh check-fsync-fail-stop.sh check-panic-policy.sh check-reply-outcome.sh check-node-spawn.sh check-refusal-text.sh check-raw-tier.sh check-release-asserts.sh check-safety-inventory.sh check-file-length.sh check-line-width.sh check-lint-ratchet.sh check-lint-scopes.sh check-arith-spellings.sh check-unsafe-roots.sh check-shipping-features.sh check-fuzz-targets.sh check-clock-ban.sh check-waker-atomics.sh check-nextest-config.sh
     cargo clippy --workspace --all-targets -- -D warnings
     # ADR-0164: the document gates of the combined checkout; a standalone
     # checkout prints the skip. They run after clippy, so a compile or lint

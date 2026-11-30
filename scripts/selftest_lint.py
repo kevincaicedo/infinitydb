@@ -13,7 +13,7 @@ read or a creation, and a word inside quotes is never a call.
 A `$work/<name>` is created where it is:
   - the target of `>`, `>>`, `>|`, `&>` or `<>`;
   - an argument of mkdir, touch, mktemp or `git init`;
-  - the last argument of cp, mv or ln;
+  - the last argument of cp, mv, ln, tree_copy, fx_copy or source_copy;
   - the whole value of a variable assignment that stands alone or follows
     local, export, declare, readonly or typeset (`root="$work/x"`): the path is
     then created through the variable.
@@ -372,7 +372,7 @@ class Block:
         elif verb == "git":
             init = [i for i, a in enumerate(args) if tokens[a].value == "init"]
             created = args[init[0] + 1:] if init else []
-        elif verb in ("cp", "mv", "ln"):
+        elif verb in ("cp", "mv", "ln", "tree_copy", "fx_copy", "source_copy"):
             created = args[-1:]
         for w, redirect in words:
             live = tokens[w].live

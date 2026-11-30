@@ -41,6 +41,10 @@
 //! SCAN lesson): the table above never mentions the cursor except to
 //! define "scanned".
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
 #![cfg(feature = "doc")]
 
 #[path = "../../../tests/crash-matrix/receipt.rs"]
@@ -48,7 +52,7 @@ mod receipt;
 
 use std::collections::BTreeSet;
 
-use inf_doc::path::{EvalLimits, compile, eval, resolve};
+use inf_doc::path::{EntryMeter, EvalLimits, compile, eval};
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::KeyHasher;
@@ -246,17 +250,23 @@ fn doc_entries(
 ) {
     let Ok(Some(read)) = store.json_get(key, now) else { return };
     let program = compile(path.as_bytes()).expect("valid path");
-    let matches = eval(&program, read.root, &EvalLimits::default()).expect("test docs are small");
+    let mut meter = EntryMeter::new();
+    let evaluation =
+        eval(&program, read.root, &EvalLimits::default(), &mut meter).expect("test docs are small");
     let hash = KeyHasher::default().hash(key);
     let mut buf = IndexKeyBuf::new();
-    for steps in matches.iter() {
-        let Some(value) = resolve(read.root, steps) else { continue };
+    let mut text = Vec::new();
+    for &value in evaluation.values() {
         let scalar = match value {
-            inf_doc::DocValue::Null => IndexScalar::Null,
-            inf_doc::DocValue::Bool(b) => IndexScalar::Bool(b),
-            inf_doc::DocValue::I64(v) => IndexScalar::I64(v),
-            inf_doc::DocValue::F64(f) => IndexScalar::F64(f),
-            inf_doc::DocValue::Str(s) => IndexScalar::Utf8(s.to_str()),
+            inf_doc::MatchValue::Null => IndexScalar::Null,
+            inf_doc::MatchValue::Bool(b) => IndexScalar::Bool(b),
+            inf_doc::MatchValue::I64(v) => IndexScalar::I64(v),
+            inf_doc::MatchValue::F64(f) => IndexScalar::F64(f),
+            inf_doc::MatchValue::Str(s) => {
+                text.clear();
+                s.copy_into(&mut text, &mut meter).expect("under the ceiling");
+                IndexScalar::Utf8(std::str::from_utf8(&text).expect("a document's text"))
+            }
             _ => continue,
         };
         if index_key_encode(key_type, scalar, &mut buf).is_ok() {

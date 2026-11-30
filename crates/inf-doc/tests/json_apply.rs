@@ -7,13 +7,19 @@
 //! which the engine realizes as a containment drop; equal bytes prove
 //! the realization faithful.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
+
 use inf_doc::apply::{ApplyError, ApplyOp, ApplyOutcome, MatchResult, Number, apply};
 use inf_doc::limits::DEPTH_MAX;
 use inf_doc::model::{self, Value};
-use inf_doc::path::{EvalLimits, compile, eval};
+use inf_doc::path::{EntryMeter, EvalLimits, compile, eval_located};
 use inf_doc::{
-    CanonicalDoc, DeltaDecodeError, DeltaOpcode, DocLimits, DocValue, JsonParser, TapeDoc, Written,
-    decode_apply_op, encode_apply_op, serialize_canonical_into,
+    CanonicalDoc, DeltaDecodeError, DeltaOpcode, DocLimits, JsonParser, MatchValue, SerializeOpts,
+    TapeDoc, Written, decode_apply_op, encode_apply_op, serialize_canonical_into,
+    serialize_into_bounded,
 };
 use proptest::prelude::*;
 
@@ -21,10 +27,24 @@ fn tape_of(json: &str) -> Vec<u8> {
     JsonParser::new().parse(json.as_bytes()).expect("test corpus parses")
 }
 
+/// One value's text, under a meter that refuses nothing.
+fn text_of(value: MatchValue<'_>) -> Vec<u8> {
+    let mut text = Vec::new();
+    serialize_into_bounded(
+        value,
+        &SerializeOpts::default(),
+        &mut text,
+        usize::MAX,
+        &mut EntryMeter::replay(),
+    )
+    .expect("no limit and a meter that refuses nothing");
+    text
+}
+
 fn json_of(idoc: &[u8]) -> String {
     let doc = TapeDoc::from_bytes(idoc).expect("apply output validates");
     let mut out = Vec::new();
-    serialize_canonical_into(DocValue::from(doc.root()), &mut out);
+    serialize_canonical_into(&doc, &mut out);
     String::from_utf8(out).expect("serializer emits UTF-8")
 }
 
@@ -32,7 +52,7 @@ fn run(json: &str, path: &str, op: &ApplyOp<'_>) -> Result<ApplyOutcome, ApplyEr
     let bytes = tape_of(json);
     let doc = TapeDoc::from_bytes(&bytes).expect("validates");
     let program = compile(path.as_bytes()).expect("test path compiles");
-    apply(&doc, &program, op, &EvalLimits::default(), DocLimits::FORMAT)
+    apply(&doc, &program, op, &EvalLimits::default(), DocLimits::FORMAT, &mut EntryMeter::new())
 }
 
 fn applied_json(json: &str, path: &str, op: &ApplyOp<'_>) -> (String, ApplyOutcome) {
@@ -339,6 +359,7 @@ fn post_edit_size_cap_aborts_before_output_exists() {
         &ApplyOp::StrAppend(&payload),
         &EvalLimits::default(),
         DocLimits::new(DEPTH_MAX, bytes.len()), // a cap the grown document must exceed
+        &mut EntryMeter::new(),
     )
     .expect_err("cap binds");
     assert_eq!(err, ApplyError::TooLarge);
@@ -680,14 +701,16 @@ proptest! {
         let doc = TapeDoc::from_bytes(&bytes).expect("validates");
         let program = compile(path.as_bytes()).expect("compiles");
         // Root matches make Del a command-layer case — skip that pairing.
-        let matches = eval(&program, DocValue::from(doc.root()), &EvalLimits::default())
-            .expect("eval succeeds");
+        let (limits, mut meter) = (EvalLimits::default(), EntryMeter::new());
+        let matches = eval_located(&program, doc.root(), &limits, &mut meter)
+            .expect("eval succeeds")
+            .matches;
         let canon = matches.canonical();
         prop_assume!(!(matches!(op, OwnedOp::Del)
             && canon.ids.iter().any(|&id| matches.get(id as usize).is_empty())));
 
         let applied =
-            apply(&doc, &program, &op.borrow(), &EvalLimits::default(), DocLimits::FORMAT);
+            apply(&doc, &program, &op.borrow(), &limits, DocLimits::FORMAT, &mut EntryMeter::new());
         let outcome = match applied {
             Ok(outcome) => outcome,
             Err(ApplyError::OutOfBounds) => {
@@ -742,8 +765,11 @@ proptest! {
                 let superseded = edits.iter().any(|ancestor| {
                     ancestor.len() < steps.len() && **ancestor == steps[..ancestor.len()]
                 });
+                // A contained merge is `Set` whatever its bytes (ADR-0217 D9):
+                // none is planned to compare.
+                let contained_merge = superseded && matches!(op, OwnedOp::Merge(..));
                 let mut probe = value.clone();
-                if model_apply_at(&mut probe, steps, &op) {
+                if contained_merge || model_apply_at(&mut probe, steps, &op) {
                     reference_applied += 1; // results report pre-state semantics
                 }
                 let produces_edit = edits.contains(steps);
@@ -822,19 +848,28 @@ fn arrinsert_out_of_bounds_aborts_the_whole_command() {
     assert_eq!(err, ApplyError::OutOfBounds);
 }
 
+/// Where each popped element lay in the pre-image.
+fn popped_offsets(outcome: &ApplyOutcome) -> Vec<Option<u32>> {
+    let offset = |result: &MatchResult| match result {
+        MatchResult::Popped(at) => Some(at.offset()),
+        _ => None,
+    };
+    outcome.results.iter().map(offset).collect()
+}
+
 #[test]
 fn arrpop_defaults_clamps_and_reports_pre_image_offsets() {
     // [10,20,30]: fixint elements at body offsets 4, 5, 6.
     let (json, outcome) = applied_json(r#"[10,20,30]"#, "$", &ApplyOp::ArrPop { index: -1 });
     assert_eq!(json, r#"[10,20]"#);
-    assert_eq!(outcome.results, vec![MatchResult::Popped(6)]);
+    assert_eq!(popped_offsets(&outcome), [Some(6)]);
     // Out-of-range rounds to the nearest end (ADR-0042 D3).
     let (json, outcome) = applied_json(r#"[10,20,30]"#, "$", &ApplyOp::ArrPop { index: 99 });
     assert_eq!(json, r#"[10,20]"#);
-    assert_eq!(outcome.results, vec![MatchResult::Popped(6)]);
+    assert_eq!(popped_offsets(&outcome), [Some(6)]);
     let (json, outcome) = applied_json(r#"[10,20,30]"#, "$", &ApplyOp::ArrPop { index: -99 });
     assert_eq!(json, r#"[20,30]"#);
-    assert_eq!(outcome.results, vec![MatchResult::Popped(4)]);
+    assert_eq!(popped_offsets(&outcome), [Some(4)]);
     // Empty arrays pop nothing and mutate nothing.
     let outcome = run(r#"[]"#, "$", &ApplyOp::ArrPop { index: -1 }).expect("empty pop succeeds");
     assert!(outcome.document.is_none());
@@ -852,16 +887,11 @@ fn arrpop_resolves_popped_values_via_value_at() {
         &ApplyOp::ArrPop { index: 1 },
         &EvalLimits::default(),
         DocLimits::FORMAT,
+        &mut EntryMeter::new(),
     )
     .expect("pop succeeds");
     let MatchResult::Popped(at) = outcome.results[0] else { panic!("array match pops") };
-    let mut text = Vec::new();
-    inf_doc::serialize_into(
-        inf_doc::DocValue::from(doc.value_at(at as usize)),
-        &inf_doc::SerializeOpts::default(),
-        &mut text,
-    );
-    assert_eq!(text, br#"{"k":"v"}"#);
+    assert_eq!(text_of(doc.value_at(at)), br#"{"k":"v"}"#);
     assert_eq!(
         json_of(outcome.document.as_ref().expect("edit applied").as_bytes()),
         r#"{"a":[1,3]}"#
@@ -994,6 +1024,51 @@ fn arrtrim_overlapping_sites_pin_snapshot_semantics() {
     let (json, _) =
         applied_json(r#"[[null,[null]]]"#, "$..*", &ApplyOp::ArrTrim { start: 1, stop: 1 });
     assert_eq!(json, r#"[[[null]]]"#);
+}
+
+/// Sites inside an earlier site's edit (ADR-0217 D9): each keeps the verdict
+/// it has planned alone, and the document is the outer edits'. `CLEAR`'s and
+/// `DEL`'s counts are their replies.
+#[test]
+fn contained_sites_keep_their_verdicts_and_the_outer_edits_document() {
+    let doc = r#"{"a":{"b":1,"c":[2,{"e":3}]},"d":0,"f":"s"}"#;
+    let (json, outcome) = applied_json(doc, "$..*", &ApplyOp::Clear);
+    assert_eq!(json, r#"{"a":{},"d":0,"f":"s"}"#);
+    assert_eq!(outcome.applied, 6);
+    let (json, outcome) = applied_json(doc, "$..*", &ApplyOp::Del);
+    assert_eq!(json, "{}");
+    assert_eq!(outcome.applied, 8);
+    let merged = merge_json(r#"{"a":{"a":{"q":1}}}"#, "$..a", r#"{"z":1}"#);
+    assert_eq!(merged, r#"{"a":{"a":{"q":1},"z":1}}"#);
+}
+
+/// `ARRPOP`'s and `ARRTRIM`'s contained sites: an inner array answers its own
+/// element or kept count from the pre-image, though the outer edit holds it.
+#[test]
+fn contained_array_sites_answer_from_the_pre_image() {
+    let nest = r#"{"x":[[1,2],[3]]}"#;
+    let (json, outcome) = applied_json(nest, "$..*", &ApplyOp::ArrPop { index: -1 });
+    assert_eq!(json, r#"{"x":[[1]]}"#);
+    let bytes = tape_of(nest);
+    let doc = TapeDoc::from_bytes(&bytes).expect("validates");
+    let popped = |result: &MatchResult| match result {
+        MatchResult::Popped(at) => {
+            let text = text_of(doc.value_at(*at));
+            Some(String::from_utf8(text).expect("serializer emits UTF-8"))
+        }
+        other => {
+            assert_eq!(*other, MatchResult::Skipped, "a scalar site");
+            None
+        }
+    };
+    let replies: Vec<Option<String>> = outcome.results.iter().map(popped).collect();
+    let want = [Some("[3]"), Some("2"), Some("3"), None, None, None];
+    assert_eq!(replies, want.map(|text| text.map(String::from)));
+
+    let (json, outcome) = applied_json(nest, "$..*", &ApplyOp::ArrTrim { start: 0, stop: 0 });
+    assert_eq!(json, r#"{"x":[[1,2]]}"#);
+    let (kept, skipped) = (MatchResult::Len(1), MatchResult::Skipped);
+    assert_eq!(outcome.results, vec![kept, kept, kept, skipped, skipped, skipped]);
 }
 
 #[test]
@@ -1365,7 +1440,14 @@ fn observe(case: &AgreementCase) -> Observed {
     let bytes = model::encode(&case.doc).expect("the generator stays within the format");
     let doc = TapeDoc::from_bytes(&bytes).expect("validates");
     let program = compile(case.path.as_bytes()).expect("generated path compiles");
-    match apply(&doc, &program, &case.op.borrow(), &EvalLimits::default(), DocLimits::FORMAT) {
+    match apply(
+        &doc,
+        &program,
+        &case.op.borrow(),
+        &EvalLimits::default(),
+        DocLimits::FORMAT,
+        &mut EntryMeter::new(),
+    ) {
         Ok(ApplyOutcome { document: Some(document), .. }) => {
             Observed::Document(document.as_bytes().to_vec())
         }
@@ -1409,7 +1491,14 @@ fn judge(case: &AgreementCase, observed: Observed) -> Result<Judgement, Violatio
     let program = compile(case.path.as_bytes()).expect("generated path compiles");
     // Replay's bound: the recorded idoc length less the header (ADR-0169 D2).
     let recorded = DocLimits::new(DEPTH_MAX, bytes.len() - inf_doc::HEADER_LEN);
-    let replayed = apply(&pre, &program, &decoded, &EvalLimits { max_matches: 1 }, recorded);
+    let replayed = apply(
+        &pre,
+        &program,
+        &decoded,
+        &EvalLimits { max_matches: 1 },
+        recorded,
+        &mut EntryMeter::replay(),
+    );
     let again = replayed.ok().and_then(|outcome| outcome.document);
     if again.as_ref().map(CanonicalDoc::as_bytes) != Some(&bytes[..]) {
         return Err(Violation::ReplayDiffers);

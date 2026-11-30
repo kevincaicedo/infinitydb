@@ -257,6 +257,20 @@ pub static JSON_CASES: &[JsonCase] = &[
         false,
         "ADR-0173",
     ),
+    // One entry meter a command (ADR-0217 D6): a negative index passes the
+    // array's elements twice and the reply's text is one block, so 2,097,151
+    // elements charge 4,194,303 of a command's 4,194,304, and one more
+    // element is refused.
+    JsonCase {
+        generated: Some(GeneratedArg { index: 3, text: array_at_the_meter }),
+        ..c("meter-set-at", &["JSON.SET", "meter", "$", METER_ARRAY], false, "ADR-0217")
+    },
+    c("meter-get-at", &["JSON.GET", "meter", "$[-1]"], true, "ADR-0217"),
+    JsonCase {
+        generated: Some(GeneratedArg { index: 3, text: array_over_the_meter }),
+        ..c("meter-set-over", &["JSON.SET", "meter", "$", METER_ARRAY], false, "ADR-0217")
+    },
+    c(METER_REFUSED_CASE, &["JSON.GET", "meter", "$[-1]"], true, "ADR-0217"),
 ];
 
 /// The placeholder `mget-big-document` writes for its generated document.
@@ -266,6 +280,29 @@ const BIG_DOCUMENT: &str = "<a JSON string of 16,000,000 x>";
 /// 16 MiB document cap; its `$` element is a 16,000,004-byte bulk.
 fn big_string_document() -> String {
     format!("\"{}\"", "x".repeat(16_000_000))
+}
+
+/// The placeholder `meter-set-at` and `meter-set-over` write for their
+/// generated documents.
+const METER_ARRAY: &str = "<a JSON array of 2,097,151 zeros, or of one more>";
+
+/// The case whose path passes more entries than a command may: RedisJSON
+/// answers it.
+pub const METER_REFUSED_CASE: &str = "meter-get-over";
+
+/// Elements a command's meter holds twice, with the reply's block.
+const METER_ELEMENTS: usize = (1 << 21) - 1;
+
+fn array_at_the_meter() -> String {
+    zeros(METER_ELEMENTS)
+}
+
+fn array_over_the_meter() -> String {
+    zeros(METER_ELEMENTS + 1)
+}
+
+fn zeros(count: usize) -> String {
+    format!("[{}]", vec!["0"; count].join(","))
 }
 
 pub struct Deviation {
@@ -287,6 +324,12 @@ const fn d(
     Deviation { case_id, protocol, command, justification }
 }
 
+/// `JSON.GET`'s row of the family's entry limit, whose text the rendered
+/// matrix holds to the reply.
+const METER_REFUSED: &str = "a path that passes more than 4,194,304 document entries: \
+     InfinityDB answers `ERR path examined too many entries`; RedisJSON answers any path, \
+     however long it runs — a permanent limit (ADR-0217 D13)";
+
 /// The only accepted RedisJSON byte deviations. Entries are populated from
 /// observed, understood differences; the runtime test rejects stale entries.
 pub static DEVIATIONS: &[Deviation] = &[
@@ -306,6 +349,8 @@ pub static DEVIATIONS: &[Deviation] = &[
          answers ERR reply too large and serves no element; RedisJSON has no reply budget and \
          answers the array",
     ),
+    d(METER_REFUSED_CASE, Protocol::Resp2, "JSON.GET", METER_REFUSED),
+    d(METER_REFUSED_CASE, Protocol::Resp3, "JSON.GET", METER_REFUSED),
     d(
         "s15-debug-missing",
         Protocol::Resp2,

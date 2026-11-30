@@ -8,8 +8,14 @@
 //! `.artifacts/m4.5/s08/` is the same claim made visually (no allocator
 //! frames under perf).
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
+
 use inf_alloc::CountingAllocator;
-use inf_doc::{DocValue, JsonParser, TapeDoc, path};
+use inf_doc::path::EntryMeter;
+use inf_doc::{JsonParser, TapeDoc, path};
 use inf_query::predicate::{CmpOp, Constant, Predicate, PredicateVm, encode};
 
 #[global_allocator]
@@ -49,17 +55,17 @@ fn eval_path_allocates_nothing() {
         .parse(br#"{"price":20,"status":"open","tags":[1,2,3],"nested":{"a":1}}"#)
         .expect("fixture parses");
     let tape = TapeDoc::from_bytes(&bytes).expect("parser emits valid idoc");
-    let root = DocValue::from(tape.root());
+    let root = tape.root();
 
     // Warm every VM once before observing the counter.
     for vm in &vms {
-        vm.eval(root, u64::MAX).expect("completes");
+        vm.eval(root, u64::MAX, &mut EntryMeter::new()).expect("completes");
     }
 
     let before = ALLOC.thread_allocations();
     for _ in 0..10_000 {
         for vm in &vms {
-            vm.eval(root, u64::MAX).expect("completes");
+            vm.eval(root, u64::MAX, &mut EntryMeter::new()).expect("completes");
         }
     }
     let after = ALLOC.thread_allocations();

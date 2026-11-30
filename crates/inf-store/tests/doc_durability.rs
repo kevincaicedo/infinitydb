@@ -1,6 +1,10 @@
 //! M3-S17 document durability contracts: deterministic cadence, modular
 //! exactly-once replay, typed checkpoint images, and version-bearing state
 //! digests (ADR-0043 D5–D7).
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
 #![cfg(feature = "doc")]
 
 use inf_doc::apply::{ApplyError, ApplyOp, Number};
@@ -536,6 +540,48 @@ fn replay_delta(pre: &[u8], program: &inf_doc::PathProgram, op: &ApplyOp<'_>, po
     Ok(())
 }
 
+/// A delta whose walk passes 14.6 million entries, three times the meter a
+/// live command spends (ADR-0217 D6), replays: replay's meter cannot refuse a
+/// write the log holds (D7).
+#[test]
+fn a_delta_whose_walk_passes_the_ceiling_replays() {
+    // Forty nested `{"a":…}`, the fifth holding the `zz` the path finds once.
+    let chain = |zz: i64| {
+        let deep = format!("{}{{}}{}", r#"{"a":"#.repeat(35), "}".repeat(35));
+        let fifth = format!(r#"{{"zz":{zz},"a":{deep}}}"#);
+        let text = format!("{}{fifth}{}", r#"{"a":"#.repeat(5), "}".repeat(5));
+        JsonParser::new().parse(text.as_bytes()).expect("fixture")
+    };
+    let program = compile(b"$..a..a..a..a..a..zz").expect("path");
+    replay_delta(&chain(1), &program, &ApplyOp::NumIncrBy(Number::I64(1)), &chain(2))
+        .expect("the delta replays");
+}
+
+/// A delta's body cap is its own output's length, so a plan that counts a
+/// replacement past what it writes refuses the delta at boot: each form of one
+/// whose replacement is the whole output.
+#[test]
+fn a_delta_whose_replacement_is_its_whole_output_replays() {
+    let tape = |json: &str| JsonParser::new().parse(json.as_bytes()).expect("fixture");
+    let value = tape(r#""value""#);
+    let patch = tape(r#"{"b":2,"c":null}"#);
+    let (fragment, patch) = (&value[HEADER_LEN..], &patch[HEADER_LEN..]);
+    let program = compile(b"$").expect("path");
+    for (pre, op, post) in [
+        ("1", ApplyOp::SetReplace { fragment }, r#""value""#),
+        ("1", ApplyOp::NumIncrBy(Number::I64(299)), "300"),
+        ("300", ApplyOp::NumMultBy(Number::F64(0.5)), "150.0"),
+        (r#""old""#, ApplyOp::StrAppend(b"-new"), r#""old-new""#),
+        ("[1,2,3,4]", ApplyOp::ArrTrim { start: 1, stop: 2 }, "[2,3]"),
+        ("[1,2,3,4]", ApplyOp::Clear, "[]"),
+        (r#"{"a":1,"c":0}"#, ApplyOp::Merge { patch }, r#"{"a":1,"b":2}"#),
+        (r#"{"a":1}"#, ApplyOp::Merge { patch: fragment }, r#""value""#),
+    ] {
+        let replayed = replay_delta(&tape(pre), &program, &op, &tape(post));
+        assert_eq!(replayed, Ok(()), "{op:?} over {pre}");
+    }
+}
+
 fn size_row(body: usize) -> SizeRow {
     let string_len = body - S_DOC_BODY_OVERHEAD;
     let pre = s_doc(string_len - SIZE_ROW_PAYLOAD);
@@ -547,8 +593,15 @@ fn size_row(body: usize) -> SizeRow {
     let before = stored(&mut store);
     let doc = inf_doc::TapeDoc::from_validated_bytes(&before.0);
     let limits = inf_doc::path::EvalLimits::default();
-    let live = inf_doc::apply::apply(&doc, &program, &op, &limits, store.doc_limits())
-        .map(|outcome| outcome.document.expect("the append edits"));
+    let live = inf_doc::apply::apply(
+        &doc,
+        &program,
+        &op,
+        &limits,
+        store.doc_limits(),
+        &mut inf_doc::path::EntryMeter::new(),
+    )
+    .map(|outcome| outcome.document.expect("the append edits"));
     if let Ok(post) = &live {
         assert!(store.json_replace(b"doc", post, NOW).expect("commit"), "the key is live");
     }

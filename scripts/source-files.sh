@@ -1,7 +1,7 @@
 # source-files.sh, sourced: the gates' walks of the source trees, each failing closed on what it
 # cannot read (below, each function's own rule); tree_dirs lists a tree's crate directories,
-# git_listing runs a git listing of the work tree, and source_files holds the rule for leaving a
-# build's output out of a walk of the source trees.
+# git_listing runs a git listing of the work tree, source_files holds the rule for leaving a
+# build's output out of a walk of the source trees, and source_copy copies what it lists.
 # Every gate script's walk that leaves a directory out as a build's output reads it, the
 # shell gates by calling source_files and the Python gates through scripts/source_files.py, so
 # each leaves out exactly the directories the others do; a walk that leaves nothing out (one
@@ -132,4 +132,22 @@ git_listing() {
         return 2
     fi
     return "$status"
+}
+
+# source_copy <dir> <target>: every file source_files lists under <dir>, at its own path under
+# <target>: a gate's copy of its probe crate, without the output of a build run inside it. The
+# probe may lie outside any git work tree (a fixture's, a gate copy's), where git has no listing
+# to give. It fails closed: a walk that fails, a <dir> with no file, a copy that fails.
+source_copy() {
+    local listed path to
+    listed=$(source_files '*' "$1") || return
+    if [ -z "$listed" ]; then
+        echo "SOURCE-FILES SCOPE ERROR: $1 holds no file to copy" >&2
+        return 2
+    fi
+    while IFS= read -r path; do
+        to=$2/${path#"$1"/}
+        mkdir -p "${to%/*}" || return
+        cp "$path" "$to" || return
+    done <<<"$listed"
 }

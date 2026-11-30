@@ -21,7 +21,8 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 
-use inf_doc::{DocValue, JsonParser, TapeDoc};
+use inf_doc::path::EntryMeter;
+use inf_doc::{JsonParser, TapeDoc};
 use inf_query::predicate::{CmpOp, Constant, Predicate, PredicateVm, encode};
 
 #[allow(dead_code, unused_imports)] // shared generator also contains its CLI and witness tests
@@ -87,13 +88,14 @@ fn bench_predicate_eval(c: &mut Criterion) {
         ("residual_in_list", &in_list, true),
     ];
     for (name, vm, expected) in rows {
-        let root = DocValue::from(gate.root());
-        let outcome = vm.eval(root, u64::MAX).expect("bench eval completes");
+        let root = gate.root();
+        let outcome =
+            vm.eval(root, u64::MAX, &mut EntryMeter::new()).expect("bench eval completes");
         assert_eq!(outcome.verdict, *expected, "{name} verdict pinned");
         group.bench_function(*name, |b| {
             b.iter(|| {
-                black_box(vm.eval(black_box(DocValue::from(gate.root())), u64::MAX))
-                    .expect("completes")
+                let meter = &mut EntryMeter::new();
+                black_box(vm.eval(black_box(gate.root()), u64::MAX, meter)).expect("completes")
             })
         });
     }
@@ -101,7 +103,8 @@ fn bench_predicate_eval(c: &mut Criterion) {
 
     c.bench_function("predicate_eval_2kib/residual_multi_match", |b| {
         b.iter(|| {
-            black_box(multi_match.eval(black_box(DocValue::from(medium.root())), u64::MAX))
+            let meter = &mut EntryMeter::new();
+            black_box(multi_match.eval(black_box(medium.root()), u64::MAX, meter))
                 .expect("completes")
         })
     });

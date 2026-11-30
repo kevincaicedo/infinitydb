@@ -31,7 +31,7 @@ use inf_doc::ser::ReplyTooLarge;
 #[cfg(feature = "doc")]
 use inf_doc::{
     ApplyError, ApplyOp, ArenaDoc, CanonicalDoc, DocError, DocLimits, DocMemReport, DocRef,
-    DocValue, FreezeScratch, ScalarPatch, TapeDoc, patch_scalar_in_place,
+    FreezeScratch, MatchValue, ScalarPatch, TapeDoc, patch_scalar_in_place,
 };
 #[cfg(feature = "doc")]
 use inf_foundation::time::Nanos;
@@ -207,7 +207,7 @@ pub(crate) fn payload_of(
     DocPayload::None
 }
 
-/// The form-agnostic root cursor of the document record at `addr`
+/// The form-agnostic root of the document record at `addr`
 /// (`None` for non-document records). Free-standing — the M4.5-S04
 /// maintenance hook calls it from destructured death sites and bracket
 /// peeks (ADR-0076 D1); `json_get` shares it so the form dispatch has
@@ -218,20 +218,18 @@ pub(crate) fn doc_root_at<'a>(
     docs: &'a DocStore,
     addr: ArenaAddr,
     len: usize,
-) -> Option<DocValue<'a>> {
+) -> Option<MatchValue<'a>> {
     let view = RecordView::new(arena.bytes(addr, len));
     if view.type_tag() != TypeTag::JsonDoc {
         return None;
     }
     let value = view.value();
     Some(match value[0] {
-        FORM_INLINE => {
-            DocValue::from(TapeDoc::from_validated_bytes(&value[VALUE_PREFIX_LEN..]).root())
-        }
+        FORM_INLINE => TapeDoc::from_validated_bytes(&value[VALUE_PREFIX_LEN..]).root(),
         FORM_TAPE => {
             let (baddr, blen) = decode_tape_handle(value);
             let bytes = docs.arena.bytes(baddr, blen as usize);
-            DocValue::from(TapeDoc::from_validated_bytes(bytes).root())
+            TapeDoc::from_validated_bytes(bytes).root()
         }
         FORM_TREE => {
             let (root, mem, _) = decode_tree_handle(value);
@@ -299,7 +297,7 @@ fn decode_tree_handle(value: &[u8]) -> (DocRef, DocMemReport, u32) {
 /// Interned key-table region length of stored idoc bytes (0 when plain).
 #[cfg(all(feature = "doc", feature = "doc-intern-keys"))]
 fn dict_len_of(idoc: &[u8]) -> u32 {
-    TapeDoc::from_validated_bytes(idoc).dict().len() as u32
+    TapeDoc::from_validated_bytes(idoc).dict_len() as u32
 }
 
 #[cfg(all(feature = "doc", not(feature = "doc-intern-keys")))]
@@ -553,12 +551,12 @@ pub(crate) struct DocWriteMeta {
     pub cadence: DocCadence,
 }
 
-/// A resolved document read: the form-agnostic root cursor plus the
-/// record version (the WATCH/CAS epoch — M6 consumes it).
+/// A resolved document read: the form-agnostic root plus the record
+/// version (the WATCH/CAS epoch — M6 consumes it).
 #[cfg(feature = "doc")]
 #[derive(Debug)]
 pub struct JsonRead<'a> {
-    pub root: DocValue<'a>,
+    pub root: MatchValue<'a>,
     pub version: u32,
 }
 
@@ -899,7 +897,9 @@ impl CellStore {
         let frozen = self.frozen_bytes_of(view).map_err(ReplayError::Store)?;
         let doc = TapeDoc::from_validated_bytes(&frozen);
         let limits = inf_doc::path::EvalLimits { max_matches: witness.match_count };
-        let outcome = inf_doc::apply::apply(&doc, program, op, &limits, doc_limits)
+        #[allow(clippy::disallowed_methods, reason = "meter: replay never refuses (ADR-0217 D7)")]
+        let mut meter = inf_doc::path::EntryMeter::replay();
+        let outcome = inf_doc::apply::apply(&doc, program, op, &limits, doc_limits, &mut meter)
             .map_err(ReplayError::InvalidMutation)?;
         let Some(document) = outcome.document else {
             return Err(ReplayError::CorruptDocument("document delta produced no canonical edit"));
@@ -1084,14 +1084,14 @@ impl CellStore {
         inf_doc::ParseLimits { doc: self.doc_limits(), max_text: self.cfg.doc_max_bytes }
     }
 
-    /// Namespace-resolved path-text cap (ADR-0040 D6; the S10 cache
+    /// Namespace-resolved path-text cap (ADR-0217 D12; the S10 cache
     /// enforces it before the lookup).
     #[inline]
     pub fn doc_max_path_bytes(&self) -> usize {
         self.cfg.doc_max_path_bytes
     }
 
-    /// Namespace-resolved match-set cap (ADR-0040 D6's declared product
+    /// Namespace-resolved match-set cap (ADR-0217 D6's declared product
     /// limit — S22 documents it in the matrix).
     #[inline]
     pub fn doc_max_path_matches(&self) -> u32 {

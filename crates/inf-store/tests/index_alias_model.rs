@@ -1,5 +1,5 @@
 //! ARCH-W0.2 — the model-based oracle for index identity under hash
-//! aliases (ADR-0139 D2/D4; record `docs/drr/ARCH-W0.2.md` §6).
+//! aliases (ADR-0219 D2, D4).
 //!
 //! A `BTreeMap<pk, record>` shadow over a **collision-dense** key
 //! universe — every key belongs to a real alias group (`collision-oracle`,

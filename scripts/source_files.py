@@ -17,12 +17,19 @@ cannot read as an empty one (glob and rglob skip it; a probe such as `is_file()`
 directory it cannot search answers False), so a gate built on them reads green on a shorter
 scan. These raise WalkError instead. They list what glob, rglob and iterdir list (hidden names
 included, a link listed and never followed into), so a gate's file set does not move.
+
+`copy_tree` is the self-test's one copy of a source directory (the shell's `tree_copy`, through
+this file run as `source_files.py copy <directory> <target>`): the files git lists there and
+nothing else. A recursive copy of the directory takes what git ignores with it, a fuzz
+workspace's build output by the gigabyte, into a fixture that usually lives in memory.
 """
 
 import fnmatch
 import os
+import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 HELPER = Path(__file__).resolve().parent / "source-files.sh"
@@ -142,3 +149,33 @@ def subdirectories(top):
                 raise WalkError(f"{entry} cannot be searched, so what it holds is unknown")
             found.append(entry)
     return found
+
+
+def copy_tree(directory, target):
+    """Copies to the same path under `target` every file git lists under `directory`: tracked,
+    or untracked and not ignored, and not gone from the work tree (git's own word, --deleted).
+    It raises WalkError on a listing that is not whole, on one that names no file, and on an
+    entry it cannot copy (a nested repository among them, which git lists as one name)."""
+    def names(*which):
+        out = git_listing("-C", str(directory), "ls-files", "-z", *which, "--", ".")
+        return {os.fsdecode(name) for name in out.split(b"\0") if name}
+
+    listed = names("--cached", "--others", "--exclude-standard") - names("--deleted")
+    if not listed:
+        raise WalkError(f"git lists no file under {directory}, so there is nothing to copy")
+    for name in sorted(listed):
+        source, to = Path(directory, name), Path(target, name)
+        try:
+            to.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(source, to, follow_symlinks=False)
+        except OSError as err:
+            raise WalkError(f"{source} cannot be copied ({err.strerror})") from err
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 4 or sys.argv[1] != "copy" or not sys.argv[2] or not sys.argv[3]:
+        sys.exit("usage: source_files.py copy <directory> <target>")
+    try:
+        copy_tree(sys.argv[2], sys.argv[3])
+    except WalkError as error:
+        sys.exit(f"SOURCE-FILES SCOPE ERROR: {error}")

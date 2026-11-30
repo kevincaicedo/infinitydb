@@ -183,7 +183,7 @@ pub enum PredicateErrorKind {
     /// A constant that cannot decode: bad tag, bool byte, non-finite
     /// or `-0.0` f64 pattern, invalid UTF-8.
     BadConstant,
-    /// An embedded path failing ADR-0040 validation, or one carrying
+    /// An embedded path failing ADR-0217 validation, or one carrying
     /// the legacy flag (ADR-0079 D1).
     BadPath,
     /// A pool reference at or past its pool's length.
@@ -316,7 +316,7 @@ fn constant_bytes(constant: &Constant) -> Result<Vec<u8>, PredicateBuildError> {
     match constant {
         Constant::I64(v) => {
             out.push(CONST_I64);
-            varint::encode_u64(zigzag(*v), &mut out);
+            varint::encode_u64(varint::zigzag(*v), &mut out);
         }
         Constant::F64(f) => {
             if !f.is_finite() {
@@ -474,18 +474,6 @@ fn assemble(pools: &Pools, expr: &[u8]) -> Result<PredicateProgram, PredicateBui
     Ok(PredicateProgram { bytes: Rc::from(out) })
 }
 
-/// Zigzag i64 → u64 (the tape/path-program convention: small magnitudes
-/// get short varints either sign).
-fn zigzag(v: i64) -> u64 {
-    ((v << 1) ^ (v >> 63)).cast_unsigned()
-}
-
-fn unzigzag(u: u64) -> i64 {
-    // The low bit is the sign: all-ones flips the magnitude bits back.
-    let sign: i64 = if u & 1 == 1 { -1 } else { 0 };
-    (u >> 1).cast_signed() ^ sign
-}
-
 // ---------------------------------------------------------------------
 // Validate (the trust boundary — every rule from ADR-0079 D2/D7)
 // ---------------------------------------------------------------------
@@ -527,7 +515,7 @@ fn read_varint_at(bytes: &[u8], at: &mut usize) -> Result<u64, PredicateError> {
 
 /// Bounds-checked end offset for a length-prefixed region: an
 /// attacker-controlled length must reject on overflow or overrun,
-/// never wrap (the ADR-0040 validator rule).
+/// never wrap (the ADR-0217 D2 validator rule).
 fn region_end(len: u64, start: usize, total: usize) -> Option<usize> {
     usize::try_from(len).ok().and_then(|l| l.checked_add(start)).filter(|e| *e <= total)
 }
@@ -991,7 +979,7 @@ pub(crate) fn decode_constants(bytes: &[u8], at: &mut usize) -> Vec<Constant> {
         let tag = bytes[*at];
         *at += 1;
         constants.push(match tag {
-            CONST_I64 => Constant::I64(unzigzag(trusted_varint(bytes, at))),
+            CONST_I64 => Constant::I64(varint::unzigzag(trusted_varint(bytes, at))),
             CONST_F64 => {
                 let (word, _) = bytes[*at..].split_first_chunk::<8>().expect("8-byte slice");
                 *at += 8;
@@ -1600,8 +1588,8 @@ mod tests {
         for (v, word) in
             [(0i64, 0u64), (-1, 1), (1, 2), (i64::MAX, u64::MAX - 1), (i64::MIN, u64::MAX)]
         {
-            assert_eq!(zigzag(v), word, "{v}");
-            assert_eq!(unzigzag(word), v, "{word}");
+            assert_eq!(varint::zigzag(v), word, "{v}");
+            assert_eq!(varint::unzigzag(word), v, "{word}");
         }
     }
 

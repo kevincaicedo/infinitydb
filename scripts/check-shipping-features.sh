@@ -28,7 +28,9 @@
 #
 # `inf-store`'s `test-support` (ADR-0139 D2) is fenced the same way: it
 # exports constructors that forge what only the engine may build (an
-# `AliasView` with no enumeration behind it), for bare-tree suites.
+# `AliasView` with no enumeration behind it), for bare-tree suites. So is
+# `inf-doc`'s (ADR-0217 D8): the reference model's decode and the located
+# walk, which read a document with no meter a caller must hold.
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=source-files.sh
@@ -40,7 +42,7 @@ BANNED='collision-oracle|fault-points|test-support'
 # `inf-runtime` and `inf-server` forward `fault-points` (the fabric gate's
 # first-generation hook and wrap count): fenced the same way.
 FENCED=('inf-foundation:collision-oracle|fault-points' 'inf-store:collision-oracle|test-support'
-    'inf-runtime:fault-points' 'inf-server:fault-points|test-support')
+    'inf-runtime:fault-points' 'inf-server:fault-points|test-support' 'inf-doc:test-support')
 fail=0
 
 manifests=()

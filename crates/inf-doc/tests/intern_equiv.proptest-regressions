@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc cc4fc3a38d677c2c175e9366ed93f5388fe3bc54dca14d18e2589ddb6a527ba2 # shrinks to v = Obj([("a_much_longer_shared_key_name", Null), ("a_much_longer_shared_key_name", Null)]), probe = ""

@@ -81,13 +81,13 @@ pub struct StoreConfig {
     /// clamped to `limits::DOC_BODY_BYTES_MAX`, what one `DocFull` carries
     /// (ADR-0169 D2). Configurable downward only.
     pub doc_max_bytes: usize,
-    /// Maximum JSONPath text bytes per command (M3-S11; ADR-0040 D6's
+    /// Maximum JSONPath text bytes per command (M3-S11; ADR-0217 D12's
     /// `doc_max_path_bytes`). The S10 program cache enforces it before
     /// the lookup so lower-capped namespaces never hit an over-cap cached
     /// program; the 64 KiB format ceiling clamps upward drift.
     pub doc_max_path_bytes: usize,
     /// Maximum path-evaluation match set per command (M3-S11 wires the
-    /// key ADR-0040 D6 named): a declared product limit — the
+    /// key ADR-0217 D6 names): a declared product limit — the
     /// pathological `$..*` mutation otherwise plans unboundedly.
     pub doc_max_path_matches: u32,
     /// Maximum RESP bytes of one `JSON.*` command's whole reply, framing

@@ -60,6 +60,8 @@ criterion.workspace = true
 # The test hosts' transport custody for this crate's integration tests and
 # benches, through the self dev-edge (as `inf-store`'s suites reach theirs).
 inf-server = { path = ".", features = ["test-support"] }
+# The reference model the document cliff suite decodes with.
+inf-doc = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 inf-runtime = { workspace = true, features = ["uring"] }

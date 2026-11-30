@@ -1,4 +1,4 @@
-//! Path-program bytecode v1 (ADR-0040 D1/D2): the serialized bytes ARE
+//! Path-program bytecode v1 (ADR-0217 D1/D2): the serialized bytes ARE
 //! the program — compiled output, S10 cache value, and `DocDelta`
 //! payload are one representation. `PathProgram::from_bytes` is the
 //! trust boundary (replay revalidates); `read_op` trusts validated
@@ -21,7 +21,6 @@ use inf_foundation::varint;
 
 use super::ast::{Member, PathAst, Segment, SliceSpec};
 use super::{PROGRAM_BYTES_CEILING, PathError, PathErrorKind, SEGMENTS_MAX, UNION_MEMBERS_MAX};
-use crate::tape::{unzigzag, zigzag};
 
 pub(crate) const PROGRAM_VERSION: u8 = 1;
 pub(crate) const FLAG_LEGACY: u8 = 0b0000_0001;
@@ -289,7 +288,7 @@ fn encode_leaf_segment(out: &mut Vec<u8>, segment: &Segment) -> Result<(), PathE
         Segment::ChildAny => out.push(OP_CHILD_ANY),
         Segment::Index(i) => {
             out.push(OP_INDEX);
-            varint::encode_u64(zigzag(*i), out);
+            varint::encode_u64(varint::zigzag(*i), out);
         }
         Segment::Slice(s) => encode_slice(out, s),
         Segment::Union(members) => {
@@ -305,7 +304,7 @@ fn encode_leaf_segment(out: &mut Vec<u8>, segment: &Segment) -> Result<(), PathE
                     }
                     Member::Index(i) => {
                         out.push(OP_INDEX);
-                        varint::encode_u64(zigzag(*i), out);
+                        varint::encode_u64(varint::zigzag(*i), out);
                     }
                     Member::Slice(s) => encode_slice(out, s),
                 }
@@ -323,7 +322,7 @@ fn encode_slice(out: &mut Vec<u8>, s: &SliceSpec) {
         | s.step.map_or(0, |_| SLICE_HAS_STEP);
     out.push(presence);
     for field in [s.start, s.end, s.step].into_iter().flatten() {
-        varint::encode_u64(zigzag(field), out);
+        varint::encode_u64(varint::zigzag(field), out);
     }
 }
 
@@ -425,7 +424,7 @@ fn read_leaf(bytes: &[u8], at: usize) -> (Op<'_>, usize) {
         OP_CHILD_ANY => (Op::ChildAny, at + 1),
         OP_INDEX => {
             let (raw, used) = varint::decode_u64(&bytes[at + 1..]).expect("validated varint");
-            (Op::Index(unzigzag(raw)), at + 1 + used)
+            (Op::Index(varint::unzigzag(raw)), at + 1 + used)
         }
         OP_SLICE => {
             let (slice, next) = read_slice(bytes, at);
@@ -456,7 +455,7 @@ fn read_slice(bytes: &[u8], at: usize) -> (SliceSpec, usize) {
     ] {
         if presence & bit != 0 {
             let (raw, used) = varint::decode_u64(&bytes[next..]).expect("validated varint");
-            *field = Some(unzigzag(raw));
+            *field = Some(varint::unzigzag(raw));
             next += used;
         }
     }
@@ -467,7 +466,7 @@ fn verr<T>(kind: PathErrorKind, offset: usize) -> Result<T, PathError> {
     Err(PathError { offset, kind })
 }
 
-/// The validating walk (trust boundary): every rule from ADR-0040 D2.
+/// The validating walk (trust boundary): every rule from ADR-0217 D2.
 /// Iterative; bounded by the byte length and `SEGMENTS_MAX`.
 #[allow(
     clippy::arithmetic_side_effects,
@@ -579,7 +578,7 @@ fn validate_selector(bytes: &[u8], at: usize, union_member: bool) -> Result<usiz
                 if presence & bit != 0 {
                     let (raw, used) = varint::decode_u64(&bytes[next..])
                         .ok_or(PathError { offset: next, kind: PathErrorKind::Truncated })?;
-                    if bit == SLICE_HAS_STEP && unzigzag(raw) == 0 {
+                    if bit == SLICE_HAS_STEP && varint::unzigzag(raw) == 0 {
                         return verr(PathErrorKind::BadSlice, next);
                     }
                     next += used;
