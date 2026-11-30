@@ -1577,10 +1577,6 @@ ordered_rows=(
   "inf_canary_path_meter_off crate-test inf-query lib a_path_or_a_compare_that_spends_the_meter_refuses_with_fuel_left entries charged"
   "inf_canary_path_meter_off crate-test inf-query lib a_compare_reached_many_times_spends_the_meter an equal string at many arrivals"
   "inf_canary_path_meter_off crate-test inf-query lib fuel_and_the_meter_end_an_evaluation_apart entries charged"
-  # ADR-0217 D7: replay's meter counts and refuses nothing. Planted, it starts
-  # as a command's and refuses past the ceiling, and a delta the log holds
-  # fails at boot.
-  "inf_canary_replay_meter_refuses crate-test inf-store test:doc_durability a_delta_whose_walk_passes_the_ceiling_replays TooManyEntries"
   # ADR-0217 D5: a read keeps each match's value one place late, its first
   # twice and its last dropped. Its count and its spend hold, so only the
   # identities against the located walk's can see it.
@@ -1620,6 +1616,10 @@ ordered_rows=(
   # written (ADR-0194 D1's second note). Planted, it moves the occupant out as a take does and
   # drops it off its slot, at another address than the one the slab lent.
   "inf_canary_release_moves_occupant crate-test inf-foundation lib release_drops_the_occupant_where_it_lies release-moved"
+  # ADR-0217 D7: replay's meter counts and refuses nothing. Planted, it starts
+  # as a command's and refuses past the ceiling, and a delta the log holds
+  # fails at boot.
+  "inf_canary_replay_meter_refuses crate-test inf-store test:doc_durability a_delta_whose_walk_passes_the_ceiling_replays TooManyEntries"
   # A general send keeps one credit free for the publish fan (ADR-0192 D2), so an origin parks
   # at most 7 applies at a peer of 8 credits. Planted, the guard is gone and all 8 arrive.
   "inf_canary_reserve_unguarded m0-capacity applies-high-water --close-leg small-credit"
