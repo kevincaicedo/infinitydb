@@ -908,6 +908,21 @@ rows=(
   # first met (4 MiB of staging beside 64 KiB segments) is built, and the
   # geometry's own oracle reads the missing refusal.
   "inf_canary_log_geometry_unchecked crate-test inf-log test:geometry segment_below_the_largest_frame_is_refused expected SegmentBelowFrame"
+  # ADR-0221 D1: a MANIFEST names an image once the log is durable through
+  # the image's end. Planted, the end is the begin marker's seq, or the last
+  # seq at the images' end. The footer's own sync outlasts the swap's other
+  # barriers on the held rows, so each form of the loss is red there; the
+  # rows that cut once the log covers the commit stay green.
+  "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_an_image_is_named_once_the_durable_log_completes_it captured past durable"
+  "inf_canary_ckpt_begin_gate crate-test inf-sim lib always_an_image_is_named_once_the_durable_log_completes_it captured past durable"
+  "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_a_loaded_index_is_its_tables captured past durable"
+  "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_a_cold_blob_keeps_its_extent captured past durable"
+  "inf_canary_ckpt_end_at_images crate-test inf-sim lib everysec_held_a_loaded_index_is_its_tables captured past durable"
+  # ADR-0221 D2: the slice that pushes the footer owes the log's sync. Planted,
+  # it owes none and a quiet cell's swap stands until the next tick, a stop's
+  # checkpoint with it.
+  "inf_canary_ckpt_footer_owes_no_sync crate-test inf-sim lib a_quiet_cells_swap_waits_for_no_tick barrier ended the swap"
+  "inf_canary_ckpt_footer_owes_no_sync crate-test inf-sim lib a_stops_checkpoint_waits_for_no_tick barrier ended the stop"
   # ADR-0221 D3: the same build, the pool-wait class's ring as large as its
   # segment. A frame over three quarters of one meets the rotor waiting, and
   # the rotation makes its own next segment on the append path.

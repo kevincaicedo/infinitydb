@@ -54,8 +54,8 @@ impl Load for BlobStorm {
 
     /// Cold blobs the image references and lists no extent of, by a storm
     /// record the log durable now does not hold.
-    fn captured(&self, life: &Life, log: &Log) -> usize {
-        let durable = below(&log.read(&life.disk), life.stats().last_durable_lsn);
+    fn captured(&self, life: &Life, log: &Log, durable_lsn: u64) -> usize {
+        let durable = below(&log.read(&life.disk), durable_lsn);
         let held = refs(&life.disk, &log.watched());
         let ks = life.node.plane(0).keyspace();
         let hashes = self.history[durable..].iter().map(|record| ks.hasher().hash(&record.key));
@@ -189,12 +189,14 @@ fn shape(seed: u64) -> Shape {
 /// An `everysec` cell, the power cut at the swap's commit: a blob the log's
 /// prefix holds is readable.
 #[test]
-#[ignore = "the swap waits for the begin marker's durability alone, so under everysec it names \
-            extent entries a deletion the log has not synced left out, and a power cut before the \
-            next tick boots a cold reference whose extent the sweep unlinks; red until the swap \
-            waits for the log through the walk's last emission"]
 fn everysec_a_cold_blob_keeps_its_extent() {
     sweep(RED_SEEDS, shape, run);
+}
+
+/// The same over a device that holds the log's barriers past the hand-off.
+#[test]
+fn everysec_held_a_cold_blob_keeps_its_extent() {
+    sweep(RED_SEEDS, |seed| shape(seed).held(), run);
 }
 
 /// The control: cut once the log covers the commit, the tail drops every

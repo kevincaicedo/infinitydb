@@ -54,6 +54,7 @@ mod ckpt;
 mod extent_window;
 
 pub(crate) use admission::{LOG_SPACE_ERROR, LogAdmission};
+pub(crate) use ckpt::ImageEnd;
 pub(crate) use extent_window::{Arrival, ExtentTurn, ExtentWaiters};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
@@ -580,6 +581,11 @@ pub struct DurableStats {
     /// ADR-0221 D3: MAINTAIN slices that found a checkpoint due and no
     /// place for its begin marker.
     pub ckpt_begins_unplaced: u64,
+    /// Footers pushed that asked for the log's sync (ADR-0221 D2).
+    pub ckpt_end_syncs: u64,
+    /// Footers pushed, where the canary asks for no sync.
+    #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
+    pub ckpt_footers: u64,
     /// ADR-0221 D3: attempts that began at an ended attempt's marker.
     pub ckpt_marker_reuses: u64,
     /// ADR-0178 D5: the longest injected-time wait of one checkpoint
@@ -1896,6 +1902,9 @@ impl<F: SegmentFs> DurableCell<F> {
             ckpt_io_mode_downgrades: ckpt.io_mode_downgrades,
             ckpt_bound_splits: ckpt.bound_splits,
             ckpt_begins_unplaced: ckpt.begins_unplaced,
+            ckpt_end_syncs: self.commit.stats().footer_syncs_asked,
+            #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
+            ckpt_footers: self.ckpt.footers,
             ckpt_marker_reuses: ckpt.marker_reuses,
             ckpt_block_wait_ns_max: ckpt.block_wait_ns_max,
             write_amp_milli_log_checkpoint: write_amp,

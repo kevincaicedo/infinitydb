@@ -25,6 +25,8 @@ use inf_log::{CkptConfig, IckStream, Lsn, Manifest, SectionLease, SegmentId, Sta
 use inf_runtime::{CompletionToken, TokenClass};
 use inf_store::Keyspace;
 
+use crate::durable::ImageEnd;
+
 /// Entries pulled from the store per walk call: keeps the byte-budget
 /// overshoot bounded by one call's emissions (the staging buffer absorbs
 /// it — `IckStream` docs).
@@ -47,6 +49,20 @@ pub(crate) enum CkptPhase<File: SegmentFile> {
         begin_lsn: Lsn,
     },
     Stream(Box<Streaming<File>>),
+}
+
+/// How far a stream's end has come. Every state past the footer's push holds
+/// the image's end, so no finished image is without one (ADR-0221 D1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Finish {
+    /// Sections are still pushed.
+    Streaming,
+    /// The footer is pushed, once every phase emitted its last.
+    Footer(ImageEnd),
+    /// The completion fdatasync is in flight.
+    Syncing(ImageEnd),
+    /// It landed: the `.ick.new` is whole and durable.
+    Synced(ImageEnd),
 }
 
 /// Active streaming state. Boxed: it exists only while a checkpoint runs,
@@ -103,9 +119,10 @@ pub(crate) struct Streaming<File: SegmentFile> {
     pub sidecar_emitted: u64,
     /// Every plan entry emitted or abandoned — the footer may stage.
     pub sidecar_done: bool,
-    pub footer_staged: bool,
-    pub sync_issued: bool,
-    pub sync_done: bool,
+    pub finish: Finish,
+    /// The canary's end: the last durable seq at the walk's end.
+    #[cfg(inf_canary_ckpt_end_at_images)]
+    pub images_end: Option<ImageEnd>,
     /// The queued driver write's lease (at most one — the stream enforces
     /// it; released in the REAP arm).
     pub in_flight: Option<SectionLease>,
@@ -276,6 +293,12 @@ pub(crate) struct CkptCell<F: SegmentFs> {
     /// (recovery is bound by record count, ADR-0088 D4).
     pub records_at_last: u64,
     pub records_at_begin: u64,
+    /// The canary's end: the seq of the marker the attempt began at.
+    #[cfg(inf_canary_ckpt_begin_gate)]
+    pub marker_seq: u64,
+    /// Footers pushed: the canary's engagement, as none asks for a sync.
+    #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
+    pub footers: u64,
     /// The marker an ended attempt left to the next. A commit spends its
     /// own; a life's first attempt stages one.
     kept_marker: Option<KeptMarker>,
@@ -321,6 +344,10 @@ impl<F: SegmentFs> CkptCell<F> {
             bytes_at_begin: 0,
             records_at_last: 0,
             records_at_begin: 0,
+            #[cfg(inf_canary_ckpt_begin_gate)]
+            marker_seq: 0,
+            #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
+            footers: 0,
             kept_marker: None,
             interval_bytes: cfg.derive_interval(0),
             phase: CkptPhase::Idle,
@@ -473,9 +500,9 @@ impl<F: SegmentFs> CkptCell<F> {
             sidecar_cursor: inf_store::OrderedCursor::from_start(),
             sidecar_emitted: 0,
             sidecar_done: false,
-            footer_staged: false,
-            sync_issued: false,
-            sync_done: false,
+            finish: Finish::Streaming,
+            #[cfg(inf_canary_ckpt_end_at_images)]
+            images_end: None,
             in_flight: Some(lease),
             write_seq: 0,
         }));
@@ -493,11 +520,17 @@ impl<F: SegmentFs> CkptCell<F> {
     /// # Errors
     /// Rename failure — the caller aborts (the `.new` file stays an
     /// orphan; the old checkpoint remains the valid one).
-    pub fn publish(&mut self, st: Box<Streaming<F::File>>, unix_now_ms: u64) -> io::Result<()> {
+    pub fn publish(
+        &mut self,
+        st: Box<Streaming<F::File>>,
+        unix_now_ms: u64,
+    ) -> io::Result<ImageEnd> {
         // Release asserts (M2.5-S13): publishing an `.ick` whose bytes are
         // not fsync-durable would let the MANIFEST name a short/torn
         // recovery unit — silent durable corruption. Per-checkpoint, free.
-        assert!(st.sync_done, "publish before the completion fdatasync landed");
+        let Finish::Synced(end) = st.finish else {
+            panic!("publish before the completion fdatasync landed")
+        };
         assert!(st.in_flight.is_none(), "publish with a section write still in flight");
         let id = st.id;
         let begin = st.begin_lsn;
@@ -523,7 +556,7 @@ impl<F: SegmentFs> CkptCell<F> {
         self.stats.last_unix_ms = unix_now_ms;
         self.stats.last_begin_lsn = begin.to_u64();
         self.phase = CkptPhase::Idle;
-        Ok(())
+        Ok(end)
     }
 
     /// Aborts the in-progress checkpoint (I/O error path): the `.new`
@@ -671,8 +704,9 @@ pub(crate) fn ckpt_token(class: TokenClass, seq: u64) -> CompletionToken {
 /// publication guard, decided in ADR-0017).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct PendingManifest {
-    pub ckpt_id: u64,
-    pub begin_lsn: Lsn,
+    ckpt_id: u64,
+    begin_lsn: Lsn,
+    end: ImageEnd,
 }
 
 /// Cumulative manifest/truncation gauges (S21 vocabulary, cell-local).
@@ -738,23 +772,26 @@ pub(crate) enum SwapPhase<File: SegmentFile> {
         #[allow(dead_code)]
         dir: File,
     },
-    /// `.ick` durably named; waiting for the durability watermark to
-    /// cover `begin_lsn` (the publication guard).
-    WatermarkWait {
+    /// `.ick` durably named; waiting for the log to be durable through the
+    /// image's end (ADR-0221 D1).
+    EndWait {
         pending: PendingManifest,
     },
     /// `MANIFEST.new` written; its fdatasync in flight.
     StageQueued {
+        pending: PendingManifest,
         manifest: Manifest,
         #[allow(dead_code)]
         file: File,
     },
     /// Staging durable; rename + dir-fsync queue next MAINTAIN slice.
     StageSynced {
+        pending: PendingManifest,
         manifest: Manifest,
     },
     /// Renamed onto `MANIFEST`; the commit dir-fsync in flight.
     DirQueued {
+        pending: PendingManifest,
         manifest: Manifest,
         #[allow(dead_code)]
         dir: File,
@@ -806,7 +843,7 @@ impl<F: SegmentFs> ManifestCell<F> {
         ckpt_dir: PathBuf,
         cell: u16,
         key_hash_id: KeyHashId,
-        recovered: Option<PendingManifest>,
+        recovered: Option<crate::RecoveredManifest>,
     ) -> ManifestCell<F> {
         // `recovered` is the manifest recovery loaded (not a pending swap):
         // seed the floor + named id so truncation resumes where the last
@@ -849,13 +886,13 @@ impl<F: SegmentFs> ManifestCell<F> {
 
     /// The checkpoint driver renamed `ckpt-N.ick`: begin the transition
     /// (its dir-fsync queues on the next MAINTAIN slice).
-    pub fn note_published_ick(&mut self, ckpt_id: u64, begin_lsn: Lsn, epoch: u64) {
+    pub fn note_published_ick(&mut self, ckpt_id: u64, begin_lsn: Lsn, end: ImageEnd, epoch: u64) {
         // Release assert (M2.5-S13): a second swap while one is in flight
-        // could publish a MANIFEST whose begin marker is not yet
-        // watermark-covered. Per-checkpoint, free.
+        // would drop the first's image and its epoch. Per-checkpoint, free.
         assert!(self.idle(), "one recovery-unit transition in flight");
         self.pending_epoch = epoch;
-        self.phase = SwapPhase::IckDirPending { pending: PendingManifest { ckpt_id, begin_lsn } };
+        let pending = PendingManifest { ckpt_id, begin_lsn, end };
+        self.phase = SwapPhase::IckDirPending { pending };
     }
 
     /// The owning cell (the control-board slot index — M2-S20).
@@ -875,13 +912,15 @@ impl<F: SegmentFs> ManifestCell<F> {
     /// slice, never on the completion path).
     pub fn on_synced(&mut self) {
         self.phase = match std::mem::replace(&mut self.phase, SwapPhase::Failed) {
-            SwapPhase::IckDirQueued { pending, .. } => SwapPhase::WatermarkWait { pending },
-            SwapPhase::StageQueued { manifest, .. } => SwapPhase::StageSynced { manifest },
+            SwapPhase::IckDirQueued { pending, .. } => SwapPhase::EndWait { pending },
+            SwapPhase::StageQueued { pending, manifest, .. } => {
+                SwapPhase::StageSynced { pending, manifest }
+            }
             SwapPhase::DirQueued { manifest, .. } => SwapPhase::DirSynced { manifest },
             other @ (SwapPhase::Backoff { .. }
             | SwapPhase::Idle
             | SwapPhase::IckDirPending { .. }
-            | SwapPhase::WatermarkWait { .. }
+            | SwapPhase::EndWait { .. }
             | SwapPhase::StageSynced { .. }
             | SwapPhase::DirSynced { .. }
             | SwapPhase::Failed) => {
@@ -901,14 +940,13 @@ impl<F: SegmentFs> ManifestCell<F> {
         );
         self.stats.aborted += 1;
         let pending = match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
-            SwapPhase::IckDirQueued { pending, .. } => pending,
-            SwapPhase::StageQueued { manifest, .. } | SwapPhase::DirQueued { manifest, .. } => {
-                PendingManifest { ckpt_id: manifest.ckpt_id, begin_lsn: manifest.begin_lsn }
-            }
+            SwapPhase::IckDirQueued { pending, .. }
+            | SwapPhase::StageQueued { pending, .. }
+            | SwapPhase::DirQueued { pending, .. } => pending,
             other @ (SwapPhase::Backoff { .. }
             | SwapPhase::Idle
             | SwapPhase::IckDirPending { .. }
-            | SwapPhase::WatermarkWait { .. }
+            | SwapPhase::EndWait { .. }
             | SwapPhase::StageSynced { .. }
             | SwapPhase::DirSynced { .. }
             | SwapPhase::Failed) => {
@@ -924,14 +962,14 @@ impl<F: SegmentFs> ManifestCell<F> {
         ckpt_token(TokenClass::ManifestSync, self.sync_seq)
     }
 
-    /// One MAINTAIN slice of the swap machine. `watermark` is the durable
-    /// watermark (packed LSN); `active` the rotor's tail segment. Returns
-    /// Maintenance units (≈ one per file op). Every arm does O(1) file
-    /// ops and queues at most one barrier.
+    /// One MAINTAIN slice of the swap machine. `durable_seq` is what the log
+    /// is durable through ([`crate::durable::AckClasses`]); `active` the
+    /// rotor's tail segment. Returns Maintenance units (≈ one per file op).
+    /// Every arm does O(1) file ops and queues at most one barrier.
     pub fn swap_slice(
         &mut self,
         cx: &mut inf_runtime::LoopCx<'_>,
-        watermark: Option<u64>,
+        durable_seq: u64,
         active: SegmentId,
         ks: &mut Keyspace,
         tier: Option<&mut crate::tier_cell::TierCell<F>>,
@@ -941,9 +979,9 @@ impl<F: SegmentFs> ManifestCell<F> {
             SwapPhase::Idle => 0,
             SwapPhase::Backoff { pending, slices } => {
                 self.phase = if slices == 0 {
-                    // Retry: WatermarkWait re-checks (already satisfied)
-                    // and re-stages — stale `.new` debris is unlinked there.
-                    SwapPhase::WatermarkWait { pending }
+                    // Retry: the gate re-checks (already satisfied) and
+                    // re-stages — stale `.new` debris is unlinked there.
+                    SwapPhase::EndWait { pending }
                 } else {
                     SwapPhase::Backoff { pending, slices: slices - 1 }
                 };
@@ -977,9 +1015,9 @@ impl<F: SegmentFs> ManifestCell<F> {
                     1
                 }
             },
-            SwapPhase::WatermarkWait { pending } => {
-                if watermark.is_none_or(|w| w < pending.begin_lsn.to_u64()) {
-                    self.phase = SwapPhase::WatermarkWait { pending };
+            SwapPhase::EndWait { pending } => {
+                if !pending.end.covered_by(durable_seq) {
+                    self.phase = SwapPhase::EndWait { pending };
                     return 0;
                 }
                 // Stage MANIFEST.new: unlink debris, create (no barrier),
@@ -1030,7 +1068,7 @@ impl<F: SegmentFs> ManifestCell<F> {
                         self.stats.bytes_written += bytes;
                         self.stats.syncs_issued += 1;
                         cx.push(inf_runtime::IoOp::Fdatasync { fd, token });
-                        self.phase = SwapPhase::StageQueued { manifest, file };
+                        self.phase = SwapPhase::StageQueued { pending, manifest, file };
                         3
                     }
                     Err(err) => {
@@ -1045,7 +1083,7 @@ impl<F: SegmentFs> ManifestCell<F> {
                     }
                 }
             }
-            SwapPhase::StageSynced { manifest } => {
+            SwapPhase::StageSynced { pending, manifest } => {
                 // The commit point once durable: rename (barrier-free),
                 // then the shard-dir fsync through the driver. The named
                 // `manifest_rename_fail` point fires here on the reactor
@@ -1066,7 +1104,7 @@ impl<F: SegmentFs> ManifestCell<F> {
                         let token = self.next_token();
                         self.stats.syncs_issued += 1;
                         cx.push(inf_runtime::IoOp::Fdatasync { fd, token });
-                        self.phase = SwapPhase::DirQueued { manifest, dir };
+                        self.phase = SwapPhase::DirQueued { pending, manifest, dir };
                         2
                     }
                     Err(err) => {
@@ -1076,10 +1114,6 @@ impl<F: SegmentFs> ManifestCell<F> {
                             self.cell
                         );
                         self.stats.aborted += 1;
-                        let pending = PendingManifest {
-                            ckpt_id: manifest.ckpt_id,
-                            begin_lsn: manifest.begin_lsn,
-                        };
                         self.phase = SwapPhase::Backoff { pending, slices: RETRY_BACKOFF_SLICES };
                         1
                     }

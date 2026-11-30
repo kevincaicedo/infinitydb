@@ -1466,10 +1466,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             ckpt_dir,
             cell_id,
             self.shared.hasher.identity(),
-            recovered.map(|m| crate::ckpt::PendingManifest {
-                ckpt_id: m.ckpt_id,
-                begin_lsn: m.begin_lsn,
-            }),
+            recovered,
         );
         let durable = DurableCell::new(
             cfg,

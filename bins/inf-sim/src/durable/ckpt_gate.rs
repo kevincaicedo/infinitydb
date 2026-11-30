@@ -1,7 +1,7 @@
 //! The checkpoint's publication gate against the writes its image holds.
 //!
 //! A fuzzy checkpoint is one recovery unit with the log from its begin
-//! marker (ADR-0016 D3): an image taken over a live store is exact only
+//! marker (ADR-0221 D1): an image taken over a live store is exact only
 //! once the log's records are applied over it, through the last one whose
 //! effect the walk could see. A swap that names the image while those
 //! records are not durable leaves, after a power cut, an image no log
@@ -30,14 +30,17 @@
 //! larger segment than it was written with.
 //!
 //! Engagement: the walk captured a record the log had not made durable when
-//! the finished `.ick` was handed to the swap. It is read at the hand-off,
-//! ahead of the gate, so a gate that waits stays engaged; a sweep no seed
-//! engages is `VACUOUS`.
+//! its footer was pushed, the slice that also asks for the log's sync. It is
+//! read ahead of that sync and of the gate, so a gate that waits stays
+//! engaged; a sweep no seed engages is `VACUOUS`.
 //!
-//! The canary is the gate that waits for the begin marker alone,
-//! `inf_canary_ckpt_begin_gate`: the gate this tree ships, so the red rows
-//! are ignored and run by name. Their control cuts once the log covers the
-//! commit, where the tail completes the image under any gate.
+//! The footer asks for its own sync, which lands within the swap's other
+//! barriers on a device that holds none: a leg's `held` row keeps it past
+//! them. The canary is the gate that waits for the begin marker alone,
+//! `inf_canary_ckpt_begin_gate`, red on the held rows; beside
+//! `inf_canary_ckpt_footer_owes_no_sync` it is red on every row. The control
+//! cuts once the log covers the commit, where the tail completes the image
+//! under any gate.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -60,6 +63,7 @@ mod raised;
 mod sidecar;
 mod space;
 mod tiered;
+mod waits;
 
 /// Keys loaded and made durable before the checkpoint begins.
 const KEYS: usize = 400;
@@ -106,6 +110,17 @@ enum Cut {
     OnceCovered,
 }
 
+/// Where a device begins to hold the log's barriers: it keeps them in its
+/// queue while the checkpoint's own, issued later on other files, complete.
+/// The hold ends [`HOLD_PAST_HANDOFF`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// At a seeded point of the walk.
+    Walk,
+    /// Where the footer is pushed: its own sync, and none before it.
+    Footer,
+}
+
 /// One run's shape.
 #[derive(Clone, Copy, Debug)]
 struct Shape {
@@ -121,11 +136,8 @@ struct Shape {
     io_mode: Option<SegmentIoMode>,
     /// Commands the one connection keeps unanswered.
     pipeline: usize,
-    /// Holds every log barrier from a seeded point of the walk on: a device
-    /// that keeps the log's barriers in its queue while the checkpoint's
-    /// own, issued later on other files, complete. The hold ends
-    /// [`HOLD_PAST_HANDOFF`].
-    hold_log: bool,
+    /// The log's barriers held, from where; `None` holds none.
+    hold: Option<Hold>,
 }
 
 impl Shape {
@@ -141,14 +153,22 @@ impl Shape {
             segment_bytes: SEGMENT_BYTES,
             io_mode: None,
             pipeline: 1,
-            hold_log: false,
+            hold: None,
         }
     }
 
     /// `always` with its log barriers held: every write past the hold is in
     /// the store and in no durable frame, its ack owed.
     fn always_held(seed: u64) -> Shape {
-        Shape { class: b"always", pipeline: 64, hold_log: true, ..Shape::everysec(seed) }
+        let hold = Some(Hold::Walk);
+        Shape { class: b"always", pipeline: 64, hold, ..Shape::everysec(seed) }
+    }
+
+    /// The shape over a device that holds the footer's own sync past the
+    /// hand-off: it outlasts the swap's barriers, so only a gate that waits
+    /// for it names nothing the log does not hold.
+    fn held(self) -> Shape {
+        Shape { hold: Some(Hold::Footer), ..self }
     }
 
     fn scenario(&self) -> DurableScenario {
@@ -173,9 +193,9 @@ trait Load {
     /// The next command.
     fn next(&mut self, life: &Life) -> Argv;
 
-    /// What the finished image holds that the log durable now does not
-    /// explain.
-    fn captured(&self, life: &Life, log: &Log) -> usize;
+    /// What the finished image holds that the log below `durable_lsn` does
+    /// not explain.
+    fn captured(&self, life: &Life, log: &Log, durable_lsn: u64) -> usize;
 }
 
 /// A key whose recovered value is not the model's.
@@ -189,7 +209,8 @@ struct Differ {
 /// What one run read.
 #[derive(Debug, Default)]
 struct Run {
-    /// [`Load::captured`] at the hand-off to the swap: the engagement.
+    /// [`Load::captured`] against the log at the footer's push: the
+    /// engagement.
     captured_at_handoff: usize,
     /// The same when the swap read committed.
     captured_at_commit: usize,
@@ -225,7 +246,7 @@ impl Run {
             .collect();
         first.extend(self.failed.iter().take(4).cloned());
         format!(
-            "seed {:#x} {}: captured past durable {} at the hand-off, {} at the commit; records \
+            "seed {:#x} {}: captured past durable {} at the footer, {} at the commit; records \
              written {} durable {} resume {}; {} keys differ{}, {} values vanished ({}): {}",
             shape.seed,
             label(shape.class),
@@ -261,15 +282,15 @@ fn sweep(seeds: u64, shape: impl Fn(u64) -> Shape, run: impl Fn(&Shape) -> Run) 
     }
     eprintln!(
         "{} of {seeds} seeds red ({broken} broken prefixes, {vanished} with a value lost); the \
-         walk's end was past the durable log in {engaged} at the hand-off and in {past} at the \
+         walk's end was past the durable log in {engaged} at the footer and in {past} at the \
          swap's commit",
         red.len(),
     );
     assert!(red.is_empty(), "{}", red.join("\n"));
     assert!(
         engaged > 0,
-        "VACUOUS walk-covered: no seed's image held a record past the durable log when it was \
-         handed to the swap"
+        "VACUOUS walk-covered: no seed's image held a record past the durable log when its \
+         footer was pushed"
     );
 }
 
@@ -531,6 +552,16 @@ impl Life {
         self.node.plane(0).durable_stats().expect("the cell's durable plane")
     }
 
+    /// Footers pushed: each asks for the log's sync. The canary that asks
+    /// for none counts them apart.
+    fn footers(&self) -> u64 {
+        let stats = self.stats();
+        #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
+        return stats.ckpt_footers;
+        #[cfg(not(inf_canary_ckpt_footer_owes_no_sync))]
+        stats.ckpt_end_syncs
+    }
+
     fn state(&self, ns: NsId) -> State {
         let ks = self.node.plane(0).keyspace();
         let mut state = State::new();
@@ -633,8 +664,8 @@ impl Load for Storm {
         argv
     }
 
-    fn captured(&self, life: &Life, log: &Log) -> usize {
-        let durable = below(&log.read(&life.disk), life.stats().last_durable_lsn);
+    fn captured(&self, life: &Life, log: &Log, durable_lsn: u64) -> usize {
+        let durable = below(&log.read(&life.disk), durable_lsn);
         let image = image(&life.disk, &log.watched(), log.ns);
         captured_past(&self.history, self.begin, durable, &image)
     }
@@ -700,9 +731,15 @@ fn through_checkpoint(
     let hold_at = life.clock.now().saturating_add(hold_in);
     let (mut unanswered, mut next_at) = (0usize, life.clock.now());
     let (mut at_handoff, mut lift_at) = (None, None);
+    let (footers, mut at_footer) = (life.footers(), None);
     for _ in 0..STEPS_MAX {
         let now = life.clock.now();
-        let held = shape.hold_log && now >= hold_at && lift_at.is_none_or(|lift| now < lift);
+        let begun = match shape.hold {
+            None => false,
+            Some(Hold::Walk) => now >= hold_at,
+            Some(Hold::Footer) => at_footer.is_some(),
+        };
+        let held = begun && lift_at.is_none_or(|lift| now < lift);
         life.disk.hold_barriers(held.then_some(is_log as fn(&Path) -> bool));
         if unanswered < shape.pipeline && now >= next_at {
             let argv = load.next(life);
@@ -716,15 +753,22 @@ fn through_checkpoint(
             assert!(!reply.starts_with(b"-"), "a storm command answered {reply:?}");
             unanswered -= 1;
         }
+        // The slice that pushed the footer asked for the log's sync, which
+        // lands in no step before the next.
+        if at_footer.is_none() && life.footers() > footers {
+            at_footer = Some(life.stats().last_durable_lsn);
+        }
         // The first step that reads the finished image's name is the
-        // hand-off to the swap.
+        // hand-off to the swap: the image is whole, and read against the log
+        // as it stood at the footer.
         if at_handoff.is_none() && life.disk.contents(&log.watched()).is_some() {
-            at_handoff = Some(load.captured(life, log));
+            let at_footer = at_footer.expect("the footer's push was read");
+            at_handoff = Some(load.captured(life, log, at_footer));
             lift_at = Some(life.clock.now().saturating_add(HOLD_PAST_HANDOFF));
         }
         if life.stats().manifests_published == WATCHED_CKPT {
             let at_handoff = at_handoff.expect("the hand-off was read");
-            return (at_handoff, load.captured(life, log));
+            return (at_handoff, load.captured(life, log, life.stats().last_durable_lsn));
         }
     }
     panic!("stalled: the swap never committed");
@@ -811,22 +855,21 @@ fn judge(run: Run, history: &[Record], ends: &[usize], got: &State) -> Run {
 /// An `everysec` cell, the power cut at the swap's commit: the image and the
 /// surviving tail are the log's prefix, whole.
 #[test]
-#[ignore = "the swap waits for the begin marker's durability alone, so under everysec it names an \
-            image holding writes the log has not synced, and a power cut before the next tick \
-            leaves keys no log prefix explains, synced ones lost; red until the swap waits for the \
-            log through the walk's last emission"]
 fn everysec_an_image_is_named_once_the_durable_log_completes_it() {
     sweep(SEEDS, Shape::everysec, run);
+}
+
+/// The same over a device that holds the log's barriers past the hand-off:
+/// the footer's sync has not landed when the swap could stage.
+#[test]
+fn everysec_held_an_image_is_named_once_the_durable_log_completes_it() {
+    sweep(SEEDS, |seed| Shape::everysec(seed).held(), run);
 }
 
 /// An `always` cell whose device keeps the log's barriers queued while the
 /// checkpoint's own four complete: the same, where the keys lost were
 /// acknowledged.
 #[test]
-#[ignore = "the swap waits for the begin marker's durability alone, so a log barrier that outlasts \
-            the checkpoint's own four leaves an image holding unacknowledged writes without their \
-            records, and a power cut loses keys always had acknowledged; red until the swap waits \
-            for the log through the walk's last emission"]
 fn always_an_image_is_named_once_the_durable_log_completes_it() {
     sweep(SEEDS, Shape::always_held, run);
 }

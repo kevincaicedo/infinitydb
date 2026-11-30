@@ -43,8 +43,8 @@ impl Load for DocStorm {
 
     /// Tag pairs of the finished sidecar whose write the log durable now
     /// does not hold: the leaves are the walk's last emission.
-    fn captured(&self, life: &Life, log: &Log) -> usize {
-        let durable = below(&log.read(&life.disk), life.stats().last_durable_lsn);
+    fn captured(&self, life: &Life, log: &Log, durable_lsn: u64) -> usize {
+        let durable = below(&log.read(&life.disk), durable_lsn);
         tag_writes(&life.disk, &log.watched())
             .into_iter()
             .filter(|&write| write < PRELOADED)
@@ -184,12 +184,14 @@ fn shape(seed: u64) -> Shape {
 /// An `everysec` cell, the power cut at the swap's commit: an index the boot
 /// loads from its sidecar and serves is its table's.
 #[test]
-#[ignore = "the swap waits for the begin marker's durability alone, so under everysec it names \
-            sidecar leaves holding writes the log has not synced, and a power cut before the next \
-            tick boots a Ready index that misses its table's rows; red until the swap waits for \
-            the log through the walk's last emission"]
 fn everysec_a_loaded_index_is_its_tables() {
     sweep(SEEDS, shape, indexes);
+}
+
+/// The same over a device that holds the log's barriers past the hand-off.
+#[test]
+fn everysec_held_a_loaded_index_is_its_tables() {
+    sweep(SEEDS, |seed| shape(seed).held(), indexes);
 }
 
 /// The control: cut once the log covers the commit, the tail's catch-up
