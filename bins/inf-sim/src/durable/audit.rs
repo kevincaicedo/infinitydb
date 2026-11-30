@@ -889,14 +889,16 @@ pub(super) fn budget_oracles(
             report.violations.push(format!("cell {cell}: no zero-fill bytes reached the device"));
         }
         // (e) Foreground bound (physics, both modes): a frame waits for at
-        // most its own transfer, one background block ahead on the byte
-        // timeline, the budget's burst, the write-through base and tail,
-        // and one scheduler step of completion quantization.
+        // most its own transfer and those of the frames ahead of it in the
+        // pipeline, one background block ahead on the byte timeline, the
+        // budget's burst, the write-through base and tail, and one scheduler
+        // step of completion quantization.
         let rate = stall.write_bytes_per_s as f64;
-        let frame_max = f64::from(scenario.segment_bytes);
+        let frames_max =
+            f64::from(scenario.frames_in_flight) * f64::from(super::largest_frame_bytes(scenario));
         let block_max = (256.0_f64 * 1024.0).max(ckpt_block);
         let service_us = (stall.through_base_ns * (1 + stall.tail_mult)) as f64 / 1e3;
-        let bound_us = (frame_max + block_max + horizon_bytes) / rate * 1e6
+        let bound_us = (frames_max + block_max + horizon_bytes) / rate * 1e6
             + service_us
             + scenario.step_ns_max as f64 / 1e3
             + 1_000.0;
