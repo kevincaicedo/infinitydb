@@ -2611,3 +2611,7 @@ mod capacity_tests;
 #[cfg(test)]
 #[path = "window_tests.rs"]
 mod window_tests;
+
+#[cfg(test)]
+#[path = "push_order_tests.rs"]
+mod push_order_tests;

@@ -50,6 +50,7 @@ use compat::harness::{
 };
 use compat::matrix::MATRIX;
 use compat::resp::encode_command;
+use inf_store::SlotRouter;
 
 fn scratch_base() -> &'static Path {
     Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -2461,4 +2462,121 @@ fn a_write_error_stops_redis_but_not_what_this_server_read() {
         ));
     }
     assert!(failures.is_empty(), "a write error:\n{}", failures.join("\n"));
+}
+
+// ---- ADR-0218 D1: a subscribe-family command takes effect at its place ------
+
+/// The cell an infinityd connection is on, `INFO server`'s `cell:`; none on Redis.
+fn cell_of(stream: &mut TcpStream) -> Option<u16> {
+    let reply = cmd(stream, &mut Vec::new(), &["INFO", "server"]);
+    let text = String::from_utf8_lossy(&reply);
+    text.lines().find_map(|line| line.strip_prefix("cell:")).map(|cell| cell.parse().expect("cell"))
+}
+
+/// A connection to `server` on `cell`, any connection where the server names none.
+fn on_cell(server: &TcpStream, cell: Option<u16>) -> TcpStream {
+    (0..256)
+        .map(|_| sibling(server))
+        .find_map(|mut stream| (cell_of(&mut stream) == cell).then_some(stream))
+        .expect("a connection on the cell")
+}
+
+/// One run's bytes: the pipeline's connection's, its peer's, and the first's cell.
+struct OrderReading {
+    read: Vec<u8>,
+    peer: Vec<u8>,
+    cell: Option<u16>,
+}
+
+/// Reads from `stream` onto `read` through `marker`.
+fn read_through(stream: &mut TcpStream, read: &mut Vec<u8>, marker: &[u8]) {
+    while !read.ends_with(marker) {
+        let mut chunk = [0u8; 512];
+        let n = stream.read(&mut chunk).expect("the marker's reply");
+        assert!(n > 0, "the server closed the pipeline");
+        read.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// `PUBLISH channel self` + `SUBSCRIBE channel` in one write, alone or after a subscriber of
+/// `channel` on the same cell; an `UNSUBSCRIBE` sent once the confirmation is read ends what is
+/// read.
+fn publish_then_subscribe(
+    server: &TcpStream,
+    resp3: bool,
+    peer: bool,
+    channel: &str,
+) -> OrderReading {
+    let mut a = sibling(server);
+    let cell = cell_of(&mut a);
+    let mut waiting = peer.then(|| {
+        let mut waiting = on_cell(server, cell);
+        cmd(&mut waiting, &mut Vec::new(), &["SUBSCRIBE", channel]);
+        waiting
+    });
+    if resp3 {
+        cmd(&mut a, &mut Vec::new(), &["HELLO", "3"]);
+    }
+    let mut pipeline = wire(&["PUBLISH", channel, "self"]);
+    pipeline.extend(wire(&["SUBSCRIBE", channel]));
+    a.write_all(&pipeline).expect("write");
+    let lead = if resp3 { '>' } else { '*' };
+    let frame = |verb: &str, count: u8| {
+        let (verb_len, len) = (verb.len(), channel.len());
+        format!("{lead}3\r\n${verb_len}\r\n{verb}\r\n${len}\r\n{channel}\r\n:{count}\r\n")
+    };
+    let mut read = Vec::new();
+    read_through(&mut a, &mut read, frame("subscribe", 1).as_bytes());
+    a.write_all(&wire(&["UNSUBSCRIBE", channel])).expect("write");
+    read_through(&mut a, &mut read, frame("unsubscribe", 0).as_bytes());
+    let peer = waiting.as_mut().map(|stream| read_frames(stream, &mut Vec::new(), 1));
+    OrderReading { read, peer: peer.unwrap_or_default(), cell }
+}
+
+/// Every run's bytes are Redis's, over fresh channels of a node of four cells: the count excludes
+/// the subscription behind the `PUBLISH`, which takes no own frame. A run is engaged when another
+/// cell owns its channel, about three in four.
+#[test]
+#[ignore = "a SUBSCRIBE's delta overtakes the PUBLISH ahead of it at the channel's owner, so the \
+            connection reads its own frame before the count; red until the subscribe family waits \
+            at the pump's barrier (ADR-0218 D1)"]
+fn a_subscribe_behind_a_publish_takes_no_own_frame_like_redis() {
+    const CELLS: u16 = 4;
+    const CHANNELS: usize = 64;
+    let Some((_node_guard, node)) = infinityd(CELLS, scratch_base()) else {
+        eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+        return;
+    };
+    let (_oracle_guard, oracle) = oracle();
+    let router = SlotRouter::new_contiguous(CELLS);
+    let mut failures = Vec::new();
+    for (resp3, peer) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut engaged, mut engaged_red, mut local_red) = (0, 0, 0);
+        for run in 0..CHANNELS {
+            let channel = format!("order:{resp3}:{peer}:{run}");
+            let redis = publish_then_subscribe(&oracle, resp3, peer, &channel);
+            let ours = publish_then_subscribe(&node, resp3, peer, &channel);
+            let owner = router.cell_of(SlotRouter::slot_of(channel.as_bytes()));
+            let remote = ours.cell != Some(owner.0);
+            let red = (&redis.read, &redis.peer) != (&ours.read, &ours.peer);
+            engaged += usize::from(remote);
+            engaged_red += usize::from(remote && red);
+            local_red += usize::from(!remote && red);
+            if red && engaged_red + local_red == 1 {
+                assert_pair(&redis.read, &ours.read, &channel, &mut failures);
+                assert_pair(&redis.peer, &ours.peer, &channel, &mut failures);
+            }
+        }
+        let lane = format!(
+            "resp3 {resp3}, peer {peer}: {engaged_red} of {engaged} engaged runs differ, \
+             {local_red} of {} local ones",
+            CHANNELS - engaged
+        );
+        eprintln!("{lane}");
+        assert!(engaged > 0, "VACUOUS: no channel is remote: {lane}");
+        if engaged_red + local_red > 0 {
+            failures.push(lane);
+        }
+    }
+    assert!(failures.is_empty(), "push order differs from Redis:\n{}", failures.join("\n"));
 }

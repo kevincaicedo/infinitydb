@@ -11637,3 +11637,96 @@ mod ns_fail_stop;
 /// refuses the next boot of the directory unless the test stated the loss.
 #[path = "node_e2e/dir_marks.rs"]
 mod dir_marks;
+
+// ---------------------------------------------------------------------
+// ADR-0218 — a subscribe-family command takes effect at its place in the pipeline.
+// ---------------------------------------------------------------------
+
+/// A subscribe-family confirmation: the verb, the channel and the subscriptions left.
+fn confirmed(resp3: bool, verb: &[u8], ch: &[u8], count: u8) -> Vec<u8> {
+    let mut out = if resp3 { b">3\r\n".to_vec() } else { b"*3\r\n".to_vec() };
+    out.extend(bulk_frame(verb));
+    out.extend(bulk_frame(ch));
+    out.extend_from_slice(format!(":{count}\r\n").as_bytes());
+    out
+}
+
+/// Reads through the first `marker`.
+fn read_through(stream: &mut TcpStream, marker: &[u8]) -> Vec<u8> {
+    let mut read = Vec::new();
+    let mut byte = [0u8; 1];
+    while !read.ends_with(marker) {
+        if let Err(err) = stream.read_exact(&mut byte) {
+            let read = String::from_utf8_lossy(&read);
+            panic!("no {:?} behind {read:?}: {err}", String::from_utf8_lossy(marker));
+        }
+        read.push(byte[0]);
+    }
+    read
+}
+
+/// `PUBLISH ch self` + `SUBSCRIBE ch` pipelined on cell 0, `owner` owning `ch`, alone or after a
+/// subscriber of `ch` on the same cell: the differences from the count (which excludes the
+/// pipeline's own connection), the confirmation and no own frame, as Redis 8.0.5 answers. An
+/// `UNSUBSCRIBE` sent once the confirmation is read ends what is read.
+fn publish_then_subscribe_reds(node: &Node, owner: u16) -> Vec<String> {
+    let mut reds = Vec::new();
+    for resp3 in [false, true] {
+        for peer in [false, true] {
+            let stem = format!("order-{owner}-{resp3}-{peer}");
+            let ch = key_for_cell_prefixed(2, owner, &stem);
+            let mut waiting = peer.then(|| {
+                let mut peer = conn_on_cell(node, 0);
+                peer.write_all(&cmd(&[b"SUBSCRIBE", &ch])).expect("write");
+                read_exactly(&mut peer, &confirmed(false, b"subscribe", &ch, 1));
+                peer
+            });
+            let mut a = conn_on_cell(node, 0);
+            if resp3 {
+                hello3(&mut a);
+            }
+            let mut pipeline = cmd(&[b"PUBLISH", &ch, b"self"]);
+            pipeline.extend(cmd(&[b"SUBSCRIBE", &ch]));
+            a.write_all(&pipeline).expect("write");
+            let entered = confirmed(resp3, b"subscribe", &ch, 1);
+            let left = confirmed(resp3, b"unsubscribe", &ch, 0);
+            let mut read = read_through(&mut a, &entered);
+            a.write_all(&cmd(&[b"UNSUBSCRIBE", &ch])).expect("write");
+            read.extend(read_through(&mut a, &left));
+            let count = format!(":{}\r\n", u8::from(peer)).into_bytes();
+            let want = [count, entered, left].concat();
+            if read != want {
+                reds.push(format!("{stem}: {:?}", String::from_utf8_lossy(&read)));
+            }
+            if let Some(peer) = waiting.as_mut() {
+                let mut message = b"*3\r\n$7\r\nmessage\r\n".to_vec();
+                message.extend(bulk_frame(&ch));
+                message.extend(bulk_frame(b"self"));
+                read_exactly(peer, &message);
+            }
+        }
+    }
+    reds
+}
+
+/// Another cell owning the channel, the publish and the subscription's delta reach the owner in
+/// one drain, which applies the delta before it runs the parked publish.
+#[test]
+#[ignore = "a SUBSCRIBE's delta overtakes the PUBLISH ahead of it at the channel's owner, so the \
+            connection reads its own frame before the count; red until the subscribe family waits \
+            at the pump's barrier (ADR-0218 D1)"]
+fn pipelined_subscribe_behind_a_publish_takes_no_own_frame() {
+    let node = Node::start(2);
+    let reds = publish_then_subscribe_reds(&node, 1);
+    node.stop();
+    assert!(reds.is_empty(), "{} of 4 legs differ from Redis:\n{}", reds.len(), reds.join("\n"));
+}
+
+/// The control: the subscriber's own cell owning the channel, the publish runs in its dispatch.
+#[test]
+fn a_subscribe_behind_a_publish_its_own_cell_owns_takes_no_own_frame() {
+    let node = Node::start(2);
+    let reds = publish_then_subscribe_reds(&node, 0);
+    node.stop();
+    assert!(reds.is_empty(), "{} of 4 legs differ from Redis:\n{}", reds.len(), reds.join("\n"));
+}
