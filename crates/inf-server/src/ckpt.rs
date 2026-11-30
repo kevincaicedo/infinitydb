@@ -132,6 +132,8 @@ pub struct CkptStats {
     /// begin marker: the ring full, or no segment for the marker's frame
     /// (ADR-0221 D3). The begin waits, and nothing is staged.
     pub begins_unplaced: u64,
+    /// Attempts that began at the marker an ended attempt left (ADR-0221 D3).
+    pub marker_reuses: u64,
     /// 1 when the staging mode in force is `Buffered` (ADR-0088 D3 as
     /// amended) — the disclosed fallback, probed at boot or downgraded
     /// in-band (`io_mode_downgrades`, 0 or 1 per cell life).
@@ -224,9 +226,17 @@ pub enum CkptIoMode {
 
 /// MAINTAIN slices between a checkpoint abort and the next trigger
 /// (the manifest's `RETRY_BACKOFF_SLICES` shape): a persistent create or
-/// I/O fault otherwise re-fires the trigger every slice, staging one
-/// `CkptBegin` record into the log per attempt.
+/// I/O fault otherwise re-fires the trigger every slice.
 const ABORT_BACKOFF_SLICES: u32 = RETRY_BACKOFF_SLICES;
+
+/// The begin marker of an attempt that ended before its commit (ADR-0221 D3):
+/// the next attempt begins there and stages none, while no record follows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeptMarker {
+    begin_lsn: Lsn,
+    /// Records staged in this life through the marker.
+    records_through: u64,
+}
 
 pub(crate) struct CkptCell<F: SegmentFs> {
     pub cfg: CkptConfig,
@@ -247,8 +257,8 @@ pub(crate) struct CkptCell<F: SegmentFs> {
     /// answered by the retry instead of hanging until the bytes trigger.
     serving_request: bool,
     /// Latest `INF.CKPT` request epoch seen (M2-S20) — recorded at
-    /// request, consumed into `epoch_in_flight` when the begin marker
-    /// stages, published to the control board at the MANIFEST commit.
+    /// request, consumed into `epoch_in_flight` when an attempt begins,
+    /// published to the control board at the MANIFEST commit.
     pub req_epoch: u64,
     pub epoch_in_flight: u64,
     /// `CommitStats::frame_bytes_queued` — on-disk frame bytes, header,
@@ -266,6 +276,9 @@ pub(crate) struct CkptCell<F: SegmentFs> {
     /// (recovery is bound by record count, ADR-0088 D4).
     pub records_at_last: u64,
     pub records_at_begin: u64,
+    /// The marker an ended attempt left to the next. A commit spends its
+    /// own; a life's first attempt stages one.
+    kept_marker: Option<KeptMarker>,
     /// The derived interval in force (`CkptConfig::derive_interval` of
     /// the last checkpoint's bytes; the floor before the first).
     pub interval_bytes: u64,
@@ -308,6 +321,7 @@ impl<F: SegmentFs> CkptCell<F> {
             bytes_at_begin: 0,
             records_at_last: 0,
             records_at_begin: 0,
+            kept_marker: None,
             interval_bytes: cfg.derive_interval(0),
             phase: CkptPhase::Idle,
             block_wait: BlockWait::default(),
@@ -515,35 +529,58 @@ impl<F: SegmentFs> CkptCell<F> {
     /// Aborts the in-progress checkpoint (I/O error path): the `.new`
     /// orphan is removed best-effort, the buffers are freed, the trigger
     /// state is untouched — the next trigger simply starts checkpoint
-    /// `id + 1`. Never a process fail-stop (module docs).
+    /// `id + 1`, at this attempt's marker while it is the log's last record.
+    /// Never a process fail-stop (module docs).
     pub fn abort(&mut self, what: &str, detail: &str) {
-        let id = match &self.phase {
-            CkptPhase::Idle => None,
-            CkptPhase::AwaitBeginLsn { id, .. } | CkptPhase::Begun { id, .. } => Some(*id),
-            CkptPhase::Stream(st) => Some(st.id),
+        let (id, begin_lsn) = match &self.phase {
+            CkptPhase::Idle => return,
+            // Unresolved: the marker's frame has not sealed.
+            CkptPhase::AwaitBeginLsn { id, .. } => (*id, None),
+            CkptPhase::Begun { id, begin_lsn } => (*id, Some(*begin_lsn)),
+            CkptPhase::Stream(st) => (st.id, Some(st.begin_lsn)),
         };
-        if let Some(id) = id {
-            eprintln!("cell {}: checkpoint {id} aborted at {what}: {detail}", self.cell);
-            self.phase = CkptPhase::Idle; // drops the stream + fd first
-            self.block_wait.ended();
-            let _ = self.fs.remove_file(&self.dir.join(ick_staging_file_name(id)));
-            self.next_id = id + 1;
-            self.stats.aborted += 1;
-            self.backoff_slices = ABORT_BACKOFF_SLICES;
-            // N15: a manual request the aborted checkpoint was serving
-            // survives it — the retry answers `INF.CKPT WAIT`.
-            if self.serving_request {
-                self.serving_request = false;
-                self.requested = true;
-            }
+        eprintln!("cell {}: checkpoint {id} aborted at {what}: {detail}", self.cell);
+        self.phase = CkptPhase::Idle; // drops the stream + fd first
+        self.block_wait.ended();
+        let _ = self.fs.remove_file(&self.dir.join(ick_staging_file_name(id)));
+        self.next_id = id + 1;
+        self.stats.aborted += 1;
+        self.backoff_slices = ABORT_BACKOFF_SLICES;
+        self.kept_marker = begin_lsn
+            .map(|begin_lsn| KeptMarker { begin_lsn, records_through: self.records_at_begin });
+        // N15: a manual request the aborted checkpoint was serving
+        // survives it — the retry answers `INF.CKPT WAIT`.
+        if self.serving_request {
+            self.serving_request = false;
+            self.requested = true;
         }
     }
 
-    /// The begin marker is staging: the manual latch is consumed into the
-    /// checkpoint in flight (an abort hands it back — N15).
+    /// Begins attempt `id` at the marker an ended attempt left, where it is
+    /// still the log's last record of the `records_total` staged: the
+    /// position is the same, so nothing is staged, and the bases at the begin
+    /// stay that marker's. `false` when there is none.
+    pub fn begin_at_kept_marker(&mut self, id: u64, records_total: u64) -> bool {
+        debug_assert!(matches!(self.phase, CkptPhase::Idle), "one attempt in flight");
+        let Some(kept) = self.kept_marker.take() else { return false };
+        // Canary: every attempt stages a marker of its own.
+        if cfg!(inf_canary_ckpt_marker_per_attempt) || kept.records_through != records_total {
+            return false;
+        }
+        debug_assert_eq!(kept.records_through, self.records_at_begin, "the bases are the marker's");
+        self.consume_request();
+        self.phase = CkptPhase::Begun { id, begin_lsn: kept.begin_lsn };
+        self.stats.marker_reuses += 1;
+        true
+    }
+
+    /// An attempt begins: the manual latch is consumed into it (an abort
+    /// hands it back — N15), and the epoch it satisfies is read (M2-S20):
+    /// one transition in flight, so a single value suffices.
     pub fn consume_request(&mut self) {
         self.serving_request = self.requested;
         self.requested = false;
+        self.epoch_in_flight = self.req_epoch;
     }
 
     /// A checkpoint is due and its marker has no place in this slice.
@@ -1284,8 +1321,38 @@ mod tests {
         assert!(!ckpt.requested, "no request, nothing to hand back");
     }
 
-    /// An aborted checkpoint holds the trigger for a backoff of slices —
-    /// a persistent fault no longer stages one `CkptBegin` per slice.
+    /// An ended attempt's marker is the next attempt's while no record
+    /// follows it, whatever number of attempts end there; a record spends it,
+    /// and the attempt serves the request epoch of its own begin.
+    #[test]
+    fn an_ended_attempts_marker_begins_the_next_until_a_record_follows_it() {
+        let begin_lsn = Lsn::new(SegmentId(0), 40);
+        let mut ckpt = cell(&SimDisk::new());
+        assert!(!ckpt.begin_at_kept_marker(1, 0), "a life's first attempt stages its own");
+        ckpt.bytes_at_begin = 900;
+        ckpt.records_at_begin = 7;
+        for id in 1..4 {
+            ckpt.req_epoch = id;
+            ckpt.open_stream(id, begin_lsn, vec![16], false, Nanos::ZERO).expect("stream");
+            ckpt.abort("test", "injected");
+            assert!(ckpt.begin_at_kept_marker(id + 1, 7), "attempt {}", id + 1);
+            assert!(
+                matches!(ckpt.phase, CkptPhase::Begun { id: at, begin_lsn: lsn }
+                    if at == id + 1 && lsn == begin_lsn),
+                "it begins at the marker's position"
+            );
+            assert_eq!(ckpt.epoch_in_flight, id, "the epoch read at its own begin");
+            assert_eq!((ckpt.bytes_at_begin, ckpt.records_at_begin), (900, 7), "its bases");
+        }
+        assert_eq!(ckpt.stats(7).marker_reuses, 3);
+        ckpt.open_stream(4, begin_lsn, vec![16], false, Nanos::ZERO).expect("stream");
+        ckpt.abort("test", "injected");
+        assert!(!ckpt.begin_at_kept_marker(5, 8), "a record follows it");
+        assert!(!ckpt.begin_at_kept_marker(5, 7), "spent: it is offered once");
+    }
+
+    /// An aborted checkpoint holds the trigger for a backoff of slices, so a
+    /// persistent fault does not begin an attempt in each.
     #[test]
     fn abort_backs_off_before_the_trigger_refires() {
         let fs = SimDisk::new();

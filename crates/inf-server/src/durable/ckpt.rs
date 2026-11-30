@@ -392,9 +392,6 @@ impl<F: SegmentFs> DurableCell<F> {
         self.records_appended += 1;
         self.last_seq += 1;
         self.ckpt.consume_request();
-        // The epoch this checkpoint satisfies (M2-S20) — one transition in
-        // flight, so a single value suffices.
-        self.ckpt.epoch_in_flight = self.ckpt.req_epoch;
         // Trigger re-base is begin-anchored (`bytes_at_last` docs):
         // everything staged after this instant is tail the new checkpoint
         // does not cover.
@@ -421,8 +418,9 @@ impl<F: SegmentFs> DurableCell<F> {
         if self.failed {
             return 0;
         }
-        // Idle: trigger check → stage the begin marker (one record; its
-        // frame seals at this iteration's LOG step). A pending MANIFEST
+        // Idle: trigger check → begin at the marker an ended attempt left, or
+        // stage one (one record; its frame seals at this iteration's LOG
+        // step). A pending MANIFEST
         // blocks the next trigger: one recovery-unit transition in flight,
         // ever (M2-S11 — the pending swap resolves within one everysec
         // window, so this never starves the trigger).
@@ -439,6 +437,9 @@ impl<F: SegmentFs> DurableCell<F> {
             }
             if self.manifest.idle() && self.ckpt.should_begin(total, self.records_appended) {
                 let id = self.ckpt.pending_id();
+                if self.ckpt.begin_at_kept_marker(id, self.records_appended) {
+                    return 0;
+                }
                 let effect = MutationEffect::CkptBegin { ckpt_id: id };
                 match self.admit_marker(effect.encoded_len()) {
                     LogAdmission::Fits => self.stage_marker(id, &effect, total),

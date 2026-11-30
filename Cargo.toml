@@ -94,6 +94,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_chunk_slots_fixed)',
     'cfg(inf_canary_ckpt_form_unlatched)',
     'cfg(inf_canary_ckpt_image_listed)',
+    'cfg(inf_canary_ckpt_marker_per_attempt)',
     'cfg(inf_canary_ckpt_marker_skips_ring)',
     'cfg(inf_canary_ckpt_own_loaded_at_cursor)',
     'cfg(inf_canary_ckpt_own_seen_not_advanced)',

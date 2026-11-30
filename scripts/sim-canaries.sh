@@ -915,6 +915,9 @@ rows=(
   "inf_canary_log_oversized_parks crate-test inf-sim lib a_shadow_write_above_an_empty_ring_is_refused unanswered: SET of"
   "inf_canary_log_oversized_parks crate-test inf-sim lib an_append_above_an_empty_ring_is_refused unanswered: APPEND of"
   "inf_canary_log_oversized_parks crate-test inf-sim lib an_mset_above_an_empty_ring_is_refused_before_its_first_pair unanswered: MSET of"
+  # ADR-0221 D3: an ended attempt's marker begins the next while no record
+  # follows it. Planted, every attempt stages a marker of its own.
+  "inf_canary_ckpt_marker_per_attempt crate-test inf-server lib an_ended_attempts_marker_begins_the_next_until_a_record_follows_it attempt 2"
   # ADR-0199 D1: the sync due is a coverage target. Planted, a tick over a
   # covering entry, once counted covered, owes one byte past the queue: the
   # due a flag kept, which no barrier on a quiet cell discharges.
