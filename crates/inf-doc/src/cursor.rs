@@ -112,6 +112,7 @@ impl<'a> ObjEntries<'a> {
     }
 
     /// The next entry, with where it lies on the tape.
+    #[inline(always)]
     pub(crate) fn next_located(
         &mut self,
     ) -> Option<(DocStr<'a>, DocValue<'a>, Option<EntryRange>)> {
@@ -656,6 +657,7 @@ impl<'a> MatchObjIter<'a> {
 
     /// [`MatchObjIter::next`], with where the entry lies: none on the arena
     /// form.
+    #[inline(always)]
     #[allow(clippy::type_complexity, reason = "the twin's item, and where it lies")]
     pub(crate) fn next_located(
         &mut self,
