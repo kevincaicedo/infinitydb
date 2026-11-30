@@ -11710,36 +11710,54 @@ fn publish_then_subscribe_reds(node: &Node, owner: u16) -> Vec<String> {
     reds
 }
 
-/// A `SUBSCRIBE` behind another cell's `GET` waits at the barrier: `INFO stats` counts it for the
-/// cell that held it and, on every cell, for the node.
+/// `lines` of `INFO stats` as `probe` reads it. A peer's count is its last publication's, so the
+/// read repeats until they are there.
+fn read_stats(probe: &mut TcpStream, lines: &[String], shape: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let info = info_text(probe, b"stats");
+        if lines.iter().all(|line| info.contains(line)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{shape}: no {lines:?} in {info}");
+    }
+}
+
+/// A `SUBSCRIBE` behind another cell's `GET` waits at the barrier, on every node shape. `INFO
+/// stats` counts it for the cell that held it, and the sums cover what their scope says, the word
+/// `# Memory` reads: on a node with a data directory every cell's counts, without one the
+/// answering cell's.
 #[test]
 fn a_held_subscribe_is_counted_for_its_cell_and_the_node() {
-    let node = Node::start(2);
-    let mut client = conn_on_cell(&node, 0);
-    let key = channel_for_cell(2, 1);
-    let mut pipeline = cmd(&[b"GET", &key]);
-    pipeline.extend(cmd(&[b"SUBSCRIBE", b"held"]));
-    client.write_all(&pipeline).expect("write");
-    read_exactly(&mut client, b"$-1\r\n*3\r\n$9\r\nsubscribe\r\n$4\r\nheld\r\n:1\r\n");
-    for (cell, held) in [(0, 1), (1, 0)] {
-        let mut probe = conn_on_cell(&node, cell);
-        let want = [
-            format!("pubsub_barrier_holds_cell:{held}\r\n"),
-            "pubsub_barrier_holds:1\r\n".to_string(),
-            "pubsub_reserved_skips_cell:0\r\n".to_string(),
-            "pubsub_reserved_skips:0\r\n".to_string(),
-        ];
-        // A peer's count is its last publication's, so the probe reads until it is.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let info = info_text(&mut probe, b"stats");
-            if want.iter().all(|line| info.contains(line)) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "cell {cell}: {info}");
+    let dir = temp_data_dir("held-subscribe");
+    let shapes = [
+        ("memory-only", "cell", Node::start(2)),
+        ("durable", "node", Node::start_durable(2, &dir)),
+    ];
+    for (shape, scope, node) in shapes {
+        let mut client = conn_on_cell(&node, 0);
+        let key = channel_for_cell(2, 1);
+        let mut pipeline = cmd(&[b"GET", &key]);
+        pipeline.extend(cmd(&[b"SUBSCRIBE", b"held"]));
+        client.write_all(&pipeline).expect("write");
+        read_exactly(&mut client, b"$-1\r\n*3\r\n$9\r\nsubscribe\r\n$4\r\nheld\r\n:1\r\n");
+        for (cell, held) in [(0, 1), (1, 0)] {
+            let mut probe = conn_on_cell(&node, cell);
+            let sum = if scope == "node" { 1 } else { held };
+            let lines = [
+                format!("pubsub_barrier_holds_cell:{held}\r\n"),
+                "pubsub_reserved_skips_cell:0\r\n".to_string(),
+                format!("pubsub_sums_scope:{scope}\r\n"),
+                format!("pubsub_barrier_holds:{sum}\r\n"),
+                "pubsub_reserved_skips:0\r\n".to_string(),
+            ];
+            read_stats(&mut probe, &lines, &format!("{shape}, cell {cell}"));
+            let memory = info_text(&mut probe, b"memory");
+            assert!(memory.contains(&format!("memory_scope:{scope}\r\n")), "{shape}: {memory}");
         }
+        node.stop();
     }
-    node.stop();
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Another cell owning the channel, the publish and the subscription's delta reach the owner in
