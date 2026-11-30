@@ -28,8 +28,8 @@ use inf_wire::{COMMANDS, CmdFlags};
 
 use crate::candidate::Candidate;
 use crate::json_oracle::{
-    DEVIATIONS as JSON_DEVIATIONS, JSON_CASES, Protocol as JsonProtocol, REDIS_STACK_DIGEST,
-    REDIS_STACK_IMAGE, REDISJSON_MODULE_VERSION,
+    DEVIATIONS as JSON_DEVIATIONS, JSON_CASES, METER_REFUSED_CASE, Protocol as JsonProtocol,
+    REDIS_STACK_DIGEST, REDIS_STACK_IMAGE, REDISJSON_MODULE_VERSION,
 };
 use crate::matrix::{Check, MATRIX};
 use crate::resp::encode_command;
@@ -520,9 +520,10 @@ pub static DECLARED: &[Declared] = &[
         Status::Partial,
         "M3",
         "S21 corpus exact; per-key atomicity only — no cross-cell snapshot (each cell serves \
-         its key at its own serve time); a reply over doc-max-reply-bytes (128 MiB by default), \
-         counted over the whole array, answers ERR reply too large and serves nothing, where \
-         RedisJSON answers the array",
+         its key at its own serve time) and one entry limit on each cell its keys lie on, so \
+         whether it is refused depends on how they spread; a reply over doc-max-reply-bytes \
+         (128 MiB by default), counted over the whole array, answers ERR reply too large and \
+         serves nothing, where RedisJSON answers the array",
     ),
     d(
         "JSON.DEL",
@@ -827,9 +828,55 @@ pub static ABSENT: &[(&str, &str)] = &[
     ("Replication / cluster admin", "M9+"),
 ];
 
+/// What a command past its entry limit answers, as the in-process executor
+/// replies it: the corpus's own case, its setup before it.
+pub fn entry_limit_refusal() -> String {
+    let mut candidate = Candidate::new();
+    let mut reply = Vec::new();
+    for case in JSON_CASES.iter().filter(|case| case.id.starts_with("meter-")) {
+        reply = candidate.execute_wire(&encode_command(&case.args()));
+    }
+    let text = reply.strip_prefix(b"-").and_then(|line| line.strip_suffix(b"\r\n"));
+    let text = text.unwrap_or_else(|| panic!("{METER_REFUSED_CASE}: no refusal in {reply:?}"));
+    String::from_utf8(text.to_vec()).expect("an error line is text")
+}
+
+/// The deviations every `JSON.*` command shares, so no one row carries them
+/// (ADR-0217 D13).
+fn json_family_deviations(refusal: &str) -> [String; 3] {
+    [
+        format!(
+            "**The entry limit, permanent.** A command may pass 4,194,304 (2²²) document entries \
+             on a cell, each loop over document data charged by the entries it passes \
+             ([jsonpath-subset.md](jsonpath-subset.md), *The entry limit*). Past them it answers \
+             `{refusal}` and changes nothing; RedisJSON answers any path, however long it runs. Refused: six \
+             nested `..name` over a 40-deep object; six nested 16-member unions over a 40-deep \
+             nest; one `..` over about 1.4 million entries; a negative index into about \
+             2.1 million elements; a negative-step slice over about 2,900; `JSON.ARRLEN` or \
+             `JSON.OBJLEN` of a container over the limit; `JSON.ARRINDEX` over about half of it \
+             (a third for strings of the needle's length), or against a 4 MiB string of that \
+             length more than about 63 times; a `JSON.MERGE` of about 115,000 keys a side, of \
+             one key into about 2 million, or whose sites write more than about 256 MiB. A reply \
+             of b bytes leaves b / 64 fewer entries to its command's paths: at 128 MiB, half. No \
+             build or configuration raises the limit (ADR-0217 D13)."
+        ),
+        "**The entry limit and the cells, permanent.** The limit holds a command on each cell it \
+         runs on: a `JSON.MGET` whose keys lie on several cells spends one on each, so whether it \
+         is refused depends on how its keys spread. One limit across cells would be state the \
+         cells share (ADR-0217 D13)."
+            .to_string(),
+        "**Pipelined commands, until 2027-05-31.** The limit bounds a command and not a pipeline: \
+         pipelined commands, each under it, run one after another on their cell, and a command of \
+         another connection there waits for them all. Owner: the foreground budget that splits \
+         them across loop iterations (ADR-0168 D9, ADR-0217 D13)."
+            .to_string(),
+    ]
+}
+
 /// Renders the full `docs/compat-matrix.md` artifact.
 pub fn render() -> String {
     let rows = rows();
+    let refusal = entry_limit_refusal();
     let core_skipped = MATRIX.iter().filter(|c| !c.check.compared()).count();
     let compared = MATRIX.len() - core_skipped + JSON_CASES.len() * JsonProtocol::ALL.len();
     let deviations = core_skipped + JSON_DEVIATIONS.len();
@@ -911,7 +958,8 @@ pub fn render() -> String {
     push("");
     push("Entries come verbatim from the core `SkipDiff` corpus or the protocol-keyed");
     push("RedisJSON allowlist. The candidate still produces well-formed RESP, but the");
-    push("bytes or post-state differ by an understood, reviewed design decision.");
+    push("bytes or post-state differ by an understood, reviewed design decision. What every");
+    push("`JSON.*` command shares, beside the one case that holds it, is stated last.");
     push("");
     for row in &rows {
         if row.deviations.is_empty() {
@@ -924,6 +972,14 @@ pub fn render() -> String {
         }
         push("");
     }
+    push("### The `JSON.*` family");
+    push("");
+    push("What every `JSON.*` command shares; a command's status reads its own differences.");
+    push("");
+    for why in json_family_deviations(&refusal) {
+        push(&format!("- {why}"));
+    }
+    push("");
     push("## Durable write backpressure (extension surface, L8 note — M4.5-S27, ADR-0083)");
     push("");
     push("Durable namespaces under log-staging pressure **pace** (the reply is");
