@@ -136,7 +136,6 @@ fn subscribe_behind_a_frozen_get(proto: Protocol, channel_owner: u16) {
     rig.freeze(OWNER, true);
     let held = exchange(&mut rig, &mut a, &[&[b"GET", &key], &[b"SUBSCRIBE", &ch]]);
     assert_eq!(held, "", "engagement: the GET waits on its frozen owner");
-    assert_eq!(barrier_holds(&rig), 1, "engagement: the SUBSCRIBE is held, once");
     let early = exchange(&mut rig, &mut publisher, &[&[b"PUBLISH", &ch, b"early"]]);
     assert_eq!(a.taken(&rig), "", "nothing precedes the GET's reply (publisher read {early:?})");
     assert_eq!(early, ":0\r\n", "the SUBSCRIBE has not taken effect");
@@ -148,6 +147,7 @@ fn subscribe_behind_a_frozen_get(proto: Protocol, channel_owner: u16) {
     assert_eq!(late, ":1\r\n");
     let delivered = a.taken(&rig);
     assert_eq!(delivered, a.message(&ch, b"late"));
+    assert_eq!(barrier_holds(&rig), 1, "engagement: the SUBSCRIBE was held, once");
 }
 
 #[test]
@@ -222,7 +222,6 @@ fn unsubscribe_behind_a_frozen_get(channel_owner: u16) {
     rig.freeze(OWNER, true);
     let held = exchange(&mut rig, &mut a, &[&[b"GET", &key], &[b"UNSUBSCRIBE", &ch]]);
     assert_eq!(held, "", "engagement: the GET waits on its frozen owner");
-    assert_eq!(barrier_holds(&rig), 1, "engagement: the UNSUBSCRIBE is held, once");
     let during = exchange(&mut rig, &mut publisher, &[&[b"PUBLISH", &ch, b"during"]]);
     let pushed = a.taken(&rig);
     assert_eq!(pushed, a.message(&ch, b"during"), "written at once (publisher read {during:?})");
@@ -234,6 +233,7 @@ fn unsubscribe_behind_a_frozen_get(channel_owner: u16) {
     let after = exchange(&mut rig, &mut publisher, &[&[b"PUBLISH", &ch, b"after"]]);
     assert_eq!(after, ":0\r\n");
     assert_eq!(a.taken(&rig), "");
+    assert_eq!(barrier_holds(&rig), 1, "engagement: the UNSUBSCRIBE was held, once");
 }
 
 #[test]
