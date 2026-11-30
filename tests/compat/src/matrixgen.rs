@@ -202,9 +202,9 @@ pub static DECLARED: &[Declared] = &[
              value over its limit) implies no mutation on a single-cell, non-tiered path only: \
              a cross-cell `MSET` skips the bounds pre-pass, applies each local pair whose `SET` \
              succeeds and, when no local pair failed, sends each remote pair to its owner, which \
-             applies or refuses it on its own, and a tiered `MSET` refuses a pair no \
-             empty log staging buffer holds before its first pair, then applies pair by pair \
-             and stops at the first other error (the log out of space among them), so either \
+             applies or refuses it on its own, and a tiered `MSET` refuses a pair above \
+             the namespace's BLOB-MAX, or one no empty log staging buffer holds, before its \
+             first pair, then applies pair by pair and stops at the first other error (the log out of space among them), so either \
              can answer an error after applying some of the pairs (on a tiered namespace, a \
              prefix); an out-of-memory refusal part-way keeps the pairs already applied on \
              every path",

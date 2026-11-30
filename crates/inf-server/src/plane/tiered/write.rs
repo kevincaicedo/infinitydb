@@ -51,6 +51,12 @@ fn staged_worst(ns: NsId, key: &[u8], value: &[u8], blob: bool) -> usize {
     4 * marker + record
 }
 
+/// Whether `value` is above the namespace's `BLOB-MAX`, which is at or above
+/// its `BLOB-THRESHOLD`.
+fn above_blob_max(table: &TieredTable, value: &[u8]) -> bool {
+    value.len() as u64 > table.blob_config().max_bytes
+}
+
 /// One synchronous write attempt: admission → apply → take origins →
 /// stage markers-then-record (ADR-0057 D4 order). Returns the staged
 /// mutation seq. Apply precedes staging so a typed apply failure stages
@@ -106,10 +112,10 @@ fn try_write<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
     // Blob routing (ADR-0061 D1): the threshold is a plane decision; the
     // store refuses misrouted values typed.
-    let blob = value.len() >= table.blob_config().threshold_bytes as usize;
-    if blob && value.len() as u64 > table.blob_config().max_bytes {
+    if above_blob_max(table, value) {
         return Err(WriteBlock::Reply(error_bytes(shared, proto, ERR_TOO_LARGE)));
     }
+    let blob = value.len() >= table.blob_config().threshold_bytes as usize;
     let worst = staged_worst(ns, key, value, blob);
     unblocked(shared, tiered_admission(cell, worst), proto)?;
     // ADR-0063 D2: admission consults the cached verdict before any
@@ -1550,7 +1556,7 @@ pub(super) async fn mset<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     if argv.len() < 3 || !(argv.len() - 1).is_multiple_of(2) {
         return done_error(shared, proto, "ERR wrong number of arguments for 'mset' command");
     }
-    if let Some(refusal) = mset_oversized(shared, ns, argv, proto) {
+    if let Some(refusal) = mset_refusal(shared, ns, argv, proto) {
         return TierWrite::Done(refusal);
     }
     let mut last_seq = 0;
@@ -1579,11 +1585,12 @@ pub(super) async fn mset<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     TierWrite::Staged { reply: reply.finish(), seq: last_seq }
 }
 
-/// The refusal of an `MSET` with a pair no empty staging buffer holds, judged
-/// over every pair before the first applies: an `Oversized` answer is a
-/// function of the request alone. The other answers are the cell's state at
-/// each pair's turn, so a later pair's refusal keeps the earlier ones.
-fn mset_oversized<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// The refusal of an `MSET` with a pair above `BLOB-MAX`, or one no empty
+/// staging buffer holds, the first such pair's: both are functions of the
+/// request alone, so every pair is judged before the first applies. The other
+/// answers are the cell's state at each pair's turn, so a later pair's refusal
+/// keeps the earlier ones.
+fn mset_refusal<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     ns: NsId,
     argv: &[&[u8]],
@@ -1591,16 +1598,20 @@ fn mset_oversized<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) -> Option<OwnedReply> {
     let ks = shared.store.borrow();
     let durable = shared.durable.borrow();
-    let (table, cell) = (ks.tiered_store(ns)?, durable.as_ref()?);
+    let (table, cell) = (ks.tiered_store(ns)?, durable.as_ref());
     let threshold = table.blob_config().threshold_bytes as usize;
-    let oversized = argv[1..].chunks_exact(2).any(|pair| {
-        let blob = pair[1].len() >= threshold;
-        match tiered_admission(cell, staged_worst(ns, pair[0], pair[1], blob)) {
-            LogAdmission::Oversized => true,
-            LogAdmission::Full | LogAdmission::NoSpace | LogAdmission::Fits => false,
+    let line = argv[1..].chunks_exact(2).find_map(|pair| {
+        let (key, value) = (pair[0], pair[1]);
+        if above_blob_max(table, value) {
+            return Some(ERR_TOO_LARGE);
         }
-    });
-    oversized.then(|| error_bytes(shared, proto, shared.refuse_oversized()))
+        let worst = staged_worst(ns, key, value, value.len() >= threshold);
+        match tiered_admission(cell?, worst) {
+            LogAdmission::Oversized => Some(shared.refuse_oversized()),
+            LogAdmission::Full | LogAdmission::NoSpace | LogAdmission::Fits => None,
+        }
+    })?;
+    Some(error_bytes(shared, proto, line))
 }
 
 #[cfg(test)]
@@ -1668,6 +1679,41 @@ mod hole_refusal_tests {
             }
         }
         plane
+    }
+
+    /// An `MSET` whose last pair is above `BLOB-MAX` answers it before its
+    /// first pair asks the cell: this plane has no durable cell, which every
+    /// pair's write refuses in other words, as the control does.
+    #[test]
+    fn an_mset_with_a_pair_above_blob_max_is_refused_before_its_first_pair() {
+        const MAX: usize = 8 << 10;
+        let plane = plane_at_three_pending_holes(100);
+        let shared = &plane.shared;
+        {
+            let mut ks = shared.store.borrow_mut();
+            let table = ks.tiered_store_mut(NsId(16)).expect("the tiered table");
+            let blob = inf_store::BlobConfig { threshold_bytes: 4 << 10, max_bytes: MAX as u64 };
+            table.set_blob_config(blob);
+        }
+        let answer = |len: usize| {
+            let value = vec![b'v'; len];
+            let argv: [&[u8]; 5] = [b"MSET", b"first", b"1", b"last", &value];
+            let class = Some(FsyncClass::Always);
+            let write = std::pin::pin!(mset(shared, NsId(16), &argv, Protocol::Resp2, class));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(TierWrite::Done(reply)) =
+                std::future::Future::poll(write, &mut cx)
+            else {
+                panic!("{len} bytes: an MSET on a plane with no durable cell was not refused");
+            };
+            reply.bytes().to_vec()
+        };
+        let above = format!("-{ERR_TOO_LARGE}\r\n");
+        for (len, want) in [(MAX - 1, ERR_FAILED), (MAX, ERR_FAILED), (MAX + 1, ERR_TOO_LARGE)] {
+            let got = answer(len);
+            assert_eq!(String::from_utf8_lossy(&got), format!("-{want}\r\n"), "{len} bytes");
+        }
+        assert_eq!(String::from_utf8_lossy(&answer(2 * MAX)), above);
     }
 
     /// Seals the tail, then flushes and releases to the front pad's end, the
