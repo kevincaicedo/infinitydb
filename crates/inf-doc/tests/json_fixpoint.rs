@@ -1,7 +1,7 @@
 #![allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,
-    reason = "test target: its own meter and std containers in test code, outside cell code (ADR-0163 D2)"
+    reason = "test target: its own meter, and std containers outside cell code (ADR-0163 D2)"
 )]
 //! M3-S06 serializer ACs:
 //!
