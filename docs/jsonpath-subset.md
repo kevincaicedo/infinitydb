@@ -2,7 +2,7 @@
 
 Normative grammar for the InfinityDB JSONPath subset. The compiled
 form — path-program bytecode v1 — and the evaluation contract are frozen
-by ADR-0040; this document owns what *text* is accepted and what it
+by ADR-0217; this document owns what *text* is accepted and what it
 means. Behavior that RedisJSON decides differently surfaces at S21 as an
 oracle diff and lands in the deviation allowlist — the grammar itself
 changes only by ADR.
@@ -89,7 +89,7 @@ Notes, binding:
 
 ## 3. What each construct selects (evaluation semantics, summary)
 
-Authoritative op-by-op semantics live in ADR-0040 §Decision 4; this table
+Authoritative op-by-op semantics live in ADR-0217 D4; this table
 is the reader's map.
 
 | Text | Ops | Selects |
@@ -99,7 +99,7 @@ is the reader's map.
 | `.*` / `[*]` | `ChildAny` | every member value (objects, insertion order) / every element (arrays) |
 | `[3]` / `[-1]` | `Index(3)` / `Index(-1)` | array element, negatives from the end; nothing on non-arrays or out of range. Indices are `i64`; a resolved index outside `[0, len)` selects nothing — including every value beyond the `u32` ordinal width, which never wraps onto a real element |
 | `[a:b:s]` | `Slice(a,b,s)` | Python slice semantics over arrays: negatives resolved against `len`, then clamped; `s < 0` walks backward; omitted fields default per Python (`s` omitted = 1; `a`/`b` defaults depend on sign of `s`); nothing on non-arrays |
-| `[x, 1, a:b]` | `Union(n)` + members | concatenation of member selections, member order, duplicates kept (canonicalized to document order + deduplicated for mutation, ADR-0040 D5/R5) |
+| `[x, 1, a:b]` | `Union(n)` + members | concatenation of member selections, member order, duplicates kept (canonicalized to document order + deduplicated for mutation, ADR-0217 D4) |
 | `..sel` | `Descend` + sel | `sel` applied to the node itself and every descendant, pre-order (document order) |
 
 ## 4. Slice resolution (pinned)
@@ -156,8 +156,49 @@ are cached and logged as bytecode, never as re-printed text.
 | > 128 segments | `PathTooDeep` |
 | invalid UTF-8 anywhere | `InvalidUtf8 { offset }` |
 
-Limits are ADR-0040 D6; they exist because compiled programs are durable
+These limits (ADR-0217 D12) exist because compiled programs are durable
 (`DocDelta` payloads) and every decoder is bounded (L9).
+
+### The entry limit
+
+An accepted path is still refused when it costs too much. Every loop of a
+command over document data is charged by the entries it passes, read or
+skipped (ADR-0217 D6):
+
+| Selection | Charges |
+|---|---|
+| `.name` | the entries its search passes: up to the key, or all of them when it is absent |
+| `[i]`, `i` ≥ 0 | `i` + 1, or the array's length when it is absent |
+| `[i]`, `i` < 0 | the array's length, then the resolved index + 1 |
+| a slice, step > 0 | the elements from the array's start to the slice's stop, selected or not; the array's length first when a bound is negative |
+| a slice, step < 0 | the array's length, then index + 1 for each element it selects |
+| `.*` | 1 for each child |
+| `..` | 1 for each node it applies its selector to, and 1 for each child of one |
+| a union | 1 for each member at each node it reaches, then the member's own |
+
+A length (`JSON.ARRLEN`, `JSON.OBJLEN`) charges its container's entries, a
+scan the elements it passes, and `JSON.MERGE` the entries of the target and
+the patch it passes with their lookups. A string compare, a key compare past
+its first block, a copy and a reply's text charge 1 for each 64 bytes.
+
+A `JSON.*` command may spend 4,194,304 (2²²) charges on one cell. Past them
+it answers
+
+```text
+ERR path examined too many entries
+```
+
+and changes nothing: no partial match set is served, and `INFO` counts the
+refusal in `json_path_walks_refused`. The limit is a ceiling that no build or
+configuration raises. Every path and every key a command names on that cell
+spends it together. A `JSON.MGET` whose keys lie on several cells spends one
+limit on each, so whether it is refused depends on how its keys spread.
+Replaying the log refuses nothing.
+
+Short paths that pass it: six nested `..name` over a 40-deep object; six
+nested 16-member unions over a 40-deep nest; one `..` over about 1.4 million
+entries; a negative index into about 2.1 million elements; a slice with a
+negative step over about 2,900 elements.
 
 ## 7. Test contract
 
@@ -166,5 +207,8 @@ Limits are ADR-0040 D6; they exist because compiled programs are durable
   documentation and RFC 9535** — RedisJSON's own test files are
   RSALv2/SSPL-licensed and are not copied.
 - Property: `parse(print(ast)) == ast` over generated ASTs (both modes).
-- The `fuzz_path_program` target (S09) also drives this parser: text →
-  compile → decode ≡ intent, arbitrary bytes never panic.
+- The `path_program` fuzz target (S09) also drives this parser: text →
+  compile → decode ≡ intent, arbitrary bytes never panic. Each accepted
+  program also runs against a reference walker of the AST, which holds its
+  matches, its values and its charges, and under a lowered entry limit over
+  documents that pass it.
