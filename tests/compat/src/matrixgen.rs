@@ -849,9 +849,9 @@ fn json_family_deviations(refusal: &str) -> [String; 3] {
             "**The entry limit, permanent.** A command may pass 4,194,304 (2²²) document entries \
              on a cell, each loop over document data charged by the entries it passes \
              ([jsonpath-subset.md](jsonpath-subset.md), *The entry limit*). Past them it answers \
-             `{refusal}` and changes nothing; RedisJSON answers any path, however long it runs. Refused: six \
-             nested `..name` over a 40-deep object; six nested 16-member unions over a 40-deep \
-             nest; one `..` over about 1.4 million entries; a negative index into about \
+             `{refusal}` and changes nothing; RedisJSON answers any path, however long it runs. \
+             Refused: six nested `..name` over a 40-deep object; six nested 16-member unions over \
+             a 40-deep nest; one `..` over about 1.4 million entries; a negative index into about \
              2.1 million elements; a negative-step slice over about 2,900; `JSON.ARRLEN` or \
              `JSON.OBJLEN` of a container over the limit; `JSON.ARRINDEX` over about half of it \
              (a third for strings of the needle's length), or against a 4 MiB string of that \
