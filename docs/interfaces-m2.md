@@ -315,7 +315,7 @@ ignores its unaddressable suffix.
   — zero acks for the affected batch, proven by the child-process
   fsyncgate test).
 
-  > **ADR-0221 (2026-11-30):** after the exhaustion nothing is staged but a
+  > **Accepted 2026-11-30, implementation open — ADR-0221:** after the exhaustion nothing is staged but a
   > begin marker whose frame has a segment, and every staged frame has one
   > (D3). `NoSpace` on a frame's write is claimed for `MemFs` alone (ADR-0168
   > D11).
@@ -369,7 +369,7 @@ those driver ops against the same `SimDisk`.
 > (`Buffered → Packed`, `Direct → Aligned`). The bullets below state the
 > rest of the shape (ADR-0191 D1, D3, D4).
 
-> **ADR-0221 (2026-11-30):** row 5 is `segment_bytes ≥
+> **Accepted 2026-11-30, implementation open — ADR-0221:** row 5 is `segment_bytes ≥
 > 2·max_sealed_frame_bytes + pool_wait_bytes() + FRAME_ALIGN` (D3).
 > `SegmentBelowFrame` carries the least legal segment.
 > `max_sealed_frame_bytes` stays the bound of one frame. `DurableCell::admit`
@@ -574,7 +574,7 @@ is the K = 1 constructor tests and tooling use.
 > domain is `1..=DEFAULT_MAX_FRAME_LEN >> 20`, written from the constant.
 > The bullets below state the ring's steps (ADR-0191 D1, D3).
 
-> **ADR-0221 (2026-11-30):** row 5 is `segment_bytes ≥
+> **Accepted 2026-11-30, implementation open — ADR-0221:** row 5 is `segment_bytes ≥
 > 2·max_sealed_frame_bytes + pool_wait_bytes() + FRAME_ALIGN` (D3).
 > `SegmentBelowFrame` carries the least legal segment.
 > `max_sealed_frame_bytes` stays the bound of one frame. `DurableCell::admit`
@@ -852,7 +852,7 @@ discipline:
 > covers it, and `request_final_sync()`, which runs the tick's rule, leaves a quiet cell
 > quiescent once its last barrier completes.
 
-> **ADR-0221 (2026-11-30):** ADR-0199 D2.2's rule has three callers, the
+> **Accepted 2026-11-30, implementation open — ADR-0221:** ADR-0199 D2.2's rule has three callers, the
 > everysec tick, the stop's final sync and the checkpoint footer, through
 > `owe_through_now`, each counted apart (D2). No rule of the due moves.
 
@@ -1053,7 +1053,7 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
   only authority that *names* checkpoints and must enforce
   `begin-LSN ≤ durability watermark` before publishing.
 
-  > **ADR-0221 (2026-11-30):** the MANIFEST is staged only when the log is
+  > **Accepted 2026-11-30, implementation open — ADR-0221:** the MANIFEST is staged only when the log is
   > durable through the image's end, the last durable seq staged when the
   > footer is pushed (D1), which subsumes `begin-LSN ≤ watermark`. The slice
   > that pushes the footer owes the log's sync (D2). An attempt that aborts or
@@ -1165,7 +1165,7 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
   flight per cell; triggers latch, never stack. `INF.CKPT`/`BGSAVE` ride
   this.
 
-  > **ADR-0221 (2026-11-30):** a begin needs `admit_marker` to answer `Fits`,
+  > **Accepted 2026-11-30, implementation open — ADR-0221:** a begin needs `admit_marker` to answer `Fits`,
   > or the kept marker of an attempt that ended before its commit, in the
   > place of staging room for the begin marker (D3). What began an attempt is
   > discharged when its `.ick`'s name is durable, not at the rename: the
@@ -1274,7 +1274,7 @@ the cap, which bounds recovery); `derive_interval` release-asserts
 > share (1 GiB/s only on an unprobed node). `interval_bytes = 0` disables
 > the interval cause only; the relocation-pressure cause is not built.
 
-> **ADR-0221 (2026-11-30):** a begin needs `admit_marker` to answer `Fits`, or
+> **Accepted 2026-11-30, implementation open — ADR-0221:** a begin needs `admit_marker` to answer `Fits`, or
 > the kept marker of an attempt that ended before its commit, in the place of
 > staging room for the begin marker (D3). What began an attempt is discharged
 > when its `.ick`'s name is durable, not at the rename: the request served is
@@ -1668,7 +1668,7 @@ count the arrivals that found it full.
   (a publish-time rebase lets a paced walk's lag escape the trigger —
   unbounded retained log; ADR-0017 D2).
 
-  > **ADR-0221 (2026-11-30):** the guard is `durable_seq ≥ end`, not
+  > **Accepted 2026-11-30, implementation open — ADR-0221:** the guard is `durable_seq ≥ end`, not
   > `watermark ≥ begin-LSN` (D1). The list runs from the begin's segment
   > through the durable watermark's, never an active segment whose directory
   > entry is owed (D5). A failed barrier before the `.ick`'s name is durable
@@ -2261,7 +2261,7 @@ a comment).
 
 ## 1. `GroupCommit` — submission-ordered fsync ledger (`inf-log/src/commit.rs`)
 
-> **ADR-0221 (2026-11-30):** ADR-0199 D2.2's rule has three callers, the
+> **Accepted 2026-11-30, implementation open — ADR-0221:** ADR-0199 D2.2's rule has three callers, the
 > everysec tick, the stop's final sync and the checkpoint footer, through
 > `owe_through_now`, each counted apart (D2). No rule of the due moves.
 
@@ -2395,7 +2395,7 @@ model chapter for this whole audit. Nothing to promote.
 
 ## 4. Checkpoint + MANIFEST swap (`inf-server/src/ckpt.rs`)
 
-> **ADR-0221 (2026-11-30):** the swap takes a `CoveredImage`, made by `cover`
+> **Accepted 2026-11-30, implementation open — ADR-0221:** the swap takes a `CoveredImage`, made by `cover`
 > at `durable_seq ≥ end`: a type, not a checked branch (D1). Row 4.2's
 > `idle()` assert stays.
 
