@@ -7,3 +7,4 @@
 cc 665714ed2c8e9c40e049473162461fbacc819d2f9dbf813d659414b162b1cbd5 # shrinks to value = Arr([Obj([("b", Null)])]), op = Merge(Obj([("a", Bool(false))]), [167, 3, 0, 0, 129, 97, 161]), path = "$..*"
 cc 7642e71dbedcfd8d0c1a43c87723c6d308e825b29d3e80ee219234205c743cf3 # shrinks to value = Arr([Arr([Null, Arr([Null])])]), op = ArrTrim(1, 1), path = "$..*"
 cc 4453d49029564794f0412668e99b99f0a541700749c8a2ad2adf215f0bb9ee31 # shrinks to value = Obj([("a", Obj([("b", Str("s"))]))]), op = Merge(Obj([("b", Str("s"))]), [167, 4, 0, 0, 129, 98, 129, 115]), path = "$..*"
+cc e71eee4080281b89b6bf0cf19980f925d5e28783bcc2e6106dff585558d56c27 # shrinks to value = Arr([Arr([Obj([])])]), op = Merge(Obj([]), [167, 0, 0, 0]), path = "$..*"

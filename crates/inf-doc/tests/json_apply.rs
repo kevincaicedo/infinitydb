@@ -765,8 +765,11 @@ proptest! {
                 let superseded = edits.iter().any(|ancestor| {
                     ancestor.len() < steps.len() && **ancestor == steps[..ancestor.len()]
                 });
+                // A contained merge is `Set` whatever its bytes (ADR-0217 D9):
+                // none is planned to compare.
+                let contained_merge = superseded && matches!(op, OwnedOp::Merge(..));
                 let mut probe = value.clone();
-                if model_apply_at(&mut probe, steps, &op) {
+                if contained_merge || model_apply_at(&mut probe, steps, &op) {
                     reference_applied += 1; // results report pre-state semantics
                 }
                 let produces_edit = edits.contains(steps);
