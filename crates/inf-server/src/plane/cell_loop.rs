@@ -1671,6 +1671,12 @@ fn publish_durable_stats(node: &NodeInfo, stats: crate::durable::DurableStats) {
     node.log_staging_bytes.set(stats.staging_resident_bytes);
     node.manifests_published.set(stats.manifests_published);
     node.manifests_aborted.set(stats.manifests_aborted);
+    node.manifest_abandoned.set(stats.manifest_abandoned);
+    node.ckpt_end_syncs.set(stats.ckpt_end_syncs);
+    node.ckpt_end_sync_ns_sum.set(stats.ckpt_end_sync_ns_sum);
+    node.ckpt_gate_waits.set(stats.ckpt_gate_waits);
+    node.ckpt_gate_wait_ns_max.set(stats.ckpt_gate_wait_ns_max);
+    node.ckpt_gate_wait_ns_sum.set(stats.ckpt_gate_wait_ns_sum);
     node.ckpt_in_progress.set(stats.ckpt_in_progress);
     node.segments_truncated.set(stats.segments_truncated);
     node.fsyncs_per_sec.set(stats.fsyncs_per_sec);

@@ -586,6 +586,12 @@ pub struct DurableStats {
     /// Footers pushed, where the canary asks for no sync.
     #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
     pub ckpt_footers: u64,
+    /// From a footer's push to its image's end durable, summed.
+    pub ckpt_end_sync_ns_sum: u64,
+    /// Swaps the gate held, and their waits, named to covered (ADR-0221 D6).
+    pub ckpt_gate_waits: u64,
+    pub ckpt_gate_wait_ns_max: u64,
+    pub ckpt_gate_wait_ns_sum: u64,
     /// Images whose `.ick` directory's barrier failed (ADR-0221 D4).
     pub manifest_abandoned: u64,
     /// ADR-0221 D3: attempts that began at an ended attempt's marker.
@@ -1822,6 +1828,10 @@ impl<F: SegmentFs> DurableCell<F> {
             manifests_published: manifest.published,
             manifests_aborted: manifest.aborted,
             manifest_abandoned: manifest.abandoned,
+            ckpt_gate_waits: manifest.gate_waits,
+            ckpt_gate_wait_ns_max: manifest.gate_wait_ns_max,
+            ckpt_gate_wait_ns_sum: manifest.gate_wait_ns_sum,
+            ckpt_end_sync_ns_sum: self.ckpt.end_sync.ns_sum(),
             fsyncs_per_sec: self.fsyncs_last_sec,
             acks_per_sec: self.acks_last_sec,
             fsync_p50_us: self.commit.fsync_latency_hist().percentile(50.0),

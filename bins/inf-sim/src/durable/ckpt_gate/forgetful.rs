@@ -534,6 +534,9 @@ fn a_refused_open_keeps_its_image() {
         assert_eq!(walks, COMMITTED, "{refused} refused: a second walk");
         assert_eq!((stats.manifest_abandoned, stats.ckpt_marker_reuses), (0, 0), "{refused}");
         assert_eq!(stats.manifests_aborted, u64::from(refused), "each is counted");
+        // A counted refusal is no abandoned image, in INFO as in the cell.
+        let info = rig.call(&mut client, &[b"INFO", b"persistence"]);
+        assert_told(&info, &stats, &rig.stats(), &[]);
         rig.cut_and_reboot().expect("booted").holds(&model);
     }
 }
@@ -614,6 +617,13 @@ fn an_ended_attempts_request_is_answered_by_the_next() {
                 assert!(!reply.starts_with(b"-"), "{row}: {reply:?}");
             }
             assert_eq!((rig.published(), rig.ended()), (COMMITTED, 1), "{row}: one commit");
+            let before = rig.stats();
+            let info = rig.call(&mut clients[0], &[b"INFO", b"persistence"]);
+            let counted: &[&str] = match ends {
+                Ends::RefusedRename => &["ckpt_marker_reuses"],
+                Ends::Abandoned => &["ckpt_marker_reuses", "manifest_abandoned"],
+            };
+            assert_told(&info, &before, &rig.stats(), counted);
             rig.cut_and_reboot().expect("booted").holds(&model);
         }
     }

@@ -770,10 +770,53 @@ fn through_checkpoint(
         }
         if life.stats().manifests_published == WATCHED_CKPT {
             let at_handoff = at_handoff.expect("the hand-off was read");
+            let stats = life.stats();
+            if cfg!(not(any(inf_canary_ckpt_begin_gate, inf_canary_ckpt_end_at_images)))
+                && shape.hold.is_some()
+                && at_handoff > 0
+            {
+                // The held sync outlasts the name's barrier, and the base's
+                // end was durable at its own footer: one swap was held.
+                assert_eq!(stats.ckpt_gate_waits, 1, "seed {:#x}: the held swap", shape.seed);
+                assert!(stats.ckpt_gate_wait_ns_max > 0, "VACUOUS gate-wait: no wait was timed");
+                assert_eq!(stats.ckpt_gate_wait_ns_sum, stats.ckpt_gate_wait_ns_max);
+                assert!(stats.ckpt_end_sync_ns_sum > 0, "VACUOUS end-sync: none was timed");
+            }
             return (at_handoff, load.captured(life, log, life.stats().last_durable_lsn));
         }
     }
     panic!("stalled: the swap never committed");
+}
+
+/// The gate's counters (ADR-0221 D6), by their INFO names.
+fn gate_counters(stats: &inf_server::DurableStats) -> [(&'static str, u64); 8] {
+    [
+        ("ckpt_end_syncs", stats.ckpt_end_syncs),
+        ("ckpt_end_sync_ns_sum", stats.ckpt_end_sync_ns_sum),
+        ("ckpt_gate_waits", stats.ckpt_gate_waits),
+        ("ckpt_gate_wait_ns_max", stats.ckpt_gate_wait_ns_max),
+        ("ckpt_gate_wait_ns_sum", stats.ckpt_gate_wait_ns_sum),
+        ("ckpt_begins_unplaced", stats.ckpt_begins_unplaced),
+        ("ckpt_marker_reuses", stats.ckpt_marker_reuses),
+        ("manifest_abandoned", stats.manifest_abandoned),
+    ]
+}
+
+/// What INFO, asked between the two reads of the counters, told of each lies
+/// between them, and of `counted` is above zero.
+fn assert_told(
+    info: &[u8],
+    before: &inf_server::DurableStats,
+    after: &inf_server::DurableStats,
+    counted: &[&str],
+) {
+    let info = String::from_utf8_lossy(info);
+    for ((name, least), (_, most)) in gate_counters(before).into_iter().zip(gate_counters(after)) {
+        let mut told = info.lines().filter_map(|line| line.strip_prefix(name)?.strip_prefix(':'));
+        let told: u64 = told.next().and_then(|told| told.parse().ok()).expect(name);
+        assert!((least..=most).contains(&told), "{name}: {told}, not {least} to {most}");
+        assert!(told > 0 || !counted.contains(&name), "VACUOUS {name}: nothing counted");
+    }
 }
 
 /// Runs `load` through the watched checkpoint, the cut and the reboot.

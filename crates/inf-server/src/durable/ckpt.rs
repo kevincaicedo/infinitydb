@@ -795,6 +795,7 @@ impl<F: SegmentFs> DurableCell<F> {
                     self.ckpt.block_wait.ended();
                     if block == CkptBlock::Footer {
                         *finish = Finish::Footer(end);
+                        self.ckpt.end_sync.pushed(end, cx.now);
                         // The swap waits for the log through the end: its
                         // barrier is owed now, beside the `.ick`'s own,
                         // never at the next tick (ADR-0221 D2).
@@ -889,6 +890,7 @@ impl<F: SegmentFs> DurableCell<F> {
             return 0;
         }
         let durable = self.durable_through();
+        self.ckpt.end_sync.observed(durable, cx.now);
         let before = self.manifest.stats();
         let mut units = self.manifest.swap_slice(cx, durable, ks, tier);
         #[cfg(inf_canary_ckpt_open_abandons)]

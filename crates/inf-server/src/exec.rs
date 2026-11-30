@@ -494,6 +494,13 @@ pub struct NodeState {
     pub ckpt_begins_unplaced: Cell<u64>,
     /// ADR-0221 D3: attempts that began at an ended attempt's marker.
     pub ckpt_marker_reuses: Cell<u64>,
+    /// The publication gate and the footer's sync (ADR-0221 D2, D6).
+    pub ckpt_end_syncs: Cell<u64>,
+    pub ckpt_end_sync_ns_sum: Cell<u64>,
+    pub ckpt_gate_waits: Cell<u64>,
+    pub ckpt_gate_wait_ns_max: Cell<u64>,
+    pub ckpt_gate_wait_ns_sum: Cell<u64>,
+    pub manifest_abandoned: Cell<u64>,
     pub ckpts_aborted: Cell<u64>,
     pub ckpt_last_unix_ms: Cell<u64>,
     pub ckpt_last_begin_lsn: Cell<u64>,

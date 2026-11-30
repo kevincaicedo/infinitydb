@@ -69,6 +69,33 @@ pub(crate) enum Finish {
     Synced(ImageEnd),
 }
 
+/// The log's sync the footer asked for, from its push to the image's end
+/// durable: the interval the swap's own barriers overlap (ADR-0221 D2).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EndSync {
+    owed: Option<(ImageEnd, Nanos)>,
+    ns_sum: u64,
+}
+
+impl EndSync {
+    pub fn pushed(&mut self, end: ImageEnd, now: Nanos) {
+        self.owed = Some((end, now));
+    }
+
+    /// Read once a MAINTAIN, the resolution of the sum.
+    pub fn observed(&mut self, durable: Option<DurableThrough>, now: Nanos) {
+        let Some((end, pushed)) = self.owed else { return };
+        if durable.is_some_and(|durable| end.covered_by(durable)) {
+            self.ns_sum += now.saturating_sub(pushed).0;
+            self.owed = None;
+        }
+    }
+
+    pub fn ns_sum(&self) -> u64 {
+        self.ns_sum
+    }
+}
+
 /// Active streaming state. Boxed: it exists only while a checkpoint runs,
 /// and moving the box never moves the `IckStream` buffers' heap storage
 /// (the `StableBytes` custody argument — `log_bytes.rs`).
@@ -312,6 +339,7 @@ pub(crate) struct CkptCell<F: SegmentFs> {
     pub phase: CkptPhase<F::File>,
     /// The pending block's budget wait (ADR-0178 D5).
     pub block_wait: BlockWait,
+    pub end_sync: EndSync,
     stats: CkptStats,
 }
 
@@ -356,6 +384,7 @@ impl<F: SegmentFs> CkptCell<F> {
             interval_bytes: cfg.derive_interval(0),
             phase: CkptPhase::Idle,
             block_wait: BlockWait::default(),
+            end_sync: EndSync::default(),
             stats: CkptStats::default(),
         })
     }
@@ -740,8 +769,22 @@ pub struct ManifestStats {
     pub aborted: u64,
     /// Images whose `.ick` directory's barrier failed (ADR-0221 D4).
     pub abandoned: u64,
+    /// Named images the log was not yet durable through the end of, and their
+    /// waits on the injected clock, named to covered (ADR-0221 D6).
+    pub gate_waits: u64,
+    pub gate_wait_ns_max: u64,
+    pub gate_wait_ns_sum: u64,
     pub truncated_segments: u64,
     pub ick_orphans_removed: u64,
+}
+
+impl ManifestStats {
+    /// A named image is covered at `now`, having waited `since` then or not.
+    fn gate_waited(&mut self, since: Option<Nanos>, now: Nanos) {
+        let wait = since.map_or(0, |since| now.saturating_sub(since).0);
+        self.gate_wait_ns_max = self.gate_wait_ns_max.max(wait);
+        self.gate_wait_ns_sum += wait;
+    }
 }
 
 /// Per-slice cap on truncation/GC unlinks: MAINTAIN metadata ops stay
@@ -786,9 +829,10 @@ pub(crate) enum SwapPhase<File: SegmentFile> {
         #[allow(dead_code)]
         dir: File,
     },
-    /// The name durable: the gate (ADR-0221 D1).
+    /// The name durable: the gate (ADR-0221 D1), and since when it waits.
     Named {
         image: NamedImage,
+        since: Option<Nanos>,
     },
     /// `MANIFEST.new` written; its fdatasync in flight.
     StageQueued {
@@ -934,7 +978,9 @@ impl<F: SegmentFs> ManifestCell<F> {
     /// answered: its cause is discharged there.
     pub fn on_synced(&mut self) -> Option<&NamedImage> {
         self.phase = match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
-            SwapPhase::IckDirQueued { image, .. } => SwapPhase::Named { image: image.named() },
+            SwapPhase::IckDirQueued { image, .. } => {
+                SwapPhase::Named { image: image.named(), since: None }
+            }
             SwapPhase::StageQueued { image, .. } => SwapPhase::StageSynced { image },
             SwapPhase::DirQueued { image, .. } => SwapPhase::DirSynced { image },
             SwapPhase::Backoff { .. }
@@ -947,7 +993,7 @@ impl<F: SegmentFs> ManifestCell<F> {
             }
         };
         match &self.phase {
-            SwapPhase::Named { image } => Some(image),
+            SwapPhase::Named { image, .. } => Some(image),
             SwapPhase::Idle
             | SwapPhase::IckDirOwed { .. }
             | SwapPhase::IckDirQueued { .. }
@@ -1033,10 +1079,15 @@ impl<F: SegmentFs> ManifestCell<F> {
                 self.phase = SwapPhase::IckDirOwed { image, slices: slices - 1 };
                 0
             }
-            SwapPhase::Named { image } => match image.cover(durable) {
-                Ok(image) => self.stage(cx, image, ks, tier),
+            SwapPhase::Named { image, since } => match image.cover(durable) {
+                Ok(image) => {
+                    self.stats.gate_waited(since, cx.now);
+                    self.stage(cx, image, ks, tier)
+                }
                 Err(image) => {
-                    self.phase = SwapPhase::Named { image };
+                    self.stats.gate_waits += u64::from(since.is_none());
+                    let since = since.or(Some(cx.now));
+                    self.phase = SwapPhase::Named { image, since };
                     0
                 }
             },

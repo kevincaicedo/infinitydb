@@ -850,6 +850,12 @@ fn ckpt_gauge_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("ckpt_bound_splits:{}", node.ckpt_bound_splits.get()));
     push(text, &format!("ckpt_begins_unplaced:{}", node.ckpt_begins_unplaced.get()));
     push(text, &format!("ckpt_marker_reuses:{}", node.ckpt_marker_reuses.get()));
+    // The footer's sync and the swap's wait for it (ADR-0221 D2, D6).
+    push(text, &format!("ckpt_end_syncs:{}", node.ckpt_end_syncs.get()));
+    push(text, &format!("ckpt_end_sync_ns_sum:{}", node.ckpt_end_sync_ns_sum.get()));
+    push(text, &format!("ckpt_gate_waits:{}", node.ckpt_gate_waits.get()));
+    push(text, &format!("ckpt_gate_wait_ns_max:{}", node.ckpt_gate_wait_ns_max.get()));
+    push(text, &format!("ckpt_gate_wait_ns_sum:{}", node.ckpt_gate_wait_ns_sum.get()));
     push(text, &format!("ckpt_last_unix_ms:{}", node.ckpt_last_unix_ms.get()));
     push(text, &format!("ckpt_last_begin_lsn:{}", node.ckpt_last_begin_lsn.get()));
     push(text, &format!("ckpt_buffer_bytes:{}", node.ckpt_buffer_bytes.get()));
@@ -858,6 +864,7 @@ fn ckpt_gauge_lines(text: &mut String, node: &NodeInfo) {
     // observables: live segments stay bounded once truncation runs).
     push(text, &format!("manifests_published:{}", node.manifests_published.get()));
     push(text, &format!("manifests_aborted:{}", node.manifests_aborted.get()));
+    push(text, &format!("manifest_abandoned:{}", node.manifest_abandoned.get()));
     push(text, &format!("segments_truncated:{}", node.segments_truncated.get()));
     push(text, &format!("log_segments_live:{}", node.log_segments_live.get()));
 }

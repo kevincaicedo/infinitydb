@@ -312,6 +312,8 @@ fn markers(seed: u64, refusals: u64) -> bool {
         assert_eq!(leg.call(false, &command("SET")), REFUSED, "life {life} at the exhaustion");
         if stats.ckpt_begins_unplaced > 0 {
             assert_eq!(staged, 0, "life {life}: a marker without a block");
+            let info = leg.call(false, &[b"INFO".to_vec(), b"persistence".to_vec()]);
+            assert_told(&info, &stats, &leg.life.stats(), &["ckpt_begins_unplaced"]);
             disarm(CKPT_CREATE_FAIL);
             disarm(PREALLOC_NO_SPACE);
             leg.all_admitted();
