@@ -14,7 +14,7 @@
 use core::cmp::Ordering;
 
 use crate::arena;
-use crate::path::{EntryMeter, EvalError, append_charge, blocks_of, compare_charge};
+use crate::path::{EntryMeter, EvalError, append_charge, blocks_of, compare_charge, table_charge};
 use crate::tape::{self, Dict, DocStr, ValueRef, read_value};
 
 /// A document value behind either physical form.
@@ -61,14 +61,7 @@ impl<'a> ObjCursor<'a> {
     /// Entry count, the tape's walk stopped one entry past `entries_max`.
     pub(crate) fn count_within(&self, entries_max: u64) -> u64 {
         match self {
-            ObjCursor::Tape(o) => {
-                let mut passed: u64 = 0;
-                let mut entries = o.iter();
-                while passed <= entries_max && entries.next().is_some() {
-                    passed += 1;
-                }
-                passed
-            }
+            ObjCursor::Tape(o) => o.count_within(entries_max),
             ObjCursor::Arena(o) => o.len() as u64,
         }
     }
@@ -99,6 +92,25 @@ impl<'a> Iterator for ObjEntries<'a> {
 }
 
 impl<'a> ObjEntries<'a> {
+    /// The next entry's value, its key unread.
+    #[inline]
+    pub(crate) fn next_value(&mut self) -> Option<DocValue<'a>> {
+        match self {
+            ObjEntries::Tape(it) => it.next_value().map(DocValue::of_tape),
+            ObjEntries::Arena(it) => it.next_value(),
+        }
+    }
+
+    /// The table entries the next key's read passes: none but on an interned
+    /// tape.
+    #[inline]
+    pub(crate) fn table_ahead(&self) -> u64 {
+        match self {
+            ObjEntries::Tape(it) => it.table_ahead(),
+            ObjEntries::Arena(_) => 0,
+        }
+    }
+
     /// The next entry, with where it lies on the tape.
     pub(crate) fn next_located(
         &mut self,
@@ -233,26 +245,6 @@ fn copy_extent(
     meter.charge(append_charge(out.len(), bytes.len()))?;
     out.extend_from_slice(bytes);
     Ok(())
-}
-
-/// The first entry of `key` (memcmp) among an object's, with its ordinal, each
-/// entry the search passes charged with its compare.
-fn search<'a, T>(
-    entries: impl Iterator<Item = (DocStr<'a>, T)>,
-    key: &[u8],
-    meter: &mut EntryMeter,
-) -> Result<Option<(u32, T)>, EvalError> {
-    let compared = compare_charge(key.len());
-    for (ordinal, (name, value)) in (0u32..).zip(entries) {
-        // Equal lengths are compared first: a key of another length reads no
-        // byte of this one.
-        let same_length = name.as_bytes().len() == key.len();
-        meter.charge(if same_length { compared } else { 1 })?;
-        if name.same_bytes(key) {
-            return Ok(Some((ordinal, value)));
-        }
-    }
-    Ok(None)
 }
 
 // ---- the read layer: views that charge the command's meter (ADR-0217 D8) ---------
@@ -539,6 +531,7 @@ impl<'a> MatchObj<'a> {
 
     /// The first entry of `key` (memcmp), each entry the search passes
     /// charged with its compare.
+    #[inline]
     pub fn get(
         &self,
         key: &[u8],
@@ -548,13 +541,25 @@ impl<'a> MatchObj<'a> {
     }
 
     /// [`MatchObj::get`], with the entry's ordinal: the walk's step.
+    #[inline]
     pub(crate) fn find(
         &self,
         key: &[u8],
         meter: &mut EntryMeter,
     ) -> Result<Option<(u32, MatchValue<'a>)>, EvalError> {
-        let found = search(self.raw.iter(), key, meter)?;
-        Ok(found.map(|(ordinal, value)| (ordinal, MatchValue::of(value))))
+        let mut charge = meter.search(key.len());
+        let found = match self.raw {
+            ObjCursor::Tape(o) => {
+                let found = o.find(key, &mut charge);
+                found.map(|(ordinal, value, _)| (ordinal, MatchValue::of_tape(value)))
+            }
+            ObjCursor::Arena(o) => {
+                let found = o.find(key, &mut charge);
+                found.map(|(ordinal, value)| (ordinal, MatchValue::of(value)))
+            }
+        };
+        meter.spend(charge)?;
+        Ok(found)
     }
 
     /// [`MatchObj::get`], with where the value lies: none on the arena form.
@@ -563,12 +568,18 @@ impl<'a> MatchObj<'a> {
         key: &[u8],
         meter: &mut EntryMeter,
     ) -> Result<Option<(MatchValue<'a>, Option<TapeRange>)>, EvalError> {
-        let mut raw = self.raw.iter();
-        let entries = core::iter::from_fn(|| {
-            raw.next_located().map(|(name, value, at)| (name, (value, at.map(|at| at.value))))
-        });
-        let found = search(entries, key, meter)?;
-        Ok(found.map(|(_, (value, at))| (MatchValue::of(value), at)))
+        let mut charge = meter.search(key.len());
+        let found = match self.raw {
+            ObjCursor::Tape(o) => o.find(key, &mut charge).map(|(_, value, [begin, end])| {
+                (MatchValue::of_tape(value), Some(TapeRange::of(begin, end)))
+            }),
+            ObjCursor::Arena(o) => {
+                let found = o.find(key, &mut charge);
+                found.map(|(_, value)| (MatchValue::of(value), None))
+            }
+        };
+        meter.spend(charge)?;
+        Ok(found)
     }
 
     /// Appends the bytes of a range of this object's own entries to `out`,
@@ -606,6 +617,8 @@ impl<'a> MatchObj<'a> {
 }
 
 /// Not an `Iterator`: an adapter (`count`, `nth`, `find`) would step it free.
+/// A key is read as its entry is yielded, so a tabled one's walk of the
+/// document's key table is charged there (ADR-0038 D5).
 pub struct MatchObjIter<'a> {
     raw: ObjEntries<'a>,
 }
@@ -622,6 +635,7 @@ impl<'a> MatchObjIter<'a> {
         &mut self,
         meter: &mut EntryMeter,
     ) -> Result<Option<(MatchStr<'a>, MatchValue<'a>)>, EvalError> {
+        meter.charge(table_charge(self.raw.table_ahead()))?;
         let Some((key, value)) = self.raw.next() else { return Ok(None) };
         meter.charge(1)?;
         Ok(Some((MatchStr { raw: key }, MatchValue::of(value))))
@@ -629,6 +643,17 @@ impl<'a> MatchObjIter<'a> {
 }
 
 impl<'a> MatchObjIter<'a> {
+    /// [`MatchObjIter::next`]'s value, its key unread.
+    #[inline]
+    pub(crate) fn next_value(
+        &mut self,
+        meter: &mut EntryMeter,
+    ) -> Result<Option<MatchValue<'a>>, EvalError> {
+        let Some(value) = self.raw.next_value() else { return Ok(None) };
+        meter.charge(1)?;
+        Ok(Some(MatchValue::of(value)))
+    }
+
     /// [`MatchObjIter::next`], with where the entry lies: none on the arena
     /// form.
     #[allow(clippy::type_complexity, reason = "the twin's item, and where it lies")]
@@ -636,6 +661,7 @@ impl<'a> MatchObjIter<'a> {
         &mut self,
         meter: &mut EntryMeter,
     ) -> Result<Option<(MatchStr<'a>, MatchValue<'a>, Option<EntryRange>)>, EvalError> {
+        meter.charge(table_charge(self.raw.table_ahead()))?;
         let Some((key, value, at)) = self.raw.next_located() else { return Ok(None) };
         meter.charge(1)?;
         Ok(Some((MatchStr { raw: key }, MatchValue::of(value), at)))

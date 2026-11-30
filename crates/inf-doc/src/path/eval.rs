@@ -161,6 +161,73 @@ impl EntryMeter {
     }
 }
 
+/// A key search's charge, a local of its loop: an entry passed costs a
+/// register's subtraction where a charge of the meter is a store. Its end is
+/// [`EntryMeter::spend`], which spends what a charge an entry spends and
+/// refuses where that refuses. Lent, and never copied, as the meter is.
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct SearchCharge {
+    reach: u64,
+    left: u64,
+    /// What an entry's compare charges, its length the key's.
+    compared: u64,
+    refused: bool,
+}
+
+impl SearchCharge {
+    /// An entry passed, its key of the searched length or not; none when the
+    /// meter cannot pay for it.
+    #[inline(always)]
+    pub(crate) fn pass(&mut self, same_length: bool) -> Option<()> {
+        // Two branches, not a chosen charge: an entry of another length is
+        // the common one, and its charge is a constant.
+        if same_length { self.take(self.compared) } else { self.take(1) }
+    }
+
+    /// The key table's entry passed, where a needle's id is resolved.
+    #[cfg(feature = "doc-intern-keys")]
+    pub(crate) fn pass_table(&mut self, same_length: bool) -> Option<()> {
+        self.take(table_charge(if same_length { self.compared } else { 1 }))
+    }
+
+    #[inline(always)]
+    fn take(&mut self, entries: u64) -> Option<()> {
+        match self.left.checked_sub(entries) {
+            Some(left) => {
+                self.left = left;
+                Some(())
+            }
+            None => {
+                self.refused = true;
+                None
+            }
+        }
+    }
+
+    /// Whether the search was refused an entry.
+    #[inline(always)]
+    pub(crate) fn is_refused(&self) -> bool {
+        self.refused
+    }
+}
+
+impl EntryMeter {
+    /// The charge of a search for a key of `key_bytes`.
+    #[inline]
+    pub(crate) fn search(&self, key_bytes: usize) -> SearchCharge {
+        let reach = self.reach();
+        SearchCharge { reach, left: reach, compared: compare_charge(key_bytes), refused: false }
+    }
+
+    /// Spends what a search passed, and refuses as it was refused.
+    #[inline]
+    pub(crate) fn spend(&mut self, search: SearchCharge) -> Result<(), EvalError> {
+        self.charge(search.reach.abs_diff(search.left))?;
+        if search.refused { Err(EvalError::TooManyEntries) } else { Ok(()) }
+    }
+}
+
 // ---- the charge rule: what one selection passes (ADR-0217 D6) -----------------
 
 /// What a compare of `compared_bytes` charges: its blocks, and one when it
@@ -180,6 +247,14 @@ pub(crate) fn append_charge(written: usize, added: usize) -> u64 {
     blocks_of(written.saturating_add(added)).saturating_sub(blocks_of(written))
 }
 
+/// What a walk of a document's key table charges for the entries it passes
+/// (ADR-0038 D5): one each, with a compare's blocks where it compares.
+#[inline(always)]
+pub(crate) fn table_charge(entries: u64) -> u64 {
+    // The planted canary walks the table free.
+    if cfg!(inf_canary_table_walk_free) { 0 } else { entries }
+}
+
 /// `Child(key)`: the entry's ordinal beside its value, each entry the search
 /// passes charged with its compare.
 #[allow(clippy::disallowed_methods, reason = "raw: the search charges each entry it passes")]
@@ -189,6 +264,17 @@ fn select_child<'a>(
     meter: &mut EntryMeter,
 ) -> Result<Option<(u32, MatchValue<'a>)>, EvalError> {
     object.find(key, meter)
+}
+
+/// An object's next value for a selection that reads no key, each entry
+/// charged as it is yielded.
+#[inline]
+#[allow(clippy::disallowed_methods, reason = "raw: each entry passed is charged")]
+fn next_value<'a>(
+    entries: &mut MatchObjIter<'a>,
+    meter: &mut EntryMeter,
+) -> Result<Option<MatchValue<'a>>, EvalError> {
+    entries.next_value(meter)
 }
 
 /// `Index(i)`: a negative one adds the length (the RedisJSON rule), charged
@@ -1012,7 +1098,7 @@ fn advance_child_any<'a>(
         };
     }
     let (value, next_ord) = match &mut frame.progress {
-        Progress::Obj { it, next_ord } => (it.next(meter)?.map(|(_, value)| value), next_ord),
+        Progress::Obj { it, next_ord } => (next_value(it, meter)?, next_ord),
         Progress::Arr { it, next_ord } => (it.next(meter)?, next_ord),
         Progress::Fresh
         | Progress::Done
@@ -1139,9 +1225,7 @@ fn advance_descend<'a>(
             let cont = cont_of(program, sel_at);
             return Ok(Some(Item { node: frame.node, pc: sel_at, cont, step: None }));
         }
-        Progress::DescendObj { it, next_ord } => {
-            (it.next(meter)?.map(|(_, value)| value), next_ord)
-        }
+        Progress::DescendObj { it, next_ord } => (next_value(it, meter)?, next_ord),
         Progress::DescendArr { it, next_ord } => (it.next(meter)?, next_ord),
         Progress::Done
         | Progress::Obj { .. }

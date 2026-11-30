@@ -39,6 +39,7 @@ use crate::cursor::MatchValue;
 use crate::error::DocError;
 use crate::header::{FLAG_INTERNED, HEADER_LEN};
 use crate::limits::{CHAR_BYTES_MAX, DEPTH_MAX};
+use crate::path::SearchCharge;
 
 pub(crate) const TAG_NULL: u8 = 0xA0;
 pub(crate) const TAG_FALSE: u8 = 0xA1;
@@ -173,19 +174,143 @@ impl<'a> Dict<'a> {
         &[]
     }
 
-    /// Where id's key lies in [`Self::bytes`], `start..end`. An O(id) walk:
-    /// dicts are small, and the hot lookup path resolves the *needle* once,
-    /// then compares ids.
+    /// A key's id, or none: what a lookup resolves once, to compare ids
+    /// behind it (ADR-0038 D5). Each table entry passed is charged with its
+    /// compare; a refused walk answers none, and the charge says so.
     #[inline]
-    fn span(&self, id: usize) -> Option<(usize, usize)> {
+    fn find(&self, key: &[u8], charge: &mut SearchCharge) -> Option<u16> {
         #[cfg(feature = "doc-intern-keys")]
         {
-            crate::intern::dict_region_span(self.table, id)
+            crate::intern::dict_region_find(self.table, key, charge)
         }
         #[cfg(not(feature = "doc-intern-keys"))]
         {
-            let _ = id;
+            let _ = (key, charge);
             None
+        }
+    }
+}
+
+/// Where a reader of tabled keys stands in the document's key table: before
+/// the entry of id `next`. An object most often holds its tabled keys in the
+/// table's order, so a read walks on from here, and from the table's start
+/// for an id behind it. Zero-sized without `doc-intern-keys`, as [`Dict`] is.
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct TableWalk {
+    #[cfg(feature = "doc-intern-keys")]
+    next: usize,
+    #[cfg(feature = "doc-intern-keys")]
+    off: usize,
+}
+
+impl TableWalk {
+    /// The table entries a read of `id`'s key passes, its own among them.
+    #[cfg(feature = "doc-intern-keys")]
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "bound: an id is a u16, so its ordinal in the walk is at most 2^16; the \
+                  subtraction is under its `next <= id` guard"
+    )]
+    fn ahead(&self, id: u16) -> u64 {
+        let id = usize::from(id);
+        let passed = if self.next <= id { id - self.next + 1 } else { id + 1 };
+        passed as u64
+    }
+
+    /// Where `id`'s key lies in the table, `start..end`.
+    #[cfg(feature = "doc-intern-keys")]
+    #[allow(clippy::arithmetic_side_effects, reason = "bound: an id is a u16, so next <= 2^16")]
+    fn read(&mut self, dict: Dict<'_>, id: u16) -> (usize, usize) {
+        let id = usize::from(id);
+        if id < self.next || self.next == 0 {
+            *self = TableWalk { next: 0, off: crate::intern::TABLE_ENTRIES_AT };
+        }
+        loop {
+            let (start, end) = crate::intern::table_entry(dict.table, self.off);
+            let at = self.next;
+            *self = TableWalk { next: at + 1, off: end };
+            if at == id {
+                return (start, end);
+            }
+        }
+    }
+}
+
+/// Every tabled key's place in the table, taken by one pass of it: what a
+/// serializer of a whole value reads each key through. Zero-sized without
+/// `doc-intern-keys`, as [`Dict`] is.
+#[derive(Debug, Default)]
+pub(crate) struct KeyTable {
+    /// Where each entry begins, by id.
+    #[cfg(feature = "doc-intern-keys")]
+    begins: Vec<u32>,
+    /// The table the places are of: its address and its length, which tell
+    /// apart the tables of values a writer borrows at once.
+    #[cfg(feature = "doc-intern-keys")]
+    of: (usize, usize),
+    #[cfg(feature = "doc-intern-keys")]
+    passed: u64,
+}
+
+impl KeyTable {
+    /// Reads `dict`'s places, unless they are the ones held.
+    #[inline(always)]
+    pub(crate) fn open(&mut self, dict: Dict<'_>) {
+        #[cfg(feature = "doc-intern-keys")]
+        if !dict.is_empty() {
+            self.read(dict);
+        }
+        #[cfg(not(feature = "doc-intern-keys"))]
+        let _ = dict;
+    }
+
+    #[cfg(feature = "doc-intern-keys")]
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "bound: each value opened adds at most a table's entries, a u16 count"
+    )]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "bound: a table lies in one document, whose body is under 2^24 bytes"
+    )]
+    fn read(&mut self, dict: Dict<'_>) {
+        let of = (dict.table.as_ptr().addr(), dict.table.len());
+        if self.of == of {
+            return;
+        }
+        self.of = of;
+        self.begins.clear();
+        let mut off = crate::intern::TABLE_ENTRIES_AT;
+        while off < dict.table.len() {
+            self.begins.push(off as u32);
+            off = crate::intern::table_entry(dict.table, off).1;
+        }
+        self.passed += self.begins.len() as u64;
+    }
+
+    /// The table entries read since the last take: the pass's charge.
+    #[inline(always)]
+    pub(crate) fn take_passed(&mut self) -> u64 {
+        #[cfg(feature = "doc-intern-keys")]
+        {
+            core::mem::take(&mut self.passed)
+        }
+        #[cfg(not(feature = "doc-intern-keys"))]
+        0
+    }
+
+    /// Where `id`'s key lies in `dict`, the table opened, `start..end`.
+    #[inline]
+    pub(crate) fn span(&self, dict: Dict<'_>, id: u16) -> (usize, usize) {
+        #[cfg(feature = "doc-intern-keys")]
+        {
+            let begin = self.begins[usize::from(id)] as usize;
+            crate::intern::table_entry(dict.table, begin)
+        }
+        #[cfg(not(feature = "doc-intern-keys"))]
+        {
+            let _ = (dict, id);
+            unreachable!("a tabled key is read under `doc-intern-keys` alone")
         }
     }
 }
@@ -1049,26 +1174,47 @@ pub(crate) fn value_at(body: &[u8], off: usize) -> (ValueAt, usize) {
 }
 
 /// Read one validated object key: a string form, or an interned-key ref
-/// resolved against the dict. [`key_at`]'s positions as a borrowed view.
-fn read_key<'a>(body: &'a [u8], dict: Dict<'a>, off: usize) -> (DocStr<'a>, usize) {
-    match key_at(body, dict, off) {
-        (KeyAt::Body { start, end }, next) => (DocStr::new(&body[start..end]), next),
-        (KeyAt::Dict { start, end }, next) => (DocStr::new(&dict.bytes()[start..end]), next),
+/// resolved by `table`'s walk of the dict. [`key_token`]'s positions as a
+/// borrowed view.
+#[inline]
+fn read_key<'a>(
+    body: &'a [u8],
+    dict: Dict<'a>,
+    off: usize,
+    table: &mut TableWalk,
+) -> (DocStr<'a>, usize) {
+    match key_token(body, off) {
+        (KeyToken::Body { start, end }, next) => (DocStr::new(&body[start..end]), next),
+        (KeyToken::Tabled { id }, next) => (tabled_key(dict, id, table), next),
     }
 }
 
-/// Where one object key's bytes lie: a string form's payload in the body,
-/// or a tabled key's entry in the dictionary, each `start..end`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum KeyAt {
-    Body { start: usize, end: usize },
-    Dict { start: usize, end: usize },
+/// A tabled key's text, by `table`'s walk.
+#[cold]
+fn tabled_key<'a>(dict: Dict<'a>, id: u16, table: &mut TableWalk) -> DocStr<'a> {
+    #[cfg(feature = "doc-intern-keys")]
+    {
+        let (start, end) = table.read(dict, id);
+        DocStr::new(&dict.table[start..end])
+    }
+    #[cfg(not(feature = "doc-intern-keys"))]
+    {
+        let _ = (dict, id, table);
+        unreachable!("a tabled key is read under `doc-intern-keys` alone")
+    }
 }
 
-/// One validated object key at `off` as positions — where its bytes lie —
-/// and the offset of its value: the one decode of a key token. A key is a
-/// string form or a table reference; its extent is read from its tag
-/// inline. [`read_key`] hands the positions out as a view.
+/// One object key: its payload's bytes in the body, `start..end`, or its id
+/// in the dictionary.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum KeyToken {
+    Body { start: usize, end: usize },
+    Tabled { id: u16 },
+}
+
+/// One validated object key at `off`, and the offset of its value: the one
+/// decode of a key token. A key is a string form or a table reference; its
+/// extent is read from its tag inline, and no table is.
 #[inline(always)]
 #[allow(
     clippy::arithmetic_side_effects,
@@ -1077,10 +1223,10 @@ pub(crate) enum KeyAt {
               inf-foundation const-asserts; `tag - FIXSTR_BASE` is under its \
               `FIXSTR_BASE..=0x9F` guard"
 )]
-pub(crate) fn key_at(body: &[u8], dict: Dict<'_>, off: usize) -> (KeyAt, usize) {
+pub(crate) fn key_token(body: &[u8], off: usize) -> (KeyToken, usize) {
     let tag = body[off];
     if tag == TAG_KEYREF {
-        return keyref_at(body, dict, off);
+        return tabled_token(body, off);
     }
     // Keys are string forms; fixstr (≤ 31 bytes) dominates.
     let (start, len) = if (FIXSTR_BASE..=0x9F).contains(&tag) {
@@ -1093,20 +1239,19 @@ pub(crate) fn key_at(body: &[u8], dict: Dict<'_>, off: usize) -> (KeyAt, usize) 
         unreachable!("validated object key positions hold strings")
     };
     let end = start + len;
-    (KeyAt::Body { start, end }, end)
+    (KeyToken::Body { start, end }, end)
 }
 
-/// A tabled key's entry in the dictionary: an O(id) walk of the table.
+/// A tabled key's token: its id.
 #[cold]
 #[allow(
     clippy::arithmetic_side_effects,
     reason = "bound: body[off] is a key reference's tag, so its 3 bytes lie in the body and \
               off + 3 <= body.len() <= isize::MAX"
 )]
-fn keyref_at(body: &[u8], dict: Dict<'_>, off: usize) -> (KeyAt, usize) {
-    let id = u16::from_le_bytes([body[off + 1], body[off + 2]]) as usize;
-    let (start, end) = dict.span(id).expect("validated keyref resolves");
-    (KeyAt::Dict { start, end }, off + 3)
+fn tabled_token(body: &[u8], off: usize) -> (KeyToken, usize) {
+    let id = u16::from_le_bytes([body[off + 1], body[off + 2]]);
+    (KeyToken::Tabled { id }, off + 3)
 }
 
 /// One validated object entry at `off` of an entry region: its key, its value,
@@ -1116,10 +1261,17 @@ fn read_entry<'a>(
     entries: &'a [u8],
     dict: Dict<'a>,
     off: usize,
+    table: &mut TableWalk,
 ) -> (DocStr<'a>, ValueRef<'a>, usize, usize) {
-    let (key, value_at) = read_key(entries, dict, off);
+    let (key, value_at) = read_key(entries, dict, off, table);
     let (value, next) = read_value(entries, dict, value_at);
     (key, value, value_at, next)
+}
+
+/// Past the key of the validated entry at `off`: where its value begins.
+#[inline(always)]
+fn skip_key(entries: &[u8], off: usize) -> usize {
+    key_token(entries, off).1
 }
 
 impl<'a> ObjRef<'a> {
@@ -1142,19 +1294,91 @@ impl<'a> ObjRef<'a> {
 
     #[inline]
     pub(crate) fn iter(&self) -> ObjIter<'a> {
-        ObjIter { entries: self.entries, dict: self.dict, off: 0 }
+        self.iter_from(0)
     }
 
     /// The key of the entry an iterator of this object passed at `off`.
     #[inline]
     pub(crate) fn key_from(&self, off: usize) -> DocStr<'a> {
-        read_key(self.entries, self.dict, off).0
+        read_key(self.entries, self.dict, off, &mut TableWalk::default()).0
     }
 
     /// The entries from `off`, where an iterator of this object passed one.
     #[inline]
     pub(crate) fn iter_from(&self, off: usize) -> ObjIter<'a> {
-        ObjIter { entries: self.entries, dict: self.dict, off }
+        ObjIter { entries: self.entries, dict: self.dict, off, table: TableWalk::default() }
+    }
+
+    /// The entries, counted to one past `entries_max`: keys and values are
+    /// skipped, none decoded.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "bound: each entry passed is at least two bytes of `entries`, so \
+                  passed <= entries.len() <= isize::MAX, which a u64 holds"
+    )]
+    pub(crate) fn count_within(&self, entries_max: u64) -> u64 {
+        let mut off = 0;
+        let mut passed: u64 = 0;
+        while off < self.entries.len() {
+            passed += 1;
+            if passed > entries_max {
+                break;
+            }
+            off = skip_value(self.entries, skip_key(self.entries, off));
+        }
+        passed
+    }
+
+    /// The first entry of `key` (memcmp; the pinned rule, ADR-0036 D5): its
+    /// ordinal, its value, and the offsets of the value's start and end in
+    /// [`Self::extent`]. Each entry passed is charged with its compare; one
+    /// refused is not compared, and answers none.
+    ///
+    /// It is the hot half of a depth-N fetch, so an entry passed is never
+    /// built: its key's extent is read from the tag, the lengths compared
+    /// before a byte is, and its value skipped. A tabled key compares two id
+    /// bytes against the needle's id, resolved once (ADR-0038 D5); a plain
+    /// tape pays one predicted branch for it. Inlined, as `skip_value` and
+    /// `read_value` are: out of line, each level of a path copies the value
+    /// through the stack.
+    #[inline]
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "bound: the ordinal counts entries of at least two bytes in a region under \
+                  2^24 bytes; `end - start` is a token's extent, start <= end"
+    )]
+    pub(crate) fn find(
+        &self,
+        key: &[u8],
+        charge: &mut SearchCharge,
+    ) -> Option<(u32, ValueRef<'a>, [usize; 2])> {
+        let needle = if self.dict.is_empty() { None } else { self.dict.find(key, charge) };
+        if charge.is_refused() {
+            return None;
+        }
+        let entries = self.entries;
+        let (mut off, mut ordinal) = (0, 0u32);
+        while off < entries.len() {
+            let (token, value_at) = key_token(entries, off);
+            let found = match token {
+                KeyToken::Body { start, end } => {
+                    let same_length = end - start == key.len();
+                    charge.pass(same_length)?;
+                    same_length && entries[start..end] == *key
+                }
+                KeyToken::Tabled { id } => {
+                    charge.pass(false)?;
+                    needle == Some(id)
+                }
+            };
+            if found {
+                let (value, next) = read_value(entries, self.dict, value_at);
+                return Some((ordinal, value, [value_at, next]));
+            }
+            ordinal += 1;
+            off = skip_value(entries, value_at);
+        }
+        None
     }
 }
 
@@ -1163,6 +1387,7 @@ pub(crate) struct ObjIter<'a> {
     entries: &'a [u8],
     dict: Dict<'a>,
     off: usize,
+    table: TableWalk,
 }
 
 impl<'a> Iterator for ObjIter<'a> {
@@ -1172,7 +1397,7 @@ impl<'a> Iterator for ObjIter<'a> {
         if self.off == self.entries.len() {
             return None;
         }
-        let (key, value, _, next) = read_entry(self.entries, self.dict, self.off);
+        let (key, value, _, next) = read_entry(self.entries, self.dict, self.off, &mut self.table);
         self.off = next;
         Some((key, value))
     }
@@ -1186,10 +1411,36 @@ impl<'a> ObjIter<'a> {
         if self.off == self.entries.len() {
             return None;
         }
-        let (key, value, value_at, next) = read_entry(self.entries, self.dict, self.off);
+        let (key, value, value_at, next) =
+            read_entry(self.entries, self.dict, self.off, &mut self.table);
         let at = [self.off, value_at, next];
         self.off = next;
         Some((key, value, at))
+    }
+
+    /// The next entry's value, its key skipped.
+    #[inline]
+    pub(crate) fn next_value(&mut self) -> Option<ValueRef<'a>> {
+        if self.off == self.entries.len() {
+            return None;
+        }
+        let value_at = skip_key(self.entries, self.off);
+        let (value, next) = read_value(self.entries, self.dict, value_at);
+        self.off = next;
+        Some(value)
+    }
+
+    /// The table entries the next key's read passes: none for a key in the
+    /// body, and so none on a plain tape.
+    #[inline]
+    pub(crate) fn table_ahead(&self) -> u64 {
+        #[cfg(feature = "doc-intern-keys")]
+        if self.off < self.entries.len()
+            && let (KeyToken::Tabled { id }, _) = key_token(self.entries, self.off)
+        {
+            return self.table.ahead(id);
+        }
+        0
     }
 }
 

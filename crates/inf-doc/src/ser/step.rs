@@ -76,7 +76,8 @@ use crate::header::{self, FLAG_INTERNED, HEADER_LEN};
 use crate::limits::ESCAPE_BYTES_MAX;
 use crate::limits::{DEPTH_MAX, EMIT_OVERSHOOT_BYTES_MAX};
 use crate::tape::{
-    CheckBudget, CheckEnd, CheckWalk, Dict, KeyAt, ValueAt, key_at, read_value, value_at,
+    CheckBudget, CheckEnd, CheckWalk, Dict, KeyTable, KeyToken, ValueAt, key_token, read_value,
+    value_at,
 };
 
 /// How one step ended.
@@ -319,6 +320,9 @@ pub(crate) struct Emitter {
     top: WalkFrame,
     base_depth: usize,
     pending: Pending,
+    /// The rooted value's tabled keys, kept across the values of one
+    /// document.
+    keys: KeyTable,
     /// String source bytes the last step examined.
     #[cfg(any(test, fuzzing))]
     examined: usize,
@@ -333,13 +337,22 @@ impl Emitter {
             top: WalkFrame::NONE,
             base_depth: 0,
             pending: Pending::Done,
+            keys: KeyTable::default(),
             #[cfg(any(test, fuzzing))]
             examined: 0,
         }
     }
 
-    /// Roots the walk at a container's body or a string's payload, in
-    /// O(1). `base_depth` is the depth of the wrapper the value nests in.
+    /// The table entries opening the values' key tables passed since the
+    /// last take: the bounded entries charge them.
+    #[inline(always)]
+    pub(crate) fn take_table_passed(&mut self) -> u64 {
+        self.keys.take_passed()
+    }
+
+    /// Roots the walk at a container's body or a string's payload, in O(1)
+    /// once its document's key table is open. `base_depth` is the depth of
+    /// the wrapper the value nests in.
     #[inline(always)]
     pub(crate) fn root(
         &mut self,
@@ -349,6 +362,7 @@ impl Emitter {
     ) -> Result<(), PositionWidth> {
         let body_end = u32::try_from(source.region.len()).map_err(|_| PositionWidth)?;
         u32::try_from(source.dict.bytes().len()).map_err(|_| PositionWidth)?;
+        self.keys.open(source.dict);
         self.begin(Origin::Tape { opener, body_end }, base_depth);
         Ok(())
     }
@@ -389,9 +403,9 @@ impl Emitter {
         sink: &mut impl EmitSink,
         budget: B,
     ) -> EmitStep {
-        let (top, base_depth) = (self.top, self.base_depth);
-        let mut turn = Turn::new(source, opts, sink, &mut self.parents, top, base_depth, budget);
-        let mut flow = match self.pending {
+        let pending = self.pending;
+        let mut turn = Turn::new(source, opts, sink, self, budget);
+        let mut flow = match pending {
             Pending::Done => return EmitStep::Done,
             Pending::Frame => Flow::Frame,
             Pending::Open(opener) => turn.open_root(opener),
@@ -433,11 +447,12 @@ impl Emitter {
             }
         };
         turn.check(end);
+        let (top, owed) = (turn.top, turn.owed);
         #[cfg(any(test, fuzzing))]
         {
-            self.examined = turn.examined;
+            let examined = turn.examined;
+            self.examined = examined;
         }
-        let (top, owed) = (turn.top, turn.owed);
         match end {
             EmitStep::Done => self.pending = Pending::Done,
             EmitStep::Yield => {
@@ -458,6 +473,7 @@ struct Turn<'a, 'e, S, B> {
     opts: &'e SerializeOpts<'e>,
     sink: &'e mut S,
     parents: &'e mut Vec<WalkFrame>,
+    keys: &'e KeyTable,
     base_depth: usize,
     top: WalkFrame,
     budget: B,
@@ -478,18 +494,18 @@ impl<'a, 'e, S: EmitSink, B: Budget> Turn<'a, 'e, S, B> {
         source: TapeSource<'a>,
         opts: &'e SerializeOpts<'e>,
         sink: &'e mut S,
-        parents: &'e mut Vec<WalkFrame>,
-        top: WalkFrame,
-        base_depth: usize,
+        walk: &'e mut Emitter,
         budget: B,
     ) -> Self {
+        let Emitter { parents, keys, top, base_depth, .. } = walk;
         Turn {
             source,
             opts,
             sink,
             parents,
-            top,
-            base_depth,
+            keys,
+            top: *top,
+            base_depth: *base_depth,
             budget,
             written: 0,
             visited: 0,
@@ -661,17 +677,20 @@ impl<'a, 'e, S: EmitSink, B: Budget> Turn<'a, 'e, S, B> {
     #[inline(always)]
     fn key(&mut self) {
         let off = wide(self.top.off);
-        let (key, value_at) = key_at(self.source.region, self.source.dict, off);
+        let (key, value_at) = key_token(self.source.region, off);
         self.top.off = narrow(value_at);
         self.put_byte(b'"');
         self.string = match key {
-            KeyAt::Body { start, end } => StrAt::new(Span::Region, start, end, Role::Key),
+            KeyToken::Body { start, end } => StrAt::new(Span::Region, start, end, Role::Key),
             // Planted: a tabled key is read from the region, where only
             // its three-byte reference lies.
-            KeyAt::Dict { .. } if cfg!(inf_canary_ser_key_in_region) => {
+            KeyToken::Tabled { .. } if cfg!(inf_canary_ser_key_in_region) => {
                 StrAt::new(Span::Region, off, value_at, Role::Key)
             }
-            KeyAt::Dict { start, end } => StrAt::new(Span::Dict, start, end, Role::Key),
+            KeyToken::Tabled { id } => {
+                let (start, end) = self.keys.span(self.source.dict, id);
+                StrAt::new(Span::Dict, start, end, Role::Key)
+            }
         };
     }
 

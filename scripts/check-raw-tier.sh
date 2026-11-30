@@ -75,8 +75,10 @@ ALLOWED = {
     # the compare of the bytes it charged
     "merge.rs::copy", "merge.rs::unchanged", "merge.rs::enter", "merge.rs::index_of",
     "merge.rs::target_step", "merge.rs::patch_step",
-    # the walk's key search, charged, and the re-run's identities, O(1)
-    "path/eval.rs::select_child", "path/eval.rs::assert_same_values",
+    # the walk's key search and its values past unread keys, charged, and the
+    # re-run's identities, O(1)
+    "path/eval.rs::select_child", "path/eval.rs::next_value",
+    "path/eval.rs::assert_same_values",
 }
 # `impl StrSink` by file: the encoder's, and one test's.
 SINKS = {"crates/inf-store/src/index_key.rs": "IndexKeySink",

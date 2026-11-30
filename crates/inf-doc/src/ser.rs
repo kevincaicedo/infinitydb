@@ -72,7 +72,7 @@ use core::num::NonZeroU32;
 use crate::apply::Number;
 use crate::cursor::{ArrCursor, ArrEntries, DocValue, MatchValue, ObjCursor, ObjEntries};
 use crate::limits::{ESCAPE_BYTES_MAX, I64_TEXT_BYTES_MAX};
-use crate::path::{EntryMeter, blocks_of};
+use crate::path::{EntryMeter, blocks_of, table_charge};
 use crate::tape::{Dict, TapeDoc};
 
 #[allow(clippy::disallowed_methods, reason = "raw: an owned document, under its own step budget")]
@@ -222,7 +222,8 @@ pub fn serialize_into(doc: &TapeDoc<'_>, opts: &SerializeOpts<'_>, out: &mut Vec
 /// charged. The prefix ends at most
 /// [`EMIT_OVERSHOOT_BYTES_MAX`](crate::limits::EMIT_OVERSHOOT_BYTES_MAX)
 /// past where it stopped: one escape sequence or one number, boolean or
-/// `null` token, never a string or a separator.
+/// `null` token, never a string or a separator. An interned value's key
+/// table is read once ahead of its text and charged with it (ADR-0038 D5).
 pub fn serialize_into_bounded(
     value: MatchValue<'_>,
     opts: &SerializeOpts<'_>,
@@ -233,25 +234,33 @@ pub fn serialize_into_bounded(
     charged(out, limit, meter, |out, stop| {
         let mut emitter = Emitter::new();
         value_text::<true>(&mut emitter, value.raw(), opts, opts.is_compact(), 0, out, stop)?;
-        check::<true>(out, stop)
+        check::<true>(out, stop)?;
+        Ok(emitter.take_table_passed())
     })
 }
 
 /// One bounded write: it stops at the caller's `limit`, or at the last byte
-/// `meter` can pay for when that is nearer, and what it wrote is charged.
+/// `meter` can pay for when that is nearer, and what it wrote is charged,
+/// with the key-table entries it says it passed.
 #[inline(always)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "bound: a buffer's blocks are under 2^58, and each of a reply's values, fewer than \
+              2^32, opens a table of at most 2^16 entries"
+)]
 fn charged(
     out: &mut Vec<u8>,
     limit: usize,
     meter: &mut EntryMeter,
-    write: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), ReplyTooLarge>,
+    write: impl FnOnce(&mut Vec<u8>, usize) -> Result<u64, ReplyTooLarge>,
 ) -> Result<(), SerializeStop> {
     let begin = out.len();
     let paid_to = meter.reach_end(begin);
     match write(out, limit.min(paid_to)) {
-        Ok(()) => {
+        Ok(table_passed) => {
             let written = out.get(begin..).unwrap_or_default();
-            meter.charge(blocks_of(written.len())).map_err(|_| SerializeStop::TooManyEntries)
+            let passed = blocks_of(written.len()) + table_charge(table_passed);
+            meter.charge(passed).map_err(|_| SerializeStop::TooManyEntries)
         }
         Err(refusal) if limit <= paid_to => Err(SerializeStop::TooLarge(refusal)),
         Err(_) => Err(SerializeStop::TooManyEntries),
@@ -285,16 +294,17 @@ pub fn serialize_reply_into_bounded(
     charged(out, limit, meter, |out, stop| reply_text(reply, opts, out, stop))
 }
 
-/// A reply's text. A reply of one value has no wrapper, so it never enters
-/// the wrapper's walk: nothing is stacked for it. Each arm is one call, the
-/// entry's last, so either kind of reply pays for its own walk alone.
+/// A reply's text, and the key-table entries it passed. A reply of one
+/// value has no wrapper, so it never enters the wrapper's walk: nothing is
+/// stacked for it. Each arm is one call, the entry's last, so either kind of
+/// reply pays for its own walk alone.
 #[inline(always)]
 fn reply_text(
     reply: &Reply<'_>,
     opts: &SerializeOpts<'_>,
     out: &mut Vec<u8>,
     limit: usize,
-) -> Result<(), ReplyTooLarge> {
+) -> Result<u64, ReplyTooLarge> {
     match reply {
         Reply::Value(value) => reply_value(value.raw(), opts, out, limit),
         Reply::Array(_) | Reply::Object(_) => reply_walk(reply, opts, out, limit),
@@ -309,11 +319,12 @@ fn reply_value(
     opts: &SerializeOpts<'_>,
     out: &mut Vec<u8>,
     limit: usize,
-) -> Result<(), ReplyTooLarge> {
+) -> Result<u64, ReplyTooLarge> {
     check::<true>(out, limit)?;
     let mut emitter = Emitter::new();
     value_text::<true>(&mut emitter, value, opts, opts.is_compact(), 0, out, limit)?;
-    check::<true>(out, limit)
+    check::<true>(out, limit)?;
+    Ok(emitter.take_table_passed())
 }
 
 /// Canonical mode, over a whole document: compact, fixed number formatting —
@@ -350,7 +361,7 @@ fn reply_walk(
     opts: &SerializeOpts<'_>,
     out: &mut Vec<u8>,
     limit: usize,
-) -> Result<(), ReplyTooLarge> {
+) -> Result<u64, ReplyTooLarge> {
     let compact_mode = opts.is_compact();
     let mut stack: Vec<Wrap<'_, '_>> = Vec::new();
     let mut emitter = Emitter::new();
@@ -377,7 +388,7 @@ fn reply_walk(
         }
         let depth = stack.len();
         let Some(frame) = stack.last_mut() else {
-            return Ok(());
+            return Ok(emitter.take_table_passed());
         };
         let (count, at, closer) = match frame {
             Wrap::Arr { items, at } => (items.len(), at, b']'),

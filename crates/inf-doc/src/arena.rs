@@ -20,7 +20,7 @@ use inf_alloc::arena::{Arena, ArenaAddr};
 use crate::apply::{ApplyError, ApplyOp, Number, ScalarPatch, Unapplied, number_op};
 use crate::build::{BFrame, TapeBuilder};
 use crate::error::DocError;
-use crate::path::{PathProgram, SimpleStep};
+use crate::path::{PathProgram, SearchCharge, SimpleStep};
 use crate::tape::{self, DocStr, TapeDoc};
 
 const TAG_SHIFT: u32 = 60;
@@ -916,6 +916,14 @@ pub(crate) struct ArrRef<'a> {
 
 /// Resolve a ref into a unified cursor value.
 pub(crate) fn deref(arena: &Arena, r: DocRef) -> crate::cursor::DocValue<'_> {
+    deref_inlined(arena, r)
+}
+
+/// [`deref`] for a key search, whose caller keeps the one value it finds: a
+/// call would copy it through the stack at each level of a path. A walk
+/// yields many, and takes the call.
+#[inline(always)]
+fn deref_inlined(arena: &Arena, r: DocRef) -> crate::cursor::DocValue<'_> {
     use crate::cursor::DocValue;
     match r.tag() {
         RefTag::Null => DocValue::Null,
@@ -946,6 +954,12 @@ pub(crate) fn deref(arena: &Arena, r: DocRef) -> crate::cursor::DocValue<'_> {
     }
 }
 
+/// Where an object node's entry `i` lies: its key's slot, then its value's.
+#[inline(always)]
+fn entry_at(i: u32) -> usize {
+    NODE_HDR + i as usize * OBJ_ENTRY
+}
+
 impl<'a> ObjRef<'a> {
     /// Where the container lives (ADR-0217 D5).
     #[cfg(any(debug_assertions, test))]
@@ -965,15 +979,43 @@ impl<'a> ObjRef<'a> {
 
     fn entry(&self, i: u32) -> (DocStr<'a>, crate::cursor::DocValue<'a>) {
         debug_assert!(i < self.count);
-        let bytes = node_len(self.cap, OBJ_ENTRY);
-        let at = NODE_HDR + i as usize * OBJ_ENTRY;
-        let key = read_ref_at(self.arena, self.addr, bytes, at);
-        let val = read_ref_at(self.arena, self.addr, bytes, at + 8);
-        (DocStr::new(str_bytes(self.arena, key)), deref(self.arena, val))
+        (DocStr::new(str_bytes(self.arena, self.key_ref(i))), deref(self.arena, self.value_ref(i)))
+    }
+
+    /// Entry `i`'s key slot.
+    #[inline(always)]
+    fn key_ref(&self, i: u32) -> DocRef {
+        read_ref_at(self.arena, self.addr, node_len(self.cap, OBJ_ENTRY), entry_at(i))
+    }
+
+    /// Entry `i`'s value slot, behind its key's.
+    #[inline(always)]
+    fn value_ref(&self, i: u32) -> DocRef {
+        read_ref_at(self.arena, self.addr, node_len(self.cap, OBJ_ENTRY), entry_at(i) + 8)
     }
 
     pub(crate) fn iter(&self) -> ObjIter<'a> {
         ObjIter { obj: *self, idx: 0 }
+    }
+
+    /// The first entry of `key`, with its ordinal, by the tape arm's rule
+    /// and at its charge. Keys alone are read: the value's slot is read and
+    /// dereferenced once, for the entry found.
+    #[inline]
+    pub(crate) fn find(
+        &self,
+        key: &[u8],
+        charge: &mut SearchCharge,
+    ) -> Option<(u32, crate::cursor::DocValue<'a>)> {
+        for ordinal in 0..self.count {
+            let name = str_bytes(self.arena, self.key_ref(ordinal));
+            let same_length = name.len() == key.len();
+            charge.pass(same_length)?;
+            if same_length && name == key {
+                return Some((ordinal, deref_inlined(self.arena, self.value_ref(ordinal))));
+            }
+        }
+        None
     }
 }
 
@@ -987,12 +1029,26 @@ impl<'a> Iterator for ObjIter<'a> {
     type Item = (DocStr<'a>, crate::cursor::DocValue<'a>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.idx == self.obj.count {
+        self.pass().map(|i| self.obj.entry(i))
+    }
+}
+
+impl<'a> ObjIter<'a> {
+    /// The next entry's value, its key unread.
+    #[inline]
+    pub(crate) fn next_value(&mut self) -> Option<crate::cursor::DocValue<'a>> {
+        self.pass().map(|i| deref(self.obj.arena, self.obj.value_ref(i)))
+    }
+
+    /// The next entry's ordinal, passed.
+    #[inline(always)]
+    fn pass(&mut self) -> Option<u32> {
+        let ordinal = self.idx;
+        if ordinal == self.obj.count {
             return None;
         }
-        let entry = self.obj.entry(self.idx);
         self.idx += 1;
-        Some(entry)
+        Some(ordinal)
     }
 }
 

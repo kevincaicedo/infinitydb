@@ -1749,6 +1749,13 @@ ordered_rows=(
   # turn. Planted, it waits for the release in a loop, so a held control
   # thread holds the cell past its stop deadline.
   "inf_canary_stop_waits_worker crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_NO_EXIT:"
+  # ADR-0038 D5: an interned document's reads walk its key table, each entry charged:
+  # a lookup's needle once, a yielded key's, a reply's one pass. Planted, the table is
+  # walked free, and each charge row of an interned form reads the plain form's count.
+  "inf_canary_table_walk_free crate-test inf-doc/doc-intern-keys test:intern_equiv a_tabled_key_search_is_charged_its_needles_table_walk table entries charged"
+  "inf_canary_table_walk_free crate-test inf-doc/doc-intern-keys test:intern_equiv a_tabled_key_yielded_is_charged_the_table_entries_it_passes table entries charged"
+  "inf_canary_table_walk_free crate-test inf-doc/doc-intern-keys test:intern_equiv a_reply_of_an_interned_value_is_charged_one_pass_of_its_table table entries charged"
+  "inf_canary_table_walk_free crate-test inf-doc/doc-intern-keys test:intern_equiv a_walk_past_tabled_keys_is_charged_its_searches_alone table entries charged"
   # A class handle carries its slab's `SlabInstance`, which `reserve` compares first (ADR-0171
   # A2.1). Planted, the compare is skipped, and another executor's class, built alike, is
   # granted.

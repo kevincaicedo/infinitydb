@@ -24,7 +24,7 @@ pub use eval::{
 };
 #[cfg(not(any(test, fuzzing, feature = "test-support")))]
 pub(crate) use eval::{Located, Matches, eval_located};
-pub(crate) use eval::{append_charge, blocks_of, compare_charge};
+pub(crate) use eval::{SearchCharge, append_charge, blocks_of, compare_charge, table_charge};
 pub(crate) use program::SimpleStep;
 pub use program::{PathProgram, PathStep, PathSteps};
 

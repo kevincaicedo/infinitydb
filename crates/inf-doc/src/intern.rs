@@ -14,6 +14,7 @@
 
 use crate::error::DocError;
 use crate::header::{self, FLAG_INTERNED, HEADER_LEN};
+use crate::path::SearchCharge;
 use crate::tape::{
     self, FIXSTR_BASE, FIXSTR_MAX_LEN, STR24_MIN_LEN, TAG_ARR, TAG_KEYREF, TAG_OBJ, TAG_STR8,
     TAG_STR24, TapeDoc, read_u24,
@@ -48,30 +49,51 @@ pub(crate) fn split_dict(tail: &[u8]) -> Result<(&[u8], &[u8]), DocError> {
     Ok(tail.split_at(off))
 }
 
-/// Resolve id → key bytes against a raw table region. O(id) walk — dicts
-/// are small (a document's distinct repeated keys); the hot lookup path
-/// resolves the *needle* once, then compares ids (ADR-0038 D5).
-pub(crate) fn dict_region_get(dict: &[u8], id: usize) -> Option<&[u8]> {
-    let (start, end) = dict_region_span(dict, id)?;
-    Some(&dict[start..end])
+/// Where a table region's first entry begins: behind the count.
+pub(crate) const TABLE_ENTRIES_AT: usize = 2;
+
+/// The table entry at `off` of a raw table region: where its key lies,
+/// `start..end`, the next entry beginning at `end`.
+#[inline]
+pub(crate) fn table_entry(dict: &[u8], off: usize) -> (usize, usize) {
+    let len = u16::from_le_bytes([dict[off], dict[off + 1]]) as usize;
+    (off + 2, off + 2 + len)
 }
 
-/// Where id's key bytes lie in a raw table region, `start..end`: the
-/// position a serializer keeps across a suspension in place of the borrow.
-/// The same O(id) walk as [`dict_region_get`], which reads through it.
-#[inline]
-pub(crate) fn dict_region_span(dict: &[u8], id: usize) -> Option<(usize, usize)> {
+/// Resolve id → key bytes against a raw table region, for the transforms
+/// and the validator. O(id) walk — dicts are small (a document's distinct
+/// repeated keys); the hot lookup path resolves the *needle* once, then
+/// compares ids (ADR-0038 D5).
+pub(crate) fn dict_region_get(dict: &[u8], id: usize) -> Option<&[u8]> {
     let count = u16::from_le_bytes([*dict.first()?, *dict.get(1)?]) as usize;
     if id >= count {
         return None;
     }
-    let mut off = 2;
+    let mut off = TABLE_ENTRIES_AT;
     for _ in 0..id {
-        let len = u16::from_le_bytes([dict[off], dict[off + 1]]) as usize;
-        off += 2 + len;
+        off = table_entry(dict, off).1;
     }
-    let len = u16::from_le_bytes([dict[off], dict[off + 1]]) as usize;
-    Some((off + 2, off + 2 + len))
+    let (start, end) = table_entry(dict, off);
+    Some(&dict[start..end])
+}
+
+/// Find a key's id in a raw table region: one walk a lookup, on interned
+/// tapes alone. Each entry it passes is charged with its compare; a refused
+/// walk ends.
+pub(crate) fn dict_region_find(dict: &[u8], key: &[u8], charge: &mut SearchCharge) -> Option<u16> {
+    let mut off = TABLE_ENTRIES_AT;
+    let mut id: u16 = 0;
+    while off < dict.len() {
+        let (start, end) = table_entry(dict, off);
+        let same_length = end - start == key.len();
+        charge.pass_table(same_length)?;
+        if same_length && dict[start..end] == *key {
+            return Some(id);
+        }
+        off = end;
+        id += 1;
+    }
+    None
 }
 
 /// The largest intern table the format can name: the table count field
