@@ -1,10 +1,9 @@
 //! The path walk's charges (ADR-0217 D6): every entry a selection passes is
 //! spent from the command's meter, and the one past the ceiling is refused.
 //!
-//! The oracle is a reference walker over the program's own AST and the
-//! document's model: it recurses where the engine keeps frames, and it
-//! shares with the engine only the AST and the limits. The fixed rows are
-//! sized by hand from the charge rule. Each test goes red under
+//! The oracle is the reference walker over the program's own AST and the
+//! document's model, which the `path_program` fuzz target runs too. The fixed
+//! rows are sized by hand from the charge rule. Each test goes red under
 //! `inf_canary_path_meter_off`, which spends nothing.
 #![allow(
     clippy::disallowed_methods,
@@ -24,212 +23,10 @@ use inf_doc::{ArenaDoc, JsonParser, MatchValue, TapeDoc};
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 
-// ---- the reference walker ---------------------------------------------------
+#[path = "../fuzz/oracles/path_walker.rs"]
+mod path_walker;
 
-/// A row of the walk's charge rule, for the engagement check.
-#[derive(Copy, Clone, Debug)]
-enum Row {
-    DescendSelf,
-    DescendChild,
-    AnyChild,
-    UnionMember,
-    KeyFound,
-    KeyAbsent,
-    KeyCompare,
-    IndexFound,
-    IndexAbsent,
-    IndexFromEnd,
-    SliceForward,
-    SliceFromEnd,
-    SliceBackward,
-}
-
-const ROWS: [Row; 13] = [
-    Row::DescendSelf,
-    Row::DescendChild,
-    Row::AnyChild,
-    Row::UnionMember,
-    Row::KeyFound,
-    Row::KeyAbsent,
-    Row::KeyCompare,
-    Row::IndexFound,
-    Row::IndexAbsent,
-    Row::IndexFromEnd,
-    Row::SliceForward,
-    Row::SliceFromEnd,
-    Row::SliceBackward,
-];
-
-/// What a walk charges, in the order it charges it, and what it matches.
-#[derive(Default)]
-struct Walker<'v> {
-    total: u64,
-    /// Each charge, where the test reads them.
-    trace: Option<Vec<u64>>,
-    rows: [u64; ROWS.len()],
-    at: Vec<u32>,
-    matches: Vec<(Vec<u32>, &'v Value)>,
-}
-
-/// Bytes one charge of a compare covers, spelled here from the rule.
-const BLOCK: usize = 64;
-
-impl<'v> Walker<'v> {
-    fn run(program: &PathProgram, root: &'v Value) -> Walker<'v> {
-        let mut walker = Walker::default();
-        walker.walk(&program.decode().segments, root);
-        walker
-    }
-
-    fn charge(&mut self, entries: usize, row: Row) {
-        self.total += entries as u64;
-        if entries > 0 {
-            self.rows[row as usize] += 1;
-        }
-        if let Some(trace) = &mut self.trace {
-            trace.push(entries as u64);
-        }
-    }
-
-    fn walk(&mut self, path: &[Segment], node: &'v Value) {
-        let Some((segment, rest)) = path.split_first() else {
-            self.matches.push((self.at.clone(), node));
-            return;
-        };
-        match segment {
-            Segment::Descend(inner) => self.descend(inner, rest, node),
-            selector => self.select(selector, rest, node),
-        }
-    }
-
-    /// The node itself, then each child the same way.
-    fn descend(&mut self, inner: &Segment, rest: &[Segment], node: &'v Value) {
-        self.charge(1, Row::DescendSelf);
-        self.select(inner, rest, node);
-        for (ord, child) in children(node) {
-            self.charge(1, Row::DescendChild);
-            self.at.push(ord);
-            self.descend(inner, rest, child);
-            self.at.pop();
-        }
-    }
-
-    fn select(&mut self, selector: &Segment, rest: &[Segment], node: &'v Value) {
-        match (selector, node) {
-            (Segment::Child(name), Value::Obj(entries)) => self.key(name, rest, entries),
-            (Segment::ChildAny, _) => {
-                for (ord, child) in children(node) {
-                    self.charge(1, Row::AnyChild);
-                    self.enter(ord as usize, child, rest);
-                }
-            }
-            (Segment::Index(index), Value::Arr(items)) => self.index(*index, rest, items),
-            (Segment::Slice(spec), Value::Arr(items)) => self.slice(spec, rest, items),
-            (Segment::Union(members), _) => {
-                for member in members {
-                    self.charge(1, Row::UnionMember);
-                    let member = match member {
-                        Member::Name(name) => Segment::Child(name.clone()),
-                        Member::Index(index) => Segment::Index(*index),
-                        Member::Slice(spec) => Segment::Slice(*spec),
-                    };
-                    self.select(&member, rest, node);
-                }
-            }
-            (Segment::Descend(_), _) => panic!("the grammar nests no descend"),
-            (Segment::Child(_) | Segment::Index(_) | Segment::Slice(_), _) => {}
-        }
-    }
-
-    fn enter(&mut self, ord: usize, child: &'v Value, rest: &[Segment]) {
-        self.at.push(u32::try_from(ord).expect("a test document"));
-        self.walk(rest, child);
-        self.at.pop();
-    }
-
-    /// One an entry passed, and one more a block past the first for a key of
-    /// the needle's length.
-    fn key(&mut self, name: &[u8], rest: &[Segment], entries: &'v [(String, Value)]) {
-        let blocks = if name.len() > BLOCK { name.len().div_ceil(BLOCK) } else { 1 };
-        let found = entries.iter().position(|(key, _)| key.as_bytes() == name);
-        let passed = found.map_or(entries.len(), |ord| ord + 1);
-        for (key, _) in &entries[..passed] {
-            match key.len() == name.len() {
-                true if blocks > 1 => self.charge(blocks, Row::KeyCompare),
-                _ if found.is_some() => self.charge(1, Row::KeyFound),
-                _ => self.charge(1, Row::KeyAbsent),
-            }
-        }
-        if let Some(ord) = found {
-            self.enter(ord, &entries[ord].1, rest);
-        }
-    }
-
-    fn index(&mut self, index: i64, rest: &[Segment], items: &'v [Value]) {
-        let len = i128::try_from(items.len()).expect("a length");
-        let mut ordinal = i128::from(index);
-        if index < 0 {
-            self.charge(items.len(), Row::IndexFromEnd);
-            ordinal += len;
-            if ordinal < 0 {
-                return;
-            }
-        }
-        if ordinal >= len {
-            self.charge(items.len(), Row::IndexAbsent);
-            return;
-        }
-        let ord = usize::try_from(ordinal).expect("in the array");
-        self.charge(ord + 1, Row::IndexFound);
-        self.enter(ord, &items[ord], rest);
-    }
-
-    fn slice(&mut self, spec: &SliceSpec, rest: &[Segment], items: &'v [Value]) {
-        let len = i128::try_from(items.len()).expect("a length");
-        let step = i128::from(spec.step.unwrap_or(1));
-        let bound = |bound: Option<i64>| {
-            let bound = i128::from(bound?);
-            Some(if bound < 0 { bound + len } else { bound })
-        };
-        let negative = |bound: Option<i64>| bound.is_some_and(|bound| bound < 0);
-        if step < 0 {
-            self.charge(items.len(), Row::SliceBackward);
-            let mut at = bound(spec.start).unwrap_or(len - 1).clamp(-1, len - 1);
-            let stop = bound(spec.end).unwrap_or(-1).clamp(-1, len - 1);
-            while at > stop {
-                let ord = usize::try_from(at).expect("in the array");
-                self.charge(ord + 1, Row::SliceBackward);
-                self.enter(ord, &items[ord], rest);
-                at += step;
-            }
-            return;
-        }
-        if negative(spec.start) || negative(spec.end) {
-            self.charge(items.len(), Row::SliceFromEnd);
-        }
-        let start = bound(spec.start).unwrap_or(0).max(0);
-        let stop = bound(spec.end).unwrap_or(len).clamp(0, len);
-        for (ord, item) in items.iter().enumerate() {
-            let at = i128::try_from(ord).expect("an ordinal");
-            if at >= stop {
-                return;
-            }
-            self.charge(1, Row::SliceForward);
-            if at >= start && (at - start) % step == 0 {
-                self.enter(ord, item, rest);
-            }
-        }
-    }
-}
-
-fn children(node: &Value) -> Vec<(u32, &Value)> {
-    let values: Vec<&Value> = match node {
-        Value::Obj(entries) => entries.iter().map(|(_, value)| value).collect(),
-        Value::Arr(items) => items.iter().collect(),
-        Value::Null | Value::Bool(_) | Value::I64(_) | Value::F64(_) | Value::Str(_) => Vec::new(),
-    };
-    (0u32..).zip(values).collect()
-}
+use path_walker::{BLOCK, ROWS, Walker};
 
 // ---- harness ----------------------------------------------------------------
 
@@ -413,7 +210,7 @@ fn a_walk_spends_what_the_reference_walker_charges() {
             let values: Vec<&Value> = walked.values.iter().collect();
             let want: Vec<&Value> = walker.matches.iter().map(|(_, value)| *value).collect();
             prop_assert_eq!(values, want, "the {}'s values", form);
-            prop_assert_eq!(walked.spent, walker.total, "the {}'s entries charged", form);
+            prop_assert_eq!(walked.spent, walker.spent, "the {}'s entries charged", form);
         }
         Ok(())
     });
@@ -550,7 +347,7 @@ fn nested_descends_over_a_deep_chain_spend_the_walkers_count() {
     let value = model::from_tape(&tape);
     for (selectors, charged) in [(5, 2_382_385), (6, 14_555_533)] {
         let program = path(&format!("${}..zz", "..a".repeat(selectors - 1)));
-        assert_eq!(Walker::run(&program, &value).total, charged, "{selectors} selectors: walker");
+        assert_eq!(Walker::run(&program, &value).spent, charged, "{selectors} selectors: walker");
         let root = tape.root();
         let replayed = walk(&program, root, &EntryMeter::replay);
         assert!(replayed.result.is_ok_and(|matches| matches.is_empty()), "replay answers");
@@ -578,25 +375,19 @@ fn a_refused_walk_spends_exactly_the_charges_before_its_refusal() {
     let doc = tape(&json);
     let value = model::from_tape(&TapeDoc::from_bytes(&doc).expect("a valid document"));
     let program = path(&format!("$..['a','{}'][-2:,::-1,-1]", long_key('y')));
-    let mut walker = Walker { trace: Some(Vec::new()), ..Walker::default() };
-    walker.walk(&program.decode().segments, &value);
-    let trace = walker.trace.take().expect("traced");
-    assert!(walker.total > 100, "VACUOUS: {} charges", walker.total);
-    assert!(trace.iter().any(|&charge| charge > 1), "VACUOUS: every charge is one");
-    for limit in 0..=walker.total {
-        let mut spent = 0;
-        for charge in &trace {
-            if spent + charge > limit {
-                break;
-            }
-            spent += charge;
-        }
+    let total = Walker::run(&program, &value).spent;
+    assert!(total > 100, "VACUOUS: {total} charges");
+    let mut stopped_short = false;
+    for limit in 0..=total {
+        let walker = Walker::run_within(&program, &value, limit);
+        assert_eq!(walker.refused, limit < total, "{limit}: the walker");
+        stopped_short |= walker.refused && walker.spent < limit;
         for (form, walked) in walk_both(&program, &doc, || EntryMeter::with_limit(limit)) {
-            let answered = limit == walker.total;
-            assert_eq!(walked.result.is_ok(), answered, "{limit} on the {form}: answered");
-            assert_eq!(walked.spent, spent, "{limit} on the {form}: entries spent");
+            assert_eq!(walked.result.is_ok(), !walker.refused, "{limit} on the {form}: answered");
+            assert_eq!(walked.spent, walker.spent, "{limit} on the {form}: entries spent");
         }
     }
+    assert!(stopped_short, "VACUOUS: every charge is one");
 }
 
 // ---- the rule's fixed rows ----------------------------------------------------
