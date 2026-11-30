@@ -2774,6 +2774,10 @@ root=$(raw_fixture rawunlisted)
 raw_append "$root" crates/inf-doc/src/tape.rs 'pub(crate) fn unlisted(body: &[u8]) -> u8 { body[0] }'
 expect_red_because "raw-tier: an unlisted pub(crate) fn in tape.rs" \
     "\`inf_doc::tape::unlisted\` is a raw-tier function with no" raw_run "$root"
+root=$(raw_fixture rawarray)
+raw_append "$root" crates/inf-doc/src/tape.rs 'pub(crate) fn pair(body: &[u8; 2]) -> [u8; 2] { *body }'
+expect_red_because "raw-tier: an unlisted function of an array type" \
+    "\`inf_doc::tape::pair\` is a raw-tier function with no" raw_run "$root"
 root=$(raw_fixture rawsuper)
 raw_append "$root" crates/inf-doc/src/arena.rs "impl<'a> ObjRef<'a> { pub(super) fn first(&self) -> u32 { self.count } }"
 expect_red_because "raw-tier: an unlisted pub(super) method in arena.rs" \

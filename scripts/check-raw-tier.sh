@@ -158,7 +158,7 @@ def tier_functions(module):
                 scope_error(f"{path}: an unbalanced brace, so the scan lost its place")
             stack.pop()
             header = ""
-        elif ch == ";":
+        elif ch == ";" and not inside_brackets(header):
             tuple_type = re.search(r"\bstruct\s+(\w+)\s*<\s*'[^>]*>\s*\(([^;]*)\)\s*$", header)
             if tuple_type:
                 judge_type(path, header, tuple_type.group(1), tuple_type.group(2),
@@ -169,6 +169,12 @@ def tier_functions(module):
     if stack:
         scope_error(f"{path}: an unbalanced brace, so the scan lost its place")
     return found
+
+
+def inside_brackets(header):
+    """Whether a `;` behind `header` is an array type's or an array's (`[T; N]`),
+    not the end of an item."""
+    return any(header.count(o) > header.count(c) for o, c in ("[]", "()"))
 
 
 def body_of(code, at):
