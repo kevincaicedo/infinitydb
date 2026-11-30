@@ -65,19 +65,6 @@ pub(crate) const FIXINT_MAX: i64 = 127;
 const FIXINT_MIN_TAG: i8 = -32;
 const _: () = assert!(FIXINT_MIN_TAG as i64 == FIXINT_MIN, "the fixint tag floor is FIXINT_MIN");
 
-/// Zigzag map for the `0xA3` i64 varint payload. Shift on the unsigned
-/// re-interpretation: `i64::MIN << 1` would overflow the signed type.
-#[inline]
-pub(crate) fn zigzag(v: i64) -> u64 {
-    (v.cast_unsigned() << 1) ^ (v >> 63).cast_unsigned()
-}
-
-#[inline]
-pub(crate) fn unzigzag(u: u64) -> i64 {
-    // The low bit selects an all-ones mask: 0 or -1, no overflow to guard.
-    (u >> 1).cast_signed() ^ (u & 1).cast_signed().wrapping_neg()
-}
-
 #[inline]
 #[allow(
     clippy::arithmetic_side_effects,
@@ -853,7 +840,7 @@ fn validate_one<const BOUNDED: bool>(
             // to the varint decoder; both refuse.
             let (raw, used) = varint::decode_u64(&body[off + 1..limit])
                 .ok_or(DocError::NonCanonical("i64 varint"))?;
-            let v = unzigzag(raw);
+            let v = varint::unzigzag(raw);
             if (FIXINT_MIN..=FIXINT_MAX).contains(&v) {
                 return Err(DocError::NonCanonical("fixint-range i64 tag"));
             }
@@ -1048,7 +1035,7 @@ pub(crate) fn value_at(body: &[u8], off: usize) -> (ValueAt, usize) {
         TAG_I64 => {
             let (raw, used) =
                 varint::decode_u64(&body[off + 1..]).expect("validated varint decodes");
-            (ValueAt::I64(unzigzag(raw)), off + 1 + used)
+            (ValueAt::I64(varint::unzigzag(raw)), off + 1 + used)
         }
         TAG_F64 => {
             let bits =
@@ -1337,7 +1324,7 @@ pub(crate) mod frozen {
     use super::{
         DictCheck, FIXINT_MAX, FIXINT_MIN, FIXINT_MIN_TAG, FIXSTR_BASE, STR8_MIN_LEN,
         STR24_MIN_LEN, TAG_ARR, TAG_F64, TAG_FALSE, TAG_I64, TAG_KEYREF, TAG_NULL, TAG_OBJ,
-        TAG_STR8, TAG_STR24, TAG_TRUE, read_u24, unzigzag,
+        TAG_STR8, TAG_STR24, TAG_TRUE, read_u24,
     };
     use crate::error::DocError;
     use crate::limits::DEPTH_MAX;
@@ -1455,7 +1442,7 @@ pub(crate) mod frozen {
                 // to the varint decoder; both refuse.
                 let (raw, used) = varint::decode_u64(&body[off + 1..limit])
                     .ok_or(DocError::NonCanonical("i64 varint"))?;
-                let v = unzigzag(raw);
+                let v = varint::unzigzag(raw);
                 if (FIXINT_MIN..=FIXINT_MAX).contains(&v) {
                     return Err(DocError::NonCanonical("fixint-range i64 tag"));
                 }
@@ -1571,16 +1558,6 @@ mod tests {
         assert_eq!(validate_body(&[TAG_ARR, 2, 0, 0, TAG_NULL], &[]), Err(DocError::BadLength));
     }
 
-    #[test]
-    fn zigzag_covers_the_i64_extremes() {
-        for (v, u) in [(0, 0), (-1, 1), (1, 2), (-2, 3), (i64::MAX, u64::MAX - 1)] {
-            assert_eq!(zigzag(v), u, "zigzag({v})");
-            assert_eq!(unzigzag(u), v, "unzigzag({u})");
-        }
-        assert_eq!(zigzag(i64::MIN), u64::MAX);
-        assert_eq!(unzigzag(u64::MAX), i64::MIN);
-    }
-
     /// The fixint tag band is 0x00..=0x7F and 0xE0..=0xFF (-32..=127).
     #[test]
     fn fixint_tag_band_edges() {
@@ -1624,7 +1601,7 @@ mod tests {
     fn canonicality_rejections() {
         // 0xA3 carrying a fixint-range value.
         let mut b = vec![TAG_I64];
-        inf_foundation::varint::encode_u64(zigzag(5), &mut b);
+        varint::encode_u64(varint::zigzag(5), &mut b);
         assert_eq!(validate_body(&b, &[]), Err(DocError::NonCanonical("fixint-range i64 tag")));
         // str8 under 32 bytes.
         assert_eq!(
