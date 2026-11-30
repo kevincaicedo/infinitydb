@@ -21,11 +21,15 @@ use inf_foundation::KeyHashId;
 use inf_foundation::time::Nanos;
 use inf_log::ckpt::{ICK_BLOCK_ALIGN, ick_file_name, ick_staging_file_name, parse_ick_file_name};
 use inf_log::fs::{SegmentFile, SegmentFs};
-use inf_log::{CkptConfig, IckStream, Lsn, Manifest, SectionLease, SegmentId, StagedAt};
+use inf_log::{CkptConfig, IckStream, Lsn, SectionLease, SegmentId, StagedAt};
 use inf_runtime::{CompletionToken, TokenClass};
 use inf_store::Keyspace;
 
 use crate::durable::ImageEnd;
+
+mod image;
+
+pub(crate) use image::{CoveredImage, NamedImage, PendingImage};
 
 /// Entries pulled from the store per walk call: keeps the byte-budget
 /// overshoot bounded by one call's emissions (the staging buffer absorbs
@@ -524,7 +528,7 @@ impl<F: SegmentFs> CkptCell<F> {
         &mut self,
         st: Box<Streaming<F::File>>,
         unix_now_ms: u64,
-    ) -> io::Result<ImageEnd> {
+    ) -> io::Result<PendingImage> {
         // Release asserts (M2.5-S13): publishing an `.ick` whose bytes are
         // not fsync-durable would let the MANIFEST name a short/torn
         // recovery unit — silent durable corruption. Per-checkpoint, free.
@@ -556,7 +560,7 @@ impl<F: SegmentFs> CkptCell<F> {
         self.stats.last_unix_ms = unix_now_ms;
         self.stats.last_begin_lsn = begin.to_u64();
         self.phase = CkptPhase::Idle;
-        Ok(end)
+        Ok(PendingImage::renamed(id, begin, end))
     }
 
     /// Aborts the in-progress checkpoint (I/O error path): the `.new`
@@ -698,17 +702,6 @@ pub(crate) fn ckpt_token(class: TokenClass, seq: u64) -> CompletionToken {
     CompletionToken::new(class, (seq & 0xFF_FFFF) as u32, (seq >> 24) as u32)
 }
 
-/// A published `.ick` awaiting its MANIFEST (M2-S11): the swap is gated on
-/// `begin_lsn ≤` the durability watermark, so the manifest never names a
-/// recovery unit whose begin marker might not be on disk (ADR-0016 D4's
-/// publication guard, decided in ADR-0017).
-#[derive(Copy, Clone, Debug)]
-pub(crate) struct PendingManifest {
-    ckpt_id: u64,
-    begin_lsn: Lsn,
-    end: ImageEnd,
-}
-
 /// Cumulative manifest/truncation gauges (S21 vocabulary, cell-local).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct ManifestStats {
@@ -737,71 +730,67 @@ pub(crate) const MAX_UNLINKS_PER_SLICE: usize = 2;
 /// burst (L3).
 pub(crate) const MAX_TRUNC_PER_SLICE_ADAPTIVE: usize = 16;
 
-/// Where the recovery-unit transition stands (M2-S11/S12, ADR-0017).
-/// Every fsync-class step rides the driver (`TokenClass::ManifestSync`) —
-/// a device barrier on the loop is exactly the foreground stall the S12
-/// gate forbids; the loop performs only barrier-free metadata ops
-/// (create, page-cache write, rename, unlink). Blocking ops happen in
-/// MAINTAIN slices; REAP completions only flip phases.
-/// MAINTAIN slices between retry attempts of an aborted MANIFEST swap
-/// (M2-S20): bounds per-fault log lines and file ops while a persistent
-/// error lasts; one slice per loop iteration makes this milliseconds.
+/// MAINTAIN slices before a failed step of the swap is tried again: it bounds
+/// log lines and file operations while an error persists, and one slice a loop
+/// iteration makes it milliseconds (ADR-0221 D4).
 pub(crate) const RETRY_BACKOFF_SLICES: u32 = 64;
 
+/// Where the recovery-unit transition stands (ADR-0221 D4, D15). Every
+/// fsync-class step rides the driver (`TokenClass::ManifestSync`): a device
+/// barrier on the loop is the foreground stall the swap may not cause. The
+/// loop performs barrier-free metadata operations (create, page-cache write,
+/// rename, unlink), in MAINTAIN slices; REAP completions only flip phases.
+///
+/// Each phase holds the receipt its next step takes, so no step is resumed
+/// past a barrier that never landed.
 pub(crate) enum SwapPhase<File: SegmentFile> {
-    /// An aborted swap waiting out its retry backoff (M2-S20, ADR-0021
-    /// D6): the pending recovery-unit transition is retried — "the swap
-    /// succeeds once the fault clears" (the S16 sync-tier semantic,
-    /// honored on the reactor tier) — so `INF.CKPT WAIT` cannot hang on
-    /// a counted abort. Backoff keeps a persistent fault from spamming
-    /// one attempt per MAINTAIN slice.
-    Backoff {
-        pending: PendingManifest,
+    Idle,
+    /// The `.ick` is renamed and its directory's barrier not asked: the
+    /// directory is opened once `slices` have passed. One that cannot be
+    /// opened asked no barrier, so the image stays and it is opened again.
+    IckDirOwed {
+        image: PendingImage,
         slices: u32,
     },
-    Idle,
-    /// `.ick` renamed by the checkpoint driver; its ckpt-dir fsync is not
-    /// yet queued (queued next MAINTAIN slice).
-    IckDirPending {
-        pending: PendingManifest,
-    },
-    /// ckpt-dir fsync in flight — the `.ick` name is being made durable.
+    /// That barrier in flight.
     IckDirQueued {
-        pending: PendingManifest,
+        image: PendingImage,
         /// Keeps the dir fd alive for the driver op (never read).
         #[allow(dead_code)]
         dir: File,
     },
-    /// `.ick` durably named; waiting for the log to be durable through the
-    /// image's end (ADR-0221 D1).
-    EndWait {
-        pending: PendingManifest,
+    /// The name durable: the gate (ADR-0221 D1).
+    Named {
+        image: NamedImage,
     },
     /// `MANIFEST.new` written; its fdatasync in flight.
     StageQueued {
-        pending: PendingManifest,
-        manifest: Manifest,
+        image: CoveredImage,
         #[allow(dead_code)]
         file: File,
     },
     /// Staging durable; rename + dir-fsync queue next MAINTAIN slice.
     StageSynced {
-        pending: PendingManifest,
-        manifest: Manifest,
+        image: CoveredImage,
     },
     /// Renamed onto `MANIFEST`; the commit dir-fsync in flight.
     DirQueued {
-        pending: PendingManifest,
-        manifest: Manifest,
+        image: CoveredImage,
         #[allow(dead_code)]
         dir: File,
     },
     /// Dir-fsync landed — commit (floor advance + GC) next slice.
     DirSynced {
-        manifest: Manifest,
+        image: CoveredImage,
     },
-    /// An in-flight step failed; clean up next slice (old unit kept).
-    Failed,
+    /// A step after the gate failed: it is staged, renamed and synced anew
+    /// once `slices` have passed, so `INF.CKPT WAIT` is answered when the
+    /// fault clears (ADR-0021 D6). The gate is not asked again: what the log
+    /// is durable through never falls.
+    Backoff {
+        image: CoveredImage,
+        slices: u32,
+    },
 }
 
 /// Per-cell MANIFEST + truncation driver (M2-S11, ADR-0017). Owns the
@@ -886,13 +875,12 @@ impl<F: SegmentFs> ManifestCell<F> {
 
     /// The checkpoint driver renamed `ckpt-N.ick`: begin the transition
     /// (its dir-fsync queues on the next MAINTAIN slice).
-    pub fn note_published_ick(&mut self, ckpt_id: u64, begin_lsn: Lsn, end: ImageEnd, epoch: u64) {
+    pub fn note_published_ick(&mut self, image: PendingImage, epoch: u64) {
         // Release assert (M2.5-S13): a second swap while one is in flight
         // would drop the first's image and its epoch. Per-checkpoint, free.
         assert!(self.idle(), "one recovery-unit transition in flight");
         self.pending_epoch = epoch;
-        let pending = PendingManifest { ckpt_id, begin_lsn, end };
-        self.phase = SwapPhase::IckDirPending { pending };
+        self.phase = SwapPhase::IckDirOwed { image, slices: 0 };
     }
 
     /// The owning cell (the control-board slot index — M2-S20).
@@ -911,27 +899,23 @@ impl<F: SegmentFs> ManifestCell<F> {
     /// flip only; the follow-up metadata ops run in the next MAINTAIN
     /// slice, never on the completion path).
     pub fn on_synced(&mut self) {
-        self.phase = match std::mem::replace(&mut self.phase, SwapPhase::Failed) {
-            SwapPhase::IckDirQueued { pending, .. } => SwapPhase::EndWait { pending },
-            SwapPhase::StageQueued { pending, manifest, .. } => {
-                SwapPhase::StageSynced { pending, manifest }
-            }
-            SwapPhase::DirQueued { manifest, .. } => SwapPhase::DirSynced { manifest },
-            other @ (SwapPhase::Backoff { .. }
+        self.phase = match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
+            SwapPhase::IckDirQueued { image, .. } => SwapPhase::Named { image: image.named() },
+            SwapPhase::StageQueued { image, .. } => SwapPhase::StageSynced { image },
+            SwapPhase::DirQueued { image, .. } => SwapPhase::DirSynced { image },
+            SwapPhase::Backoff { .. }
             | SwapPhase::Idle
-            | SwapPhase::IckDirPending { .. }
-            | SwapPhase::EndWait { .. }
+            | SwapPhase::IckDirOwed { .. }
+            | SwapPhase::Named { .. }
             | SwapPhase::StageSynced { .. }
-            | SwapPhase::DirSynced { .. }
-            | SwapPhase::Failed) => {
-                let _ = other;
+            | SwapPhase::DirSynced { .. } => {
                 panic!("ManifestSync completion with no barrier in flight")
             }
         };
     }
 
     /// REAP: a `ManifestSync` barrier failed — old recovery unit kept,
-    /// cleanup next slice (the checkpoint-abort class, ADR-0017).
+    /// cleanup next slice (the checkpoint-abort class, ADR-0221 D4).
     pub fn on_sync_error(&mut self, errno: i32) {
         eprintln!(
             "cell {}: MANIFEST-swap barrier failed (errno {errno}; old recovery unit kept, \
@@ -939,22 +923,21 @@ impl<F: SegmentFs> ManifestCell<F> {
             self.cell
         );
         self.stats.aborted += 1;
-        let pending = match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
-            SwapPhase::IckDirQueued { pending, .. }
-            | SwapPhase::StageQueued { pending, .. }
-            | SwapPhase::DirQueued { pending, .. } => pending,
-            other @ (SwapPhase::Backoff { .. }
+        let slices = RETRY_BACKOFF_SLICES;
+        self.phase = match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
+            SwapPhase::IckDirQueued { image, .. } => SwapPhase::IckDirOwed { image, slices },
+            SwapPhase::StageQueued { image, .. } | SwapPhase::DirQueued { image, .. } => {
+                SwapPhase::Backoff { image, slices }
+            }
+            SwapPhase::Backoff { .. }
             | SwapPhase::Idle
-            | SwapPhase::IckDirPending { .. }
-            | SwapPhase::EndWait { .. }
+            | SwapPhase::IckDirOwed { .. }
+            | SwapPhase::Named { .. }
             | SwapPhase::StageSynced { .. }
-            | SwapPhase::DirSynced { .. }
-            | SwapPhase::Failed) => {
-                let _ = other;
+            | SwapPhase::DirSynced { .. } => {
                 panic!("ManifestSync error with no barrier in flight")
             }
         };
-        self.phase = SwapPhase::Backoff { pending, slices: RETRY_BACKOFF_SLICES };
     }
 
     fn next_token(&mut self) -> inf_runtime::CompletionToken {
@@ -974,166 +957,28 @@ impl<F: SegmentFs> ManifestCell<F> {
         ks: &mut Keyspace,
         tier: Option<&mut crate::tier_cell::TierCell<F>>,
     ) -> u32 {
-        let mut tier = tier;
         match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
             SwapPhase::Idle => 0,
-            SwapPhase::Backoff { pending, slices } => {
-                self.phase = if slices == 0 {
-                    // Retry: the gate re-checks (already satisfied) and
-                    // re-stages — stale `.new` debris is unlinked there.
-                    SwapPhase::EndWait { pending }
-                } else {
-                    SwapPhase::Backoff { pending, slices: slices - 1 }
-                };
+            SwapPhase::IckDirOwed { image, slices: 0 } => self.sync_ick_dir(cx, image),
+            SwapPhase::IckDirOwed { image, slices } => {
+                self.phase = SwapPhase::IckDirOwed { image, slices: slices - 1 };
                 0
             }
-            SwapPhase::Failed => {
-                // Debris (.new staging) is cleared by the next attempt's
-                // stale-staging unlink or boot GC; count and go idle.
-                let _ = self
-                    .fs
-                    .remove_file(&self.shard_dir.join(inf_log::manifest::MANIFEST_STAGING_FILE));
-                self.stats.aborted += 1;
-                1
-            }
-            SwapPhase::IckDirPending { pending } => match self.fs.open_dir(&self.ckpt_dir) {
-                Ok(dir) => {
-                    let fd = dir.raw_fd().expect("std tier has fds");
-                    let token = self.next_token();
-                    self.stats.syncs_issued += 1;
-                    cx.push(inf_runtime::IoOp::Fdatasync { fd, token });
-                    self.phase = SwapPhase::IckDirQueued { pending, dir };
-                    1
-                }
-                Err(err) => {
-                    eprintln!(
-                        "cell {}: ckpt-dir open failed ({err}); retrying after backoff",
-                        self.cell
-                    );
-                    self.stats.aborted += 1;
-                    self.phase = SwapPhase::Backoff { pending, slices: RETRY_BACKOFF_SLICES };
-                    1
+            SwapPhase::Named { image } => match image.cover(durable_seq) {
+                Ok(image) => self.stage(cx, image, active, ks, tier),
+                Err(image) => {
+                    self.phase = SwapPhase::Named { image };
+                    0
                 }
             },
-            SwapPhase::EndWait { pending } => {
-                if !pending.end.covered_by(durable_seq) {
-                    self.phase = SwapPhase::EndWait { pending };
-                    return 0;
-                }
-                // Stage MANIFEST.new: unlink debris, create (no barrier),
-                // page-cache write, then the driver fdatasync.
-                let staged = self.shard_dir.join(inf_log::manifest::MANIFEST_STAGING_FILE);
-                match self.fs.remove_file(&staged) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => {
-                        eprintln!(
-                            "cell {}: stale MANIFEST.new unlink failed ({err}); retrying",
-                            self.cell
-                        );
-                        self.stats.aborted += 1;
-                        self.phase = SwapPhase::Backoff { pending, slices: RETRY_BACKOFF_SLICES };
-                        return 1;
-                    }
-                }
-                let floor = pending.begin_lsn.segment;
-                // Tier sections (M4-S26; ADR-0057 D5): one per tiered
-                // namespace — retiring files excluded (ADR-0059 D3/D5,
-                // the walk that fed this swap emitted no reference into
-                // them). Encoding stays epoch 1 when the set is empty.
-                let mut tiers = Vec::new();
-                if let Some(tc) = tier.as_deref_mut() {
-                    for t in tc.live() {
-                        if let Some(table) = ks.tiered_store(t.ns) {
-                            tiers.push(table.tier_manifest(t.ns.0, &t.flush));
-                        }
-                    }
-                }
-                let manifest = Manifest {
-                    ckpt_id: pending.ckpt_id,
-                    begin_lsn: pending.begin_lsn,
-                    segments: (floor.0..=active.0).map(SegmentId).collect(),
-                    tiers,
-                    key_hash_id: self.key_hash_id,
-                };
-                let staged_write = self.fs.create_meta(&staged).and_then(|mut file| {
-                    let envelope = inf_log::manifest_envelope(&manifest);
-                    file.write_at(0, &envelope)?;
-                    Ok((file, envelope.len() as u64))
-                });
-                match staged_write {
-                    Ok((file, bytes)) => {
-                        let fd = file.raw_fd().expect("std tier has fds");
-                        let token = self.next_token();
-                        self.stats.bytes_written += bytes;
-                        self.stats.syncs_issued += 1;
-                        cx.push(inf_runtime::IoOp::Fdatasync { fd, token });
-                        self.phase = SwapPhase::StageQueued { pending, manifest, file };
-                        3
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "cell {}: MANIFEST staging failed ({err}; old recovery unit kept, \
-                             retrying after backoff)",
-                            self.cell
-                        );
-                        self.stats.aborted += 1;
-                        self.phase = SwapPhase::Backoff { pending, slices: RETRY_BACKOFF_SLICES };
-                        1
-                    }
-                }
+            SwapPhase::Backoff { image, slices: 0 } => self.stage(cx, image, active, ks, tier),
+            SwapPhase::Backoff { image, slices } => {
+                self.phase = SwapPhase::Backoff { image, slices: slices - 1 };
+                0
             }
-            SwapPhase::StageSynced { pending, manifest } => {
-                // The commit point once durable: rename (barrier-free),
-                // then the shard-dir fsync through the driver. The named
-                // `manifest_rename_fail` point fires here on the reactor
-                // tier (same semantic as the sync-tier envelope step 5 —
-                // the dir_fsync_fail multi-site precedent; ADR-0021 D6).
-                let staged = self.shard_dir.join(inf_log::manifest::MANIFEST_STAGING_FILE);
-                let committed = self.shard_dir.join(inf_log::manifest::MANIFEST_FILE);
-                let renamed = if inf_foundation::fault::fire(inf_log::fault::MANIFEST_RENAME_FAIL) {
-                    Err(io::Error::other("injected fault: manifest_rename_fail"))
-                } else {
-                    self.fs
-                        .rename(&staged, &committed)
-                        .and_then(|()| self.fs.open_dir(&self.shard_dir))
-                };
-                match renamed {
-                    Ok(dir) => {
-                        let fd = dir.raw_fd().expect("std tier has fds");
-                        let token = self.next_token();
-                        self.stats.syncs_issued += 1;
-                        cx.push(inf_runtime::IoOp::Fdatasync { fd, token });
-                        self.phase = SwapPhase::DirQueued { pending, manifest, dir };
-                        2
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "cell {}: MANIFEST rename/dir-open failed ({err}; old recovery unit \
-                             kept, retrying after backoff)",
-                            self.cell
-                        );
-                        self.stats.aborted += 1;
-                        self.phase = SwapPhase::Backoff { pending, slices: RETRY_BACKOFF_SLICES };
-                        1
-                    }
-                }
-            }
-            SwapPhase::DirSynced { manifest } => {
-                // Commit: the new recovery unit is fully durable. Files
-                // this swap's checkpoint retired are now unreferenced by
-                // every durable artifact — commit their retirement: each
-                // joins its namespace's retirement list, which the walk
-                // hands to the control thread's worker once no cold read
-                // is pinned on it (ADR-0059 D3 phases 2-3, ADR-0156 D1).
-                if let Some(tc) = tier {
-                    tc.commit_retirement(ks);
-                }
-                self.floor = Some(manifest.floor());
-                self.named_ckpt = Some(manifest.ckpt_id);
-                self.stats.published += 1;
-                self.just_published = Some((self.pending_epoch, manifest.ckpt_id));
-                self.fill_gc_queue();
+            SwapPhase::StageSynced { image } => self.rename_staged(cx, image),
+            SwapPhase::DirSynced { image } => {
+                self.commit(&image, ks, tier);
                 1
             }
             in_flight @ (SwapPhase::IckDirQueued { .. }
@@ -1143,6 +988,139 @@ impl<F: SegmentFs> ManifestCell<F> {
                 0
             }
         }
+    }
+
+    /// A step of the swap failed with no barrier asked: counted, and tried
+    /// again at `phase` after its back-off.
+    fn step_failed(&mut self, what: &str, err: &io::Error, phase: SwapPhase<F::File>) -> u32 {
+        eprintln!(
+            "cell {}: {what} failed ({err}; old recovery unit kept, retrying after backoff)",
+            self.cell
+        );
+        self.stats.aborted += 1;
+        self.phase = phase;
+        1
+    }
+
+    /// The `.ick`'s directory, opened, and its barrier queued.
+    fn sync_ick_dir(&mut self, cx: &mut inf_runtime::LoopCx<'_>, image: PendingImage) -> u32 {
+        match self.fs.open_dir(&self.ckpt_dir) {
+            Ok(dir) => {
+                let fd = dir.raw_fd().expect("std tier has fds");
+                self.push_barrier(cx, fd);
+                self.phase = SwapPhase::IckDirQueued { image, dir };
+                1
+            }
+            Err(err) => {
+                let owed = SwapPhase::IckDirOwed { image, slices: RETRY_BACKOFF_SLICES };
+                self.step_failed("ckpt-dir open", &err, owed)
+            }
+        }
+    }
+
+    fn push_barrier(&mut self, cx: &mut inf_runtime::LoopCx<'_>, fd: RawFd) {
+        let token = self.next_token();
+        self.stats.syncs_issued += 1;
+        cx.push(inf_runtime::IoOp::Fdatasync { fd, token });
+    }
+
+    /// `MANIFEST.new` staged for a covered image: debris unlinked, created
+    /// (no barrier), page-cache written, its fdatasync queued.
+    fn stage(
+        &mut self,
+        cx: &mut inf_runtime::LoopCx<'_>,
+        image: CoveredImage,
+        active: SegmentId,
+        ks: &Keyspace,
+        tier: Option<&mut crate::tier_cell::TierCell<F>>,
+    ) -> u32 {
+        let staged = self.shard_dir.join(inf_log::manifest::MANIFEST_STAGING_FILE);
+        match self.fs.remove_file(&staged) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                let backoff = SwapPhase::Backoff { image, slices: RETRY_BACKOFF_SLICES };
+                return self.step_failed("stale MANIFEST.new unlink", &err, backoff);
+            }
+        }
+        // Tier sections (M4-S26; ADR-0057 D5): one per tiered namespace —
+        // retiring files excluded (ADR-0059 D3/D5, the walk that fed this
+        // swap emitted no reference into them). Encoding stays epoch 1 when
+        // the set is empty.
+        let mut tiers = Vec::new();
+        if let Some(tc) = tier {
+            for t in tc.live() {
+                if let Some(table) = ks.tiered_store(t.ns) {
+                    tiers.push(table.tier_manifest(t.ns.0, &t.flush));
+                }
+            }
+        }
+        let manifest = image.manifest(active, tiers, self.key_hash_id);
+        let staged_write = self.fs.create_meta(&staged).and_then(|mut file| {
+            let envelope = inf_log::manifest_envelope(&manifest);
+            file.write_at(0, &envelope)?;
+            Ok((file, envelope.len() as u64))
+        });
+        match staged_write {
+            Ok((file, bytes)) => {
+                let fd = file.raw_fd().expect("std tier has fds");
+                self.stats.bytes_written += bytes;
+                self.push_barrier(cx, fd);
+                self.phase = SwapPhase::StageQueued { image, file };
+                3
+            }
+            Err(err) => {
+                let backoff = SwapPhase::Backoff { image, slices: RETRY_BACKOFF_SLICES };
+                self.step_failed("MANIFEST staging", &err, backoff)
+            }
+        }
+    }
+
+    /// The commit point once durable: rename (barrier-free), then the
+    /// shard-dir fsync through the driver. The named `manifest_rename_fail`
+    /// point fires here on the reactor tier (the sync-tier envelope step 5's
+    /// semantic — the `dir_fsync_fail` multi-site precedent; ADR-0021 D6).
+    fn rename_staged(&mut self, cx: &mut inf_runtime::LoopCx<'_>, image: CoveredImage) -> u32 {
+        let staged = self.shard_dir.join(inf_log::manifest::MANIFEST_STAGING_FILE);
+        let committed = self.shard_dir.join(inf_log::manifest::MANIFEST_FILE);
+        let renamed = if inf_foundation::fault::fire(inf_log::fault::MANIFEST_RENAME_FAIL) {
+            Err(io::Error::other("injected fault: manifest_rename_fail"))
+        } else {
+            self.fs.rename(&staged, &committed).and_then(|()| self.fs.open_dir(&self.shard_dir))
+        };
+        match renamed {
+            Ok(dir) => {
+                let fd = dir.raw_fd().expect("std tier has fds");
+                self.push_barrier(cx, fd);
+                self.phase = SwapPhase::DirQueued { image, dir };
+                2
+            }
+            Err(err) => {
+                let backoff = SwapPhase::Backoff { image, slices: RETRY_BACKOFF_SLICES };
+                self.step_failed("MANIFEST rename/dir-open", &err, backoff)
+            }
+        }
+    }
+
+    /// The new recovery unit is fully durable. Files this swap's checkpoint
+    /// retired are now unreferenced by every durable artifact — commit their
+    /// retirement: each joins its namespace's retirement list, which the walk
+    /// hands to the control thread's worker once no cold read is pinned on it
+    /// (ADR-0059 D3 phases 2-3, ADR-0156 D1).
+    fn commit(
+        &mut self,
+        image: &CoveredImage,
+        ks: &mut Keyspace,
+        tier: Option<&mut crate::tier_cell::TierCell<F>>,
+    ) {
+        if let Some(tc) = tier {
+            tc.commit_retirement(ks);
+        }
+        self.floor = Some(image.floor());
+        self.named_ckpt = Some(image.id());
+        self.stats.published += 1;
+        self.just_published = Some((self.pending_epoch, image.id()));
+        self.fill_gc_queue();
     }
 
     /// One dir listing per publish: every `.ick` the new manifest does not

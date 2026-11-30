@@ -391,6 +391,11 @@ fn offer_ckpt_block(
 pub(crate) struct ImageEnd(u64);
 
 impl ImageEnd {
+    #[cfg(test)]
+    pub(crate) fn at(seq: u64) -> ImageEnd {
+        ImageEnd(seq)
+    }
+
     /// Whether a log durable through `durable_seq` completes the image.
     pub(crate) fn covered_by(self, durable_seq: u64) -> bool {
         durable_seq >= self.0
@@ -530,10 +535,10 @@ impl<F: SegmentFs> DurableCell<F> {
             else {
                 unreachable!("matched above")
             };
-            let (id, begin_lsn) = (st.id, st.begin_lsn);
+            let id = st.id;
             let unix_now = anchor.unix_from_internal(cx.now);
             match self.ckpt.publish(st, unix_now) {
-                Ok(end) => {
+                Ok(image) => {
                     // F-L03-04 witness: every tiered table this walk
                     // covered began under `id` (pass 0 owns the pin).
                     let behind = ks
@@ -542,7 +547,7 @@ impl<F: SegmentFs> DurableCell<F> {
                         .count() as u64;
                     self.ckpt.note_walks_behind(behind);
                     let epoch = self.ckpt.epoch_in_flight;
-                    self.manifest.note_published_ick(id, begin_lsn, end, epoch);
+                    self.manifest.note_published_ick(image, epoch);
                 }
                 Err(err) => self.ckpt.abort("publish", &err.to_string()),
             }
