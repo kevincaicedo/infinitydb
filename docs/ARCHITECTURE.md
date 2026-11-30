@@ -1342,9 +1342,16 @@ cell's or a peer's. Pattern subscriptions are kept on the subscriber's cell
 too, and every cell holds a copy of the pattern index: when a cell gains its
 first subscriber to a pattern, or loses its last, it tells every cell. So any
 owner can find the cells with matching pattern subscribers without a global
-table. A `SUBSCRIBE` is confirmed only after these notifications have been
-acknowledged, so once a client sees its confirmation, a `PUBLISH` from any
-cell reaches it. Delivery appends complete RESP messages directly to the
+table. Each subscribe-family command takes effect in one step at its place in
+the pipeline: it runs only when its connection is owed no earlier reply. A
+`SUBSCRIBE` waits until the notifications it sent have been acknowledged, then
+enters the delivery lists and is confirmed in one step, so no push of a
+subscription precedes its confirmation and a later `PUBLISH` reaches it. (A
+subscription to a name another connection of its cell is still waiting on
+sends no notification and does not wait for that one.) An `UNSUBSCRIBE` leaves
+the lists and is confirmed in one step, before its notifications go out. A
+push to a confirmed subscription is written at once, ahead of any later
+command's reply. Delivery appends complete RESP messages directly to the
 subscriber's output, and `client-output-buffer-limit` disconnects
 subscribers that fall too far behind. The registries are `BTreeMap`s, so
 delivery order never depends on a hash seed.
