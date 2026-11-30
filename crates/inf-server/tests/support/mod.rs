@@ -37,6 +37,11 @@ pub fn cfg() -> DurableConfig {
     cfg_with(SegmentConfig { segment_bytes: 1 << 16, ..Default::default() })
 }
 
+/// [`cfg`] beside 128 KiB segments, whose ring takes a frame of 60 KiB.
+pub fn wide_cfg() -> DurableConfig {
+    cfg_with(SegmentConfig { segment_bytes: 1 << 17, ..Default::default() })
+}
+
 /// The fixture's geometry for `segment`: the largest ring it holds, at most
 /// 4 MiB (the harness rule, ADR-0221 D3). A fixture that needs a smaller ring
 /// names its own.
