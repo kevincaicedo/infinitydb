@@ -134,7 +134,10 @@ pub(super) enum ConnSlot {
 pub(super) struct Link {
     pub(super) fd: RawFd,
     /// Staged reply bytes awaiting RESPOND, one reply opened at a time.
-    pub(super) out: ReplyStream,
+    /// Private to this file, so the writers are [`Conn::emit`],
+    /// [`Conn::push`], the stream [`Conn::parse_sink`] lends PARSE, and a
+    /// test's [`Link::test_reply`] (ADR-0218 D1).
+    out: ReplyStream,
     /// One in-flight Send max: two outstanding sends on one socket have no
     /// kernel ordering guarantee. Written only by [`Link::send_issued`] and
     /// [`Link::send_completed`], which store `timeout`'s clock with it.
@@ -154,7 +157,8 @@ pub(super) struct Link {
     /// sequence; the pump emits each right after that publish's count
     /// reply (ADR-0101 D3/D4). Bounded by the in-flight window and empty
     /// for every connection that is not a self-subscribed publisher.
-    pub(super) self_push: Vec<(u64, Vec<u8>)>,
+    /// Written by [`Conn::stash_self_push`].
+    self_push: Vec<(u64, Vec<u8>)>,
 }
 
 impl Link {
@@ -172,6 +176,32 @@ impl Link {
 
     fn bytes(&self) -> usize {
         self.out.capacity() + self.self_push.iter().map(|(_, f)| f.capacity() + 32).sum::<usize>()
+    }
+
+    /// The staged bytes, the ones RESPOND offers next first.
+    pub(super) fn unsent(&self) -> &[u8] {
+        self.out.as_bytes()
+    }
+
+    /// The first `n` staged bytes were offered to a send.
+    pub(super) fn sent(&mut self, n: usize) {
+        self.out.consume(n);
+    }
+
+    /// The staged bytes' count, which the output cap judges.
+    pub(super) fn out_len(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Whether nothing is staged.
+    pub(super) fn out_is_empty(&self) -> bool {
+        self.out.is_empty()
+    }
+
+    /// One staged reply, written outside the pump's order.
+    #[cfg(any(test, inf_canary_closing_slot_sends))]
+    pub(super) fn test_reply(&mut self, proto: Protocol) -> RespWriter<'_> {
+        RespWriter::new(self.out.open(), proto)
     }
 
     /// Whether a send of this slot's bytes is in flight.
@@ -348,6 +378,30 @@ pub(super) enum Emitted {
     Vacant,
 }
 
+/// What a parsing slot's replies are written into.
+pub(super) enum Sink<'a> {
+    /// An open slot's `out`, its pump owing the connection nothing.
+    Out(&'a mut ReplyStream),
+    /// An open slot's pump owes the connection a reply, so PARSE is lent no
+    /// output: what it would write queues behind that reply.
+    Owed,
+    /// A closing or draining parser's recycled sink, discarded at the
+    /// entry's end.
+    Dropped(&'a mut ReplyStream),
+}
+
+/// One inbox entry's parse: the slot's parser and context, the sink, and
+/// what PARSE asks of the slot beside them.
+pub(super) struct ParseTarget<'a> {
+    pub(super) parser: &'a mut ConnParser,
+    pub(super) cx: &'a mut ConnCx,
+    pub(super) sink: Sink<'a>,
+    /// The pump owes the connection a reply, or holds a command of it.
+    pub(super) pump_busy: bool,
+    /// The slot is draining: its entry is counted.
+    pub(super) draining: bool,
+}
+
 /// What a `Peer` run-out found (ADR-0196 D2, A1.1).
 pub(super) enum RunOut {
     /// A take completed since the slot entered its `Peer` state: the
@@ -390,6 +444,103 @@ impl Conn {
                 Emitted::Written
             }
             None => Emitted::Dropped,
+        }
+    }
+
+    /// PARSE's one match on an entry's slot (ADR-0196 D1, D2, A1.1): the
+    /// parser and the sink of a slot that holds one, `None` for a slot that
+    /// releases the entry. An active or half-closed slot lends its `out`
+    /// only while its pump is parked, owing nothing, and its received buffer
+    /// stores `timeout`'s clock (ADR-0193 D2); a closing or draining parser
+    /// renders into a recycled sink, made by `make_sink`.
+    pub(super) fn parse_sink<'a>(
+        &'a mut self,
+        dropped_out: &'a mut Option<ReplyStream>,
+        now: Nanos,
+        make_sink: impl FnOnce() -> ReplyStream,
+    ) -> Option<ParseTarget<'a>> {
+        // Canary: PARSE releases a `Peer` entry unparsed, flushing or closing.
+        #[cfg(inf_canary_closing_inbox_released)]
+        if let ConnSlot::Flushing { .. } | ConnSlot::Closing { .. } = self.slot {
+            return None;
+        }
+        // Canary: PARSE releases a draining `Peer` entry unparsed.
+        #[cfg(inf_canary_draining_releases_held_entry)]
+        if let ConnSlot::Draining { .. } = self.slot {
+            return None;
+        }
+        // While the pump is not parked it owns the connection's order:
+        // every command defers behind what it holds.
+        let pump_busy = !self.pump_parked;
+        let (parser, sink, draining) = match &mut self.slot {
+            ConnSlot::Active { link, parser, .. }
+            | ConnSlot::Flushing {
+                link,
+                stream: PeerStream::Ended { by: ClosedBy::Peer { parser, .. } },
+            } => {
+                link.touch(now);
+                // Canary: the output is lent whatever the pump owes.
+                let lent = !pump_busy || cfg!(inf_canary_parse_reply_around_queue);
+                (parser, if lent { Sink::Out(&mut link.out) } else { Sink::Owed }, false)
+            }
+            ConnSlot::Closing { by: ClosedBy::Peer { parser, .. } } => {
+                (parser, Sink::Dropped(dropped_out.insert(make_sink())), false)
+            }
+            ConnSlot::Draining { by: ClosedBy::Peer { parser, .. } } => {
+                (parser, Sink::Dropped(dropped_out.insert(make_sink())), true)
+            }
+            ConnSlot::Flushing {
+                stream: PeerStream::Open | PeerStream::Ended { by: ClosedBy::Plane },
+                ..
+            }
+            | ConnSlot::Closing { by: ClosedBy::Plane }
+            | ConnSlot::Draining { by: ClosedBy::Plane } => return None,
+        };
+        Some(ParseTarget { parser, cx: &mut self.cx, sink, pump_busy, draining })
+    }
+
+    /// The one push writer (ADR-0218 D1): one frame into an active slot's
+    /// output, at once, whatever reply a later command is owed. Returns the
+    /// link written, whose output cap the caller enforces; a push is written
+    /// into no other state (ADR-0196 D4).
+    pub(super) fn push(
+        &mut self,
+        _: PushTarget<ConnKey>,
+        write: impl FnOnce(&mut ReplyBuf, Protocol),
+    ) -> Option<&mut Link> {
+        let proto = self.cx.proto;
+        match &mut self.slot {
+            ConnSlot::Active { link, .. } => {
+                write(link.out.open(), proto);
+                Some(link)
+            }
+            // Canary: the delivery is written into a flushing slot.
+            #[cfg(inf_canary_flushing_takes_delivery)]
+            ConnSlot::Flushing { link, .. } => {
+                write(link.out.open(), proto);
+                Some(link)
+            }
+            #[cfg(not(inf_canary_flushing_takes_delivery))]
+            ConnSlot::Flushing { .. } => None,
+            ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => None,
+        }
+    }
+
+    /// Stashes the publisher's own frames of remote publish `seq`, which
+    /// the pump emits after that publish's reply (ADR-0101 D3). A slot that
+    /// cannot send gives the frames back.
+    pub(super) fn stash_self_push(
+        &mut self,
+        _: PushTarget<ConnKey>,
+        seq: u64,
+        frames: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        match self.link_mut() {
+            Some(link) => {
+                link.self_push.push((seq, frames));
+                None
+            }
+            None => Some(frames),
         }
     }
 
@@ -514,7 +665,7 @@ impl Conn {
         #[cfg(inf_canary_mark_applied_late)]
         if self.late_mark
             && let ConnSlot::Active { link, .. } = &self.slot
-            && link.out.is_empty()
+            && link.out_is_empty()
             && !link.send_inflight
             && self.pump_parked
         {
@@ -527,7 +678,7 @@ impl Conn {
             PeerStream::Open | PeerStream::Ended { by: ClosedBy::Plane } => true,
             PeerStream::Ended { by: ClosedBy::Peer { .. } } => false,
         };
-        if !no_parser || !link.out.is_empty() || link.send_inflight || !self.pump_parked {
+        if !no_parser || !link.out_is_empty() || link.send_inflight || !self.pump_parked {
             return None;
         }
         let fd = link.fd;

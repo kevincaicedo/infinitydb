@@ -352,6 +352,18 @@ const ENTRY_OVERHEAD: usize = 64;
 /// Per-subscriber / per-cell-counter slot cost inside an entry's vectors.
 const SLOT_OVERHEAD: usize = 8;
 
+/// A connection the delivery lists hold for one name: what a push is
+/// written for (ADR-0218 D1). Its field is this file's, so only the lists'
+/// receiver iterators make one, one a registration.
+#[derive(Debug)]
+pub(crate) struct PushTarget<K>(K);
+
+impl<K: Copy> PushTarget<K> {
+    pub(crate) fn conn(&self) -> K {
+        self.0
+    }
+}
+
 /// One cell's pub/sub registries, generic over the plane's connection key.
 ///
 /// - `chan_conns` / `pat_conns`: this cell's local subscribers (the
@@ -427,17 +439,20 @@ impl<K: Copy + Eq> PubSubCell<K> {
 
     /// Local subscribers of one channel (delivery order = subscription
     /// order). Cloned out so delivery can borrow connections freely.
-    pub(crate) fn channel_conns(&self, channel: &[u8]) -> Vec<K> {
-        self.chan_conns.get(channel).cloned().unwrap_or_default()
+    pub(crate) fn channel_receivers(&self, channel: &[u8]) -> Vec<PushTarget<K>> {
+        self.chan_conns.get(channel).map(|conns| receivers(conns)).unwrap_or_default()
     }
 
     /// Local pattern subscriptions matching `channel`, in pattern
     /// (BTreeMap) order — deterministic delivery order (L7).
-    pub(crate) fn matching_pattern_conns(&self, channel: &[u8]) -> Vec<(Vec<u8>, Vec<K>)> {
+    pub(crate) fn matching_pattern_receivers(
+        &self,
+        channel: &[u8],
+    ) -> Vec<(Vec<u8>, Vec<PushTarget<K>>)> {
         self.pat_conns
             .iter()
             .filter(|(pat, _)| glob_match(pat, channel, false))
-            .map(|(pat, conns)| (pat.clone(), conns.clone()))
+            .map(|(pat, conns)| (pat.clone(), receivers(conns)))
             .collect()
     }
 
@@ -524,6 +539,11 @@ impl<K: Copy + Eq> PubSubCell<K> {
     pub(crate) fn state_bytes(&self) -> usize {
         self.bytes
     }
+}
+
+/// A delivery list's connections as push targets.
+fn receivers<K: Copy>(conns: &[K]) -> Vec<PushTarget<K>> {
+    conns.iter().copied().map(PushTarget).collect()
 }
 
 #[cfg(test)]

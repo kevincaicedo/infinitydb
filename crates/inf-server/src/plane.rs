@@ -100,7 +100,7 @@ mod split;
 pub use conn::OwnedOutcome;
 use conn::{
     CONN_SLOT_CAP, ClosedBy, ConnAdmission, ConnSlab, ConnSlot, Emitted, Idleness, Link,
-    MAXCLIENTS_REFUSAL, OwnedCmd, PeerStream, RecvArm, RunOut, SweepClock,
+    MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, RecvArm, RunOut, Sink, SweepClock,
 };
 use credit::{FanLegs, FanReserve, PlaneFabric, PointOp, PubFanArgv};
 pub use credit::{MeshConfigRefused, checked_mesh_config};
@@ -161,7 +161,7 @@ use crate::exec::{
     TierFlushGauge, execute, execute_slices, stall_request, unavailable_default_allows,
 };
 use crate::limits::ACCEPT_RETRY;
-use crate::pubsub::{self, PubSubCell, SubKind};
+use crate::pubsub::{self, PubSubCell, PushTarget, SubKind};
 use crate::recover::{RecoverPhase, Recovery, RecoveryProgress};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
