@@ -540,9 +540,10 @@ pub static DECLARED: &[Declared] = &[
     ),
     d(
         "JSON.TYPE",
-        Status::Full,
+        Status::Partial,
         "M3",
-        "RESP2/RESP3 type-name vocabulary and frames are exact in the S21 corpus",
+        "RESP2/RESP3 type-name vocabulary and frames are exact in the S21 corpus; past \
+         the family's entry limit it is refused, where RedisJSON answers",
     ),
     d(
         "JSON.NUMINCRBY",
@@ -561,17 +562,18 @@ pub static DECLARED: &[Declared] = &[
     ),
     d(
         "JSON.STRAPPEND",
-        Status::Full,
+        Status::Partial,
         "M3",
         "lengths reported in bytes and the implicit legacy root path match the pinned oracle \
-         (S21 corpus + S22 probes)",
+         (S21 corpus + S22 probes); past the family's entry limit it is refused, where \
+         RedisJSON answers",
     ),
     d(
         "JSON.STRLEN",
-        Status::Full,
+        Status::Partial,
         "M3",
         "lengths reported in bytes, matching the pinned oracle (S21 corpus + S22 multibyte \
-         probe)",
+         probe); past the family's entry limit it is refused, where RedisJSON answers",
     ),
     d(
         "JSON.TOGGLE",
@@ -583,10 +585,11 @@ pub static DECLARED: &[Declared] = &[
     ),
     d(
         "JSON.CLEAR",
-        Status::Full,
+        Status::Partial,
         "M3",
         "already-empty containers and zero numbers skip (uncounted), matching the pinned \
-         oracle (S21 corpus + S22 probe)",
+         oracle (S21 corpus + S22 probe); past the family's entry limit it is refused, where \
+         RedisJSON answers",
     ),
     // ---- M3-S13/S14 · array + object ops, MERGE (ADR-0042). The same S21
     // corpus/allowlist rule applies.
@@ -638,12 +641,19 @@ pub static DECLARED: &[Declared] = &[
     ),
     d(
         "JSON.OBJKEYS",
-        Status::Full,
+        Status::Partial,
         "M3",
         "keys in insertion order, as the pinned RedisJSON returns them (the only order the \
-         format has — ADR-0036); S21 corpus exact",
+         format has — ADR-0036); S21 corpus exact; past the family's entry limit \
+         it is refused, where RedisJSON answers",
     ),
-    d("JSON.OBJLEN", Status::Full, "M3", "S21 RESP2/RESP3 corpus exact"),
+    d(
+        "JSON.OBJLEN",
+        Status::Partial,
+        "M3",
+        "S21 RESP2/RESP3 corpus exact; past the family's entry limit it is refused, where \
+         RedisJSON answers",
+    ),
     d(
         "JSON.MERGE",
         Status::Partial,
@@ -974,7 +984,7 @@ pub fn render() -> String {
     }
     push("### The `JSON.*` family");
     push("");
-    push("What every `JSON.*` command shares; a command's status reads its own differences.");
+    push("What every `JSON.*` command shares, and what makes each `partial` at least.");
     push("");
     for why in json_family_deviations(&refusal) {
         push(&format!("- {why}"));
