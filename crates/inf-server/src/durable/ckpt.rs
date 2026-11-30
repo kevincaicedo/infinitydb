@@ -561,8 +561,8 @@ impl<F: SegmentFs> DurableCell<F> {
         // (ADR-0221 D1), in `manifest_slice`.
         if self.ckpt.finished() {
             if let Some(image) = self.ckpt.publish(anchor.unix_from_internal(cx.now)) {
-                // F-L03-04 witness: every tiered table this walk covered
-                // began under its id (pass 0 owns the pin).
+                // Every tiered table this walk covered began under its id: pass 0
+                // owns the pin.
                 let behind = ks
                     .tiered_namespaces()
                     .filter(|(_, table)| table.walk_ckpt_id().is_some_and(|w| w < image.id()))
