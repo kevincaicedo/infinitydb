@@ -908,63 +908,6 @@ rows=(
   # first met (4 MiB of staging beside 64 KiB segments) is built, and the
   # geometry's own oracle reads the missing refusal.
   "inf_canary_log_geometry_unchecked crate-test inf-log test:geometry segment_below_the_largest_frame_is_refused expected SegmentBelowFrame"
-  # ADR-0221 D1: a MANIFEST names an image once the log is durable through
-  # the image's end. Planted, the end is the begin marker's seq, or the last
-  # seq at the images' end. The footer's own sync outlasts the swap's other
-  # barriers on the held rows, so each form of the loss is red there; the
-  # rows that cut once the log covers the commit stay green.
-  "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_an_image_is_named_once_the_durable_log_completes_it captured past durable"
-  "inf_canary_ckpt_begin_gate crate-test inf-sim lib always_an_image_is_named_once_the_durable_log_completes_it captured past durable"
-  "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_a_loaded_index_is_its_tables captured past durable"
-  "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_a_cold_blob_keeps_its_extent captured past durable"
-  "inf_canary_ckpt_end_at_images crate-test inf-sim lib everysec_held_a_loaded_index_is_its_tables captured past durable"
-  # ADR-0221 D2: the slice that pushes the footer owes the log's sync. Planted,
-  # it owes none and a quiet cell's swap stands until the next tick, a stop's
-  # checkpoint with it.
-  "inf_canary_ckpt_footer_owes_no_sync crate-test inf-sim lib a_quiet_cells_swap_waits_for_no_tick barrier ended the swap"
-  "inf_canary_ckpt_footer_owes_no_sync crate-test inf-sim lib a_stops_checkpoint_waits_for_no_tick barrier ended the stop"
-  # ADR-0221 D4: an attempt that ends before its name is durable hands back
-  # what began it, as that cause. Planted, whatever began it is handed back as
-  # a request; or the rename discharges it, so an abandon finds none.
-  "inf_canary_ckpt_abandon_requests crate-test inf-server lib an_ended_attempt_hands_back_what_began_it the latch, (Interval,"
-  "inf_canary_ckpt_discharge_at_rename crate-test inf-server lib an_ended_attempt_hands_back_what_began_it the latch, (Request, Abandon,"
-  "inf_canary_ckpt_discharge_at_rename crate-test inf-sim lib an_ended_attempts_interval_is_due_still the interval was lost"
-  # ADR-0221 D4: a failed barrier of the `.ick`'s directory is asked no second
-  # time. Planted, it is, and its answer believed: the cut takes the name the
-  # first owed. A directory that cannot be opened asked none: planted, its
-  # refusal abandons the image and the dataset is walked again.
-  "inf_canary_swap_retry_believed crate-test inf-sim lib a_failed_directory_barrier_is_not_believed the boot refused"
-  "inf_canary_ckpt_open_abandons crate-test inf-sim lib a_refused_open_keeps_its_image a second walk"
-  # ADR-0221 D5: the list ends at the durable watermark's segment. Planted, it
-  # runs through the active one, whose name a cut can take, or ends at the
-  # begin's, short of the image's end.
-  "inf_canary_manifest_lists_active crate-test inf-sim lib a_manifest_lists_the_durable_log the boot refused the list"
-  "inf_canary_manifest_lists_begin crate-test inf-sim lib a_manifest_lists_the_durable_log the list ends at"
-  # ADR-0221 D3: the same build, the pool-wait class's ring as large as its
-  # segment. A frame over three quarters of one meets the rotor waiting, and
-  # the rotation makes its own next segment on the append path.
-  "inf_canary_log_geometry_unchecked crate-test inf-sim lib a_frame_of_the_rings_most_strands_no_rotation POOL WAIT STRANDED A ROTATION"
-  # ADR-0221 D3: a tiered write above an empty staging ring is refused.
-  # Planted, `Oversized` answers `Full` to the tiered arms, so each of the
-  # four writers parks on a release that never makes room.
-  "inf_canary_log_oversized_parks crate-test inf-sim lib a_set_above_an_empty_ring_is_refused unanswered: SET of"
-  "inf_canary_log_oversized_parks crate-test inf-sim lib a_shadow_write_above_an_empty_ring_is_refused unanswered: SET of"
-  "inf_canary_log_oversized_parks crate-test inf-sim lib an_append_above_an_empty_ring_is_refused unanswered: APPEND of"
-  "inf_canary_log_oversized_parks crate-test inf-sim lib an_mset_above_an_empty_ring_is_refused_before_its_first_pair unanswered: MSET of"
-  # ADR-0221 D3: an ended attempt's marker begins the next while no record
-  # follows it. Planted, every attempt stages a marker of its own.
-  "inf_canary_ckpt_marker_per_attempt crate-test inf-server lib an_ended_attempts_marker_begins_the_next_until_a_record_follows_it attempt 2"
-  # ADR-0221 D3: nothing is staged past the exhaustion but a begin marker whose
-  # frame has a segment, one a life, behind a ring with room. Planted: the
-  # tiered arms stage on; a document above the ring's estimate reads no space;
-  # each attempt stages a marker; a marker asks the segment alone.
-  "inf_canary_log_writer_ignores_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it tiered SET at the exhaustion answered +OK"
-  "inf_canary_log_doc_skips_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it over the ring's estimate at the exhaustion answered +OK"
-  "inf_canary_ckpt_marker_per_attempt crate-test inf-sim lib a_closed_cell_spends_one_marker_a_life_whatever_its_attempts 1 ended attempts spent 2 markers"
-  "inf_canary_ckpt_marker_skips_ring crate-test inf-sim lib a_begin_waits_for_the_full_buffer_the_exhaustion_is_found_over admission pre-checked: StagingFull"
-  # ADR-0199 D1: the sync due is a coverage target. Planted, a tick over a
-  # covering entry, once counted covered, owes one byte past the queue: the
-  # due a flag kept, which no barrier on a quiet cell discharges.
   "inf_canary_due_outlives_coverage crate-test inf-log lib a_tick_over_a_covering_standalone_owes_nothing a due with nothing to cover outlives every barrier"
   # ADR-0199 D2.4: only coverage that reaches the target discharges it.
   # Planted, the target reads covered while any entry is unfolded, so a
@@ -1344,6 +1287,38 @@ ordered_rows=(
   # The same plant on the shipped classes (ADR-0194 A1): `conn`'s slot at 64 a chunk is past
   # one allocation, so the node's layout refuses its class at boot.
   "inf_canary_chunk_slots_fixed crate-test inf-server lib every_class_registers_at_its_chunk class-refused"
+  # An attempt that ends before its name is durable hands back what began it, as that
+  # cause (ADR-0221 D4). Planted, whatever began it is handed back as a request.
+  "inf_canary_ckpt_abandon_requests crate-test inf-server lib an_ended_attempt_hands_back_what_began_it the latch, (Interval,"
+  # A MANIFEST names an image once the log is durable through the image's end (ADR-0221
+  # D1). Planted, the end is the begin marker's seq. The footer's own sync outlasts the
+  # swap's other barriers on the held rows, so each form of the loss is red there; the
+  # rows that cut once the log covers the commit stay green.
+  "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_an_image_is_named_once_the_durable_log_completes_it captured past durable"
+  "inf_canary_ckpt_begin_gate crate-test inf-sim lib always_an_image_is_named_once_the_durable_log_completes_it captured past durable"
+  "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_a_loaded_index_is_its_tables captured past durable"
+  "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_a_cold_blob_keeps_its_extent captured past durable"
+  # A rename discharges nothing (ADR-0221 D4). Planted, it answers what began the attempt,
+  # and an abandon after it finds none to hand back.
+  "inf_canary_ckpt_discharge_at_rename crate-test inf-server lib an_ended_attempt_hands_back_what_began_it the latch, (Request, Abandon,"
+  "inf_canary_ckpt_discharge_at_rename crate-test inf-sim lib an_ended_attempts_interval_is_due_still the interval was lost"
+  # An image's end is read at its footer's push, behind every phase (ADR-0221 D1).
+  # Planted, it is read at the images' end, ahead of the sidecar's leaves.
+  "inf_canary_ckpt_end_at_images crate-test inf-sim lib everysec_held_a_loaded_index_is_its_tables captured past durable"
+  # The slice that pushes the footer owes the log's sync (ADR-0221 D2). Planted, it owes
+  # none and a quiet cell's swap stands until the next tick, a stop's checkpoint with it.
+  "inf_canary_ckpt_footer_owes_no_sync crate-test inf-sim lib a_quiet_cells_swap_waits_for_no_tick barrier ended the swap"
+  "inf_canary_ckpt_footer_owes_no_sync crate-test inf-sim lib a_stops_checkpoint_waits_for_no_tick barrier ended the stop"
+  # An ended attempt's marker begins the next while no record follows it (ADR-0221 D3).
+  # Planted, every attempt stages a marker of its own.
+  "inf_canary_ckpt_marker_per_attempt crate-test inf-server lib an_ended_attempts_marker_begins_the_next_until_a_record_follows_it attempt 2"
+  "inf_canary_ckpt_marker_per_attempt crate-test inf-sim lib a_closed_cell_spends_one_marker_a_life_whatever_its_attempts 1 ended attempts spent 2 markers"
+  # A marker asks the ring ahead of its frame's segment (ADR-0221 D3). Planted, it asks
+  # the segment alone, and meets a full builder.
+  "inf_canary_ckpt_marker_skips_ring crate-test inf-sim lib a_begin_waits_for_the_full_buffer_the_exhaustion_is_found_over admission pre-checked: StagingFull"
+  # A checkpoint directory that cannot be opened asked no barrier (ADR-0221 D4). Planted,
+  # its refusal abandons the image and the dataset is walked again.
+  "inf_canary_ckpt_open_abandons crate-test inf-sim lib a_refused_open_keeps_its_image a second walk"
   # The checkpoint wait list holds its one key from its build, before the cell serves, its map
   # filled whole at assembly (ADR-0177 D5). Planted, the build holds a second key, past the
   # map's cap of one, and the plane's assembly refuses it.
@@ -1539,11 +1514,33 @@ ordered_rows=(
   # Planted, the drop leaves both: the hold reads it waiting, the routes fill, and a gate of 8
   # answers full.
   "inf_canary_keyed_route_kept_on_drop crate-test inf-runtime lib a_dropped_keyed_wait_leaves_no_route route-kept-on-drop"
+  # A document above the ring's estimate asks the space ahead of its exact check (ADR-0221
+  # D3). Planted, it reads none and is staged past the exhaustion.
+  "inf_canary_log_doc_skips_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it over the ring's estimate at the exhaustion answered +OK"
+  # The boot row skipped (ADR-0221 D3), the pool-wait class's ring as large as its segment.
+  # A frame over three quarters of one meets the rotor waiting, and the rotation makes its
+  # own next segment on the append path.
+  "inf_canary_log_geometry_unchecked crate-test inf-sim lib a_frame_of_the_rings_most_strands_no_rotation POOL WAIT STRANDED A ROTATION"
+  # A tiered write above an empty staging ring is refused (ADR-0221 D3). Planted,
+  # `Oversized` answers `Full` to the tiered arms, so each of the four writers parks on a
+  # release that never makes room.
+  "inf_canary_log_oversized_parks crate-test inf-sim lib a_set_above_an_empty_ring_is_refused unanswered: SET of"
+  "inf_canary_log_oversized_parks crate-test inf-sim lib a_shadow_write_above_an_empty_ring_is_refused unanswered: SET of"
+  "inf_canary_log_oversized_parks crate-test inf-sim lib an_append_above_an_empty_ring_is_refused unanswered: APPEND of"
+  "inf_canary_log_oversized_parks crate-test inf-sim lib an_mset_above_an_empty_ring_is_refused_before_its_first_pair unanswered: MSET of"
+  # Past the exhaustion nothing is staged but a begin marker whose frame has a segment
+  # (ADR-0221 D3). Planted, the tiered arms stage on.
+  "inf_canary_log_writer_ignores_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it tiered SET at the exhaustion answered +OK"
   # MAINTAIN takes a compaction or shadow read only by spending a slot of its class's room, and
   # counts a namespace the room cannot serve (ADR-0177 D2), which no simulated run reaches: every
   # life's census reads the count 0. Planted, the room reads short at every pass, and the
   # namespaces with shadow reads owed are paced.
   "inf_canary_maint_room_short m4-tiered maint-paced"
+  # The list ends at the durable watermark's segment (ADR-0221 D5). Planted, it runs through
+  # the active one, whose name a cut can take.
+  "inf_canary_manifest_lists_active crate-test inf-sim lib a_manifest_lists_the_durable_log the boot refused the list"
+  # The list reaches the image's end (ADR-0221 D5). Planted, it ends at the begin's segment.
+  "inf_canary_manifest_lists_begin crate-test inf-sim lib a_manifest_lists_the_durable_log the list ends at"
   # The plane's mark ends the parser at once (QUIT's rule). Planted, it is a side flag beside a
   # live parser, and a SET reaped after a QUIT, while its +OK is unsent, runs.
   "inf_canary_mark_applied_late crate-test inf-server lib a_set_after_quit_does_not_run post-quit-ran"
@@ -1834,6 +1831,9 @@ ordered_rows=(
   # turn. Planted, it waits for the release in a loop, so a held control
   # thread holds the cell past its stop deadline.
   "inf_canary_stop_waits_worker crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_NO_EXIT:"
+  # A failed barrier of the `.ick`'s directory is asked no second time (ADR-0221 D4).
+  # Planted, it is, and its answer believed: the cut takes the name the first owed.
+  "inf_canary_swap_retry_believed crate-test inf-sim lib a_failed_directory_barrier_is_not_believed the boot refused"
   # ADR-0038 D5: an interned document's reads walk its key table, each entry charged:
   # a lookup's needle once, a yielded key's, a reply's one pass. Planted, the table is
   # walked free, and each charge row of an interned form reads the plain form's count.
