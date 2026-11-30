@@ -2176,6 +2176,114 @@ mod tests {
         assert_eq!(cx.node.log_admission_busy.get(), 1, "the refusal is the staging one");
     }
 
+    /// What `handler` answers behind an earlier reply of its stream, and
+    /// settles to, under a meter of `entries`.
+    fn under_meter(
+        entries: u64,
+        limit: inf_store::ReplyLimit,
+        handler: impl FnOnce(JsonReply<'_, '_>) -> Settled,
+    ) -> (String, Settled) {
+        #[allow(clippy::disallowed_methods, reason = "test-only: a command's meter, lowered")]
+        let meter = EntryMeter::with_limit(entries);
+        let mut out = inf_wire::ReplyStream::new(Vec::new());
+        let settled = {
+            let mut writer = RespWriter::new(out.open(), Protocol::Resp2);
+            writer.simple("EARLIER");
+            handler(JsonReply::open(&mut writer, limit, meter))
+        };
+        (String::from_utf8(out.into_vec()).expect("an ASCII fixture"), settled)
+    }
+
+    /// The whole of a refused command's stream.
+    const SPENT_BEHIND_EARLIER: &str = "+EARLIER\r\n-ERR path examined too many entries\r\n";
+
+    /// ADR-0217 D6: a reply writer the meter stops answers the meter's line
+    /// alone, whatever it had written, and the command counts one refused
+    /// walk. Each command is answered at what its walk and its text come to;
+    /// one entry less pays for the walk and not for the writer's last block.
+    #[test]
+    fn a_reply_writer_the_meter_stops_leaves_its_refusal_alone() {
+        let mut store = CellStore::new(Default::default());
+        let cx = ConnCx::try_default().expect("fixture cache allocation");
+        let now = Nanos::from_millis(1);
+        let key = "k".repeat(1000);
+        let doc = format!(r#"{{"a":1,"{key}":"{}"}}"#, "x".repeat(1000));
+        let set = run(&[b"JSON.SET", b"doc", b"$", doc.as_bytes()], &mut store, &cx, now);
+        assert_eq!(set, b"+OK\r\n");
+        let limit = store.doc_reply_limit();
+        // A reply of one value, of matches in an array, of paths in an object.
+        // `{"a":1,"<1000>":"<1000>"}`: 2,014 bytes, 32 blocks.
+        let whole = 32;
+        for (argv, answered_at) in [
+            (vec![b"JSON.GET".as_slice(), b"doc", b"."], whole),
+            (vec![b"JSON.GET".as_slice(), b"doc", b"$"], whole),
+            (vec![b"JSON.GET".as_slice(), b"doc", b"$", b"$.a"], 1 + whole),
+        ] {
+            let at = |entries: u64, store: &mut CellStore| {
+                under_meter(entries, limit, |reply| get(&argv[..], store, &cx, now, reply))
+            };
+            let (answer, settled) = at(answered_at, &mut store);
+            assert_eq!(settled.verdict(), ReplyVerdict::Served, "{argv:?}: {answer:?}");
+            for entries in [answered_at - 1, answered_at - whole] {
+                let (answer, settled) = at(entries, &mut store);
+                assert_eq!(answer, SPENT_BEHIND_EARLIER, "{argv:?} at {entries}");
+                assert_eq!(settled.verdict(), ReplyVerdict::Declined);
+                assert_eq!(settled.walks_refused(), 1, "{argv:?}");
+            }
+        }
+        // The length's 2 entries, each key's entry and its copy: 1 block and
+        // 16. The second key's copy is refused behind a header and a key.
+        let argv: [&[u8]; 3] = [b"JSON.OBJKEYS", b"doc", b"$"];
+        let at = |entries: u64, store: &mut CellStore| {
+            under_meter(entries, limit, |reply| obj_keys(&argv[..], store, &cx, now, reply))
+        };
+        let answered_at = 2 + (1 + 1) + (1 + 16);
+        let (answer, settled) = at(answered_at, &mut store);
+        assert_eq!(settled.verdict(), ReplyVerdict::Served);
+        assert_eq!(answer, format!("+EARLIER\r\n*1\r\n*2\r\n$1\r\na\r\n$1000\r\n{key}\r\n"));
+        for entries in [answered_at - 1, answered_at - 16] {
+            let (answer, settled) = at(entries, &mut store);
+            assert_eq!(answer, SPENT_BEHIND_EARLIER, "OBJKEYS at {entries}");
+            assert_eq!(settled.walks_refused(), 1);
+        }
+    }
+
+    /// ADR-0217 I4: a pop whose reply the meter stops is refused before its
+    /// commit: no reply byte, no store write and no doc-log capture.
+    #[test]
+    fn a_pop_reply_the_meter_stops_applies_nothing() {
+        for (path, shape) in [(b"$[0][0]".as_slice(), "*1\r\n"), (b"[0][0]", "")] {
+            let budget = inf_store::StoreConfig::default().doc_max_reply_bytes;
+            let (mut store, element) = pop_store(budget);
+            let cx = durable_cx(usize::MAX, usize::MAX);
+            let now = Nanos::from_millis(2);
+            let limit = store.doc_reply_limit();
+            let before = store.json_freeze(b"p", now).unwrap().expect("fixture document");
+            let argv: [&[u8]; 3] = [b"JSON.ARRPOP", b"p", path];
+            let at = |entries: u64, store: &mut CellStore| {
+                under_meter(entries, limit, |reply| arr_pop(&argv[..], store, &cx, now, reply))
+            };
+            // Two indexes, the pop's length and its element, and 40,002
+            // bytes of text: 626 blocks.
+            let (planned, blocks) = (2 + 2, 626);
+            for entries in [planned, planned + blocks - 1] {
+                let (answer, settled) = at(entries, &mut store);
+                assert_eq!(answer, SPENT_BEHIND_EARLIER, "{path:?} at {entries}");
+                assert_eq!(settled.walks_refused(), 1);
+                let after = store.json_freeze(b"p", now).unwrap().expect("fixture document");
+                assert!(after == before, "the refused pop changed the document");
+                let intent = &cx.node.doc_log.borrow().intent;
+                assert!(matches!(intent, DocLogIntent::None), "doc-log intent {intent:?}");
+            }
+            let (answer, settled) = at(planned + blocks, &mut store);
+            assert_eq!(settled.verdict(), ReplyVerdict::Served, "{answer:.80}");
+            let element = String::from_utf8(element).expect("an ASCII fixture");
+            assert_eq!(answer, format!("+EARLIER\r\n{shape}$40002\r\n{element}\r\n"));
+            let after = store.json_freeze(b"p", now).unwrap().expect("fixture document");
+            assert!(after != before, "the answered pop applied");
+        }
+    }
+
     /// A delta record counts at least one match (the log decoder refuses
     /// zero), so a committed edit whose match set cannot be that count is
     /// logged as its full post-image, which replay always accepts, never a

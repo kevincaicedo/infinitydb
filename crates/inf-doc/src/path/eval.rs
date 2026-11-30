@@ -1507,6 +1507,7 @@ mod view_tests {
         Reply, ReplyTooLarge, SerializeOpts, SerializeStop, serialize_into_bounded,
         serialize_reply_into_bounded,
     };
+    use crate::tape::{Dict, TAG_ARR, TAG_OBJ, read_value};
     use crate::{ArenaDoc, JsonParser, TapeDoc};
 
     fn tape(json: &str) -> Vec<u8> {
@@ -1656,6 +1657,11 @@ mod view_tests {
         assert_eq!(write(200, &mut EntryMeter::with_limit(4)), too_large);
         let spent = Err(SerializeStop::TooManyEntries);
         assert_eq!(write(201, &mut EntryMeter::with_limit(3)), spent);
+        // Three blocks reach byte 192: there the two bounds meet, and the
+        // limit, which no meter moves, names the refusal.
+        let meet = |limit: usize| write(limit, &mut EntryMeter::with_limit(3));
+        assert_eq!(meet(192), too_large, "where the bounds meet");
+        assert_eq!(meet(193), spent, "one byte past where they meet");
         assert_eq!(write(usize::MAX - 12, &mut EntryMeter::with_limit(0)), spent);
         assert_eq!(write(usize::MAX - 12, &mut EntryMeter::replay()), Ok(()));
     }
@@ -1807,6 +1813,44 @@ mod view_tests {
         assert!(!object.is_empty());
         assert!(!array.is_empty());
         assert_eq!(text.len(), 1);
+    }
+
+    /// A read ahead of its charge stops one entry past what is left. The
+    /// fixtures' entry behind that one is no token, which a walk that reads
+    /// on panics at.
+    #[test]
+    fn a_read_ahead_of_its_charge_stops_one_entry_past_what_is_left() {
+        let unreadable_past = |tag: u8, entry: &[u8]| {
+            let mut tape = vec![tag, 0, 0, 0];
+            for _ in 0..4 {
+                tape.extend_from_slice(entry);
+            }
+            tape.push(0xAF);
+            tape[1] = u8::try_from(tape.len() - 4).expect("a short fixture");
+            tape
+        };
+        let refused = Err(EvalError::TooManyEntries);
+        let tape = unreadable_past(TAG_ARR, &[1]);
+        let MatchValue::Arr(array) = MatchValue::of_tape(read_value(&tape, Dict::empty(), 0).0)
+        else {
+            panic!("an array")
+        };
+        let meter = &mut EntryMeter::with_limit(3);
+        assert_eq!(array.len(meter), refused);
+        assert_eq!(array.index(9, meter).map(|_| 0), refused);
+        assert_eq!(array.index_located(9, meter).map(|_| 0), refused);
+        assert_eq!(meter.left(), 3, "a refusal spends nothing");
+        assert!(matches!(array.index(2, meter), Ok(Some(MatchValue::I64(1)))));
+        let tape = unreadable_past(TAG_OBJ, &[0x81, b'k', 1]);
+        let MatchValue::Obj(object) = MatchValue::of_tape(read_value(&tape, Dict::empty(), 0).0)
+        else {
+            panic!("an object")
+        };
+        let meter = &mut EntryMeter::with_limit(3);
+        assert_eq!(object.len(meter), refused);
+        assert_eq!(meter.left(), 3, "a refusal spends nothing");
+        assert_eq!(object.get(b"z", meter).map(|_| 0), refused);
+        assert_eq!(meter.left(), 0, "a search spends the entries before its refusal");
     }
 
     /// `Debug` is O(1): a reply and a read derive one over a value.
