@@ -1,33 +1,91 @@
-//! The data directory's owner lock (ADR-0094 D7): `<data_dir>/LOCK`, held
-//! **exclusive** for the process's life and taken before anything else
-//! touches the directory — the key-hash secret, its binding scan, the
-//! device profile, the catalog, every shard. Two first boots can no
-//! longer both observe "no secret" and each write one; two nodes can no
-//! longer serve one directory. The kernel releases the lock on any exit,
-//! SIGKILL included, so the crash matrix's kill-and-restart needs no
-//! cleanup and no stale-lock heuristic exists to get wrong. Contention is
-//! a typed refusal, never a wait: a second owner of a directory is an
-//! operator error, not a queue. Boot code: blocking file I/O is fine
-//! here; no cell runs yet. The simulators hold no lock (one process by
-//! construction; their seam is the injected filesystem).
+//! The data directory's two locks (ADR-0094 D7, ADR-0222): a boot owns the
+//! directory when it holds both and the path still names the directory, and
+//! until then it reads, writes, unlinks and creates nothing there but `LOCK`.
+//!
+//! - `<data_dir>/LOCK`, held **exclusive** for the process's life. The kernel
+//!   releases it on any exit, SIGKILL included, so the crash matrix's
+//!   kill-and-restart needs no cleanup and no stale-lock heuristic exists to
+//!   get wrong. Contention is a typed refusal, never a wait: a second owner
+//!   of a directory is an operator error, not a queue. An older build takes
+//!   this one alone.
+//! - The directory itself, exclusive, on the one description every ring of
+//!   the life holds ([`OwnerHold`]). It is free only when the last request of
+//!   the last owner's rings has ended, so it is waited for, within
+//!   [`OWNER_WRITES_WAIT_MS_MAX`](crate::limits::OWNER_WRITES_WAIT_MS_MAX):
+//!   [`DataDirLock::try_hold`] is one try, the assembly's the loop.
+//!
+//! Two first boots can not both observe "no secret" and each write one; two
+//! nodes can not serve one directory; and no write of a killed owner is in
+//! flight when a boot first reads the log, on ext2-4, XFS, btrfs and tmpfs,
+//! for a directory whose inode is unchanged and whose last owner was this
+//! build (ADR-0222 D1; on any other file system nothing is claimed, and on
+//! overlayfs, whose locks live on a mount's inode, a boot is refused).
+//!
+//! Boot code: blocking file I/O is fine here; no cell runs yet. The
+//! simulators hold no lock (one process by construction; their seam is the
+//! injected filesystem).
 
 use std::fmt;
 #[allow(clippy::disallowed_types, reason = "boot: data-directory lock before serving")]
-use std::fs::{File, OpenOptions, TryLockError};
-use std::io;
+use std::fs::{File, TryLockError};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+use inf_runtime::{
+    FileSystem, NamedDirectory, OwnerHold, PathNames, file_system_of, open_directory, open_lock_at,
+};
+
+use crate::limits::PROC_LOCKS_READ_BYTES_MAX;
 
 /// The lock file's name under the data directory. Not data for the
 /// ADR-0094 D2 predates rule (that looks at `META` and `shard-*`).
 pub const LOCK_FILE: &str = "LOCK";
+const LOCK_FILE_C: &std::ffi::CStr = c"LOCK";
+
+/// Who holds a data directory's own lock, as `/proc/locks` shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockHolder {
+    pub pid: u32,
+    /// The process's name; none where no such process is left, so what holds
+    /// the lock is a write of its rings, still with the device.
+    pub comm: Option<String>,
+}
+
+impl fmt::Display for LockHolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.comm {
+            Some(comm) => write!(f, "held by pid {} ({comm})", self.pid),
+            None => write!(
+                f,
+                "held by pid {}, no such process: its writes are still with the device",
+                self.pid
+            ),
+        }
+    }
+}
+
+/// The holder's part of a line: `/proc/locks` names none on btrfs, nor one
+/// outside a container's namespace.
+#[must_use]
+pub fn holder_text(holder: Option<&LockHolder>) -> String {
+    holder.map_or_else(|| "its holder is not shown here".to_owned(), ToString::to_string)
+}
 
 /// Why the directory could not be owned — each a boot refusal.
 #[derive(Debug)]
 pub enum DataDirLockError {
     /// Another process holds the lock.
     Held { path: PathBuf },
-    /// The lock file could not be created, opened, or locked.
+    /// The directory or its lock file could not be created, opened, read or
+    /// locked.
     Io { path: PathBuf, err: io::Error },
+    /// The directory is on overlayfs (ADR-0222 D6).
+    StackedFileSystem { path: PathBuf },
+    /// The path names another directory than the one locked, or none.
+    DirectoryReplaced { path: PathBuf, names: PathNames },
+    /// The last owner's rings, or a foreign process, held the directory's
+    /// lock past the bound.
+    WritesInFlight { path: PathBuf, waited_ms: u64, holder: Option<LockHolder> },
 }
 
 impl fmt::Display for DataDirLockError {
@@ -40,43 +98,84 @@ impl fmt::Display for DataDirLockError {
                 path.display()
             ),
             DataDirLockError::Io { path, err } => write!(f, "{}: {err}", path.display()),
+            DataDirLockError::StackedFileSystem { path } => write!(
+                f,
+                "{}: the data directory is on overlayfs, where a restart can take its locks \
+                 while a killed node's writes are still in flight (ADR-0222 D6); mount a volume \
+                 or a host directory there (docker run -v infinitydb-data:{}) (fail-stop)",
+                path.display(),
+                path.display()
+            ),
+            DataDirLockError::DirectoryReplaced { path, names } => write!(
+                f,
+                "{}: the path names {} since this boot locked the data directory (ADR-0222 D1); \
+                 nothing of the log was read or changed (fail-stop)",
+                path.display(),
+                match names {
+                    PathNames::Nothing => "no directory",
+                    PathNames::Another | PathNames::Same => "another directory",
+                }
+            ),
+            DataDirLockError::WritesInFlight { path, waited_ms, holder } => write!(
+                f,
+                "{}: the data directory's lock is still held after {waited_ms} ms, {} — a killed \
+                 node's last writes, or another program's lock on the directory (ADR-0222 D2); \
+                 nothing was read or changed, start again once it is released (fail-stop)",
+                path.display(),
+                holder_text(holder.as_ref())
+            ),
         }
     }
 }
 
 impl std::error::Error for DataDirLockError {}
 
-/// The held lock. Dropping it (or the process ending) releases the
-/// directory; a node keeps it for its whole life.
+/// One try for the directory's own lock.
+#[derive(Debug)]
+pub enum TryHold {
+    /// It is owned: every ring of this life takes the hold.
+    Owned(OwnerHold),
+    /// A dead owner's ring or a foreign process holds it.
+    Busy,
+}
+
+/// The held `LOCK`, and the directory it is in, open. Dropping it (or the
+/// process ending) releases `LOCK`; a node keeps it for its whole life.
 #[derive(Debug)]
 #[allow(clippy::disallowed_types, reason = "boot: data-directory lock before serving")]
 pub struct DataDirLock {
     /// The open, locked file — the lock lives exactly as long as it.
     _file: File,
     path: PathBuf,
+    /// The one description of the directory: what [`Self::try_hold`] locks
+    /// and every ring registers.
+    directory: File,
+    named: NamedDirectory,
+    file_system: FileSystem,
 }
 
 impl DataDirLock {
-    /// Own `data_dir` (created if absent) or refuse.
+    /// Take `data_dir`'s `LOCK` (the directory created if absent) or refuse.
     ///
     /// # Errors
-    /// [`DataDirLockError::Held`] when another process owns it;
+    /// [`DataDirLockError::StackedFileSystem`] on overlayfs, with no `LOCK`
+    /// made; [`DataDirLockError::Held`] when another process owns it;
     /// [`DataDirLockError::Io`] for any other failure.
-    #[allow(clippy::disallowed_types, reason = "boot: data-directory lock before serving")]
     pub fn acquire(data_dir: &Path) -> Result<DataDirLock, DataDirLockError> {
+        let dir_err = |err: io::Error| DataDirLockError::Io { path: data_dir.to_path_buf(), err };
+        #[allow(clippy::disallowed_methods, reason = "boot: data-directory lock before serving")]
+        std::fs::create_dir_all(data_dir).map_err(dir_err)?;
+        let directory = open_directory(data_dir).map_err(dir_err)?;
+        let file_system = file_system_of(&directory).map_err(dir_err)?;
+        if file_system == FileSystem::Overlay {
+            return Err(DataDirLockError::StackedFileSystem { path: data_dir.to_path_buf() });
+        }
+        let named = NamedDirectory::of(data_dir, &directory).map_err(dir_err)?;
         let path = data_dir.join(LOCK_FILE);
         let io_err = |err: io::Error| DataDirLockError::Io { path: path.clone(), err };
-        #[allow(clippy::disallowed_methods, reason = "boot: data-directory lock before serving")]
-        std::fs::create_dir_all(data_dir).map_err(io_err)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(io_err)?;
+        let file = open_lock_at(&directory, LOCK_FILE_C).map_err(io_err)?;
         match file.try_lock() {
-            Ok(()) => Ok(DataDirLock { _file: file, path }),
+            Ok(()) => Ok(DataDirLock { _file: file, path, directory, named, file_system }),
             Err(TryLockError::WouldBlock) => Err(DataDirLockError::Held { path }),
             Err(TryLockError::Error(err)) => Err(io_err(err)),
         }
@@ -87,6 +186,80 @@ impl DataDirLock {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// The data directory's path.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        self.named.path()
+    }
+
+    /// The file system the directory is on (ADR-0222 D6).
+    #[must_use]
+    pub fn file_system(&self) -> FileSystem {
+        self.file_system
+    }
+
+    /// One try for the directory's own lock, then the path's first check: an
+    /// [`OwnerHold`] exists only over a directory that this boot has locked
+    /// and that the path still names (ADR-0222 D1, D3).
+    ///
+    /// # Errors
+    /// [`DataDirLockError::DirectoryReplaced`] when the path names another
+    /// directory or none; [`DataDirLockError::Io`] for a lock or a `stat`
+    /// that fails.
+    pub fn try_hold(&self) -> Result<TryHold, DataDirLockError> {
+        let path = || self.named.path().to_path_buf();
+        let io_err = |err: io::Error| DataDirLockError::Io { path: path(), err };
+        match self.directory.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(TryHold::Busy),
+            Err(TryLockError::Error(err)) => return Err(io_err(err)),
+        }
+        match self.named.still_named().map_err(io_err)? {
+            PathNames::Same => {}
+            names @ (PathNames::Another | PathNames::Nothing) => {
+                return Err(DataDirLockError::DirectoryReplaced { path: path(), names });
+            }
+        }
+        // A duplicate is the same description, so the same lock.
+        let held = self.directory.try_clone().map_err(io_err)?;
+        let named = NamedDirectory::of(self.named.path(), &held).map_err(io_err)?;
+        Ok(TryHold::Owned(OwnerHold::raw(Some((held, named)))))
+    }
+
+    /// Who holds the directory's own lock, where the kernel shows it.
+    #[must_use]
+    pub fn holder(&self) -> Option<LockHolder> {
+        lock_holder(Path::new("/proc"), &self.named.proc_locks_name()?)
+    }
+
+    /// The refusal of a wait that has reached its bound.
+    #[must_use]
+    pub fn writes_in_flight(&self, waited_ms: u64) -> DataDirLockError {
+        DataDirLockError::WritesInFlight {
+            path: self.named.path().to_path_buf(),
+            waited_ms,
+            holder: self.holder(),
+        }
+    }
+}
+
+/// The flock holder of the inode `at`, read from `proc`'s `locks`. A line is
+/// `1: FLOCK  ADVISORY  WRITE <pid> <major>:<minor>:<inode> 0 EOF`; a
+/// waiter's has `->` after its number.
+fn lock_holder(proc: &Path, at: &str) -> Option<LockHolder> {
+    let locks = File::open(proc.join("locks")).ok()?;
+    let mut text = String::new();
+    locks.take(PROC_LOCKS_READ_BYTES_MAX).read_to_string(&mut text).ok()?;
+    let pid = text.lines().find_map(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        (fields.next()? == "FLOCK").then_some(())?;
+        let pid = fields.nth(2)?;
+        (fields.next()? == at).then(|| pid.parse().ok())?
+    })?;
+    #[allow(clippy::disallowed_methods, reason = "boot: a refusal's text, before serving")]
+    let comm = std::fs::read_to_string(proc.join(format!("{pid}/comm"))).ok();
+    Some(LockHolder { pid, comm: comm.map(|comm| comm.trim_end().to_owned()) })
 }
 
 #[cfg(test)]
@@ -126,5 +299,64 @@ mod tests {
         drop(first);
         let _next = DataDirLock::acquire(&dir).expect("released on drop");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A foreign lock on the directory: the try answers busy for as long as it
+    /// is held, whichever kind it is, names its holder, and writes nothing.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_directory_another_description_holds_is_busy_and_names_its_holder() {
+        let dir = fresh_dir("busy");
+        let lock = DataDirLock::acquire(&dir).expect("LOCK");
+        for shared in [false, true] {
+            let foreign = File::open(&dir).expect("open");
+            if shared { foreign.try_lock_shared() } else { foreign.try_lock() }.expect("free");
+            assert!(matches!(lock.try_hold(), Ok(TryHold::Busy)), "shared: {shared}");
+            let holder = lock.holder().expect("shown by /proc/locks");
+            assert_eq!(holder.pid, std::process::id());
+            let err = lock.writes_in_flight(50);
+            assert!(err.to_string().contains(&format!("pid {}", holder.pid)), "{err}");
+            assert_eq!(std::fs::read_dir(&dir).expect("read").count(), 1, "LOCK alone");
+            drop(foreign);
+        }
+        assert!(matches!(lock.try_hold(), Ok(TryHold::Owned(_))));
+    }
+
+    /// A dead holder is told from a living one by its `comm`, and a waiter's
+    /// line, another lock's and another inode's name no holder.
+    #[test]
+    fn a_holder_is_the_flock_at_the_directorys_own_inode() {
+        let proc = fresh_dir("proc");
+        std::fs::create_dir_all(proc.join("7")).expect("pid 7");
+        std::fs::write(proc.join("7/comm"), "flock\n").expect("comm");
+        let holder = |text: &str| {
+            std::fs::write(proc.join("locks"), text).expect("locks");
+            lock_holder(&proc, "103:02:99")
+        };
+        let others = "1: POSIX  ADVISORY  WRITE 5 103:02:99 0 EOF\n\
+                      2: FLOCK  ADVISORY  WRITE 5 103:02:98 0 EOF\n\
+                      2: -> FLOCK  ADVISORY  WRITE 5 103:02:99 0 EOF\n";
+        assert_eq!(holder(others), None);
+        let mine = format!("{others}3: FLOCK  ADVISORY  READ 7 103:02:99 0 EOF\n");
+        assert_eq!(holder(&mine), Some(LockHolder { pid: 7, comm: Some("flock".to_owned()) }));
+        let dead = holder("3: FLOCK  ADVISORY  WRITE 8 103:02:99 0 EOF\n").expect("held");
+        assert_eq!(dead, LockHolder { pid: 8, comm: None });
+        assert!(dead.to_string().contains("no such process"), "{dead}");
+    }
+
+    /// A path that names another directory, or none, by the time of the first
+    /// check mints no hold: what the files are opened by is not what is locked.
+    #[test]
+    fn a_directory_the_path_no_longer_names_is_refused() {
+        let dir = fresh_dir("replaced");
+        let lock = DataDirLock::acquire(&dir).expect("LOCK");
+        std::fs::rename(&dir, dir.with_extension("moved")).expect("rename");
+        let gone = lock.try_hold().expect_err("no directory");
+        assert!(gone.to_string().contains("names no directory"), "{gone}");
+        let lock = DataDirLock::acquire(&dir).expect("LOCK, of a new one");
+        std::fs::rename(&dir, dir.with_extension("again")).expect("rename");
+        std::fs::create_dir(&dir).expect("another");
+        let other = lock.try_hold().expect_err("another directory");
+        assert!(other.to_string().contains("names another directory"), "{other}");
     }
 }

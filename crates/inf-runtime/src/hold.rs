@@ -61,16 +61,18 @@ impl NamedDirectory {
         &self.path
     }
 
-    /// The device the directory is on, as `stat` gives it.
+    /// The directory as `/proc/locks` writes it, `<major>:<minor>:<inode>`,
+    /// the device in hexadecimal; none where there is no such file.
     #[must_use]
-    pub fn device(&self) -> u64 {
-        self.device
-    }
-
-    /// The directory's inode there.
-    #[must_use]
-    pub fn inode(&self) -> u64 {
-        self.inode
+    pub fn proc_locks_name(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        let name = {
+            let (major, minor) = (libc::major(self.device), libc::minor(self.device));
+            Some(format!("{major:02x}:{minor:02x}:{}", self.inode))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let name = None;
+        name
     }
 
     /// Which directory the path names by now (ADR-0222 D1's third fact):

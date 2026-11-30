@@ -63,7 +63,9 @@ pub use control::{
     RecoveryBoard, SpawnedControl, SweepStep, TombstoneGauges, load_catalog, load_catalog_from,
     spawn as spawn_control, spawn_in as spawn_control_in,
 };
-pub use data_dir_lock::{DataDirLock, DataDirLockError, LOCK_FILE};
+pub use data_dir_lock::{
+    DataDirLock, DataDirLockError, LOCK_FILE, LockHolder, TryHold, holder_text,
+};
 pub use durable::{
     DeviceConfig, DrainHold, DurableConfig, DurableStats, FillConfig, GroupDecision,
     GroupHoldConfig, RecoverConfig,
