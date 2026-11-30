@@ -16,8 +16,9 @@ use inf_log::fs::mem::MemFs;
 use inf_log::fs::{SegmentFs, SegmentIoMode};
 use inf_log::{
     DEFAULT_MAX_FRAME_LEN, FRAME_ALIGN, FRAME_HEADER_LEN, FRAME_TRAILER_LEN, FrameLayout,
-    LogGeometry, LogGeometryError, MIN_FRAME_LEN, MutationEffect, NsId, SegmentConfig,
-    SegmentRotor, StagingConfig, StagingRing, max_sealed_frame_bytes,
+    LogGeometry, LogGeometryError, MIN_FRAME_LEN, MutationEffect, NsId, PoolWaitBound,
+    PreallocPolicy, SegmentConfig, SegmentRotor, StagingConfig, StagingRing,
+    max_sealed_frame_bytes,
 };
 
 const FRAME_OVERHEAD: u32 = (FRAME_HEADER_LEN + FRAME_TRAILER_LEN) as u32;
@@ -287,5 +288,32 @@ fn the_floor_pair_reserves_a_full_frame_without_rotation() {
         assert_eq!(rotor.active_written(), segment_bytes, "the frame fills the segment");
         assert_eq!(rotor.stats().rotations, 0, "no rotation for a frame of the floor");
         ring.release(lease);
+    }
+}
+
+/// The pool wait's bound, every condition that makes it zero taken alone: a
+/// wait needs `Direct`, a recycle slot, size sealing and the policy, and its
+/// length is the policy's fraction of the segment.
+#[test]
+fn the_pool_wait_is_zero_wherever_the_rotor_cannot_wait() {
+    let waits = SegmentConfig {
+        segment_bytes: 10 * MIB,
+        io_mode: SegmentIoMode::Direct,
+        recycle_slots: 1,
+        prealloc: PreallocPolicy::WaitForPool { bound: PoolWaitBound::Quarter },
+        ..SegmentConfig::DEFAULT
+    };
+    let eighth = PreallocPolicy::WaitForPool { bound: PoolWaitBound::Eighth };
+    let rows = [
+        (waits, 5 * MIB / 2),
+        (SegmentConfig { prealloc: eighth, ..waits }, 5 * MIB / 4),
+        (SegmentConfig { prealloc: PreallocPolicy::Immediate, ..waits }, 0),
+        (SegmentConfig { recycle_slots: 0, ..waits }, 0),
+        (SegmentConfig { io_mode: SegmentIoMode::Buffered, ..waits }, 0),
+        (SegmentConfig { seal_after_ms: Some(1), ..waits }, 0),
+        (SegmentConfig { segment_bytes: 0, ..waits }, 0),
+    ];
+    for (config, want) in rows {
+        assert_eq!(config.pool_wait_bytes(), want, "{config:?}");
     }
 }

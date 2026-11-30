@@ -109,7 +109,7 @@ impl PoolWaitBound {
     /// The wait's expiry in bytes of the active segment. Exact: every
     /// `Direct` segment size is a multiple of `FRAME_ALIGN` (4 KiB).
     #[must_use]
-    pub fn bytes(self, segment_bytes: u32) -> u32 {
+    pub const fn bytes(self, segment_bytes: u32) -> u32 {
         match self {
             PoolWaitBound::Quarter => segment_bytes / 4,
             PoolWaitBound::Eighth => segment_bytes / 8,
@@ -231,6 +231,28 @@ impl SegmentConfig {
         recycle_slots: DEFAULT_RECYCLE_SLOTS,
         prealloc: PreallocPolicy::DEFAULT,
     };
+
+    /// `W`: the bytes of the active segment past which this rotor never
+    /// waits for its pool (ADR-0221 D3). The policy's bound where a wait
+    /// can start at all (`Direct`, recycling on, no time seal), else 0.
+    /// The one reading of the bound: the wait's start, its expiry and row
+    /// 5 of [`LogGeometry::new`] take it here, so a wait never outlasts
+    /// the room the geometry left for it.
+    #[must_use]
+    pub const fn pool_wait_bytes(self) -> u32 {
+        match (self.prealloc, self.io_mode) {
+            (PreallocPolicy::WaitForPool { bound }, SegmentIoMode::Direct)
+                if self.recycle_slots > 0 && self.seal_after_ms.is_none() =>
+            {
+                bound.bytes(self.segment_bytes)
+            }
+            (
+                PreallocPolicy::WaitForPool { .. },
+                SegmentIoMode::Direct | SegmentIoMode::Buffered,
+            )
+            | (PreallocPolicy::Immediate, SegmentIoMode::Direct | SegmentIoMode::Buffered) => 0,
+        }
+    }
 }
 
 /// Non-recoverable fsync failure (§8.4, the fsyncgate rule): once an
@@ -1233,21 +1255,16 @@ impl<F: SegmentFs> SegmentRotor<F> {
     /// 0) and a recovered cell's first generation (earlier lives' seals
     /// carry `prezeroed: false`) preallocate at once.
     fn wait_eligible(&self) -> bool {
-        let PreallocPolicy::WaitForPool { bound } = self.cfg.prealloc else { return false };
-        self.cfg.recycle_slots > 0
-            && self.cfg.io_mode == SegmentIoMode::Direct
-            && self.cfg.seal_after_ms.is_none()
-            && self.active.prezeroed
+        self.active.prezeroed
             && self.stats.rotations >= 1
             && self.sealed.iter().any(|meta| meta.prezeroed)
             && self.pool.is_empty()
-            && self.active.written < bound.bytes(self.cfg.segment_bytes)
+            && self.active.written < self.cfg.pool_wait_bytes()
     }
 
     /// The wait's bound is reached (only asked while waiting).
     fn wait_expired(&self) -> bool {
-        let PreallocPolicy::WaitForPool { bound } = self.cfg.prealloc else { return true };
-        self.active.written >= bound.bytes(self.cfg.segment_bytes)
+        self.active.written >= self.cfg.pool_wait_bytes()
     }
 
     /// A wait ended here: record how deep into the segment it ran.
