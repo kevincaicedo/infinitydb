@@ -5520,11 +5520,14 @@ fn bytes_threshold_triggers_a_checkpoint() {
             i += 1;
         }
         let info = info_persistence(&mut c);
-        if !info.contains("ckpts_completed:0") || Instant::now() > deadline {
+        // The trigger's gauges move at the name's barrier, one after the
+        // rename `ckpts_completed` counts, and are read once the MANIFEST
+        // names the image (ADR-0221 D4).
+        if info_u64(&info, "manifests_published") > 0 || Instant::now() > deadline {
             break info;
         }
     };
-    assert!(!info.contains("ckpts_completed:0"), "threshold trigger produced a checkpoint: {info}");
+    assert!(info_u64(&info, "manifests_published") > 0, "the threshold's checkpoint: {info}");
     // M4.5-S36 (ADR-0088 D4/D7): the trigger is derived and reported —
     // the interval in force is at least the floor (16 KiB here) and, once
     // a checkpoint published, twice its on-disk size or the floor; the
@@ -9054,22 +9057,23 @@ fn dropped_tiered_namespace_reboots_without_a_checkpoint() {
     let dir = temp_data_dir("drop-reboot");
     let node = Node::start_durable(2, &dir);
     seed_tiered_namespace_with_checkpoint(&node, &dir, 64);
-    // Every clock held before the drop: no tick fires after each cell's
-    // first iteration on it, so the drop's cleanup checkpoint keeps its
-    // begin marker above the watermark and its MANIFEST swap waits for the
-    // watermark to cover that marker. The cut below finds it unpublished
-    // however late this thread reaches the stop.
-    node.clock_gates.iter().for_each(|gate| gate.hold());
+    // A directory where each cell's MANIFEST is staged: the drop's cleanup
+    // checkpoint is refused its staging file and tries again for ever, its
+    // image held (ADR-0221 D4). The cut below finds it unpublished however
+    // late this thread reaches the stop.
+    let staged = |cell: u16| dir.join(format!("shard-{cell}")).join("MANIFEST.new");
+    (0..2).for_each(|cell| std::fs::create_dir(staged(cell)).expect("the staging name taken"));
     let mut c = node.connect();
     c.write_all(&cmd(&[b"INF.NS", b"DROP", b"cold"])).expect("write");
     read_exactly(&mut c, b"+OK\r\n");
     drop(c);
     // A synced stop's drain would publish that checkpoint.
     node.expect_crash_loss(
-        "the cut is the subject: the stop loses the cleanup checkpoint's begin marker, and the \
+        "the cut is the subject: the stop leaves the cleanup checkpoint unpublished, and the \
          reboot reads META and the MANIFEST the drop left",
     );
     node.stop();
+    (0..2).for_each(|cell| std::fs::remove_dir(staged(cell)).expect("the staging name free"));
 
     // No checkpoint since the drop: every MANIFEST still names ns 16.
     for cell in 0..2u16 {
