@@ -276,8 +276,8 @@ impl<'a> MergePatch<'a> {
     /// `MergePatch(site, patch)` as canonical body bytes. `site_bytes` is the
     /// site's own length and `bytes_max` the replacement bytes its command may
     /// still plan: a merge longer than both is neither the site's bytes nor
-    /// admitted, so it is refused as it passes them. `last` is the command's
-    /// last site.
+    /// admitted, so it is refused as it passes them. `last` is a site whose
+    /// edit leaves the command no merge behind it.
     pub(crate) fn merge(
         &mut self,
         site: MatchValue<'a>,
@@ -308,8 +308,8 @@ impl<'a> MergePatch<'a> {
         let merged = if unchanged(site, &out.bytes) {
             Merged::Unchanged
         } else if last {
-            // No site needs the buffer behind it: the one site most commands
-            // have is written once.
+            // Nothing is written behind it: the one site most commands have
+            // is not copied.
             return Ok(Merged::Object(out.bytes.into_boxed_slice()));
         } else {
             // Copied out: a patch can strip to far less than it is, and what

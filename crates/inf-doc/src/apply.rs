@@ -468,7 +468,8 @@ pub fn apply(
     let sites = locate_all(body, &matches, &canon.ids);
     debug_assert_eq!(sites.len(), canon.ids.len(), "every match locates on its own tape");
 
-    let mut plan = Plan::new(op, sites.len(), doc_limits.body_bytes_max());
+    let last_start = sites.last().map_or(0, |site| site.value_start);
+    let mut plan = Plan::new(op, last_start, doc_limits.body_bytes_max());
     for (site, &id) in sites.iter().zip(&canon.ids) {
         plan.add(site, values[id as usize], meter)?;
     }
@@ -714,7 +715,8 @@ struct SiteRead<'a, 's> {
     value: MatchValue<'a>,
     /// An earlier planned edit's range holds it: it is planned no edit.
     contained: bool,
-    /// The command's last in document order: no site is read behind it.
+    /// No site of the command lies past its value: an edit of that holds
+    /// every site behind it.
     last: bool,
 }
 
@@ -727,7 +729,8 @@ enum Verdict<'a> {
 
 struct Plan<'a> {
     op: SiteOp<'a>,
-    sites_left: usize,
+    /// Where the last site's value begins.
+    last_start: u32,
     budget: ReplBudget,
     open: OpenRanges,
     results: Vec<MatchResult>,
@@ -735,10 +738,10 @@ struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    fn new(op: &ApplyOp<'a>, sites: usize, body_bytes_max: usize) -> Plan<'a> {
+    fn new(op: &ApplyOp<'a>, last_start: u32, body_bytes_max: usize) -> Plan<'a> {
         Plan {
             op: SiteOp::of(op),
-            sites_left: sites,
+            last_start,
             budget: ReplBudget::new(body_bytes_max),
             open: OpenRanges::default(),
             results: Vec::new(),
@@ -754,8 +757,8 @@ impl<'a> Plan<'a> {
         meter: &mut EntryMeter,
     ) -> Result<(), ApplyError> {
         let contained = self.open.hold(site);
-        self.sites_left -= 1;
-        let read = SiteRead { site, value, contained, last: self.sites_left == 0 };
+        let last = self.last_start < site.value_end;
+        let read = SiteRead { site, value, contained, last };
         match plan_site(&mut self.op, &read, &mut self.budget, meter)? {
             Verdict::Skip => self.results.push(MatchResult::Skipped),
             Verdict::Keep(result) => self.results.push(result),

@@ -107,8 +107,7 @@ fn a_merge_builds_no_site_inside_an_earlier_edit() {
     let (outcome, requested) = measured(&chain(16), "$..a", &ApplyOp::Merge { patch: &patch });
     let outcome = outcome.expect("one kept merge fits the cap");
     assert_eq!(outcome.results, vec![MatchResult::Set; 16]);
-    // The buffer it is written in, the site's own copy and the output.
-    assert!(requested < 3 * 12 * MIB + MIB, "{requested} bytes requested");
+    assert!(requested < 3 * 12 * MIB, "{requested} bytes requested");
 }
 
 /// The bytes a command requests for `apply` to merge `patch` at each of
