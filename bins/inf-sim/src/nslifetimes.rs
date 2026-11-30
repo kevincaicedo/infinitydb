@@ -2322,7 +2322,7 @@ mod tests {
     }
 
     /// How long before the first deadline TF1's successor leg releases the
-    /// second file's pin: its read, offer, failed unlink and consumption take
+    /// pinned file's pin: its read, offer, failed unlink and consumption take
     /// a few 200 µs steps, inside the deadline's last millisecond.
     const SECOND_RETRY_LEAD_NS: u64 = 900_000;
 
@@ -2330,10 +2330,11 @@ mod tests {
     /// the role is Armed moves its latest due and arms nothing; the first
     /// deadline's delivery finds that due later than its turn and hands back
     /// a successor at it, so the role is Armed again at a deadline in
-    /// [due, due + 1 ms]. Two dropped namespaces' files on cell 0: the
-    /// second is pinned by a cold read held at the device while the first's
+    /// [due, due + 1 ms]. One dropped namespace's two files on cell 0: the
+    /// older is pinned by a cold read held at the device while the newer's
     /// unlink fails, and its own unlink fails once the read is released,
-    /// before the first deadline.
+    /// before the first deadline. A pin counts by the file's id on the cell,
+    /// so a second namespace's only file, id 0 too, would wait behind it.
     #[test]
     fn tf1_a_retry_consumed_while_armed_moves_the_role_to_its_successor() {
         const SEED: u64 = 0x2;
@@ -2346,10 +2347,8 @@ mod tests {
         };
         run.recover().expect("recovered");
         let mut admin = MiniClient::connect(&mut run.node, 0);
-        for ns in [b"r00", b"r01"] {
-            assert_eq!(run.create(&mut admin, ns).expect("a reply"), OK);
-            run.flush_on_cell_0(ns).expect("flushed");
-        }
+        assert_eq!(run.create(&mut admin, b"r01").expect("a reply"), OK);
+        run.flush_on_cell_0(b"r01").expect("flushed");
         // r01's first keys read cold once its ring has wrapped (its first
         // file sealed): their ring space is reused, so a GET reads the file.
         let id = run.node.plane(0).keyspace().ns_get(b"r01").map(|spec| spec.id.0);
@@ -2374,19 +2373,20 @@ mod tests {
             readers.push(reader);
         }
         run.step_until("a cold read of r01 held", |run| run.held(0).1 > 0).expect("held");
-        run.drop_ns(&mut admin, b"r01").expect("r01 dropped, its file pinned");
+        // Armed ahead of the drop: the newer file is free, so its unlink may
+        // come before the DROP's reply.
         let from = run.disk.logged_calls(0).len();
         let point = CallResult::Injected(inf_log::fault::TIER_UNLINK_FAIL);
         inf_foundation::fault::arm(inf_log::fault::TIER_UNLINK_FAIL, FaultSpec::Nth(1));
-        run.drop_ns(&mut admin, b"r00").expect("r00 dropped");
-        let first = await_entry(&mut run, from, "r00's injected unlink failure", |entry| {
+        run.drop_ns(&mut admin, b"r01").expect("r01 dropped, its older file pinned");
+        let first = await_entry(&mut run, from, "the newer file's injected failure", |entry| {
             entry.call == DiskCall::UnlinkTier && entry.result == point
         });
-        run.step().expect("the step that consumes r00's Retry");
+        run.step().expect("the step that consumes the newer file's Retry");
         let (phase, due_first, armed) = role_of(&run);
         assert_eq!(phase, OwnerPhase::Armed, "TF1-ROLE: the first Retry left the role {phase:?}");
         let armed = armed.expect("TF1-ROLE: no deadline armed");
-        // r01's pin is released late in the first deadline's last
+        // The older file's pin is released late in the first deadline's last
         // millisecond, so its Retry's due lies past that deadline: the
         // delivery must hand back a successor.
         for _ in 0..TF1_STEPS_MAX {
@@ -2398,15 +2398,15 @@ mod tests {
         inf_foundation::fault::arm(inf_log::fault::TIER_UNLINK_FAIL, FaultSpec::Nth(1));
         run.disk.hold_reads(None);
         let from = run.disk.logged_calls(0).len();
-        let second = await_entry(&mut run, from, "r01's injected unlink failure", |entry| {
+        let second = await_entry(&mut run, from, "the older file's injected failure", |entry| {
             entry.call == DiskCall::UnlinkTier && entry.result == point && entry.path != first.path
         });
         inf_foundation::fault::disarm_all();
-        run.step().expect("the step that consumes r01's Retry");
+        run.step().expect("the step that consumes the older file's Retry");
         let (phase, due_second, deadline) = role_of(&run);
         assert!(
             run.clock.now() < armed,
-            "TF1: r01's Retry ({:?}) was consumed at {:?}, past the first deadline {armed:?}",
+            "TF1: the older file's Retry ({:?}) was consumed at {:?}, past the first deadline {armed:?}",
             second.mark,
             run.clock.now()
         );
@@ -2417,8 +2417,8 @@ mod tests {
         );
         assert!(
             due_second > armed,
-            "TF1: r01's due {due_second:?} is within the first deadline {armed:?}: no successor \
-             owed"
+            "TF1: the older file's due {due_second:?} is within the first deadline {armed:?}: no \
+             successor owed"
         );
         assert_eq!(deadline, Some(armed), "TF1-ROLE: the second Retry moved the armed deadline");
         // The first deadline's delivery: the step whose iteration takes it.
