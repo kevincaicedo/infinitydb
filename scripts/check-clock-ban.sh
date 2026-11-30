@@ -107,7 +107,10 @@ else
     work=$(mktemp -d "$(pwd)/target/clock-ban-probe.XXXXXX")
     [ -n "$work" ] && [ -d "$work" ] || { echo "CLOCK-BAN SCOPE ERROR: mktemp failed"; exit 2; }
     trap '[ -n "$work" ] && [ -d "$work" ] && rm -rf "$work"' EXIT
-    cp -R "$PROBE_SRC/." "$work/probe"
+    source_copy "$PROBE_SRC" "$work/probe" || {
+        echo "CLOCK-BAN SCOPE ERROR: the probe crate at $PROBE_SRC was not copied (scripts/source-files.sh, above)"
+        exit 2
+    }
     # The workspace config must be the one found: no CLIPPY_CONF_DIR, and
     # the copy sits under this root so the walk-up reaches ./clippy.toml.
     diag="$work/diag"

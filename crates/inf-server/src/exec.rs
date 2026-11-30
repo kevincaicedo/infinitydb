@@ -314,6 +314,10 @@ pub struct NodeState {
     pub json_reply_refusals_cell: Cell<u64>,
     #[cfg(feature = "doc")]
     pub json_reply_refused_bytes_cell: Cell<u64>,
+    /// `JSON.*` commands whose meter was spent on this cell (ADR-0217 D6;
+    /// `INFO stats`, cell scope). A lifetime metric that saturates.
+    #[cfg(feature = "doc")]
+    pub json_path_walks_refused_cell: Cell<u64>,
     /// Durable-plane gauges (M2-S08, flushed by MAINTAIN — the S21
     /// vocabulary for `INFO persistence`).
     pub log_records_appended: Cell<u64>,

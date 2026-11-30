@@ -17,7 +17,7 @@ use std::time::Instant;
 use inf_doc::apply::{ApplyOp, Number, apply};
 use inf_doc::encode_apply_op;
 use inf_doc::model::{self, Value};
-use inf_doc::path::{EvalLimits, PathProgram, compile};
+use inf_doc::path::{EntryMeter, EvalLimits, PathProgram, compile};
 use inf_doc::{CanonicalDoc, TapeDoc};
 use inf_foundation::time::Nanos;
 use inf_log::{DocLineage, FsyncClass, NsId, RecordView};
@@ -94,8 +94,15 @@ fn apply_mutation(store: &mut CellStore, program: &PathProgram, op: &ApplyOp<'_>
     }
     let frozen = store.json_freeze(b"doc", NOW).expect("freeze").expect("document");
     let doc = TapeDoc::from_validated_bytes(&frozen);
-    let outcome = apply(&doc, program, op, &EvalLimits::default(), store.doc_limits())
-        .expect("valid mutation");
+    let outcome = apply(
+        &doc,
+        program,
+        op,
+        &EvalLimits::default(),
+        store.doc_limits(),
+        &mut EntryMeter::new(),
+    )
+    .expect("valid mutation");
     let document = outcome.document.expect("the fixed volume-mix mutation changes bytes");
     assert!(store.json_replace(b"doc", &document, NOW).expect("commit"));
 }

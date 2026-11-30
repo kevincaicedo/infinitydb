@@ -162,7 +162,7 @@ fn parse_selector(text: &[u8], at: usize) -> Result<(Member, usize), PathError> 
 }
 
 /// `int`, `int? ":" int? (":" int?)?` — slice fields keep their
-/// omitted-ness (canonical encoding, ADR-0040 D2); `step == 0` rejects.
+/// omitted-ness (canonical encoding, ADR-0217 D2); `step == 0` rejects.
 #[allow(
     clippy::arithmetic_side_effects,
     reason = "bound: each `i + 1` follows text.get(i) == Some(b':'), so i < text.len() <= \

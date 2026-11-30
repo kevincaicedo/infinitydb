@@ -16,11 +16,19 @@
 //! Release AC lane: `PROPTEST_CASES=1000000 cargo test --release
 //! -p inf-query --test predicate_differential`.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
+
 use std::cmp::Ordering;
 
-use inf_doc::{DocValue, JsonParser, TapeDoc, path};
+use inf_doc::limits::PATH_WALK_ENTRIES_MAX;
+use inf_doc::path::EntryMeter;
+use inf_doc::{JsonParser, TapeDoc, path};
 use inf_query::predicate::{
-    CmpOp, Constant, EvalFlags, Predicate, PredicateProgram, PredicateVm, encode,
+    CmpOp, Constant, EvalFlags, Predicate, PredicateEvalError, PredicateProgram, PredicateVm,
+    encode,
 };
 use proptest::prelude::*;
 use serde_json::{Map, Number, Value};
@@ -58,7 +66,7 @@ fn render(segs: &[Seg]) -> String {
     text
 }
 
-/// Reference path resolution: the ADR-0040 selector subset the
+/// Reference path resolution: the ADR-0217 selector subset the
 /// generator emits (member, index, wildcard, descend-member), as plain
 /// recursion over `Value`. Order and duplicates are irrelevant — every
 /// consumer below is existential over the value multiset.
@@ -100,7 +108,7 @@ fn resolve<'v>(value: &'v Value, segs: &[Seg], out: &mut Vec<&'v Value>) {
 }
 
 /// `..k`: apply `.k` to every node in pre-order — self first, then all
-/// children recursively (the ADR-0040 descend shape).
+/// children recursively (the ADR-0217 descend shape).
 fn descend<'v>(value: &'v Value, key: &str, rest: &[Seg], out: &mut Vec<&'v Value>) {
     if let Value::Object(map) = value
         && let Some(child) = map.get(key)
@@ -481,22 +489,35 @@ fn check_case(tp: &Tp, doc: &Value) -> Result<(), TestCaseError> {
     let text = doc.to_string();
     let bytes = JsonParser::new().parse(text.as_bytes()).expect("generated docs parse");
     let tape = TapeDoc::from_bytes(&bytes).expect("parser emits valid idoc");
-    let root = DocValue::from(tape.root());
+    let root = tape.root();
 
-    let outcome = vm.eval(root, u64::MAX).expect("unbounded fuel completes");
+    let mut meter = EntryMeter::new();
+    let outcome = vm.eval(root, u64::MAX, &mut meter).expect("unbounded fuel completes");
     prop_assert_eq!(outcome.verdict, ref_verdict, "verdict: {:?} over {}", tp, text);
     let expected = EvalFlags { missing: ref_flags.missing, type_mismatch: ref_flags.mismatch };
     prop_assert_eq!(outcome.flags, expected, "flags: {:?} over {}", tp, text);
 
-    let again = vm.eval(root, u64::MAX).expect("deterministic");
+    let charged = PATH_WALK_ENTRIES_MAX - meter.left();
+    let mut meter = EntryMeter::with_limit(charged);
+    let again = vm.eval(root, u64::MAX, &mut meter).expect("the exact meter suffices");
     prop_assert_eq!(again, outcome, "verdict, flags, and fuel are deterministic (L7)");
-    let exact = vm.eval(root, outcome.fuel_used).expect("the exact budget suffices");
-    prop_assert_eq!(exact, outcome);
-    prop_assert!(
-        vm.eval(root, outcome.fuel_used - 1).is_err(),
+    prop_assert_eq!(meter.left(), 0, "and so is the charge");
+    let exact = vm.eval(root, outcome.fuel_used, &mut EntryMeter::new());
+    prop_assert_eq!(exact, Ok(outcome), "the exact budget suffices");
+    prop_assert_eq!(
+        vm.eval(root, outcome.fuel_used - 1, &mut EntryMeter::new()),
+        Err(PredicateEvalError::FuelExhausted),
         "one unit less must exhaust (fuel_used {})",
         outcome.fuel_used
     );
+    if let Some(short) = charged.checked_sub(1) {
+        prop_assert_eq!(
+            vm.eval(root, u64::MAX, &mut EntryMeter::with_limit(short)),
+            Err(PredicateEvalError::TooManyEntries),
+            "one charge less must refuse (charged {})",
+            charged
+        );
+    }
     Ok(())
 }
 

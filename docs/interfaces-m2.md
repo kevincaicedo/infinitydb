@@ -32,7 +32,7 @@ Formats defined by ADR-0011 unless noted.
 | Fault-point registry | `inf-foundation`/`inf-log`/`inf-server` | implemented (M2-S16/S17, ADR-0019/0020 — thread-local, feature-gated `fault-points`, deterministic triggers; 8 points wired + CI inventory check across all decl modules) |
 | Crash matrix (definition-as-data + runner) | `tests/crash-matrix` | implemented (M2-S17, ADR-0020 — `m2.toml` rows × policies × workloads × seeds, kill-and-recover on `MemFs`; fsyncgate child-process row; per-PR via workspace tests + expanded-seed nightly) |
 | Sim disk (lose/tear/reorder) | `inf-log::fs::sim` | implemented (M2-S18, ADR-0020 — `SimDisk`: volatile-until-fsync data, dir-fsync-ordered metadata, seeded sector-granular power cuts; driver ops executed by the `inf-sim` `SimDriver`) |
-| Durable plane over `SegmentFs` (generic) | `inf-server` | implemented (M2-S19, ADR-0021 D1 — `ServerPlane<O, F = StdSegmentFs>`, `DurableCell/CkptCell/ManifestCell/BootRecovery<F>`; `begin_recovery(fs, …)`; monomorphized, zero std-tier change) |
+| Durable plane over `SegmentFs` (generic) | `inf-server` | implemented (M2-S19, ADR-0021 D1 — `ServerPlane<O, F = StdSegmentFs>`, `DurableCell/CkptCell/ManifestCell/BootRecovery<F>`; `begin_recovery(fs, …)`; monomorphized, zero std-tier change); **accepted 2026-11-30, implementation open — ADR-0222:** begin_recovery also takes the &Pinned of the loop that drives the cell |
 | Detached control plane (`ControlInbox`) | `inf-server` | implemented (M2-S19, ADR-0021 D2 — `ControlHandle::detached[_with_catalog]` + inline `drain(fs, dir)`: catalog swaps + unlinks inside the deterministic sim loop; `load_catalog_from<F>`); the detached and spawned control planes take the cell's file system and return the worker and each cell's tier-file transport part (ADR-0156 D3, D5) |
 | Durability oracle + sweep (`m2-durable`) | `inf-sim` | implemented (M2-S19, ADR-0021 D3-D5 — ack-stream oracle incl. the survival audit on taxonomy-refused boots; `--sweep/--shard/--out`; 10k-seed gate artifact green; `Plant::FsyncLies` canary) |
 | Checkpoint board (`CkptBoard`/`CkptSlot`) | `inf-server::control` | implemented (M2-S20, ADR-0021 D6 — per-cell request/publication epoch slots; publication at the MANIFEST swap's dir-fsync commit; aborted swaps retry after backoff so `WAIT` cannot hang. ADR-0159 A1: an all-cell request word beside the slots, requests issued only by partition credits, cells observe the board through a bounded sweep) |
@@ -314,6 +314,12 @@ ignores its unaddressable suffix.
   `inf_server::EXIT_DURABLE_FAILSTOP` (= 3) after freezing the watermark
   — zero acks for the affected batch, proven by the child-process
   fsyncgate test).
+
+  > **Accepted 2026-11-30, implementation open — ADR-0221:** after the exhaustion nothing is staged but a
+  > begin marker whose frame has a segment, and every staged frame has one
+  > (D3). `NoSpace` on a frame's write is claimed for `MemFs` alone (ADR-0168
+  > D11).
+
 - Append protocol: `begin_frame(len, now) -> FrameSlot` (rotates if
   needed, reserves the base LSN) →
   `FrameBuilder::finalize(slot.first_record_lsn())` → `commit_frame(slot,
@@ -362,6 +368,13 @@ those driver ops against the same `SimDisk`.
 > `SegmentIoMode::layout()` names the mode's `FrameLayout` once
 > (`Buffered → Packed`, `Direct → Aligned`). The bullets below state the
 > rest of the shape (ADR-0191 D1, D3, D4).
+
+> **Accepted 2026-11-30, implementation open — ADR-0221:** row 5 is `segment_bytes ≥
+> 2·max_sealed_frame_bytes + pool_wait_bytes() + FRAME_ALIGN` (D3).
+> `SegmentBelowFrame` carries the least legal segment.
+> `max_sealed_frame_bytes` stays the bound of one frame. `DurableCell::admit`
+> answers `Oversized`, `Full`, `NoSpace` or `Fits`, the ring before the space,
+> and `admit_marker` reads `frame_has_segment` in the space's place (D3).
 
 - `SegmentIoMode::{Buffered, Direct}` on `SegmentConfig::io_mode`
   (default `Buffered` — the M2 path byte-for-byte) plus
@@ -561,6 +574,13 @@ is the K = 1 constructor tests and tooling use.
 > domain is `1..=DEFAULT_MAX_FRAME_LEN >> 20`, written from the constant.
 > The bullets below state the ring's steps (ADR-0191 D1, D3).
 
+> **Accepted 2026-11-30, implementation open — ADR-0221:** row 5 is `segment_bytes ≥
+> 2·max_sealed_frame_bytes + pool_wait_bytes() + FRAME_ALIGN` (D3).
+> `SegmentBelowFrame` carries the least legal segment.
+> `max_sealed_frame_bytes` stays the bound of one frame. `DurableCell::admit`
+> answers `Oversized`, `Full`, `NoSpace` or `Fits`, the ring before the space,
+> and `admit_marker` reads `frame_has_segment` in the space's place (D3).
+
 - EXECUTE: `stage(&MutationEffect) -> Result<StagedAt, StagingFull>` —
   in-place encode, zero steady-state allocation (counting-allocator
   enforced); `StagingFull{needed, available}` is the typed backpressure
@@ -748,6 +768,10 @@ discipline:
   `SegmentRotor::maintain_deferred` (next-segment prealloc), both reactor
   tiers only; the synchronous tier (`open_cell_log`, tests, tooling)
   keeps blocking creates + dir-fsyncs.
+
+  > **Accepted 2026-11-30, implementation open — ADR-0222:** `open_cell_log`
+  > is then built under `test-support` alone, which no shipping build enables.
+
 - **Boot/prealloc metadata barriers** (`GroupCommit::register_boot_barrier`
   / `register_prealloc_barrier`, `SyncReason::{BootBarrier,
   PreallocBarrier}`): driver-ridden fdatasyncs on dir handles (held by the
@@ -827,6 +851,10 @@ discipline:
 > coverage-neutral barrier and a completion change nothing. So no due outlives the barrier that
 > covers it, and `request_final_sync()`, which runs the tick's rule, leaves a quiet cell
 > quiescent once its last barrier completes.
+
+> **Accepted 2026-11-30, implementation open — ADR-0221:** ADR-0199 D2.2's rule has three callers, the
+> everysec tick, the stop's final sync and the checkpoint footer, through
+> `owe_through_now`, each counted apart (D2). No rule of the due moves.
 
 **The ledger's classes (2026-10-29).** Every `SyncReason` belongs to one
 `LedgerClass`, and each class holds at most its budget of entries unfolded:
@@ -1024,6 +1052,14 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
   footer-complete; `.new` orphans are S11 GC's job. S11's MANIFEST is the
   only authority that *names* checkpoints and must enforce
   `begin-LSN ≤ durability watermark` before publishing.
+
+  > **Accepted 2026-11-30, implementation open — ADR-0221:** the MANIFEST is staged only when the log is
+  > durable through the image's end, the last durable seq staged when the
+  > footer is pushed (D1), which subsumes `begin-LSN ≤ watermark`. The slice
+  > that pushes the footer owes the log's sync (D2). An attempt that aborts or
+  > is abandoned keeps its resolved marker for the next while it is the log's
+  > last record (D3).
+
 - Loader `read_ick`: validate-then-yield per section, footer audit
   (counts + digest + no trailing bytes); every structural error is typed
   and fail-stop for recovery. Fuzz target `ick_decode`, fuzzed by the full
@@ -1128,6 +1164,17 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
   (polled in MAINTAIN — the persisted-epoch pattern). One checkpoint in
   flight per cell; triggers latch, never stack. `INF.CKPT`/`BGSAVE` ride
   this.
+
+  > **Accepted 2026-11-30, implementation open — ADR-0221:** a begin needs `admit_marker` to answer `Fits`,
+  > or the kept marker of an attempt that ended before its commit, in the
+  > place of staging room for the begin marker (D3). What began an attempt is
+  > discharged when its `.ick`'s name is durable, not at the rename: the
+  > request served is cleared, the trigger's base moves to the marker's
+  > totals, `ckpt_bytes_last` is the image's, the interval is derived. An
+  > attempt that ends before that hands its cause back as that cause: a
+  > request to the latch, an interval left due, never an interval or a
+  > relocation pressure as a request (D4).
+
 - Manual requests are issued, never counted (ADR-0159 D1, A1):
   - A boot's partition (`inf_foundation::issue`) mints `N + 1` quotas of
     `floor((u64::MAX − N) / (N + 1))` units — one per cell, one for the
@@ -1226,6 +1273,15 @@ the cap, which bounds recovery); `derive_interval` release-asserts
 > yields the floor. `replay_bytes_per_s` is the probed read rows' per-cell
 > share (1 GiB/s only on an unprobed node). `interval_bytes = 0` disables
 > the interval cause only; the relocation-pressure cause is not built.
+
+> **Accepted 2026-11-30, implementation open — ADR-0221:** a begin needs `admit_marker` to answer `Fits`, or
+> the kept marker of an attempt that ended before its commit, in the place of
+> staging room for the begin marker (D3). What began an attempt is discharged
+> when its `.ick`'s name is durable, not at the rename: the request served is
+> cleared, the trigger's base moves to the marker's totals, `ckpt_bytes_last`
+> is the image's, the interval is derived. An attempt that ends before that
+> hands its cause back as that cause: a request to the latch, an interval left
+> due, never an interval or a relocation pressure as a request (D4).
 
 ## Device budget (`inf-runtime::budget`, M4.5-S36 — ADR-0088 D1/D2b, ADR-0178)
 
@@ -1392,6 +1448,11 @@ debug assertion carrying `unsliced-drop`, outside an unwind. Dropped while
 `Assembling` it is an abandoned assembly, once `Stopping` process teardown;
 neither counts.
 
+> **Accepted 2026-11-30, implementation open — ADR-0222:** `Recovery::new` is
+> then crate-private. `ServerPlane::begin_recovery` takes no census: it passes
+> a clone of its plane's. A host passes its own only under `test-support`, to
+> `Recovery::unpinned` or `open_cell_log`.
+
 `INFO caps`, cell scope (a node fold is the reader's sum):
 `caps_scope:cell`, `cap_census_phase` (`assembling`, `serving`,
 `stopping`), `cap_assembly_violations`, `cap_unsliced_drops`, `cap_rows`,
@@ -1455,6 +1516,11 @@ count the arrivals that found it full.
   server's step tests and the sliced end-to-end tests.
   `IckReader` is the pull-based `.ick` loader (`read_ick` reimplemented
   on it; same audit, same fuzz target).
+
+  > **Accepted 2026-11-30, implementation open — ADR-0222:** a shipping build
+  > drives this machine through `ServerPlane::begin_recovery` alone;
+  > `open_cell_log` is then `test-support`'s.
+
 - > **Accepted 2026-10-04, implementation open — ADR-0174 A1:** the bound
   > above then reads: a checkpoint or replay step, and each step of the
   > tiered boot, is bounded by its budget, counted in charged work (the
@@ -1474,6 +1540,30 @@ count the arrivals that found it full.
   the prealloc-slack credits progress also carries). Unthrottled boots
   never park (`before_park`); recovery failure surfaces via
   `take_boot_error` → the assembly fail-stops the process.
+
+  > **Accepted 2026-11-30, implementation open — ADR-0222:** a durable boot
+  > owns its directory before it reads it. The directory is made if absent and
+  > opened once; its file system is read from that descriptor; `LOCK` is
+  > opened relative to it and locked, or refused at once; the directory's own
+  > lock is taken, waited for at most 60 s; the path must still name it
+  > (`owned`). Nothing else of the directory is read, written, made or
+  > unlinked before `owned`. Then, as before: the port check, the key-hash
+  > secret and its MANIFEST scan, the topology, the catalog, the control
+  > thread, the device probe; each cell's ring, the directory's descriptor in
+  > its registered-file table; its loop; `begin_recovery`. `begin_recovery`
+  > requires the `&Pinned` of the loop that will drive this cell, and asks it
+  > whether the path still names the directory before its first read. Where it
+  > does not (gone, another directory, or a `stat` that fails),
+  > `begin_recovery` still returns nothing: it starts no recovery, the cell
+  > stays loading, and `take_boot_error` hands the assembly the typed error,
+  > which fail-stops the process before this cell's first read. In the
+  > simulator, which has no directory, the answer is always yes, with no
+  > system call. A driver that keeps a file write past the system call that
+  > made it mints a `Pinned` only over a hold it keeps until its last request
+  > ends; one that does not mints it freely, and says so. At a clean stop
+  > `CellLoop::release` consumes the loop and gives the hold back once no file
+  > write or sync is in its ring. Not built.
+
 - **`-LOADING` gate (wire layer):** `CmdFlags::LOADING` in the command
   registry — membership pinned to *observed* Redis 8.0.5 behavior
   (captured 2026-07-03; notably **PING is gated** there). While `RecoveryBoard::all_ready()`
@@ -1577,6 +1667,15 @@ count the arrivals that found it full.
   ever; the interval trigger re-bases to the **begin-time** staging total
   (a publish-time rebase lets a paced walk's lag escape the trigger —
   unbounded retained log; ADR-0017 D2).
+
+  > **Accepted 2026-11-30, implementation open — ADR-0221:** the guard is `durable_seq ≥ end`, not
+  > `watermark ≥ begin-LSN` (D1). The list runs from the begin's segment
+  > through the durable watermark's, never an active segment whose directory
+  > entry is owed (D5). A failed barrier before the `.ick`'s name is durable
+  > abandons the attempt, and a refused open of its directory is asked again;
+  > a failure after it stages, renames and syncs anew (D4). The writer emits
+  > epoch 3 alone (ADR-0094 D6), where this section still says 1.
+
 - Truncation: sealed segments below the durable floor are forgotten by
   the rotor and their unlinks **delegated to the control thread**
   (freeing pages is O(size) — a measured loop stall); `.ick` GC keeps
@@ -1613,6 +1712,10 @@ count the arrivals that found it full.
   full-replay fallback. `open_cell_log` is generic over `SegmentFs` (DST
   seam); recovery is digest-deterministic (`Keyspace::state_digest`,
   same-files ⇒ same digest + same resume LSN, CI-asserted).
+
+  > **Accepted 2026-11-30, implementation open — ADR-0222:** `open_cell_log`
+  > is then `test-support`'s; the digest rule is unchanged.
+
   ADR-0137 adds the simulator's separate `state_hash`: event/step clocks,
   boot/ready/end boundaries, recovered keyspace digests and disk-image
   names/bytes. The apply-trace encoding and release trace baselines stay
@@ -2158,6 +2261,10 @@ a comment).
 
 ## 1. `GroupCommit` — submission-ordered fsync ledger (`inf-log/src/commit.rs`)
 
+> **Accepted 2026-11-30, implementation open — ADR-0221:** ADR-0199 D2.2's rule has three callers, the
+> everysec tick, the stop's final sync and the checkpoint footer, through
+> `owe_through_now`, each counted apart (D2). No rule of the due moves.
+
 The watermark-honesty core: the watermark advances only through the
 **done-prefix** of a submission-ordered ledger whose coverage is monotone.
 Every durable ack (`WatermarkGate`) and every MANIFEST publication gates on
@@ -2287,6 +2394,10 @@ model chapter for this whole audit. Nothing to promote.
 ---
 
 ## 4. Checkpoint + MANIFEST swap (`inf-server/src/ckpt.rs`)
+
+> **Accepted 2026-11-30, implementation open — ADR-0221:** the swap takes a `CoveredImage`, made by `cover`
+> at `durable_seq ≥ end`: a type, not a checked branch (D1). Row 4.2's
+> `idle()` assert stays.
 
 `CkptPhase` (stream) and `SwapPhase` (recovery-unit transition). Failure
 policy here is **abort, never fail-stop** (nothing is acked against an

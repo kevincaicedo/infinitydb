@@ -23,15 +23,21 @@
 //! whole reply inside [`commit_delta`] before its commit, so a reply over
 //! the account refuses before anything changed; a reply known only after
 //! its effect reserves its fixed shape's maximum before that effect.
+//!
+//! Every loop over document data a command runs is charged to its one
+//! [`EntryMeter`] (ADR-0217 D6), which the reply carries; a spent meter is
+//! the command's error, before anything is written.
 
 mod reply;
 
 use std::num::NonZeroU32;
 
 use inf_doc::apply::{ApplyError, ApplyOp, ApplyOutcome, MatchResult, Number, apply};
-use inf_doc::path::{EvalLimits, Matches, PathProgram, Segment, eval, resolve};
+use inf_doc::path::{EntryMeter, EvalError, EvalLimits, Evaluation, PathProgram, Segment, eval};
 use inf_doc::ser::{Reply, ReplyTooLarge, SerializeOpts};
-use inf_doc::{CanonicalDoc, DeltaOpcode, DocValue, ObjCursor, TapeDoc, encode_apply_op};
+use inf_doc::{
+    CanonicalDoc, DeltaOpcode, MatchArr, MatchObj, MatchValue, TapeDoc, encode_apply_op,
+};
 use inf_foundation::time::Nanos;
 use inf_store::{
     CellStore, JsonRead, JsonScalarPatch, JsonSetOptions, JsonSetOutcome, OpError, SetCond,
@@ -187,7 +193,9 @@ pub(crate) fn execute_json(
     now: Nanos,
     w: &mut RespWriter<'_>,
 ) {
-    let reply = JsonReply::open(w, store.doc_reply_limit());
+    #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
+    let meter = EntryMeter::new();
+    let reply = JsonReply::open(w, store.doc_reply_limit(), meter);
     let settled = match id {
         CommandId::JsonSet => set(argv, store, cx, now, reply),
         CommandId::JsonGet => get(argv, store, cx, now, reply),
@@ -218,6 +226,8 @@ pub(crate) fn execute_json(
         "a declined reply refused nothing"
     );
     fold_reply_refusals(&cx.node, settled.refusals(), settled.refused_bytes());
+    let walks_refused = &cx.node.json_path_walks_refused_cell;
+    walks_refused.set(walks_refused.get().saturating_add(settled.walks_refused()));
 }
 
 /// The one fold of a reply's refusal figures into this cell's counters
@@ -485,7 +495,7 @@ struct SetTarget<'t> {
 
 /// Path sets run replace-or-create per ADR-0041 D6.
 fn set_path(
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
     store: &mut CellStore,
     target: &SetTarget<'_>,
     cx: &ConnCx,
@@ -497,7 +507,7 @@ fn set_path(
     };
     let doc = TapeDoc::from_validated_bytes(&frozen);
     let limits = eval_limits(store);
-    let matches = match eval(target.program, DocValue::from(doc.root()), &limits) {
+    let matches = match eval(target.program, doc.root(), &limits, reply.meter()) {
         Ok(matches) => matches,
         Err(error) => return reply.decline(ReplyError::Eval(error)),
     };
@@ -532,7 +542,7 @@ fn set_path(
 
 #[allow(clippy::too_many_arguments)]
 fn set_apply(
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
     store: &mut CellStore,
     target: &SetTarget<'_>,
     doc: &TapeDoc<'_>,
@@ -541,7 +551,8 @@ fn set_apply(
     cx: &ConnCx,
     now: Nanos,
 ) -> Settled {
-    match apply(doc, program, op, &eval_limits(store), store.doc_limits()) {
+    let limits = eval_limits(store);
+    match apply(doc, program, op, &limits, store.doc_limits(), reply.meter()) {
         Ok(outcome) if outcome.document.is_some() => {
             let edit = PathEdit { key: target.key, program, op, outcome: &outcome };
             commit_delta(reply, &edit, store, cx, now, |reply| Ok(reply.ok()?))
@@ -624,39 +635,29 @@ fn get_build<'a>(
     let Some(read) = read_doc(store, argv.arg(1), now)? else {
         return Ok(reply.null()?);
     };
-    let mut match_sets: Vec<Matches> = Vec::with_capacity(programs.len());
+    let mut members: Vec<(&[u8], Reply<'_>)> = Vec::with_capacity(programs.len());
     for (program, path) in programs.iter().zip(&args.paths) {
-        let matches = eval(program, read.root, &limits).map_err(ReplyError::Eval)?;
-        if program.is_legacy() && matches.is_empty() {
+        let evaluation = eval(program, read.root, &limits, reply.meter())?;
+        let Some(tree) = path_reply(program, evaluation) else {
             return Err(ReplyError::PathMissing(path).into());
-        }
-        match_sets.push(matches);
+        };
+        members.push((*path, tree));
     }
-    let tree = if programs.len() == 1 {
-        path_reply(read.root, &programs[0], &match_sets[0])
-    } else {
-        let members = args
-            .paths
-            .iter()
-            .zip(programs.iter().zip(&match_sets))
-            .map(|(path, (program, m))| (*path, path_reply(read.root, program, m)))
-            .collect();
-        Reply::Object(members)
+    let tree = match members.len() {
+        1 => members.swap_remove(0).1,
+        _ => Reply::Object(members),
     };
-    Ok(reply.reply_tree(&tree, &args.opts)?)
+    reply.reply_tree(&tree, &args.opts)
 }
 
 /// One path's reply subtree: `$` mode wraps every match in an array;
-/// legacy answers the first match (reads — ADR-0041 D7; the zero-match
-/// legacy error was handled at eval time).
-fn path_reply<'a>(root: DocValue<'a>, program: &PathProgram, matches: &Matches) -> Reply<'a> {
-    let resolve_match =
-        |i: usize| resolve(root, matches.get(i)).expect("matches resolve on their own document");
-    if program.is_legacy() {
-        debug_assert!(!matches.is_empty(), "legacy zero-match errored at eval");
-        return Reply::Value(resolve_match(0));
+/// legacy answers the first match (reads — ADR-0041 D7), and none has none.
+fn path_reply<'a>(program: &PathProgram, evaluation: Evaluation<'a>) -> Option<Reply<'a>> {
+    let mut values = evaluation.into_values().into_iter().map(Reply::Value);
+    match program.is_legacy() {
+        true => values.next(),
+        false => Some(Reply::Array(values.collect())),
     }
-    Reply::Array((0..matches.len()).map(|i| Reply::Value(resolve_match(i))).collect())
 }
 
 fn mget(
@@ -694,10 +695,12 @@ fn mget_build(
         // match, `$` paths the full match array ("[]" when none). A null
         // is content, not a refusal.
         let element = match store.json_get(argv.arg(i), now) {
-            Ok(Some(read)) => match eval(program, read.root, &limits) {
-                Ok(m) if program.is_legacy() && m.is_empty() => None,
-                Ok(m) => Some(path_reply(read.root, program, &m)),
-                Err(_) => None,
+            Ok(Some(read)) => match eval(program, read.root, &limits, reply.meter()) {
+                Ok(evaluation) => path_reply(program, evaluation),
+                // The cell's keys share one meter: its end is the command's
+                // (ADR-0217 D6), never one key's null.
+                Err(error @ EvalError::TooManyEntries) => return Err(error.into()),
+                Err(EvalError::TooManyMatches) => None,
             },
             Ok(None) | Err(_) => None,
         };
@@ -716,7 +719,7 @@ fn del(
     store: &mut CellStore,
     cx: &ConnCx,
     now: Nanos,
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
 ) -> Settled {
     let key = argv.arg(1);
     let path: &[u8] = if argv.len() > 2 { argv.arg(2) } else { b"." };
@@ -734,7 +737,8 @@ fn del(
     };
     let doc = TapeDoc::from_validated_bytes(&frozen);
     let op = ApplyOp::Del;
-    match apply(&doc, &program, &op, &eval_limits(store), store.doc_limits()) {
+    let limits = eval_limits(store);
+    match apply(&doc, &program, &op, &limits, store.doc_limits(), reply.meter()) {
         Ok(outcome) => {
             let applied = i64::from(outcome.applied);
             let edit = PathEdit { key, program: &program, op: &op, outcome: &outcome };
@@ -800,48 +804,46 @@ fn type_of_build<'a>(
     let Some(read) = read_doc(store, argv.arg(1), now)? else {
         return Ok(reply.null()?);
     };
-    let matches = eval(&program, read.root, &limits).map_err(ReplyError::Eval)?;
-    let name = |i: usize| {
-        type_name(resolve(read.root, matches.get(i)).expect("matches resolve on their document"))
-    };
+    let evaluation = eval(&program, read.root, &limits, reply.meter())?;
+    let values = evaluation.values();
     match (reply.protocol(), program.is_legacy()) {
-        (Protocol::Resp2, true) => match matches.is_empty() {
-            true => reply.null()?,
-            false => reply.bulk(name(0).as_bytes())?,
+        (Protocol::Resp2, true) => match values.first() {
+            None => reply.null()?,
+            Some(value) => reply.bulk(type_name(value).as_bytes())?,
         },
         (Protocol::Resp2, false) => {
-            reply.array_header(matches.len())?;
-            for i in 0..matches.len() {
-                reply.bulk(name(i).as_bytes())?;
+            reply.array_header(values.len())?;
+            for value in values {
+                reply.bulk(type_name(value).as_bytes())?;
             }
         }
         (Protocol::Resp3, true) => {
             reply.array_header(1)?;
-            match matches.is_empty() {
-                true => reply.null()?,
-                false => reply.bulk(name(0).as_bytes())?,
+            match values.first() {
+                None => reply.null()?,
+                Some(value) => reply.bulk(type_name(value).as_bytes())?,
             }
         }
         (Protocol::Resp3, false) => {
-            reply.array_header(matches.len())?;
-            for i in 0..matches.len() {
+            reply.array_header(values.len())?;
+            for value in values {
                 reply.array_header(1)?;
-                reply.bulk(name(i).as_bytes())?;
+                reply.bulk(type_name(value).as_bytes())?;
             }
         }
     }
     Ok(())
 }
 
-fn type_name(value: DocValue<'_>) -> &'static str {
+fn type_name(value: &MatchValue<'_>) -> &'static str {
     match value {
-        DocValue::Null => "null",
-        DocValue::Bool(_) => "boolean",
-        DocValue::I64(_) => "integer",
-        DocValue::F64(_) => "number",
-        DocValue::Str(_) => "string",
-        DocValue::Obj(_) => "object",
-        DocValue::Arr(_) => "array",
+        MatchValue::Null => "null",
+        MatchValue::Bool(_) => "boolean",
+        MatchValue::I64(_) => "integer",
+        MatchValue::F64(_) => "number",
+        MatchValue::Str(_) => "string",
+        MatchValue::Obj(_) => "object",
+        MatchValue::Arr(_) => "array",
     }
 }
 
@@ -897,8 +899,8 @@ fn num_op(
         Err(OpError::NanOrInf) => return fixed.decline(ReplyError::Apply(ApplyError::NotANumber)),
         Err(error) => return fixed.decline(ReplyError::Op(error)),
     };
-    let reply = fixed.reopen(unapplied);
-    let outcome = match mutate_with(store, key, &program, &op, now) {
+    let mut reply = fixed.reopen(unapplied);
+    let outcome = match mutate_with(store, key, &program, &op, now, reply.meter()) {
         Ok(outcome) => outcome,
         Err(error) => return reply.decline(error),
     };
@@ -943,12 +945,12 @@ fn number_reply<'a>(
     let members = results
         .iter()
         .map(|result| match number_of(result) {
-            Some(Number::I64(value)) => Reply::Value(DocValue::I64(value)),
-            Some(Number::F64(value)) => Reply::Value(DocValue::F64(value)),
-            None => Reply::Value(DocValue::Null),
+            Some(Number::I64(value)) => Reply::Value(MatchValue::I64(value)),
+            Some(Number::F64(value)) => Reply::Value(MatchValue::F64(value)),
+            None => Reply::Value(MatchValue::Null),
         })
         .collect();
-    Ok(reply.reply_tree(&Reply::Array(members), &SerializeOpts::default())?)
+    reply.reply_tree(&Reply::Array(members), &SerializeOpts::default())
 }
 
 fn number_of(result: &MatchResult) -> Option<Number> {
@@ -976,7 +978,7 @@ fn str_append(
     store: &mut CellStore,
     cx: &ConnCx,
     now: Nanos,
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
 ) -> Settled {
     let key = argv.arg(1);
     let (path, value): (&[u8], &[u8]) = if argv.len() == 3 {
@@ -993,10 +995,14 @@ fn str_append(
         return reply.decline(ReplyError::Line("ERR value is not a string"));
     };
     let operand = TapeDoc::from_validated_bytes(&operand_doc);
-    let DocValue::Str(payload) = DocValue::from(operand.root()) else {
+    let MatchValue::Str(payload) = operand.root() else {
         return reply.decline(ReplyError::Line("ERR value is not a string"));
     };
-    let op = ApplyOp::StrAppend(payload.as_bytes());
+    let mut text = Vec::with_capacity(payload.len());
+    if let Err(error) = payload.copy_into(&mut text, reply.meter()) {
+        return reply.decline(ReplyError::Eval(error));
+    }
+    let op = ApplyOp::StrAppend(&text);
     let count = PerMatchCount { noun: "a string", project: string_len_result };
     mutate_counting(reply, store, cx, key, path, &op, now, count)
 }
@@ -1022,14 +1028,14 @@ fn str_len(
     now: Nanos,
     reply: JsonReply<'_, '_>,
 ) -> Settled {
-    int_read(argv, store, cx, now, reply, "a string", |v| match v {
-        DocValue::Str(s) => Some(s.as_bytes().len() as i64),
-        DocValue::Null
-        | DocValue::Bool(_)
-        | DocValue::I64(_)
-        | DocValue::F64(_)
-        | DocValue::Obj(_)
-        | DocValue::Arr(_) => None,
+    int_read(argv, store, cx, now, reply, "a string", |value, _meter| match value {
+        MatchValue::Str(s) => Ok(Some(s.len() as u64)),
+        MatchValue::Null
+        | MatchValue::Bool(_)
+        | MatchValue::I64(_)
+        | MatchValue::F64(_)
+        | MatchValue::Obj(_)
+        | MatchValue::Arr(_) => Ok(None),
     })
 }
 
@@ -1037,9 +1043,7 @@ fn str_len(
 /// `OBJLEN`): optional path defaults to legacy root; missing key answers
 /// null; `$` mode arrays with nulls for inapplicable matches; legacy
 /// answers the first match or the pinned `does not contain a {noun}`
-/// error. (The legacy zero-match arm is checked **before** projecting —
-/// the S13 review caught the previous tuple-match shape evaluating
-/// `matches.get(0)` on an empty set, a reachable panic.)
+/// error. A projection that loops charges the command's meter.
 fn int_read(
     argv: &(impl Argv + ?Sized),
     store: &mut CellStore,
@@ -1047,7 +1051,7 @@ fn int_read(
     now: Nanos,
     mut reply: JsonReply<'_, '_>,
     noun: &'static str,
-    project: impl Fn(DocValue<'_>) -> Option<i64>,
+    project: impl Fn(&MatchValue<'_>, &mut EntryMeter) -> Result<Option<u64>, EvalError>,
 ) -> Settled {
     let path: &[u8] = if argv.len() > 2 { argv.arg(2) } else { b"." };
     let built = int_read_build(argv, store, cx, now, &mut reply, (path, noun), project);
@@ -1061,32 +1065,37 @@ fn int_read_build<'a>(
     now: Nanos,
     reply: &mut JsonReply<'_, '_>,
     (path, noun): (&'a [u8], &'static str),
-    project: impl Fn(DocValue<'_>) -> Option<i64>,
+    project: impl Fn(&MatchValue<'_>, &mut EntryMeter) -> Result<Option<u64>, EvalError>,
 ) -> ReplyBuild<'a> {
     let program = compile(store, cx, path)?;
     let limits = eval_limits(store);
     let Some(read) = read_doc(store, argv.arg(1), now)? else {
         return Ok(reply.null()?);
     };
-    let matches = eval(&program, read.root, &limits).map_err(ReplyError::Eval)?;
-    let value_of = |i: usize| resolve(read.root, matches.get(i)).and_then(&project);
+    let evaluation = eval(&program, read.root, &limits, reply.meter())?;
+    let values = evaluation.values();
     if program.is_legacy() {
-        if matches.is_empty() {
+        let Some(first) = values.first() else {
             return Err(ReplyError::PathMissing(path).into());
-        }
-        return match value_of(0) {
-            Some(n) => Ok(reply.int(n)?),
+        };
+        return match project(first, reply.meter())? {
+            Some(n) => Ok(reply.int(count_int(n))?),
             None => Err(ReplyError::NotContaining { path, noun }.into()),
         };
     }
-    reply.array_header(matches.len())?;
-    for i in 0..matches.len() {
-        match value_of(i) {
-            Some(n) => reply.int(n)?,
+    reply.array_header(values.len())?;
+    for value in values {
+        match project(value, reply.meter())? {
+            Some(n) => reply.int(count_int(n))?,
             None => reply.null()?,
         }
     }
     Ok(())
+}
+
+/// A document's counts and lengths are far below the integer reply's range.
+fn count_int(count: u64) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
 }
 
 /// `TOGGLE`: the `Toggle` shape is reserved before the in-place probe;
@@ -1129,8 +1138,8 @@ fn toggle(
         Ok(None) => return fixed.decline(ReplyError::Line(MISSING_KEY)),
         Err(error) => return fixed.decline(ReplyError::Op(error)),
     };
-    let reply = fixed.reopen(unapplied);
-    let outcome = match mutate_with(store, key, &program, &op, now) {
+    let mut reply = fixed.reopen(unapplied);
+    let outcome = match mutate_with(store, key, &program, &op, now, reply.meter()) {
         Ok(outcome) => outcome,
         Err(error) => return reply.decline(error),
     };
@@ -1178,12 +1187,12 @@ fn clear(
     store: &mut CellStore,
     cx: &ConnCx,
     now: Nanos,
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
 ) -> Settled {
     let key = argv.arg(1);
     let path: &[u8] = if argv.len() > 2 { argv.arg(2) } else { b"." };
     let op = ApplyOp::Clear;
-    let (program, outcome) = match mutate(store, cx, key, path, &op, now) {
+    let (program, outcome) = match mutate(store, cx, key, path, &op, now, reply.meter()) {
         Ok(planned) => planned,
         Err(error) => return reply.decline(error),
     };
@@ -1269,7 +1278,7 @@ fn arr_pop(
     store: &mut CellStore,
     cx: &ConnCx,
     now: Nanos,
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
 ) -> Settled {
     let key = argv.arg(1);
     let path: &[u8] = if argv.len() > 2 { argv.arg(2) } else { b"." };
@@ -1290,7 +1299,8 @@ fn arr_pop(
     };
     let doc = TapeDoc::from_validated_bytes(&frozen);
     let op = ApplyOp::ArrPop { index };
-    let outcome = match apply(&doc, &program, &op, &eval_limits(store), store.doc_limits()) {
+    let limits = eval_limits(store);
+    let outcome = match apply(&doc, &program, &op, &limits, store.doc_limits(), reply.meter()) {
         Ok(outcome) => outcome,
         Err(error) => return reply.decline(ReplyError::Apply(error)),
     };
@@ -1312,7 +1322,6 @@ fn pop_reply<'a>(
     results: &[MatchResult],
 ) -> ReplyBuild<'a> {
     let opts = SerializeOpts::default();
-    let popped = |at: u32| DocValue::from(doc.value_at(at as usize));
     if legacy {
         // Last array match wins: its popped value, or null when it was
         // empty; no array match at all takes the type/path error arms.
@@ -1321,7 +1330,7 @@ fn pop_reply<'a>(
             .rev()
             .find(|r| matches!(r, MatchResult::Popped(_) | MatchResult::PoppedEmpty));
         return match last_array {
-            Some(MatchResult::Popped(at)) => Ok(reply.document(popped(*at), &opts)?),
+            Some(MatchResult::Popped(at)) => Ok(reply.document(doc.value_at(*at), &opts)?),
             Some(_) => Ok(reply.null()?),
             None if results.is_empty() => Err(ReplyError::PathMissing(path).into()),
             None => Err(ReplyError::NotContaining { path, noun: "an array" }.into()),
@@ -1330,7 +1339,7 @@ fn pop_reply<'a>(
     reply.array_header(results.len())?;
     for result in results {
         match result {
-            MatchResult::Popped(at) => reply.document(popped(*at), &opts)?,
+            MatchResult::Popped(at) => reply.document(doc.value_at(*at), &opts)?,
             MatchResult::Skipped
             | MatchResult::Num(_)
             | MatchResult::Len(_)
@@ -1351,14 +1360,14 @@ fn arr_len(
     now: Nanos,
     reply: JsonReply<'_, '_>,
 ) -> Settled {
-    int_read(argv, store, cx, now, reply, "an array", |v| match v {
-        DocValue::Arr(a) => Some(a.len() as i64),
-        DocValue::Null
-        | DocValue::Bool(_)
-        | DocValue::I64(_)
-        | DocValue::F64(_)
-        | DocValue::Str(_)
-        | DocValue::Obj(_) => None,
+    int_read(argv, store, cx, now, reply, "an array", |value, meter| match value {
+        MatchValue::Arr(array) => Ok(Some(array.len(meter)?)),
+        MatchValue::Null
+        | MatchValue::Bool(_)
+        | MatchValue::I64(_)
+        | MatchValue::F64(_)
+        | MatchValue::Str(_)
+        | MatchValue::Obj(_) => Ok(None),
     })
 }
 
@@ -1372,35 +1381,43 @@ enum Needle {
     Str(Vec<u8>),
 }
 
-/// Default limits on purpose: a scalar needle is wire-bounded and never
-/// stored.
-fn parse_scalar_needle(text: &[u8]) -> Option<Needle> {
+/// `None` is a value that is no scalar. Default limits on purpose: a scalar
+/// needle is wire-bounded and never stored.
+fn parse_scalar_needle(text: &[u8], meter: &mut EntryMeter) -> Result<Option<Needle>, EvalError> {
     let mut parser = inf_doc::JsonParser::new();
-    let idoc = parser.parse(text).ok()?;
+    let Ok(idoc) = parser.parse(text) else { return Ok(None) };
     let doc = TapeDoc::from_validated_bytes(&idoc);
-    match DocValue::from(doc.root()) {
-        DocValue::Null => Some(Needle::Null),
-        DocValue::Bool(b) => Some(Needle::Bool(b)),
-        DocValue::I64(v) => Some(Needle::I64(v)),
-        DocValue::F64(v) => Some(Needle::F64(v)),
-        DocValue::Str(s) => Some(Needle::Str(s.as_bytes().to_vec())),
-        DocValue::Obj(_) | DocValue::Arr(_) => None,
-    }
+    Ok(Some(match doc.root() {
+        MatchValue::Null => Needle::Null,
+        MatchValue::Bool(b) => Needle::Bool(b),
+        MatchValue::I64(v) => Needle::I64(v),
+        MatchValue::F64(v) => Needle::F64(v),
+        MatchValue::Str(s) => {
+            let mut bytes = Vec::with_capacity(s.len());
+            s.copy_into(&mut bytes, meter)?;
+            Needle::Str(bytes)
+        }
+        MatchValue::Obj(_) | MatchValue::Arr(_) => return Ok(None),
+    }))
 }
 
-fn scalar_eq(value: DocValue<'_>, needle: &Needle) -> bool {
-    match (value, needle) {
-        (DocValue::Null, Needle::Null) => true,
-        (DocValue::Bool(a), Needle::Bool(b)) => a == *b,
-        (DocValue::I64(a), Needle::I64(b)) => a == *b,
+fn scalar_eq(
+    value: MatchValue<'_>,
+    needle: &Needle,
+    meter: &mut EntryMeter,
+) -> Result<bool, EvalError> {
+    Ok(match (value, needle) {
+        (MatchValue::Null, Needle::Null) => true,
+        (MatchValue::Bool(a), Needle::Bool(b)) => a == *b,
+        (MatchValue::I64(a), Needle::I64(b)) => a == *b,
         // Mixed-width numbers compare numerically (`1` matches `1.0`)
         // (ADR-0042 D3).
-        (DocValue::I64(a), Needle::F64(b)) => a as f64 == *b,
-        (DocValue::F64(a), Needle::I64(b)) => a == *b as f64,
-        (DocValue::F64(a), Needle::F64(b)) => a == *b,
-        (DocValue::Str(s), Needle::Str(b)) => s.as_bytes() == &b[..],
+        (MatchValue::I64(a), Needle::F64(b)) => a as f64 == *b,
+        (MatchValue::F64(a), Needle::I64(b)) => a == *b as f64,
+        (MatchValue::F64(a), Needle::F64(b)) => a == *b,
+        (MatchValue::Str(s), Needle::Str(b)) => return s.eq(b, meter),
         _ => false,
-    }
+    })
 }
 
 fn arr_index(
@@ -1410,8 +1427,10 @@ fn arr_index(
     now: Nanos,
     mut reply: JsonReply<'_, '_>,
 ) -> Settled {
-    let Some(needle) = parse_scalar_needle(argv.arg(3)) else {
-        return reply.decline(ReplyError::Line("ERR value is not a scalar"));
+    let needle = match parse_scalar_needle(argv.arg(3), reply.meter()) {
+        Ok(Some(needle)) => needle,
+        Ok(None) => return reply.decline(ReplyError::Line("ERR value is not a scalar")),
+        Err(error) => return reply.decline(ReplyError::Eval(error)),
     };
     let mut range = [0i64, 0i64];
     for (slot, i) in range.iter_mut().zip(4..argv.len()) {
@@ -1446,25 +1465,31 @@ fn arr_index_build<'a>(
     let Some(read) = read_doc(store, key, now)? else {
         return Ok(reply.null()?);
     };
-    let matches = eval(&program, read.root, &limits).map_err(ReplyError::Eval)?;
-    let index_of = |i: usize| match resolve(read.root, matches.get(i)) {
-        Some(DocValue::Arr(a)) => Some(array_search(&a, search.needle, search.start, search.stop)),
-        _ => None,
-    };
+    let evaluation = eval(&program, read.root, &limits, reply.meter())?;
+    let values = evaluation.values();
     if program.is_legacy() {
-        if matches.is_empty() {
+        let Some(first) = values.first() else {
             return Err(ReplyError::PathMissing(path).into());
-        }
-        return match index_of(0) {
-            Some(n) => Ok(reply.int(n)?),
-            None => Err(ReplyError::NotContaining { path, noun: "an array" }.into()),
         };
+        let MatchValue::Arr(array) = first else {
+            return Err(ReplyError::NotContaining { path, noun: "an array" }.into());
+        };
+        let found = array_search(array, search, reply.meter())?;
+        return Ok(reply.int(found)?);
     }
-    reply.array_header(matches.len())?;
-    for i in 0..matches.len() {
-        match index_of(i) {
-            Some(n) => reply.int(n)?,
-            None => reply.null()?,
+    reply.array_header(values.len())?;
+    for value in values {
+        match value {
+            MatchValue::Arr(array) => {
+                let found = array_search(array, search, reply.meter())?;
+                reply.int(found)?;
+            }
+            MatchValue::Null
+            | MatchValue::Bool(_)
+            | MatchValue::I64(_)
+            | MatchValue::F64(_)
+            | MatchValue::Str(_)
+            | MatchValue::Obj(_) => reply.null()?,
         }
     }
     Ok(())
@@ -1473,24 +1498,26 @@ fn arr_index_build<'a>(
 /// First element in `[start, stop)` equal to the needle, or −1. `stop ==
 /// 0` means end-of-array; negatives resolve from the end; both clamp
 /// (ADR-0042 D3).
-fn array_search(array: &inf_doc::ArrCursor<'_>, needle: &Needle, start: i64, stop: i64) -> i64 {
-    let len = array.len() as i64;
+fn array_search(
+    array: &MatchArr<'_>,
+    search: &ArraySearch<'_>,
+    meter: &mut EntryMeter,
+) -> Result<i64, EvalError> {
+    let len = count_int(array.len(meter)?);
     let resolve_end = |i: i64| if i < 0 { i + len } else { i };
-    let first = resolve_end(start).clamp(0, len);
-    let last = if stop == 0 { len } else { resolve_end(stop).clamp(0, len) };
-    for (ordinal, element) in array.iter().enumerate() {
-        let at = ordinal as i64;
-        if at < first {
-            continue;
+    let first = resolve_end(search.start).clamp(0, len);
+    let last = if search.stop == 0 { len } else { resolve_end(search.stop).clamp(0, len) };
+    let mut elements = array.elements();
+    let mut at: i64 = 0;
+    while at < last
+        && let Some(element) = elements.next(meter)?
+    {
+        if at >= first && scalar_eq(element, search.needle, meter)? {
+            return Ok(at);
         }
-        if at >= last {
-            break;
-        }
-        if scalar_eq(element, needle) {
-            return at;
-        }
+        at += 1;
     }
-    -1
+    Ok(-1)
 }
 
 // ---- object ops + MERGE (M3-S14, ADR-0042 D5/D6) ------------------------------
@@ -1502,14 +1529,14 @@ fn obj_len(
     now: Nanos,
     reply: JsonReply<'_, '_>,
 ) -> Settled {
-    int_read(argv, store, cx, now, reply, "an object", |v| match v {
-        DocValue::Obj(o) => Some(o.len() as i64),
-        DocValue::Null
-        | DocValue::Bool(_)
-        | DocValue::I64(_)
-        | DocValue::F64(_)
-        | DocValue::Str(_)
-        | DocValue::Arr(_) => None,
+    int_read(argv, store, cx, now, reply, "an object", |value, meter| match value {
+        MatchValue::Obj(object) => Ok(Some(object.len(meter)?)),
+        MatchValue::Null
+        | MatchValue::Bool(_)
+        | MatchValue::I64(_)
+        | MatchValue::F64(_)
+        | MatchValue::Str(_)
+        | MatchValue::Arr(_) => Ok(None),
     })
 }
 
@@ -1539,25 +1566,27 @@ fn obj_keys_build<'a>(
     let Some(read) = read_doc(store, argv.arg(1), now)? else {
         return Ok(reply.null()?);
     };
-    let matches = eval(&program, read.root, &limits).map_err(ReplyError::Eval)?;
-    let object_of = |i: usize| match resolve(read.root, matches.get(i)) {
-        Some(DocValue::Obj(o)) => Some(o),
-        _ => None,
-    };
+    let evaluation = eval(&program, read.root, &limits, reply.meter())?;
+    let values = evaluation.values();
     if program.is_legacy() {
-        if matches.is_empty() {
+        let Some(first) = values.first() else {
             return Err(ReplyError::PathMissing(path).into());
-        }
-        return match object_of(0) {
-            Some(o) => Ok(write_keys(&o, reply)?),
-            None => Err(ReplyError::NotContaining { path, noun: "an object" }.into()),
         };
+        let MatchValue::Obj(object) = first else {
+            return Err(ReplyError::NotContaining { path, noun: "an object" }.into());
+        };
+        return write_keys(object, reply);
     }
-    reply.array_header(matches.len())?;
-    for i in 0..matches.len() {
-        match object_of(i) {
-            Some(o) => write_keys(&o, reply)?,
-            None => reply.null()?,
+    reply.array_header(values.len())?;
+    for value in values {
+        match value {
+            MatchValue::Obj(object) => write_keys(object, reply)?,
+            MatchValue::Null
+            | MatchValue::Bool(_)
+            | MatchValue::I64(_)
+            | MatchValue::F64(_)
+            | MatchValue::Str(_)
+            | MatchValue::Arr(_) => reply.null()?,
         }
     }
     Ok(())
@@ -1565,10 +1594,12 @@ fn obj_keys_build<'a>(
 
 /// One object's keys, in insertion order — the only order the format has
 /// (ADR-0036).
-fn write_keys(object: &ObjCursor<'_>, reply: &mut JsonReply<'_, '_>) -> Result<(), ReplyTooLarge> {
-    reply.array_header(object.len())?;
-    for (key, _) in object.iter() {
-        reply.bulk(key.as_bytes())?;
+fn write_keys(object: &MatchObj<'_>, reply: &mut JsonReply<'_, '_>) -> ReplyBuild<'static> {
+    let count = object.len(reply.meter())?;
+    reply.array_header(usize::try_from(count).unwrap_or(usize::MAX))?;
+    let mut entries = object.entries();
+    while let Some((key, _)) = entries.next(reply.meter())? {
+        reply.text(&key)?;
     }
     Ok(())
 }
@@ -1600,7 +1631,7 @@ fn merge(
 /// null-stripped patch.
 #[allow(clippy::too_many_arguments)]
 fn merge_parsed(
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
     store: &mut CellStore,
     key: &[u8],
     path: &[u8],
@@ -1621,7 +1652,8 @@ fn merge_parsed(
     };
     let doc = TapeDoc::from_validated_bytes(&frozen);
     let target = MergeTarget { key, path, doc: &doc };
-    let matches = match eval(program, DocValue::from(doc.root()), &eval_limits(store)) {
+    let limits = eval_limits(store);
+    let matches = match eval(program, doc.root(), &limits, reply.meter()) {
         Ok(matches) => matches,
         Err(error) => return reply.decline(ReplyError::Eval(error)),
     };
@@ -1696,7 +1728,7 @@ struct MergeTarget<'t> {
 /// Run one merge-family apply + commit; a no-op merge (byte-equal
 /// output, ADR-0041 D8) is still `+OK`.
 fn merge_apply(
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
     store: &mut CellStore,
     target: &MergeTarget<'_>,
     program: &PathProgram,
@@ -1704,7 +1736,8 @@ fn merge_apply(
     cx: &ConnCx,
     now: Nanos,
 ) -> Settled {
-    match apply(target.doc, program, op, &eval_limits(store), store.doc_limits()) {
+    let limits = eval_limits(store);
+    match apply(target.doc, program, op, &limits, store.doc_limits(), reply.meter()) {
         Ok(outcome) => {
             if matches!(op, ApplyOp::SetMember { .. }) && outcome.document.is_none() {
                 // Zero eligible parents: the oracle's path error arm.
@@ -1739,7 +1772,7 @@ fn parse_array_operand(
 
 /// The shared mutation prologue: compile, freeze, apply. Returns the
 /// compiled program too — reply shaping branches on its recorded mode
-/// (ADR-0040: mode lives on the program, never re-derived from text).
+/// (ADR-0217 D2: mode lives on the program, never re-derived from text).
 fn mutate(
     store: &mut CellStore,
     cx: &ConnCx,
@@ -1747,9 +1780,10 @@ fn mutate(
     path: &[u8],
     op: &ApplyOp<'_>,
     now: Nanos,
+    meter: &mut EntryMeter,
 ) -> Result<(PathProgram, ApplyOutcome), ReplyError<'static>> {
     let program = compile(store, cx, path)?;
-    let outcome = mutate_with(store, key, &program, op, now)?;
+    let outcome = mutate_with(store, key, &program, op, now, meter)?;
     Ok((program, outcome))
 }
 
@@ -1762,10 +1796,12 @@ fn mutate_with(
     program: &PathProgram,
     op: &ApplyOp<'_>,
     now: Nanos,
+    meter: &mut EntryMeter,
 ) -> Result<ApplyOutcome, ReplyError<'static>> {
     let frozen = frozen_doc(store, key, now, MISSING_KEY)?;
     let doc = TapeDoc::from_validated_bytes(&frozen);
-    apply(&doc, program, op, &eval_limits(store), store.doc_limits()).map_err(ReplyError::Apply)
+    apply(&doc, program, op, &eval_limits(store), store.doc_limits(), meter)
+        .map_err(ReplyError::Apply)
 }
 
 /// How a counting mutation (`STRAPPEND`, `ARRAPPEND`, `ARRINSERT`,
@@ -1779,7 +1815,7 @@ struct PerMatchCount {
 /// Plan a counting mutation and commit it with its per-match reply.
 #[allow(clippy::too_many_arguments)]
 fn mutate_counting(
-    reply: JsonReply<'_, '_>,
+    mut reply: JsonReply<'_, '_>,
     store: &mut CellStore,
     cx: &ConnCx,
     key: &[u8],
@@ -1788,7 +1824,7 @@ fn mutate_counting(
     now: Nanos,
     count: PerMatchCount,
 ) -> Settled {
-    let (program, outcome) = match mutate(store, cx, key, path, op, now) {
+    let (program, outcome) = match mutate(store, cx, key, path, op, now, reply.meter()) {
         Ok(planned) => planned,
         Err(error) => return reply.decline(error),
     };
@@ -1879,9 +1915,10 @@ pub static JSON_REPLY_SHAPES: &[ReplyShape] = &[
         dollar: "array: per key, bulk JSON match-array or null",
         legacy: "array: per key, bulk first match or null",
         resp3: NULLS,
-        notes: "per-key atomicity only — no cross-cell snapshot (ADR-0041 D9); a reply over \
-                `doc-max-reply-bytes`, counted over the whole array, answers `ERR reply too large` \
-                and no element is served (ADR-0173 D1)",
+        notes: "per-key atomicity only — no cross-cell snapshot (ADR-0041 D9); one entry limit \
+                on each cell its keys lie on, so whether it is refused depends on how they spread \
+                (ADR-0217 D13); a reply over `doc-max-reply-bytes`, counted over the whole array, \
+                answers `ERR reply too large` and no element is served (ADR-0173 D1)",
     },
     ReplyShape {
         name: "JSON.DEL",
@@ -2139,6 +2176,114 @@ mod tests {
         assert_eq!(cx.node.log_admission_busy.get(), 1, "the refusal is the staging one");
     }
 
+    /// What `handler` answers behind an earlier reply of its stream, and
+    /// settles to, under a meter of `entries`.
+    fn under_meter(
+        entries: u64,
+        limit: inf_store::ReplyLimit,
+        handler: impl FnOnce(JsonReply<'_, '_>) -> Settled,
+    ) -> (String, Settled) {
+        #[allow(clippy::disallowed_methods, reason = "test-only: a command's meter, lowered")]
+        let meter = EntryMeter::with_limit(entries);
+        let mut out = inf_wire::ReplyStream::new(Vec::new());
+        let settled = {
+            let mut writer = RespWriter::new(out.open(), Protocol::Resp2);
+            writer.simple("EARLIER");
+            handler(JsonReply::open(&mut writer, limit, meter))
+        };
+        (String::from_utf8(out.into_vec()).expect("an ASCII fixture"), settled)
+    }
+
+    /// The whole of a refused command's stream.
+    const SPENT_BEHIND_EARLIER: &str = "+EARLIER\r\n-ERR path examined too many entries\r\n";
+
+    /// ADR-0217 D6: a reply writer the meter stops answers the meter's line
+    /// alone, whatever it had written, and the command counts one refused
+    /// walk. Each command is answered at what its walk and its text come to;
+    /// one entry less pays for the walk and not for the writer's last block.
+    #[test]
+    fn a_reply_writer_the_meter_stops_leaves_its_refusal_alone() {
+        let mut store = CellStore::new(Default::default());
+        let cx = ConnCx::try_default().expect("fixture cache allocation");
+        let now = Nanos::from_millis(1);
+        let key = "k".repeat(1000);
+        let doc = format!(r#"{{"a":1,"{key}":"{}"}}"#, "x".repeat(1000));
+        let set = run(&[b"JSON.SET", b"doc", b"$", doc.as_bytes()], &mut store, &cx, now);
+        assert_eq!(set, b"+OK\r\n");
+        let limit = store.doc_reply_limit();
+        // A reply of one value, of matches in an array, of paths in an object.
+        // `{"a":1,"<1000>":"<1000>"}`: 2,014 bytes, 32 blocks.
+        let whole = 32;
+        for (argv, answered_at) in [
+            (vec![b"JSON.GET".as_slice(), b"doc", b"."], whole),
+            (vec![b"JSON.GET".as_slice(), b"doc", b"$"], whole),
+            (vec![b"JSON.GET".as_slice(), b"doc", b"$", b"$.a"], 1 + whole),
+        ] {
+            let at = |entries: u64, store: &mut CellStore| {
+                under_meter(entries, limit, |reply| get(&argv[..], store, &cx, now, reply))
+            };
+            let (answer, settled) = at(answered_at, &mut store);
+            assert_eq!(settled.verdict(), ReplyVerdict::Served, "{argv:?}: {answer:?}");
+            for entries in [answered_at - 1, answered_at - whole] {
+                let (answer, settled) = at(entries, &mut store);
+                assert_eq!(answer, SPENT_BEHIND_EARLIER, "{argv:?} at {entries}");
+                assert_eq!(settled.verdict(), ReplyVerdict::Declined);
+                assert_eq!(settled.walks_refused(), 1, "{argv:?}");
+            }
+        }
+        // The length's 2 entries, each key's entry and its copy: 1 block and
+        // 16. The second key's copy is refused behind a header and a key.
+        let argv: [&[u8]; 3] = [b"JSON.OBJKEYS", b"doc", b"$"];
+        let at = |entries: u64, store: &mut CellStore| {
+            under_meter(entries, limit, |reply| obj_keys(&argv[..], store, &cx, now, reply))
+        };
+        let answered_at = 2 + (1 + 1) + (1 + 16);
+        let (answer, settled) = at(answered_at, &mut store);
+        assert_eq!(settled.verdict(), ReplyVerdict::Served);
+        assert_eq!(answer, format!("+EARLIER\r\n*1\r\n*2\r\n$1\r\na\r\n$1000\r\n{key}\r\n"));
+        for entries in [answered_at - 1, answered_at - 16] {
+            let (answer, settled) = at(entries, &mut store);
+            assert_eq!(answer, SPENT_BEHIND_EARLIER, "OBJKEYS at {entries}");
+            assert_eq!(settled.walks_refused(), 1);
+        }
+    }
+
+    /// ADR-0217 I4: a pop whose reply the meter stops is refused before its
+    /// commit: no reply byte, no store write and no doc-log capture.
+    #[test]
+    fn a_pop_reply_the_meter_stops_applies_nothing() {
+        for (path, shape) in [(b"$[0][0]".as_slice(), "*1\r\n"), (b"[0][0]", "")] {
+            let budget = inf_store::StoreConfig::default().doc_max_reply_bytes;
+            let (mut store, element) = pop_store(budget);
+            let cx = durable_cx(usize::MAX, usize::MAX);
+            let now = Nanos::from_millis(2);
+            let limit = store.doc_reply_limit();
+            let before = store.json_freeze(b"p", now).unwrap().expect("fixture document");
+            let argv: [&[u8]; 3] = [b"JSON.ARRPOP", b"p", path];
+            let at = |entries: u64, store: &mut CellStore| {
+                under_meter(entries, limit, |reply| arr_pop(&argv[..], store, &cx, now, reply))
+            };
+            // Two indexes, the pop's length and its element, and 40,002
+            // bytes of text: 626 blocks.
+            let (planned, blocks) = (2 + 2, 626);
+            for entries in [planned, planned + blocks - 1] {
+                let (answer, settled) = at(entries, &mut store);
+                assert_eq!(answer, SPENT_BEHIND_EARLIER, "{path:?} at {entries}");
+                assert_eq!(settled.walks_refused(), 1);
+                let after = store.json_freeze(b"p", now).unwrap().expect("fixture document");
+                assert!(after == before, "the refused pop changed the document");
+                let intent = &cx.node.doc_log.borrow().intent;
+                assert!(matches!(intent, DocLogIntent::None), "doc-log intent {intent:?}");
+            }
+            let (answer, settled) = at(planned + blocks, &mut store);
+            assert_eq!(settled.verdict(), ReplyVerdict::Served, "{answer:.80}");
+            let element = String::from_utf8(element).expect("an ASCII fixture");
+            assert_eq!(answer, format!("+EARLIER\r\n{shape}$40002\r\n{element}\r\n"));
+            let after = store.json_freeze(b"p", now).unwrap().expect("fixture document");
+            assert!(after != before, "the answered pop applied");
+        }
+    }
+
     /// A delta record counts at least one match (the log decoder refuses
     /// zero), so a committed edit whose match set cannot be that count is
     /// logged as its full post-image, which replay always accepts, never a
@@ -2153,7 +2298,10 @@ mod tests {
         assert_eq!(set, b"+OK\r\n");
         cx.node.doc_log.borrow_mut().clear();
         let op = ApplyOp::Clear;
-        let Ok((program, mut outcome)) = mutate(&mut store, &cx, b"doc", b"$.arr", &op, now) else {
+        #[allow(clippy::disallowed_methods, reason = "test-only: the planned command's meter")]
+        let mut meter = EntryMeter::new();
+        let planned = mutate(&mut store, &cx, b"doc", b"$.arr", &op, now, &mut meter);
+        let Ok((program, mut outcome)) = planned else {
             panic!("the fixture edit plans");
         };
         assert!(outcome.document.is_some(), "the fixture edit applies");

@@ -1533,6 +1533,65 @@ ordered_rows=(
   # whatever the route, ahead of the owed replies: the plane test and the DST leg.
   "inf_canary_parse_reply_around_queue crate-test inf-server lib protocol_error_answers_after_deferred reply-order"
   "inf_canary_parse_reply_around_queue m0-capacity reply-order --close-leg protocol-order"
+  # ADR-0217 D6: the entry meter spends nothing. Each charge row of the walk
+  # reads another count, and each refused wire row answers or meets its hang
+  # bound: its witness is the row's name, which both messages carry.
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_walk_spends_what_the_reference_walker_charges entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter nested_descends_over_a_deep_chain_spend_the_walkers_count entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_refused_walk_spends_exactly_the_charges_before_its_refusal on the tape: answered"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter an_index_at_the_ceiling_answers_and_one_past_it_is_refused entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_slice_past_the_end_is_charged_the_array_at_each_arrival entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_key_search_is_charged_its_compares_by_the_block entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter an_array_selection_is_charged_the_entries_it_passes entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_limit_lowers_the_ceiling_and_never_raises_it a limit of zero"
+  "inf_canary_path_meter_off crate-test inf-doc test:path_meter a_view_read_spends_what_the_model_comes_to the tape's"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget nested_descends_over_a_deep_chain_are_refused nested-descends"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget nested_unions_over_a_deep_nest_are_refused nested-unions"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget a_wide_key_search_reached_many_times_is_refused key-search"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget a_negative_index_reached_many_times_is_refused negative-index"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget an_empty_slice_tail_reached_many_times_is_refused slice-tail"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget the_paths_of_one_get_spend_one_meter get-paths"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget the_keys_of_one_mget_on_a_cell_spend_one_meter mget-keys"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget a_refused_write_changes_nothing refused-write"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget an_array_length_reached_many_times_is_refused array-length"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget an_array_scan_reached_many_times_is_refused array-scan"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget an_object_length_reached_many_times_is_refused object-length"
+  "inf_canary_path_meter_off crate-test infinityd test:json_path_budget an_equal_length_compare_reached_many_times_is_refused equal-length-compare"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_string_compare_is_charged_the_bytes_it_may_read entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_container_read_is_charged_the_entries_it_passes entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_spent_meter_refuses_every_read_that_loops a spent meter refuses"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_bounded_serialization_is_charged_the_bytes_it_writes entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_sink_is_lent_the_text_once_and_charged_its_length entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_located_read_is_charged_as_its_twin entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_range_names_its_entrys_bytes_on_the_tape_alone entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_merge_of_many_keys_is_charged_its_entries_probes_and_bytes entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_linear_merge_writes_the_searched_merges_bytes entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc lib a_merge_is_refused_at_the_charge_that_spends_the_meter entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_splice_is_charged_the_length_and_its_element entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_pop_and_a_trim_are_charged_the_elements_they_pass entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_member_set_is_charged_its_search entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_string_append_is_charged_its_copy_and_a_scalar_nothing entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_meter a_merge_is_charged_its_sites_and_its_index_once entries charged"
+  "inf_canary_path_meter_off crate-test inf-doc test:apply_plan_alloc a_merge_that_changes_nothing_is_charged_at_every_site past the ceiling"
+  "inf_canary_path_meter_off crate-test inf-query lib two_paths_of_one_predicate_spend_one_meter two paths, one meter"
+  "inf_canary_path_meter_off crate-test inf-query lib a_path_or_a_compare_that_spends_the_meter_refuses_with_fuel_left entries charged"
+  "inf_canary_path_meter_off crate-test inf-query lib a_compare_reached_many_times_spends_the_meter an equal string at many arrivals"
+  "inf_canary_path_meter_off crate-test inf-query lib fuel_and_the_meter_end_an_evaluation_apart entries charged"
+  # ADR-0217 D5: a read keeps each match's value one place late, its first
+  # twice and its last dropped. Its count and its spend hold, so only the
+  # identities against the located walk's can see it.
+  "inf_canary_path_read_shift crate-test inf-doc lib a_read_keeps_the_places_the_located_walk_does a read's identities are"
+  "inf_canary_path_read_shift crate-test inf-doc lib a_read_is_the_located_walk_less_its_paths a read's identities are"
+  # ADR-0217 D9: a site inside an earlier planned edit's range is planned no
+  # edit. Planted, no range holds a site, so the order of the edits finds one
+  # inside another, and a contained merge builds its bytes into the sum.
+  "inf_canary_plan_contained_edits crate-test inf-doc test:json_apply contained_sites_keep_their_verdicts_and_the_outer_edits_document an edit lies inside an earlier planned one"
+  "inf_canary_plan_contained_edits crate-test inf-doc test:json_apply contained_array_sites_answer_from_the_pre_image an edit lies inside an earlier planned one"
+  "inf_canary_plan_contained_edits crate-test inf-doc test:apply_plan_alloc a_merge_builds_no_site_inside_an_earlier_edit one kept merge fits the cap"
+  # ADR-0217 D9: such a site answers what it answers alone. Planted, its answer
+  # is dropped with its edit: the documents hold, the replies do not.
+  "inf_canary_plan_contained_skipped crate-test inf-doc test:json_apply contained_sites_keep_their_verdicts_and_the_outer_edits_document right: 6"
+  "inf_canary_plan_contained_skipped crate-test inf-doc test:json_apply contained_array_sites_answer_from_the_pre_image right: [Some("
   # ADR-0156 D3: a control post sends the worker's wake after its message.
   # Planted, it sends none, and a waiting worker sleeps with the message
   # queued.
@@ -1557,6 +1616,10 @@ ordered_rows=(
   # written (ADR-0194 D1's second note). Planted, it moves the occupant out as a take does and
   # drops it off its slot, at another address than the one the slab lent.
   "inf_canary_release_moves_occupant crate-test inf-foundation lib release_drops_the_occupant_where_it_lies release-moved"
+  # ADR-0217 D7: replay's meter counts and refuses nothing. Planted, it starts
+  # as a command's and refuses past the ceiling, and a delta the log holds
+  # fails at boot.
+  "inf_canary_replay_meter_refuses crate-test inf-store test:doc_durability a_delta_whose_walk_passes_the_ceiling_replays TooManyEntries"
   # A general send keeps one credit free for the publish fan (ADR-0192 D2), so an origin parks
   # at most 7 applies at a peer of 8 credits. Planted, the guard is gone and all 8 arrive.
   "inf_canary_reserve_unguarded m0-capacity applies-high-water --close-leg small-credit"
@@ -1686,6 +1749,13 @@ ordered_rows=(
   # turn. Planted, it waits for the release in a loop, so a held control
   # thread holds the cell past its stop deadline.
   "inf_canary_stop_waits_worker crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_NO_EXIT:"
+  # ADR-0038 D5: an interned document's reads walk its key table, each entry charged:
+  # a lookup's needle once, a yielded key's, a reply's one pass. Planted, the table is
+  # walked free, and each charge row of an interned form reads the plain form's count.
+  "inf_canary_table_walk_free crate-test inf-doc/doc-intern-keys test:intern_equiv a_tabled_key_search_is_charged_its_needles_table_walk table entries charged"
+  "inf_canary_table_walk_free crate-test inf-doc/doc-intern-keys test:intern_equiv a_tabled_key_yielded_is_charged_the_table_entries_it_passes table entries charged"
+  "inf_canary_table_walk_free crate-test inf-doc/doc-intern-keys test:intern_equiv a_reply_of_an_interned_value_is_charged_one_pass_of_its_table table entries charged"
+  "inf_canary_table_walk_free crate-test inf-doc/doc-intern-keys test:intern_equiv a_walk_past_tabled_keys_is_charged_its_searches_alone table entries charged"
   # A class handle carries its slab's `SlabInstance`, which `reserve` compares first (ADR-0171
   # A2.1). Planted, the compare is skipped, and another executor's class, built alike, is
   # granted.

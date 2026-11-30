@@ -1232,6 +1232,15 @@ with no intermediate tree.
 program, cached per cell in a bounded LRU. The compiled bytes are the
 program, so the same bytes can be cached and written to the log.
 
+**Cost.** A path can be short and still select its way through a document
+many times, so a command carries one entry meter on each cell it runs on:
+each loop over document data, its path walks, its reads of the matched
+values, a write's plan and a merge, charges the entries it passes. A command
+that passes more than 4,194,304 answers `ERR path examined too many entries`
+with nothing written. A walk runs to its end or to that refusal in one step;
+it keeps no state across loop iterations. Replay counts the same charges and
+never refuses, so a write the log holds is always applied.
+
 **Mutations.** A mutation is planned against the whole match set first: every
 edit is validated (types, integer range, the size of the result) before any
 output exists. Then a single pass writes the new tape. There is no rollback
@@ -1279,8 +1288,9 @@ command table yet, and the server does not link the query crate. What exists:
   either loaded from the checkpoint or rebuilt, and a damaged saved index can
   never stop a boot.
 - **Queries.** A predicate VM evaluates filter programs over documents: an
-  iterative bytecode interpreter with a fuel limit that allocates nothing. The
-  PartiQL subset compiler turns a statement into exactly one access step (a
+  iterative bytecode interpreter with a fuel limit that allocates nothing, and
+  it charges its command's entry meter beside its fuel. The PartiQL subset
+  compiler turns a statement into exactly one access step (a
   primary-key get, one index range, or a scan), an optional filter, and a page
   bound. There is no cost model and no plan search; the type has room for
   only one access step. The grammar and every rejection message are in
@@ -1296,7 +1306,8 @@ Commands whose keys live on several cells run as small programs on the pump:
 - `MGET` gathers values from each owner in key order.
 - `JSON.MGET` sends one leg per owning cell, the command over that cell's
   keys, with at most three legs in flight; a wider gather waits for its
-  oldest leg before it sends the next. The accepting cell charges the whole
+  oldest leg before it sends the next. Each leg spends its own cell's entry
+  meter. The accepting cell charges the whole
   reply to one `doc-max-reply-bytes` account: a reply over it answers
   `ERR reply too large` and serves no element, a leg's error is the whole
   reply, and the legs still in flight are awaited before the reply is sent.

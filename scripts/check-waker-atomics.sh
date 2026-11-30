@@ -293,7 +293,10 @@ else
     else
         need_target
         probe_for=$target
-        cp -R "$PROBE_SRC/." "$work/probe"
+        source_copy "$PROBE_SRC" "$work/probe" || {
+            echo "WAKER SCOPE ERROR: the probe crate at $PROBE_SRC was not copied (scripts/source-files.sh, above)"
+            exit 2
+        }
         # Built from this directory, not the copy's: the same toolchain and
         # target as the tree, so the probe proves the scan of that codegen. It
         # builds cold, in a directory no earlier run wrote (ADR-0204 D4). The

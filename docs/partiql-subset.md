@@ -176,10 +176,14 @@ these declared semantics.
   `MISSING`.
 - **Numbers:** one truth table (ADR-0074): `3 = 3.0` is true; `10 IN
   (10.0)` is true; comparisons across i64/f64 are exact, never lossy.
-- **Fuel:** every statement evaluates under a fuel budget (1 per opcode
-  decoded, 1 per document node visited, 1 per IN member tested; an IN
-  list over an incomparable family classifies once). Exhaustion is a
-  **typed error** — never a truncated or silently-false result.
+- **Fuel and the entry meter:** every statement evaluates under a fuel
+  budget (1 per opcode decoded, 1 per document node visited, 1 per IN
+  member tested; an IN list over an incomparable family classifies once)
+  and under its command's entry meter, which its paths and its string
+  compares charge beside fuel: an entry passed, a 64-byte block compared
+  (ADR-0217 D11). The predicates of one command share one meter. Either one
+  spent is a **typed error** of its own — never a truncated or
+  silently-false result.
 
 ## 7. Rejected productions — the exact strings
 

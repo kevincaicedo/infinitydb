@@ -2,7 +2,7 @@
 //! re-derived from the RedisJSON documentation and RFC 9535 — RedisJSON's
 //! own test files are RSALv2/SSPL-licensed and are not copied) plus the
 //! `parse(print(ast)) == ast` property. Grammar authority:
-//! `infinitydb/docs/jsonpath-subset.md`; encoding authority: ADR-0040.
+//! `infinitydb/docs/jsonpath-subset.md`; encoding authority: ADR-0217 D2.
 
 use inf_doc::path::{
     self, Member, PathAst, PathErrorKind as K, Segment, SliceSpec, compile, parse_ast,
@@ -214,7 +214,7 @@ fn limits_bind() {
     assert_eq!(parse_ast(b"$.a\xFF").expect_err("rejects").kind, K::InvalidUtf8);
 }
 
-/// Golden program bytes: pins the wire encoding itself (ADR-0040 D2) —
+/// Golden program bytes: pins the wire encoding itself (ADR-0217 D2) —
 /// drift in any byte is a format event, exactly like the idoc goldens.
 #[test]
 fn bytecode_golden_vectors() {

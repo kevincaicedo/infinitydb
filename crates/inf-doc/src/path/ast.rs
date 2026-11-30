@@ -1,7 +1,7 @@
 //! JSONPath subset AST + canonical printer (M3-S08).
 //!
 //! The AST is a compile intermediate and a test surface: programs are
-//! cached and logged as bytecode (ADR-0040 D1), never as re-printed
+//! cached and logged as bytecode (ADR-0217 D1), never as re-printed
 //! text. The printer exists for the `parse(print(ast)) == ast` property,
 //! diagnostics, and the S15 matrix. Grammar authority:
 //! `infinitydb/docs/jsonpath-subset.md`.
@@ -33,7 +33,7 @@ pub enum Segment {
     /// `[i]`, negatives from the end.
     Index(i64),
     /// `[a:b:s]` — `None` preserves "field omitted in the source"
-    /// (part of the canonical encoding, ADR-0040 D2).
+    /// (part of the canonical encoding, ADR-0217 D2).
     Slice(SliceSpec),
     /// `[m, m, …]` — 2..=16 members (grammar §2).
     Union(Vec<Member>),

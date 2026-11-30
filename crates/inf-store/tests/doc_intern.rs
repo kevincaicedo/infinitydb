@@ -4,9 +4,12 @@
 //! `json_freeze`, COPY — is the plain form, byte-identical to a store
 //! with interning off.
 #![cfg(all(feature = "doc", feature = "doc-intern-keys"))]
+#![allow(clippy::disallowed_methods, reason = "test target: its own meter")]
 
 use inf_doc::CanonicalDoc;
+use inf_doc::MatchValue;
 use inf_doc::model::{self, Value};
+use inf_doc::path::EntryMeter;
 use inf_foundation::time::Nanos;
 use inf_store::{CellStore, CopyResult, DocDomain, JsonLogDecision, JsonSetOptions, StoreConfig};
 
@@ -50,10 +53,11 @@ fn interning_on_and_off_are_observationally_identical() {
     // Cursor reads agree.
     for store in [&mut off, &mut on] {
         let read = store.json_get(b"k", now()).expect("doc").expect("present");
-        let inf_doc::DocValue::Arr(arr) = read.root else { panic!("array root") };
-        assert_eq!(arr.len(), 40);
-        let Some(inf_doc::DocValue::Obj(first)) = arr.index(0) else { panic!("object") };
-        assert!(matches!(first.get(b"identifier"), Some(inf_doc::DocValue::I64(0))));
+        let meter = &mut EntryMeter::new();
+        let MatchValue::Arr(arr) = read.root else { panic!("array root") };
+        assert_eq!(arr.len(meter), Ok(40));
+        let Ok(Some(MatchValue::Obj(first))) = arr.index(0, meter) else { panic!("object") };
+        assert!(matches!(first.get(b"identifier", meter), Ok(Some(MatchValue::I64(0)))));
     }
     // Canonical emissions are byte-identical (the E8 precondition).
     let frozen_off = off.json_freeze(b"k", now()).expect("doc").expect("present");
@@ -122,8 +126,8 @@ fn oversized_intern_table_stays_readable() {
     .expect("set");
     assert_eq!(on.doc_domain().intern_bytes, 0, "no table representable — stored plain");
     let read = on.json_get(b"k", now()).expect("doc").expect("present");
-    let inf_doc::DocValue::Arr(arr) = read.root else { panic!("array root") };
-    assert_eq!(arr.len(), 4);
+    let MatchValue::Arr(arr) = read.root else { panic!("array root") };
+    assert_eq!(arr.len(&mut EntryMeter::new()), Ok(4));
     let frozen = on.json_freeze(b"k", now()).expect("doc").expect("present");
     assert_eq!(frozen, doc, "canonical emission is the plain input");
 }

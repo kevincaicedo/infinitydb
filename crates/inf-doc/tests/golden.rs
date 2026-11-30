@@ -12,7 +12,8 @@
 use std::path::PathBuf;
 
 use inf_doc::model::{self, Value};
-use inf_doc::{DocValue, TapeDoc};
+use inf_doc::path::EntryMeter;
+use inf_doc::{MatchValue, TapeDoc};
 
 fn golden_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
@@ -182,7 +183,9 @@ fn dup_keys_get_returns_first_match() {
     }
     let bytes = std::fs::read(&path).expect("dup_keys golden exists (GOLDEN_REGEN=1 to create)");
     let doc = TapeDoc::from_bytes(&bytes).expect("validates");
-    let DocValue::Obj(obj) = DocValue::from(doc.root()) else { panic!("object root") };
-    let Some(DocValue::I64(v)) = obj.get(b"k") else { panic!("k resolves") };
+    let MatchValue::Obj(obj) = doc.root() else { panic!("object root") };
+    let Ok(Some(MatchValue::I64(v))) = obj.get(b"k", &mut EntryMeter::new()) else {
+        panic!("k resolves")
+    };
     assert_eq!(v, 1, "first-match rule (ADR-0036 D5)");
 }

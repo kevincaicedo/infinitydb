@@ -148,7 +148,8 @@ expect_red_because() {
     fi
 }
 
-# fx_under <path>: true for a path under $work that holds no `..` component,
+# fx_under <path>: true for a path under $work, spelled through it or through
+# its physical path, that holds no `..` component,
 # ends in no `/`, is no link itself, and whose parent, read physically
 # (`cd -P`, `pwd -P`), lies under $work read the same way. A textual match
 # alone admits `$work/../x`, and `$work/link/x` for a link under $work to a
@@ -156,12 +157,12 @@ expect_red_because() {
 fx_under() {
     local parent top
     [ -n "$work" ] || return 1
-    case $1 in "$work"/?*) ;; *) return 1 ;; esac
+    top=$(cd -P "$work" 2>/dev/null && pwd -P) || return 1
+    case $1 in "$work"/?* | "$top"/?*) ;; *) return 1 ;; esac
     case /$1/ in */../*) return 1 ;; esac
     case $1 in */) return 1 ;; esac
     [ ! -L "$1" ] || return 1
     parent=$(cd -P "${1%/*}" 2>/dev/null && pwd -P) || return 1
-    top=$(cd -P "$work" 2>/dev/null && pwd -P) || return 1
     case $parent/ in "$top"/*) ;; *) return 1 ;; esac
 }
 # fx_git <root> <git args…>: git in a fixture repository only. `git -C ""`
@@ -185,6 +186,26 @@ fx_git() {
 # `init`; the canary is the self-test with a raw reset appended.
 fx_only() {
     ! grep -n 'git -C "\$' "$1" | grep -v -e ' init -q$' -e '^[0-9]*:    git -C "\$root" "\$@"$'
+}
+
+# A whole-directory copy has two forms here and no third: copy_forms in the
+# self-test refuses a recursive copy anywhere else in the gates' scripts.
+# tree_copy <directory> <target>: a source directory, the files git lists under
+# it and nothing else (scripts/source_files.py, copy_tree). Groups run at once
+# and a work directory usually lives in memory, so one fuzz workspace's build
+# output copied along with its crate is gigabytes.
+tree_copy() {
+    [ -n "${1:-}" ] && [ -n "${2:-}" ] ||
+        { echo "tree_copy: needs a directory and a target" >&2; exit 2; }
+    python3 -B -I "$SELFTEST_LIB_DIR/source_files.py" copy "$1" "$2" || exit 2
+}
+# fx_copy <fixture> <target>: a fixture as it stands, its .git, its build output
+# and its modes included, to a new path; both are under $work (fx_under), so it
+# copies no source tree.
+fx_copy() {
+    fx_under "$1" && fx_under "$2" && [ ! -e "$2" ] ||
+        { echo "fx_copy: '$1' to '$2' is not a fixture to a new path under $work" >&2; exit 2; }
+    cp -a "$1" "$2"
 }
 
 # fx_lock <path> [<mode>]: a fixture path under $work (fx_under) set to mode

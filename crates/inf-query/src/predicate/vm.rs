@@ -2,13 +2,17 @@
 //! verbatim over validated bytecode. One iterative pass over the op
 //! tape (`read_op`, ~2–4 predictable branches per op), a fixed
 //! [`NESTING_DEPTH_MAX`]-slot connective stack, path resolution through
-//! the M3 streaming entry (`inf_doc::path::eval_visit` — the ADR-0040
+//! the M3 streaming entry (`inf_doc::path::eval_visit` — the ADR-0217
 //! evaluator, never a second implementation), and the imported ADR-0074
 //! numeric truth (`inf-store::index_key::compare_i64_f64` — the
 //! two-importer rule; a third derivation anywhere is a review reject).
 //! The hot path allocates nothing: constants and paths are decoded once
 //! at [`PredicateVm::new`], per-eval state is the connective array plus
 //! the walk's fixed-capacity frames.
+//!
+//! Two bounds end an evaluation early, each with its own typed error: fuel
+//! (ADR-0079 D6) and the command's entry meter, which the path walks and
+//! the string compares charge (ADR-0217 D11).
 //!
 //! Semantics refinements this module pins (both disclosed in the S08
 //! ledger entry, both mirrored by the differential reference):
@@ -34,8 +38,8 @@
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
 
-use inf_doc::DocValue;
-use inf_doc::path::{PathProgram, VisitEnd, eval_visit};
+use inf_doc::MatchValue;
+use inf_doc::path::{EntryMeter, EvalError, PathProgram, VisitEnd, VisitOutcome, eval_visit};
 use inf_store::compare_i64_f64;
 
 use super::NESTING_DEPTH_MAX;
@@ -76,12 +80,27 @@ pub enum PredicateEvalError {
     /// documented `INF.QL` error — never a truncated result, never a
     /// silently-false verdict (L8/L10).
     FuelExhausted,
+    /// A path walk or a string compare the command's meter could not pay
+    /// for, whatever fuel is left (ADR-0217 D11).
+    TooManyEntries,
 }
 
 impl core::fmt::Display for PredicateEvalError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             PredicateEvalError::FuelExhausted => write!(f, "predicate fuel exhausted"),
+            PredicateEvalError::TooManyEntries => write!(f, "path examined too many entries"),
+        }
+    }
+}
+
+/// A refused read is the meter's: the walk records no match it could cap.
+impl From<EvalError> for PredicateEvalError {
+    fn from(error: EvalError) -> PredicateEvalError {
+        match error {
+            EvalError::TooManyEntries | EvalError::TooManyMatches => {
+                PredicateEvalError::TooManyEntries
+            }
         }
     }
 }
@@ -185,11 +204,14 @@ impl PredicateVm {
     /// cell's value; tests pass `u64::MAX`). Deterministic in verdict,
     /// flags, and fuel (L7); zero heap allocation on this path (the
     /// §4.1 row's gate). A predicate needs at least one unit — a zero
-    /// budget is exhausted before the first op decodes.
+    /// budget is exhausted before the first op decodes. `meter` is the
+    /// command's: every path of the predicate, and every candidate the
+    /// command evaluates, charges the one it lends (ADR-0217 D11).
     pub fn eval(
         &self,
-        root: DocValue<'_>,
+        root: MatchValue<'_>,
         fuel_budget: u64,
+        meter: &mut EntryMeter,
     ) -> Result<EvalOutcome, PredicateEvalError> {
         let bytes = self.program.as_bytes();
         let mut fuel = Fuel { used: 0, budget: fuel_budget };
@@ -227,7 +249,7 @@ impl PredicateVm {
                 | Op::Between { .. }
                 | Op::BeginsWith { .. }
                 | Op::In { .. }
-                | Op::Exists { .. }) => self.eval_leaf(leaf, root, &mut fuel, &mut flags)?,
+                | Op::Exists { .. }) => self.eval_leaf(leaf, root, meter, &mut fuel, &mut flags)?,
             };
             if let Some(verdict) =
                 fold(leaf_verdict, &self.program, &mut pc, &mut stack, &mut depth, &mut fuel)?
@@ -244,15 +266,16 @@ impl PredicateVm {
     fn eval_leaf(
         &self,
         op: Op<'_>,
-        root: DocValue<'_>,
+        root: MatchValue<'_>,
+        meter: &mut EntryMeter,
         fuel: &mut Fuel,
         flags: &mut EvalFlags,
     ) -> Result<bool, PredicateEvalError> {
         match op {
             Op::Cmp { op, path, constant } => {
                 let constant = &self.constants[constant as usize];
-                self.leaf(path, root, fuel, flags, |value, _fuel, flags| {
-                    Ok(match relation(&value, constant) {
+                self.leaf(path, root, meter, fuel, flags, |value, meter, _fuel, flags| {
+                    Ok(match relation(&value, constant, meter)? {
                         Some(ordering) => cmp_matches(op, ordering),
                         None => {
                             flags.type_mismatch = true;
@@ -264,10 +287,10 @@ impl PredicateVm {
             Op::Between { path, lo, hi } => {
                 let lo = &self.constants[lo as usize];
                 let hi = &self.constants[hi as usize];
-                self.leaf(path, root, fuel, flags, |value, _fuel, flags| {
+                self.leaf(path, root, meter, fuel, flags, |value, meter, _fuel, flags| {
                     // Inclusive both ends; reversed bounds fall out as
                     // always-false — a value, not an error (D3).
-                    Ok(match (relation(&value, lo), relation(&value, hi)) {
+                    Ok(match (relation(&value, lo, meter)?, relation(&value, hi, meter)?) {
                         (Some(versus_lo), Some(versus_hi)) => {
                             versus_lo != Ordering::Less && versus_hi != Ordering::Greater
                         }
@@ -282,27 +305,29 @@ impl PredicateVm {
                 let Constant::Utf8(prefix) = &self.constants[prefix as usize] else {
                     unreachable!("validated BEGINS_WITH operand is utf8")
                 };
-                self.leaf(path, root, fuel, flags, |value, _fuel, flags| {
+                self.leaf(path, root, meter, fuel, flags, |value, meter, _fuel, flags| {
                     // Byte-prefix on utf8 ≡ code-point prefix (D4); the
                     // empty prefix matches every string.
                     Ok(match value {
-                        DocValue::Str(s) => s.as_bytes().starts_with(prefix.as_bytes()),
-                        DocValue::Null
-                        | DocValue::Bool(_)
-                        | DocValue::I64(_)
-                        | DocValue::F64(_)
-                        | DocValue::Obj(_)
-                        | DocValue::Arr(_) => {
+                        MatchValue::Str(s) => s.starts_with(prefix.as_bytes(), meter)?,
+                        MatchValue::Null
+                        | MatchValue::Bool(_)
+                        | MatchValue::I64(_)
+                        | MatchValue::F64(_)
+                        | MatchValue::Obj(_)
+                        | MatchValue::Arr(_) => {
                             flags.type_mismatch = true;
                             false
                         }
                     })
                 })
             }
-            Op::In { path, members } => self.leaf(path, root, fuel, flags, |value, fuel, flags| {
-                self.in_test(&value, members, fuel, flags)
-            }),
-            Op::Exists { path } => self.exists(path, root, fuel),
+            Op::In { path, members } => {
+                self.leaf(path, root, meter, fuel, flags, |value, meter, fuel, flags| {
+                    self.in_test(&value, members, meter, fuel, flags)
+                })
+            }
+            Op::Exists { path } => self.exists(path, root, meter, fuel),
             Op::And { .. } | Op::Or { .. } | Op::Not => {
                 unreachable!("connectives handled by the main loop")
             }
@@ -314,15 +339,17 @@ impl PredicateVm {
     /// node fuel, fold the MISSING flag. The walk's budget is the fuel
     /// remaining at leaf entry; member fuel charged inside `test` can
     /// push the settled total past the budget — that leaf is then
-    /// `FuelExhausted`, deterministically.
+    /// `FuelExhausted`, deterministically, whatever the meter's end.
     fn leaf<'a>(
         &self,
         path: u32,
-        root: DocValue<'a>,
+        root: MatchValue<'a>,
+        meter: &mut EntryMeter,
         fuel: &mut Fuel,
         flags: &mut EvalFlags,
         mut test: impl FnMut(
-            DocValue<'a>,
+            MatchValue<'a>,
+            &mut EntryMeter,
             &mut Fuel,
             &mut EvalFlags,
         ) -> Result<bool, PredicateEvalError>,
@@ -331,9 +358,10 @@ impl PredicateVm {
         let mut satisfied = false;
         let mut failed: Option<PredicateEvalError> = None;
         let budget_nodes = fuel.remaining();
-        let outcome = eval_visit(&self.paths[path as usize], root, budget_nodes, |value| {
+        let path = &self.paths[path as usize];
+        let outcome = eval_visit(path, root, budget_nodes, meter, |value, meter| {
             any_match = true;
-            match test(value, fuel, flags) {
+            match test(value, meter, fuel, flags) {
                 Ok(true) => {
                     satisfied = true;
                     ControlFlow::Continue(())
@@ -345,12 +373,9 @@ impl PredicateVm {
                 }
             }
         });
-        fuel.charge(outcome.nodes_visited)?;
+        settle(outcome, fuel)?;
         if let Some(error) = failed {
             return Err(error);
-        }
-        if outcome.end == VisitEnd::Exhausted {
-            return Err(PredicateEvalError::FuelExhausted);
         }
         if !any_match {
             flags.missing = true;
@@ -366,18 +391,17 @@ impl PredicateVm {
     fn exists(
         &self,
         path: u32,
-        root: DocValue<'_>,
+        root: MatchValue<'_>,
+        meter: &mut EntryMeter,
         fuel: &mut Fuel,
     ) -> Result<bool, PredicateEvalError> {
         let mut found = false;
-        let outcome = eval_visit(&self.paths[path as usize], root, fuel.remaining(), |_| {
+        let path = &self.paths[path as usize];
+        let outcome = eval_visit(path, root, fuel.remaining(), meter, |_, _| {
             found = true;
             ControlFlow::Break(())
         });
-        fuel.charge(outcome.nodes_visited)?;
-        if outcome.end == VisitEnd::Exhausted {
-            return Err(PredicateEvalError::FuelExhausted);
-        }
+        settle(outcome, fuel)?;
         Ok(found)
     }
 
@@ -387,14 +411,15 @@ impl PredicateVm {
     /// the module doc).
     fn in_test(
         &self,
-        value: &DocValue<'_>,
+        value: &MatchValue<'_>,
         members: InMembersRef<'_>,
+        meter: &mut EntryMeter,
         fuel: &mut Fuel,
         flags: &mut EvalFlags,
     ) -> Result<bool, PredicateEvalError> {
         for member in members.iter() {
             fuel.charge(1)?;
-            match relation(value, &self.constants[member as usize]) {
+            match relation(value, &self.constants[member as usize], meter)? {
                 Some(Ordering::Equal) => return Ok(true),
                 Some(_) => {}
                 None => {
@@ -406,6 +431,16 @@ impl PredicateVm {
             }
         }
         Ok(false)
+    }
+}
+
+/// Settles a walk's nodes as fuel, and its early end as that bound's error.
+fn settle(outcome: VisitOutcome, fuel: &mut Fuel) -> Result<(), PredicateEvalError> {
+    fuel.charge(outcome.nodes_visited)?;
+    match outcome.end {
+        VisitEnd::Complete | VisitEnd::Stopped => Ok(()),
+        VisitEnd::Exhausted => Err(PredicateEvalError::FuelExhausted),
+        VisitEnd::EntriesSpent => Err(PredicateEvalError::TooManyEntries),
     }
 }
 
@@ -495,30 +530,34 @@ fn skip_operands(
 /// here). A NaN document scalar — unreachable from JSON — falls out as
 /// `None`: the D4 incomparable stance, asserted in debug, never a
 /// panic.
-fn relation(value: &DocValue<'_>, constant: &Constant) -> Option<Ordering> {
-    match (value, constant) {
-        (DocValue::I64(v), Constant::I64(c)) => Some(v.cmp(c)),
-        (DocValue::I64(v), Constant::F64(c)) => Some(compare_i64_f64(*v, *c)),
-        (DocValue::F64(v), Constant::I64(c)) => {
+fn relation(
+    value: &MatchValue<'_>,
+    constant: &Constant,
+    meter: &mut EntryMeter,
+) -> Result<Option<Ordering>, EvalError> {
+    Ok(match (value, constant) {
+        (MatchValue::I64(v), Constant::I64(c)) => Some(v.cmp(c)),
+        (MatchValue::I64(v), Constant::F64(c)) => Some(compare_i64_f64(*v, *c)),
+        (MatchValue::F64(v), Constant::I64(c)) => {
             debug_assert!(!v.is_nan(), "NaN cannot reach the VM from JSON (ADR-0079 D4)");
             if v.is_nan() {
-                return None;
+                return Ok(None);
             }
             Some(compare_i64_f64(*c, *v).reverse())
         }
-        (DocValue::F64(v), Constant::F64(c)) => {
+        (MatchValue::F64(v), Constant::F64(c)) => {
             debug_assert!(!v.is_nan(), "NaN cannot reach the VM from JSON (ADR-0079 D4)");
             // Total here: `c` is validated finite, and a NaN `v` is
             // exactly the `None` cell — partial_cmp is the table.
             v.partial_cmp(c)
         }
-        (DocValue::Bool(v), Constant::Bool(c)) => Some(v.cmp(c)), // false < true
-        (DocValue::Str(v), Constant::Utf8(c)) => Some(v.as_bytes().cmp(c.as_bytes())),
+        (MatchValue::Bool(v), Constant::Bool(c)) => Some(v.cmp(c)), // false < true
+        (MatchValue::Str(v), Constant::Utf8(c)) => Some(v.cmp(c.as_bytes(), meter)?),
         // Null, Arr, Obj, and every remaining cross-type cell: false
         // with the flag (the DynamoDB sparse posture — no invented
         // cross-type order, D4).
         _ => None,
-    }
+    })
 }
 
 /// Comparator verdict from an ordering. `Ne` is true on any ordering
@@ -537,6 +576,7 @@ fn cmp_matches(op: CmpOp, ordering: Ordering) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: each evaluation starts its own meter")]
 mod tests {
     use inf_doc::{JsonParser, TapeDoc, path};
 
@@ -561,7 +601,7 @@ mod tests {
         let vm = vm_of(predicate);
         let bytes = JsonParser::new().parse(json.as_bytes()).expect("fixture parses");
         let tape = TapeDoc::from_bytes(&bytes).expect("parser emits valid idoc");
-        vm.eval(DocValue::from(tape.root()), u64::MAX).expect("unbounded fuel completes")
+        vm.eval(tape.root(), u64::MAX, &mut EntryMeter::new()).expect("unbounded fuel completes")
     }
 
     fn flags(missing: bool, type_mismatch: bool) -> EvalFlags {
@@ -832,11 +872,12 @@ mod tests {
         let vm = vm_of(&wide);
         let bytes = JsonParser::new().parse(json.as_bytes()).expect("fixture parses");
         let tape = TapeDoc::from_bytes(&bytes).expect("valid idoc");
-        let root = DocValue::from(tape.root());
-        let outcome = vm.eval(root, u64::MAX).expect("completes");
+        let root = tape.root();
+        let eval = |fuel| vm.eval(root, fuel, &mut EntryMeter::new());
+        let outcome = eval(u64::MAX).expect("completes");
         assert!(!outcome.verdict);
         assert!(outcome.fuel_used > 100, "node visits dominate: {}", outcome.fuel_used);
-        assert_eq!(vm.eval(root, 10), Err(PredicateEvalError::FuelExhausted));
+        assert_eq!(eval(10), Err(PredicateEvalError::FuelExhausted));
     }
 
     /// Exhaustion is exact and monotone: the recorded consumption is
@@ -853,11 +894,224 @@ mod tests {
         let vm = vm_of(&predicate);
         let bytes = JsonParser::new().parse(br#"{"price":20,"tag":"b"}"#).expect("fixture parses");
         let tape = TapeDoc::from_bytes(&bytes).expect("valid idoc");
-        let root = DocValue::from(tape.root());
-        let unbounded = vm.eval(root, u64::MAX).expect("completes");
-        assert_eq!(vm.eval(root, unbounded.fuel_used), Ok(unbounded));
-        assert_eq!(vm.eval(root, unbounded.fuel_used - 1), Err(PredicateEvalError::FuelExhausted));
-        assert_eq!(vm.eval(root, 0), Err(PredicateEvalError::FuelExhausted));
+        let root = tape.root();
+        let eval = |fuel| vm.eval(root, fuel, &mut EntryMeter::new());
+        let unbounded = eval(u64::MAX).expect("completes");
+        assert_eq!(eval(unbounded.fuel_used), Ok(unbounded));
+        assert_eq!(eval(unbounded.fuel_used - 1), Err(PredicateEvalError::FuelExhausted));
+        assert_eq!(eval(0), Err(PredicateEvalError::FuelExhausted));
+    }
+
+    // -- The command's meter (ADR-0217 D11) ---------------------------
+
+    fn tape_of(json: &str) -> Vec<u8> {
+        JsonParser::new().parse(json.as_bytes()).expect("fixture parses")
+    }
+
+    /// The compare unit, from the charge rule and not from the meter's code.
+    const BLOCK_BYTES: usize = 64;
+
+    /// An evaluation under a whole tank of fuel, with what it charged a meter
+    /// of `limit`.
+    fn met(
+        predicate: &Predicate,
+        doc: &[u8],
+        limit: u64,
+    ) -> (Result<EvalOutcome, PredicateEvalError>, u64) {
+        let tape = TapeDoc::from_bytes(doc).expect("valid idoc");
+        let mut meter = EntryMeter::with_limit(limit);
+        let whole = meter.left();
+        let result = vm_of(predicate).eval(tape.root(), u64::MAX, &mut meter);
+        (result, whole - meter.left())
+    }
+
+    /// Five nested descents over forty levels charge 2,382,385 entries, under
+    /// the ceiling of 4,194,304. One predicate of two such paths, and one such
+    /// predicate evaluated twice as over two candidates of a command, spend
+    /// one meter, so each is refused where each path alone is answered.
+    #[test]
+    fn two_paths_of_one_predicate_spend_one_meter() {
+        let deep =
+            |key: &str| cmp(CmpOp::Eq, &format!("${}..{key}", "..a".repeat(4)), Constant::I64(1));
+        let doc = tape_of(&format!("{}{{}}{}", r#"{"a":"#.repeat(40), "}".repeat(40)));
+        let both = Predicate::Or(vec![deep("zz"), deep("yy")]);
+        let refused = Err(PredicateEvalError::TooManyEntries);
+        assert_eq!(met(&both, &doc, u64::MAX).0, refused, "two paths, one meter");
+
+        let tape = TapeDoc::from_bytes(&doc).expect("valid idoc");
+        let vm = vm_of(&deep("zz"));
+        let mut meter = EntryMeter::new();
+        let mut candidate = || vm.eval(tape.root(), u64::MAX, &mut meter);
+        assert!(candidate().is_ok_and(|outcome| !outcome.verdict), "the first candidate");
+        assert_eq!(candidate(), refused, "two candidates, one meter");
+
+        for alone in ["zz", "yy"] {
+            let (result, charged) = met(&deep(alone), &doc, u64::MAX);
+            assert!(result.is_ok_and(|outcome| !outcome.verdict), "{alone} alone answers");
+            assert_eq!(charged, 2_382_385, "{alone}: entries charged");
+        }
+    }
+
+    /// Each leaf at its exact charge, sized by hand from the charge rule, and
+    /// at one less: it answers, then refuses with fuel left.
+    #[test]
+    fn a_path_or_a_compare_that_spends_the_meter_refuses_with_fuel_left() {
+        let text = "s".repeat(3 * BLOCK_BYTES);
+        let longer = format!("{text}s");
+        let utf8 = |text: &str| Constant::Utf8(text.into());
+        let doc = tape_of(&format!(r#"{{"a":{{"b":[1,2,3]}},"k":"{text}","n":7}}"#));
+        let begins = |prefix: &str| Predicate::BeginsWith { path: p("$.k"), prefix: prefix.into() };
+        // `$.k` passes two keys; the compare reads the shorter text's blocks.
+        for (predicate, verdict, charged) in [
+            // A path alone: a hop found, a hop absent, a frame walk, presence.
+            (cmp(CmpOp::Eq, "$.n", Constant::I64(7)), true, 3),
+            (cmp(CmpOp::Eq, "$.zz", Constant::I64(7)), false, 3),
+            (cmp(CmpOp::Eq, "$.a.b[*]", Constant::I64(3)), true, 1 + 1 + 3),
+            (Predicate::Exists { path: p("$.zz") }, false, 3),
+            (Predicate::Exists { path: p("$.a['zz','b']") }, true, 1 + (1 + 1) + (1 + 1)),
+            // A path and its compares.
+            (cmp(CmpOp::Eq, "$.k", utf8(&text)), true, 2 + 3),
+            (cmp(CmpOp::Lt, "$.k", utf8(&longer)), true, 2 + 3),
+            (begins(&text), true, 2 + 3),
+            (begins(&longer), false, 2 + 1),
+            (begins(""), true, 2 + 1),
+            (
+                Predicate::Between { path: p("$.k"), lo: utf8("a"), hi: utf8(&longer) },
+                true,
+                2 + 1 + 3,
+            ),
+            (
+                Predicate::In { path: p("$.k"), members: vec![utf8("a"), utf8(&text)] },
+                true,
+                2 + 1 + 3,
+            ),
+        ] {
+            let (whole, spent) = met(&predicate, &doc, u64::MAX);
+            assert_eq!(spent, charged, "entries charged by {predicate:?}");
+            assert_eq!(whole.map(|outcome| outcome.verdict), Ok(verdict), "{predicate:?}");
+            assert_eq!(met(&predicate, &doc, charged), (whole, charged), "{predicate:?} exactly");
+            let short = met(&predicate, &doc, charged - 1).0;
+            assert_eq!(short, Err(PredicateEvalError::TooManyEntries), "{predicate:?} short");
+        }
+    }
+
+    /// A 60,000-byte constant compared at 16⁴ arrivals of an equal string
+    /// passes 6 × 10⁷ blocks: the meter ends the predicate, where one arrival
+    /// answers it.
+    #[test]
+    fn a_compare_reached_many_times_spends_the_meter() {
+        let text = "s".repeat(60_000);
+        let doc = tape_of(&format!(r#"[[[["{text}"]]]]"#));
+        let arrivals = format!("${}", format!("[{}]", ["0"; 16].join(",")).repeat(4));
+        for equal in [
+            cmp(CmpOp::Eq, &arrivals, Constant::Utf8(text.clone())),
+            Predicate::BeginsWith { path: p(&arrivals), prefix: text.clone() },
+        ] {
+            let (result, _) = met(&equal, &doc, u64::MAX);
+            let refused = Err(PredicateEvalError::TooManyEntries);
+            assert_eq!(result, refused, "an equal string at many arrivals");
+        }
+        let once = cmp(CmpOp::Eq, "$[0][0][0][0]", Constant::Utf8(text));
+        let (result, charged) = met(&once, &doc, u64::MAX);
+        assert!(result.is_ok_and(|outcome| outcome.verdict), "one arrival answers");
+        assert_eq!(charged, 4 + 60_000_u64.div_ceil(BLOCK_BYTES as u64));
+    }
+
+    /// The two bounds end an evaluation apart, at every amount of each up to
+    /// what the whole evaluation takes: fuel alone short is `FuelExhausted`,
+    /// the meter alone short `TooManyEntries`, and both short one of the two,
+    /// the same at each run. Debug builds hold the walk to the exact fuel at
+    /// every one of these ends.
+    #[test]
+    fn fuel_and_the_meter_end_an_evaluation_apart() {
+        let predicate = Predicate::And(vec![
+            cmp(CmpOp::Ge, "$.price", Constant::I64(10)),
+            cmp(CmpOp::Gt, "$.tags[*]", Constant::I64(2)),
+            Predicate::In {
+                path: p("$.tag"),
+                members: vec![Constant::Utf8("a".into()), Constant::Utf8("b".into())],
+            },
+            Predicate::Exists { path: p("$..b") },
+        ]);
+        let doc = tape_of(r#"{"price":20,"tags":[1,2,3],"tag":"b","c":{"b":null}}"#);
+        let tape = TapeDoc::from_bytes(&doc).expect("valid idoc");
+        let vm = vm_of(&predicate);
+        let (whole, charged) = met(&predicate, &doc, u64::MAX);
+        let whole = whole.expect("completes");
+        assert!(whole.verdict);
+        // `$.price` one key; `$.tags[*]` two and three elements; `$.tag` three
+        // keys and two one-block compares; `$..b` eight nodes to `c`, seven of
+        // them entries, and five keys searched.
+        assert_eq!(charged, 1 + (2 + 3) + (3 + 2) + (8 + 7 + 5), "entries charged");
+        for fuel in 0..=whole.fuel_used + 1 {
+            for limit in 0..=charged + 1 {
+                let run = || {
+                    let mut meter = EntryMeter::with_limit(limit);
+                    (vm.eval(tape.root(), fuel, &mut meter), meter.left())
+                };
+                let (result, left) = run();
+                assert_eq!(run(), (result, left), "{fuel} fuel, {limit} entries: again");
+                let at = format!("{fuel} fuel, {limit} entries: {result:?}");
+                match (fuel >= whole.fuel_used, limit >= charged) {
+                    (true, true) => {
+                        assert_eq!((result, left), (Ok(whole), limit - charged), "{at}")
+                    }
+                    (false, true) => {
+                        assert_eq!(result, Err(PredicateEvalError::FuelExhausted), "{at}");
+                    }
+                    (true, false) => {
+                        assert_eq!(result, Err(PredicateEvalError::TooManyEntries), "{at}");
+                    }
+                    (false, false) => assert!(result.is_err(), "{at}"),
+                }
+            }
+        }
+    }
+
+    /// A leaf short of both bounds is short of fuel: what its walk and its
+    /// tests took is settled ahead of the meter's refusal, which falls here at
+    /// each step of the walk and at each compare inside a test.
+    #[test]
+    fn a_leaf_short_of_both_bounds_is_short_of_fuel() {
+        const ELEMENTS: u64 = 3;
+        let text = |last: char| format!("{}{last}", "s".repeat(BLOCK_BYTES));
+        let predicate = Predicate::In {
+            path: p("$[*]"),
+            members: vec![Constant::Utf8(text('x')), Constant::Utf8(text('y'))],
+        };
+        let doc = tape_of(&format!(r#"["{0}","{0}","{0}"]"#, text('z')));
+        let tape = TapeDoc::from_bytes(&doc).expect("valid idoc");
+        let vm = vm_of(&predicate);
+        // Each charge of the meter, with the fuel taken ahead of it: the op's
+        // decode, a node an element yielded and a unit a member tested.
+        let charges: Vec<(u64, u64)> = (0..ELEMENTS)
+            .flat_map(|element| {
+                let taken = 1 + 3 * element;
+                [(1, taken), (2, taken + 2), (2, taken + 3)]
+            })
+            .collect();
+        let charged: u64 = charges.iter().map(|(entries, _)| entries).sum();
+        let (whole, spent) = met(&predicate, &doc, u64::MAX);
+        let fuel_whole = whole.expect("completes").fuel_used;
+        assert_eq!((fuel_whole, spent), (1 + 3 * ELEMENTS, charged));
+        for limit in 0..charged {
+            let mut left = limit;
+            let refused = charges.iter().find(|(entries, _)| {
+                let short = left < *entries;
+                left = left.saturating_sub(*entries);
+                short
+            });
+            let &(_, taken) = refused.expect("a limit short of the whole is refused a charge");
+            for fuel in 0..=fuel_whole {
+                let want = if fuel < taken {
+                    PredicateEvalError::FuelExhausted
+                } else {
+                    PredicateEvalError::TooManyEntries
+                };
+                let result = vm.eval(tape.root(), fuel, &mut EntryMeter::with_limit(limit));
+                assert_eq!(result, Err(want), "{fuel} fuel, {limit} entries");
+            }
+        }
     }
 
     // -- Structure ----------------------------------------------------
@@ -918,9 +1172,10 @@ mod tests {
         let vm = vm_of(&predicate);
         let bytes = JsonParser::new().parse(br#"{"items":[1,2,3]}"#).expect("fixture parses");
         let tape = TapeDoc::from_bytes(&bytes).expect("valid idoc");
-        let root = DocValue::from(tape.root());
-        let first = vm.eval(root, u64::MAX).expect("completes");
-        let second = vm.eval(root, u64::MAX).expect("completes");
+        let root = tape.root();
+        let eval = || vm.eval(root, u64::MAX, &mut EntryMeter::new()).expect("completes");
+        let first = eval();
+        let second = eval();
         assert_eq!(first, second);
         assert!(first.verdict);
     }

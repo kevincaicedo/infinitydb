@@ -66,6 +66,8 @@ pub use index_alias::{AliasLimit, AliasTally, AliasView, AliasWalk};
 pub use index_backfill::{
     BackfillBudget, BackfillInfo, BackfillPhase, BackfillProgress, BackfillTickStats,
 };
+#[cfg(feature = "doc")]
+pub use index_key::IndexKeySink;
 pub use index_key::{
     DecodedIndexKey, INDEX_KEY_ENCODING_VERSION, IndexKeyBuf, IndexKeyDecodeError, IndexKeyType,
     IndexScalar, KeySkip, compare_i64_f64, index_key_decode, index_key_encode,

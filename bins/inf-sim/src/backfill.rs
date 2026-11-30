@@ -24,14 +24,14 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use inf_doc::path::{EvalLimits, compile, eval, resolve};
-use inf_doc::{DocValue, PathProgram, TapeDoc};
+use inf_doc::path::{EntryMeter, EvalLimits, compile, eval};
+use inf_doc::{MatchValue, PathProgram, TapeDoc};
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_log::fs::sim::{SimDisk, StallConfig};
 use inf_store::{
-    CheckpointImage, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState,
-    Keyspace, NsId, OrderedCursor, index_key_encode,
+    CheckpointImage, IndexId, IndexKeyBuf, IndexKeySink, IndexKeyType, IndexScalar, IndexSpec,
+    IndexState, Keyspace, NsId, OrderedCursor, index_key_encode,
 };
 
 use crate::durable::{
@@ -185,20 +185,29 @@ pub(crate) fn cell_truth(
         cursor = store.digest_checkpoint_images(cursor, 128, now, |key, image, _expire| {
             let CheckpointImage::JsonDoc { idoc, .. } = image else { return };
             let tape = TapeDoc::from_validated_bytes(idoc);
-            let root = DocValue::from(tape.root());
-            let Ok(matches) = eval(program, root, &EvalLimits::default()) else { return };
+            #[allow(clippy::disallowed_methods, reason = "meter: one a document of the truth scan")]
+            let mut meter = EntryMeter::new();
+            let Ok(evaluation) = eval(program, tape.root(), &EvalLimits::default(), &mut meter)
+            else {
+                return;
+            };
             let hash = ks.hasher().hash(key);
-            for steps in matches.iter() {
-                let Some(value) = resolve(root, steps) else { continue };
-                let scalar = match value {
-                    DocValue::Null => IndexScalar::Null,
-                    DocValue::Bool(b) => IndexScalar::Bool(b),
-                    DocValue::I64(v) => IndexScalar::I64(v),
-                    DocValue::F64(f) => IndexScalar::F64(f),
-                    DocValue::Str(s) => IndexScalar::Utf8(s.to_str()),
-                    DocValue::Obj(_) | DocValue::Arr(_) => continue,
+            for &value in evaluation.values() {
+                let key = match value {
+                    MatchValue::Null => index_key_encode(key_type, IndexScalar::Null, &mut buf),
+                    MatchValue::Bool(b) => {
+                        index_key_encode(key_type, IndexScalar::Bool(b), &mut buf)
+                    }
+                    MatchValue::I64(v) => index_key_encode(key_type, IndexScalar::I64(v), &mut buf),
+                    MatchValue::F64(f) => index_key_encode(key_type, IndexScalar::F64(f), &mut buf),
+                    MatchValue::Str(text) => {
+                        let mut sink = IndexKeySink::new(key_type, &mut buf);
+                        let Ok(key) = text.text_into(&mut sink, &mut meter) else { return };
+                        key
+                    }
+                    MatchValue::Obj(_) | MatchValue::Arr(_) => continue,
                 };
-                if index_key_encode(key_type, scalar, &mut buf).is_ok() {
+                if key.is_ok() {
                     out.insert((buf.as_bytes().to_vec(), hash));
                 }
             }

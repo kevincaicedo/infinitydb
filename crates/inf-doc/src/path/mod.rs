@@ -1,10 +1,10 @@
 //! JSONPath subset → path programs → deterministic evaluation
-//! (M3-S08/S09; ADR-0040; grammar: `infinitydb/docs/jsonpath-subset.md`).
+//! (M3-S08/S09; ADR-0217; grammar: `infinitydb/docs/jsonpath-subset.md`).
 //!
 //! `compile` parses text and encodes bytecode v1; `PathProgram` carries
 //! the exact bytes `DocDelta` records store; `eval` walks a document's
-//! cursors and yields matches identified by **location paths** (entry-
-//! ordinal steps) — the form-agnostic identity that gives document-order
+//! views and keeps each match's value, and a mutation's walk its **location
+//! path** (entry-ordinal steps) too — the form-agnostic identity that gives document-order
 //! sorting, dedup, and §3.4 R5 overlap detection on both physical forms.
 
 pub mod ast;
@@ -15,15 +15,21 @@ mod program;
 
 pub use ast::{Member, PathAst, Segment, SliceSpec};
 pub use cache::{PROGRAM_CACHE_DEFAULT_ENTRIES, ProgramCache};
+// The located walk is `apply`'s; its step stream is the determinism oracle's
+// input, so tests and the fuzz crate compare it too (ADR-0217 D5).
+#[cfg(any(test, fuzzing, feature = "test-support"))]
+pub use eval::{CanonicalMatches, Located, Matches, eval_located};
 pub use eval::{
-    CanonicalMatches, EvalError, EvalLimits, EvalState, EvalStep, Matches, VisitEnd, VisitOutcome,
-    eval, eval_budgeted, eval_visit, resolve,
+    EntryMeter, EvalError, EvalLimits, Evaluation, VisitEnd, VisitOutcome, eval, eval_visit,
 };
+#[cfg(not(any(test, fuzzing, feature = "test-support")))]
+pub(crate) use eval::{Located, Matches, eval_located};
+pub(crate) use eval::{SearchCharge, append_charge, blocks_of, compare_charge, table_charge};
 pub(crate) use program::SimpleStep;
 pub use program::{PathProgram, PathStep, PathSteps};
 
 /// Hard ceiling on path text and program bytes (u16-shaped lengths in
-/// the S10 cache and delta accounting; ADR-0040 D6). Config lowers via
+/// the S10 cache and delta accounting; ADR-0217 D12). Config lowers via
 /// [`compile_with_max_bytes`]; only a successor ADR raises it.
 pub const PATH_BYTES_CEILING: usize = 0xFFFF;
 /// Default text cap (`doc_max_path_bytes` — S11 wires the config key).
@@ -31,7 +37,7 @@ pub const PATH_BYTES_DEFAULT: usize = 4096;
 /// Segment cap — aligned with the document depth cap (ADR-0036 D6): a
 /// deeper path cannot match anything a valid document holds.
 pub const SEGMENTS_MAX: usize = 128;
-/// Union member cap (ADR-0040 D2).
+/// Union member cap (ADR-0217 D2).
 pub const UNION_MEMBERS_MAX: usize = 16;
 pub(crate) const PROGRAM_BYTES_CEILING: usize = PATH_BYTES_CEILING;
 

@@ -44,6 +44,8 @@ inf-alloc = { workspace = true, features = ["test-counting-allocator"] }
 # The collision-key builders are behind this crate's own feature; the
 # store suite reaches them through the self dev-edge.
 inf-store = { path = ".", default-features = false, features = ["collision-oracle", "test-support"] }
+# The reference model the document suites encode and decode with.
+inf-doc = { workspace = true, features = ["test-support"] }
 
 [[bench]]
 name = "store"

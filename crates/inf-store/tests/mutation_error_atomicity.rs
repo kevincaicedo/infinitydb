@@ -4,11 +4,15 @@
 //!
 //! Release campaign:
 //! `PROPTEST_CASES=100000 cargo test --release -p inf-store --test mutation_error_atomicity`
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: each call starts its own entry meter, not cell code"
+)]
 #![cfg(feature = "doc")]
 
 use inf_doc::apply::{ApplyError, ApplyOp, apply};
 use inf_doc::model::{self, Value};
-use inf_doc::path::{EvalLimits, compile};
+use inf_doc::path::{EntryMeter, EvalLimits, compile};
 use inf_doc::{CanonicalDoc, TapeDoc};
 use inf_foundation::time::Nanos;
 use inf_store::{CellStore, JsonSetOptions, StoreConfig};
@@ -67,8 +71,7 @@ proptest! {
             &program,
             &ApplyOp::ArrInsert { index: index as i64, elements: &elements },
             &EvalLimits::default(),
-            store.doc_limits(),
-        )
+            store.doc_limits(), &mut EntryMeter::new())
         .expect_err("the k-th array is too short");
         prop_assert_eq!(error, ApplyError::OutOfBounds);
 
