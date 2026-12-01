@@ -208,21 +208,20 @@ fn a_loop_released_over_a_file_sync_keeps_the_directory_until_its_ring_ends() {
     let mut driver = pinned(hold(&dir));
     let file = File::create(dir.join("synced")).expect("file");
     let mut pool = BufferPool::new(4, 4096);
-    for _ in 0..TRIES {
+    let in_flight = (0..TRIES).any(|_| {
         driver.push(IoOp::Fdatasync {
             fd: file.as_raw_fd(),
             token: CompletionToken::new(TokenClass::Fsync, 1, 0),
         });
         let mut reaped = Vec::new();
         driver.submit_and_reap(&mut pool, Wait::Poll, &mut reaped).expect("submit");
-        if driver.file_ops_in_flight() > 0 {
-            break;
-        }
-    }
-    assert!(driver.file_ops_in_flight() > 0, "VACUOUS: no sync was in flight in {TRIES} tries");
-    let ring = ring_over(&dir);
+        reaped.is_empty()
+    });
+    assert!(in_flight, "VACUOUS: no sync was in flight in {TRIES} tries");
+    let (ring, counted) = (ring_over(&dir), driver.file_ops_in_flight());
     release(driver);
     assert!(!is_free(&dir), "the kernel still has a sync of this ring");
+    assert_eq!(counted, 1);
     drop(ring);
     assert!(freed_in_time(&dir), "the ring never gave the directory back");
 }
