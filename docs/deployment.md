@@ -211,11 +211,12 @@ ended. A start waits for the second, then reads the log.
   opens the wait and one ends it with its milliseconds. `SIGTERM` or `SIGINT`
   in the wait is served at once, exit 0, with nothing changed.
 - **The bound.** After 60 s the start gives up with an error, exit 1, having
-  read and changed nothing. Of the starts that end with status 1 this is the
-  one to retry: start it again, or have the supervisor do it. A unit with
-  `Restart=no` does not, so there the node stays down until it is started by
-  hand. No flag moves the 60 s. A disk that drains slowly can need a second
-  start.
+  read and changed nothing. Of the starts that end with status 1 this is one
+  to retry: start it again, or have the supervisor do it. Another is a start
+  that `LOCK` refuses at once after a kill: the killed process has not ended
+  yet. A unit with `Restart=no` retries neither, so there the node stays down
+  until it is started by hand. No flag moves the 60 s. A disk that drains
+  slowly can need a second start.
 - **Another program's lock.** A lock on the directory asks for nothing but
   permission to open it, so any account that can read the data directory can
   make each start wait, and refuse it, for as long as it holds one: a script's

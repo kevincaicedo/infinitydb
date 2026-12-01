@@ -49,7 +49,7 @@ ReadWritePaths=/var/lib/infinitydb
 [Install]
 WantedBy=multi-user.target</pre>
 <ul class="dots">
-<li><strong><code>Restart=no</code> is a recommendation.</strong> The deliberate exits, a recovery refusal (exit 1), a durable fsync failure (exit 3) and a cell panic (exit 101, or an abort by <code>SIGABRT</code>, status 134, when the panic is inside a cross-cell send), all mean the same thing: restarting will not help, and a loop hides the evidence. One exit 1 is different: a start that <a href="#after-a-kill">waited 60 s for a killed node's last writes</a> changed nothing and is the one to retry. <code>Restart=no</code> does not retry it, so start the unit again. <a href="observability.html">Observability</a> explains each one.</li>
+<li><strong><code>Restart=no</code> is a recommendation.</strong> The deliberate exits, a recovery refusal (exit 1), a durable fsync failure (exit 3) and a cell panic (exit 101, or an abort by <code>SIGABRT</code>, status 134, when the panic is inside a cross-cell send), all mean the same thing: restarting will not help, and a loop hides the evidence. Two starts that end with exit 1 are different, and each is one to retry: the one that <a href="#after-a-kill">waited 60 s for a killed node's last writes</a> changed nothing, and the one that <code>LOCK</code> refuses at once after a kill found a process that has not ended yet. <code>Restart=no</code> retries neither, so start the unit again. <a href="observability.html">Observability</a> explains each one.</li>
 <li><strong>A stop is graceful; a crash is still safe.</strong> On <code>SIGTERM</code> every cell stops admitting and drains, a durable cell publishes a stop checkpoint and its final sync, and the node exits 0: the next boot replays nothing. <code>--shutdown-timeout-ms</code> bounds the drain; when it expires the node exits 1 and names the phase. A second signal ends it at once.</li>
 </ul>
 
@@ -74,7 +74,7 @@ WantedBy=multi-user.target</pre>
 <p>A killed process frees <code>LOCK</code> once it has ended, while writes it gave the kernel may still be on their way to the disk. So a start also takes a lock on the data directory itself, which the kernel frees when the dead node's last write has ended, and reads the log only then.</p>
 <ul class="dots">
 <li>After a clean stop there is no wait, unless a write was still in flight at it. After a kill, one line opens the wait and one ends it with its milliseconds. <code>SIGTERM</code> or <code>SIGINT</code> in the wait is served at once, exit 0.</li>
-<li>After 60 s the start gives up with an error, exit 1, having read and changed nothing. It is the one exit 1 to retry: start it again. No flag moves the 60 s.</li>
+<li>After 60 s the start gives up with an error, exit 1, having read and changed nothing. It is one to retry: start it again. So is a start that <code>LOCK</code> refuses at once after a kill, while the killed process has not ended. No flag moves the 60 s.</li>
 <li>Any account that can read the directory can hold its lock, and make each start wait for as long as it does: a script's <code>flock</code> is enough. The line that opens the wait and the error at 60 s name the holder where the kernel shows one, and <code>chmod 0700</code> closes the directory to other accounts.</li>
 <li>It holds for a process kill, for a directory whose last owner was this build. ext4 is tested; tmpfs and others are not. A power cut is outside it. overlayfs is refused; on FUSE, NFS and a file system the server does not know, a start prints one line and nothing is claimed.</li>
 </ul>
