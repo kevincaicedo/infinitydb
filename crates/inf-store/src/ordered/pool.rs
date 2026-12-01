@@ -32,6 +32,8 @@ pub(super) struct Pool<T> {
     bumped: u32,
     free_head: u32,
     free_len: u32,
+    /// Owned-only draws that found nothing owned.
+    shorts: u64,
     /// `NONE`, lowered by tests to reach `NodeLimit` through the refusal.
     #[cfg(test)]
     id_limit: u32,
@@ -55,6 +57,7 @@ impl<T> Pool<T> {
             bumped: 0,
             free_head: NONE,
             free_len: 0,
+            shorts: 0,
             #[cfg(test)]
             id_limit: NONE,
         }
@@ -210,6 +213,7 @@ impl<T: PoolNode> Pool<T> {
             return Ok(id);
         }
         if self.bumped >= self.usable() {
+            self.shorts += 1;
             return Err(Short);
         }
         let id = self.bumped;
@@ -244,19 +248,9 @@ impl<T: PoolNode> Pool<T> {
 
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the admit's reservation (ADR-0139 D5) and the trim call these")
+    expect(dead_code, reason = "the admit's reservation (ADR-0139 D5) calls these")
 )]
 impl<T> Pool<T> {
-    /// Chunks the frontier has entered.
-    fn entered_chunks(&self) -> u32 {
-        self.bumped.checked_sub(1).map_or(0, |last| Self::locate(last).0 + 1)
-    }
-
-    /// Chunks no id of which was issued: always the last ones.
-    fn spare_chunks(&self) -> u32 {
-        self.chunks.chunks() - self.entered_chunks()
-    }
-
     /// Owns `need` free slots; `Ok` is the chunk count it started from. A
     /// refusal returns every chunk and page this call took.
     pub(super) fn acquire(&mut self, need: u32) -> Result<u32, OrderedMapError> {
@@ -278,6 +272,33 @@ impl<T> Pool<T> {
         while self.spare_chunks().min(self.chunks.chunks().saturating_sub(snapshot)) > keep {
             self.chunks.pop();
         }
+    }
+}
+
+impl<T> Pool<T> {
+    /// Chunks the pool holds.
+    pub(super) fn chunks(&self) -> u32 {
+        self.chunks.chunks()
+    }
+
+    /// Owned-only draws that found nothing owned.
+    pub(super) fn shorts(&self) -> u64 {
+        self.shorts
+    }
+
+    /// Chunks the frontier has entered.
+    fn entered_chunks(&self) -> u32 {
+        self.bumped.checked_sub(1).map_or(0, |last| Self::locate(last).0 + 1)
+    }
+
+    /// Chunks no id of which was issued: always the last ones.
+    fn spare_chunks(&self) -> u32 {
+        self.chunks.chunks() - self.entered_chunks()
+    }
+
+    /// Whether a trim step can free something: a spare beyond `keep`.
+    pub(super) fn trim_marked(&self, keep: u32) -> bool {
+        self.spare_chunks() > keep
     }
 
     /// Empties the pool in O(1): every chunk is a spare, and a chunk's

@@ -18,12 +18,11 @@ use inf_log::NsId;
 
 use crate::index_alias::AliasView;
 use crate::index_key::{INDEX_KEY_ENCODING_VERSION, IndexKeyType};
-#[cfg(any(test, feature = "doc", feature = "test-support"))]
 use crate::instance::InstanceStamp;
 use crate::ns::valid_ns_name;
 use crate::ordered::{
-    AppendError, Fixed8, OrderedCursor, OrderedMap, OrderedMapError, OrderedMapMemory, PkRef,
-    VarKey,
+    AppendError, Fixed8, OrderedCursor, OrderedMap, OrderedMapBacking, OrderedMapError,
+    OrderedMapInvalid, OrderedMapMemory, PkRef, VarKey,
 };
 
 /// First allocatable index id; `IndexId(0)` is reserved (the board's
@@ -281,6 +280,66 @@ impl IndexTree {
         match &self.0 {
             TreeScheme::Fixed8(map) => map.memory(),
             TreeScheme::Var(map) => map.memory(),
+        }
+    }
+
+    /// Empties the tree in O(1); it is the instance `stamp` names.
+    pub fn truncate(&mut self, stamp: InstanceStamp) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.truncate(stamp),
+            TreeScheme::Var(map) => map.truncate(stamp),
+        }
+    }
+
+    /// Whether [`trim_step`](Self::trim_step) can free something.
+    #[inline]
+    pub fn trim_marked(&self, keep: u32) -> bool {
+        match &self.0 {
+            TreeScheme::Fixed8(map) => map.trim_marked(keep),
+            TreeScheme::Var(map) => map.trim_marked(keep),
+        }
+    }
+
+    /// Frees spare chunks; see [`OrderedMap::trim_step`].
+    pub fn trim_step(&mut self, budget: u32, keep: u32) -> u32 {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.trim_step(budget, keep),
+            TreeScheme::Var(map) => map.trim_step(budget, keep),
+        }
+    }
+
+    /// Chunks the tree holds, spares included.
+    pub fn chunks(&self) -> u64 {
+        match &self.0 {
+            TreeScheme::Fixed8(map) => map.chunks(),
+            TreeScheme::Var(map) => map.chunks(),
+        }
+    }
+
+    /// See [`OrderedMap::backing`]: at a diagnostic's rate.
+    pub fn backing(&self) -> OrderedMapBacking {
+        match &self.0 {
+            TreeScheme::Fixed8(map) => map.backing(),
+            TreeScheme::Var(map) => map.backing(),
+        }
+    }
+
+    /// Owned-only draws that found nothing owned, since the tree was made.
+    pub fn reserve_shorts(&self) -> u64 {
+        match &self.0 {
+            TreeScheme::Fixed8(map) => map.reserve_shorts(),
+            TreeScheme::Var(map) => map.reserve_shorts(),
+        }
+    }
+
+    /// The tree's check of itself; see [`OrderedMap::validate`].
+    ///
+    /// # Errors
+    /// The first fault it reads.
+    pub fn validate(&self) -> Result<(), OrderedMapInvalid> {
+        match &self.0 {
+            TreeScheme::Fixed8(map) => map.validate(),
+            TreeScheme::Var(map) => map.validate(),
         }
     }
 

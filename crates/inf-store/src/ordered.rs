@@ -167,6 +167,18 @@ impl OrderedMapMemory {
     }
 }
 
+/// The parts of a tree's backing that [`OrderedMapMemory`] does not split.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OrderedMapBacking {
+    /// Bytes of the suffix heap's free blocks and spare chunks.
+    pub heap_free_bytes: u64,
+    /// Bytes of its spare chunks under a live one: the next draws take them,
+    /// and no trim does.
+    pub heap_pinned_bytes: u64,
+    /// Owned-only draws that found nothing owned; a counter of the tree.
+    pub reserve_shorts: u64,
+}
+
 mod sealed {
     pub trait Sealed {}
     impl Sealed for super::Fixed8 {}
@@ -435,6 +447,64 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
                 + self.heap.slack_bytes(),
             entries: self.len,
         }
+    }
+
+    /// Empties the tree in O(1) and makes it the instance `stamp` names:
+    /// every chunk is a spare, [`trim_step`](Self::trim_step)'s to free. No
+    /// allocator call.
+    pub fn truncate(&mut self, stamp: InstanceStamp) {
+        self.leaves.truncate();
+        self.internals.truncate();
+        self.heap.truncate(stamp);
+        self.root = NONE;
+        self.height = 0;
+        self.len = 0;
+        // The stamp tells the instances apart, so the count starts again.
+        self.epoch = 0;
+        debug_assert_eq!(self.leaves.live(), 0, "an empty tree holds no node");
+        debug_assert_eq!(self.internals.live(), 0, "an empty tree holds no node");
+    }
+
+    /// Whether a trim step that keeps `keep` spares a pool can free
+    /// something: a node pool has a spare beyond them, or the heap's last
+    /// chunk is one. A heap's spares under a live last chunk are pinned.
+    #[inline]
+    pub fn trim_marked(&self, keep: u32) -> bool {
+        self.leaves.trim_marked(keep)
+            || self.internals.trim_marked(keep)
+            || self.heap.trim_marked(keep)
+    }
+
+    /// Frees spare chunks from the end of each pool and of the heap, down to
+    /// `keep` each, while `budget` covers a chunk and the pages it empties.
+    /// Answers the allocations freed, never above `budget`.
+    pub fn trim_step(&mut self, budget: u32, keep: u32) -> u32 {
+        let mut freed = self.leaves.trim_step(budget, keep);
+        freed += self.internals.trim_step(budget.saturating_sub(freed), keep);
+        freed += self.heap.trim_step(budget.saturating_sub(freed), keep);
+        freed
+    }
+
+    /// Chunks the tree holds, spares included.
+    pub fn chunks(&self) -> u64 {
+        u64::from(self.leaves.chunks())
+            + u64::from(self.internals.chunks())
+            + u64::from(self.heap.chunks())
+    }
+
+    /// What of the backing a diagnostic reads and no operation does; a read
+    /// a chunk of the heap.
+    pub fn backing(&self) -> OrderedMapBacking {
+        OrderedMapBacking {
+            heap_free_bytes: self.heap.free_bytes(),
+            heap_pinned_bytes: self.heap.pinned_bytes(),
+            reserve_shorts: self.reserve_shorts(),
+        }
+    }
+
+    /// Owned-only draws that found nothing owned, since the tree was made.
+    pub fn reserve_shorts(&self) -> u64 {
+        self.leaves.shorts() + self.internals.shorts() + self.heap.shorts()
     }
 
     /// Whether this tree issued `hint` and has not been mutated since
@@ -1654,7 +1724,7 @@ impl OrderedCursor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::instance::InstanceIssuer;
     use crate::instance::tests::stamp;
@@ -1666,14 +1736,14 @@ mod tests {
 
     /// Counts what each test's own thread allocates and frees.
     #[global_allocator]
-    pub(super) static ALLOC: CountingAllocator = CountingAllocator::new();
+    pub(crate) static ALLOC: CountingAllocator = CountingAllocator::new();
 
     pub(super) fn pk(raw: u64) -> PkRef {
         PkRef::from_key_hash(raw)
     }
 
     /// These suites drive a bare tree: no record table, so no aliases.
-    pub(super) fn view(raw: u64) -> AliasView {
+    pub(crate) fn view(raw: u64) -> AliasView {
         AliasView::unaliased_for_tests(pk(raw))
     }
 
@@ -1689,6 +1759,21 @@ mod tests {
 
     type FixedMap = OrderedMap<Fixed8, 16>;
     type VarMap = OrderedMap<VarKey, 16>;
+
+    /// An owned-only draw that finds nothing owned is counted, whichever of
+    /// the three it is of, and a truncate keeps the count.
+    #[test]
+    fn a_short_draw_is_counted() {
+        let mut issuer = InstanceIssuer::new();
+        let mut map: OrderedMap<VarKey> = OrderedMap::new(issuer.mint());
+        assert!(map.leaves.alloc_owned(Leaf::new()).is_err());
+        assert!(map.internals.alloc_owned(Internal::new()).is_err());
+        assert!(map.heap.alloc_owned(&[0; 9]).is_err());
+        assert_eq!(map.reserve_shorts(), 3);
+        map.truncate(issuer.mint());
+        assert_eq!(map.insert(b"a key of more than twelve bytes", pk(1)), Ok(true));
+        assert_eq!(map.reserve_shorts(), 3, "a growing draw is no shortfall");
+    }
 
     fn key8(v: u64) -> [u8; 8] {
         v.to_be_bytes()

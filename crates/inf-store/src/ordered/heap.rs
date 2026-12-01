@@ -289,6 +289,10 @@ pub(super) struct KeyHeap {
     live: u32,
     /// Suffixes and tags of the live blocks: what is not slack.
     held_bytes: u64,
+    /// Units of the live blocks: what no free block and no spare holds.
+    live_units: u64,
+    /// Owned-only draws that found nothing owned.
+    shorts: u64,
     /// The tree's: its one copy, so a truncate makes the tree and its heap
     /// new in one step.
     stamp: InstanceStamp,
@@ -308,6 +312,8 @@ impl KeyHeap {
             regions: 0,
             live: 0,
             held_bytes: 0,
+            live_units: 0,
+            shorts: 0,
             stamp,
             #[cfg(test)]
             geometry: Geometry::SHIPPED,
@@ -562,7 +568,9 @@ impl KeyHeap {
     pub(super) fn alloc_owned(&mut self, suffix: &[u8]) -> Result<u32, Short> {
         #[cfg(inf_canary_heap_heads_late)]
         let _ = self.take_heads();
-        self.draw(suffix).ok_or(Short)
+        let drawn = self.draw(suffix);
+        self.shorts += u64::from(drawn.is_none());
+        drawn.ok_or(Short)
     }
 
     /// Takes a free block of the suffix's size, or splits a larger one.
@@ -593,6 +601,7 @@ impl KeyHeap {
         held.live += 1;
         self.live += 1;
         self.held_bytes += suffix.len() as u64 + u64::from(2 * TAG_BYTES);
+        self.live_units += u64::from(taken);
         Some(addr)
     }
 
@@ -628,6 +637,8 @@ impl KeyHeap {
         held.live = lowered(held.live, 1);
         self.live = lowered(self.live, 1);
         self.held_bytes = self.held_bytes.saturating_sub(len as u64 + u64::from(2 * TAG_BYTES));
+        debug_assert!(self.live_units >= u64::from(units), "a live block's units are counted");
+        self.live_units = self.live_units.saturating_sub(u64::from(units));
         let (begin, merged) = self.merge(chunk, offset, units);
         if merged * UNIT_BYTES == self.geometry().chunk_bytes(chunk) {
             debug_assert_eq!(self.chunk(chunk).live, 0, "a chunk that is one free block");
@@ -666,7 +677,7 @@ impl KeyHeap {
 
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the admit's reservation (ADR-0139 D5) and the trim call these")
+    expect(dead_code, reason = "the admit's reservation (ADR-0139 D5) calls these")
 )]
 impl KeyHeap {
     /// Owns `need` largest blocks, and the heads before them; `Ok` is the
@@ -701,6 +712,34 @@ impl KeyHeap {
             self.pop_spare();
         }
     }
+}
+
+impl KeyHeap {
+    /// Chunks the heap holds.
+    pub(super) fn chunks(&self) -> u32 {
+        self.chunks.chunks()
+    }
+
+    /// Owned-only draws that found nothing owned.
+    pub(super) fn shorts(&self) -> u64 {
+        self.shorts
+    }
+
+    /// Bytes of the free blocks and the spares.
+    pub(super) fn free_bytes(&self) -> u64 {
+        let live = self.live_units * u64::from(UNIT_BYTES);
+        self.geometry().capacity(self.chunks.chunks()).saturating_sub(live)
+    }
+
+    /// Bytes of the spares under a live chunk, which a trim cannot free
+    /// before that chunk drains. One read a chunk below the frontier, at
+    /// most `HEAP_CHUNKS_MAX`.
+    pub(super) fn pinned_bytes(&self) -> u64 {
+        // A spare at or past the frontier is under no live chunk.
+        let held = (0..self.used).rev().skip_while(|chunk| self.is_spare(*chunk));
+        let pinned = held.filter(|chunk| self.is_spare(*chunk));
+        pinned.map(|chunk| u64::from(self.geometry().chunk_bytes(chunk))).sum()
+    }
 
     /// Empties the heap in O(1): under a new stamp every chunk is a spare
     /// nothing touched.
@@ -713,6 +752,7 @@ impl KeyHeap {
         self.mask = 0;
         self.live = 0;
         self.held_bytes = 0;
+        self.live_units = 0;
         let geometry = self.geometry();
         self.regions = geometry.regions(geometry.capacity(self.chunks.chunks()));
         if let Some(heads) = &mut self.heads {
@@ -768,6 +808,7 @@ pub(super) struct Walked {
     owned: u32,
     spares: u32,
     pub(super) live: u32,
+    live_units: u64,
     free: u32,
 }
 
@@ -800,7 +841,8 @@ impl KeyHeap {
             }
         }
         self.walk_lists(read.free)?;
-        if (read.owned, read.spares, read.live) != (self.regions, self.spares(), self.live) {
+        let counted = (self.regions, self.spares(), self.live, self.live_units);
+        if (read.owned, read.spares, read.live, read.live_units) != counted {
             return Err(Unsound::Counted(read));
         }
         Ok(read)
@@ -829,6 +871,7 @@ impl KeyHeap {
             }
             if is_live {
                 live += 1;
+                read.live_units += u64::from(units);
             } else {
                 read.free += 1;
                 read.owned += self.geometry().regions(u64::from(units * UNIT_BYTES));
