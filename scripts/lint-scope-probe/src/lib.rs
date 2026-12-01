@@ -13,6 +13,7 @@ pub mod containers;
 pub mod discards;
 pub mod environment;
 pub mod filesystem;
+pub mod holds;
 pub mod listing;
 pub mod manifests;
 pub mod meters;

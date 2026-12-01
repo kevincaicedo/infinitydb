@@ -229,7 +229,9 @@ impl DataDirLock {
         // A duplicate is the same description, so the same lock.
         let held = self.directory.try_clone().map_err(io_err)?;
         let named = NamedDirectory::of(self.named.path(), &held).map_err(io_err)?;
-        Ok(TryHold::Owned(OwnerHold::raw(Some((held, named)))))
+        #[allow(clippy::disallowed_methods, reason = "hold: this boot's, both locks held")]
+        let hold = OwnerHold::raw(Some((held, named)));
+        Ok(TryHold::Owned(hold))
     }
 
     /// Who holds the directory's own lock, where the kernel shows it.
@@ -260,7 +262,9 @@ pub fn hold_for_test(data_dir: &Path) -> io::Result<OwnerHold> {
     let held = open_directory(data_dir)?;
     held.lock()?;
     let named = NamedDirectory::of(data_dir, &held)?;
-    Ok(OwnerHold::raw(Some((held, named))))
+    #[allow(clippy::disallowed_methods, reason = "hold: a harness's, its own lock held")]
+    let hold = OwnerHold::raw(Some((held, named)));
+    Ok(hold)
 }
 
 /// Whether the path still names the directory that `pinned`'s ring holds: the

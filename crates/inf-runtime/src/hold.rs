@@ -281,6 +281,7 @@ pub fn open_lock_at(directory: &File, name: &std::ffi::CStr) -> io::Result<File>
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: a hold over no directory")]
 mod tests {
     use super::*;
 

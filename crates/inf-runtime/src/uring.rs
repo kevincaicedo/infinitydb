@@ -518,7 +518,9 @@ impl UringDriver {
     /// kill, and the next boot waits for that.
     fn give_hold_back(&mut self) {
         assert!(!self.holds_file_op(), "a hold is given back over no file write or sync");
-        if self.ring.submitter().unregister_files().is_ok() {
+        #[allow(clippy::disallowed_methods, reason = "hold: given back at a clean stop")]
+        let given_back = self.ring.submitter().unregister_files(); // denylist-allow: clean stop
+        if given_back.is_ok() {
             self.pinned = None;
         }
     }

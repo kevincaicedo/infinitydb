@@ -594,9 +594,10 @@ impl SimDriver {
     }
 
     pub fn new(net: Rc<RefCell<CellNet>>) -> SimDriver {
+        #[allow(clippy::disallowed_methods, reason = "hold: the simulator has no directory")]
+        let hold = OwnerHold::raw(None);
         SimDriver {
-            pinned: Pinned::over_no_directory(OwnerHold::raw(None))
-                .expect("a hold over no directory"),
+            pinned: Pinned::over_no_directory(hold).expect("a hold over no directory"),
             net,
             disk: None,
             clock: None,
