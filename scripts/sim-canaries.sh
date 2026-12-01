@@ -2023,7 +2023,7 @@ ordered_rows=(
   # A trim step of that pool frees past its budget.
   "inf_canary_trim_unbounded crate-test inf-store lib a_trim_step_keeps_to_its_budget on a budget of 1"
   # And so does the cell's MAINTAIN tick, over every marked tree's pools.
-  "inf_canary_trim_unbounded crate-test inf-store lib a_tick_keeps_to_its_budget a tick of 2 freed"
+  "inf_canary_trim_unbounded crate-test inf-store lib a_tick_keeps_to_its_budget a tick of 0 freed"
   # ADR-0156 D3: only a consumed `Unlinked` or `AlreadyAbsent` drops a file's
   # owner. Planted, the cell drops it at any result, so a failed unlink is
   # never retried, and the dropped namespace's file is on the disk once

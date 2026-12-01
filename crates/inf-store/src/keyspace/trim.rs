@@ -23,6 +23,7 @@ pub struct IdxBacking {
 }
 
 /// Whose marked trees a trim may take.
+#[cfg_attr(not(feature = "doc"), expect(dead_code, reason = "a slim build has no tree"))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum TrimScope {
     /// Every store's.
@@ -35,6 +36,7 @@ pub(super) enum TrimScope {
 }
 
 /// What one trim step came to.
+#[cfg_attr(not(feature = "doc"), expect(dead_code, reason = "a slim build has no tree"))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum TrimStep {
     /// No tree of the scope is marked.

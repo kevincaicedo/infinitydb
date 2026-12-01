@@ -225,7 +225,10 @@ pub const IDX_TRIM_ALLOCATIONS_PER_TICK_MAX: u32 = 16;
 /// smaller budget may free nothing, and the step yields.
 pub const IDX_TRIM_STEP_ALLOCATIONS: u32 = 5;
 
-const _: () = assert!(IDX_TRIM_ALLOCATIONS_PER_TICK_MAX >= IDX_TRIM_STEP_ALLOCATIONS);
+const _: () = assert!(
+    IDX_TRIM_ALLOCATIONS_PER_TICK_MAX >= IDX_TRIM_STEP_ALLOCATIONS,
+    "a whole tick covers a trim step"
+);
 
 /// The smallest and the largest block of an ordered map's suffix heap, in
 /// bytes: a suffix takes its length and 4 B of tags, rounded up to 8 B, and

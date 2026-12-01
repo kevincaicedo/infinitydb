@@ -944,8 +944,9 @@ impl Keyspace {
     /// One namespace's own budget pass (ADR-0068 D2): evict from **this
     /// store only** until it and its index trees (ADR-0216 D12) are at
     /// `target`, bounded by `max_evictions` and [`NS_DRY_STEP_LIMIT`].
-    /// Spares before keys, as [`evict_toward`](Self::evict_toward). Isolation is structural — no other store's
-    /// keys and no global dry-step accounting are touched.
+    /// Spares before keys, as [`evict_toward`](Self::evict_toward).
+    /// Isolation is structural: no other store's keys or trees and no global
+    /// dry-step accounting are touched.
     fn evict_ns_toward(
         &mut self,
         i: usize,
