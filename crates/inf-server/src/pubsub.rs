@@ -691,11 +691,18 @@ impl<K: Copy + Eq> PubSubCell<K> {
         names.filter(|name| self.release(kind, name, conn, Side::Uncounted)).collect()
     }
 
-    /// Takes a confirmed subscription out of `name`'s list, on its slot's
-    /// side. Returns true on this cell's 1→0 transition for `name`.
-    pub(crate) fn leave(&mut self, kind: SubKind, name: &[u8], conn: K, side: Side) -> bool {
+    /// Takes a confirmed subscription out of `name`'s list, in the confirm
+    /// step that writes its `unsubscribe`, on the side its permit read from
+    /// the slot. Returns true on this cell's 1→0 transition for `name`.
+    pub(crate) fn leave(
+        &mut self,
+        kind: SubKind,
+        name: &[u8],
+        conn: K,
+        permit: &Confirming<'_>,
+    ) -> bool {
         let local = self.names_mut(kind);
-        let left = withdraw(&mut local.receiving, name, |list| list.leave(conn, side));
+        let left = withdraw(&mut local.receiving, name, |list| list.leave(conn, permit.side()));
         let Some(freed) = left else { return false };
         // Canary: a 1→0 whatever still bears the name.
         let emptied = cfg!(inf_canary_push_leave_always_empties) || !local.bears(name);
@@ -1084,10 +1091,8 @@ mod tests {
                 assert_eq!(window.transitions().collect::<Vec<_>>(), [b"n"], "B's 0→1");
                 let held = ps.state_bytes();
                 assert_eq!(subscribe(&mut ps, kind, b"n", C), 0, "the cell bears n for B");
-                assert!(
-                    !ps.leave(kind, b"n", C, Side::Counted),
-                    "no 1→0 while B's reservation stands"
-                );
+                let permit = Confirming::over_no_window(Side::Counted);
+                assert!(!ps.leave(kind, b"n", C, &permit), "no 1→0 while B's reservation stands");
                 assert_eq!(ps.state_bytes(), held);
                 if committed {
                     ps.commit(window, &Confirming::over_no_window(Side::Counted));
@@ -1151,8 +1156,9 @@ mod tests {
         // Two local subscribers: only the first flips the cell transition.
         assert_eq!(subscribe(&mut ps, SubKind::Channel, b"ch", 1), 1);
         assert_eq!(subscribe(&mut ps, SubKind::Channel, b"ch", 2), 0);
-        assert!(!ps.leave(SubKind::Channel, b"ch", 1, Side::Counted));
-        assert!(ps.leave(SubKind::Channel, b"ch", 2, Side::Counted));
+        let permit = Confirming::over_no_window(Side::Counted);
+        assert!(!ps.leave(SubKind::Channel, b"ch", 1, &permit));
+        assert!(ps.leave(SubKind::Channel, b"ch", 2, &permit));
         assert_eq!(ps.state_bytes(), 0, "exact unwind");
         // Owner counts drive fan targets; the owner cell itself is excluded.
         ps.apply_delta(SubKind::Channel, b"ch", 1, 1);

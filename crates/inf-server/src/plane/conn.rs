@@ -6,8 +6,8 @@ use super::*;
 
 mod slot;
 
-pub(super) use slot::{ClosedBy, ConnSlot, Delivery, PeerStream, RecvArm, SlotMut};
-use slot::{Count, Slot, end_reader};
+pub(super) use slot::{ClosedBy, ConnSlot, Delivery, PeerStream, RecvArm, SlotMut, StepAt};
+use slot::{Slot, end_reader};
 
 /// Owned fabric outcome (decoded outcomes borrow ring slots; gate values
 /// must own their bytes). A leg's reply is an [`OwnedReply`], its outcome
@@ -125,7 +125,8 @@ pub(super) struct Conn {
     /// adds them and cleared by [`Conn::confirm`], so the step that ends its
     /// count passes them over.
     reserving: Option<(SubKind, u32)>,
-    /// Private to this file: it moves by [`Conn::step`] alone.
+    /// Private to this file: it moves by [`Conn::step`] alone, whose fall no
+    /// caller can drop.
     slot: Slot,
     /// Canary: a closing slot's descriptor copy, which RESPOND sends to.
     #[cfg(inf_canary_closing_slot_sends)]
@@ -391,8 +392,8 @@ impl Confirming<'_> {
     }
 
     /// A permit for a registry with no connection above it, or for a canary
-    /// that subscribes outside the confirm step.
-    #[cfg(any(test, inf_canary_push_effective_at_dispatch))]
+    /// that moves a subscription outside the confirm step.
+    #[cfg(any(test, inf_canary_push_effective_at_dispatch, inf_canary_push_unsub_at_dispatch))]
     pub(crate) fn over_no_window(side: Side) -> Confirming<'static> {
         Confirming { _drained: Drained::over_no_window(), side }
     }
@@ -483,21 +484,6 @@ impl ConfirmStep<'_> {
     }
 }
 
-/// Where a slot's step happens: its connection, and the cell's registry, which an ended count is
-/// taken from. [`Shared::step_at`] makes one, so no transition is written without the registry.
-#[derive(Clone, Copy)]
-pub(super) struct StepAt<'s> {
-    key: ConnKey,
-    registry: &'s RefCell<PubSubCell<ConnKey>>,
-}
-
-impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
-    /// The place of a step of `key`'s slot.
-    pub(super) fn step_at(&self, key: ConnKey) -> StepAt<'_> {
-        StepAt { key, registry: &self.pubsub }
-    }
-}
-
 /// What a `Peer` run-out found (ADR-0196 D2, A1.1).
 pub(super) enum RunOut {
     /// A take completed since the slot entered its `Peer` state: the
@@ -546,55 +532,6 @@ impl Conn {
     /// Whether the connection's own `PUBLISH` counts it where no other does.
     pub(super) fn counts_itself_only(&self) -> bool {
         self.side() == Side::Uncounted && self.slot().delivery(true).counted()
-    }
-
-    /// The one way to another state of the slot: [`Slot::step`]. A step that
-    /// ends its count as a receiver leaves it uncounted in every list it is
-    /// in (ADR-0218 A2).
-    fn step<T>(&mut self, at: StepAt<'_>, next: impl FnOnce(ConnSlot) -> (ConnSlot, T)) -> T {
-        let (count, answer) = self.slot.step(next);
-        match count {
-            Count::Kept => {}
-            Count::Ended => self.uncount(at),
-        }
-        answer
-    }
-
-    /// The fall of every confirmed subscription, conns borrowed, then pubsub.
-    fn uncount(&self, at: StepAt<'_>) {
-        // Canary: the end of stream leaves the lists' numbers as they were.
-        #[cfg(inf_canary_numsub_close_stays_counted)]
-        if let ConnSlot::Flushing { .. } = self.slot() {
-            return;
-        }
-        let (channels, patterns) = (&self.cx.sub_channels, &self.cx.sub_patterns);
-        if channels.is_empty() && patterns.is_empty() {
-            return;
-        }
-        let mut registry = at.registry.borrow_mut();
-        let (confirmed, _) = self.split_reserved(SubKind::Channel);
-        registry.uncount(SubKind::Channel, confirmed, at.key);
-        let (confirmed, _) = self.split_reserved(SubKind::Pattern);
-        registry.uncount(SubKind::Pattern, confirmed, at.key);
-    }
-
-    /// The connection's names of `kind`: those confirmed, then those its open
-    /// reservation holds.
-    fn split_reserved(&self, kind: SubKind) -> (&[Vec<u8>], &[Vec<u8>]) {
-        let names = match kind {
-            SubKind::Channel => &self.cx.sub_channels,
-            SubKind::Pattern => &self.cx.sub_patterns,
-        };
-        let reserved = match self.reserving {
-            Some((reserving, count)) if reserving == kind => count as usize,
-            Some(_) | None => 0,
-        };
-        let confirmed = names.len().checked_sub(reserved);
-        debug_assert!(confirmed.is_some(), "a reservation's names are the context's last");
-        match confirmed {
-            Some(confirmed) => names.split_at(confirmed),
-            None => (&[], names),
-        }
     }
 
     /// A subscription's dispatch (ADR-0218 D1): the context gains the names,
@@ -699,7 +636,7 @@ impl Conn {
                 };
                 let mut notes = SubNotes::new();
                 for (name, removed) in pubsub::apply_unsubscribe(names, kind, &mut self.cx, out) {
-                    if removed && registry.leave(kind, &name, key, permit.side()) {
+                    if removed && registry.leave(kind, &name, key, permit) {
                         notes.push((kind, name, -1));
                     }
                 }
@@ -1316,7 +1253,7 @@ impl ConnSlab<Conn> {
     /// counted here, its one way in. Returns whether the slot moved; a
     /// stale or vacant key moves nothing.
     pub(super) fn closed(&mut self, at: StepAt<'_>, inbox_takes: u64) -> bool {
-        let Some(conn) = self.get_mut(at.key) else { return false };
+        let Some(conn) = self.get_mut(at.key()) else { return false };
         let moved = conn.closed(at, inbox_takes);
         if moved {
             self.draining += 1;

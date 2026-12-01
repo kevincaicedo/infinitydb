@@ -615,8 +615,8 @@ impl<'w> Drained<'w> {
     }
 
     /// A receipt for a registry with no pump above it, or for a canary that
-    /// subscribes outside the barrier.
-    #[cfg(any(test, inf_canary_push_effective_at_dispatch))]
+    /// moves a subscription outside the barrier.
+    #[cfg(any(test, inf_canary_push_effective_at_dispatch, inf_canary_push_unsub_at_dispatch))]
     pub(crate) fn over_no_window() -> Drained<'static> {
         Drained { window: core::marker::PhantomData }
     }

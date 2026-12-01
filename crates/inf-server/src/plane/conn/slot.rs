@@ -1,6 +1,6 @@
 //! A connection slot's state machine (ADR-0123 A2, ADR-0196 and its A1): the states, the one
 //! match that decides a delivery at one of them, and the cell that holds the state, which moves by
-//! [`Slot::step`] alone.
+//! [`Conn::step`] alone.
 
 use super::*;
 
@@ -150,7 +150,7 @@ impl ConnSlot {
 
 /// The cell of a connection's state. The state is private to this file and lent shared
 /// ([`read`](Self::read)) or by its parts ([`parts`](Self::parts)), never `&mut`, so its one mover
-/// is [`step`](Self::step).
+/// is [`Conn::step`].
 pub(super) struct Slot {
     state: ConnSlot,
 }
@@ -223,28 +223,87 @@ impl Slot {
         }
         self.parts().link()
     }
+}
 
-    /// Moves the slot to the state `next` makes of it, with what `next` answers and whether the
-    /// move ended the connection's count as a receiver (ADR-0218 A2): `Ended` at most once in a
-    /// slot's life, since no move starts one.
-    pub(super) fn step<T>(&mut self, next: impl FnOnce(ConnSlot) -> (ConnSlot, T)) -> (Count, T) {
-        let before = self.state.delivery(false).counted();
-        // A stateless placeholder, overwritten below.
-        let held = ConnSlot::Closing { by: ClosedBy::Plane };
-        let (state, answer) = next(core::mem::replace(&mut self.state, held));
-        self.state = state;
-        let after = self.state.delivery(false).counted();
-        debug_assert!(before || !after, "no transition makes a slot a receiver again");
-        (if before && !after { Count::Ended } else { Count::Kept }, answer)
+/// Where a slot's step happens: its connection, and the cell's registry, which an ended count is
+/// taken from. [`Shared::step_at`] makes one, so no transition is written without the registry.
+#[derive(Clone, Copy)]
+pub(in crate::plane) struct StepAt<'s> {
+    key: ConnKey,
+    registry: &'s RefCell<PubSubCell<ConnKey>>,
+}
+
+impl StepAt<'_> {
+    pub(super) fn key(&self) -> ConnKey {
+        self.key
     }
 }
 
-/// What a step did to the connection's count as a receiver.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[must_use = "an ended count leaves every list the connection is in"]
-pub(super) enum Count {
-    Kept,
-    Ended,
+impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
+    /// The place of a step of `key`'s slot.
+    pub(in crate::plane) fn step_at(&self, key: ConnKey) -> StepAt<'_> {
+        StepAt { key, registry: &self.pubsub }
+    }
+}
+
+/// The one mover of a slot and the fall it makes, in this file so that no caller can move the slot
+/// and drop the fall (ADR-0218 A2).
+impl Conn {
+    /// The one way to another state of the slot: the state `next` makes of it, with what `next`
+    /// answers. A move that ends the connection's count as a receiver leaves it uncounted in every
+    /// list it is in: once in a slot's life, since no move starts a count.
+    pub(super) fn step<T>(
+        &mut self,
+        at: StepAt<'_>,
+        next: impl FnOnce(ConnSlot) -> (ConnSlot, T),
+    ) -> T {
+        let before = self.slot.state.delivery(false).counted();
+        // A stateless placeholder, overwritten below.
+        let held = ConnSlot::Closing { by: ClosedBy::Plane };
+        let (state, answer) = next(core::mem::replace(&mut self.slot.state, held));
+        self.slot.state = state;
+        let after = self.slot.state.delivery(false).counted();
+        debug_assert!(before || !after, "no transition makes a slot a receiver again");
+        if before && !after {
+            self.uncount(at);
+        }
+        answer
+    }
+
+    /// The fall of every confirmed subscription, conns borrowed, then pubsub.
+    fn uncount(&self, at: StepAt<'_>) {
+        // Canary: the end of stream leaves the lists' numbers as they were.
+        #[cfg(inf_canary_numsub_close_stays_counted)]
+        if let ConnSlot::Flushing { .. } = self.slot.state {
+            return;
+        }
+        if self.cx.sub_channels.is_empty() && self.cx.sub_patterns.is_empty() {
+            return;
+        }
+        let mut registry = at.registry.borrow_mut();
+        for kind in [SubKind::Channel, SubKind::Pattern] {
+            let (confirmed, _) = self.split_reserved(kind);
+            registry.uncount(kind, confirmed, at.key);
+        }
+    }
+
+    /// The connection's names of `kind`: those confirmed, then those its open reservation holds.
+    pub(super) fn split_reserved(&self, kind: SubKind) -> (&[Vec<u8>], &[Vec<u8>]) {
+        let names = match kind {
+            SubKind::Channel => &self.cx.sub_channels,
+            SubKind::Pattern => &self.cx.sub_patterns,
+        };
+        let reserved = match self.reserving {
+            Some((reserving, count)) if reserving == kind => count as usize,
+            Some(_) | None => 0,
+        };
+        let confirmed = names.len().checked_sub(reserved);
+        debug_assert!(confirmed.is_some(), "a reservation's names are the context's last");
+        match confirmed {
+            Some(confirmed) => names.split_at(confirmed),
+            None => (&[], names),
+        }
+    }
 }
 
 #[cfg(test)]

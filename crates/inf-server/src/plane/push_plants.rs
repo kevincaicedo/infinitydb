@@ -42,7 +42,7 @@ pub(super) async fn effective_at_dispatch<
                 registry.commit(reservation, &Confirming::over_no_window(side));
             }
             SubVerb::Unsubscribe => {
-                if registry.leave(kind, &name, key, side) {
+                if registry.leave(kind, &name, key, &Confirming::over_no_window(side)) {
                     notes.push((kind, name, -1));
                 }
             }
@@ -107,7 +107,8 @@ pub(super) async fn unsub_at_dispatch<
     };
     let mut notes = SubNotes::new();
     for (name, removed) in changes {
-        if removed && shared.pubsub.borrow_mut().leave(kind, &name, key, side) {
+        let permit = Confirming::over_no_window(side);
+        if removed && shared.pubsub.borrow_mut().leave(kind, &name, key, &permit) {
             notes.push((kind, name, -1));
         }
     }
