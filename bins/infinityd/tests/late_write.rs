@@ -600,6 +600,7 @@ fn five_lives(tag: &str, cells: u16, fsync: &str) {
         std::thread::sleep(Duration::from_millis(150));
         lives.extend(loading.killed(server));
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -729,4 +730,6 @@ fn a_tier_round_still_in_flight_at_the_boot_never_lands_in_a_file_the_boot_seale
     assert_eq!(sealed.len(), cut + TIER_FOOTER_BYTES, "boot 2 cut the round off and sealed");
     let (server, _) = spawn(&crash.dir).expect("third boot");
     crash.assert_served(&server, 3);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&crash.dir);
 }
