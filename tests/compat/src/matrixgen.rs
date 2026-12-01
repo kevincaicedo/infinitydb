@@ -1016,8 +1016,9 @@ pub fn render() -> String {
     push("default `--log-staging-mib 4`** (2 MiB − 44 B under the measured");
     push("`--frames-in-flight 3 --log-staging-mib 2` arm, ADR-0087 D1). It is judged per");
     push("command, by a conservative estimate of all the command logs: a `SET` is refused");
-    push("from about 190 bytes under it, and an `MSET` by its pairs together, though each");
-    push("would fit (a document by its exact record). The bound is below the");
+    push("from about 190 bytes plus twice the key under it, and an `MSET` by its pairs");
+    push("together, though each would fit (a document by its exact record). A tiered");
+    push("namespace judges pair by pair, each by its record and 40 bytes. The bound is below the");
     push("16 MiB − 1 record-format cap memory namespaces honour in full; tiered");
     push("namespaces route values at or above `BLOB-THRESHOLD` out of line, where the");
     push("record is a 24-byte reference, and a value between the bound and the threshold");

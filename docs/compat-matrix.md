@@ -304,8 +304,9 @@ the staging buffer minus the frame framing: **4 MiB − 44 B at the
 default `--log-staging-mib 4`** (2 MiB − 44 B under the measured
 `--frames-in-flight 3 --log-staging-mib 2` arm, ADR-0087 D1). It is judged per
 command, by a conservative estimate of all the command logs: a `SET` is refused
-from about 190 bytes under it, and an `MSET` by its pairs together, though each
-would fit (a document by its exact record). The bound is below the
+from about 190 bytes plus twice the key under it, and an `MSET` by its pairs
+together, though each would fit (a document by its exact record). A tiered
+namespace judges pair by pair, each by its record and 40 bytes. The bound is below the
 16 MiB − 1 record-format cap memory namespaces honour in full; tiered
 namespaces route values at or above `BLOB-THRESHOLD` out of line, where the
 record is a 24-byte reference, and a value between the bound and the threshold

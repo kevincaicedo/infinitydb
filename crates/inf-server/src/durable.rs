@@ -596,7 +596,8 @@ pub struct DurableStats {
     /// From a footer's push to its image's end durable, summed over the same
     /// footers; an ended attempt's, to the next footer where that comes first.
     pub ckpt_end_sync_ns_sum: u64,
-    /// Swaps the gate held, and their waits, named to covered (ADR-0221 D6).
+    /// Swaps the gate held, and their waits, from the first MAINTAIN that finds
+    /// the named image uncovered to covered (ADR-0221 D6).
     pub ckpt_gate_waits: u64,
     pub ckpt_gate_wait_ns_max: u64,
     pub ckpt_gate_wait_ns_sum: u64,

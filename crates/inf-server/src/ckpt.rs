@@ -790,7 +790,8 @@ pub struct ManifestStats {
     /// Images whose `.ick` directory's barrier failed (ADR-0221 D4).
     pub abandoned: u64,
     /// Named images the log was not yet durable through the end of, and their
-    /// waits on the injected clock, named to covered (ADR-0221 D6).
+    /// waits on the injected clock, from the first MAINTAIN that finds the
+    /// named image uncovered to covered (ADR-0221 D6).
     pub gate_waits: u64,
     pub gate_wait_ns_max: u64,
     pub gate_wait_ns_sum: u64,
