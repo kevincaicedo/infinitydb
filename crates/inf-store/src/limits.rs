@@ -215,9 +215,10 @@ pub const POOL_SPARE_CHUNKS_KEEP: u32 = 1;
 
 /// The smallest and the largest block of an ordered map's suffix heap, in
 /// bytes: a suffix takes its length and 4 B of tags, rounded up to 8 B, and
-/// the largest holds the longest. Owner: the heap. Crossing: a smaller
-/// request takes the smallest; a longer suffix than the largest holds does
-/// not exist (a const assertion reads `ORDERED_KEY_MAX`).
+/// the largest holds the longest. Owner: the heap. Crossing: a suffix of 5 to
+/// 12 B takes the smallest, a shorter one is in its entry; a longer suffix
+/// than the largest holds does not exist (a const assertion reads
+/// `ORDERED_KEY_MAX`).
 pub const HEAP_BLOCK_BYTES_MIN: u32 = 16;
 pub const HEAP_BLOCK_BYTES_MAX: u32 = 1024;
 

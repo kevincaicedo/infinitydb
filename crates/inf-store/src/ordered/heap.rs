@@ -240,6 +240,13 @@ impl HeapChunk {
         }
     }
 
+    /// Overwrites what a freed block held, between its tags: what still reads
+    /// it then misroutes against a test's shadow. No tag is live in it.
+    fn poison(&mut self, offset: u32, units: u32) {
+        let held = Self::span(offset + TAG_BYTES, units * UNIT_BYTES - 2 * TAG_BYTES);
+        self.bytes[held].fill(0x5A);
+    }
+
     /// Whether a block of `units` starts at `offset`, by its other tag and
     /// the block before it: a tag alone may be a key's bytes.
     fn starts_block(&self, offset: u32, units: u32) -> bool {
@@ -611,6 +618,9 @@ impl KeyHeap {
         #[cfg(not(any(inf_canary_heap_free_unchecked, inf_canary_heap_merge_keeps_tag)))]
         debug_assert!(self.chunk(chunk).starts_block(offset, units), "a freed block starts here");
         let held = self.chunk_mut(chunk);
+        if cfg!(test) {
+            held.poison(offset, units);
+        }
         held.live = lowered(held.live, 1);
         self.live = lowered(self.live, 1);
         self.held_bytes = self.held_bytes.saturating_sub(len as u64 + u64::from(2 * TAG_BYTES));
@@ -757,8 +767,19 @@ pub(super) struct Walked {
     free: u32,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the MAINTAIN walk calls it"))]
 impl KeyHeap {
+    /// Whether the block at `addr` is live and one a suffix of `len` bytes
+    /// takes.
+    pub(super) fn holds(&self, addr: u32, len: usize) -> bool {
+        self.held_units(addr, len).is_some()
+    }
+
+    /// Whether the live blocks are `blocks`, for suffixes of `suffix_bytes`.
+    pub(super) fn accounts_for(&self, blocks: u32, suffix_bytes: u64) -> bool {
+        let tag_bytes = u64::from(blocks) * u64::from(2 * TAG_BYTES);
+        self.live == blocks && self.held_bytes == suffix_bytes + tag_bytes
+    }
+
     /// Reads every active chunk by its tags and every list: each byte is in
     /// one block, no two free blocks touch, the lists hold the free blocks
     /// and no other, and the counts are what is there. O(blocks), allocates
@@ -1711,6 +1732,18 @@ mod tests {
         let mut heap = KeyHeap::new();
         let [first, second] = [0; 2].map(|_| heap.alloc(&[1; 12]).expect("no refusal is armed"));
         assert_eq!(second, first + 16, "a draw leaves the rest of the block it was cut from");
+    }
+
+    #[test]
+    fn a_freed_block_is_poisoned() {
+        let mut heap = KeyHeap::new();
+        let addr = heap.alloc(&[1; 100]).expect("a block");
+        let kept = heap.alloc(&[2; 100]).expect("a block");
+        assert_eq!(heap.release(addr, 100), Ok(()));
+        let (chunk, offset) = locate(addr);
+        let freed = &heap.chunk(chunk).bytes[HeapChunk::span(offset + TAG_BYTES, 100)];
+        assert_eq!(freed[8..], [0x5A; 92], "past its links nothing of the key is left");
+        assert_eq!(heap.get(kept, 100), [2; 100]);
     }
 
     #[test]

@@ -16,11 +16,12 @@
 //! - [`Fixed8`] — numeric keys, exactly 8 bytes; the big-endian `u64`
 //!   prefix *is* the key. 16 B/entry SoA arrays, no heap.
 //! - [`VarKey`] — arbitrary keys ≤ [`ORDERED_KEY_MAX`]; a zero-padded
-//!   `u64` prefix plus the suffix (bytes past 8) in a boundary-tag heap.
-//!   Order is `(prefix, suffix, len)`, which equals memcmp order: equal
-//!   zero-padded prefixes mean the byte-8 tails decide, and when both
-//!   tails are empty the shorter key is a strict prefix of the longer
-//!   (proptested against `Vec<u8>` order).
+//!   `u64` prefix plus the suffix (bytes past 8): up to four bytes in the
+//!   entry itself, a longer one in a boundary-tag heap. Order is
+//!   `(prefix, suffix, len)`, which equals memcmp order: equal zero-padded
+//!   prefixes mean the byte-8 tails decide, and when both tails are empty
+//!   the shorter key is a strict prefix of the longer (proptested against
+//!   `Vec<u8>` order).
 //!
 //! Leaf/branch search is [`inf_simd::lower_bound_u64`] over the node's
 //! contiguous prefix array (branchless count-less-than); equal-prefix runs
@@ -34,8 +35,14 @@
 //!
 //! Mutations are plan-then-commit at this layer too (the ADR-0072 D7
 //! property S04's reservation stands on): every allocation an operation
-//! needs — split nodes, separator copies — happens before any structure
-//! moves, so a capacity `Err` always leaves the tree exactly as it was.
+//! needs — the entry's block, split nodes — happens before any structure
+//! moves, so a capacity `Err` always leaves the tree exactly as it was. A
+//! removal allocates nothing.
+//!
+//! A separator is cut to what parts its two keys and owns no bytes: past the
+//! 12 its node holds, it reads the block of the first entry of the leaf on
+//! its right (its view). `sep_between` and `repoint` alone write one, and
+//! every change of a leaf's first entry passes through them.
 
 use core::cmp::Ordering;
 use core::marker::PhantomData;
@@ -47,6 +54,9 @@ use crate::index_alias::AliasView;
 mod directory;
 mod heap;
 mod pool;
+mod validate;
+
+pub use validate::OrderedMapInvalid;
 
 use heap::KeyHeap;
 use pool::{Pool, PoolNode};
@@ -59,6 +69,13 @@ pub const ORDERED_KEY_MAX: usize = 1024;
 /// Tree height bound for the iterative descent path (fanout ≥ 8 makes
 /// 16 levels astronomically sufficient; violated ⇒ corrupt tree).
 const MAX_HEIGHT: usize = 16;
+
+/// Bytes of a key in its node's prefix word, the suffix bytes its meta keeps
+/// beside them, and both: a key longer than that reads its suffix in a block
+/// of the heap.
+const PREFIX_BYTES: usize = size_of::<u64>();
+const INLINE_BYTES: usize = size_of::<u32>();
+const KEY_NODE_BYTES: usize = PREFIX_BYTES + INLINE_BYTES;
 
 /// Null node id (a pool issues ids below it: `NodeLimit`).
 const NONE: u32 = u32::MAX;
@@ -164,10 +181,12 @@ pub trait KeyScheme: sealed::Sealed + 'static {
     /// True when the prefix is the whole key.
     #[doc(hidden)]
     const FIXED: bool;
+    /// `word` is a key's suffix, zero-padded, while it fits; else its block's
+    /// address, little-endian.
     #[doc(hidden)]
-    fn meta_new(addr: u32, len: u16) -> Self::Meta;
+    fn meta_new(word: [u8; 4], len: u16) -> Self::Meta;
     #[doc(hidden)]
-    fn meta_addr(meta: Self::Meta) -> u32;
+    fn meta_word(meta: &Self::Meta) -> &[u8; 4];
     #[doc(hidden)]
     fn meta_len(meta: Self::Meta) -> u16;
 }
@@ -180,14 +199,13 @@ pub struct Fixed8;
 #[derive(Debug)]
 pub struct VarKey;
 
-/// `VarKey` sideband: heap address of the suffix + full key length.
-/// Packed: the meta array is 6 B/entry, not 8 — fields are only ever
-/// copied by value (references into packed layouts don't compile).
+/// `VarKey` sideband: the suffix or its heap address, and the key's length,
+/// which says which of the two. Packed: the meta array is 6 B/entry, not 8.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C, packed)]
 pub struct VarMeta {
-    addr: u32,
+    word: [u8; 4],
     len: u16,
 }
 
@@ -195,10 +213,10 @@ impl KeyScheme for Fixed8 {
     type Meta = ();
     const FIXED: bool = true;
 
-    fn meta_new(_addr: u32, _len: u16) -> Self::Meta {}
+    fn meta_new(_word: [u8; 4], _len: u16) -> Self::Meta {}
 
-    fn meta_addr(_meta: Self::Meta) -> u32 {
-        0
+    fn meta_word(_meta: &Self::Meta) -> &[u8; 4] {
+        &[0; 4]
     }
 
     fn meta_len(_meta: Self::Meta) -> u16 {
@@ -210,12 +228,12 @@ impl KeyScheme for VarKey {
     type Meta = VarMeta;
     const FIXED: bool = false;
 
-    fn meta_new(addr: u32, len: u16) -> Self::Meta {
-        VarMeta { addr, len }
+    fn meta_new(word: [u8; 4], len: u16) -> Self::Meta {
+        VarMeta { word, len }
     }
 
-    fn meta_addr(meta: Self::Meta) -> u32 {
-        meta.addr
+    fn meta_word(meta: &Self::Meta) -> &[u8; 4] {
+        &meta.word
     }
 
     fn meta_len(meta: Self::Meta) -> u16 {
@@ -333,9 +351,10 @@ impl<S: KeyScheme, const F: usize> PoolNode for Internal<S, F> {
 /// The count of a node a pool holds free: above any fanout.
 const FREE_MARK: u16 = u16::MAX;
 
-/// An owned separator: `(prefix, meta, entry_ref)` whose heap bytes (if
-/// any) belong to the node that holds it, not to any leaf entry.
-type Sep<S> = (u64, <S as KeyScheme>::Meta, u64);
+/// A pair as a node holds it, `(prefix, meta, entry_ref)`: a leaf's entry,
+/// which owns the block its meta names, or a separator, which reads the block
+/// of the first entry on its right and owns nothing.
+type Pair<S> = (u64, <S as KeyScheme>::Meta, u64);
 
 // --- the tree ---------------------------------------------------------------
 
@@ -358,11 +377,6 @@ pub struct OrderedMap<S: KeyScheme, const F: usize = 32> {
     /// Bumped on every successful mutation; cursors use it to tell an
     /// intact position hint from one that must re-seek.
     epoch: u64,
-    /// Removals that left a leaf below `LEAF_MIN` because the heap could
-    /// not copy a fence and no merge fit (F-L08-02). Occupancy only —
-    /// order, custody and `len` are exact; the next removal or insert
-    /// touching the leaf with heap room restores the minimum.
-    rebalance_deferred: u64,
     _scheme: PhantomData<S>,
 }
 
@@ -389,20 +403,12 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             height: 0,
             len: 0,
             epoch: 0,
-            rebalance_deferred: 0,
             _scheme: PhantomData,
         }
     }
 
     pub fn len(&self) -> u64 {
         self.len
-    }
-
-    /// Removals whose leaf rebalance was deferred at a full heap
-    /// (see the field) — an operating-condition counter, never a
-    /// correctness signal.
-    pub fn rebalance_deferred(&self) -> u64 {
-        self.rebalance_deferred
     }
 
     pub fn is_empty(&self) -> bool {
@@ -436,29 +442,42 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     // -- comparisons ------------------------------------------------------
 
     /// Entry key vs probe key (no ref) — `(prefix, suffix, len)`.
-    fn cmp_key(&self, prefix: u64, meta: S::Meta, probe: &Probe<'_>) -> Ordering {
+    fn cmp_key(&self, prefix: u64, meta: &S::Meta, probe: &Probe<'_>) -> Ordering {
         let by_prefix = prefix.cmp(&probe.prefix);
         if S::FIXED || by_prefix != Ordering::Equal {
             return by_prefix;
         }
-        self.suffix(meta).cmp(probe.suffix).then(S::meta_len(meta).cmp(&probe.len))
+        self.suffix(meta).cmp(probe.suffix).then(S::meta_len(*meta).cmp(&probe.len))
     }
 
-    /// A key's bytes past the prefix; a key of 8 bytes or fewer has none and
-    /// holds no block.
+    /// The block a key reads its suffix in: an entry its own, a separator the
+    /// first entry's on its right. A key its node holds reads none.
     #[inline]
-    fn suffix(&self, meta: S::Meta) -> &[u8] {
-        match usize::from(S::meta_len(meta)).saturating_sub(8) {
-            0 => &[],
-            len => self.heap.get(S::meta_addr(meta), len),
+    fn block(meta: &S::Meta) -> Option<u32> {
+        let reads = !S::FIXED && usize::from(S::meta_len(*meta)) > KEY_NODE_BYTES;
+        reads.then(|| u32::from_le_bytes(*S::meta_word(meta)))
+    }
+
+    /// A key's bytes past the prefix.
+    #[inline]
+    fn suffix<'a>(&'a self, meta: &'a S::Meta) -> &'a [u8] {
+        let len = usize::from(S::meta_len(*meta)).saturating_sub(PREFIX_BYTES);
+        match Self::block(meta) {
+            Some(addr) => self.heap.get(addr, len),
+            None => &S::meta_word(meta)[..len],
         }
+    }
+
+    /// A held pair's key, to compare others with.
+    fn probe_of<'a>(&'a self, pair: &'a Pair<S>) -> Probe<'a> {
+        Probe { prefix: pair.0, suffix: self.suffix(&pair.1), len: S::meta_len(pair.1) }
     }
 
     /// Entry pair vs probe pair.
     fn cmp_pair(
         &self,
         prefix: u64,
-        meta: S::Meta,
+        meta: &S::Meta,
         entry_ref: u64,
         probe: &Probe<'_>,
         probe_ref: u64,
@@ -483,7 +502,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         while idx < count {
             let order = self.cmp_pair(
                 leaf.prefixes[idx],
-                leaf.metas[idx],
+                &leaf.metas[idx],
                 leaf.refs[idx],
                 probe,
                 probe_ref,
@@ -520,7 +539,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         while idx < count {
             let order = self.cmp_pair(
                 node.prefixes[idx],
-                node.metas[idx],
+                &node.metas[idx],
                 node.refs[idx],
                 probe,
                 probe_ref,
@@ -570,7 +589,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         let exact = idx < leaf.count as usize
             && self.cmp_pair(
                 leaf.prefixes[idx],
-                leaf.metas[idx],
+                &leaf.metas[idx],
                 leaf.refs[idx],
                 &probe,
                 entry_ref,
@@ -584,6 +603,9 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             shift_right(leaf, idx);
             write_slot(leaf, idx, probe.prefix, meta, entry_ref);
             leaf.count += 1;
+            if idx == 0 {
+                self.repoint(leaf_id, &path);
+            }
         } else {
             self.insert_split(leaf_id, idx, &probe, entry_ref, &path)?;
         }
@@ -632,7 +654,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         let last = count - 1;
         let order = self.cmp_pair(
             leaf.prefixes[last],
-            leaf.metas[last],
+            &leaf.metas[last],
             leaf.refs[last],
             &probe,
             entry_ref,
@@ -674,57 +696,132 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
 
     /// Store the probe's suffix (VarKey) and build the entry meta.
     fn store_meta(&mut self, probe: &Probe<'_>) -> Result<S::Meta, OrderedMapError> {
-        if S::FIXED || probe.suffix.is_empty() {
-            return Ok(S::meta_new(0, probe.len));
+        let mut word = [0; INLINE_BYTES];
+        match word.get_mut(..probe.suffix.len()) {
+            Some(inline) => inline.copy_from_slice(probe.suffix),
+            None => word = self.heap.alloc(probe.suffix)?.to_le_bytes(),
         }
-        let addr = self.heap.alloc(probe.suffix)?;
-        Ok(S::meta_new(addr, probe.len))
+        Ok(S::meta_new(word, probe.len))
     }
 
-    /// Free an entry's heap suffix (remove and failure paths).
+    /// Free an entry's block (remove and failure paths).
     fn free_meta(&mut self, meta: S::Meta) {
-        if !S::FIXED {
-            let suffix_len = usize::from(S::meta_len(meta)).saturating_sub(8);
-            if suffix_len > 0 {
-                let released = self.heap.release(S::meta_addr(meta), suffix_len);
-                debug_assert_eq!(released, Ok(()), "a key's block is live at its length");
-            }
+        if let Some(addr) = Self::block(&meta) {
+            let released = self.heap.release(addr, usize::from(S::meta_len(meta)) - PREFIX_BYTES);
+            debug_assert_eq!(released, Ok(()), "a key's block is live at its length");
         }
     }
 
-    /// An owned separator copy of the pair at `(leaf_id, slot)`.
-    fn copy_entry_as_sep(&mut self, leaf_id: u32, slot: usize) -> Result<Sep<S>, OrderedMapError> {
-        let leaf = self.leaves.get(leaf_id);
-        debug_assert!(slot < leaf.count as usize, "separator source in bounds");
-        let (prefix, meta, entry_ref) = (leaf.prefixes[slot], leaf.metas[slot], leaf.refs[slot]);
+    // -- separators -----------------------------------------------------------
+
+    /// The separator between `left`, the last pair on its left, and `right`,
+    /// the first on its right: the shortest key above `left`'s and at or
+    /// below `right`'s, with no ref. Nothing shorter parts two entries of one
+    /// key, so there it is `right` itself.
+    fn sep_between(&self, left: &Pair<S>, right: &Pair<S>) -> Pair<S> {
         if S::FIXED {
-            return Ok((prefix, meta, entry_ref));
+            return *right;
         }
-        let len = S::meta_len(meta);
-        let suffix_len = usize::from(len).saturating_sub(8);
-        let addr = if suffix_len == 0 {
-            0
-        } else {
-            let copied = self.suffix(meta).to_vec();
-            self.heap.alloc(&copied)?
-        };
-        Ok((prefix, S::meta_new(addr, len), entry_ref))
+        let shared = self.shared_bytes(left, right);
+        if shared == usize::from(S::meta_len(right.1)) {
+            debug_assert!(left.2 < right.2, "two entries of one key are in ref order");
+            return *right;
+        }
+        let parts = if cfg!(inf_canary_sep_keeps_shared_only) { 0 } else { 1 };
+        self.cut(right, shared + parts, 0)
     }
 
-    /// An owned separator copy of the probe pair itself (the rightmost-
-    /// split case, where the new entry becomes the right leaf's first).
-    fn copy_probe_as_sep(
-        &mut self,
-        probe: &Probe<'_>,
-        entry_ref: u64,
-    ) -> Result<Sep<S>, OrderedMapError> {
-        let meta = self.store_meta(probe)?;
-        Ok((probe.prefix, meta, entry_ref))
+    /// `sep` as it reads `first`, the new first entry on its right: at its
+    /// own length, or `first`'s when that is shorter, and with its ref while
+    /// its bytes stay the same. It is above everything on its left: `first`
+    /// is above the entry it read, or starts with its bytes.
+    fn repointed(&self, sep: &Pair<S>, first: &Pair<S>) -> Pair<S> {
+        let (kept, first_len) = (S::meta_len(sep.1), S::meta_len(first.1));
+        let kept =
+            if cfg!(inf_canary_sep_keeps_length_past_key) { kept } else { kept.min(first_len) };
+        let moved = self.cut(first, usize::from(kept), 0);
+        let keeps_ref = sep.2 != 0
+            && (self.cmp_key(moved.0, &moved.1, &self.probe_of(sep)) == Ordering::Equal
+                || cfg!(inf_canary_sep_repoint_keeps_ref));
+        if keeps_ref { (moved.0, moved.1, sep.2) } else { moved }
     }
 
-    /// Full-leaf insert: plan every allocation (entry meta, separator
-    /// copy, split nodes, grown root), then commit with infallible
-    /// moves only. The plan phase is fully rolled back on `Err`.
+    /// The first `kept` bytes of `pair`'s key under `entry_ref`; past what a
+    /// node holds they are read in `pair`'s block.
+    fn cut(&self, pair: &Pair<S>, kept: usize, entry_ref: u64) -> Pair<S> {
+        let mut prefix = pair.0;
+        if kept < PREFIX_BYTES {
+            prefix &= !(u64::MAX >> (8 * kept));
+        }
+        let mut word = [0; INLINE_BYTES];
+        if kept > KEY_NODE_BYTES {
+            debug_assert!(Self::block(&pair.1).is_some(), "a cut is no longer than its key");
+            word = *S::meta_word(&pair.1);
+        } else if kept > PREFIX_BYTES {
+            let suffix = &self.suffix(&pair.1)[..kept - PREFIX_BYTES];
+            word[..suffix.len()].copy_from_slice(suffix);
+        }
+        (prefix, S::meta_new(word, kept as u16), entry_ref)
+    }
+
+    /// How many bytes two keys share from their first.
+    fn shared_bytes(&self, a: &Pair<S>, b: &Pair<S>) -> usize {
+        // Past a short key's end its prefix word is padding, not bytes.
+        let shorter = usize::from(S::meta_len(a.1).min(S::meta_len(b.1)));
+        let differ = a.0 ^ b.0;
+        if differ != 0 {
+            return shorter.min(differ.leading_zeros() as usize / 8);
+        }
+        let suffixes = self.suffix(&a.1).iter().zip(self.suffix(&b.1));
+        shorter.min(PREFIX_BYTES) + suffixes.take_while(|(a, b)| a == b).count()
+    }
+
+    /// Where the separator on the left of `path`'s leaf is: at the deepest
+    /// ancestor the path leaves by another child than its first. The
+    /// leftmost leaf has none, and no other separator reads the leaf.
+    fn left_sep(&self, path: &[(u32, u16); MAX_HEIGHT]) -> Option<(u32, usize)> {
+        let (node_id, child) =
+            path[..self.height as usize].iter().rev().find(|(_, child)| *child > 0)?;
+        Some((*node_id, *child as usize - 1))
+    }
+
+    /// A separator that keeps its own block, as a whole copy of `right`'s key.
+    #[cfg(inf_canary_sep_copies_whole_key)]
+    fn copied_whole(&mut self, right: Pair<S>) -> Pair<S> {
+        let suffix = self.suffix(&right.1).to_vec();
+        match self.heap.alloc(&suffix) {
+            Ok(addr) if suffix.len() > INLINE_BYTES => {
+                (right.0, S::meta_new(addr.to_le_bytes(), S::meta_len(right.1)), right.2)
+            }
+            Ok(_) | Err(_) => right,
+        }
+    }
+
+    /// Re-points the separator on a leaf's left at the leaf's first entry,
+    /// which the operation on `path` changed. The entry it read is still
+    /// live: a removal frees its block after this.
+    fn repoint(&mut self, leaf_id: u32, path: &[(u32, u16); MAX_HEIGHT]) {
+        if S::FIXED || cfg!(inf_canary_sep_repoint_missed) {
+            return;
+        }
+        let Some((node_id, sep_idx)) = self.left_sep(path) else { return };
+        let sep = read_sep(self.internals.get(node_id), sep_idx);
+        let moved = self.repointed(&sep, &read_slot(self.leaves.get(leaf_id), 0));
+        write_sep_only(self.internals.get_mut(node_id), sep_idx, moved);
+    }
+
+    /// Whether the separator on the left of `path`'s leaf reads the block of
+    /// `meta`.
+    fn is_read(&self, path: &[(u32, u16); MAX_HEIGHT], meta: &S::Meta) -> bool {
+        let read = self
+            .left_sep(path)
+            .and_then(|(node_id, at)| Self::block(&self.internals.get(node_id).metas[at]));
+        read.is_some() && read == Self::block(meta)
+    }
+
+    /// Full-leaf insert: plan every allocation (entry meta, split nodes,
+    /// grown root), then commit with infallible moves only. The plan phase is
+    /// fully rolled back on `Err`.
     fn insert_split(
         &mut self,
         leaf_id: u32,
@@ -739,13 +836,18 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         let rightmost = self.leaves.get(leaf_id).next == NONE;
         let at = if rightmost && idx == F { F } else { F / 2 };
 
-        // Plan: entry meta, the separator copy (reads pre-split state),
-        // the right leaf, one internal per full ancestor, the new root.
+        // Plan: entry meta, the right leaf, one internal per full ancestor,
+        // the new root.
         let mut plan = InsertPlan::<S>::default();
-        if let Err(error) = self.plan_split(&mut plan, leaf_id, at, probe, entry_ref, path) {
+        if let Err(error) = self.plan_split(&mut plan, probe, path) {
             self.rollback_plan(&plan);
             return Err(error);
         }
+        let new = (probe.prefix, plan.entry_meta, entry_ref);
+        let (left, right) = parted(self.leaves.get(leaf_id), at, idx, new);
+        let sep = self.sep_between(&left, &right);
+        #[cfg(inf_canary_sep_copies_whole_key)]
+        let sep = self.copied_whole(right);
 
         // Commit (infallible): split the leaf, place the entry, thread
         // the separator upward through the pre-allocated nodes.
@@ -758,7 +860,11 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             write_slot(leaf, target_idx, probe.prefix, plan.entry_meta, entry_ref);
             leaf.count += 1;
         }
-        self.commit_sep_cascade(&plan, path);
+        // Before the cascade moves the separators `path` names.
+        if idx == 0 {
+            self.repoint(leaf_id, path);
+        }
+        self.commit_sep_cascade(&plan, sep, path);
         Ok(())
     }
 
@@ -766,18 +872,10 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     fn plan_split(
         &mut self,
         plan: &mut InsertPlan<S>,
-        leaf_id: u32,
-        at: usize,
         probe: &Probe<'_>,
-        entry_ref: u64,
         path: &[(u32, u16); MAX_HEIGHT],
     ) -> Result<(), OrderedMapError> {
         plan.entry_meta_planned = Some(self.store_meta(probe)?);
-        plan.sep = Some(if at == F {
-            self.copy_probe_as_sep(probe, entry_ref)?
-        } else {
-            self.copy_entry_as_sep(leaf_id, at)?
-        });
         plan.right_leaf = self.leaves.alloc(Leaf::new())?;
         // One internal split per consecutively-full ancestor, walking
         // from the immediate parent toward the root. A leaf-only tree
@@ -807,9 +905,6 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         if let Some(meta) = plan.entry_meta_planned {
             self.free_meta(meta);
         }
-        if let Some((_, meta, _)) = plan.sep {
-            self.free_meta(meta);
-        }
         if plan.right_leaf != NONE {
             self.leaves.release(plan.right_leaf);
         }
@@ -837,8 +932,12 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
 
     /// Thread the separator upward: insert into the first non-full
     /// ancestor, splitting the full run through pre-allocated nodes.
-    fn commit_sep_cascade(&mut self, plan: &InsertPlan<S>, path: &[(u32, u16); MAX_HEIGHT]) {
-        let mut sep = plan.sep.expect("planned separator");
+    fn commit_sep_cascade(
+        &mut self,
+        plan: &InsertPlan<S>,
+        mut sep: Pair<S>,
+        path: &[(u32, u16); MAX_HEIGHT],
+    ) {
         let mut right_child = plan.right_leaf;
         let mut planned_splits = plan.internals[..plan.internal_count].iter();
         for level in (0..self.height as usize).rev() {
@@ -849,6 +948,8 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
                 shift_right_internal(node, at);
                 write_sep(node, at, sep, right_child);
                 node.count += 1;
+                debug_assert!(planned_splits.next().is_none(), "every planned internal is spent");
+                debug_assert_eq!(plan.new_root, NONE, "the planned root is spent");
                 return;
             }
             let new_right = *planned_splits.next().expect("plan covered the full run");
@@ -864,6 +965,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             right_child = new_right;
         }
         // Every level split: grow a pre-allocated root.
+        debug_assert!(planned_splits.next().is_none(), "every planned internal is spent");
         let root = self.internals.get_mut(plan.new_root);
         write_sep_only(root, 0, sep);
         root.children[0] = self.root;
@@ -874,8 +976,8 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     }
 
     /// Split a full internal into the pre-allocated right node; the
-    /// middle separator is evicted (ownership moves to the caller).
-    fn split_internal_into(&mut self, node_id: u32, right_id: u32) -> Sep<S> {
+    /// middle separator is evicted, to move up.
+    fn split_internal_into(&mut self, node_id: u32, right_id: u32) -> Pair<S> {
         let (left, right) = self.internals.get2_mut(node_id, right_id);
         let mid = Self::SEP_MAX / 2;
         let moved = Self::SEP_MAX - mid - 1;
@@ -902,8 +1004,13 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         let leaf = self.leaves.get(leaf_id);
         let idx = self.leaf_lower_bound(leaf, &probe, entry_ref, true);
         idx < leaf.count as usize
-            && self.cmp_pair(leaf.prefixes[idx], leaf.metas[idx], leaf.refs[idx], &probe, entry_ref)
-                == Ordering::Equal
+            && self.cmp_pair(
+                leaf.prefixes[idx],
+                &leaf.metas[idx],
+                leaf.refs[idx],
+                &probe,
+                entry_ref,
+            ) == Ordering::Equal
     }
 
     /// Bench-only count-scan twin of [`Self::contains`]: the leaf
@@ -926,7 +1033,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             while idx < count
                 && self.cmp_pair(
                     internal.prefixes[idx],
-                    internal.metas[idx],
+                    &internal.metas[idx],
                     internal.refs[idx],
                     &probe,
                     entry_ref,
@@ -940,23 +1047,30 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         let count = leaf.count as usize;
         let mut idx = inf_simd::scalar_lower_bound_u64(&leaf.prefixes[..count], probe.prefix);
         while idx < count
-            && self.cmp_pair(leaf.prefixes[idx], leaf.metas[idx], leaf.refs[idx], &probe, entry_ref)
-                == Ordering::Less
+            && self.cmp_pair(
+                leaf.prefixes[idx],
+                &leaf.metas[idx],
+                leaf.refs[idx],
+                &probe,
+                entry_ref,
+            ) == Ordering::Less
         {
             idx += 1;
         }
         idx < count
-            && self.cmp_pair(leaf.prefixes[idx], leaf.metas[idx], leaf.refs[idx], &probe, entry_ref)
-                == Ordering::Equal
+            && self.cmp_pair(
+                leaf.prefixes[idx],
+                &leaf.metas[idx],
+                leaf.refs[idx],
+                &probe,
+                entry_ref,
+            ) == Ordering::Equal
     }
 
     // -- remove -------------------------------------------------------------
 
     /// Remove the exact pair; `false` when absent (remove-if-present).
-    /// Removal cannot fail: the one allocation on its structural path
-    /// (a borrow's fence copy) falls back to a merge, which only frees,
-    /// and when the heap refuses the copy and no merge fits the leaf is
-    /// left underfull and counted (`rebalance_deferred`, F-L08-02).
+    /// Removal cannot fail: it allocates nothing.
     ///
     /// `aliases` is the witness that the ref's alias group was enumerated
     /// (ADR-0139 D2 rule 2): an entry is a fact about every document that
@@ -977,7 +1091,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         let exact = idx < leaf.count as usize
             && self.cmp_pair(
                 leaf.prefixes[idx],
-                leaf.metas[idx],
+                &leaf.metas[idx],
                 leaf.refs[idx],
                 &probe,
                 entry_ref,
@@ -991,120 +1105,115 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             shift_left(leaf, idx);
             leaf.count -= 1;
         }
-        self.free_meta(meta);
         self.len -= 1;
         self.epoch += 1;
+        if self.leaves.get(leaf_id).count == 0 {
+            self.settle_emptied(leaf_id, meta, &path);
+            return true;
+        }
+        if idx == 0 && cfg!(not(inf_canary_sep_repoint_after_free)) {
+            self.repoint(leaf_id, &path);
+        }
+        self.free_removed(meta, Some(&path));
+        #[cfg(inf_canary_sep_repoint_after_free)]
+        self.repoint(leaf_id, &path);
         self.rebalance_leaf(leaf_id, &path);
         true
     }
 
+    /// A leaf its removal emptied, the rightmost alone under a parent, gets
+    /// its first entry at the rebalance: a borrow makes its separator anew,
+    /// a merge drops it. The removed entry's block is freed after that.
+    fn settle_emptied(&mut self, leaf_id: u32, meta: S::Meta, path: &[(u32, u16); MAX_HEIGHT]) {
+        let borrowed = self.rebalance_leaf(leaf_id, path);
+        if borrowed {
+            // A backstop: the borrow from the left made this separator.
+            self.repoint(leaf_id, path);
+        }
+        self.free_removed(meta, borrowed.then_some(path));
+    }
+
+    /// Frees a removed entry's block, which no separator reads: `path` is the
+    /// entry's, or none when a merge dropped the separator on its left.
+    fn free_removed(&mut self, meta: S::Meta, path: Option<&[(u32, u16); MAX_HEIGHT]>) {
+        let read = path.is_some_and(|path| self.is_read(path, &meta));
+        debug_assert!(!read, "a separator reads the block a removal frees");
+        self.free_meta(meta);
+    }
+
     /// Restore the leaf minimum after a removal, then walk the path
-    /// upward fixing internal underflow (bounded by height).
-    fn rebalance_leaf(&mut self, leaf_id: u32, path: &[(u32, u16); MAX_HEIGHT]) {
+    /// upward fixing internal underflow (bounded by height). One borrow a
+    /// removal (ADR-0139 D5): the rightmost split leaves the last leaf short,
+    /// and it heals an entry a removal. Answers whether the leaf borrowed.
+    fn rebalance_leaf(&mut self, leaf_id: u32, path: &[(u32, u16); MAX_HEIGHT]) -> bool {
         if self.height == 0 {
             if self.leaves.get(leaf_id).count == 0 {
                 self.leaves.release(leaf_id);
                 self.root = NONE;
             }
-            return;
+            return false;
         }
         if self.leaves.get(leaf_id).count as usize >= Self::LEAF_MIN {
-            return;
+            return false;
         }
         let level = self.height as usize - 1;
         let (parent_id, child_idx) = path[level];
-        // A deferred leaf may sit more than one below the minimum:
-        // borrow until it is back, bounded by the siblings' surplus.
-        while (self.leaves.get(leaf_id).count as usize) < Self::LEAF_MIN {
-            if !self.leaf_borrow(parent_id, child_idx as usize, leaf_id) {
-                break;
-            }
+        if self.leaf_borrow(parent_id, child_idx as usize, leaf_id) {
+            return true;
         }
-        if self.leaves.get(leaf_id).count as usize >= Self::LEAF_MIN {
-            return;
-        }
-        if self.leaf_merge(parent_id, child_idx as usize, leaf_id) {
-            self.rebalance_internals(path, level);
-        } else {
-            // Both siblings are above the minimum and neither fence copy
-            // could allocate (the heap at its ceiling): no merge fits, so
-            // the leaf stays underfull — order and custody intact.
-            self.rebalance_deferred += 1;
-        }
+        self.leaf_merge(parent_id, child_idx as usize, leaf_id);
+        self.rebalance_internals(path, level);
+        false
     }
 
-    /// Try to borrow one entry from a leaf sibling. The new fence is
-    /// copied *before* anything moves (plan-then-commit in miniature);
-    /// a sibling whose copy cannot allocate is skipped for the other,
-    /// and `false` means no borrow happened.
+    /// Try to borrow one entry from a leaf sibling above the minimum, and
+    /// part the two anew.
     fn leaf_borrow(&mut self, parent_id: u32, child_idx: usize, leaf_id: u32) -> bool {
         let parent_count = self.internals.get(parent_id).count as usize;
         if child_idx > 0 {
             let left_id = self.internals.get(parent_id).children[child_idx - 1];
-            let left_count = self.leaves.get(left_id).count as usize;
+            let left = self.leaves.get(left_id);
+            let left_count = left.count as usize;
             if left_count > Self::LEAF_MIN {
-                // The moved entry (left's last) becomes our first — it
-                // is the new fence between left and us.
-                if let Ok(sep) = self.copy_entry_as_sep(left_id, left_count - 1) {
-                    let (left, cur) = self.leaves.get2_mut(left_id, leaf_id);
-                    let last = left.count as usize - 1;
-                    shift_right(cur, 0);
-                    write_slot(cur, 0, left.prefixes[last], left.metas[last], left.refs[last]);
-                    cur.count += 1;
-                    left.count -= 1;
-                    self.replace_sep(parent_id, child_idx - 1, sep);
-                    return true;
-                }
+                // Left's last entry becomes our first.
+                let moved = read_slot(left, left_count - 1);
+                let sep = self.sep_between(&read_slot(left, left_count - 2), &moved);
+                let (left, cur) = self.leaves.get2_mut(left_id, leaf_id);
+                shift_right(cur, 0);
+                write_slot(cur, 0, moved.0, moved.1, moved.2);
+                cur.count += 1;
+                left.count -= 1;
+                write_sep_only(self.internals.get_mut(parent_id), child_idx - 1, sep);
+                return true;
             }
         }
         if child_idx < parent_count {
             let right_id = self.internals.get(parent_id).children[child_idx + 1];
-            if self.leaves.get(right_id).count as usize > Self::LEAF_MIN {
-                // Right's second entry becomes right's first — the new
-                // fence between us and right.
-                if let Ok(sep) = self.copy_entry_as_sep(right_id, 1) {
-                    let (right, cur) = self.leaves.get2_mut(right_id, leaf_id);
-                    let at = cur.count as usize;
-                    write_slot(cur, at, right.prefixes[0], right.metas[0], right.refs[0]);
-                    cur.count += 1;
-                    shift_left(right, 0);
-                    right.count -= 1;
-                    self.replace_sep(parent_id, child_idx, sep);
-                    return true;
-                }
+            let right = self.leaves.get(right_id);
+            if right.count as usize > Self::LEAF_MIN {
+                // Right's second entry becomes right's first.
+                let moved = read_slot(right, 0);
+                let sep = self.sep_between(&moved, &read_slot(right, 1));
+                let (right, cur) = self.leaves.get2_mut(right_id, leaf_id);
+                write_slot(cur, cur.count as usize, moved.0, moved.1, moved.2);
+                cur.count += 1;
+                shift_left(right, 0);
+                right.count -= 1;
+                write_sep_only(self.internals.get_mut(parent_id), child_idx, sep);
+                return true;
             }
         }
         false
     }
 
-    /// Swap a parent fence for a pre-copied one, freeing the old copy.
-    fn replace_sep(&mut self, parent_id: u32, sep_idx: usize, sep: Sep<S>) {
-        let node = self.internals.get_mut(parent_id);
-        let old = node.metas[sep_idx];
-        write_sep_only(node, sep_idx, sep);
-        self.free_meta(old);
-    }
-
-    /// Merge the underflowing leaf with a sibling it fits beside and
-    /// drop the fence from the parent; `false` when neither sibling fits
-    /// (only when every borrow was refused by the heap — a sibling at
-    /// the minimum always fits, F-L08-02).
-    fn leaf_merge(&mut self, parent_id: u32, child_idx: usize, leaf_id: u32) -> bool {
+    /// Merge the underflowing leaf with a sibling, neither above the minimum
+    /// (no borrow was made), and drop their separator from the parent.
+    fn leaf_merge(&mut self, parent_id: u32, child_idx: usize, leaf_id: u32) {
         // Canonical form: merge the RIGHT node into the LEFT node.
         let parent = self.internals.get(parent_id);
-        let count = self.leaves.get(leaf_id).count as usize;
-        let candidates = [
-            (child_idx > 0).then(|| (parent.children[child_idx - 1], leaf_id, child_idx - 1)),
-            (child_idx < parent.count as usize)
-                .then(|| (leaf_id, parent.children[child_idx + 1], child_idx)),
-        ];
-        let Some((left_id, right_id, sep_idx)) =
-            candidates.into_iter().flatten().find(|&(left_id, right_id, _)| {
-                let sibling = if left_id == leaf_id { right_id } else { left_id };
-                count + self.leaves.get(sibling).count as usize <= F
-            })
-        else {
-            return false;
+        let (left_id, right_id, sep_idx) = match child_idx.checked_sub(1) {
+            Some(before) => (parent.children[before], leaf_id, before),
+            None => (leaf_id, parent.children[child_idx + 1], child_idx),
         };
         let (left, right) = self.leaves.get2_mut(left_id, right_id);
         let (lc, rc) = (left.count as usize, right.count as usize);
@@ -1115,23 +1224,18 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         left.count = (lc + rc) as u16;
         left.next = right.next;
         self.leaves.release(right_id);
-        let dropped = self.drop_sep(parent_id, sep_idx);
-        self.free_meta(dropped);
-        true
+        self.drop_sep(parent_id, sep_idx);
     }
 
-    /// Remove separator `sep_idx` and the child pointer to its right,
-    /// returning the separator's meta for the caller to free or move.
-    fn drop_sep(&mut self, node_id: u32, sep_idx: usize) -> S::Meta {
+    /// Remove separator `sep_idx` and the child pointer to its right.
+    fn drop_sep(&mut self, node_id: u32, sep_idx: usize) {
         let node = self.internals.get_mut(node_id);
         let count = node.count as usize;
-        let meta = node.metas[sep_idx];
         node.prefixes.copy_within(sep_idx + 1..count, sep_idx);
         node.metas.copy_within(sep_idx + 1..count, sep_idx);
         node.refs.copy_within(sep_idx + 1..count, sep_idx);
         node.children.copy_within(sep_idx + 2..count + 1, sep_idx + 1);
         node.count -= 1;
-        meta
     }
 
     /// Fix internal underflow from `level` upward after a child merge.
@@ -1160,7 +1264,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     }
 
     /// Rotate one separator through the parent from a richer sibling
-    /// (pure ownership moves — no allocation, no copies to fail).
+    /// (it still stands between the same two leaves: no allocation).
     fn internal_borrow(&mut self, parent_id: u32, child_idx: usize, node_id: u32) -> bool {
         let parent_count = self.internals.get(parent_id).count as usize;
         if child_idx > 0 {
@@ -1211,7 +1315,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     }
 
     /// Merge an underflowing internal with a minimum sibling: the parent
-    /// fence comes down between them (ownership moves — no allocation).
+    /// fence comes down between them (no allocation).
     fn internal_merge(&mut self, parent_id: u32, child_idx: usize, node_id: u32) {
         let (left_id, right_id, sep_idx) = if child_idx > 0 {
             (self.internals.get(parent_id).children[child_idx - 1], node_id, child_idx - 1)
@@ -1229,9 +1333,8 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         left.children[lc + 1..lc + 2 + rc].copy_from_slice(&right.children[..rc + 1]);
         left.count = (lc + 1 + rc) as u16;
         self.internals.release(right_id);
-        // The fence moved down (ownership transferred) — drop the
-        // parent slot WITHOUT freeing its meta.
-        let _ = self.drop_sep(parent_id, sep_idx);
+        // The fence moved down: drop the parent's slot.
+        self.drop_sep(parent_id, sep_idx);
     }
 
     // -- cursor support ---------------------------------------------------
@@ -1277,9 +1380,8 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         if S::FIXED {
             out.extend_from_slice(&leaf.prefixes[slot].to_be_bytes());
         } else {
-            let meta = leaf.metas[slot];
-            let len = usize::from(S::meta_len(meta));
-            let head = len.min(8);
+            let meta = &leaf.metas[slot];
+            let head = usize::from(S::meta_len(*meta)).min(PREFIX_BYTES);
             out.extend_from_slice(&leaf.prefixes[slot].to_be_bytes()[..head]);
             out.extend_from_slice(self.suffix(meta));
         }
@@ -1292,7 +1394,6 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
 struct InsertPlan<S: KeyScheme> {
     entry_meta_planned: Option<S::Meta>,
     entry_meta: S::Meta,
-    sep: Option<Sep<S>>,
     right_leaf: u32,
     internals: [u32; MAX_HEIGHT],
     internal_count: usize,
@@ -1306,7 +1407,6 @@ impl<S: KeyScheme> Default for InsertPlan<S> {
         InsertPlan {
             entry_meta_planned: None,
             entry_meta: S::Meta::default(),
-            sep: None,
             right_leaf: NONE,
             internals: [NONE; MAX_HEIGHT],
             internal_count: 0,
@@ -1344,6 +1444,26 @@ fn write_slot<S: KeyScheme, const F: usize>(
     leaf.refs[idx] = entry_ref;
 }
 
+fn read_slot<S: KeyScheme, const F: usize>(leaf: &Leaf<S, F>, idx: usize) -> Pair<S> {
+    debug_assert!(idx < leaf.count as usize, "a slot that holds an entry");
+    (leaf.prefixes[idx], leaf.metas[idx], leaf.refs[idx])
+}
+
+/// The last pair on the left and the first on the right of a split of `leaf`
+/// at `at`, once `new` is in it at `idx`: in the right half past `at`, or
+/// alone when the rightmost leaf stays whole.
+fn parted<S: KeyScheme, const F: usize>(
+    leaf: &Leaf<S, F>,
+    at: usize,
+    idx: usize,
+    new: Pair<S>,
+) -> (Pair<S>, Pair<S>) {
+    if at == F {
+        return (read_slot(leaf, F - 1), new);
+    }
+    (if idx == at { new } else { read_slot(leaf, at - 1) }, read_slot(leaf, at))
+}
+
 fn shift_right<S: KeyScheme, const F: usize>(leaf: &mut Leaf<S, F>, idx: usize) {
     let count = leaf.count as usize;
     debug_assert!(count < F);
@@ -1378,7 +1498,7 @@ fn shift_right_internal<S: KeyScheme, const F: usize>(node: &mut Internal<S, F>,
 fn write_sep<S: KeyScheme, const F: usize>(
     node: &mut Internal<S, F>,
     idx: usize,
-    sep: (u64, S::Meta, u64),
+    sep: Pair<S>,
     right_child: u32,
 ) {
     write_sep_only(node, idx, sep);
@@ -1388,17 +1508,14 @@ fn write_sep<S: KeyScheme, const F: usize>(
 fn write_sep_only<S: KeyScheme, const F: usize>(
     node: &mut Internal<S, F>,
     idx: usize,
-    sep: (u64, S::Meta, u64),
+    sep: Pair<S>,
 ) {
     node.prefixes[idx] = sep.0;
     node.metas[idx] = sep.1;
     node.refs[idx] = sep.2;
 }
 
-fn read_sep<S: KeyScheme, const F: usize>(
-    node: &Internal<S, F>,
-    idx: usize,
-) -> (u64, S::Meta, u64) {
+fn read_sep<S: KeyScheme, const F: usize>(node: &Internal<S, F>, idx: usize) -> Pair<S> {
     (node.prefixes[idx], node.metas[idx], node.refs[idx])
 }
 
@@ -1540,12 +1657,12 @@ mod tests {
     #[global_allocator]
     pub(super) static ALLOC: CountingAllocator = CountingAllocator::new();
 
-    fn pk(raw: u64) -> PkRef {
+    pub(super) fn pk(raw: u64) -> PkRef {
         PkRef::from_key_hash(raw)
     }
 
     /// These suites drive a bare tree: no record table, so no aliases.
-    fn view(raw: u64) -> AliasView {
+    pub(super) fn view(raw: u64) -> AliasView {
         AliasView::unaliased_for_tests(pk(raw))
     }
 
@@ -1553,61 +1670,9 @@ mod tests {
     // `#[cfg(test)]` item is scanned as production by the release-assert
     // census; a test-only checker lives where the census strips it.
     impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
-        /// Deep invariant check: pairs strictly ascending across
-        /// the whole leaf chain, chain covers `len` exactly, min occupancy
-        /// once the tree is past trivial size; the heap is sound and its
-        /// live blocks are the tree's suffixes.
-        fn check_invariants(&self) {
-            let walked = self.heap.walk().expect("a sound heap");
-            assert_eq!(u64::from(walked.live), self.suffixes(), "a block a suffix");
-            if self.root == NONE {
-                assert_eq!(self.len, 0);
-                return;
-            }
-            let mut leaf = self.leftmost_leaf();
-            let mut total = 0u64;
-            let mut prev: Option<(Vec<u8>, u64)> = None;
-            let mut buf = Vec::new();
-            while leaf != NONE {
-                let node = self.leaves.get(leaf);
-                assert!(node.count > 0, "empty leaf in chain");
-                for slot in 0..node.count as usize {
-                    let entry_ref = self.emit_key(leaf, slot, &mut buf);
-                    if let Some((prev_key, prev_ref)) = &prev {
-                        assert!(
-                            (prev_key.as_slice(), *prev_ref) < (buf.as_slice(), entry_ref),
-                            "pairs must be strictly ascending"
-                        );
-                    }
-                    prev = Some((buf.clone(), entry_ref));
-                    total += 1;
-                }
-                leaf = node.next;
-            }
-            assert_eq!(total, self.len, "leaf chain must cover len exactly");
-        }
-
-        /// Entries and separators with a suffix.
-        fn suffixes(&self) -> u64 {
-            let long = |metas: &[S::Meta]| {
-                metas.iter().filter(|meta| !S::FIXED && S::meta_len(**meta) > 8).count() as u64
-            };
-            let (mut nodes, mut total) = (vec![(self.root, self.height)], 0);
-            while let Some((id, height)) = nodes.pop() {
-                if id == NONE {
-                    continue;
-                }
-                let Some(below) = height.checked_sub(1) else {
-                    let leaf = self.leaves.get(id);
-                    total += long(&leaf.metas[..leaf.count as usize]);
-                    continue;
-                };
-                let node = self.internals.get(id);
-                let count = node.count as usize;
-                total += long(&node.metas[..count]);
-                nodes.extend(node.children[..=count].iter().map(|child| (*child, below)));
-            }
-            total
+        pub(super) fn check_invariants(&self) {
+            self.heap.walk().expect("a sound heap");
+            assert_eq!(self.validate(), Ok(()), "a sound tree");
         }
     }
 
@@ -1763,9 +1828,18 @@ mod tests {
         Remove(Vec<u8>, u64),
     }
 
+    /// A run around the 8 and 12 bytes a node holds, and a short tail: keys
+    /// that share all a node holds, that start others, and that differ in
+    /// length alone.
+    fn key_strategy() -> impl Strategy<Value = Vec<u8>> + Clone {
+        let run = prop::sample::select(vec![0usize, 1, 7, 8, 11, 12, 13]);
+        let tail = prop::collection::vec(0u8..3, 0..4);
+        (run, tail).prop_map(|(run, tail)| [vec![1; run], tail].concat())
+    }
+
     fn op_strategy() -> impl Strategy<Value = Op> {
         // Small key/ref spaces force duplicates, deep splits and merges.
-        let key = prop::collection::vec(0u8..4, 0..12);
+        let key = key_strategy();
         let entry_ref = 0u64..4;
         prop_oneof![
             3 => (key.clone(), entry_ref.clone()).prop_map(|(k, r)| Op::Insert(k, r)),
@@ -1785,6 +1859,7 @@ mod tests {
                 assert_eq!(removed, model.remove(&(key.clone(), *entry_ref)));
             }
         }
+        map.check_invariants();
     }
 
     fn full_scan(map: &VarMap) -> Vec<(Vec<u8>, u64)> {
@@ -1834,10 +1909,10 @@ mod tests {
         map.check_invariants();
     }
 
-    type VarMap8 = OrderedMap<VarKey, 8>;
+    pub(super) type VarMap8 = OrderedMap<VarKey, 8>;
 
     /// Leaf occupancy along the chain (test oracle for node shapes).
-    fn leaf_counts<S: KeyScheme, const F: usize>(map: &OrderedMap<S, F>) -> Vec<usize> {
+    pub(super) fn leaf_counts<S: KeyScheme, const F: usize>(map: &OrderedMap<S, F>) -> Vec<usize> {
         let mut out = Vec::new();
         let mut leaf = map.leftmost_leaf();
         while leaf != NONE {
@@ -1854,48 +1929,36 @@ mod tests {
         key
     }
 
-    // F-L08-02: a borrow whose fence copy hits `HeapFull` must not hand
-    // `leaf_merge` a sibling above `LEAF_MIN` (the merge overflowed the
-    // node array — a slice-range panic in release). With no sibling to
-    // borrow from and no merge that fits, the leaf stays underfull and
-    // the deferral is counted; the next removal with heap room heals it.
+    // A separator owns no bytes, so a borrow draws none: at a heap with no
+    // block left a removal restores its leaf, and calls no allocator.
     #[test]
-    fn heap_full_borrow_never_overflows_the_merge() {
+    fn a_removal_draws_nothing() {
         let mut map = VarMap8::new();
         // Sequential fill: leaves 8, 8, 8, 4 (rightmost splits fill full).
         for i in 0..28u64 {
             map.append(&key_with_suffix(i, 8), pk(i)).expect("ascending");
         }
         assert_eq!(leaf_counts(&map), vec![8, 8, 8, 4], "fill shape");
-        // The left sibling's tail entry takes a 16-byte suffix, a 24 B
-        // block; a removal in the last leaf frees one of 16 B.
-        assert!(map.remove(&key_with_suffix(23, 8), pk(23), &view(23)));
-        assert!(map.insert(&key_with_suffix(23, 16), pk(23)).unwrap());
-        assert_eq!(leaf_counts(&map), vec![8, 8, 8, 4], "same shape, richer tail");
-        // One chunk, every byte of it in 16 B blocks: a removal frees room
-        // for another, never for 24 B.
         map.heap.geometry.chunks_max = 1;
         let fillers: Vec<u32> = std::iter::from_fn(|| map.heap.alloc(&[0; 12]).ok()).collect();
-        // Last leaf 4 -> 3: the borrow from the left needs a 24 B fence
-        // copy the heap refuses; no right sibling; 8 + 3 > 8.
-        assert!(map.remove(&key_with_suffix(27, 8), pk(27), &view(27)));
-        assert_eq!(map.len(), 27);
-        assert_eq!(map.rebalance_deferred(), 1, "the underfull leaf was left in place");
-        assert_eq!(leaf_counts(&map), vec![8, 8, 8, 3]);
+        assert_eq!(map.heap.alloc(&[0; 12]), Err(OrderedMapError::HeapFull));
+        let mut removes = |i: u64| {
+            let (key, aliases) = (key_with_suffix(i, 8), view(i));
+            let calls = ALLOC.thread_allocations();
+            let removed = map.remove(&key, pk(i), &aliases);
+            assert_eq!(ALLOC.thread_allocations(), calls, "a removal called the allocator");
+            assert!(removed);
+            leaf_counts(&map)
+        };
+        assert_eq!(removes(27), vec![8, 8, 7, 4], "a borrow from the left");
+        assert_eq!(removes(0), vec![7, 8, 7, 4]);
+        assert_eq!(removes(26), vec![7, 8, 6, 4], "one borrow a removal");
+        let last = (1..26).rev().map(&mut removes).last();
+        assert_eq!(last, Some(vec![]), "every borrow and merge of a drain");
         for addr in fillers {
             assert_eq!(map.heap.release(addr, 12), Ok(()));
         }
         map.check_invariants();
-        for i in 0..27u64 {
-            let suffix = if i == 23 { 16 } else { 8 };
-            assert!(map.contains(&key_with_suffix(i, suffix), pk(i)), "pair {i} survives");
-        }
-        // Heap room again: the next removal borrows until the minimum.
-        assert!(map.remove(&key_with_suffix(26, 8), pk(26), &view(26)));
-        assert_eq!(leaf_counts(&map), vec![8, 8, 6, 4], "borrowed twice, back at LEAF_MIN");
-        assert_eq!(map.rebalance_deferred(), 1, "no new deferral");
-        map.check_invariants();
-        assert_eq!(map.len(), 26);
     }
 
     /// Every `try` of `op` refused in turn until it runs clean: each
@@ -1949,7 +2012,8 @@ mod tests {
                 })
             });
             refused[3] += refuse_each_try(&mut suffixed, |map| {
-                let key = [scrambled(v), [7; 8], scrambled(v)].concat();
+                // A run past a node's bytes: each separator reads a block.
+                let key = [[7; 8], [7; 8], scrambled(v)].concat();
                 map.insert(&key, pk(v)).map(|inserted| assert!(inserted))
             });
         }
@@ -2022,8 +2086,8 @@ mod tests {
             chunks_max in 0u32..5,
         ) {
             let mut map = VarMap::new();
-            // Chunks of four of the smallest block: the ops' keys have 4
-            // suffix bytes at most.
+            // Chunks of four of the smallest block, which each of the ops'
+            // longer keys takes.
             map.heap.geometry = heap::Geometry {
                 block_units_max: 4,
                 chunk_bytes_min: 64,
@@ -2053,8 +2117,8 @@ mod tests {
                         );
                     }
                 }
+                map.check_invariants();
             }
-            map.check_invariants();
             let scanned = full_scan(&map);
             let want: Vec<(Vec<u8>, u64)> = model.iter().cloned().collect();
             prop_assert_eq!(scanned, want);

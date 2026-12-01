@@ -111,6 +111,11 @@ impl<T> Pool<T> {
         self.bumped
     }
 
+    /// Nodes a holder of the pool has.
+    pub(super) fn live(&self) -> u32 {
+        self.bumped - self.free_len
+    }
+
     /// Takes the next chunk and the pages its path lacks.
     fn push_chunk(&mut self) -> Result<(), OrderedMapError> {
         let chunk = self.chunks.chunks();

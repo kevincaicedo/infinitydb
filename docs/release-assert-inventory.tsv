@@ -702,7 +702,6 @@ C	1	crates/inf-store/src/ordered.rs	assert	key exceeds ORDERED_KEY_MAX	`crates/i
 I	2	crates/inf-store/src/ordered.rs	assert	tree height invariant violated	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
 I	1	crates/inf-store/src/ordered.rs	expect	meta planned	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
 I	1	crates/inf-store/src/ordered.rs	expect	plan covered the full run	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
-I	1	crates/inf-store/src/ordered.rs	expect	planned separator	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
 I	1	crates/inf-store/src/ordered.rs	assert	fanout: at least 8	compile-time const block — never executes
 I	1	crates/inf-store/src/ordered.rs	assert	fanout: at most 256	compile-time const block — never executes
 I	1	crates/inf-store/src/ordered.rs	assert	fanout: even	compile-time const block — never executes

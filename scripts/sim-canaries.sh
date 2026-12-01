@@ -1831,6 +1831,12 @@ ordered_rows=(
   "inf_canary_ring_release_relaxed loom inf-fabric loom_retained_join_sees_both_endpoints_final_writes JOIN_VISIBILITY_GAP:"
   # The slot write after the release, on the same model as the header read above.
   "inf_canary_ring_slot_after_release loom inf-fabric loom_retained_retirement_before_the_thread_join Causality"
+  "inf_canary_sep_copies_whole_key crate-test inf-store lib one_length_holds_its_blocks_alone B an entry past its suffix"
+  "inf_canary_sep_keeps_length_past_key crate-test inf-store lib every_cut_and_repoint_parts_its_keys re-pointed at"
+  "inf_canary_sep_keeps_shared_only crate-test inf-store lib the_directed_rows_hold_after_every_step left: Err(Fence"
+  "inf_canary_sep_repoint_after_free crate-test inf-store lib the_directed_rows_hold_after_every_step a separator reads the block a removal frees"
+  "inf_canary_sep_repoint_keeps_ref crate-test inf-store lib every_cut_and_repoint_parts_its_keys re-pointed at"
+  "inf_canary_sep_repoint_missed crate-test inf-store lib an_insert_in_front_repoints_the_separator left: Err(View"
   # The resumable JSON serializer: a step's rules, one plant each, read by the frozen serializer
   # and the per-step holds of `inf-doc`'s `ser_tests`.
   # A value's indentation starts at the depth of the wrapper it nests in. Planted, at 0.
