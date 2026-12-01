@@ -1332,6 +1332,9 @@ ordered_rows=(
   # D4). Planted, it is Idle ahead of the rename: nothing is counted or handed back.
   "inf_canary_ckpt_publish_idles crate-test inf-sim lib an_ended_attempts_request_is_answered_by_the_next the request was lost: RefusedRename"
   "inf_canary_ckpt_publish_idles crate-test inf-sim lib an_ended_attempts_interval_is_due_still RefusedRename seed 0: the ended attempt was not counted"
+  # A checkpoint asks for the log's sync once, at its footer's push (ADR-0221 D2).
+  # Planted, every walk slice asks.
+  "inf_canary_ckpt_sync_each_slice crate-test inf-sim lib a_quiet_cells_swap_waits_for_no_tick the checkpoint asked for"
   # The checkpoint wait list holds its one key from its build, before the cell serves, its map
   # filled whole at assembly (ADR-0177 D5). Planted, the build holds a second key, past the
   # map's cap of one, and the plane's assembly refuses it.

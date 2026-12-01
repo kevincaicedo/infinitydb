@@ -109,6 +109,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ckpt_pin_at_watermark)',
     'cfg(inf_canary_ckpt_publish_idles)',
     'cfg(inf_canary_ckpt_sweep_own_slot_zero)',
+    'cfg(inf_canary_ckpt_sync_each_slice)',
     'cfg(inf_canary_ckpt_waiter_key_extra)',
     'cfg(inf_canary_close_posts_closed_early)',
     'cfg(inf_canary_closed_conn_queue_dropped)',

@@ -816,6 +816,9 @@ impl<F: SegmentFs> DurableCell<F> {
             }
         }
         *streamed_bytes += u64::from(emitted);
+        // Canary: the footer's sync is owed in every walk slice.
+        #[cfg(inf_canary_ckpt_sync_each_slice)]
+        self.commit.owe_through_now(SyncAsker::Footer);
         emitted.div_ceil(1024).max(1)
     }
 

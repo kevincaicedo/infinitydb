@@ -73,6 +73,8 @@ fn a_quiet_cells_swap_waits_for_no_tick() {
         let footer = Footer::read(&life, &log, tick);
         engaged += u64::from(life.stats().last_durable_lsn <= footer.written);
         life.until("the swap", |life| life.stats().manifests_published == WATCHED_CKPT);
+        let asked = life.footers() - footers;
+        assert_eq!(asked, 1, "seed {seed:#x}: the checkpoint asked for {asked} syncs");
         let committed = life.clock.now();
         if committed >= tick.saturating_add(TICK) {
             let waited = committed.0.saturating_sub(footer.at.0) / 1_000_000;
