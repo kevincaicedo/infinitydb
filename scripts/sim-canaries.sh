@@ -602,11 +602,6 @@ rows=(
   "inf_canary_hold_arms_nothing m2-fill-tick held-park-outlives-window --park-at-once"
   "inf_canary_hold_arms_nothing m2-group-hold held-park-outlives-window --park-at-once"
   "inf_canary_hold_arms_nothing crate-test infinityd test:timer_owners a_burst_of_fill_episodes_leaves_one_fill_timer_per_cell its everysec and fill owners"
-  # The hold a boot mints is the description of the directory it locked, so its rings keep the
-  # lock (ADR-0222 D1, D3). Planted, the hold is another open of the directory, with no lock on
-  # it: the fourth ring of a killed node keeps nothing.
-  "inf_canary_hold_other_description crate-test inf-server lib a_hold_alone_keeps_the_directory_locked_until_it_drops the hold alone keeps the directory locked"
-  "inf_canary_hold_other_description crate-test infinityd test:owner_hold a_killed_nodes_directory_stays_locked_until_its_last_ring_is_gone the directory is free with"
   # TM3's engagement: planted, the oracle reads no held state, so a leg's
   # run judges nothing and is vacuous.
   "inf_canary_wake_never_held m2-fill-tick held-park-unengaged --park-at-once"
@@ -1518,6 +1513,11 @@ ordered_rows=(
   # arm, where the escaped clone must keep the finished task Retired.
   "inf_canary_header_reused_with_wakers crate-test inf-runtime test:waker_threads a_retired_slot_is_never_reused_while_a_waker_names_its_header no stale clone activates the new occupant"
   "inf_canary_header_reused_with_wakers crate-test inf-runtime test:executor escaped_waker_clone_on_fast_path_is_harmless the escaped clone keeps the finished task Retired"
+  # The hold a boot mints is the description of the directory it locked, so its rings keep the
+  # lock (ADR-0222 D1, D3). Planted, the hold is another open of the directory, with no lock on
+  # it: the fourth ring of a killed node keeps nothing.
+  "inf_canary_hold_other_description crate-test inf-server lib a_hold_alone_keeps_the_directory_locked_until_it_drops the hold alone keeps the directory locked"
+  "inf_canary_hold_other_description crate-test infinityd test:owner_hold a_killed_nodes_directory_stays_locked_until_its_last_ring_is_gone the directory is free with"
   # A keyed wait dropped under its queue's hold keeps its slot until the hold is released
   # (ADR-0177 D4), so the hold reads that slot and no later occupant. Planted, the drop frees the
   # slot at once, and the gate holds one slot fewer than the model.
