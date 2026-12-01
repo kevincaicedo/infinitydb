@@ -207,7 +207,10 @@ pub static DECLARED: &[Declared] = &[
              the namespace's BLOB-MAX, or one no empty log staging buffer holds, before its \
              first pair, then applies pair by pair and stops at the first other error (the \
              log out of space among them), so either can answer an error after applying \
-             some of the pairs (on a tiered namespace, a prefix); an out-of-memory refusal \
+             some of the pairs (on a tiered namespace, a prefix); on a durable namespace that \
+             is not tiered, a single-cell `MSET` is bounded as one command: refused before its \
+             first pair where the conservative estimate of all its pairs' records is above an \
+             empty log staging buffer; an out-of-memory refusal \
              part-way keeps the pairs already applied on every path",
     ),
     d(
@@ -1009,9 +1012,12 @@ pub fn render() -> String {
     push("staging domain, plain or tiered, refuses up front with typed");
     push("`ERR write exceeds durable log staging capacity` — non-retryable by");
     push("design (ADR-0083 D2, ADR-0221 D3; retrying it is a livelock). That bound is");
-    push("the staging buffer minus the frame framing: **4 MiB − 44 B per record at the");
+    push("the staging buffer minus the frame framing: **4 MiB − 44 B at the");
     push("default `--log-staging-mib 4`** (2 MiB − 44 B under the measured");
-    push("`--frames-in-flight 3 --log-staging-mib 2` arm, ADR-0087 D1) — below the");
+    push("`--frames-in-flight 3 --log-staging-mib 2` arm, ADR-0087 D1). It is judged per");
+    push("command, by a conservative estimate of all the command logs: a `SET` is refused");
+    push("from about 190 bytes under it, and an `MSET` by its pairs together, though each");
+    push("would fit (a document by its exact record). The bound is below the");
     push("16 MiB − 1 record-format cap memory namespaces honour in full; tiered");
     push("namespaces route values at or above `BLOB-THRESHOLD` out of line, where the");
     push("record is a 24-byte reference, and a value between the bound and the threshold");
