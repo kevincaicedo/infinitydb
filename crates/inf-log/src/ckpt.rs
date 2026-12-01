@@ -24,7 +24,7 @@
 //! All integers little-endian. The footer's per-ns entry counts are S13's
 //! table-presizing input. `digest` is a chained fold of
 //! `inf_foundation::hash64` over the header CRC and each section CRC in
-//! order (ADR-0221 D12 — the recorded deviation from the plan's "xxh3": no
+//! order (ADR-0221 D12 — a recorded deviation from "xxh3": no
 //! external hashing dependency for one leaf digest; the version field is
 //! the upgrade path).
 //!
