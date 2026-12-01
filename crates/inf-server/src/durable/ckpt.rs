@@ -8,7 +8,7 @@ use inf_foundation::FileOffsetRefused;
 use inf_log::{IckStream, SectionLease, SegmentId};
 
 use super::ack_class::AckClasses;
-use crate::ckpt::Finish;
+use crate::ckpt::{Finish, Landed};
 
 // ---- tiered checkpoint walk (M4-S26; ADR-0057 D1/D3, ADR-0059 D3) ----
 
@@ -974,8 +974,8 @@ impl<F: SegmentFs> DurableCell<F> {
     /// REAP: a MANIFEST-swap barrier (`TokenClass::ManifestSync`) landed —
     /// phase flip only; follow-up metadata ops run next MAINTAIN slice. The
     /// `.ick`'s name durable, what began its attempt is discharged.
-    pub fn on_manifest_synced(&mut self) {
-        if let Some(named) = self.manifest.on_synced() {
+    pub fn on_manifest_synced(&mut self, landed: Landed) {
+        if let Some(named) = self.manifest.on_synced(landed) {
             self.ckpt.discharge(named);
         }
     }

@@ -29,8 +29,8 @@ use crate::durable::{DurableThrough, ImageEnd};
 
 mod image;
 
-use image::RenamedIck;
-pub(crate) use image::{CoveredImage, NamedImage, PendingImage};
+pub(crate) use image::{CoveredImage, Landed, NamedImage, PendingImage};
+use image::{Queued, RenamedIck, RenamedImage, StagedImage, Synced};
 
 /// Entries pulled from the store per walk call: keeps the byte-budget
 /// overshoot bounded by one call's emissions (the staging buffer absorbs
@@ -839,37 +839,20 @@ pub(crate) enum SwapPhase<File: SegmentFile> {
         slices: u32,
     },
     /// That barrier in flight.
-    IckDirQueued {
-        image: PendingImage,
-        /// Keeps the dir fd alive for the driver op (never read).
-        #[allow(dead_code)]
-        dir: File,
-    },
+    IckDirQueued(Queued<PendingImage, File>),
     /// The name durable: the gate (ADR-0221 D1), and since when it waits.
     Named {
         image: NamedImage,
         since: Option<Nanos>,
     },
     /// `MANIFEST.new` written; its fdatasync in flight.
-    StageQueued {
-        image: CoveredImage,
-        #[allow(dead_code)]
-        file: File,
-    },
+    StageQueued(Queued<StagedImage, File>),
     /// Staging durable; rename + dir-fsync queue next MAINTAIN slice.
-    StageSynced {
-        image: CoveredImage,
-    },
+    StageSynced(Synced<StagedImage>),
     /// Renamed onto `MANIFEST`; the commit dir-fsync in flight.
-    DirQueued {
-        image: CoveredImage,
-        #[allow(dead_code)]
-        dir: File,
-    },
+    DirQueued(Queued<RenamedImage, File>),
     /// Dir-fsync landed — commit (floor advance + GC) next slice.
-    DirSynced {
-        image: CoveredImage,
-    },
+    DirSynced(Synced<RenamedImage>),
     /// A step after the gate failed: it is staged, renamed and synced anew
     /// once `slices` have passed, so `INF.CKPT WAIT` is answered when the
     /// fault clears (ADR-0021 D6). The gate is not asked again: what the log
@@ -992,19 +975,19 @@ impl<F: SegmentFs> ManifestCell<F> {
     /// flip only; the follow-up metadata ops run in the next MAINTAIN
     /// slice, never on the completion path). The image the barrier named is
     /// answered: its cause is discharged there.
-    pub fn on_synced(&mut self) -> Option<&NamedImage> {
+    pub fn on_synced(&mut self, landed: Landed) -> Option<&NamedImage> {
         self.phase = match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
-            SwapPhase::IckDirQueued { image, .. } => {
-                SwapPhase::Named { image: image.named(), since: None }
+            SwapPhase::IckDirQueued(queued) => {
+                SwapPhase::Named { image: queued.landed(landed).named(), since: None }
             }
-            SwapPhase::StageQueued { image, .. } => SwapPhase::StageSynced { image },
-            SwapPhase::DirQueued { image, .. } => SwapPhase::DirSynced { image },
+            SwapPhase::StageQueued(queued) => SwapPhase::StageSynced(queued.landed(landed)),
+            SwapPhase::DirQueued(queued) => SwapPhase::DirSynced(queued.landed(landed)),
             SwapPhase::Backoff { .. }
             | SwapPhase::Idle
             | SwapPhase::IckDirOwed { .. }
             | SwapPhase::Named { .. }
-            | SwapPhase::StageSynced { .. }
-            | SwapPhase::DirSynced { .. } => {
+            | SwapPhase::StageSynced(_)
+            | SwapPhase::DirSynced(_) => {
                 panic!("ManifestSync completion with no barrier in flight")
             }
         };
@@ -1012,11 +995,11 @@ impl<F: SegmentFs> ManifestCell<F> {
             SwapPhase::Named { image, .. } => Some(image),
             SwapPhase::Idle
             | SwapPhase::IckDirOwed { .. }
-            | SwapPhase::IckDirQueued { .. }
-            | SwapPhase::StageQueued { .. }
-            | SwapPhase::StageSynced { .. }
-            | SwapPhase::DirQueued { .. }
-            | SwapPhase::DirSynced { .. }
+            | SwapPhase::IckDirQueued(_)
+            | SwapPhase::StageQueued(_)
+            | SwapPhase::StageSynced(_)
+            | SwapPhase::DirQueued(_)
+            | SwapPhase::DirSynced(_)
             | SwapPhase::Backoff { .. } => None,
         }
     }
@@ -1031,7 +1014,8 @@ impl<F: SegmentFs> ManifestCell<F> {
         self.stats.aborted += 1;
         let slices = RETRY_BACKOFF_SLICES;
         match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
-            SwapPhase::IckDirQueued { image, .. } => {
+            SwapPhase::IckDirQueued(queued) => {
+                let image = queued.failed();
                 // Canary: the failed barrier is asked again.
                 if cfg!(inf_canary_swap_retry_believed) {
                     self.phase = SwapPhase::IckDirOwed { image, slices };
@@ -1040,33 +1024,42 @@ impl<F: SegmentFs> ManifestCell<F> {
                 Some(self.abandon(image, &format!("its directory's barrier, errno {errno}")))
             }
             // Canary: the failed sync of the staged MANIFEST is believed.
-            SwapPhase::StageQueued { image, .. } if cfg!(inf_canary_swap_stage_believed) => {
-                self.phase = SwapPhase::StageSynced { image };
+            #[cfg(inf_canary_swap_stage_believed)]
+            SwapPhase::StageQueued(queued) => {
+                self.phase = SwapPhase::StageSynced(queued.believed());
                 None
             }
             // Canary: the failed barrier of its rename is believed.
-            SwapPhase::DirQueued { image, .. } if cfg!(inf_canary_swap_dir_believed) => {
-                self.phase = SwapPhase::DirSynced { image };
+            #[cfg(inf_canary_swap_dir_believed)]
+            SwapPhase::DirQueued(queued) => {
+                self.phase = SwapPhase::DirSynced(queued.believed());
                 None
             }
-            SwapPhase::StageQueued { image, .. } | SwapPhase::DirQueued { image, .. } => {
-                eprintln!(
-                    "cell {}: MANIFEST-swap barrier failed (errno {errno}; old recovery unit \
-                     kept, staged anew after backoff)",
-                    self.cell
-                );
-                self.phase = SwapPhase::Backoff { image, slices };
-                None
-            }
+            #[cfg(not(inf_canary_swap_stage_believed))]
+            SwapPhase::StageQueued(queued) => self.staged_anew(queued.failed().covered(), errno),
+            #[cfg(not(inf_canary_swap_dir_believed))]
+            SwapPhase::DirQueued(queued) => self.staged_anew(queued.failed().covered(), errno),
             SwapPhase::Backoff { .. }
             | SwapPhase::Idle
             | SwapPhase::IckDirOwed { .. }
             | SwapPhase::Named { .. }
-            | SwapPhase::StageSynced { .. }
-            | SwapPhase::DirSynced { .. } => {
+            | SwapPhase::StageSynced(_)
+            | SwapPhase::DirSynced(_) => {
                 panic!("ManifestSync error with no barrier in flight")
             }
         }
+    }
+
+    /// A barrier behind the gate failed: the covered image is staged, renamed
+    /// and synced anew after its back-off.
+    fn staged_anew(&mut self, image: CoveredImage, errno: i32) -> Option<PendingImage> {
+        eprintln!(
+            "cell {}: MANIFEST-swap barrier failed (errno {errno}; old recovery unit kept, staged \
+             anew after backoff)",
+            self.cell
+        );
+        self.phase = SwapPhase::Backoff { image, slices: RETRY_BACKOFF_SLICES };
+        None
     }
 
     /// The machine is idle again, and the `.ick` joins the unlink queue: no
@@ -1122,14 +1115,14 @@ impl<F: SegmentFs> ManifestCell<F> {
                 self.phase = SwapPhase::Backoff { image, slices: slices - 1 };
                 0
             }
-            SwapPhase::StageSynced { image } => self.rename_staged(cx, image),
-            SwapPhase::DirSynced { image } => {
-                self.commit(&image, ks, tier);
+            SwapPhase::StageSynced(staged) => self.rename_staged(cx, staged),
+            SwapPhase::DirSynced(renamed) => {
+                self.commit(&renamed, ks, tier);
                 1
             }
-            in_flight @ (SwapPhase::IckDirQueued { .. }
-            | SwapPhase::StageQueued { .. }
-            | SwapPhase::DirQueued { .. }) => {
+            in_flight @ (SwapPhase::IckDirQueued(_)
+            | SwapPhase::StageQueued(_)
+            | SwapPhase::DirQueued(_)) => {
                 self.phase = in_flight;
                 0
             }
@@ -1152,9 +1145,7 @@ impl<F: SegmentFs> ManifestCell<F> {
     fn sync_ick_dir(&mut self, cx: &mut inf_runtime::LoopCx<'_>, image: PendingImage) -> u32 {
         match self.fs.open_dir(&self.ckpt_dir) {
             Ok(dir) => {
-                let fd = dir.raw_fd().expect("std tier has fds");
-                self.push_barrier(cx, fd);
-                self.phase = SwapPhase::IckDirQueued { image, dir };
+                self.phase = SwapPhase::IckDirQueued(self.ask_barrier(cx, image, dir));
                 1
             }
             // Canary: a refused open abandons the image.
@@ -1172,10 +1163,16 @@ impl<F: SegmentFs> ManifestCell<F> {
         }
     }
 
-    fn push_barrier(&mut self, cx: &mut inf_runtime::LoopCx<'_>, fd: RawFd) {
+    /// Asks `file`'s barrier, which `image` waits behind.
+    fn ask_barrier<Image>(
+        &mut self,
+        cx: &mut inf_runtime::LoopCx<'_>,
+        image: Image,
+        file: F::File,
+    ) -> Queued<Image, F::File> {
         let token = self.next_token();
         self.stats.syncs_issued += 1;
-        cx.push(inf_runtime::IoOp::Fdatasync { fd, token });
+        Queued::ask(image, file, token, |op| cx.push(op))
     }
 
     /// `MANIFEST.new` staged for a covered image: debris unlinked, created
@@ -1220,10 +1217,8 @@ impl<F: SegmentFs> ManifestCell<F> {
         });
         match staged_write {
             Ok((file, bytes)) => {
-                let fd = file.raw_fd().expect("std tier has fds");
                 self.stats.bytes_written += bytes;
-                self.push_barrier(cx, fd);
-                self.phase = SwapPhase::StageQueued { image, file };
+                self.phase = SwapPhase::StageQueued(self.ask_barrier(cx, image.staged(), file));
                 3
             }
             Err(err) => {
@@ -1237,7 +1232,11 @@ impl<F: SegmentFs> ManifestCell<F> {
     /// shard-dir fsync through the driver. The named `manifest_rename_fail`
     /// point fires here on the reactor tier (the sync-tier envelope step 5's
     /// semantic — the `dir_fsync_fail` multi-site precedent; ADR-0021 D6).
-    fn rename_staged(&mut self, cx: &mut inf_runtime::LoopCx<'_>, image: CoveredImage) -> u32 {
+    fn rename_staged(
+        &mut self,
+        cx: &mut inf_runtime::LoopCx<'_>,
+        image: Synced<StagedImage>,
+    ) -> u32 {
         let staged = self.shard_dir.join(inf_log::manifest::MANIFEST_STAGING_FILE);
         let committed = self.shard_dir.join(inf_log::manifest::MANIFEST_FILE);
         let renamed = if inf_foundation::fault::fire(inf_log::fault::MANIFEST_RENAME_FAIL) {
@@ -1247,12 +1246,11 @@ impl<F: SegmentFs> ManifestCell<F> {
         };
         match renamed {
             Ok(dir) => {
-                let fd = dir.raw_fd().expect("std tier has fds");
-                self.push_barrier(cx, fd);
-                self.phase = SwapPhase::DirQueued { image, dir };
+                self.phase = SwapPhase::DirQueued(self.ask_barrier(cx, image.renamed(), dir));
                 2
             }
             Err(err) => {
+                let image = image.covered();
                 let backoff = SwapPhase::Backoff { image, slices: RETRY_BACKOFF_SLICES };
                 self.step_failed("MANIFEST rename/dir-open", &err, backoff)
             }
@@ -1266,13 +1264,14 @@ impl<F: SegmentFs> ManifestCell<F> {
     /// (ADR-0059 D3 phases 2-3, ADR-0156 D1).
     fn commit(
         &mut self,
-        image: &CoveredImage,
+        renamed: &Synced<RenamedImage>,
         ks: &mut Keyspace,
         tier: Option<&mut crate::tier_cell::TierCell<F>>,
     ) {
         if let Some(tc) = tier {
             tc.commit_retirement(ks);
         }
+        let image = renamed.committed();
         self.floor = Some(image.floor());
         self.named_ckpt = Some(image.id());
         self.stats.published += 1;
@@ -1351,6 +1350,7 @@ mod tests {
     use inf_foundation::time::Nanos;
     use inf_log::create_cell_dirs;
     use inf_log::fs::sim::SimDisk;
+    use inf_runtime::{Completion, CompletionResult};
 
     fn cell(fs: &SimDisk) -> CkptCell<SimDisk> {
         let dirs = create_cell_dirs(fs, Path::new("data/shard-0")).expect("dirs");
@@ -1540,9 +1540,13 @@ mod tests {
             Ended::Abandon | Ended::Named => {
                 let image = ckpt.publish(0).expect("renamed");
                 let dir = fs.open_dir(&ckpt.dir).expect("the ckpt directory");
-                manifest.phase = SwapPhase::IckDirQueued { image, dir };
+                let token = manifest.next_token();
+                let queued = Queued::ask(image, dir, token, |_| {});
+                manifest.phase = SwapPhase::IckDirQueued(queued);
                 if ended == Ended::Named {
-                    ckpt.discharge(manifest.on_synced().expect("named"));
+                    let reaped = Completion { token, result: CompletionResult::Synced };
+                    let landed = Landed::of(&reaped).expect("a landed barrier");
+                    ckpt.discharge(manifest.on_synced(landed).expect("named"));
                 } else {
                     let image = manifest.on_sync_error(EIO).expect("abandoned");
                     ckpt.hand_back(Some(image.begin()));

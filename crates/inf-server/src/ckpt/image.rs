@@ -4,7 +4,9 @@
 //! makes each.
 
 use inf_foundation::KeyHashId;
+use inf_log::fs::SegmentFile;
 use inf_log::{Lsn, Manifest, SegmentId, TierNsManifest};
+use inf_runtime::{Completion, CompletionResult, CompletionToken, IoOp, TokenClass};
 
 use crate::durable::{DurableThrough, ImageEnd};
 
@@ -27,6 +29,59 @@ pub(crate) struct PendingImage(RenamedIck);
 #[derive(Debug)]
 pub(crate) struct NamedImage(PendingImage);
 
+/// `Image` behind a barrier that was asked, with the handle the driver syncs:
+/// that barrier's completion alone opens it.
+pub(crate) struct Queued<Image, File> {
+    image: Image,
+    #[allow(dead_code, reason = "ownership only: the fd lives as long as the driver op")]
+    file: File,
+    token: CompletionToken,
+}
+
+/// `Image` behind a barrier that landed.
+pub(crate) struct Synced<Image>(Image);
+
+/// A `ManifestSync` barrier's reaped success: what opens its receipt.
+pub(crate) struct Landed(CompletionToken);
+
+impl Landed {
+    pub(crate) fn of(c: &Completion) -> Option<Landed> {
+        let CompletionResult::Synced = c.result else { return None };
+        (c.token.class() == TokenClass::ManifestSync).then_some(Landed(c.token))
+    }
+}
+
+impl<Image, File: SegmentFile> Queued<Image, File> {
+    /// Asks `file`'s barrier: the one constructor.
+    pub(super) fn ask(
+        image: Image,
+        file: File,
+        token: CompletionToken,
+        push: impl FnOnce(IoOp),
+    ) -> Queued<Image, File> {
+        let fd = file.raw_fd().expect("std tier has fds");
+        push(IoOp::Fdatasync { fd, token });
+        Queued { image, file, token }
+    }
+
+    /// One barrier is in flight, so the completion is its own.
+    pub(super) fn landed(self, landed: Landed) -> Synced<Image> {
+        debug_assert_eq!(self.token, landed.0, "another barrier's completion");
+        Synced(self.image)
+    }
+
+    /// The barrier failed: nothing about what it was asked over is known.
+    pub(super) fn failed(self) -> Image {
+        self.image
+    }
+
+    /// The canaries': a failed barrier's image, as if it had landed.
+    #[cfg(any(inf_canary_swap_dir_believed, inf_canary_swap_stage_believed))]
+    pub(super) fn believed(self) -> Synced<Image> {
+        Synced(self.image)
+    }
+}
+
 /// One the log is durable through the end of: what a MANIFEST may name.
 #[derive(Debug)]
 pub(crate) struct CoveredImage {
@@ -35,6 +90,12 @@ pub(crate) struct CoveredImage {
     /// The durable watermark's segment where it was covered.
     through: SegmentId,
 }
+
+/// One whose MANIFEST is written as `MANIFEST.new`.
+pub(crate) struct StagedImage(CoveredImage);
+
+/// One whose MANIFEST is renamed into place.
+pub(crate) struct RenamedImage(CoveredImage);
 
 impl PendingImage {
     /// The rename's receipt.
@@ -50,10 +111,12 @@ impl PendingImage {
     pub(crate) fn begin(&self) -> Lsn {
         self.0.begin
     }
+}
 
+impl Synced<PendingImage> {
     /// Its directory's barrier landed.
     pub(super) fn named(self) -> NamedImage {
-        NamedImage(self)
+        NamedImage(self.0)
     }
 }
 
@@ -80,6 +143,11 @@ impl CoveredImage {
         self.id
     }
 
+    /// Its MANIFEST is written; nothing of it is durable.
+    pub(super) fn staged(self) -> StagedImage {
+        StagedImage(self)
+    }
+
     /// The segment the log is kept from: the begin marker's.
     pub(super) fn floor(&self) -> SegmentId {
         self.begin.segment
@@ -104,6 +172,39 @@ impl CoveredImage {
     }
 }
 
+impl StagedImage {
+    /// Staged anew: the image as the gate covered it.
+    pub(super) fn covered(self) -> CoveredImage {
+        self.0
+    }
+}
+
+impl Synced<StagedImage> {
+    /// Its durable MANIFEST is renamed.
+    pub(super) fn renamed(self) -> RenamedImage {
+        RenamedImage(self.0.0)
+    }
+
+    /// The rename failed.
+    pub(super) fn covered(self) -> CoveredImage {
+        self.0.0
+    }
+}
+
+impl RenamedImage {
+    /// Staged anew: the image as the gate covered it.
+    pub(super) fn covered(self) -> CoveredImage {
+        self.0
+    }
+}
+
+impl Synced<RenamedImage> {
+    /// The unit's image, its MANIFEST durably named.
+    pub(super) fn committed(&self) -> &CoveredImage {
+        &self.0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,7 +219,7 @@ mod tests {
             for seq in [0, 1, end.saturating_sub(1), end, end.saturating_add(1), u64::MAX] {
                 let end_seq = ImageEnd::at(end);
                 let ick = RenamedIck { id: 9, begin, end: end_seq, bytes: 4096, unix_ms: 1 };
-                let named = PendingImage::renamed(ick).named();
+                let named = Synced(PendingImage::renamed(ick)).named();
                 let named = named.cover(None).expect_err("no barrier completed");
                 match named.cover(at(seq)) {
                     Ok(image) => {

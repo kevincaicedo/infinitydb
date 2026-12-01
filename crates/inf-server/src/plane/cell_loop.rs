@@ -799,8 +799,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                 let cell = durable.as_mut().expect("Synced without durable plane");
                 if c.token.class() == TokenClass::CkptSync {
                     cell.on_ckpt_synced();
-                } else if c.token.class() == TokenClass::ManifestSync {
-                    cell.on_manifest_synced();
+                } else if let Some(landed) = crate::ckpt::Landed::of(&c) {
+                    cell.on_manifest_synced(landed);
                 } else {
                     cell.on_synced(cx, c.token);
                 }
