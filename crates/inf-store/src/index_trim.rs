@@ -175,6 +175,12 @@ impl MarkedTree {
         freed
     }
 
+    /// See [`IndexTree::plant_fault`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn plant_fault(&mut self) {
+        self.tree.plant_fault();
+    }
+
     /// Today's teardown, planted: a new tree in this one's place.
     #[cfg(inf_canary_tree_dropped_inline)]
     pub(crate) fn replace(&mut self, tree: IndexTree) {

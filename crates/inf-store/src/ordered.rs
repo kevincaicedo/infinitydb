@@ -895,6 +895,13 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         read.is_some() && read == Self::block(meta)
     }
 
+    /// A fault [`validate`](Self::validate) names, for the suites of what
+    /// calls it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn plant_fault(&mut self) {
+        self.len += 1;
+    }
+
     /// Whether the separator on the left of `path`'s leaf, where it reads a
     /// block, reads that of the leaf's first entry.
     fn names_first(&self, leaf_id: u32, path: &[(u32, u16); MAX_HEIGHT]) -> bool {

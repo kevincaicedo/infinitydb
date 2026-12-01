@@ -278,6 +278,9 @@ pub struct Keyspace {
     walk_at: Option<(NsId, IndexId)>,
     #[cfg(all(feature = "doc", debug_assertions))]
     walk_earned: u64,
+    /// The next tree's entries when its turn came.
+    #[cfg(all(feature = "doc", debug_assertions))]
+    walk_price: Option<u64>,
     #[cfg(all(feature = "doc", debug_assertions))]
     walks: u64,
 }
@@ -398,6 +401,8 @@ impl Keyspace {
             walk_at: None,
             #[cfg(all(feature = "doc", debug_assertions))]
             walk_earned: 0,
+            #[cfg(all(feature = "doc", debug_assertions))]
+            walk_price: None,
             #[cfg(all(feature = "doc", debug_assertions))]
             walks: 0,
         };

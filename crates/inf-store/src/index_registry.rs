@@ -291,6 +291,15 @@ impl IndexTree {
         }
     }
 
+    /// See [`OrderedMap::plant_fault`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn plant_fault(&mut self) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.plant_fault(),
+            TreeScheme::Var(map) => map.plant_fault(),
+        }
+    }
+
     /// Whether [`trim_step`](Self::trim_step) can free something.
     #[inline]
     pub fn trim_marked(&self, keep: u32) -> bool {

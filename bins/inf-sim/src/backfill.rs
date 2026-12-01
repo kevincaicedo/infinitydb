@@ -801,3 +801,35 @@ pub fn run_backfill_scenario(scenario: &BackfillScenario) -> BackfillReport {
     report.violations.extend(sealed.census.violations);
     report
 }
+
+#[cfg(all(test, feature = "dst"))]
+mod tests {
+    use inf_store::{IndexSpec, StoreConfig};
+
+    use super::*;
+
+    /// A fault planted in a tree is a violation of the walk that reads it,
+    /// and a sound tree is none; each is a tree walked.
+    #[test]
+    fn a_walk_reports_a_planted_fault() {
+        let (ns, id) = (NsId(0), IndexId(1));
+        let mut ks = Keyspace::new(StoreConfig::default());
+        ks.idx_create(IndexSpec {
+            id,
+            generation: 1,
+            ns,
+            name: b"by-n".to_vec(),
+            program: compile(b"$.n").expect("a path").as_bytes().to_vec(),
+            key_type: IndexKeyType::I64,
+            state: IndexState::Declared,
+        })
+        .expect("declare");
+        ks.db_mut(0);
+        let mut violations = Violations::default();
+        assert_eq!(walk_tree(&ks, 0, ns, id, "a sound tree", &mut violations), 1);
+        assert!(violations.is_empty());
+        ks.idx_plant_fault(ns, id);
+        assert_eq!(walk_tree(&ks, 0, ns, id, "a planted fault", &mut violations), 1);
+        assert!(!violations.is_empty(), "the walk reported nothing");
+    }
+}

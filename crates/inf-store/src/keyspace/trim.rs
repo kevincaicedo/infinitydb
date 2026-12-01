@@ -170,7 +170,9 @@ impl Keyspace {
     }
 
     /// The debug build's walk at MAINTAIN rate: the next tree's, once the
-    /// ticks since the last one earned its entries.
+    /// ticks since the last one earned the entries it had when its turn
+    /// came. A tree that grew past them is passed over: its growth holds no
+    /// other tree's turn back.
     #[cfg(debug_assertions)]
     fn walk_next_tree(&mut self) {
         /// Entries a tick earns: what a debug walk may cost a tick, amortized.
@@ -186,14 +188,27 @@ impl Keyspace {
             self.walk_at = None;
             return;
         };
-        if tree.len() > self.walk_earned {
+        let len = tree.len();
+        if self.walk_earned < self.walk_price.unwrap_or(len) {
+            self.walk_price = self.walk_price.or(Some(len));
             return;
         }
-        let checked = tree.validate();
-        debug_assert_eq!(checked, Ok(()), "index {} of namespace {}", at.1.0, at.0.0);
+        if len <= self.walk_earned {
+            let checked = tree.validate();
+            debug_assert_eq!(checked, Ok(()), "index {} of namespace {}", at.1.0, at.0.0);
+            self.walks += 1;
+        }
         self.walk_at = Some(at);
         self.walk_earned = 0;
-        self.walks += 1;
+        self.walk_price = None;
+    }
+
+    /// A fault in an attached tree, for the suites of what walks it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn idx_plant_fault(&mut self, ns: NsId, id: IndexId) {
+        if let Some(tree) = self.idx_sidecar_tree_mut(ns, id) {
+            tree.plant_fault();
+        }
     }
 
     /// Trees the debug build's MAINTAIN walk has read, all sound.
@@ -762,6 +777,40 @@ mod tests {
         assert_eq!(ks.trees.marked_stores(), 0, "no key died before the last spare");
     }
 
+    /// The debug build's walk names the fault of the tree whose turn it is.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_walk_names_a_planted_fault() {
+        let mut ks = indexed(&[2, 4]);
+        for id in [2, 4] {
+            fill(&mut ks, NsId(0), IndexId(id), 0..100);
+        }
+        for _ in 0..8 {
+            tick(&mut ks, 0);
+        }
+        assert!(ks.idx_walks() >= 2, "VACUOUS: the walk read no tree");
+        ks.idx_plant_fault(NsId(0), IndexId(4));
+        let walks = core::panic::AssertUnwindSafe(|| (0..8).for_each(|_| _ = tick(&mut ks, 0)));
+        let caught = std::panic::catch_unwind(walks).expect_err("the fault was not reported");
+        let said = caught.downcast_ref::<String>().map_or("", String::as_str);
+        assert!(said.contains("index 4 of namespace 0"), "{said}");
+    }
+
+    /// A tree that grows as fast as the walk earns holds no other tree's
+    /// turn back.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_growing_tree_holds_no_walk_back() {
+        let mut ks = indexed(&[2, 4]);
+        fill(&mut ks, NsId(0), IndexId(4), 0..10);
+        fill(&mut ks, NsId(0), IndexId(2), 0..1_000);
+        for at in 0..500 {
+            fill(&mut ks, NsId(0), IndexId(2), 1_000 + at * 64..1_000 + (at + 1) * 64);
+            tick(&mut ks, 0);
+        }
+        assert!(ks.idx_walks() >= 4, "{} walks", ks.idx_walks());
+    }
+
     /// Spares under a live last chunk mark nothing and no tick frees one;
     /// the next draws take them, and the last block's leaving marks the tree.
     #[test]
@@ -848,6 +897,6 @@ mod tests {
         assert!(marked > 100, "VACUOUS: marked at {marked} steps");
         assert!(refused > 10, "VACUOUS: {refused} draws refused");
         #[cfg(debug_assertions)]
-        assert!(ks.idx_walks() > 100, "VACUOUS: {} debug walks", ks.idx_walks());
+        assert!(ks.idx_walks() > 50, "VACUOUS: {} debug walks", ks.idx_walks());
     }
 }

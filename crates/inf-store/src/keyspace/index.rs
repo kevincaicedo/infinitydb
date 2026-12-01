@@ -480,7 +480,7 @@ mod tests {
                     fill(&mut ks, ns, 1_000);
                     let got = next(&ks, ns, &mut cursor);
                     let first = Some(1_000);
-                    assert_eq!(got, first, "{site} of {ns:?}, round {round}: past the resume");
+                    assert_eq!(got, first, "{site}, {ns:?}, {round}: the first past the resume");
                     empty(&mut ks, ns);
                 }
             }
