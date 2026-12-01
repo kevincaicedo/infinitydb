@@ -13,7 +13,7 @@
 //!             crc: CRC32C(magic · payload_len · payload): u32 LE
 //! ```
 //!
-//! Crash consistency: [`write_envelope`] stages the full envelope in the
+//! Crash consistency: `write_envelope` stages the full envelope in the
 //! staging file, fdatasyncs it, renames it over the committed file, and
 //! dir-fsyncs — a reader sees either the old envelope or the new one,
 //! never a blend. Staging debris from a crash mid-protocol is removed by
@@ -101,7 +101,7 @@ pub fn read_meta<F: SegmentFs>(fs: &F, dir: &Path) -> io::Result<Option<Vec<u8>>
 /// # Errors
 /// Any step's I/O failure, unchanged. `InvalidInput` when `payload`
 /// exceeds the `u32` length field.
-pub fn write_envelope<F: SegmentFs>(
+pub(crate) fn write_envelope<F: SegmentFs>(
     fs: &F,
     dir: &Path,
     staging_name: &str,
