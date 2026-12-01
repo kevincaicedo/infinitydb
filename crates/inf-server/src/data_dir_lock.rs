@@ -128,7 +128,7 @@ impl fmt::Display for DataDirLockError {
             DataDirLockError::DirectoryReplaced { path, names } => write!(
                 f,
                 "{}: the path names {} since this boot locked the data directory (ADR-0222 D1); \
-                 nothing of the log was read or changed (fail-stop)",
+                 nothing of the log was read or changed by this cell (fail-stop)",
                 path.display(),
                 match names {
                     PathNames::Nothing => "no directory",
@@ -551,8 +551,11 @@ mod tests {
         assert_eq!(living(b"a) Z\n", b"7 (a) Z) S 1 7"), "held by pid 7 (a) Z)");
         assert_eq!(living(b"\xff\n", b"7 (\xff) D 1 7"), r"held by pid 7 (\xff)");
         assert_eq!(living(b"a\nb\n", b"7 (a\\nb) R 1 7"), r"held by pid 7 (a\nb)");
-        let ended = living(b"infinityd\n", b"7 (infinityd) Z 1 7");
-        assert!(ended.starts_with("held by pid 7 (infinityd), ended and not reaped"), "{ended}");
+        for ended in [b"7 (infinityd) Z 1 7", b"7 (infinityd) X 1 7"] {
+            let ended = living(b"infinityd\n", ended);
+            let said = "held by pid 7 (infinityd), ended and not reaped";
+            assert!(ended.starts_with(said), "{ended}");
+        }
         let gone = MINE.replace("READ 7", "WRITE 8");
         let gone = holder_of("gone", &gone, b"", b"").expect("held");
         assert_eq!(gone, LockHolder { pid: 8, process: HolderProcess::NotShown });
