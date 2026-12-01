@@ -78,7 +78,8 @@ pub(crate) fn tier_round_bytes(view: &TierOpView<'_>) -> StableBytes {
 /// no writer to race while an op is in flight, and the allocation never
 /// moves. At most one fill slice is in flight per cell (`SegmentRotor`
 /// hands out the next only after the previous `LogWritten`), and the box
-/// outlives every op because the cell outlives its durable plane.
+/// outlives every op: a clean stop's `CellLoop::release` leaves the plane
+/// to the process's end while one is in the ring.
 pub(crate) fn zero_window(window: &AlignedBox, len: u32) -> StableBytes {
     let bytes = &window.bytes()[..len as usize];
     // SAFETY: per the window argument above — the pointee is immutable,
