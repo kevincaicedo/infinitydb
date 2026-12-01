@@ -73,6 +73,7 @@ fn pinned(hold: OwnerHold) -> UringDriver {
 /// Held where this file starts a child, and by a test that reads "free at once":
 /// a child has a copy of each descriptor, so of each lock, until it execs.
 fn no_child_starts() -> MutexGuard<'static, ()> {
+    // nextest-in-process: a spawn race between the threads of one test process
     static STARTS: Mutex<()> = Mutex::new(());
     STARTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -303,7 +304,7 @@ fn nothing_of_a_killed_owners_ring_lands_once_the_directory_is_locked() {
         dead_owner(Path::new(dir), frames.parse().expect("frames"));
     }
     let dir = fresh_dir("killed");
-    let on = file_system_of(&open_directory(&dir).expect("open")).expect("fstatfs");
+    let on = file_system_of(&open_directory(&dir).expect("open")).expect("its type");
     if on == FileSystem::Tmpfs {
         return vacuous("no device is under a tmpfs scratch directory");
     }

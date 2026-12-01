@@ -12382,6 +12382,26 @@ printf '// nextest-alone: 2 s. A test no binary compiles.\n#[test]\nfn lost() {}
     >"$NC_DIR/crates/fx/tests/orphan/lost.rs"
 expect_red_because "nextest-config: a run-alone marker in a file no binary compiles is red" \
     "lost.rs:1: a .nextest-alone:. marker in a file no test binary compiles" ncfg "$NC_DIR"
+nc_typed() {
+    nc_tree
+    mkdir -p "$NC_DIR/crates/inf-runtime/src" "$NC_DIR/crates/inf-runtime/tests"
+    nc_sub "$NC_DIR/Cargo.toml" '"bins/fxd"]' '"bins/fxd", "crates/inf-runtime"]'
+    printf '[package]\nname = "inf-runtime"\nversion = "0.0.0"\nedition = "2021"\n' \
+        >"$NC_DIR/crates/inf-runtime/Cargo.toml"
+    echo 'pub mod hold;' >"$NC_DIR/crates/inf-runtime/src/lib.rs"
+    printf 'let read: libc::statfs;\nlibc::fstatfs(fd, &mut read);\n%s' "${1:-}" \
+        >"$NC_DIR/crates/inf-runtime/src/hold.rs"
+    echo '#[test] fn t() {}' >"$NC_DIR/crates/inf-runtime/tests/t.rs"
+}
+nc_typed
+expect green "nextest-config: a library's counted reads of a file system's type are green" \
+    ncfg "$NC_DIR"
+nc_typed $'libc::statfs(path, &mut read);\n'
+expect_red_because "nextest-config: one read of a file system past its row is red (canary)" \
+    "hold.rs: 3 line(s) name .statfs., and its row of TYPE_READS says 2" ncfg "$NC_DIR"
+nc_typed $'read.f_bfree\n'
+expect_red_because "nextest-config: free space in a file that may read a type is red" \
+    "hold.rs:3: reads .f_bfree. in a library integration tests link" ncfg "$NC_DIR"
 for nc_word in statfs f_bavail f_bfree; do
     nc_tree
     printf 'fn free() -> &'"'"'static str { "%s" }\n' "$nc_word" >>"$NC_DIR/crates/fx/tests/b.rs"
