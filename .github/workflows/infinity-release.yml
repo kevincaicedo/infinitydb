@@ -255,6 +255,9 @@ jobs:
               The profile ships in the repository at this tag, not in the tarballs: run from
               a checkout or download that file; `docs/deployment.md` explains it and the
               alternatives. The loopback bind keeps the unauthenticated port off other interfaces.
+              The node keeps its data in memory; a durable one adds `-v infinitydb-data:/data` before
+              the image and `--data-dir /data` after it, as a directory in the container's own layer
+              is refused.
             - Compat matrix: `docs/compat-matrix.md` (generated artifact, included in the tarballs)
             - Checksums: `SHA256SUMS`; SBOM: `infinitydb-${{ needs.meta.outputs.version }}.spdx.json`
 
