@@ -298,8 +298,8 @@ pub fn open_lock_at(directory: &File, name: &std::ffi::CStr) -> io::Result<File>
 mod tests {
     use super::*;
 
-    /// DRR §1's table by `f_type`: a wrong constant is a file system refused
-    /// or served against the rule.
+    /// Each file system by its `f_type`: a wrong constant is one refused or
+    /// served against the rule.
     #[test]
     fn each_file_system_of_the_table_is_read_by_its_own_type() {
         let table = [
