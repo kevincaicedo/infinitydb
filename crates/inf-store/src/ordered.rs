@@ -1755,6 +1755,11 @@ pub(crate) mod tests {
             self.heap.walk().expect("a sound heap");
             assert_eq!(self.validate(), Ok(()), "a sound tree");
         }
+
+        /// An owned-only draw of an empty tree, which finds nothing owned.
+        pub(crate) fn draw_short(&mut self) {
+            assert!(self.leaves.alloc_owned(Leaf::new()).is_err(), "an empty tree owns nothing");
+        }
     }
 
     type FixedMap = OrderedMap<Fixed8, 16>;

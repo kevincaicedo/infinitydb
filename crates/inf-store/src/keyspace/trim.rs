@@ -87,8 +87,8 @@ impl Keyspace {
         budget - left
     }
 
-    /// One step of the next marked tree of `scope`, after the last one
-    /// trimmed: at most `budget` allocations, and what `spares` has left,
+    /// One step of the next marked tree of `scope`, after the last one a
+    /// tick trimmed: at most `budget` allocations, and what `spares` has left,
     /// which it spends.
     pub(super) fn trim_step(
         &mut self,
@@ -105,12 +105,16 @@ impl Keyspace {
         #[cfg(not(inf_canary_trim_unbounded))]
         debug_assert!(step <= budget, "a step frees at most its budget");
         spares.left = spares.left.saturating_sub(step);
-        self.trim_at = Some((ns, id));
+        // The turns are the tick's: a pass trims within its own scope, and a
+        // hand it moved would pass the other scopes' trees over.
+        if scope == TrimScope::Cell {
+            self.trim_at = Some((ns, id));
+        }
         self.trim_allocations += u64::from(step);
         TrimStep::Freed(step)
     }
 
-    /// The marked tree of `scope` that follows the last one trimmed, in
+    /// The marked tree of `scope` that follows the last one a tick trimmed, in
     /// namespace and index order, around. Zero marked stores is one load;
     /// else a load a store and a step a marked tree, at most
     /// `INDEXES_PER_NODE_MAX` of them.
@@ -278,13 +282,22 @@ mod tests {
     }
 
     fn cache(ks: &mut Keyspace, policy: EvictionPolicy, maxmemory: Option<u64>) {
+        named(ks, NsMode::Memory, Some(policy), maxmemory);
+    }
+
+    fn named(
+        ks: &mut Keyspace,
+        mode: NsMode,
+        policy: Option<EvictionPolicy>,
+        maxmemory: Option<u64>,
+    ) {
         let census = CapCensus::new(inf_foundation::CellId(0)).0;
         let spec = NsSpec {
             id: CACHE,
             name: b"cache".to_vec(),
-            mode: NsMode::Memory,
-            fsync: None,
-            policy: Some(policy),
+            mode,
+            fsync: (mode == NsMode::Durable).then_some(FsyncClass::Always),
+            policy,
             maxmemory,
             tier: None,
         };
@@ -470,6 +483,31 @@ mod tests {
         drain(&mut ks);
     }
 
+    /// The turns are the tick's: passes of each scope between its steps move
+    /// none of them.
+    #[test]
+    fn a_pass_takes_no_turn_of_the_tick() {
+        let mut ks = indexed(&[2, 4]);
+        cache(&mut ks, EvictionPolicy::AllKeysRandom, Some(1));
+        declare(&mut ks, CACHE, IndexId(8));
+        let all = [(0, 2), (0, 4), (16, 8)].map(|(ns, id)| (NsId(ns), IndexId(id)));
+        for (ns, id) in all {
+            fill(&mut ks, ns, id, 0..40_000);
+        }
+        ks.flush_all(NOW);
+        for _ in 0..3 {
+            for at in all {
+                let turn = ks.trim_step(TrimScope::Cell, 1, &mut TrimAllowance::tick());
+                assert!(matches!(turn, TrimStep::Freed(1)));
+                assert_eq!(ks.trim_at, Some(at));
+                for scope in [TrimScope::Pool, TrimScope::Namespace(CACHE)] {
+                    let pass = ks.trim_step(scope, 1, &mut TrimAllowance::tick());
+                    assert!(matches!(pass, TrimStep::Freed(1)), "VACUOUS: {scope:?} {pass:?}");
+                }
+            }
+        }
+    }
+
     /// Under a node limit the write gate and the tick free the spares of the
     /// trees the hand's target counts before any key, whatever the policy; a
     /// budgeted namespace's are not theirs.
@@ -483,6 +521,8 @@ mod tests {
                 fill(&mut ks, NsId(0), IndexId(1), 0..20_000);
                 fill(&mut ks, CACHE, IndexId(2), 0..20_000);
                 ks.flush_all(NOW);
+                assert_eq!(self::tick(&mut ks, 1), 1, "the next turn is the namespace's tree");
+                let other = tree(&ks, CACHE, IndexId(2)).memory().total_bytes();
                 set_keys(&mut ks, NsId(0), 100);
                 let spares = tree(&ks, NsId(0), IndexId(1)).memory().total_bytes();
                 let limit = ks.pool_used_bytes() - spares / 2;
@@ -497,16 +537,102 @@ mod tests {
                 }
                 assert_eq!(ks.db(0).expect("db 0").len(), 100, "keys died with a tree marked");
                 assert!(tick || !ks.over_limit());
-                let stores: Vec<_> = ks
-                    .stores_by_ns()
-                    .filter(|(_, s, _)| s.idx.marked().count() > 0)
-                    .map(|(ns, ..)| ns)
-                    .collect();
-                assert!(stores.contains(&CACHE), "its spares are its own budget's");
-                assert!(stores.contains(&NsId(0)), "a pass stops at its target");
+                let left = tree(&ks, CACHE, IndexId(2)).memory().total_bytes();
+                assert_eq!(left, other, "its spares are its own budget's");
+                assert_eq!(ks.trees.marked_stores(), 2, "a pass stops at its target");
                 check_marks(&ks);
             }
         }
+    }
+
+    /// A named store with no budget of its own is the node's: its trees'
+    /// spares go before any key, as those of a durable namespace do.
+    #[test]
+    fn the_node_hand_frees_the_spares_of_every_store_it_counts() {
+        for mode in [NsMode::Memory, NsMode::Durable] {
+            for tick in [false, true] {
+                let mut ks = Keyspace::new(StoreConfig::default());
+                named(&mut ks, mode, None, None);
+                declare(&mut ks, CACHE, IndexId(1));
+                fill(&mut ks, CACHE, IndexId(1), 0..20_000);
+                ks.idx_sidecar_reset(CACHE, IndexId(1));
+                set_keys(&mut ks, NsId(0), 100);
+                let spares = tree(&ks, CACHE, IndexId(1)).memory().total_bytes();
+                let limit_bytes = ks.pool_used_bytes() - spares / 2;
+                let policy = EvictionPolicy::AllKeysRandom;
+                ks.set_pressure(PressureConfig { limit_bytes, policy, samples: 5 });
+                assert!(ks.over_limit(), "the spares count until freed");
+                if tick {
+                    let pass = evict_tick(&mut ks, 64);
+                    assert!((1..=16).contains(&pass.spares_freed), "{mode:?}: {pass:?}");
+                } else {
+                    assert_eq!(ks.free_for_write(NOW), Ok(()), "{mode:?}");
+                }
+                let keys = ks.db(0).expect("db 0").len();
+                assert_eq!(keys, 100, "{mode:?}: keys died with a tree marked");
+                assert_eq!(ks.trees.marked_stores(), 1, "a pass stops at its target");
+            }
+        }
+    }
+
+    /// A pass whose last evictions cover no step of a marked tree evicts
+    /// nothing: the last pop of a pool's second chunk frees its page too.
+    #[test]
+    fn a_pass_too_short_for_a_step_evicts_nothing() {
+        for of_namespace in [false, true] {
+            let mut ks = indexed(&[2]);
+            cache(&mut ks, EvictionPolicy::AllKeysRandom, Some(1 << 30));
+            declare(&mut ks, CACHE, IndexId(4));
+            let (ns, id) = if of_namespace { (CACHE, 4) } else { (NsId(0), 2) };
+            fill(&mut ks, ns, IndexId(id), 0..8_000);
+            ks.idx_sidecar_reset(ns, IndexId(id));
+            while tick(&mut ks, 1) == 1 {}
+            assert_eq!(ks.trees.marked_stores(), 1, "VACUOUS: no step is left");
+            set_keys(&mut ks, ns, 100);
+            let policy = EvictionPolicy::AllKeysRandom;
+            if of_namespace {
+                ks.ns_set_memory(b"cache", Some(policy), Some(1)).expect("a budget");
+            } else {
+                ks.set_pressure(PressureConfig { limit_bytes: 1, policy, samples: 5 });
+            }
+            let keys = |ks: &Keyspace| {
+                if of_namespace { ks.ns_store(ns) } else { ks.db(0) }.expect("store").len()
+            };
+            let pass = evict_tick(&mut ks, 1);
+            assert_eq!((pass.evicted, pass.spares_freed), (0, 0), "a step costs two");
+            assert_eq!(keys(&ks), 100, "a key died with a tree marked");
+            let pass = evict_tick(&mut ks, 3);
+            assert_eq!((pass.evicted, pass.spares_freed), (1, 2), "the step, then a key");
+        }
+    }
+
+    /// A tick's frees alone lift the write path's flag.
+    #[test]
+    fn a_tick_alone_lifts_the_pressure_it_freed() {
+        let mut ks = indexed(&[1]);
+        fill(&mut ks, NsId(0), IndexId(1), 0..20_000);
+        ks.flush_ns(NsId(0), NOW);
+        let limit_bytes = ks.pool_used_bytes() - 1;
+        let policy = EvictionPolicy::NoEviction;
+        ks.set_pressure(PressureConfig { limit_bytes, policy, samples: 5 });
+        assert!(ks.over_limit());
+        assert!(tick(&mut ks, u32::MAX) > 0);
+        assert!(!ks.over_limit(), "its frees brought the cell under its limit");
+    }
+
+    /// The shortfalls a tree counted outlive it.
+    #[test]
+    fn a_dropped_tree_keeps_its_shortfalls_counted() {
+        let mut ks = indexed(&[1, 2]);
+        for id in [IndexId(1), IndexId(2)] {
+            let tree = ks.idx_sidecar_tree_mut(NsId(0), id).expect("attached");
+            tree.unguarded().draw_short();
+        }
+        assert_eq!(ks.idx_backing().reserve_short, 2);
+        ks.idx_drop_finish(IndexId(1)).expect("declared");
+        assert_eq!(ks.idx_backing().reserve_short, 2, "a dropped tree's and a live one's");
+        ks.idx_drop_finish(IndexId(2)).expect("declared");
+        assert_eq!(ks.idx_backing().reserve_short, 2, "two dropped trees'");
     }
 
     /// The same for a namespace's own budget, which counts its trees alone.

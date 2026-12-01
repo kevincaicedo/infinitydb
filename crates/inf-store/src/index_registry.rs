@@ -714,6 +714,15 @@ const _: () = assert!(INDEX_KEY_ENCODING_VERSION == 1);
 mod tests {
     use super::*;
 
+    impl IndexTree {
+        pub(crate) fn draw_short(&mut self) {
+            match &mut self.0 {
+                TreeScheme::Fixed8(map) => map.draw_short(),
+                TreeScheme::Var(map) => map.draw_short(),
+            }
+        }
+    }
+
     fn spec(id: u32, ns: u32, name: &[u8], state: IndexState) -> IndexSpec {
         IndexSpec {
             id: IndexId(id),

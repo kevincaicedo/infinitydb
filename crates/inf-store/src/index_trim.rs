@@ -192,3 +192,15 @@ impl Drop for MarkedTree {
         counts.reserve_shorts.set(counts.reserve_shorts.get() + self.tree.reserve_shorts());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl MarkedTree {
+        /// The tree past its guard: the caller changes no mark.
+        pub(crate) fn unguarded(&mut self) -> &mut IndexTree {
+            &mut self.tree
+        }
+    }
+}
