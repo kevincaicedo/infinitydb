@@ -2,7 +2,7 @@
     clippy::disallowed_methods,
     reason = "bench target: the wall clock is the instrument, not cell code"
 )]
-//! Ordered-map budget bench (§4.1): point probe, range `next()`, the
+//! Ordered-map budget bench: point probe, range `next()`, the
 //! leaf-fanout 32-vs-64 A/B and the SIMD-vs-scalar leaf-search A/B over
 //! fixed keys; insert, probe, `next` and remove over string keys of one
 //! length, of mixed lengths, sharing a run, and one value under many
