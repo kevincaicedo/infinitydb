@@ -70,15 +70,60 @@ impl<Image, File: SegmentFile> Queued<Image, File> {
         Synced(self.image)
     }
 
-    /// The barrier failed: nothing about what it was asked over is known.
-    pub(super) fn failed(self) -> Image {
-        self.image
-    }
-
     /// The canaries': a failed barrier's image, as if it had landed.
     #[cfg(any(inf_canary_swap_dir_believed, inf_canary_swap_stage_believed))]
     pub(super) fn believed(self) -> Synced<Image> {
         Synced(self.image)
+    }
+
+    /// The canary's: a failed barrier's image, for the same barrier again.
+    #[cfg(inf_canary_swap_retry_believed)]
+    pub(super) fn unproven(self) -> Image {
+        self.image
+    }
+}
+
+// A barrier that failed proves nothing about what it was asked over, then or
+// asked again, so it gives back no image that waits behind it: a retry's own
+// barrier is asked over what was made anew (ADR-0221 D4).
+
+impl<File> Queued<PendingImage, File> {
+    /// The `.ick`'s name may be lost: what its attempt leaves.
+    pub(super) fn failed(self) -> AbandonedImage {
+        self.image.abandoned()
+    }
+}
+
+impl<File> Queued<StagedImage, File> {
+    /// `MANIFEST.new`'s bytes may be lost: the image as the gate covered it.
+    pub(super) fn failed(self) -> CoveredImage {
+        self.image.0
+    }
+}
+
+impl<File> Queued<RenamedImage, File> {
+    /// The MANIFEST's rename may be lost: the image as the gate covered it.
+    pub(super) fn failed(self) -> CoveredImage {
+        self.image.0
+    }
+}
+
+/// One whose name its directory's barrier did not cover: no MANIFEST may name
+/// it, and its marker is the next attempt's.
+#[derive(Debug)]
+pub(crate) struct AbandonedImage {
+    id: u64,
+    begin: Lsn,
+}
+
+impl AbandonedImage {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The begin marker's position, for the next attempt.
+    pub(crate) fn begin(&self) -> Lsn {
+        self.begin
     }
 }
 
@@ -107,9 +152,9 @@ impl PendingImage {
         self.0.id
     }
 
-    /// The begin marker's position: an abandoned attempt's, for the next.
-    pub(crate) fn begin(&self) -> Lsn {
-        self.0.begin
+    /// What is left of it once nothing will name it.
+    pub(super) fn abandoned(self) -> AbandonedImage {
+        AbandonedImage { id: self.0.id, begin: self.0.begin }
     }
 }
 
@@ -174,13 +219,6 @@ impl CoveredImage {
     }
 }
 
-impl StagedImage {
-    /// Staged anew: the image as the gate covered it.
-    pub(super) fn covered(self) -> CoveredImage {
-        self.0
-    }
-}
-
 impl Synced<StagedImage> {
     /// Its durable MANIFEST is renamed.
     pub(super) fn renamed(self) -> RenamedImage {
@@ -190,13 +228,6 @@ impl Synced<StagedImage> {
     /// The rename failed.
     pub(super) fn covered(self) -> CoveredImage {
         self.0.0
-    }
-}
-
-impl RenamedImage {
-    /// Staged anew: the image as the gate covered it.
-    pub(super) fn covered(self) -> CoveredImage {
-        self.0
     }
 }
 

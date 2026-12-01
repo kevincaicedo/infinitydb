@@ -29,7 +29,7 @@ use crate::durable::{DurableThrough, ImageEnd};
 
 mod image;
 
-pub(crate) use image::{CoveredImage, Landed, NamedImage, PendingImage};
+pub(crate) use image::{AbandonedImage, CoveredImage, Landed, NamedImage, PendingImage};
 use image::{Queued, RenamedIck, RenamedImage, StagedImage, Synced};
 
 /// Entries pulled from the store per walk call: keeps the byte-budget
@@ -904,7 +904,7 @@ pub(crate) struct ManifestCell<F: SegmentFs> {
     /// The canary's: an image a refused open abandoned, for the driver to
     /// hand back.
     #[cfg(inf_canary_ckpt_open_abandons)]
-    pub open_abandoned: Option<PendingImage>,
+    pub open_abandoned: Option<AbandonedImage>,
 }
 
 impl<F: SegmentFs> ManifestCell<F> {
@@ -1018,18 +1018,20 @@ impl<F: SegmentFs> ManifestCell<F> {
     /// failed fsync may mark its pages clean, so the next answer proves
     /// nothing. The image is abandoned and answered, what began it and its
     /// marker the caller's to hand back (ADR-0221 D4).
-    pub fn on_sync_error(&mut self, errno: i32) -> Option<PendingImage> {
+    pub fn on_sync_error(&mut self, errno: i32) -> Option<AbandonedImage> {
         self.stats.aborted += 1;
-        let slices = RETRY_BACKOFF_SLICES;
         match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
+            // Canary: the failed barrier is asked again.
+            #[cfg(inf_canary_swap_retry_believed)]
             SwapPhase::IckDirQueued(queued) => {
-                let image = queued.failed();
-                // Canary: the failed barrier is asked again.
-                if cfg!(inf_canary_swap_retry_believed) {
-                    self.phase = SwapPhase::IckDirOwed { image, slices };
-                    return None;
-                }
-                Some(self.abandon(image, &format!("its directory's barrier, errno {errno}")))
+                let image = queued.unproven();
+                self.phase = SwapPhase::IckDirOwed { image, slices: RETRY_BACKOFF_SLICES };
+                None
+            }
+            #[cfg(not(inf_canary_swap_retry_believed))]
+            SwapPhase::IckDirQueued(queued) => {
+                let why = format!("its directory's barrier, errno {errno}");
+                Some(self.abandon(queued.failed(), &why))
             }
             // Canary: the failed sync of the staged MANIFEST is believed.
             #[cfg(inf_canary_swap_stage_believed)]
@@ -1044,9 +1046,9 @@ impl<F: SegmentFs> ManifestCell<F> {
                 None
             }
             #[cfg(not(inf_canary_swap_stage_believed))]
-            SwapPhase::StageQueued(queued) => self.staged_anew(queued.failed().covered(), errno),
+            SwapPhase::StageQueued(queued) => self.staged_anew(queued.failed(), errno),
             #[cfg(not(inf_canary_swap_dir_believed))]
-            SwapPhase::DirQueued(queued) => self.staged_anew(queued.failed().covered(), errno),
+            SwapPhase::DirQueued(queued) => self.staged_anew(queued.failed(), errno),
             SwapPhase::Backoff { .. }
             | SwapPhase::Idle
             | SwapPhase::IckDirOwed { .. }
@@ -1060,7 +1062,7 @@ impl<F: SegmentFs> ManifestCell<F> {
 
     /// A barrier behind the gate failed: the covered image is staged, renamed
     /// and synced anew after its back-off.
-    fn staged_anew(&mut self, image: CoveredImage, errno: i32) -> Option<PendingImage> {
+    fn staged_anew(&mut self, image: CoveredImage, errno: i32) -> Option<AbandonedImage> {
         eprintln!(
             "cell {}: MANIFEST-swap barrier failed (errno {errno}; old recovery unit kept, staged \
              anew after backoff)",
@@ -1072,7 +1074,7 @@ impl<F: SegmentFs> ManifestCell<F> {
 
     /// The machine is idle again, and the `.ick` joins the unlink queue: no
     /// MANIFEST can name it.
-    fn abandon(&mut self, image: PendingImage, why: &str) -> PendingImage {
+    fn abandon(&mut self, image: AbandonedImage, why: &str) -> AbandonedImage {
         eprintln!(
             "cell {}: checkpoint {} abandoned at {why} (old recovery unit kept)",
             self.cell,
@@ -1160,7 +1162,7 @@ impl<F: SegmentFs> ManifestCell<F> {
             #[cfg(inf_canary_ckpt_open_abandons)]
             Err(err) => {
                 self.stats.aborted += 1;
-                self.open_abandoned = Some(self.abandon(image, &err.to_string()));
+                self.open_abandoned = Some(self.abandon(image.abandoned(), &err.to_string()));
                 1
             }
             #[cfg(not(inf_canary_ckpt_open_abandons))]
