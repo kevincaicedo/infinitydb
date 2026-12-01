@@ -102,7 +102,7 @@ pub use inf_log::{
     CkptConfig, DEFAULT_FUA_MAX_FRAME_BYTES, DEFAULT_MAX_FRAME_LEN, DEFAULT_RECYCLE_SLOTS,
     DEFAULT_SEGMENT_BYTES, FRAME_ALIGN, FramesInFlight, LogGeometry, LogGeometryError,
     MAX_FRAMES_IN_FLIGHT, PoolWaitBound, PreallocPolicy, SegmentConfig, SegmentIoMode,
-    StagingConfig, max_sealed_frame_bytes,
+    StagingConfig, least_segment_bytes, max_sealed_frame_bytes, max_staging_capacity_bytes,
 };
 pub use io_properties::{
     IO_PROPERTIES_FILE, IoProperties, IoPropertiesError, IoPropertiesSource, IoProvenance,

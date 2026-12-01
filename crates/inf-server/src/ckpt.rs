@@ -1,9 +1,9 @@
-//! Per-cell fuzzy-checkpoint driver state (M2-S10, ADR-0016): the phase
+//! Per-cell fuzzy-checkpoint driver state (M2-S10, ADR-0221 D10): the phase
 //! machine `DurableCell::ckpt_slice` advances in bounded MAINTAIN slices
 //! under the `GroupClass::Checkpoint` deficit. The owning cell walks its
 //! own stores (L1) with the resize-stable post-image cursor, streams
 //! sections through the S05 driver ops (never a blocking data write on the
-//! loop — ADR-0016 D4), and publishes `ckpt-N.ick.new → ckpt-N.ick` with
+//! loop — ADR-0221 D10), and publishes `ckpt-N.ick.new → ckpt-N.ick` with
 //! rename + dir-fsync once the completion fdatasync lands.
 //!
 //! Failure policy: a checkpoint I/O error **aborts the checkpoint**, never
@@ -21,9 +21,16 @@ use inf_foundation::KeyHashId;
 use inf_foundation::time::Nanos;
 use inf_log::ckpt::{ICK_BLOCK_ALIGN, ick_file_name, ick_staging_file_name, parse_ick_file_name};
 use inf_log::fs::{SegmentFile, SegmentFs};
-use inf_log::{CkptConfig, IckStream, Lsn, Manifest, SectionLease, SegmentId, StagedAt};
+use inf_log::{CkptConfig, IckStream, Lsn, SectionLease, SegmentId, StagedAt};
 use inf_runtime::{CompletionToken, TokenClass};
 use inf_store::Keyspace;
+
+use crate::durable::{DurableThrough, ImageEnd};
+
+mod image;
+
+pub(crate) use image::{AbandonedImage, CoveredImage, Landed, NamedImage, PendingImage};
+use image::{Queued, RenamedIck, RenamedImage, StagedImage, Synced};
 
 /// Entries pulled from the store per walk call: keeps the byte-budget
 /// overshoot bounded by one call's emissions (the staging buffer absorbs
@@ -31,8 +38,8 @@ use inf_store::Keyspace;
 pub(crate) const SCAN_CHUNK_ENTRIES: usize = 32;
 
 /// Where a checkpoint stands. One checkpoint in flight per cell, ever;
-/// triggers during a walk latch `requested`, they never stack (ADR-0016
-/// D7).
+/// triggers during a walk latch `requested`, they never stack (ADR-0221
+/// D13).
 pub(crate) enum CkptPhase<File: SegmentFile> {
     Idle,
     /// The `ckpt-begin` marker is staged; its LSN resolves when LOG seals
@@ -49,6 +56,51 @@ pub(crate) enum CkptPhase<File: SegmentFile> {
     Stream(Box<Streaming<File>>),
 }
 
+/// How far a stream's end has come. Every state past the footer's push holds
+/// the image's end, so no finished image is without one (ADR-0221 D1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Finish {
+    /// Sections are still pushed.
+    Streaming,
+    /// The footer is pushed, once every phase emitted its last.
+    Footer(ImageEnd),
+    /// The completion fdatasync is in flight.
+    Syncing(ImageEnd),
+    /// It landed: the `.ick.new` is whole and durable.
+    Synced(ImageEnd),
+}
+
+/// The log's sync the footer asked for, from its push to the image's end
+/// durable: the interval the swap's own barriers overlap (ADR-0221 D2). An
+/// attempt that ends keeps its interval, to its end durable or to the next
+/// footer, whichever is first: its sync was asked and is counted.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EndSync {
+    owed: Option<(ImageEnd, Nanos)>,
+    ns_sum: u64,
+}
+
+impl EndSync {
+    pub fn pushed(&mut self, end: ImageEnd, now: Nanos) {
+        if let Some((_, pushed)) = self.owed.replace((end, now)) {
+            self.ns_sum += now.saturating_sub(pushed).0;
+        }
+    }
+
+    /// Read once a MAINTAIN, the resolution of the sum.
+    pub fn observed(&mut self, durable: Option<DurableThrough>, now: Nanos) {
+        let Some((end, pushed)) = self.owed else { return };
+        if durable.is_some_and(|durable| end.covered_by(durable)) {
+            self.ns_sum += now.saturating_sub(pushed).0;
+            self.owed = None;
+        }
+    }
+
+    pub fn ns_sum(&self) -> u64 {
+        self.ns_sum
+    }
+}
+
 /// Active streaming state. Boxed: it exists only while a checkpoint runs,
 /// and moving the box never moves the `IckStream` buffers' heap storage
 /// (the `StableBytes` custody argument — `log_bytes.rs`).
@@ -56,7 +108,7 @@ pub(crate) struct Streaming<File: SegmentFile> {
     pub id: u64,
     pub begin_lsn: Lsn,
     /// Pacing base (injected clock): the walk may have streamed at most
-    /// `stream_bytes_per_sec × elapsed` by any instant (ADR-0017).
+    /// `stream_bytes_per_sec × elapsed` by any instant (ADR-0221 D11).
     pub opened_at: inf_foundation::time::Nanos,
     /// Record bytes streamed so far (the pacing numerator).
     pub streamed_bytes: u64,
@@ -103,9 +155,10 @@ pub(crate) struct Streaming<File: SegmentFile> {
     pub sidecar_emitted: u64,
     /// Every plan entry emitted or abandoned — the footer may stage.
     pub sidecar_done: bool,
-    pub footer_staged: bool,
-    pub sync_issued: bool,
-    pub sync_done: bool,
+    pub finish: Finish,
+    /// The canary's end: the last durable seq at the walk's end.
+    #[cfg(inf_canary_ckpt_end_at_images)]
+    pub images_end: Option<ImageEnd>,
     /// The queued driver write's lease (at most one — the stream enforces
     /// it; released in the REAP arm).
     pub in_flight: Option<SectionLease>,
@@ -117,7 +170,7 @@ pub(crate) struct Streaming<File: SegmentFile> {
 pub struct CkptStats {
     pub completed: u64,
     pub aborted: u64,
-    /// The last published checkpoint's id (0 before the first).
+    /// The last checkpoint whose name is durable (0 before the first).
     pub last_id: u64,
     /// F-L03-04 witness (ADR-0057 A3): publications that walked some
     /// tiered table under an older checkpoint id — a leaked pin reused.
@@ -128,11 +181,18 @@ pub struct CkptStats {
     /// image). Zero unless a chunk sums past the bound — or the DST
     /// lowers the bound; its engagement witness.
     pub bound_splits: u64,
+    /// MAINTAIN slices that found a checkpoint due and no place for its
+    /// begin marker: the ring full, or no segment for the marker's frame
+    /// (ADR-0221 D3). The begin waits, and nothing is staged.
+    pub begins_unplaced: u64,
+    /// Attempts that began at the marker an ended attempt left (ADR-0221 D3).
+    pub marker_reuses: u64,
     /// 1 when the staging mode in force is `Buffered` (ADR-0088 D3 as
     /// amended) — the disclosed fallback, probed at boot or downgraded
     /// in-band (`io_mode_downgrades`, 0 or 1 per cell life).
     pub io_mode_buffered: u64,
     pub io_mode_downgrades: u64,
+    /// The same checkpoint's: when it was renamed, and its begin.
     pub last_unix_ms: u64,
     pub last_begin_lsn: u64,
     /// Live checkpoint-buffer domain bytes (0 when idle — L5).
@@ -218,11 +278,19 @@ pub enum CkptIoMode {
     Buffered,
 }
 
-/// MAINTAIN slices between a checkpoint abort and the next trigger
-/// (the manifest's `RETRY_BACKOFF_SLICES` shape): a persistent create or
-/// I/O fault otherwise re-fires the trigger every slice, staging one
-/// `CkptBegin` record into the log per attempt.
+/// MAINTAIN slices between a checkpoint's abort or abandon and the next
+/// trigger: a persistent create or I/O fault otherwise re-fires the trigger
+/// every slice.
 const ABORT_BACKOFF_SLICES: u32 = RETRY_BACKOFF_SLICES;
+
+/// The begin marker of an attempt that ended before its commit (ADR-0221 D3):
+/// the next attempt begins there and stages none, while no record follows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeptMarker {
+    begin_lsn: Lsn,
+    /// Records staged in this life through the marker.
+    records_through: u64,
+}
 
 pub(crate) struct CkptCell<F: SegmentFs> {
     pub cfg: CkptConfig,
@@ -243,15 +311,15 @@ pub(crate) struct CkptCell<F: SegmentFs> {
     /// answered by the retry instead of hanging until the bytes trigger.
     serving_request: bool,
     /// Latest `INF.CKPT` request epoch seen (M2-S20) — recorded at
-    /// request, consumed into `epoch_in_flight` when the begin marker
-    /// stages, published to the control board at the MANIFEST commit.
+    /// request, consumed into `epoch_in_flight` when an attempt begins,
+    /// published to the control board at the MANIFEST commit.
     pub req_epoch: u64,
     pub epoch_in_flight: u64,
     /// `CommitStats::frame_bytes_queued` — on-disk frame bytes, header,
     /// trailer and v3 padding included (ADR-0088 D4; ADR-0086 D3's
     /// obligation) — at the last completed checkpoint's **begin**: the
     /// bytes-since trigger base. Begin, not publish: a paced walk
-    /// (ADR-0017) can lag a write burst by a full dataset, and rebasing
+    /// (ADR-0221 D11) can lag a write burst by a full dataset, and rebasing
     /// at publish would let everything staged mid-walk escape the
     /// trigger — an unbounded retained log if writes then quiesce.
     pub bytes_at_last: u64,
@@ -262,12 +330,22 @@ pub(crate) struct CkptCell<F: SegmentFs> {
     /// (recovery is bound by record count, ADR-0088 D4).
     pub records_at_last: u64,
     pub records_at_begin: u64,
+    /// The canary's end: the seq of the marker the attempt began at.
+    #[cfg(inf_canary_ckpt_begin_gate)]
+    pub marker_seq: u64,
+    /// Footers pushed: the canary's engagement, as none asks for a sync.
+    #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
+    pub footers: u64,
+    /// The marker an ended attempt left to the next. A commit spends its
+    /// own; a life's first attempt stages one.
+    kept_marker: Option<KeptMarker>,
     /// The derived interval in force (`CkptConfig::derive_interval` of
     /// the last checkpoint's bytes; the floor before the first).
     pub interval_bytes: u64,
     pub phase: CkptPhase<F::File>,
     /// The pending block's budget wait (ADR-0178 D5).
     pub block_wait: BlockWait,
+    pub end_sync: EndSync,
     stats: CkptStats,
 }
 
@@ -304,9 +382,15 @@ impl<F: SegmentFs> CkptCell<F> {
             bytes_at_begin: 0,
             records_at_last: 0,
             records_at_begin: 0,
+            #[cfg(inf_canary_ckpt_begin_gate)]
+            marker_seq: 0,
+            #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
+            footers: 0,
+            kept_marker: None,
             interval_bytes: cfg.derive_interval(0),
             phase: CkptPhase::Idle,
             block_wait: BlockWait::default(),
+            end_sync: EndSync::default(),
             stats: CkptStats::default(),
         })
     }
@@ -455,91 +539,164 @@ impl<F: SegmentFs> CkptCell<F> {
             sidecar_cursor: inf_store::OrderedCursor::from_start(),
             sidecar_emitted: 0,
             sidecar_done: false,
-            footer_staged: false,
-            sync_issued: false,
-            sync_done: false,
+            finish: Finish::Streaming,
+            #[cfg(inf_canary_ckpt_end_at_images)]
+            images_end: None,
             in_flight: Some(lease),
             write_seq: 0,
         }));
         Ok(())
     }
 
-    /// Publishes a finished checkpoint: **rename only** — barrier-free on
-    /// the loop. The ckpt-dir fsync that makes the name durable rides the
-    /// `ManifestCell` swap machine through the driver (M2-S12, ADR-0017);
-    /// until it lands, the file is footer-complete either way (a crash
-    /// resolves via the old manifest, the un-named `.ick` is GC'd). The
-    /// interval trigger re-bases to the *begin-time* staging total (field
-    /// docs on `bytes_at_last`).
-    ///
-    /// # Errors
-    /// Rename failure — the caller aborts (the `.new` file stays an
-    /// orphan; the old checkpoint remains the valid one).
-    pub fn publish(&mut self, st: Box<Streaming<F::File>>, unix_now_ms: u64) -> io::Result<()> {
-        // Release asserts (M2.5-S13): publishing an `.ick` whose bytes are
-        // not fsync-durable would let the MANIFEST name a short/torn
-        // recovery unit — silent durable corruption. Per-checkpoint, free.
-        assert!(st.sync_done, "publish before the completion fdatasync landed");
-        assert!(st.in_flight.is_none(), "publish with a section write still in flight");
-        let id = st.id;
-        let begin = st.begin_lsn;
-        let ick_bytes = st.stream.file_bytes();
-        let padding = st.stream.padding_bytes();
-        let bound_splits = st.bound_splits;
-        drop(st); // closes the fd before rename (write handle no longer needed)
-        self.fs
-            .rename(&self.dir.join(ick_staging_file_name(id)), &self.dir.join(ick_file_name(id)))?;
-        self.next_id = id + 1;
-        self.bytes_at_last = self.bytes_at_begin;
-        self.records_at_last = self.records_at_begin;
-        self.stats.bytes_total += ick_bytes;
-        self.stats.bytes_last = ick_bytes;
-        self.stats.padding_bytes += padding;
-        // The next interval is derived from what this checkpoint actually
-        // wrote (ADR-0088 D4): the file's size is the measurement.
-        self.rederive_interval(ick_bytes);
-        self.stats.completed += 1;
-        self.stats.last_id = id;
-        self.stats.bound_splits += bound_splits;
-        self.serving_request = false;
-        self.stats.last_unix_ms = unix_now_ms;
-        self.stats.last_begin_lsn = begin.to_u64();
-        self.phase = CkptPhase::Idle;
-        Ok(())
+    /// Canary: whether a stream's footer is still to be pushed.
+    #[cfg(inf_canary_stage_past_footer)]
+    pub fn walks(&self) -> bool {
+        matches!(&self.phase, CkptPhase::Stream(stream) if stream.finish == Finish::Streaming)
     }
 
-    /// Aborts the in-progress checkpoint (I/O error path): the `.new`
-    /// orphan is removed best-effort, the buffers are freed, the trigger
-    /// state is untouched — the next trigger simply starts checkpoint
-    /// `id + 1`. Never a process fail-stop (module docs).
-    pub fn abort(&mut self, what: &str, detail: &str) {
-        let id = match &self.phase {
-            CkptPhase::Idle => None,
-            CkptPhase::AwaitBeginLsn { id, .. } | CkptPhase::Begun { id, .. } => Some(*id),
-            CkptPhase::Stream(st) => Some(st.id),
-        };
-        if let Some(id) = id {
-            eprintln!("cell {}: checkpoint {id} aborted at {what}: {detail}", self.cell);
-            self.phase = CkptPhase::Idle; // drops the stream + fd first
-            self.block_wait.ended();
-            let _ = self.fs.remove_file(&self.dir.join(ick_staging_file_name(id)));
-            self.next_id = id + 1;
-            self.stats.aborted += 1;
-            self.backoff_slices = ABORT_BACKOFF_SLICES;
-            // N15: a manual request the aborted checkpoint was serving
-            // survives it — the retry answers `INF.CKPT WAIT`.
-            if self.serving_request {
-                self.serving_request = false;
-                self.requested = true;
-            }
+    /// The stream is whole and durable: its publication is owed.
+    pub fn finished(&self) -> bool {
+        match &self.phase {
+            CkptPhase::Stream(st) => matches!(st.finish, Finish::Synced(_)),
+            CkptPhase::Idle | CkptPhase::AwaitBeginLsn { .. } | CkptPhase::Begun { .. } => false,
         }
     }
 
-    /// The begin marker is staging: the manual latch is consumed into the
-    /// checkpoint in flight (an abort hands it back — N15).
+    /// Publishes the finished stream, where one stands: **rename only** —
+    /// barrier-free on the loop, the phase live until it succeeds, so a
+    /// refused rename is an abort like any other (the `.new` removed, the
+    /// cause handed back). The ckpt-dir fsync that makes the name durable
+    /// rides the `ManifestCell` swap machine through the driver; until it
+    /// lands the file is footer-complete either way (a crash resolves via
+    /// the old manifest, the un-named `.ick` is GC'd). The rename discharges
+    /// nothing of what began the attempt ([`Self::discharge`]).
+    pub fn publish(&mut self, unix_now_ms: u64) -> Option<PendingImage> {
+        let CkptPhase::Stream(st) = &self.phase else { return None };
+        let Finish::Synced(end) = st.finish else { return None };
+        // Release assert (M2.5-S13): publishing an `.ick` whose last write is
+        // in flight would let the MANIFEST name a short recovery unit — silent
+        // durable corruption. Per-checkpoint, free.
+        assert!(st.in_flight.is_none(), "publish with a section write still in flight");
+        let (id, begin) = (st.id, st.begin_lsn);
+        let (bytes, padding) = (st.stream.file_bytes(), st.stream.padding_bytes());
+        let bound_splits = st.bound_splits;
+        let staged = self.dir.join(ick_staging_file_name(id));
+        // Canary: the phase is Idle ahead of the rename, so its refusal is no
+        // abort.
+        #[cfg(inf_canary_ckpt_publish_idles)]
+        {
+            self.phase = CkptPhase::Idle;
+        }
+        if let Err(err) = self.fs.rename(&staged, &self.dir.join(ick_file_name(id))) {
+            self.abort("publish", &err.to_string());
+            return None;
+        }
+        self.phase = CkptPhase::Idle; // drops the stream + fd
+        self.next_id = id + 1;
+        self.stats.bytes_total += bytes;
+        self.stats.padding_bytes += padding;
+        self.stats.completed += 1;
+        self.stats.bound_splits += bound_splits;
+        let ick = RenamedIck { id, begin, end, bytes, unix_ms: unix_now_ms };
+        // Canary: the rename discharges.
+        #[cfg(inf_canary_ckpt_discharge_at_rename)]
+        self.discharge_through(ick);
+        Some(PendingImage::renamed(ick))
+    }
+
+    /// The attempt's `.ick` is durably named: what began it is discharged
+    /// (ADR-0221 D4). The request it served is answered by its commit, the
+    /// trigger's base is its begin, and it is the last checkpoint the gauges
+    /// name: an attempt that ends moves none of them.
+    pub fn discharge(&mut self, image: &NamedImage) {
+        // Canary: the rename discharged.
+        if cfg!(not(inf_canary_ckpt_discharge_at_rename)) {
+            self.discharge_through(image.ick());
+        }
+    }
+
+    /// The base moves to the marker's totals (field docs on `bytes_at_last`),
+    /// and the next interval is derived from what this checkpoint wrote
+    /// (ADR-0088 D4): the file's size is the measurement.
+    fn discharge_through(&mut self, ick: RenamedIck) {
+        self.serving_request = false;
+        self.bytes_at_last = self.bytes_at_begin;
+        self.records_at_last = self.records_at_begin;
+        self.stats.last_id = ick.id;
+        self.stats.last_unix_ms = ick.unix_ms;
+        self.stats.last_begin_lsn = ick.begin.to_u64();
+        self.stats.bytes_last = ick.bytes;
+        self.rederive_interval(ick.bytes);
+    }
+
+    /// An attempt ended before its name was durable (ADR-0221 D4): after the
+    /// back-off what began it begins the next, as the cause it was. A request
+    /// sets the latch again, its epoch kept, so the retry answers `INF.CKPT
+    /// WAIT`; an interval's base never moved, so it is due still and sets
+    /// none. A resolved marker is the next attempt's (D3).
+    pub fn hand_back(&mut self, begin_lsn: Option<Lsn>) {
+        self.backoff_slices = ABORT_BACKOFF_SLICES;
+        self.kept_marker = begin_lsn
+            .map(|begin_lsn| KeptMarker { begin_lsn, records_through: self.records_at_begin });
+        // Canary: whatever began it is handed back as a request.
+        if self.serving_request || cfg!(inf_canary_ckpt_abandon_requests) {
+            self.serving_request = false;
+            self.requested = true;
+        }
+    }
+
+    /// Aborts the in-progress checkpoint (I/O error path): the `.new`
+    /// orphan is removed best-effort, the buffers are freed, what began it is
+    /// handed back ([`Self::hand_back`]) — the next attempt is checkpoint
+    /// `id + 1`, at this one's marker while it is the log's last record.
+    /// Never a process fail-stop (module docs).
+    pub fn abort(&mut self, what: &str, detail: &str) {
+        let (id, begin_lsn) = match &self.phase {
+            CkptPhase::Idle => return,
+            // Unresolved: the marker's frame has not sealed.
+            CkptPhase::AwaitBeginLsn { id, .. } => (*id, None),
+            CkptPhase::Begun { id, begin_lsn } => (*id, Some(*begin_lsn)),
+            CkptPhase::Stream(st) => (st.id, Some(st.begin_lsn)),
+        };
+        eprintln!("cell {}: checkpoint {id} aborted at {what}: {detail}", self.cell);
+        self.phase = CkptPhase::Idle; // drops the stream + fd first
+        self.block_wait.ended();
+        let _ = self.fs.remove_file(&self.dir.join(ick_staging_file_name(id)));
+        self.next_id = id + 1;
+        self.stats.aborted += 1;
+        self.hand_back(begin_lsn);
+    }
+
+    /// Begins attempt `id` at the marker an ended attempt left, where it is
+    /// still the log's last record of the `records_total` staged: the
+    /// position is the same, so nothing is staged, and the bases at the begin
+    /// stay that marker's. `false` when there is none.
+    pub fn begin_at_kept_marker(&mut self, id: u64, records_total: u64) -> bool {
+        debug_assert!(matches!(self.phase, CkptPhase::Idle), "one attempt in flight");
+        let Some(kept) = self.kept_marker.take() else { return false };
+        // Canary: every attempt stages a marker of its own.
+        if cfg!(inf_canary_ckpt_marker_per_attempt) || kept.records_through != records_total {
+            return false;
+        }
+        debug_assert_eq!(kept.records_through, self.records_at_begin, "the bases are the marker's");
+        self.consume_request();
+        self.phase = CkptPhase::Begun { id, begin_lsn: kept.begin_lsn };
+        self.stats.marker_reuses += 1;
+        true
+    }
+
+    /// An attempt begins: the manual latch is consumed into it (an abort
+    /// hands it back — N15), and the epoch it satisfies is read (M2-S20):
+    /// one transition in flight, so a single value suffices.
     pub fn consume_request(&mut self) {
         self.serving_request = self.requested;
         self.requested = false;
+        self.epoch_in_flight = self.req_epoch;
+    }
+
+    /// A checkpoint is due and its marker has no place in this slice.
+    pub fn note_begin_unplaced(&mut self) {
+        self.stats.begins_unplaced += 1;
     }
 
     /// The publication `id` walked `behind` tiered tables under an older
@@ -619,16 +776,6 @@ pub(crate) fn ckpt_token(class: TokenClass, seq: u64) -> CompletionToken {
     CompletionToken::new(class, (seq & 0xFF_FFFF) as u32, (seq >> 24) as u32)
 }
 
-/// A published `.ick` awaiting its MANIFEST (M2-S11): the swap is gated on
-/// `begin_lsn ≤` the durability watermark, so the manifest never names a
-/// recovery unit whose begin marker might not be on disk (ADR-0016 D4's
-/// publication guard, decided in ADR-0017).
-#[derive(Copy, Clone, Debug)]
-pub(crate) struct PendingManifest {
-    pub ckpt_id: u64,
-    pub begin_lsn: Lsn,
-}
-
 /// Cumulative manifest/truncation gauges (S21 vocabulary, cell-local).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct ManifestStats {
@@ -637,11 +784,28 @@ pub struct ManifestStats {
     /// issued (metered under `IoClass::Checkpoint`, never deferred).
     pub bytes_written: u64,
     pub syncs_issued: u64,
-    /// Failed swaps (counted, old recovery unit kept — never fail-stop:
-    /// nothing was acked against the new manifest, ADR-0017).
+    /// Failed steps of a swap (counted, old recovery unit kept — never
+    /// fail-stop: nothing was acked against the new manifest, ADR-0221 D15).
     pub aborted: u64,
+    /// Images whose `.ick` directory's barrier failed (ADR-0221 D4).
+    pub abandoned: u64,
+    /// Named images the log was not yet durable through the end of, and their
+    /// waits on the injected clock, from the first MAINTAIN that finds the
+    /// named image uncovered to covered (ADR-0221 D6).
+    pub gate_waits: u64,
+    pub gate_wait_ns_max: u64,
+    pub gate_wait_ns_sum: u64,
     pub truncated_segments: u64,
     pub ick_orphans_removed: u64,
+}
+
+impl ManifestStats {
+    /// A named image is covered at `now`, having waited `since` then or not.
+    fn gate_waited(&mut self, since: Option<Nanos>, now: Nanos) {
+        let wait = since.map_or(0, |since| now.saturating_sub(since).0);
+        self.gate_wait_ns_max = self.gate_wait_ns_max.max(wait);
+        self.gate_wait_ns_sum += wait;
+    }
 }
 
 /// Per-slice cap on truncation/GC unlinks: MAINTAIN metadata ops stay
@@ -657,71 +821,58 @@ pub(crate) const MAX_UNLINKS_PER_SLICE: usize = 2;
 /// burst (L3).
 pub(crate) const MAX_TRUNC_PER_SLICE_ADAPTIVE: usize = 16;
 
-/// Where the recovery-unit transition stands (M2-S11/S12, ADR-0017).
-/// Every fsync-class step rides the driver (`TokenClass::ManifestSync`) —
-/// a device barrier on the loop is exactly the foreground stall the S12
-/// gate forbids; the loop performs only barrier-free metadata ops
-/// (create, page-cache write, rename, unlink). Blocking ops happen in
-/// MAINTAIN slices; REAP completions only flip phases.
-/// MAINTAIN slices between retry attempts of an aborted MANIFEST swap
-/// (M2-S20): bounds per-fault log lines and file ops while a persistent
-/// error lasts; one slice per loop iteration makes this milliseconds.
+/// MAINTAIN slices before a failed step of the swap is tried again: it bounds
+/// log lines and file operations while an error persists (ADR-0221 D4). One
+/// slice a loop iteration: milliseconds on a busy cell, and at most 6.4 s on
+/// a parked one, whose iterations the 100 ms park ceiling ends
+/// (`PARK_CEILING_MAX`). A stop's checkpoint takes that once for an attempt
+/// that ends; the stop's drain is bounded by `--shutdown-timeout-ms`, 10 s by
+/// default, so one ended attempt is inside it and a second is not.
 pub(crate) const RETRY_BACKOFF_SLICES: u32 = 64;
 
+/// Where the recovery-unit transition stands (ADR-0221 D4, D15). Every
+/// fsync-class step rides the driver (`TokenClass::ManifestSync`): a device
+/// barrier on the loop is the foreground stall the swap may not cause. The
+/// loop performs barrier-free metadata operations (create, page-cache write,
+/// rename, unlink), in MAINTAIN slices; REAP completions only flip phases.
+///
+/// Each phase holds the receipt its next step takes, so no step is resumed
+/// past a barrier that never landed.
 pub(crate) enum SwapPhase<File: SegmentFile> {
-    /// An aborted swap waiting out its retry backoff (M2-S20, ADR-0021
-    /// D6): the pending recovery-unit transition is retried — "the swap
-    /// succeeds once the fault clears" (the S16 sync-tier semantic,
-    /// honored on the reactor tier) — so `INF.CKPT WAIT` cannot hang on
-    /// a counted abort. Backoff keeps a persistent fault from spamming
-    /// one attempt per MAINTAIN slice.
-    Backoff {
-        pending: PendingManifest,
+    Idle,
+    /// The `.ick` is renamed and its directory's barrier not asked: the
+    /// directory is opened once `slices` have passed. One that cannot be
+    /// opened asked no barrier, so the image stays and it is opened again.
+    IckDirOwed {
+        image: PendingImage,
         slices: u32,
     },
-    Idle,
-    /// `.ick` renamed by the checkpoint driver; its ckpt-dir fsync is not
-    /// yet queued (queued next MAINTAIN slice).
-    IckDirPending {
-        pending: PendingManifest,
-    },
-    /// ckpt-dir fsync in flight — the `.ick` name is being made durable.
-    IckDirQueued {
-        pending: PendingManifest,
-        /// Keeps the dir fd alive for the driver op (never read).
-        #[allow(dead_code)]
-        dir: File,
-    },
-    /// `.ick` durably named; waiting for the durability watermark to
-    /// cover `begin_lsn` (the publication guard).
-    WatermarkWait {
-        pending: PendingManifest,
+    /// That barrier in flight.
+    IckDirQueued(Queued<PendingImage, File>),
+    /// The name durable: the gate (ADR-0221 D1), and since when it waits.
+    Named {
+        image: NamedImage,
+        since: Option<Nanos>,
     },
     /// `MANIFEST.new` written; its fdatasync in flight.
-    StageQueued {
-        manifest: Manifest,
-        #[allow(dead_code)]
-        file: File,
-    },
+    StageQueued(Queued<StagedImage, File>),
     /// Staging durable; rename + dir-fsync queue next MAINTAIN slice.
-    StageSynced {
-        manifest: Manifest,
-    },
+    StageSynced(Synced<StagedImage>),
     /// Renamed onto `MANIFEST`; the commit dir-fsync in flight.
-    DirQueued {
-        manifest: Manifest,
-        #[allow(dead_code)]
-        dir: File,
-    },
+    DirQueued(Queued<RenamedImage, File>),
     /// Dir-fsync landed — commit (floor advance + GC) next slice.
-    DirSynced {
-        manifest: Manifest,
+    DirSynced(Synced<RenamedImage>),
+    /// A step after the gate failed: it is staged, renamed and synced anew
+    /// once `slices` have passed, so `INF.CKPT WAIT` is answered when the
+    /// fault clears (ADR-0021 D6). The gate is not asked again: what the log
+    /// is durable through never falls.
+    Backoff {
+        image: CoveredImage,
+        slices: u32,
     },
-    /// An in-flight step failed; clean up next slice (old unit kept).
-    Failed,
 }
 
-/// Per-cell MANIFEST + truncation driver (M2-S11, ADR-0017). Owns the
+/// Per-cell MANIFEST + truncation driver (M2-S11, ADR-0221 D15, D16). Owns the
 /// shard-dir swap state machine, the truncation floor, and the bounded
 /// orphan-GC queue. Metadata ops are MAINTAIN-slice blocking calls on the
 /// injected-seam class (S02 rotor-prealloc class; named fault points at
@@ -751,6 +902,10 @@ pub(crate) struct ManifestCell<F: SegmentFs> {
     /// listing; drained ≤ [`MAX_UNLINKS_PER_SLICE`] per slice).
     gc_queue: Vec<PathBuf>,
     stats: ManifestStats,
+    /// The canary's: an image a refused open abandoned, for the driver to
+    /// hand back.
+    #[cfg(inf_canary_ckpt_open_abandons)]
+    pub open_abandoned: Option<AbandonedImage>,
 }
 
 impl<F: SegmentFs> ManifestCell<F> {
@@ -760,7 +915,7 @@ impl<F: SegmentFs> ManifestCell<F> {
         ckpt_dir: PathBuf,
         cell: u16,
         key_hash_id: KeyHashId,
-        recovered: Option<PendingManifest>,
+        recovered: Option<crate::RecoveredManifest>,
     ) -> ManifestCell<F> {
         // `recovered` is the manifest recovery loaded (not a pending swap):
         // seed the floor + named id so truncation resumes where the last
@@ -779,6 +934,8 @@ impl<F: SegmentFs> ManifestCell<F> {
             sync_seq: 0,
             gc_queue: Vec::new(),
             stats: ManifestStats::default(),
+            #[cfg(inf_canary_ckpt_open_abandons)]
+            open_abandoned: None,
         }
     }
 
@@ -803,13 +960,12 @@ impl<F: SegmentFs> ManifestCell<F> {
 
     /// The checkpoint driver renamed `ckpt-N.ick`: begin the transition
     /// (its dir-fsync queues on the next MAINTAIN slice).
-    pub fn note_published_ick(&mut self, ckpt_id: u64, begin_lsn: Lsn, epoch: u64) {
+    pub fn note_published_ick(&mut self, image: PendingImage, epoch: u64) {
         // Release assert (M2.5-S13): a second swap while one is in flight
-        // could publish a MANIFEST whose begin marker is not yet
-        // watermark-covered. Per-checkpoint, free.
+        // would drop the first's image and its epoch. Per-checkpoint, free.
         assert!(self.idle(), "one recovery-unit transition in flight");
         self.pending_epoch = epoch;
-        self.phase = SwapPhase::IckDirPending { pending: PendingManifest { ckpt_id, begin_lsn } };
+        self.phase = SwapPhase::IckDirOwed { image, slices: 0 };
     }
 
     /// The owning cell (the control-board slot index — M2-S20).
@@ -826,51 +982,109 @@ impl<F: SegmentFs> ManifestCell<F> {
 
     /// REAP: a `ManifestSync` barrier landed — advance the phase (flag
     /// flip only; the follow-up metadata ops run in the next MAINTAIN
-    /// slice, never on the completion path).
-    pub fn on_synced(&mut self) {
-        self.phase = match std::mem::replace(&mut self.phase, SwapPhase::Failed) {
-            SwapPhase::IckDirQueued { pending, .. } => SwapPhase::WatermarkWait { pending },
-            SwapPhase::StageQueued { manifest, .. } => SwapPhase::StageSynced { manifest },
-            SwapPhase::DirQueued { manifest, .. } => SwapPhase::DirSynced { manifest },
-            other @ (SwapPhase::Backoff { .. }
+    /// slice, never on the completion path). The image the barrier named is
+    /// answered: its cause is discharged there.
+    pub fn on_synced(&mut self, landed: Landed) -> Option<&NamedImage> {
+        self.phase = match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
+            SwapPhase::IckDirQueued(queued) => {
+                SwapPhase::Named { image: queued.landed(landed).named(), since: None }
+            }
+            SwapPhase::StageQueued(queued) => SwapPhase::StageSynced(queued.landed(landed)),
+            SwapPhase::DirQueued(queued) => SwapPhase::DirSynced(queued.landed(landed)),
+            SwapPhase::Backoff { .. }
             | SwapPhase::Idle
-            | SwapPhase::IckDirPending { .. }
-            | SwapPhase::WatermarkWait { .. }
-            | SwapPhase::StageSynced { .. }
-            | SwapPhase::DirSynced { .. }
-            | SwapPhase::Failed) => {
-                let _ = other;
+            | SwapPhase::IckDirOwed { .. }
+            | SwapPhase::Named { .. }
+            | SwapPhase::StageSynced(_)
+            | SwapPhase::DirSynced(_) => {
                 panic!("ManifestSync completion with no barrier in flight")
             }
         };
+        match &self.phase {
+            SwapPhase::Named { image, .. } => Some(image),
+            SwapPhase::Idle
+            | SwapPhase::IckDirOwed { .. }
+            | SwapPhase::IckDirQueued(_)
+            | SwapPhase::StageQueued(_)
+            | SwapPhase::StageSynced(_)
+            | SwapPhase::DirQueued(_)
+            | SwapPhase::DirSynced(_)
+            | SwapPhase::Backoff { .. } => None,
+        }
     }
 
-    /// REAP: a `ManifestSync` barrier failed — old recovery unit kept,
-    /// cleanup next slice (the checkpoint-abort class, ADR-0017).
-    pub fn on_sync_error(&mut self, errno: i32) {
-        eprintln!(
-            "cell {}: MANIFEST-swap barrier failed (errno {errno}; old recovery unit kept, \
-             retrying after backoff)",
-            self.cell
-        );
+    /// REAP: a `ManifestSync` barrier failed — old recovery unit kept. After
+    /// the `.ick`'s name is durable the image is staged, renamed and synced
+    /// anew. Before it, the barrier that failed is asked no second time: a
+    /// failed fsync may mark its pages clean, so the next answer proves
+    /// nothing. The image is abandoned and answered, what began it and its
+    /// marker the caller's to hand back (ADR-0221 D4).
+    pub fn on_sync_error(&mut self, errno: i32) -> Option<AbandonedImage> {
         self.stats.aborted += 1;
-        let pending = match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
-            SwapPhase::IckDirQueued { pending, .. } => pending,
-            SwapPhase::StageQueued { manifest, .. } | SwapPhase::DirQueued { manifest, .. } => {
-                PendingManifest { ckpt_id: manifest.ckpt_id, begin_lsn: manifest.begin_lsn }
+        match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
+            // Canary: the failed barrier is asked again.
+            #[cfg(inf_canary_swap_retry_believed)]
+            SwapPhase::IckDirQueued(queued) => {
+                let image = queued.unproven();
+                self.phase = SwapPhase::IckDirOwed { image, slices: RETRY_BACKOFF_SLICES };
+                None
             }
-            other @ (SwapPhase::Backoff { .. }
+            #[cfg(not(inf_canary_swap_retry_believed))]
+            SwapPhase::IckDirQueued(queued) => {
+                let why = format!("its directory's barrier, errno {errno}");
+                Some(self.abandon(queued.failed(), &why))
+            }
+            // Canary: the failed sync of the staged MANIFEST is believed.
+            #[cfg(inf_canary_swap_stage_believed)]
+            SwapPhase::StageQueued(queued) => {
+                self.phase = SwapPhase::StageSynced(queued.believed());
+                None
+            }
+            // Canary: the failed barrier of its rename is believed.
+            #[cfg(inf_canary_swap_dir_believed)]
+            SwapPhase::DirQueued(queued) => {
+                self.phase = SwapPhase::DirSynced(queued.believed());
+                None
+            }
+            #[cfg(not(inf_canary_swap_stage_believed))]
+            SwapPhase::StageQueued(queued) => self.staged_anew(queued.failed(), errno),
+            #[cfg(not(inf_canary_swap_dir_believed))]
+            SwapPhase::DirQueued(queued) => self.staged_anew(queued.failed(), errno),
+            SwapPhase::Backoff { .. }
             | SwapPhase::Idle
-            | SwapPhase::IckDirPending { .. }
-            | SwapPhase::WatermarkWait { .. }
-            | SwapPhase::StageSynced { .. }
-            | SwapPhase::DirSynced { .. }
-            | SwapPhase::Failed) => {
-                let _ = other;
+            | SwapPhase::IckDirOwed { .. }
+            | SwapPhase::Named { .. }
+            | SwapPhase::StageSynced(_)
+            | SwapPhase::DirSynced(_) => {
                 panic!("ManifestSync error with no barrier in flight")
             }
-        };
-        self.phase = SwapPhase::Backoff { pending, slices: RETRY_BACKOFF_SLICES };
+        }
+    }
+
+    /// A barrier behind the gate failed: the covered image is staged, renamed
+    /// and synced anew after its back-off.
+    fn staged_anew(&mut self, image: CoveredImage, errno: i32) -> Option<AbandonedImage> {
+        eprintln!(
+            "cell {}: MANIFEST-swap barrier failed (errno {errno}; old recovery unit kept, staged \
+             anew after backoff)",
+            self.cell
+        );
+        self.phase = SwapPhase::Backoff { image, slices: RETRY_BACKOFF_SLICES };
+        None
+    }
+
+    /// The machine is idle again, and the `.ick` joins the unlink queue: no
+    /// MANIFEST can name it.
+    fn abandon(&mut self, image: AbandonedImage, why: &str) -> AbandonedImage {
+        eprintln!(
+            "cell {}: checkpoint {} abandoned at {why} (old recovery unit kept)",
+            self.cell,
+            image.id()
+        );
+        self.stats.abandoned += 1;
+        self.gc_queue.push(self.ckpt_dir.join(ick_file_name(image.id())));
+        self.phase = SwapPhase::Idle;
+        image
     }
 
     fn next_token(&mut self) -> inf_runtime::CompletionToken {
@@ -878,191 +1092,202 @@ impl<F: SegmentFs> ManifestCell<F> {
         ckpt_token(TokenClass::ManifestSync, self.sync_seq)
     }
 
-    /// One MAINTAIN slice of the swap machine. `watermark` is the durable
-    /// watermark (packed LSN); `active` the rotor's tail segment. Returns
-    /// Maintenance units (≈ one per file op). Every arm does O(1) file
-    /// ops and queues at most one barrier.
+    /// One MAINTAIN slice of the swap machine. `durable` is what the log is
+    /// durable through. Returns Maintenance units (≈ one per file op). Every
+    /// arm does O(1) file ops and queues at most one barrier.
     pub fn swap_slice(
         &mut self,
         cx: &mut inf_runtime::LoopCx<'_>,
-        watermark: Option<u64>,
-        active: SegmentId,
+        durable: Option<DurableThrough>,
         ks: &mut Keyspace,
         tier: Option<&mut crate::tier_cell::TierCell<F>>,
     ) -> u32 {
-        let mut tier = tier;
         match std::mem::replace(&mut self.phase, SwapPhase::Idle) {
             SwapPhase::Idle => 0,
-            SwapPhase::Backoff { pending, slices } => {
-                self.phase = if slices == 0 {
-                    // Retry: WatermarkWait re-checks (already satisfied)
-                    // and re-stages — stale `.new` debris is unlinked there.
-                    SwapPhase::WatermarkWait { pending }
-                } else {
-                    SwapPhase::Backoff { pending, slices: slices - 1 }
-                };
+            SwapPhase::IckDirOwed { image, slices: 0 } => self.sync_ick_dir(cx, image),
+            SwapPhase::IckDirOwed { image, slices } => {
+                self.phase = SwapPhase::IckDirOwed { image, slices: slices - 1 };
                 0
             }
-            SwapPhase::Failed => {
-                // Debris (.new staging) is cleared by the next attempt's
-                // stale-staging unlink or boot GC; count and go idle.
-                let _ = self
-                    .fs
-                    .remove_file(&self.shard_dir.join(inf_log::manifest::MANIFEST_STAGING_FILE));
-                self.stats.aborted += 1;
-                1
-            }
-            SwapPhase::IckDirPending { pending } => match self.fs.open_dir(&self.ckpt_dir) {
-                Ok(dir) => {
-                    let fd = dir.raw_fd().expect("std tier has fds");
-                    let token = self.next_token();
-                    self.stats.syncs_issued += 1;
-                    cx.push(inf_runtime::IoOp::Fdatasync { fd, token });
-                    self.phase = SwapPhase::IckDirQueued { pending, dir };
-                    1
+            SwapPhase::Named { image, since } => match image.cover(durable) {
+                Ok(image) => {
+                    self.stats.gate_waited(since, cx.now);
+                    self.stage(cx, image, ks, tier)
                 }
-                Err(err) => {
-                    eprintln!(
-                        "cell {}: ckpt-dir open failed ({err}); retrying after backoff",
-                        self.cell
-                    );
-                    self.stats.aborted += 1;
-                    self.phase = SwapPhase::Backoff { pending, slices: RETRY_BACKOFF_SLICES };
-                    1
+                Err(image) => {
+                    self.stats.gate_waits += u64::from(since.is_none());
+                    let since = since.or(Some(cx.now));
+                    self.phase = SwapPhase::Named { image, since };
+                    0
                 }
             },
-            SwapPhase::WatermarkWait { pending } => {
-                if watermark.is_none_or(|w| w < pending.begin_lsn.to_u64()) {
-                    self.phase = SwapPhase::WatermarkWait { pending };
-                    return 0;
-                }
-                // Stage MANIFEST.new: unlink debris, create (no barrier),
-                // page-cache write, then the driver fdatasync.
-                let staged = self.shard_dir.join(inf_log::manifest::MANIFEST_STAGING_FILE);
-                match self.fs.remove_file(&staged) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => {
-                        eprintln!(
-                            "cell {}: stale MANIFEST.new unlink failed ({err}); retrying",
-                            self.cell
-                        );
-                        self.stats.aborted += 1;
-                        self.phase = SwapPhase::Backoff { pending, slices: RETRY_BACKOFF_SLICES };
-                        return 1;
-                    }
-                }
-                let floor = pending.begin_lsn.segment;
-                // Tier sections (M4-S26; ADR-0057 D5): one per tiered
-                // namespace — retiring files excluded (ADR-0059 D3/D5,
-                // the walk that fed this swap emitted no reference into
-                // them). Encoding stays epoch 1 when the set is empty.
-                let mut tiers = Vec::new();
-                if let Some(tc) = tier.as_deref_mut() {
-                    for t in tc.live() {
-                        if let Some(table) = ks.tiered_store(t.ns) {
-                            tiers.push(table.tier_manifest(t.ns.0, &t.flush));
-                        }
-                    }
-                }
-                let manifest = Manifest {
-                    ckpt_id: pending.ckpt_id,
-                    begin_lsn: pending.begin_lsn,
-                    segments: (floor.0..=active.0).map(SegmentId).collect(),
-                    tiers,
-                    key_hash_id: self.key_hash_id,
-                };
-                let staged_write = self.fs.create_meta(&staged).and_then(|mut file| {
-                    let envelope = inf_log::manifest_envelope(&manifest);
-                    file.write_at(0, &envelope)?;
-                    Ok((file, envelope.len() as u64))
-                });
-                match staged_write {
-                    Ok((file, bytes)) => {
-                        let fd = file.raw_fd().expect("std tier has fds");
-                        let token = self.next_token();
-                        self.stats.bytes_written += bytes;
-                        self.stats.syncs_issued += 1;
-                        cx.push(inf_runtime::IoOp::Fdatasync { fd, token });
-                        self.phase = SwapPhase::StageQueued { manifest, file };
-                        3
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "cell {}: MANIFEST staging failed ({err}; old recovery unit kept, \
-                             retrying after backoff)",
-                            self.cell
-                        );
-                        self.stats.aborted += 1;
-                        self.phase = SwapPhase::Backoff { pending, slices: RETRY_BACKOFF_SLICES };
-                        1
-                    }
-                }
+            SwapPhase::Backoff { image, slices: 0 } => self.stage(cx, image, ks, tier),
+            SwapPhase::Backoff { image, slices } => {
+                self.phase = SwapPhase::Backoff { image, slices: slices - 1 };
+                0
             }
-            SwapPhase::StageSynced { manifest } => {
-                // The commit point once durable: rename (barrier-free),
-                // then the shard-dir fsync through the driver. The named
-                // `manifest_rename_fail` point fires here on the reactor
-                // tier (same semantic as the sync-tier envelope step 5 —
-                // the dir_fsync_fail multi-site precedent; ADR-0021 D6).
-                let staged = self.shard_dir.join(inf_log::manifest::MANIFEST_STAGING_FILE);
-                let committed = self.shard_dir.join(inf_log::manifest::MANIFEST_FILE);
-                let renamed = if inf_foundation::fault::fire(inf_log::fault::MANIFEST_RENAME_FAIL) {
-                    Err(io::Error::other("injected fault: manifest_rename_fail"))
-                } else {
-                    self.fs
-                        .rename(&staged, &committed)
-                        .and_then(|()| self.fs.open_dir(&self.shard_dir))
-                };
-                match renamed {
-                    Ok(dir) => {
-                        let fd = dir.raw_fd().expect("std tier has fds");
-                        let token = self.next_token();
-                        self.stats.syncs_issued += 1;
-                        cx.push(inf_runtime::IoOp::Fdatasync { fd, token });
-                        self.phase = SwapPhase::DirQueued { manifest, dir };
-                        2
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "cell {}: MANIFEST rename/dir-open failed ({err}; old recovery unit \
-                             kept, retrying after backoff)",
-                            self.cell
-                        );
-                        self.stats.aborted += 1;
-                        let pending = PendingManifest {
-                            ckpt_id: manifest.ckpt_id,
-                            begin_lsn: manifest.begin_lsn,
-                        };
-                        self.phase = SwapPhase::Backoff { pending, slices: RETRY_BACKOFF_SLICES };
-                        1
-                    }
-                }
-            }
-            SwapPhase::DirSynced { manifest } => {
-                // Commit: the new recovery unit is fully durable. Files
-                // this swap's checkpoint retired are now unreferenced by
-                // every durable artifact — commit their retirement: each
-                // joins its namespace's retirement list, which the walk
-                // hands to the control thread's worker once no cold read
-                // is pinned on it (ADR-0059 D3 phases 2-3, ADR-0156 D1).
-                if let Some(tc) = tier {
-                    tc.commit_retirement(ks);
-                }
-                self.floor = Some(manifest.floor());
-                self.named_ckpt = Some(manifest.ckpt_id);
-                self.stats.published += 1;
-                self.just_published = Some((self.pending_epoch, manifest.ckpt_id));
-                self.fill_gc_queue();
+            SwapPhase::StageSynced(staged) => self.rename_staged(cx, staged),
+            SwapPhase::DirSynced(renamed) => {
+                self.commit(&renamed, ks, tier);
                 1
             }
-            in_flight @ (SwapPhase::IckDirQueued { .. }
-            | SwapPhase::StageQueued { .. }
-            | SwapPhase::DirQueued { .. }) => {
+            in_flight @ (SwapPhase::IckDirQueued(_)
+            | SwapPhase::StageQueued(_)
+            | SwapPhase::DirQueued(_)) => {
                 self.phase = in_flight;
                 0
             }
         }
+    }
+
+    /// A step of the swap failed with no barrier asked: counted, and tried
+    /// again at `phase` after its back-off.
+    fn step_failed(&mut self, what: &str, err: &io::Error, phase: SwapPhase<F::File>) -> u32 {
+        eprintln!(
+            "cell {}: {what} failed ({err}; old recovery unit kept, retrying after backoff)",
+            self.cell
+        );
+        self.stats.aborted += 1;
+        self.phase = phase;
+        1
+    }
+
+    /// The `.ick`'s directory, opened, and its barrier queued.
+    fn sync_ick_dir(&mut self, cx: &mut inf_runtime::LoopCx<'_>, image: PendingImage) -> u32 {
+        match self.fs.open_dir(&self.ckpt_dir) {
+            Ok(dir) => {
+                self.phase = SwapPhase::IckDirQueued(self.ask_barrier(cx, image, dir));
+                1
+            }
+            // Canary: a refused open abandons the image.
+            #[cfg(inf_canary_ckpt_open_abandons)]
+            Err(err) => {
+                self.stats.aborted += 1;
+                self.open_abandoned = Some(self.abandon(image.abandoned(), &err.to_string()));
+                1
+            }
+            #[cfg(not(inf_canary_ckpt_open_abandons))]
+            Err(err) => {
+                let owed = SwapPhase::IckDirOwed { image, slices: RETRY_BACKOFF_SLICES };
+                self.step_failed("ckpt-dir open", &err, owed)
+            }
+        }
+    }
+
+    /// Asks `file`'s barrier, which `image` waits behind.
+    fn ask_barrier<Image>(
+        &mut self,
+        cx: &mut inf_runtime::LoopCx<'_>,
+        image: Image,
+        file: F::File,
+    ) -> Queued<Image, F::File> {
+        let token = self.next_token();
+        self.stats.syncs_issued += 1;
+        Queued::ask(image, file, token, |op| cx.push(op))
+    }
+
+    /// `MANIFEST.new` staged for a covered image: debris unlinked, created
+    /// (no barrier), page-cache written, its fdatasync queued.
+    fn stage(
+        &mut self,
+        cx: &mut inf_runtime::LoopCx<'_>,
+        image: CoveredImage,
+        ks: &Keyspace,
+        tier: Option<&mut crate::tier_cell::TierCell<F>>,
+    ) -> u32 {
+        let staged = self.shard_dir.join(inf_log::manifest::MANIFEST_STAGING_FILE);
+        match self.fs.remove_file(&staged) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                let backoff = SwapPhase::Backoff { image, slices: RETRY_BACKOFF_SLICES };
+                return self.step_failed("stale MANIFEST.new unlink", &err, backoff);
+            }
+        }
+        // Tier sections (M4-S26; ADR-0057 D5): one per tiered namespace —
+        // retiring files excluded (ADR-0059 D3/D5, the walk that fed this
+        // swap emitted no reference into them). Encoding stays epoch 1 when
+        // the set is empty.
+        let mut tiers = Vec::new();
+        if let Some(tc) = tier {
+            for t in tc.live() {
+                if let Some(table) = ks.tiered_store(t.ns) {
+                    tiers.push(table.tier_manifest(t.ns.0, &t.flush));
+                }
+            }
+        }
+        let manifest = image.manifest(tiers, self.key_hash_id);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "manifest: the one envelope, of a covered image (ADR-0221 D5)"
+        )]
+        let staged_write = self.fs.create_meta(&staged).and_then(|mut file| {
+            let envelope = inf_log::manifest_envelope(&manifest);
+            file.write_at(0, &envelope)?;
+            Ok((file, envelope.len() as u64))
+        });
+        match staged_write {
+            Ok((file, bytes)) => {
+                self.stats.bytes_written += bytes;
+                self.phase = SwapPhase::StageQueued(self.ask_barrier(cx, image.staged(), file));
+                3
+            }
+            Err(err) => {
+                let backoff = SwapPhase::Backoff { image, slices: RETRY_BACKOFF_SLICES };
+                self.step_failed("MANIFEST staging", &err, backoff)
+            }
+        }
+    }
+
+    /// The commit point once durable: rename (barrier-free), then the
+    /// shard-dir fsync through the driver. The named `manifest_rename_fail`
+    /// point fires here on the reactor tier (the sync-tier envelope step 5's
+    /// semantic — the `dir_fsync_fail` multi-site precedent; ADR-0021 D6).
+    fn rename_staged(
+        &mut self,
+        cx: &mut inf_runtime::LoopCx<'_>,
+        image: Synced<StagedImage>,
+    ) -> u32 {
+        let staged = self.shard_dir.join(inf_log::manifest::MANIFEST_STAGING_FILE);
+        let committed = self.shard_dir.join(inf_log::manifest::MANIFEST_FILE);
+        let renamed = if inf_foundation::fault::fire(inf_log::fault::MANIFEST_RENAME_FAIL) {
+            Err(io::Error::other("injected fault: manifest_rename_fail"))
+        } else {
+            self.fs.rename(&staged, &committed).and_then(|()| self.fs.open_dir(&self.shard_dir))
+        };
+        match renamed {
+            Ok(dir) => {
+                self.phase = SwapPhase::DirQueued(self.ask_barrier(cx, image.renamed(), dir));
+                2
+            }
+            Err(err) => {
+                let image = image.covered();
+                let backoff = SwapPhase::Backoff { image, slices: RETRY_BACKOFF_SLICES };
+                self.step_failed("MANIFEST rename/dir-open", &err, backoff)
+            }
+        }
+    }
+
+    /// The new recovery unit is fully durable. Files this swap's checkpoint
+    /// retired are now unreferenced by every durable artifact — commit their
+    /// retirement: each joins its namespace's retirement list, which the walk
+    /// hands to the control thread's worker once no cold read is pinned on it
+    /// (ADR-0059 D3 phases 2-3, ADR-0156 D1).
+    fn commit(
+        &mut self,
+        renamed: &Synced<RenamedImage>,
+        ks: &mut Keyspace,
+        tier: Option<&mut crate::tier_cell::TierCell<F>>,
+    ) {
+        if let Some(tc) = tier {
+            tc.commit_retirement(ks);
+        }
+        let image = renamed.committed();
+        self.floor = Some(image.floor());
+        self.named_ckpt = Some(image.id());
+        self.stats.published += 1;
+        self.just_published = Some((self.pending_epoch, image.id()));
+        self.fill_gc_queue();
     }
 
     /// One dir listing per publish: every `.ick` the new manifest does not
@@ -1099,7 +1324,7 @@ impl<F: SegmentFs> ManifestCell<F> {
 
     /// Drain up to `budget` queued stale-file unlinks — **delegated** to
     /// the control thread when one exists (freeing a large file's pages
-    /// is O(size); ADR-0017), inline otherwise. Returns ops done.
+    /// is O(size); ADR-0221 D16), inline otherwise. Returns ops done.
     pub fn gc_slice(&mut self, budget: usize, control: Option<&crate::ControlHandle>) -> u32 {
         let mut done = 0u32;
         while done < budget as u32 {
@@ -1136,6 +1361,7 @@ mod tests {
     use inf_foundation::time::Nanos;
     use inf_log::create_cell_dirs;
     use inf_log::fs::sim::SimDisk;
+    use inf_runtime::{Completion, CompletionResult};
 
     fn cell(fs: &SimDisk) -> CkptCell<SimDisk> {
         let dirs = create_cell_dirs(fs, Path::new("data/shard-0")).expect("dirs");
@@ -1275,8 +1501,174 @@ mod tests {
         assert!(!ckpt.requested, "no request, nothing to hand back");
     }
 
-    /// An aborted checkpoint holds the trigger for a backoff of slices —
-    /// a persistent fault no longer stages one `CkptBegin` per slice.
+    /// A footer's sync is timed to its end durable; one still owed at the next
+    /// footer, its attempt ended, to that footer, so that each asked sync has
+    /// its interval in the sum.
+    #[test]
+    fn a_second_footer_folds_the_interval_the_first_left_open() {
+        let at = |seq| Some(DurableThrough::at(seq, SegmentId(0)));
+        let mut sync = EndSync::default();
+        sync.pushed(ImageEnd::at(7), Nanos(100));
+        sync.observed(at(6), Nanos(130));
+        assert_eq!(sync.ns_sum(), 0, "its end is not durable");
+        sync.pushed(ImageEnd::at(9), Nanos(150));
+        assert_eq!(sync.ns_sum(), 50, "the ended attempt's, to the second footer");
+        sync.observed(at(8), Nanos(160));
+        assert_eq!(sync.ns_sum(), 50, "the first one's end is no longer asked");
+        sync.observed(at(9), Nanos(170));
+        sync.observed(at(9), Nanos(190));
+        assert_eq!(sync.ns_sum(), 70, "the second's, once");
+    }
+
+    /// What began an attempt.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Began {
+        Request,
+        Interval,
+        Both,
+    }
+
+    /// How it ended.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Ended {
+        Abort,
+        RefusedRename,
+        Abandon,
+        Named,
+    }
+
+    /// The automatic trigger's floor, and what the walk staged past the begin:
+    /// an interval derived from the image is past it, the floor is not.
+    const FLOOR: u64 = 6_000;
+    const PAST_BEGIN: u64 = 7_000;
+    /// The automatic trigger's record cap, and the records staged at the begin.
+    const CAP_RECORDS: u64 = 100;
+    const RECORDS_AT_BEGIN: u64 = 50;
+    const EIO: i32 = 5;
+
+    /// Drives `ckpt` through an attempt `began` began and `ended` ended, and
+    /// answers the log's frame bytes after it.
+    fn attempt(fs: &SimDisk, ckpt: &mut CkptCell<SimDisk>, began: Began, ended: Ended) -> u64 {
+        let at_begin = if began == Began::Request { FLOOR / 4 } else { FLOOR };
+        ckpt.requested = began != Began::Interval;
+        assert!(ckpt.should_begin(at_begin, 0), "{began:?} begins it");
+        ckpt.consume_request();
+        (ckpt.bytes_at_begin, ckpt.records_at_begin) = (at_begin, RECORDS_AT_BEGIN);
+        ckpt.open_stream(1, Lsn::new(SegmentId(0), 40), vec![16], false, Nanos::ZERO)
+            .expect("stream");
+        if let CkptPhase::Stream(st) = &mut ckpt.phase {
+            st.in_flight = None;
+            st.finish = Finish::Synced(ImageEnd::at(1));
+            let image = st.stream.file_bytes();
+            assert!(2 * image > PAST_BEGIN.max(FLOOR), "an image of {image} bytes");
+        }
+        let mut manifest = swap(fs);
+        match ended {
+            Ended::Abort => ckpt.abort("test", "injected"),
+            Ended::RefusedRename => {
+                fs.remove_file(&ckpt.dir.join(ick_staging_file_name(1))).expect("the staging file");
+                assert!(ckpt.publish(0).is_none(), "nothing to rename");
+                assert_eq!(ckpt.stats(0).aborted, 1, "a refused rename is an abort");
+            }
+            Ended::Abandon | Ended::Named => {
+                let image = ckpt.publish(0).expect("renamed");
+                let dir = fs.open_dir(&ckpt.dir).expect("the ckpt directory");
+                let token = manifest.next_token();
+                let queued = Queued::ask(image, dir, token, |_| {});
+                manifest.phase = SwapPhase::IckDirQueued(queued);
+                if ended == Ended::Named {
+                    let reaped = Completion { token, result: CompletionResult::Synced };
+                    let landed = Landed::of(&reaped).expect("a landed barrier");
+                    ckpt.discharge(manifest.on_synced(landed).expect("named"));
+                } else {
+                    let image = manifest.on_sync_error(EIO).expect("abandoned");
+                    ckpt.hand_back(Some(image.begin()));
+                    assert!(manifest.idle(), "the next attempt's transition");
+                    assert_eq!(manifest.stats().abandoned, 1);
+                    let queued = [ckpt.dir.join(ick_file_name(1))];
+                    assert_eq!(manifest.gc_queue, queued, "its `.ick` is queued for unlink");
+                }
+            }
+        }
+        at_begin + PAST_BEGIN
+    }
+
+    fn swap(fs: &SimDisk) -> ManifestCell<SimDisk> {
+        let dirs = create_cell_dirs(fs, Path::new("data/shard-0")).expect("dirs");
+        let id = KeyHashId::from_u64(7);
+        ManifestCell::new(fs.clone(), "data/shard-0".into(), dirs.ckpt, 0, id, None)
+    }
+
+    /// An attempt that ends before its name is durable hands back what began
+    /// it, as that cause and no other: a request the latch, an interval its
+    /// own base, with the interval cause left on and turned off (ADR-0221 D4,
+    /// ADR-0180 R1, R4). One that is named discharges it.
+    #[test]
+    fn an_ended_attempt_hands_back_what_began_it() {
+        for began in [Began::Request, Began::Interval, Began::Both] {
+            for ended in [Ended::Abort, Ended::RefusedRename, Ended::Abandon, Ended::Named] {
+                for interval_on in [true, false] {
+                    let row = format!("({began:?}, {ended:?}, interval on {interval_on})");
+                    let fs = SimDisk::new();
+                    let dirs = create_cell_dirs(&fs, Path::new("data/shard-0")).expect("dirs");
+                    let cfg = CkptConfig {
+                        interval_bytes: FLOOR,
+                        replay_records_per_s: CAP_RECORDS,
+                        replay_budget_s: 1,
+                        ..CkptConfig::default()
+                    };
+                    let mut ckpt = CkptCell::new(fs.clone(), dirs.ckpt, 0, cfg).expect("cell");
+                    let frames = attempt(&fs, &mut ckpt, began, ended);
+                    if !interval_on {
+                        ckpt.cfg.interval_bytes = 0;
+                    }
+                    while ckpt.tick_backoff() {}
+                    let owed = ended != Ended::Named;
+                    let by_request = owed && began != Began::Interval;
+                    assert_eq!(ckpt.requested, by_request, "the latch, {row}");
+                    let begins = by_request || (owed && interval_on);
+                    assert_eq!(ckpt.should_begin(frames, 1), begins, "what begins, {row}");
+                    // The record cap alone, short of it since the begin and at it.
+                    let since = |records| ckpt.should_begin(0, RECORDS_AT_BEGIN + records);
+                    assert_eq!(since(CAP_RECORDS - 1), begins, "short of the cap, {row}");
+                    assert_eq!(since(CAP_RECORDS), by_request || interval_on, "the cap, {row}");
+                }
+            }
+        }
+    }
+
+    /// An ended attempt's marker is the next attempt's while no record
+    /// follows it, whatever number of attempts end there; a record spends it,
+    /// and the attempt serves the request epoch of its own begin.
+    #[test]
+    fn an_ended_attempts_marker_begins_the_next_until_a_record_follows_it() {
+        let begin_lsn = Lsn::new(SegmentId(0), 40);
+        let mut ckpt = cell(&SimDisk::new());
+        assert!(!ckpt.begin_at_kept_marker(1, 0), "a life's first attempt stages its own");
+        ckpt.bytes_at_begin = 900;
+        ckpt.records_at_begin = 7;
+        for id in 1..4 {
+            ckpt.req_epoch = id;
+            ckpt.open_stream(id, begin_lsn, vec![16], false, Nanos::ZERO).expect("stream");
+            ckpt.abort("test", "injected");
+            assert!(ckpt.begin_at_kept_marker(id + 1, 7), "attempt {}", id + 1);
+            assert!(
+                matches!(ckpt.phase, CkptPhase::Begun { id: at, begin_lsn: lsn }
+                    if at == id + 1 && lsn == begin_lsn),
+                "it begins at the marker's position"
+            );
+            assert_eq!(ckpt.epoch_in_flight, id, "the epoch read at its own begin");
+            assert_eq!((ckpt.bytes_at_begin, ckpt.records_at_begin), (900, 7), "its bases");
+        }
+        assert_eq!(ckpt.stats(7).marker_reuses, 3);
+        ckpt.open_stream(4, begin_lsn, vec![16], false, Nanos::ZERO).expect("stream");
+        ckpt.abort("test", "injected");
+        assert!(!ckpt.begin_at_kept_marker(5, 8), "a record follows it");
+        assert!(!ckpt.begin_at_kept_marker(5, 7), "spent: it is offered once");
+    }
+
+    /// An aborted checkpoint holds the trigger for a backoff of slices, so a
+    /// persistent fault does not begin an attempt in each.
     #[test]
     fn abort_backs_off_before_the_trigger_refires() {
         let fs = SimDisk::new();

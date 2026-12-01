@@ -359,7 +359,7 @@ fn a_hole_of_the_current_life_with_later_attestation_still_refuses() {
 #[test]
 fn stale_trailing_segment_beyond_the_last_data_resumes_at_that_data_end() {
     // A trailing segment whose every frame is discarded-life residue
-    // (a resurrected trailing file: unlinks carry no dir-fsync, ADR-0017)
+    // (a resurrected trailing file: unlinks carry no dir-fsync, ADR-0221 D16)
     // behind a live segment of a higher epoch. The live segment's data
     // end is the resume point; the stale file is removed. Found while
     // writing M4.5-S39b (ADR-0090): the resume offset was read from the

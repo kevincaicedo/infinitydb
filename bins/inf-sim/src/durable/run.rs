@@ -1,6 +1,7 @@
 //! The durable scenario's phase script (`run_durable_scenario`): seeded
 //! traffic, cuts, reboots, and the per-phase oracles it drives.
 
+use super::commit::CommitOracle;
 use super::*;
 use crate::driver::Violations;
 
@@ -43,7 +44,13 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         frames_in_flight_max: 0,
         frame_waits_barrier: 0,
         frame_waits_rotation: 0,
+        frame_waits_space: 0,
+        ckpt_commits_judged: 0,
+        ckpt_stagings_judged: 0,
+        ckpt_footers_past_durable: 0,
         frame_waits_reorder: 0,
+        footer_wedge_holds: 0,
+        wedge_class: None,
         frame_waits_ledger: 0,
         frame_waits_ack_map: 0,
         ledger_prealloc_deferrals: 0,
@@ -346,12 +353,14 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         assert_eq!(scenario.workload, DurableWorkload::KeyValue, "prelude is a KV-only shape");
         let prelude_ops: u64 = writers.iter().map(|w| w.quota).sum();
         let prelude_cut = 100 + rng.next_below(prelude_ops * 6);
+        let mut commits = CommitOracle::new(scenario.seed, scenario.cells);
         for _ in 0..prelude_cut {
             report.scheduler_steps += 1;
             if let Err(err) = node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
                 fail(&mut report, format!("prelude phase: {err}"));
                 return finish(report, &observer, &clock);
             }
+            commits.sample(&node, &disk, &mut report);
             for writer in &mut writers {
                 let mut net = node.nets[writer.cell].borrow_mut();
                 let bytes = net.client_recv(writer.fd);
@@ -571,6 +580,8 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     let mut idle_steps = 0u64;
     let mut last_progress = 0u64;
     let mut log_oracle = LogOracle::new(scenario.cells);
+    let mut footer_holds = wedge_class::FooterHolds::new(scenario.cells);
+    let mut commits = CommitOracle::new(scenario.seed, scenario.cells);
     let mut timers_oracle = super::timers::TimersOracle::new(scenario);
     let mut wake_oracle = super::timers::WakeOracle::new(scenario);
     let mut tier_oracle = TierTurnOracle::new(&node, scenario.cells, true);
@@ -594,6 +605,10 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             break;
         }
         log_oracle.sample(&node, &mut report);
+        if scenario.reorder_oracle {
+            footer_holds.sample(&node, clock.now());
+        }
+        commits.sample(&node, &disk, &mut report);
         timers_oracle.sample(&node, clock.now(), &mut report.timers);
         wake_oracle.sample(&node, &mut report.wake);
         tier_oracle.sample(&node, &disk, scenario, &mut report);
@@ -785,6 +800,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 fail(&mut report, format!("clean stop: {err}"));
                 return finish(report, &observer, &clock);
             }
+            commits.sample(&node, &disk, &mut report);
             if let Some(arm) = stop_tick.as_mut() {
                 arm.observe(&node, &disk, clock.now(), cells);
             }
@@ -852,6 +868,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 report.frames_in_flight_max.max(stats.frames_in_flight_max);
             report.frame_waits_barrier += stats.frame_waits_barrier;
             report.frame_waits_rotation += stats.frame_waits_rotation;
+            report.frame_waits_space += stats.frame_waits_space;
             report.frame_waits_reorder += stats.frame_waits_reorder;
             if scenario.reorder_oracle && stats.frame_waits_reorder > 0 {
                 frame_queue_filled(scenario.seed, cell, &node, &mut report);
@@ -887,6 +904,18 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                         stats.recycle_waits_started,
                         stats.recycle_waits_satisfied,
                         stats.recycle_waits_expired
+                    ),
+                );
+            }
+            // Every staged frame has a segment (ADR-0221 D3): no rotation
+            // makes its own next segment, and none waits for one.
+            if stats.segment_inline_preallocs + stats.frame_waits_space > 0 {
+                fail(
+                    &mut report,
+                    format!(
+                        "FRAME WITHOUT A SEGMENT seed {:#x} cell {cell}: {} inline preallocs, {} \
+                         frames that waited for space",
+                        scenario.seed, stats.segment_inline_preallocs, stats.frame_waits_space
                     ),
                 );
             }
@@ -1110,18 +1139,8 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             ),
         );
     }
-    if scenario.reorder_oracle && report.frame_waits_reorder == 0 {
-        let depth = report.frames_in_flight_max;
-        fail(
-            &mut report,
-            format!(
-                "VACUOUS seed {:#x}: frame-queue-unengaged — the wedged device never filled the \
-                 completion ledger's frame queue (frames_in_flight_max {depth}): the scenario \
-                 proves nothing about the bound",
-                scenario.seed
-            ),
-        );
-    }
+    report.footer_wedge_holds = footer_holds.held();
+    wedge_class::judge(scenario, &mut report);
     drop(node); // the process dies: in-flight state vanishes
     observer.power_cut(&disk, clock.now(), scenario.seed ^ 0x0FF5_EED0);
     if document_workload {
@@ -1146,6 +1165,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         let recovery_budget = if double { 1 + rng.next_below(200) } else { u64::MAX };
         let mut steps = 0u64;
         let mut failed = None;
+        let mut commits = CommitOracle::new(scenario.seed, scenario.cells);
         while !node.ready() && steps < recovery_budget {
             steps += 1;
             report.scheduler_steps += 1;
@@ -1153,6 +1173,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 failed = Some(err);
                 break;
             }
+            commits.sample(&node, &disk, &mut report);
             if steps > STALL_STEPS {
                 report.stalled = true;
                 fail(&mut report, format!("recovery stalled on boot {boots}"));
@@ -2202,10 +2223,12 @@ fn tier_recovered_turns(
     const TURNS: u64 = 64;
     let Some(shape) = scenario.tier_budget else { return Ok(()) };
     let mut oracle = TierTurnOracle::new(node, scenario.cells, false);
+    let mut commits = CommitOracle::new(scenario.seed, scenario.cells);
     for _ in 0..TURNS {
         report.scheduler_steps += 1;
         node.step(rng, clock, disk, scenario.step_ns_max)?;
         oracle.sample(node, disk, scenario, report);
+        commits.sample(node, disk, report);
     }
     if shape.leg.expects_plan_waits() {
         for cell in 0..usize::from(scenario.cells) {

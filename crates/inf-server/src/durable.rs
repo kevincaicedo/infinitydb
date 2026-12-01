@@ -30,7 +30,7 @@ use inf_log::{
     BootDirs, Due, FRAME_ALIGN, FillSource, FrameBarrier, FrameBuilder, FrameId, FramePlan,
     FsyncClass, FsyncTicket, GroupCommit, Hold, IdxSidecarMeta, LedgerClass, LogGeometry, Lsn,
     MutationEffect, NsId, RecordView, SealPlan, SealedDisposal, SegmentRotor, StagingRing,
-    ZERO_FILL_SLICE_BYTES, build_recycle_sentinel,
+    SyncAsker, ZERO_FILL_SLICE_BYTES, build_recycle_sentinel,
 };
 use inf_runtime::{
     Cancelled, ClassCounters, ClassSlice, CompletionToken, DeviceBudget, DeviceModel, IoClass,
@@ -49,9 +49,14 @@ use crate::io_properties::IoProvenance;
 use crate::log_bytes;
 
 pub(crate) mod ack_class;
+mod admission;
 mod ckpt;
 mod extent_window;
+#[cfg(inf_canary_stage_past_footer)]
+mod past_footer;
 
+pub(crate) use admission::{LOG_SPACE_ERROR, LogAdmission};
+pub(crate) use ckpt::{DurableThrough, ImageEnd};
 pub(crate) use extent_window::{Arrival, ExtentTurn, ExtentWaiters};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
@@ -97,10 +102,11 @@ pub struct DurableConfig {
     /// Node data directory; cell `k` owns `<data_dir>/shard-k/`.
     pub data_dir: PathBuf,
     /// The staging ring's and the segment rotor's configuration, checked as
-    /// one pair (ADR-0191 D3): a segment holds the largest frame the ring
-    /// can seal, so the LOG step never meets a frame no segment stores.
+    /// one pair (ADR-0221 D3): a segment holds two of the largest frame the
+    /// ring can seal, the pool wait's bound and a begin marker's block, so
+    /// what is staged where the log runs out of space has a segment.
     pub geometry: LogGeometry,
-    /// Fuzzy-checkpoint policy (M2-S10, ADR-0016).
+    /// Fuzzy-checkpoint policy (M2-S10, ADR-0221 D11, D13).
     pub ckpt: inf_log::CkptConfig,
     /// Boot-recovery stepping (M2-S15).
     pub recover: RecoverConfig,
@@ -388,7 +394,7 @@ pub struct DurableStats {
     /// domain's resident bytes (the L5 attribution observable).
     pub frames_queued: u64,
     pub staging_resident_bytes: u64,
-    /// MANIFEST swaps + truncation (M2-S11, ADR-0017).
+    /// MANIFEST swaps + truncation (M2-S11, ADR-0221 D15, D16).
     pub manifests_published: u64,
     pub manifests_aborted: u64,
     /// M2-S21: last-window rates + fsync latency percentiles (µs).
@@ -476,6 +482,10 @@ pub struct DurableStats {
     /// episode like the other two; a non-zero value names a wedging
     /// device, never an engine regression.
     pub frame_waits_reorder: u64,
+    /// Staged frames that found no segment and could make none, once per
+    /// held frame. On a legal geometry every staged frame has a segment
+    /// (ADR-0221 D3), so a non-zero value is a defect.
+    pub frame_waits_space: u64,
     /// The fsync ledger's holds, cell scope, once per held frame whatever
     /// held it first: a staged frame held because it needs a rotation and
     /// the previous rotation's seal has not folded (the rotation class's
@@ -571,6 +581,30 @@ pub struct DurableStats {
     /// ADR-0117: sections sealed for the section bound (the DST's
     /// engagement witness for the in-chain resume).
     pub ckpt_bound_splits: u64,
+    /// ADR-0221 D3: MAINTAIN slices that found a checkpoint due and no
+    /// place for its begin marker.
+    pub ckpt_begins_unplaced: u64,
+    /// Footers pushed that asked for the log's sync (ADR-0221 D2), those of
+    /// attempts that then ended among them.
+    pub ckpt_end_syncs: u64,
+    /// Footers pushed, where the canary asks for no sync.
+    #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
+    pub ckpt_footers: u64,
+    /// Effects the canary staged past the footer of the walk they ran under.
+    #[cfg(inf_canary_stage_past_footer)]
+    pub effects_past_footer: u64,
+    /// From a footer's push to its image's end durable, summed over the same
+    /// footers; an ended attempt's, to the next footer where that comes first.
+    pub ckpt_end_sync_ns_sum: u64,
+    /// Swaps the gate held, and their waits, from the first MAINTAIN that finds
+    /// the named image uncovered to covered (ADR-0221 D6).
+    pub ckpt_gate_waits: u64,
+    pub ckpt_gate_wait_ns_max: u64,
+    pub ckpt_gate_wait_ns_sum: u64,
+    /// Images whose `.ick` directory's barrier failed (ADR-0221 D4).
+    pub manifest_abandoned: u64,
+    /// ADR-0221 D3: attempts that began at an ended attempt's marker.
+    pub ckpt_marker_reuses: u64,
     /// ADR-0178 D5: the longest injected-time wait of one checkpoint
     /// block on this cell's device budget over the cell's life, a
     /// pending block's age included — cell scope.
@@ -633,14 +667,16 @@ pub struct DurableStats {
     pub write_stall_max_us: u64,
 }
 
-/// The fsync ledger's two holds a held frame was counted for. Each counts
-/// once per held frame, whatever held the frame first: a frame that needs
-/// a rotation may wait for its drain, then for the previous seal's fold, in
-/// one episode, and the episode's first reason would hide the seal's.
+/// The holds a held frame was counted for: the fsync ledger's two and the
+/// wait for a segment. Each counts once per held frame, whatever held the
+/// frame first: a frame that needs a rotation may wait for its drain, then
+/// for the previous seal's fold, in one episode, and the episode's first
+/// reason would hide the seal's.
 #[derive(Copy, Clone, Debug, Default)]
-struct LedgerHoldsCounted {
+struct FrameHoldsCounted {
     seal: bool,
     ack_map: bool,
+    space: bool,
 }
 
 /// One point of the ack map: a queued frame's exclusive end and the last
@@ -677,6 +713,9 @@ pub(crate) struct DurableCell<F: SegmentFs> {
     pub staging: StagingRing,
     pub rotor: SegmentRotor<F>,
     pub commit: GroupCommit<F::File>,
+    /// Canary: the effects a walk's polls applied and did not stage.
+    #[cfg(inf_canary_stage_past_footer)]
+    past_footer: past_footer::PastFooter,
     /// Ack gate keyed by durable seq (see module docs).
     pub ack_gate: WatermarkGate,
     /// Wakes pump futures parked on staging backpressure (`StagingFull`)
@@ -686,9 +725,9 @@ pub(crate) struct DurableCell<F: SegmentFs> {
     /// the ledger's extent units, in what order; opened and closed by the
     /// LOG step.
     pub extent_waiters: ExtentWaiters,
-    /// Fuzzy-checkpoint driver (M2-S10, ADR-0016).
+    /// Fuzzy-checkpoint driver (M2-S10, ADR-0221 D10).
     pub ckpt: CkptCell<F>,
-    /// MANIFEST + truncation driver (M2-S11, ADR-0017).
+    /// MANIFEST + truncation driver (M2-S11, ADR-0221 D15, D16).
     pub manifest: ManifestCell<F>,
     /// The cell's zero window (ADR-0086 D4): `ZERO_FILL_SLICE_BYTES` (256
     /// KiB) of zeros, 4 KiB-aligned,
@@ -721,14 +760,16 @@ pub(crate) struct DurableCell<F: SegmentFs> {
     frame_waits_barrier: u64,
     frame_waits_rotation: u64,
     frame_waits_reorder: u64,
+    /// Frames held for a segment none could make.
+    frame_waits_space: u64,
     /// Frames held for an unfolded seal (the rotation class) and for a full
-    /// ack map, each once per held frame (`ledger_holds_counted`); MAINTAIN
+    /// ack map, each once per held frame (`frame_holds_counted`); MAINTAIN
     /// ticks that skipped a prealloc or zero-fill barrier at its class's
     /// budget.
     frame_waits_ledger: u64,
     frame_waits_ack_map: u64,
     ledger_prealloc_deferrals: u64,
-    ledger_holds_counted: LedgerHoldsCounted,
+    frame_holds_counted: FrameHoldsCounted,
     /// Frames held for an outstanding extent barrier, per episode: the
     /// holds that closed the extent-seal window.
     frame_waits_extent: u64,
@@ -854,6 +895,8 @@ impl<F: SegmentFs> DurableCell<F> {
             staging,
             rotor,
             commit: GroupCommit::with_flush_bound(usize::from(flush_bound), census),
+            #[cfg(inf_canary_stage_past_footer)]
+            past_footer: past_footer::PastFooter::default(),
             ack_gate: WatermarkGate::build(ack_seat),
             drained: WaitList::unit(nodes),
             extent_waiters: ExtentWaiters::new(nodes),
@@ -872,10 +915,11 @@ impl<F: SegmentFs> DurableCell<F> {
             frame_waits_barrier: 0,
             frame_waits_rotation: 0,
             frame_waits_reorder: 0,
+            frame_waits_space: 0,
             frame_waits_ledger: 0,
             frame_waits_ack_map: 0,
             ledger_prealloc_deferrals: 0,
-            ledger_holds_counted: LedgerHoldsCounted::default(),
+            frame_holds_counted: FrameHoldsCounted::default(),
             frame_waits_extent: 0,
             frame_held: false,
             timers,
@@ -935,12 +979,6 @@ impl<F: SegmentFs> DurableCell<F> {
         }
     }
 
-    /// Admission check for one command's worth of effects (the caller's
-    /// conservative byte estimate). `false` = park on [`Self::drained`].
-    pub fn would_fit(&self, bytes: usize) -> bool {
-        self.staging.would_fit(bytes)
-    }
-
     /// Current aggregate append budget and the absolute single-record
     /// ceiling. Durable document handlers use both before committing an
     /// exact planned full image (ADR-0043 D8).
@@ -949,12 +987,25 @@ impl<F: SegmentFs> DurableCell<F> {
         (self.staging.remaining_capacity() as usize, self.staging.max_record_len() as usize)
     }
 
-    /// Stage one effect. Admission was checked via [`Self::would_fit`]
-    /// with a conservative estimate, so refusal here is an invariant
-    /// violation, not backpressure. Returns the record's durable seq.
+    /// Stage one effect. [`Self::admit`] answered `Fits` to a conservative
+    /// estimate, so refusal here is an invariant violation, not
+    /// backpressure. Returns the record's durable seq.
     pub fn stage(&mut self, effect: &MutationEffect<'_>, class: FsyncClass) -> u64 {
+        // Canary: an effect applied under a walk is staged past its footer.
+        #[cfg(inf_canary_stage_past_footer)]
+        {
+            self.stage_past_footer();
+            if self.hold_past_footer(effect, class) {
+                return self.last_seq;
+            }
+        }
+        self.stage_now(effect, class)
+    }
+
+    /// [`Self::stage`]'s body.
+    fn stage_now(&mut self, effect: &MutationEffect<'_>, class: FsyncClass) -> u64 {
         assert!(!self.failed, "staging into a failed durable cell");
-        let _at = self.staging.stage(effect).expect("admission pre-checked by would_fit");
+        let _at = self.staging.stage(effect).expect("admission pre-checked by admit");
         self.commit.note_staged(class);
         self.records_appended += 1;
         self.last_seq += 1;
@@ -974,7 +1025,7 @@ impl<F: SegmentFs> DurableCell<F> {
     ) -> u64 {
         assert!(!self.failed, "staging into a failed durable cell");
         let _at =
-            table.stage_wal(&mut self.staging, effect).expect("admission pre-checked by would_fit");
+            table.stage_wal(&mut self.staging, effect).expect("admission pre-checked by admit");
         self.commit.note_staged(class);
         self.records_appended += 1;
         self.last_seq += 1;
@@ -1016,6 +1067,9 @@ impl<F: SegmentFs> DurableCell<F> {
         if self.failed {
             return;
         }
+        // The poll behind a footer's push, when no write came first.
+        #[cfg(inf_canary_stage_past_footer)]
+        self.stage_past_footer();
         // ADR-0178 D2: one refill per MAINTAIN entry, injected clock.
         self.budget.refill(cx.now);
         // ADR-0178 D5: a pending checkpoint block ages on that clock even
@@ -1041,14 +1095,11 @@ impl<F: SegmentFs> DurableCell<F> {
                 }
             }
             Ok((_report, None)) => {}
-            Err(err) => {
-                // ENOSPC discipline (S02): surfaced before any write needs
-                // the space; `space_exhausted()` gates admission at the
-                // command layer. Other I/O errors are fail-stop territory.
-                if !self.rotor.space_exhausted() {
-                    self.fail_stop("segment maintain", &err.to_string());
-                }
-            }
+            // A refusal for space is no error: the rotor reports it and
+            // `admit` refuses from there on (ADR-0221 D3). Any other stops
+            // the node, whether or not space is also refused: a cell that
+            // ran on would be closed with nothing left to reopen it.
+            Err(err) => self.fail_stop("segment maintain", &err.to_string()),
         }
         self.zero_fill(cx);
     }
@@ -1181,8 +1232,8 @@ impl<F: SegmentFs> DurableCell<F> {
             // this step, so a full map holds the frame (derived never to
             // occur: the map is at most the queue, the ledger and one).
             if !self.ack_map_admits() {
-                self.frame_waits_ack_map += u64::from(!self.ledger_holds_counted.ack_map);
-                self.ledger_holds_counted.ack_map = true;
+                self.frame_waits_ack_map += u64::from(!self.frame_holds_counted.ack_map);
+                self.frame_holds_counted.ack_map = true;
                 self.frame_held = true;
                 return;
             }
@@ -1217,20 +1268,15 @@ impl<F: SegmentFs> DurableCell<F> {
             // here: a reservation that waits below keeps the episode.
             let deferred = match self.rotor.begin_frame_deferred(frame_len, cx.now.as_millis()) {
                 Ok(deferred) => deferred,
-                Err(inf_log::LogError::NextNotReady { .. }) => {
-                    // A zero-fill op is in flight on the segment rotation
-                    // needs (ADR-0086 D4): the frame waits one completion,
-                    // exactly like the ENOSPC branch below.
-                    return;
-                }
-                Err(err) => {
-                    if self.rotor.space_exhausted() {
-                        // Typed refusal already gates new admissions; the
-                        // staged frame waits for space (maintain retries).
+                Err(err) => match Unplaced::of(&err) {
+                    Unplaced::NextFilling => return,
+                    Unplaced::NoSpace => {
+                        self.frame_waits_space += u64::from(!self.frame_holds_counted.space);
+                        self.frame_holds_counted.space = true;
                         return;
                     }
-                    self.fail_stop("frame reserve", &err.to_string());
-                }
+                    Unplaced::Stop => self.fail_stop("frame reserve", &err.to_string()),
+                },
             };
             let (slot, seal) = deferred;
             // The plan was made from the same rotor state the reservation
@@ -1280,8 +1326,8 @@ impl<F: SegmentFs> DurableCell<F> {
             Hold::ReorderWindow => self.frame_waits_reorder += u64::from(!self.frame_held),
             Hold::Barrier => self.frame_waits_barrier += u64::from(!self.frame_held),
             Hold::SealUnfolded => {
-                self.frame_waits_ledger += u64::from(!self.ledger_holds_counted.seal);
-                self.ledger_holds_counted.seal = true;
+                self.frame_waits_ledger += u64::from(!self.frame_holds_counted.seal);
+                self.frame_holds_counted.seal = true;
             }
         }
     }
@@ -1321,7 +1367,7 @@ impl<F: SegmentFs> DurableCell<F> {
     /// it was delivered, so no episode leaves a timer behind.
     fn note_issued(&mut self, cx: &mut LoopCx<'_>) {
         self.frame_held = false;
-        self.ledger_holds_counted = LedgerHoldsCounted::default();
+        self.frame_holds_counted = FrameHoldsCounted::default();
         let ended = [self.fill_episode.take(), self.group_episode.take()];
         let mut timers = cx.timers();
         for episode in ended.into_iter().flatten() {
@@ -1441,7 +1487,7 @@ impl<F: SegmentFs> DurableCell<F> {
         let lease = self.staging.seal(slot.first_record_lsn(), covered, slot.layout());
         debug_assert_eq!(lease.frame_len(), slot.len(), "sealed bytes match the reservation");
         // A pending ckpt-begin marker rides this frame: its LSN is now
-        // real (ADR-0016 D3).
+        // real (ADR-0221 D9).
         self.ckpt.on_frame_sealed(&lease);
         let Reserved::Slot(point) = self.ack_map.reserve() else {
             panic!("an ack point into a full map: the LOG step holds the frame first");
@@ -1632,7 +1678,7 @@ impl<F: SegmentFs> DurableCell<F> {
         self.acks_last_sec = self.acks_gated - self.tick_acks_prev;
         self.tick_acks_prev = self.acks_gated;
         self.check_barrier_class_tripwire();
-        self.commit.note_everysec_tick();
+        self.commit.owe_through_now(SyncAsker::Tick);
     }
 
     /// The stop drain's final sync (ADR-0199 D3): the everysec tick's
@@ -1642,7 +1688,7 @@ impl<F: SegmentFs> DurableCell<F> {
     /// whose every queued byte is under an entry in flight owes nothing new,
     /// and that entry is the final sync; a clean one is free (counted idle).
     pub fn request_final_sync(&mut self) {
-        self.commit.note_everysec_tick();
+        self.commit.owe_through_now(SyncAsker::Stop);
     }
 
     /// `Ok` when nothing durable is in motion: nothing staged, no frame in
@@ -1798,6 +1844,11 @@ impl<F: SegmentFs> DurableCell<F> {
             staging_resident_bytes: self.staging.resident_bytes() as u64,
             manifests_published: manifest.published,
             manifests_aborted: manifest.aborted,
+            manifest_abandoned: manifest.abandoned,
+            ckpt_gate_waits: manifest.gate_waits,
+            ckpt_gate_wait_ns_max: manifest.gate_wait_ns_max,
+            ckpt_gate_wait_ns_sum: manifest.gate_wait_ns_sum,
+            ckpt_end_sync_ns_sum: self.ckpt.end_sync.ns_sum(),
             fsyncs_per_sec: self.fsyncs_last_sec,
             acks_per_sec: self.acks_last_sec,
             fsync_p50_us: self.commit.fsync_latency_hist().percentile(50.0),
@@ -1836,6 +1887,7 @@ impl<F: SegmentFs> DurableCell<F> {
             frame_waits_barrier: self.frame_waits_barrier,
             frame_waits_rotation: self.frame_waits_rotation,
             frame_waits_reorder: self.frame_waits_reorder,
+            frame_waits_space: self.frame_waits_space,
             frame_waits_ledger: self.frame_waits_ledger,
             frame_waits_ack_map: self.frame_waits_ack_map,
             ledger_prealloc_deferrals: self.ledger_prealloc_deferrals,
@@ -1879,6 +1931,13 @@ impl<F: SegmentFs> DurableCell<F> {
             ckpt_io_mode_buffered: ckpt.io_mode_buffered,
             ckpt_io_mode_downgrades: ckpt.io_mode_downgrades,
             ckpt_bound_splits: ckpt.bound_splits,
+            ckpt_begins_unplaced: ckpt.begins_unplaced,
+            ckpt_end_syncs: self.commit.stats().footer_syncs_asked,
+            #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
+            ckpt_footers: self.ckpt.footers,
+            #[cfg(inf_canary_stage_past_footer)]
+            effects_past_footer: self.past_footer.staged,
+            ckpt_marker_reuses: ckpt.marker_reuses,
             ckpt_block_wait_ns_max: ckpt.block_wait_ns_max,
             write_amp_milli_log_checkpoint: write_amp,
             write_amp_log_checkpoint_undefined: undefined,
@@ -1905,12 +1964,6 @@ impl<F: SegmentFs> DurableCell<F> {
     /// Manifest/truncation gauges (tests, INFO).
     pub fn manifest_stats(&self) -> ManifestStats {
         self.manifest.stats()
-    }
-
-    /// Admission gate for durable writes when preallocation failed
-    /// (ENOSPC — degrade loudly, never corrupt).
-    pub fn space_exhausted(&self) -> bool {
-        self.rotor.space_exhausted()
     }
 }
 
@@ -1955,6 +2008,102 @@ fn coalesce_ack_map<X>(
     covers_within: impl Fn(Lsn, Lsn) -> bool,
 ) {
     map.merge_adjacent(|a, b| b.end <= written && !covers_within(a.end, b.end));
+}
+
+/// What the LOG step does with a frame the rotor has no slot for.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Unplaced {
+    /// A zero-fill op is in flight on the segment rotation needs (ADR-0086
+    /// D4): the frame waits one completion.
+    NextFilling,
+    /// The rotation's own creation is refused for space: the frame waits, and
+    /// the refusal gates new admissions. No legal geometry reaches it: row 5
+    /// leaves the active segment room for what is staged (ADR-0221 D3).
+    NoSpace,
+    /// Anything else stops the node, whether or not space is also refused. No
+    /// legal geometry reaches it here either: the rows are the classifier's.
+    Stop,
+}
+
+impl Unplaced {
+    fn of(err: &inf_log::LogError) -> Unplaced {
+        match err {
+            inf_log::LogError::NextNotReady { .. } => Unplaced::NextFilling,
+            inf_log::LogError::NoSpace { .. } => Unplaced::NoSpace,
+            // fsync-fail-stop-allow: classified to the stop, with every I/O error
+            inf_log::LogError::Fsync(_) | inf_log::LogError::Io { .. } => Unplaced::Stop,
+        }
+    }
+}
+
+#[cfg(test)]
+mod unplaced_tests {
+    use std::path::PathBuf;
+
+    use inf_foundation::fault::{self, FaultSpec};
+    use inf_log::fs::SegmentFs as _;
+    use inf_log::fs::mem::MemFs;
+    use inf_log::{
+        FrameBuilder, FrameLayout, FrameStamp, LogError, LogGeometry, NsId, RecordView,
+        SegmentConfig, SegmentId, SegmentRotor, StagingConfig,
+    };
+
+    use super::Unplaced;
+
+    /// What the rotation of a rotor closed for space answers, `point` fired in
+    /// it.
+    fn rotation(point: &'static str) -> Unplaced {
+        fault::disarm_all();
+        let (fs, log) = (MemFs::new(), PathBuf::from("log"));
+        fs.create_dir_all(&log).expect("the log directory");
+        let segment = SegmentConfig { segment_bytes: 16 << 10, ..Default::default() };
+        let geometry = LogGeometry::new(StagingConfig::with_capacity(4 << 10), segment);
+        let mut rotor =
+            SegmentRotor::create_fresh_deferred(fs, log, geometry.expect("legal")).expect("rotor");
+        fault::arm(inf_log::fault::PREALLOC_NO_SPACE, FaultSpec::Nth(1));
+        let (report, _) = rotor.maintain_deferred(0).expect("a refusal for space");
+        assert!(report.prealloc_failed && rotor.space_exhausted(), "VACUOUS closed");
+        fault::arm(point, FaultSpec::Nth(1));
+        loop {
+            let mut frame = FrameBuilder::new();
+            let value = [0x5A; 1000];
+            frame.append(&RecordView::StringPostImage { ns: NsId(1), key: b"key", value: &value });
+            let slot = match rotor.begin_frame_deferred(frame.frame_len(), 0) {
+                Ok((slot, None)) => slot,
+                Ok((_, Some(_))) => panic!("VACUOUS refused: the rotation made its segment"),
+                Err(err) => {
+                    fault::disarm_all();
+                    return Unplaced::of(&err);
+                }
+            };
+            let stamp = FrameStamp { epoch: 1, seq: 1, covered_lsn: 0 };
+            let bytes = frame.finalize(slot.first_record_lsn(), stamp, FrameLayout::Packed);
+            rotor.commit_frame(slot, bytes).expect("the frame");
+        }
+    }
+
+    /// A frame with no slot waits for space where the rotation is refused for
+    /// it, and stops the node over a failed barrier of the log directory, a
+    /// cell closed for space or not.
+    #[test]
+    fn a_closed_cells_frame_waits_for_space_alone() {
+        use inf_log::fault::{DIR_FSYNC_FAIL, PREALLOC_NO_SPACE};
+        assert_eq!(rotation(PREALLOC_NO_SPACE), Unplaced::NoSpace);
+        assert_eq!(rotation(DIR_FSYNC_FAIL), Unplaced::Stop);
+    }
+
+    /// Of every error a placing answers, a segment still filling and a lack of
+    /// space wait, and no I/O error does.
+    #[test]
+    fn no_io_error_of_a_placing_waits() {
+        let segment = SegmentId(1);
+        assert_eq!(Unplaced::of(&LogError::NextNotReady { segment }), Unplaced::NextFilling);
+        assert_eq!(Unplaced::of(&LogError::NoSpace { segment }), Unplaced::NoSpace);
+        for code in [libc::EMFILE, libc::EIO, libc::EEXIST, libc::ENOSPC] {
+            let source = std::io::Error::from_raw_os_error(code);
+            assert_eq!(Unplaced::of(&LogError::Io { segment, source }), Unplaced::Stop, "{code}");
+        }
+    }
 }
 
 #[cfg(test)]

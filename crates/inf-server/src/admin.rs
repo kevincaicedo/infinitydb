@@ -1886,8 +1886,8 @@ mod tests {
     }
 
     /// v0.4.0-alpha instrument fix: the typed `-BUSY` staging-admission
-    /// refusals surface in `INFO persistence` — the `would_fit`
-    /// pre-check stages nothing, so no other counter records them (the
+    /// refusals surface in `INFO persistence` — the late check
+    /// stages nothing, so no other counter records them (the
     /// 24 h soak took 31 M with no server-side trace).
     #[test]
     fn info_persistence_renders_admission_busy_refusals() {

@@ -128,11 +128,9 @@ impl Rig {
             0,
             &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
         );
-        let geometry = LogGeometry::new(
-            StagingConfig::default(),
-            SegmentConfig { segment_bytes: 8 << 20, ..Default::default() },
-        )
-        .expect("geometry");
+        let segment = SegmentConfig { segment_bytes: 8 << 20, ..Default::default() };
+        let staging = StagingConfig::with_capacity(inf_log::max_staging_capacity_bytes(segment));
+        let geometry = LogGeometry::new(staging, segment).expect("geometry");
         let rotor = SegmentRotor::create_fresh(fs.clone(), dirs.log, geometry).expect("fresh log");
         Rig {
             table,

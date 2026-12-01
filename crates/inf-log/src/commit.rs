@@ -13,7 +13,7 @@
 //!
 //! ```text
 //! EXECUTE   stage(effect) → note_staged(class)         (always ⇒ its frame owes a barrier)
-//! on_timer  note_everysec_tick()                       (injected wheel, L7)
+//! on_timer  owe_through_now(SyncAsker::Tick)           (injected wheel, L7)
 //! LOG       staging.can_seal()?
 //!             ├─ frame_plan(..) → Wait(hold)? hold the frame; else Seal(plan)
 //!             ├─ rotor.begin_frame_deferred → (slot, seal?)
@@ -512,6 +512,10 @@ pub struct CommitStats {
     /// under the coverage tail, with nothing staged: an entry in flight is
     /// the tick's barrier (ADR-0199 D2.2). Per cell.
     pub covered_ticks: u64,
+    /// Syncs the stop and a checkpoint's footer asked for, each by the tick's
+    /// rule; the tick's own are its idle, its covered and its dues.
+    pub stop_syncs_asked: u64,
+    pub footer_syncs_asked: u64,
 }
 
 /// A file handle the ledger keeps alive until its fsync completes.
@@ -564,6 +568,18 @@ struct PendingFsync<File> {
     /// (§8.4 — the cell is fail-stopping; nothing past it may be claimed).
     failed: bool,
     held: HeldHandle<File>,
+}
+
+/// Who asks [`GroupCommit::owe_through_now`]: one rule, three callers, each
+/// counted apart (ADR-0221 D2).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SyncAsker {
+    /// The everysec timer, plane-armed on the injected wheel (L7).
+    Tick,
+    /// The stop's final sync (ADR-0199 D3).
+    Stop,
+    /// A checkpoint's footer: its swap waits for what is staged by then.
+    Footer,
 }
 
 /// What a barrier owes (ADR-0199 D1): every queued ledger byte below
@@ -805,27 +821,40 @@ impl<File: SegmentFile> GroupCommit<File> {
         }
     }
 
-    /// The everysec timer fired (plane-armed on the injected wheel — L7),
-    /// or the stop's final-sync request runs its rule (ADR-0199 D2.2, D3).
-    /// The tick's promise is every byte queued and every record staged
-    /// before it: a held frame (fill, group hold, extent barrier) leaves the
-    /// byte counters clean while acked records wait in the builder, so a
-    /// staged record is dirty. A clean tick (nothing dirty, nothing staged)
-    /// is idle and free. A dirty tick owes every queued byte; a tick whose
-    /// every queued byte is already under the coverage tail, with nothing
-    /// staged, owes nothing (the entry in flight is its barrier) and is
-    /// counted covered.
-    pub fn note_everysec_tick(&mut self) {
+    /// Owes a barrier over all there is now, for `asker` (ADR-0199 D2.2,
+    /// ADR-0221 D2). What is promised is every byte queued and every record
+    /// staged before the call: a held frame (fill, group hold, extent
+    /// barrier) leaves the byte counters clean while acked records wait in
+    /// the builder, so a staged record is dirty. A clean ledger (nothing
+    /// dirty, nothing staged) is idle and free. A dirty one owes every queued
+    /// byte; one whose every queued byte is already under the coverage tail,
+    /// with nothing staged, owes nothing (the entry in flight is its barrier)
+    /// and is counted covered.
+    pub fn owe_through_now(&mut self, asker: SyncAsker) {
+        let of_the_tick = match asker {
+            SyncAsker::Tick => true,
+            SyncAsker::Stop => {
+                self.stats.stop_syncs_asked += 1;
+                false
+            }
+            SyncAsker::Footer => {
+                self.stats.footer_syncs_asked += 1;
+                false
+            }
+        };
         if self.queued_bytes == self.durable_bytes && !self.owed.unqueued.any() {
-            self.stats.idle_ticks += 1;
+            self.stats.idle_ticks += u64::from(of_the_tick);
             return;
         }
         self.owed.through = self.queued_bytes;
-        self.owed.unqueued.owe_frame();
+        // Canary: the footer's sync owes what is queued, not the builder.
+        if cfg!(not(inf_canary_ckpt_footer_owes_no_frame)) || !matches!(asker, SyncAsker::Footer) {
+            self.owed.unqueued.owe_frame();
+        }
         if !self.sync_due() {
             // Counted before the plant strands the due, so the stop's reach
             // reads the shape and the liveness oracle reads the red.
-            self.stats.covered_ticks += 1;
+            self.stats.covered_ticks += u64::from(of_the_tick);
             // Canary: a covered tick owes one byte past the queue, the
             // stranded due only a later frame clears.
             #[cfg(inf_canary_due_outlives_coverage)]
@@ -1904,7 +1933,7 @@ mod tests {
         let b = plain(&mut gc, lsn(0, 128), 64);
         write(&mut gc, a);
         // The tick fires with B in flight: the standalone covers A only.
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(gc.standalone_fsync_due());
         let t1 = gc.register_standalone_fsync(Nanos::ZERO);
         assert!(gc.sync_due(), "B's bytes are queued outside the coverage — the due stays");
@@ -2111,7 +2140,7 @@ mod tests {
     fn everysec_tick_is_not_idle_while_records_are_staged() {
         let mut gc = commit();
         gc.note_staged(FsyncClass::Everysec);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert_eq!(gc.stats().idle_ticks, 0, "a tick over staged records is not idle");
         assert_eq!(gc.stats().covered_ticks, 0, "a staged record is owed: the tick is not covered");
         assert!(gc.sync_due(), "the staged record's due survives the tick");
@@ -2122,7 +2151,7 @@ mod tests {
         write(&mut gc, a);
         assert_eq!(gc.on_fsync_complete(t, Nanos::ZERO), Some(lsn(0, 64)));
         // The seal drained the builder: a clean tick is idle again.
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert_eq!(gc.stats().idle_ticks, 1);
         assert!(!gc.sync_due());
     }
@@ -2137,10 +2166,10 @@ mod tests {
         let mut gc = commit();
         plain(&mut gc, lsn(0, 100), 100);
         write_oldest(&mut gc);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         let t = gc.register_standalone_fsync(Nanos::ZERO);
         assert!(!gc.sync_due(), "the standalone discharged the tick's due");
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert_eq!(gc.stats().covered_ticks, 1);
         assert!(!gc.sync_due(), "a due with nothing to cover outlives every barrier");
         gc.on_fsync_complete(t, Nanos::ZERO);
@@ -2148,9 +2177,33 @@ mod tests {
         assert_eq!(gc.pending_fsyncs(), 0);
         assert!(gc.drained());
         assert!(!gc.standalone_fsync_due(), "nothing written past the watermark");
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.sync_due(), "a clean tick owes nothing");
         assert_eq!(gc.stats().idle_ticks, 1);
+    }
+
+    /// The tick, the stop and a footer ask by one rule and are counted apart:
+    /// over a clean ledger and over a covered one, the stop's and the footer's
+    /// asks move neither of the tick's counts.
+    #[test]
+    fn each_asker_is_counted_apart() {
+        let mut gc = commit();
+        gc.owe_through_now(SyncAsker::Stop);
+        gc.owe_through_now(SyncAsker::Footer);
+        assert_eq!(gc.stats().idle_ticks, 0, "an idle tick that was none");
+        gc.owe_through_now(SyncAsker::Tick);
+        assert_eq!(gc.stats().idle_ticks, 1);
+        plain(&mut gc, lsn(0, 100), 100);
+        write_oldest(&mut gc);
+        gc.owe_through_now(SyncAsker::Tick);
+        let t = gc.register_standalone_fsync(Nanos::ZERO);
+        gc.owe_through_now(SyncAsker::Stop);
+        gc.owe_through_now(SyncAsker::Footer);
+        assert_eq!(gc.stats().covered_ticks, 0, "a covered tick that was none");
+        gc.owe_through_now(SyncAsker::Tick);
+        assert_eq!(gc.stats().covered_ticks, 1);
+        assert_eq!((gc.stats().stop_syncs_asked, gc.stats().footer_syncs_asked), (2, 2));
+        gc.on_fsync_complete(t, Nanos::ZERO);
     }
 
     /// ADR-0199 D2.2: the same over a frame's own linked fdatasync.
@@ -2158,12 +2211,12 @@ mod tests {
     fn a_tick_over_a_covering_linked_sync_owes_nothing() {
         let mut gc = commit();
         gc.note_staged(FsyncClass::Everysec);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert_eq!(gc.frame_plan(false, false), LINKED);
         let queued = queue(&mut gc, lsn(0, 64), 64, SealPlan::LinkedFsync);
         let (a, t) = (queued.id, ticket(queued));
         assert!(!gc.sync_due(), "the linked sync discharged the due");
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert_eq!(gc.stats().covered_ticks, 1);
         write(&mut gc, a);
         assert_eq!(gc.on_fsync_complete(t, Nanos::ZERO), Some(lsn(0, 64)));
@@ -2179,7 +2232,7 @@ mod tests {
         gc.note_staged(FsyncClass::Always);
         let queued = queue(&mut gc, lsn(0, 4096), 4096, SealPlan::WriteThrough);
         assert!(!gc.sync_due(), "the write-through ticket discharged the due");
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert_eq!(gc.stats().covered_ticks, 1);
         let FrameBarrier::WriteThrough(t) = write(&mut gc, queued.id) else {
             panic!("a write-through frame carries its ticket");
@@ -2213,7 +2266,7 @@ mod tests {
         let standalone = gc.register_standalone_fsync(Nanos::ZERO);
         assert_eq!(named(&gc), None, "the standalone covers the target");
         gc.note_staged(FsyncClass::Everysec);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         let staged = Due { through_bytes: 100, covered_bytes: 100, frame_owes: true };
         assert_eq!(named(&gc), Some(staged), "the tick owes the staged record's frame");
         gc.on_fsync_complete(standalone, Nanos::ZERO);
@@ -2229,23 +2282,23 @@ mod tests {
     #[test]
     fn everysec_tick_is_free_when_clean_and_dedupes_against_pending() {
         let mut gc = commit();
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.standalone_fsync_due(), "nothing dirty: idle tick");
         assert_eq!(gc.stats().idle_ticks, 1);
 
         plain(&mut gc, lsn(0, 100), 100);
         write_oldest(&mut gc);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert_eq!(gc.stats().covered_ticks, 0, "no entry covers the written frame yet");
         assert!(gc.standalone_fsync_due());
         let t = gc.register_standalone_fsync(Nanos::ZERO);
         assert!(!gc.sync_due(), "the standalone covers the tick's due");
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.standalone_fsync_due(), "pending sync already covers written bytes");
         assert_eq!(gc.stats().covered_ticks, 1, "the pending standalone covers every queued byte");
         assert!(!gc.sync_due(), "a tick over a covering standalone owes nothing");
         gc.on_fsync_complete(t, Nanos::ZERO);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.standalone_fsync_due(), "clean again");
         assert!(!gc.sync_due(), "clean again: nothing owed");
         assert_eq!(gc.stats().idle_ticks, 2);
@@ -2258,7 +2311,7 @@ mod tests {
         write_oldest(&mut gc);
         // A second frame is queued but its write has not completed.
         plain(&mut gc, lsn(0, 220), 120);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(gc.standalone_fsync_due());
         let t = gc.register_standalone_fsync(Nanos::ZERO);
         // The sync may not include the in-flight write: covers stops there.
@@ -2342,7 +2395,7 @@ mod tests {
         gc.note_staged(FsyncClass::Always);
         plain(&mut gc, lsn(0, 100), 100);
         write_oldest(&mut gc);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.standalone_fsync_due(), "dues accumulate behind the barriers");
 
         // Barriers drain: the deferred data sync may now issue.
@@ -2362,7 +2415,7 @@ mod tests {
         let b = gc.register_boot_barrier(lsn(0, 0), None, Nanos::ZERO);
         plain(&mut gc, lsn(0, 100), 100);
         write_oldest(&mut gc);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.standalone_fsync_due(), "barrier in flight: due accumulates");
         assert_eq!(gc.on_fsync_complete(b, Nanos::from_micros(5)), Some(lsn(0, 0)));
         assert_eq!(gc.watermark(), Some(lsn(0, 0)), "frame bytes stay uncovered");
@@ -2395,7 +2448,7 @@ mod tests {
         plain(&mut gc, lsn(1, 80), 80);
         assert!(!gc.frame_fsync_due(), "barrier counts as in-flight");
         write_oldest(&mut gc);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.standalone_fsync_due());
         gc.on_fsync_complete(p2, Nanos::from_micros(40));
         assert!(gc.standalone_fsync_due());
@@ -2512,7 +2565,7 @@ mod tests {
         let t = through(&mut gc, lsn(0, 4096), 4096);
         assert_eq!(gc.write_through_in_flight(), 1);
         write_oldest(&mut gc);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         // Everything written is already promised by the write-through
         // ticket (covers == written): the tick is deduped, not blocked.
         assert!(!gc.standalone_fsync_due());
@@ -2548,7 +2601,7 @@ mod tests {
         gc.note_staged(FsyncClass::Everysec);
         plain(&mut gc, lsn(0, 16384), 4096);
         write_oldest(&mut gc);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(gc.standalone_fsync_due());
         let s = gc.register_standalone_fsync(Nanos::ZERO);
         gc.note_staged(FsyncClass::Always);
@@ -2671,7 +2724,7 @@ mod tests {
         let c = plain(&mut gc, lsn(0, 300), 50);
         write(&mut gc, c);
         write(&mut gc, b);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.standalone_fsync_due(), "nothing is written as a prefix yet");
         write(&mut gc, a);
         assert!(gc.standalone_fsync_due());
@@ -2733,7 +2786,7 @@ mod tests {
         let mut gc = commit();
         let a = plain(&mut gc, lsn(0, 4096), 4096);
         write(&mut gc, a);
-        gc.note_everysec_tick();
+        gc.owe_through_now(SyncAsker::Tick);
         let t = gc.register_standalone_fsync(Nanos::ZERO);
         assert_eq!(gc.on_fsync_complete(t, Nanos::from_micros(500)), Some(lsn(0, 4096)));
         assert_eq!(gc.syncs_in_flight(), 0, "the ledger is empty");

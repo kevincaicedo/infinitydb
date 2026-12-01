@@ -98,7 +98,7 @@ struct HeldClock {
 /// effect reads injected time). Open, the cell reads the monotonic clock
 /// plus whatever a past hold ran ahead of it. Held, the cell reads a
 /// value only the test advances, so time-paced cell work (the
-/// checkpoint stream's ADR-0017 D6 pace) moves by the test's steps instead
+/// checkpoint stream's ADR-0221 D11 pace) moves by the test's steps instead
 /// of by the host's speed. Readings never go backwards.
 struct ClockGate {
     /// Started on the cell thread where the loop is built (the origin
@@ -578,7 +578,7 @@ impl Node {
     }
 
     /// Durable node with the bytes-appended checkpoint trigger armed
-    /// (M2-S10, ADR-0016 D7) in its product form: the S36 derived
+    /// (M2-S10, ADR-0221 D13) in its product form: the S36 derived
     /// interval above `floor_bytes`.
     fn start_durable_auto_ckpt(cells: u16, data_dir: &std::path::Path, floor_bytes: u64) -> Node {
         Node::start_with(cells, Some(data_dir.to_path_buf()), CkptTrigger::Derived { floor_bytes })
@@ -993,15 +993,7 @@ impl Node {
                 if let Some((dir, _catalog, control)) = &boot {
                     let cfg = inf_server::DurableConfig {
                         data_dir: dir.clone(),
-                        geometry: inf_log::LogGeometry::new(
-                            staging.unwrap_or_default(),
-                            inf_log::SegmentConfig {
-                                segment_bytes: 8 << 20, // small: tests rotate
-                                io_mode,
-                                ..Default::default()
-                            },
-                        )
-                        .expect("the node's log geometry"),
+                        geometry: node_geometry(staging.unwrap_or_default(), io_mode),
                         ckpt: ckpt.config(),
                         recover,
                         flush_bound: 1,
@@ -1246,7 +1238,7 @@ impl Node {
         let at_default = self.join_cells(end);
         // The control thread is detached (`spawn_control`) and outlives the
         // join above: delegated unlinks (truncated segments, stale `.ick`s —
-        // ADR-0017) drain asynchronously. A restart on the same data dir
+        // ADR-0221 D16) drain asynchronously. A restart on the same data dir
         // would race that leftover queue against the new node's boot GC —
         // both remove the same below-floor files, the loser hits ENOENT,
         // and recovery fail-stops (§8.4). A real node cannot express this
@@ -1366,6 +1358,19 @@ impl Drop for Node {
 /// Each cell's stop hold, published by its thread beside its phase byte and
 /// read by the drain timeout's message.
 type StopHolds = Arc<Vec<std::sync::Mutex<Option<inf_server::StopHold>>>>;
+
+/// A node's log: 8 MiB segments, so tests rotate, and the ring asked for, or
+/// the largest those segments hold where it asks for more (the harness rule,
+/// ADR-0221 D3).
+fn node_geometry(
+    staging: inf_log::StagingConfig,
+    io_mode: inf_log::SegmentIoMode,
+) -> inf_log::LogGeometry {
+    let segment = inf_log::SegmentConfig { segment_bytes: 8 << 20, io_mode, ..Default::default() };
+    let capacity_bytes = staging.capacity_bytes.min(inf_log::max_staging_capacity_bytes(segment));
+    let staging = inf_log::StagingConfig { capacity_bytes, ..staging };
+    inf_log::LogGeometry::new(staging, segment).expect("the node's log geometry")
+}
 
 /// A cell's stop phase as one byte, so the cell publishes it without a
 /// lock; 0 is a cell that has not read its phase since the stop began.
@@ -4257,7 +4262,7 @@ fn wait_demoted(c: &mut TcpStream, min_confirmed: u64) {
 
 /// The reusable paced-checkpoint driver: holds every cell's clock, requests a checkpoint on every
 /// cell, then alternates `pump` with one `step` of cell time. The walk's
-/// pace (ADR-0017 D6: at most `stream_bytes_per_sec × elapsed` streamed,
+/// pace (ADR-0221 D11: at most `stream_bytes_per_sec × elapsed` streamed,
 /// in injected time) is read from the cell clock, so each step admits one step's worth of
 /// walk bytes and the walk cannot outrun the pump whatever the host's
 /// speed: it spans at least `walk bytes / (pace × step)` pump calls. A
@@ -5493,7 +5498,7 @@ fn fuzzy_checkpoint_streams_under_live_writes() {
 }
 
 /// M2-S10 trigger policy v1: the bytes-appended-since-last-checkpoint
-/// threshold fires without any manual request (ADR-0016 D7).
+/// threshold fires without any manual request (ADR-0221 D13).
 #[test]
 fn bytes_threshold_triggers_a_checkpoint() {
     let dir = temp_data_dir("ckpt-auto");
@@ -5515,11 +5520,14 @@ fn bytes_threshold_triggers_a_checkpoint() {
             i += 1;
         }
         let info = info_persistence(&mut c);
-        if !info.contains("ckpts_completed:0") || Instant::now() > deadline {
+        // The trigger's gauges move at the name's barrier, one after the
+        // rename `ckpts_completed` counts, and are read once the MANIFEST
+        // names the image (ADR-0221 D4).
+        if info_u64(&info, "manifests_published") > 0 || Instant::now() > deadline {
             break info;
         }
     };
-    assert!(!info.contains("ckpts_completed:0"), "threshold trigger produced a checkpoint: {info}");
+    assert!(info_u64(&info, "manifests_published") > 0, "the threshold's checkpoint: {info}");
     // M4.5-S36 (ADR-0088 D4/D7): the trigger is derived and reported —
     // the interval in force is at least the floor (16 KiB here) and, once
     // a checkpoint published, twice its on-disk size or the floor; the
@@ -6325,7 +6333,7 @@ fn truncation_bounds_log_size_and_restart_recovers_from_checkpoint() {
     assert!(info_u64(&info, "manifests_published") >= 1, "manifest published: {info}");
     assert!(info_u64(&info, "segments_truncated") >= 2, "both sealed segments deleted: {info}");
 
-    // Writes stopped: let the in-flight (paced — ADR-0017) cycle drain,
+    // Writes stopped: let the in-flight (paced — ADR-0221 D11) cycle drain,
     // then every sample must hold the steady-state bound — interval
     // (1 MiB) fits inside the active segment, so live = active +
     // prealloc'd next (+1 transient around a rotation).
@@ -6350,7 +6358,7 @@ fn truncation_bounds_log_size_and_restart_recovers_from_checkpoint() {
 
     // On-disk truth matches the gauges: ≤ 3 segment files — polled
     // briefly, because unlinks are *delegated* to the control thread
-    // (ADR-0017: a large unlink on the loop is a measured p99.9 stall)
+    // (ADR-0221 D16: a large unlink on the loop is a measured p99.9 stall)
     // and it drains its queue asynchronously after the cells stop. The
     // runtime GC kept exactly one published .ick (a walk may have been
     // mid-flight at shutdown — its .ick.new orphan is the boot GC's job,
@@ -8311,6 +8319,20 @@ fn direct_segments_converge_to_fua_and_survive_restart() {
     assert!(info_field(&after, "fua_latency_p50_us") > 0, "{after}");
     assert!(info_field(&after, "log_padding_bytes") > 0, "v3 padding is disclosed");
     assert_eq!(info_field(&after, "barrier_class_degraded"), 0);
+    // The boot's tail is the highest-numbered segment, the one preallocated
+    // behind the active: a stop inside its zero-fill leaves it sparse, and
+    // it then reopens FLUSH-class (ADR-0086 D4: the fact is read from the
+    // file). Both fills have ended before this stop.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let info = info_persistence(&mut c);
+        if info_field(&info, "zero_fill_bytes") >= 16 << 20 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the next segment's zero-fill never ended:\n{info}");
+        #[allow(clippy::disallowed_methods)] // test harness thread, not cell code
+        std::thread::sleep(Duration::from_millis(2));
+    }
     drop(c);
     node.stop();
 
@@ -9035,22 +9057,23 @@ fn dropped_tiered_namespace_reboots_without_a_checkpoint() {
     let dir = temp_data_dir("drop-reboot");
     let node = Node::start_durable(2, &dir);
     seed_tiered_namespace_with_checkpoint(&node, &dir, 64);
-    // Every clock held before the drop: no tick fires after each cell's
-    // first iteration on it, so the drop's cleanup checkpoint keeps its
-    // begin marker above the watermark and its MANIFEST swap waits for the
-    // watermark to cover that marker. The cut below finds it unpublished
-    // however late this thread reaches the stop.
-    node.clock_gates.iter().for_each(|gate| gate.hold());
+    // A directory where each cell's MANIFEST is staged: the drop's cleanup
+    // checkpoint is refused its staging file and tries again for ever, its
+    // image held (ADR-0221 D4). The cut below finds it unpublished however
+    // late this thread reaches the stop.
+    let staged = |cell: u16| dir.join(format!("shard-{cell}")).join("MANIFEST.new");
+    (0..2).for_each(|cell| std::fs::create_dir(staged(cell)).expect("the staging name taken"));
     let mut c = node.connect();
     c.write_all(&cmd(&[b"INF.NS", b"DROP", b"cold"])).expect("write");
     read_exactly(&mut c, b"+OK\r\n");
     drop(c);
     // A synced stop's drain would publish that checkpoint.
     node.expect_crash_loss(
-        "the cut is the subject: the stop loses the cleanup checkpoint's begin marker, and the \
+        "the cut is the subject: the stop leaves the cleanup checkpoint unpublished, and the \
          reboot reads META and the MANIFEST the drop left",
     );
     node.stop();
+    (0..2).for_each(|cell| std::fs::remove_dir(staged(cell)).expect("the staging name free"));
 
     // No checkpoint since the drop: every MANIFEST still names ns 16.
     for cell in 0..2u16 {

@@ -1,5 +1,5 @@
 //! The log's geometry (ADR-0191): a staging configuration and a segment
-//! configuration are one checked pair, and a segment holds the largest frame
+//! configuration are one checked pair, and a segment holds two of the largest frame
 //! the ring can seal as it lies on the device — `capacity_bytes` packed under
 //! `Buffered`, `align_up(capacity_bytes, 4096)` under `Direct`.
 //!
@@ -16,12 +16,17 @@ use inf_log::fs::mem::MemFs;
 use inf_log::fs::{SegmentFs, SegmentIoMode};
 use inf_log::{
     DEFAULT_MAX_FRAME_LEN, FRAME_ALIGN, FRAME_HEADER_LEN, FRAME_TRAILER_LEN, FrameLayout,
-    LogGeometry, LogGeometryError, MIN_FRAME_LEN, MutationEffect, NsId, SegmentConfig,
-    SegmentRotor, StagingConfig, StagingRing, max_sealed_frame_bytes,
+    LogGeometry, LogGeometryError, MIN_FRAME_LEN, MutationEffect, NsId, PoolWaitBound,
+    PreallocPolicy, SegmentConfig, SegmentRotor, StagingConfig, StagingRing, least_segment_bytes,
+    max_sealed_frame_bytes, max_staging_capacity_bytes,
 };
 
 const FRAME_OVERHEAD: u32 = (FRAME_HEADER_LEN + FRAME_TRAILER_LEN) as u32;
 const MIB: u32 = 1 << 20;
+/// The least legal segment beside a 4 MiB ring: `Buffered`, where nothing
+/// waits, and `Direct` under the default quarter wait.
+const LEAST_4_MIB: u64 = 8_392_704;
+const LEAST_4_MIB_QUARTER: u64 = 11_190_272;
 const MODES: [SegmentIoMode; 2] = [SegmentIoMode::Buffered, SegmentIoMode::Direct];
 /// The largest `u32` segment size that ends on a block: 4 GiB − 4 KiB.
 const TOP_BLOCK: u32 = u32::MAX - (FRAME_ALIGN - 1);
@@ -47,9 +52,16 @@ fn judge(capacity_bytes: u32, segment_bytes: u32, io_mode: SegmentIoMode) -> Res
         .map_err(|refused| format!("{refused:?}"))
 }
 
-fn below(segment_bytes: u32, frame: u32, capacity: u32, io_mode: SegmentIoMode) -> String {
+fn below(
+    segment_bytes: u32,
+    least: u64,
+    frame: u32,
+    capacity: u32,
+    io_mode: SegmentIoMode,
+) -> String {
     let refused = LogGeometryError::SegmentBelowFrame {
         segment_bytes,
+        least_segment_bytes: least,
         frame_bytes: frame,
         capacity_bytes: capacity,
         layout: layout(io_mode),
@@ -68,13 +80,14 @@ fn unaligned(segment_bytes: u32) -> String {
 /// 4096).
 #[test]
 fn segment_below_the_largest_frame_is_refused() {
-    for io_mode in MODES {
+    for (io_mode, least) in MODES.into_iter().zip([LEAST_4_MIB, LEAST_4_MIB_QUARTER]) {
         let refused = LogGeometry::new(StagingConfig::default(), segment(65_536, io_mode))
             .expect_err("expected SegmentBelowFrame: a 64 KiB segment beside 4 MiB of staging");
         assert_eq!(
             refused,
             LogGeometryError::SegmentBelowFrame {
                 segment_bytes: 65_536,
+                least_segment_bytes: least,
                 frame_bytes: 4 * MIB,
                 capacity_bytes: 4 * MIB,
                 layout: layout(io_mode),
@@ -84,36 +97,86 @@ fn segment_below_the_largest_frame_is_refused() {
     }
 }
 
-/// The floor — a segment of exactly the largest sealable frame — is legal;
-/// one byte short is row 5 under `Buffered` and row 4 under `Direct` (the
-/// value is unaligned); the aligned value below the `Direct` floor is 0.
-#[test]
-fn the_floor_holds_and_one_byte_short_is_refused() {
-    for io_mode in MODES {
-        assert_eq!(judge(4 * MIB, 4 * MIB, io_mode), Ok(()), "{io_mode:?}");
-    }
-    assert_eq!(
-        judge(4 * MIB, 4 * MIB - 1, SegmentIoMode::Buffered),
-        Err(below(4 * MIB - 1, 4 * MIB, 4 * MIB, SegmentIoMode::Buffered))
-    );
-    assert_eq!(judge(4 * MIB, 4 * MIB - 1, SegmentIoMode::Direct), Err(unaligned(4 * MIB - 1)));
-    // At the smallest capacity the floors part: 48 packed, one block aligned.
-    assert_eq!(judge(48, 48, SegmentIoMode::Buffered), Ok(()));
-    assert_eq!(judge(48, 4096, SegmentIoMode::Direct), Ok(()));
-    assert_eq!(
-        judge(48, 47, SegmentIoMode::Buffered),
-        Err(below(47, 48, 48, SegmentIoMode::Buffered))
-    );
-    assert_eq!(judge(48, 4095, SegmentIoMode::Direct), Err(unaligned(4095)));
-    assert_eq!(judge(48, 0, SegmentIoMode::Direct), Err(below(0, 4096, 48, SegmentIoMode::Direct)));
+/// One row of the least legal segment, stated as a literal: a ring of
+/// `capacity` beside segments of `io_mode` under a pool wait of `prealloc`.
+struct Least {
+    capacity: u32,
+    io_mode: SegmentIoMode,
+    prealloc: PreallocPolicy,
+    frame: u32,
+    least: u32,
 }
 
-/// One unaligned pair, two answers: a 256-byte segment holds 48 packed
-/// bytes, and is no `Direct` segment at all.
+/// Every policy and mode at the capacity's edges. `2·F + 4096` where nothing
+/// waits; under `Direct` the least multiple of 4096 whose rest, less a
+/// quarter or an eighth, still holds that.
+fn least_rows() -> Vec<Least> {
+    let quarter = PreallocPolicy::WaitForPool { bound: PoolWaitBound::Quarter };
+    let eighth = PreallocPolicy::WaitForPool { bound: PoolWaitBound::Eighth };
+    let off = PreallocPolicy::Immediate;
+    let (packed, direct) = (SegmentIoMode::Buffered, SegmentIoMode::Direct);
+    [
+        (48, packed, quarter, 48, 4_192),
+        (48, direct, off, 4_096, 12_288),
+        (48, direct, eighth, 4_096, 16_384),
+        (48, direct, quarter, 4_096, 16_384),
+        (4_097, packed, off, 4_097, 12_290),
+        (4_097, direct, off, 8_192, 20_480),
+        (4 * MIB, packed, quarter, 4 * MIB, 8_392_704),
+        (4 * MIB, direct, off, 4 * MIB, 8_392_704),
+        (4 * MIB, direct, eighth, 4 * MIB, 9_592_832),
+        (4 * MIB, direct, quarter, 4 * MIB, 11_190_272),
+        (64 * MIB, packed, quarter, 64 * MIB, 134_221_824),
+        (64 * MIB, direct, eighth, 64 * MIB, 153_399_296),
+        (64 * MIB, direct, quarter, 64 * MIB, 178_962_432),
+    ]
+    .into_iter()
+    .map(|(capacity, io_mode, prealloc, frame, least)| Least {
+        capacity,
+        io_mode,
+        prealloc,
+        frame,
+        least,
+    })
+    .collect()
+}
+
+/// The row at its limit: 0, one unit, the least less one unit (a block under
+/// `Direct`, where an unaligned value is row 4's), the least and one more.
+/// Every refusal names the least, and the two functions that solve the row
+/// agree with the literals.
+#[test]
+fn the_least_legal_segment_holds_and_one_unit_less_is_refused() {
+    for Least { capacity, io_mode, prealloc, frame, least } in least_rows() {
+        let at = |segment_bytes| SegmentConfig { prealloc, ..segment(segment_bytes, io_mode) };
+        let judge = |segment_bytes| {
+            LogGeometry::new(staging(capacity), at(segment_bytes))
+                .map(|_| ())
+                .map_err(|refused| format!("{refused:?}"))
+        };
+        let unit = match io_mode {
+            SegmentIoMode::Buffered => 1,
+            SegmentIoMode::Direct => FRAME_ALIGN,
+        };
+        for short in [0, unit, least - unit] {
+            let refused = below(short, u64::from(least), frame, capacity, io_mode);
+            assert_eq!(judge(short), Err(refused), "{capacity} {io_mode:?} {prealloc}");
+        }
+        for enough in [least, least + unit, TOP_BLOCK] {
+            assert_eq!(judge(enough), Ok(()), "{capacity} {io_mode:?} {prealloc} {enough}");
+        }
+        assert_eq!(least_segment_bytes(staging(capacity), at(0)), u64::from(least));
+        assert!(max_staging_capacity_bytes(at(least)) >= capacity, "{capacity} {io_mode:?}");
+        assert!(max_staging_capacity_bytes(at(least - unit)) < capacity, "{capacity} {io_mode:?}");
+    }
+}
+
+/// One unaligned pair, two answers: 4,193 bytes hold two packed 48-byte
+/// frames and a block, and are no `Direct` segment at all.
 #[test]
 fn the_two_modes_part_at_one_unaligned_pair() {
-    assert_eq!(judge(48, 256, SegmentIoMode::Buffered), Ok(()));
-    assert_eq!(judge(48, 256, SegmentIoMode::Direct), Err(unaligned(256)));
+    assert_eq!(judge(48, 4_193, SegmentIoMode::Buffered), Ok(()));
+    assert_eq!(judge(48, 4_193, SegmentIoMode::Direct), Err(unaligned(4_193)));
 }
 
 /// The staging edges: 0 and 47 below one minimal frame, 48 and 64 MiB legal,
@@ -138,10 +201,10 @@ fn the_staging_edges_are_rows_one_and_two() {
         assert_eq!(judge(47, 64 * MIB, io_mode), Err(min(47)));
         assert_eq!(judge(64 * MIB + 1, TOP_BLOCK, io_mode), Err(max(64 * MIB + 1)));
         assert_eq!(judge(u32::MAX, TOP_BLOCK, io_mode), Err(max(u32::MAX)));
-        assert_eq!(judge(64 * MIB, 64 * MIB, io_mode), Ok(()));
+        assert_eq!(judge(64 * MIB, 256 * MIB, io_mode), Ok(()));
     }
-    assert_eq!(judge(48, 48, SegmentIoMode::Buffered), Ok(()));
-    assert_eq!(judge(48, 4096, SegmentIoMode::Direct), Ok(()));
+    assert_eq!(judge(48, 4_192, SegmentIoMode::Buffered), Ok(()));
+    assert_eq!(judge(48, 16_384, SegmentIoMode::Direct), Ok(()));
 }
 
 /// The depth edges: 0 and 9 and 255 are outside `1..=8`.
@@ -167,7 +230,7 @@ fn the_depth_edges_are_row_three() {
 /// 4 MiB of staging the aligned values below the floor meet row 5.
 #[test]
 fn alignment_is_row_four_under_direct_alone() {
-    for segment_bytes in [4095, 4096, 8191, 8192] {
+    for segment_bytes in [16_383, 16_384, 20_479, 20_480] {
         assert_eq!(judge(48, segment_bytes, SegmentIoMode::Buffered), Ok(()));
         let direct = judge(48, segment_bytes, SegmentIoMode::Direct);
         if segment_bytes % 4096 == 0 {
@@ -177,30 +240,16 @@ fn alignment_is_row_four_under_direct_alone() {
         }
         assert_eq!(
             judge(4 * MIB, segment_bytes, SegmentIoMode::Buffered),
-            Err(below(segment_bytes, 4 * MIB, 4 * MIB, SegmentIoMode::Buffered))
+            Err(below(segment_bytes, LEAST_4_MIB, 4 * MIB, 4 * MIB, SegmentIoMode::Buffered))
         );
         let direct = judge(4 * MIB, segment_bytes, SegmentIoMode::Direct);
         if segment_bytes % 4096 == 0 {
-            assert_eq!(direct, Err(below(segment_bytes, 4 * MIB, 4 * MIB, SegmentIoMode::Direct)));
+            let least = LEAST_4_MIB_QUARTER;
+            let refused = below(segment_bytes, least, 4 * MIB, 4 * MIB, SegmentIoMode::Direct);
+            assert_eq!(direct, Err(refused));
         } else {
             assert_eq!(direct, Err(unaligned(segment_bytes)));
         }
-    }
-}
-
-/// A zero segment holds no frame, in either mode, whatever the capacity.
-#[test]
-fn a_zero_segment_is_row_five() {
-    for capacity in [48, 4096, 4 * MIB] {
-        let aligned = capacity.next_multiple_of(4096);
-        assert_eq!(
-            judge(capacity, 0, SegmentIoMode::Buffered),
-            Err(below(0, capacity, capacity, SegmentIoMode::Buffered))
-        );
-        assert_eq!(
-            judge(capacity, 0, SegmentIoMode::Direct),
-            Err(below(0, aligned, capacity, SegmentIoMode::Direct))
-        );
     }
 }
 
@@ -263,29 +312,62 @@ fn a_sealed_frame_never_passes_the_largest_sealable_frame() {
     }
 }
 
-/// The floor pair in each mode: one LOG step of `C − 44` bytes of records
-/// seals a frame of exactly `C` bytes, and an empty segment of the floor
-/// size reserves it without rotation — the fit assertion holds at equality.
+/// What the least legal segment leaves, on a real ring and rotor: past the
+/// wait's bound and one full frame, a second full frame is reserved without
+/// rotation, and a block is left for a marker's frame.
 #[test]
-fn the_floor_pair_reserves_a_full_frame_without_rotation() {
-    for (capacity, io_mode, segment_bytes) in [
-        (4 * MIB, SegmentIoMode::Buffered, 4 * MIB),
-        (4 * MIB, SegmentIoMode::Direct, 4 * MIB),
-        (48, SegmentIoMode::Buffered, 48),
-        (48, SegmentIoMode::Direct, 4096),
-    ] {
-        let geometry = LogGeometry::new(staging(capacity), segment(segment_bytes, io_mode))
-            .expect("the floor pair is legal");
+fn the_least_segment_takes_the_wait_two_full_frames_and_a_block() {
+    for Least { capacity, io_mode, prealloc, frame, least } in least_rows() {
+        let segment = SegmentConfig { prealloc, ..segment(least, io_mode) };
+        let geometry = LogGeometry::new(staging(capacity), segment).expect("the least is legal");
         let fs = MemFs::new();
         let dir = PathBuf::from("log");
         fs.create_dir_all(&dir).expect("dir");
         let mut rotor = SegmentRotor::create_fresh(fs, dir, geometry).expect("fresh");
         let mut ring = StagingRing::new(geometry);
-        stage_exactly(&mut ring, capacity - FRAME_OVERHEAD);
-        let lease = ring.flush_into(&mut rotor, 0).expect("flush").expect("one frame");
-        assert_eq!(lease.frame_len(), segment_bytes, "{capacity} {io_mode:?}");
-        assert_eq!(rotor.active_written(), segment_bytes, "the frame fills the segment");
-        assert_eq!(rotor.stats().rotations, 0, "no rotation for a frame of the floor");
-        ring.release(lease);
+        let mut full_frame = |rotor: &mut SegmentRotor<MemFs>| {
+            stage_exactly(&mut ring, capacity - FRAME_OVERHEAD);
+            let lease = ring.flush_into(rotor, 0).expect("flush").expect("one frame");
+            assert_eq!(lease.frame_len(), frame, "{capacity} {io_mode:?}");
+            ring.release(lease);
+        };
+        // The wait's last byte is written by a frame that starts inside it.
+        while rotor.active_written() < segment.pool_wait_bytes() {
+            full_frame(&mut rotor);
+        }
+        full_frame(&mut rotor);
+        if segment.pool_wait_bytes() == 0 {
+            full_frame(&mut rotor);
+        }
+        assert_eq!(rotor.stats().rotations, 0, "{capacity} {io_mode:?} {prealloc}");
+        let left = least - rotor.active_written();
+        assert!(left >= FRAME_ALIGN, "{capacity} {io_mode:?} {prealloc}: {left} left");
+    }
+}
+
+/// The pool wait's bound, every condition that makes it zero taken alone: a
+/// wait needs `Direct`, a recycle slot, size sealing and the policy, and its
+/// length is the policy's fraction of the segment.
+#[test]
+fn the_pool_wait_is_zero_wherever_the_rotor_cannot_wait() {
+    let waits = SegmentConfig {
+        segment_bytes: 10 * MIB,
+        io_mode: SegmentIoMode::Direct,
+        recycle_slots: 1,
+        prealloc: PreallocPolicy::WaitForPool { bound: PoolWaitBound::Quarter },
+        ..SegmentConfig::DEFAULT
+    };
+    let eighth = PreallocPolicy::WaitForPool { bound: PoolWaitBound::Eighth };
+    let rows = [
+        (waits, 5 * MIB / 2),
+        (SegmentConfig { prealloc: eighth, ..waits }, 5 * MIB / 4),
+        (SegmentConfig { prealloc: PreallocPolicy::Immediate, ..waits }, 0),
+        (SegmentConfig { recycle_slots: 0, ..waits }, 0),
+        (SegmentConfig { io_mode: SegmentIoMode::Buffered, ..waits }, 0),
+        (SegmentConfig { seal_after_ms: Some(1), ..waits }, 0),
+        (SegmentConfig { segment_bytes: 0, ..waits }, 0),
+    ];
+    for (config, want) in rows {
+        assert_eq!(config.pool_wait_bytes(), want, "{config:?}");
     }
 }

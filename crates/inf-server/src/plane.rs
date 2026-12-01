@@ -165,7 +165,7 @@ use crate::control::{
     BoardSweep, CellIssuer, CheckpointEpoch, CkptFinalCredit, CkptQuota, ControlHandle,
     IssuerRefused, RecoveryBoard,
 };
-use crate::durable::{DrainHold, DurableCell, DurableConfig, DurableOwners};
+use crate::durable::{DrainHold, DurableCell, DurableConfig, DurableOwners, LogAdmission};
 #[cfg(feature = "doc")]
 use crate::exec::DocLogAdmission;
 use crate::exec::{
@@ -1475,10 +1475,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             ckpt_dir,
             cell_id,
             self.shared.hasher.identity(),
-            recovered.map(|m| crate::ckpt::PendingManifest {
-                ckpt_id: m.ckpt_id,
-                begin_lsn: m.begin_lsn,
-            }),
+            recovered,
         );
         let durable = DurableCell::new(
             cfg,

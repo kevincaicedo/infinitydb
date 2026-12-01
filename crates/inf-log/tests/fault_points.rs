@@ -6,6 +6,10 @@
 //! boundary resume through `open_cell_log`) live in
 //! `inf-server/tests/fault_recovery.rs`; the crash matrix drives both at
 //! M2-S17.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: its fixtures' own MANIFEST (ADR-0221 D5)"
+)]
 
 use std::path::PathBuf;
 
@@ -31,7 +35,7 @@ fn stamp(seq: u64) -> FrameStamp {
     FrameStamp { epoch: 1, seq, covered_lsn: 0 }
 }
 
-const SEGMENT_BYTES: u32 = 4096;
+const SEGMENT_BYTES: u32 = 16 << 10;
 
 fn cfg() -> SegmentConfig {
     SegmentConfig { segment_bytes: SEGMENT_BYTES, ..Default::default() }

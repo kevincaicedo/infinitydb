@@ -5,7 +5,10 @@
 use super::*;
 
 use inf_foundation::FileOffsetRefused;
-use inf_log::{IckStream, SectionLease};
+use inf_log::{IckStream, SectionLease, SegmentId};
+
+use super::ack_class::AckClasses;
+use crate::ckpt::{Finish, Landed};
 
 // ---- tiered checkpoint walk (M4-S26; ADR-0057 D1/D3, ADR-0059 D3) ----
 
@@ -382,8 +385,91 @@ fn offer_ckpt_block(
     BlockOffer::Pushed
 }
 
+/// An image's end (ADR-0221 D1): the last durable seq staged when its footer
+/// was pushed. The image and the log through it are one recovery unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImageEnd(u64);
+
+impl ImageEnd {
+    #[cfg(test)]
+    pub(crate) fn at(seq: u64) -> ImageEnd {
+        ImageEnd(seq)
+    }
+
+    /// Whether a log durable through `durable` completes the image.
+    pub(crate) fn covered_by(self, durable: DurableThrough) -> bool {
+        durable.seq >= self.0
+    }
+}
+
+/// What the log is durable through, read in one step: its last durable seq,
+/// and the segment the durable watermark stands in (ADR-0221 D5). The ledger
+/// registers a segment's log-directory barrier ahead of every ticket of its
+/// frames, so that segment's name is durable too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DurableThrough {
+    seq: u64,
+    segment: SegmentId,
+}
+
+impl DurableThrough {
+    #[cfg(test)]
+    pub(crate) fn at(seq: u64, segment: SegmentId) -> DurableThrough {
+        DurableThrough { seq, segment }
+    }
+
+    pub(crate) fn segment(self) -> SegmentId {
+        self.segment
+    }
+}
+
 impl<F: SegmentFs> DurableCell<F> {
-    /// One fuzzy-checkpoint slice (M2-S10, ADR-0016 D5): runs under the
+    /// The end of the image whose footer this MAINTAIN slice pushes: an apply
+    /// and its records are one poll, and no command runs between the walk's
+    /// last emission and here, so nothing a phase captured is past it. A seq,
+    /// not an LSN: the last staged record's frame may not have sealed.
+    fn image_end(&self) -> ImageEnd {
+        // Canary: the end is the begin marker's seq.
+        #[cfg(inf_canary_ckpt_begin_gate)]
+        return ImageEnd(self.ckpt.marker_seq);
+        #[cfg(not(inf_canary_ckpt_begin_gate))]
+        ImageEnd(self.last_seq)
+    }
+
+    /// `None` until this life's first barrier completes.
+    fn durable_through(&self) -> Option<DurableThrough> {
+        let segment = self.commit.watermark()?.segment;
+        // Canary: the list runs through the active segment.
+        #[cfg(inf_canary_manifest_lists_active)]
+        let segment = {
+            let _ = segment;
+            self.rotor.active_segment()
+        };
+        Some(DurableThrough { seq: self.durable_seq(), segment })
+    }
+
+    /// Stages checkpoint `id`'s begin marker, which [`Self::admit_marker`]
+    /// admitted in this step: one record, its frame sealed at this
+    /// iteration's LOG step. `frame_bytes` is the log's on-disk total.
+    fn stage_marker(&mut self, id: u64, marker: &MutationEffect<'_>, frame_bytes: u64) {
+        let at = self.staging.stage(marker).expect("admission pre-checked");
+        self.commit.note_staged(FsyncClass::Everysec);
+        self.records_appended += 1;
+        self.last_seq += 1;
+        #[cfg(inf_canary_ckpt_begin_gate)]
+        {
+            self.ckpt.marker_seq = self.last_seq;
+        }
+        self.ckpt.consume_request();
+        // Trigger re-base is begin-anchored (`bytes_at_last` docs):
+        // everything staged after this instant is tail the new checkpoint
+        // does not cover.
+        self.ckpt.bytes_at_begin = frame_bytes;
+        self.ckpt.records_at_begin = self.records_appended;
+        self.ckpt.phase = CkptPhase::AwaitBeginLsn { id, at };
+    }
+
+    /// One fuzzy-checkpoint slice (M2-S10, ADR-0221 D11): runs under the
     /// `GroupClass::Checkpoint` deficit — `budget_units` convert at
     /// 1 unit ≈ 1 KiB streamed, hard-capped by `CkptConfig::slice_bytes`.
     /// Returns the units to charge. All data writes ride the driver; the
@@ -401,11 +487,12 @@ impl<F: SegmentFs> DurableCell<F> {
         if self.failed {
             return 0;
         }
-        // Idle: trigger check → stage the begin marker (one record; its
-        // frame seals at this iteration's LOG step). A pending MANIFEST
-        // blocks the next trigger: one recovery-unit transition in flight,
-        // ever (M2-S11 — the pending swap resolves within one everysec
-        // window, so this never starves the trigger).
+        // Idle: trigger check → begin at the marker an ended attempt left, or
+        // stage one (one record; its frame seals at this iteration's LOG
+        // step). A pending MANIFEST blocks the next trigger: one recovery-unit
+        // transition in flight, ever. The swap waits for no tick; a ckpt
+        // directory that cannot be opened, or no block for `MANIFEST.new`,
+        // holds it, and the trigger, until an operator cures that.
         if matches!(self.ckpt.phase, CkptPhase::Idle) {
             // ADR-0088 D4: the accumulator is on-disk frame bytes (header,
             // trailer, v3 padding — what the device saw); the record cap
@@ -419,22 +506,15 @@ impl<F: SegmentFs> DurableCell<F> {
             }
             if self.manifest.idle() && self.ckpt.should_begin(total, self.records_appended) {
                 let id = self.ckpt.pending_id();
+                if self.ckpt.begin_at_kept_marker(id, self.records_appended) {
+                    return 0;
+                }
                 let effect = MutationEffect::CkptBegin { ckpt_id: id };
-                if self.staging.would_fit(effect.encoded_len()) {
-                    let at = self.staging.stage(&effect).expect("admission pre-checked");
-                    self.commit.note_staged(FsyncClass::Everysec);
-                    self.records_appended += 1;
-                    self.last_seq += 1;
-                    self.ckpt.consume_request();
-                    // The epoch this checkpoint satisfies (M2-S20) — one
-                    // transition in flight, so a single value suffices.
-                    self.ckpt.epoch_in_flight = self.ckpt.req_epoch;
-                    // Trigger re-base is begin-anchored (`bytes_at_last`
-                    // docs): everything staged after this instant is tail
-                    // the new checkpoint does not cover.
-                    self.ckpt.bytes_at_begin = total;
-                    self.ckpt.records_at_begin = self.records_appended;
-                    self.ckpt.phase = CkptPhase::AwaitBeginLsn { id, at };
+                match self.admit_marker(effect.encoded_len()) {
+                    LogAdmission::Fits => self.stage_marker(id, &effect, total),
+                    LogAdmission::Oversized | LogAdmission::Full | LogAdmission::NoSpace => {
+                        self.ckpt.note_begin_unplaced();
+                    }
                 }
             }
             return 0;
@@ -475,32 +555,25 @@ impl<F: SegmentFs> DurableCell<F> {
             return 1;
         }
         let cfg = self.ckpt.cfg;
-        // Publish once the completion fdatasync landed (rename+dir-fsync).
-        // A published `.ick` hands off to the MANIFEST driver: the swap
-        // waits for the watermark to cover begin (M2-S11 publication
-        // guard), then runs in `manifest_slice`.
-        if matches!(&self.ckpt.phase, CkptPhase::Stream(st) if st.sync_done) {
-            let CkptPhase::Stream(st) = std::mem::replace(&mut self.ckpt.phase, CkptPhase::Idle)
-            else {
-                unreachable!("matched above")
-            };
-            let (id, begin_lsn) = (st.id, st.begin_lsn);
-            let unix_now = anchor.unix_from_internal(cx.now);
-            match self.ckpt.publish(st, unix_now) {
-                Ok(()) => {
-                    // F-L03-04 witness: every tiered table this walk
-                    // covered began under `id` (pass 0 owns the pin).
-                    let behind = ks
-                        .tiered_namespaces()
-                        .filter(|(_, table)| table.walk_ckpt_id().is_some_and(|w| w < id))
-                        .count() as u64;
-                    self.ckpt.note_walks_behind(behind);
-                    self.manifest.note_published_ick(id, begin_lsn, self.ckpt.epoch_in_flight);
-                }
-                Err(err) => self.ckpt.abort("publish", &err.to_string()),
+        // Publish once the completion fdatasync landed (rename). A published
+        // `.ick` hands off to the MANIFEST driver: its directory's barrier,
+        // then the swap once the log is durable through the image's end
+        // (ADR-0221 D1), in `manifest_slice`.
+        if self.ckpt.finished() {
+            if let Some(image) = self.ckpt.publish(anchor.unix_from_internal(cx.now)) {
+                // Every tiered table this walk covered began under its id: pass 0
+                // owns the pin.
+                let behind = ks
+                    .tiered_namespaces()
+                    .filter(|(_, table)| table.walk_ckpt_id().is_some_and(|w| w < image.id()))
+                    .count() as u64;
+                self.ckpt.note_walks_behind(behind);
+                self.manifest.note_published_ick(image, self.ckpt.epoch_in_flight);
             }
             return 1;
         }
+        // Read ahead of the stream's borrow: nothing stages inside a slice.
+        let end = self.image_end();
         let CkptPhase::Stream(st) = &mut self.ckpt.phase else { return 0 };
         // One deref, split fields (borrow splitting doesn't cross `Box`).
         let crate::ckpt::Streaming {
@@ -520,8 +593,9 @@ impl<F: SegmentFs> DurableCell<F> {
             sidecar_cursor,
             sidecar_emitted,
             sidecar_done,
-            footer_staged,
-            sync_issued,
+            finish,
+            #[cfg(inf_canary_ckpt_end_at_images)]
+            images_end,
             in_flight,
             write_seq,
             opened_at,
@@ -532,7 +606,7 @@ impl<F: SegmentFs> DurableCell<F> {
         if in_flight.is_some() {
             return 0;
         }
-        // Pacing (ADR-0017): the walk streams at most `stream_bytes_per_sec
+        // Pacing (ADR-0221 D11): the walk streams at most `stream_bytes_per_sec
         // × elapsed` — an unpaced walk dirties pages at memcpy speed and
         // the kernel's writeback throttling then stalls the log write's
         // CQE path (the S12-measured foreground cliff). Injected time, so
@@ -552,20 +626,22 @@ impl<F: SegmentFs> DurableCell<F> {
             }
         }
         // Footer written+released → the completion barrier.
-        if *footer_staged {
-            if !*sync_issued {
-                *sync_issued = true;
+        match *finish {
+            Finish::Streaming => {}
+            Finish::Footer(end) => {
+                *finish = Finish::Syncing(end);
                 *write_seq += 1;
                 self.budget.charge(IoClass::Checkpoint, 0, 1);
                 cx.push(IoOp::Fdatasync {
                     fd: *fd,
                     token: ckpt_token(TokenClass::CkptSync, *write_seq),
                 });
+                return 0;
             }
-            return 0;
+            Finish::Syncing(_) | Finish::Synced(_) => return 0,
         }
         // Fill: pull post-images under the byte budget (the walker — the
-        // resize-stable SCAN cursor, ADR-0016 D2).
+        // resize-stable SCAN cursor, ADR-0221 D8).
         let mut emitted: u32 = 0;
         let mut force_seal = false;
         let mut bound_splits = 0u64;
@@ -693,6 +769,9 @@ impl<F: SegmentFs> DurableCell<F> {
                 *sidecar_done = true;
             }
         }
+        // Canary: the end is read at the images' end, ahead of the leaves.
+        #[cfg(inf_canary_ckpt_end_at_images)]
+        let end = if *walk_done { *images_end.get_or_insert(end) } else { end };
         *walk_bound_splits += bound_splits;
         // Queue at most one block per slice: a full (or final partial)
         // section, a class-boundary seal (M4-S26 tiered passes / S06
@@ -714,7 +793,20 @@ impl<F: SegmentFs> DurableCell<F> {
             match offer_ckpt_block(stream, block, *fd, write_seq, in_flight, &mut self.budget, cx) {
                 BlockOffer::Pushed => {
                     self.ckpt.block_wait.ended();
-                    *footer_staged |= block == CkptBlock::Footer;
+                    if block == CkptBlock::Footer {
+                        *finish = Finish::Footer(end);
+                        self.ckpt.end_sync.pushed(end, cx.now);
+                        // The swap waits for the log through the end: its
+                        // barrier is owed now, beside the `.ick`'s own,
+                        // never at the next tick (ADR-0221 D2).
+                        #[cfg(not(inf_canary_ckpt_footer_owes_no_sync))]
+                        self.commit.owe_through_now(SyncAsker::Footer);
+                        // Canary: the footer asks for none.
+                        #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
+                        {
+                            self.ckpt.footers += 1;
+                        }
+                    }
                 }
                 BlockOffer::Deferred => {}
                 BlockOffer::Unaddressable(refused) => {
@@ -724,6 +816,9 @@ impl<F: SegmentFs> DurableCell<F> {
             }
         }
         *streamed_bytes += u64::from(emitted);
+        // Canary: the footer's sync is owed in every walk slice.
+        #[cfg(inf_canary_ckpt_sync_each_slice)]
+        self.commit.owe_through_now(SyncAsker::Footer);
         emitted.div_ceil(1024).max(1)
     }
 
@@ -743,7 +838,10 @@ impl<F: SegmentFs> DurableCell<F> {
         let CkptPhase::Stream(st) = &mut self.ckpt.phase else {
             panic!("CkptSync completion with no checkpoint streaming")
         };
-        st.sync_done = true;
+        let Finish::Syncing(end) = st.finish else {
+            panic!("CkptSync completion with no sync in flight")
+        };
+        st.finish = Finish::Synced(end);
     }
 
     /// REAP: a checkpoint op failed — abort the checkpoint, never the
@@ -762,13 +860,13 @@ impl<F: SegmentFs> DurableCell<F> {
         self.ckpt.abort("I/O", &format!("errno {errno}"));
     }
 
-    /// The MANIFEST + truncation slice (M2-S11/S12, ADR-0017), from
+    /// The MANIFEST + truncation slice (M2-S11/S12, ADR-0221 D15, D16), from
     /// MAINTAIN — never the hot path, **never a device barrier on the
     /// loop**, and **never a large unlink on the loop** (freeing a
     /// truncated file's pages is O(size) in the kernel — a measured
     /// multi-ms stall):
     ///
-    /// 1. **Swap machine**: `.ick` dir-fsync → watermark guard →
+    /// 1. **Swap machine**: `.ick` dir-fsync → the image's end durable →
     ///    `MANIFEST.new` stage+fdatasync → rename → shard dir-fsync →
     ///    commit (floor advance). Barriers ride the driver
     ///    (`TokenClass::ManifestSync`); one in flight, ever.
@@ -794,10 +892,14 @@ impl<F: SegmentFs> DurableCell<F> {
         if self.failed {
             return 0;
         }
-        let watermark = self.commit.watermark().map(|l| l.to_u64());
+        let durable = self.durable_through();
+        self.ckpt.end_sync.observed(durable, cx.now);
         let before = self.manifest.stats();
-        let mut units =
-            self.manifest.swap_slice(cx, watermark, self.rotor.active_segment(), ks, tier);
+        let mut units = self.manifest.swap_slice(cx, durable, ks, tier);
+        #[cfg(inf_canary_ckpt_open_abandons)]
+        if let Some(image) = self.manifest.open_abandoned.take() {
+            self.ckpt.hand_back(Some(image.begin()));
+        }
         // ADR-0088 D5/D7: the swap's barriers and the MANIFEST envelope are
         // metered under `Checkpoint`, never deferred (a checkpoint that
         // wrote its bytes must publish).
@@ -870,15 +972,21 @@ impl<F: SegmentFs> DurableCell<F> {
     }
 
     /// REAP: a MANIFEST-swap barrier (`TokenClass::ManifestSync`) landed —
-    /// phase flip only; follow-up metadata ops run next MAINTAIN slice.
-    pub fn on_manifest_synced(&mut self) {
-        self.manifest.on_synced();
+    /// phase flip only; follow-up metadata ops run next MAINTAIN slice. The
+    /// `.ick`'s name durable, what began its attempt is discharged.
+    pub fn on_manifest_synced(&mut self, landed: Landed) {
+        if let Some(named) = self.manifest.on_synced(landed) {
+            self.ckpt.discharge(named);
+        }
     }
 
     /// REAP: a MANIFEST-swap barrier failed — the old recovery unit stays
-    /// authoritative (the checkpoint-abort class, ADR-0017).
+    /// authoritative (the checkpoint-abort class, ADR-0221 D15). An image it
+    /// abandons hands back what began it, and its marker.
     pub fn on_manifest_error(&mut self, errno: i32) {
-        self.manifest.on_sync_error(errno);
+        if let Some(image) = self.manifest.on_sync_error(errno) {
+            self.ckpt.hand_back(Some(image.begin()));
+        }
     }
 
     /// Manual trigger latch (`INF.CKPT`/`BGSAVE`, M2-S20): `epoch` is the

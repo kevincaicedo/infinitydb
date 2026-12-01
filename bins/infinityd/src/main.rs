@@ -161,9 +161,11 @@ struct Args {
     /// never refuses — it is a pacing point — so this is a latency/memory
     /// trade (resident = 2 × capacity × cells), and shrinking it is the
     /// deliberate way to provoke the pressure regime on a healthy device.
-    /// A segment holds at least one buffer's frame: `--segment-bytes` is at
-    /// least `--log-staging-mib` × 2²⁰ (and under the fua class a multiple
-    /// of 4096), or the node refuses to start before it listens (ADR-0191).
+    /// A segment holds two buffers' frames, the recycle wait and a 4 KiB
+    /// block: at the 4 MiB default `--segment-bytes` is at least 8 MiB +
+    /// 4 KiB, or 10.7 MiB under the fua class with `--recycle-wait quarter`
+    /// (and there a multiple of 4096), or the node refuses to start before it
+    /// listens, naming the least legal segment (ADR-0221 D3).
     log_staging_mib: u32,
     /// The graceful stop's bound per cell (ADR-0124 D3; Redis's
     /// `shutdown-timeout` is 10 s). Past it the node exits 1.
@@ -788,15 +790,15 @@ fn check_block_size(props: &inf_server::IoProperties) -> Result<(), String> {
 /// naming both flags, the type's sentence and the move that makes the pair
 /// legal, then exit 2, the usage-error contract of the boot flags. It runs
 /// before any cell, pool or mesh exists and before the node listens.
-/// `floor` is the largest frame the staging ring seals under the class.
-fn refuse_log_geometry(refused: inf_server::LogGeometryError, floor: u32) -> ! {
+/// `least` is the least legal segment beside the ring under the class.
+fn refuse_log_geometry(refused: inf_server::LogGeometryError, least: u64) -> ! {
     use inf_server::LogGeometryError;
     let fix = match refused {
-        LogGeometryError::SegmentBelowFrame { frame_bytes, .. } => {
-            format!("raise --segment-bytes to at least {frame_bytes}, or lower --log-staging-mib")
-        }
+        LogGeometryError::SegmentBelowFrame { least_segment_bytes, .. } => format!(
+            "raise --segment-bytes to at least {least_segment_bytes}, or lower --log-staging-mib"
+        ),
         LogGeometryError::SegmentNotAligned { align, .. } => {
-            format!("make --segment-bytes a multiple of {align} of at least {floor}")
+            format!("make --segment-bytes a multiple of {align} of at least {least}")
         }
         LogGeometryError::StagingBelowMinimalFrame { .. }
         | LogGeometryError::StagingAboveDecoderBound { .. } => {
@@ -1172,10 +1174,9 @@ fn main() {
         };
         let geometry = match inf_server::LogGeometry::new(staging, segment) {
             Ok(geometry) => geometry,
-            Err(refused) => refuse_log_geometry(
-                refused,
-                inf_server::max_sealed_frame_bytes(staging, io.io_mode),
-            ),
+            Err(refused) => {
+                refuse_log_geometry(refused, inf_server::least_segment_bytes(staging, segment))
+            }
         };
         let boot = (dir, catalog, control, io, seal_barriers_per_s, geometry, provenance);
         (boot, ckpt_issuers, parts)

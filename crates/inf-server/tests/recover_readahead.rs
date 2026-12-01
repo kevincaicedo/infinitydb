@@ -57,9 +57,9 @@ fn scratch(tag: &str) -> PathBuf {
 fn cfg(root: &Path, boot_prefetch: bool) -> DurableConfig {
     DurableConfig {
         data_dir: root.to_path_buf(),
-        // A staging ring no larger than one segment (the harness rule).
+        // A quarter of the segment: two frames and a block fit it (ADR-0221 D3).
         geometry: LogGeometry::new(
-            StagingConfig::with_capacity(64 << 10),
+            StagingConfig::with_capacity(16 << 10),
             SegmentConfig { segment_bytes: 64 << 10, ..Default::default() },
         )
         .expect("the fixture's log geometry"),

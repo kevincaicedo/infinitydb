@@ -55,7 +55,7 @@ fn tiered_keyspace() -> Keyspace {
 #[test]
 fn a_tiered_tail_above_the_window_boots_through_open_cell_log() {
     let fs = MemFs::new();
-    let mut log = LogBuilder::new(&fs, &cfg());
+    let mut log = LogBuilder::new(&fs, &wide_cfg());
     // Distinct keys until the tail alone exceeds the window: every one
     // re-appends at replay, so the recovered table must demote.
     let value = vec![0xA7u8; VALUE_LEN];

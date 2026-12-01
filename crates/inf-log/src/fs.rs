@@ -710,11 +710,10 @@ impl SegmentFs for StdSegmentFs {
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
     fn create_segment(&self, path: &Path, prealloc_bytes: u64) -> io::Result<Self::File> {
-        let file =
-            std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-        file.set_len(prealloc_bytes)?;
-        file.sync_all()?;
-        Ok(StdSegmentFile(file))
+        create_exclusive(path, 0, |file| {
+            file.set_len(prealloc_bytes)?;
+            file.sync_all()
+        })
     }
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
@@ -723,30 +722,21 @@ impl SegmentFs for StdSegmentFs {
         // blocks the reactor behind any entangled foreign writeback for
         // an unbounded time (M2.5-S01). Durability rides the boot-barrier
         // fdatasyncs the caller registers in the group-commit ledger.
-        let file =
-            std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-        file.set_len(prealloc_bytes)?;
-        Ok(StdSegmentFile(file))
+        create_exclusive(path, 0, |file| file.set_len(prealloc_bytes))
     }
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
     fn create_segment_direct(&self, path: &Path, prealloc_bytes: u64) -> io::Result<Self::File> {
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::OpenOptionsExt;
             // Sparse + unsynced like `create_segment_unsynced`: the zero-
             // fill through the driver allocates the extents and its
             // barrier commits them; the dir entry rides the prealloc dir
             // barrier (ADR-0086 D4).
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_DIRECT)
-                .open(path)?;
-            verify_o_direct(&file, path)?;
-            file.set_len(prealloc_bytes)?;
-            Ok(StdSegmentFile(file))
+            create_exclusive(path, libc::O_DIRECT, |file| {
+                verify_o_direct(file, path)?;
+                file.set_len(prealloc_bytes)
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -764,12 +754,7 @@ impl SegmentFs for StdSegmentFs {
             SegmentIoMode::Buffered => self.open_write(path),
             #[cfg(target_os = "linux")]
             SegmentIoMode::Direct => {
-                use std::os::unix::fs::OpenOptionsExt;
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(path)?;
+                let file = open_existing(path, libc::O_DIRECT)?;
                 verify_o_direct(&file, path)?;
                 Ok(StdSegmentFile(file))
             }
@@ -786,18 +771,10 @@ impl SegmentFs for StdSegmentFs {
         match mode {
             TierIoMode::Buffered => self.create_segment(path, 0),
             #[cfg(target_os = "linux")]
-            TierIoMode::Direct => {
-                use std::os::unix::fs::OpenOptionsExt;
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(path)?;
-                verify_o_direct(&file, path)?;
-                file.sync_all()?;
-                Ok(StdSegmentFile(file))
-            }
+            TierIoMode::Direct => create_exclusive(path, libc::O_DIRECT, |file| {
+                verify_o_direct(file, path)?;
+                file.sync_all()
+            }),
             #[cfg(not(target_os = "linux"))]
             TierIoMode::Direct => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -812,12 +789,7 @@ impl SegmentFs for StdSegmentFs {
             TierIoMode::Buffered => self.open_write(path),
             #[cfg(target_os = "linux")]
             TierIoMode::Direct => {
-                use std::os::unix::fs::OpenOptionsExt;
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(path)?;
+                let file = open_existing(path, libc::O_DIRECT)?;
                 verify_o_direct(&file, path)?;
                 Ok(StdSegmentFile(file))
             }
@@ -831,28 +803,18 @@ impl SegmentFs for StdSegmentFs {
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
     fn create_meta(&self, path: &Path) -> io::Result<Self::File> {
-        let file =
-            std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-        Ok(StdSegmentFile(file))
+        create_exclusive(path, 0, |_| Ok(()))
     }
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
     fn create_meta_direct(&self, path: &Path) -> io::Result<Self::File> {
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::OpenOptionsExt;
             // No preallocation: plain `O_DIRECT` writes allocate as they
             // go and the terminal fdatasync commits the metadata once
             // (the FUA-on-unwritten-extent trap is an `O_DSYNC` trap;
             // the checkpoint has no per-write barrier — ADR-0088 D3).
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_DIRECT)
-                .open(path)?;
-            verify_o_direct(&file, path)?;
-            Ok(StdSegmentFile(file))
+            create_exclusive(path, libc::O_DIRECT, |file| verify_o_direct(file, path))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -871,7 +833,7 @@ impl SegmentFs for StdSegmentFs {
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
     fn open_write(&self, path: &Path) -> io::Result<Self::File> {
-        Ok(StdSegmentFile(std::fs::OpenOptions::new().read(true).write(true).open(path)?))
+        Ok(StdSegmentFile(open_existing(path, 0)?))
     }
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
@@ -887,6 +849,57 @@ impl SegmentFs for StdSegmentFs {
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         #[allow(clippy::disallowed_methods, reason = "fs-seam: injected SegmentFs real backend")]
         std::fs::remove_file(path)
+    }
+}
+
+/// Opens `path`, which exists, for reading and writing under the open flags
+/// `flags`.
+#[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
+fn open_existing(path: &Path, flags: i32) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, flags);
+    #[cfg(not(unix))]
+    let _ = flags;
+    options.open(path)
+}
+
+/// Creates `path`, which must not exist, opens it under the flags `flags` and
+/// runs the creation's later steps on it. A step that fails takes the name
+/// back, so a creation that answers an error leaves no file: a later one of
+/// the same name would be refused by its own residue. Where the name cannot
+/// be taken back the step's error still stands, and the caller owns what is
+/// there.
+///
+/// The flags are a later step's: a file system that refuses `O_DIRECT` makes
+/// the name first and answers `EINVAL` after it, which beside `O_CREAT` does
+/// not say whose the name is. The exclusive creation without it does.
+#[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
+fn create_exclusive(
+    path: &Path,
+    flags: i32,
+    steps: impl FnOnce(&std::fs::File) -> io::Result<()>,
+) -> io::Result<StdSegmentFile> {
+    let made = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+    let opened = if flags == 0 {
+        Ok(made)
+    } else {
+        let opened = open_existing(path, flags);
+        // The steps hold one descriptor of the file, as without flags.
+        drop(made);
+        opened
+    };
+    match opened.and_then(|file| steps(&file).map(|()| file)) {
+        Ok(file) => Ok(StdSegmentFile(file)),
+        Err(err) => {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "fs-seam: injected SegmentFs real backend"
+            )]
+            let _ = std::fs::remove_file(path);
+            Err(err)
+        }
     }
 }
 
@@ -1357,10 +1370,10 @@ pub mod mem {
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, reason = "test-only: a real filesystem fixture")]
-mod owned_fd_tests {
+mod std_tests {
     use std::os::fd::AsRawFd as _;
 
-    use super::{SegmentFile as _, SegmentFs as _, StdSegmentFs, TierIoMode};
+    use super::{SegmentFile as _, SegmentFs as _, StdSegmentFs, TierIoMode, create_exclusive};
 
     /// The handle's own descriptor moves out whole: the same number, still
     /// open, now the new owner's to close.
@@ -1375,6 +1388,45 @@ mod owned_fd_tests {
         let fd = file.into_owned_fd();
         assert_eq!(fd.as_raw_fd(), number, "the same descriptor");
         drop(fd);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An open refused behind the exclusive creation takes the name back: a
+    /// file just made is no directory.
+    #[test]
+    fn a_refused_open_takes_the_created_name_back() {
+        let dir = std::env::temp_dir().join(format!("inf-log-refused-open-{}", std::process::id()));
+        let fs = StdSegmentFs;
+        fs.create_dir_all(&dir).expect("dir");
+        let path = dir.join("made");
+        let err = create_exclusive(&path, libc::O_DIRECTORY, |_| Ok(())).expect_err("no directory");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
+        assert!(fs.open_read(&path).is_err(), "the refused open left its name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The creation's own descriptor is closed once the open under the flags
+    /// answers: the later steps hold one of the file, and what they open
+    /// beside it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_creations_later_steps_hold_one_descriptor_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("inf-log-one-fd-{}", std::process::id()));
+        StdSegmentFs.create_dir_all(&dir).expect("dir");
+        for flags in [0, libc::O_NOATIME] {
+            let path = dir.join("made");
+            let mut held = 0;
+            create_exclusive(&path, flags, |_| {
+                let open = std::fs::read_dir("/proc/self/fd")?.flatten();
+                held = open
+                    .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| to == path))
+                    .count();
+                Ok(())
+            })
+            .expect("made");
+            assert_eq!(held, 1, "flags {flags:#o}: descriptors of the file in its steps");
+            StdSegmentFs.remove_file(&path).expect("the file");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

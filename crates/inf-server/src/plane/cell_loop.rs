@@ -662,7 +662,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     match cell.on_log_error(c.token, errno) {}
                 }
                 // Checkpoint-op failures abort the checkpoint, never the
-                // process (ADR-0016: the old checkpoint + log stay valid);
+                // process (ADR-0221 D10: the old checkpoint + log stay valid);
                 // the token is not a connection.
                 if matches!(c.token.class(), TokenClass::CkptWrite | TokenClass::CkptSync) {
                     let mut durable = self.shared.durable.borrow_mut();
@@ -671,7 +671,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     return;
                 }
                 // MANIFEST-swap barrier failure: old recovery unit kept
-                // (M2-S11, the checkpoint-abort class — ADR-0017).
+                // (M2-S11, the checkpoint-abort class — ADR-0221 D15).
                 if c.token.class() == TokenClass::ManifestSync {
                     let mut durable = self.shared.durable.borrow_mut();
                     let cell = durable.as_mut().expect("manifest completion without durable plane");
@@ -800,8 +800,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                 let cell = durable.as_mut().expect("Synced without durable plane");
                 if c.token.class() == TokenClass::CkptSync {
                     cell.on_ckpt_synced();
-                } else if c.token.class() == TokenClass::ManifestSync {
-                    cell.on_manifest_synced();
+                } else if let Some(landed) = crate::ckpt::Landed::of(&c) {
+                    cell.on_manifest_synced(landed);
                 } else {
                     cell.on_synced(cx, c.token);
                 }
@@ -1353,7 +1353,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             cell.maintain(cx, write_through_wanted);
             // Manual checkpoint requests: the larger of the all-cell word
             // and this cell's slot (two Acquire loads, ADR-0159 A1.3/A1.6),
-            // edge-detected — the persisted-epoch pattern (ADR-0016 D7).
+            // edge-detected — the persisted-epoch pattern (ADR-0221 D13).
             if let Some(control) = self.shared.control.borrow().as_ref() {
                 let epoch = control.ckpt_board().requested(self.shared.cell.0);
                 if epoch != self.ckpt_epoch_seen {
@@ -1361,7 +1361,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     cell.request_ckpt(epoch);
                 }
             }
-            // ---- checkpoint slice (M2-S10, ADR-0016 D5): its own deficit
+            // ---- checkpoint slice (M2-S10, ADR-0221 D11): its own deficit
             // class — a 10 GB walk can't starve expiry, and vice versa.
             let ckpt_budget = cx.budget(GroupClass::Checkpoint);
             if ckpt_budget > 0 {
@@ -1379,7 +1379,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     cx.charge(GroupClass::Checkpoint, used);
                 }
             }
-            // ---- MANIFEST + truncation slice (M2-S11/S12, ADR-0017):
+            // ---- MANIFEST + truncation slice (M2-S11/S12, ADR-0221 D15, D16):
             // watermark-gated swap machine (barriers ride the driver),
             // bounded segment forgets (unlinks delegated to the control
             // thread), orphan GC — charged to Maintenance.
@@ -1410,6 +1410,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             node.ckpts_completed.set(ckpt.completed);
             node.ckpt_walks_behind.set(ckpt.walks_behind);
             node.ckpt_bound_splits.set(ckpt.bound_splits);
+            node.ckpt_begins_unplaced.set(ckpt.begins_unplaced);
+            node.ckpt_marker_reuses.set(ckpt.marker_reuses);
             node.ckpts_aborted.set(ckpt.aborted);
             node.ckpt_last_unix_ms.set(ckpt.last_unix_ms);
             node.ckpt_last_begin_lsn.set(ckpt.last_begin_lsn);
@@ -1611,6 +1613,12 @@ fn publish_durable_stats(node: &NodeInfo, stats: crate::durable::DurableStats) {
     node.log_staging_bytes.set(stats.staging_resident_bytes);
     node.manifests_published.set(stats.manifests_published);
     node.manifests_aborted.set(stats.manifests_aborted);
+    node.manifest_abandoned.set(stats.manifest_abandoned);
+    node.ckpt_end_syncs.set(stats.ckpt_end_syncs);
+    node.ckpt_end_sync_ns_sum.set(stats.ckpt_end_sync_ns_sum);
+    node.ckpt_gate_waits.set(stats.ckpt_gate_waits);
+    node.ckpt_gate_wait_ns_max.set(stats.ckpt_gate_wait_ns_max);
+    node.ckpt_gate_wait_ns_sum.set(stats.ckpt_gate_wait_ns_sum);
     node.ckpt_in_progress.set(stats.ckpt_in_progress);
     node.segments_truncated.set(stats.segments_truncated);
     node.fsyncs_per_sec.set(stats.fsyncs_per_sec);
@@ -1645,6 +1653,7 @@ fn publish_durable_stats(node: &NodeInfo, stats: crate::durable::DurableStats) {
     node.frame_waits_barrier.set(stats.frame_waits_barrier);
     node.frame_waits_rotation.set(stats.frame_waits_rotation);
     node.frame_waits_reorder.set(stats.frame_waits_reorder);
+    node.frame_waits_space.set(stats.frame_waits_space);
     node.frame_waits_ledger.set(stats.frame_waits_ledger);
     node.frame_waits_ack_map.set(stats.frame_waits_ack_map);
     node.ledger_prealloc_deferrals.set(stats.ledger_prealloc_deferrals);

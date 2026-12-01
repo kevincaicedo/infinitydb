@@ -59,8 +59,8 @@ pub use ckpt::{
 };
 pub use commit::{
     CommitStats, Due, ExtentRegistration, ExtentSync, FrameBarrier, FrameId, FramePlan,
-    FrameQueued, FsyncClass, FsyncTicket, GroupCommit, Hold, LedgerClass, SealPlan, SyncReason,
-    WrittenFrame,
+    FrameQueued, FsyncClass, FsyncTicket, GroupCommit, Hold, LedgerClass, SealPlan, SyncAsker,
+    SyncReason, WrittenFrame,
 };
 pub use effect::MutationEffect;
 pub use flush::{
@@ -75,7 +75,10 @@ pub use frame::{
     MIN_FRAME_LEN_V1, RecordCursor, RecordIter, align_up_frame, decode_frame, frame_header_len,
 };
 pub use fs::{SegmentIoMode, TierIoMode, is_storage_exhausted};
-pub use geometry::{LogGeometry, LogGeometryError, max_sealed_frame_bytes};
+pub use geometry::{
+    LogGeometry, LogGeometryError, least_segment_bytes, max_sealed_frame_bytes,
+    max_staging_capacity_bytes,
+};
 pub use limits::{REORDER_WINDOW_FRAMES, WRITE_THROUGH_WINDOW_ENTRIES};
 pub use lsn::{Lsn, MAX_SEGMENT_LEN, SegmentId, check_segment_len};
 pub use manifest::{

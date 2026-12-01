@@ -8577,6 +8577,23 @@ expect_output "lint-scopes: ... and scratch's own entry is missing" \
     ls_probe "$work/probe-meter-misspelled"
 }
 
+# ADR-0221 D5: the two writes of a MANIFEST planted, each entry resolving.
+group_lint_scopes_probe_manifest() {
+ls_setup
+root=$(ls_root ls-probe)
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-manifest-unplanted"
+sed -i.bak '/pub fn envelope/,/^}/d' "$work/probe-manifest-unplanted/src/manifests.rs"
+expect_red_because "lint-scopes: a write of a MANIFEST without a plant is red" \
+    "config path inf_log::manifest_envelope has no exact-path plant" \
+    ls_probe "$work/probe-manifest-unplanted"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-manifest-misspelled"
+sed 's|path = "inf_log::write_manifest"|path = "inf_log::write_manifestx"|' \
+    clippy.toml >"$work/probe-manifest-misspelled/clippy.toml"
+expect_red_because "lint-scopes: a MANIFEST entry that does not resolve is red" \
+    'unresolved config entry: `inf_log::write_manifestx`' \
+    ls_probe "$work/probe-manifest-misspelled"
+}
+
 ls_arch_probe() { # <name> <entry fields>: the production config plus one entry
     tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/$1"
     awk -v row="    { $2 }," '{ print } $0 == "disallowed-methods = [" { print row }' clippy.toml \

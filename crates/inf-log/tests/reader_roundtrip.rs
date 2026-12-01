@@ -16,6 +16,7 @@ use inf_log::{
     SegmentRotor, StagingConfig, StagingRing, create_cell_dirs, scan_log_dir, segment_file_name,
 };
 use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 
 /// Canonical v2 stamp for hand-built test frames (epoch 1, covered 0 —
 /// attests nothing). `seq` matters only where a test builds sequential
@@ -31,10 +32,11 @@ fn geometry(capacity_bytes: u32, segment_bytes: u32) -> LogGeometry {
     LogGeometry::new(StagingConfig::with_capacity(capacity_bytes), cfg).expect("the log geometry")
 }
 
-/// A rotor of `segment_bytes` segments; a hand-built frame never passes
-/// one segment (a ring of the segment's size, the harness rule).
+/// A rotor of `segment_bytes` segments beside the largest ring they hold (the
+/// harness rule, ADR-0221 D3); a hand-built frame never passes one segment.
 fn mem_rotor(fs: &MemFs, segment_bytes: u32) -> (SegmentRotor<MemFs>, PathBuf) {
-    mem_log(fs, geometry(segment_bytes, segment_bytes))
+    let cfg = SegmentConfig { segment_bytes, ..Default::default() };
+    mem_log(fs, geometry(inf_log::max_staging_capacity_bytes(cfg), segment_bytes))
 }
 
 fn mem_log(fs: &MemFs, geometry: LogGeometry) -> (SegmentRotor<MemFs>, PathBuf) {
@@ -179,24 +181,34 @@ fn million_random_writes_replay_byte_identically() {
     assert_eq!(cursor, expected_bytes.len(), "byte stream fully consumed");
 }
 
-proptest! {
-    /// Structural round-trip: random records, random per-iteration
-    /// grouping, random (small) segment and reader-chunk sizes — the
-    /// reader must reproduce the exact write sequence, whatever the
-    /// frame/segment/window alignment.
-    #[test]
-    fn random_grouping_and_geometry_round_trip(
-        records in prop::collection::vec(
-            (prop::collection::vec(any::<u8>(), 1..24),
-             prop::collection::vec(any::<u8>(), 0..80)),
-            1..120,
-        ),
-        group in 1usize..16,
-        segment_bytes in 512u32..8192,
-        chunk in 64usize..2048,
-    ) {
+/// Keys and values.
+type Records = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// One case of the round-trip: its records, records a group, segment bytes and
+/// the reader's chunk. The values' bound grows with the segment, so a case
+/// writes about a segment of log whatever its size.
+fn round_trip_case() -> impl Strategy<Value = (Records, usize, u32, usize)> {
+    let sized = (5120u32..16384).prop_flat_map(|segment_bytes| {
+        let key = prop::collection::vec(any::<u8>(), 1..24);
+        let value = prop::collection::vec(any::<u8>(), 0..segment_bytes as usize / 40);
+        (prop::collection::vec((key, value), 1..120), Just(segment_bytes))
+    });
+    (sized, 1usize..16, 64usize..2048)
+        .prop_map(|((records, segment_bytes), group, chunk)| (records, group, segment_bytes, chunk))
+}
+
+/// Structural round-trip: random records, random per-iteration grouping,
+/// random (small) segment and reader-chunk sizes: the reader must reproduce
+/// the exact write sequence, whatever the frame/segment/window alignment. One
+/// case in eight, at least, crosses a rotation.
+#[test]
+fn random_grouping_and_geometry_round_trip() {
+    let config = ProptestConfig { source_file: Some(file!()), ..ProptestConfig::default() };
+    let (cases, rotated) = (config.cases, std::cell::Cell::new(0u32));
+    let mut runner = TestRunner::new(config);
+    let run = runner.run(&round_trip_case(), |(records, group, segment_bytes, chunk)| {
         let fs = MemFs::new();
-        let geometry = geometry(512, segment_bytes.max(1024));
+        let geometry = geometry(512, segment_bytes);
         let (mut rotor, log_dir) = mem_log(&fs, geometry);
         let mut ring = StagingRing::new(geometry);
 
@@ -244,7 +256,14 @@ proptest! {
         let (replayed, end) = replay_all(&fs, &log_dir, rotor.active_segment().0, cfg);
         prop_assert_eq!(&replayed, &expected);
         prop_assert_eq!(end.at(), rotor.active_written());
+        rotated.set(rotated.get() + u32::from(rotor.active_segment() > SegmentId(0)));
+        Ok(())
+    });
+    if let Err(failed) = run {
+        panic!("{failed}");
     }
+    let rotated = rotated.get();
+    assert!(rotated >= cases / 8, "VACUOUS rotation: {rotated} of {cases} cases rotated the log");
 }
 
 /// Write one frame directly (no staging) at the rotor's cursor.
@@ -263,7 +282,7 @@ fn write_frame(rotor: &mut SegmentRotor<MemFs>, records: &[RecordView<'_>]) -> L
 fn tail_ends_are_facts_zero_tail_and_file_end() {
     // ZeroTail: an active segment with preallocated space left.
     let fs = MemFs::new();
-    let (mut rotor, log_dir) = mem_rotor(&fs, 4096);
+    let (mut rotor, log_dir) = mem_rotor(&fs, 8192);
     write_frame(&mut rotor, &[RecordView::Delete { ns: NsId(1), key: b"a" }]);
     let mut reader =
         SegmentReader::open(&fs, &log_dir, SegmentId(0), ReaderConfig::default()).expect("open");
@@ -287,7 +306,7 @@ fn tail_ends_are_facts_zero_tail_and_file_end() {
 #[test]
 fn torn_tail_surfaces_as_typed_truncation_facts() {
     let fs = MemFs::new();
-    let (mut rotor, log_dir) = mem_rotor(&fs, 4096);
+    let (mut rotor, log_dir) = mem_rotor(&fs, 8192);
     let first = write_frame(&mut rotor, &[RecordView::Delete { ns: NsId(1), key: b"aaaa" }]);
     let torn_at = rotor.active_written();
     write_frame(&mut rotor, &[RecordView::Delete { ns: NsId(1), key: b"bbbb" }]);
@@ -366,7 +385,7 @@ fn interior_corruption_is_a_typed_error_never_a_skip() {
 #[test]
 fn foreign_bytes_at_a_frame_boundary_are_bad_magic() {
     let fs = MemFs::new();
-    let (mut rotor, log_dir) = mem_rotor(&fs, 4096);
+    let (mut rotor, log_dir) = mem_rotor(&fs, 8192);
     write_frame(&mut rotor, &[RecordView::Delete { ns: NsId(1), key: b"ok" }]);
     let garbage_at = rotor.active_written();
     let path = log_dir.join(segment_file_name(SegmentId(0)));
@@ -387,7 +406,7 @@ fn foreign_bytes_at_a_frame_boundary_are_bad_magic() {
 #[test]
 fn misdirected_frame_is_an_lsn_mismatch() {
     let fs = MemFs::new();
-    let (mut rotor, log_dir) = mem_rotor(&fs, 4096);
+    let (mut rotor, log_dir) = mem_rotor(&fs, 8192);
     // A frame whose header claims a position other than where it lands.
     let mut builder = FrameBuilder::new();
     builder.append(&RecordView::Delete { ns: NsId(1), key: b"x" });
@@ -415,9 +434,9 @@ fn misdirected_frame_is_an_lsn_mismatch() {
 #[test]
 fn read_end_feeds_open_existing_round_trip() {
     let fs = MemFs::new();
-    let (mut rotor, log_dir) = mem_rotor(&fs, 4096);
+    let (mut rotor, log_dir) = mem_rotor(&fs, 8192);
     write_frame(&mut rotor, &[RecordView::Delete { ns: NsId(1), key: b"pre" }]);
-    let cfg = geometry(4096, 4096);
+    let cfg = geometry(1024, 8192);
     drop(rotor);
 
     let scan = scan_log_dir(&fs, &log_dir).expect("scan");
@@ -452,7 +471,7 @@ fn read_end_feeds_open_existing_round_trip() {
 fn next_step_carries_the_end_and_repeats_a_terminal_error() {
     use inf_log::ReadStep;
     let fs = MemFs::new();
-    let (mut rotor, log_dir) = mem_rotor(&fs, 4096);
+    let (mut rotor, log_dir) = mem_rotor(&fs, 8192);
     write_frame(&mut rotor, &[RecordView::Delete { ns: NsId(1), key: b"aaaa" }]);
     let torn_at = rotor.active_written();
     write_frame(&mut rotor, &[RecordView::Delete { ns: NsId(1), key: b"bbbb" }]);

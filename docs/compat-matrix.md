@@ -66,7 +66,7 @@ live keys.
 | `INFO` | partial | M0 | admin | -1 | 1 | 1 | sections + field vocabulary present; every name appears once per reply — `# Memory` and `# Keyspace` are the node fold (`memory_scope`/`keyspace_scope`, the attribution family under `used_memory_*`, `used_memory_pool` = the figure `maxmemory` compares against (ADR-0068 A2), the process-wide `process_rss`; `# Keyspace` lags a peer's publish by ≤ one period, `DBSIZE` is exact), `# Stats` carries `expiry_debt_ms` (the worst wheel debt across every store) and two pub/sub sums, the same fold under `pubsub_sums_scope`; `# Tiering` and `# Tripwires` are this cell's slice only (`tripwire_scope:cell`; ADR-0122 D3 + A1 + A2); `# Persistence` is this cell's slice except the values it renders from node state, among them `loading` and the `loading_*` fields, the catalog writer's `ns_drop_*`, `ns_ddl_*` and `catalog_epoch` fields and the `recover_node_tier_` fields; an unknown section name selects nothing (empty body, Redis shape); client-smoke CI is the open M1-S14 AC |
 | `COMMAND` | partial | M0 | admin | -1 | 3 | 2 | COMMAND DOCS is an honest empty map; the registry covers the implemented surface only |
 | `MGET` | full | M1 | readonly fast | -2 | 4 | 4 |  |
-| `MSET` | partial | M1 | write denyoom | -3 | 4 | 1 | bulk values are bounded by `proto-max-bulk-len` (default 16 MiB — the record bound; Redis 512 MiB): a longer one is a protocol error that closes the connection, as in Redis past its own cap (ADR-0122); the whole frame is bounded at the bulk cap + 64 KiB (Redis bounds the query buffer separately at 1 GiB); a bounds error (a key or a value over its limit) implies no mutation on a single-cell, non-tiered path only: a cross-cell `MSET` skips the bounds pre-pass, applies each local pair whose `SET` succeeds and, when no local pair failed, sends each remote pair to its owner, which applies or refuses it on its own, and a tiered `MSET` applies pair by pair and stops at the first error, so either can answer an error after applying some of the pairs (on a tiered namespace, a prefix); an out-of-memory refusal part-way keeps the pairs already applied on every path |
+| `MSET` | partial | M1 | write denyoom | -3 | 4 | 1 | bulk values are bounded by `proto-max-bulk-len` (default 16 MiB — the record bound; Redis 512 MiB): a longer one is a protocol error that closes the connection, as in Redis past its own cap (ADR-0122); the whole frame is bounded at the bulk cap + 64 KiB (Redis bounds the query buffer separately at 1 GiB); a bounds error (a key or a value over its limit) implies no mutation on a single-cell, non-tiered path only: a cross-cell `MSET` skips the bounds pre-pass, applies each local pair whose `SET` succeeds and, when no local pair failed, sends each remote pair to its owner, which applies or refuses it on its own, and a tiered `MSET` refuses a pair above the namespace's BLOB-MAX, or one no empty log staging buffer holds, before its first pair, then applies pair by pair and stops at the first other error (the log out of space among them), so either can answer an error after applying some of the pairs (on a tiered namespace, a prefix); on a durable namespace that is not tiered, a single-cell `MSET` is bounded as one command: refused before its first pair where the conservative estimate of all its pairs' records is above an empty log staging buffer; an out-of-memory refusal part-way keeps the pairs already applied on every path |
 | `MSETNX` | partial | M1 | write denyoom | -3 | 3 | 3 | cross-cell keys are check-then-set, and a cross-cell `MSETNX` skips the bounds pre-pass, so it can answer a bounds error after applying a prefix; single-cell exact |
 | `GETRANGE` | partial | M1 | readonly | 4 | 8 | 7 | on a tiered namespace an `end` below `-len` is not clamped: `GETRANGE k 0 -100` on an 11-byte value answers an empty string where Redis and a memory namespace answer the first byte |
 | `SETRANGE` | full | M1 | write denyoom | 4 | 4 | 3 | values bound at 16 MiB − 1 (record format v0), reachable through the wire since ADR-0122 (proto-max-bulk-len 16 MiB); on a tiered namespace the post-image is bounded by the namespace's BLOB-MAX (1 GiB default), refused typed before it is built — an empty patch is a length read on every path, as in Redis |
@@ -297,15 +297,24 @@ the remaining typed `-BUSY` emitters are the document exact late
 admission and the tiered cold-read queue cap, both counted
 (`log_admission_busy`) and expected ≈ 0 — a climbing rate is a finding,
 not designed behaviour. A durable write whose record can never fit the
-staging domain refuses up front with typed
+staging domain, plain or tiered, refuses up front with typed
 `ERR write exceeds durable log staging capacity` — non-retryable by
-design (ADR-0083 D2; retrying it is a livelock). That bound is the
-staging buffer minus the frame framing: **4 MiB − 56 B per record at the
-default `--log-staging-mib 4`** (2 MiB − 56 B under the measured
-`--frames-in-flight 3 --log-staging-mib 2` arm, ADR-0087 D1) — below the
+design (ADR-0083 D2, ADR-0221 D3; retrying it is a livelock). That bound is
+the staging buffer minus the frame framing: **4 MiB − 44 B at the
+default `--log-staging-mib 4`** (2 MiB − 44 B under the measured
+`--frames-in-flight 3 --log-staging-mib 2` arm, ADR-0087 D1). It is judged per
+command, by a conservative estimate of all the command logs: a `SET` is refused
+from about 190 bytes plus twice the key under it, and an `MSET` by its pairs
+together, though each would fit (a document by its exact record). A tiered
+namespace judges pair by pair, each by its record and 40 bytes. The bound is below the
 16 MiB − 1 record-format cap memory namespaces honour in full; tiered
-namespaces route values at or above `BLOB-THRESHOLD` out of line and are
-not bound by it. The barrier class (`--barrier-class`, ADR-0086) and the
+namespaces route values at or above `BLOB-THRESHOLD` out of line, where the
+record is a 24-byte reference, and a value between the bound and the threshold
+is refused. When the log cannot make its next segment, every durable write is
+refused `ERR durable write refused: log storage exhausted (NOSPACE)` until a
+truncation frees one; a write that meets a full buffer first waits for the
+frames already staged and is then refused (ADR-0221 D3). Reads and memory
+namespaces serve on. The barrier class (`--barrier-class`, ADR-0086) and the
 frame pipeline depth do not move the bound; only the staging buffer size does.
 The pipeline depth is class-derived since the ADR-0087 fourth amendment
 (2026-08-22): `--frames-in-flight auto` resolves to 3 under the FUA class and 1

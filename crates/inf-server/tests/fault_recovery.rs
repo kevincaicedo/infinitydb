@@ -76,7 +76,7 @@ fn power_cut_after_seal_recovers_at_the_seal_boundary() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     fault::disarm_all();
     let fs = MemFs::new();
-    let config = cfg_with(SegmentConfig { segment_bytes: 4096, ..Default::default() });
+    let config = cfg_with(SegmentConfig { segment_bytes: 8192, ..Default::default() });
     let mut log = LogBuilder::new(&fs, &config);
     fault::arm(inf_log::fault::POWER_CUT_AFTER_SEAL, FaultSpec::Always);
     let mut keys: Vec<Vec<u8>> = Vec::new();

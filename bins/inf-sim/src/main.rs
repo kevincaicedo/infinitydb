@@ -2285,6 +2285,9 @@ struct DurableFold {
     residue_slacks: u64,
     // Pool-wait coverage (ADR-0090 D9): both outcomes must occur in a
     // sweep that claims to cover the wait.
+    ckpt_commits: u64,
+    ckpt_stagings: u64,
+    ckpt_past_durable: u64,
     waits_started: u64,
     waits_satisfied: u64,
     waits_expired: u64,
@@ -2303,6 +2306,7 @@ struct DurableFold {
     // The `JSON.MGET` audits: their counters summed over the seeds that ran
     // them, and those seeds' count and unreached count.
     mget: inf_sim::durable::MgetAuditFold,
+    wedges: inf_sim::durable::WedgeClassFold,
 }
 
 impl Fold for DurableFold {
@@ -2315,13 +2319,15 @@ impl Fold for DurableFold {
         self.documents_compared += report.documents_compared;
         self.corpus_documents += report.corpus_documents_used;
         self.mget.absorb(&report.mget);
+        self.wedges.absorb(report.wedge_class);
         for class in &report.cut_classes {
             *self.cut_classes.entry(class).or_default() += 1;
         }
     }
 
     fn coverage(&self) -> String {
-        format!("{}{}{}", self.coverage_log(), self.coverage_recycling(), self.mget.coverage())
+        let (log, recycling) = (self.coverage_log(), self.coverage_recycling());
+        format!("{log}{recycling}{}{}", self.mget.coverage(), self.wedges.coverage())
     }
 
     fn manifest_tail(&self) -> String {
@@ -2329,7 +2335,7 @@ impl Fold for DurableFold {
     }
 
     fn shard_end_clauses(&self) -> Vec<String> {
-        self.mget.shard_end_clauses()
+        [self.mget.shard_end_clauses(), self.wedges.shard_end_clauses()].concat()
     }
 }
 
@@ -2372,6 +2378,9 @@ impl DurableFold {
         self.rotations += report.segment_rotations;
         self.residue_slacks += report.recycled_residue_slacks;
         self.waits_started += report.recycle_waits_started;
+        self.ckpt_commits += report.ckpt_commits_judged;
+        self.ckpt_stagings += report.ckpt_stagings_judged;
+        self.ckpt_past_durable += report.ckpt_footers_past_durable;
         self.waits_satisfied += report.recycle_waits_satisfied;
         self.waits_expired += report.recycle_waits_expired;
         self.inline_preallocs += report.segment_inline_preallocs;
@@ -2542,6 +2551,9 @@ impl DurableFold {
             waits_satisfied,
             waits_expired,
             inline_preallocs,
+            ckpt_commits,
+            ckpt_stagings,
+            ckpt_past_durable,
             lift_seeds,
             lift_tiered_ops,
             lift_indexed_ops,
@@ -2559,7 +2571,10 @@ impl DurableFold {
              clean_stop_torn_tails={clean_stop_torn_tails} segment_rotations={rotations} \
              recycled_residue_slacks={residue_slacks} recycle_waits_started={waits_started} \
              recycle_waits_satisfied={waits_satisfied} recycle_waits_expired={waits_expired} \
-             segment_inline_preallocs={inline_preallocs} lift_seeds={lift_seeds} \
+             segment_inline_preallocs={inline_preallocs} \
+             ckpt_commits_judged={ckpt_commits} \
+             ckpt_stagings_judged={ckpt_stagings} \
+             ckpt_footers_past_durable={ckpt_past_durable} lift_seeds={lift_seeds} \
              lift_tiered_ops={lift_tiered_ops} lift_indexed_ops={lift_indexed_ops} \
              lift_sidecars_loaded={lift_sidecars_loaded} stale_residue_slacks={stale_slacks} \
              lift_plants={lift_plants} lift_plant_lifts={lift_plant_lifts} \
