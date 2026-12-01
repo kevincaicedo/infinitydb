@@ -1,5 +1,5 @@
 //! The **only** unsafe constructions in `inf-server` (M2-S08 ADR-0015 D4,
-//! extended by M2-S10 ADR-0016 D4, M4.5-S31 ADR-0084 D3, and M4.5-S34
+//! extended by M2-S10 ADR-0221 D10, M4.5-S31 ADR-0084 D3, and M4.5-S34
 //! ADR-0086 D4; contract shape from ADR-0013 D1): erasing a sealed,
 //! lease-guarded buffer's borrow lifetime so the kernel can read it after
 //! the queueing borrow ends. Everything else in this crate is
@@ -31,7 +31,7 @@ pub(crate) fn sealed_frame(staging: &StagingRing, lease: &FrameLease) -> StableB
 }
 
 /// Captures a sealed checkpoint block behind `lease` for a driver
-/// `LogWrite` on the `.ick` fd (M2-S10, ADR-0016 D4).
+/// `LogWrite` on the `.ick` fd (M2-S10, ADR-0221 D10).
 ///
 /// The `SectionLease` is the stability proof: `IckStream` seals a block by
 /// swapping it out of the staging rotation — the leased buffer is never

@@ -3,10 +3,11 @@
     reason = "test-only: filesystem fixtures outside cell code (ADR-0144 D5)"
 )]
 #![allow(clippy::disallowed_methods, reason = "test target: process deadlines, not cell code")]
-//! A segment smaller than the largest frame the staging ring can seal is a
-//! startup refusal at the binary, never a stop while serving (ADR-0191 D3).
-//! A segment holds at least one frame, so `--segment-bytes` must be at least
-//! `--log-staging-mib` × 2²⁰, and under the fua class a multiple of 4096.
+//! A segment smaller than two of the largest frame the staging ring can seal,
+//! the pool wait's bound and one block is a startup refusal at the binary,
+//! never a stop while serving (ADR-0221 D3). So `--segment-bytes` must be at
+//! least `--log-staging-mib` × 2²¹ + 4096, the pool wait's bound more where the
+//! rotor can wait, and under the fua class a multiple of 4096.
 //! `infinityd` judges the pair once the device probe has named the barrier
 //! class, before it listens or starts a cell, and exits 2 with one line
 //! naming both flags and the numbers. These boots exit after the catalog

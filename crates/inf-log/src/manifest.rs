@@ -1,4 +1,4 @@
-//! Per-cell recovery-unit MANIFEST (M2-S11, ADR-0017): `shard-k/MANIFEST`
+//! Per-cell recovery-unit MANIFEST (M2-S11, ADR-0221 D14): `shard-k/MANIFEST`
 //! names `{ckpt id, begin-LSN, live segment set, format epoch}` atomically
 //! — the §3.2 **MANIFEST schema v1** freeze row. The swap is the
 //! [`crate::meta`] protocol class (write-new + fsync + rename + dir-fsync,
@@ -7,7 +7,7 @@
 //!
 //! Semantics:
 //! - The manifest is the **only** authority that names a checkpoint
-//!   (ADR-0016 D4): a `.ick` not named here is an orphan, garbage-collected
+//!   (ADR-0221 D10): a `.ick` not named here is an orphan, garbage-collected
 //!   by recovery and the truncation slice.
 //! - `begin_lsn.segment` is the **truncation floor**: every segment below
 //!   it is fully covered by the named checkpoint and may be deleted.
@@ -525,7 +525,7 @@ impl fmt::Display for ManifestDecodeError {
 impl std::error::Error for ManifestDecodeError {}
 
 /// The full envelope image [`write_manifest`] stages — exposed for the
-/// reactor-tier asynchronous swap (M2-S12, ADR-0017): the plane writes
+/// reactor-tier asynchronous swap (M2-S12, ADR-0221 D15): the plane writes
 /// these bytes to `MANIFEST.new` itself and drives the fdatasync /
 /// rename / dir-fsync steps through `BackendDriver`, so publication never
 /// blocks the loop on a device barrier. Same bytes, same step order, same
@@ -542,7 +542,7 @@ pub fn manifest_envelope(m: &Manifest) -> Vec<u8> {
 /// # Errors
 /// Any swap step's I/O failure. The caller owns the policy: the M2
 /// truncation slice counts the failure and keeps the old recovery unit —
-/// nothing was acked against the new manifest (ADR-0017; deliberately the
+/// nothing was acked against the new manifest (ADR-0221 D15; deliberately the
 /// checkpoint-abort class, not §8.4 fail-stop).
 pub fn write_manifest<F: SegmentFs>(fs: &F, shard_dir: &Path, m: &Manifest) -> io::Result<()> {
     write_envelope(fs, shard_dir, MANIFEST_STAGING_FILE, MANIFEST_FILE, &m.encode())

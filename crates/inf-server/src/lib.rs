@@ -94,7 +94,7 @@ pub use json::{JSON_REPLY_SHAPES, ReplyShape};
 #[cfg(feature = "doc")]
 pub use plane::parse_json_mget_leg;
 #[doc(hidden)]
-pub use plane::{parse_array_header, parse_scan_head, parse_take_reply};
+pub use plane::{parse_array_header, parse_counts, parse_scan_head, parse_take_reply};
 #[doc(hidden)]
 pub use process_info::stat::cpu_microseconds as process_stat_cpu_microseconds;
 pub use process_info::{ProcessBoard, ProcessSample, ProcessSampler};

@@ -11,7 +11,7 @@ use super::wire_rig::{Rig, frame};
 use super::*;
 
 /// Rounds in which a node with no cell frozen settles every exchange of these tests.
-const SETTLE_ROUNDS: usize = 16;
+pub(super) const SETTLE_ROUNDS: usize = 16;
 
 /// Rounds for the replies of one 1,024-argument command, a send buffer an iteration.
 const SETTLE_ROUNDS_WIDE: usize = 256;
@@ -21,15 +21,15 @@ const NEAR: usize = 0;
 const OWNER: usize = 1;
 
 /// A client of one cell; `read` is how much of its wire the test has taken.
-struct Client {
-    cell: usize,
-    fd: RawFd,
+pub(super) struct Client {
+    pub(super) cell: usize,
+    pub(super) fd: RawFd,
     proto: Protocol,
     read: usize,
 }
 
 impl Client {
-    fn connect(rig: &mut Rig, cell: usize, fd: RawFd, proto: Protocol) -> Client {
+    pub(super) fn connect(rig: &mut Rig, cell: usize, fd: RawFd, proto: Protocol) -> Client {
         rig.accept(cell, fd);
         let mut client = Client { cell, fd, proto, read: 0 };
         if proto == Protocol::Resp3 {
@@ -42,20 +42,20 @@ impl Client {
     }
 
     /// Queues `commands` as one pipeline; nothing runs.
-    fn send(&self, rig: &Rig, commands: &[&[&[u8]]]) {
+    pub(super) fn send(&self, rig: &Rig, commands: &[&[&[u8]]]) {
         let pipeline: Vec<u8> = commands.iter().flat_map(|argv| frame(argv)).collect();
         rig.send(self.cell, self.fd, &pipeline);
     }
 
     /// What the plane wrote to this client since the last read.
-    fn taken(&mut self, rig: &Rig) -> String {
+    pub(super) fn taken(&mut self, rig: &Rig) -> String {
         let written = rig.written(self.cell, self.fd);
         let taken = String::from_utf8(written[self.read..].to_vec()).expect("a text wire");
         self.read = written.len();
         taken
     }
 
-    fn nil(&self) -> String {
+    pub(super) fn nil(&self) -> String {
         match self.proto {
             Protocol::Resp2 => "$-1\r\n".to_string(),
             Protocol::Resp3 => "_\r\n".to_string(),
@@ -75,7 +75,7 @@ impl Client {
     }
 
     /// A subscribe-family confirmation: `verb name` and the subscriptions left.
-    fn confirmed(&self, verb: &str, name: &[u8], count: usize) -> String {
+    pub(super) fn confirmed(&self, verb: &str, name: &[u8], count: usize) -> String {
         let head = self.push(&[verb.as_bytes(), name]);
         format!("{}3{}:{count}\r\n", &head[..1], &head[2..])
     }
@@ -89,7 +89,7 @@ impl Client {
     }
 }
 
-fn bulk(part: &[u8]) -> String {
+pub(super) fn bulk(part: &[u8]) -> String {
     format!("${}\r\n{}\r\n", part.len(), std::str::from_utf8(part).expect("a text name"))
 }
 
@@ -108,8 +108,13 @@ fn pubsub_bytes(rig: &Rig) -> usize {
     rig.cells.iter().map(|cell| cell.plane.shared.pubsub.borrow().state_bytes()).sum()
 }
 
+/// Rounds enough for what the running cells have in flight.
+pub(super) fn settle(rig: &mut Rig) {
+    rig.rounds(SETTLE_ROUNDS);
+}
+
 /// `commands` from `client`, and what it reads once the running cells settled.
-fn exchange(rig: &mut Rig, client: &mut Client, commands: &[&[&[u8]]]) -> String {
+pub(super) fn exchange(rig: &mut Rig, client: &mut Client, commands: &[&[&[u8]]]) -> String {
     client.send(rig, commands);
     rig.rounds(SETTLE_ROUNDS);
     client.taken(rig)
@@ -591,13 +596,7 @@ fn a_reset_inside_the_window_leaves_no_subscriber() {
         rig.freeze(OWNER, false);
         rig.rounds(SETTLE_ROUNDS);
         assert_eq!(a.taken(&rig), "", "behind a GET: {behind_get}");
-        let none = exchange(
-            &mut rig,
-            &mut other,
-            &[&[b"PUBSUB", b"NUMSUB", &ch], &[b"PUBLISH", &ch, b"late"]],
-        );
-        assert_eq!(none, format!("*2\r\n{}:0\r\n:0\r\n", bulk(&ch)), "behind a GET: {behind_get}");
-        assert_eq!(pubsub_bytes(&rig), 0, "behind a GET: {behind_get}");
+        assert_unsubscribed(&mut rig, &mut other, &ch, &format!("behind a GET: {behind_get}"));
     }
 }
 
@@ -795,10 +794,13 @@ fn a_vacant_slots_reservation_ends_at_its_confirm_step() {
     assert_eq!(registry.state_bytes(), standing_bytes, "the reservation is released");
 }
 
-/// Nothing of `ch` stands once its subscriber has gone: another cell's client counts none.
+/// Nothing of `ch` stands once its subscriber has gone: to another cell's client no cell counts
+/// one, the owner's structure lists it no more (its last 1→0 applied), and a publish meets none.
 fn assert_unsubscribed(rig: &mut Rig, other: &mut Client, ch: &[u8], leg: &str) {
-    let read = exchange(rig, other, &[&[b"PUBSUB", b"NUMSUB", ch], &[b"PUBLISH", ch, b"late"]]);
-    assert_eq!(read, format!("*2\r\n{}:0\r\n:0\r\n", bulk(ch)), "{leg}");
+    let numsub: &[&[u8]] = &[b"PUBSUB", b"NUMSUB", ch];
+    let channels: &[&[u8]] = &[b"PUBSUB", b"CHANNELS", ch];
+    let read = exchange(rig, other, &[numsub, channels, &[b"PUBLISH", ch, b"late"]]);
+    assert_eq!(read, format!("*2\r\n{}:0\r\n*0\r\n:0\r\n", bulk(ch)), "{leg}");
     assert_eq!(pubsub_bytes(rig), 0, "{leg}");
 }
 

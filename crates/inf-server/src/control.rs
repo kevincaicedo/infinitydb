@@ -381,7 +381,7 @@ impl RecoveryBoard {
 /// Same L1 control-plane carve-out class as the recovery board: the
 /// request side is raised by an issuer (a targeted or final request —
 /// ADR-0159 A1.3), the publication side by the owning cell when the
-/// MANIFEST swap's dir-fsync commits (the durability point — ADR-0017).
+/// MANIFEST swap's dir-fsync commits (the durability point — ADR-0221 D6).
 /// Readers are the owning cell's MAINTAIN, `WAIT CELL k` and the cells'
 /// board sweeps.
 #[derive(Debug, Default)]
@@ -1597,7 +1597,7 @@ pub(crate) enum ControlMsg {
     Request(CatalogRequest),
     /// A DDL's notice: it retires the writer's pending DDL.
     Notice(DdlNotice),
-    /// Blocking unlink delegated by a cell (M2-S11/S12, ADR-0017):
+    /// Blocking unlink delegated by a cell (M2-S11/S12, ADR-0221 D16):
     /// freeing a truncated segment's or stale checkpoint's pages is
     /// O(file size) in the kernel — a measured multi-ms stall when done
     /// on the loop. The named file is already outside every recovery

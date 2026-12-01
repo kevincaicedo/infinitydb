@@ -17,7 +17,7 @@
 //!
 //! The control plane runs **detached** (ADR-0021 D2): the harness drains
 //! catalog swaps + delegated unlinks inline each scheduler step, so DDL
-//! acks, checkpoint epochs, truncation, and the ADR-0017 unlink
+//! acks, checkpoint epochs, truncation, and the ADR-0221 D16 unlink
 //! resurrection cases all happen inside the deterministic loop.
 
 use crate::driver::Violations;
@@ -59,6 +59,7 @@ use crate::resp::reply_len;
 mod audit;
 #[cfg(test)]
 mod ckpt_gate;
+mod commit;
 #[cfg(test)]
 mod idle;
 #[cfg(test)]
@@ -77,6 +78,7 @@ mod tier_budget;
 mod timers;
 #[cfg(test)]
 mod watermark;
+mod wedge_class;
 pub use ledger_wedge::{LedgerWedgeLeg, LedgerWedgeReport};
 pub(crate) use mget_audit::{
     DOCUMENT_REPLY_BUDGET_BYTES, MgetTally, audit_report, next_audit_command, with_reply_budget,
@@ -89,6 +91,7 @@ pub use tier_budget::{
     TierBudgetValues,
 };
 pub use timers::{TimersReport, WakeLeg, WakeReport};
+pub use wedge_class::{WedgeClass, WedgeClassFold};
 
 pub(crate) use audit::survival_audit;
 use audit::{
@@ -221,10 +224,11 @@ pub struct DurableScenario {
     /// is above the class cap plus the pool — issued only by an overrun.
     /// `None` everywhere else: every other trace stays byte-identical.
     pub ckpt_overrun: Option<CkptOverrunArm>,
-    /// The reorder-window oracle (ADR-0087 D2 as amended): the scenario
-    /// wedges plain writes, so the cut must find the window engaged
-    /// (`frame_waits_reorder ≥ 1` on some cell) — a sweep whose window
-    /// never filled proves nothing about the bound — while the ledger's
+    /// The reorder-window oracle (ADR-0087 D2): the scenario wedges plain
+    /// writes, so the cut must find what held the frames behind one: the
+    /// window (`frame_waits_reorder ≥ 1` on some cell), or, where none
+    /// filled, a checkpoint footer's sync ([`WedgeClass`]) — a seed of
+    /// neither proves nothing about the bound — while the ledger's
     /// release assert and the m2 durability oracle hold as they are.
     pub reorder_oracle: bool,
     /// The checkpoint direct-write refusal (ADR-0088 D3 as amended):
@@ -517,6 +521,9 @@ impl LogOracle {
         }
     }
 }
+
+/// How much later than its draw a wedged plain write lands.
+const WEDGE_NS: u64 = 150_000_000;
 
 /// The S14 reference stall device: ~120 µs base (warm NVMe fdatasync),
 /// 3% heavy tail up to 8× base, and a 50–90 ms stall episode roughly
@@ -819,13 +826,16 @@ impl DurableScenario {
     /// behind it land in 8 µs, so the completion ledger's reorder window
     /// fills within ~16 iterations and the next frame holds for the rest
     /// of the wedge. Before the bound the queue grew by one frame per
-    /// iteration for the whole wedge (the review of `2cb6074`). The
-    /// oracle asserts the window engaged; the ledger release-asserts the
+    /// iteration for the whole wedge. The oracle asserts the window
+    /// engaged, or that a checkpoint footer's sync held the frame behind
+    /// the wedge instead ([`WedgeClass`]); the ledger release-asserts the
     /// bound; the m2 durability oracle is unchanged. **`everysec`-only
     /// writers**: the window is reachable only across barrier-less
-    /// frames — a due `always` record behind a late write already holds
-    /// the frame at the barrier `Wait` (D3), which `m2_durable` covers —
-    /// so the everysec tick is the one sync this shape sees. K = 2..=4
+    /// frames — a due record behind a late write holds the frame at the
+    /// barrier `Wait` (ADR-0087 D3), which `m2_durable` covers for
+    /// `always` — so this shape sees the everysec tick's sync and, on
+    /// aligned frames, whose padding reaches the checkpoint interval,
+    /// the footers' (ADR-0221 D2). K = 2..=4
     /// by seed (a K = 1 ring cannot reorder: the wedged write holds the
     /// only slot), both segment classes by seed parity as in `m2_durable`,
     /// on 256 KiB segments (below).
@@ -834,7 +844,7 @@ impl DurableScenario {
         let mut scenario = DurableScenario::m2_durable(seed);
         let mut stall = m2_stall_config();
         stall.wedge_every_writes = 40;
-        stall.wedge_ns = 150_000_000;
+        stall.wedge_ns = WEDGE_NS;
         // Plant: no wedge, so the frame queue never fills and the
         // scenario's engagement reads it.
         #[cfg(inf_canary_reorder_wedge_zero)]
@@ -1356,9 +1366,19 @@ pub struct DurableReport {
     pub frame_waits_barrier: u64,
     pub frame_waits_rotation: u64,
     pub frame_waits_space: u64,
+    /// Checkpoint commits the observer judged, staged lists it judged, and
+    /// footers it read pushed ahead of the durable log: the commit oracle's
+    /// engagement.
+    pub ckpt_commits_judged: u64,
+    pub ckpt_stagings_judged: u64,
+    pub ckpt_footers_past_durable: u64,
     /// Reorder-window hold episodes (ADR-0087 D2 as amended), scraped at
     /// the cut — the `m2-reorder-window` oracle's observable.
     pub frame_waits_reorder: u64,
+    /// Frames a checkpoint footer's sync held behind a wedged write, and what
+    /// held the seed's frames (`m2-reorder-window`, at the cut).
+    pub footer_wedge_holds: u64,
+    pub wedge_class: Option<WedgeClass>,
     /// The fsync ledger's holds and skips, scraped at the cut and summed
     /// over the cells: frames held for the rotation's unfolded seal, frames
     /// held for a full ack map, and prealloc or zero-fill barriers skipped

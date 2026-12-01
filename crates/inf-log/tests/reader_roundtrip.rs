@@ -16,6 +16,7 @@ use inf_log::{
     SegmentRotor, StagingConfig, StagingRing, create_cell_dirs, scan_log_dir, segment_file_name,
 };
 use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 
 /// Canonical v2 stamp for hand-built test frames (epoch 1, covered 0 —
 /// attests nothing). `seq` matters only where a test builds sequential
@@ -180,22 +181,32 @@ fn million_random_writes_replay_byte_identically() {
     assert_eq!(cursor, expected_bytes.len(), "byte stream fully consumed");
 }
 
-proptest! {
-    /// Structural round-trip: random records, random per-iteration
-    /// grouping, random (small) segment and reader-chunk sizes — the
-    /// reader must reproduce the exact write sequence, whatever the
-    /// frame/segment/window alignment.
-    #[test]
-    fn random_grouping_and_geometry_round_trip(
-        records in prop::collection::vec(
-            (prop::collection::vec(any::<u8>(), 1..24),
-             prop::collection::vec(any::<u8>(), 0..80)),
-            1..120,
-        ),
-        group in 1usize..16,
-        segment_bytes in 5120u32..16384,
-        chunk in 64usize..2048,
-    ) {
+/// Keys and values.
+type Records = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// One case of the round-trip: its records, records a group, segment bytes and
+/// the reader's chunk. The values' bound grows with the segment, so a case
+/// writes about a segment of log whatever its size.
+fn round_trip_case() -> impl Strategy<Value = (Records, usize, u32, usize)> {
+    let sized = (5120u32..16384).prop_flat_map(|segment_bytes| {
+        let key = prop::collection::vec(any::<u8>(), 1..24);
+        let value = prop::collection::vec(any::<u8>(), 0..segment_bytes as usize / 40);
+        (prop::collection::vec((key, value), 1..120), Just(segment_bytes))
+    });
+    (sized, 1usize..16, 64usize..2048)
+        .prop_map(|((records, segment_bytes), group, chunk)| (records, group, segment_bytes, chunk))
+}
+
+/// Structural round-trip: random records, random per-iteration grouping,
+/// random (small) segment and reader-chunk sizes: the reader must reproduce
+/// the exact write sequence, whatever the frame/segment/window alignment. One
+/// case in eight, at least, crosses a rotation.
+#[test]
+fn random_grouping_and_geometry_round_trip() {
+    let config = ProptestConfig { source_file: Some(file!()), ..ProptestConfig::default() };
+    let (cases, rotated) = (config.cases, std::cell::Cell::new(0u32));
+    let mut runner = TestRunner::new(config);
+    let run = runner.run(&round_trip_case(), |(records, group, segment_bytes, chunk)| {
         let fs = MemFs::new();
         let geometry = geometry(512, segment_bytes);
         let (mut rotor, log_dir) = mem_log(&fs, geometry);
@@ -245,7 +256,14 @@ proptest! {
         let (replayed, end) = replay_all(&fs, &log_dir, rotor.active_segment().0, cfg);
         prop_assert_eq!(&replayed, &expected);
         prop_assert_eq!(end.at(), rotor.active_written());
+        rotated.set(rotated.get() + u32::from(rotor.active_segment() > SegmentId(0)));
+        Ok(())
+    });
+    if let Err(failed) = run {
+        panic!("{failed}");
     }
+    let rotated = rotated.get();
+    assert!(rotated >= cases / 8, "VACUOUS rotation: {rotated} of {cases} cases rotated the log");
 }
 
 /// Write one frame directly (no staging) at the rotor's cursor.

@@ -892,6 +892,12 @@ fn last_integer(reply: &[u8]) -> Option<u64> {
     text.split("\r\n").filter_map(|line| line.strip_prefix(':')).last()?.parse().ok()
 }
 
+/// A reply's array length (`PUBSUB CHANNELS`'s count of names).
+fn array_length(reply: &[u8]) -> Option<u64> {
+    let text = core::str::from_utf8(reply).ok()?;
+    text.split("\r\n").next()?.strip_prefix('*')?.parse().ok()
+}
+
 // ---- E's legs: the tasks and the holders a cell keeps ------------------------------
 
 /// A cell's connection share in the capacity legs: `maxclients` 12 on three
@@ -1308,9 +1314,10 @@ fn end_held(rig: &mut Rig, id: usize, form: Form) -> bool {
 }
 
 /// 1,022 `SET`s and a `SUBSCRIBE` of a channel cell 2 owns queued behind
-/// the held `DEL` (1,023 queued, under the high water). When quiet the owner
-/// counts no subscriber of the channel (`sub-count-after-close`); the FIN
-/// form also reads every reply and the confirmation, then the close.
+/// the held `DEL` (1,023 queued, under the high water). When quiet the cells
+/// count no subscriber of the channel and its owner lists it no more
+/// (`sub-count-after-close`); the FIN form also reads every reply and the
+/// confirmation, then the close.
 fn subscribe_leg(seed: u64, form: Form) -> Rig {
     let mut rig = Rig::new(seed, 0, 15_000);
     let owner = rig.admitted(Z);
@@ -1326,8 +1333,16 @@ fn subscribe_leg(seed: u64, form: Form) -> Rig {
     rig.read("subscribers", count.unwrap_or(u64::MAX));
     if count != Some(0) {
         rig.violate(format!(
-            "sub-count-after-close: the owner counts {count:?} subscribers of a closed \
+            "sub-count-after-close: the cells count {count:?} subscribers of a closed \
              client's channel"
+        ));
+    }
+    // The owner's structure, which the channel's last 1→0 empties.
+    let listed = array_length(&rig.call(owner, &[b"PUBSUB", b"CHANNELS", &channel]));
+    rig.read("listed", listed.unwrap_or(u64::MAX));
+    if listed != Some(0) {
+        rig.violate(format!(
+            "sub-count-after-close: the owner lists {listed:?} channels of a closed client"
         ));
     }
     if form == Form::Fin {

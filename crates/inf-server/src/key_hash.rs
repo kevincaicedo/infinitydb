@@ -621,15 +621,10 @@ mod tests {
         )
         .encode();
         legacy[8..12].copy_from_slice(&1u32.to_le_bytes());
-        std::fs::create_dir_all(dir.join("shard-2")).expect("shard");
-        inf_log::meta::write_envelope(
-            &StdSegmentFs,
-            &dir.join("shard-2"),
-            "MANIFEST.new",
-            "MANIFEST",
-            &legacy,
-        )
-        .expect("legacy manifest");
+        let shard = dir.join("shard-2");
+        std::fs::create_dir_all(&shard).expect("shard");
+        inf_log::meta::write_meta(&StdSegmentFs, &shard, &legacy).expect("legacy manifest");
+        std::fs::rename(shard.join("META"), shard.join("MANIFEST")).expect("its name");
         let err = verify_key_hash_binding(&dir, placed).expect_err("legacy refused");
         assert!(
             matches!(&err, KeyHashError::Manifest { shard, .. } if shard == "shard-2"),

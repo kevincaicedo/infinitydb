@@ -214,9 +214,11 @@ transition-sweep seeds="4000" base="0x7A4E0000":
 # Completion-ledger reorder-window sweep: the ledger queues at most a
 # reorder window of frames and holds the next one while it is full
 # (ADR-0087 D2). Every 40th plain write wedged 150 ms on a K ≥ 2 pipeline
-# of everysec-only frames, so the window fills and the next frame holds —
-# the window must engage on every seed (oracle), the ledger's bound is
-# release-asserted, the m2 durability oracle holds. Usage:
+# of everysec-only frames, so the window fills and the next frame holds, or
+# a checkpoint footer's sync holds it first (ADR-0087 D3, ADR-0221 D2) — one
+# of the two must engage on every seed and both on a shard of 64 (oracles),
+# the ledger's bound is release-asserted, the m2 durability oracle holds.
+# Usage:
 #   just reorder-sweep [seeds] [base]
 reorder-sweep seeds="2000" base="0x2E0D0000":
     ./scripts/run-sweep.sh m2-reorder-window {{seeds}} {{base}}

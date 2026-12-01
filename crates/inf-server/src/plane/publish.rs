@@ -3,7 +3,11 @@
 
 use core::convert::Infallible;
 
+use super::conn::Delivery;
+use super::pumps::YieldOnce;
+use super::scatter::{parse_counts, read_leg};
 use super::*;
+use crate::limits::{NUMSUB_LEG_BYTES, NUMSUB_LEG_NAMES};
 
 // ---- pub/sub plane programs (M1-S10/S11) ----------------------------------------
 
@@ -21,8 +25,8 @@ pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clo
     drained: Drained<'_>,
 ) -> bool {
     let mut frames = OpenReply::new(shared.take_reply_buf());
-    let Some(changes) = shared
-        .with_conn(key, |conn| pubsub::apply_subscribe(names, kind, &mut conn.cx, frames.reply()))
+    let Some(changes) =
+        shared.with_conn(key, |conn| conn.subscribe_names(names, kind, frames.reply()))
     else {
         return false;
     };
@@ -177,7 +181,7 @@ pub(super) async fn dispatch_pubsub<
             }
         }
         CommandId::Pubsub => {
-            let reply = program_pubsub(shared, units, proto, argv).await;
+            let reply = program_pubsub(shared, units, key, proto, argv).await;
             pending.push_back(PendingReply::Done(reply));
         }
         _ => unreachable!("the barrier drains the subscribe family's window"),
@@ -273,17 +277,19 @@ pub(super) fn unsubscribe_closed_conn<
 >(
     shared: &Shared<O, F>,
     key: ConnKey,
-    cx: &mut ConnCx,
+    conn: &mut Conn,
 ) -> SubNotes {
     let mut notes = Vec::new();
+    let side = conn.side();
+    let cx = &mut conn.cx;
     let mut ps = shared.pubsub.borrow_mut();
     for channel in cx.sub_channels.drain(..) {
-        if ps.release(SubKind::Channel, &channel, key) {
+        if ps.release(SubKind::Channel, &channel, key, side) {
             notes.push((SubKind::Channel, channel, -1));
         }
     }
     for pattern in cx.sub_patterns.drain(..) {
-        if ps.release(SubKind::Pattern, &pattern, key) {
+        if ps.release(SubKind::Pattern, &pattern, key, side) {
             notes.push((SubKind::Pattern, pattern, -1));
         }
     }
@@ -491,11 +497,12 @@ fn trailing_self_frames(own: Option<SelfFrames>) -> Option<PendingReply<'static>
 }
 
 /// PUBSUB introspection over the cell registries: CHANNELS merges the owner
-/// views (KEYS-style header arithmetic), NUMSUB asks each channel's owner,
+/// views (KEYS-style header arithmetic), NUMSUB sums every cell's counts,
 /// NUMPAT answers locally (the pattern index is replicated).
 pub(super) async fn program_pubsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
+    key: ConnKey,
     proto: Protocol,
     argv: &[&[u8]],
 ) -> OwnedReply {
@@ -518,59 +525,326 @@ pub(super) async fn program_pubsub<O: PlaneObserver + 'static, F: SegmentFs + Cl
         }
         merge_channels(shared, proto, &local, legs).await
     } else if sub.eq_ignore_ascii_case(b"NUMSUB") {
-        enum Count {
-            Local(i64),
-            Remote,
-        }
-        let mut legs = OrderedLegs::new();
-        let mut parts: Vec<(&[u8], Count)> = Vec::with_capacity(argv.len() - 2);
-        for name in &argv[2..] {
-            let owner = if shared.route_local_only {
-                shared.cell
-            } else {
-                shared.router.cell_of(SlotRouter::slot_of(name))
-            };
-            if owner.0 == shared.cell.0 {
-                parts.push((name, Count::Local(shared.pubsub.borrow().owned_count(name))));
-            } else {
-                let numsub = &[&b"INF.PUBSUB"[..], b"NUMSUB", name];
-                match send_ordered(shared, units, owner, numsub, &mut legs).await {
-                    Ok(()) => parts.push((name, Count::Remote)),
-                    Err(refused) => return refused.into_reply(shared, proto),
-                }
-            }
-        }
-        let mut reply = OpenReply::new(shared.take_reply_buf());
-        RespWriter::new(reply.reply(), proto).array_header(parts.len() * 2);
-        for (name, count) in parts {
-            let count = match count {
-                Count::Local(n) => n,
-                Count::Remote => match legs.next_outcome().await {
-                    Some(OwnedOutcome::Int(n)) => n,
-                    None => 0,
-                    Some(OwnedOutcome::Reply(unused)) => {
-                        shared.recycle_reply_buf(unused.into_bytes());
-                        0
-                    }
-                    Some(
-                        OwnedOutcome::Ok
-                        | OwnedOutcome::Nil
-                        | OwnedOutcome::Bool(_)
-                        | OwnedOutcome::Err(_),
-                    ) => 0,
-                },
-            };
-            let mut w = RespWriter::new(reply.reply(), proto);
-            w.bulk(name);
-            w.int(count);
-        }
-        reply.finish()
+        let answer = program_numsub(shared, units, key, proto, &argv[2..]);
+        #[cfg(test)]
+        let answer = poll_meter::each_poll(answer);
+        answer.await
     } else if sub.eq_ignore_ascii_case(b"NUMPAT") && argv.len() == 2 {
         int_reply(shared, proto, shared.pubsub.borrow().live_pattern_count() as i64)
     } else {
         let mut reply = OpenReply::new(shared.take_reply_buf());
         pubsub::pubsub_subcommand_error(sub, &mut RespWriter::new(reply.reply(), proto));
         reply.finish()
+    }
+}
+
+/// `PUBSUB NUMSUB` (ADR-0218 A2): each distinct name is asked once of every cell, the asking one
+/// included, and its total is the sum of what a `PUBLISH` run on each would count for it. A leg
+/// holds at most `NUMSUB_LEG_NAMES` names and one is out a peer, so a round's legs are settled
+/// before the next round's are sent. A leg that did not answer its counts is the reply's error;
+/// the legs out are dropped, as every read's are.
+async fn program_numsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    key: ConnKey,
+    proto: Protocol,
+    names: &[&[u8]],
+) -> OwnedReply {
+    let distinct = DistinctNames::of(names).await;
+    let mut peers = if shared.route_local_only { Vec::new() } else { peer_cells(shared) };
+    // Canary: a cell is not asked.
+    if cfg!(inf_canary_numsub_skips_a_cell) && !peers.is_empty() {
+        peers.remove(0);
+    }
+    let mut window = CountsWindow::new(proto, names.len());
+    let mut leg: Vec<&[u8]> = vec![b"INF.PUBSUB", b"NUMSUB"];
+    let mut unasked = &distinct.sorted[..];
+    while !unasked.is_empty() {
+        let (round, later) = unasked.split_at(leg_names(names, unasked));
+        unasked = later;
+        leg.truncate(2);
+        leg.extend(round.iter().map(|&at| names[usize::from(at)]));
+        if let Err(answer) = window.begin(shared, round, key, &leg[2..]) {
+            return answer;
+        }
+        // A leg past the byte limit is one name, out to one peer at a time.
+        let apart = leg.iter().skip(2).map(|name| name.len()).sum::<usize>() > NUMSUB_LEG_BYTES;
+        for &cell in &peers {
+            let sent = send_windowed(&mut window, shared, async |_| {
+                send_apply(shared, units, cell, ApplyOrigin::Program, Protocol::Resp2, 0, &leg)
+                    .await
+            });
+            match sent.await {
+                Ok(Ok(waiter)) => window.legs.push(waiter),
+                Ok(Err(refused)) => return refused.into_reply(shared, proto),
+                Err(answer) => return answer,
+            }
+            if apart && let Err(answer) = window.settle(shared).await {
+                return answer;
+            }
+        }
+        if let Err(answer) = window.settle(shared).await {
+            return answer;
+        }
+        // Canary: a lone cell answers its first round alone.
+        if cfg!(inf_canary_numsub_lone_one_round) && peers.is_empty() {
+            break;
+        }
+        // With no leg to wait for, the next names are the next poll's.
+        let alone = peers.is_empty() && !unasked.is_empty();
+        // Canary: a lone cell's rounds are one poll's.
+        if alone && !cfg!(inf_canary_numsub_lone_one_poll) {
+            YieldOnce::default().await;
+        }
+    }
+    let mut reply = OpenReply::new(shared.take_reply_buf());
+    let mut w = RespWriter::new(reply.reply(), proto);
+    w.array_header(names.len() * 2);
+    for (name, &first) in names.iter().zip(&distinct.first) {
+        w.bulk(name);
+        w.int(window.totals[usize::from(first)]);
+    }
+    reply.finish()
+}
+
+/// A test's meter of a `NUMSUB`'s polls: the most names any of them placed and the most of their
+/// bytes past its first, and the most it counted for the asking cell. A poll's end is read from the
+/// poll itself, not from what yields.
+#[cfg(test)]
+pub(in crate::plane) mod poll_meter {
+    use core::cell::Cell;
+    use core::future::{Future, poll_fn};
+    use core::pin::pin;
+
+    /// What one poll took, or the most any of them did.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub(in crate::plane) struct PollReads {
+        pub(in crate::plane) placed: usize,
+        pub(in crate::plane) placed_bytes: usize,
+        pub(in crate::plane) counted: usize,
+    }
+
+    const NOTHING: PollReads = PollReads { placed: 0, placed_bytes: 0, counted: 0 };
+
+    thread_local! {
+        static POLL: Cell<PollReads> = const { Cell::new(NOTHING) };
+        static MOST: Cell<PollReads> = const { Cell::new(NOTHING) };
+    }
+
+    pub(super) async fn each_poll<T>(answer: impl Future<Output = T>) -> T {
+        let mut answer = pin!(answer);
+        poll_fn(|cx| {
+            POLL.set(NOTHING);
+            answer.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    fn read(poll: PollReads) {
+        let most = MOST.get();
+        POLL.set(poll);
+        MOST.set(PollReads {
+            placed: most.placed.max(poll.placed),
+            placed_bytes: most.placed_bytes.max(poll.placed_bytes),
+            counted: most.counted.max(poll.counted),
+        });
+    }
+
+    pub(super) fn placed(name: &[u8]) {
+        let poll = POLL.get();
+        let bytes = if poll.placed == 0 { 0 } else { name.len() };
+        read(PollReads {
+            placed: poll.placed + 1,
+            placed_bytes: poll.placed_bytes + bytes,
+            ..poll
+        });
+    }
+
+    pub(super) fn counted(names: usize) {
+        let poll = POLL.get();
+        read(PollReads { counted: poll.counted + names, ..poll });
+    }
+
+    /// The most of any poll of this thread since the last call.
+    pub(in crate::plane) fn take_most() -> PollReads {
+        MOST.take()
+    }
+}
+
+/// A run of names taken together by a leg, or by a poll of their sort: at most `NUMSUB_LEG_NAMES`
+/// of them, and past its first name at most `NUMSUB_LEG_BYTES` bytes.
+#[derive(Default)]
+struct NameRun {
+    names: usize,
+    bytes: usize,
+}
+
+impl NameRun {
+    /// Takes `name` too, if the run has room for it.
+    fn takes(&mut self, name: &[u8]) -> bool {
+        let bytes = self.bytes + name.len();
+        if self.names == NUMSUB_LEG_NAMES || (self.names > 0 && bytes > NUMSUB_LEG_BYTES) {
+            return false;
+        }
+        self.names += 1;
+        self.bytes = bytes;
+        true
+    }
+}
+
+/// How many of `unasked`, places in `names`, the next leg takes.
+fn leg_names(names: &[&[u8]], unasked: &[u16]) -> usize {
+    let mut run = NameRun::default();
+    unasked.iter().take_while(|&&at| run.takes(names[usize::from(at)])).count()
+}
+
+/// A command's names by their places in it, 1,022 at most (the parser's 1,024 arguments): each
+/// distinct one is asked once, so a repeated name reads one number.
+struct DistinctNames {
+    /// The first place of each distinct name, in the order of the names' bytes.
+    sorted: Vec<u16>,
+    /// For each place, the first place of its name, where the name's total is kept.
+    first: Vec<u16>,
+}
+
+impl DistinctNames {
+    /// Each name placed by a binary search, a run of them a poll.
+    async fn of(names: &[&[u8]]) -> DistinctNames {
+        let mut sorted: Vec<u16> = Vec::with_capacity(names.len());
+        let mut first = Vec::with_capacity(names.len());
+        let mut run = NameRun::default();
+        for (at, name) in (0u16..).zip(names) {
+            // Canary: the sort's run takes no bytes.
+            let taken = if cfg!(inf_canary_numsub_sort_any_bytes) { &[] } else { *name };
+            if !run.takes(taken) {
+                // Canary: the sort is one poll's.
+                if !cfg!(inf_canary_numsub_sort_one_poll) {
+                    YieldOnce::default().await;
+                }
+                run = NameRun::default();
+                run.takes(taken);
+            }
+            #[cfg(test)]
+            poll_meter::placed(name);
+            match sorted.binary_search_by(|&held| names[usize::from(held)].cmp(name)) {
+                Ok(held) => first.push(sorted[held]),
+                Err(place) => {
+                    sorted.insert(place, at);
+                    first.push(at);
+                }
+            }
+        }
+        DistinctNames { sorted, first }
+    }
+}
+
+/// A `NUMSUB`'s legs out, at most one a peer, and the totals they are folded into: a settled leg
+/// leaves its counts and its buffer goes back to the pool, so no outcome is kept (ADR-0218 A2).
+struct CountsWindow<'a, 'u> {
+    legs: Legs<'u>,
+    /// The places of the names the legs out asked, in the legs' order.
+    asked: &'a [u16],
+    /// A total a place of the command, kept at a name's first.
+    totals: Vec<i64>,
+    proto: Protocol,
+}
+
+impl<'a> CountsWindow<'a, '_> {
+    fn new(proto: Protocol, places: usize) -> Self {
+        CountsWindow { legs: Legs::new(), asked: &[], totals: vec![0; places], proto }
+    }
+
+    /// The next round: `names`, at the places `asked`, counted on this cell first.
+    fn begin<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Shared<O, F>,
+        asked: &'a [u16],
+        asker: ConnKey,
+        names: &[&[u8]],
+    ) -> Result<(), OwnedReply> {
+        debug_assert!(self.legs.is_empty(), "a round's legs are settled before the next");
+        self.asked = asked;
+        #[cfg(test)]
+        poll_meter::counted(names.len());
+        let mut counts = [0u32; NUMSUB_LEG_NAMES];
+        let counts = &mut counts[..asked.len()];
+        match count_receivers(shared, names, Some(asker), counts) {
+            Some(()) => {
+                self.add(counts);
+                Ok(())
+            }
+            None => Err(error_reply(shared, self.proto, CROSS_CELL_EXECUTION_FAILED)),
+        }
+    }
+
+    /// Every leg out folded, the first that answered no counts ending the command.
+    async fn settle<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Shared<O, F>,
+    ) -> Result<(), OwnedReply> {
+        while let Some(outcome) = self.legs.oldest().await {
+            self.fold(shared, outcome)?;
+        }
+        Ok(())
+    }
+
+    fn fold<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Shared<O, F>,
+        outcome: OwnedOutcome,
+    ) -> Result<(), OwnedReply> {
+        let mut counts = [0u32; NUMSUB_LEG_NAMES];
+        let counts = &mut counts[..self.asked.len()];
+        let answered = match outcome {
+            OwnedOutcome::Reply(reply) => {
+                read_leg(shared, self.proto, reply, |view| parse_counts(view, counts))
+            }
+            OwnedOutcome::Ok
+            | OwnedOutcome::Int(_)
+            | OwnedOutcome::Nil
+            | OwnedOutcome::Bool(_)
+            | OwnedOutcome::Err(_) => {
+                Err(error_reply(shared, self.proto, CROSS_CELL_EXECUTION_FAILED))
+            }
+        };
+        // Canary: a leg that did not answer its counts is counted 0.
+        #[cfg(inf_canary_numsub_failed_leg_is_zero)]
+        if answered.is_err() {
+            return Ok(());
+        }
+        let (reply, ()) = answered?;
+        shared.recycle_reply_buf(reply.into_bytes());
+        self.add(counts);
+        Ok(())
+    }
+
+    /// Adds one cell's part of the round. A sum of 2^16 cells' counts, each below 2^24, fits.
+    fn add(&mut self, counts: &[u32]) {
+        for (&at, &count) in self.asked.iter().zip(counts) {
+            self.totals[usize::from(at)] += i64::from(count);
+        }
+    }
+}
+
+impl LegWindow for CountsWindow<'_, '_> {
+    /// A leg that answered no counts: the reply.
+    type Stop = OwnedReply;
+
+    async fn settle_oldest<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Shared<O, F>,
+    ) -> Result<bool, OwnedReply> {
+        let Some(outcome) = self.legs.oldest().await else { return Ok(false) };
+        // Canary: the outcome settled is lost.
+        if !cfg!(inf_canary_window_drops_settled) {
+            self.fold(shared, outcome)?;
+        }
+        // Canary: the legs out behind it are lost.
+        #[cfg(inf_canary_window_settle_drops_younger)]
+        {
+            self.legs = Legs::new();
+        }
+        Ok(true)
     }
 }
 
@@ -702,9 +976,10 @@ pub(super) fn handle_pubsub_apply<O: PlaneObserver + 'static, F: SegmentFs + Clo
         }
         true
     } else if name.eq_ignore_ascii_case(b"INF.PUBSUB") && argv.len() >= 2 {
-        if argv[1].eq_ignore_ascii_case(b"NUMSUB") && argv.len() == 3 {
-            let count = shared.pubsub.borrow().owned_count(argv[2]);
-            staged.push((from, token, StagedReply::Int(count)));
+        if argv[1].eq_ignore_ascii_case(b"NUMSUB")
+            && (3..=2 + NUMSUB_LEG_NAMES).contains(&argv.len())
+        {
+            staged.push((from, token, answer_numsub_leg(shared, &argv[2..], scratch)));
         } else if argv[1].eq_ignore_ascii_case(b"CHANNELS") && argv.len() <= 3 {
             let names = shared.pubsub.borrow().live_owned_channels(argv.get(2).copied());
             let start = scratch.len();
@@ -723,6 +998,88 @@ pub(super) fn handle_pubsub_apply<O: PlaneObserver + 'static, F: SegmentFs + Clo
     } else {
         false
     }
+}
+
+/// A `NUMSUB` leg's answer: an array of this cell's counts in the names' order, or a refusal where
+/// a list's number is past its members, never a count.
+fn answer_numsub_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    names: &[&[u8]],
+    scratch: &mut ReplyStream,
+) -> StagedReply {
+    let mut counts = [0u32; NUMSUB_LEG_NAMES];
+    let counts = &mut counts[..names.len()];
+    if count_receivers(shared, names, None, counts).is_none() {
+        return StagedReply::Refused;
+    }
+    let start = scratch.len();
+    let reply = scratch.open();
+    let mut w = RespWriter::new(reply, Protocol::Resp2);
+    w.array_header(counts.len());
+    for &count in counts.iter() {
+        w.int(i64::from(count));
+    }
+    let outcome = reply.outcome();
+    StagedReply::Bytes(start, scratch.len(), outcome)
+}
+
+/// How many connections of each name's delivery list here a `PUBLISH` run at this step counts for
+/// the name (ADR-0218 A2): the count its list keeps, and `asker`'s own subscription where its slot
+/// is not counted and its own `PUBLISH`'s arm is (a slot flushing with its stream ended). `None`
+/// where a list's number is past its members.
+fn count_receivers<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    names: &[&[u8]],
+    asker: Option<ConnKey>,
+    counts: &mut [u32],
+) -> Option<()> {
+    debug_assert_eq!(names.len(), counts.len());
+    let mut conns = shared.conns.borrow_mut();
+    let registry = shared.pubsub.borrow();
+    let own = asker.filter(|key| conns.get_mut(*key).is_some_and(|conn| conn.counts_itself_only()));
+    registry.count_begins();
+    for (count, name) in counts.iter_mut().zip(names) {
+        *count = registry.receivers(name)?;
+        // The oracle of debug builds, off where a plant breaks the number: there the wire judges.
+        #[cfg(all(
+            debug_assertions,
+            not(inf_canary_numsub_close_stays_counted),
+            not(inf_canary_numsub_commit_ignores_slot),
+            not(inf_canary_numsub_leave_ignores_side),
+        ))]
+        {
+            let counted = |key| conns.get_mut(key).is_some_and(|conn| conn.side() == Side::Counted);
+            let recounted = registry.recounts_to(name, *count, counted);
+            debug_assert!(recounted, "a list's number is its members no PUBLISH counts");
+        }
+        // Canary: the list is recounted by its members' slots.
+        #[cfg(inf_canary_numsub_walks_slots)]
+        {
+            let counted = |key| conns.get_mut(key).is_some_and(|conn| conn.side() == Side::Counted);
+            *count = registry.receivers_walked(name, counted);
+        }
+        // Canary: the as-built count, which the owner of a name alone answers.
+        #[cfg(inf_canary_numsub_owner_flags)]
+        {
+            *count = registry.owner_flags(name);
+        }
+        // Canary: a reservation is counted.
+        #[cfg(inf_canary_numsub_counts_reserved)]
+        {
+            *count += registry.reserved_for(name);
+        }
+        // Canary: the asker's own subscription is not counted for it.
+        if !cfg!(inf_canary_numsub_own_uncounted)
+            // Canary: it is counted in a name it does not hold.
+            && own.is_some_and(|key| {
+                cfg!(inf_canary_numsub_own_any_name) || registry.receives(name, key)
+            })
+        {
+            *count += 1;
+        }
+    }
+    registry.count_ends(names);
+    Some(())
 }
 
 /// Delivers one published message to this cell's local subscribers:
@@ -770,57 +1127,22 @@ fn deliver_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let caps = shared.knobs.get().cob_pubsub;
     let mut conns = shared.conns.borrow_mut();
     let Some(receiver) = conns.receiver(target) else { return false };
-    match receiver.slot() {
-        // A closing or draining slot is not a receiver.
-        ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => false,
-        // Canary: a flushing slot's answer before the defer branch,
-        // so the publisher's own frames are dropped.
-        #[cfg(inf_canary_flushing_drops_own_frame)]
-        ConnSlot::Flushing { stream, .. } => matches!(stream, PeerStream::Open),
-        // The publisher's own frames ride the reply path instead
-        // (emitted right after the receiver count), in Active and
-        // Flushing alike (ADR-0101).
-        ConnSlot::Active { .. } | ConnSlot::Flushing { .. } if receiver.is(defer) => {
-            receiver.hold_own(deferred, write);
-            true
-        }
-        ConnSlot::Active { .. } => {
+    let delivery = receiver.delivery(defer);
+    match delivery {
+        Delivery::Gone => {}
+        Delivery::HoldOwn => receiver.hold_own(deferred, write),
+        Delivery::Push => {
             let id = receiver.client_id();
             if let Some(link) = receiver.push(write) {
                 enforce_output_cap(&shared.node, link, id, now_ms, caps);
             }
-            true
         }
-        // Canary: the delivery is written into a flushing slot.
-        #[cfg(inf_canary_flushing_takes_delivery)]
-        ConnSlot::Flushing { .. } => {
-            let _ = receiver.push(write);
-            true
-        }
-        // A flushing slot is written nothing that arrives after its
-        // mark or its end of stream, and counts as a receiver until
-        // the server reads its end of stream (ADR-0196 D4, A1.2).
-        #[cfg(not(inf_canary_flushing_takes_delivery))]
-        ConnSlot::Flushing { stream, .. } => {
-            let node = &shared.node;
-            let dropped = node.flushing_deliveries_dropped.get() + 1;
-            node.flushing_deliveries_dropped.set(dropped);
-            // Canary: the count reads the parser, not the stream, so
-            // a flushing `Ended` slot whose parser ended is counted.
-            #[cfg(inf_canary_half_closed_counted)]
-            return !matches!(stream, PeerStream::Ended { by: ClosedBy::Peer { .. } });
-            #[cfg(not(inf_canary_half_closed_counted))]
-            match stream {
-                // Canary: a marked slot whose stream is open is not
-                // counted.
-                #[cfg(inf_canary_marked_slot_uncounted)]
-                PeerStream::Open => false,
-                #[cfg(not(inf_canary_marked_slot_uncounted))]
-                PeerStream::Open => true,
-                PeerStream::Ended { .. } => false,
-            }
+        Delivery::CountedUnwritten | Delivery::UncountedUnwritten => {
+            let dropped = &shared.node.flushing_deliveries_dropped;
+            dropped.set(dropped.get() + 1);
         }
     }
+    delivery.counted()
 }
 
 /// `client-output-buffer-limit pubsub` (M1-S11): the hard cap kills at

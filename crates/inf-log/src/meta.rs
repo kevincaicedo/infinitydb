@@ -13,14 +13,14 @@
 //!             crc: CRC32C(magic · payload_len · payload): u32 LE
 //! ```
 //!
-//! Crash consistency: [`write_envelope`] stages the full envelope in the
+//! Crash consistency: `write_envelope` stages the full envelope in the
 //! staging file, fdatasyncs it, renames it over the committed file, and
 //! dir-fsyncs — a reader sees either the old envelope or the new one,
 //! never a blend. Staging debris from a crash mid-protocol is removed by
 //! the next write and never read. Every step's failure propagates; the
 //! caller owns the failure policy (the catalog treats it as fail-stop —
 //! ADR-0015 D3; the manifest aborts the publication and keeps the old
-//! recovery unit — ADR-0017). A corrupt committed file is a named
+//! recovery unit — ADR-0221 D14). A corrupt committed file is a named
 //! `InvalidData` error — never silently treated as absent.
 //!
 //! Swap steps, in order (each becomes a named fault point at M2-S16):
@@ -101,7 +101,7 @@ pub fn read_meta<F: SegmentFs>(fs: &F, dir: &Path) -> io::Result<Option<Vec<u8>>
 /// # Errors
 /// Any step's I/O failure, unchanged. `InvalidInput` when `payload`
 /// exceeds the `u32` length field.
-pub fn write_envelope<F: SegmentFs>(
+pub(crate) fn write_envelope<F: SegmentFs>(
     fs: &F,
     dir: &Path,
     staging_name: &str,

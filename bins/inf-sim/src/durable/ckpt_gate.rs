@@ -59,6 +59,7 @@ use super::{
 };
 
 mod forgetful;
+mod holds;
 mod listed;
 mod oversized;
 mod raised;
@@ -140,6 +141,8 @@ struct Shape {
     pipeline: usize,
     /// The log's barriers held, from where; `None` holds none.
     hold: Option<Hold>,
+    /// What the leg's scenario takes over the shape's.
+    tune: fn(DurableScenario) -> DurableScenario,
 }
 
 impl Shape {
@@ -156,6 +159,7 @@ impl Shape {
             io_mode: None,
             pipeline: 1,
             hold: None,
+            tune: |scenario| scenario,
         }
     }
 
@@ -175,7 +179,7 @@ impl Shape {
 
     fn scenario(&self) -> DurableScenario {
         let durable = DurableScenario::m2_durable(self.seed);
-        DurableScenario {
+        (self.tune)(DurableScenario {
             cells: 1,
             segment_bytes: self.segment_bytes,
             io_mode: self.io_mode.unwrap_or(durable.io_mode),
@@ -186,7 +190,7 @@ impl Shape {
             ckpt_section_bound: None,
             stall: Some(m2_stall_config()),
             ..durable
-        }
+        })
     }
 }
 
@@ -231,6 +235,10 @@ struct Run {
     vanished: Vec<Vec<u8>>,
     /// The leg's own failed clauses.
     failed: Vec<String>,
+    /// Effects the canary staged past the watched walk's footer: its
+    /// engagement.
+    #[cfg(inf_canary_stage_past_footer)]
+    past_footer: u64,
 }
 
 impl Run {
@@ -271,11 +279,17 @@ impl Run {
 fn sweep(seeds: u64, shape: impl Fn(u64) -> Shape, run: impl Fn(&Shape) -> Run) {
     let (mut red, mut engaged, mut past) = (Vec::new(), 0u64, 0u64);
     let (mut broken, mut vanished) = (0u64, 0u64);
+    #[cfg(inf_canary_stage_past_footer)]
+    let mut held = 0u64;
     for seed in 0..seeds {
         let shape = shape(seed);
         let run = run(&shape);
         engaged += u64::from(run.captured_at_handoff > 0);
         past += u64::from(run.captured_at_commit > 0);
+        #[cfg(inf_canary_stage_past_footer)]
+        {
+            held += run.past_footer;
+        }
         broken += u64::from(run.broken);
         vanished += u64::from(!run.vanished.is_empty());
         if run.red() {
@@ -288,6 +302,8 @@ fn sweep(seeds: u64, shape: impl Fn(u64) -> Shape, run: impl Fn(&Shape) -> Run) 
          swap's commit",
         red.len(),
     );
+    #[cfg(inf_canary_stage_past_footer)]
+    assert!(held > 0, "VACUOUS stage-past-footer: no seed held an effect past a footer");
     assert!(red.is_empty(), "{}", red.join("\n"));
     assert!(
         engaged > 0,
@@ -455,6 +471,8 @@ struct Life {
     clock: Rc<VirtualClock>,
     disk: SimDisk,
     step_ns_max: u64,
+    /// The cell the leg reads: the node's last.
+    watched: usize,
 }
 
 impl Life {
@@ -468,7 +486,9 @@ impl Life {
     ) -> Life {
         let scenario = shape.scenario();
         let node = boot(&scenario, PathBuf::from("node"), &disk, &clock, observer).expect("boot");
-        let mut life = Life { node, rng, clock, disk, step_ns_max: scenario.step_ns_max };
+        let step_ns_max = scenario.step_ns_max;
+        let watched = usize::from(scenario.cells - 1);
+        let mut life = Life { node, rng, clock, disk, step_ns_max, watched };
         life.until("recovery", |life| life.node.ready());
         life
     }
@@ -517,7 +537,7 @@ impl Life {
     }
 
     fn call(&mut self, client: &mut MiniClient, argv: &[&[u8]]) -> Vec<u8> {
-        let Life { node, rng, clock, disk, step_ns_max } = self;
+        let Life { node, rng, clock, disk, step_ns_max, .. } = self;
         let reply = client.call(node, rng, clock, disk, *step_ns_max, argv).expect("call");
         reply.unwrap_or_else(|| panic!("stalled: {argv:?}"))
     }
@@ -551,17 +571,11 @@ impl Life {
     }
 
     fn stats(&self) -> inf_server::DurableStats {
-        self.node.plane(0).durable_stats().expect("the cell's durable plane")
+        self.node.plane(self.watched).durable_stats().expect("the cell's durable plane")
     }
 
-    /// Footers pushed: each asks for the log's sync. The canary that asks
-    /// for none counts them apart.
     fn footers(&self) -> u64 {
-        let stats = self.stats();
-        #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
-        return stats.ckpt_footers;
-        #[cfg(not(inf_canary_ckpt_footer_owes_no_sync))]
-        stats.ckpt_end_syncs
+        super::commit::footers(&self.stats())
     }
 
     fn state(&self, ns: NsId) -> State {
@@ -839,6 +853,8 @@ fn through_cut(
     }
     let written = log.read(&life.disk);
     let durable = below(&written, life.stats().last_durable_lsn);
+    #[cfg(inf_canary_stage_past_footer)]
+    let past_footer = life.stats().effects_past_footer;
     let life = life.cut_and_reboot(shape, observer, 0x9A7E_0003);
     let survived = log.read(&life.disk);
     assert!(survived.len() >= durable, "the device kept the durable log");
@@ -851,6 +867,8 @@ fn through_cut(
         resume: survived.len(),
         durable,
         written: written.len(),
+        #[cfg(inf_canary_stage_past_footer)]
+        past_footer,
         ..Run::default()
     };
     (life, written.into_iter().map(|(_, record)| record).collect(), run)

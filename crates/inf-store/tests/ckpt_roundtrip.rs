@@ -3,7 +3,7 @@
 //! `CellStore::scan_post_images` (the resize-stable SCAN cursor) into
 //! `inf-log`'s `SyncIckWriter` over the fault-injectable `MemFs`, and the
 //! loader replays through the same `Keyspace::apply_record` upsert the
-//! log tail uses (ADR-0016 D1 — one replay vocabulary).
+//! log tail uses (ADR-0221 D7 — one replay vocabulary).
 
 use std::collections::BTreeMap;
 use std::path::Path;

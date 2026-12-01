@@ -2125,6 +2125,14 @@ struct PushOrderFold {
     missed: u64,
     excluded: u64,
     stalled: u64,
+    spread: u64,
+    exact: u64,
+    pair: u64,
+    uncounted: u64,
+    uncounted_left: u64,
+    quit: u64,
+    killed: u64,
+    ended_in_window: u64,
 }
 
 impl Fold for PushOrderFold {
@@ -2139,22 +2147,40 @@ impl Fold for PushOrderFold {
         self.missed += report.reached.unsub_missed;
         self.excluded += report.reached.excluded_c46;
         self.stalled += report.reached.deltas_stalled;
+        self.spread += report.reached.numsub_spread;
+        self.exact += report.reached.numsub_exact;
+        self.pair += report.reached.numsub_pair;
+        self.uncounted += report.reached.uncounted_held;
+        self.uncounted_left += report.reached.uncounted_left;
+        self.quit += report.reached.quit;
+        self.killed += report.reached.killed;
+        self.ended_in_window += report.reached.ended_in_window;
     }
 
     fn coverage(&self) -> String {
-        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled } = self;
+        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled, .. } = self;
+        let Self { spread, exact, pair, uncounted, uncounted_left, .. } = self;
+        let Self { quit, killed, ended_in_window, .. } = self;
         format!(
             "{holds} barrier holds, {skips} reserved skips, {reach} publishes judged to reach, \
              {ahead} pushes ahead of a reply, {own} own frames, {missed} unsubscriptions missed, \
-             {stalled} delta steps stalled, {excluded} publishes excluded_c46"
+             {stalled} delta steps stalled, {excluded} publishes excluded_c46; NUMSUB counts: \
+             {spread} between two bounds, {exact} exact, {pair} over a cell's pair; an uncounted \
+             member held in {uncounted} iterations, {uncounted_left} left another; {quit} \
+             subscribers quit, {killed} killed, {ended_in_window} ended in their window"
         )
     }
 
     fn manifest_tail(&self) -> String {
-        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled } = self;
+        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled, .. } = self;
+        let Self { spread, exact, pair, uncounted, uncounted_left, .. } = self;
+        let Self { quit, killed, ended_in_window, .. } = self;
         format!(
             "holds={holds} skips={skips} reach_judged={reach} ahead={ahead} own={own} \
-             unsub_missed={missed} deltas_stalled={stalled} excluded_c46={excluded}"
+             unsub_missed={missed} deltas_stalled={stalled} excluded_c46={excluded} \
+             numsub_spread={spread} numsub_exact={exact} numsub_pair={pair} \
+             uncounted_held={uncounted} uncounted_left={uncounted_left} quit={quit} \
+             killed={killed} ended_in_window={ended_in_window}"
         )
     }
 
@@ -2259,6 +2285,9 @@ struct DurableFold {
     residue_slacks: u64,
     // Pool-wait coverage (ADR-0090 D9): both outcomes must occur in a
     // sweep that claims to cover the wait.
+    ckpt_commits: u64,
+    ckpt_stagings: u64,
+    ckpt_past_durable: u64,
     waits_started: u64,
     waits_satisfied: u64,
     waits_expired: u64,
@@ -2277,6 +2306,7 @@ struct DurableFold {
     // The `JSON.MGET` audits: their counters summed over the seeds that ran
     // them, and those seeds' count and unreached count.
     mget: inf_sim::durable::MgetAuditFold,
+    wedges: inf_sim::durable::WedgeClassFold,
 }
 
 impl Fold for DurableFold {
@@ -2289,13 +2319,15 @@ impl Fold for DurableFold {
         self.documents_compared += report.documents_compared;
         self.corpus_documents += report.corpus_documents_used;
         self.mget.absorb(&report.mget);
+        self.wedges.absorb(report.wedge_class);
         for class in &report.cut_classes {
             *self.cut_classes.entry(class).or_default() += 1;
         }
     }
 
     fn coverage(&self) -> String {
-        format!("{}{}{}", self.coverage_log(), self.coverage_recycling(), self.mget.coverage())
+        let (log, recycling) = (self.coverage_log(), self.coverage_recycling());
+        format!("{log}{recycling}{}{}", self.mget.coverage(), self.wedges.coverage())
     }
 
     fn manifest_tail(&self) -> String {
@@ -2303,7 +2335,7 @@ impl Fold for DurableFold {
     }
 
     fn shard_end_clauses(&self) -> Vec<String> {
-        self.mget.shard_end_clauses()
+        [self.mget.shard_end_clauses(), self.wedges.shard_end_clauses()].concat()
     }
 }
 
@@ -2346,6 +2378,9 @@ impl DurableFold {
         self.rotations += report.segment_rotations;
         self.residue_slacks += report.recycled_residue_slacks;
         self.waits_started += report.recycle_waits_started;
+        self.ckpt_commits += report.ckpt_commits_judged;
+        self.ckpt_stagings += report.ckpt_stagings_judged;
+        self.ckpt_past_durable += report.ckpt_footers_past_durable;
         self.waits_satisfied += report.recycle_waits_satisfied;
         self.waits_expired += report.recycle_waits_expired;
         self.inline_preallocs += report.segment_inline_preallocs;
@@ -2516,6 +2551,9 @@ impl DurableFold {
             waits_satisfied,
             waits_expired,
             inline_preallocs,
+            ckpt_commits,
+            ckpt_stagings,
+            ckpt_past_durable,
             lift_seeds,
             lift_tiered_ops,
             lift_indexed_ops,
@@ -2533,7 +2571,10 @@ impl DurableFold {
              clean_stop_torn_tails={clean_stop_torn_tails} segment_rotations={rotations} \
              recycled_residue_slacks={residue_slacks} recycle_waits_started={waits_started} \
              recycle_waits_satisfied={waits_satisfied} recycle_waits_expired={waits_expired} \
-             segment_inline_preallocs={inline_preallocs} lift_seeds={lift_seeds} \
+             segment_inline_preallocs={inline_preallocs} \
+             ckpt_commits_judged={ckpt_commits} \
+             ckpt_stagings_judged={ckpt_stagings} \
+             ckpt_footers_past_durable={ckpt_past_durable} lift_seeds={lift_seeds} \
              lift_tiered_ops={lift_tiered_ops} lift_indexed_ops={lift_indexed_ops} \
              lift_sidecars_loaded={lift_sidecars_loaded} stale_residue_slacks={stale_slacks} \
              lift_plants={lift_plants} lift_plant_lifts={lift_plant_lifts} \

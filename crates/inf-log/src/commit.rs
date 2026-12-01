@@ -13,7 +13,7 @@
 //!
 //! ```text
 //! EXECUTE   stage(effect) → note_staged(class)         (always ⇒ its frame owes a barrier)
-//! on_timer  owe_through_now(SyncAsker::Tick)                       (injected wheel, L7)
+//! on_timer  owe_through_now(SyncAsker::Tick)           (injected wheel, L7)
 //! LOG       staging.can_seal()?
 //!             ├─ frame_plan(..) → Wait(hold)? hold the frame; else Seal(plan)
 //!             ├─ rotor.begin_frame_deferred → (slot, seal?)
@@ -835,7 +835,7 @@ impl<File: SegmentFile> GroupCommit<File> {
             SyncAsker::Tick => true,
             SyncAsker::Stop => {
                 self.stats.stop_syncs_asked += 1;
-                true
+                false
             }
             SyncAsker::Footer => {
                 self.stats.footer_syncs_asked += 1;
@@ -847,7 +847,10 @@ impl<File: SegmentFile> GroupCommit<File> {
             return;
         }
         self.owed.through = self.queued_bytes;
-        self.owed.unqueued.owe_frame();
+        // Canary: the footer's sync owes what is queued, not the builder.
+        if cfg!(not(inf_canary_ckpt_footer_owes_no_frame)) || !matches!(asker, SyncAsker::Footer) {
+            self.owed.unqueued.owe_frame();
+        }
         if !self.sync_due() {
             // Counted before the plant strands the due, so the stop's reach
             // reads the shape and the liveness oracle reads the red.
@@ -2177,6 +2180,30 @@ mod tests {
         gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.sync_due(), "a clean tick owes nothing");
         assert_eq!(gc.stats().idle_ticks, 1);
+    }
+
+    /// The tick, the stop and a footer ask by one rule and are counted apart:
+    /// over a clean ledger and over a covered one, the stop's and the footer's
+    /// asks move neither of the tick's counts.
+    #[test]
+    fn each_asker_is_counted_apart() {
+        let mut gc = commit();
+        gc.owe_through_now(SyncAsker::Stop);
+        gc.owe_through_now(SyncAsker::Footer);
+        assert_eq!(gc.stats().idle_ticks, 0, "an idle tick that was none");
+        gc.owe_through_now(SyncAsker::Tick);
+        assert_eq!(gc.stats().idle_ticks, 1);
+        plain(&mut gc, lsn(0, 100), 100);
+        write_oldest(&mut gc);
+        gc.owe_through_now(SyncAsker::Tick);
+        let t = gc.register_standalone_fsync(Nanos::ZERO);
+        gc.owe_through_now(SyncAsker::Stop);
+        gc.owe_through_now(SyncAsker::Footer);
+        assert_eq!(gc.stats().covered_ticks, 0, "a covered tick that was none");
+        gc.owe_through_now(SyncAsker::Tick);
+        assert_eq!(gc.stats().covered_ticks, 1);
+        assert_eq!((gc.stats().stop_syncs_asked, gc.stats().footer_syncs_asked), (2, 2));
+        gc.on_fsync_complete(t, Nanos::ZERO);
     }
 
     /// ADR-0199 D2.2: the same over a frame's own linked fdatasync.

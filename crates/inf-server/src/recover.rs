@@ -1,7 +1,7 @@
 //! Boot-time per-cell log recovery (M2-S08/S11/S13/S14, ADR-0015 D7 +
-//! ADR-0017 + ADR-0018): read `MANIFEST` (the atomic recovery-unit name),
+//! ADR-0221 D17 + ADR-0018): read `MANIFEST` (the atomic recovery-unit name),
 //! load the checkpoint it names through the same `Keyspace::apply_record`
-//! blind idempotent upsert as tail frames (ADR-0016 D1), replay the log
+//! blind idempotent upsert as tail frames (ADR-0221 D7), replay the log
 //! tail from `begin-LSN`, classify whatever lies beyond the last valid
 //! frame (M2-S14), and reopen the tail segment for appending. Boot-time
 //! blocking file I/O is the sanctioned exception to the cell denylist

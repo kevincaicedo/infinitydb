@@ -193,7 +193,7 @@ fn create_without_dir_fsync_may_vanish_despite_fdatasync() {
     assert!(survived > 0, "no seed kept the un-barriered create");
 }
 
-/// A remove without dir-fsync may resurrect (ADR-0017: boot GC
+/// A remove without dir-fsync may resurrect (ADR-0221 D16: boot GC
 /// re-collects); after the barrier it is permanent.
 #[test]
 fn remove_without_dir_fsync_may_resurrect() {

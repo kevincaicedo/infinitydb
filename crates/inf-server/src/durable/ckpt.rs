@@ -8,7 +8,7 @@ use inf_foundation::FileOffsetRefused;
 use inf_log::{IckStream, SectionLease, SegmentId};
 
 use super::ack_class::AckClasses;
-use crate::ckpt::Finish;
+use crate::ckpt::{Finish, Landed};
 
 // ---- tiered checkpoint walk (M4-S26; ADR-0057 D1/D3, ADR-0059 D3) ----
 
@@ -469,7 +469,7 @@ impl<F: SegmentFs> DurableCell<F> {
         self.ckpt.phase = CkptPhase::AwaitBeginLsn { id, at };
     }
 
-    /// One fuzzy-checkpoint slice (M2-S10, ADR-0016 D5): runs under the
+    /// One fuzzy-checkpoint slice (M2-S10, ADR-0221 D11): runs under the
     /// `GroupClass::Checkpoint` deficit — `budget_units` convert at
     /// 1 unit ≈ 1 KiB streamed, hard-capped by `CkptConfig::slice_bytes`.
     /// Returns the units to charge. All data writes ride the driver; the
@@ -489,10 +489,10 @@ impl<F: SegmentFs> DurableCell<F> {
         }
         // Idle: trigger check → begin at the marker an ended attempt left, or
         // stage one (one record; its frame seals at this iteration's LOG
-        // step). A pending MANIFEST
-        // blocks the next trigger: one recovery-unit transition in flight,
-        // ever (M2-S11 — the pending swap resolves within one everysec
-        // window, so this never starves the trigger).
+        // step). A pending MANIFEST blocks the next trigger: one recovery-unit
+        // transition in flight, ever. The swap waits for no tick; a ckpt
+        // directory that cannot be opened, or no block for `MANIFEST.new`,
+        // holds it, and the trigger, until an operator cures that.
         if matches!(self.ckpt.phase, CkptPhase::Idle) {
             // ADR-0088 D4: the accumulator is on-disk frame bytes (header,
             // trailer, v3 padding — what the device saw); the record cap
@@ -561,8 +561,8 @@ impl<F: SegmentFs> DurableCell<F> {
         // (ADR-0221 D1), in `manifest_slice`.
         if self.ckpt.finished() {
             if let Some(image) = self.ckpt.publish(anchor.unix_from_internal(cx.now)) {
-                // F-L03-04 witness: every tiered table this walk covered
-                // began under its id (pass 0 owns the pin).
+                // Every tiered table this walk covered began under its id: pass 0
+                // owns the pin.
                 let behind = ks
                     .tiered_namespaces()
                     .filter(|(_, table)| table.walk_ckpt_id().is_some_and(|w| w < image.id()))
@@ -606,7 +606,7 @@ impl<F: SegmentFs> DurableCell<F> {
         if in_flight.is_some() {
             return 0;
         }
-        // Pacing (ADR-0017): the walk streams at most `stream_bytes_per_sec
+        // Pacing (ADR-0221 D11): the walk streams at most `stream_bytes_per_sec
         // × elapsed` — an unpaced walk dirties pages at memcpy speed and
         // the kernel's writeback throttling then stalls the log write's
         // CQE path (the S12-measured foreground cliff). Injected time, so
@@ -641,7 +641,7 @@ impl<F: SegmentFs> DurableCell<F> {
             Finish::Syncing(_) | Finish::Synced(_) => return 0,
         }
         // Fill: pull post-images under the byte budget (the walker — the
-        // resize-stable SCAN cursor, ADR-0016 D2).
+        // resize-stable SCAN cursor, ADR-0221 D8).
         let mut emitted: u32 = 0;
         let mut force_seal = false;
         let mut bound_splits = 0u64;
@@ -816,6 +816,9 @@ impl<F: SegmentFs> DurableCell<F> {
             }
         }
         *streamed_bytes += u64::from(emitted);
+        // Canary: the footer's sync is owed in every walk slice.
+        #[cfg(inf_canary_ckpt_sync_each_slice)]
+        self.commit.owe_through_now(SyncAsker::Footer);
         emitted.div_ceil(1024).max(1)
     }
 
@@ -857,7 +860,7 @@ impl<F: SegmentFs> DurableCell<F> {
         self.ckpt.abort("I/O", &format!("errno {errno}"));
     }
 
-    /// The MANIFEST + truncation slice (M2-S11/S12, ADR-0017), from
+    /// The MANIFEST + truncation slice (M2-S11/S12, ADR-0221 D15, D16), from
     /// MAINTAIN — never the hot path, **never a device barrier on the
     /// loop**, and **never a large unlink on the loop** (freeing a
     /// truncated file's pages is O(size) in the kernel — a measured
@@ -971,8 +974,8 @@ impl<F: SegmentFs> DurableCell<F> {
     /// REAP: a MANIFEST-swap barrier (`TokenClass::ManifestSync`) landed —
     /// phase flip only; follow-up metadata ops run next MAINTAIN slice. The
     /// `.ick`'s name durable, what began its attempt is discharged.
-    pub fn on_manifest_synced(&mut self) {
-        if let Some(named) = self.manifest.on_synced() {
+    pub fn on_manifest_synced(&mut self, landed: Landed) {
+        if let Some(named) = self.manifest.on_synced(landed) {
             self.ckpt.discharge(named);
         }
     }

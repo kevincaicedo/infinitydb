@@ -384,6 +384,9 @@ pub(crate) fn pubsub_subcommand_error(sub: &[u8], w: &mut RespWriter<'_>) {
 /// maintained incrementally at mutation sites, never recomputed by walking
 /// the maps on the hot MAINTAIN path.
 const ENTRY_OVERHEAD: usize = 64;
+/// The same for a delivery list's entry, which carries its number, and for a
+/// reserved set's, which becomes one.
+const LIST_ENTRY_OVERHEAD: usize = ENTRY_OVERHEAD + 8;
 /// Per-subscriber / per-cell-counter slot cost inside an entry's vectors.
 const SLOT_OVERHEAD: usize = 8;
 
@@ -445,8 +448,9 @@ impl<K: Copy> PushTarget<'_, K> {
 ///
 /// - `channel_names` / `pattern_names`: this cell's local subscribers (the
 ///   subscriber-side state): each name's delivery list and reserved set.
-/// - `owned`: owner-side per-cell subscriber counts for channels this cell
-///   owns (PUBLISH fan-out targeting + receiver counting).
+/// - `owned`: which cells bear each channel this cell owns, as their deltas
+///   say (PUBLISH fan-out targeting, `PUBSUB CHANNELS`): a set of cells, no
+///   count of subscribers.
 /// - `patterns`: the replicated pattern index — every cell holds every live
 ///   pattern's per-cell counts, so any owner targets pattern-bearing cells
 ///   locally. Pattern transitions are rare; PUBLISH is the hot direction.
@@ -458,6 +462,151 @@ pub(crate) struct PubSubCell<K: Copy + Eq> {
     owned: BTreeMap<Vec<u8>, Vec<u32>>,
     patterns: BTreeMap<Vec<u8>, Vec<u32>>,
     bytes: usize,
+    meter: ListMeter,
+}
+
+/// A test's meter of what a count and a fall read of the delivery lists; nothing in any other
+/// build.
+#[derive(Debug, Default)]
+struct ListMeter {
+    #[cfg(test)]
+    lookups: core::cell::Cell<usize>,
+    #[cfg(test)]
+    members: core::cell::Cell<usize>,
+    /// What the count under way began at, and the most any count read.
+    #[cfg(test)]
+    began: core::cell::Cell<(usize, usize)>,
+    #[cfg(test)]
+    most: core::cell::Cell<CountReads>,
+}
+
+/// What one count read, or the most any of them did: lists looked up, members of them, and bytes
+/// of the names past its first.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct CountReads {
+    pub(crate) lookups: usize,
+    pub(crate) members: usize,
+    pub(crate) name_bytes: usize,
+}
+
+impl ListMeter {
+    /// One list looked up by its name.
+    fn lookup(&self) {
+        #[cfg(test)]
+        self.lookups.set(self.lookups.get() + 1);
+    }
+
+    /// `passed` members of a list read.
+    fn members(&self, passed: usize) {
+        #[cfg(test)]
+        self.members.set(self.members.get() + passed);
+        #[cfg(not(test))]
+        let _ = passed;
+    }
+
+    /// `walk`'s answer, what it reads left out of the meter.
+    #[cfg(debug_assertions)]
+    fn unmetered<T>(&self, walk: impl FnOnce() -> T) -> T {
+        #[cfg(test)]
+        let members = self.members.get();
+        let answer = walk();
+        #[cfg(test)]
+        self.members.set(members);
+        answer
+    }
+
+    /// A count begins.
+    fn begin(&self) {
+        #[cfg(test)]
+        self.began.set((self.lookups.get(), self.members.get()));
+    }
+
+    /// The count of `names` ends.
+    fn end(&self, names: &[&[u8]]) {
+        #[cfg(test)]
+        {
+            let (began, most) = (self.began.get(), self.most.get());
+            let name_bytes = names.iter().skip(1).map(|name| name.len()).sum();
+            self.most.set(CountReads {
+                lookups: most.lookups.max(self.lookups.get() - began.0),
+                members: most.members.max(self.members.get() - began.1),
+                name_bytes: most.name_bytes.max(name_bytes),
+            });
+        }
+        #[cfg(not(test))]
+        let _ = names;
+    }
+}
+
+/// Whether a `PUBLISH` run now would count a connection: its slot's column
+/// ([`Delivery::counted`](crate::plane::Delivery)), as its step or its permit
+/// read it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Side {
+    Counted,
+    Uncounted,
+}
+
+/// A name's delivery list: its connections in subscription order, and how
+/// many of them no `PUBLISH` counts (ADR-0218 A2). The number follows the
+/// members' slots: a member joins and leaves on its slot's side, and the one
+/// step that ends its count moves it across.
+#[derive(Debug)]
+struct NameList<K> {
+    conns: Vec<K>,
+    uncounted: u32,
+}
+
+impl<K> Default for NameList<K> {
+    fn default() -> NameList<K> {
+        NameList { conns: Vec::new(), uncounted: 0 }
+    }
+}
+
+impl<K: Copy + Eq> NameList<K> {
+    fn join(&mut self, conn: K, side: Side) {
+        debug_assert!(!self.conns.contains(&conn), "caller dedups via ConnCx state");
+        self.conns.push(conn);
+        match side {
+            Side::Counted => {}
+            Side::Uncounted => self.uncount(),
+        }
+    }
+
+    /// Takes `conn` out, and out of the number where it stood uncounted: the
+    /// members left, `None` where it is none. A number already at 0 stays
+    /// there, a drift [`PubSubCell::drifted_lists`] reads.
+    fn leave(&mut self, conn: K, side: Side) -> Option<usize> {
+        let left = take_out(&mut self.conns, conn)?;
+        // Canary: a member leaves as a counted one, whatever its slot.
+        if side == Side::Uncounted
+            && !cfg!(inf_canary_numsub_leave_ignores_side)
+            && let Some(uncounted) = self.uncounted.checked_sub(1)
+        {
+            self.uncounted = uncounted;
+        }
+        Some(left)
+    }
+
+    /// The members a `PUBLISH` counts, `None` where the number is past them: a drift, and no
+    /// count.
+    fn receivers(&self) -> Option<u32> {
+        u32::try_from(self.conns.len()).ok()?.checked_sub(self.uncounted)
+    }
+
+    /// One more member that no `PUBLISH` counts.
+    fn uncount(&mut self) {
+        // Its members bound it, below 2^24 connections of a cell.
+        self.uncounted += 1;
+    }
+}
+
+/// Takes `conn` out of `conns`: the connections left, `None` where it is none.
+fn take_out<K: Copy + Eq>(conns: &mut Vec<K>, conn: K) -> Option<usize> {
+    let at = conns.iter().position(|held| *held == conn)?;
+    conns.remove(at);
+    Some(conns.len())
 }
 
 /// One kind's names on this cell, each with its connections in insertion
@@ -465,7 +614,7 @@ pub(crate) struct PubSubCell<K: Copy + Eq> {
 /// not yet confirmed. A name with no connection has no entry.
 #[derive(Debug)]
 struct LocalNames<K> {
-    receiving: BTreeMap<Vec<u8>, Vec<K>>,
+    receiving: BTreeMap<Vec<u8>, NameList<K>>,
     reserved: BTreeMap<Vec<u8>, Vec<K>>,
 }
 
@@ -482,33 +631,34 @@ impl<K> LocalNames<K> {
     }
 }
 
-/// Adds `conn` to `name`'s entry, made when absent: the bytes billed.
-fn enter<K: Copy + Eq>(names: &mut BTreeMap<Vec<u8>, Vec<K>>, name: &[u8], conn: K) -> usize {
+/// Adds a connection to `name`'s entry, made when absent: the bytes billed.
+fn enter<L: Default>(
+    names: &mut BTreeMap<Vec<u8>, L>,
+    name: &[u8],
+    join: impl FnOnce(&mut L),
+) -> usize {
     let mut billed = SLOT_OVERHEAD;
-    let conns = names.entry(name.to_vec()).or_insert_with(|| {
-        billed += name.len() + ENTRY_OVERHEAD;
-        Vec::new()
-    });
-    debug_assert!(!conns.contains(&conn), "caller dedups via ConnCx state");
-    conns.push(conn);
+    join(names.entry(name.to_vec()).or_insert_with(|| {
+        billed += name.len() + LIST_ENTRY_OVERHEAD;
+        L::default()
+    }));
     billed
 }
 
-/// Takes `conn` out of `name`'s entry, the last connection with the entry:
-/// the bytes freed, `None` where `conn` is not in it.
-fn withdraw<K: Copy + Eq>(
-    names: &mut BTreeMap<Vec<u8>, Vec<K>>,
+/// Takes a connection out of `name`'s entry, the last one with the entry:
+/// the bytes freed, `None` where `leave` finds none. `leave` answers how many
+/// are left.
+fn withdraw<L>(
+    names: &mut BTreeMap<Vec<u8>, L>,
     name: &[u8],
-    conn: K,
+    leave: impl FnOnce(&mut L) -> Option<usize>,
 ) -> Option<usize> {
-    let conns = names.get_mut(name)?;
-    let at = conns.iter().position(|held| *held == conn)?;
-    conns.remove(at);
-    if !conns.is_empty() {
+    let left = leave(names.get_mut(name)?)?;
+    if left > 0 {
         return Some(SLOT_OVERHEAD);
     }
     names.remove(name);
-    Some(SLOT_OVERHEAD + name.len() + ENTRY_OVERHEAD)
+    Some(SLOT_OVERHEAD + name.len() + LIST_ENTRY_OVERHEAD)
 }
 
 impl<K: Copy + Eq> PubSubCell<K> {
@@ -520,6 +670,7 @@ impl<K: Copy + Eq> PubSubCell<K> {
             owned: BTreeMap::new(),
             patterns: BTreeMap::new(),
             bytes: 0,
+            meter: ListMeter::default(),
         }
     }
 
@@ -545,10 +696,13 @@ impl<K: Copy + Eq> PubSubCell<K> {
             let first = !local.bears(&name);
             // Canary: a delivery target from its dispatch.
             #[cfg(inf_canary_push_confirm_queued)]
-            let set = &mut local.receiving;
+            let entered = enter(&mut local.receiving, &name, |list| list.join(conn, Side::Counted));
             #[cfg(not(inf_canary_push_confirm_queued))]
-            let set = &mut local.reserved;
-            billed += enter(set, &name, conn);
+            let entered = enter(&mut local.reserved, &name, |conns: &mut Vec<K>| {
+                debug_assert!(!conns.contains(&conn), "caller dedups via ConnCx state");
+                conns.push(conn);
+            });
+            billed += entered;
             ReservedName { name, first }
         };
         let names = names.into_iter().map(reserve).collect();
@@ -558,49 +712,131 @@ impl<K: Copy + Eq> PubSubCell<K> {
 
     /// The delivery lists' one adder, at the subscription's confirm step:
     /// every reserved name moves from its reserved set to its list. Only the
-    /// confirm step has a permit, and it writes the confirmation.
-    pub(crate) fn commit(&mut self, reservation: Reservation<K>, _: &Confirming<'_>) {
+    /// confirm step has a permit, which says whether a `PUBLISH` counts the
+    /// connection, and it writes the confirmation.
+    pub(crate) fn commit(&mut self, reservation: Reservation<K>, permit: &Confirming<'_>) {
+        // Canary: every member joins counted, whatever its slot.
+        let side =
+            if cfg!(inf_canary_numsub_commit_ignores_slot) { Side::Counted } else { permit.side() };
         let Reservation { kind, conn, names } = reservation;
         // Canary: the lists hold the names since their dispatch.
         let names = if cfg!(inf_canary_push_confirm_queued) { Vec::new() } else { names };
         for ReservedName { name, first: _ } in names {
             let local = self.names_mut(kind);
-            let freed = withdraw(&mut local.reserved, &name, conn);
-            let billed = enter(&mut local.receiving, &name, conn);
+            let freed = withdraw(&mut local.reserved, &name, |conns| take_out(conns, conn));
+            let billed = enter(&mut local.receiving, &name, |list| list.join(conn, side));
             debug_assert!(freed.is_some(), "a reservation stands until its commit");
             self.bytes = self.bytes.saturating_sub(freed.unwrap_or(0)) + billed;
         }
     }
 
     /// Ends a reservation whose connection left ahead of its confirm step.
-    /// Returns the names that went 1→0 on this cell.
+    /// It is in no list yet, so no side of one moves. Returns the names that
+    /// went 1→0 on this cell.
     pub(crate) fn abandon(&mut self, reservation: Reservation<K>) -> Vec<Vec<u8>> {
         let Reservation { kind, conn, names } = reservation;
         let names = names.into_iter().map(|reserved| reserved.name);
-        names.filter(|name| self.release(kind, name, conn)).collect()
+        names.filter(|name| self.release(kind, name, conn, Side::Uncounted)).collect()
     }
 
-    /// Takes a confirmed subscription out of `name`'s list. Returns true on
-    /// this cell's 1→0 transition for `name`.
-    pub(crate) fn leave(&mut self, kind: SubKind, name: &[u8], conn: K) -> bool {
+    /// Takes a confirmed subscription out of `name`'s list, in the confirm
+    /// step that writes its `unsubscribe`, on the side its permit read from
+    /// the slot. Returns true on this cell's 1→0 transition for `name`.
+    pub(crate) fn leave(
+        &mut self,
+        kind: SubKind,
+        name: &[u8],
+        conn: K,
+        permit: &Confirming<'_>,
+    ) -> bool {
         let local = self.names_mut(kind);
-        let Some(freed) = withdraw(&mut local.receiving, name, conn) else { return false };
+        let left = withdraw(&mut local.receiving, name, |list| list.leave(conn, permit.side()));
+        let Some(freed) = left else { return false };
         // Canary: a 1→0 whatever still bears the name.
         let emptied = cfg!(inf_canary_push_leave_always_empties) || !local.bears(name);
         self.bytes = self.bytes.saturating_sub(freed);
         emptied
     }
 
-    /// The close path's removal: a confirmed or a reserved subscription.
-    /// Returns true on this cell's 1→0 transition for `name`.
-    pub(crate) fn release(&mut self, kind: SubKind, name: &[u8], conn: K) -> bool {
+    /// The close path's removal: a confirmed subscription, on its slot's
+    /// side, or a reserved one. Returns true on this cell's 1→0 transition
+    /// for `name`.
+    pub(crate) fn release(&mut self, kind: SubKind, name: &[u8], conn: K, side: Side) -> bool {
         let local = self.names_mut(kind);
-        let received = withdraw(&mut local.receiving, name, conn);
-        let reserved = withdraw(&mut local.reserved, name, conn);
+        let received = withdraw(&mut local.receiving, name, |list| list.leave(conn, side));
+        let reserved = withdraw(&mut local.reserved, name, |conns| take_out(conns, conn));
         let emptied = (received.is_some() || reserved.is_some()) && !local.bears(name);
         let freed = received.unwrap_or(0) + reserved.unwrap_or(0);
         self.bytes = self.bytes.saturating_sub(freed);
         emptied
+    }
+
+    /// The step that ends `conn`'s count as a receiver: one more uncounted
+    /// member in the list of each of `names`, its confirmed subscriptions of
+    /// `kind`.
+    pub(crate) fn uncount(&mut self, kind: SubKind, names: &[Vec<u8>], conn: K) {
+        let local = match kind {
+            SubKind::Channel => &mut self.channel_names,
+            SubKind::Pattern => &mut self.pattern_names,
+        };
+        for name in names {
+            // Canary: each lookup of the pass is made 64 times.
+            if cfg!(inf_canary_numsub_uncount_repeats) {
+                for _ in 1..64 {
+                    self.meter.lookup();
+                    core::hint::black_box(local.receiving.get(core::hint::black_box(name)));
+                }
+            }
+            self.meter.lookup();
+            let Some(list) = local.receiving.get_mut(name) else { continue };
+            debug_assert!(list.conns.contains(&conn), "a held name's list holds its connection");
+            // Canary: the list is scanned for its connection too.
+            if cfg!(inf_canary_numsub_uncount_scans) {
+                self.meter.members(list.conns.len());
+                core::hint::black_box(list.conns.contains(&core::hint::black_box(conn)));
+            }
+            list.uncount();
+        }
+    }
+
+    /// The delivery lists whose number is not their members' that `counted`
+    /// answers false for, read whole.
+    pub(crate) fn drifted_lists(&self, mut counted: impl FnMut(K) -> bool) -> usize {
+        let lists = [&self.channel_names.receiving, &self.pattern_names.receiving];
+        let mut drifted = |list: &NameList<K>| {
+            let uncounted = list.conns.iter().filter(|conn| !counted(**conn)).count();
+            usize::try_from(list.uncounted) != Ok(uncounted)
+        };
+        lists.into_iter().flat_map(BTreeMap::values).filter(|list| drifted(list)).count()
+    }
+
+    /// The members of every delivery list that `stands` answers true for, and
+    /// those of every reserved set.
+    pub(crate) fn members(&self, mut stands: impl FnMut(K) -> bool) -> (usize, usize) {
+        let kinds = [&self.channel_names, &self.pattern_names];
+        let mut standing = |conns: &[K]| conns.iter().filter(|conn| stands(**conn)).count();
+        let received = kinds.iter().flat_map(|names| names.receiving.values());
+        let received = received.map(|list| standing(&list.conns)).sum();
+        let reserved = kinds.iter().flat_map(|names| names.reserved.values());
+        (received, reserved.map(|conns| standing(conns)).sum())
+    }
+
+    /// `channel`'s delivery list: its members, and its number.
+    pub(crate) fn list(&self, channel: &[u8]) -> (usize, u32) {
+        let list = self.channel_names.receiving.get(channel);
+        list.map_or((0, 0), |list| (list.conns.len(), list.uncounted))
+    }
+
+    /// Whether `name`'s delivery list, and whether its reserved set, holds
+    /// `conn`.
+    pub(crate) fn holds(&self, kind: SubKind, name: &[u8], conn: K) -> (bool, bool) {
+        let local = match kind {
+            SubKind::Channel => &self.channel_names,
+            SubKind::Pattern => &self.pattern_names,
+        };
+        let received = local.receiving.get(name).is_some_and(|list| list.conns.contains(&conn));
+        let reserved = local.reserved.get(name).is_some_and(|conns| conns.contains(&conn));
+        (received, reserved)
     }
 
     /// Whether a fan for `channel` meets a subscription not yet confirmed,
@@ -627,12 +863,13 @@ impl<K: Copy + Eq> PubSubCell<K> {
         mut deliver: impl FnMut(PushTarget<'_, K>, Matched<'_>),
     ) {
         let target = |conn| PushTarget { conn, walk: PhantomData };
-        for &conn in self.channel_names.receiving.get(channel).into_iter().flatten() {
+        let channel_list = self.channel_names.receiving.get(channel);
+        for &conn in channel_list.into_iter().flat_map(|list| &list.conns) {
             deliver(target(conn), Matched::Channel);
         }
-        for (pattern, conns) in &self.pattern_names.receiving {
+        for (pattern, list) in &self.pattern_names.receiving {
             if glob_match(pattern, channel, false) {
-                for &conn in conns {
+                for &conn in &list.conns {
                     deliver(target(conn), Matched::Pattern(pattern));
                 }
             }
@@ -694,9 +931,93 @@ impl<K: Copy + Eq> PubSubCell<K> {
             .collect()
     }
 
-    /// Owner-side total subscribers of one channel (PUBSUB NUMSUB).
-    pub(crate) fn owned_count(&self, channel: &[u8]) -> i64 {
-        self.owned.get(channel).map_or(0, |counts| counts.iter().map(|&c| i64::from(c)).sum())
+    /// How many of this cell's connections a `PUBLISH` to `channel` counts for the channel
+    /// (ADR-0218 A2), `None` where the list's number is past its members.
+    pub(crate) fn receivers(&self, channel: &[u8]) -> Option<u32> {
+        self.meter.lookup();
+        self.channel_names.receiving.get(channel).map_or(Some(0), NameList::receivers)
+    }
+
+    /// The same, read off the members' slots: the one walk of a list's connections, each of them
+    /// metered.
+    #[cfg(any(debug_assertions, inf_canary_numsub_walks_slots))]
+    pub(crate) fn receivers_walked(
+        &self,
+        channel: &[u8],
+        mut counted: impl FnMut(K) -> bool,
+    ) -> u32 {
+        let list = self.channel_names.receiving.get(channel);
+        let members = list.into_iter().flat_map(|list| &list.conns);
+        let mut read = |conn| {
+            self.meter.members(1);
+            u32::from(counted(conn))
+        };
+        members.map(|&conn| read(conn)).sum()
+    }
+
+    /// Whether the walk's count is `count`, a debug build's recompute: the one unmetered walk, and
+    /// it answers no count.
+    #[cfg(debug_assertions)]
+    pub(crate) fn recounts_to(
+        &self,
+        channel: &[u8],
+        count: u32,
+        counted: impl FnMut(K) -> bool,
+    ) -> bool {
+        self.meter.unmetered(|| self.receivers_walked(channel, counted) == count)
+    }
+
+    /// A count of names begins: what a test's meter reads of it.
+    pub(crate) fn count_begins(&self) {
+        self.meter.begin();
+    }
+
+    /// The count of `names` ends.
+    pub(crate) fn count_ends(&self, names: &[&[u8]]) {
+        self.meter.end(names);
+    }
+
+    /// Whether `channel`'s delivery list holds `conn`: a scan of the list.
+    pub(crate) fn receives(&self, channel: &[u8], conn: K) -> bool {
+        let list = self.channel_names.receiving.get(channel);
+        self.meter.members(list.map_or(0, |list| list.conns.len()));
+        // Canary: any connection is in a list that has a member.
+        list.is_some_and(|list| cfg!(inf_canary_numsub_own_any_list) || list.conns.contains(&conn))
+    }
+
+    /// What the counts and the falls have read of the delivery lists: lists looked up, and
+    /// members of them.
+    #[cfg(test)]
+    pub(crate) fn list_reads_for_test(&self) -> (usize, usize) {
+        (self.meter.lookups.get(), self.meter.members.get())
+    }
+
+    /// The most any count has read of the delivery lists.
+    #[cfg(test)]
+    pub(crate) fn most_read_for_test(&self) -> CountReads {
+        self.meter.most.get()
+    }
+
+    /// Puts the list's number past its members, as no transition does.
+    #[cfg(test)]
+    pub(crate) fn overcount_for_test(&mut self, channel: &[u8]) {
+        if let Some(list) = self.channel_names.receiving.get_mut(channel) {
+            list.uncounted = u32::MAX;
+        }
+    }
+
+    /// The canary's count: the cells the owner's structure holds bearing `channel`, 0 on every
+    /// other cell.
+    #[cfg(inf_canary_numsub_owner_flags)]
+    pub(crate) fn owner_flags(&self, channel: &[u8]) -> u32 {
+        self.owned.get(channel).map_or(0, |counts| counts.iter().sum())
+    }
+
+    /// The canary's count: the connections `channel` is reserved for.
+    #[cfg(inf_canary_numsub_counts_reserved)]
+    pub(crate) fn reserved_for(&self, channel: &[u8]) -> u32 {
+        let reserved = self.channel_names.reserved.get(channel);
+        reserved.map_or(0, |conns| u32::try_from(conns.len()).unwrap_or(u32::MAX))
     }
 
     /// Channels this cell owns that have ≥ 1 subscriber anywhere,
@@ -814,7 +1135,7 @@ mod tests {
     fn subscribe(ps: &mut PubSubCell<u32>, kind: SubKind, name: &[u8], conn: u32) -> usize {
         let reservation = reserve(ps, kind, name, conn);
         let transitions = reservation.transitions().count();
-        ps.commit(reservation, &Confirming::over_no_window());
+        ps.commit(reservation, &Confirming::over_no_window(Side::Counted));
         transitions
     }
 
@@ -851,10 +1172,11 @@ mod tests {
                 assert_eq!(window.transitions().collect::<Vec<_>>(), [b"n"], "B's 0→1");
                 let held = ps.state_bytes();
                 assert_eq!(subscribe(&mut ps, kind, b"n", C), 0, "the cell bears n for B");
-                assert!(!ps.leave(kind, b"n", C), "no 1→0 while B's reservation stands");
+                let permit = Confirming::over_no_window(Side::Counted);
+                assert!(!ps.leave(kind, b"n", C, &permit), "no 1→0 while B's reservation stands");
                 assert_eq!(ps.state_bytes(), held);
                 if committed {
-                    ps.commit(window, &Confirming::over_no_window());
+                    ps.commit(window, &Confirming::over_no_window(Side::Counted));
                     assert_eq!(
                         ps.state_bytes(),
                         held,
@@ -863,8 +1185,8 @@ mod tests {
                 } else {
                     drop(window);
                 }
-                assert!(ps.release(kind, b"n", B), "B's 1→0");
-                assert!(!ps.release(kind, b"n", B), "once");
+                assert!(ps.release(kind, b"n", B, Side::Counted), "B's 1→0");
+                assert!(!ps.release(kind, b"n", B, Side::Counted), "once");
                 assert_eq!(ps.state_bytes(), 0);
             }
         }
@@ -885,8 +1207,8 @@ mod tests {
         assert!(pattern_conns(&ps, b"news.b").is_empty());
         assert!(ps.meets_reserved(b"news.b"));
         assert!(!ps.meets_reserved(b"olds"));
-        ps.commit(channel, &Confirming::over_no_window());
-        ps.commit(pattern, &Confirming::over_no_window());
+        ps.commit(channel, &Confirming::over_no_window(Side::Counted));
+        ps.commit(pattern, &Confirming::over_no_window(Side::Counted));
         assert_eq!(channel_conns(&ps, b"news.a"), [1, 3, 2]);
         assert_eq!(pattern_conns(&ps, b"news.b"), [4]);
         assert!(!ps.meets_reserved(b"news.a"), "no window is open");
@@ -902,9 +1224,9 @@ mod tests {
             assert!(reservation.transitions().eq(names.iter().map(|name| &name[..])));
             assert!(names.iter().all(|name| ps.meets_reserved(name)));
             assert!(names.iter().all(|name| channel_conns(&ps, name).is_empty()));
-            ps.commit(reservation, &Confirming::over_no_window());
+            ps.commit(reservation, &Confirming::over_no_window(Side::Counted));
             assert!(names.iter().all(|name| channel_conns(&ps, name) == [1]));
-            assert!(names.iter().all(|name| ps.release(SubKind::Channel, name, 1)));
+            assert!(names.iter().all(|name| ps.release(SubKind::Channel, name, 1, Side::Counted)));
             assert_eq!(ps.state_bytes(), 0);
         }
     }
@@ -915,14 +1237,15 @@ mod tests {
         // Two local subscribers: only the first flips the cell transition.
         assert_eq!(subscribe(&mut ps, SubKind::Channel, b"ch", 1), 1);
         assert_eq!(subscribe(&mut ps, SubKind::Channel, b"ch", 2), 0);
-        assert!(!ps.leave(SubKind::Channel, b"ch", 1));
-        assert!(ps.leave(SubKind::Channel, b"ch", 2));
+        let permit = Confirming::over_no_window(Side::Counted);
+        assert!(!ps.leave(SubKind::Channel, b"ch", 1, &permit));
+        assert!(ps.leave(SubKind::Channel, b"ch", 2, &permit));
         assert_eq!(ps.state_bytes(), 0, "exact unwind");
         // Owner counts drive fan targets; the owner cell itself is excluded.
         ps.apply_delta(SubKind::Channel, b"ch", 1, 1);
         ps.apply_delta(SubKind::Channel, b"ch", 3, 1);
         assert_eq!(ps.fan_targets(b"ch", 3), vec![1]);
-        assert_eq!(ps.owned_count(b"ch"), 2);
+        assert_eq!(ps.live_owned_channels(None), vec![b"ch".to_vec()]);
         // Pattern-bearing cells join the target set for matching channels.
         ps.apply_delta(SubKind::Pattern, b"c*", 2, 1);
         assert_eq!(ps.fan_targets(b"ch", 3), vec![1, 2]);
@@ -932,7 +1255,7 @@ mod tests {
         ps.apply_delta(SubKind::Channel, b"ch", 1, -1);
         ps.apply_delta(SubKind::Channel, b"ch", 3, -1);
         ps.apply_delta(SubKind::Pattern, b"c*", 2, -1);
-        assert_eq!(ps.owned_count(b"ch"), 0);
+        assert!(ps.live_owned_channels(None).is_empty());
         assert_eq!(ps.live_pattern_count(), 0);
         assert_eq!(ps.state_bytes(), 0);
     }

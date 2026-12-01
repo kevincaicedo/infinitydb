@@ -73,6 +73,8 @@ fn a_quiet_cells_swap_waits_for_no_tick() {
         let footer = Footer::read(&life, &log, tick);
         engaged += u64::from(life.stats().last_durable_lsn <= footer.written);
         life.until("the swap", |life| life.stats().manifests_published == WATCHED_CKPT);
+        let asked = life.footers() - footers;
+        assert_eq!(asked, 1, "seed {seed:#x}: the checkpoint asked for {asked} syncs");
         let committed = life.clock.now();
         if committed >= tick.saturating_add(TICK) {
             let waited = committed.0.saturating_sub(footer.at.0) / 1_000_000;
@@ -81,6 +83,86 @@ fn a_quiet_cells_swap_waits_for_no_tick() {
     }
     assert!(late.is_empty(), "a tick's barrier ended the swap:\n{}", late.join("\n"));
     assert!(engaged > 0, "VACUOUS end-durable-at-the-footer: no seed's end waited for a barrier");
+}
+
+/// A walk of some 60 ms, begun this long ahead of a tick.
+const SHORT_WALK: u32 = 1_000_000;
+const AHEAD_OF_A_TICK: Nanos = Nanos(30_000_000);
+/// How far the tick after that one is, at least, where the footer is pushed.
+const TICK_FAR: Nanos = Nanos(900_000_000);
+
+/// A quiet cell's checkpoint, begun just ahead of a tick: that tick's barrier
+/// is its marker's, and the next is a second away. Answers the next one's
+/// time.
+fn begun_ahead_of_a_tick(seed: u64) -> (Life, MiniClient, Nanos) {
+    let shape = Shape { pace: SHORT_WALK, ..Shape::everysec(seed) };
+    let (mut life, mut client, _storm, _log) = loaded(&shape, &TraceObserver::default());
+    let tick = to_the_tick(&mut life);
+    life.run_for(Nanos(TICK.0 - AHEAD_OF_A_TICK.0));
+    life.ok(&mut client, &[b"INF.CKPT"]);
+    // A write sent before a step is read whole in it.
+    life.node.nets[0].borrow_mut().deliver_whole();
+    (life, client, tick.saturating_add(TICK).saturating_add(TICK))
+}
+
+/// Every record staged is in a queued frame, and every queued byte durable.
+fn all_durable(life: &Life) -> bool {
+    let stats = life.stats();
+    stats.records_staged == 0 && stats.watermark_lag_lsn == 0
+}
+
+/// The steps from a request's answer to the one that pushes its footer, where
+/// no write stands between them.
+fn steps_to_the_footer(seed: u64) -> u32 {
+    let (mut life, _client, _) = begun_ahead_of_a_tick(seed);
+    let footers = life.footers();
+    for step in 1..STEPS_MAX {
+        life.step();
+        if life.footers() > footers {
+            return step;
+        }
+    }
+    panic!("stalled: the footer");
+}
+
+/// The one write the log does not hold durable is staged in the footer's own
+/// iteration: it is in the builder and in no queued frame, and the image's
+/// end is past it. The footer's sync owes the frame that seals it too, so the
+/// swap commits before the tick. No barrier is held, and a run without the
+/// write finds the iteration.
+#[test]
+fn a_write_in_the_footers_own_iteration_waits_for_no_tick() {
+    let (mut engaged, mut late) = (0u64, Vec::new());
+    for seed in 0..SEEDS {
+        let steps = steps_to_the_footer(seed);
+        let (mut life, mut client, next) = begun_ahead_of_a_tick(seed);
+        let before = life.footers();
+        for _ in 1..steps {
+            life.step();
+        }
+        assert!(all_durable(&life), "VACUOUS durable-before-it: seed {seed:#x}");
+        let records = life.stats().records_appended;
+        client.send(&mut life.node, &[b"SET", b"last", b"v"]);
+        life.step();
+        let footer = life.clock.now();
+        assert_eq!(life.footers(), before + 1, "VACUOUS footer's-own: seed {seed:#x}");
+        let staged = life.stats().records_appended - records;
+        assert_eq!(staged, 1, "VACUOUS staged-in-it: seed {seed:#x}");
+        assert!(!all_durable(&life), "VACUOUS undurable: seed {seed:#x}");
+        // A device that stalls the image's writes may bring the tick near.
+        if footer.saturating_add(TICK_FAR) >= next {
+            continue;
+        }
+        engaged += 1;
+        life.until("the swap", |life| life.stats().manifests_published == WATCHED_CKPT);
+        let committed = life.clock.now();
+        if committed >= footer.saturating_add(TICK_FAR) {
+            let waited = committed.0.saturating_sub(footer.0) / 1_000_000;
+            late.push(format!("seed {seed:#x}: {waited} ms after its footer"));
+        }
+    }
+    assert!(late.is_empty(), "a tick's barrier ended the swap:\n{}", late.join("\n"));
+    assert!(engaged > SEEDS / 2, "VACUOUS tick-far: {engaged} of {SEEDS} seeds");
 }
 
 /// A stop in that window: its checkpoint publishes before the tick, and the
@@ -130,6 +212,34 @@ fn to_the_footer(life: &mut Life, client: &mut MiniClient, storm: &mut impl Load
             assert!(!reply.starts_with(b"-"), "a storm command answered {reply:?}");
             answered = true;
         }
+    }
+}
+
+/// A walk captures a key once: a write behind its cursor is in no image of
+/// it. So a request made mid-walk is answered by the next walk's commit.
+#[test]
+fn a_request_made_mid_walk_is_answered_by_the_next_walk() {
+    const MID_WALK: Nanos = Nanos(50_000_000);
+    const WAIT: &[&[u8]] = &[b"INF.CKPT", b"WAIT"];
+    for seed in 0..4 {
+        let (mut life, mut first, _storm, _log) = loaded(&shape(seed), &TraceObserver::default());
+        let mut second = life.client();
+        first.send(&mut life.node, WAIT);
+        life.until("the walk", |life| life.stats().ckpt_in_progress == 1);
+        life.run_for(MID_WALK);
+        assert_eq!(life.stats().ckpt_in_progress, 1, "VACUOUS mid-walk: seed {seed}");
+        second.send(&mut life.node, WAIT);
+        life.until("the first commit", |life| life.stats().manifests_published == WATCHED_CKPT);
+        life.until("the next walk", |life| life.stats().ckpt_in_progress == 1);
+        life.run_for(MID_WALK);
+        assert_eq!(life.stats().manifests_published, WATCHED_CKPT, "VACUOUS next-walk: {seed}");
+        assert!(first.recv(&mut life.node).is_some(), "seed {seed}: the first is answered");
+        let early = second.recv(&mut life.node);
+        assert!(early.is_none(), "seed {seed}: answered by the walk it arrived in: {early:?}");
+        life.until("the next commit", |life| life.stats().manifests_published > WATCHED_CKPT);
+        life.run_for(MID_WALK);
+        let reply = second.recv(&mut life.node).expect("the second is answered");
+        assert!(!reply.starts_with(b"-"), "seed {seed}: the second answered {reply:?}");
     }
 }
 
