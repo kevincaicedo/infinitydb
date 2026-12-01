@@ -50,7 +50,7 @@
 //! M2-S15: recovery is a **resumable state machine** ([`Recovery`]) — the
 //! plane drives it in bounded MAINTAIN steps so the cell answers
 //! `-LOADING` while it replays (L6: boot is a budgeted task, not a
-//! stop-the-world phase). [`open_cell_log`] is the same machine run to
+//! stop-the-world phase). `open_cell_log` is the same machine run to
 //! completion in one call (tests, benches, MemFs tiers) — one code path,
 //! so the S13 determinism sweep and the S14 taxonomy suite prove the
 //! stepped machine too.
@@ -691,6 +691,10 @@ pub struct RecoveredManifest {
 /// (M2-S14 — a validating frame beyond a corrupt region fail-stops; only
 /// a torn *final* write is truncated and survived), read errors, store
 /// apply failures, and rotor open failures — all fail-stop at boot (§8.4).
+///
+/// A test host's: it reads a log with no ring that holds the directory, so no
+/// shipping build has it (ADR-0222 D3).
+#[cfg(feature = "test-support")]
 pub fn open_cell_log<F: SegmentFs + Clone>(
     fs: F,
     ks: &mut Keyspace,
@@ -700,7 +704,7 @@ pub fn open_cell_log<F: SegmentFs + Clone>(
     now: Nanos,
     census: &std::rc::Rc<inf_foundation::bounded::CapCensus>,
 ) -> io::Result<(SegmentRotor<F>, RecoverStats, Option<RecoveredManifest>)> {
-    let mut recovery = Recovery::new(fs, cell, cfg, anchor, now, std::rc::Rc::clone(census));
+    let mut recovery = Recovery::unpinned(fs, cell, cfg, anchor, now, std::rc::Rc::clone(census));
     while recovery.step(ks, u64::MAX)? == RecoveryProgress::Working {}
     Ok(recovery.finish())
 }
@@ -819,7 +823,7 @@ enum FramePos {
 /// cheap; every I/O happens inside [`step`](Self::step), each call bounded
 /// by `budget_bytes` in charged work plus one unit and the frame or section
 /// it entered and parked in (ADR-0174 A1). The phases and their semantics are exactly
-/// [`open_cell_log`]'s documented pipeline — that function *is* this
+/// `open_cell_log`'s documented pipeline — that function *is* this
 /// machine run to completion.
 pub struct Recovery<F: SegmentFs> {
     /// The bare tier: dirs, the size probe, tier handles, the rotor —
@@ -868,7 +872,7 @@ pub struct Recovery<F: SegmentFs> {
     /// the ready path — dir creation and the fresh segment happen
     /// unsynced, and the open dir handles below become driver-ridden
     /// boot barriers at the head of the group-commit ledger. The
-    /// synchronous tier ([`open_cell_log`]) keeps blocking syncs: it has
+    /// synchronous tier (`open_cell_log`) keeps blocking syncs: it has
     /// no driver to ride.
     defer_boot_sync: bool,
     barrier_dirs: Option<BootDirs<F::File>>,
@@ -1032,12 +1036,29 @@ pub(crate) struct RecoveredTierNs<F: SegmentFs> {
 }
 
 impl<F: SegmentFs + Clone> Recovery<F> {
+    /// As the plane's, with no ring over the directory: a test host's, whose
+    /// log no dead owner writes (ADR-0222 D3). No shipping build has it.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn unpinned(
+        fs: F,
+        cell: u16,
+        cfg: &DurableConfig,
+        anchor: WallAnchor,
+        now: Nanos,
+        census: std::rc::Rc<inf_foundation::bounded::CapCensus>,
+    ) -> Self {
+        Recovery::new(fs, cell, cfg, anchor, now, census)
+    }
+
     /// Prepares recovery for cell `cell` under `cfg.data_dir`. No I/O
     /// happens here — the first [`step`](Self::step) does. Recovered
     /// tables register on `census`, the one the host's keyspace was seeded
-    /// on (ADR-0163 D2).
+    /// on (ADR-0163 D2). Crate-private: a cell recovers through
+    /// [`begin_recovery`](crate::ServerPlane::begin_recovery), over the ring
+    /// its own loop drives (ADR-0222 D3).
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         fs: F,
         cell: u16,
         cfg: &DurableConfig,
@@ -1247,7 +1268,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
     /// called.
     ///
     /// # Errors
-    /// Exactly [`open_cell_log`]'s fail-stop taxonomy; a failed machine
+    /// Exactly `open_cell_log`'s fail-stop taxonomy; a failed machine
     /// must not be stepped again.
     pub fn step(&mut self, ks: &mut Keyspace, budget_bytes: u64) -> io::Result<RecoveryProgress> {
         self.step_charge = 0;

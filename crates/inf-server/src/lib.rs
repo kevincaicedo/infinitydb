@@ -127,10 +127,12 @@ pub use readahead::boot_prefetch_threads_spawned;
 // node's own bind-only probe; `inf-server` already owns the socket-facing
 // assembly, so no new dep-DAG edge.
 pub use inf_runtime::net::probe_addr_unowned;
+#[cfg(feature = "test-support")]
+pub use recover::open_cell_log;
 pub use recover::{
     RECOVERY_UNITS, RecoverPhase, RecoverPhases, RecoverStats, RecoverUnits, RecoveredManifest,
     Recovery, RecoveryProgress, RecoveryUnit, STEP_FACT_FIELDS, StepBudget, StepFacts, UnitEntry,
-    UnitPhase, open_cell_log,
+    UnitPhase,
 };
 pub use tier_cell::TierQuiescence;
 pub use tier_retire::{

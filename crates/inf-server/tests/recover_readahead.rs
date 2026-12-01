@@ -185,7 +185,7 @@ fn recover(root: &Path, boot_prefetch: bool) -> (StateDigest, u64) {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let before = boot_prefetch_threads_spawned();
     let mut ks = fresh_keyspace();
-    let mut rec = Recovery::new(
+    let mut rec = Recovery::unpinned(
         StdSegmentFs,
         CELL,
         &cfg(root, boot_prefetch),

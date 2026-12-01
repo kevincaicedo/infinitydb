@@ -325,7 +325,7 @@ fn a_zero_step_budget_completes_a_demoting_boot() {
     let model = write_unit(&fs, &cfg, 3).model;
     let mut ks = tiered_keyspace();
     let mut recovery =
-        Recovery::new(fs.clone(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
+        Recovery::unpinned(fs.clone(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
     // Bound: at a zero budget each step consumes one record, seals one
     // record in a demote step's walk, completes a demote step, or settles
     // one record at the end of replay — under four steps per model key,
@@ -437,7 +437,7 @@ fn step_under_budget(budget: u64) -> Vec<String> {
 
     let mut ks = tiered_keyspace();
     let mut recovery =
-        Recovery::new(fs.clone(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
+        Recovery::unpinned(fs.clone(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
     let (mut largest, mut settle_steps, mut open_span) = (0u64, 0u64, None);
     let mut early = Vec::new();
     loop {
@@ -583,7 +583,7 @@ fn boot_cut(disk: &inf_server::SimDisk, cfg: &DurableConfig, budget: u64, cut: C
     use inf_server::{RecoverPhase, UnitPhase};
     let mut ks = tiered_keyspace();
     let mut recovery =
-        Recovery::new(disk.clone(), CELL, cfg, anchor(), now(), std::rc::Rc::clone(&census));
+        Recovery::unpinned(disk.clone(), CELL, cfg, anchor(), now(), std::rc::Rc::clone(&census));
     let mut settle_steps = 0u64;
     let cold = cold_dir(cfg);
     // Bound: the boot's own steps — every step progresses (above).
@@ -626,7 +626,7 @@ fn boot_whole(
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let mut ks = tiered_keyspace();
     let mut recovery =
-        Recovery::new(disk.clone(), CELL, cfg, anchor(), now(), std::rc::Rc::clone(&census));
+        Recovery::unpinned(disk.clone(), CELL, cfg, anchor(), now(), std::rc::Rc::clone(&census));
     while recovery.step(&mut ks, budget)? == RecoveryProgress::Working {}
     let (_rotor, stats, _seed) = recovery.finish();
     assert!(stats.tier_replay.counters.demote_steps > 0, "VACUOUS: the boot did not demote");
@@ -1160,7 +1160,7 @@ fn judged_boot_logged(
     use inf_server::UnitEntry;
     let files_max = manifested_files_max(fs, cfg);
     let mut recovery =
-        Recovery::new(fs.clone(), CELL, cfg, anchor(), now(), std::rc::Rc::clone(&census));
+        Recovery::unpinned(fs.clone(), CELL, cfg, anchor(), now(), std::rc::Rc::clone(&census));
     let (mut over, mut log) = (Vec::new(), Vec::new());
     // Bound: every step makes progress (the zero-budget row).
     for step in 0u64.. {
@@ -1566,7 +1566,7 @@ fn boot_recovered<F: SegmentFs + Clone>(
 ) -> (Recovered, inf_server::RecoverStats) {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let mut recovery =
-        Recovery::new(fs.clone(), CELL, cfg, anchor(), now(), std::rc::Rc::clone(&census));
+        Recovery::unpinned(fs.clone(), CELL, cfg, anchor(), now(), std::rc::Rc::clone(&census));
     // Bound: every step makes progress; a boot of these units at a budget of
     // 0 takes well under a million steps, so a walk that re-applies records
     // without moving on is caught here, not as a hang.
@@ -1724,7 +1724,7 @@ fn memory_boot(
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let mut ks = fresh_keyspace();
     let mut recovery =
-        Recovery::new(fs.clone(), CELL, cfg, anchor(), now(), std::rc::Rc::clone(&census));
+        Recovery::unpinned(fs.clone(), CELL, cfg, anchor(), now(), std::rc::Rc::clone(&census));
     // Bound: every step makes progress (the zero-budget row).
     loop {
         match recovery.step(&mut ks, budget) {
@@ -1878,8 +1878,14 @@ fn a_frame_whose_count_is_short_refuses_the_boot_at_every_budget() {
     );
     for budget in [u64::MAX, 1] {
         let mut ks = fresh_keyspace();
-        let mut recovery =
-            Recovery::new(fs.clone(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
+        let mut recovery = Recovery::unpinned(
+            fs.clone(),
+            CELL,
+            &cfg,
+            anchor(),
+            now(),
+            std::rc::Rc::clone(&census),
+        );
         // Bound: every step makes progress; the boot refuses or completes.
         let err = loop {
             match recovery.step(&mut ks, budget) {
@@ -2026,7 +2032,7 @@ fn room_asks_count_across_suspensions_and_the_hostile_spec_boots() {
     make_durable(&fs, &cfg);
     let mut ks = keyspace();
     let mut recovery =
-        Recovery::new(fs.clone(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
+        Recovery::unpinned(fs.clone(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
     // Bound: every step makes progress (the zero-budget row).
     while recovery.step(&mut ks, 1).expect("ROOM ASKS: the hostile spec boots")
         == RecoveryProgress::Working
@@ -2917,7 +2923,7 @@ fn a_fresh_cell_hands_its_tiered_machines_over_under_the_step_budget() {
     write_fresh_cell(&fs, &cfg);
     let mut ks = tiered_keyspace();
     let mut recovery =
-        Recovery::new(fs.clone(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
+        Recovery::unpinned(fs.clone(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
     let mut hand_over_steps = 0u64;
     // Bound: a step a unit batch, 72 seeds at four a step.
     for _ in 0..1_000 {
@@ -2959,7 +2965,7 @@ fn a_fresh_cell_hands_its_tiered_machines_over_under_the_step_budget() {
 
     let mut ks = fresh_keyspace();
     let mut recovery =
-        Recovery::new(MemFs::new(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
+        Recovery::unpinned(MemFs::new(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
     let first = recovery.step(&mut ks, BUDGET).expect("a fresh memory cell's step");
     assert_eq!(first, RecoveryProgress::Complete, "nothing to hand over: one step");
 }
@@ -3343,7 +3349,7 @@ fn the_start_of_a_boot_takes_a_repeated_name_as_its_earlier_removal() {
     let unit = write_start_unit(&disk, &cfg, sizes);
     let mut ks = start_keyspace();
     let mut recovery =
-        Recovery::new(disk.clone(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
+        Recovery::unpinned(disk.clone(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
     // Bound: every step makes progress.
     for steps in 0u64.. {
         let refused = |err| panic!("REPEAT: the boot refused a repeated name: {err}");
@@ -3373,8 +3379,14 @@ fn a_listing_fault_refuses_the_tier_map_typed() {
         let fs = MemFs::new();
         let unit = write_start_unit(&fs, &cfg, sizes);
         let mut ks = start_keyspace();
-        let mut recovery =
-            Recovery::new(fs.clone(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
+        let mut recovery = Recovery::unpinned(
+            fs.clone(),
+            CELL,
+            &cfg,
+            anchor(),
+            now(),
+            std::rc::Rc::clone(&census),
+        );
         assert_eq!(
             recovery.step(&mut ks, 256 << 10).expect("the log's half"),
             RecoveryProgress::Working
