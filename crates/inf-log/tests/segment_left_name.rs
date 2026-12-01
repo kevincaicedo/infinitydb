@@ -352,16 +352,14 @@ fn a_refused_directory_handle_leaves_a_recycled_segments_name() {
 
 /// The kernel refuses `O_DIRECT` once it has made the name. Linux's message
 /// queues are the file system here that refuses it: each direct creation there
-/// takes its name back.
+/// takes its name back. A host without them fails: nothing else here reads that
+/// the three creations open plain first.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_refused_direct_open_takes_the_name_back() {
     use inf_log::{SegmentIoMode, TierIoMode};
     let path = PathBuf::from(format!("/dev/mqueue/inf-left-name-{}", std::process::id()));
-    if let Err(err) = StdSegmentFs.create_meta(&path) {
-        eprintln!("not run: no message-queue file system to create on: {err}");
-        return;
-    }
+    StdSegmentFs.create_meta(&path).expect("VACUOUS refused-open: no /dev/mqueue to create on");
     let refused = StdSegmentFs.open_segment_append(&path, SegmentIoMode::Direct);
     StdSegmentFs.remove_file(&path).expect("the probe");
     let refused = refused.expect_err("VACUOUS refused-open: message queues take O_DIRECT");
