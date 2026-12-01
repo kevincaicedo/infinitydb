@@ -301,6 +301,8 @@ fn a_killed_nodes_directory_stays_locked_until_its_last_ring_is_gone() {
     assert_eq!(rings.len(), 4, "VACUOUS: not every ring of the node is copied");
     boot.signal(libc::SIGKILL);
     ended_unreaped(boot.node.id());
+    let free = File::open(&dir).expect("open").try_lock().is_ok();
+    assert!(!free, "the directory is free with {} rings left", rings.len());
     let mut second = Boot::of(&dir, 4, "stderr-second");
     second.says(WAITING);
     let named = format!("held by pid {} (infinityd), ended and not reaped", boot.node.id());
