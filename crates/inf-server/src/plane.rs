@@ -2632,3 +2632,7 @@ mod window_tests;
 #[cfg(test)]
 #[path = "push_order_tests.rs"]
 mod push_order_tests;
+
+#[cfg(test)]
+#[path = "numsub_tests.rs"]
+mod numsub_tests;
