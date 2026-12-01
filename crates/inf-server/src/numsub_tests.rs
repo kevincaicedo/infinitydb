@@ -730,6 +730,9 @@ enum Leaves {
     QuitsAndStays,
     /// Another connection's `CLIENT KILL`, with a reply unsent.
     IsKilled,
+    /// The end of stream inside its `SUBSCRIBE`'s window, which the frozen owner of the second
+    /// name holds open: the fall takes the channel it confirmed and passes over the two reserved.
+    HalfClosesInItsWindow,
 }
 
 impl Leaves {
@@ -739,7 +742,8 @@ impl Leaves {
             Leaves::HalfCloses
             | Leaves::Quits
             | Leaves::UnsubscribesAfterItsEnd
-            | Leaves::SubscribesAfterItsEnd => true,
+            | Leaves::SubscribesAfterItsEnd
+            | Leaves::HalfClosesInItsWindow => true,
             Leaves::Resets | Leaves::QuitsAndStays | Leaves::IsKilled => false,
         }
     }
@@ -754,6 +758,21 @@ impl Leaves {
             | Leaves::Quits
             | Leaves::QuitsAndStays
             | Leaves::IsKilled => 4,
+            Leaves::HalfClosesInItsWindow => 5,
+        }
+    }
+
+    /// The names its open window holds reserved as it ends.
+    fn reserved(self) -> usize {
+        match self {
+            Leaves::HalfClosesInItsWindow => 2,
+            Leaves::HalfCloses
+            | Leaves::Resets
+            | Leaves::Quits
+            | Leaves::UnsubscribesAfterItsEnd
+            | Leaves::SubscribesAfterItsEnd
+            | Leaves::QuitsAndStays
+            | Leaves::IsKilled => 0,
         }
     }
 }
@@ -774,6 +793,7 @@ fn every_end_of_a_subscription_keeps_its_lists_number() {
         Leaves::SubscribesAfterItsEnd,
         Leaves::QuitsAndStays,
         Leaves::IsKilled,
+        Leaves::HalfClosesInItsWindow,
     ] {
         let leg = format!("{leaves:?}");
         let mut rig = Rig::new(2);
@@ -783,25 +803,35 @@ fn every_end_of_a_subscription_keeps_its_lists_number() {
         let id = exchange(&mut rig, &mut a, &[&[b"CLIENT", b"ID"]]);
         let id = id.trim_start_matches(':').trim_end();
         let (key, ch) = (rig.key_on(1, "k"), rig.key_on(0, "ch"));
+        let (held, far) = (rig.key_on(0, "held"), rig.key_on(1, "far"));
         exchange(&mut rig, &mut other, &[&[b"SUBSCRIBE", &ch], &[b"PSUBSCRIBE", b"c*"]]);
-        if leaves != Leaves::SubscribesAfterItsEnd {
-            exchange(&mut rig, &mut a, &[&[b"SUBSCRIBE", &ch], &[b"PSUBSCRIBE", b"c*"]]);
-        }
+        let before: &[&[&[u8]]] = match leaves {
+            Leaves::SubscribesAfterItsEnd => &[],
+            Leaves::HalfClosesInItsWindow => &[&[b"SUBSCRIBE", &held]],
+            Leaves::HalfCloses
+            | Leaves::Resets
+            | Leaves::Quits
+            | Leaves::UnsubscribesAfterItsEnd
+            | Leaves::QuitsAndStays
+            | Leaves::IsKilled => &[&[b"SUBSCRIBE", &ch], &[b"PSUBSCRIBE", b"c*"]],
+        };
+        exchange(&mut rig, &mut a, before);
         let bytes = |rig: &Rig| rig.cells[NEAR].plane.shared.pubsub.borrow().state_bytes();
-        let subscribe: [&[u8]; 2] = [b"SUBSCRIBE", &ch];
+        let subscribe: [&[u8]; 3] = [b"SUBSCRIBE", &ch, &far];
         let behind: &[&[u8]] = match leaves {
             Leaves::HalfCloses | Leaves::Resets | Leaves::IsKilled => &[b"PING"],
             Leaves::Quits | Leaves::QuitsAndStays => &[b"QUIT"],
             Leaves::UnsubscribesAfterItsEnd => &[b"UNSUBSCRIBE"],
-            Leaves::SubscribesAfterItsEnd => &subscribe,
+            Leaves::SubscribesAfterItsEnd => &subscribe[..2],
+            Leaves::HalfClosesInItsWindow => &subscribe,
         };
-        let frozen =
+        let queued =
             matches!(leaves, Leaves::UnsubscribesAfterItsEnd | Leaves::SubscribesAfterItsEnd);
-        rig.freeze(OWNER, frozen);
+        rig.freeze(OWNER, queued || leaves == Leaves::HalfClosesInItsWindow);
         rig.hold_sends(NEAR, a.fd, true);
         rig.hold_closes(NEAR, a.fd);
         let get: [&[u8]; 2] = [b"GET", &key];
-        let pipeline: &[&[&[u8]]] = if frozen { &[&get, behind] } else { &[behind] };
+        let pipeline: &[&[&[u8]]] = if queued { &[&get, behind] } else { &[behind] };
         a.send(&rig, pipeline);
         rounds_without_drift(&mut rig, 4, &leg);
         if leaves.half_closes() {
@@ -814,6 +844,7 @@ fn every_end_of_a_subscription_keeps_its_lists_number() {
         rounds_without_drift(&mut rig, 4, &leg);
         let ended = half_closed(&rig, NEAR);
         assert_eq!(ended, usize::from(leaves.half_closes()), "engagement: {leg}");
+        assert_eq!(reserved_names(&rig, NEAR), leaves.reserved(), "engagement: window: {leg}");
         rig.freeze(OWNER, false);
         rounds_without_drift(&mut rig, SETTLE_ROUNDS, &leg);
         rig.hold_sends(NEAR, a.fd, false);

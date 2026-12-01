@@ -287,8 +287,12 @@ impl Conn {
         }
         let mut registry = at.registry.borrow_mut();
         for kind in [SubKind::Channel, SubKind::Pattern] {
-            let (confirmed, _) = self.split_reserved(kind);
+            let (confirmed, reserved) = self.split_reserved(kind);
             registry.uncount(kind, confirmed, at.key);
+            // Canary: the names of an open reservation fall too, in lists that do not hold it.
+            if cfg!(inf_canary_numsub_uncount_takes_reserved) {
+                registry.uncount(kind, reserved, at.key);
+            }
         }
     }
 

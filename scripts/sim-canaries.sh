@@ -1561,6 +1561,9 @@ ordered_rows=(
   # made 64 times, and each also scans its list for the connection.
   "inf_canary_numsub_uncount_repeats crate-test inf-server lib a_fall_looks_each_name_up_once numsub-fall-lookups"
   "inf_canary_numsub_uncount_scans crate-test inf-server lib a_fall_scans_no_list numsub-fall-scans"
+  # A fall passes over the names its connection's open window holds reserved, which no list holds
+  # for it yet. Planted, it takes them too: the fall's own assert, in a debug build, reads it first.
+  "inf_canary_numsub_uncount_takes_reserved crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number a held name's list holds its connection"
   # A leg's count is the one its list keeps. Planted, the leg walks its names' members' slots.
   "inf_canary_numsub_walks_slots crate-test inf-server lib a_count_reads_a_leg_of_names_at_most numsub-step-members"
   "inf_canary_numsub_walks_slots crate-test inf-server lib a_leg_reads_no_member_of_its_lists numsub-leg-walks"

@@ -244,6 +244,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_numsub_sort_one_poll)',
     'cfg(inf_canary_numsub_uncount_repeats)',
     'cfg(inf_canary_numsub_uncount_scans)',
+    'cfg(inf_canary_numsub_uncount_takes_reserved)',
     'cfg(inf_canary_numsub_walks_slots)',
     'cfg(inf_canary_overrun_any_held)',
     'cfg(inf_canary_owner_pub_pump_extra)',
