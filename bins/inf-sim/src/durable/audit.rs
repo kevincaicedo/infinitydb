@@ -892,7 +892,9 @@ pub(super) fn budget_oracles(
         // most its own transfer and those of the frames ahead of it in the
         // pipeline, one background block ahead on the byte timeline, the
         // budget's burst, the write-through base and tail, and one scheduler
-        // step of completion quantization.
+        // step of completion quantization. One frame's bound is red on
+        // `m2-device-budget` seeds 0xb0d6e931 (52,107 µs over 52,090) and
+        // 0xb0d6ea25 (52,727 µs).
         let rate = stall.write_bytes_per_s as f64;
         let frames_max =
             f64::from(scenario.frames_in_flight) * f64::from(super::largest_frame_bytes(scenario));
