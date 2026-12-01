@@ -816,6 +816,11 @@ impl LegWindow for CountsWindow<'_, '_> {
         if !cfg!(inf_canary_window_drops_settled) {
             self.fold(shared, outcome)?;
         }
+        // Canary: the legs out behind it are lost.
+        #[cfg(inf_canary_window_settle_drops_younger)]
+        {
+            self.legs = Legs::new();
+        }
         Ok(true)
     }
 }

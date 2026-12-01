@@ -435,6 +435,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_wheel_release_by_hash)',
     'cfg(inf_canary_wheel_tombstone_every_removal)',
     'cfg(inf_canary_window_drops_settled)',
+    'cfg(inf_canary_window_settle_drops_younger)',
     'cfg(inf_canary_word_resolve_unmasked)',
     'cfg(inf_canary_write_set_split_cap)',
 ] }

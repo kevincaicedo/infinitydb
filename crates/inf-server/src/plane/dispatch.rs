@@ -191,6 +191,9 @@ impl LegWindow for OrderedLegs<'_> {
             } else {
                 OrderedLeg::In(outcome)
             };
+            // Canary: the legs out behind it are lost.
+            #[cfg(inf_canary_window_settle_drops_younger)]
+            self.legs.truncate(self.settled);
             return Ok(true);
         }
         Ok(false)
