@@ -915,17 +915,10 @@ fn main() {
     let worker_wake: Option<inf_server::CellWake> = None;
 
     // The data directory, owned before anything else touches it (ADR-0222
-    // D1): `LOCK`, held for the process's life (the binding below; the
-    // kernel releases it on any exit), and the directory's own lock, free
-    // once no write of the last owner's rings can land, which every cell's
-    // ring takes over.
-    let (_data_dir_lock, hold) = match &args.data_dir {
-        Some(dir) => {
-            let (lock, hold) = owner_wait::own_or_exit(dir, stop);
-            (Some(lock), Some(hold))
-        }
-        None => (None, None),
-    };
+    // D1): `LOCK`, and the directory's own lock, free once no write of the
+    // last owner's rings can land, which every cell's ring takes over. Both
+    // are held until the process ends, by whichever path it does.
+    let hold = args.data_dir.as_ref().map(|dir| owner_wait::own_or_exit(dir, stop));
 
     // The port's owner check (batch 59): a second node of the same uid
     // would *join* a running node's reuseport group and split its
@@ -1204,7 +1197,7 @@ fn main() {
         let args = args.clone();
         let boot = boot.clone();
         let ckpt_issuer = cell_issuers.next();
-        let hold = hold.clone();
+        let hold = hold.cloned();
         let wiring = std::sync::Arc::clone(&wiring);
         #[cfg(target_os = "linux")]
         let wake_fd = wake_fds[i].take();

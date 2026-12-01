@@ -19,9 +19,12 @@ enum Waited {
     Stopped,
 }
 
-/// Owns `data_dir` or ends the process: its `LOCK`, which the caller keeps
-/// for the process's life, and the hold every cell's ring takes.
-pub(crate) fn own_or_exit(data_dir: &Path, stop: &AtomicBool) -> (DataDirLock, OwnerHold) {
+/// Owns `data_dir` or ends the process: the hold every cell's ring takes. Its
+/// `LOCK` and the directory's own lock are the process's: never dropped, so
+/// only the kernel gives them back, once the last thread has ended. A return
+/// or an unwinding of `main` gives neither back over a thread that can still
+/// write there, as the control thread can.
+pub(crate) fn own_or_exit(data_dir: &Path, stop: &AtomicBool) -> &'static OwnerHold {
     let mut say = |line: &str| eprintln!("infinityd: {line}");
     let owned = DataDirLock::acquire(data_dir).and_then(|lock| {
         if let Some(line) = outside_the_claim(lock.file_system()) {
@@ -31,7 +34,7 @@ pub(crate) fn own_or_exit(data_dir: &Path, stop: &AtomicBool) -> (DataDirLock, O
         own(&lock, bound, stop, &mut say).map(|waited| (lock, waited))
     });
     match owned {
-        Ok((lock, Waited::Owned(hold))) => (lock, hold),
+        Ok((lock, Waited::Owned(hold))) => &Box::leak(Box::new((lock, hold))).1,
         Ok((_, Waited::Stopped)) => {
             eprintln!(
                 "infinityd: stop requested while waiting for the data directory's last owner"

@@ -74,8 +74,12 @@ impl Boot {
     }
 
     fn says(&mut self, wanted: &str) {
+        self.says_one_of(&[wanted]);
+    }
+
+    fn says_one_of(&mut self, wanted: &[&str]) {
         let deadline = Instant::now() + HANG_BOUND;
-        while !self.text().contains(wanted) {
+        while !wanted.iter().any(|wanted| self.text().contains(wanted)) {
             let exited = self.node.try_wait().expect("try_wait");
             assert!(exited.is_none(), "exited {exited:?} before {wanted:?}: {}", self.text());
             assert!(Instant::now() < deadline, "never said {wanted:?}: {}", self.text());
@@ -490,6 +494,94 @@ fn a_clean_stop_gives_the_directory_back_by_the_nodes_reap() {
         assert!(tried.is_ok(), "run {run}: the directory is still held at the reap");
     }
     assert!(prompt >= 5, "VACUOUS: {prompt} of {RUNS} tries under {PROMPT:?} after the reap");
+}
+
+/// A node whose main thread is held as it begins to exit, every other thread
+/// of it ended and no descriptor of its closed yet. The thread that asked is
+/// its tracer; dropped, the exit goes on.
+struct AtExit(libc::pid_t);
+
+impl AtExit {
+    /// Asks it of a node that serves.
+    fn asked(boot: &Boot) -> AtExit {
+        let pid = libc::pid_t::try_from(boot.node.id()).expect("pid");
+        // SAFETY: a ptrace request of this test's own child; neither of its
+        // arguments is a pointer the kernel follows.
+        let seized = unsafe {
+            libc::ptrace(
+                libc::PTRACE_SEIZE,
+                pid,
+                std::ptr::null_mut::<libc::c_void>(),
+                libc::PTRACE_O_TRACEEXIT as usize as *mut libc::c_void,
+            )
+        };
+        assert_eq!(seized, 0, "PTRACE_SEIZE: {}", std::io::Error::last_os_error());
+        AtExit(pid)
+    }
+
+    /// Waits until it has begun to exit; each signal on the way is its own.
+    fn reached(&self) {
+        let deadline = Instant::now() + HANG_BOUND;
+        loop {
+            let mut status = 0;
+            // SAFETY: `status` is live and writable for the call.
+            let found =
+                unsafe { libc::waitpid(self.0, &raw mut status, libc::__WALL | libc::WNOHANG) };
+            assert!(found >= 0, "waitpid: {}", std::io::Error::last_os_error());
+            if found == 0 {
+                assert!(Instant::now() < deadline, "the node never began to exit");
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            assert!(libc::WIFSTOPPED(status), "VACUOUS: it ended unheld: {status:#x}");
+            if status >> 16 == libc::PTRACE_EVENT_EXIT {
+                return;
+            }
+            let signal = if status >> 16 == 0 { libc::WSTOPSIG(status) } else { 0 };
+            self.goes_on(libc::PTRACE_CONT, signal);
+        }
+    }
+
+    fn goes_on(&self, request: libc::c_uint, signal: libc::c_int) {
+        let signal = signal as usize as *mut libc::c_void;
+        // SAFETY: a ptrace request of a child this thread traces; the last
+        // argument is a signal's number, not a pointer.
+        unsafe {
+            libc::ptrace(request, self.0, std::ptr::null_mut::<libc::c_void>(), signal);
+        }
+    }
+}
+
+impl Drop for AtExit {
+    fn drop(&mut self) {
+        self.goes_on(libc::PTRACE_DETACH, 0);
+    }
+}
+
+/// Both locks are the process's, not its main function's: a node that has
+/// stopped gives neither back while it has a thread.
+#[test]
+fn a_stopped_nodes_directory_is_its_own_until_its_last_thread_ends() {
+    let dir = scratch("last-thread").join("data");
+    let mut boot = Boot::of(&dir, 1, "stderr");
+    drop(boot.client());
+    let exiting = AtExit::asked(&boot);
+    boot.signal(libc::SIGTERM);
+    exiting.reached();
+    assert!(boot.text().contains("clean stop"), "VACUOUS: no clean stop: {}", boot.text());
+    let freed = File::open(&dir).expect("open").try_lock().is_ok();
+    assert!(!freed, "the directory's own lock is free while its node has a thread");
+    let mut second = Boot::of(&dir, 1, "stderr-second");
+    let refused = "held by another process";
+    second.says_one_of(&[refused, WAITING, "listening on"]);
+    let text = second.text();
+    assert!(text.contains(refused), "`LOCK` is free while its node has a thread: {text}");
+    assert_eq!(second.reaped().code(), Some(1), "{}", second.text());
+    drop(exiting);
+    assert_eq!(boot.reaped().code(), Some(0), "{}", boot.text());
+    let mut third = Boot::of(&dir, 1, "stderr-third");
+    drop(third.client());
+    assert!(!third.text().contains(WAITING), "{}", third.text());
 }
 
 /// A boot refused after it owned the directory has built no ring and written
