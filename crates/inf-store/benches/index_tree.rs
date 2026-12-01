@@ -208,17 +208,26 @@ impl Loop {
     }
 }
 
-/// Log-linear histogram of ns: 64 steps an octave, 1.6 % a step.
+/// Steps an octave: a step is at most 0.4 % of its figure, so two of them
+/// are inside a 2 % budget.
+const STEPS: u64 = 256;
+
+/// Log-linear histogram of ns; one step a ns below `2 * STEPS`.
 struct Histogram(Vec<u64>);
 
 impl Histogram {
     fn new() -> Histogram {
-        Histogram(vec![0; 64 * 40])
+        Histogram(vec![0; 40 * STEPS as usize])
     }
     fn at(ns: u64) -> usize {
-        let ns = ns.max(64);
-        let octave = 63 - ns.leading_zeros() as usize;
-        ((octave - 6) * 64 + ((ns >> (octave - 6)) & 63) as usize).min(64 * 40 - 1)
+        let octave = u64::from(ns.max(STEPS).ilog2() - STEPS.ilog2());
+        // Below the first octave the step is the ns itself.
+        (octave * STEPS + (ns >> octave)).min(40 * STEPS - 1) as usize
+    }
+    /// The lower edge of a step.
+    fn edge(at: usize) -> u64 {
+        let octave = (at as u64 / STEPS).saturating_sub(1);
+        (at as u64 - octave * STEPS) << octave
     }
     fn add(&mut self, ns: u64) {
         self.0[Histogram::at(ns)] += 1;
@@ -238,11 +247,19 @@ impl Histogram {
         for (at, count) in self.0.iter().enumerate() {
             seen += count;
             if seen > rank {
-                let octave = at / 64;
-                return ((64 + at % 64) as f64) * f64::powi(2.0, octave as i32);
+                return Histogram::edge(at) as f64;
             }
         }
         f64::NAN
+    }
+    /// Every step's edge is the least figure that falls in it, and the next
+    /// step's is at most 1 / `STEPS` above it.
+    fn check() {
+        for at in 0..40 * STEPS as usize - 1 {
+            let (edge, next) = (Histogram::edge(at), Histogram::edge(at + 1));
+            assert_eq!((Histogram::at(edge), Histogram::at(next - 1)), (at, at), "step {at}");
+            assert!(next - edge <= (edge / STEPS).max(1), "step {at}: {edge} to {next}");
+        }
     }
 }
 
@@ -370,6 +387,7 @@ fn loop_cell(cpu: usize, kind: Loop, n: u64, ready: &Barrier, stop: &AtomicBool)
 }
 
 fn map_row(n: u64) {
+    Histogram::check();
     let kind = match std::env::var("INDEX_TREE_MAP_LOOP").as_deref() {
         Ok("churn") => Loop::Churn,
         Ok("hammer") => Loop::Hammer,
