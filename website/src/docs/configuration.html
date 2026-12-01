@@ -13,7 +13,7 @@ $ docker run --rm -p 127.0.0.1:6379:6379 \
     --security-opt seccomp=deploy/seccomp/infinitydb-seccomp.json \
     -v infinitydb-data:/data \
     infinitydb:dev --data-dir /data</pre>
-<p>The volume and <code>--data-dir /data</code> give the node durable storage; omit both to run memory-only, where nothing survives a restart. <code>-p 127.0.0.1:6379:6379</code> publishes the port on the host's loopback interface only.</p>
+<p>The volume and <code>--data-dir /data</code> give the node durable storage; omit both to run memory-only, where nothing survives a restart. A durable node whose data directory is in the container's own layer is refused with an error that says so: give it a volume or a host directory. <code>-p 127.0.0.1:6379:6379</code> publishes the port on the host's loopback interface only.</p>
 <h3>The seccomp profile is required</h3>
 <p>Docker's default seccomp profile blocks the io_uring system calls (<code>io_uring_setup</code>, <code>io_uring_enter</code>, <code>io_uring_register</code>). Under it the node cannot create its reactor and exits at once with:</p>
 <pre class="code" data-label="stderr">infinityd: cell failed: Operation not permitted (os error 1)</pre>
@@ -69,6 +69,14 @@ WantedBy=multi-user.target</pre>
 <ul class="dots">
 <li>Segments plus the checkpoint they truncate into are the complete durable state. Back up the whole directory; a consistent snapshot of it is a valid recovery unit.</li>
 <li>Do not edit, rename or delete files inside the tree. Recovery treats missing or altered named state as corruption and refuses to start, on purpose.</li>
+</ul>
+<h3 id="after-a-kill">A start after a crash or a kill</h3>
+<p>A killed process frees <code>LOCK</code> while writes it gave the kernel may still be on their way to the disk. So a start also takes a lock on the data directory itself, which the kernel frees when the dead node's last write has ended, and reads the log only then.</p>
+<ul class="dots">
+<li>After a clean stop there is no wait, unless a write was still in flight at it. After a kill, one line opens the wait and one ends it with its milliseconds. <code>SIGTERM</code> or <code>SIGINT</code> in the wait is served at once, exit 0.</li>
+<li>After 60 s the start gives up with an error, exit 1, having read and changed nothing; start it again. No flag moves the 60 s.</li>
+<li>Any account that can read the directory can hold its lock, and make each start wait for as long as it does: a script's <code>flock</code> is enough. The lines name the holder where the kernel shows it, and <code>chmod 0700</code> closes the directory to other accounts.</li>
+<li>It holds for a process kill, on ext4 and tmpfs as tested, for a directory whose last owner was this build. A power cut is outside it. overlayfs is refused; on FUSE, NFS and a file system the server does not know, a start prints one line and nothing is claimed.</li>
 </ul>
 
 <h2 id="ports">Ports</h2>
