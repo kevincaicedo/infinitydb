@@ -4,6 +4,11 @@
 
 use super::*;
 
+mod slot;
+
+pub(super) use slot::{ClosedBy, ConnSlot, Delivery, PeerStream, RecvArm, SlotMut};
+use slot::{Count, Slot, end_reader};
+
 /// Owned fabric outcome (decoded outcomes borrow ring slots; gate values
 /// must own their bytes). A leg's reply is an [`OwnedReply`], its outcome
 /// read from the wire's variant at the one decode (ADR-0190 D3).
@@ -93,6 +98,45 @@ impl OwnedCmd {
     }
 }
 
+// ---- connection entry --------------------------------------------------------
+
+/// A connection's slab entry: its context, its queue and its pump, which
+/// every occupied state holds, and its state (ADR-0123 A2, ADR-0196 A1).
+pub(super) struct Conn {
+    pub(super) cx: ConnCx,
+    /// The commands PARSE deferred, and the replies it wrote while the pump
+    /// owed earlier ones, which the pump dequeues in pipeline order in
+    /// every occupied state: a close runs them to the end.
+    pub(super) queue: ConnQueue,
+    /// The connection's pump (ADR-0177 D2), made at its admission; it
+    /// lives until the connection's slot retires.
+    pub(super) pump: TaskId,
+    /// The pump read the queue empty with nothing pending and parked:
+    /// whoever queues a command for it, or moves its slot, wakes it by id.
+    /// While clear, the pump owns the connection's execution order.
+    pub(super) pump_parked: bool,
+    /// Remote-publish sequence (ADR-0101 D1): a subscribed connection's
+    /// forwarded `PUBLISH` carries `(key, seq)` so the owner's fan leg
+    /// back to this cell can pair the publisher's own frames with its
+    /// own reply. Never advances for unsubscribed publishers.
+    pub(super) publish_seq: u64,
+    /// Private to this file: it moves by [`Conn::step`] alone.
+    slot: Slot,
+    /// Canary: a closing slot's descriptor copy, which RESPOND sends to.
+    #[cfg(inf_canary_closing_slot_sends)]
+    pub(super) closing_fd: Option<RawFd>,
+    /// Canary: the mark as a side flag beside a live parser.
+    #[cfg(inf_canary_mark_applied_late)]
+    pub(super) late_mark: bool,
+    /// Canary: the 1→0 deltas captured at `Closed`, before the drain.
+    #[cfg(inf_canary_registry_dropped_at_closed)]
+    pub(super) closed_notes: Option<SubNotes>,
+    /// Canary: the connection's owners were dropped after its first reply
+    /// left, its socket left open.
+    #[cfg(inf_canary_conn_owner_lost)]
+    pub(super) owner_lost: bool,
+}
+
 // ---- connection slab ---------------------------------------------------------
 
 impl ConnKey {
@@ -104,48 +148,6 @@ impl ConnKey {
 
     pub(super) fn unpack(word: u64) -> ConnKey {
         ConnKey { slot: (word >> 32) as u32, generation: word as u32 }
-    }
-}
-
-// ---- the connection slot's states (ADR-0123 A2, ADR-0196 and its A1) ----------
-
-/// A connection slot's state. `out` and the descriptor live only in
-/// `Active` and `Flushing`, so a `Closing` or `Draining` slot has nothing
-/// to send; a parser lives only in `Active` and in a [`ClosedBy::Peer`], so
-/// a state that must not parse has nothing to feed. The queue, the context
-/// and the pump are the slab entry's ([`Conn`]): every occupied state runs
-/// the queue to its end.
-pub(super) enum ConnSlot {
-    /// Serving: received bytes parse, replies are sent.
-    Active { link: Link, parser: ConnParser, recv: RecvArm },
-    /// A close of the flush shape: still sending what the commands read
-    /// before the plane's mark or the peer's end of stream owe.
-    Flushing { link: Link, stream: PeerStream },
-    /// The descriptor's `Close` is in flight: queued commands run, every
-    /// reply is dropped.
-    Closing { by: ClosedBy },
-    /// The descriptor is closed: the queue runs to its end, then the local
-    /// registries drop the connection and its pump ships the deltas.
-    Draining { by: ClosedBy },
-}
-
-impl ConnSlot {
-    fn link_mut(&mut self) -> Option<&mut Link> {
-        match self {
-            ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => Some(link),
-            ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => None,
-        }
-    }
-
-    /// The link a confirmation is written into: a flushing slot sends what
-    /// it owes (ADR-0196), a confirmation like any reply.
-    fn confirm_link(&mut self) -> Option<&mut Link> {
-        // Canary: a flushing slot's confirmation is dropped.
-        #[cfg(inf_canary_push_flushing_confirm_dropped)]
-        if let ConnSlot::Flushing { .. } = self {
-            return None;
-        }
-        self.link_mut()
     }
 }
 
@@ -334,65 +336,6 @@ impl IdleSince {
     }
 }
 
-/// A flushing slot's stream: `Open` while the peer may still send (the
-/// plane marked the slot), `Ended` once its end of stream was read. A
-/// parser in `Flushing` implies an ended stream, and the end of stream
-/// outlives the parser's end, so a delivery's count reads it.
-pub(super) enum PeerStream {
-    Open,
-    Ended { by: ClosedBy },
-}
-
-/// Whether a closing slot still holds a parser (ADR-0196 D2, A1.1): `Peer`
-/// keeps it for the bytes read before the end of stream or before
-/// `Closed`; `Plane` parses nothing.
-pub(super) enum ClosedBy {
-    /// `taken_at` is the cell's inbox take count when the slot entered its
-    /// `Peer` state: once a take has completed since, every entry a receive
-    /// returned before then has been parsed. Compared with `!=` only: a
-    /// wrap back to it makes one run-out wait one more take.
-    Peer {
-        parser: ConnParser,
-        taken_at: u64,
-    },
-    Plane,
-}
-
-impl ClosedBy {
-    /// The same selector with a `Peer`'s take count stamped anew: every
-    /// entry into a `Peer` state stamps it.
-    fn stamped(self, inbox_takes: u64) -> ClosedBy {
-        match self {
-            ClosedBy::Peer { parser, taken_at: _ } => {
-                ClosedBy::Peer { parser, taken_at: inbox_takes }
-            }
-            ClosedBy::Plane => ClosedBy::Plane,
-        }
-    }
-
-    fn buffered(&self) -> usize {
-        match self {
-            ClosedBy::Peer { parser, .. } => parser.buffered(),
-            ClosedBy::Plane => 0,
-        }
-    }
-}
-
-/// The one way a `Peer` parser ends (ADR-0196 D3): its partial frame and
-/// any unparsed bytes are dropped, and the selector parses nothing more.
-pub(super) fn end_reader(by: &mut ClosedBy) {
-    *by = ClosedBy::Plane;
-}
-
-/// An active slot's receive arm: `Disarmed` at the queue's high water,
-/// `RearmDue` once the pump drains to the low water, re-armed by RESPOND.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum RecvArm {
-    Armed,
-    Disarmed,
-    RearmDue,
-}
-
 /// What a writer into `out` did with its bytes: a slot that can send takes
 /// them, a closing or draining slot drops them, and a vacant slot or
 /// another generation has no connection.
@@ -478,17 +421,13 @@ pub(super) struct Receiver<'c, 'w> {
 }
 
 impl<'c> Receiver<'c, '_> {
-    pub(super) fn slot(&self) -> &ConnSlot {
-        &self.conn.slot
+    /// What a delivery does here, `defer` naming the publishing connection.
+    pub(super) fn delivery(&self, defer: Option<ConnKey>) -> Delivery {
+        self.conn.slot().delivery(defer == Some(self.target.conn()))
     }
 
     pub(super) fn client_id(&self) -> u64 {
         self.conn.cx.id
-    }
-
-    /// Whether this is the connection `key` names.
-    pub(super) fn is(&self, key: Option<ConnKey>) -> bool {
-        key == Some(self.target.conn())
     }
 
     /// Writes the push, at once: [`Conn::push`].
@@ -532,6 +471,21 @@ impl ConfirmStep<'_> {
     }
 }
 
+/// Where a slot's step happens: its connection, and the cell's registry, which an ended count is
+/// taken from. [`Shared::step_at`] makes one, so no transition is written without the registry.
+#[derive(Clone, Copy)]
+pub(super) struct StepAt<'s> {
+    key: ConnKey,
+    registry: &'s RefCell<PubSubCell<ConnKey>>,
+}
+
+impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
+    /// The place of a step of `key`'s slot.
+    pub(super) fn step_at(&self, key: ConnKey) -> StepAt<'_> {
+        StepAt { key, registry: &self.pubsub }
+    }
+}
+
 /// What a `Peer` run-out found (ADR-0196 D2, A1.1).
 pub(super) enum RunOut {
     /// A take completed since the slot entered its `Peer` state: the
@@ -542,8 +496,57 @@ pub(super) enum RunOut {
 }
 
 impl Conn {
+    /// The one constructor: an admitted connection, its receive armed.
+    pub(super) fn admitted(pump: TaskId, cx: ConnCx, link: Link, parser: ConnParser) -> Conn {
+        Conn {
+            cx,
+            queue: ConnQueue::default(),
+            pump,
+            pump_parked: false,
+            publish_seq: 0,
+            slot: Slot::admitted(link, parser),
+            #[cfg(inf_canary_closing_slot_sends)]
+            closing_fd: None,
+            #[cfg(inf_canary_mark_applied_late)]
+            late_mark: false,
+            #[cfg(inf_canary_registry_dropped_at_closed)]
+            closed_notes: None,
+            #[cfg(inf_canary_conn_owner_lost)]
+            owner_lost: false,
+        }
+    }
+
+    pub(super) fn slot(&self) -> &ConnSlot {
+        self.slot.read()
+    }
+
+    /// What the slot's state lends to be written in place.
+    pub(super) fn slot_parts(&mut self) -> SlotMut<'_> {
+        self.slot.parts()
+    }
+
+    /// The one way to another state of the slot: [`Slot::step`].
+    fn step<T>(&mut self, at: StepAt<'_>, next: impl FnOnce(ConnSlot) -> (ConnSlot, T)) -> T {
+        let (count, answer) = self.slot.step(next);
+        match count {
+            Count::Kept => {}
+            Count::Ended => debug_assert!(self.names_stand(at), "a held name left its lists"),
+        }
+        answer
+    }
+
+    /// Whether the registry holds each of the connection's names, in its delivery list or its
+    /// reserved set.
+    fn names_stand(&self, at: StepAt<'_>) -> bool {
+        let StepAt { key, registry } = at;
+        let registry = registry.borrow();
+        let channels = self.cx.sub_channels.iter().map(|name| (SubKind::Channel, name));
+        let patterns = self.cx.sub_patterns.iter().map(|name| (SubKind::Pattern, name));
+        channels.chain(patterns).all(|(kind, name)| registry.holds(kind, name, key))
+    }
+
     pub(super) fn state_bytes(&self) -> usize {
-        let slot = match &self.slot {
+        let slot = match self.slot() {
             ConnSlot::Active { link, parser, .. } => link.bytes() + parser.buffered(),
             ConnSlot::Flushing { link, stream: PeerStream::Ended { by } } => {
                 link.bytes() + by.buffered()
@@ -560,7 +563,7 @@ impl Conn {
 
     /// The descriptor and staged output of a slot that can still send.
     pub(super) fn link_mut(&mut self) -> Option<&mut Link> {
-        self.slot.link_mut()
+        self.slot_parts().link()
     }
 
     /// The pump's emit: `Written` where `out` lives, else `Dropped`.
@@ -629,40 +632,35 @@ impl Conn {
     ) -> Option<ParseTarget<'a>> {
         // Canary: PARSE releases a `Peer` entry unparsed, flushing or closing.
         #[cfg(inf_canary_closing_inbox_released)]
-        if let ConnSlot::Flushing { .. } | ConnSlot::Closing { .. } = self.slot {
+        if let ConnSlot::Flushing { .. } | ConnSlot::Closing { .. } = self.slot() {
             return None;
         }
         // Canary: PARSE releases a draining `Peer` entry unparsed.
         #[cfg(inf_canary_draining_releases_held_entry)]
-        if let ConnSlot::Draining { .. } = self.slot {
+        if let ConnSlot::Draining { .. } = self.slot() {
             return None;
         }
         // While the pump is not parked it owns the connection's order:
         // every command defers behind what it holds.
         let pump_busy = !self.pump_parked;
-        let (parser, sink, draining) = match &mut self.slot {
-            ConnSlot::Active { link, parser, .. }
-            | ConnSlot::Flushing {
-                link,
-                stream: PeerStream::Ended { by: ClosedBy::Peer { parser, .. } },
-            } => {
+        let (parser, sink, draining) = match self.slot.parts() {
+            SlotMut::Active { link, parser, recv: _ }
+            | SlotMut::Ended { link, by: ClosedBy::Peer { parser, taken_at: _ } } => {
                 link.touch(now);
                 // Canary: the output is lent whatever the pump owes.
                 let lent = !pump_busy || cfg!(inf_canary_parse_reply_around_queue);
                 (parser, if lent { Sink::Out(&mut link.out) } else { Sink::Owed }, false)
             }
-            ConnSlot::Closing { by: ClosedBy::Peer { parser, .. } } => {
+            SlotMut::Closing { by: ClosedBy::Peer { parser, .. } } => {
                 (parser, Sink::Dropped(dropped_out.insert(make_sink())), false)
             }
-            ConnSlot::Draining { by: ClosedBy::Peer { parser, .. } } => {
+            SlotMut::Draining { by: ClosedBy::Peer { parser, .. } } => {
                 (parser, Sink::Dropped(dropped_out.insert(make_sink())), true)
             }
-            ConnSlot::Flushing {
-                stream: PeerStream::Open | PeerStream::Ended { by: ClosedBy::Plane },
-                ..
-            }
-            | ConnSlot::Closing { by: ClosedBy::Plane }
-            | ConnSlot::Draining { by: ClosedBy::Plane } => return None,
+            SlotMut::Open { .. }
+            | SlotMut::Ended { by: ClosedBy::Plane, .. }
+            | SlotMut::Closing { by: ClosedBy::Plane }
+            | SlotMut::Draining { by: ClosedBy::Plane } => return None,
         };
         Some(ParseTarget { parser, cx: &mut self.cx, sink, pump_busy, draining })
     }
@@ -678,8 +676,8 @@ impl Conn {
         write: impl FnOnce(MessageFrame<'_>),
     ) -> Option<&mut Link> {
         let proto = self.cx.proto;
-        match &mut self.slot {
-            ConnSlot::Active { link, .. } => {
+        match self.slot.parts() {
+            SlotMut::Active { link, .. } => {
                 // Canary: the push waits behind the replies the pump owes.
                 #[cfg(inf_canary_push_hold_behind_pending)]
                 if !self.pump_parked {
@@ -693,13 +691,13 @@ impl Conn {
             }
             // Canary: the delivery is written into a flushing slot.
             #[cfg(inf_canary_flushing_takes_delivery)]
-            ConnSlot::Flushing { link, .. } => {
+            SlotMut::Open { link } | SlotMut::Ended { link, .. } => {
                 write(MessageFrame { out: link.out.open(), proto });
                 Some(link)
             }
             #[cfg(not(inf_canary_flushing_takes_delivery))]
-            ConnSlot::Flushing { .. } => None,
-            ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => None,
+            SlotMut::Open { .. } | SlotMut::Ended { .. } => None,
+            SlotMut::Closing { .. } | SlotMut::Draining { .. } => None,
         }
     }
 
@@ -718,17 +716,18 @@ impl Conn {
     /// before its end.
     pub(super) fn enqueue(&mut self, deferred: Vec<Queued>) -> Option<RawFd> {
         self.queue.extend(deferred);
-        match &mut self.slot {
-            ConnSlot::Active { link, recv, .. }
+        match self.slot.parts() {
+            SlotMut::Active { link, recv, .. }
                 if *recv == RecvArm::Armed && self.queue.len() >= PENDING_HIGH_WATER =>
             {
                 *recv = RecvArm::Disarmed;
                 Some(link.fd)
             }
-            ConnSlot::Active { .. }
-            | ConnSlot::Flushing { .. }
-            | ConnSlot::Closing { .. }
-            | ConnSlot::Draining { .. } => None,
+            SlotMut::Active { .. }
+            | SlotMut::Open { .. }
+            | SlotMut::Ended { .. }
+            | SlotMut::Closing { .. }
+            | SlotMut::Draining { .. } => None,
         }
     }
 
@@ -737,112 +736,94 @@ impl Conn {
         core::mem::replace(&mut self.pump_parked, false).then_some(self.pump)
     }
 
-    /// Moves the slot's state out for a transition, leaving a stateless
-    /// placeholder that the caller overwrites in the same step.
-    fn take_slot(&mut self) -> ConnSlot {
-        core::mem::replace(&mut self.slot, ConnSlot::Closing { by: ClosedBy::Plane })
-    }
-
     /// The peer's end of stream (ADR-0196 A1.1): an active slot becomes
     /// `Flushing` `Peer`, keeping its parser for the entries reaped before
     /// it and its `out` for their replies; nothing is pushed, and the
     /// receive has ended, so `recv` leaves with `Active`. A marked slot's
     /// stream ends (`Open` → `Ended`, no longer a receiver). Returns the
     /// pump to wake, so its empty read runs the run-out.
-    pub(super) fn end_of_stream(&mut self, inbox_takes: u64) -> Option<TaskId> {
-        self.slot = match self.take_slot() {
+    pub(super) fn end_of_stream(&mut self, at: StepAt<'_>, inbox_takes: u64) -> Option<TaskId> {
+        let reader_kept = self.step(at, |slot| match slot {
             ConnSlot::Active { link, parser, recv: _ } => {
                 let by = ClosedBy::Peer { parser, taken_at: inbox_takes };
-                self.slot = ConnSlot::Flushing { link, stream: PeerStream::Ended { by } };
-                return self.take_parked_pump();
+                (ConnSlot::Flushing { link, stream: PeerStream::Ended { by } }, true)
             }
             ConnSlot::Flushing { link, stream: PeerStream::Open } => {
-                ConnSlot::Flushing { link, stream: PeerStream::Ended { by: ClosedBy::Plane } }
+                let stream = PeerStream::Ended { by: ClosedBy::Plane };
+                (ConnSlot::Flushing { link, stream }, false)
             }
             // A second zero-length receive (the receive has ended) or a
             // closing slot's: nothing changes.
             other @ (ConnSlot::Flushing { stream: PeerStream::Ended { .. }, .. }
             | ConnSlot::Closing { .. }
-            | ConnSlot::Draining { .. }) => other,
-        };
-        None
+            | ConnSlot::Draining { .. }) => (other, false),
+        });
+        if reader_kept { self.take_parked_pump() } else { None }
     }
 
     /// The peer is gone (a receive or send error): an active or flushing
     /// slot becomes `Closing`, its unsent bytes dropped, a `Peer` parser
     /// moving with its take count stamped. Returns the descriptor whose
     /// one `Close` goes out; a closing or draining slot returns none.
-    pub(super) fn peer_gone(&mut self, inbox_takes: u64) -> Option<RawFd> {
-        let (fd, slot) = match self.take_slot() {
+    pub(super) fn peer_gone(&mut self, at: StepAt<'_>, inbox_takes: u64) -> Option<RawFd> {
+        self.step(at, |slot| match slot {
             ConnSlot::Active { link, parser, recv: _ } => {
                 let by = ClosedBy::Peer { parser, taken_at: inbox_takes };
-                (Some(link.fd), ConnSlot::Closing { by })
+                (ConnSlot::Closing { by }, Some(link.fd))
             }
             ConnSlot::Flushing { link, stream: PeerStream::Open } => {
-                (Some(link.fd), ConnSlot::Closing { by: ClosedBy::Plane })
+                (ConnSlot::Closing { by: ClosedBy::Plane }, Some(link.fd))
             }
             ConnSlot::Flushing { link, stream: PeerStream::Ended { by } } => {
-                (Some(link.fd), ConnSlot::Closing { by: by.stamped(inbox_takes) })
+                (ConnSlot::Closing { by: by.stamped(inbox_takes) }, Some(link.fd))
             }
-            other @ (ConnSlot::Closing { .. } | ConnSlot::Draining { .. }) => (None, other),
-        };
-        self.slot = slot;
-        fd
+            other @ (ConnSlot::Closing { .. } | ConnSlot::Draining { .. }) => (other, None),
+        })
     }
 
     /// The plane's immediate close (`timeout`, the `CLIENT KILL` sweep,
     /// which the output cap feeds): an active or flushing slot becomes
     /// `Closing` `Plane`, its parser and unsent bytes dropped. Returns the
     /// descriptor whose one `Close` goes out.
-    pub(super) fn close_at_once(&mut self) -> Option<RawFd> {
-        let (fd, slot) = match self.take_slot() {
-            ConnSlot::Active { link, .. } => {
-                (Some(link.fd), ConnSlot::Closing { by: ClosedBy::Plane })
+    pub(super) fn close_at_once(&mut self, at: StepAt<'_>) -> Option<RawFd> {
+        // Canary: the immediate close of a flushing slot drops its queue.
+        #[cfg(inf_canary_flushing_kill_drops_queue)]
+        if let ConnSlot::Flushing { .. } = self.slot() {
+            self.queue = ConnQueue::default();
+        }
+        self.step(at, |slot| match slot {
+            ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => {
+                (ConnSlot::Closing { by: ClosedBy::Plane }, Some(link.fd))
             }
-            ConnSlot::Flushing { link, stream } => {
-                if let PeerStream::Ended { mut by } = stream {
-                    end_reader(&mut by);
-                }
-                // Canary: the immediate close of a flushing slot drops its queue.
-                if cfg!(inf_canary_flushing_kill_drops_queue) {
-                    self.queue.clear();
-                }
-                (Some(link.fd), ConnSlot::Closing { by: ClosedBy::Plane })
-            }
-            other @ (ConnSlot::Closing { .. } | ConnSlot::Draining { .. }) => (None, other),
-        };
-        self.slot = slot;
-        fd
+            other @ (ConnSlot::Closing { .. } | ConnSlot::Draining { .. }) => (other, None),
+        })
     }
 
     /// RESPOND's flush end: a flushing slot whose stream holds no parser,
     /// with `out` sent, no send in flight and its pump parked after reading
     /// its queue empty, becomes `Closing` `Plane`. Returns the descriptor
     /// whose one `Close` goes out.
-    pub(super) fn flush_end(&mut self) -> Option<RawFd> {
-        // Canary: the side-flag mark's flush end, on an active slot.
-        #[cfg(inf_canary_mark_applied_late)]
-        if self.late_mark
-            && let ConnSlot::Active { link, .. } = &self.slot
-            && link.out_is_empty()
-            && !link.send_inflight
-            && self.pump_parked
-        {
-            let fd = link.fd;
-            self.slot = ConnSlot::Closing { by: ClosedBy::Plane };
-            return Some(fd);
-        }
-        let ConnSlot::Flushing { link, stream } = &self.slot else { return None };
-        let no_parser = match stream {
-            PeerStream::Open | PeerStream::Ended { by: ClosedBy::Plane } => true,
-            PeerStream::Ended { by: ClosedBy::Peer { .. } } => false,
+    pub(super) fn flush_end(&mut self, at: StepAt<'_>) -> Option<RawFd> {
+        let fd = self.flush_due()?;
+        self.step(at, |_| (ConnSlot::Closing { by: ClosedBy::Plane }, Some(fd)))
+    }
+
+    /// The descriptor of a slot whose flush has ended: RESPOND asks it of every connection.
+    fn flush_due(&self) -> Option<RawFd> {
+        let (link, no_parser) = match self.slot() {
+            // Canary: the side-flag mark's flush end, on an active slot.
+            #[cfg(inf_canary_mark_applied_late)]
+            ConnSlot::Active { link, .. } => (link, self.late_mark),
+            #[cfg(not(inf_canary_mark_applied_late))]
+            ConnSlot::Active { .. } => return None,
+            ConnSlot::Flushing { link, stream } => match stream {
+                PeerStream::Open | PeerStream::Ended { by: ClosedBy::Plane } => (link, true),
+                PeerStream::Ended { by: ClosedBy::Peer { .. } } => (link, false),
+            },
+            ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => return None,
         };
-        if !no_parser || !link.out_is_empty() || link.send_inflight || !self.pump_parked {
-            return None;
-        }
-        let fd = link.fd;
-        self.slot = ConnSlot::Closing { by: ClosedBy::Plane };
-        Some(fd)
+        let due = no_parser && link.out_is_empty() && !link.send_inflight && self.pump_parked;
+        due.then_some(link.fd)
     }
 
     /// `Closed`, the `Close` op's terminal completion: `Closing` becomes
@@ -850,15 +831,13 @@ impl Conn {
     /// entry of the connection may wait in the inbox). Returns whether the
     /// slot moved. Private to this file: [`ConnSlab::closed`] is its one
     /// caller, which counts the move.
-    fn closed(&mut self, inbox_takes: u64) -> bool {
-        let (moved, slot) = match self.take_slot() {
-            ConnSlot::Closing { by } => (true, ConnSlot::Draining { by: by.stamped(inbox_takes) }),
+    fn closed(&mut self, at: StepAt<'_>, inbox_takes: u64) -> bool {
+        self.step(at, |slot| match slot {
+            ConnSlot::Closing { by } => (ConnSlot::Draining { by: by.stamped(inbox_takes) }, true),
             other @ (ConnSlot::Active { .. }
             | ConnSlot::Flushing { .. }
-            | ConnSlot::Draining { .. }) => (false, other),
-        };
-        self.slot = slot;
-        moved
+            | ConnSlot::Draining { .. }) => (other, false),
+        })
     }
 
     /// The plane's mark of the flush shape (`QUIT`, a protocol error, the
@@ -867,33 +846,33 @@ impl Conn {
     /// ends. Returns whether the receive is owed one `RecvArm` (ADR-0196
     /// A1.3: an active slot whose receive was not armed), so the marked
     /// slot reaps and releases what follows and reads its end of stream.
-    pub(super) fn mark(&mut self) -> bool {
+    pub(super) fn mark(&mut self, at: StepAt<'_>) -> bool {
         // Canary: the mark is a side flag and the slot stays active, so its
         // parser reads what follows the mark.
         #[cfg(inf_canary_mark_applied_late)]
-        if let ConnSlot::Active { .. } = self.slot {
+        if let ConnSlot::Active { .. } = self.slot() {
             self.late_mark = true;
             return false;
         }
-        let (owed, slot) = match self.take_slot() {
+        let owed = self.step(at, |slot| match slot {
             ConnSlot::Active { link, parser: _, recv } => {
-                (recv != RecvArm::Armed, ConnSlot::Flushing { link, stream: PeerStream::Open })
+                let open = ConnSlot::Flushing { link, stream: PeerStream::Open };
+                (open, recv != RecvArm::Armed)
             }
             ConnSlot::Flushing { link, stream: PeerStream::Ended { mut by } } => {
                 end_reader(&mut by);
-                (false, ConnSlot::Flushing { link, stream: PeerStream::Ended { by } })
+                (ConnSlot::Flushing { link, stream: PeerStream::Ended { by } }, false)
             }
-            open @ ConnSlot::Flushing { stream: PeerStream::Open, .. } => (false, open),
+            open @ ConnSlot::Flushing { stream: PeerStream::Open, .. } => (open, false),
             ConnSlot::Closing { mut by } => {
                 end_reader(&mut by);
-                (false, ConnSlot::Closing { by })
+                (ConnSlot::Closing { by }, false)
             }
             ConnSlot::Draining { mut by } => {
                 end_reader(&mut by);
-                (false, ConnSlot::Draining { by })
+                (ConnSlot::Draining { by }, false)
             }
-        };
-        self.slot = slot;
+        });
         // Canary: the mark moves a disarmed receive out of `Active` with no
         // `RecvArm`.
         owed && !cfg!(inf_canary_mark_keeps_disarmed)
@@ -905,12 +884,9 @@ impl Conn {
     /// state has been parsed, so the parser ends. `None` for a slot that
     /// holds no `Peer` parser.
     pub(super) fn run_out(&mut self, inbox_takes: u64) -> Option<RunOut> {
-        let by = match &mut self.slot {
-            ConnSlot::Flushing { stream: PeerStream::Ended { by }, .. }
-            | ConnSlot::Draining { by } => by,
-            ConnSlot::Active { .. }
-            | ConnSlot::Flushing { stream: PeerStream::Open, .. }
-            | ConnSlot::Closing { .. } => return None,
+        let by = match self.slot.parts() {
+            SlotMut::Ended { by, .. } | SlotMut::Draining { by } => by,
+            SlotMut::Active { .. } | SlotMut::Open { .. } | SlotMut::Closing { .. } => return None,
         };
         let ClosedBy::Peer { taken_at, .. } = by else { return None };
         // Canary: the run-out's test reads false, so the parser never ends.
@@ -947,7 +923,7 @@ impl Conn {
         // A partial frame in a parser waits on the client's bytes; a
         // disarmed receive holds the queue at its high water, and a due
         // re-arm is RESPOND's in this iteration.
-        let (link, unparsed) = match slot {
+        let (link, unparsed) = match slot.read() {
             ConnSlot::Active { link, parser: _, recv: _ } => (link, false),
             ConnSlot::Flushing { link, stream } => (link, stream_unparsed(stream, clock)),
             ConnSlot::Closing { by: _ } | ConnSlot::Draining { by: _ } => {
@@ -1063,7 +1039,7 @@ pub(super) trait DrainingEntry {
 
 impl DrainingEntry for Conn {
     fn draining(&self) -> bool {
-        matches!(self.slot, ConnSlot::Draining { .. })
+        matches!(self.slot(), ConnSlot::Draining { .. })
     }
 }
 
@@ -1242,12 +1218,12 @@ impl ConnSlab<Conn> {
         (Emitted::Vacant, notes)
     }
 
-    /// `Closed` on `key`: the slot's move from `Closing` into `Draining`,
+    /// `Closed` on `at`'s key: the slot's move from `Closing` into `Draining`,
     /// counted here, its one way in. Returns whether the slot moved; a
     /// stale or vacant key moves nothing.
-    pub(super) fn closed(&mut self, key: ConnKey, inbox_takes: u64) -> bool {
-        let Some(conn) = self.get_mut(key) else { return false };
-        let moved = conn.closed(inbox_takes);
+    pub(super) fn closed(&mut self, at: StepAt<'_>, inbox_takes: u64) -> bool {
+        let Some(conn) = self.get_mut(at.key) else { return false };
+        let moved = conn.closed(at, inbox_takes);
         if moved {
             self.draining += 1;
         }

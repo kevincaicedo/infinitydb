@@ -1,7 +1,7 @@
-//! `PUBSUB NUMSUB` (ADR-0218 A2): a name's count is the sum, over every cell, of the connections of
-//! its delivery list there that a `PUBLISH` run at that step would count. Each test drives the cells
-//! of one node on one thread; a frozen cell runs no iteration, so what its peers sent it stays in
-//! flight. The oracle is Redis's reply to the same order of commands, written here.
+//! `PUBSUB NUMSUB` (ADR-0218 A2): a name's count is the sum, over every cell, of the connections
+//! of its delivery list there that a `PUBLISH` run at that step would count. Each test drives the
+//! cells of one node on one thread; a frozen cell runs no iteration, so what its peers sent it
+//! stays in flight. The oracle is Redis's reply to the same order of commands, written here.
 
 use super::push_order_tests::{Client, SETTLE_ROUNDS, bulk, exchange, settle};
 use super::wire_rig::Rig;
@@ -27,14 +27,14 @@ fn half_closed(rig: &Rig, cell: usize) -> usize {
     let mut found = 0;
     rig.cells[cell].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
         let ended =
-            matches!(conn.slot, ConnSlot::Flushing { stream: PeerStream::Ended { .. }, .. });
+            matches!(conn.slot(), ConnSlot::Flushing { stream: PeerStream::Ended { .. }, .. });
         found += usize::from(ended);
     });
     found
 }
 
 /// A reserves a name and the ack of its delta reaches its cell in one drain with an asker's leg:
-/// the reservation is no subscriber, and the confirmed subscription is one. Control: no cell frozen.
+/// the reservation is no subscriber, and the confirmed subscription is one. Control: none frozen.
 #[test]
 #[ignore = "red until ADR-0218 A2 is built: the owner's count reads a reservation"]
 fn a_reservation_is_not_counted() {

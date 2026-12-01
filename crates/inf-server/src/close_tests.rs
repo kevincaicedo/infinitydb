@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 
+use super::conn::StepAt;
 use super::*;
 use inf_alloc::{BufferPool, LeaseKind};
 use inf_fabric::{Mesh, MeshConfig};
@@ -401,7 +402,7 @@ fn closed_restamps_the_parser_a_remote_first_pump_waits_on() {
         let mut closing = 0;
         node.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
             closing +=
-                usize::from(matches!(conn.slot, ConnSlot::Closing { by: ClosedBy::Peer { .. } }));
+                usize::from(matches!(conn.slot(), ConnSlot::Closing { by: ClosedBy::Peer { .. } }));
         });
         closing
     };
@@ -436,7 +437,7 @@ fn client_slot<R>(node: &Node, cell: usize, read: impl Fn(&Conn) -> R) -> R {
 fn fd_slot<R>(node: &Node, cell: usize, fd: RawFd, read: impl Fn(&Conn) -> R) -> R {
     let mut seen = None;
     node.cells[cell].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
-        let held = match &conn.slot {
+        let held = match conn.slot() {
             ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => Some(link.fd),
             ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => None,
         };
@@ -449,7 +450,7 @@ fn fd_slot<R>(node: &Node, cell: usize, fd: RawFd, read: impl Fn(&Conn) -> R) ->
 
 /// Whether the plane's mark moved the slot to a flush.
 fn marked(conn: &Conn) -> bool {
-    matches!(conn.slot, ConnSlot::Flushing { .. })
+    matches!(conn.slot(), ConnSlot::Flushing { .. })
 }
 
 /// That PARSE met the protocol error while the client's pump owed a reply:
@@ -610,7 +611,7 @@ fn publish(node: &mut Node, channel: &[u8], payload: &[u8]) -> Vec<u8> {
 
 /// The slot's state and, flushing, its stream.
 fn stream_of(conn: &Conn) -> &'static str {
-    match &conn.slot {
+    match conn.slot() {
         ConnSlot::Active { .. } => "active",
         ConnSlot::Flushing { stream: PeerStream::Open, .. } => "open",
         ConnSlot::Flushing { stream: PeerStream::Ended { by: ClosedBy::Peer { .. } }, .. } => {
@@ -623,7 +624,7 @@ fn stream_of(conn: &Conn) -> &'static str {
 
 /// The bytes staged in the slot's `out`.
 fn out_len(conn: &Conn) -> usize {
-    match &conn.slot {
+    match conn.slot() {
         ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => link.out_len(),
         ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => 0,
     }
@@ -695,7 +696,7 @@ fn mark_rearms_a_disarmed_receive() {
     node.accept(0, CLIENT);
     let arms = node.recv_arms(0, CLIENT);
     node.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
-        if let ConnSlot::Active { recv, .. } = &mut conn.slot {
+        if let SlotMut::Active { recv, .. } = conn.slot_parts() {
             *recv = RecvArm::Disarmed;
         }
     });
@@ -839,10 +840,16 @@ fn judged(rig: &Rig, now_ms: u64, timeout_ms: u64) -> Judged {
 
 /// `arrange` on the admitted connection's slot entry.
 fn on_conn(rig: &Rig, arrange: impl FnOnce(&mut Conn)) {
+    on_conn_at(rig, |conn, _| arrange(conn));
+}
+
+/// The same, with the place of a step of its slot.
+fn on_conn_at(rig: &Rig, arrange: impl FnOnce(&mut Conn, StepAt<'_>)) {
     let mut arrange = Some(arrange);
-    rig.plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+    let shared = &rig.plane.shared;
+    shared.conns.borrow_mut().for_each_keyed_mut(|key, conn| {
         if let Some(arrange) = arrange.take() {
-            arrange(conn);
+            arrange(conn, shared.step_at(key));
         }
     });
 }
@@ -873,8 +880,8 @@ fn send_completed(rig: &Rig, at_ms: u64) {
 /// parked, so the stream's term alone is read.
 fn half_closed(rig: &Rig) {
     let takes = rig.plane.shared.inbox_takes.get();
-    on_conn(rig, |conn| {
-        let _ = conn.end_of_stream(takes);
+    on_conn_at(rig, |conn, at| {
+        let _ = conn.end_of_stream(at, takes);
         conn.pump_parked = true;
     });
 }
@@ -919,7 +926,7 @@ fn idle_rows() -> Vec<IdleRow> {
             "a command queued",
             |rig| {
                 on_conn(rig, |conn| {
-                    conn.queue.push_back(Queued::Command(OwnedCmd::from_staged(Vec::new())));
+                    conn.queue.extend(vec![Queued::Command(OwnedCmd::from_staged(Vec::new()))]);
                 });
             },
             1_000,
@@ -1019,8 +1026,8 @@ fn idle_rows() -> Vec<IdleRow> {
         row(
             "a slot the plane marked, judged as an active one",
             |rig| {
-                on_conn(rig, |conn| {
-                    let _ = conn.mark();
+                on_conn_at(rig, |conn, at| {
+                    let _ = conn.mark(at);
                 });
             },
             1_000,
@@ -1048,8 +1055,8 @@ fn idle_rows() -> Vec<IdleRow> {
         row(
             "a closing slot",
             |rig| {
-                on_conn(rig, |conn| {
-                    let _ = conn.close_at_once();
+                on_conn_at(rig, |conn, at| {
+                    let _ = conn.close_at_once(at);
                 });
             },
             9_000,

@@ -106,9 +106,9 @@ mod split;
 
 pub use conn::OwnedOutcome;
 use conn::{
-    CONN_SLOT_CAP, ClosedBy, ConfirmStep, ConnAdmission, ConnSlab, ConnSlot, Emitted, Idleness,
-    Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, RecvArm, RunOut, SelfFrames, Sink,
-    SweepClock,
+    CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnSlab, ConnSlot, Emitted,
+    Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, RecvArm, RunOut,
+    SelfFrames, Sink, SlotMut, SweepClock,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
 use credit::{FanLegs, FanReserve, PlaneFabric, PointOp, PubFanArgv};
@@ -356,41 +356,38 @@ impl Queued {
     }
 }
 
-/// A connection's slab entry: its context, its queue and its pump, which
-/// every occupied state holds, and its state (ADR-0123 A2, ADR-0196 A1).
+/// A connection's queue, oldest entry first.
 #[allow(clippy::disallowed_types, reason = "container: A")]
-pub(super) struct Conn {
-    cx: ConnCx,
-    /// The commands PARSE deferred, and the replies it wrote while the pump
-    /// owed earlier ones, which the pump dequeues in pipeline order in
-    /// every occupied state: a close runs them to the end.
-    queue: VecDeque<Queued>,
-    /// The connection's pump (ADR-0177 D2), made at its admission; it
-    /// lives until the connection's slot retires.
-    pump: TaskId,
-    /// The pump read the queue empty with nothing pending and parked:
-    /// whoever queues a command for it, or moves its slot, wakes it by id.
-    /// While clear, the pump owns the connection's execution order.
-    pump_parked: bool,
-    /// Remote-publish sequence (ADR-0101 D1): a subscribed connection's
-    /// forwarded `PUBLISH` carries `(key, seq)` so the owner's fan leg
-    /// back to this cell can pair the publisher's own frames with its
-    /// own reply. Never advances for unsubscribed publishers.
-    publish_seq: u64,
-    slot: ConnSlot,
-    /// Canary: a closing slot's descriptor copy, which RESPOND sends to.
-    #[cfg(inf_canary_closing_slot_sends)]
-    closing_fd: Option<RawFd>,
-    /// Canary: the mark as a side flag beside a live parser.
-    #[cfg(inf_canary_mark_applied_late)]
-    late_mark: bool,
-    /// Canary: the 1→0 deltas captured at `Closed`, before the drain.
-    #[cfg(inf_canary_registry_dropped_at_closed)]
-    closed_notes: Option<SubNotes>,
-    /// Canary: the connection's owners were dropped after its first reply
-    /// left, its socket left open.
-    #[cfg(inf_canary_conn_owner_lost)]
-    owner_lost: bool,
+#[derive(Default)]
+pub(super) struct ConnQueue {
+    entries: VecDeque<Queued>,
+}
+
+impl ConnQueue {
+    fn extend(&mut self, entries: Vec<Queued>) {
+        self.entries.extend(entries);
+    }
+
+    fn pop_front(&mut self) -> Option<Queued> {
+        self.entries.pop_front()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Queued> {
+        self.entries.iter()
+    }
+
+    /// Takes every entry out.
+    fn drain(&mut self) -> impl Iterator<Item = Queued> {
+        self.entries.drain(..)
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -1965,7 +1962,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
 
     /// One accepted socket becomes a connection of this cell (or is
     /// refused: a drain admits nothing, `maxclients`, a full slab).
-    #[allow(clippy::disallowed_types, reason = "container: A")]
     fn admit_accepted(&mut self, cx: &mut LoopCx<'_>, fd: RawFd) {
         // A drain admits nothing (ADR-0124 D2 step 1): closed
         // unanswered — the `SO_REUSEPORT` group still routes here,
@@ -1990,8 +1986,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let parser_limits = self.shared.parser_limits.get();
         let node = Rc::clone(&self.shared.node);
         let now_ms = cx.now.as_millis();
-        let inserted = tasks::admit_conn(cx.executor, &self.shared, |pump| Conn {
-            cx: ConnCx {
+        let inserted = tasks::admit_conn(cx.executor, &self.shared, |pump| {
+            let conn_cx = ConnCx {
                 proto: Protocol::Resp2,
                 id: 0,
                 db: 0,
@@ -2001,24 +1997,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 sub_patterns: Vec::new(),
                 node,
                 close_requested: Cell::new(false),
-            },
-            queue: VecDeque::new(),
-            pump,
-            pump_parked: false,
-            publish_seq: 0,
-            slot: ConnSlot::Active {
-                link: Link::new(fd, now_ms),
-                parser: ConnParser::new(parser_limits),
-                recv: RecvArm::Armed,
-            },
-            #[cfg(inf_canary_closing_slot_sends)]
-            closing_fd: None,
-            #[cfg(inf_canary_mark_applied_late)]
-            late_mark: false,
-            #[cfg(inf_canary_registry_dropped_at_closed)]
-            closed_notes: None,
-            #[cfg(inf_canary_conn_owner_lost)]
-            owner_lost: false,
+            };
+            Conn::admitted(pump, conn_cx, Link::new(fd, now_ms), ConnParser::new(parser_limits))
         });
         let Some(key) = inserted else {
             // Admission bound (batch 12): the slab is full below
@@ -2287,10 +2267,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             // Canary: the stop's mark reaches active slots alone, so a
             // `Peer` parser keeps its held bytes past the stop.
             #[cfg(inf_canary_stop_skips_peer_reader)]
-            if !matches!(conn.slot, ConnSlot::Active { .. }) {
+            if !matches!(conn.slot(), ConnSlot::Active { .. }) {
                 return;
             }
-            if conn.mark() {
+            if conn.mark(shared.step_at(key)) {
                 rearms.push(key);
             }
         });
@@ -2479,7 +2459,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// sweep): an active or flushing slot's one `Close` goes out. A slot
     /// already closing holds no descriptor, so nothing can close it twice.
     fn close_at_once(&mut self, cx: &mut LoopCx<'_>, key: ConnKey) {
-        let fd = self.shared.with_conn(key, Conn::close_at_once).flatten();
+        let fd = self
+            .shared
+            .with_conn(key, |conn| conn.close_at_once(self.shared.step_at(key)))
+            .flatten();
         self.push_close(cx, key, fd);
     }
 
@@ -2488,7 +2471,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// before the error.
     fn peer_gone(&mut self, cx: &mut LoopCx<'_>, key: ConnKey) {
         let takes = self.shared.inbox_takes.get();
-        let fd = self.shared.with_conn(key, |conn| conn.peer_gone(takes)).flatten();
+        let fd = self
+            .shared
+            .with_conn(key, |conn| conn.peer_gone(self.shared.step_at(key), takes))
+            .flatten();
         self.push_close(cx, key, fd);
     }
 

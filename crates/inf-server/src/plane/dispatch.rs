@@ -496,15 +496,16 @@ fn pop_or_quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let takes = shared.inbox_takes.get();
     let popped = shared.with_conn(key, |conn| {
         let next = conn.queue.pop_front();
-        if let ConnSlot::Active { recv, .. } = &mut conn.slot
+        let low = conn.queue.len() <= PENDING_LOW_WATER;
+        if let SlotMut::Active { recv, .. } = conn.slot_parts()
             && *recv == RecvArm::Disarmed
-            && conn.queue.len() <= PENDING_LOW_WATER
+            && low
         {
             *recv = RecvArm::RearmDue;
         }
         match next {
             Some(Queued::Command(cmd)) => {
-                if let ConnSlot::Closing { .. } | ConnSlot::Draining { .. } = conn.slot {
+                if let ConnSlot::Closing { .. } | ConnSlot::Draining { .. } = conn.slot() {
                     let node = &shared.node;
                     node.closed_queue_commands.set(node.closed_queue_commands.get() + 1);
                 }
@@ -546,7 +547,7 @@ fn quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         return Popped::Retire(SubNotes::default());
     }
     // A draining slot's run-out ended its parser above, or it waits.
-    if let ConnSlot::Draining { by: ClosedBy::Plane } = conn.slot {
+    if let ConnSlot::Draining { by: ClosedBy::Plane } = conn.slot() {
         // Canary: the deltas captured at `Closed`, and no removal here.
         #[cfg(inf_canary_registry_dropped_at_closed)]
         {
@@ -1583,10 +1584,10 @@ pub(super) fn close_after_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone
     shared.with_conn(key, |conn| {
         // Canary: the pump's `QUIT` keeps the queue behind it.
         #[cfg(not(inf_canary_quit_keeps_queue))]
-        for entry in conn.queue.drain(..) {
+        for entry in conn.queue.drain() {
             entry.recycle(shared);
         }
-        if conn.mark() {
+        if conn.mark(shared.step_at(key)) {
             shared.mark_rearms.borrow_mut().push(key);
         }
     });

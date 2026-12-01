@@ -603,6 +603,17 @@ impl<K: Copy + Eq> PubSubCell<K> {
         emptied
     }
 
+    /// Whether `name`'s delivery list or its reserved set holds `conn`.
+    pub(crate) fn holds(&self, kind: SubKind, name: &[u8], conn: K) -> bool {
+        let local = match kind {
+            SubKind::Channel => &self.channel_names,
+            SubKind::Pattern => &self.pattern_names,
+        };
+        [&local.receiving, &local.reserved]
+            .iter()
+            .any(|names| names.get(name).is_some_and(|conns| conns.contains(&conn)))
+    }
+
     /// Whether a fan for `channel` meets a subscription not yet confirmed,
     /// to the channel or to a pattern matching it: the publish is ordered
     /// before it (ADR-0218 D1).

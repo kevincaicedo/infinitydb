@@ -3,6 +3,7 @@
 
 use core::convert::Infallible;
 
+use super::conn::Delivery;
 use super::*;
 
 // ---- pub/sub plane programs (M1-S10/S11) ----------------------------------------
@@ -770,57 +771,22 @@ fn deliver_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let caps = shared.knobs.get().cob_pubsub;
     let mut conns = shared.conns.borrow_mut();
     let Some(receiver) = conns.receiver(target) else { return false };
-    match receiver.slot() {
-        // A closing or draining slot is not a receiver.
-        ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => false,
-        // Canary: a flushing slot's answer before the defer branch,
-        // so the publisher's own frames are dropped.
-        #[cfg(inf_canary_flushing_drops_own_frame)]
-        ConnSlot::Flushing { stream, .. } => matches!(stream, PeerStream::Open),
-        // The publisher's own frames ride the reply path instead
-        // (emitted right after the receiver count), in Active and
-        // Flushing alike (ADR-0101).
-        ConnSlot::Active { .. } | ConnSlot::Flushing { .. } if receiver.is(defer) => {
-            receiver.hold_own(deferred, write);
-            true
-        }
-        ConnSlot::Active { .. } => {
+    let delivery = receiver.delivery(defer);
+    match delivery {
+        Delivery::Gone => {}
+        Delivery::HoldOwn => receiver.hold_own(deferred, write),
+        Delivery::Push => {
             let id = receiver.client_id();
             if let Some(link) = receiver.push(write) {
                 enforce_output_cap(&shared.node, link, id, now_ms, caps);
             }
-            true
         }
-        // Canary: the delivery is written into a flushing slot.
-        #[cfg(inf_canary_flushing_takes_delivery)]
-        ConnSlot::Flushing { .. } => {
-            let _ = receiver.push(write);
-            true
-        }
-        // A flushing slot is written nothing that arrives after its
-        // mark or its end of stream, and counts as a receiver until
-        // the server reads its end of stream (ADR-0196 D4, A1.2).
-        #[cfg(not(inf_canary_flushing_takes_delivery))]
-        ConnSlot::Flushing { stream, .. } => {
-            let node = &shared.node;
-            let dropped = node.flushing_deliveries_dropped.get() + 1;
-            node.flushing_deliveries_dropped.set(dropped);
-            // Canary: the count reads the parser, not the stream, so
-            // a flushing `Ended` slot whose parser ended is counted.
-            #[cfg(inf_canary_half_closed_counted)]
-            return !matches!(stream, PeerStream::Ended { by: ClosedBy::Peer { .. } });
-            #[cfg(not(inf_canary_half_closed_counted))]
-            match stream {
-                // Canary: a marked slot whose stream is open is not
-                // counted.
-                #[cfg(inf_canary_marked_slot_uncounted)]
-                PeerStream::Open => false,
-                #[cfg(not(inf_canary_marked_slot_uncounted))]
-                PeerStream::Open => true,
-                PeerStream::Ended { .. } => false,
-            }
+        Delivery::CountedUnwritten | Delivery::UncountedUnwritten => {
+            let dropped = &shared.node.flushing_deliveries_dropped;
+            dropped.set(dropped.get() + 1);
         }
     }
+    delivery.counted()
 }
 
 /// `client-output-buffer-limit pubsub` (M1-S11): the hard cap kills at

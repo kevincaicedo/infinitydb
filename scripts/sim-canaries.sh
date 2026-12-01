@@ -1469,7 +1469,7 @@ ordered_rows=(
   # the class refuses it there.
   "inf_canary_gated_pump_extra m0-smoke gated-tasks-full-at-assembly"
   # A subscriber counts as a receiver until the server reads its end of stream (ADR-0196 A1.2).
-  # Planted, the count reads the parser, not the stream, so a half-closed one is counted.
+  # Planted, an end of stream does not end the count, so a half-closed one is counted.
   "inf_canary_half_closed_counted crate-test inf-server lib half_closed_subscriber_not_counted count-after-eof"
   # A finished task's slot is freed only when no waker names its header: it stays Retired
   # until that waker's drop (ADR-0177 D2). Planted, it is freed under a clone, and the stale
