@@ -1035,6 +1035,16 @@ impl<F: SegmentFs> ManifestCell<F> {
                 }
                 Some(self.abandon(image, &format!("its directory's barrier, errno {errno}")))
             }
+            // Canary: the failed sync of the staged MANIFEST is believed.
+            SwapPhase::StageQueued { image, .. } if cfg!(inf_canary_swap_stage_believed) => {
+                self.phase = SwapPhase::StageSynced { image };
+                None
+            }
+            // Canary: the failed barrier of its rename is believed.
+            SwapPhase::DirQueued { image, .. } if cfg!(inf_canary_swap_dir_believed) => {
+                self.phase = SwapPhase::DirSynced { image };
+                None
+            }
             SwapPhase::StageQueued { image, .. } | SwapPhase::DirQueued { image, .. } => {
                 eprintln!(
                     "cell {}: MANIFEST-swap barrier failed (errno {errno}; old recovery unit \

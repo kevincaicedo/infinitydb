@@ -1,4 +1,5 @@
-//! A checkpoint directory that refuses, and one that forgets.
+//! A checkpoint directory that refuses, and one that forgets; and a shard
+//! directory that forgets a MANIFEST's rename, or its staged bytes.
 //!
 //! A failed directory barrier is not asked again: the device may mark what it
 //! failed to write clean, so the next answer proves nothing about it. Before
@@ -8,7 +9,10 @@
 //! this leg's own over [`SimDisk`]: armed, it refuses the checkpoint
 //! directory's open, its barrier or an `.ick`'s rename, and the names a failed
 //! barrier owed leave the image after the cut, unless a later rename made them
-//! again. [`SimDisk`] itself forgets nothing.
+//! again. Behind the gate the same holds of `MANIFEST.new`'s bytes and of its
+//! rename: a failed barrier is followed by a new staging, a new rename and a
+//! new barrier, and what it owed leaves the image after the cut. [`SimDisk`]
+//! itself forgets nothing.
 
 use std::cell::RefCell;
 use std::io;
@@ -34,6 +38,10 @@ pub(super) struct Faults {
     refuse_opens: u32,
     fail_barriers: u32,
     refuse_renames: u32,
+    /// The shard directory's barriers over a renamed MANIFEST.
+    fail_shard_barriers: u32,
+    /// `MANIFEST.new`'s own barriers.
+    fail_stage_syncs: u32,
     /// Every creation of a log segment answers this errno.
     refuse_segments: Option<i32>,
     /// This directory's barriers are kept in the device's queue: each is
@@ -45,6 +53,14 @@ pub(super) struct Faults {
     owed: BTreeSet<PathBuf>,
     /// Those a failed barrier was asked over: the cut takes them.
     forgotten: BTreeSet<PathBuf>,
+    /// The MANIFEST in place before a rename no barrier has been asked over.
+    replaced: Option<Vec<u8>>,
+    /// The same of a rename a failed barrier was asked over, and none since:
+    /// the cut brings it back.
+    forgotten_manifest: Option<Vec<u8>>,
+    /// The staged MANIFEST whose own barrier failed, where its rename left it:
+    /// the cut takes its bytes.
+    unsynced: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -59,6 +75,13 @@ fn is_ckpt_dir(path: &Path) -> bool {
 
 fn is_ick(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "ick")
+}
+
+/// The shard's directory, whose barrier makes a MANIFEST's rename durable.
+const SHARD: &str = "node/shard-0";
+
+fn is_staged_manifest(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == inf_log::manifest::MANIFEST_STAGING_FILE)
 }
 
 /// The directory, beside the node's, of the files held barriers are asked of.
@@ -87,7 +110,8 @@ impl ForgetfulDirFs {
     /// What is armed and has not fired.
     fn armed(&self) -> u32 {
         let faults = self.faults.borrow();
-        faults.refuse_opens + faults.fail_barriers + faults.refuse_renames
+        let ahead = faults.refuse_opens + faults.fail_barriers + faults.refuse_renames;
+        ahead + faults.fail_shard_barriers + faults.fail_stage_syncs
     }
 
     /// Nothing armed is left to fire.
@@ -110,27 +134,62 @@ impl ForgetfulDirFs {
                 self.disk.sync_dir(name.parent().expect("a directory")).expect("the image");
             }
         }
+        let (manifest, unsynced) = {
+            let mut faults = self.faults.borrow_mut();
+            (faults.forgotten_manifest.take(), faults.unsynced.take())
+        };
+        let named = Path::new(SHARD).join(inf_log::manifest::MANIFEST_FILE);
+        if let Some(bytes) = manifest {
+            self.disk.remove_file(&named).expect("the forgotten rename");
+            let mut file = self.disk.create_meta(&named).expect("the MANIFEST it replaced");
+            file.write_at(0, &bytes).expect("its bytes");
+            file.sync_data().expect("the image");
+            self.disk.sync_dir(Path::new(SHARD)).expect("the image");
+        }
+        if let Some(path) = unsynced.filter(|path| self.disk.contents(path).is_some()) {
+            let mut file = self.disk.open_write(&path).expect("the unsynced file");
+            file.truncate(0).expect("its bytes");
+            file.sync_data().expect("the image");
+        }
+    }
+
+    /// A descriptor that is closed: a sync of it errs.
+    fn closed_fd(&self) -> io::Result<RawFd> {
+        let dir = self.disk.open_dir(Path::new(SHARD))?;
+        Ok(dir.raw_fd().expect("the directory's"))
+    }
+
+    /// `MANIFEST` is renamed over: what a failed barrier leaves in its place.
+    fn renamed_manifest(&self, from: &Path, to: &Path) {
+        let before = self.disk.contents(to);
+        let mut faults = self.faults.borrow_mut();
+        let forgotten = faults.forgotten_manifest.take();
+        faults.replaced = faults.replaced.take().or(forgotten).or(before);
+        let carried = faults.unsynced.take().filter(|unsynced| unsynced == from);
+        faults.unsynced = carried.map(|_| to.to_path_buf());
     }
 }
 
-/// A file of the disk's, or a directory whose barrier fails: its descriptor
-/// is closed, so the driver's sync of it errs.
+/// A file of the disk's; a directory whose barrier fails, its descriptor
+/// closed so that the driver's sync of it errs; a file that takes its writes
+/// and whose barrier fails the same way.
 pub(super) enum ForgetfulFile {
     Disk(SimFile),
     Closed(RawFd),
+    Unsynced(SimFile, RawFd),
 }
 
 impl ForgetfulFile {
     fn disk(&self) -> io::Result<&SimFile> {
         match self {
-            ForgetfulFile::Disk(file) => Ok(file),
+            ForgetfulFile::Disk(file) | ForgetfulFile::Unsynced(file, _) => Ok(file),
             ForgetfulFile::Closed(_) => Err(io::Error::from_raw_os_error(9)),
         }
     }
 
     fn disk_mut(&mut self) -> io::Result<&mut SimFile> {
         match self {
-            ForgetfulFile::Disk(file) => Ok(file),
+            ForgetfulFile::Disk(file) | ForgetfulFile::Unsynced(file, _) => Ok(file),
             ForgetfulFile::Closed(_) => Err(io::Error::from_raw_os_error(9)),
         }
     }
@@ -160,7 +219,7 @@ impl SegmentFile for ForgetfulFile {
     fn raw_fd(&self) -> Option<RawFd> {
         match self {
             ForgetfulFile::Disk(file) => file.raw_fd(),
-            ForgetfulFile::Closed(fd) => Some(*fd),
+            ForgetfulFile::Closed(fd) | ForgetfulFile::Unsynced(_, fd) => Some(*fd),
         }
     }
 
@@ -172,7 +231,7 @@ impl SegmentFile for ForgetfulFile {
 impl FinalClose for ForgetfulFile {
     fn final_close(self) -> io::Result<()> {
         match self {
-            ForgetfulFile::Disk(file) => file.final_close(),
+            ForgetfulFile::Disk(file) | ForgetfulFile::Unsynced(file, _) => file.final_close(),
             ForgetfulFile::Closed(_) => Ok(()),
         }
     }
@@ -221,7 +280,16 @@ impl SegmentFs for ForgetfulDirFs {
     }
 
     fn create_meta(&self, path: &Path) -> io::Result<ForgetfulFile> {
-        self.disk.create_meta(path).map(ForgetfulFile::Disk)
+        let file = self.disk.create_meta(path)?;
+        if is_staged_manifest(path) {
+            let mut faults = self.faults.borrow_mut();
+            let failed = taken(&mut faults.fail_stage_syncs);
+            faults.unsynced = failed.then(|| path.to_path_buf());
+            if failed {
+                return Ok(ForgetfulFile::Unsynced(file, self.closed_fd()?));
+            }
+        }
+        Ok(ForgetfulFile::Disk(file))
     }
 
     fn create_meta_direct(&self, path: &Path) -> io::Result<ForgetfulFile> {
@@ -235,6 +303,13 @@ impl SegmentFs for ForgetfulDirFs {
             faults.held += 1;
             self.disk.create_dir_all(Path::new(HELD))?;
             return self.disk.create_meta(&held).map(ForgetfulFile::Disk);
+        }
+        if dir == Path::new(SHARD) {
+            let replaced = faults.replaced.take();
+            if replaced.is_some() && taken(&mut faults.fail_shard_barriers) {
+                faults.forgotten_manifest = replaced;
+                return self.closed_fd().map(ForgetfulFile::Closed);
+            }
         }
         if !is_ckpt_dir(dir) {
             return self.disk.open_dir(dir).map(ForgetfulFile::Disk);
@@ -267,6 +342,9 @@ impl SegmentFs for ForgetfulDirFs {
             }
             faults.forgotten.remove(to);
             faults.owed.insert(to.to_path_buf());
+        }
+        if is_staged_manifest(from) {
+            self.renamed_manifest(from, to);
         }
         self.disk.rename(from, to)
     }
@@ -585,6 +663,87 @@ fn a_failed_directory_barrier_is_not_believed() {
         }
     }
     assert_eq!(abandoned, failures, "each failed barrier abandons its attempt");
+}
+
+/// A barrier behind the gate that fails: the staged MANIFEST's own, or the
+/// shard directory's over its rename.
+#[derive(Clone, Copy, Debug)]
+enum Behind {
+    Stage,
+    ShardDir,
+}
+
+impl Rig {
+    /// Every file of the log and of its checkpoints.
+    fn unit(&self) -> BTreeSet<String> {
+        let listed = |dir| self.fs.disk.list_dir(&Path::new(SHARD).join(dir)).expect("listed");
+        ["log", "ckpt"].into_iter().flat_map(listed).collect()
+    }
+
+    /// Writes until the log is two segments past the base checkpoint's, so
+    /// that the next commit frees one: the files it may free, all still there.
+    fn freeable(&mut self, client: &mut Client, model: &mut State) -> BTreeSet<String> {
+        let rotations = self.stats().segment_rotations;
+        while self.stats().segment_rotations < rotations + 2 {
+            self.write(client, model, 1);
+        }
+        assert!(!self.ends_in(SETTLED, |_| false));
+        self.unit()
+    }
+}
+
+/// A failed barrier behind the gate is followed by a new staging, a new rename
+/// and a new barrier, and until that one lands the old unit stands whole: no
+/// segment truncated, no `.ick` unlinked. The cut is in the first step that
+/// reads the failure, where the old unit boots, and once the next commit has
+/// freed what it frees; the control fails none.
+#[test]
+fn a_failed_manifest_barrier_is_not_believed() {
+    for behind in [Behind::Stage, Behind::ShardDir] {
+        for seed in 0..8 {
+            for (failed, cut_at) in [(1, 1), (1, COMMITTED), (0, COMMITTED)] {
+                let row = format!("{behind:?}, seed {seed}, {failed} failed, cut at {cut_at}");
+                // Segments a few hundred writes fill, and a walk of milliseconds.
+                let (pace, segment_bytes) = (4_000_000, 128 << 10);
+                let quick = Shape { pace, segment_bytes, ..Shape::everysec(seed) };
+                let quick = DurableScenario { ckpt_interval_bytes: 0, ..quick.scenario() };
+                let (mut rig, mut client, mut model) = Rig::loaded(quick);
+                let unit = rig.freeable(&mut client, &mut model);
+                rig.fs.arm(|faults| match behind {
+                    Behind::Stage => faults.fail_stage_syncs = failed,
+                    Behind::ShardDir => faults.fail_shard_barriers = failed,
+                });
+                rig.ok(&mut client, &[b"INF.CKPT"]);
+                let stands = |rig: &Rig| {
+                    if rig.published() < COMMITTED {
+                        let now = rig.unit();
+                        assert!(unit.is_subset(&now), "{row}: the old unit lost a file");
+                    }
+                };
+                let met = rig.ends_in(ENDS_IN, |rig| {
+                    stands(rig);
+                    rig.fs.spent() && rig.stats().manifests_aborted == u64::from(failed)
+                });
+                let aborted = rig.stats().manifests_aborted;
+                let read = (rig.published(), aborted, rig.fs.armed());
+                assert!(met, "VACUOUS failed-manifest-barrier: {row}: {read:?}");
+                if cut_at == COMMITTED {
+                    let committed = rig.ends_in(ENDS_IN, |rig| {
+                        stands(rig);
+                        rig.published() == COMMITTED
+                    });
+                    assert!(committed, "{row}: no commit");
+                    assert!(!rig.ends_in(SETTLED, |_| false));
+                    assert!(!unit.is_subset(&rig.unit()), "VACUOUS freed: {row}");
+                }
+                assert_eq!(rig.published(), cut_at, "{row}: a failed barrier published");
+                match rig.cut_and_reboot() {
+                    Ok(mut rig) => rig.holds(&model),
+                    Err(refused) => panic!("{row}: the boot refused: {refused}"),
+                }
+            }
+        }
+    }
 }
 
 /// How an attempt ends before its name is durable.

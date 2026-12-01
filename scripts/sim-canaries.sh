@@ -1854,9 +1854,16 @@ ordered_rows=(
   # turn. Planted, it waits for the release in a loop, so a held control
   # thread holds the cell past its stop deadline.
   "inf_canary_stop_waits_worker crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_NO_EXIT:"
+  # A failed barrier of the shard's directory over a MANIFEST's rename is followed by a new
+  # staging, rename and barrier (ADR-0221 D4). Planted, it is believed: the commit frees
+  # what the old MANIFEST names over a rename no barrier covered.
+  "inf_canary_swap_dir_believed crate-test inf-sim lib a_failed_manifest_barrier_is_not_believed ShardDir, seed 0, 1 failed, cut at 1: a failed barrier published"
   # A failed barrier of the `.ick`'s directory is asked no second time (ADR-0221 D4).
   # Planted, it is, and its answer believed: the cut takes the name the first owed.
   "inf_canary_swap_retry_believed crate-test inf-sim lib a_failed_directory_barrier_is_not_believed the boot refused"
+  # The same of the staged MANIFEST's own barrier. Planted, it is believed and the rename
+  # puts bytes the cut takes over the old MANIFEST.
+  "inf_canary_swap_stage_believed crate-test inf-sim lib a_failed_manifest_barrier_is_not_believed Stage, seed 0, 1 failed, cut at 1: the boot refused"
   # ADR-0038 D5: an interned document's reads walk its key table, each entry charged:
   # a lookup's needle once, a yielded key's, a reply's one pass. Planted, the table is
   # walked free, and each charge row of an interned form reads the plain form's count.
