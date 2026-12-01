@@ -15,11 +15,14 @@
 //!   and the one that has none begins nothing and refuses writes.
 //! - **the discovery over a full staging buffer, a checkpoint due**: the begin
 //!   waits, and follows the buffer's seal.
+//! - **a name a refused creation left**: the space back, the cell reopens.
 
 use std::os::fd::RawFd;
 
 use inf_foundation::fault::{FaultSpec, arm, disarm};
 use inf_log::fault::{CKPT_CREATE_FAIL, PREALLOC_NO_SPACE};
+use inf_log::fs::SegmentFs;
+use inf_log::{parse_segment_file_name, segment_file_name};
 use inf_server::CkptTarget;
 
 use super::*;
@@ -162,6 +165,16 @@ impl Leg {
         panic!("VACUOUS exhaustion: no write was refused");
     }
 
+    /// The next segment's name, left as a creation refused past its
+    /// `create_new` leaves it.
+    fn leave_the_next_name(&self) {
+        let log = Path::new("node/shard-0/log");
+        let names = self.life.disk.list_dir(log).expect("the log directory");
+        let last = names.iter().filter_map(|name| parse_segment_file_name(name)).max();
+        let next = log.join(segment_file_name(last.expect("a segment").next()));
+        drop(self.life.disk.create_meta(&next).expect("the name"));
+    }
+
     fn records(&self) -> u64 {
         self.life.stats().records_appended
     }
@@ -277,6 +290,30 @@ fn a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it() {
     for seed in 0..CONTROL_SEEDS {
         through_exhaustion(&shape(seed, b"everysec"));
         through_exhaustion(&shape(seed, b"always"));
+    }
+}
+
+/// The name of the segment whose creation was refused is there, and no frame
+/// under it: with the space back the cell takes it and reopens.
+#[test]
+fn a_name_a_refused_creation_left_does_not_keep_a_cell_closed() {
+    for io_mode in [SegmentIoMode::Buffered, SegmentIoMode::Direct] {
+        let observer = TraceObserver::default();
+        let shape = Shape { io_mode: Some(io_mode), ..shape(0, b"everysec") };
+        let mut leg = Leg::boot(&shape, &observer, b"4kb");
+        leg.close();
+        leg.leave_the_next_name();
+        let before = leg.life.stats();
+        assert!(before.segment_prealloc_failures > 0, "VACUOUS left-name: none was refused");
+        disarm(PREALLOC_NO_SPACE);
+        leg.all_admitted();
+        // The log goes on into the segment of that name.
+        for n in 0..200 {
+            let argv = [b"SET".to_vec(), b"filler".to_vec(), padded("x", n, 2_000)];
+            assert_eq!(leg.call(false, &argv), b"+OK\r\n");
+        }
+        assert!(leg.life.stats().segment_rotations > before.segment_rotations, "{io_mode:?}");
+        leg.checkpoint();
     }
 }
 

@@ -1091,14 +1091,11 @@ impl<F: SegmentFs> DurableCell<F> {
                 }
             }
             Ok((_report, None)) => {}
-            Err(err) => {
-                // ENOSPC discipline (S02): surfaced before any write needs
-                // the space; `admit` refuses from here on (ADR-0221 D3).
-                // Other I/O errors are fail-stop territory.
-                if !self.rotor.space_exhausted() {
-                    self.fail_stop("segment maintain", &err.to_string());
-                }
-            }
+            // A refusal for space is no error: the rotor reports it and
+            // `admit` refuses from there on (ADR-0221 D3). Any other stops
+            // the node, whether or not space is also refused: a cell that
+            // ran on would be closed with nothing left to reopen it.
+            Err(err) => self.fail_stop("segment maintain", &err.to_string()),
         }
         self.zero_fill(cx);
     }

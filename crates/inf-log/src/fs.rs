@@ -710,11 +710,10 @@ impl SegmentFs for StdSegmentFs {
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
     fn create_segment(&self, path: &Path, prealloc_bytes: u64) -> io::Result<Self::File> {
-        let file =
-            std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-        file.set_len(prealloc_bytes)?;
-        file.sync_all()?;
-        Ok(StdSegmentFile(file))
+        create_exclusive(path, 0, |file| {
+            file.set_len(prealloc_bytes)?;
+            file.sync_all()
+        })
     }
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
@@ -723,30 +722,21 @@ impl SegmentFs for StdSegmentFs {
         // blocks the reactor behind any entangled foreign writeback for
         // an unbounded time (M2.5-S01). Durability rides the boot-barrier
         // fdatasyncs the caller registers in the group-commit ledger.
-        let file =
-            std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-        file.set_len(prealloc_bytes)?;
-        Ok(StdSegmentFile(file))
+        create_exclusive(path, 0, |file| file.set_len(prealloc_bytes))
     }
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
     fn create_segment_direct(&self, path: &Path, prealloc_bytes: u64) -> io::Result<Self::File> {
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::OpenOptionsExt;
             // Sparse + unsynced like `create_segment_unsynced`: the zero-
             // fill through the driver allocates the extents and its
             // barrier commits them; the dir entry rides the prealloc dir
             // barrier (ADR-0086 D4).
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_DIRECT)
-                .open(path)?;
-            verify_o_direct(&file, path)?;
-            file.set_len(prealloc_bytes)?;
-            Ok(StdSegmentFile(file))
+            create_exclusive(path, libc::O_DIRECT, |file| {
+                verify_o_direct(file, path)?;
+                file.set_len(prealloc_bytes)
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -786,18 +776,10 @@ impl SegmentFs for StdSegmentFs {
         match mode {
             TierIoMode::Buffered => self.create_segment(path, 0),
             #[cfg(target_os = "linux")]
-            TierIoMode::Direct => {
-                use std::os::unix::fs::OpenOptionsExt;
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(path)?;
-                verify_o_direct(&file, path)?;
-                file.sync_all()?;
-                Ok(StdSegmentFile(file))
-            }
+            TierIoMode::Direct => create_exclusive(path, libc::O_DIRECT, |file| {
+                verify_o_direct(file, path)?;
+                file.sync_all()
+            }),
             #[cfg(not(target_os = "linux"))]
             TierIoMode::Direct => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -831,28 +813,18 @@ impl SegmentFs for StdSegmentFs {
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
     fn create_meta(&self, path: &Path) -> io::Result<Self::File> {
-        let file =
-            std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-        Ok(StdSegmentFile(file))
+        create_exclusive(path, 0, |_| Ok(()))
     }
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
     fn create_meta_direct(&self, path: &Path) -> io::Result<Self::File> {
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::OpenOptionsExt;
             // No preallocation: plain `O_DIRECT` writes allocate as they
             // go and the terminal fdatasync commits the metadata once
             // (the FUA-on-unwritten-extent trap is an `O_DSYNC` trap;
             // the checkpoint has no per-write barrier — ADR-0088 D3).
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_DIRECT)
-                .open(path)?;
-            verify_o_direct(&file, path)?;
-            Ok(StdSegmentFile(file))
+            create_exclusive(path, libc::O_DIRECT, |file| verify_o_direct(file, path))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -887,6 +859,38 @@ impl SegmentFs for StdSegmentFs {
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         #[allow(clippy::disallowed_methods, reason = "fs-seam: injected SegmentFs real backend")]
         std::fs::remove_file(path)
+    }
+}
+
+/// Creates `path`, which must not exist, with the open flags `flags`, and
+/// runs the creation's later steps on it. A step that fails takes the name
+/// back, so a creation that answers an error leaves no file: a later one of
+/// the same name would be refused by its own residue. Where the name cannot
+/// be taken back the step's error still stands, and the caller owns what is
+/// there.
+#[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
+fn create_exclusive(
+    path: &Path,
+    flags: i32,
+    steps: impl FnOnce(&std::fs::File) -> io::Result<()>,
+) -> io::Result<StdSegmentFile> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, flags);
+    #[cfg(not(unix))]
+    let _ = flags;
+    let file = options.open(path)?;
+    match steps(&file) {
+        Ok(()) => Ok(StdSegmentFile(file)),
+        Err(err) => {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "fs-seam: injected SegmentFs real backend"
+            )]
+            let _ = std::fs::remove_file(path);
+            Err(err)
+        }
     }
 }
 

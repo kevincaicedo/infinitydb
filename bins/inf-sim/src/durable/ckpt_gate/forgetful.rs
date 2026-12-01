@@ -34,6 +34,8 @@ pub(super) struct Faults {
     refuse_opens: u32,
     fail_barriers: u32,
     refuse_renames: u32,
+    /// Every creation of a log segment answers this errno.
+    refuse_segments: Option<i32>,
     /// This directory's barriers are kept in the device's queue: each is
     /// asked of a file of [`HELD`] instead, whose syncs the leg's hold names,
     /// so the directory's names stay its own to lose.
@@ -91,6 +93,12 @@ impl ForgetfulDirFs {
     /// Nothing armed is left to fire.
     fn spent(&self) -> bool {
         self.armed() == 0
+    }
+
+    /// A log segment's creation, refused where it is armed to be.
+    fn segment(&self) -> io::Result<()> {
+        let refused = self.faults.borrow().refuse_segments;
+        refused.map_or(Ok(()), |errno| Err(io::Error::from_raw_os_error(errno)))
     }
 
     /// The cut's own part: the names a failed barrier owed, gone.
@@ -199,10 +207,12 @@ impl SegmentFs for ForgetfulDirFs {
     }
 
     fn create_segment_unsynced(&self, path: &Path, bytes: u64) -> io::Result<ForgetfulFile> {
+        self.segment()?;
         self.disk.create_segment_unsynced(path, bytes).map(ForgetfulFile::Disk)
     }
 
     fn create_segment_direct(&self, path: &Path, bytes: u64) -> io::Result<ForgetfulFile> {
+        self.segment()?;
         self.disk.create_segment_direct(path, bytes).map(ForgetfulFile::Disk)
     }
 
@@ -698,4 +708,41 @@ fn an_ended_attempts_request_and_interval_are_one_commits() {
             rig.cut_and_reboot().expect("booted").holds(&model);
         }
     }
+}
+
+/// Set in the child process of the test below, which the fail-stop ends.
+const REFUSED_CHILD: &str = "INF_SIM_REFUSED_SEGMENT_CHILD";
+
+/// The child: a cell closed for space, its next creations refused for a
+/// descriptor.
+fn closed_then_refused() {
+    let (mut rig, mut client, _) = Rig::loaded(scenario(0, 0));
+    rig.fs.arm(|faults| faults.refuse_segments = Some(28)); // ENOSPC
+    let closed = (0..STEPS_MAX as usize).any(|n| {
+        let reply = rig.call(&mut client, &[b"SET", b"filler", &padded("x", n, 2_000)]);
+        String::from_utf8_lossy(&reply).contains("NOSPACE")
+    });
+    assert!(closed, "VACUOUS exhaustion: no write was refused");
+    rig.fs.arm(|faults| faults.refuse_segments = Some(24)); // EMFILE
+    rig.ends_in(Nanos(1_000_000_000), |_| false);
+    panic!("a closed cell ran on over a creation refused EMFILE");
+}
+
+/// While space is refused a creation refused for anything else stops the
+/// node, as it does with space to be had: only a refusal for space ends when
+/// space returns.
+#[test]
+fn a_closed_cell_stops_at_an_error_space_does_not_cure() {
+    if std::env::var_os(REFUSED_CHILD).is_some() {
+        return closed_then_refused();
+    }
+    let test = "durable::ckpt_gate::forgetful::a_closed_cell_stops_at_an_error_space_does_not_cure";
+    let child = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(REFUSED_CHILD, "1")
+        .output()
+        .expect("the child");
+    let told = String::from_utf8_lossy(&child.stderr);
+    assert_eq!(child.status.code(), Some(inf_server::EXIT_DURABLE_FAILSTOP), "{told}");
+    assert!(told.contains("durable-path segment maintain failed (fail-stop)"), "{told}");
 }
