@@ -59,6 +59,7 @@ use super::{
 };
 
 mod forgetful;
+mod holds;
 mod listed;
 mod oversized;
 mod raised;
@@ -140,6 +141,8 @@ struct Shape {
     pipeline: usize,
     /// The log's barriers held, from where; `None` holds none.
     hold: Option<Hold>,
+    /// What the leg's scenario takes over the shape's.
+    tune: fn(DurableScenario) -> DurableScenario,
 }
 
 impl Shape {
@@ -156,6 +159,7 @@ impl Shape {
             io_mode: None,
             pipeline: 1,
             hold: None,
+            tune: |scenario| scenario,
         }
     }
 
@@ -175,7 +179,7 @@ impl Shape {
 
     fn scenario(&self) -> DurableScenario {
         let durable = DurableScenario::m2_durable(self.seed);
-        DurableScenario {
+        (self.tune)(DurableScenario {
             cells: 1,
             segment_bytes: self.segment_bytes,
             io_mode: self.io_mode.unwrap_or(durable.io_mode),
@@ -186,7 +190,7 @@ impl Shape {
             ckpt_section_bound: None,
             stall: Some(m2_stall_config()),
             ..durable
-        }
+        })
     }
 }
 
