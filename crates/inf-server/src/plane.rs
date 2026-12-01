@@ -2394,8 +2394,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// How far this cell's delivery lists stand from its connections
     /// (ADR-0218 A2), read whole between two iterations: the lists whose
     /// number is not their uncounted members', each connection's names out of
-    /// their list or reserved set, and the members no connection's context
-    /// names. 0 always.
+    /// their list or reserved set, and the connections' members their
+    /// contexts do not name. A member whose connection is gone counts as
+    /// none: an uncounted member of its list, no connection's. 0 always.
     pub fn pubsub_receiver_drift_for_sim(&self) -> usize {
         let mut conns = self.shared.conns.borrow_mut();
         let registry = self.shared.pubsub.borrow();
@@ -2408,8 +2409,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             received += confirmed;
             reserved += reserving;
         });
-        let (listed, held) = registry.members();
+        let (listed, held) = registry.members(|key| conns.get_mut(key).is_some());
         drift + listed.abs_diff(received) + held.abs_diff(reserved)
+    }
+
+    /// `channel`'s delivery list between two iterations: its members, and how
+    /// many of them no `PUBLISH` counts. The simulator's engagement counters
+    /// read it.
+    pub fn pubsub_list_for_sim(&self, channel: &[u8]) -> (usize, u32) {
+        self.shared.pubsub.borrow().list(channel)
     }
 
     /// Drains active expiry at a frozen `now`, ignoring slice budgets,

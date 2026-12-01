@@ -372,7 +372,7 @@ fn a_half_closed_subscriber_is_not_counted() {
             rig.freeze(OWNER, false);
             settle(&mut rig);
             assert_eq!(half_closed(&rig, NEAR), usize::from(ends), "engagement: {leg}");
-            let members = rig.cells[NEAR].plane.shared.pubsub.borrow().members();
+            let members = rig.cells[NEAR].plane.shared.pubsub.borrow().members(|_| true);
             assert_eq!(members, (1, 0), "engagement: the list holds the subscriber: {leg}");
             let want = i64::from(!ends);
             let read = counts(&mut rig, &mut asker, &ch);
@@ -416,7 +416,7 @@ fn a_mass_close_leaves_the_one_that_stands() {
         }
     }
     settle(&mut rig);
-    let members = |rig: &Rig| rig.cells[NEAR].plane.shared.pubsub.borrow().members().0;
+    let members = |rig: &Rig| rig.cells[NEAR].plane.shared.pubsub.borrow().members(|_| true).0;
     assert_eq!(members(&rig), CLOSERS + 2, "engagement: every subscription stands");
     rig.freeze(OWNER, true);
     late.send(&rig, &[&[b"GET", &key], &[b"UNSUBSCRIBE"]]);
@@ -619,7 +619,7 @@ fn every_end_of_a_subscription_keeps_its_lists_number() {
         rig.hold_sends(NEAR, a.fd, false);
         rounds_without_drift(&mut rig, SETTLE_ROUNDS, &leg);
         assert!(rig.closed(NEAR).contains(&a.fd), "engagement: {leg} closed");
-        let members = rig.cells[NEAR].plane.shared.pubsub.borrow().members();
+        let members = rig.cells[NEAR].plane.shared.pubsub.borrow().members(|_| true);
         assert_eq!(members, (2, 0), "the other subscriber alone: {leg}");
         assert!(bytes(&rig) > 0);
         exchange(&mut rig, &mut other, &[&[b"UNSUBSCRIBE"], &[b"PUNSUBSCRIBE"]]);

@@ -711,12 +711,21 @@ impl<K: Copy + Eq> PubSubCell<K> {
         lists.into_iter().flat_map(BTreeMap::values).filter(|list| drifted(list)).count()
     }
 
-    /// The members of every delivery list, and those of every reserved set.
-    pub(crate) fn members(&self) -> (usize, usize) {
+    /// The members of every delivery list that `stands` answers true for, and
+    /// those of every reserved set.
+    pub(crate) fn members(&self, mut stands: impl FnMut(K) -> bool) -> (usize, usize) {
         let kinds = [&self.channel_names, &self.pattern_names];
+        let mut standing = |conns: &[K]| conns.iter().filter(|conn| stands(**conn)).count();
         let received = kinds.iter().flat_map(|names| names.receiving.values());
+        let received = received.map(|list| standing(&list.conns)).sum();
         let reserved = kinds.iter().flat_map(|names| names.reserved.values());
-        (received.map(|list| list.conns.len()).sum(), reserved.map(Vec::len).sum())
+        (received, reserved.map(|conns| standing(conns)).sum())
+    }
+
+    /// `channel`'s delivery list: its members, and its number.
+    pub(crate) fn list(&self, channel: &[u8]) -> (usize, u32) {
+        let list = self.channel_names.receiving.get(channel);
+        list.map_or((0, 0), |list| (list.conns.len(), list.uncounted))
     }
 
     /// Whether `name`'s delivery list, and whether its reserved set, holds

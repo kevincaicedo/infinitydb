@@ -1514,10 +1514,11 @@ ordered_rows=(
   # of stream leaves it (too low), a commit joins every member counted (too low), and a removal
   # takes an uncounted member out as a counted one (too high). Each is read at the wire too, where
   # the debug recompute is compiled out: NUMSUB counts a half-closed subscriber, a late one, or
-  # answers no count at all.
+  # answers no count at all. The simulator's hook reads the first and the last between iterations.
   "inf_canary_numsub_close_stays_counted crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
   "inf_canary_numsub_close_stays_counted crate-test inf-server lib a_half_closed_subscriber_is_not_counted numsub-closed"
   "inf_canary_numsub_close_stays_counted crate-test inf-server lib a_mass_close_leaves_the_one_that_stands numsub-mass"
+  "inf_canary_numsub_close_stays_counted m45-push-order numsub.drift"
   "inf_canary_numsub_commit_ignores_slot crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
   "inf_canary_numsub_commit_ignores_slot crate-test inf-server lib a_half_closed_subscriber_is_not_counted numsub-closed: subscribed late: true"
   # A reservation is no subscriber (ADR-0218 A2). Planted, its name's reserved set is counted.
@@ -1527,6 +1528,7 @@ ordered_rows=(
   "inf_canary_numsub_failed_leg_is_zero crate-test inf-server lib reply_outcome_numsub_leg_that_is_not_its_counts_is_the_reply failed-leg-counted"
   "inf_canary_numsub_leave_ignores_side crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
   "inf_canary_numsub_leave_ignores_side crate-test inf-server lib a_mass_close_leaves_the_one_that_stands numsub-mass"
+  "inf_canary_numsub_leave_ignores_side m45-push-order numsub.drift"
   # A leg holds 64 names. Planted, it holds a whole command's, and five rounds are fewer.
   "inf_canary_numsub_leg_whole_command crate-test inf-server lib names_past_a_legs_limits_are_asked_in_rounds numsub-leg-unbounded"
   # A half-closed asker's own subscription counts for it, as its own `PUBLISH` counts it. Planted,
@@ -1539,7 +1541,9 @@ ordered_rows=(
   "inf_canary_numsub_owner_flags crate-test inf-server lib a_second_subscriber_is_counted_while_its_cells_delta_waits numsub-second-missed"
   "inf_canary_numsub_owner_flags crate-test inf-server lib an_unsubscribed_name_is_not_counted_while_its_delta_waits numsub-ended-counted"
   "inf_canary_numsub_owner_flags crate-test inf-server lib every_cell_is_asked_for_its_count numsub-cells"
+  "inf_canary_numsub_owner_flags m45-push-order numsub.bounds"
   "inf_canary_numsub_skips_a_cell crate-test inf-server lib every_cell_is_asked_for_its_count numsub-cells"
+  "inf_canary_numsub_skips_a_cell m45-push-order numsub.bounds"
   # The owner pump is one task of its cell, made at plane start before the cell serves; its
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and
   # the class refuses it there.
