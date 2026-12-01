@@ -2130,6 +2130,8 @@ struct PushOrderFold {
     pair: u64,
     uncounted: u64,
     uncounted_left: u64,
+    quit: u64,
+    killed: u64,
 }
 
 impl Fold for PushOrderFold {
@@ -2149,28 +2151,32 @@ impl Fold for PushOrderFold {
         self.pair += report.reached.numsub_pair;
         self.uncounted += report.reached.uncounted_held;
         self.uncounted_left += report.reached.uncounted_left;
+        self.quit += report.reached.quit;
+        self.killed += report.reached.killed;
     }
 
     fn coverage(&self) -> String {
         let Self { holds, skips, reach, ahead, own, missed, excluded, stalled, .. } = self;
-        let Self { spread, exact, pair, uncounted, uncounted_left, .. } = self;
+        let Self { spread, exact, pair, uncounted, uncounted_left, quit, killed, .. } = self;
         format!(
             "{holds} barrier holds, {skips} reserved skips, {reach} publishes judged to reach, \
              {ahead} pushes ahead of a reply, {own} own frames, {missed} unsubscriptions missed, \
              {stalled} delta steps stalled, {excluded} publishes excluded_c46; NUMSUB counts: \
              {spread} between two bounds, {exact} exact, {pair} over a cell's pair; an uncounted \
-             member held in {uncounted} iterations, {uncounted_left} left another"
+             member held in {uncounted} iterations, {uncounted_left} left another; {quit} \
+             subscribers quit, {killed} killed"
         )
     }
 
     fn manifest_tail(&self) -> String {
         let Self { holds, skips, reach, ahead, own, missed, excluded, stalled, .. } = self;
-        let Self { spread, exact, pair, uncounted, uncounted_left, .. } = self;
+        let Self { spread, exact, pair, uncounted, uncounted_left, quit, killed, .. } = self;
         format!(
             "holds={holds} skips={skips} reach_judged={reach} ahead={ahead} own={own} \
              unsub_missed={missed} deltas_stalled={stalled} excluded_c46={excluded} \
              numsub_spread={spread} numsub_exact={exact} numsub_pair={pair} \
-             uncounted_held={uncounted} uncounted_left={uncounted_left}"
+             uncounted_held={uncounted} uncounted_left={uncounted_left} quit={quit} \
+             killed={killed}"
         )
     }
 
