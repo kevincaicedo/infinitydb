@@ -16,11 +16,14 @@
 //! lengths, sharing a run, and one value under many documents; and the
 //! overhead per entry, total bytes less the key's own, at every key shape
 //! the memory gate binds. A row whose keys pass what the heap can address
-//! ends at the heap's refusal and prints the entries it reached.
+//! ends at the heap's refusal and prints the entries it reached. How full
+//! the leaves are depends on the order pairs arrive in, so the `orders`
+//! family reads the same shapes by it.
 //!
 //! Run: `taskset -c 4 cargo bench -p inf-store --bench ordered`
 //! Size override: `ORDERED_BENCH_N=1000000` (default 10M — the AC shape).
-//! Row families: `ORDERED_BENCH_ROWS=fixed,var,memory` (default all).
+//! Row families: `ORDERED_BENCH_ROWS=fixed,var,memory,orders` (default all
+//! but `orders`).
 //! Artifact: 3–5 replicates recorded under `.artifacts/m4.5/s01/`.
 
 use std::hint::black_box;
@@ -234,6 +237,57 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// The order a fill's pairs arrive in.
+#[derive(Clone, Copy, PartialEq)]
+enum Order {
+    /// Ordinals in turn: values in random order, each value's documents one
+    /// after another.
+    Arrival,
+    /// Keys ascending.
+    Key,
+    /// Pairs of value and document in random order.
+    Shuffled,
+    /// One document a value, in turn over the values.
+    Rounds,
+}
+
+impl Order {
+    fn name(self) -> &'static str {
+        match self {
+            Order::Arrival => "arrival",
+            Order::Key => "key",
+            Order::Shuffled => "shuffled",
+            Order::Rounds => "rounds",
+        }
+    }
+
+    /// The ordinal of the pair that arrives `at`-th of `n`.
+    fn ordinal(self, at: u64, n: u64, each: u64) -> u64 {
+        match self {
+            Order::Arrival | Order::Key => at,
+            Order::Shuffled => permuted(at, n),
+            Order::Rounds => (at % (n / each)) * each + at / (n / each),
+        }
+    }
+}
+
+/// A permutation of `0..n`: mixing steps over `n`'s bits, walked until it is
+/// back inside.
+fn permuted(at: u64, n: u64) -> u64 {
+    let bits = u64::BITS - (n - 1).leading_zeros();
+    let mask = (1u64 << bits) - 1;
+    let mut x = at;
+    loop {
+        for multiplier in [0xBF58_476D_1CE4_E5B9u64, 0x94D0_49BB_1331_11EB, 0x9E37_79B9_7F4A_7C15] {
+            x ^= x >> (bits / 2 + 1);
+            x = x.wrapping_mul(multiplier) & mask;
+        }
+        if x < n {
+            return x;
+        }
+    }
+}
+
 /// Keys are made untimed, this many at a time.
 const KEY_BATCH: u64 = 4096;
 
@@ -357,6 +411,54 @@ fn bench_probe_var<const F: usize>(
 fn overhead_row<const F: usize>(n: u64, shape: Shape) {
     let mut map: OrderedMap<VarKey, F> = OrderedMap::new();
     let (held, _) = fill_var(&mut map, n, shape);
+    print_overhead(&map, held, shape, "");
+}
+
+/// `row=overhead` of one shape by the order its pairs arrive in. A
+/// document's ref is a hash of its key: `hashed`; `ordinal` refs ascend with
+/// the documents instead. A fill the heap refuses is made again at fewer
+/// values, so that each has its documents.
+fn order_row<const F: usize>(n: u64, shape: Shape, order: Order, hashed: bool) {
+    let each = match shape {
+        Shape::Documents { each, .. } => each,
+        Shape::Length(_) | Shape::Shared { .. } | Shape::Mixed => 1,
+    };
+    let mut count = n - n % each;
+    loop {
+        let mut map: OrderedMap<VarKey, F> = OrderedMap::new();
+        let mut key = Vec::new();
+        let filled = (0..count).take_while(|at| {
+            let i = order.ordinal(*at, count, each);
+            shape.key(i, &mut key);
+            if order == Order::Key {
+                key[..8].copy_from_slice(&i.to_be_bytes());
+            }
+            let pk_ref = PkRef::from_key_hash(if hashed { mix(i ^ 0xBEEF_0006) } else { i });
+            match map.insert(&key, pk_ref) {
+                Ok(inserted) => {
+                    assert!(inserted, "every pair is its own");
+                    true
+                }
+                Err(OrderedMapError::HeapFull) => false,
+                Err(other) => panic!("the fill was refused: {other:?}"),
+            }
+        });
+        let held = filled.count() as u64;
+        if held == count || each == 1 {
+            let refs = if hashed { "hashed" } else { "ordinal" };
+            let order = format!("order={} refs={refs} ", order.name());
+            return print_overhead(&map, held, shape, &order);
+        }
+        count = held - held % each - each * (held / each / 512);
+    }
+}
+
+fn print_overhead<const F: usize>(
+    map: &OrderedMap<VarKey, F>,
+    held: u64,
+    shape: Shape,
+    order: &str,
+) {
     let mut key = Vec::new();
     let key_bytes: u64 = (0..held)
         .map(|i| {
@@ -367,8 +469,8 @@ fn overhead_row<const F: usize>(n: u64, shape: Shape) {
     let memory = map.memory();
     let each = |bytes: u64| bytes as f64 / held as f64;
     println!(
-        "row=overhead scheme=var fanout={F} corpus={} entries={held} leaf={:.2} internal={:.2} \
-         heap={:.2} slack={:.2} key={:.2} total={:.2} overhead={:.2}",
+        "row=overhead scheme=var fanout={F} corpus={} {order}entries={held} leaf={:.2} \
+         internal={:.2} heap={:.2} slack={:.2} key={:.2} total={:.2} overhead={:.2}",
         shape.name(),
         each(memory.leaf_bytes),
         each(memory.internal_bytes),
@@ -406,6 +508,22 @@ fn memory_rows(n: usize) {
     overhead_row::<32>(n as u64, Shape::Mixed);
 }
 
+fn order_rows(n: u64) {
+    for order in [Order::Arrival, Order::Key] {
+        order_row::<32>(n, Shape::Length(16), order, false);
+    }
+    for length in [13, 73, 137, 925, 1017] {
+        order_row::<32>(n, Shape::Length(length), Order::Arrival, false);
+    }
+    for length in [73, 1017] {
+        for order in [Order::Shuffled, Order::Arrival, Order::Rounds] {
+            for hashed in [false, true] {
+                order_row::<32>(n, Shape::Documents { length, each: 64 }, order, hashed);
+            }
+        }
+    }
+}
+
 fn main() {
     let n = entry_count();
     let rows = std::env::var("ORDERED_BENCH_ROWS").unwrap_or_else(|_| "fixed,var,memory".into());
@@ -428,5 +546,8 @@ fn main() {
     }
     if wants("memory") {
         memory_rows(n);
+    }
+    if wants("orders") {
+        order_rows(n as u64);
     }
 }
