@@ -59,6 +59,7 @@ fn build_fixed<const F: usize>(n: usize, sequential: bool) -> (OrderedMap<Fixed8
         }
     }
     let per_insert = started.elapsed().as_nanos() as f64 / n as f64;
+    assert_eq!(keys.len(), n, "every insert applied");
     let corpus = if sequential { "sequential" } else { "random" };
     println!("row=insert scheme=fixed8 fanout={F} corpus={corpus} n={n} ns_per_op={per_insert:.3}");
     (map, keys)
