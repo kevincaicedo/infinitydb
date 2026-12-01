@@ -51,7 +51,7 @@ docker run --rm -p 127.0.0.1:6379:6379 \
 `-p 127.0.0.1:6379:6379` publishes the port on the host's loopback
 interface only; publish it more widely only on a trusted network.
 
-That node keeps its data in memory. A durable one needs a volume or a host
+That node keeps its data in memory. A durable one takes a volume or a host
 directory at its data directory:
 
 ```bash
@@ -60,9 +60,8 @@ docker run --rm -p 127.0.0.1:6379:6379 -v infinitydb-data:/data \
   ghcr.io/kevincaicedo/infinitydb:<version> --data-dir /data
 ```
 
-A data directory in the container's own layer (overlayfs) is refused with an
-error that says so, exit 1, and so is a volume whose host directory is itself
-on overlayfs (an overlayroot host): mount a real file system there. See
+A data directory on overlayfs, which a container's own layer can be, is
+refused with an error that says so, exit 1. See
 [A start after a crash or a kill](#a-start-after-a-crash-or-a-kill).
 
 The `deploy/seccomp/infinitydb-seccomp.json` profile ships in this repository.
@@ -202,23 +201,27 @@ move on any boot.
 
 A process that is killed frees its locks while writes it gave the kernel may
 still be on their way to the disk. So a start owns its data directory only
-when it holds two locks (ADR-0222): `LOCK`, which a living node holds and a
-second node is refused by at once, and a lock on the directory itself, which
-the kernel frees when the dead node's last write has ended. A start waits for
-the second, then reads the log.
+when it holds two locks (ADR-0222): `LOCK`, which a node holds until its
+process has ended and a second start is refused by at once, and a lock on the
+directory itself, which the kernel frees when the dead node's last write has
+ended. A start waits for the second, then reads the log.
 
 - **The wait.** Nothing after a clean stop, unless a write was still in flight
   at it. After a kill, until the dead node's last writes have landed; one line
   opens the wait and one ends it with its milliseconds. `SIGTERM` or `SIGINT`
   in the wait is served at once, exit 0, with nothing changed.
 - **The bound.** After 60 s the start gives up with an error, exit 1, having
-  read and changed nothing; start it again (a supervisor does). No flag moves
-  the 60 s. A disk that drains slowly can need a second start.
+  read and changed nothing. Of the starts that end with status 1 this is the
+  one to retry: start it again, or have the supervisor do it. A unit with
+  `Restart=no` does not, so there the node stays down until it is started by
+  hand. No flag moves the 60 s. A disk that drains slowly can need a second
+  start.
 - **Another program's lock.** A lock on the directory asks for nothing but
   permission to open it, so any account that can read the data directory can
   make each start wait, and refuse it, for as long as it holds one: a script's
-  `flock <data-dir>` does. Both lines name the holder where the kernel shows it
-  (not across a container's wall). Deleting `LOCK` does not end it. End the
+  `flock <data-dir>` does. The line that opens the wait and the error at 60 s
+  name the holder where the kernel shows one; where it shows none they say
+  so. Deleting `LOCK` does not end it. End the
   holder, or `chmod 0700` the directory and end it; a directory the server
   creates gets the usual mode (0755 under umask 022).
 - **The directory's path.** A start whose path stops naming the directory it
@@ -228,12 +231,12 @@ the second, then reads the log.
 What this rests on, and what is outside it:
 
 - It holds for a **process kill** on a file system whose locks are its files'
-  own, for a directory whose last owner was this build. ext4 and tmpfs are
-  tested. A **power cut** is outside it.
+  own, for a directory whose last owner was this build. ext4 is tested; tmpfs
+  and others are not. A **power cut** is outside it.
 - **overlayfs is refused** (above). FUSE, NFS and a type the server does not
-  know start with one line, and nothing is claimed there: a FUSE daemon holds
-  writes of its own, and on NFS a killed process's direct write can go on
-  after its `LOCK` is free. macOS is not claimed.
+  know start with one line, and nothing is claimed there: FUSE's daemon holds
+  the writes, and on NFS a free `LOCK` is no proof that they have ended (both
+  read in the kernel's source, not run). macOS is not claimed.
 - **An older build.** One that does not take the directory's lock, run last or
   between two starts of this one, neither waits nor is waited for: its late
   writes may land over this one's.
