@@ -190,6 +190,36 @@ fn a_list_is_durable_where_it_is_staged() {
     assert!(engaged > 0, "VACUOUS landed-after-staging: no name landed behind the staged list");
 }
 
+/// The sweeps' own reading of a staged list, planted: no sweep leaves a listed
+/// segment's name owed at a staging, so a MANIFEST that names one is staged by
+/// hand while the swap is open.
+#[test]
+fn a_sweeps_reading_of_a_staged_list_is_red() {
+    let (mut life, mut client, _storm, _log) =
+        loaded(&Shape::everysec(0), &TraceObserver::default());
+    // A report to push to: one clean run's.
+    let mut report = super::super::run_durable_scenario(&DurableScenario::m2_durable(0));
+    assert!(report.violations.is_empty());
+    let mut oracle = commit::CommitOracle::new(0, 1);
+    oracle.sample(&life.node, &life.disk, &mut report);
+    let footers = life.footers();
+    client.send(&mut life.node, &[b"INF.CKPT"]);
+    while life.footers() == footers {
+        life.step();
+        oracle.sample(&life.node, &life.disk, &mut report);
+    }
+    assert!(report.violations.is_empty(), "nothing is staged yet");
+    let shard = PathBuf::from("node").join("shard-0");
+    let mut named = read_manifest(&life.disk, &shard).expect("MANIFEST").expect("a MANIFEST");
+    named.segments.push(SegmentId(9_999));
+    inf_log::meta::write_meta(&life.disk, &shard, &named.encode()).expect("an envelope");
+    let staged = shard.join(inf_log::manifest::MANIFEST_STAGING_FILE);
+    life.disk.rename(&shard.join("META"), &staged).expect("staged");
+    oracle.sample(&life.node, &life.disk, &mut report);
+    let red = report.violations.iter().filter(|what| what.contains("ckpt-staged-owed")).count();
+    assert_eq!(red, 1, "VACUOUS staged-reading: {:?}", report.violations);
+}
+
 /// The other directory alone: the log's names are durable and the `.ick`'s is
 /// owed. The swap stages nothing for it, and a cut leaves the old unit whole.
 #[test]
