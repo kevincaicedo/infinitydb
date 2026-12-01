@@ -596,13 +596,7 @@ fn a_reset_inside_the_window_leaves_no_subscriber() {
         rig.freeze(OWNER, false);
         rig.rounds(SETTLE_ROUNDS);
         assert_eq!(a.taken(&rig), "", "behind a GET: {behind_get}");
-        let none = exchange(
-            &mut rig,
-            &mut other,
-            &[&[b"PUBSUB", b"NUMSUB", &ch], &[b"PUBLISH", &ch, b"late"]],
-        );
-        assert_eq!(none, format!("*2\r\n{}:0\r\n:0\r\n", bulk(&ch)), "behind a GET: {behind_get}");
-        assert_eq!(pubsub_bytes(&rig), 0, "behind a GET: {behind_get}");
+        assert_unsubscribed(&mut rig, &mut other, &ch, &format!("behind a GET: {behind_get}"));
     }
 }
 
@@ -800,10 +794,13 @@ fn a_vacant_slots_reservation_ends_at_its_confirm_step() {
     assert_eq!(registry.state_bytes(), standing_bytes, "the reservation is released");
 }
 
-/// Nothing of `ch` stands once its subscriber has gone: another cell's client counts none.
+/// Nothing of `ch` stands once its subscriber has gone: to another cell's client no cell counts
+/// one, the owner's structure lists it no more (its last 1→0 applied), and a publish meets none.
 fn assert_unsubscribed(rig: &mut Rig, other: &mut Client, ch: &[u8], leg: &str) {
-    let read = exchange(rig, other, &[&[b"PUBSUB", b"NUMSUB", ch], &[b"PUBLISH", ch, b"late"]]);
-    assert_eq!(read, format!("*2\r\n{}:0\r\n:0\r\n", bulk(ch)), "{leg}");
+    let numsub: &[&[u8]] = &[b"PUBSUB", b"NUMSUB", ch];
+    let channels: &[&[u8]] = &[b"PUBSUB", b"CHANNELS", ch];
+    let read = exchange(rig, other, &[numsub, channels, &[b"PUBLISH", ch, b"late"]]);
+    assert_eq!(read, format!("*2\r\n{}:0\r\n*0\r\n:0\r\n", bulk(ch)), "{leg}");
     assert_eq!(pubsub_bytes(rig), 0, "{leg}");
 }
 
