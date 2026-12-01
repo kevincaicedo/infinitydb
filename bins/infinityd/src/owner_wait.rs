@@ -65,7 +65,8 @@ fn own(
     ));
     loop {
         // The stop first: a lock that frees at the same poll starts no node.
-        if stop.load(Ordering::Acquire) {
+        // Canary: a stop requested in the wait is not served in it.
+        if stop.load(Ordering::Acquire) && !cfg!(inf_canary_stop_ignored_in_wait) {
             return Ok(Waited::Stopped);
         }
         if let TryHold::Owned(hold) = lock.try_hold()? {

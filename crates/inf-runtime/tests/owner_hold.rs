@@ -100,7 +100,8 @@ fn a_ring_the_kernel_refuses_the_hold_of_is_no_driver() {
     let ring = unsafe { BorrowedFd::borrow_raw(other.as_raw_fd()) };
     let ring = File::from(ring.try_clone_to_owned().expect("a duplicate"));
     let refused = try_pinned(OwnerHold::raw(Some((ring, named))));
-    assert_eq!(refused.err().and_then(|err| err.raw_os_error()), Some(libc::EBADF));
+    let errno = refused.err().and_then(|err| err.raw_os_error());
+    assert_eq!(errno, Some(libc::EBADF), "a refused registration is no driver");
 }
 
 #[test]

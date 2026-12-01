@@ -475,7 +475,29 @@ impl UringDriver {
         let directory = hold.descriptor().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "a ring's hold is over no directory")
         })?;
-        driver.ring.submitter().register_files(&[directory])?;
+        // Canaries: this ring holds nothing, the node's third ring holds
+        // nothing, or the ring holds another open description's lock.
+        #[cfg(inf_canary_one_cell_unpinned)]
+        let holds = {
+            static RINGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            RINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) != 2
+        };
+        #[cfg(not(inf_canary_one_cell_unpinned))]
+        let holds = !cfg!(inf_canary_ring_unpinned);
+        #[cfg(inf_canary_pin_other_descriptor)]
+        let (_other, directory) = {
+            let named = Pinned::over(&hold);
+            let other = crate::hold::open_directory(named.path())?;
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&other);
+            (other, fd)
+        };
+        if holds {
+            let registered = driver.ring.submitter().register_files(&[directory]);
+            // Canary: a ring that does not hold the directory is a driver.
+            if !cfg!(inf_canary_registration_ignored) {
+                registered?;
+            }
+        }
         driver.pinned = Some(Pinned::over(&hold));
         Ok(driver)
     }
@@ -487,7 +509,8 @@ impl UringDriver {
     }
 
     fn holds_file_op(&self) -> bool {
-        self.file_ops_in_flight() > 0
+        // Canary: the release does not see a write the kernel still has.
+        !cfg!(inf_canary_release_early) && self.file_ops_in_flight() > 0
     }
 
     /// Takes the hold out of the ring's file table. A refused call leaves it
@@ -1392,7 +1415,8 @@ impl HoldsRing for UringDriver {
     }
 
     fn release_hold(&mut self, _seal: &LoopSeal) {
-        if self.pinned.is_none() || self.holds_file_op() {
+        // Canary: a clean stop leaves the hold to the ring's teardown.
+        if cfg!(inf_canary_release_missing) || self.pinned.is_none() || self.holds_file_op() {
             return;
         }
         self.give_hold_back();

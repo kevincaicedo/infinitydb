@@ -213,11 +213,15 @@ impl DataDirLock {
         let io_err = |err: io::Error| DataDirLockError::Io { path: path(), err };
         match self.directory.try_lock() {
             Ok(()) => {}
+            // Canary: a boot owns a directory its last owner's rings still hold.
+            Err(TryLockError::WouldBlock) if cfg!(inf_canary_owner_wait_skipped) => {}
             Err(TryLockError::WouldBlock) => return Ok(TryHold::Busy),
             Err(TryLockError::Error(err)) => return Err(io_err(err)),
         }
         match self.named.still_named().map_err(io_err)? {
             PathNames::Same => {}
+            // Canary: a boot owns a directory its path does not name.
+            PathNames::Another | PathNames::Nothing if cfg!(inf_canary_path_check_skipped) => {}
             names @ (PathNames::Another | PathNames::Nothing) => {
                 return Err(DataDirLockError::DirectoryReplaced { path: path(), names });
             }

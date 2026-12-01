@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 const WAITING: &str = "infinityd: waiting for the data directory's last owner";
-const HANG_BOUND: Duration = Duration::from_secs(60);
+/// Past the wait's own bound of 60 s: a wait that serves no stop is read as its
+/// refusal, not as this bound.
+const HANG_BOUND: Duration = Duration::from_secs(90);
 
 fn scratch(tag: &str) -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -188,7 +190,7 @@ fn every_ring_of_a_node_holds_its_data_directory() {
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    assert_eq!(rings, vec![(1, path); 4]);
+    assert_eq!(rings, vec![(1, path); 4], "every ring of the node holds its directory");
 }
 
 #[test]
@@ -212,7 +214,7 @@ fn a_stop_in_the_wait_exits_zero_and_changes_nothing() {
         boot.says(WAITING);
         boot.signal(signal);
         let (code, text) = boot.exits();
-        assert_eq!(code, Some(0), "{text}");
+        assert_eq!(code, Some(0), "a stop in the wait is served: {text}");
         assert!(text.contains("stop requested while waiting"), "{text}");
         assert_eq!(image(&dir), before);
         drop(ring);
