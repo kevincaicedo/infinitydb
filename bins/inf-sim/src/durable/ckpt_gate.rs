@@ -471,6 +471,8 @@ struct Life {
     clock: Rc<VirtualClock>,
     disk: SimDisk,
     step_ns_max: u64,
+    /// The cell the leg reads: the node's last.
+    watched: usize,
 }
 
 impl Life {
@@ -484,7 +486,9 @@ impl Life {
     ) -> Life {
         let scenario = shape.scenario();
         let node = boot(&scenario, PathBuf::from("node"), &disk, &clock, observer).expect("boot");
-        let mut life = Life { node, rng, clock, disk, step_ns_max: scenario.step_ns_max };
+        let step_ns_max = scenario.step_ns_max;
+        let watched = usize::from(scenario.cells - 1);
+        let mut life = Life { node, rng, clock, disk, step_ns_max, watched };
         life.until("recovery", |life| life.node.ready());
         life
     }
@@ -533,7 +537,7 @@ impl Life {
     }
 
     fn call(&mut self, client: &mut MiniClient, argv: &[&[u8]]) -> Vec<u8> {
-        let Life { node, rng, clock, disk, step_ns_max } = self;
+        let Life { node, rng, clock, disk, step_ns_max, .. } = self;
         let reply = client.call(node, rng, clock, disk, *step_ns_max, argv).expect("call");
         reply.unwrap_or_else(|| panic!("stalled: {argv:?}"))
     }
@@ -567,7 +571,7 @@ impl Life {
     }
 
     fn stats(&self) -> inf_server::DurableStats {
-        self.node.plane(0).durable_stats().expect("the cell's durable plane")
+        self.node.plane(self.watched).durable_stats().expect("the cell's durable plane")
     }
 
     fn footers(&self) -> u64 {

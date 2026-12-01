@@ -10,6 +10,8 @@
 //!   document, tiered inline, blob, shadow and delete run, answers `NOSPACE`
 //!   within ten virtual seconds with nothing staged or applied; the swap ends
 //!   in that time, its truncation frees a segment, and each then writes.
+//!   The same of a cell that owns the keys of another cell's client: each
+//!   write reaches it over the fabric.
 //! - **the checkpoint refused 1, 16 and 64 times, then a cut**: a life stages
 //!   one marker, however many attempts end; each life that has a block begins,
 //!   and the one that has none begins nothing and refuses writes.
@@ -19,11 +21,13 @@
 
 use std::os::fd::RawFd;
 
+use inf_foundation::CellId;
 use inf_foundation::fault::{FaultSpec, arm, disarm};
 use inf_log::fault::{CKPT_CREATE_FAIL, PREALLOC_NO_SPACE};
 use inf_log::fs::SegmentFs;
 use inf_log::{parse_segment_file_name, segment_file_name};
 use inf_server::CkptTarget;
+use inf_store::SlotRouter;
 
 use super::*;
 
@@ -51,7 +55,19 @@ struct Leg {
     life: Life,
     plain: MiniClient,
     tier: MiniClient,
+    /// What each key ends in: the watched cell's hash tag.
+    tag: String,
     _armed: Armed,
+}
+
+/// The hash tag of the last cell's keys, where the client is on another.
+fn tag(cells: u16) -> String {
+    if cells == 1 {
+        return String::new();
+    }
+    let router = SlotRouter::new_contiguous(cells);
+    let owned = |tag: &String| router.is_local(tag.as_bytes(), CellId(cells - 1));
+    (0..10_000).map(|n| format!("{{{n}}}")).find(owned).expect("every owner is reachable")
 }
 
 /// One writer's command, each on a key of its own.
@@ -66,19 +82,20 @@ const WRITERS: [(&str, bool); 8] = [
     ("tiered DEL", true),
 ];
 
-fn command(writer: &str) -> Argv {
+fn command(writer: &str, tag: &str) -> Argv {
+    let key = |name: &str| [name, tag].concat().into_bytes();
     let text = |padding: usize| [b"{\"a\":1}".as_slice(), &vec![b' '; padding]].concat();
     match writer {
-        "SET" => vec![b"SET".to_vec(), b"w:plain".to_vec(), padded("w", 1, 100)],
-        "JSON.SET" => vec![b"JSON.SET".to_vec(), b"w:doc".to_vec(), b"$".to_vec(), text(0)],
+        "SET" => vec![b"SET".to_vec(), key("w:plain"), padded("w", 1, 100)],
+        "JSON.SET" => vec![b"JSON.SET".to_vec(), key("w:doc"), b"$".to_vec(), text(0)],
         "JSON.SET over the ring's estimate" => {
-            vec![b"JSON.SET".to_vec(), b"w:wide".to_vec(), b"$".to_vec(), text(40 << 10)]
+            vec![b"JSON.SET".to_vec(), key("w:wide"), b"$".to_vec(), text(40 << 10)]
         }
-        "tiered SET" => vec![b"SET".to_vec(), b"w:new".to_vec(), padded("w", 2, 100)],
-        "blob SET" => vec![b"SET".to_vec(), b"w:blob".to_vec(), padded("w", 3, 6 << 10)],
-        "shadow SET" => vec![b"SET".to_vec(), b"c:0".to_vec(), padded("w", 4, 100)],
-        "tiered APPEND" => vec![b"APPEND".to_vec(), b"w:app".to_vec(), padded("w", 5, 100)],
-        "tiered DEL" => vec![b"DEL".to_vec(), b"c:1".to_vec()],
+        "tiered SET" => vec![b"SET".to_vec(), key("w:new"), padded("w", 2, 100)],
+        "blob SET" => vec![b"SET".to_vec(), key("w:blob"), padded("w", 3, 6 << 10)],
+        "shadow SET" => vec![b"SET".to_vec(), key("c:0"), padded("w", 4, 100)],
+        "tiered APPEND" => vec![b"APPEND".to_vec(), key("w:app"), padded("w", 5, 100)],
+        "tiered DEL" => vec![b"DEL".to_vec(), key("c:1")],
         other => panic!("no writer {other}"),
     }
 }
@@ -113,12 +130,14 @@ impl Leg {
         ];
         life.ok(&mut setup, tiered);
         let (plain, tier) = clients(&mut life);
-        let mut leg = Leg { life, plain, tier, _armed: Armed };
+        let tag = tag(shape.scenario().cells);
+        let mut leg = Leg { life, plain, tier, tag, _armed: Armed };
         for at in (0..FILL).step_by(MSET_KEYS) {
             let mut argv: Argv = vec![b"MSET".to_vec()];
             for n in at..at + MSET_KEYS {
                 let tag = if at == 0 { "c" } else { "f" };
-                argv.extend([format!("{tag}:{n}").into_bytes(), padded(tag, n, FILL_BYTES)]);
+                let key = format!("{tag}:{n}{}", leg.tag).into_bytes();
+                argv.extend([key, padded(tag, n, FILL_BYTES)]);
             }
             assert_eq!(leg.call(true, &argv), b"+OK\r\n");
         }
@@ -151,12 +170,16 @@ impl Leg {
         }
     }
 
+    fn fill(&mut self, n: usize) -> Vec<u8> {
+        let key = format!("filler{}", self.tag).into_bytes();
+        self.call(false, &[b"SET".to_vec(), key, padded("x", n, 2_000)])
+    }
+
     /// Plain writes until one is refused: the rotation found no space.
     fn close(&mut self) {
         arm(PREALLOC_NO_SPACE, FaultSpec::Always);
         for n in 0..STEPS_MAX as usize {
-            let argv = [b"SET".to_vec(), b"filler".to_vec(), padded("x", n, 2_000)];
-            let reply = self.call(false, &argv);
+            let reply = self.fill(n);
             if reply == REFUSED {
                 return;
             }
@@ -183,14 +206,16 @@ impl Leg {
     fn all_refused(&mut self) {
         for (writer, tiered) in WRITERS {
             let records = self.records();
-            let reply = self.call(tiered, &command(writer));
+            let argv = command(writer, &self.tag);
+            let reply = self.call(tiered, &argv);
             let shown = String::from_utf8_lossy(&reply).into_owned();
             assert_eq!(reply, REFUSED, "{writer} at the exhaustion answered {shown}");
             assert_eq!(self.records(), records, "{writer}: a refused write staged a record");
         }
         let absent = [(false, "w:plain"), (false, "w:wide"), (true, "w:new"), (true, "w:app")];
         for (tiered, key) in absent {
-            let reply = self.call(tiered, &[b"EXISTS".to_vec(), key.as_bytes().to_vec()]);
+            let argv = [b"EXISTS".to_vec(), [key, &self.tag].concat().into_bytes()];
+            let reply = self.call(tiered, &argv);
             assert_eq!(reply, b":0\r\n", "{key}: a refused write applied");
         }
     }
@@ -199,8 +224,9 @@ impl Leg {
     fn all_admitted(&mut self) {
         for (writer, tiered) in WRITERS {
             let until = self.life.clock.now().saturating_add(ANSWER_IN);
+            let argv = command(writer, &self.tag);
             loop {
-                let reply = self.call(tiered, &command(writer));
+                let reply = self.call(tiered, &argv);
                 if reply != REFUSED {
                     assert!(!reply.starts_with(b"-"), "{writer} reopened to {reply:?}");
                     break;
@@ -227,10 +253,10 @@ impl Leg {
 
     /// The power cut and the next life, its points armed as they were.
     fn cut(self, shape: &Shape, observer: &TraceObserver) -> Leg {
-        let Leg { life, _armed, .. } = self;
+        let Leg { life, tag, _armed, .. } = self;
         let mut life = life.cut_and_reboot(shape, observer, 0x9A7E_0006);
         let (plain, tier) = clients(&mut life);
-        Leg { life, plain, tier, _armed }
+        Leg { life, plain, tier, tag, _armed }
     }
 }
 
@@ -262,8 +288,7 @@ fn through_exhaustion(shape: &Shape) {
     };
     // Segments for the swap's truncation to free.
     for n in 0..200 {
-        let argv = [b"SET".to_vec(), b"filler".to_vec(), padded("x", n, 2_000)];
-        assert_eq!(leg.call(false, &argv), b"+OK\r\n");
+        assert_eq!(leg.fill(n), b"+OK\r\n");
     }
     assert_eq!(leg.call(false, &[b"INF.CKPT".to_vec()]), b"+OK\r\n");
     leg.life.until("the walk", |life| life.stats().ckpt_in_progress == 1);
@@ -290,6 +315,21 @@ fn a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it() {
     for seed in 0..CONTROL_SEEDS {
         through_exhaustion(&shape(seed, b"everysec"));
         through_exhaustion(&shape(seed, b"always"));
+    }
+}
+
+/// The exhausted cell owns every key of a client of another cell, so each
+/// write, plain, document and tiered, is admitted or refused where the fabric
+/// takes it, under the same rule.
+#[test]
+fn a_cell_out_of_log_space_refuses_the_writers_of_another_cell() {
+    let two = |seed, class| Shape {
+        tune: |scenario| DurableScenario { cells: 2, ..scenario },
+        ..shape(seed, class)
+    };
+    for seed in 0..CONTROL_SEEDS {
+        through_exhaustion(&two(seed, b"everysec"));
+        through_exhaustion(&two(seed, b"always"));
     }
 }
 
@@ -346,7 +386,7 @@ fn markers(seed: u64, refusals: u64) -> bool {
         let stats = leg.life.stats();
         let staged = leg.records() - records;
         assert_eq!(leg.life.stats().manifests_published, published, "no attempt committed");
-        assert_eq!(leg.call(false, &command("SET")), REFUSED, "life {life} at the exhaustion");
+        assert_eq!(leg.call(false, &command("SET", "")), REFUSED, "life {life} at the exhaustion");
         if stats.ckpt_begins_unplaced > 0 {
             assert_eq!(staged, 0, "life {life}: a marker without a block");
             let info = leg.call(false, &[b"INFO".to_vec(), b"persistence".to_vec()]);

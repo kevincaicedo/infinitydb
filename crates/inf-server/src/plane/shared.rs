@@ -589,6 +589,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
                 // parks this apply on the origin's FIFO pump; nothing was
                 // executed or staged, so the retry re-enters here whole.
                 DurableAdmission::Park => return NsApplyOutcome::Park,
+                // Canary: a refusal for space is not heard where the fabric
+                // takes the write.
+                DurableAdmission::Refuse(crate::durable::LOG_SPACE_ERROR)
+                    if cfg!(inf_canary_log_fabric_ignores_refusal) => {}
                 DurableAdmission::Refuse(refusal) => {
                     RespWriter::new(out, proto).error(refusal);
                     return NsApplyOutcome::Reply;

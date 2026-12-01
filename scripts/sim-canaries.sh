@@ -1538,6 +1538,10 @@ ordered_rows=(
   # A document above the ring's estimate asks the space ahead of its exact check (ADR-0221
   # D3). Planted, it reads none and is staged past the exhaustion.
   "inf_canary_log_doc_skips_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it over the ring's estimate at the exhaustion answered +OK"
+  "inf_canary_log_doc_skips_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_the_writers_of_another_cell over the ring's estimate at the exhaustion answered +OK"
+  # A write the fabric brings is judged as a local one (ADR-0221 D3). Planted, its refusal
+  # for space is not heard, and the writes stage until one has no segment to wait for.
+  "inf_canary_log_fabric_ignores_refusal crate-test inf-sim lib a_cell_out_of_log_space_refuses_the_writers_of_another_cell unanswered: SET"
   # The boot row skipped (ADR-0221 D3), the pool-wait class's ring as large as its segment.
   # A frame over three quarters of one meets the rotor waiting, and the rotation makes its
   # own next segment on the append path.
@@ -1552,6 +1556,7 @@ ordered_rows=(
   # Past the exhaustion nothing is staged but a begin marker whose frame has a segment
   # (ADR-0221 D3). Planted, the tiered arms stage on.
   "inf_canary_log_writer_ignores_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it tiered SET at the exhaustion answered +OK"
+  "inf_canary_log_writer_ignores_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_the_writers_of_another_cell tiered SET at the exhaustion answered +OK"
   # MAINTAIN takes a compaction or shadow read only by spending a slot of its class's room, and
   # counts a namespace the room cannot serve (ADR-0177 D2), which no simulated run reaches: every
   # life's census reads the count 0. Planted, the room reads short at every pass, and the
