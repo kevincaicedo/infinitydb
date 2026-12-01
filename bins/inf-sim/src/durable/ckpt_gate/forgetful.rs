@@ -58,9 +58,9 @@ pub(super) struct Faults {
     /// The same of a rename a failed barrier was asked over, and none since:
     /// the cut brings it back.
     forgotten_manifest: Option<Vec<u8>>,
-    /// The staged MANIFEST whose own barrier failed, where its rename left it:
-    /// the cut takes its bytes.
-    unsynced: Option<PathBuf>,
+    /// Every staged MANIFEST whose own barrier failed, held open: the cut takes
+    /// the bytes of the file, under whatever name its rename left it or lost it.
+    unsynced: Vec<SimFile>,
 }
 
 #[derive(Clone)]
@@ -136,7 +136,7 @@ impl ForgetfulDirFs {
         }
         let (manifest, unsynced) = {
             let mut faults = self.faults.borrow_mut();
-            (faults.forgotten_manifest.take(), faults.unsynced.take())
+            (faults.forgotten_manifest.take(), std::mem::take(&mut faults.unsynced))
         };
         let named = Path::new(SHARD).join(inf_log::manifest::MANIFEST_FILE);
         if let Some(bytes) = manifest {
@@ -146,10 +146,12 @@ impl ForgetfulDirFs {
             file.sync_data().expect("the image");
             self.disk.sync_dir(Path::new(SHARD)).expect("the image");
         }
-        if let Some(path) = unsynced.filter(|path| self.disk.contents(path).is_some()) {
-            let mut file = self.disk.open_write(&path).expect("the unsynced file");
-            file.truncate(0).expect("its bytes");
-            file.sync_data().expect("the image");
+        for held in unsynced {
+            for name in self.disk.file_fd_names(held.raw_fd().expect("a file's")) {
+                let mut file = self.disk.open_write(&name).expect("the unsynced file");
+                file.truncate(0).expect("its bytes");
+                file.sync_data().expect("the image");
+            }
         }
     }
 
@@ -160,13 +162,11 @@ impl ForgetfulDirFs {
     }
 
     /// `MANIFEST` is renamed over: what a failed barrier leaves in its place.
-    fn renamed_manifest(&self, from: &Path, to: &Path) {
+    fn renamed_manifest(&self, to: &Path) {
         let before = self.disk.contents(to);
         let mut faults = self.faults.borrow_mut();
         let forgotten = faults.forgotten_manifest.take();
         faults.replaced = faults.replaced.take().or(forgotten).or(before);
-        let carried = faults.unsynced.take().filter(|unsynced| unsynced == from);
-        faults.unsynced = carried.map(|_| to.to_path_buf());
     }
 }
 
@@ -283,9 +283,8 @@ impl SegmentFs for ForgetfulDirFs {
         let file = self.disk.create_meta(path)?;
         if is_staged_manifest(path) {
             let mut faults = self.faults.borrow_mut();
-            let failed = taken(&mut faults.fail_stage_syncs);
-            faults.unsynced = failed.then(|| path.to_path_buf());
-            if failed {
+            if taken(&mut faults.fail_stage_syncs) {
+                faults.unsynced.push(self.disk.open_read(path)?);
                 return Ok(ForgetfulFile::Unsynced(file, self.closed_fd()?));
             }
         }
@@ -344,7 +343,7 @@ impl SegmentFs for ForgetfulDirFs {
             faults.owed.insert(to.to_path_buf());
         }
         if is_staged_manifest(from) {
-            self.renamed_manifest(from, to);
+            self.renamed_manifest(to);
         }
         self.disk.rename(from, to)
     }
