@@ -217,7 +217,8 @@ fn second_life<R>(dir: &Path, land: impl Fn(), life: impl FnOnce(&Server) -> R) 
     }
 }
 
-/// What a killed life 1 leaves: the first segment, and the burst's bytes.
+/// What a killed life 1 leaves: the segment it wrote last, and the burst's
+/// bytes.
 struct Crash {
     dir: PathBuf,
     segment: PathBuf,
@@ -228,25 +229,40 @@ struct Crash {
 impl Crash {
     /// Life 1: a durable document, then `burst`, then SIGKILL; `tag` names
     /// the data directory. The burst's bytes are what the segment gained.
+    ///
+    /// A log begins in a segment that is not zero-filled and moves to the
+    /// next one at the first frame after that one is (ADR-0086 D4), at a time
+    /// the device decides. The burst begins once it has moved, and no life
+    /// moves again: the tail is zero-filled already.
     fn of(tag: &str, burst: impl FnOnce(&mut Client)) -> Crash {
         let dir = data_root(tag);
-        let segment = dir.join("shard-0/log").join(segment_file_name(SegmentId(0)));
+        let segment = dir.join("shard-0/log").join(segment_file_name(SegmentId(1)));
         let (server, _) = spawn(&dir).expect("first boot");
         let mut c = Client::connect(server.port);
         c.ok(&[b"INF.NS", b"CREATE", b"al", b"MODE", b"durable", b"FSYNC", b"always"]);
         c.ok(&[b"INF.NS", b"USE", b"al"]);
         let doc = format!("{{\"n\":0,\"pad\":\"{}\"}}", "x".repeat(4000));
-        c.ok(&[b"JSON.SET", b"doc", b"$", doc.as_bytes()]);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            c.ok(&[b"JSON.SET", b"doc", b"$", doc.as_bytes()]);
+            if begun(&segment) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "VACUOUS: the log never left its first segment");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let before = std::fs::read(&segment).expect("segment");
         burst(&mut c);
         drop(c);
         drop(server);
         let after = std::fs::read(&segment).expect("segment");
-        assert_eq!(before.len(), after.len(), "the burst stays in the first segment");
-        let first = (0..after.len()).find(|&at| before[at] != after[at]).expect("a burst");
-        let last = (0..after.len()).rfind(|&at| before[at] != after[at]).expect("a burst");
+        assert_eq!(before.len(), after.len(), "VACUOUS: the segment's length moved");
+        let gained = |&at: &usize| before[at] != after[at];
+        let first = (0..after.len()).find(gained).expect("VACUOUS: a burst in the segment");
+        let last = (0..after.len()).rfind(gained).expect("VACUOUS: a burst in the segment");
         let burst = first / BLOCK * BLOCK..(last / BLOCK + 1) * BLOCK;
-        assert!(before[burst.clone()].iter().all(|&byte| byte == 0), "the burst is an append");
+        let append = before[burst.clone()].iter().all(|&byte| byte == 0);
+        assert!(append, "VACUOUS: the burst is an append");
         let bytes = after[burst.clone()].to_vec();
         Crash { dir, segment, burst, bytes }
     }
@@ -276,6 +292,13 @@ impl Crash {
     fn head(&self) -> Range<usize> {
         0..self.bytes.len() / 2 / BLOCK * BLOCK
     }
+}
+
+/// Whether the log has a frame at the segment's start.
+fn begun(segment: &Path) -> bool {
+    let mut first = [0u8; 1];
+    std::fs::File::open(segment).is_ok_and(|file| file.read_exact_at(&mut first, 0).is_ok())
+        && first[0] != 0
 }
 
 /// Three deltas of the document, each its own acknowledged frame.
@@ -330,7 +353,7 @@ fn assert_wrote_at_the_hole(crash: &Crash) {
     let hole = &log[crash.burst.start..][..crash.head().len()];
     assert!(
         hole[0] != 0 && hole != &crash.bytes[crash.head()],
-        "life 2 wrote at the hole, in place"
+        "VACUOUS: life 2 wrote at the hole, in place"
     );
 }
 
@@ -345,7 +368,10 @@ fn third_life_keeps(dir: &Path) -> usize {
 }
 
 /// A life killed with the zero-fill of its next segment in flight: that
-/// segment at its full length, none of its blocks written.
+/// segment is empty and at its full length. Its blocks are allocated, so a
+/// boot that keeps it as its tail writes every frame in it: a tail with a hole
+/// is left for the next segment once that one is zero-filled (ADR-0086 D4), at
+/// a time the device decides.
 struct Zerofill {
     dir: PathBuf,
     next: PathBuf,
@@ -367,8 +393,9 @@ impl Zerofill {
         drop(c);
         drop(server);
         let file = std::fs::OpenOptions::new().write(true).open(&next).expect("next segment");
-        file.set_len(0).expect("no block of it landed");
-        file.set_len(bytes).expect("its length, which a crash keeps");
+        file.set_len(0).expect("nothing life 1 wrote in it");
+        let blocks = usize::try_from(bytes).expect("a length");
+        file.write_all_at(&vec![0u8; blocks], 0).expect("its blocks, and its length");
         file.sync_all().expect("sync");
         Zerofill { dir, next }
     }
@@ -445,7 +472,7 @@ fn a_next_segments_zeros_that_never_land_cost_the_second_life_nothing() {
     let crash = Zerofill::of("never-zeros");
     let (server, _) = spawn(&crash.dir).expect("second boot");
     takes_values(&server);
-    assert_ne!(std::fs::read(&crash.next).expect("segment")[0], 0, "life 2's tail is that segment");
+    assert!(begun(&crash.next), "VACUOUS: life 2's tail is that segment");
     drop(server);
     assert_eq!(third_life_keeps(&crash.dir), 64, "life 2's acknowledged values");
 }
@@ -455,10 +482,10 @@ fn a_next_segments_zeros_still_in_flight_at_the_boot_never_erase_acknowledged_va
     let crash = Zerofill::of("late-zeros");
     let life = |server: &Server| {
         takes_values(server);
-        std::fs::read(&crash.next).expect("segment")[0]
+        begun(&crash.next)
     };
-    let (first, waited) = second_life(&crash.dir, || crash.land(), life);
-    assert_ne!(first, 0, "life 2's tail is that segment");
+    let (kept, waited) = second_life(&crash.dir, || crash.land(), life);
+    assert!(kept, "VACUOUS: life 2's tail is that segment");
     assert_eq!(third_life_keeps(&crash.dir), 64, "life 2's acknowledged values");
     assert!(waited, "boot 2 waited for the dead ring");
 }
