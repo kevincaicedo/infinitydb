@@ -872,7 +872,7 @@ impl Keyspace {
     /// [`DRY_STEPS_PER_MEMBER`] chances per rotation member. The target
     /// is measured on the pool (ADR-0068 A1): the hand can reach every
     /// byte it is asked to reclaim, so a budgeted namespace's growth can
-    /// never turn into numbered-db key death (F-L05-02). Spares before keys:
+    /// never turn into numbered-db key death. Spares before keys:
     /// while a tree the target counts is marked, the pass trims it, each
     /// allocation freed spending as an eviction does, and no key dies.
     fn evict_toward(&mut self, target: u64, max_evictions: u32, now: Nanos) -> EvictStats {
