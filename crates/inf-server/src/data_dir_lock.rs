@@ -168,9 +168,7 @@ impl DataDirLock {
         std::fs::create_dir_all(data_dir).map_err(dir_err)?;
         let directory = open_directory(data_dir).map_err(dir_err)?;
         let file_system = file_system_of(&directory).map_err(dir_err)?;
-        if file_system == FileSystem::Overlay {
-            return Err(DataDirLockError::StackedFileSystem { path: data_dir.to_path_buf() });
-        }
+        refuse_stacked(file_system, data_dir)?;
         let named = NamedDirectory::of(data_dir, &directory).map_err(dir_err)?;
         let path = data_dir.join(LOCK_FILE);
         let io_err = |err: io::Error| DataDirLockError::Io { path: path.clone(), err };
@@ -267,6 +265,16 @@ pub fn hold_for_test(data_dir: &Path) -> io::Result<OwnerHold> {
     Ok(hold)
 }
 
+/// Refuses a data directory on a file system whose locks are not its inodes'
+/// own (ADR-0222 D6).
+fn refuse_stacked(file_system: FileSystem, data_dir: &Path) -> Result<(), DataDirLockError> {
+    // Canary: a boot owns a directory on overlayfs.
+    if file_system == FileSystem::Overlay && !cfg!(inf_canary_fs_check_skipped) {
+        return Err(DataDirLockError::StackedFileSystem { path: data_dir.to_path_buf() });
+    }
+    Ok(())
+}
+
 /// Whether the path still names the directory that `pinned`'s ring holds: the
 /// second check of ADR-0222 D1, as a cell begins its recovery. The device
 /// probe lies between the first and here.
@@ -274,6 +282,10 @@ pub(crate) fn still_owned(pinned: &Pinned) -> Result<(), DataDirLockError> {
     let path = || pinned.path().to_path_buf();
     match pinned.still_named() {
         Ok(PathNames::Same) => Ok(()),
+        // Canary: a cell recovers over a directory its path does not name.
+        Ok(PathNames::Another | PathNames::Nothing) if cfg!(inf_canary_path_recheck_skipped) => {
+            Ok(())
+        }
         Ok(names @ (PathNames::Another | PathNames::Nothing)) => {
             Err(DataDirLockError::DirectoryReplaced { path: path(), names })
         }
@@ -321,6 +333,22 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    /// Every file system the rule reads, by its `f_type`, and two it does not.
+    #[test]
+    fn overlayfs_alone_is_refused_of_the_file_systems() {
+        let path = Path::new("/data");
+        for f_type in [0xef53, 0x5846_5342, 0x9123_683e, 0x0102_1994, 0x6573_5546, 0x6969, 1, 0] {
+            assert!(refuse_stacked(FileSystem::of_type(f_type), path).is_ok(), "{f_type:#x}");
+        }
+        let refused = refuse_stacked(FileSystem::of_type(0x794c_7630), path);
+        let Err(DataDirLockError::StackedFileSystem { path: named }) = refused else {
+            panic!("overlayfs is refused: {refused:?}")
+        };
+        assert_eq!(named, path);
+        let text = DataDirLockError::StackedFileSystem { path: named }.to_string();
+        assert!(text.contains("is on overlayfs") && text.contains("-v infinitydb-data:/data"));
     }
 
     /// ADR-0094 D7 within one process: a second `acquire` on a held

@@ -3800,6 +3800,29 @@ dir=$(canary_fixture canary-package-feature "$failed_line" "$ok_line")
 } >"$dir/cargo"
 echo "inf_canary_fixture crate-test fake/uring,extra test:suite the_row" >"$dir/rows"
 expect green "canaries: a row's package features reach both legs" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+# A row on `bin` runs the unit tests of the package's binary of its own name,
+# in both legs: the stub compiles the test for that target alone.
+dir=$(canary_fixture canary-bin "$failed_line" "$ok_line")
+{
+    echo '#!/usr/bin/env bash'
+    echo 'case " $* " in'
+    echo '  *" -p fake --bin fake "*) ;;'
+    echo '  *) echo "running 0 tests"; exit 0 ;;'
+    echo 'esac'
+    echo 'if [ -n "${RUSTFLAGS:-}" ]; then'
+    echo "$failed_line"
+    echo 'else'
+    echo "$ok_line"
+    echo 'fi'
+} >"$dir/cargo"
+echo "inf_canary_fixture crate-test fake bin the_row" >"$dir/rows"
+expect green "canaries: a row on a binary's unit tests builds that target in both legs" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+echo "inf_canary_fixture crate-test fake lib the_row" >"$dir/rows"
+expect_red_because "canaries: the same row on the library judged nothing" "red: judged nothing on the lane's host: inf_canary_fixture crate-test the_row (no test the_row ran)" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+dir=$(canary_fixture canary-bin-green "$ok_line" "$ok_line")
+echo "inf_canary_fixture crate-test fake bin the_row" >"$dir/rows"
+expect_red_because "canaries: a planted binary whose test stays green is not caught" "NOT CAUGHT: the planted build ran green" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+dir="$work/canary-package-feature"
 echo "inf_canary_fixture crate-test fake test:suite the_row" >"$dir/rows"
 expect_red_because "canaries: on Linux a row without the test's feature judged nothing" "red: judged nothing on the lane's host: inf_canary_fixture crate-test the_row (no test the_row ran)" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 for token in fake/ 'fake/uring,' fake/,uring fake//uring; do
@@ -3810,7 +3833,7 @@ done
 # table is refused before cargo runs, here a stub that marks any build.
 dir=$(canary_fixture canary-prepass "$failed_line" "$ok_line")
 printf '#!/usr/bin/env bash\n[ "${1:-}" = --version ] || touch "$(dirname "$0")/built"\nexit 0\n' >"$dir/cargo"
-for bad in "inf_canary_b crate-test fake lab the_row" "inf_canary_b crate-test fake test: the_row" "inf_canary_b fake-scenario" "inf_canary_b loom fake the_row"; do
+for bad in "inf_canary_b crate-test fake lab the_row" "inf_canary_b crate-test fake bin: the_row" "inf_canary_b crate-test fake bin:fake the_row" "inf_canary_b crate-test fake test: the_row" "inf_canary_b fake-scenario" "inf_canary_b loom fake the_row"; do
     printf '%s\n' "inf_canary_a crate-test fake test:suite the_row" "$bad" >"$dir/rows"
     expect_red_because "canaries: the row '$bad' is refused before the first build" "malformed row: $bad" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 done

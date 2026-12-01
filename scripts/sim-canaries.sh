@@ -24,8 +24,8 @@
 #     log whose every line carrying the substring is a clause it does not
 #     name (`<substring> VACUOUS`, `<substring> leg VACUOUS`, a clause's
 #     text) is red for another reason;
-#   `<cfg> crate-test <package>[/<feature>[,<feature>…]] <lib|test:NAME>
-#     <test name> [witness…]` —
+#   `<cfg> crate-test <package>[/<feature>[,<feature>…]]
+#     <lib|bin|test:NAME> <test name> [witness…]` —
 #     a crate's own test, for a rule whose oracle lives below the simulator
 #     (the store-tier index rows, ADR-0139). The planted build must report
 #     exactly that test `FAILED`; a build that is red for any other
@@ -39,7 +39,9 @@
 #     compile without it. The features after the package's `/` are the
 #     package's own that the test needs (`inf-runtime/uring`: its io_uring
 #     driver and tests exist only under them), passed to both builds, so
-#     the plain and the planted leg run the same test;
+#     the plain and the planted leg run the same test. `bin` is the unit
+#     tests of the package's binary of its own name (`infinityd`), whose
+#     private code no other target reaches;
 #   `<cfg> loom <package> <test name> <witness>` — a Loom model in the
 #     package's library, for a memory ordering no other oracle can see
 #     (ADR-0159 A1.6): built `--cfg loom --cfg <cfg>` in release, judged
@@ -79,7 +81,7 @@
 # instrument. Every row is read before the first build: a cfg that is not
 # `inf_canary_<name>`, the name of letters, digits and `_` (the cfg names
 # the row's planted directory), a wrong arity for its kind, an empty feature
-# list, a target neither `lib` nor `test:NAME`, an instrument or token
+# list, a target other than `lib`, `bin` or `test:NAME`, an instrument or token
 # spelled otherwise than letters, digits, `_` and `-`, or a word beginning
 # `deadline=` that is not the row's last or not `deadline=<N>s` (below) is a
 # scope error. The deadline word is no part of the row's kind: the arity, the
@@ -1465,6 +1467,8 @@ ordered_rows=(
   # A flushing slot is written no message published after its mark (ADR-0196 D4). Planted, the
   # delivery writes into it, and a message follows the subscriber's +OK.
   "inf_canary_flushing_takes_delivery m0-capacity push-after-quit --close-leg quit-subscriber"
+  # A data directory on overlayfs is refused before any lock (ADR-0222 D6). Planted, it passes.
+  "inf_canary_fs_check_skipped crate-test inf-server lib overlayfs_alone_is_refused_of_the_file_systems overlayfs is refused"
   # A fabric holder whose waiter drops waits, Orphaned, for its request's one completion, so no
   # completion finds a later occupant (ADR-0177 D4). Planted, it frees at the drop. The crate test
   # polls a wait to Waiting, drops it and counts the holders beside the key it kept. The scenario
@@ -1577,6 +1581,9 @@ ordered_rows=(
   "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_frame_still_in_flight_at_the_boot_never_undoes_an_acknowledged_delta life 2's acknowledged delta"
   "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_frames_head_still_in_flight_at_the_boot_never_overwrites_acknowledged_values life 2's acknowledged values"
   "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_next_segments_zeros_still_in_flight_at_the_boot_never_erase_acknowledged_values the third boot refused"
+  # A boot's wait for a data directory's last owner is refused at its bound (ADR-0222 D2).
+  # Planted, it has none.
+  "inf_canary_owner_wait_unbounded crate-test infinityd bin a_lock_held_past_the_bound_is_refused_and_changes_nothing no refusal at the bound"
   # The parked-bytes gauge sums the bytes behind the entries in the per-origin deques: a pop
   # subtracts its entry's (ADR-0177 D6). Planted, a pop subtracts nothing, so the peer that
   # parked the small-credit leg's applies reads its gauge above 0 once every reply is in.
@@ -1648,6 +1655,9 @@ ordered_rows=(
   # identities against the located walk's can see it.
   "inf_canary_path_read_shift crate-test inf-doc lib a_read_keeps_the_places_the_located_walk_does a read's identities are"
   "inf_canary_path_read_shift crate-test inf-doc lib a_read_is_the_located_walk_less_its_paths a read's identities are"
+  # A cell asks the path again, its ring pinned, before its first read (ADR-0222 D1): the device
+  # probe lies after the first check. Planted, the second passes whatever the path names.
+  "inf_canary_path_recheck_skipped crate-test infinityd test:owner_hold a_directory_replaced_in_the_device_probe_is_refused_before_its_log_is_read the path is asked again"
   # A ring holds the one open description that is locked (ADR-0222 D3). Planted, it registers
   # another open of the same directory, whose lock is free.
   "inf_canary_pin_other_descriptor crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
@@ -2031,7 +2041,7 @@ row_words() {
 # of letters, digits and `_`, as the cfg names the row's planted directory
 # under the root: another spelling could name a path outside it or another
 # directory of it. Its words are its kind's: `<cfg> crate-test
-# <package[/features]> <lib|test:NAME> <test> [witness…]`, `<cfg> loom
+# <package[/features]> <lib|bin|test:NAME> <test> [witness…]`, `<cfg> loom
 # <package> <test> <witness>`, `<cfg> binary <instrument> <token>
 # <flags…>`, or a scenario's `<cfg> <scenario> <expected> [flags…]`, each
 # with or without a last `deadline=<N>s` (row_words), read without it.
@@ -2045,7 +2055,7 @@ row_ok() {
   case "${parts[1]:-}" in
     crate-test)
       [ "${#parts[@]}" -ge 5 ] && crate_package_ok "${parts[2]}" \
-        && [[ "${parts[3]}" =~ ^(lib|test:[A-Za-z0-9_-]+)$ ]]
+        && [[ "${parts[3]}" =~ ^(lib|bin|test:[A-Za-z0-9_-]+)$ ]]
       ;;
     loom) [ "${#parts[@]}" -eq 5 ] ;;
     binary)
@@ -2551,7 +2561,7 @@ tenths() {
   echo "$((ds / 10)).$((ds % 10))"
 }
 
-# crate_target_args <package[/features]> <lib|test:NAME>: a crate-test row's
+# crate_target_args <package[/features]> <lib|bin|test:NAME>: a crate-test row's
 # target and features, in target_args: one list for its plain control, its
 # planted leg and its cfg's build ahead, so the control runs the test the
 # planted build is judged by and the leg finds its units built.
@@ -2559,6 +2569,7 @@ crate_target_args() {
   local package=${1%%/*}
   case "$2" in
     lib) target_args=(--lib) ;;
+    bin) target_args=(--bin "$package") ;;
     *) target_args=(--test "${2#test:}") ;;
   esac
   if [ "$package" = inf-sim ]; then target_args+=(--features dst); fi
@@ -2587,7 +2598,7 @@ planted_loom() {
     --lib --target-dir "$TARGET_ROOT/canary-$1")
 }
 
-# crate_test <label> <cfg> <package[/features]> <lib|test:NAME> <test name>
+# crate_test <label> <cfg> <package[/features]> <lib|bin|test:NAME> <test name>
 # <witness, or empty>: each leg under the row's deadline (row_deadline_s).
 crate_test() {
   local label=$1 cfg=$2 spec=$3 target=$4 name=$5 witness=$6 package=${3%%/*} target_args

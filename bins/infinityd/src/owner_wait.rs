@@ -75,7 +75,8 @@ fn own(
             return Ok(Waited::Owned(hold));
         }
         let waited = now().duration_since(begun);
-        if waited >= bound {
+        // Canary: the wait has no bound.
+        if waited >= bound && !cfg!(inf_canary_owner_wait_unbounded) {
             return Err(
                 lock.writes_in_flight(u64::try_from(waited.as_millis()).unwrap_or(u64::MAX))
             );
@@ -189,6 +190,26 @@ mod tests {
             }
             assert_eq!(lines.len(), 1, "one line opens the wait: {lines:?}");
             assert_eq!(image(&dir), before);
+        }
+    }
+
+    /// A living owner whose `LOCK` was deleted holds the directory's own lock
+    /// still: the next boot, over a `LOCK` of its own, is refused at the bound.
+    #[test]
+    fn a_living_owner_with_its_lock_file_deleted_is_refused_at_the_bound() {
+        let dir = fresh_dir("deleted");
+        let owner = DataDirLock::acquire(&dir).expect("LOCK");
+        let owned = owner.try_hold().expect("free");
+        assert!(matches!(owned, TryHold::Owned(_)));
+        std::fs::remove_file(owner.path()).expect("deleted");
+        let second = DataDirLock::acquire(&dir).expect("a LOCK of its own");
+        let refused = own(&second, BOUND, hang_bound(), &mut |_: &str| ());
+        let Err(DataDirLockError::WritesInFlight { waited_ms, holder, .. }) = refused else {
+            panic!("a living owner's directory is owned")
+        };
+        assert!(waited_ms >= 50, "refused after {waited_ms} ms");
+        if cfg!(target_os = "linux") {
+            assert_eq!(holder.map(|holder| holder.pid), Some(std::process::id()));
         }
     }
 
