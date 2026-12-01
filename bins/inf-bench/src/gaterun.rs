@@ -488,6 +488,11 @@ impl Measurements {
         self.failures.push(reason.into());
     }
 
+    #[cfg(test)]
+    pub(crate) fn failures(&self) -> &[String] {
+        &self.failures
+    }
+
     pub(crate) fn raw_section(&mut self, title: &str, body: &str) {
         self.raw.push_str(&format!("\n## {title}\n\n```\n{body}```\n"));
     }

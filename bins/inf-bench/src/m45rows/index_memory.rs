@@ -195,10 +195,11 @@ mod tests {
 
     #[test]
     fn a_log_no_gate_reads_is_refused() {
-        assert!(
-            bound(&line("len74", ENTRIES, "n", 33.0, 900))
-                .is_ok_and(|m| m.measured("idxmem:len74").is_none())
-        );
+        assert!(bound(&log(33.0)).is_ok_and(|m| m.failures().is_empty()), "every row is a gate's");
+        let unknown = line("len74", ENTRIES, "n", 33.0, 900);
+        let m = bound(&(log(33.0) + &unknown)).expect("a log");
+        assert_eq!(m.measured("idxmem:len74"), None);
+        assert_eq!(m.failures(), ["row len74 of the index memory log is no gate's"]);
         let twice = line("len73", ENTRIES, "n", 33.0, 900).repeat(2);
         assert!(bound(&twice).is_err_and(|e| e.contains("twice")));
         assert!(bound("row=memory id=len73 entries=x").is_err());
