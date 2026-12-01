@@ -2020,7 +2020,8 @@ enum Unplaced {
     /// the refusal gates new admissions. No legal geometry reaches it: row 5
     /// leaves the active segment room for what is staged (ADR-0221 D3).
     NoSpace,
-    /// Anything else stops the node, whether or not space is also refused.
+    /// Anything else stops the node, whether or not space is also refused. No
+    /// legal geometry reaches it here either: the rows are the classifier's.
     Stop,
 }
 
@@ -2043,8 +2044,8 @@ mod unplaced_tests {
     use inf_log::fs::SegmentFs as _;
     use inf_log::fs::mem::MemFs;
     use inf_log::{
-        FrameBuilder, FrameLayout, FrameStamp, LogGeometry, NsId, RecordView, SegmentConfig,
-        SegmentRotor, StagingConfig,
+        FrameBuilder, FrameLayout, FrameStamp, LogError, LogGeometry, NsId, RecordView,
+        SegmentConfig, SegmentId, SegmentRotor, StagingConfig,
     };
 
     use super::Unplaced;
@@ -2089,6 +2090,19 @@ mod unplaced_tests {
         use inf_log::fault::{DIR_FSYNC_FAIL, PREALLOC_NO_SPACE};
         assert_eq!(rotation(PREALLOC_NO_SPACE), Unplaced::NoSpace);
         assert_eq!(rotation(DIR_FSYNC_FAIL), Unplaced::Stop);
+    }
+
+    /// Of every error a placing answers, a segment still filling and a lack of
+    /// space wait, and no I/O error does.
+    #[test]
+    fn no_io_error_of_a_placing_waits() {
+        let segment = SegmentId(1);
+        assert_eq!(Unplaced::of(&LogError::NextNotReady { segment }), Unplaced::NextFilling);
+        assert_eq!(Unplaced::of(&LogError::NoSpace { segment }), Unplaced::NoSpace);
+        for code in [libc::EMFILE, libc::EIO, libc::EEXIST, libc::ENOSPC] {
+            let source = std::io::Error::from_raw_os_error(code);
+            assert_eq!(Unplaced::of(&LogError::Io { segment, source }), Unplaced::Stop, "{code}");
+        }
     }
 }
 
