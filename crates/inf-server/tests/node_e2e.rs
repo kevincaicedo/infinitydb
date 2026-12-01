@@ -1359,8 +1359,6 @@ impl Drop for Node {
 /// read by the drain timeout's message.
 type StopHolds = Arc<Vec<std::sync::Mutex<Option<inf_server::StopHold>>>>;
 
-/// A cell's stop phase as one byte, so the cell publishes it without a
-/// lock; 0 is a cell that has not read its phase since the stop began.
 /// A node's log: 8 MiB segments, so tests rotate, and the ring asked for, or
 /// the largest those segments hold where it asks for more (the harness rule,
 /// ADR-0221 D3).
@@ -1374,6 +1372,8 @@ fn node_geometry(
     inf_log::LogGeometry::new(staging, segment).expect("the node's log geometry")
 }
 
+/// A cell's stop phase as one byte, so the cell publishes it without a
+/// lock; 0 is a cell that has not read its phase since the stop began.
 fn stop_phase_byte(phase: inf_server::StopPhase) -> u8 {
     use inf_server::StopPhase as P;
     match phase {

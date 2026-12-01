@@ -1429,7 +1429,7 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Expirations per slice | 4,096 | the rest next slice |
 | Memory | `maxmemory` share; namespace `MAXMEMORY` | `DENYOOM` commands get `-OOM`, after at most 512 inline evictions |
 | Log staging | (K + 1) × 4 MiB | durable writes wait; oversized records refused |
-| Segment size | 256 MiB | below the largest frame the staging ring can seal: the node refuses to start |
+| Segment size | 256 MiB | below two of the largest frame the staging ring can seal, the recycle wait's bound and one 4 KiB block: the node refuses to start |
 | Log space | the device | segment creation failing with `ENOSPC`: durable writes refused (`NOSPACE`), memory namespaces unaffected; a failed frame or zero-fill write (the usual case, since segments are sparse): the node stops |
 | Output buffer | `client-output-buffer-limit`: normal clients unlimited (as in Redis); subscribers 32 MiB hard, or 8 MiB for 60 s | client disconnected |
 | Cold-read queue | `COLD-READ-QD` (64) and overflow cap | `BUSY` |

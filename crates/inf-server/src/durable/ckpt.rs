@@ -489,10 +489,10 @@ impl<F: SegmentFs> DurableCell<F> {
         }
         // Idle: trigger check → begin at the marker an ended attempt left, or
         // stage one (one record; its frame seals at this iteration's LOG
-        // step). A pending MANIFEST
-        // blocks the next trigger: one recovery-unit transition in flight,
-        // ever (M2-S11 — the pending swap resolves within one everysec
-        // window, so this never starves the trigger).
+        // step). A pending MANIFEST blocks the next trigger: one recovery-unit
+        // transition in flight, ever. The swap waits for no tick; a ckpt
+        // directory that cannot be opened, or no block for `MANIFEST.new`,
+        // holds it, and the trigger, until an operator cures that.
         if matches!(self.ckpt.phase, CkptPhase::Idle) {
             // ADR-0088 D4: the accumulator is on-disk frame bytes (header,
             // trailer, v3 padding — what the device saw); the record cap

@@ -102,8 +102,9 @@ pub struct DurableConfig {
     /// Node data directory; cell `k` owns `<data_dir>/shard-k/`.
     pub data_dir: PathBuf,
     /// The staging ring's and the segment rotor's configuration, checked as
-    /// one pair (ADR-0191 D3): a segment holds the largest frame the ring
-    /// can seal, so the LOG step never meets a frame no segment stores.
+    /// one pair (ADR-0221 D3): a segment holds two of the largest frame the
+    /// ring can seal, the pool wait's bound and a begin marker's block, so
+    /// what is staged where the log runs out of space has a segment.
     pub geometry: LogGeometry,
     /// Fuzzy-checkpoint policy (M2-S10, ADR-0221 D11, D13).
     pub ckpt: inf_log::CkptConfig,

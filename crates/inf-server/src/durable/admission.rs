@@ -73,7 +73,10 @@ impl LogAdmission {
 impl<F: SegmentFs> DurableCell<F> {
     /// The one admission of a durable write whose effects encode to at most
     /// `bytes`. On `Fits` the writer stages in this same poll, so nothing
-    /// admitted before the log ran out of space is staged after it.
+    /// admitted before the log ran out of space is staged after it. The one
+    /// estimate that is no such bound is `INCRBYFLOAT`'s (its stored text can
+    /// be longer than the arguments and the image): the row of `stage`'s
+    /// `expect` in `docs/release-assert-inventory.tsv` holds it.
     pub fn admit(&self, bytes: usize) -> LogAdmission {
         LogAdmission::judge(&self.staging, bytes, || !self.rotor.space_exhausted())
     }

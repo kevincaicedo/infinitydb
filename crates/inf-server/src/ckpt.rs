@@ -278,9 +278,9 @@ pub enum CkptIoMode {
     Buffered,
 }
 
-/// MAINTAIN slices between a checkpoint abort and the next trigger
-/// (the manifest's `RETRY_BACKOFF_SLICES` shape): a persistent create or
-/// I/O fault otherwise re-fires the trigger every slice.
+/// MAINTAIN slices between a checkpoint's abort or abandon and the next
+/// trigger: a persistent create or I/O fault otherwise re-fires the trigger
+/// every slice.
 const ABORT_BACKOFF_SLICES: u32 = RETRY_BACKOFF_SLICES;
 
 /// The begin marker of an attempt that ended before its commit (ADR-0221 D3):
@@ -821,8 +821,12 @@ pub(crate) const MAX_UNLINKS_PER_SLICE: usize = 2;
 pub(crate) const MAX_TRUNC_PER_SLICE_ADAPTIVE: usize = 16;
 
 /// MAINTAIN slices before a failed step of the swap is tried again: it bounds
-/// log lines and file operations while an error persists, and one slice a loop
-/// iteration makes it milliseconds (ADR-0221 D4).
+/// log lines and file operations while an error persists (ADR-0221 D4). One
+/// slice a loop iteration: milliseconds on a busy cell, and at most 6.4 s on
+/// a parked one, whose iterations the 100 ms park ceiling ends
+/// (`PARK_CEILING_MAX`). A stop's checkpoint takes that once for an attempt
+/// that ends; the stop's drain is bounded by `--shutdown-timeout-ms`, 10 s by
+/// default, so one ended attempt is inside it and a second is not.
 pub(crate) const RETRY_BACKOFF_SLICES: u32 = 64;
 
 /// Where the recovery-unit transition stands (ADR-0221 D4, D15). Every

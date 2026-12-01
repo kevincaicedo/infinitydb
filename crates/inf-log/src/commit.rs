@@ -13,7 +13,7 @@
 //!
 //! ```text
 //! EXECUTE   stage(effect) → note_staged(class)         (always ⇒ its frame owes a barrier)
-//! on_timer  owe_through_now(SyncAsker::Tick)                       (injected wheel, L7)
+//! on_timer  owe_through_now(SyncAsker::Tick)           (injected wheel, L7)
 //! LOG       staging.can_seal()?
 //!             ├─ frame_plan(..) → Wait(hold)? hold the frame; else Seal(plan)
 //!             ├─ rotor.begin_frame_deferred → (slot, seal?)
