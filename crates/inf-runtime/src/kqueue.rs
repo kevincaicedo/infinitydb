@@ -532,6 +532,11 @@ impl HoldsRing for KqueueDriver {
     fn pin(&self, _seal: &LoopSeal) -> Option<&Pinned> {
         self.pinned.as_ref()
     }
+
+    /// Nothing is registered to give back.
+    fn release_hold(&mut self, _seal: &LoopSeal) {
+        self.pinned = None;
+    }
 }
 
 impl BackendDriver for KqueueDriver {

@@ -1669,6 +1669,9 @@ fn cell_main(
                 wiring.drained_cells.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             }
             if wiring.drained_cells.load(std::sync::atomic::Ordering::Acquire) == args.cells.get() {
+                // The next boot's first try finds the directory free, unless a
+                // file write or sync is still in this ring (ADR-0222 D4).
+                cell_loop.release();
                 return CleanStop(());
             }
             // Only a cell still draining takes the deadline, so the line
@@ -1763,6 +1766,10 @@ mod never {
 
     impl inf_runtime::HoldsRing for NoBackend {
         fn pin(&self, _: &inf_runtime::LoopSeal) -> Option<&inf_runtime::Pinned> {
+            match self.0 {}
+        }
+
+        fn release_hold(&mut self, _: &inf_runtime::LoopSeal) {
             match self.0 {}
         }
     }

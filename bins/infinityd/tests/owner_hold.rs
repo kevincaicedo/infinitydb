@@ -14,12 +14,16 @@
 
 #[path = "support/node.rs"]
 mod node;
+#[path = "support/resp_client.rs"]
+mod resp_client;
 
 use node::{Node, NodeBinary};
+use resp_client::Client;
 
 use std::fs::File;
+use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -46,7 +50,7 @@ impl Boot {
         let stderr = data_dir.parent().expect("a parent").join(log);
         let node = NodeBinary::built()
             .command()
-            .args(["--port", "0", "--device-probe", "off"])
+            .args(["--port", "0", "--device-probe", "off", "--segment-bytes", "16777216"])
             .args(["--cells", &cells.to_string(), "--data-dir"])
             .arg(data_dir)
             .stdout(Stdio::null())
@@ -72,14 +76,35 @@ impl Boot {
 
     /// Its exit code, and all it said.
     fn exits(mut self) -> (Option<i32>, String) {
+        let status = self.reaped();
+        (status.code(), self.text())
+    }
+
+    /// Reaps it, as soon as it has exited.
+    fn reaped(&mut self) -> ExitStatus {
         let deadline = Instant::now() + HANG_BOUND;
         loop {
             if let Some(status) = self.node.try_wait().expect("try_wait") {
-                return (status.code(), self.text());
+                return status;
             }
             assert!(Instant::now() < deadline, "never exited: {}", self.text());
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_micros(100));
         }
+    }
+
+    fn signal(&self, signal: i32) {
+        let pid = i32::try_from(self.node.id()).expect("pid");
+        // SAFETY: kill(2) of this test's own child, which it has not reaped.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+
+    /// A connection to it, out of its loading window.
+    fn client(&mut self) -> Client {
+        self.says("listening on");
+        let text = self.text();
+        let port = text.lines().find_map(|line| line.strip_prefix("infinityd: listening on "));
+        let port = port.and_then(|port| port.trim().parse().ok()).expect("a port");
+        Client::connect(port)
     }
 }
 
@@ -94,18 +119,22 @@ fn dead_ring(dir: &Path) -> File {
     held
 }
 
-/// Every name under `dir`, with its length and time.
-fn image(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+/// Every name under `dir`, with its length, its time and its bytes' hash.
+fn image(dir: &Path) -> Vec<(PathBuf, u64, SystemTime, u64)> {
     let mut image = Vec::new();
     let mut left = vec![dir.to_path_buf()];
     while let Some(at) = left.pop() {
         for entry in std::fs::read_dir(&at).expect("read") {
             let entry = entry.expect("entry");
             let meta = entry.metadata().expect("metadata");
+            let mut bytes = DefaultHasher::new();
             if meta.is_dir() {
                 left.push(entry.path());
+            } else {
+                bytes.write(&std::fs::read(entry.path()).expect("bytes"));
             }
-            image.push((entry.path(), meta.len(), meta.modified().expect("time")));
+            let time = meta.modified().expect("time");
+            image.push((entry.path(), meta.len(), time, bytes.finish()));
         }
     }
     image.sort();
@@ -181,9 +210,7 @@ fn a_stop_in_the_wait_exits_zero_and_changes_nothing() {
         let before = image(&dir);
         let mut boot = Boot::of(&dir, 1, "stderr-second");
         boot.says(WAITING);
-        let pid = i32::try_from(boot.node.id()).expect("pid");
-        // SAFETY: kill(2) of this test's own child, which it has not reaped.
-        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        boot.signal(signal);
         let (code, text) = boot.exits();
         assert_eq!(code, Some(0), "{text}");
         assert!(text.contains("stop requested while waiting"), "{text}");
@@ -222,4 +249,55 @@ fn a_directory_renamed_in_the_wait_is_its_new_paths() {
     boot.says(WAITING);
     drop(ring);
     boot.says("listening on");
+}
+
+/// A clean stop gives the directory back by the node's reap, so the next boot
+/// waits for nothing. The test tries the lock itself: a ring's teardown after
+/// a kill is tens of milliseconds, which a boot's own start would hide.
+#[test]
+fn a_clean_stop_gives_the_directory_back_by_the_nodes_reap() {
+    const RUNS: u32 = 8;
+    const PROMPT: Duration = Duration::from_millis(5);
+    let dir = scratch("clean-stop").join("data");
+    let mut prompt = 0;
+    for run in 0..RUNS {
+        let mut boot = Boot::of(&dir, 4, "stderr");
+        let mut client = boot.client();
+        assert!(!boot.text().contains(WAITING), "run {run} waited: {}", boot.text());
+        if run == 0 {
+            client.ok(&[b"INF.NS", b"CREATE", b"al", b"MODE", b"durable", b"FSYNC", b"always"]);
+        }
+        client.ok(&[b"INF.NS", b"USE", b"al"]);
+        client.ok(&[b"SET", b"key", run.to_string().as_bytes()]);
+        drop(client);
+        let next = File::open(&dir).expect("open");
+        boot.signal(libc::SIGTERM);
+        let status = boot.reaped();
+        let reaped = Instant::now();
+        let tried = next.try_lock();
+        prompt += u32::from(reaped.elapsed() < PROMPT);
+        assert_eq!(status.code(), Some(0), "{}", boot.text());
+        assert!(boot.text().contains("clean stop"), "{}", boot.text());
+        assert!(tried.is_ok(), "run {run}: the directory is still held at the reap");
+    }
+    assert!(prompt >= 5, "VACUOUS: {prompt} of {RUNS} tries under {PROMPT:?} after the reap");
+}
+
+/// A boot refused after it owned the directory has built no ring and written
+/// nothing: the directory is as it was, and the next boot waits for nothing.
+#[test]
+fn a_boot_refused_for_its_cells_leaves_the_directory_as_it_was() {
+    let dir = scratch("cells").join("data");
+    let mut first = Boot::of(&dir, 4, "stderr-4");
+    drop(first.client());
+    first.signal(libc::SIGTERM);
+    assert_eq!(first.exits().0, Some(0));
+    let before = image(&dir);
+    let (code, text) = Boot::of(&dir, 2, "stderr-2").exits();
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("--cells"), "{text}");
+    assert_eq!(image(&dir), before);
+    let mut right = Boot::of(&dir, 4, "stderr-right");
+    right.says("listening on");
+    assert!(!right.text().contains(WAITING), "{}", right.text());
 }

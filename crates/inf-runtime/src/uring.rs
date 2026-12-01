@@ -148,6 +148,27 @@ enum OpState {
     },
 }
 
+impl OpState {
+    /// Whether the kernel may still change a file's bytes, or make them
+    /// durable, for this request: what keeps the data directory's hold in the
+    /// ring (ADR-0222 D4).
+    const fn is_file_write_or_sync(&self) -> bool {
+        match self {
+            OpState::LogWrite { .. } | OpState::LogFsync { .. } => true,
+            OpState::Accept { .. }
+            | OpState::RecvMulti { .. }
+            | OpState::RecvOneshot { .. }
+            | OpState::Send { .. }
+            | OpState::Close
+            | OpState::Cancel
+            | OpState::Provide { .. }
+            | OpState::PollDry { .. }
+            | OpState::WakeWatch
+            | OpState::TierRead { .. } => false,
+        }
+    }
+}
+
 /// One backlog unit: a lone SQE, or an `IOSQE_IO_LINK` pair that must enter
 /// the same submission window (a link chain cannot span submit boundaries).
 struct SqeChain {
@@ -457,6 +478,26 @@ impl UringDriver {
         driver.ring.submitter().register_files(&[directory])?;
         driver.pinned = Some(Pinned::over(&hold));
         Ok(driver)
+    }
+
+    /// File writes and syncs in the driver's table: armed, and not yet reaped.
+    /// Population: this ring.
+    pub fn file_ops_in_flight(&self) -> usize {
+        self.states.values().filter(|state| state.is_file_write_or_sync()).count()
+    }
+
+    fn holds_file_op(&self) -> bool {
+        self.file_ops_in_flight() > 0
+    }
+
+    /// Takes the hold out of the ring's file table. A refused call leaves it
+    /// there: the kernel gives it back when it frees the ring, as after a
+    /// kill, and the next boot waits for that.
+    fn give_hold_back(&mut self) {
+        assert!(!self.holds_file_op(), "a hold is given back over no file write or sync");
+        if self.ring.submitter().unregister_files().is_ok() {
+            self.pinned = None;
+        }
     }
 
     /// Adopts the watch side of a [`crate::net::wake_pair`] eventfd. A
@@ -1348,6 +1389,13 @@ impl UringDriver {
 impl HoldsRing for UringDriver {
     fn pin(&self, _seal: &LoopSeal) -> Option<&Pinned> {
         self.pinned.as_ref()
+    }
+
+    fn release_hold(&mut self, _seal: &LoopSeal) {
+        if self.pinned.is_none() || self.holds_file_op() {
+            return;
+        }
+        self.give_hold_back();
     }
 }
 

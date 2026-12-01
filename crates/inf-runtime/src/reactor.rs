@@ -628,6 +628,16 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
         self.driver.pin(&LoopSeal(()))
     }
 
+    /// Ends the loop at a clean stop, its driver asked first to give the data
+    /// directory's hold back (ADR-0222 D4). The loop is gone with the call, so
+    /// nothing is submitted after it.
+    pub fn release(mut self)
+    where
+        D: HoldsRing,
+    {
+        self.driver.release_hold(&LoopSeal(()));
+    }
+
     pub fn driver(&self) -> &D {
         &self.driver
     }

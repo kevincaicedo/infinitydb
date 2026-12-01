@@ -168,6 +168,13 @@ pub trait HoldsRing {
     /// The driver's pin, to the loop that owns the driver; none where the
     /// driver was built without a hold (a memory-only node).
     fn pin(&self, seal: &LoopSeal) -> Option<&Pinned>;
+
+    /// Gives the hold back at a clean stop, so the next boot's first try finds
+    /// the directory free (ADR-0222 D4). A driver with a file write or sync
+    /// still in its ring keeps the hold: the kernel gives it back once the
+    /// last of them has ended, and the next boot waits for that. Asked only by
+    /// the loop's release, which takes the loop: nothing submits after it.
+    fn release_hold(&mut self, seal: &LoopSeal);
 }
 
 /// The file system a directory is on, as far as ADR-0222 D6 reads it.

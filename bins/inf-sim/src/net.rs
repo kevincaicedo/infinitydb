@@ -1111,6 +1111,9 @@ impl HoldsRing for SimDriver {
     fn pin(&self, _seal: &LoopSeal) -> Option<&Pinned> {
         Some(&self.pinned)
     }
+
+    /// A driver with no directory has nothing to give back.
+    fn release_hold(&mut self, _seal: &LoopSeal) {}
 }
 
 impl BackendDriver for SimDriver {
