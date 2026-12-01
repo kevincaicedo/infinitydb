@@ -12,11 +12,11 @@
 
 use std::fs::{File, TryLockError};
 use std::io::Write;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use inf_alloc::BufferPool;
@@ -60,11 +60,17 @@ fn is_free(dir: &Path) -> bool {
     }
 }
 
-/// The one ring constructor of this file: each ring it builds is engaged.
+/// This file's two ring constructors: each ring they build is engaged.
 fn try_pinned(hold: OwnerHold) -> std::io::Result<UringDriver> {
     let driver = UringDriver::pinned(64, config(), hold)?;
     uring_env::assert_engaged(&driver.capabilities());
     Ok(driver)
+}
+
+fn unpinned() -> UringDriver {
+    let driver = UringDriver::new(64, config()).expect("a ring");
+    uring_env::assert_engaged(&driver.capabilities());
+    driver
 }
 
 fn pinned(hold: OwnerHold) -> UringDriver {
@@ -122,35 +128,64 @@ fn a_ring_is_pinned_over_a_directory_or_not_at_all() {
     assert_eq!(refused.err().map(|err| err.kind()), Some(std::io::ErrorKind::InvalidInput));
 }
 
-/// A second descriptor of the one ring that has `dir` registered, found by
-/// the entry its `fdinfo` prints: it keeps the ring past its driver.
-fn ring_over(dir: &Path) -> OwnedFd {
+/// The descriptors of rings that have `dir` registered, found by the entry
+/// each one's `fdinfo` prints.
+fn rings_over(dir: &Path) -> Vec<RawFd> {
     let name = dir.file_name().expect("a name").to_str().expect("utf-8");
+    let mut rings = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fdinfo").expect("fdinfo") {
+        let Ok(entry) = entry else { continue };
+        // A descriptor another test closed meanwhile has no text.
+        let info = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        let is_it = info.lines().any(|line| line.ends_with(name) && line.contains(": "));
+        if is_it && info.contains("UserFiles:") {
+            let fd = entry.file_name().to_str().and_then(|fd| fd.parse().ok()).expect("a fd");
+            rings.push(fd);
+        }
+    }
+    rings
+}
+
+/// A second descriptor of the one ring that has `dir` registered: it keeps the
+/// ring past its driver.
+fn ring_over(dir: &Path) -> OwnedFd {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        for entry in std::fs::read_dir("/proc/self/fdinfo").expect("fdinfo") {
-            let Ok(entry) = entry else { continue };
-            // A descriptor another test closed meanwhile has no text.
-            let info = std::fs::read_to_string(entry.path()).unwrap_or_default();
-            let is_it = info.lines().any(|line| line.ends_with(name) && line.contains(": "));
-            if is_it && info.contains("UserFiles:") {
-                let fd = entry.file_name().to_str().and_then(|fd| fd.parse().ok()).expect("a fd");
-                // SAFETY: the driver this thread holds keeps it open past the
-                // borrow.
-                return unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().expect("dup");
-            }
+        if let [ring] = rings_over(dir)[..] {
+            // SAFETY: the driver this thread holds keeps it open past the
+            // borrow.
+            return unsafe { BorrowedFd::borrow_raw(ring) }.try_clone_to_owned().expect("dup");
         }
-        assert!(Instant::now() < deadline, "no ring over {name}");
+        assert!(Instant::now() < deadline, "no ring over {}", dir.display());
         std::thread::sleep(Duration::from_millis(2));
     }
 }
 
-/// A cell's plane that says when its memory is freed.
-struct Plane(Arc<AtomicBool>);
+/// A cell's plane that says when its memory is freed, and over what.
+struct Plane {
+    /// The directory of the loop's ring.
+    dir: PathBuf,
+    /// Descriptors the test keeps of rings over it.
+    kept: usize,
+    /// Descriptors of rings over it, as the plane's memory was freed.
+    freed: Arc<OnceLock<usize>>,
+}
 
 impl Drop for Plane {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        // A ring the kernel is busy with prints no entry: read again, until
+        // the test's own are shown and two reads agree.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut rings = rings_over(&self.dir).len();
+        loop {
+            let again = rings_over(&self.dir).len();
+            if (again == rings && rings >= self.kept) || Instant::now() >= deadline {
+                break;
+            }
+            rings = again;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.freed.set(rings).expect("freed once");
     }
 }
 
@@ -170,12 +205,13 @@ fn cell_loop(driver: UringDriver) -> CellLoop<UringDriver, StdClock> {
     CellLoop::new(driver, StdClock::new(), pool, config, serve_mark, timers, executor)
 }
 
-/// The loop over `driver`, released as at a clean stop: whether its plane's
-/// memory was freed.
-fn release(driver: UringDriver) -> bool {
-    let freed = Arc::new(AtomicBool::new(false));
-    cell_loop(driver).release(Plane(freed.clone()));
-    freed.load(Ordering::Acquire)
+/// The loop over `driver`, released as at a clean stop: the descriptors of rings
+/// over `dir` as its plane's memory was freed, none where it was not.
+/// `kept` are those the test keeps.
+fn release(driver: UringDriver, dir: &Path, kept: usize) -> Option<usize> {
+    let freed = Arc::new(OnceLock::new());
+    cell_loop(driver).release(Plane { dir: dir.to_path_buf(), kept, freed: freed.clone() });
+    freed.get().copied()
 }
 
 /// A write to a full pipe is in the ring until a reader drains it, so the
@@ -211,20 +247,16 @@ fn a_released_loop_gives_the_directory_back_at_once() {
     let ring = ring_over(&dir);
     assert_eq!(driver.file_ops_in_flight(), 0);
     assert!(!is_free(&dir), "the ring holds the directory until its loop's release");
-    let freed = release(driver);
+    let freed = release(driver, &dir, 0);
     assert!(is_free(&dir), "a loop released over no file write gives the directory back");
-    assert!(freed, "a plane no request is over is freed with its loop");
+    assert!(freed.is_some(), "a plane no request is over is freed with its loop");
     drop(ring);
 }
 
-/// A read of an empty pipe is in the ring until a writer fills it. It changes
-/// no file, so the directory goes back; it writes into the cell's memory.
-#[test]
-fn a_loop_released_over_a_file_read_gives_the_directory_back_and_keeps_its_plane() {
-    let _alone = no_child_starts();
-    let dir = fresh_dir("read");
-    let mut driver = pinned(hold(&dir));
-    let (reader, _writer) = std::io::pipe().expect("pipe");
+/// A read of an empty pipe is in the ring until a writer fills it; it writes
+/// into the cell's memory. The pipe's two ends keep it there.
+fn read_in_flight(driver: &mut UringDriver) -> (std::io::PipeReader, std::io::PipeWriter) {
+    let (reader, writer) = std::io::pipe().expect("pipe");
     let bytes: &'static mut [u8] = Box::leak(vec![0_u8; 4096].into_boxed_slice());
     driver.push(IoOp::TierRead {
         fd: reader.as_raw_fd(),
@@ -237,11 +269,33 @@ fn a_loop_released_over_a_file_read_gives_the_directory_back_and_keeps_its_plane
     let mut pool = BufferPool::new(4, 4096);
     driver.submit_and_reap(&mut pool, Wait::Poll, &mut reaped).expect("submit");
     assert!(reaped.is_empty(), "the read is in flight: {reaped:?}");
+    (reader, writer)
+}
+
+/// A read changes no file, so the directory goes back.
+#[test]
+fn a_loop_released_over_a_file_read_gives_the_directory_back_and_keeps_its_plane() {
+    let _alone = no_child_starts();
+    let dir = fresh_dir("read");
+    let mut driver = pinned(hold(&dir));
+    let _pipe = read_in_flight(&mut driver);
     let ring = ring_over(&dir);
-    let freed = release(driver);
+    let freed = release(driver, &dir, 0);
     assert!(is_free(&dir), "a read changes no byte of the directory");
-    assert!(!freed, "a plane is freed under a read the kernel still has");
+    assert!(freed.is_none(), "a plane is freed under a read the kernel still has");
     drop(ring);
+}
+
+/// A memory-only node's ring holds no directory; its release answers for the
+/// cell's memory as any other's does.
+#[test]
+fn a_loop_released_over_a_file_read_and_no_directory_keeps_its_plane() {
+    let dir = fresh_dir("unpinned");
+    assert_eq!(release(unpinned(), &dir, 0), Some(0));
+    let mut driver = unpinned();
+    let _pipe = read_in_flight(&mut driver);
+    let freed = release(driver, &dir, 0);
+    assert!(freed.is_none(), "a plane is freed under a read the kernel still has");
 }
 
 /// The release is over a file write the kernel still has, as a zero-fill slice
@@ -252,9 +306,9 @@ fn a_loop_released_over_a_file_write_keeps_the_directory_until_its_ring_ends() {
     let mut driver = pinned(hold(&dir));
     let _pipe = write_in_flight(&mut driver);
     let ring = ring_over(&dir);
-    let freed = release(driver);
+    let freed = release(driver, &dir, 0);
     assert!(!is_free(&dir), "the kernel still has a write of this ring");
-    assert!(!freed, "a plane is freed under a write the kernel still reads from it");
+    assert!(freed.is_none(), "a plane is freed under a write the kernel still reads from it");
     drop(ring);
     assert!(freed_in_time(&dir), "the ring never gave the directory back");
 }
@@ -279,9 +333,11 @@ fn a_loop_released_over_a_file_sync_keeps_the_directory_until_its_ring_ends() {
     });
     assert!(in_flight, "VACUOUS: no sync was in flight in {TRIES} tries");
     let (ring, counted) = (ring_over(&dir), driver.file_ops_in_flight());
-    release(driver);
+    let freed = release(driver, &dir, 1);
     assert!(!is_free(&dir), "the kernel still has a sync of this ring");
     assert_eq!(counted, 1);
+    // The one left is the test's: the loop's own ring was closed first.
+    assert_eq!(freed, Some(1), "a sync is over no memory of the cell, freed after its ring");
     drop(ring);
     assert!(freed_in_time(&dir), "the ring never gave the directory back");
 }

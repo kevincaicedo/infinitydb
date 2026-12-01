@@ -173,7 +173,7 @@ impl Pinned {
 pub enum CellMemory {
     /// No request is over it.
     Free,
-    /// A file write, sync or read has not been reaped.
+    /// A file write or read has not been reaped.
     InFlight,
 }
 

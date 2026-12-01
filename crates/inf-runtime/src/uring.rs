@@ -168,10 +168,22 @@ impl OpState {
         }
     }
 
-    /// Whether the request may be over its cell's own memory: every file
-    /// operation, a read among them (a sync is linked behind its write).
+    /// Whether the request is over its cell's own memory: a file write reads
+    /// it, a file read writes it, a sync names none.
     const fn is_over_cell_memory(&self) -> bool {
-        self.is_file_write_or_sync() || matches!(self, OpState::TierRead { .. })
+        match self {
+            OpState::LogWrite { .. } | OpState::TierRead { .. } => true,
+            OpState::LogFsync { .. }
+            | OpState::Accept { .. }
+            | OpState::RecvMulti { .. }
+            | OpState::RecvOneshot { .. }
+            | OpState::Send { .. }
+            | OpState::Close
+            | OpState::Cancel
+            | OpState::Provide { .. }
+            | OpState::PollDry { .. }
+            | OpState::WakeWatch => false,
+        }
     }
 }
 
@@ -522,7 +534,8 @@ impl UringDriver {
 
     /// Takes the hold out of the ring's file table. A refused call leaves it
     /// there: the kernel gives it back when it frees the ring, as after a
-    /// kill, and the next boot waits for that.
+    /// kill, and the next boot waits for that. A ring with no hold is refused:
+    /// its table has no entry.
     fn give_hold_back(&mut self) {
         assert!(!self.holds_file_op(), "a hold is given back over no file write or sync");
         #[allow(clippy::disallowed_methods, reason = "hold: given back at a clean stop")]
@@ -1426,7 +1439,7 @@ impl HoldsRing for UringDriver {
     fn release_hold(&mut self, _seal: &LoopSeal) -> CellMemory {
         // Canary: a clean stop leaves the hold to the ring's teardown.
         let kept = cfg!(inf_canary_release_missing) || self.holds_file_op();
-        if self.pinned.is_some() && !kept {
+        if !kept {
             self.give_hold_back();
         }
         if self.states.values().any(OpState::is_over_cell_memory) {
