@@ -1285,6 +1285,9 @@ ordered_rows=(
   # dropping the part and the plane: exit 101, not 1.
   "inf_canary_cell_exit_drops_plane crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_EXIT:"
   "inf_canary_cell_exit_drops_plane crate-test infinityd test:graceful_stop a_cell_failure_after_its_part_arrived_exits_one CELL_FAILURE_EXIT:"
+  # A panicked cell's ring is closed, and its memory freed, under the kernel's requests (the panic's end, inf-runtime).
+  "inf_canary_cell_panic_unwinds crate-test inf-runtime/uring test:owner_hold a_panicked_cells_memory_is_whole_until_its_process_has_ended memory the kernel is over was freed"
+  "inf_canary_cell_panic_unwinds crate-test infinityd test:owner_hold a_panicked_cell_ends_the_node_with_its_ring_and_its_log_open ring is open until the process has ended"
   # A slot takes the largest power-of-two chunk one 64 KiB allocation holds, at most 64 slots,
   # and the builder takes no other count (ADR-0194 A1). Planted, chunk_slots_for answers 64 at
   # every width, the fixed chunk, and a slab of 1,032 B slots in chunks of 32 is refused.

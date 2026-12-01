@@ -24,9 +24,9 @@ use inf_foundation::bounded::{Cap, CapCensus, CapFill};
 use inf_foundation::time::StdClock;
 use inf_foundation::{CellId, FileOffset};
 use inf_runtime::{
-    BackendDriver, CellLoop, CellPlane, Completion, CompletionToken, ExecutorLayout, FileSystem,
-    IoOp, LoopConfig, LoopCx, NamedDirectory, OwnerHold, StableBytes, StableBytesMut, TimerSet,
-    TokenClass, UringDriver, Wait, WriteBarrier, file_system_of, open_directory,
+    BackendDriver, CellLoop, CellPlane, Completion, CompletionToken, EndsOnPanic, ExecutorLayout,
+    FileSystem, IoOp, LoopConfig, LoopCx, NamedDirectory, OwnerHold, StableBytes, StableBytesMut,
+    TimerSet, TokenClass, UringDriver, Wait, WriteBarrier, file_system_of, open_directory,
 };
 
 #[path = "support/uring_env.rs"]
@@ -160,18 +160,47 @@ impl CellPlane for Plane {
     fn respond(&mut self, _: &mut LoopCx<'_>) {}
 }
 
-/// The loop a cell runs over `driver`, released as at a clean stop: whether
-/// its plane's memory was freed.
-fn release(driver: UringDriver) -> bool {
+/// The loop a cell runs over `driver`.
+fn cell_loop(driver: UringDriver) -> CellLoop<UringDriver, StdClock> {
     const OWNERS: Cap = Cap::entries::<1>("owner-hold-owners", CapFill::Serving);
     let (census, serve_mark) = CapCensus::new(CellId(0));
     let timers = TimerSet::build(OWNERS, &census).expect("the timer set");
     let executor = ExecutorLayout::new(&census).build().expect("no class");
     let (pool, config) = (BufferPool::new(4, 4096), LoopConfig::default());
-    let freed = Arc::new(AtomicBool::new(false));
     CellLoop::new(driver, StdClock::new(), pool, config, serve_mark, timers, executor)
-        .release(Plane(freed.clone()));
+}
+
+/// The loop over `driver`, released as at a clean stop: whether its plane's
+/// memory was freed.
+fn release(driver: UringDriver) -> bool {
+    let freed = Arc::new(AtomicBool::new(false));
+    cell_loop(driver).release(Plane(freed.clone()));
     freed.load(Ordering::Acquire)
+}
+
+/// A write to a full pipe is in the ring until a reader drains it, so the
+/// kernel still reads the bytes it is over. The pipe's two ends keep it there.
+fn write_in_flight(driver: &mut UringDriver) -> (std::io::PipeReader, std::io::PipeWriter) {
+    let (reader, mut writer) = std::io::pipe().expect("pipe");
+    // SAFETY: a plain query of a live descriptor.
+    let capacity = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    let capacity = usize::try_from(capacity).expect("a pipe's capacity");
+    writer.write_all(&vec![7; capacity]).expect("fills the pipe");
+    let bytes: &'static [u8] = Box::leak(vec![9_u8; 4096].into_boxed_slice());
+    driver.push(IoOp::LogWrite {
+        fd: writer.as_raw_fd(),
+        offset: FileOffset::new(0).expect("the first byte"),
+        // SAFETY: the bytes are leaked: they outlive the ring.
+        data: unsafe { StableBytes::new(bytes) },
+        token: CompletionToken::new(TokenClass::LogWrite, 1, 0),
+        barrier: WriteBarrier::None,
+    });
+    let mut reaped = Vec::new();
+    let mut pool = BufferPool::new(4, 4096);
+    driver.submit_and_reap(&mut pool, Wait::Poll, &mut reaped).expect("submit");
+    assert!(reaped.is_empty(), "the write is in flight: {reaped:?}");
+    assert_eq!(driver.file_ops_in_flight(), 1);
+    (reader, writer)
 }
 
 #[test]
@@ -215,31 +244,13 @@ fn a_loop_released_over_a_file_read_gives_the_directory_back_and_keeps_its_plane
     drop(ring);
 }
 
-/// A write to a full pipe is in the ring until a reader drains it, so the
-/// release is over a file write the kernel still has, as a zero-fill slice is.
+/// The release is over a file write the kernel still has, as a zero-fill slice
+/// is.
 #[test]
 fn a_loop_released_over_a_file_write_keeps_the_directory_until_its_ring_ends() {
     let dir = fresh_dir("kept");
     let mut driver = pinned(hold(&dir));
-    let (_reader, mut writer) = std::io::pipe().expect("pipe");
-    // SAFETY: a plain query of a live descriptor.
-    let capacity = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETPIPE_SZ) };
-    let capacity = usize::try_from(capacity).expect("a pipe's capacity");
-    writer.write_all(&vec![7; capacity]).expect("fills the pipe");
-    let bytes: &'static [u8] = Box::leak(vec![9_u8; 4096].into_boxed_slice());
-    driver.push(IoOp::LogWrite {
-        fd: writer.as_raw_fd(),
-        offset: FileOffset::new(0).expect("the first byte"),
-        // SAFETY: the bytes are leaked: they outlive the ring.
-        data: unsafe { StableBytes::new(bytes) },
-        token: CompletionToken::new(TokenClass::LogWrite, 1, 0),
-        barrier: WriteBarrier::None,
-    });
-    let mut reaped = Vec::new();
-    let mut pool = BufferPool::new(4, 4096);
-    driver.submit_and_reap(&mut pool, Wait::Poll, &mut reaped).expect("submit");
-    assert!(reaped.is_empty(), "the write is in flight: {reaped:?}");
-    assert_eq!(driver.file_ops_in_flight(), 1);
+    let _pipe = write_in_flight(&mut driver);
     let ring = ring_over(&dir);
     let freed = release(driver);
     assert!(!is_free(&dir), "the kernel still has a write of this ring");
@@ -273,6 +284,67 @@ fn a_loop_released_over_a_file_sync_keeps_the_directory_until_its_ring_ends() {
     assert_eq!(counted, 1);
     drop(ring);
     assert!(freed_in_time(&dir), "the ring never gave the directory back");
+}
+
+const PANICKED_CELL: &str = "INF_OWNER_HOLD_PANICKED_CELL";
+
+/// Memory of a cell's that says when it is freed.
+struct Memory(&'static str);
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        eprintln!("the panic freed {}", self.0);
+    }
+}
+
+/// A cell's plane, whose turn panics.
+struct Panics(Memory);
+
+impl CellPlane for Panics {
+    fn on_completion(&mut self, _: &mut LoopCx<'_>, _: Completion) {}
+    fn parse_execute(&mut self, _: &mut LoopCx<'_>) {
+        panic!("planted in the turn of {}", self.0.0);
+    }
+    fn respond(&mut self, _: &mut LoopCx<'_>) {}
+}
+
+/// A cell's frame, its turn panicking with a file write in its ring.
+fn panicked_cell(dir: &Path) {
+    let mut driver = pinned(hold(dir));
+    let _pipe = write_in_flight(&mut driver);
+    let mut plane = Panics(Memory("the plane's memory"));
+    let mut cell_loop = cell_loop(driver);
+    let _ends = EndsOnPanic::of(CellId(3), |cell| {
+        eprintln!("cell {} ended the process", cell.0);
+        std::process::exit(101)
+    });
+    eprintln!("the write is in flight");
+    let turn = cell_loop.run_iteration(&mut plane);
+    unreachable!("the turn panics: {turn:?}")
+}
+
+/// A panic in a cell's turn ends its process before the cell's frame drops
+/// anything: the write in its ring is over memory the plane still owns.
+#[test]
+fn a_panicked_cells_memory_is_whole_until_its_process_has_ended() {
+    const NAME: &str = "a_panicked_cells_memory_is_whole_until_its_process_has_ended";
+    if let Some(dir) = std::env::var_os(PANICKED_CELL) {
+        return panicked_cell(Path::new(&dir));
+    }
+    let mut cell = std::process::Command::new(std::env::current_exe().expect("this test"));
+    cell.args(["--exact", NAME, "--nocapture"]).env(PANICKED_CELL, fresh_dir("panicked"));
+    cell.stdout(Stdio::null()).stderr(Stdio::piped());
+    let child = {
+        let _alone = no_child_starts();
+        cell.spawn().expect("a child")
+    };
+    let ended = child.wait_with_output().expect("the child's end");
+    let said = String::from_utf8_lossy(&ended.stderr);
+    assert!(said.contains("the write is in flight"), "VACUOUS: {said}");
+    assert!(said.contains("planted in the turn"), "VACUOUS: {said}");
+    assert!(!said.contains("the panic freed"), "memory the kernel is over was freed: {said}");
+    assert!(said.contains("cell 3 ended the process"), "{said}");
+    assert_eq!(ended.status.code(), Some(101), "{said}");
 }
 
 const FRAME_BYTES: usize = 4 << 20;

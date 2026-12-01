@@ -65,6 +65,15 @@ impl Client {
         assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
     }
 
+    /// Sets `key`, acknowledged; or the node is gone and it is not.
+    pub fn set_until_gone(&mut self, key: &[u8], value: &[u8]) -> bool {
+        let mut reply = [0u8; 5];
+        let sent = self.0.write_all(&resp(&[b"SET", key, value]));
+        let set = sent.is_ok() && self.0.read_exact(&mut reply).is_ok();
+        assert!(!set || &reply == b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
+        set
+    }
+
     pub fn get(&mut self, key: &[u8]) -> String {
         String::from_utf8_lossy(&self.call(&[b"GET", key])).into_owned()
     }

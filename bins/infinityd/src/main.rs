@@ -30,7 +30,7 @@ use inf_foundation::time::{Clock, StdClock};
 use inf_foundation::{CellId, KeyHasher};
 use inf_runtime::limits::PARK_CEILING_MAX;
 use inf_runtime::net::{bound_port, listen_reuseport, pin_current_thread};
-use inf_runtime::{BackendDriver, CellLoop, LoopConfig, ParkCeiling};
+use inf_runtime::{BackendDriver, CellLoop, EndsOnPanic, LoopConfig, ParkCeiling};
 use inf_server::{NodeInfo, NoopObserver, ServerPlane, StdSegmentFs};
 use inf_store::{KeyspaceSeed, StoreConfig};
 
@@ -1230,9 +1230,9 @@ fn main() {
                 cell_main(launch, &args, boot, hasher, &wiring)
             }));
             if outcome.is_err() {
-                // The default hook already printed the panic.
-                eprintln!("infinityd: cell {i} panicked — fail-stop");
-                std::process::exit(101);
+                // A panic before the cell's loop existed: a later one ended
+                // the process in `cell_main`.
+                exit_panicked(CellId(cell));
             }
         });
         let handle = match spawned {
@@ -1364,6 +1364,15 @@ struct CleanStop(());
 fn exit_failed(cell: u16, error: &dyn std::fmt::Display) -> ! {
     eprintln!("infinityd: cell {cell} failed: {error}");
     std::process::exit(1);
+}
+
+/// Ends the process for a cell that panicked: the default hook has printed the
+/// panic. The line is written as far as it can be: a second panic here would
+/// abort, with another status.
+fn exit_panicked(cell: CellId) -> ! {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "infinityd: cell {} panicked — fail-stop", cell.0);
+    std::process::exit(101);
 }
 
 /// A fallible step of `cell_main`: its value, else [`exit_failed`] with its
@@ -1602,6 +1611,9 @@ fn cell_main(
     };
     let mut cell_loop =
         CellLoop::new(driver, StdClock::new(), pool, config, serve_mark, timer_set, executor);
+    // The last of this frame's owners: the kernel may be over the memory of
+    // any of those above it.
+    let _ends = EndsOnPanic::of(CellId(cell), exit_panicked);
     if let Some(cfg) = recovers {
         // Recovery takes this loop's own ring, which holds the directory
         // since before its first request (ADR-0222 D3).

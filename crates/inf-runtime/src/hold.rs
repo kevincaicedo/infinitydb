@@ -22,6 +22,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use inf_foundation::CellId;
+
 use crate::reactor::LoopSeal;
 
 /// Which directory a path names, against the one it was opened by.
@@ -173,6 +175,33 @@ pub enum CellMemory {
     Free,
     /// A file write, sync or read has not been reaped.
     InFlight,
+}
+
+/// Ends the process where a panic unwinds out of the frame that owns a cell's
+/// loop and its plane. Declared there after both, it drops before either: a
+/// closed ring ends no file request, so what one reads or fills is the cell's
+/// until the process has ended. A deeper frame's own locals drop before it, so
+/// none of them takes such memory out of the plane.
+#[must_use]
+pub struct EndsOnPanic {
+    cell: CellId,
+    end: fn(CellId) -> !,
+}
+
+impl EndsOnPanic {
+    /// Ends the process by `end`, for a panic of `cell`'s thread.
+    pub fn of(cell: CellId, end: fn(CellId) -> !) -> EndsOnPanic {
+        EndsOnPanic { cell, end }
+    }
+}
+
+impl Drop for EndsOnPanic {
+    fn drop(&mut self) {
+        // Canary: the panic unwinds the loop and the plane.
+        if std::thread::panicking() && !cfg!(inf_canary_cell_panic_unwinds) {
+            (self.end)(self.cell)
+        }
+    }
 }
 
 /// A driver a durable cell can recover over.

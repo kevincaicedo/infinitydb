@@ -26,6 +26,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -56,14 +57,21 @@ impl Boot {
 
     /// The same, under `--device-probe probe`.
     fn probing(data_dir: &Path, cells: u16, log: &str, probe: &str) -> Boot {
+        Boot::saying(data_dir, cells, log, probe, None)
+    }
+
+    /// The same, its standard error `said` where one is given, which the test
+    /// copies to the file.
+    fn saying(data_dir: &Path, cells: u16, log: &str, probe: &str, said: Option<Stdio>) -> Boot {
         let stderr = data_dir.parent().expect("a parent").join(log);
+        let file = File::create(&stderr).expect("stderr file");
         let node = NodeBinary::built()
             .command()
             .args(["--port", "0", "--device-probe", probe, "--segment-bytes", "16777216"])
             .args(["--cells", &cells.to_string(), "--data-dir"])
             .arg(data_dir)
             .stdout(Stdio::null())
-            .stderr(Stdio::from(File::create(&stderr).expect("stderr file")))
+            .stderr(said.unwrap_or_else(|| Stdio::from(file)))
             .spawn()
             .expect("spawn infinityd");
         Boot { node, stderr }
@@ -529,27 +537,58 @@ fn a_clean_stop_gives_the_directory_back_by_the_nodes_reap() {
     assert!(prompt >= 5, "VACUOUS: {prompt} of {RUNS} tries under {PROMPT:?} after the reap");
 }
 
-/// A node whose main thread is held as it begins to exit, every other thread
-/// of it ended and no descriptor of its closed yet. The thread that asked is
-/// its tracer; dropped, the exit goes on.
-struct AtExit(libc::pid_t);
+/// A node's thread, held as it begins to exit: no descriptor of the node's that
+/// its threads had open is closed yet by its exit. The thread that asked is its
+/// tracer; dropped, the exit goes on.
+struct AtExit {
+    node: u32,
+    thread: libc::pid_t,
+}
 
 impl AtExit {
-    /// Asks it of a node that serves.
+    /// Asks it of a serving node's main thread, whose exit is its last thread's
+    /// where the others have ended.
     fn asked(boot: &Boot) -> AtExit {
-        let pid = libc::pid_t::try_from(boot.node.id()).expect("pid");
+        AtExit::of(boot, boot.node.id())
+    }
+
+    /// Asks it of a serving node's thread, by its name.
+    fn asked_of(boot: &Boot, name: &str) -> AtExit {
+        let threads = format!("/proc/{}/task", boot.node.id());
+        let named = std::fs::read_dir(threads).expect("threads").find_map(|entry| {
+            let path = entry.expect("a thread").path();
+            let comm = std::fs::read_to_string(path.join("comm")).unwrap_or_default();
+            let tid = path.file_name()?.to_str()?.parse().ok()?;
+            (comm.trim_end() == name).then_some(tid)
+        });
+        AtExit::of(boot, named.unwrap_or_else(|| panic!("no thread {name}")))
+    }
+
+    fn of(boot: &Boot, thread: u32) -> AtExit {
+        let thread = libc::pid_t::try_from(thread).expect("a thread's number");
         // SAFETY: a ptrace request of this test's own child; neither of its
         // arguments is a pointer the kernel follows.
         let seized = unsafe {
             libc::ptrace(
                 libc::PTRACE_SEIZE,
-                pid,
+                thread,
                 std::ptr::null_mut::<libc::c_void>(),
                 libc::PTRACE_O_TRACEEXIT as usize as *mut libc::c_void,
             )
         };
         assert_eq!(seized, 0, "PTRACE_SEIZE: {}", std::io::Error::last_os_error());
-        AtExit(pid)
+        AtExit { node: boot.node.id(), thread }
+    }
+
+    /// What the node's descriptors name at that moment.
+    fn open_files(&self) -> Vec<String> {
+        let descriptors = format!("/proc/{}/task/{}/fd", self.node, self.thread);
+        let names = std::fs::read_dir(descriptors).expect("descriptors");
+        let name = |entry: std::io::Result<std::fs::DirEntry>| {
+            let path = std::fs::read_link(entry.expect("a descriptor").path()).expect("its name");
+            path.to_string_lossy().into_owned()
+        };
+        names.map(name).collect()
     }
 
     /// Waits until it has begun to exit; each signal on the way is its own.
@@ -558,8 +597,9 @@ impl AtExit {
         loop {
             let mut status = 0;
             // SAFETY: `status` is live and writable for the call.
-            let found =
-                unsafe { libc::waitpid(self.0, &raw mut status, libc::__WALL | libc::WNOHANG) };
+            let found = unsafe {
+                libc::waitpid(self.thread, &raw mut status, libc::__WALL | libc::WNOHANG)
+            };
             assert!(found >= 0, "waitpid: {}", std::io::Error::last_os_error());
             if found == 0 {
                 assert!(Instant::now() < deadline, "the node never began to exit");
@@ -580,7 +620,7 @@ impl AtExit {
         // SAFETY: a ptrace request of a child this thread traces; the last
         // argument is a signal's number, not a pointer.
         unsafe {
-            libc::ptrace(request, self.0, std::ptr::null_mut::<libc::c_void>(), signal);
+            libc::ptrace(request, self.thread, std::ptr::null_mut::<libc::c_void>(), signal);
         }
     }
 }
@@ -615,6 +655,77 @@ fn a_stopped_nodes_directory_is_its_own_until_its_last_thread_ends() {
     let mut third = Boot::of(&dir, 1, "stderr-third");
     drop(third.client());
     assert!(!third.text().contains(WAITING), "{}", third.text());
+}
+
+/// Waits until `descriptor` is ready for `events`, and answers which it is.
+fn polled(descriptor: &impl AsRawFd, events: libc::c_short) -> libc::c_short {
+    let mut poll = libc::pollfd { fd: descriptor.as_raw_fd(), events, revents: 0 };
+    let bound = libc::c_int::try_from(HANG_BOUND.as_millis()).expect("a timeout");
+    // SAFETY: one `pollfd`, live and writable for the call.
+    let ready = unsafe { libc::poll(&raw mut poll, 1, bound) };
+    assert_eq!(ready, 1, "poll: {}", std::io::Error::last_os_error());
+    poll.revents
+}
+
+/// Writes one value after another, each acknowledged, until the node is gone;
+/// `begun` counts it once the first is.
+fn writes_until_gone(mut client: Client, at: usize, begun: &AtomicU32) {
+    let value = vec![b'v'; 256 << 10];
+    let key = format!("k{at}");
+    client.ok(&[b"INF.NS", b"USE", b"al"]);
+    client.ok(&[b"SET", key.as_bytes(), &value]);
+    begun.fetch_add(1, Ordering::Release);
+    while client.set_until_gone(key.as_bytes(), &value) {}
+}
+
+/// A cell that panics ends the node as it is: its ring is not closed and
+/// nothing its plane owns is freed, for the kernel still has writes from that
+/// memory. The cell panics at the stop's line, whose reader is gone, under four
+/// clients that each wait for a write; the descriptors open as its thread
+/// begins to exit say what it dropped, and no clock does.
+#[test]
+fn a_panicked_cell_ends_the_node_with_its_ring_and_its_log_open() {
+    let dir = scratch("panic").join("data");
+    let (mut said, says) = std::io::pipe().expect("pipe");
+    let stderr = says.try_clone().expect("a second writer");
+    let mut boot = Boot::saying(&dir, 1, "stderr", "off", Some(Stdio::from(stderr)));
+    let mut copy = File::create(&boot.stderr).expect("stderr file");
+    while boot.port().is_none() {
+        assert_ne!(polled(&said, libc::POLLIN) & libc::POLLIN, 0, "the node said nothing");
+        let mut some = [0u8; 4096];
+        let got = said.read(&mut some).expect("its text");
+        copy.write_all(&some[..got]).expect("its copy");
+    }
+    let mut client = boot.client();
+    client.ok(&[b"INF.NS", b"CREATE", b"al", b"MODE", b"durable", b"FSYNC", b"always"]);
+    let begun = Arc::new(AtomicU32::new(0));
+    let clients: Vec<_> = (0..4)
+        .map(|at| {
+            let (client, begun) = (boot.client(), Arc::clone(&begun));
+            std::thread::spawn(move || writes_until_gone(client, at, &begun))
+        })
+        .collect();
+    let deadline = Instant::now() + HANG_BOUND;
+    while begun.load(Ordering::Acquire) < 4 {
+        assert!(Instant::now() < deadline, "VACUOUS: a client wrote nothing: {}", boot.text());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let exiting = AtExit::asked_of(&boot, "cell-0");
+    drop(said);
+    // No copy of the reader is left, in a child another test starts either.
+    assert_ne!(polled(&says, 0) & libc::POLLERR, 0);
+    boot.signal(libc::SIGTERM);
+    exiting.reached();
+    let open = exiting.open_files();
+    let ring = open.iter().any(|name| name.contains("[io_uring]"));
+    let log = open.iter().any(|name| name.contains("shard-0/log/"));
+    assert!(ring, "a panicked cell's ring is open until the process has ended: {open:?}");
+    assert!(log, "a panicked cell's plane is whole until the process has ended: {open:?}");
+    drop(exiting);
+    assert_eq!(boot.reaped().code(), Some(101));
+    for client in clients {
+        client.join().expect("a client");
+    }
 }
 
 /// A boot refused after it owned the directory has built no ring and written
