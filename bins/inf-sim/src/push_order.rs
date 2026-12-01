@@ -12,7 +12,7 @@
 //! registries' bytes once every connection is closed, and the engagement clauses read its counters,
 //! reserved sets and delivery lists.
 //!
-//! A NUMSUB's count stands between two sums over the subscribers' wires ([`Run::answered`]), and
+//! A NUMSUB's count stands between two sums over the subscribers' wires (`Run::answered`), and
 //! after each iteration of a cell its lists' numbers stand as its connections do (ADR-0218 A2).
 //!
 //! A subscription whose window overlaps another's of the name on its cell may be
