@@ -1249,6 +1249,22 @@ do
     expect_red_because "deny-list: a marker does not admit '$call'" \
         "no denylist-allow marker admits it but one release" env INF_CHECK_ROOT="$root" $DENY
 done
+# Nor is the call made under another name, or with no name at all.
+for line in 'unsafe extern "C" { #[link_name = "syscall"] fn call(number: i64, ...) -> i64; }' \
+    'pub fn t() { unsafe { core::arch::asm!("syscall") } }' \
+    'pub fn t() { unsafe { asm ! ("syscall") } }' 'use core::arch::asm as call;' \
+    'use std::arch::{is_x86_feature_detected, asm};' 'core::arch::global_asm!("call: syscall");' \
+    '#[unsafe(naked)] extern "C" fn t() { naked_asm!("syscall") }'
+do
+    root=$(fixture planted <<<"$line")
+    expect_red_because "deny-list: a call that lint and name miss: $line" \
+        "the data directory hold" env INF_CHECK_ROOT="$root" $DENY
+    root=$(fixture planted <<<"$line // denylist-allow: a fixture reason")
+    expect_red_because "deny-list: a marker does not admit: $line" \
+        "no denylist-allow marker admits it but one release" env INF_CHECK_ROOT="$root" $DENY
+done
+root=$(fixture planted <<<'pub fn t() { let _ = (plasm!(1), arch::plasma(2)); }')
+expect green "deny-list: a word that ends in asm is no assembly" env INF_CHECK_ROOT="$root" $DENY
 # `Fixed` alone is a table slot's type only where io_uring is named: a braced
 # import of it there is red, another crate's variant of that name is not.
 root=$(fixture planted <<<'use io_uring::{opcode, types::{Fd, Fixed}};')
