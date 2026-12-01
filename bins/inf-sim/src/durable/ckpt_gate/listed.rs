@@ -68,6 +68,9 @@ struct Run {
     /// The active segment's entry was owed at the commit.
     owed: bool,
     boot: Result<(), String>,
+    /// The commit oracle's verdict, its gate clause apart: the end was durable
+    /// ahead of the hold.
+    commit: Option<String>,
 }
 
 /// Where the log's queue ends, packed: its segment is that of the last record
@@ -111,6 +114,7 @@ fn run(seed: u64) -> Run {
     let shard = PathBuf::from("node").join("shard-0");
     let named = read_manifest(&rig.fs.disk, &shard).expect("MANIFEST").expect("a MANIFEST");
     let active = Lsn::from_u64(queued_end(&rig.stats())).segment;
+    let commit = super::super::commit::judge(0, Some(end), end, &rig.fs.disk);
     let owed = !rig.fs.disk.name_durable(&shard.join("log").join(segment_file_name(active)));
     rig.fs.disk.hold_barriers(None);
     let boot = match rig.cut_and_reboot() {
@@ -120,12 +124,12 @@ fn run(seed: u64) -> Run {
         }
         Err(refused) => Err(refused.to_string()),
     };
-    Run { list: named.segments, end: Lsn::from_u64(end).segment, owed, boot }
+    Run { list: named.segments, end: Lsn::from_u64(end).segment, owed, boot, commit }
 }
 
 #[test]
 fn a_manifest_lists_the_durable_log() {
-    let (mut owed, mut past_begin) = (0u64, 0u64);
+    let (mut owed, mut past_begin, mut judged) = (0u64, 0u64, Vec::new());
     for seed in 0..SEEDS {
         let run = run(seed);
         owed += u64::from(run.owed);
@@ -133,9 +137,12 @@ fn a_manifest_lists_the_durable_log() {
         let last = *run.list.last().expect("a list");
         assert!(last >= run.end, "seed {seed}: the list ends at {last:?}, the image {:?}", run.end);
         if let Err(refused) = run.boot {
-            panic!("seed {seed}: the boot refused the list {:?}: {refused}", run.list);
+            let (list, commit) = (run.list, run.commit);
+            panic!("seed {seed}: the boot refused the list {list:?}: {refused}; {commit:?}");
         }
+        judged.extend(run.commit.map(|what| format!("seed {seed}: {what}")));
     }
+    assert!(judged.is_empty(), "{}", judged.join("\n"));
     assert!(owed > 0, "VACUOUS active-entry-owed: every seed's active segment was durably named");
     assert!(past_begin > 0, "VACUOUS end-past-begin: no end left its begin's segment");
 }

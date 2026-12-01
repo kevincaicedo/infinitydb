@@ -59,6 +59,7 @@ use crate::resp::reply_len;
 mod audit;
 #[cfg(test)]
 mod ckpt_gate;
+mod commit;
 #[cfg(test)]
 mod idle;
 #[cfg(test)]
@@ -1356,6 +1357,10 @@ pub struct DurableReport {
     pub frame_waits_barrier: u64,
     pub frame_waits_rotation: u64,
     pub frame_waits_space: u64,
+    /// Checkpoint commits the observer judged, and footers it read pushed
+    /// ahead of the durable log: the commit oracle's engagement.
+    pub ckpt_commits_judged: u64,
+    pub ckpt_footers_past_durable: u64,
     /// Reorder-window hold episodes (ADR-0087 D2 as amended), scraped at
     /// the cut — the `m2-reorder-window` oracle's observable.
     pub frame_waits_reorder: u64,

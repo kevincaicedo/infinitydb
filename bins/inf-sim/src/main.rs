@@ -2259,6 +2259,8 @@ struct DurableFold {
     residue_slacks: u64,
     // Pool-wait coverage (ADR-0090 D9): both outcomes must occur in a
     // sweep that claims to cover the wait.
+    ckpt_commits: u64,
+    ckpt_past_durable: u64,
     waits_started: u64,
     waits_satisfied: u64,
     waits_expired: u64,
@@ -2346,6 +2348,8 @@ impl DurableFold {
         self.rotations += report.segment_rotations;
         self.residue_slacks += report.recycled_residue_slacks;
         self.waits_started += report.recycle_waits_started;
+        self.ckpt_commits += report.ckpt_commits_judged;
+        self.ckpt_past_durable += report.ckpt_footers_past_durable;
         self.waits_satisfied += report.recycle_waits_satisfied;
         self.waits_expired += report.recycle_waits_expired;
         self.inline_preallocs += report.segment_inline_preallocs;
@@ -2516,6 +2520,8 @@ impl DurableFold {
             waits_satisfied,
             waits_expired,
             inline_preallocs,
+            ckpt_commits,
+            ckpt_past_durable,
             lift_seeds,
             lift_tiered_ops,
             lift_indexed_ops,
@@ -2533,7 +2539,9 @@ impl DurableFold {
              clean_stop_torn_tails={clean_stop_torn_tails} segment_rotations={rotations} \
              recycled_residue_slacks={residue_slacks} recycle_waits_started={waits_started} \
              recycle_waits_satisfied={waits_satisfied} recycle_waits_expired={waits_expired} \
-             segment_inline_preallocs={inline_preallocs} lift_seeds={lift_seeds} \
+             segment_inline_preallocs={inline_preallocs} \
+             ckpt_commits_judged={ckpt_commits} \
+             ckpt_footers_past_durable={ckpt_past_durable} lift_seeds={lift_seeds} \
              lift_tiered_ops={lift_tiered_ops} lift_indexed_ops={lift_indexed_ops} \
              lift_sidecars_loaded={lift_sidecars_loaded} stale_residue_slacks={stale_slacks} \
              lift_plants={lift_plants} lift_plant_lifts={lift_plant_lifts} \

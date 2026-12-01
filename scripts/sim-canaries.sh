@@ -1301,6 +1301,8 @@ ordered_rows=(
   "inf_canary_ckpt_begin_gate crate-test inf-sim lib always_an_image_is_named_once_the_durable_log_completes_it captured past durable"
   "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_a_loaded_index_is_its_tables captured past durable"
   "inf_canary_ckpt_begin_gate crate-test inf-sim lib everysec_held_a_cold_blob_keeps_its_extent captured past durable"
+  # The same read by the commit's observer in the sweep's own scenario.
+  "inf_canary_ckpt_begin_gate m2-durable ckpt-captured --seed 0xD5EE0087"
   # A rename discharges nothing (ADR-0221 D4). Planted, it answers what began the attempt,
   # and an abandon after it finds none to hand back.
   "inf_canary_ckpt_discharge_at_rename crate-test inf-server lib an_ended_attempt_hands_back_what_began_it the latch, (Request, Abandon,"
@@ -1542,8 +1544,10 @@ ordered_rows=(
   # The list ends at the durable watermark's segment (ADR-0221 D5). Planted, it runs through
   # the active one, whose name a cut can take.
   "inf_canary_manifest_lists_active crate-test inf-sim lib a_manifest_lists_the_durable_log the boot refused the list"
+  "inf_canary_manifest_lists_active crate-test inf-sim lib a_manifest_lists_the_durable_log ckpt-list-owed"
   # The list reaches the image's end (ADR-0221 D5). Planted, it ends at the begin's segment.
   "inf_canary_manifest_lists_begin crate-test inf-sim lib a_manifest_lists_the_durable_log the list ends at"
+  "inf_canary_manifest_lists_begin m2-durable ckpt-list-short --seed 0xD5EE0001"
   # The plane's mark ends the parser at once (QUIT's rule). Planted, it is a side flag beside a
   # live parser, and a SET reaped after a QUIT, while its +OK is unsent, runs.
   "inf_canary_mark_applied_late crate-test inf-server lib a_set_after_quit_does_not_run post-quit-ran"

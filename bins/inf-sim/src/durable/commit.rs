@@ -1,0 +1,141 @@
+//! The checkpoint's commit, judged from outside its gate (ADR-0221 D1, D5):
+//! what was staged when the footer was pushed, read as the log's queued end,
+//! against the watermark of the step before the commit was read; and the
+//! MANIFEST's list against the disk's own table of durable names.
+
+use std::path::PathBuf;
+
+use inf_log::{Lsn, read_manifest, segment_file_name};
+use inf_server::{DurableStats, SimDisk};
+
+use super::{DurableReport, Node};
+
+/// A footer's push, as its step was read.
+#[derive(Clone, Copy)]
+struct Footer {
+    /// Frames sealed by then. The builder seals whole, one frame an
+    /// iteration, so the next one holds the last record staged.
+    frames_queued: u64,
+    /// The log's queued end once that record is in a frame.
+    end: Option<u64>,
+}
+
+/// A cell as the step before read it.
+#[derive(Clone, Copy)]
+struct CellCommits {
+    footers: u64,
+    published: u64,
+    durable: u64,
+    /// The last footer pushed since this oracle's first read of the cell.
+    footer: Option<Footer>,
+}
+
+/// One life's commits, a slot a cell: `None` until its plane is installed.
+pub(super) struct CommitOracle {
+    seed: u64,
+    cells: Vec<Option<CellCommits>>,
+}
+
+/// Footers pushed: each asks for the log's sync. The canary that asks for
+/// none counts them apart.
+pub(super) fn footers(stats: &DurableStats) -> u64 {
+    #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
+    return stats.ckpt_footers;
+    #[cfg(not(inf_canary_ckpt_footer_owes_no_sync))]
+    stats.ckpt_end_syncs
+}
+
+impl CommitOracle {
+    pub(super) fn new(seed: u64, cells: u16) -> CommitOracle {
+        CommitOracle { seed, cells: vec![None; usize::from(cells)] }
+    }
+
+    pub(super) fn sample(&mut self, node: &Node, disk: &SimDisk, report: &mut DurableReport) {
+        for (cell, slot) in self.cells.iter_mut().enumerate() {
+            let Some(stats) = node.plane(cell).durable_stats() else { continue };
+            let queued = stats.last_durable_lsn + stats.watermark_lag_lsn;
+            let commits = slot.get_or_insert(CellCommits {
+                footers: footers(&stats),
+                published: stats.manifests_published,
+                durable: stats.last_durable_lsn,
+                footer: None,
+            });
+            if footers(&stats) > commits.footers {
+                commits.footer = Some(Footer { frames_queued: stats.frames_queued, end: None });
+                report.ckpt_footers_past_durable +=
+                    u64::from(stats.records_staged > 0 || queued > stats.last_durable_lsn);
+            }
+            if let Some(footer) = &mut commits.footer
+                && footer.end.is_none()
+                && (stats.records_staged == 0 || stats.frames_queued > footer.frames_queued)
+            {
+                footer.end = Some(queued);
+            }
+            if stats.manifests_published > commits.published
+                && let Some(footer) = commits.footer
+            {
+                report.ckpt_commits_judged += 1;
+                if let Some(what) = judge(cell, footer.end, commits.durable, disk) {
+                    report.violations.push(format!("CKPT COMMIT seed {:#x} {what}", self.seed));
+                }
+            }
+            commits.footers = footers(&stats);
+            commits.published = stats.manifests_published;
+            commits.durable = stats.last_durable_lsn;
+        }
+    }
+}
+
+/// What a commit says that its cell's log and disk do not hold.
+pub(super) fn judge(cell: usize, end: Option<u64>, durable: u64, disk: &SimDisk) -> Option<String> {
+    let Some(end) = end else {
+        return Some(format!(
+            "ckpt-captured: cell {cell}: the footer's last record is in no frame"
+        ));
+    };
+    if durable < end {
+        return Some(format!(
+            "ckpt-captured: cell {cell}: past the durable log: the footer's last record \
+             ends at {end}, the log was durable through {durable}"
+        ));
+    }
+    let shard = PathBuf::from("node").join(format!("shard-{cell}"));
+    let named = match read_manifest(disk, &shard) {
+        Ok(Some(named)) => named,
+        other => return Some(format!("ckpt-unnamed: cell {cell}: {other:?}")),
+    };
+    let (listed, reach) = (named.segments.last().copied(), Lsn::from_u64(end).segment);
+    if listed.is_none_or(|listed| listed < reach) {
+        return Some(format!(
+            "ckpt-list-short: cell {cell}: the list ends at {listed:?}, the footer's last \
+             record is in {reach:?}"
+        ));
+    }
+    let owed = named
+        .segments
+        .iter()
+        .find(|&&id| !disk.name_durable(&shard.join("log").join(segment_file_name(id))));
+    owed.map(|id| {
+        format!("ckpt-list-owed: cell {cell}: the list names {id:?}, whose directory entry is owed")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{DurableScenario, run_durable_scenario};
+
+    /// The oracle reads commits, and footers whose log was behind them, in
+    /// the sweep's own scenario.
+    #[test]
+    fn a_sweeps_commits_are_judged() {
+        let (mut judged, mut past) = (0u64, 0u64);
+        for seed in 0..24u64 {
+            let report = run_durable_scenario(&DurableScenario::m2_durable(seed));
+            assert!(report.violations.is_empty(), "seed {seed:#x}: {:?}", report.violations);
+            judged += report.ckpt_commits_judged;
+            past += report.ckpt_footers_past_durable;
+        }
+        assert!(judged > 0, "VACUOUS ckpt-commit: no commit was judged");
+        assert!(past > 0, "VACUOUS ckpt-commit: no footer was pushed ahead of the log");
+    }
+}

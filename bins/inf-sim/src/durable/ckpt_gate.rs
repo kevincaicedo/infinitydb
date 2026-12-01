@@ -566,14 +566,8 @@ impl Life {
         self.node.plane(0).durable_stats().expect("the cell's durable plane")
     }
 
-    /// Footers pushed: each asks for the log's sync. The canary that asks
-    /// for none counts them apart.
     fn footers(&self) -> u64 {
-        let stats = self.stats();
-        #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
-        return stats.ckpt_footers;
-        #[cfg(not(inf_canary_ckpt_footer_owes_no_sync))]
-        stats.ckpt_end_syncs
+        super::commit::footers(&self.stats())
     }
 
     fn state(&self, ns: NsId) -> State {
