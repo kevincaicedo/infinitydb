@@ -22,6 +22,7 @@ use resp_client::Client;
 
 use std::fs::File;
 use std::hash::{DefaultHasher, Hasher};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -49,10 +50,15 @@ struct Boot {
 impl Boot {
     /// A node of `cells` over `data_dir`, its standard error beside it.
     fn of(data_dir: &Path, cells: u16, log: &str) -> Boot {
+        Boot::probing(data_dir, cells, log, "off")
+    }
+
+    /// The same, under `--device-probe probe`.
+    fn probing(data_dir: &Path, cells: u16, log: &str, probe: &str) -> Boot {
         let stderr = data_dir.parent().expect("a parent").join(log);
         let node = NodeBinary::built()
             .command()
-            .args(["--port", "0", "--device-probe", "off", "--segment-bytes", "16777216"])
+            .args(["--port", "0", "--device-probe", probe, "--segment-bytes", "16777216"])
             .args(["--cells", &cells.to_string(), "--data-dir"])
             .arg(data_dir)
             .stdout(Stdio::null())
@@ -100,13 +106,38 @@ impl Boot {
         assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
     }
 
+    /// Waits until it has exited or serves.
+    fn exits_or_serves(&mut self) {
+        let deadline = Instant::now() + HANG_BOUND;
+        while self.node.try_wait().expect("try_wait").is_none() && !self.serves() {
+            assert!(Instant::now() < deadline, "neither exits nor serves: {}", self.text());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A key's read is answered: every cell has recovered.
+    fn serves(&self) -> bool {
+        let Some(port) = self.port() else { return false };
+        let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+            return false;
+        };
+        stream.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
+        let mut reply = [0u8; 1];
+        stream.write_all(b"*1\r\n$6\r\nDBSIZE\r\n").is_ok()
+            && stream.read_exact(&mut reply).is_ok()
+            && &reply == b":"
+    }
+
+    fn port(&self) -> Option<u16> {
+        let text = self.text();
+        let port = text.lines().find_map(|line| line.strip_prefix("infinityd: listening on "));
+        port.and_then(|port| port.trim().parse().ok())
+    }
+
     /// A connection to it, out of its loading window.
     fn client(&mut self) -> Client {
         self.says("listening on");
-        let text = self.text();
-        let port = text.lines().find_map(|line| line.strip_prefix("infinityd: listening on "));
-        let port = port.and_then(|port| port.trim().parse().ok()).expect("a port");
-        Client::connect(port)
+        Client::connect(self.port().expect("a port"))
     }
 }
 
@@ -204,6 +235,25 @@ fn a_living_owner_is_refused_at_once() {
     assert!(!text.contains(WAITING), "a living owner is not waited for: {text}");
 }
 
+/// A living owner whose `LOCK` was deleted is found by the directory's own
+/// lock: the second boot names it and waits (its bound is the unit test's).
+#[test]
+fn a_living_owner_with_its_lock_file_deleted_is_named_and_waited_for() {
+    let dir = scratch("deleted").join("data");
+    let mut owner = Boot::of(&dir, 1, "stderr-owner");
+    drop(owner.client());
+    std::fs::remove_file(dir.join("LOCK")).expect("deleted");
+    let mut second = Boot::of(&dir, 1, "stderr-second");
+    second.says(WAITING);
+    let named = format!("held by pid {} (infinityd)", owner.node.id());
+    assert!(second.text().contains(&named), "{}", second.text());
+    second.signal(libc::SIGTERM);
+    let (code, text) = second.exits();
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("key-hash secret"), "nothing of it was read: {text}");
+    assert_eq!(owner.client().call(&[b"PING"]), b"+PONG\r\n");
+}
+
 #[test]
 fn a_stop_in_the_wait_exits_zero_and_changes_nothing() {
     for signal in [libc::SIGTERM, libc::SIGINT] {
@@ -239,6 +289,105 @@ fn a_directory_replaced_in_the_wait_is_refused_and_neither_is_touched() {
     assert!(!text.contains("key-hash secret"), "nothing of it was read: {text}");
     assert_eq!(image(&moved), before);
     assert_eq!(image(&dir), Vec::new());
+}
+
+#[test]
+fn a_link_flipped_in_the_wait_is_refused_and_neither_directory_is_touched() {
+    let (dir, other) = (served("link"), served("link-other"));
+    drop(dead_ring(&other));
+    let (link, next) = (dir.with_extension("link"), dir.with_extension("next"));
+    std::os::unix::fs::symlink(&dir, &link).expect("a link");
+    std::os::unix::fs::symlink(&other, &next).expect("another");
+    let ring = dead_ring(&dir);
+    let mut boot = Boot::of(&link, 1, "stderr-second");
+    boot.says(WAITING);
+    let before = (image(&dir), image(&other));
+    std::fs::rename(&next, &link).expect("the link flipped");
+    drop(ring);
+    let (code, text) = boot.exits();
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("names another directory"), "{text}");
+    assert!(!text.contains("key-hash secret"), "nothing of either was read: {text}");
+    assert_eq!((image(&dir), image(&other)), before);
+}
+
+/// The files of `dir`'s logs, and nothing else of its image.
+fn log_image(dir: &Path) -> Vec<(PathBuf, u64, SystemTime, u64)> {
+    let mut image = image(dir);
+    image.retain(|(path, ..)| path.to_string_lossy().contains("/shard-"));
+    assert!(!image.is_empty(), "a log");
+    image
+}
+
+/// The path names another directory once the boot owns the first, its device
+/// probe still running: no cell reads a log of either. The other is a copy, so
+/// a boot that did not ask again would serve it, under the first one's locks.
+#[test]
+fn a_directory_replaced_in_the_device_probe_is_refused_before_its_log_is_read() {
+    let dir = scratch("probe").join("data");
+    let mut first = Boot::of(&dir, 1, "stderr-first");
+    let mut client = first.client();
+    client.ok(&[b"INF.NS", b"CREATE", b"al", b"MODE", b"durable", b"FSYNC", b"always"]);
+    client.ok(&[b"INF.NS", b"USE", b"al"]);
+    client.ok(&[b"SET", b"key", b"value"]);
+    drop(first);
+    drop(dead_ring(&dir));
+    let copy = dir.with_extension("copy");
+    let copied = std::process::Command::new("cp").arg("-a").args([&dir, &copy]).status();
+    assert!(copied.expect("cp").success());
+    let mut boot = Boot::probing(&dir, 1, "stderr-second", "auto");
+    boot.says("key-hash secret");
+    let scratch = probe_scratch(&mut boot, &dir, &copy);
+    boot.signal(libc::SIGSTOP);
+    for name in scratch {
+        std::fs::hard_link(dir.join(&name), copy.join(&name)).expect("the probe's own file");
+    }
+    exchange(&dir, &copy);
+    boot.signal(libc::SIGCONT);
+    let probing = !boot.text().contains("io-properties: ");
+    assert!(probing, "VACUOUS: the probe was over before the path moved: {}", boot.text());
+    let before = (log_image(&dir), log_image(&copy));
+    boot.exits_or_serves();
+    let text = boot.text();
+    let asked = text.contains("names another directory");
+    assert!(asked, "the path is asked again before a cell reads its log: {text}");
+    assert_eq!(boot.reaped().code(), Some(1), "{text}");
+    assert_eq!((log_image(&dir), log_image(&copy)), before);
+}
+
+/// The names the device probe has made in `dir`, which its copy has not: it
+/// opens them by path, so they are put in both, or the probe itself refuses.
+fn probe_scratch(boot: &mut Boot, dir: &Path, copy: &Path) -> Vec<std::ffi::OsString> {
+    boot.says("probing the device");
+    let deadline = Instant::now() + HANG_BOUND;
+    loop {
+        let names = std::fs::read_dir(dir).expect("read").map(|name| name.expect("name"));
+        let made: Vec<_> =
+            names.map(|name| name.file_name()).filter(|name| !copy.join(name).exists()).collect();
+        if !made.is_empty() {
+            return made;
+        }
+        assert!(Instant::now() < deadline, "the probe made nothing: {}", boot.text());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Swaps what two paths name, in one step.
+fn exchange(one: &Path, other: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).expect("a path");
+    let (one, other) = (c(one), c(other));
+    // SAFETY: both paths are NUL-terminated and live past the call.
+    let swapped = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            one.as_ptr(),
+            libc::AT_FDCWD,
+            other.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    assert_eq!(swapped, 0, "{}", std::io::Error::last_os_error());
 }
 
 #[test]
