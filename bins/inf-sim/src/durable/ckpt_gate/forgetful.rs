@@ -34,10 +34,10 @@ pub(super) struct Faults {
     refuse_opens: u32,
     fail_barriers: u32,
     refuse_renames: u32,
-    /// The log directory's barriers are kept in the device's queue: each is
+    /// This directory's barriers are kept in the device's queue: each is
     /// asked of a file of [`HELD`] instead, whose syncs the leg's hold names,
     /// so the directory's names stay its own to lose.
-    pub(super) hold_log_dir: bool,
+    pub(super) hold_dir: Option<&'static str>,
     held: u32,
     /// `.ick` names no barrier of the directory has been asked over.
     owed: BTreeSet<PathBuf>,
@@ -215,7 +215,7 @@ impl SegmentFs for ForgetfulDirFs {
 
     fn open_dir(&self, dir: &Path) -> io::Result<ForgetfulFile> {
         let mut faults = self.faults.borrow_mut();
-        if faults.hold_log_dir && dir.file_name().is_some_and(|name| name == "log") {
+        if faults.hold_dir.is_some_and(|held| dir.ends_with(held)) {
             let held = Path::new(HELD).join(faults.held.to_string());
             faults.held += 1;
             self.disk.create_dir_all(Path::new(HELD))?;

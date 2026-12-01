@@ -101,7 +101,7 @@ fn run(seed: u64) -> Run {
     while rig.stats().last_durable_lsn < end {
         storm.step(&mut rig, &mut client);
     }
-    rig.fs.arm(|faults| faults.hold_log_dir = true);
+    rig.fs.arm(|faults| faults.hold_dir = Some("log"));
     let by = rig.clock.now().saturating_add(Nanos(2_000_000_000));
     let rotations = rig.stats().segment_rotations;
     while rig.stats().segment_rotations < rotations + 2 && rig.clock.now() < by {
@@ -145,4 +145,42 @@ fn a_manifest_lists_the_durable_log() {
     assert!(judged.is_empty(), "{}", judged.join("\n"));
     assert!(owed > 0, "VACUOUS active-entry-owed: every seed's active segment was durably named");
     assert!(past_begin > 0, "VACUOUS end-past-begin: no end left its begin's segment");
+}
+
+/// The other directory alone: the log's names are durable and the `.ick`'s is
+/// owed. The swap stages nothing for it, and a cut leaves the old unit whole.
+#[test]
+fn a_swap_waits_for_its_images_directory() {
+    const HELD: Nanos = Nanos(1_500_000_000);
+    let mut past_begin = 0u64;
+    for seed in 0..SEEDS {
+        let (mut rig, mut client, preload) = Rig::loaded(shape(seed));
+        let mut storm = Storm { model: State::new(), sent: std::collections::VecDeque::new() };
+        rig.ok(&mut client, &[b"INF.CKPT"]);
+        rig.until("the walk", |rig| rig.stats().ckpt_in_progress == 1).expect("a served step");
+        rig.fs.arm(|faults| faults.hold_dir = Some("ckpt"));
+        rig.fs.disk.hold_barriers(Some(is_held_dir));
+        let (footers, rotations) = (rig.stats().ckpt_end_syncs, rig.stats().segment_rotations);
+        while rig.stats().ckpt_end_syncs == footers {
+            storm.step(&mut rig, &mut client);
+        }
+        let at_footer = rig.stats();
+        let by = rig.clock.now().saturating_add(HELD);
+        while rig.clock.now() < by {
+            storm.step(&mut rig, &mut client);
+        }
+        // The log is durable past the end and its next segments are named.
+        let stats = rig.stats();
+        assert!(stats.last_durable_lsn > queued_end(&at_footer), "VACUOUS end-durable");
+        assert!(stats.segment_rotations > at_footer.segment_rotations, "VACUOUS rotated-past");
+        past_begin += u64::from(at_footer.segment_rotations > rotations);
+        assert_eq!(rig.published(), 1, "seed {seed}: published with the image's name owed");
+        rig.fs.disk.hold_barriers(None);
+        let mut rig = match rig.cut_and_reboot() {
+            Ok(rig) => rig,
+            Err(refused) => panic!("seed {seed}: the boot refused the old unit: {refused}"),
+        };
+        rig.holds(&preload);
+    }
+    assert!(past_begin > 0, "VACUOUS end-past-begin: no footer left its begin's segment");
 }
