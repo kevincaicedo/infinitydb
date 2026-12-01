@@ -1096,7 +1096,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         }
         // ---- index trees' spare chunks, ahead of the walk below so that a
         // build holds no freed memory back.
-        self.maintain_idx_trim(cx);
+        let mut spares = TrimAllowance::tick();
+        self.maintain_idx_trim(cx, &mut spares);
         // ---- index backfill (M4.5-S05, ADR-0216 D16): budgeted walk slices
         // on the Maintenance class, then readiness publication and the D7
         // catalog flip. Guarded on registry emptiness (one Vec-len load
@@ -1112,11 +1113,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         // (the cached-flag refresh keeps the write path one branch).
         let evict_budget = cx.budget(GroupClass::Maintenance);
         if evict_budget > 0 {
-            let stats = self
-                .shared
-                .store
-                .borrow_mut()
-                .evict_tick(cx.now, EvictBudget { max_evictions: evict_budget });
+            let budget = EvictBudget { max_evictions: evict_budget };
+            let stats = self.shared.store.borrow_mut().evict_tick(cx.now, budget, &mut spares);
             let spent = u64::from(stats.spent());
             let units = (spent + stats.scanned_slots / 64).min(u64::from(u32::MAX)) as u32;
             if units > 0 {
@@ -1246,13 +1244,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// a Maintenance unit an allocation freed. Not while the cell boots: the
     /// loader empties trees there and fills them again.
     #[cfg_attr(not(feature = "doc"), allow(unused_variables, reason = "the trees are doc-only"))]
-    fn maintain_idx_trim(&mut self, cx: &mut LoopCx<'_>) {
+    fn maintain_idx_trim(&mut self, cx: &mut LoopCx<'_>, spares: &mut TrimAllowance) {
         #[cfg(feature = "doc")]
         if self.boot.is_none() {
             let budget = cx.budget(GroupClass::Maintenance);
             let mut store = self.shared.store.borrow_mut();
             if budget > 0 && !store.idx_registry().is_empty() {
-                let freed = store.idx_trim_tick(budget);
+                let freed = store.idx_trim_tick(budget, spares);
                 if freed > 0 {
                     cx.charge(GroupClass::Maintenance, freed);
                 }

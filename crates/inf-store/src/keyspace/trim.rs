@@ -35,6 +35,27 @@ pub(super) enum TrimScope {
     Namespace(NsId),
 }
 
+/// What one MAINTAIN tick, or one write's gate, may still free of the trees'
+/// spares. A trim step takes one and spends it, so the calls of a tick that
+/// free spares share its row of `limits`: none can be made without it.
+#[derive(Debug)]
+pub struct TrimAllowance {
+    left: u32,
+}
+
+impl TrimAllowance {
+    /// A MAINTAIN tick's, for its trim and its eviction pass together.
+    #[must_use]
+    pub fn tick() -> TrimAllowance {
+        TrimAllowance { left: crate::limits::IDX_TRIM_ALLOCATIONS_PER_TICK_MAX }
+    }
+
+    /// One blocked write's.
+    pub(super) fn write() -> TrimAllowance {
+        TrimAllowance { left: crate::limits::IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX }
+    }
+}
+
 /// What one trim step came to.
 #[cfg_attr(not(feature = "doc"), expect(dead_code, reason = "a slim build has no tree"))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -50,18 +71,12 @@ pub(super) enum TrimStep {
 #[cfg(feature = "doc")]
 impl Keyspace {
     /// One trim slice (MAINTAIN): frees spare chunks of marked trees, at most
-    /// `budget` allocations and never above
-    /// [`IDX_TRIM_ALLOCATIONS_PER_TICK_MAX`]; answers those freed, the units
-    /// to charge. It resumes after the last tree it trimmed, so every marked
-    /// tree has its turn before any has a second.
-    ///
-    /// [`IDX_TRIM_ALLOCATIONS_PER_TICK_MAX`]: crate::limits::IDX_TRIM_ALLOCATIONS_PER_TICK_MAX
-    pub fn idx_trim_tick(&mut self, budget: u32) -> u32 {
-        let budget = budget.min(crate::limits::IDX_TRIM_ALLOCATIONS_PER_TICK_MAX);
+    /// `budget` allocations and never above the tick's allowance; answers
+    /// those freed, the units to charge. It resumes after the last tree it
+    /// trimmed, so every marked tree has its turn before any has a second.
+    pub fn idx_trim_tick(&mut self, budget: u32, spares: &mut TrimAllowance) -> u32 {
         let mut left = budget;
-        while let TrimStep::Freed(freed) = self.trim_step(TrimScope::Cell, left) {
-            #[cfg(not(inf_canary_trim_unbounded))]
-            debug_assert!(freed <= left, "a tick frees at most its budget");
+        while let TrimStep::Freed(freed) = self.trim_step(TrimScope::Cell, left, spares) {
             left = left.saturating_sub(freed);
         }
         if left < budget {
@@ -73,13 +88,23 @@ impl Keyspace {
     }
 
     /// One step of the next marked tree of `scope`, after the last one
-    /// trimmed.
-    pub(super) fn trim_step(&mut self, scope: TrimScope, budget: u32) -> TrimStep {
+    /// trimmed: at most `budget` allocations, and what `spares` has left,
+    /// which it spends.
+    pub(super) fn trim_step(
+        &mut self,
+        scope: TrimScope,
+        budget: u32,
+        spares: &mut TrimAllowance,
+    ) -> TrimStep {
         let Some((ns, id)) = self.next_marked(scope) else { return TrimStep::Unmarked };
+        let budget = budget.min(spares.left);
         let step = self.existing_store_mut(ns).map_or(0, |store| store.idx.trim_step(id, budget));
         if step == 0 {
             return TrimStep::Short;
         }
+        #[cfg(not(inf_canary_trim_unbounded))]
+        debug_assert!(step <= budget, "a step frees at most its budget");
+        spares.left = spares.left.saturating_sub(step);
         self.trim_at = Some((ns, id));
         self.trim_allocations += u64::from(step);
         TrimStep::Freed(step)
@@ -176,7 +201,12 @@ impl Keyspace {
 
 #[cfg(not(feature = "doc"))]
 impl Keyspace {
-    pub(super) fn trim_step(&mut self, _scope: TrimScope, _budget: u32) -> TrimStep {
+    pub(super) fn trim_step(
+        &mut self,
+        _scope: TrimScope,
+        _budget: u32,
+        _spares: &mut TrimAllowance,
+    ) -> TrimStep {
         TrimStep::Unmarked
     }
 
@@ -190,7 +220,10 @@ impl Keyspace {
 mod tests {
     use super::*;
     use crate::index_key::IndexKeyType;
-    use crate::limits::{IDX_TRIM_ALLOCATIONS_PER_TICK_MAX, POOL_SPARE_CHUNKS_KEEP};
+    use crate::limits::{
+        IDX_TRIM_ALLOCATIONS_PER_TICK_MAX, IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX,
+        POOL_SPARE_CHUNKS_KEEP,
+    };
     use crate::ordered::PkRef;
     use crate::ordered::tests::{ALLOC, view};
     use crate::store::SetOptions;
@@ -271,11 +304,21 @@ mod tests {
         ks.idx_tree(ns, id).expect("attached")
     }
 
+    /// A tick's trim alone.
+    fn tick(ks: &mut Keyspace, budget: u32) -> u32 {
+        ks.idx_trim_tick(budget, &mut TrimAllowance::tick())
+    }
+
+    /// A tick's eviction pass alone.
+    fn evict_tick(ks: &mut Keyspace, max_evictions: u32) -> EvictStats {
+        ks.evict_tick(NOW, EvictBudget { max_evictions }, &mut TrimAllowance::tick())
+    }
+
     /// Ticks while a store is marked; each frees something.
     fn drain(ks: &mut Keyspace) -> u32 {
         let mut ticks = 0;
         while ks.trees.marked_stores() > 0 {
-            assert!(ks.idx_trim_tick(u32::MAX) > 0, "a marked tree's tick frees something");
+            assert!(tick(ks, u32::MAX) > 0, "a marked tree's tick frees something");
             ticks += 1;
         }
         ticks
@@ -377,7 +420,7 @@ mod tests {
             for budget in [0, 1, 2, 4, 5, 15, 16, 17, u32::MAX] {
                 let before = ks.idx_backing().trim_allocations;
                 let marked = ks.trees.marked_stores() > 0;
-                let answered = ks.idx_trim_tick(budget);
+                let answered = tick(&mut ks, budget);
                 let freed = ks.idx_backing().trim_allocations - before;
                 let most = u64::from(budget.min(IDX_TRIM_ALLOCATIONS_PER_TICK_MAX));
                 assert!(freed <= most, "a tick of {budget} freed {freed}");
@@ -404,7 +447,10 @@ mod tests {
         }
         ks.flush_all(NOW);
         let turn = |ks: &mut Keyspace| {
-            assert!(matches!(ks.trim_step(TrimScope::Cell, 1), TrimStep::Freed(1)));
+            assert!(matches!(
+                ks.trim_step(TrimScope::Cell, 1, &mut TrimAllowance::tick()),
+                TrimStep::Freed(1)
+            ));
             ks.trim_at.expect("a tree was trimmed")
         };
         for _ in 0..3 {
@@ -443,9 +489,9 @@ mod tests {
                 ks.set_pressure(PressureConfig { limit_bytes: limit, policy, samples: 5 });
                 assert!(ks.over_limit(), "the spares count until freed");
                 if tick {
-                    let evicted = ks.evict_tick(NOW, EvictBudget::default());
+                    let evicted = evict_tick(&mut ks, 64);
                     assert_eq!(evicted.evicted, 0, "a key died with a tree marked");
-                    assert!((1..=64).contains(&evicted.spares_freed));
+                    assert!((1..=16).contains(&evicted.spares_freed));
                 } else {
                     assert_eq!(ks.free_for_write(NOW), Ok(()), "{policy:?}");
                 }
@@ -482,9 +528,9 @@ mod tests {
                 ks.ns_set_memory(b"cache", Some(policy), Some(share)).expect("a budget");
                 assert!(ks.ns_over_limit(CACHE), "the spares count until freed");
                 if tick {
-                    let evicted = ks.evict_tick(NOW, EvictBudget::default());
+                    let evicted = evict_tick(&mut ks, 64);
                     assert_eq!(evicted.evicted, 0, "a key died with a tree marked");
-                    assert!((1..=64).contains(&evicted.spares_freed));
+                    assert!((1..=16).contains(&evicted.spares_freed));
                 } else {
                     assert_eq!(ks.ns_free_for_write(CACHE, NOW), Some(Ok(())), "{policy:?}");
                 }
@@ -493,6 +539,81 @@ mod tests {
                 assert_eq!(left, other, "another store's spares are not its budget's");
                 check_marks(&ks);
             }
+        }
+    }
+
+    /// A tick's trim and its eviction pass free at most the tick's limit
+    /// between them, whatever evictions the pass is given and however many
+    /// budgets it serves; past it the pass ends, and a key dies in no tick
+    /// that leaves a tree it counts marked.
+    #[test]
+    fn a_tick_frees_one_allowance_across_its_trim_and_its_passes() {
+        let mut ks = indexed(&[1, 2]);
+        cache(&mut ks, EvictionPolicy::AllKeysRandom, Some(1 << 30));
+        declare(&mut ks, CACHE, IndexId(4));
+        for (ns, id) in [(NsId(0), 1), (NsId(0), 2), (CACHE, 4)] {
+            fill(&mut ks, ns, IndexId(id), 0..40_000);
+        }
+        ks.flush_all(NOW);
+        set_keys(&mut ks, NsId(0), 2_000);
+        set_keys(&mut ks, CACHE, 2_000);
+        let policy = EvictionPolicy::AllKeysRandom;
+        ks.set_pressure(PressureConfig { limit_bytes: 1, policy, samples: 5 });
+        ks.ns_set_memory(b"cache", Some(policy), Some(1)).expect("a budget");
+        let keys = |ks: &Keyspace| ks.db(0).expect("db 0").len();
+        let spares = ks.idx_backing().trim_allocations;
+        let (mut ticks, mut alone, mut died) = (0, 0, 0);
+        while ks.trees.marked_stores() > 0 {
+            let (was, held) = (ks.idx_backing().trim_allocations, keys(&ks));
+            let mut left = TrimAllowance::tick();
+            let trimmed = ks.idx_trim_tick([0, 5, u32::MAX][ticks % 3], &mut left);
+            let pass = ks.evict_tick(NOW, EvictBudget { max_evictions: 4096 }, &mut left);
+            let freed = ks.idx_backing().trim_allocations - was;
+            assert_eq!(freed, u64::from(trimmed) + pass.spares_freed);
+            assert!(freed <= u64::from(IDX_TRIM_ALLOCATIONS_PER_TICK_MAX), "a tick freed {freed}");
+            assert!(freed > 0, "a tick freed nothing with a tree marked");
+            alone += u32::from(trimmed == 0);
+            let db_marked = ks.db(0).expect("db 0").idx.marked().count() > 0;
+            assert!(!db_marked || keys(&ks) == held, "a key died with a tree marked");
+            died += held - keys(&ks);
+            ticks += 1;
+        }
+        let spares = ks.idx_backing().trim_allocations - spares;
+        let least = spares.div_ceil(u64::from(IDX_TRIM_ALLOCATIONS_PER_TICK_MAX));
+        assert!(ticks as u64 >= least && least > 4, "VACUOUS: {spares} spares, {ticks} ticks");
+        assert!(alone > 0, "VACUOUS: no pass had the whole allowance");
+        evict_tick(&mut ks, 64);
+        assert!(died > 0 || keys(&ks) < 2_000, "VACUOUS: keys follow the spares");
+    }
+
+    /// A write's gate frees at most its own allowance, and past it ends with
+    /// a tree marked and no key dead.
+    #[test]
+    fn a_gate_frees_its_own_allowance() {
+        for of_namespace in [false, true] {
+            let mut ks = indexed(&[1]);
+            cache(&mut ks, EvictionPolicy::AllKeysRandom, Some(1));
+            declare(&mut ks, CACHE, IndexId(3));
+            fill(&mut ks, NsId(0), IndexId(1), 0..20_000);
+            fill(&mut ks, CACHE, IndexId(3), 0..20_000);
+            ks.flush_all(NOW);
+            set_keys(&mut ks, NsId(0), 100);
+            set_keys(&mut ks, CACHE, 100);
+            let policy = EvictionPolicy::AllKeysRandom;
+            ks.set_pressure(PressureConfig { limit_bytes: 1, policy, samples: 5 });
+            for left in [0, 1, 4, 5, 7] {
+                let spares = &mut TrimAllowance { left };
+                let pass = if of_namespace {
+                    ks.evict_ns_toward(0, 1, INLINE_MAX_EVICTIONS, spares, NOW)
+                } else {
+                    ks.evict_toward(1, INLINE_MAX_EVICTIONS, spares, NOW)
+                };
+                assert!(pass.spares_freed <= u64::from(left), "{} of {left}", pass.spares_freed);
+                assert!(left < 5 || pass.spares_freed > 0, "an allowance of {left} freed nothing");
+                assert_eq!(pass.evicted, 0, "a key died with a tree marked");
+                check_marks(&ks);
+            }
+            assert_eq!(TrimAllowance::write().left, IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX);
         }
     }
 
@@ -507,7 +628,7 @@ mod tests {
         let pressure =
             PressureConfig { limit_bytes: 1, policy: EvictionPolicy::AllKeysRandom, samples: 5 };
         ks.set_pressure(pressure);
-        let stats = ks.evict_tick(NOW, EvictBudget::default());
+        let stats = evict_tick(&mut ks, 64);
         assert!(stats.spares_freed > 0, "VACUOUS: no spare was freed");
         assert!(stats.evicted > 0, "VACUOUS: no key was evicted");
         assert_eq!(stats.evicted + stats.spares_freed, 64, "one allowance for both");
@@ -526,7 +647,7 @@ mod tests {
         }
         check_marks(&ks);
         assert_eq!(ks.trees.marked_stores(), 0, "nothing a step can free");
-        assert_eq!(ks.idx_trim_tick(u32::MAX), 0);
+        assert_eq!(tick(&mut ks, u32::MAX), 0);
         let (was, bytes) = (ks.idx_backing(), ks.report().idx_tree_bytes);
         assert!(was.heap_pinned_bytes > 1 << 19, "VACUOUS: {was:?}");
         assert!(was.heap_pinned_bytes < was.heap_free_bytes, "free blocks are no spares");
@@ -588,7 +709,7 @@ mod tests {
                     }
                 }
                 _ => {
-                    ks.idx_trim_tick(seed as u32 % 8);
+                    tick(&mut ks, seed as u32 % 8);
                 }
             }
             marked += u32::from(ks.trees.marked_stores() > 0);

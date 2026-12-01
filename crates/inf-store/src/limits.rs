@@ -213,11 +213,20 @@ pub const POOL_FIRST_CHUNK_NODES: u32 = 16;
 /// returned to the allocator, and the next growth asks for them again.
 pub const POOL_SPARE_CHUNKS_KEEP: u32 = 1;
 
-/// Allocations of index trees' backing one MAINTAIN tick of a cell may free.
-/// Owner: `Keyspace::idx_trim_tick`, which charges one Maintenance unit each.
-/// Crossing: the step yields, and a later tick resumes after the last tree
-/// trimmed.
+/// Allocations of index trees' backing one MAINTAIN tick of a cell may free,
+/// by its trim and its eviction pass together, a Maintenance unit each.
+/// Owner: the tick's `TrimAllowance`. Crossing: the step yields, the eviction
+/// pass ends with no key evicted while a tree it counts is marked, and a
+/// later tick resumes. A write at the limit meanwhile frees what its own row
+/// covers, and is refused `OOM` when that is not enough.
 pub const IDX_TRIM_ALLOCATIONS_PER_TICK_MAX: u32 = 16;
+
+/// Allocations of index trees' backing one write at the limit may free
+/// before its verdict: the inline gate's whole allowance, which the keys it
+/// evicts spend too. Owner: the gate's `TrimAllowance`. Crossing: no key is
+/// evicted while a tree the gate counts is marked, and the write is refused
+/// `OOM`. A lower value refuses writes this one admits.
+pub const IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX: u32 = 512;
 
 /// Allocations a budget covers to be sure one trim step frees something: a
 /// chunk and the four pages its leaving can empty. Owner: the trim, and the

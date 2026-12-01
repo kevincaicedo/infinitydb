@@ -70,7 +70,7 @@ mod index;
 mod tiering;
 mod trim;
 
-pub use trim::IdxBacking;
+pub use trim::{IdxBacking, TrimAllowance};
 use trim::{TrimScope, TrimStep};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
@@ -172,7 +172,8 @@ impl NamedStore {
 }
 
 /// The trim step an eviction pass takes: the smallest sure to free something,
-/// so it reads its target again after each, and what the pass has left.
+/// so it reads its target again after each, within what the pass has left of
+/// its evictions.
 fn trim_budget(max_evictions: u32, spent: &EvictStats) -> u32 {
     max_evictions.saturating_sub(spent.spent()).min(crate::limits::IDX_TRIM_STEP_ALLOCATIONS)
 }
@@ -792,7 +793,8 @@ impl Keyspace {
         if !self.over_limit {
             return Ok(());
         }
-        self.evict_toward(self.pressure.limit_bytes, INLINE_MAX_EVICTIONS, now);
+        let limit = self.pressure.limit_bytes;
+        self.evict_toward(limit, INLINE_MAX_EVICTIONS, &mut TrimAllowance::write(), now);
         self.refresh_pressure();
         if self.over_limit { Err(OpError::OutOfMemory) } else { Ok(()) }
     }
@@ -816,7 +818,8 @@ impl Keyspace {
             return Some(Ok(()));
         }
         let target = self.named_stores[i].budget_share;
-        self.evict_ns_toward(i, target, INLINE_MAX_EVICTIONS, now);
+        let spares = &mut TrimAllowance::write();
+        self.evict_ns_toward(i, target, INLINE_MAX_EVICTIONS, spares, now);
         self.refresh_pressure();
         Some(if self.named_stores[i].over_limit { Err(OpError::OutOfMemory) } else { Ok(()) })
     }
@@ -835,7 +838,14 @@ impl Keyspace {
     /// stores see what earlier ones left, so one namespace cannot multiply
     /// the slice). Proactive — a config change shows observable effect
     /// within one MAINTAIN round even with no writes arriving (M1-S03 AC).
-    pub fn evict_tick(&mut self, now: Nanos, budget: EvictBudget) -> EvictStats {
+    /// `spares` is the tick's one allowance for the index trees' spares: what
+    /// [`idx_trim_tick`](Self::idx_trim_tick) left of it.
+    pub fn evict_tick(
+        &mut self,
+        now: Nanos,
+        budget: EvictBudget,
+        spares: &mut TrimAllowance,
+    ) -> EvictStats {
         for store in self.dbs.iter_mut().flatten() {
             store.evict_maintain(now);
         }
@@ -846,7 +856,7 @@ impl Keyspace {
         let mut left = budget.max_evictions;
         let limit = self.pressure.limit_bytes;
         if limit != 0 {
-            let step = self.evict_toward(limit - limit / 16, left, now);
+            let step = self.evict_toward(limit - limit / 16, left, spares, now);
             left -= step.spent().min(left);
             stats.absorb(step);
         }
@@ -854,7 +864,7 @@ impl Keyspace {
         while i < self.named_stores.len() && left > 0 {
             let share = self.named_stores[i].budget_share;
             if share != 0 {
-                let step = self.evict_ns_toward(i, share - share / 16, left, now);
+                let step = self.evict_ns_toward(i, share - share / 16, left, spares, now);
                 left -= step.spent().min(left);
                 stats.absorb(step);
             }
@@ -874,8 +884,15 @@ impl Keyspace {
     /// byte it is asked to reclaim, so a budgeted namespace's growth can
     /// never turn into numbered-db key death. Spares before keys:
     /// while a tree the target counts is marked, the pass trims it, each
-    /// allocation freed spending as an eviction does, and no key dies.
-    fn evict_toward(&mut self, target: u64, max_evictions: u32, now: Nanos) -> EvictStats {
+    /// allocation freed spending of `spares` and as an eviction does, and no
+    /// key dies: past either the pass ends.
+    fn evict_toward(
+        &mut self,
+        target: u64,
+        max_evictions: u32,
+        spares: &mut TrimAllowance,
+        now: Nanos,
+    ) -> EvictStats {
         let mut stats = EvictStats::default();
         let samples = self.pressure.samples;
         let node_evicts = self.pressure.policy != EvictionPolicy::NoEviction;
@@ -884,7 +901,7 @@ impl Keyspace {
         let rotation = DEFAULT_DBS + self.named_stores.len();
         let mut dry_steps = 0u32;
         while self.pool_used_bytes() > target && stats.spent() < max_evictions {
-            match self.trim_step(TrimScope::Pool, trim_budget(max_evictions, &stats)) {
+            match self.trim_step(TrimScope::Pool, trim_budget(max_evictions, &stats), spares) {
                 TrimStep::Freed(freed) => {
                     stats.spares_freed += u64::from(freed);
                     continue;
@@ -952,6 +969,7 @@ impl Keyspace {
         i: usize,
         target: u64,
         max_evictions: u32,
+        spares: &mut TrimAllowance,
         now: Nanos,
     ) -> EvictStats {
         let samples = self.pressure.samples;
@@ -959,7 +977,7 @@ impl Keyspace {
         let mut stats = EvictStats::default();
         let mut dry_steps = 0u32;
         while self.named_stores[i].pressure_bytes() > target && stats.spent() < max_evictions {
-            match self.trim_step(scope, trim_budget(max_evictions, &stats)) {
+            match self.trim_step(scope, trim_budget(max_evictions, &stats), spares) {
                 TrimStep::Freed(freed) => {
                     stats.spares_freed += u64::from(freed);
                     continue;
@@ -2345,7 +2363,7 @@ mod tests {
         // No writes arrive; MAINTAIN alone must surface the new budget.
         let mut slices = 0;
         while ks.over_limit() && slices < 1_000 {
-            ks.evict_tick(now(), EvictBudget::default());
+            ks.evict_tick(now(), EvictBudget::default(), &mut TrimAllowance::tick());
             slices += 1;
         }
         assert!(ks.used_bytes() <= limit, "maintain must reach the budget");

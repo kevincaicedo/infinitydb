@@ -11,7 +11,7 @@ use inf_foundation::time::Nanos;
 use inf_store::{
     AddressSpaceConfig, CellStore, DemotionConfig, EvictBudget, EvictionPolicy, InstanceIssuer,
     Keyspace, LogicalAddr, NsId, NsMode, NsSpec, OpError, PressureConfig, SetExpire, SetOptions,
-    StoreConfig,
+    StoreConfig, TrimAllowance,
 };
 
 const NOW: Nanos = Nanos(1_000_000_000); // 1 s
@@ -82,7 +82,7 @@ fn clock_lru_protects_hot_keys() {
     pressure(&mut ks, EvictionPolicy::AllKeysLru, limit);
     let mut rounds = 0;
     while ks.over_limit() && rounds < 10_000 {
-        ks.evict_tick(NOW, EvictBudget { max_evictions: 8 });
+        ks.evict_tick(NOW, EvictBudget { max_evictions: 8 }, &mut TrimAllowance::tick());
         for key in &hot {
             let _ = ks.db_mut(0).get(key.as_bytes(), NOW);
         }
@@ -115,7 +115,7 @@ fn lfu_protects_frequent_keys() {
     pressure(&mut ks, EvictionPolicy::AllKeysLfu, limit);
     let mut rounds = 0;
     while ks.over_limit() && rounds < 10_000 {
-        ks.evict_tick(NOW, EvictBudget { max_evictions: 8 });
+        ks.evict_tick(NOW, EvictBudget { max_evictions: 8 }, &mut TrimAllowance::tick());
         rounds += 1;
     }
     assert!(ks.used_bytes() <= limit, "pressure must resolve");
@@ -140,7 +140,7 @@ fn volatile_ttl_evicts_nearest_deadline_first() {
     pressure(&mut ks, EvictionPolicy::VolatileTtl, limit);
     let mut rounds = 0;
     while ks.over_limit() && rounds < 10_000 {
-        ks.evict_tick(NOW, EvictBudget { max_evictions: 4 });
+        ks.evict_tick(NOW, EvictBudget { max_evictions: 4 }, &mut TrimAllowance::tick());
         rounds += 1;
     }
     let near_alive =
@@ -164,7 +164,7 @@ fn volatile_random_never_touches_persistent_keys() {
     pressure(&mut ks, EvictionPolicy::VolatileRandom, limit);
     let mut rounds = 0;
     while ks.over_limit() && rounds < 10_000 {
-        ks.evict_tick(NOW, EvictBudget { max_evictions: 4 });
+        ks.evict_tick(NOW, EvictBudget { max_evictions: 4 }, &mut TrimAllowance::tick());
         rounds += 1;
     }
     assert!(ks.used_bytes() <= limit);
@@ -238,7 +238,7 @@ fn lfu_beats_random_on_skewed_trace() {
                 let _ = gated_set(&mut ks, key, 64); // cache miss refill
             }
             if step % 64 == 0 {
-                ks.evict_tick(NOW, EvictBudget { max_evictions: 16 });
+                ks.evict_tick(NOW, EvictBudget { max_evictions: 16 }, &mut TrimAllowance::tick());
             }
         }
         hits as f64 / total as f64
@@ -421,7 +421,7 @@ fn maintain_drives_budgeted_ns_to_its_low_watermark() {
     let mut slices = 0;
     loop {
         let before = ks.ns_store(NsId(16)).expect("live").used_bytes();
-        ks.evict_tick(NOW, EvictBudget::default());
+        ks.evict_tick(NOW, EvictBudget::default(), &mut TrimAllowance::tick());
         slices += 1;
         assert!(slices < 10_000, "maintain must converge");
         if ks.ns_store(NsId(16)).expect("live").used_bytes() == before {
@@ -486,7 +486,7 @@ fn eviction_accounting_reconciles_across_named_stores() {
     }
     let mut slices = 0;
     while (ks.over_limit() || ks.ns_over_limit(NsId(16))) && slices < 10_000 {
-        ks.evict_tick(NOW, EvictBudget::default());
+        ks.evict_tick(NOW, EvictBudget::default(), &mut TrimAllowance::tick());
         slices += 1;
     }
     let by_hand: u64 = ks.dbs().map(|(_, s)| s.stats().evicted_keys).sum::<u64>()
@@ -513,7 +513,7 @@ fn eviction_and_wheel_stay_consistent() {
     pressure(&mut ks, EvictionPolicy::VolatileLru, limit);
     let mut rounds = 0;
     while ks.over_limit() && rounds < 10_000 {
-        ks.evict_tick(NOW, EvictBudget { max_evictions: 8 });
+        ks.evict_tick(NOW, EvictBudget { max_evictions: 8 }, &mut TrimAllowance::tick());
         rounds += 1;
     }
     let evicted = ks.stats().evicted_keys;
@@ -563,7 +563,7 @@ fn budgeted_ns_under_its_own_budget_does_not_evict_numbered_dbs() {
     pressure(&mut ks, EvictionPolicy::AllKeysRandom, limit);
     let db0_before = ks.db_mut(0).len();
     for _ in 0..100 {
-        ks.evict_tick(NOW, EvictBudget::default());
+        ks.evict_tick(NOW, EvictBudget::default(), &mut TrimAllowance::tick());
     }
     assert_eq!(
         ks.db_mut(0).len(),
@@ -601,7 +601,7 @@ fn pool_pressure_reclaims_from_the_pool_only() {
     assert!(ks.over_limit(), "db0 alone exceeds the pool budget");
     let mut slices = 0;
     while ks.over_limit() && slices < 10_000 {
-        ks.evict_tick(NOW, EvictBudget::default());
+        ks.evict_tick(NOW, EvictBudget::default(), &mut TrimAllowance::tick());
         slices += 1;
     }
     assert!(ks.pool_used_bytes() <= limit, "MAINTAIN reaches the pool budget");

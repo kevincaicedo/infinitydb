@@ -3777,7 +3777,8 @@ mod tests {
         assert!(ks.over_limit(), "pressure visible immediately after CONFIG SET");
         let mut rounds = 0;
         while ks.over_limit() && rounds < 10_000 {
-            ks.evict_tick(Nanos(1), inf_store::EvictBudget::default());
+            let spares = &mut inf_store::TrimAllowance::tick();
+            ks.evict_tick(Nanos(1), inf_store::EvictBudget::default(), spares);
             rounds += 1;
         }
         assert!(ks.used_bytes() <= limit, "MAINTAIN slices must reach the new budget");
@@ -3830,7 +3831,7 @@ mod tests {
         assert_eq!((counters, pinned, after), ([0; 3], 0, bytes), "a flush frees nothing");
         assert!(free > bytes / 4, "its heap is free space: {free} of {bytes}");
         let mut freed = 0;
-        while let step @ 1.. = ks.idx_trim_tick(u32::MAX) {
+        while let step @ 1.. = ks.idx_trim_tick(u32::MAX, &mut inf_store::TrimAllowance::tick()) {
             freed += u64::from(step);
         }
         let (counters, [_, _, kept]) = read(&mut ks);
