@@ -4,7 +4,7 @@
 //! stays in flight. The oracle is Redis's reply to the same order of commands, written here.
 
 use super::push_order_tests::{Client, SETTLE_ROUNDS, bulk, exchange, settle};
-use super::wire_rig::Rig;
+use super::wire_rig::{Rig, frame};
 use super::*;
 
 /// A `NUMSUB` of one name, as the asker reads it.
@@ -309,6 +309,236 @@ fn a_cell_without_an_answer_is_the_replys_error() {
         };
         assert_eq!(read, want, "failed-leg-counted: {leg}");
     }
+}
+
+/// `NUMSUB` and `PUBLISH` of one name, as `client` reads them.
+fn counts(rig: &mut Rig, client: &mut Client, name: &[u8]) -> (String, String) {
+    let numsub = exchange(rig, client, &[&[b"PUBSUB", b"NUMSUB", name]]);
+    (numsub, exchange(rig, client, &[&[b"PUBLISH", name, b"m"]]))
+}
+
+/// Two subscribers on one cell and one on another, each cell the asker in turn and each the
+/// name's owner: every cell is asked, so `NUMSUB` reads 3 wherever it runs, and `PUBLISH` 3.
+/// Control: one subscriber a cell, where a count of cells reads the same.
+#[test]
+fn every_cell_is_asked_for_its_count() {
+    for near in 0..3usize {
+        for owner in 0..3 {
+            for pair in [true, false] {
+                let mut rig = Rig::new(3);
+                let ch = rig.key_on(owner, "ch");
+                let cells = [near, if pair { near } else { (near + 2) % 3 }, (near + 1) % 3];
+                for (fd, cell) in (100..).zip(cells) {
+                    let mut subscriber = Client::connect(&mut rig, cell, fd, Protocol::Resp3);
+                    exchange(&mut rig, &mut subscriber, &[&[b"SUBSCRIBE", &ch]]);
+                }
+                for cell in 0..3usize {
+                    let fd = 110 + RawFd::try_from(cell).expect("a small number");
+                    let mut asker = Client::connect(&mut rig, cell, fd, Protocol::Resp2);
+                    let leg = format!("{cells:?}, owner {owner}, asker {cell}");
+                    let read = counts(&mut rig, &mut asker, &ch);
+                    assert_eq!(read, (counted(&ch, 3), ":3\r\n".into()), "numsub-cells: {leg}");
+                }
+            }
+        }
+    }
+}
+
+/// A subscriber whose end of stream was read, a reply unsent, is counted by neither command; a
+/// subscription run after the end of stream joins uncounted. Control: no end of stream.
+#[test]
+fn a_half_closed_subscriber_is_not_counted() {
+    const NEAR: usize = 0;
+    const OWNER: usize = 1;
+    for late in [false, true] {
+        for ends in [true, false] {
+            let leg = format!("subscribed late: {late}, ends: {ends}");
+            let mut rig = Rig::new(2);
+            let mut a = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+            let mut asker = Client::connect(&mut rig, NEAR, 101, Protocol::Resp2);
+            let (key, ch) = (rig.key_on(1, "k"), rig.key_on(0, "ch"));
+            if !late {
+                exchange(&mut rig, &mut a, &[&[b"SUBSCRIBE", &ch]]);
+            }
+            rig.freeze(OWNER, true);
+            rig.hold_sends(NEAR, a.fd, true);
+            let pipeline: &[&[&[u8]]] = &[&[b"GET", &key], &[b"SUBSCRIBE", &ch]];
+            a.send(&rig, pipeline);
+            settle(&mut rig);
+            if ends {
+                rig.eof(NEAR, a.fd);
+            }
+            settle(&mut rig);
+            rig.freeze(OWNER, false);
+            settle(&mut rig);
+            assert_eq!(half_closed(&rig, NEAR), usize::from(ends), "engagement: {leg}");
+            let members = rig.cells[NEAR].plane.shared.pubsub.borrow().members();
+            assert_eq!(members, (1, 0), "engagement: the list holds the subscriber: {leg}");
+            let want = i64::from(!ends);
+            let read = counts(&mut rig, &mut asker, &ch);
+            assert_eq!(read, (counted(&ch, want), format!(":{want}\r\n")), "numsub-closed: {leg}");
+        }
+    }
+}
+
+/// Ten thousand subscribers of one name half-close in one reap, one other standing: the name reads 1 at
+/// once and once they are closed, and so it does once a bare `UNSUBSCRIBE` run after its end of
+/// stream took one out. At the end no list and no owner's count holds the name.
+#[test]
+fn a_mass_close_leaves_the_one_that_stands() {
+    const NEAR: usize = 0;
+    const OWNER: usize = 1;
+    // A debug build's list asserts cost a scan a member, so it closes fewer.
+    const CLOSERS: usize = if cfg!(debug_assertions) { 2_000 } else { 10_000 };
+    const FIRST: RawFd = 1_000;
+    const BATCH: RawFd = 32;
+    let mut rig = Rig::with_maxclients(2, 20_010);
+    let mut other = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+    let mut late = Client::connect(&mut rig, NEAR, 101, Protocol::Resp3);
+    let mut asker = Client::connect(&mut rig, OWNER, 102, Protocol::Resp2);
+    let (key, ch) = (rig.key_on(1, "k"), rig.key_on(1, "ch"));
+    exchange(&mut rig, &mut other, &[&[b"SUBSCRIBE", &ch]]);
+    exchange(&mut rig, &mut late, &[&[b"SUBSCRIBE", &ch]]);
+    let closers = || (FIRST..).take(CLOSERS);
+    for fd in closers() {
+        rig.offer(NEAR, fd);
+        if fd % 512 == 0 {
+            rig.rounds(1);
+        }
+    }
+    rig.rounds(2);
+    let subscribe = frame(&[b"SUBSCRIBE", &ch]);
+    for fd in closers() {
+        rig.hold_closes(NEAR, fd);
+        rig.send(NEAR, fd, &subscribe);
+        if fd % BATCH == 0 {
+            rig.rounds(1);
+        }
+    }
+    settle(&mut rig);
+    let members = |rig: &Rig| rig.cells[NEAR].plane.shared.pubsub.borrow().members().0;
+    assert_eq!(members(&rig), CLOSERS + 2, "engagement: every subscription stands");
+    rig.freeze(OWNER, true);
+    late.send(&rig, &[&[b"GET", &key], &[b"UNSUBSCRIBE"]]);
+    rig.hold_sends(NEAR, late.fd, true);
+    rig.rounds(2);
+    closers().chain([late.fd]).for_each(|fd| rig.eof(NEAR, fd));
+    rig.rounds(1);
+    rig.freeze(OWNER, false);
+    settle(&mut rig);
+    assert_eq!(members(&rig), CLOSERS + 1, "engagement: the closes are held, the UNSUBSCRIBE ran");
+    assert_eq!(half_closed(&rig, NEAR), 1, "engagement: its slot's stream is ended");
+    let one = (counted(&ch, 1), ":1\r\n".to_owned());
+    assert_eq!(counts(&mut rig, &mut asker, &ch), one, "numsub-mass: ended");
+    rig.hold_sends(NEAR, late.fd, false);
+    closers().for_each(|fd| rig.deliver_closed(NEAR, fd));
+    settle(&mut rig);
+    assert_eq!(members(&rig), 1, "engagement: they are closed");
+    assert_eq!(counts(&mut rig, &mut asker, &ch), one, "numsub-mass: closed");
+    exchange(&mut rig, &mut other, &[&[b"UNSUBSCRIBE"]]);
+    for (cell, node) in rig.cells.iter().enumerate() {
+        assert_eq!(node.plane.pubsub_gauges(), (0, 0, 0), "cell {cell}: no name is held");
+    }
+    assert_eq!(counts(&mut rig, &mut asker, &ch), (counted(&ch, 0), ":0\r\n".into()));
+}
+
+/// A subscriber whose kill is marked and not swept counts, as it does for a `PUBLISH` (ADR-0218
+/// D11); swept, it does not.
+#[test]
+fn a_killed_subscriber_counts_until_its_sweep() {
+    let mut rig = Rig::new(2);
+    let mut a = Client::connect(&mut rig, 0, 100, Protocol::Resp3);
+    let mut asker = Client::connect(&mut rig, 0, 101, Protocol::Resp2);
+    let ch = rig.key_on(1, "ch");
+    let id = exchange(&mut rig, &mut a, &[&[b"CLIENT", b"ID"]]);
+    let id = id.trim_start_matches(':').trim_end();
+    exchange(&mut rig, &mut a, &[&[b"SUBSCRIBE", &ch]]);
+    let pipeline: &[&[&[u8]]] =
+        &[&[b"CLIENT", b"KILL", b"ID", id.as_bytes()], &[b"PUBSUB", b"NUMSUB", &ch]];
+    let read = exchange(&mut rig, &mut asker, pipeline);
+    assert_eq!(read, format!(":1\r\n{}", counted(&ch, 1)));
+    assert!(rig.closed(0).contains(&a.fd), "engagement: the sweep closed it");
+    assert_eq!(counts(&mut rig, &mut asker, &ch), (counted(&ch, 0), ":0\r\n".into()));
+}
+
+/// The deviation of a total that is no single instant's: a command held between two cells' parts
+/// reads 2 of a name that had one subscriber at most, and 0 of one that had one at least, as the
+/// subscription moves from the cell read first to the one read last, or back.
+#[test]
+fn a_sum_spans_the_command() {
+    const ASKER: usize = 0;
+    const HELD: usize = 1;
+    const LAST: usize = 3;
+    for (first, total) in [(ASKER, 2), (LAST, 0)] {
+        let mut rig = Rig::new(4);
+        let mut asker = Client::connect(&mut rig, ASKER, 100, Protocol::Resp2);
+        let mut near = Client::connect(&mut rig, ASKER, 101, Protocol::Resp3);
+        let mut far = Client::connect(&mut rig, LAST, 102, Protocol::Resp3);
+        let (key, ch) = (rig.key_on(1, "k"), rig.key_on(0, "ch"));
+        let (leaves, enters) =
+            if first == ASKER { (&mut near, &mut far) } else { (&mut far, &mut near) };
+        exchange(&mut rig, leaves, &[&[b"SUBSCRIBE", &ch]]);
+        rig.freeze(HELD, true);
+        // One unit is left, so the legs go out one at a time, the held cell's first.
+        let get: &[&[u8]] = &[b"GET", &key];
+        let mut pipeline = vec![get; 31];
+        let numsub: [&[u8]; 3] = [b"PUBSUB", b"NUMSUB", &ch];
+        pipeline.push(&numsub);
+        assert_eq!(exchange(&mut rig, &mut asker, &pipeline), "", "engagement: held");
+        if total == 2 {
+            exchange(&mut rig, leaves, &[&[b"UNSUBSCRIBE", &ch]]);
+        }
+        let entered = exchange(&mut rig, enters, &[&[b"SUBSCRIBE", &ch]]);
+        assert_eq!(entered, enters.confirmed("subscribe", &ch, 1));
+        if total == 0 {
+            exchange(&mut rig, leaves, &[&[b"UNSUBSCRIBE", &ch]]);
+        }
+        rig.freeze(HELD, false);
+        settle(&mut rig);
+        let want = asker.nil().repeat(31) + &counted(&ch, total);
+        assert_eq!(asker.taken(&rig), want);
+        let after = exchange(&mut rig, &mut asker, &[&[b"PUBSUB", b"NUMSUB", &ch]]);
+        assert_eq!(after, counted(&ch, 1), "with nothing held, the one that stands");
+    }
+}
+
+/// The deviation of `CHANNELS` and `NUMPAT`, which follow the deltas: a subscriber that hung up
+/// with a reply unread keeps its channel listed, and its pattern counted, where `NUMSUB` reads 0;
+/// and a second subscriber confirmed while its cell's delta waits is counted and not listed.
+#[test]
+fn channels_can_list_a_name_numsub_reads_zero() {
+    const OWNER: usize = 1;
+    let mut rig = Rig::new(3);
+    let mut a = Client::connect(&mut rig, 0, 100, Protocol::Resp3);
+    let mut asker = Client::connect(&mut rig, 0, 101, Protocol::Resp2);
+    let ch = rig.key_on(1, "ch");
+    exchange(&mut rig, &mut a, &[&[b"SUBSCRIBE", &ch], &[b"PSUBSCRIBE", b"c*"]]);
+    rig.hold_sends(0, a.fd, true);
+    a.send(&rig, &[&[b"PING"]]);
+    rig.rounds(2);
+    rig.eof(0, a.fd);
+    settle(&mut rig);
+    assert_eq!(half_closed(&rig, 0), 1, "engagement");
+    let asked: &[&[&[u8]]] =
+        &[&[b"PUBSUB", b"CHANNELS"], &[b"PUBSUB", b"NUMPAT"], &[b"PUBSUB", b"NUMSUB", &ch]];
+    let read = exchange(&mut rig, &mut asker, asked);
+    assert_eq!(read, format!("*1\r\n{}:1\r\n{}", bulk(&ch), counted(&ch, 0)));
+
+    let mut rig = Rig::new(3);
+    let mut b = Client::connect(&mut rig, 2, 100, Protocol::Resp3);
+    let mut c = Client::connect(&mut rig, 2, 101, Protocol::Resp3);
+    let mut lists = Client::connect(&mut rig, 0, 102, Protocol::Resp2);
+    let mut counter = Client::connect(&mut rig, 0, 103, Protocol::Resp2);
+    rig.freeze(OWNER, true);
+    exchange(&mut rig, &mut b, &[&[b"SUBSCRIBE", &ch]]);
+    let confirmed = exchange(&mut rig, &mut c, &[&[b"SUBSCRIBE", &ch]]);
+    assert_eq!(confirmed, c.confirmed("subscribe", &ch, 1), "engagement: ADR-0185 C4.6");
+    exchange(&mut rig, &mut lists, &[&[b"PUBSUB", b"CHANNELS"]]);
+    exchange(&mut rig, &mut counter, &[&[b"PUBSUB", b"NUMSUB", &ch]]);
+    rig.freeze(OWNER, false);
+    settle(&mut rig);
+    assert_eq!(lists.taken(&rig), "*0\r\n", "the owner's drain reads the asker's cell first");
+    assert_eq!(counter.taken(&rig), counted(&ch, 1));
 }
 
 /// Runs `rounds` rounds, and after each one every cell's lists stand as its connections do.
