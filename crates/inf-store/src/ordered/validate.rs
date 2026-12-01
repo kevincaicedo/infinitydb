@@ -184,6 +184,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
 #[cfg(test)]
 mod tests {
     use super::{OrderedMapInvalid, read_slot};
+    use crate::instance::tests::stamp;
     use crate::ordered::tests::{ALLOC, VarMap8, leaf_counts, pk, view};
     use crate::ordered::{MAX_HEIGHT, NONE, OrderedMap, Pair, VarKey, make_probe};
     use std::collections::BTreeSet;
@@ -226,7 +227,7 @@ mod tests {
 
     #[test]
     fn every_cut_and_repoint_parts_its_keys() {
-        let mut map = VarMap8::new();
+        let mut map = VarMap8::new(stamp());
         let mut pairs: Vec<(Entry, Pair<VarKey>)> = Vec::new();
         for key in keys() {
             let probe = make_probe::<VarKey>(&key);
@@ -278,7 +279,7 @@ mod tests {
 
     impl Shadow {
         fn new() -> Shadow {
-            let (map, pairs) = (VarMap8::new(), BTreeSet::new());
+            let (map, pairs) = (VarMap8::new(stamp()), BTreeSet::new());
             Shadow { map, pairs, viewed: 0, with_ref: 0, inline: 0, height_max: 0 }
         }
 
@@ -597,7 +598,7 @@ mod tests {
         for (len, run, documents) in rows.rev() {
             let suffix_len = len - 8;
             let n = ((24 << 20) / suffix_len).min(40_000) as u64;
-            let mut map: OrderedMap<VarKey> = OrderedMap::new();
+            let mut map: OrderedMap<VarKey> = OrderedMap::new(stamp());
             let (mut seed, mut key) = (len as u64, vec![b'r'; len]);
             for i in 0..n {
                 let value = mix(i / documents).to_be_bytes();
@@ -625,7 +626,7 @@ mod tests {
 
     #[test]
     fn a_key_its_node_holds_takes_no_block() {
-        let mut map: OrderedMap<VarKey> = OrderedMap::new();
+        let mut map: OrderedMap<VarKey> = OrderedMap::new(stamp());
         for i in 0..5_000u64 {
             let key = [&[1; 4][..], &mix(i).to_be_bytes()].concat();
             map.insert(&key[..9 + (i % 4) as usize], pk(i)).expect("no block");

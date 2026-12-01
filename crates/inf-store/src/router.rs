@@ -52,6 +52,7 @@ impl SlotRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instance::InstanceIssuer;
 
     /// Redis Cluster spec vectors: well-known key→slot pairs (the crc16
     /// XMODEM vectors live in `inf-foundation`; these pin the full
@@ -114,9 +115,10 @@ mod tests {
 
         let n: usize = if cfg!(miri) { 500 } else { 100_000 };
         let router = SlotRouter::new_contiguous(4);
-        let mut shards: Vec<CellStore> =
-            (0..4).map(|_| CellStore::new(StoreConfig::default())).collect();
-        let mut oracle = CellStore::new(StoreConfig::default());
+        let mut shards: Vec<CellStore> = (0..4)
+            .map(|_| CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new()))
+            .collect();
+        let mut oracle = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
         let now = Nanos(0);
 
         let mut x: u64 = 0xFEED_FACE_CAFE_BEEF;

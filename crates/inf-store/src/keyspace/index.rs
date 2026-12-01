@@ -31,8 +31,8 @@ impl Keyspace {
         // Attach-block sync point (ADR-0076 D1): a materialized store
         // gets its tree now; a lazy store installs at materialization.
         #[cfg(feature = "doc")]
-        if let Some(store) = self.existing_store_mut(attach.3) {
-            store.idx.install(attach.0, attach.1, attach.2, &program);
+        if let Some((store, issuer)) = self.existing_store_and_issuer(attach.3) {
+            store.idx.install(attach.0, attach.1, attach.2, &program, issuer);
         }
         self.refresh_pressure();
         Ok(())
@@ -65,8 +65,8 @@ impl Keyspace {
         #[cfg(feature = "doc")]
         {
             let ns = self.indexes.get_by_id(id).expect("just rebuilt").ns;
-            if let Some(store) = self.existing_store_mut(ns) {
-                store.idx.reset_tree(id, new_generation);
+            if let Some((store, issuer)) = self.existing_store_and_issuer(ns) {
+                store.idx.reset_tree(id, new_generation, issuer);
             }
         }
         self.refresh_pressure();
@@ -123,11 +123,7 @@ impl Keyspace {
     /// points must never force materialization on the DDL path).
     #[cfg(feature = "doc")]
     pub(crate) fn existing_store_mut(&mut self, ns: NsId) -> Option<&mut CellStore> {
-        if ns.0 < FIRST_NAMED_NS_ID {
-            self.dbs[ns.0 as usize].as_deref_mut()
-        } else {
-            self.named_stores.iter_mut().find(|e| e.id == ns).map(|e| e.store.as_mut())
-        }
+        self.existing_store_and_issuer(ns).map(|(store, _)| store)
     }
 
     /// Read-only resolution of `ns` to its store (defaults + named).
@@ -335,8 +331,8 @@ impl Keyspace {
     /// else (ADR-0078 D6).
     #[cfg(feature = "doc")]
     pub(crate) fn idx_sidecar_reset(&mut self, ns: NsId, id: IndexId) {
-        if let Some(store) = self.existing_store_mut(ns) {
-            store.idx.reset_tree_contents(id);
+        if let Some((store, issuer)) = self.existing_store_and_issuer(ns) {
+            store.idx.reset_tree_contents(id, issuer);
         }
     }
 
@@ -344,7 +340,8 @@ impl Keyspace {
     /// tail discharges into the boot-fresh state; `true` iff it was set.
     #[cfg(feature = "doc")]
     pub(crate) fn idx_sidecar_discharge_veto(&mut self, ns: NsId, id: IndexId) -> bool {
-        self.existing_store_mut(ns).is_some_and(|s| s.idx.discharge_boot_veto(id))
+        self.existing_store_and_issuer(ns)
+            .is_some_and(|(store, issuer)| store.idx.discharge_boot_veto(id, issuer))
     }
 
     /// This boot's sidecar fold (`INFO stats` renders `idx_sidecar_*`).
@@ -376,5 +373,84 @@ impl Keyspace {
             store
         };
         store.idx.set_replay_maintenance(mode);
+    }
+}
+
+#[cfg(all(test, feature = "doc"))]
+mod tests {
+    use super::*;
+    use crate::index_key::IndexKeyType;
+    use crate::ordered::{OrderedCursor, PkRef};
+
+    const DB: NsId = NsId(0);
+    const ID: IndexId = IndexId(1);
+
+    /// The tree's own mutations, 300 of them from `first` up.
+    fn fill(ks: &mut Keyspace, first: u64) {
+        let tree = ks.idx_sidecar_tree_mut(DB, ID).expect("an installed index");
+        for v in first..first + 300 {
+            assert_eq!(tree.insert(&v.to_be_bytes(), PkRef::from_key_hash(v)), Ok(true));
+        }
+    }
+
+    fn next(ks: &Keyspace, cursor: &mut OrderedCursor) -> Option<u64> {
+        let mut got = None;
+        ks.idx_sidecar_emit(DB, ID, cursor, 1, |key, _| {
+            got = Some(u64::from_be_bytes(key.try_into().expect("eight bytes")));
+        });
+        got
+    }
+
+    /// A cursor held across each site that puts an empty tree in an index's
+    /// place re-seeks in the new one (ADR-0213 D3), each time the site runs.
+    #[test]
+    fn a_hint_is_void_across_each_site_that_empties_a_tree() {
+        type Site = fn(&mut Keyspace);
+        let sites: [(&str, Site); 6] = [
+            ("FLUSHDB", |ks| ks.flush_ns(DB, Nanos(0))),
+            ("FLUSHALL", |ks| ks.flush_all(Nanos(0))),
+            ("a rebuild", |ks| {
+                let generation = ks.idx_registry().get_by_id(ID).expect("declared").generation;
+                ks.idx_rebuild(ID, generation + 1).expect("ready");
+                ks.indexes.set_catalog_state(ID, IndexState::Ready).expect("backfilling");
+            }),
+            ("a sidecar's discard", |ks| ks.idx_sidecar_reset(DB, ID)),
+            ("a boot veto's discharge", |ks| {
+                ks.db_mut(0).idx.degrade_all_live();
+                assert!(ks.idx_sidecar_discharge_veto(DB, ID), "the veto was set");
+            }),
+            ("a catalog seed", |ks| {
+                let census = CapCensus::new(inf_foundation::CellId(0)).0;
+                let catalog = ks.export_catalog(FIRST_NAMED_NS_ID, 2, 1_000);
+                ks.seed_catalog(&catalog, &census).expect("its own catalog");
+            }),
+        ];
+        for (site, empty) in sites {
+            let mut ks = Keyspace::new(StoreConfig::default());
+            ks.idx_create(IndexSpec {
+                id: ID,
+                generation: 1,
+                ns: DB,
+                name: b"by-n".to_vec(),
+                program: inf_doc::path::compile(b"$.n").expect("a path").as_bytes().to_vec(),
+                key_type: IndexKeyType::I64,
+                state: IndexState::Declared,
+            })
+            .expect("declare");
+            for state in [IndexState::Backfilling, IndexState::Ready] {
+                ks.indexes.set_catalog_state(ID, state).expect("an admitted edge");
+            }
+            for round in 0..3 {
+                fill(&mut ks, 0);
+                let mut cursor = OrderedCursor::from_start();
+                assert_eq!([0, 1].map(|_| next(&ks, &mut cursor)), [Some(0), Some(1)]);
+                empty(&mut ks);
+                assert_eq!(ks.idx_tree(DB, ID).map(|tree| tree.len()), Some(0), "{site}");
+                fill(&mut ks, 1_000);
+                let got = next(&ks, &mut cursor);
+                assert_eq!(got, Some(1_000), "{site}, round {round}: the first past the resume");
+                empty(&mut ks);
+            }
+        }
     }
 }

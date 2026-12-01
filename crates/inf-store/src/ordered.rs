@@ -27,9 +27,10 @@
 //! contiguous prefix array (branchless count-less-than); equal-prefix runs
 //! resolve scalar, bounded by the fanout. Cursors **re-seek, never pin**
 //! (the §3.2 freeze): a cursor owns its resume pair and a cached
-//! (leaf, slot, epoch) hint — `next()` is an in-leaf advance while the
-//! tree epoch is unchanged, else one re-seek to the first pair past the
-//! resume point, which is what makes the M1-SCAN-shaped property (every
+//! (leaf, slot, instance, epoch) hint — `next()` is an in-leaf advance in
+//! the instance that issued the hint (ADR-0213 D3) while its epoch is
+//! unchanged, else one re-seek to the first pair past the resume point,
+//! which is what makes the M1-SCAN-shaped property (every
 //! pair present throughout a scan is returned at least once) hold by
 //! construction under interleaved mutation.
 //!
@@ -50,6 +51,7 @@ use core::marker::PhantomData;
 use inf_simd::lower_bound_u64;
 
 use crate::index_alias::AliasView;
+use crate::instance::InstanceStamp;
 
 mod directory;
 mod heap;
@@ -374,16 +376,11 @@ pub struct OrderedMap<S: KeyScheme, const F: usize = 32> {
     root: u32,
     height: u16,
     len: u64,
-    /// Bumped on every successful mutation; cursors use it to tell an
-    /// intact position hint from one that must re-seek.
+    /// Bumped on every successful mutation; with the instance stamp, which
+    /// the heap holds, it tells a cursor's intact hint from one that must
+    /// re-seek.
     epoch: u64,
     _scheme: PhantomData<S>,
-}
-
-impl<S: KeyScheme, const F: usize> Default for OrderedMap<S, F> {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
@@ -391,14 +388,15 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     const SEP_MAX: usize = F - 1;
     const SEP_MIN: usize = (F - 1) / 2;
 
-    pub fn new() -> Self {
+    /// An empty tree, the one instance `stamp` names.
+    pub fn new(stamp: InstanceStamp) -> Self {
         const { assert!(F >= 8, "fanout: at least 8") };
         const { assert!(F <= 256, "fanout: at most 256") };
         const { assert!(F.is_multiple_of(2), "fanout: even") };
         OrderedMap {
             leaves: Pool::new(),
             internals: Pool::new(),
-            heap: KeyHeap::new(),
+            heap: KeyHeap::new(stamp),
             root: NONE,
             height: 0,
             len: 0,
@@ -437,6 +435,14 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
                 + self.heap.slack_bytes(),
             entries: self.len,
         }
+    }
+
+    /// Whether this tree issued `hint` and has not been mutated since
+    /// (ADR-0213 D3).
+    #[inline]
+    fn issued(&self, hint: &Hint) -> bool {
+        let here = cfg!(inf_canary_cursor_epoch_only) || hint.instance == self.heap.stamp();
+        here && hint.epoch == self.epoch
     }
 
     // -- comparisons ------------------------------------------------------
@@ -1540,22 +1546,23 @@ pub struct OrderedCursor {
     pos: CursorPos,
     key_buf: Vec<u8>,
     entry_ref: u64,
-    hint_leaf: u32,
-    hint_slot: u32,
-    hint_epoch: u64,
+    hint: Option<Hint>,
+}
+
+/// Where a cursor's last pair is, in the tree that issued the hint and until
+/// that tree's next mutation.
+#[derive(Clone, Copy)]
+struct Hint {
+    leaf: u32,
+    slot: u32,
+    instance: InstanceStamp,
+    epoch: u64,
 }
 
 impl OrderedCursor {
     /// Cursor over the whole tree, in `(key, ref)` order.
     pub fn from_start() -> OrderedCursor {
-        OrderedCursor {
-            pos: CursorPos::Start,
-            key_buf: Vec::new(),
-            entry_ref: 0,
-            hint_leaf: NONE,
-            hint_slot: 0,
-            hint_epoch: 0,
-        }
+        OrderedCursor { pos: CursorPos::Start, key_buf: Vec::new(), entry_ref: 0, hint: None }
     }
 
     /// Cursor from `key`: `inclusive` starts at the first pair whose
@@ -1595,27 +1602,28 @@ impl OrderedCursor {
         &'c mut self,
         map: &OrderedMap<S, F>,
     ) -> Option<(&'c [u8], PkRef)> {
-        let hint_ok =
-            self.pos == CursorPos::After && self.hint_leaf != NONE && self.hint_epoch == map.epoch;
-        let (leaf, slot) = if hint_ok { self.advance_hint(map) } else { self.seek_position(map) }?;
+        let (leaf, slot) = match self.hint {
+            Some(hint) if map.issued(&hint) => self.advance_hint(map, hint),
+            Some(_) | None => self.seek_position(map),
+        }?;
         self.entry_ref = map.emit_key(leaf, slot, &mut self.key_buf);
         self.pos = CursorPos::After;
-        self.hint_leaf = leaf;
-        self.hint_slot = slot as u32;
-        self.hint_epoch = map.epoch;
+        let (instance, epoch) = (map.heap.stamp(), map.epoch);
+        self.hint = Some(Hint { leaf, slot: slot as u32, instance, epoch });
         Some((self.key_buf.as_slice(), PkRef(self.entry_ref)))
     }
 
-    /// Fast path: the tree is unmutated since the last return, so the
-    /// cached (leaf, slot) is still exact — step within/into leaves.
+    /// Fast path: the tree is the hint's and unmutated since, so the cached
+    /// (leaf, slot) is still exact — step within/into leaves.
     fn advance_hint<S: KeyScheme, const F: usize>(
         &self,
         map: &OrderedMap<S, F>,
+        hint: Hint,
     ) -> Option<(u32, usize)> {
-        let leaf = map.leaves.get(self.hint_leaf);
-        let next_slot = self.hint_slot as usize + 1;
+        let leaf = map.leaves.get(hint.leaf);
+        let next_slot = hint.slot as usize + 1;
         if next_slot < leaf.count as usize {
-            return Some((self.hint_leaf, next_slot));
+            return Some((hint.leaf, next_slot));
         }
         if leaf.next == NONE {
             return None;
@@ -1648,6 +1656,8 @@ impl OrderedCursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instance::InstanceIssuer;
+    use crate::instance::tests::stamp;
     use inf_alloc::CountingAllocator;
     use inf_foundation::fault::{self, FaultSpec};
     use proptest::prelude::*;
@@ -1685,7 +1695,7 @@ mod tests {
 
     #[test]
     fn fixed8_basics() {
-        let mut map = FixedMap::new();
+        let mut map = FixedMap::new(stamp());
         assert!(map.insert(&key8(5), pk(1)).unwrap());
         assert!(map.insert(&key8(5), pk(2)).unwrap(), "same key, new ref is a new pair");
         assert!(!map.insert(&key8(5), pk(1)).unwrap(), "exact pair is idempotent");
@@ -1703,7 +1713,7 @@ mod tests {
         // "a\0\0" < "a\x01" < "ab" < 9-byte keys sharing a prefix.
         let keys: Vec<&[u8]> =
             vec![b"a", b"a\0", b"a\0\0", b"a\x01", b"ab", b"abcdefgh", b"abcdefgh\0", b"abcdefghi"];
-        let mut map = VarMap::new();
+        let mut map = VarMap::new(stamp());
         for (i, key) in keys.iter().enumerate() {
             assert!(map.insert(key, pk(i as u64)).unwrap());
         }
@@ -1721,7 +1731,7 @@ mod tests {
 
     #[test]
     fn split_merge_round_trip() {
-        let mut map = FixedMap::new();
+        let mut map = FixedMap::new(stamp());
         let n = 10_000u64;
         for v in 0..n {
             assert!(map.insert(&key8(v.wrapping_mul(0x9E37_79B9_7F4A_7C15)), pk(v)).unwrap());
@@ -1739,7 +1749,7 @@ mod tests {
 
     #[test]
     fn sequential_fill_uses_rightmost_split() {
-        let mut map = FixedMap::new();
+        let mut map = FixedMap::new(stamp());
         for v in 0..2_000u64 {
             map.insert(&key8(v), pk(v)).unwrap();
         }
@@ -1753,7 +1763,7 @@ mod tests {
 
     #[test]
     fn cursor_resumes_across_mutations() {
-        let mut map = FixedMap::new();
+        let mut map = FixedMap::new(stamp());
         for v in 0..500u64 {
             map.insert(&key8(v * 2), pk(v)).unwrap();
         }
@@ -1781,9 +1791,105 @@ mod tests {
         map.check_invariants();
     }
 
+    /// A cursor that has returned `pulls` of 300 pairs, and the tree that
+    /// takes their tree's place.
+    fn replaced_under_a_cursor(pulls: u64) -> (OrderedCursor, FixedMap) {
+        let mut issuer = InstanceIssuer::new();
+        let mut map = FixedMap::new(issuer.mint());
+        for v in 0..300u64 {
+            map.insert(&key8(v), pk(v)).unwrap();
+        }
+        let mut cursor = OrderedCursor::from_start();
+        for v in 0..pulls {
+            assert_eq!(cursor.next(&map), Some((key8(v).as_slice(), pk(v))));
+        }
+        let hint = cursor.hint.expect("a pull leaves a hint");
+        assert!(map.issued(&hint), "a hint is its own tree's until that tree moves");
+        (cursor, FixedMap::new(issuer.mint()))
+    }
+
+    /// A cursor's hint is honoured only by the tree that issued it (ADR-0213
+    /// D3): a tree that took that tree's place, at the epoch the hint was
+    /// issued at, answers with its first pair past the resume pair.
+    #[test]
+    fn a_hint_is_void_in_a_tree_that_did_not_issue_it() {
+        for (pulls, below) in [(2, 0), (2, 1), (200, 150)] {
+            let (mut cursor, mut map) = replaced_under_a_cursor(pulls);
+            for v in (0..below).chain(1_000..1_300 - below) {
+                map.insert(&key8(v), pk(v)).unwrap();
+            }
+            assert_eq!(map.epoch, 300, "the epoch the hint was issued at");
+            let got = cursor.next(&map).map(|(key, _)| u64::from_be_bytes(key.try_into().unwrap()));
+            assert_eq!(got, Some(1_000), "the first pair past the resume pair ({pulls}, {below})");
+            let hint = cursor.hint.expect("a pull leaves a hint");
+            assert!(map.issued(&hint), "a re-seek leaves a hint of the tree it read");
+        }
+    }
+
+    /// The same of a tree that holds no leaf of the hint's id.
+    #[test]
+    fn a_hint_of_a_leaf_the_tree_lacks_is_never_read() {
+        let (mut cursor, mut map) = replaced_under_a_cursor(290);
+        for _ in 0..150 {
+            assert!(map.insert(&key8(9), pk(9)).unwrap());
+            assert!(map.remove(&key8(9), pk(9), &view(9)));
+        }
+        assert_eq!(map.epoch, 300, "the epoch the hint was issued at");
+        assert_eq!(cursor.next(&map), None, "nothing is past the resume pair");
+        assert!(map.insert(&key8(1_000), pk(1_000)).unwrap());
+        assert_eq!(cursor.next(&map), Some((key8(1_000).as_slice(), pk(1_000))));
+    }
+
+    /// Whatever happened to the tree and whichever tree it is now, a cursor
+    /// answers with the first pair past its own.
+    #[test]
+    fn a_cursor_answers_the_first_pair_past_its_own() {
+        let (mut issuer, mut rng) = (InstanceIssuer::new(), 0xADA_0213u64);
+        let mut draw = |below: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % below
+        };
+        let mut map: OrderedMap<Fixed8, 8> = OrderedMap::new(issuer.mint());
+        let (mut held, mut last, mut cursor) = (BTreeSet::new(), None, OrderedCursor::from_start());
+        // Hints honoured, and hints at the tree's epoch that another issued.
+        let (mut honoured, mut met) = (0u32, 0u32);
+        for step in 0..if cfg!(miri) { 2_000 } else { 40_000 } {
+            match draw(12) {
+                0 => {
+                    map = OrderedMap::new(issuer.mint());
+                    held.clear();
+                }
+                1 => (cursor, last) = (OrderedCursor::from_start(), None),
+                2..5 => {
+                    let v = draw(48);
+                    assert_eq!(map.remove(&key8(v), pk(v), &view(v)), held.remove(&v));
+                }
+                5..9 => {
+                    let v = draw(48);
+                    assert_eq!(map.insert(&key8(v), pk(v)), Ok(held.insert(v)));
+                }
+                _ => {
+                    if let Some(hint) = cursor.hint.filter(|hint| hint.epoch == map.epoch) {
+                        let own = hint.instance == map.heap.stamp();
+                        (honoured, met) = (honoured + u32::from(own), met + u32::from(!own));
+                    }
+                    let want = held.iter().copied().find(|v| last.is_none_or(|last| *v > last));
+                    let got = cursor.next(&map);
+                    let got = got.map(|(key, _)| u64::from_be_bytes(key.try_into().unwrap()));
+                    assert_eq!(got, want, "step {step}: the first pair past {last:?}");
+                    last = got.or(last);
+                }
+            }
+        }
+        assert!(honoured > 100, "VACUOUS: {honoured} hints honoured");
+        assert!(cfg!(miri) || met > 100, "VACUOUS: {met} hints of another tree at its epoch");
+    }
+
     #[test]
     fn from_key_bounds() {
-        let mut map = FixedMap::new();
+        let mut map = FixedMap::new(stamp());
         for v in [10u64, 20, 20, 30] {
             let next_ref = map.len();
             map.insert(&key8(v), pk(next_ref)).unwrap();
@@ -1802,7 +1908,7 @@ mod tests {
     // owns its pair and re-seeks.
     #[test]
     fn resume_after_resumes_mid_key() {
-        let mut map = FixedMap::new();
+        let mut map = FixedMap::new(stamp());
         for (v, r) in [(10u64, 0u64), (20, 1), (20, 2), (20, 3), (30, 4)] {
             map.insert(&key8(v), pk(r)).unwrap();
         }
@@ -1876,8 +1982,8 @@ mod tests {
     // full/empty (the tree the loader builds is denser, not looser).
     #[test]
     fn append_matches_insert_on_ascending_input() {
-        let mut appended = FixedMap::new();
-        let mut inserted = FixedMap::new();
+        let mut appended = FixedMap::new(stamp());
+        let mut inserted = FixedMap::new(stamp());
         let n = 5_000u64;
         for v in 0..n {
             appended.append(&key8(v / 3), pk(v)).expect("ascending");
@@ -1897,7 +2003,7 @@ mod tests {
     fn append_interleaves_with_ordinary_mutation() {
         // The loader owns the tree only until replay ends; afterwards
         // the live path mutates it — appends and inserts must compose.
-        let mut map = VarMap::new();
+        let mut map = VarMap::new(stamp());
         for i in 0..600u64 {
             let key = format!("k{i:05}");
             map.append(key.as_bytes(), pk(i)).expect("ascending");
@@ -1933,7 +2039,7 @@ mod tests {
     // block left a removal restores its leaf, and calls no allocator.
     #[test]
     fn a_removal_draws_nothing() {
-        let mut map = VarMap8::new();
+        let mut map = VarMap8::new(stamp());
         // Sequential fill: leaves 8, 8, 8, 4 (rightmost splits fill full).
         for i in 0..28u64 {
             map.append(&key_with_suffix(i, 8), pk(i)).expect("ascending");
@@ -1994,9 +2100,10 @@ mod tests {
     #[test]
     fn a_refused_chunk_or_page_leaves_the_tree_unchanged() {
         let scrambled = |v: u64| key8(v.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let (mut fixed, mut var) = (OrderedMap::<Fixed8>::new(), OrderedMap::<VarKey>::new());
-        let mut appended = OrderedMap::<Fixed8>::new();
-        let mut suffixed = OrderedMap::<VarKey>::new();
+        let (mut fixed, mut var) =
+            (OrderedMap::<Fixed8>::new(stamp()), OrderedMap::<VarKey>::new(stamp()));
+        let mut appended = OrderedMap::<Fixed8>::new(stamp());
+        let mut suffixed = OrderedMap::<VarKey>::new(stamp());
         let mut refused = [0u64; 4];
         for v in 0..3_000u64 {
             refused[0] += refuse_each_try(&mut fixed, |map| {
@@ -2050,8 +2157,8 @@ mod tests {
             pairs in prop::collection::btree_set(
                 (prop::collection::vec(0u8..4, 0..10), 0u64..8), 1..200),
         ) {
-            let mut appended = VarMap::new();
-            let mut inserted = VarMap::new();
+            let mut appended = VarMap::new(stamp());
+            let mut inserted = VarMap::new(stamp());
             for (key, entry_ref) in &pairs {
                 appended.append(key, pk(*entry_ref)).expect("btree_set iterates ascending");
                 prop_assert!(inserted.insert(key, pk(*entry_ref)).unwrap());
@@ -2065,7 +2172,7 @@ mod tests {
         // 10⁶-op storm variant lives in tests/ordered_storm.rs.
         #[test]
         fn matches_btree_model(ops in prop::collection::vec(op_strategy(), 1..400)) {
-            let mut map = VarMap::new();
+            let mut map = VarMap::new(stamp());
             let mut model = BTreeSet::new();
             for op in &ops {
                 apply_op(&mut map, &mut model, op);
@@ -2085,7 +2192,7 @@ mod tests {
             ops in prop::collection::vec(op_strategy(), 1..400),
             chunks_max in 0u32..5,
         ) {
-            let mut map = VarMap::new();
+            let mut map = VarMap::new(stamp());
             // Chunks of four of the smallest block, which each of the ops'
             // longer keys takes.
             map.heap.geometry = heap::Geometry {
@@ -2137,7 +2244,7 @@ mod tests {
             ops in prop::collection::vec(op_strategy(), 0..120),
             stride in 1usize..8,
         ) {
-            let mut map = VarMap::new();
+            let mut map = VarMap::new(stamp());
             let mut model: BTreeSet<(Vec<u8>, u64)> = initial.iter().cloned().collect();
             for (key, entry_ref) in &initial {
                 map.insert(key, pk(*entry_ref)).unwrap();

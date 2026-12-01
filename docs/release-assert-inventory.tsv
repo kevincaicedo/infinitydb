@@ -667,6 +667,7 @@ I	2	crates/inf-store/src/index.rs	expect	slot addr is 48-bit by masking	the slot
 I	1	crates/inf-store/src/index_sidecar.rs	assert	sections after the checkpoint footer	sidecar loader state machine / registry edges (ADR-0216 D2)
 I	1	crates/inf-store/src/index_sidecar.rs	expect	a seeded index is Backfilling; Backfilling → Ready is a D3 edge	sidecar loader state machine / registry edges (ADR-0216 D2)
 I	1	crates/inf-store/src/index_sidecar.rs	unreachable	finish_load discarded every open stream	sidecar loader state machine / registry edges (ADR-0216 D2)
+F	1	crates/inf-store/src/instance.rs	expect	the instance stamps are exhausted	2⁶⁴ − 2 mints (5.8 × 10⁴ years at 10⁷ a second): a wrapped stamp would honour a position of another instance (ADR-0213 D1)
 C	1	crates/inf-store/src/keyspace.rs	assert	db index validated at the command layer	`crates/inf-server/src/admin.rs:default_db_index` (SELECT / COPY DB / MOVE parse n < DEFAULT_DBS); the connection's selected db is stored only from it
 C	1	crates/inf-store/src/keyspace.rs	expect	catalog decode validated the record	`crates/inf-store/src/catalog.rs:decode_index_record` runs `validate_index_program` on every decoded index record
 I	1	crates/inf-store/src/keyspace.rs	expect	just created	same-function sequencing: the entry was materialized / checked in the preceding statement

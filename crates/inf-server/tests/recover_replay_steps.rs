@@ -25,7 +25,9 @@ use inf_log::{
     TIER_FRAME_BYTES, create_cell_dirs, tier_extract, tier_frame_offset, tier_frame_span,
 };
 use inf_server::{DurableConfig, Recovery, RecoveryProgress};
-use inf_store::{FsyncClass, Keyspace, NsMode, NsSpec, TierSpec, TieredLookup, TieredTable};
+use inf_store::{
+    FsyncClass, InstanceIssuer, Keyspace, NsMode, NsSpec, TierSpec, TieredLookup, TieredTable,
+};
 
 mod support;
 use support::*;
@@ -2103,7 +2105,9 @@ fn first_life<F: SegmentFs + Clone>(fs: &F, cfg: &DurableConfig, keys: u64) -> F
     };
     let hasher = inf_store::KeyHasher::default();
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(CELL)).0;
-    let mut table = TieredTable::new(space, demote, 4096, hasher, &census).expect("the table");
+    let mut table =
+        TieredTable::new(space, demote, 4096, hasher, &census, &mut InstanceIssuer::new())
+            .expect("the table");
     let flush_cfg = inf_log::TierFlushConfig {
         shard_dir: shard.join(format!("ns-{}", TIER_NS.0)),
         cell: u32::from(CELL),

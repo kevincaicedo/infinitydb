@@ -30,8 +30,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use inf_store::{
-    AliasView, Fixed8, KeyScheme, ORDERED_KEY_MAX, OrderedCursor, OrderedMap, OrderedMapError,
-    PkRef, VarKey,
+    AliasView, Fixed8, InstanceIssuer, KeyScheme, ORDERED_KEY_MAX, OrderedCursor, OrderedMap,
+    OrderedMapError, PkRef, VarKey,
 };
 
 const ROUNDS: usize = 15;
@@ -70,7 +70,7 @@ fn entry_count() -> usize {
 
 /// Build a fixed8 tree of `n` pairs; returns the tree and its key set.
 fn build_fixed<const F: usize>(n: usize, sequential: bool) -> (OrderedMap<Fixed8, F>, Vec<u64>) {
-    let mut map = OrderedMap::new();
+    let mut map = OrderedMap::new(InstanceIssuer::new().mint());
     let mut keys = Vec::with_capacity(n);
     let mut rng = XorShift(0xBEEF_0001);
     let started = Instant::now();
@@ -343,7 +343,7 @@ fn fill_var<const F: usize>(map: &mut OrderedMap<VarKey, F>, n: u64, shape: Shap
 /// `row=insert|probe|next|remove scheme=var`, one shape, the shipped fanout.
 fn var_timed_rows(n: u64, shape: Shape) {
     let corpus = shape.name();
-    let mut map: OrderedMap<VarKey, 32> = OrderedMap::new();
+    let mut map: OrderedMap<VarKey, 32> = OrderedMap::new(InstanceIssuer::new().mint());
     let (held, insert) = fill_var(&mut map, n, shape);
     println!("row=insert scheme=var corpus={corpus} n={held} ns_per_op={insert:.1}");
     for hot_set in [10_000u64, HOT_SET as u64] {
@@ -409,7 +409,7 @@ fn bench_probe_var<const F: usize>(
 
 /// `row=overhead`: total bytes less the key's own, at one shape.
 fn overhead_row<const F: usize>(n: u64, shape: Shape) {
-    let mut map: OrderedMap<VarKey, F> = OrderedMap::new();
+    let mut map: OrderedMap<VarKey, F> = OrderedMap::new(InstanceIssuer::new().mint());
     let (held, _) = fill_var(&mut map, n, shape);
     print_overhead(&map, held, shape, "");
 }
@@ -425,7 +425,7 @@ fn order_row<const F: usize>(n: u64, shape: Shape, order: Order, hashed: bool) {
     };
     let mut count = n - n % each;
     loop {
-        let mut map: OrderedMap<VarKey, F> = OrderedMap::new();
+        let mut map: OrderedMap<VarKey, F> = OrderedMap::new(InstanceIssuer::new().mint());
         let mut key = Vec::new();
         let filled = (0..count).take_while(|at| {
             let i = order.ordinal(*at, count, each);
@@ -485,7 +485,7 @@ fn print_overhead<const F: usize>(
 fn memory_rows(n: usize) {
     // 16-byte string-shaped keys: 8-byte prefix + 8-byte heap suffix, at the
     // fanout the row was first measured at.
-    let mut map: OrderedMap<VarKey, 64> = OrderedMap::new();
+    let mut map: OrderedMap<VarKey, 64> = OrderedMap::new(InstanceIssuer::new().mint());
     let mut rng = XorShift(0xBEEF_0003);
     for i in 0..n {
         let mut key = [0u8; 16];

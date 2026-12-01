@@ -58,10 +58,10 @@ use inf_log::{
 };
 use inf_store::{
     AddressSpaceConfig, BlobConfig, CompactionWork, DemotionConfig, EXTENT_REF_LEN, ExtentRef,
-    FsyncClass, KeyHasher, KeyWindow, Keyspace, LogicalAddr, NsMode, NsSpec, ReplayCounters,
-    ReplaySpill, Room, SettleProgress, StoreConfig, TierReplay, TierSpec, TieredLookup,
-    TieredTable, WallAnchor, apply_blob_ref_section, apply_live_set_section, apply_ref_section,
-    forced_collision_pair, recover_tiered_ns,
+    FsyncClass, InstanceIssuer, KeyHasher, KeyWindow, Keyspace, LogicalAddr, NsMode, NsSpec,
+    ReplayCounters, ReplaySpill, Room, SettleProgress, StoreConfig, TierReplay, TierSpec,
+    TieredLookup, TieredTable, WallAnchor, apply_blob_ref_section, apply_live_set_section,
+    apply_ref_section, forced_collision_pair, recover_tiered_ns,
 };
 
 mod shadow;
@@ -645,8 +645,15 @@ impl Booting {
 
 fn tiered_table(spec: &Spec, origin: u64, hasher: KeyHasher) -> TieredTable {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut table = TieredTable::new(space_config(spec, origin), spec.live, 1024, hasher, &census)
-        .expect("ring");
+    let mut table = TieredTable::new(
+        space_config(spec, origin),
+        spec.live,
+        1024,
+        hasher,
+        &census,
+        &mut InstanceIssuer::new(),
+    )
+    .expect("ring");
     table.set_blob_config(spec.blob());
     // The shadow arm (M4.5-S37, ADR-0093 D8) runs on in this harness —
     // the store-level DST's authority over the mechanism.
@@ -1428,6 +1435,7 @@ impl Run {
             1024,
             hasher,
             &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            &mut InstanceIssuer::new(),
         )
         .map_err(|e| format!("tier recovery: {e}"))?;
         let mut node = Booting::new(recovered.table, recovered.replay, hasher, &self.spec);
@@ -2732,6 +2740,7 @@ pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
             1024,
             hasher,
             &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            &mut InstanceIssuer::new(),
         ) {
             Ok(recovered) => recovered,
             Err(e) => {

@@ -42,7 +42,8 @@ use inf_log::{
 };
 use inf_store::KeyHasher;
 use inf_store::{
-    AddressSpaceConfig, CompactionWork, DemotionConfig, LogicalAddr, TieredTable, recover_tiered_ns,
+    AddressSpaceConfig, CompactionWork, DemotionConfig, InstanceIssuer, LogicalAddr, TieredTable,
+    recover_tiered_ns,
 };
 
 const NS: NsId = NsId(23);
@@ -79,8 +80,15 @@ fn space_config(origin: u64) -> AddressSpaceConfig {
 fn rig(fs: &MemFs) -> (TieredTable, TierFlush<MemFs>) {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     fs.create_dir_all(Path::new(SHARD)).expect("shard dir");
-    let table = TieredTable::new(space_config(0), demote(), 256, KeyHasher::default(), &census)
-        .expect("ring");
+    let table = TieredTable::new(
+        space_config(0),
+        demote(),
+        256,
+        KeyHasher::default(),
+        &census,
+        &mut InstanceIssuer::new(),
+    )
+    .expect("ring");
     let flush = TierFlush::new(
         fs.clone(),
         flush_config(),
@@ -198,6 +206,7 @@ fn manifest_v2_rename_fail_keeps_old_unit() {
         256,
         KeyHasher::default(),
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut InstanceIssuer::new(),
     )
     .expect("recovery");
     assert_eq!(
@@ -281,6 +290,7 @@ fn manifest_v2_dir_fsync_crash_resolves_new_unit() {
         256,
         KeyHasher::default(),
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut InstanceIssuer::new(),
     )
     .expect("recovery");
     assert_eq!(recovered.table.space().life_origin().to_raw(), new_flushed);
@@ -343,6 +353,7 @@ fn tier_torn_frame_reseal_from_manifest_v2() {
         256,
         KeyHasher::default(),
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut InstanceIssuer::new(),
     )
     .expect("recovery");
     assert!(
@@ -376,6 +387,7 @@ fn tier_torn_frame_reseal_from_manifest_v2() {
         256,
         KeyHasher::default(),
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut InstanceIssuer::new(),
     )
     .expect("recovery is idempotent");
     assert_eq!(again.stats.files_resealed, 0, "second boot takes the sealed fast path");
@@ -535,6 +547,7 @@ fn s15_covering_swap_abort_serves_from_prior_unit() {
         256,
         KeyHasher::default(),
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut InstanceIssuer::new(),
     )
     .expect("recovery");
     for range in &tier.files {
@@ -603,6 +616,7 @@ fn s15_covering_swap_dir_fsync_resolves_and_boot_gc_reclaims() {
         256,
         KeyHasher::default(),
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut InstanceIssuer::new(),
     )
     .expect("recovery");
     assert!(recovered.stats.files_removed >= 1, "boot GC reclaimed the un-named file");

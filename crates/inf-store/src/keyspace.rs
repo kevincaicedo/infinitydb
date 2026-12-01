@@ -50,6 +50,7 @@ use crate::doc::ReplyLimit;
 use crate::evict::{EvictStats, EvictionPolicy};
 use crate::index_backfill::{BackfillInfo, BackfillJob, BackfillTickStats};
 use crate::index_registry::{IndexError, IndexId, IndexRegistry, IndexSpec, IndexState};
+use crate::instance::InstanceIssuer;
 use crate::ns::ddl::{DropApplied, DropPersisted};
 use crate::ns::{FIRST_NAMED_NS_ID, NsError, NsMode, NsRegistry, NsSpec};
 use crate::record::{ExtentRef, InternalDeadline};
@@ -240,6 +241,9 @@ pub struct Keyspace {
     /// Whether this is the node's keyspace, whose namespace entries change
     /// only with the catalog writer's receipt (ADR-0189 D4).
     cataloging: Cataloging,
+    /// The cell's one issuer (ADR-0213 D1): it is lent to whatever builds or
+    /// empties a table or a tree, and nothing resets it.
+    issuer: InstanceIssuer,
 }
 
 /// What a keyspace is built from (ADR-0189 D4), handed to the host of its
@@ -347,6 +351,7 @@ impl Keyspace {
             backfill_inserted_total: 0,
             sidecar_info: Default::default(),
             cataloging: Cataloging::Uncataloged,
+            issuer: InstanceIssuer::new(),
         };
         // db0 is eager: it serves every connection that never SELECTs.
         let _ = ks.db_mut(0);
@@ -387,12 +392,12 @@ impl Keyspace {
             let mut cfg = self.cfg;
             // Distinct per-db streams from one injected seed.
             cfg.evict_seed = self.cfg.evict_seed ^ (db as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            let mut store = Box::new(CellStore::new(cfg));
+            let mut store = Box::new(CellStore::new(cfg, &mut self.issuer));
             store.set_eviction_policy(self.pressure.policy);
             // Attach-block sync point (ADR-0076 D1): declarations that
             // predate materialization install their trees now.
             #[cfg(feature = "doc")]
-            install_ns_attaches(&self.indexes, NsId(db as u32), &mut store);
+            install_ns_attaches(&self.indexes, NsId(db as u32), &mut store, &mut self.issuer);
             self.dbs[db] = Some(store);
         }
         self.dbs[db].as_mut().expect("materialized above")
@@ -500,14 +505,54 @@ impl Keyspace {
     /// here is defense in depth, never the primary gate.
     pub fn flush_all(&mut self, now: Nanos) {
         for store in self.dbs.iter_mut().flatten() {
-            store.flush(now);
+            store.flush(now, &mut self.issuer);
         }
         for entry in &mut self.named_stores {
             if self.named.get_by_id(entry.id).is_none_or(|s| s.mode == NsMode::Memory) {
-                entry.store.flush(now);
+                entry.store.flush(now, &mut self.issuer);
             }
         }
         self.refresh_pressure();
+    }
+
+    /// `FLUSHDB` (this cell's slice) of one database. A durable namespace's
+    /// flush is refused at the command layer, as
+    /// [`flush_all`](Self::flush_all)'s.
+    pub fn flush_ns(&mut self, ns: NsId, now: Nanos) {
+        if let Some((store, issuer)) = self.store_and_issuer(ns) {
+            store.flush(now, issuer);
+        }
+    }
+
+    /// The cell's issuer, for what is built beside the keyspace and then
+    /// installed in it (a recovered tiered table).
+    pub fn instance_issuer(&mut self) -> &mut InstanceIssuer {
+        &mut self.issuer
+    }
+
+    /// The store behind `ns`, materialized on first touch (`None`: unknown or
+    /// dropped), and the issuer its instances are stamped by.
+    fn store_and_issuer(&mut self, ns: NsId) -> Option<(&mut CellStore, &mut InstanceIssuer)> {
+        if ns.0 < FIRST_NAMED_NS_ID {
+            let _ = self.db_mut(ns.0 as usize);
+        } else {
+            let _ = self.ns_store_mut(ns)?;
+        }
+        self.existing_store_and_issuer(ns)
+    }
+
+    /// [`store_and_issuer`](Self::store_and_issuer) **iff already
+    /// materialized**.
+    fn existing_store_and_issuer(
+        &mut self,
+        ns: NsId,
+    ) -> Option<(&mut CellStore, &mut InstanceIssuer)> {
+        let store = if ns.0 < FIRST_NAMED_NS_ID {
+            self.dbs[ns.0 as usize].as_deref_mut()
+        } else {
+            self.named_stores.iter_mut().find(|e| e.id == ns).map(|e| e.store.as_mut())
+        };
+        store.map(|store| (store, &mut self.issuer))
     }
 
     /// One budgeted expiry MAINTAIN slice across every materialized store
@@ -1156,12 +1201,12 @@ impl Keyspace {
         };
         let mut cfg = self.cfg;
         cfg.evict_seed = self.cfg.evict_seed ^ u64::from(id.0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let mut store = Box::new(CellStore::new(cfg));
+        let mut store = Box::new(CellStore::new(cfg, &mut self.issuer));
         store.set_eviction_policy(policy);
         // Attach-block sync point (ADR-0076 D1): declarations that
         // predate materialization install their trees now.
         #[cfg(feature = "doc")]
-        install_ns_attaches(&self.indexes, id, &mut store);
+        install_ns_attaches(&self.indexes, id, &mut store, &mut self.issuer);
         self.named_stores.push(NamedStore { id, store, budget_share, over_limit: false });
         Some(self.named_stores.last_mut().expect("pushed above").store.as_mut())
     }
@@ -1301,11 +1346,11 @@ impl Keyspace {
         // their attaches at materialization).
         #[cfg(feature = "doc")]
         {
-            let Keyspace { dbs, indexes, .. } = self;
+            let Keyspace { dbs, indexes, issuer, .. } = self;
             for (db, store) in dbs.iter_mut().enumerate() {
                 if let Some(store) = store.as_deref_mut() {
                     store.idx = crate::index_maint::CellIndexes::default();
-                    install_ns_attaches(indexes, NsId(db as u32), store);
+                    install_ns_attaches(indexes, NsId(db as u32), store, issuer);
                 }
             }
         }
@@ -1728,8 +1773,8 @@ impl Keyspace {
         if self.is_tiered(ns) {
             return;
         }
-        if let Some(store) = self.ns_store_mut(ns) {
-            store.reserve_keys(usize::try_from(entries).unwrap_or(usize::MAX));
+        if let Some((store, issuer)) = self.store_and_issuer(ns) {
+            store.reserve_keys(usize::try_from(entries).unwrap_or(usize::MAX), issuer);
         }
     }
 
@@ -1804,9 +1849,14 @@ fn fold_expiry(total: &mut ExpiryStats, s: &ExpiryStats) {
 /// ADR-0076 D1 sync helper shared by materialization, DDL, and the seed
 /// resync. The registry validated each program at its trust boundary.
 #[cfg(feature = "doc")]
-fn install_ns_attaches(indexes: &IndexRegistry, ns: NsId, store: &mut CellStore) {
+fn install_ns_attaches(
+    indexes: &IndexRegistry,
+    ns: NsId,
+    store: &mut CellStore,
+    issuer: &mut InstanceIssuer,
+) {
     for spec in indexes.iter().filter(|s| s.ns == ns) {
-        store.idx.install(spec.id, spec.generation, spec.key_type, &spec.program);
+        store.idx.install(spec.id, spec.generation, spec.key_type, &spec.program, issuer);
     }
 }
 
@@ -2122,7 +2172,7 @@ mod tests {
         let mut ks = Keyspace::new(StoreConfig::default());
         ks.db_mut(0).set(b"a", b"1", SetOptions::default(), now()).expect("set");
         ks.db_mut(1).set(b"a", b"2", SetOptions::default(), now()).expect("set");
-        ks.db_mut(1).flush(now());
+        ks.flush_ns(NsId(1), now());
         assert_eq!(ks.db_mut(0).len(), 1, "FLUSHDB on db1 must not touch db0");
         assert_eq!(ks.db_mut(1).len(), 0);
         ks.flush_all(now());
@@ -2297,7 +2347,7 @@ mod tests {
             &census,
         )
         .expect("tiered create");
-        let configured = CellStore::new(cfg).doc_reply_limit();
+        let configured = CellStore::new(cfg, &mut InstanceIssuer::new()).doc_reply_limit();
         assert!(configured.admits(64).is_ok(), "the configured budget");
         assert!(configured.admits(65).is_err(), "the configured budget");
         assert_eq!(ks.ns_doc_reply_limit(NsId(17)), Some(configured), "tiered");

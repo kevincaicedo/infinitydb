@@ -17,7 +17,7 @@
 use std::time::Instant;
 
 use inf_foundation::time::Nanos;
-use inf_store::{CellStore, SetOptions, StoreConfig};
+use inf_store::{CellStore, InstanceIssuer, SetOptions, StoreConfig};
 
 const BATCH: usize = 32;
 
@@ -54,7 +54,10 @@ fn main() {
     let value = [0xABu8; 64];
 
     println!("--- inf-store gate bench: {n} keys x (16 B key, 64 B value) ---");
-    let mut store = CellStore::new(StoreConfig { initial_keys: n as usize, ..Default::default() });
+    let mut store = CellStore::new(
+        StoreConfig { initial_keys: n as usize, ..Default::default() },
+        &mut InstanceIssuer::new(),
+    );
 
     let t = Instant::now();
     for i in 0..n {

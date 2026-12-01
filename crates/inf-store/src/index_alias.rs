@@ -190,6 +190,7 @@ pub(crate) fn alias_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instance::tests::stamp;
 
     const TARGET: u64 = 0x5EED_0000_0000_0040;
 
@@ -200,7 +201,7 @@ mod tests {
     /// A table over planted hashes: `hashes[i]` is the full hash of the
     /// record at address `i` (the index keeps 22 bits of it).
     fn table(hashes: &[u64]) -> Index {
-        let mut index: Index = Index::with_capacity(hashes.len().max(64));
+        let mut index: Index = Index::with_capacity(hashes.len().max(64), stamp());
         for (i, hash) in hashes.iter().enumerate() {
             index.insert(*hash, addr(i as u64));
         }
@@ -321,7 +322,7 @@ mod tests {
     /// `full` consecutive full groups on `TARGET`'s chain, none passing
     /// its fragment: only the traversal's own budget can end this walk.
     fn match_free_chain(full: usize) -> (Index, Vec<u64>) {
-        let mut index: Index = Index::with_capacity(6_900);
+        let mut index: Index = Index::with_capacity(6_900, stamp());
         let mask = index.group_count() - 1;
         let mut hashes = Vec::new();
         let mut group = (TARGET as usize) & mask;

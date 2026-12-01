@@ -18,6 +18,8 @@ use inf_log::NsId;
 
 use crate::index_alias::AliasView;
 use crate::index_key::{INDEX_KEY_ENCODING_VERSION, IndexKeyType};
+#[cfg(any(test, feature = "doc", feature = "test-support"))]
+use crate::instance::InstanceStamp;
 use crate::ns::valid_ns_name;
 use crate::ordered::{
     AppendError, Fixed8, OrderedCursor, OrderedMap, OrderedMapError, OrderedMapMemory, PkRef,
@@ -242,24 +244,24 @@ enum TreeScheme {
 
 impl IndexTree {
     #[cfg(feature = "doc")]
-    pub(crate) fn new(key_type: IndexKeyType) -> IndexTree {
-        IndexTree::with_scheme(key_type.fixed8())
+    pub(crate) fn new(key_type: IndexKeyType, stamp: InstanceStamp) -> IndexTree {
+        IndexTree::with_scheme(key_type.fixed8(), stamp)
     }
 
     /// A bare tree for suites that page or load one with no store behind
     /// it. Absent from shipping builds (`check-shipping-features.sh`).
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub fn for_tests(key_type: IndexKeyType) -> IndexTree {
-        IndexTree::with_scheme(key_type.fixed8())
+    pub fn for_tests(key_type: IndexKeyType, stamp: InstanceStamp) -> IndexTree {
+        IndexTree::with_scheme(key_type.fixed8(), stamp)
     }
 
     #[cfg(any(test, feature = "doc", feature = "test-support"))]
-    fn with_scheme(fixed8: bool) -> IndexTree {
+    fn with_scheme(fixed8: bool, stamp: InstanceStamp) -> IndexTree {
         IndexTree(if fixed8 {
-            TreeScheme::Fixed8(OrderedMap::new())
+            TreeScheme::Fixed8(OrderedMap::new(stamp))
         } else {
-            TreeScheme::Var(OrderedMap::new())
+            TreeScheme::Var(OrderedMap::new(stamp))
         })
     }
 

@@ -9,8 +9,9 @@
 
 use inf_foundation::time::Nanos;
 use inf_store::{
-    AddressSpaceConfig, CellStore, DemotionConfig, EvictBudget, EvictionPolicy, Keyspace,
-    LogicalAddr, NsId, NsMode, NsSpec, OpError, PressureConfig, SetExpire, SetOptions, StoreConfig,
+    AddressSpaceConfig, CellStore, DemotionConfig, EvictBudget, EvictionPolicy, InstanceIssuer,
+    Keyspace, LogicalAddr, NsId, NsMode, NsSpec, OpError, PressureConfig, SetExpire, SetOptions,
+    StoreConfig,
 };
 
 const NOW: Nanos = Nanos(1_000_000_000); // 1 s
@@ -659,7 +660,11 @@ fn tiered_shells_carry_no_resident_bytes_into_the_pool() {
     // bytes are an empty store's fixed overhead under the keyspace's own
     // config (the `initial_keys` index presize; 64 slots on the binary).
     let shell = ks.ns_store_mut(NS).expect("registered").used_bytes();
-    assert_eq!(shell, CellStore::new(fresh_cfg()).used_bytes(), "an empty store");
+    assert_eq!(
+        shell,
+        CellStore::new(fresh_cfg(), &mut InstanceIssuer::new()).used_bytes(),
+        "an empty store"
+    );
     assert_eq!(ks.ns_store(NS).expect("live").eviction_policy(), EvictionPolicy::NoEviction);
     let pool_before = ks.pool_used_bytes();
     let used_before = ks.used_bytes();
@@ -700,8 +705,10 @@ fn evict_step_timing_witness() {
         (EvictionPolicy::VolatileTtl, 100),
         (EvictionPolicy::VolatileLru, 100),
     ] {
-        let mut store =
-            CellStore::new(StoreConfig { initial_keys: KEYS as usize, ..StoreConfig::default() });
+        let mut store = CellStore::new(
+            StoreConfig { initial_keys: KEYS as usize, ..StoreConfig::default() },
+            &mut InstanceIssuer::new(),
+        );
         for i in 0..KEYS {
             let key = format!("k:{i:08}");
             let expire = if i % ttl_every == 0 {

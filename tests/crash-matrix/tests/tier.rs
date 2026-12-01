@@ -660,6 +660,7 @@ fn tier_create_post_fail_leaves_an_unnamed_file_the_boot_sweep_removes() {
             128,
             KeyHasher::default(),
             &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            &mut inf_store::InstanceIssuer::new(),
         )
         .expect("recovery");
         assert_eq!(recovered.stats.files_removed, 1, "seed {seed}: the sweep removed the file");
@@ -737,6 +738,7 @@ fn tier_close_fail_releases_the_handle_and_the_boot_sweep_removes_the_file() {
             128,
             KeyHasher::default(),
             &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            &mut inf_store::InstanceIssuer::new(),
         )
         .expect("recovery");
         assert_eq!(recovered.stats.files_removed, 1, "seed {seed}: the sweep removed the file");
@@ -804,6 +806,7 @@ fn reactor_sealed_file_beyond_the_manifest_is_clamped_inert() {
         128,
         KeyHasher::default(),
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut inf_store::InstanceIssuer::new(),
     )
     .expect("recovery keeps the sealed file");
     let metas = recovered.replay.sealed();
@@ -850,6 +853,7 @@ fn a_listing_fault_refuses_the_boot_typed_and_the_next_boot_recovers() {
             128,
             KeyHasher::default(),
             &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            &mut inf_store::InstanceIssuer::new(),
         )
     };
     for point in [inf_log::fault::DIR_LISTING_OPEN_FAIL, inf_log::fault::DIR_LISTING_NEXT_FAIL] {

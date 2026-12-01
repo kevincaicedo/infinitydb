@@ -1283,6 +1283,10 @@ ordered_rows=(
   # dropping the part and the plane: exit 101, not 1.
   "inf_canary_cell_exit_drops_plane crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_EXIT:"
   "inf_canary_cell_exit_drops_plane crate-test infinityd test:graceful_stop a_cell_failure_after_its_part_arrived_exits_one CELL_FAILURE_EXIT:"
+  # A checkpoint walk's chain position is honoured only by the record table that issued it
+  # (ADR-0213 D3). Planted, by any table rebuilt as often.
+  "inf_canary_chainpos_rebuilds_only crate-test inf-store lib a_chain_position_is_void_in_a_table_that_did_not_issue_it a new table restarts the group"
+  "inf_canary_chainpos_rebuilds_only crate-test inf-store test:ckpt_walk_resume a_position_is_void_in_the_table_a_keyspace_replaces every key of the new table"
   # A slot takes the largest power-of-two chunk one 64 KiB allocation holds, at most 64 slots,
   # and the builder takes no other count (ADR-0194 A1). Planted, chunk_slots_for answers 64 at
   # every width, the fixed chunk, and a slab of 1,032 B slots in chunks of 32 is refused.
@@ -1362,6 +1366,10 @@ ordered_rows=(
   # its map filled whole at assembly (ADR-0177 D5). Planted, the build also holds the cell's
   # own id, past the map's cap of `cells - 1`, and the plane's assembly refuses it.
   "inf_canary_credit_waiter_key_extra m0-smoke credit-waiter-keys-full-at-assembly"
+  # An index cursor's hint is honoured only by the tree that issued it (ADR-0213 D3). Planted, by
+  # any tree at the hint's mutation count.
+  "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_across_each_site_that_empties_a_tree the first past the resume"
+  "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_in_a_tree_that_did_not_issue_it the first pair past the resume pair"
   # The DDL wait list holds its one key from its build, as the checkpoint list does. Planted,
   # the build holds a second key, and the plane's assembly refuses it.
   "inf_canary_ddl_waiter_key_extra m0-smoke ddl-waiter-keys-full-at-assembly"

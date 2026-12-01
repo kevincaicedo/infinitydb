@@ -22,8 +22,8 @@ use inf_log::{
 };
 use inf_store::KeyHasher;
 use inf_store::{
-    DemotionConfig, Displaced, FileLiveSet, LogicalAddr, ReplayPhase, TieredLookup, TieredTable,
-    recover_tiered_ns,
+    DemotionConfig, Displaced, FileLiveSet, InstanceIssuer, LogicalAddr, ReplayPhase, TieredLookup,
+    TieredTable, recover_tiered_ns,
 };
 
 mod support;
@@ -60,9 +60,15 @@ impl Rig {
     fn with_demote(demote: DemotionConfig) -> Rig {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let fs = MemFs::new();
-        let table =
-            TieredTable::new(space_config(demote, 0), demote, 2048, KeyHasher::default(), &census)
-                .expect("ring");
+        let table = TieredTable::new(
+            space_config(demote, 0),
+            demote,
+            2048,
+            KeyHasher::default(),
+            &census,
+            &mut InstanceIssuer::new(),
+        )
+        .expect("ring");
         let flush = TierFlush::new(
             fs.clone(),
             flush_config(NS, FILE_CAPACITY),
@@ -375,6 +381,7 @@ fn unified_recovery_round_trips_all_classes() {
         2048,
         KeyHasher::default(),
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut InstanceIssuer::new(),
     )
     .expect("tier recovery");
     assert_eq!(
@@ -567,9 +574,15 @@ fn walk_pin_clamps_release() {
 fn ref_apply_idempotent_and_displace_exact() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let demote = DemotionConfig::for_budget(BUDGET, PAGE);
-    let mut table =
-        TieredTable::new(space_config(demote, 1 << 20), demote, 64, KeyHasher::default(), &census)
-            .expect("ring");
+    let mut table = TieredTable::new(
+        space_config(demote, 1 << 20),
+        demote,
+        64,
+        KeyHasher::default(),
+        &census,
+        &mut InstanceIssuer::new(),
+    )
+    .expect("ring");
     // The manifested catalog the refs land in, seeded recovery-shaped.
     table.seed_recovered_files(
         &[inf_log::TierFileMeta {
@@ -611,9 +624,15 @@ fn ref_apply_idempotent_and_displace_exact() {
 fn displacement_never_removes_a_foreign_key_at_a_colliding_address() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let demote = DemotionConfig::for_budget(BUDGET, PAGE);
-    let mut table =
-        TieredTable::new(space_config(demote, 1 << 20), demote, 64, KeyHasher::default(), &census)
-            .expect("ring");
+    let mut table = TieredTable::new(
+        space_config(demote, 1 << 20),
+        demote,
+        64,
+        KeyHasher::default(),
+        &census,
+        &mut InstanceIssuer::new(),
+    )
+    .expect("ring");
     table.seed_recovered_files(
         &[inf_log::TierFileMeta {
             id: 0,
@@ -780,6 +799,7 @@ fn a_tail_of_three_windows_replays_into_the_recovered_table() {
         2048,
         KeyHasher::default(),
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut InstanceIssuer::new(),
     )
     .expect("tier recovery");
     let mut ks = keyspace_with(NS, recovered.table);

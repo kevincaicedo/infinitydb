@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use inf_store::{AliasView, Fixed8, OrderedCursor, OrderedMap, PkRef, VarKey};
+use inf_store::{AliasView, Fixed8, InstanceIssuer, OrderedCursor, OrderedMap, PkRef, VarKey};
 
 fn pk(raw: u64) -> PkRef {
     PkRef::from_key_hash(raw)
@@ -36,7 +36,7 @@ impl XorShift {
 /// and full-scan equality at the checkpoints.
 fn storm_var(seed: u64, ops: usize, key_space: u64, ref_space: u64) {
     let mut rng = XorShift(seed);
-    let mut map: OrderedMap<VarKey, 64> = OrderedMap::new();
+    let mut map: OrderedMap<VarKey, 64> = OrderedMap::new(InstanceIssuer::new().mint());
     let mut model: BTreeSet<(Vec<u8>, u64)> = BTreeSet::new();
     for op in 0..ops {
         let key_val = rng.next() % key_space;
@@ -68,7 +68,7 @@ fn storm_var(seed: u64, ops: usize, key_space: u64, ref_space: u64) {
 /// The fixed8 twin: 8-byte keys, heavy ref-duplication.
 fn storm_fixed(seed: u64, ops: usize, key_space: u64) {
     let mut rng = XorShift(seed);
-    let mut map: OrderedMap<Fixed8, 64> = OrderedMap::new();
+    let mut map: OrderedMap<Fixed8, 64> = OrderedMap::new(InstanceIssuer::new().mint());
     let mut model: BTreeSet<(u64, u64)> = BTreeSet::new();
     for op in 0..ops {
         let key_val = rng.next() % key_space;

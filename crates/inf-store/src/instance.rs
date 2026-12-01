@@ -1,0 +1,73 @@
+//! Instance stamps (ADR-0213): what tells an ordered tree or a record table
+//! from the one that stood in its place. A count of events inside one object
+//! (a tree's mutations, a table's rebuilds) starts again in the next, so a
+//! position that outlives its object carries the object's stamp beside it.
+
+use core::num::NonZeroU64;
+
+/// One instance of an ordered tree or of a record table: no two instances of
+/// a cell share one, so a position is honoured only under the stamp it was
+/// issued with. Boot-scoped, like every position: never persisted. Zero is no
+/// stamp, so an `Option` of one costs nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstanceStamp(NonZeroU64);
+
+/// Mints a cell's stamps. The cell's `Keyspace` owns the one issuer and lends
+/// it to whatever builds or empties an instance; nothing resets it (a test or
+/// a bench with no keyspace owns its own).
+#[derive(Debug)]
+pub struct InstanceIssuer {
+    next: NonZeroU64,
+}
+
+impl InstanceIssuer {
+    // No `Default` and no `Clone`: a second issuer mints the first's stamps
+    // again.
+    #[allow(clippy::new_without_default, reason = "an issuer is made once, where it is owned")]
+    #[must_use]
+    pub const fn new() -> InstanceIssuer {
+        InstanceIssuer { next: NonZeroU64::MIN }
+    }
+
+    /// A stamp no other instance of this cell has or will have.
+    ///
+    /// # Panics
+    /// Once 2⁶⁴ − 2 stamps are out: a wrapped stamp would honour a stale
+    /// position.
+    #[must_use]
+    pub fn mint(&mut self) -> InstanceStamp {
+        let stamp = InstanceStamp(self.next);
+        self.next = self.next.checked_add(1).expect("the instance stamps are exhausted");
+        stamp
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A stamp for a test's one instance.
+    pub(crate) fn stamp() -> InstanceStamp {
+        InstanceIssuer::new().mint()
+    }
+
+    #[test]
+    fn every_stamp_is_new() {
+        let mut issuer = InstanceIssuer::new();
+        let stamps: Vec<u64> = (0..100).map(|_| issuer.mint().0.get()).collect();
+        assert_eq!(stamps, (1..=100).collect::<Vec<u64>>());
+        assert_eq!(size_of::<Option<InstanceStamp>>(), 8, "no stamp is free to name");
+    }
+
+    /// The last stamp but one is minted; the mint past it fails, and fails
+    /// again: no stamp comes back.
+    #[test]
+    fn a_spent_issuer_fails_stop() {
+        let mut issuer = InstanceIssuer { next: NonZeroU64::new(u64::MAX - 1).expect("not zero") };
+        assert_eq!(issuer.mint().0.get(), u64::MAX - 1);
+        for _ in 0..2 {
+            let minted = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| issuer.mint()));
+            assert!(minted.is_err(), "a spent issuer minted {minted:?}");
+        }
+    }
+}

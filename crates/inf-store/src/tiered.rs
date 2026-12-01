@@ -38,6 +38,7 @@ use inf_log::{LiveSetFileEntry, MutationEffect, SealedExtent, StagedAt, StagingF
 use crate::address_space::{AddrClass, AddressSpace, AddressSpaceConfig, FlushChunk};
 use crate::demote::DemotionConfig;
 use crate::index::{Index, TieredMode};
+use crate::instance::InstanceIssuer;
 use crate::live_set::LiveSet;
 use crate::record::{ExtentRef, RecordKind, RecordSpec, RecordView};
 use crate::store::{DiskFullCause, OpError};
@@ -343,7 +344,8 @@ impl TieredTable {
     /// `None` when the ring reservation fails (namespace creation surfaces
     /// it typed). `census` is the cell's cap census (ADR-0163 D2), which
     /// the host passes: the table's capped holders register on it, and no
-    /// table mints one or holds a default.
+    /// table mints one or holds a default. `issuer` is the cell's, for the
+    /// record table's stamp (ADR-0213 D1).
     #[allow(clippy::disallowed_types, reason = "container: R")]
     pub fn new(
         config: AddressSpaceConfig,
@@ -351,6 +353,7 @@ impl TieredTable {
         initial_keys: usize,
         hasher: KeyHasher,
         census: &Rc<CapCensus>,
+        issuer: &mut InstanceIssuer,
     ) -> Option<TieredTable> {
         let mut space = AddressSpace::new(config, census)?;
         // The budget admission bound (ADR-0053 D1): alloc refuses — and
@@ -365,7 +368,7 @@ impl TieredTable {
             seal_marks::SealMarks::new(space.ring_bytes(), space.page_bytes(), census).ok()?;
         Some(TieredTable {
             hasher,
-            index: Index::with_capacity(initial_keys.max(64)),
+            index: Index::with_capacity(initial_keys.max(64), issuer.mint()),
             space,
             walk_ckpt_id: None,
             walk_image_addrs: Vec::new(),
@@ -1377,6 +1380,7 @@ mod tests {
             1024,
             KeyHasher::default(),
             census,
+            &mut InstanceIssuer::new(),
         )
         .expect("reservation")
     }
@@ -1510,6 +1514,7 @@ mod tests {
             64,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .unwrap();
         cold.seed_recovered_files(
@@ -1574,6 +1579,7 @@ mod tests {
             64,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("reservation")
     }
@@ -1659,6 +1665,7 @@ mod tests {
             64,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("reservation");
         // ~40 records ≈ 2.5 pages of mutable bytes (record ≈ 260 B).
@@ -1707,6 +1714,7 @@ mod tests {
             64,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("reservation");
         let hash = t.hash_key(b"wide");

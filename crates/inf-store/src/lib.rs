@@ -28,6 +28,7 @@ mod index_key;
 mod index_maint;
 mod index_registry;
 mod index_sidecar;
+mod instance;
 mod keyspace;
 pub mod limits;
 mod live_set;
@@ -92,6 +93,7 @@ pub use inf_alloc::ArenaConfig;
 pub use inf_foundation::LogicalAddr;
 pub use inf_foundation::{KeyHashId, KeyHasher};
 pub use inf_log::{FsyncClass, NsId};
+pub use instance::{InstanceIssuer, InstanceStamp};
 pub use keyspace::{
     ConsumedRecord, DEFAULT_DBS, DISPLACE_REGISTER_CAP, EvictBudget, Keyspace, KeyspaceSeed,
     PressureConfig, ReplayError, ReplayOutcome, Replayed, StateDigest, TIERED_VA_LIMIT_DEFAULT,

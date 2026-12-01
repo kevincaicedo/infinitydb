@@ -1678,7 +1678,7 @@ fn flush(
         }
     }
     match db {
-        Some(db) => ks.db_mut(usize::from(db)).flush(now),
+        Some(db) => ks.flush_ns(inf_store::NsId(u32::from(db)), now),
         None => ks.flush_all(now),
     }
     w.simple("OK");

@@ -11,6 +11,7 @@
 use super::directory::{Directory, reserve};
 use super::pool::Short;
 use super::{NONE, ORDERED_KEY_MAX, OrderedMapError};
+use crate::instance::InstanceStamp;
 use crate::limits::{
     HEAP_BLOCK_BYTES_MAX, HEAP_BLOCK_BYTES_MIN, HEAP_CHUNK_BYTES_MAX, HEAP_CHUNK_BYTES_MIN,
     HEAP_CHUNKS_A_SIZE, HEAP_CHUNKS_MAX,
@@ -39,11 +40,6 @@ const OFFSET_BITS: u32 = HEAP_CHUNK_BYTES_MAX.ilog2();
 const LISTS: usize = 128;
 const LARGER: usize = LISTS - 1;
 const SPARE_WORDS: usize = HEAP_CHUNKS_MAX as usize / 64;
-
-/// The stamp of a chunk that is a spare, and of no heap.
-const SPARE: u64 = 0;
-/// The stamp of a heap nothing truncated.
-const FIRST_STAMP: u64 = 1;
 
 const _: () = {
     assert!(SIZE_AT + 4 <= HEAP_BLOCK_BYTES_MIN, "a free block's start fits the smallest block");
@@ -134,9 +130,9 @@ pub(super) struct NotLive;
 /// tag nothing reads, so it has none there.
 struct HeapChunk {
     bytes: Vec<u8>,
-    /// The heap's stamp when this chunk was activated; under any other it
-    /// is a spare.
-    stamp: u64,
+    /// The heap's stamp when this chunk was activated; under any other, or
+    /// none, it is a spare.
+    stamp: Option<InstanceStamp>,
     live: u32,
 }
 
@@ -293,13 +289,15 @@ pub(super) struct KeyHeap {
     live: u32,
     /// Suffixes and tags of the live blocks: what is not slack.
     held_bytes: u64,
-    stamp: u64,
+    /// The tree's: its one copy, so a truncate makes the tree and its heap
+    /// new in one step.
+    stamp: InstanceStamp,
     #[cfg(test)]
     pub(super) geometry: Geometry,
 }
 
 impl KeyHeap {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(stamp: InstanceStamp) -> Self {
         KeyHeap {
             chunks: Directory::new(),
             heads: None,
@@ -310,10 +308,16 @@ impl KeyHeap {
             regions: 0,
             live: 0,
             held_bytes: 0,
-            stamp: FIRST_STAMP,
+            stamp,
             #[cfg(test)]
             geometry: Geometry::SHIPPED,
         }
+    }
+
+    /// The instance of the tree the heap is of.
+    #[inline]
+    pub(super) fn stamp(&self) -> InstanceStamp {
+        self.stamp
     }
 
     fn geometry(&self) -> Geometry {
@@ -341,7 +345,7 @@ impl KeyHeap {
     }
 
     fn is_spare(&self, chunk: u32) -> bool {
-        self.chunks.get(chunk).is_some_and(|held| held.stamp != self.stamp)
+        self.chunks.get(chunk).is_some_and(|held| held.stamp != Some(self.stamp))
     }
 
     /// Spare chunks, from two maintained counts.
@@ -376,7 +380,7 @@ impl KeyHeap {
         let (chunk, offset) = locate(addr);
         let bytes: &[u8] = match self.chunks.get(chunk) {
             Some(held) => {
-                debug_assert_eq!(held.stamp, self.stamp, "a suffix is in an active chunk");
+                debug_assert_eq!(held.stamp, Some(self.stamp), "a suffix is in an active chunk");
                 debug_assert!(
                     held.live_units(offset).is_some_and(|units| units >= block_units(len)),
                     "a suffix is in a live block that holds it"
@@ -466,7 +470,7 @@ impl KeyHeap {
         }
         let bytes = geometry.chunk_bytes(chunk);
         reserve(bytes as usize)
-            .and_then(|bytes| self.chunks.push(HeapChunk { bytes, stamp: SPARE, live: 0 }))
+            .and_then(|bytes| self.chunks.push(HeapChunk { bytes, stamp: None, live: 0 }))
             .map_err(|_| OrderedMapError::NoMemory)?;
         self.regions += geometry.regions(u64::from(bytes));
         Ok(())
@@ -519,7 +523,7 @@ impl KeyHeap {
         let bytes = geometry.chunk_bytes(chunk);
         self.regions = lowered(self.regions, geometry.regions(u64::from(bytes)));
         let held = self.chunk_mut(chunk);
-        held.stamp = stamp;
+        held.stamp = Some(stamp);
         held.live = 0;
         // What an earlier use left: no stale tag outlives an activation.
         held.bytes.clear();
@@ -530,7 +534,7 @@ impl KeyHeap {
     fn deactivate(&mut self, chunk: u32) {
         let geometry = self.geometry();
         self.regions += geometry.regions(u64::from(geometry.chunk_bytes(chunk)));
-        self.chunk_mut(chunk).stamp = SPARE;
+        self.chunk_mut(chunk).stamp = None;
         let word = (chunk / 64) as usize;
         self.heads_mut().spares[word] |= 1 << (chunk % 64);
         self.spare_words |= 1 << word;
@@ -596,7 +600,7 @@ impl KeyHeap {
     /// is what it was drawn for, or one unit over.
     fn held_units(&self, addr: u32, len: usize) -> Option<u32> {
         let (chunk, offset) = locate(addr);
-        let held = self.chunks.get(chunk).filter(|held| held.stamp == self.stamp)?;
+        let held = self.chunks.get(chunk).filter(|held| held.stamp == Some(self.stamp))?;
         #[cfg(inf_canary_heap_free_unchecked)]
         if let Some(units) = held.free_units(offset) {
             return Some(units);
@@ -700,8 +704,8 @@ impl KeyHeap {
 
     /// Empties the heap in O(1): under a new stamp every chunk is a spare
     /// nothing touched.
-    pub(super) fn truncate(&mut self, stamp: u64) {
-        debug_assert!(stamp != self.stamp && stamp != SPARE, "a truncate takes a new stamp");
+    pub(super) fn truncate(&mut self, stamp: InstanceStamp) {
+        debug_assert_ne!(stamp, self.stamp, "a truncate takes a new stamp");
         self.stamp = stamp;
         self.used = 0;
         self.spares_below = 0;
@@ -888,6 +892,8 @@ mod tests {
     use inf_foundation::fault::{self, FaultSpec};
 
     use super::*;
+    use crate::instance::InstanceIssuer;
+    use crate::instance::tests::stamp;
     use crate::limits::POOL_SPARE_CHUNKS_KEEP;
     use crate::ordered::tests::ALLOC;
 
@@ -1273,7 +1279,7 @@ mod tests {
         model: model::Heap,
         live: BTreeMap<u32, (usize, u64)>,
         drawn: u64,
-        stamp: u64,
+        issuer: InstanceIssuer,
         last_freed: Option<(u32, usize)>,
         held_bytes: i64,
         bracket: Option<(u32, u32)>,
@@ -1291,14 +1297,15 @@ mod tests {
 
     impl Pair {
         fn new(geometry: Geometry) -> Pair {
-            let mut heap = KeyHeap::new();
+            let mut issuer = InstanceIssuer::new();
+            let mut heap = KeyHeap::new(issuer.mint());
             heap.geometry = geometry;
             Pair {
                 heap,
                 model: model::Heap::new(geometry),
                 live: BTreeMap::new(),
                 drawn: 0,
-                stamp: FIRST_STAMP,
+                issuer,
                 last_freed: None,
                 held_bytes: 0,
                 bracket: None,
@@ -1431,8 +1438,7 @@ mod tests {
                     }
                 }
                 Op::Truncate => {
-                    self.stamp += 1;
-                    let stamp = self.stamp;
+                    let stamp = self.issuer.mint();
                     let ((), calls) = self.on_heap(None, |heap| heap.truncate(stamp));
                     assert_eq!(calls, 0, "a truncate called the allocator");
                     self.model.truncate();
@@ -1729,14 +1735,14 @@ mod tests {
 
     #[test]
     fn a_draw_is_its_requests_size() {
-        let mut heap = KeyHeap::new();
+        let mut heap = KeyHeap::new(stamp());
         let [first, second] = [0; 2].map(|_| heap.alloc(&[1; 12]).expect("no refusal is armed"));
         assert_eq!(second, first + 16, "a draw leaves the rest of the block it was cut from");
     }
 
     #[test]
     fn a_freed_block_is_poisoned() {
-        let mut heap = KeyHeap::new();
+        let mut heap = KeyHeap::new(stamp());
         let addr = heap.alloc(&[1; 100]).expect("a block");
         let kept = heap.alloc(&[2; 100]).expect("a block");
         assert_eq!(heap.release(addr, 100), Ok(()));
@@ -1748,7 +1754,7 @@ mod tests {
 
     #[test]
     fn freed_neighbours_are_one_block() {
-        let mut heap = KeyHeap::new();
+        let mut heap = KeyHeap::new(stamp());
         let [a, b, _wall] = [0; 3].map(|_| heap.alloc(&[1; 12]).expect("no refusal is armed"));
         for addr in [a, b] {
             assert_eq!(heap.release(addr, 12), Ok(()));
@@ -1759,7 +1765,7 @@ mod tests {
 
     #[test]
     fn a_second_free_is_refused() {
-        let mut heap = KeyHeap::new();
+        let mut heap = KeyHeap::new(stamp());
         let [a, _wall] = [0; 2].map(|_| heap.alloc(&[1; 12]).expect("no refusal is armed"));
         assert_eq!(heap.release(a, 12), Ok(()));
         assert_eq!(heap.release(a, 12), Err(NotLive), "a free block was freed again");
@@ -1770,7 +1776,7 @@ mod tests {
     /// inside the merged block, where a later free would read it.
     #[test]
     fn a_block_that_merged_backward_is_not_freed_again() {
-        let mut heap = KeyHeap::new();
+        let mut heap = KeyHeap::new(stamp());
         let len = fills(Geometry::SHIPPED.block_units_max);
         let suffix = vec![1; len];
         let [a, b, _wall] = [0; 3].map(|_| heap.alloc(&suffix).expect("no refusal is armed"));
@@ -1783,7 +1789,7 @@ mod tests {
 
     #[test]
     fn a_free_of_another_length_is_refused() {
-        let mut heap = KeyHeap::new();
+        let mut heap = KeyHeap::new(stamp());
         let [addr, _wall] = [0; 2].map(|_| heap.alloc(&[1; 28]).expect("no refusal is armed"));
         let before = heap.walk();
         for len in [0, 1, 12, 29, 60, 1_020, 1_021, usize::from(u16::MAX)] {
@@ -1798,19 +1804,20 @@ mod tests {
     /// reached, and off a block's start.
     #[test]
     fn a_free_of_what_is_no_block_is_refused() {
-        let mut heap = KeyHeap::new();
+        let mut issuer = InstanceIssuer::new();
+        let mut heap = KeyHeap::new(issuer.mint());
         assert_eq!(heap.release(0, 12), Err(NotLive), "an empty heap");
         let addr = heap.alloc(&[0; 28]).expect("no refusal is armed");
         for at in [addr + 8, addr + 32, addr + 4_096, 1 << OFFSET_BITS, u32::MAX] {
             assert_eq!(heap.release(at, 28), Err(NotLive), "{at:#x}");
         }
-        heap.truncate(FIRST_STAMP + 1);
+        heap.truncate(issuer.mint());
         assert_eq!(heap.release(addr, 28), Err(NotLive), "a block of before the truncate");
         // Activated again: past what its blocks reach, no tag an earlier
         // instance left is read.
         let draw = |heap: &mut KeyHeap, len| heap.alloc(&vec![0; len]).expect("none is armed");
         let [first, _second, stale] = [12, 12, 1_016].map(|len| draw(&mut heap, len));
-        heap.truncate(FIRST_STAMP + 2);
+        heap.truncate(issuer.mint());
         assert_eq!(draw(&mut heap, 12), first);
         assert_eq!(heap.release(stale, 1_016), Err(NotLive), "a block of before the truncate");
     }
@@ -1820,7 +1827,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn a_key_that_reads_as_a_tag_is_no_block() {
-        let mut heap = KeyHeap::new();
+        let mut heap = KeyHeap::new(stamp());
         let tag = (LIVE | 2).to_le_bytes();
         let suffix: Vec<u8> = tag.into_iter().cycle().take(60).collect();
         let addr = heap.alloc(&suffix).expect("no refusal is armed");
@@ -1874,7 +1881,7 @@ mod tests {
 
     #[test]
     fn an_owned_draw_makes_no_allocator_call() {
-        let mut heap = KeyHeap::new();
+        let mut heap = KeyHeap::new(stamp());
         assert_eq!(heap.acquire(1), Ok(0));
         let suffix = [7; 1_016];
         let calls = ALLOC.thread_allocations();
@@ -1995,7 +2002,7 @@ mod tests {
     /// shuffled order.
     #[test]
     fn a_drift_of_key_lengths_keeps_to_twice_the_live_peak() {
-        let (mut heap, mut rng) = (KeyHeap::new(), Rng(0xD1F7_5EED));
+        let (mut heap, mut rng) = (KeyHeap::new(stamp()), Rng(0xD1F7_5EED));
         let mut held: Vec<Option<(u32, usize)>> = vec![None; 2_048];
         let (mut live, mut peak, mut worst) = (0u64, 0u64, 0u64);
         for units in BLOCK_UNITS_MIN..=Geometry::SHIPPED.block_units_max {
@@ -2025,7 +2032,7 @@ mod tests {
     /// twice the size, and so on up: no hole of a level fits the next.
     #[test]
     fn a_ladder_of_sizes_keeps_to_twice_the_live_peak() {
-        let mut heap = KeyHeap::new();
+        let mut heap = KeyHeap::new(stamp());
         let peak = 32_768 * u64::from(HEAP_BLOCK_BYTES_MIN);
         let (mut held, mut units, mut worst) = (Vec::<(u32, u32)>::new(), BLOCK_UNITS_MIN, 0u64);
         while units <= Geometry::SHIPPED.block_units_max {
@@ -2073,7 +2080,7 @@ mod tests {
     fn a_heap_page_is_ten_kilobytes() {
         let mut chunks = Directory::new();
         for _ in 0..2 {
-            let chunk = HeapChunk { bytes: Vec::new(), stamp: SPARE, live: 0 };
+            let chunk = HeapChunk { bytes: Vec::new(), stamp: None, live: 0 };
             chunks.push(chunk).expect("no refusal is armed");
         }
         assert_eq!(chunks.page_bytes(), 10_240, "256 headers of 40 B");

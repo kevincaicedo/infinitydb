@@ -20,7 +20,9 @@ use inf_log::{
     read_manifest, write_manifest,
 };
 use inf_store::KeyHasher;
-use inf_store::{DemotionConfig, LogicalAddr, TieredLookup, TieredTable, recover_tiered_ns};
+use inf_store::{
+    DemotionConfig, InstanceIssuer, LogicalAddr, TieredLookup, TieredTable, recover_tiered_ns,
+};
 
 mod support;
 use support::*;
@@ -52,9 +54,15 @@ impl Rig {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let demote = DemotionConfig::for_budget(BUDGET, PAGE);
         let fs = MemFs::new();
-        let table =
-            TieredTable::new(space_config(demote, 0), demote, 2048, KeyHasher::default(), &census)
-                .expect("ring");
+        let table = TieredTable::new(
+            space_config(demote, 0),
+            demote,
+            2048,
+            KeyHasher::default(),
+            &census,
+            &mut InstanceIssuer::new(),
+        )
+        .expect("ring");
         let flush = TierFlush::new(
             fs.clone(),
             flush_config(NS, FILE_CAPACITY),
@@ -642,6 +650,7 @@ fn replay_and_check(rig: Rig, overwritten: &[Vec<u8>], markers: bool) {
         2048,
         KeyHasher::default(),
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut InstanceIssuer::new(),
     )
     .expect("recovery");
     let mut ks = keyspace_with(NS, recovered.table);

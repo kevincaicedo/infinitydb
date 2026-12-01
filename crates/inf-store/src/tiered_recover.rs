@@ -50,6 +50,7 @@ use inf_log::tier::{
 
 use crate::address_space::AddressSpaceConfig;
 use crate::demote::DemotionConfig;
+use crate::instance::InstanceIssuer;
 use crate::limits::ID_CHUNK_IDS;
 use crate::tiered::TieredTable;
 use crate::tiered::replay::TierReplay;
@@ -587,6 +588,7 @@ impl<F: SegmentFs> NsTierMap<F> {
         self,
         tier: &TierNsManifest,
         _ended: MapEnded,
+        issuer: &mut InstanceIssuer,
     ) -> io::Result<(RecoveredTier<F>, MapWork)> {
         let NsTierMap {
             fs,
@@ -616,6 +618,7 @@ impl<F: SegmentFs> NsTierMap<F> {
             initial_keys,
             hasher,
             &census,
+            issuer,
         )
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::OutOfMemory, "tier ring reservation failed")
@@ -646,8 +649,9 @@ fn file_at(tier: &TierNsManifest, at: usize) -> io::Result<&TierFileRange> {
 ///
 /// # Errors
 /// As [`NsTierMap::step`] and [`NsTierMap::build`].
-// the recovery entry's seven inputs, the key hasher (ADR-0094) and the
-// cell's cap census, which the recovered pipeline's holders register on
+// the recovery entry's seven inputs, the key hasher (ADR-0094), the cell's
+// cap census, which the recovered pipeline's holders register on, and the
+// cell's issuer, for the recovered table's stamp (ADR-0213 D1)
 #[allow(clippy::too_many_arguments)]
 pub fn recover_tiered_ns<F: SegmentFs>(
     fs: F,
@@ -659,6 +663,7 @@ pub fn recover_tiered_ns<F: SegmentFs>(
     initial_keys: usize,
     hasher: KeyHasher,
     census: &Rc<CapCensus>,
+    issuer: &mut InstanceIssuer,
 ) -> io::Result<RecoveredTier<F>> {
     let mut map = NsTierMap::new(
         fs,
@@ -677,7 +682,7 @@ pub fn recover_tiered_ns<F: SegmentFs>(
         match map.step(tier, u64::MAX)? {
             MapStep::Ran(_) => {}
             MapStep::Mapped(ended) => {
-                return map.build(tier, ended).map(|(recovered, _)| recovered);
+                return map.build(tier, ended, issuer).map(|(recovered, _)| recovered);
             }
         }
     }
@@ -847,6 +852,7 @@ mod tests {
             64,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("ring");
         table.seed_recovered_files(
@@ -968,7 +974,8 @@ mod tests {
                 MapStep::Mapped(ended) => break ended,
             }
         };
-        let (whole, _) = whole.build(&tier, whole_ended).expect("the whole build");
+        let (whole, _) =
+            whole.build(&tier, whole_ended, &mut InstanceIssuer::new()).expect("the whole build");
         let fs = inf_log::fs::mem::MemFs::new();
         let tier = mapped_unit(&fs);
         let mut map = map_of(&fs, &tier);
@@ -983,7 +990,8 @@ mod tests {
                 MapStep::Mapped(ended) => break ended,
             }
         };
-        let (stepped, build) = map.build(&tier, ended).expect("the stepped build");
+        let (stepped, build) =
+            map.build(&tier, ended, &mut InstanceIssuer::new()).expect("the stepped build");
         // 3 probes, the reseal's open, 3 frame reads and its seal, 3 handles,
         // the listing's open and one batch, and its 8 names.
         assert_eq!(units, 3 + 1 + 3 + 1 + 3 + 2 + 8, "one unit a step");
@@ -1043,6 +1051,7 @@ mod tests {
             64,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("a repeated name is its earlier removal");
         assert!(disk.listing_repeats_served() > 0, "VACUOUS: no name was repeated");

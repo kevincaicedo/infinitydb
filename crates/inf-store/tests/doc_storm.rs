@@ -18,7 +18,8 @@ use inf_doc::model::{self, Value};
 use inf_foundation::time::Nanos;
 use inf_store::InternalDeadline::At;
 use inf_store::{
-    CellStore, ExpireCond, ExpiryBudget, JsonSetOptions, JsonSetOutcome, OpError, StoreConfig,
+    CellStore, ExpireCond, ExpiryBudget, InstanceIssuer, JsonSetOptions, JsonSetOutcome, OpError,
+    StoreConfig,
 };
 
 const KEYS: usize = 24;
@@ -105,7 +106,8 @@ fn reconcile(store: &CellStore) {
 proptest! {
     #[test]
     fn storms_reconcile_to_zero_drift(ops in vec(op_strategy(), OPS_PER_CASE)) {
-        let mut store = CellStore::new(StoreConfig::default());
+        let mut issuer = InstanceIssuer::new();
+        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
         let mut expect = [Expect::default(); KEYS];
         let mut now_ms: u64 = 1;
         let key_name = |k: usize| format!("key:{k:02}");
@@ -189,7 +191,7 @@ proptest! {
                     store.expire_tick(now, ExpiryBudget::default());
                 }
                 Op::Flush => {
-                    store.flush(now);
+                    store.flush(now, &mut issuer);
                     expect = [Expect::default(); KEYS];
                     prop_assert_eq!(store.doc_domain(), inf_store::DocDomain::default());
                 }
@@ -230,7 +232,8 @@ proptest! {
     fn mixed_string_document_keyspace_reconciles(
         ops in vec((0..KEYS, 0u8..4), OPS_PER_CASE / 2)
     ) {
-        let mut store = CellStore::new(StoreConfig::default());
+        let mut issuer = InstanceIssuer::new();
+        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
         let now = Nanos::from_millis(1);
         for (key, kind) in ops {
             let name = format!("key:{key:02}");
@@ -260,7 +263,7 @@ proptest! {
             }
             reconcile(&store);
         }
-        store.flush(now);
+        store.flush(now, &mut issuer);
         prop_assert_eq!(store.doc_domain(), inf_store::DocDomain::default());
         prop_assert_eq!(store.doc_live_bytes(), 0);
     }

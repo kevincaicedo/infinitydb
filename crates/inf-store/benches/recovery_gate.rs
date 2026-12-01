@@ -35,8 +35,9 @@ use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::MemFs;
 use inf_log::{BootFlush, Lsn, NsId, RecordView, SegmentId, SyncIckWriter, TierFlush};
 use inf_store::{
-    AddressSpaceConfig, DemotionConfig, FsyncClass, KeyHasher, Keyspace, LogicalAddr, NsMode,
-    NsSpec, ReplaySpill, StoreConfig, TierReplay, TierSpec, TieredTable, WallAnchor,
+    AddressSpaceConfig, DemotionConfig, FsyncClass, InstanceIssuer, KeyHasher, Keyspace,
+    LogicalAddr, NsMode, NsSpec, ReplaySpill, StoreConfig, TierReplay, TierSpec, TieredTable,
+    WallAnchor,
 };
 
 const NS: NsId = NsId(31);
@@ -200,6 +201,7 @@ fn bench_refs(n: u64) {
             usize::try_from(n).expect("fits"),
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("ring");
         // One manifested file covering every ref (M4-S14): `replay_ref`

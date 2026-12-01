@@ -466,7 +466,7 @@ fn flush_truncates_trees_but_keeps_declarations() {
     for _ in 0..100 {
         storm_step(&mut ks, ns, &mut rng, &mut now);
     }
-    ks.db_mut(0).flush(now);
+    ks.flush_ns(ns, now);
     for &(id, ..) in INDEXES {
         assert!(tree_entries(&ks, ns, IndexId(id)).is_empty(), "index {id} truncated");
     }

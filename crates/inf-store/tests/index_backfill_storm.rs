@@ -713,7 +713,7 @@ fn empty_and_flushed_namespaces_converge() {
     for _ in 0..3 {
         ks.idx_backfill_tick(now, BackfillBudget { max_docs: 8, max_steps: 8 });
     }
-    ks.db_mut(5).flush(now);
+    ks.flush_ns(NsId(5), now);
     for _ in 0..64 {
         ks.idx_backfill_tick(now, BackfillBudget::default());
         if INDEXES.iter().all(|&(id, ..)| {
