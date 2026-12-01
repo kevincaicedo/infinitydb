@@ -882,7 +882,14 @@ fn create_exclusive(
     steps: impl FnOnce(&std::fs::File) -> io::Result<()>,
 ) -> io::Result<StdSegmentFile> {
     let made = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-    let opened = if flags == 0 { Ok(made) } else { open_existing(path, flags) };
+    let opened = if flags == 0 {
+        Ok(made)
+    } else {
+        let opened = open_existing(path, flags);
+        // The steps hold one descriptor of the file, as without flags.
+        drop(made);
+        opened
+    };
     match opened.and_then(|file| steps(&file).map(|()| file)) {
         Ok(file) => Ok(StdSegmentFile(file)),
         Err(err) => {
@@ -1395,6 +1402,31 @@ mod std_tests {
         let err = create_exclusive(&path, libc::O_DIRECTORY, |_| Ok(())).expect_err("no directory");
         assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
         assert!(fs.open_read(&path).is_err(), "the refused open left its name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The creation's own descriptor is closed once the open under the flags
+    /// answers: the later steps hold one of the file, and what they open
+    /// beside it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_creations_later_steps_hold_one_descriptor_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("inf-log-one-fd-{}", std::process::id()));
+        StdSegmentFs.create_dir_all(&dir).expect("dir");
+        for flags in [0, libc::O_NOATIME] {
+            let path = dir.join("made");
+            let mut held = 0;
+            create_exclusive(&path, flags, |_| {
+                let open = std::fs::read_dir("/proc/self/fd")?.flatten();
+                held = open
+                    .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| to == path))
+                    .count();
+                Ok(())
+            })
+            .expect("made");
+            assert_eq!(held, 1, "flags {flags:#o}: descriptors of the file in its steps");
+            StdSegmentFs.remove_file(&path).expect("the file");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

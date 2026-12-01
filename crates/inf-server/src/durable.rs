@@ -1267,25 +1267,15 @@ impl<F: SegmentFs> DurableCell<F> {
             // here: a reservation that waits below keeps the episode.
             let deferred = match self.rotor.begin_frame_deferred(frame_len, cx.now.as_millis()) {
                 Ok(deferred) => deferred,
-                Err(inf_log::LogError::NextNotReady { .. }) => {
-                    // A zero-fill op is in flight on the segment rotation
-                    // needs (ADR-0086 D4): the frame waits one completion,
-                    // exactly like the ENOSPC branch below.
-                    return;
-                }
-                Err(err) => {
-                    if self.rotor.space_exhausted() {
-                        // Typed refusal already gates new admissions; the
-                        // staged frame waits for space (maintain retries).
-                        // No legal geometry reaches it: row 5 leaves the
-                        // active segment room for what is staged (ADR-0221
-                        // D3).
+                Err(err) => match Unplaced::of(&err) {
+                    Unplaced::NextFilling => return,
+                    Unplaced::NoSpace => {
                         self.frame_waits_space += u64::from(!self.frame_holds_counted.space);
                         self.frame_holds_counted.space = true;
                         return;
                     }
-                    self.fail_stop("frame reserve", &err.to_string());
-                }
+                    Unplaced::Stop => self.fail_stop("frame reserve", &err.to_string()),
+                },
             };
             let (slot, seal) = deferred;
             // The plan was made from the same rotor state the reservation
@@ -2017,6 +2007,88 @@ fn coalesce_ack_map<X>(
     covers_within: impl Fn(Lsn, Lsn) -> bool,
 ) {
     map.merge_adjacent(|a, b| b.end <= written && !covers_within(a.end, b.end));
+}
+
+/// What the LOG step does with a frame the rotor has no slot for.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Unplaced {
+    /// A zero-fill op is in flight on the segment rotation needs (ADR-0086
+    /// D4): the frame waits one completion.
+    NextFilling,
+    /// The rotation's own creation is refused for space: the frame waits, and
+    /// the refusal gates new admissions. No legal geometry reaches it: row 5
+    /// leaves the active segment room for what is staged (ADR-0221 D3).
+    NoSpace,
+    /// Anything else stops the node, whether or not space is also refused.
+    Stop,
+}
+
+impl Unplaced {
+    fn of(err: &inf_log::LogError) -> Unplaced {
+        match err {
+            inf_log::LogError::NextNotReady { .. } => Unplaced::NextFilling,
+            inf_log::LogError::NoSpace { .. } => Unplaced::NoSpace,
+            // fsync-fail-stop-allow: classified to the stop, with every I/O error
+            inf_log::LogError::Fsync(_) | inf_log::LogError::Io { .. } => Unplaced::Stop,
+        }
+    }
+}
+
+#[cfg(test)]
+mod unplaced_tests {
+    use std::path::PathBuf;
+
+    use inf_foundation::fault::{self, FaultSpec};
+    use inf_log::fs::SegmentFs as _;
+    use inf_log::fs::mem::MemFs;
+    use inf_log::{
+        FrameBuilder, FrameLayout, FrameStamp, LogGeometry, NsId, RecordView, SegmentConfig,
+        SegmentRotor, StagingConfig,
+    };
+
+    use super::Unplaced;
+
+    /// What the rotation of a rotor closed for space answers, `point` fired in
+    /// it.
+    fn rotation(point: &'static str) -> Unplaced {
+        fault::disarm_all();
+        let (fs, log) = (MemFs::new(), PathBuf::from("log"));
+        fs.create_dir_all(&log).expect("the log directory");
+        let segment = SegmentConfig { segment_bytes: 16 << 10, ..Default::default() };
+        let geometry = LogGeometry::new(StagingConfig::with_capacity(4 << 10), segment);
+        let mut rotor =
+            SegmentRotor::create_fresh_deferred(fs, log, geometry.expect("legal")).expect("rotor");
+        fault::arm(inf_log::fault::PREALLOC_NO_SPACE, FaultSpec::Nth(1));
+        let (report, _) = rotor.maintain_deferred(0).expect("a refusal for space");
+        assert!(report.prealloc_failed && rotor.space_exhausted(), "VACUOUS closed");
+        fault::arm(point, FaultSpec::Nth(1));
+        loop {
+            let mut frame = FrameBuilder::new();
+            let value = [0x5A; 1000];
+            frame.append(&RecordView::StringPostImage { ns: NsId(1), key: b"key", value: &value });
+            let slot = match rotor.begin_frame_deferred(frame.frame_len(), 0) {
+                Ok((slot, None)) => slot,
+                Ok((_, Some(_))) => panic!("VACUOUS refused: the rotation made its segment"),
+                Err(err) => {
+                    fault::disarm_all();
+                    return Unplaced::of(&err);
+                }
+            };
+            let stamp = FrameStamp { epoch: 1, seq: 1, covered_lsn: 0 };
+            let bytes = frame.finalize(slot.first_record_lsn(), stamp, FrameLayout::Packed);
+            rotor.commit_frame(slot, bytes).expect("the frame");
+        }
+    }
+
+    /// A frame with no slot waits for space where the rotation is refused for
+    /// it, and stops the node over a failed barrier of the log directory, a
+    /// cell closed for space or not.
+    #[test]
+    fn a_closed_cells_frame_waits_for_space_alone() {
+        use inf_log::fault::{DIR_FSYNC_FAIL, PREALLOC_NO_SPACE};
+        assert_eq!(rotation(PREALLOC_NO_SPACE), Unplaced::NoSpace);
+        assert_eq!(rotation(DIR_FSYNC_FAIL), Unplaced::Stop);
+    }
 }
 
 #[cfg(test)]
