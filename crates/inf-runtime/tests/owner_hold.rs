@@ -56,10 +56,15 @@ fn is_free(dir: &Path) -> bool {
     }
 }
 
-fn pinned(hold: OwnerHold) -> UringDriver {
-    let driver = UringDriver::pinned(8, config(), hold).expect("a ring over the hold");
+/// The one ring constructor of this file: each ring it builds is engaged.
+fn try_pinned(hold: OwnerHold) -> std::io::Result<UringDriver> {
+    let driver = UringDriver::pinned(8, config(), hold)?;
     uring_env::assert_engaged(&driver.capabilities());
-    driver
+    Ok(driver)
+}
+
+fn pinned(hold: OwnerHold) -> UringDriver {
+    try_pinned(hold).expect("a ring over the hold")
 }
 
 fn freed_in_time(dir: &Path) -> bool {
@@ -94,13 +99,13 @@ fn a_ring_the_kernel_refuses_the_hold_of_is_no_driver() {
     // SAFETY: `other` keeps the descriptor open past this borrow.
     let ring = unsafe { BorrowedFd::borrow_raw(other.as_raw_fd()) };
     let ring = File::from(ring.try_clone_to_owned().expect("a duplicate"));
-    let refused = UringDriver::pinned(8, config(), OwnerHold::raw(Some((ring, named))));
+    let refused = try_pinned(OwnerHold::raw(Some((ring, named))));
     assert_eq!(refused.err().and_then(|err| err.raw_os_error()), Some(libc::EBADF));
 }
 
 #[test]
 fn a_ring_is_pinned_over_a_directory_or_not_at_all() {
-    let refused = UringDriver::pinned(8, config(), OwnerHold::raw(None));
+    let refused = try_pinned(OwnerHold::raw(None));
     assert_eq!(refused.err().map(|err| err.kind()), Some(std::io::ErrorKind::InvalidInput));
 }
 

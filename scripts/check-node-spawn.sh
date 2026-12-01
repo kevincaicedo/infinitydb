@@ -90,10 +90,10 @@
 #
 # The ring census (ADR-0203 D3): io_uring rings that belong to no node take
 # no lock, and memlock_boot's budget counts them. Every scanned file that
-# names UringDriver::new, the one ring constructor, outside a comment is a
-# row of CENSUS below: its class (test: a test runner starts it; bench: no
+# names UringDriver::new or UringDriver::pinned, the two ring constructors,
+# outside a comment is a row of CENSUS below: its class (test: a test runner starts it; bench: no
 # test runner selects it; node: infinityd itself, whose rings take the lock
-# through its start), its count of UringDriver::new and its count of
+# through its start), its count of the two and its count of
 # `.register_pool(` and `.register_tier_pool(` calls. A file with no row, a
 # row whose file names neither token, and a count that moved are red, naming
 # the row to write. A new or larger test row is a ring beside memlock_boot
@@ -103,7 +103,7 @@
 # Each crates/inf-runtime/tests/*.rs file that builds a ring checks every ring
 # it builds engaged the mode its environment selects (ADR-0209 D5): the same
 # comment-blanked text names `uring_env::assert_engaged(` at least as often
-# as UringDriver::new, else the file is red, naming the call. The count reads
+# as a constructor, else the file is red, naming the call. The count reads
 # that qualified spelling alone, so a call imported by `use` reads as missing.
 #
 # Portable bash 3.2 and POSIX awk (ADR-0106 D18): the CI matrix includes
@@ -118,9 +118,9 @@ MODULE_TEST=bins/infinityd/tests/node_lock.rs
 EXCLUDED="bins/inf-bench/src bins/inf-compare/src"
 TAB=$(printf '\t')
 
-# file|class|UringDriver::new count|.register_pool( and .register_tier_pool( count
+# file|class|UringDriver::new and UringDriver::pinned count|.register_pool( and .register_tier_pool( count
 IFS= read -r -d '' CENSUS <<'EOF' || true
-bins/infinityd/src/main.rs|node|1|1
+bins/infinityd/src/main.rs|node|2|1
 crates/inf-runtime/benches/cold_shaping/linux.rs|bench|2|2
 crates/inf-runtime/benches/log_fsync.rs|bench|1|0
 crates/inf-runtime/benches/log_io_tier.rs|bench|2|0
@@ -133,8 +133,9 @@ crates/inf-runtime/tests/cold_hardened.rs|test|1|1
 crates/inf-runtime/tests/driver_conformance.rs|test|1|0
 crates/inf-runtime/tests/env_read_once.rs|test|1|0
 crates/inf-runtime/tests/file_ops.rs|test|1|0
+crates/inf-runtime/tests/owner_hold.rs|test|1|0
 crates/inf-runtime/tests/steel_thread.rs|test|1|0
-crates/inf-server/tests/node_e2e.rs|test|1|0
+crates/inf-server/tests/node_e2e.rs|test|2|0
 tests/crash-matrix/tests/fsyncgate.rs|test|1|0
 EOF
 
@@ -462,7 +463,7 @@ FILENAME == censusf {
     lines++
     if (f == module) { module_lines++; fields(text, l) }
     pad = " " text " "
-    rings[f] += count(pad, "[^A-Za-z0-9_]UringDriver::new[^A-Za-z0-9_]")
+    rings[f] += count(pad, "[^A-Za-z0-9_]UringDriver::(new|pinned)[^A-Za-z0-9_]")
     engaged[f] += count(pad, "[^A-Za-z0-9_]uring_env::assert_engaged[(]")
     regs[f] += count(text, "[.]register_(tier_)?pool[(]")
     if (f != module) {
@@ -525,7 +526,7 @@ END {
     }
     for (f in rings) {
         if (rings[f] > 0 && !(f in row_class)) {
-            print "red ring census: " f " names UringDriver::new " rings[f] " time(s), outside" \
+            print "red ring census: " f " names a ring constructor " rings[f] " time(s), outside" \
                 " the table; add the row " f "|<test, bench or node>|" rings[f] "|" regs[f]
         }
     }
@@ -548,10 +549,10 @@ END {
         if (!(f in rings)) {
             print "red ring census: the row " f " names no scanned file; remove it"
         } else if (rings[f] + regs[f] == 0) {
-            print "red ring census: " f " names neither UringDriver::new nor a pool" \
+            print "red ring census: " f " names neither a ring constructor nor a pool" \
                 " registration; remove its row"
         } else if (rings[f] != row_rings[f] || regs[f] != row_regs[f]) {
-            print "red ring census: " f " names UringDriver::new " rings[f] " time(s) and " \
+            print "red ring census: " f " names a ring constructor " rings[f] " time(s) and " \
                 regs[f] " registration(s), its row " row_rings[f] " and " row_regs[f] \
                 "; write " f "|" row_class[f] "|" rings[f] "|" regs[f]
         }

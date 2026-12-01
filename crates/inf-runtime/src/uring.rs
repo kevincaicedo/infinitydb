@@ -471,7 +471,7 @@ impl UringDriver {
     /// As [`Self::new`], or the registration's; `InvalidInput` for a hold
     /// over no directory.
     pub fn pinned(entries: u32, config: UringConfig, hold: OwnerHold) -> io::Result<UringDriver> {
-        let mut driver = UringDriver::new(entries, config)?;
+        let mut driver = Self::new(entries, config)?;
         let directory = hold.descriptor().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "a ring's hold is over no directory")
         })?;

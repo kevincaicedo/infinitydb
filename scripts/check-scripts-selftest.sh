@@ -2392,19 +2392,19 @@ ns_reset
 # The ring census.
 ns_put "$P" <<<'fn f() { let _ = inf_runtime::UringDriver::new(config); }'
 expect_red_because "node-spawn: a new file naming UringDriver::new is red, naming its row" \
-    "ring census: $P names UringDriver::new 1 time(s), outside the table; add the row $P|" \
+    "ring census: $P names a ring constructor 1 time(s), outside the table; add the row $P|" \
     ns "$NS_ROOT"
 ns_reset
 printf 'fn more() {\n    driver.register_tier_pool(&mut pool);\n}\n' \
     >>"$NS_ROOT/tests/crash-matrix/tests/fsyncgate.rs"
 expect_red_because "node-spawn: a census row whose count moved is red" \
-    "ring census: tests/crash-matrix/tests/fsyncgate.rs names UringDriver::new 1 time(s) and 1 registration(s), its row 1 and 0" \
+    "ring census: tests/crash-matrix/tests/fsyncgate.rs names a ring constructor 1 time(s) and 1 registration(s), its row 1 and 0" \
     ns "$NS_ROOT"
 ns_reset
 printf 'fn more(config: u32) {\n    let _ = UringDriver::new(config);\n}\n' \
     >>"$NS_ROOT/tests/crash-matrix/tests/fsyncgate.rs"
 expect_red_because "node-spawn: a census row whose ring count moved is red" \
-    "ring census: tests/crash-matrix/tests/fsyncgate.rs names UringDriver::new 2 time(s) and 0 registration(s), its row 1 and 0" \
+    "ring census: tests/crash-matrix/tests/fsyncgate.rs names a ring constructor 2 time(s) and 0 registration(s), its row 1 and 0" \
     ns "$NS_ROOT"
 ns_reset
 printf 'fn census() {}\n' >"$NS_ROOT/tests/crash-matrix/tests/fsyncgate.rs"
@@ -2414,6 +2414,14 @@ ns_reset
 rm -f "$NS_ROOT/tests/crash-matrix/tests/fsyncgate.rs"
 expect_red_because "node-spawn: a census row whose file is gone is red" \
     "ring census: the row tests/crash-matrix/tests/fsyncgate.rs names no scanned file" ns "$NS_ROOT"
+ns_reset
+ns_put "$P" <<<'fn f() { let _ = inf_runtime::UringDriver::pinned(8, config, hold); }'
+expect_red_because "node-spawn: a new file naming UringDriver::pinned is red, naming its row" \
+    "ring census: $P names a ring constructor 1 time(s), outside the table; add the row $P|" \
+    ns "$NS_ROOT"
+ns_reset
+ns_put "$P" <<<'fn f() { let _ = UringDriver::pinned_probe(config); }'
+expect green "node-spawn: the census's second constructor is bounded on its right" ns "$NS_ROOT"
 ns_reset
 ns_put "$P" <<<'fn f() { let _ = FakeUringDriver::new(config); }'
 expect green "node-spawn: the census's constructor is bounded on its left (another type's new)" \
