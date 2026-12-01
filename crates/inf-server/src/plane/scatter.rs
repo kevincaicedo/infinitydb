@@ -962,6 +962,52 @@ pub fn parse_array_header(reply: SuccessView<'_>) -> Option<(usize, usize)> {
     Some((usize::try_from(n).ok()?, nl.checked_add(3)?))
 }
 
+/// A `PUBSUB NUMSUB` leg's answer (ADR-0218 A2): an array of exactly `counts.len()` integers, each
+/// a count of one cell's connections (0 to `CONN_TASKS_MAX`), written into `counts`, with nothing
+/// after it. `None` for any other bytes, `counts` then half written. A value decoder over a
+/// `SuccessView`: its caller read the leg's outcome by type, so `None` means a malformed success,
+/// which `read_leg` answers (ADR-0190 A1.2). Public for the fuzz target, and never over a reply's
+/// raw bytes:
+///
+/// ```compile_fail,E0308
+/// let _ = inf_server::parse_counts(b"*0\r\n", &mut []);
+/// ```
+#[doc(hidden)]
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::arithmetic_side_effects
+    )
+)]
+pub fn parse_counts(reply: SuccessView<'_>, counts: &mut [u32]) -> Option<()> {
+    let (held, body_at) = parse_array_header(reply)?;
+    if held != counts.len() {
+        return None;
+    }
+    // reply-outcome-allow: a value decoder over a SuccessView, whose outcome its caller read
+    let mut rest = reply.bytes().get(body_at..)?;
+    for count in counts {
+        // reply-outcome-allow: a value decoder over a SuccessView, whose outcome its caller read
+        let line = rest.strip_prefix(b":")?;
+        let end = line.windows(2).position(|w| w == b"\r\n")?;
+        let digits = line.get(..end)?;
+        // A leg writes no sign; the parse would read a `+`.
+        if !digits.first()?.is_ascii_digit() {
+            return None;
+        }
+        let number: u32 = core::str::from_utf8(digits).ok()?.parse().ok()?;
+        if number > crate::limits::CONN_TASKS_MAX {
+            return None;
+        }
+        *count = number;
+        rest = line.get(end.checked_add(2)?..)?;
+    }
+    rest.is_empty().then_some(())
+}
+
 /// `*2\r\n$N\r\n<cursor>\r\n…` SCAN reply head → `(cursor, keys offset)`.
 /// Every bound is checked before it is indexed (F-L12-06): the cursor's
 /// trailing CRLF must exist, so the offset never lands past the buffer
@@ -1143,7 +1189,7 @@ pub(super) fn key_positions(
 #[cfg(test)]
 mod scatter_reply_parsers {
     use super::{OpenReply, OwnedReply, ReplyOutcome, SuccessView};
-    use super::{parse_array_header, parse_scan_head, parse_take_reply};
+    use super::{parse_array_header, parse_counts, parse_scan_head, parse_take_reply};
 
     /// `raw` as a `Success` leg reply. An empty `raw` is a reply that wrote
     /// nothing, the one empty view a decoder meets: `received` refuses zero
@@ -1230,12 +1276,44 @@ mod scatter_reply_parsers {
                 let _ = parse_scan_head(view(&reply));
                 let _ = parse_take_reply(view(&reply));
                 let _ = parse_array_header(view(&reply));
+                let _ = parse_counts(view(&reply), &mut [0; 2]);
             }
         }
         let nothing = leg(b"");
         assert_eq!(parse_array_header(view(&nothing)), None, "an empty view is refused");
         assert_eq!(parse_scan_head(view(&nothing)), None);
         assert_eq!(parse_take_reply(view(&nothing)), None);
+        assert_eq!(parse_counts(view(&nothing), &mut []), None);
+    }
+
+    /// A `NUMSUB` leg holds exactly the counts it was asked, each of one cell's connections.
+    #[test]
+    fn a_counts_leg_is_exactly_the_counts_it_was_asked() {
+        let counts = |raw: &[u8], asked: usize| {
+            let mut counts = vec![u32::MAX; asked];
+            parse_counts(view(&leg(raw)), &mut counts).map(|()| counts)
+        };
+        assert_eq!(counts(b"*0\r\n", 0), Some(vec![]));
+        assert_eq!(counts(b"*3\r\n:0\r\n:7\r\n:16777215\r\n", 3), Some(vec![0, 7, 16_777_215]));
+        for (raw, why) in [
+            (&b"*1\r\n:1\r\n"[..], "one count too few"),
+            (b"*3\r\n:1\r\n:1\r\n:1\r\n", "one count too many"),
+            (b"*2\r\n:1\r\n", "a body shorter than its header"),
+            (b"*2\r\n:1\r\n:1\r\n:1\r\n", "a body longer than its header"),
+            (b"*2\r\n:1\r\n:-1\r\n", "below 0"),
+            (b"*2\r\n:1\r\n:+1\r\n", "a sign"),
+            (b"*2\r\n:1\r\n:\r\n", "no digit"),
+            (b"*2\r\n:1\r\n:1x\r\n", "not an integer"),
+            (b"*2\r\n:1\r\n:16777216\r\n", "CONN_TASKS_MAX + 1"),
+            (b"*2\r\n:1\r\n:4294967296\r\n", "2^32"),
+            (b"*2\r\n:1\r\n:9223372036854775807\r\n", "i64::MAX"),
+            (b"*2\r\n:1\r\n$1\r\n1\r\n", "a bulk string"),
+            (b"*2\r\n:1\r\n:1\n\n", "no CRLF"),
+            (b"*-1\r\n", "a null array"),
+            (b":2\r\n", "an integer"),
+        ] {
+            assert_eq!(counts(raw, 2), None, "{why}");
+        }
     }
 }
 

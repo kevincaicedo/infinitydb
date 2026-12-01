@@ -9,7 +9,10 @@
 //! zero bytes is a reply that wrote nothing, the one empty view a decoder
 //! meets. The `JSON.MGET` leg decoder reads the input after its first byte,
 //! which draws the leg's key count (its low seven bits) and protocol (its
-//! high bit), so a count that matches the header is reached.
+//! high bit), so a count that matches the header is reached. The `PUBSUB
+//! NUMSUB` leg decoder reads the same bytes after the same draw, its count
+//! of counts, and a `Some` re-encodes to a reply that decodes to the same
+//! counts.
 #![no_main]
 
 use inf_wire::{OpenReply, OwnedReply, Protocol, ReplyOutcome};
@@ -39,6 +42,25 @@ fn json_mget_leg(draw: u8, raw: &[u8]) {
     }
 }
 
+/// On `Some` every count is one cell's, and their canonical array decodes to them.
+fn counts_leg(draw: u8, raw: &[u8]) {
+    let mut counts = vec![0u32; usize::from(draw & 0x7F)];
+    let reply = leg(raw);
+    let view = reply.success().expect("a Success reply has a view");
+    if inf_server::parse_counts(view, &mut counts).is_some() {
+        let mut canonical = format!("*{}\r\n", counts.len());
+        for &count in &counts {
+            assert!(count <= inf_server::limits::CONN_TASKS_MAX, "a count past a cell's: {count}");
+            canonical.push_str(&format!(":{count}\r\n"));
+        }
+        let mut again = vec![u32::MAX; counts.len()];
+        let reply = leg(canonical.as_bytes());
+        let view = reply.success().expect("a Success reply has a view");
+        assert_eq!(inf_server::parse_counts(view, &mut again), Some(()), "{canonical}");
+        assert_eq!(again, counts, "{canonical}");
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     for n in [data.len(), data.len().saturating_sub(1), data.len().saturating_sub(2)] {
         let raw = &data[..n];
@@ -53,6 +75,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = inf_server::parse_take_reply(view);
         if let Some((&draw, rest)) = raw.split_first() {
             json_mget_leg(draw, rest);
+            counts_leg(draw, rest);
         }
     }
 });

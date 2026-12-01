@@ -139,7 +139,9 @@ use scatter::{
     peer_cells, program_keys, program_move, program_msetnx, program_randomkey, program_scan,
     read_array_leg, run_local, simple_reply, stages, u64_decimal,
 };
-pub use scatter::{fold_live_entries, parse_array_header, parse_scan_head, parse_take_reply};
+pub use scatter::{
+    fold_live_entries, parse_array_header, parse_counts, parse_scan_head, parse_take_reply,
+};
 use shared::{
     ApplyGate, ClientAck, DurableAdmission, GatedBook, NsApplyOutcome, NsApplyRead, Parked,
     ParkedDeques, ParkedFull, PeerDeques, apply_drop, handle_ns_apply, tier_to_fan,
