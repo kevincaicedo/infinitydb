@@ -11,6 +11,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::index_alias::AliasView;
+#[cfg(any(test, feature = "test-support"))]
+use crate::index_key::IndexKeyType;
 use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexTree};
 use crate::instance::InstanceStamp;
 use crate::limits::POOL_SPARE_CHUNKS_KEEP;
@@ -199,9 +201,87 @@ impl Drop for MarkedTree {
     }
 }
 
+/// One attached tree with no keyspace around it, and its store's marks: a
+/// bench prices the mark's upkeep by driving it beside a bare [`IndexTree`].
+#[cfg(any(test, feature = "test-support"))]
+pub struct AttachedTree {
+    tree: MarkedTree,
+    marks: Rc<StoreMarks>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl AttachedTree {
+    #[must_use]
+    pub fn new(key_type: IndexKeyType, stamp: InstanceStamp) -> AttachedTree {
+        let marks = Rc::new(StoreMarks::new(&CellTrees::default()));
+        let tree = MarkedTree::new(AttachedTree::bare(key_type, stamp), 0, &marks);
+        AttachedTree { tree, marks }
+    }
+
+    /// The tree alone, with no mark to keep.
+    #[must_use]
+    pub fn bare(key_type: IndexKeyType, stamp: InstanceStamp) -> IndexTree {
+        IndexTree::new(key_type, stamp)
+    }
+
+    /// Whether the store's mask names the tree.
+    #[must_use]
+    pub fn is_marked(&self) -> bool {
+        self.marks.mask() != 0
+    }
+
+    /// # Errors
+    /// The tree's own refusals.
+    #[inline]
+    pub fn insert(&mut self, key: &[u8], at: PkRef) -> Result<bool, OrderedMapError> {
+        self.tree.insert(key, at)
+    }
+
+    #[inline]
+    pub fn remove(&mut self, key: &[u8], at: PkRef, aliases: &AliasView) -> bool {
+        self.tree.remove(key, at, aliases)
+    }
+
+    pub fn truncate(&mut self, stamp: InstanceStamp) {
+        self.tree.truncate(stamp);
+    }
+
+    /// The read each removal makes, alone.
+    #[inline]
+    #[must_use]
+    pub fn reads_marked(&self) -> bool {
+        self.tree.trim_marked(POOL_SPARE_CHUNKS_KEEP)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instance::InstanceIssuer;
+
+    // The bench's pair differs by the mark alone: the mark follows what the
+    // tree holds through the wrapper.
+    #[test]
+    fn an_attached_tree_keeps_its_mark() {
+        let mut issuer = InstanceIssuer::new();
+        let mut tree = AttachedTree::new(IndexKeyType::Utf8, issuer.mint());
+        let at = |i: u64| PkRef::from_key_hash(i);
+        let key = |i: u64| [[7u8; 40].as_slice(), &i.to_be_bytes()].concat();
+        for i in 0..20_000 {
+            assert_eq!(tree.insert(&key(i), at(i)), Ok(true));
+        }
+        assert!(!tree.is_marked() && !tree.reads_marked(), "a fill leaves no spare");
+        tree.truncate(issuer.mint());
+        assert!(tree.is_marked() && tree.reads_marked(), "every chunk is a spare");
+        for i in 0..20_000 {
+            assert_eq!(tree.insert(&key(i), at(i)), Ok(true));
+        }
+        assert!(!tree.is_marked(), "the fill took them back");
+        for i in 0..20_000 {
+            assert!(tree.remove(&key(i), at(i), &AliasView::unaliased_for_tests(at(i))));
+        }
+        assert!(tree.is_marked(), "the emptied heap's last chunks are spares");
+    }
 
     impl MarkedTree {
         /// The tree past its guard: the caller changes no mark.

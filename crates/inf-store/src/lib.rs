@@ -90,6 +90,8 @@ pub use index_registry::{
 #[cfg(feature = "doc")]
 pub use index_sidecar::SidecarLoader;
 pub use index_sidecar::{SidecarBootInfo, SidecarBootRow};
+#[cfg(all(feature = "doc", any(test, feature = "test-support")))]
+pub use index_trim::AttachedTree;
 pub use inf_alloc::ArenaConfig;
 // One import point for the shared store↔log vocabulary (ADR-0015 D2/D5).
 pub use inf_foundation::LogicalAddr;

@@ -2,37 +2,31 @@
     clippy::disallowed_methods,
     reason = "bench target: the wall clock is the instrument, not cell code"
 )]
-//! M4.5-S01 budget bench (§4.1): ordered-map point probe, range next(),
-//! the leaf-fanout 32-vs-64 A/B, the SIMD-vs-scalar leaf-search A/B, and
-//! bytes/entry attribution at N entries — the §7 memory gate measured
-//! early, on random AND sequential (rightmost-split) corpora.
+//! Ordered-map budget bench (§4.1): point probe, range `next()`, the
+//! leaf-fanout 32-vs-64 A/B and the SIMD-vs-scalar leaf-search A/B over
+//! fixed keys; insert, probe, `next` and remove over string keys of one
+//! length, of mixed lengths, sharing a run, and one value under many
+//! documents. What the trees hold is `ordered_memory`'s.
 //!
 //! Custom harness (the `store`/`resolver` bench precedent): steady-state
 //! sweeps over a shuffled hot working set (the "hot" qualifier in the
 //! ≤ 150 ns budget), medians over ROUNDS.
 //!
-//! The string rows price what a suffix heap and a separator cost (ADR-0214):
-//! insert, probe, `next` and remove over keys of one length, of mixed
-//! lengths, sharing a run, and one value under many documents; and the
-//! overhead per entry, total bytes less the key's own, at every key shape
-//! the memory gate binds. A row whose keys pass what the heap can address
-//! ends at the heap's refusal and prints the entries it reached. How full
-//! the leaves are depends on the order pairs arrive in, so the `orders`
-//! family reads the same shapes by it.
-//!
 //! Run: `taskset -c 4 cargo bench -p inf-store --bench ordered`
 //! Size override: `ORDERED_BENCH_N=1000000` (default 10M — the AC shape).
-//! Row families: `ORDERED_BENCH_ROWS=fixed,var,memory,orders` (default all
-//! but `orders`).
-//! Artifact: 3–5 replicates recorded under `.artifacts/m4.5/s01/`.
+//! Row families: `ORDERED_BENCH_ROWS=fixed,var` (the default); `fixed32`
+//! reads the shipped fanout alone.
 
 use std::hint::black_box;
 use std::time::Instant;
 
 use inf_store::{
-    AliasView, Fixed8, InstanceIssuer, KeyScheme, ORDERED_KEY_MAX, OrderedCursor, OrderedMap,
-    OrderedMapError, PkRef, VarKey,
+    AliasView, Fixed8, KeyScheme, OrderedCursor, OrderedMap, OrderedMapError, PkRef, VarKey,
 };
+
+mod corpus;
+
+use corpus::{Shape, entry_count, median, mix, new_map, shuffle};
 
 const ROUNDS: usize = 15;
 const HOT_SET: usize = 100_000;
@@ -50,27 +44,9 @@ impl XorShift {
     }
 }
 
-fn shuffle<T>(items: &mut [T], mut seed: u64) {
-    for i in (1..items.len()).rev() {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        items.swap(i, (seed % (i as u64 + 1)) as usize);
-    }
-}
-
-fn median(mut xs: Vec<f64>) -> f64 {
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    xs[xs.len() / 2]
-}
-
-fn entry_count() -> usize {
-    std::env::var("ORDERED_BENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000_000)
-}
-
 /// Build a fixed8 tree of `n` pairs; returns the tree and its key set.
 fn build_fixed<const F: usize>(n: usize, sequential: bool) -> (OrderedMap<Fixed8, F>, Vec<u64>) {
-    let mut map = OrderedMap::new(InstanceIssuer::new().mint());
+    let mut map = new_map();
     let mut keys = Vec::with_capacity(n);
     let mut rng = XorShift(0xBEEF_0001);
     let started = Instant::now();
@@ -84,7 +60,7 @@ fn build_fixed<const F: usize>(n: usize, sequential: bool) -> (OrderedMap<Fixed8
     }
     let per_insert = started.elapsed().as_nanos() as f64 / n as f64;
     let corpus = if sequential { "sequential" } else { "random" };
-    println!("row=insert scheme=fixed8 fanout={F} corpus={corpus} n={n} ns_per_op={per_insert:.1}");
+    println!("row=insert scheme=fixed8 fanout={F} corpus={corpus} n={n} ns_per_op={per_insert:.3}");
     (map, keys)
 }
 
@@ -148,18 +124,6 @@ fn bench_next<S: KeyScheme, const F: usize>(map: &OrderedMap<S, F>) -> f64 {
     median(rounds)
 }
 
-fn report_memory<S: KeyScheme, const F: usize>(map: &OrderedMap<S, F>, scheme: &str, corpus: &str) {
-    let memory = map.memory();
-    let per_entry = memory.total_bytes() as f64 / memory.entries as f64;
-    println!(
-        "row=memory scheme={scheme} fanout={F} corpus={corpus} entries={} \
-         total_bytes={} slack_bytes={} bytes_per_entry={per_entry:.2}",
-        memory.entries,
-        memory.total_bytes(),
-        memory.slack_bytes,
-    );
-}
-
 fn fixed_rows<const F: usize>(n: usize) {
     let (map, keys) = build_fixed::<F>(n, false);
     // Three hot-set widths: 1k (everything cache-resident — the floor),
@@ -171,121 +135,17 @@ fn fixed_rows<const F: usize>(n: usize) {
         let count = bench_probe(&map, &keys, hot_set, true);
         println!(
             "row=probe scheme=fixed8 fanout={F} hot_set={hot_set} search=early \
-             ns_per_op={early:.1}"
+             ns_per_op={early:.3}"
         );
         println!(
             "row=probe scheme=fixed8 fanout={F} hot_set={hot_set} search=count \
-             ns_per_op={count:.1}"
+             ns_per_op={count:.3}"
         );
     }
     let next = bench_next(&map);
-    println!("row=next scheme=fixed8 fanout={F} ns_per_op={next:.2}");
-    report_memory(&map, "fixed8", "random");
+    println!("row=next scheme=fixed8 fanout={F} ns_per_op={next:.3}");
     drop(map);
-
-    let (map, _) = build_fixed::<F>(n, true);
-    report_memory(&map, "fixed8", "sequential");
-}
-
-/// One string key shape of the memory gate (ADR-0214): every entry's key is
-/// a pure function of its ordinal, so nothing holds the key set in memory.
-#[derive(Clone, Copy)]
-enum Shape {
-    /// Keys of one length, each its own.
-    Length(usize),
-    /// Keys of one length that share their first bytes.
-    Shared { length: usize, run: usize },
-    /// Values of one length, each under this many documents.
-    Documents { length: usize, each: u64 },
-    /// Each key its own, 9 to 1,024 bytes.
-    Mixed,
-}
-
-impl Shape {
-    fn name(self) -> String {
-        match self {
-            Shape::Length(length) => format!("len{length}"),
-            Shape::Shared { length, run } => format!("len{length}-shared{run}"),
-            Shape::Documents { length, each } => format!("len{length}-docs{each}"),
-            Shape::Mixed => "mixed".to_string(),
-        }
-    }
-
-    /// The key of entry `i`: filler, the entry's own 8 bytes, more filler.
-    fn key(self, i: u64, out: &mut Vec<u8>) {
-        let (length, at, value) = match self {
-            Shape::Length(length) => (length, 0, i),
-            Shape::Shared { length, run } => (length, run, i),
-            Shape::Documents { length, each } => (length, 0, i / each),
-            Shape::Mixed => {
-                let span = (ORDERED_KEY_MAX - 9 + 1) as u64;
-                (9 + (mix(i ^ 0xBEEF_0005) % span) as usize, 0, i)
-            }
-        };
-        out.clear();
-        out.resize(length, 0x5A);
-        out[at..at + 8].copy_from_slice(&mix(value).to_be_bytes());
-    }
-}
-
-/// A bijection of `u64`, so distinct ordinals give distinct keys.
-fn mix(mut x: u64) -> u64 {
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
-
-/// The order a fill's pairs arrive in.
-#[derive(Clone, Copy, PartialEq)]
-enum Order {
-    /// Ordinals in turn: values in random order, each value's documents one
-    /// after another.
-    Arrival,
-    /// Keys ascending.
-    Key,
-    /// Pairs of value and document in random order.
-    Shuffled,
-    /// One document a value, in turn over the values.
-    Rounds,
-}
-
-impl Order {
-    fn name(self) -> &'static str {
-        match self {
-            Order::Arrival => "arrival",
-            Order::Key => "key",
-            Order::Shuffled => "shuffled",
-            Order::Rounds => "rounds",
-        }
-    }
-
-    /// The ordinal of the pair that arrives `at`-th of `n`.
-    fn ordinal(self, at: u64, n: u64, each: u64) -> u64 {
-        match self {
-            Order::Arrival | Order::Key => at,
-            Order::Shuffled => permuted(at, n),
-            Order::Rounds => (at % (n / each)) * each + at / (n / each),
-        }
-    }
-}
-
-/// A permutation of `0..n`: mixing steps over `n`'s bits, walked until it is
-/// back inside.
-fn permuted(at: u64, n: u64) -> u64 {
-    let bits = u64::BITS - (n - 1).leading_zeros();
-    let mask = (1u64 << bits) - 1;
-    let mut x = at;
-    loop {
-        for multiplier in [0xBF58_476D_1CE4_E5B9u64, 0x94D0_49BB_1331_11EB, 0x9E37_79B9_7F4A_7C15] {
-            x ^= x >> (bits / 2 + 1);
-            x = x.wrapping_mul(multiplier) & mask;
-        }
-        if x < n {
-            return x;
-        }
-    }
+    build_fixed::<F>(n, true);
 }
 
 /// Keys are made untimed, this many at a time.
@@ -340,20 +200,24 @@ fn fill_var<const F: usize>(map: &mut OrderedMap<VarKey, F>, n: u64, shape: Shap
     )
 }
 
+/// Mixed keys are timed at a count every heap under comparison holds.
+const MIXED_TIMED_MAX: u64 = 7_000_000;
+
 /// `row=insert|probe|next|remove scheme=var`, one shape, the shipped fanout.
 fn var_timed_rows(n: u64, shape: Shape) {
     let corpus = shape.name();
-    let mut map: OrderedMap<VarKey, 32> = OrderedMap::new(InstanceIssuer::new().mint());
+    let n = if matches!(shape, Shape::Mixed) { n.min(MIXED_TIMED_MAX) } else { n };
+    let mut map: OrderedMap<VarKey, 32> = new_map();
     let (held, insert) = fill_var(&mut map, n, shape);
-    println!("row=insert scheme=var corpus={corpus} n={held} ns_per_op={insert:.1}");
+    println!("row=insert scheme=var corpus={corpus} n={held} ns_per_op={insert:.3}");
     for hot_set in [10_000u64, HOT_SET as u64] {
         let probe = bench_probe_var(&map, shape, held, hot_set.min(held));
         println!(
-            "row=probe scheme=var corpus={corpus} n={held} hot_set={hot_set} ns_per_op={probe:.1}"
+            "row=probe scheme=var corpus={corpus} n={held} hot_set={hot_set} ns_per_op={probe:.3}"
         );
     }
     let next = bench_next(&map);
-    println!("row=next scheme=var corpus={corpus} n={held} ns_per_op={next:.2}");
+    println!("row=next scheme=var corpus={corpus} n={held} ns_per_op={next:.3}");
     // A stride coprime to every count below it visits each entry once.
     let stride = 0x9E37_79B1u64;
     let (removed, remove) = timed_over(
@@ -370,7 +234,7 @@ fn var_timed_rows(n: u64, shape: Shape) {
         },
     );
     assert_eq!(removed, held);
-    println!("row=remove scheme=var corpus={corpus} n={held} ns_per_op={remove:.1}");
+    println!("row=remove scheme=var corpus={corpus} n={held} ns_per_op={remove:.3}");
 }
 
 fn bench_probe_var<const F: usize>(
@@ -407,131 +271,16 @@ fn bench_probe_var<const F: usize>(
     median(rounds)
 }
 
-/// `row=overhead`: total bytes less the key's own, at one shape.
-fn overhead_row<const F: usize>(n: u64, shape: Shape) {
-    let mut map: OrderedMap<VarKey, F> = OrderedMap::new(InstanceIssuer::new().mint());
-    let (held, _) = fill_var(&mut map, n, shape);
-    print_overhead(&map, held, shape, "");
-}
-
-/// `row=overhead` of one shape by the order its pairs arrive in. A
-/// document's ref is a hash of its key: `hashed`; `ordinal` refs ascend with
-/// the documents instead. A fill the heap refuses is made again at fewer
-/// values, so that each has its documents.
-fn order_row<const F: usize>(n: u64, shape: Shape, order: Order, hashed: bool) {
-    let each = match shape {
-        Shape::Documents { each, .. } => each,
-        Shape::Length(_) | Shape::Shared { .. } | Shape::Mixed => 1,
-    };
-    let mut count = n - n % each;
-    loop {
-        let mut map: OrderedMap<VarKey, F> = OrderedMap::new(InstanceIssuer::new().mint());
-        let mut key = Vec::new();
-        let filled = (0..count).take_while(|at| {
-            let i = order.ordinal(*at, count, each);
-            shape.key(i, &mut key);
-            if order == Order::Key {
-                key[..8].copy_from_slice(&i.to_be_bytes());
-            }
-            let pk_ref = PkRef::from_key_hash(if hashed { mix(i ^ 0xBEEF_0006) } else { i });
-            match map.insert(&key, pk_ref) {
-                Ok(inserted) => {
-                    assert!(inserted, "every pair is its own");
-                    true
-                }
-                Err(OrderedMapError::HeapFull) => false,
-                Err(other) => panic!("the fill was refused: {other:?}"),
-            }
-        });
-        let held = filled.count() as u64;
-        if held == count || each == 1 {
-            let refs = if hashed { "hashed" } else { "ordinal" };
-            let order = format!("order={} refs={refs} ", order.name());
-            return print_overhead(&map, held, shape, &order);
-        }
-        count = held - held % each - each * (held / each / 512);
-    }
-}
-
-fn print_overhead<const F: usize>(
-    map: &OrderedMap<VarKey, F>,
-    held: u64,
-    shape: Shape,
-    order: &str,
-) {
-    let mut key = Vec::new();
-    let key_bytes: u64 = (0..held)
-        .map(|i| {
-            shape.key(i, &mut key);
-            key.len() as u64
-        })
-        .sum();
-    let memory = map.memory();
-    let each = |bytes: u64| bytes as f64 / held as f64;
-    println!(
-        "row=overhead scheme=var fanout={F} corpus={} {order}entries={held} leaf={:.2} \
-         internal={:.2} heap={:.2} slack={:.2} key={:.2} total={:.2} overhead={:.2}",
-        shape.name(),
-        each(memory.leaf_bytes),
-        each(memory.internal_bytes),
-        each(memory.heap_bytes),
-        each(memory.slack_bytes),
-        each(key_bytes),
-        each(memory.total_bytes()),
-        each(memory.total_bytes()) - each(key_bytes),
-    );
-}
-
-fn memory_rows(n: usize) {
-    // 16-byte string-shaped keys: 8-byte prefix + 8-byte heap suffix, at the
-    // fanout the row was first measured at.
-    let mut map: OrderedMap<VarKey, 64> = OrderedMap::new(InstanceIssuer::new().mint());
-    let mut rng = XorShift(0xBEEF_0003);
-    for i in 0..n {
-        let mut key = [0u8; 16];
-        key[..8].copy_from_slice(&rng.next().to_be_bytes());
-        key[8..].copy_from_slice(&(i as u64).to_be_bytes());
-        map.insert(&key, PkRef::from_key_hash(i as u64)).expect("capacity");
-    }
-    report_memory(&map, "var16", "random");
-    drop(map);
-    overhead_row::<64>(n as u64, Shape::Length(16));
-    for length in [9, 12, 13, 16, 21, 24, 29, 48, 56, 73, 137, 416, 521, 925, 957, 1017] {
-        overhead_row::<32>(n as u64, Shape::Length(length));
-    }
-    for (length, run) in [(137, 64), (957, 256), (1017, 1000)] {
-        overhead_row::<32>(n as u64, Shape::Shared { length, run });
-    }
-    for length in [73, 1017] {
-        overhead_row::<32>(n as u64, Shape::Documents { length, each: 64 });
-    }
-    overhead_row::<32>(n as u64, Shape::Mixed);
-}
-
-fn order_rows(n: u64) {
-    for order in [Order::Arrival, Order::Key] {
-        order_row::<32>(n, Shape::Length(16), order, false);
-    }
-    for length in [13, 73, 137, 925, 1017] {
-        order_row::<32>(n, Shape::Length(length), Order::Arrival, false);
-    }
-    for length in [73, 1017] {
-        for order in [Order::Shuffled, Order::Arrival, Order::Rounds] {
-            for hashed in [false, true] {
-                order_row::<32>(n, Shape::Documents { length, each: 64 }, order, hashed);
-            }
-        }
-    }
-}
-
 fn main() {
     let n = entry_count();
-    let rows = std::env::var("ORDERED_BENCH_ROWS").unwrap_or_else(|_| "fixed,var,memory".into());
+    let rows = std::env::var("ORDERED_BENCH_ROWS").unwrap_or_else(|_| "fixed,var".into());
     let wants = |family: &str| rows.split(',').any(|row| row == family);
     println!("# ordered bench: n={n} rounds={ROUNDS} hot_set={HOT_SET}");
     println!("# probe_ops_per_round_min={PROBE_OPS_PER_ROUND_MIN} warmup_rounds=1");
     if wants("fixed") {
         fixed_rows::<64>(n);
+    }
+    if wants("fixed") || wants("fixed32") {
         fixed_rows::<32>(n);
     }
     if wants("var") {
@@ -544,10 +293,5 @@ fn main() {
             var_timed_rows(n as u64, shape);
         }
     }
-    if wants("memory") {
-        memory_rows(n);
-    }
-    if wants("orders") {
-        order_rows(n as u64);
-    }
+    println!("# done");
 }

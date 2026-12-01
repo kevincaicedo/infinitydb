@@ -63,6 +63,11 @@ harness = false
 test = false
 
 [[bench]]
+name = "ordered_memory"
+harness = false
+test = false
+
+[[bench]]
 name = "index_key"
 harness = false
 test = false
@@ -111,6 +116,18 @@ required-features = ["doc"]
 
 [[bench]]
 name = "index_backfill"
+harness = false
+test = false
+required-features = ["doc"]
+
+[[bench]]
+name = "index_tree"
+harness = false
+test = false
+required-features = ["doc"]
+
+[[bench]]
+name = "index_tree_flush"
 harness = false
 test = false
 required-features = ["doc"]
