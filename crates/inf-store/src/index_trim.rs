@@ -129,11 +129,12 @@ impl MarkedTree {
         }
     }
 
-    /// After an op that draws: it takes spares and leaves none, so it clears
-    /// a mark at most; a refused one may give a chunk back.
+    /// After an op that draws, which clears a mark at most: it takes spares
+    /// before it grows, and a refused one gives back no chunk but the one it
+    /// grew by, which is kept.
     #[inline]
-    fn refresh_drawn(&mut self, refused: bool) {
-        if self.marked || refused {
+    fn refresh_drawn(&mut self) {
+        if self.marked {
             self.refresh();
         }
         debug_assert_eq!(self.marked, self.tree.trim_marked(POOL_SPARE_CHUNKS_KEEP));
@@ -142,14 +143,14 @@ impl MarkedTree {
     #[inline]
     pub(crate) fn insert(&mut self, key: &[u8], at: PkRef) -> Result<bool, OrderedMapError> {
         let inserted = self.tree.insert(key, at);
-        self.refresh_drawn(inserted.is_err());
+        self.refresh_drawn();
         inserted
     }
 
     #[inline]
     pub(crate) fn append(&mut self, key: &[u8], at: PkRef) -> Result<(), AppendError> {
         let appended = self.tree.append(key, at);
-        self.refresh_drawn(appended.is_err());
+        self.refresh_drawn();
         appended
     }
 
