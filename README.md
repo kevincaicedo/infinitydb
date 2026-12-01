@@ -101,6 +101,10 @@ docker run --rm -p 127.0.0.1:6379:6379 \
   infinitydb:dev
 ```
 
+That node keeps its data in memory. For a durable one add a volume, `-v
+infinitydb-data:/data`, and `--data-dir /data` after the image: a data
+directory on overlayfs, which a container's own layer can be, is refused.
+
 Docker's default seccomp profile blocks `io_uring`; the bundled one allows it
 ([docs/deployment.md](docs/deployment.md) explains the options).
 

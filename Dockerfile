@@ -11,7 +11,10 @@
 #
 # Docker's default seccomp profile blocks io_uring, and the server exits at
 # start without the bundled profile (docs/deployment.md). The loopback bind
-# keeps the unauthenticated port off other interfaces.
+# keeps the unauthenticated port off other interfaces. A durable node needs a
+# volume at its data directory (`-v infinitydb-data:/data`, `--data-dir /data`):
+# a data directory on overlayfs, which a container's own layer can be, is
+# refused.
 #
 # Multi-arch builds run this same file per-platform under buildx (the rust
 # alpine image exists for linux/amd64 and linux/arm64; the native target of

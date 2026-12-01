@@ -22,13 +22,15 @@
 use std::os::fd::IntoRawFd;
 use std::rc::Rc;
 
+mod owner_wait;
+
 use inf_alloc::BufferPool;
 use inf_fabric::{CellFabric, Mesh, MeshConfig};
 use inf_foundation::time::{Clock, StdClock};
 use inf_foundation::{CellId, KeyHasher};
 use inf_runtime::limits::PARK_CEILING_MAX;
 use inf_runtime::net::{bound_port, listen_reuseport, pin_current_thread};
-use inf_runtime::{BackendDriver, CellLoop, LoopConfig, ParkCeiling};
+use inf_runtime::{BackendDriver, CellLoop, EndsOnPanic, LoopConfig, ParkCeiling};
 use inf_server::{NodeInfo, NoopObserver, ServerPlane, StdSegmentFs};
 use inf_store::{KeyspaceSeed, StoreConfig};
 
@@ -912,18 +914,11 @@ fn main() {
     #[cfg(not(target_os = "linux"))]
     let worker_wake: Option<inf_server::CellWake> = None;
 
-    // The data directory's owner lock (ADR-0094 D7), before anything
-    // else touches the directory — the secret, its binding scan, the
-    // device profile, the catalog, every shard. Held for the process's
-    // life (the binding below; the kernel releases it on any exit).
-    let _data_dir_lock =
-        args.data_dir.as_deref().map(|dir| match inf_server::DataDirLock::acquire(dir) {
-            Ok(lock) => lock,
-            Err(e) => {
-                eprintln!("infinityd: {e}");
-                std::process::exit(1);
-            }
-        });
+    // The data directory, owned before anything else touches it (ADR-0222
+    // D1): `LOCK`, and the directory's own lock, free once no write of the
+    // last owner's rings can land, which every cell's ring takes over. Both
+    // are held until the process ends, by whichever path it does.
+    let hold = args.data_dir.as_ref().map(|dir| owner_wait::own_or_exit(dir, stop));
 
     // The port's owner check (batch 59): a second node of the same uid
     // would *join* a running node's reuseport group and split its
@@ -1202,6 +1197,7 @@ fn main() {
         let args = args.clone();
         let boot = boot.clone();
         let ckpt_issuer = cell_issuers.next();
+        let hold = hold.cloned();
         let wiring = std::sync::Arc::clone(&wiring);
         #[cfg(target_os = "linux")]
         let wake_fd = wake_fds[i].take();
@@ -1220,7 +1216,8 @@ fn main() {
                 Ok(part) => part,
                 Err(error) => exit_failed(cell, &error),
             };
-            let launch = CellLaunch { cell, fabric, wake_fd, cache_permit, ckpt_issuer, part };
+            let launch =
+                CellLaunch { cell, fabric, wake_fd, cache_permit, ckpt_issuer, part, hold };
             // Fail-stop at the thread boundary (M2.5-S01 mechanism 2): the
             // in-order join loop below blocks on cell 0 forever, so a later
             // cell's setup error would otherwise leave a dead cell the
@@ -1233,9 +1230,9 @@ fn main() {
                 cell_main(launch, &args, boot, hasher, &wiring)
             }));
             if outcome.is_err() {
-                // The default hook already printed the panic.
-                eprintln!("infinityd: cell {i} panicked — fail-stop");
-                std::process::exit(101);
+                // A panic before the cell's loop existed: a later one ended
+                // the process in `cell_main`.
+                exit_panicked(CellId(cell));
             }
         });
         let handle = match spawned {
@@ -1351,6 +1348,9 @@ struct CellLaunch {
     ckpt_issuer: Option<inf_server::CellIssuer>,
     /// This cell's tier-file transport part on a durable boot (ADR-0156 D2).
     part: Option<inf_server::CellPart<inf_server::StdSegmentFile>>,
+    /// The data directory's hold on a durable boot: this cell's ring keeps it
+    /// (ADR-0222 D3).
+    hold: Option<inf_runtime::OwnerHold>,
 }
 
 /// A cell's drained stop: made only at `Drained`, where its transport is
@@ -1364,6 +1364,15 @@ struct CleanStop(());
 fn exit_failed(cell: u16, error: &dyn std::fmt::Display) -> ! {
     eprintln!("infinityd: cell {cell} failed: {error}");
     std::process::exit(1);
+}
+
+/// Ends the process for a cell that panicked: the default hook has printed the
+/// panic. The line is written as far as it can be: a second panic here would
+/// abort, with another status.
+fn exit_panicked(cell: CellId) -> ! {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "infinityd: cell {} panicked — fail-stop", cell.0);
+    std::process::exit(101);
 }
 
 /// A fallible step of `cell_main`: its value, else [`exit_failed`] with its
@@ -1387,7 +1396,7 @@ fn cell_main(
     hasher: KeyHasher,
     wiring: &NodeWiring,
 ) -> CleanStop {
-    let CellLaunch { cell, fabric, wake_fd, cache_permit, ckpt_issuer, part } = launch;
+    let CellLaunch { cell, fabric, wake_fd, cache_permit, ckpt_issuer, part, hold } = launch;
     // Setup-phase narration (M2.5-S01): the 500-cycle storm caught cells
     // stalling BEFORE the first loop iteration ("spawned" forever) — every
     // setup step below publishes its phase so a kernel-side stall names
@@ -1408,7 +1417,7 @@ fn cell_main(
     mark(12); // setup:driver
     let mut driver = or_exit!(
         cell,
-        make_driver(args)
+        make_driver(args, hold)
             .map_err(|e| std::io::Error::new(e.kind(), format!("driver setup (ring create): {e}")))
     );
     // io_uring charges a ring and its registered buffers to the user's one
@@ -1557,16 +1566,14 @@ fn cell_main(
     if let Some(part) = part {
         plane.hold_tier_part(part);
     }
+    let mut recovers = None;
     if let Some((cfg, control)) = durable {
         let issuer = or_exit!(
             cell,
             ckpt_issuer.ok_or("a durable boot minted no checkpoint issuer for this cell")
         );
         or_exit!(cell, plane.set_control(control, issuer));
-        // The bare filesystem is the plane's for the node's life; the
-        // boot-read prefetch rides `cfg.recover.boot_prefetch` inside
-        // `Recovery` and never escapes it (ADR-0109).
-        plane.begin_recovery(StdSegmentFs, &cfg, cell, StdClock::new().now());
+        recovers = Some(cfg);
     }
     // Doorbell wakeups (Linux): peers end this cell's park via eventfd, so
     // the park timeout is a fallback, not the hop-latency ceiling. The park
@@ -1604,6 +1611,21 @@ fn cell_main(
     };
     let mut cell_loop =
         CellLoop::new(driver, StdClock::new(), pool, config, serve_mark, timer_set, executor);
+    // The last of this frame's owners: the kernel may be over the memory of
+    // any of those above it.
+    let _ends = EndsOnPanic::of(CellId(cell), exit_panicked);
+    if let Some(cfg) = recovers {
+        // Recovery takes this loop's own ring, which holds the directory
+        // since before its first request (ADR-0222 D3).
+        let pinned = or_exit!(
+            cell,
+            cell_loop.pinned().ok_or("a durable boot's driver does not hold the data directory")
+        );
+        // The bare filesystem is the plane's for the node's life; the
+        // boot-read prefetch rides `cfg.recover.boot_prefetch` inside
+        // `Recovery` and never escapes it (ADR-0109).
+        plane.begin_recovery(StdSegmentFs, &cfg, cell, StdClock::new().now(), pinned);
+    }
 
     mark(16); // setup:loop — the next publish is drive_recovery's phase 1
     let mut iterations: u64 = 0;
@@ -1652,6 +1674,9 @@ fn cell_main(
                 wiring.drained_cells.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             }
             if wiring.drained_cells.load(std::sync::atomic::Ordering::Acquire) == args.cells.get() {
+                // The next boot's first try finds the directory free, unless a
+                // file write or sync is still in this ring (ADR-0222 D4).
+                cell_loop.release(plane);
                 return CleanStop(());
             }
             // Only a cell still draining takes the deadline, so the line
@@ -1706,17 +1731,32 @@ fn with_uring_selections(args: Args) -> Args {
 }
 
 #[cfg(target_os = "linux")]
-fn make_driver(args: &Args) -> std::io::Result<inf_runtime::UringDriver> {
-    inf_runtime::UringDriver::new(4096, args.uring)
+fn make_driver(
+    args: &Args,
+    hold: Option<inf_runtime::OwnerHold>,
+) -> std::io::Result<inf_runtime::UringDriver> {
+    match hold {
+        Some(hold) => inf_runtime::UringDriver::pinned(4096, args.uring, hold),
+        None => inf_runtime::UringDriver::new(4096, args.uring),
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn make_driver(_args: &Args) -> std::io::Result<inf_runtime::KqueueDriver> {
-    inf_runtime::KqueueDriver::new()
+fn make_driver(
+    _args: &Args,
+    hold: Option<inf_runtime::OwnerHold>,
+) -> std::io::Result<inf_runtime::KqueueDriver> {
+    match hold {
+        Some(hold) => inf_runtime::KqueueDriver::pinned(hold),
+        None => inf_runtime::KqueueDriver::new(),
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn make_driver(_args: &Args) -> std::io::Result<never::NoBackend> {
+fn make_driver(
+    _args: &Args,
+    _hold: Option<inf_runtime::OwnerHold>,
+) -> std::io::Result<never::NoBackend> {
     Err(std::io::Error::other("no backend: build with --features uring on Linux"))
 }
 
@@ -1728,6 +1768,16 @@ mod never {
     use inf_runtime::{BackendDriver, Capabilities, Completion, IoOp, SubmitStats, Wait};
 
     pub struct NoBackend(core::convert::Infallible);
+
+    impl inf_runtime::HoldsRing for NoBackend {
+        fn pin(&self, _: &inf_runtime::LoopSeal) -> Option<&inf_runtime::Pinned> {
+            match self.0 {}
+        }
+
+        fn release_hold(&mut self, _: &inf_runtime::LoopSeal) -> inf_runtime::CellMemory {
+            match self.0 {}
+        }
+    }
 
     impl BackendDriver for NoBackend {
         fn push(&mut self, _: IoOp) {

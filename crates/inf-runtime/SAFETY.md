@@ -97,6 +97,14 @@ formats. The flag outlives every reader (`'static`). The test raises the
 signal at the test process once; the reset disposition then makes a
 second delivery default, which no test performs.
 
+## 1e. The data directory's hold (`hold.rs`, ADR-0222 D1, D6)
+
+Two plain system calls on a descriptor the caller's `File` keeps open for
+the call. `fstatfs` writes a zeroed `statfs` of the frame, whose `f_type`
+alone is read; Linux's alone. `openat` takes a NUL-terminated `&CStr` and
+its variadic mode, and the descriptor it answers is owned once, by the
+`File` returned. Neither keeps a pointer past the call.
+
 ## 2. The waker vtable at a wake bridge (`executor.rs`, ADR-0003 A1)
 
 A standard `Waker` is `Send + Sync`, so the vtable's four functions must be

@@ -459,7 +459,8 @@ impl Rig {
         let issuer = issuers.into_iter().next().expect("one cell's issuer");
         plane.set_control(Arc::clone(&control), issuer).expect("the cell's own issuer");
         let cfg = durable_config(&scenario, &data_dir);
-        plane.begin_recovery(fs.clone(), &cfg, 0, clock.now());
+        let pinned = cell_loop.pinned().expect("the simulator's driver is pinned");
+        plane.begin_recovery(fs.clone(), &cfg, 0, clock.now(), pinned);
         Ok(Rig {
             cell: (cell_loop, plane),
             net,

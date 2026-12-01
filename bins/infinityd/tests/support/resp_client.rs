@@ -1,0 +1,80 @@
+//! One RESP connection of a binary test: a command out, its whole reply in.
+#![allow(dead_code, reason = "test-only: each target uses the calls it needs")]
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+pub fn resp(parts: &[&[u8]]) -> Vec<u8> {
+    let mut wire = format!("*{}\r\n", parts.len()).into_bytes();
+    for p in parts {
+        wire.extend_from_slice(format!("${}\r\n", p.len()).as_bytes());
+        wire.extend_from_slice(p);
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire
+}
+
+/// One connection (`INF.NS USE` is per-connection); `-LOADING` retried.
+pub struct Client(TcpStream);
+
+impl Client {
+    pub fn connect(port: u16) -> Client {
+        let c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+        Client(c)
+    }
+
+    pub fn call(&mut self, parts: &[&[u8]]) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let reply = self.call_once(parts);
+            if !reply.starts_with(b"-LOADING") {
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "still loading after 60 s");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub fn call_once(&mut self, parts: &[&[u8]]) -> Vec<u8> {
+        self.0.write_all(&resp(parts)).expect("write");
+        let mut reply = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            self.0.read_exact(&mut byte).expect("read");
+            reply.push(byte[0]);
+            if reply.ends_with(b"\r\n") {
+                break;
+            }
+        }
+        if reply[0] == b'$' && !reply.starts_with(b"$-1") {
+            let len: usize = std::str::from_utf8(&reply[1..reply.len() - 2])
+                .expect("utf8")
+                .parse()
+                .expect("len");
+            let mut payload = vec![0u8; len + 2];
+            self.0.read_exact(&mut payload).expect("bulk");
+            reply.extend_from_slice(&payload);
+        }
+        reply
+    }
+
+    pub fn ok(&mut self, parts: &[&[u8]]) {
+        let reply = self.call(parts);
+        assert_eq!(reply, b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
+    }
+
+    /// Sets `key`, acknowledged; or the node is gone and it is not.
+    pub fn set_until_gone(&mut self, key: &[u8], value: &[u8]) -> bool {
+        let mut reply = [0u8; 5];
+        let sent = self.0.write_all(&resp(&[b"SET", key, value]));
+        let set = sent.is_ok() && self.0.read_exact(&mut reply).is_ok();
+        assert!(!set || &reply == b"+OK\r\n", "{}", String::from_utf8_lossy(&reply));
+        set
+    }
+
+    pub fn get(&mut self, key: &[u8]) -> String {
+        String::from_utf8_lossy(&self.call(&[b"GET", key])).into_owned()
+    }
+}

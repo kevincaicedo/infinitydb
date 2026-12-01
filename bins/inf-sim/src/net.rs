@@ -14,9 +14,9 @@ use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_log::fs::sim::BarrierKind;
 use inf_runtime::{
-    AcceptFailure, BackendDriver, Capabilities, Completion, CompletionResult, CompletionToken,
-    IoClass, IoOp, RawFd, StableBytes, StableBytesMut, SubmitStats, TokenClass, Wait, WriteBarrier,
-    classify_accept_errno,
+    AcceptFailure, BackendDriver, Capabilities, CellMemory, Completion, CompletionResult,
+    CompletionToken, HoldsRing, IoClass, IoOp, LoopSeal, OwnerHold, Pinned, RawFd, StableBytes,
+    StableBytesMut, SubmitStats, TokenClass, Wait, WriteBarrier, classify_accept_errno,
 };
 use inf_server::SimDisk;
 
@@ -452,6 +452,9 @@ pub(crate) fn drain_violations(nets: &[Rc<RefCell<CellNet>>], violations: &mut V
 /// dead disk completes ops with `EIO`).
 #[derive(Debug)]
 pub struct SimDriver {
+    /// The pin of a driver with no directory (ADR-0222 D3): a killed life's
+    /// writes are the disk's to resolve before the next boot opens a file.
+    pinned: Pinned,
     net: Rc<RefCell<CellNet>>,
     disk: Option<SimDisk>,
     /// Injected clock (M2.5-S14): armed together with a stall-modeled
@@ -591,7 +594,10 @@ impl SimDriver {
     }
 
     pub fn new(net: Rc<RefCell<CellNet>>) -> SimDriver {
+        #[allow(clippy::disallowed_methods, reason = "hold: the simulator has no directory")]
+        let hold = OwnerHold::raw(None);
         SimDriver {
+            pinned: Pinned::over_no_directory(hold).expect("a hold over no directory"),
             net,
             disk: None,
             clock: None,
@@ -1099,6 +1105,18 @@ fn post_with_end(
     }
     if out.len() > posted {
         conn.shared_reaps += 1;
+    }
+}
+
+impl HoldsRing for SimDriver {
+    fn pin(&self, _seal: &LoopSeal) -> Option<&Pinned> {
+        Some(&self.pinned)
+    }
+
+    /// A driver with no directory has nothing to give back; what it deferred
+    /// is touched only by a later call, which a released loop never makes.
+    fn release_hold(&mut self, _seal: &LoopSeal) -> CellMemory {
+        CellMemory::Free
     }
 }
 

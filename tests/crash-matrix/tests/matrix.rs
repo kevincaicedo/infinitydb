@@ -16,10 +16,26 @@
 use std::path::Path;
 
 use crash_matrix::{
-    MatrixRow, assert_model, load_matrix, policy, recover, reference_replay, run_workload, workload,
+    CELL, MatrixRow, Recovered, anchor, assert_model, config, fresh_keyspace, load_matrix, now,
+    policy, reference_replay, run_workload, workload,
 };
+use inf_log::Lsn;
 use inf_log::fs::mem::MemFs;
+use inf_server::open_cell_log;
 use inf_store::FsyncClass;
+
+/// Recovery of `fs` run to its end. Here and not in the library:
+/// `open_cell_log` is built for tests alone (ADR-0222 D3).
+fn recover(fs: &MemFs, class: FsyncClass, segment_bytes: u32) -> Recovered {
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let mut ks = fresh_keyspace(class);
+    let (rotor, stats, unit) =
+        open_cell_log(fs.clone(), &mut ks, CELL, &config(segment_bytes), anchor(), now(), &census)
+            .expect("matrix rows recover; fail-stop rows assert separately");
+    let resume = Lsn::new(rotor.active_segment(), rotor.active_written());
+    let digest = ks.state_digest(now());
+    Recovered { ks, digest, stats, unit, resume }
+}
 
 fn matrix_path() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("m2.toml")

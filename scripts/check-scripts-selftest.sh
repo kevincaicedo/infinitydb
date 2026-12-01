@@ -1235,6 +1235,82 @@ root=$(fixture planted <<<'pub fn t() { let _ = (std::env::args(), std::env::con
 expect green "deny-list: the argument vector and the target constants are not the environment" \
     env INF_CHECK_ROOT="$root" $DENY
 
+# ADR-0222 D3: every spelling of the hold's third-party entries is red in
+# production code, and a denylist-allow marker with a reason admits none.
+for call in 'libc::flock(fd, libc::LOCK_UN)' 'ring.submitter().unregister_files()' \
+    'ring.submitter().register_files_update(0, &[-1])' 'opcode::FilesUpdate::new(p, 1)' \
+    'types::Fixed(0)' 'types::DestinationSlot::auto_target()' 'libc::syscall(427, fd, 3, 0, 0)' \
+    'syscall (call, fd, 3, 0, 0)' 'libc::SYS_io_uring_register'
+do
+    root=$(fixture planted <<<"pub fn t() { let _ = $call; }")
+    expect_red_because "deny-list: the hold's '$call'" \
+        "DENY-LISTED in cell code: crates/fake/src/lib.rs:1:" env INF_CHECK_ROOT="$root" $DENY
+    root=$(fixture planted <<<"pub fn t() { let _ = $call; } // denylist-allow: a fixture reason")
+    expect_red_because "deny-list: a marker does not admit '$call'" \
+        "no denylist-allow marker admits it but one release" env INF_CHECK_ROOT="$root" $DENY
+done
+# Nor is the call made under another name, or with no name at all.
+for line in 'unsafe extern "C" { #[link_name = "syscall"] fn call(number: i64, ...) -> i64; }' \
+    'pub fn t() { unsafe { core::arch::asm!("syscall") } }' \
+    'pub fn t() { unsafe { asm ! ("syscall") } }' 'use core::arch::asm as call;' \
+    'use std::arch::{is_x86_feature_detected, asm};' 'core::arch::global_asm!("call: syscall");' \
+    '#[unsafe(naked)] extern "C" fn t() { naked_asm!("syscall") }'
+do
+    root=$(fixture planted <<<"$line")
+    expect_red_because "deny-list: a call that lint and name miss: $line" \
+        "the data directory hold" env INF_CHECK_ROOT="$root" $DENY
+    root=$(fixture planted <<<"$line // denylist-allow: a fixture reason")
+    expect_red_because "deny-list: a marker does not admit: $line" \
+        "no denylist-allow marker admits it but one release" env INF_CHECK_ROOT="$root" $DENY
+done
+# An import renames a macro of assembly on a line of its own, whatever its path.
+for macro in asm global_asm naked_asm
+do
+    root=$(printf 'use core::arch::{\n    __cpuid, %s as call,\n};\npub fn t() { call!("syscall") }\n' \
+        "$macro" | fixture planted)
+    expect_red_because "deny-list: '$macro' renamed in an import of several lines" \
+        "DENY-LISTED in cell code: crates/fake/src/lib.rs:2:" env INF_CHECK_ROOT="$root" $DENY
+done
+root=$(fixture planted <<<'use core::arch as a; use a::{asm as call};')
+expect_red_because "deny-list: assembly through a renamed module" \
+    "the data directory hold" env INF_CHECK_ROOT="$root" $DENY
+root=$(fixture planted <<<'pub fn t() { let _ = (plasm!(1), arch::plasma(2), asm_diff(3)); }')
+expect green "deny-list: a word that holds asm is no assembly" env INF_CHECK_ROOT="$root" $DENY
+# `Fixed` alone is a table slot's type only where io_uring is named: a braced
+# import of it there is red, another crate's variant of that name is not.
+root=$(fixture planted <<<'use io_uring::{opcode, types::{Fd, Fixed}};')
+expect_red_because "deny-list: the hold's Fixed, imported beside another type" \
+    "the data directory hold" env INF_CHECK_ROOT="$root" $DENY
+root=$(printf '%s\n' 'use io_uring::types::{' '    Fd,' '    Fixed,' '};' | fixture planted)
+expect_red_because "deny-list: the hold's Fixed, imported on a line of its own" \
+    "crates/fake/src/lib.rs:3:" env INF_CHECK_ROOT="$root" $DENY
+root=$(printf '%s\n' "// io_uring is the runtime's alone." \
+    'pub fn t() -> Frames { Frames::Fixed(1) }' | fixture planted)
+expect green "deny-list: a variant named Fixed is not a table slot" env INF_CHECK_ROOT="$root" $DENY
+# The release at a clean stop is one line of one file, whole.
+hold_release() { # the lines of crates/inf-runtime/src/uring.rs, one an argument
+    root=$(fixture planted <<<'pub fn t() {}')
+    mkdir -p "$root/crates/inf-runtime/src"
+    printf '%s\n' "$@" >"$root/crates/inf-runtime/src/uring.rs"
+}
+hold_call='let given_back = self.ring.submitter().unregister_files();'
+hold_line="$hold_call // denylist-allow: clean stop"
+hold_release "    $hold_line"
+expect green "deny-list: the release of the data directory's hold" env INF_CHECK_ROOT="$root" $DENY
+hold_release "    $hold_line" "    $hold_line"
+expect_red_because "deny-list: a second release of the data directory's hold" \
+    "a second release of the data directory hold" env INF_CHECK_ROOT="$root" $DENY
+for line in "$hold_call // denylist-allow" "$hold_call // denylist-allow: another reason" \
+    "$hold_call let _ = libc::syscall(427, 3); // denylist-allow: clean stop" \
+    'other.submitter().unregister_files(); // denylist-allow: clean stop' \
+    's.register_files_update(0, &[-1]); // denylist-allow: clean stop' \
+    's.register_files_update(0, &[-1]); // denylist-allow: not unregister_files'
+do
+    hold_release "$line"
+    expect_red_because "deny-list: not the release's line: $line" \
+        "DENY-LISTED in cell code: crates/inf-runtime/src/uring.rs:1:" env INF_CHECK_ROOT="$root" $DENY
+done
+
 # The same hit inside a test-only module is not cell code.
 IFS= read -r -d '' body <<'EOF' || true
 pub fn ok() {}
@@ -2392,19 +2468,19 @@ ns_reset
 # The ring census.
 ns_put "$P" <<<'fn f() { let _ = inf_runtime::UringDriver::new(config); }'
 expect_red_because "node-spawn: a new file naming UringDriver::new is red, naming its row" \
-    "ring census: $P names UringDriver::new 1 time(s), outside the table; add the row $P|" \
+    "ring census: $P names a ring constructor 1 time(s), outside the table; add the row $P|" \
     ns "$NS_ROOT"
 ns_reset
 printf 'fn more() {\n    driver.register_tier_pool(&mut pool);\n}\n' \
     >>"$NS_ROOT/tests/crash-matrix/tests/fsyncgate.rs"
 expect_red_because "node-spawn: a census row whose count moved is red" \
-    "ring census: tests/crash-matrix/tests/fsyncgate.rs names UringDriver::new 1 time(s) and 1 registration(s), its row 1 and 0" \
+    "ring census: tests/crash-matrix/tests/fsyncgate.rs names a ring constructor 1 time(s) and 1 registration(s), its row 1 and 0" \
     ns "$NS_ROOT"
 ns_reset
 printf 'fn more(config: u32) {\n    let _ = UringDriver::new(config);\n}\n' \
     >>"$NS_ROOT/tests/crash-matrix/tests/fsyncgate.rs"
 expect_red_because "node-spawn: a census row whose ring count moved is red" \
-    "ring census: tests/crash-matrix/tests/fsyncgate.rs names UringDriver::new 2 time(s) and 0 registration(s), its row 1 and 0" \
+    "ring census: tests/crash-matrix/tests/fsyncgate.rs names a ring constructor 2 time(s) and 0 registration(s), its row 1 and 0" \
     ns "$NS_ROOT"
 ns_reset
 printf 'fn census() {}\n' >"$NS_ROOT/tests/crash-matrix/tests/fsyncgate.rs"
@@ -2414,6 +2490,14 @@ ns_reset
 rm -f "$NS_ROOT/tests/crash-matrix/tests/fsyncgate.rs"
 expect_red_because "node-spawn: a census row whose file is gone is red" \
     "ring census: the row tests/crash-matrix/tests/fsyncgate.rs names no scanned file" ns "$NS_ROOT"
+ns_reset
+ns_put "$P" <<<'fn f() { let _ = inf_runtime::UringDriver::pinned(8, config, hold); }'
+expect_red_because "node-spawn: a new file naming UringDriver::pinned is red, naming its row" \
+    "ring census: $P names a ring constructor 1 time(s), outside the table; add the row $P|" \
+    ns "$NS_ROOT"
+ns_reset
+ns_put "$P" <<<'fn f() { let _ = UringDriver::pinned_probe(config); }'
+expect green "node-spawn: the census's second constructor is bounded on its right" ns "$NS_ROOT"
 ns_reset
 ns_put "$P" <<<'fn f() { let _ = FakeUringDriver::new(config); }'
 expect green "node-spawn: the census's constructor is bounded on its left (another type's new)" \
@@ -3749,6 +3833,29 @@ dir=$(canary_fixture canary-package-feature "$failed_line" "$ok_line")
 } >"$dir/cargo"
 echo "inf_canary_fixture crate-test fake/uring,extra test:suite the_row" >"$dir/rows"
 expect green "canaries: a row's package features reach both legs" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+# A row on `bin` runs the unit tests of the package's binary of its own name,
+# in both legs: the stub compiles the test for that target alone.
+dir=$(canary_fixture canary-bin "$failed_line" "$ok_line")
+{
+    echo '#!/usr/bin/env bash'
+    echo 'case " $* " in'
+    echo '  *" -p fake --bin fake "*) ;;'
+    echo '  *) echo "running 0 tests"; exit 0 ;;'
+    echo 'esac'
+    echo 'if [ -n "${RUSTFLAGS:-}" ]; then'
+    echo "$failed_line"
+    echo 'else'
+    echo "$ok_line"
+    echo 'fi'
+} >"$dir/cargo"
+echo "inf_canary_fixture crate-test fake bin the_row" >"$dir/rows"
+expect green "canaries: a row on a binary's unit tests builds that target in both legs" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+echo "inf_canary_fixture crate-test fake lib the_row" >"$dir/rows"
+expect_red_because "canaries: the same row on the library judged nothing" "red: judged nothing on the lane's host: inf_canary_fixture crate-test the_row (no test the_row ran)" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+dir=$(canary_fixture canary-bin-green "$ok_line" "$ok_line")
+echo "inf_canary_fixture crate-test fake bin the_row" >"$dir/rows"
+expect_red_because "canaries: a planted binary whose test stays green is not caught" "NOT CAUGHT: the planted build ran green" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
+dir="$work/canary-package-feature"
 echo "inf_canary_fixture crate-test fake test:suite the_row" >"$dir/rows"
 expect_red_because "canaries: on Linux a row without the test's feature judged nothing" "red: judged nothing on the lane's host: inf_canary_fixture crate-test the_row (no test the_row ran)" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 for token in fake/ 'fake/uring,' fake/,uring fake//uring; do
@@ -3759,7 +3866,7 @@ done
 # table is refused before cargo runs, here a stub that marks any build.
 dir=$(canary_fixture canary-prepass "$failed_line" "$ok_line")
 printf '#!/usr/bin/env bash\n[ "${1:-}" = --version ] || touch "$(dirname "$0")/built"\nexit 0\n' >"$dir/cargo"
-for bad in "inf_canary_b crate-test fake lab the_row" "inf_canary_b crate-test fake test: the_row" "inf_canary_b fake-scenario" "inf_canary_b loom fake the_row"; do
+for bad in "inf_canary_b crate-test fake lab the_row" "inf_canary_b crate-test fake bin: the_row" "inf_canary_b crate-test fake bin:fake the_row" "inf_canary_b crate-test fake test: the_row" "inf_canary_b fake-scenario" "inf_canary_b loom fake the_row"; do
     printf '%s\n' "inf_canary_a crate-test fake test:suite the_row" "$bad" >"$dir/rows"
     expect_red_because "canaries: the row '$bad' is refused before the first build" "malformed row: $bad" env INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" $CANARY
 done
@@ -6992,11 +7099,11 @@ mkdir -p "$LS_GATE/crates"
 tree_copy "$SCRIPT_DIR" "$LS_GATE/scripts"
 cp rust-toolchain.toml clippy.toml "$LS_GATE/"
 # The probe's slot plants depend on the engine's inf-foundation (ADR-0144
-# A2), its listing plants on inf-log (ADR-0202 D7) and its meter plants on
-# inf-doc (ADR-0217 D6): the gate copy resolves them under its own root, with
-# a workspace whose members are those crates and their own (each manifest
-# inherits from the workspace).
-for ls_crate in inf-foundation inf-simd inf-log inf-alloc inf-doc; do
+# A2), its listing plants on inf-log (ADR-0202 D7), its meter plants on
+# inf-doc (ADR-0217 D6) and its hold plants on inf-runtime (ADR-0222 D3): the
+# gate copy resolves them under its own root, with a workspace whose members
+# are those crates and their own (each manifest inherits from the workspace).
+for ls_crate in inf-foundation inf-simd inf-log inf-alloc inf-doc inf-runtime; do
     tree_copy "crates/$ls_crate" "$LS_GATE/crates/$ls_crate"
     rm -rf "$LS_GATE/crates/$ls_crate/fuzz"
 done
@@ -7242,6 +7349,33 @@ ls_case green "boot statement over a meter fixture" 'pub fn f() {
 }'
 ls_api_diag inf_doc::path::EntryMeter::replay 2
 expect red "lint-scopes: a boot allow cannot hide a meter start" ls_api_run
+# ADR-0222 D3: what makes a data directory's hold, or drops one, is allowed
+# only under `hold:`, `hold:` admits no other API, and no class admits a type.
+ls_case green "hold statement fixture" 'pub fn f() {
+    #[allow(clippy::disallowed_methods, reason = "hold: whose")]
+    let _ = raw(None);
+}'
+for hold_path in std::fs::File::unlock inf_runtime::OwnerHold::raw libc::flock libc::syscall \
+    io_uring::Submitter::unregister_files io_uring::Submitter::register_files_update; do
+    ls_api_diag "$hold_path" 2
+    expect green "lint-scopes: $hold_path under hold" ls_api_run
+done
+ls_api_diag std::fs::File::try_lock 2
+expect red "lint-scopes: a hold allow cannot hide a filesystem call" ls_api_run
+for hold_class in boot: fs-seam: control-thread:; do
+    ls_case green "$hold_class statement over a hold fixture" "pub fn f() {
+    #[allow(clippy::disallowed_methods, reason = \"$hold_class a hold\")]
+    let _ = raw(None);
+}"
+    ls_api_diag std::fs::File::unlock 2
+    expect red "lint-scopes: a $hold_class allow cannot hide an unlock" ls_api_run
+    ls_api_diag inf_runtime::OwnerHold::raw 2
+    expect red "lint-scopes: a $hold_class allow cannot hide a hold's making" ls_api_run
+done
+ls_case red "a hold allow of a type" 'pub fn f() {
+    #[allow(clippy::disallowed_types, reason = "hold: whose")]
+    let _ = Fixed(0);
+}'
 # ADR-0217 D8: a raw-tier read is allowed only under `raw:`, on a statement, a
 # function or a declared module, and `raw:` admits no other API.
 ls_case green "raw function fixture" '#[allow(clippy::disallowed_methods, reason = "raw: one pass a command")]
@@ -8592,6 +8726,60 @@ sed 's|path = "inf_log::write_manifest"|path = "inf_log::write_manifestx"|' \
 expect_red_because "lint-scopes: a MANIFEST entry that does not resolve is red" \
     'unresolved config entry: `inf_log::write_manifestx`' \
     ls_probe "$work/probe-manifest-misspelled"
+}
+
+# ADR-0222 D3: the two entries of the hold's family a probe can name planted,
+# and its six of third-party crates resolved-only, through inf-runtime.
+group_lint_scopes_probe_hold() {
+ls_setup
+root=$(ls_root ls-probe)
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-hold-unplanted"
+sed -i.bak '/pub fn made/,/^}/d' "$work/probe-hold-unplanted/src/holds.rs"
+expect_red_because "lint-scopes: a hold's raw constructor without a plant is red" \
+    "config path inf_runtime::OwnerHold::raw has no exact-path plant" ls_probe "$work/probe-hold-unplanted"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-hold-unlocked"
+grep -v 'path = "std::fs::File::unlock"' clippy.toml >"$work/probe-hold-unlocked/clippy.toml"
+expect_red_because "lint-scopes: an unlock whose entry is gone draws nothing" \
+    "did NOT draw clippy::disallowed_methods std::fs::File::unlock" ls_probe "$work/probe-hold-unlocked"
+expect_output "lint-scopes: ... and the census of 5 is red" \
+    "config needs 6 distinct directory hold disallowed-methods, found 5" ls_probe "$work/probe-hold-unlocked"
+}
+
+# Every third-party entry is misspelled at once: each is refused by name.
+group_lint_scopes_probe_hold_resolved() {
+ls_setup
+root=$(ls_root ls-probe)
+HOLD_SEVEN="libc::flock libc::syscall io_uring::Submitter::unregister_files io_uring::Submitter::register_files_update
+io_uring::opcode::FilesUpdate io_uring::types::Fixed io_uring::types::DestinationSlot"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-hold-misspelled"
+cp clippy.toml "$work/probe-hold-misspelled/clippy.toml"
+for path in $HOLD_SEVEN; do
+    sed -i.bak "s|path = \"$path\"|path = \"${path}x\"|" "$work/probe-hold-misspelled/clippy.toml"
+done
+if ls_probe "$work/probe-hold-misspelled" >"$work/hold-misspelled.out" 2>&1; then hold_rc=0; else hold_rc=$?; fi
+expect red "lint-scopes: the hold's third-party entries misspelled" test "$hold_rc" -eq 0
+hold_said() { cat "$work/hold-misspelled.out"; return "$hold_rc"; }
+for path in $HOLD_SEVEN; do
+    expect_red_because "lint-scopes: $path, which does not resolve, is red" \
+        "unresolved config entry: .${path}x" hold_said
+    expect_red_because "lint-scopes: ... and its own entry is missing" \
+        "resolved-only path $path has no config entry" hold_said
+done
+}
+
+group_lint_scopes_probe_hold_listed() {
+ls_setup
+root=$(ls_root ls-probe)
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-hold-seventh"
+awk '{ print } /path = "io_uring::types::Fixed"/ { print "    { path = \"io_uring::types::Fd\", reason = \"an eighth\" }," }' \
+    clippy.toml >"$work/probe-hold-seventh/clippy.toml"
+expect_red_because "lint-scopes: an eighth third-party entry of the hold, which has no plant, is red" \
+    "config needs 3 distinct directory hold disallowed-types, found 4" ls_probe "$work/probe-hold-seventh"
+tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-hold-planted"
+sed -i.bak 's|PLANT clippy::disallowed_methods std::fs::File::unlock$|PLANT clippy::disallowed_methods libc::flock|' \
+    "$work/probe-hold-planted/src/holds.rs"
+expect_red_because "lint-scopes: a plant naming a third-party entry of the hold is red" \
+    "plant path libc::flock names a resolved-only entry" ls_probe "$work/probe-hold-planted"
 }
 
 ls_arch_probe() { # <name> <entry fields>: the production config plus one entry
@@ -11683,7 +11871,8 @@ nc_n=0
 # nc_tree: a fresh fixture workspace in NC_DIR, green as built. Package fx has
 # two test targets that both include tests/support/mod.rs; package fxd has a
 # binary and two test targets, one run alone as a whole, its marker below an
-# inner attribute that spans lines, the other holding a long test.
+# inner attribute that spans lines, the other holding a long test. Package
+# inf-runtime's library holds the counted reads of a file system's type.
 nc_tree() {
     nc_n=$((nc_n + 1))
     NC_DIR="$NCW/w$nc_n"
@@ -11692,7 +11881,9 @@ nc_tree() {
         "$NC_DIR/crates/fx/tests/support" "$NC_DIR/bins/fxd/src" "$NC_DIR/bins/fxd/tests"
     git -C "$NC_DIR" init -q
     cp rust-toolchain.toml "$NC_DIR/"
-    printf '[workspace]\nmembers = ["crates/fx", "bins/fxd"]\nresolver = "2"\n' >"$NC_DIR/Cargo.toml"
+    printf '[workspace]\nmembers = ["crates/fx", "bins/fxd", "crates/inf-runtime"]\nresolver = "2"\n' \
+        >"$NC_DIR/Cargo.toml"
+    nc_typed
     printf '[package]\nname = "fx"\nversion = "0.0.0"\nedition = "2021"\n' >"$NC_DIR/crates/fx/Cargo.toml"
     printf '[package]\nname = "fxd"\nversion = "0.0.0"\nedition = "2021"\n' >"$NC_DIR/bins/fxd/Cargo.toml"
     : >"$NC_DIR/crates/fx/src/lib.rs"
@@ -11795,6 +11986,16 @@ jobs:
       - run: cargo nextest run --workspace
 EOF
 }
+# nc_typed: the library that asks for a file system's type, its source ending in $1.
+nc_typed() {
+    mkdir -p "$NC_DIR/crates/inf-runtime/src" "$NC_DIR/crates/inf-runtime/tests"
+    printf '[package]\nname = "inf-runtime"\nversion = "0.0.0"\nedition = "2021"\n' \
+        >"$NC_DIR/crates/inf-runtime/Cargo.toml"
+    echo 'pub mod hold;' >"$NC_DIR/crates/inf-runtime/src/lib.rs"
+    printf 'let read: libc::statfs;\nlibc::fstatfs(fd, &mut read);\n%s' "${1:-}" \
+        >"$NC_DIR/crates/inf-runtime/src/hold.rs"
+    echo '#[test] fn t() {}' >"$NC_DIR/crates/inf-runtime/tests/t.rs"
+}
 # nc_sub <file> <old> <new>: every <old> in the file replaced; one must be there.
 nc_sub() {
     python3 -I -c '
@@ -11811,7 +12012,7 @@ NC_LONG=$'[[profile.default.overrides]]\nfilter = \'binary_id(fxd::tiered) & tes
 nc_tree
 expect green "nextest-config: the fixture workspace is green" ncfg "$NC_DIR"
 expect_output "nextest-config: the OK line counts each rule's population" \
-    "nextest-config OK: nextest-version 0.9.150; 1 groups of one thread (serial), 1 group overrides at priority 50; 2 run alone at priority 100, first (fx::a/a_alone, fxd::boot); 1 long, each at its marker's seconds, 49 at most; 2 static locks, 1 grouped and 1 in-process; 2 test files name MEM-BUDGET, 1 state TAIL-STALL-TIMEOUT and 1 carry nextest-stall-default; no free-space read in 5 integration-test files and 1 library files they link; 1 cargo-nextest installs in CI at 0.9.150, each --locked, one in each of the 1 jobs that run it; [0-9]* .rs files of 6 test binaries read" \
+    "nextest-config OK: nextest-version 0.9.150; 1 groups of one thread (serial), 1 group overrides at priority 50; 2 run alone at priority 100, first (fx::a/a_alone, fxd::boot); 1 long, each at its marker's seconds, 49 at most; 2 static locks, 1 grouped and 1 in-process; 2 test files name MEM-BUDGET, 1 state TAIL-STALL-TIMEOUT and 1 carry nextest-stall-default; no free-space read in 6 integration-test files and 3 library files they link; 1 cargo-nextest installs in CI at 0.9.150, each --locked, one in each of the 1 jobs that run it; [0-9]* .rs files of 8 test binaries read" \
     ncfg "$NC_DIR"
 # The config holds its listed keys only, in their listed shapes.
 nc_tree
@@ -12227,6 +12428,21 @@ printf '// nextest-alone: 2 s. A test no binary compiles.\n#[test]\nfn lost() {}
     >"$NC_DIR/crates/fx/tests/orphan/lost.rs"
 expect_red_because "nextest-config: a run-alone marker in a file no binary compiles is red" \
     "lost.rs:1: a .nextest-alone:. marker in a file no test binary compiles" ncfg "$NC_DIR"
+nc_tree
+expect green "nextest-config: a library's counted reads of a file system's type are green" \
+    ncfg "$NC_DIR"
+: >"$NC_DIR/crates/inf-runtime/src/lib.rs"
+rm -f "$NC_DIR/crates/inf-runtime/src/hold.rs"
+expect_red_because "nextest-config: a row of type reads for no file a test links is red (canary)" \
+    "hold.rs: a row of TYPE_READS names it, and no integration test links" ncfg "$NC_DIR"
+nc_tree
+nc_typed $'libc::statfs(path, &mut read);\n'
+expect_red_because "nextest-config: one read of a file system past its row is red (canary)" \
+    "hold.rs: 3 line(s) name .statfs., and its row of TYPE_READS says 2" ncfg "$NC_DIR"
+nc_tree
+nc_typed $'read.f_bfree\n'
+expect_red_because "nextest-config: free space in a file that may read a type is red" \
+    "hold.rs:3: reads .f_bfree. in a library integration tests link" ncfg "$NC_DIR"
 for nc_word in statfs f_bavail f_bfree; do
     nc_tree
     printf 'fn free() -> &'"'"'static str { "%s" }\n' "$nc_word" >>"$NC_DIR/crates/fx/tests/b.rs"

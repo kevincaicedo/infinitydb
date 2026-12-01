@@ -41,8 +41,25 @@ for file in sorted(src.parent.glob("*.rs")):
             controls.add(at)
 
 
+# ADR-0222 D3: what drops a data directory's lock, makes a hold, or drops or
+# frees a ring's entry of it. The seven of third-party crates are planted by
+# nothing here, since the probe names no third-party crate: the shape of
+# ADR-0209 A1 (a deviation from ADR-0106 D7.5), each in the config and
+# resolving through inf-runtime's `uring`, its spelling read by the deny-list
+# grep. A seventh `io_uring::` entry has no plant, so it is red as any other.
+HOLD_THIRD_PARTY = {"libc::flock", "libc::syscall", "io_uring::Submitter::unregister_files",
+                    "io_uring::Submitter::register_files_update", "io_uring::opcode::FilesUpdate",
+                    "io_uring::types::Fixed", "io_uring::types::DestinationSlot"}
+
+
+def hold(path):
+    return (path in HOLD_THIRD_PARTY or path == "std::fs::File::unlock"
+            or path.startswith(("io_uring::", "inf_runtime::OwnerHold::")))
+
+
 def filesystem(path):
-    return path.startswith(("std::fs::", "std::path::Path::", "std::os::unix::fs::"))
+    return (path.startswith(("std::fs::", "std::path::Path::", "std::os::unix::fs::"))
+            and not hold(path))
 
 
 def container(path):
@@ -77,7 +94,7 @@ def listing(path):
 # of inf-doc's raw tier (D8), all crate-private: check-raw-tier.sh holds that
 # list, so the census below counts none of it.
 RESOLVED_ONLY = {"libc::getenv", "libc::setenv", "libc::unsetenv", "libc::putenv",
-                 "inf_doc::path::EntryMeter::scratch"}
+                 "inf_doc::path::EntryMeter::scratch", *HOLD_THIRD_PARTY}
 
 
 def meter(path):
@@ -105,14 +122,17 @@ for key in ("disallowed-methods", "disallowed-types", "await-holding-invalid-typ
 # each lands with its own plant (the lint-scopes gate requires the entry for
 # every public type of `bounded` with a lifetime parameter). A whole
 # directory listing is an `inf_log::` method of its own family (ADR-0202 D7),
-# a write of a MANIFEST one of another (ADR-0221 D5), and a start of the entry
-# meter an `EntryMeter` method of its (ADR-0217 D6).
+# a write of a MANIFEST one of another (ADR-0221 D5), a start of the entry
+# meter an `EntryMeter` method of its (ADR-0217 D6), and what drops or makes a
+# data directory's hold a family over three crates (ADR-0222 D3).
 CENSUS = (("disallowed-methods", "disallowed_methods", filesystem, "filesystem", 37),
           ("disallowed-methods", "disallowed_methods", listing, "listing", 3),
           ("disallowed-methods", "disallowed_methods", manifest, "manifest", 2),
           ("disallowed-methods", "disallowed_methods", environment, "environment", 12),
           ("disallowed-methods", "disallowed_methods", meter, "entry meter", 4),
+          ("disallowed-methods", "disallowed_methods", hold, "directory hold", 6),
           ("disallowed-types", "disallowed_types", filesystem, "filesystem", 5),
+          ("disallowed-types", "disallowed_types", hold, "directory hold", 3),
           ("disallowed-types", "disallowed_types", container, "container", 3),
           ("await-holding-invalid-types", "await_holding_invalid_type", slot, "slot type", 11))
 for key, lint, family, label, count in CENSUS:
@@ -124,13 +144,18 @@ for key, lint, family, label, count in CENSUS:
     unstable = {p for p in UNSTABLE if family(p)} if lint == "disallowed_methods" else set()
     for path in sorted(unstable - set(paths)):
         errors.append(f"unstable path {path} has no config entry")
-    resolved_only = {p for p in RESOLVED_ONLY if family(p)}
+    wanted = {p for p in RESOLVED_ONLY if family(p)}
+    # `hold` is of methods and of types: each census row owns its own kind,
+    # a type by its upper-case name.
+    if family is hold:
+        wanted = {p for p in wanted if p.rsplit("::", 1)[1][0].isupper() == (key == "disallowed-types")}
+    resolved_only = wanted
     for path in sorted(resolved_only - set(paths)):
         errors.append(f"resolved-only path {path} has no config entry")
     for path in sorted(witnesses & resolved_only):
-        errors.append(f"plant path {path} names a resolved-only entry: libc's four take no plant "
-                      "in a probe that names no third-party crate (ADR-0209 A1), nor does a "
-                      "crate-private method")
+        errors.append(f"plant path {path} names a resolved-only entry: libc's four and the hold's seven "
+                      "third-party entries take no plant in a probe that names no third-party crate "
+                      "(ADR-0209 A1), nor does a crate-private method")
     for path in sorted(set(paths) - witnesses - unstable - resolved_only):
         errors.append(f"config path {path} has no exact-path plant")
     for path in sorted(witnesses - set(paths)):
@@ -192,9 +217,9 @@ for at, codes in sorted(seen.items()):
 # nine decoder/enum, 41 stable APIs, two alias/UFCS bypasses, 11 containers,
 # 11 slot types across an await, three discarded publishes, three whole
 # listings, two writes of a MANIFEST, eight std::env functions and two of their
-# bypasses, three entry meter starts
-if len(plants) < 95:
-    errors.append(f"{len(plants)} plants; expected at least 95")
+# bypasses, three entry meter starts, two of the data directory's hold
+if len(plants) < 97:
+    errors.append(f"{len(plants)} plants; expected at least 97")
 if messages == 0:
     errors.append("clippy produced no diagnostics; the probe did not run")
 
@@ -268,7 +293,8 @@ if errors:
 print(f"lint-scopes probe OK: {len(plants)} exact lint/path plants, "
       f"{len(controls)} clean controls; 36 stable filesystem methods, three whole listings, two "
       "MANIFEST writes, three entry meter starts (scratch resolved-only), eight "
-      f"std::env functions (four libc environment entries resolved-only), five filesystem types, "
+      f"std::env functions (four libc environment entries resolved-only), two of a directory hold's "
+      f"(its seven third-party entries resolved-only), five filesystem types, "
       f"three containers and 11 slot types across an await covered{disclosed}")
 print("lint-scopes unstable probe OK: 1/1 pinned-stable refusal (E0658 fs_set_times); "
       "all 37 filesystem method bans retained")

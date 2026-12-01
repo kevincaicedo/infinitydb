@@ -43,7 +43,7 @@ use inf_log::{
     MutationEffect, NsId, RecordView, SegmentConfig, SegmentId, SegmentReader, SegmentRotor,
     StagingConfig, StagingRing, create_cell_dirs, scan_log_dir, write_manifest,
 };
-use inf_server::{DurableConfig, RecoverStats, RecoveredManifest, open_cell_log};
+use inf_server::{DurableConfig, RecoverStats, RecoveredManifest};
 use inf_store::{FsyncClass, Keyspace, NsMode, NsSpec, StateDigest, StoreConfig, WallAnchor};
 
 pub const NS: NsId = NsId(16);
@@ -641,26 +641,14 @@ pub fn reference_replay(fs: &MemFs, class: FsyncClass) -> StateDigest {
     ks.state_digest(now())
 }
 
-/// Recovery under the real boot path; returns the recovered keyspace and
-/// its digest + typed outcome + the resolved recovery unit.
+/// Recovery under the real boot path: the recovered keyspace and its digest,
+/// the typed outcome and the resolved recovery unit.
 pub struct Recovered {
     pub ks: Keyspace,
     pub digest: StateDigest,
     pub stats: RecoverStats,
     pub unit: Option<RecoveredManifest>,
     pub resume: Lsn,
-}
-
-#[must_use]
-pub fn recover(fs: &MemFs, class: FsyncClass, segment_bytes: u32) -> Recovered {
-    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = fresh_keyspace(class);
-    let (rotor, stats, unit) =
-        open_cell_log(fs.clone(), &mut ks, CELL, &config(segment_bytes), anchor(), now(), &census)
-            .expect("matrix rows recover; fail-stop rows assert separately");
-    let resume = Lsn::new(rotor.active_segment(), rotor.active_written());
-    let digest = ks.state_digest(now());
-    Recovered { ks, digest, stats, unit, resume }
 }
 
 /// Key-for-key surviving-state check: every model entry recovers to its

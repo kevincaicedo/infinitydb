@@ -244,6 +244,8 @@ struct NodeExtras {
     store: StoreConfig,
     log: Option<ExecLog>,
     maxclients: Option<u32>,
+    /// The directory each ring holds, where it is not the log's.
+    held: Option<std::path::PathBuf>,
 }
 
 /// One command a cell executed, as its observer saw it: the cell, the cell a
@@ -419,7 +421,7 @@ impl Node {
             None,
             None,
             Vec::new(),
-            NodeExtras { store, log: Some(Arc::clone(&log)), maxclients: None },
+            NodeExtras { store, log: Some(Arc::clone(&log)), ..NodeExtras::default() },
         );
         (node, log)
     }
@@ -466,21 +468,54 @@ impl Node {
             throttle_bytes_per_sec: Some(u64::MAX),
             ..Default::default()
         };
-        let mut node = Node::start_full(
-            cells,
+        Node::start_full(cells, Some(dir.to_path_buf()), CkptTrigger::Manual, recover, Vec::new())
+            .ready_or_refusal()
+    }
+
+    /// A durable node of one cell over `dir` whose ring holds `held`, or the
+    /// refusal it ended its boot with.
+    fn start_durable_over_the_hold_of(
+        dir: &std::path::Path,
+        held: &std::path::Path,
+    ) -> Result<Node, String> {
+        // A throttled start returns before its recovery ends, so the refusal is
+        // read and not panicked over.
+        let recover = inf_server::RecoverConfig {
+            throttle_bytes_per_sec: Some(u64::MAX),
+            ..Default::default()
+        };
+        Node::start_cfg_default(
+            1,
             Some(dir.to_path_buf()),
             CkptTrigger::Manual,
             recover,
             Vec::new(),
-        );
-        let control = Arc::clone(node.control.as_ref().expect("a durable node"));
+            true,
+            true,
+            true,
+            None,
+            inf_log::SegmentIoMode::Buffered,
+            None,
+            inf_server::DeviceConfig::default(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            NodeExtras { held: Some(held.to_path_buf()), ..NodeExtras::default() },
+        )
+        .ready_or_refusal()
+    }
+
+    /// The node, every cell of it recovered, or the refusal it ended with.
+    fn ready_or_refusal(mut self) -> Result<Node, String> {
+        let control = Arc::clone(self.control.as_ref().expect("a durable node"));
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if control.recovery_board().all_ready() {
-                return Ok(node);
+                return Ok(self);
             }
-            if let Some(refusal) = node.handles.join_finished() {
-                node.stop();
+            if let Some(refusal) = self.handles.join_finished() {
+                self.stop();
                 return Err(refusal);
             }
             assert!(Instant::now() < deadline, "recovery did not finish in 60 s");
@@ -915,6 +950,11 @@ impl Node {
             }
             None => (None, None, Vec::new(), Vec::new()),
         };
+        // One hold for the node, as its boot's: each cell's ring keeps it.
+        let hold = boot.as_ref().map(|(dir, ..)| {
+            let held = extras.held.as_deref().unwrap_or(dir);
+            inf_server::hold_for_test(held).expect("hold")
+        });
         let mut handles = Vec::new();
         let clock_gates: Vec<Arc<ClockGate>> =
             (0..cells).map(|_| Arc::new(ClockGate::new())).collect();
@@ -929,6 +969,7 @@ impl Node {
             let stop_phases = Arc::clone(&stop_phases);
             let stop_holds = Arc::clone(&stop_holds);
             let boot = boot.clone();
+            let hold = hold.clone();
             let issuer = cell_issuers.get_mut(i).and_then(Option::take);
             let part = cell_parts.get_mut(i).and_then(Option::take);
             let faults = faults.clone();
@@ -954,9 +995,12 @@ impl Node {
                 // op consumes, and its pinned pages would hold most of an
                 // 8 MiB RLIMIT_MEMLOCK, so a sibling test node's ring
                 // creation fails with ENOMEM. The rings alone fit.
-                let driver =
-                    UringDriver::new(256, inf_runtime::UringConfig::from_lookup(std::env::var_os))
-                        .expect("uring");
+                let selections = inf_runtime::UringConfig::from_lookup(std::env::var_os);
+                let driver = match hold {
+                    Some(hold) => UringDriver::pinned(256, selections, hold),
+                    None => UringDriver::new(256, selections),
+                }
+                .expect("uring");
                 let mut config = inf_server::ConfigStore::default();
                 if let Some(maxclients) = extras.maxclients {
                     let cells = inf_foundation::CellCount::new(cells).expect("a node's cells");
@@ -1024,17 +1068,13 @@ impl Node {
                 plane.set_fabric_apply_prefetch(apply_prefetch);
                 plane.set_parse_batch_prefetch(parse_prefetch);
                 plane.set_deasync_dispatch(deasync_dispatch);
+                let mut recovers = None;
                 if let Some((cfg, control)) = durable {
                     // Loop-resident recovery (M2-S15): the cell serves
                     // -LOADING while MAINTAIN replays its log.
                     let issuer = issuer.expect("one checkpoint issuer per cell");
                     plane.set_control(control, issuer).expect("the issuer of this cell");
-                    plane.begin_recovery(
-                        inf_server::StdSegmentFs,
-                        &cfg,
-                        i as u16,
-                        StdClock::new().now(),
-                    );
+                    recovers = Some(cfg);
                 }
                 let config = LoopConfig {
                     park_default: inf_runtime::ParkCeiling::new(Duration::from_millis(5))
@@ -1047,6 +1087,15 @@ impl Node {
                 };
                 let mut cell_loop =
                     CellLoop::new(driver, clock, pool, config, serve_mark, timer_set, executor);
+                if let Some(cfg) = recovers {
+                    plane.begin_recovery(
+                        inf_server::StdSegmentFs,
+                        &cfg,
+                        i as u16,
+                        StdClock::new().now(),
+                        cell_loop.pinned().expect("a durable node's ring is pinned"),
+                    );
+                }
                 let (mut counted_quiet, mut counted) = (false, false);
                 let mut at_default = NsNames::new();
                 while !stop.load(Ordering::Relaxed) {
@@ -2643,6 +2692,23 @@ fn namespace_bound_scan_covers_durable_and_tiered_namespaces() {
     }
     node.stop();
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A cell recovers the directory its ring holds and no other (ADR-0222 D3): the
+/// boot asks before its first read, so it makes nothing of either, and the
+/// refusal names both.
+#[test]
+fn a_ring_over_another_directory_than_the_logs_refuses_the_boot() {
+    let (dir, held) = (temp_data_dir("not-held"), temp_data_dir("held-instead"));
+    let refused = Node::start_durable_over_the_hold_of(&dir, &held);
+    let refusal = refused.map(Node::stop).expect_err("the boot is refused");
+    let holds = format!("the cell's ring holds {}", held.display());
+    assert!(refusal.contains(&holds), "{refusal}");
+    assert!(refusal.contains(&dir.display().to_string()), "{refusal}");
+    assert!(!dir.join("shard-0").exists(), "the log was opened: {refusal}");
+    assert_eq!(std::fs::read_dir(&held).expect("the other directory").count(), 0);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&held).ok();
 }
 
 /// `INF.NS CREATE … MODE durable` goes live: create → USE → write → read,
