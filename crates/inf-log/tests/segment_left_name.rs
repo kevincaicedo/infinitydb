@@ -180,6 +180,36 @@ fn a_refused_directory_handle_takes_the_fresh_name_back() {
     assert!(barrier.is_some());
 }
 
+/// The kernel refuses `O_DIRECT` once it has made the name. Linux's message
+/// queues are the file system here that refuses it: each direct creation there
+/// takes its name back.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_direct_open_takes_the_name_back() {
+    use inf_log::{SegmentIoMode, TierIoMode};
+    let path = PathBuf::from(format!("/dev/mqueue/inf-left-name-{}", std::process::id()));
+    if let Err(err) = StdSegmentFs.create_meta(&path) {
+        eprintln!("not run: no message-queue file system to create on: {err}");
+        return;
+    }
+    let refused = StdSegmentFs.open_segment_append(&path, SegmentIoMode::Direct);
+    StdSegmentFs.remove_file(&path).expect("the probe");
+    let refused = refused.expect_err("VACUOUS refused-open: message queues take O_DIRECT");
+    assert_eq!(refused.raw_os_error(), Some(libc::EINVAL), "{refused}");
+    type Create = fn(&StdSegmentFs, &Path) -> io::Result<<StdSegmentFs as SegmentFs>::File>;
+    let creations: [(&str, Create); 3] = [
+        ("segment", |fs, path| fs.create_segment_direct(path, 4096)),
+        ("tier", |fs, path| fs.create_tier(path, TierIoMode::Direct)),
+        ("checkpoint", |fs, path| fs.create_meta_direct(path)),
+    ];
+    for (name, create) in creations {
+        let err = create(&StdSegmentFs, &path).expect_err("refused");
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "{name}: {err}");
+        let left = StdSegmentFs.remove_file(&path);
+        assert!(left.is_err(), "{name}: the refused open left its name");
+    }
+}
+
 /// The std creations, a later step of each refused (`set_len` past `i64::MAX`):
 /// no name is left, and the same name is then made.
 #[test]
@@ -200,6 +230,7 @@ fn a_std_creation_that_fails_past_its_name_takes_it_back() {
             Ok(_) => true,
             Err(err) => {
                 assert_eq!(name, "direct", "{err}");
+                assert!(StdSegmentFs.open_read(&path).is_err(), "{name}: the refused open's name");
                 false
             }
         };

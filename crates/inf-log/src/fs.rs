@@ -754,12 +754,7 @@ impl SegmentFs for StdSegmentFs {
             SegmentIoMode::Buffered => self.open_write(path),
             #[cfg(target_os = "linux")]
             SegmentIoMode::Direct => {
-                use std::os::unix::fs::OpenOptionsExt;
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(path)?;
+                let file = open_existing(path, libc::O_DIRECT)?;
                 verify_o_direct(&file, path)?;
                 Ok(StdSegmentFile(file))
             }
@@ -794,12 +789,7 @@ impl SegmentFs for StdSegmentFs {
             TierIoMode::Buffered => self.open_write(path),
             #[cfg(target_os = "linux")]
             TierIoMode::Direct => {
-                use std::os::unix::fs::OpenOptionsExt;
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(path)?;
+                let file = open_existing(path, libc::O_DIRECT)?;
                 verify_o_direct(&file, path)?;
                 Ok(StdSegmentFile(file))
             }
@@ -843,7 +833,7 @@ impl SegmentFs for StdSegmentFs {
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
     fn open_write(&self, path: &Path) -> io::Result<Self::File> {
-        Ok(StdSegmentFile(std::fs::OpenOptions::new().read(true).write(true).open(path)?))
+        Ok(StdSegmentFile(open_existing(path, 0)?))
     }
 
     #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
@@ -862,27 +852,39 @@ impl SegmentFs for StdSegmentFs {
     }
 }
 
-/// Creates `path`, which must not exist, with the open flags `flags`, and
+/// Opens `path`, which exists, for reading and writing under the open flags
+/// `flags`.
+#[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
+fn open_existing(path: &Path, flags: i32) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, flags);
+    #[cfg(not(unix))]
+    let _ = flags;
+    options.open(path)
+}
+
+/// Creates `path`, which must not exist, opens it under the flags `flags` and
 /// runs the creation's later steps on it. A step that fails takes the name
 /// back, so a creation that answers an error leaves no file: a later one of
 /// the same name would be refused by its own residue. Where the name cannot
 /// be taken back the step's error still stands, and the caller owns what is
 /// there.
+///
+/// The flags are a later step's: a file system that refuses `O_DIRECT` makes
+/// the name first and answers `EINVAL` after it, which beside `O_CREAT` does
+/// not say whose the name is. The exclusive creation without it does.
 #[allow(clippy::disallowed_types, reason = "fs-seam: injected SegmentFs real backend")]
 fn create_exclusive(
     path: &Path,
     flags: i32,
     steps: impl FnOnce(&std::fs::File) -> io::Result<()>,
 ) -> io::Result<StdSegmentFile> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, flags);
-    #[cfg(not(unix))]
-    let _ = flags;
-    let file = options.open(path)?;
-    match steps(&file) {
-        Ok(()) => Ok(StdSegmentFile(file)),
+    let made = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+    let opened = if flags == 0 { Ok(made) } else { open_existing(path, flags) };
+    match opened.and_then(|file| steps(&file).map(|()| file)) {
+        Ok(file) => Ok(StdSegmentFile(file)),
         Err(err) => {
             #[allow(
                 clippy::disallowed_methods,
@@ -1361,10 +1363,10 @@ pub mod mem {
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, reason = "test-only: a real filesystem fixture")]
-mod owned_fd_tests {
+mod std_tests {
     use std::os::fd::AsRawFd as _;
 
-    use super::{SegmentFile as _, SegmentFs as _, StdSegmentFs, TierIoMode};
+    use super::{SegmentFile as _, SegmentFs as _, StdSegmentFs, TierIoMode, create_exclusive};
 
     /// The handle's own descriptor moves out whole: the same number, still
     /// open, now the new owner's to close.
@@ -1379,6 +1381,20 @@ mod owned_fd_tests {
         let fd = file.into_owned_fd();
         assert_eq!(fd.as_raw_fd(), number, "the same descriptor");
         drop(fd);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An open refused behind the exclusive creation takes the name back: a
+    /// file just made is no directory.
+    #[test]
+    fn a_refused_open_takes_the_created_name_back() {
+        let dir = std::env::temp_dir().join(format!("inf-log-refused-open-{}", std::process::id()));
+        let fs = StdSegmentFs;
+        fs.create_dir_all(&dir).expect("dir");
+        let path = dir.join("made");
+        let err = create_exclusive(&path, libc::O_DIRECTORY, |_| Ok(())).expect_err("no directory");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
+        assert!(fs.open_read(&path).is_err(), "the refused open left its name");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
