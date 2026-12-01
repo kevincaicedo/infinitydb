@@ -411,7 +411,7 @@ struct RowWriteAmp {
 }
 
 pub(crate) struct Measurements {
-    pub(crate) values: BTreeMap<&'static str, f64>,
+    pub(crate) values: BTreeMap<String, f64>,
     /// The empty-node rows' values. Its one writer consumes a row's proof,
     /// and [`measured`](Self::measured) reads those rows' sources only
     /// from here.
@@ -466,8 +466,8 @@ impl Measurements {
         row.disposition = Some(disposition.to_string());
     }
 
-    pub(crate) fn set(&mut self, key: &'static str, value: f64) {
-        self.values.insert(key, value);
+    pub(crate) fn set(&mut self, key: impl Into<String>, value: f64) {
+        self.values.insert(key.into(), value);
     }
 
     /// A gate source's measured value. A source a proof table owns reads
@@ -698,6 +698,9 @@ pub(crate) const GATE_RUN_FLAGS: (&[&str], &[&str]) = (
         "s37-del-cycles",
         "s37-dbsize",
         "s37-controls",
+        // The index memory rows (ADR-0214): the bench's log, and the base's.
+        "index-memory",
+        "index-memory-base",
         // M4.5-S42 / M4.5-S34.
         "only-s42",
         "only-everysec",

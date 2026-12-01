@@ -706,3 +706,340 @@ tier = "linux-reference-box"
 source = "s37:shadow_fallback_share_b_c256"
 measured_by = "gate-run m4.5 --only-s37 --s37-shadow"
 informational = true
+
+# The index memory gate (ADR-0214): an index tree's overhead an entry, its
+# total bytes less the key's own, at most 40 B at every key shape. Each row
+# holds 10,000,000 entries, or what the suffix heap addresses when its keys
+# are too long for that many; the reader refuses a row that holds fewer, or
+# whose bytes are not what a counting allocator saw the fill keep. Counts,
+# one leg a row: the control is the same row of the base's own binary.
+# Refs are hashed as the engine's are, so the rows of one value under many
+# documents bind in random and in arrival order; ascending refs are reported.
+# What turns a row red: blocks rounded up to a power of two
+# (`inf_canary_heap_blocks_power_of_two`), whole-key separators
+# (`inf_canary_sep_copies_whole_key`), and for the fixed rows nodes held free
+# (`ORDERED_MEMORY_PLANT=strand`).
+
+[[gate]]
+id = "idx_mem_fixed8_random"
+name = "Index memory: Fixed8, random order"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:fixed8_random"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_fixed8_key"
+name = "Index memory: Fixed8, key order"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:fixed8_key"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_var16_random"
+name = "Index memory: 16-byte strings, random order"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:var16_random"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_var16_key"
+name = "Index memory: 16-byte strings, key order"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:var16_key"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len9"
+name = "Index memory: 9-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:len9"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len12"
+name = "Index memory: 12-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:len12"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len13"
+name = "Index memory: 13-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:len13"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len16"
+name = "Index memory: 16-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:len16"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len21"
+name = "Index memory: 21-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:len21"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len24"
+name = "Index memory: 24-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:len24"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len29"
+name = "Index memory: 29-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:len29"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len48"
+name = "Index memory: 48-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:len48"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len56"
+name = "Index memory: 56-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:len56"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len73"
+name = "Index memory: 73-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:len73"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len137"
+name = "Index memory: 137-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:len137"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len416"
+name = "Index memory: 416-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:len416"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len521"
+name = "Index memory: 521-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
+tier = "any"
+source = "idxmem:len521"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len925"
+name = "Index memory: 925-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
+tier = "any"
+source = "idxmem:len925"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len957"
+name = "Index memory: 957-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
+tier = "any"
+source = "idxmem:len957"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_len1017"
+name = "Index memory: 1017-byte keys, each its own"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
+tier = "any"
+source = "idxmem:len1017"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_shared137x64"
+name = "Index memory: 137-byte keys sharing 64"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:shared137x64"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_shared957x256"
+name = "Index memory: 957-byte keys sharing 256"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
+tier = "any"
+source = "idxmem:shared957x256"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_shared1017x1000"
+name = "Index memory: 1017-byte keys sharing 1000"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
+tier = "any"
+source = "idxmem:shared1017x1000"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_docs73x64_random"
+name = "Index memory: 73-byte values under 64 documents, random order, hashed refs"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:docs73x64_random"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_docs73x64_arrival"
+name = "Index memory: 73-byte values under 64 documents, arrival order, hashed refs"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:docs73x64_arrival"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_docs1017x64_random"
+name = "Index memory: 1017-byte values under 64 documents, random order, hashed refs"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
+tier = "any"
+source = "idxmem:docs1017x64_random"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_docs1017x64_arrival"
+name = "Index memory: 1017-byte values under 64 documents, arrival order, hashed refs"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
+tier = "any"
+source = "idxmem:docs1017x64_arrival"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_mixed"
+name = "Index memory: mixed lengths, 9 to 1,024 bytes"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
+tier = "any"
+source = "idxmem:mixed"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+
+[[gate]]
+id = "idx_mem_docs73x64_random_ascending"
+name = "Index memory: 73-byte values under 64 documents, random order, ascending refs (the engine makes none: reported)"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:docs73x64_random_ascending"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+informational = true
+
+[[gate]]
+id = "idx_mem_docs73x64_arrival_ascending"
+name = "Index memory: 73-byte values under 64 documents, arrival order, ascending refs (the engine makes none: reported)"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries"
+tier = "any"
+source = "idxmem:docs73x64_arrival_ascending"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+informational = true
+
+[[gate]]
+id = "idx_mem_docs1017x64_random_ascending"
+name = "Index memory: 1017-byte values under 64 documents, random order, ascending refs (the engine makes none: reported)"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
+tier = "any"
+source = "idxmem:docs1017x64_random_ascending"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+informational = true
+
+[[gate]]
+id = "idx_mem_docs1017x64_arrival_ascending"
+name = "Index memory: 1017-byte values under 64 documents, arrival order, ascending refs (the engine makes none: reported)"
+threshold = 40.0
+comparator = "<="
+unit = "B of overhead an entry at 10M entries (or the heap's capacity)"
+tier = "any"
+source = "idxmem:docs1017x64_arrival_ascending"
+measured_by = "cargo bench --bench ordered_memory, then gate-run m4.5 --index-memory <its log>"
+informational = true
