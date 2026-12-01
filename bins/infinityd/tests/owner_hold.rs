@@ -452,3 +452,119 @@ fn a_boot_refused_for_its_cells_leaves_the_directory_as_it_was() {
     right.says("listening on");
     assert!(!right.text().contains(WAITING), "{}", right.text());
 }
+
+/// Makes the kernel refuse this thread's, and its children's, registered files
+/// with `EXFULL`: one opcode of one call, so every other use of a ring is as it
+/// was and only the pin fails. Never undone: the thread ends with the test.
+fn refuse_registered_files() {
+    const IORING_REGISTER_FILES: u32 = 2;
+    const ALLOW: u32 = 0x7fff_0000;
+    const ERRNO: u32 = 0x0005_0000;
+    let load = |offset: u32| libc::sock_filter { code: 0x20, jt: 0, jf: 0, k: offset };
+    let equal = |k: u32, jf: u8| libc::sock_filter { code: 0x15, jt: 0, jf, k };
+    let answer = |k: u32| libc::sock_filter { code: 0x06, jt: 0, jf: 0, k };
+    let call = u32::try_from(libc::SYS_io_uring_register).expect("a call's number");
+    // `seccomp_data`: the call's number at 0, its second argument at 24.
+    let mut filter = [
+        load(0),
+        equal(call, 3),
+        load(24),
+        equal(IORING_REGISTER_FILES, 1),
+        answer(ERRNO | libc::EXFULL as u32),
+        answer(ALLOW),
+    ];
+    let program = libc::sock_fprog { len: 6, filter: filter.as_mut_ptr() };
+    // SAFETY: the first call takes no pointer; the second reads `program` and
+    // its six instructions, which live past it.
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        let set = libc::prctl(libc::PR_SET_SECCOMP, 2, &raw const program);
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+    }
+}
+
+/// A node whose ring cannot hold its data directory starts no cell: the
+/// registration's error is the node's, and every byte is as it was.
+#[test]
+fn a_node_whose_rings_are_refused_the_hold_exits_and_changes_nothing() {
+    let dir = served("refused");
+    drop(dead_ring(&dir));
+    let before = image(&dir);
+    let boot = {
+        let dir = dir.clone();
+        std::thread::spawn(move || {
+            refuse_registered_files();
+            Boot::of(&dir, 1, "stderr-second").exits()
+        })
+    };
+    let (code, text) = boot.join().expect("the refused boot");
+    assert!(text.contains("os error 54"), "VACUOUS: the registration was not refused: {text}");
+    assert_eq!(code, Some(1), "{text}");
+    assert!(!text.contains("listening on"), "{text}");
+    assert_eq!(image(&dir), before);
+}
+
+const IN_A_NAMESPACE: &str = "INF_OWNER_HOLD_IN_A_NAMESPACE";
+
+/// overlayfs is refused with no `LOCK` made, and a real directory mounted in
+/// it serves: both in a user namespace of this test's, where mounting asks no
+/// privilege. A host that refuses one is named, past libtest's capture; CI's
+/// `compat-diff` job asks the same of a container's own layer, with no skip.
+#[test]
+fn a_directory_on_overlayfs_is_refused_and_one_mounted_in_it_serves() {
+    if std::env::var_os(IN_A_NAMESPACE).is_some() {
+        return overlay_refused_and_a_mount_serves();
+    }
+    let unshared = |command: &[&std::ffi::OsStr]| {
+        std::process::Command::new("unshare")
+            .arg("-Urm")
+            .args(command)
+            .env(IN_A_NAMESPACE, "1")
+            .output()
+    };
+    let allowed =
+        unshared(&["mount".as_ref(), "--bind".as_ref(), "/tmp".as_ref(), "/mnt".as_ref()]);
+    if !allowed.is_ok_and(|allowed| allowed.status.success()) {
+        let line = b"SKIP: the overlayfs row: this host mounts nothing in a user namespace\n";
+        std::io::stderr().write_all(line).expect("stderr");
+        return;
+    }
+    let test = std::env::current_exe().expect("this test");
+    let name = "a_directory_on_overlayfs_is_refused_and_one_mounted_in_it_serves";
+    let ran =
+        unshared(&[test.as_os_str(), "--exact".as_ref(), name.as_ref(), "--nocapture".as_ref()])
+            .expect("unshare");
+    let said = String::from_utf8_lossy(&ran.stdout) + String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+}
+
+fn overlay_refused_and_a_mount_serves() {
+    let mount = |arguments: &[&str]| {
+        let ran = std::process::Command::new("mount").args(arguments).output().expect("mount");
+        assert!(
+            ran.status.success(),
+            "mount {arguments:?}: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    };
+    let base = std::fs::canonicalize(scratch("overlay")).expect("scratch");
+    let at = |name: &str| {
+        let dir = base.join(name);
+        std::fs::create_dir(&dir).expect("a directory");
+        dir.to_string_lossy().into_owned()
+    };
+    let (lower, upper, work, over, real) = (at("l"), at("u"), at("w"), at("o"), at("r"));
+    let options = format!("lowerdir={lower},upperdir={upper},workdir={work}");
+    mount(&["-t", "overlay", "overlay", "-o", &options, &over]);
+    let stacked = Path::new(&over).join("data");
+    let (code, text) = Boot::of(&stacked, 1, "stderr-overlay").exits();
+    assert!(text.contains("is on overlayfs"), "a directory on overlayfs is refused: {text}");
+    assert_eq!(code, Some(1), "{text}");
+    assert_eq!(image(&stacked), Vec::new(), "no LOCK was made");
+    mount(&["--bind", &real, &stacked.to_string_lossy()]);
+    let mut served = Boot::of(&stacked, 1, "stderr-bind");
+    drop(served.client());
+    served.signal(libc::SIGTERM);
+    assert_eq!(served.exits().0, Some(0));
+    assert!(Path::new(&real).join("LOCK").exists(), "the directory mounted there served");
+}
