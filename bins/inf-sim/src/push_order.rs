@@ -104,11 +104,12 @@ const PROGRAMS: [Program; 7] = [
 const HALF_CLOSED: Program =
     Program { resp3_only: true, fillers: 0, first: &[Subscribe(N)], second: &[Get] };
 
-/// The quitting subscriber's, and the killed one's, whose kill follows its first pipeline.
+/// The quitting subscriber's, and the killed one's, whose kill follows its first pipeline. Their
+/// name is `m`: a window of `n` excludes the publishes of `n` it overlaps on its cell.
 const QUITS: Program =
-    Program { resp3_only: true, fillers: 0, first: &[Subscribe(N)], second: &[Quit] };
+    Program { resp3_only: true, fillers: 0, first: &[Subscribe(M)], second: &[Quit] };
 const KILLED: Program =
-    Program { resp3_only: true, fillers: 0, first: &[Subscribe(N)], second: &[] };
+    Program { resp3_only: true, fillers: 0, first: &[Subscribe(M)], second: &[] };
 
 /// How a subscriber's connection ends.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
