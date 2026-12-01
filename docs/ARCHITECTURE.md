@@ -886,7 +886,7 @@ in-flight write until its completion returns.
 
 A segment holds at least two of the largest frames one buffer can seal, the
 room a rotation may take while it waits for a recycled segment, and one 4 KiB
-block (ADR-0221 D3). So when no next segment can be made, the frame being built
+block. So when no next segment can be made, the frame being built
 still fits the active one, and a checkpoint can still begin. `--segment-bytes`
 is at least that and, under the FUA class described below, a multiple of 4 KiB.
 The node refuses any other pair before it listens, naming both flags and the
@@ -1004,7 +1004,7 @@ for the second. If creating or preallocating the next segment fails with
 (`ERR durable write refused: log storage exhausted (NOSPACE)`) while memory
 namespaces keep working. Every record already staged has a segment, so a
 checkpoint in flight still publishes, and what its truncation frees admits
-writes again (ADR-0221 D3). But preallocation only sets the file's length; it
+writes again. But preallocation only sets the file's length; it
 does not reserve blocks, so on a real filesystem that early warning is
 best-effort. A full device usually shows up later, as a failed frame write
 or zero-fill write, and a failed log write stops the node like any other.
@@ -1040,7 +1040,7 @@ The image and the log from its begin marker through the last record staged
 when its footer is written are one recovery unit: the walk captured records
 the log may not have made durable yet. So the slice that writes the footer
 owes the log a sync at once, and the checkpoint is published only when the log
-is durable through that record (ADR-0221 D1, D2). The wait is one comparison in
+is durable through that record. The wait is one comparison in
 a MAINTAIN slice, and no command or reply waits with it.
 
 The next checkpoint starts once the log has grown to about twice the size of
@@ -1053,13 +1053,13 @@ fixed rate when there is no device model. An I/O error during a checkpoint
 abandons that checkpoint, not the process: the previous checkpoint and the
 log are still valid. A failed sync of the checkpoint's directory abandons it
 too, since asking again would prove nothing, and what began the attempt begins
-the next (ADR-0221 D4). `INF.CKPT [CELL k] [WAIT]` and `BGSAVE` request one.
+the next. `INF.CKPT [CELL k] [WAIT]` and `BGSAVE` request one.
 
 ### MANIFEST and truncation
 
 Each cell has a `MANIFEST` naming its current recovery unit: the checkpoint,
-its begin LSN, the segments from that LSN's through the durable watermark's
-(ADR-0221 D5), the key-hash identity and, for tiered
+its begin LSN, the segments from that LSN's through the durable watermark's,
+the key-hash identity and, for tiered
 namespaces, the tier files and how far each is durable. It is replaced
 atomically: write a new file, fsync it, rename it over the old one, fsync the
 directory. A reader sees the old unit or the new one, never a mix. The
