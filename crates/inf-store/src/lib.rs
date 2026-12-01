@@ -28,6 +28,8 @@ mod index_key;
 mod index_maint;
 mod index_registry;
 mod index_sidecar;
+#[cfg(feature = "doc")]
+mod index_trim;
 mod instance;
 mod keyspace;
 pub mod limits;
@@ -95,15 +97,15 @@ pub use inf_foundation::{KeyHashId, KeyHasher};
 pub use inf_log::{FsyncClass, NsId};
 pub use instance::{InstanceIssuer, InstanceStamp};
 pub use keyspace::{
-    ConsumedRecord, DEFAULT_DBS, DISPLACE_REGISTER_CAP, EvictBudget, Keyspace, KeyspaceSeed,
-    PressureConfig, ReplayError, ReplayOutcome, Replayed, StateDigest, TIERED_VA_LIMIT_DEFAULT,
-    TieredCreateError, TieredUsage, drive_record,
+    ConsumedRecord, DEFAULT_DBS, DISPLACE_REGISTER_CAP, EvictBudget, IdxBacking, Keyspace,
+    KeyspaceSeed, PressureConfig, ReplayError, ReplayOutcome, Replayed, StateDigest,
+    TIERED_VA_LIMIT_DEFAULT, TieredCreateError, TieredUsage, drive_record,
 };
 pub use live_set::{FileLiveSet, LiveSet};
 pub use ns::{FIRST_NAMED_NS_ID, NsError, NsMode, NsSpec, TierSpec, ddl, valid_ns_name};
 pub use ordered::{
-    AppendError, Fixed8, KeyScheme, ORDERED_KEY_MAX, OrderedCursor, OrderedMap, OrderedMapError,
-    OrderedMapInvalid, OrderedMapMemory, PkRef, VarKey,
+    AppendError, Fixed8, KeyScheme, ORDERED_KEY_MAX, OrderedCursor, OrderedMap, OrderedMapBacking,
+    OrderedMapError, OrderedMapInvalid, OrderedMapMemory, PkRef, VarKey,
 };
 pub use record::{
     ColdKey, ColdKeyError, EXTENT_REF_LEN, ExtentRef, InternalDeadline, MAX_EXPIRE_MS, MAX_KEY_LEN,

@@ -68,6 +68,10 @@ use crate::write_accounting::{WriteAccountingTotals, WriteAmpSummary};
 
 mod index;
 mod tiering;
+mod trim;
+
+pub use trim::IdxBacking;
+use trim::{TrimScope, TrimStep};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
@@ -159,6 +163,20 @@ struct NamedStore {
     over_limit: bool,
 }
 
+impl NamedStore {
+    /// What the namespace's own budget is compared with: the store and its
+    /// index trees (ADR-0216 D12).
+    fn pressure_bytes(&self) -> u64 {
+        self.store.used_bytes() + self.store.idx_memory().idx_tree_bytes
+    }
+}
+
+/// The trim step an eviction pass takes: the smallest sure to free something,
+/// so it reads its target again after each, and what the pass has left.
+fn trim_budget(max_evictions: u32, spent: &EvictStats) -> u32 {
+    max_evictions.saturating_sub(spent.spent()).min(crate::limits::IDX_TRIM_STEP_ALLOCATIONS)
+}
+
 /// One cell's keyspace: default dbs + named-namespace registry + pressure.
 pub struct Keyspace {
     dbs: [Option<Box<CellStore>>; DEFAULT_DBS],
@@ -244,6 +262,23 @@ pub struct Keyspace {
     /// The cell's one issuer (ADR-0213 D1): it is lent to whatever builds or
     /// empties a table or a tree, and nothing resets it.
     issuer: InstanceIssuer,
+    /// What the stores' attached trees add up to.
+    #[cfg(feature = "doc")]
+    trees: crate::index_trim::CellTrees,
+    /// The last tree a trim freed something of, by identity.
+    #[cfg(feature = "doc")]
+    trim_at: Option<(NsId, IndexId)>,
+    /// Allocations trims freed this boot.
+    #[cfg(feature = "doc")]
+    trim_allocations: u64,
+    /// The debug walk: the last tree read, the entries earned since, and the
+    /// walks so far.
+    #[cfg(all(feature = "doc", debug_assertions))]
+    walk_at: Option<(NsId, IndexId)>,
+    #[cfg(all(feature = "doc", debug_assertions))]
+    walk_earned: u64,
+    #[cfg(all(feature = "doc", debug_assertions))]
+    walks: u64,
 }
 
 /// What a keyspace is built from (ADR-0189 D4), handed to the host of its
@@ -352,6 +387,18 @@ impl Keyspace {
             sidecar_info: Default::default(),
             cataloging: Cataloging::Uncataloged,
             issuer: InstanceIssuer::new(),
+            #[cfg(feature = "doc")]
+            trees: crate::index_trim::CellTrees::default(),
+            #[cfg(feature = "doc")]
+            trim_at: None,
+            #[cfg(feature = "doc")]
+            trim_allocations: 0,
+            #[cfg(all(feature = "doc", debug_assertions))]
+            walk_at: None,
+            #[cfg(all(feature = "doc", debug_assertions))]
+            walk_earned: 0,
+            #[cfg(all(feature = "doc", debug_assertions))]
+            walks: 0,
         };
         // db0 is eager: it serves every connection that never SELECTs.
         let _ = ks.db_mut(0);
@@ -397,7 +444,13 @@ impl Keyspace {
             // Attach-block sync point (ADR-0076 D1): declarations that
             // predate materialization install their trees now.
             #[cfg(feature = "doc")]
-            install_ns_attaches(&self.indexes, NsId(db as u32), &mut store, &mut self.issuer);
+            install_ns_attaches(
+                &self.indexes,
+                NsId(db as u32),
+                &mut store,
+                &mut self.issuer,
+                &self.trees,
+            );
             self.dbs[db] = Some(store);
         }
         self.dbs[db].as_mut().expect("materialized above")
@@ -725,9 +778,8 @@ impl Keyspace {
                 self.named_stores[i].over_limit = false;
                 continue;
             }
-            let idx = entry.store.idx_memory().idx_tree_bytes;
-            let used = self.named_stores[i].store.used_bytes() + idx;
-            self.named_stores[i].over_limit = used > self.named_stores[i].budget_share;
+            let over = entry.pressure_bytes() > entry.budget_share;
+            self.named_stores[i].over_limit = over;
         }
     }
 
@@ -763,10 +815,7 @@ impl Keyspace {
         if !self.named_stores[i].over_limit {
             return Some(Ok(()));
         }
-        // The store-side target leaves room for the namespace's index
-        // trees (ADR-0216 D12: the flag compares store + idx vs share).
-        let idx = self.named_stores[i].store.idx_memory().idx_tree_bytes;
-        let target = self.named_stores[i].budget_share.saturating_sub(idx);
+        let target = self.named_stores[i].budget_share;
         self.evict_ns_toward(i, target, INLINE_MAX_EVICTIONS, now);
         self.refresh_pressure();
         Some(if self.named_stores[i].over_limit { Err(OpError::OutOfMemory) } else { Ok(()) })
@@ -798,19 +847,15 @@ impl Keyspace {
         let limit = self.pressure.limit_bytes;
         if limit != 0 {
             let step = self.evict_toward(limit - limit / 16, left, now);
-            left -= (step.evicted as u32).min(left);
+            left -= step.spent().min(left);
             stats.absorb(step);
         }
         let mut i = 0;
         while i < self.named_stores.len() && left > 0 {
             let share = self.named_stores[i].budget_share;
             if share != 0 {
-                // Store-side watermark: the share minus the namespace's
-                // index-tree bytes (ADR-0216 D12 accounting).
-                let idx = self.named_stores[i].store.idx_memory().idx_tree_bytes;
-                let target = (share - share / 16).saturating_sub(idx);
-                let step = self.evict_ns_toward(i, target, left, now);
-                left -= (step.evicted as u32).min(left);
+                let step = self.evict_ns_toward(i, share - share / 16, left, now);
+                left -= step.spent().min(left);
                 stats.absorb(step);
             }
             i += 1;
@@ -827,21 +872,33 @@ impl Keyspace {
     /// [`DRY_STEPS_PER_MEMBER`] chances per rotation member. The target
     /// is measured on the pool (ADR-0068 A1): the hand can reach every
     /// byte it is asked to reclaim, so a budgeted namespace's growth can
-    /// never turn into numbered-db key death (F-L05-02).
+    /// never turn into numbered-db key death (F-L05-02). Spares before keys:
+    /// while a tree the target counts is marked, the pass trims it, each
+    /// allocation freed spending as an eviction does, and no key dies.
     fn evict_toward(&mut self, target: u64, max_evictions: u32, now: Nanos) -> EvictStats {
         let mut stats = EvictStats::default();
         let samples = self.pressure.samples;
         let node_evicts = self.pressure.policy != EvictionPolicy::NoEviction;
         let eligible_named = self.named_stores.iter().filter(|e| named_in_hand(e)).count() as u32;
-        if !node_evicts && eligible_named == 0 {
-            // Nothing in the rotation set may evict — the honest OOM path.
-            return stats;
-        }
         let dry_limit = DRY_STEPS_PER_MEMBER * (DEFAULT_DBS as u32 + eligible_named);
         let rotation = DEFAULT_DBS + self.named_stores.len();
-        let mut evicted = 0u32;
         let mut dry_steps = 0u32;
-        while self.pool_used_bytes() > target && evicted < max_evictions && dry_steps < dry_limit {
+        while self.pool_used_bytes() > target && stats.spent() < max_evictions {
+            match self.trim_step(TrimScope::Pool, trim_budget(max_evictions, &stats)) {
+                TrimStep::Freed(freed) => {
+                    stats.spares_freed += u64::from(freed);
+                    continue;
+                }
+                TrimStep::Short => break,
+                TrimStep::Unmarked => {}
+            }
+            if !node_evicts && eligible_named == 0 {
+                // Nothing in the rotation set may evict — the honest OOM path.
+                break;
+            }
+            if dry_steps >= dry_limit {
+                break;
+            }
             // Rotate to the next hand member without spending dry budget
             // on holes and out-of-hand stores (at least one member is
             // eligible — checked above — so this terminates); only real
@@ -869,7 +926,6 @@ impl Keyspace {
                 self.hand_db = (self.hand_db + 1) % rotation;
             } else {
                 dry_steps = 0;
-                evicted += step.evicted as u32;
             }
             stats.absorb(step);
         }
@@ -886,8 +942,9 @@ impl Keyspace {
     }
 
     /// One namespace's own budget pass (ADR-0068 D2): evict from **this
-    /// store only** toward `target`, bounded by `max_evictions` and
-    /// [`NS_DRY_STEP_LIMIT`]. Isolation is structural — no other store's
+    /// store only** until it and its index trees (ADR-0216 D12) are at
+    /// `target`, bounded by `max_evictions` and [`NS_DRY_STEP_LIMIT`].
+    /// Spares before keys, as [`evict_toward`](Self::evict_toward). Isolation is structural — no other store's
     /// keys and no global dry-step accounting are touched.
     fn evict_ns_toward(
         &mut self,
@@ -897,24 +954,26 @@ impl Keyspace {
         now: Nanos,
     ) -> EvictStats {
         let samples = self.pressure.samples;
-        let entry = &mut self.named_stores[i];
+        let scope = TrimScope::Namespace(self.named_stores[i].id);
         let mut stats = EvictStats::default();
-        if entry.store.eviction_policy() == EvictionPolicy::NoEviction {
-            return stats;
-        }
-        let mut evicted = 0u32;
         let mut dry_steps = 0u32;
-        while entry.store.used_bytes() > target
-            && evicted < max_evictions
-            && dry_steps < NS_DRY_STEP_LIMIT
-        {
-            let step = entry.store.evict_step(samples, now);
-            if step.evicted == 0 && step.freed_bytes == 0 {
-                dry_steps += 1;
-            } else {
-                dry_steps = 0;
-                evicted += step.evicted as u32;
+        while self.named_stores[i].pressure_bytes() > target && stats.spent() < max_evictions {
+            match self.trim_step(scope, trim_budget(max_evictions, &stats)) {
+                TrimStep::Freed(freed) => {
+                    stats.spares_freed += u64::from(freed);
+                    continue;
+                }
+                TrimStep::Short => break,
+                TrimStep::Unmarked => {}
             }
+            let store = &mut self.named_stores[i].store;
+            let evicts = store.eviction_policy() != EvictionPolicy::NoEviction;
+            if !evicts || dry_steps >= NS_DRY_STEP_LIMIT {
+                break;
+            }
+            let step = store.evict_step(samples, now);
+            let dry = step.evicted == 0 && step.freed_bytes == 0;
+            dry_steps = if dry { dry_steps + 1 } else { 0 };
             stats.absorb(step);
         }
         stats
@@ -1206,7 +1265,7 @@ impl Keyspace {
         // Attach-block sync point (ADR-0076 D1): declarations that
         // predate materialization install their trees now.
         #[cfg(feature = "doc")]
-        install_ns_attaches(&self.indexes, id, &mut store, &mut self.issuer);
+        install_ns_attaches(&self.indexes, id, &mut store, &mut self.issuer, &self.trees);
         self.named_stores.push(NamedStore { id, store, budget_share, over_limit: false });
         Some(self.named_stores.last_mut().expect("pushed above").store.as_mut())
     }
@@ -1346,11 +1405,11 @@ impl Keyspace {
         // their attaches at materialization).
         #[cfg(feature = "doc")]
         {
-            let Keyspace { dbs, indexes, issuer, .. } = self;
+            let Keyspace { dbs, indexes, issuer, trees, .. } = self;
             for (db, store) in dbs.iter_mut().enumerate() {
                 if let Some(store) = store.as_deref_mut() {
                     store.idx = crate::index_maint::CellIndexes::default();
-                    install_ns_attaches(indexes, NsId(db as u32), store, issuer);
+                    install_ns_attaches(indexes, NsId(db as u32), store, issuer, trees);
                 }
             }
         }
@@ -1854,9 +1913,10 @@ fn install_ns_attaches(
     ns: NsId,
     store: &mut CellStore,
     issuer: &mut InstanceIssuer,
+    trees: &crate::index_trim::CellTrees,
 ) {
     for spec in indexes.iter().filter(|s| s.ns == ns) {
-        store.idx.install(spec.id, spec.generation, spec.key_type, &spec.program, issuer);
+        store.idx.install(spec.id, spec.generation, spec.key_type, &spec.program, issuer, trees);
     }
 }
 
@@ -2542,10 +2602,10 @@ mod tests {
         assert!(!ks.ns_over_limit(NsId(16)), "no index bytes yet — under budget");
         // Grow the tree past the headroom; the flag must flip on the
         // combined comparison and the report must attribute the bytes.
-        let tree = ks.idx_tree_mut(NsId(16), IndexId(1)).expect("tree");
         for i in 0..4096u64 {
             let pk_ref = crate::ordered::PkRef::from_key_hash(i);
-            tree.insert(&i.to_be_bytes(), pk_ref).expect("insert");
+            let inserted = ks.idx_tree_insert(NsId(16), IndexId(1), &i.to_be_bytes(), pk_ref);
+            assert_eq!(inserted, Some(Ok(true)));
         }
         ks.refresh_pressure();
         assert!(ks.ns_over_limit(NsId(16)), "index growth tightens the namespace budget");

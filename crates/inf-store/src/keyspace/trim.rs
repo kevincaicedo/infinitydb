@@ -1,0 +1,603 @@
+//! Keyspace × the index trees' spares: the MAINTAIN tick that frees them a
+//! budget at a time, the eviction passes' spares before keys, and what
+//! `INFO` reads of them.
+
+use super::*;
+
+/// Figures of a cell's index trees that `idx_tree_bytes` does not split.
+/// Population: cell; the counters are of this boot.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdxBacking {
+    /// Allocations trims freed, chunks and their pages: a counter.
+    pub trim_allocations: u64,
+    /// Chunks freed in the step that dropped their tree, and not a budget at
+    /// a time: a counter.
+    pub tree_unsliced_drops: u64,
+    /// Owned-only draws that found nothing owned: a counter, and a defect.
+    pub reserve_short: u64,
+    /// Bytes of the suffix heaps' free blocks and spare chunks.
+    pub heap_free_bytes: u64,
+    /// Bytes of the suffix heaps' spares under a live chunk, which no trim
+    /// frees before that chunk drains.
+    pub heap_pinned_bytes: u64,
+}
+
+/// Whose marked trees a trim may take.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum TrimScope {
+    /// Every store's.
+    Cell,
+    /// Those whose bytes the node hand's target counts (ADR-0068 A1): all
+    /// but the stores with a budget of their own.
+    Pool,
+    /// One budgeted namespace's.
+    Namespace(NsId),
+}
+
+/// What one trim step came to.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum TrimStep {
+    /// No tree of the scope is marked.
+    Unmarked,
+    /// One is, and the budget covers no step of it.
+    Short,
+    /// Allocations freed, above zero and within the budget.
+    Freed(u32),
+}
+
+#[cfg(feature = "doc")]
+impl Keyspace {
+    /// One trim slice (MAINTAIN): frees spare chunks of marked trees, at most
+    /// `budget` allocations and never above
+    /// [`IDX_TRIM_ALLOCATIONS_PER_TICK_MAX`]; answers those freed, the units
+    /// to charge. It resumes after the last tree it trimmed, so every marked
+    /// tree has its turn before any has a second.
+    ///
+    /// [`IDX_TRIM_ALLOCATIONS_PER_TICK_MAX`]: crate::limits::IDX_TRIM_ALLOCATIONS_PER_TICK_MAX
+    pub fn idx_trim_tick(&mut self, budget: u32) -> u32 {
+        let budget = budget.min(crate::limits::IDX_TRIM_ALLOCATIONS_PER_TICK_MAX);
+        let mut left = budget;
+        while let TrimStep::Freed(freed) = self.trim_step(TrimScope::Cell, left) {
+            #[cfg(not(inf_canary_trim_unbounded))]
+            debug_assert!(freed <= left, "a tick frees at most its budget");
+            left = left.saturating_sub(freed);
+        }
+        if left < budget {
+            self.refresh_pressure();
+        }
+        #[cfg(debug_assertions)]
+        self.walk_next_tree();
+        budget - left
+    }
+
+    /// One step of the next marked tree of `scope`, after the last one
+    /// trimmed.
+    pub(super) fn trim_step(&mut self, scope: TrimScope, budget: u32) -> TrimStep {
+        let Some((ns, id)) = self.next_marked(scope) else { return TrimStep::Unmarked };
+        let step = self.existing_store_mut(ns).map_or(0, |store| store.idx.trim_step(id, budget));
+        if step == 0 {
+            return TrimStep::Short;
+        }
+        self.trim_at = Some((ns, id));
+        self.trim_allocations += u64::from(step);
+        TrimStep::Freed(step)
+    }
+
+    /// The marked tree of `scope` that follows the last one trimmed, in
+    /// namespace and index order, around. Zero marked stores is one load;
+    /// else a load a store and a step a marked tree, at most
+    /// `INDEXES_PER_NODE_MAX` of them.
+    fn next_marked(&self, scope: TrimScope) -> Option<(NsId, IndexId)> {
+        if self.trees.marked_stores() == 0 {
+            return None;
+        }
+        let (mut first, mut after) = (None, None);
+        let stores = self.stores_by_ns().filter(|(ns, _, pooled)| match scope {
+            TrimScope::Cell => true,
+            TrimScope::Pool => *pooled,
+            TrimScope::Namespace(only) => *ns == only,
+        });
+        for (ns, store, _) in stores {
+            for at in store.idx.marked().map(|id| (ns, id)) {
+                if first.is_none_or(|least| at < least) {
+                    first = Some(at);
+                }
+                let follows = self.trim_at.is_none_or(|last| at > last);
+                if follows && after.is_none_or(|least| at < least) {
+                    after = Some(at);
+                }
+            }
+        }
+        after.or(first)
+    }
+
+    /// Every materialized store, its namespace, and whether the node hand's
+    /// target counts its bytes.
+    fn stores_by_ns(&self) -> impl Iterator<Item = (NsId, &CellStore, bool)> {
+        let dbs = self.dbs.iter().enumerate();
+        dbs.filter_map(|(db, store)| Some((NsId(db as u32), store.as_deref()?, true)))
+            .chain(self.named_stores.iter().map(|e| (e.id, e.store.as_ref(), e.budget_share == 0)))
+    }
+
+    /// `INFO`'s figures: a read a chunk of the suffix heaps.
+    #[must_use]
+    pub fn idx_backing(&self) -> IdxBacking {
+        let mut total = IdxBacking {
+            trim_allocations: self.trim_allocations,
+            tree_unsliced_drops: self.trees.unsliced_drops(),
+            reserve_short: self.trees.reserve_shorts(),
+            ..IdxBacking::default()
+        };
+        for (_, tree) in self.all_stores().flat_map(|store| store.idx.trees()) {
+            let backing = tree.backing();
+            total.reserve_short += backing.reserve_shorts;
+            total.heap_free_bytes += backing.heap_free_bytes;
+            total.heap_pinned_bytes += backing.heap_pinned_bytes;
+        }
+        total
+    }
+
+    /// The debug build's walk at MAINTAIN rate: the next tree's, once the
+    /// ticks since the last one earned its entries.
+    #[cfg(debug_assertions)]
+    fn walk_next_tree(&mut self) {
+        /// Entries a tick earns: what a debug walk may cost a tick, amortized.
+        const WALK_ENTRIES_PER_TICK: u64 = 64;
+        self.walk_earned += WALK_ENTRIES_PER_TICK;
+        let trees = || {
+            self.stores_by_ns().flat_map(|(ns, store, _)| {
+                store.idx.trees().map(move |(id, tree)| ((ns, id), tree))
+            })
+        };
+        let next = trees().filter(|(at, _)| self.walk_at.is_none_or(|last| *at > last));
+        let Some((at, tree)) = next.min_by_key(|(at, _)| *at) else {
+            self.walk_at = None;
+            return;
+        };
+        if tree.len() > self.walk_earned {
+            return;
+        }
+        let checked = tree.validate();
+        debug_assert_eq!(checked, Ok(()), "index {} of namespace {}", at.1.0, at.0.0);
+        self.walk_at = Some(at);
+        self.walk_earned = 0;
+        self.walks += 1;
+    }
+
+    /// Trees the debug build's MAINTAIN walk has read, all sound.
+    #[cfg(debug_assertions)]
+    #[must_use]
+    pub fn idx_walks(&self) -> u64 {
+        self.walks
+    }
+}
+
+#[cfg(not(feature = "doc"))]
+impl Keyspace {
+    pub(super) fn trim_step(&mut self, _scope: TrimScope, _budget: u32) -> TrimStep {
+        TrimStep::Unmarked
+    }
+
+    #[must_use]
+    pub fn idx_backing(&self) -> IdxBacking {
+        IdxBacking::default()
+    }
+}
+
+#[cfg(all(test, feature = "doc"))]
+mod tests {
+    use super::*;
+    use crate::index_key::IndexKeyType;
+    use crate::limits::{IDX_TRIM_ALLOCATIONS_PER_TICK_MAX, POOL_SPARE_CHUNKS_KEEP};
+    use crate::ordered::PkRef;
+    use crate::ordered::tests::{ALLOC, view};
+    use crate::store::SetOptions;
+
+    const NOW: Nanos = Nanos(1_000_000_000);
+    const CACHE: NsId = NsId(16);
+
+    /// Indexes by id from 1 up: even ids fixed keys, odd ones 48-byte keys.
+    fn key(id: IndexId, v: u64) -> Vec<u8> {
+        let mut key = v.to_be_bytes().to_vec();
+        if id.0 % 2 == 1 {
+            key.resize(48, 0x61);
+        }
+        key
+    }
+
+    fn declare(ks: &mut Keyspace, ns: NsId, id: IndexId) {
+        ks.idx_create(IndexSpec {
+            id,
+            generation: 1,
+            ns,
+            name: format!("by-{}", id.0).into_bytes(),
+            program: inf_doc::path::compile(b"$.n").expect("a path").as_bytes().to_vec(),
+            key_type: if id.0 % 2 == 1 { IndexKeyType::Utf8 } else { IndexKeyType::I64 },
+            state: IndexState::Declared,
+        })
+        .expect("declare");
+        for state in [IndexState::Backfilling, IndexState::Ready] {
+            ks.indexes.set_catalog_state(id, state).expect("an admitted edge");
+        }
+    }
+
+    fn fill(ks: &mut Keyspace, ns: NsId, id: IndexId, values: core::ops::Range<u64>) {
+        for v in values {
+            let at = PkRef::from_key_hash(v);
+            assert_eq!(ks.idx_tree_insert(ns, id, &key(id, v), at), Some(Ok(true)));
+        }
+    }
+
+    fn remove(ks: &mut Keyspace, ns: NsId, id: IndexId, v: u64) -> bool {
+        let tree = ks.idx_sidecar_tree_mut(ns, id).expect("attached");
+        tree.remove(&key(id, v), PkRef::from_key_hash(v), &view(v))
+    }
+
+    /// The keyspace with an index on db 0, `[1, 2]` of them.
+    fn indexed(ids: &[u32]) -> Keyspace {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        for &id in ids {
+            declare(&mut ks, NsId(0), IndexId(id));
+        }
+        ks
+    }
+
+    fn cache(ks: &mut Keyspace, policy: EvictionPolicy, maxmemory: Option<u64>) {
+        let census = CapCensus::new(inf_foundation::CellId(0)).0;
+        let spec = NsSpec {
+            id: CACHE,
+            name: b"cache".to_vec(),
+            mode: NsMode::Memory,
+            fsync: None,
+            policy: Some(policy),
+            maxmemory,
+            tier: None,
+        };
+        ks.ns_create(spec, &census).expect("create");
+        ks.ns_store_mut(CACHE).expect("materialized");
+    }
+
+    fn set_keys(ks: &mut Keyspace, ns: NsId, keys: u32) {
+        for i in 0..keys {
+            let store = if ns.0 < 16 { ks.db_mut(0) } else { ks.ns_store_mut(ns).expect("store") };
+            let name = format!("k{i}");
+            store.set(name.as_bytes(), &[0u8; 128], SetOptions::default(), NOW).expect("set");
+        }
+    }
+
+    fn tree(ks: &Keyspace, ns: NsId, id: IndexId) -> &crate::IndexTree {
+        ks.idx_tree(ns, id).expect("attached")
+    }
+
+    /// Ticks while a store is marked; each frees something.
+    fn drain(ks: &mut Keyspace) -> u32 {
+        let mut ticks = 0;
+        while ks.trees.marked_stores() > 0 {
+            assert!(ks.idx_trim_tick(u32::MAX) > 0, "a marked tree's tick frees something");
+            ticks += 1;
+        }
+        ticks
+    }
+
+    /// Every store's mask is its trees' own answer, and the cell's count the
+    /// stores whose mask is not zero.
+    fn check_marks(ks: &Keyspace) {
+        let mut stores = 0;
+        for (ns, store, _) in ks.stores_by_ns() {
+            let marked: Vec<_> = store.idx.marked().collect();
+            let free =
+                store.idx.trees().filter(|(_, tree)| tree.trim_marked(POOL_SPARE_CHUNKS_KEEP));
+            assert_eq!(marked, free.map(|(id, _)| id).collect::<Vec<_>>(), "namespace {}", ns.0);
+            stores += u32::from(!marked.is_empty());
+        }
+        assert_eq!(ks.trees.marked_stores(), stores, "the stores with a marked tree");
+    }
+
+    /// Each site that empties a tree makes no allocator call for it and drops
+    /// nothing; the ticks then free its spares, 16 allocations a tick, down to
+    /// one chunk a pool.
+    #[test]
+    fn a_site_that_empties_a_tree_frees_nothing_and_the_ticks_free_the_rest() {
+        type Site = fn(&mut Keyspace);
+        let sites: [(&str, Site); 5] = [
+            ("FLUSHDB", |ks| ks.flush_ns(NsId(0), NOW)),
+            ("FLUSHALL", |ks| ks.flush_all(NOW)),
+            ("a rebuild", |ks| {
+                for id in [1, 2] {
+                    ks.idx_rebuild(IndexId(id), 2).expect("ready");
+                }
+            }),
+            ("a sidecar's discard", |ks| {
+                for id in [1, 2] {
+                    ks.idx_sidecar_reset(NsId(0), IndexId(id));
+                }
+            }),
+            ("a boot veto's discharge", |ks| {
+                ks.db_mut(0).idx.degrade_all_live();
+                for id in [1, 2] {
+                    assert!(ks.idx_sidecar_discharge_veto(NsId(0), IndexId(id)), "it was set");
+                }
+            }),
+        ];
+        for (site, empty) in sites {
+            let run = |ids: &[u32], filled: u64| {
+                let mut ks = indexed(&[1, 2]);
+                for &id in ids {
+                    fill(&mut ks, NsId(0), IndexId(id), 0..filled);
+                }
+                let was = ks.report().idx_tree_bytes;
+                let before = (ALLOC.thread_allocations(), ALLOC.thread_freed_bytes());
+                empty(&mut ks);
+                let after = (ALLOC.thread_allocations(), ALLOC.thread_freed_bytes());
+                (ks, was, (after.0 - before.0, after.1 - before.1))
+            };
+            let (_, _, bare) = run(&[], 0);
+            let (mut ks, was, took) = run(&[1, 2], 20_000);
+            let dropped = ks.idx_backing().tree_unsliced_drops;
+            assert_eq!(dropped, 0, "{site}: chunks freed inside the step");
+            assert_eq!(took, bare, "{site}: allocator calls and freed bytes of the trees");
+            assert_eq!(ks.report().idx_tree_bytes, was, "{site}: spares count until freed");
+            check_marks(&ks);
+            let start = ks.idx_backing().trim_allocations;
+            let ticks = drain(&mut ks);
+            let trimmed = ks.idx_backing().trim_allocations - start;
+            assert_eq!(
+                u64::from(ticks),
+                trimmed.div_ceil(u64::from(IDX_TRIM_ALLOCATIONS_PER_TICK_MAX)),
+                "{site}: {trimmed} allocations"
+            );
+            let chunks = [1, 2].map(|id| tree(&ks, NsId(0), IndexId(id)).chunks());
+            assert_eq!(chunks, [3, 2], "{site}: one chunk of each pool it used");
+            let mut fresh = indexed(&[1, 2]);
+            for id in [1, 2] {
+                fill(&mut fresh, NsId(0), IndexId(id), 0..33);
+            }
+            assert_eq!(ks.report().idx_tree_bytes, fresh.report().idx_tree_bytes, "{site}");
+            // What is left is a tree like any other.
+            for id in [1, 2] {
+                fill(&mut ks, NsId(0), IndexId(id), 0..5_000);
+                assert_eq!(tree(&ks, NsId(0), IndexId(id)).validate(), Ok(()), "{site}");
+            }
+            check_marks(&ks);
+        }
+    }
+
+    /// At every budget a tick frees at most it, and at most the cell's limit;
+    /// from five up it frees something while a tree is marked.
+    #[test]
+    fn a_tick_keeps_to_its_budget() {
+        let mut ks = indexed(&[1, 2]);
+        for round in 0..4 {
+            for id in [1, 2] {
+                fill(&mut ks, NsId(0), IndexId(id), 0..20_000);
+            }
+            ks.flush_ns(NsId(0), NOW);
+            for budget in [0, 1, 2, 4, 5, 15, 16, 17, u32::MAX] {
+                let before = ks.idx_backing().trim_allocations;
+                let marked = ks.trees.marked_stores() > 0;
+                let answered = ks.idx_trim_tick(budget);
+                let freed = ks.idx_backing().trim_allocations - before;
+                let most = u64::from(budget.min(IDX_TRIM_ALLOCATIONS_PER_TICK_MAX));
+                assert!(freed <= most, "a tick of {budget} freed {freed}");
+                assert_eq!(u64::from(answered), freed, "what it charges");
+                if marked && budget >= 5 {
+                    assert!(freed > 0, "round {round}: a tick of {budget} freed nothing");
+                }
+                check_marks(&ks);
+            }
+            drain(&mut ks);
+        }
+    }
+
+    /// Every marked tree is trimmed once before any is twice, across stores,
+    /// an index's drop and a store's.
+    #[test]
+    fn every_marked_tree_has_its_turn() {
+        let mut ks = indexed(&[2, 4, 6]);
+        cache(&mut ks, EvictionPolicy::AllKeysRandom, None);
+        declare(&mut ks, CACHE, IndexId(8));
+        let all = [(0, 2), (0, 4), (0, 6), (16, 8)].map(|(ns, id)| (NsId(ns), IndexId(id)));
+        for (ns, id) in all {
+            fill(&mut ks, ns, id, 0..20_000);
+        }
+        ks.flush_all(NOW);
+        let turn = |ks: &mut Keyspace| {
+            assert!(matches!(ks.trim_step(TrimScope::Cell, 1), TrimStep::Freed(1)));
+            ks.trim_at.expect("a tree was trimmed")
+        };
+        for _ in 0..3 {
+            assert_eq!(all.map(|_| turn(&mut ks)), all);
+        }
+        assert_eq!(turn(&mut ks), all[0]);
+        let chunks = tree(&ks, NsId(0), IndexId(4)).chunks();
+        ks.idx_drop_finish(IndexId(4)).expect("declared");
+        assert_eq!(ks.idx_backing().tree_unsliced_drops, chunks, "an index's drop is counted");
+        check_marks(&ks);
+        assert_eq!([0; 3].map(|_| turn(&mut ks)), [all[2], all[3], all[0]]);
+        let chunks = chunks + tree(&ks, CACHE, IndexId(8)).chunks();
+        ks.ns_drop_uncataloged(b"cache").expect("known");
+        assert_eq!(ks.idx_backing().tree_unsliced_drops, chunks, "a store's drop is counted");
+        check_marks(&ks);
+        assert_eq!([0; 3].map(|_| turn(&mut ks)), [all[2], all[0], all[2]]);
+        drain(&mut ks);
+    }
+
+    /// Under a node limit the write gate and the tick free the spares of the
+    /// trees the hand's target counts before any key, whatever the policy; a
+    /// budgeted namespace's are not theirs.
+    #[test]
+    fn the_node_hand_frees_spares_before_keys() {
+        for policy in [EvictionPolicy::AllKeysRandom, EvictionPolicy::NoEviction] {
+            for tick in [false, true] {
+                let mut ks = indexed(&[1]);
+                cache(&mut ks, EvictionPolicy::AllKeysRandom, Some(1 << 30));
+                declare(&mut ks, CACHE, IndexId(2));
+                fill(&mut ks, NsId(0), IndexId(1), 0..20_000);
+                fill(&mut ks, CACHE, IndexId(2), 0..20_000);
+                ks.flush_all(NOW);
+                set_keys(&mut ks, NsId(0), 100);
+                let spares = tree(&ks, NsId(0), IndexId(1)).memory().total_bytes();
+                let limit = ks.pool_used_bytes() - spares / 2;
+                ks.set_pressure(PressureConfig { limit_bytes: limit, policy, samples: 5 });
+                assert!(ks.over_limit(), "the spares count until freed");
+                if tick {
+                    let evicted = ks.evict_tick(NOW, EvictBudget::default());
+                    assert_eq!(evicted.evicted, 0, "a key died with a tree marked");
+                    assert!((1..=64).contains(&evicted.spares_freed));
+                } else {
+                    assert_eq!(ks.free_for_write(NOW), Ok(()), "{policy:?}");
+                }
+                assert_eq!(ks.db(0).expect("db 0").len(), 100, "keys died with a tree marked");
+                assert!(tick || !ks.over_limit());
+                let stores: Vec<_> = ks
+                    .stores_by_ns()
+                    .filter(|(_, s, _)| s.idx.marked().count() > 0)
+                    .map(|(ns, ..)| ns)
+                    .collect();
+                assert!(stores.contains(&CACHE), "its spares are its own budget's");
+                assert!(stores.contains(&NsId(0)), "a pass stops at its target");
+                check_marks(&ks);
+            }
+        }
+    }
+
+    /// The same for a namespace's own budget, which counts its trees alone.
+    #[test]
+    fn a_namespace_pass_frees_its_spares_before_its_keys() {
+        for policy in [EvictionPolicy::AllKeysRandom, EvictionPolicy::NoEviction] {
+            for tick in [false, true] {
+                let mut ks = indexed(&[1]);
+                cache(&mut ks, policy, Some(1 << 30));
+                declare(&mut ks, CACHE, IndexId(2));
+                fill(&mut ks, NsId(0), IndexId(1), 0..20_000);
+                fill(&mut ks, CACHE, IndexId(2), 0..20_000);
+                ks.flush_all(NOW);
+                set_keys(&mut ks, CACHE, 100);
+                let other = tree(&ks, NsId(0), IndexId(1)).memory().total_bytes();
+                let spares = tree(&ks, CACHE, IndexId(2)).memory().total_bytes();
+                let store = ks.ns_store(CACHE).expect("store");
+                let share = store.used_bytes() + spares / 2;
+                ks.ns_set_memory(b"cache", Some(policy), Some(share)).expect("a budget");
+                assert!(ks.ns_over_limit(CACHE), "the spares count until freed");
+                if tick {
+                    let evicted = ks.evict_tick(NOW, EvictBudget::default());
+                    assert_eq!(evicted.evicted, 0, "a key died with a tree marked");
+                    assert!((1..=64).contains(&evicted.spares_freed));
+                } else {
+                    assert_eq!(ks.ns_free_for_write(CACHE, NOW), Some(Ok(())), "{policy:?}");
+                }
+                assert_eq!(ks.ns_store(CACHE).expect("store").len(), 100, "its keys stay");
+                let left = tree(&ks, NsId(0), IndexId(1)).memory().total_bytes();
+                assert_eq!(left, other, "another store's spares are not its budget's");
+                check_marks(&ks);
+            }
+        }
+    }
+
+    /// Once no counted tree is marked the pass evicts, and what it spent on
+    /// spares is spent.
+    #[test]
+    fn keys_follow_the_spares_within_one_allowance() {
+        let mut ks = indexed(&[2]);
+        fill(&mut ks, NsId(0), IndexId(2), 0..5_000);
+        ks.flush_ns(NsId(0), NOW);
+        set_keys(&mut ks, NsId(0), 1_000);
+        let pressure =
+            PressureConfig { limit_bytes: 1, policy: EvictionPolicy::AllKeysRandom, samples: 5 };
+        ks.set_pressure(pressure);
+        let stats = ks.evict_tick(NOW, EvictBudget::default());
+        assert!(stats.spares_freed > 0, "VACUOUS: no spare was freed");
+        assert!(stats.evicted > 0, "VACUOUS: no key was evicted");
+        assert_eq!(stats.evicted + stats.spares_freed, 64, "one allowance for both");
+        assert_eq!(ks.trees.marked_stores(), 0, "no key died before the last spare");
+    }
+
+    /// Spares under a live last chunk mark nothing and no tick frees one;
+    /// the next draws take them, and the last block's leaving marks the tree.
+    #[test]
+    fn pinned_spares_wait_for_the_chunk_above_them() {
+        let (id, db) = (IndexId(1), NsId(0));
+        let mut ks = indexed(&[1]);
+        fill(&mut ks, db, id, 0..20_000);
+        for v in 0..19_999 {
+            assert!(remove(&mut ks, db, id, v));
+        }
+        check_marks(&ks);
+        assert_eq!(ks.trees.marked_stores(), 0, "nothing a step can free");
+        assert_eq!(ks.idx_trim_tick(u32::MAX), 0);
+        let (was, bytes) = (ks.idx_backing(), ks.report().idx_tree_bytes);
+        assert!(was.heap_pinned_bytes > 1 << 19, "VACUOUS: {was:?}");
+        assert!(was.heap_pinned_bytes < was.heap_free_bytes, "free blocks are no spares");
+        fill(&mut ks, db, id, 0..10_000);
+        let reused = ks.idx_backing();
+        assert_eq!(ks.report().idx_tree_bytes, bytes, "the draws took what was pinned");
+        assert!(reused.heap_pinned_bytes < was.heap_pinned_bytes, "the lowest spares first");
+        for v in (0..10_000).chain([19_999]) {
+            assert!(remove(&mut ks, db, id, v));
+        }
+        check_marks(&ks);
+        assert_eq!(ks.trees.marked_stores(), 1);
+        assert_eq!(ks.idx_backing().heap_pinned_bytes, 0);
+        drain(&mut ks);
+        assert!(ks.report().idx_tree_bytes < bytes / 2);
+    }
+
+    /// The marks stay the trees' answers through inserts, removals, truncates,
+    /// ticks, refused draws and drops, in a fixed pseudo-random order.
+    #[test]
+    fn the_marks_follow_every_mutation() {
+        use inf_foundation::fault::{self, FaultSpec};
+        let mut ks = indexed(&[1, 2, 3, 4]);
+        let mut held = [0u64; 5];
+        let (mut seed, mut marked, mut refused) = (0x9E37_79B9_7F4A_7C15_u64, 0u32, 0u32);
+        for step in 0..4_000u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let id = IndexId(1 + (seed >> 8) as u32 % 4);
+            let count = &mut held[id.0 as usize];
+            match seed % 16 {
+                0..=6 => {
+                    fill(&mut ks, NsId(0), id, *count..*count + 40);
+                    *count += 40;
+                }
+                7..=11 => {
+                    for v in count.saturating_sub(60)..*count {
+                        assert!(remove(&mut ks, NsId(0), id, v));
+                    }
+                    *count = count.saturating_sub(60);
+                }
+                12 if seed & 0x100_0000 == 0 => {
+                    ks.idx_sidecar_reset(NsId(0), id);
+                    *count = 0;
+                }
+                13 => {
+                    // Inserts up to one whose growth is refused.
+                    for _ in 0..200 {
+                        fault::arm(crate::fault::IDX_BACKING_REFUSE, FaultSpec::Nth(1));
+                        let at = PkRef::from_key_hash(*count);
+                        let got = ks.idx_tree_insert(NsId(0), id, &key(id, *count), at);
+                        fault::disarm(crate::fault::IDX_BACKING_REFUSE);
+                        if got != Some(Ok(true)) {
+                            refused += 1;
+                            break;
+                        }
+                        *count += 1;
+                    }
+                }
+                _ => {
+                    ks.idx_trim_tick(seed as u32 % 8);
+                }
+            }
+            marked += u32::from(ks.trees.marked_stores() > 0);
+            check_marks(&ks);
+            if step % 256 == 0 {
+                assert_eq!(tree(&ks, NsId(0), id).validate(), Ok(()));
+            }
+        }
+        assert!(marked > 100, "VACUOUS: marked at {marked} steps");
+        assert!(refused > 10, "VACUOUS: {refused} draws refused");
+        #[cfg(debug_assertions)]
+        assert!(ks.idx_walks() > 100, "VACUOUS: {} debug walks", ks.idx_walks());
+    }
+}

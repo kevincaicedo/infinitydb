@@ -31,8 +31,10 @@ impl Keyspace {
         // Attach-block sync point (ADR-0076 D1): a materialized store
         // gets its tree now; a lazy store installs at materialization.
         #[cfg(feature = "doc")]
+        let trees = self.trees.clone();
+        #[cfg(feature = "doc")]
         if let Some((store, issuer)) = self.existing_store_and_issuer(attach.3) {
-            store.idx.install(attach.0, attach.1, attach.2, &program, issuer);
+            store.idx.install(attach.0, attach.1, attach.2, &program, issuer, &trees);
         }
         self.refresh_pressure();
         Ok(())
@@ -170,15 +172,18 @@ impl Keyspace {
         }
     }
 
-    /// Mutable tree access for `(ns, id)` — S05's backfill walk inserts
-    /// through this; tests grow trees without a document corpus.
+    /// Inserts a pair in `(ns, id)`'s tree: tests and benches grow one with
+    /// no document corpus. `None` until the store materializes or when
+    /// undeclared.
     #[cfg(feature = "doc")]
-    pub fn idx_tree_mut(
+    pub fn idx_tree_insert(
         &mut self,
         ns: NsId,
         id: IndexId,
-    ) -> Option<&mut crate::index_registry::IndexTree> {
-        self.existing_store_mut(ns).and_then(|s| s.idx.tree_mut(id))
+        key: &[u8],
+        at: crate::ordered::PkRef,
+    ) -> Option<Result<bool, crate::ordered::OrderedMapError>> {
+        self.existing_store_mut(ns)?.idx.tree_mut(id).map(|tree| tree.insert(key, at))
     }
 
     /// This cell's tree for `(ns, id)` (tests, S05's walk, S11's range
@@ -318,7 +323,7 @@ impl Keyspace {
         &mut self,
         ns: NsId,
         id: IndexId,
-    ) -> Option<&mut crate::index_registry::IndexTree> {
+    ) -> Option<&mut crate::index_trim::MarkedTree> {
         let store = if ns.0 < FIRST_NAMED_NS_ID {
             self.db_mut(ns.0 as usize)
         } else {

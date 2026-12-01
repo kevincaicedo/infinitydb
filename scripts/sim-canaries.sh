@@ -2016,8 +2016,14 @@ ordered_rows=(
   # Planted, the clock alone, and at the stall's end a client whose PING waits in the net for a
   # receive buffer is closed with it unread.
   "inf_canary_timeout_since_ignores_stall crate-test inf-sim lib timeout_spares_the_replies_of_a_stalled_cell reply-owed-close"
+  # A flush, a rebuild, a sidecar's discard and a boot veto's discharge empty an index's tree in
+  # place, and the ticks free its chunks. Planted, a new tree takes its place and the old one is
+  # dropped in the step.
+  "inf_canary_tree_dropped_inline crate-test inf-store lib a_site_that_empties_a_tree_frees_nothing_and_the_ticks_free_the_rest chunks freed inside the step"
   # A trim step of that pool frees past its budget.
   "inf_canary_trim_unbounded crate-test inf-store lib a_trim_step_keeps_to_its_budget on a budget of 1"
+  # And so does the cell's MAINTAIN tick, over every marked tree's pools.
+  "inf_canary_trim_unbounded crate-test inf-store lib a_tick_keeps_to_its_budget a tick of 2 freed"
   # ADR-0156 D3: only a consumed `Unlinked` or `AlreadyAbsent` drops a file's
   # owner. Planted, the cell drops it at any result, so a failed unlink is
   # never retried, and the dropped namespace's file is on the disk once

@@ -213,6 +213,20 @@ pub const POOL_FIRST_CHUNK_NODES: u32 = 16;
 /// returned to the allocator, and the next growth asks for them again.
 pub const POOL_SPARE_CHUNKS_KEEP: u32 = 1;
 
+/// Allocations of index trees' backing one MAINTAIN tick of a cell may free.
+/// Owner: `Keyspace::idx_trim_tick`, which charges one Maintenance unit each.
+/// Crossing: the step yields, and a later tick resumes after the last tree
+/// trimmed.
+pub const IDX_TRIM_ALLOCATIONS_PER_TICK_MAX: u32 = 16;
+
+/// Allocations a budget covers to be sure one trim step frees something: a
+/// chunk and the four pages its leaving can empty. Owner: the trim, and the
+/// eviction pass, which reads its target again after each. Crossing: a
+/// smaller budget may free nothing, and the step yields.
+pub const IDX_TRIM_STEP_ALLOCATIONS: u32 = 5;
+
+const _: () = assert!(IDX_TRIM_ALLOCATIONS_PER_TICK_MAX >= IDX_TRIM_STEP_ALLOCATIONS);
+
 /// The smallest and the largest block of an ordered map's suffix heap, in
 /// bytes: a suffix takes its length and 4 B of tags, rounded up to 8 B, and
 /// the largest holds the longest. Owner: the heap. Crossing: a suffix of 5 to

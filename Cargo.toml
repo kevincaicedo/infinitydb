@@ -444,6 +444,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_timer_owners_short)',
     'cfg(inf_canary_timer_park_hides_due)',
     'cfg(inf_canary_timer_reuse_in_callback)',
+    'cfg(inf_canary_tree_dropped_inline)',
     'cfg(inf_canary_trim_unbounded)',
     'cfg(inf_canary_unattainable_deferred)',
     'cfg(inf_canary_unlink_result_ignored)',
