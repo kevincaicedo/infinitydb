@@ -17,6 +17,8 @@
 //!   and the one that has none begins nothing and refuses writes.
 //! - **the discovery over a full staging buffer, a checkpoint due**: the begin
 //!   waits, and follows the buffer's seal.
+//! - **a document over a part-full staging buffer**, its estimate above what is
+//!   left: it parks for the frame's release and asks again, the space with it.
 //! - **a name a refused creation left**: the space back, the cell reopens.
 
 use std::os::fd::RawFd;
@@ -236,9 +238,26 @@ impl Leg {
         }
     }
 
+    /// Plain writes of `big`, half a segment each, until the next one's frame
+    /// rotates the log: the second past a rotation is the last before the next.
+    fn fill_to_a_rotation(&mut self, big: &[u8]) {
+        let mut past = 0;
+        while past < 2 {
+            let rotations = self.life.stats().segment_rotations;
+            let reply = self.call(false, &[b"SET".to_vec(), b"big".to_vec(), big.to_vec()]);
+            assert_eq!(reply, b"+OK\r\n");
+            self.life.run_for(SETTLED);
+            past = if self.life.stats().segment_rotations > rotations { 1 } else { past + 1 };
+        }
+    }
+
     /// Sends `argv` but its last two bytes, all of it taken by the cell.
     fn held_back(&mut self, tiered: bool, argv: &[&[u8]]) -> RawFd {
         let fd = if tiered { self.tier.fd } else { self.plain.fd };
+        self.held_back_on(fd, argv)
+    }
+
+    fn held_back_on(&mut self, fd: RawFd, argv: &[&[u8]]) -> RawFd {
         let bytes = super::super::encode(argv);
         let net = &self.life.node.nets[0];
         net.borrow_mut().client_send(fd, &bytes[..bytes.len() - 2]);
@@ -433,17 +452,8 @@ fn full_builder(seed: u64) -> bool {
     while (RecordView::StringPostImage { ns, key: b"c:0", value: &value }).encoded_len() > room {
         value.pop();
     }
-    // A segment holds two frames of the ring's size: the second one past a
-    // rotation is the last before the next.
     let big = padded("y", 0, room - 1_000);
-    let mut past = 0;
-    while past < 2 {
-        let rotations = leg.life.stats().segment_rotations;
-        let reply = leg.call(false, &[b"SET".to_vec(), b"big".to_vec(), big.clone()]);
-        assert_eq!(reply, b"+OK\r\n");
-        leg.life.run_for(SETTLED);
-        past = if leg.life.stats().segment_rotations > rotations { 1 } else { past + 1 };
-    }
+    leg.fill_to_a_rotation(&big);
     arm(PREALLOC_NO_SPACE, FaultSpec::Always);
     let rotations = leg.life.stats().segment_rotations;
     // Both writes are in the cell but for their last two bytes; the second
@@ -468,6 +478,73 @@ fn full_builder(seed: u64) -> bool {
     let published = leg.life.stats().manifests_published;
     leg.life.until("the swap", |life| life.stats().manifests_published > published);
     met
+}
+
+/// A document of `text` bytes sent in the step that stages a record `left`
+/// short of the ring, behind a frame that rotates the log; with the space
+/// gone, that step's MAINTAIN finds it. Answers whether the document parked
+/// behind that record, with the space as it is asked.
+fn over_a_part_full_builder(seed: u64, (text, left): (usize, usize), space: bool) -> bool {
+    let row = format!("seed {seed}, {text} bytes over {left} left, space {space}");
+    let observer = TraceObserver::default();
+    let mut leg = Leg::boot(&shape(seed, b"everysec"), &observer, b"256kb");
+    let mut doc = leg.life.client();
+    let room = leg.life.stats().staging_capacity_bytes as usize - 44;
+    let big = padded("y", 0, room - 1_000);
+    leg.fill_to_a_rotation(&big);
+    if !space {
+        arm(PREALLOC_NO_SPACE, FaultSpec::Always);
+    }
+    let part = padded("p", 0, room - left);
+    let text = format!("{{\"a\":\"{}\"}}", "v".repeat(text)).into_bytes();
+    let before = leg.life.stats();
+    let rotates = leg.held_back(false, &[b"SET", b"big", &big]);
+    let fills = leg.held_back(true, &[b"SET", b"c:0", &part]);
+    let waits = leg.held_back_on(doc.fd, &[b"JSON.SET", b"part", b"$", &text]);
+    leg.finish(rotates);
+    leg.life.step();
+    leg.finish(fills);
+    leg.finish(waits);
+    let mut filled = false;
+    let until = leg.life.clock.now().saturating_add(ANSWER_IN);
+    let reply = loop {
+        leg.life.step();
+        if let Some(reply) = doc.recv(&mut leg.life.node) {
+            break reply;
+        }
+        filled |= leg.tier.recv(&mut leg.life.node).is_some();
+        assert!(leg.life.clock.now() < until, "{row}: unanswered");
+    };
+    let stats = leg.life.stats();
+    // The record was applied ahead of the document, whose writer then parked.
+    let parked = filled && stats.admission_parked_total > before.admission_parked_total;
+    let found = stats.segment_prealloc_failures > before.segment_prealloc_failures;
+    let shown = String::from_utf8_lossy(&reply);
+    assert!(reply == b"+OK\r\n" || (reply == REFUSED && found), "{row}: answered {shown}");
+    if !parked || found == space {
+        return false;
+    }
+    let (want, staged): (&[u8], _) = if space { (b"+OK\r\n", 3) } else { (REFUSED, 2) };
+    assert_eq!(shown, String::from_utf8_lossy(want), "{row}");
+    assert_eq!(stats.records_appended - before.records_appended, staged, "{row}: staged");
+    let exists = leg.life.call(&mut doc, &[b"EXISTS", b"part"]);
+    assert_eq!(exists, format!(":{}\r\n", u8::from(space)).as_bytes(), "{row}: applied");
+    true
+}
+
+#[test]
+fn a_document_over_a_part_full_buffer_parks_and_asks_again() {
+    /// Four rows, and a boot a seed.
+    const SEEDS: u64 = 4;
+    // Its record is above what is left, and within it; its estimate, four
+    // times its text, above what is left and under an empty ring's both times.
+    for size in [(10_000, 7_000), (10_000, 30_000)] {
+        for space in [true, false] {
+            let parked = (0..SEEDS).filter(|&seed| over_a_part_full_builder(seed, size, space));
+            let parked = parked.count();
+            assert!(parked > 0, "VACUOUS part-full: {size:?}, space {space}: none parked");
+        }
+    }
 }
 
 #[test]

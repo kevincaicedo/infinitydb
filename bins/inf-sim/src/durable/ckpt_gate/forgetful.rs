@@ -616,12 +616,29 @@ pub(super) const COMMITTED: u64 = 2;
 /// none.
 #[test]
 fn a_refused_open_keeps_its_image() {
+    /// The swap's back-off, in slices: one an iteration.
+    const BACKOFF_SLICES: u32 = 64;
     for refused in [0, 1, 16] {
         let (mut rig, mut client, model) = Rig::loaded(scenario(u64::from(refused), 0));
         rig.fs.arm(|faults| faults.refuse_opens = refused);
         rig.ok(&mut client, &[b"INF.CKPT"]);
-        assert!(rig.ends_in(ENDS_IN, |rig| rig.published() == COMMITTED), "{refused}: no commit");
+        let (mut slices, mut opens) = (0u32, Vec::new());
+        let by = rig.clock.now().saturating_add(ENDS_IN);
+        while rig.published() < COMMITTED {
+            assert!(rig.clock.now() < by, "{refused}: no commit");
+            let counted = rig.stats().manifests_aborted;
+            rig.step().expect("a served step");
+            slices += 1;
+            if rig.stats().manifests_aborted > counted {
+                opens.push(slices);
+            }
+        }
         assert!(rig.fs.spent(), "VACUOUS refused-open: {refused} armed, some left");
+        assert_eq!(opens.len(), refused as usize, "{refused}: a slice opens once");
+        for pair in opens.windows(2) {
+            let apart = pair[1] - pair[0];
+            assert_eq!(apart, BACKOFF_SLICES + 1, "{refused}: slices between refused opens");
+        }
         let stats = rig.stats();
         let walks = rig.ckpts().completed;
         assert_eq!(walks, COMMITTED, "{refused} refused: a second walk");

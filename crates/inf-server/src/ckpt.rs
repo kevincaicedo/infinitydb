@@ -1534,6 +1534,9 @@ mod tests {
     /// an interval derived from the image is past it, the floor is not.
     const FLOOR: u64 = 6_000;
     const PAST_BEGIN: u64 = 7_000;
+    /// The automatic trigger's record cap, and the records staged at the begin.
+    const CAP_RECORDS: u64 = 100;
+    const RECORDS_AT_BEGIN: u64 = 50;
     const EIO: i32 = 5;
 
     /// Drives `ckpt` through an attempt `began` began and `ended` ended, and
@@ -1543,7 +1546,7 @@ mod tests {
         ckpt.requested = began != Began::Interval;
         assert!(ckpt.should_begin(at_begin, 0), "{began:?} begins it");
         ckpt.consume_request();
-        (ckpt.bytes_at_begin, ckpt.records_at_begin) = (at_begin, 1);
+        (ckpt.bytes_at_begin, ckpt.records_at_begin) = (at_begin, RECORDS_AT_BEGIN);
         ckpt.open_stream(1, Lsn::new(SegmentId(0), 40), vec![16], false, Nanos::ZERO)
             .expect("stream");
         if let CkptPhase::Stream(st) = &mut ckpt.phase {
@@ -1601,7 +1604,12 @@ mod tests {
                     let row = format!("({began:?}, {ended:?}, interval on {interval_on})");
                     let fs = SimDisk::new();
                     let dirs = create_cell_dirs(&fs, Path::new("data/shard-0")).expect("dirs");
-                    let cfg = CkptConfig { interval_bytes: FLOOR, ..CkptConfig::default() };
+                    let cfg = CkptConfig {
+                        interval_bytes: FLOOR,
+                        replay_records_per_s: CAP_RECORDS,
+                        replay_budget_s: 1,
+                        ..CkptConfig::default()
+                    };
                     let mut ckpt = CkptCell::new(fs.clone(), dirs.ckpt, 0, cfg).expect("cell");
                     let frames = attempt(&fs, &mut ckpt, began, ended);
                     if !interval_on {
@@ -1613,6 +1621,10 @@ mod tests {
                     assert_eq!(ckpt.requested, by_request, "the latch, {row}");
                     let begins = by_request || (owed && interval_on);
                     assert_eq!(ckpt.should_begin(frames, 1), begins, "what begins, {row}");
+                    // The record cap alone, short of it since the begin and at it.
+                    let since = |records| ckpt.should_begin(0, RECORDS_AT_BEGIN + records);
+                    assert_eq!(since(CAP_RECORDS - 1), begins, "short of the cap, {row}");
+                    assert_eq!(since(CAP_RECORDS), by_request || interval_on, "the cap, {row}");
                 }
             }
         }

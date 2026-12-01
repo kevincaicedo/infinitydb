@@ -215,6 +215,34 @@ fn to_the_footer(life: &mut Life, client: &mut MiniClient, storm: &mut impl Load
     }
 }
 
+/// A walk captures a key once: a write behind its cursor is in no image of
+/// it. So a request made mid-walk is answered by the next walk's commit.
+#[test]
+fn a_request_made_mid_walk_is_answered_by_the_next_walk() {
+    const MID_WALK: Nanos = Nanos(50_000_000);
+    const WAIT: &[&[u8]] = &[b"INF.CKPT", b"WAIT"];
+    for seed in 0..4 {
+        let (mut life, mut first, _storm, _log) = loaded(&shape(seed), &TraceObserver::default());
+        let mut second = life.client();
+        first.send(&mut life.node, WAIT);
+        life.until("the walk", |life| life.stats().ckpt_in_progress == 1);
+        life.run_for(MID_WALK);
+        assert_eq!(life.stats().ckpt_in_progress, 1, "VACUOUS mid-walk: seed {seed}");
+        second.send(&mut life.node, WAIT);
+        life.until("the first commit", |life| life.stats().manifests_published == WATCHED_CKPT);
+        life.until("the next walk", |life| life.stats().ckpt_in_progress == 1);
+        life.run_for(MID_WALK);
+        assert_eq!(life.stats().manifests_published, WATCHED_CKPT, "VACUOUS next-walk: {seed}");
+        assert!(first.recv(&mut life.node).is_some(), "seed {seed}: the first is answered");
+        let early = second.recv(&mut life.node);
+        assert!(early.is_none(), "seed {seed}: answered by the walk it arrived in: {early:?}");
+        life.until("the next commit", |life| life.stats().manifests_published > WATCHED_CKPT);
+        life.run_for(MID_WALK);
+        let reply = second.recv(&mut life.node).expect("the second is answered");
+        assert!(!reply.starts_with(b"-"), "seed {seed}: the second answered {reply:?}");
+    }
+}
+
 /// The log's barriers kept queued from the footer on: the swap stands at the
 /// gate and nothing else of the cell does. A second request finds it there:
 /// nothing begins until the first commits, and each request is answered.

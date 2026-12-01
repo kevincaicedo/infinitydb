@@ -47,6 +47,27 @@ impl LogAdmission {
             LogAdmission::NoSpace
         }
     }
+
+    /// The marker's rule, `bytes` encoded: the ring's two arms, then whether
+    /// the frame that would carry it has a segment.
+    fn judge_marker<F: SegmentFs>(
+        ring: &StagingRing,
+        rotor: &SegmentRotor<F>,
+        bytes: usize,
+    ) -> LogAdmission {
+        // A marker's bytes are the varints of two small ids.
+        let marker_len = u32::try_from(bytes).unwrap_or(u32::MAX);
+        // Canary: at the exhaustion the marker asks the segment alone.
+        if cfg!(inf_canary_ckpt_marker_skips_ring)
+            && rotor.space_exhausted()
+            && rotor.frame_has_segment(marker_len)
+        {
+            return LogAdmission::Fits;
+        }
+        LogAdmission::judge(ring, bytes, || {
+            rotor.frame_has_segment(ring.pending_frame_len().saturating_add(marker_len))
+        })
+    }
 }
 
 impl<F: SegmentFs> DurableCell<F> {
@@ -57,30 +78,20 @@ impl<F: SegmentFs> DurableCell<F> {
         LogAdmission::judge(&self.staging, bytes, || !self.rotor.space_exhausted())
     }
 
-    /// The admission of a checkpoint's begin marker, `bytes` encoded: the
-    /// ring's two arms, then whether the frame that would carry it has a
-    /// segment. Past the exhaustion a marker has the block the geometry
-    /// keeps, since a checkpoint is what frees a segment.
+    /// The admission of a checkpoint's begin marker, `bytes` encoded. Past
+    /// the exhaustion a marker has the block the geometry keeps, since a
+    /// checkpoint is what frees a segment.
     pub fn admit_marker(&self, bytes: usize) -> LogAdmission {
-        // A marker's bytes are the varints of two small ids.
-        let marker_len = u32::try_from(bytes).unwrap_or(u32::MAX);
-        // Canary: at the exhaustion the marker asks the segment alone.
-        if cfg!(inf_canary_ckpt_marker_skips_ring)
-            && self.rotor.space_exhausted()
-            && self.rotor.frame_has_segment(marker_len)
-        {
-            return LogAdmission::Fits;
-        }
-        LogAdmission::judge(&self.staging, bytes, || {
-            let frame_len = self.staging.pending_frame_len().saturating_add(marker_len);
-            self.rotor.frame_has_segment(frame_len)
-        })
+        LogAdmission::judge_marker(&self.staging, &self.rotor, bytes)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use inf_log::{LogGeometry, StagingConfig};
+    use std::path::Path;
+
+    use inf_log::fs::mem::MemFs;
+    use inf_log::{LogGeometry, Lsn, SegmentConfig, SegmentId, StagingConfig};
 
     use super::*;
 
@@ -132,6 +143,45 @@ mod tests {
                     assert_eq!(got, want, "{bytes} bytes over {staged} staged, space {space}");
                     assert_eq!(asked, bytes <= left, "the space is asked last: {bytes} bytes");
                 }
+            }
+        }
+    }
+
+    /// A packed segment with `left` bytes of room, and no next one.
+    fn rotor_with_room(left: u32) -> SegmentRotor<MemFs> {
+        let fs = MemFs::new();
+        fs.create_dir_all(Path::new("log")).expect("the log directory");
+        let staging = StagingConfig::with_capacity(RING_BYTES);
+        let segment = SegmentConfig { segment_bytes: 4 * RING_BYTES, ..SegmentConfig::default() };
+        let geometry = LogGeometry::new(staging, segment).expect("a legal geometry");
+        let rotor = SegmentRotor::create_fresh_deferred(fs, "log".into(), geometry);
+        let mut rotor = rotor.expect("a segment");
+        while segment.segment_bytes - rotor.append_cursor().offset > left {
+            let room = segment.segment_bytes - rotor.append_cursor().offset;
+            let frame = (room - left).min(RING_BYTES);
+            let slot = rotor.begin_frame(frame, 0).expect("room");
+            let _ = rotor.commit_frame_queued(slot);
+        }
+        assert_eq!(rotor.append_cursor(), Lsn::new(SegmentId(0), segment.segment_bytes - left));
+        rotor
+    }
+
+    /// The judged frame is the one that would carry the marker, its own bytes
+    /// among it: over an empty builder and over a staged record, where the
+    /// segment has the frame's bytes less one, its bytes, and one more.
+    #[test]
+    fn a_markers_own_bytes_are_in_the_judged_frame() {
+        let marker = MutationEffect::CkptBegin { ckpt_id: 7 }.encoded_len();
+        for staged in [0, 200] {
+            let ring = ring(staged);
+            let frame = u32::try_from(FRAMING_BYTES + staged + marker).expect("a frame");
+            for (left, want) in [
+                (frame - 1, LogAdmission::NoSpace),
+                (frame, LogAdmission::Fits),
+                (frame + 1, LogAdmission::Fits),
+            ] {
+                let got = LogAdmission::judge_marker(&ring, &rotor_with_room(left), marker);
+                assert_eq!(got, want, "{left} bytes left for a frame of {frame}");
             }
         }
     }
