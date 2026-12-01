@@ -16,7 +16,9 @@
 //!   string index tree in a loop, so chunks are mapped and unmapped; three
 //!   read records of their own store. `loop=idle` runs the same thread
 //!   probing one built tree instead. `loop=hammer` maps, writes and unmaps
-//!   1 MiB as fast as it can: the planted red, whose percentiles must move.
+//!   a page as fast as it can: the planted red, whose percentiles must move.
+//!   A p99 moves where over 1 % of the reads are hit; unmapping 1 MiB at a
+//!   time spends itself on page faults and hits 0.1 % of them.
 //!   `tlb_shootdowns` on the readers' CPUs is the liveness figure. The reads
 //!   are the store's: no command of the wire declares an index tree.
 //!
@@ -275,12 +277,12 @@ fn pin(cpu: usize) {
     assert_eq!(pinned, 0, "CPU {cpu} is this process's");
 }
 
-/// The planted red: 1 MiB mapped, written and unmapped.
+/// The planted red: a page mapped, written and unmapped.
 #[allow(unsafe_code, reason = "bench target: the planted mapping loop")]
 fn map_and_unmap() {
-    const BYTES: usize = 1 << 20;
+    const BYTES: usize = 4_096;
     // SAFETY: an anonymous private mapping at an address the kernel picks;
-    // every write is inside it, and it is unmapped once, unaliased.
+    // the write is inside it, and it is unmapped once, unaliased.
     unsafe {
         let at = libc::mmap(
             std::ptr::null_mut(),
@@ -290,10 +292,8 @@ fn map_and_unmap() {
             -1,
             0,
         );
-        assert_ne!(at, libc::MAP_FAILED, "1 MiB maps");
-        for page in (0..BYTES).step_by(4_096) {
-            at.cast::<u8>().add(page).write_volatile(1);
-        }
+        assert_ne!(at, libc::MAP_FAILED, "a page maps");
+        at.cast::<u8>().write_volatile(1);
         assert_eq!(libc::munmap(at, BYTES), 0, "the mapping is this frame's");
     }
 }
