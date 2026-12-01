@@ -1208,7 +1208,7 @@ impl Keyspace {
     }
 
     /// Ascending ids of durable namespaces — the checkpoint walk order
-    /// (M2-S10, ADR-0016 D2; memory namespaces have a null log and null
+    /// (M2-S10, ADR-0221 D8; memory namespaces have a null log and null
     /// checkpoint coverage).
     #[must_use]
     pub fn durable_ns_ids(&self) -> Vec<u32> {
@@ -1443,7 +1443,7 @@ impl Keyspace {
             // log) — memory-mode namespaces have no extents, so nothing
             // in a CellStore can apply it.
             LogRecordView::StringExtentRef { .. } => Ok(ReplayOutcome::SkippedReserved),
-            // Checkpoint marker (M2-S10, ADR-0016 D3): carries no state —
+            // Checkpoint marker (M2-S10, ADR-0221 D9): carries no state —
             // S13's recovery orchestration consumes its LSN, not replay.
             LogRecordView::CkptBegin { .. } => Ok(ReplayOutcome::SkippedMarker),
             LogRecordView::DocFull { ns, key, lineage, version, idoc } => {

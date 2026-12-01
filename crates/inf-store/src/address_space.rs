@@ -326,7 +326,7 @@ pub struct AddressSpace {
     /// walk is in flight, the head must not pass a record the walk
     /// images — a release past one would strand it on disk mid-walk,
     /// forcing the walker to choose between a cold read and a lie. One
-    /// walk per cell, ever (the ADR-0016 D7 posture); flush and seal
+    /// walk per cell, ever (the ADR-0221 D13 posture); flush and seal
     /// stay unpinned, so backpressure targets keep waking.
     walk_pin: Option<WalkPin>,
     /// Record-release pin (M4.5-S37, ADR-0093 D3): while a shadow ticket
@@ -416,7 +416,7 @@ impl AddressSpace {
     ///
     /// # Panics
     /// Panics when a walk is already pinned (one checkpoint in flight
-    /// per cell, ever — ADR-0016 D7). Debug-panics on a `lowest_image`
+    /// per cell, ever — ADR-0221 D13). Debug-panics on a `lowest_image`
     /// at or above `W`, or below the head (an image that already went
     /// cold — the state the pin exists to prevent).
     pub fn begin_walk(&mut self, lowest_image: Option<LogicalAddr>) -> LogicalAddr {

@@ -23,12 +23,12 @@
 //!   ordering without fsync). A file whose create did not survive
 //!   vanishes with all its data, fdatasync'd or not (the classic
 //!   fsync-the-directory lesson); a remove that did not survive
-//!   resurrects the file (ADR-0017's boot-GC re-collection).
+//!   resurrects the file (ADR-0221 D16's boot-GC re-collection).
 //! - `create_segment`'s prealloc **length** is durable-if-the-name-
 //!   survives (`StdSegmentFs` syncs the file at create; the blocks are
 //!   holes — ADR-0119 D1); `create_segment_unsynced`'s length is pending
 //!   until a barrier on the fd, like its bytes (F-L04-05, ADR-0119 A2);
-//!   `create_meta` carries no durability side effects (ADR-0017).
+//!   `create_meta` carries no durability side effects (ADR-0221 D15).
 //! - A `Direct` tier file (`create_tier`/`open_tier`) and a `Direct`
 //!   segment assert the `O_DIRECT` alignment contract on every write
 //!   (offset and length on the 4 KiB block) — the sim catches what tmpfs
@@ -2086,7 +2086,7 @@ impl SegmentFs for SimDisk {
     }
 
     fn create_meta(&self, path: &Path) -> io::Result<Self::File> {
-        // No durability side effects (ADR-0017): all volatile.
+        // No durability side effects (ADR-0221 D15): all volatile.
         self.create_logged(path, || self.create_inode(path, Vec::new(), Vec::new()))
     }
 

@@ -477,9 +477,10 @@ pub fn run_workload(
                 out.attempted_ckpt = Some(u64::from(published));
             }
             // A frame point must not fire on the publication's begin-marker
-            // frame: live publication is watermark-guarded (staging begins
-            // only once the marker is fsync-covered — ADR-0017), so a torn
-            // marker under a published MANIFEST is an unreachable state.
+            // frame: a MANIFEST is staged only once the log is durable
+            // through its image's end, at or past the marker (ADR-0221 D1),
+            // so a torn marker under a published MANIFEST is an unreachable
+            // state.
             let park_frame_fault = frame_armed && fault::fired(lookup_point(point)) == 0;
             if park_frame_fault {
                 fault::disarm(lookup_point(point));

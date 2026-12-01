@@ -3,7 +3,7 @@
 //! walker across bounded slices, every mutation also rides the real log
 //! pipeline (staging ring → frames → MemFs segments), and recovery is the
 //! S13 shape: load the `.ick`, then replay the tail from `ckpt-begin`.
-//! The recovered state must digest-equal the live state — the ADR-0016 D3
+//! The recovered state must digest-equal the live state — the ADR-0221 D1
 //! fuzzy invariant, exercised with heavy overlap (writes, overwrites,
 //! deletes, and expiries against keys before, during, and after their
 //! walk slot).

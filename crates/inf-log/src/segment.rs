@@ -1735,7 +1735,7 @@ impl<F: SegmentFs> SegmentRotor<F> {
     /// rotor in `Direct` mode, the segment pre-zeroed when sealed, a
     /// slot free — or the **caller** owns the unlink (the pre-S39b
     /// contract). On the reactor tier the unlink is delegated to the
-    /// control thread (ADR-0017): freeing a segment's pages is O(size)
+    /// control thread (ADR-0221 D16): freeing a segment's pages is O(size)
     /// in the kernel, a measured multi-ms loop stall when done in
     /// MAINTAIN. No dir-fsync follows the unlink: a power cut may
     /// resurrect the file, but it stays below the durable manifest's

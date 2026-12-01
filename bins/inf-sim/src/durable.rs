@@ -17,7 +17,7 @@
 //!
 //! The control plane runs **detached** (ADR-0021 D2): the harness drains
 //! catalog swaps + delegated unlinks inline each scheduler step, so DDL
-//! acks, checkpoint epochs, truncation, and the ADR-0017 unlink
+//! acks, checkpoint epochs, truncation, and the ADR-0221 D16 unlink
 //! resurrection cases all happen inside the deterministic loop.
 
 use crate::driver::Violations;

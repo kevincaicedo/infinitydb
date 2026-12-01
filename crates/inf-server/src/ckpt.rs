@@ -1,9 +1,9 @@
-//! Per-cell fuzzy-checkpoint driver state (M2-S10, ADR-0016): the phase
+//! Per-cell fuzzy-checkpoint driver state (M2-S10, ADR-0221 D10): the phase
 //! machine `DurableCell::ckpt_slice` advances in bounded MAINTAIN slices
 //! under the `GroupClass::Checkpoint` deficit. The owning cell walks its
 //! own stores (L1) with the resize-stable post-image cursor, streams
 //! sections through the S05 driver ops (never a blocking data write on the
-//! loop — ADR-0016 D4), and publishes `ckpt-N.ick.new → ckpt-N.ick` with
+//! loop — ADR-0221 D10), and publishes `ckpt-N.ick.new → ckpt-N.ick` with
 //! rename + dir-fsync once the completion fdatasync lands.
 //!
 //! Failure policy: a checkpoint I/O error **aborts the checkpoint**, never
@@ -37,8 +37,8 @@ pub(crate) use image::{CoveredImage, NamedImage, PendingImage};
 pub(crate) const SCAN_CHUNK_ENTRIES: usize = 32;
 
 /// Where a checkpoint stands. One checkpoint in flight per cell, ever;
-/// triggers during a walk latch `requested`, they never stack (ADR-0016
-/// D7).
+/// triggers during a walk latch `requested`, they never stack (ADR-0221
+/// D13).
 pub(crate) enum CkptPhase<File: SegmentFile> {
     Idle,
     /// The `ckpt-begin` marker is staged; its LSN resolves when LOG seals
@@ -103,7 +103,7 @@ pub(crate) struct Streaming<File: SegmentFile> {
     pub id: u64,
     pub begin_lsn: Lsn,
     /// Pacing base (injected clock): the walk may have streamed at most
-    /// `stream_bytes_per_sec × elapsed` by any instant (ADR-0017).
+    /// `stream_bytes_per_sec × elapsed` by any instant (ADR-0221 D11).
     pub opened_at: inf_foundation::time::Nanos,
     /// Record bytes streamed so far (the pacing numerator).
     pub streamed_bytes: u64,
@@ -313,7 +313,7 @@ pub(crate) struct CkptCell<F: SegmentFs> {
     /// trailer and v3 padding included (ADR-0088 D4; ADR-0086 D3's
     /// obligation) — at the last completed checkpoint's **begin**: the
     /// bytes-since trigger base. Begin, not publish: a paced walk
-    /// (ADR-0017) can lag a write burst by a full dataset, and rebasing
+    /// (ADR-0221 D11) can lag a write burst by a full dataset, and rebasing
     /// at publish would let everything staged mid-walk escape the
     /// trigger — an unbounded retained log if writes then quiesce.
     pub bytes_at_last: u64,
@@ -870,7 +870,7 @@ pub(crate) enum SwapPhase<File: SegmentFile> {
     },
 }
 
-/// Per-cell MANIFEST + truncation driver (M2-S11, ADR-0017). Owns the
+/// Per-cell MANIFEST + truncation driver (M2-S11, ADR-0221 D15, D16). Owns the
 /// shard-dir swap state machine, the truncation floor, and the bounded
 /// orphan-GC queue. Metadata ops are MAINTAIN-slice blocking calls on the
 /// injected-seam class (S02 rotor-prealloc class; named fault points at
@@ -1294,7 +1294,7 @@ impl<F: SegmentFs> ManifestCell<F> {
 
     /// Drain up to `budget` queued stale-file unlinks — **delegated** to
     /// the control thread when one exists (freeing a large file's pages
-    /// is O(size); ADR-0017), inline otherwise. Returns ops done.
+    /// is O(size); ADR-0221 D16), inline otherwise. Returns ops done.
     pub fn gc_slice(&mut self, budget: usize, control: Option<&crate::ControlHandle>) -> u32 {
         let mut done = 0u32;
         while done < budget as u32 {

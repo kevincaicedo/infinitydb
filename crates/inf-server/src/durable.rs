@@ -105,7 +105,7 @@ pub struct DurableConfig {
     /// one pair (ADR-0191 D3): a segment holds the largest frame the ring
     /// can seal, so the LOG step never meets a frame no segment stores.
     pub geometry: LogGeometry,
-    /// Fuzzy-checkpoint policy (M2-S10, ADR-0016).
+    /// Fuzzy-checkpoint policy (M2-S10, ADR-0221 D11, D13).
     pub ckpt: inf_log::CkptConfig,
     /// Boot-recovery stepping (M2-S15).
     pub recover: RecoverConfig,
@@ -393,7 +393,7 @@ pub struct DurableStats {
     /// domain's resident bytes (the L5 attribution observable).
     pub frames_queued: u64,
     pub staging_resident_bytes: u64,
-    /// MANIFEST swaps + truncation (M2-S11, ADR-0017).
+    /// MANIFEST swaps + truncation (M2-S11, ADR-0221 D15, D16).
     pub manifests_published: u64,
     pub manifests_aborted: u64,
     /// M2-S21: last-window rates + fsync latency percentiles (µs).
@@ -721,9 +721,9 @@ pub(crate) struct DurableCell<F: SegmentFs> {
     /// the ledger's extent units, in what order; opened and closed by the
     /// LOG step.
     pub extent_waiters: ExtentWaiters,
-    /// Fuzzy-checkpoint driver (M2-S10, ADR-0016).
+    /// Fuzzy-checkpoint driver (M2-S10, ADR-0221 D10).
     pub ckpt: CkptCell<F>,
-    /// MANIFEST + truncation driver (M2-S11, ADR-0017).
+    /// MANIFEST + truncation driver (M2-S11, ADR-0221 D15, D16).
     pub manifest: ManifestCell<F>,
     /// The cell's zero window (ADR-0086 D4): `ZERO_FILL_SLICE_BYTES` (256
     /// KiB) of zeros, 4 KiB-aligned,
@@ -1496,7 +1496,7 @@ impl<F: SegmentFs> DurableCell<F> {
         let lease = self.staging.seal(slot.first_record_lsn(), covered, slot.layout());
         debug_assert_eq!(lease.frame_len(), slot.len(), "sealed bytes match the reservation");
         // A pending ckpt-begin marker rides this frame: its LSN is now
-        // real (ADR-0016 D3).
+        // real (ADR-0221 D9).
         self.ckpt.on_frame_sealed(&lease);
         let Reserved::Slot(point) = self.ack_map.reserve() else {
             panic!("an ack point into a full map: the LOG step holds the frame first");

@@ -1,4 +1,4 @@
-//! Fuzzy checkpoint format **v1** + streaming assembler (M2-S10, ADR-0016;
+//! Fuzzy checkpoint format **v1** + streaming assembler (M2-S10, ADR-0221 D7;
 //! freezes at M2 exit — milestone §3.2). A checkpoint is a **materialized
 //! log prefix**: section bodies carry ordinary record-v1 encodings (the
 //! walker's post-images), so recovery replays a `.ick` through the same
@@ -24,7 +24,7 @@
 //! All integers little-endian. The footer's per-ns entry counts are S13's
 //! table-presizing input. `digest` is a chained fold of
 //! `inf_foundation::hash64` over the header CRC and each section CRC in
-//! order (ADR-0016 D6 — the recorded deviation from the plan's "xxh3": no
+//! order (ADR-0221 D12 — the recorded deviation from the plan's "xxh3": no
 //! external hashing dependency for one leaf digest; the version field is
 //! the upgrade path).
 //!
@@ -220,7 +220,7 @@ const FOOTER_FIXED_LEN: usize = 1 + 4 + 8 + 4;
 const DIGEST_SEED: u64 = 0x1CB0_0C4A_11D0_0D1E;
 
 /// Default section seal target: large enough to amortize per-write cost,
-/// small enough that one section is a bounded MAINTAIN slice (ADR-0016 D5).
+/// small enough that one section is a bounded MAINTAIN slice (ADR-0221 D11).
 pub const DEFAULT_SECTION_BYTES: u32 = 256 << 10;
 /// Default bytes-appended-since-last-checkpoint trigger threshold.
 pub const DEFAULT_CKPT_INTERVAL_BYTES: u64 = 256 << 20;
@@ -253,7 +253,7 @@ pub const DEFAULT_REPLAY_BUDGET_S: u64 = 15 - 5 - 5;
 /// unpaced walk dirties pages at memcpy speed, and the kernel's
 /// dirty-page throttling then stalls the io-wq workers the log write
 /// rides — a foreground p99.9 cliff under write-saturated load (the
-/// M2-S12 pressure row measured it; ADR-0017). Checkpoints are background
+/// M2-S12 pressure row measured it; ADR-0221 D11). Checkpoints are background
 /// by design: longer checkpoints are correct, bursts are not.
 pub const DEFAULT_CKPT_STREAM_BYTES_PER_SEC: u32 = 64 << 20;
 
@@ -271,7 +271,7 @@ pub struct CkptConfig {
     /// Trigger: staged log bytes since the last completed checkpoint.
     pub interval_bytes: u64,
     /// Hard cap on bytes streamed per MAINTAIN slice (budget in bytes —
-    /// the deficit scheduler's units convert against this, ADR-0016 D5).
+    /// the deficit scheduler's units convert against this, ADR-0221 D11).
     pub slice_bytes: u32,
     /// Streaming pace in bytes/second (0 = unpaced — tests/sync tier).
     /// With a device model present the budget governs instead (ADR-0088
@@ -349,7 +349,7 @@ pub fn ick_file_name(id: u64) -> String {
 }
 
 /// The pre-publication staging name: a crash mid-stream leaves only this
-/// orphan; a file named `*.ick` is always footer-complete (ADR-0016 D4).
+/// orphan; a file named `*.ick` is always footer-complete (ADR-0221 D10).
 #[must_use]
 pub fn ick_staging_file_name(id: u64) -> String {
     format!("ckpt-{id:06}.ick.new")
@@ -629,7 +629,7 @@ pub struct IckStream {
 
 impl IckStream {
     /// Allocates the domain (checkpoint-start, not loop-local: one
-    /// checkpoint per cell at a time — ADR-0016 D7). Writes format v1 —
+    /// checkpoint per cell at a time — ADR-0221 D13). Writes format v1 —
     /// cells without tiered namespaces stay byte-identical to M2.
     #[must_use]
     pub fn new(cfg: &CkptConfig) -> IckStream {
@@ -1262,7 +1262,7 @@ impl IckStream {
 
 /// Synchronous whole-checkpoint writer over the [`SegmentFs`] seam — the
 /// test/tooling/DST tier. The reactor tier drives the same [`IckStream`]
-/// through driver ops instead (`inf-server`, ADR-0016 D4); both produce
+/// through driver ops instead (`inf-server`, ADR-0221 D10); both produce
 /// byte-identical files for the same record sequence (asserted in tests).
 pub struct SyncIckWriter<F: SegmentFs> {
     fs: F,

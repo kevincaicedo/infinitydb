@@ -4,7 +4,7 @@
 //! Three classes — `Foreground` (parse/execute), `Maintenance` (expiry,
 //! eviction, stats flush), and `Checkpoint` (the M2-S10 fuzzy-checkpoint
 //! slice; its own group so a 10 GB walk cannot starve expiry and vice
-//! versa — ADR-0016 D5, §5.2 names it as a first-class group). Each
+//! versa — ADR-0221 D11, §5.2 names it as a first-class group). Each
 //! iteration refills every group's deficit by `quantum × weight`; work
 //! charges against the deficit; the cap keeps an idle group from hoarding an
 //! unbounded burst. Budgets are abstract work units — the loop charges one
@@ -70,7 +70,7 @@ impl GroupScheduler {
 
     /// M0 defaults: foreground-heavy (8:1:1), one-command quantum
     /// granularity scaled for pipelined batches; checkpoint sits at the
-    /// maintenance tier with its own deficit (ADR-0016 D5).
+    /// maintenance tier with its own deficit (ADR-0221 D11).
     pub fn m0_default() -> GroupScheduler {
         GroupScheduler::new(64, 4096, 8, 1, 1)
     }

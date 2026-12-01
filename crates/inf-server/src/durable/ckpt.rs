@@ -469,7 +469,7 @@ impl<F: SegmentFs> DurableCell<F> {
         self.ckpt.phase = CkptPhase::AwaitBeginLsn { id, at };
     }
 
-    /// One fuzzy-checkpoint slice (M2-S10, ADR-0016 D5): runs under the
+    /// One fuzzy-checkpoint slice (M2-S10, ADR-0221 D11): runs under the
     /// `GroupClass::Checkpoint` deficit — `budget_units` convert at
     /// 1 unit ≈ 1 KiB streamed, hard-capped by `CkptConfig::slice_bytes`.
     /// Returns the units to charge. All data writes ride the driver; the
@@ -606,7 +606,7 @@ impl<F: SegmentFs> DurableCell<F> {
         if in_flight.is_some() {
             return 0;
         }
-        // Pacing (ADR-0017): the walk streams at most `stream_bytes_per_sec
+        // Pacing (ADR-0221 D11): the walk streams at most `stream_bytes_per_sec
         // × elapsed` — an unpaced walk dirties pages at memcpy speed and
         // the kernel's writeback throttling then stalls the log write's
         // CQE path (the S12-measured foreground cliff). Injected time, so
@@ -641,7 +641,7 @@ impl<F: SegmentFs> DurableCell<F> {
             Finish::Syncing(_) | Finish::Synced(_) => return 0,
         }
         // Fill: pull post-images under the byte budget (the walker — the
-        // resize-stable SCAN cursor, ADR-0016 D2).
+        // resize-stable SCAN cursor, ADR-0221 D8).
         let mut emitted: u32 = 0;
         let mut force_seal = false;
         let mut bound_splits = 0u64;
@@ -857,7 +857,7 @@ impl<F: SegmentFs> DurableCell<F> {
         self.ckpt.abort("I/O", &format!("errno {errno}"));
     }
 
-    /// The MANIFEST + truncation slice (M2-S11/S12, ADR-0017), from
+    /// The MANIFEST + truncation slice (M2-S11/S12, ADR-0221 D15, D16), from
     /// MAINTAIN — never the hot path, **never a device barrier on the
     /// loop**, and **never a large unlink on the loop** (freeing a
     /// truncated file's pages is O(size) in the kernel — a measured

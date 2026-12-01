@@ -661,7 +661,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     match cell.on_log_error(c.token, errno) {}
                 }
                 // Checkpoint-op failures abort the checkpoint, never the
-                // process (ADR-0016: the old checkpoint + log stay valid);
+                // process (ADR-0221 D10: the old checkpoint + log stay valid);
                 // the token is not a connection.
                 if matches!(c.token.class(), TokenClass::CkptWrite | TokenClass::CkptSync) {
                     let mut durable = self.shared.durable.borrow_mut();
@@ -670,7 +670,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     return;
                 }
                 // MANIFEST-swap barrier failure: old recovery unit kept
-                // (M2-S11, the checkpoint-abort class — ADR-0017).
+                // (M2-S11, the checkpoint-abort class — ADR-0221 D15).
                 if c.token.class() == TokenClass::ManifestSync {
                     let mut durable = self.shared.durable.borrow_mut();
                     let cell = durable.as_mut().expect("manifest completion without durable plane");
@@ -1355,7 +1355,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             cell.maintain(cx, write_through_wanted);
             // Manual checkpoint requests: the larger of the all-cell word
             // and this cell's slot (two Acquire loads, ADR-0159 A1.3/A1.6),
-            // edge-detected — the persisted-epoch pattern (ADR-0016 D7).
+            // edge-detected — the persisted-epoch pattern (ADR-0221 D13).
             if let Some(control) = self.shared.control.borrow().as_ref() {
                 let epoch = control.ckpt_board().requested(self.shared.cell.0);
                 if epoch != self.ckpt_epoch_seen {
@@ -1363,7 +1363,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     cell.request_ckpt(epoch);
                 }
             }
-            // ---- checkpoint slice (M2-S10, ADR-0016 D5): its own deficit
+            // ---- checkpoint slice (M2-S10, ADR-0221 D11): its own deficit
             // class — a 10 GB walk can't starve expiry, and vice versa.
             let ckpt_budget = cx.budget(GroupClass::Checkpoint);
             if ckpt_budget > 0 {
@@ -1381,7 +1381,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     cx.charge(GroupClass::Checkpoint, used);
                 }
             }
-            // ---- MANIFEST + truncation slice (M2-S11/S12, ADR-0017):
+            // ---- MANIFEST + truncation slice (M2-S11/S12, ADR-0221 D15, D16):
             // watermark-gated swap machine (barriers ride the driver),
             // bounded segment forgets (unlinks delegated to the control
             // thread), orphan GC — charged to Maintenance.

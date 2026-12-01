@@ -33,7 +33,7 @@ pub enum MutationEffect<'a> {
     ExpireAt { ns: NsId, at_unix_ms: u64, key: &'a [u8] },
     /// Namespace DDL (payload vocabulary owned by M2-S08).
     NsOp { ns: NsId, payload: &'a [u8] },
-    /// Checkpoint-begin marker (M2-S10, ADR-0016 D3): not a mutation — the
+    /// Checkpoint-begin marker (M2-S10, ADR-0221 D9): not a mutation — the
     /// checkpoint slice stages it through the same ring so the
     /// one-frame-per-iteration rule holds and its LSN resolves through the
     /// ordinary `FrameLease::lsn_of` path. Cell-scoped (records as ns 0).

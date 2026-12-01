@@ -29,7 +29,7 @@
 //!
 //! Fail-stop philosophy: the manifest is the only authority — a named
 //! file that is missing, mis-identified, or shorter than its manifested
-//! range is `InvalidData`, never a silent skip (§8.4, ADR-0017 D5).
+//! range is `InvalidData`, never a silent skip (§8.4, ADR-0221 D17).
 
 use std::ffi::OsStr;
 use std::io;

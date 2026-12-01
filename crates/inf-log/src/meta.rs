@@ -20,7 +20,7 @@
 //! the next write and never read. Every step's failure propagates; the
 //! caller owns the failure policy (the catalog treats it as fail-stop —
 //! ADR-0015 D3; the manifest aborts the publication and keeps the old
-//! recovery unit — ADR-0017). A corrupt committed file is a named
+//! recovery unit — ADR-0221 D14). A corrupt committed file is a named
 //! `InvalidData` error — never silently treated as absent.
 //!
 //! Swap steps, in order (each becomes a named fault point at M2-S16):

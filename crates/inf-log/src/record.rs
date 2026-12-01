@@ -76,7 +76,7 @@ pub enum RecordType {
     ExpireAt = 3,
     /// Namespace DDL (payload vocabulary owned by M2-S08).
     NsOp = 4,
-    /// Checkpoint-begin marker (M2-S10, ADR-0016): the LSN the `.ick`
+    /// Checkpoint-begin marker (M2-S10, ADR-0221 D9): the LSN the `.ick`
     /// header names as `begin-LSN`; tail replay from it re-covers every
     /// entry the fuzzy walker missed or observed early. Replay treats it
     /// as a marker (skip + count), never state.

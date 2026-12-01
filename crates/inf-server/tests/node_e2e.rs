@@ -98,7 +98,7 @@ struct HeldClock {
 /// effect reads injected time). Open, the cell reads the monotonic clock
 /// plus whatever a past hold ran ahead of it. Held, the cell reads a
 /// value only the test advances, so time-paced cell work (the
-/// checkpoint stream's ADR-0017 D6 pace) moves by the test's steps instead
+/// checkpoint stream's ADR-0221 D11 pace) moves by the test's steps instead
 /// of by the host's speed. Readings never go backwards.
 struct ClockGate {
     /// Started on the cell thread where the loop is built (the origin
@@ -578,7 +578,7 @@ impl Node {
     }
 
     /// Durable node with the bytes-appended checkpoint trigger armed
-    /// (M2-S10, ADR-0016 D7) in its product form: the S36 derived
+    /// (M2-S10, ADR-0221 D13) in its product form: the S36 derived
     /// interval above `floor_bytes`.
     fn start_durable_auto_ckpt(cells: u16, data_dir: &std::path::Path, floor_bytes: u64) -> Node {
         Node::start_with(cells, Some(data_dir.to_path_buf()), CkptTrigger::Derived { floor_bytes })
@@ -1238,7 +1238,7 @@ impl Node {
         let at_default = self.join_cells(end);
         // The control thread is detached (`spawn_control`) and outlives the
         // join above: delegated unlinks (truncated segments, stale `.ick`s —
-        // ADR-0017) drain asynchronously. A restart on the same data dir
+        // ADR-0221 D16) drain asynchronously. A restart on the same data dir
         // would race that leftover queue against the new node's boot GC —
         // both remove the same below-floor files, the loser hits ENOENT,
         // and recovery fail-stops (§8.4). A real node cannot express this
@@ -4262,7 +4262,7 @@ fn wait_demoted(c: &mut TcpStream, min_confirmed: u64) {
 
 /// The reusable paced-checkpoint driver: holds every cell's clock, requests a checkpoint on every
 /// cell, then alternates `pump` with one `step` of cell time. The walk's
-/// pace (ADR-0017 D6: at most `stream_bytes_per_sec × elapsed` streamed,
+/// pace (ADR-0221 D11: at most `stream_bytes_per_sec × elapsed` streamed,
 /// in injected time) is read from the cell clock, so each step admits one step's worth of
 /// walk bytes and the walk cannot outrun the pump whatever the host's
 /// speed: it spans at least `walk bytes / (pace × step)` pump calls. A
@@ -5498,7 +5498,7 @@ fn fuzzy_checkpoint_streams_under_live_writes() {
 }
 
 /// M2-S10 trigger policy v1: the bytes-appended-since-last-checkpoint
-/// threshold fires without any manual request (ADR-0016 D7).
+/// threshold fires without any manual request (ADR-0221 D13).
 #[test]
 fn bytes_threshold_triggers_a_checkpoint() {
     let dir = temp_data_dir("ckpt-auto");
@@ -6333,7 +6333,7 @@ fn truncation_bounds_log_size_and_restart_recovers_from_checkpoint() {
     assert!(info_u64(&info, "manifests_published") >= 1, "manifest published: {info}");
     assert!(info_u64(&info, "segments_truncated") >= 2, "both sealed segments deleted: {info}");
 
-    // Writes stopped: let the in-flight (paced — ADR-0017) cycle drain,
+    // Writes stopped: let the in-flight (paced — ADR-0221 D11) cycle drain,
     // then every sample must hold the steady-state bound — interval
     // (1 MiB) fits inside the active segment, so live = active +
     // prealloc'd next (+1 transient around a rotation).
@@ -6358,7 +6358,7 @@ fn truncation_bounds_log_size_and_restart_recovers_from_checkpoint() {
 
     // On-disk truth matches the gauges: ≤ 3 segment files — polled
     // briefly, because unlinks are *delegated* to the control thread
-    // (ADR-0017: a large unlink on the loop is a measured p99.9 stall)
+    // (ADR-0221 D16: a large unlink on the loop is a measured p99.9 stall)
     // and it drains its queue asynchronously after the cells stop. The
     // runtime GC kept exactly one published .ick (a walk may have been
     // mid-flight at shutdown — its .ick.new orphan is the boot GC's job,
