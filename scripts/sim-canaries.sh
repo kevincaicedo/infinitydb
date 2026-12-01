@@ -1512,10 +1512,34 @@ ordered_rows=(
   "inf_canary_ns_apply_pump_extra m0-smoke ns-apply-tasks-full-at-assembly"
   # ADR-0218 A2: a list's number is its members whose slot no `PUBLISH` counts. Planted: the end
   # of stream leaves it (too low), a commit joins every member counted (too low), and a removal
-  # takes an uncounted member out as a counted one (too high).
+  # takes an uncounted member out as a counted one (too high). Each is read at the wire too, where
+  # the debug recompute is compiled out: NUMSUB counts a half-closed subscriber, a late one, or
+  # answers no count at all.
   "inf_canary_numsub_close_stays_counted crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
+  "inf_canary_numsub_close_stays_counted crate-test inf-server lib a_half_closed_subscriber_is_not_counted numsub-closed"
+  "inf_canary_numsub_close_stays_counted crate-test inf-server lib a_mass_close_leaves_the_one_that_stands numsub-mass"
   "inf_canary_numsub_commit_ignores_slot crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
+  "inf_canary_numsub_commit_ignores_slot crate-test inf-server lib a_half_closed_subscriber_is_not_counted numsub-closed: subscribed late: true"
+  # A reservation is no subscriber (ADR-0218 A2). Planted, its name's reserved set is counted.
+  "inf_canary_numsub_counts_reserved crate-test inf-server lib a_reservation_is_not_counted numsub-reservation-counted"
+  # A leg that did not answer its counts is the reply's error. Planted, it is counted 0.
+  "inf_canary_numsub_failed_leg_is_zero crate-test inf-server lib a_cell_without_an_answer_is_the_replys_error failed-leg-counted"
+  "inf_canary_numsub_failed_leg_is_zero crate-test inf-server lib reply_outcome_numsub_leg_that_is_not_its_counts_is_the_reply failed-leg-counted"
   "inf_canary_numsub_leave_ignores_side crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
+  "inf_canary_numsub_leave_ignores_side crate-test inf-server lib a_mass_close_leaves_the_one_that_stands numsub-mass"
+  # A leg holds 64 names. Planted, it holds a whole command's, and five rounds are fewer.
+  "inf_canary_numsub_leg_whole_command crate-test inf-server lib names_past_a_legs_limits_are_asked_in_rounds numsub-leg-unbounded"
+  # A half-closed asker's own subscription counts for it, as its own `PUBLISH` counts it. Planted,
+  # it does not.
+  "inf_canary_numsub_own_uncounted crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-missed"
+  # Every cell answers its own count. Planted: the owner's per-cell flags are the answer, as they
+  # were before ADR-0218 A2, and the first peer is not asked.
+  "inf_canary_numsub_owner_flags crate-test inf-server lib a_half_closed_subscriber_is_not_counted numsub-closed"
+  "inf_canary_numsub_owner_flags crate-test inf-server lib a_reservation_is_not_counted numsub-reservation-counted"
+  "inf_canary_numsub_owner_flags crate-test inf-server lib a_second_subscriber_is_counted_while_its_cells_delta_waits numsub-second-missed"
+  "inf_canary_numsub_owner_flags crate-test inf-server lib an_unsubscribed_name_is_not_counted_while_its_delta_waits numsub-ended-counted"
+  "inf_canary_numsub_owner_flags crate-test inf-server lib every_cell_is_asked_for_its_count numsub-cells"
+  "inf_canary_numsub_skips_a_cell crate-test inf-server lib every_cell_is_asked_for_its_count numsub-cells"
   # The owner pump is one task of its cell, made at plane start before the cell serves; its
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and
   # the class refuses it there.
@@ -1848,6 +1872,9 @@ ordered_rows=(
   # (56 + 24) B at 4 cells. The bytes are that product at the strides the bill's test reads; a
   # stride that moves moves them with it.
   "inf_canary_wait_nodes_oversized binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 2712000 --control-bytes-cell 262144 --plant-row wait-nodes"
+  # A fan past its units settles its oldest leg and keeps its outcome (ADR-0177 D4). Planted, the
+  # outcome settled is lost, in the window that folds and the one that keeps it.
+  "inf_canary_window_drops_settled crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 31 GETs and CHANNELS behind 31 GETs"
   # A word resolves its slot by the generation bits it carries, the low bits of the occupant's
   # (ADR-0194 D6 with A2). Planted, the whole generation is compared with the field, and from
   # a slot's 2²³-th use its word reads Stale.

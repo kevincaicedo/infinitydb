@@ -953,21 +953,16 @@ fn count_receivers<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     for (count, name) in counts.iter_mut().zip(names) {
         *count = registry.receivers(name)?;
         // The oracle of debug builds, off where a plant breaks the number: there the wire judges.
-        #[cfg(any(
-            inf_canary_numsub_walks_slots,
-            all(
-                debug_assertions,
-                not(inf_canary_numsub_close_stays_counted),
-                not(inf_canary_numsub_commit_ignores_slot),
-                not(inf_canary_numsub_leave_ignores_side),
-            )
+        #[cfg(all(
+            debug_assertions,
+            not(inf_canary_numsub_close_stays_counted),
+            not(inf_canary_numsub_commit_ignores_slot),
+            not(inf_canary_numsub_leave_ignores_side),
         ))]
         {
             let counted = |key| conns.get_mut(key).is_some_and(|conn| conn.side() == Side::Counted);
             let walked = registry.receivers_walked(name, counted);
             debug_assert_eq!(*count, walked, "a list's number is its members no PUBLISH counts");
-            // Canary: the answer is the walk's.
-            *count = walked;
         }
         // Canary: the as-built count, which the owner of a name alone answers.
         #[cfg(inf_canary_numsub_owner_flags)]

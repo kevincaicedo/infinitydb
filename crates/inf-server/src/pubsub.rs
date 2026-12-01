@@ -830,7 +830,7 @@ impl<K: Copy + Eq> PubSubCell<K> {
     }
 
     /// The same, read off the members' slots: a walk of the list.
-    #[cfg(any(debug_assertions, inf_canary_numsub_walks_slots))]
+    #[cfg(debug_assertions)]
     pub(crate) fn receivers_walked(
         &self,
         channel: &[u8],

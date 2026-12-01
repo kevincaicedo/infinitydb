@@ -222,10 +222,10 @@ fn a_full_window_settles_its_oldest() {
             names.iter().for_each(|name| want.push_str(&bulk(name)));
         }
         if asker.taken(&rig) != want {
-            lost.push(leg);
+            lost.push(format!("{} behind {gets} GETs", if numsub { "NUMSUB" } else { "CHANNELS" }));
         }
     }
-    assert!(lost.is_empty(), "window-lost-a-leg: {lost:?}");
+    assert!(lost.is_empty(), "window-lost-a-leg: {}", lost.join(" and "));
 }
 
 /// Names past a leg's limits are asked in rounds, a leg a peer, whatever order the peers answer
@@ -381,9 +381,9 @@ fn a_half_closed_subscriber_is_not_counted() {
     }
 }
 
-/// Ten thousand subscribers of one name half-close in one reap, one other standing: the name reads 1 at
-/// once and once they are closed, and so it does once a bare `UNSUBSCRIBE` run after its end of
-/// stream took one out. At the end no list and no owner's count holds the name.
+/// Ten thousand subscribers of one name half-close in one reap, one other standing: the name reads
+/// 1 at once and once they are closed, a bare `UNSUBSCRIBE` run after its end of stream among them.
+/// At the end no list and no owner's count holds the name.
 #[test]
 fn a_mass_close_leaves_the_one_that_stands() {
     const NEAR: usize = 0;
