@@ -1014,6 +1014,7 @@ fn count_receivers<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let mut conns = shared.conns.borrow_mut();
     let registry = shared.pubsub.borrow();
     let own = asker.filter(|key| conns.get_mut(*key).is_some_and(|conn| conn.counts_itself_only()));
+    registry.count_begins();
     for (count, name) in counts.iter_mut().zip(names) {
         *count = registry.receivers(name)?;
         // The oracle of debug builds, off where a plant breaks the number: there the wire judges.
@@ -1032,7 +1033,7 @@ fn count_receivers<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         #[cfg(inf_canary_numsub_walks_slots)]
         {
             let counted = |key| conns.get_mut(key).is_some_and(|conn| conn.side() == Side::Counted);
-            *count = registry.receivers_walked(name, counted);
+            *count = registry.receivers_by_walk(name, counted);
         }
         // Canary: the as-built count, which the owner of a name alone answers.
         #[cfg(inf_canary_numsub_owner_flags)]
@@ -1054,6 +1055,7 @@ fn count_receivers<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             *count += 1;
         }
     }
+    registry.count_ends(names);
     Some(())
 }
 

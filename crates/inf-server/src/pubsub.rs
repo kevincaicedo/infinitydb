@@ -473,6 +473,21 @@ struct ListMeter {
     lookups: core::cell::Cell<usize>,
     #[cfg(test)]
     members: core::cell::Cell<usize>,
+    /// What the count under way began at, and the most any count read.
+    #[cfg(test)]
+    began: core::cell::Cell<(usize, usize)>,
+    #[cfg(test)]
+    most: core::cell::Cell<CountReads>,
+}
+
+/// What one count read, or the most any of them did: lists looked up, members of them, and bytes
+/// of the names past its first.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct CountReads {
+    pub(crate) lookups: usize,
+    pub(crate) members: usize,
+    pub(crate) name_bytes: usize,
 }
 
 impl ListMeter {
@@ -488,6 +503,28 @@ impl ListMeter {
         self.members.set(self.members.get() + passed);
         #[cfg(not(test))]
         let _ = passed;
+    }
+
+    /// A count begins.
+    fn begin(&self) {
+        #[cfg(test)]
+        self.began.set((self.lookups.get(), self.members.get()));
+    }
+
+    /// The count of `names` ends.
+    fn end(&self, names: &[&[u8]]) {
+        #[cfg(test)]
+        {
+            let (began, most) = (self.began.get(), self.most.get());
+            let name_bytes = names.iter().skip(1).map(|name| name.len()).sum();
+            self.most.set(CountReads {
+                lookups: most.lookups.max(self.lookups.get() - began.0),
+                members: most.members.max(self.members.get() - began.1),
+                name_bytes: most.name_bytes.max(name_bytes),
+            });
+        }
+        #[cfg(not(test))]
+        let _ = names;
     }
 }
 
@@ -890,7 +927,8 @@ impl<K: Copy + Eq> PubSubCell<K> {
         self.channel_names.receiving.get(channel).map_or(Some(0), NameList::receivers)
     }
 
-    /// The same, read off the members' slots: a walk of the list.
+    /// The same, read off the members' slots: a walk of the list, which a
+    /// debug build's recompute makes unmetered.
     #[cfg(any(debug_assertions, inf_canary_numsub_walks_slots))]
     pub(crate) fn receivers_walked(
         &self,
@@ -898,9 +936,26 @@ impl<K: Copy + Eq> PubSubCell<K> {
         mut counted: impl FnMut(K) -> bool,
     ) -> u32 {
         let list = self.channel_names.receiving.get(channel);
-        self.meter.members(list.map_or(0, |list| list.conns.len()));
         let members = list.into_iter().flat_map(|list| &list.conns);
         members.map(|&conn| u32::from(counted(conn))).sum()
+    }
+
+    /// Canary's: the walk a leg makes, metered.
+    #[cfg(inf_canary_numsub_walks_slots)]
+    pub(crate) fn receivers_by_walk(&self, channel: &[u8], counted: impl FnMut(K) -> bool) -> u32 {
+        let list = self.channel_names.receiving.get(channel);
+        self.meter.members(list.map_or(0, |list| list.conns.len()));
+        self.receivers_walked(channel, counted)
+    }
+
+    /// A count of names begins: what a test's meter reads of it.
+    pub(crate) fn count_begins(&self) {
+        self.meter.begin();
+    }
+
+    /// The count of `names` ends.
+    pub(crate) fn count_ends(&self, names: &[&[u8]]) {
+        self.meter.end(names);
     }
 
     /// Whether `channel`'s delivery list holds `conn`: a scan of the list.
@@ -915,6 +970,12 @@ impl<K: Copy + Eq> PubSubCell<K> {
     #[cfg(test)]
     pub(crate) fn list_reads_for_test(&self) -> (usize, usize) {
         (self.meter.lookups.get(), self.meter.members.get())
+    }
+
+    /// The most any count has read of the delivery lists.
+    #[cfg(test)]
+    pub(crate) fn most_read_for_test(&self) -> CountReads {
+        self.meter.most.get()
     }
 
     /// Puts the list's number past its members, as no transition does.

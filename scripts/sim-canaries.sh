@@ -1535,6 +1535,7 @@ ordered_rows=(
   "inf_canary_numsub_leave_ignores_side crate-test inf-server lib a_mass_close_leaves_the_one_that_stands numsub-mass"
   "inf_canary_numsub_leave_ignores_side m45-push-order numsub.drift"
   # A leg holds 64 names. Planted, it holds a whole command's, and five rounds are fewer.
+  "inf_canary_numsub_leg_whole_command crate-test inf-server lib a_count_reads_a_leg_of_names_at_most numsub-step-lookups"
   "inf_canary_numsub_leg_whole_command crate-test inf-server lib names_past_a_legs_limits_are_asked_in_rounds numsub-leg-unbounded"
   # A lone cell's poll counts 64 names, and it asks itself every round. Planted: its rounds are one
   # poll's, and it asks its first alone.
@@ -1561,6 +1562,7 @@ ordered_rows=(
   "inf_canary_numsub_uncount_repeats crate-test inf-server lib a_fall_looks_each_name_up_once numsub-fall-lookups"
   "inf_canary_numsub_uncount_scans crate-test inf-server lib a_fall_scans_no_list numsub-fall-scans"
   # A leg's count is the one its list keeps. Planted, the leg walks its names' members' slots.
+  "inf_canary_numsub_walks_slots crate-test inf-server lib a_count_reads_a_leg_of_names_at_most numsub-step-members"
   "inf_canary_numsub_walks_slots crate-test inf-server lib a_leg_reads_no_member_of_its_lists numsub-leg-walks"
   # The owner pump is one task of its cell, made at plane start before the cell serves; its
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and

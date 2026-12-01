@@ -505,7 +505,7 @@ fn list_reads(rig: &Rig, cell: usize) -> (usize, usize) {
 }
 
 /// A leg looks each of its names up once and reads no member of their lists, however many they
-/// hold: only a debug build's recompute walks them, once a name.
+/// hold.
 #[test]
 fn a_leg_reads_no_member_of_its_lists() {
     const FAR: usize = 1;
@@ -528,8 +528,40 @@ fn a_leg_reads_no_member_of_its_lists() {
     assert_eq!(answer, format!("*{}\r\n{counts}", 2 * names.len()), "engagement");
     let (lookups, members) = list_reads(&rig, FAR);
     assert_eq!(lookups - looked_up, names.len(), "numsub-leg-lookups");
-    let recomputed = if cfg!(debug_assertions) { names.len() * SUBSCRIBERS } else { 0 };
-    assert_eq!(members - read, recomputed, "numsub-leg-walks");
+    assert_eq!(members - read, 0, "numsub-leg-walks");
+}
+
+/// One step of a count, the asking cell's and a peer's, looks at most a leg's names up, reads no
+/// member of their lists and, past its first, takes at most a leg's bytes of names: 130 names and
+/// two of 30,002 bytes, each with a subscriber there, are three steps, the last of four names.
+#[test]
+fn a_count_reads_a_leg_of_names_at_most() {
+    const FAR: usize = 1;
+    let mut rig = Rig::new(2);
+    let mut asker = Client::connect(&mut rig, 0, 100, Protocol::Resp2);
+    let mut names: Vec<Vec<u8>> = (0..130).map(|n| format!("a{n:03}").into_bytes()).collect();
+    names.extend(["ba", "bb"].map(|stem| format!("{stem}{}", "x".repeat(30_000)).into_bytes()));
+    for (cell, fd) in [(0, 101), (FAR, 102)] {
+        let subscriber = Client::connect(&mut rig, cell, fd, Protocol::Resp3);
+        for name in &names {
+            subscriber.send(&rig, &[&[b"SUBSCRIBE", name]]);
+            settle(&mut rig);
+        }
+    }
+    let mut argv: Vec<&[u8]> = vec![b"PUBSUB", b"NUMSUB"];
+    argv.extend(names.iter().map(Vec::as_slice));
+    let mut want = format!("*{}\r\n", 2 * names.len());
+    names.iter().for_each(|name| want.push_str(&format!("{}:2\r\n", bulk(name))));
+    let mut read = exchange(&mut rig, &mut asker, &[&argv]);
+    read += &taken_whole(&mut rig, &mut asker, want.len().saturating_sub(read.len()));
+    assert!(read == want, "engagement: every name is answered");
+    for cell in [0, FAR] {
+        let most = rig.cells[cell].plane.shared.pubsub.borrow().most_read_for_test();
+        let (lookups, members, name_bytes) = (most.lookups, most.members, most.name_bytes);
+        assert_eq!(lookups, 64, "numsub-step-lookups: cell {cell}");
+        assert_eq!(members, 0, "numsub-step-members: cell {cell}");
+        assert_eq!(name_bytes, 4 + 2 * 30_002, "numsub-step-bytes: cell {cell}");
+    }
 }
 
 /// What the fall of one subscriber of 20 names reads, two others standing: lists looked up, and
