@@ -195,3 +195,89 @@ fn a_full_window_settles_its_oldest() {
         assert_eq!(asker.taken(&rig), want, "{gets} GETs");
     }
 }
+
+/// Runs `rounds` rounds, and after each one every cell's lists stand as its connections do.
+fn rounds_without_drift(rig: &mut Rig, rounds: usize, leg: &str) {
+    for round in 0..rounds {
+        rig.rounds(1);
+        for (cell, node) in rig.cells.iter().enumerate() {
+            let drift = node.plane.pubsub_receiver_drift_for_sim();
+            assert_eq!(drift, 0, "numsub-drift: {leg}, cell {cell}, round {round}");
+        }
+    }
+}
+
+/// How one of a name's subscribers leaves it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Leaves {
+    /// The peer's end of stream, with a reply unsent, then its last bytes sent.
+    HalfCloses,
+    /// A receive error, with a reply unsent.
+    Resets,
+    /// `QUIT` with its `+OK` unsent, then the end of stream, then the flush's end.
+    Quits,
+    /// A bare `UNSUBSCRIBE` that runs after the end of stream, behind a frozen owner's `GET`.
+    UnsubscribesAfterItsEnd,
+    /// A `SUBSCRIBE` that runs after the end of stream, behind a frozen owner's `GET`.
+    SubscribesAfterItsEnd,
+}
+
+/// Each way a subscription ends moves its list's number in the step that ends its count and in the
+/// one that removes it, one other subscriber standing: after every round of each cell the number is
+/// its members whose slot no `PUBLISH` counts, and at the end the other alone is left.
+#[test]
+fn every_end_of_a_subscription_keeps_its_lists_number() {
+    const NEAR: usize = 0;
+    const OWNER: usize = 1;
+    for leaves in [
+        Leaves::HalfCloses,
+        Leaves::Resets,
+        Leaves::Quits,
+        Leaves::UnsubscribesAfterItsEnd,
+        Leaves::SubscribesAfterItsEnd,
+    ] {
+        let leg = format!("{leaves:?}");
+        let mut rig = Rig::new(2);
+        let mut a = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+        let mut other = Client::connect(&mut rig, NEAR, 101, Protocol::Resp3);
+        let (key, ch) = (rig.key_on(1, "k"), rig.key_on(0, "ch"));
+        exchange(&mut rig, &mut other, &[&[b"SUBSCRIBE", &ch], &[b"PSUBSCRIBE", b"c*"]]);
+        if leaves != Leaves::SubscribesAfterItsEnd {
+            exchange(&mut rig, &mut a, &[&[b"SUBSCRIBE", &ch], &[b"PSUBSCRIBE", b"c*"]]);
+        }
+        let bytes = |rig: &Rig| rig.cells[NEAR].plane.shared.pubsub.borrow().state_bytes();
+        let subscribe: [&[u8]; 2] = [b"SUBSCRIBE", &ch];
+        let behind: &[&[u8]] = match leaves {
+            Leaves::HalfCloses | Leaves::Resets => &[b"PING"],
+            Leaves::Quits => &[b"QUIT"],
+            Leaves::UnsubscribesAfterItsEnd => &[b"UNSUBSCRIBE"],
+            Leaves::SubscribesAfterItsEnd => &subscribe,
+        };
+        let frozen =
+            matches!(leaves, Leaves::UnsubscribesAfterItsEnd | Leaves::SubscribesAfterItsEnd);
+        rig.freeze(OWNER, frozen);
+        rig.hold_sends(NEAR, a.fd, true);
+        let get: [&[u8]; 2] = [b"GET", &key];
+        let pipeline: &[&[&[u8]]] = if frozen { &[&get, behind] } else { &[behind] };
+        a.send(&rig, pipeline);
+        rounds_without_drift(&mut rig, 4, &leg);
+        if leaves == Leaves::Resets {
+            rig.reset(NEAR, a.fd);
+        } else {
+            rig.eof(NEAR, a.fd);
+        }
+        rounds_without_drift(&mut rig, 4, &leg);
+        let ended = half_closed(&rig, NEAR);
+        assert_eq!(ended, usize::from(leaves != Leaves::Resets), "engagement: {leg}");
+        rig.freeze(OWNER, false);
+        rounds_without_drift(&mut rig, SETTLE_ROUNDS, &leg);
+        rig.hold_sends(NEAR, a.fd, false);
+        rounds_without_drift(&mut rig, SETTLE_ROUNDS, &leg);
+        assert!(rig.closed(NEAR).contains(&a.fd), "engagement: {leg} closed");
+        let members = rig.cells[NEAR].plane.shared.pubsub.borrow().members();
+        assert_eq!(members, (2, 0), "the other subscriber alone: {leg}");
+        assert!(bytes(&rig) > 0);
+        exchange(&mut rig, &mut other, &[&[b"UNSUBSCRIBE"], &[b"PUNSUBSCRIBE"]]);
+        assert_eq!(bytes(&rig), 0, "no list, reserved set or count holds a name: {leg}");
+    }
+}

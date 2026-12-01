@@ -120,6 +120,11 @@ pub(super) struct Conn {
     /// back to this cell can pair the publisher's own frames with its
     /// own reply. Never advances for unsubscribed publishers.
     pub(super) publish_seq: u64,
+    /// Its open reservation's names: the kind, and how many of its context's
+    /// names of that kind are theirs, the last ones. Set in the borrow that
+    /// adds them and cleared by [`Conn::confirm`], so the step that ends its
+    /// count passes them over.
+    reserving: Option<(SubKind, u32)>,
     /// Private to this file: it moves by [`Conn::step`] alone.
     slot: Slot,
     /// Canary: a closing slot's descriptor copy, which RESPOND sends to.
@@ -375,14 +380,21 @@ pub(super) struct ParseTarget<'a> {
 /// step that writes its confirmation (ADR-0218 D1).
 pub(crate) struct Confirming<'w> {
     _drained: Drained<'w>,
+    /// The connection's, read from its slot in this step.
+    side: Side,
 }
 
 impl Confirming<'_> {
+    /// Whether a `PUBLISH` counts the connection its step is for.
+    pub(crate) fn side(&self) -> Side {
+        self.side
+    }
+
     /// A permit for a registry with no connection above it, or for a canary
     /// that subscribes outside the confirm step.
     #[cfg(any(test, inf_canary_push_effective_at_dispatch))]
-    pub(crate) fn over_no_window() -> Confirming<'static> {
-        Confirming { _drained: Drained::over_no_window() }
+    pub(crate) fn over_no_window(side: Side) -> Confirming<'static> {
+        Confirming { _drained: Drained::over_no_window(), side }
     }
 }
 
@@ -504,6 +516,7 @@ impl Conn {
             pump,
             pump_parked: false,
             publish_seq: 0,
+            reserving: None,
             slot: Slot::admitted(link, parser),
             #[cfg(inf_canary_closing_slot_sends)]
             closing_fd: None,
@@ -525,24 +538,95 @@ impl Conn {
         self.slot.parts()
     }
 
-    /// The one way to another state of the slot: [`Slot::step`].
+    /// Whether a `PUBLISH` counts the connection at this step.
+    pub(super) fn side(&self) -> Side {
+        if self.slot().delivery(false).counted() { Side::Counted } else { Side::Uncounted }
+    }
+
+    /// The one way to another state of the slot: [`Slot::step`]. A step that
+    /// ends its count as a receiver leaves it uncounted in every list it is
+    /// in (ADR-0218 A2).
     fn step<T>(&mut self, at: StepAt<'_>, next: impl FnOnce(ConnSlot) -> (ConnSlot, T)) -> T {
         let (count, answer) = self.slot.step(next);
         match count {
             Count::Kept => {}
-            Count::Ended => debug_assert!(self.names_stand(at), "a held name left its lists"),
+            Count::Ended => self.uncount(at),
         }
         answer
     }
 
-    /// Whether the registry holds each of the connection's names, in its delivery list or its
-    /// reserved set.
-    fn names_stand(&self, at: StepAt<'_>) -> bool {
-        let StepAt { key, registry } = at;
-        let registry = registry.borrow();
-        let channels = self.cx.sub_channels.iter().map(|name| (SubKind::Channel, name));
-        let patterns = self.cx.sub_patterns.iter().map(|name| (SubKind::Pattern, name));
-        channels.chain(patterns).all(|(kind, name)| registry.holds(kind, name, key))
+    /// The fall of every confirmed subscription, conns borrowed, then pubsub.
+    fn uncount(&self, at: StepAt<'_>) {
+        // Canary: the end of stream leaves the lists' numbers as they were.
+        #[cfg(inf_canary_numsub_close_stays_counted)]
+        if let ConnSlot::Flushing { .. } = self.slot() {
+            return;
+        }
+        let (channels, patterns) = (&self.cx.sub_channels, &self.cx.sub_patterns);
+        if channels.is_empty() && patterns.is_empty() {
+            return;
+        }
+        let mut registry = at.registry.borrow_mut();
+        let (confirmed, _) = self.split_reserved(SubKind::Channel);
+        registry.uncount(SubKind::Channel, confirmed, at.key);
+        let (confirmed, _) = self.split_reserved(SubKind::Pattern);
+        registry.uncount(SubKind::Pattern, confirmed, at.key);
+    }
+
+    /// The connection's names of `kind`: those confirmed, then those its open
+    /// reservation holds.
+    fn split_reserved(&self, kind: SubKind) -> (&[Vec<u8>], &[Vec<u8>]) {
+        let names = match kind {
+            SubKind::Channel => &self.cx.sub_channels,
+            SubKind::Pattern => &self.cx.sub_patterns,
+        };
+        let reserved = match self.reserving {
+            Some((reserving, count)) if reserving == kind => count as usize,
+            Some(_) | None => 0,
+        };
+        let confirmed = names.len().checked_sub(reserved);
+        debug_assert!(confirmed.is_some(), "a reservation's names are the context's last");
+        match confirmed {
+            Some(confirmed) => names.split_at(confirmed),
+            None => (&[], names),
+        }
+    }
+
+    /// A subscription's dispatch (ADR-0218 D1): the context gains the names,
+    /// the last of its kind, which the reservation its caller makes holds.
+    pub(super) fn subscribe_names(
+        &mut self,
+        names: &[&[u8]],
+        kind: SubKind,
+        out: &mut ReplyBuf,
+    ) -> Vec<pubsub::SubChange> {
+        let changes = pubsub::apply_subscribe(names, kind, &mut self.cx, out);
+        // Canary's: its names stand in the lists from their dispatch.
+        if !cfg!(inf_canary_push_confirm_queued) {
+            let added = changes.iter().map(|(_, added)| u32::from(*added)).sum();
+            self.reserving = Some((kind, added));
+        }
+        changes
+    }
+
+    /// The names of the connection that stand where its context says none:
+    /// the simulator's drift read.
+    pub(super) fn drifted_names(
+        &self,
+        key: ConnKey,
+        registry: &PubSubCell<ConnKey>,
+    ) -> (usize, usize, usize) {
+        let (mut drifted, mut received, mut reserved) = (0, 0, 0);
+        for kind in [SubKind::Channel, SubKind::Pattern] {
+            let (confirmed, reserving) = self.split_reserved(kind);
+            let misplaced = |names: &[Vec<u8>], want| {
+                names.iter().filter(|name| registry.holds(kind, name, key) != want).count()
+            };
+            drifted += misplaced(confirmed, (true, false)) + misplaced(reserving, (false, true));
+            received += confirmed.len();
+            reserved += reserving.len();
+        }
+        (drifted, received, reserved)
     }
 
     pub(super) fn state_bytes(&self) -> usize {
@@ -596,6 +680,7 @@ impl Conn {
         match step {
             ConfirmStep::Subscribe { reservation, frames } => {
                 registry.commit(reservation, permit);
+                self.reserving = None;
                 match self.slot.confirm_link() {
                     Some(_) => (self.emit(frames), SubNotes::new()),
                     None => (Emitted::Dropped, SubNotes::new()),
@@ -609,7 +694,7 @@ impl Conn {
                 };
                 let mut notes = SubNotes::new();
                 for (name, removed) in pubsub::apply_unsubscribe(names, kind, &mut self.cx, out) {
-                    if removed && registry.leave(kind, &name, key) {
+                    if removed && registry.leave(kind, &name, key, permit.side()) {
                         notes.push((kind, name, -1));
                     }
                 }
@@ -910,6 +995,9 @@ impl Conn {
             pump: _,
             pump_parked,
             publish_seq: _,
+            // Open only while its pump runs the command, which `pump_parked`
+            // reads.
+            reserving: _,
             slot,
             #[cfg(inf_canary_closing_slot_sends)]
                 closing_fd: _,
@@ -1205,7 +1293,8 @@ impl ConnSlab<Conn> {
         step: ConfirmStep<'_>,
     ) -> (Emitted, SubNotes) {
         if let Some(conn) = self.get_mut(step.conn()) {
-            return conn.confirm(&Confirming { _drained: drained }, registry, step);
+            let permit = Confirming { _drained: drained, side: conn.side() };
+            return conn.confirm(&permit, registry, step);
         }
         let notes = match step {
             ConfirmStep::Subscribe { reservation, .. } => {

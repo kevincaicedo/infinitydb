@@ -1510,6 +1510,12 @@ ordered_rows=(
   # A cell makes one ns-apply pump per peer at plane start, the class's `N - 1` slots full at
   # assembly (ADR-0177 D2). Planted, plane start makes one more, and the class refuses it there.
   "inf_canary_ns_apply_pump_extra m0-smoke ns-apply-tasks-full-at-assembly"
+  # ADR-0218 A2: a list's number is its members whose slot no `PUBLISH` counts. Planted: the end
+  # of stream leaves it (too low), a commit joins every member counted (too low), and a removal
+  # takes an uncounted member out as a counted one (too high).
+  "inf_canary_numsub_close_stays_counted crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
+  "inf_canary_numsub_commit_ignores_slot crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
+  "inf_canary_numsub_leave_ignores_side crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
   # The owner pump is one task of its cell, made at plane start before the cell serves; its
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and
   # the class refuses it there.

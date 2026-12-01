@@ -22,8 +22,8 @@ pub(super) async fn subscribe<'u, O: PlaneObserver + 'static, F: SegmentFs + Clo
     drained: Drained<'_>,
 ) -> bool {
     let mut frames = OpenReply::new(shared.take_reply_buf());
-    let Some(changes) = shared
-        .with_conn(key, |conn| pubsub::apply_subscribe(names, kind, &mut conn.cx, frames.reply()))
+    let Some(changes) =
+        shared.with_conn(key, |conn| conn.subscribe_names(names, kind, frames.reply()))
     else {
         return false;
     };
@@ -274,17 +274,19 @@ pub(super) fn unsubscribe_closed_conn<
 >(
     shared: &Shared<O, F>,
     key: ConnKey,
-    cx: &mut ConnCx,
+    conn: &mut Conn,
 ) -> SubNotes {
     let mut notes = Vec::new();
+    let side = conn.side();
+    let cx = &mut conn.cx;
     let mut ps = shared.pubsub.borrow_mut();
     for channel in cx.sub_channels.drain(..) {
-        if ps.release(SubKind::Channel, &channel, key) {
+        if ps.release(SubKind::Channel, &channel, key, side) {
             notes.push((SubKind::Channel, channel, -1));
         }
     }
     for pattern in cx.sub_patterns.drain(..) {
-        if ps.release(SubKind::Pattern, &pattern, key) {
+        if ps.release(SubKind::Pattern, &pattern, key, side) {
             notes.push((SubKind::Pattern, pattern, -1));
         }
     }

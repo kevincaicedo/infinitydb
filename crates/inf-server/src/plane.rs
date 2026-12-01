@@ -171,7 +171,7 @@ use crate::exec::{
     TierFlushGauge, execute, execute_slices, stall_request, unavailable_default_allows,
 };
 use crate::limits::ACCEPT_RETRY;
-use crate::pubsub::{self, PubSubCell, PushTarget, Reservation, SubKind, SubVerb};
+use crate::pubsub::{self, PubSubCell, PushTarget, Reservation, Side, SubKind, SubVerb};
 use crate::recover::{RecoverPhase, Recovery, RecoveryProgress};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
@@ -2387,6 +2387,27 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// has not acknowledged. The simulator's engagement counter reads it.
     pub fn pubsub_reserved_names_for_sim(&self) -> usize {
         self.shared.pubsub.borrow().reserved_names()
+    }
+
+    /// How far this cell's delivery lists stand from its connections
+    /// (ADR-0218 A2), read whole between two iterations: the lists whose
+    /// number is not their uncounted members', each connection's names out of
+    /// their list or reserved set, and the members no connection's context
+    /// names. 0 always.
+    pub fn pubsub_receiver_drift_for_sim(&self) -> usize {
+        let mut conns = self.shared.conns.borrow_mut();
+        let registry = self.shared.pubsub.borrow();
+        let counted = |key| conns.get_mut(key).is_some_and(|conn| conn.side() == Side::Counted);
+        let mut drift = registry.drifted_lists(counted);
+        let (mut received, mut reserved) = (0usize, 0usize);
+        conns.for_each_keyed_mut(|key, conn| {
+            let (drifted, confirmed, reserving) = conn.drifted_names(key, &registry);
+            drift += drifted;
+            received += confirmed;
+            reserved += reserving;
+        });
+        let (listed, held) = registry.members();
+        drift + listed.abs_diff(received) + held.abs_diff(reserved)
     }
 
     /// Drains active expiry at a frozen `now`, ignoring slice budgets,

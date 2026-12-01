@@ -292,6 +292,6 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn a_connection_entry_keeps_its_size() {
-        assert_eq!(size_of::<Conn>(), 312);
+        assert_eq!(size_of::<Conn>(), 320);
     }
 }

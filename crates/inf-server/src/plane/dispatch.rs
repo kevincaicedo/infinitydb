@@ -555,7 +555,7 @@ fn quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             return Popped::Retire(conn.closed_notes.take().unwrap_or_default());
         }
         #[cfg(not(inf_canary_registry_dropped_at_closed))]
-        return Popped::Retire(unsubscribe_closed_conn(shared, key, &mut conn.cx));
+        return Popped::Retire(unsubscribe_closed_conn(shared, key, conn));
     }
     conn.pump_parked = true;
     Popped::Park

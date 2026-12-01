@@ -542,7 +542,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             // before the drain.
             #[cfg(inf_canary_registry_dropped_at_closed)]
             {
-                conn.closed_notes = Some(unsubscribe_closed_conn(&self.shared, key, &mut conn.cx));
+                conn.closed_notes = Some(unsubscribe_closed_conn(&self.shared, key, conn));
             }
             (conn.cx.id, conn.take_parked_pump())
         });
