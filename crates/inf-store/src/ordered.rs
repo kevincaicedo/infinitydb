@@ -16,7 +16,7 @@
 //! - [`Fixed8`] — numeric keys, exactly 8 bytes; the big-endian `u64`
 //!   prefix *is* the key. 16 B/entry SoA arrays, no heap.
 //! - [`VarKey`] — arbitrary keys ≤ [`ORDERED_KEY_MAX`]; a zero-padded
-//!   `u64` prefix plus the suffix (bytes past 8) in a size-classed heap.
+//!   `u64` prefix plus the suffix (bytes past 8) in a boundary-tag heap.
 //!   Order is `(prefix, suffix, len)`, which equals memcmp order: equal
 //!   zero-padded prefixes mean the byte-8 tails decide, and when both
 //!   tails are empty the shorter key is a strict prefix of the longer
@@ -45,8 +45,10 @@ use inf_simd::lower_bound_u64;
 use crate::index_alias::AliasView;
 
 mod directory;
+mod heap;
 mod pool;
 
+use heap::KeyHeap;
 use pool::{Pool, PoolNode};
 
 /// Structural cap on a tree key (u16-safe; the DynamoDB key-cap
@@ -97,12 +99,13 @@ impl PkRef {
 /// On `Err` the tree is unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderedMapError {
-    /// The variable-key heap would exceed its u32 address space.
+    /// Every chunk the suffix heap's addresses name is owned and none has
+    /// room.
     HeapFull,
     /// A node pool would exceed its u32 id space.
     NodeLimit,
-    /// The allocator refused a node pool's next chunk, or a page on that
-    /// chunk's path.
+    /// The allocator refused the next chunk of a node pool or of the suffix
+    /// heap, a page on that chunk's path, or the heap's list heads.
     NoMemory,
 }
 
@@ -127,10 +130,12 @@ pub struct OrderedMapMemory {
     pub leaf_bytes: u64,
     /// Bytes reserved by the internal-node pool.
     pub internal_bytes: u64,
-    /// Bytes reserved by the variable-key heap (zero for `Fixed8`).
+    /// Bytes reserved by the suffix heap: its chunks, spares included, their
+    /// directory pages and the list heads (zero for `Fixed8`).
     pub heap_bytes: u64,
     /// The slack inside the above: free-listed and never-issued nodes of
-    /// the pools' chunks, free heap classes, and size-class rounding.
+    /// the pools' chunks, and of the heap's chunks every byte that is not a
+    /// live suffix or its tags.
     pub slack_bytes: u64,
     /// Live entry count (equals `OrderedMap::len`).
     pub entries: u64,
@@ -328,96 +333,6 @@ impl<S: KeyScheme, const F: usize> PoolNode for Internal<S, F> {
 /// The count of a node a pool holds free: above any fanout.
 const FREE_MARK: u16 = u16::MAX;
 
-// --- variable-key heap ----------------------------------------------------
-
-/// Suffix classes round up to 8-byte steps: class `c` holds blocks of
-/// `c * 8` bytes, `c` in `1..=127` (suffixes are 1..=1016 bytes).
-const HEAP_CLASSES: usize = ORDERED_KEY_MAX / 8;
-
-/// Size-classed byte heap for `VarKey` suffixes. Addresses are byte
-/// offsets into one `Vec<u8>` — stable across growth, `u32`-bounded
-/// (the cap is a typed operating error, never a panic).
-struct KeyHeap {
-    bytes: Vec<u8>,
-    free: Vec<Vec<u32>>,
-    free_bytes: u64,
-    pad_bytes: u64,
-    /// The u32 address ceiling, lowered by tests to reach `HeapFull`
-    /// through the real refusal (F-L08-02).
-    #[cfg(test)]
-    ceiling: usize,
-}
-
-impl KeyHeap {
-    fn new() -> Self {
-        KeyHeap {
-            bytes: Vec::new(),
-            free: Vec::new(),
-            free_bytes: 0,
-            pad_bytes: 0,
-            #[cfg(test)]
-            ceiling: NONE as usize,
-        }
-    }
-
-    fn ceiling(&self) -> usize {
-        #[cfg(test)]
-        {
-            self.ceiling
-        }
-        #[cfg(not(test))]
-        {
-            NONE as usize
-        }
-    }
-
-    fn class_of(suffix_len: usize) -> usize {
-        debug_assert!((1..=ORDERED_KEY_MAX - 8).contains(&suffix_len));
-        suffix_len.div_ceil(8)
-    }
-
-    fn alloc(&mut self, suffix: &[u8]) -> Result<u32, OrderedMapError> {
-        let class = Self::class_of(suffix.len());
-        let block = class * 8;
-        if self.free.is_empty() {
-            self.free = vec![Vec::new(); HEAP_CLASSES + 1];
-        }
-        let addr = match self.free[class].pop() {
-            Some(addr) => {
-                self.free_bytes -= block as u64;
-                addr
-            }
-            None => {
-                let addr = self.bytes.len();
-                if addr + block > self.ceiling() {
-                    return Err(OrderedMapError::HeapFull);
-                }
-                // Same bounded-growth rule as the node pools (L5).
-                if addr + block > self.bytes.capacity() {
-                    let step = (self.bytes.capacity() / 8).max(4096).max(block);
-                    self.bytes.reserve_exact(step);
-                }
-                self.bytes.resize(addr + block, 0);
-                addr as u32
-            }
-        };
-        self.bytes[addr as usize..addr as usize + suffix.len()].copy_from_slice(suffix);
-        self.pad_bytes += (block - suffix.len()) as u64;
-        Ok(addr)
-    }
-
-    fn release(&mut self, addr: u32, suffix_len: usize) {
-        let class = Self::class_of(suffix_len);
-        self.free[class].push(addr);
-        self.free_bytes += (class * 8) as u64;
-        self.pad_bytes -= (class * 8 - suffix_len) as u64;
-    }
-
-    fn get(&self, addr: u32, suffix_len: usize) -> &[u8] {
-        &self.bytes[addr as usize..addr as usize + suffix_len]
-    }
-}
-
 /// An owned separator: `(prefix, meta, entry_ref)` whose heap bytes (if
 /// any) belong to the node that holds it, not to any leaf entry.
 type Sep<S> = (u64, <S as KeyScheme>::Meta, u64);
@@ -505,21 +420,15 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             && u64::from(self.internals.issued()).saturating_add(margin) < u64::from(NONE)
     }
 
-    /// L5 attribution snapshot from maintained pool/heap state plus one
-    /// walk over the heap's `HEAP_CLASSES + 1` free-list vectors
-    /// (MAINTAIN-rate; not O(1)).
+    /// L5 attribution snapshot from maintained counts; O(1).
     pub fn memory(&self) -> OrderedMapMemory {
-        let heap_free_list_bytes: u64 =
-            self.heap.free.iter().map(|f| (f.capacity() * size_of::<u32>()) as u64).sum();
         OrderedMapMemory {
             leaf_bytes: self.leaves.reserved_bytes(),
             internal_bytes: self.internals.reserved_bytes(),
-            heap_bytes: self.heap.bytes.capacity() as u64 + heap_free_list_bytes,
+            heap_bytes: self.heap.reserved_bytes(),
             slack_bytes: self.leaves.slack_bytes()
                 + self.internals.slack_bytes()
-                + self.heap.free_bytes
-                + self.heap.pad_bytes
-                + (self.heap.bytes.capacity() - self.heap.bytes.len()) as u64,
+                + self.heap.slack_bytes(),
             entries: self.len,
         }
     }
@@ -532,10 +441,17 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         if S::FIXED || by_prefix != Ordering::Equal {
             return by_prefix;
         }
-        let len = S::meta_len(meta);
-        let suffix_len = usize::from(len).saturating_sub(8);
-        let suffix = self.heap.get(S::meta_addr(meta), suffix_len);
-        suffix.cmp(probe.suffix).then(len.cmp(&probe.len))
+        self.suffix(meta).cmp(probe.suffix).then(S::meta_len(meta).cmp(&probe.len))
+    }
+
+    /// A key's bytes past the prefix; a key of 8 bytes or fewer has none and
+    /// holds no block.
+    #[inline]
+    fn suffix(&self, meta: S::Meta) -> &[u8] {
+        match usize::from(S::meta_len(meta)).saturating_sub(8) {
+            0 => &[],
+            len => self.heap.get(S::meta_addr(meta), len),
+        }
     }
 
     /// Entry pair vs probe pair.
@@ -770,7 +686,8 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         if !S::FIXED {
             let suffix_len = usize::from(S::meta_len(meta)).saturating_sub(8);
             if suffix_len > 0 {
-                self.heap.release(S::meta_addr(meta), suffix_len);
+                let released = self.heap.release(S::meta_addr(meta), suffix_len);
+                debug_assert_eq!(released, Ok(()), "a key's block is live at its length");
             }
         }
     }
@@ -788,7 +705,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         let addr = if suffix_len == 0 {
             0
         } else {
-            let copied = self.heap.get(S::meta_addr(meta), suffix_len).to_vec();
+            let copied = self.suffix(meta).to_vec();
             self.heap.alloc(&copied)?
         };
         Ok((prefix, S::meta_new(addr, len), entry_ref))
@@ -1364,9 +1281,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             let len = usize::from(S::meta_len(meta));
             let head = len.min(8);
             out.extend_from_slice(&leaf.prefixes[slot].to_be_bytes()[..head]);
-            if len > 8 {
-                out.extend_from_slice(self.heap.get(S::meta_addr(meta), len - 8));
-            }
+            out.extend_from_slice(self.suffix(meta));
         }
         leaf.refs[slot]
     }
@@ -1640,8 +1555,11 @@ mod tests {
     impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         /// Deep invariant check: pairs strictly ascending across
         /// the whole leaf chain, chain covers `len` exactly, min occupancy
-        /// once the tree is past trivial size.
+        /// once the tree is past trivial size; the heap is sound and its
+        /// live blocks are the tree's suffixes.
         fn check_invariants(&self) {
+            let walked = self.heap.walk().expect("a sound heap");
+            assert_eq!(u64::from(walked.live), self.suffixes(), "a block a suffix");
             if self.root == NONE {
                 assert_eq!(self.len, 0);
                 return;
@@ -1667,6 +1585,29 @@ mod tests {
                 leaf = node.next;
             }
             assert_eq!(total, self.len, "leaf chain must cover len exactly");
+        }
+
+        /// Entries and separators with a suffix.
+        fn suffixes(&self) -> u64 {
+            let long = |metas: &[S::Meta]| {
+                metas.iter().filter(|meta| !S::FIXED && S::meta_len(**meta) > 8).count() as u64
+            };
+            let (mut nodes, mut total) = (vec![(self.root, self.height)], 0);
+            while let Some((id, height)) = nodes.pop() {
+                if id == NONE {
+                    continue;
+                }
+                let Some(below) = height.checked_sub(1) else {
+                    let leaf = self.leaves.get(id);
+                    total += long(&leaf.metas[..leaf.count as usize]);
+                    continue;
+                };
+                let node = self.internals.get(id);
+                let count = node.count as usize;
+                total += long(&node.metas[..count]);
+                nodes.extend(node.children[..=count].iter().map(|child| (*child, below)));
+            }
+            total
         }
     }
 
@@ -1926,26 +1867,30 @@ mod tests {
             map.append(&key_with_suffix(i, 8), pk(i)).expect("ascending");
         }
         assert_eq!(leaf_counts(&map), vec![8, 8, 8, 4], "fill shape");
-        // The left sibling's tail entry takes a 16-byte suffix (class 2),
-        // a class no removal in the last leaf (class 1) frees.
+        // The left sibling's tail entry takes a 16-byte suffix, a 24 B
+        // block; a removal in the last leaf frees one of 16 B.
         assert!(map.remove(&key_with_suffix(23, 8), pk(23), &view(23)));
         assert!(map.insert(&key_with_suffix(23, 16), pk(23)).unwrap());
         assert_eq!(leaf_counts(&map), vec![8, 8, 8, 4], "same shape, richer tail");
-        map.heap.free = vec![Vec::new(); HEAP_CLASSES + 1];
-        map.heap.ceiling = map.heap.bytes.len();
-        // Last leaf 4 -> 3: the borrow from the left needs a class-2
-        // fence copy the ceiling refuses; no right sibling; 8 + 3 > 8.
+        // One chunk, every byte of it in 16 B blocks: a removal frees room
+        // for another, never for 24 B.
+        map.heap.geometry.chunks_max = 1;
+        let fillers: Vec<u32> = std::iter::from_fn(|| map.heap.alloc(&[0; 12]).ok()).collect();
+        // Last leaf 4 -> 3: the borrow from the left needs a 24 B fence
+        // copy the heap refuses; no right sibling; 8 + 3 > 8.
         assert!(map.remove(&key_with_suffix(27, 8), pk(27), &view(27)));
         assert_eq!(map.len(), 27);
         assert_eq!(map.rebalance_deferred(), 1, "the underfull leaf was left in place");
         assert_eq!(leaf_counts(&map), vec![8, 8, 8, 3]);
+        for addr in fillers {
+            assert_eq!(map.heap.release(addr, 12), Ok(()));
+        }
         map.check_invariants();
         for i in 0..27u64 {
             let suffix = if i == 23 { 16 } else { 8 };
             assert!(map.contains(&key_with_suffix(i, suffix), pk(i)), "pair {i} survives");
         }
         // Heap room again: the next removal borrows until the minimum.
-        map.heap.ceiling = NONE as usize;
         assert!(map.remove(&key_with_suffix(26, 8), pk(26), &view(26)));
         assert_eq!(leaf_counts(&map), vec![8, 8, 6, 4], "borrowed twice, back at LEAF_MIN");
         assert_eq!(map.rebalance_deferred(), 1, "no new deferral");
@@ -1984,7 +1929,8 @@ mod tests {
         let scrambled = |v: u64| key8(v.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let (mut fixed, mut var) = (OrderedMap::<Fixed8>::new(), OrderedMap::<VarKey>::new());
         let mut appended = OrderedMap::<Fixed8>::new();
-        let mut refused = [0u64; 3];
+        let mut suffixed = OrderedMap::<VarKey>::new();
+        let mut refused = [0u64; 4];
         for v in 0..3_000u64 {
             refused[0] += refuse_each_try(&mut fixed, |map| {
                 map.insert(&scrambled(v), pk(v)).map(|inserted| assert!(inserted))
@@ -1998,7 +1944,15 @@ mod tests {
                     AppendError::OutOfOrder => panic!("the keys ascend"),
                 })
             });
+            refused[3] += refuse_each_try(&mut suffixed, |map| {
+                let key = [scrambled(v), [7; 8], scrambled(v)].concat();
+                map.insert(&key, pk(v)).map(|inserted| assert!(inserted))
+            });
         }
+        // Its heap's heads, chunks and page, beside what the pools draw.
+        let chunks = suffixed.memory().heap_bytes.div_ceil(32 << 10);
+        assert!(refused[3] > refused[1] + chunks, "VACUOUS: {} refusals", refused[3]);
+        suffixed.check_invariants();
         for (map, refused) in [(&fixed, refused[0]), (&appended, refused[2])] {
             // At least a chunk for 64 leaves, the pages of the second one
             // included, each refused once.
@@ -2061,10 +2015,18 @@ mod tests {
         #[test]
         fn matches_btree_model_at_the_heap_ceiling(
             ops in prop::collection::vec(op_strategy(), 1..400),
-            ceiling in 8usize..256,
+            chunks_max in 0u32..5,
         ) {
             let mut map = VarMap::new();
-            map.heap.ceiling = ceiling;
+            // Chunks of four of the smallest block: the ops' keys have 4
+            // suffix bytes at most.
+            map.heap.geometry = heap::Geometry {
+                block_units_max: 4,
+                chunk_bytes_min: 64,
+                chunk_bytes_max: 64,
+                chunks_a_size: 1,
+                chunks_max,
+            };
             let mut model = BTreeSet::new();
             let mut heap_full = 0u32;
             for op in &ops {

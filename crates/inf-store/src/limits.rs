@@ -208,7 +208,30 @@ pub const HOLE_MARKS: Cap = Cap::entries::<HOLE_MARKS_MAX>("hole-marks", CapFill
 /// takes the next chunk.
 pub const POOL_FIRST_CHUNK_NODES: u32 = 16;
 
-/// Spare chunks a pool of an ordered map keeps past a bracket's close or a
-/// trim. Owner: the closes and trims, which pass it. Crossing: the rest are
+/// Spare chunks a pool of an ordered map, or its suffix heap, keeps past a
+/// bracket's close or a trim. Owner: the closes and trims, which pass it. Crossing: the rest are
 /// returned to the allocator, and the next growth asks for them again.
 pub const POOL_SPARE_CHUNKS_KEEP: u32 = 1;
+
+/// The smallest and the largest block of an ordered map's suffix heap, in
+/// bytes: a suffix takes its length and 4 B of tags, rounded up to 8 B, and
+/// the largest holds the longest. Owner: the heap. Crossing: a smaller
+/// request takes the smallest; a longer suffix than the largest holds does
+/// not exist (a const assertion reads `ORDERED_KEY_MAX`).
+pub const HEAP_BLOCK_BYTES_MIN: u32 = 16;
+pub const HEAP_BLOCK_BYTES_MAX: u32 = 1024;
+
+/// The first and the largest chunk of that heap, in bytes, and the chunks of
+/// a size before it doubles. The largest passes `inf_foundation`'s 64 KiB
+/// allocation constant, for the heap alone: a fill of one key length loses a
+/// chunk's last partial block, up to block² ÷ chunk an entry, which at
+/// 64 KiB is 11.8 B for 952 B blocks (ADR-0214's gate is 40 B of overhead).
+/// Owner: the heap. Crossing: the next chunk.
+pub const HEAP_CHUNK_BYTES_MIN: u32 = 4096;
+pub const HEAP_CHUNK_BYTES_MAX: u32 = 1 << 20;
+pub const HEAP_CHUNKS_A_SIZE: u32 = 8;
+
+/// Chunks that heap's addresses name: 12 bits of a `u32`, over 20 of offset,
+/// so about 3.94 GiB in all. Owner: the heap. Crossing: `HeapFull`, typed
+/// and the tree unchanged, when every chunk is owned and none has room.
+pub const HEAP_CHUNKS_MAX: u32 = 1 << 12;

@@ -706,6 +706,15 @@ I	1	crates/inf-store/src/ordered.rs	expect	planned separator	B+ tree structural 
 I	1	crates/inf-store/src/ordered.rs	assert	fanout: at least 8	compile-time const block — never executes
 I	1	crates/inf-store/src/ordered.rs	assert	fanout: at most 256	compile-time const block — never executes
 I	1	crates/inf-store/src/ordered.rs	assert	fanout: even	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/heap.rs	assert	a free block's start fits the smallest block	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/heap.rs	assert	the longest suffix fits the largest block	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/heap.rs	assert	every exact list and the larger one have a head	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/heap.rs	assert	an address names them all	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/heap.rs	assert	the heads and the spare map are one kilobyte	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/heap.rs	assert	a heap chunk is never regrown	the heap's own arithmetic: a block ends inside its chunk, and a chunk is reserved whole
+I	2	crates/inf-store/src/ordered/heap.rs	expect	a block and a spare are in a held chunk	the heap's own arithmetic: a list, a link and the spare map name blocks and spares of held chunks alone
+I	1	crates/inf-store/src/ordered/heap.rs	expect	the heads are owned before the first chunk	the heap's own arithmetic: `acquire` and a growing draw take the heads before any chunk
+I	1	crates/inf-store/src/ordered/heap.rs	expect	the heap counts every block and spare it holds	the heap's own arithmetic: a count falls only by what the tags and the map say it held
 I	1	crates/inf-store/src/ordered/pool.rs	assert	a node no chunk holds	compile-time const block — never executes
 I	1	crates/inf-store/src/ordered/pool.rs	assert	get2_mut requires distinct ids	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
 I	1	crates/inf-store/src/ordered/directory.rs	assert	the root holds every level it needs	compile-time const block — never executes

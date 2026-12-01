@@ -1477,6 +1477,18 @@ ordered_rows=(
   # arm, where the escaped clone must keep the finished task Retired.
   "inf_canary_header_reused_with_wakers crate-test inf-runtime test:waker_threads a_retired_slot_is_never_reused_while_a_waker_names_its_header no stale clone activates the new occupant"
   "inf_canary_header_reused_with_wakers crate-test inf-runtime test:executor escaped_waker_clone_on_fast_path_is_harmless the escaped clone keeps the finished task Retired"
+  # An ordered map's suffix heap, against its model: a free takes any length at its address; a
+  # free takes a block that is free already; an acquire leaves the list heads to the first draw
+  # after it; the trim mark counts spares under a live last chunk; a block that merges with the
+  # one before it keeps its first tag; a free merges with no neighbour; a draw takes its free
+  # block whole. Each test replays the schedule the model's plant prints, at the shipped sizes.
+  "inf_canary_heap_free_ignores_length crate-test inf-store lib a_free_of_another_length_is_refused 32 B were freed as"
+  "inf_canary_heap_free_unchecked crate-test inf-store lib a_second_free_is_refused a free block was freed again"
+  "inf_canary_heap_heads_late crate-test inf-store lib an_owned_draw_makes_no_allocator_call an owned draw called the allocator"
+  "inf_canary_heap_mark_counts_pinned crate-test inf-store lib a_spare_under_a_live_last_chunk_is_pinned a heap no step can trim is marked"
+  "inf_canary_heap_merge_keeps_tag crate-test inf-store lib a_block_that_merged_backward_is_not_freed_again a merged block was freed again"
+  "inf_canary_heap_merge_skipped crate-test inf-store lib freed_neighbours_are_one_block two freed neighbours serve a request of their sum"
+  "inf_canary_heap_never_splits crate-test inf-store lib a_draw_is_its_requests_size a draw leaves the rest of the block it was cut from"
   # A keyed wait dropped under its queue's hold keeps its slot until the hold is released
   # (ADR-0177 D4), so the hold reads that slot and no later occupant. Planted, the drop frees the
   # slot at once, and the gate holds one slot fewer than the model.

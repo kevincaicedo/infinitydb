@@ -23,9 +23,9 @@
 //!   `Reserve` refusal with nothing changed; in a death hook or the commit-half the index (or the
 //!   participating set) degrades, counted
 //! - `idx_backing_refuse` — `ordered::directory::reserve` (every chunk and directory page of an
-//!   ordered map's pools) — the allocator's refusal: a growing insert or append is the typed
-//!   `NoMemory` with the tree unchanged, and a refused reservation returns every chunk and page it
-//!   took
+//!   ordered map's node pools and suffix heap, and the heap's list heads) — the allocator's
+//!   refusal: a growing insert or append is the typed `NoMemory` with the tree unchanged, and a
+//!   refused reservation returns every chunk and page it took, and the heads when it took them
 
 pub const IDX_RESERVE_REFUSE: &str = "idx_reserve_refuse";
 pub const IDX_APPLY_TRIP: &str = "idx_apply_trip";
