@@ -427,7 +427,7 @@ jobs:
           grep -q 'ver=20809' <<<"$oracle_info"
       - name: build infinityd (the real-node compat candidate)
         run: cargo build -p infinityd
-      # A container's own layer is overlayfs, where a restart takes a boot's
+      # The container's layer is overlayfs here, where a restart takes a boot's
       # locks away from what a killed node still writes: a durable node is
       # refused there (ADR-0222 D6). The control is the same command with a
       # volume at the data directory, so the refusal is the file system's.
@@ -437,7 +437,7 @@ jobs:
             -v "$PWD/target/debug/infinityd:/infinityd:ro" ubuntu:24.04
             /infinityd --cells 1 --device-probe off --data-dir /data)
           docker run -d --name durable-layer "${node[@]}"
-          code=$(timeout 60 docker wait durable-layer)
+          code=$(timeout 60 docker wait durable-layer || echo "none: it still runs")
           said=$(docker logs durable-layer 2>&1)
           echo "exit $code: $said"
           test "$code" = 1
