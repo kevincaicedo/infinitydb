@@ -1041,7 +1041,10 @@ fn count_receivers<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         }
         // Canary: the asker's own subscription is not counted for it.
         if !cfg!(inf_canary_numsub_own_uncounted)
-            && own.is_some_and(|key| registry.receives(name, key))
+            // Canary: it is counted in a name it does not hold.
+            && own.is_some_and(|key| {
+                cfg!(inf_canary_numsub_own_any_name) || registry.receives(name, key)
+            })
         {
             *count += 1;
         }

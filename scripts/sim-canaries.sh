@@ -1541,7 +1541,8 @@ ordered_rows=(
   "inf_canary_numsub_lone_one_poll crate-test inf-server lib a_poll_takes_a_run_of_names numsub-lone-poll"
   "inf_canary_numsub_lone_one_round crate-test inf-server lib a_lone_cell_answers_every_round numsub-lone-round"
   # A half-closed asker's own subscription counts for it, as its own `PUBLISH` counts it. Planted,
-  # it does not.
+  # it does not, or in a name it does not hold.
+  "inf_canary_numsub_own_any_name crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-any"
   "inf_canary_numsub_own_uncounted crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-missed"
   # Every cell answers its own count. Planted: the owner's per-cell flags are the answer, as they
   # were before ADR-0218 A2, and the first peer is not asked.

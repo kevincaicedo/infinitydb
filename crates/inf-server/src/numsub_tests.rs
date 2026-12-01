@@ -151,7 +151,8 @@ fn a_second_subscriber_is_counted_while_its_cells_delta_waits() {
 
 /// A client half-closes behind a frozen owner's `GET`, its `SUBSCRIBE` and its `NUMSUB` read: the
 /// slot is flushing with its stream ended when they run, and its own subscription counts for it,
-/// as its own `PUBLISH` would count it. Control: no cell frozen, so the slot is open.
+/// as its own `PUBLISH` would count it, in the name it holds alone. Control: no cell frozen, so the
+/// slot is open.
 #[test]
 fn a_half_closed_asker_counts_itself() {
     const A: usize = 0;
@@ -162,9 +163,10 @@ fn a_half_closed_asker_counts_itself() {
             let mut rig = Rig::new(3);
             let mut a = Client::connect(&mut rig, A, 100, Protocol::Resp3);
             let (key, ch) = (rig.key_on(1, "k"), rig.key_on(channel_owner, "ch"));
+            let not_held = rig.key_on(channel_owner, "not");
             rig.freeze(OWNER, frozen);
-            let pipeline: &[&[&[u8]]] =
-                &[&[b"GET", &key], &[b"SUBSCRIBE", &ch], &[b"PUBSUB", b"NUMSUB", &ch]];
+            let numsub: &[&[u8]] = &[b"PUBSUB", b"NUMSUB", &ch, &not_held];
+            let pipeline: &[&[&[u8]]] = &[&[b"GET", &key], &[b"SUBSCRIBE", &ch], numsub];
             let mut read = exchange(&mut rig, &mut a, pipeline);
             if frozen {
                 assert_eq!(read, "", "engagement: the owner holds the GET: {leg}");
@@ -176,8 +178,11 @@ fn a_half_closed_asker_counts_itself() {
             rig.freeze(OWNER, false);
             settle(&mut rig);
             read += &a.taken(&rig);
-            let own = a.nil() + &a.confirmed("subscribe", &ch, 1) + &counted(&ch, 1);
-            assert_eq!(read, own, "numsub-own-missed: {leg}");
+            let own = a.nil() + &a.confirmed("subscribe", &ch, 1);
+            let own = format!("{own}*4\r\n{}:1\r\n", bulk(&ch));
+            let (held, others) = read.split_at(own.len().min(read.len()));
+            assert_eq!(held, own, "numsub-own-missed: {leg}");
+            assert_eq!(others, format!("{}:0\r\n", bulk(&not_held)), "numsub-own-any: {leg}");
         }
     }
 }
