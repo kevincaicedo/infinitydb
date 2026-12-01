@@ -135,6 +135,7 @@ crates/inf-runtime/tests/env_read_once.rs|test|1|0
 crates/inf-runtime/tests/file_ops.rs|test|1|0
 crates/inf-runtime/tests/owner_hold.rs|test|1|0
 crates/inf-runtime/tests/steel_thread.rs|test|1|0
+crates/inf-server/src/data_dir_lock.rs|test|1|0
 crates/inf-server/tests/node_e2e.rs|test|2|0
 tests/crash-matrix/tests/fsyncgate.rs|test|1|0
 EOF

@@ -156,10 +156,10 @@ impl Pinned {
         self.0.as_ref().map_or(Ok(PathNames::Same), |held| held.still_named())
     }
 
-    /// The held directory's path, for a refusal's text; empty over none.
+    /// The held directory's path; none over no directory.
     #[must_use]
-    pub fn path(&self) -> &Path {
-        self.0.as_ref().map_or(Path::new(""), |held| held.path())
+    pub fn path(&self) -> Option<&Path> {
+        self.0.as_ref().map(|held| held.path())
     }
 }
 

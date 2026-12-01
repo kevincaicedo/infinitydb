@@ -1211,9 +1211,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// `now` is the injected clock instant recovery replays records under
     /// (one instant for the whole replay — L7, same contract as
     /// `open_cell_log`). `pinned` is the pin of the loop that will drive
-    /// this cell (ADR-0222 D3), asked before the first read whether the path
-    /// still names the directory its ring holds: where it does not, nothing
-    /// is recovered, the cell stays loading, and
+    /// this cell (ADR-0222 D3), asked before the first read whether its ring
+    /// holds `cfg.data_dir` and the path still names that directory: where
+    /// not, nothing is recovered, the cell stays loading, and
     /// [`take_boot_error`](Self::take_boot_error) has the refusal.
     ///
     /// # Panics
@@ -1233,7 +1233,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         };
         self.loading_board = Some(board);
         self.shared.loading.set(true);
-        if let Err(refused) = crate::data_dir_lock::still_owned(pinned) {
+        if let Err(refused) = crate::data_dir_lock::still_owned(pinned, &cfg.data_dir) {
             self.boot_error = Some(std::io::Error::other(refused));
             return;
         }

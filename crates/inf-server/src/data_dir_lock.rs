@@ -84,6 +84,8 @@ pub enum DataDirLockError {
     StackedFileSystem { path: PathBuf },
     /// The path names another directory than the one locked, or none.
     DirectoryReplaced { path: PathBuf, names: PathNames },
+    /// A cell's ring holds another directory than the one its log is in.
+    NotTheHeldOne { path: PathBuf, held: PathBuf },
     /// The last owner's rings, or a foreign process, held the directory's
     /// lock past the bound.
     WritesInFlight { path: PathBuf, waited_ms: u64, holder: Option<LockHolder> },
@@ -116,6 +118,13 @@ impl fmt::Display for DataDirLockError {
                     PathNames::Nothing => "no directory",
                     PathNames::Another | PathNames::Same => "another directory",
                 }
+            ),
+            DataDirLockError::NotTheHeldOne { path, held } => write!(
+                f,
+                "{}: the cell's ring holds {} and not this data directory (ADR-0222 D3); nothing \
+                 of the log was read or changed by this cell (fail-stop)",
+                path.display(),
+                held.display()
             ),
             DataDirLockError::WritesInFlight { path, waited_ms, holder } => write!(
                 f,
@@ -281,11 +290,17 @@ fn refuse_stacked(file_system: FileSystem, data_dir: &Path) -> Result<(), DataDi
     Ok(())
 }
 
-/// Whether the path still names the directory that `pinned`'s ring holds: the
-/// second check of ADR-0222 D1, as a cell begins its recovery. The device
-/// probe lies between the first and here.
-pub(crate) fn still_owned(pinned: &Pinned) -> Result<(), DataDirLockError> {
-    let path = || pinned.path().to_path_buf();
+/// Whether a cell may recover the log of `data_dir` over `pinned`: its ring
+/// holds that directory (ADR-0222 D3) and the path still names it, the second
+/// check of D1, as the cell begins its recovery; the device probe lies between
+/// the first and here. The simulator's ring holds none, and is asked neither.
+pub(crate) fn still_owned(pinned: &Pinned, data_dir: &Path) -> Result<(), DataDirLockError> {
+    let Some(held) = pinned.path() else { return Ok(()) };
+    if held != data_dir {
+        let (path, held) = (data_dir.to_path_buf(), held.to_path_buf());
+        return Err(DataDirLockError::NotTheHeldOne { path, held });
+    }
+    let path = || data_dir.to_path_buf();
     match pinned.still_named() {
         Ok(PathNames::Same) => Ok(()),
         // Canary: a cell recovers over a directory its path does not name.
@@ -439,6 +454,40 @@ mod tests {
         let dead = holder("3: FLOCK  ADVISORY  WRITE 8 103:02:99 0 EOF\n").expect("held");
         assert_eq!(dead, LockHolder { pid: 8, comm: None });
         assert!(dead.to_string().contains("no such process"), "{dead}");
+    }
+
+    /// A ring's hold is of one directory, and a cell's log is in the one its
+    /// configuration names: where they are two, the log has no lock on it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_ring_over_another_directory_than_the_logs_is_refused() {
+        use inf_foundation::CellId;
+        use inf_foundation::bounded::{Cap, CapCensus, CapFill};
+        use inf_runtime::{
+            CellLoop, ExecutorLayout, LoopConfig, TimerSet, UringConfig, UringDriver,
+        };
+        const OWNERS: Cap = Cap::entries::<1>("data-dir-lock-owners", CapFill::Serving);
+        let (dir, other) = (fresh_dir("held-ring"), fresh_dir("other-ring"));
+        let lock = DataDirLock::acquire(&dir).expect("LOCK");
+        drop(DataDirLock::acquire(&other).expect("another"));
+        let Ok(TryHold::Owned(hold)) = lock.try_hold() else { panic!("a free directory") };
+        let driver =
+            UringDriver::pinned(8, UringConfig::from_lookup(|_| None), hold).expect("ring");
+        let (census, serve_mark) = CapCensus::new(CellId(0));
+        let timers = TimerSet::build(OWNERS, &census).expect("the timer set");
+        let executor = ExecutorLayout::new(&census).build().expect("no class");
+        let pool = inf_alloc::BufferPool::new(4, 4096);
+        let (clock, config) = (inf_foundation::time::StdClock::new(), LoopConfig::default());
+        let cell = CellLoop::new(driver, clock, pool, config, serve_mark, timers, executor);
+        let pinned = cell.pinned().expect("pinned");
+        assert!(still_owned(pinned, &dir).is_ok());
+        let refused = still_owned(pinned, &other);
+        let Err(err @ DataDirLockError::NotTheHeldOne { .. }) = refused else {
+            panic!("a log recovers over a directory its ring does not hold: {refused:?}")
+        };
+        let text = err.to_string();
+        let names = [&dir, &other].map(|dir| text.contains(&dir.display().to_string()));
+        assert_eq!(names, [true; 2], "{text}");
     }
 
     /// A path that names another directory, or none, by the time of the first
