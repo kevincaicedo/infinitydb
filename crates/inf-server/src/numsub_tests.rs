@@ -12,6 +12,18 @@ fn counted(name: &[u8], count: i64) -> String {
     format!("*2\r\n{}:{count}\r\n", bulk(name))
 }
 
+/// What `client` reads next, `length` bytes of it: a long reply leaves a few buffers a round.
+fn taken_whole(rig: &mut Rig, client: &mut Client, length: usize) -> String {
+    let mut read = String::new();
+    let mut rounds = 0;
+    while read.len() < length && rounds < 256 {
+        rig.rounds(1);
+        read += &client.taken(rig);
+        rounds += 1;
+    }
+    read
+}
+
 /// The names `cell` holds reserved.
 fn reserved_names(rig: &Rig, cell: usize) -> usize {
     rig.cells[cell].plane.shared.pubsub.borrow().reserved_names()
@@ -36,7 +48,6 @@ fn half_closed(rig: &Rig, cell: usize) -> usize {
 /// A reserves a name and the ack of its delta reaches its cell in one drain with an asker's leg:
 /// the reservation is no subscriber, and the confirmed subscription is one. Control: none frozen.
 #[test]
-#[ignore = "red until ADR-0218 A2 is built: the owner's count reads a reservation"]
 fn a_reservation_is_not_counted() {
     const A: usize = 0;
     const OWNER: usize = 1;
@@ -57,7 +68,8 @@ fn a_reservation_is_not_counted() {
         settle(&mut rig);
         confirmed += &a.taken(&rig);
         let count = i64::from(!frozen);
-        assert_eq!(early.clone() + &asker.taken(&rig), counted(&n, count), "frozen: {frozen}");
+        let read = early.clone() + &asker.taken(&rig);
+        assert_eq!(read, counted(&n, count), "numsub-reservation-counted: frozen: {frozen}");
         assert_eq!(confirmed, a.confirmed("subscribe", &n, 1));
         let window = usize::from(frozen);
         assert_eq!((reserved, held), (window, window), "engagement: the reservation stands");
@@ -70,7 +82,6 @@ fn a_reservation_is_not_counted() {
 /// A's `UNSUBSCRIBE` is confirmed and its delta waits on the frozen owner: an asker on a third cell
 /// reads none, whichever cell's operations the owner drains first. Control: no cell frozen.
 #[test]
-#[ignore = "red until ADR-0218 A2 is built: the owner's count reads an ended subscription"]
 fn an_unsubscribed_name_is_not_counted_while_its_delta_waits() {
     const OWNER: usize = 1;
     for frozen in [true, false] {
@@ -88,7 +99,8 @@ fn an_unsubscribed_name_is_not_counted_while_its_delta_waits() {
             let early = exchange(&mut rig, &mut asker, &[&[b"PUBSUB", b"NUMSUB", &n]]);
             rig.freeze(OWNER, false);
             settle(&mut rig);
-            assert_eq!(early.clone() + &asker.taken(&rig), counted(&n, 0), "{leg}");
+            let read = early.clone() + &asker.taken(&rig);
+            assert_eq!(read, counted(&n, 0), "numsub-ended-counted: {leg}");
             assert_eq!(early.is_empty(), frozen, "engagement: the owner had not answered: {leg}");
         }
     }
@@ -98,7 +110,6 @@ fn an_unsubscribed_name_is_not_counted_while_its_delta_waits() {
 /// delta of its own: an asker on a third cell reads C alone, whichever cell's operations the owner
 /// drains first. Control: no cell frozen.
 #[test]
-#[ignore = "red until ADR-0218 A2 is built: the owner's count reads its cells' deltas"]
 fn a_second_subscriber_is_counted_while_its_cells_delta_waits() {
     const OWNER: usize = 1;
     for frozen in [true, false] {
@@ -118,7 +129,8 @@ fn a_second_subscriber_is_counted_while_its_cells_delta_waits() {
             settle(&mut rig);
             b_read += &b.taken(&rig);
             let count = if frozen { 1 } else { 2 };
-            assert_eq!(early + &asker.taken(&rig), counted(&n, count), "{leg}");
+            let read = early + &asker.taken(&rig);
+            assert_eq!(read, counted(&n, count), "numsub-second-missed: {leg}");
             assert_eq!(c_read, c.confirmed("subscribe", &n, 1), "engagement: {leg}");
             assert_eq!(reserved, usize::from(frozen), "engagement: B's reservation: {leg}");
             assert_eq!(b_read, b.confirmed("subscribe", &n, 1), "{leg}");
@@ -156,43 +168,142 @@ fn a_half_closed_asker_counts_itself() {
             settle(&mut rig);
             read += &a.taken(&rig);
             let own = a.nil() + &a.confirmed("subscribe", &ch, 1) + &counted(&ch, 1);
-            assert_eq!(read, own, "{leg}");
+            assert_eq!(read, own, "numsub-own-missed: {leg}");
         }
     }
 }
 
-/// 31 `GET`s to a frozen owner leave their connection one unit: a `PUBSUB CHANNELS` behind them
-/// sends its second peer's leg once its first's answer is taken, and answers every cell's names.
-/// Control: the same command with every unit free.
+/// 31 `GET`s to a frozen owner leave their connection one unit: a `PUBSUB NUMSUB` of 65 names, or
+/// a `PUBSUB CHANNELS`, behind them sends its second peer's leg once its first's answer is taken,
+/// and answers every cell's part. Control: the same command with every unit free.
 #[test]
 fn a_full_window_settles_its_oldest() {
     const ASKER: usize = 0;
     const OWNER: usize = 1;
-    for gets in [31, 0] {
+    for (gets, numsub) in [(31, true), (0, true), (31, false), (0, false)] {
+        let leg = format!("{gets} GETs, NUMSUB: {numsub}");
         let mut rig = Rig::new(4);
         let mut asker = Client::connect(&mut rig, ASKER, 100, Protocol::Resp2);
-        let mut subscriber = Client::connect(&mut rig, 2, 101, Protocol::Resp3);
         let key = rig.key_on(1, "k");
         let names: Vec<Vec<u8>> = (0..4).map(|owner| rig.key_on(owner, "ch")).collect();
-        for (n, name) in names.iter().enumerate() {
-            let entered = exchange(&mut rig, &mut subscriber, &[&[b"SUBSCRIBE", name]]);
-            assert_eq!(entered, subscriber.confirmed("subscribe", name, n + 1));
+        // The owner's cell holds a subscriber of each name, and the last cell one of the last.
+        for (cell, fd, subscribed) in [(OWNER, 101, &names[..]), (3, 102, &names[3..])] {
+            let mut subscriber = Client::connect(&mut rig, cell, fd, Protocol::Resp3);
+            for (n, name) in subscribed.iter().enumerate() {
+                let entered = exchange(&mut rig, &mut subscriber, &[&[b"SUBSCRIBE", name]]);
+                assert_eq!(entered, subscriber.confirmed("subscribe", name, n + 1));
+            }
         }
-        rig.freeze(OWNER, true);
-        let before = hops(&rig, ASKER);
+        let others: Vec<Vec<u8>> = (0..61).map(|n| format!("z{n:02}").into_bytes()).collect();
+        let mut asked: Vec<&[u8]> = vec![b"PUBSUB", b"NUMSUB"];
+        asked.extend(names.iter().chain(&others).map(Vec::as_slice));
         let get: &[&[u8]] = &[b"GET", &key];
         let mut pipeline = vec![get; gets];
-        pipeline.push(&[b"PUBSUB", b"CHANNELS"]);
-        assert_eq!(exchange(&mut rig, &mut asker, &pipeline), "", "the owner is frozen");
+        pipeline.push(if numsub { &asked } else { &[b"PUBSUB", b"CHANNELS"] });
+        rig.freeze(OWNER, true);
+        let before = hops(&rig, ASKER);
+        assert_eq!(exchange(&mut rig, &mut asker, &pipeline), "", "the owner is frozen: {leg}");
         // With a unit for every leg the two running peers have answered; with one unit the first
         // peer's leg holds it, and the owner is that peer.
         let answered = hops(&rig, ASKER) - before;
-        assert_eq!(answered, if gets == 0 { 2 } else { 0 }, "engagement: {gets} GETs");
+        assert_eq!(answered, if gets == 0 { 2 } else { 0 }, "engagement: {leg}");
         rig.freeze(OWNER, false);
         settle(&mut rig);
-        let mut want = asker.nil().repeat(gets) + "*4\r\n";
-        names.iter().for_each(|name| want.push_str(&bulk(name)));
-        assert_eq!(asker.taken(&rig), want, "{gets} GETs");
+        let mut want = asker.nil().repeat(gets);
+        if numsub {
+            want.push_str("*130\r\n");
+            for (name, count) in names.iter().zip([1, 1, 1, 2]) {
+                want.push_str(&format!("{}:{count}\r\n", bulk(name)));
+            }
+            others.iter().for_each(|name| want.push_str(&format!("{}:0\r\n", bulk(name))));
+        } else {
+            want.push_str("*4\r\n");
+            names.iter().for_each(|name| want.push_str(&bulk(name)));
+        }
+        assert_eq!(asker.taken(&rig), want, "window-lost-a-leg: {leg}");
+    }
+}
+
+/// Names past a leg's limits are asked in rounds, a leg a peer, whatever order the peers answer
+/// in: 130 names, three of 30,000 bytes and one of 100,000 are five rounds, and a name asked again
+/// later in the command reads its one number, in its own place.
+#[test]
+fn names_past_a_legs_limits_are_asked_in_rounds() {
+    const ASKER: usize = 0;
+    let mut rig = Rig::new(4);
+    let mut asker = Client::connect(&mut rig, ASKER, 100, Protocol::Resp2);
+    let long = |stem: &str, length: usize| format!("{stem}{}", "x".repeat(length)).into_bytes();
+    let mut names: Vec<Vec<u8>> = (0..130).map(|n| format!("a{n:03}").into_bytes()).collect();
+    names.extend(["ba", "bb", "bc"].map(|stem| long(stem, 30_000)));
+    names.push(long("c", 100_000));
+    let subscribed = |cell: usize, n: usize| (n + cell).is_multiple_of(3);
+    for cell in 0..4 {
+        let fd = 101 + RawFd::try_from(cell).expect("a small number");
+        let mut subscriber = Client::connect(&mut rig, cell, fd, Protocol::Resp3);
+        for (n, name) in names.iter().enumerate().filter(|&(n, _)| subscribed(cell, n)) {
+            subscriber.send(&rig, &[&[b"SUBSCRIBE", name]]);
+            settle(&mut rig);
+            assert!(subscriber.taken(&rig).contains("subscribe"), "cell {cell}, name {n}");
+        }
+    }
+    let count = |n: usize| (0..4).filter(|&cell| subscribed(cell, n)).count();
+    let asked: Vec<usize> = (0..names.len()).rev().chain([133, 64, 0, 64]).collect();
+    let mut argv: Vec<&[u8]> = vec![b"PUBSUB", b"NUMSUB"];
+    argv.extend(asked.iter().map(|&n| names[n].as_slice()));
+    let mut want = format!("*{}\r\n", 2 * asked.len());
+    asked.iter().for_each(|&n| want.push_str(&format!("{}:{}\r\n", bulk(&names[n]), count(n))));
+    let before = hops(&rig, ASKER);
+    for cell in 1..4 {
+        rig.freeze(cell, true);
+    }
+    let mut read = exchange(&mut rig, &mut asker, &[&argv]);
+    for (answered, cell) in (1..4).rev().enumerate() {
+        assert_eq!(hops(&rig, ASKER) - before, answered as u64, "engagement: {cell} answers next");
+        rig.freeze(cell, false);
+        settle(&mut rig);
+    }
+    read += &taken_whole(&mut rig, &mut asker, want.len() - read.len());
+    assert!(read == want, "{} bytes read, {} wanted", read.len(), want.len());
+    assert_eq!(
+        hops(&rig, ASKER) - before,
+        5 * 3,
+        "numsub-leg-unbounded: five rounds of a leg a peer"
+    );
+    // A name past the byte limit is out to one peer at a time, so the frozen first holds the rest.
+    for (n, answered) in [(133, 0), (0, 2)] {
+        rig.freeze(1, true);
+        let before = hops(&rig, ASKER);
+        exchange(&mut rig, &mut asker, &[&[b"PUBSUB", b"NUMSUB", &names[n]]]);
+        assert_eq!(hops(&rig, ASKER) - before, answered, "name {n}");
+        rig.freeze(1, false);
+        let want = counted(&names[n], count(n) as i64);
+        assert!(taken_whole(&mut rig, &mut asker, want.len()) == want, "name {n}");
+    }
+}
+
+/// A cell that cannot answer its counts is the command's error, whole: a list whose number is past
+/// its members (which no transition makes) refuses its leg, and its own cell's command. Control:
+/// the list as it was.
+#[test]
+fn a_cell_without_an_answer_is_the_replys_error() {
+    const NEAR: usize = 2;
+    for (asker_cell, overcounted) in [(0, true), (NEAR, true), (0, false), (NEAR, false)] {
+        let leg = format!("asker on {asker_cell}, overcounted: {overcounted}");
+        let mut rig = Rig::new(3);
+        let mut a = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
+        let mut asker = Client::connect(&mut rig, asker_cell, 101, Protocol::Resp2);
+        let (sound, broken) = (rig.key_on(0, "sound"), rig.key_on(1, "broken"));
+        exchange(&mut rig, &mut a, &[&[b"SUBSCRIBE", &sound, &broken]]);
+        if overcounted {
+            rig.cells[NEAR].plane.shared.pubsub.borrow_mut().overcount_for_test(&broken);
+        }
+        let read = exchange(&mut rig, &mut asker, &[&[b"PUBSUB", b"NUMSUB", &sound, &broken]]);
+        let want = if overcounted {
+            "-ERR cross-cell execution failed\r\n".to_owned()
+        } else {
+            format!("*4\r\n{}:1\r\n{}:1\r\n", bulk(&sound), bulk(&broken))
+        };
+        assert_eq!(read, want, "failed-leg-counted: {leg}");
     }
 }
 

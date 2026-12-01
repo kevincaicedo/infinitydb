@@ -448,8 +448,9 @@ impl<K: Copy> PushTarget<'_, K> {
 ///
 /// - `channel_names` / `pattern_names`: this cell's local subscribers (the
 ///   subscriber-side state): each name's delivery list and reserved set.
-/// - `owned`: owner-side per-cell subscriber counts for channels this cell
-///   owns (PUBLISH fan-out targeting + receiver counting).
+/// - `owned`: which cells bear each channel this cell owns, as their deltas
+///   say (PUBLISH fan-out targeting, `PUBSUB CHANNELS`): a set of cells, no
+///   count of subscribers.
 /// - `patterns`: the replicated pattern index — every cell holds every live
 ///   pattern's per-cell counts, so any owner targets pattern-bearing cells
 ///   locally. Pattern transitions are rare; PUBLISH is the hot direction.
@@ -511,6 +512,12 @@ impl<K: Copy + Eq> NameList<K> {
             self.uncounted = uncounted;
         }
         Some(left)
+    }
+
+    /// The members a `PUBLISH` counts, `None` where the number is past them: a drift, and no
+    /// count.
+    fn receivers(&self) -> Option<u32> {
+        u32::try_from(self.conns.len()).ok()?.checked_sub(self.uncounted)
     }
 
     /// One more member that no `PUBLISH` counts.
@@ -816,9 +823,49 @@ impl<K: Copy + Eq> PubSubCell<K> {
             .collect()
     }
 
-    /// Owner-side total subscribers of one channel (PUBSUB NUMSUB).
-    pub(crate) fn owned_count(&self, channel: &[u8]) -> i64 {
-        self.owned.get(channel).map_or(0, |counts| counts.iter().map(|&c| i64::from(c)).sum())
+    /// How many of this cell's connections a `PUBLISH` to `channel` counts for the channel
+    /// (ADR-0218 A2), `None` where the list's number is past its members.
+    pub(crate) fn receivers(&self, channel: &[u8]) -> Option<u32> {
+        self.channel_names.receiving.get(channel).map_or(Some(0), NameList::receivers)
+    }
+
+    /// The same, read off the members' slots: a walk of the list.
+    #[cfg(any(debug_assertions, inf_canary_numsub_walks_slots))]
+    pub(crate) fn receivers_walked(
+        &self,
+        channel: &[u8],
+        mut counted: impl FnMut(K) -> bool,
+    ) -> u32 {
+        let list = self.channel_names.receiving.get(channel);
+        let members = list.into_iter().flat_map(|list| &list.conns);
+        members.map(|&conn| u32::from(counted(conn))).sum()
+    }
+
+    /// Whether `channel`'s delivery list holds `conn`: a scan of the list.
+    pub(crate) fn receives(&self, channel: &[u8], conn: K) -> bool {
+        let list = self.channel_names.receiving.get(channel);
+        list.is_some_and(|list| list.conns.contains(&conn))
+    }
+
+    /// Puts the list's number past its members, as no transition does.
+    #[cfg(test)]
+    pub(crate) fn overcount_for_test(&mut self, channel: &[u8]) {
+        let list = self.channel_names.receiving.get_mut(channel).expect("a list of the name");
+        list.uncounted = u32::MAX;
+    }
+
+    /// The canary's count: the cells the owner's structure holds bearing `channel`, 0 on every
+    /// other cell.
+    #[cfg(inf_canary_numsub_owner_flags)]
+    pub(crate) fn owner_flags(&self, channel: &[u8]) -> u32 {
+        self.owned.get(channel).map_or(0, |counts| counts.iter().sum())
+    }
+
+    /// The canary's count: the connections `channel` is reserved for.
+    #[cfg(inf_canary_numsub_counts_reserved)]
+    pub(crate) fn reserved_for(&self, channel: &[u8]) -> u32 {
+        let reserved = self.channel_names.reserved.get(channel);
+        reserved.map_or(0, |conns| u32::try_from(conns.len()).unwrap_or(u32::MAX))
     }
 
     /// Channels this cell owns that have ≥ 1 subscriber anywhere,
@@ -1047,7 +1094,7 @@ mod tests {
         ps.apply_delta(SubKind::Channel, b"ch", 1, 1);
         ps.apply_delta(SubKind::Channel, b"ch", 3, 1);
         assert_eq!(ps.fan_targets(b"ch", 3), vec![1]);
-        assert_eq!(ps.owned_count(b"ch"), 2);
+        assert_eq!(ps.live_owned_channels(None), vec![b"ch".to_vec()]);
         // Pattern-bearing cells join the target set for matching channels.
         ps.apply_delta(SubKind::Pattern, b"c*", 2, 1);
         assert_eq!(ps.fan_targets(b"ch", 3), vec![1, 2]);
@@ -1057,7 +1104,7 @@ mod tests {
         ps.apply_delta(SubKind::Channel, b"ch", 1, -1);
         ps.apply_delta(SubKind::Channel, b"ch", 3, -1);
         ps.apply_delta(SubKind::Pattern, b"c*", 2, -1);
-        assert_eq!(ps.owned_count(b"ch"), 0);
+        assert!(ps.live_owned_channels(None).is_empty());
         assert_eq!(ps.live_pattern_count(), 0);
         assert_eq!(ps.state_bytes(), 0);
     }

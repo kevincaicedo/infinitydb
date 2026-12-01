@@ -543,6 +543,11 @@ impl Conn {
         if self.slot().delivery(false).counted() { Side::Counted } else { Side::Uncounted }
     }
 
+    /// Whether the connection's own `PUBLISH` counts it where no other does.
+    pub(super) fn counts_itself_only(&self) -> bool {
+        self.side() == Side::Uncounted && self.slot().delivery(true).counted()
+    }
+
     /// The one way to another state of the slot: [`Slot::step`]. A step that
     /// ends its count as a receiver leaves it uncounted in every list it is
     /// in (ADR-0218 A2).

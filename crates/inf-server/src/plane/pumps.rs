@@ -242,7 +242,7 @@ pub(super) async fn gated_pump<O: PlaneObserver + 'static, F: SegmentFs + Clone 
 /// Yields once: the task wakes itself and returns `Pending`, so the
 /// executor polls it again behind every task already queued.
 #[derive(Default)]
-struct YieldOnce {
+pub(super) struct YieldOnce {
     yielded: bool,
 }
 

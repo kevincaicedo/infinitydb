@@ -110,6 +110,10 @@ impl<'u> Legs<'u> {
         self.waiters.push(waiter);
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.waiters.is_empty()
+    }
+
     /// The oldest leg's outcome, awaited; `None` when no leg is out.
     pub(super) async fn oldest(&mut self) -> Option<OwnedOutcome> {
         if self.waiters.is_empty() {
