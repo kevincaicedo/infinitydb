@@ -427,6 +427,29 @@ jobs:
           grep -q 'ver=20809' <<<"$oracle_info"
       - name: build infinityd (the real-node compat candidate)
         run: cargo build -p infinityd
+      # A container's own layer is overlayfs, where a restart takes a boot's
+      # locks away from what a killed node still writes: a durable node is
+      # refused there (ADR-0222 D6). The control is the same command with a
+      # volume at the data directory, so the refusal is the file system's.
+      - name: a durable node is refused on a container's own layer and serves on a volume
+        run: |
+          node=(--security-opt seccomp=deploy/seccomp/infinitydb-seccomp.json
+            -v "$PWD/target/debug/infinityd:/infinityd:ro" ubuntu:24.04
+            /infinityd --cells 1 --device-probe off --data-dir /data)
+          docker run -d --name durable-layer "${node[@]}"
+          code=$(timeout 60 docker wait durable-layer)
+          said=$(docker logs durable-layer 2>&1)
+          echo "exit $code: $said"
+          test "$code" = 1
+          grep -q 'the data directory is on overlayfs' <<<"$said"
+          docker run -d --name durable-volume -v infinitydb-data:/data "${node[@]}"
+          for i in $(seq 1 100); do
+            said=$(docker logs durable-volume 2>&1)
+            if grep -q 'listening on' <<<"$said"; then break; fi
+            sleep 0.2
+          done
+          echo "$said"
+          grep -q 'listening on' <<<"$said"
       - name: compat-diff matrix + generated-matrix staleness gate
         run: cargo test -p compat -- --nocapture
         env:
