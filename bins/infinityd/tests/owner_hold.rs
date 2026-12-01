@@ -691,12 +691,33 @@ fn writes_until_gone(mut client: Client, at: usize, begun: &AtomicU32) {
 }
 
 /// A cell that panics ends the node as it is: its ring is not closed and
-/// nothing its plane owns is freed, for the kernel still has writes from that
-/// memory. The cell panics at the stop's line, whose reader is gone, under four
-/// clients that each wait for a write; the descriptors open as its thread
+/// nothing its plane owns is freed, for the kernel may still have writes from
+/// that memory. The cell panics where its host refuses it a page of a tiered
+/// namespace's ring, a documented fail-stop, while four clients write and
+/// nobody reads the node's error output; the descriptors open as its thread
 /// begins to exit say what it dropped, and no clock does.
 #[test]
 fn a_panicked_cell_ends_the_node_with_its_ring_and_its_log_open() {
+    let refused = std::thread::spawn(|| {
+        refuse_ring_pages();
+        a_panicked_cell();
+    });
+    if let Err(red) = refused.join() {
+        std::panic::resume_unwind(red);
+    }
+}
+
+/// Makes the kernel refuse this thread, and its children, the one call that
+/// commits a page of a tiered namespace's ring, as a host with no memory left
+/// does. The same call of another's memory is refused too: the allocator's
+/// answer to that is another mapping.
+fn refuse_ring_pages() {
+    let bytes = u32::try_from(inf_alloc::REGION_PAGE_BYTES).expect("a page's length");
+    let access = (libc::PROT_READ | libc::PROT_WRITE) as u32;
+    refuse(libc::SYS_mprotect, &[(1, bytes), (2, access)], libc::ENOMEM);
+}
+
+fn a_panicked_cell() {
     let dir = scratch("panic").join("data");
     let (mut said, says) = std::io::pipe().expect("pipe");
     let stderr = says.try_clone().expect("a second writer");
@@ -710,6 +731,10 @@ fn a_panicked_cell_ends_the_node_with_its_ring_and_its_log_open() {
     }
     let mut client = boot.client();
     client.ok(&[b"INF.NS", b"CREATE", b"al", b"MODE", b"durable", b"FSYNC", b"always"]);
+    let tiered: [&[u8]; 5] = [b"MODE", b"durable", b"FSYNC", b"always", b"MEM-BUDGET"];
+    let window: [&[u8]; 3] = [b"3mb", b"TAIL-STALL-TIMEOUT", b"60000"];
+    client.ok(&[&[b"INF.NS".as_slice(), b"CREATE", b"t"], tiered.as_slice(), &window].concat());
+    client.ok(&[b"INF.NS", b"USE", b"t"]);
     let begun = Arc::new(AtomicU32::new(0));
     let clients: Vec<_> = (0..4)
         .map(|at| {
@@ -726,7 +751,8 @@ fn a_panicked_cell_ends_the_node_with_its_ring_and_its_log_open() {
     drop(said);
     // No copy of the reader is left, in a child another test starts either.
     assert_ne!(polled(&says, 0) & libc::POLLERR, 0);
-    boot.signal(libc::SIGTERM);
+    // The first write of the tiered namespace takes its ring's first page.
+    let panics = std::thread::spawn(move || client.set_until_gone(b"key", b"value"));
     exiting.reached();
     let open = exiting.open_files();
     let ring = open.iter().any(|name| name.contains("[io_uring]"));
@@ -735,6 +761,7 @@ fn a_panicked_cell_ends_the_node_with_its_ring_and_its_log_open() {
     assert!(log, "a panicked cell's plane is whole until the process has ended: {open:?}");
     drop(exiting);
     assert_eq!(boot.reaped().code(), Some(101));
+    assert!(!panics.join().expect("a client"), "VACUOUS: the page was not refused");
     for client in clients {
         client.join().expect("a client");
     }
@@ -761,27 +788,37 @@ fn a_boot_refused_for_its_cells_leaves_the_directory_as_it_was() {
 
 /// Makes the kernel refuse this thread's, and its children's, registered files
 /// with `EXFULL`: one opcode of one call, so every other use of a ring is as it
-/// was and only the pin fails. Never undone: the thread ends with the test.
+/// was and only the pin fails.
 fn refuse_registered_files() {
     const IORING_REGISTER_FILES: u32 = 2;
+    refuse(libc::SYS_io_uring_register, &[(1, IORING_REGISTER_FILES)], libc::EXFULL);
+}
+
+/// Makes the kernel answer `errno` to `call`, of this thread and its children,
+/// where each argument named has its value. Never undone: the thread ends with
+/// its test.
+fn refuse(call: libc::c_long, arguments: &[(u32, u32)], errno: libc::c_int) {
     const ALLOW: u32 = 0x7fff_0000;
     const ERRNO: u32 = 0x0005_0000;
     let load = |offset: u32| libc::sock_filter { code: 0x20, jt: 0, jf: 0, k: offset };
-    let equal = |k: u32, jf: u8| libc::sock_filter { code: 0x15, jt: 0, jf, k };
     let answer = |k: u32| libc::sock_filter { code: 0x06, jt: 0, jf: 0, k };
-    let call = u32::try_from(libc::SYS_io_uring_register).expect("a call's number");
-    // `seccomp_data`: the call's number at 0, its second argument at 24.
-    let mut filter = [
-        load(0),
-        equal(call, 3),
-        load(24),
-        equal(IORING_REGISTER_FILES, 1),
-        answer(ERRNO | libc::EXFULL as u32),
-        answer(ALLOW),
-    ];
-    let program = libc::sock_fprog { len: 6, filter: filter.as_mut_ptr() };
+    let call = u32::try_from(call).expect("a call's number");
+    // `seccomp_data`: the call's number at 0, its arguments from 16, 8 bytes each.
+    let wanted = arguments.iter().map(|(at, value)| (16 + 8 * at, *value));
+    let compares: Vec<(u32, u32)> = std::iter::once((0, call)).chain(wanted).collect();
+    let mut filter = Vec::new();
+    for (at, (offset, value)) in compares.iter().enumerate() {
+        // Past the compares left and the refusal, to the last answer.
+        let skipped = u8::try_from(2 * (compares.len() - at - 1) + 1).expect("a short filter");
+        filter.push(load(*offset));
+        filter.push(libc::sock_filter { code: 0x15, jt: 0, jf: skipped, k: *value });
+    }
+    filter.push(answer(ERRNO | errno as u32));
+    filter.push(answer(ALLOW));
+    let len = u16::try_from(filter.len()).expect("a short filter");
+    let program = libc::sock_fprog { len, filter: filter.as_mut_ptr() };
     // SAFETY: the first call takes no pointer; the second reads `program` and
-    // its six instructions, which live past it.
+    // its `len` instructions, which live past it.
     unsafe {
         assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
         let set = libc::prctl(libc::PR_SET_SECCOMP, 2, &raw const program);
