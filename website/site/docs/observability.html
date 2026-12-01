@@ -108,7 +108,7 @@
 <tr><td><code>fsync_latency_p50_us</code> and siblings</td><td>The device's fsync latency, reported as it is: <code>always</code> is storage-bound by definition.</td></tr>
 <tr><td><code>fsync_group_p50</code>, <code>fsync_group_p99</code></td><td>Records covered per fsync: the group-commit shape.</td></tr>
 <tr><td><code>ckpts_completed</code>, <code>ckpts_aborted</code>, <code>ckpt_age_s</code></td><td>Checkpoints finished and aborted, and the age of the last one.</td></tr>
-<tr><td><code>ckpt_end_syncs</code>, <code>ckpt_end_sync_ns_sum</code></td><td>Log syncs this cell's checkpoints asked for as each image ended, and the total time until the log was durable through them.</td></tr>
+<tr><td><code>ckpt_end_syncs</code>, <code>ckpt_end_sync_ns_sum</code></td><td>Log syncs this cell's checkpoints asked for as each image ended, and the total time until the log was durable through them. A checkpoint that then aborted or was abandoned counts too.</td></tr>
 <tr><td><code>ckpt_gate_waits</code>, <code>ckpt_gate_wait_ns_max</code>, <code>ckpt_gate_wait_ns_sum</code></td><td>This cell's checkpoints whose publication waited for the log, and the longest and total wait. No command waits with them.</td></tr>
 <tr><td><code>manifest_abandoned</code></td><td>Images this cell gave up because their directory's sync failed. What began each one begins the next.</td></tr>
 <tr><td><code>segments_truncated</code>, <code>log_segments_live</code></td><td>Segments reclaimed so far, and live now.</td></tr>

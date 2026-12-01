@@ -583,7 +583,8 @@ pub struct DurableStats {
     /// ADR-0221 D3: MAINTAIN slices that found a checkpoint due and no
     /// place for its begin marker.
     pub ckpt_begins_unplaced: u64,
-    /// Footers pushed that asked for the log's sync (ADR-0221 D2).
+    /// Footers pushed that asked for the log's sync (ADR-0221 D2), those of
+    /// attempts that then ended among them.
     pub ckpt_end_syncs: u64,
     /// Footers pushed, where the canary asks for no sync.
     #[cfg(inf_canary_ckpt_footer_owes_no_sync)]
@@ -591,7 +592,8 @@ pub struct DurableStats {
     /// Effects the canary staged past the footer of the walk they ran under.
     #[cfg(inf_canary_stage_past_footer)]
     pub effects_past_footer: u64,
-    /// From a footer's push to its image's end durable, summed.
+    /// From a footer's push to its image's end durable, summed over the same
+    /// footers; an ended attempt's, to the next footer where that comes first.
     pub ckpt_end_sync_ns_sum: u64,
     /// Swaps the gate held, and their waits, named to covered (ADR-0221 D6).
     pub ckpt_gate_waits: u64,

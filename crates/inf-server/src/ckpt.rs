@@ -71,7 +71,9 @@ pub(crate) enum Finish {
 }
 
 /// The log's sync the footer asked for, from its push to the image's end
-/// durable: the interval the swap's own barriers overlap (ADR-0221 D2).
+/// durable: the interval the swap's own barriers overlap (ADR-0221 D2). An
+/// attempt that ends keeps its interval, to its end durable or to the next
+/// footer, whichever is first: its sync was asked and is counted.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct EndSync {
     owed: Option<(ImageEnd, Nanos)>,
@@ -80,7 +82,9 @@ pub(crate) struct EndSync {
 
 impl EndSync {
     pub fn pushed(&mut self, end: ImageEnd, now: Nanos) {
-        self.owed = Some((end, now));
+        if let Some((_, pushed)) = self.owed.replace((end, now)) {
+            self.ns_sum += now.saturating_sub(pushed).0;
+        }
     }
 
     /// Read once a MAINTAIN, the resolution of the sum.
@@ -1488,6 +1492,25 @@ mod tests {
             .expect("stream");
         ckpt.abort("test", "injected");
         assert!(!ckpt.requested, "no request, nothing to hand back");
+    }
+
+    /// A footer's sync is timed to its end durable; one still owed at the next
+    /// footer, its attempt ended, to that footer, so that each asked sync has
+    /// its interval in the sum.
+    #[test]
+    fn a_second_footer_folds_the_interval_the_first_left_open() {
+        let at = |seq| Some(DurableThrough::at(seq, SegmentId(0)));
+        let mut sync = EndSync::default();
+        sync.pushed(ImageEnd::at(7), Nanos(100));
+        sync.observed(at(6), Nanos(130));
+        assert_eq!(sync.ns_sum(), 0, "its end is not durable");
+        sync.pushed(ImageEnd::at(9), Nanos(150));
+        assert_eq!(sync.ns_sum(), 50, "the ended attempt's, to the second footer");
+        sync.observed(at(8), Nanos(160));
+        assert_eq!(sync.ns_sum(), 50, "the first one's end is no longer asked");
+        sync.observed(at(9), Nanos(170));
+        sync.observed(at(9), Nanos(190));
+        assert_eq!(sync.ns_sum(), 70, "the second's, once");
     }
 
     /// What began an attempt.
