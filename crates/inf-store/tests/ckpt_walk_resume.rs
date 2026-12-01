@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashMap};
 use inf_foundation::time::Nanos;
 use inf_store::{
     AddressSpaceConfig, CellStore, CheckpointImage, DemotionConfig, InstanceIssuer, KeyHasher,
-    Keyspace, LogicalAddr, NsId, SetOptions, StoreConfig, TieredTable, WalkCursor,
+    Keyspace, LogicalAddr, NsId, NsMode, NsSpec, SetOptions, StoreConfig, TieredTable, WalkCursor,
 };
 
 const NOW: Nanos = Nanos(1_000_000);
@@ -291,18 +291,37 @@ fn a_position_is_void_in_the_table_that_replaces_its_own() {
     }
 }
 
+fn memory_spec(id: NsId) -> NsSpec {
+    NsSpec {
+        id,
+        name: b"cache".to_vec(),
+        mode: NsMode::Memory,
+        fsync: None,
+        policy: None,
+        maxmemory: None,
+        tier: None,
+    }
+}
+
 #[test]
 fn a_position_is_void_in_the_table_a_keyspace_replaces() {
-    type Replace = fn(&mut Keyspace);
+    type Replace = fn(&mut Keyspace, NsId);
     let sites: [(&str, Replace); 2] =
-        [("FLUSHDB", |ks| ks.flush_ns(NsId(0), NOW)), ("FLUSHALL", |ks| ks.flush_all(NOW))];
+        [("FLUSHDB", |ks, ns| ks.flush_ns(ns, NOW)), ("FLUSHALL", |ks, _| ks.flush_all(NOW))];
     for (site, replace) in sites {
-        let mut ks = Keyspace::new(one_chain_a_group());
-        fill(ks.db_mut(0), 0);
-        for round in 1..4 {
-            let cursor = cut_in_the_first_group(ks.db_mut(0));
-            replace(&mut ks);
-            the_rest_is_the_new_table(site, ks.db_mut(0), cursor, round);
+        for ns in [NsId(0), NsId(16)] {
+            let mut ks = Keyspace::new(one_chain_a_group());
+            let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+            ks.ns_create(memory_spec(NsId(16)), &census).expect("create");
+            fn store(ks: &mut Keyspace, ns: NsId) -> &mut CellStore {
+                if ns.0 < 16 { ks.db_mut(0) } else { ks.ns_store_mut(ns).expect("registered") }
+            }
+            fill(store(&mut ks, ns), 0);
+            for round in 1..4 {
+                let cursor = cut_in_the_first_group(store(&mut ks, ns));
+                replace(&mut ks, ns);
+                the_rest_is_the_new_table(site, store(&mut ks, ns), cursor, round);
+            }
         }
     }
 }

@@ -51,7 +51,7 @@ use core::marker::PhantomData;
 use inf_simd::lower_bound_u64;
 
 use crate::index_alias::AliasView;
-use crate::instance::InstanceStamp;
+use crate::instance::{InstanceId, InstanceStamp};
 
 mod directory;
 mod heap;
@@ -511,7 +511,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// (ADR-0213 D3).
     #[inline]
     fn issued(&self, hint: &Hint) -> bool {
-        let here = cfg!(inf_canary_cursor_epoch_only) || hint.instance == self.heap.stamp();
+        let here = cfg!(inf_canary_cursor_epoch_only) || hint.instance == self.heap.instance();
         here && hint.epoch == self.epoch
     }
 
@@ -1625,7 +1625,7 @@ pub struct OrderedCursor {
 struct Hint {
     leaf: u32,
     slot: u32,
-    instance: InstanceStamp,
+    instance: InstanceId,
     epoch: u64,
 }
 
@@ -1678,7 +1678,7 @@ impl OrderedCursor {
         }?;
         self.entry_ref = map.emit_key(leaf, slot, &mut self.key_buf);
         self.pos = CursorPos::After;
-        let (instance, epoch) = (map.heap.stamp(), map.epoch);
+        let (instance, epoch) = (map.heap.instance(), map.epoch);
         self.hint = Some(Hint { leaf, slot: slot as u32, instance, epoch });
         Some((self.key_buf.as_slice(), PkRef(self.entry_ref)))
     }
@@ -1754,6 +1754,10 @@ pub(crate) mod tests {
         pub(super) fn check_invariants(&self) {
             self.heap.walk().expect("a sound heap");
             assert_eq!(self.validate(), Ok(()), "a sound tree");
+        }
+
+        pub(crate) fn instance(&self) -> InstanceId {
+            self.heap.instance()
         }
 
         /// An owned-only draw of an empty tree, which finds nothing owned.
@@ -1963,7 +1967,7 @@ pub(crate) mod tests {
                 }
                 _ => {
                     if let Some(hint) = cursor.hint.filter(|hint| hint.epoch == map.epoch) {
-                        let own = hint.instance == map.heap.stamp();
+                        let own = hint.instance == map.heap.instance();
                         (honoured, met) = (honoured + u32::from(own), met + u32::from(!own));
                     }
                     let want = held.iter().copied().find(|v| last.is_none_or(|last| *v > last));

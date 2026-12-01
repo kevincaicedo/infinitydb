@@ -7,10 +7,30 @@ use core::num::NonZeroU64;
 
 /// One instance of an ordered tree or of a record table: no two instances of
 /// a cell share one, so a position is honoured only under the stamp it was
-/// issued with. Boot-scoped, like every position: never persisted. Zero is no
-/// stamp, so an `Option` of one costs nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// issued with. Boot-scoped, like every position: never persisted.
+///
+/// Minting makes it and what builds or empties the instance takes it, so a
+/// second instance of one stamp does not compile (neither `Clone` nor `Copy`):
+///
+/// ```compile_fail,E0382
+/// let stamp = inf_store::InstanceIssuer::new().mint();
+/// let two_instances = [stamp, stamp];
+/// ```
+#[derive(Debug)]
 pub struct InstanceStamp(NonZeroU64);
+
+impl InstanceStamp {
+    /// What the instance and its positions keep and compare. No stamp comes
+    /// back from one.
+    pub(crate) fn into_id(self) -> InstanceId {
+        InstanceId(self.0)
+    }
+}
+
+/// Which instance a position is of. Zero is none, so an `Option` of one costs
+/// nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InstanceId(NonZeroU64);
 
 /// Mints a cell's stamps. The cell's `Keyspace` owns the one issuer and lends
 /// it to whatever builds or empties an instance; nothing resets it (a test or
@@ -56,7 +76,7 @@ pub(crate) mod tests {
         let mut issuer = InstanceIssuer::new();
         let stamps: Vec<u64> = (0..100).map(|_| issuer.mint().0.get()).collect();
         assert_eq!(stamps, (1..=100).collect::<Vec<u64>>());
-        assert_eq!(size_of::<Option<InstanceStamp>>(), 8, "no stamp is free to name");
+        assert_eq!(size_of::<Option<InstanceId>>(), 8, "no instance is free to name");
     }
 
     /// The last stamp but one is minted; the mint past it fails, and fails

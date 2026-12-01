@@ -1364,6 +1364,12 @@ mod tests {
     use crate::limits::{SEAL_MARKS, SEAL_MARKS_MAX};
     use seal_marks::SealMark;
 
+    impl TieredTable {
+        pub(crate) fn instance(&self) -> crate::instance::InstanceId {
+            self.index.instance()
+        }
+    }
+
     /// A table over 4 KiB test pages whose window is `window_pages` pages,
     /// its ring the next power of two, on `census`.
     fn paged_table(window_pages: u64, census: &Rc<CapCensus>) -> TieredTable {

@@ -715,6 +715,13 @@ mod tests {
     use super::*;
 
     impl IndexTree {
+        pub(crate) fn instance(&self) -> crate::instance::InstanceId {
+            match &self.0 {
+                TreeScheme::Fixed8(map) => map.instance(),
+                TreeScheme::Var(map) => map.instance(),
+            }
+        }
+
         pub(crate) fn draw_short(&mut self) {
             match &mut self.0 {
                 TreeScheme::Fixed8(map) => map.draw_short(),

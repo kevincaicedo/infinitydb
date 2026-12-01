@@ -11,7 +11,7 @@
 use super::directory::{Directory, reserve};
 use super::pool::Short;
 use super::{NONE, ORDERED_KEY_MAX, OrderedMapError};
-use crate::instance::InstanceStamp;
+use crate::instance::{InstanceId, InstanceStamp};
 use crate::limits::{
     HEAP_BLOCK_BYTES_MAX, HEAP_BLOCK_BYTES_MIN, HEAP_CHUNK_BYTES_MAX, HEAP_CHUNK_BYTES_MIN,
     HEAP_CHUNKS_A_SIZE, HEAP_CHUNKS_MAX,
@@ -132,7 +132,7 @@ struct HeapChunk {
     bytes: Vec<u8>,
     /// The heap's stamp when this chunk was activated; under any other, or
     /// none, it is a spare.
-    stamp: Option<InstanceStamp>,
+    stamp: Option<InstanceId>,
     live: u32,
 }
 
@@ -295,7 +295,7 @@ pub(super) struct KeyHeap {
     shorts: u64,
     /// The tree's: its one copy, so a truncate makes the tree and its heap
     /// new in one step.
-    stamp: InstanceStamp,
+    stamp: InstanceId,
     #[cfg(test)]
     pub(super) geometry: Geometry,
 }
@@ -314,7 +314,7 @@ impl KeyHeap {
             held_bytes: 0,
             live_units: 0,
             shorts: 0,
-            stamp,
+            stamp: stamp.into_id(),
             #[cfg(test)]
             geometry: Geometry::SHIPPED,
         }
@@ -322,7 +322,7 @@ impl KeyHeap {
 
     /// The instance of the tree the heap is of.
     #[inline]
-    pub(super) fn stamp(&self) -> InstanceStamp {
+    pub(super) fn instance(&self) -> InstanceId {
         self.stamp
     }
 
@@ -744,6 +744,7 @@ impl KeyHeap {
     /// Empties the heap in O(1): under a new stamp every chunk is a spare
     /// nothing touched.
     pub(super) fn truncate(&mut self, stamp: InstanceStamp) {
+        let stamp = stamp.into_id();
         debug_assert_ne!(stamp, self.stamp, "a truncate takes a new stamp");
         self.stamp = stamp;
         self.used = 0;

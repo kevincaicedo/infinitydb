@@ -388,73 +388,157 @@ mod tests {
     use crate::ordered::{OrderedCursor, PkRef};
 
     const DB: NsId = NsId(0);
+    const CACHE: NsId = NsId(16);
     const ID: IndexId = IndexId(1);
 
     /// The tree's own mutations, 300 of them from `first` up.
-    fn fill(ks: &mut Keyspace, first: u64) {
-        let tree = ks.idx_sidecar_tree_mut(DB, ID).expect("an installed index");
+    fn fill(ks: &mut Keyspace, ns: NsId, first: u64) {
+        let tree = ks.idx_sidecar_tree_mut(ns, ID).expect("an installed index");
         for v in first..first + 300 {
             assert_eq!(tree.insert(&v.to_be_bytes(), PkRef::from_key_hash(v)), Ok(true));
         }
     }
 
-    fn next(ks: &Keyspace, cursor: &mut OrderedCursor) -> Option<u64> {
+    fn next(ks: &Keyspace, ns: NsId, cursor: &mut OrderedCursor) -> Option<u64> {
         let mut got = None;
-        ks.idx_sidecar_emit(DB, ID, cursor, 1, |key, _| {
+        ks.idx_sidecar_emit(ns, ID, cursor, 1, |key, _| {
             got = Some(u64::from_be_bytes(key.try_into().expect("eight bytes")));
         });
         got
     }
 
+    fn declare(ks: &mut Keyspace, ns: NsId, id: IndexId) {
+        ks.idx_create(IndexSpec {
+            id,
+            generation: 1,
+            ns,
+            name: format!("by-{}", id.0).into_bytes(),
+            program: inf_doc::path::compile(b"$.n").expect("a path").as_bytes().to_vec(),
+            key_type: IndexKeyType::I64,
+            state: IndexState::Declared,
+        })
+        .expect("declare");
+        for state in [IndexState::Backfilling, IndexState::Ready] {
+            ks.indexes.set_catalog_state(id, state).expect("an admitted edge");
+        }
+    }
+
+    fn ns_spec(id: u32, name: &[u8], mode: NsMode) -> NsSpec {
+        NsSpec {
+            id: NsId(id),
+            name: name.to_vec(),
+            mode,
+            fsync: (mode == NsMode::Durable).then_some(inf_log::FsyncClass::Always),
+            policy: None,
+            maxmemory: None,
+            tier: None,
+        }
+    }
+
+    type Site = fn(&mut Keyspace, NsId);
+
+    /// The sites that put an empty tree in an index's place; FLUSHDB and
+    /// FLUSHALL replace the record table too.
+    const SITES: [(&str, Site); 6] = [
+        ("FLUSHDB", |ks, ns| ks.flush_ns(ns, Nanos(0))),
+        ("FLUSHALL", |ks, _| ks.flush_all(Nanos(0))),
+        ("a rebuild", |ks, _| {
+            let generation = ks.idx_registry().get_by_id(ID).expect("declared").generation;
+            ks.idx_rebuild(ID, generation + 1).expect("ready");
+            ks.indexes.set_catalog_state(ID, IndexState::Ready).expect("backfilling");
+        }),
+        ("a sidecar's discard", |ks, ns| ks.idx_sidecar_reset(ns, ID)),
+        ("a boot veto's discharge", |ks, ns| {
+            ks.existing_store_mut(ns).expect("a store").idx.degrade_all_live();
+            assert!(ks.idx_sidecar_discharge_veto(ns, ID), "the veto was set");
+        }),
+        ("a catalog seed", |ks, _| {
+            let census = CapCensus::new(inf_foundation::CellId(0)).0;
+            let catalog = ks.export_catalog(FIRST_NAMED_NS_ID + 8, 8, 1_000);
+            ks.seed_catalog(&catalog, &census).expect("its own catalog");
+        }),
+    ];
+
     /// A cursor held across each site that puts an empty tree in an index's
-    /// place re-seeks in the new one (ADR-0213 D3), each time the site runs.
+    /// place re-seeks in the new one (ADR-0213 D3), each time the site runs,
+    /// in a numbered database and in a named store.
     #[test]
     fn a_hint_is_void_across_each_site_that_empties_a_tree() {
-        type Site = fn(&mut Keyspace);
-        let sites: [(&str, Site); 6] = [
-            ("FLUSHDB", |ks| ks.flush_ns(DB, Nanos(0))),
-            ("FLUSHALL", |ks| ks.flush_all(Nanos(0))),
-            ("a rebuild", |ks| {
-                let generation = ks.idx_registry().get_by_id(ID).expect("declared").generation;
-                ks.idx_rebuild(ID, generation + 1).expect("ready");
-                ks.indexes.set_catalog_state(ID, IndexState::Ready).expect("backfilling");
-            }),
-            ("a sidecar's discard", |ks| ks.idx_sidecar_reset(DB, ID)),
-            ("a boot veto's discharge", |ks| {
-                ks.db_mut(0).idx.degrade_all_live();
-                assert!(ks.idx_sidecar_discharge_veto(DB, ID), "the veto was set");
-            }),
-            ("a catalog seed", |ks| {
-                let census = CapCensus::new(inf_foundation::CellId(0)).0;
-                let catalog = ks.export_catalog(FIRST_NAMED_NS_ID, 2, 1_000);
-                ks.seed_catalog(&catalog, &census).expect("its own catalog");
-            }),
-        ];
-        for (site, empty) in sites {
-            let mut ks = Keyspace::new(StoreConfig::default());
-            ks.idx_create(IndexSpec {
-                id: ID,
-                generation: 1,
-                ns: DB,
-                name: b"by-n".to_vec(),
-                program: inf_doc::path::compile(b"$.n").expect("a path").as_bytes().to_vec(),
-                key_type: IndexKeyType::I64,
-                state: IndexState::Declared,
-            })
-            .expect("declare");
-            for state in [IndexState::Backfilling, IndexState::Ready] {
-                ks.indexes.set_catalog_state(ID, state).expect("an admitted edge");
+        let census = CapCensus::new(inf_foundation::CellId(0)).0;
+        for (site, empty) in SITES {
+            for ns in [DB, CACHE] {
+                let mut ks = Keyspace::new(StoreConfig::default());
+                ks.ns_create(ns_spec(16, b"cache", NsMode::Memory), &census).expect("create");
+                declare(&mut ks, ns, ID);
+                for round in 0..3 {
+                    fill(&mut ks, ns, 0);
+                    let mut cursor = OrderedCursor::from_start();
+                    assert_eq!([0, 1].map(|_| next(&ks, ns, &mut cursor)), [Some(0), Some(1)]);
+                    empty(&mut ks, ns);
+                    let held = ks.idx_tree(ns, ID).map_or(0, |tree| tree.len());
+                    assert_eq!(held, 0, "{site}");
+                    fill(&mut ks, ns, 1_000);
+                    let got = next(&ks, ns, &mut cursor);
+                    let first = Some(1_000);
+                    assert_eq!(got, first, "{site} of {ns:?}, round {round}: past the resume");
+                    empty(&mut ks, ns);
+                }
             }
-            for round in 0..3 {
-                fill(&mut ks, 0);
-                let mut cursor = OrderedCursor::from_start();
-                assert_eq!([0, 1].map(|_| next(&ks, &mut cursor)), [Some(0), Some(1)]);
-                empty(&mut ks);
-                assert_eq!(ks.idx_tree(DB, ID).map(|tree| tree.len()), Some(0), "{site}");
-                fill(&mut ks, 1_000);
-                let got = next(&ks, &mut cursor);
-                assert_eq!(got, Some(1_000), "{site}, round {round}: the first past the resume");
-                empty(&mut ks);
+        }
+    }
+
+    /// No two instances of a cell share a stamp, and none comes back
+    /// (ADR-0213 D1): the trees' and the record tables', of numbered
+    /// databases, named stores and a tiered table, after each site.
+    #[test]
+    fn no_two_instances_of_a_cell_share_a_stamp() {
+        let census = CapCensus::new(inf_foundation::CellId(0)).0;
+        let mut ks = Keyspace::new(StoreConfig::default());
+        let tier = Some(crate::ns::TierSpec::for_budget(64 << 20));
+        for spec in [
+            ns_spec(16, b"cache", NsMode::Memory),
+            ns_spec(17, b"ledger", NsMode::Durable),
+            NsSpec { tier, ..ns_spec(18, b"archive", NsMode::Durable) },
+        ] {
+            ks.ns_create(spec, &census).expect("create");
+        }
+        for (ns, id) in [(0, 1), (0, 2), (3, 3), (16, 4), (16, 5), (17, 6)] {
+            declare(&mut ks, NsId(ns), IndexId(id));
+            assert!(ks.idx_sidecar_tree_mut(NsId(ns), IndexId(id)).is_some(), "attached");
+        }
+        let instances = |ks: &Keyspace| {
+            let mut held = Vec::new();
+            for store in ks.all_stores() {
+                held.push(store.index.instance());
+                held.extend(store.idx.trees().map(|(_, tree)| tree.instance()));
+            }
+            held.extend(ks.tiered_store(NsId(18)).map(|table| table.instance()));
+            held
+        };
+        let first = instances(&ks);
+        assert_eq!(first.len(), 4 + 6 + 1, "VACUOUS: a store or a tree is not read");
+        let (mut seen, mut held) = (first.clone(), first);
+        for (at, instance) in held.iter().enumerate() {
+            assert!(!held[..at].contains(instance), "two instances share {instance:?}");
+        }
+        for (site, empty) in SITES {
+            for ns in [NsId(0), NsId(16), NsId(17)] {
+                let touches = ns == DB || ["FLUSHDB", "FLUSHALL"].contains(&site);
+                if !touches {
+                    continue;
+                }
+                empty(&mut ks, ns);
+                let now = instances(&ks);
+                assert_ne!(now, held, "VACUOUS: {site} of {ns:?} made no instance");
+                for (at, instance) in now.iter().enumerate() {
+                    let what = format!("{site} of {ns:?}: {instance:?}");
+                    assert!(!now[..at].contains(instance), "{what} is two instances'");
+                    if !held.contains(instance) {
+                        assert!(!seen.contains(instance), "{what} came back");
+                        seen.push(*instance);
+                    }
+                }
+                held = now;
             }
         }
     }

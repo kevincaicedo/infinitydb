@@ -37,7 +37,7 @@ use inf_alloc::ArenaAddr;
 use inf_foundation::LogicalAddr;
 use inf_simd::{eq_mask16, high_bit_mask16, prefetch_read};
 
-use crate::instance::InstanceStamp;
+use crate::instance::{InstanceId, InstanceStamp};
 
 pub(crate) const GROUP: usize = 16;
 const CTRL_EMPTY: u8 = 0x80;
@@ -214,7 +214,7 @@ pub struct Index<M: SlotMode = MemoryMode> {
     rebuilds: u64,
     /// What tells this table from the one whose place it took, at any count
     /// of rebuilds (ADR-0213 D3); a rebuild keeps it.
-    instance: InstanceStamp,
+    instance: InstanceId,
 }
 
 /// A position inside one home group's probe chain — the checkpoint
@@ -230,7 +230,7 @@ pub struct Index<M: SlotMode = MemoryMode> {
 /// doublings).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ChainPos {
-    instance: InstanceStamp,
+    instance: InstanceId,
     rebuilds: u64,
     home: usize,
     group: usize,
@@ -309,7 +309,7 @@ impl<M: SlotMode> Index<M> {
             live: 0,
             tombstones: 0,
             rebuilds: 0,
-            instance: stamp,
+            instance: stamp.into_id(),
         }
     }
 
@@ -947,6 +947,12 @@ mod tests {
     use crate::instance::tests::stamp;
     use inf_foundation::hash64;
     use std::collections::HashMap;
+
+    impl<M: SlotMode> Index<M> {
+        pub(crate) fn instance(&self) -> InstanceId {
+            self.instance
+        }
+    }
 
     /// Test rig: "records" are entries in a Vec; ArenaAddr = index into it.
     struct Rig {
