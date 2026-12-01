@@ -193,8 +193,20 @@ impl DataDirLock {
         std::fs::create_dir_all(data_dir).map_err(dir_err)?;
         let directory = open_directory(data_dir).map_err(dir_err)?;
         let file_system = file_system_of(&directory).map_err(dir_err)?;
+        DataDirLock::acquire_in(data_dir, directory, file_system)
+    }
+
+    /// `LOCK` in the open `directory`, which `data_dir` named as it was
+    /// opened: both locks are of this one, whatever the path names by now.
+    #[allow(clippy::disallowed_types, reason = "boot: data-directory lock before serving")]
+    fn acquire_in(
+        data_dir: &Path,
+        directory: File,
+        file_system: FileSystem,
+    ) -> Result<DataDirLock, DataDirLockError> {
         refuse_stacked(file_system, data_dir)?;
-        let named = NamedDirectory::of(data_dir, &directory).map_err(dir_err)?;
+        let named = NamedDirectory::of(data_dir, &directory)
+            .map_err(|err| DataDirLockError::Io { path: data_dir.to_path_buf(), err })?;
         let path = data_dir.join(LOCK_FILE);
         let io_err = |err: io::Error| DataDirLockError::Io { path: path.clone(), err };
         let file = open_lock_at(&directory, LOCK_FILE_C).map_err(io_err)?;
@@ -404,6 +416,41 @@ mod tests {
         assert_eq!(named, path);
         let text = DataDirLockError::StackedFileSystem { path: named }.to_string();
         assert!(text.contains("is on overlayfs") && text.contains("-v infinitydb-data:/data"));
+    }
+
+    /// On overlayfs the boot is refused before it has made `LOCK`.
+    #[test]
+    fn a_boot_on_overlayfs_makes_no_lock_file() {
+        let dir = fresh_dir("overlay");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let acquired = |file_system| {
+            let directory = open_directory(&dir).expect("open");
+            DataDirLock::acquire_in(&dir, directory, file_system)
+        };
+        let refused = acquired(FileSystem::Overlay);
+        assert!(matches!(refused, Err(DataDirLockError::StackedFileSystem { .. })), "{refused:?}");
+        assert_eq!(std::fs::read_dir(&dir).expect("read").count(), 0, "no LOCK was made");
+        assert!(acquired(FileSystem::Ext).is_ok());
+    }
+
+    /// Both locks are of the directory the boot opened: one that the path is
+    /// turned to before `LOCK` is made gets none.
+    #[test]
+    fn both_locks_are_of_the_directory_the_boot_opened() {
+        let dir = fresh_dir("turned");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let directory = open_directory(&dir).expect("open");
+        let moved = dir.with_extension("moved");
+        std::fs::rename(&dir, &moved).expect("rename");
+        std::fs::create_dir(&dir).expect("another");
+        let lock = DataDirLock::acquire_in(&dir, directory, FileSystem::Ext).expect("LOCK");
+        assert!(moved.join(LOCK_FILE).exists(), "LOCK is in the directory that was opened");
+        assert!(!dir.join(LOCK_FILE).exists(), "LOCK is in another directory");
+        let replaced = lock.try_hold();
+        assert!(
+            matches!(replaced, Err(DataDirLockError::DirectoryReplaced { .. })),
+            "{replaced:?}"
+        );
     }
 
     /// ADR-0094 D7 within one process: a second `acquire` on a held

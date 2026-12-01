@@ -305,6 +305,30 @@ mod tests {
         }
     }
 
+    /// Two file systems' roots have one inode number, so a directory mounted
+    /// over is told by its device.
+    #[test]
+    fn a_directory_is_its_device_and_its_inode() {
+        let path = std::env::temp_dir();
+        let open = open_directory(&path).expect("open");
+        let NamedDirectory { device, inode, .. } = NamedDirectory::of(&path, &open).expect("fstat");
+        let named = |device, inode| {
+            let path = path.clone();
+            NamedDirectory { path, device, inode }.still_named().expect("stat")
+        };
+        assert_eq!(named(device, inode), PathNames::Same);
+        assert_eq!(
+            named(device ^ 1, inode),
+            PathNames::Another,
+            "the same inode of another device"
+        );
+        assert_eq!(
+            named(device, inode ^ 1),
+            PathNames::Another,
+            "another inode of the same device"
+        );
+    }
+
     #[test]
     fn a_pin_with_no_directory_is_only_over_a_hold_with_none() {
         let pinned = Pinned::over_no_directory(OwnerHold::raw(None)).expect("no directory");

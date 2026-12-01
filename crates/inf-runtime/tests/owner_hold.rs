@@ -199,6 +199,34 @@ fn a_loop_released_over_a_file_write_keeps_the_directory_until_its_ring_ends() {
     assert!(freed_in_time(&dir), "the ring never gave the directory back");
 }
 
+/// A sync in flight is a file operation as a write is: the kernel ends each
+/// in a worker of its own, so one not reaped yet is found within a few tries.
+#[test]
+fn a_loop_released_over_a_file_sync_keeps_the_directory_until_its_ring_ends() {
+    const TRIES: u32 = 64;
+    let dir = fresh_dir("kept-sync");
+    let mut driver = pinned(hold(&dir));
+    let file = File::create(dir.join("synced")).expect("file");
+    let mut pool = BufferPool::new(4, 4096);
+    for _ in 0..TRIES {
+        driver.push(IoOp::Fdatasync {
+            fd: file.as_raw_fd(),
+            token: CompletionToken::new(TokenClass::Fsync, 1, 0),
+        });
+        let mut reaped = Vec::new();
+        driver.submit_and_reap(&mut pool, Wait::Poll, &mut reaped).expect("submit");
+        if driver.file_ops_in_flight() > 0 {
+            break;
+        }
+    }
+    assert!(driver.file_ops_in_flight() > 0, "VACUOUS: no sync was in flight in {TRIES} tries");
+    let ring = ring_over(&dir);
+    release(driver);
+    assert!(!is_free(&dir), "the kernel still has a sync of this ring");
+    drop(ring);
+    assert!(freed_in_time(&dir), "the ring never gave the directory back");
+}
+
 const FRAME_BYTES: usize = 4 << 20;
 const DEAD_OWNER: &str = "INF_OWNER_HOLD_DEAD_OWNER";
 
