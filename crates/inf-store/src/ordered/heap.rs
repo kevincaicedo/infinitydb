@@ -1773,11 +1773,12 @@ mod tests {
         }
         heap.truncate(FIRST_STAMP + 1);
         assert_eq!(heap.release(addr, 28), Err(NotLive), "a block of before the truncate");
-        // Activated again: the tag an earlier instance left is gone.
-        let first = heap.alloc(&[0; 12]).expect("no refusal is armed");
-        let stale = heap.alloc(&[0; 1_016]).expect("no refusal is armed");
+        // Activated again: past what its blocks reach, no tag an earlier
+        // instance left is read.
+        let draw = |heap: &mut KeyHeap, len| heap.alloc(&vec![0; len]).expect("none is armed");
+        let [first, _second, stale] = [12, 12, 1_016].map(|len| draw(&mut heap, len));
         heap.truncate(FIRST_STAMP + 2);
-        assert_eq!(heap.alloc(&[0; 100]), Ok(first));
+        assert_eq!(draw(&mut heap, 12), first);
         assert_eq!(heap.release(stale, 1_016), Err(NotLive), "a block of before the truncate");
     }
 
@@ -1906,6 +1907,46 @@ mod tests {
                 assert_eq!(locate(pair.draw(1_016)).0, chunk, "the lowest spare");
             }
         }
+        pair.check_bytes();
+    }
+
+    /// Spares in each word of the map, emptied from the highest down.
+    #[test]
+    fn spares_of_every_word_are_drawn_lowest_first() {
+        let mut pair = Pair::new(PAGES);
+        let held: Vec<u32> = (0..400).map(|_| pair.draw(28)).collect();
+        assert_eq!(pair.model.chunks.len(), 200, "two such blocks a chunk");
+        for chunk in [199, 130, 70, 64, 5] {
+            for addr in held.iter().filter(|addr| locate(**addr).0 == chunk) {
+                pair.free(*addr);
+            }
+        }
+        pair.apply(Op::Trim { budget: 1, keep: 0 });
+        assert_eq!(pair.model.chunks.len(), 199, "VACUOUS: no spare below the frontier went back");
+        for chunk in [5, 64, 70, 130] {
+            for _ in 0..2 {
+                assert_eq!(locate(pair.draw(28)).0, chunk, "the lowest spare");
+            }
+        }
+        assert_eq!(pair.model.spares(), 0);
+    }
+
+    /// A free block of 256 KiB or more, which no tag holds, between live
+    /// blocks: it is merged with by either, at its whole size.
+    #[test]
+    fn a_free_block_past_a_tag_is_merged_whole() {
+        let one = Geometry { chunk_bytes_min: 1 << 20, chunks_max: 1, ..Geometry::SHIPPED };
+        let mut pair = Pair::new(one);
+        let held: Vec<u32> = (0..700).map(|_| pair.draw(1_016)).collect();
+        for addr in &held[1..300] {
+            pair.free(*addr);
+        }
+        assert_eq!(pair.heap.chunk(0).tag(locate(held[1]).1), LARGE, "VACUOUS: a tag holds it");
+        for addr in [held[300], held[0]] {
+            pair.free(addr);
+        }
+        assert_eq!(pair.heap.chunk(0).free_units(0), Some(301 * 128));
+        assert_eq!(pair.draw(12), held[0], "the last freed is at its list's head");
         pair.check_bytes();
     }
 

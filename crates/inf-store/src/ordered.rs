@@ -1905,7 +1905,8 @@ mod tests {
         map: &mut OrderedMap<S>,
         op: impl Fn(&mut OrderedMap<S>) -> Result<(), OrderedMapError>,
     ) -> u64 {
-        for nth in 1.. {
+        let (mut nth, mut refused) = (1, 0);
+        loop {
             let before = (map.len(), map.epoch, map.height, map.memory().total_bytes());
             fault::arm(crate::fault::IDX_BACKING_REFUSE, FaultSpec::Nth(nth));
             let got = op(map);
@@ -1913,15 +1914,18 @@ mod tests {
             fault::disarm(crate::fault::IDX_BACKING_REFUSE);
             if fired == 0 {
                 assert_eq!(got, Ok(()));
-                return nth - 1;
+                return refused;
             }
+            refused += 1;
             assert_eq!(got, Err(OrderedMapError::NoMemory), "try {nth}");
             assert_eq!((map.len(), map.epoch, map.height), (before.0, before.1, before.2));
-            // What an earlier try of the same plan took stays, owned free.
-            assert!(nth > 1 || map.memory().total_bytes() == before.3, "the refused try kept");
+            // What an earlier try of the same op took stays, owned free, so
+            // the next call makes one try fewer before the one that follows.
+            let kept = map.memory().total_bytes() != before.3;
+            assert!(nth > 1 || !kept, "the refused try kept");
+            nth += u64::from(!kept);
             map.check_invariants();
         }
-        unreachable!("an op makes a bounded number of allocations")
     }
 
     #[test]
