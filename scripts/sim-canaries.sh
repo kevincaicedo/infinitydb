@@ -1665,15 +1665,17 @@ ordered_rows=(
   # on two cells' sockets: the bytes of the subscriber's wire and the publisher's counts. Planted,
   # `effective_at_dispatch` is every effective point the decision replaced, and each other plant one
   # step of the order taken early, late or not at all; `sim_never_stalls` and `skips_uncounted` take
-  # an engagement away, which the scenario's clause for it reports. Two of the plants do not turn
-  # every seed red, so their rows sweep, the lane's seed first, and a new draw of the driver cannot
-  # lose their reds: of 256 seeds from 0xC0FFEE `unsub_at_dispatch` turns 98 red and
-  # `hold_behind_pending` 201. A sweep is at least twice the seeds that bring the chance of no red
-  # below 1e-3 at that rate (30 and 10); re-measure whenever the driver's traffic changes.
+  # an engagement away, which the scenario's clause for it reports. Three of the plants do not
+  # turn every seed red, so their rows sweep, the lane's seed first, and a new draw of the driver
+  # cannot lose their reds: of 256 seeds from 0xC0FFEE `unsub_at_dispatch` turns 98 red,
+  # `confirm_before_ack` 117 and `hold_behind_pending` 201. A sweep is at least twice the seeds that
+  # bring the chance of no red below 1e-3 at that rate (30, 24 and 10); re-measure whenever the
+  # driver's traffic changes. A sweep prints a seed's first violation, and a publish that a
+  # confirmation sent ahead of its deltas loses is `order.no_hold`'s before its reach is judged.
   "inf_canary_push_await_without_delta crate-test inf-server lib a_subscription_that_sends_no_delta_is_answered wire.complete: every command is answered"
   "inf_canary_push_await_without_delta m45-push-order wire.complete"
   "inf_canary_push_confirm_before_ack crate-test inf-server lib a_publish_run_after_a_confirmation_reaches_the_subscriber order.reach_after_confirm: a publish run after the confirmation"
-  "inf_canary_push_confirm_before_ack m45-push-order order.reach_after_confirm"
+  "inf_canary_push_confirm_before_ack m45-push-order order.no_hold --sweep 24"
   "inf_canary_push_confirm_queued crate-test inf-server lib a_fan_behind_the_deltas_ack_channel_resp2 the confirmation alone"
   "inf_canary_push_confirm_queued m45-push-order order.confirm_first"
   "inf_canary_push_effective_at_dispatch crate-test inf-server lib subscribe_behind_a_frozen_get_cross_cell_resp2 nothing precedes the GET's reply"
