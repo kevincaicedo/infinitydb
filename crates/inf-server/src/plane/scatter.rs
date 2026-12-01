@@ -987,7 +987,6 @@ pub fn parse_counts(reply: SuccessView<'_>, counts: &mut [u32]) -> Option<()> {
     if held != counts.len() {
         return None;
     }
-    // reply-outcome-allow: a value decoder over a SuccessView, whose outcome its caller read
     let mut rest = reply.bytes().get(body_at..)?;
     for count in counts {
         // reply-outcome-allow: a value decoder over a SuccessView, whose outcome its caller read

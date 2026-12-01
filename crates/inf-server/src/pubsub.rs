@@ -850,8 +850,9 @@ impl<K: Copy + Eq> PubSubCell<K> {
     /// Puts the list's number past its members, as no transition does.
     #[cfg(test)]
     pub(crate) fn overcount_for_test(&mut self, channel: &[u8]) {
-        let list = self.channel_names.receiving.get_mut(channel).expect("a list of the name");
-        list.uncounted = u32::MAX;
+        if let Some(list) = self.channel_names.receiving.get_mut(channel) {
+            list.uncounted = u32::MAX;
+        }
     }
 
     /// The canary's count: the cells the owner's structure holds bearing `channel`, 0 on every
