@@ -377,9 +377,9 @@ mod tests {
     #[test]
     fn an_id_of_before_a_truncate_names_no_slot() {
         let reads: [fn(&mut Pool<Leaf<VarKey, 32>>); 3] = [
-            |pool| drop(core::hint::black_box(pool.get(17).count)),
+            |pool| _ = core::hint::black_box(pool.get(17).count),
             |pool| pool.get_mut(17).count = 0,
-            |pool| drop(core::hint::black_box(pool.get2_mut(0, 17).1.count)),
+            |pool| _ = core::hint::black_box(pool.get2_mut(0, 17).1.count),
         ];
         for read in reads {
             let mut pool = Pool::new();
@@ -404,7 +404,7 @@ mod tests {
             ("a list past its count", |pool| {
                 pool.release(3);
                 pool.free_len = 0;
-                drop(pool.alloc_owned(Leaf::new()));
+                _ = pool.alloc_owned(Leaf::new());
             }),
             ("a list past the frontier", |pool| {
                 pool.free_len = 41;

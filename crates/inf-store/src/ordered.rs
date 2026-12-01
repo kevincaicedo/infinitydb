@@ -1771,10 +1771,12 @@ pub(crate) mod tests {
             assert_eq!(self.validate(), Ok(()), "a sound tree");
         }
 
+        #[cfg(feature = "doc")]
         pub(crate) fn instance(&self) -> InstanceId {
             self.heap.instance()
         }
 
+        #[cfg(feature = "doc")]
         /// An owned-only draw of an empty tree, which finds nothing owned.
         pub(crate) fn draw_short(&mut self) {
             assert!(self.leaves.alloc_owned(Leaf::new()).is_err(), "an empty tree owns nothing");

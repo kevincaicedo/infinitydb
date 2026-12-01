@@ -948,6 +948,7 @@ mod tests {
     use inf_foundation::hash64;
     use std::collections::HashMap;
 
+    #[cfg(feature = "doc")]
     impl<M: SlotMode> Index<M> {
         pub(crate) fn instance(&self) -> InstanceId {
             self.instance

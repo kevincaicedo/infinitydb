@@ -40,6 +40,7 @@ pub(super) enum TrimScope {
 /// free spares share its row of `limits`: none can be made without it.
 #[derive(Debug)]
 pub struct TrimAllowance {
+    #[cfg_attr(not(feature = "doc"), expect(dead_code, reason = "a slim build has no tree"))]
     left: u32,
 }
 

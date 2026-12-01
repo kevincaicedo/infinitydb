@@ -723,6 +723,7 @@ const _: () = assert!(INDEX_KEY_ENCODING_VERSION == 1);
 mod tests {
     use super::*;
 
+    #[cfg(feature = "doc")]
     impl IndexTree {
         pub(crate) fn instance(&self) -> crate::instance::InstanceId {
             match &self.0 {

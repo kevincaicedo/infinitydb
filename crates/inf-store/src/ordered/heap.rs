@@ -1912,7 +1912,8 @@ mod tests {
     /// process, in every build.
     #[test]
     fn a_live_count_never_passes_below_zero() {
-        let faults: [(&str, fn(&mut KeyHeap)); 2] = [
+        type Fault = fn(&mut KeyHeap);
+        let faults: [(&str, Fault); 2] = [
             ("the bytes held", |heap| heap.held_bytes = 0),
             ("the units live", |heap| heap.live_units = 0),
         ];
