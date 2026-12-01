@@ -21,8 +21,9 @@ pub(super) struct PastFooter {
 }
 
 impl Held {
-    fn of(effect: &MutationEffect<'_>) -> Held {
-        match *effect {
+    /// `None` for a family the canary's targets do not write: staged at once.
+    fn of(effect: &MutationEffect<'_>) -> Option<Held> {
+        Some(match *effect {
             MutationEffect::StringSet { ns, key, value } => {
                 Held::Set { ns, key: key.to_vec(), value: value.to_vec() }
             }
@@ -38,10 +39,8 @@ impl Held {
             | MutationEffect::CkptBegin { .. }
             | MutationEffect::DocDelta { .. }
             | MutationEffect::StringSetExtent { .. }
-            | MutationEffect::ColdDisplace { .. } => {
-                panic!("the canary's targets write strings and whole documents")
-            }
-        }
+            | MutationEffect::ColdDisplace { .. } => return None,
+        })
     }
 
     fn effect(&self) -> MutationEffect<'_> {
@@ -66,11 +65,13 @@ impl<F: inf_log::fs::SegmentFs> super::DurableCell<F> {
         effect: &MutationEffect<'_>,
         class: FsyncClass,
     ) -> bool {
-        let held = class == FsyncClass::Everysec && self.ckpt.walks();
-        if held {
-            self.past_footer.held.push(Held::of(effect));
+        if class != FsyncClass::Everysec || !self.ckpt.walks() {
+            return false;
         }
-        held
+        let held = Held::of(effect);
+        let holds = held.is_some();
+        self.past_footer.held.extend(held);
+        holds
     }
 
     /// Stages what a walk's end left held, in order: each poll's first act.
