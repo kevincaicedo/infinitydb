@@ -68,6 +68,8 @@ impl Boot {
         let node = NodeBinary::built()
             .command()
             .args(["--port", "0", "--device-probe", probe, "--segment-bytes", "16777216"])
+            // A stop's end is the test's verdict, its time is not.
+            .args(["--shutdown-timeout-ms", &HANG_BOUND.as_millis().to_string()])
             .args(["--cells", &cells.to_string(), "--data-dir"])
             .arg(data_dir)
             .stdout(Stdio::null())
