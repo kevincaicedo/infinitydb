@@ -48,6 +48,8 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         ckpt_commits_judged: 0,
         ckpt_footers_past_durable: 0,
         frame_waits_reorder: 0,
+        footer_wedge_holds: 0,
+        wedge_class: None,
         frame_waits_ledger: 0,
         frame_waits_ack_map: 0,
         ledger_prealloc_deferrals: 0,
@@ -577,6 +579,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     let mut idle_steps = 0u64;
     let mut last_progress = 0u64;
     let mut log_oracle = LogOracle::new(scenario.cells);
+    let mut footer_holds = wedge_class::FooterHolds::new(scenario.cells);
     let mut commits = CommitOracle::new(scenario.seed, scenario.cells);
     let mut timers_oracle = super::timers::TimersOracle::new(scenario);
     let mut wake_oracle = super::timers::WakeOracle::new(scenario);
@@ -601,6 +604,9 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             break;
         }
         log_oracle.sample(&node, &mut report);
+        if scenario.reorder_oracle {
+            footer_holds.sample(&node, clock.now());
+        }
         commits.sample(&node, &disk, &mut report);
         timers_oracle.sample(&node, clock.now(), &mut report.timers);
         wake_oracle.sample(&node, &mut report.wake);
@@ -1132,18 +1138,8 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             ),
         );
     }
-    if scenario.reorder_oracle && report.frame_waits_reorder == 0 {
-        let depth = report.frames_in_flight_max;
-        fail(
-            &mut report,
-            format!(
-                "VACUOUS seed {:#x}: frame-queue-unengaged — the wedged device never filled the \
-                 completion ledger's frame queue (frames_in_flight_max {depth}): the scenario \
-                 proves nothing about the bound",
-                scenario.seed
-            ),
-        );
-    }
+    report.footer_wedge_holds = footer_holds.held();
+    wedge_class::judge(scenario, &mut report);
     drop(node); // the process dies: in-flight state vanishes
     observer.power_cut(&disk, clock.now(), scenario.seed ^ 0x0FF5_EED0);
     if document_workload {

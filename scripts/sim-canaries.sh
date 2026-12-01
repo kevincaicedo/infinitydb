@@ -490,15 +490,15 @@ rows=(
   # the cap, which only that clause prints.
   "inf_canary_cap_minus_one m4-epoch-marks cap-crossed-short --marks-leg wedge"
   # The same two plants on the fsync ledger's frame queue, on the reorder
-  # window's leg, whose wedged plain write fills the queue on every seed.
+  # window's leg, whose wedged plain write fills the queue on the row's seed.
   # One short, the frame's hold answers at 15 of its 16 and the leg's clause
   # reads the queue's row below its cap on a cell that held a frame for it;
   # at the cap the queue takes a 17th frame, which the census reads over
   # its cap.
   "inf_canary_cap_minus_one m2-reorder-window frame-queue-unfilled"
   "inf_canary_cap_admits_at_cap m2-reorder-window cap-high-water-over"
-  # The leg's vacuity plant: no wedge, so the queue never fills and the
-  # leg's engagement reads it.
+  # The leg's vacuity plant: no wedge, so the queue never fills, no footer's
+  # sync waits one out, and the leg's engagement reads it.
   "inf_canary_reorder_wedge_zero m2-reorder-window frame-queue-unengaged"
   # The fsync ledger's rotation class on the ledger-wedge leg, whose sim
   # disk holds a seal while the log keeps rotating. The seals left out of
@@ -1311,9 +1311,11 @@ ordered_rows=(
   # Planted, it is read at the images' end, ahead of the sidecar's leaves.
   "inf_canary_ckpt_end_at_images crate-test inf-sim lib everysec_held_a_loaded_index_is_its_tables captured past durable"
   # The slice that pushes the footer owes the log's sync (ADR-0221 D2). Planted, it owes
-  # none and a quiet cell's swap stands until the next tick, a stop's checkpoint with it.
+  # none and a quiet cell's swap stands until the next tick, a stop's checkpoint with it;
+  # and no frame behind a wedged write is held for one, so the shard's footer class is empty.
   "inf_canary_ckpt_footer_owes_no_sync crate-test inf-sim lib a_quiet_cells_swap_waits_for_no_tick barrier ended the swap"
   "inf_canary_ckpt_footer_owes_no_sync crate-test inf-sim lib a_stops_checkpoint_waits_for_no_tick barrier ended the stop"
+  "inf_canary_ckpt_footer_owes_no_sync m2-reorder-window wedge-classes --sweep 64 --seed 0xD5EE0000"
   # An ended attempt's marker begins the next while no record follows it (ADR-0221 D3).
   # Planted, every attempt stages a marker of its own.
   "inf_canary_ckpt_marker_per_attempt crate-test inf-server lib an_ended_attempts_marker_begins_the_next_until_a_record_follows_it attempt 2"

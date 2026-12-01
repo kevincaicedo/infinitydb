@@ -2279,6 +2279,7 @@ struct DurableFold {
     // The `JSON.MGET` audits: their counters summed over the seeds that ran
     // them, and those seeds' count and unreached count.
     mget: inf_sim::durable::MgetAuditFold,
+    wedges: inf_sim::durable::WedgeClassFold,
 }
 
 impl Fold for DurableFold {
@@ -2291,13 +2292,15 @@ impl Fold for DurableFold {
         self.documents_compared += report.documents_compared;
         self.corpus_documents += report.corpus_documents_used;
         self.mget.absorb(&report.mget);
+        self.wedges.absorb(report.wedge_class);
         for class in &report.cut_classes {
             *self.cut_classes.entry(class).or_default() += 1;
         }
     }
 
     fn coverage(&self) -> String {
-        format!("{}{}{}", self.coverage_log(), self.coverage_recycling(), self.mget.coverage())
+        let (log, recycling) = (self.coverage_log(), self.coverage_recycling());
+        format!("{log}{recycling}{}{}", self.mget.coverage(), self.wedges.coverage())
     }
 
     fn manifest_tail(&self) -> String {
@@ -2305,7 +2308,7 @@ impl Fold for DurableFold {
     }
 
     fn shard_end_clauses(&self) -> Vec<String> {
-        self.mget.shard_end_clauses()
+        [self.mget.shard_end_clauses(), self.wedges.shard_end_clauses()].concat()
     }
 }
 
