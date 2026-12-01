@@ -1526,6 +1526,11 @@ ordered_rows=(
   # A leg that did not answer its counts is the reply's error. Planted, it is counted 0.
   "inf_canary_numsub_failed_leg_is_zero crate-test inf-server lib a_cell_without_an_answer_is_the_replys_error failed-leg-counted"
   "inf_canary_numsub_failed_leg_is_zero crate-test inf-server lib reply_outcome_numsub_leg_that_is_not_its_counts_is_the_reply failed-leg-counted"
+  # The flush's end and a kill's close end a count too. Planted, each leaves its lists' numbers.
+  "inf_canary_numsub_flush_end_stays_counted crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift: QuitsAndStays"
+  "inf_canary_numsub_flush_end_stays_counted m45-push-order numsub.drift"
+  "inf_canary_numsub_kill_stays_counted crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift: IsKilled"
+  "inf_canary_numsub_kill_stays_counted m45-push-order numsub.drift"
   "inf_canary_numsub_leave_ignores_side crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
   "inf_canary_numsub_leave_ignores_side crate-test inf-server lib a_mass_close_leaves_the_one_that_stands numsub-mass"
   "inf_canary_numsub_leave_ignores_side m45-push-order numsub.drift"

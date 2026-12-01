@@ -237,6 +237,16 @@ impl StepAt<'_> {
     pub(super) fn key(&self) -> ConnKey {
         self.key
     }
+
+    /// Canaries: the step's fall is taken from another registry, so the lists keep it.
+    #[cfg(any(
+        inf_canary_numsub_close_stays_counted,
+        inf_canary_numsub_flush_end_stays_counted,
+        inf_canary_numsub_kill_stays_counted
+    ))]
+    pub(super) fn elsewhere(self) -> StepAt<'static> {
+        StepAt { key: self.key, registry: Box::leak(Box::new(RefCell::new(PubSubCell::new(1)))) }
+    }
 }
 
 impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
@@ -272,11 +282,6 @@ impl Conn {
 
     /// The fall of every confirmed subscription, conns borrowed, then pubsub.
     fn uncount(&self, at: StepAt<'_>) {
-        // Canary: the end of stream leaves the lists' numbers as they were.
-        #[cfg(inf_canary_numsub_close_stays_counted)]
-        if let ConnSlot::Flushing { .. } = self.slot.state {
-            return;
-        }
         if self.cx.sub_channels.is_empty() && self.cx.sub_patterns.is_empty() {
             return;
         }

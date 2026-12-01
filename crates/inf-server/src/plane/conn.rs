@@ -770,6 +770,9 @@ impl Conn {
     /// stream ends (`Open` → `Ended`, no longer a receiver). Returns the
     /// pump to wake, so its empty read runs the run-out.
     pub(super) fn end_of_stream(&mut self, at: StepAt<'_>, inbox_takes: u64) -> Option<TaskId> {
+        // Canary: the end of stream leaves the lists' numbers as they were.
+        #[cfg(inf_canary_numsub_close_stays_counted)]
+        let at = at.elsewhere();
         let reader_kept = self.step(at, |slot| match slot {
             ConnSlot::Active { link, parser, recv: _ } => {
                 let by = ClosedBy::Peer { parser, taken_at: inbox_takes };
@@ -818,6 +821,9 @@ impl Conn {
         if let ConnSlot::Flushing { .. } = self.slot() {
             self.queue = ConnQueue::default();
         }
+        // Canary: a kill's close leaves the lists' numbers as they were.
+        #[cfg(inf_canary_numsub_kill_stays_counted)]
+        let at = at.elsewhere();
         self.step(at, |slot| match slot {
             ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => {
                 (ConnSlot::Closing { by: ClosedBy::Plane }, Some(link.fd))
@@ -832,6 +838,9 @@ impl Conn {
     /// whose one `Close` goes out.
     pub(super) fn flush_end(&mut self, at: StepAt<'_>) -> Option<RawFd> {
         let fd = self.flush_due()?;
+        // Canary: the flush's end leaves the lists' numbers as they were.
+        #[cfg(inf_canary_numsub_flush_end_stays_counted)]
+        let at = at.elsewhere();
         self.step(at, |_| (ConnSlot::Closing { by: ClosedBy::Plane }, Some(fd)))
     }
 

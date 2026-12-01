@@ -3,9 +3,10 @@
 //! One node of [`CELLS`] cells runs [`EPISODES`] episodes. In each, subscribers pipeline the
 //! family beside a `GET`, a `PUBLISH` or each other, and one publisher publishes to two names of
 //! one owner, in order, all through. One more subscriber half-closes behind a `GET` of a peer's
-//! key, so its slot flushes with its stream ended while the answer waits, and one asker sends
-//! `PUBSUB NUMSUB` of both names all through. The seed stalls cells: a stalled cell runs no
-//! iteration, so what its peers sent it waits in its rings and is drained at once.
+//! key, so its slot flushes with its stream ended while the answer waits, one more quits or is
+//! killed, with no end of stream, and one asker sends `PUBSUB NUMSUB` of both names all through.
+//! The seed stalls cells: a stalled cell runs no iteration, so what its peers sent it waits in its
+//! rings and is drained at once.
 //!
 //! The oracle is the eight properties of the push-order model, read from each subscriber's wire,
 //! its commands and the steps the publisher's commands were sent. Of the node it reads the
@@ -62,9 +63,10 @@ enum Command {
     Subscribe(Name),
     Unsubscribe(Name),
     Publish,
+    Quit,
 }
 
-use Command::{Get, Publish, Subscribe, Unsubscribe};
+use Command::{Get, Publish, Quit, Subscribe, Unsubscribe};
 use Name::{M, N};
 
 /// One subscriber's two pipelines, the second sent once the first is answered; a RESP2 connection
@@ -101,6 +103,24 @@ const PROGRAMS: [Program; 7] = [
 /// The half-closed subscriber's: its `GET` and its end of stream leave together.
 const HALF_CLOSED: Program =
     Program { resp3_only: true, fillers: 0, first: &[Subscribe(N)], second: &[Get] };
+
+/// The quitting subscriber's, and the killed one's, whose kill follows its first pipeline.
+const QUITS: Program =
+    Program { resp3_only: true, fillers: 0, first: &[Subscribe(N)], second: &[Quit] };
+const KILLED: Program =
+    Program { resp3_only: true, fillers: 0, first: &[Subscribe(N)], second: &[] };
+
+/// How a subscriber's connection ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ends {
+    WithTheEpisode,
+    /// Its end of stream leaves with its second pipeline.
+    HalfCloses,
+    /// Its second pipeline is a `QUIT`, and no end of stream follows.
+    Quits,
+    /// A connection of its cell kills it.
+    IsKilled,
+}
 
 /// What a connection's wire carries.
 #[derive(PartialEq, Eq, Debug)]
@@ -178,8 +198,9 @@ struct Subscriber {
     program: &'static Program,
     /// The key of its `GET`.
     key: Vec<u8>,
-    /// Whether its end of stream leaves with its second pipeline.
-    half_closes: bool,
+    ends: Ends,
+    /// What a kill names it by.
+    client_id: Vec<u8>,
     rx: Vec<u8>,
     answered: usize,
     /// The step each pipeline was sent.
@@ -235,6 +256,7 @@ impl Subscriber {
                 Some(Publish) => *frame == Frame::Count,
                 Some(Subscribe(name)) => named(name, "subscribe"),
                 Some(Unsubscribe(name)) => named(name, "unsubscribe"),
+                Some(Quit) => *frame == Frame::Other("+OK\r\n".to_string()),
                 None => false,
             };
         if !answers {
@@ -249,7 +271,7 @@ impl Subscriber {
                 self.left[at(name)] = true;
                 self.received_before_left = self.received.len();
             }
-            Some(Get | Publish) | None => {}
+            Some(Get | Publish | Quit) | None => {}
         }
     }
 
@@ -304,16 +326,18 @@ impl Subscriber {
         }
     }
 
-    /// Whether the command that ends its subscription to `name`, or its end of stream, was sent.
+    /// Whether what ends its subscription to `name`, or its connection, was sent.
     fn leave_sent(&self, name: Name) -> bool {
-        let leaves = self.half_closes || self.program.second.contains(&Unsubscribe(name));
+        let leaves =
+            self.ends != Ends::WithTheEpisode || self.program.second.contains(&Unsubscribe(name));
         self.second_sent && leaves
     }
 
     /// Whether a publish of `name` sent at `sent` is one this subscriber is judged to receive: its
     /// confirmation was read before, and it does not leave the name.
     fn reached_by(&self, published: &Published) -> bool {
-        let leaves = self.half_closes || self.place(Unsubscribe(published.name)).is_some();
+        let leaves =
+            self.ends != Ends::WithTheEpisode || self.place(Unsubscribe(published.name)).is_some();
         !leaves && self.confirmed[at(published.name)].is_some_and(|read| read < published.sent)
     }
 }
@@ -366,6 +390,9 @@ pub struct Reached {
     /// where another member stands.
     pub uncounted_held: u64,
     pub uncounted_left: u64,
+    /// Subscribers whose `QUIT`, and whose kill, closed them.
+    pub quit: u64,
+    pub killed: u64,
 }
 
 #[derive(Debug)]
@@ -499,6 +526,7 @@ struct Episode {
     fillers: Vec<Vec<u8>>,
     subscribers: Vec<Subscriber>,
     asker: Asker,
+    killer: Option<(usize, RawFd)>,
     publisher: (usize, RawFd),
     publisher_rx: Vec<u8>,
     published: Vec<Published>,
@@ -585,7 +613,8 @@ impl Run {
             fillers_owed: 0,
             program: &HALF_CLOSED,
             key: Vec::new(),
-            half_closes: false,
+            ends: Ends::WithTheEpisode,
+            client_id: Vec::new(),
             rx: Vec::new(),
             answered: 0,
             first_sent: 0,
@@ -625,6 +654,8 @@ impl Run {
             });
         }
         subscribers.push(self.half_closed(index, subscribers[0].cell));
+        let (leaver, killer) = self.leaver(index, subscribers[0].cell);
+        subscribers.push(leaver);
         let cell = self.draw(u64::from(CELLS)) as usize;
         let asker = Asker { cell, fd: self.connect(cell, false), rx: Vec::new(), asked: None };
         let cell = self.draw(u64::from(CELLS)) as usize;
@@ -634,6 +665,7 @@ impl Run {
             fillers: (0..40).map(|n| owned_by(owner, &format!("f{index}-{n}"))).collect(),
             subscribers,
             asker,
+            killer,
             publisher,
             publisher_rx: Vec::new(),
             published: Vec::new(),
@@ -651,7 +683,40 @@ impl Run {
         let peer = (cell as u64 + 1 + self.draw(u64::from(CELLS) - 1)) % u64::from(CELLS);
         let subscriber = self.subscriber(format!("episode {index} half-closed"), cell, true);
         let key = owned_by(peer as u16, &format!("h{index}"));
-        Subscriber { key, half_closes: true, ..subscriber }
+        Subscriber { key, ends: Ends::HalfCloses, ..subscriber }
+    }
+
+    /// The subscriber that quits, or that a connection of its cell kills, beside the first one or
+    /// anywhere: none of them sends an end of stream.
+    fn leaver(&mut self, index: u64, beside: usize) -> (Subscriber, Option<(usize, RawFd)>) {
+        let anywhere = self.draw(u64::from(CELLS)) as usize;
+        let cell = if self.draw(2) == 0 { beside } else { anywhere };
+        if self.draw(2) == 0 {
+            let subscriber = self.subscriber(format!("episode {index} quits"), cell, true);
+            return (Subscriber { program: &QUITS, ends: Ends::Quits, ..subscriber }, None);
+        }
+        let subscriber = self.subscriber(format!("episode {index} is killed"), cell, true);
+        self.send(cell, subscriber.fd, &[wire(&[b"CLIENT", b"ID"])]);
+        (0..SETTLE_ROUNDS).for_each(|_| self.step(false));
+        let id = self.recv(cell, subscriber.fd);
+        let client_id = id.strip_prefix(b":").and_then(|id| id.strip_suffix(b"\r\n"));
+        let client_id = client_id.unwrap_or_default().to_vec();
+        let killer = (cell, self.connect(cell, false));
+        let killed = Subscriber { program: &KILLED, ends: Ends::IsKilled, client_id, ..subscriber };
+        (killed, Some(killer))
+    }
+
+    /// What leaves with a subscriber's second pipeline.
+    fn end(&mut self, episode: &Episode, number: usize) {
+        let Subscriber { cell, fd, ends, ref client_id, .. } = episode.subscribers[number];
+        match ends {
+            Ends::WithTheEpisode | Ends::Quits => {}
+            Ends::HalfCloses => self.cells[cell].net.borrow_mut().client_close(fd),
+            Ends::IsKilled => {
+                let (cell, fd) = episode.killer.expect("the killed subscriber's");
+                self.send(cell, fd, &[wire(&[b"CLIENT", b"KILL", b"ID", client_id])]);
+            }
+        }
     }
 
     /// The subscribers' second pipelines that are due, and the publisher's next pair.
@@ -666,11 +731,9 @@ impl Run {
             if self.step >= due {
                 subscriber.second_sent = true;
                 let pipeline = pipeline(subscriber.program.second, episode, number);
-                let Subscriber { cell, fd, half_closes, .. } = episode.subscribers[number];
+                let Subscriber { cell, fd, .. } = episode.subscribers[number];
                 self.send(cell, fd, &pipeline);
-                if half_closes {
-                    self.cells[cell].net.borrow_mut().client_close(fd);
-                }
+                self.end(episode, number);
             }
         }
         if publish && episode.asker.asked.is_none() && self.draw(2) == 0 {
@@ -832,6 +895,9 @@ impl Run {
                 continue;
             }
             self.reached.own_frames += subscriber.own_frames;
+            self.reached.quit += u64::from(subscriber.ends == Ends::Quits && subscriber.closed);
+            self.reached.killed +=
+                u64::from(subscriber.ends == Ends::IsKilled && subscriber.closed);
             let mut missed = None;
             for (publish, published) in episode.published.iter().enumerate() {
                 let got = subscriber.received.iter().filter(|id| **id == publish).count();
@@ -868,7 +934,8 @@ impl Run {
         let subscribers =
             episode.subscribers.iter().map(|subscriber| (subscriber.cell, subscriber.fd));
         let asker = (episode.asker.cell, episode.asker.fd);
-        for (cell, fd) in subscribers.chain([asker, episode.publisher]) {
+        let others = [asker, episode.publisher].into_iter().chain(episode.killer);
+        for (cell, fd) in subscribers.chain(others) {
             self.cells[cell].net.borrow_mut().client_close(fd);
         }
         (0..SETTLE_ROUNDS).for_each(|_| self.step(false));
@@ -903,6 +970,8 @@ impl Run {
             ("numsub-pair", reached.numsub_pair),
             ("uncounted-held", reached.uncounted_held),
             ("uncounted-left", reached.uncounted_left),
+            ("quit", reached.quit),
+            ("killed", reached.killed),
         ] {
             if count == 0 {
                 self.violations
@@ -949,6 +1018,7 @@ fn pipeline(commands: &[Command], episode: &Episode, number: usize) -> Vec<Vec<u
             wire(&argv)
         }
         Unsubscribe(left) => wire(&[b"UNSUBSCRIBE", name(left)]),
+        Quit => wire(&[b"QUIT"]),
     };
     commands.iter().map(encode).collect()
 }

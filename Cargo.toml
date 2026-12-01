@@ -231,6 +231,8 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_numsub_commit_ignores_slot)',
     'cfg(inf_canary_numsub_counts_reserved)',
     'cfg(inf_canary_numsub_failed_leg_is_zero)',
+    'cfg(inf_canary_numsub_flush_end_stays_counted)',
+    'cfg(inf_canary_numsub_kill_stays_counted)',
     'cfg(inf_canary_numsub_leave_ignores_side)',
     'cfg(inf_canary_numsub_leg_whole_command)',
     'cfg(inf_canary_numsub_own_uncounted)',

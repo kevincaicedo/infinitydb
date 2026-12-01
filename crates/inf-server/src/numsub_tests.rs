@@ -45,6 +45,15 @@ fn half_closed(rig: &Rig, cell: usize) -> usize {
     found
 }
 
+/// The connections of `cell` whose close is in flight.
+fn closing(rig: &Rig, cell: usize) -> usize {
+    let mut found = 0;
+    rig.cells[cell].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+        found += usize::from(matches!(conn.slot(), ConnSlot::Closing { .. }));
+    });
+    found
+}
+
 /// A reserves a name and the ack of its delta reaches its cell in one drain with an asker's leg:
 /// the reservation is no subscriber, and the confirmed subscription is one. Control: none frozen.
 #[test]
@@ -637,11 +646,42 @@ enum Leaves {
     UnsubscribesAfterItsEnd,
     /// A `SUBSCRIBE` that runs after the end of stream, behind a frozen owner's `GET`.
     SubscribesAfterItsEnd,
+    /// `QUIT`, and no end of stream: its flush's end closes it.
+    QuitsAndStays,
+    /// Another connection's `CLIENT KILL`, with a reply unsent.
+    IsKilled,
+}
+
+impl Leaves {
+    /// Whether its slot flushes with its stream ended.
+    fn half_closes(self) -> bool {
+        match self {
+            Leaves::HalfCloses
+            | Leaves::Quits
+            | Leaves::UnsubscribesAfterItsEnd
+            | Leaves::SubscribesAfterItsEnd => true,
+            Leaves::Resets | Leaves::QuitsAndStays | Leaves::IsKilled => false,
+        }
+    }
+
+    /// What the two connections hold as its close is in flight, the other's two names included.
+    fn members(self) -> usize {
+        match self {
+            // The pattern alone, and the channel alone.
+            Leaves::UnsubscribesAfterItsEnd | Leaves::SubscribesAfterItsEnd => 3,
+            Leaves::HalfCloses
+            | Leaves::Resets
+            | Leaves::Quits
+            | Leaves::QuitsAndStays
+            | Leaves::IsKilled => 4,
+        }
+    }
 }
 
 /// Each way a subscription ends moves its list's number in the step that ends its count and in the
 /// one that removes it, one other subscriber standing: after every round of each cell the number is
-/// its members whose slot no `PUBLISH` counts, and at the end the other alone is left.
+/// its members whose slot no `PUBLISH` counts, its close in flight included, and at the end the
+/// other alone is left.
 #[test]
 fn every_end_of_a_subscription_keeps_its_lists_number() {
     const NEAR: usize = 0;
@@ -652,11 +692,16 @@ fn every_end_of_a_subscription_keeps_its_lists_number() {
         Leaves::Quits,
         Leaves::UnsubscribesAfterItsEnd,
         Leaves::SubscribesAfterItsEnd,
+        Leaves::QuitsAndStays,
+        Leaves::IsKilled,
     ] {
         let leg = format!("{leaves:?}");
         let mut rig = Rig::new(2);
         let mut a = Client::connect(&mut rig, NEAR, 100, Protocol::Resp3);
         let mut other = Client::connect(&mut rig, NEAR, 101, Protocol::Resp3);
+        let mut asker = Client::connect(&mut rig, NEAR, 102, Protocol::Resp2);
+        let id = exchange(&mut rig, &mut a, &[&[b"CLIENT", b"ID"]]);
+        let id = id.trim_start_matches(':').trim_end();
         let (key, ch) = (rig.key_on(1, "k"), rig.key_on(0, "ch"));
         exchange(&mut rig, &mut other, &[&[b"SUBSCRIBE", &ch], &[b"PSUBSCRIBE", b"c*"]]);
         if leaves != Leaves::SubscribesAfterItsEnd {
@@ -665,8 +710,8 @@ fn every_end_of_a_subscription_keeps_its_lists_number() {
         let bytes = |rig: &Rig| rig.cells[NEAR].plane.shared.pubsub.borrow().state_bytes();
         let subscribe: [&[u8]; 2] = [b"SUBSCRIBE", &ch];
         let behind: &[&[u8]] = match leaves {
-            Leaves::HalfCloses | Leaves::Resets => &[b"PING"],
-            Leaves::Quits => &[b"QUIT"],
+            Leaves::HalfCloses | Leaves::Resets | Leaves::IsKilled => &[b"PING"],
+            Leaves::Quits | Leaves::QuitsAndStays => &[b"QUIT"],
             Leaves::UnsubscribesAfterItsEnd => &[b"UNSUBSCRIBE"],
             Leaves::SubscribesAfterItsEnd => &subscribe,
         };
@@ -674,21 +719,33 @@ fn every_end_of_a_subscription_keeps_its_lists_number() {
             matches!(leaves, Leaves::UnsubscribesAfterItsEnd | Leaves::SubscribesAfterItsEnd);
         rig.freeze(OWNER, frozen);
         rig.hold_sends(NEAR, a.fd, true);
+        rig.hold_closes(NEAR, a.fd);
         let get: [&[u8]; 2] = [b"GET", &key];
         let pipeline: &[&[&[u8]]] = if frozen { &[&get, behind] } else { &[behind] };
         a.send(&rig, pipeline);
         rounds_without_drift(&mut rig, 4, &leg);
-        if leaves == Leaves::Resets {
-            rig.reset(NEAR, a.fd);
-        } else {
+        if leaves.half_closes() {
             rig.eof(NEAR, a.fd);
+        } else if leaves == Leaves::Resets {
+            rig.reset(NEAR, a.fd);
+        } else if leaves == Leaves::IsKilled {
+            asker.send(&rig, &[&[b"CLIENT", b"KILL", b"ID", id.as_bytes()]]);
         }
         rounds_without_drift(&mut rig, 4, &leg);
         let ended = half_closed(&rig, NEAR);
-        assert_eq!(ended, usize::from(leaves != Leaves::Resets), "engagement: {leg}");
+        assert_eq!(ended, usize::from(leaves.half_closes()), "engagement: {leg}");
         rig.freeze(OWNER, false);
         rounds_without_drift(&mut rig, SETTLE_ROUNDS, &leg);
         rig.hold_sends(NEAR, a.fd, false);
+        rounds_without_drift(&mut rig, SETTLE_ROUNDS, &leg);
+        asker.taken(&rig);
+        // The other's channel and pattern both take the publish.
+        let one = (counted(&ch, 1), ":2\r\n".to_owned());
+        assert_eq!(counts(&mut rig, &mut asker, &ch), one, "numsub-closing: {leg}");
+        assert_eq!(closing(&rig, NEAR), 1, "engagement: its close is in flight: {leg}");
+        let members = rig.cells[NEAR].plane.shared.pubsub.borrow().members(|_| true);
+        assert_eq!(members, (leaves.members(), 0), "engagement: what stands: {leg}");
+        rig.deliver_closed(NEAR, a.fd);
         rounds_without_drift(&mut rig, SETTLE_ROUNDS, &leg);
         assert!(rig.closed(NEAR).contains(&a.fd), "engagement: {leg} closed");
         let members = rig.cells[NEAR].plane.shared.pubsub.borrow().members(|_| true);
