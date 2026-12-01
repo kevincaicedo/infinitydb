@@ -5,7 +5,7 @@
 #![no_main]
 
 use inf_foundation::time::Nanos;
-use inf_store::{InstanceIssuer, CellStore, SetOptions, StoreConfig};
+use inf_store::{CellStore, InstanceIssuer, SetOptions, StoreConfig};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
