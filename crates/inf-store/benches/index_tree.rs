@@ -138,10 +138,10 @@ fn mark_round<T: Subject>(n: u64, shape: Shape) -> ([f64; 3], [Option<bool>; 3])
     let mut tree = T::make(issuer.mint());
     timed(n, shape, |at| at, |key, at| tree.put(key, at));
     tree.empty(&mut issuer);
-    let truncated = tree.is_marked();
-    // Half of them: the mark stays set, so each insert reads it.
+    // Half of them: the other half's chunks stay spares, so the mark is set
+    // to the last insert and each insert reads it.
     let over = timed(n / 2, shape, |at| at, |key, at| tree.put(key, at));
-    ([insert, remove, over], [filled, emptied, truncated])
+    ([insert, remove, over], [filled, emptied, tree.is_marked()])
 }
 
 const MARK_OPS: [&str; 3] = ["insert", "remove", "insert_over_spares"];
