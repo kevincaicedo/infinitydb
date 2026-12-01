@@ -397,8 +397,13 @@ pub static DECLARED: &[Declared] = &[
         "PUBSUB",
         Status::Partial,
         "M1",
-        "NUMSUB counts each cell that holds a subscriber once: two subscribers of a channel on one \
-         cell read 1, Redis 2 (M4.5-S51, at the latest 2026-12-31); SHARDCHANNELS / SHARDNUMSUB \
+        "NUMSUB sums one count a cell, so a subscription that starts or ends during the command \
+         may or may not be counted and a total can be read that was true at no instant; CHANNELS \
+         can list a channel whose NUMSUB is 0 (one still subscribing, one whose last subscription \
+         has just ended, one whose subscriber hung up with replies unread, for as long as it does \
+         not read), NUMPAT counts its pattern as long, and a channel can read 1 and not be listed \
+         while its cell's first subscription waits for its owner (M4.5-S57, before the first \
+         public tag); SHARDCHANNELS / SHARDNUMSUB \
          arrive with sharded pub/sub (M3 cut line)",
     ),
     d(

@@ -1338,7 +1338,15 @@ designed). `RespWriter` + `push_header` (RESP3 push / RESP2 array).
 unchanged: the pub/sub fan-out vocabulary (`INF.PUB`/`INF.PUBFAN`/
 `INF.SUBD`/`INF.PUBSUB`) rides `Op::Apply` as unregistered argv programs
 intercepted by the plane ahead of `execute` — invisible to clients,
-reserved names for the fabric (ADR-0218 D7). **ADR-0101 (2026-09-01):** `INF.PUB`
+reserved names for the fabric (ADR-0218 D7). `INF.PUBSUB CHANNELS` asks
+every cell for the live names it owns, `INF.PUBSUB NUMSUB name…` (1 to 64
+names) every cell for its counts: an array of one integer a name, the
+connections of the name's delivery list there that a `PUBLISH` run at that
+step counts. The asking cell sums them, one leg out a peer, each distinct
+name once; a leg that is not exactly the counts asked is the reply's error.
+A cell keeps a name's count as its list's length less the members no
+`PUBLISH` counts, moved by the one step of a slot, the confirm step and the
+close path's removal (ADR-0218 A2). **ADR-0101 (2026-09-01):** `INF.PUB`
 and the owner's `INF.PUBFAN` leg *to the origin cell* carry two optional
 trailing arguments — the publisher tag `conn seq` (the origin's packed
 connection key and its remote-publish sequence, decimal, opaque to the

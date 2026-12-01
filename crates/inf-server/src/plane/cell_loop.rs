@@ -210,7 +210,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             let data = &cx.pool.bytes(buf)[..len as usize];
             let parsed = self.parse_buffer(key, parser, conn_cx, &mut into, data, staging);
             let ParseInto { deferred, .. } = into;
-            if parsed.stop && conn.mark() {
+            if parsed.stop && conn.mark(self.shared.step_at(key)) {
                 self.shared.mark_rearms.borrow_mut().push(key);
             }
             let queued = !deferred.is_empty();
@@ -476,7 +476,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     fn push_mark_rearms(&self, cx: &mut LoopCx<'_>) {
         let keys = core::mem::take(&mut *self.shared.mark_rearms.borrow_mut());
         for key in keys {
-            let fd = self.shared.with_conn(key, |conn| match &conn.slot {
+            let fd = self.shared.with_conn(key, |conn| match conn.slot() {
                 ConnSlot::Flushing { link, stream: PeerStream::Open } => Some(link.fd),
                 ConnSlot::Flushing { stream: PeerStream::Ended { .. }, .. }
                 | ConnSlot::Active { .. }
@@ -501,11 +501,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         #[cfg(not(inf_canary_eof_closes_at_once))]
         {
             let takes = self.shared.inbox_takes.get();
-            let wake = self.shared.with_conn(key, |conn| conn.end_of_stream(takes)).flatten();
+            let at = self.shared.step_at(key);
+            let wake = self.shared.with_conn(key, |conn| conn.end_of_stream(at, takes)).flatten();
             // Canary: the end-of-stream arm re-arms the half-closed slot's
             // receive.
             #[cfg(inf_canary_rearm_after_eof)]
-            if let Some(Some(fd)) = self.shared.with_conn(key, |conn| match &conn.slot {
+            if let Some(Some(fd)) = self.shared.with_conn(key, |conn| match conn.slot() {
                 ConnSlot::Flushing { link, stream: PeerStream::Ended { .. } } => Some(link.fd),
                 ConnSlot::Active { .. }
                 | ConnSlot::Flushing { stream: PeerStream::Open, .. }
@@ -528,20 +529,20 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let takes = self.shared.inbox_takes.get();
         // The move into `Draining` is the slab's, which counts it, so
         // `draining <= live` holds (ADR-0123 A1).
-        if !self.shared.conns.borrow_mut().closed(key, takes) {
+        if !self.shared.conns.borrow_mut().closed(self.shared.step_at(key), takes) {
             return;
         }
         let moved = self.shared.with_conn(key, |conn| {
             // Canary: `Closed` drops the queue, as a removed slot did.
             #[cfg(inf_canary_closed_conn_queue_dropped)]
-            for entry in conn.queue.drain(..) {
+            for entry in conn.queue.drain() {
                 entry.recycle(&self.shared);
             }
             // Canary: the registry removal and the 1→0 capture at `Closed`,
             // before the drain.
             #[cfg(inf_canary_registry_dropped_at_closed)]
             {
-                conn.closed_notes = Some(unsubscribe_closed_conn(&self.shared, key, &mut conn.cx));
+                conn.closed_notes = Some(unsubscribe_closed_conn(&self.shared, key, conn));
             }
             (conn.cx.id, conn.take_parked_pump())
         });
@@ -616,7 +617,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                 // owners, the socket left open.
                 #[cfg(inf_canary_conn_owner_lost)]
                 if let Some(Some(pump)) = self.shared.with_conn(key, |conn| {
-                    let sent = match &conn.slot {
+                    let sent = match conn.slot() {
                         ConnSlot::Active { link, .. } => link.out_is_empty(),
                         ConnSlot::Flushing { .. }
                         | ConnSlot::Closing { .. }
@@ -1149,8 +1150,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         let keys = self.shared.conns.borrow().keys();
         for key in keys {
             let close = self.shared.with_conn(key, |conn| {
-                match &mut conn.slot {
-                    ConnSlot::Active { link, recv, .. } => {
+                match conn.slot_parts() {
+                    SlotMut::Active { link, recv, .. } => {
                         if *recv == RecvArm::RearmDue {
                             *recv = RecvArm::Armed;
                             cx.push(IoOp::RecvArm {
@@ -1160,12 +1161,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                         }
                         Self::send_out(cx, key, link);
                     }
-                    ConnSlot::Flushing { link, .. } => Self::send_out(cx, key, link),
-                    ConnSlot::Closing { .. } | ConnSlot::Draining { .. } => {
+                    SlotMut::Open { link } | SlotMut::Ended { link, .. } => {
+                        Self::send_out(cx, key, link);
+                    }
+                    SlotMut::Closing { .. } | SlotMut::Draining { .. } => {
                         // Canary: a closing slot is sent bytes from a copy of
                         // its descriptor.
                         #[cfg(inf_canary_closing_slot_sends)]
-                        if let (ConnSlot::Closing { .. }, Some(fd)) = (&conn.slot, conn.closing_fd)
+                        if let (ConnSlot::Closing { .. }, Some(fd)) = (conn.slot(), conn.closing_fd)
                         {
                             let mut link = Link::new(fd, 0);
                             link.test_reply(Protocol::Resp2).simple("OK");
@@ -1175,7 +1178,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     }
                 }
                 // A flushing slot closes once every reply it owed is sent.
-                conn.flush_end()
+                conn.flush_end(self.shared.step_at(key))
             });
             self.push_close(cx, key, close.flatten());
         }
@@ -1324,22 +1327,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             let limits = crate::config::parser_limits(&self.shared.node.config.borrow());
             if limits != self.shared.parser_limits.get() {
                 self.shared.parser_limits.set(limits);
-                self.shared.conns.borrow_mut().for_each_mut(|conn| match &mut conn.slot {
-                    ConnSlot::Active { parser, .. }
-                    | ConnSlot::Flushing {
-                        stream: PeerStream::Ended { by: ClosedBy::Peer { parser, .. } },
-                        ..
-                    }
-                    | ConnSlot::Closing { by: ClosedBy::Peer { parser, .. } }
-                    | ConnSlot::Draining { by: ClosedBy::Peer { parser, .. } } => {
+                self.shared.conns.borrow_mut().for_each_mut(|conn| match conn.slot_parts() {
+                    SlotMut::Active { parser, .. }
+                    | SlotMut::Ended { by: ClosedBy::Peer { parser, .. }, .. }
+                    | SlotMut::Closing { by: ClosedBy::Peer { parser, .. } }
+                    | SlotMut::Draining { by: ClosedBy::Peer { parser, .. } } => {
                         parser.set_limits(limits);
                     }
-                    ConnSlot::Flushing {
-                        stream: PeerStream::Open | PeerStream::Ended { by: ClosedBy::Plane },
-                        ..
-                    }
-                    | ConnSlot::Closing { by: ClosedBy::Plane }
-                    | ConnSlot::Draining { by: ClosedBy::Plane } => {}
+                    SlotMut::Open { .. }
+                    | SlotMut::Ended { by: ClosedBy::Plane, .. }
+                    | SlotMut::Closing { by: ClosedBy::Plane }
+                    | SlotMut::Draining { by: ClosedBy::Plane } => {}
                 });
             }
         }
@@ -1552,26 +1550,28 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     | Idleness::Idle(_) => {}
                 }
             }
-            let Conn { cx: conn_cx, slot: state, .. } = conn;
-            // The output cap reads the two states that hold the descriptor
-            // and `out`; a closing or draining slot is skipped.
-            let link = match state {
-                ConnSlot::Active { link, .. } | ConnSlot::Flushing { link, .. } => link,
-                ConnSlot::Closing { .. } => return,
-                ConnSlot::Draining { .. } => {
-                    draining += 1;
-                    return;
-                }
-            };
             // The output-buffer class follows the subscription state
             // (Redis's CLIENT_PUBSUB flag; ADR-0123 D4). Soft-cap aging
             // continues between deliveries (M1-S11): a stalled client
             // over the soft limit dies on schedule even when nothing
             // more is written to it.
-            let subscribed = !conn_cx.sub_channels.is_empty() || !conn_cx.sub_patterns.is_empty();
+            let subscribed = !conn.cx.sub_channels.is_empty() || !conn.cx.sub_patterns.is_empty();
             let caps = if subscribed { knobs.cob_pubsub } else { knobs.cob_normal };
+            let id = conn.cx.id;
+            // The output cap reads the two states that hold the descriptor
+            // and `out`; a closing or draining slot is skipped.
+            let link = match conn.slot_parts() {
+                SlotMut::Active { link, .. }
+                | SlotMut::Open { link }
+                | SlotMut::Ended { link, .. } => link,
+                SlotMut::Closing { .. } => return,
+                SlotMut::Draining { .. } => {
+                    draining += 1;
+                    return;
+                }
+            };
             if link.cob_soft_since_ms != 0 || caps != (0, 0, 0) {
-                enforce_output_cap(node, link, conn_cx.id, now_ms, caps);
+                enforce_output_cap(node, link, id, now_ms, caps);
             }
         });
         // The slab's draining count, which the accept's active share reads,

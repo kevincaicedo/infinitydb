@@ -2578,35 +2578,164 @@ fn a_subscribe_behind_a_publish_takes_no_own_frame_like_redis() {
     assert!(failures.is_empty(), "push order differs from Redis:\n{}", failures.join("\n"));
 }
 
-/// Two subscribers of one channel on one cell, as `NUMSUB` and a `PUBLISH` count them.
-fn two_subscribers_of_one_cell(server: &TcpStream, channel: &str) -> (Vec<u8>, Vec<u8>) {
-    let mut first = sibling(server);
-    let cell = cell_of(&mut first);
-    let mut second = on_cell(server, cell);
-    for subscriber in [&mut first, &mut second] {
-        let reply = cmd(subscriber, &mut Vec::new(), &["SUBSCRIBE", channel]);
-        assert!(reply.ends_with(b":1\r\n"), "a confirmation");
-    }
-    let mut asker = sibling(server);
-    let numsub = cmd(&mut asker, &mut Vec::new(), &["PUBSUB", "NUMSUB", channel]);
-    let count = cmd(&mut asker, &mut Vec::new(), &["PUBLISH", channel, "x"]);
-    (numsub, count)
+/// What `asker` reads of `channel` as `NUMSUB` and as a `PUBLISH`.
+fn numsub_then_publish(asker: &mut TcpStream, channel: &str) -> Vec<u8> {
+    let mut read = cmd(asker, &mut Vec::new(), &["PUBSUB", "NUMSUB", channel]);
+    read.extend(cmd(asker, &mut Vec::new(), &["PUBLISH", channel, "x"]));
+    read
 }
 
-/// The compatibility matrix's `PUBSUB` note, at the topology it speaks of: a channel's `NUMSUB`
-/// counts the cells that hold a subscriber, where `PUBLISH` counts the subscribers and Redis
-/// counts them for both. The deviation is M4.5-S51's, which inverts this test.
+/// One server's readings of 64 channels with three subscribers, then of `NUMSUB`'s argument lists.
+/// `cells` names the cells of the first two subscribers, of the third and of each asker, `None`
+/// where the server has no cells.
+fn numsub_readings(
+    server: &TcpStream,
+    resp3: bool,
+    stem: &str,
+    cells: [Option<u16>; 3],
+    askers: &[Option<u16>],
+) -> Vec<(String, Vec<u8>)> {
+    let channels: Vec<String> = (0..64).map(|n| format!("{stem}:{n}")).collect();
+    let mut subscribe = vec!["SUBSCRIBE"];
+    subscribe.extend(channels.iter().map(String::as_str));
+    let mut subscribers = cells.map(|cell| on_cell(server, cell));
+    for subscriber in &mut subscribers {
+        if resp3 {
+            cmd(subscriber, &mut Vec::new(), &["HELLO", "3"]);
+        }
+        let mut read = Vec::new();
+        cmd(subscriber, &mut read, &subscribe);
+        read_frames(subscriber, &mut read, channels.len() - 1);
+    }
+    let mut askers: Vec<TcpStream> = askers.iter().map(|&cell| on_cell(server, cell)).collect();
+    let mut readings = Vec::new();
+    for (n, channel) in channels.iter().enumerate() {
+        for (at, asker) in askers.iter_mut().enumerate() {
+            let what = format!("{channel} of three, asker {at}");
+            readings.push((what, numsub_then_publish(asker, channel)));
+        }
+        if n % 2 == 0 {
+            // Its confirmation is behind the messages the lane published.
+            let left = ["UNSUBSCRIBE".to_owned(), channel.clone()];
+            subscribers[1].write_all(&encode_command(&left)).expect("the UNSUBSCRIBE");
+            let count = channels.len() - n / 2 - 1;
+            let confirmed =
+                format!("unsubscribe\r\n${}\r\n{channel}\r\n:{count}\r\n", channel.len());
+            read_through(&mut subscribers[1], &mut Vec::new(), confirmed.as_bytes());
+            readings
+                .push((format!("{channel} of two"), numsub_then_publish(&mut askers[0], channel)));
+        }
+    }
+    // An empty name, a pattern's text, unknown names, 64 KiB and 1 MiB of name, and a repeat
+    // beside its first and past a leg's 64 names.
+    let mut names: Vec<String> = (0..1_022).map(|n| format!("{stem}:{}", n % 70)).collect();
+    names[1] = String::new();
+    names[2] = format!("{stem}:*");
+    names[5] = "n".repeat(65_536);
+    names[6] = "m".repeat(1 << 20);
+    for count in [0, 1, 2, 63, 64, 65, 128, 129, 1_022] {
+        let mut argv = vec!["PUBSUB", "NUMSUB"];
+        argv.extend(names[..count].iter().map(String::as_str));
+        readings.push((format!("{count} names"), cmd(&mut askers[0], &mut Vec::new(), &argv)));
+    }
+    readings
+}
+
+/// `PUBSUB NUMSUB` against Redis at 1, 2 and 4 cells: 64 channels, each with two subscribers on one
+/// cell and one on another (each cell in turn the pair's and the asker's; a lone cell holds the
+/// three), then every length of argument list, past a round's names too. Control: a subscriber a
+/// cell, where a count of cells reads the same.
 #[test]
-fn numsub_counts_cells_as_the_matrix_says() {
+fn numsub_counts_subscribers_as_redis_does() {
+    let mut failures = Vec::new();
+    for cells in [1u16, 2, 4] {
+        let Some((_node_guard, node)) = infinityd(cells, scratch_base()) else {
+            eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+            return;
+        };
+        let (_oracle_guard, oracle) = oracle();
+        let askers: Vec<Option<u16>> = (0..cells).map(Some).collect();
+        let nowhere = vec![None; askers.len()];
+        for resp3 in [false, true] {
+            for pair in 0..cells {
+                let other = (pair + 1) % cells;
+                let mut lanes = vec![("pair", [Some(pair), Some(pair), Some(other)])];
+                if cells == 4 {
+                    lanes.push(("apart", [Some(pair), Some((pair + 2) % cells), Some(other)]));
+                }
+                for (lane, held) in lanes {
+                    let stem = format!("numsub:{cells}:{resp3}:{pair}:{lane}");
+                    let redis = numsub_readings(&oracle, resp3, &stem, [None; 3], &nowhere);
+                    let ours = numsub_readings(&node, resp3, &stem, held, &askers);
+                    assert_eq!(redis.len(), ours.len());
+                    for ((what, redis), (_, ours)) in redis.iter().zip(&ours) {
+                        assert_pair(redis, ours, &format!("{stem}: {what}"), &mut failures);
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "NUMSUB differs from Redis:\n{}", failures.join("\n"));
+}
+
+/// What a half-closed subscriber reads as once its server has read its end of stream: `owed`
+/// leaves 6 MiB of a reply it does not read. Polled until a `PUBLISH` counts none of it.
+fn half_closed_readings(server: &TcpStream, channel: &str, owed: bool) -> Vec<u8> {
+    let mut asker = sibling(server);
+    let value = "v".repeat(6 << 20);
+    cmd(&mut asker, &mut Vec::new(), &["SET", "numsub-owed", &value]);
+    let mut subscriber = sibling_with_receive_buffer(server, 4_096);
+    cmd(&mut subscriber, &mut Vec::new(), &["HELLO", "3"]);
+    cmd(&mut subscriber, &mut Vec::new(), &["SUBSCRIBE", channel]);
+    if owed {
+        let get = ["GET".to_owned(), "numsub-owed".to_owned()];
+        subscriber.write_all(&encode_command(&get)).expect("the GET");
+    }
+    subscriber.shutdown(Shutdown::Write).expect("the half-close");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        // The end of stream may be read between the two commands, so the pair that counts is the
+        // one after it.
+        if numsub_then_publish(&mut asker, channel).ends_with(b"\r\n:0\r\n") {
+            return numsub_then_publish(&mut asker, channel);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "VACUOUS: a PUBLISH counts the half-closed subscriber"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// A subscriber that shut its sending side with a reply unread is counted by neither `NUMSUB` nor
+/// `PUBLISH`, as Redis counts it by neither. Control: the same client with nothing owed.
+#[test]
+fn numsub_leaves_out_a_half_closed_subscriber_as_redis_does() {
+    let mut failures = Vec::new();
+    for cells in [2u16, 4] {
+        let Some((_node_guard, node)) = infinityd(cells, scratch_base()) else {
+            eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
+            return;
+        };
+        let (_oracle_guard, oracle) = oracle();
+        for owed in [true, false] {
+            for n in 0..4 {
+                let channel = format!("half:{cells}:{owed}:{n}");
+                let redis = half_closed_readings(&oracle, &channel, owed);
+                let ours = half_closed_readings(&node, &channel, owed);
+                assert_pair(&redis, &ours, &channel, &mut failures);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "NUMSUB differs from Redis:\n{}", failures.join("\n"));
+}
+
+/// The compatibility matrix's `PUBSUB` note holds what differs, and no count of cells.
+#[test]
+fn the_pubsub_note_names_the_sum_and_the_lists() {
     const MATRIX: &str = include_str!("../../../docs/compat-matrix.md");
     let row = MATRIX.lines().find(|line| line.starts_with("| `PUBSUB` |")).expect("its row");
-    assert!(row.contains("NUMSUB counts each cell that holds a subscriber once"), "{row}");
-    let Some((_node_guard, node)) = infinityd(2, scratch_base()) else {
-        eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
-        return;
-    };
-    let (_oracle_guard, oracle) = oracle();
-    let read = |counted: u64| format!("*2\r\n$6\r\nnumsub\r\n:{counted}\r\n").into_bytes();
-    assert_eq!(two_subscribers_of_one_cell(&oracle, "numsub"), (read(2), b":2\r\n".to_vec()));
-    assert_eq!(two_subscribers_of_one_cell(&node, "numsub"), (read(1), b":2\r\n".to_vec()));
+    assert!(!row.contains("each cell that holds a subscriber"), "{row}");
+    assert!(row.contains("a total can be read that was true at no instant"), "{row}");
+    assert!(row.contains("CHANNELS can list a channel whose NUMSUB is 0"), "{row}");
 }

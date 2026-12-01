@@ -1519,7 +1519,7 @@ ordered_rows=(
   # the class refuses it there.
   "inf_canary_gated_pump_extra m0-smoke gated-tasks-full-at-assembly"
   # A subscriber counts as a receiver until the server reads its end of stream (ADR-0196 A1.2).
-  # Planted, the count reads the parser, not the stream, so a half-closed one is counted.
+  # Planted, an end of stream does not end the count, so a half-closed one is counted.
   "inf_canary_half_closed_counted crate-test inf-server lib half_closed_subscriber_not_counted count-after-eof"
   # A finished task's slot is freed only when no waker names its header: it stays Retired
   # until that waker's drop (ADR-0177 D2). Planted, it is freed under a clone, and the stale
@@ -1590,6 +1590,71 @@ ordered_rows=(
   # A cell makes one ns-apply pump per peer at plane start, the class's `N - 1` slots full at
   # assembly (ADR-0177 D2). Planted, plane start makes one more, and the class refuses it there.
   "inf_canary_ns_apply_pump_extra m0-smoke ns-apply-tasks-full-at-assembly"
+  # ADR-0218 A2: a list's number is its members whose slot no `PUBLISH` counts. Planted: the end
+  # of stream leaves it (too low), a commit joins every member counted (too low), and a removal
+  # takes an uncounted member out as a counted one (too high). Each is read at the wire too, where
+  # the debug recompute is compiled out: NUMSUB counts a half-closed subscriber, a late one, or
+  # answers no count at all. The simulator's hook reads the first and the last between iterations.
+  "inf_canary_numsub_close_stays_counted crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
+  "inf_canary_numsub_close_stays_counted crate-test inf-server lib a_half_closed_subscriber_is_not_counted numsub-closed"
+  "inf_canary_numsub_close_stays_counted crate-test inf-server lib a_mass_close_leaves_the_one_that_stands numsub-mass"
+  "inf_canary_numsub_close_stays_counted m45-push-order numsub.drift"
+  "inf_canary_numsub_commit_ignores_slot crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
+  "inf_canary_numsub_commit_ignores_slot crate-test inf-server lib a_half_closed_subscriber_is_not_counted numsub-closed: subscribed late: true"
+  # A reservation is no subscriber (ADR-0218 A2). Planted, its name's reserved set is counted.
+  "inf_canary_numsub_counts_reserved crate-test inf-server lib a_reservation_is_not_counted numsub-reservation-counted"
+  # A leg that did not answer its counts is the reply's error. Planted, it is counted 0.
+  "inf_canary_numsub_failed_leg_is_zero crate-test inf-server lib a_cell_without_an_answer_is_the_replys_error failed-leg-counted"
+  "inf_canary_numsub_failed_leg_is_zero crate-test inf-server lib reply_outcome_numsub_leg_that_is_not_its_counts_is_the_reply failed-leg-counted"
+  # The flush's end and a kill's close end a count too. Planted, each leaves its lists' numbers.
+  "inf_canary_numsub_flush_end_stays_counted crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift: QuitsAndStays"
+  "inf_canary_numsub_flush_end_stays_counted m45-push-order numsub.drift"
+  "inf_canary_numsub_kill_stays_counted crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift: IsKilled"
+  "inf_canary_numsub_kill_stays_counted m45-push-order numsub.drift"
+  "inf_canary_numsub_leave_ignores_side crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
+  "inf_canary_numsub_leave_ignores_side crate-test inf-server lib a_mass_close_leaves_the_one_that_stands numsub-mass"
+  "inf_canary_numsub_leave_ignores_side m45-push-order numsub.drift"
+  # A leg holds 64 names, and 64 KiB of them past its first. Planted, it takes their bytes whole, or
+  # a whole command's names, and five rounds are fewer.
+  "inf_canary_numsub_leg_any_bytes crate-test inf-server lib a_count_reads_a_leg_of_names_at_most numsub-step-bytes"
+  "inf_canary_numsub_leg_any_bytes crate-test inf-server lib names_past_a_legs_limits_are_asked_in_rounds numsub-leg-unbounded"
+  "inf_canary_numsub_leg_whole_command crate-test inf-server lib a_count_reads_a_leg_of_names_at_most numsub-step-lookups"
+  "inf_canary_numsub_leg_whole_command crate-test inf-server lib names_past_a_legs_limits_are_asked_in_rounds numsub-leg-unbounded"
+  # A lone cell's poll counts 64 names, and it asks itself every round. Planted: its rounds are one
+  # poll's, and it asks its first alone.
+  "inf_canary_numsub_lone_one_poll crate-test inf-server lib a_poll_takes_a_run_of_names numsub-lone-poll"
+  "inf_canary_numsub_lone_one_round crate-test inf-server lib a_lone_cell_answers_every_round numsub-lone-round"
+  # A half-closed asker's own subscription counts for it, as its own `PUBLISH` counts it. Planted,
+  # it does not, or in a name it does not hold: one another connection holds, or any.
+  "inf_canary_numsub_own_any_list crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-any"
+  "inf_canary_numsub_own_any_name crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-any"
+  "inf_canary_numsub_own_uncounted crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-missed"
+  # Every cell answers its own count. Planted: the owner's per-cell flags are the answer, as they
+  # were before ADR-0218 A2, and the first peer is not asked.
+  "inf_canary_numsub_owner_flags crate-test inf-server lib a_half_closed_subscriber_is_not_counted numsub-closed"
+  "inf_canary_numsub_owner_flags crate-test inf-server lib a_reservation_is_not_counted numsub-reservation-counted"
+  "inf_canary_numsub_owner_flags crate-test inf-server lib a_second_subscriber_is_counted_while_its_cells_delta_waits numsub-second-missed"
+  "inf_canary_numsub_owner_flags crate-test inf-server lib an_unsubscribed_name_is_not_counted_while_its_delta_waits numsub-ended-counted"
+  "inf_canary_numsub_owner_flags crate-test inf-server lib every_cell_is_asked_for_its_count numsub-cells"
+  "inf_canary_numsub_owner_flags m45-push-order numsub.bounds"
+  "inf_canary_numsub_skips_a_cell crate-test inf-server lib every_cell_is_asked_for_its_count numsub-cells"
+  "inf_canary_numsub_skips_a_cell m45-push-order numsub.bounds"
+  # A poll of a command's sort places 64 names, and 64 KiB of them past its first. Planted, its run
+  # takes no bytes, or the whole sort is one poll's.
+  "inf_canary_numsub_sort_any_bytes crate-test inf-server lib a_poll_places_a_run_of_bytes numsub-sort-bytes"
+  "inf_canary_numsub_sort_one_poll crate-test inf-server lib a_poll_takes_a_run_of_names numsub-sort-poll"
+  # A fall looks each of its connection's names up once and scans no list. Planted: each lookup is
+  # made 64 times, and each also scans its list for the connection.
+  "inf_canary_numsub_uncount_repeats crate-test inf-server lib a_fall_looks_each_name_up_once numsub-fall-lookups"
+  "inf_canary_numsub_uncount_scans crate-test inf-server lib a_fall_scans_no_list numsub-fall-scans"
+  # A fall passes over the names its connection's open window holds reserved, which no list holds
+  # for it yet. Planted, it takes them too: the fall's own assert reads it in a debug build, and the
+  # simulator's hook in a release one.
+  "inf_canary_numsub_uncount_takes_reserved crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number a held name's list holds its connection"
+  "inf_canary_numsub_uncount_takes_reserved m45-push-order numsub.drift"
+  # A leg's count is the one its list keeps. Planted, the leg walks its names' members' slots.
+  "inf_canary_numsub_walks_slots crate-test inf-server lib a_count_reads_a_leg_of_names_at_most numsub-step-members"
+  "inf_canary_numsub_walks_slots crate-test inf-server lib a_leg_reads_no_member_of_its_lists numsub-leg-walks"
   # The owner pump is one task of its cell, made at plane start before the cell serves; its
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and
   # the class refuses it there.
@@ -1680,11 +1745,17 @@ ordered_rows=(
   # on two cells' sockets: the bytes of the subscriber's wire and the publisher's counts. Planted,
   # `effective_at_dispatch` is every effective point the decision replaced, and each other plant one
   # step of the order taken early, late or not at all; `sim_never_stalls` and `skips_uncounted` take
-  # an engagement away, which the scenario's clause for it reports.
+  # an engagement away, which the scenario's clause for it reports. Three of the plants do not
+  # turn every seed red, so their rows sweep, the lane's seed first, and a new draw of the driver
+  # cannot lose their reds: of 256 seeds from 0xC0FFEE `unsub_at_dispatch` turns 98 red,
+  # `confirm_before_ack` 117 and `hold_behind_pending` 201. A sweep is at least twice the seeds that
+  # bring the chance of no red below 1e-3 at that rate (30, 24 and 10); re-measure whenever the
+  # driver's traffic changes. A sweep prints a seed's first violation, and a publish that a
+  # confirmation sent ahead of its deltas loses is `order.no_hold`'s before its reach is judged.
   "inf_canary_push_await_without_delta crate-test inf-server lib a_subscription_that_sends_no_delta_is_answered wire.complete: every command is answered"
   "inf_canary_push_await_without_delta m45-push-order wire.complete"
   "inf_canary_push_confirm_before_ack crate-test inf-server lib a_publish_run_after_a_confirmation_reaches_the_subscriber order.reach_after_confirm: a publish run after the confirmation"
-  "inf_canary_push_confirm_before_ack m45-push-order order.reach_after_confirm"
+  "inf_canary_push_confirm_before_ack m45-push-order order.no_hold --sweep 24"
   "inf_canary_push_confirm_queued crate-test inf-server lib a_fan_behind_the_deltas_ack_channel_resp2 the confirmation alone"
   "inf_canary_push_confirm_queued m45-push-order order.confirm_first"
   "inf_canary_push_effective_at_dispatch crate-test inf-server lib subscribe_behind_a_frozen_get_cross_cell_resp2 nothing precedes the GET's reply"
@@ -1694,7 +1765,7 @@ ordered_rows=(
   "inf_canary_push_flushing_confirm_dropped crate-test inf-server lib a_half_closed_peer_is_written_the_confirmation_it_waits_for the half-closed peer's confirmation"
   "inf_canary_push_flushing_confirm_dropped crate-test inf-server lib a_peer_half_closed_inside_its_window_is_written_the_confirmation the half-closed peer's confirmation"
   "inf_canary_push_hold_behind_pending crate-test inf-server lib a_push_to_a_confirmed_subscription_precedes_a_later_frozen_get order.no_hold: written at once"
-  "inf_canary_push_hold_behind_pending m45-push-order order.no_hold"
+  "inf_canary_push_hold_behind_pending m45-push-order order.no_hold --sweep 16"
   "inf_canary_push_leave_always_empties crate-test inf-server lib a_transition_is_judged_over_the_list_and_the_reserved_set while B's reservation stands"
   "inf_canary_push_leave_always_empties m45-push-order order.reach_after_confirm"
   "inf_canary_push_no_barrier crate-test inf-server lib replies_and_confirmations_leave_in_command_order wire.reply_order: no confirmation precedes"
@@ -1704,7 +1775,7 @@ ordered_rows=(
   "inf_canary_push_sim_never_stalls m45-push-order deltas-stalled"
   "inf_canary_push_skips_uncounted m45-push-order reserved-skips"
   "inf_canary_push_unsub_at_dispatch crate-test inf-server lib unsubscribe_amid_a_publisher_channel_resp2 no push ordered after the unsubscribe precedes it"
-  "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point"
+  "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point --sweep 32"
   "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"
   "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
@@ -1937,6 +2008,11 @@ ordered_rows=(
   # (56 + 24) B at 4 cells. The bytes are that product at the strides the bill's test reads; a
   # stride that moves moves them with it.
   "inf_canary_wait_nodes_oversized binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 2712000 --control-bytes-cell 262144 --plant-row wait-nodes"
+  # A fan past its units settles its oldest leg and keeps its outcome (ADR-0177 D4). Planted, the
+  # outcome settled is lost, in the window that folds and the one that keeps it.
+  "inf_canary_window_drops_settled crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 31 GETs and CHANNELS behind 31 GETs"
+  # It settles with legs out behind it, which it keeps. Planted, they are lost.
+  "inf_canary_window_settle_drops_younger crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 30 GETs and CHANNELS behind 30 GETs"
   # A word resolves its slot by the generation bits it carries, the low bits of the occupant's
   # (ADR-0194 D6 with A2). Planted, the whole generation is compared with the field, and from
   # a slot's 2²³-th use its word reads Stale.
