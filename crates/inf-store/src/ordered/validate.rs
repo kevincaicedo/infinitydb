@@ -91,7 +91,8 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     ) -> Result<u32, OrderedMapInvalid> {
         for at in level..self.height as usize {
             let internal = self.internals.get(node);
-            if !(1..=Self::SEP_MAX).contains(&(internal.count as usize)) {
+            let floor = if node == self.root { 1 } else { Self::SEP_MIN };
+            if !(floor..=Self::SEP_MAX).contains(&(internal.count as usize)) {
                 return Err(OrderedMapInvalid::Occupancy(node));
             }
             walk.internals += 1;
@@ -655,6 +656,12 @@ mod tests {
         assert_eq!(chain, OrderedMapInvalid::Chain(second));
         let short = planted(&|map| map.leaves.get_mut(second).count = 3);
         assert_eq!(short, OrderedMapInvalid::Occupancy(second));
+        // Two levels: an internal node under the root has a floor of its own.
+        let mut deep = Shadow::filled(&corpora(400)[0]).map;
+        let under = deep.internals.get(deep.root).children[0];
+        assert!(deep.height > 1, "VACUOUS: no internal node under the root");
+        deep.internals.get_mut(under).count = VarMap8::SEP_MIN as u16 - 1;
+        assert_eq!(deep.validate(), Err(OrderedMapInvalid::Occupancy(under)));
         let order = planted(&|map| map.leaves.get_mut(second).metas.swap(1, 2));
         assert_eq!(order, OrderedMapInvalid::Order(second));
         let view = planted(&|map| {

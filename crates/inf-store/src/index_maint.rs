@@ -1356,7 +1356,9 @@ mod imp {
                 continue;
             }
             previous = Some(e);
-            // Headroom said an `Err` cannot happen — the backstop.
+            // Headroom counts node ids alone: an allocation refused
+            // (`NoMemory`) and a full heap (`HeapFull`) both reach here, and
+            // the caller degrades the index.
             if entry.tree.insert(key_of(e), pk_ref).map_err(|_| ())? {
                 fresh += 1;
             }

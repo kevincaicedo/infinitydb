@@ -895,6 +895,15 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         read.is_some() && read == Self::block(meta)
     }
 
+    /// Whether the separator on the left of `path`'s leaf, where it reads a
+    /// block, reads that of the leaf's first entry.
+    fn names_first(&self, leaf_id: u32, path: &[(u32, u16); MAX_HEIGHT]) -> bool {
+        self.left_sep(path).is_none_or(|(node_id, at)| {
+            let read = Self::block(&self.internals.get(node_id).metas[at]);
+            read.is_none() || read == Self::block(&self.leaves.get(leaf_id).metas[0])
+        })
+    }
+
     /// Full-leaf insert: plan every allocation (entry meta, split nodes,
     /// grown root), then commit with infallible moves only. The plan phase is
     /// fully rolled back on `Err`.
@@ -1202,18 +1211,17 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// a merge drops it. The removed entry's block is freed after that.
     fn settle_emptied(&mut self, leaf_id: u32, meta: S::Meta, path: &[(u32, u16); MAX_HEIGHT]) {
         let borrowed = self.rebalance_leaf(leaf_id, path);
-        if borrowed {
-            // A backstop: the borrow from the left made this separator.
-            self.repoint(leaf_id, path);
-        }
+        debug_assert!(!borrowed || self.names_first(leaf_id, path), "a borrow makes its separator");
         self.free_removed(meta, borrowed.then_some(path));
     }
 
     /// Frees a removed entry's block, which no separator reads: `path` is the
     /// entry's, or none when a merge dropped the separator on its left.
     fn free_removed(&mut self, meta: S::Meta, path: Option<&[(u32, u16); MAX_HEIGHT]>) {
-        let read = path.is_some_and(|path| self.is_read(path, &meta));
-        debug_assert!(!read, "a separator reads the block a removal frees");
+        debug_assert!(
+            !path.is_some_and(|path| self.is_read(path, &meta)),
+            "a separator reads the block a removal frees"
+        );
         self.free_meta(meta);
     }
 
@@ -2252,7 +2260,7 @@ pub(crate) mod tests {
     }
 
     // The same model at a heap ceiling the ops keep hitting (the
-    // regime the storm never reached — F-L08-02): an insert `HeapFull`
+    // regime the storm does not reach): an insert `HeapFull`
     // leaves the tree unchanged, a remove never panics, and contents
     // still equal the model.
     fn at_the_heap_ceiling(ops: &[Op], chunks_max: u32) -> Result<Ceiling, TestCaseError> {
