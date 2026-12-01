@@ -3,10 +3,11 @@
     reason = "test-only: filesystem fixtures outside cell code (ADR-0144 D5)"
 )]
 #![allow(clippy::disallowed_methods, reason = "test target: process deadlines, not cell code")]
-//! A segment smaller than the largest frame the staging ring can seal is a
-//! startup refusal at the binary, never a stop while serving (ADR-0191 D3).
-//! A segment holds at least one frame, so `--segment-bytes` must be at least
-//! `--log-staging-mib` × 2²⁰, and under the fua class a multiple of 4096.
+//! A segment smaller than two of the largest frame the staging ring can seal,
+//! the pool wait's bound and one block is a startup refusal at the binary,
+//! never a stop while serving (ADR-0221 D3). So `--segment-bytes` must be at
+//! least `--log-staging-mib` × 2²¹ + 4096, the pool wait's bound more where the
+//! rotor can wait, and under the fua class a multiple of 4096.
 //! `infinityd` judges the pair once the device probe has named the barrier
 //! class, before it listens or starts a cell, and exits 2 with one line
 //! naming both flags and the numbers. These boots exit after the catalog
@@ -145,14 +146,20 @@ fn assert_refused(boot: &Boot, words: &[&str]) {
 /// frame no segment holds.
 #[test]
 fn a_segment_below_the_staging_frame_is_refused_before_listen() {
-    let boot = boot("ledger-pair", &["--segment-bytes", "65536", "--log-staging-mib", "4"]);
-    assert_refused(&boot, &["65536", "4194304", "raise --segment-bytes to at least 4194304"]);
+    let pair = ["--segment-bytes", "65536", "--log-staging-mib", "4", "--barrier-class"];
+    for (class, least) in [("flush", "8392704"), ("fua", "11190272")] {
+        let boot = boot("ledger-pair", &[&pair[..], &[class]].concat());
+        let cure = format!("raise --segment-bytes to at least {least}");
+        assert_refused(&boot, &["65536", "4194304", &cure]);
+    }
 }
 
-/// The control leg: the floor pair, a segment exactly one frame long, serves.
+/// The control leg: the least legal segment under the flush class, two frames
+/// and a block (ADR-0221 D3), serves.
 #[test]
-fn a_segment_of_one_staging_frame_serves() {
-    let boot = boot("floor", &["--segment-bytes", "4194304", "--log-staging-mib", "4"]);
+fn the_least_legal_segment_serves() {
+    let flush = ["--log-staging-mib", "4", "--barrier-class", "flush"];
+    let boot = boot("floor", &[&["--segment-bytes", "8392704"], &flush[..]].concat());
     assert_eq!(boot.outcome, Outcome::Served, "the floor pair did not serve: {boot:?}");
 }
 
@@ -161,9 +168,9 @@ fn a_segment_of_one_staging_frame_serves() {
 fn one_byte_below_the_floor_is_refused() {
     let boot = boot(
         "one-short",
-        &["--segment-bytes", "4194303", "--log-staging-mib", "4", "--barrier-class", "flush"],
+        &["--segment-bytes", "8392703", "--log-staging-mib", "4", "--barrier-class", "flush"],
     );
-    assert_refused(&boot, &["4194303", "4194304"]);
+    assert_refused(&boot, &["8392703", "8392704"]);
 }
 
 /// The same value under the fua class meets the alignment row first: an

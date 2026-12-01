@@ -46,7 +46,7 @@ use inf_log::{
 
 /// The first named namespace's id — the one `INF.NS CREATE` below gets.
 const HOT: NsId = NsId(inf_store::FIRST_NAMED_NS_ID);
-const SEGMENT_BYTES: &str = "4194304";
+const SEGMENT_BYTES: &str = "16777216";
 
 fn unique() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(0);

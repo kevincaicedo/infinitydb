@@ -459,6 +459,9 @@ pub struct NodeState {
     pub frame_waits_barrier: Cell<u64>,
     pub frame_waits_rotation: Cell<u64>,
     pub frame_waits_reorder: Cell<u64>,
+    /// Staged frames that found no segment and could make none, once per held
+    /// frame, cell scope: no legal log geometry holds one (ADR-0221 D3).
+    pub frame_waits_space: Cell<u64>,
     /// The fsync ledger's holds, cell scope, once per held frame: a frame
     /// held for the rotation's unfolded seal, and one held for a full ack
     /// map; and MAINTAIN ticks that skipped a prealloc or zero-fill barrier
@@ -494,6 +497,18 @@ pub struct NodeState {
     pub ckpt_walks_behind: Cell<u64>,
     /// ADR-0117: sections sealed for the section bound (cell scope).
     pub ckpt_bound_splits: Cell<u64>,
+    /// ADR-0221 D3: MAINTAIN slices that found a checkpoint due and no
+    /// place for its begin marker (cell scope).
+    pub ckpt_begins_unplaced: Cell<u64>,
+    /// ADR-0221 D3: attempts that began at an ended attempt's marker.
+    pub ckpt_marker_reuses: Cell<u64>,
+    /// The publication gate and the footer's sync (ADR-0221 D2, D6).
+    pub ckpt_end_syncs: Cell<u64>,
+    pub ckpt_end_sync_ns_sum: Cell<u64>,
+    pub ckpt_gate_waits: Cell<u64>,
+    pub ckpt_gate_wait_ns_max: Cell<u64>,
+    pub ckpt_gate_wait_ns_sum: Cell<u64>,
+    pub manifest_abandoned: Cell<u64>,
     pub ckpts_aborted: Cell<u64>,
     pub ckpt_last_unix_ms: Cell<u64>,
     pub ckpt_last_begin_lsn: Cell<u64>,

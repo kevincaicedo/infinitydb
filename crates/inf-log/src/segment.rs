@@ -109,10 +109,15 @@ impl PoolWaitBound {
     /// The wait's expiry in bytes of the active segment. Exact: every
     /// `Direct` segment size is a multiple of `FRAME_ALIGN` (4 KiB).
     #[must_use]
-    pub fn bytes(self, segment_bytes: u32) -> u32 {
+    pub const fn bytes(self, segment_bytes: u32) -> u32 {
+        segment_bytes / self.divisor()
+    }
+
+    /// The segment is this many waits long.
+    pub(crate) const fn divisor(self) -> u32 {
         match self {
-            PoolWaitBound::Quarter => segment_bytes / 4,
-            PoolWaitBound::Eighth => segment_bytes / 8,
+            PoolWaitBound::Quarter => 4,
+            PoolWaitBound::Eighth => 8,
         }
     }
 }
@@ -231,6 +236,36 @@ impl SegmentConfig {
         recycle_slots: DEFAULT_RECYCLE_SLOTS,
         prealloc: PreallocPolicy::DEFAULT,
     };
+
+    /// `W`: the bytes of the active segment past which this rotor never
+    /// waits for its pool (ADR-0221 D3). The policy's bound where a wait
+    /// can start at all (`Direct`, recycling on, no time seal), else 0.
+    /// The one reading of the bound: the wait's start, its expiry and row
+    /// 5 of [`LogGeometry::new`] take it here, so a wait never outlasts
+    /// the room the geometry left for it.
+    #[must_use]
+    pub const fn pool_wait_bytes(self) -> u32 {
+        match self.pool_wait() {
+            Some(bound) => bound.bytes(self.segment_bytes),
+            None => 0,
+        }
+    }
+
+    /// The bound a pool wait runs to, where one can start at all.
+    pub(crate) const fn pool_wait(self) -> Option<PoolWaitBound> {
+        match (self.prealloc, self.io_mode) {
+            (PreallocPolicy::WaitForPool { bound }, SegmentIoMode::Direct)
+                if self.recycle_slots > 0 && self.seal_after_ms.is_none() =>
+            {
+                Some(bound)
+            }
+            (
+                PreallocPolicy::WaitForPool { .. },
+                SegmentIoMode::Direct | SegmentIoMode::Buffered,
+            )
+            | (PreallocPolicy::Immediate, SegmentIoMode::Direct | SegmentIoMode::Buffered) => None,
+        }
+    }
 }
 
 /// Non-recoverable fsync failure (§8.4, the fsyncgate rule): once an
@@ -366,7 +401,7 @@ impl FrameSlot {
 /// (`StagingRing::stage`); the ring and the rotor are built from one
 /// geometry, by construction and not by type (the server builds a cell's
 /// rotor and its ring from one configuration); and that geometry holds a
-/// segment of at least the largest frame its capacity seals under the
+/// segment of at least two of the largest frame its capacity seals under the
 /// configured mode (`LogGeometry::new`, row 5), so no sealed frame reaches
 /// the other branch.
 /// Release, not debug: a frame reserved past the preallocation is written
@@ -699,7 +734,11 @@ pub struct SegmentRotor<F: SegmentFs> {
     /// The recycle pool (ADR-0090 D1): at most `cfg.recycle_slots`
     /// covered, pre-zeroed sealed segments awaiting reuse, FIFO.
     pool: Vec<PooledSegment>,
-    space_exhausted: bool,
+    /// The segment whose creation was last refused for space, by MAINTAIN's
+    /// or a rotation's, until one of that id is made by either: the one state
+    /// behind [`space_exhausted`](Self::space_exhausted). So no frame was
+    /// written under its name, and a file there is the refused creation's own.
+    refused: Option<SegmentId>,
     /// The log life frames appended through this rotor belong to
     /// (ADR-0031 D5): 1 on fresh logs; recovery derives max-observed + 1
     /// and stamps it via [`set_resume_epoch`](Self::set_resume_epoch).
@@ -736,7 +775,7 @@ impl<F: SegmentFs> SegmentRotor<F> {
         let cfg = geometry.segment();
         let id = SegmentId(0);
         let file = create_prealloc(&fs, &log_dir, id, &cfg)?;
-        let active = activate(id, file, 0, cfg.io_mode)?;
+        let active = activate(id, file, 0, cfg.io_mode, cfg.segment_bytes)?;
         Ok(SegmentRotor {
             fs,
             log_dir,
@@ -746,7 +785,7 @@ impl<F: SegmentFs> SegmentRotor<F> {
             prealloc: Prealloc::Immediate,
             sealed: Vec::new(),
             pool: Vec::new(),
-            space_exhausted: false,
+            refused: None,
             resume_epoch: 1,
             stats: RotorStats::default(),
         })
@@ -771,7 +810,7 @@ impl<F: SegmentFs> SegmentRotor<F> {
         let cfg = geometry.segment();
         let id = SegmentId(0);
         let file = create_prealloc_deferred(&fs, &log_dir, id, &cfg)?;
-        let active = activate(id, file, 0, cfg.io_mode)?;
+        let active = activate(id, file, 0, cfg.io_mode, cfg.segment_bytes)?;
         Ok(SegmentRotor {
             fs,
             log_dir,
@@ -781,7 +820,7 @@ impl<F: SegmentFs> SegmentRotor<F> {
             prealloc: Prealloc::Immediate,
             sealed: Vec::new(),
             pool: Vec::new(),
-            space_exhausted: false,
+            refused: None,
             resume_epoch: 1,
             stats: RotorStats::default(),
         })
@@ -847,7 +886,7 @@ impl<F: SegmentFs> SegmentRotor<F> {
         let file = fs
             .open_segment_append(&path, tail_mode)
             .map_err(|source| LogError::Io { segment: tail, source })?;
-        let active = activate(tail, file, tail_offset, tail_mode)?;
+        let active = activate(tail, file, tail_offset, tail_mode, cfg.segment_bytes)?;
         // Sealed segments of an earlier life: never recycling candidates
         // (whether their bytes were all written is not known here, and
         // the pool refills from this life's seals within one checkpoint
@@ -870,7 +909,7 @@ impl<F: SegmentFs> SegmentRotor<F> {
             prealloc: Prealloc::Immediate,
             sealed,
             pool: Vec::new(),
-            space_exhausted: false,
+            refused: None,
             resume_epoch: 1,
             stats,
         })
@@ -1074,15 +1113,9 @@ impl<F: SegmentFs> SegmentRotor<F> {
         let mut barrier = None;
         match created {
             Ok(mut file) => {
-                if deferred {
-                    let dir = self
-                        .fs
-                        .open_dir(&self.log_dir)
-                        .map_err(|source| LogError::Io { segment: id, source })?;
-                    barrier = Some(PreallocBarrier { segment: id, dir });
-                }
                 let io_mode = self.cfg.io_mode;
-                let mut state = next_state(&file, id, io_mode)?;
+                let mut state;
+                (barrier, state) = self.adopt(id, &file, recycled_from.is_none(), deferred)?;
                 let mut fill = FillSource::Zeros;
                 if let Some(old) = recycled_from {
                     // Read, never assumed (ADR-0086 D4): a pooled file
@@ -1112,12 +1145,12 @@ impl<F: SegmentFs> SegmentRotor<F> {
                 };
                 self.next = Some(NextSegment { id, file, io_mode, state, fill_origin, fill });
                 self.stats.preallocs += 1;
-                self.space_exhausted = false;
+                self.refused = None;
                 report.preallocated = Some(id);
             }
             Err(LogError::NoSpace { .. }) => {
                 self.stats.prealloc_failures += 1;
-                self.space_exhausted = true;
+                self.refused = Some(id);
                 report.prealloc_failed = true;
             }
             Err(other) => return Err(other),
@@ -1233,21 +1266,16 @@ impl<F: SegmentFs> SegmentRotor<F> {
     /// 0) and a recovered cell's first generation (earlier lives' seals
     /// carry `prezeroed: false`) preallocate at once.
     fn wait_eligible(&self) -> bool {
-        let PreallocPolicy::WaitForPool { bound } = self.cfg.prealloc else { return false };
-        self.cfg.recycle_slots > 0
-            && self.cfg.io_mode == SegmentIoMode::Direct
-            && self.cfg.seal_after_ms.is_none()
-            && self.active.prezeroed
+        self.active.prezeroed
             && self.stats.rotations >= 1
             && self.sealed.iter().any(|meta| meta.prezeroed)
             && self.pool.is_empty()
-            && self.active.written < bound.bytes(self.cfg.segment_bytes)
+            && self.active.written < self.cfg.pool_wait_bytes()
     }
 
     /// The wait's bound is reached (only asked while waiting).
     fn wait_expired(&self) -> bool {
-        let PreallocPolicy::WaitForPool { bound } = self.cfg.prealloc else { return true };
-        self.active.written >= bound.bytes(self.cfg.segment_bytes)
+        self.active.written >= self.cfg.pool_wait_bytes()
     }
 
     /// A wait ended here: record how deep into the segment it ran.
@@ -1256,12 +1284,55 @@ impl<F: SegmentFs> SegmentRotor<F> {
             self.stats.recycle_wait_active_bytes_max.max(u64::from(self.active.written));
     }
 
+    /// A fresh file for `id`. A taken name is removed and asked once more
+    /// where this rotor's own creation of it was refused: that one may have
+    /// made the name before the step that failed. A name nobody refused is
+    /// someone else's, so it is an error with the file left as it is. The
+    /// removal's refusal for space is the creation's.
     fn create_next(&self, id: SegmentId, deferred: bool) -> Result<F::File, LogError> {
-        if deferred {
-            create_prealloc_deferred(&self.fs, &self.log_dir, id, &self.cfg)
-        } else {
-            create_prealloc(&self.fs, &self.log_dir, id, &self.cfg)
+        let create = || {
+            if deferred {
+                create_prealloc_deferred(&self.fs, &self.log_dir, id, &self.cfg)
+            } else {
+                create_prealloc(&self.fs, &self.log_dir, id, &self.cfg)
+            }
+        };
+        match create() {
+            Err(LogError::Io { source, .. })
+                if source.kind() == io::ErrorKind::AlreadyExists && self.refused == Some(id) =>
+            {
+                self.fs
+                    .remove_file(&self.log_dir.join(segment_file_name(id)))
+                    .map_err(|source| creation_refused(id, source))?;
+                create()
+            }
+            created => created,
         }
+    }
+
+    /// What the file made under `id`'s name needs to be the next segment: the
+    /// log directory's handle on the reactor tier, whose barrier makes the
+    /// name durable, and where the file starts. Refused either, a `fresh` name
+    /// is taken back, so that its next creation finds it free; a recycled
+    /// one's rename stands, as the pool has let the file go.
+    fn adopt(
+        &self,
+        id: SegmentId,
+        file: &F::File,
+        fresh: bool,
+        deferred: bool,
+    ) -> Result<Adopted<F::File>, LogError> {
+        let adopted = || {
+            let opened = deferred.then(|| self.fs.open_dir(&self.log_dir)).transpose();
+            let dir = opened.map_err(|source| LogError::Io { segment: id, source })?;
+            let state = next_state(file, id, self.cfg.io_mode)?;
+            Ok((dir.map(|dir| PreallocBarrier { segment: id, dir }), state))
+        };
+        let adopted = adopted();
+        if adopted.is_err() && fresh {
+            let _ = self.fs.remove_file(&self.log_dir.join(segment_file_name(id)));
+        }
+        adopted
     }
 
     /// ADR-0090 D1 / A14: take the oldest pooled segment as `id` — open
@@ -1303,7 +1374,17 @@ impl<F: SegmentFs> SegmentRotor<F> {
     /// *before* the active segment fills (M2-S02 ENOSPC discipline).
     #[must_use]
     pub fn space_exhausted(&self) -> bool {
-        self.space_exhausted
+        self.refused.is_some()
+    }
+
+    /// Whether a frame of `frame_len` (unpadded) bytes has a segment: the
+    /// next one is in hand, or the active one has room for it. Past the
+    /// exhaustion row 5 of the geometry keeps a block for the frame of a
+    /// checkpoint's begin marker, which asks this in the place of the
+    /// space's verdict (ADR-0221 D3).
+    #[must_use]
+    pub fn frame_has_segment(&self, frame_len: u32) -> bool {
+        self.next.is_some() || self.fits(frame_len)
     }
 
     /// Reserve space for one frame of `frame_len` (unpadded) bytes,
@@ -1506,10 +1587,15 @@ impl<F: SegmentFs> SegmentRotor<F> {
     /// by the caller (FLUSH class until the next upgrade).
     fn inline_prealloc(&mut self) -> Result<NextSegment<F::File>, LogError> {
         let id = self.active.id.next();
-        let file = create_prealloc(&self.fs, &self.log_dir, id, &self.cfg)?;
+        let created = self.create_next(id, false);
+        if matches!(created, Err(LogError::NoSpace { .. })) {
+            self.refused = Some(id);
+        }
+        let file = created?;
         self.stats.inline_preallocs += 1;
         let io_mode = self.cfg.io_mode;
-        let state = next_state(&file, id, io_mode)?;
+        let (_, state) = self.adopt(id, &file, true, false)?;
+        self.refused = None;
         Ok(NextSegment { id, file, io_mode, state, fill_origin: 0, fill: FillSource::Zeros })
     }
 
@@ -1695,7 +1781,7 @@ impl<F: SegmentFs> SegmentRotor<F> {
     /// rotor in `Direct` mode, the segment pre-zeroed when sealed, a
     /// slot free — or the **caller** owns the unlink (the pre-S39b
     /// contract). On the reactor tier the unlink is delegated to the
-    /// control thread (ADR-0017): freeing a segment's pages is O(size)
+    /// control thread (ADR-0221 D16): freeing a segment's pages is O(size)
     /// in the kernel, a measured multi-ms loop stall when done in
     /// MAINTAIN. No dir-fsync follows the unlink: a power cut may
     /// resurrect the file, but it stays below the durable manifest's
@@ -1767,6 +1853,9 @@ pub struct PreallocBarrier<File> {
     pub dir: File,
 }
 
+/// The barrier a next segment's name owes, and where its file starts.
+type Adopted<File> = (Option<PreallocBarrier<File>>, NextState);
+
 /// Unsynced prealloc for the reactor tier (M2.5-S01): no file sync, no
 /// dir sync — see [`SegmentRotor::maintain_deferred`].
 fn create_prealloc_deferred<F: SegmentFs>(
@@ -1783,13 +1872,16 @@ fn create_prealloc_deferred<F: SegmentFs>(
         SegmentIoMode::Buffered => fs.create_segment_unsynced(&path, u64::from(cfg.segment_bytes)),
         SegmentIoMode::Direct => fs.create_segment_direct(&path, u64::from(cfg.segment_bytes)),
     };
-    created.map_err(|source| {
-        if crate::fs::is_storage_exhausted(&source) {
-            LogError::NoSpace { segment: id }
-        } else {
-            LogError::Io { segment: id, source }
-        }
-    })
+    created.map_err(|source| creation_refused(id, source))
+}
+
+/// A refused step of `segment`'s creation: for space, or for anything else.
+fn creation_refused(segment: SegmentId, source: io::Error) -> LogError {
+    if crate::fs::is_storage_exhausted(&source) {
+        LogError::NoSpace { segment }
+    } else {
+        LogError::Io { segment, source }
+    }
 }
 
 /// The zero-fill pacing bound (ADR-0086 D4, ADR-0090 A8): the cursor may
@@ -1830,17 +1922,23 @@ fn next_state<File: SegmentFile>(
 }
 
 /// Build the active-segment record, reading the pre-zeroed fact from the
-/// file (ADR-0086 D4 — never assumed).
+/// file (ADR-0086 D4 — never assumed): storage behind every byte the segment
+/// may take. A file of an earlier boot's smaller segment ends short of them,
+/// and a frame past its end has no allocation to write through.
 fn activate<File: SegmentFile>(
     id: SegmentId,
     file: File,
     written: u32,
     io_mode: SegmentIoMode,
+    segment_bytes: u32,
 ) -> Result<ActiveSegment<File>, LogError> {
+    let allocated = || -> std::io::Result<bool> {
+        Ok(file.file_size()? >= u64::from(segment_bytes) && file.fully_allocated()?)
+    };
     let prezeroed = match io_mode {
         SegmentIoMode::Buffered => false,
         SegmentIoMode::Direct => {
-            file.fully_allocated().map_err(|source| LogError::Io { segment: id, source })?
+            allocated().map_err(|source| LogError::Io { segment: id, source })?
         }
     };
     Ok(ActiveSegment { id, file, written, first_append_at_ms: None, io_mode, prezeroed })
@@ -1863,13 +1961,7 @@ fn create_prealloc<F: SegmentFs>(
         SegmentIoMode::Buffered => fs.create_segment(&path, u64::from(cfg.segment_bytes)),
         SegmentIoMode::Direct => fs.create_segment_direct(&path, u64::from(cfg.segment_bytes)),
     };
-    let file = created.map_err(|source| {
-        if crate::fs::is_storage_exhausted(&source) {
-            LogError::NoSpace { segment: id }
-        } else {
-            LogError::Io { segment: id, source }
-        }
-    })?;
+    let file = created.map_err(|source| creation_refused(id, source))?;
     // The segment must exist durably before anything refers to it: sync
     // the directory entry now (M2-S16 `dir_fsync_fail`).
     sync_log_dir(fs, log_dir, id)?;

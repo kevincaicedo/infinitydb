@@ -218,8 +218,8 @@ pub struct Index<M: SlotMode = MemoryMode> {
 }
 
 /// A position inside one home group's probe chain — the checkpoint
-/// walk's in-chain resume (ADR-0117 D2, amending ADR-0016 D2's
-/// group-only cursor). Exact across removals (slots never move; `remove`
+/// walk's in-chain resume (ADR-0117 D2), beside the group cursor of
+/// ADR-0221 D8. Exact across removals (slots never move; `remove`
 /// writes EMPTY only into groups that already hold one, so no chain
 /// shortens under it) and across inserts (a filled slot behind the
 /// position is a mid-walk write the log tail covers); void across a
@@ -239,7 +239,7 @@ pub struct ChainPos {
 }
 
 /// The checkpoint walk's resumable position over one index: a home-group
-/// cursor (reverse-binary order, ADR-0016 D2) plus an optional in-chain
+/// cursor (reverse-binary order, ADR-0221 D8) plus an optional in-chain
 /// resume inside that group (ADR-0117 D2). `START` names the beginning;
 /// a completed walk hands `START` back.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

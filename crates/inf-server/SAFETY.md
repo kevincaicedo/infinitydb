@@ -30,7 +30,7 @@ the staging design). Verified by: the S05/S06 integration harness
 (`inf-log/tests/`) exercising the identical custody chain, the M2-S08
 durable e2e tests, and byte-identical replay assertions.
 
-## `src/log_bytes.rs` — `ckpt_block` (M2-S10, ADR-0016 D4)
+## `src/log_bytes.rs` — `ckpt_block` (M2-S10, ADR-0221 D10)
 
 Second `unsafe` block, same contract class: `StableBytes::new` over a
 sealed checkpoint block (`IckStream` header/section/footer) for a driver

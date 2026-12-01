@@ -54,7 +54,7 @@ impl CellStore {
         }
     }
 
-    /// The fuzzy-checkpoint walk (M2-S10, ADR-0016 D2): the same
+    /// The fuzzy-checkpoint walk (M2-S10, ADR-0221 D8): the same
     /// resize-stable home-group enumeration as [`scan`](Self::scan), but
     /// emitting each live entry's post-image `(key, value, expire_at_ms)`
     /// instead of the key — expiry deadline in *internal* ms (the caller

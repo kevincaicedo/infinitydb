@@ -53,8 +53,16 @@ def slot(path):
     return path.startswith("inf_foundation::bounded::")
 
 
+# ADR-0221 D5: the two writes of a MANIFEST.
+MANIFEST_WRITES = {"inf_log::manifest_envelope", "inf_log::write_manifest"}
+
+
+def manifest(path):
+    return path in MANIFEST_WRITES
+
+
 def listing(path):
-    return path.startswith("inf_log::")
+    return path.startswith("inf_log::") and not manifest(path)
 
 
 # ADR-0209 D3, A1.2: every `std::env` entry, and libc's environment spellings
@@ -97,9 +105,11 @@ for key in ("disallowed-methods", "disallowed-types", "await-holding-invalid-typ
 # each lands with its own plant (the lint-scopes gate requires the entry for
 # every public type of `bounded` with a lifetime parameter). A whole
 # directory listing is an `inf_log::` method of its own family (ADR-0202 D7),
-# and a start of the entry meter an `EntryMeter` method of its (ADR-0217 D6).
+# a write of a MANIFEST one of another (ADR-0221 D5), and a start of the entry
+# meter an `EntryMeter` method of its (ADR-0217 D6).
 CENSUS = (("disallowed-methods", "disallowed_methods", filesystem, "filesystem", 37),
           ("disallowed-methods", "disallowed_methods", listing, "listing", 3),
+          ("disallowed-methods", "disallowed_methods", manifest, "manifest", 2),
           ("disallowed-methods", "disallowed_methods", environment, "environment", 12),
           ("disallowed-methods", "disallowed_methods", meter, "entry meter", 4),
           ("disallowed-types", "disallowed_types", filesystem, "filesystem", 5),
@@ -181,10 +191,10 @@ for at, codes in sorted(seen.items()):
         errors.append(f"{at}: unmarked diagnostic {sorted(codes)}")
 # nine decoder/enum, 41 stable APIs, two alias/UFCS bypasses, 11 containers,
 # 11 slot types across an await, three discarded publishes, three whole
-# listings, eight std::env functions and two of their bypasses, three entry
-# meter starts
-if len(plants) < 93:
-    errors.append(f"{len(plants)} plants; expected at least 93")
+# listings, two writes of a MANIFEST, eight std::env functions and two of their
+# bypasses, three entry meter starts
+if len(plants) < 95:
+    errors.append(f"{len(plants)} plants; expected at least 95")
 if messages == 0:
     errors.append("clippy produced no diagnostics; the probe did not run")
 
@@ -256,8 +266,8 @@ if errors:
         print(f"lint-scopes probe: {disclosed[2:]}")
     sys.exit(1)
 print(f"lint-scopes probe OK: {len(plants)} exact lint/path plants, "
-      f"{len(controls)} clean controls; 36 stable filesystem methods, three whole listings, three "
-      "entry meter starts (scratch resolved-only), eight "
+      f"{len(controls)} clean controls; 36 stable filesystem methods, three whole listings, two "
+      "MANIFEST writes, three entry meter starts (scratch resolved-only), eight "
       f"std::env functions (four libc environment entries resolved-only), five filesystem types, "
       f"three containers and 11 slot types across an await covered{disclosed}")
 print("lint-scopes unstable probe OK: 1/1 pinned-stable refusal (E0658 fs_set_times); "

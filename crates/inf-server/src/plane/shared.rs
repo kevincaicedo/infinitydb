@@ -589,6 +589,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
                 // parks this apply on the origin's FIFO pump; nothing was
                 // executed or staged, so the retry re-enters here whole.
                 DurableAdmission::Park => return NsApplyOutcome::Park,
+                // Canary: a refusal for space is not heard where the fabric
+                // takes the write.
+                DurableAdmission::Refuse(crate::durable::LOG_SPACE_ERROR)
+                    if cfg!(inf_canary_log_fabric_ignores_refusal) => {}
                 DurableAdmission::Refuse(refusal) => {
                     RespWriter::new(out, proto).error(refusal);
                     return NsApplyOutcome::Reply;
@@ -699,47 +703,59 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         if cell.failed {
             return DurableAdmission::Refuse("ERR durable plane failed (fail-stop)");
         }
-        if cell.space_exhausted() {
-            return DurableAdmission::Refuse(
-                "ERR durable write refused: log storage exhausted (NOSPACE)",
-            );
-        }
         drop(durable);
         let est = self.estimate_effect_bytes(ns, meta, argv);
         let durable = self.durable.borrow();
         let cell = durable.as_ref().expect("checked above");
-        let record_max = cell.staging.max_record_len() as usize;
-        if !cell.would_fit(est) {
-            // `would_fit(est)` can never pass when `est > record_max`:
-            // parking is then a livelock, not backpressure (the M2-S08
-            // up-front bound check `staging.rs` demands — ADR-0083 D2).
-            if est > record_max {
-                #[cfg(feature = "doc")]
-                if crate::json::is_json_write(meta.id) {
-                    // The doc estimate is ×4-conservative; the exact
-                    // late checks (`json.rs` record-max/budget) govern
-                    // with real encoded bytes — admit to execution.
-                    let (budget, record_max) = cell.staging_limits();
-                    self.node.doc_log_admission.set(Some(DocLogAdmission { budget, record_max }));
-                    return DurableAdmission::Admit;
-                }
-                self.node.log_admission_oversized.set(self.node.log_admission_oversized.get() + 1);
-                return DurableAdmission::Refuse(crate::durable::STAGING_OVERSIZED_ERROR);
-            }
-            return DurableAdmission::Park;
-        }
+        let admission = cell.admit(est);
         #[cfg(feature = "doc")]
         if crate::json::is_json_write(meta.id) {
-            let (budget, record_max) = cell.staging_limits();
-            self.node.doc_log_admission.set(Some(DocLogAdmission { budget, record_max }));
+            let verdict = self.settle_admission(doc_admission(cell, admission));
+            if let DurableAdmission::Admit = verdict {
+                let (budget, record_max) = cell.staging_limits();
+                self.node.doc_log_admission.set(Some(DocLogAdmission { budget, record_max }));
+            }
+            return verdict;
         }
-        DurableAdmission::Admit
+        self.settle_admission(admission)
+    }
+
+    /// What the log's answer makes of a durable writer, the plain arm's and
+    /// the tiered arms' alike (ADR-0083 D1, D2, ADR-0221 D3): only a full
+    /// ring parks, because only a frame's release cures it.
+    pub(super) fn settle_admission(&self, admission: LogAdmission) -> DurableAdmission {
+        match admission {
+            LogAdmission::Fits => DurableAdmission::Admit,
+            LogAdmission::Full => DurableAdmission::Park,
+            LogAdmission::NoSpace => DurableAdmission::Refuse(crate::durable::LOG_SPACE_ERROR),
+            LogAdmission::Oversized => DurableAdmission::Refuse(self.refuse_oversized()),
+        }
+    }
+
+    /// The refusal of a write no empty ring holds, counted.
+    pub(super) fn refuse_oversized(&self) -> &'static str {
+        self.node.log_admission_oversized.set(self.node.log_admission_oversized.get() + 1);
+        crate::durable::STAGING_OVERSIZED_ERROR
+    }
+}
+
+/// A document write's answer. Its estimate is four times conservative, so one
+/// above an empty ring goes on to the exact late checks (`json.rs`, the
+/// record's and the budget's with the real encoded bytes); those read the
+/// ring alone, so the space is judged here, for no bytes.
+#[cfg(feature = "doc")]
+fn doc_admission<F: SegmentFs>(cell: &DurableCell<F>, admission: LogAdmission) -> LogAdmission {
+    match admission {
+        // Canary: a document above the ring's estimate skips the space.
+        LogAdmission::Oversized if cfg!(inf_canary_log_doc_skips_space) => LogAdmission::Fits,
+        LogAdmission::Oversized => cell.admit(0),
+        LogAdmission::Full | LogAdmission::NoSpace | LogAdmission::Fits => admission,
     }
 }
 
 /// One durable-admission verdict (M4.5-S27, ADR-0083): `Park` is
 /// backpressure a drain will cure (wake on `drained`); `Refuse` is a
-/// typed condition no retry can cure and goes to the client.
+/// typed condition no drain can cure and goes to the client.
 pub(super) enum DurableAdmission {
     Admit,
     Park,

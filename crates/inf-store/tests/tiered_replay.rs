@@ -16,6 +16,10 @@
 //! share the operation list and the record codec with the product,
 //! nothing else.
 #![allow(
+    clippy::disallowed_methods,
+    reason = "test target: its fixtures' own MANIFEST (ADR-0221 D5)"
+)]
+#![allow(
     clippy::disallowed_types,
     reason = "test target: std containers in test code, outside cell code (ADR-0163 D2)"
 )]

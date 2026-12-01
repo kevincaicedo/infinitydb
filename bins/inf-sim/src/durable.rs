@@ -17,7 +17,7 @@
 //!
 //! The control plane runs **detached** (ADR-0021 D2): the harness drains
 //! catalog swaps + delegated unlinks inline each scheduler step, so DDL
-//! acks, checkpoint epochs, truncation, and the ADR-0017 unlink
+//! acks, checkpoint epochs, truncation, and the ADR-0221 D16 unlink
 //! resurrection cases all happen inside the deterministic loop.
 
 use crate::driver::Violations;
@@ -58,6 +58,9 @@ use crate::resp::reply_len;
 
 mod audit;
 #[cfg(test)]
+mod ckpt_gate;
+mod commit;
+#[cfg(test)]
 mod idle;
 #[cfg(test)]
 mod lastsave;
@@ -67,12 +70,15 @@ mod marks;
 mod mget_audit;
 #[cfg(test)]
 mod park;
+#[cfg(test)]
+mod pool_wait;
 mod run;
 mod stop_tick;
 mod tier_budget;
 mod timers;
 #[cfg(test)]
 mod watermark;
+mod wedge_class;
 pub use ledger_wedge::{LedgerWedgeLeg, LedgerWedgeReport};
 pub(crate) use mget_audit::{
     DOCUMENT_REPLY_BUDGET_BYTES, MgetTally, audit_report, next_audit_command, with_reply_budget,
@@ -85,6 +91,7 @@ pub use tier_budget::{
     TierBudgetValues,
 };
 pub use timers::{TimersReport, WakeLeg, WakeReport};
+pub use wedge_class::{WedgeClass, WedgeClassFold};
 
 pub(crate) use audit::survival_audit;
 use audit::{
@@ -217,10 +224,11 @@ pub struct DurableScenario {
     /// is above the class cap plus the pool — issued only by an overrun.
     /// `None` everywhere else: every other trace stays byte-identical.
     pub ckpt_overrun: Option<CkptOverrunArm>,
-    /// The reorder-window oracle (ADR-0087 D2 as amended): the scenario
-    /// wedges plain writes, so the cut must find the window engaged
-    /// (`frame_waits_reorder ≥ 1` on some cell) — a sweep whose window
-    /// never filled proves nothing about the bound — while the ledger's
+    /// The reorder-window oracle (ADR-0087 D2): the scenario wedges plain
+    /// writes, so the cut must find what held the frames behind one: the
+    /// window (`frame_waits_reorder ≥ 1` on some cell), or, where none
+    /// filled, a checkpoint footer's sync ([`WedgeClass`]) — a seed of
+    /// neither proves nothing about the bound — while the ledger's
     /// release assert and the m2 durability oracle hold as they are.
     pub reorder_oracle: bool,
     /// The checkpoint direct-write refusal (ADR-0088 D3 as amended):
@@ -514,6 +522,9 @@ impl LogOracle {
     }
 }
 
+/// How much later than its draw a wedged plain write lands.
+const WEDGE_NS: u64 = 150_000_000;
+
 /// The S14 reference stall device: ~120 µs base (warm NVMe fdatasync),
 /// 3% heavy tail up to 8× base, and a 50–90 ms stall episode roughly
 /// every 1.5 sim-seconds — 1–3 episodes land inside a durable run's
@@ -775,13 +786,14 @@ impl DurableScenario {
             scenario.clean_stop = true;
             scenario.double_cut = false;
             scenario.cells = 4;
-            scenario.segment_bytes = 64 << 10;
-            scenario.ckpt_interval_bytes = 32 << 10;
-            scenario.ops_per_writer = 300;
-            // Frames of one to four blocks (four `always` writers batch
-            // at most ~48 KiB, under the 64 KiB segment): the last
-            // residue frame's body spans several aligned offsets, so a
-            // stop's data end lands inside one on a fair share of boots.
+            scenario.segment_bytes = 96 << 10;
+            scenario.ckpt_interval_bytes = 48 << 10;
+            scenario.ops_per_writer = 450;
+            // Frames of one to eight blocks (the ring beside these segments
+            // is 32 KiB at least): the last residue frame's body spans
+            // several aligned offsets, so a stop's data end lands inside one
+            // on a fair share of boots. A 64 KiB segment leaves a ring of 20
+            // KiB, where an everysec write of 12 KB parks behind the device.
             scenario.value_pad_max = 12_000;
         }
         scenario
@@ -814,13 +826,16 @@ impl DurableScenario {
     /// behind it land in 8 µs, so the completion ledger's reorder window
     /// fills within ~16 iterations and the next frame holds for the rest
     /// of the wedge. Before the bound the queue grew by one frame per
-    /// iteration for the whole wedge (the review of `2cb6074`). The
-    /// oracle asserts the window engaged; the ledger release-asserts the
+    /// iteration for the whole wedge. The oracle asserts the window
+    /// engaged, or that a checkpoint footer's sync held the frame behind
+    /// the wedge instead ([`WedgeClass`]); the ledger release-asserts the
     /// bound; the m2 durability oracle is unchanged. **`everysec`-only
     /// writers**: the window is reachable only across barrier-less
-    /// frames — a due `always` record behind a late write already holds
-    /// the frame at the barrier `Wait` (D3), which `m2_durable` covers —
-    /// so the everysec tick is the one sync this shape sees. K = 2..=4
+    /// frames — a due record behind a late write holds the frame at the
+    /// barrier `Wait` (ADR-0087 D3), which `m2_durable` covers for
+    /// `always` — so this shape sees the everysec tick's sync and, on
+    /// aligned frames, whose padding reaches the checkpoint interval,
+    /// the footers' (ADR-0221 D2). K = 2..=4
     /// by seed (a K = 1 ring cannot reorder: the wedged write holds the
     /// only slot), both segment classes by seed parity as in `m2_durable`,
     /// on 256 KiB segments (below).
@@ -829,7 +844,7 @@ impl DurableScenario {
         let mut scenario = DurableScenario::m2_durable(seed);
         let mut stall = m2_stall_config();
         stall.wedge_every_writes = 40;
-        stall.wedge_ns = 150_000_000;
+        stall.wedge_ns = WEDGE_NS;
         // Plant: no wedge, so the frame queue never fills and the
         // scenario's engagement reads it.
         #[cfg(inf_canary_reorder_wedge_zero)]
@@ -1014,6 +1029,11 @@ impl DurableScenario {
         // barrier orders, checkpoints on — the sidecar-commit arm needs
         // a published checkpoint before the lifted tail).
         scenario.lift_regime = seed % 4 == 2;
+        // The lift regime's documents reach 6 KiB, past the 4 KiB ring a
+        // 16 KiB `Direct` segment holds (ADR-0221 D3).
+        if scenario.lift_regime {
+            scenario.segment_bytes = 32 << 10;
+        }
         scenario
     }
 
@@ -1345,9 +1365,20 @@ pub struct DurableReport {
     pub frames_in_flight_max: u64,
     pub frame_waits_barrier: u64,
     pub frame_waits_rotation: u64,
+    pub frame_waits_space: u64,
+    /// Checkpoint commits the observer judged, staged lists it judged, and
+    /// footers it read pushed ahead of the durable log: the commit oracle's
+    /// engagement.
+    pub ckpt_commits_judged: u64,
+    pub ckpt_stagings_judged: u64,
+    pub ckpt_footers_past_durable: u64,
     /// Reorder-window hold episodes (ADR-0087 D2 as amended), scraped at
     /// the cut — the `m2-reorder-window` oracle's observable.
     pub frame_waits_reorder: u64,
+    /// Frames a checkpoint footer's sync held behind a wedged write, and what
+    /// held the seed's frames (`m2-reorder-window`, at the cut).
+    pub footer_wedge_holds: u64,
+    pub wedge_class: Option<WedgeClass>,
     /// The fsync ledger's holds and skips, scraped at the cut and summed
     /// over the cells: frames held for the rotation's unfolded seal, frames
     /// held for a full ack map, and prealloc or zero-fill barriers skipped
@@ -2115,21 +2146,11 @@ pub(crate) struct Node {
     pub(crate) hold_retire: u64,
 }
 
-/// One cell's durable configuration for `scenario` (every cell of a node
-/// gets the same one).
-///
-/// The staging ring is `min(4 MiB, segment_bytes)` per buffer, so every
-/// frame it can seal fits one of the scenario's segments (the harness rule,
-/// ADR-0191). A scenario's pair is harness data: a wrong literal fails the
-/// run here, at construction, never as a stop while serving.
-fn durable_config(
-    scenario: &DurableScenario,
-    data_dir: &std::path::Path,
-) -> inf_server::DurableConfig {
-    let staging = inf_server::StagingConfig {
-        capacity_bytes: scenario.segment_bytes.min(inf_log::DEFAULT_STAGING_BYTES),
-        frames_in_flight: scenario.frames_in_flight,
-    };
+/// A scenario's log: its segments, and the largest ring they hold beside the
+/// pool wait and a block, at most 4 MiB per buffer (the harness rule, ADR-0221
+/// D3). A scenario's pair is harness data: a wrong literal fails the run here,
+/// at construction, never as a stop while serving.
+fn log_geometry(scenario: &DurableScenario) -> inf_server::LogGeometry {
     let segment = inf_server::SegmentConfig {
         segment_bytes: scenario.segment_bytes,
         io_mode: scenario.io_mode,
@@ -2137,10 +2158,34 @@ fn durable_config(
         prealloc: scenario.prealloc,
         ..Default::default()
     };
+    // Canary: the pool-wait classes' ring is the segment itself, a pair the
+    // unchecked geometry alone builds.
+    let ring_bytes = if cfg!(inf_canary_log_geometry_unchecked) && scenario.recycle_oracle {
+        scenario.segment_bytes
+    } else {
+        inf_log::max_staging_capacity_bytes(segment)
+    };
+    let staging = inf_server::StagingConfig {
+        capacity_bytes: ring_bytes.min(inf_log::DEFAULT_STAGING_BYTES),
+        frames_in_flight: scenario.frames_in_flight,
+    };
+    inf_server::LogGeometry::new(staging, segment).expect("a scenario's log geometry")
+}
+
+/// The largest frame `scenario`'s ring seals, as it lies on a segment.
+fn largest_frame_bytes(scenario: &DurableScenario) -> u32 {
+    inf_log::max_sealed_frame_bytes(log_geometry(scenario).staging(), scenario.io_mode)
+}
+
+/// One cell's durable configuration for `scenario` (every cell of a node
+/// gets the same one).
+fn durable_config(
+    scenario: &DurableScenario,
+    data_dir: &std::path::Path,
+) -> inf_server::DurableConfig {
     inf_server::DurableConfig {
         data_dir: data_dir.to_path_buf(),
-        geometry: inf_server::LogGeometry::new(staging, segment)
-            .expect("a scenario's log geometry"),
+        geometry: log_geometry(scenario),
         ckpt: inf_server::CkptConfig {
             interval_bytes: scenario.ckpt_interval_bytes,
             stream_bytes_per_sec: scenario

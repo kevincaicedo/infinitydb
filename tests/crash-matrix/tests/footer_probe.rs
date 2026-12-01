@@ -3,6 +3,10 @@
 //! when a durable namespace the header names contributed no entry —
 //! the footer then lists fewer namespaces than the header, which used
 //! to defeat the probe into the dependent hop chain on every boot.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test target: its fixtures' own MANIFEST (ADR-0221 D5)"
+)]
 
 use std::path::{Path, PathBuf};
 

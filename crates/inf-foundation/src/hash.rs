@@ -12,7 +12,7 @@
 //! directory (ADR-0094 D2), never a constant in this crate.
 //!
 //! [`hash64`] stays for inputs the engine itself produces — the `.ick`
-//! checkpoint digest chain (ADR-0016), the keyspace determinism digest,
+//! checkpoint digest chain (ADR-0221 D12), the keyspace determinism digest,
 //! the simulated filesystem's path digest. Its fold has a known
 //! seed-independent weakness (a block whose even word equals `P1`
 //! zeroes the running state — the wyhash "zero multiplier"), which is
