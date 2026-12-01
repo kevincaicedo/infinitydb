@@ -443,13 +443,18 @@ jobs:
           test "$code" = 1
           grep -q 'the data directory is on overlayfs' <<<"$said"
           docker run -d --name durable-volume -v infinitydb-data:/data "${node[@]}"
+          # "listening on" is said before the cells have recovered: the node
+          # serves once a client of it is answered, from inside the container.
+          ask='exec 3<>"/dev/tcp/127.0.0.1/6379"; printf "*1\r\n\$6\r\nDBSIZE\r\n" >&3; read -r -t 5 said <&3; echo "$said"'
           for i in $(seq 1 100); do
-            said=$(docker logs durable-volume 2>&1)
-            if grep -q 'listening on' <<<"$said"; then break; fi
+            reply=$(docker exec durable-volume timeout 5 bash -c "$ask" 2>/dev/null || true)
+            if [[ $reply == :* ]]; then break; fi
             sleep 0.2
           done
-          echo "$said"
-          grep -q 'listening on' <<<"$said"
+          docker logs durable-volume
+          echo "DBSIZE: $reply"
+          [[ $reply == :* ]]
+          test "$(docker inspect -f '{{.State.Running}}' durable-volume)" = true
       - name: compat-diff matrix + generated-matrix staleness gate
         run: cargo test -p compat -- --nocapture
         env:

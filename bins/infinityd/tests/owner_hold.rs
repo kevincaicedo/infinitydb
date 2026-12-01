@@ -139,10 +139,21 @@ impl Boot {
         port.and_then(|port| port.trim().parse().ok())
     }
 
+    /// A client reads back what [`served`] wrote: "listening on" is said
+    /// before the cells have recovered.
+    fn serves_the_value(&mut self) {
+        let mut client = self.client();
+        client.ok(&[b"INF.NS", b"USE", b"al"]);
+        assert_eq!(client.get(b"key"), "$5\r\nvalue\r\n", "{}", self.text());
+    }
+
     /// A connection to it, out of its loading window.
     fn client(&mut self) -> Client {
         self.says("listening on");
-        Client::connect(self.port().expect("a port"))
+        let mut client = Client::connect(self.port().expect("a port"));
+        let reply = client.call(&[b"DBSIZE"]);
+        assert!(reply.starts_with(b":"), "{}", String::from_utf8_lossy(&reply));
+        client
     }
 }
 
@@ -179,12 +190,17 @@ fn image(dir: &Path) -> Vec<(PathBuf, u64, SystemTime, u64)> {
     image
 }
 
-/// A data directory a node of one cell has served, and stopped on.
+/// A data directory a node of one cell has acknowledged a value in, and been
+/// killed on: "as before" is said of a log.
 fn served(tag: &str) -> PathBuf {
     let dir = scratch(tag).join("data");
     let mut boot = Boot::of(&dir, 1, "stderr-first");
-    boot.says("listening on");
+    let mut client = boot.client();
+    client.ok(&[b"INF.NS", b"CREATE", b"al", b"MODE", b"durable", b"FSYNC", b"always"]);
+    client.ok(&[b"INF.NS", b"USE", b"al"]);
+    client.ok(&[b"SET", b"key", b"value"]);
     drop(boot);
+    log_image(&dir);
     dir
 }
 
@@ -259,6 +275,18 @@ fn copied_rings(pid: u32) -> Vec<OwnedFd> {
     rings
 }
 
+/// Waits until process `pid` has ended, and leaves it unreaped.
+fn ended_unreaped(pid: u32) {
+    const ENDED: libc::c_int = libc::WEXITED | libc::WNOWAIT;
+    // SAFETY: an all-zero `siginfo_t` is a valid value of a plain C struct,
+    // and it is live and writable for the call.
+    let waited = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(libc::P_PID, pid, &raw mut info, ENDED)
+    };
+    assert_eq!(waited, 0, "waitid: {}", std::io::Error::last_os_error());
+}
+
 /// The node's own hold reaches its rings: killed, its directory stays locked
 /// while one ring is left, whatever the others do. A copy of each ring's
 /// descriptor keeps it, as a request still with the kernel would.
@@ -272,6 +300,13 @@ fn a_killed_nodes_directory_stays_locked_until_its_last_ring_is_gone() {
     let mut rings = copied_rings(boot.node.id());
     assert_eq!(rings.len(), 4, "VACUOUS: not every ring of the node is copied");
     boot.signal(libc::SIGKILL);
+    ended_unreaped(boot.node.id());
+    let mut second = Boot::of(&dir, 4, "stderr-second");
+    second.says(WAITING);
+    let named = format!("held by pid {} (infinityd), ended and not reaped", boot.node.id());
+    assert!(second.text().contains(&named), "{}", second.text());
+    second.signal(libc::SIGTERM);
+    assert_eq!(second.exits().0, Some(0));
     boot.reaped();
     let next = File::open(&dir).expect("open");
     while let Some(ring) = rings.pop() {
@@ -290,7 +325,7 @@ fn a_killed_nodes_directory_stays_locked_until_its_last_ring_is_gone() {
 fn a_living_owner_is_refused_at_once() {
     let dir = scratch("living").join("data");
     let mut owner = Boot::of(&dir, 1, "stderr-owner");
-    owner.says("listening on");
+    drop(owner.client());
     let (code, text) = Boot::of(&dir, 1, "stderr-second").exits();
     assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("held by another process"), "{text}");
@@ -309,6 +344,8 @@ fn a_living_owner_with_its_lock_file_deleted_is_named_and_waited_for() {
     second.says(WAITING);
     let named = format!("held by pid {} (infinityd)", owner.node.id());
     assert!(second.text().contains(&named), "{}", second.text());
+    let bound = "; at most 60000 ms (";
+    assert!(second.text().contains(bound), "the shipped bound is 60 s: {}", second.text());
     second.signal(libc::SIGTERM);
     let (code, text) = second.exits();
     assert_eq!(code, Some(0), "{text}");
@@ -330,7 +367,7 @@ fn a_stop_in_the_wait_exits_zero_and_changes_nothing() {
         assert!(text.contains("stop requested while waiting"), "{text}");
         assert_eq!(image(&dir), before);
         drop(ring);
-        Boot::of(&dir, 1, "stderr-third").says("listening on");
+        Boot::of(&dir, 1, "stderr-third").serves_the_value();
     }
 }
 
@@ -376,8 +413,8 @@ fn a_link_flipped_in_the_wait_is_refused_and_neither_directory_is_touched() {
 /// The files of `dir`'s logs, and nothing else of its image.
 fn log_image(dir: &Path) -> Vec<(PathBuf, u64, SystemTime, u64)> {
     let mut image = image(dir);
-    image.retain(|(path, ..)| path.to_string_lossy().contains("/shard-"));
-    assert!(!image.is_empty(), "a log");
+    image.retain(|(path, ..)| path.to_string_lossy().contains("/shard-0/log/"));
+    assert!(!image.is_empty(), "VACUOUS: no log file in {}", dir.display());
     image
 }
 
@@ -386,13 +423,7 @@ fn log_image(dir: &Path) -> Vec<(PathBuf, u64, SystemTime, u64)> {
 /// a boot that did not ask again would serve it, under the first one's locks.
 #[test]
 fn a_directory_replaced_in_the_device_probe_is_refused_before_its_log_is_read() {
-    let dir = scratch("probe").join("data");
-    let mut first = Boot::of(&dir, 1, "stderr-first");
-    let mut client = first.client();
-    client.ok(&[b"INF.NS", b"CREATE", b"al", b"MODE", b"durable", b"FSYNC", b"always"]);
-    client.ok(&[b"INF.NS", b"USE", b"al"]);
-    client.ok(&[b"SET", b"key", b"value"]);
-    drop(first);
+    let dir = served("probe");
     drop(dead_ring(&dir));
     let copy = dir.with_extension("copy");
     let copied = std::process::Command::new("cp").arg("-a").args([&dir, &copy]).status();
@@ -461,7 +492,7 @@ fn a_directory_renamed_in_the_wait_is_its_new_paths() {
     let mut boot = Boot::of(&moved, 1, "stderr-second");
     boot.says(WAITING);
     drop(ring);
-    boot.says("listening on");
+    boot.serves_the_value();
 }
 
 /// A clean stop gives the directory back by the node's reap, so the next boot
@@ -599,7 +630,7 @@ fn a_boot_refused_for_its_cells_leaves_the_directory_as_it_was() {
     assert!(text.contains("--cells"), "{text}");
     assert_eq!(image(&dir), before);
     let mut right = Boot::of(&dir, 4, "stderr-right");
-    right.says("listening on");
+    drop(right.client());
     assert!(!right.text().contains(WAITING), "{}", right.text());
 }
 
