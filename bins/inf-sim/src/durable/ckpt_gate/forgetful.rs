@@ -671,3 +671,31 @@ fn an_ended_attempts_interval_is_due_still() {
         }
     }
 }
+
+/// An attempt a request and an interval both began, ended: one commit answers
+/// the request and discharges the interval. It is the second to end: the
+/// interval began the first, and the request is latched in its back-off.
+#[test]
+fn an_ended_attempts_request_and_interval_are_one_commits() {
+    for ends in [Ends::RefusedRename, Ends::Abandoned] {
+        for seed in 0..4 {
+            let row = format!("{ends:?} by both, seed {seed}");
+            let (mut rig, model) = ends.first_automatic(2, seed);
+            let mut waiter = rig.connect();
+            rig.send(&waiter, &[b"INF.CKPT", b"WAIT"]);
+            let control = Arc::clone(&rig.control);
+            let latched = rig.ends_in(ENDS_IN, |_| control.ckpt_board().requested(0) == 1);
+            assert!(latched, "VACUOUS latched-in-the-back-off: {row}");
+            assert_eq!(rig.stats().ckpt_in_progress, 0, "VACUOUS latched-in-the-back-off: {row}");
+            let ended = rig.ends_in(ENDS_IN, |rig| rig.ended() == 2);
+            assert!(ended && rig.published() == 0, "VACUOUS attempt-ended: {row}");
+            assert!(rig.ends_in(ENDS_IN, |rig| rig.published() == 1), "both were lost: {row}");
+            assert!(!rig.ends_in(Nanos(200_000_000), |_| false));
+            let reply = rig.recv(&mut waiter).expect("answered by the one commit");
+            assert!(!reply.starts_with(b"-"), "{row}: {reply:?}");
+            assert_eq!((rig.published(), rig.ended()), (1, 2), "{row}: one commit");
+            assert_eq!(rig.stats().ckpt_in_progress, 0, "{row}: nothing is owed");
+            rig.cut_and_reboot().expect("booted").holds(&model);
+        }
+    }
+}

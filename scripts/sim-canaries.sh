@@ -1308,6 +1308,7 @@ ordered_rows=(
   # and an abandon after it finds none to hand back.
   "inf_canary_ckpt_discharge_at_rename crate-test inf-server lib an_ended_attempt_hands_back_what_began_it the latch, (Request, Abandon,"
   "inf_canary_ckpt_discharge_at_rename crate-test inf-sim lib an_ended_attempts_interval_is_due_still the interval was lost"
+  "inf_canary_ckpt_discharge_at_rename crate-test inf-sim lib an_ended_attempts_request_and_interval_are_one_commits both were lost: Abandoned"
   # An image's end is read at its footer's push, behind every phase (ADR-0221 D1).
   # Planted, it is read at the images' end, ahead of the sidecar's leaves.
   "inf_canary_ckpt_end_at_images crate-test inf-sim lib everysec_held_a_loaded_index_is_its_tables captured past durable"
