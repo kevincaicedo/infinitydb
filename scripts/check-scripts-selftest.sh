@@ -11860,7 +11860,8 @@ nc_n=0
 # nc_tree: a fresh fixture workspace in NC_DIR, green as built. Package fx has
 # two test targets that both include tests/support/mod.rs; package fxd has a
 # binary and two test targets, one run alone as a whole, its marker below an
-# inner attribute that spans lines, the other holding a long test.
+# inner attribute that spans lines, the other holding a long test. Package
+# inf-runtime's library holds the counted reads of a file system's type.
 nc_tree() {
     nc_n=$((nc_n + 1))
     NC_DIR="$NCW/w$nc_n"
@@ -11869,7 +11870,9 @@ nc_tree() {
         "$NC_DIR/crates/fx/tests/support" "$NC_DIR/bins/fxd/src" "$NC_DIR/bins/fxd/tests"
     git -C "$NC_DIR" init -q
     cp rust-toolchain.toml "$NC_DIR/"
-    printf '[workspace]\nmembers = ["crates/fx", "bins/fxd"]\nresolver = "2"\n' >"$NC_DIR/Cargo.toml"
+    printf '[workspace]\nmembers = ["crates/fx", "bins/fxd", "crates/inf-runtime"]\nresolver = "2"\n' \
+        >"$NC_DIR/Cargo.toml"
+    nc_typed
     printf '[package]\nname = "fx"\nversion = "0.0.0"\nedition = "2021"\n' >"$NC_DIR/crates/fx/Cargo.toml"
     printf '[package]\nname = "fxd"\nversion = "0.0.0"\nedition = "2021"\n' >"$NC_DIR/bins/fxd/Cargo.toml"
     : >"$NC_DIR/crates/fx/src/lib.rs"
@@ -11972,6 +11975,16 @@ jobs:
       - run: cargo nextest run --workspace
 EOF
 }
+# nc_typed: the library that asks for a file system's type, its source ending in $1.
+nc_typed() {
+    mkdir -p "$NC_DIR/crates/inf-runtime/src" "$NC_DIR/crates/inf-runtime/tests"
+    printf '[package]\nname = "inf-runtime"\nversion = "0.0.0"\nedition = "2021"\n' \
+        >"$NC_DIR/crates/inf-runtime/Cargo.toml"
+    echo 'pub mod hold;' >"$NC_DIR/crates/inf-runtime/src/lib.rs"
+    printf 'let read: libc::statfs;\nlibc::fstatfs(fd, &mut read);\n%s' "${1:-}" \
+        >"$NC_DIR/crates/inf-runtime/src/hold.rs"
+    echo '#[test] fn t() {}' >"$NC_DIR/crates/inf-runtime/tests/t.rs"
+}
 # nc_sub <file> <old> <new>: every <old> in the file replaced; one must be there.
 nc_sub() {
     python3 -I -c '
@@ -11988,7 +12001,7 @@ NC_LONG=$'[[profile.default.overrides]]\nfilter = \'binary_id(fxd::tiered) & tes
 nc_tree
 expect green "nextest-config: the fixture workspace is green" ncfg "$NC_DIR"
 expect_output "nextest-config: the OK line counts each rule's population" \
-    "nextest-config OK: nextest-version 0.9.150; 1 groups of one thread (serial), 1 group overrides at priority 50; 2 run alone at priority 100, first (fx::a/a_alone, fxd::boot); 1 long, each at its marker's seconds, 49 at most; 2 static locks, 1 grouped and 1 in-process; 2 test files name MEM-BUDGET, 1 state TAIL-STALL-TIMEOUT and 1 carry nextest-stall-default; no free-space read in 5 integration-test files and 1 library files they link; 1 cargo-nextest installs in CI at 0.9.150, each --locked, one in each of the 1 jobs that run it; [0-9]* .rs files of 6 test binaries read" \
+    "nextest-config OK: nextest-version 0.9.150; 1 groups of one thread (serial), 1 group overrides at priority 50; 2 run alone at priority 100, first (fx::a/a_alone, fxd::boot); 1 long, each at its marker's seconds, 49 at most; 2 static locks, 1 grouped and 1 in-process; 2 test files name MEM-BUDGET, 1 state TAIL-STALL-TIMEOUT and 1 carry nextest-stall-default; no free-space read in 6 integration-test files and 3 library files they link; 1 cargo-nextest installs in CI at 0.9.150, each --locked, one in each of the 1 jobs that run it; [0-9]* .rs files of 8 test binaries read" \
     ncfg "$NC_DIR"
 # The config holds its listed keys only, in their listed shapes.
 nc_tree
@@ -12404,23 +12417,18 @@ printf '// nextest-alone: 2 s. A test no binary compiles.\n#[test]\nfn lost() {}
     >"$NC_DIR/crates/fx/tests/orphan/lost.rs"
 expect_red_because "nextest-config: a run-alone marker in a file no binary compiles is red" \
     "lost.rs:1: a .nextest-alone:. marker in a file no test binary compiles" ncfg "$NC_DIR"
-nc_typed() {
-    nc_tree
-    mkdir -p "$NC_DIR/crates/inf-runtime/src" "$NC_DIR/crates/inf-runtime/tests"
-    nc_sub "$NC_DIR/Cargo.toml" '"bins/fxd"]' '"bins/fxd", "crates/inf-runtime"]'
-    printf '[package]\nname = "inf-runtime"\nversion = "0.0.0"\nedition = "2021"\n' \
-        >"$NC_DIR/crates/inf-runtime/Cargo.toml"
-    echo 'pub mod hold;' >"$NC_DIR/crates/inf-runtime/src/lib.rs"
-    printf 'let read: libc::statfs;\nlibc::fstatfs(fd, &mut read);\n%s' "${1:-}" \
-        >"$NC_DIR/crates/inf-runtime/src/hold.rs"
-    echo '#[test] fn t() {}' >"$NC_DIR/crates/inf-runtime/tests/t.rs"
-}
-nc_typed
+nc_tree
 expect green "nextest-config: a library's counted reads of a file system's type are green" \
     ncfg "$NC_DIR"
+: >"$NC_DIR/crates/inf-runtime/src/lib.rs"
+rm -f "$NC_DIR/crates/inf-runtime/src/hold.rs"
+expect_red_because "nextest-config: a row of type reads for no file a test links is red (canary)" \
+    "hold.rs: a row of TYPE_READS names it, and no integration test links" ncfg "$NC_DIR"
+nc_tree
 nc_typed $'libc::statfs(path, &mut read);\n'
 expect_red_because "nextest-config: one read of a file system past its row is red (canary)" \
     "hold.rs: 3 line(s) name .statfs., and its row of TYPE_READS says 2" ncfg "$NC_DIR"
+nc_tree
 nc_typed $'read.f_bfree\n'
 expect_red_because "nextest-config: free space in a file that may read a type is red" \
     "hold.rs:3: reads .f_bfree. in a library integration tests link" ncfg "$NC_DIR"
