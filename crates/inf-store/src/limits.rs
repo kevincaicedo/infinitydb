@@ -5,6 +5,17 @@
 
 use inf_foundation::bounded::{Cap, CapFill};
 
+/// The index-id counter's value once the last id, `u32::MAX - 1`, is
+/// declared (ADR-0216 D4): no id follows it for the data directory's life.
+/// Owner: the catalog writer's index book. Crossing: a reservation answers
+/// `IdentityExhausted(Index)`, and a delta that names an id is `NotNext`.
+pub const INDEX_IDS_EXHAUSTED: u32 = u32::MAX;
+
+/// The index-generation counter's value once the last generation,
+/// `u64::MAX - 1`, is declared (ADR-0216 D4). Owner and crossing as
+/// [`INDEX_IDS_EXHAUSTED`]'s.
+pub const INDEX_GENERATIONS_EXHAUSTED: u64 = u64::MAX;
+
 /// Control groups (16 slots each) one alias enumeration may **load**
 /// (ADR-0139 D9). Charged by the traversal when it reads a group's
 /// control bytes, fragment match or not: a chain that ends in its 32nd

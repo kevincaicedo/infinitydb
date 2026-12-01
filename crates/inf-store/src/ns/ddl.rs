@@ -1,6 +1,8 @@
-//! The catalog writer's answer to a namespace DDL request (ADR-0189 D2):
-//! the verdict, the slot it is answered through, the catalog word, and
-//! the receipt an accepted answer carries.
+//! The catalog writer's answer to a DDL request (ADR-0189 D2): the
+//! verdict, the slot it is answered through, the catalog word, and the
+//! receipt an accepted answer carries. A namespace request and an index
+//! declaration delta (ADR-0216 D2) are answered by one protocol; each has
+//! its own refusals, so neither's token can read the other's.
 //!
 //! The catalog writer is `META`'s single writer and the catalog epoch's
 //! single owner. It numbers each request as it dequeues it, so epochs
@@ -32,20 +34,28 @@ use std::sync::Arc;
 use inf_foundation::grants::DirectoryPublished;
 use inf_log::NsId;
 
+use crate::catalog::{IndexPair, IndexRebuild};
 use crate::ns::NsSpec;
 
-/// What the writer decided on one request (ADR-0189 D3).
+/// What the writer decided on one request (ADR-0189 D3), refused with one
+/// of the request's own refusals `F`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum DdlVerdict {
+pub enum Verdict<F> {
     /// The request's change is in a `META` the writer wrote and synced.
     Accepted,
     /// Refused before any effect: nothing was written and nothing moved
     /// but the epoch and the word.
-    Refused(DdlRefusal),
+    Refused(F),
 }
 
-/// Why the writer refused a request. The refusals are their own enum so
-/// that a refused answer cannot carry an acceptance.
+/// The verdict on a namespace request (ADR-0189 D3).
+pub type DdlVerdict = Verdict<DdlRefusal>;
+
+/// The verdict on an index declaration delta (ADR-0216 D2, D4).
+pub type IndexVerdict = Verdict<IndexRefusal>;
+
+/// Why the writer refused a namespace request. The refusals are their own
+/// enum so that a refused answer cannot carry an acceptance.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DdlRefusal {
     /// A `CREATE` whose name the export already holds.
@@ -66,6 +76,25 @@ pub enum DdlRefusal {
     /// held, after the writer's reclaim of every grant each cell's receipt
     /// releases (ADR-0148 D1, D2), and why.
     TieredCapacity(TieredHeld),
+}
+
+/// Why the writer refused an index declaration delta (ADR-0216 D2, D4):
+/// the first that holds of the rows its verb has.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IndexRefusal {
+    /// The id or the generation named is not its counter's next, or the
+    /// counter is spent: unreachable while a program reserves both under
+    /// the DDL ticket, so the program answers it as an internal error.
+    NotNext,
+    /// A `Create` on a namespace that is not live.
+    NamespaceGone,
+    /// A `Create` whose name a live index of its namespace holds.
+    NameExists,
+    /// A `Create` over `INDEXES_PER_NODE_MAX` records.
+    TooMany,
+    /// A `Retire` or a `Rebuild` whose exact `(id, generation)` no record
+    /// holds.
+    UnknownPair,
 }
 
 /// Why every tiered namespace lifetime of the node is held (ADR-0148 D1,
@@ -108,51 +137,91 @@ const VERDICT_TOMBSTONE_LIMIT: u8 = 7;
 const VERDICT_TIERED_BUSY: u8 = 8;
 const VERDICT_TIERED_LIMIT: u8 = 9;
 
-impl DdlVerdict {
+const VERDICT_INDEX_NOT_NEXT: u8 = 2;
+const VERDICT_INDEX_NAMESPACE_GONE: u8 = 3;
+const VERDICT_INDEX_NAME_EXISTS: u8 = 4;
+const VERDICT_INDEX_TOO_MANY: u8 = 5;
+const VERDICT_INDEX_UNKNOWN_PAIR: u8 = 6;
+
+impl<F: RefusalFamily> Verdict<F> {
     fn code(self) -> u8 {
         match self {
-            DdlVerdict::Accepted => VERDICT_ACCEPTED,
-            DdlVerdict::Refused(DdlRefusal::NameExists) => VERDICT_NAME_EXISTS,
-            DdlVerdict::Refused(DdlRefusal::PendingConflict) => VERDICT_PENDING_CONFLICT,
-            DdlVerdict::Refused(DdlRefusal::IdNotNext) => VERDICT_ID_NOT_NEXT,
-            DdlVerdict::Refused(DdlRefusal::TombstoneCapacity(held)) => match held {
+            Verdict::Accepted => VERDICT_ACCEPTED,
+            Verdict::Refused(refusal) => refusal.code(),
+        }
+    }
+
+    /// The verdict a slot's code names; every code the writer stores.
+    fn from_code(code: u8) -> Verdict<F> {
+        if code == VERDICT_ACCEPTED {
+            return Verdict::Accepted;
+        }
+        match F::from_code(code) {
+            Some(refusal) => Verdict::Refused(refusal),
+            None => unreachable!("an answered slot holds verdict code {code}"),
+        }
+    }
+}
+
+impl sealed::RefusalCode for DdlRefusal {
+    fn code(self) -> u8 {
+        match self {
+            DdlRefusal::NameExists => VERDICT_NAME_EXISTS,
+            DdlRefusal::PendingConflict => VERDICT_PENDING_CONFLICT,
+            DdlRefusal::IdNotNext => VERDICT_ID_NOT_NEXT,
+            DdlRefusal::TombstoneCapacity(held) => match held {
                 TombstoneHeld::Paceable => VERDICT_TOMBSTONE_PACEABLE,
                 TombstoneHeld::Busy => VERDICT_TOMBSTONE_BUSY,
                 TombstoneHeld::Limit => VERDICT_TOMBSTONE_LIMIT,
             },
-            DdlVerdict::Refused(DdlRefusal::TieredCapacity(held)) => match held {
+            DdlRefusal::TieredCapacity(held) => match held {
                 TieredHeld::Busy => VERDICT_TIERED_BUSY,
                 TieredHeld::Limit => VERDICT_TIERED_LIMIT,
             },
         }
     }
 
-    /// The verdict a slot's code names; every code the writer stores.
-    fn from_code(code: u8) -> DdlVerdict {
-        match code {
-            VERDICT_ACCEPTED => DdlVerdict::Accepted,
-            VERDICT_NAME_EXISTS => DdlVerdict::Refused(DdlRefusal::NameExists),
-            VERDICT_PENDING_CONFLICT => DdlVerdict::Refused(DdlRefusal::PendingConflict),
-            VERDICT_ID_NOT_NEXT => DdlVerdict::Refused(DdlRefusal::IdNotNext),
-            VERDICT_TOMBSTONE_PACEABLE => {
-                DdlVerdict::Refused(DdlRefusal::TombstoneCapacity(TombstoneHeld::Paceable))
-            }
-            VERDICT_TOMBSTONE_BUSY => {
-                DdlVerdict::Refused(DdlRefusal::TombstoneCapacity(TombstoneHeld::Busy))
-            }
-            VERDICT_TOMBSTONE_LIMIT => {
-                DdlVerdict::Refused(DdlRefusal::TombstoneCapacity(TombstoneHeld::Limit))
-            }
-            VERDICT_TIERED_BUSY => {
-                DdlVerdict::Refused(DdlRefusal::TieredCapacity(TieredHeld::Busy))
-            }
-            VERDICT_TIERED_LIMIT => {
-                DdlVerdict::Refused(DdlRefusal::TieredCapacity(TieredHeld::Limit))
-            }
-            other => unreachable!("an answered slot holds verdict code {other}"),
-        }
+    fn from_code(code: u8) -> Option<DdlRefusal> {
+        Some(match code {
+            VERDICT_NAME_EXISTS => DdlRefusal::NameExists,
+            VERDICT_PENDING_CONFLICT => DdlRefusal::PendingConflict,
+            VERDICT_ID_NOT_NEXT => DdlRefusal::IdNotNext,
+            VERDICT_TOMBSTONE_PACEABLE => DdlRefusal::TombstoneCapacity(TombstoneHeld::Paceable),
+            VERDICT_TOMBSTONE_BUSY => DdlRefusal::TombstoneCapacity(TombstoneHeld::Busy),
+            VERDICT_TOMBSTONE_LIMIT => DdlRefusal::TombstoneCapacity(TombstoneHeld::Limit),
+            VERDICT_TIERED_BUSY => DdlRefusal::TieredCapacity(TieredHeld::Busy),
+            VERDICT_TIERED_LIMIT => DdlRefusal::TieredCapacity(TieredHeld::Limit),
+            _ => return None,
+        })
     }
 }
+
+impl RefusalFamily for DdlRefusal {}
+
+impl sealed::RefusalCode for IndexRefusal {
+    fn code(self) -> u8 {
+        match self {
+            IndexRefusal::NotNext => VERDICT_INDEX_NOT_NEXT,
+            IndexRefusal::NamespaceGone => VERDICT_INDEX_NAMESPACE_GONE,
+            IndexRefusal::NameExists => VERDICT_INDEX_NAME_EXISTS,
+            IndexRefusal::TooMany => VERDICT_INDEX_TOO_MANY,
+            IndexRefusal::UnknownPair => VERDICT_INDEX_UNKNOWN_PAIR,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<IndexRefusal> {
+        Some(match code {
+            VERDICT_INDEX_NOT_NEXT => IndexRefusal::NotNext,
+            VERDICT_INDEX_NAMESPACE_GONE => IndexRefusal::NamespaceGone,
+            VERDICT_INDEX_NAME_EXISTS => IndexRefusal::NameExists,
+            VERDICT_INDEX_TOO_MANY => IndexRefusal::TooMany,
+            VERDICT_INDEX_UNKNOWN_PAIR => IndexRefusal::UnknownPair,
+            _ => return None,
+        })
+    }
+}
+
+impl RefusalFamily for IndexRefusal {}
 
 /// One request's answer: the epoch the writer numbered it (0 until it is
 /// answered) and the verdict, stored before the epoch.
@@ -162,9 +231,10 @@ struct Slot {
     verdict: AtomicU8,
 }
 
-/// The writer half of one request's answer slot, consumed by its answer.
+/// The writer half of one request's answer slot, consumed by its answer:
+/// a verdict of the request's own family `F` and no other.
 #[derive(Debug)]
-pub struct AnswerSlot(Arc<Slot>);
+pub struct AnswerSlot<F = DdlRefusal>(Arc<Slot>, PhantomData<fn(F)>);
 
 /// The catalog word: the highest epoch the writer has answered.
 #[derive(Debug, Default)]
@@ -238,15 +308,15 @@ impl CatalogEpochs {
     /// directory's publish of this answer's stores (ADR-0148 D2): made
     /// before the word, so a cell that reads an epoch reads the directory
     /// that goes with it.
-    pub fn answer(
+    pub fn answer<F: RefusalFamily>(
         &mut self,
         taken: TakenEpoch,
-        slot: Option<AnswerSlot>,
-        verdict: DdlVerdict,
+        slot: Option<AnswerSlot<F>>,
+        verdict: Verdict<F>,
         _published: DirectoryPublished,
     ) {
         debug_assert_eq!(taken.0, self.last, "requests are answered in the order they are taken");
-        if let Some(AnswerSlot(slot)) = slot {
+        if let Some(AnswerSlot(slot, _)) = slot {
             slot.verdict.store(verdict.code(), Ordering::Relaxed);
             slot.epoch.store(taken.0, Ordering::Release);
         }
@@ -255,33 +325,50 @@ impl CatalogEpochs {
 }
 
 mod sealed {
-    use inf_log::NsId;
+    use core::fmt::Debug;
 
     /// Built only by an answer: no code outside this module mints one.
     pub trait Accepted {
-        fn accepted(id: NsId, epoch: u64) -> Self;
+        /// What the request named, kept by its token.
+        type Named: Debug;
+        fn accepted(named: Self::Named, epoch: u64) -> Self;
+    }
+
+    /// A refusal's slot code, apart from `0` and the accepted one.
+    pub trait RefusalCode: Copy + Debug {
+        fn code(self) -> u8;
+        fn from_code(code: u8) -> Option<Self>;
     }
 }
+
+/// The refusals of one kind of request: [`DdlRefusal`], [`IndexRefusal`].
+pub trait RefusalFamily: sealed::RefusalCode {}
 
 /// A receipt (ADR-0189 D4): the writer accepted the request after its
 /// `META` write returned, and the word covered its epoch when the receipt
 /// was read.
-pub trait Receipt: sealed::Accepted {}
+pub trait Receipt: sealed::Accepted {
+    /// Why the writer refuses this receipt's request.
+    type Refusal: RefusalFamily;
+}
 
 macro_rules! receipt {
-    ($(#[$doc:meta])* $name:ident) => {
+    (
+        $(#[$doc:meta])* $name:ident, $refusal:ty,
+        $(#[$named_doc:meta])* $named:ident: $type:ty
+    ) => {
         $(#[$doc])*
         #[derive(Debug)]
         pub struct $name {
-            id: NsId,
+            $named: $type,
             epoch: u64,
         }
 
         impl $name {
-            /// The namespace the request named.
+            $(#[$named_doc])*
             #[must_use]
-            pub fn id(&self) -> NsId {
-                self.id
+            pub fn $named(&self) -> $type {
+                self.$named
             }
 
             /// The epoch the request was answered at: the one a leg of
@@ -293,27 +380,56 @@ macro_rules! receipt {
         }
 
         impl sealed::Accepted for $name {
-            fn accepted(id: NsId, epoch: u64) -> $name {
-                $name { id, epoch }
+            type Named = $type;
+            fn accepted($named: $type, epoch: u64) -> $name {
+                $name { $named, epoch }
             }
         }
 
-        impl Receipt for $name {}
+        impl Receipt for $name {
+            type Refusal = $refusal;
+        }
     };
 }
 
 receipt!(
     /// An accepted `CREATE`: `META` names the namespace.
-    CreatePersisted
+    CreatePersisted, DdlRefusal,
+    /// The namespace the request named.
+    id: NsId
 );
 receipt!(
     /// An accepted `DROP`: `META` lacks the namespace, and a durable one's
     /// tombstone is in its place.
-    DropPersisted
+    DropPersisted, DdlRefusal,
+    /// The namespace the request named.
+    id: NsId
 );
 receipt!(
     /// An accepted `SET`: `META` holds the namespace's new configuration.
-    SetPersisted
+    SetPersisted, DdlRefusal,
+    /// The namespace the request named.
+    id: NsId
+);
+receipt!(
+    /// An accepted `Create` delta: `META` holds the declaration, `Declared`
+    /// (ADR-0216 D2).
+    IndexDeclared, IndexRefusal,
+    /// The declared index.
+    pair: IndexPair
+);
+receipt!(
+    /// An accepted `Retire` delta: `META` lacks the record (ADR-0216 D2).
+    IndexRetired, IndexRefusal,
+    /// The retired index, at the generation it held.
+    pair: IndexPair
+);
+receipt!(
+    /// An accepted `Rebuild` delta: `META` holds the record at its new
+    /// generation, `Backfilling` (ADR-0216 D2).
+    IndexRebuilt, IndexRefusal,
+    /// The rebuilt index, with both generations.
+    rebuild: IndexRebuild
 );
 
 /// A leg whose epoch the catalog word does not cover: the writer has not
@@ -358,29 +474,30 @@ pub enum DropApplied {
 /// One sent request's reader half: not `Clone`, so one requester holds
 /// it, and [`Requested::answer`] consumes it, so it yields one receipt.
 #[derive(Debug)]
-pub struct Requested<R> {
+pub struct Requested<R: Receipt> {
     slot: Arc<Slot>,
-    id: NsId,
+    named: R::Named,
     receipt: PhantomData<fn() -> R>,
 }
 
 /// What a token's slot answers.
 #[derive(Debug)]
-pub enum Answer<R> {
+pub enum Answer<R: Receipt> {
     /// Not answered yet: the token, to ask again on the word's next edge.
     Pending(Requested<R>),
     /// Refused before any effect.
-    Refused(DdlRefusal),
+    Refused(R::Refusal),
     /// Accepted, and durable.
     Accepted(R),
 }
 
-/// A slot for one DDL request on `id`: the writer half travels with the
+/// A slot for one DDL request on `named`: the writer half travels with the
 /// request, the token stays with its sender.
 #[must_use]
-pub fn answer_slot<R: Receipt>(id: NsId) -> (AnswerSlot, Requested<R>) {
+pub fn answer_slot<R: Receipt>(named: R::Named) -> (AnswerSlot<R::Refusal>, Requested<R>) {
     let slot = Arc::new(Slot::default());
-    (AnswerSlot(Arc::clone(&slot)), Requested { slot, id, receipt: PhantomData })
+    let writer = AnswerSlot(Arc::clone(&slot), PhantomData);
+    (writer, Requested { slot, named, receipt: PhantomData })
 }
 
 impl<R: Receipt> Requested<R> {
@@ -391,9 +508,9 @@ impl<R: Receipt> Requested<R> {
         if epoch == 0 || !word.covers(epoch) {
             return Answer::Pending(self);
         }
-        match DdlVerdict::from_code(self.slot.verdict.load(Ordering::Relaxed)) {
-            DdlVerdict::Accepted => Answer::Accepted(R::accepted(self.id, epoch)),
-            DdlVerdict::Refused(refusal) => Answer::Refused(refusal),
+        match Verdict::from_code(self.slot.verdict.load(Ordering::Relaxed)) {
+            Verdict::Accepted => Answer::Accepted(R::accepted(self.named, epoch)),
+            Verdict::Refused(refusal) => Answer::Refused(refusal),
         }
     }
 }
@@ -401,6 +518,7 @@ impl<R: Receipt> Requested<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index_registry::IndexId;
 
     /// A directory publish with nothing staged: the token every answer takes.
     fn published() -> DirectoryPublished {
@@ -470,9 +588,51 @@ mod tests {
         assert!(DropPersisted::from_leg(ns, 0, &word).is_err(), "epoch 0 is never answered");
     }
 
+    /// An index delta's token mints its receipt from its own accepted
+    /// answer, with the pair it named, and reads its own family's refusal.
+    #[test]
+    fn an_index_receipt_names_the_pair_its_token_asked_for() {
+        let (mut epochs, word) = CatalogEpochs::new();
+        let pair = IndexPair { id: IndexId(3), generation: 9 };
+        let rebuild = IndexRebuild { id: IndexId(3), old: 9, new: 11 };
+        let (declare_slot, declare) = answer_slot::<IndexDeclared>(pair);
+        let (rebuild_slot, rebuilt) = answer_slot::<IndexRebuilt>(rebuild);
+        let (retire_slot, retire) = answer_slot::<IndexRetired>(pair);
+        let declare = match declare.answer(&word) {
+            Answer::Pending(token) => token,
+            Answer::Refused(_) | Answer::Accepted(_) => panic!("answered before the writer ran"),
+        };
+        let taken = epochs.take();
+        epochs.answer(taken, Some(declare_slot), IndexVerdict::Accepted, published());
+        let taken = epochs.take();
+        epochs.answer(taken, Some(rebuild_slot), IndexVerdict::Accepted, published());
+        let taken = epochs.take();
+        let refused = IndexVerdict::Refused(IndexRefusal::UnknownPair);
+        epochs.answer(taken, Some(retire_slot), refused, published());
+        let Answer::Accepted(receipt) = declare.answer(&word) else {
+            panic!("an accepted Create's token mints its receipt")
+        };
+        assert_eq!((receipt.pair(), receipt.fan_epoch()), (pair, 1));
+        let Answer::Accepted(receipt) = rebuilt.answer(&word) else {
+            panic!("an accepted Rebuild's token mints its receipt")
+        };
+        assert_eq!((receipt.rebuild(), receipt.fan_epoch()), (rebuild, 2));
+        assert!(matches!(retire.answer(&word), Answer::Refused(IndexRefusal::UnknownPair)));
+    }
+
     /// Every verdict survives its slot's code.
     #[test]
     fn every_verdict_round_trips_its_code() {
+        for verdict in [
+            IndexVerdict::Accepted,
+            IndexVerdict::Refused(IndexRefusal::NotNext),
+            IndexVerdict::Refused(IndexRefusal::NamespaceGone),
+            IndexVerdict::Refused(IndexRefusal::NameExists),
+            IndexVerdict::Refused(IndexRefusal::TooMany),
+            IndexVerdict::Refused(IndexRefusal::UnknownPair),
+        ] {
+            assert_eq!(IndexVerdict::from_code(verdict.code()), verdict);
+        }
         for verdict in [
             DdlVerdict::Accepted,
             DdlVerdict::Refused(DdlRefusal::NameExists),

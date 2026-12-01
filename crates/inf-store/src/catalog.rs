@@ -93,6 +93,8 @@
     )
 )]
 
+mod index_book;
+
 use core::fmt;
 
 use inf_log::fs::TierIoMode;
@@ -105,6 +107,10 @@ use crate::index_registry::{
     IndexSpec, IndexState,
 };
 use crate::ns::{FIRST_NAMED_NS_ID, NsMode, NsSpec, TierSpec, is_default_name, valid_ns_name};
+
+pub use index_book::{
+    IndexBook, IndexDeclaration, IndexDelta, IndexPair, IndexRebuild, Readiness, ReadinessDelta,
+};
 
 /// v4 = v3 + the drop-tombstone section (ADR-0100 D1); the index
 /// section is always present in v4.

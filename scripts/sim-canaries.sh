@@ -1539,6 +1539,30 @@ ordered_rows=(
   # it: the fourth ring of a killed node keeps nothing.
   "inf_canary_hold_other_description crate-test inf-server lib a_hold_alone_keeps_the_directory_locked_until_it_drops the hold alone keeps the directory locked"
   "inf_canary_hold_other_description crate-test infinityd test:owner_hold a_killed_nodes_directory_stays_locked_until_its_last_ring_is_gone the directory is free with"
+  # ADR-0216 D2, D4, D8, D20: the writer's index book, a plant a rule, each
+  # judged by the property it breaks.
+  # A delta that names a value other than its counter's next is accepted (ADR-0216 D4).
+  "inf_canary_idx_accepts_not_next crate-test inf-store test:index_book a_delta_names_the_counters_next_or_is_refused writer.next_only"
+  # A readiness delta over a Declared record is dropped (ADR-0216 D20).
+  "inf_canary_idx_backfilling_only crate-test inf-store test:index_book readiness_is_applied_from_declared_and_from_backfilling writer.readiness_outcome"
+  # A boot reads the index counters back from the records: a retired pair is issued again.
+  "inf_canary_idx_boot_counters_from_book crate-test inf-store test:index_book a_boot_keeps_the_payloads_counters writer.pair_never_reused"
+  # A Create is admitted past 64 records, over a name in use, and on no live namespace (D2).
+  "inf_canary_idx_cap_unchecked crate-test inf-store test:index_book the_book_holds_sixty_four_records writer.cap_holds"
+  "inf_canary_idx_create_ignores_name crate-test inf-store test:index_book a_name_is_unique_in_its_namespace_and_free_at_retirement writer.name_unique"
+  "inf_canary_idx_create_ignores_namespace crate-test inf-store test:index_book a_create_names_a_live_namespace writer.ns_live"
+  # A readiness delta declares the pair it names, or acts past the generation it names (D20).
+  "inf_canary_idx_readiness_creates crate-test inf-store test:index_book a_readiness_delta_ahead_of_its_create_is_dropped writer.readiness_inert"
+  "inf_canary_idx_readiness_ignores_generation crate-test inf-store test:index_book a_readiness_delta_acts_on_the_exact_generation writer.readiness_outcome"
+  # A Rebuild acts past the generation it names, or is refused from any state but Ready (D2).
+  "inf_canary_idx_rebuild_ignores_old crate-test inf-store test:index_book a_rebuild_names_the_current_generation writer.rebuild_exact"
+  "inf_canary_idx_rebuild_needs_ready crate-test inf-store test:index_book a_rebuild_is_accepted_from_every_state writer.verdict_table"
+  # A refused delta moves the book.
+  "inf_canary_idx_refusal_moves_state crate-test inf-store test:index_book a_refusal_moves_nothing writer.refusal_inert"
+  # A Retire acts by id, past the generation it names (D2).
+  "inf_canary_idx_retire_by_id crate-test inf-store test:index_book a_retire_acts_on_the_exact_pair writer.retire_exact"
+  # A legacy `Dropping` record is seeded (ADR-0216 D8).
+  "inf_canary_idx_seed_keeps_dropping crate-test inf-store test:index_book a_legacy_dropping_record_is_never_seeded writer.dropping_not_seeded"
   # A keyed wait dropped under its queue's hold keeps its slot until the hold is released
   # (ADR-0177 D4), so the hold reads that slot and no later occupant. Planted, the drop frees the
   # slot at once, and the gate holds one slot fewer than the model.
@@ -1602,6 +1626,8 @@ ordered_rows=(
   # A cell makes one ns-apply pump per peer at plane start, the class's `N - 1` slots full at
   # assembly (ADR-0177 D2). Planted, plane start makes one more, and the class refuses it there.
   "inf_canary_ns_apply_pump_extra m0-smoke ns-apply-tasks-full-at-assembly"
+  # A namespace DROP keeps its index records in the writer's book (ADR-0216 D2).
+  "inf_canary_ns_index_record_kept crate-test inf-store test:index_book a_dropped_namespaces_records_leave_with_it writer.ns_live"
   # ADR-0218 A2: a list's number is its members whose slot no `PUBLISH` counts. Planted: the end
   # of stream leaves it (too low), a commit joins every member counted (too low), and a removal
   # takes an uncounted member out as a counted one (too high). Each is read at the wire too, where

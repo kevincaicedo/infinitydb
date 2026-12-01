@@ -778,7 +778,7 @@ async fn await_answer<R: Receipt, O: PlaneObserver + 'static, F: SegmentFs + Clo
     shared: &Rc<Shared<O, F>>,
     control: &ControlHandle,
     mut requested: Requested<R>,
-) -> Result<R, DdlRefusal> {
+) -> Result<R, R::Refusal> {
     loop {
         match requested.answer(control.catalog_word()) {
             Answer::Pending(again) => requested = again,

@@ -3014,7 +3014,7 @@ mod drop_tombstone_tests {
     /// Answers one request through the writer and reads its token: an
     /// export naming nothing, carrying the counter as a program's does.
     #[allow(clippy::disallowed_methods, reason = "test-only: the writer's scratch directory")]
-    fn answered<R: inf_store::ddl::Receipt>(
+    fn answered<R: inf_store::ddl::Receipt<Named = inf_log::NsId, Refusal = DdlRefusal>>(
         w: &mut CatalogWriter,
         dir: &std::path::Path,
         intent: DdlIntent,

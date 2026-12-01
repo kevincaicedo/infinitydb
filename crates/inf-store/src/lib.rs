@@ -47,7 +47,10 @@ pub use address_space::{
     AddrClass, AddressSpace, AddressSpaceConfig, AddressSpaceReport, PadTarget, Room,
     TieringCounters, WindowFull,
 };
-pub use catalog::{CatalogError, IndexCatalog, NsCatalog};
+pub use catalog::{
+    CatalogError, IndexBook, IndexCatalog, IndexDeclaration, IndexDelta, IndexPair, IndexRebuild,
+    NsCatalog, Readiness, ReadinessDelta,
+};
 pub use demote::{DemoteStats, DemotionConfig, EvictionPressure, MUTABLE_PERMILLE_DEFAULT};
 pub use doc::DocDomain;
 #[cfg(feature = "doc")]

@@ -100,7 +100,7 @@ fn ids(catalog: &NsCatalog) -> Vec<u32> {
 fn answered<R: Receipt>(
     control: &ControlHandle,
     mut requested: Requested<R>,
-) -> Result<R, DdlRefusal> {
+) -> Result<R, R::Refusal> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match requested.answer(control.catalog_word()) {
