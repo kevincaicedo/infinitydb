@@ -22,12 +22,22 @@
 //!   store does not already own, ADR-0139 D10) — the `try_reserve` fails: at the pre-half a typed
 //!   `Reserve` refusal with nothing changed; in a death hook or the commit-half the index (or the
 //!   participating set) degrades, counted
+//! - `idx_backing_refuse` — `ordered::directory::reserve` (every chunk and directory page of an
+//!   ordered map's pools) — the allocator's refusal: a growing insert or append is the typed
+//!   `NoMemory` with the tree unchanged, and a refused reservation returns every chunk and page it
+//!   took
 
 pub const IDX_RESERVE_REFUSE: &str = "idx_reserve_refuse";
 pub const IDX_APPLY_TRIP: &str = "idx_apply_trip";
 pub const IDX_BACKFILL_TRIP: &str = "idx_backfill_trip";
 pub const IDX_SCRATCH_REFUSE: &str = "idx_scratch_refuse";
+pub const IDX_BACKING_REFUSE: &str = "idx_backing_refuse";
 
 /// Inventory for the CI coverage check.
-pub const ALL: &[&str] =
-    &[IDX_RESERVE_REFUSE, IDX_APPLY_TRIP, IDX_BACKFILL_TRIP, IDX_SCRATCH_REFUSE];
+pub const ALL: &[&str] = &[
+    IDX_RESERVE_REFUSE,
+    IDX_APPLY_TRIP,
+    IDX_BACKFILL_TRIP,
+    IDX_SCRATCH_REFUSE,
+    IDX_BACKING_REFUSE,
+];

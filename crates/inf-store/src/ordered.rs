@@ -44,6 +44,11 @@ use inf_simd::lower_bound_u64;
 
 use crate::index_alias::AliasView;
 
+mod directory;
+mod pool;
+
+use pool::{Pool, PoolNode};
+
 /// Structural cap on a tree key (u16-safe; the DynamoDB key-cap
 /// precedent). S02's encoding ADR owns the semantic cap and the
 /// too-long ⇒ no-entry (counted) rule — the tree only refuses.
@@ -53,7 +58,7 @@ pub const ORDERED_KEY_MAX: usize = 1024;
 /// 16 levels astronomically sufficient; violated ⇒ corrupt tree).
 const MAX_HEIGHT: usize = 16;
 
-/// Null node id (pools never reach `u32::MAX` nodes — checked on alloc).
+/// Null node id (a pool issues ids below it: `NodeLimit`).
 const NONE: u32 = u32::MAX;
 
 /// An index entry's primary-key reference: the store's keyed hash of the
@@ -96,6 +101,9 @@ pub enum OrderedMapError {
     HeapFull,
     /// A node pool would exceed its u32 id space.
     NodeLimit,
+    /// The allocator refused a node pool's next chunk, or a page on that
+    /// chunk's path.
+    NoMemory,
 }
 
 /// Why [`OrderedMap::append`] refused (M4.5-S06, ADR-0078 D5). The
@@ -114,14 +122,15 @@ pub enum AppendError {
 /// domains can be assembled without probing internals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OrderedMapMemory {
-    /// Bytes reserved by the leaf pool (capacity, not just live nodes).
+    /// Bytes reserved by the leaf pool: its chunks, spares included, and
+    /// their directory pages.
     pub leaf_bytes: u64,
     /// Bytes reserved by the internal-node pool.
     pub internal_bytes: u64,
     /// Bytes reserved by the variable-key heap (zero for `Fixed8`).
     pub heap_bytes: u64,
-    /// The slack inside the above: free-listed nodes, unallocated pool
-    /// capacity, free heap classes, and size-class rounding.
+    /// The slack inside the above: free-listed and never-issued nodes of
+    /// the pools' chunks, free heap classes, and size-class rounding.
     pub slack_bytes: u64,
     /// Live entry count (equals `OrderedMap::len`).
     pub entries: u64,
@@ -282,72 +291,42 @@ impl<S: KeyScheme, const F: usize> Internal<S, F> {
     }
 }
 
-/// Typed node pool: `u32` ids, free-list recycling, no native pointers.
-struct Pool<T> {
-    nodes: Vec<T>,
-    free: Vec<u32>,
+impl<S: KeyScheme, const F: usize> PoolNode for Leaf<S, F> {
+    fn set_free(&mut self, next: u32) {
+        self.next = next;
+        if cfg!(debug_assertions) {
+            self.count = FREE_MARK;
+        }
+    }
+
+    fn free_link(&self) -> u32 {
+        self.next
+    }
+
+    fn is_free(&self) -> bool {
+        self.count == FREE_MARK
+    }
 }
 
-impl<T> Pool<T> {
-    fn new() -> Self {
-        Pool { nodes: Vec::new(), free: Vec::new() }
-    }
-
-    fn alloc(&mut self, node: T) -> Result<u32, OrderedMapError> {
-        if let Some(id) = self.free.pop() {
-            self.nodes[id as usize] = node;
-            return Ok(id);
-        }
-        let id = self.nodes.len();
-        if id >= NONE as usize {
-            return Err(OrderedMapError::NodeLimit);
-        }
-        // Bounded growth: Vec's amortized doubling would leave up to
-        // 100% capacity slack against the 40 B/entry gate (L5) — grow
-        // in ~12.5% steps instead (slack is measured, so the bound is
-        // visible in `memory()`, not folklore).
-        if self.nodes.len() == self.nodes.capacity() {
-            self.nodes.reserve_exact((self.nodes.capacity() / 8).max(64));
-        }
-        self.nodes.push(node);
-        Ok(id as u32)
-    }
-
-    fn release(&mut self, id: u32) {
-        debug_assert!((id as usize) < self.nodes.len());
-        self.free.push(id);
-    }
-
-    fn get(&self, id: u32) -> &T {
-        &self.nodes[id as usize]
-    }
-
-    fn get_mut(&mut self, id: u32) -> &mut T {
-        &mut self.nodes[id as usize]
-    }
-
-    /// Two distinct nodes mutably (the safe split-borrow pattern).
-    fn get2_mut(&mut self, a: u32, b: u32) -> (&mut T, &mut T) {
-        assert!(a != b, "get2_mut requires distinct ids");
-        let (a, b) = (a as usize, b as usize);
-        if a < b {
-            let (lo, hi) = self.nodes.split_at_mut(b);
-            (&mut lo[a], &mut hi[0])
-        } else {
-            let (lo, hi) = self.nodes.split_at_mut(a);
-            (&mut hi[0], &mut lo[b])
+impl<S: KeyScheme, const F: usize> PoolNode for Internal<S, F> {
+    fn set_free(&mut self, next: u32) {
+        self.children[0] = next;
+        if cfg!(debug_assertions) {
+            self.count = FREE_MARK;
         }
     }
 
-    fn reserved_bytes(&self) -> u64 {
-        (self.nodes.capacity() * size_of::<T>()) as u64
+    fn free_link(&self) -> u32 {
+        self.children[0]
     }
 
-    fn slack_bytes(&self) -> u64 {
-        let spare = self.nodes.capacity() - self.nodes.len() + self.free.len();
-        (spare * size_of::<T>()) as u64
+    fn is_free(&self) -> bool {
+        self.count == FREE_MARK
     }
 }
+
+/// The count of a node a pool holds free: above any fanout.
+const FREE_MARK: u16 = u16::MAX;
 
 // --- variable-key heap ----------------------------------------------------
 
@@ -522,8 +501,8 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// its split chain; no allocation happens here.
     pub fn insert_headroom(&self, additional: u64) -> bool {
         let margin = additional.saturating_add(2 * MAX_HEIGHT as u64);
-        (self.leaves.nodes.len() as u64).saturating_add(margin) < u64::from(NONE)
-            && (self.internals.nodes.len() as u64).saturating_add(margin) < u64::from(NONE)
+        u64::from(self.leaves.issued()).saturating_add(margin) < u64::from(NONE)
+            && u64::from(self.internals.issued()).saturating_add(margin) < u64::from(NONE)
     }
 
     /// L5 attribution snapshot from maintained pool/heap state plus one
@@ -1637,8 +1616,14 @@ impl OrderedCursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use inf_alloc::CountingAllocator;
+    use inf_foundation::fault::{self, FaultSpec};
     use proptest::prelude::*;
     use std::collections::BTreeSet;
+
+    /// Counts what each test's own thread allocates and frees.
+    #[global_allocator]
+    pub(super) static ALLOC: CountingAllocator = CountingAllocator::new();
 
     fn pk(raw: u64) -> PkRef {
         PkRef::from_key_hash(raw)
@@ -1966,6 +1951,63 @@ mod tests {
         assert_eq!(map.rebalance_deferred(), 1, "no new deferral");
         map.check_invariants();
         assert_eq!(map.len(), 26);
+    }
+
+    /// Every `try` of `op` refused in turn until it runs clean: each
+    /// refusal is `NoMemory` and leaves the tree as it was. Answers the
+    /// refusals.
+    fn refuse_each_try<S: KeyScheme>(
+        map: &mut OrderedMap<S>,
+        op: impl Fn(&mut OrderedMap<S>) -> Result<(), OrderedMapError>,
+    ) -> u64 {
+        for nth in 1.. {
+            let before = (map.len(), map.epoch, map.height, map.memory().total_bytes());
+            fault::arm(crate::fault::IDX_BACKING_REFUSE, FaultSpec::Nth(nth));
+            let got = op(map);
+            let fired = fault::fired(crate::fault::IDX_BACKING_REFUSE);
+            fault::disarm(crate::fault::IDX_BACKING_REFUSE);
+            if fired == 0 {
+                assert_eq!(got, Ok(()));
+                return nth - 1;
+            }
+            assert_eq!(got, Err(OrderedMapError::NoMemory), "try {nth}");
+            assert_eq!((map.len(), map.epoch, map.height), (before.0, before.1, before.2));
+            // What an earlier try of the same plan took stays, owned free.
+            assert!(nth > 1 || map.memory().total_bytes() == before.3, "the refused try kept");
+            map.check_invariants();
+        }
+        unreachable!("an op makes a bounded number of allocations")
+    }
+
+    #[test]
+    fn a_refused_chunk_or_page_leaves_the_tree_unchanged() {
+        let scrambled = |v: u64| key8(v.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let (mut fixed, mut var) = (OrderedMap::<Fixed8>::new(), OrderedMap::<VarKey>::new());
+        let mut appended = OrderedMap::<Fixed8>::new();
+        let mut refused = [0u64; 3];
+        for v in 0..3_000u64 {
+            refused[0] += refuse_each_try(&mut fixed, |map| {
+                map.insert(&scrambled(v), pk(v)).map(|inserted| assert!(inserted))
+            });
+            refused[1] += refuse_each_try(&mut var, |map| {
+                map.insert(&scrambled(v), pk(v)).map(|inserted| assert!(inserted))
+            });
+            refused[2] += refuse_each_try(&mut appended, |map| {
+                map.append(&key8(v), pk(v)).map_err(|error| match error {
+                    AppendError::Map(error) => error,
+                    AppendError::OutOfOrder => panic!("the keys ascend"),
+                })
+            });
+        }
+        for (map, refused) in [(&fixed, refused[0]), (&appended, refused[2])] {
+            // At least a chunk for 64 leaves, the pages of the second one
+            // included, each refused once.
+            let leaf_chunks = map.memory().leaf_bytes / (64 * size_of::<Leaf<Fixed8, 32>>() as u64);
+            assert!(refused > leaf_chunks, "VACUOUS: {refused} refusals, {leaf_chunks} chunks");
+            map.check_invariants();
+        }
+        assert!(refused[1] >= refused[0], "VACUOUS: {} refusals", refused[1]);
+        var.check_invariants();
     }
 
     fn full_scan_fixed(map: &FixedMap) -> Vec<(Vec<u8>, u64)> {

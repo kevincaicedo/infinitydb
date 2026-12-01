@@ -1657,6 +1657,13 @@ ordered_rows=(
   # is dropped with its edit: the documents hold, the replies do not.
   "inf_canary_plan_contained_skipped crate-test inf-doc test:json_apply contained_sites_keep_their_verdicts_and_the_outer_edits_document right: 6"
   "inf_canary_plan_contained_skipped crate-test inf-doc test:json_apply contained_array_sites_answer_from_the_pre_image right: [Some("
+  # An ordered map's node pool, against its model and the allocator's own
+  # account: the debug check of a second release is gone; a release
+  # allocates; a chunk no id entered is left out of the bytes. Each test
+  # replays the schedule the model's plant prints.
+  "inf_canary_pool_double_release crate-test inf-store lib a_second_release_of_an_id_is_caught a free id was released again"
+  "inf_canary_pool_release_allocs crate-test inf-store lib a_release_makes_no_allocator_call a release called the allocator"
+  "inf_canary_pool_spare_uncounted crate-test inf-store lib a_spare_chunk_is_counted memory after Acquire"
   # ADR-0156 D3: a control post sends the worker's wake after its message.
   # Planted, it sends none, and a waiting worker sleeps with the message
   # queued.
@@ -1888,6 +1895,8 @@ ordered_rows=(
   # Planted, the clock alone, and at the stall's end a client whose PING waits in the net for a
   # receive buffer is closed with it unread.
   "inf_canary_timeout_since_ignores_stall crate-test inf-sim lib timeout_spares_the_replies_of_a_stalled_cell reply-owed-close"
+  # A trim step of that pool frees past its budget.
+  "inf_canary_trim_unbounded crate-test inf-store lib a_trim_step_keeps_to_its_budget on a budget of 1"
   # ADR-0156 D3: only a consumed `Unlinked` or `AlreadyAbsent` drops a file's
   # owner. Planted, the cell drops it at any result, so a failed unlink is
   # never retried, and the dropped namespace's file is on the disk once

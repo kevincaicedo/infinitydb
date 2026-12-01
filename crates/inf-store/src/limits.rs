@@ -200,3 +200,15 @@ pub const HOLE_MARKS_MAX: u32 = 3;
 /// The hole marks' cap: `HOLE_MARKS_MAX` intervals under the census name
 /// `hole-marks`, filled while the cell serves.
 pub const HOLE_MARKS: Cap = Cap::entries::<HOLE_MARKS_MAX>("hole-marks", CapFill::Serving);
+
+/// Nodes in the first chunk of an ordered map's node pool, or the chunk's
+/// own count (`inf_foundation::limits::chunk_slots_for`) when that is fewer:
+/// a small tree holds 16 nodes of a kind, where every later chunk holds 64
+/// at the shipped fanout. Owner: the pool. Crossing: none; the 17th node
+/// takes the next chunk.
+pub const POOL_FIRST_CHUNK_NODES: u32 = 16;
+
+/// Spare chunks a pool of an ordered map keeps past a bracket's close or a
+/// trim. Owner: the closes and trims, which pass it. Crossing: the rest are
+/// returned to the allocator, and the next growth asks for them again.
+pub const POOL_SPARE_CHUNKS_KEEP: u32 = 1;

@@ -698,7 +698,6 @@ I	2	crates/inf-store/src/ns.rs	expect	bounded above	min with a u32 const before 
 I	1	crates/inf-store/src/ns/ddl.rs	expect	catalog epochs exhausted in one boot	an invariant on the writer's own counter: `CatalogEpochs::take` numbers one dequeued request at a time from 1 each boot with `checked_add`; 2^64 − 1 requests is ≈ 5.8 × 10^5 years at 10^6 a second, past which the node stops (the catalog epoch's limit row)
 I	1	crates/inf-store/src/ns/ddl.rs	unreachable	an answered slot holds verdict code {other}	the slot's own state: its one store is `DdlVerdict::code`, written before the epoch that makes the slot readable, so an answered slot holds one of the three codes
 C	1	crates/inf-store/src/ordered.rs	assert	Fixed8 keys are exactly 8 bytes	`crates/inf-store/src/index_key.rs:index_scalar_coerce` refuses utf8 keys above ORDERED_KEY_MAX and `index_key_encode` emits exactly 8 bytes for fixed8 types
-I	1	crates/inf-store/src/ordered.rs	assert	get2_mut requires distinct ids	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
 C	1	crates/inf-store/src/ordered.rs	assert	key exceeds ORDERED_KEY_MAX	`crates/inf-store/src/index_key.rs:index_scalar_coerce` refuses utf8 keys above ORDERED_KEY_MAX and `index_key_encode` emits exactly 8 bytes for fixed8 types
 I	2	crates/inf-store/src/ordered.rs	assert	tree height invariant violated	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
 I	1	crates/inf-store/src/ordered.rs	expect	meta planned	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
@@ -707,6 +706,12 @@ I	1	crates/inf-store/src/ordered.rs	expect	planned separator	B+ tree structural 
 I	1	crates/inf-store/src/ordered.rs	assert	fanout: at least 8	compile-time const block — never executes
 I	1	crates/inf-store/src/ordered.rs	assert	fanout: at most 256	compile-time const block — never executes
 I	1	crates/inf-store/src/ordered.rs	assert	fanout: even	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/pool.rs	assert	a node no chunk holds	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/pool.rs	assert	get2_mut requires distinct ids	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
+I	1	crates/inf-store/src/ordered/directory.rs	assert	the root holds every level it needs	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/pool.rs	assert	a node chunk is never regrown	the pool's own arithmetic: a frontier slot is below its chunk's count, and a chunk is reserved whole
+I	1	crates/inf-store/src/ordered/pool.rs	expect	the frontier is in a held chunk	the pool's own arithmetic: the frontier is below the slots its chunks hold
+I	1	crates/inf-store/src/ordered/pool.rs	expect	two live ids name two held chunks	the pool's own arithmetic: a live id is below the slots its chunks hold
 C	1	crates/inf-store/src/record.rs	assert	expiry exceeds u40 ms	`crates/inf-store/src/store.rs:CellStore::set` and `CellStore::expire` clamp to MAX_EXPIRE_MS; replayed / carried deadlines decode from the u40 TTL extension
 C	1	crates/inf-store/src/record.rs	assert	key exceeds u8 length	`crates/inf-store/src/store.rs:check_bounds` (every CellStore writer), `crates/inf-store/src/tiered.rs:TieredTable::append` (every tiered writer; `update`'s in-place arm rewrites an existing record's exact length under the same key), `TieredTable::append_extent`, `TieredTable::apply_image`, and `crates/inf-server/src/exec.rs` pre-checks MSET pairs
 C	1	crates/inf-store/src/record.rs	assert	value exceeds u24 length	`crates/inf-store/src/store.rs:check_bounds` (every CellStore writer), `crates/inf-store/src/tiered.rs:TieredTable::append` (every tiered writer; `update`'s in-place arm rewrites an existing record's exact length under the same key), `TieredTable::append_extent`, `TieredTable::apply_image`, and `crates/inf-server/src/exec.rs` pre-checks MSET pairs
