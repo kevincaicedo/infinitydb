@@ -1661,6 +1661,7 @@ mod tests {
     use inf_alloc::CountingAllocator;
     use inf_foundation::fault::{self, FaultSpec};
     use proptest::prelude::*;
+    use proptest::test_runner::{TestCaseError, TestRunner};
     use std::collections::BTreeSet;
 
     /// Counts what each test's own thread allocates and frees.
@@ -2148,6 +2149,81 @@ mod tests {
         out
     }
 
+    /// What a run at the heap's ceiling met: inserts a heap that owns all its
+    /// chunks refused, and keys of a block it took after one.
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Ceiling {
+        refused: u32,
+        relieved: u32,
+    }
+
+    // The same model at a heap ceiling the ops keep hitting (the
+    // regime the storm never reached — F-L08-02): an insert `HeapFull`
+    // leaves the tree unchanged, a remove never panics, and contents
+    // still equal the model.
+    fn at_the_heap_ceiling(ops: &[Op], chunks_max: u32) -> Result<Ceiling, TestCaseError> {
+        let mut map = VarMap::new(stamp());
+        // Chunks of four of the smallest block, which each of the ops'
+        // longer keys takes.
+        map.heap.geometry = heap::Geometry {
+            block_units_max: 4,
+            chunk_bytes_min: 64,
+            chunk_bytes_max: 64,
+            chunks_a_size: 1,
+            chunks_max,
+        };
+        let mut model = BTreeSet::new();
+        let mut met = Ceiling::default();
+        for op in ops {
+            match op {
+                Op::Insert(key, entry_ref) => match map.insert(key, pk(*entry_ref)) {
+                    Ok(inserted) => {
+                        prop_assert_eq!(inserted, model.insert((key.clone(), *entry_ref)));
+                        let block = inserted && key.len() > KEY_NODE_BYTES;
+                        met.relieved += u32::from(block && met.refused > 0);
+                    }
+                    Err(OrderedMapError::HeapFull) => {
+                        met.refused += u32::from(chunks_max > 0);
+                        let len = model.len() as u64;
+                        prop_assert_eq!(map.len(), len, "refused insert changed the tree");
+                    }
+                    Err(other) => prop_assert!(false, "unexpected {other:?}"),
+                },
+                Op::Remove(key, entry_ref) => {
+                    prop_assert_eq!(
+                        map.remove(key, pk(*entry_ref), &view(*entry_ref)),
+                        model.remove(&(key.clone(), *entry_ref))
+                    );
+                }
+            }
+            map.check_invariants();
+        }
+        let want: Vec<(Vec<u8>, u64)> = model.iter().cloned().collect();
+        prop_assert_eq!(full_scan(&map), want);
+        Ok(met)
+    }
+
+    /// Over random op sequences and ceilings, most of which the ops reach.
+    #[test]
+    fn matches_btree_model_at_the_heap_ceiling() {
+        let [runs, refused, relieved] = [0u32; 3].map(core::cell::Cell::new);
+        let mut runner = TestRunner::new(ProptestConfig::with_source_file(file!()));
+        let cases = (prop::collection::vec(op_strategy(), 1..400), 0u32..5);
+        let run = runner.run(&cases, |(ops, chunks_max)| {
+            let met = at_the_heap_ceiling(&ops, chunks_max)?;
+            runs.set(runs.get() + 1);
+            refused.set(refused.get() + u32::from(met.refused > 0));
+            relieved.set(relieved.get() + u32::from(met.relieved > 0));
+            Ok(())
+        });
+        if let Err(failed) = run {
+            panic!("{failed}");
+        }
+        let [runs, refused, relieved] = [runs, refused, relieved].map(|count| count.get());
+        assert!(refused * 4 > runs, "VACUOUS: {refused} of {runs} runs reached the ceiling");
+        assert!(relieved * 4 > runs, "VACUOUS: {relieved} of {runs} runs drew past a refusal");
+    }
+
     proptest! {
         // Append == insert over arbitrary ascending pair streams (the
         // ADR-0078 D5 equivalence, VarKey edition — zero-padding edges
@@ -2181,55 +2257,6 @@ mod tests {
             let scanned = full_scan(&map);
             let want: Vec<(Vec<u8>, u64)> = model.iter().cloned().collect();
             prop_assert_eq!(scanned, want);
-        }
-
-        // The same model at a heap ceiling the ops keep hitting (the
-        // regime the storm never reached — F-L08-02): an insert `HeapFull`
-        // leaves the tree unchanged, a remove never panics, and contents
-        // still equal the model.
-        #[test]
-        fn matches_btree_model_at_the_heap_ceiling(
-            ops in prop::collection::vec(op_strategy(), 1..400),
-            chunks_max in 0u32..5,
-        ) {
-            let mut map = VarMap::new(stamp());
-            // Chunks of four of the smallest block, which each of the ops'
-            // longer keys takes.
-            map.heap.geometry = heap::Geometry {
-                block_units_max: 4,
-                chunk_bytes_min: 64,
-                chunk_bytes_max: 64,
-                chunks_a_size: 1,
-                chunks_max,
-            };
-            let mut model = BTreeSet::new();
-            let mut heap_full = 0u32;
-            for op in &ops {
-                match op {
-                    Op::Insert(key, entry_ref) => match map.insert(key, pk(*entry_ref)) {
-                        Ok(inserted) => {
-                            prop_assert_eq!(inserted, model.insert((key.clone(), *entry_ref)));
-                        }
-                        Err(OrderedMapError::HeapFull) => {
-                            heap_full += 1;
-                            prop_assert_eq!(map.len(), model.len() as u64, "refused insert changed \
-                                 the tree");
-                        }
-                        Err(other) => prop_assert!(false, "unexpected {other:?}"),
-                    },
-                    Op::Remove(key, entry_ref) => {
-                        prop_assert_eq!(
-                            map.remove(key, pk(*entry_ref), &view(*entry_ref)),
-                            model.remove(&(key.clone(), *entry_ref))
-                        );
-                    }
-                }
-                map.check_invariants();
-            }
-            let scanned = full_scan(&map);
-            let want: Vec<(Vec<u8>, u64)> = model.iter().cloned().collect();
-            prop_assert_eq!(scanned, want);
-            let _ = heap_full;
         }
 
         // Cursor-under-mutation: pairs present for the WHOLE scan are
