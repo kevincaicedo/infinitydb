@@ -82,10 +82,15 @@ impl ForgetfulDirFs {
         set(&mut self.faults.borrow_mut());
     }
 
+    /// What is armed and has not fired.
+    fn armed(&self) -> u32 {
+        let faults = self.faults.borrow();
+        faults.refuse_opens + faults.fail_barriers + faults.refuse_renames
+    }
+
     /// Nothing armed is left to fire.
     fn spent(&self) -> bool {
-        let faults = self.faults.borrow();
-        (faults.refuse_opens, faults.fail_barriers, faults.refuse_renames) == (0, 0, 0)
+        self.armed() == 0
     }
 
     /// The cut's own part: the names a failed barrier owed, gone.
@@ -580,11 +585,35 @@ enum Ends {
 }
 
 impl Ends {
-    fn arm(self, rig: &Rig) {
+    fn arm(self, rig: &Rig, attempts: u32) {
         rig.fs.arm(|faults| match self {
-            Ends::RefusedRename => faults.refuse_renames = 1,
-            Ends::Abandoned => faults.fail_barriers = 1,
+            Ends::RefusedRename => faults.refuse_renames = attempts,
+            Ends::Abandoned => faults.fail_barriers = attempts,
         });
+    }
+
+    /// A cell whose preload passes the interval once, the attempt that began
+    /// ended, the faults armed for `attempts` of them. An ended attempt is
+    /// counted ahead of the next one's begin, which it backs off.
+    fn first_automatic(self, attempts: u32, seed: u64) -> (Rig, State) {
+        let mut rig = Rig::first(scenario(seed, 8 << 10));
+        let mut client = rig.connect();
+        let create: &[&[u8]] =
+            &[b"INF.NS", b"CREATE", b"gate", b"MODE", b"durable", b"FSYNC", b"everysec"];
+        rig.ok(&mut client, create);
+        rig.ok(&mut client, &[b"INF.NS", b"USE", b"gate"]);
+        self.arm(&rig, attempts);
+        let mut model = State::new();
+        while rig.stats().ckpt_in_progress == 0 && rig.published() == 0 {
+            rig.write(&mut client, &mut model, 1);
+        }
+        assert_eq!(rig.fs.armed(), attempts, "VACUOUS attempt-ended: {self:?} seed {seed}");
+        let fired = rig.ends_in(ENDS_IN, |rig| rig.fs.armed() == attempts - 1);
+        assert!(fired, "VACUOUS attempt-ended: {self:?} seed {seed}");
+        let next = |rig: &Rig| rig.ended() == 1 || rig.stats().ckpt_in_progress == 1;
+        assert!(rig.ends_in(ENDS_IN, next), "{self:?} seed {seed}: neither ended nor begun");
+        assert_eq!(rig.ended(), 1, "{self:?} seed {seed}: the ended attempt was not counted");
+        (rig, model)
     }
 }
 
@@ -602,7 +631,7 @@ fn an_ended_attempts_request_is_answered_by_the_next() {
             let row = format!("{ends:?}, {requests} requests, seed {seed}");
             let (mut rig, _, model) = Rig::loaded(scenario(seed, 0));
             let mut clients: Vec<Client> = (0..requests).map(|_| rig.connect()).collect();
-            ends.arm(&rig);
+            ends.arm(&rig, 1);
             rig.send(&clients[0], &[b"INF.CKPT", b"WAIT"]);
             let ended = |rig: &Rig| rig.fs.spent() && rig.stats().ckpt_in_progress == 0;
             assert!(rig.ends_in(ENDS_IN, ended), "VACUOUS attempt-ended: {row}");
@@ -635,21 +664,7 @@ fn an_ended_attempts_request_is_answered_by_the_next() {
 fn an_ended_attempts_interval_is_due_still() {
     for ends in [Ends::RefusedRename, Ends::Abandoned] {
         for seed in 0..4 {
-            // The preload's bytes pass the interval once.
-            let shape = scenario(seed, 8 << 10);
-            let mut rig = Rig::first(shape);
-            let mut client = rig.connect();
-            let create: &[&[u8]] =
-                &[b"INF.NS", b"CREATE", b"gate", b"MODE", b"durable", b"FSYNC", b"everysec"];
-            rig.ok(&mut client, create);
-            rig.ok(&mut client, &[b"INF.NS", b"USE", b"gate"]);
-            ends.arm(&rig);
-            let mut model = State::new();
-            while rig.ended() == 0 && rig.published() == 0 {
-                rig.write(&mut client, &mut model, 1);
-            }
-            let first = (rig.ended(), rig.published());
-            assert_eq!(first, (1, 0), "VACUOUS attempt-ended: {ends:?} seed {seed}");
+            let (mut rig, model) = ends.first_automatic(1, seed);
             let again = rig.ends_in(ENDS_IN, |rig| rig.published() == 1);
             assert!(again, "{ends:?} seed {seed}: the interval was lost");
             rig.cut_and_reboot().expect("booted").holds(&model);

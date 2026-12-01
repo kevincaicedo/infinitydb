@@ -1327,6 +1327,10 @@ ordered_rows=(
   # A checkpoint directory that cannot be opened asked no barrier (ADR-0221 D4). Planted,
   # its refusal abandons the image and the dataset is walked again.
   "inf_canary_ckpt_open_abandons crate-test inf-sim lib a_refused_open_keeps_its_image a second walk"
+  # The phase is live until the rename succeeds, so a refused one is an abort (ADR-0221
+  # D4). Planted, it is Idle ahead of the rename: nothing is counted or handed back.
+  "inf_canary_ckpt_publish_idles crate-test inf-sim lib an_ended_attempts_request_is_answered_by_the_next the request was lost: RefusedRename"
+  "inf_canary_ckpt_publish_idles crate-test inf-sim lib an_ended_attempts_interval_is_due_still RefusedRename seed 0: the ended attempt was not counted"
   # The checkpoint wait list holds its one key from its build, before the cell serves, its map
   # filled whole at assembly (ADR-0177 D5). Planted, the build holds a second key, past the
   # map's cap of one, and the plane's assembly refuses it.

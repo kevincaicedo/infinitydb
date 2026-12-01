@@ -575,6 +575,12 @@ impl<F: SegmentFs> CkptCell<F> {
         let (bytes, padding) = (st.stream.file_bytes(), st.stream.padding_bytes());
         let bound_splits = st.bound_splits;
         let staged = self.dir.join(ick_staging_file_name(id));
+        // Canary: the phase is Idle ahead of the rename, so its refusal is no
+        // abort.
+        #[cfg(inf_canary_ckpt_publish_idles)]
+        {
+            self.phase = CkptPhase::Idle;
+        }
         if let Err(err) = self.fs.rename(&staged, &self.dir.join(ick_file_name(id))) {
             self.abort("publish", &err.to_string());
             return None;
