@@ -964,6 +964,12 @@ fn count_receivers<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             let walked = registry.receivers_walked(name, counted);
             debug_assert_eq!(*count, walked, "a list's number is its members no PUBLISH counts");
         }
+        // Canary: the list is recounted by its members' slots.
+        #[cfg(inf_canary_numsub_walks_slots)]
+        {
+            let counted = |key| conns.get_mut(key).is_some_and(|conn| conn.side() == Side::Counted);
+            *count = registry.receivers_walked(name, counted);
+        }
         // Canary: the as-built count, which the owner of a name alone answers.
         #[cfg(inf_canary_numsub_owner_flags)]
         {

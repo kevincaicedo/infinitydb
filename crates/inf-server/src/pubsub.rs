@@ -462,6 +462,33 @@ pub(crate) struct PubSubCell<K: Copy + Eq> {
     owned: BTreeMap<Vec<u8>, Vec<u32>>,
     patterns: BTreeMap<Vec<u8>, Vec<u32>>,
     bytes: usize,
+    meter: ListMeter,
+}
+
+/// A test's meter of what a count and a fall read of the delivery lists; nothing in any other
+/// build.
+#[derive(Debug, Default)]
+struct ListMeter {
+    #[cfg(test)]
+    lookups: core::cell::Cell<usize>,
+    #[cfg(test)]
+    members: core::cell::Cell<usize>,
+}
+
+impl ListMeter {
+    /// One list looked up by its name.
+    fn lookup(&self) {
+        #[cfg(test)]
+        self.lookups.set(self.lookups.get() + 1);
+    }
+
+    /// `passed` members of a list read.
+    fn members(&self, passed: usize) {
+        #[cfg(test)]
+        self.members.set(self.members.get() + passed);
+        #[cfg(not(test))]
+        let _ = passed;
+    }
 }
 
 /// Whether a `PUBLISH` run now would count a connection: its slot's column
@@ -595,6 +622,7 @@ impl<K: Copy + Eq> PubSubCell<K> {
             owned: BTreeMap::new(),
             patterns: BTreeMap::new(),
             bytes: 0,
+            meter: ListMeter::default(),
         }
     }
 
@@ -692,10 +720,26 @@ impl<K: Copy + Eq> PubSubCell<K> {
     /// member in the list of each of `names`, its confirmed subscriptions of
     /// `kind`.
     pub(crate) fn uncount(&mut self, kind: SubKind, names: &[Vec<u8>], conn: K) {
-        let receiving = &mut self.names_mut(kind).receiving;
+        let local = match kind {
+            SubKind::Channel => &mut self.channel_names,
+            SubKind::Pattern => &mut self.pattern_names,
+        };
         for name in names {
-            let Some(list) = receiving.get_mut(name) else { continue };
+            // Canary: each lookup of the pass is made 64 times.
+            if cfg!(inf_canary_numsub_uncount_repeats) {
+                for _ in 1..64 {
+                    self.meter.lookup();
+                    core::hint::black_box(local.receiving.get(core::hint::black_box(name)));
+                }
+            }
+            self.meter.lookup();
+            let Some(list) = local.receiving.get_mut(name) else { continue };
             debug_assert!(list.conns.contains(&conn), "a held name's list holds its connection");
+            // Canary: the list is scanned for its connection too.
+            if cfg!(inf_canary_numsub_uncount_scans) {
+                self.meter.members(list.conns.len());
+                core::hint::black_box(list.conns.contains(&core::hint::black_box(conn)));
+            }
             list.uncount();
         }
     }
@@ -835,17 +879,19 @@ impl<K: Copy + Eq> PubSubCell<K> {
     /// How many of this cell's connections a `PUBLISH` to `channel` counts for the channel
     /// (ADR-0218 A2), `None` where the list's number is past its members.
     pub(crate) fn receivers(&self, channel: &[u8]) -> Option<u32> {
+        self.meter.lookup();
         self.channel_names.receiving.get(channel).map_or(Some(0), NameList::receivers)
     }
 
     /// The same, read off the members' slots: a walk of the list.
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, inf_canary_numsub_walks_slots))]
     pub(crate) fn receivers_walked(
         &self,
         channel: &[u8],
         mut counted: impl FnMut(K) -> bool,
     ) -> u32 {
         let list = self.channel_names.receiving.get(channel);
+        self.meter.members(list.map_or(0, |list| list.conns.len()));
         let members = list.into_iter().flat_map(|list| &list.conns);
         members.map(|&conn| u32::from(counted(conn))).sum()
     }
@@ -853,7 +899,15 @@ impl<K: Copy + Eq> PubSubCell<K> {
     /// Whether `channel`'s delivery list holds `conn`: a scan of the list.
     pub(crate) fn receives(&self, channel: &[u8], conn: K) -> bool {
         let list = self.channel_names.receiving.get(channel);
+        self.meter.members(list.map_or(0, |list| list.conns.len()));
         list.is_some_and(|list| list.conns.contains(&conn))
+    }
+
+    /// What the counts and the falls have read of the delivery lists: lists looked up, and
+    /// members of them.
+    #[cfg(test)]
+    pub(crate) fn list_reads_for_test(&self) -> (usize, usize) {
+        (self.meter.lookups.get(), self.meter.members.get())
     }
 
     /// Puts the list's number past its members, as no transition does.

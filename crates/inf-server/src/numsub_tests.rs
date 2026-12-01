@@ -442,6 +442,78 @@ fn a_mass_close_leaves_the_one_that_stands() {
     assert_eq!(counts(&mut rig, &mut asker, &ch), (counted(&ch, 0), ":0\r\n".into()));
 }
 
+/// What a leg and a fall read of `cell`'s delivery lists.
+fn list_reads(rig: &Rig, cell: usize) -> (usize, usize) {
+    rig.cells[cell].plane.shared.pubsub.borrow().list_reads_for_test()
+}
+
+/// A leg looks each of its names up once and reads no member of their lists, however many they
+/// hold: only a debug build's recompute walks them, once a name.
+#[test]
+fn a_leg_reads_no_member_of_its_lists() {
+    const FAR: usize = 1;
+    const SUBSCRIBERS: usize = 3;
+    let mut rig = Rig::new(2);
+    let mut asker = Client::connect(&mut rig, 0, 100, Protocol::Resp2);
+    let names: Vec<Vec<u8>> = (0..5).map(|n| rig.key_on(n % 2, &format!("n{n}"))).collect();
+    let mut subscribe: Vec<&[u8]> = vec![b"SUBSCRIBE"];
+    let mut numsub: Vec<&[u8]> = vec![b"PUBSUB", b"NUMSUB"];
+    subscribe.extend(names.iter().map(Vec::as_slice));
+    numsub.extend(names.iter().map(Vec::as_slice));
+    for fd in (101..).take(SUBSCRIBERS) {
+        let mut subscriber = Client::connect(&mut rig, FAR, fd, Protocol::Resp3);
+        exchange(&mut rig, &mut subscriber, &[&subscribe]);
+    }
+    let (looked_up, read) = list_reads(&rig, FAR);
+    let answer = exchange(&mut rig, &mut asker, &[&numsub]);
+    let counts: String =
+        names.iter().map(|name| format!("{}:{SUBSCRIBERS}\r\n", bulk(name))).collect();
+    assert_eq!(answer, format!("*{}\r\n{counts}", 2 * names.len()), "engagement");
+    let (lookups, members) = list_reads(&rig, FAR);
+    assert_eq!(lookups - looked_up, names.len(), "numsub-leg-lookups");
+    let recomputed = if cfg!(debug_assertions) { names.len() * SUBSCRIBERS } else { 0 };
+    assert_eq!(members - read, recomputed, "numsub-leg-walks");
+}
+
+/// What the fall of one subscriber of 20 names reads, two others standing: lists looked up, and
+/// members of them.
+fn fall_reads() -> (usize, usize) {
+    const NEAR: usize = 0;
+    const OWNER: usize = 1;
+    let mut rig = Rig::new(2);
+    let names: Vec<Vec<u8>> = (0..20).map(|n| rig.key_on(n % 2, &format!("n{n}"))).collect();
+    let key = rig.key_on(1, "k");
+    let mut subscribe: Vec<&[u8]> = vec![b"SUBSCRIBE"];
+    subscribe.extend(names.iter().map(Vec::as_slice));
+    for fd in 100..103 {
+        let mut subscriber = Client::connect(&mut rig, NEAR, fd, Protocol::Resp3);
+        exchange(&mut rig, &mut subscriber, &[&subscribe]);
+        if fd == 102 {
+            rig.freeze(OWNER, true);
+            subscriber.send(&rig, &[&[b"GET", &key]]);
+            rig.rounds(2);
+        }
+    }
+    let (looked_up, read) = list_reads(&rig, NEAR);
+    rig.eof(NEAR, 102);
+    rig.rounds(2);
+    assert_eq!(half_closed(&rig, NEAR), 1, "engagement");
+    let (lookups, members) = list_reads(&rig, NEAR);
+    (lookups - looked_up, members - read)
+}
+
+/// A fall looks each of its connection's names up once.
+#[test]
+fn a_fall_looks_each_name_up_once() {
+    assert_eq!(fall_reads().0, 20, "numsub-fall-lookups");
+}
+
+/// A fall reads no member of its names' lists.
+#[test]
+fn a_fall_scans_no_list() {
+    assert_eq!(fall_reads().1, 0, "numsub-fall-scans");
+}
+
 /// A subscriber whose kill is marked and not swept counts, as it does for a `PUBLISH` (ADR-0218
 /// D11); swept, it does not.
 #[test]
