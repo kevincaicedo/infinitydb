@@ -1664,7 +1664,7 @@ fn cell_main(
             if wiring.drained_cells.load(std::sync::atomic::Ordering::Acquire) == args.cells.get() {
                 // The next boot's first try finds the directory free, unless a
                 // file write or sync is still in this ring (ADR-0222 D4).
-                cell_loop.release();
+                cell_loop.release(plane);
                 return CleanStop(());
             }
             // Only a cell still draining takes the deadline, so the line
@@ -1762,7 +1762,7 @@ mod never {
             match self.0 {}
         }
 
-        fn release_hold(&mut self, _: &inf_runtime::LoopSeal) {
+        fn release_hold(&mut self, _: &inf_runtime::LoopSeal) -> inf_runtime::CellMemory {
             match self.0 {}
         }
     }

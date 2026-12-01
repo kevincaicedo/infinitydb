@@ -33,7 +33,7 @@ use crate::driver::{
     AcceptFailure, BackendDriver, Capabilities, Completion, CompletionResult, IoOp, RawFd,
     StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
 };
-use crate::hold::{HoldsRing, OwnerHold, Pinned};
+use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
 use crate::reactor::LoopSeal;
 use crate::token::CompletionToken;
 
@@ -533,9 +533,11 @@ impl HoldsRing for KqueueDriver {
         self.pinned.as_ref()
     }
 
-    /// Nothing is registered to give back.
-    fn release_hold(&mut self, _seal: &LoopSeal) {
+    /// Nothing is registered to give back, and every file operation ended in
+    /// the call that made it.
+    fn release_hold(&mut self, _seal: &LoopSeal) -> CellMemory {
         self.pinned = None;
+        CellMemory::Free
     }
 }
 

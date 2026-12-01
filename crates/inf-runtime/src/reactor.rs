@@ -41,7 +41,7 @@ use inf_foundation::time::{Clock, Nanos};
 use crate::cold::{ColdDeliveryBudget, ColdPreparationBudget};
 use crate::driver::{BackendDriver, Completion, IoOp, Wait};
 use crate::executor::{CellExecutor, ExecutorProgress};
-use crate::hold::{HoldsRing, Pinned};
+use crate::hold::{CellMemory, HoldsRing, Pinned};
 use crate::limits::{PARK_CEILING_MAX, TIMER_DELIVERIES_PER_TURN};
 use crate::sched::{GroupClass, GroupScheduler};
 use crate::timer::{Consumed, TimerNotice, TimerOutcome, TimerSet, Timers};
@@ -630,12 +630,20 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
 
     /// Ends the loop at a clean stop, its driver asked first to give the data
     /// directory's hold back (ADR-0222 D4). The loop is gone with the call, so
-    /// nothing is submitted after it.
-    pub fn release(mut self)
+    /// nothing is submitted after it. Its plane goes with it: freed after the
+    /// ring is closed, and left to the process's end, which is next, while a
+    /// request of the ring is over the plane's memory. A closed ring ends no
+    /// such request, and what it writes is whatever that memory then holds.
+    pub fn release<P: CellPlane>(mut self, plane: P)
     where
         D: HoldsRing,
     {
-        self.driver.release_hold(&LoopSeal(()));
+        let memory = self.driver.release_hold(&LoopSeal(()));
+        drop(self);
+        match memory {
+            CellMemory::Free => drop(plane),
+            CellMemory::InFlight => core::mem::forget(plane),
+        }
     }
 
     pub fn driver(&self) -> &D {

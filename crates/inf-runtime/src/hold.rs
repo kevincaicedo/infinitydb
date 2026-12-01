@@ -163,6 +163,18 @@ impl Pinned {
     }
 }
 
+/// What the kernel still has of a cell's own memory for a request of its
+/// ring: the bytes a [`StableBytes`](crate::StableBytes) or a
+/// [`StableBytesMut`](crate::StableBytesMut) names until the request ends.
+#[must_use]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CellMemory {
+    /// No request is over it.
+    Free,
+    /// A file write, sync or read has not been reaped.
+    InFlight,
+}
+
 /// A driver a durable cell can recover over.
 pub trait HoldsRing {
     /// The driver's pin, to the loop that owns the driver; none where the
@@ -173,8 +185,9 @@ pub trait HoldsRing {
     /// the directory free (ADR-0222 D4). A driver with a file write or sync
     /// still in its ring keeps the hold: the kernel gives it back once the
     /// last of them has ended, and the next boot waits for that. Asked only by
-    /// the loop's release, which takes the loop: nothing submits after it.
-    fn release_hold(&mut self, seal: &LoopSeal);
+    /// the loop's release, which takes the loop: nothing submits after it. The
+    /// answer says whether the memory of the loop's cell may be freed.
+    fn release_hold(&mut self, seal: &LoopSeal) -> CellMemory;
 }
 
 /// The file system a directory is on, as far as ADR-0222 D6 reads it.

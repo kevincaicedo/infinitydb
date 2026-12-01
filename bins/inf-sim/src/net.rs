@@ -14,9 +14,9 @@ use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_log::fs::sim::BarrierKind;
 use inf_runtime::{
-    AcceptFailure, BackendDriver, Capabilities, Completion, CompletionResult, CompletionToken,
-    HoldsRing, IoClass, IoOp, LoopSeal, OwnerHold, Pinned, RawFd, StableBytes, StableBytesMut,
-    SubmitStats, TokenClass, Wait, WriteBarrier, classify_accept_errno,
+    AcceptFailure, BackendDriver, Capabilities, CellMemory, Completion, CompletionResult,
+    CompletionToken, HoldsRing, IoClass, IoOp, LoopSeal, OwnerHold, Pinned, RawFd, StableBytes,
+    StableBytesMut, SubmitStats, TokenClass, Wait, WriteBarrier, classify_accept_errno,
 };
 use inf_server::SimDisk;
 
@@ -1113,8 +1113,11 @@ impl HoldsRing for SimDriver {
         Some(&self.pinned)
     }
 
-    /// A driver with no directory has nothing to give back.
-    fn release_hold(&mut self, _seal: &LoopSeal) {}
+    /// A driver with no directory has nothing to give back; what it deferred
+    /// is touched only by a later call, which a released loop never makes.
+    fn release_hold(&mut self, _seal: &LoopSeal) -> CellMemory {
+        CellMemory::Free
+    }
 }
 
 impl BackendDriver for SimDriver {

@@ -77,8 +77,8 @@ pub use gate::{
     WaitList, WaitNodes, WaitPool, WaitingView, WatermarkGate, WatermarkSeat, WatermarkWait,
 };
 pub use hold::{
-    FileSystem, HoldsRing, NamedDirectory, OwnerHold, PathNames, Pinned, file_system_of,
-    open_directory, open_lock_at,
+    CellMemory, FileSystem, HoldsRing, NamedDirectory, OwnerHold, PathNames, Pinned,
+    file_system_of, open_directory, open_lock_at,
 };
 pub use reactor::{
     CellLoop, CellPlane, IterStats, LoopConfig, LoopCx, LoopSeal, ParkCeiling, ParkCeilingTooLong,

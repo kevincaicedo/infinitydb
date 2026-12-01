@@ -58,7 +58,7 @@ use crate::driver::{
     AcceptFailure, BackendDriver, Capabilities, Completion, CompletionResult, IoOp, RawFd,
     StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
 };
-use crate::hold::{HoldsRing, OwnerHold, Pinned};
+use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
 use crate::reactor::LoopSeal;
 use crate::token::CompletionToken;
 
@@ -166,6 +166,12 @@ impl OpState {
             | OpState::WakeWatch
             | OpState::TierRead { .. } => false,
         }
+    }
+
+    /// Whether the request may be over its cell's own memory: every file
+    /// operation, a read among them (a sync is linked behind its write).
+    const fn is_over_cell_memory(&self) -> bool {
+        self.is_file_write_or_sync() || matches!(self, OpState::TierRead { .. })
     }
 }
 
@@ -1417,12 +1423,17 @@ impl HoldsRing for UringDriver {
         self.pinned.as_ref()
     }
 
-    fn release_hold(&mut self, _seal: &LoopSeal) {
+    fn release_hold(&mut self, _seal: &LoopSeal) -> CellMemory {
         // Canary: a clean stop leaves the hold to the ring's teardown.
-        if cfg!(inf_canary_release_missing) || self.pinned.is_none() || self.holds_file_op() {
-            return;
+        let kept = cfg!(inf_canary_release_missing) || self.holds_file_op();
+        if self.pinned.is_some() && !kept {
+            self.give_hold_back();
         }
-        self.give_hold_back();
+        if self.states.values().any(OpState::is_over_cell_memory) {
+            CellMemory::InFlight
+        } else {
+            CellMemory::Free
+        }
     }
 }
 

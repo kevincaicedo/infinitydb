@@ -6,7 +6,8 @@
 //! A ring keeps the data directory's lock until the kernel has freed it
 //! (ADR-0222 D1, D3, D4), at the driver: the hold's own descriptor gone, the
 //! lock stays with the ring's registered file; a refused registration is no
-//! driver; a released loop gives the lock back, over no file write alone.
+//! driver; a released loop gives the lock back, over no file write alone, and
+//! frees its cell's memory over no file operation alone.
 #![cfg(all(target_os = "linux", feature = "uring"))]
 
 use std::fs::{File, TryLockError};
@@ -14,8 +15,8 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use inf_alloc::BufferPool;
@@ -23,9 +24,9 @@ use inf_foundation::bounded::{Cap, CapCensus, CapFill};
 use inf_foundation::time::StdClock;
 use inf_foundation::{CellId, FileOffset};
 use inf_runtime::{
-    BackendDriver, CellLoop, CompletionToken, ExecutorLayout, FileSystem, IoOp, LoopConfig,
-    NamedDirectory, OwnerHold, StableBytes, TimerSet, TokenClass, UringDriver, Wait, WriteBarrier,
-    file_system_of, open_directory,
+    BackendDriver, CellLoop, CellPlane, Completion, CompletionToken, ExecutorLayout, FileSystem,
+    IoOp, LoopConfig, LoopCx, NamedDirectory, OwnerHold, StableBytes, StableBytesMut, TimerSet,
+    TokenClass, UringDriver, Wait, WriteBarrier, file_system_of, open_directory,
 };
 
 #[path = "support/uring_env.rs"]
@@ -144,14 +145,33 @@ fn ring_over(dir: &Path) -> OwnedFd {
     }
 }
 
-/// The loop a cell runs over `driver`, released as at a clean stop.
-fn release(driver: UringDriver) {
+/// A cell's plane that says when its memory is freed.
+struct Plane(Arc<AtomicBool>);
+
+impl Drop for Plane {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl CellPlane for Plane {
+    fn on_completion(&mut self, _: &mut LoopCx<'_>, _: Completion) {}
+    fn parse_execute(&mut self, _: &mut LoopCx<'_>) {}
+    fn respond(&mut self, _: &mut LoopCx<'_>) {}
+}
+
+/// The loop a cell runs over `driver`, released as at a clean stop: whether
+/// its plane's memory was freed.
+fn release(driver: UringDriver) -> bool {
     const OWNERS: Cap = Cap::entries::<1>("owner-hold-owners", CapFill::Serving);
     let (census, serve_mark) = CapCensus::new(CellId(0));
     let timers = TimerSet::build(OWNERS, &census).expect("the timer set");
     let executor = ExecutorLayout::new(&census).build().expect("no class");
     let (pool, config) = (BufferPool::new(4, 4096), LoopConfig::default());
-    CellLoop::new(driver, StdClock::new(), pool, config, serve_mark, timers, executor).release();
+    let freed = Arc::new(AtomicBool::new(false));
+    CellLoop::new(driver, StdClock::new(), pool, config, serve_mark, timers, executor)
+        .release(Plane(freed.clone()));
+    freed.load(Ordering::Acquire)
 }
 
 #[test]
@@ -162,13 +182,41 @@ fn a_released_loop_gives_the_directory_back_at_once() {
     let ring = ring_over(&dir);
     assert_eq!(driver.file_ops_in_flight(), 0);
     assert!(!is_free(&dir), "the ring holds the directory until its loop's release");
-    release(driver);
+    let freed = release(driver);
     assert!(is_free(&dir), "a loop released over no file write gives the directory back");
+    assert!(freed, "a plane no request is over is freed with its loop");
+    drop(ring);
+}
+
+/// A read of an empty pipe is in the ring until a writer fills it. It changes
+/// no file, so the directory goes back; it writes into the cell's memory.
+#[test]
+fn a_loop_released_over_a_file_read_gives_the_directory_back_and_keeps_its_plane() {
+    let _alone = no_child_starts();
+    let dir = fresh_dir("read");
+    let mut driver = pinned(hold(&dir));
+    let (reader, _writer) = std::io::pipe().expect("pipe");
+    let bytes: &'static mut [u8] = Box::leak(vec![0_u8; 4096].into_boxed_slice());
+    driver.push(IoOp::TierRead {
+        fd: reader.as_raw_fd(),
+        offset: FileOffset::new(0).expect("the first byte"),
+        // SAFETY: the bytes are leaked: they outlive the ring.
+        buf: unsafe { StableBytesMut::new(bytes) },
+        token: CompletionToken::new(TokenClass::TierRead, 1, 0),
+    });
+    let mut reaped = Vec::new();
+    let mut pool = BufferPool::new(4, 4096);
+    driver.submit_and_reap(&mut pool, Wait::Poll, &mut reaped).expect("submit");
+    assert!(reaped.is_empty(), "the read is in flight: {reaped:?}");
+    let ring = ring_over(&dir);
+    let freed = release(driver);
+    assert!(is_free(&dir), "a read changes no byte of the directory");
+    assert!(!freed, "a plane is freed under a read the kernel still has");
     drop(ring);
 }
 
 /// A write to a full pipe is in the ring until a reader drains it, so the
-/// release is over a file write the kernel still has.
+/// release is over a file write the kernel still has, as a zero-fill slice is.
 #[test]
 fn a_loop_released_over_a_file_write_keeps_the_directory_until_its_ring_ends() {
     let dir = fresh_dir("kept");
@@ -193,8 +241,9 @@ fn a_loop_released_over_a_file_write_keeps_the_directory_until_its_ring_ends() {
     assert!(reaped.is_empty(), "the write is in flight: {reaped:?}");
     assert_eq!(driver.file_ops_in_flight(), 1);
     let ring = ring_over(&dir);
-    release(driver);
+    let freed = release(driver);
     assert!(!is_free(&dir), "the kernel still has a write of this ring");
+    assert!(!freed, "a plane is freed under a write the kernel still reads from it");
     drop(ring);
     assert!(freed_in_time(&dir), "the ring never gave the directory back");
 }
