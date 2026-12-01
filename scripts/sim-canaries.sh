@@ -1546,7 +1546,7 @@ ordered_rows=(
   # free takes a block that is free already; an acquire leaves the list heads to the first draw
   # after it; the trim mark counts spares under a live last chunk; a block that merges with the
   # one before it keeps its first tag; a free merges with no neighbour; a draw takes its free
-  # block whole. Each test replays the schedule the model's plant prints, at the shipped sizes.
+  # block whole. Each test replays the operation of the model's property, at the shipped sizes.
   "inf_canary_heap_free_ignores_length crate-test inf-store lib a_free_of_another_length_is_refused 32 B were freed as"
   "inf_canary_heap_free_unchecked crate-test inf-store lib a_second_free_is_refused a free block was freed again"
   "inf_canary_heap_heads_late crate-test inf-store lib an_owned_draw_makes_no_allocator_call an owned draw called the allocator"
@@ -1794,7 +1794,7 @@ ordered_rows=(
   # An ordered map's node pool, against its model and the allocator's own
   # account: the debug check of a second release is gone; a release
   # allocates; a chunk no id entered is left out of the bytes. Each test
-  # replays the schedule the model's plant prints.
+  # replays the operation of the model's property, at the shipped sizes.
   "inf_canary_pool_double_release crate-test inf-store lib a_second_release_of_an_id_is_caught a free id was released again"
   "inf_canary_pool_release_allocs crate-test inf-store lib a_release_makes_no_allocator_call a release called the allocator"
   "inf_canary_pool_spare_uncounted crate-test inf-store lib a_spare_chunk_is_counted memory after Acquire"
