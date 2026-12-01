@@ -74,11 +74,15 @@ struct Launched {
 }
 
 fn launch(dir: &Path) -> Launched {
+    launch_cells(dir, 1)
+}
+
+fn launch_cells(dir: &Path, cells: u16) -> Launched {
     std::fs::create_dir_all(dir).expect("data dir");
     let stderr = dir.join(format!("stderr-{}-{}", std::process::id(), unique()));
     let child = NodeBinary::built()
         .command()
-        .args(["--port", "0", "--cells", "1", "--data-dir"])
+        .args(["--port", "0", "--cells", &cells.to_string(), "--data-dir"])
         .arg(dir)
         .args(["--device-probe", "off", "--barrier-class", "fua"])
         .args(["--segment-bytes", SEGMENT_BYTES])
@@ -453,4 +457,163 @@ fn a_next_segments_zeros_still_in_flight_at_the_boot_never_erase_acknowledged_va
     assert_ne!(first, 0, "life 2's tail is that segment");
     assert_eq!(third_life_keeps(&crash.dir), 64, "life 2's acknowledged values");
     assert!(waited, "boot 2 waited for the dead ring");
+}
+
+/// What one client of one life wrote: the keys acknowledged, and how many it
+/// had sent, when its life was killed.
+struct Wrote {
+    life: usize,
+    client: usize,
+    acked: usize,
+    sent: usize,
+}
+
+const CLIENTS: usize = 4;
+/// Keys a client sends at once, and the most it sends in a life.
+const BATCH: usize = 32;
+const KEYS_MAX: usize = 32_768;
+const VALUE_BYTES: usize = 1024;
+
+fn key(life: usize, client: usize, at: usize) -> Vec<u8> {
+    format!("l{life}:c{client}:{at}").into_bytes()
+}
+
+/// A key's value: its own bytes, so another key's is never read as it.
+fn value(key: &[u8]) -> Vec<u8> {
+    let mut value = key.to_vec();
+    value.resize(VALUE_BYTES, b'.');
+    value
+}
+
+/// Whether a boot serves `key`, and then nothing but its value.
+fn serves(c: &mut Client, key: &[u8]) -> bool {
+    let reply = c.call(&[b"GET", key]);
+    if reply == b"$-1\r\n" {
+        return false;
+    }
+    let whole = [b"$1024\r\n".as_slice(), &value(key), b"\r\n"].concat();
+    assert!(reply == whole, "{}: another value", String::from_utf8_lossy(key));
+    true
+}
+
+/// Writes batch after batch until the life is killed under it.
+fn load(mut stream: TcpStream, namespace: &str, life: usize, client: usize) -> Wrote {
+    let mut wrote = Wrote { life, client, acked: 0, sent: 0 };
+    let mut replies = [0u8; 5];
+    let mut wire = resp(&[b"INF.NS", b"USE", namespace.as_bytes()]);
+    let mut first = true;
+    while wrote.sent < KEYS_MAX {
+        let batch = wrote.sent..wrote.sent + BATCH;
+        for at in batch.clone() {
+            let key = key(life, client, at);
+            wire.extend_from_slice(&resp(&[b"SET", &key, &value(&key)]));
+        }
+        wrote.sent = batch.end;
+        if stream.write_all(&wire).is_err() {
+            return wrote;
+        }
+        wire.clear();
+        for at in 0..BATCH + usize::from(std::mem::take(&mut first)) {
+            if stream.read_exact(&mut replies).is_err() {
+                return wrote;
+            }
+            assert_eq!(&replies, b"+OK\r\n");
+            // The first reply is the namespace's.
+            wrote.acked += usize::from(batch.start != 0 || at != 0);
+        }
+    }
+    wrote
+}
+
+/// The clients that write on a life until it is killed.
+struct Loading(Vec<std::thread::JoinHandle<Wrote>>);
+
+impl Loading {
+    fn on(server: &Server, namespace: &'static str, life: usize) -> Loading {
+        let one = |client| {
+            let stream = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
+            std::thread::spawn(move || load(stream, namespace, life, client))
+        };
+        Loading((0..CLIENTS).map(one).collect())
+    }
+
+    /// Kills the life under them.
+    fn killed(self, server: Server) -> Vec<Wrote> {
+        drop(server);
+        let wrote: Vec<Wrote> =
+            self.0.into_iter().map(|client| client.join().expect("a client")).collect();
+        let in_flight = wrote.iter().any(|wrote| wrote.acked < wrote.sent);
+        assert!(in_flight, "VACUOUS: the life was killed with nothing in flight");
+        wrote
+    }
+}
+
+/// Five lives in a row, each killed with its clients' writes in flight. A boot
+/// serves every write promised before it; and what it serves of a killed life
+/// is what each later boot serves: no loss, and no ghost.
+fn five_lives(tag: &str, cells: u16, fsync: &str) {
+    const LIVES: usize = 5;
+    let dir = data_root(tag);
+    let mut lives: Vec<Wrote> = Vec::new();
+    // Per killed life's client: the keys its first boot served.
+    let mut served: Vec<Vec<bool>> = Vec::new();
+    for life in 0..=LIVES {
+        let (server, _) = wait_up(launch_cells(&dir, cells)).expect("a boot after a kill serves");
+        let mut c = Client::connect(server.port);
+        if life == 0 {
+            let fsync = fsync.as_bytes();
+            c.ok(&[b"INF.NS", b"CREATE", b"load", b"MODE", b"durable", b"FSYNC", fsync]);
+            c.ok(&[b"INF.NS", b"CREATE", b"al", b"MODE", b"durable", b"FSYNC", b"always"]);
+        }
+        c.ok(&[b"INF.NS", b"USE", b"load"]);
+        for (at, wrote) in lives.iter().enumerate() {
+            let now: Vec<bool> = (0..wrote.sent)
+                .map(|i| serves(&mut c, &key(wrote.life, wrote.client, i)))
+                .collect();
+            let promised = if fsync == "always" { wrote.acked } else { 0 };
+            let kept = now[..promised].iter().all(|&kept| kept);
+            assert!(kept, "boot {life} lost a promised write of life {}", wrote.life);
+            match served.get(at) {
+                Some(before) => assert_eq!(*before, now, "boot {life}: life {}", wrote.life),
+                None => served.push(now),
+            }
+        }
+        for past in 0..life {
+            let fence = c.get(format!("fence:{past}").as_bytes());
+            assert_eq!(fence, "$1\r\nv\r\n", "boot {life} lost life {past}'s promised write");
+        }
+        if life == LIVES {
+            break;
+        }
+        // Promised under either policy: an acknowledgement of `always` on every
+        // cell makes durable what the cell's log held before it.
+        c.ok(&[b"SET", format!("fence:{life}").as_bytes(), b"v"]);
+        c.ok(&[b"INF.NS", b"USE", b"al"]);
+        for at in 0..64 {
+            c.ok(&[b"SET", format!("always:{life}:{at}").as_bytes(), b"v"]);
+        }
+        let loading = Loading::on(&server, "load", life);
+        std::thread::sleep(Duration::from_millis(150));
+        lives.extend(loading.killed(server));
+    }
+}
+
+#[test]
+fn five_killed_lives_of_one_cell_under_always_lose_nothing_and_bring_nothing_back() {
+    five_lives("lives-1-always", 1, "always");
+}
+
+#[test]
+fn five_killed_lives_of_one_cell_under_everysec_lose_nothing_and_bring_nothing_back() {
+    five_lives("lives-1-everysec", 1, "everysec");
+}
+
+#[test]
+fn five_killed_lives_of_four_cells_under_always_lose_nothing_and_bring_nothing_back() {
+    five_lives("lives-4-always", 4, "always");
+}
+
+#[test]
+fn five_killed_lives_of_four_cells_under_everysec_lose_nothing_and_bring_nothing_back() {
+    five_lives("lives-4-everysec", 4, "everysec");
 }
