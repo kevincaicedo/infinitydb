@@ -50,7 +50,7 @@ struct Script {
     /// Every descriptor whose `Closed` was delivered, in order.
     closed: Vec<RawFd>,
     /// Descriptors whose sends stay in flight, uncompleted, until released.
-    held_sends: Vec<RawFd>,
+    held_sends: std::collections::BTreeSet<RawFd>,
     /// Descriptors whose sends fail with `ECONNRESET`, their bytes unwritten:
     /// the peer is gone while the receive is armed.
     failed_sends: Vec<RawFd>,
@@ -230,6 +230,8 @@ impl Rig {
         maxclients: Option<u32>,
     ) -> Rig {
         let clock = Rc::new(VirtualClock::default());
+        // Every connection's end of stream can be one reap's, a buffer each.
+        let buffers = maxclients.map_or(POOL_BUFFERS, |max| POOL_BUFFERS.max(max as usize));
         let fabrics = Mesh::new(cells, MeshConfig::default());
         let built = fabrics.into_iter().enumerate().map(|(cell, fabric)| {
             let (node, admission) = match maxclients {
@@ -263,7 +265,7 @@ impl Rig {
             let reactor = CellLoop::new(
                 ScriptDriver::default(),
                 Rc::clone(&clock),
-                BufferPool::new(POOL_BUFFERS, BUFFER_BYTES),
+                BufferPool::new(buffers, BUFFER_BYTES),
                 config,
                 serve_mark,
                 timer_set,
@@ -345,9 +347,9 @@ impl Rig {
     /// keeps a send outstanding; released, they complete at the next reap.
     pub(super) fn hold_sends(&self, cell: usize, fd: RawFd, held: bool) {
         let mut script = self.cells[cell].reactor.driver().script.borrow_mut();
-        script.held_sends.retain(|&kept| kept != fd);
+        script.held_sends.remove(&fd);
         if held {
-            script.held_sends.push(fd);
+            script.held_sends.insert(fd);
         }
     }
 

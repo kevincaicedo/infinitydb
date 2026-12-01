@@ -2125,6 +2125,14 @@ struct PushOrderFold {
     missed: u64,
     excluded: u64,
     stalled: u64,
+    spread: u64,
+    exact: u64,
+    pair: u64,
+    uncounted: u64,
+    uncounted_left: u64,
+    quit: u64,
+    killed: u64,
+    ended_in_window: u64,
 }
 
 impl Fold for PushOrderFold {
@@ -2139,22 +2147,40 @@ impl Fold for PushOrderFold {
         self.missed += report.reached.unsub_missed;
         self.excluded += report.reached.excluded_c46;
         self.stalled += report.reached.deltas_stalled;
+        self.spread += report.reached.numsub_spread;
+        self.exact += report.reached.numsub_exact;
+        self.pair += report.reached.numsub_pair;
+        self.uncounted += report.reached.uncounted_held;
+        self.uncounted_left += report.reached.uncounted_left;
+        self.quit += report.reached.quit;
+        self.killed += report.reached.killed;
+        self.ended_in_window += report.reached.ended_in_window;
     }
 
     fn coverage(&self) -> String {
-        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled } = self;
+        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled, .. } = self;
+        let Self { spread, exact, pair, uncounted, uncounted_left, .. } = self;
+        let Self { quit, killed, ended_in_window, .. } = self;
         format!(
             "{holds} barrier holds, {skips} reserved skips, {reach} publishes judged to reach, \
              {ahead} pushes ahead of a reply, {own} own frames, {missed} unsubscriptions missed, \
-             {stalled} delta steps stalled, {excluded} publishes excluded_c46"
+             {stalled} delta steps stalled, {excluded} publishes excluded_c46; NUMSUB counts: \
+             {spread} between two bounds, {exact} exact, {pair} over a cell's pair; an uncounted \
+             member held in {uncounted} iterations, {uncounted_left} left another; {quit} \
+             subscribers quit, {killed} killed, {ended_in_window} ended in their window"
         )
     }
 
     fn manifest_tail(&self) -> String {
-        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled } = self;
+        let Self { holds, skips, reach, ahead, own, missed, excluded, stalled, .. } = self;
+        let Self { spread, exact, pair, uncounted, uncounted_left, .. } = self;
+        let Self { quit, killed, ended_in_window, .. } = self;
         format!(
             "holds={holds} skips={skips} reach_judged={reach} ahead={ahead} own={own} \
-             unsub_missed={missed} deltas_stalled={stalled} excluded_c46={excluded}"
+             unsub_missed={missed} deltas_stalled={stalled} excluded_c46={excluded} \
+             numsub_spread={spread} numsub_exact={exact} numsub_pair={pair} \
+             uncounted_held={uncounted} uncounted_left={uncounted_left} quit={quit} \
+             killed={killed} ended_in_window={ended_in_window}"
         )
     }
 

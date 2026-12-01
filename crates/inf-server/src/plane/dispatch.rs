@@ -110,6 +110,10 @@ impl<'u> Legs<'u> {
         self.waiters.push(waiter);
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.waiters.is_empty()
+    }
+
     /// The oldest leg's outcome, awaited; `None` when no leg is out.
     pub(super) async fn oldest(&mut self) -> Option<OwnedOutcome> {
         if self.waiters.is_empty() {
@@ -180,7 +184,16 @@ impl LegWindow for OrderedLegs<'_> {
         while let Some(leg) = self.legs.get_mut(self.settled) {
             self.settled += 1;
             let OrderedLeg::Out(waiter) = leg else { continue };
-            *leg = OrderedLeg::In(waiter.await);
+            let outcome = waiter.await;
+            // Canary: the outcome settled is lost.
+            *leg = if cfg!(inf_canary_window_drops_settled) {
+                OrderedLeg::Read
+            } else {
+                OrderedLeg::In(outcome)
+            };
+            // Canary: the legs out behind it are lost.
+            #[cfg(inf_canary_window_settle_drops_younger)]
+            self.legs.truncate(self.settled);
             return Ok(true);
         }
         Ok(false)
@@ -496,15 +509,16 @@ fn pop_or_quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let takes = shared.inbox_takes.get();
     let popped = shared.with_conn(key, |conn| {
         let next = conn.queue.pop_front();
-        if let ConnSlot::Active { recv, .. } = &mut conn.slot
+        let low = conn.queue.len() <= PENDING_LOW_WATER;
+        if let SlotMut::Active { recv, .. } = conn.slot_parts()
             && *recv == RecvArm::Disarmed
-            && conn.queue.len() <= PENDING_LOW_WATER
+            && low
         {
             *recv = RecvArm::RearmDue;
         }
         match next {
             Some(Queued::Command(cmd)) => {
-                if let ConnSlot::Closing { .. } | ConnSlot::Draining { .. } = conn.slot {
+                if let ConnSlot::Closing { .. } | ConnSlot::Draining { .. } = conn.slot() {
                     let node = &shared.node;
                     node.closed_queue_commands.set(node.closed_queue_commands.get() + 1);
                 }
@@ -546,7 +560,7 @@ fn quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         return Popped::Retire(SubNotes::default());
     }
     // A draining slot's run-out ended its parser above, or it waits.
-    if let ConnSlot::Draining { by: ClosedBy::Plane } = conn.slot {
+    if let ConnSlot::Draining { by: ClosedBy::Plane } = conn.slot() {
         // Canary: the deltas captured at `Closed`, and no removal here.
         #[cfg(inf_canary_registry_dropped_at_closed)]
         {
@@ -554,7 +568,7 @@ fn quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             return Popped::Retire(conn.closed_notes.take().unwrap_or_default());
         }
         #[cfg(not(inf_canary_registry_dropped_at_closed))]
-        return Popped::Retire(unsubscribe_closed_conn(shared, key, &mut conn.cx));
+        return Popped::Retire(unsubscribe_closed_conn(shared, key, conn));
     }
     conn.pump_parked = true;
     Popped::Park
@@ -604,8 +618,8 @@ impl<'w> Drained<'w> {
     }
 
     /// A receipt for a registry with no pump above it, or for a canary that
-    /// subscribes outside the barrier.
-    #[cfg(any(test, inf_canary_push_effective_at_dispatch))]
+    /// moves a subscription outside the barrier.
+    #[cfg(any(test, inf_canary_push_effective_at_dispatch, inf_canary_push_unsub_at_dispatch))]
     pub(crate) fn over_no_window() -> Drained<'static> {
         Drained { window: core::marker::PhantomData }
     }
@@ -1583,10 +1597,10 @@ pub(super) fn close_after_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone
     shared.with_conn(key, |conn| {
         // Canary: the pump's `QUIT` keeps the queue behind it.
         #[cfg(not(inf_canary_quit_keeps_queue))]
-        for entry in conn.queue.drain(..) {
+        for entry in conn.queue.drain() {
             entry.recycle(shared);
         }
-        if conn.mark() {
+        if conn.mark(shared.step_at(key)) {
             shared.mark_rearms.borrow_mut().push(key);
         }
     });

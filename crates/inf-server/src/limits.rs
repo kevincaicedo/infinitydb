@@ -302,6 +302,21 @@ pub const BOOT_FILE_OP_CHARGE_BYTES: u64 = 128 << 10;
 /// window for each failed retry.
 pub const ACCEPT_RETRY: Nanos = Nanos::from_millis(100);
 
+/// Names one `PUBSUB NUMSUB` leg asks, and one poll of its names' sort places, at most (ADR-0218
+/// A2). Unit: names. Owner: the plane's `program_numsub`. Crossing: none a client sees; the next
+/// leg, or the next poll, takes the rest.
+// Canary: one leg asks a whole command's names.
+pub const NUMSUB_LEG_NAMES: usize =
+    if cfg!(inf_canary_numsub_leg_whole_command) { 1_022 } else { 64 };
+
+/// Name bytes one `PUBSUB NUMSUB` leg of several names holds, and one poll of its names' sort
+/// compares, at most: a leg, or a poll, of one name holds that name whole. Unit: bytes. Owner: the
+/// plane's `program_numsub`. Crossing: pacing; a leg that is one larger name is asked of one peer
+/// at a time, so one command holds in the fabric this many bytes a peer, or one name's frame.
+// Canary: a leg takes its names' bytes whole.
+pub const NUMSUB_LEG_BYTES: usize =
+    if cfg!(inf_canary_numsub_leg_any_bytes) { 64 * 1024 * 1024 } else { 64 * 1024 };
+
 /// `--maxclients`'s default, the boot capacity `B` of a node assembled
 /// without one (ADR-0123 A1): connections per node. Owner: the assembly,
 /// which checks it with every boot value through `BootCapacity::new`.

@@ -19,12 +19,16 @@ pub(super) async fn effective_at_dispatch<
     pending: &mut impl Extend<PendingReply<'u>>,
 ) -> bool {
     let mut frames = OpenReply::new(shared.take_reply_buf());
-    let Some(changes) = shared.with_conn(key, |conn| match verb {
-        SubVerb::Subscribe => pubsub::apply_subscribe(names, kind, &mut conn.cx, frames.reply()),
-        SubVerb::Unsubscribe => {
-            let names = (!names.is_empty()).then_some(names);
-            pubsub::apply_unsubscribe(names, kind, &mut conn.cx, frames.reply())
-        }
+    let Some((side, changes)) = shared.with_conn(key, |conn| {
+        let (side, cx) = (conn.side(), &mut conn.cx);
+        let unsubscribed = (!names.is_empty()).then_some(names);
+        let changes = match verb {
+            SubVerb::Subscribe => pubsub::apply_subscribe(names, kind, cx, frames.reply()),
+            SubVerb::Unsubscribe => {
+                pubsub::apply_unsubscribe(unsubscribed, kind, cx, frames.reply())
+            }
+        };
+        (side, changes)
     }) else {
         return false;
     };
@@ -35,10 +39,10 @@ pub(super) async fn effective_at_dispatch<
             SubVerb::Subscribe => {
                 let reservation = registry.reserve(kind, vec![name], key);
                 notes.extend(reservation.transitions().map(|name| (kind, name.to_vec(), 1)));
-                registry.commit(reservation, &Confirming::over_no_window());
+                registry.commit(reservation, &Confirming::over_no_window(side));
             }
             SubVerb::Unsubscribe => {
-                if registry.leave(kind, &name, key) {
+                if registry.leave(kind, &name, key, &Confirming::over_no_window(side)) {
                     notes.push((kind, name, -1));
                 }
             }
@@ -64,8 +68,8 @@ pub(super) async fn confirm_before_ack<
     drained: Drained<'_>,
 ) -> bool {
     let mut frames = OpenReply::new(shared.take_reply_buf());
-    let Some(changes) = shared
-        .with_conn(key, |conn| pubsub::apply_subscribe(names, kind, &mut conn.cx, frames.reply()))
+    let Some(changes) =
+        shared.with_conn(key, |conn| conn.subscribe_names(names, kind, frames.reply()))
     else {
         return false;
     };
@@ -96,14 +100,15 @@ pub(super) async fn unsub_at_dispatch<
 ) -> bool {
     let names = (!names.is_empty()).then_some(names);
     let mut frames = OpenReply::new(shared.take_reply_buf());
-    let Some(changes) = shared.with_conn(key, |conn| {
-        pubsub::apply_unsubscribe(names, kind, &mut conn.cx, frames.reply())
+    let Some((side, changes)) = shared.with_conn(key, |conn| {
+        (conn.side(), pubsub::apply_unsubscribe(names, kind, &mut conn.cx, frames.reply()))
     }) else {
         return false;
     };
     let mut notes = SubNotes::new();
     for (name, removed) in changes {
-        if removed && shared.pubsub.borrow_mut().leave(kind, &name, key) {
+        let permit = Confirming::over_no_window(side);
+        if removed && shared.pubsub.borrow_mut().leave(kind, &name, key, &permit) {
             notes.push((kind, name, -1));
         }
     }

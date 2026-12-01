@@ -530,7 +530,55 @@ fn reply_outcome_channels_error_leg_is_the_reply() {
 async fn channels(cells: &Cells) -> Vec<u8> {
     let shared = cells.origin();
     let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
-    program_pubsub(shared, &units, Protocol::Resp2, &[b"PUBSUB", b"CHANNELS"]).await.into_bytes()
+    let asker = ConnKey::unpack(0);
+    let argv: [&[u8]; 2] = [b"PUBSUB", b"CHANNELS"];
+    program_pubsub(shared, &units, asker, Protocol::Resp2, &argv).await.into_bytes()
+}
+
+async fn numsub(cells: &Cells) -> Vec<u8> {
+    let shared = cells.origin();
+    let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
+    let asker = ConnKey::unpack(0);
+    let argv: [&[u8]; 5] = [b"PUBSUB", b"NUMSUB", b"b", b"a", b"b"];
+    program_pubsub(shared, &units, asker, Protocol::Resp2, &argv).await.into_bytes()
+}
+
+/// A `PUBSUB NUMSUB` leg that is not exactly the counts it was asked is the reply's error, never a
+/// partial array or a count of 0 (ADR-0218 A2); a peer's error leg is the reply, untouched.
+/// Control: its two counts, each at its name's places.
+#[test]
+fn reply_outcome_numsub_leg_that_is_not_its_counts_is_the_reply() {
+    let cells = Cells::new();
+    let failed = written_error("ERR cross-cell execution failed");
+    let malformed = written_error("ERR cross-cell program reply malformed");
+    let legs: [(Outcome<'static>, Vec<u8>); 14] = [
+        (Outcome::Err(ErrCode::Unknown(0)), failed.clone()),
+        (Outcome::Int(1), failed.clone()),
+        (Outcome::Ok, failed.clone()),
+        (Outcome::Nil, failed.clone()),
+        (Outcome::Bool(true), failed),
+        (Outcome::Bytes(b"*1\r\n:1\r\n"), malformed.clone()),
+        (Outcome::Bytes(b"*3\r\n:1\r\n:1\r\n:1\r\n"), malformed.clone()),
+        (Outcome::Bytes(b"*2\r\n:1\r\n:-1\r\n"), malformed.clone()),
+        (Outcome::Bytes(b"*2\r\n:1\r\n:x\r\n"), malformed.clone()),
+        (Outcome::Bytes(b"*2\r\n:1\r\n:16777216\r\n"), malformed.clone()),
+        (Outcome::Bytes(b"*2\r\n:1\r\n:4294967296\r\n"), malformed.clone()),
+        (Outcome::Bytes(b"*2\r\n:1\r\n:9223372036854775807\r\n"), malformed),
+        (Outcome::ErrorReply(b"-ERR x\r\n"), b"-ERR x\r\n".to_vec()),
+        (
+            Outcome::Bytes(b"*2\r\n:7\r\n:16777215\r\n"),
+            b"*6\r\n$1\r\nb\r\n:16777215\r\n$1\r\na\r\n:7\r\n$1\r\nb\r\n:16777215\r\n".to_vec(),
+        ),
+    ];
+    for (leg, want) in legs {
+        let what = format!("failed-leg-counted: {leg:?}");
+        let reply = cells.drive(numsub(&cells), |args| {
+            let names: [&[u8]; 2] = [b"a", b"b"];
+            let asked = args[0] == b"INF.PUBSUB" && args[1] == b"NUMSUB" && args[2..] == names;
+            asked.then_some(leg)
+        });
+        assert_eq!(reply, want, "{what}");
+    }
 }
 
 /// A `KEYS` peer leg that succeeded without an array header is a malformed

@@ -1,7 +1,7 @@
 //! A fan wider than its connection task's gate units runs in windows (ADR-0177 D4): a send that
 //! finds every unit out settles the fan's oldest leg first, folding or keeping its outcome. Each
-//! test drives two cells of one node, cell 1 owning every key and channel of the command and
-//! answering each fabric drain newest first, so cell 0 reads every window's replies out of send
+//! test drives two cells of one node, cell 1 owning every key of the command and answering each
+//! fabric drain newest first, so cell 0 reads every window's replies out of send
 //! order. The command crosses its window with a contribution from each leg, and the reply is
 //! checked against what the test wrote through cell 1's own clients: a fold that loses a settled
 //! leg's count, an element out of argv order or a pair left unwritten reads red.
@@ -145,40 +145,6 @@ fn an_all_ok_fan_past_its_window_writes_every_pair() {
     let mut mget: Vec<&[u8]> = vec![b"MGET"];
     mget.extend(keys.iter().map(Vec::as_slice));
     command(&mut rig, 1, LOCAL, &mget, &want);
-}
-
-/// `PUBSUB NUMSUB` of 40 channels cell 1 owns answers each channel's subscribers in argv order:
-/// a client on cell 1 subscribes to every channel and a client on cell 0 to the even ones, so a
-/// channel's count is the cells its subscribers are on.
-#[test]
-fn an_ordered_fan_past_its_window_reads_each_owners_count() {
-    const CHANNELS: usize = 40;
-    const SUBSCRIBER: RawFd = 102;
-    let mut rig = node();
-    rig.accept(0, SUBSCRIBER);
-    let channels = rig.keys_on(1, "numsub", CHANNELS);
-    for (cell, fd, step) in [(1, LOCAL, 1), (0, SUBSCRIBER, 2)] {
-        let mut subscribe: Vec<&[u8]> = vec![b"SUBSCRIBE"];
-        subscribe.extend(channels.iter().step_by(step).map(Vec::as_slice));
-        let mut confirmations = Vec::new();
-        for (n, channel) in channels.iter().step_by(step).enumerate() {
-            confirmations.extend_from_slice(b"*3\r\n");
-            confirmations.extend(bulk(b"subscribe"));
-            confirmations.extend(bulk(channel));
-            confirmations.extend(format!(":{}\r\n", n + 1).into_bytes());
-        }
-        command(&mut rig, cell, fd, &subscribe, &confirmations);
-    }
-    let mut want = format!("*{}\r\n", 2 * CHANNELS).into_bytes();
-    for (n, channel) in channels.iter().enumerate() {
-        want.extend(bulk(channel));
-        want.extend(format!(":{}\r\n", if n % 2 == 0 { 2 } else { 1 }).into_bytes());
-    }
-    let mut numsub: Vec<&[u8]> = vec![b"PUBSUB", b"NUMSUB"];
-    numsub.extend(channels.iter().map(Vec::as_slice));
-    rig.take_reversed_batch_max(1);
-    command(&mut rig, 0, CLIENT, &numsub, &want);
-    assert_window_reversed(&mut rig, "PUBSUB NUMSUB");
 }
 
 /// The cell's recorded hops: the fabric gate's round-trip samples.
