@@ -212,6 +212,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_idx_refusal_moves_state)',
     'cfg(inf_canary_idx_retire_by_id)',
     'cfg(inf_canary_idx_seed_keeps_dropping)',
+    'cfg(inf_canary_idx_tiered_accepted)',
     'cfg(inf_canary_info_lastsave_from_observation)',
     'cfg(inf_canary_issue_clock_relaxed)',
     'cfg(inf_canary_json_fixed_unreserved)',

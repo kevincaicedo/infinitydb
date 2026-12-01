@@ -11,6 +11,7 @@
 //! |---|---|---|---|
 //! | `Create` | the id and the generation are the counters' next | `Declared` | `NotNext` |
 //! | | and the namespace is live | | `NamespaceGone` |
+//! | | and not tiered (ADR-0216 D3, D11.4) | | `NamespaceTiered` |
 //! | | and the name is free in it | | `NameExists` |
 //! | | and the book holds fewer than 64 | | `TooMany` |
 //! | `Retire` | a record holds the exact pair, any state | gone | `UnknownPair` |
@@ -177,7 +178,8 @@ impl IndexBook {
     }
 
     /// One declaration delta against the book, the `namespaces` the writer
-    /// last wrote and the two counters (ADR-0216 D2, D4). An acceptance
+    /// last wrote and the two counters (ADR-0216 D2, D4). A numbered
+    /// database is live, and a named namespace `namespaces` holds. An acceptance
     /// moves the record and the counters together, before any payload; a
     /// refusal moves nothing. One pass of the book's records, and for a
     /// `Create` one of the namespaces, whose payload it shapes next.
@@ -210,8 +212,14 @@ impl IndexBook {
                 if !is_next && !any_next {
                     return Err(IndexRefusal::NotNext);
                 }
-                if !is_live(spec.ns, namespaces) && !cfg!(inf_canary_idx_create_ignores_namespace) {
+                let named = namespaces.iter().find(|e| e.id == spec.ns);
+                let live = spec.ns.0 < FIRST_NAMED_NS_ID || named.is_some();
+                if !live && !cfg!(inf_canary_idx_create_ignores_namespace) {
                     return Err(IndexRefusal::NamespaceGone);
+                }
+                let tiered = named.is_some_and(|e| e.tier.is_some());
+                if tiered && !cfg!(inf_canary_idx_tiered_accepted) {
+                    return Err(IndexRefusal::NamespaceTiered);
                 }
                 let taken = entries.iter().any(|r| r.ns == spec.ns && r.name == spec.name);
                 if taken && !cfg!(inf_canary_idx_create_ignores_name) {
@@ -348,10 +356,4 @@ impl IndexBook {
             rest = after;
         }
     }
-}
-
-/// Live: a numbered database, or a named namespace of the section the
-/// writer last wrote (ADR-0216 D2).
-fn is_live(ns: NsId, namespaces: &[NsSpec]) -> bool {
-    ns.0 < FIRST_NAMED_NS_ID || namespaces.iter().any(|e| e.id == ns)
 }

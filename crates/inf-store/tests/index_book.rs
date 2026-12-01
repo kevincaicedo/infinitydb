@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use inf_store::ddl::{IndexRefusal, IndexVerdict, Verdict};
 use inf_store::limits::{INDEX_GENERATIONS_EXHAUSTED, INDEX_IDS_EXHAUSTED};
 use inf_store::{
-    INDEXES_PER_NODE_MAX, IndexBook, IndexCatalog, IndexDeclaration, IndexDelta, IndexError,
-    IndexId, IndexKeyType, IndexPair, IndexRebuild, IndexSpec, IndexState, NsCatalog, NsId, NsMode,
-    NsSpec, Readiness, ReadinessDelta,
+    FsyncClass, INDEXES_PER_NODE_MAX, IndexBook, IndexCatalog, IndexDeclaration, IndexDelta,
+    IndexError, IndexId, IndexKeyType, IndexPair, IndexRebuild, IndexSpec, IndexState, NsCatalog,
+    NsId, NsMode, NsSpec, Readiness, ReadinessDelta, TierSpec,
 };
 
 /// A numbered database, and the two named namespaces a run starts with.
@@ -21,6 +21,8 @@ const DB: u32 = 0;
 const NAMED: [u32; 2] = [16, 17];
 /// A named namespace no run ever creates.
 const NEVER: u32 = 18;
+/// A live tiered namespace: a payload with an index on it does not decode.
+const TIERED: u32 = 19;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 struct Rec {
@@ -104,6 +106,9 @@ impl Reference {
                 }
                 if ns >= 16 && !live.contains(&ns) {
                     return Err(IndexRefusal::NamespaceGone);
+                }
+                if ns == TIERED {
+                    return Err(IndexRefusal::NamespaceTiered);
                 }
                 if self.recs.iter().any(|r| (r.ns, r.name) == (ns, name)) {
                     return Err(IndexRefusal::NameExists);
@@ -225,14 +230,15 @@ fn recs(section: &IndexCatalog) -> Vec<Rec> {
 }
 
 fn namespace(id: u32) -> NsSpec {
+    let tiered = id == TIERED;
     NsSpec {
         id: NsId(id),
         name: format!("ns{id}").into_bytes(),
-        mode: NsMode::Memory,
-        fsync: None,
+        mode: if tiered { NsMode::Durable } else { NsMode::Memory },
+        fsync: tiered.then_some(FsyncClass::Everysec),
         policy: None,
         maxmemory: None,
-        tier: None,
+        tier: tiered.then(|| TierSpec::for_budget(3 << 20)),
     }
 }
 
@@ -247,9 +253,9 @@ impl Rig {
 
     /// A boot of a catalog that holds `index`.
     fn of(index: IndexCatalog) -> Rig {
-        let live = BTreeSet::from(NAMED);
+        let live = BTreeSet::from([NAMED[0], NAMED[1], TIERED]);
         let entries = live.iter().map(|id| namespace(*id)).collect();
-        let catalog = NsCatalog { next_id: 19, entries, index, dropped: Vec::new() };
+        let catalog = NsCatalog { next_id: 20, entries, index, dropped: Vec::new() };
         let mut ghost = Ghost::default();
         for rec in recs(&catalog.index) {
             match rec.state {
@@ -299,7 +305,7 @@ impl Rig {
     fn swap(&mut self) {
         let entries = self.specs();
         let index = self.book.section().clone();
-        self.meta = NsCatalog { next_id: 19, entries, index, dropped: Vec::new() }.encode();
+        self.meta = NsCatalog { next_id: 20, entries, index, dropped: Vec::new() }.encode();
     }
 
     fn delta(&self, op: Op) -> IndexDelta {
@@ -439,6 +445,7 @@ impl Rig {
             },
             Said::Verdict(Verdict::Refused(IndexRefusal::NotNext)) => "NotNext",
             Said::Verdict(Verdict::Refused(IndexRefusal::NamespaceGone)) => "NamespaceGone",
+            Said::Verdict(Verdict::Refused(IndexRefusal::NamespaceTiered)) => "NamespaceTiered",
             Said::Verdict(Verdict::Refused(IndexRefusal::NameExists)) => "NameExists",
             Said::Verdict(Verdict::Refused(IndexRefusal::TooMany)) => "TooMany",
             Said::Verdict(Verdict::Refused(IndexRefusal::UnknownPair)) => "UnknownPair",
@@ -614,6 +621,20 @@ fn a_create_names_a_live_namespace() {
     rig.run(Op::DropNamespace { ns: NAMED[0] });
     assert_eq!(rig.create(NAMED[0], 0), refused(IndexRefusal::NamespaceGone));
     assert_eq!(rig.create(15, 0), ACCEPTED, "a numbered database is always live");
+}
+
+/// A `Create` on a tiered namespace is refused: the decoder refuses a
+/// payload that holds one, so the next boot would refuse the catalog.
+#[test]
+fn a_create_on_a_tiered_namespace_is_refused() {
+    let mut rig = Rig::fresh();
+    let delta = rig.delta(Op::Create { id: 1, generation: 1, ns: TIERED, name: 0 });
+    let verdict = rig.book.apply(delta, &rig.specs());
+    rig.swap();
+    rig.boot();
+    assert_eq!(verdict, Verdict::Refused(IndexRefusal::NamespaceTiered));
+    assert_eq!(rig.create(TIERED, 0), refused(IndexRefusal::NamespaceTiered));
+    assert_eq!(rig.create(NAMED[0], 0), ACCEPTED, "a refusal spends nothing");
 }
 
 /// A namespace `DROP` takes its index records in the same payload, and a
@@ -823,7 +844,7 @@ fn draw(draw: &mut Draw, rig: &Rig) -> Op {
         0..=5 => Op::Create {
             id: draw.near(u64::from(next_id)) as u32,
             generation: next,
-            ns: [DB, DB, NAMED[0], NAMED[1], NEVER][draw.below(5) as usize],
+            ns: [DB, DB, NAMED[0], NAMED[1], NEVER, TIERED][draw.below(6) as usize],
             name: draw.below(80) as u8,
         },
         6..=7 => Op::Retire { id, generation: draw.near(generation) },
@@ -871,6 +892,7 @@ fn the_book_agrees_with_its_reference_over_any_messages() {
         "rebuild accepted",
         "NotNext",
         "NamespaceGone",
+        "NamespaceTiered",
         "NameExists",
         "TooMany",
         "UnknownPair",

@@ -1563,6 +1563,8 @@ ordered_rows=(
   "inf_canary_idx_retire_by_id crate-test inf-store test:index_book a_retire_acts_on_the_exact_pair writer.retire_exact"
   # A legacy `Dropping` record is seeded (ADR-0216 D8).
   "inf_canary_idx_seed_keeps_dropping crate-test inf-store test:index_book a_legacy_dropping_record_is_never_seeded writer.dropping_not_seeded"
+  # A Create on a tiered namespace is accepted: no boot decodes its payload (D3, D11).
+  "inf_canary_idx_tiered_accepted crate-test inf-store test:index_book a_create_on_a_tiered_namespace_is_refused the payload decodes at a boot"
   # A keyed wait dropped under its queue's hold keeps its slot until the hold is released
   # (ADR-0177 D4), so the hold reads that slot and no later occupant. Planted, the drop frees the
   # slot at once, and the gate holds one slot fewer than the model.

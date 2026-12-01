@@ -88,6 +88,8 @@ pub enum IndexRefusal {
     NotNext,
     /// A `Create` on a namespace that is not live.
     NamespaceGone,
+    /// A `Create` on a tiered namespace, whose payload the decoder refuses.
+    NamespaceTiered,
     /// A `Create` whose name a live index of its namespace holds.
     NameExists,
     /// A `Create` over `INDEXES_PER_NODE_MAX` records.
@@ -142,6 +144,7 @@ const VERDICT_INDEX_NAMESPACE_GONE: u8 = 3;
 const VERDICT_INDEX_NAME_EXISTS: u8 = 4;
 const VERDICT_INDEX_TOO_MANY: u8 = 5;
 const VERDICT_INDEX_UNKNOWN_PAIR: u8 = 6;
+const VERDICT_INDEX_NAMESPACE_TIERED: u8 = 7;
 
 impl<F: RefusalFamily> Verdict<F> {
     fn code(self) -> u8 {
@@ -206,6 +209,7 @@ impl sealed::RefusalCode for IndexRefusal {
             IndexRefusal::NameExists => VERDICT_INDEX_NAME_EXISTS,
             IndexRefusal::TooMany => VERDICT_INDEX_TOO_MANY,
             IndexRefusal::UnknownPair => VERDICT_INDEX_UNKNOWN_PAIR,
+            IndexRefusal::NamespaceTiered => VERDICT_INDEX_NAMESPACE_TIERED,
         }
     }
 
@@ -216,6 +220,7 @@ impl sealed::RefusalCode for IndexRefusal {
             VERDICT_INDEX_NAME_EXISTS => IndexRefusal::NameExists,
             VERDICT_INDEX_TOO_MANY => IndexRefusal::TooMany,
             VERDICT_INDEX_UNKNOWN_PAIR => IndexRefusal::UnknownPair,
+            VERDICT_INDEX_NAMESPACE_TIERED => IndexRefusal::NamespaceTiered,
             _ => return None,
         })
     }
@@ -554,7 +559,7 @@ mod tests {
             Answer::Pending(token) => token,
             Answer::Refused(_) | Answer::Accepted(_) => panic!("another request's answer"),
         };
-        // A request with no slot (the readiness persist) moves the word.
+        // A request with no slot (a readiness swap) moves the word.
         let taken = epochs.take();
         epochs.answer(taken, None, DdlVerdict::Accepted, published());
         assert!(word.covers(2));
@@ -630,6 +635,7 @@ mod tests {
             IndexVerdict::Refused(IndexRefusal::NameExists),
             IndexVerdict::Refused(IndexRefusal::TooMany),
             IndexVerdict::Refused(IndexRefusal::UnknownPair),
+            IndexVerdict::Refused(IndexRefusal::NamespaceTiered),
         ] {
             assert_eq!(IndexVerdict::from_code(verdict.code()), verdict);
         }
