@@ -1544,6 +1544,12 @@ ordered_rows=(
   "inf_canary_numsub_owner_flags m45-push-order numsub.bounds"
   "inf_canary_numsub_skips_a_cell crate-test inf-server lib every_cell_is_asked_for_its_count numsub-cells"
   "inf_canary_numsub_skips_a_cell m45-push-order numsub.bounds"
+  # A fall looks each of its connection's names up once and scans no list. Planted: each lookup is
+  # made 64 times, and each also scans its list for the connection.
+  "inf_canary_numsub_uncount_repeats crate-test inf-server lib a_fall_looks_each_name_up_once numsub-fall-lookups"
+  "inf_canary_numsub_uncount_scans crate-test inf-server lib a_fall_scans_no_list numsub-fall-scans"
+  # A leg's count is the one its list keeps. Planted, the leg walks its names' members' slots.
+  "inf_canary_numsub_walks_slots crate-test inf-server lib a_leg_reads_no_member_of_its_lists numsub-leg-walks"
   # The owner pump is one task of its cell, made at plane start before the cell serves; its
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and
   # the class refuses it there.
@@ -1876,12 +1882,6 @@ ordered_rows=(
   # (56 + 24) B at 4 cells. The bytes are that product at the strides the bill's test reads; a
   # stride that moves moves them with it.
   "inf_canary_wait_nodes_oversized binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 2712000 --control-bytes-cell 262144 --plant-row wait-nodes"
-  # A fall looks each of its connection's names up once and scans no list. Planted: each lookup is
-  # made 64 times, and each also scans its list for the connection.
-  "inf_canary_numsub_uncount_repeats crate-test inf-server lib a_fall_looks_each_name_up_once numsub-fall-lookups"
-  "inf_canary_numsub_uncount_scans crate-test inf-server lib a_fall_scans_no_list numsub-fall-scans"
-  # A leg's count is the one its list keeps. Planted, the leg walks its names' members' slots.
-  "inf_canary_numsub_walks_slots crate-test inf-server lib a_leg_reads_no_member_of_its_lists numsub-leg-walks"
   # A fan past its units settles its oldest leg and keeps its outcome (ADR-0177 D4). Planted, the
   # outcome settled is lost, in the window that folds and the one that keeps it.
   "inf_canary_window_drops_settled crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 31 GETs and CHANNELS behind 31 GETs"
