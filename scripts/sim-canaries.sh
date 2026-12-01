@@ -922,9 +922,8 @@ rows=(
   # holds its drain, and the clean-stop liveness verdict names the term.
   "inf_canary_due_outlives_coverage m2-stop-tick BarrierOwed"
   # The stop-tick shape's vacuity plants: the hold never armed, and a hold
-  # lifted 1 ms after it engages, before a tick can meet a held barrier (at
-  # a seed whose final-sync request does not itself land over a covering
-  # entry: there a 1 ms hold still counts a covered tick).
+  # lifted 1 ms after it engages, before a tick can meet a held barrier. The
+  # stop's final sync is no tick and counts none.
   "inf_canary_stop_tick_unheld m2-stop-tick stop-tick-unheld"
   "inf_canary_stop_tick_short_hold m2-stop-tick stop-tick-uncovered --seed 0xC0FFEE"
   # The hand-over's units are priced (ADR-0174 A1.3): a parked death stamped

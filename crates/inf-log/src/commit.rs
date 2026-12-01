@@ -835,7 +835,7 @@ impl<File: SegmentFile> GroupCommit<File> {
             SyncAsker::Tick => true,
             SyncAsker::Stop => {
                 self.stats.stop_syncs_asked += 1;
-                true
+                false
             }
             SyncAsker::Footer => {
                 self.stats.footer_syncs_asked += 1;
@@ -2180,6 +2180,30 @@ mod tests {
         gc.owe_through_now(SyncAsker::Tick);
         assert!(!gc.sync_due(), "a clean tick owes nothing");
         assert_eq!(gc.stats().idle_ticks, 1);
+    }
+
+    /// The tick, the stop and a footer ask by one rule and are counted apart:
+    /// over a clean ledger and over a covered one, the stop's and the footer's
+    /// asks move neither of the tick's counts.
+    #[test]
+    fn each_asker_is_counted_apart() {
+        let mut gc = commit();
+        gc.owe_through_now(SyncAsker::Stop);
+        gc.owe_through_now(SyncAsker::Footer);
+        assert_eq!(gc.stats().idle_ticks, 0, "an idle tick that was none");
+        gc.owe_through_now(SyncAsker::Tick);
+        assert_eq!(gc.stats().idle_ticks, 1);
+        plain(&mut gc, lsn(0, 100), 100);
+        write_oldest(&mut gc);
+        gc.owe_through_now(SyncAsker::Tick);
+        let t = gc.register_standalone_fsync(Nanos::ZERO);
+        gc.owe_through_now(SyncAsker::Stop);
+        gc.owe_through_now(SyncAsker::Footer);
+        assert_eq!(gc.stats().covered_ticks, 0, "a covered tick that was none");
+        gc.owe_through_now(SyncAsker::Tick);
+        assert_eq!(gc.stats().covered_ticks, 1);
+        assert_eq!((gc.stats().stop_syncs_asked, gc.stats().footer_syncs_asked), (2, 2));
+        gc.on_fsync_complete(t, Nanos::ZERO);
     }
 
     /// ADR-0199 D2.2: the same over a frame's own linked fdatasync.
