@@ -3,8 +3,9 @@
 //! One node of [`CELLS`] cells runs [`EPISODES`] episodes. In each, subscribers pipeline the
 //! family beside a `GET`, a `PUBLISH` or each other, and one publisher publishes to two names of
 //! one owner, in order, all through. One more subscriber half-closes behind a `GET` of a peer's
-//! key, so its slot flushes with its stream ended while the answer waits, one more quits or is
-//! killed, with no end of stream, and one asker sends `PUBSUB NUMSUB` of both names all through.
+//! key, so its slot flushes with its stream ended while the answer waits, one in the window of its
+//! own `SUBSCRIBE`, one more quits or is killed, with no end of stream, and one asker sends
+//! `PUBSUB NUMSUB` of both names all through.
 //! The seed stalls cells: a stalled cell runs no iteration, so what its peers sent it waits in its
 //! rings and is drained at once.
 //!
@@ -100,6 +101,10 @@ const PROGRAMS: [Program; 7] = [
     },
 ];
 
+/// The one whose connection publishes to itself: a run's first subscriber has it, so every seed
+/// reads an own frame. Drawn alone, 1 seed in 5,000 has none: (6/7)^60 over its 60 subscribers.
+const OWN_PUBLISH: &Program = &PROGRAMS[4];
+
 /// The half-closed subscriber's: its `GET` and its end of stream leave together.
 const HALF_CLOSED: Program =
     Program { resp3_only: true, fillers: 0, first: &[Subscribe(N)], second: &[Get] };
@@ -111,12 +116,19 @@ const QUITS: Program =
 const KILLED: Program =
     Program { resp3_only: true, fillers: 0, first: &[Subscribe(M)], second: &[] };
 
+/// The subscriber that half-closes in its own window: its fillers hold the window open, and `m`,
+/// which the quitting or the killed one of its cell may hold, is reserved behind them.
+const IN_ITS_WINDOW: Program =
+    Program { resp3_only: true, fillers: 40, first: &[Subscribe(M)], second: &[] };
+
 /// How a subscriber's connection ends.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ends {
     WithTheEpisode,
     /// Its end of stream leaves with its second pipeline.
     HalfCloses,
+    /// Its end of stream leaves within four steps of its first pipeline.
+    HalfClosesInItsWindow,
     /// Its second pipeline is a `QUIT`, and no end of stream follows.
     Quits,
     /// A connection of its cell kills it.
@@ -247,7 +259,7 @@ impl Subscriber {
             Frame::Confirmed { verb, name: got } => verb == want && *got == names[at(name)],
             Frame::Nil | Frame::Count | Frame::Message { .. } | Frame::Other(_) => false,
         };
-        if self.fillers_owed > 0 && wanted == Some(Subscribe(N)) && filler(frame) {
+        if self.fillers_owed > 0 && matches!(wanted, Some(Subscribe(_))) && filler(frame) {
             self.fillers_owed -= 1;
             return;
         }
@@ -327,6 +339,13 @@ impl Subscriber {
         }
     }
 
+    /// Whether its end of stream was sent before its subscription's confirmation was read.
+    fn ended_in_its_window(&self) -> bool {
+        let confirmed = self.confirmed[at(M)];
+        self.ends == Ends::HalfClosesInItsWindow
+            && confirmed.is_some_and(|read| self.second_at.is_some_and(|sent| sent < read))
+    }
+
     /// Whether what ends its subscription to `name`, or its connection, was sent.
     fn leave_sent(&self, name: Name) -> bool {
         let leaves =
@@ -391,9 +410,11 @@ pub struct Reached {
     /// where another member stands.
     pub uncounted_held: u64,
     pub uncounted_left: u64,
-    /// Subscribers whose `QUIT`, and whose kill, closed them.
+    /// Subscribers whose `QUIT`, and whose kill, closed them; those whose end of stream was sent
+    /// in their window.
     pub quit: u64,
     pub killed: u64,
+    pub ended_in_window: u64,
 }
 
 #[derive(Debug)]
@@ -642,7 +663,8 @@ impl Run {
         }
         let mut subscribers = Vec::new();
         for number in 0..1 + self.draw(4) {
-            let program = &PROGRAMS[self.draw(PROGRAMS.len() as u64) as usize];
+            let drawn = &PROGRAMS[self.draw(PROGRAMS.len() as u64) as usize];
+            let program = if (index, number) == (0, 0) { OWN_PUBLISH } else { drawn };
             let resp3 = program.resp3_only || self.draw(2) == 1;
             let cell = self.draw(u64::from(CELLS)) as usize;
             let label = format!("episode {index} subscriber {number} {:?}", program.first);
@@ -656,7 +678,8 @@ impl Run {
         }
         subscribers.push(self.half_closed(index, subscribers[0].cell));
         let (leaver, killer) = self.leaver(index, subscribers[0].cell);
-        subscribers.push(leaver);
+        let in_its_window = self.in_its_window(index, leaver.cell);
+        subscribers.extend([leaver, in_its_window]);
         let cell = self.draw(u64::from(CELLS)) as usize;
         let asker = Asker { cell, fd: self.connect(cell, false), rx: Vec::new(), asked: None };
         let cell = self.draw(u64::from(CELLS)) as usize;
@@ -707,12 +730,26 @@ impl Run {
         (killed, Some(killer))
     }
 
+    /// The subscriber that half-closes in its window, on the cell of the one that quits or is
+    /// killed, which holds `m` too.
+    fn in_its_window(&mut self, index: u64, cell: usize) -> Subscriber {
+        let label = format!("episode {index} half-closes in its window");
+        Subscriber {
+            program: &IN_ITS_WINDOW,
+            fillers_owed: IN_ITS_WINDOW.fillers,
+            ends: Ends::HalfClosesInItsWindow,
+            ..self.subscriber(label, cell, true)
+        }
+    }
+
     /// What leaves with a subscriber's second pipeline.
     fn end(&mut self, episode: &Episode, number: usize) {
         let Subscriber { cell, fd, ends, ref client_id, .. } = episode.subscribers[number];
         match ends {
             Ends::WithTheEpisode | Ends::Quits => {}
-            Ends::HalfCloses => self.cells[cell].net.borrow_mut().client_close(fd),
+            Ends::HalfCloses | Ends::HalfClosesInItsWindow => {
+                self.cells[cell].net.borrow_mut().client_close(fd);
+            }
             Ends::IsKilled => {
                 let (cell, fd) = episode.killer.expect("the killed subscriber's");
                 self.send(cell, fd, &[wire(&[b"CLIENT", b"KILL", b"ID", client_id])]);
@@ -725,7 +762,14 @@ impl Run {
         for number in 0..episode.subscribers.len() {
             let delay = self.draw(16);
             let subscriber = &mut episode.subscribers[number];
-            if subscriber.answered < subscriber.program.first.len() || subscriber.second_sent {
+            let answered = subscriber.answered >= subscriber.program.first.len();
+            let (ready, delay) = match subscriber.ends {
+                Ends::HalfClosesInItsWindow => (subscriber.subscribe_sent, delay / 4),
+                Ends::WithTheEpisode | Ends::HalfCloses | Ends::Quits | Ends::IsKilled => {
+                    (answered, delay)
+                }
+            };
+            if !ready || subscriber.second_sent {
                 continue;
             }
             let due = *subscriber.second_at.get_or_insert(self.step + delay);
@@ -899,6 +943,7 @@ impl Run {
             self.reached.quit += u64::from(subscriber.ends == Ends::Quits && subscriber.closed);
             self.reached.killed +=
                 u64::from(subscriber.ends == Ends::IsKilled && subscriber.closed);
+            self.reached.ended_in_window += u64::from(subscriber.ended_in_its_window());
             let mut missed = None;
             for (publish, published) in episode.published.iter().enumerate() {
                 let got = subscriber.received.iter().filter(|id| **id == publish).count();
@@ -973,6 +1018,7 @@ impl Run {
             ("uncounted-left", reached.uncounted_left),
             ("quit", reached.quit),
             ("killed", reached.killed),
+            ("ended-in-window", reached.ended_in_window),
         ] {
             if count == 0 {
                 self.violations

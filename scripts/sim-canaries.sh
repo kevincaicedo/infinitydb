@@ -1568,8 +1568,10 @@ ordered_rows=(
   "inf_canary_numsub_uncount_repeats crate-test inf-server lib a_fall_looks_each_name_up_once numsub-fall-lookups"
   "inf_canary_numsub_uncount_scans crate-test inf-server lib a_fall_scans_no_list numsub-fall-scans"
   # A fall passes over the names its connection's open window holds reserved, which no list holds
-  # for it yet. Planted, it takes them too: the fall's own assert, in a debug build, reads it first.
+  # for it yet. Planted, it takes them too: the fall's own assert reads it in a debug build, and the
+  # simulator's hook in a release one.
   "inf_canary_numsub_uncount_takes_reserved crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number a held name's list holds its connection"
+  "inf_canary_numsub_uncount_takes_reserved m45-push-order numsub.drift"
   # A leg's count is the one its list keeps. Planted, the leg walks its names' members' slots.
   "inf_canary_numsub_walks_slots crate-test inf-server lib a_count_reads_a_leg_of_names_at_most numsub-step-members"
   "inf_canary_numsub_walks_slots crate-test inf-server lib a_leg_reads_no_member_of_its_lists numsub-leg-walks"
@@ -1663,7 +1665,11 @@ ordered_rows=(
   # on two cells' sockets: the bytes of the subscriber's wire and the publisher's counts. Planted,
   # `effective_at_dispatch` is every effective point the decision replaced, and each other plant one
   # step of the order taken early, late or not at all; `sim_never_stalls` and `skips_uncounted` take
-  # an engagement away, which the scenario's clause for it reports.
+  # an engagement away, which the scenario's clause for it reports. Two of the plants do not turn
+  # every seed red, so their rows sweep, the lane's seed first, and a new draw of the driver cannot
+  # lose their reds: of 256 seeds from 0xC0FFEE `unsub_at_dispatch` turns 98 red and
+  # `hold_behind_pending` 201. A sweep is at least twice the seeds that bring the chance of no red
+  # below 1e-3 at that rate (30 and 10); re-measure whenever the driver's traffic changes.
   "inf_canary_push_await_without_delta crate-test inf-server lib a_subscription_that_sends_no_delta_is_answered wire.complete: every command is answered"
   "inf_canary_push_await_without_delta m45-push-order wire.complete"
   "inf_canary_push_confirm_before_ack crate-test inf-server lib a_publish_run_after_a_confirmation_reaches_the_subscriber order.reach_after_confirm: a publish run after the confirmation"
@@ -1677,7 +1683,7 @@ ordered_rows=(
   "inf_canary_push_flushing_confirm_dropped crate-test inf-server lib a_half_closed_peer_is_written_the_confirmation_it_waits_for the half-closed peer's confirmation"
   "inf_canary_push_flushing_confirm_dropped crate-test inf-server lib a_peer_half_closed_inside_its_window_is_written_the_confirmation the half-closed peer's confirmation"
   "inf_canary_push_hold_behind_pending crate-test inf-server lib a_push_to_a_confirmed_subscription_precedes_a_later_frozen_get order.no_hold: written at once"
-  "inf_canary_push_hold_behind_pending m45-push-order order.no_hold"
+  "inf_canary_push_hold_behind_pending m45-push-order order.no_hold --sweep 16"
   "inf_canary_push_leave_always_empties crate-test inf-server lib a_transition_is_judged_over_the_list_and_the_reserved_set while B's reservation stands"
   "inf_canary_push_leave_always_empties m45-push-order order.reach_after_confirm"
   "inf_canary_push_no_barrier crate-test inf-server lib replies_and_confirmations_leave_in_command_order wire.reply_order: no confirmation precedes"
@@ -1687,7 +1693,7 @@ ordered_rows=(
   "inf_canary_push_sim_never_stalls m45-push-order deltas-stalled"
   "inf_canary_push_skips_uncounted m45-push-order reserved-skips"
   "inf_canary_push_unsub_at_dispatch crate-test inf-server lib unsubscribe_amid_a_publisher_channel_resp2 no push ordered after the unsubscribe precedes it"
-  "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point"
+  "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point --sweep 32"
   "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"
   "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
