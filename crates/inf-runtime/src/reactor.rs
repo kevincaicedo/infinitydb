@@ -30,6 +30,7 @@
 //! FABRIC-OUT) in microseconds — `loop_iter_p999_us` is the frozen tripwire.
 
 use std::io;
+use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -633,16 +634,20 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
     /// nothing is submitted after it. Its plane goes with it: freed after the
     /// ring is closed, and left to the process's end, which is next, while a
     /// request of the ring is over the plane's memory. A closed ring ends no
-    /// such request, and what it writes is whatever that memory then holds.
+    /// such request, and what it writes is whatever that memory then holds. A
+    /// panic on the way frees nothing of the plane: this frame, which drops
+    /// before its caller's [`EndsOnPanic`](crate::EndsOnPanic), drops it at the
+    /// driver's answer alone.
     pub fn release<P: CellPlane>(mut self, plane: P)
     where
         D: HoldsRing,
     {
+        let plane = ManuallyDrop::new(plane);
         let memory = self.driver.release_hold(&LoopSeal(()));
         drop(self);
         match memory {
-            CellMemory::Free => drop(plane),
-            CellMemory::InFlight => core::mem::forget(plane),
+            CellMemory::Free => drop(ManuallyDrop::into_inner(plane)),
+            CellMemory::InFlight => {}
         }
     }
 

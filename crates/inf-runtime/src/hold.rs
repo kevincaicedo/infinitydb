@@ -181,7 +181,8 @@ pub enum CellMemory {
 /// loop and its plane. Declared there after both, it drops before either: a
 /// closed ring ends no file request, so what one reads or fills is the cell's
 /// until the process has ended. A deeper frame's own locals drop before it, so
-/// none of them takes such memory out of the plane.
+/// none of them drops such memory: [`CellLoop::release`](crate::CellLoop::release),
+/// which takes the plane, keeps it from its own drop.
 #[must_use]
 pub struct EndsOnPanic {
     cell: CellId,

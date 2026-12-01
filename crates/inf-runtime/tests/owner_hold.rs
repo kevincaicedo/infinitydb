@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use inf_alloc::BufferPool;
 use inf_foundation::bounded::{Cap, CapCensus, CapFill};
-use inf_foundation::time::StdClock;
+use inf_foundation::time::{Clock, Nanos, StdClock};
 use inf_foundation::{CellId, FileOffset};
 use inf_runtime::{
     BackendDriver, CellLoop, CellPlane, Completion, CompletionToken, EndsOnPanic, ExecutorLayout,
@@ -195,14 +195,14 @@ impl CellPlane for Plane {
     fn respond(&mut self, _: &mut LoopCx<'_>) {}
 }
 
-/// The loop a cell runs over `driver`.
-fn cell_loop(driver: UringDriver) -> CellLoop<UringDriver, StdClock> {
+/// The loop a cell runs over `driver`, by `clock`.
+fn cell_loop<C: Clock>(driver: UringDriver, clock: C) -> CellLoop<UringDriver, C> {
     const OWNERS: Cap = Cap::entries::<1>("owner-hold-owners", CapFill::Serving);
     let (census, serve_mark) = CapCensus::new(CellId(0));
     let timers = TimerSet::build(OWNERS, &census).expect("the timer set");
     let executor = ExecutorLayout::new(&census).build().expect("no class");
     let (pool, config) = (BufferPool::new(4, 4096), LoopConfig::default());
-    CellLoop::new(driver, StdClock::new(), pool, config, serve_mark, timers, executor)
+    CellLoop::new(driver, clock, pool, config, serve_mark, timers, executor)
 }
 
 /// The loop over `driver`, released as at a clean stop: the descriptors of rings
@@ -210,7 +210,8 @@ fn cell_loop(driver: UringDriver) -> CellLoop<UringDriver, StdClock> {
 /// `kept` are those the test keeps.
 fn release(driver: UringDriver, dir: &Path, kept: usize) -> Option<usize> {
     let freed = Arc::new(OnceLock::new());
-    cell_loop(driver).release(Plane { dir: dir.to_path_buf(), kept, freed: freed.clone() });
+    let plane = Plane { dir: dir.to_path_buf(), kept, freed: freed.clone() };
+    cell_loop(driver, StdClock::new()).release(plane);
     freed.get().copied()
 }
 
@@ -364,19 +365,74 @@ impl CellPlane for Panics {
     fn respond(&mut self, _: &mut LoopCx<'_>) {}
 }
 
+/// A loop's clock, whose drop panics: the loop's own drop does.
+struct PanicsAsDropped(StdClock);
+
+impl Clock for PanicsAsDropped {
+    fn now(&self) -> Nanos {
+        self.0.now()
+    }
+}
+
+impl Drop for PanicsAsDropped {
+    fn drop(&mut self) {
+        panic!("planted in the drop of the loop");
+    }
+}
+
+/// The last of a cell's frame, as a node declares it.
+fn ends_on_panic() -> EndsOnPanic {
+    EndsOnPanic::of(CellId(3), |cell| {
+        eprintln!("cell {} ended the process", cell.0);
+        std::process::exit(101)
+    })
+}
+
 /// A cell's frame, its turn panicking with a file write in its ring.
-fn panicked_cell(dir: &Path) {
+fn panics_in_its_turn(dir: &Path) {
     let mut driver = pinned(hold(dir));
     let _pipe = write_in_flight(&mut driver);
     let mut plane = Panics(Memory("the plane's memory"));
-    let mut cell_loop = cell_loop(driver);
-    let _ends = EndsOnPanic::of(CellId(3), |cell| {
-        eprintln!("cell {} ended the process", cell.0);
-        std::process::exit(101)
-    });
+    let mut cell_loop = cell_loop(driver, StdClock::new());
+    let _ends = ends_on_panic();
     eprintln!("the write is in flight");
     let turn = cell_loop.run_iteration(&mut plane);
     unreachable!("the turn panics: {turn:?}")
+}
+
+/// A cell's frame, its release panicking with a file write in its ring.
+fn panics_in_its_release(dir: &Path) {
+    let mut driver = pinned(hold(dir));
+    let _pipe = write_in_flight(&mut driver);
+    let plane = Panics(Memory("the plane's memory"));
+    let cell_loop = cell_loop(driver, PanicsAsDropped(StdClock::new()));
+    let _ends = ends_on_panic();
+    eprintln!("the write is in flight");
+    cell_loop.release(plane);
+    unreachable!("the loop's drop panics")
+}
+
+/// Runs `cell` in a child, this process's test `name` again: it panics where
+/// `planted`, with a file write in its ring, and its process ends before
+/// anything frees the memory the kernel is over.
+fn assert_ends_before_it_frees(name: &str, planted: &str, cell: fn(&Path)) {
+    if let Some(dir) = std::env::var_os(PANICKED_CELL) {
+        return cell(Path::new(&dir));
+    }
+    let mut test = std::process::Command::new(std::env::current_exe().expect("this test"));
+    test.args(["--exact", name, "--nocapture"]).env(PANICKED_CELL, fresh_dir("panicked"));
+    test.stdout(Stdio::null()).stderr(Stdio::piped());
+    let child = {
+        let _alone = no_child_starts();
+        test.spawn().expect("a child")
+    };
+    let ended = child.wait_with_output().expect("the child's end");
+    let said = String::from_utf8_lossy(&ended.stderr);
+    assert!(said.contains("the write is in flight"), "VACUOUS: {said}");
+    assert!(said.contains(planted), "VACUOUS: {said}");
+    assert!(!said.contains("the panic freed"), "memory the kernel is over was freed: {said}");
+    assert!(said.contains("cell 3 ended the process"), "{said}");
+    assert_eq!(ended.status.code(), Some(101), "{said}");
 }
 
 /// A panic in a cell's turn ends its process before the cell's frame drops
@@ -384,23 +440,15 @@ fn panicked_cell(dir: &Path) {
 #[test]
 fn a_panicked_cells_memory_is_whole_until_its_process_has_ended() {
     const NAME: &str = "a_panicked_cells_memory_is_whole_until_its_process_has_ended";
-    if let Some(dir) = std::env::var_os(PANICKED_CELL) {
-        return panicked_cell(Path::new(&dir));
-    }
-    let mut cell = std::process::Command::new(std::env::current_exe().expect("this test"));
-    cell.args(["--exact", NAME, "--nocapture"]).env(PANICKED_CELL, fresh_dir("panicked"));
-    cell.stdout(Stdio::null()).stderr(Stdio::piped());
-    let child = {
-        let _alone = no_child_starts();
-        cell.spawn().expect("a child")
-    };
-    let ended = child.wait_with_output().expect("the child's end");
-    let said = String::from_utf8_lossy(&ended.stderr);
-    assert!(said.contains("the write is in flight"), "VACUOUS: {said}");
-    assert!(said.contains("planted in the turn"), "VACUOUS: {said}");
-    assert!(!said.contains("the panic freed"), "memory the kernel is over was freed: {said}");
-    assert!(said.contains("cell 3 ended the process"), "{said}");
-    assert_eq!(ended.status.code(), Some(101), "{said}");
+    assert_ends_before_it_frees(NAME, "planted in the turn", panics_in_its_turn);
+}
+
+/// The release takes the plane by value, a deeper frame than the guard's: a
+/// panic there, in the loop's drop, frees nothing of it.
+#[test]
+fn a_cells_memory_is_whole_where_its_release_panics() {
+    const NAME: &str = "a_cells_memory_is_whole_where_its_release_panics";
+    assert_ends_before_it_frees(NAME, "planted in the drop of the loop", panics_in_its_release);
 }
 
 const FRAME_BYTES: usize = 4 << 20;
