@@ -510,12 +510,18 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@v2
+      # A runner's disk may show no late write of a killed ring at 192 MiB: that
+      # device cannot answer the row, which then says so in one `SKIP:` line
+      # instead of failing. A write it does show, after the lock, fails it.
       - name: uring suite, probed features
         run: cargo test -p inf-runtime --features uring
+        env:
+          INF_LATE_WRITE_VACUOUS: skip
       - name: uring suite, forced-degraded (oneshot recv, no provided buffers)
         run: cargo test -p inf-runtime --features uring
         env:
           INF_URING_FORCE_DEGRADED: "1"
+          INF_LATE_WRITE_VACUOUS: skip
 
   website-gates:
     # Gates that need no toolchain, on the PR: every workflow's YAML, and

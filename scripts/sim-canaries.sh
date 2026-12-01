@@ -1832,6 +1832,7 @@ ordered_rows=(
   # A ring holds the data directory from before its first request (ADR-0222 D3). Planted, it
   # registers nothing and is still given a pin.
   "inf_canary_ring_unpinned crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
+  "inf_canary_ring_unpinned crate-test inf-runtime/uring test:owner_hold nothing_of_a_killed_owners_ring_lands_once_the_directory_is_locked a dead owner's write landed"
   # The resumable JSON serializer: a step's rules, one plant each, read by the frozen serializer
   # and the per-step holds of `inf-doc`'s `ser_tests`.
   # A value's indentation starts at the depth of the wrapper it nests in. Planted, at 0.
