@@ -107,6 +107,10 @@ pub enum DataDirLockError {
     WritesInFlight { path: PathBuf, waited_ms: u64, holder: Option<LockHolder> },
 }
 
+/// What either check of the path, or a ring over another directory, leaves
+/// behind: main's at the first one, where no cell runs, or one cell's.
+const REFUSED_UNREAD: &str = "refused before its first read of the log, nothing of it changed";
+
 impl fmt::Display for DataDirLockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -128,7 +132,7 @@ impl fmt::Display for DataDirLockError {
             DataDirLockError::DirectoryReplaced { path, names } => write!(
                 f,
                 "{}: the path names {} since this boot locked the data directory (ADR-0222 D1); \
-                 nothing of the log was read or changed by this cell (fail-stop)",
+                 {REFUSED_UNREAD} (fail-stop)",
                 path.display(),
                 match names {
                     PathNames::Nothing => "no directory",
@@ -137,8 +141,8 @@ impl fmt::Display for DataDirLockError {
             ),
             DataDirLockError::NotTheHeldOne { path, held } => write!(
                 f,
-                "{}: the cell's ring holds {} and not this data directory (ADR-0222 D3); nothing \
-                 of the log was read or changed by this cell (fail-stop)",
+                "{}: the cell's ring holds {} and not this data directory (ADR-0222 D3); \
+                 {REFUSED_UNREAD} (fail-stop)",
                 path.display(),
                 held.display()
             ),
@@ -610,5 +614,8 @@ mod tests {
         std::fs::create_dir(&dir).expect("another");
         let other = lock.try_hold().expect_err("another directory");
         assert!(other.to_string().contains("names another directory"), "{other}");
+        let unread =
+            "; refused before its first read of the log, nothing of it changed (fail-stop)";
+        assert!(other.to_string().ends_with(unread), "{other}");
     }
 }
