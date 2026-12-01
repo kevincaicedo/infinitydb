@@ -77,8 +77,7 @@ fn fleet() -> (Vec<Keyspace>, std::sync::Arc<ControlHandle>, inf_server::Control
 #[test]
 fn no_planning_until_the_last_cell_reports_ready() {
     let (mut cells, control, _inbox) = fleet();
-    let id = IndexId(control.alloc_index_id());
-    let generation = control.alloc_index_generation();
+    let (id, generation) = (IndexId(1), 1u64);
     let slot = 0usize;
     // Fan: declare on every cell, then start backfill everywhere.
     for ks in &mut cells {
@@ -121,8 +120,7 @@ fn no_planning_until_the_last_cell_reports_ready() {
 #[test]
 fn drop_during_query_fails_the_binding_typed() {
     let (mut cells, control, _inbox) = fleet();
-    let id = IndexId(control.alloc_index_id());
-    let generation = control.alloc_index_generation();
+    let (id, generation) = (IndexId(1), 1u64);
     for ks in &mut cells {
         ks.idx_create(idx_spec(id.0, generation, b"by-price")).expect("fan apply");
         let reg = ks.idx_registry_mut();
@@ -149,9 +147,7 @@ fn drop_during_query_fails_the_binding_typed() {
     );
     // Re-creating under the same name takes a fresh id + generation —
     // the old binding can never resolve against the successor.
-    let id2 = IndexId(control.alloc_index_id());
-    let generation2 = control.alloc_index_generation();
-    assert!(id2 != id, "ids are never reused");
+    let (id2, generation2) = (IndexId(2), 2u64);
     cells[0].idx_create(idx_spec(id2.0, generation2, b"by-price")).expect("recreate");
     assert_eq!(
         cells[0].idx_registry().validate_binding(NsId(16), id, generation),
@@ -159,46 +155,39 @@ fn drop_during_query_fails_the_binding_typed() {
     );
 }
 
-/// The restart AC over the real control-plane store: persist through
-/// the `META` swap (the inbox drain — the exact control-thread code
-/// path), load, seed — declarations survive, states map per ADR-0216
-/// D8, allocator counters never regress, and driving the rebuild to
-/// completion restores `ready`.
+/// The restart AC over the real control-plane store: a boot seeds the
+/// writer's book from `META`, a namespace `SET` whose cell holds no index
+/// is swapped through the inbox drain (the exact control-thread path), and
+/// the next boot reads the declarations back — states map per ADR-0216 D8,
+/// the counters never regress, and driving the rebuild to completion
+/// restores `ready`.
 #[test]
 fn declarations_survive_restart_through_the_meta_swap() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let dir =
         std::env::temp_dir().join(format!("inf-m45-s03-meta-{}-{}", std::process::id(), line!()));
     std::fs::create_dir_all(&dir).expect("mkdir");
-    let (mut cells, control, mut inbox) = fleet();
-    let ready_id = IndexId(control.alloc_index_id());
-    let ready_generation = control.alloc_index_generation();
-    let dropping_id = IndexId(control.alloc_index_id());
-    let dropping_generation = control.alloc_index_generation();
-    let origin = &mut cells[0];
-    origin.idx_create(idx_spec(ready_id.0, ready_generation, b"was-ready")).expect("create");
-    origin.idx_create(idx_spec(dropping_id.0, dropping_generation, b"mid-drop")).expect("create");
-    let reg = origin.idx_registry_mut();
-    reg.set_catalog_state(ready_id, IndexState::Backfilling).expect("edge");
-    reg.set_catalog_state(ready_id, IndexState::Ready).expect("edge");
-    reg.set_catalog_state(dropping_id, IndexState::Dropping).expect("edge");
-    // Persist exactly like the DDL program: export + counters, swap
-    // through the (detached) control plane, epoch published.
-    control.request_persist(origin.export_catalog(
-        control.next_ns_id(),
-        control.next_index_id(),
-        control.next_index_generation(),
-    ));
+    let (ready_id, ready_generation) = (IndexId(1), 1u64);
+    let dropping_id = IndexId(2);
+    let ready = IndexSpec { state: IndexState::Ready, ..idx_spec(1, 1, b"was-ready") };
+    let dropping = IndexSpec { state: IndexState::Dropping, ..idx_spec(2, 2, b"mid-drop") };
+    let index =
+        inf_store::IndexCatalog { next_id: 3, next_generation: 3, entries: vec![ready, dropping] };
+    let seed = inf_store::NsExport::new(17, vec![ledger_spec()]).with_index(index);
+    inf_log::meta::write_meta(&StdSegmentFs, &dir, &seed.encode()).expect("seed META");
+    let (control, mut inbox, _issuers, _tier) =
+        ControlHandle::detached_with_catalog::<StdSegmentFs>(Some(&seed), cell_count(), 0)
+            .expect("the catalog boots");
+    let mut origin = Keyspace::new(StoreConfig::default());
+    origin.ns_create(ledger_spec(), &census).expect("ns create");
+    drop(control.request_set(origin.export_catalog(control.next_ns_id()), NsId(16)));
     inbox.drain(&StdSegmentFs, &dir).expect("META swap");
     assert_eq!(control.persisted_epoch(), 1, "the swap answered: the word covers its request");
 
     // "Reboot": load the catalog, re-seed control plane + a fresh cell.
     let loaded = load_catalog(&dir).expect("readable").expect("present");
-    let (control2, _inbox2, _issuers2, _tier2) =
-        ControlHandle::detached_with_catalog::<StdSegmentFs>(Some(&loaded), cell_count(), 0)
-            .expect("the catalog boots");
-    assert!(control2.next_index_id() > dropping_id.0, "ids never regress");
-    assert!(control2.next_index_generation() > dropping_generation, "generations never regress");
+    let counters = (loaded.index.next_id, loaded.index.next_generation);
+    assert_eq!(counters, (3, 3), "ids and generations never regress");
     let mut fresh = Keyspace::new(StoreConfig::default());
     fresh.seed_catalog(&loaded, &census).expect("seed");
     let reg = fresh.idx_registry();

@@ -112,7 +112,9 @@ fn catalog() -> NsCatalog {
             })
             .expect("declare");
     }
-    template.export_catalog(17, 3, 3)
+    let entries = template.idx_registry().iter().cloned().collect();
+    let index = inf_store::IndexCatalog { next_id: 3, next_generation: 3, entries };
+    template.export_catalog(17).with_index(index)
 }
 
 fn booted_keyspace() -> Keyspace {

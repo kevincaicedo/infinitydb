@@ -43,7 +43,7 @@ use inf_log::{FsyncClass, NsId, RecordView as LogRecordView};
 use inf_foundation::LogicalAddr;
 
 use crate::address_space::{AddressSpaceConfig, TieringCounters};
-use crate::catalog::{IndexCatalog, NsCatalog};
+use crate::catalog::{NsCatalog, NsExport};
 use crate::demote::{DemoteStats, DemotionConfig, EvictionPressure};
 #[cfg(feature = "doc")]
 use crate::doc::ReplyLimit;
@@ -1313,27 +1313,12 @@ impl Keyspace {
         Ok(())
     }
 
-    /// Snapshot the registry as a catalog (the DDL persist path; the
-    /// caller owns all three counters — they live on the node-level
-    /// allocator and never regress). `dropped` is left empty: the
-    /// tombstone set is the catalog writer's (ADR-0100 D2) and is merged
-    /// into the payload there.
-    pub fn export_catalog(
-        &self,
-        next_id: u32,
-        next_index_id: u32,
-        next_index_generation: u64,
-    ) -> NsCatalog {
-        NsCatalog {
-            next_id,
-            entries: self.ns_iter().cloned().collect(),
-            index: IndexCatalog {
-                next_id: next_index_id,
-                next_generation: next_index_generation,
-                entries: self.indexes.export(),
-            },
-            dropped: Vec::new(),
-        }
+    /// Snapshot the namespace registry as a catalog's namespace section
+    /// (the namespace DDL path; the caller owns the id counter, which
+    /// lives on the node). The index section and the tombstones are the
+    /// catalog writer's own (ADR-0215 D3, ADR-0100 D2).
+    pub fn export_catalog(&self, next_id: u32) -> NsExport {
+        NsExport::new(next_id, self.ns_iter().cloned().collect())
     }
 
     // ---- replay (M2-S08, ADR-0015 D7) ----
@@ -2098,6 +2083,7 @@ pub enum ReplayError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::IndexCatalog;
     use crate::store::{SetExpire, SetOptions, StoreConfig};
     use crate::tiered::replay::NoSpill;
 
@@ -2314,10 +2300,10 @@ mod tests {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let mut ks = Keyspace::new(StoreConfig::default());
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
-        let cat = ks.export_catalog(17, 1, 1);
+        let cat = ks.export_catalog(17).with_index(IndexCatalog::default());
         let mut fresh = Keyspace::new(StoreConfig::default());
         fresh.seed_catalog(&cat, &census).expect("seed");
-        assert_eq!(fresh.export_catalog(17, 1, 1), cat);
+        assert_eq!(fresh.export_catalog(17).entries, cat.entries);
         assert!(fresh.ns_store_mut(NsId(16)).is_some());
     }
 
@@ -2330,10 +2316,10 @@ mod tests {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let mut model = Keyspace::new(StoreConfig::default());
         model.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
-        let cat = model.export_catalog(17, 1, 1);
+        let cat = model.export_catalog(17).with_index(IndexCatalog::default());
         let mut node =
             Keyspace::cataloged(StoreConfig::default(), &cat, &census).expect("the boot seed");
-        assert_eq!(node.export_catalog(17, 1, 1), cat, "seeded from the boot catalog");
+        assert_eq!(node.export_catalog(17).entries, cat.entries, "seeded from the boot catalog");
         assert_eq!(node.seed_catalog(&cat, &census), Err(NsError::Cataloged));
         assert_eq!(node.ns_drop_uncataloged(b"ledger"), Err(NsError::Cataloged));
         assert!(node.ns_get(b"ledger").is_some(), "a refused mutator changed nothing");
@@ -2429,7 +2415,9 @@ mod tests {
         reg.set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
         reg.set_catalog_state(IndexId(2), IndexState::Backfilling).expect("edge");
         reg.set_catalog_state(IndexId(3), IndexState::Dropping).expect("edge");
-        let cat = ks.export_catalog(17, 4, 13);
+        let entries = ks.idx_registry().iter().cloned().collect();
+        let index = IndexCatalog { next_id: 4, next_generation: 13, entries };
+        let cat = ks.export_catalog(17).with_index(index);
 
         let mut fresh = Keyspace::new(StoreConfig::default());
         fresh.seed_catalog(&cat, &census).expect("seed");
@@ -2447,8 +2435,8 @@ mod tests {
         assert_eq!(reg.was_ready(IndexId(2)), Some(false));
         // Planning refuses both until rebuild completes...
         assert!(fresh.idx_registry().validate_binding(NsId(16), IndexId(1), 10).is_err());
-        // ...and the next export no longer carries the dropped entry.
-        assert!(!fresh.export_catalog(17, 4, 13).index.entries.iter().any(|e| e.id == IndexId(3)));
+        // ...and no cell seeds the dropped entry.
+        assert!(reg.get_by_id(IndexId(3)).is_none());
         // Rebuild completion returns the pre-crash-ready index to ready.
         fresh.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
         fresh.idx_registry().validate_binding(NsId(16), IndexId(1), 10).expect("ready again");
@@ -2542,7 +2530,7 @@ mod tests {
             tier: None,
         };
         ks.ns_create(spec, &census).expect("create");
-        let cat = ks.export_catalog(17, 1, 1);
+        let cat = ks.export_catalog(17).with_index(IndexCatalog::default());
         let mut fresh = Keyspace::new(StoreConfig::default());
         fresh.seed_catalog(&cat, &census).expect("seed");
         let store = fresh.ns_store_mut(NsId(16)).expect("live");

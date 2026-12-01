@@ -1549,8 +1549,18 @@ ordered_rows=(
   "inf_canary_idx_boot_counters_from_book crate-test inf-store test:index_book a_boot_keeps_the_payloads_counters writer.pair_never_reused"
   # A Create is admitted past 64 records, over a name in use, and on no live namespace (D2).
   "inf_canary_idx_cap_unchecked crate-test inf-store test:index_book the_book_holds_sixty_four_records writer.cap_holds"
+  # A confirmed readiness delta counts stale (ADR-0216 D20).
+  "inf_canary_idx_confirmed_counts_stale crate-test inf-server lib only_an_applied_delta_writes_and_only_a_dropped_one_is_stale writer.stale_counted"
+  # A confirmed readiness delta writes META.
+  "inf_canary_idx_confirmed_writes crate-test inf-server lib only_an_applied_delta_writes_and_only_a_dropped_one_is_stale writer.confirmed_writes_nothing"
   "inf_canary_idx_create_ignores_name crate-test inf-store test:index_book a_name_is_unique_in_its_namespace_and_free_at_retirement writer.name_unique"
   "inf_canary_idx_create_ignores_namespace crate-test inf-store test:index_book a_create_names_a_live_namespace writer.ns_live"
+  # A payload carries the boot's counters, not the book's: no boot decodes it (D4).
+  "inf_canary_idx_floors_not_covered crate-test inf-server lib a_payload_carries_the_books_counters writer.floors_cover"
+  # The hint moves before its swap (D20).
+  "inf_canary_idx_hint_before_swap crate-test inf-server lib the_hint_names_only_what_is_durable writer.hint_durable"
+  # A namespace DROP leaves the hint at the ranks it moved (D20).
+  "inf_canary_idx_hint_patched crate-test inf-server lib cell_0_goes_quiet_after_a_rank_shift cell 0 still sends on a quiet node"
   # A readiness delta declares the pair it names, or acts past the generation it names (D20).
   "inf_canary_idx_readiness_creates crate-test inf-store test:index_book a_readiness_delta_ahead_of_its_create_is_dropped writer.readiness_inert"
   "inf_canary_idx_readiness_ignores_generation crate-test inf-store test:index_book a_readiness_delta_acts_on_the_exact_generation writer.readiness_outcome"
@@ -1563,6 +1573,14 @@ ordered_rows=(
   "inf_canary_idx_retire_by_id crate-test inf-store test:index_book a_retire_acts_on_the_exact_pair writer.retire_exact"
   # A legacy `Dropping` record is seeded (ADR-0216 D8).
   "inf_canary_idx_seed_keeps_dropping crate-test inf-store test:index_book a_legacy_dropping_record_is_never_seeded writer.dropping_not_seeded"
+  # A boot does not derive the hint (D20).
+  "inf_canary_idx_seed_skips_hint crate-test inf-server lib a_boot_derives_the_hint writer.hint_derived"
+  # A payload keeps the boot's legacy `Dropping` records (D8).
+  "inf_canary_idx_shape_keeps_dropping crate-test inf-server lib a_dropping_record_leaves_at_the_first_swap writer.dropping_removed"
+  # An export's index section replaces the writer's book (ADR-0215 D3).
+  "inf_canary_idx_snapshot_wins crate-test inf-server lib no_export_reaches_the_index_catalog writer.snapshot_inert"
+  # A dropped readiness delta counts nothing.
+  "inf_canary_idx_stale_uncounted crate-test inf-server lib only_an_applied_delta_writes_and_only_a_dropped_one_is_stale writer.stale_counted"
   # A Create on a tiered namespace is accepted: no boot decodes its payload (D3, D11).
   "inf_canary_idx_tiered_accepted crate-test inf-store test:index_book a_create_on_a_tiered_namespace_is_refused the payload decodes at a boot"
   # A keyed wait dropped under its queue's hold keeps its slot until the hold is released

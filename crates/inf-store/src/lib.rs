@@ -49,7 +49,7 @@ pub use address_space::{
 };
 pub use catalog::{
     CatalogError, IndexBook, IndexCatalog, IndexDeclaration, IndexDelta, IndexPair, IndexRebuild,
-    NsCatalog, Readiness, ReadinessDelta,
+    NsCatalog, NsExport, Readiness, ReadinessDelta,
 };
 pub use demote::{DemoteStats, DemotionConfig, EvictionPressure, MUTABLE_PERMILLE_DEFAULT};
 pub use doc::DocDomain;

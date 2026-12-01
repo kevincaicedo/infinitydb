@@ -598,11 +598,6 @@ impl IndexRegistry {
         self.entries.is_empty()
     }
 
-    /// Catalog snapshot for the persist path (the `export_catalog` leg).
-    pub fn export(&self) -> Vec<IndexSpec> {
-        self.entries.iter().map(|e| e.spec.clone()).collect()
-    }
-
     /// Whether `ns` has any live index — the recomputed source behind
     /// the store-side one-branch cached flag (ADR-0072 D2). DDL-rate
     /// callers only; the mutation path reads the store's cache.

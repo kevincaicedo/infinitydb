@@ -1268,7 +1268,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     for (slot, generation) in store.idx_ready_reports() {
                         board.publish_ready(cell, slot, generation);
                     }
-                    let mut flipped = false;
                     for (id, slot, generation) in store.idx_fleet_candidates() {
                         if board.fleet_ready(slot, generation) {
                             // The ADR-0216 D7 flip: monotone, per cell,
@@ -1277,18 +1276,18 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                                 .idx_registry_mut()
                                 .set_catalog_state(id, inf_store::IndexState::Ready)
                                 .expect("Backfilling → Ready is an ADR-0075 D3 edge");
-                            flipped = true;
                         }
                     }
-                    // One writer persists the flip (cell 0) — the durable
-                    // `ready` is the ADR-0216 D8 rebuild-class hint S06's
-                    // sidecar load reads at the next boot.
-                    if flipped && cell == 0 {
-                        control.request_persist(store.export_catalog(
-                            control.next_ns_id(),
-                            control.next_index_id(),
-                            control.next_index_generation(),
-                        ));
+                    // Cell 0 reports what is `Ready` here until the hint
+                    // says it is durable (ADR-0216 D20): the rebuild-class
+                    // hint the sidecar load reads at the next boot (D8). A
+                    // full inbox ends the tick's sends; the next retries.
+                    if cell == 0 {
+                        for pair in store.idx_ready_unconfirmed(|slot| board.hint(slot)) {
+                            if !control.report_ready(inf_store::ReadinessDelta(pair)) {
+                                break;
+                            }
+                        }
                     }
                 }
             }

@@ -22,6 +22,7 @@
 use inf_foundation::time::Nanos;
 use inf_log::NsId;
 
+use crate::catalog::IndexPair;
 use crate::index_registry::{IndexId, IndexState};
 use crate::keyspace::Keyspace;
 #[cfg(feature = "doc")]
@@ -455,6 +456,22 @@ impl Keyspace {
             .filter(|spec| spec.state != IndexState::Dropping)
             .filter(|spec| self.idx_registry().cell_state(spec.id) == Some(IndexState::Ready))
             .filter_map(|spec| Self::slot_in(&ranks, spec.id).map(|slot| (slot, spec.generation)))
+            .collect()
+    }
+
+    /// Every index catalog-`Ready` on this cell whose `hint` — the
+    /// generation the catalog writer has made durably `Ready` at that slot —
+    /// is not its own: the readiness deltas cell 0 sends, each MAINTAIN tick
+    /// until the hint names it (ADR-0216 D20).
+    pub fn idx_ready_unconfirmed(&self, hint: impl Fn(usize) -> u64) -> Vec<IndexPair> {
+        let ranks = self.idx_slot_ranks();
+        self.idx_registry()
+            .iter()
+            .filter(|spec| spec.state == IndexState::Ready)
+            .filter(|spec| {
+                Self::slot_in(&ranks, spec.id).is_some_and(|slot| hint(slot) != spec.generation)
+            })
+            .map(|spec| IndexPair { id: spec.id, generation: spec.generation })
             .collect()
     }
 

@@ -443,14 +443,14 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
         report.trace_hash = inf_foundation::hash64(&trace, 0x4501_BACF);
         return report;
     };
-    // Declarations enter through the production persistence path (the
-    // catalog `META` swap); the DDL fan is S10's — boot-seeding is
-    // exactly the ADR-0216 D8 path this scenario must exercise. One
+    // Declarations enter through the durable catalog; the DDL fan is
+    // S10's — boot-seeding is exactly the ADR-0216 D8 path this scenario
+    // must exercise. One
     // pre-crash-`ready` entry rides along to cover the D8 hint class.
-    let mut catalog = node.plane(0).keyspace().export_catalog(node.control.next_ns_id(), 3, 3);
+    let mut declared = Vec::new();
     for &(id, path, key_type) in INDEXES {
         let program = compile(path.as_bytes()).expect("valid index path").as_bytes().to_vec();
-        catalog.index.entries.push(IndexSpec {
+        declared.push(IndexSpec {
             id: IndexId(id),
             generation: u64::from(id),
             ns,
@@ -460,7 +460,11 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
             state: if id == 2 { IndexState::Ready } else { IndexState::Declared },
         });
     }
-    node.control.request_persist(catalog);
+    if let Err(error) =
+        crate::harness::declare_indexes(&disk, std::path::Path::new("node"), declared)
+    {
+        report.violations.push(format!("setup: the declarations' META: {error}"));
+    }
     for _ in 0..64 {
         if node.step(&mut rng, &clock, &disk, scenario.step_ns_max).is_err() {
             report.violations.push("setup: persist drain failed".into());

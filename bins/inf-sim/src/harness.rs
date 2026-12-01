@@ -52,6 +52,7 @@ use crate::driver::Violations;
 use core::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::fd::RawFd;
+use std::path::Path;
 use std::rc::Rc;
 
 use inf_alloc::BufferPool;
@@ -2200,4 +2201,28 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     report.oracle_violations.extend(violations);
     report.sim_seconds = clock.now().0.saturating_sub(1) as f64 / 1e9;
     report
+}
+
+/// Writes `entries` into the durable catalog of the node at `dir`, as its
+/// whole index section: the declarations its next boot seeds. No command
+/// declares an index, and the live writer's book reads no export, so a
+/// scenario declares between DDLs and reboots.
+///
+/// # Errors
+/// No catalog on the disk, or the swap failed.
+pub(crate) fn declare_indexes(
+    disk: &inf_server::SimDisk,
+    dir: &Path,
+    entries: Vec<inf_store::IndexSpec>,
+) -> std::io::Result<()> {
+    let mut catalog = inf_server::load_catalog_from(disk, dir)?
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let past = |top: Option<u64>| top.map_or(1, |value| value + 1);
+    let next_id = past(entries.iter().map(|spec| u64::from(spec.id.0)).max());
+    catalog.index = inf_store::IndexCatalog {
+        next_id: u32::try_from(next_id).expect("a scenario declares a few indexes"),
+        next_generation: past(entries.iter().map(|spec| spec.generation).max()),
+        entries,
+    };
+    inf_log::meta::write_meta(disk, dir, &catalog.encode())
 }

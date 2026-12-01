@@ -104,6 +104,12 @@ pub use inf_foundation::limits::TIERED_NAMESPACE_LIFETIMES_PER_NODE_MAX;
 /// effect, for the data directory's life.
 pub const NS_IDS_EXHAUSTED: u32 = u32::MAX;
 
+/// Readiness deltas one catalog swap covers (ADR-0182 D2, ADR-0216 D20).
+/// Unit: index pairs per batch, node scope: what cell 0 sends in one
+/// MAINTAIN tick, at most one an index. Owner: the catalog writer. Crossing:
+/// the batch ends and the next delta opens the next one.
+pub const READINESS_PAIRS_PER_SWAP_MAX: usize = inf_store::INDEXES_PER_NODE_MAX;
+
 /// The recovery step budget's price of one byte a tiered boot replay
 /// machine wrote to a tier file (ADR-0174 R10; D6's gauge reads the
 /// largest step's charge): one budget byte, the device bytes the step

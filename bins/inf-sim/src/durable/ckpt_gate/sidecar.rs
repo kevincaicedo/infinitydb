@@ -104,10 +104,9 @@ fn loaded(shape: &Shape, observer: &TraceObserver) -> (Life, MiniClient, DocStor
         life.ok(&mut client, &argv);
     }
     let ns = life.ns();
-    let mut catalog =
-        life.node.plane(0).keyspace().export_catalog(life.node.control.next_ns_id(), 3, 3);
+    let mut declared = Vec::new();
     for &(id, path, key_type) in INDEXES {
-        catalog.index.entries.push(IndexSpec {
+        declared.push(IndexSpec {
             id: IndexId(id),
             generation: u64::from(id),
             ns,
@@ -117,7 +116,8 @@ fn loaded(shape: &Shape, observer: &TraceObserver) -> (Life, MiniClient, DocStor
             state: IndexState::Declared,
         });
     }
-    life.node.control.request_persist(catalog);
+    crate::harness::declare_indexes(&life.disk, Path::new("node"), declared)
+        .expect("the declarations' META");
     life.run_for(SETTLED);
     let mut life = life.cut_and_reboot(shape, observer, 0x9A7E_0005);
     life.until("the indexes' backfill", |life| {

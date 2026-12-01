@@ -505,6 +505,13 @@ fn eviction_during_backfill_converges() {
     let _ = rng;
 }
 
+/// The catalog a boot of `ks` would seed: its namespaces and declarations.
+fn seeded_catalog(ks: &Keyspace) -> inf_store::NsCatalog {
+    let entries = ks.idx_registry().iter().cloned().collect();
+    let index = inf_store::IndexCatalog { next_id: 100, next_generation: 100, entries };
+    ks.export_catalog(17).with_index(index)
+}
+
 /// The restart regression (S05 AC 3's keyspace-level leg; ADR-0216 D8 +
 /// D15): a "boot" mid-walk regresses every index to
 /// `backfilling`, the binding gate refuses typed while rebuilding, the
@@ -525,7 +532,7 @@ fn restart_regresses_and_rebuilds_cleanly() {
     assert!(!all_cell_ready(&ks), "mid-walk by construction");
     let scanned_before: u64 = ks.idx_backfill_progress().iter().map(|p| p.docs_scanned).sum();
     assert!(scanned_before > 0, "the walk had progress to lose");
-    let catalog = ks.export_catalog(17, 100, 100);
+    let catalog = seeded_catalog(&ks);
     ks.seed_catalog(&catalog, &census).expect("seed");
     // Regression: every state is backfilling, no job survives, binding
     // refuses typed — partial results are unrepresentable.
@@ -547,7 +554,7 @@ fn restart_regresses_and_rebuilds_cleanly() {
         for &(id, ..) in INDEXES {
             ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
         }
-        ks.export_catalog(17, 100, 100)
+        seeded_catalog(&ks)
     };
     ks.seed_catalog(&ready_catalog, &census).expect("seed");
     for &(id, ..) in INDEXES {

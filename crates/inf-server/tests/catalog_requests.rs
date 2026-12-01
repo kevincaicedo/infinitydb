@@ -29,7 +29,7 @@ use inf_foundation::fault::{self, FaultSpec, HoldGate};
 use inf_log::fs::{OpenedDir, SegmentFs, StdSegmentFile, StdSegmentFs, TierIoMode};
 use inf_server::{CkptSpace, ControlHandle, ControlInbox, load_catalog};
 use inf_store::ddl::{Answer, CreatePersisted, DdlRefusal, Receipt, Requested, TombstoneHeld};
-use inf_store::{FsyncClass, IndexCatalog, NsCatalog, NsId, NsMode, NsSpec};
+use inf_store::{FsyncClass, IndexCatalog, NsCatalog, NsExport, NsId, NsMode, NsSpec};
 
 /// The namespace the DDL creates or drops.
 const DDL_NS: u32 = 16;
@@ -49,7 +49,17 @@ fn spec(id: u32, name: &[u8], mode: NsMode) -> NsSpec {
 
 /// A catalog with `entries`, its allocator past every id.
 fn catalog(entries: Vec<NsSpec>) -> NsCatalog {
-    NsCatalog { next_id: DDL_NS + 8, entries, index: IndexCatalog::default(), dropped: Vec::new() }
+    export(entries).with_index(IndexCatalog::default())
+}
+
+/// A cell's export of `entries`.
+fn export(entries: Vec<NsSpec>) -> NsExport {
+    NsExport::new(DDL_NS + 8, entries)
+}
+
+/// A lagging export: a `SET` whose answer nobody reads.
+fn lagging(control: &ControlHandle, entries: Vec<NsSpec>) {
+    drop(control.request_set(export(entries), NsId(DDL_NS)));
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -75,7 +85,7 @@ fn writer(dir: &Path, seed: Option<&NsCatalog>) -> (Arc<ControlHandle>, ControlI
 /// and the request's token.
 fn reserved_create(
     control: &Arc<ControlHandle>,
-    export: NsCatalog,
+    export: NsExport,
     name: &[u8],
     mode: NsMode,
 ) -> (NsSpec, Requested<CreatePersisted>) {
@@ -231,11 +241,11 @@ fn held_ddl(
         let accepted = match ddl {
             Ddl::Create => {
                 let (_, requested) =
-                    reserved_create(&control, catalog(Vec::new()), b"fresh", durable);
+                    reserved_create(&control, export(Vec::new()), b"fresh", durable);
                 answered(&control, requested).map(|_| ())
             }
             Ddl::Drop => {
-                let requested = control.request_drop(catalog(Vec::new()), NsId(DDL_NS), true);
+                let requested = control.request_drop(export(Vec::new()), NsId(DDL_NS), true);
                 answered(&control, requested).map(|_| ())
             }
         };
@@ -259,10 +269,9 @@ fn two_senders(ddl: Ddl, tag: &str) {
         assert!(Instant::now() < deadline, "the DDL's sender never reached its send");
         std::thread::yield_now();
     }
-    // The second sender: cell 0's readiness export, from a cell whose
-    // export lags the DDL (it still holds what `META` held).
-    let lagging = catalog(seed.as_ref().map_or_else(Vec::new, |c| c.entries.clone()));
-    control.request_persist(lagging);
+    // The second sender: an export from a cell that lags the DDL (it still
+    // holds what `META` held).
+    lagging(&control, seed.as_ref().map_or_else(Vec::new, |c| c.entries.clone()));
     inbox.drain(&StdSegmentFs, &dir).expect("the second request's META swap");
     let mut words = vec![control.persisted_epoch()];
     gate.release();
@@ -289,7 +298,7 @@ fn two_senders(ddl: Ddl, tag: &str) {
     );
 }
 
-/// A `CREATE` held before its send while a readiness persist is sent,
+/// A `CREATE` held before its send while another request is sent,
 /// written and published: its answer must follow its own `META` write,
 /// and the word must never decrease.
 #[test]
@@ -314,7 +323,7 @@ fn a_drop_held_before_its_send_is_answered_after_its_own_meta() {
 fn an_answer_waits_for_its_own_meta_write() {
     let dir = temp_dir("held-write");
     let (control, inbox) = writer(&dir, None);
-    let (_, requested) = reserved_create(&control, catalog(Vec::new()), b"fresh", NsMode::Durable);
+    let (_, requested) = reserved_create(&control, export(Vec::new()), b"fresh", NsMode::Durable);
     let gate = HoldGate::new();
     let armed = gate.clone();
     let drainer = {
@@ -361,7 +370,7 @@ fn a_refused_request_writes_nothing() {
     let fs = RecordingFs::default();
     let before = std::fs::read(dir.join("META")).expect("META");
     let next = control.next_ns_id();
-    let export = catalog(seed.entries.clone());
+    let export = export(seed.entries.clone());
     let (_, requested) = reserved_create(&control, export.clone(), b"ledger", NsMode::Memory);
     inbox.drain(&fs, &dir).expect("the drain");
     assert_eq!(answered(&control, requested).map(|r| r.id()), Err(DdlRefusal::NameExists));
@@ -400,13 +409,13 @@ fn a_create_on_a_spent_reservation_is_refused_and_writes_nothing() {
     assert_eq!(first.id(), again.id(), "a reservation moves nothing");
     let id = first.id().0;
     let accepted =
-        control.request_create(catalog(Vec::new()), spec(id, b"first", NsMode::Memory), first);
+        control.request_create(export(Vec::new()), spec(id, b"first", NsMode::Memory), first);
     inbox.drain(&fs, &dir).expect("the drain");
     assert_eq!(answered(&control, accepted).map(|r| r.id()), Ok(NsId(id)));
     let written = fs.ops().len();
     let after = std::fs::read(dir.join("META")).expect("META");
     let spent =
-        control.request_create(catalog(Vec::new()), spec(id, b"again", NsMode::Memory), again);
+        control.request_create(export(Vec::new()), spec(id, b"again", NsMode::Memory), again);
     inbox.drain(&fs, &dir).expect("the drain");
     assert_eq!(answered(&control, spent).map(|r| r.id()), Err(DdlRefusal::IdNotNext));
     assert_eq!(fs.ops().len(), written, "the refusal touched the disk: {:?}", &fs.ops()[written..]);
@@ -430,31 +439,31 @@ fn every_payload_carries_the_ddl_in_flight() {
     let (control, mut inbox) = writer(&dir, Some(&seed));
     let fs = StdSegmentFs;
     // A memory DROP whose export still names the namespace.
-    let dropped = control.request_drop(catalog(vec![ledger.clone()]), NsId(DDL_NS), false);
+    let dropped = control.request_drop(export(vec![ledger.clone()]), NsId(DDL_NS), false);
     inbox.drain(&fs, &dir).expect("the drain");
     assert!(answered(&control, dropped).is_ok());
     assert!(!ids(&meta(&dir)).contains(&DDL_NS), "the DROP's own META names the namespace");
-    control.request_persist(catalog(vec![ledger.clone()]));
+    lagging(&control, vec![ledger.clone()]);
     inbox.drain(&fs, &dir).expect("the drain");
     assert!(!ids(&meta(&dir)).contains(&DDL_NS), "a lagging export revived the dropped namespace");
     std::fs::remove_dir_all(&dir).ok();
-    // A CREATE, then a readiness export that lacks it, then its rollback
+    // A CREATE, then a lagging export that lacks it, then its rollback
     // whose export still names it.
     let dir = temp_dir("own-payload-create");
     let (control, mut inbox) = writer(&dir, None);
-    let (fresh, created) = reserved_create(&control, catalog(Vec::new()), b"fresh", NsMode::Memory);
+    let (fresh, created) = reserved_create(&control, export(Vec::new()), b"fresh", NsMode::Memory);
     inbox.drain(&fs, &dir).expect("the drain");
     assert!(answered(&control, created).is_ok());
-    control.request_persist(catalog(Vec::new()));
+    lagging(&control, Vec::new());
     inbox.drain(&fs, &dir).expect("the drain");
     assert!(
         ids(&meta(&dir)).contains(&fresh.id.0),
         "a lagging export dropped the created namespace"
     );
-    let rolled_back = control.request_drop(catalog(vec![fresh.clone()]), fresh.id, false);
+    let rolled_back = control.request_drop(export(vec![fresh.clone()]), fresh.id, false);
     inbox.drain(&fs, &dir).expect("the drain");
     assert!(answered(&control, rolled_back).is_ok(), "the rollback's drop is accepted");
-    control.request_persist(catalog(vec![fresh.clone()]));
+    lagging(&control, vec![fresh.clone()]);
     inbox.drain(&fs, &dir).expect("the drain");
     assert!(
         !ids(&meta(&dir)).contains(&fresh.id.0),
@@ -464,15 +473,15 @@ fn every_payload_carries_the_ddl_in_flight() {
 }
 
 /// A dropped durable namespace's index records leave `META` with its
-/// entry: a lagging export that still carries the namespace and an index
-/// on it is written as a `META` the boot decodes.
+/// entry, and a lagging export that still carries the namespace is written
+/// as a `META` the boot decodes.
 #[cfg(feature = "doc")]
 #[test]
 fn an_index_on_the_dropped_namespace_leaves_meta_with_it() {
     let dir = temp_dir("dropped-index");
     let ledger = spec(DDL_NS, b"ledger", NsMode::Durable);
-    let mut lagging = catalog(vec![ledger.clone()]);
-    lagging.index.entries.push(inf_store::IndexSpec {
+    let mut seed = catalog(vec![ledger.clone()]);
+    seed.index.entries.push(inf_store::IndexSpec {
         id: inf_store::IndexId(inf_store::FIRST_INDEX_ID),
         generation: 1,
         ns: NsId(DDL_NS),
@@ -481,15 +490,15 @@ fn an_index_on_the_dropped_namespace_leaves_meta_with_it() {
         key_type: inf_store::IndexKeyType::F64,
         state: inf_store::IndexState::Ready,
     });
-    lagging.index.next_id = inf_store::FIRST_INDEX_ID + 1;
-    lagging.index.next_generation = 2;
-    let (control, mut inbox) = writer(&dir, Some(&lagging));
+    seed.index.next_id = inf_store::FIRST_INDEX_ID + 1;
+    seed.index.next_generation = 2;
+    let (control, mut inbox) = writer(&dir, Some(&seed));
     let fs = StdSegmentFs;
-    let dropped = control.request_drop(catalog(Vec::new()), NsId(DDL_NS), true);
+    let dropped = control.request_drop(export(Vec::new()), NsId(DDL_NS), true);
     inbox.drain(&fs, &dir).expect("the drain");
     assert!(answered(&control, dropped).is_ok());
-    // Cell 0's readiness export, from a cell whose fan leg has not landed.
-    control.request_persist(lagging);
+    // An export from a cell whose fan leg has not landed.
+    lagging(&control, vec![ledger]);
     inbox.drain(&fs, &dir).expect("the drain");
     let payload = inf_log::meta::read_meta(&StdSegmentFs, &dir).expect("META reads").expect("META");
     let decoded = NsCatalog::decode(&payload);
@@ -529,7 +538,7 @@ fn a_durable_create_over_the_tombstone_cap_is_not_admitted_while_none_is_ready()
         let (control, mut inbox) = writer(&dir, Some(&seed));
         let fs = RecordingFs::default();
         let before = std::fs::read(dir.join("META")).expect("META");
-        let export = catalog(Vec::new());
+        let export = export(Vec::new());
         let (_, requested) = reserved_create(&control, export, b"fresh", NsMode::Durable);
         inbox.drain(&fs, &dir).expect("the drain");
         let answer = answered(&control, requested);
@@ -551,7 +560,7 @@ fn a_durable_create_over_the_tombstone_cap_is_not_admitted_while_none_is_ready()
     let (control, mut inbox) = writer(&dir, Some(&tombstoned(4096)));
     let stamp = control.ckpt_last_issued();
     (0..2).for_each(|cell| control.ckpt_board().slot(cell).publish(stamp, 1, 1));
-    let (_, requested) = reserved_create(&control, catalog(Vec::new()), b"fresh", NsMode::Durable);
+    let (_, requested) = reserved_create(&control, export(Vec::new()), b"fresh", NsMode::Durable);
     inbox.drain(&StdSegmentFs, &dir).expect("the drain");
     let answer = answered(&control, requested).map(|r| r.id());
     let held = meta(&dir).dropped.len();
@@ -573,7 +582,7 @@ fn a_durable_drop_at_the_cap_writes_no_257th_tombstone() {
     seed.next_id = DDL_NS + 257;
     let (control, mut inbox) = writer(&dir, Some(&seed));
     assert_eq!(meta(&dir).dropped.len(), 256, "VACUOUS: the writer is not at the cap");
-    let requested = control.request_drop(catalog(vec![victim.clone()]), victim.id, true);
+    let requested = control.request_drop(export(vec![victim.clone()]), victim.id, true);
     inbox.drain(&StdSegmentFs, &dir).expect("the drain");
     let answer = answered(&control, requested).map(|r| r.id());
     let held = meta(&dir).dropped.len();
