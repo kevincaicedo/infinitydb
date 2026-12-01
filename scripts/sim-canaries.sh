@@ -1542,11 +1542,13 @@ ordered_rows=(
   # arm, where the escaped clone must keep the finished task Retired.
   "inf_canary_header_reused_with_wakers crate-test inf-runtime test:waker_threads a_retired_slot_is_never_reused_while_a_waker_names_its_header no stale clone activates the new occupant"
   "inf_canary_header_reused_with_wakers crate-test inf-runtime test:executor escaped_waker_clone_on_fast_path_is_harmless the escaped clone keeps the finished task Retired"
-  # An ordered map's suffix heap, against its model: a free takes any length at its address; a
-  # free takes a block that is free already; an acquire leaves the list heads to the first draw
-  # after it; the trim mark counts spares under a live last chunk; a block that merges with the
-  # one before it keeps its first tag; a free merges with no neighbour; a draw takes its free
-  # block whole. Each test replays the operation of the model's property, at the shipped sizes.
+  # An ordered map's suffix heap, against its model: a block is rounded up to a power of two; a
+  # free takes any length at its address; a free takes a block that is free already; an acquire
+  # leaves the list heads to the first draw after it; the trim mark counts spares under a live
+  # last chunk; a block that merges with the one before it keeps its first tag; a free merges
+  # with no neighbour; a draw takes its free block whole. Each test replays the operation of the
+  # model's property, at the shipped sizes.
+  "inf_canary_heap_blocks_power_of_two crate-test inf-store lib one_length_holds_its_blocks_alone B an entry past its suffix"
   "inf_canary_heap_free_ignores_length crate-test inf-store lib a_free_of_another_length_is_refused 32 B were freed as"
   "inf_canary_heap_free_unchecked crate-test inf-store lib a_second_free_is_refused a free block was freed again"
   "inf_canary_heap_heads_late crate-test inf-store lib an_owned_draw_makes_no_allocator_call an owned draw called the allocator"

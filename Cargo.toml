@@ -197,6 +197,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_grants_generation_relaxed)',
     'cfg(inf_canary_half_closed_counted)',
     'cfg(inf_canary_header_reused_with_wakers)',
+    'cfg(inf_canary_heap_blocks_power_of_two)',
     'cfg(inf_canary_heap_free_ignores_length)',
     'cfg(inf_canary_heap_free_unchecked)',
     'cfg(inf_canary_heap_heads_late)',

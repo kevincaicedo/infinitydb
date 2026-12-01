@@ -102,7 +102,8 @@ impl Geometry {
 /// The units a suffix of `len` bytes takes: its tags, a whole unit, never
 /// under the smallest block.
 fn block_units(len: usize) -> u32 {
-    (len as u32 + 2 * TAG_BYTES).max(HEAP_BLOCK_BYTES_MIN).div_ceil(UNIT_BYTES)
+    let units = (len as u32 + 2 * TAG_BYTES).max(HEAP_BLOCK_BYTES_MIN).div_ceil(UNIT_BYTES);
+    if cfg!(inf_canary_heap_blocks_power_of_two) { units.next_power_of_two() } else { units }
 }
 
 #[inline]
