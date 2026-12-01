@@ -15,9 +15,10 @@
 //! speed: life 1 writes the burst and is killed; its frames are taken out
 //! of the segment (the bytes a crash found unlanded: zeros, as they were
 //! before the burst), and the test locks the data directory, as the dead
-//! life's ring does until its last request ends. The bytes land when boot 2
-//! says that it waits, and the lock goes after them. A boot 2 that serves
-//! instead takes its acknowledged writes first: the bytes land over those.
+//! life's ring does until its last request ends. The bytes land once boot 2
+//! has waited for two hundred of its polls, and the lock goes after them. A
+//! boot 2 that serves instead, at once or past a wait that ended early, takes
+//! its acknowledged writes first: the bytes land over those.
 //! Life 3 must serve every write life 2 acknowledged. The burst's own
 //! acknowledgements do not count: the image stands for the kill that found
 //! those frames in flight.
@@ -49,6 +50,13 @@ use inf_log::{
 const SEGMENT_BYTES: &str = "16777216";
 /// How a boot says that the dead owner's rings still hold the directory.
 const WAITING: &str = "infinityd: waiting for the data directory's last owner";
+/// How a boot says that its wait has ended.
+const WAITED: &str = "infinityd: waited ";
+/// How long a boot that waits is kept waiting before the bytes land: about two
+/// hundred of its polls, in which a wait that ends early is read as one. The
+/// lock is held throughout, so a boot that waits for it cannot leave, however
+/// long this is (ADR-0200 D7).
+const HELD_BACK: Duration = Duration::from_millis(500);
 /// One frame's worth of value: the frame is cut in two halves below.
 const BIG_BYTES: usize = 2 << 20;
 const BLOCK: usize = 4096;
@@ -169,25 +177,30 @@ impl DeadRing {
 
 /// A boot under a dead ring, up to its first choice.
 enum Boot {
-    /// It says that it waits, and has not served.
+    /// It said that it waits, [`HELD_BACK`] ago, and has not left the wait.
     Waits(Launched),
     /// It serves over the dead ring's writes.
     Serves(Server),
 }
 
-/// Launches a boot and reads it until it waits or serves.
+/// Launches a boot and reads it until it has waited or serves. One that says
+/// its wait has ended is read until it serves: the lock is held all along.
 fn boot_under_a_dead_ring(dir: &Path) -> Boot {
     let mut launched = launch(dir);
     let deadline = Instant::now() + Duration::from_secs(60);
+    let mut waits_since = None;
     loop {
         let text = std::fs::read_to_string(&launched.stderr).unwrap_or_default();
-        if text.contains(WAITING) {
-            return Boot::Waits(launched);
-        }
         if let Some(port) = announced_port(&text)
             && serving(port)
         {
             return Boot::Serves(Server { _node: launched.child, port });
+        }
+        if text.contains(WAITING) && !text.contains(WAITED) {
+            let since: Instant = *waits_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= HELD_BACK {
+                return Boot::Waits(launched);
+            }
         }
         let exited = launched.child.try_wait().expect("try_wait");
         assert!(exited.is_none(), "boot 2 neither waited nor served: {exited:?}\n{text}");
@@ -197,8 +210,8 @@ fn boot_under_a_dead_ring(dir: &Path) -> Boot {
 }
 
 /// Boot 2 of a directory whose dead life's write is `land`: it lands, and
-/// the dead ring goes, when that boot waits, else once `life` has taken its
-/// acknowledged writes. What `life` made, and whether the boot waited.
+/// the dead ring goes, when that boot has waited, else once `life` has taken
+/// its acknowledged writes. What `life` made, and whether the boot waited.
 fn second_life<R>(dir: &Path, land: impl Fn(), life: impl FnOnce(&Server) -> R) -> (R, bool) {
     let ring = DeadRing::over(dir);
     match boot_under_a_dead_ring(dir) {
