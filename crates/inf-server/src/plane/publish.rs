@@ -753,7 +753,10 @@ impl LegWindow for CountsWindow<'_, '_> {
         shared: &Shared<O, F>,
     ) -> Result<bool, OwnedReply> {
         let Some(outcome) = self.legs.oldest().await else { return Ok(false) };
-        self.fold(shared, outcome)?;
+        // Canary: the outcome settled is lost.
+        if !cfg!(inf_canary_window_drops_settled) {
+            self.fold(shared, outcome)?;
+        }
         Ok(true)
     }
 }

@@ -180,6 +180,7 @@ fn a_half_closed_asker_counts_itself() {
 fn a_full_window_settles_its_oldest() {
     const ASKER: usize = 0;
     const OWNER: usize = 1;
+    let mut lost = Vec::new();
     for (gets, numsub) in [(31, true), (0, true), (31, false), (0, false)] {
         let leg = format!("{gets} GETs, NUMSUB: {numsub}");
         let mut rig = Rig::new(4);
@@ -220,8 +221,11 @@ fn a_full_window_settles_its_oldest() {
             want.push_str("*4\r\n");
             names.iter().for_each(|name| want.push_str(&bulk(name)));
         }
-        assert_eq!(asker.taken(&rig), want, "window-lost-a-leg: {leg}");
+        if asker.taken(&rig) != want {
+            lost.push(leg);
+        }
     }
+    assert!(lost.is_empty(), "window-lost-a-leg: {lost:?}");
 }
 
 /// Names past a leg's limits are asked in rounds, a leg a peer, whatever order the peers answer

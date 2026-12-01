@@ -184,7 +184,13 @@ impl LegWindow for OrderedLegs<'_> {
         while let Some(leg) = self.legs.get_mut(self.settled) {
             self.settled += 1;
             let OrderedLeg::Out(waiter) = leg else { continue };
-            *leg = OrderedLeg::In(waiter.await);
+            let outcome = waiter.await;
+            // Canary: the outcome settled is lost.
+            *leg = if cfg!(inf_canary_window_drops_settled) {
+                OrderedLeg::Read
+            } else {
+                OrderedLeg::In(outcome)
+            };
             return Ok(true);
         }
         Ok(false)
