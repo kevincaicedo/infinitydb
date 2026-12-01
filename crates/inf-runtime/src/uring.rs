@@ -487,7 +487,8 @@ impl UringDriver {
         #[cfg(inf_canary_pin_other_descriptor)]
         let (_other, directory) = {
             let named = Pinned::over(&hold);
-            let other = crate::hold::open_directory(named.path())?;
+            let path = named.path().unwrap_or(std::path::Path::new(""));
+            let other = crate::hold::open_directory(path)?;
             let fd = std::os::fd::AsRawFd::as_raw_fd(&other);
             (other, fd)
         };
