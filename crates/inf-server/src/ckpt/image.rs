@@ -132,8 +132,10 @@ impl NamedImage {
         let Some(durable) = durable.filter(|&durable| end.covered_by(durable)) else {
             return Err(self);
         };
-        // The marker's seq is at or below the end, so its frame is durable.
-        debug_assert!(begin.segment <= durable.segment(), "the watermark is past the begin");
+        // Release assert: the marker's seq is at or below the end, so its
+        // frame is durable. Were it not, the MANIFEST would list no segment
+        // and the next boot refuse it. Per-checkpoint, free.
+        assert!(begin.segment <= durable.segment(), "a covered image's list names a segment");
         Ok(CoveredImage { id, begin, through: durable.segment() })
     }
 }
@@ -208,6 +210,17 @@ impl Synced<RenamedImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A watermark in a segment before the begin's covers no image: the list
+    /// would be empty.
+    #[test]
+    #[should_panic(expected = "a covered image's list names a segment")]
+    fn a_watermark_behind_the_begin_is_no_cover() {
+        let begin = Lsn::new(SegmentId(3), 40);
+        let ick = RenamedIck { id: 9, begin, end: ImageEnd::at(1), bytes: 4096, unix_ms: 1 };
+        let named = Synced(PendingImage::renamed(ick)).named();
+        let _ = named.cover(Some(DurableThrough::at(1, SegmentId(2))));
+    }
 
     /// Covered at its end and past it, and at nothing below, nor by a log no
     /// barrier of this life covered; its list runs to the watermark's segment.
