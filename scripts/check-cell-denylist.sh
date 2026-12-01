@@ -21,9 +21,11 @@
 # `unregister_files`, `register_files_update`, `FilesUpdate`,
 # `DestinationSlot` and `types::Fixed`, the last as a bare word too in a file
 # that names io_uring. A foreign function's `link_name` and inline assembly are
-# the call under no name either gate reads. One site is admitted: the release
-# at a clean stop (D4), the one line HOLD_RELEASE_LINE of HOLD_RELEASE,
-# character for character.
+# the call under no name either gate reads: `asm`, `global_asm` and `naked_asm`
+# are read as words, since an import that renames one spells it, on whatever
+# line. Clippy's `disallowed-macros` resolves their paths and draws nothing at a
+# use of a built-in macro. One site is admitted: the release at a clean stop
+# (D4), the one line HOLD_RELEASE_LINE of HOLD_RELEASE, character for character.
 #
 # Review 2026-08-30, P1 (F-L00-01, F-L17-03, F-L18-05, F-L19-16,
 # F-L20-01) — ADR-0106: the list named `crates/inf-server/src/cell`, a
@@ -53,7 +55,7 @@ PATTERN='tokio::|async_std::|std::sync::Mutex|std::sync::RwLock|std::sync::Condv
 # `env::var` covers var_os, vars and vars_os; `getenv` covers secure_getenv;
 # `setenv` covers unsetenv. A hit is red with or without a marker.
 ENV_PATTERN='env::var|env::set_var|env::remove_var|env::temp_dir|env::home_dir|getenv|setenv|putenv|clearenv'
-HOLD_PATTERN='flock|unregister_files|register_files_update|FilesUpdate|DestinationSlot|types::Fixed|libc::syscall|(^|[^A-Za-z0-9_])syscall[[:space:]]*[(]|SYS_io_uring_register|link_name|(^|[^A-Za-z0-9_])(global_|naked_)?asm[[:space:]]*!|arch::([{][^}]*[^A-Za-z0-9_])?(global_|naked_)?asm'
+HOLD_PATTERN='flock|unregister_files|register_files_update|FilesUpdate|DestinationSlot|types::Fixed|libc::syscall|(^|[^A-Za-z0-9_])syscall[[:space:]]*[(]|SYS_io_uring_register|link_name|(^|[^A-Za-z0-9_])(global_|naked_)?asm([^A-Za-z0-9_]|$)'
 HOLD_RELEASE='crates/inf-runtime/src/uring.rs'
 HOLD_RELEASE_LINE='let given_back = self.ring.submitter().unregister_files(); // denylist-allow: clean stop'
 MARKER='denylist-allow'

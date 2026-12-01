@@ -1263,8 +1263,19 @@ do
     expect_red_because "deny-list: a marker does not admit: $line" \
         "no denylist-allow marker admits it but one release" env INF_CHECK_ROOT="$root" $DENY
 done
-root=$(fixture planted <<<'pub fn t() { let _ = (plasm!(1), arch::plasma(2)); }')
-expect green "deny-list: a word that ends in asm is no assembly" env INF_CHECK_ROOT="$root" $DENY
+# An import renames a macro of assembly on a line of its own, whatever its path.
+for macro in asm global_asm naked_asm
+do
+    root=$(printf 'use core::arch::{\n    __cpuid, %s as call,\n};\npub fn t() { call!("syscall") }\n' \
+        "$macro" | fixture planted)
+    expect_red_because "deny-list: '$macro' renamed in an import of several lines" \
+        "DENY-LISTED in cell code: crates/fake/src/lib.rs:2:" env INF_CHECK_ROOT="$root" $DENY
+done
+root=$(fixture planted <<<'use core::arch as a; use a::{asm as call};')
+expect_red_because "deny-list: assembly through a renamed module" \
+    "the data directory hold" env INF_CHECK_ROOT="$root" $DENY
+root=$(fixture planted <<<'pub fn t() { let _ = (plasm!(1), arch::plasma(2), asm_diff(3)); }')
+expect green "deny-list: a word that holds asm is no assembly" env INF_CHECK_ROOT="$root" $DENY
 # `Fixed` alone is a table slot's type only where io_uring is named: a braced
 # import of it there is red, another crate's variant of that name is not.
 root=$(fixture planted <<<'use io_uring::{opcode, types::{Fd, Fixed}};')
