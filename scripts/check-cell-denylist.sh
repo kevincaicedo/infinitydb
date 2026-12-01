@@ -15,13 +15,13 @@
 # No denylist-allow marker admits one of its hits.
 # ADR-0222 D3: nor does cell code drop a data directory's lock, or drop or
 # free the entry of a ring's file table that holds it. HOLD_PATTERN is the
-# proven reader of clippy.toml's six third-party entries, which resolve but
-# have no plant: `flock` (libc's call and its fcntl struct), io_uring's
+# proven reader of clippy.toml's seven third-party entries, which resolve but
+# have no plant: `flock` (libc's call and its fcntl struct), libc's `syscall`
+# (with `SYS_io_uring_register`, a constant clippy cannot name), io_uring's
 # `unregister_files`, `register_files_update`, `FilesUpdate`,
 # `DestinationSlot` and `types::Fixed`, the last as a bare word too in a file
-# that names io_uring. One site is admitted, by a marker with a reason on its
-# line: the release at a clean stop (D4), one `unregister_files` in
-# HOLD_RELEASE.
+# that names io_uring. One site is admitted: the release at a clean stop (D4),
+# the one line HOLD_RELEASE_LINE of HOLD_RELEASE, character for character.
 #
 # Review 2026-08-30, P1 (F-L00-01, F-L17-03, F-L18-05, F-L19-16,
 # F-L20-01) — ADR-0106: the list named `crates/inf-server/src/cell`, a
@@ -51,8 +51,9 @@ PATTERN='tokio::|async_std::|std::sync::Mutex|std::sync::RwLock|std::sync::Condv
 # `env::var` covers var_os, vars and vars_os; `getenv` covers secure_getenv;
 # `setenv` covers unsetenv. A hit is red with or without a marker.
 ENV_PATTERN='env::var|env::set_var|env::remove_var|env::temp_dir|env::home_dir|getenv|setenv|putenv|clearenv'
-HOLD_PATTERN='flock|unregister_files|register_files_update|FilesUpdate|DestinationSlot|types::Fixed'
+HOLD_PATTERN='flock|unregister_files|register_files_update|FilesUpdate|DestinationSlot|types::Fixed|libc::syscall|(^|[^A-Za-z0-9_])syscall[[:space:]]*[(]|SYS_io_uring_register'
 HOLD_RELEASE='crates/inf-runtime/src/uring.rs'
+HOLD_RELEASE_LINE='let given_back = self.ring.submitter().unregister_files(); // denylist-allow: clean stop'
 MARKER='denylist-allow'
 
 # Each listing is read whole before its loop, so a walk that fails fails the gate.
@@ -110,17 +111,19 @@ $f"*) continue ;; esac
         # A hit is allowed when its line or the line above carries the
         # marker WITH a reason; full-line comments never execute. An
         # environment hit is never allowed. A hold hit is never allowed but
-        # for the release's, its marker on its own line.
+        # for the release's, its whole line.
         out=$(awk -f "$STRIP" "$f" | awk -v pat="$PATTERN" -v envpat="$ENV_PATTERN" -v marker="$MARKER" \
-            -v holdpat="$HOLD_PATTERN" -v release="$([ "$f" = "$HOLD_RELEASE" ] && echo 1 || echo 0)" '
+            -v holdpat="$HOLD_PATTERN" -v releaseline="$HOLD_RELEASE_LINE" \
+            -v release="$([ "$f" = "$HOLD_RELEASE" ] && echo 1 || echo 0)" '
             function reason(s) { sub("^.*" marker ":[[:space:]]*", "", s); return s }
+            function trimmed(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
             function judge(n, s,    code, withreason) {
                 code = (s !~ /^[[:space:]]*\/\//)
                 withreason = marker ":[[:space:]]*[^[:space:]]"
                 if (code && s ~ envpat) {
                     print "V " n ": " s "   <-- the process environment: no " marker " marker admits it"
                 } else if (code && (s ~ holdpat || (uring && s ~ /(^|[^A-Za-z0-9_])Fixed([^A-Za-z0-9_]|$)/))) {
-                    if (release == 1 && s ~ /unregister_files/ && s ~ withreason) { print "H " n ": " reason(s) }
+                    if (release == 1 && trimmed(s) == releaseline) { print "H " n ": " reason(s) }
                     else { print "V " n ": " s "   <-- the data directory hold: no " marker " marker admits it but one release" }
                 } else if (code && s ~ pat) {
                     if (s ~ withreason) { print "A " n ": " reason(s) }

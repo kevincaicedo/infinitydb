@@ -36,6 +36,7 @@ disallowed-methods = [
     { path = "std::fs::File::unlock", reason = "a data directory's lock ends with its last description, never by a call (ADR-0222 D3)" },
     { path = "inf_runtime::OwnerHold::raw", reason = "a hold is DataDirLock::try_hold's, or the simulator's over no directory (ADR-0222 D3)" },
     { path = "libc::flock", reason = "a data directory's lock ends with its last description, never by a call (ADR-0222 D3) — the libc spelling" },
+    { path = "libc::syscall", reason = "a call by its number reaches io_uring_register, which drops or frees a ring's entry past the two names below (ADR-0222 D3)" },
     { path = "io_uring::Submitter::unregister_files", reason = "a ring's entry is the data directory's hold: the release at a clean stop alone drops it (ADR-0222 D4)" },
     { path = "io_uring::Submitter::register_files_update", reason = "a ring's entry is the data directory's hold: nothing replaces it (ADR-0222 D3)" },
     # ADR-0221 D5: a MANIFEST is written of a covered image alone, whose one

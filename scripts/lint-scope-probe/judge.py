@@ -42,12 +42,12 @@ for file in sorted(src.parent.glob("*.rs")):
 
 
 # ADR-0222 D3: what drops a data directory's lock, makes a hold, or drops or
-# frees a ring's entry of it. The six of third-party crates are planted by
+# frees a ring's entry of it. The seven of third-party crates are planted by
 # nothing here, since the probe names no third-party crate: the shape of
 # ADR-0209 A1 (a deviation from ADR-0106 D7.5), each in the config and
 # resolving through inf-runtime's `uring`, its spelling read by the deny-list
 # grep. A seventh `io_uring::` entry has no plant, so it is red as any other.
-HOLD_THIRD_PARTY = {"libc::flock", "io_uring::Submitter::unregister_files",
+HOLD_THIRD_PARTY = {"libc::flock", "libc::syscall", "io_uring::Submitter::unregister_files",
                     "io_uring::Submitter::register_files_update", "io_uring::opcode::FilesUpdate",
                     "io_uring::types::Fixed", "io_uring::types::DestinationSlot"}
 
@@ -130,7 +130,7 @@ CENSUS = (("disallowed-methods", "disallowed_methods", filesystem, "filesystem",
           ("disallowed-methods", "disallowed_methods", manifest, "manifest", 2),
           ("disallowed-methods", "disallowed_methods", environment, "environment", 12),
           ("disallowed-methods", "disallowed_methods", meter, "entry meter", 4),
-          ("disallowed-methods", "disallowed_methods", hold, "directory hold", 5),
+          ("disallowed-methods", "disallowed_methods", hold, "directory hold", 6),
           ("disallowed-types", "disallowed_types", filesystem, "filesystem", 5),
           ("disallowed-types", "disallowed_types", hold, "directory hold", 3),
           ("disallowed-types", "disallowed_types", container, "container", 3),
@@ -153,7 +153,7 @@ for key, lint, family, label, count in CENSUS:
     for path in sorted(resolved_only - set(paths)):
         errors.append(f"resolved-only path {path} has no config entry")
     for path in sorted(witnesses & resolved_only):
-        errors.append(f"plant path {path} names a resolved-only entry: libc's four and the hold's six "
+        errors.append(f"plant path {path} names a resolved-only entry: libc's four and the hold's seven "
                       "third-party entries take no plant in a probe that names no third-party crate "
                       "(ADR-0209 A1), nor does a crate-private method")
     for path in sorted(set(paths) - witnesses - unstable - resolved_only):
@@ -294,7 +294,7 @@ print(f"lint-scopes probe OK: {len(plants)} exact lint/path plants, "
       f"{len(controls)} clean controls; 36 stable filesystem methods, three whole listings, two "
       "MANIFEST writes, three entry meter starts (scratch resolved-only), eight "
       f"std::env functions (four libc environment entries resolved-only), two of a directory hold's "
-      f"(its six third-party entries resolved-only), five filesystem types, "
+      f"(its seven third-party entries resolved-only), five filesystem types, "
       f"three containers and 11 slot types across an await covered{disclosed}")
 print("lint-scopes unstable probe OK: 1/1 pinned-stable refusal (E0658 fs_set_times); "
       "all 37 filesystem method bans retained")

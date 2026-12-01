@@ -802,7 +802,7 @@ if diagnostics:
         listing = path.startswith("inf_log::") and not manifest
         # ADR-0222 D3: what drops a data directory's lock, makes a hold, or
         # drops or frees a ring's entry of it.
-        hold = path in {"std::fs::File::unlock", "libc::flock"} or path.startswith(
+        hold = path in {"std::fs::File::unlock", "libc::flock", "libc::syscall"} or path.startswith(
             ("inf_runtime::OwnerHold::", "io_uring::"))
         # ADR-0217 D6: clippy.toml's `EntryMeter` entries are a meter's starts;
         # D8: those of the three tiers are the raw tier's reads.

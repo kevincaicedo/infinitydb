@@ -1,6 +1,6 @@
 //! ADR-0222 D3: a data directory's lock ends with its last description, and a
 //! hold is made by its one maker. Each of the two entries a probe can name
-//! draws its lint, with its exact path, at one plant here. The six of
+//! draws its lint, with its exact path, at one plant here. The seven of
 //! third-party crates have none, as the probe names no third-party crate: they
 //! resolve only, and the deny-list grep reads their spellings. Compile only.
 use inf_runtime::OwnerHold;

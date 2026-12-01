@@ -1239,7 +1239,8 @@ expect green "deny-list: the argument vector and the target constants are not th
 # production code, and a denylist-allow marker with a reason admits none.
 for call in 'libc::flock(fd, libc::LOCK_UN)' 'ring.submitter().unregister_files()' \
     'ring.submitter().register_files_update(0, &[-1])' 'opcode::FilesUpdate::new(p, 1)' \
-    'types::Fixed(0)' 'types::DestinationSlot::auto_target()'
+    'types::Fixed(0)' 'types::DestinationSlot::auto_target()' 'libc::syscall(427, fd, 3, 0, 0)' \
+    'syscall (call, fd, 3, 0, 0)' 'libc::SYS_io_uring_register'
 do
     root=$(fixture planted <<<"pub fn t() { let _ = $call; }")
     expect_red_because "deny-list: the hold's '$call'" \
@@ -1259,24 +1260,29 @@ expect_red_because "deny-list: the hold's Fixed, imported on a line of its own" 
 root=$(printf '%s\n' "// io_uring is the runtime's alone." \
     'pub fn t() -> Frames { Frames::Fixed(1) }' | fixture planted)
 expect green "deny-list: a variant named Fixed is not a table slot" env INF_CHECK_ROOT="$root" $DENY
-# The release at a clean stop is one line of one file, its marker reasoned.
+# The release at a clean stop is one line of one file, whole.
 hold_release() { # the lines of crates/inf-runtime/src/uring.rs, one an argument
     root=$(fixture planted <<<'pub fn t() {}')
     mkdir -p "$root/crates/inf-runtime/src"
     printf '%s\n' "$@" >"$root/crates/inf-runtime/src/uring.rs"
 }
-hold_release 'pub fn r(s: S) { s.unregister_files(); } // denylist-allow: a clean stop'
+hold_call='let given_back = self.ring.submitter().unregister_files();'
+hold_line="$hold_call // denylist-allow: clean stop"
+hold_release "    $hold_line"
 expect green "deny-list: the release of the data directory's hold" env INF_CHECK_ROOT="$root" $DENY
-hold_release 'pub fn r(s: S) { s.unregister_files(); } // denylist-allow: a clean stop' \
-    'pub fn again(s: S) { s.unregister_files(); } // denylist-allow: another'
+hold_release "    $hold_line" "    $hold_line"
 expect_red_because "deny-list: a second release of the data directory's hold" \
     "a second release of the data directory hold" env INF_CHECK_ROOT="$root" $DENY
-hold_release 'pub fn r(s: S) { s.unregister_files(); } // denylist-allow'
-expect_red_because "deny-list: the release's marker without a reason" \
-    "DENY-LISTED in cell code: crates/inf-runtime/src/uring.rs:1:" env INF_CHECK_ROOT="$root" $DENY
-hold_release 'pub fn r(s: S) { s.register_files_update(0, &[-1]); } // denylist-allow: a clean stop'
-expect_red_because "deny-list: the release's file replaces no entry" \
-    "DENY-LISTED in cell code: crates/inf-runtime/src/uring.rs:1:" env INF_CHECK_ROOT="$root" $DENY
+for line in "$hold_call // denylist-allow" "$hold_call // denylist-allow: another reason" \
+    "$hold_call let _ = libc::syscall(427, 3); // denylist-allow: clean stop" \
+    'other.submitter().unregister_files(); // denylist-allow: clean stop' \
+    's.register_files_update(0, &[-1]); // denylist-allow: clean stop' \
+    's.register_files_update(0, &[-1]); // denylist-allow: not unregister_files'
+do
+    hold_release "$line"
+    expect_red_because "deny-list: not the release's line: $line" \
+        "DENY-LISTED in cell code: crates/inf-runtime/src/uring.rs:1:" env INF_CHECK_ROOT="$root" $DENY
+done
 
 # The same hit inside a test-only module is not cell code.
 IFS= read -r -d '' body <<'EOF' || true
@@ -7322,7 +7328,7 @@ ls_case green "hold statement fixture" 'pub fn f() {
     #[allow(clippy::disallowed_methods, reason = "hold: whose")]
     let _ = raw(None);
 }'
-for hold_path in std::fs::File::unlock inf_runtime::OwnerHold::raw libc::flock \
+for hold_path in std::fs::File::unlock inf_runtime::OwnerHold::raw libc::flock libc::syscall \
     io_uring::Submitter::unregister_files io_uring::Submitter::register_files_update; do
     ls_api_diag "$hold_path" 2
     expect green "lint-scopes: $hold_path under hold" ls_api_run
@@ -8708,25 +8714,25 @@ tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-hold-unlocked"
 grep -v 'path = "std::fs::File::unlock"' clippy.toml >"$work/probe-hold-unlocked/clippy.toml"
 expect_red_because "lint-scopes: an unlock whose entry is gone draws nothing" \
     "did NOT draw clippy::disallowed_methods std::fs::File::unlock" ls_probe "$work/probe-hold-unlocked"
-expect_output "lint-scopes: ... and the census of 4 is red" \
-    "config needs 5 distinct directory hold disallowed-methods, found 4" ls_probe "$work/probe-hold-unlocked"
+expect_output "lint-scopes: ... and the census of 5 is red" \
+    "config needs 6 distinct directory hold disallowed-methods, found 5" ls_probe "$work/probe-hold-unlocked"
 }
 
 # Every third-party entry is misspelled at once: each is refused by name.
 group_lint_scopes_probe_hold_resolved() {
 ls_setup
 root=$(ls_root ls-probe)
-HOLD_SIX="libc::flock io_uring::Submitter::unregister_files io_uring::Submitter::register_files_update
+HOLD_SEVEN="libc::flock libc::syscall io_uring::Submitter::unregister_files io_uring::Submitter::register_files_update
 io_uring::opcode::FilesUpdate io_uring::types::Fixed io_uring::types::DestinationSlot"
 tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-hold-misspelled"
 cp clippy.toml "$work/probe-hold-misspelled/clippy.toml"
-for path in $HOLD_SIX; do
+for path in $HOLD_SEVEN; do
     sed -i.bak "s|path = \"$path\"|path = \"${path}x\"|" "$work/probe-hold-misspelled/clippy.toml"
 done
 if ls_probe "$work/probe-hold-misspelled" >"$work/hold-misspelled.out" 2>&1; then hold_rc=0; else hold_rc=$?; fi
 expect red "lint-scopes: the hold's third-party entries misspelled" test "$hold_rc" -eq 0
 hold_said() { cat "$work/hold-misspelled.out"; return "$hold_rc"; }
-for path in $HOLD_SIX; do
+for path in $HOLD_SEVEN; do
     expect_red_because "lint-scopes: $path, which does not resolve, is red" \
         "unresolved config entry: .${path}x" hold_said
     expect_red_because "lint-scopes: ... and its own entry is missing" \
@@ -8738,9 +8744,9 @@ group_lint_scopes_probe_hold_listed() {
 ls_setup
 root=$(ls_root ls-probe)
 tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-hold-seventh"
-awk '{ print } /path = "io_uring::types::Fixed"/ { print "    { path = \"io_uring::types::Fd\", reason = \"a seventh\" }," }' \
+awk '{ print } /path = "io_uring::types::Fixed"/ { print "    { path = \"io_uring::types::Fd\", reason = \"an eighth\" }," }' \
     clippy.toml >"$work/probe-hold-seventh/clippy.toml"
-expect_red_because "lint-scopes: a seventh third-party entry of the hold, which has no plant, is red" \
+expect_red_because "lint-scopes: an eighth third-party entry of the hold, which has no plant, is red" \
     "config needs 3 distinct directory hold disallowed-types, found 4" ls_probe "$work/probe-hold-seventh"
 tree_copy "$SCRIPT_DIR/lint-scope-probe" "$work/probe-hold-planted"
 sed -i.bak 's|PLANT clippy::disallowed_methods std::fs::File::unlock$|PLANT clippy::disallowed_methods libc::flock|' \
