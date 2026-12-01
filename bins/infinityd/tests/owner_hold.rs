@@ -88,11 +88,17 @@ impl Boot {
     }
 
     fn says_one_of(&mut self, wanted: &[&str]) {
+        let says = |text: &str| wanted.iter().any(|wanted| text.contains(wanted));
+        self.until(&format!("{wanted:?}"), says);
+    }
+
+    /// Waits until its text is `wanted`, `what` in words.
+    fn until(&mut self, what: &str, wanted: impl Fn(&str) -> bool) {
         let deadline = Instant::now() + HANG_BOUND;
-        while !wanted.iter().any(|wanted| self.text().contains(wanted)) {
+        while !wanted(&self.text()) {
             let exited = self.node.try_wait().expect("try_wait");
-            assert!(exited.is_none(), "exited {exited:?} before {wanted:?}: {}", self.text());
-            assert!(Instant::now() < deadline, "never said {wanted:?}: {}", self.text());
+            assert!(exited.is_none(), "exited {exited:?} before {what}: {}", self.text());
+            assert!(Instant::now() < deadline, "never said {what}: {}", self.text());
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -144,9 +150,7 @@ impl Boot {
     }
 
     fn port(&self) -> Option<u16> {
-        let text = self.text();
-        let port = text.lines().find_map(|line| line.strip_prefix("infinityd: listening on "));
-        port.and_then(|port| port.trim().parse().ok())
+        announced_port(&self.text())
     }
 
     /// A client reads back what [`served`] wrote: "listening on" is said
@@ -159,12 +163,18 @@ impl Boot {
 
     /// A connection to it, out of its loading window.
     fn client(&mut self) -> Client {
-        self.says("listening on");
+        // The line is several writes of the node's: its text may lack the port.
+        self.until("its port", |text| announced_port(text).is_some());
         let mut client = Client::connect(self.port().expect("a port"));
         let reply = client.call(&[b"DBSIZE"]);
         assert!(reply.starts_with(b":"), "{}", String::from_utf8_lossy(&reply));
         client
     }
+}
+
+fn announced_port(text: &str) -> Option<u16> {
+    let port = text.lines().find_map(|line| line.strip_prefix("infinityd: listening on "));
+    port.and_then(|port| port.trim().parse().ok())
 }
 
 /// The directory, locked by this test.
