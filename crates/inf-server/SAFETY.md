@@ -99,8 +99,13 @@ fast). The proof is simpler than the lease chains above:
    and the next only after the previous slice's `LogWritten`
    (`note_zero_slice_written`), so every op's terminal completion
    precedes the next submission.
-3. The box is dropped with the durable plane, after the reactor's last
-   reap — every op has completed by then.
+3. The box is freed with the durable plane, and no end of a cell's thread
+   frees the plane over an op in its ring: a clean stop's
+   `CellLoop::release` frees it after the ring is closed, or leaves it to
+   the process's end while a file write or read is in flight; a panic
+   ends the process before the cell's loop or plane drops
+   (`EndsOnPanic`); every other end is the process's exit, which runs no
+   destructor.
 
 Verified by: the segment-lifecycle direct-mode tests (tempdir, real
 `O_DIRECT`), the `m2-durable` DST scenarios with `Direct` segments on

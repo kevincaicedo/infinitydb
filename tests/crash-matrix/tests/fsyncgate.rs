@@ -77,6 +77,7 @@ fn start_node(
     let issuer = issuers.cells.into_iter().next().expect("one cell's issuer");
     let part = parts.into_iter().next().expect("one cell's transport part");
     let dir = data_dir.to_path_buf();
+    let hold = inf_server::hold_for_test(data_dir).expect("hold");
     let fabric = Mesh::new(1, MeshConfig { ring_capacity: 1024, data_credits: 256 })
         .into_iter()
         .next()
@@ -87,8 +88,8 @@ fn start_node(
             inf_foundation::fault::arm(point, spec);
         }
         let pool = BufferPool::new(256, 4096);
-        let driver = UringDriver::new(256, inf_runtime::UringConfig::from_lookup(std::env::var_os))
-            .expect("uring");
+        let selections = inf_runtime::UringConfig::from_lookup(std::env::var_os);
+        let driver = UringDriver::pinned(256, selections, hold).expect("uring");
         // The node's keyspace is cataloged, as `infinityd`'s (ADR-0189 D4).
         let seed = KeyspaceSeed::Cataloged {
             cfg: StoreConfig::default(),
@@ -121,7 +122,6 @@ fn start_node(
         .expect("the server's timer owners fit their cap");
         plane.hold_tier_part(part);
         plane.set_control(Arc::clone(&board), issuer).expect("cell 0's issuer");
-        plane.begin_recovery(inf_server::StdSegmentFs, &cfg, 0, StdClock::new().now());
         let config = LoopConfig {
             park_default: inf_runtime::ParkCeiling::new(Duration::from_millis(5))
                 .expect("a park ceiling within the maximum"),
@@ -129,6 +129,8 @@ fn start_node(
         };
         let mut cell_loop =
             CellLoop::new(driver, StdClock::new(), pool, config, serve_mark, timer_set, executor);
+        let pinned = cell_loop.pinned().expect("a pinned ring");
+        plane.begin_recovery(inf_server::StdSegmentFs, &cfg, 0, StdClock::new().now(), pinned);
         while !stop.load(Ordering::Relaxed) {
             cell_loop.run_iteration(&mut plane).expect("iteration");
             if let Some(err) = plane.take_boot_error() {

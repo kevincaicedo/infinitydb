@@ -168,10 +168,18 @@ thread's retirement worker as jobs over two eight-slot rings reserved at
 boot, and gets each file back in a result before its position is free. The main thread samples process
 gauges (RSS, CPU) and waits for the cells to exit.
 
-**Boot.** `main` parses flags (there is no config file), takes the data
-directory's `LOCK`, loads or creates the key-hash secret, checks the
-topology, loads the catalog, resolves the storage device's properties, and
-only then starts the cell threads. The cells recover their logs in parallel,
+**Boot.** `main` parses flags (there is no config file) and owns the data
+directory: its `LOCK`, refused at once while its last owner's process has not
+ended, then the directory's own lock, waited for at most 60 s. Every ring of a
+node keeps that second lock in its file table from before its first request,
+and the kernel frees it only once the ring's last request has ended, so, on
+the file systems and within the limits [deployment.md](deployment.md) states,
+a boot that owns the directory reads a log no killed node still writes. Then
+it loads or creates the key-hash secret, checks the topology, loads the
+catalog, resolves the storage device's properties, and only then starts the
+cell threads. Each
+cell asks once more that the path still names the owned directory before its
+first read; a clean stop gives the directory back. The cells recover their logs in parallel,
 and the node answers `-LOADING`, on every cell, until all of them have
 finished. No cell accepts connections until every cell has reserved its
 caches.

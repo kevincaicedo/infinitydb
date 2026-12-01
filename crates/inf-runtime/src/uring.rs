@@ -58,6 +58,8 @@ use crate::driver::{
     AcceptFailure, BackendDriver, Capabilities, Completion, CompletionResult, IoOp, RawFd,
     StableBytes, StableBytesMut, SubmitStats, Wait, WriteBarrier, classify_accept_errno,
 };
+use crate::hold::{CellMemory, HoldsRing, OwnerHold, Pinned};
+use crate::reactor::LoopSeal;
 use crate::token::CompletionToken;
 
 /// Provided-buffer group id used by this driver (one cell = one ring = one
@@ -144,6 +146,45 @@ enum OpState {
         offset: FileOffset,
         got: u32,
     },
+}
+
+impl OpState {
+    /// Whether the kernel may still change a file's bytes, or make them
+    /// durable, for this request: what keeps the data directory's hold in the
+    /// ring (ADR-0222 D4).
+    const fn is_file_write_or_sync(&self) -> bool {
+        match self {
+            OpState::LogWrite { .. } | OpState::LogFsync { .. } => true,
+            OpState::Accept { .. }
+            | OpState::RecvMulti { .. }
+            | OpState::RecvOneshot { .. }
+            | OpState::Send { .. }
+            | OpState::Close
+            | OpState::Cancel
+            | OpState::Provide { .. }
+            | OpState::PollDry { .. }
+            | OpState::WakeWatch
+            | OpState::TierRead { .. } => false,
+        }
+    }
+
+    /// Whether the request is over its cell's own memory: a file write reads
+    /// it, a file read writes it, a sync names none.
+    const fn is_over_cell_memory(&self) -> bool {
+        match self {
+            OpState::LogWrite { .. } | OpState::TierRead { .. } => true,
+            OpState::LogFsync { .. }
+            | OpState::Accept { .. }
+            | OpState::RecvMulti { .. }
+            | OpState::RecvOneshot { .. }
+            | OpState::Send { .. }
+            | OpState::Close
+            | OpState::Cancel
+            | OpState::Provide { .. }
+            | OpState::PollDry { .. }
+            | OpState::WakeWatch => false,
+        }
+    }
 }
 
 /// One backlog unit: a lone SQE, or an `IOSQE_IO_LINK` pair that must enter
@@ -333,6 +374,9 @@ pub struct UringDriver {
     /// `register_tier_pool`, consumed by `arm_tier_read` to upgrade
     /// in-range reads to the fixed-buffer opcode.
     tier_fixed: Option<TierFixed>,
+    /// The data directory's hold, in the ring's registered-file table from
+    /// before its first request (ADR-0222 D3); none on a memory-only node.
+    pinned: Option<Pinned>,
     stats: SubmitStats,
 }
 
@@ -430,8 +474,75 @@ impl UringDriver {
             provided: HashMap::default(),
             wake_fd: None,
             tier_fixed: None,
+            pinned: None,
             stats: SubmitStats::default(),
         })
+    }
+
+    /// As [`Self::new`], over `hold`: the directory's locked descriptor is
+    /// the one entry of the ring's file table before any request of the ring
+    /// exists, so the lock outlives the process until the last of them has
+    /// ended. A refused registration is no driver: nothing recovers over a
+    /// ring that does not hold the directory.
+    ///
+    /// # Errors
+    /// As [`Self::new`], or the registration's; `InvalidInput` for a hold
+    /// over no directory.
+    pub fn pinned(entries: u32, config: UringConfig, hold: OwnerHold) -> io::Result<UringDriver> {
+        let mut driver = Self::new(entries, config)?;
+        let directory = hold.descriptor().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "a ring's hold is over no directory")
+        })?;
+        // Canaries: this ring holds nothing, the node's third ring holds
+        // nothing, or the ring holds another open description's lock.
+        #[cfg(inf_canary_one_cell_unpinned)]
+        let holds = {
+            static RINGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            RINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) != 2
+        };
+        #[cfg(not(inf_canary_one_cell_unpinned))]
+        let holds = !cfg!(inf_canary_ring_unpinned);
+        #[cfg(inf_canary_pin_other_descriptor)]
+        let (_other, directory) = {
+            let named = Pinned::over(&hold);
+            let path = named.path().unwrap_or(std::path::Path::new(""));
+            let other = crate::hold::open_directory(path)?;
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&other);
+            (other, fd)
+        };
+        if holds {
+            let registered = driver.ring.submitter().register_files(&[directory]);
+            // Canary: a ring that does not hold the directory is a driver.
+            if !cfg!(inf_canary_registration_ignored) {
+                registered?;
+            }
+        }
+        driver.pinned = Some(Pinned::over(&hold));
+        Ok(driver)
+    }
+
+    /// File writes and syncs in the driver's table: armed, and not yet reaped.
+    /// Population: this ring.
+    pub fn file_ops_in_flight(&self) -> usize {
+        self.states.values().filter(|state| state.is_file_write_or_sync()).count()
+    }
+
+    fn holds_file_op(&self) -> bool {
+        // Canary: the release does not see a write the kernel still has.
+        !cfg!(inf_canary_release_early) && self.file_ops_in_flight() > 0
+    }
+
+    /// Takes the hold out of the ring's file table. A refused call leaves it
+    /// there: the kernel gives it back when it frees the ring, as after a
+    /// kill, and the next boot waits for that. A ring with no hold is refused:
+    /// its table has no entry.
+    fn give_hold_back(&mut self) {
+        assert!(!self.holds_file_op(), "a hold is given back over no file write or sync");
+        #[allow(clippy::disallowed_methods, reason = "hold: given back at a clean stop")]
+        let given_back = self.ring.submitter().unregister_files(); // denylist-allow: clean stop
+        if given_back.is_ok() {
+            self.pinned = None;
+        }
     }
 
     /// Adopts the watch side of a [`crate::net::wake_pair`] eventfd. A
@@ -1316,6 +1427,25 @@ impl UringDriver {
                 token,
                 result: CompletionResult::Error { errno: -result, buf: None },
             });
+        }
+    }
+}
+
+impl HoldsRing for UringDriver {
+    fn pin(&self, _seal: &LoopSeal) -> Option<&Pinned> {
+        self.pinned.as_ref()
+    }
+
+    fn release_hold(&mut self, _seal: &LoopSeal) -> CellMemory {
+        // Canary: a clean stop leaves the hold to the ring's teardown.
+        let kept = cfg!(inf_canary_release_missing) || self.holds_file_op();
+        if !kept {
+            self.give_hold_back();
+        }
+        if self.states.values().any(OpState::is_over_cell_memory) {
+            CellMemory::InFlight
+        } else {
+            CellMemory::Free
         }
     }
 }

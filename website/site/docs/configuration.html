@@ -69,7 +69,7 @@
 <span class="ln ln-cmd">    --security-opt seccomp=deploy/seccomp/infinitydb-seccomp.json \</span>
 <span class="ln ln-cmd">    -v infinitydb-data:/data \</span>
 <span class="ln ln-cmd">    infinitydb:dev --data-dir /data</span></code></pre></div>
-<p>The volume and <code>--data-dir /data</code> give the node durable storage; omit both to run memory-only, where nothing survives a restart. <code>-p 127.0.0.1:6379:6379</code> publishes the port on the host's loopback interface only.</p>
+<p>The volume and <code>--data-dir /data</code> give the node durable storage; omit both to run memory-only, where nothing survives a restart. A durable node whose data directory is on overlayfs, which a container's own layer can be, is refused with an error that says so: give it a volume or a host directory. <code>-p 127.0.0.1:6379:6379</code> publishes the port on the host's loopback interface only.</p>
 <h3>The seccomp profile is required</h3>
 <p>Docker's default seccomp profile blocks the io_uring system calls (<code>io_uring_setup</code>, <code>io_uring_enter</code>, <code>io_uring_register</code>). Under it the node cannot create its reactor and exits at once with:</p>
 <div class="codeblock"><div class="codeblock-head mono"><span>stderr<span class="m-only"> · scroll →</span></span><button type="button" class="copy" data-copy aria-label="Copy"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" stroke="currentColor"/><path d="M9.5 2.5h-7v7" stroke="currentColor"/></svg></button></div><pre class="mono">
@@ -107,7 +107,7 @@
 <span class="ln ln-plain">[Install]</span>
 <span class="ln ln-plain">WantedBy=multi-user.target</span></code></pre></div>
 <ul class="dots">
-<li><strong><code>Restart=no</code> is a recommendation.</strong> The deliberate exits, a recovery refusal (exit 1), a durable fsync failure (exit 3) and a cell panic (exit 101, or an abort by <code>SIGABRT</code>, status 134, when the panic is inside a cross-cell send), all mean the same thing: restarting will not help, and a loop hides the evidence. <a href="observability.html">Observability</a> explains each one.</li>
+<li><strong><code>Restart=no</code> is a recommendation.</strong> The deliberate exits, a recovery refusal (exit 1), a durable fsync failure (exit 3) and a cell panic (exit 101, or an abort by <code>SIGABRT</code>, status 134, when the panic is inside a cross-cell send), all mean the same thing: restarting will not help, and a loop hides the evidence. Two starts that end with exit 1 are different, and each is one to retry: the one that <a href="#after-a-kill">waited 60 s for a killed node's last writes</a> changed nothing, and the one that <code>LOCK</code> refuses at once after a kill found a process that has not ended yet. <code>Restart=no</code> retries neither, so start the unit again. <a href="observability.html">Observability</a> explains each one.</li>
 <li><strong>A stop is graceful; a crash is still safe.</strong> On <code>SIGTERM</code> every cell stops admitting and drains, a durable cell publishes a stop checkpoint and its final sync, and the node exits 0: the next boot replays nothing. <code>--shutdown-timeout-ms</code> bounds the drain; when it expires the node exits 1 and names the phase. A second signal ends it at once.</li>
 </ul>
 
@@ -128,6 +128,14 @@
 <ul class="dots">
 <li>Segments plus the checkpoint they truncate into are the complete durable state. Back up the whole directory; a consistent snapshot of it is a valid recovery unit.</li>
 <li>Do not edit, rename or delete files inside the tree. Recovery treats missing or altered named state as corruption and refuses to start, on purpose.</li>
+</ul>
+<h3 id="after-a-kill">A start after a crash or a kill</h3>
+<p>A killed process frees <code>LOCK</code> once it has ended, while writes it gave the kernel may still be on their way to the disk. So a start also takes a lock on the data directory itself, which the kernel frees when the dead node's last write has ended, and reads the log only then.</p>
+<ul class="dots">
+<li>After a clean stop there is no wait, unless a write was still in flight at it. After a kill, one line opens the wait and one ends it with its milliseconds. <code>SIGTERM</code> or <code>SIGINT</code> in the wait is served at once, exit 0.</li>
+<li>After 60 s the start gives up with an error, exit 1, having read and changed nothing. It is one to retry: start it again. So is a start that <code>LOCK</code> refuses at once after a kill, while the killed process has not ended. No flag moves the 60 s.</li>
+<li>Any account that can read the directory can hold its lock, and make each start wait for as long as it does: a script's <code>flock</code> is enough. The line that opens the wait and the error at 60 s name the holder where the kernel shows one, and <code>chmod 0700</code> closes the directory to other accounts.</li>
+<li>It holds for a process kill, for a directory whose last owner was this build. ext4 is tested; tmpfs and others are not. A power cut is outside it. overlayfs is refused; on FUSE, NFS and a file system the server does not know, a start prints one line and nothing is claimed.</li>
 </ul>
 
 <h2 id="ports" class="doc-h2">Ports</h2>

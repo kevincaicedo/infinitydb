@@ -164,9 +164,10 @@ LINTS = {
     # and its population's bound. ADR-0217 D6: `meter:` names whose meter a
     # start of the entry meter is; D8: `raw:` says why a read of inf-doc's raw
     # tier is one of its uses, on a statement, a function or a declared module
-    # (its whole file), where check-raw-tier.sh's table says.
+    # (its whole file), where check-raw-tier.sh's table says. ADR-0222 D3:
+    # `hold:` names whose hold of a data directory is made or given back.
     "disallowed_methods": ("statement", ("clock:", "fs-seam:", "boot:", "control-thread:", "listing:",
-                                         "meter:", "raw:", "manifest:")),
+                                         "meter:", "raw:", "manifest:", "hold:")),
     "disallowed_types": ("item", ("fs-seam:", "boot:", "control-thread:", "container:")),
     # ADR-0144 A2: a reservation is consumed before any await; no class, so
     # no allow. clippy.toml's `await-holding-invalid-types` lists the types.
@@ -799,6 +800,10 @@ if diagnostics:
         # other `inf_log::` entries are whole listings.
         manifest = path in {"inf_log::manifest_envelope", "inf_log::write_manifest"}
         listing = path.startswith("inf_log::") and not manifest
+        # ADR-0222 D3: what drops a data directory's lock, makes a hold, or
+        # drops or frees a ring's entry of it.
+        hold = path in {"std::fs::File::unlock", "libc::flock", "libc::syscall"} or path.startswith(
+            ("inf_runtime::OwnerHold::", "io_uring::"))
         # ADR-0217 D6: clippy.toml's `EntryMeter` entries are a meter's starts;
         # D8: those of the three tiers are the raw tier's reads.
         meter = path.startswith("inf_doc::path::EntryMeter::")
@@ -810,6 +815,8 @@ if diagnostics:
         }
         if environment:
             classes = set()
+        elif hold:
+            classes = {"hold"}
         elif fs:
             classes = {"fs-seam", "boot", "control-thread"}
         elif clock:
@@ -1345,10 +1352,11 @@ source_copy "$PROBE_SRC" "$pwork/probe" || {
 }
 # The await and discard plants hold the engine's own slot types, the listing
 # plants call its whole listings (ADR-0202 D7), the manifest plants its writes
-# of a MANIFEST (ADR-0221 D5) and the meter plants start its entry meter
-# (ADR-0217 D6): the copy depends on crates/inf-foundation,
-# crates/inf-log and crates/inf-doc by the workspace's absolute path.
-for crate in inf-foundation inf-log inf-doc; do
+# of a MANIFEST (ADR-0221 D5), the meter plants start its entry meter
+# (ADR-0217 D6) and the hold plants make a data directory's hold (ADR-0222 D3):
+# the copy depends on crates/inf-foundation, crates/inf-log, crates/inf-doc and
+# crates/inf-runtime by the workspace's absolute path.
+for crate in inf-foundation inf-log inf-doc inf-runtime; do
     [ -f "$WS_ROOT/crates/$crate/Cargo.toml" ] ||
         { echo "LINT-SCOPES SCOPE ERROR: $WS_ROOT/crates/$crate is missing; the probe's plants need it"; exit 1; }
     sed -i.bak "s|path = \"../../crates/$crate\"|path = \"$WS_ROOT/crates/$crate\"|" "$pwork/probe/Cargo.toml"

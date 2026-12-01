@@ -427,6 +427,34 @@ jobs:
           grep -q 'ver=20809' <<<"$oracle_info"
       - name: build infinityd (the real-node compat candidate)
         run: cargo build -p infinityd
+      # The container's layer is overlayfs here, where a restart takes a boot's
+      # locks away from what a killed node still writes: a durable node is
+      # refused there (ADR-0222 D6). The control is the same command with a
+      # volume at the data directory, so the refusal is the file system's.
+      - name: a durable node is refused on a container's own layer and serves on a volume
+        run: |
+          node=(--security-opt seccomp=deploy/seccomp/infinitydb-seccomp.json
+            -v "$PWD/target/debug/infinityd:/infinityd:ro" ubuntu:24.04
+            /infinityd --cells 1 --device-probe off --data-dir /data)
+          docker run -d --name durable-layer "${node[@]}"
+          code=$(timeout 60 docker wait durable-layer || echo "none: it still runs")
+          said=$(docker logs durable-layer 2>&1)
+          echo "exit $code: $said"
+          test "$code" = 1
+          grep -q 'the data directory is on overlayfs' <<<"$said"
+          docker run -d --name durable-volume -v infinitydb-data:/data "${node[@]}"
+          # "listening on" is said before the cells have recovered: the node
+          # serves once a client of it is answered, from inside the container.
+          ask='exec 3<>"/dev/tcp/127.0.0.1/6379"; printf "*1\r\n\$6\r\nDBSIZE\r\n" >&3; read -r -t 5 said <&3; echo "$said"'
+          for i in $(seq 1 100); do
+            reply=$(docker exec durable-volume timeout 5 bash -c "$ask" 2>/dev/null || true)
+            if [[ $reply == :* ]]; then break; fi
+            sleep 0.2
+          done
+          docker logs durable-volume
+          echo "DBSIZE: $reply"
+          [[ $reply == :* ]]
+          test "$(docker inspect -f '{{.State.Running}}' durable-volume)" = true
       - name: compat-diff matrix + generated-matrix staleness gate
         run: cargo test -p compat -- --nocapture
         env:
@@ -510,12 +538,18 @@ jobs:
         with:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@v2
+      # A runner's disk may show no late write of a killed ring at 192 MiB: that
+      # device cannot answer the row, which then says so in one `SKIP:` line
+      # instead of failing. A write it does show, after the lock, fails it.
       - name: uring suite, probed features
         run: cargo test -p inf-runtime --features uring
+        env:
+          INF_LATE_WRITE_VACUOUS: skip
       - name: uring suite, forced-degraded (oneshot recv, no provided buffers)
         run: cargo test -p inf-runtime --features uring
         env:
           INF_URING_FORCE_DEGRADED: "1"
+          INF_LATE_WRITE_VACUOUS: skip
 
   website-gates:
     # Gates that need no toolchain, on the PR: every workflow's YAML, and

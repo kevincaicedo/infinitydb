@@ -57,8 +57,9 @@ use inf_log::{FsyncClass, MutationEffect, SegmentRotor};
 use inf_runtime::{CellExecutor, ExecutorLayout, GroupClass, TaskId, park};
 use inf_runtime::{
     CellPlane, Completion, CompletionResult, CompletionToken, Delivery, FabricAdmission,
-    FabricGate, GatePermit, GateUnits, GateWait, IoClass, IoOp, Issue, LoopCx, OwnerPhase, RawFd,
-    TimerNotice, TimerOutcome, TimerOwner, TimerSet, TokenClass, WaitList, WaitNodes, WaitPool,
+    FabricGate, GatePermit, GateUnits, GateWait, IoClass, IoOp, Issue, LoopCx, OwnerPhase, Pinned,
+    RawFd, TimerNotice, TimerOutcome, TimerOwner, TimerSet, TokenClass, WaitList, WaitNodes,
+    WaitPool,
 };
 #[cfg(feature = "doc")]
 use inf_store::JsonLogDecision;
@@ -1208,16 +1209,33 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// [`set_control`](Self::set_control) first (the board lives there).
     /// `now` is the injected clock instant recovery replays records under
     /// (one instant for the whole replay — L7, same contract as
-    /// `open_cell_log`).
+    /// `open_cell_log`). `pinned` is the pin of the loop that will drive
+    /// this cell (ADR-0222 D3), asked before the first read whether its ring
+    /// holds `cfg.data_dir` and the path still names that directory: where
+    /// not, nothing is recovered, the cell stays loading, and
+    /// [`take_boot_error`](Self::take_boot_error) has the refusal.
     ///
     /// # Panics
     /// If the control handle is not wired yet.
-    pub fn begin_recovery(&mut self, fs: F, cfg: &DurableConfig, cell_id: u16, now: Nanos) {
+    pub fn begin_recovery(
+        &mut self,
+        fs: F,
+        cfg: &DurableConfig,
+        cell_id: u16,
+        now: Nanos,
+        pinned: &Pinned,
+    ) {
         let board = {
             let control = self.shared.control.borrow();
             let control = control.as_ref().expect("set_control before begin_recovery");
             Arc::clone(control.recovery_board())
         };
+        self.loading_board = Some(board);
+        self.shared.loading.set(true);
+        if let Err(refused) = crate::data_dir_lock::still_owned(pinned, &cfg.data_dir) {
+            self.boot_error = Some(std::io::Error::other(refused));
+            return;
+        }
         let anchor = self.shared.wall_anchor();
         self.boot = Some(BootRecovery {
             // Loop-resident boots defer boot-metadata fsyncs into driver
@@ -1237,8 +1255,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             next_due: Nanos(0),
             last_step: None,
         });
-        self.loading_board = Some(board);
-        self.shared.loading.set(true);
     }
 
     /// Fatal boot-recovery error, if one occurred (§8.4 fail-stop): the

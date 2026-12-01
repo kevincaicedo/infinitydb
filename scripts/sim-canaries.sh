@@ -24,8 +24,8 @@
 #     log whose every line carrying the substring is a clause it does not
 #     name (`<substring> VACUOUS`, `<substring> leg VACUOUS`, a clause's
 #     text) is red for another reason;
-#   `<cfg> crate-test <package>[/<feature>[,<feature>…]] <lib|test:NAME>
-#     <test name> [witness…]` —
+#   `<cfg> crate-test <package>[/<feature>[,<feature>…]]
+#     <lib|bin|test:NAME> <test name> [witness…]` —
 #     a crate's own test, for a rule whose oracle lives below the simulator
 #     (the store-tier index rows, ADR-0139). The planted build must report
 #     exactly that test `FAILED`; a build that is red for any other
@@ -39,7 +39,9 @@
 #     compile without it. The features after the package's `/` are the
 #     package's own that the test needs (`inf-runtime/uring`: its io_uring
 #     driver and tests exist only under them), passed to both builds, so
-#     the plain and the planted leg run the same test;
+#     the plain and the planted leg run the same test. `bin` is the unit
+#     tests of the package's binary of its own name (`infinityd`), whose
+#     private code no other target reaches;
 #   `<cfg> loom <package> <test name> <witness>` — a Loom model in the
 #     package's library, for a memory ordering no other oracle can see
 #     (ADR-0159 A1.6): built `--cfg loom --cfg <cfg>` in release, judged
@@ -79,7 +81,7 @@
 # instrument. Every row is read before the first build: a cfg that is not
 # `inf_canary_<name>`, the name of letters, digits and `_` (the cfg names
 # the row's planted directory), a wrong arity for its kind, an empty feature
-# list, a target neither `lib` nor `test:NAME`, an instrument or token
+# list, a target other than `lib`, `bin` or `test:NAME`, an instrument or token
 # spelled otherwise than letters, digits, `_` and `-`, or a word beginning
 # `deadline=` that is not the row's last or not `deadline=<N>s` (below) is a
 # scope error. The deadline word is no part of the row's kind: the arity, the
@@ -1283,6 +1285,9 @@ ordered_rows=(
   # dropping the part and the plane: exit 101, not 1.
   "inf_canary_cell_exit_drops_plane crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_EXIT:"
   "inf_canary_cell_exit_drops_plane crate-test infinityd test:graceful_stop a_cell_failure_after_its_part_arrived_exits_one CELL_FAILURE_EXIT:"
+  # A panicked cell's ring is closed, and its memory freed, under the kernel's requests (the panic's end, inf-runtime).
+  "inf_canary_cell_panic_unwinds crate-test inf-runtime/uring test:owner_hold a_panicked_cells_memory_is_whole_until_its_process_has_ended memory the kernel is over was freed"
+  "inf_canary_cell_panic_unwinds crate-test infinityd test:owner_hold a_panicked_cell_ends_the_node_with_its_ring_and_its_log_open ring is open until the process has ended"
   # A checkpoint walk's chain position is honoured only by the record table that issued it
   # (ADR-0213 D3). Planted, by any table rebuilt as often.
   "inf_canary_chainpos_rebuilds_only crate-test inf-store lib a_chain_position_is_void_in_a_table_that_did_not_issue_it a new table restarts the group"
@@ -1491,6 +1496,8 @@ ordered_rows=(
   # A flushing slot is written no message published after its mark (ADR-0196 D4). Planted, the
   # delivery writes into it, and a message follows the subscriber's +OK.
   "inf_canary_flushing_takes_delivery m0-capacity push-after-quit --close-leg quit-subscriber"
+  # A data directory on overlayfs is refused before any lock (ADR-0222 D6). Planted, it passes.
+  "inf_canary_fs_check_skipped crate-test inf-server lib overlayfs_alone_is_refused_of_the_file_systems overlayfs is refused"
   # A fabric holder whose waiter drops waits, Orphaned, for its request's one completion, so no
   # completion finds a later occupant (ADR-0177 D4). Planted, it frees at the drop. The crate test
   # polls a wait to Waiting, drops it and counts the holders beside the key it kept. The scenario
@@ -1547,6 +1554,11 @@ ordered_rows=(
   "inf_canary_heap_merge_keeps_tag crate-test inf-store lib a_block_that_merged_backward_is_not_freed_again a merged block was freed again"
   "inf_canary_heap_merge_skipped crate-test inf-store lib freed_neighbours_are_one_block two freed neighbours serve a request of their sum"
   "inf_canary_heap_never_splits crate-test inf-store lib a_draw_is_its_requests_size a draw leaves the rest of the block it was cut from"
+  # The hold a boot mints is the description of the directory it locked, so its rings keep the
+  # lock (ADR-0222 D1, D3). Planted, the hold is another open of the directory, with no lock on
+  # it: the fourth ring of a killed node keeps nothing.
+  "inf_canary_hold_other_description crate-test inf-server lib a_hold_alone_keeps_the_directory_locked_until_it_drops the hold alone keeps the directory locked"
+  "inf_canary_hold_other_description crate-test infinityd test:owner_hold a_killed_nodes_directory_stays_locked_until_its_last_ring_is_gone the directory is free with"
   # A keyed wait dropped under its queue's hold keeps its slot until the hold is released
   # (ADR-0177 D4), so the hold reads that slot and no later occupant. Planted, the drop frees the
   # slot at once, and the gate holds one slot fewer than the model.
@@ -1675,10 +1687,23 @@ ordered_rows=(
   # A leg's count is the one its list keeps. Planted, the leg walks its names' members' slots.
   "inf_canary_numsub_walks_slots crate-test inf-server lib a_count_reads_a_leg_of_names_at_most numsub-step-members"
   "inf_canary_numsub_walks_slots crate-test inf-server lib a_leg_reads_no_member_of_its_lists numsub-leg-walks"
+  # Each cell of a durable node recovers over a ring that holds the data directory (ADR-0222
+  # D3). Planted, the node's third ring registers nothing and is still given a pin.
+  "inf_canary_one_cell_unpinned crate-test infinityd test:owner_hold every_ring_of_a_node_holds_its_data_directory every ring of the node holds its directory"
   # The owner pump is one task of its cell, made at plane start before the cell serves; its
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and
   # the class refuses it there.
   "inf_canary_owner_pub_pump_extra m0-smoke owner-pub-tasks-full-at-assembly"
+  # A boot owns a data directory only when its last owner's rings hold it no more (ADR-0222
+  # D1, D2). Planted, a directory they still hold is owned at the first try, so a frame, its head
+  # or the next segment's zeros land behind the scan.
+  "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_frame_still_in_flight_at_the_boot_never_undoes_an_acknowledged_delta life 2's acknowledged delta"
+  "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_frames_head_still_in_flight_at_the_boot_never_overwrites_acknowledged_values life 2's acknowledged values"
+  "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_next_segments_zeros_still_in_flight_at_the_boot_never_erase_acknowledged_values life 2's acknowledged values"
+  "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_tier_round_still_in_flight_at_the_boot_never_lands_in_a_file_the_boot_sealed boot 2's tier file changed after it was sealed"
+  # A boot's wait for a data directory's last owner is refused at its bound (ADR-0222 D2).
+  # Planted, it has none.
+  "inf_canary_owner_wait_unbounded crate-test infinityd bin a_lock_held_past_the_bound_is_refused_and_changes_nothing no refusal at the bound"
   # The parked-bytes gauge sums the bytes behind the entries in the per-origin deques: a pop
   # subtracts its entry's (ADR-0177 D6). Planted, a pop subtracts nothing, so the peer that
   # parked the small-credit leg's applies reads its gauge above 0 once every reply is in.
@@ -1698,6 +1723,9 @@ ordered_rows=(
   # whatever the route, ahead of the owed replies: the plane test and the DST leg.
   "inf_canary_parse_reply_around_queue crate-test inf-server lib protocol_error_answers_after_deferred reply-order"
   "inf_canary_parse_reply_around_queue m0-capacity reply-order --close-leg protocol-order"
+  # The path names the directory a boot has locked, or the boot is refused (ADR-0222 D1).
+  # Planted, the first check passes whatever it names.
+  "inf_canary_path_check_skipped crate-test infinityd test:owner_hold a_directory_replaced_in_the_wait_is_refused_and_neither_is_touched nothing of it was read"
   # ADR-0217 D6: the entry meter spends nothing. Each charge row of the walk
   # reads another count, and each refused wire row answers or meets its hang
   # bound: its witness is the row's name, which both messages carry.
@@ -1747,6 +1775,12 @@ ordered_rows=(
   # identities against the located walk's can see it.
   "inf_canary_path_read_shift crate-test inf-doc lib a_read_keeps_the_places_the_located_walk_does a read's identities are"
   "inf_canary_path_read_shift crate-test inf-doc lib a_read_is_the_located_walk_less_its_paths a read's identities are"
+  # A cell asks the path again, its ring pinned, before its first read (ADR-0222 D1): the device
+  # probe lies after the first check. Planted, the second passes whatever the path names.
+  "inf_canary_path_recheck_skipped crate-test infinityd test:owner_hold a_directory_replaced_in_the_device_probe_is_refused_before_its_log_is_read the path is asked again"
+  # A ring holds the one open description that is locked (ADR-0222 D3). Planted, it registers
+  # another open of the same directory, whose lock is free.
+  "inf_canary_pin_other_descriptor crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
   # ADR-0217 D9: a site inside an earlier planned edit's range is planned no
   # edit. Planted, no range holds a site, so the order of the edits finds one
   # inside another, and a contained merge builds its bytes into the sum.
@@ -1817,10 +1851,19 @@ ordered_rows=(
   # the dropped namespace's tier files are still on the disk.
   "inf_canary_receipt_jobs_out_ignored crate-test inf-server lib a_drained_namespaces_receipt_waits_for_its_jobs_out RECEIPT_WITH_JOBS_OUT:"
   "inf_canary_receipt_jobs_out_ignored m4-ns-lifetimes HELD-WORKER"
+  # A ring the kernel refuses the hold of is no driver (ADR-0222 D3). Planted, the refusal is
+  # dropped and the driver is given a pin.
+  "inf_canary_registration_ignored crate-test inf-runtime/uring test:owner_hold a_ring_the_kernel_refuses_the_hold_of_is_no_driver a refused registration is no driver"
   # The registries drop a connection when its queue is empty, so a queued SUBSCRIBE's 0→1
   # precedes the close's 1→0 in one task. Planted, the removal runs at Closed, before the drain,
   # and the owner keeps counting the closed client.
   "inf_canary_registry_dropped_at_closed m0-capacity sub-count-after-close --close-leg subscribe-reset"
+  # A clean stop gives the hold back over no file write or sync (ADR-0222 D4). Planted, the
+  # driver does not see the write the kernel still has.
+  "inf_canary_release_early crate-test inf-runtime/uring test:owner_hold a_loop_released_over_a_file_write_keeps_the_directory_until_its_ring_ends the kernel still has a write of this ring"
+  # A clean stop gives the hold back, so the next boot waits for nothing (ADR-0222 D4). Planted,
+  # the hold is left to the ring's teardown.
+  "inf_canary_release_missing crate-test inf-runtime/uring test:owner_hold a_released_loop_gives_the_directory_back_at_once a loop released over no file write gives the directory back"
   # A slab's release drops its occupant where it lies, after the counts and the free chain are
   # written (ADR-0194 D1's second note). Planted, it moves the occupant out as a take does and
   # drops it off its slot, at another address than the one the slab lent.
@@ -1919,6 +1962,9 @@ ordered_rows=(
   "inf_canary_ring_release_relaxed loom inf-fabric loom_retained_join_sees_both_endpoints_final_writes JOIN_VISIBILITY_GAP:"
   # The slot write after the release, on the same model as the header read above.
   "inf_canary_ring_slot_after_release loom inf-fabric loom_retained_retirement_before_the_thread_join Causality"
+  # A ring holds the data directory from before its first request (ADR-0222 D3). Planted, it
+  # registers nothing and is still given a pin.
+  "inf_canary_ring_unpinned crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
   "inf_canary_sep_copies_whole_key crate-test inf-store lib one_length_holds_its_blocks_alone B an entry past its suffix"
   "inf_canary_sep_keeps_length_past_key crate-test inf-store lib every_cut_and_repoint_parts_its_keys re-pointed at"
   "inf_canary_sep_keeps_shared_only crate-test inf-store lib the_directed_rows_hold_after_every_step left: Err(Fence"
@@ -1962,6 +2008,9 @@ ordered_rows=(
   # stage in the first poll after its footer's push.
   "inf_canary_stage_past_footer crate-test inf-sim lib everysec_an_image_is_named_once_the_durable_log_completes_it captured past durable"
   "inf_canary_stage_past_footer crate-test inf-sim lib everysec_a_loaded_index_is_its_tables captured past durable"
+  # Each poll of a boot's wait reads the stop flag before it tries the lock (ADR-0222 D2).
+  # Planted, a stop requested in the wait is not served in it.
+  "inf_canary_stop_ignored_in_wait crate-test infinityd test:owner_hold a_stop_in_the_wait_exits_zero_and_changes_nothing a stop in the wait is served"
   # The stop's mark ends every parser (ADR-0196 A1.1). Planted, it reaches active slots alone,
   # and a SET held past the stop runs.
   "inf_canary_stop_skips_peer_reader crate-test inf-server lib stop_ends_every_reader set-after-stop"
@@ -2156,7 +2205,7 @@ row_words() {
 # of letters, digits and `_`, as the cfg names the row's planted directory
 # under the root: another spelling could name a path outside it or another
 # directory of it. Its words are its kind's: `<cfg> crate-test
-# <package[/features]> <lib|test:NAME> <test> [witness…]`, `<cfg> loom
+# <package[/features]> <lib|bin|test:NAME> <test> [witness…]`, `<cfg> loom
 # <package> <test> <witness>`, `<cfg> binary <instrument> <token>
 # <flags…>`, or a scenario's `<cfg> <scenario> <expected> [flags…]`, each
 # with or without a last `deadline=<N>s` (row_words), read without it.
@@ -2170,7 +2219,7 @@ row_ok() {
   case "${parts[1]:-}" in
     crate-test)
       [ "${#parts[@]}" -ge 5 ] && crate_package_ok "${parts[2]}" \
-        && [[ "${parts[3]}" =~ ^(lib|test:[A-Za-z0-9_-]+)$ ]]
+        && [[ "${parts[3]}" =~ ^(lib|bin|test:[A-Za-z0-9_-]+)$ ]]
       ;;
     loom) [ "${#parts[@]}" -eq 5 ] ;;
     binary)
@@ -2676,7 +2725,7 @@ tenths() {
   echo "$((ds / 10)).$((ds % 10))"
 }
 
-# crate_target_args <package[/features]> <lib|test:NAME>: a crate-test row's
+# crate_target_args <package[/features]> <lib|bin|test:NAME>: a crate-test row's
 # target and features, in target_args: one list for its plain control, its
 # planted leg and its cfg's build ahead, so the control runs the test the
 # planted build is judged by and the leg finds its units built.
@@ -2684,6 +2733,7 @@ crate_target_args() {
   local package=${1%%/*}
   case "$2" in
     lib) target_args=(--lib) ;;
+    bin) target_args=(--bin "$package") ;;
     *) target_args=(--test "${2#test:}") ;;
   esac
   if [ "$package" = inf-sim ]; then target_args+=(--features dst); fi
@@ -2712,7 +2762,7 @@ planted_loom() {
     --lib --target-dir "$TARGET_ROOT/canary-$1")
 }
 
-# crate_test <label> <cfg> <package[/features]> <lib|test:NAME> <test name>
+# crate_test <label> <cfg> <package[/features]> <lib|bin|test:NAME> <test name>
 # <witness, or empty>: each leg under the row's deadline (row_deadline_s).
 crate_test() {
   local label=$1 cfg=$2 spec=$3 target=$4 name=$5 witness=$6 package=${3%%/*} target_args

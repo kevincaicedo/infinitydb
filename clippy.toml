@@ -7,6 +7,12 @@ disallowed-types = [
     # Review 2026-08-30 F-L18-05: the grep in check-cell-denylist.sh cannot see
     # through `use std::sync::{Condvar}`; this entry is type-resolved and can.
     { path = "std::sync::Condvar", reason = "no blocking waits on the data plane (L1/L6); cells park via the backend idle strategy" },
+    # ADR-0222 D3: the ways to name a slot of a ring's file table, whose one
+    # entry is the data directory's hold (disallowed-methods, below). No class
+    # admits one.
+    { path = "io_uring::opcode::FilesUpdate", reason = "a ring's entry is the data directory's hold: nothing replaces it (ADR-0222 D3)" },
+    { path = "io_uring::types::Fixed", reason = "a ring's entry is the data directory's hold: no request names a table slot (ADR-0222 D3)" },
+    { path = "io_uring::types::DestinationSlot", reason = "a ring's entry is the data directory's hold: no request names a table slot (ADR-0222 D3)" },
     # ADR-0144 D5: acquisition is allowed only at audited seam/boot/control sites.
     { path = "std::fs::File", reason = "blocking filesystem acquisition: use the injected filesystem seam (ADR-0144 D5)" },
     { path = "std::fs::OpenOptions", reason = "blocking filesystem acquisition: use the injected filesystem seam (ADR-0144 D5)" },
@@ -20,6 +26,19 @@ disallowed-types = [
     { path = "std::collections::VecDeque", reason = "cell code holds no growable std container: use `inf_foundation::bounded::{CappedDeque, CappedSlab, CappedMap}` over a `limits` const (ADR-0163 D2)" },
 ]
 disallowed-methods = [
+    # ADR-0222 D3: a data directory's lock is each ring's entry of its one
+    # description, so what drops a lock, or drops or frees the entry, compiles
+    # only under a statement allow whose reason reads `hold: <whose>`, and the
+    # three types that name a table slot (disallowed-types, above) under none.
+    # The first two have an exact-path plant in lint-scope-probe; the
+    # third-party ones, types and methods, resolve only, and the deny-list
+    # grep reads their spellings.
+    { path = "std::fs::File::unlock", reason = "a data directory's lock ends with its last description, never by a call (ADR-0222 D3)" },
+    { path = "inf_runtime::OwnerHold::raw", reason = "a hold is DataDirLock::try_hold's, or the simulator's over no directory (ADR-0222 D3)" },
+    { path = "libc::flock", reason = "a data directory's lock ends with its last description, never by a call (ADR-0222 D3) — the libc spelling" },
+    { path = "libc::syscall", reason = "a call by its number reaches io_uring_register, which drops or frees a ring's entry past the two names below (ADR-0222 D3)" },
+    { path = "io_uring::Submitter::unregister_files", reason = "a ring's entry is the data directory's hold: the release at a clean stop alone drops it (ADR-0222 D4)" },
+    { path = "io_uring::Submitter::register_files_update", reason = "a ring's entry is the data directory's hold: nothing replaces it (ADR-0222 D3)" },
     # ADR-0221 D5: a MANIFEST is written of a covered image alone, whose one
     # caller holds the reasoned allow; a test root writes its fixtures'.
     { path = "inf_log::manifest_envelope", reason = "a MANIFEST names a covered image: CoveredImage::manifest's caller alone (ADR-0221 D5)" },

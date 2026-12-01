@@ -57,7 +57,10 @@
 #   oracle   no file of an integration-test target names statvfs, statfs,
 #            f_bavail or f_bfree, and no library file such a target links reads
 #            one in code (its comments may name them): free space is every
-#            process's, so a test reads what its own process holds (D7).
+#            process's, so a test reads what its own process holds (D7). A
+#            file system's type is no free space and no process moves it: a
+#            library's reads of one are a row of TYPE_READS, its lines counted;
+#            a row names such a file that an integration test links.
 #   stall    a .rs file under bins/*/tests/, crates/*/tests/ or tests/ that
 #            names MEM-BUDGET outside its comments states TAIL-STALL-TIMEOUT
 #            (the key as a string literal of its own, `b"TAIL-STALL-TIMEOUT"`)
@@ -116,6 +119,9 @@ LEAK = {"period": "100ms", "result": "fail"}
 SECONDS = re.compile(r"(?<![\w.])[0-9]+(?:\.[0-9]+)? s\b")
 LOCK_TYPES = re.compile(r"\b(?:Mutex|RwLock|Condvar)\b")
 FREE_SPACE = ("statvfs", "statfs", "f_bavail", "f_bfree")
+# The library files that ask `fstatfs` for a file system's `f_type` and read no
+# figure of it, with the lines of each that name the call or its struct.
+TYPE_READS = {"crates/inf-runtime/src/hold.rs": 2}
 # A test states a namespace's stall bound as an argument: the key, a literal of its own.
 STATES_STALL = re.compile(r'(?<![A-Za-z0-9_])b?"TAIL-STALL-TIMEOUT"')
 # A marker is a `//` comment line of its own that starts with its kind and a
@@ -728,11 +734,19 @@ for path in sorted(integration):
             if word in raw:
                 red(f"{path}:{number + 1}: names `{word}` in an integration-test target: free "
                     "space is every process's, so read what this process holds")
+for name in sorted(set(TYPE_READS) - {path.as_posix() for path in linked}):
+    red(f"{name}: a row of TYPE_READS names it, and no integration test links such a library file")
 # A library an integration test links reads none in code; its comments may name them.
 for path in sorted(linked):
-    for number, line in enumerate(source(path).uncommented.split("\n")):
+    lines = source(path).uncommented.split("\n")
+    typed = TYPE_READS.get(path.as_posix())
+    if typed is not None:
+        named = sum("statfs" in line for line in lines)
+        if named != typed:
+            red(f"{path}: {named} line(s) name `statfs`, and its row of TYPE_READS says {typed}")
+    for number, line in enumerate(lines):
         for word in FREE_SPACE:
-            if word in line:
+            if word in line and not (word == "statfs" and typed is not None):
                 red(f"{path}:{number + 1}: reads `{word}` in a library integration tests link: "
                     "free space is every process's, so read what this process holds")
 

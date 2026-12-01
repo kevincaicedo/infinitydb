@@ -14,11 +14,14 @@ publish = false
 path = "src/lib.rs"
 
 # The await and discard plants hold the engine's own slot types, the listing
-# plants call its whole listings, the manifest plants its writes of a MANIFEST
-# and the meter plants start its entry meter.
+# plants call its whole listings, the manifest plants its writes of a MANIFEST,
+# the meter plants start its entry meter and the hold plants make and unlock a
+# data directory's hold (over the ring's feature: the hold's third-party
+# entries resolve through it).
 # The gate rewrites each path to the workspace's absolute one in the copy it
 # builds.
 [dependencies]
 inf-foundation = { path = "../../crates/inf-foundation" }
 inf-log = { path = "../../crates/inf-log" }
 inf-doc = { path = "../../crates/inf-doc" }
+inf-runtime = { path = "../../crates/inf-runtime", features = ["uring"] }

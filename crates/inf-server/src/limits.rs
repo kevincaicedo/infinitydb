@@ -750,6 +750,21 @@ pub const GATED_REPLIES_PER_POLL: usize = 1_024;
 /// refuses fails the build.
 pub const FABRIC_RING_SLOTS_PER_PEER: usize = 4096;
 
+/// The longest a boot waits for the data directory's own lock, milliseconds
+/// from its first try (ADR-0222 D2). Owner: the assembly's wait, before any
+/// cell. Past it the boot is refused, exit 1, with nothing read or changed; a
+/// later boot tries again.
+pub const OWNER_WRITES_WAIT_MS_MAX: u64 = 60_000;
+
+/// Milliseconds between two tries for the data directory's own lock: the
+/// resolution of the wait, and how late a stop request in it is served
+/// (ADR-0222 D2). Owner: the assembly's wait. Nothing crosses it.
+pub const OWNER_WRITES_POLL_MS: u64 = 2;
+
+/// Bytes read of `/proc/locks` to name who holds the data directory's lock
+/// (ADR-0222 D2). Owner: the wait's lines. A holder past them is not named.
+pub const PROC_LOCKS_READ_BYTES_MAX: u64 = 1 << 20;
+
 #[cfg(test)]
 mod tests {
     use super::ACK_WAKES_PER_TURN;

@@ -951,14 +951,11 @@ impl<F: SegmentFs> TierCell<F> {
             self.position_conflicts += 1;
             return false;
         };
-        let slot = &mut self.positions[pos.index()];
-        let mut owner = match std::mem::replace(slot, Position::Vacant { round_seq: 0 }) {
-            Position::Live(t) => t,
-            other @ (Position::Vacant { .. } | Position::Draining { .. }) => {
-                *slot = other;
-                self.position_conflicts += 1;
-                return false;
-            }
+        // In place until its round's memory, which the kernel may still read,
+        // has its next owner: what this frame owned, a panic would free.
+        let Position::Live(owner) = &mut self.positions[pos.index()] else {
+            self.position_conflicts += 1;
+            return false;
         };
         if !owner.stall_waiters.is_idle() {
             owner.stall_waiters.wake_all(());
@@ -971,19 +968,23 @@ impl<F: SegmentFs> TierCell<F> {
         owner.retiring.reserve(catalog, out);
         self.pending |= 1 << pos.index();
         if cfg!(inf_canary_drop_closes_handles) {
-            close_at_drop(&mut owner);
+            close_at_drop(owner);
         }
         if self.turn.holder == Some(ns) {
             self.turn.holder = None;
         }
-        #[cfg(inf_canary_grant_return_at_drop)]
-        {
-            let _ = (slot, release);
-            self.park_at_drop(pos, owner);
-        }
-        #[cfg(not(inf_canary_grant_return_at_drop))]
-        {
-            *slot = Position::Draining { ns: owner, release, phase: DrainPhase::Round };
+        let slot = &mut self.positions[pos.index()];
+        match std::mem::replace(slot, Position::Vacant { round_seq: 0 }) {
+            #[cfg(inf_canary_grant_return_at_drop)]
+            Position::Live(owner) => {
+                let _ = release;
+                self.park_at_drop(pos, owner);
+            }
+            #[cfg(not(inf_canary_grant_return_at_drop))]
+            Position::Live(ns) => {
+                *slot = Position::Draining { ns, release, phase: DrainPhase::Round };
+            }
+            other @ (Position::Vacant { .. } | Position::Draining { .. }) => *slot = other,
         }
         true
     }
