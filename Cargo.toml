@@ -235,6 +235,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_numsub_kill_stays_counted)',
     'cfg(inf_canary_numsub_leave_ignores_side)',
     'cfg(inf_canary_numsub_leg_whole_command)',
+    'cfg(inf_canary_numsub_lone_one_round)',
     'cfg(inf_canary_numsub_own_uncounted)',
     'cfg(inf_canary_numsub_owner_flags)',
     'cfg(inf_canary_numsub_skips_a_cell)',

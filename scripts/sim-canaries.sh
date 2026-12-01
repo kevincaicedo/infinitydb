@@ -1536,6 +1536,8 @@ ordered_rows=(
   "inf_canary_numsub_leave_ignores_side m45-push-order numsub.drift"
   # A leg holds 64 names. Planted, it holds a whole command's, and five rounds are fewer.
   "inf_canary_numsub_leg_whole_command crate-test inf-server lib names_past_a_legs_limits_are_asked_in_rounds numsub-leg-unbounded"
+  # A lone cell asks itself every round. Planted, its first alone.
+  "inf_canary_numsub_lone_one_round crate-test inf-server lib a_lone_cell_answers_every_round numsub-lone-round"
   # A half-closed asker's own subscription counts for it, as its own `PUBLISH` counts it. Planted,
   # it does not.
   "inf_canary_numsub_own_uncounted crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-missed"

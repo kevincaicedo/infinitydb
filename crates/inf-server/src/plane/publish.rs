@@ -583,6 +583,10 @@ async fn program_numsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
         if let Err(answer) = window.settle(shared).await {
             return answer;
         }
+        // Canary: a lone cell answers its first round alone.
+        if cfg!(inf_canary_numsub_lone_one_round) && peers.is_empty() {
+            break;
+        }
         // With no leg to wait for, the next names are the next poll's.
         if peers.is_empty() && !unasked.is_empty() {
             YieldOnce::default().await;

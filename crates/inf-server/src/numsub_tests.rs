@@ -294,6 +294,25 @@ fn names_past_a_legs_limits_are_asked_in_rounds() {
     }
 }
 
+/// A lone cell asks itself every round: 130 names, asked in reverse, each with its subscriber.
+#[test]
+fn a_lone_cell_answers_every_round() {
+    let mut rig = Rig::new(1);
+    let mut asker = Client::connect(&mut rig, 0, 100, Protocol::Resp2);
+    let mut subscriber = Client::connect(&mut rig, 0, 101, Protocol::Resp3);
+    let names: Vec<Vec<u8>> = (0..130).map(|n| format!("a{n:03}").into_bytes()).collect();
+    let mut subscribe: Vec<&[u8]> = vec![b"SUBSCRIBE"];
+    subscribe.extend(names.iter().map(Vec::as_slice));
+    exchange(&mut rig, &mut subscriber, &[&subscribe]);
+    let mut argv: Vec<&[u8]> = vec![b"PUBSUB", b"NUMSUB"];
+    argv.extend(names.iter().rev().map(Vec::as_slice));
+    let mut want = format!("*{}\r\n", 2 * names.len());
+    names.iter().rev().for_each(|name| want.push_str(&format!("{}:1\r\n", bulk(name))));
+    let mut read = exchange(&mut rig, &mut asker, &[&argv]);
+    read += &taken_whole(&mut rig, &mut asker, want.len().saturating_sub(read.len()));
+    assert!(read == want, "numsub-lone-round: {} bytes of {}", read.len(), want.len());
+}
+
 /// A cell that cannot answer its counts is the command's error, whole: a list whose number is past
 /// its members (which no transition makes) refuses its leg, and its own cell's command. Control:
 /// the list as it was.

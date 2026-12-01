@@ -2641,13 +2641,14 @@ fn numsub_readings(
     readings
 }
 
-/// `PUBSUB NUMSUB` against Redis at 2 and 4 cells: 64 channels, each with two subscribers on one
-/// cell and one on another (each cell in turn the pair's and the asker's), then every length of
-/// argument list. Control: a subscriber a cell, where a count of cells reads the same.
+/// `PUBSUB NUMSUB` against Redis at 1, 2 and 4 cells: 64 channels, each with two subscribers on one
+/// cell and one on another (each cell in turn the pair's and the asker's; a lone cell holds the
+/// three), then every length of argument list, past a round's names too. Control: a subscriber a
+/// cell, where a count of cells reads the same.
 #[test]
 fn numsub_counts_subscribers_as_redis_does() {
     let mut failures = Vec::new();
-    for cells in [2u16, 4] {
+    for cells in [1u16, 2, 4] {
         let Some((_node_guard, node)) = infinityd(cells, scratch_base()) else {
             eprintln!("SKIPPED: INFINITYD_BIN unset — real-node compat lane not run");
             return;
