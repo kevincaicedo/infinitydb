@@ -47,19 +47,35 @@ const LOCK_FILE_C: &std::ffi::CStr = c"LOCK";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockHolder {
     pub pid: u32,
-    /// The process's name; none where no such process is left, so what holds
-    /// the lock is a write of its rings, still with the device.
-    pub comm: Option<String>,
+    pub process: HolderProcess,
+}
+
+/// The process of a holder's number, as `/proc` shows it here. A name is the
+/// process's own choice, so each byte of it that is not printable ASCII is
+/// escaped: a line stays one line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HolderProcess {
+    /// It lives.
+    Living(String),
+    /// It has ended and is not reaped, so what holds the lock is a write of
+    /// its rings.
+    Unreaped(String),
+    /// None of that number: none is left, or this account is shown no other's.
+    NotShown,
 }
 
 impl fmt::Display for LockHolder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.comm {
-            Some(comm) => write!(f, "held by pid {} ({comm})", self.pid),
-            None => write!(
+        write!(f, "held by pid {}", self.pid)?;
+        match &self.process {
+            HolderProcess::Living(name) => write!(f, " ({name})"),
+            HolderProcess::Unreaped(name) => write!(
                 f,
-                "held by pid {}, no such process: its writes are still with the device",
-                self.pid
+                " ({name}), ended and not reaped: its last writes may still be with the device"
+            ),
+            HolderProcess::NotShown => f.write_str(
+                ", no process of that number is shown here: if it has ended, its last writes \
+                 may still be with the device",
             ),
         }
     }
@@ -328,9 +344,27 @@ fn lock_holder(proc: &Path, at: &str) -> Option<LockHolder> {
         let pid = fields.nth(2)?;
         (fields.next()? == at).then(|| pid.parse().ok())?
     })?;
-    #[allow(clippy::disallowed_methods, reason = "boot: a refusal's text, before serving")]
-    let comm = std::fs::read_to_string(proc.join(format!("{pid}/comm"))).ok();
-    Some(LockHolder { pid, comm: comm.map(|comm| comm.trim_end().to_owned()) })
+    let read = |name: &str| {
+        #[allow(clippy::disallowed_methods, reason = "boot: a refusal's text, before serving")]
+        let bytes = std::fs::read(proc.join(format!("{pid}/{name}")));
+        bytes.ok()
+    };
+    let process = read("comm").map_or(HolderProcess::NotShown, |comm| {
+        let name = comm.strip_suffix(b"\n").unwrap_or(&comm).escape_ascii().to_string();
+        if read("stat").is_some_and(|stat| has_ended(&stat)) {
+            HolderProcess::Unreaped(name)
+        } else {
+            HolderProcess::Living(name)
+        }
+    });
+    Some(LockHolder { pid, process })
+}
+
+/// Whether a process's `stat` says that it has ended: the state after the last
+/// `)`, which the process's own name may hold too.
+fn has_ended(stat: &[u8]) -> bool {
+    let state = stat.rsplit(|&byte| byte == b')').next().unwrap_or_default();
+    state.starts_with(b" Z") || state.starts_with(b" X")
 }
 
 #[cfg(test)]
@@ -434,26 +468,48 @@ mod tests {
         }
     }
 
-    /// A dead holder is told from a living one by its `comm`, and a waiter's
-    /// line, another lock's and another inode's name no holder.
+    /// A holder of pid 7 whose `/proc` files are `comm` and `stat`.
+    fn holder_of(tag: &str, locks: &str, comm: &[u8], stat: &[u8]) -> Option<LockHolder> {
+        let proc = fresh_dir(tag);
+        std::fs::create_dir_all(proc.join("7")).expect("pid 7");
+        std::fs::write(proc.join("7/comm"), comm).expect("comm");
+        std::fs::write(proc.join("7/stat"), stat).expect("stat");
+        std::fs::write(proc.join("locks"), locks).expect("locks");
+        lock_holder(&proc, "103:02:99")
+    }
+
+    const MINE: &str = "3: FLOCK  ADVISORY  READ 7 103:02:99 0 EOF\n";
+
+    /// A waiter's line, another lock's and another inode's name no holder.
     #[test]
     fn a_holder_is_the_flock_at_the_directorys_own_inode() {
-        let proc = fresh_dir("proc");
-        std::fs::create_dir_all(proc.join("7")).expect("pid 7");
-        std::fs::write(proc.join("7/comm"), "flock\n").expect("comm");
-        let holder = |text: &str| {
-            std::fs::write(proc.join("locks"), text).expect("locks");
-            lock_holder(&proc, "103:02:99")
-        };
         let others = "1: POSIX  ADVISORY  WRITE 5 103:02:99 0 EOF\n\
                       2: FLOCK  ADVISORY  WRITE 5 103:02:98 0 EOF\n\
                       2: -> FLOCK  ADVISORY  WRITE 5 103:02:99 0 EOF\n";
+        let holder = |locks: &str| holder_of("proc", locks, b"flock\n", b"7 (flock) S 1 7");
         assert_eq!(holder(others), None);
-        let mine = format!("{others}3: FLOCK  ADVISORY  READ 7 103:02:99 0 EOF\n");
-        assert_eq!(holder(&mine), Some(LockHolder { pid: 7, comm: Some("flock".to_owned()) }));
-        let dead = holder("3: FLOCK  ADVISORY  WRITE 8 103:02:99 0 EOF\n").expect("held");
-        assert_eq!(dead, LockHolder { pid: 8, comm: None });
-        assert!(dead.to_string().contains("no such process"), "{dead}");
+        let living = HolderProcess::Living("flock".to_owned());
+        let mine = holder(&format!("{others}{MINE}"));
+        assert_eq!(mine, Some(LockHolder { pid: 7, process: living }));
+    }
+
+    /// Living, ended and not reaped, and not shown are three answers, each by
+    /// what `/proc` says, and none is guessed from a name that is not text.
+    #[test]
+    fn a_holders_process_is_named_as_proc_shows_it() {
+        let living = |comm: &[u8], stat: &[u8]| {
+            holder_of("living", MINE, comm, stat).expect("held").to_string()
+        };
+        assert_eq!(living(b"flock\n", b"7 (flock) S 1 7"), "held by pid 7 (flock)");
+        assert_eq!(living(b"a) Z\n", b"7 (a) Z) S 1 7"), "held by pid 7 (a) Z)");
+        assert_eq!(living(b"\xff\n", b"7 (\xff) D 1 7"), r"held by pid 7 (\xff)");
+        assert_eq!(living(b"a\nb\n", b"7 (a\\nb) R 1 7"), r"held by pid 7 (a\nb)");
+        let ended = living(b"infinityd\n", b"7 (infinityd) Z 1 7");
+        assert!(ended.starts_with("held by pid 7 (infinityd), ended and not reaped"), "{ended}");
+        let gone = MINE.replace("READ 7", "WRITE 8");
+        let gone = holder_of("gone", &gone, b"", b"").expect("held");
+        assert_eq!(gone, LockHolder { pid: 8, process: HolderProcess::NotShown });
+        assert!(gone.to_string().contains("no process of that number is shown here"), "{gone}");
     }
 
     /// A ring's hold is of one directory, and a cell's log is in the one its

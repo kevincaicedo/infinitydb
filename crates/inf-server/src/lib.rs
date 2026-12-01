@@ -66,7 +66,7 @@ pub use control::{
 #[cfg(feature = "test-support")]
 pub use data_dir_lock::hold_for_test;
 pub use data_dir_lock::{
-    DataDirLock, DataDirLockError, LOCK_FILE, LockHolder, TryHold, holder_text,
+    DataDirLock, DataDirLockError, HolderProcess, LOCK_FILE, LockHolder, TryHold, holder_text,
 };
 pub use durable::{
     DeviceConfig, DrainHold, DurableConfig, DurableStats, FillConfig, GroupDecision,
