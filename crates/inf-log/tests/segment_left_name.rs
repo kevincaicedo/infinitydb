@@ -220,6 +220,20 @@ fn a_taken_name_nobody_refused_is_an_error() {
     assert!(!rotor.space_exhausted(), "a taken name is no refusal for space");
 }
 
+/// The same where a rotation meets it: the name stays, and is no more the
+/// rotor's at the next MAINTAIN.
+#[test]
+fn a_taken_name_a_rotation_meets_is_an_error() {
+    let (fs, mut rotor, next) = lab();
+    fs.create_meta(&next).expect("taken").write_at(0, b"theirs").expect("bytes");
+    let refused = past(&mut rotor, 0, FrameLayout::Packed).expect_err("taken");
+    let taken = |source: &io::Error| source.kind() == io::ErrorKind::AlreadyExists;
+    assert!(matches!(&refused, LogError::Io { source, .. } if taken(source)), "{refused:?}");
+    assert!(!rotor.space_exhausted(), "a rotation's taken name closed the cell");
+    assert!(rotor.maintain_deferred(0).is_err(), "still taken");
+    assert_eq!(fs.open_read(&next).expect("kept").file_size().expect("size"), 6, "removed");
+}
+
 /// While space is refused, an error of any other class is answered: a
 /// creation's, the left name's removal's.
 #[test]
