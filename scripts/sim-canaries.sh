@@ -602,6 +602,11 @@ rows=(
   "inf_canary_hold_arms_nothing m2-fill-tick held-park-outlives-window --park-at-once"
   "inf_canary_hold_arms_nothing m2-group-hold held-park-outlives-window --park-at-once"
   "inf_canary_hold_arms_nothing crate-test infinityd test:timer_owners a_burst_of_fill_episodes_leaves_one_fill_timer_per_cell its everysec and fill owners"
+  # The hold a boot mints is the description of the directory it locked, so its rings keep the
+  # lock (ADR-0222 D1, D3). Planted, the hold is another open of the directory, with no lock on
+  # it: the fourth ring of a killed node keeps nothing.
+  "inf_canary_hold_other_description crate-test inf-server lib a_hold_alone_keeps_the_directory_locked_until_it_drops the hold alone keeps the directory locked"
+  "inf_canary_hold_other_description crate-test infinityd test:owner_hold a_killed_nodes_directory_stays_locked_until_its_last_ring_is_gone the directory is free with"
   # TM3's engagement: planted, the oracle reads no held state, so a leg's
   # run judges nothing and is vacuous.
   "inf_canary_wake_never_held m2-fill-tick held-park-unengaged --park-at-once"

@@ -225,7 +225,13 @@ impl DataDirLock {
             }
         }
         // A duplicate is the same description, so the same lock.
-        let held = self.directory.try_clone().map_err(io_err)?;
+        // Canary: the hold is another open of the directory, with no lock on it.
+        let held = if cfg!(inf_canary_hold_other_description) {
+            open_directory(self.named.path())
+        } else {
+            self.directory.try_clone()
+        }
+        .map_err(io_err)?;
         let named = NamedDirectory::of(self.named.path(), &held).map_err(io_err)?;
         #[allow(clippy::disallowed_methods, reason = "hold: this boot's, both locks held")]
         let hold = OwnerHold::raw(Some((held, named)));
@@ -387,6 +393,30 @@ mod tests {
             drop(foreign);
         }
         assert!(matches!(lock.try_hold(), Ok(TryHold::Owned(_))));
+    }
+
+    /// The hold is the description the boot locked, so the rings that take it
+    /// keep the directory: with the boot's own lock gone it stays locked, and
+    /// it is free once the hold goes.
+    #[test]
+    fn a_hold_alone_keeps_the_directory_locked_until_it_drops() {
+        let dir = fresh_dir("hold");
+        let lock = DataDirLock::acquire(&dir).expect("LOCK");
+        let Ok(TryHold::Owned(hold)) = lock.try_hold() else { panic!("a free directory") };
+        drop(lock);
+        let next = File::open(&dir).expect("open");
+        let tried = next.try_lock();
+        assert!(
+            matches!(tried, Err(TryLockError::WouldBlock)),
+            "the hold alone keeps the directory locked: {tried:?}"
+        );
+        drop(hold);
+        // A child another test forks holds a copy until its exec: a hang bound.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while next.try_lock().is_err() {
+            assert!(std::time::Instant::now() < deadline, "the hold is gone, its lock is not");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// A dead holder is told from a living one by its `comm`, and a waiter's

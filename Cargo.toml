@@ -194,6 +194,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_held_on_one)',
     'cfg(inf_canary_held_remark)',
     'cfg(inf_canary_hold_arms_nothing)',
+    'cfg(inf_canary_hold_other_description)',
     'cfg(inf_canary_info_lastsave_from_observation)',
     'cfg(inf_canary_issue_clock_relaxed)',
     'cfg(inf_canary_json_fixed_unreserved)',

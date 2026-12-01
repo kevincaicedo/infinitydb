@@ -23,6 +23,7 @@ use resp_client::Client;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -222,6 +223,63 @@ fn every_ring_of_a_node_holds_its_data_directory() {
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(rings, vec![(1, path); 4], "every ring of the node holds its directory");
+}
+
+/// Each ring descriptor of process `pid`, copied into this test.
+fn copied_rings(pid: u32) -> Vec<OwnedFd> {
+    let pid_of = libc::pid_t::try_from(pid).expect("pid");
+    // SAFETY: no pointer; `pid` is this test's own child, not reaped.
+    let process = unsafe { libc::syscall(libc::SYS_pidfd_open, pid_of, 0) };
+    assert!(process >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    let owned = |fd: libc::c_long| {
+        let fd = RawFd::try_from(fd).expect("a descriptor");
+        // SAFETY: the kernel answered a descriptor no one else owns.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    };
+    let process = owned(process);
+    let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).expect("fd");
+    let mut rings = Vec::new();
+    for entry in fds {
+        let entry = entry.expect("entry");
+        let is_ring = std::fs::read_link(entry.path())
+            .is_ok_and(|link| link.to_string_lossy().contains("[io_uring]"));
+        if !is_ring {
+            continue;
+        }
+        let fd: RawFd = entry.file_name().to_string_lossy().parse().expect("a number");
+        // SAFETY: no pointer; `process` is open for the call.
+        let copy = unsafe { libc::syscall(libc::SYS_pidfd_getfd, process.as_raw_fd(), fd, 0) };
+        assert!(copy >= 0, "pidfd_getfd: {}", std::io::Error::last_os_error());
+        rings.push(owned(copy));
+    }
+    rings
+}
+
+/// The node's own hold reaches its rings: killed, its directory stays locked
+/// while one ring is left, whatever the others do. A copy of each ring's
+/// descriptor keeps it, as a request still with the kernel would.
+#[test]
+fn a_killed_nodes_directory_stays_locked_until_its_last_ring_is_gone() {
+    /// A ring that does not hold the directory frees it at the reap.
+    const WATCHED: Duration = Duration::from_millis(200);
+    let dir = scratch("ring-copies").join("data");
+    let mut boot = Boot::of(&dir, 4, "stderr");
+    drop(boot.client());
+    let mut rings = copied_rings(boot.node.id());
+    assert_eq!(rings.len(), 4, "VACUOUS: not every ring of the node is copied");
+    boot.signal(libc::SIGKILL);
+    boot.reaped();
+    let next = File::open(&dir).expect("open");
+    while let Some(ring) = rings.pop() {
+        let begun = Instant::now();
+        while begun.elapsed() < WATCHED {
+            let held = next.try_lock().is_err();
+            assert!(held, "the directory is free with {} rings left", rings.len() + 1);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(ring);
+    }
+    drop(dead_ring(&dir));
 }
 
 #[test]
