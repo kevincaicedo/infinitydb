@@ -26,18 +26,22 @@ use std::rc::Rc;
 
 use inf_doc::path::{EntryMeter, EvalLimits, compile, eval};
 use inf_doc::{MatchValue, PathProgram, TapeDoc};
+use inf_foundation::CellId;
 use inf_foundation::rng::{Entropy, SplitMix64};
 use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_log::fs::sim::{SimDisk, StallConfig};
 use inf_store::{
     CheckpointImage, IndexId, IndexKeyBuf, IndexKeySink, IndexKeyType, IndexScalar, IndexSpec,
-    IndexState, Keyspace, NsId, OrderedCursor, index_key_encode,
+    IndexState, Keyspace, NsId, OrderedCursor, SlotRouter, index_key_encode,
 };
 
 use crate::durable::{
     DurableScenario, DurableWorkload, MiniClient, Node, TraceObserver, WakeLeg, boot, build_disk,
 };
 use crate::net::Plant;
+
+/// The index of the trim leg: db 0's, a memory database, so a flush reaches it.
+const TRIM_INDEX: IndexId = IndexId(3);
 
 /// The two declarations under test: a numeric chain and a string chain
 /// (the `[*]` multi-match class is store-level-proven in
@@ -81,6 +85,9 @@ pub struct BackfillReport {
     pub cuts: Vec<String>,
     /// Ready-implies-verified oracle checks that ran.
     pub ready_checks: u64,
+    /// Trees whose structure the oracle walked (`IndexTree::validate`):
+    /// zero at run end is itself a violation.
+    pub tree_walks: u64,
     /// Typed binding refusals observed while a rebuild was in progress —
     /// zero at run end is itself a violation (the window went untested).
     pub refused_bindings: u64,
@@ -228,6 +235,23 @@ pub(crate) fn cell_tree(ks: &Keyspace, ns: NsId, id: IndexId) -> BTreeSet<(Vec<u
     out
 }
 
+/// The tree's own check of its nodes, separators and heap, beside the oracle
+/// that compares what it holds. Answers the trees walked.
+pub(crate) fn walk_tree(
+    ks: &Keyspace,
+    cell: usize,
+    ns: NsId,
+    id: IndexId,
+    context: &str,
+    violations: &mut Violations,
+) -> u64 {
+    let Some(tree) = ks.idx_tree(ns, id) else { return 0 };
+    if let Err(fault) = tree.validate() {
+        violations.push(format!("{context}: cell {cell} index {} unsound: {fault:?}", id.0));
+    }
+    1
+}
+
 /// The ready-implies-verified oracle for one cell × index (`spec` is an
 /// `INDEXES` row).
 fn verify_cell_index(
@@ -246,6 +270,7 @@ fn verify_cell_index(
     let truth = cell_truth(&ks, ns, &program, key_type, now);
     let tree = cell_tree(&ks, ns, id);
     report.ready_checks += 1;
+    report.tree_walks += walk_tree(&ks, cell, ns, id, context, &mut report.violations);
     if tree != truth {
         report.violations.push(format!(
             "{context}: cell {cell} index {} tree ≠ scan-derived truth \
@@ -447,7 +472,21 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
     // catalog `META` swap); the DDL fan is S10's — boot-seeding is
     // exactly the ADR-0216 D8 path this scenario must exercise. One
     // pre-crash-`ready` entry rides along to cover the D8 hint class.
-    let mut catalog = node.plane(0).keyspace().export_catalog(node.control.next_ns_id(), 3, 3);
+    let next_index = TRIM_INDEX.0 + 1;
+    let mut catalog = node.plane(0).keyspace().export_catalog(
+        node.control.next_ns_id(),
+        next_index,
+        u64::from(next_index),
+    );
+    catalog.index.entries.push(IndexSpec {
+        id: TRIM_INDEX,
+        generation: u64::from(TRIM_INDEX.0),
+        ns: NsId(0),
+        name: b"trim".to_vec(),
+        program: compile(b"$.t[*]").expect("valid index path").as_bytes().to_vec(),
+        key_type: IndexKeyType::Utf8,
+        state: IndexState::Declared,
+    });
     for &(id, path, key_type) in INDEXES {
         let program = compile(path.as_bytes()).expect("valid index path").as_bytes().to_vec();
         catalog.index.entries.push(IndexSpec {
@@ -595,6 +634,7 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
             }
         }
         alias_leg(scenario, &mut node, &mut rng, &clock, &disk, ns, &mut report);
+        trim_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
         for cell in 0..usize::from(scenario.cells) {
             let ks = node.plane(cell).keyspace();
             for &(id, ..) in INDEXES {
@@ -611,11 +651,92 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
         );
     }
 
+    if report.tree_walks == 0 {
+        report.violations.push("VACUOUS: no index tree's structure was walked".into());
+    }
+
     trace.extend_from_slice(&report.boots.to_le_bytes());
     trace.extend_from_slice(&report.ready_checks.to_le_bytes());
     trace.extend_from_slice(&(report.violations.len() as u64).to_le_bytes());
     report.trace_hash = inf_foundation::hash64(&trace, 0x4501_BACF);
     report
+}
+
+/// The trim leg, through the wire on the converged fleet: documents of a
+/// memory database fill its index on every cell, a flush empties the trees
+/// in place, and MAINTAIN's ticks free their chunks, down to one a pool. The
+/// leg asserts its own engagement on each cell.
+fn trim_leg(
+    scenario: &BackfillScenario,
+    node: &mut Node,
+    rng: &mut SplitMix64,
+    clock: &Rc<VirtualClock>,
+    disk: &SimDisk,
+    report: &mut BackfillReport,
+) {
+    let figures = |node: &Node, cell: usize| {
+        let ks = node.plane(cell).keyspace();
+        let tree = ks.idx_tree(NsId(0), TRIM_INDEX);
+        let tree = tree.map(|tree| (tree.len(), tree.chunks(), tree.memory().total_bytes()));
+        let keys = ks.db(0).map_or(0, |store| store.len());
+        (tree.unwrap_or_default(), ks.idx_backing(), keys)
+    };
+    let mut clients = [0, 1].map(|cell| MiniClient::connect(node, cell));
+    let mut send = |node: &mut Node, report: &mut BackfillReport, from: usize, argv: &[&[u8]]| {
+        let reply = clients[from].call(node, rng, clock, disk, scenario.step_ns_max, argv);
+        let ok = matches!(&reply, Ok(Some(reply)) if reply.first() != Some(&b'-'));
+        if !ok {
+            report.violations.push(format!("trim leg: {:?} answered {reply:?}", argv[0]));
+        }
+        ok
+    };
+    // 48 documents of 100 entries of 40 bytes. Each is written from a cell
+    // that does not own it: a cell's own numbered-db write takes the inline
+    // lane, where no index bracket runs.
+    let router = SlotRouter::new_contiguous(scenario.cells);
+    for key in 0..48u32 {
+        let entry = |n: u32| format!("\"{:040}\"", key * 100 + n);
+        let doc = format!("{{\"t\":[{}]}}", (0..100).map(entry).collect::<Vec<_>>().join(","));
+        let name = format!("trim:{key}");
+        let from = usize::from(router.is_local(name.as_bytes(), CellId(0)));
+        let set: [&[u8]; 4] = [b"JSON.SET", name.as_bytes(), b"$", doc.as_bytes()];
+        if !send(node, report, from, &set) {
+            return;
+        }
+    }
+    let cells = 0..usize::from(scenario.cells);
+    let filled: Vec<_> = cells.clone().map(|cell| figures(node, cell)).collect();
+    if !send(node, report, 0, &[b"FLUSHDB"]) {
+        return;
+    }
+    for _ in 0..256 {
+        if node.step(rng, clock, disk, scenario.step_ns_max).is_err() {
+            report.violations.push("trim leg: a step failed".into());
+        }
+        report.scheduler_steps += 1;
+    }
+    for cell in cells {
+        let ((entries, chunks, bytes), before, keys) = filled[cell];
+        let ((left, kept, held), after, _) = figures(node, cell);
+        let freed = after.trim_allocations - before.trim_allocations;
+        // A leaf, an internal and a heap chunk stay.
+        if freed == 0 || chunks < 6 || entries == 0 {
+            report.violations.push(format!(
+                "trim leg VACUOUS: cell {cell} freed {freed} of {chunks} chunks, {entries} entries \
+                 of {keys} documents"
+            ));
+        }
+        if left != 0 || kept > 3 || held >= bytes || after.tree_unsliced_drops != 0 {
+            report.violations.push(format!(
+                "trim leg: cell {cell} holds {left} entries, {kept} chunks, {held} of {bytes} \
+                 bytes after a flush, {} chunks dropped at once",
+                after.tree_unsliced_drops
+            ));
+        }
+        let ks = node.plane(cell).keyspace();
+        report.tree_walks +=
+            walk_tree(&ks, cell, NsId(0), TRIM_INDEX, "trim leg", &mut report.violations);
+    }
 }
 
 /// The alias leg (ADR-0139 D2), through the wire on the converged
