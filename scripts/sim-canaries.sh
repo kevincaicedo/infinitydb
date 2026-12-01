@@ -1536,7 +1536,9 @@ ordered_rows=(
   "inf_canary_numsub_leave_ignores_side m45-push-order numsub.drift"
   # A leg holds 64 names. Planted, it holds a whole command's, and five rounds are fewer.
   "inf_canary_numsub_leg_whole_command crate-test inf-server lib names_past_a_legs_limits_are_asked_in_rounds numsub-leg-unbounded"
-  # A lone cell asks itself every round. Planted, its first alone.
+  # A lone cell's poll counts 64 names, and it asks itself every round. Planted: its rounds are one
+  # poll's, and it asks its first alone.
+  "inf_canary_numsub_lone_one_poll crate-test inf-server lib a_poll_takes_a_run_of_names numsub-lone-poll"
   "inf_canary_numsub_lone_one_round crate-test inf-server lib a_lone_cell_answers_every_round numsub-lone-round"
   # A half-closed asker's own subscription counts for it, as its own `PUBLISH` counts it. Planted,
   # it does not.
@@ -1551,6 +1553,8 @@ ordered_rows=(
   "inf_canary_numsub_owner_flags m45-push-order numsub.bounds"
   "inf_canary_numsub_skips_a_cell crate-test inf-server lib every_cell_is_asked_for_its_count numsub-cells"
   "inf_canary_numsub_skips_a_cell m45-push-order numsub.bounds"
+  # A poll of a command's sort places 64 names. Planted, the whole sort is one poll's.
+  "inf_canary_numsub_sort_one_poll crate-test inf-server lib a_poll_takes_a_run_of_names numsub-sort-poll"
   # A fall looks each of its connection's names up once and scans no list. Planted: each lookup is
   # made 64 times, and each also scans its list for the connection.
   "inf_canary_numsub_uncount_repeats crate-test inf-server lib a_fall_looks_each_name_up_once numsub-fall-lookups"

@@ -525,7 +525,10 @@ pub(super) async fn program_pubsub<O: PlaneObserver + 'static, F: SegmentFs + Cl
         }
         merge_channels(shared, proto, &local, legs).await
     } else if sub.eq_ignore_ascii_case(b"NUMSUB") {
-        program_numsub(shared, units, key, proto, &argv[2..]).await
+        let answer = program_numsub(shared, units, key, proto, &argv[2..]);
+        #[cfg(test)]
+        let answer = poll_meter::each_poll(answer);
+        answer.await
     } else if sub.eq_ignore_ascii_case(b"NUMPAT") && argv.len() == 2 {
         int_reply(shared, proto, shared.pubsub.borrow().live_pattern_count() as i64)
     } else {
@@ -588,7 +591,9 @@ async fn program_numsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
             break;
         }
         // With no leg to wait for, the next names are the next poll's.
-        if peers.is_empty() && !unasked.is_empty() {
+        let alone = peers.is_empty() && !unasked.is_empty();
+        // Canary: a lone cell's rounds are one poll's.
+        if alone && !cfg!(inf_canary_numsub_lone_one_poll) {
             YieldOnce::default().await;
         }
     }
@@ -600,6 +605,49 @@ async fn program_numsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
         w.int(window.totals[usize::from(first)]);
     }
     reply.finish()
+}
+
+/// A test's meter of a `NUMSUB`'s polls: the most names any of them placed, and the most it counted
+/// for the asking cell. A poll's end is read from the poll itself, not from what yields.
+#[cfg(test)]
+pub(in crate::plane) mod poll_meter {
+    use core::cell::Cell;
+    use core::future::{Future, poll_fn};
+    use core::pin::pin;
+
+    thread_local! {
+        static POLL: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        static MOST: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) async fn each_poll<T>(answer: impl Future<Output = T>) -> T {
+        let mut answer = pin!(answer);
+        poll_fn(|cx| {
+            POLL.set((0, 0));
+            answer.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    fn read(placed: usize, counted: usize) {
+        let (before, most) = (POLL.get(), MOST.get());
+        let poll = (before.0 + placed, before.1 + counted);
+        POLL.set(poll);
+        MOST.set((most.0.max(poll.0), most.1.max(poll.1)));
+    }
+
+    pub(super) fn placed() {
+        read(1, 0);
+    }
+
+    pub(super) fn counted(names: usize) {
+        read(0, names);
+    }
+
+    /// The most of any poll of this thread since the last call.
+    pub(in crate::plane) fn take_most() -> (usize, usize) {
+        MOST.take()
+    }
 }
 
 /// A run of names taken together by a leg, or by a poll of their sort: at most `NUMSUB_LEG_NAMES`
@@ -646,10 +694,15 @@ impl DistinctNames {
         let mut run = NameRun::default();
         for (at, name) in (0u16..).zip(names) {
             if !run.takes(name) {
-                YieldOnce::default().await;
+                // Canary: the sort is one poll's.
+                if !cfg!(inf_canary_numsub_sort_one_poll) {
+                    YieldOnce::default().await;
+                }
                 run = NameRun::default();
                 run.takes(name);
             }
+            #[cfg(test)]
+            poll_meter::placed();
             match sorted.binary_search_by(|&held| names[usize::from(held)].cmp(name)) {
                 Ok(held) => first.push(sorted[held]),
                 Err(place) => {
@@ -688,6 +741,8 @@ impl<'a> CountsWindow<'a, '_> {
     ) -> Result<(), OwnedReply> {
         debug_assert!(self.legs.is_empty(), "a round's legs are settled before the next");
         self.asked = asked;
+        #[cfg(test)]
+        poll_meter::counted(names.len());
         let mut counts = [0u32; NUMSUB_LEG_NAMES];
         let counts = &mut counts[..asked.len()];
         match count_receivers(shared, names, Some(asker), counts) {

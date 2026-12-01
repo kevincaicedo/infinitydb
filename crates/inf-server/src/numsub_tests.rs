@@ -313,6 +313,26 @@ fn a_lone_cell_answers_every_round() {
     assert!(read == want, "numsub-lone-round: {} bytes of {}", read.len(), want.len());
 }
 
+/// A lone cell's poll of the parser's most names takes a run of them: none places, or counts, more
+/// than a leg's.
+#[test]
+fn a_poll_takes_a_run_of_names() {
+    let mut rig = Rig::new(1);
+    let mut asker = Client::connect(&mut rig, 0, 100, Protocol::Resp2);
+    let names: Vec<Vec<u8>> = (0..1_022).map(|n| format!("a{n:04}").into_bytes()).collect();
+    let mut argv: Vec<&[u8]> = vec![b"PUBSUB", b"NUMSUB"];
+    argv.extend(names.iter().map(Vec::as_slice));
+    let mut want = format!("*{}\r\n", 2 * names.len());
+    names.iter().for_each(|name| want.push_str(&format!("{}:0\r\n", bulk(name))));
+    publish::poll_meter::take_most();
+    let mut read = exchange(&mut rig, &mut asker, &[&argv]);
+    read += &taken_whole(&mut rig, &mut asker, want.len().saturating_sub(read.len()));
+    assert!(read == want, "engagement: every name is answered");
+    let (placed, counted) = publish::poll_meter::take_most();
+    assert_eq!(placed, 64, "numsub-sort-poll");
+    assert_eq!(counted, 64, "numsub-lone-poll");
+}
+
 /// A cell that cannot answer its counts is the command's error, whole: a list whose number is past
 /// its members (which no transition makes) refuses its leg, and its own cell's command. Control:
 /// the list as it was.
