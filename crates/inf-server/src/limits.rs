@@ -313,7 +313,9 @@ pub const NUMSUB_LEG_NAMES: usize =
 /// compares, at most: a leg, or a poll, of one name holds that name whole. Unit: bytes. Owner: the
 /// plane's `program_numsub`. Crossing: pacing; a leg that is one larger name is asked of one peer
 /// at a time, so one command holds in the fabric this many bytes a peer, or one name's frame.
-pub const NUMSUB_LEG_BYTES: usize = 64 * 1024;
+// Canary: a leg takes its names' bytes whole.
+pub const NUMSUB_LEG_BYTES: usize =
+    if cfg!(inf_canary_numsub_leg_any_bytes) { 64 * 1024 * 1024 } else { 64 * 1024 };
 
 /// `--maxclients`'s default, the boot capacity `B` of a node assembled
 /// without one (ADR-0123 A1): connections per node. Owner: the assembly,

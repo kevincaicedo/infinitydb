@@ -607,45 +607,66 @@ async fn program_numsub<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
     reply.finish()
 }
 
-/// A test's meter of a `NUMSUB`'s polls: the most names any of them placed, and the most it counted
-/// for the asking cell. A poll's end is read from the poll itself, not from what yields.
+/// A test's meter of a `NUMSUB`'s polls: the most names any of them placed and the most of their
+/// bytes past its first, and the most it counted for the asking cell. A poll's end is read from the
+/// poll itself, not from what yields.
 #[cfg(test)]
 pub(in crate::plane) mod poll_meter {
     use core::cell::Cell;
     use core::future::{Future, poll_fn};
     use core::pin::pin;
 
+    /// What one poll took, or the most any of them did.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub(in crate::plane) struct PollReads {
+        pub(in crate::plane) placed: usize,
+        pub(in crate::plane) placed_bytes: usize,
+        pub(in crate::plane) counted: usize,
+    }
+
+    const NOTHING: PollReads = PollReads { placed: 0, placed_bytes: 0, counted: 0 };
+
     thread_local! {
-        static POLL: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-        static MOST: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        static POLL: Cell<PollReads> = const { Cell::new(NOTHING) };
+        static MOST: Cell<PollReads> = const { Cell::new(NOTHING) };
     }
 
     pub(super) async fn each_poll<T>(answer: impl Future<Output = T>) -> T {
         let mut answer = pin!(answer);
         poll_fn(|cx| {
-            POLL.set((0, 0));
+            POLL.set(NOTHING);
             answer.as_mut().poll(cx)
         })
         .await
     }
 
-    fn read(placed: usize, counted: usize) {
-        let (before, most) = (POLL.get(), MOST.get());
-        let poll = (before.0 + placed, before.1 + counted);
+    fn read(poll: PollReads) {
+        let most = MOST.get();
         POLL.set(poll);
-        MOST.set((most.0.max(poll.0), most.1.max(poll.1)));
+        MOST.set(PollReads {
+            placed: most.placed.max(poll.placed),
+            placed_bytes: most.placed_bytes.max(poll.placed_bytes),
+            counted: most.counted.max(poll.counted),
+        });
     }
 
-    pub(super) fn placed() {
-        read(1, 0);
+    pub(super) fn placed(name: &[u8]) {
+        let poll = POLL.get();
+        let bytes = if poll.placed == 0 { 0 } else { name.len() };
+        read(PollReads {
+            placed: poll.placed + 1,
+            placed_bytes: poll.placed_bytes + bytes,
+            ..poll
+        });
     }
 
     pub(super) fn counted(names: usize) {
-        read(0, names);
+        let poll = POLL.get();
+        read(PollReads { counted: poll.counted + names, ..poll });
     }
 
     /// The most of any poll of this thread since the last call.
-    pub(in crate::plane) fn take_most() -> (usize, usize) {
+    pub(in crate::plane) fn take_most() -> PollReads {
         MOST.take()
     }
 }
@@ -693,16 +714,18 @@ impl DistinctNames {
         let mut first = Vec::with_capacity(names.len());
         let mut run = NameRun::default();
         for (at, name) in (0u16..).zip(names) {
-            if !run.takes(name) {
+            // Canary: the sort's run takes no bytes.
+            let taken = if cfg!(inf_canary_numsub_sort_any_bytes) { &[] } else { *name };
+            if !run.takes(taken) {
                 // Canary: the sort is one poll's.
                 if !cfg!(inf_canary_numsub_sort_one_poll) {
                     YieldOnce::default().await;
                 }
                 run = NameRun::default();
-                run.takes(name);
+                run.takes(taken);
             }
             #[cfg(test)]
-            poll_meter::placed();
+            poll_meter::placed(name);
             match sorted.binary_search_by(|&held| names[usize::from(held)].cmp(name)) {
                 Ok(held) => first.push(sorted[held]),
                 Err(place) => {
@@ -1026,14 +1049,14 @@ fn count_receivers<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         ))]
         {
             let counted = |key| conns.get_mut(key).is_some_and(|conn| conn.side() == Side::Counted);
-            let walked = registry.receivers_walked(name, counted);
-            debug_assert_eq!(*count, walked, "a list's number is its members no PUBLISH counts");
+            let recounted = registry.recounts_to(name, *count, counted);
+            debug_assert!(recounted, "a list's number is its members no PUBLISH counts");
         }
         // Canary: the list is recounted by its members' slots.
         #[cfg(inf_canary_numsub_walks_slots)]
         {
             let counted = |key| conns.get_mut(key).is_some_and(|conn| conn.side() == Side::Counted);
-            *count = registry.receivers_by_walk(name, counted);
+            *count = registry.receivers_walked(name, counted);
         }
         // Canary: the as-built count, which the owner of a name alone answers.
         #[cfg(inf_canary_numsub_owner_flags)]

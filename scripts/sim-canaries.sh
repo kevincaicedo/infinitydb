@@ -1534,7 +1534,10 @@ ordered_rows=(
   "inf_canary_numsub_leave_ignores_side crate-test inf-server lib every_end_of_a_subscription_keeps_its_lists_number numsub-drift"
   "inf_canary_numsub_leave_ignores_side crate-test inf-server lib a_mass_close_leaves_the_one_that_stands numsub-mass"
   "inf_canary_numsub_leave_ignores_side m45-push-order numsub.drift"
-  # A leg holds 64 names. Planted, it holds a whole command's, and five rounds are fewer.
+  # A leg holds 64 names, and 64 KiB of them past its first. Planted, it takes their bytes whole, or
+  # a whole command's names, and five rounds are fewer.
+  "inf_canary_numsub_leg_any_bytes crate-test inf-server lib a_count_reads_a_leg_of_names_at_most numsub-step-bytes"
+  "inf_canary_numsub_leg_any_bytes crate-test inf-server lib names_past_a_legs_limits_are_asked_in_rounds numsub-leg-unbounded"
   "inf_canary_numsub_leg_whole_command crate-test inf-server lib a_count_reads_a_leg_of_names_at_most numsub-step-lookups"
   "inf_canary_numsub_leg_whole_command crate-test inf-server lib names_past_a_legs_limits_are_asked_in_rounds numsub-leg-unbounded"
   # A lone cell's poll counts 64 names, and it asks itself every round. Planted: its rounds are one
@@ -1542,7 +1545,8 @@ ordered_rows=(
   "inf_canary_numsub_lone_one_poll crate-test inf-server lib a_poll_takes_a_run_of_names numsub-lone-poll"
   "inf_canary_numsub_lone_one_round crate-test inf-server lib a_lone_cell_answers_every_round numsub-lone-round"
   # A half-closed asker's own subscription counts for it, as its own `PUBLISH` counts it. Planted,
-  # it does not, or in a name it does not hold.
+  # it does not, or in a name it does not hold: one another connection holds, or any.
+  "inf_canary_numsub_own_any_list crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-any"
   "inf_canary_numsub_own_any_name crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-any"
   "inf_canary_numsub_own_uncounted crate-test inf-server lib a_half_closed_asker_counts_itself numsub-own-missed"
   # Every cell answers its own count. Planted: the owner's per-cell flags are the answer, as they
@@ -1555,7 +1559,9 @@ ordered_rows=(
   "inf_canary_numsub_owner_flags m45-push-order numsub.bounds"
   "inf_canary_numsub_skips_a_cell crate-test inf-server lib every_cell_is_asked_for_its_count numsub-cells"
   "inf_canary_numsub_skips_a_cell m45-push-order numsub.bounds"
-  # A poll of a command's sort places 64 names. Planted, the whole sort is one poll's.
+  # A poll of a command's sort places 64 names, and 64 KiB of them past its first. Planted, its run
+  # takes no bytes, or the whole sort is one poll's.
+  "inf_canary_numsub_sort_any_bytes crate-test inf-server lib a_poll_places_a_run_of_bytes numsub-sort-bytes"
   "inf_canary_numsub_sort_one_poll crate-test inf-server lib a_poll_takes_a_run_of_names numsub-sort-poll"
   # A fall looks each of its connection's names up once and scans no list. Planted: each lookup is
   # made 64 times, and each also scans its list for the connection.

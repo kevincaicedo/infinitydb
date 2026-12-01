@@ -151,8 +151,8 @@ fn a_second_subscriber_is_counted_while_its_cells_delta_waits() {
 
 /// A client half-closes behind a frozen owner's `GET`, its `SUBSCRIBE` and its `NUMSUB` read: the
 /// slot is flushing with its stream ended when they run, and its own subscription counts for it,
-/// as its own `PUBLISH` would count it, in the name it holds alone. Control: no cell frozen, so the
-/// slot is open.
+/// as its own `PUBLISH` would count it, in the name it holds alone: in one that another connection
+/// of its cell holds, that one counts. Control: no cell frozen, so the slot is open.
 #[test]
 fn a_half_closed_asker_counts_itself() {
     const A: usize = 0;
@@ -164,6 +164,8 @@ fn a_half_closed_asker_counts_itself() {
             let mut a = Client::connect(&mut rig, A, 100, Protocol::Resp3);
             let (key, ch) = (rig.key_on(1, "k"), rig.key_on(channel_owner, "ch"));
             let not_held = rig.key_on(channel_owner, "not");
+            let mut other = Client::connect(&mut rig, A, 101, Protocol::Resp3);
+            exchange(&mut rig, &mut other, &[&[b"SUBSCRIBE", &not_held]]);
             rig.freeze(OWNER, frozen);
             let numsub: &[&[u8]] = &[b"PUBSUB", b"NUMSUB", &ch, &not_held];
             let pipeline: &[&[&[u8]]] = &[&[b"GET", &key], &[b"SUBSCRIBE", &ch], numsub];
@@ -182,7 +184,7 @@ fn a_half_closed_asker_counts_itself() {
             let own = format!("{own}*4\r\n{}:1\r\n", bulk(&ch));
             let (held, others) = read.split_at(own.len().min(read.len()));
             assert_eq!(held, own, "numsub-own-missed: {leg}");
-            assert_eq!(others, format!("{}:0\r\n", bulk(&not_held)), "numsub-own-any: {leg}");
+            assert_eq!(others, format!("{}:1\r\n", bulk(&not_held)), "numsub-own-any: {leg}");
         }
     }
 }
@@ -337,9 +339,30 @@ fn a_poll_takes_a_run_of_names() {
     let mut read = exchange(&mut rig, &mut asker, &[&argv]);
     read += &taken_whole(&mut rig, &mut asker, want.len().saturating_sub(read.len()));
     assert!(read == want, "engagement: every name is answered");
-    let (placed, counted) = publish::poll_meter::take_most();
-    assert_eq!(placed, 64, "numsub-sort-poll");
-    assert_eq!(counted, 64, "numsub-lone-poll");
+    let most = publish::poll_meter::take_most();
+    assert_eq!(most.placed, 64, "numsub-sort-poll");
+    assert_eq!(most.counted, 64, "numsub-lone-poll");
+}
+
+/// A poll of the sort places, past its first name, a leg's bytes of names at most: of one byte and
+/// five names of 30,002, three runs, the first of 60,004 bytes past its first.
+#[test]
+fn a_poll_places_a_run_of_bytes() {
+    let mut rig = Rig::new(1);
+    let mut asker = Client::connect(&mut rig, 0, 100, Protocol::Resp2);
+    let mut names = vec![b"a".to_vec()];
+    let long = |stem: &str| format!("{stem}{}", "x".repeat(30_000)).into_bytes();
+    names.extend(["ba", "bb", "bc", "bd", "be"].map(long));
+    let mut argv: Vec<&[u8]> = vec![b"PUBSUB", b"NUMSUB"];
+    argv.extend(names.iter().map(Vec::as_slice));
+    let mut want = format!("*{}\r\n", 2 * names.len());
+    names.iter().for_each(|name| want.push_str(&format!("{}:0\r\n", bulk(name))));
+    publish::poll_meter::take_most();
+    let mut read = exchange(&mut rig, &mut asker, &[&argv]);
+    read += &taken_whole(&mut rig, &mut asker, want.len().saturating_sub(read.len()));
+    assert!(read == want, "engagement: every name is answered");
+    let most = publish::poll_meter::take_most();
+    assert_eq!(most.placed_bytes, 2 * 30_002, "numsub-sort-bytes");
 }
 
 /// A cell that cannot answer its counts is the command's error, whole: a list whose number is past
@@ -533,14 +556,17 @@ fn a_leg_reads_no_member_of_its_lists() {
 
 /// One step of a count, the asking cell's and a peer's, looks at most a leg's names up, reads no
 /// member of their lists and, past its first, takes at most a leg's bytes of names: 130 names and
-/// two of 30,002 bytes, each with a subscriber there, are three steps, the last of four names.
+/// three of 30,002 bytes, each with a subscriber there, are four steps, the third of four names
+/// and the last of the one that its bytes leave.
 #[test]
 fn a_count_reads_a_leg_of_names_at_most() {
     const FAR: usize = 1;
     let mut rig = Rig::new(2);
     let mut asker = Client::connect(&mut rig, 0, 100, Protocol::Resp2);
     let mut names: Vec<Vec<u8>> = (0..130).map(|n| format!("a{n:03}").into_bytes()).collect();
-    names.extend(["ba", "bb"].map(|stem| format!("{stem}{}", "x".repeat(30_000)).into_bytes()));
+    names.extend(
+        ["ba", "bb", "bc"].map(|stem| format!("{stem}{}", "x".repeat(30_000)).into_bytes()),
+    );
     for (cell, fd) in [(0, 101), (FAR, 102)] {
         let subscriber = Client::connect(&mut rig, cell, fd, Protocol::Resp3);
         for name in &names {

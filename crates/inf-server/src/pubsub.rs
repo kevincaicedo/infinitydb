@@ -505,6 +505,17 @@ impl ListMeter {
         let _ = passed;
     }
 
+    /// `walk`'s answer, what it reads left out of the meter.
+    #[cfg(debug_assertions)]
+    fn unmetered<T>(&self, walk: impl FnOnce() -> T) -> T {
+        #[cfg(test)]
+        let members = self.members.get();
+        let answer = walk();
+        #[cfg(test)]
+        self.members.set(members);
+        answer
+    }
+
     /// A count begins.
     fn begin(&self) {
         #[cfg(test)]
@@ -927,8 +938,8 @@ impl<K: Copy + Eq> PubSubCell<K> {
         self.channel_names.receiving.get(channel).map_or(Some(0), NameList::receivers)
     }
 
-    /// The same, read off the members' slots: a walk of the list, which a
-    /// debug build's recompute makes unmetered.
+    /// The same, read off the members' slots: the one walk of a list's connections, each of them
+    /// metered.
     #[cfg(any(debug_assertions, inf_canary_numsub_walks_slots))]
     pub(crate) fn receivers_walked(
         &self,
@@ -937,15 +948,23 @@ impl<K: Copy + Eq> PubSubCell<K> {
     ) -> u32 {
         let list = self.channel_names.receiving.get(channel);
         let members = list.into_iter().flat_map(|list| &list.conns);
-        members.map(|&conn| u32::from(counted(conn))).sum()
+        let mut read = |conn| {
+            self.meter.members(1);
+            u32::from(counted(conn))
+        };
+        members.map(|&conn| read(conn)).sum()
     }
 
-    /// Canary's: the walk a leg makes, metered.
-    #[cfg(inf_canary_numsub_walks_slots)]
-    pub(crate) fn receivers_by_walk(&self, channel: &[u8], counted: impl FnMut(K) -> bool) -> u32 {
-        let list = self.channel_names.receiving.get(channel);
-        self.meter.members(list.map_or(0, |list| list.conns.len()));
-        self.receivers_walked(channel, counted)
+    /// Whether the walk's count is `count`, a debug build's recompute: the one unmetered walk, and
+    /// it answers no count.
+    #[cfg(debug_assertions)]
+    pub(crate) fn recounts_to(
+        &self,
+        channel: &[u8],
+        count: u32,
+        counted: impl FnMut(K) -> bool,
+    ) -> bool {
+        self.meter.unmetered(|| self.receivers_walked(channel, counted) == count)
     }
 
     /// A count of names begins: what a test's meter reads of it.
@@ -962,7 +981,8 @@ impl<K: Copy + Eq> PubSubCell<K> {
     pub(crate) fn receives(&self, channel: &[u8], conn: K) -> bool {
         let list = self.channel_names.receiving.get(channel);
         self.meter.members(list.map_or(0, |list| list.conns.len()));
-        list.is_some_and(|list| list.conns.contains(&conn))
+        // Canary: any connection is in a list that has a member.
+        list.is_some_and(|list| cfg!(inf_canary_numsub_own_any_list) || list.conns.contains(&conn))
     }
 
     /// What the counts and the falls have read of the delivery lists: lists looked up, and
