@@ -85,6 +85,86 @@ fn a_quiet_cells_swap_waits_for_no_tick() {
     assert!(engaged > 0, "VACUOUS end-durable-at-the-footer: no seed's end waited for a barrier");
 }
 
+/// A walk of some 60 ms, begun this long ahead of a tick.
+const SHORT_WALK: u32 = 1_000_000;
+const AHEAD_OF_A_TICK: Nanos = Nanos(30_000_000);
+/// How far the tick after that one is, at least, where the footer is pushed.
+const TICK_FAR: Nanos = Nanos(900_000_000);
+
+/// A quiet cell's checkpoint, begun just ahead of a tick: that tick's barrier
+/// is its marker's, and the next is a second away. Answers the next one's
+/// time.
+fn begun_ahead_of_a_tick(seed: u64) -> (Life, MiniClient, Nanos) {
+    let shape = Shape { pace: SHORT_WALK, ..Shape::everysec(seed) };
+    let (mut life, mut client, _storm, _log) = loaded(&shape, &TraceObserver::default());
+    let tick = to_the_tick(&mut life);
+    life.run_for(Nanos(TICK.0 - AHEAD_OF_A_TICK.0));
+    life.ok(&mut client, &[b"INF.CKPT"]);
+    // A write sent before a step is read whole in it.
+    life.node.nets[0].borrow_mut().deliver_whole();
+    (life, client, tick.saturating_add(TICK).saturating_add(TICK))
+}
+
+/// Every record staged is in a queued frame, and every queued byte durable.
+fn all_durable(life: &Life) -> bool {
+    let stats = life.stats();
+    stats.records_staged == 0 && stats.watermark_lag_lsn == 0
+}
+
+/// The steps from a request's answer to the one that pushes its footer, where
+/// no write stands between them.
+fn steps_to_the_footer(seed: u64) -> u32 {
+    let (mut life, _client, _) = begun_ahead_of_a_tick(seed);
+    let footers = life.footers();
+    for step in 1..STEPS_MAX {
+        life.step();
+        if life.footers() > footers {
+            return step;
+        }
+    }
+    panic!("stalled: the footer");
+}
+
+/// The one write the log does not hold durable is staged in the footer's own
+/// iteration: it is in the builder and in no queued frame, and the image's
+/// end is past it. The footer's sync owes the frame that seals it too, so the
+/// swap commits before the tick. No barrier is held, and a run without the
+/// write finds the iteration.
+#[test]
+fn a_write_in_the_footers_own_iteration_waits_for_no_tick() {
+    let (mut engaged, mut late) = (0u64, Vec::new());
+    for seed in 0..SEEDS {
+        let steps = steps_to_the_footer(seed);
+        let (mut life, mut client, next) = begun_ahead_of_a_tick(seed);
+        let before = life.footers();
+        for _ in 1..steps {
+            life.step();
+        }
+        assert!(all_durable(&life), "VACUOUS durable-before-it: seed {seed:#x}");
+        let records = life.stats().records_appended;
+        client.send(&mut life.node, &[b"SET", b"last", b"v"]);
+        life.step();
+        let footer = life.clock.now();
+        assert_eq!(life.footers(), before + 1, "VACUOUS footer's-own: seed {seed:#x}");
+        let staged = life.stats().records_appended - records;
+        assert_eq!(staged, 1, "VACUOUS staged-in-it: seed {seed:#x}");
+        assert!(!all_durable(&life), "VACUOUS undurable: seed {seed:#x}");
+        // A device that stalls the image's writes may bring the tick near.
+        if footer.saturating_add(TICK_FAR) >= next {
+            continue;
+        }
+        engaged += 1;
+        life.until("the swap", |life| life.stats().manifests_published == WATCHED_CKPT);
+        let committed = life.clock.now();
+        if committed >= footer.saturating_add(TICK_FAR) {
+            let waited = committed.0.saturating_sub(footer.0) / 1_000_000;
+            late.push(format!("seed {seed:#x}: {waited} ms after its footer"));
+        }
+    }
+    assert!(late.is_empty(), "a tick's barrier ended the swap:\n{}", late.join("\n"));
+    assert!(engaged > SEEDS / 2, "VACUOUS tick-far: {engaged} of {SEEDS} seeds");
+}
+
 /// A stop in that window: its checkpoint publishes before the tick, and the
 /// cell drains clean.
 #[test]

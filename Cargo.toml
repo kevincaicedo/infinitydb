@@ -96,6 +96,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ckpt_begin_gate)',
     'cfg(inf_canary_ckpt_discharge_at_rename)',
     'cfg(inf_canary_ckpt_end_at_images)',
+    'cfg(inf_canary_ckpt_footer_owes_no_frame)',
     'cfg(inf_canary_ckpt_footer_owes_no_sync)',
     'cfg(inf_canary_ckpt_form_unlatched)',
     'cfg(inf_canary_ckpt_image_listed)',

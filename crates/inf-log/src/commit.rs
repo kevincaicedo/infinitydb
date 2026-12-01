@@ -847,7 +847,10 @@ impl<File: SegmentFile> GroupCommit<File> {
             return;
         }
         self.owed.through = self.queued_bytes;
-        self.owed.unqueued.owe_frame();
+        // Canary: the footer's sync owes what is queued, not the builder.
+        if cfg!(not(inf_canary_ckpt_footer_owes_no_frame)) || !matches!(asker, SyncAsker::Footer) {
+            self.owed.unqueued.owe_frame();
+        }
         if !self.sync_due() {
             // Counted before the plant strands the due, so the stop's reach
             // reads the shape and the liveness oracle reads the red.

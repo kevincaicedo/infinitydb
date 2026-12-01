@@ -1312,6 +1312,10 @@ ordered_rows=(
   # An image's end is read at its footer's push, behind every phase (ADR-0221 D1).
   # Planted, it is read at the images' end, ahead of the sidecar's leaves.
   "inf_canary_ckpt_end_at_images crate-test inf-sim lib everysec_held_a_loaded_index_is_its_tables captured past durable"
+  # The footer's sync owes the frame the builder holds (ADR-0221 D2). Planted, it owes the
+  # queued bytes alone, and a swap whose last write is staged in the footer's own iteration
+  # stands until the next tick.
+  "inf_canary_ckpt_footer_owes_no_frame crate-test inf-sim lib a_write_in_the_footers_own_iteration_waits_for_no_tick barrier ended the swap"
   # The slice that pushes the footer owes the log's sync (ADR-0221 D2). Planted, it owes
   # none and a quiet cell's swap stands until the next tick, a stop's checkpoint with it;
   # and no frame behind a wedged write is held for one, so the shard's footer class is empty.
