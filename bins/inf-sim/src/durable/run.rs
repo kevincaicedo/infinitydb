@@ -46,6 +46,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         frame_waits_rotation: 0,
         frame_waits_space: 0,
         ckpt_commits_judged: 0,
+        ckpt_stagings_judged: 0,
         ckpt_footers_past_durable: 0,
         frame_waits_reorder: 0,
         footer_wedge_holds: 0,

@@ -1566,6 +1566,7 @@ ordered_rows=(
   # the active one, whose name a cut can take.
   "inf_canary_manifest_lists_active crate-test inf-sim lib a_manifest_lists_the_durable_log the boot refused the list"
   "inf_canary_manifest_lists_active crate-test inf-sim lib a_manifest_lists_the_durable_log ckpt-list-owed"
+  "inf_canary_manifest_lists_active crate-test inf-sim lib a_list_is_durable_where_it_is_staged ckpt-staged-owed"
   # The list reaches the image's end (ADR-0221 D5). Planted, it ends at the begin's segment.
   "inf_canary_manifest_lists_begin crate-test inf-sim lib a_manifest_lists_the_durable_log the list ends at"
   "inf_canary_manifest_lists_begin m2-durable ckpt-list-short --seed 0xD5EE0001"

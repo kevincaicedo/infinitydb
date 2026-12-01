@@ -10,10 +10,13 @@
 //! and its footer, so the end is past the begin's segment, and between its
 //! footer and its swap, over a device that keeps the next segments' directory
 //! barriers queued, so the active one's name is owed at the commit, where the
-//! cut is.
+//! cut is. The second row lets those barriers through once the MANIFEST is
+//! staged: the list is read there, before a late name hides what it listed.
 
+use inf_log::fs::SegmentFs;
 use inf_log::{Lsn, SegmentId, segment_file_name};
 
+use super::super::commit;
 use super::forgetful::{COMMITTED, Client, ENDS_IN, Rig, is_held_dir, scenario};
 use super::*;
 
@@ -60,13 +63,23 @@ impl Storm {
     }
 }
 
+/// When the log directory's held barriers are let through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lands {
+    AfterTheCommit,
+    AtTheStaging,
+}
+
 /// One run's engagement, and what the boot over its cut said.
 struct Run {
     /// Segments the list names, and the footer's last record's.
     list: Vec<SegmentId>,
     end: SegmentId,
-    /// The active segment's entry was owed at the commit.
+    /// The active segment's entry was owed at the staging, and at the commit.
+    owed_staged: bool,
     owed: bool,
+    /// The commit oracle's verdict of the staged list.
+    staged: Option<String>,
     boot: Result<(), String>,
     /// The commit oracle's verdict, its gate clause apart: the end was durable
     /// ahead of the hold.
@@ -79,7 +92,13 @@ fn queued_end(stats: &inf_server::DurableStats) -> u64 {
     stats.last_durable_lsn + stats.watermark_lag_lsn
 }
 
-fn run(seed: u64) -> Run {
+/// Whether the active segment's entry is owed.
+fn active_owed(rig: &Rig, shard: &Path) -> bool {
+    let active = Lsn::from_u64(queued_end(&rig.stats())).segment;
+    !rig.fs.disk.name_durable(&shard.join("log").join(segment_file_name(active)))
+}
+
+fn run(seed: u64, lands: Lands) -> Run {
     let (mut rig, mut client, preload) = Rig::loaded(shape(seed));
     let mut storm = Storm { model: State::new(), sent: std::collections::VecDeque::new() };
     rig.ok(&mut client, &[b"INF.CKPT"]);
@@ -109,13 +128,22 @@ fn run(seed: u64) -> Run {
     }
     // The image's barrier alone is let through: the swap's own follow.
     rig.fs.disk.hold_barriers(Some(is_held_dir));
+    let shard = PathBuf::from("node").join("shard-0");
+    let staging = |rig: &Rig| commit::staged_list(&rig.fs.disk, &shard);
+    assert!(rig.ends_in(ENDS_IN, |rig| staging(rig).is_some()), "seed {seed}: never staged");
+    let owed_staged = active_owed(&rig, &shard);
+    let list = staging(&rig).expect("a staged list");
+    let staged = commit::judge_staged(0, &list, &rig.fs.disk);
+    if lands == Lands::AtTheStaging {
+        // The held barrier is a stand-in file's: what it stands for lands.
+        rig.fs.disk.sync_dir(&shard.join("log")).expect("the log directory's barrier");
+        rig.fs.disk.hold_barriers(None);
+    }
     let committed = rig.ends_in(ENDS_IN, |rig| rig.published() == COMMITTED);
     assert!(committed, "seed {seed}: the swap never committed");
-    let shard = PathBuf::from("node").join("shard-0");
     let named = read_manifest(&rig.fs.disk, &shard).expect("MANIFEST").expect("a MANIFEST");
-    let active = Lsn::from_u64(queued_end(&rig.stats())).segment;
-    let commit = super::super::commit::judge(0, Some(end), end, &rig.fs.disk);
-    let owed = !rig.fs.disk.name_durable(&shard.join("log").join(segment_file_name(active)));
+    let commit = commit::judge(0, Some(end), end, &rig.fs.disk);
+    let owed = active_owed(&rig, &shard);
     rig.fs.disk.hold_barriers(None);
     let boot = match rig.cut_and_reboot() {
         Ok(mut rig) => {
@@ -124,14 +152,15 @@ fn run(seed: u64) -> Run {
         }
         Err(refused) => Err(refused.to_string()),
     };
-    Run { list: named.segments, end: Lsn::from_u64(end).segment, owed, boot, commit }
+    let end = Lsn::from_u64(end).segment;
+    Run { list: named.segments, end, owed_staged, owed, staged, boot, commit }
 }
 
 #[test]
 fn a_manifest_lists_the_durable_log() {
     let (mut owed, mut past_begin, mut judged) = (0u64, 0u64, Vec::new());
     for seed in 0..SEEDS {
-        let run = run(seed);
+        let run = run(seed, Lands::AfterTheCommit);
         owed += u64::from(run.owed);
         past_begin += u64::from(run.end > run.list[0]);
         let last = *run.list.last().expect("a list");
@@ -145,6 +174,20 @@ fn a_manifest_lists_the_durable_log() {
     assert!(judged.is_empty(), "{}", judged.join("\n"));
     assert!(owed > 0, "VACUOUS active-entry-owed: every seed's active segment was durably named");
     assert!(past_begin > 0, "VACUOUS end-past-begin: no end left its begin's segment");
+}
+
+/// The next segments' names land once the MANIFEST is staged: what it lists is
+/// judged there, since the commit finds every name durable.
+#[test]
+fn a_list_is_durable_where_it_is_staged() {
+    let (mut engaged, mut judged) = (0u64, Vec::new());
+    for seed in 0..SEEDS {
+        let run = run(seed, Lands::AtTheStaging);
+        engaged += u64::from(run.owed_staged && !run.owed);
+        judged.extend(run.staged.map(|what| format!("seed {seed}: {what}")));
+    }
+    assert!(judged.is_empty(), "{}", judged.join("\n"));
+    assert!(engaged > 0, "VACUOUS landed-after-staging: no name landed behind the staged list");
 }
 
 /// The other directory alone: the log's names are durable and the `.ick`'s is
