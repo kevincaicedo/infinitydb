@@ -8,15 +8,20 @@ use inf_log::{Lsn, Manifest, SegmentId, TierNsManifest};
 
 use crate::durable::{DurableThrough, ImageEnd};
 
+/// A whole and durable `.ick`, as its rename named it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RenamedIck {
+    pub(super) id: u64,
+    pub(super) begin: Lsn,
+    pub(super) end: ImageEnd,
+    pub(super) bytes: u64,
+    /// When, for the gauges its name's barrier moves.
+    pub(super) unix_ms: u64,
+}
+
 /// A finished image whose `.ick` is renamed and whose name no barrier covers.
 #[derive(Debug)]
-pub(crate) struct PendingImage {
-    id: u64,
-    begin: Lsn,
-    end: ImageEnd,
-    /// The `.ick`'s bytes.
-    bytes: u64,
-}
+pub(crate) struct PendingImage(RenamedIck);
 
 /// One whose name its directory's barrier covered.
 #[derive(Debug)]
@@ -32,18 +37,18 @@ pub(crate) struct CoveredImage {
 }
 
 impl PendingImage {
-    /// The rename's receipt: the `.ick` is whole and durable, and named.
-    pub(super) fn renamed(id: u64, begin: Lsn, end: ImageEnd, bytes: u64) -> PendingImage {
-        PendingImage { id, begin, end, bytes }
+    /// The rename's receipt.
+    pub(super) fn renamed(ick: RenamedIck) -> PendingImage {
+        PendingImage(ick)
     }
 
     pub(crate) fn id(&self) -> u64 {
-        self.id
+        self.0.id
     }
 
     /// The begin marker's position: an abandoned attempt's, for the next.
     pub(crate) fn begin(&self) -> Lsn {
-        self.begin
+        self.0.begin
     }
 
     /// Its directory's barrier landed.
@@ -53,17 +58,17 @@ impl PendingImage {
 }
 
 impl NamedImage {
-    pub(super) fn bytes(&self) -> u64 {
-        self.0.bytes
+    pub(super) fn ick(&self) -> RenamedIck {
+        self.0.0
     }
 
     /// The gate: the image back where the log is not yet durable through its
     /// end. What it captured past the durable log, a power cut takes.
     pub(super) fn cover(self, durable: Option<DurableThrough>) -> Result<CoveredImage, NamedImage> {
-        let Some(durable) = durable.filter(|&durable| self.0.end.covered_by(durable)) else {
+        let RenamedIck { id, begin, end, .. } = self.ick();
+        let Some(durable) = durable.filter(|&durable| end.covered_by(durable)) else {
             return Err(self);
         };
-        let PendingImage { id, begin, end: _, bytes: _ } = self.0;
         // The marker's seq is at or below the end, so its frame is durable.
         debug_assert!(begin.segment <= durable.segment(), "the watermark is past the begin");
         Ok(CoveredImage { id, begin, through: durable.segment() })
@@ -111,7 +116,9 @@ mod tests {
         let at = |seq| Some(DurableThrough::at(seq, SegmentId(5)));
         for end in [1, 2, 7, u64::MAX] {
             for seq in [0, 1, end.saturating_sub(1), end, end.saturating_add(1), u64::MAX] {
-                let named = PendingImage::renamed(9, begin, ImageEnd::at(end), 4096).named();
+                let end_seq = ImageEnd::at(end);
+                let ick = RenamedIck { id: 9, begin, end: end_seq, bytes: 4096, unix_ms: 1 };
+                let named = PendingImage::renamed(ick).named();
                 let named = named.cover(None).expect_err("no barrier completed");
                 match named.cover(at(seq)) {
                     Ok(image) => {

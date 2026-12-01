@@ -786,6 +786,41 @@ impl Ends {
     }
 }
 
+/// An abandoned attempt published nothing: the gauges of the last checkpoint
+/// stay the published one's, and its age climbs until the next is named.
+#[test]
+fn an_abandoned_attempt_is_not_the_last_checkpoint() {
+    const ABANDONED: u32 = 3;
+    let (mut rig, mut client, model) = Rig::loaded(scenario(0, 0));
+    let last = |rig: &Rig| {
+        let stats = rig.ckpts();
+        (stats.last_id, stats.last_unix_ms, stats.last_begin_lsn)
+    };
+    let age = |rig: &mut Rig, client: &mut Client| {
+        let info = rig.call(client, &[b"INFO", b"persistence"]);
+        let info = String::from_utf8_lossy(&info).into_owned();
+        let told = info.lines().find_map(|line| line.strip_prefix("ckpt_age_s:"));
+        told.expect("the age").trim().parse::<u64>().expect("seconds")
+    };
+    let published = last(&rig);
+    assert!(!rig.ends_in(SETTLED, |_| false));
+    rig.fs.arm(|faults| faults.fail_barriers = ABANDONED);
+    rig.ok(&mut client, &[b"INF.CKPT"]);
+    for n in 1..=u64::from(ABANDONED) {
+        let abandoned = rig.ends_in(ENDS_IN, |rig| rig.stats().manifest_abandoned == n);
+        assert!(abandoned, "VACUOUS abandoned: {n}");
+        assert_eq!(last(&rig), published, "{n} abandoned: the last checkpoint's gauges moved");
+        assert_eq!(rig.ckpts().completed, 1 + n, "each was renamed");
+        let aged = age(&mut rig, &mut client);
+        assert!(aged >= SETTLED.0 / 1_000_000_000, "{n} abandoned: the age reads {aged} s");
+    }
+    assert!(rig.ends_in(ENDS_IN, |rig| rig.published() == COMMITTED));
+    let (id, unix_ms, begin) = last(&rig);
+    assert!(id > published.0 && unix_ms > published.1 && begin >= published.2);
+    assert_eq!(age(&mut rig, &mut client), 0);
+    rig.cut_and_reboot().expect("booted").holds(&model);
+}
+
 /// A request whose attempt ends is answered by the next attempt's commit, and
 /// a second one sent meanwhile by the same.
 #[test]

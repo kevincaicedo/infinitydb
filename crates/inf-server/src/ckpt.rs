@@ -29,6 +29,7 @@ use crate::durable::{DurableThrough, ImageEnd};
 
 mod image;
 
+use image::RenamedIck;
 pub(crate) use image::{CoveredImage, NamedImage, PendingImage};
 
 /// Entries pulled from the store per walk call: keeps the byte-budget
@@ -165,7 +166,7 @@ pub(crate) struct Streaming<File: SegmentFile> {
 pub struct CkptStats {
     pub completed: u64,
     pub aborted: u64,
-    /// The last published checkpoint's id (0 before the first).
+    /// The last checkpoint whose name is durable (0 before the first).
     pub last_id: u64,
     /// F-L03-04 witness (ADR-0057 A3): publications that walked some
     /// tiered table under an older checkpoint id — a leaked pin reused.
@@ -187,6 +188,7 @@ pub struct CkptStats {
     /// in-band (`io_mode_downgrades`, 0 or 1 per cell life).
     pub io_mode_buffered: u64,
     pub io_mode_downgrades: u64,
+    /// The same checkpoint's: when it was renamed, and its begin.
     pub last_unix_ms: u64,
     pub last_begin_lsn: u64,
     /// Live checkpoint-buffer domain bytes (0 when idle — L5).
@@ -590,35 +592,37 @@ impl<F: SegmentFs> CkptCell<F> {
         self.stats.bytes_total += bytes;
         self.stats.padding_bytes += padding;
         self.stats.completed += 1;
-        self.stats.last_id = id;
         self.stats.bound_splits += bound_splits;
-        self.stats.last_unix_ms = unix_now_ms;
-        self.stats.last_begin_lsn = begin.to_u64();
+        let ick = RenamedIck { id, begin, end, bytes, unix_ms: unix_now_ms };
         // Canary: the rename discharges.
         #[cfg(inf_canary_ckpt_discharge_at_rename)]
-        self.discharge_through(bytes);
-        Some(PendingImage::renamed(id, begin, end, bytes))
+        self.discharge_through(ick);
+        Some(PendingImage::renamed(ick))
     }
 
     /// The attempt's `.ick` is durably named: what began it is discharged
-    /// (ADR-0221 D4). The request it served is answered by its commit, and the
-    /// trigger's base is its begin.
+    /// (ADR-0221 D4). The request it served is answered by its commit, the
+    /// trigger's base is its begin, and it is the last checkpoint the gauges
+    /// name: an attempt that ends moves none of them.
     pub fn discharge(&mut self, image: &NamedImage) {
         // Canary: the rename discharged.
         if cfg!(not(inf_canary_ckpt_discharge_at_rename)) {
-            self.discharge_through(image.bytes());
+            self.discharge_through(image.ick());
         }
     }
 
     /// The base moves to the marker's totals (field docs on `bytes_at_last`),
     /// and the next interval is derived from what this checkpoint wrote
     /// (ADR-0088 D4): the file's size is the measurement.
-    fn discharge_through(&mut self, bytes: u64) {
+    fn discharge_through(&mut self, ick: RenamedIck) {
         self.serving_request = false;
         self.bytes_at_last = self.bytes_at_begin;
         self.records_at_last = self.records_at_begin;
-        self.stats.bytes_last = bytes;
-        self.rederive_interval(bytes);
+        self.stats.last_id = ick.id;
+        self.stats.last_unix_ms = ick.unix_ms;
+        self.stats.last_begin_lsn = ick.begin.to_u64();
+        self.stats.bytes_last = ick.bytes;
+        self.rederive_interval(ick.bytes);
     }
 
     /// An attempt ended before its name was durable (ADR-0221 D4): after the

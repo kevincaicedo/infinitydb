@@ -1305,8 +1305,10 @@ ordered_rows=(
   # The same read by the commit's observer in the sweep's own scenario.
   "inf_canary_ckpt_begin_gate m2-durable ckpt-captured --seed 0xD5EE0087"
   # A rename discharges nothing (ADR-0221 D4). Planted, it answers what began the attempt,
-  # and an abandon after it finds none to hand back.
+  # an abandon after it finds none to hand back, and the abandoned attempt reads as the
+  # last checkpoint.
   "inf_canary_ckpt_discharge_at_rename crate-test inf-server lib an_ended_attempt_hands_back_what_began_it the latch, (Request, Abandon,"
+  "inf_canary_ckpt_discharge_at_rename crate-test inf-sim lib an_abandoned_attempt_is_not_the_last_checkpoint the last checkpoint's gauges moved"
   "inf_canary_ckpt_discharge_at_rename crate-test inf-sim lib an_ended_attempts_interval_is_due_still the interval was lost"
   "inf_canary_ckpt_discharge_at_rename crate-test inf-sim lib an_ended_attempts_request_and_interval_are_one_commits both were lost: Abandoned"
   # An image's end is read at its footer's push, behind every phase (ADR-0221 D1).
