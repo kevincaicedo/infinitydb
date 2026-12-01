@@ -9,7 +9,7 @@
 //! heap that moves nothing can give back. Nothing here walks but the checks.
 
 use super::directory::{Directory, reserve};
-use super::pool::Short;
+use super::pool::{Short, lowered};
 use super::{NONE, ORDERED_KEY_MAX, OrderedMapError};
 use crate::instance::{InstanceId, InstanceStamp};
 use crate::limits::{
@@ -113,11 +113,6 @@ fn locate(addr: u32) -> (u32, u32) {
 #[inline]
 fn address(chunk: u32, offset: u32) -> u32 {
     chunk << OFFSET_BITS | offset
-}
-
-/// `count` less what left it: the heap counts every block it holds.
-fn lowered(count: u32, by: u32) -> u32 {
-    count.checked_sub(by).expect("the heap counts every block and spare it holds")
 }
 
 /// A free named no live block of that length. Nothing changed.
@@ -356,7 +351,7 @@ impl KeyHeap {
 
     /// Spare chunks, from two maintained counts.
     fn spares(&self) -> u32 {
-        self.spares_below + (self.chunks.chunks() - self.used)
+        self.spares_below + lowered(self.chunks.chunks(), self.used)
     }
 
     /// Draws of any size that cannot fail and make no allocator call: a draw
@@ -610,6 +605,10 @@ impl KeyHeap {
     fn held_units(&self, addr: u32, len: usize) -> Option<u32> {
         let (chunk, offset) = locate(addr);
         let held = self.chunks.get(chunk).filter(|held| held.stamp == Some(self.stamp))?;
+        // A live block's last tag reads live too, and no block starts there.
+        if !offset.is_multiple_of(UNIT_BYTES) {
+            return None;
+        }
         #[cfg(inf_canary_heap_free_unchecked)]
         if let Some(units) = held.free_units(offset) {
             return Some(units);
@@ -636,9 +635,8 @@ impl KeyHeap {
         }
         held.live = lowered(held.live, 1);
         self.live = lowered(self.live, 1);
-        self.held_bytes = self.held_bytes.saturating_sub(len as u64 + u64::from(2 * TAG_BYTES));
-        debug_assert!(self.live_units >= u64::from(units), "a live block's units are counted");
-        self.live_units = self.live_units.saturating_sub(u64::from(units));
+        self.held_bytes = lowered(self.held_bytes, len as u64 + u64::from(2 * TAG_BYTES));
+        self.live_units = lowered(self.live_units, u64::from(units));
         let (begin, merged) = self.merge(chunk, offset, units);
         if merged * UNIT_BYTES == self.geometry().chunk_bytes(chunk) {
             debug_assert_eq!(self.chunk(chunk).live, 0, "a chunk that is one free block");
@@ -732,13 +730,32 @@ impl KeyHeap {
     }
 
     /// Bytes of the spares under a live chunk, which a trim cannot free
-    /// before that chunk drains. One read a chunk below the frontier, at
-    /// most `HEAP_CHUNKS_MAX`.
+    /// before that chunk drains. Read from the spare map, at most
+    /// `SPARE_WORDS` words of it and no chunk: `INFO`'s rate, a tree.
     pub(super) fn pinned_bytes(&self) -> u64 {
+        let Some(heads) = &self.heads else { return 0 };
+        let (spares, geometry) = (&heads[0].spares, self.geometry());
+        // Chunks of `word` below `end`, as bits.
+        let below = |word: u32, end: u32| match end.saturating_sub(word * 64) {
+            64.. => u64::MAX,
+            bits => (1 << bits) - 1,
+        };
         // A spare at or past the frontier is under no live chunk.
-        let held = (0..self.used).rev().skip_while(|chunk| self.is_spare(*chunk));
-        let pinned = held.filter(|chunk| self.is_spare(*chunk));
-        pinned.map(|chunk| u64::from(self.geometry().chunk_bytes(chunk))).sum()
+        let top = (0..self.used.div_ceil(64)).rev().find_map(|word| {
+            let live = !spares[word as usize] & below(word, self.used);
+            live.checked_ilog2().map(|bit| word * 64 + bit)
+        });
+        let top = top.unwrap_or(0);
+        let words = (0..top.div_ceil(64)).map(|word| {
+            let pinned = spares[word as usize] & below(word, top);
+            let (least, most) = (geometry.chunk_bytes(word * 64), word * 64 + 63);
+            if least == geometry.chunk_bytes(most) {
+                return u64::from(pinned.count_ones()) * u64::from(least);
+            }
+            let bits = (0..64).filter(|bit| pinned & (1 << bit) != 0);
+            bits.map(|bit| u64::from(geometry.chunk_bytes(word * 64 + bit))).sum()
+        });
+        words.sum()
     }
 
     /// Empties the heap in O(1): under a new stamp every chunk is a spare
@@ -833,17 +850,23 @@ impl KeyHeap {
     pub(super) fn walk(&self) -> Result<Walked, Unsound> {
         let geometry = self.geometry();
         let mut read = Walked::default();
+        let (mut pinned_bytes, mut spares_since_live) = (0, 0);
         for chunk in 0..self.chunks.chunks() {
+            let bytes = u64::from(geometry.chunk_bytes(chunk));
             if self.is_spare(chunk) {
                 read.spares += 1;
-                read.owned += geometry.regions(u64::from(geometry.chunk_bytes(chunk)));
+                read.owned += geometry.regions(bytes);
+                spares_since_live += bytes;
             } else {
+                pinned_bytes += core::mem::take(&mut spares_since_live);
                 self.walk_chunk(chunk, &mut read)?;
             }
         }
         self.walk_lists(read.free)?;
         let counted = (self.regions, self.spares(), self.live, self.live_units);
-        if (read.owned, read.spares, read.live, read.live_units) != counted {
+        if (read.owned, read.spares, read.live, read.live_units) != counted
+            || pinned_bytes != self.pinned_bytes()
+        {
             return Err(Unsound::Counted(read));
         }
         Ok(read)
@@ -1303,6 +1326,8 @@ mod tests {
     /// What the walks reached; a count that reads zero is vacuous.
     #[derive(Default, Debug)]
     struct Reached {
+        /// Chunks the frontier entered, at most.
+        entered: u32,
         refused: u64,
         full: u64,
         owned: u64,
@@ -1613,14 +1638,21 @@ mod tests {
 
     /// Seeded walks, every answer the model's. Each reach of the shape must
     /// be above zero.
-    fn walks(geometry: Geometry, walks: u64, steps: u32) -> (Reached, model::Hits) {
+    fn walks(geometry: Geometry, walks: u64, steps: u32, filled: u32) -> (Reached, model::Hits) {
         let (mut total, mut hits) = (Reached::default(), model::Hits::default());
         for walk in 1..=walks {
             let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ walk.wrapping_mul(0xD1B5_4A32_D192_ED03));
             let mut pair = Pair::new(geometry);
+            // Every other walk starts past the first chunk size: the ops
+            // below free as often as they draw.
+            for _ in 0..filled * (walk as u32 % 2) {
+                let len = (geometry.block_units_max * UNIT_BYTES - 2 * TAG_BYTES) as usize;
+                pair.apply(Op::Alloc { len, fail_at: None });
+            }
             for step in 0..steps {
                 let op = offered(&pair, &mut rng);
                 pair.apply(op);
+                total.entered = total.entered.max(pair.heap.used);
                 if step % 32 == 31 {
                     pair.check_bytes();
                 }
@@ -1666,14 +1698,14 @@ mod tests {
 
     #[test]
     fn two_small_chunks_answer_as_the_model_up_to_the_address_space() {
-        let (reached, _) = walks(TINY, 256, 384);
+        let (reached, _) = walks(TINY, 256, 384, 0);
         assert!(reached.full > 0, "VACUOUS: the address space was not met");
         assert!(reached.pinned > 0, "VACUOUS: no spare sat under a live last chunk");
     }
 
     #[test]
     fn chunks_of_two_sizes_answer_as_the_model() {
-        let (reached, hits) = walks(SMALL, 256, 384);
+        let (reached, hits) = walks(SMALL, 256, 384, 0);
         assert!(reached.full > 0, "VACUOUS: the address space was not met");
         assert!(hits.reused_spare > 0, "VACUOUS: no spare under a live chunk was drawn");
         assert!(reached.cascades > 0, "VACUOUS: no trim emptied a page");
@@ -1681,8 +1713,10 @@ mod tests {
 
     #[test]
     fn the_shipped_chunks_answer_as_the_model() {
-        let (reached, hits) = walks(Geometry::SHIPPED, 32, 512);
+        let (reached, hits) = walks(Geometry::SHIPPED, 32, 512, 40);
         assert_eq!(reached.full, 0);
+        let sizes = reached.entered.div_ceil(HEAP_CHUNKS_A_SIZE);
+        assert!(sizes > 1, "VACUOUS: {} chunks, all of one size", reached.entered);
         assert!(hits.reused_spare > 0, "VACUOUS: no spare under a live chunk was drawn");
     }
 
@@ -1855,6 +1889,14 @@ mod tests {
         for at in [addr + 8, addr + 32, addr + 4_096, 1 << OFFSET_BITS, u32::MAX] {
             assert_eq!(heap.release(at, 28), Err(NotLive), "{at:#x}");
         }
+        let [first, next] = [12, 12].map(|len| heap.alloc(&vec![0; len]).expect("none is armed"));
+        assert_eq!(next, first + 16, "VACUOUS: no block follows the one freed");
+        for at in (addr..next + 16).filter(|at| at % UNIT_BYTES != 0) {
+            for len in [12, 28] {
+                assert_eq!(heap.release(at, len), Err(NotLive), "{len} bytes at {at:#x}");
+            }
+        }
+        heap.walk().expect("nothing changed");
         heap.truncate(issuer.mint());
         assert_eq!(heap.release(addr, 28), Err(NotLive), "a block of before the truncate");
         // Activated again: past what its blocks reach, no tag an earlier
@@ -1864,6 +1906,25 @@ mod tests {
         heap.truncate(issuer.mint());
         assert_eq!(draw(&mut heap, 12), first);
         assert_eq!(heap.release(stale, 1_016), Err(NotLive), "a block of before the truncate");
+    }
+
+    /// A count of the live blocks that would pass below zero ends the
+    /// process, in every build.
+    #[test]
+    fn a_live_count_never_passes_below_zero() {
+        let faults: [(&str, fn(&mut KeyHeap)); 2] = [
+            ("the bytes held", |heap| heap.held_bytes = 0),
+            ("the units live", |heap| heap.live_units = 0),
+        ];
+        for (what, fault) in faults {
+            let mut heap = KeyHeap::new(stamp());
+            let addr = heap.alloc(&[0; 28]).expect("no refusal is armed");
+            fault(&mut heap);
+            let free = std::panic::AssertUnwindSafe(|| heap.release(addr, 28));
+            let caught = std::panic::catch_unwind(free).expect_err(what);
+            let said = caught.downcast_ref::<String>().map_or("", String::as_str);
+            assert!(said.contains("count all that they hold"), "{what}: {said}");
+        }
     }
 
     /// A key's bytes that read as a live tag: a debug build sees that no
@@ -1973,6 +2034,34 @@ mod tests {
             assert_eq!(locate(drawn[drawn.len() - 1]).0, at.min(7), "the lowest spare is drawn");
         }
         assert_eq!(pair.model.spares(), 0);
+    }
+
+    /// Pinned bytes over three words of the spare map, the first of which
+    /// holds chunks of two sizes: what a walk of the chunks adds up, at every
+    /// live chunk a spare can be under.
+    #[test]
+    fn pinned_bytes_are_the_spares_under_the_last_live_chunk() {
+        let mut heap = KeyHeap::new(stamp());
+        heap.geometry = Geometry {
+            block_units_max: 4,
+            chunk_bytes_min: 64,
+            chunk_bytes_max: 128,
+            chunks_a_size: 1,
+            chunks_max: 256,
+        };
+        let draws = 2 + 4 * 140;
+        let held: Vec<u32> =
+            (0..draws).map(|_| heap.alloc(&[0; 28]).expect("none is armed")).collect();
+        assert_eq!(heap.used, 141, "VACUOUS: the map's third word is not reached");
+        let (top, under) = held.split_last().expect("blocks");
+        for addr in under {
+            heap.release(*addr, 28).expect("live");
+            heap.walk().expect("what is pinned is what a walk adds up");
+        }
+        assert_eq!(heap.pinned_bytes(), 64 + 139 * 128, "all but the last chunk");
+        heap.release(*top, 28).expect("live");
+        assert_eq!(heap.pinned_bytes(), 0, "under no live chunk");
+        heap.walk().expect("an empty heap");
     }
 
     /// A chunk emptied is the next one drawn, under the live ones after it.

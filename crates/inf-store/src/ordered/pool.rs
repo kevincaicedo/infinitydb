@@ -23,6 +23,30 @@ pub(super) trait PoolNode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Short;
 
+/// `count` less what left it, checked: a count that passed below zero would
+/// read near its type's maximum, and the admit reads these counts alone.
+pub(super) fn lowered<C: Count>(count: C, by: C) -> C {
+    count.less(by).expect("a pool and a heap count all that they hold")
+}
+
+pub(super) trait Count: Sized {
+    fn less(self, by: Self) -> Option<Self>;
+}
+
+impl Count for u32 {
+    #[inline]
+    fn less(self, by: u32) -> Option<u32> {
+        self.checked_sub(by)
+    }
+}
+
+impl Count for u64 {
+    #[inline]
+    fn less(self, by: u64) -> Option<u64> {
+        self.checked_sub(by)
+    }
+}
+
 /// Typed node pool: `u32` ids, no native pointers. Each chunk is a `Vec`
 /// whose capacity was reserved whole and whose length is its bump mark, so
 /// a tail no node reached is never touched.
@@ -105,8 +129,7 @@ impl<T> Pool<T> {
 
     /// Slots a draw can take with no allocator call.
     pub(super) fn owned_free(&self) -> u32 {
-        debug_assert!(self.bumped <= self.usable(), "the frontier is inside the chunks");
-        self.free_len + (self.usable() - self.bumped)
+        self.free_len + lowered(self.usable(), self.bumped)
     }
 
     /// Ids issued since the last truncate, released ones included.
@@ -116,7 +139,7 @@ impl<T> Pool<T> {
 
     /// Nodes a holder of the pool has.
     pub(super) fn live(&self) -> u32 {
-        self.bumped - self.free_len
+        lowered(self.bumped, self.free_len)
     }
 
     /// Takes the next chunk and the pages its path lacks.
@@ -139,14 +162,18 @@ impl<T> Pool<T> {
     }
 
     pub(super) fn slack_bytes(&self) -> u64 {
-        let unissued = Self::capacity(self.chunks.chunks()) - u64::from(self.bumped);
+        let unissued = lowered(Self::capacity(self.chunks.chunks()), u64::from(self.bumped));
         (unissued + u64::from(self.free_len)) * size_of::<T>() as u64
     }
 
-    /// A chunk that is not held reads as an empty one, so an id that names
-    /// none is the same out-of-bounds index as a slot past the frontier.
+    /// A chunk that is not held reads as an empty one, so an id past the
+    /// held chunks is an out-of-bounds index. A chunk the frontier has not
+    /// re-entered since a truncate still holds its stale nodes: an id there
+    /// reads one, and a debug build alone refuses it. The instance stamp
+    /// (ADR-0213) keeps such an id from being held.
     #[inline]
     pub(super) fn get(&self, id: u32) -> &T {
+        debug_assert!(id < self.bumped, "an id names an issued slot");
         let (chunk, slot) = Self::locate(id);
         let nodes: &[T] = match self.chunks.get(chunk) {
             Some(nodes) => nodes,
@@ -165,6 +192,7 @@ impl<T> Pool<T> {
 
     #[inline]
     pub(super) fn get_mut(&mut self, id: u32) -> &mut T {
+        debug_assert!(id < self.bumped, "an id names an issued slot");
         let (chunk, slot) = Self::locate(id);
         &mut self.nodes_mut(chunk)[slot]
     }
@@ -172,6 +200,7 @@ impl<T> Pool<T> {
     /// Two distinct nodes mutably (the safe split-borrow pattern).
     pub(super) fn get2_mut(&mut self, a: u32, b: u32) -> (&mut T, &mut T) {
         assert!(a != b, "get2_mut requires distinct ids");
+        debug_assert!(a.max(b) < self.bumped, "an id names an issued slot");
         let ((chunk_a, a), (chunk_b, b)) = (Self::locate(a), Self::locate(b));
         if chunk_a == chunk_b {
             let nodes = self.nodes_mut(chunk_a);
@@ -209,7 +238,7 @@ impl<T: PoolNode> Pool<T> {
             debug_assert!(slot.is_free(), "the free list holds free nodes alone");
             *slot = node;
             self.free_head = next;
-            self.free_len -= 1;
+            self.free_len = lowered(self.free_len, 1);
             return Ok(id);
         }
         if self.bumped >= self.usable() {
@@ -293,7 +322,7 @@ impl<T> Pool<T> {
 
     /// Chunks no id of which was issued: always the last ones.
     fn spare_chunks(&self) -> u32 {
-        self.chunks.chunks() - self.entered_chunks()
+        lowered(self.chunks.chunks(), self.entered_chunks())
     }
 
     /// Whether a trim step can free something: a spare beyond `keep`.
@@ -341,6 +370,70 @@ mod tests {
     use crate::limits::POOL_SPARE_CHUNKS_KEEP;
     use crate::ordered::tests::ALLOC;
     use crate::ordered::{Leaf, VarKey};
+
+    /// A chunk the frontier left at a truncate and has not re-entered holds
+    /// stale nodes: an id there names none of this instance's.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn an_id_of_before_a_truncate_names_no_slot() {
+        let reads: [fn(&mut Pool<Leaf<VarKey, 32>>); 3] = [
+            |pool| drop(core::hint::black_box(pool.get(17).count)),
+            |pool| pool.get_mut(17).count = 0,
+            |pool| drop(core::hint::black_box(pool.get2_mut(0, 17).1.count)),
+        ];
+        for read in reads {
+            let mut pool = Pool::new();
+            for _ in 0..40 {
+                pool.alloc(Leaf::new()).expect("no refusal is armed");
+            }
+            pool.truncate();
+            assert_eq!(pool.alloc(Leaf::new()), Ok(0));
+            let stale = std::panic::AssertUnwindSafe(|| read(&mut pool));
+            let caught = std::panic::catch_unwind(stale).expect_err("a stale slot was read");
+            assert_eq!(caught.downcast_ref::<&str>(), Some(&"an id names an issued slot"));
+        }
+    }
+
+    /// A count behind `owned_free` that would pass below zero ends the
+    /// process, in every build: a list longer than its count, as a double
+    /// release leaves one, and counts past the chunks.
+    #[test]
+    fn a_count_never_passes_below_zero() {
+        type Fault = fn(&mut Pool<Leaf<VarKey, 32>>);
+        let faults: [(&str, Fault); 5] = [
+            ("a list past its count", |pool| {
+                pool.release(3);
+                pool.free_len = 0;
+                drop(pool.alloc_owned(Leaf::new()));
+            }),
+            ("a list past the frontier", |pool| {
+                pool.free_len = 41;
+                core::hint::black_box(pool.live());
+            }),
+            ("a frontier past the slots, read by the admit", |pool| {
+                pool.bumped = 81;
+                core::hint::black_box(pool.owned_free());
+            }),
+            ("a frontier past the slots, read by INFO", |pool| {
+                pool.bumped = 81;
+                core::hint::black_box(pool.slack_bytes());
+            }),
+            ("a frontier past the chunks", |pool| {
+                pool.bumped = 81;
+                core::hint::black_box(pool.trim_marked(1));
+            }),
+        ];
+        for (what, fault) in faults {
+            let mut pool = Pool::new();
+            for _ in 0..40 {
+                pool.alloc(Leaf::new()).expect("no refusal is armed");
+            }
+            let faulty = std::panic::AssertUnwindSafe(|| fault(&mut pool));
+            let caught = std::panic::catch_unwind(faulty).expect_err(what);
+            let said = caught.downcast_ref::<String>().map_or("", String::as_str);
+            assert!(said.contains("count all that they hold"), "{what}: {said}");
+        }
+    }
 
     /// A node of `N` bytes that remembers what the test wrote in it.
     struct Slab<const N: usize> {

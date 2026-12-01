@@ -150,7 +150,8 @@ impl Keyspace {
             .chain(self.named_stores.iter().map(|e| (e.id, e.store.as_ref(), e.budget_share == 0)))
     }
 
-    /// `INFO`'s figures: a read a chunk of the suffix heaps.
+    /// `INFO`'s figures: at most 64 words of a spare map a string tree, and
+    /// no read a chunk.
     #[must_use]
     pub fn idx_backing(&self) -> IdxBacking {
         let mut total = IdxBacking {

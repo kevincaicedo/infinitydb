@@ -717,12 +717,12 @@ I	1	crates/inf-store/src/ordered/heap.rs	assert	the heads and the spare map are 
 I	1	crates/inf-store/src/ordered/heap.rs	assert	a heap chunk is never regrown	the heap's own arithmetic: a block ends inside its chunk, and a chunk is reserved whole
 I	2	crates/inf-store/src/ordered/heap.rs	expect	a block and a spare are in a held chunk	the heap's own arithmetic: a list, a link and the spare map name blocks and spares of held chunks alone
 I	1	crates/inf-store/src/ordered/heap.rs	expect	the heads are owned before the first chunk	the heap's own arithmetic: `acquire` and a growing draw take the heads before any chunk
-I	1	crates/inf-store/src/ordered/heap.rs	expect	the heap counts every block and spare it holds	the heap's own arithmetic: a count falls only by what the tags and the map say it held
 I	1	crates/inf-store/src/ordered/pool.rs	assert	a node no chunk holds	compile-time const block — never executes
 I	1	crates/inf-store/src/ordered/pool.rs	assert	get2_mut requires distinct ids	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
 I	1	crates/inf-store/src/ordered/directory.rs	assert	the root holds every level it needs	compile-time const block — never executes
 I	1	crates/inf-store/src/ordered/pool.rs	assert	a node chunk is never regrown	the pool's own arithmetic: a frontier slot is below its chunk's count, and a chunk is reserved whole
 I	1	crates/inf-store/src/ordered/pool.rs	expect	the frontier is in a held chunk	the pool's own arithmetic: the frontier is below the slots its chunks hold
+I	1	crates/inf-store/src/ordered/pool.rs	expect	a pool and a heap count all that they hold	the pool's and the heap's own arithmetic: a count falls only by what the list, the frontier, the tags and the map say it held
 I	1	crates/inf-store/src/ordered/pool.rs	expect	two live ids name two held chunks	the pool's own arithmetic: a live id is below the slots its chunks hold
 C	1	crates/inf-store/src/record.rs	assert	expiry exceeds u40 ms	`crates/inf-store/src/store.rs:CellStore::set` and `CellStore::expire` clamp to MAX_EXPIRE_MS; replayed / carried deadlines decode from the u40 TTL extension
 C	1	crates/inf-store/src/record.rs	assert	key exceeds u8 length	`crates/inf-store/src/store.rs:check_bounds` (every CellStore writer), `crates/inf-store/src/tiered.rs:TieredTable::append` (every tiered writer; `update`'s in-place arm rewrites an existing record's exact length under the same key), `TieredTable::append_extent`, `TieredTable::apply_image`, and `crates/inf-server/src/exec.rs` pre-checks MSET pairs
