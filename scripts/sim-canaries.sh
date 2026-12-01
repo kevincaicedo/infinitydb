@@ -1581,6 +1581,7 @@ ordered_rows=(
   "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_frame_still_in_flight_at_the_boot_never_undoes_an_acknowledged_delta life 2's acknowledged delta"
   "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_frames_head_still_in_flight_at_the_boot_never_overwrites_acknowledged_values life 2's acknowledged values"
   "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_next_segments_zeros_still_in_flight_at_the_boot_never_erase_acknowledged_values the third boot refused"
+  "inf_canary_owner_wait_skipped crate-test infinityd test:late_write a_tier_round_still_in_flight_at_the_boot_never_lands_in_a_file_the_boot_sealed boot 2's tier file changed after it was sealed"
   # A boot's wait for a data directory's last owner is refused at its bound (ADR-0222 D2).
   # Planted, it has none.
   "inf_canary_owner_wait_unbounded crate-test infinityd bin a_lock_held_past_the_bound_is_refused_and_changes_nothing no refusal at the bound"

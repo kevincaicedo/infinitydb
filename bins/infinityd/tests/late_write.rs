@@ -40,7 +40,11 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use inf_log::{SegmentId, segment_file_name};
+use inf_log::fs::StdSegmentFs;
+use inf_log::{
+    SegmentId, TIER_FOOTER_BYTES, TIER_FRAME_BYTES, TIER_FRAME_DATA, TIER_HEADER_BYTES,
+    parse_tier_footer, read_manifest, segment_file_name, tier_file_name,
+};
 
 const SEGMENT_BYTES: &str = "16777216";
 /// How a boot says that the dead owner's rings still hold the directory.
@@ -471,7 +475,7 @@ struct Wrote {
 const CLIENTS: usize = 4;
 /// Keys a client sends at once, and the most it sends in a life.
 const BATCH: usize = 32;
-const KEYS_MAX: usize = 32_768;
+const KEYS_MAX: usize = 262_144;
 const VALUE_BYTES: usize = 1024;
 
 fn key(life: usize, client: usize, at: usize) -> Vec<u8> {
@@ -616,4 +620,113 @@ fn five_killed_lives_of_four_cells_under_always_lose_nothing_and_bring_nothing_b
 #[test]
 fn five_killed_lives_of_four_cells_under_everysec_lose_nothing_and_bring_nothing_back() {
     five_lives("lives-4-everysec", 4, "everysec");
+}
+
+/// The tier file a boot of `dir` cuts: the last one its manifest names, and
+/// the end of what it keeps of it. Past that are the blocks of flush rounds no
+/// manifest names.
+fn named_last(dir: &Path) -> Option<(PathBuf, u64)> {
+    let shard = dir.join("shard-0");
+    let manifest = read_manifest(&StdSegmentFs, &shard).expect("MANIFEST")?;
+    let tier = manifest.tiers.first()?;
+    let range = tier.files.last()?;
+    let frames = range.durable_len.div_ceil(TIER_FRAME_DATA as u64);
+    let cut = TIER_HEADER_BYTES as u64 + frames * TIER_FRAME_BYTES as u64;
+    let cold = shard.join(format!("ns-{}/cold", tier.ns));
+    Some((cold.join(tier_file_name(range.id)), cut))
+}
+
+/// A life killed under its tier's flush rounds, and the blocks of that file
+/// past what a boot keeps.
+struct TierRound {
+    dir: PathBuf,
+    file: PathBuf,
+    cut: u64,
+    kept_back: Vec<u8>,
+    wrote: Vec<Wrote>,
+}
+
+impl TierRound {
+    fn of(tag: &str) -> TierRound {
+        let dir = data_root(tag);
+        let (server, _) = spawn(&dir).expect("first boot");
+        let mut c = Client::connect(server.port);
+        let kind: [&[u8]; 5] = [b"MODE", b"durable", b"FSYNC", b"always", b"MEM-BUDGET"];
+        let window: [&[u8]; 3] = [b"3mb", b"TAIL-STALL-TIMEOUT", b"60000"];
+        c.ok(&[&[b"INF.NS".as_slice(), b"CREATE", b"t"], kind.as_slice(), &window].concat());
+        let loading = Loading::on(&server, "t", 0);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        // Until a round has written past what the last checkpoint named: where
+        // that fell on a file's end, the next one names another.
+        loop {
+            c.ok(&[b"INF.CKPT", b"WAIT"]);
+            std::thread::sleep(Duration::from_millis(20));
+            if rounds_past(&dir) >= BLOCK {
+                break;
+            }
+            assert!(Instant::now() < deadline, "VACUOUS: no round wrote past a checkpoint's end");
+        }
+        let wrote = loading.killed(server);
+        // What the kernel still had of life 1 has ended: the test places the rest.
+        DeadRing::over(&dir).end();
+        let (file, cut) = named_last(&dir).expect("a manifest");
+        let kept_back = std::fs::read(&file).expect("the tier file")[cut as usize..].to_vec();
+        let kept_back = kept_back[..kept_back.len().min(rounds_past(&dir))].to_vec();
+        assert!(kept_back.len() >= BLOCK, "VACUOUS: no block of a round past the durable length");
+        let crash = TierRound { dir, file, cut, kept_back, wrote };
+        crash.open().set_len(cut).expect("the round's blocks are with the device");
+        crash.open().sync_all().expect("sync");
+        crash
+    }
+
+    fn open(&self) -> std::fs::File {
+        std::fs::OpenOptions::new().write(true).open(&self.file).expect("the tier file")
+    }
+
+    /// The device finishes the round's blocks.
+    fn land(&self) {
+        let file = self.open();
+        file.write_all_at(&self.kept_back, self.cut).expect("place");
+        file.sync_all().expect("sync");
+    }
+
+    /// A boot serves each value life 1 acknowledged, the cold ones too.
+    fn assert_served(&self, server: &Server, boot: u32) {
+        let mut c = Client::connect(server.port);
+        c.ok(&[b"INF.NS", b"USE", b"t"]);
+        for wrote in &self.wrote {
+            for at in 0..wrote.acked {
+                let served = serves(&mut c, &key(wrote.life, wrote.client, at));
+                assert!(served, "boot {boot} lost c{}:{at}, acknowledged", wrote.client);
+            }
+        }
+    }
+}
+
+/// The bytes flush rounds wrote past what a boot of `dir` keeps. A footer is
+/// no round's: its file had sealed, by a system call, after them.
+fn rounds_past(dir: &Path) -> usize {
+    let Some((file, cut)) = named_last(dir) else { return 0 };
+    let bytes = std::fs::read(&file).expect("the tier file");
+    let past = &bytes[usize::try_from(cut).expect("a length").min(bytes.len())..];
+    let sealed =
+        past.last_chunk::<TIER_FOOTER_BYTES>().is_some_and(|last| parse_tier_footer(last).is_ok());
+    past.len() - if sealed { TIER_FOOTER_BYTES } else { 0 }
+}
+
+#[test]
+fn a_tier_round_still_in_flight_at_the_boot_never_lands_in_a_file_the_boot_sealed() {
+    let crash = TierRound::of("late-round");
+    let life = |server: &Server| {
+        crash.assert_served(server, 2);
+        std::fs::read(&crash.file).expect("the tier file")
+    };
+    let (sealed, waited) = second_life(&crash.dir, || crash.land(), life);
+    let now = std::fs::read(&crash.file).expect("the tier file");
+    assert!(sealed == now, "boot 2's tier file changed after it was sealed");
+    assert!(waited, "boot 2 waited for the dead ring");
+    let cut = usize::try_from(crash.cut).expect("the file's length");
+    assert_eq!(sealed.len(), cut + TIER_FOOTER_BYTES, "boot 2 cut the round off and sealed");
+    let (server, _) = spawn(&crash.dir).expect("third boot");
+    crash.assert_served(&server, 3);
 }
