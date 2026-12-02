@@ -19,11 +19,18 @@
 //!   (`writer.ns_live`);
 //! - the boot accepts the catalog and derives the hint from it alone.
 //!
+//! Each swap the uncut run made is also cut inside `write_meta`, by the
+//! disk's dead switch after each of its operations in turn, then a power
+//! cut: `META` is the catalog before that swap or after it, whole, nothing
+//! is answered, and the boot holds the checks above.
+//!
 //! Engagement: each cut point must cut at least one acceptance of a trace,
 //! and each exactly as many as the uncut run had steps that moved the
 //! persisted epoch: every acceptance passes all three, and in these traces
 //! a step that moves the epoch is an acceptance that swapped. A path that
-//! swaps and answers without passing the cuts moves the epoch uncut.
+//! swaps and answers without passing the cuts moves the epoch uncut. And
+//! at least one cut inside a swap must lose what was not durable: the power
+//! cut changes the disk's image.
 
 use std::path::Path;
 use std::rc::Rc;
@@ -47,6 +54,9 @@ const DIR: &str = "/node";
 const NAMED: [u32; 2] = [16, 17];
 /// The namespace-id counter of every catalog here.
 const NEXT_NS_ID: u32 = 40;
+/// More disk operations than one `META` swap makes: a swap the dead switch
+/// still cuts after this many is reported, not cut further.
+const SWAP_OPS_MAX: u64 = 32;
 
 /// One message to the writer.
 #[derive(Clone, Copy, Debug)]
@@ -434,6 +444,53 @@ fn cut_run(trace: &Trace, cut: Cut, nth: u64, metas: &[NsCatalog]) -> Option<Vec
     Some(found)
 }
 
+/// One run cut inside the swap of step `at` after `ops` disk operations:
+/// `None` when the swap needs no more than `ops`, else the violations and
+/// whether the power cut changed the disk's image.
+fn swap_cut_run(
+    trace: &Trace,
+    at: usize,
+    ops: u64,
+    metas: &[NsCatalog],
+) -> Option<(Vec<String>, bool)> {
+    let label = format!("{}: inside swap #{at} after {ops} ops", trace.name);
+    fault::disarm_all();
+    let mut node = match Node::fresh(trace) {
+        Ok(node) => node,
+        Err(err) => return Some((vec![format!("{label}: {err}")], false)),
+    };
+    for step in &trace.steps[..at] {
+        if let Err(err) = node.send(*step) {
+            return Some((vec![format!("{label}: uncut {step:?}: {err}")], false));
+        }
+    }
+    let epoch = node.control.persisted_epoch();
+    node.disk.cut_after_ops(ops);
+    if node.send(trace.steps[at]).is_ok() {
+        return None;
+    }
+    let mut found = Vec::new();
+    if node.control.persisted_epoch() > epoch {
+        found.push(format!("{label}: writer.ack_after_swap: answered over a cut swap"));
+    }
+    found.extend(judge_hint(&node, &metas[at], &format!("{label}: writer.hint_durable")));
+    let Node { disk, .. } = node;
+    let image = disk.image_digest();
+    disk.power_cut((at as u64) << 8 | ops);
+    let changed = disk.image_digest() != image;
+    let steps = match meta(&disk) {
+        Ok(meta) if meta == metas[at + 1] => at + 1,
+        Ok(meta) if meta == metas[at] => at,
+        Ok(meta) => {
+            found.push(format!("{label}: META is neither catalog around the swap whole: {meta:?}"));
+            at
+        }
+        Err(_) => at,
+    };
+    found.extend(judge_boot(trace, disk, steps, &label));
+    Some((found, changed))
+}
+
 /// Every check of `trace`: its uncut run, then each cut at each acceptance.
 fn sweep(trace: &Trace) -> Vec<String> {
     let Uncut { metas, swapped, disk } = match uncut(trace) {
@@ -459,6 +516,23 @@ fn sweep(trace: &Trace) -> Vec<String> {
             "{}: the three cuts landed {cuts:?} times, the uncut run swapped {swaps} times",
             trace.name
         ));
+    }
+    let mut lost = 0u64;
+    for &at in &swapped {
+        let mut ops = 0;
+        while let Some((violations, changed)) = swap_cut_run(trace, at, ops, &metas) {
+            found.extend(violations);
+            lost += u64::from(changed);
+            ops += 1;
+            if ops == SWAP_OPS_MAX {
+                found.push(format!("{}: swap #{at} took {ops} ops or more", trace.name));
+                break;
+            }
+        }
+    }
+    fault::disarm_all();
+    if lost == 0 {
+        found.push(format!("{}: VACUOUS: no cut inside a swap lost a byte", trace.name));
     }
     found
 }
