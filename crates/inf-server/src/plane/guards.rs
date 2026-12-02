@@ -127,7 +127,7 @@ impl ExecPass {
 pub(super) struct OriginGuards;
 
 impl OriginGuards {
-    /// ARCH-W1.1's order: the loading node, the unavailable namespace, the
+    /// The order: the loading node, the unavailable namespace, the
     /// RESP2 subscriber. A form's arity is settled before this runs, by
     /// [`resolve`], so a table command answers its arity error while the
     /// node loads (ADR-0143 A1).

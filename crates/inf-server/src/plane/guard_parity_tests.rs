@@ -1,5 +1,5 @@
-//! P2, the guard halves against the old lanes (ADR-0143 A1.3, A2.5;
-//! ARCH-W1.1 §6). For every registry row and container sub-form, at three
+//! P2, the guard halves against the old lanes (ADR-0143 A1.3, A2.5). For
+//! every registry row and container sub-form, at three
 //! arity points, over every state the built checks read (2 protocols × 3
 //! `ConnNamespace` values × subscribed or not × client or program × loading
 //! or not × dropped or not), the halves are asked through a test row whose
@@ -352,7 +352,7 @@ fn classify(reply: Option<&[u8]>) -> Class {
 
 /// A difference the halves keep from an old lane, by its rule: a row is
 /// its class, the cases it covers (it only shrinks) and its owner. Each is
-/// one of the record's four, measured, not read; all go with the old lanes
+/// one of four, measured, not read; all go with the old lanes
 /// at the registry's migration (ADR-0143 A1.1, stage 2).
 struct Known {
     class: &'static str,

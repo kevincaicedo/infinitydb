@@ -1,8 +1,8 @@
-//! The table lane over fixture rows on the scripted node (ARCH-W1.1 §6, a
-//! table command at each entry): deferred to the pump in pipeline order,
-//! behind a blocked command, inside a staged batch; refused in the order
-//! of the record's checks; unknown on an `Apply`; a queue run to its end
-//! after a disconnect. Every fixture is `Local`.
+//! The table lane over fixture rows on the scripted node, a table command
+//! at each entry: deferred to the pump in pipeline order, behind a blocked
+//! command, inside a staged batch; refused in the guards' order; unknown on
+//! an `Apply`; a queue run to its end after a disconnect. Every fixture is
+//! `Local`.
 
 #![allow(clippy::disallowed_types, reason = "test-only: std containers in test code (ADR-0163 D2)")]
 

@@ -728,7 +728,7 @@ registry's lanes serve the 91 and nothing else, the table lane every other
 command. A product test holds the guard halves to the registry lanes'
 answers, and `scripts/check-command-predicates.sh` keeps the registry's
 lists and matches from growing. The deviation expires when the migration
-completes, an event with no date (ADR-0143 A1.5).
+completes, an event with no date.
 
 ## Storage inside a cell
 
