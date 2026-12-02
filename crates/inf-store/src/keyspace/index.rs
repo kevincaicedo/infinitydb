@@ -454,7 +454,11 @@ mod tests {
         }),
         ("a catalog seed", |ks, _| {
             let census = CapCensus::new(inf_foundation::CellId(0)).0;
-            let catalog = ks.export_catalog(FIRST_NAMED_NS_ID + 8, 8, 1_000);
+            // The export carries no index section: the registry's own
+            // records are the catalog's here, as the writer's book would be.
+            let entries = ks.idx_registry().iter().cloned().collect();
+            let index = crate::IndexCatalog { next_id: 8, next_generation: 1_000, entries };
+            let catalog = ks.export_catalog(FIRST_NAMED_NS_ID + 8).with_index(index);
             ks.seed_catalog(&catalog, &census).expect("its own catalog");
         }),
     ];
