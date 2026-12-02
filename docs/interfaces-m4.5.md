@@ -43,18 +43,45 @@ Status column tracks arrival.
   declaration, followed by per-cell reclamation of the retired
   `{id, generation}`'s tree in maintenance slices, and admits a rebuild from
   `backfilling` as well as from `ready` (ADR-0216 D2, D9); it is not built.
-- **Persistence:** declarations ride the namespace catalog (payload v3)
-  through the existing control-thread `META` swap — persist-then-ack
-  unchanged; `ControlHandle` allocates index ids and generations
-  (never reused, counters covered at every persist).
+- **Persistence (ADR-0215 D3, ADR-0216 D2, D4):** declarations ride the
+  namespace catalog (payload v3) through the control thread's `META`
+  swap, and the catalog writer owns them: its `IndexBook` (at most 64
+  records and the two counters, seeded from the boot catalog) is the only
+  source of a payload's index section, and a namespace request's export
+  (`NsExport`) has no index section, by type. A DDL program reserves an id
+  and a generation under its ticket (`DdlTicket::reserve_index_id`,
+  `reserve_index_generation`, read from counters the writer alone
+  publishes after each swap; `IdentityExhausted(Index)` past the last)
+  and sends one declaration delta, `ControlHandle::request_index_{create,
+  retire,rebuild}`. The writer judges it in `IndexBook::apply` (a `Create`
+  names the counters' next pair on a live, untiered namespace with the
+  name free and fewer than 64 records; `Retire` and `Rebuild` name the
+  exact pair, from any state, a `Rebuild` the generation counter's next):
+  a refusal writes nothing and is counted (`idx_delta_refused`); an
+  acceptance moves the book and the counters, swaps `META`, and only then
+  answers through the request's slot and the catalog word, so its receipt
+  (`IndexDeclared`, `IndexRetired`, `IndexRebuilt`) proves it durable. A
+  namespace `DROP` the writer accepts takes its index records in the same
+  payload.
 - **Readiness:** cells publish `(slot, generation)` to
   `inf-server::IndexBoard` from MAINTAIN (S05); the catalog flips
   `backfilling → ready` only on `fleet_ready` — generation-exact, so
-  stale reports after a rebuild read as not-ready.
+  stale reports after a rebuild read as not-ready. The durable `ready` is
+  cell 0's `ReadinessDelta { id, generation }` (ADR-0216 D20), never
+  awaited: the writer applies it from `Declared` or `Backfilling`
+  (`idx_readiness_applied`, one swap for up to 64 queued deltas),
+  confirms it on a `Ready` record (`idx_readiness_confirmed`, no write),
+  and drops it for any other pair (`idx_delta_stale`). After each swap
+  and at boot the writer rewrites every `IndexBoard::hint` slot from its
+  book (the generation of the record at that rank when `Ready`, else 0);
+  cell 0 sends again each tick, at most once an index, while the hint
+  differs from what it serves.
 - **Restart (ADR-0216 D8):** declarations survive as catalog records;
   runtime state regresses to `backfilling` (the pre-crash-`ready` hint
-  retained for S06's sidecar load); `dropping` resumes its drop;
-  generations never bump at boot.
+  retained for S06's sidecar load); a legacy `dropping` record is read
+  as retired, seeded neither by the writer nor by a cell, and is gone
+  from the first payload the writer swaps; generations never bump at
+  boot.
 - **Accounting (ADR-0216 D12):** `idx_tree_bytes`/`idx_slack_bytes` are
   L5 domains folded into `MemoryReport`, `INFO memory`, and the
   namespace budget comparison (`MAXMEMORY` counts index bytes).
@@ -184,7 +211,9 @@ Status column tracks arrival.
 - **The catalog flip (D7):** each cell flips its local entry
   `backfilling → ready` on observing `fleet_ready(slot, generation)` in
   MAINTAIN (`idx_fleet_candidates` → `set_catalog_state`); cell 0 alone
-  persists on its flip edge (the ADR-0216 D8 `was_ready` hint for S06).
+  makes it durable, by a readiness delta for each catalog-`ready` index
+  whose hint differs (`idx_ready_unconfirmed`; the ADR-0216 D8
+  `was_ready` hint for S06).
 - **Failure (D18):** eval overflow or tree-capacity exhaustion mid-walk
   degrades the index and **parks** the build (`BackfillPhase::Parked`) —
   no convergence, no publication; rebuild resets. Fault point
