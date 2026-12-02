@@ -330,18 +330,23 @@ fn judge_boot(trace: &Trace, disk: SimDisk, steps: usize, label: &str) -> Vec<St
             return found;
         }
     };
+    found.extend(judge_hint(&node, &meta, &format!("{label}: writer.hint_derived")));
+    found
+}
+
+/// Every slot of `node`'s board against the hint `meta` derives: at a
+/// record's rank among the live records, its generation if it is `Ready`.
+fn judge_hint(node: &Node, meta: &NsCatalog, label: &str) -> Vec<String> {
     let mut live: Vec<&IndexSpec> =
         meta.index.entries.iter().filter(|r| r.state != IndexState::Dropping).collect();
     live.sort_by_key(|r| r.id);
     let board = node.control.index_board();
+    let mut found = Vec::new();
     for slot in 0..INDEXES_PER_NODE_MAX {
         let want =
             live.get(slot).filter(|r| r.state == IndexState::Ready).map_or(0, |r| r.generation);
         if board.hint(slot) != want {
-            found.push(format!(
-                "{label}: writer.hint_derived: slot {slot} reads {}",
-                board.hint(slot)
-            ));
+            found.push(format!("{label}: slot {slot} reads {}, want {want}", board.hint(slot)));
         }
     }
     found
@@ -409,6 +414,11 @@ fn cut_run(trace: &Trace, cut: Cut, nth: u64, metas: &[NsCatalog]) -> Option<Vec
     let answered = node.control.persisted_epoch() > epoch;
     if answered != (cut == Cut::AfterAnswer) {
         found.push(format!("{label}: writer.ack_after_swap: the word moved: {answered}"));
+    }
+    // Before the answer the live hint is still the durable catalog's, the
+    // one before the cut acceptance (I8).
+    if cut != Cut::AfterAnswer {
+        found.extend(judge_hint(&node, &metas[at], &format!("{label}: writer.hint_durable")));
     }
     let Node { disk, .. } = node;
     disk.power_cut(nth);
