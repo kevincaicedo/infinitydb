@@ -273,7 +273,7 @@ impl Node {
                 matches!(token.answer(word), Answer::Accepted(_))
             }
             Step::Retire(pair) => {
-                let token = control.request_index_retire(pair);
+                let token = control.request_index_retire(&ticket, pair);
                 self.inbox.drain(&self.disk, Path::new(DIR))?;
                 matches!(token.answer(word), Answer::Accepted(_))
             }

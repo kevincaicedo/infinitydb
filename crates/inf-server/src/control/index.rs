@@ -161,9 +161,16 @@ impl ControlHandle {
         requested
     }
 
-    /// Asks the writer to retire the record of exactly `pair`.
+    /// Asks the writer to retire the record of exactly `pair`, under the
+    /// ticket `ticket` proves the program holds (ADR-0216 D3: every delta
+    /// under the ticket).
     #[must_use]
-    pub fn request_index_retire(&self, pair: IndexPair) -> Requested<IndexRetired> {
+    pub fn request_index_retire(
+        &self,
+        ticket: &DdlTicket,
+        pair: IndexPair,
+    ) -> Requested<IndexRetired> {
+        debug_assert!(std::ptr::eq(&*ticket.handle, self), "the ticket is this node's");
         let (slot, requested) = ddl::answer_slot(pair);
         self.send_index(IndexDelta::Retire(pair), slot);
         requested

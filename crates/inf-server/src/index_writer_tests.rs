@@ -393,7 +393,7 @@ impl Rig {
                 (drained, answered(token, word, |r| r.pair() == pair))
             }
             Decl::Retire(pair) => {
-                let token = control.request_index_retire(pair);
+                let token = control.request_index_retire(&ticket, pair);
                 let drained = self.inbox.drain(&self.fs, dir);
                 (drained, answered(token, word, |r| r.pair() == pair))
             }
@@ -727,7 +727,7 @@ fn a_verdict_is_answered_over_a_durable_payload() {
                     control.request_index_create(declaration(pair, ns, name), id, generation);
                 Ok(token)
             }
-            Decl::Retire(pair) => Err(Ok(control.request_index_retire(pair))),
+            Decl::Retire(pair) => Err(Ok(control.request_index_retire(&ticket, pair))),
             Decl::Rebuild(_) => Err(Err(control.request_index_rebuild(pair(1), generation))),
         };
         assert!(rig.inbox.drain(&rig.fs, Path::new(GONE)).is_err(), "the swap fails");
