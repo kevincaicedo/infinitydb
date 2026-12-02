@@ -1297,7 +1297,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
         // lane when the table holds it (ADR-0143 A1.5).
         None => {
             // command-predicate-allow: the fork, the pump's miss arm
-            let Some(row) = inf_wire::resolve_name(shared.table.get(), argv[0]) else {
+            let Some(row) = inf_wire::resolve_name(shared.table_index(), argv[0]) else {
                 return dispatch_mirror(
                     shared, key, owned, argv, origin, proto, id, db, conn_ns, pending,
                 );
