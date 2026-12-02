@@ -140,9 +140,11 @@ impl DdlTicket {
 
 impl ControlHandle {
     /// Asks the writer to declare `declaration` (ADR-0216 D3 step 3); the
-    /// token reads the answer. Its pair is the one `id` and `generation`
-    /// hold: the writer accepts only the counters' next pair, so a
-    /// declaration built from any other values is refused `NotNext`.
+    /// token reads the answer. The two reservations prove the program holds
+    /// the ticket and that neither counter is spent; they do not bind the
+    /// pair. The writer's `NotNext` is the one check of the pair: it
+    /// accepts only the counters' next, so a declaration built from other
+    /// values is refused.
     #[must_use]
     pub fn request_index_create(
         &self,
@@ -150,9 +152,11 @@ impl ControlHandle {
         id: IndexIdReservation<'_>,
         generation: IndexGenerationReservation<'_>,
     ) -> Requested<IndexDeclared> {
-        let IndexIdReservation { .. } = id;
-        let IndexGenerationReservation { .. } = generation;
-        let (slot, requested) = ddl::answer_slot(declaration.pair());
+        let IndexIdReservation { id, .. } = id;
+        let IndexGenerationReservation { generation, .. } = generation;
+        let pair = declaration.pair();
+        debug_assert_eq!((pair.id, pair.generation), (id, generation), "a pair not reserved");
+        let (slot, requested) = ddl::answer_slot(pair);
         self.send_index(IndexDelta::Create(declaration), slot);
         requested
     }

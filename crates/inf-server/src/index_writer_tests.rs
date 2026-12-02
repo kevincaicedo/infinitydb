@@ -381,8 +381,14 @@ impl Rig {
             Decl::Create { pair, ns, name } => {
                 let id = ticket.reserve_index_id().expect("an id is left");
                 let generation = ticket.reserve_index_generation().expect("a generation is left");
-                let token =
-                    control.request_index_create(declaration(pair, ns, name), id, generation);
+                let token = if (id.id(), generation.generation()) == (pair.id, pair.generation) {
+                    control.request_index_create(declaration(pair, ns, name), id, generation)
+                } else {
+                    // A pair no reservation names: the environment's.
+                    let (slot, token) = ddl::answer_slot(pair);
+                    control.send_index(IndexDelta::Create(declaration(pair, ns, name)), slot);
+                    token
+                };
                 let drained = self.inbox.drain(&self.fs, dir);
                 (drained, answered(token, word, |r| r.pair() == pair))
             }
