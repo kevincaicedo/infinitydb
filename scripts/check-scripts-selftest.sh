@@ -12922,6 +12922,17 @@ cp_edit "$root" crates/inf-wire/src/command/table.rs "            Forms::Subs { 
     "            _ => {}"
 expect_red_because "command-predicates: an admitted match with a wildcard arm" \
     "(a wildcard arm)" cp_run "$root"
+# An admitted match admits its arms' patterns alone: an arm's body or guard is code like any other.
+for plant in \
+    "body|            Forms::Plain(form) => { let _ = [SubId::Ql].contains(&form.sub); }" \
+    "guard|            Forms::Plain(form) if [SubId::Ql].contains(&form.sub) => {}"; do
+    root=$(cp_case "arm-${plant%%|*}" crates/inf-server/src/plane/scatter.rs '')
+    cp_edit "$root" crates/inf-wire/src/command/table.rs "            Forms::Plain(_) => {}
+            Forms::Subs { .. } => {}" "${plant#*|}
+            Forms::Subs { .. } => {}"
+    expect_red_because "command-predicates: an id list in an admitted match's arm ${plant%%|*}" \
+        "check_rows: 1 table id path(s), TABLE_DATA holds None" cp_run "$root"
+done
 root=$(cp_case marked crates/inf-server/src/plane/scatter.rs 'fn marked(id: SubId) -> u8 {
     // command-predicate-allow: a lane
     if let SubId::Ql = id { 1 } else { 0 }

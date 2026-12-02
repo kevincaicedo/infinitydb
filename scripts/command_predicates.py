@@ -376,17 +376,26 @@ def space_of(text, tables):
 
 
 def arm_patterns(masked, open_brace, close_brace, close_of):
-    """The patterns of a match's arms: the text before each top-level `=>`. A nested group is
-    skipped whole; an arm's body ends at its comma, or after a block that no `else`, method
-    call, `?` or operator continues."""
-    pats, i = [], open_brace + 1
+    """The patterns of a match's arms: the text before each top-level `=>`, a guard included."""
+    return [masked[s:e].strip().lstrip(",").strip()
+            for s, _, e in arm_spans(masked, open_brace, close_brace, close_of)]
+
+
+def arm_spans(masked, open_brace, close_brace, close_of):
+    """Each arm's (start, guard, arrow): its pattern is [start, guard), its guard [guard, arrow).
+    A nested group is skipped whole; an arm's body ends at its comma, or after a block that no
+    `else`, method call, `?` or operator continues."""
+    spans, i = [], open_brace + 1
     while i < close_brace:
-        start = i
+        start, guard = i, None
         while i < close_brace and not masked.startswith("=>", i):
+            if guard is None and re.match(r"\bif\b", masked[i:i + 3]) and \
+                    not re.match(r"\w", masked[i - 1]):
+                guard = i
             i = close_of.get(i, close_brace) + 1 if masked[i] in "([{" else i + 1
         if i >= close_brace:
             break
-        pats.append(masked[start:i].strip().lstrip(",").strip())
+        spans.append((start, i if guard is None else guard, i))
         i += 2
         while i < close_brace:
             ch = masked[i]
@@ -406,7 +415,7 @@ def arm_patterns(masked, open_brace, close_brace, close_of):
                 continue
             i = k + 1 if masked.startswith(",", k) else k
             break
-    return pats
+    return spans
 
 
 def shapes(src, names_upper):
@@ -568,15 +577,6 @@ def path_enums(src, tables):
     return ["CommandId"] + [e for e in PATH_ENUMS[1:] if e in tables]
 
 
-def enclosing(src, pos, opener):
-    """The innermost `opener` bracket holding `pos`: (open, close), or None."""
-    best = None
-    for o, c in src.close_of.items():
-        if o < pos < c and src.masked[o] == opener and (best is None or o > best[0]):
-            best = (o, c)
-    return best
-
-
 def row_literal(src, pos):
     """A table id in the table's own row literals: a `static` or `const` item of a row type."""
     if src.path != TABLE_FILE:
@@ -589,16 +589,20 @@ def row_literal(src, pos):
 
 
 def in_admitted_match(src, pos):
-    """The path is a pattern or arm of a `match` an ADMITTED row names (S7 holds it there)."""
-    key, _ = src.scope(pos)
-    if not any(a[0] == src.path and a[1] == key for a in ADMITTED):
+    """The path is in an arm's pattern, its guard left out, of a `match` in a function an
+    ADMITTED row names (S7 holds the match there). An arm's body and guard are code like any
+    other: a list or a comparison written there is a site."""
+    key, fn = src.scope(pos)
+    if fn is None or not any(a[0] == src.path and a[1] == key for a in ADMITTED):
         return False
-    brace = enclosing(src, pos, "{")
-    while brace is not None:
-        head = src.masked[max(0, brace[0] - 200):brace[0]]
-        if re.search(r"\bmatch\b[^{};]*$", head):
+    begin, end, _ = fn
+    for m in re.finditer(r"\bmatch\b", src.masked[begin:end]):
+        ch, at = first_of(src.masked, begin + m.end(), "{;")
+        if ch != "{":
+            continue
+        spans = arm_spans(src.masked, at, src.close_of.get(at, end), src.close_of)
+        if any(start <= pos < pattern_end for start, pattern_end, _ in spans):
             return True
-        brace = enclosing(src, brace[0], "{")
     return False
 
 
