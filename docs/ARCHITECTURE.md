@@ -697,16 +697,38 @@ probe, then a compare of the length and of the bytes with only the letters'
 case ignored, so only a registry name resolves. A collision in the hash fails
 the build.
 
-The table is the single source of truth: routing reads the key specification
-to find the owner, the executor reads the flags, `COMMAND` renders the table,
-and the compatibility matrix is generated from it. There is no second
-dispatcher and no hand-kept list of "commands that do X".
+The registry is the source of truth for its 91 commands: routing reads the
+key specification to find the owner, the executor reads the flags, `COMMAND`
+renders the table, and the compatibility matrix is generated from it.
 
-Execution follows one order for every command: look up, reject internal
-commands from clients, check arity, check the namespace is available, apply
-the out-of-memory check to `DENYOOM` commands, apply the RESP2 subscriber
-restriction, then execute against the selected store. Writes then refresh
-the cell's memory-pressure flag.
+Execution follows one order for every registry command: look up, reject
+internal commands from clients, check arity, check the namespace is
+available, apply the out-of-memory check to `DENYOOM` commands, apply the
+RESP2 subscriber restriction, then execute against the selected store.
+Writes then refresh the cell's memory-pressure flag.
+
+**The command table.** A new command is a row of the command table
+(`inf-wire`'s `command/table.rs`), never a registry row: the registry is
+closed at 91 rows by a `const` assertion, and a table command is a
+`TableId`, which no registry lane can be handed. A row declares its forms:
+a plain form, sub-rows named by `argv[1]`, or both; every column a guard,
+router or handler reads (flags, the unavailable-namespace and
+subscriber-mode answers, the placement) is a form's. The fork is the
+registry lookup's miss arm, at the inline lane's routing question and at
+the pump: a name the registry misses and the table holds always runs on the
+pump, in its pipeline position. There, `resolve` settles the internal
+fence, the form and its arity; the origin's guards check the loading node,
+the unavailable namespace and the RESP2 subscriber, in that order; the form
+is placed; the owner's guard refuses a namespace dropped since; and one
+`match` on the form's `SubId` runs its handler. Each half's order is
+written once (`plane/guards.rs`).
+
+Until the 91 migrate to the table, the node has two dispatchers: the
+registry's lanes serve the 91 and nothing else, the table lane every other
+command. A product test holds the guard halves to the registry lanes'
+answers, and `scripts/check-command-predicates.sh` keeps the registry's
+lists and matches from growing. The deviation expires when the migration
+completes, an event with no date (ADR-0143 A1.5).
 
 ## Storage inside a cell
 
