@@ -22,10 +22,7 @@
 
 use core::fmt;
 
-use super::{
-    Bucket, COMMANDS, CmdFlags, MAX_NAME_LEN, arity_admits, bucket_of, fold_for_hash, load_raw,
-    pack_folded,
-};
+use super::{Bucket, COMMANDS, CmdFlags, MAX_NAME_LEN, bucket_of, fold_for_hash, pack_folded};
 use crate::limits::{ECHO_BYTES_MAX, SUB_NAME_LEN_MAX, SUB_ROWS_MAX};
 use crate::writer::RespWriter;
 
@@ -143,6 +140,16 @@ impl Forms {
             }
         }
     }
+}
+
+/// The Redis arity convention, for a form: an arity of 0 or more admits that
+/// argc alone, a negative one its magnitude and every argc above it. The
+/// legacy registry's `arity_ok` keeps its own body, so no legacy caller's
+/// code moves with the table (ADR-0143 A1.5).
+#[inline(always)]
+const fn arity_admits(arity: i8, argc: usize) -> bool {
+    let least = arity.unsigned_abs() as usize;
+    if arity >= 0 { argc == least } else { argc >= least }
 }
 
 /// The refusals of a sub-row list: its count, each name and each arity.
@@ -288,6 +295,40 @@ impl<const BUCKETS: usize> RowIndex<BUCKETS> {
         let raw = load_raw(name);
         self.buckets[bucket_of(fold_for_hash(raw, len), Self::BITS)].resolve(raw, len)
     }
+}
+
+/// [`pack_raw`](super::pack_raw) of an input of 1 to `MAX_NAME_LEN` bytes,
+/// at run time: the legacy `lookup`'s load, which keeps its own body so no
+/// legacy caller's code moves with the table (ADR-0143 A1.5).
+#[inline(always)]
+fn load_raw(name: &[u8]) -> [u64; 2] {
+    let mut padded = [0u8; 16];
+    // Fixed-length arms: each lowers to plain register loads. A
+    // runtime-length `copy_from_slice` lowered to a memcpy call that
+    // dominated the whole probe (measured on Raptor Lake, see the wire
+    // bench artifact).
+    match name.len() {
+        1 => padded[..1].copy_from_slice(name),
+        2 => padded[..2].copy_from_slice(name),
+        3 => padded[..3].copy_from_slice(name),
+        4 => padded[..4].copy_from_slice(name),
+        5 => padded[..5].copy_from_slice(name),
+        6 => padded[..6].copy_from_slice(name),
+        7 => padded[..7].copy_from_slice(name),
+        8 => padded[..8].copy_from_slice(name),
+        9 => padded[..9].copy_from_slice(name),
+        10 => padded[..10].copy_from_slice(name),
+        11 => padded[..11].copy_from_slice(name),
+        12 => padded[..12].copy_from_slice(name),
+        13 => padded[..13].copy_from_slice(name),
+        14 => padded[..14].copy_from_slice(name),
+        15 => padded[..15].copy_from_slice(name),
+        _ => padded.copy_from_slice(name),
+    }
+    [
+        u64::from_le_bytes(padded[..8].try_into().expect("8 bytes")),
+        u64::from_le_bytes(padded[8..].try_into().expect("8 bytes")),
+    ]
 }
 
 /// The table. Empty until `INF.IDX` and `INF.QL` enter with their handlers.

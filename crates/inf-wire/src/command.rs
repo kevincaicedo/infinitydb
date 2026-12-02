@@ -541,21 +541,12 @@ pub fn lookup(name: &[u8]) -> Option<&'static CommandMeta> {
     if len == 0 || len > MAX_NAME_LEN {
         return None;
     }
-    let raw = load_raw(name);
-    // Nothing else that shares a name's hash words — a longer spelling whose
-    // added bytes fold away, a non-letter one bit 5 off — resolves.
-    TABLE[hash_words(fold_for_hash(raw, len))].resolve(raw, len)
-}
-
-/// [`pack_raw`] of an input of 1 to `MAX_NAME_LEN` bytes, at run time.
-#[inline(always)]
-fn load_raw(name: &[u8]) -> [u64; 2] {
     let mut padded = [0u8; 16];
     // Fixed-length arms: each lowers to plain register loads. A
     // runtime-length `copy_from_slice` lowered to a memcpy call that
     // dominated the whole probe (measured on Raptor Lake, see the wire
     // bench artifact).
-    match name.len() {
+    match len {
         1 => padded[..1].copy_from_slice(name),
         2 => padded[..2].copy_from_slice(name),
         3 => padded[..3].copy_from_slice(name),
@@ -573,10 +564,13 @@ fn load_raw(name: &[u8]) -> [u64; 2] {
         15 => padded[..15].copy_from_slice(name),
         _ => padded.copy_from_slice(name),
     }
-    [
+    let raw = [
         u64::from_le_bytes(padded[..8].try_into().expect("8 bytes")),
         u64::from_le_bytes(padded[8..].try_into().expect("8 bytes")),
-    ]
+    ];
+    // Nothing else that shares a name's hash words — a longer spelling whose
+    // added bytes fold away, a non-letter one bit 5 off — resolves.
+    TABLE[hash_words(fold_for_hash(raw, len))].resolve(raw, len)
 }
 
 // ---- Key extraction ----------------------------------------------------------
@@ -693,16 +687,11 @@ pub fn extract_keys<'v, 'a>(meta: &CommandMeta, argv: &'v ArgvRef<'a>) -> KeyIte
 /// Arity check per the Redis convention. `argc` includes the command name.
 #[inline]
 pub fn arity_ok(meta: &CommandMeta, argc: usize) -> bool {
-    arity_admits(meta.arity, argc)
-}
-
-/// The convention itself, for a registry row or a table row's form: an
-/// arity of 0 or more admits that argc alone, a negative one its magnitude
-/// and every argc above it.
-#[inline(always)]
-const fn arity_admits(arity: i8, argc: usize) -> bool {
-    let least = arity.unsigned_abs() as usize;
-    if arity >= 0 { argc == least } else { argc >= least }
+    if meta.arity >= 0 {
+        argc == meta.arity as usize
+    } else {
+        argc >= meta.arity.unsigned_abs() as usize
+    }
 }
 
 #[allow(clippy::disallowed_types, reason = "test-only: std containers in test code (ADR-0163 D2)")]
