@@ -80,7 +80,7 @@ pub use index_key::{
 pub use index_maint::IndexBracket;
 pub use index_maint::{
     BRACKET_ENTRY_CAP, IDX_MAINT_RULES, IDX_MAINT_RULES_VERSION, IdxCounters, IdxMaintRefusal,
-    MaintMode, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,
+    MaintMode, RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,
 };
 #[cfg(feature = "doc")]
 pub use index_registry::validate_index_program;

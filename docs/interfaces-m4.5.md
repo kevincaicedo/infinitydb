@@ -136,9 +136,21 @@ Status column tracks arrival.
   begin noted, diffs and applies. **A bracket ends only in its commit-half
   — there is no abort**; the `COPY` mini-brackets commit on every
   outcome. The token is affine, so `exit`, run on every path out of the
-  span, finds a mark no commit cleared: that bracket is lost, and the
-  indexes it took part in degrade (`idx_bracket_lost`); the next begin on
-  the store is the backstop for an exit that did not look. Attachment rows
+  span, finds a mark no commit cleared: that bracket is lost
+  (`idx_bracket_lost`), and the next begin on the store is the backstop
+  for an exit that did not look. **The lost path closes, it never
+  degrades**: each index the bracket took part in raises its serving veto
+  (reads and writes stop; a walk in flight parks at its next tick) and its
+  window, `lost_rebuild`, opens (`idx_lost_bracket_rebuilding`, a gauge);
+  where the catalog reads `Ready` the exit asks for the node-wide rebuild
+  (a new generation; nothing runs the request before the `REBUILD`
+  program exists). The rebuild's apply resets the tree and lowers the
+  veto; the window closes only where the walk it starts ends. While it is
+  open, a `begin` whose bracket meets the index (every closed index but
+  those the path prune proves untouched) is refused before anything is
+  evaluated (`idx_window_refused`): `TRYAGAIN index capacity in use`
+  while its walk runs, `ERR index limit reached` while it is parked or its
+  rebuild cannot run yet. Attachment rows
   (D3, A1.1), each holding the guard: the two named-ns plane sites, and
   `with_index_bracket` for every numbered-db write entry (the inline lane,
   the parse stage, the owned funnel), by an RAII value taken before
@@ -158,11 +170,13 @@ Status column tracks arrival.
   - a hash in the write set whose key is not is an alias: hooked, and
     counted (`idx_cover_alias`).
 - **Failure contract:** typed pre-half refusals
-  (`IdxMaintRefusal::{Reserve, EntryFlood, NoBracket}`; fault points
+  (`IdxMaintRefusal::{Reserve, EntryFlood, NoBracket,
+  RebuildWindowWalking, RebuildWindowStopped}`; fault points
   `idx_reserve_refuse`, `idx_scratch_refuse`), each answered before any
   effect in its class (ADR-0172): `EntryFlood` as `ERR index limit
   reached`, `Reserve` as `OOM index reservation refused`, `NoBracket` as
-  `ERR index bracket limit reached`. `EntryFlood` covers the
+  `ERR index bracket limit reached`, the window's two as `TRYAGAIN index
+  capacity in use` and `ERR index limit reached`. `EntryFlood` covers the
   entry cap, the match cap and `BRACKET_KEY_BYTES_MAX` (32 MiB of encoded
   keys per phase). Every bracket and death-hook scratch growth is
   `try_reserve`. Post-half failures — a flooding or growing post-image,

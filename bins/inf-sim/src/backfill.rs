@@ -853,8 +853,11 @@ fn census_leg(
     };
     let mut before = db0_against_truth(node, scenario.cells, clock.now(), "before", report);
     for entry in [Entry::Inline, Entry::ParseStage, Entry::Owned] {
-        let Some(staged) = census.entry(node, entry, report) else { return };
+        let answered = census.entry(node, entry, report);
         let name = entry.name();
+        let context = format!("{name}-entry");
+        no_bracket_lost(node, scenario.cells, &context, report);
+        let Some(staged) = answered else { return };
         let expected = if entry == Entry::ParseStage { 3 } else { 0 };
         if staged != expected {
             report.violations.push(format!(
@@ -862,7 +865,6 @@ fn census_leg(
                  not {expected}"
             ));
         }
-        let context = format!("{name}-entry");
         let after = db0_against_truth(node, scenario.cells, clock.now(), &context, report);
         if after != before + 2 {
             report.violations.push(format!(
@@ -871,6 +873,21 @@ fn census_leg(
             ));
         }
         before = after;
+    }
+}
+
+/// A bracket whose commit never ran is a defect of the plane, never of the
+/// input (ADR-0139 A1.1): its guard's exit closes the indexes it took part in,
+/// so the leg's next write that meets one is refused. Every cell's count of
+/// them stays 0, read after each entry whatever its commands answered.
+fn no_bracket_lost(node: &Node, cells: u16, context: &str, report: &mut BackfillReport) {
+    for cell in 0..usize::from(cells) {
+        let lost = node.plane(cell).keyspace().idx_counters_total().bracket_lost;
+        if lost != 0 {
+            report
+                .violations
+                .push(format!("census leg: {context}: cell {cell} lost {lost} index brackets"));
+        }
     }
 }
 

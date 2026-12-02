@@ -83,6 +83,29 @@ pub enum IdxMaintRefusal {
     /// A begin while the cell's guard is held: one bracket a cell at a
     /// time (ADR-0139 A1.1). A defect of the plane, never of the input.
     NoBracket,
+    /// The bracket meets an index a lost bracket closed, and that index's
+    /// rebuild walks by itself: retrying succeeds once the walk ends on this
+    /// cell (ADR-0139 A1.4's fifth row).
+    RebuildWindowWalking,
+    /// The same, where the rebuild cannot walk by itself: its walk is parked,
+    /// or its rebuild is asked with no program yet to run it. Retrying cannot
+    /// succeed until a rebuild runs (A1.4's sixth row).
+    RebuildWindowStopped,
+}
+
+/// The rebuild a lost bracket asks for one index on this cell (ADR-0139
+/// A1.1 step 3; ADR-0216 D6). Apart from the window: the rebuild's apply
+/// clears the request, and the end of the walk it starts clears the window.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RebuildRequest {
+    /// Nothing is asked.
+    None,
+    /// A loss closed the index here; whether it asks is the catalog's to
+    /// say, which the keyspace reads at the same guard's exit.
+    Owed,
+    /// The catalog read `Ready` at the loss: the node-wide `Rebuild` delta
+    /// (a new generation) is asked for, every cell re-walking.
+    Asked,
 }
 
 /// Assertion strictness for one maintenance pass (ADR-0072 D5: op
@@ -183,6 +206,11 @@ pub struct IdxCounters {
     /// Brackets whose scope ended with their mark still set: no commit ran,
     /// and the indexes they took part in closed (ADR-0139 A1.1).
     pub bracket_lost: u64,
+    /// A gauge, not a count: indexes a lost bracket closed that no walk begun
+    /// after the loss has ended yet (ADR-0139 A1.1's window).
+    pub lost_rebuilding: u64,
+    /// Brackets refused at `begin` because they met a closed index.
+    pub window_refused: u64,
 }
 
 impl IdxCounters {
@@ -204,6 +232,8 @@ impl IdxCounters {
         self.gate_forget += other.gate_forget;
         self.prune_void += other.prune_void;
         self.bracket_lost += other.bracket_lost;
+        self.lost_rebuilding += other.lost_rebuilding;
+        self.window_refused += other.window_refused;
     }
 
     #[cfg(feature = "doc")]
@@ -229,7 +259,7 @@ mod imp {
     use inf_foundation::{KeyHasher, fault};
 
     use super::{
-        BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode,
+        BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, RebuildRequest,
         SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX,
     };
     use crate::doc;
@@ -267,6 +297,12 @@ mod imp {
         /// restart clear it). Scopes the `Strict` found/fresh asserts —
         /// during backfill, misses are legal by design.
         pub(crate) converged: bool,
+        /// Closed by a lost bracket (ADR-0139 A1.1): set by the lost path,
+        /// cleared only where a walk begun after the loss ends. While set, a
+        /// bracket that meets the index is refused at `begin`. Volatile.
+        lost_rebuild: bool,
+        /// The rebuild the loss asks for; the rebuild's apply clears it.
+        rebuild: RebuildRequest,
         pub(crate) counters: IdxCounters,
     }
 
@@ -276,6 +312,38 @@ mod imp {
                 self.degraded = true;
                 self.counters.degraded_trips += 1;
             }
+        }
+
+        /// The lost path's first step for this index (ADR-0139 A1.1): the
+        /// serving veto rises, so nothing that may be stale is served and a
+        /// walk in flight parks at its next tick, and the window opens. Not a
+        /// degrade: no live command degrades an index (`degraded_trips`
+        /// stays). The rebuild it asks for waits on the catalog.
+        fn close_lost(&mut self) {
+            // The plant: a walk the loss found keeps walking, so its end
+            // reopens an index whose tree may be stale.
+            if self.converged || !cfg!(inf_canary_parked_reopens) {
+                self.degraded = true;
+            }
+            self.lost_rebuild = true;
+            self.rebuild = RebuildRequest::Owed;
+        }
+
+        /// Whether a bracket that meets this closed index waits on a walk
+        /// that runs by itself: the veto is down only once the rebuild's apply
+        /// reset the tree and its job walks. Up, the walk is parked, or the
+        /// rebuild is asked with no program yet to run it (ADR-0139 A1.4).
+        fn window_refusal(&self) -> IdxMaintRefusal {
+            if self.degraded {
+                IdxMaintRefusal::RebuildWindowStopped
+            } else {
+                IdxMaintRefusal::RebuildWindowWalking
+            }
+        }
+
+        /// The counters with the window's gauge read now.
+        fn counters_now(&self) -> IdxCounters {
+            IdxCounters { lost_rebuilding: u64::from(self.lost_rebuild), ..self.counters }
         }
 
         /// The one way a site empties an index's tree: in place, and nothing
@@ -759,6 +827,9 @@ mod imp {
         cell: CellTrees,
         /// This store entered the cell's guard and has not exited it.
         guard_entered: bool,
+        /// Bit `ord` set ⇔ `entries[ord].lost_rebuild`, derived: the window's
+        /// fast path at `begin` is one branch on it.
+        lost: u64,
     }
 
     impl CellIndexes {
@@ -885,6 +956,8 @@ mod imp {
                 tree: MarkedTree::new(tree, self.entries.len(), marks),
                 degraded: false,
                 converged: false,
+                lost_rebuild: false,
+                rebuild: RebuildRequest::None,
                 counters: IdxCounters::default(),
             });
             self.active = true;
@@ -897,6 +970,18 @@ mod imp {
                 entry.tree.move_to(ord);
             }
             self.active = !self.entries.is_empty();
+            self.refresh_lost();
+        }
+
+        /// Recomputes the window's mask from the entries' own facts.
+        fn refresh_lost(&mut self) {
+            let mut mask = 0u64;
+            for (ord, entry) in self.entries.iter().enumerate() {
+                if entry.lost_rebuild {
+                    mask |= 1 << ord;
+                }
+            }
+            self.lost = mask;
         }
 
         /// The marked trees' ordinals.
@@ -933,7 +1018,9 @@ mod imp {
         }
 
         /// Rebuild on this cell (generation already bumped by the
-        /// catalog): fresh tree, degradation and convergence cleared.
+        /// catalog): fresh tree, the veto, convergence and the rebuild
+        /// request cleared. The window stays: a lost bracket's index reopens
+        /// only where the walk this starts ends (ADR-0216 D3, D6).
         pub(crate) fn reset_tree(
             &mut self,
             id: IndexId,
@@ -943,17 +1030,60 @@ mod imp {
             if let Some(entry) = self.entry_mut(id) {
                 debug_assert!(new_generation > entry.generation, "rebuild bumps the generation");
                 entry.generation = new_generation;
-                entry.empty(issuer);
+                // The plant: a closed index's rebuild keeps the tree the loss
+                // left stale, so the walk's inserts land beside its entries.
+                if !entry.lost_rebuild || !cfg!(inf_canary_rebuild_keeps_tree) {
+                    entry.empty(issuer);
+                }
                 entry.degraded = false;
                 entry.converged = false;
+                entry.rebuild = RebuildRequest::None;
             }
         }
 
-        /// S05 flips this when the cell's backfill completes; the
-        /// `Strict` found/fresh asserts apply only past it.
+        /// The sidecar's commit and tests set this; a walk's end goes through
+        /// [`walk_ended`](Self::walk_ended). The `Strict` found/fresh
+        /// asserts apply only past it.
         pub(crate) fn set_converged(&mut self, id: IndexId, converged: bool) {
             if let Some(entry) = self.entry_mut(id) {
                 entry.converged = converged;
+            }
+        }
+
+        /// This cell's walk of `id` ended (ADR-0216 D7): the tree is
+        /// converged, and a window a lost bracket opened closes. The walk that
+        /// ends began after the last loss, since a loss's veto parks a walk in
+        /// flight before its next slice (ADR-0139 A1.1 step 4).
+        pub(crate) fn walk_ended(&mut self, id: IndexId) {
+            if let Some(entry) = self.entry_mut(id) {
+                debug_assert!(!entry.degraded, "a vetoed walk parks; it never ends");
+                entry.converged = true;
+                entry.lost_rebuild = false;
+            }
+            self.refresh_lost();
+        }
+
+        /// The rebuild a lost bracket asked for `id`.
+        pub(crate) fn rebuild_request(&self, id: IndexId) -> Option<RebuildRequest> {
+            self.entries.iter().find(|e| e.id == id).map(|e| e.rebuild)
+        }
+
+        /// Settles each request a loss left owed, by the catalog's state at
+        /// that loss (ADR-0139 A1.1 step 3): an index `Ready` there asks for
+        /// the node-wide rebuild; any other asks nothing, since a walk in
+        /// flight parks under the veto, and `rebuild` takes only `Ready`.
+        pub(crate) fn settle_rebuild_requests(&mut self, catalog_ready: impl Fn(IndexId) -> bool) {
+            if self.lost == 0 {
+                return;
+            }
+            for entry in &mut self.entries {
+                if entry.rebuild == RebuildRequest::Owed {
+                    entry.rebuild = if catalog_ready(entry.id) {
+                        RebuildRequest::Asked
+                    } else {
+                        RebuildRequest::None
+                    };
+                }
             }
         }
 
@@ -1041,13 +1171,13 @@ mod imp {
         }
 
         pub(crate) fn counters(&self, id: IndexId) -> Option<IdxCounters> {
-            self.entries.iter().find(|e| e.id == id).map(|e| e.counters)
+            self.entries.iter().find(|e| e.id == id).map(AttachedIndex::counters_now)
         }
 
         pub(crate) fn counters_fold(&self) -> IdxCounters {
             let mut total = self.store_counters;
             for entry in &self.entries {
-                total.absorb(&entry.counters);
+                total.absorb(&entry.counters_now());
             }
             total
         }
@@ -1084,7 +1214,9 @@ mod imp {
         /// not run, lost here, before any other command runs on the cell.
         fn exit(&mut self) {
             debug_assert!(self.guard_entered, "a guard's exit without its enter");
-            if self.scratch.open {
+            // The plant: the exit does not look, and the loss waits for the
+            // store's next begin, the backstop.
+            if self.scratch.open && !cfg!(inf_canary_guard_exit_misses) {
                 self.lose_bracket();
             }
             self.guard_entered = false;
@@ -1101,16 +1233,56 @@ mod imp {
             self.clear_scratch();
         }
 
-        /// A bracket that ended without its commit: the entries of the keys it
-        /// noted may be stale in every index it took part in (D12's set,
-        /// widened by a death of a noted key), so each of them degrades and
-        /// serves nothing that may be stale; the scratch is discarded and the
-        /// mark cleared.
+        /// A bracket that ended without its commit (ADR-0139 A1.1's lost
+        /// path): the entries of the keys it noted may be stale in every index
+        /// it took part in (D12's set, widened by a death of a noted key), so
+        /// each closes here for reads and writes and its rebuild is owed; the
+        /// scratch is discarded and the mark cleared. Nothing degrades.
         fn lose_bracket(&mut self) {
             debug_assert!(self.scratch.open, "only an open bracket is lost");
             self.store_counters.bracket_lost += 1;
-            self.degrade_participating();
+            let mask = self.scratch.participating;
+            for (ord, entry) in self.entries.iter_mut().enumerate() {
+                if mask & (1 << ord) != 0 {
+                    entry.close_lost();
+                }
+            }
+            self.refresh_lost();
             self.clear_scratch();
+        }
+
+        /// The window at `begin` (ADR-0139 A1.1 step 4): a bracket that meets
+        /// an index a loss closed is refused before anything is evaluated. It
+        /// meets every closed index but those its prune proves untouched
+        /// (`pruned`: the single-key path mutation of a live document, D6);
+        /// one that meets none opens as usual. A stopped index among those it
+        /// meets makes the refusal stopped: retrying waits on it too.
+        fn window(&mut self, pruned: Option<&PathProgram>) -> Result<(), IdxMaintRefusal> {
+            if self.lost == 0 {
+                return Ok(());
+            }
+            let mut refusal = None;
+            for (ord, entry) in self.entries.iter().enumerate() {
+                if self.lost & (1 << ord) == 0 {
+                    continue;
+                }
+                // The plant: the window refuses the whole store.
+                let untouched = !cfg!(inf_canary_window_refuses_store)
+                    && pruned.is_some_and(|path| programs_disjoint(path, &entry.program));
+                if untouched {
+                    continue;
+                }
+                if refusal != Some(IdxMaintRefusal::RebuildWindowStopped) {
+                    refusal = Some(entry.window_refusal());
+                }
+            }
+            match refusal {
+                None => Ok(()),
+                Some(refusal) => {
+                    self.store_counters.window_refused += 1;
+                    Err(refusal)
+                }
+            }
         }
 
         fn clear_scratch(&mut self) {
@@ -1815,6 +1987,7 @@ mod imp {
                 _ => None,
             };
             if prune_path.is_none() {
+                self.idx.window(None)?;
                 self.idx.set_participating();
             }
             for key in keys {
@@ -1823,7 +1996,9 @@ mod imp {
                 let noted = idx.scratch.note_write_key(hash, key)?;
                 let root = peek_doc_root(arena, index, docs, key, hash);
                 if let Some(path) = prune_path {
-                    if root.is_some() {
+                    let pruned = root.is_some().then_some(path);
+                    idx.window(pruned)?;
+                    if let Some(path) = pruned {
                         idx.set_prune_mask(path);
                     }
                     idx.set_participating();

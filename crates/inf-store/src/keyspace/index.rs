@@ -156,11 +156,37 @@ impl Keyspace {
     }
 
     /// The guard's exit for `ns`'s span: a bracket whose commit did not run
-    /// is lost here, before any other command runs on the cell.
+    /// is lost here, before any other command runs on the cell. Each index it
+    /// closed asks for the node-wide rebuild if the catalog reads `Ready`
+    /// (ADR-0139 A1.1 step 3), the catalog being the keyspace's to read.
     #[cfg(feature = "doc")]
     pub fn idx_bracket_exit(&mut self, ns: NsId) {
+        let Keyspace { dbs, named_stores, indexes, .. } = self;
+        let store = if ns.0 < FIRST_NAMED_NS_ID {
+            dbs.get_mut(ns.0 as usize).and_then(|s| s.as_deref_mut())
+        } else {
+            named_stores.iter_mut().find(|e| e.id == ns).map(|e| e.store.as_mut())
+        };
+        let Some(store) = store else { return };
+        store.idx_bracket_exit();
+        let ready = |id| indexes.get_by_id(id).is_some_and(|spec| spec.state == IndexState::Ready);
+        store.idx.settle_rebuild_requests(ready);
+    }
+
+    /// The rebuild a lost bracket asked for `(ns, id)` on this cell (ADR-0139
+    /// A1.1 step 3); M4.5-S10's program runs it. `None` until the store
+    /// materializes or when undeclared.
+    #[cfg(feature = "doc")]
+    pub fn idx_rebuild_request(&self, ns: NsId, id: IndexId) -> Option<crate::RebuildRequest> {
+        self.existing_store(ns).and_then(|s| s.idx.rebuild_request(id))
+    }
+
+    /// This cell's walk of `(ns, id)` ended: converged, and a lost bracket's
+    /// window closes (ADR-0139 A1.1 step 4).
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_walk_ended(&mut self, ns: NsId, id: IndexId) {
         if let Some(store) = self.existing_store_mut(ns) {
-            store.idx_bracket_exit();
+            store.idx.walk_ended(id);
         }
     }
 

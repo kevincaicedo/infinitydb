@@ -1381,7 +1381,8 @@ ordered_rows=(
   # state mirror insert, and a command run after Closed puts the closed client back.
   "inf_canary_command_registers_client m0-capacity ghost-client-row --close-leg registry-reset"
   # A numbered-db bracket ends only in its commit (ADR-0139 A1.1). Planted, the plane drops the token
-  # instead, and the census leg's tree misses the document the inline lane wrote.
+  # instead: its guard's exit closes the index, the leg's next write is refused, and the census leg
+  # counts the lost bracket after the inline entry.
   "inf_canary_commit_forgotten m45-backfill inline-entry:"
   # ADR-0156 D1: a file a landed swap retired keeps its owner until its
   # unlink answers. Planted, the commit drops the owner, and the life after
@@ -1544,6 +1545,9 @@ ordered_rows=(
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and
   # the class refuses it there.
   "inf_canary_gated_pump_extra m0-smoke gated-tasks-full-at-assembly"
+  # A lost index bracket closes its indexes at its guard's exit, before any other begin (ADR-0139
+  # A1.1). Planted, the exit does not look, and the loss waits for the store's next begin.
+  "inf_canary_guard_exit_misses crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the guard's exit closed"
   # A subscriber counts as a receiver until the server reads its end of stream (ADR-0196 A1.2).
   # Planted, an end of stream does not end the count, so a half-closed one is counted.
   "inf_canary_half_closed_counted crate-test inf-server lib half_closed_subscriber_not_counted count-after-eof"
@@ -1734,6 +1738,9 @@ ordered_rows=(
   # reads its queue empty with nothing pending (ADR-0177 D2). Planted, PARSE queues the command
   # and wakes nothing, so a deferred command's client waits for a reply no task makes.
   "inf_canary_parked_pump_not_woken m0-adversarial STALL --cells 4"
+  # A loss found during a walk raises the veto, which parks the walk, so no walk a loss
+  # interrupted ever ends (ADR-0139 A1.1). Planted, the walk keeps going and its end reopens.
+  "inf_canary_parked_reopens crate-test inf-store test:index_prospect a_loss_during_a_first_walk_parks_it_and_the_index_stays_closed the veto parked the walk"
   # A reply PARSE writes itself (-LOADING, a protocol error) leaves after every reply the
   # connection owed before it: the route queues it behind them. Planted, it is written into out
   # whatever the route, ahead of the owed replies: the plane test and the DST leg.
@@ -1861,6 +1868,9 @@ ordered_rows=(
   # The end of stream ends the receive (ADR-0196 A1.3). Planted, the end-of-stream arm re-arms
   # the half-closed slot, and the net refuses an arm after its EOF.
   "inf_canary_rearm_after_eof m0-capacity recv-armed-after-eof --close-leg half-close"
+  # A closed index's rebuild truncates its tree, so the walk begun after the loss leaves the
+  # model (ADR-0139 A1.1). Planted, the rebuild keeps the tree the loss left stale.
+  "inf_canary_rebuild_keeps_tree crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the walk begun after the loss left the model"
   # ADR-0156 D3: a dropped namespace's receipt waits for every job's result. Planted, the
   # terminal step ignores the jobs out: with the worker held, the cell test's MAINTAIN
   # publishes the receipt with jobs out, and the simulator's successor CREATE is accepted while
@@ -2117,6 +2127,9 @@ ordered_rows=(
   # A fan past its units settles its oldest leg and keeps its outcome (ADR-0177 D4). Planted, the
   # outcome settled is lost, in the window that folds and the one that keeps it.
   "inf_canary_window_drops_settled crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 31 GETs and CHANNELS behind 31 GETs"
+  # The window refuses a bracket that meets a closed index, and admits one its prune keeps off
+  # (ADR-0139 A1.1). Planted, the window refuses the whole store.
+  "inf_canary_window_refuses_store crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the prune keeps off"
   # It settles with legs out behind it, which it keeps. Planted, they are lost.
   "inf_canary_window_settle_drops_younger crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 30 GETs and CHANNELS behind 30 GETs"
   # A word resolves its slot by the generation bits it carries, the low bits of the occupant's

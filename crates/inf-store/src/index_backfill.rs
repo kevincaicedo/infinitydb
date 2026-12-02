@@ -290,7 +290,7 @@ impl Keyspace {
                 }
                 if out.done {
                     job.phase = BackfillPhase::Published;
-                    self.idx_set_converged(ns, id, true);
+                    self.idx_walk_ended(ns, id);
                     self.idx_registry_mut()
                         .set_cell_state(id, IndexState::Ready)
                         .expect("Backfilling → Ready is an ADR-0075 D3 edge");

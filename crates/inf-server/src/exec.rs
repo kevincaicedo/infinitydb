@@ -2174,6 +2174,8 @@ pub(crate) fn index_refusal(refusal: inf_store::IdxMaintRefusal) -> inf_wire::Re
         IdxMaintRefusal::EntryFlood => Refusal::LimitReached(Domain::Index),
         IdxMaintRefusal::Reserve => Refusal::ResourceRefused(Domain::Index),
         IdxMaintRefusal::NoBracket => Refusal::LimitReached(Domain::IndexBracket),
+        IdxMaintRefusal::RebuildWindowWalking => Refusal::CapacityBusy(Domain::Index),
+        IdxMaintRefusal::RebuildWindowStopped => Refusal::LimitReached(Domain::Index),
     }
 }
 
