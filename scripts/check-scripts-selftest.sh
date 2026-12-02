@@ -12794,6 +12794,7 @@ fn pick(id: CommandId) -> u8 { u8::from(NEWLIST.contains(&id)) }" \
     "eq|pick|fn pick(id: CommandId) -> u8 { u8::from(id.eq(&CommandId::Get)) }" \
     "tuple|pick|fn pick() -> (CommandId, u8) { (CommandId::Get, 1) }" \
     "index|weight|fn weight(w: &[u8]) -> u8 { w[CommandId::Get as usize] }" \
+    "cast|weight|fn weight(id: CommandId) -> u8 { [1, 2, 3][id as usize % 3] }" \
     'macro|<module>|macro_rules! ids { ($($v:ident),*) => { [$(CommandId::$v),*] } }'; do
     cp_name=${plant%%|*}
     cp_rest=${plant#*|}
@@ -12957,6 +12958,13 @@ root=$(cp_case by-value crates/inf-server/src/plane/lane.rs 'fn fork4(name: &[u8
 }')
 expect_red_because "command-predicates: S6, resolve_name taken as a value" \
     "fork4: S6 over the table's types, resolve_name as a value" cp_run "$root"
+root=$(cp_case slot crates/inf-wire/src/command/table.rs 'impl SubId {
+    pub const fn weight(self) -> u8 {
+        [1, 2, 3, 4, 5][self.slot()]
+    }
+}')
+expect_red_because "command-predicates: a form's slot read outside mark" \
+    "SubId::weight: 1 table id path(s), TABLE_DATA holds None" cp_run "$root"
 
 # The scope.
 root=$(cp_case unscanned crates/inf-server/src/plane/scatter.rs '')

@@ -123,6 +123,11 @@ TABLE_DATA = {
     ("crates/inf-wire/src/command/table_tests.rs", "static FULL"): 16,
     ("crates/inf-wire/src/command/table_tests.rs", "static QUERY"): 2,
 }
+# The one function that reads a form's slot (`SubId::slot`, private to the table's module):
+# check_rows's mark. A read anywhere else is a number a list can be keyed by.
+SLOT_READER = (TABLE_FILE, "mark")
+# S9's detail for an `as` cast of a `CommandId` parameter, counted as a path of its function.
+CAST = "a cast of a CommandId parameter"
 SHAPES = ("S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9")
 # S9 counts a function's paths only where no row of these counts them already.
 PATH_COUNTED = ("S1", "S2", "S3", "S7")
@@ -579,6 +584,28 @@ def shapes(src, names_upper):
         if space == "table" and (row_literal(src, m.start()) or in_admitted_match(src, m.start())):
             continue
         add("S9", space, m.start(), f"{m.group(1)}::{m.group(2)}")
+    # A form's slot read outside mark, and a cast of a `CommandId` parameter (or of `self` in an
+    # impl of it): each the id as a number. A table id's `as` cast does not build.
+    if src.path.startswith(TABLE_DIR):
+        for m in re.finditer(r"\.\s*slot\s*\(|\b(?:SubId|Self)\s*::\s*slot\b", m_):
+            if (src.path, src.scope(m.start())[0]) != SLOT_READER:
+                add("S9", "table", m.start(), "SubId::slot")
+    for begin, end, kind, name, sig in src.items:
+        if kind != "fn" or "(" not in sig:
+            continue
+        params = sig[sig.index("("):]
+        typed = re.findall(r"(?<![\w:])(\w+)\s*:\s*&?\s*(?:mut\s+)?(?:\w+\s*::\s*)*"
+                           r"CommandId\b(?!\s*::)", params)
+        holder = None
+        for b, e, k, n, _ in src.items:
+            if k == "impl" and b <= begin <= e:
+                holder = n
+        if holder == "CommandId" and re.search(r"\bself\b", params):
+            typed.append("self")
+        body = begin + len(sig)
+        for param in typed:
+            for m in re.finditer(rf"(?<![\w.]){param}\s+as\b", m_[body:end]):
+                add("S9", "legacy", body + m.start(), CAST)
     # Refused in both spaces: what hides an id path from every shape.
     gated = "|".join(e for e in ID_ENUMS if e == "CommandId" or e in tables)
     for m in re.finditer(r"\buse\b[^;]*;", m_):
@@ -757,9 +784,12 @@ def legacy_ids(src, key):
 
 def tally(sources, sites):
     """{(shape, file, fn): count} of the legacy sites, a marker's included: a marker never
-    takes a site out of its count. S9 is a row where no S1 to S3 or S7 row counts the paths."""
+    takes a site out of its count. S9 is a row where no S1 to S3 or S7 row counts the paths; a
+    path-counted row counts the function's casts of a `CommandId` parameter beside them."""
     rows, seen = Counter(), set()
     at_key = Counter((shape, f, key) for shape, space, f, key, *_ in sites if space == "legacy")
+    casts = Counter((f, key) for shape, space, f, key, line, detail, mark in sites
+                    if detail == CAST)
     counted = {(f, key) for shape, space, f, key, *_ in sites
                if space == "legacy" and shape in PATH_COUNTED}
     for shape, space, f, key, line, detail, mark in sites:
@@ -771,8 +801,8 @@ def tally(sources, sites):
             seen.add((shape, f, key))
             # A site outside any function or item (a macro's body in a module or an impl)
             # counts itself.
-            rows[(shape, f, key)] = (legacy_count(sources[f], key) if key_text(sources[f], key)
-                                     else at_key[(shape, f, key)])
+            rows[(shape, f, key)] = (legacy_count(sources[f], key) + casts[(f, key)]
+                                     if key_text(sources[f], key) else at_key[(shape, f, key)])
     return rows
 
 

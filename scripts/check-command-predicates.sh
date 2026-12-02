@@ -27,7 +27,10 @@
 #   S9  an id path (`CommandId::…`, `TableId::…`, `SubId::…`) anywhere else: a
 #       list, a tuple, `.eq`, `.contains`, an index; a row where no S1 to S3 or
 #       S7 row counts the function's paths. A macro variable after the `::`
-#       (`CommandId::$v`) is a path.
+#       (`CommandId::$v`) is a path; an `as` cast of a `CommandId` parameter
+#       (or of `self` in an `impl` of it) counts as one; and a form's slot
+#       (`SubId::slot`, private to the table's module) read anywhere but
+#       `check_rows`'s `mark` is a table site.
 # A `macro_rules!` body is read as code, where it is written.
 # Refused in both spaces, with no row: a `use` that renames an id enum or
 # imports its variants, or whose path holds a macro variable, or that renames
@@ -40,9 +43,9 @@
 # `const`/`static` item, or `<module>`).
 #
 # The legacy sites are the baseline, docs/command-predicates.tsv, one row a
-# `shape<TAB>count<TAB>file<TAB>fn`: for S1 to S3 and S7 the count is the
-# `CommandId::` paths the function names, for S4 to S6 its literals, calls and
-# values.
+# `shape<TAB>count<TAB>file<TAB>fn`: for S1 to S3, S7 and S9 the count is the
+# `CommandId::` paths the function names and its casts of a `CommandId`
+# parameter, for S4 to S6 its literals, calls and values.
 # A count never rises, a site with no row is red, and a row whose count fell
 # or whose site is gone is red until it comes down. The table's types have no
 # row: a site over one is red from the first commit, except the matches the
