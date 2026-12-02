@@ -11,7 +11,14 @@ use super::*;
 use crate::writer::{Protocol, ReplyStream};
 
 const fn form(sub: SubId, arity: i8) -> Form {
-    Form { sub, arity }
+    Form {
+        sub,
+        arity,
+        flags: CmdFlags::NONE,
+        unavailable: WhenUnavailable::Refused,
+        subscriber: InSubscriberMode::Refused,
+        fan: Fan::Local,
+    }
 }
 
 const fn sub(name: &'static str, sub: SubId, arity: i8) -> SubRow {
@@ -56,7 +63,7 @@ static FULL: [SubRow; 16] = [
     sub("DROP", SubId::IdxDrop, 3),
     sub("LIST", SubId::IdxList, 2),
     sub("REBUILD", SubId::IdxRebuild, 3),
-    sub("SET-ACTIVE-EXPIR", SubId::Test0, 3),
+    sub("SET-ACTIVE-EXPIRE", SubId::Test0, 3),
     sub("ABCDEFGHIJKLMN", SubId::Test1, 2),
     sub("OPQRSTUVWXYZ", SubId::Test2, -2),
     sub("0123456789", SubId::Test3, 2),
@@ -91,7 +98,7 @@ const FULL_MODEL: &[(&str, i8, SubId)] = &[
     ("DROP", 3, SubId::IdxDrop),
     ("LIST", 2, SubId::IdxList),
     ("REBUILD", 3, SubId::IdxRebuild),
-    ("SET-ACTIVE-EXPIR", 3, SubId::Test0),
+    ("SET-ACTIVE-EXPIRE", 3, SubId::Test0),
     ("ABCDEFGHIJKLMN", 2, SubId::Test1),
     ("OPQRSTUVWXYZ", -2, SubId::Test2),
     ("0123456789", 2, SubId::Test3),
@@ -414,6 +421,7 @@ fn the_index_agrees_with_case_insensitive_equality() {
         let got = INDEX.find(&spelling);
         assert_eq!(got.map(|row| row.name), want.map(|row| row.name), "{spelling:?}");
         // command-predicate-allow: the name index is judged on its own, beside the empty table
-        assert!(resolve_name(&spelling).is_none(), "the table has no row yet: {spelling:?}");
+        let shipped = resolve_name(&TABLE, &spelling);
+        assert!(shipped.is_none(), "the table has no row yet: {spelling:?}");
     }
 }

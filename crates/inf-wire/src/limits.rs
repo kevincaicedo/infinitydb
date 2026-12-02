@@ -34,10 +34,11 @@ const _: () = assert!(DOUBLE_REPLY_BYTES_MAX == 344, "the widest double frame is
 /// compares at most this many names. A row with more fails the build.
 pub const SUB_ROWS_MAX: usize = 16;
 
-/// Bytes of a sub-row's name. A longer one fails the build; a longer
-/// `argv[1]` names no sub-row, by its length, before any byte is read
-/// (ADR-0143 A2.2).
-pub const SUB_NAME_LEN_MAX: usize = 16;
+/// Bytes of a sub-row's name, the longest container word the legacy
+/// registry answers (`SET-ACTIVE-EXPIRE`). A longer one fails the build; a
+/// longer `argv[1]` names no sub-row, by its length, before any byte is
+/// read (ADR-0143 A2.2).
+pub const SUB_NAME_LEN_MAX: usize = 17;
 
 /// Client bytes one unknown-subcommand reply repeats: the word's first
 /// bytes, as Redis bounds them. The rest of the word is not repeated

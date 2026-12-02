@@ -793,6 +793,7 @@ I	1	crates/inf-wire/src/command.rs	assert	the legacy registry is closed at its r
 I	2	crates/inf-wire/src/command.rs	expect	8 bytes	`padded` is a fixed `[u8; 16]`; `[..8]`/`[8..]` are 8-byte slices
 I	1	crates/inf-wire/src/command/table.rs	assert	a base for any other word refuses argc 2	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
 I	1	crates/inf-wire/src/command/table.rs	assert	a bucket count is a power of two	evaluated inside the const `RowIndex::BITS` or `const fn build`, called for a `static` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	a form's flags hold INTERNAL, READONLY or WRITE	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
 I	1	crates/inf-wire/src/command/table.rs	assert	a hash of no bits probes no bucket	evaluated inside the const `RowIndex::BITS` or `const fn build`, called for a `static` alone: a violation fails compilation, never runs
 I	1	crates/inf-wire/src/command/table.rs	assert	a printed arity refuses an argc a sub-row admits	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
 I	1	crates/inf-wire/src/command/table.rs	assert	a row declares more than SUB_ROWS_MAX sub-rows	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs

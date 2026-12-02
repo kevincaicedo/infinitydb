@@ -104,6 +104,41 @@ pub struct Form {
     /// Redis convention: positive = exact argv length (the command name
     /// included); negative = at least `|arity|`.
     pub arity: i8,
+    /// `LOADING`, `DENYOOM`, `ADMIN` and `FAST`: `INTERNAL` is the row's,
+    /// and `READONLY` and `WRITE` are no form's ([`Forms::check`]). The
+    /// origin's guards read `LOADING` (ADR-0143 A1.2).
+    pub flags: CmdFlags,
+    /// Read by the origin's guards, for a connection whose required default
+    /// namespace is unavailable.
+    pub unavailable: WhenUnavailable,
+    /// Read by the origin's guards, for a RESP2 connection in subscriber mode.
+    pub subscriber: InSubscriberMode,
+    /// Where the form runs once the origin's guards pass.
+    pub fan: Fan,
+}
+
+/// Whether a form runs for a connection whose required default namespace
+/// cannot be resolved.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum WhenUnavailable {
+    Refused,
+    Allowed,
+}
+
+/// Whether a form runs for a RESP2 connection that holds a subscription.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum InSubscriberMode {
+    Refused,
+    Allowed,
+}
+
+/// Where a form runs once the origin's guards pass. A placement enters with
+/// the first row that takes it: a program, or the compiled access step,
+/// arrives with its row (ADR-0143 D1, A1.2).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Fan {
+    /// On the connection's cell, which owns what the form reads.
+    Local,
 }
 
 /// A form `argv[1]` names.
@@ -131,9 +166,10 @@ impl Forms {
     /// reached, named and printed (ADR-0143 A2.1).
     pub const fn check(&self) {
         match self {
-            Forms::Plain(_) => {}
+            Forms::Plain(form) => check_flags(form),
             Forms::Subs { subs } => check_subs(subs),
             Forms::SubsOrOther { base, subs } => {
+                check_flags(base);
                 check_subs(subs);
                 assert!(arity_admits(base.arity, 2), "a base for any other word refuses argc 2");
                 check_printed(base.arity, subs);
@@ -152,13 +188,21 @@ const fn arity_admits(arity: i8, argc: usize) -> bool {
     if arity >= 0 { argc == least } else { argc >= least }
 }
 
-/// The refusals of a sub-row list: its count, each name and each arity.
+/// A form's flags: the fence is the row's alone, and a write class is no
+/// flag of a form (ADR-0143 A2.1).
+const fn check_flags(form: &Form) {
+    let refused = CmdFlags::INTERNAL.union(CmdFlags::READONLY).union(CmdFlags::WRITE);
+    assert!(form.flags.0 & refused.0 == 0, "a form's flags hold INTERNAL, READONLY or WRITE");
+}
+
+/// The refusals of a sub-row list: its count, each name, flags and arity.
 const fn check_subs(subs: &[SubRow]) {
     assert!(!subs.is_empty(), "a row with sub-rows declares none");
     assert!(subs.len() <= SUB_ROWS_MAX, "a row declares more than SUB_ROWS_MAX sub-rows");
     let mut rest = subs;
     while let [sub, tail @ ..] = rest {
         check_sub_name(sub.name.as_bytes());
+        check_flags(&sub.form);
         let exact = sub.form.arity >= 0;
         assert!(!exact || sub.form.arity >= 2, "a sub-row admits no argc that names it");
         let mut others = tail;
@@ -340,13 +384,19 @@ const _: () = check_rows(&ROWS);
 /// new name collides.
 const ROW_BUCKETS: usize = 16;
 
-static ROW_INDEX: RowIndex<ROW_BUCKETS> = RowIndex::build(&ROWS);
+/// The index a server resolves table names with: the shipped [`TABLE`], or
+/// a test's fixture rows, built with [`RowIndex::build`] after
+/// [`check_rows`] admits them.
+pub type TableIndex = RowIndex<ROW_BUCKETS>;
 
-/// The table row of a command name the legacy `lookup` missed.
+/// The shipped table's index.
+pub static TABLE: TableIndex = RowIndex::build(&ROWS);
+
+/// The row of `index` named `name`, for a name the legacy `lookup` missed.
 #[inline]
 #[must_use]
-pub fn resolve_name(name: &[u8]) -> Option<&'static CommandRow> {
-    ROW_INDEX.find(name)
+pub fn resolve_name(index: &TableIndex, name: &[u8]) -> Option<&'static CommandRow> {
+    index.find(name)
 }
 
 // ---- The form ---------------------------------------------------------------
@@ -429,11 +479,23 @@ pub enum TypedError<'a> {
     /// The form does not admit the argc, or the row has no form without a
     /// sub-row's name.
     Arity(FormName),
+    /// The node is loading its data, and the form does not run then.
+    Loading,
+    /// The connection's required default namespace cannot be resolved, and
+    /// the form does not run without it.
+    Unavailable,
+    /// A RESP2 connection holds a subscription, and the form does not run
+    /// in subscriber mode.
+    Subscriber(FormName),
+    /// The connection's namespace is gone at the cell that runs the form.
+    Dropped,
 }
 
 impl TypedError<'_> {
-    /// Writes the refusal's reply. The echo goes out raw: the writer makes
-    /// each CR and LF of an error line a space (ADR-0097 D2).
+    /// Writes the refusal's reply, each in the legacy lanes' text but for
+    /// the name, which is the form's and never argv's. The echo goes out
+    /// raw: the writer makes each CR and LF of an error line a space
+    /// (ADR-0097 D2).
     pub fn write(&self, w: &mut RespWriter<'_>) {
         let text = match self {
             TypedError::UnknownSubcommand { row, word } => {
@@ -442,6 +504,19 @@ impl TypedError<'_> {
             }
             TypedError::Arity(name) => {
                 format!("ERR wrong number of arguments for '{name}' command").into_bytes()
+            }
+            TypedError::Loading => b"LOADING Redis is loading the dataset in memory".to_vec(),
+            TypedError::Unavailable => {
+                b"ERR configured default namespace is unavailable; use SELECT or INF.NS USE"
+                    .to_vec()
+            }
+            TypedError::Subscriber(name) => format!(
+                "ERR Can't execute '{name}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / \
+                 QUIT / RESET are allowed in this context"
+            )
+            .into_bytes(),
+            TypedError::Dropped => {
+                b"ERR the selected namespace was dropped (INF.NS USE again)".to_vec()
             }
         };
         w.error_bytes(&text);

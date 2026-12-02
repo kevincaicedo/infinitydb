@@ -23,8 +23,9 @@ mod writer;
 #[cfg(any(test, fuzzing))]
 pub use command::table::model as table_model;
 pub use command::table::{
-    CommandRow, Echo, Form, FormName, Forms, Origin, ResolveError, Resolved, RowIndex, SubId,
-    SubRow, TableId, TypedError, check_rows, resolve, resolve_name,
+    CommandRow, Echo, Fan, Form, FormName, Forms, InSubscriberMode, Origin, ResolveError, Resolved,
+    RowIndex, SubId, SubRow, TABLE, TableId, TableIndex, TypedError, WhenUnavailable, check_rows,
+    resolve, resolve_name,
 };
 pub use command::{
     COMMANDS, CmdFlags, CommandId, CommandMeta, KeyIter, KeySpec, KeyspaceScope, arity_ok,

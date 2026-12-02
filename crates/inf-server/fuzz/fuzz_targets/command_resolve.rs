@@ -7,13 +7,25 @@
 
 use inf_wire::table_model::{Row, Shape, Want, answer};
 use inf_wire::{
-    CmdFlags, CommandRow, Form, Forms, Origin, Protocol, ReplyStream, ResolveError, RespWriter,
-    RowIndex, SubId, SubRow, TableId, check_rows, lookup, resolve, resolve_name,
+    CmdFlags, CommandRow, Fan, Form, Forms, InSubscriberMode, Origin, Protocol, ReplyStream,
+    ResolveError, RespWriter, RowIndex, SubId, SubRow, TABLE, TableId, WhenUnavailable,
+    check_rows, lookup, resolve, resolve_name,
 };
 use libfuzzer_sys::fuzz_target;
 
+const fn form(sub: SubId, arity: i8) -> Form {
+    Form {
+        sub,
+        arity,
+        flags: CmdFlags::NONE,
+        unavailable: WhenUnavailable::Refused,
+        subscriber: InSubscriberMode::Refused,
+        fan: Fan::Local,
+    }
+}
+
 const fn sub(name: &'static str, sub: SubId, arity: i8) -> SubRow {
-    SubRow { name, form: Form { sub, arity } }
+    SubRow { name, form: form(sub, arity) }
 }
 
 const fn row(name: &'static str, row_flags: CmdFlags, forms: Forms) -> CommandRow {
@@ -30,7 +42,7 @@ static INDEX_SUBS: [SubRow; 4] = [
 static QUERY_SUBS: [SubRow; 2] =
     [sub("EXPLAIN", SubId::IdxCreate, 3), sub("A-B9", SubId::IdxDrop, 2)];
 
-const QL: Form = Form { sub: SubId::Ql, arity: -2 };
+const QL: Form = form(SubId::Ql, -2);
 
 static ROWS: [CommandRow; 6] = [
     row("F.PLAIN", CmdFlags::NONE, Forms::Plain(QL)),
@@ -131,5 +143,5 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(INDEX.find(&word).map(|row| row.name), named.map(|row| row.name));
     assert!(named.is_none() || lookup(&word).is_none(), "a name resolves in one table");
     // command-predicate-allow: the name index is fuzzed beside the empty table
-    assert!(resolve_name(&word).is_none(), "the table has no row yet");
+    assert!(resolve_name(&TABLE, &word).is_none(), "the table has no row yet");
 });

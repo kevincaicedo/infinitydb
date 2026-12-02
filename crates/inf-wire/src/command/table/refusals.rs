@@ -6,8 +6,12 @@
 macro_rules! prelude {
     () => {
         "use inf_wire::{check_legacy_rows, check_rows, CmdFlags, CommandId, CommandMeta};
-use inf_wire::{CommandRow, Form, Forms, KeySpec, SubId, SubRow, TableId};
-macro_rules! form { ($id:ident, $arity:expr) => { Form { sub: SubId::$id, arity: $arity } } }
+use inf_wire::{CommandRow, Fan, Form, Forms, InSubscriberMode, KeySpec, SubId, SubRow, TableId};
+use inf_wire::WhenUnavailable;
+macro_rules! formf { ($id:ident, $arity:expr, $flags:ident) => { Form { sub: SubId::$id,
+    arity: $arity, flags: CmdFlags::$flags, unavailable: WhenUnavailable::Refused,
+    subscriber: InSubscriberMode::Refused, fan: Fan::Local } } }
+macro_rules! form { ($id:ident, $arity:expr) => { formf!($id, $arity, NONE) } }
 macro_rules! sub { ($name:expr, $id:ident, $arity:expr) => {
     SubRow { name: $name, form: form!($id, $arity) } } }
 macro_rules! row { ($id:ident, $name:expr, $flags:ident, $forms:expr) => {
@@ -65,7 +69,7 @@ refused_subs!(
 refused_subs!(
     sub_name_over_bound,
     sub_name_over_bound_or_other,
-    ["sub!(\"AAAAAAAAAAAAAAAAA\"", "sub!(\"AAAAAAAAAAAAAAAA\""],
+    ["sub!(\"AAAAAAAAAAAAAAAAAA\"", "sub!(\"AAAAAAAAAAAAAAAAA\""],
     ", IdxDrop, 2)] }.check();"
 );
 refused_subs!(
@@ -92,6 +96,47 @@ refused_subs!(
     ["sub!(\"A\", IdxDrop, 1)", "sub!(\"A\", IdxDrop, 2)"],
     "] }.check();"
 );
+
+/// A flag no form may hold, at each shape: the fence is the row's, and a
+/// write class is no flag of a form.
+macro_rules! refused_flag {
+    ($plain:ident, $subs:ident, $base:ident, $sub_of_other:ident, $flag:literal) => {
+        refused!(
+            $plain,
+            "E0080",
+            "const _: () = Forms::Plain(formf!(Ql, -2, ",
+            [$flag, "LOADING"],
+            ")).check();"
+        );
+        refused!(
+            $subs,
+            "E0080",
+            "const _: () = Forms::Subs { subs: &[SubRow { name: \"A\",
+    form: formf!(IdxDrop, 2, ",
+            [$flag, "DENYOOM"],
+            ") }] }.check();"
+        );
+        refused!(
+            $base,
+            "E0080",
+            "const _: () = Forms::SubsOrOther { base: formf!(Ql, -2, ",
+            [$flag, "FAST"],
+            "), subs: &[sub!(\"A\", IdxDrop, 2)] }.check();"
+        );
+        refused!(
+            $sub_of_other,
+            "E0080",
+            "const _: () = Forms::SubsOrOther { base: form!(Ql, -2),
+    subs: &[SubRow { name: \"A\", form: formf!(IdxDrop, 2, ",
+            [$flag, "ADMIN"],
+            ") }] }.check();"
+        );
+    };
+}
+
+refused_flag!(plain_internal, subs_internal, base_internal, other_sub_internal, "INTERNAL");
+refused_flag!(plain_readonly, subs_readonly, base_readonly, other_sub_readonly, "READONLY");
+refused_flag!(plain_write, subs_write, base_write, other_sub_write, "WRITE");
 
 refused!(
     base_refuses_argc_2,
