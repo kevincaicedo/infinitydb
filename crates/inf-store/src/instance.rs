@@ -16,6 +16,11 @@ use core::num::NonZeroU64;
 /// let stamp = inf_store::InstanceIssuer::new().mint();
 /// let two_instances = [stamp, stamp];
 /// ```
+///
+/// ```compile_fail,E0599
+/// let stamp = inf_store::InstanceIssuer::new().mint();
+/// let two_instances = [stamp.clone(), stamp];
+/// ```
 #[derive(Debug)]
 pub struct InstanceStamp(NonZeroU64);
 
