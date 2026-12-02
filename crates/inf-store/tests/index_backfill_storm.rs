@@ -648,12 +648,15 @@ fn slots_reports_and_candidates_track_the_registry() {
     for (rank, &(id, ..)) in INDEXES.iter().enumerate() {
         assert_eq!(ks.idx_slot_of(IndexId(id)), Some(rank), "rank = id order");
     }
-    assert!(ks.idx_ready_reports().is_empty(), "nothing ready before the walk");
+    assert!(
+        ks.idx_ready_reports(&ks.idx_slot_ranks()).collect::<Vec<_>>().is_empty(),
+        "nothing ready before the walk"
+    );
     run_to_ready(&mut ks, now, BackfillBudget::default(), 64);
-    let mut reports = ks.idx_ready_reports();
+    let mut reports = ks.idx_ready_reports(&ks.idx_slot_ranks()).collect::<Vec<_>>();
     reports.sort_unstable();
     assert_eq!(reports, vec![(0, 1), (1, 2), (2, 3), (3, 4)], "slot → generation");
-    let candidates = ks.idx_fleet_candidates();
+    let candidates = ks.idx_fleet_candidates(&ks.idx_slot_ranks());
     assert_eq!(candidates.len(), INDEXES.len(), "catalog still backfilling pre-flip");
     // The flip (the plane's half, driven manually here) retires the
     // candidates and the published rows.
@@ -661,9 +664,13 @@ fn slots_reports_and_candidates_track_the_registry() {
         ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
     }
     ks.idx_backfill_tick(now, BackfillBudget::default());
-    assert!(ks.idx_fleet_candidates().is_empty());
+    assert!(ks.idx_fleet_candidates(&ks.idx_slot_ranks()).is_empty());
     assert!(ks.idx_backfill_progress().is_empty(), "published rows retire on the flip");
-    assert_eq!(ks.idx_ready_reports().len(), INDEXES.len(), "republication continues");
+    assert_eq!(
+        ks.idx_ready_reports(&ks.idx_slot_ranks()).collect::<Vec<_>>().len(),
+        INDEXES.len(),
+        "republication continues"
+    );
     // Dropping index 2 shifts later ranks; generation-exact matching
     // keeps stale board words harmless (ADR-0216 D17 — asserted at the
     // board level in inf-server's tests).
@@ -761,7 +768,10 @@ fn rebuild_resets_the_job_at_the_new_generation() {
     let spec = ks.idx_registry().get_by_id(IndexId(1)).expect("entry");
     assert_eq!(spec.generation, 51);
     assert_eq!(
-        ks.idx_ready_reports().iter().find(|&&(slot, _)| slot == 0),
+        ks.idx_ready_reports(&ks.idx_slot_ranks())
+            .collect::<Vec<_>>()
+            .iter()
+            .find(|&&(slot, _)| slot == 0),
         Some(&(0usize, 51u64)),
         "the report carries the rebuilt generation"
     );

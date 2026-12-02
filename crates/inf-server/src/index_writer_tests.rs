@@ -547,7 +547,8 @@ fn cell_0_goes_quiet_after_a_rank_shift() {
     cell.ns_drop_uncataloged(b"ns16").expect("the cell applies the drop");
     for _ in 0..10 {
         let board = Arc::clone(rig.control.index_board());
-        for pair in cell.idx_ready_unconfirmed(|slot| board.hint(slot)) {
+        let ranks = cell.idx_slot_ranks();
+        for pair in cell.idx_ready_unconfirmed(&ranks, |slot| board.hint(slot)) {
             assert!(rig.control.report_ready(ReadinessDelta(pair)));
         }
         rig.drain();

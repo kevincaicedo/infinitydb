@@ -1265,10 +1265,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     let cell = self.shared.cell.0;
                     // Republish every tick (ADR-0216 D7): ≤ 64 relaxed
                     // stores, and it makes the D17 rank rule self-healing.
-                    for (slot, generation) in store.idx_ready_reports() {
+                    // The ranks are derived once for the tick's three reads.
+                    let ranks = store.idx_slot_ranks();
+                    for (slot, generation) in store.idx_ready_reports(&ranks) {
                         board.publish_ready(cell, slot, generation);
                     }
-                    for (id, slot, generation) in store.idx_fleet_candidates() {
+                    for (id, slot, generation) in store.idx_fleet_candidates(&ranks) {
                         if board.fleet_ready(slot, generation) {
                             // The ADR-0216 D7 flip: monotone, per cell,
                             // generation-exact.
@@ -1283,7 +1285,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                     // hint the sidecar load reads at the next boot (D8). A
                     // full inbox ends the tick's sends; the next retries.
                     if cell == 0 {
-                        for pair in store.idx_ready_unconfirmed(|slot| board.hint(slot)) {
+                        for pair in store.idx_ready_unconfirmed(&ranks, |slot| board.hint(slot)) {
                             if !control.report_ready(inf_store::ReadinessDelta(pair)) {
                                 break;
                             }

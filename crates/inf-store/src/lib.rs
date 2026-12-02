@@ -67,7 +67,7 @@ pub use index::{
 };
 pub use index_alias::{AliasLimit, AliasTally, AliasView, AliasWalk};
 pub use index_backfill::{
-    BackfillBudget, BackfillInfo, BackfillPhase, BackfillProgress, BackfillTickStats,
+    BackfillBudget, BackfillInfo, BackfillPhase, BackfillProgress, BackfillTickStats, IdxSlotRanks,
 };
 #[cfg(feature = "doc")]
 pub use index_key::IndexKeySink;
