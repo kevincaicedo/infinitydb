@@ -182,13 +182,16 @@ impl Harness {
         body: impl FnOnce(&mut CellStore, Nanos) -> R,
     ) -> R {
         let program = path.map(|p| compile(p.as_bytes()).expect("valid path"));
-        self.ks.idx_bracket_begin(NS, keys, program.as_ref()).expect("pre-half admits");
+        self.ks.idx_bracket_enter(NS).expect("the guard is free");
+        let bracket =
+            self.ks.idx_bracket_begin(NS, keys, program.as_ref()).expect("pre-half admits");
         if gate {
             self.gate_evict_all_volatile();
         }
         let now = self.now();
         let result = body(self.ks.db_mut(0), now);
-        self.ks.idx_bracket_commit(NS, keys);
+        self.ks.idx_bracket_commit(NS, bracket);
+        self.ks.idx_bracket_exit(NS);
         result
     }
 

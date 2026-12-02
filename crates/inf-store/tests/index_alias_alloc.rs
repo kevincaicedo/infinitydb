@@ -62,7 +62,8 @@ fn fixture() -> Keyspace {
 
 fn put(ks: &mut Keyspace, key: &[u8], json: &str) {
     let idoc = JsonParser::new().parse(json.as_bytes()).expect("valid doc");
-    ks.idx_bracket_begin(NS, &[key], None).expect("pre-half");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[key], None).expect("pre-half");
     ks.db_mut(0)
         .json_set(
             key,
@@ -71,7 +72,8 @@ fn put(ks: &mut Keyspace, key: &[u8], json: &str) {
             T0,
         )
         .expect("json_set");
-    ks.idx_bracket_commit(NS, &[key]);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
 }
 
 /// What re-evaluating `key`'s document may cost: one document-root read
@@ -104,11 +106,13 @@ fn a_never_admitted_keys_commit_half_allocates_only_inside_path_eval() {
     put(&mut ks, key, r#"{"v":7,"tags":[1,2,3,4,5,6,7,8]}"#);
     let allowed = reevaluation_allocations(&mut ks, key);
 
-    ks.idx_bracket_begin(NS, &[key], None).expect("pre-half");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[key], None).expect("pre-half");
     let deadline = Some(inf_store::InternalDeadline::At(Nanos(900_000_000_000)));
     assert!(ks.db_mut(0).expire(key, deadline, ExpireCond::Always, T0));
     let before = ALLOC.thread_allocations();
-    ks.idx_bracket_commit(NS, &[key]);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
     let spent = ALLOC.thread_allocations() - before;
     assert_eq!(spent, allowed, "every commit-half allocation is one of `path::eval`'s");
 }
@@ -126,10 +130,12 @@ fn an_alias_evaluation_allocates_only_inside_path_eval() {
     put(&mut ks, &holder, r#"{"v":7,"tags":[2,3]}"#);
     let allowed = reevaluation_allocations(&mut ks, &holder);
 
-    ks.idx_bracket_begin(NS, &[&dying], None).expect("pre-half");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[&dying], None).expect("pre-half");
     assert!(ks.db_mut(0).del(&dying, T0));
     let before = ALLOC.thread_allocations();
-    ks.idx_bracket_commit(NS, &[&dying]);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
     let spent = ALLOC.thread_allocations() - before;
     assert_eq!(spent, allowed, "the enumeration and the held marks allocate nothing");
     let counters = ks.idx_counters_total();

@@ -122,15 +122,28 @@ Status column tracks arrival.
   touches degrade on that cell — the participating set from a bracket
   commit, **every** non-degraded index from a death hook. `REBUILD`
   clears the veto.
-- **The bracket (ADR-0139 step table):** `Keyspace::idx_bracket_begin /
-  idx_bracket_commit`. The pre-half notes the write set (hash **and** key
-  bytes), sets the participating set whole before evaluating anything
-  (D12), evaluates each key's physical pre-image, reserves the `new`
-  side of scratch at `|old|` and checks tree headroom. The commit-half
-  evaluates the post-image, diffs and applies. **A bracket ends only in
-  its commit-half — there is no abort**; the `COPY` mini-brackets commit
-  on every outcome. Attachment rows (D3): the two ADR-0072 named-ns plane
-  sites plus the numbered-db funnel; `FLUSH*` truncates whole trees;
+- **The bracket (ADR-0139 step table, A1.1):** `Keyspace::idx_bracket_enter
+  / idx_bracket_begin / idx_bracket_commit / idx_bracket_exit`, a token, the
+  store's open mark and the cell's guard. `enter` takes the cell's guard:
+  one bracket a cell at a time, so a begin at any site while it is held is
+  refused `NoBracket` and the open bracket is untouched. The pre-half
+  (`begin`) sets the store's open mark, notes the write set once (hash
+  **and** key bytes), sets the participating set whole before evaluating
+  anything (D12), evaluates each key's physical pre-image, reserves the
+  `new` side of scratch at `|old|`, checks tree headroom and returns an
+  `IndexBracket` token (`#[must_use]`, neither `Copy` nor `Clone`). The
+  commit-half takes the token, evaluates the post-image of the keys the
+  begin noted, diffs and applies. **A bracket ends only in its commit-half
+  — there is no abort**; the `COPY` mini-brackets commit on every
+  outcome. The token is affine, so `exit`, run on every path out of the
+  span, finds a mark no commit cleared: that bracket is lost, and the
+  indexes it took part in degrade (`idx_bracket_lost`); the next begin on
+  the store is the backstop for an exit that did not look. Attachment rows
+  (D3, A1.1), each holding the guard: the two named-ns plane sites, and
+  `with_index_bracket` for every numbered-db write entry (the inline lane,
+  the parse stage, the owned funnel), by an RAII value taken before
+  `begin`; the `COPY` mini-brackets and the replay arm enter and exit
+  around their own begin and commit. `FLUSH*` truncates whole trees;
   fabric `DEL`/`UNLINK` (`apply_counted`) is death-hook-covered.
 - **Coverage of a record death (ADR-0139 D4)** is decided once, from the
   entry point and the full key:
@@ -145,8 +158,11 @@ Status column tracks arrival.
   - a hash in the write set whose key is not is an alias: hooked, and
     counted (`idx_cover_alias`).
 - **Failure contract:** typed pre-half refusals
-  (`IdxMaintRefusal::{Reserve, EntryFlood}`; fault points
-  `idx_reserve_refuse`, `idx_scratch_refuse`). `EntryFlood` covers the
+  (`IdxMaintRefusal::{Reserve, EntryFlood, NoBracket}`; fault points
+  `idx_reserve_refuse`, `idx_scratch_refuse`), each answered before any
+  effect in its class (ADR-0172): `EntryFlood` as `ERR index limit
+  reached`, `Reserve` as `OOM index reservation refused`, `NoBracket` as
+  `ERR index bracket limit reached`. `EntryFlood` covers the
   entry cap, the match cap and `BRACKET_KEY_BYTES_MAX` (32 MiB of encoded
   keys per phase). Every bracket and death-hook scratch growth is
   `try_reserve`. Post-half failures — a flooding or growing post-image,

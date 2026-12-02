@@ -379,12 +379,13 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         None
     };
     #[cfg(feature = "doc")]
-    if let Some(path) = &bracket
-        && let Err(refusal) = shared.store.borrow_mut().idx_bracket_begin(ns, &keys, path.as_ref())
-    {
-        pending.push_back(PendingReply::Done(error_reply(shared, proto, refusal.message())));
-        return true;
-    }
+    let begun = match bracket.map(|path| shared.begin_bracket(ns, &keys, path.as_ref())) {
+        Some(Err(refusal)) => {
+            pending.push_back(PendingReply::Done(error_reply(shared, proto, refusal.render())));
+            return true;
+        }
+        begun => begun.and_then(Result::ok),
+    };
     let (reply, close) = execute_ns_local(shared, origin, argv, proto, id, db, ns);
     if close {
         close_after_reply(shared, key);
@@ -398,9 +399,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         None
     };
     #[cfg(feature = "doc")]
-    if bracket.is_some() {
-        shared.store.borrow_mut().idx_bracket_commit(ns, &keys);
-    }
+    shared.end_bracket(ns, begun);
     if let Some((seq, ClientAck)) = ApplyGate::client(NsApplyRead::new(meta, class)).settle(staged)
     {
         shared.durable.borrow_mut().as_mut().expect("staged above").note_gated_ack();

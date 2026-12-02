@@ -16,6 +16,43 @@ type ArmedDbBracket<'a> = (NsId, Vec<&'a [u8]>, Option<inf_doc::PathProgram>);
 #[cfg(feature = "doc")]
 type ArmedNsBracket<'a> = (Vec<&'a [u8]>, Option<inf_doc::PathProgram>);
 
+/// The cell's bracket guard, held for one bracket's span (ADR-0139 A1.1):
+/// taken before `begin`, and its drop is the guard's exit on every path out
+/// of the span, so a token lost on some branch is found there, before the
+/// cell runs another command. Never held across a suspension: a span opens
+/// and ends inside one synchronous step.
+#[cfg(feature = "doc")]
+pub(super) struct BracketSpan<'a> {
+    store: &'a RefCell<Keyspace>,
+    ns: NsId,
+}
+
+#[cfg(feature = "doc")]
+impl<'a> BracketSpan<'a> {
+    /// Enters the guard for a bracket on `ns`.
+    ///
+    /// # Errors
+    /// `NoBracket` while another bracket's span is live on the cell.
+    pub(super) fn enter(
+        store: &'a RefCell<Keyspace>,
+        ns: NsId,
+    ) -> Result<BracketSpan<'a>, inf_store::IdxMaintRefusal> {
+        store.borrow_mut().idx_bracket_enter(ns)?;
+        Ok(BracketSpan { store, ns })
+    }
+}
+
+#[cfg(feature = "doc")]
+impl Drop for BracketSpan<'_> {
+    fn drop(&mut self) {
+        self.store.borrow_mut().idx_bracket_exit(self.ns);
+    }
+}
+
+/// A begun bracket: the cell's guard held for its span, and its token.
+#[cfg(feature = "doc")]
+type Begun<'s> = (BracketSpan<'s>, inf_store::IndexBracket);
+
 impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// Retires an adopt ack (ADR-0128): `true` when `token` was one of
     /// this cell's hand-offs — its credit came back with the drain and
@@ -150,20 +187,61 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     ) {
         #[cfg(feature = "doc")]
         if let Some((target, keys, path)) = self.db_bracket(db, argv) {
-            let begun = self.store.borrow_mut().idx_bracket_begin(target, &keys, path.as_ref());
-            if let Err(refusal) = begun {
-                RespWriter::new(out, proto).error(refusal.message());
-                return;
-            }
+            let begun = match self.begin_bracket(target, &keys, path.as_ref()) {
+                Ok(begun) => begun,
+                Err(refusal) => {
+                    RespWriter::new(out, proto).error(refusal.render());
+                    return;
+                }
+            };
             body(out);
             // Numbered dbs never stage: the commit half attaches at the
             // same boundary with the staging call absent (ADR-0072 D3).
-            self.store.borrow_mut().idx_bracket_commit(target, &keys);
+            #[cfg(not(inf_canary_commit_forgotten))]
+            self.end_bracket(target, Some(begun));
+            #[cfg(inf_canary_commit_forgotten)]
+            drop(begun);
             return;
         }
         #[cfg(not(feature = "doc"))]
         let _ = (db, argv, proto);
         body(out);
+    }
+
+    /// Takes the cell's guard and begins the bracket on `ns` over `keys`
+    /// (ADR-0139 A1.1): its span and its token, or the refusal's class. A
+    /// refused begin has left the guard as it found it.
+    #[cfg(feature = "doc")]
+    pub(super) fn begin_bracket(
+        &self,
+        ns: NsId,
+        keys: &[&[u8]],
+        path: Option<&inf_doc::PathProgram>,
+    ) -> Result<Begun<'_>, inf_wire::Refusal> {
+        let span = BracketSpan::enter(&self.store, ns).map_err(crate::exec::index_refusal)?;
+        let begun = self.store.borrow_mut().idx_bracket_begin(ns, keys, path);
+        let token = begun.map_err(crate::exec::index_refusal)?;
+        Ok((span, token))
+    }
+
+    /// A named-namespace command's bracket, when it has one.
+    #[cfg(feature = "doc")]
+    fn begin_ns_bracket(
+        &self,
+        ns: NsId,
+        armed: Option<&ArmedNsBracket<'_>>,
+    ) -> Result<Option<Begun<'_>>, inf_wire::Refusal> {
+        armed.map(|(keys, path)| self.begin_bracket(ns, keys, path.as_ref())).transpose()
+    }
+
+    /// The bracket's commit half, over the keys its begin noted, then its
+    /// guard's exit.
+    #[cfg(feature = "doc")]
+    pub(super) fn end_bracket(&self, ns: NsId, begun: Option<Begun<'_>>) {
+        if let Some((span, token)) = begun {
+            self.store.borrow_mut().idx_bracket_commit(ns, token);
+            drop(span);
+        }
     }
 
     /// The bracket a numbered-db command opens: none on a database with no
@@ -622,12 +700,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             _ => None,
         };
         #[cfg(feature = "doc")]
-        if let Some((keys, path)) = &bracket
-            && let Err(refusal) = self.store.borrow_mut().idx_bracket_begin(ns, keys, path.as_ref())
-        {
-            RespWriter::new(out, proto).error(refusal.message());
-            return NsApplyOutcome::Reply;
-        }
+        let begun = match self.begin_ns_bracket(ns, bracket.as_ref()) {
+            Ok(begun) => begun,
+            Err(refusal) => {
+                RespWriter::new(out, proto).error(refusal.render());
+                return NsApplyOutcome::Reply;
+            }
+        };
         self.execute_owned_into(
             ExecOrigin::Fabric(from),
             argv,
@@ -644,9 +723,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         debug_assert!(!out.bytes().is_empty(), "every command writes at least one frame");
         let outcome = self.settle_ns_apply(read, gate, ns, argv, out);
         #[cfg(feature = "doc")]
-        if let Some((keys, _)) = &bracket {
-            self.store.borrow_mut().idx_bracket_commit(ns, keys);
-        }
+        self.end_bracket(ns, begun);
         outcome
     }
 

@@ -912,6 +912,7 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_alias_walk_groups_max:{}", idx.alias_walk_groups_max));
         push(text, &format!("idx_gate_forget:{}", idx.gate_forget));
         push(text, &format!("idx_prune_void:{}", idx.prune_void));
+        push(text, &format!("idx_bracket_lost:{}", idx.bracket_lost));
     }
     // The index trees' backing on this cell: counters of this boot, then two
     // gauges. A draw past its reservation and a tree freed in one step are

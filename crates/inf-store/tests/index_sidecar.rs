@@ -226,10 +226,12 @@ fn live_op_over(
 }
 
 fn bracketed<R>(ks: &mut Keyspace, keys: &[&[u8]], mutate: impl FnOnce(&mut CellStore) -> R) -> R {
-    ks.idx_bracket_begin(NS, keys, None).expect("reservation headroom");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, keys, None).expect("reservation headroom");
     let store = ks.ns_store_mut(NS).expect("registered");
     let result = mutate(store);
-    ks.idx_bracket_commit(NS, keys);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
     result
 }
 

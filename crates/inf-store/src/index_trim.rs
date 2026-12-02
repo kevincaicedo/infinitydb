@@ -20,8 +20,8 @@ use crate::ordered::{AppendError, OrderedMapError, PkRef};
 
 const _: () = assert!(INDEXES_PER_NODE_MAX <= u64::BITS as usize, "a mask bit an attach ordinal");
 
-/// What a cell's attached trees add up to; the keyspace's, shared with its
-/// stores. Population: cell.
+/// What a cell's attached trees add up to, and the cell's bracket guard;
+/// the keyspace's, shared with its stores. Population: cell.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CellTrees(Rc<Counts>);
 
@@ -30,9 +30,24 @@ struct Counts {
     marked_stores: Cell<u32>,
     unsliced_drops: Cell<u64>,
     reserve_shorts: Cell<u64>,
+    /// Set while a bracket's span is live on the cell: one bracket a cell at
+    /// a time (ADR-0139 A1.1). Every store reads it beside its own open mark.
+    bracket_guard: Cell<bool>,
 }
 
 impl CellTrees {
+    /// Whether a bracket's span holds the cell's guard.
+    #[inline]
+    pub(crate) fn guard_held(&self) -> bool {
+        self.0.bracket_guard.get()
+    }
+
+    /// Takes or releases the cell's guard.
+    #[inline]
+    pub(crate) fn set_guard(&self, held: bool) {
+        self.0.bracket_guard.set(held);
+    }
+
     /// Stores with a marked tree.
     #[inline]
     pub(crate) fn marked_stores(&self) -> u32 {

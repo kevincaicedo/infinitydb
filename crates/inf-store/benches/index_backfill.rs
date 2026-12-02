@@ -119,9 +119,11 @@ fn main() {
             let op_started = Instant::now();
             if f % 2 == 0 {
                 let doc = if fg_rng & 2 == 0 { &doc_a } else { &doc_b };
-                ks.idx_bracket_begin(ns, &[&key], None).expect("headroom");
+                ks.idx_bracket_enter(ns).expect("the guard is free");
+                let bracket = ks.idx_bracket_begin(ns, &[&key], None).expect("headroom");
                 ks.db_mut(0).json_set(&key, black_box(doc), Default::default(), now).expect("set");
-                ks.idx_bracket_commit(ns, &[&key]);
+                ks.idx_bracket_commit(ns, bracket);
+                ks.idx_bracket_exit(ns);
             } else {
                 black_box(ks.db_mut(0).json_get(&key, now).expect("type").is_some());
             }

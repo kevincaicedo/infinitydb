@@ -107,6 +107,9 @@ refusal_table! {
         Checkpoint => "checkpoint";
         /// A secondary index's resources.
         Index => "index";
+        /// A cell's one open index bracket: a begin inside it, or a document
+        /// write no bracket notes (a defect of the plane, ADR-0139 A1.4).
+        IndexBracket => "index bracket";
         /// A store's resources.
         Store => "store";
         /// A cell's cold-read host: its request identities.
@@ -120,7 +123,8 @@ mod tests {
 
     /// The bytes the tree already answers keep their spelling: the
     /// checkpoint quota's exhaustion, and the namespace identity space's,
-    /// whose domain token is `namespace` (ADR-0172).
+    /// whose domain token is `namespace` (ADR-0172); and an index bracket's
+    /// limit answers the approved line (ADR-0139 A1.4).
     #[test]
     fn the_rendered_lines_keep_the_tree_bytes() {
         let checkpoint = Refusal::IdentityExhausted(Domain::Checkpoint);
@@ -134,6 +138,8 @@ mod tests {
         assert_eq!(Refusal::LimitReached(Domain::Catalog).render(), "ERR catalog limit reached");
         let cold = Refusal::IdentityExhausted(Domain::ColdRead);
         assert_eq!(cold.render(), "ERR cold-read identity space exhausted");
+        let bracket = Refusal::LimitReached(Domain::IndexBracket);
+        assert_eq!(bracket.render(), "ERR index bracket limit reached");
     }
 
     /// Every line is one RESP error line: a Redis error prefix, the domain's

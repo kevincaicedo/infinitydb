@@ -1262,6 +1262,10 @@ ordered_rows=(
   # linked sync and a write-through write, each whole until the hold lifts. Planted,
   # hold_barriers keeps standalone syncs alone, and the frame barriers complete while held.
   "inf_canary_barrier_hold_standalone_only crate-test inf-sim test:disk a_barrier_hold_keeps_every_barrier_until_it_lifts barrier-completed-while-held"
+  # A begin inside an open index bracket is refused `NoBracket` at the cell's guard, and the open
+  # bracket commits untouched (ADR-0139 A1.1). Planted, the guard admits the begin, which wipes the
+  # open bracket's scratch as the begin did before the guard.
+  "inf_canary_begin_wipes_open crate-test inf-store test:index_prospect a_begin_inside_an_open_bracket_is_refused_and_the_open_one_commits answers NoBracket"
   # ADR-0148 D4: every payload of the reservation is reserved fallibly.
   # Planted, the receipts are made by an infallible `collect`, and the child
   # whose receipts' allocation is refused dies by SIGABRT.
@@ -1376,6 +1380,9 @@ ordered_rows=(
   # A client row is inserted only through the plane's admission. Planted, SETNAME and the
   # state mirror insert, and a command run after Closed puts the closed client back.
   "inf_canary_command_registers_client m0-capacity ghost-client-row --close-leg registry-reset"
+  # A numbered-db bracket ends only in its commit (ADR-0139 A1.1). Planted, the plane drops the token
+  # instead, and the census leg's tree misses the document the inline lane wrote.
+  "inf_canary_commit_forgotten m45-backfill inline-entry:"
   # ADR-0156 D1: a file a landed swap retired keeps its owner until its
   # unlink answers. Planted, the commit drops the owner, and the life after
   # the cut's R0 file is on the disk when its window closes.
@@ -1617,6 +1624,9 @@ ordered_rows=(
   # A subscriber marked by `QUIT` whose stream is open still counts as a receiver, as Redis's
   # does (ADR-0196 D4, A1.2). Planted, the open stream reads as uncounted.
   "inf_canary_marked_slot_uncounted crate-test inf-server lib half_closed_subscriber_not_counted count-after-eof"
+  # COPY's mini-bracket holds the cell's guard around its own begin and commit (ADR-0139 A1.1).
+  # Planted, it begins with no guard, and the begin site's check finds it.
+  "inf_canary_mini_skips_guard crate-test inf-store test:index_prospect a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted holds the cell's guard"
   # A named reservation dropped unpublished advances its slot's generation (ADR-0194 D1 with
   # A2), so the handle it named names no later occupant. Planted, the drop keeps the
   # generation, and the next named reservation of the slot names the same handle.

@@ -76,6 +76,8 @@ pub use index_key::{
     IndexScalar, KeySkip, compare_i64_f64, index_key_decode, index_key_encode,
     index_key_escape_prefix, index_scalar_coerce,
 };
+#[cfg(feature = "doc")]
+pub use index_maint::IndexBracket;
 pub use index_maint::{
     BRACKET_ENTRY_CAP, IDX_MAINT_RULES, IDX_MAINT_RULES_VERSION, IdxCounters, IdxMaintRefusal,
     MaintMode, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,

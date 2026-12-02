@@ -134,14 +134,16 @@ fn bracketed<R>(
     mutate: impl FnOnce(&mut CellStore) -> R,
 ) -> R {
     let program = path.map(|p| compile(p.as_bytes()).expect("valid path"));
-    ks.idx_bracket_begin(ns, keys, program.as_ref()).expect("reservation headroom");
+    ks.idx_bracket_enter(ns).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(ns, keys, program.as_ref()).expect("reservation headroom");
     let store = if ns.0 < inf_store::FIRST_NAMED_NS_ID {
         ks.db_mut(ns.0 as usize)
     } else {
         ks.ns_store_mut(ns).expect("named store exists")
     };
     let result = mutate(store);
-    ks.idx_bracket_commit(ns, keys);
+    ks.idx_bracket_commit(ns, bracket);
+    ks.idx_bracket_exit(ns);
     result
 }
 
@@ -801,12 +803,13 @@ fn reservation_refusal_is_typed_and_mutates_nothing() {
     let used_before = ks.used_bytes();
 
     fault::arm(inf_store::fault::IDX_RESERVE_REFUSE, FaultSpec::Always);
+    ks.idx_bracket_enter(ns).expect("the guard is free");
     let refusal = ks
         .idx_bracket_begin(ns, &[b"doc:new".as_slice()], None)
         .expect_err("armed reservation refuses");
+    ks.idx_bracket_exit(ns);
     fault::disarm(inf_store::fault::IDX_RESERVE_REFUSE);
     assert_eq!(refusal, inf_store::IdxMaintRefusal::Reserve);
-    assert!(refusal.message().starts_with("ERR index maintenance refused"));
 
     // The plane never executes a refused command: document absent,
     // trees, counters, and accounting all unchanged.

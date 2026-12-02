@@ -138,37 +138,76 @@ impl Keyspace {
         }
     }
 
-    /// The bracket pre-half for one command on `ns` (ADR-0072 D3 rows —
-    /// the plane calls this after admission, before execution).
-    /// Materializes the store: an indexed namespace's first write must
-    /// still run its bracket.
+    /// Enters the cell's guard for one bracket on `ns` (ADR-0139 A1.1): the
+    /// plane takes it before `begin`, as an RAII value whose drop is
+    /// [`idx_bracket_exit`](Self::idx_bracket_exit) on every path out.
+    /// Materializes the store, as `begin` does.
     ///
     /// # Errors
-    /// [`IdxMaintRefusal`] — the caller writes the typed refusal and the
-    /// command never executes (nothing changed).
+    /// [`IdxMaintRefusal::NoBracket`](crate::IdxMaintRefusal::NoBracket)
+    /// while another bracket's span is live on the cell: that bracket is
+    /// untouched and commits as it would have.
+    #[cfg(feature = "doc")]
+    pub fn idx_bracket_enter(&mut self, ns: NsId) -> Result<(), crate::IdxMaintRefusal> {
+        match self.bracket_store_mut(ns) {
+            Some(store) => store.idx_bracket_enter(),
+            None => Ok(()),
+        }
+    }
+
+    /// The guard's exit for `ns`'s span: a bracket whose commit did not run
+    /// is lost here, before any other command runs on the cell.
+    #[cfg(feature = "doc")]
+    pub fn idx_bracket_exit(&mut self, ns: NsId) {
+        if let Some(store) = self.existing_store_mut(ns) {
+            store.idx_bracket_exit();
+        }
+    }
+
+    /// The bracket pre-half for one command on `ns` (ADR-0072 D3 rows —
+    /// the plane calls this inside the guard, after admission, before
+    /// execution). Materializes the store: an indexed namespace's first
+    /// write must still run its bracket. The token goes to
+    /// [`idx_bracket_commit`](Self::idx_bracket_commit) and nowhere else.
+    ///
+    /// # Errors
+    /// [`IdxMaintRefusal`](crate::IdxMaintRefusal) — the caller answers the
+    /// typed refusal and the command never executes (nothing changed).
     #[cfg(feature = "doc")]
     pub fn idx_bracket_begin(
         &mut self,
         ns: NsId,
         keys: &[&[u8]],
         mutation_path: Option<&inf_doc::PathProgram>,
-    ) -> Result<(), crate::index_maint::IdxMaintRefusal> {
-        let store = if ns.0 < FIRST_NAMED_NS_ID {
-            self.db_mut(ns.0 as usize)
-        } else {
-            let Some(store) = self.ns_store_mut(ns) else { return Ok(()) };
-            store
-        };
-        store.idx_bracket_begin(keys, mutation_path)
+    ) -> Result<crate::IndexBracket, crate::IdxMaintRefusal> {
+        match self.bracket_store_mut(ns) {
+            Some(store) => store.idx_bracket_begin(keys, mutation_path),
+            None => Ok(crate::IndexBracket::unopened()),
+        }
     }
 
     /// The bracket commit-half (after the mutation applied and, on
-    /// durable namespaces, staged). Infallible — failures land in the
-    /// degraded backstop (ADR-0072 D7.2).
+    /// durable namespaces, staged), over the keys the begin noted.
+    /// Infallible — failures land in the degraded backstop (ADR-0072 D7.2).
     #[cfg(feature = "doc")]
-    pub fn idx_bracket_commit(&mut self, ns: NsId, keys: &[&[u8]]) {
-        if let Some(store) = self.existing_store_mut(ns) {
-            store.idx_bracket_commit(keys, crate::index_maint::MaintMode::Strict);
+    pub fn idx_bracket_commit(&mut self, ns: NsId, bracket: crate::IndexBracket) {
+        match self.existing_store_mut(ns) {
+            Some(store) => store.idx_bracket_commit(bracket, crate::index_maint::MaintMode::Strict),
+            None => {
+                let opened = bracket.into_opened();
+                debug_assert!(!opened, "a bracket that set a mark keeps its store");
+            }
+        }
+    }
+
+    /// The store a bracket on `ns` runs on, materialized; `None` for a
+    /// named namespace this cell does not hold.
+    #[cfg(feature = "doc")]
+    fn bracket_store_mut(&mut self, ns: NsId) -> Option<&mut CellStore> {
+        if ns.0 < FIRST_NAMED_NS_ID {
+            Some(self.db_mut(ns.0 as usize))
+        } else {
+            self.ns_store_mut(ns)
         }
     }
 

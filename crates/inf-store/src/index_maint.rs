@@ -68,8 +68,9 @@ pub const SCRATCH_RETAIN_ENTRIES: usize = 4096;
 #[cfg(feature = "doc")]
 const WRITE_SET_LINEAR_MAX: usize = 64;
 
-/// Why the bracket pre-half refused the mutation (typed, mapped to a
-/// RESP error at the command layer — ADR-0072 D7.1: nothing changed).
+/// Why the bracket refused the command, before any effect of it (ADR-0072
+/// D7.1: nothing changed). The store returns the cause; the server maps it
+/// to its refusal class and renders the reply (ADR-0172 D2).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum IdxMaintRefusal {
     /// The plan-then-commit reservation found no headroom, or the
@@ -79,21 +80,9 @@ pub enum IdxMaintRefusal {
     /// Pre-image evaluation overflowed the entry, match or key-bytes
     /// caps.
     EntryFlood,
-}
-
-impl IdxMaintRefusal {
-    /// The RESP error text (one definition — plane and store callers
-    /// must not drift).
-    pub fn message(self) -> &'static str {
-        match self {
-            IdxMaintRefusal::Reserve => {
-                "ERR index maintenance refused: tree reservation has no headroom"
-            }
-            IdxMaintRefusal::EntryFlood => {
-                "ERR index maintenance refused: entry set exceeds the maintenance cap"
-            }
-        }
-    }
+    /// A begin while the cell's guard is held: one bracket a cell at a
+    /// time (ADR-0139 A1.1). A defect of the plane, never of the input.
+    NoBracket,
 }
 
 /// Assertion strictness for one maintenance pass (ADR-0072 D5: op
@@ -104,6 +93,51 @@ pub enum MaintMode {
     Strict,
     /// S06 sidecar tail-replay: remove-may-miss / insert-may-exist.
     CatchUp,
+}
+
+/// One begun index bracket (ADR-0139 A1.1): `idx_bracket_begin` returns it
+/// and only `idx_bracket_commit` takes it, so the write set is noted and
+/// hashed once, at the begin. Neither `Copy` nor `Clone`. Rust makes it
+/// affine, not linear: a token dropped on some branch compiles, so a
+/// bracket's span is also held by the cell's guard, whose exit finds a mark
+/// that no commit cleared. A drop without its commit is a debug assertion.
+#[cfg(feature = "doc")]
+#[must_use = "a bracket ends only in its commit"]
+#[derive(Debug)]
+pub struct IndexBracket {
+    /// The begin set its store's open mark: the store had a live index.
+    opened: bool,
+}
+
+#[cfg(feature = "doc")]
+impl IndexBracket {
+    /// The token of a begin that set its store's open mark.
+    fn opened() -> IndexBracket {
+        IndexBracket { opened: true }
+    }
+
+    /// The token of a begin on a store with no live index: no mark set.
+    pub(crate) fn unopened() -> IndexBracket {
+        IndexBracket { opened: false }
+    }
+
+    /// Ends the token's life at its commit: the commit is the bracket's end.
+    pub(crate) fn into_opened(self) -> bool {
+        let opened = self.opened;
+        core::mem::forget(self);
+        opened
+    }
+}
+
+#[cfg(feature = "doc")]
+impl Drop for IndexBracket {
+    fn drop(&mut self) {
+        // A token lost while a panic unwinds is the panic's to report.
+        debug_assert!(
+            std::thread::panicking(),
+            "an index bracket's token was dropped without its commit"
+        );
+    }
 }
 
 /// Maintenance counters (ADR-0139 D8; skip vocabulary ADR-0074 D6).
@@ -146,6 +180,9 @@ pub struct IdxCounters {
     pub gate_forget: u64,
     /// Pruned brackets whose key died in the command body.
     pub prune_void: u64,
+    /// Brackets whose scope ended with their mark still set: no commit ran,
+    /// and the indexes they took part in closed (ADR-0139 A1.1).
+    pub bracket_lost: u64,
 }
 
 impl IdxCounters {
@@ -166,6 +203,7 @@ impl IdxCounters {
         self.alias_walk_groups_max = self.alias_walk_groups_max.max(other.alias_walk_groups_max);
         self.gate_forget += other.gate_forget;
         self.prune_void += other.prune_void;
+        self.bracket_lost += other.bracket_lost;
     }
 
     #[cfg(feature = "doc")]
@@ -191,8 +229,8 @@ mod imp {
     use inf_foundation::{KeyHasher, fault};
 
     use super::{
-        BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, MaintMode, SCRATCH_RETAIN_BYTES,
-        SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX,
+        BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode,
+        SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX,
     };
     use crate::doc;
     use crate::index::Index;
@@ -208,7 +246,7 @@ mod imp {
     use crate::limits::BRACKET_KEY_BYTES_MAX;
     use crate::ordered::PkRef;
     use crate::record::MAX_KEY_LEN;
-    use crate::store::{CellStore, record_at};
+    use crate::store::{CellStore, CopyResult, OpError, record_at};
 
     /// One attached index: the maintenance-facing cache of the registry
     /// entry (ADR-0139 D1 — recomputed at DDL transitions, never
@@ -715,6 +753,12 @@ mod imp {
         /// Store-scoped counters (population: this cell's store) — the
         /// events that belong to a death or a bracket, not to one index.
         store_counters: IdxCounters,
+        /// The cell this store belongs to: its guard sits beside this
+        /// store's open mark (`scratch.open`), and the store reads both. A
+        /// store made alone is a cell of its own until its keyspace joins it.
+        cell: CellTrees,
+        /// This store entered the cell's guard and has not exited it.
+        guard_entered: bool,
     }
 
     impl CellIndexes {
@@ -727,6 +771,12 @@ mod imp {
         #[inline]
         pub(crate) fn is_active(&self) -> bool {
             self.active
+        }
+
+        /// Makes this store one of `cell`'s: their guard is one.
+        pub(crate) fn join_cell(&mut self, cell: &CellTrees) {
+            debug_assert!(!self.guard_entered, "a store joins its cell before any bracket");
+            self.cell = cell.clone();
         }
 
         /// Coverage for a record dying **anywhere but an eviction entry
@@ -802,10 +852,6 @@ mod imp {
         #[inline]
         pub(crate) fn bracket_open(&self) -> bool {
             self.scratch.open
-        }
-
-        pub(crate) fn write_set_len(&self) -> usize {
-            self.scratch.write_keys.len()
         }
 
         /// Installs one index (DDL create, seed, or store
@@ -1022,8 +1068,48 @@ mod imp {
 
         // ---- the bracket (ADR-0139 step table, per-store halves) ----
 
+        /// Enters the cell's guard for one bracket's span (ADR-0139 A1.1).
+        /// While a span is live a begin at any site is refused, and the open
+        /// bracket and its scratch stay as they were.
+        fn enter(&mut self) -> Result<(), IdxMaintRefusal> {
+            if self.cell.guard_held() && !cfg!(inf_canary_begin_wipes_open) {
+                return Err(IdxMaintRefusal::NoBracket);
+            }
+            self.cell.set_guard(true);
+            self.guard_entered = true;
+            Ok(())
+        }
+
+        /// The guard's exit: a mark still set is a bracket whose commit did
+        /// not run, lost here, before any other command runs on the cell.
+        fn exit(&mut self) {
+            debug_assert!(self.guard_entered, "a guard's exit without its enter");
+            if self.scratch.open {
+                self.lose_bracket();
+            }
+            self.guard_entered = false;
+            self.cell.set_guard(false);
+        }
+
+        /// The begin after a mark no exit cleared is the backstop for an
+        /// exit that did not look (ADR-0139 A1.1): the open bracket is lost.
         fn begin(&mut self) {
-            debug_assert!(!self.scratch.open, "brackets never nest (one command per cell)");
+            debug_assert!(self.guard_entered, "every begin site holds the cell's guard");
+            if self.scratch.open && !cfg!(inf_canary_begin_wipes_open) {
+                self.lose_bracket();
+            }
+            self.clear_scratch();
+        }
+
+        /// A bracket that ended without its commit: the entries of the keys it
+        /// noted may be stale in every index it took part in (D12's set,
+        /// widened by a death of a noted key), so each of them degrades and
+        /// serves nothing that may be stale; the scratch is discarded and the
+        /// mark cleared.
+        fn lose_bracket(&mut self) {
+            debug_assert!(self.scratch.open, "only an open bracket is lost");
+            self.store_counters.bracket_lost += 1;
+            self.degrade_participating();
             self.clear_scratch();
         }
 
@@ -1664,6 +1750,24 @@ mod imp {
     // ---- CellStore-level bracket wrappers (the split borrows live here) ----
 
     impl CellStore {
+        /// Enters the cell's guard for one bracket's span (ADR-0139 A1.1).
+        /// Every begin site holds it: the plane by an RAII value it takes
+        /// before `begin`, the store's own sites around their begin and
+        /// commit.
+        ///
+        /// # Errors
+        /// [`IdxMaintRefusal::NoBracket`] while another span is live on the
+        /// cell; the open bracket is untouched.
+        pub(crate) fn idx_bracket_enter(&mut self) -> Result<(), IdxMaintRefusal> {
+            self.idx.enter()
+        }
+
+        /// The guard's exit, on every path out of the span. A mark still set
+        /// is a lost bracket, closed here.
+        pub(crate) fn idx_bracket_exit(&mut self) {
+            self.idx.exit();
+        }
+
         /// The bracket pre-half (ADR-0139 step 1): the write set (hash +
         /// key bytes), the participating set — whole, before anything is
         /// evaluated — the pre-image of every write-set key, the `new`
@@ -1671,21 +1775,21 @@ mod imp {
         /// nothing changed.
         ///
         /// # Errors
-        /// [`IdxMaintRefusal`] — the caller maps it to the RESP error.
+        /// [`IdxMaintRefusal`] — the server maps it to its refusal class.
         pub(crate) fn idx_bracket_begin(
             &mut self,
             keys: &[&[u8]],
             mutation_path: Option<&PathProgram>,
-        ) -> Result<(), IdxMaintRefusal> {
+        ) -> Result<IndexBracket, IdxMaintRefusal> {
             if !self.idx.is_active() {
-                return Ok(());
+                return Ok(IndexBracket::unopened());
             }
             self.idx.begin();
             let outcome = self.idx_collect_pre_images(keys, mutation_path);
             match outcome {
                 Ok(()) => {
                     self.idx.open();
-                    Ok(())
+                    Ok(IndexBracket::opened())
                 }
                 Err(refusal) => {
                     self.idx.clear_scratch();
@@ -1732,32 +1836,43 @@ mod imp {
         }
 
         /// The bracket commit-half (ADR-0139 step 6): post-image
-        /// evaluation, dedup diff, tree ops. Runs after the mutation
-        /// applied (and, on durable namespaces, staged); cannot refuse —
-        /// failures land in the degraded backstop. **A bracket ends only
-        /// here** (ADR-0139 D3): there is no abort, so a death the
-        /// bracket covered can never be dropped with `old`.
-        pub(crate) fn idx_bracket_commit(&mut self, keys: &[&[u8]], mode: MaintMode) {
+        /// evaluation of the keys the begin noted, dedup diff, tree ops.
+        /// Runs after the mutation applied (and, on durable namespaces,
+        /// staged); cannot refuse — failures land in the degraded
+        /// backstop. **A bracket ends only here** (ADR-0139 D3): there is
+        /// no abort, so a death the bracket covered can never be dropped
+        /// with `old`.
+        pub(crate) fn idx_bracket_commit(&mut self, bracket: IndexBracket, mode: MaintMode) {
+            let opened = bracket.into_opened();
             if !self.idx.bracket_open() {
                 return;
             }
+            debug_assert!(opened, "the store's open mark is its own token's");
             let max_matches = self.cfg.doc_max_path_matches;
-            debug_assert_eq!(keys.len(), self.idx.write_set_len());
             self.idx.debug_assert_participation();
+            // The noted keys' bytes, lent out of the scratch for the walk: the
+            // evaluation writes the scratch's entry sets and reads no key.
+            let key_bytes = core::mem::take(&mut self.idx.scratch.write_key_bytes);
             let mut evaluated = Ok(());
-            for key in keys {
-                let hash = self.hash_key(key);
+            for slot in 0..self.idx.scratch.write_keys.len() {
+                let noted = self.idx.scratch.write_keys[slot];
+                if !noted.named {
+                    continue;
+                }
+                let start = noted.key_off as usize;
+                let key = &key_bytes[start..start + usize::from(noted.key_len)];
                 let CellStore { arena, index, docs, idx, .. } = self;
-                let root = peek_doc_root(arena, index, docs, key, hash);
+                let root = peek_doc_root(arena, index, docs, key, noted.hash);
                 debug_assert!(
                     idx.scratch.prune_mask == 0 || root.is_some(),
                     "a death voids the prune, so a pruned document is alive (ADR-0139 D6)"
                 );
-                evaluated = idx.collect(Phase::New, hash, root, max_matches);
+                evaluated = idx.collect(Phase::New, noted.hash, root, max_matches);
                 if evaluated.is_err() {
                     break;
                 }
             }
+            self.idx.scratch.write_key_bytes = key_bytes;
             if evaluated.is_err() {
                 // A post-image that floods, crosses the key-bytes cap or
                 // outgrows the pre-half's scratch: the mutation stands,
@@ -1771,33 +1886,87 @@ mod imp {
             idx.apply(mode, &AliasCtx { arena, index, docs, hasher }, max_matches);
         }
 
+        /// `COPY`'s mini-bracket on its target's store (ADR-0139 A1.1 rows 4
+        /// and 5): the store enters and exits the cell's guard around its
+        /// own begin and commit, so a `COPY` inside an open bracket is
+        /// refused `NoBracket` before its body runs. The bracket commits on
+        /// **every** outcome: the body resolves its target inside it and may
+        /// reap an expired indexed target, whose entries leave through the
+        /// diff; an unchanged target evaluates to `new = old`, a no-op.
+        pub(crate) fn idx_copy_bracket(
+            &mut self,
+            target: &[u8],
+            body: impl FnOnce(&mut CellStore) -> Result<CopyResult, OpError>,
+        ) -> Result<CopyResult, OpError> {
+            #[cfg(not(inf_canary_mini_skips_guard))]
+            self.idx_bracket_enter().map_err(OpError::IndexMaintenance)?;
+            let bracket = match self.idx_bracket_begin(&[target], None) {
+                Ok(bracket) => bracket,
+                Err(refusal) => {
+                    #[cfg(not(inf_canary_mini_skips_guard))]
+                    self.idx_bracket_exit();
+                    return Err(OpError::IndexMaintenance(refusal));
+                }
+            };
+            let result = body(self);
+            #[cfg(inf_canary_copy_abort_after_death)]
+            if !matches!(result, Ok(CopyResult::Copied)) {
+                self.idx_bracket_abort_canary();
+            }
+            self.idx_bracket_commit(bracket, MaintMode::Strict);
+            #[cfg(not(inf_canary_mini_skips_guard))]
+            self.idx_bracket_exit();
+            result
+        }
+
         /// Today's abort, kept only as the planted bug that proves the
         /// `COPY` row has teeth: it drops `old` after a covered death.
         #[cfg(inf_canary_copy_abort_after_death)]
-        pub(crate) fn idx_bracket_abort_canary(&mut self) {
+        fn idx_bracket_abort_canary(&mut self) {
             if self.idx.bracket_open() {
                 self.idx.clear_scratch();
             }
         }
 
-        /// The replay arm's pre-half (ADR-0072 D4 / ADR-0139 D7):
-        /// `Some(mode)` iff the replay dial is armed and the bracket
-        /// opened. Recovery can never refuse a record, so a pre-half
-        /// refusal degrades every live index instead (the trees cannot
-        /// be maintained truthfully) and replay proceeds unmaintained.
-        pub(crate) fn idx_replay_begin(&mut self, key: &[u8]) -> Option<MaintMode> {
+        /// The replay arm's pre-half (ADR-0072 D4 / ADR-0139 D7): a bracket
+        /// iff the replay dial is armed and the store has a live index,
+        /// inside the cell's guard, which it holds around the one record it
+        /// applies. Recovery can never refuse a record, so a pre-half
+        /// refusal degrades every live index instead (the trees cannot be
+        /// maintained truthfully) and replay proceeds unmaintained.
+        pub(crate) fn idx_replay_begin(&mut self, key: &[u8]) -> Option<ReplayBracket> {
             let mode = self.idx.replay_mode()?;
             if !self.idx.is_active() {
                 return None;
             }
+            if self.idx_bracket_enter().is_err() {
+                debug_assert!(false, "replay runs no command, so no span holds the guard");
+                self.idx.degrade_all_live();
+                return None;
+            }
             match self.idx_bracket_begin(&[key], None) {
-                Ok(()) => Some(mode),
+                Ok(bracket) => Some(ReplayBracket { bracket, mode }),
                 Err(_) => {
+                    self.idx_bracket_exit();
                     self.idx.degrade_all_live();
                     None
                 }
             }
         }
+
+        /// The replay arm's commit-half, then the guard's exit.
+        pub(crate) fn idx_replay_end(&mut self, open: ReplayBracket) {
+            let ReplayBracket { bracket, mode } = open;
+            self.idx_bracket_commit(bracket, mode);
+            self.idx_bracket_exit();
+        }
+    }
+
+    /// A replayed record's bracket: its token and the dial's mode.
+    #[must_use = "a replayed record's bracket ends in `idx_replay_end`"]
+    pub(crate) struct ReplayBracket {
+        bracket: IndexBracket,
+        mode: MaintMode,
     }
 
     impl CellIndexes {
@@ -1924,7 +2093,8 @@ mod tests {
             let names: Vec<String> = (1..n).map(|i| format!("k{i}")).collect();
             let mut keys: Vec<&[u8]> = names.iter().map(|k| k.as_bytes()).collect();
             keys.push(&member);
-            store.idx_bracket_begin(&keys, None).expect("headroom");
+            store.idx_bracket_enter().expect("the guard is free");
+            let bracket = store.idx_bracket_begin(&keys, None).expect("headroom");
             assert!(store.idx.bracket_open());
             for key in &keys {
                 let hash = store.hash_key(key);
@@ -1935,7 +2105,8 @@ mod tests {
             let hook = store.idx.death_hook_wanted(store.hash_key(&alias), &alias);
             assert_eq!(hook, DeathHook::All, "an alias of a noted key is hooked (n = {n})");
             assert_eq!(store.idx.counters_fold().cover_alias, before + 1);
-            store.idx_bracket_commit(&keys, super::MaintMode::Strict);
+            store.idx_bracket_commit(bracket, super::MaintMode::Strict);
+            store.idx_bracket_exit();
             assert!(!store.idx.bracket_open(), "a bracket ends in its commit-half");
         }
     }
@@ -1967,7 +2138,8 @@ mod tests {
         let json = format!(r#"{{"tags":[{}]}}"#, tags.join(","));
         let idoc = inf_doc::JsonParser::new().parse(json.as_bytes()).expect("valid doc");
         let key: &[u8] = b"doc:big";
-        store.idx_bracket_begin(&[key], None).expect("headroom");
+        store.idx_bracket_enter().expect("the guard is free");
+        let bracket = store.idx_bracket_begin(&[key], None).expect("headroom");
         store
             .json_set(
                 key,
@@ -1976,7 +2148,8 @@ mod tests {
                 now,
             )
             .expect("set");
-        store.idx_bracket_commit(&[key], MaintMode::Strict);
+        store.idx_bracket_commit(bracket, MaintMode::Strict);
+        store.idx_bracket_exit();
         assert_eq!(store.idx.tree(IndexId(1)).map(|t| t.len()), Some(20_000));
         let retained = store.idx.scratch_bytes();
         assert!(retained <= SCRATCH_RETAINED_MAX, "retained {retained} B of bracket scratch");
@@ -2005,7 +2178,8 @@ mod tests {
         );
         let names: Vec<Vec<u8>> = (0..512u32).map(|i| format!("{i:0>255}").into_bytes()).collect();
         let keys: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
-        store.idx_bracket_begin(&keys, None).expect("headroom");
+        store.idx_bracket_enter().expect("the guard is free");
+        let bracket = store.idx_bracket_begin(&keys, None).expect("headroom");
         assert!(
             store.idx.write_set_retained() > SCRATCH_RETAIN_BYTES,
             "the bracket reached past it"
@@ -2013,16 +2187,21 @@ mod tests {
         for key in &keys {
             assert!(!store.del(key, NOW), "absent");
         }
-        store.idx_bracket_commit(&keys, MaintMode::Strict);
+        store.idx_bracket_commit(bracket, MaintMode::Strict);
+        store.idx_bracket_exit();
         let kept = store.idx.write_set_retained();
         assert!(kept <= SCRATCH_RETAIN_BYTES, "write-set table retained {kept} B");
         assert_retained_within_bound(&store, "after a wide DEL");
         // A set inside the bound keeps its capacity: no realloc per bracket.
-        store.idx_bracket_begin(&keys[..128], None).expect("headroom");
-        store.idx_bracket_commit(&keys[..128], MaintMode::Strict);
+        store.idx_bracket_enter().expect("the guard is free");
+        let bracket = store.idx_bracket_begin(&keys[..128], None).expect("headroom");
+        store.idx_bracket_commit(bracket, MaintMode::Strict);
+        store.idx_bracket_exit();
         let warm = store.idx.write_set_retained();
-        store.idx_bracket_begin(&keys[..128], None).expect("headroom");
-        store.idx_bracket_commit(&keys[..128], MaintMode::Strict);
+        store.idx_bracket_enter().expect("the guard is free");
+        let bracket = store.idx_bracket_begin(&keys[..128], None).expect("headroom");
+        store.idx_bracket_commit(bracket, MaintMode::Strict);
+        store.idx_bracket_exit();
         assert_eq!(store.idx.write_set_retained(), warm);
     }
 
@@ -2047,9 +2226,10 @@ mod tests {
         let tags: Vec<String> = (0..20_000).map(|i| format!("\"t{i:05}\"")).collect();
         let json = format!(r#"{{"tags":[{}]}}"#, tags.join(","));
         let idoc = inf_doc::JsonParser::new().parse(json.as_bytes()).expect("valid doc");
-        if indexed {
-            store.idx_bracket_begin(&[BIG], None).expect("headroom");
-        }
+        let bracket = indexed.then(|| {
+            store.idx_bracket_enter().expect("the guard is free");
+            store.idx_bracket_begin(&[BIG], None).expect("headroom")
+        });
         store
             .json_set(
                 BIG,
@@ -2058,8 +2238,9 @@ mod tests {
                 NOW,
             )
             .expect("set");
-        if indexed {
-            store.idx_bracket_commit(&[BIG], MaintMode::Strict);
+        if let Some(bracket) = bracket {
+            store.idx_bracket_commit(bracket, MaintMode::Strict);
+            store.idx_bracket_exit();
         }
         store
     }
@@ -2140,7 +2321,8 @@ mod tests {
         let mut store = big_doc_store(true);
         let victim: &[u8] = b"doc:victim";
         let idoc = inf_doc::JsonParser::new().parse(br#"{"tags":["v"]}"#).expect("valid doc");
-        store.idx_bracket_begin(&[victim], None).expect("headroom");
+        store.idx_bracket_enter().expect("the guard is free");
+        let bracket = store.idx_bracket_begin(&[victim], None).expect("headroom");
         store
             .json_set(
                 victim,
@@ -2149,14 +2331,18 @@ mod tests {
                 NOW,
             )
             .expect("set");
-        store.idx_bracket_commit(&[victim], MaintMode::Strict);
+        store.idx_bracket_commit(bracket, MaintMode::Strict);
+        store.idx_bracket_exit();
 
-        store.idx_bracket_begin(&[BIG], None).expect("the pre-half reserves |old| for `new`");
+        store.idx_bracket_enter().expect("the guard is free");
+        let bracket =
+            store.idx_bracket_begin(&[BIG], None).expect("the pre-half reserves |old| for `new`");
         let hash = store.hash_key(victim);
         let (addr, len) = store.resolve(victim, NOW).expect("the victim is live");
         store.evict_record(hash, addr, len);
         fault::arm(crate::fault::IDX_SCRATCH_REFUSE, FaultSpec::Always);
-        store.idx_bracket_commit(&[BIG], MaintMode::Strict);
+        store.idx_bracket_commit(bracket, MaintMode::Strict);
+        store.idx_bracket_exit();
         let fired = fault::fired(crate::fault::IDX_SCRATCH_REFUSE);
         fault::disarm_all();
         assert_eq!(fired, 0, "the commit-half re-evaluated into scratch it already owned");

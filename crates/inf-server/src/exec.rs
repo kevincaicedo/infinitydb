@@ -2160,9 +2160,20 @@ pub(crate) fn op_error(e: OpError, w: &mut RespWriter<'_>) {
         OpError::DiskFull(inf_store::DiskFullCause::Device) => {
             w.error("DISKFULL tier device out of space (ENOSPC)")
         }
-        // M4.5-S04 (ADR-0072 D7.1): the bracket refused before anything
-        // changed; one message definition rides the refusal type.
-        OpError::IndexMaintenance(refusal) => w.error(refusal.message()),
+        // The bracket refused before anything changed (ADR-0072 D7.1).
+        OpError::IndexMaintenance(refusal) => w.error(index_refusal(refusal).render()),
+    }
+}
+
+/// An index bracket's refusal as its class (ADR-0139 A1.4, ADR-0172 D2):
+/// the store names the cause, and every site renders the reply from here.
+pub(crate) fn index_refusal(refusal: inf_store::IdxMaintRefusal) -> inf_wire::Refusal {
+    use inf_store::IdxMaintRefusal;
+    use inf_wire::{Domain, Refusal};
+    match refusal {
+        IdxMaintRefusal::EntryFlood => Refusal::LimitReached(Domain::Index),
+        IdxMaintRefusal::Reserve => Refusal::ResourceRefused(Domain::Index),
+        IdxMaintRefusal::NoBracket => Refusal::LimitReached(Domain::IndexBracket),
     }
 }
 
