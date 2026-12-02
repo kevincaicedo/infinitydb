@@ -50,7 +50,10 @@ pub use address_space::{
     AddrClass, AddressSpace, AddressSpaceConfig, AddressSpaceReport, PadTarget, Room,
     TieringCounters, WindowFull,
 };
-pub use catalog::{CatalogError, IndexCatalog, NsCatalog};
+pub use catalog::{
+    CatalogError, IndexBook, IndexCatalog, IndexDeclaration, IndexDelta, IndexPair, IndexRebuild,
+    NsCatalog, NsExport, Readiness, ReadinessDelta,
+};
 pub use demote::{DemoteStats, DemotionConfig, EvictionPressure, MUTABLE_PERMILLE_DEFAULT};
 pub use doc::DocDomain;
 #[cfg(feature = "doc")]
@@ -67,7 +70,7 @@ pub use index::{
 };
 pub use index_alias::{AliasLimit, AliasTally, AliasView, AliasWalk};
 pub use index_backfill::{
-    BackfillBudget, BackfillInfo, BackfillPhase, BackfillProgress, BackfillTickStats,
+    BackfillBudget, BackfillInfo, BackfillPhase, BackfillProgress, BackfillTickStats, IdxSlotRanks,
 };
 #[cfg(feature = "doc")]
 pub use index_key::IndexKeySink;

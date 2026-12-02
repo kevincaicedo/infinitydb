@@ -113,7 +113,9 @@ fn catalog() -> NsCatalog {
             })
             .expect("declare");
     }
-    template.export_catalog(17, 5, 5)
+    let entries = template.idx_registry().iter().cloned().collect();
+    let index = inf_store::IndexCatalog { next_id: 5, next_generation: 5, entries };
+    template.export_catalog(17).with_index(index)
 }
 
 fn key_of(i: u64) -> Vec<u8> {

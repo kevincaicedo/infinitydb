@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use crate::cli::Flags;
 use crate::gaterun::{
-    Measurements, PeakRssSampler, ServerGuard, env_gate, finish_report, load_gates, max_field,
-    median, scrape_cells, spawn_infinityd, sum_field,
+    Measurements, PeakRssSampler, ServerGuard, attributed_bytes, env_gate, finish_report,
+    load_gates, max_field, median, scrape_cells, spawn_infinityd, sum_field,
 };
 use crate::load::{LoadSpec, render, run_checked as run_load};
 use crate::resp::{connect, request};
@@ -733,18 +733,7 @@ fn attribution_row(
         ..Default::default()
     })?;
     let infos = scrape_cells(server.port, cells)?;
-    let domains = sum_field(&infos, "records_resident_bytes")
-        + sum_field(&infos, "index_bytes")
-        + sum_field(&infos, "wheel_bytes")
-        + sum_field(&infos, "evict_bytes")
-        + sum_field(&infos, "doc_resident_bytes")
-        + sum_field(&infos, "doc_scratch_bytes")
-        + sum_field(&infos, "doc_path_cache_bytes")
-        + sum_field(&infos, "wire_buffers_bytes")
-        + sum_field(&infos, "conn_state_bytes")
-        + sum_field(&infos, "pubsub_state_bytes")
-        + sum_field(&infos, "log_staging_bytes")
-        + sum_field(&infos, "ckpt_buffer_bytes");
+    let domains = attributed_bytes(&infos);
     let doc_domains = sum_field(&infos, "doc_resident_bytes")
         + sum_field(&infos, "doc_scratch_bytes")
         + sum_field(&infos, "doc_path_cache_bytes");

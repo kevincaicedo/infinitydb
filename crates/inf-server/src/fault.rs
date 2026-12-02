@@ -92,6 +92,18 @@
 //!   read) — the peer waits there until released: a `CREATE` whose fan is in flight, so a write the
 //!   origin acknowledges in the new namespace lands inside the fan (crash-matrix row
 //!   `rolled-back-create-keeps-acked-writes`)
+//! - `catalog_cut_before_swap` — `control::CatalogWriter::commit` (an acceptance's book moved and
+//!   its payload shaped, before the `META` swap; a namespace request, a declaration delta and an
+//!   applied readiness batch all pass it) — the writer stops as a power cut there would: the drain
+//!   returns the cut as its error, `META` is the old catalog and nothing was answered (on the
+//!   control thread the error is the fail-stop); a boot seeds the book from `META`
+//!   (crash-matrix row `meta-old-unanswered`)
+//! - `catalog_cut_after_swap` — the same function, after the swap returned, before the counters,
+//!   the slot and the word — `META` is the new catalog whole and nothing was answered: the
+//!   acceptance is durable and unacknowledged (crash-matrix row `meta-new-unanswered`)
+//! - `catalog_cut_after_answer` — the same function, after the slot and the word, before the hint
+//!   — the verdict stands over a durable payload; the boot derives the hint from it
+//!   (crash-matrix row `meta-new-answered`)
 //!
 //! The sync-tier seal fsync has its own point (`inf_log::fault::FSYNC_ERR`);
 //! this one exists because the reactor tier defers the seal fsync through
@@ -114,6 +126,9 @@ pub const NS_CREATE_FAN_REFUSED: &str = "ns_create_fan_refused";
 pub const NS_CREATE_ORIGIN_REFUSED: &str = "ns_create_origin_refused";
 pub const DDL_REQUEST_HELD: &str = "ddl_request_held";
 pub const NS_CREATE_LEG_HELD: &str = "ns_create_leg_held";
+pub const CATALOG_CUT_BEFORE_SWAP: &str = "catalog_cut_before_swap";
+pub const CATALOG_CUT_AFTER_SWAP: &str = "catalog_cut_after_swap";
+pub const CATALOG_CUT_AFTER_ANSWER: &str = "catalog_cut_after_answer";
 
 /// Inventory for the CI coverage check.
 pub const ALL: &[&str] = &[
@@ -133,4 +148,7 @@ pub const ALL: &[&str] = &[
     NS_CREATE_ORIGIN_REFUSED,
     DDL_REQUEST_HELD,
     NS_CREATE_LEG_HELD,
+    CATALOG_CUT_BEFORE_SWAP,
+    CATALOG_CUT_AFTER_SWAP,
+    CATALOG_CUT_AFTER_ANSWER,
 ];

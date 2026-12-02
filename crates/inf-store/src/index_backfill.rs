@@ -22,7 +22,8 @@
 use inf_foundation::time::Nanos;
 use inf_log::NsId;
 
-use crate::index_registry::{IndexId, IndexState};
+use crate::catalog::IndexPair;
+use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexState};
 use crate::keyspace::Keyspace;
 #[cfg(feature = "doc")]
 use crate::ns::FIRST_NAMED_NS_ID;
@@ -40,6 +41,22 @@ use crate::store::{CellStore, next_rev_cursor, record_at};
 pub struct BackfillBudget {
     pub max_docs: u32,
     pub max_steps: u32,
+}
+
+/// One MAINTAIN tick's board ranks (ADR-0216 D17): the live catalog ids
+/// ascending, at most [`INDEXES_PER_NODE_MAX`], on the stack. A slot is an
+/// id's position here, found by binary search.
+pub struct IdxSlotRanks {
+    ids: [u32; INDEXES_PER_NODE_MAX],
+    count: usize,
+}
+
+impl IdxSlotRanks {
+    /// The slot of `id`, or `None` for an id this cell does not hold.
+    #[must_use]
+    pub fn slot(&self, id: IndexId) -> Option<usize> {
+        self.ids.get(..self.count)?.binary_search(&id.0).ok()
+    }
 }
 
 impl Default for BackfillBudget {
@@ -428,48 +445,68 @@ impl Keyspace {
     /// the same rank from the same replicated declaration set, and boot
     /// re-derives it from the seeded catalog). Always < `INDEX_SLOTS`.
     pub fn idx_slot_of(&self, id: IndexId) -> Option<usize> {
-        Self::slot_in(&self.idx_slot_ranks(), id)
+        self.idx_slot_ranks().slot(id)
     }
 
-    /// The rank domain: live catalog ids ascending — one sort per
-    /// caller, so a tick that reports every ready index sorts once
-    /// (review L07: it sorted once per index).
-    fn idx_slot_ranks(&self) -> Vec<u32> {
-        let mut ids: Vec<u32> = self.idx_registry().iter().map(|spec| spec.id.0).collect();
-        ids.sort_unstable();
-        ids
-    }
-
-    fn slot_in(ranks: &[u32], id: IndexId) -> Option<usize> {
-        ranks.iter().position(|&candidate| candidate == id.0)
+    /// The rank domain, once a MAINTAIN tick for its three reads below:
+    /// live catalog ids ascending, on the stack (ADR-0216 D17).
+    pub fn idx_slot_ranks(&self) -> IdxSlotRanks {
+        let mut ranks = IdxSlotRanks { ids: [0; INDEXES_PER_NODE_MAX], count: 0 };
+        for spec in self.idx_registry().iter() {
+            // The registry refuses a 65th declaration.
+            debug_assert!(ranks.count < INDEXES_PER_NODE_MAX, "a registry past its cap");
+            if let Some(id) = ranks.ids.get_mut(ranks.count) {
+                *id = spec.id.0;
+                ranks.count += 1;
+            }
+        }
+        ranks.ids[..ranks.count].sort_unstable();
+        ranks
     }
 
     /// `(slot, generation)` for every index this cell has completed —
     /// the plane publishes these to the `IndexBoard` **every** MAINTAIN
     /// tick (ADR-0216 D7: republication makes D17's rank drift
     /// self-healing).
-    pub fn idx_ready_reports(&self) -> Vec<(usize, u64)> {
-        let ranks = self.idx_slot_ranks();
+    pub fn idx_ready_reports<'a>(
+        &'a self,
+        ranks: &'a IdxSlotRanks,
+    ) -> impl Iterator<Item = (usize, u64)> + 'a {
         self.idx_registry()
             .iter()
             .filter(|spec| spec.state != IndexState::Dropping)
             .filter(|spec| self.idx_registry().cell_state(spec.id) == Some(IndexState::Ready))
-            .filter_map(|spec| Self::slot_in(&ranks, spec.id).map(|slot| (slot, spec.generation)))
-            .collect()
+            .filter_map(|spec| ranks.slot(spec.id).map(|slot| (slot, spec.generation)))
+    }
+
+    /// Every index catalog-`Ready` on this cell whose `hint` — the
+    /// generation the catalog writer has made durably `Ready` at that slot —
+    /// is not its own: the readiness deltas cell 0 sends, each MAINTAIN tick
+    /// until the hint names it (ADR-0216 D20). One compare of a hint word a
+    /// record, and nothing allocated.
+    pub fn idx_ready_unconfirmed<'a>(
+        &'a self,
+        ranks: &'a IdxSlotRanks,
+        hint: impl Fn(usize) -> u64 + 'a,
+    ) -> impl Iterator<Item = IndexPair> + 'a {
+        self.idx_registry()
+            .iter()
+            .filter(|spec| spec.state == IndexState::Ready)
+            .filter(move |spec| {
+                ranks.slot(spec.id).is_some_and(|slot| hint(slot) != spec.generation)
+            })
+            .map(|spec| IndexPair { id: spec.id, generation: spec.generation })
     }
 
     /// `(id, slot, generation)` for every catalog entry still
     /// `backfilling` — the plane's ADR-0216 D7 flip candidates: observe
     /// `fleet_ready(slot, generation)` and transition the local catalog
-    /// entry to `ready`.
-    pub fn idx_fleet_candidates(&self) -> Vec<(IndexId, usize, u64)> {
-        let ranks = self.idx_slot_ranks();
+    /// entry to `ready`. A flip moves no id, so `ranks` stays the tick's.
+    pub fn idx_fleet_candidates(&self, ranks: &IdxSlotRanks) -> Vec<(IndexId, usize, u64)> {
         self.idx_registry()
             .iter()
             .filter(|spec| spec.state == IndexState::Backfilling)
-            .filter_map(|spec| {
-                Self::slot_in(&ranks, spec.id).map(|slot| (spec.id, slot, spec.generation))
-            })
+            .filter_map(|spec| ranks.slot(spec.id).map(|slot| (spec.id, slot, spec.generation)))
             .collect()
     }
 }

@@ -396,7 +396,9 @@ fn rebooted_with(
 ) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let mut ks = Keyspace::new(cfg);
-    ks.seed_catalog(&source.export_catalog(100, 100, 100), &census).expect("seed");
+    let entries = source.idx_registry().iter().cloned().collect();
+    let index = inf_store::IndexCatalog { next_id: 100, next_generation: 100, entries };
+    ks.seed_catalog(&source.export_catalog(100).with_index(index), &census).expect("seed");
     for (key, idoc) in corpus {
         let full =
             RecordView::DocFull { ns: NS, key, lineage: DocLineage::FIRST, version: 1, idoc };

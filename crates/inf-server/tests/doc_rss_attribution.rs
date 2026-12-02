@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use inf_foundation::time::Nanos;
+use inf_foundation::tripwire::ATTRIBUTION_DOMAINS;
 use inf_server::{ConnCx, ProcessSampler, execute_slices};
 use inf_store::{ArenaConfig, Keyspace, StoreConfig};
 
@@ -80,20 +81,11 @@ fn document_heavy_domains_track_incremental_rss_within_ten_percent() {
     }
     let after = snapshot(&mut ks, &mut cx, &mut clock, &mut sampler);
 
-    const DOMAINS: &[&str] = &[
-        "records_resident_bytes",
-        "index_bytes",
-        "wheel_bytes",
-        "evict_bytes",
-        "doc_resident_bytes",
-        "doc_scratch_bytes",
-        "doc_path_cache_bytes",
-        "wire_buffers_bytes",
-        "conn_state_bytes",
-        "pubsub_state_bytes",
-    ];
-    let domain_delta: u64 =
-        DOMAINS.iter().map(|name| field(&after, name).saturating_sub(field(&before, name))).sum();
+    // One process, one INFO: each domain read once, whatever its population.
+    let domain_delta: u64 = ATTRIBUTION_DOMAINS
+        .iter()
+        .map(|&(name, _)| field(&after, name).saturating_sub(field(&before, name)))
+        .sum();
     let rss_delta = field(&after, "process_rss").saturating_sub(field(&before, "process_rss"));
     assert!(rss_delta > 0, "document fill must raise VmRSS");
     let divergence = domain_delta.abs_diff(rss_delta) as f64 / rss_delta as f64 * 100.0;

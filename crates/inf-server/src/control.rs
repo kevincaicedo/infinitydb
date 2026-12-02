@@ -57,13 +57,14 @@ use inf_foundation::issue::{
 };
 use inf_foundation::{CellCount, CellId};
 use inf_log::fs::{SegmentFile, SegmentFs, StdSegmentFs};
-use inf_log::meta::{read_meta, write_meta};
+use inf_log::meta::read_meta;
 use inf_store::ddl::{
     self, AnswerSlot, CatalogEpochs, CatalogWord, CreatePersisted, DdlRefusal, DdlVerdict,
     DropPersisted, Requested, SetPersisted, TieredHeld, TombstoneHeld,
 };
 use inf_store::{
-    FIRST_INDEX_GENERATION, FIRST_INDEX_ID, FIRST_NAMED_NS_ID, NsCatalog, NsId, NsMode, NsSpec,
+    FIRST_NAMED_NS_ID, IndexBook, IndexCatalog, NsCatalog, NsExport, NsId, NsMode, NsSpec,
+    ReadinessDelta,
 };
 use inf_wire::{Domain, Refusal};
 
@@ -1122,6 +1123,9 @@ pub struct IndexBoard {
     /// `cells × INDEX_SLOTS` ready-generation words, row-major by cell.
     slots: Vec<AtomicU64>,
     cells: u16,
+    /// A slot's durably `Ready` generation, 0 for none (ADR-0216 D20): the
+    /// catalog writer's book, written by the writer alone.
+    hints: [AtomicU64; INDEX_SLOTS],
 }
 
 /// One board row per possible live index ([`inf_store::INDEXES_PER_NODE_MAX`]).
@@ -1131,7 +1135,11 @@ impl IndexBoard {
     #[must_use]
     pub fn new(cells: u16) -> IndexBoard {
         let n = usize::from(cells) * INDEX_SLOTS;
-        IndexBoard { slots: (0..n).map(|_| AtomicU64::new(0)).collect(), cells }
+        IndexBoard {
+            slots: (0..n).map(|_| AtomicU64::new(0)).collect(),
+            cells,
+            hints: [const { AtomicU64::new(0) }; INDEX_SLOTS],
+        }
     }
 
     fn at(&self, cell: u16, slot: usize) -> &AtomicU64 {
@@ -1167,17 +1175,24 @@ impl IndexBoard {
         debug_assert!(generation > 0, "generation 0 is the reserved null");
         (0..self.cells).all(|cell| self.cell_ready_generation(cell, slot) == generation)
     }
+
+    /// The generation whose `Ready` is durable for the index at `slot`, 0
+    /// for none: cell 0 sends its readiness until this names it (ADR-0216
+    /// D20).
+    #[must_use]
+    pub fn hint(&self, slot: usize) -> u64 {
+        self.hints.get(slot).map_or(0, |word| word.load(Ordering::Acquire))
+    }
 }
 
 /// One catalog request as the writer dequeues it (ADR-0189 D2): the change
 /// it asks for, the export it was shaped from, and the writer half of its
-/// answer slot. Cell 0's readiness persist asks for no change and is
-/// answered through no slot.
+/// answer slot.
 pub(crate) struct CatalogRequest {
     intent: Option<DdlIntent>,
     /// The requester's catalog export, before the writer's state applies.
-    export: NsCatalog,
-    slot: Option<AnswerSlot>,
+    export: NsExport,
+    slot: AnswerSlot,
     /// The planted canary's epoch, taken at send (the shape the writer's
     /// numbering at dequeue replaces).
     #[cfg(inf_canary_ns_epoch_at_send)]
@@ -1185,7 +1200,7 @@ pub(crate) struct CatalogRequest {
 }
 
 impl CatalogRequest {
-    fn new(intent: Option<DdlIntent>, export: NsCatalog, slot: Option<AnswerSlot>) -> Self {
+    fn new(intent: Option<DdlIntent>, export: NsExport, slot: AnswerSlot) -> Self {
         CatalogRequest {
             intent,
             export,
@@ -1595,6 +1610,10 @@ impl TierNamespaceGrants {
 pub(crate) enum ControlMsg {
     /// A catalog request, answered in queue order.
     Request(CatalogRequest),
+    /// Cell 0's readiness delta (ADR-0216 D20), answered by the hint alone.
+    Readiness(ReadinessDelta),
+    /// An index DDL program's declaration delta (ADR-0216 D3 step 3).
+    Index(IndexRequest),
     /// A DDL's notice: it retires the writer's pending DDL.
     Notice(DdlNotice),
     /// Blocking unlink delegated by a cell (M2-S11/S12, ADR-0221 D16):
@@ -1725,6 +1744,15 @@ pub struct DdlGauges {
     tiered_refused_limit: AtomicU64,
     /// `CREATE`s refused with the namespace id space spent (ADR-0148 D4).
     ns_id_refused_exhausted: AtomicU64,
+    /// Declaration deltas the book refused; readiness deltas it dropped,
+    /// applied and confirmed (ADR-0216 D20). A confirmed count that rises
+    /// on a quiet node is a hint that does not confirm.
+    idx_delta_refused: AtomicU64,
+    idx_delta_stale: AtomicU64,
+    idx_readiness_applied: AtomicU64,
+    idx_readiness_confirmed: AtomicU64,
+    /// The retained namespace section's encoded size.
+    catalog_ns_retained_bytes: AtomicU64,
 }
 
 impl DdlGauges {
@@ -1741,6 +1769,11 @@ impl DdlGauges {
             tiered_refused_busy: AtomicU64::new(0),
             tiered_refused_limit: AtomicU64::new(0),
             ns_id_refused_exhausted: AtomicU64::new(0),
+            idx_delta_refused: AtomicU64::new(0),
+            idx_delta_stale: AtomicU64::new(0),
+            idx_readiness_applied: AtomicU64::new(0),
+            idx_readiness_confirmed: AtomicU64::new(0),
+            catalog_ns_retained_bytes: AtomicU64::new(0),
         }
     }
 
@@ -1799,10 +1832,6 @@ pub struct ControlHandle {
     /// writer, when it accepts the `CREATE` that reserved it;
     /// [`NS_IDS_EXHAUSTED`] once the last id is issued.
     next_ns_id: AtomicU32,
-    /// Index-id + generation allocators (M4.5-S03, ADR-0216 D10): both
-    /// node-unique, allocated once, never reused — the ns-id discipline.
-    next_index_id: AtomicU32,
-    next_index_generation: AtomicU64,
     /// Catalog requests sent this boot (tests: a DDL parked on its answer
     /// has sent its request). Not an epoch: the writer numbers requests
     /// at dequeue.
@@ -1822,6 +1851,8 @@ pub struct ControlHandle {
     memory_board: Arc<MemoryBoard>,
     /// Per-cell index readiness (M4.5-S03, ADR-0216 D7).
     index_board: Arc<IndexBoard>,
+    /// The writer's index counters, published (ADR-0216 D4).
+    index_counters: IndexCounters,
     /// The catalog writer's node gauges and counters (ADR-0189 D11),
     /// shared with every cell's `INFO`.
     gauges: Arc<DdlGauges>,
@@ -2012,26 +2043,6 @@ impl ControlHandle {
         self.next_ns_id.load(Ordering::Acquire)
     }
 
-    /// Allocates one index id (never reused — ADR-0216 D10).
-    pub fn alloc_index_id(&self) -> u32 {
-        self.next_index_id.fetch_add(1, Ordering::Relaxed)
-    }
-
-    /// The index id the allocator would hand out next.
-    pub fn next_index_id(&self) -> u32 {
-        self.next_index_id.load(Ordering::Relaxed)
-    }
-
-    /// Allocates one index generation (create + rebuild — ADR-0216 D10).
-    pub fn alloc_index_generation(&self) -> u64 {
-        self.next_index_generation.fetch_add(1, Ordering::Relaxed)
-    }
-
-    /// The generation the allocator would hand out next.
-    pub fn next_index_generation(&self) -> u64 {
-        self.next_index_generation.load(Ordering::Relaxed)
-    }
-
     /// The index readiness board (M4.5-S03, ADR-0216 D7).
     #[must_use]
     pub fn index_board(&self) -> &Arc<IndexBoard> {
@@ -2044,13 +2055,13 @@ impl ControlHandle {
     #[must_use]
     pub fn request_create(
         &self,
-        export: NsCatalog,
+        export: NsExport,
         spec: NsSpec,
         reservation: NsIdReservation<'_>,
     ) -> Requested<CreatePersisted> {
         let (slot, requested) = ddl::answer_slot(spec.id);
         let intent = Some(DdlIntent::Create { spec, reserved: reservation.id });
-        self.send_request(CatalogRequest::new(intent, export, Some(slot)));
+        self.send_request(CatalogRequest::new(intent, export, slot));
         requested
     }
 
@@ -2059,13 +2070,13 @@ impl ControlHandle {
     #[must_use]
     pub fn request_drop(
         &self,
-        export: NsCatalog,
+        export: NsExport,
         id: NsId,
         tombstone: bool,
     ) -> Requested<DropPersisted> {
         let (slot, requested) = ddl::answer_slot(id);
         let intent = Some(DdlIntent::Drop { id, tombstone });
-        self.send_request(CatalogRequest::new(intent, export, Some(slot)));
+        self.send_request(CatalogRequest::new(intent, export, slot));
         requested
     }
 
@@ -2073,19 +2084,17 @@ impl ControlHandle {
     /// configuration of namespace `id` already in it (`SET` applies and
     /// fans first, ADR-0015 D3).
     #[must_use]
-    pub fn request_set(&self, export: NsCatalog, id: NsId) -> Requested<SetPersisted> {
+    pub fn request_set(&self, export: NsExport, id: NsId) -> Requested<SetPersisted> {
         let (slot, requested) = ddl::answer_slot(id);
-        self.send_request(CatalogRequest::new(None, export, Some(slot)));
+        self.send_request(CatalogRequest::new(None, export, slot));
         requested
     }
 
-    /// Queues a `META` shaped from `export` with no answer to wait for
-    /// (cell 0's index-readiness persist, ADR-0216 D8). The bounded channel
-    /// makes admission explicit: a full queue blocks the *sender* briefly
-    /// (DDL-rate traffic, never the data path of other connections — the
-    /// pump yields between commands).
-    pub fn request_persist(&self, export: NsCatalog) {
-        self.send_request(CatalogRequest::new(None, export, None));
+    /// Cell 0's report that every cell serves `delta`'s pair (ADR-0216
+    /// D20). Never blocks: `false` is a full inbox, and the next MAINTAIN
+    /// tick sends again until [`IndexBoard::hint`] names the generation.
+    pub fn report_ready(&self, delta: ReadinessDelta) -> bool {
+        self.sender.try_post(ControlMsg::Readiness(delta))
     }
 
     /// The one send of every catalog request: a blocking send on the
@@ -2194,7 +2203,7 @@ impl ControlHandle {
 }
 
 /// Reads the catalog at boot (`None` = fresh node). Corruption is a typed
-/// error — the node must refuse to start, never guess (§8.4).
+/// error — the node must refuse to start, never guess.
 pub fn load_catalog(data_dir: &Path) -> std::io::Result<Option<NsCatalog>> {
     load_catalog_from(&StdSegmentFs, data_dir)
 }
@@ -2203,7 +2212,7 @@ pub fn load_catalog(data_dir: &Path) -> std::io::Result<Option<NsCatalog>> {
 /// boots its catalog from the `SimDisk` surviving image).
 ///
 /// # Errors
-/// Envelope or schema corruption — fail-stop, never guess (§8.4).
+/// Envelope or schema corruption — fail-stop, never guess.
 pub fn load_catalog_from<F: inf_log::fs::SegmentFs>(
     fs: &F,
     data_dir: &Path,
@@ -2218,11 +2227,13 @@ pub fn load_catalog_from<F: inf_log::fs::SegmentFs>(
 
 /// The catalog writer (ADR-0189 D3): `META`'s single writer and the
 /// catalog epoch's single owner, with the tombstone book and the one
-/// pending DDL. Its work per request is at DDL rate under one ticket:
-/// the book's fold is one pass over at most its ceiling's entries, and the
-/// verdict and the payload walk the export's E entries and I index
-/// records, each with a binary search over the T tombstones,
-/// `O((E + I)·log T)`. Both hosts (the control thread, the simulator's inline
+/// pending DDL. It owns the index catalog: no export reaches its book
+/// (ADR-0215 D3). Its work per request is at DDL rate under one ticket:
+/// the tombstone book's fold is one pass over at most its ceiling's
+/// entries, the verdict and the payload's namespace section walk the
+/// export's E entries, each with a binary search over the T tombstones,
+/// and the index book's at most 64 records are walked, `O(E·log T + I)`.
+/// Both hosts (the control thread, the simulator's inline
 /// inbox) drive this one value, so the simulator runs the writer the node
 /// runs.
 struct CatalogWriter {
@@ -2231,6 +2242,15 @@ struct CatalogWriter {
     tombstones: TombstoneBook,
     /// The tiered lifetimes' grant book (ADR-0148 D2).
     grants: TierNamespaceGrants,
+    /// The index catalog (ADR-0216 D1), a payload's whole index section.
+    book: IndexBook,
+    /// The namespace section last written: a readiness swap's, which
+    /// carries no export. One decoded copy of the `E` entries, until the
+    /// catalog writer's second slice (ADR-0215 D3).
+    namespaces: NsExport,
+    /// The canaries' boot payload's index section, `Dropping` records too.
+    #[cfg(any(inf_canary_idx_floors_not_covered, inf_canary_idx_shape_keeps_dropping))]
+    booted: inf_store::IndexCatalog,
     /// One at a time: the DDL ticket admits one program, whose notice
     /// precedes its release.
     pending: Option<PendingDdl>,
@@ -2244,7 +2264,7 @@ impl CatalogWriter {
     ///
     /// # Errors
     /// The `META` swap failed: the host's fail-stop. The moved state dies
-    /// with the node.
+    /// with the node. Or a cut fired ([`commit`](Self::commit)).
     fn answer<F: inf_log::fs::SegmentFs>(
         &mut self,
         req: CatalogRequest,
@@ -2262,43 +2282,41 @@ impl CatalogWriter {
         let permit = match self.decide(intent.as_ref(), &export, fold, room) {
             Ok(permit) => permit,
             Err(refusal) => {
-                if cfg!(inf_canary_ns_refusal_writes_meta) {
-                    write_meta(fs, data_dir, &self.shape(export).encode())?;
+                #[cfg(inf_canary_ns_refusal_writes_meta)]
+                {
+                    self.namespaces = self.shape(export);
+                    self.write_unmoved(fs, data_dir)?;
                 }
                 self.publish_gauges();
                 let published = self.grants.publish();
-                self.epochs.answer(taken, slot, DdlVerdict::Refused(refusal), published);
+                self.epochs.answer(taken, Some(slot), DdlVerdict::Refused(refusal), published);
                 return Ok(());
             }
         };
         self.tombstones.retire(min_published);
         let adds_slot = self.adds_slot(intent.as_ref());
+        #[cfg(inf_canary_idx_snapshot_wins)]
+        if let Some(claimed) = export.index.as_ref() {
+            self.book = IndexBook::seed(claimed);
+        }
         let payload = if cfg!(inf_canary_ns_intent_after_shape) {
-            let payload = self.shape(export).encode();
+            self.namespaces = self.shape(export);
+            let payload = self.payload();
             self.accept(intent, permit);
             payload
         } else {
             self.accept(intent, permit);
-            self.shape(export).encode()
+            self.namespaces = self.shape(export);
+            self.payload()
         };
         self.assert_capacity(adds_slot);
-        if cfg!(inf_canary_ns_answer_before_swap) {
-            self.publish_gauges();
-            let published = self.grants.publish();
-            self.epochs.answer(taken, slot, DdlVerdict::Accepted, published);
-            return write_meta(fs, data_dir, &payload);
-        }
-        write_meta(fs, data_dir, &payload)?;
-        self.publish_gauges();
-        let published = self.grants.publish();
-        self.epochs.answer(taken, slot, DdlVerdict::Accepted, published);
-        Ok(())
+        self.commit(taken, Some(slot), DdlVerdict::Accepted, &payload, fs, data_dir)
     }
 
     /// Step 1's reclaim scan and room, for a tiered `CREATE` only (ADR-0148
-    /// D4): its grant's permit, or why every position is held. A readiness
-    /// persist, a `SET`, a `DROP` or a `CREATE` with no tier pays no receipt
-    /// load and holds no permit.
+    /// D4): its grant's permit, or why every position is held. A `SET`, a
+    /// `DROP` or a `CREATE` with no tier pays no receipt load and holds no
+    /// permit.
     fn tiered_room(&self, intent: Option<&DdlIntent>) -> Result<Option<GrantPermit>, TieredHeld> {
         match intent {
             Some(DdlIntent::Create { spec, .. }) if spec.tier.is_some() => {
@@ -2371,7 +2389,7 @@ impl CatalogWriter {
     fn decide(
         &self,
         intent: Option<&DdlIntent>,
-        export: &NsCatalog,
+        export: &NsExport,
         fold: BookFold,
         room: Result<Option<GrantPermit>, TieredHeld>,
     ) -> Result<Option<GrantPermit>, DdlRefusal> {
@@ -2423,8 +2441,9 @@ impl CatalogWriter {
     /// its id, a tiered one takes its grant at its verdict's permit (the
     /// reclaimed positions returned first), and it becomes the pending DDL;
     /// a `DROP` flips the namespace's grant to Retiring and becomes the
-    /// pending DDL (a rollback's `DROP` replaces its `CREATE`), and a
-    /// durable drop's tombstone joins the set, unstamped.
+    /// pending DDL (a rollback's `DROP` replaces its `CREATE`), its index
+    /// records leave the book (ADR-0216 D2), and a durable drop's tombstone
+    /// joins the set, unstamped.
     fn accept(&mut self, intent: Option<DdlIntent>, permit: Option<GrantPermit>) {
         match intent {
             None => {}
@@ -2437,6 +2456,7 @@ impl CatalogWriter {
             }
             Some(DdlIntent::Drop { id, tombstone }) => {
                 self.grants.retire(id);
+                self.book.drop_namespace(id);
                 self.pending = Some(PendingDdl::Drop(id));
                 if tombstone {
                     self.tombstones.add(id.0);
@@ -2464,22 +2484,18 @@ impl CatalogWriter {
         self.handle.next_ns_id.store(next, Ordering::Release);
     }
 
-    /// The payload, from an export and the writer's state (ADR-0189 D3
-    /// step 5; ADR-0182 D1's strip): counters cover their allocators so
-    /// ids and generations never regress across restart (ADR-0015 D2,
-    /// ADR-0216 D10); a pending `CREATE` joins the entries if its id is
-    /// absent; a pending `DROP`'s id and every tombstoned id lose their
-    /// entry and every index record naming them; `dropped` is the set.
-    fn shape(&self, mut catalog: NsCatalog) -> NsCatalog {
-        let handle = &self.handle;
-        catalog.next_id = catalog.next_id.max(handle.next_ns_id());
-        catalog.index.next_id = catalog.index.next_id.max(handle.next_index_id());
-        catalog.index.next_generation =
-            catalog.index.next_generation.max(handle.next_index_generation());
+    /// The payload's namespace section, from an export and the writer's
+    /// state (ADR-0189 D3 step 5): the counter covers its reservation so
+    /// ids never regress across restart (ADR-0015 D2); a pending `CREATE`
+    /// joins the entries if its id is absent; a pending `DROP`'s id and
+    /// every tombstoned id lose their entry.
+    fn shape(&self, export: NsExport) -> NsExport {
+        let NsExport { next_id, mut entries, .. } = export;
+        let next_id = next_id.max(self.handle.next_ns_id());
         let pending_drop = match &self.pending {
             Some(PendingDdl::Create(spec)) => {
-                if !catalog.entries.iter().any(|e| e.id == spec.id) {
-                    catalog.entries.push(spec.clone());
+                if !entries.iter().any(|e| e.id == spec.id) {
+                    entries.push(spec.clone());
                 }
                 None
             }
@@ -2489,12 +2505,8 @@ impl CatalogWriter {
             None => None,
         };
         let gone = |id: NsId| pending_drop == Some(id) || self.tombstones.contains(id.0);
-        catalog.entries.retain(|e| !gone(e.id));
-        if !cfg!(inf_canary_ns_index_record_kept) {
-            catalog.index.entries.retain(|r| !gone(r.ns));
-        }
-        catalog.dropped = self.tombstones.ids();
-        catalog
+        entries.retain(|e| !gone(e.id));
+        NsExport::new(next_id, entries)
     }
 
     /// A notice from a DDL's origin: it retires the pending DDL of its own
@@ -2533,12 +2545,14 @@ impl CatalogWriter {
     }
 
     /// The writer's node gauges (ADR-0189 D11): the book's word, folded
-    /// now, and the pending DDL.
+    /// now, the pending DDL, and the retained section's encoded size.
     fn publish_gauges(&self) {
         let fold = self.fold_at(self.handle.ckpt_board().min_published());
         let gauges = &self.handle.gauges;
         gauges.tombstones.store(TombstoneGauges::of(fold).pack(), Ordering::Release);
         gauges.pending.store(u64::from(self.pending.is_some()), Ordering::Relaxed);
+        let retained = u64::try_from(self.namespaces.encoded_bytes()).unwrap_or(u64::MAX);
+        gauges.catalog_ns_retained_bytes.store(retained, Ordering::Relaxed);
     }
 }
 
@@ -2550,16 +2564,13 @@ impl CatalogWriter {
 /// message loop. DDL, checkpoint epochs, and truncation therefore all
 /// run inside the deterministic loop.
 pub struct ControlInbox {
-    rx: mpsc::Receiver<ControlMsg>,
+    queue: ControlQueue,
     /// The worker's one-slot wake, held so a ring finds it open; the
     /// detached worker never waits on it (its receive is this drain).
     _wake: mpsc::Receiver<()>,
     handle: Arc<ControlHandle>,
     /// The writer itself — inline, deterministic.
     writer: CatalogWriter,
-    /// A request [`ControlInbox::drain_requests`] took past its bound:
-    /// first in line for the next drain, so queue order holds.
-    next: Option<ControlMsg>,
 }
 
 impl std::fmt::Debug for ControlInbox {
@@ -2585,7 +2596,8 @@ impl ControlInbox {
     /// verdict); failed unlinks are ignored (boot GC re-collects).
     ///
     /// # Errors
-    /// The catalog META swap failed — a DDL was acked against it (§8.4).
+    /// The catalog META swap failed — a DDL was acked against it: the
+    /// host's fail-stop (ADR-0026 D2).
     pub fn drain<F: inf_log::fs::SegmentFs>(
         &mut self,
         fs: &F,
@@ -2597,7 +2609,8 @@ impl ControlInbox {
     /// [`drain`](Self::drain), answering at most `requests_max` catalog
     /// requests when it is `Some` (every queued one when `None`): a
     /// request past the bound stays queued, first in line for the next
-    /// drain. Returns the requests answered, refused ones included. Tests:
+    /// drain. Cell 0's queued readiness deltas count as one request a batch.
+    /// Returns the requests answered, refused ones included. Tests:
     /// a harness lets one swap land and holds the next.
     ///
     /// # Errors
@@ -2609,20 +2622,25 @@ impl ControlInbox {
         requests_max: Option<u32>,
     ) -> std::io::Result<u32> {
         let mut answered = 0u32;
-        while let Some(msg) = self.next.take().or_else(|| self.rx.try_recv().ok()) {
+        while let Ok(msg) = self.queue.try_recv() {
             let is_request = match &msg {
-                ControlMsg::Request(_) => true,
+                ControlMsg::Request(_) | ControlMsg::Readiness(_) | ControlMsg::Index(_) => true,
                 ControlMsg::Notice(_) | ControlMsg::Unlink(_) => false,
                 #[cfg(inf_canary_retire_bell_in_channel)]
                 ControlMsg::Wake => false,
             };
             if is_request && requests_max == Some(answered) {
-                self.next = Some(msg);
+                self.queue.put_back(msg);
                 break;
             }
             answered += u32::from(is_request);
             match msg {
                 ControlMsg::Request(req) => self.writer.answer(req, fs, data_dir)?,
+                ControlMsg::Index(req) => self.writer.index(req, fs, data_dir)?,
+                ControlMsg::Readiness(first) => {
+                    let batch = self.queue.readiness_batch(first);
+                    self.writer.readiness(batch, fs, data_dir)?;
+                }
                 ControlMsg::Notice(notice) => self.writer.notice(notice),
                 ControlMsg::Unlink(path) => {
                     let _ = fs.remove_file(&path);
@@ -2740,8 +2758,8 @@ impl ControlHandle {
     {
         let parts = ControlHandle::new_parts::<F::File>(seed, space, start_unix_ms)?;
         let ControlParts { handle, rx, wake, writer, issuers, worker, parts } = parts;
-        let inbox =
-            ControlInbox { rx, _wake: wake, handle: Arc::clone(&handle), writer, next: None };
+        let queue = ControlQueue::new(rx);
+        let inbox = ControlInbox { queue, _wake: wake, handle: Arc::clone(&handle), writer };
         Ok((handle, inbox, issuers, DetachedTier::new(worker, parts)))
     }
 
@@ -2765,10 +2783,6 @@ impl ControlHandle {
         let Partition { clock, owner, participants } =
             issue::partition(CkptBoard::new(space.cells), space.space);
         let next_id = seed.map_or(FIRST_NAMED_NS_ID, |c| c.next_id.max(FIRST_NAMED_NS_ID));
-        let next_index_id = seed.map_or(FIRST_INDEX_ID, |c| c.index.next_id.max(FIRST_INDEX_ID));
-        let next_index_generation = seed.map_or(FIRST_INDEX_GENERATION, |c| {
-            c.index.next_generation.max(FIRST_INDEX_GENERATION)
-        });
         let (tx, rx) = mpsc::sync_channel::<ControlMsg>(256);
         // The worker's one-slot wake (ADR-0156 D3), beside the channel and
         // made as it is (class F at boot): it holds no message's slot.
@@ -2783,8 +2797,6 @@ impl ControlHandle {
         let handle = Arc::new(ControlHandle {
             sender: ControlSender { tx, wake },
             next_ns_id: AtomicU32::new(next_id),
-            next_index_id: AtomicU32::new(next_index_id),
-            next_index_generation: AtomicU64::new(next_index_generation),
             requests_sent: AtomicU64::new(0),
             #[cfg(inf_canary_ns_epoch_at_send)]
             numbered: AtomicU64::new(0),
@@ -2794,6 +2806,7 @@ impl ControlHandle {
             recovery: Arc::new(RecoveryBoard::new(cells, start_unix_ms)),
             memory_board: Arc::new(MemoryBoard::new(cells)),
             index_board: Arc::new(IndexBoard::new(cells)),
+            index_counters: IndexCounters::new(),
             tier: shared,
             ddl_holder: AtomicU16::new(0),
             ddl_generation: AtomicU64::new(0),
@@ -2821,15 +2834,23 @@ impl ControlHandle {
                 .expect("a fresh quota holds at least one unit (IssueSpace: Q >= 1)");
             tombstones.stamp_unstamped(epoch.get());
         }
-        // No DDL is pending at boot: `META` holds every answered one.
+        // One pass seeds the book and the section a first readiness swap
+        // writes (ADR-0215 D3). No DDL is pending at boot: `META` holds
+        // every answered one.
+        let unused = IndexCatalog::default();
+        let index = seed.map_or(&unused, |c| &c.index);
         let writer = CatalogWriter {
             handle: Arc::clone(&handle),
             epochs,
             tombstones,
             grants,
+            book: IndexBook::seed(index),
+            namespaces: NsExport::new(next_id, seed.map_or_else(Vec::new, |c| c.entries.clone())),
+            #[cfg(any(inf_canary_idx_floors_not_covered, inf_canary_idx_shape_keeps_dropping))]
+            booted: index.clone(),
             pending: None,
         };
-        writer.publish_gauges();
+        writer.publish_boot();
         let issuers = CkptIssuers { host, cells: cell_issuers };
         Ok(ControlParts { handle, rx, wake: wake_rx, writer, issuers, worker, parts })
     }
@@ -2873,6 +2894,13 @@ impl<J: SegmentFile + FinalClose> ControlParts<J> {
     }
 }
 
+mod commit;
+mod index;
+use index::{ControlQueue, IndexCounters, IndexRequest};
+pub use index::{IndexGenerationReservation, IndexIdReservation};
+#[cfg(test)]
+#[path = "index_writer_tests.rs"]
+mod index_writer_tests;
 mod runner;
 pub use runner::spawn_in;
 
@@ -2882,8 +2910,8 @@ pub use runner::spawn_in;
 /// `cell_wake`, the park board the worker ends a parked cell's park through.
 ///
 /// The thread fail-stops the process on a failed swap: the catalog is
-/// durability metadata and a lost DDL after its `+OK` would be a §8.2
-/// violation — same rule class as fsync failure.
+/// durability metadata and a lost DDL after its `+OK` would break the
+/// durability contract — same rule class as fsync failure.
 ///
 /// # Errors
 /// [`ControlBootRefused`]: the catalog or the boot reservation is refused
@@ -2902,22 +2930,34 @@ where
     spawn_in(fs, data_dir, seed, CkptSpace::full(cells), start_unix_ms, cell_wake)
 }
 
-/// One message's handling on the control thread.
-fn handle_msg(writer: &mut CatalogWriter, data_dir: &Path, msg: ControlMsg) {
+/// A swap's result on the control thread.
+fn swap_or_stop(swapped: std::io::Result<()>) {
+    if let Err(err) = swapped {
+        // A failed swap is a fail-stop: a DDL may be acknowledged
+        // against it. `process::exit`, never `panic!`: this thread
+        // is detached (its JoinHandle is dropped), so an unwind
+        // would end the control plane alone and leave cells serving
+        // with catalog persistence, checkpoint epochs and delegated
+        // unlinks silently dead, a swallowed death (ADR-0026 D2).
+        eprintln!("FATAL: catalog META swap failed (fail-stop): {err}");
+        std::process::exit(crate::EXIT_DURABLE_FAILSTOP);
+    }
+}
+
+/// One message's handling on the control thread, with the readiness deltas
+/// `queue` holds right behind one.
+fn handle_msg(
+    writer: &mut CatalogWriter,
+    data_dir: &Path,
+    msg: ControlMsg,
+    queue: &mut ControlQueue,
+) {
     match msg {
-        ControlMsg::Request(req) => {
-            if let Err(err) = writer.answer(req, &StdSegmentFs, data_dir) {
-                // §8.4 fail-stop: a DDL was acked against this
-                // swap. `process::exit`, never `panic!` — this
-                // thread is detached (the JoinHandle is dropped),
-                // so an unwind would kill only the control plane
-                // and leave cells serving with catalog
-                // persistence, checkpoint epochs, and delegated
-                // unlinks silently dead (the ADR-0026 D2
-                // swallowed-death class; M2.5-S16 audit fix).
-                eprintln!("FATAL: catalog META swap failed (fail-stop): {err}");
-                std::process::exit(crate::EXIT_DURABLE_FAILSTOP);
-            }
+        ControlMsg::Request(req) => swap_or_stop(writer.answer(req, &StdSegmentFs, data_dir)),
+        ControlMsg::Index(req) => swap_or_stop(writer.index(req, &StdSegmentFs, data_dir)),
+        ControlMsg::Readiness(first) => {
+            let batch = queue.readiness_batch(first);
+            swap_or_stop(writer.readiness(batch, &StdSegmentFs, data_dir));
         }
         ControlMsg::Notice(notice) => writer.notice(notice),
         ControlMsg::Unlink(path) => {
@@ -2938,7 +2978,7 @@ fn handle_msg(writer: &mut CatalogWriter, data_dir: &Path, msg: ControlMsg) {
 #[cfg(test)]
 mod drop_tombstone_tests {
     use inf_store::ddl::{Answer, DdlRefusal};
-    use inf_store::{IndexCatalog, NsCatalog, NsMode, NsSpec};
+    use inf_store::{IndexCatalog, NsCatalog, NsExport, NsMode, NsSpec};
 
     use inf_store::ddl::TombstoneHeld;
 
@@ -2962,7 +3002,11 @@ mod drop_tombstone_tests {
     }
 
     fn catalog(entries: Vec<NsSpec>) -> NsCatalog {
-        NsCatalog { next_id: 64, entries, index: IndexCatalog::default(), dropped: Vec::new() }
+        export(entries).with_index(IndexCatalog::default())
+    }
+
+    fn export(entries: Vec<NsSpec>) -> NsExport {
+        NsExport::new(64, entries)
     }
 
     impl CatalogWriter {
@@ -2971,7 +3015,7 @@ mod drop_tombstone_tests {
         fn decide_as_answered(
             &self,
             intent: Option<&DdlIntent>,
-            export: &NsCatalog,
+            export: &NsExport,
             fold: BookFold,
         ) -> super::DdlVerdict {
             match self.decide(intent, export, fold, self.tiered_room(intent)) {
@@ -3014,16 +3058,16 @@ mod drop_tombstone_tests {
     /// Answers one request through the writer and reads its token: an
     /// export naming nothing, carrying the counter as a program's does.
     #[allow(clippy::disallowed_methods, reason = "test-only: the writer's scratch directory")]
-    fn answered<R: inf_store::ddl::Receipt>(
+    fn answered<R: inf_store::ddl::Receipt<Named = inf_log::NsId, Refusal = DdlRefusal>>(
         w: &mut CatalogWriter,
         dir: &std::path::Path,
         intent: DdlIntent,
         id: inf_log::NsId,
     ) -> Answer<R> {
         let (slot, requested) = inf_store::ddl::answer_slot::<R>(id);
-        let mut export = catalog(Vec::new());
+        let mut export = export(Vec::new());
         export.next_id = w.handle.next_ns_id();
-        let req = CatalogRequest::new(Some(intent), export, Some(slot));
+        let req = CatalogRequest::new(Some(intent), export, slot);
         w.answer(req, &inf_log::fs::StdSegmentFs, dir).expect("the META write");
         requested.answer(w.handle.catalog_word())
     }
@@ -3197,7 +3241,7 @@ mod drop_tombstone_tests {
     #[test]
     fn the_cap_admits_paces_or_refuses_by_the_writers_fold() {
         let cap = u32::try_from(DROPPED_NS_MAX).expect("256");
-        let export = catalog(Vec::new());
+        let export = export(Vec::new());
         let durable = |w: &CatalogWriter, id: u32| create(w, entry(id));
         let memory = |w: &CatalogWriter, id: u32| {
             let mut spec = entry(id);
@@ -3339,7 +3383,7 @@ mod drop_tombstone_tests {
     fn the_writer_decides_each_row_of_its_table() {
         let mut w = writer();
         let drop_of = |id: u32| DdlIntent::Drop { id: inf_log::NsId(id), tombstone: true };
-        let export = catalog(vec![entry(16)]);
+        let export = export(vec![entry(16)]);
         let fold = w.fold_at(0);
         assert_eq!(w.decide_as_answered(None, &export, fold), super::DdlVerdict::Accepted);
         let mut taken = entry(40);
@@ -3386,7 +3430,7 @@ mod drop_tombstone_tests {
     #[test]
     fn a_create_whose_id_is_not_the_counter_next_is_refused() {
         let w = writer();
-        let export = catalog(Vec::new());
+        let export = export(Vec::new());
         let not_next = super::DdlVerdict::Refused(DdlRefusal::IdNotNext);
         let next = w.handle.next_ns_id();
         let stale = DdlIntent::Create { reserved: entry(next - 1).id, spec: entry(next - 1) };
@@ -3463,8 +3507,7 @@ mod drop_tombstone_tests {
             inf_store::ddl::answer_slot::<inf_store::ddl::CreatePersisted>(entry(40).id);
         let mut taken = entry(40);
         taken.name = b"ns16".to_vec();
-        let req =
-            CatalogRequest::new(Some(create(&w, taken)), catalog(vec![entry(16)]), Some(slot));
+        let req = CatalogRequest::new(Some(create(&w, taken)), export(vec![entry(16)]), slot);
         w.answer(req, &inf_log::fs::StdSegmentFs, &dir).expect("a refusal writes nothing");
         assert!(!dir.join("META").exists() && !dir.join("META.new").exists(), "no META write");
         assert!(w.pending.is_none());
@@ -3478,9 +3521,9 @@ mod drop_tombstone_tests {
         let (slot, requested) =
             inf_store::ddl::answer_slot::<inf_store::ddl::CreatePersisted>(entry(41).id);
         // The export a program sends carries the counter it reserved from.
-        let mut export = catalog(vec![entry(16)]);
+        let mut export = export(vec![entry(16)]);
         export.next_id = 41;
-        let req = CatalogRequest::new(Some(create(&w, entry(41))), export, Some(slot));
+        let req = CatalogRequest::new(Some(create(&w, entry(41))), export, slot);
         w.answer(req, &inf_log::fs::StdSegmentFs, &dir).expect("the META write");
         assert!(dir.join("META").exists(), "an acceptance writes META");
         assert_eq!(handle.next_ns_id(), 42, "the acceptance committed its id");

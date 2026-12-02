@@ -557,7 +557,7 @@ fn a_parked_cell_is_woken_by_its_results() {
     let mut inbox = DeadlineInbox { rx: control_rx, wake: wake_rx, stop: Arc::clone(&stop) };
     let worker_thread = std::thread::spawn(move || {
         let mut worker = worker;
-        while !worker.iterate(&mut inbox, &StdSegmentFs, drop) {}
+        while !worker.iterate(&mut inbox, &StdSegmentFs, |msg, _| drop(msg)) {}
         worker
     });
     let pos = writer.positions().next().expect("position 0");
@@ -764,7 +764,7 @@ impl WorkerRig {
     fn iterate(&mut self, iteration: usize) -> usize {
         let mut handled = 0;
         let Self { rig, inbox, fs, served, handled: order, .. } = self;
-        let _ = rig.tier.worker().iterate(inbox, fs, |msg| {
+        let _ = rig.tier.worker().iterate(inbox, fs, |msg, _| {
             if let ControlMsg::Unlink(path) = msg {
                 handled += 1;
                 order.push(path);

@@ -34,6 +34,42 @@ pub const WIRE_BUFFERS_BYTES: &str = "wire_buffers_bytes";
 pub const CONN_STATE_BYTES: &str = "conn_state_bytes";
 pub const PROCESS_RSS: &str = "process_rss";
 
+/// Whose bytes an attribution domain's INFO field counts, so a fold over
+/// the cells' INFO counts each once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Population {
+    /// One cell's own bytes: summed over the cells.
+    CellSum,
+    /// The node's one copy, which every cell's INFO repeats: read once.
+    NodeOnce,
+}
+
+/// The memory attribution domains that `sum(domains)` compares with RSS
+/// (L5), by their INFO field names, each with its population: the one list
+/// every attribution fold reads. A field a leg does not render reads as 0,
+/// so the whole list is safe on every leg (the tiering terms count only
+/// where a tiered namespace exists). `tiering_reserved_bytes` is absent:
+/// reserved address space is not resident, and counting it would lower a
+/// divergence with bytes RSS never saw.
+pub const ATTRIBUTION_DOMAINS: &[(&str, Population)] = &[
+    ("records_resident_bytes", Population::CellSum),
+    (INDEX_BYTES, Population::CellSum),
+    (WHEEL_BYTES, Population::CellSum),
+    (EVICT_BYTES, Population::CellSum),
+    (DOC_RESIDENT_BYTES, Population::CellSum),
+    (DOC_SCRATCH_BYTES, Population::CellSum),
+    (DOC_PATH_CACHE_BYTES, Population::CellSum),
+    (WIRE_BUFFERS_BYTES, Population::CellSum),
+    (CONN_STATE_BYTES, Population::CellSum),
+    ("pubsub_state_bytes", Population::CellSum),
+    ("log_staging_bytes", Population::CellSum),
+    ("ckpt_buffer_bytes", Population::CellSum),
+    ("tiering_committed_bytes", Population::CellSum),
+    ("tiering_index_bytes", Population::CellSum),
+    // The catalog writer's retained namespace section, one a node.
+    ("used_memory_catalog_ns_retained", Population::NodeOnce),
+];
+
 /// All tripwire counter names, for report generators and scrape validation.
 pub const ALL: &[&str] = &[
     SQES_PER_SUBMIT,

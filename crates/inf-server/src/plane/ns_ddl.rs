@@ -777,7 +777,7 @@ async fn await_answer<R: Receipt, O: PlaneObserver + 'static, F: SegmentFs + Clo
     shared: &Rc<Shared<O, F>>,
     control: &ControlHandle,
     mut requested: Requested<R>,
-) -> Result<R, DdlRefusal> {
+) -> Result<R, R::Refusal> {
     loop {
         match requested.answer(control.catalog_word()) {
             Answer::Pending(again) => requested = again,
@@ -826,11 +826,7 @@ async fn program_ns_create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
             Ok(reserved) => reserved,
             Err(refusal) => return error_reply(shared, proto, refusal.render()),
         };
-        let export = shared.store.borrow().export_catalog(
-            control.next_ns_id(),
-            control.next_index_id(),
-            control.next_index_generation(),
-        );
+        let export = shared.store.borrow().export_catalog(control.next_ns_id());
         let requested = control.request_create(export, spec.clone(), reserved);
         match await_answer(shared, control, requested).await {
             Ok(receipt) => break receipt,
@@ -929,11 +925,7 @@ async fn program_ns_drop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     }
     Admission::pace_on_gauges(&mut admission, shared, control).await;
     let receipt = loop {
-        let export = shared.store.borrow().export_catalog(
-            control.next_ns_id(),
-            control.next_index_id(),
-            control.next_index_generation(),
-        );
+        let export = shared.store.borrow().export_catalog(control.next_ns_id());
         let requested = control.request_drop(export, spec.id, cleanup.has_tombstone());
         match await_answer(shared, control, requested).await {
             Ok(receipt) => break receipt,
@@ -1017,11 +1009,7 @@ async fn rollback_create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     notice: NoticeDue,
 ) {
     let Rollback { id, name, mode, cleanup } = rollback;
-    let export = shared.store.borrow().export_catalog(
-        control.next_ns_id(),
-        control.next_index_id(),
-        control.next_index_generation(),
-    );
+    let export = shared.store.borrow().export_catalog(control.next_ns_id());
     let requested = control.request_drop(export, id, cleanup.has_tombstone());
     let notice = notice.roll_back();
     let Ok(receipt) = await_answer(shared, control, requested).await else {
@@ -1076,11 +1064,7 @@ async fn program_ns_set<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
     if let Some(error) = fan_all_or_first_error(shared, units, proto, &fan_argv).await {
         return error;
     }
-    let export = shared.store.borrow().export_catalog(
-        control.next_ns_id(),
-        control.next_index_id(),
-        control.next_index_generation(),
-    );
+    let export = shared.store.borrow().export_catalog(control.next_ns_id());
     let requested = control.request_set(export, id);
     match await_answer(shared, control, requested).await {
         Ok(_receipt) => simple_reply(shared, proto, "OK"),

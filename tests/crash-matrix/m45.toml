@@ -93,3 +93,30 @@ point = "idx_apply_trip"
 tier = "node"
 test = "crash-matrix::sidecar::a_tail_trip_turns_the_load_into_a_rebuild"
 expect = "degraded-tail-rebuilds"
+
+# The catalog writer's three swap cuts (ADR-0189 D2, ADR-0216 D20), each at a
+# namespace DROP, a declaration delta and an applied readiness delta, at the
+# detached inbox; a boot is a decode of META, the writer's only state.
+#   meta-old-unanswered — a cut before the swap: META is the old catalog, the
+#                         word did not move
+#   meta-new-unanswered — a cut after the swap: META is the new catalog whole,
+#                         the word did not move
+#   meta-new-answered   — a cut after the answer: META is the new catalog
+#                         whole, the word moved
+[[row]]
+point = "catalog_cut_before_swap"
+tier = "node"
+test = "inf-server::index_catalog::a_cut_at_each_step_of_each_acceptance_leaves_meta_old_or_new"
+expect = "meta-old-unanswered"
+
+[[row]]
+point = "catalog_cut_after_swap"
+tier = "node"
+test = "inf-server::index_catalog::a_cut_at_each_step_of_each_acceptance_leaves_meta_old_or_new"
+expect = "meta-new-unanswered"
+
+[[row]]
+point = "catalog_cut_after_answer"
+tier = "node"
+test = "inf-server::index_catalog::a_cut_at_each_step_of_each_acceptance_leaves_meta_old_or_new"
+expect = "meta-new-answered"

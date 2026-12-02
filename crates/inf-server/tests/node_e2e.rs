@@ -11629,6 +11629,17 @@ fn a_ddl_stopped_after_its_answer_leaves_no_ddl_pending() {
     assert!(text.contains("ns_ddl_pending:0\r\n"), "no DDL is left pending: {text}");
     assert!(text.contains("ns_ddl_notices_stale:0\r\n"), "every notice retired its DDL: {text}");
     assert!(!text.contains("catalog_epoch:0\r\n"), "the writer answered requests: {text}");
+    // A node with no index: no declaration, and cell 0 sends no readiness.
+    for field in ["idx_delta_refused", "idx_delta_stale", "idx_readiness_confirmed"] {
+        assert!(text.contains(&format!("{field}:0\r\n")), "{field}: {text}");
+    }
+    assert!(!text.contains("catalog_ns_retained_bytes:0\r\n"), "the section held: {text}");
+    // `INFO memory` folds the same gauge, node population.
+    let held = text.split("catalog_ns_retained_bytes:").nth(1).and_then(|v| v.split("\r\n").next());
+    let held = held.expect("INFO persistence renders the retained section");
+    let line = format!("used_memory_catalog_ns_retained:{held}\r\n");
+    let memory = info_text(&mut c, b"memory");
+    assert!(memory.contains(&line), "{line}: {memory}");
     drop(c);
     node.stop();
     std::fs::remove_dir_all(&dir).ok();
