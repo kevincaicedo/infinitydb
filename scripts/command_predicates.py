@@ -126,6 +126,11 @@ TABLE_DATA = {
 # The one function that reads a form's slot (`SubId::slot`, private to the table's module):
 # check_rows's mark. A read anywhere else is a number a list can be keyed by.
 SLOT_READER = (TABLE_FILE, "mark")
+# A catch-all arm: `_`, or a lone binding (`other`, `ref x`, `x @ _`), a guard or not. Clippy's
+# wildcard_enum_match_arm skips a `#[doc(hidden)]` variant, so a binding that catches only the
+# uninhabited one builds until a form is added; the gate refuses it in an admitted match first.
+CATCH_ALL = re.compile(r"\s*\|?\s*(?:_|(?:ref\s+)?(?:mut\s+)?(?!(?:true|false)\b)[a-z_]\w*"
+                       r"(?:\s*@\s*_)?)\s*(?:if\b.*)?", re.S)
 # S9's detail for an `as` cast of a `CommandId` parameter, counted as a path of its function.
 CAST = "a cast of a CommandId parameter"
 SHAPES = ("S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9")
@@ -520,7 +525,7 @@ def shapes(src, names_upper):
         space = space_of("\n".join(pats), tables)
         if space:
             enums = sorted({e for e, _ in enum_paths("\n".join(pats), ID_ENUMS)})
-            wildcard = any(re.fullmatch(r"\s*_\s*(if\b.*)?", p, re.S) for p in pats)
+            wildcard = any(CATCH_ALL.fullmatch(p) for p in pats)
             add("S7", space, m.start(), f"match {'/'.join(enums)}" + (" _" if wildcard else ""))
     for m in re.finditer(r"\b(if|while)\s+let\b|(?<![\w.])let\b", m_):
         ch, at = first_of(m_, m.end(), "=;")
