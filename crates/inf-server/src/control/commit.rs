@@ -46,6 +46,14 @@ impl CatalogWriter {
         if inf_foundation::fault::fire(crate::fault::CATALOG_CUT_BEFORE_SWAP) {
             return Err(cut(crate::fault::CATALOG_CUT_BEFORE_SWAP));
         }
+        // ADR-0216 D11.4: a payload whose book names a named namespace the
+        // shaped section lacks is one no boot decodes. The book and the
+        // section are the writer's own state, so the writer stops here, before
+        // the swap, rather than leave a data directory that cannot boot.
+        if !cfg!(inf_canary_idx_payload_ns_unchecked) {
+            let held = self.book.section().namespaces_held(&self.namespaces.entries);
+            assert!(held.is_ok(), "the book names a namespace its payload lacks: {held:?}");
+        }
         // Canary: the verdict is answered over a payload not yet durable.
         if cfg!(any(inf_canary_ns_answer_before_swap, inf_canary_idx_answer_before_swap)) {
             self.publish_gauges();

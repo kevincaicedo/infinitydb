@@ -159,6 +159,39 @@ impl IndexCatalog {
             && self.next_id == FIRST_INDEX_ID
             && self.next_generation == FIRST_INDEX_GENERATION
     }
+
+    /// Every record keeps ADR-0216 D11.4's namespace rule against
+    /// `ns_entries`, a payload's namespace section ([`index_namespace_rule`]):
+    /// the first record that breaks it, as its decode refusal.
+    ///
+    /// # Errors
+    /// `IndexUnknownNamespace` or `IndexOnTieredNamespace` of that record.
+    pub fn namespaces_held(&self, ns_entries: &[NsSpec]) -> Result<(), CatalogError> {
+        self.entries.iter().try_for_each(|record| index_namespace_rule(record.ns, ns_entries))
+    }
+}
+
+/// ADR-0216 D11.4's namespace rule for one index record: a default namespace
+/// (`0..16`) is always valid; a named one is an entry of the same payload's
+/// namespace section, and not tiered (ADR-0072 D8a). The decoder refuses a
+/// record that breaks it, and the catalog writer stops before a swap whose
+/// payload would, so no payload the writer swaps is one a boot refuses.
+///
+/// # Errors
+/// `IndexUnknownNamespace` for a named namespace the section lacks;
+/// `IndexOnTieredNamespace` for a tiered one.
+pub fn index_namespace_rule(ns: NsId, ns_entries: &[NsSpec]) -> Result<(), CatalogError> {
+    if ns.0 < FIRST_NAMED_NS_ID {
+        return Ok(());
+    }
+    let spec = ns_entries
+        .iter()
+        .find(|e| e.id == ns)
+        .ok_or(CatalogError::IndexUnknownNamespace(ns.0))?;
+    if spec.tier.is_some() {
+        return Err(CatalogError::IndexOnTieredNamespace(ns.0));
+    }
+    Ok(())
 }
 
 /// The node's namespace catalog: the id counter plus every named entry,
@@ -653,19 +686,9 @@ fn decode_index_record(
     if generation < FIRST_INDEX_GENERATION {
         return Err(CatalogError::InvalidIndexRecord("reserved generation 0"));
     }
-    let ns = r.u32_le()?;
-    if ns >= FIRST_NAMED_NS_ID {
-        // Defaults (0..16) are implicitly valid; a named target must
-        // exist in this same payload, and tiered namespaces refuse
-        // indexes (ADR-0072 D8a) — bytes claiming one are corrupt.
-        let spec = ns_entries
-            .iter()
-            .find(|e| e.id.0 == ns)
-            .ok_or(CatalogError::IndexUnknownNamespace(ns))?;
-        if spec.tier.is_some() {
-            return Err(CatalogError::IndexOnTieredNamespace(ns));
-        }
-    }
+    let ns = NsId(r.u32_le()?);
+    // Bytes that break the namespace rule are corrupt.
+    index_namespace_rule(ns, ns_entries)?;
     let state = index_state_from_byte(r.u8()?)?;
     let key_type = index_key_type_from_byte(r.u8()?)?;
     let encoding_version = r.u16_le()?;
@@ -688,7 +711,7 @@ fn decode_index_record(
     if !valid_ns_name(&name) {
         return Err(CatalogError::InvalidIndexRecord("invalid index name"));
     }
-    Ok(IndexSpec { id: IndexId(id), generation, ns: NsId(ns), name, program, key_type, state })
+    Ok(IndexSpec { id: IndexId(id), generation, ns, name, program, key_type, state })
 }
 
 fn index_state_to_byte(state: IndexState) -> u8 {

@@ -7,6 +7,7 @@
 #![cfg(feature = "doc")]
 
 use std::collections::BTreeSet;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -734,6 +735,26 @@ fn a_verdict_is_answered_over_a_durable_payload() {
         let rig = Rig::boot(rig.fs);
         assert_eq!(rig.meta().index, held(), "the boot after a failed swap: {decl:?}");
     }
+}
+
+/// A namespace request whose export lacks a namespace a book record names
+/// stops the writer before its swap (ADR-0216 D11.4): `META` stays one a
+/// boot decodes, and nothing is answered.
+#[test]
+fn a_payload_names_only_namespaces_it_holds() {
+    let mut rig = Rig::of(section(vec![record(1, NAMED[0], IndexState::Ready)]));
+    let before = rig.meta();
+    let export = NsExport::new(40, vec![namespace(NAMED[1])]);
+    let token = rig.control.request_set(export, NsId(NAMED[1]));
+    let word = rig.control.catalog_word();
+    let inbox = &mut rig.inbox;
+    let fs = &rig.fs;
+    let drained = panic::catch_unwind(AssertUnwindSafe(|| inbox.drain(fs, Path::new(DIR))));
+    let meta = super::load_catalog_from(&rig.fs, Path::new(DIR));
+    assert!(meta.is_ok(), "writer.ns_live: the writer swapped a META no boot decodes: {meta:?}");
+    assert!(drained.is_err(), "the writer stops before the swap");
+    assert_eq!(rig.meta(), before, "the stopped request wrote nothing");
+    assert!(matches!(token.answer(word), Answer::Pending(_)), "writer.ack_after_swap: answered");
 }
 
 /// A refusal is answered with nothing written and nothing moved but the

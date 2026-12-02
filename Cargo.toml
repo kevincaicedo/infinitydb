@@ -211,6 +211,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_idx_floors_not_covered)',
     'cfg(inf_canary_idx_hint_before_swap)',
     'cfg(inf_canary_idx_hint_patched)',
+    'cfg(inf_canary_idx_payload_ns_unchecked)',
     'cfg(inf_canary_idx_readiness_creates)',
     'cfg(inf_canary_idx_readiness_ignores_generation)',
     'cfg(inf_canary_idx_rebuild_ignores_old)',
