@@ -86,7 +86,7 @@ pub const DEFAULT_DBS: usize = 16;
 /// trade (Redis evicts unboundedly inline; recorded deviation).
 const INLINE_MAX_EVICTIONS: u32 = 512;
 // A spare freed inline counts against the pass's bound too, so a row above it
-// could never bind (RV-W15C-06).
+// could never bind.
 const _: () = assert!(
     crate::limits::IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX <= INLINE_MAX_EVICTIONS,
     "the write's trim row binds within the inline pass"

@@ -762,7 +762,7 @@ mod tests {
 
     /// The gate, reached through `free_for_write`, frees at most its row of
     /// spares and answers `OOM` with a tree still marked and no key dead: the
-    /// row binds, the pass's own bound being no lower (RV-W15C-06).
+    /// row binds, the pass's own bound being no lower.
     #[test]
     fn a_write_at_the_limit_frees_its_row_and_no_more() {
         let row = u64::from(IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX);
