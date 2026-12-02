@@ -615,7 +615,7 @@ fn client_state(s: State, dispatcher: Dispatcher, cx: &Product, tally: &mut Tall
     // compared.
     let get =
         Form { row: cx.get_row, sub: None, argc: 2, point: Point::WellFormed, container: false };
-    let get_passes = halves(&get, &cx.rows, s, false) == Class::Ran;
+    let get_half = halves(&get, &cx.rows, s, false);
     let answered_frozen: Vec<bool> = cases
         .iter()
         .zip(&base)
@@ -645,8 +645,14 @@ fn client_state(s: State, dispatcher: Dispatcher, cx: &Product, tally: &mut Tall
         let written = rig.written(0, case.fd);
         let form = &cx.forms[case.form];
         if case.lane == Lane::L4BehindBlocked {
-            let parked = classify(nth_reply(&written[base..], 0)) == Class::Ran;
-            assert_eq!(parked, get_passes, "L4 parks where the guards pass GET: {s:?}");
+            let get_class = classify(nth_reply(&written[base..], 0));
+            let parked = get_class == Class::Ran;
+            // The halves answer L4's blocking GET too: one that differs is a
+            // difference of its own, read before L4's case.
+            if parked != (get_half == Class::Ran) {
+                let key = (case.lane, dispatcher, get_class, get_half, Point::WellFormed, s);
+                tally.outside.entry(key).or_default().push("GET, L4's blocker".to_owned());
+            }
             if !parked {
                 tally.unreachable_cases += 1;
                 continue;
