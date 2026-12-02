@@ -20,7 +20,10 @@
 //! - the boot accepts the catalog and derives the hint from it alone.
 //!
 //! Engagement: each cut point must cut at least one acceptance of a trace,
-//! and all three the same number, since every acceptance passes all three.
+//! and each exactly as many as the uncut run had steps that moved the
+//! persisted epoch: every acceptance passes all three, and in these traces
+//! a step that moves the epoch is an acceptance that swapped. A path that
+//! swaps and answers without passing the cuts moves the epoch uncut.
 
 use std::path::Path;
 use std::rc::Rc;
@@ -250,9 +253,9 @@ impl Node {
             }
             Step::Set => {
                 let export = self.cell.export_catalog(NEXT_NS_ID);
-                drop(control.request_set(export, NsId(NAMED[0])));
+                let token = control.request_set(export, NsId(NAMED[0]));
                 self.inbox.drain(&self.disk, Path::new(DIR))?;
-                true
+                matches!(token.answer(word), Answer::Accepted(_))
             }
             Step::Drop(ns) => {
                 let export = self.cell.export_catalog(NEXT_NS_ID);
@@ -319,13 +322,26 @@ fn judge_boot(trace: &Trace, disk: SimDisk, steps: usize, label: &str) -> Vec<St
     found
 }
 
-/// The uncut run: `META` before each step and after the last, and the
-/// final disk.
-fn uncut(trace: &Trace) -> Result<(Vec<NsCatalog>, SimDisk), String> {
+/// The uncut run.
+struct Uncut {
+    /// `META` before each step and after the last.
+    metas: Vec<NsCatalog>,
+    /// The steps that moved the persisted epoch, in order.
+    swapped: Vec<usize>,
+    /// The final disk.
+    disk: SimDisk,
+}
+
+fn uncut(trace: &Trace) -> Result<Uncut, String> {
     let mut node = Node::fresh(trace)?;
     let mut metas = vec![meta(&node.disk)?];
-    for step in &trace.steps {
+    let mut swapped = Vec::new();
+    for (at, step) in trace.steps.iter().enumerate() {
+        let epoch = node.control.persisted_epoch();
         let accepted = node.send(*step).map_err(|e| format!("uncut: {step:?}: {e}"))?;
+        if node.control.persisted_epoch() > epoch {
+            swapped.push(at);
+        }
         if !accepted {
             return Err(format!(
                 "{}: uncut: {step:?} was refused: the race is not run",
@@ -343,7 +359,7 @@ fn uncut(trace: &Trace) -> Result<(Vec<NsCatalog>, SimDisk), String> {
         })?;
         metas.push(after);
     }
-    Ok((metas, node.disk))
+    Ok(Uncut { metas, swapped, disk: node.disk })
 }
 
 /// One run with `cut` armed at the `nth` acceptance: `None` when no
@@ -390,7 +406,7 @@ fn cut_run(trace: &Trace, cut: Cut, nth: u64, metas: &[NsCatalog]) -> Option<Vec
 
 /// Every check of `trace`: its uncut run, then each cut at each acceptance.
 fn sweep(trace: &Trace) -> Vec<String> {
-    let (metas, disk) = match uncut(trace) {
+    let Uncut { metas, swapped, disk } = match uncut(trace) {
         Ok(run) => run,
         Err(err) => return vec![err],
     };
@@ -407,8 +423,12 @@ fn sweep(trace: &Trace) -> Vec<String> {
     if cuts[0] == 0 {
         found.push(format!("{}: VACUOUS: no acceptance reached a cut", trace.name));
     }
-    if cuts.iter().any(|&count| count != cuts[0]) {
-        found.push(format!("{}: the three cuts landed {cuts:?} times", trace.name));
+    let swaps = swapped.len() as u64;
+    if cuts.iter().any(|&count| count != swaps) {
+        found.push(format!(
+            "{}: the three cuts landed {cuts:?} times, the uncut run swapped {swaps} times",
+            trace.name
+        ));
     }
     found
 }
