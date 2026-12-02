@@ -7,12 +7,8 @@ kept), so braces, keywords and paths are read from code alone; and the literal l
 and S5 read. Items (`mod`, `impl`, `trait`, `fn`, `const`, `static`) are found by brace
 matching on the masked text, and a site belongs to the innermost one.
 
-The shapes it counts are the shell gate's header. What a text scan cannot see is held by review
-(L13's last rung), as that header lists it: code a proc macro, a build script or an `include!`
-writes; an id enum handed to a macro (`$e::$v`); a decision a trait or a derive carries (`Hash`
-or `Ord` keys, `Debug` text, `discriminant`, a generic bound); a list, comparison or cast built
-from id values with no path written and no parameter cast; a fork through an entry point's own
-function, or through `RowIndex::find` inside inf-wire.
+The shapes it counts, and what a text scan cannot see (held by review, L13's last rung), are
+the shell gate's header, stated there alone.
 """
 
 import os
@@ -360,38 +356,59 @@ def binds(src, name, homes, depth=0):
     return False
 
 
-CALL = r"(?<![\w.])(?:(?:inf_wire|crate|super|command|table)\s*::\s*)*{name}\s*\("
+# A call: the name, a turbofish or none (`resolve_name::<>(…)`), then `(`.
+CALLED = r"(?:\s*::\s*<[^;{}()]*>)?\s*\("
+# A path to a lookup function not called there: the function taken as a value. A macro, a path
+# through the name and a `name: Type` are none; a turbofish with no call after it is one.
+NOT_CALLED = rf"\b(?!{CALLED})(?!\s*(?:!|:(?!:\s*<)))"
+DECLARES = re.compile(r"\b(?:fn|mod|let|mut|struct|enum|const|static|type)\s*$")
+# Read at any root (RV-W11C-01): an alias of inf_wire, a `crate::` re-export, any path reaches
+# the fork's function by its own name, which no other function of the tree bears.
+ANY_ROOT = ("resolve_name",)
+
+
+def lookup_path(src, name, homes, before, after):
+    """A path to `name` as this file can spell one: any root for ANY_ROOT; a name the file binds
+    free or through the registry's modules; else through `inf_wire::` (`crate::` in inf-wire)."""
+    if name in ANY_ROOT:
+        return re.compile(rf"{before}{name}{after}")
+    if binds(src, name, homes):
+        return re.compile(rf"{before}(?:(?:inf_wire|crate|super|command|table)\s*::\s*)*"
+                          rf"{name}{after}")
+    roots = "inf_wire|crate" if src.path.startswith("crates/inf-wire/") else "inf_wire"
+    return re.compile(rf"\b(?:{roots})\s*::\s*(?:command\s*::\s*)?(?:table\s*::\s*)?"
+                      rf"{name}{after}")
 
 
 def calls(src, name, homes):
-    if binds(src, name, homes):
-        pattern = re.compile(CALL.format(name=name))
-    else:
-        roots = "inf_wire|crate" if src.path.startswith("crates/inf-wire/") else "inf_wire"
-        pattern = re.compile(rf"\b(?:{roots})\s*::\s*(?:command\s*::\s*)?(?:table\s*::\s*)?"
-                             rf"{name}\s*\(")
-    for m in pattern.finditer(src.masked):
+    for m in lookup_path(src, name, homes, r"(?<![\w.])", CALLED).finditer(src.masked):
         if re.search(r"\bfn\s*$", src.masked[max(0, m.start() - 8):m.start()]):
             continue
         yield m.start()
 
 
-# A path to a lookup function not called there: the function taken as a value.
-NOT_CALLED = r"\b(?!\s*(?:\(|!|:))"
-DECLARES = re.compile(r"\b(?:fn|mod|let|mut|struct|enum|const|static|type)\s*$")
+def renames_inf_wire(text):
+    """Whether a `use` item renames the crate: `inf_wire as w`, or `self as w` at the top level
+    of an `inf_wire::{…}` group."""
+    if re.search(r"\binf_wire\s+as\b", text):
+        return True
+    for m in re.finditer(r"\binf_wire\s*::\s*\{", text):
+        depth, top = 1, []
+        for ch in text[m.end():]:
+            depth += (ch == "{") - (ch == "}")
+            if not depth:
+                break
+            top.append(ch if depth == 1 else " ")
+        if re.search(r"(?<![\w:])self\s+as\b", "".join(top)):
+            return True
+    return False
 
 
 def references(src, name, homes):
     """Each path to `name` taken as a value (`let f = resolve_name;`, `.map(resolve)`): a call
     through it later is no call of `name`. A `use` item, a declaration of the name, a method,
     a field, a macro and a path through `name` are not such a value."""
-    if binds(src, name, homes):
-        pattern = re.compile(rf"(?<![\w.$])(?:(?:inf_wire|crate|super|command|table)\s*::\s*)*"
-                             rf"{name}{NOT_CALLED}")
-    else:
-        roots = "inf_wire|crate" if src.path.startswith("crates/inf-wire/") else "inf_wire"
-        pattern = re.compile(rf"\b(?:{roots})\s*::\s*(?:command\s*::\s*)?(?:table\s*::\s*)?"
-                             rf"{name}{NOT_CALLED}")
+    pattern = lookup_path(src, name, homes, r"(?<![\w.$])", NOT_CALLED)
     uses = [(m.start(), m.end()) for m in re.finditer(r"\buse\b[^;]*;", src.masked)]
     for m in pattern.finditer(src.masked):
         if DECLARES.search(src.masked[max(0, m.start() - 8):m.start()]):
@@ -628,9 +645,14 @@ def shapes(src, names_upper):
             add("R", "both", m.start(), "a `use` of an id enum's variants")
         elif MACRO_VAR.search(text):
             add("R", "both", m.start(), "a `use` whose path holds a macro variable")
-        elif re.search(r"\b(?:lookup|resolve|resolve_name)\s+as\b", text) and \
-                re.search(r"\b(?:inf_wire|command|table)\b", text):
+        elif renames_inf_wire(text):
+            add("R", "both", m.start(), "a `use` or `extern crate` that renames inf_wire")
+        elif re.search(r"\bresolve_name\s+as\b", text) or \
+                (re.search(r"\b(?:lookup|resolve)\s+as\b", text) and
+                 re.search(r"\b(?:inf_wire|command|table)\b", text)):
             add("R", "both", m.start(), "a `use` that renames a lookup function")
+    for m in re.finditer(r"\bextern\s+crate\s+inf_wire\s+as\b", m_):
+        add("R", "both", m.start(), "a `use` or `extern crate` that renames inf_wire")
     for m in re.finditer(rf"\btype\s+\w+\s*(?:<[^=;]*>)?\s*=\s*(?:[\w:]*::)?(?:{gated})\s*;",
                          m_):
         add("R", "both", m.start(), "a `type` alias of an id enum")

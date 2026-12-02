@@ -18,8 +18,10 @@
 #       (`==`, `!=`, `eq_ignore_ascii_case`, a match arm), in a list of two or
 #       more such names, or as a `name:` field of a static table outside inf-wire;
 #   S6  a call of the registry's `lookup`, or the table's `resolve` or
-#       `resolve_name`, outside an entry point, or a path to one taken as a
-#       value (a `fn` pointer, a `map` argument), which no entry point admits;
+#       `resolve_name` (a turbofish before its `(` or none), outside an entry
+#       point, or a path to one taken as a value (a `fn` pointer, a `map`
+#       argument), which no entry point admits; `resolve_name` at any root (an
+#       alias, a `crate::` re-export);
 #   S7  a `match`, `if let`, `while let` or `let … else` whose patterns name an
 #       id path: the forests;
 #   S8  a function, `From`, `TryFrom`, `Into` or `TryInto` from a table type to
@@ -34,8 +36,9 @@
 # A `macro_rules!` body is read as code, where it is written.
 # Refused in both spaces, with no row: a `use` that renames an id enum or
 # imports its variants, or whose path holds a macro variable, or that renames
-# `lookup`, `resolve` or `resolve_name`; a `type` alias of an id enum;
-# `Self::` in an `impl` of one: each hides a path or a call from every shape.
+# `lookup`, `resolve` or `resolve_name`; a `use` or `extern crate` that
+# renames `inf_wire`; a `type` alias of an id enum; `Self::` in an `impl` of
+# one: each hides a path or a call from every shape.
 # The build refuses an `as` cast of a `TableId` or `SubId` (each has an
 # uninhabited variant), `RowIndex::find` outside inf-wire in a shipped build
 # (crate-private but under `test` or `fuzzing`), and a catch-all arm, `_` or a
@@ -108,7 +111,10 @@
 #   (`[a.sub(), b.sub()]`, `a.sub() == b.sub()`), and a cast of a `CommandId`
 #   that is no parameter (a local, a field, a closure's argument);
 # - a third fork that calls an entry point's own function from a new site,
-#   or one inside inf-wire that calls `RowIndex::find`.
+#   or one inside inf-wire that calls `RowIndex::find`;
+# - `lookup` or `resolve` re-exported and called through `crate::` from
+#   another file, or through a dependency renamed in a manifest
+#   (`package = "inf-wire"`).
 #
 # INF_CHECK_ROOT=<dir> reads another tree (the self-test's fixtures);
 # INF_COMMAND_PREDICATES_BASE_REF=<ref> names the base tip (default origin/main).

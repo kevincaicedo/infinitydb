@@ -12963,6 +12963,37 @@ root=$(cp_case by-value crates/inf-server/src/plane/lane.rs 'fn fork4(name: &[u8
 }')
 expect_red_because "command-predicates: S6, resolve_name taken as a value" \
     "fork4: S6 over the table's types, resolve_name as a value" cp_run "$root"
+# A fork spelled through another root or a turbofish (RV-W11C-01): `resolve_name` counts at any
+# root, a call admits `::<…>` before its `(`, and a renamed inf_wire is refused.
+for plant in \
+    "alias|fork8: S6 over the table's types, resolve_name(|use inf_wire as wire;
+
+fn fork8(name: &[u8]) -> bool {
+    wire::resolve_name(&wire::TABLE, name).is_some()
+}" \
+    "turbofish|fork9: S6 over the table's types, resolve_name(|fn fork9(name: &[u8]) -> bool {
+    inf_wire::resolve_name::<>(&inf_wire::TABLE, name).is_some()
+}" \
+    "resolve-turbofish|fork11: S6 over the table's types, resolve(|fn fork11(row: &'static CommandRow, argv: &[&[u8]]) {
+    let _ = inf_wire::resolve::<>(row, argv);
+}" \
+    "turbofish-value|fork12: S6 over the table's types, resolve_name as a value|fn fork12() {
+    let _f = inf_wire::resolve_name::<>;
+}" \
+    "use-as|that renames inf_wire|use inf_wire as wire;" \
+    "use-self|that renames inf_wire|use inf_wire::{Parsed, self as wire};" \
+    "extern|that renames inf_wire|extern crate inf_wire as wire;"; do
+    cp_rest=${plant#*|}
+    root=$(cp_case "root-${plant%%|*}" crates/inf-server/src/plane/lane.rs "${cp_rest#*|}")
+    expect_red_because "command-predicates: S6 through another root (${plant%%|*})" \
+        "${cp_rest%%|*}" cp_run "$root"
+done
+root=$(cp_case reexport crates/inf-server/src/lib.rs 'pub(crate) use inf_wire::resolve_name;')
+printf '%s\n' 'fn fork10(name: &[u8]) -> bool {
+    crate::resolve_name(&TABLE, name).is_some()
+}' >"$root/crates/inf-server/src/plane/lane.rs"
+expect_red_because "command-predicates: S6, resolve_name re-exported and called through crate::" \
+    "fork10: S6 over the table's types, resolve_name(" cp_run "$root"
 root=$(cp_case slot crates/inf-wire/src/command/table.rs 'impl SubId {
     pub const fn weight(self) -> u8 {
         [1, 2, 3, 4, 5][self.slot()]
