@@ -714,7 +714,7 @@ when its arity holds, for the unavailable namespace and the subscriber
 restriction, before it is routed; arity and `DENYOOM` are answered where it
 executes, so on that path the subscriber restriction comes before the
 out-of-memory check. These differences are a deviation that expires when the
-91 commands migrate to the table and take its one order (ADR-0143 A1.5).
+91 commands migrate to the table and take its one order.
 
 **The command table.** A new command is a row of the command table
 (`inf-wire`'s `command/table.rs`), never a registry row: the registry is
