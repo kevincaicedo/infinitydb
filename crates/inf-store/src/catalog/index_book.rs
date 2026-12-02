@@ -100,6 +100,12 @@ impl IndexDeclaration {
         let spec = IndexSpec { id, generation, ns, name, program, key_type, state };
         Ok(IndexDeclaration { spec })
     }
+
+    /// The pair it declares: what its receipt names.
+    #[must_use]
+    pub fn pair(&self) -> IndexPair {
+        IndexPair { id: self.spec.id, generation: self.spec.generation }
+    }
 }
 
 /// A declaration delta: one index DDL program's, sent under the DDL ticket

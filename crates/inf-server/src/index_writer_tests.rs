@@ -14,16 +14,20 @@ use inf_foundation::CellCount;
 use inf_log::NsId;
 use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::MemFs;
+use inf_store::ddl::{self, Answer, CatalogWord, IndexRefusal, Receipt, Requested};
 use inf_store::{
-    INDEXES_PER_NODE_MAX, IndexCatalog, IndexDeclaration, IndexDelta, IndexId, IndexKeyType,
-    IndexPair, IndexSpec, IndexState, Keyspace, NsCatalog, NsExport, NsMode, NsSpec,
-    ReadinessDelta, StoreConfig,
+    FIRST_NAMED_NS_ID, INDEXES_PER_NODE_MAX, IndexCatalog, IndexDeclaration, IndexDelta, IndexId,
+    IndexKeyType, IndexPair, IndexRebuild, IndexSpec, IndexState, Keyspace, NsCatalog, NsExport,
+    NsMode, NsSpec, ReadinessDelta, StoreConfig,
 };
 
 use super::{ControlHandle, ControlInbox, DdlNotice, INDEX_SLOTS};
 use crate::limits::READINESS_PAIRS_PER_SWAP_MAX;
 
 const DIR: &str = "/node";
+/// A directory that does not exist: a drain that must touch no file runs
+/// against it, so a write is an error.
+const GONE: &str = "/gone";
 /// Two named namespaces; database 0 stands for one that is never dropped.
 const NAMED: [u32; 2] = [16, 17];
 const DB: u32 = 0;
@@ -56,6 +60,54 @@ fn record(id: u32, ns: u32, state: IndexState) -> IndexSpec {
     }
 }
 
+/// The declaration of `pair` on `ns`, named `by<name>`.
+fn declaration(pair: IndexPair, ns: u32, name: u32) -> IndexDeclaration {
+    let name = format!("by{name}").into_bytes();
+    let declared = IndexDeclaration::try_new(pair, NsId(ns), name, program(), IndexKeyType::I64);
+    declared.expect("a valid declaration")
+}
+
+/// One declaration delta as the test describes it: the declaration's own
+/// fields are the writer's to read.
+#[derive(Clone, Copy, Debug)]
+enum Decl {
+    Create { pair: IndexPair, ns: u32, name: u32 },
+    Retire(IndexPair),
+    Rebuild(IndexRebuild),
+}
+
+/// The property a wrong verdict on `decl` breaks.
+fn property_of(decl: Decl, want: Result<(), IndexRefusal>) -> &'static str {
+    match (want, decl) {
+        (Ok(()), _) => "writer.verdict_table",
+        (Err(IndexRefusal::NotNext), _) => "writer.next_only",
+        (Err(IndexRefusal::NamespaceGone | IndexRefusal::NamespaceTiered), _) => "writer.ns_live",
+        (Err(IndexRefusal::NameExists), _) => "writer.name_unique",
+        (Err(IndexRefusal::TooMany), _) => "writer.cap_holds",
+        (Err(IndexRefusal::UnknownPair), Decl::Retire(_)) => "writer.retire_exact",
+        (Err(IndexRefusal::UnknownPair), Decl::Create { .. } | Decl::Rebuild(_)) => {
+            "writer.rebuild_exact"
+        }
+    }
+}
+
+/// A token's answer as a verdict: `None` while it is pending. An accepted
+/// one's receipt names what was sent.
+fn answered<R: Receipt<Refusal = IndexRefusal> + std::fmt::Debug>(
+    token: Requested<R>,
+    word: &CatalogWord,
+    names: impl Fn(&R) -> bool,
+) -> Option<Result<(), IndexRefusal>> {
+    match token.answer(word) {
+        Answer::Pending(_) => None,
+        Answer::Refused(refusal) => Some(Err(refusal)),
+        Answer::Accepted(receipt) => {
+            assert!(names(&receipt), "the receipt names the delta sent: {receipt:?}");
+            Some(Ok(()))
+        }
+    }
+}
+
 /// A section of `entries`, its counters past them.
 fn section(entries: Vec<IndexSpec>) -> IndexCatalog {
     let top = entries.iter().map(|r| r.id.0).max().unwrap_or(0);
@@ -83,6 +135,7 @@ struct Model {
     stale: u64,
     applied: u64,
     confirmed: u64,
+    refused: u64,
 }
 
 impl Model {
@@ -97,6 +150,7 @@ impl Model {
             stale: 0,
             applied: 0,
             confirmed: 0,
+            refused: 0,
         };
         model.recs.sort_by_key(|r| r.id.0);
         model.derive();
@@ -122,6 +176,69 @@ impl Model {
             }
         }
         false
+    }
+
+    /// One declaration delta: the model writer's table (ADR-0216 D2, D4),
+    /// the first row that refuses. No namespace here is tiered.
+    fn declare(&mut self, decl: Decl) -> Result<(), IndexRefusal> {
+        let verdict = self.verdict(decl);
+        if verdict.is_err() {
+            self.refused += 1;
+        }
+        self.derive();
+        verdict
+    }
+
+    fn verdict(&mut self, decl: Decl) -> Result<(), IndexRefusal> {
+        let held = |recs: &[IndexSpec], pair: IndexPair| {
+            recs.iter().position(|r| (r.id, r.generation) == (pair.id, pair.generation))
+        };
+        match decl {
+            Decl::Create { pair, ns, name } => {
+                if (pair.id.0, pair.generation) != (self.next_id, self.next_generation) {
+                    return Err(IndexRefusal::NotNext);
+                }
+                if ns >= FIRST_NAMED_NS_ID && !self.live.contains(&ns) {
+                    return Err(IndexRefusal::NamespaceGone);
+                }
+                let name = format!("by{name}").into_bytes();
+                if self.recs.iter().any(|r| r.ns.0 == ns && r.name == name) {
+                    return Err(IndexRefusal::NameExists);
+                }
+                if self.recs.len() >= INDEXES_PER_NODE_MAX {
+                    return Err(IndexRefusal::TooMany);
+                }
+                let state = IndexState::Declared;
+                let (id, generation, ns) = (pair.id, pair.generation, NsId(ns));
+                let key_type = IndexKeyType::I64;
+                let spec =
+                    IndexSpec { id, generation, ns, name, program: program(), key_type, state };
+                self.recs.push(spec);
+                self.recs.sort_by_key(|r| r.id.0);
+                self.next_id += 1;
+                self.next_generation += 1;
+            }
+            Decl::Retire(pair) => {
+                let at = held(&self.recs, pair).ok_or(IndexRefusal::UnknownPair)?;
+                self.recs.remove(at);
+            }
+            Decl::Rebuild(IndexRebuild { id, old, new }) => {
+                let at = held(&self.recs, IndexPair { id, generation: old });
+                let at = at.ok_or(IndexRefusal::UnknownPair)?;
+                if new != self.next_generation {
+                    return Err(IndexRefusal::NotNext);
+                }
+                self.recs[at].generation = new;
+                self.recs[at].state = IndexState::Backfilling;
+                self.next_generation += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// The counters' next pair.
+    fn next(&self) -> IndexPair {
+        IndexPair { id: IndexId(self.next_id), generation: self.next_generation }
     }
 
     fn drop_namespace(&mut self, ns: u32) {
@@ -187,12 +304,20 @@ impl Rig {
         assert_eq!(counters, floors, "writer.floors_cover: the counters");
         let named: BTreeSet<u32> = meta.entries.iter().map(|e| e.id.0).collect();
         assert_eq!(named, self.model.live, "the namespace section");
+        let book = &self.inbox.writer.book.section().entries;
+        assert_eq!(book, &self.model.recs, "writer.book_is_durable: the book at rest");
+        let ticket = self.control.ddl_try_acquire(0).expect("the ticket is free at rest");
+        let id = ticket.reserve_index_id().expect("an id is left").id().0;
+        let generation = ticket.reserve_index_generation().expect("a generation is left");
+        let published = (id, generation.generation());
+        assert_eq!(published, floors, "writer.floors_cover: the published counters");
         self.judge_counts();
         self.judge_hint("writer.hint_derived: at rest");
     }
 
     fn judge_counts(&self) {
         let g = &self.control.gauges;
+        assert_eq!(g.idx_delta_refused(), self.model.refused, "writer.refusal_inert: counted");
         assert_eq!(g.idx_delta_stale(), self.model.stale, "writer.stale_counted");
         let counts = (g.idx_readiness_applied(), g.idx_readiness_confirmed());
         assert_eq!(counts, (self.model.applied, self.model.confirmed), "writer.readiness_outcome");
@@ -235,24 +360,58 @@ impl Rig {
         self.judge("writer.snapshot_inert: a DROP");
     }
 
-    /// The book's declaration of the counters' next pair, carried by the
-    /// next payload.
+    /// A declaration of the counters' next pair, through the inbox.
     fn declare(&mut self, ns: u32) {
-        let pair =
-            IndexPair { id: IndexId(self.model.next_id), generation: self.model.next_generation };
-        let name = format!("by{}", pair.id.0).into_bytes();
-        let declared =
-            IndexDeclaration::try_new(pair, NsId(ns), name, program(), IndexKeyType::I64);
-        let delta = IndexDelta::Create(declared.expect("a valid declaration"));
-        let live = self.inbox.writer.namespaces.entries.clone();
-        let verdict = self.inbox.writer.book.apply(delta, &live);
-        assert_eq!(verdict, inf_store::ddl::IndexVerdict::Accepted);
-        let spec = record(pair.id.0, ns, IndexState::Declared);
-        self.model.recs.push(IndexSpec { generation: pair.generation, ..spec });
-        self.model.next_id += 1;
-        self.model.next_generation += 1;
-        self.model.derive();
-        self.set(&IndexCatalog::default());
+        let pair = self.model.next();
+        assert_eq!(self.send(Decl::Create { pair, ns, name: 100 + pair.id.0 }), Ok(()));
+    }
+
+    /// One declaration delta sent as its program sends it, under the
+    /// ticket, and answered through the word. A delta the model refuses is
+    /// drained against a directory that does not exist, so a write fails.
+    fn send(&mut self, decl: Decl) -> Result<(), IndexRefusal> {
+        let want = self.model.declare(decl);
+        let dir = Path::new(if want.is_ok() { DIR } else { GONE });
+        let control = Arc::clone(&self.control);
+        let ticket = control.ddl_try_acquire(0).expect("the ticket is free between programs");
+        let word = control.catalog_word();
+        let (drained, got) = match decl {
+            Decl::Create { pair, ns, name } => {
+                let id = ticket.reserve_index_id().expect("an id is left");
+                let generation = ticket.reserve_index_generation().expect("a generation is left");
+                let token =
+                    control.request_index_create(declaration(pair, ns, name), id, generation);
+                let drained = self.inbox.drain(&self.fs, dir);
+                (drained, answered(token, word, |r| r.pair() == pair))
+            }
+            Decl::Retire(pair) => {
+                let token = control.request_index_retire(pair);
+                let drained = self.inbox.drain(&self.fs, dir);
+                (drained, answered(token, word, |r| r.pair() == pair))
+            }
+            Decl::Rebuild(rebuild) => {
+                let reserved = ticket.reserve_index_generation().expect("a generation is left");
+                let token = if reserved.generation() == rebuild.new {
+                    let pair = IndexPair { id: rebuild.id, generation: rebuild.old };
+                    control.request_index_rebuild(pair, reserved)
+                } else {
+                    // A generation no reservation names: the environment's.
+                    let (slot, token) = ddl::answer_slot(rebuild);
+                    control.send_index(IndexDelta::Rebuild(rebuild), slot);
+                    token
+                };
+                let drained = self.inbox.drain(&self.fs, dir);
+                (drained, answered(token, word, |r| r.rebuild() == rebuild))
+            }
+        };
+        drop(ticket);
+        if want.is_err() {
+            assert!(drained.is_ok(), "writer.refusal_inert: a refused {decl:?} wrote META");
+        }
+        assert_eq!(got, Some(want), "{}: {decl:?}", property_of(decl, want));
+        drained.expect("the META swap");
+        self.judge("writer.book_is_durable");
+        want
     }
 }
 
@@ -432,10 +591,12 @@ fn index_bytes(catalog: &NsCatalog) -> usize {
 }
 
 /// Any sequence of messages and boots: `META`'s index section, the hint and
-/// the counters are the model's after each.
+/// the counters are the model's after each, and every declaration delta's
+/// verdict, read through the word, is the model's.
 #[test]
 fn every_payload_is_the_books() {
-    let mut reached = [0u32; 6];
+    let mut reached = [0u32; 10];
+    let mut verdicts = Vec::new();
     for seed in 0..96u64 {
         let mut draw = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut below = move |n: u64| {
@@ -452,7 +613,7 @@ fn every_payload_is_the_books() {
         // The legacy record leaves at the first swap.
         rig.set(&IndexCatalog::default());
         for _ in 0..40 {
-            let op = below(6) as usize;
+            let op = below(9) as usize;
             let forged = section(vec![record(1, DB, IndexState::Ready)]);
             match op {
                 0 if rig.model.recs.len() < 8 => rig.declare(DB),
@@ -468,6 +629,10 @@ fn every_payload_is_the_books() {
                     let pairs = [named(), named(), named()];
                     rig.report(&pairs);
                 }
+                6..=8 => {
+                    let decl = draw_declaration(op, &rig.model, &mut below);
+                    verdicts.push((op, rig.send(decl)));
+                }
                 _ => {
                     if let Some(held) = rig.model.recs.last().cloned() {
                         rig.report(&[IndexPair { id: held.id, generation: held.generation }]);
@@ -478,7 +643,192 @@ fn every_payload_is_the_books() {
             rig.judge("writer.book_is_durable");
         }
         let m = &rig.model;
-        reached[5] += u32::from(m.stale > 0 && m.applied > 0 && m.confirmed > 0);
+        reached[9] += u32::from(m.stale > 0 && m.applied > 0 && m.confirmed > 0);
     }
     assert!(reached.iter().all(|n| *n > 0), "VACUOUS: {reached:?}");
+    let refused = |r: &IndexRefusal| verdicts.iter().any(|(_, v)| v.as_ref().err() == Some(r));
+    let every = [
+        IndexRefusal::NotNext,
+        IndexRefusal::NamespaceGone,
+        IndexRefusal::NameExists,
+        IndexRefusal::UnknownPair,
+    ];
+    assert!(every.iter().all(refused), "VACUOUS: a refusal row never reached");
+    let accepted = |op: usize| verdicts.iter().any(|(at, v)| *at == op && v.is_ok());
+    assert!((6..=8).all(accepted), "VACUOUS: a Create, a Retire or a Rebuild never accepted");
+}
+
+/// A declaration delta of kind `op` (6 `Create`, 7 `Retire`, 8 `Rebuild`),
+/// half of them naming what the protocol names (the counters' next, a held
+/// pair) and half what only the environment does.
+fn draw_declaration(op: usize, model: &Model, below: &mut impl FnMut(u64) -> u64) -> Decl {
+    let next = model.next();
+    let small = |n: u64| u32::try_from(n).expect("small");
+    let held = match model.recs.len() {
+        0 => None,
+        count => model.recs.get(usize::try_from(below(count as u64)).expect("small")),
+    };
+    let protocol = below(2) == 0;
+    match op {
+        6 => {
+            let pair = if protocol {
+                next
+            } else {
+                let id = IndexId(1 + small(below(u64::from(next.id.0) + 1)));
+                IndexPair { id, generation: 1 + below(next.generation + 1) }
+            };
+            let ns = [DB, NAMED[0], NAMED[1], 99][usize::try_from(below(4)).expect("small")];
+            Decl::Create { pair, ns, name: 1 + small(below(4)) }
+        }
+        7 => match held {
+            Some(r) if protocol => Decl::Retire(IndexPair { id: r.id, generation: r.generation }),
+            Some(r) => Decl::Retire(IndexPair { id: r.id, generation: r.generation - 1 }),
+            None => Decl::Retire(pair(1 + small(below(4)))),
+        },
+        _ => {
+            let (id, old) = held.map_or((IndexId(1), 1), |r| (r.id, r.generation));
+            let old = if below(4) == 0 { old - 1 } else { old };
+            let new = if protocol { next.generation } else { next.generation + 1 };
+            Decl::Rebuild(IndexRebuild { id, old, new })
+        }
+    }
+}
+
+fn create(rig: &Rig, ns: u32, name: u32) -> Decl {
+    Decl::Create { pair: rig.model.next(), ns, name }
+}
+
+/// A verdict is answered only over a durable payload: a swap that fails
+/// answers nothing, and the boot after it holds none of the delta.
+#[test]
+fn a_verdict_is_answered_over_a_durable_payload() {
+    let held = || section(vec![record(1, DB, IndexState::Ready)]);
+    let rebuild = IndexRebuild { id: IndexId(1), old: 1, new: 2 };
+    for decl in [Decl::Create { pair: pair(2), ns: DB, name: 2 }, Decl::Retire(pair(1))]
+        .into_iter()
+        .chain([Decl::Rebuild(rebuild)])
+    {
+        let mut rig = Rig::of(held());
+        let control = Arc::clone(&rig.control);
+        let ticket = control.ddl_try_acquire(0).expect("the ticket");
+        let id = ticket.reserve_index_id().expect("an id");
+        let generation = ticket.reserve_index_generation().expect("a generation");
+        let token = match decl {
+            Decl::Create { pair, ns, name } => {
+                let token =
+                    control.request_index_create(declaration(pair, ns, name), id, generation);
+                Ok(token)
+            }
+            Decl::Retire(pair) => Err(Ok(control.request_index_retire(pair))),
+            Decl::Rebuild(_) => Err(Err(control.request_index_rebuild(pair(1), generation))),
+        };
+        assert!(rig.inbox.drain(&rig.fs, Path::new(GONE)).is_err(), "the swap fails");
+        let word = control.catalog_word();
+        let answer = match token {
+            Ok(token) => answered(token, word, |_| true),
+            Err(Ok(token)) => answered(token, word, |_| true),
+            Err(Err(token)) => answered(token, word, |_| true),
+        };
+        assert_eq!(answer, None, "writer.ack_after_swap: {decl:?} answered over a failed swap");
+        drop(ticket);
+        let rig = Rig::boot(rig.fs);
+        assert_eq!(rig.meta().index, held(), "the boot after a failed swap: {decl:?}");
+    }
+}
+
+/// A refusal is answered with nothing written and nothing moved but the
+/// word, and counted: every row of the table that refuses, each drained
+/// against a directory that does not exist.
+#[test]
+fn a_refusal_moves_and_writes_nothing() {
+    let records = vec![record(1, DB, IndexState::Ready), record(2, NAMED[0], IndexState::Declared)];
+    let mut rig = Rig::of(section(records));
+    let next = rig.model.next();
+    let past = IndexPair { id: IndexId(next.id.0 + 1), ..next };
+    let refused = [
+        (Decl::Create { pair: pair(1), ns: DB, name: 9 }, IndexRefusal::NotNext),
+        (Decl::Create { pair: past, ns: DB, name: 9 }, IndexRefusal::NotNext),
+        (create(&rig, 99, 9), IndexRefusal::NamespaceGone),
+        (create(&rig, NAMED[0], 2), IndexRefusal::NameExists),
+        (Decl::Retire(IndexPair { generation: 0, ..pair(1) }), IndexRefusal::UnknownPair),
+        (Decl::Retire(pair(7)), IndexRefusal::UnknownPair),
+        (Decl::Rebuild(IndexRebuild { id: IndexId(2), old: 1, new: 3 }), IndexRefusal::UnknownPair),
+        (Decl::Rebuild(IndexRebuild { id: IndexId(2), old: 2, new: 4 }), IndexRefusal::NotNext),
+    ];
+    let before = rig.meta();
+    for (at, (decl, refusal)) in refused.into_iter().enumerate() {
+        assert_eq!(rig.send(decl), Err(refusal), "{decl:?}");
+        assert_eq!(rig.meta(), before, "writer.refusal_inert: {decl:?}");
+        let answered = u64::try_from(at + 1).expect("small");
+        assert_eq!(rig.control.persisted_epoch(), answered, "the word moves on a refusal");
+    }
+    let rig = Rig::boot(rig.fs);
+    rig.judge("writer.refusal_inert: a boot");
+}
+
+/// A `Create` sent twice, one naming an id past the counter, and a retired
+/// pair's `Create` again after a boot: each `NotNext`, no pair accepted
+/// twice.
+#[test]
+fn a_replayed_or_forged_create_is_not_next() {
+    let mut rig = Rig::of(IndexCatalog::default());
+    let first = create(&rig, DB, 1);
+    assert_eq!(rig.send(first), Ok(()));
+    assert_eq!(rig.send(first), Err(IndexRefusal::NotNext), "writer.pair_never_reused");
+    let next = rig.model.next();
+    let past = IndexPair { id: IndexId(next.id.0 + 1), generation: next.generation + 1 };
+    let forged = Decl::Create { pair: past, ns: DB, name: 2 };
+    assert_eq!(rig.send(forged), Err(IndexRefusal::NotNext), "writer.next_only");
+    let Decl::Create { pair: retired, .. } = first else { unreachable!("a create") };
+    assert_eq!(rig.send(Decl::Retire(retired)), Ok(()));
+    let mut rig = Rig::boot(rig.fs);
+    assert_eq!(rig.send(first), Err(IndexRefusal::NotNext), "writer.pair_never_reused: a boot");
+    assert_eq!(rig.send(create(&rig, DB, 1)), Ok(()), "the name is free at retirement");
+}
+
+/// The id at `g`: a `Retire` and a `Rebuild` that name `g − 1` are
+/// `UnknownPair`, and the record is unchanged.
+#[test]
+fn a_stale_retire_or_rebuild_is_unknown() {
+    let mut rig = Rig::of(section(vec![record(1, DB, IndexState::Ready)]));
+    let rebuilt = IndexRebuild { id: IndexId(1), old: 1, new: rig.model.next_generation };
+    assert_eq!(rig.send(Decl::Rebuild(rebuilt)), Ok(()));
+    let stale = IndexPair { id: IndexId(1), generation: 1 };
+    let held = rig.meta().index.entries;
+    assert_eq!(
+        rig.send(Decl::Retire(stale)),
+        Err(IndexRefusal::UnknownPair),
+        "writer.retire_exact"
+    );
+    let again = IndexRebuild { new: rig.model.next_generation, ..rebuilt };
+    let refused = rig.send(Decl::Rebuild(again));
+    assert_eq!(refused, Err(IndexRefusal::UnknownPair), "writer.rebuild_exact");
+    assert_eq!(rig.meta().index.entries, held, "the record unchanged");
+}
+
+/// A `Rebuild` is accepted from `Declared`, `Backfilling` and `Ready`: the
+/// table has no state column.
+#[test]
+fn a_rebuild_is_accepted_from_each_state() {
+    let states = [IndexState::Declared, IndexState::Backfilling, IndexState::Ready];
+    let records = (1..=3).zip(states).map(|(id, state)| record(id, DB, state)).collect();
+    let mut rig = Rig::of(section(records));
+    for id in 1..=3 {
+        let new = rig.model.next_generation;
+        let rebuild = IndexRebuild { id: IndexId(id), old: u64::from(id), new };
+        assert_eq!(rig.send(Decl::Rebuild(rebuild)), Ok(()), "writer.verdict_table: {id}");
+    }
+}
+
+/// Sixty-four records, then a sixty-fifth valid `Create`: `TooMany`, and
+/// sixty-four records.
+#[test]
+fn the_cap_refuses_the_sixty_fifth() {
+    let cap = u32::try_from(INDEXES_PER_NODE_MAX).expect("a small cap");
+    let mut rig = Rig::of(section((1..cap).map(|id| record(id, DB, IndexState::Ready)).collect()));
+    rig.declare(DB);
+    assert_eq!(rig.meta().index.entries.len(), INDEXES_PER_NODE_MAX);
+    let refused = rig.send(create(&rig, DB, 9_999));
+    assert_eq!(refused, Err(IndexRefusal::TooMany), "writer.cap_holds");
+    assert_eq!(rig.meta().index.entries.len(), INDEXES_PER_NODE_MAX);
 }

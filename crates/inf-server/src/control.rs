@@ -1612,6 +1612,8 @@ pub(crate) enum ControlMsg {
     Request(CatalogRequest),
     /// Cell 0's readiness delta (ADR-0216 D20), answered by the hint alone.
     Readiness(ReadinessDelta),
+    /// An index DDL program's declaration delta (ADR-0216 D3 step 3).
+    Index(IndexRequest),
     /// A DDL's notice: it retires the writer's pending DDL.
     Notice(DdlNotice),
     /// Blocking unlink delegated by a cell (M2-S11/S12, ADR-0221 D16):
@@ -1742,9 +1744,10 @@ pub struct DdlGauges {
     tiered_refused_limit: AtomicU64,
     /// `CREATE`s refused with the namespace id space spent (ADR-0148 D4).
     ns_id_refused_exhausted: AtomicU64,
-    /// Readiness deltas the writer's book dropped, applied and confirmed
-    /// (ADR-0216 D20). A confirmed count that rises on a quiet node is a
-    /// hint that does not confirm.
+    /// Declaration deltas the book refused; readiness deltas it dropped,
+    /// applied and confirmed (ADR-0216 D20). A confirmed count that rises
+    /// on a quiet node is a hint that does not confirm.
+    idx_delta_refused: AtomicU64,
     idx_delta_stale: AtomicU64,
     idx_readiness_applied: AtomicU64,
     idx_readiness_confirmed: AtomicU64,
@@ -1766,6 +1769,7 @@ impl DdlGauges {
             tiered_refused_busy: AtomicU64::new(0),
             tiered_refused_limit: AtomicU64::new(0),
             ns_id_refused_exhausted: AtomicU64::new(0),
+            idx_delta_refused: AtomicU64::new(0),
             idx_delta_stale: AtomicU64::new(0),
             idx_readiness_applied: AtomicU64::new(0),
             idx_readiness_confirmed: AtomicU64::new(0),
@@ -1847,6 +1851,8 @@ pub struct ControlHandle {
     memory_board: Arc<MemoryBoard>,
     /// Per-cell index readiness (M4.5-S03, ADR-0216 D7).
     index_board: Arc<IndexBoard>,
+    /// The writer's index counters, published (ADR-0216 D4).
+    index_counters: IndexCounters,
     /// The catalog writer's node gauges and counters (ADR-0189 D11),
     /// shared with every cell's `INFO`.
     gauges: Arc<DdlGauges>,
@@ -2631,7 +2637,7 @@ impl ControlInbox {
         let mut answered = 0u32;
         while let Ok(msg) = self.queue.try_recv() {
             let is_request = match &msg {
-                ControlMsg::Request(_) | ControlMsg::Readiness(_) => true,
+                ControlMsg::Request(_) | ControlMsg::Readiness(_) | ControlMsg::Index(_) => true,
                 ControlMsg::Notice(_) | ControlMsg::Unlink(_) => false,
                 #[cfg(inf_canary_retire_bell_in_channel)]
                 ControlMsg::Wake => false,
@@ -2643,6 +2649,7 @@ impl ControlInbox {
             answered += u32::from(is_request);
             match msg {
                 ControlMsg::Request(req) => self.writer.answer(req, fs, data_dir)?,
+                ControlMsg::Index(req) => self.writer.index(req, fs, data_dir)?,
                 ControlMsg::Readiness(first) => {
                     let batch = self.queue.readiness_batch(first);
                     self.writer.readiness(batch, fs, data_dir)?;
@@ -2812,6 +2819,7 @@ impl ControlHandle {
             recovery: Arc::new(RecoveryBoard::new(cells, start_unix_ms)),
             memory_board: Arc::new(MemoryBoard::new(cells)),
             index_board: Arc::new(IndexBoard::new(cells)),
+            index_counters: IndexCounters::new(),
             tier: shared,
             ddl_holder: AtomicU16::new(0),
             ddl_generation: AtomicU64::new(0),
@@ -2855,11 +2863,7 @@ impl ControlHandle {
             booted: index.clone(),
             pending: None,
         };
-        writer.publish_gauges();
-        // Before any cell serves: a `Ready` the boot read is confirmed.
-        if !cfg!(inf_canary_idx_seed_skips_hint) {
-            writer.publish_hints();
-        }
+        writer.publish_boot();
         let issuers = CkptIssuers { host, cells: cell_issuers };
         Ok(ControlParts { handle, rx, wake: wake_rx, writer, issuers, worker, parts })
     }
@@ -2904,7 +2908,8 @@ impl<J: SegmentFile + FinalClose> ControlParts<J> {
 }
 
 mod index;
-use index::ControlQueue;
+use index::{ControlQueue, IndexCounters, IndexRequest};
+pub use index::{IndexGenerationReservation, IndexIdReservation};
 #[cfg(test)]
 #[path = "index_writer_tests.rs"]
 mod index_writer_tests;
@@ -2963,6 +2968,7 @@ fn handle_msg(
 ) {
     match msg {
         ControlMsg::Request(req) => swap_or_stop(writer.answer(req, &StdSegmentFs, data_dir)),
+        ControlMsg::Index(req) => swap_or_stop(writer.index(req, &StdSegmentFs, data_dir)),
         ControlMsg::Readiness(first) => {
             let batch = queue.readiness_batch(first);
             swap_or_stop(writer.readiness(batch, &StdSegmentFs, data_dir));

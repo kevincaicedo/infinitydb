@@ -1,25 +1,188 @@
-//! The catalog writer's index half (ADR-0216 D20, ADR-0215 D3): the
-//! hint the writer derives on the readiness board, the readiness
-//! deltas it takes in batches, and the payload's index section, the book.
+//! The catalog writer's index half (ADR-0216 D2, D4, D20, ADR-0215 D3):
+//! the declaration deltas an index DDL program sends under its ticket, the
+//! counters it reserves from, the readiness deltas cell 0 sends in batches,
+//! the hint the writer derives on the readiness board, and the payload's
+//! index section, the book.
 //!
 //! | Step | Event | Effect |
 //! |---|---|---|
-//! | idle | a batch that applies none | counted; the book, `META` and the hint as before |
-//! | idle | a batch that applies one | the book moves, then its payload is shaped |
-//! | moved | the `META` swap returns | the word moves, then every hint slot is the book's |
-//! | moved | the swap fails | the host's fail-stop: the hint names nothing that is not durable |
+//! | idle | a refused declaration delta | counted and answered; nothing else moves |
+//! | idle | a batch that applies no readiness delta | counted; nothing else moves |
+//! | idle | an accepted delta, or a batch that applies one | the book moves |
+//! | moved | the `META` swap returns | counters, then slot and word, then every hint |
+//! | moved | the swap fails | the host's fail-stop: nothing names what is not durable |
 
 use std::borrow::Cow;
+use std::marker::PhantomData;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 // denylist-allow: the control inbox's receiver (ADR-0015 D3), read by its one host alone.
 use std::sync::mpsc;
 
 use inf_log::meta::write_meta;
-use inf_store::ddl::{AnswerSlot, DdlVerdict};
-use inf_store::{IndexBook, IndexCatalog, Readiness, ReadinessDelta};
+use inf_store::ddl::{
+    self, AnswerSlot, DdlVerdict, IndexDeclared, IndexRebuilt, IndexRefusal, IndexRetired,
+    IndexVerdict, Requested,
+};
+use inf_store::limits::{INDEX_GENERATIONS_EXHAUSTED, INDEX_IDS_EXHAUSTED};
+use inf_store::{
+    IndexBook, IndexCatalog, IndexDeclaration, IndexDelta, IndexId, IndexPair, IndexRebuild,
+    Readiness, ReadinessDelta,
+};
+use inf_wire::{Domain, Refusal};
 
-use super::{CatalogWriter, ControlMsg, DdlGauges, IndexBoard, Ordering};
+use super::{CatalogWriter, ControlHandle, ControlMsg, DdlGauges, DdlTicket, IndexBoard, Ordering};
 use crate::limits::READINESS_PAIRS_PER_SWAP_MAX;
+
+/// A declaration delta and the writer half of its answer slot: one index
+/// DDL program's step 3, sent under its ticket and awaited (ADR-0216 D3).
+pub(crate) struct IndexRequest {
+    delta: IndexDelta,
+    slot: AnswerSlot<IndexRefusal>,
+}
+
+/// The writer's two index counters as the handle shows them (ADR-0216 D4):
+/// stored by the writer alone, from its book, at the boot and after the
+/// swap of each accepted delta, so a value is read outside the writer only
+/// once a durable payload carries the counter past it. A program reads them
+/// under its ticket; no other code moves them.
+pub(super) struct IndexCounters {
+    id: AtomicU32,
+    generation: AtomicU64,
+}
+
+impl IndexCounters {
+    /// Both at 0 until the writer's boot publishes its book's, before any
+    /// cell exists.
+    pub(super) const fn new() -> IndexCounters {
+        IndexCounters { id: AtomicU32::new(0), generation: AtomicU64::new(0) }
+    }
+
+    fn publish(&self, section: &IndexCatalog) {
+        self.id.store(section.next_id, Ordering::Release);
+        self.generation.store(section.next_generation, Ordering::Release);
+    }
+}
+
+/// An index id one `CREATE` reserved under the DDL ticket (ADR-0216 D4): the
+/// counter's next value, not moved. Made only by
+/// [`DdlTicket::reserve_index_id`]; dropped, it changes nothing, so a
+/// program refused before its delta spends no id. Not `Clone`, and it
+/// borrows its ticket, so it cannot outlive the program that holds it.
+#[derive(Debug)]
+pub struct IndexIdReservation<'t> {
+    id: IndexId,
+    ticket: PhantomData<&'t DdlTicket>,
+}
+
+impl IndexIdReservation<'_> {
+    /// The reserved id.
+    #[must_use]
+    pub fn id(&self) -> IndexId {
+        self.id
+    }
+}
+
+/// An index generation one `CREATE` or `REBUILD` reserved under the DDL
+/// ticket (ADR-0216 D4), as [`IndexIdReservation`] holds an id.
+#[derive(Debug)]
+pub struct IndexGenerationReservation<'t> {
+    generation: u64,
+    ticket: PhantomData<&'t DdlTicket>,
+}
+
+impl IndexGenerationReservation<'_> {
+    /// The reserved generation.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+impl DdlTicket {
+    /// Reserves the next index id for this program's `CREATE`, moving
+    /// nothing (ADR-0216 D4): the writer moves the counter past it only
+    /// when it accepts that `Create`. One program holds the ticket, so the
+    /// value read is the next one the writer will accept; the previous
+    /// program's acceptance is ordered before it by that program's read of
+    /// its answer and its ticket's release.
+    ///
+    /// # Errors
+    /// `IdentityExhausted(Index)` once the last id, `u32::MAX − 1`, is
+    /// declared: before any fan, for the data directory's life.
+    pub fn reserve_index_id(&self) -> Result<IndexIdReservation<'_>, Refusal> {
+        let next = self.handle.index_counters.id.load(Ordering::Acquire);
+        if next == INDEX_IDS_EXHAUSTED {
+            return Err(Refusal::IdentityExhausted(Domain::Index));
+        }
+        Ok(IndexIdReservation { id: IndexId(next), ticket: PhantomData })
+    }
+
+    /// Reserves the next index generation for this program's `CREATE` or
+    /// `REBUILD`, as [`reserve_index_id`](Self::reserve_index_id) reserves
+    /// an id.
+    ///
+    /// # Errors
+    /// `IdentityExhausted(Index)` once the last generation, `u64::MAX − 1`,
+    /// is declared.
+    pub fn reserve_index_generation(&self) -> Result<IndexGenerationReservation<'_>, Refusal> {
+        let next = self.handle.index_counters.generation.load(Ordering::Acquire);
+        if next == INDEX_GENERATIONS_EXHAUSTED {
+            return Err(Refusal::IdentityExhausted(Domain::Index));
+        }
+        Ok(IndexGenerationReservation { generation: next, ticket: PhantomData })
+    }
+}
+
+impl ControlHandle {
+    /// Asks the writer to declare `declaration` (ADR-0216 D3 step 3); the
+    /// token reads the answer. Its pair is the one `id` and `generation`
+    /// hold: the writer accepts only the counters' next pair, so a
+    /// declaration built from any other values is refused `NotNext`.
+    #[must_use]
+    pub fn request_index_create(
+        &self,
+        declaration: IndexDeclaration,
+        id: IndexIdReservation<'_>,
+        generation: IndexGenerationReservation<'_>,
+    ) -> Requested<IndexDeclared> {
+        let IndexIdReservation { .. } = id;
+        let IndexGenerationReservation { .. } = generation;
+        let (slot, requested) = ddl::answer_slot(declaration.pair());
+        self.send_index(IndexDelta::Create(declaration), slot);
+        requested
+    }
+
+    /// Asks the writer to retire the record of exactly `pair`.
+    #[must_use]
+    pub fn request_index_retire(&self, pair: IndexPair) -> Requested<IndexRetired> {
+        let (slot, requested) = ddl::answer_slot(pair);
+        self.send_index(IndexDelta::Retire(pair), slot);
+        requested
+    }
+
+    /// Asks the writer to move the record of exactly `pair` to the
+    /// generation `generation` holds, `Backfilling`.
+    #[must_use]
+    pub fn request_index_rebuild(
+        &self,
+        pair: IndexPair,
+        generation: IndexGenerationReservation<'_>,
+    ) -> Requested<IndexRebuilt> {
+        let rebuild =
+            IndexRebuild { id: pair.id, old: pair.generation, new: generation.generation };
+        let (slot, requested) = ddl::answer_slot(rebuild);
+        self.send_index(IndexDelta::Rebuild(rebuild), slot);
+        requested
+    }
+
+    /// The one send of every declaration delta: a blocking send, as every
+    /// catalog request's, counted once sent.
+    pub(super) fn send_index(&self, delta: IndexDelta, slot: AnswerSlot<IndexRefusal>) {
+        self.sender.post(ControlMsg::Index(IndexRequest { delta, slot }));
+        self.requests_sent.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 impl IndexBoard {
     /// Every slot's hint from `book`, whole: a slot is a rank, so a record
@@ -32,6 +195,11 @@ impl IndexBoard {
 }
 
 impl DdlGauges {
+    /// Declaration deltas the writer's book refused.
+    pub fn idx_delta_refused(&self) -> u64 {
+        self.idx_delta_refused.load(Ordering::Relaxed)
+    }
+
     /// Readiness deltas no record of the writer's book answers to.
     pub fn idx_delta_stale(&self) -> u64 {
         self.idx_delta_stale.load(Ordering::Relaxed)
@@ -103,6 +271,69 @@ impl ControlQueue {
 }
 
 impl CatalogWriter {
+    /// One declaration delta (ADR-0216 D2, D4), judged against the book,
+    /// the namespace section the writer last wrote (a pending drop's
+    /// namespace is gone from it) and the two counters. A refusal is
+    /// counted and answered with nothing written and nothing moved but the
+    /// epoch and the word. An acceptance moves the book, its payload is
+    /// swapped, and only then are the counters, the verdict and the hint
+    /// published.
+    ///
+    /// # Errors
+    /// The `META` swap failed: the host's fail-stop. The moved book dies
+    /// with the node, and nothing named it.
+    pub(super) fn index<F: inf_log::fs::SegmentFs>(
+        &mut self,
+        req: IndexRequest,
+        fs: &F,
+        data_dir: &Path,
+    ) -> std::io::Result<()> {
+        let taken = self.epochs.take();
+        let IndexRequest { delta, slot } = req;
+        let verdict = self.book.apply(delta, &self.namespaces.entries);
+        if let IndexVerdict::Refused(_) = verdict {
+            self.handle.gauges.idx_delta_refused.fetch_add(1, Ordering::Relaxed);
+            // Canary: a refusal writes the payload it did not move.
+            if cfg!(inf_canary_idx_refusal_writes) {
+                self.swap(&self.payload(), fs, data_dir)?;
+            }
+            let published = self.grants.publish();
+            self.epochs.answer(taken, Some(slot), verdict, published);
+            return Ok(());
+        }
+        self.tombstones.retire(self.handle.ckpt_board().min_published());
+        let payload = self.payload();
+        // Canary: the verdict is answered over a payload not yet durable.
+        if cfg!(inf_canary_idx_answer_before_swap) {
+            let published = self.grants.publish();
+            self.epochs.answer(taken, Some(slot), verdict, published);
+            return self.swap(&payload, fs, data_dir);
+        }
+        self.swap(&payload, fs, data_dir)?;
+        self.publish_gauges();
+        self.publish_counters();
+        let published = self.grants.publish();
+        self.epochs.answer(taken, Some(slot), verdict, published);
+        self.publish_hints();
+        Ok(())
+    }
+
+    /// The boot's publication, before any cell exists: the gauges, the
+    /// counters, and the hint, so a `Ready` the boot read is confirmed
+    /// before any cell serves.
+    pub(super) fn publish_boot(&self) {
+        self.publish_gauges();
+        self.publish_counters();
+        if !cfg!(inf_canary_idx_seed_skips_hint) {
+            self.publish_hints();
+        }
+    }
+
+    /// The counters of the book as `META` now holds it.
+    fn publish_counters(&self) {
+        self.handle.index_counters.publish(self.book.section());
+    }
+
     /// Cell 0's readiness deltas: each judged against the book in order,
     /// one swap for what they applied. A batch that applied none takes no
     /// epoch and writes nothing (ADR-0216 D20).

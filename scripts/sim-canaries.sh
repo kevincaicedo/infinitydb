@@ -1543,6 +1543,8 @@ ordered_rows=(
   # judged by the property it breaks.
   # A delta that names a value other than its counter's next is accepted (ADR-0216 D4).
   "inf_canary_idx_accepts_not_next crate-test inf-store test:index_book a_delta_names_the_counters_next_or_is_refused writer.next_only"
+  # A declaration delta's verdict is answered before its META swap returns (ADR-0189 D2).
+  "inf_canary_idx_answer_before_swap crate-test inf-server lib a_verdict_is_answered_over_a_durable_payload writer.ack_after_swap"
   # A readiness delta over a Declared record is dropped (ADR-0216 D20).
   "inf_canary_idx_backfilling_only crate-test inf-store test:index_book readiness_is_applied_from_declared_and_from_backfilling writer.readiness_outcome"
   # A boot reads the index counters back from the records: a retired pair is issued again.
@@ -1569,6 +1571,8 @@ ordered_rows=(
   "inf_canary_idx_rebuild_needs_ready crate-test inf-store test:index_book a_rebuild_is_accepted_from_every_state writer.verdict_table"
   # A refused delta moves the book.
   "inf_canary_idx_refusal_moves_state crate-test inf-store test:index_book a_refusal_moves_nothing writer.refusal_inert"
+  # A refused declaration delta writes META (ADR-0216 D4: a refusal moves and writes nothing).
+  "inf_canary_idx_refusal_writes crate-test inf-server lib a_refusal_moves_and_writes_nothing writer.refusal_inert"
   # A Retire acts by id, past the generation it names (D2).
   "inf_canary_idx_retire_by_id crate-test inf-store test:index_book a_retire_acts_on_the_exact_pair writer.retire_exact"
   # A legacy `Dropping` record is seeded (ADR-0216 D8).
