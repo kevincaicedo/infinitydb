@@ -134,6 +134,20 @@ SLOT_READER = (TABLE_FILE, "mark")
 # uninhabited one builds until a form is added; the gate refuses it in an admitted match first.
 CATCH_ALL = re.compile(r"\s*\|?\s*(?:_|(?:ref\s+)?(?:mut\s+)?(?!(?:true|false)\b)[a-z_]\w*"
                        r"(?:\s*@\s*_)?)\s*(?:if\b.*)?", re.S)
+
+
+def unattributed(pattern):
+    """An arm's pattern without its leading outer attributes (`#[cfg(…)] _`), which CATCH_ALL
+    reads past: an attribute keeps a catch-all a catch-all."""
+    while True:
+        m = re.match(r"\s*#\s*\[", pattern)
+        if not m:
+            return pattern
+        depth, i = 1, m.end()
+        while depth and i < len(pattern):
+            depth += (pattern[i] == "[") - (pattern[i] == "]")
+            i += 1
+        pattern = pattern[i:]
 # S9's detail for an `as` cast of a `CommandId` parameter, counted as a path of its function.
 CAST = "a cast of a CommandId parameter"
 SHAPES = ("S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9")
@@ -549,7 +563,7 @@ def shapes(src, names_upper):
         space = space_of("\n".join(pats), tables)
         if space:
             enums = sorted({e for e, _ in enum_paths("\n".join(pats), ID_ENUMS)})
-            wildcard = any(CATCH_ALL.fullmatch(p) for p in pats)
+            wildcard = any(CATCH_ALL.fullmatch(unattributed(p)) for p in pats)
             add("S7", space, m.start(), f"match {'/'.join(enums)}" + (" _" if wildcard else ""))
     for m in re.finditer(r"\b(if|while)\s+let\b|(?<![\w.])let\b", m_):
         ch, at = first_of(m_, m.end(), "=;")

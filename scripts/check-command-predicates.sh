@@ -60,9 +60,9 @@
 # `SubId`, and the lanes' matches on `SubId` as they land), each listed on the
 # OK line, and the table's ids as test data (TABLE_DATA: fixture rows and the
 # literal models, an exact count per function or item). Such a match names no
-# catch-all arm, `_` or a lone binding (clippy's `wildcard_enum_match_arm`
-# skips the hidden uninhabited variant, so a binding that catches only it
-# builds), and admits its arms' patterns alone: a path in an arm's guard or
+# catch-all arm, `_` or a lone binding, an outer attribute before it or none
+# (clippy's `wildcard_enum_match_arm` skips the hidden uninhabited variant, so
+# a binding that catches only it builds), and admits its arms' patterns alone: a path in an arm's guard or
 # body is a site as anywhere else.
 #
 # The baseline is held against its approved copies (HEAD when the tree has

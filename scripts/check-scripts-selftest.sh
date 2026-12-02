@@ -12933,6 +12933,12 @@ cp_edit "$root" crates/inf-wire/src/command/table.rs "            Forms::Subs { 
     "            other => {}"
 expect_red_because "command-predicates: an admitted match with a binding catch-all arm" \
     "(a wildcard arm)" cp_run "$root"
+root=$(cp_case attributed crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-wire/src/command/table.rs "            Forms::Subs { .. } => {}" \
+    "            #[cfg(not(test))]
+            _ => {}"
+expect_red_because "command-predicates: an admitted match with an attributed wildcard arm" \
+    "(a wildcard arm)" cp_run "$root"
 # An admitted match admits its arms' patterns alone: an arm's body or guard is code like any other.
 for plant in \
     "body|            Forms::Plain(form) => { let _ = [SubId::Ql].contains(&form.sub); }" \
