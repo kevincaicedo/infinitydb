@@ -12616,6 +12616,7 @@ cat >"$cp_base/crates/inf-server/src/plane/dispatch.rs" <<'EOF'
 use inf_wire::{CommandId, CommandMeta};
 
 fn dispatch_one(meta: &CommandMeta) -> u8 {
+    let _ = inf_wire::resolve_name(&TABLE, b"T.ROW");
     match meta.id {
         CommandId::Get => 1,
         CommandId::Set => 2,
@@ -12672,6 +12673,9 @@ expect_output "command-predicates: the OK line lists the admitted matches" \
     "admitted: crates/inf-wire/src/command/table.rs:" cp_run "$root"
 expect_output "command-predicates: the OK line prints each marker" \
     "marker: crates/inf-server/src/plane/guards.rs:4: the fork, an entry point" cp_run "$root"
+expect_output "command-predicates: the OK line prints each entry point" \
+    "entry point: crates/inf-server/src/plane/guards.rs:5 admit (the table lane's entry)" \
+    cp_run "$root"
 expect_output "command-predicates: the OK line prints S4's derived set" \
     "S4 set (4): crates/inf-server/src/plane/dispatch.rs crates/inf-server/src/plane/guards.rs" \
     cp_run "$root"
@@ -12818,6 +12822,30 @@ fn pick(id: Cx) -> u8 { u8::from(matches!(id, Cx::Get | Cx::Set)) }" \
     root=$(cp_case "hide-${plant%%|*}" crates/inf-server/src/exec.rs "${cp_rest#*|}")
     expect_red_because "command-predicates: ${cp_rest%%|*}" "${cp_rest%%|*}" cp_run "$root"
 done
+
+# A marker admits a baselined legacy site or an entry point, and nothing new.
+root=$(cp_case marked-new crates/inf-server/src/exec.rs 'fn pick(id: CommandId) -> u8 {
+    // command-predicate-allow: a new list
+    u8::from(matches!(id, CommandId::Get | CommandId::Set))
+}')
+expect_red_because "command-predicates: a marker on a new legacy site" \
+    "a marker admits only a baselined legacy site or an entry point" cp_run "$root"
+root=$(cp_case marked-fork crates/inf-server/src/plane/lane.rs 'use inf_wire::resolve_name;
+
+fn fork3(name: &[u8]) -> bool {
+    // command-predicate-allow: a third fork
+    resolve_name(&TABLE, name).is_some()
+}')
+expect_red_because "command-predicates: a marker on a third fork site" \
+    "a marker admits only a baselined legacy site or an entry point" cp_run "$root"
+root=$(cp_case entry-twice crates/inf-server/src/plane/guards.rs 'use inf_wire::resolve;
+
+fn admit(row: &'"'"'static CommandRow, argv: &[&[u8]]) {
+    let _ = resolve(row, argv);
+    let _ = resolve(row, argv);
+}')
+expect_red_because "command-predicates: an entry point admits one call" \
+    "admits one S6 site and finds 2" cp_run "$root"
 
 # Approved copies: a row an older gate could not read arrives where the copy's own source holds
 # its site, and only there.

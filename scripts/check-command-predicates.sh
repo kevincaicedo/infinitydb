@@ -61,9 +61,12 @@
 # list leaves KNOWN with its row, when it moves into the table.
 #
 # A per-site `command-predicate-allow: <why>` comment, on the site's line or
-# the comment line above it, admits a legacy site or a table-space S4 to S6
-# site (an entry point's `resolve`), never a table-space S1 to S3, S7 or S8
-# site; the markers are printed, and one without a reason is red.
+# the comment line above it, marks a site and admits none: a legacy site it
+# marks is counted as any other, and it may mark only a baselined legacy site
+# or an entry point (ENTRY_POINTS in command_predicates.py: the two fork
+# sites, the table lane's entry, and the oracles that judge `resolve`, each
+# admitting exactly one site, uncounted, listed on the OK line). A marker on
+# any other site is red, as is one without a reason; the markers are printed.
 #
 # Scope: every .rs file under crates/ (fuzz targets included), bins/ and tests/,
 # test modules included: no module is exempt. Comments and the text inside

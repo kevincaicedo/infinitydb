@@ -29,6 +29,7 @@ S4_ONCE_BUILT = (PLANE + "guards.rs", PLANE + "table_lane.rs")
 REGISTRY = "crates/inf-wire/src/command.rs"
 TABLE_FILE = "crates/inf-wire/src/command/table.rs"
 TABLE_DIR = "crates/inf-wire/src/command/"
+FUZZ_TARGET = "crates/inf-server/fuzz/fuzz_targets/command_resolve.rs"
 LEGACY_TYPES = ("CommandId", "CommandMeta")
 TABLE_TYPES = ("TableId", "SubId", "Resolved", "Form", "Forms", "SubRow", "Listed", "CommandRow")
 ID_ENUMS = {"CommandId": "legacy", "TableId": "table", "SubId": "table", "Forms": "table"}
@@ -49,6 +50,26 @@ ADMITTED = (
     # check_rows's slot of a form: the enum refuses `as` casts, so its slot is a match, private.
     (TABLE_FILE, "SubId::slot", "SubId"),
     (PLANE + "table_lane.rs", "run", "SubId"),
+)
+# The sites a marker may sit on beside a baselined legacy site (ADR-0143 A1.4): the entry
+# points that resolve a table name, and the oracles that judge `resolve` or name a registry row.
+# Each is (file, function, shape, call or None, what it is) and admits exactly one site of its
+# shape there, uncounted; any other marked site is red.
+ENTRY_POINTS = (
+    ("crates/inf-server/src/plane.rs", "ServerPlane::table_command", "S6", "resolve_name",
+     "the fork, the inline lane's miss arm"),
+    (PLANE + "dispatch.rs", "dispatch_one", "S6", "resolve_name", "the fork, the pump's miss arm"),
+    (PLANE + "guards.rs", "admit", "S6", "resolve", "the table lane's entry"),
+    (TABLE_DIR + "table_tests.rs", "Case::judge", "S6", "resolve",
+     "P1 judges resolve against its literal model"),
+    (TABLE_DIR + "table_tests.rs", "the_index_agrees_with_case_insensitive_equality", "S6",
+     "resolve_name", "the name index judged beside the empty table"),
+    (FUZZ_TARGET, "<module>", "S6", "resolve", "the fuzz target drives resolve against its model"),
+    (FUZZ_TARGET, "<module>", "S6", "resolve_name", "the name index fuzzed beside the empty table"),
+    (PLANE + "guard_parity_tests.rs", "halves", "S6", "resolve",
+     "P2 resolves a program's argv as its owner would"),
+    (PLANE + "guard_parity_tests.rs", "the_guard_halves_answer_as_the_old_lanes", "S5", None,
+     "P2 finds the row of the GET its L4 lane parks behind"),
 )
 # The census (ADR-0143 D8, A1.4): the lists the ADR names, each
 # a function or item of the baseline.
@@ -693,13 +714,13 @@ def legacy_ids(src, key):
 
 
 def tally(sources, sites):
-    """{(shape, file, fn): count} of the legacy sites no marker admits. S9 is a row where no
-    S1 to S3 or S7 row counts the function's paths."""
+    """{(shape, file, fn): count} of the legacy sites, a marker's included: a marker never
+    takes a site out of its count. S9 is a row where no S1 to S3 or S7 row counts the paths."""
     rows, seen = Counter(), set()
     counted = {(f, key) for shape, space, f, key, *_ in sites
                if space == "legacy" and shape in PATH_COUNTED}
     for shape, space, f, key, line, detail, mark in sites:
-        if space != "legacy" or mark is not None or (shape == "S9" and (f, key) in counted):
+        if space != "legacy" or (shape == "S9" and (f, key) in counted):
             continue
         if shape in CALL_SHAPES:
             rows[(shape, f, key)] += 1
@@ -707,6 +728,30 @@ def tally(sources, sites):
             seen.add((shape, f, key))
             rows[(shape, f, key)] = legacy_count(sources[f], key)
     return rows
+
+
+def entry_sites(sites, scanned):
+    """Take out the one site each ENTRY_POINTS row admits; a row with none or two is red (a row
+    whose file the tree does not hold is skipped: a fixture tree holds few of them)."""
+    keep, listed, found = [], [], defaultdict(list)
+    for s in sites:
+        shape, space, f, key, line, detail, mark = s
+        hit = next((e for e in ENTRY_POINTS if (e[0], e[1], e[2]) == (f, key, shape)
+                    and (e[3] is None or detail == f"{e[3]}(")), None)
+        if hit:
+            found[hit].append(s)
+        else:
+            keep.append(s)
+    for entry in ENTRY_POINTS:
+        got = found.get(entry, [])
+        if entry[0] not in scanned:
+            continue
+        if len(got) != 1:
+            errors.append(f"{entry[0]} {entry[1]}: the entry point ({entry[4]}) admits one "
+                          f"{entry[2]} site and finds {len(got)}")
+        keep += got[1:]
+        listed += [f"{entry[0]}:{got[0][4]} {entry[1]} ({entry[4]})"] if got else []
+    return keep, listed, {(s[2], s[4]) for got in found.values() for s in got[:1]}
 
 
 ROW = re.compile(r"^(S[1-9])\t(0|[1-9][0-9]*)\t((?:crates|bins|tests)/[^\t ]+\.rs)\t([^\t]+)$")
@@ -879,6 +924,7 @@ def main():
         if not reason:
             errors.append(f"{f}:{n}: a command-predicate-allow marker with no reason")
     sites, listed = admitted_matches(sites)
+    sites, entries, entry_lines = entry_sites(sites, sources)
     data = Counter((f, key) for shape, space, f, key, *_ in sites
                    if shape == "S9" and space == "table")
     rows = tally(sources, sites)
@@ -905,8 +951,6 @@ def main():
             errors.append(f"{f}:{line} {key}: {detail} — it hides an id path from every shape; "
                           "spell the enum's name at each path")
         if space != "table" or shape == "S9":
-            continue
-        if mark is not None and shape in CALL_SHAPES:
             continue
         why = " (a marker admits no table-type site of this shape)" if mark is not None else ""
         if shape == "S7" and detail.endswith(" _"):
@@ -950,6 +994,17 @@ def main():
     elif len(table) < rows_max:
         errors.append(f"{BASELINE} holds {len(table)} rows, below COMMAND_PREDICATE_ROWS_MAX "
                       f"= {rows_max} — lower the maximum to {len(table)} in {SELF}")
+    baselined = {(f, key) for _, f, key in table}
+    on_line = defaultdict(list)
+    for shape, space, f, key, line, *_ in sites:
+        on_line[(f, line)].append((space, key))
+    for f, n, reason, target in marks:
+        if (f, target) in entry_lines:
+            continue
+        if not any(space == "legacy" and (f, key) in baselined for space, key in
+                   on_line.get((f, target), [])):
+            errors.append(f"{f}:{n}: a marker admits only a baselined legacy site or an entry "
+                          "point (ENTRY_POINTS), and this one marks neither")
     approved_copies(table, rows_max, names_upper, s4_files)
     if errors:
         for e in errors:
@@ -966,6 +1021,8 @@ def main():
         print(f"    S4 set: {a} not built yet")
     for line in listed:
         print(f"    admitted: {line}")
+    for line in entries:
+        print(f"    entry point: {line}")
     print(f"    table data: {len(data)} items, {sum(data.values())} id paths "
           "(fixture rows and models)")
     for f, n, reason, _ in marks:
