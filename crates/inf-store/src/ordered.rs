@@ -1464,9 +1464,8 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         Some((next, 0))
     }
 
-    /// Write the key at `(leaf, slot)` into `out`; returns the ref.
-    fn emit_key(&self, leaf_id: u32, slot: usize, out: &mut Vec<u8>) -> u64 {
-        let leaf = self.leaves.get(leaf_id);
+    /// Write the key at `slot` of `leaf` into `out`; returns the ref.
+    fn emit_key(&self, leaf: &Leaf<S, F>, slot: usize, out: &mut Vec<u8>) -> u64 {
         out.clear();
         if S::FIXED {
             out.extend_from_slice(&leaf.prefixes[slot].to_be_bytes());
@@ -1687,11 +1686,15 @@ impl OrderedCursor {
         &'c mut self,
         map: &OrderedMap<S, F>,
     ) -> Option<(&'c [u8], PkRef)> {
-        let (leaf, slot) = match self.hint {
-            Some(hint) if map.issued(&hint) => self.advance_hint(map, hint),
-            Some(_) | None => self.seek_position(map),
+        // One directory read a pair: the leaf the step lands on is the one
+        // its key is read from.
+        let (leaf, node, slot) = match self.hint {
+            Some(hint) if map.issued(&hint) => Self::advance_hint(map, hint),
+            Some(_) | None => {
+                self.seek_position(map).map(|(leaf, slot)| (leaf, map.leaves.get(leaf), slot))
+            }
         }?;
-        self.entry_ref = map.emit_key(leaf, slot, &mut self.key_buf);
+        self.entry_ref = map.emit_key(node, slot, &mut self.key_buf);
         self.pos = CursorPos::After;
         let (instance, epoch) = (map.heap.instance(), map.epoch);
         self.hint = Some(Hint { leaf, slot: slot as u32, instance, epoch });
@@ -1701,19 +1704,18 @@ impl OrderedCursor {
     /// Fast path: the tree is the hint's and unmutated since, so the cached
     /// (leaf, slot) is still exact — step within/into leaves.
     fn advance_hint<S: KeyScheme, const F: usize>(
-        &self,
         map: &OrderedMap<S, F>,
         hint: Hint,
-    ) -> Option<(u32, usize)> {
+    ) -> Option<(u32, &Leaf<S, F>, usize)> {
         let leaf = map.leaves.get(hint.leaf);
         let next_slot = hint.slot as usize + 1;
         if next_slot < leaf.count as usize {
-            return Some((hint.leaf, next_slot));
+            return Some((hint.leaf, leaf, next_slot));
         }
         if leaf.next == NONE {
             return None;
         }
-        Some((leaf.next, 0))
+        Some((leaf.next, map.leaves.get(leaf.next), 0))
     }
 
     /// Slow path: re-seek from the owned resume pair (one descent).
