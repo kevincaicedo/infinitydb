@@ -630,7 +630,7 @@ def shapes(src, names_upper):
     # A form's slot read outside mark, and a cast of a `CommandId` parameter (or of `self` in an
     # impl of it): each the id as a number. A table id's `as` cast does not build.
     if src.path.startswith(TABLE_DIR):
-        for m in re.finditer(r"\.\s*slot\s*\(|\b(?:SubId|Self)\s*::\s*slot\b", m_):
+        for m in re.finditer(r"(?:\.|::)\s*slot\b", m_):
             if (src.path, src.scope(m.start())[0]) != SLOT_READER:
                 add("S9", "table", m.start(), "SubId::slot")
     for begin, end, kind, name, sig in src.items:

@@ -31,8 +31,9 @@
 #       S7 row counts the function's paths. A macro variable after the `::`
 #       (`CommandId::$v`) is a path; an `as` cast of a `CommandId` parameter
 #       (or of `self` in an `impl` of it) counts as one; and a form's slot
-#       (`SubId::slot`, private to the table's module) read anywhere but
-#       `check_rows`'s `mark` is a table site.
+#       (`SubId::slot`, private to the table's module) read by any path
+#       (`.slot`, `<SubId>::slot`) anywhere but `check_rows`'s `mark` is a
+#       table site.
 # A `macro_rules!` body is read as code, where it is written.
 # Refused in both spaces, with no row: a `use` that renames an id enum or
 # imports its variants, or whose path holds a macro variable, or that renames

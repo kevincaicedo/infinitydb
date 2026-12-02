@@ -13007,6 +13007,13 @@ root=$(cp_case slot crates/inf-wire/src/command/table.rs 'impl SubId {
 }')
 expect_red_because "command-predicates: a form's slot read outside mark" \
     "SubId::weight: 1 table id path(s), TABLE_DATA holds None" cp_run "$root"
+root=$(cp_case slot-path crates/inf-wire/src/command/table.rs 'impl SubId {
+    pub const fn weight(self) -> u8 {
+        [1, 2, 3, 4, 5][<SubId>::slot(self)]
+    }
+}')
+expect_red_because "command-predicates: a form's slot read through a qualified path" \
+    "SubId::weight: 1 table id path(s), TABLE_DATA holds None" cp_run "$root"
 
 # The scope.
 root=$(cp_case unscanned crates/inf-server/src/plane/scatter.rs '')
