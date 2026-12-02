@@ -42,7 +42,8 @@ pub enum TableId {
     InfIdx,
     /// `INF.QL`: a query statement.
     InfQl,
-    /// No value: its field is uninhabited, so no `match` names it. It makes
+    /// No value: its field is uninhabited, so a `match` by value omits it and
+    /// one by reference names it as `Uncastable(n) => match *n {}`. It makes
     /// an `as` cast of the enum a compile error, so no code turns a command
     /// into a number of its own to index a list by (ADR-0143 A1.4).
     #[doc(hidden)]
