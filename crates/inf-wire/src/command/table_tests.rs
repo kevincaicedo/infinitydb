@@ -258,8 +258,27 @@ impl Case<'_> {
             }
         }
         let origin = if self.client { Origin::Client } else { Origin::Program };
+        // command-predicate-allow: P1 judges resolve against its literal model
         let got = resolve(self.row, argv, origin);
-        if !self.agrees(&got, &want) {
+        // The form whole (its name, the row's id and its arity) or the whole reply.
+        let agrees = match (&got, &want) {
+            (Ok(got), Want::Form { name, id, arity }) => {
+                self.text.clear();
+                write!(self.text, "{}", got.name()).expect("a string grows");
+                self.text == *name
+                    && got.form().sub == *id
+                    && got.form().arity == *arity
+                    && got.id() == self.row.id
+            }
+            (Err(ResolveError::UnknownCommand), Want::UnknownCommand) => true,
+            (Err(ResolveError::Refused(refusal)), Want::Reply(reply)) => {
+                self.reply.discard();
+                refusal.write(&mut RespWriter::new(self.reply.open(), Protocol::Resp2));
+                self.reply.as_bytes() == reply
+            }
+            _ => false,
+        };
+        if !agrees {
             let differs = &mut self.judged.differs;
             let entry = differs.entry((self.model.shape, cell)).or_insert_with(|| {
                 let word = word.map(|word| word.escape_ascii().to_string());
@@ -273,27 +292,6 @@ impl Case<'_> {
                 )
             });
             entry.0 += 1;
-        }
-    }
-
-    /// The form whole (its name, id and arity) or the whole reply.
-    fn agrees(&mut self, got: &Result<Resolved, ResolveError<'_>>, want: &Want<SubId>) -> bool {
-        match (got, want) {
-            (Ok(got), Want::Form { name, id, arity }) => {
-                self.text.clear();
-                write!(self.text, "{}", got.name()).expect("a string grows");
-                self.text == *name
-                    && got.form().sub == *id
-                    && got.form().arity == *arity
-                    && got.id() == TableId::InfQl
-            }
-            (Err(ResolveError::UnknownCommand), Want::UnknownCommand) => true,
-            (Err(ResolveError::Refused(refusal)), Want::Reply(reply)) => {
-                self.reply.discard();
-                refusal.write(&mut RespWriter::new(self.reply.open(), Protocol::Resp2));
-                self.reply.as_bytes() == reply
-            }
-            _ => false,
         }
     }
 }
@@ -415,6 +413,7 @@ fn the_index_agrees_with_case_insensitive_equality() {
         let want = FIXTURES.iter().find(|row| row.name.as_bytes().eq_ignore_ascii_case(&spelling));
         let got = INDEX.find(&spelling);
         assert_eq!(got.map(|row| row.name), want.map(|row| row.name), "{spelling:?}");
+        // command-predicate-allow: the name index is judged on its own, beside the empty table
         assert!(resolve_name(&spelling).is_none(), "the table has no row yet: {spelling:?}");
     }
 }

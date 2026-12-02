@@ -111,6 +111,7 @@ fuzz_target!(|data: &[u8]| {
 
     let (cell, want) = answer(model, client, argc, argv.get(1).copied());
     let origin = if client { Origin::Client } else { Origin::Program };
+    // command-predicate-allow: the fuzz target drives resolve against its model
     match (resolve(row, &argv, origin), &want) {
         (Ok(got), Want::Form { name, id, arity }) => {
             assert_eq!(got.name().to_string(), *name, "{cell:?}");
@@ -129,5 +130,6 @@ fuzz_target!(|data: &[u8]| {
     let named = MODEL.iter().find(|row| row.name.as_bytes().eq_ignore_ascii_case(&word));
     assert_eq!(INDEX.find(&word).map(|row| row.name), named.map(|row| row.name));
     assert!(named.is_none() || lookup(&word).is_none(), "a name resolves in one table");
+    // command-predicate-allow: the name index is fuzzed beside the empty table
     assert!(resolve_name(&word).is_none(), "the table has no row yet");
 });

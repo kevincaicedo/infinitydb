@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Command-predicate ratchet (ADR-0143 D8, A1.4, A2.3): what a command is lives in
+# its row, so code that decides by a command's identity outside the row is a
+# list some new command must join. Eight shapes find that code, over both id
+# spaces: the legacy registry's `CommandId` and `CommandMeta`, and the command
+# table's `TableId`, `SubId`, `Resolved`, `Form`, `Forms`, `SubRow`, `Listed`
+# and `CommandRow`.
+#   S1  a function with a parameter of one of those types (or `self` in an
+#       `impl` of one) whose return type is `bool`;
+#   S2  `matches!` naming an id path (`CommandId::…`, `TableId::…`, `SubId::…`,
+#       `Forms::…`), wherever it stands;
+#   S3  `==` or `!=` beside an id path;
+#   S4  a byte-string literal compared (`==`, `!=`, `eq_ignore_ascii_case`, a
+#       match arm) in a file of the dispatch layer: the files that call
+#       `OriginGuards::check`, `ExecGuards::check` or the table's `resolve`, and
+#       the files that hold an S7 site; the set is derived and printed;
+#   S5  a literal equal, ASCII case ignored, to a command's name, compared
+#       (`==`, `!=`, `eq_ignore_ascii_case`, a match arm), in a list of two or
+#       more such names, or as a `name:` field of a static table outside inf-wire;
+#   S6  a call of the registry's `lookup`, or the table's `resolve` or
+#       `resolve_name`, outside an entry point;
+#   S7  a `match`, `if let`, `while let` or `let … else` whose patterns name an
+#       id path: the forests;
+#   S8  a function, `From`, `TryFrom`, `Into` or `TryInto` from a table type to
+#       a legacy one.
+# A site is counted in the function that holds it (`mod::Type::fn`, or the
+# `const`/`static` item, or `<module>`).
+#
+# The legacy sites are the baseline, docs/command-predicates.tsv, one row a
+# `shape<TAB>count<TAB>file<TAB>fn`: for S1 to S3 and S7 the count is the
+# `CommandId::` paths the function names, for S4 to S6 its literals or calls.
+# A count never rises, a site with no row is red, and a row whose count fell
+# or whose site is gone is red until it comes down. The table's types have no
+# row: a site over one is red from the first commit, except the matches the
+# table admits (ADMITTED in command_predicates.py: one `match` on `Forms` in each of `resolve`,
+# `rows`, `Forms::check` and `check_rows`, and the lanes' matches on `SubId` as
+# they land), each listed on the OK line. Such a match names no wildcard arm.
+#
+# The baseline is held against its approved copies (HEAD when the tree has
+# edits, the base branch tip, its introducing commit): no row or count may
+# exceed a copy's, so a rise cannot arrive with its own row. A renamed file
+# keeps its rows (git's rename detection); a function split or renamed is a
+# site with no row. COMMAND_PREDICATE_ROWS_MAX is the baseline's row count and
+# only falls, held against the gate's own approved copies. The census canary:
+# `--census <file>` is red unless the baseline <file> holds a row for each list
+# ADR-0143 names in D8 and A1.4 (KNOWN in command_predicates.py);
+# the self-test runs it on the first baseline, the introducing commit's copy.
+#
+# A per-site `command-predicate-allow: <why>` comment, on the site's line or
+# the comment line above it, admits a legacy site or a table-space S4 to S6
+# site (an entry point's `resolve`), never a table-space S1 to S3, S7 or S8
+# site; the markers are printed, and one without a reason is red.
+#
+# Scope: every .rs file under crates/ (fuzz targets included), bins/ and tests/,
+# test modules included: no module is exempt. Comments and the text inside
+# literals are not code. The gate asserts it read bins/inf-sim/src/harness.rs
+# and tests/compat/tests/node_twin.rs, that S4's set holds
+# crates/inf-server/src/plane/{dispatch,scatter}.rs (and guards.rs and
+# table_lane.rs once they exist), and that the registry's names were read.
+# Trading inside one function (an arm out, another in) keeps a count level:
+# review holds it, and the OK line prints each function whose named ids moved
+# against the base tip. `--inventory` prints every site as a baseline row.
+#
+# INF_CHECK_ROOT=<dir> reads another tree (the self-test's fixtures);
+# INF_COMMAND_PREDICATES_BASE_REF=<ref> names the base tip (default origin/main).
+set -euo pipefail
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+cd "${INF_CHECK_ROOT:-$SCRIPT_DIR/..}"
+COMMAND_PREDICATE_ROWS_MAX=228
+MODE=check
+CENSUS_FILE=""
+case "${1:-}" in
+"") ;;
+--inventory) MODE=inventory ;;
+--census)
+    MODE=census
+    CENSUS_FILE=${2:?"--census needs a baseline file"}
+    ;;
+*)
+    echo "usage: $0 [--inventory | --census <file>]" >&2
+    exit 2
+    ;;
+esac
+INF_SCRIPT_DIR="$SCRIPT_DIR" INF_MODE="$MODE" INF_CENSUS_FILE="$CENSUS_FILE" \
+INF_BASE_REF="${INF_COMMAND_PREDICATES_BASE_REF:-origin/main}" \
+exec python3 -B "$SCRIPT_DIR/command_predicates.py"
