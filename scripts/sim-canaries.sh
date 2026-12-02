@@ -1613,7 +1613,9 @@ ordered_rows=(
   "inf_canary_idx_snapshot_wins crate-test inf-sim lib an_index_never_declared_reaches_no_catalog_through_any_cut writer.no_phantom"
   "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_rebuilt_index_keeps_no_old_generation_through_any_cut writer.no_resurrect"
   "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_ready_index_rebuilt_keeps_no_old_generation_through_any_cut writer.no_resurrect"
-  "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_dropped_namespace_keeps_no_index_through_any_cut writer.ns_live"
+  # The export re-seeds the dropped namespace's record: the writer stops before
+  # the swap whose payload no boot decodes (ADR-0216 D11.4).
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_dropped_namespace_keeps_no_index_through_any_cut the book names a namespace its payload lacks"
   # A dropped readiness delta counts nothing.
   "inf_canary_idx_stale_uncounted crate-test inf-server lib only_an_applied_delta_writes_and_only_a_dropped_one_is_stale writer.stale_counted"
   # A Create on a tiered namespace is accepted: no boot decodes its payload (D3, D11).
