@@ -598,6 +598,13 @@ impl IndexRegistry {
         self.entries.is_empty()
     }
 
+    /// Canary: every record as the registry holds it, for an export that
+    /// claims index state.
+    #[cfg(inf_canary_idx_snapshot_wins)]
+    pub fn specs(&self) -> Vec<IndexSpec> {
+        self.entries.iter().map(|e| e.spec.clone()).collect()
+    }
+
     /// Whether `ns` has any live index — the recomputed source behind
     /// the store-side one-branch cached flag (ADR-0072 D2). DDL-rate
     /// callers only; the mutation path reads the store's cache.

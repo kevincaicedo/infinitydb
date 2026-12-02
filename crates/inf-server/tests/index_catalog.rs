@@ -12,9 +12,12 @@
 
 use inf_server::{ControlHandle, StdSegmentFs, load_catalog};
 use inf_store::{
-    FsyncClass, IndexBindError, IndexId, IndexSpec, IndexState, Keyspace, NsId, NsMode, NsSpec,
-    StoreConfig,
+    FsyncClass, IndexBindError, IndexCatalog, IndexDeclaration, IndexId, IndexPair, IndexSpec,
+    IndexState, Keyspace, NsCatalog, NsExport, NsId, NsMode, NsSpec, ReadinessDelta, StoreConfig,
 };
+
+#[path = "../../../tests/crash-matrix/receipt.rs"]
+mod receipt;
 
 const CELLS: u16 = 8;
 
@@ -203,4 +206,106 @@ fn declarations_survive_restart_through_the_meta_swap() {
         .validate_binding(NsId(16), ready_id, ready_generation)
         .expect("ready again after rebuild");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// One acceptance of each kind the catalog writer swaps for.
+#[derive(Clone, Copy, Debug)]
+enum Acceptance {
+    /// A namespace `DROP` of `ns17`.
+    NsDrop,
+    /// A declaration delta: the `Create` of the counters' next pair.
+    Declare,
+    /// Cell 0's readiness delta of the `Backfilling` index.
+    Ready,
+}
+
+/// A detached node on a fresh file system, booted from a catalog of two
+/// namespaces and one index `Backfilling`, sends `kind` with `point` armed
+/// at its first pass. Returns `META` before and after the drain, whether the
+/// drain was cut and whether the word moved.
+fn accept_cut(kind: Acceptance, point: Option<&'static str>) -> (NsCatalog, NsCatalog, bool, bool) {
+    use inf_foundation::fault::{self, FaultSpec};
+    use inf_log::fs::SegmentFs as _;
+    let fs = inf_log::fs::mem::MemFs::new();
+    let dir = std::path::Path::new("/node");
+    fs.create_dir_all(dir).expect("the data directory");
+    let mut gone = ledger_spec();
+    (gone.id, gone.name) = (NsId(17), b"gone".to_vec());
+    let entries = vec![ledger_spec(), gone];
+    let index =
+        IndexCatalog { next_id: 2, next_generation: 2, entries: vec![idx_spec(1, 1, b"by")] };
+    let boot = NsCatalog { next_id: 40, entries: entries.clone(), index, dropped: Vec::new() };
+    inf_log::meta::write_meta(&fs, dir, &boot.encode()).expect("the boot META");
+    let parts = ControlHandle::detached_with_catalog::<inf_log::fs::mem::MemFs>(
+        Some(&boot),
+        cell_count(),
+        0,
+    );
+    let (control, mut inbox, _issuers, _tier) = parts.expect("the catalog boots");
+    let load = || inf_server::load_catalog_from(&fs, dir).expect("META decodes").expect("META");
+    let old = load();
+    let before = control.persisted_epoch();
+    if let Some(point) = point {
+        fault::arm(point, FaultSpec::Nth(1));
+    }
+    let ticket = control.ddl_try_acquire(0).expect("the ticket is free");
+    match kind {
+        Acceptance::NsDrop => {
+            drop(control.request_drop(NsExport::new(40, entries), NsId(17), false));
+        }
+        Acceptance::Declare => {
+            let id = ticket.reserve_index_id().expect("an id is left");
+            let generation = ticket.reserve_index_generation().expect("a generation is left");
+            let pair = IndexPair { id: id.id(), generation: generation.generation() };
+            let program = idx_spec(2, 2, b"by2").program;
+            let declared = IndexDeclaration::try_new(
+                pair,
+                NsId(16),
+                b"by2".to_vec(),
+                program,
+                inf_store::IndexKeyType::F64,
+            );
+            let declared = declared.expect("a valid declaration");
+            drop(control.request_index_create(declared, id, generation));
+        }
+        Acceptance::Ready => {
+            let pair = IndexPair { id: IndexId(1), generation: 1 };
+            assert!(control.report_ready(ReadinessDelta(pair)), "the inbox has room");
+        }
+    }
+    let cut = inbox.drain(&fs, dir).is_err();
+    drop(ticket);
+    fault::disarm_all();
+    let answered = control.persisted_epoch() > before;
+    (old, load(), cut, answered)
+}
+
+/// The catalog writer's three swap cuts at the detached inbox, for each
+/// kind of acceptance: a cut before the swap leaves the old `META` and no
+/// answer, one after it the new `META` whole and no answer, one after the
+/// answer the new `META` and the word moved (ADR-0189 D2, ADR-0216 D20). A
+/// boot is a decode of `META`: the writer holds nothing else.
+#[test]
+fn a_cut_at_each_step_of_each_acceptance_leaves_meta_old_or_new() {
+    use inf_server::fault::{
+        CATALOG_CUT_AFTER_ANSWER, CATALOG_CUT_AFTER_SWAP, CATALOG_CUT_BEFORE_SWAP,
+    };
+    let cuts = [
+        (CATALOG_CUT_BEFORE_SWAP, false, false, "meta-old-unanswered"),
+        (CATALOG_CUT_AFTER_SWAP, true, false, "meta-new-unanswered"),
+        (CATALOG_CUT_AFTER_ANSWER, true, true, "meta-new-answered"),
+    ];
+    for (point, durable, answers, expect) in cuts {
+        for kind in [Acceptance::NsDrop, Acceptance::Declare, Acceptance::Ready] {
+            let (old, new, uncut, answered) = accept_cut(kind, None);
+            assert!(!uncut && answered, "{kind:?}: the uncut twin is answered");
+            assert_ne!(old, new, "{kind:?}: the acceptance changes META");
+            let (_, meta, cut, answered) = accept_cut(kind, Some(point));
+            assert!(cut, "{point} {kind:?}: the cut never fired");
+            assert_eq!(answered, answers, "{point} {kind:?}: writer.ack_after_swap");
+            let want = if durable { &new } else { &old };
+            assert_eq!(&meta, want, "{point} {kind:?}: META is the old or the new catalog whole");
+        }
+        receipt::verified(point, expect);
+    }
 }

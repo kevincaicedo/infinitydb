@@ -2264,7 +2264,7 @@ impl CatalogWriter {
     ///
     /// # Errors
     /// The `META` swap failed: the host's fail-stop. The moved state dies
-    /// with the node.
+    /// with the node. Or a cut fired ([`commit`](Self::commit)).
     fn answer<F: inf_log::fs::SegmentFs>(
         &mut self,
         req: CatalogRequest,
@@ -2309,22 +2309,7 @@ impl CatalogWriter {
             self.payload()
         };
         self.assert_capacity(adds_slot);
-        if cfg!(inf_canary_ns_answer_before_swap) {
-            self.publish_gauges();
-            let published = self.grants.publish();
-            self.epochs.answer(taken, Some(slot), DdlVerdict::Accepted, published);
-            return self.swap(&payload, fs, data_dir);
-        }
-        self.swap(&payload, fs, data_dir)?;
-        self.publish_gauges();
-        let published = self.grants.publish();
-        self.epochs.answer(taken, Some(slot), DdlVerdict::Accepted, published);
-        // Canary: only a readiness swap writes the hint, so the ranks a
-        // namespace `DROP` moved keep the records they had.
-        if !cfg!(inf_canary_idx_hint_patched) {
-            self.publish_hints();
-        }
-        Ok(())
+        self.commit(taken, Some(slot), DdlVerdict::Accepted, &payload, fs, data_dir)
     }
 
     /// Step 1's reclaim scan and room, for a tiered `CREATE` only (ADR-0148

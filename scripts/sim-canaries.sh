@@ -1583,6 +1583,13 @@ ordered_rows=(
   "inf_canary_idx_shape_keeps_dropping crate-test inf-server lib a_dropping_record_leaves_at_the_first_swap writer.dropping_removed"
   # An export's index section replaces the writer's book (ADR-0215 D3).
   "inf_canary_idx_snapshot_wins crate-test inf-server lib no_export_reaches_the_index_catalog writer.snapshot_inert"
+  # The same plant under ADR-0075 A1's races, cut at every step and booted from the disk: each
+  # race's barred record comes back.
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_retired_index_stays_retired_through_every_cut writer.no_resurrect"
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib an_index_never_declared_reaches_no_catalog_through_any_cut writer.no_phantom"
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_rebuilt_index_keeps_no_old_generation_through_any_cut writer.no_resurrect"
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_ready_index_rebuilt_keeps_no_old_generation_through_any_cut writer.no_resurrect"
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_dropped_namespace_keeps_no_index_through_any_cut writer.ns_live"
   # A dropped readiness delta counts nothing.
   "inf_canary_idx_stale_uncounted crate-test inf-server lib only_an_applied_delta_writes_and_only_a_dropped_one_is_stale writer.stale_counted"
   # A Create on a tiered namespace is accepted: no boot decodes its payload (D3, D11).

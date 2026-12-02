@@ -1317,8 +1317,22 @@ impl Keyspace {
     /// (the namespace DDL path; the caller owns the id counter, which
     /// lives on the node). The index section and the tombstones are the
     /// catalog writer's own (ADR-0215 D3, ADR-0100 D2).
+    #[cfg(not(inf_canary_idx_snapshot_wins))]
     pub fn export_catalog(&self, next_id: u32) -> NsExport {
         NsExport::new(next_id, self.ns_iter().cloned().collect())
+    }
+
+    /// Canary: the export claims the registry's index records, its
+    /// counters past them, as the export the writer once shaped its payload
+    /// from did: a writer that reads it brings back what the registry has
+    /// not dropped yet.
+    #[cfg(inf_canary_idx_snapshot_wins)]
+    pub fn export_catalog(&self, next_id: u32) -> NsExport {
+        let entries = self.indexes.specs();
+        let next_index_id = entries.iter().map(|r| r.id.0 + 1).max().unwrap_or(1);
+        let next_generation = entries.iter().map(|r| r.generation + 1).max().unwrap_or(1);
+        let index = crate::IndexCatalog { next_id: next_index_id, next_generation, entries };
+        NsExport { index: Some(index), ..NsExport::new(next_id, self.ns_iter().cloned().collect()) }
     }
 
     // ---- replay (M2-S08, ADR-0015 D7) ----
