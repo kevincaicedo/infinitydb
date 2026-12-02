@@ -25,10 +25,13 @@
 #       a legacy one;
 #   S9  an id path (`CommandId::…`, `TableId::…`, `SubId::…`) anywhere else: a
 #       list, a tuple, `.eq`, `.contains`, an index; a row where no S1 to S3 or
-#       S7 row counts the function's paths.
+#       S7 row counts the function's paths. A macro variable after the `::`
+#       (`CommandId::$v`) is a path.
+# A `macro_rules!` body is read as code, where it is written.
 # Refused in both spaces, with no row: a `use` that renames an id enum or
-# imports its variants, a `type` alias of one, `Self::` in an `impl` of one:
-# each hides a path from every shape. An `as` cast of a `TableId` or `SubId`
+# imports its variants, or whose path holds a macro variable; a `type` alias
+# of an id enum; `Self::` in an `impl` of one: each hides a path from every
+# shape. An `as` cast of a `TableId` or `SubId`
 # does not build (each has an uninhabited variant).
 # A site is counted in the function that holds it (`mod::Type::fn`, or the
 # `const`/`static` item, or `<module>`).

@@ -12793,7 +12793,8 @@ for plant in \
 fn pick(id: CommandId) -> u8 { u8::from(NEWLIST.contains(&id)) }" \
     "eq|pick|fn pick(id: CommandId) -> u8 { u8::from(id.eq(&CommandId::Get)) }" \
     "tuple|pick|fn pick() -> (CommandId, u8) { (CommandId::Get, 1) }" \
-    "index|weight|fn weight(w: &[u8]) -> u8 { w[CommandId::Get as usize] }"; do
+    "index|weight|fn weight(w: &[u8]) -> u8 { w[CommandId::Get as usize] }" \
+    'macro|<module>|macro_rules! ids { ($($v:ident),*) => { [$(CommandId::$v),*] } }'; do
     cp_name=${plant%%|*}
     cp_rest=${plant#*|}
     root=$(cp_case "s9-$cp_name" crates/inf-server/src/exec.rs "${cp_rest#*|}")
@@ -12804,7 +12805,8 @@ for plant in \
     "list|static SERVED: [SubId; 2] = [SubId::IdxList, SubId::Ql];
 fn served(id: SubId) -> u8 { u8::from(SERVED.contains(&id)) }" \
     "eq|fn probe(id: SubId) -> u8 { u8::from(id.eq(&SubId::Ql)) }" \
-    "tuple|fn which() -> (TableId, u8) { (TableId::InfQl, 1) }"; do
+    "tuple|fn which() -> (TableId, u8) { (TableId::InfQl, 1) }" \
+    'macro|macro_rules! subs { ($($v:ident),*) => { [$(SubId::$v),*] } }'; do
     root=$(cp_case "s9-t-${plant%%|*}" crates/inf-server/src/plane/scatter.rs "${plant#*|}")
     expect_red_because "command-predicates: S9, a table id in a ${plant%%|*}" \
         "table id path(s), TABLE_DATA holds None" cp_run "$root"
@@ -12819,7 +12821,10 @@ fn pick(id: Cx) -> u8 { u8::from(matches!(id, Cx::Get | Cx::Set)) }" \
     "alias|a \`type\` alias of an id enum|type Cx = inf_wire::CommandId;" \
     "self|\`Self::\` in an impl of CommandId|impl CommandId {
     fn is_get(self) -> bool { matches!(self, Self::Get) }
-}"; do
+}" \
+    'macro|a `use` whose path holds a macro variable|macro_rules! re {
+    ($e:ident, $a:ident) => { pub use inf_wire::$e as $a; }
+}'; do
     cp_rest=${plant#*|}
     root=$(cp_case "hide-${plant%%|*}" crates/inf-server/src/exec.rs "${cp_rest#*|}")
     expect_red_because "command-predicates: ${cp_rest%%|*}" "${cp_rest%%|*}" cp_run "$root"

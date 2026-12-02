@@ -361,8 +361,14 @@ def calls(src, name, homes):
 
 # ---- the shapes -----------------------------------------------------------------------------
 
+# A variant after an id enum's `::`, or a macro variable standing for one (`CommandId::$v`).
+VARIANT = r"(?:[A-Z]\w*|\$\w+)"
+# A macro variable, `$crate` aside: in a `use`, it can name an id enum or rename one.
+MACRO_VAR = re.compile(r"\$(?!crate\b)\w+")
+
+
 def enum_paths(text, enums):
-    return re.findall(rf"\b({'|'.join(enums)})\s*::\s*([A-Z]\w*)", text)
+    return re.findall(rf"\b({'|'.join(enums)})\s*::\s*({VARIANT})", text)
 
 
 def space_of(text, tables):
@@ -470,8 +476,8 @@ def shapes(src, names_upper):
 
     # S3: equality beside an id path.
     ids = "CommandId|" + "|".join(t for t in ("TableId", "SubId") if t in tables)
-    for m in re.finditer(rf"(?:[=!]=\s*&?\s*\b(?:{ids})\s*::)|(?:\b(?:{ids})\s*::\s*\w+\s*[=!]=)",
-                         m_):
+    for m in re.finditer(rf"(?:[=!]=\s*&?\s*\b(?:{ids})\s*::)|"
+                         rf"(?:\b(?:{ids})\s*::\s*\$?\w+\s*[=!]=)", m_):
         space = "legacy" if "CommandId" in m.group() else "table"
         add("S3", space, m.start(), "equality")
 
@@ -543,7 +549,7 @@ def shapes(src, names_upper):
                 add("S5", "legacy", m.start(), f'"{src.lits[int(x.group(1))][1]}" in a list')
     # S9: every id path, outside the table's row literals and an admitted match (each a site of
     # its own, held by the S7 check).
-    for m in re.finditer(rf"\b({'|'.join(path_enums(src, tables))})\s*::\s*([A-Z]\w*)", m_):
+    for m in re.finditer(rf"\b({'|'.join(path_enums(src, tables))})\s*::\s*({VARIANT})", m_):
         space = "legacy" if m.group(1) == "CommandId" else "table"
         if space == "table" and (row_literal(src, m.start()) or in_admitted_match(src, m.start())):
             continue
@@ -556,12 +562,14 @@ def shapes(src, names_upper):
             add("R", "both", m.start(), "a `use` that renames an id enum")
         elif re.search(rf"\b(?:{gated})\s*::", text):
             add("R", "both", m.start(), "a `use` of an id enum's variants")
+        elif MACRO_VAR.search(text):
+            add("R", "both", m.start(), "a `use` whose path holds a macro variable")
     for m in re.finditer(rf"\btype\s+\w+\s*(?:<[^=;]*>)?\s*=\s*(?:[\w:]*::)?(?:{gated})\s*;",
                          m_):
         add("R", "both", m.start(), "a `type` alias of an id enum")
     for begin, end, kind, name, _ in src.items:
         if kind == "impl" and name in ID_ENUMS and (name == "CommandId" or name in tables):
-            for m in re.finditer(r"\bSelf\s*::\s*[A-Z]\w*", m_[begin:end]):
+            for m in re.finditer(rf"\bSelf\s*::\s*{VARIANT}", m_[begin:end]):
                 add("R", "both", begin + m.start(), f"`Self::` in an impl of {name}")
     homes_lookup = (REGISTRY,)
     homes_table = (TABLE_FILE, TABLE_DIR)
@@ -721,6 +729,7 @@ def tally(sources, sites):
     """{(shape, file, fn): count} of the legacy sites, a marker's included: a marker never
     takes a site out of its count. S9 is a row where no S1 to S3 or S7 row counts the paths."""
     rows, seen = Counter(), set()
+    at_key = Counter((shape, f, key) for shape, space, f, key, *_ in sites if space == "legacy")
     counted = {(f, key) for shape, space, f, key, *_ in sites
                if space == "legacy" and shape in PATH_COUNTED}
     for shape, space, f, key, line, detail, mark in sites:
@@ -730,7 +739,10 @@ def tally(sources, sites):
             rows[(shape, f, key)] += 1
         elif (shape, f, key) not in seen:
             seen.add((shape, f, key))
-            rows[(shape, f, key)] = legacy_count(sources[f], key)
+            # A site outside any function or item (a macro's body in a module or an impl)
+            # counts itself.
+            rows[(shape, f, key)] = (legacy_count(sources[f], key) if key_text(sources[f], key)
+                                     else at_key[(shape, f, key)])
     return rows
 
 
