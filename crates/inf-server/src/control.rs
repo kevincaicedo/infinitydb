@@ -2282,9 +2282,10 @@ impl CatalogWriter {
         let permit = match self.decide(intent.as_ref(), &export, fold, room) {
             Ok(permit) => permit,
             Err(refusal) => {
-                if cfg!(inf_canary_ns_refusal_writes_meta) {
+                #[cfg(inf_canary_ns_refusal_writes_meta)]
+                {
                     self.namespaces = self.shape(export);
-                    self.swap(&self.payload(), fs, data_dir)?;
+                    self.write_unmoved(fs, data_dir)?;
                 }
                 self.publish_gauges();
                 let published = self.grants.publish();
@@ -2892,6 +2893,7 @@ impl<J: SegmentFile + FinalClose> ControlParts<J> {
     }
 }
 
+mod commit;
 mod index;
 use index::{ControlQueue, IndexCounters, IndexRequest};
 pub use index::{IndexGenerationReservation, IndexIdReservation};

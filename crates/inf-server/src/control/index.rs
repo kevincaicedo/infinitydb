@@ -12,10 +12,10 @@
 //! | moved | the `META` swap returns | counters, then slot and word, then every hint |
 //! | moved | the swap fails | the host's fail-stop: nothing names what is not durable |
 //!
-//! The last two rows are [`CatalogWriter::commit`], the one tail of every
-//! acceptance the writer swaps for, namespace requests included: its three
-//! cut points stop the writer before the swap, after it and after the
-//! answer, as a power cut would.
+//! The last two rows are `CatalogWriter::commit`, in the `commit` module,
+//! the one tail of every acceptance the writer swaps for, namespace
+//! requests included: its three cut points stop the writer before the
+//! swap, after it and after the answer, as a power cut would.
 
 use std::borrow::Cow;
 use std::marker::PhantomData;
@@ -24,10 +24,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64};
 // denylist-allow: the control inbox's receiver (ADR-0015 D3), read by its one host alone.
 use std::sync::mpsc;
 
-use inf_log::meta::write_meta;
 use inf_store::ddl::{
     self, AnswerSlot, DdlVerdict, IndexDeclared, IndexRebuilt, IndexRefusal, IndexRetired,
-    IndexVerdict, RefusalFamily, Requested, TakenEpoch, Verdict,
+    IndexVerdict, Requested,
 };
 use inf_store::limits::{INDEX_GENERATIONS_EXHAUSTED, INDEX_IDS_EXHAUSTED};
 use inf_store::{
@@ -63,7 +62,7 @@ impl IndexCounters {
         IndexCounters { id: AtomicU32::new(0), generation: AtomicU64::new(0) }
     }
 
-    fn publish(&self, section: &IndexCatalog) {
+    pub(super) fn publish(&self, section: &IndexCatalog) {
         self.id.store(section.next_id, Ordering::Release);
         self.generation.store(section.next_generation, Ordering::Release);
     }
@@ -226,13 +225,6 @@ impl DdlGauges {
     }
 }
 
-/// A cut's error: the writer stops at `point` as a power cut would stop it.
-/// The host that drains the detached inbox boots from the disk; on the
-/// control thread it is the fail-stop.
-fn cut(point: &'static str) -> std::io::Error {
-    std::io::Error::other(format!("fault point {point}: the catalog writer stops here"))
-}
-
 /// The readiness deltas one swap covers, in queue order (ADR-0216 D20): at
 /// most [`READINESS_PAIRS_PER_SWAP_MAX`].
 pub(super) struct ReadinessBatch(Vec<ReadinessDelta>);
@@ -306,10 +298,8 @@ impl CatalogWriter {
         let verdict = self.book.apply(delta, &self.namespaces.entries);
         if let IndexVerdict::Refused(_) = verdict {
             self.handle.gauges.idx_delta_refused.fetch_add(1, Ordering::Relaxed);
-            // Canary: a refusal writes the payload it did not move.
-            if cfg!(inf_canary_idx_refusal_writes) {
-                self.swap(&self.payload(), fs, data_dir)?;
-            }
+            #[cfg(inf_canary_idx_refusal_writes)]
+            self.write_unmoved(fs, data_dir)?;
             let published = self.grants.publish();
             self.epochs.answer(taken, Some(slot), verdict, published);
             return Ok(());
@@ -317,55 +307,6 @@ impl CatalogWriter {
         self.tombstones.retire(self.handle.ckpt_board().min_published());
         let payload = self.payload();
         self.commit(taken, Some(slot), verdict, &payload, fs, data_dir)
-    }
-
-    /// The publication of one acceptance, the one tail of the writer's
-    /// three acceptance paths (a namespace request, a declaration delta, an
-    /// applied readiness batch): the `META` swap, then the gauges and the
-    /// counters, then the slot and the word (ADR-0189 D2), then every hint
-    /// (ADR-0216 D20). A cut lands at each of its three steps here and
-    /// nowhere else, so every path that swaps is cut at the same three.
-    ///
-    /// # Errors
-    /// The `META` swap failed, the host's fail-stop; or a cut fired, and
-    /// the writer stops where a power cut would stop it.
-    pub(super) fn commit<F: inf_log::fs::SegmentFs, R: RefusalFamily>(
-        &mut self,
-        taken: TakenEpoch,
-        slot: Option<AnswerSlot<R>>,
-        verdict: Verdict<R>,
-        payload: &[u8],
-        fs: &F,
-        data_dir: &Path,
-    ) -> std::io::Result<()> {
-        if inf_foundation::fault::fire(crate::fault::CATALOG_CUT_BEFORE_SWAP) {
-            return Err(cut(crate::fault::CATALOG_CUT_BEFORE_SWAP));
-        }
-        // Canary: the verdict is answered over a payload not yet durable.
-        if cfg!(any(inf_canary_ns_answer_before_swap, inf_canary_idx_answer_before_swap)) {
-            self.publish_gauges();
-            let published = self.grants.publish();
-            self.epochs.answer(taken, slot, verdict, published);
-            return self.swap(payload, fs, data_dir);
-        }
-        self.swap(payload, fs, data_dir)?;
-        if inf_foundation::fault::fire(crate::fault::CATALOG_CUT_AFTER_SWAP) {
-            return Err(cut(crate::fault::CATALOG_CUT_AFTER_SWAP));
-        }
-        // Canary: only a readiness batch, the one acceptance with no slot,
-        // writes the hint, so the ranks a retirement moved keep their records.
-        let hints = slot.is_none() || !cfg!(inf_canary_idx_hint_patched);
-        self.publish_gauges();
-        self.publish_counters();
-        let published = self.grants.publish();
-        self.epochs.answer(taken, slot, verdict, published);
-        if inf_foundation::fault::fire(crate::fault::CATALOG_CUT_AFTER_ANSWER) {
-            return Err(cut(crate::fault::CATALOG_CUT_AFTER_ANSWER));
-        }
-        if hints {
-            self.publish_hints();
-        }
-        Ok(())
     }
 
     /// The boot's publication, before any cell exists: the gauges, the
@@ -377,11 +318,6 @@ impl CatalogWriter {
         if !cfg!(inf_canary_idx_seed_skips_hint) {
             self.publish_hints();
         }
-    }
-
-    /// The counters of the book as `META` now holds it.
-    fn publish_counters(&self) {
-        self.handle.index_counters.publish(self.book.section());
     }
 
     /// Cell 0's readiness deltas: each judged against the book in order,
@@ -453,20 +389,6 @@ impl CatalogWriter {
             section.entries.sort_by_key(|r| r.id);
         }
         Cow::Owned(section)
-    }
-
-    /// The one `META` swap. Nothing of it is published before it returns.
-    pub(super) fn swap<F: inf_log::fs::SegmentFs>(
-        &self,
-        payload: &[u8],
-        fs: &F,
-        data_dir: &Path,
-    ) -> std::io::Result<()> {
-        // Canary: the hint names a generation whose `Ready` is not durable.
-        if cfg!(inf_canary_idx_hint_before_swap) {
-            self.publish_hints();
-        }
-        write_meta(fs, data_dir, payload)
     }
 
     /// The hint of the book as `META` now holds it.
