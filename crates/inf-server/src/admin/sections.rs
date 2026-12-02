@@ -414,6 +414,10 @@ fn stats_section(
     let dropped = node.flushing_deliveries_dropped.get();
     push(text, &format!("flushing_deliveries_dropped:{dropped}"));
     push(text, &format!("parse_replies_queued:{}", node.parse_replies_queued.get()));
+    // ADR-0143 A1.3: the table lane's commands (cell scope).
+    let resolved = node.table_commands_resolved_cell.get();
+    push(text, &format!("table_commands_resolved_cell:{resolved}"));
+    push(text, &format!("table_handlers_run_cell:{}", node.table_handlers_run_cell.get()));
     // ADR-0099 A1: JSON replies refused over the reply budget (cell scope).
     #[cfg(feature = "doc")]
     {

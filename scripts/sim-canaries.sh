@@ -1475,6 +1475,10 @@ ordered_rows=(
   # An `always` write whose verdict is an error reply leaves at once, not gated (ADR-0177 D6).
   # Planted, the error waits as a verdict for the next record's `seq`, and so for the hold.
   "inf_canary_error_reply_gated m0-capacity error-held --close-leg gated-error"
+  # The guard halves held to the registry's lanes (ADR-0143 A1.3): P2, every registry form at
+  # three arity points, every built state, every lane. Planted, the owner's half reads no
+  # dropped namespace, and a form a registry lane refuses there runs.
+  "inf_canary_exec_guard_skip crate-test inf-server lib the_guard_halves_answer_as_the_old_lanes P2 differs outside KNOWN:"
   # The executor's drop drops every live future in place and resumes past one whose drop
   # unwinds, then closes, frees and releases as it would have. Planted, the drop stops at that
   # future, and the slabs are freed under the live futures after it.
@@ -1685,6 +1689,9 @@ ordered_rows=(
   # Each cell of a durable node recovers over a ring that holds the data directory (ADR-0222
   # D3). Planted, the node's third ring registers nothing and is still given a pin.
   "inf_canary_one_cell_unpinned crate-test infinityd test:owner_hold every_ring_of_a_node_holds_its_data_directory every ring of the node holds its directory"
+  # The same product. Planted, the origin's half checks the unavailable namespace before the
+  # loading node: a loading node with an unavailable default answers -LOADING on the client lanes.
+  "inf_canary_origin_guard_order crate-test inf-server lib the_guard_halves_answer_as_the_old_lanes P2 differs outside KNOWN:"
   # The owner pump is one task of its cell, made at plane start before the cell serves; its
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and
   # the class refuses it there.

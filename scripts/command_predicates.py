@@ -33,12 +33,14 @@ LEGACY_TYPES = ("CommandId", "CommandMeta")
 TABLE_TYPES = ("TableId", "SubId", "Resolved", "Form", "Forms", "SubRow", "Listed", "CommandRow")
 ID_ENUMS = {"CommandId": "legacy", "TableId": "table", "SubId": "table", "Forms": "table"}
 # The table's admitted matches (ADR-0143 A1.4, A2.3): (file, function, enum), each exactly one
-# `match` on that enum, no wildcard arm. The lanes' matches on SubId join as they land.
+# `match` on that enum, no wildcard arm. The lanes' matches on SubId join as they land: the
+# table lane's handlers (ADR-0143 D4).
 ADMITTED = (
     (TABLE_FILE, "resolve", "Forms"),
     (TABLE_FILE, "rows", "Forms"),
     (TABLE_FILE, "Forms::check", "Forms"),
     (TABLE_FILE, "check_rows", "Forms"),
+    (PLANE + "table_lane.rs", "run", "SubId"),
 )
 # The census (ADR-0143 D8, A1.4): the lists the ADR names, each
 # a function or item of the first baseline.
