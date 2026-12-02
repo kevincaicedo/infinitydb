@@ -505,17 +505,21 @@ fn rebuild_and_old(rebuild_first: bool) -> Trace {
     }
 }
 
-/// A namespace `DROP`, then a readiness delta of its index, then a `SET`
-/// from a cell that still serves the namespace and its index.
+/// A namespace `DROP`, then a readiness delta of its index, then one of
+/// another namespace's index, whose swap writes the namespace section the
+/// writer retained, then a `SET` from a cell that still serves the dropped
+/// namespace and its index.
 fn drop_then_ready() -> Trace {
     let (x, y) = (pair(1, 1), pair(2, 2));
-    let boot =
-        vec![record(x, NAMED[1], IndexState::Backfilling), record(y, NAMED[0], IndexState::Ready)];
+    let boot = vec![
+        record(x, NAMED[1], IndexState::Backfilling),
+        record(y, NAMED[0], IndexState::Backfilling),
+    ];
     Trace {
         name: "drop_then_ready",
         cell: boot.clone(),
         boot,
-        steps: vec![Step::Drop(NAMED[1]), Step::Ready(x), Step::Set],
+        steps: vec![Step::Drop(NAMED[1]), Step::Ready(x), Step::Ready(y), Step::Set],
         barred: vec![Barred { pair: x, from: 1, property: "writer.ns_live" }],
         dropped: Some((NAMED[1], 1)),
     }
