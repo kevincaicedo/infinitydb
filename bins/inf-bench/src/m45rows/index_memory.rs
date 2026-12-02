@@ -227,7 +227,7 @@ mod tests {
         assert_eq!(long(1_000_000, "heap_full", at + 1e-4), Some(33.0), "the heap held");
         assert_eq!(long(1_000_000, "heap_full", at - 0.01), None, "the heap short of it");
         assert_eq!(long(1_000_000, "n", at + 1e-4), None, "short of its count, not refused");
-        assert_eq!(HEAP_ADDRESSED_BYTES, 4_236_214_272, "about 3.94 GiB, record §5");
+        assert_eq!(HEAP_ADDRESSED_BYTES, 4_236_214_272, "about 3.94 GiB, the heap's addresses");
         assert_eq!(read(line("len73", ENTRIES, "n", 33.0, 901)), None, "the counts differ");
         assert_eq!(read(String::new()), None, "no row");
     }

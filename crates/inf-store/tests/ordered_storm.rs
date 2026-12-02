@@ -8,8 +8,8 @@
 //! `cargo test -p inf-store --release --test ordered_storm -- --ignored`.
 //!
 //! It carries the crash-matrix row of `idx_backing_refuse` too: an insert
-//! whose chunk, directory page or heap heads the allocator refuses (record
-//! `docs/drr/ARCH-W1.5-pool.md` §2), against a twin tree never refused.
+//! whose chunk, directory page or heap heads the allocator refuses answers
+//! `NoMemory` with its entries unchanged, against a twin tree never refused.
 
 #[path = "../../../tests/crash-matrix/receipt.rs"]
 mod receipt;

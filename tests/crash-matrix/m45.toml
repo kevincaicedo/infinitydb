@@ -35,10 +35,9 @@
 #                              growing post-image) proves the plant live
 #   backing-refusal-rolls-back — a node pool's chunk, a directory page, the
 #                              heap's heads or chunk refused in a growing
-#                              insert (record ARCH-W1.5-pool §2): typed
-#                              `NoMemory`, tree, entries and counter
-#                              unchanged, nothing kept at the first try (a
-#                              later one keeps an earlier draw, owned
+#                              insert: typed `NoMemory`, tree, entries and
+#                              counter unchanged, nothing kept at the first
+#                              try (a later one keeps an earlier draw, owned
 #                              free); the insert then proceeds and ends
 #                              equal to a twin tree never refused
 
