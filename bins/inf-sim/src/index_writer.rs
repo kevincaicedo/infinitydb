@@ -332,7 +332,16 @@ fn uncut(trace: &Trace) -> Result<(Vec<NsCatalog>, SimDisk), String> {
                 trace.name
             ));
         }
-        metas.push(meta(&node.disk)?);
+        // A `META` no boot decodes breaks what the trace bars, as `judge_boot`
+        // reads a refused boot: the decoder's own refusal is the evidence.
+        let after = meta(&node.disk).map_err(|err| {
+            format!(
+                "{}: uncut: a boot refuses META after {step:?} ({}): {err}",
+                trace.name,
+                trace.properties()
+            )
+        })?;
+        metas.push(after);
     }
     Ok((metas, node.disk))
 }
