@@ -12640,6 +12640,8 @@ printf '%s\n' 'fn twin() {}' >"$cp_base/tests/compat/tests/node_twin.rs"
 printf 'S2\t2\tcrates/inf-server/src/plane/scatter.rs\tstages\nS7\t1\tcrates/inf-server/src/plane/scatter.rs\tscope\nS7\t3\tcrates/inf-server/src/plane/dispatch.rs\tdispatch_one\nS9\t2\tcrates/inf-server/src/plane/scatter.rs\tconst FAMILY\nS9\t5\tcrates/inf-wire/src/command.rs\tstatic COMMANDS\n' \
     >"$cp_base/docs/command-predicates.tsv"
 printf '%s\n' 'COMMAND_PREDICATE_ROWS_MAX=5' >"$cp_base/scripts/check-command-predicates.sh"
+# The older-gate fixture's tree, copied before the base has a history of its own.
+fx_copy "$cp_base" "$work/cp-older"
 git -C "$cp_base" init -q
 fx_git "$cp_base" add -A
 fx_git "$cp_base" -c user.name=fixture -c user.email=fixture@invalid commit -qm base
@@ -12851,8 +12853,6 @@ expect_red_because "command-predicates: an entry point admits one call" \
 # its site, and only there.
 # The older fixture's first commit holds the site and a baseline an older gate wrote without it.
 root="$work/cp-older"
-mkdir -p "$root"
-fx_git "$cp_base" archive HEAD | tar -x -C "$root"
 printf '%s\n' \
     'const SUBSCRIBE_FAMILY: [(CommandId, u8); 2] = [(CommandId::Get, 1), (CommandId::Set, 2)];' \
     >"$root/crates/inf-server/src/pubsub.rs"
