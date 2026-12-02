@@ -1262,6 +1262,21 @@ ordered_rows=(
   # linked sync and a write-through write, each whole until the hold lifts. Planted,
   # hold_barriers keeps standalone syncs alone, and the frame barriers complete while held.
   "inf_canary_barrier_hold_standalone_only crate-test inf-sim test:disk a_barrier_hold_keeps_every_barrier_until_it_lifts barrier-completed-while-held"
+  # A table command's form and its refusals (ADR-0143 A2.2), judged by P1 against a literal
+  # model. Each witness names every shape and cell that differs, so another red is no catch.
+  # Planted, the INTERNAL fence is judged after the form: a client that asks an INTERNAL row
+  # with no base reads the row's own error, so it learns that the row exists.
+  "inf_canary_base_fence_after_form crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [Subs/Fenced]:"
+  # Planted, a name is compared with bit 5 of every byte cleared: 0x0D names a `-`.
+  "inf_canary_base_fold_bit5 crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [Subs/NamesNone SubsOrOther/NamesNone]:"
+  # Planted, a word is compared without its last byte, at the name's length.
+  "inf_canary_base_last_byte_ignored crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [Subs/NamesNone SubsOrOther/NamesNone]:"
+  # Planted, a sub-row that refuses the argc gives its base: a bare `EXPLAIN` is a statement.
+  "inf_canary_base_on_sub_arity crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [SubsOrOther/Named]:"
+  # Planted, a row with a base for any other word refuses a word that names no sub-row.
+  "inf_canary_base_other_refused crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [SubsOrOther/NamesNone]:"
+  # Planted, a longer word is compared over the name's length alone, so it names the sub-row.
+  "inf_canary_base_prefix_names crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [Subs/NamesNone SubsOrOther/NamesNone]:"
   # ADR-0148 D4: every payload of the reservation is reserved fallibly.
   # Planted, the receipts are made by an infallible `collect`, and the child
   # whose receipts' allocation is refused dies by SIGABRT.

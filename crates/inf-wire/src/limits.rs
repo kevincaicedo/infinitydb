@@ -30,6 +30,20 @@ pub const DOUBLE_REPLY_BYTES_MAX: usize = {
 
 const _: () = assert!(DOUBLE_REPLY_BYTES_MAX == 344, "the widest double frame is 344 bytes");
 
+/// Sub-rows one row of the command table may declare, so a sub-row lookup
+/// compares at most this many names. A row with more fails the build.
+pub const SUB_ROWS_MAX: usize = 16;
+
+/// Bytes of a sub-row's name. A longer one fails the build; a longer
+/// `argv[1]` names no sub-row, by its length, before any byte is read
+/// (ADR-0143 A2.2).
+pub const SUB_NAME_LEN_MAX: usize = 16;
+
+/// Client bytes one unknown-subcommand reply repeats: the word's first
+/// bytes, as Redis bounds them. The rest of the word is not repeated
+/// (ADR-0143 A2.2).
+pub const ECHO_BYTES_MAX: usize = 128;
+
 /// Decimal digits of `value`: the width of a RESP length header.
 const fn decimal_digits(mut value: usize) -> usize {
     let mut digits = 1;

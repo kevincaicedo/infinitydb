@@ -20,9 +20,15 @@ mod refusal;
 mod reply_outcome;
 mod writer;
 
+#[cfg(any(test, fuzzing))]
+pub use command::table::model as table_model;
+pub use command::table::{
+    CommandRow, Echo, Form, FormName, Forms, Origin, ResolveError, Resolved, RowIndex, SubId,
+    SubRow, TableId, TypedError, check_rows, resolve, resolve_name,
+};
 pub use command::{
     COMMANDS, CmdFlags, CommandId, CommandMeta, KeyIter, KeySpec, KeyspaceScope, arity_ok,
-    extract_keys, key_spec, keyspace_scope, lookup,
+    check_legacy_rows, extract_keys, key_spec, keyspace_scope, lookup,
 };
 pub use parser::{
     ArgvRef, ConnParser, DEFAULT_MAX_BULK_BYTES, FRAME_HEADROOM_BYTES, FrameIter, INLINE_ARGS,

@@ -787,9 +787,28 @@ I	1	crates/inf-store/src/wheel.rs	assert	every node index is below NIL	compile-t
 I	1	crates/inf-store/src/wheel.rs	assert	a node holds any deadline	compile-time `const _: () = assert!`: the 40-bit node deadline field holds `MAX_EXPIRE_MS` (ADR-0008 A1) — a build failure, never a runtime panic
 I	1	crates/inf-store/src/wheel/member.rs	assert	<no message>  assert!(EMPTY & NODE_MASK == NIL);	compile-time `const _: () = assert!`: the empty membership entry names no pool node (ADR-0008 A1 rule 7) — a build failure, never a runtime panic
 I	1	crates/inf-store/src/wheel/member.rs	assert	the shard is the hash's top byte	compile-time `const _: () = assert!`: `WHEEL_MEMBER_SHARDS` equals the top-byte shard selector's range (ADR-0008 A1 rule 7) — a build failure, never a runtime panic
-I	1	crates/inf-wire/src/command.rs	assert	command name exceeds MAX_NAME_LEN	evaluated inside `const fn build_table` for `static TABLE`: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command.rs	assert	command name exceeds MAX_NAME_LEN	evaluated inside `const fn Bucket::of` for `static TABLE` and a `RowIndex`: a violation fails compilation, never runs
 I	1	crates/inf-wire/src/command.rs	assert	perfect-hash collision — re-search the multipliers	evaluated inside `const fn build_table` for `static TABLE`: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command.rs	assert	the legacy registry is closed at its row count	evaluated inside `const fn check_legacy_rows` for a `const _`: a violation fails compilation, never runs
 I	2	crates/inf-wire/src/command.rs	expect	8 bytes	`padded` is a fixed `[u8; 16]`; `[..8]`/`[8..]` are 8-byte slices
+I	1	crates/inf-wire/src/command/table.rs	assert	a base for any other word refuses argc 2	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	a bucket count is a power of two	evaluated inside the const `RowIndex::BITS` or `const fn build`, called for a `static` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	a hash of no bits probes no bucket	evaluated inside the const `RowIndex::BITS` or `const fn build`, called for a `static` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	a printed arity refuses an argc a sub-row admits	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	a row declares more than SUB_ROWS_MAX sub-rows	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	a row flag is not INTERNAL	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	a row with sub-rows declares none	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	a sub-row admits no argc that names it	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	a sub-row's name exceeds SUB_NAME_LEN_MAX	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	a sub-row's name holds a byte outside [A-Z0-9-]	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	a sub-row's name is empty	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	a table name exceeds MAX_NAME_LEN	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	a table name is a legacy command's	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	a table name is empty	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	two forms share a SubId	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	two sub-rows of one row share a name	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	two table names share a bucket	evaluated inside the const `RowIndex::BITS` or `const fn build`, called for a `static` alone: a violation fails compilation, never runs
+I	1	crates/inf-wire/src/command/table.rs	assert	two table rows share a name	evaluated inside `const fn check` or `check_rows`, called for a `const _` alone: a violation fails compilation, never runs
 I	1	crates/inf-wire/src/limits.rs	assert	the widest double frame is 344 bytes	compile-time const assertion — never executes
 I	2	crates/inf-wire/src/parser.rs	unreachable	mode checked above	`Mode::Done` returned `None` at the top of the same loop iteration, and the mode does not change in between
 I	1	crates/inf-wire/src/writer.rs	expect	chunks_exact(8) yields 8 bytes	`chunks_exact(8)` yields 8-byte slices; the `try_into` is infallible
