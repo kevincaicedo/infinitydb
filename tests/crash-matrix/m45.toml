@@ -33,6 +33,14 @@
 #                              funnel (`EXPIRE`) commits exact trees and
 #                              degrades nothing; the control leg (a
 #                              growing post-image) proves the plant live
+#   backing-refusal-rolls-back — a node pool's chunk, a directory page, the
+#                              heap's heads or chunk refused in a growing
+#                              insert (record ARCH-W1.5-pool §2): typed
+#                              `NoMemory`, tree, entries and counter
+#                              unchanged, nothing kept at the first try (a
+#                              later one keeps an earlier draw, owned
+#                              free); the insert then proceeds and ends
+#                              equal to a twin tree never refused
 
 # No memfs-tier rows here, so the runner executes none; the key is
 # required by the schema.
@@ -67,6 +75,12 @@ point = "idx_scratch_refuse"
 tier = "node"
 test = "inf-store::index_alias::a_key_that_reaches_no_funnel_needs_no_scratch_after_the_pre_half"
 expect = "scratch-owned-before-publish"
+
+[[row]]
+point = "idx_backing_refuse"
+tier = "node"
+test = "inf-store::ordered_storm::a_refused_chunk_page_or_heads_rolls_the_insert_back"
+expect = "backing-refusal-rolls-back"
 
 # The sidecar boot's commit gate (ADR-0078 A1; review F-L07-04): a trip
 # in the CatchUp tail turns a loaded index into a rebuild — never a
