@@ -359,6 +359,31 @@ def calls(src, name, homes):
         yield m.start()
 
 
+# A path to a lookup function not called there: the function taken as a value.
+NOT_CALLED = r"\b(?!\s*(?:\(|!|:))"
+DECLARES = re.compile(r"\b(?:fn|mod|let|mut|struct|enum|const|static|type)\s*$")
+
+
+def references(src, name, homes):
+    """Each path to `name` taken as a value (`let f = resolve_name;`, `.map(resolve)`): a call
+    through it later is no call of `name`. A `use` item, a declaration of the name, a method,
+    a field, a macro and a path through `name` are not such a value."""
+    if binds(src, name, homes):
+        pattern = re.compile(rf"(?<![\w.$])(?:(?:inf_wire|crate|super|command|table)\s*::\s*)*"
+                             rf"{name}{NOT_CALLED}")
+    else:
+        roots = "inf_wire|crate" if src.path.startswith("crates/inf-wire/") else "inf_wire"
+        pattern = re.compile(rf"\b(?:{roots})\s*::\s*(?:command\s*::\s*)?(?:table\s*::\s*)?"
+                             rf"{name}{NOT_CALLED}")
+    uses = [(m.start(), m.end()) for m in re.finditer(r"\buse\b[^;]*;", src.masked)]
+    for m in pattern.finditer(src.masked):
+        if DECLARES.search(src.masked[max(0, m.start() - 8):m.start()]):
+            continue
+        if any(b <= m.start() < e for b, e in uses):
+            continue
+        yield m.start()
+
+
 # ---- the shapes -----------------------------------------------------------------------------
 
 # A variant after an id enum's `::`, or a macro variable standing for one (`CommandId::$v`).
@@ -564,6 +589,9 @@ def shapes(src, names_upper):
             add("R", "both", m.start(), "a `use` of an id enum's variants")
         elif MACRO_VAR.search(text):
             add("R", "both", m.start(), "a `use` whose path holds a macro variable")
+        elif re.search(r"\b(?:lookup|resolve|resolve_name)\s+as\b", text) and \
+                re.search(r"\b(?:inf_wire|command|table)\b", text):
+            add("R", "both", m.start(), "a `use` that renames a lookup function")
     for m in re.finditer(rf"\btype\s+\w+\s*(?:<[^=;]*>)?\s*=\s*(?:[\w:]*::)?(?:{gated})\s*;",
                          m_):
         add("R", "both", m.start(), "a `type` alias of an id enum")
@@ -578,6 +606,8 @@ def shapes(src, names_upper):
                                ("resolve_name", homes_table, "table")):
         for pos in calls(src, name, homes):
             add("S6", space, pos, f"{name}(")
+        for pos in references(src, name, homes):
+            add("S6", space, pos, f"{name} as a value")
     return sites
 
 

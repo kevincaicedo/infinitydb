@@ -273,6 +273,13 @@ refused!(
     ";"
 );
 refused!(
+    a_table_name_found_past_resolve_name,
+    "E0624",
+    "let _ = ",
+    ["inf_wire::TABLE.find(b\"T.A\")", "inf_wire::resolve_name(&inf_wire::TABLE, b\"T.A\")"],
+    ";"
+);
+refused!(
     a_ninety_second_legacy_row,
     "E0080",
     "const META: CommandMeta = CommandMeta { id: CommandId::Get, name: \"GET\", arity: 2,

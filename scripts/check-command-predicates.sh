@@ -18,7 +18,8 @@
 #       (`==`, `!=`, `eq_ignore_ascii_case`, a match arm), in a list of two or
 #       more such names, or as a `name:` field of a static table outside inf-wire;
 #   S6  a call of the registry's `lookup`, or the table's `resolve` or
-#       `resolve_name`, outside an entry point;
+#       `resolve_name`, outside an entry point, or a path to one taken as a
+#       value (a `fn` pointer, a `map` argument), which no entry point admits;
 #   S7  a `match`, `if let`, `while let` or `let … else` whose patterns name an
 #       id path: the forests;
 #   S8  a function, `From`, `TryFrom`, `Into` or `TryInto` from a table type to
@@ -29,16 +30,19 @@
 #       (`CommandId::$v`) is a path.
 # A `macro_rules!` body is read as code, where it is written.
 # Refused in both spaces, with no row: a `use` that renames an id enum or
-# imports its variants, or whose path holds a macro variable; a `type` alias
-# of an id enum; `Self::` in an `impl` of one: each hides a path from every
-# shape. An `as` cast of a `TableId` or `SubId`
-# does not build (each has an uninhabited variant).
+# imports its variants, or whose path holds a macro variable, or that renames
+# `lookup`, `resolve` or `resolve_name`; a `type` alias of an id enum;
+# `Self::` in an `impl` of one: each hides a path or a call from every shape.
+# The build refuses an `as` cast of a `TableId` or `SubId` (each has an
+# uninhabited variant), and `RowIndex::find` outside inf-wire in a shipped
+# build (crate-private but under `test` or `fuzzing`).
 # A site is counted in the function that holds it (`mod::Type::fn`, or the
 # `const`/`static` item, or `<module>`).
 #
 # The legacy sites are the baseline, docs/command-predicates.tsv, one row a
 # `shape<TAB>count<TAB>file<TAB>fn`: for S1 to S3 and S7 the count is the
-# `CommandId::` paths the function names, for S4 to S6 its literals or calls.
+# `CommandId::` paths the function names, for S4 to S6 its literals, calls and
+# values.
 # A count never rises, a site with no row is red, and a row whose count fell
 # or whose site is gone is red until it comes down. The table's types have no
 # row: a site over one is red from the first commit, except the matches the

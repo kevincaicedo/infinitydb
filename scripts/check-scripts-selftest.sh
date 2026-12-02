@@ -12951,6 +12951,12 @@ fn fork(row: &'"'"'static CommandRow, argv: &[&[u8]]) {
 }')
 expect_red_because "command-predicates: S6, the table's resolve outside an entry point" \
     "fork: S6 over the table's types, resolve(" cp_run "$root"
+root=$(cp_case by-value crates/inf-server/src/plane/lane.rs 'fn fork4(name: &[u8]) -> bool {
+    let f: fn(&TableIndex, &[u8]) -> Option<&'"'"'static CommandRow> = inf_wire::resolve_name;
+    f(&TABLE, name).is_some()
+}')
+expect_red_because "command-predicates: S6, resolve_name taken as a value" \
+    "fork4: S6 over the table's types, resolve_name as a value" cp_run "$root"
 
 # The scope.
 root=$(cp_case unscanned crates/inf-server/src/plane/scatter.rs '')
