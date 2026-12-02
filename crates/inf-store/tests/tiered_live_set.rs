@@ -22,7 +22,9 @@ use std::path::Path;
 use inf_log::fs::mem::MemFs;
 use inf_log::{NsId, TierFlush, TierFlushConfig, TierIoMode};
 use inf_store::KeyHasher;
-use inf_store::{AddressSpaceConfig, DemotionConfig, LogicalAddr, TieredLookup, TieredTable};
+use inf_store::{
+    AddressSpaceConfig, DemotionConfig, InstanceIssuer, LogicalAddr, TieredLookup, TieredTable,
+};
 use proptest::prelude::*;
 
 const NS: NsId = NsId(43);
@@ -58,6 +60,7 @@ impl Storm {
             2048,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("ring");
         let flush = TierFlush::new(

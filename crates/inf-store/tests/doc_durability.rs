@@ -16,8 +16,8 @@ use inf_foundation::time::Nanos;
 use inf_log::{DOC_VERSION_MASK, DocLineage, FsyncClass, NsId, RecordView};
 use inf_store::NoSpill;
 use inf_store::{
-    CellStore, CheckpointImage, JsonLogDecision, JsonScalarPatch, JsonSetOptions, Keyspace, NsMode,
-    NsSpec, ReplayError, ReplayOutcome, StoreConfig, WallAnchor,
+    CellStore, CheckpointImage, InstanceIssuer, JsonLogDecision, JsonScalarPatch, JsonSetOptions,
+    Keyspace, NsMode, NsSpec, ReplayError, ReplayOutcome, StoreConfig, WallAnchor,
 };
 
 const NOW: Nanos = Nanos::from_millis(1);
@@ -70,7 +70,7 @@ fn cadence_substitutes_one_full_at_count_and_byte_boundaries() {
         ("pad".into(), Value::Str("x".repeat(5_000))),
     ]))
     .expect("fixture");
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
     set_doc(&mut store, b"doc", &idoc);
     let program = compile(b"$.n").expect("path");
     let op = ApplyOp::NumIncrBy(Number::F64(0.25));
@@ -101,7 +101,7 @@ fn cadence_substitutes_one_full_at_count_and_byte_boundaries() {
     ));
 
     // The byte-ratio arm independently substitutes a full image.
-    let mut second = CellStore::new(StoreConfig::default());
+    let mut second = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
     set_doc(&mut second, b"doc", &idoc);
     second.json_patch_scalar(b"doc", &program, &op, NOW).unwrap();
     let bytes = second.json_log_image_bytes(b"doc", NOW).expect("canonical size");
@@ -112,7 +112,7 @@ fn cadence_substitutes_one_full_at_count_and_byte_boundaries() {
 
     // A single operand at least as large as the document is never called
     // a delta even when accumulated bytes are still below the threshold.
-    let mut third = CellStore::new(StoreConfig::default());
+    let mut third = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
     set_doc(&mut third, b"doc", &idoc);
     third.json_patch_scalar(b"doc", &program, &op, NOW).unwrap();
     assert!(matches!(
@@ -124,7 +124,7 @@ fn cadence_substitutes_one_full_at_count_and_byte_boundaries() {
 #[test]
 fn delete_recreate_allocates_a_fresh_monotonic_lineage() {
     let idoc = JsonParser::new().parse(br#"{"n":1}"#).expect("fixture");
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
     set_doc(&mut store, b"doc", &idoc);
     let Some(JsonLogDecision::Full { lineage: first, .. }) = store.json_log_full(b"doc", NOW)
     else {
@@ -588,7 +588,7 @@ fn size_row(body: usize) -> SizeRow {
     let payload = vec![b'y'; SIZE_ROW_PAYLOAD];
     let op = ApplyOp::StrAppend(&payload);
     let program = compile(b"$.s").expect("path");
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
     set_doc(&mut store, b"doc", &pre);
     let before = stored(&mut store);
     let doc = inf_doc::TapeDoc::from_validated_bytes(&before.0);

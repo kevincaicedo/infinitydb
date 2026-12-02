@@ -331,11 +331,12 @@ fn main() {
         let exit = driver::run_single(seed, determinism, run_one, |report| {
             println!(
                 "inf-sim: scenario m45-backfill seed {seed:#x}: {} boots, cuts {:?}, \
-                 {} ready checks, {} refused bindings, {} raced mutations, {} steps, \
-                 hash {:#018x}",
+                 {} ready checks, {} tree walks, {} refused bindings, {} raced mutations, \
+                 {} steps, hash {:#018x}",
                 report.boots,
                 report.cuts,
                 report.ready_checks,
+                report.tree_walks,
                 report.refused_bindings,
                 report.raced_mutations,
                 report.scheduler_steps,
@@ -355,13 +356,14 @@ fn main() {
         let exit = driver::run_single(seed, determinism, run_one, |report| {
             println!(
                 "inf-sim: scenario m45-sidecar seed {seed:#x}: {} boots, cuts {:?}, \
-                 {} loaded, {} storm-during-stream, {} ready checks, {} refused bindings, \
-                 {} degraded-tail rebuilds, {} steps, hash {:#018x}",
+                 {} loaded, {} storm-during-stream, {} ready checks, {} tree walks, \
+                 {} refused bindings, {} degraded-tail rebuilds, {} steps, hash {:#018x}",
                 report.boots,
                 report.cuts,
                 report.loaded,
                 report.storm_during_stream,
                 report.ready_checks,
+                report.tree_walks,
                 report.refused_bindings,
                 report.degraded_rebuilds,
                 report.scheduler_steps,

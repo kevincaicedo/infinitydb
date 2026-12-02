@@ -17,9 +17,9 @@ use inf_log::{
 };
 use inf_log::{IckSummary, read_ick_hybrid};
 use inf_store::{
-    AddressSpaceConfig, BootHandedOver, DemotionConfig, KeyHasher, Keyspace, LogicalAddr, NsMode,
-    NsSpec, ReplayError, ReplaySpill, ReplayWork, SettleProgress, StoreConfig, TierReplay,
-    TierSpec, TieredTable, WallAnchor, apply_blob_ref_section, apply_live_set_section,
+    AddressSpaceConfig, BootHandedOver, DemotionConfig, InstanceIssuer, KeyHasher, Keyspace,
+    LogicalAddr, NsMode, NsSpec, ReplayError, ReplaySpill, ReplayWork, SettleProgress, StoreConfig,
+    TierReplay, TierSpec, TieredTable, WallAnchor, apply_blob_ref_section, apply_live_set_section,
     apply_ref_section,
 };
 
@@ -184,9 +184,15 @@ pub fn keyspace_with(ns: NsId, table: TieredTable) -> Keyspace {
 pub fn take_table(ks: &mut Keyspace, ns: NsId) -> TieredTable {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let demote = DemotionConfig::for_budget(BUDGET, PAGE);
-    let placeholder =
-        TieredTable::new(space_config(demote, 0), demote, 1, KeyHasher::default(), &census)
-            .expect("ring");
+    let placeholder = TieredTable::new(
+        space_config(demote, 0),
+        demote,
+        1,
+        KeyHasher::default(),
+        &census,
+        &mut InstanceIssuer::new(),
+    )
+    .expect("ring");
     std::mem::replace(ks.tiered_store_mut(ns).expect("materialized"), placeholder)
 }
 

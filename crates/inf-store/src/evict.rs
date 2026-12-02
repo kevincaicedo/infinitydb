@@ -246,6 +246,8 @@ pub struct EvictStats {
     pub freed_bytes: u64,
     /// Index slots the hand examined.
     pub scanned_slots: u64,
+    /// Allocations of index trees' spare chunks freed before any key.
+    pub spares_freed: u64,
 }
 
 impl EvictStats {
@@ -253,6 +255,13 @@ impl EvictStats {
         self.evicted += other.evicted;
         self.freed_bytes += other.freed_bytes;
         self.scanned_slots += other.scanned_slots;
+        self.spares_freed += other.spares_freed;
+    }
+
+    /// What a pass has spent of its `max_evictions`.
+    #[must_use]
+    pub fn spent(&self) -> u32 {
+        u32::try_from(self.evicted + self.spares_freed).unwrap_or(u32::MAX)
     }
 }
 

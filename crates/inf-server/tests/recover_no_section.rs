@@ -16,8 +16,8 @@ use std::path::Path;
 use inf_log::fs::SegmentFs;
 use inf_log::{MutationEffect, NsId, TierFlush, TierFlushConfig, TierIoMode};
 use inf_store::{
-    AddressSpaceConfig, DemotionConfig, FsyncClass, Keyspace, LogicalAddr, NsMode, NsSpec,
-    TierSpec, TieredLookup, TieredTable,
+    AddressSpaceConfig, DemotionConfig, FsyncClass, InstanceIssuer, Keyspace, LogicalAddr, NsMode,
+    NsSpec, TierSpec, TieredLookup, TieredTable,
 };
 
 mod support;
@@ -92,6 +92,7 @@ fn a_namespace_without_a_manifest_section_removes_its_dead_life_files_before_the
             128,
             inf_store::KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("ring");
         let mut flush = fresh_pipeline(&fs);

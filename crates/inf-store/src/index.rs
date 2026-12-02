@@ -37,6 +37,8 @@ use inf_alloc::ArenaAddr;
 use inf_foundation::LogicalAddr;
 use inf_simd::{eq_mask16, high_bit_mask16, prefetch_read};
 
+use crate::instance::{InstanceId, InstanceStamp};
+
 pub(crate) const GROUP: usize = 16;
 const CTRL_EMPTY: u8 = 0x80;
 const CTRL_TOMB: u8 = 0xFE;
@@ -210,6 +212,9 @@ pub struct Index<M: SlotMode = MemoryMode> {
     /// recycles) — every entry re-places, so a [`ChainPos`] cut under an
     /// older count is void (ADR-0117 D2).
     rebuilds: u64,
+    /// What tells this table from the one whose place it took, at any count
+    /// of rebuilds (ADR-0213 D3); a rebuild keeps it.
+    instance: InstanceId,
 }
 
 /// A position inside one home group's probe chain — the checkpoint
@@ -218,11 +223,14 @@ pub struct Index<M: SlotMode = MemoryMode> {
 /// writes EMPTY only into groups that already hold one, so no chain
 /// shortens under it) and across inserts (a filled slot behind the
 /// position is a mid-walk write the log tail covers); void across a
-/// rebuild, which the `rebuilds` stamp detects — the home group then
-/// restarts from its head, re-emitting at most one chain (duplicates
-/// only, never a miss; a walk sees at most `log₂` doublings).
+/// rebuild, which the `rebuilds` count detects, and in a table that took
+/// the issuer's place, which its instance stamp detects (ADR-0213 D3) —
+/// the home group then restarts from its head, re-emitting at most one
+/// chain (duplicates only, never a miss; a walk sees at most `log₂`
+/// doublings).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ChainPos {
+    instance: InstanceId,
     rebuilds: u64,
     home: usize,
     group: usize,
@@ -288,8 +296,9 @@ impl<M: SlotMode> Index<M> {
     /// slots and their sidecar — what a walk of the group reads.
     pub const GROUP_BYTES: usize = GROUP * (1 + size_of::<Slot>() + M::EXT_BYTES_PER_SLOT);
 
-    /// A table that can hold `at_least` entries without growing.
-    pub fn with_capacity(at_least: usize) -> Index<M> {
+    /// A table that can hold `at_least` entries without growing, the one
+    /// instance `stamp` names.
+    pub fn with_capacity(at_least: usize, stamp: InstanceStamp) -> Index<M> {
         let slots = (at_least.max(1) * LOAD_DEN).div_ceil(LOAD_NUM);
         let capacity = slots.next_power_of_two().max(GROUP);
         Index {
@@ -300,6 +309,7 @@ impl<M: SlotMode> Index<M> {
             live: 0,
             tombstones: 0,
             rebuilds: 0,
+            instance: stamp.into_id(),
         }
     }
 
@@ -622,9 +632,17 @@ impl<M: SlotMode> Index<M> {
         }
     }
 
+    /// Whether this table issued `pos` and no entry has moved since
+    /// (ADR-0213 D3).
+    #[inline]
+    fn issued(&self, pos: &ChainPos) -> bool {
+        let here = cfg!(inf_canary_chainpos_rebuilds_only) || pos.instance == self.instance;
+        here && pos.rebuilds == self.rebuilds
+    }
+
     /// One home group's probe chain, resumable at a [`ChainPos`] (ADR-0117
     /// D2): visits every live slot from the position (or the chain's head
-    /// when `resume` is `None` or predates a rebuild), handing `visit`
+    /// when `resume` is `None`, another table's or predates a rebuild), handing `visit`
     /// the slot index and its position; `visit` returns `false` to stop
     /// *before* consuming that slot, and the position comes back so the
     /// next call resumes exactly there. `None` = the chain ended.
@@ -637,8 +655,15 @@ impl<M: SlotMode> Index<M> {
         let mask = self.group_mask();
         let home = home_group & mask;
         let mut pos = match resume {
-            Some(p) if p.rebuilds == self.rebuilds && p.home == home => p,
-            _ => ChainPos { rebuilds: self.rebuilds, home, group: home, stride: 0, slot: 0 },
+            Some(p) if self.issued(&p) && p.home == home => p,
+            _ => ChainPos {
+                instance: self.instance,
+                rebuilds: self.rebuilds,
+                home,
+                group: home,
+                stride: 0,
+                slot: 0,
+            },
         };
         loop {
             let ctrl = self.ctrl_group(pos.group);
@@ -892,6 +917,7 @@ impl<M: SlotMode> Index<M> {
             live: 0,
             tombstones: 0,
             rebuilds: self.rebuilds + 1,
+            instance: self.instance,
         };
         for pos in 0..self.capacity {
             if self.ctrl[pos] & 0x80 == 0 {
@@ -917,8 +943,17 @@ impl<M: SlotMode> core::fmt::Debug for Index<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instance::InstanceIssuer;
+    use crate::instance::tests::stamp;
     use inf_foundation::hash64;
     use std::collections::HashMap;
+
+    #[cfg(feature = "doc")]
+    impl<M: SlotMode> Index<M> {
+        pub(crate) fn instance(&self) -> InstanceId {
+            self.instance
+        }
+    }
 
     /// Test rig: "records" are entries in a Vec; ArenaAddr = index into it.
     struct Rig {
@@ -928,7 +963,7 @@ mod tests {
 
     impl Rig {
         fn new() -> Rig {
-            Rig { keys: Vec::new(), index: Index::with_capacity(4) }
+            Rig { keys: Vec::new(), index: Index::with_capacity(4, stamp()) }
         }
 
         fn hash(key: &[u8]) -> u64 {
@@ -984,7 +1019,7 @@ mod tests {
 
     impl TieredRig {
         fn new() -> TieredRig {
-            TieredRig { keys: Vec::new(), index: Index::with_capacity(4) }
+            TieredRig { keys: Vec::new(), index: Index::with_capacity(4, stamp()) }
         }
 
         fn get(&self, key: &[u8]) -> Option<u64> {
@@ -1179,7 +1214,7 @@ mod tests {
     /// `same_fragment` every entry passes `target`'s 22-bit filter; with
     /// it off none does, so only the traversal can bound the walk.
     fn chained_table(target: u64, full: usize, same_fragment: bool) -> Index {
-        let mut index: Index = Index::with_capacity(6_900);
+        let mut index: Index = Index::with_capacity(6_900, stamp());
         assert_eq!(index.group_count(), 512);
         let mask = index.group_mask();
         let fragment = if same_fragment { target } else { !target } & !(mask as u64);
@@ -1250,7 +1285,7 @@ mod tests {
     /// rule always leaves an `EMPTY` somewhere on a cycle.)
     #[test]
     fn bounded_walk_budget_of_one_and_zero() {
-        let mut index: Index = Index::with_capacity(8);
+        let mut index: Index = Index::with_capacity(8, stamp());
         assert_eq!(index.group_count(), 1);
         for i in 0..13u64 {
             index.insert(i * 16, ArenaAddr::from_raw(i).expect("small"));
@@ -1266,15 +1301,81 @@ mod tests {
         assert_eq!(visits.get(), 13, "a zero budget loads no group");
     }
 
+    /// The home group of every entry of [`one_chain`].
+    const CHAIN_HOME: u64 = 3;
+
+    fn one_chain_hash(raw: u64) -> u64 {
+        CHAIN_HOME | raw << 32
+    }
+
+    /// A table of one chain of 40 entries from `first`, doubled `doublings`
+    /// times.
+    fn one_chain<M: SlotMode>(stamp: InstanceStamp, first: u64, doublings: usize) -> Index<M> {
+        let mut index: Index<M> = Index::with_capacity(64, stamp);
+        for raw in first..first + 40 {
+            index.insert(one_chain_hash(raw), M::addr_from_raw(raw));
+        }
+        for _ in 0..doublings {
+            index.grow(|addr, _| one_chain_hash(M::addr_to_raw(addr)));
+        }
+        index
+    }
+
+    /// The chain's entries from `from`, stopped before its `stop`th.
+    fn walk<M: SlotMode>(
+        index: &Index<M>,
+        from: Option<ChainPos>,
+        stop: usize,
+    ) -> (Vec<u64>, Option<ChainPos>) {
+        let mut seen = Vec::new();
+        let hash_of = |addr| one_chain_hash(M::addr_to_raw(addr));
+        let pos = index.scan_home_group_from(CHAIN_HOME as usize, from, hash_of, |addr, _| {
+            if seen.len() == stop {
+                return false;
+            }
+            seen.push(M::addr_to_raw(addr));
+            true
+        });
+        (seen, pos)
+    }
+
+    /// A chain position is honoured only by the table that issued it
+    /// (ADR-0213 D3): a table that took its place, rebuilt as often, walks
+    /// the home group from its head; so does the same table once rebuilt.
+    fn a_position_is_its_tables<M: SlotMode>() {
+        let mut issuer = InstanceIssuer::new();
+        for doublings in 0..3 {
+            let mut table: Index<M> = one_chain(issuer.mint(), 0, doublings);
+            let (whole, _) = walk(&table, None, usize::MAX);
+            let (before, cut) = walk(&table, None, 20);
+            assert!(cut.is_some_and(|cut| cut.stride > 0), "past the home group");
+            let (after, end) = walk(&table, cut, usize::MAX);
+            assert_eq!(([before, after].concat(), end), (whole, None), "its own table resumes");
+            let flushed: Index<M> = one_chain(issuer.mint(), 100, doublings);
+            assert_eq!(flushed.rebuilds(), table.rebuilds(), "rebuilt as often");
+            let (seen, _) = walk(&flushed, cut, usize::MAX);
+            assert_eq!(seen.len(), 40, "{doublings} doublings: a new table restarts the group");
+            table.grow(|addr, _| one_chain_hash(M::addr_to_raw(addr)));
+            let (seen, _) = walk(&table, cut, usize::MAX);
+            assert_eq!(seen.len(), 40, "{doublings} doublings: a rebuild restarts the group");
+        }
+    }
+
+    #[test]
+    fn a_chain_position_is_void_in_a_table_that_did_not_issue_it() {
+        a_position_is_its_tables::<MemoryMode>();
+        a_position_is_its_tables::<TieredMode>();
+    }
+
     #[test]
     fn memory_bytes_is_nine_per_slot() {
-        let index: Index = Index::with_capacity(10_000);
+        let index: Index = Index::with_capacity(10_000, stamp());
         assert_eq!(index.memory_bytes(), index.capacity() * 9);
     }
 
     #[test]
     fn tiered_sidecar_is_attributed_seventeen_per_slot() {
-        let index: Index<TieredMode> = Index::with_capacity(10_000);
+        let index: Index<TieredMode> = Index::with_capacity(10_000, stamp());
         assert_eq!(index.memory_bytes(), index.capacity() * 17);
     }
 }

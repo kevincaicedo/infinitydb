@@ -200,7 +200,11 @@ mod imp {
     use crate::index_key::{
         IndexKeyBuf, IndexKeySink, IndexKeyType, IndexScalar, KeySkip, index_key_encode,
     };
+    use std::rc::Rc;
+
     use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexMemory, IndexTree};
+    use crate::index_trim::{CellTrees, MarkedTree, StoreMarks};
+    use crate::instance::InstanceIssuer;
     use crate::limits::BRACKET_KEY_BYTES_MAX;
     use crate::ordered::PkRef;
     use crate::record::MAX_KEY_LEN;
@@ -217,7 +221,7 @@ mod imp {
         /// Precomputed: the program contains a `[*]` step, so its
         /// worst-case entry count per document is the match cap, not 1.
         has_wildcard: bool,
-        pub(crate) tree: IndexTree,
+        pub(crate) tree: MarkedTree,
         /// The ADR-0072 D7.2 serving veto — cell-local, cleared only by
         /// rebuild. Not a lifecycle state: a fact beside it (ADR-0216 D5).
         pub(crate) degraded: bool,
@@ -234,6 +238,16 @@ mod imp {
                 self.degraded = true;
                 self.counters.degraded_trips += 1;
             }
+        }
+
+        /// The one way a site empties an index's tree: in place, and nothing
+        /// is freed here. What it held is the trim's.
+        fn empty(&mut self, issuer: &mut InstanceIssuer) {
+            let stamp = issuer.mint();
+            #[cfg(not(inf_canary_tree_dropped_inline))]
+            self.tree.truncate(stamp);
+            #[cfg(inf_canary_tree_dropped_inline)]
+            self.tree.replace(IndexTree::new(self.key_type, stamp));
         }
     }
 
@@ -688,6 +702,9 @@ mod imp {
     #[derive(Default)]
     pub(crate) struct CellIndexes {
         entries: Vec<AttachedIndex>,
+        /// Which of `entries` a trim can free something of; made with the
+        /// first of them.
+        marks: Option<Rc<StoreMarks>>,
         /// Cached `!entries.is_empty()` — the write path's one branch.
         active: bool,
         /// Replay-time maintenance dial (ADR-0139 D7): `None` (boot
@@ -800,6 +817,8 @@ mod imp {
             generation: u64,
             key_type: IndexKeyType,
             program_bytes: &[u8],
+            issuer: &mut InstanceIssuer,
+            trees: &CellTrees,
         ) {
             debug_assert!(
                 self.entries.iter().all(|e| e.id != id),
@@ -809,13 +828,15 @@ mod imp {
             let program =
                 PathProgram::from_bytes(program_bytes).expect("registry validated the program");
             let has_wildcard = program.steps().any(|s| matches!(s, PathStep::Wild));
+            let marks = self.marks.get_or_insert_with(|| Rc::new(StoreMarks::new(trees)));
+            let tree = IndexTree::new(key_type, issuer.mint());
             self.entries.push(AttachedIndex {
                 id,
                 generation,
                 key_type,
                 program,
                 has_wildcard,
-                tree: IndexTree::new(key_type),
+                tree: MarkedTree::new(tree, self.entries.len(), marks),
                 degraded: false,
                 converged: false,
                 counters: IdxCounters::default(),
@@ -826,24 +847,57 @@ mod imp {
         /// Removes one index and its tree (drop completion).
         pub(crate) fn remove(&mut self, id: IndexId) {
             self.entries.retain(|e| e.id != id);
+            for (ord, entry) in self.entries.iter_mut().enumerate() {
+                entry.tree.move_to(ord);
+            }
             self.active = !self.entries.is_empty();
+        }
+
+        /// The marked trees' ordinals.
+        fn mask(&self) -> u64 {
+            self.marks.as_ref().map_or(0, |marks| marks.mask())
+        }
+
+        /// The marked trees.
+        pub(crate) fn marked(&self) -> impl Iterator<Item = IndexId> {
+            let mut mask = self.mask();
+            core::iter::from_fn(move || {
+                let ord = (mask != 0).then(|| mask.trailing_zeros() as usize)?;
+                mask &= mask - 1;
+                Some(self.entries[ord].id)
+            })
+        }
+
+        /// One trim step of `id`'s tree; answers the allocations freed.
+        pub(crate) fn trim_step(&mut self, id: IndexId, budget: u32) -> u32 {
+            self.entry_mut(id).map_or(0, |entry| entry.tree.trim_step(budget))
+        }
+
+        /// Every attached tree.
+        pub(crate) fn trees(&self) -> impl Iterator<Item = (IndexId, &IndexTree)> {
+            self.entries.iter().map(|entry| (entry.id, &*entry.tree))
         }
 
         /// Empties every tree, keeping declarations (`FLUSH*` — the
         /// whole-namespace truncate hook, ADR-0072 D6).
-        pub(crate) fn truncate_all(&mut self) {
+        pub(crate) fn truncate_all(&mut self, issuer: &mut InstanceIssuer) {
             for entry in &mut self.entries {
-                entry.tree = IndexTree::new(entry.key_type);
+                entry.empty(issuer);
             }
         }
 
         /// Rebuild on this cell (generation already bumped by the
         /// catalog): fresh tree, degradation and convergence cleared.
-        pub(crate) fn reset_tree(&mut self, id: IndexId, new_generation: u64) {
+        pub(crate) fn reset_tree(
+            &mut self,
+            id: IndexId,
+            new_generation: u64,
+            issuer: &mut InstanceIssuer,
+        ) {
             if let Some(entry) = self.entry_mut(id) {
                 debug_assert!(new_generation > entry.generation, "rebuild bumps the generation");
                 entry.generation = new_generation;
-                entry.tree = IndexTree::new(entry.key_type);
+                entry.empty(issuer);
                 entry.degraded = false;
                 entry.converged = false;
             }
@@ -881,10 +935,10 @@ mod imp {
         }
 
         pub(crate) fn tree(&self, id: IndexId) -> Option<&IndexTree> {
-            self.entries.iter().find(|e| e.id == id).map(|e| &e.tree)
+            self.entries.iter().find(|e| e.id == id).map(|e| &*e.tree)
         }
 
-        pub(crate) fn tree_mut(&mut self, id: IndexId) -> Option<&mut IndexTree> {
+        pub(crate) fn tree_mut(&mut self, id: IndexId) -> Option<&mut MarkedTree> {
             self.entries.iter_mut().find(|e| e.id == id).map(|e| &mut e.tree)
         }
 
@@ -913,9 +967,9 @@ mod imp {
         /// Empties one tree without touching generation or lifecycle —
         /// the sidecar loader's body-class discard (ADR-0078 D6): the
         /// entries are untrusted, the declaration is not.
-        pub(crate) fn reset_tree_contents(&mut self, id: IndexId) {
+        pub(crate) fn reset_tree_contents(&mut self, id: IndexId, issuer: &mut InstanceIssuer) {
             if let Some(entry) = self.entry_mut(id) {
-                entry.tree = IndexTree::new(entry.key_type);
+                entry.empty(issuer);
             }
         }
 
@@ -925,12 +979,16 @@ mod imp {
         /// generation bump); the S05 walk starts from zero. `true` iff
         /// the veto was set. Never a live-path repair: a serving cell's
         /// veto clears only through the rebuild edge.
-        pub(crate) fn discharge_boot_veto(&mut self, id: IndexId) -> bool {
+        pub(crate) fn discharge_boot_veto(
+            &mut self,
+            id: IndexId,
+            issuer: &mut InstanceIssuer,
+        ) -> bool {
             let Some(entry) = self.entry_mut(id) else { return false };
             if !entry.degraded {
                 return false;
             }
-            entry.tree = IndexTree::new(entry.key_type);
+            entry.empty(issuer);
             entry.degraded = false;
             entry.converged = false;
             true
@@ -1298,7 +1356,9 @@ mod imp {
                 continue;
             }
             previous = Some(e);
-            // Headroom said an `Err` cannot happen — the backstop.
+            // Headroom counts node ids alone: an allocation refused
+            // (`NoMemory`) and a full heap (`HeapFull`) both reach here, and
+            // the caller degrades the index.
             if entry.tree.insert(key_of(e), pk_ref).map_err(|_| ())? {
                 fresh += 1;
             }
@@ -1812,7 +1872,7 @@ impl CellIndexes {
     }
 
     #[inline]
-    pub(crate) fn truncate_all(&mut self) {}
+    pub(crate) fn truncate_all(&mut self, _issuer: &mut crate::instance::InstanceIssuer) {}
 }
 
 #[cfg(all(test, feature = "doc"))]
@@ -1821,6 +1881,7 @@ mod tests {
     use super::{MaintMode, programs_disjoint};
     use crate::index_key::IndexKeyType;
     use crate::index_registry::IndexId;
+    use crate::instance::InstanceIssuer;
     use crate::store::{CellStore, StoreConfig};
     use inf_doc::PathProgram;
     use inf_doc::path::compile;
@@ -1846,8 +1907,16 @@ mod tests {
         use crate::index_registry::IndexId;
         use crate::store::{CellStore, StoreConfig};
         use crate::tiered::shadow::forced_collision_pair;
-        let mut store = CellStore::new(StoreConfig::default());
-        store.idx.install(IndexId(1), 1, IndexKeyType::I64, program("$.n").as_bytes());
+        let mut issuer = InstanceIssuer::new();
+        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
+        store.idx.install(
+            IndexId(1),
+            1,
+            IndexKeyType::I64,
+            program("$.n").as_bytes(),
+            &mut issuer,
+            &Default::default(),
+        );
         let (member, alias) = forced_collision_pair(7);
         assert_eq!(store.hash_key(&member), store.hash_key(&alias));
         for n in [1usize, WRITE_SET_LINEAR_MAX, WRITE_SET_LINEAR_MAX + 1, 4 * WRITE_SET_LINEAR_MAX]
@@ -1883,8 +1952,16 @@ mod tests {
         use crate::index_registry::IndexId;
         use crate::store::{CellStore, StoreConfig};
         use inf_foundation::time::Nanos;
-        let mut store = CellStore::new(StoreConfig::default());
-        store.idx.install(IndexId(1), 1, IndexKeyType::Utf8, program("$.tags[*]").as_bytes());
+        let mut issuer = InstanceIssuer::new();
+        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
+        store.idx.install(
+            IndexId(1),
+            1,
+            IndexKeyType::Utf8,
+            program("$.tags[*]").as_bytes(),
+            &mut issuer,
+            &Default::default(),
+        );
         let now = Nanos(1_000_000_000);
         let tags: Vec<String> = (0..20_000).map(|i| format!("\"t{i:05}\"")).collect();
         let json = format!(r#"{{"tags":[{}]}}"#, tags.join(","));
@@ -1916,8 +1993,16 @@ mod tests {
     #[test]
     fn write_set_table_retention_is_one_combined_bound() {
         use super::SCRATCH_RETAIN_BYTES;
-        let mut store = CellStore::new(StoreConfig::default());
-        store.idx.install(IndexId(1), 1, IndexKeyType::I64, program("$.n").as_bytes());
+        let mut issuer = InstanceIssuer::new();
+        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
+        store.idx.install(
+            IndexId(1),
+            1,
+            IndexKeyType::I64,
+            program("$.n").as_bytes(),
+            &mut issuer,
+            &Default::default(),
+        );
         let names: Vec<Vec<u8>> = (0..512u32).map(|i| format!("{i:0>255}").into_bytes()).collect();
         let keys: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
         store.idx_bracket_begin(&keys, None).expect("headroom");
@@ -1949,8 +2034,16 @@ mod tests {
     /// retention bound. `indexed`: through a bracket (the tree holds it)
     /// or seeded bare (a pre-declaration document, backfill's input).
     fn big_doc_store(indexed: bool) -> CellStore {
-        let mut store = CellStore::new(StoreConfig::default());
-        store.idx.install(TAGS, 1, IndexKeyType::Utf8, program("$.tags[*]").as_bytes());
+        let mut issuer = InstanceIssuer::new();
+        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
+        store.idx.install(
+            TAGS,
+            1,
+            IndexKeyType::Utf8,
+            program("$.tags[*]").as_bytes(),
+            &mut issuer,
+            &Default::default(),
+        );
         let tags: Vec<String> = (0..20_000).map(|i| format!("\"t{i:05}\"")).collect();
         let json = format!(r#"{{"tags":[{}]}}"#, tags.join(","));
         let idoc = inf_doc::JsonParser::new().parse(json.as_bytes()).expect("valid doc");

@@ -39,8 +39,9 @@ use inf_log::{
     read_manifest, write_manifest,
 };
 use inf_store::{
-    AddressSpaceConfig, DemotionConfig, ExtentRef, LogicalAddr, ReplayError, TieredTable,
-    apply_blob_ref_section, apply_live_set_section, apply_ref_section, recover_tiered_ns,
+    AddressSpaceConfig, DemotionConfig, ExtentRef, InstanceIssuer, LogicalAddr, ReplayError,
+    TieredTable, apply_blob_ref_section, apply_live_set_section, apply_ref_section,
+    recover_tiered_ns,
 };
 
 use boot_seam::{ANCHOR, Lent, NOW};
@@ -74,8 +75,15 @@ fn table(origin: u64) -> TieredTable {
         page_bytes: PAGE as usize,
         life_origin: LogicalAddr::from_raw(origin).expect("48-bit"),
     };
-    let mut t =
-        TieredTable::new(space, demote(), 256, KeyHasher::default(), &census).expect("ring");
+    let mut t = TieredTable::new(
+        space,
+        demote(),
+        256,
+        KeyHasher::default(),
+        &census,
+        &mut InstanceIssuer::new(),
+    )
+    .expect("ring");
     t.set_blob_config(inf_store::BlobConfig { threshold_bytes: 64, max_bytes: 1 << 20 });
     t
 }
@@ -414,6 +422,7 @@ fn orphan_cut_reclaims_never_serves_and_the_referenced_twin_serves() {
         256,
         KeyHasher::default(),
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut InstanceIssuer::new(),
     )
     .expect("recovery");
     assert!(recovered.extents_listed.contains(&orphan_id), "the listing saw the orphan");

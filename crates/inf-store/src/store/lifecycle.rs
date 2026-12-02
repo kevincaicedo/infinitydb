@@ -33,6 +33,7 @@ use super::*;
 use crate::index_alias::{AliasWalk, Candidate, alias_view};
 #[cfg(feature = "doc")]
 use crate::index_maint::{AliasCtx, DeathHook};
+use crate::instance::{InstanceIssuer, InstanceStamp};
 use crate::limits::{EXPIRY_SWEEP_CHUNK_SLOTS, IDX_ALIAS_GROUP_MAX};
 use crate::schedule::{ExpirySchedule, Fire, PassEnd, Removal, Survivors, Transition};
 use crate::wheel::{FireNext, Placement};
@@ -58,9 +59,14 @@ impl Deref for RecordIndex {
 }
 
 impl RecordIndex {
-    fn new(keys: usize, start_ms: u64, nodes_max: WheelNodesMax) -> RecordIndex {
+    fn new(
+        keys: usize,
+        start_ms: u64,
+        nodes_max: WheelNodesMax,
+        stamp: InstanceStamp,
+    ) -> RecordIndex {
         RecordIndex {
-            table: Index::with_capacity(keys),
+            table: Index::with_capacity(keys, stamp),
             schedule: ExpirySchedule::new(start_ms, nodes_max),
         }
     }
@@ -108,12 +114,18 @@ struct FireTally {
 impl CellStore {
     /// A store with an empty record table and an empty expiry schedule —
     /// built here, because only this module constructs a [`RecordIndex`].
-    pub fn new(cfg: StoreConfig) -> CellStore {
+    /// `issuer` is its cell's (ADR-0213 D1).
+    pub fn new(cfg: StoreConfig, issuer: &mut InstanceIssuer) -> CellStore {
         let evict = EvictState { rng: cfg.evict_seed, ..EvictState::default() };
         CellStore {
             arena: Arena::new(cfg.arena),
             // Cursor 0: the first tick fast-forwards to `now` (empty wheel).
-            index: RecordIndex::new(cfg.initial_keys.max(64), 0, cfg.wheel_nodes_max),
+            index: RecordIndex::new(
+                cfg.initial_keys.max(64),
+                0,
+                cfg.wheel_nodes_max,
+                issuer.mint(),
+            ),
             stats: StoreStats::default(),
             evict,
             docs: DocStore::new(&cfg),
@@ -509,9 +521,11 @@ impl CellStore {
 
     /// Replaces the record table with an empty one of `keys` capacity and
     /// resets the schedule with it (`FLUSH*`, and `reserve_keys` on an
-    /// empty store): no record remains, so nothing is scheduled or owed.
-    pub(super) fn reset_records(&mut self, keys: usize, start_ms: u64) {
-        self.index.table = Index::with_capacity(keys);
+    /// empty store): no record remains, so nothing is scheduled or owed,
+    /// and no sweep pass outlives the table it read, so a pass carries no
+    /// instance stamp (ADR-0213).
+    pub(super) fn reset_records(&mut self, keys: usize, start_ms: u64, stamp: InstanceStamp) {
+        self.index.table = Index::with_capacity(keys, stamp);
         self.index.schedule.reset(start_ms);
     }
 

@@ -23,7 +23,11 @@
 //! rate** (ADR-0081 D5 was written for closed-loop saturation; the bar
 //! binds at the rate the comparators were measured at).
 //!
-//! The defect this row pins: fabric
+//! Row 5 (ADR-0214): the index memory rows, read from the log of
+//! `inf-store`'s `ordered_memory` bench (`--index-memory <log>`, and
+//! `--index-memory-base <log>` for the control).
+//!
+//! The defect row 1 pins: fabric
 //! tiered applies were serialized one-per-fsync-window per origin FIFO
 //! (the pump held its queue across the durable-ack wait), so a tiered
 //! `always` namespace served a flat ~3.6k ops/s across an 8×
@@ -49,6 +53,7 @@ use crate::gaterun::{
 use crate::load::{LoadSpec, run as run_load};
 use crate::resp::{connect, request};
 
+mod index_memory;
 mod s37;
 mod s39b;
 mod s39d;
@@ -200,6 +205,20 @@ pub fn cmd_gate_run_m45(flags: &Flags) -> Result<(), String> {
     // row must never be mistaken for an unknown configuration).
     m.note(format!("durable arms: {}", crate::m2rows::pipeline_note(flags)));
     let arms_note = crate::m2rows::pipeline_note(flags);
+    if let Some(log) = flags.get("index-memory") {
+        m.note("--index-memory: every other row was skipped; their gate keys are absent");
+        let base = flags.get("index-memory-base");
+        index_memory::index_memory_row(log, base, &gates_list, &mut m)?;
+        return finish_report(
+            "m4.5",
+            &gates_list,
+            &m,
+            env_ok,
+            reference_box,
+            &artifacts_root,
+            &format!("index memory rows only · log {log}"),
+        );
+    }
     if only_s27 {
         m.note("--only-s27: the S29 scaling row was skipped; its gate keys are absent");
         s27_write_repeat_row(flags, &infinityd, cells, duration, &data_root, &mut m)?;

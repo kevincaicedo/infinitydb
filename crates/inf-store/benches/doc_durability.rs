@@ -23,8 +23,8 @@ use inf_foundation::time::Nanos;
 use inf_log::{DocLineage, FsyncClass, NsId, RecordView};
 use inf_store::NoSpill;
 use inf_store::{
-    CellStore, JsonLogDecision, JsonScalarPatch, JsonSetOptions, Keyspace, NsMode, NsSpec,
-    ReplayOutcome, StoreConfig, WallAnchor,
+    CellStore, InstanceIssuer, JsonLogDecision, JsonScalarPatch, JsonSetOptions, Keyspace, NsMode,
+    NsSpec, ReplayOutcome, StoreConfig, WallAnchor,
 };
 
 const NS: NsId = NsId(16);
@@ -116,7 +116,7 @@ fn volume_ratio(idoc: &[u8], histories: usize) -> (u64, u64, f64) {
         compile(b"$.o").expect("object path"),
     ];
     let array = model::encode_fragment(&Value::Arr(vec![Value::I64(1)])).expect("fragment");
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
     let initial = CanonicalDoc::validate(idoc).expect("the fixture is canonical");
     store.json_set(b"doc", &initial, JsonSetOptions::default(), NOW).expect("initial document");
     let mut actual = 0u64;

@@ -41,8 +41,8 @@ use inf_log::{
 };
 use inf_store::KeyHasher;
 use inf_store::{
-    AddressSpaceConfig, DemotionConfig, Keyspace, LogicalAddr, RecoveredTier, ReplayError,
-    ReplayRefusal, SettleProgress, TieredLookup, TieredTable, apply_live_set_section,
+    AddressSpaceConfig, DemotionConfig, InstanceIssuer, Keyspace, LogicalAddr, RecoveredTier,
+    ReplayError, ReplayRefusal, SettleProgress, TieredLookup, TieredTable, apply_live_set_section,
     apply_ref_section, recover_tiered_ns,
 };
 
@@ -94,9 +94,15 @@ fn crashed_life() -> (MemFs, Vec<u8>) {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let fs = MemFs::new();
     fs.create_dir_all(Path::new(SHARD)).expect("shard dir");
-    let mut table =
-        TieredTable::new(space_config(0), demote(), 4096, KeyHasher::default(), &census)
-            .expect("ring");
+    let mut table = TieredTable::new(
+        space_config(0),
+        demote(),
+        4096,
+        KeyHasher::default(),
+        &census,
+        &mut InstanceIssuer::new(),
+    )
+    .expect("ring");
     let mut flush = TierFlush::new(
         fs.clone(),
         flush_config(),
@@ -188,6 +194,7 @@ fn boot(fs: &MemFs) -> Node {
         4096,
         KeyHasher::default(),
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        &mut InstanceIssuer::new(),
     )
     .expect("tier recovery");
     let table = std::cell::RefCell::new(boot_seam::keyspace_with(NS, table));

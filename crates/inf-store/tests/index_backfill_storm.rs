@@ -59,7 +59,7 @@ use inf_store::KeyHasher;
 use inf_store::{
     BackfillBudget, BackfillPhase, CellStore, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId,
     IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor,
-    PressureConfig, SetOptions, StoreConfig, index_key_encode,
+    PressureConfig, SetOptions, StoreConfig, TrimAllowance, index_key_encode,
 };
 
 // ---- deterministic driver (the S04 storm harness, backfill-shaped) ----------
@@ -490,7 +490,7 @@ fn eviction_during_backfill_converges() {
     let slice = BackfillBudget { max_docs: 16, max_steps: 32 };
     let mut ticks = 0u32;
     while !all_cell_ready(&ks) {
-        ks.evict_tick(now, EvictBudget { max_evictions: 8 });
+        ks.evict_tick(now, EvictBudget { max_evictions: 8 }, &mut TrimAllowance::tick());
         ks.idx_backfill_tick(now, slice);
         now.0 += 1_000_000;
         ticks += 1;
@@ -498,7 +498,7 @@ fn eviction_during_backfill_converges() {
     }
     // Continue evicting after convergence (case 12 under Strict).
     for _ in 0..20 {
-        ks.evict_tick(now, EvictBudget { max_evictions: 8 });
+        ks.evict_tick(now, EvictBudget { max_evictions: 8 }, &mut TrimAllowance::tick());
         now.0 += 1_000_000;
     }
     assert_equivalence(&mut ks, ns, now, "under eviction");
@@ -727,7 +727,7 @@ fn empty_and_flushed_namespaces_converge() {
     for _ in 0..3 {
         ks.idx_backfill_tick(now, BackfillBudget { max_docs: 8, max_steps: 8 });
     }
-    ks.db_mut(5).flush(now);
+    ks.flush_ns(NsId(5), now);
     for _ in 0..64 {
         ks.idx_backfill_tick(now, BackfillBudget::default());
         if INDEXES.iter().all(|&(id, ..)| {

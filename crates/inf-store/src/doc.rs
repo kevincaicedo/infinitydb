@@ -1443,6 +1443,7 @@ fn op_from_apply(e: ApplyError) -> OpError {
 #[cfg(all(test, feature = "doc"))]
 mod tests {
     use super::*;
+    use crate::instance::InstanceIssuer;
 
     const NOW: Nanos = Nanos::from_millis(1);
 
@@ -1458,7 +1459,7 @@ mod tests {
             inf_doc::model::Value::Obj(vec![("s".into(), inf_doc::model::Value::Str(text))]);
         let idoc = inf_doc::model::encode(&value).expect("under the format ceiling");
         assert_eq!(idoc.len(), over);
-        let mut store = CellStore::new(StoreConfig::default());
+        let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
         let meta = DocWriteMeta {
             lineage: DocLineage::FIRST,
             version: 1,

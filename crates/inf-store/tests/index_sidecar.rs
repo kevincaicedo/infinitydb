@@ -637,7 +637,7 @@ fn a_collision_history_survives_backfill_sidecar_replay_and_flush() {
         now.0 += 1_000_000;
     }
     assert_oracle(&mut ks2, now, "post-commit live load");
-    ks2.ns_store_mut(NS).expect("registered").flush(now);
+    ks2.flush_ns(NS, now);
     for &(id, ..) in INDEXES {
         assert!(tree_entries(&ks2, IndexId(id)).is_empty(), "index {id} after FLUSH");
     }

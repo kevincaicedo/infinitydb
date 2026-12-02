@@ -1546,6 +1546,7 @@ mod tests {
     use super::*;
     use crate::address_space::AddressSpaceConfig;
     use crate::demote::DemotionConfig;
+    use crate::instance::InstanceIssuer;
 
     fn table_at(origin: u64) -> TieredTable {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
@@ -1559,6 +1560,7 @@ mod tests {
             64,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("reservation")
     }
