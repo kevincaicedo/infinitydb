@@ -313,9 +313,29 @@ impl<const BUCKETS: usize> RowIndex<BUCKETS> {
         BUCKETS.trailing_zeros()
     };
 
-    /// The index of `rows`, which [`check_rows`] has admitted.
+    /// The index of `rows`, which [`check_rows`] admits first: `resolve`
+    /// folds only a name's letters, so it reads no row the check refused.
     #[must_use]
     pub const fn build(rows: &'static [CommandRow]) -> RowIndex<BUCKETS> {
+        check_rows(rows);
+        Self::index(rows)
+    }
+
+    /// [`build`](Self::build) over a test's fixture table, whose rows reuse
+    /// a form across rows (a shape each, over few `SubId`s): each row passes
+    /// [`check_rows`] alone. No shipped build holds this constructor.
+    #[cfg(any(test, fuzzing))]
+    #[must_use]
+    pub const fn build_fixture(rows: &'static [CommandRow]) -> RowIndex<BUCKETS> {
+        let mut rest = rows;
+        while let [row, tail @ ..] = rest {
+            check_rows(core::slice::from_ref(row));
+            rest = tail;
+        }
+        Self::index(rows)
+    }
+
+    const fn index(rows: &'static [CommandRow]) -> RowIndex<BUCKETS> {
         let mut buckets = [const { Bucket::EMPTY }; BUCKETS];
         let mut rest = rows;
         while let [row, tail @ ..] = rest {
@@ -378,15 +398,13 @@ fn load_raw(name: &[u8]) -> [u64; 2] {
 /// The table. Empty until `INF.IDX` and `INF.QL` enter with their handlers.
 static ROWS: [CommandRow; 0] = [];
 
-const _: () = check_rows(&ROWS);
-
 /// Buckets of the table's index: raised, like the legacy table's, when a
 /// new name collides.
 const ROW_BUCKETS: usize = 16;
 
 /// The index a server resolves table names with: the shipped [`TABLE`], or
-/// a test's fixture rows, built with [`RowIndex::build`] after
-/// [`check_rows`] admits them.
+/// a test's fixture rows, built with [`RowIndex::build`], which
+/// [`check_rows`] admits first.
 pub type TableIndex = RowIndex<ROW_BUCKETS>;
 
 /// The shipped table's index.

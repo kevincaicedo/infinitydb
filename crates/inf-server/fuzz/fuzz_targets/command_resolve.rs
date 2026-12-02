@@ -8,8 +8,8 @@
 use inf_wire::table_model::{Row, Shape, Want, answer};
 use inf_wire::{
     CmdFlags, CommandRow, Fan, Form, Forms, InSubscriberMode, Origin, Protocol, ReplyStream,
-    ResolveError, RespWriter, RowIndex, SubId, SubRow, TABLE, TableId, WhenUnavailable,
-    check_rows, lookup, resolve, resolve_name,
+    ResolveError, RespWriter, RowIndex, SubId, SubRow, TABLE, TableId, WhenUnavailable, lookup,
+    resolve, resolve_name,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -53,15 +53,7 @@ static ROWS: [CommandRow; 6] = [
     row("F.OTHER.I", CmdFlags::INTERNAL, Forms::SubsOrOther { base: QL, subs: &QUERY_SUBS }),
 ];
 
-const _: () = {
-    let mut rest: &[CommandRow] = &ROWS;
-    while let [row, tail @ ..] = rest {
-        check_rows(core::slice::from_ref(row));
-        rest = tail;
-    }
-};
-
-static INDEX: RowIndex<128> = RowIndex::build(&ROWS);
+static INDEX: RowIndex<128> = RowIndex::build_fixture(&ROWS);
 
 const INDEX_MODEL: &[(&str, i8, SubId)] = &[
     ("CREATE", -3, SubId::IdxCreate),

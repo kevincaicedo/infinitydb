@@ -290,3 +290,11 @@ refused!(
     "\", NONE, Forms::Plain(form!(Ql, -2))),
     row!(InfIdx, \"T.B\", NONE, Forms::Plain(form!(IdxList, -2)))]);"
 );
+refused!(
+    an_index_of_a_row_its_check_refuses,
+    "E0080",
+    "const _: inf_wire::RowIndex<16> = inf_wire::RowIndex::build(&[row!(InfIdx, \"T.A\", NONE,
+    Forms::Subs { subs: &[sub!(\"",
+    ["create", "CREATE"],
+    "\", IdxCreate, 3)] })]);"
+);

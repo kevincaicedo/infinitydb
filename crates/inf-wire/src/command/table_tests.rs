@@ -83,15 +83,7 @@ static QUERY: [SubRow; 2] = [sub("EXPLAIN", SubId::IdxCreate, 3), sub("A-B9", Su
 
 static EXACT: [SubRow; 1] = [sub("A-B", SubId::IdxCreate, 2)];
 
-const _: () = {
-    let mut rest: &[CommandRow] = &FIXTURES;
-    while let [row, tail @ ..] = rest {
-        check_rows(core::slice::from_ref(row));
-        rest = tail;
-    }
-};
-
-static INDEX: RowIndex<128> = RowIndex::build(&FIXTURES);
+static INDEX: RowIndex<128> = RowIndex::build_fixture(&FIXTURES);
 
 const FULL_MODEL: &[(&str, i8, SubId)] = &[
     ("CREATE", -3, SubId::IdxCreate),
