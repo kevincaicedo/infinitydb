@@ -159,7 +159,10 @@ returned (a refused request writes nothing), so a DDL reads only its own
 request's answer, never another's; `CREATE`, `DROP` and a `CREATE`'s
 rollback apply on any cell only after that answer. A namespace id is
 reserved under the DDL ticket and committed by the writer when it accepts
-the `CREATE`; index ids come from shared atomic counters. The control thread also deletes truncated log
+the `CREATE`; an index id and an index generation are reserved the same
+way and committed when the writer accepts the declaration that names them,
+and the writer alone holds the index records a catalog write carries. The
+control thread also deletes truncated log
 segments and stale checkpoint files on behalf of the cells, because freeing a
 large file's pages is slow in the kernel, and it closes and unlinks every
 tier file a serving cell retires: each cell hands its retired files, its

@@ -468,17 +468,13 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
         report.trace_hash = inf_foundation::hash64(&trace, 0x4501_BACF);
         return report;
     };
-    // Declarations enter through the production persistence path (the
-    // catalog `META` swap); the DDL fan is S10's — boot-seeding is
-    // exactly the ADR-0216 D8 path this scenario must exercise. One
+    // Declarations enter through the durable catalog; the DDL fan is
+    // S10's — boot-seeding is exactly the ADR-0216 D8 path this scenario
+    // must exercise. One
     // pre-crash-`ready` entry rides along to cover the D8 hint class.
-    let next_index = TRIM_INDEX.0 + 1;
-    let mut catalog = node.plane(0).keyspace().export_catalog(
-        node.control.next_ns_id(),
-        next_index,
-        u64::from(next_index),
-    );
-    catalog.index.entries.push(IndexSpec {
+    // The trim leg's index on the default namespace rides first; the
+    // counters `declare_indexes` writes cover it.
+    let mut declared = vec![IndexSpec {
         id: TRIM_INDEX,
         generation: u64::from(TRIM_INDEX.0),
         ns: NsId(0),
@@ -486,10 +482,10 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
         program: compile(b"$.t[*]").expect("valid index path").as_bytes().to_vec(),
         key_type: IndexKeyType::Utf8,
         state: IndexState::Declared,
-    });
+    }];
     for &(id, path, key_type) in INDEXES {
         let program = compile(path.as_bytes()).expect("valid index path").as_bytes().to_vec();
-        catalog.index.entries.push(IndexSpec {
+        declared.push(IndexSpec {
             id: IndexId(id),
             generation: u64::from(id),
             ns,
@@ -499,7 +495,11 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
             state: if id == 2 { IndexState::Ready } else { IndexState::Declared },
         });
     }
-    node.control.request_persist(catalog);
+    if let Err(error) =
+        crate::harness::declare_indexes(&disk, std::path::Path::new("node"), declared)
+    {
+        report.violations.push(format!("setup: the declarations' META: {error}"));
+    }
     for _ in 0..64 {
         if node.step(&mut rng, &clock, &disk, scenario.step_ns_max).is_err() {
             report.violations.push("setup: persist drain failed".into());

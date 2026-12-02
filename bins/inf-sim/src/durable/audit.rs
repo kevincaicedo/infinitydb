@@ -174,8 +174,7 @@ pub(super) fn lift_regime_ddl(
         .ok_or_else(|| "lift-regime: tier namespace missing after DDL".to_owned())?;
     let (id, path, key_type) = LIFT_INDEX;
     let program = compile(path.as_bytes()).expect("valid index path").as_bytes().to_vec();
-    let mut catalog = node.plane(0).keyspace().export_catalog(node.control.next_ns_id(), 2, 2);
-    catalog.index.entries.push(IndexSpec {
+    let declared = vec![IndexSpec {
         id: IndexId(id),
         generation: u64::from(id),
         ns,
@@ -183,9 +182,10 @@ pub(super) fn lift_regime_ddl(
         program,
         key_type,
         state: IndexState::Declared,
-    });
-    node.control.request_persist(catalog);
-    // The swap lands on disk here; the live registries see the
+    }];
+    crate::harness::declare_indexes(disk, Path::new("node"), declared)
+        .map_err(|e| format!("lift-regime declarations: {e}"))?;
+    // The catalog is on disk here; the live registries see the
     // declaration at the transition boot (boot-seeding — the live DDL fan
     // is S10's), and the S05 machine converges during the main life.
     for _ in 0..64 {

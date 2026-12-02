@@ -15,8 +15,8 @@ use inf_store::NsCatalog;
 use super::ControlBootRefused;
 use super::{
     CatalogWriter, CellRecoverySlot, CellWake, CkptSpace, ControlHandle, ControlMsg, ControlParts,
-    DROPPED_NS_MAX, FinalClose, RecoveredResidue, RecoveryBoard, RetireWorker, SpawnedControl,
-    WorkerInbox,
+    ControlQueue, DROPPED_NS_MAX, FinalClose, RecoveredResidue, RecoveryBoard, RetireWorker,
+    SpawnedControl, WorkerInbox,
 };
 
 /// [`spawn`](super::spawn) over an explicit issuance space — the A1.5 headroom seam for
@@ -50,7 +50,7 @@ where
         worker.set_cell_wake(cell_wake);
     }
     let board = Arc::clone(&handle.recovery);
-    let mut inbox = ThreadInbox { rx, wake, booting: true, gone: false };
+    let mut inbox = ThreadInbox { queue: ControlQueue::new(rx), wake, booting: true, gone: false };
     // denylist-allow: the control thread itself (ADR-0015 D3) - the slow plane, never a cell.
     std::thread::Builder::new()
         .name("inf-control".into())
@@ -78,7 +78,7 @@ where
 /// and the worker's one-slot wake, waited on only by the worker's turn,
 /// with a timeout while the boot narrates.
 struct ThreadInbox {
-    rx: mpsc::Receiver<ControlMsg>,
+    queue: ControlQueue,
     wake: mpsc::Receiver<()>,
     booting: bool,
     gone: bool,
@@ -88,7 +88,7 @@ impl WorkerInbox for ThreadInbox {
     type Msg = ControlMsg;
 
     fn try_recv(&mut self) -> Option<ControlMsg> {
-        match self.rx.try_recv() {
+        match self.queue.try_recv() {
             Ok(msg) => Some(msg),
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -138,6 +138,9 @@ fn control_main<F: SegmentFs>(
 {
     {
         let ControlLoop { writer, worker } = state;
+        let mut handle = |msg, inbox: &mut ThreadInbox| {
+            super::handle_msg(writer, data_dir, msg, &mut inbox.queue);
+        };
         // Boot narration (M2-S15): until every cell reports ready, the
         // worker's wait times out at 100 ms and each iteration prints
         // per-cell ready lines + a periodic aggregate progress line
@@ -153,7 +156,7 @@ fn control_main<F: SegmentFs>(
         let boot_started = std::time::Instant::now();
         let mut next_progress = boot_started + Duration::from_secs(1);
         while !board.all_ready() {
-            if worker.iterate(inbox, fs, |msg| super::handle_msg(writer, data_dir, msg)) {
+            if worker.iterate(inbox, fs, &mut handle) {
                 return;
             }
             for (cell, seen) in announced.iter_mut().enumerate() {
@@ -183,7 +186,7 @@ fn control_main<F: SegmentFs>(
             board.cell_count()
         );
         inbox.booting = false;
-        while !worker.iterate(inbox, fs, |msg| super::handle_msg(writer, data_dir, msg)) {}
+        while !worker.iterate(inbox, fs, &mut handle) {}
         // Channel closed = node shutdown; nothing to flush (every
         // acked DDL already persisted before its reply).
     }
