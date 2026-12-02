@@ -148,8 +148,10 @@ def unattributed(pattern):
             depth += (pattern[i] == "[") - (pattern[i] == "]")
             i += 1
         pattern = pattern[i:]
-# S9's detail for an `as` cast of a `CommandId` parameter, counted as a path of its function.
-CAST = "a cast of a CommandId parameter"
+# S9's detail for an `as` cast of a binding typed `CommandId`, counted as a path of its function.
+CAST = "a cast of a binding typed CommandId"
+# A binding typed `CommandId` (`id: CommandId`, `id: &mut inf_wire::CommandId`), not a path.
+TYPED_ID = r"(?<![\w:])(\w+)\s*:\s*&?\s*(?:mut\s+)?(?:\w+\s*::\s*)*CommandId\b(?!\s*::)"
 SHAPES = ("S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9")
 # S9 counts a function's paths only where no row of these counts them already.
 PATH_COUNTED = ("S1", "S2", "S3", "S7")
@@ -627,28 +629,38 @@ def shapes(src, names_upper):
         if space == "table" and (row_literal(src, m.start()) or in_admitted_match(src, m.start())):
             continue
         add("S9", space, m.start(), f"{m.group(1)}::{m.group(2)}")
-    # A form's slot read outside mark, and a cast of a `CommandId` parameter (or of `self` in an
-    # impl of it): each the id as a number. A table id's `as` cast does not build.
+    # A form's slot read outside mark, and a cast of a binding typed `CommandId` (a function's or
+    # a closure's parameter, a `let`, `self` in an impl of it): each the id as a number. A table
+    # id's `as` cast does not build.
     if src.path.startswith(TABLE_DIR):
         for m in re.finditer(r"(?:\.|::)\s*slot\b", m_):
             if (src.path, src.scope(m.start())[0]) != SLOT_READER:
                 add("S9", "table", m.start(), "SubId::slot")
+    bound = []
     for begin, end, kind, name, sig in src.items:
         if kind != "fn" or "(" not in sig:
             continue
         params = sig[sig.index("("):]
-        typed = re.findall(r"(?<![\w:])(\w+)\s*:\s*&?\s*(?:mut\s+)?(?:\w+\s*::\s*)*"
-                           r"CommandId\b(?!\s*::)", params)
+        typed = re.findall(TYPED_ID, params)
         holder = None
         for b, e, k, n, _ in src.items:
             if k == "impl" and b <= begin <= e:
                 holder = n
         if holder == "CommandId" and re.search(r"\bself\b", params):
             typed.append("self")
-        body = begin + len(sig)
-        for param in typed:
-            for m in re.finditer(rf"(?<![\w.]){param}\s+as\b", m_[body:end]):
-                add("S9", "legacy", body + m.start(), CAST)
+        bound += [(param, begin + len(sig), end) for param in typed]
+    for m in re.finditer(r"\|([^|;{}]*)\|", m_):
+        bound += [(param, m.end(), reach(src, m.start())) for param in
+                  re.findall(TYPED_ID, m.group(1))]
+    for m in re.finditer(r"(?<![\w.])let\s+(?:mut\s+)?(\w+\s*:[^=;]*)", m_):
+        bound += [(param, m.end(), reach(src, m.start())) for param in
+                  re.findall(TYPED_ID, m.group(1))]
+    cast_at = set()
+    for param, body, end in bound:
+        cast_at |= {body + m.start()
+                    for m in re.finditer(rf"(?<![\w.]){param}\s+as\b", m_[body:end])}
+    for pos in sorted(cast_at):
+        add("S9", "legacy", pos, CAST)
     # Refused in both spaces: what hides an id path from every shape.
     gated = "|".join(e for e in ID_ENUMS if e == "CommandId" or e in tables)
     for m in re.finditer(r"\buse\b[^;]*;", m_):
@@ -684,6 +696,12 @@ def shapes(src, names_upper):
         for pos in references(src, name, homes):
             add("S6", space, pos, f"{name} as a value")
     return sites
+
+
+def reach(src, pos):
+    """The end of the innermost function or item holding `pos`: how far a binding there reaches."""
+    ends = [e for b, e, k, _, _ in src.items if k in ("fn", "const", "static") and b <= pos <= e]
+    return min(ends) if ends else len(src.masked)
 
 
 def path_enums(src, tables):
@@ -833,7 +851,7 @@ def legacy_ids(src, key):
 def tally(sources, sites):
     """{(shape, file, fn): count} of the legacy sites, a marker's included: a marker never
     takes a site out of its count. S9 is a row where no S1 to S3 or S7 row counts the paths; a
-    path-counted row counts the function's casts of a `CommandId` parameter beside them."""
+    path-counted row counts the function's casts of a binding typed `CommandId` beside them."""
     rows, seen = Counter(), set()
     at_key = Counter((shape, f, key) for shape, space, f, key, *_ in sites if space == "legacy")
     casts = Counter((f, key) for shape, space, f, key, line, detail, mark in sites

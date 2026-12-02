@@ -29,8 +29,9 @@
 #   S9  an id path (`CommandId::…`, `TableId::…`, `SubId::…`) anywhere else: a
 #       list, a tuple, `.eq`, `.contains`, an index; a row where no S1 to S3 or
 #       S7 row counts the function's paths. A macro variable after the `::`
-#       (`CommandId::$v`) is a path; an `as` cast of a `CommandId` parameter
-#       (or of `self` in an `impl` of it) counts as one; and a form's slot
+#       (`CommandId::$v`) is a path; an `as` cast of a binding typed
+#       `CommandId` (a function's or a closure's parameter, a `let`, or `self`
+#       in an `impl` of it) counts as one; and a form's slot
 #       (`SubId::slot`, private to the table's module) read by any path
 #       (`.slot`, `<SubId>::slot`) anywhere but `check_rows`'s `mark` is a
 #       table site.
@@ -51,8 +52,8 @@
 #
 # The legacy sites are the baseline, docs/command-predicates.tsv, one row a
 # `shape<TAB>count<TAB>file<TAB>fn`: for S1 to S3, S7 and S9 the count is the
-# `CommandId::` paths the function names and its casts of a `CommandId`
-# parameter, for S4 to S6 its literals, calls and values.
+# `CommandId::` paths the function names and its casts of a binding typed
+# `CommandId`, for S4 to S6 its literals, calls and values.
 # A count never rises, a site with no row is red, and a row whose count fell
 # or whose site is gone is red until it comes down. The table's types have no
 # row: a site over one is red from the first commit, except the matches the
@@ -110,7 +111,8 @@
 #   (`T: PartialEq<SubId>`);
 # - a list or a comparison built from id values with no path written
 #   (`[a.sub(), b.sub()]`, `a.sub() == b.sub()`), and a cast of a `CommandId`
-#   that is no parameter (a local, a field, a closure's argument);
+#   bound with no type written (an untyped `let` or closure argument, a
+#   pattern's binding) or of a field;
 # - a third fork that calls an entry point's own function from a new site,
 #   or one inside inf-wire that calls `RowIndex::find`;
 # - `lookup` or `resolve` re-exported and called through `crate::` from

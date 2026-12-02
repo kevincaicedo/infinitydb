@@ -12795,6 +12795,14 @@ fn pick(id: CommandId) -> u8 { u8::from(NEWLIST.contains(&id)) }" \
     "tuple|pick|fn pick() -> (CommandId, u8) { (CommandId::Get, 1) }" \
     "index|weight|fn weight(w: &[u8]) -> u8 { w[CommandId::Get as usize] }" \
     "cast|weight|fn weight(id: CommandId) -> u8 { [1, 2, 3][id as usize % 3] }" \
+    "closure-cast|weight_of|fn weight_of(meta: &CommandMeta) -> u8 {
+    let w = |c: CommandId| [1u8, 2, 3][c as usize % 3];
+    w(meta.id)
+}" \
+    "let-cast|weight_of|fn weight_of(meta: &CommandMeta) -> u8 {
+    let id: CommandId = meta.id;
+    [1u8, 2, 3][id as usize % 3]
+}" \
     'macro|<module>|macro_rules! ids { ($($v:ident),*) => { [$(CommandId::$v),*] } }'; do
     cp_name=${plant%%|*}
     cp_rest=${plant#*|}
