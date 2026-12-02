@@ -200,3 +200,67 @@ pub const HOLE_MARKS_MAX: u32 = 3;
 /// The hole marks' cap: `HOLE_MARKS_MAX` intervals under the census name
 /// `hole-marks`, filled while the cell serves.
 pub const HOLE_MARKS: Cap = Cap::entries::<HOLE_MARKS_MAX>("hole-marks", CapFill::Serving);
+
+/// Nodes in the first chunk of an ordered map's node pool, or the chunk's
+/// own count (`inf_foundation::limits::chunk_slots_for`) when that is fewer:
+/// a small tree holds 16 nodes of a kind, where every later chunk holds 64
+/// at the shipped fanout. Owner: the pool. Crossing: none; the 17th node
+/// takes the next chunk.
+pub const POOL_FIRST_CHUNK_NODES: u32 = 16;
+
+/// Spare chunks a pool of an ordered map, or its suffix heap, keeps past a
+/// bracket's close or a trim. Owner: the closes and trims, which pass it. Crossing: the rest are
+/// returned to the allocator, and the next growth asks for them again.
+pub const POOL_SPARE_CHUNKS_KEEP: u32 = 1;
+
+/// Allocations of index trees' backing one MAINTAIN tick of a cell may free,
+/// by its trim and its eviction pass together, a Maintenance unit each.
+/// Owner: the tick's `TrimAllowance`. Crossing: the step yields, the eviction
+/// pass ends with no key evicted while a tree it counts is marked, and a
+/// later tick resumes. A write at the limit meanwhile frees what its own row
+/// covers, and is refused `OOM` when that is not enough.
+pub const IDX_TRIM_ALLOCATIONS_PER_TICK_MAX: u32 = 16;
+
+/// Allocations of index trees' backing one write at the limit may free
+/// before its verdict. Keys never spend it; an allocation freed also counts
+/// as one of the inline pass's evictions, a bound a const assertion holds at
+/// or above this row, so this row is the one that binds the spares. Owner:
+/// the gate's `TrimAllowance`. Crossing: no key is evicted while a tree the
+/// gate counts is marked, and the write is refused `OOM`. A lower value
+/// refuses writes this one admits.
+pub const IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX: u32 = 512;
+
+/// Allocations a budget covers to be sure one trim step frees something: a
+/// chunk and the four pages its leaving can empty. Owner: the trim, and the
+/// eviction pass, which reads its target again after each. Crossing: a
+/// smaller budget may free nothing, and the step yields.
+pub const IDX_TRIM_STEP_ALLOCATIONS: u32 = 5;
+
+const _: () = assert!(
+    IDX_TRIM_ALLOCATIONS_PER_TICK_MAX >= IDX_TRIM_STEP_ALLOCATIONS,
+    "a whole tick covers a trim step"
+);
+
+/// The smallest and the largest block of an ordered map's suffix heap, in
+/// bytes: a suffix takes its length and 4 B of tags, rounded up to 8 B, and
+/// the largest holds the longest. Owner: the heap. Crossing: a suffix of 5 to
+/// 12 B takes the smallest, a shorter one is in its entry; a longer suffix
+/// than the largest holds does not exist (a const assertion reads
+/// `ORDERED_KEY_MAX`).
+pub const HEAP_BLOCK_BYTES_MIN: u32 = 16;
+pub const HEAP_BLOCK_BYTES_MAX: u32 = 1024;
+
+/// The first and the largest chunk of that heap, in bytes, and the chunks of
+/// a size before it doubles. The largest passes `inf_foundation`'s 64 KiB
+/// allocation constant, for the heap alone: a fill of one key length loses a
+/// chunk's last partial block, up to block² ÷ chunk an entry, which at
+/// 64 KiB is 11.8 B for 952 B blocks (ADR-0214's gate is 40 B of overhead).
+/// Owner: the heap. Crossing: the next chunk.
+pub const HEAP_CHUNK_BYTES_MIN: u32 = 4096;
+pub const HEAP_CHUNK_BYTES_MAX: u32 = 1 << 20;
+pub const HEAP_CHUNKS_A_SIZE: u32 = 8;
+
+/// Chunks that heap's addresses name: 12 bits of a `u32`, over 20 of offset,
+/// so about 3.94 GiB in all. Owner: the heap. Crossing: `HeapFull`, typed
+/// and the tree unchanged, when every chunk is owned and none has room.
+pub const HEAP_CHUNKS_MAX: u32 = 1 << 12;

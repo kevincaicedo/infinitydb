@@ -5,7 +5,7 @@
 #![no_main]
 
 use inf_foundation::time::Nanos;
-use inf_store::{CellStore, SetOptions, StoreConfig};
+use inf_store::{CellStore, InstanceIssuer, SetOptions, StoreConfig};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -14,7 +14,7 @@ fuzz_target!(|data: &[u8]| {
 
     // A small store seeded from the input so table sizes vary.
     let now = Nanos(1);
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
     let keys = data.first().copied().unwrap_or(0) as usize % 64;
     for i in 0..keys {
         let key = format!("k:{i}");

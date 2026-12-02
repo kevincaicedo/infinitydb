@@ -36,8 +36,8 @@ use inf_log::{
 };
 use inf_store::KeyHasher;
 use inf_store::{
-    AddressSpaceConfig, CompactionConfig, CompactionWork, DemotionConfig, LogicalAddr,
-    TieredLookup, TieredTable, WriteAccounting, WriteAmplification,
+    AddressSpaceConfig, CompactionConfig, CompactionWork, DemotionConfig, InstanceIssuer,
+    LogicalAddr, TieredLookup, TieredTable, WriteAccounting, WriteAmplification,
 };
 
 const NS: NsId = NsId(61);
@@ -111,6 +111,7 @@ impl Rig {
             KEYS as usize * 2,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("ring");
         table.set_compaction_config(CompactionConfig { dead_ratio_pct, slice_bytes: 1 << 20 });

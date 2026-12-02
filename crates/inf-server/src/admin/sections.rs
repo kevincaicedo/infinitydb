@@ -917,6 +917,17 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_gate_forget:{}", idx.gate_forget));
         push(text, &format!("idx_prune_void:{}", idx.prune_void));
     }
+    // The index trees' backing on this cell: counters of this boot, then two
+    // gauges. A draw past its reservation and a tree freed in one step are
+    // defects, or deviations, that read 0.
+    {
+        let backing = ks.idx_backing();
+        push(text, &format!("idx_trim_allocations:{}", backing.trim_allocations));
+        push(text, &format!("idx_tree_unsliced_drops:{}", backing.tree_unsliced_drops));
+        push(text, &format!("idx_reserve_short:{}", backing.reserve_short));
+        push(text, &format!("idx_heap_free_bytes:{}", backing.heap_free_bytes));
+        push(text, &format!("idx_heap_pinned_bytes:{}", backing.heap_pinned_bytes));
+    }
     // M4.5-S05 (ADR-0216 D19): backfill progress, cell-scope fold —
     // phase counts plus cumulative walk totals (same per-boot
     // cumulative deviation as the idx_* lines above).

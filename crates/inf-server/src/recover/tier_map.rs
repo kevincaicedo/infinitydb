@@ -354,7 +354,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             }
             MapStep::Mapped(ended) => ended,
         };
-        let (recovered, work) = map.build(tier, ended)?;
+        let (recovered, work) = map.build(tier, ended, ks.instance_issuer())?;
         self.stats.units.tier_map_built =
             self.stats.units.tier_map_built.saturating_add(work.ram_units);
         charge(budget, work);

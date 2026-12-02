@@ -416,6 +416,7 @@ mod tests {
     use super::TieredTable;
     use crate::address_space::AddressSpaceConfig;
     use crate::demote::DemotionConfig;
+    use crate::instance::InstanceIssuer;
     use crate::record::{RecordKind, RecordSpec};
 
     const PAGE: u64 = 4 << 10;
@@ -461,9 +462,15 @@ mod tests {
             page_bytes: PAGE as usize,
             life_origin: LogicalAddr::from_raw(cold_bytes.next_multiple_of(PAGE)).expect("48-bit"),
         };
-        let mut table =
-            TieredTable::new(config, demote, images.len(), KeyHasher::default(), &census)
-                .expect("the ring reserves");
+        let mut table = TieredTable::new(
+            config,
+            demote,
+            images.len(),
+            KeyHasher::default(),
+            &census,
+            &mut InstanceIssuer::new(),
+        )
+        .expect("the ring reserves");
         let file = TierFileMeta {
             id: 0,
             base: LogicalAddr::ZERO,

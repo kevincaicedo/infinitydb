@@ -65,7 +65,7 @@ use inf_runtime::{
 use inf_store::JsonLogDecision;
 use inf_store::{
     CellStore, EvictBudget, ExpiryBudget, Keyspace, KeyspaceSeed, LogFullImage, NsId, NsMode,
-    SlotRouter, WallAnchor,
+    SlotRouter, TrimAllowance, WallAnchor,
 };
 use inf_wire::{
     ArgvRef, CmdFlags, CommandId, ConnParser, ErrorPassthrough, OpenReply, OwnedReply, Parsed,

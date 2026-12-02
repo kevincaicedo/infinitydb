@@ -10,8 +10,8 @@ use inf_foundation::time::Nanos;
 use inf_log::{FsyncClass, NsId, RecordView};
 use inf_store::KeyHasher;
 use inf_store::{
-    Displaced, Keyspace, NoSpill, NsMode, NsSpec, ReplayError, ReplayOutcome, StoreConfig,
-    TierSpec, TieredLookup, TieredTable, WallAnchor,
+    Displaced, InstanceIssuer, Keyspace, NoSpill, NsMode, NsSpec, ReplayError, ReplayOutcome,
+    StoreConfig, TierSpec, TieredLookup, TieredTable, WallAnchor,
 };
 
 const NS: NsId = NsId(41);
@@ -277,6 +277,7 @@ fn origin_marker_repairs_the_cold_ref_and_its_absence_leaks() {
         64,
         KeyHasher::default(),
         &census,
+        &mut InstanceIssuer::new(),
     )
     .expect("reservation");
     table.seed_recovered_files(

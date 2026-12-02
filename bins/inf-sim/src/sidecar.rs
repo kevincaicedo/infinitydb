@@ -42,7 +42,7 @@ use inf_store::{
     IndexId, IndexKeyType, IndexSpec, IndexState, NsId, SidecarBootDecision, SidecarRebuildReason,
 };
 
-use crate::backfill::{cell_tree, cell_truth};
+use crate::backfill::{cell_tree, cell_truth, walk_tree};
 use crate::durable::{
     DurableScenario, DurableWorkload, MiniClient, Node, TraceObserver, WakeLeg, boot, build_disk,
 };
@@ -86,6 +86,9 @@ pub struct SidecarReport {
     pub cuts: Vec<String>,
     /// Ready-implies-verified oracle checks that ran.
     pub ready_checks: u64,
+    /// Trees whose structure the oracle walked (`IndexTree::validate`):
+    /// zero at run end is itself a violation.
+    pub tree_walks: u64,
     /// Typed binding refusals observed during the rebuild leg.
     pub refused_bindings: u64,
     /// Foreground mutations that landed while checkpoint 2's stream was
@@ -236,6 +239,7 @@ fn check_serving_contract(
             let truth = cell_truth(&ks, ns, &program, key_type, now);
             let tree = cell_tree(&ks, ns, idx);
             report.ready_checks += 1;
+            report.tree_walks += walk_tree(&ks, cell, ns, idx, context, &mut report.violations);
             if tree != truth {
                 report.violations.push(format!(
                     "{context}: cell {cell} index {id} tree ≠ digest-walk truth \
@@ -644,6 +648,9 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         );
     }
 
+    if report.tree_walks == 0 {
+        report.violations.push("VACUOUS: no index tree's structure was walked".into());
+    }
     for cell in 0..usize::from(scenario.cells) {
         let ks = node.plane(cell).keyspace();
         for &(id, ..) in INDEXES {

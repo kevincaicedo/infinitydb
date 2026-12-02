@@ -25,8 +25,8 @@
 use inf_alloc::REGION_PAGE_BYTES;
 use inf_log::{FsyncClass, NsId};
 use inf_store::{
-    AddressSpaceConfig, DemotionConfig, KeyHasher, Keyspace, LogicalAddr, MAX_KEY_LEN, NsError,
-    NsMode, NsSpec, OpError, StoreConfig, TierSpec, TieredTable,
+    AddressSpaceConfig, DemotionConfig, InstanceIssuer, KeyHasher, Keyspace, LogicalAddr,
+    MAX_KEY_LEN, NsError, NsMode, NsSpec, OpError, StoreConfig, TierSpec, TieredTable,
 };
 
 /// An 8 MiB ring: `MEM-BUDGET 4mb` + the 1 MiB default slice, the
@@ -46,6 +46,7 @@ fn eight_mib_ring() -> TieredTable {
         64,
         KeyHasher::default(),
         &census,
+        &mut InstanceIssuer::new(),
     )
     .expect("ring")
 }

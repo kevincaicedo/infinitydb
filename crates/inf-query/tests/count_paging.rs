@@ -25,7 +25,7 @@ use proptest::prelude::*;
 
 use inf_store::{
     AliasView, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, IndexTree,
-    NsId, PkRef, index_key_encode,
+    InstanceIssuer, NsId, PkRef, index_key_encode,
 };
 
 struct OneIndex {
@@ -141,7 +141,7 @@ fn run_page(
 #[test]
 fn count_pages_sum_to_truth_under_mutation() {
     let catalog = catalog("$.price", IndexKeyType::I64);
-    let mut tree = IndexTree::for_tests(IndexKeyType::I64);
+    let mut tree = IndexTree::for_tests(IndexKeyType::I64, InstanceIssuer::new().mint());
     let mut docs = Docs { docs: HashMap::new() };
     // Stable docs: prices 0..100, flag alternates — the residual keeps
     // the even pks. In-range stable matches: price in [10, 60) & flag.
@@ -203,7 +203,7 @@ fn count_pages_sum_to_truth_under_mutation() {
 #[test]
 fn resume_is_exact_mid_key() {
     let catalog = catalog("$.tags[*]", IndexKeyType::I64);
-    let mut tree = IndexTree::for_tests(IndexKeyType::I64);
+    let mut tree = IndexTree::for_tests(IndexKeyType::I64, InstanceIssuer::new().mint());
     let mut docs = Docs { docs: HashMap::new() };
     // Ten docs share the indexed value 7 (plus neighbors on both sides
     // that the equality range must exclude).
@@ -241,7 +241,7 @@ fn resume_is_exact_mid_key() {
 #[test]
 fn limit_caps_the_total_across_pages() {
     let catalog = catalog("$.price", IndexKeyType::I64);
-    let mut tree = IndexTree::for_tests(IndexKeyType::I64);
+    let mut tree = IndexTree::for_tests(IndexKeyType::I64, InstanceIssuer::new().mint());
     let mut docs = Docs { docs: HashMap::new() };
     for pk in 0..20u64 {
         docs.insert(&mut tree, pk, pk as i64, true);
@@ -272,7 +272,7 @@ fn limit_caps_the_total_across_pages() {
 #[test]
 fn suspension_resumes_without_loss() {
     let catalog = catalog("$.price", IndexKeyType::I64);
-    let mut tree = IndexTree::for_tests(IndexKeyType::I64);
+    let mut tree = IndexTree::for_tests(IndexKeyType::I64, InstanceIssuer::new().mint());
     let mut docs = Docs { docs: HashMap::new() };
     for pk in 0..10u64 {
         docs.insert(&mut tree, pk, pk as i64, true);
@@ -303,7 +303,7 @@ fn suspension_resumes_without_loss() {
 #[test]
 fn match_reports_beyond_the_scanned_count_are_dropped() {
     let catalog = catalog("$.price", IndexKeyType::I64);
-    let mut tree = IndexTree::for_tests(IndexKeyType::I64);
+    let mut tree = IndexTree::for_tests(IndexKeyType::I64, InstanceIssuer::new().mint());
     let mut docs = Docs { docs: HashMap::new() };
     for pk in 0..4u64 {
         docs.insert(&mut tree, pk, pk as i64, true);
@@ -350,7 +350,7 @@ fn match_reports_beyond_the_scanned_count_are_dropped() {
 #[test]
 fn scan_budget_edges_are_exact() {
     let catalog = catalog("$.price", IndexKeyType::I64);
-    let mut tree = IndexTree::for_tests(IndexKeyType::I64);
+    let mut tree = IndexTree::for_tests(IndexKeyType::I64, InstanceIssuer::new().mint());
     let mut docs = Docs { docs: HashMap::new() };
     for pk in 0..3u64 {
         docs.insert(&mut tree, pk, pk as i64, true);
@@ -377,7 +377,7 @@ fn scan_budget_edges_are_exact() {
 #[test]
 fn resume_below_the_lower_edge_serves_nothing_out_of_range() {
     let catalog = catalog("$.price", IndexKeyType::I64);
-    let mut tree = IndexTree::for_tests(IndexKeyType::I64);
+    let mut tree = IndexTree::for_tests(IndexKeyType::I64, InstanceIssuer::new().mint());
     let mut docs = Docs { docs: HashMap::new() };
     for pk in 0..1200u64 {
         docs.insert(&mut tree, pk, pk as i64, true);
@@ -418,7 +418,7 @@ proptest! {
         hi in edge_strategy(),
         resume in prop::option::of((-24i64..24, 0u64..6)),
     ) {
-        let mut tree = IndexTree::for_tests(IndexKeyType::I64);
+        let mut tree = IndexTree::for_tests(IndexKeyType::I64, InstanceIssuer::new().mint());
         for &(v, pk) in &entries {
             prop_assert!(tree.insert(&i64_key(v), pk_ref(pk)).expect("capacity"));
         }
@@ -449,7 +449,7 @@ proptest! {
 // program's edges already obey (`Fixed8` = 8 bytes, `Utf8` = 1..=cap).
 #[test]
 fn a_mis_sized_resume_key_is_a_typed_error_not_a_panic() {
-    let mut tree = IndexTree::for_tests(IndexKeyType::I64);
+    let mut tree = IndexTree::for_tests(IndexKeyType::I64, InstanceIssuer::new().mint());
     for pk in 0..64u64 {
         assert!(tree.insert(&i64_key(pk as i64), pk_ref(pk)).expect("capacity"));
     }
@@ -462,7 +462,7 @@ fn a_mis_sized_resume_key_is_a_typed_error_not_a_panic() {
     }
     // The Utf8 rule is the edge rule: empty and over-cap refused, the
     // cap itself accepted.
-    let utf8 = IndexTree::for_tests(IndexKeyType::Utf8);
+    let utf8 = IndexTree::for_tests(IndexKeyType::Utf8, InstanceIssuer::new().mint());
     for (len, ok) in [(0usize, false), (1, true), (1024, true), (1025, false)] {
         let forged = PageResume { key: vec![b'x'; len], entry_ref: pk_ref(0) };
         let built = RangePager::new(&lo, &hi, Some(&forged), IndexKeyType::Utf8, 8, None);

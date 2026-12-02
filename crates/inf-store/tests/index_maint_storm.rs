@@ -35,7 +35,7 @@ use inf_store::NoSpill;
 use inf_store::{
     CellStore, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf, IndexKeyType,
     IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor, PressureConfig, SetOptions,
-    StoreConfig, index_key_encode,
+    StoreConfig, TrimAllowance, index_key_encode,
 };
 
 // ---- deterministic driver ---------------------------------------------------
@@ -402,7 +402,7 @@ fn eviction_churn_holds_equivalence() {
         samples: 5,
     });
     for round in 0..40 {
-        ks.evict_tick(now, EvictBudget { max_evictions: 32 });
+        ks.evict_tick(now, EvictBudget { max_evictions: 32 }, &mut TrimAllowance::tick());
         now.0 += 1_000_000;
         assert_equivalence(&mut ks, ns, now, &format!("evict round {round}"));
     }
@@ -466,7 +466,7 @@ fn flush_truncates_trees_but_keeps_declarations() {
     for _ in 0..100 {
         storm_step(&mut ks, ns, &mut rng, &mut now);
     }
-    ks.db_mut(0).flush(now);
+    ks.flush_ns(ns, now);
     for &(id, ..) in INDEXES {
         assert!(tree_entries(&ks, ns, IndexId(id)).is_empty(), "index {id} truncated");
     }

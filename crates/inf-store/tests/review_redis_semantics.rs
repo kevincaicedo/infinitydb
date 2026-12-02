@@ -8,14 +8,14 @@
 //! The oracle was established by byte-diffing a live `redis-server 8.0.5`.
 
 use inf_foundation::time::Nanos;
-use inf_store::{CellStore, SetOptions, StoreConfig};
+use inf_store::{CellStore, InstanceIssuer, SetOptions, StoreConfig};
 
 fn now() -> Nanos {
     Nanos(1_000_000)
 }
 
 fn store_with(value: &[u8]) -> CellStore {
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
     store.set(b"s", value, SetOptions::default(), now()).expect("set");
     store
 }

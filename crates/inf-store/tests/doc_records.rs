@@ -12,9 +12,9 @@ use inf_doc::path::compile;
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_store::InternalDeadline::At;
 use inf_store::{
-    CellStore, CopyResult, EvictionPolicy, ExpireCond, ExpiryBudget, JsonScalarPatch,
-    JsonSetOptions, JsonSetOutcome, Keyspace, OpError, SetCond, SetExpire, SetOptions, StoreConfig,
-    TypeTag,
+    CellStore, CopyResult, EvictionPolicy, ExpireCond, ExpiryBudget, InstanceIssuer,
+    JsonScalarPatch, JsonSetOptions, JsonSetOutcome, Keyspace, OpError, SetCond, SetExpire,
+    SetOptions, StoreConfig, TypeTag,
 };
 
 use inf_foundation::time::Nanos;
@@ -25,7 +25,7 @@ fn now() -> Nanos {
 }
 
 fn store() -> CellStore {
-    CellStore::new(StoreConfig::default())
+    CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new())
 }
 
 /// ADR-0046: ingest tree residency is config-opt-in (the default is tape
@@ -36,7 +36,7 @@ fn tree_config() -> StoreConfig {
 }
 
 fn tree_store() -> CellStore {
-    CellStore::new(tree_config())
+    CellStore::new(tree_config(), &mut InstanceIssuer::new())
 }
 
 /// A document whose idoc size lands in the requested placement tier:
@@ -285,7 +285,7 @@ fn same_width_scalar_lane_patches_every_storage_form_once() {
         StoreConfig { doc_morph_bytes_min: 0, ..Default::default() },
     ];
     for cfg in configs {
-        let mut store = CellStore::new(cfg);
+        let mut store = CellStore::new(cfg, &mut InstanceIssuer::new());
         set(&mut store, b"doc", &before);
         let verdict = store
             .json_patch_scalar(b"doc", &number_path, &ApplyOp::NumIncrBy(Number::I64(2)), now())
@@ -313,7 +313,7 @@ fn scalar_lane_falls_back_before_width_change_or_error() {
     for cfg in
         [StoreConfig::default(), StoreConfig { doc_morph_bytes_min: 0, ..Default::default() }]
     {
-        let mut store = CellStore::new(cfg);
+        let mut store = CellStore::new(cfg, &mut InstanceIssuer::new());
         set(&mut store, b"doc", &idoc);
         let before_domain = store.doc_domain();
         let verdict = store
@@ -377,7 +377,8 @@ fn wrong_type_is_refused_in_both_directions() {
 fn every_free_site_releases_the_payload() {
     let base = tree_config();
     // DEL, across all tiers.
-    let mut s = CellStore::new(base);
+    let mut issuer = InstanceIssuer::new();
+    let mut s = CellStore::new(base, &mut issuer);
     for (key, doc) in
         [(b"a".as_slice(), doc_of_size(100)), (b"b", doc_of_size(1024)), (b"c", tree_doc())]
     {
@@ -450,7 +451,7 @@ fn every_free_site_releases_the_payload() {
     // FLUSH.
     set(&mut s, b"f1", &doc_of_size(1024));
     set(&mut s, b"f2", &tree_doc());
-    s.flush(now());
+    s.flush(now(), &mut issuer);
     assert_eq!(s.doc_domain(), inf_store::DocDomain::default(), "flush drains the domain");
     assert_eq!(s.doc_live_bytes(), 0);
 }
@@ -539,7 +540,7 @@ fn ingest_failure_aborts_leak_free_and_keeps_the_old_record() {
         doc_arena: ArenaConfig { chunk_size: 64 << 10, max_resident: Some(64 << 10) },
         ..StoreConfig::default()
     };
-    let mut s = CellStore::new(cfg);
+    let mut s = CellStore::new(cfg, &mut InstanceIssuer::new());
     let small = doc_of_size(600); // blob tier, fits the budget
     set(&mut s, b"k", &small);
     // Blob-tier exhaustion: fill the budget with blobs until one refuses.
