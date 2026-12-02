@@ -2208,6 +2208,8 @@ mod tests {
         }
         assert_eq!(geometry.capacity(64), 255 * 8 * 4_096, "eight of each smaller size");
         assert_eq!(geometry.capacity(HEAP_CHUNKS_MAX), bytes);
+        // inf-bench's index memory reader holds this figure: a capacity row's.
+        assert_eq!(bytes, 4_236_214_272, "the heap's addresses");
     }
 
     /// A chunk's header is inline in its page: 40 B of it.

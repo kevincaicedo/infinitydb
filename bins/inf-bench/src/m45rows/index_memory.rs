@@ -2,9 +2,10 @@
 //! total bytes less the key's own, at every key shape the gate binds. The
 //! `ordered_memory` bench fills a tree a shape and prints what it holds
 //! beside what a counting allocator saw it keep; this reads that log. A
-//! row that holds fewer entries than the gate's count and did not end at
-//! the heap's refusal, or whose two counts differ, is no measurement: its
-//! gate stays unmeasured, which refuses the report.
+//! row that holds fewer entries than the gate's count, unless its gate is a
+//! capacity row and the heap refused it with its addresses held, or whose
+//! two counts differ, is no measurement: its gate stays unmeasured, which
+//! refuses the report.
 
 use std::collections::BTreeMap;
 
@@ -17,11 +18,29 @@ const ENTRIES: u64 = 10_000_000;
 /// The gate sources this row owns.
 const SOURCE_PREFIX: &str = "idxmem:";
 
+/// What a gate's unit says when its keys are too long for `ENTRIES`.
+const CAPACITY_UNIT: &str = "the heap's capacity";
+
+/// The largest heap chunk, in bytes (`inf-store`'s `HEAP_CHUNK_BYTES_MAX`).
+const HEAP_CHUNK_BYTES: u64 = 1 << 20;
+
+/// The bytes the suffix heap's addresses name, about 3.94 GiB: eight chunks
+/// a size from 4 KiB doubling to 1 MiB, then 1 MiB chunks to 4,096
+/// (`inf-store`'s limits; its heap test pins this figure).
+const HEAP_ADDRESSED_BYTES: u64 = 8 * 4_096 * 255 + (4_096 - 64) * HEAP_CHUNK_BYTES;
+
+/// What a capacity row may hold short of those addresses: the frontier's
+/// chunk, and the 1/512 of its values a documents row's refill gives back
+/// so that each value keeps all its documents (`ordered_memory`'s `var_row`).
+const HEAP_SHORT_MAX: u64 = HEAP_CHUNK_BYTES + HEAP_ADDRESSED_BYTES / 512;
+
 /// One `row=memory` line.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct MemoryRow {
     entries: u64,
     heap_full: bool,
+    /// The heap's bytes an entry.
+    heap: f64,
     overhead: f64,
     total: f64,
     memory_bytes: u64,
@@ -29,12 +48,15 @@ struct MemoryRow {
 }
 
 impl MemoryRow {
-    /// Why the line is no measurement of its row.
-    fn refusal(&self) -> Option<String> {
-        let short = self.entries < ENTRIES && !self.heap_full;
+    /// Why the line is no measurement of its row; `capacity` when its gate
+    /// binds at the heap's capacity.
+    fn refusal(&self, capacity: bool) -> Option<String> {
+        let held = self.heap * self.entries as f64;
+        let addressed = held >= (HEAP_ADDRESSED_BYTES - HEAP_SHORT_MAX) as f64;
+        let short = self.entries < ENTRIES && !(capacity && self.heap_full && addressed);
         if short || self.entries == 0 {
             return Some(format!(
-                "{} entries, under {ENTRIES}, and the heap not full",
+                "{} entries, under {ENTRIES}, and no capacity row whose heap holds its addresses",
                 self.entries
             ));
         }
@@ -57,6 +79,7 @@ fn parse_row(line: &str) -> Result<Option<(String, MemoryRow)>, String> {
     let row = MemoryRow {
         entries: count("entries")?,
         heap_full: text("ended")? == "heap_full",
+        heap: real("heap")?,
         overhead: real("overhead")?,
         total: real("total")?,
         memory_bytes: count("memory_bytes")?,
@@ -96,7 +119,7 @@ fn bind(log: &str, base: Option<&str>, gates: &[Gate], m: &mut Measurements) -> 
             "{id}: overhead {:.2} B, total {:.2} B, {} entries ({beside})\n",
             row.overhead, row.total, row.entries
         ));
-        match row.refusal() {
+        match row.refusal(gate.unit.contains(CAPACITY_UNIT)) {
             Some(reason) => m.note(format!("{}: not measured: {reason}", gate.id)),
             None => m.set(gate.source.clone(), row.overhead),
         }
@@ -133,9 +156,14 @@ mod tests {
     }
 
     fn line(id: &str, entries: u64, ended: &str, overhead: f64, counted: u64) -> String {
+        held(id, entries, ended, 1.0, overhead, counted)
+    }
+
+    /// A line whose heap holds `heap` B an entry.
+    fn held(id: &str, entries: u64, ended: &str, heap: f64, overhead: f64, counted: u64) -> String {
         format!(
-            "row=memory id={id} fanout=32 entries={entries} ended={ended} leaf=1 internal=1 heap=1 \
-             slack=1 total=90.0 key=56.0 overhead={overhead:.4} memory_bytes=900 \
+            "row=memory id={id} fanout=32 entries={entries} ended={ended} leaf=1 internal=1 \
+             heap={heap:.4} slack=1 total=90.0 key=56.0 overhead={overhead:.4} memory_bytes=900 \
              counted_bytes={counted}\n"
         )
     }
@@ -158,6 +186,8 @@ mod tests {
         let gates = gates();
         let gated = gates.iter().filter(|gate| !gate.informational).count();
         assert_eq!((gated, gates.len()), (28, 32), "the shapes, and four reported beside them");
+        let capacity = gates.iter().filter(|gate| gate.unit.contains(CAPACITY_UNIT)).count();
+        assert_eq!(capacity, 11, "the rows whose keys the heap holds fewer than 10M of");
         for gate in &gates {
             assert!(gate.passes(40.0) && !gate.passes(40.0001), "{}: 40 B", gate.id);
             assert_eq!(gate.tier, "any", "{}: a count has no box", gate.id);
@@ -187,8 +217,17 @@ mod tests {
         };
         assert_eq!(read(line("len73", ENTRIES, "n", 33.0, 900)), Some(33.0));
         assert_eq!(read(line("len73", ENTRIES - 1, "n", 33.0, 900)), None, "short of its count");
-        assert_eq!(read(line("len73", 4_200_000, "heap_full", 33.0, 900)), Some(33.0));
+        assert_eq!(read(line("len73", 4_200_000, "heap_full", 33.0, 900)), None, "no capacity row");
         assert_eq!(read(line("len73", 0, "heap_full", 33.0, 900)), None, "nothing held");
+        let long = |entries: u64, ended: &str, heap: f64| {
+            let m = bound(&held("len1017", entries, ended, heap, 33.0, 900)).expect("a log");
+            m.measured("idxmem:len1017")
+        };
+        let at = (HEAP_ADDRESSED_BYTES - HEAP_SHORT_MAX) as f64 / 1e6;
+        assert_eq!(long(1_000_000, "heap_full", at + 1e-4), Some(33.0), "the heap held");
+        assert_eq!(long(1_000_000, "heap_full", at - 0.01), None, "the heap short of it");
+        assert_eq!(long(1_000_000, "n", at + 1e-4), None, "short of its count, not refused");
+        assert_eq!(HEAP_ADDRESSED_BYTES, 4_236_214_272, "about 3.94 GiB, record §5");
         assert_eq!(read(line("len73", ENTRIES, "n", 33.0, 901)), None, "the counts differ");
         assert_eq!(read(String::new()), None, "no row");
     }
