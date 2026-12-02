@@ -765,6 +765,20 @@ fn the_hint_follows_a_records_rank() {
     assert_eq!(rig.book.hint(usize::MAX), 0);
 }
 
+/// A boot section in any order seeds the book in id order: a slot is a
+/// rank by id, so an unsorted seed would put each hint in another's slot.
+#[test]
+fn a_seed_is_in_id_order_whatever_the_payloads() {
+    let ready =
+        |id: u32| Rec { id, generation: u64::from(id), ns: DB, name: 0, state: IndexState::Ready };
+    let declared = Rec { id: 2, generation: 2, ns: DB, name: 1, state: IndexState::Declared };
+    let entries = vec![spec(Rec { name: 2, ..ready(3) }), spec(declared), spec(ready(1))];
+    let book = IndexBook::seed(&IndexCatalog { next_id: 4, next_generation: 4, entries });
+    let ids: Vec<u32> = recs(book.section()).iter().map(|r| r.id).collect();
+    assert_eq!(ids, [1, 2, 3], "writer.hint_derived: the seed's order");
+    assert_eq!([book.hint(0), book.hint(1), book.hint(2)], [1, 0, 3], "writer.hint_derived");
+}
+
 /// The last id and the last generation are issued once, and the payload
 /// that names them decodes; past them every `Create` and `Rebuild` refuses.
 #[test]
