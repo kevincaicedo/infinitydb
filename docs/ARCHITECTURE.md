@@ -701,11 +701,20 @@ The registry is the source of truth for its 91 commands: routing reads the
 key specification to find the owner, the executor reads the flags, `COMMAND`
 renders the table, and the compatibility matrix is generated from it.
 
-Execution follows one order for every registry command: look up, reject
-internal commands from clients, check arity, check the namespace is
-available, apply the out-of-memory check to `DENYOOM` commands, apply the
-RESP2 subscriber restriction, then execute against the selected store.
-Writes then refresh the cell's memory-pressure flag.
+The registry's lanes do not share one order yet. `execute`, where a registry
+command runs (inline, or at its owner cell), looks it up, rejects internal
+commands from clients, checks arity, checks the namespace is available,
+applies the out-of-memory check to `DENYOOM` commands, then the RESP2
+subscriber restriction, and executes against the selected store; writes then
+refresh the cell's memory-pressure flag. Before that, the parse step refuses
+every client command not flagged `LOADING` while the node loads, ahead of the
+internal fence and the arity; no other lane checks loading. A command
+deferred to the pump is checked at its origin for the internal fence, then,
+when its arity holds, for the unavailable namespace and the subscriber
+restriction, before it is routed; arity and `DENYOOM` are answered where it
+executes, so on that path the subscriber restriction comes before the
+out-of-memory check. These differences are a deviation that expires when the
+91 commands migrate to the table and take its one order (ADR-0143 A1.5).
 
 **The command table.** A new command is a row of the command table
 (`inf-wire`'s `command/table.rs`), never a registry row: the registry is
