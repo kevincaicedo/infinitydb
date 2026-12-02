@@ -257,7 +257,8 @@ fn ddl_gauge_lines(text: &mut String, node: &NodeInfo) {
     let t = g.tombstones();
     let (busy, limit) = g.refused_capacity();
     let (tiered_busy, tiered_limit) = g.tiered_refused();
-    let values = [
+    // One value a field, by type: a field without its value does not compile.
+    let values: [u64; DDL_GAUGE_FIELDS.len()] = [
         u64::from(t.live),
         u64::from(t.ready),
         u64::from(t.paceable),
