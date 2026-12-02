@@ -42,9 +42,9 @@
 # renames `inf_wire`; a `type` alias of an id enum; `Self::` in an `impl` of
 # one: each hides a path or a call from every shape.
 # The build refuses an `as` cast of a `TableId` or `SubId` (each has an
-# uninhabited variant), `RowIndex::find` outside inf-wire in a shipped build
-# (crate-private but under `test` or `fuzzing`), and a catch-all arm, `_` or a
-# binding, over a visible variant of an id enum (clippy's
+# uninhabited variant), `RowIndex::find` outside the table's module in a
+# shipped build (private, `pub` under `test` or `fuzzing`), and a catch-all
+# arm, `_` or a binding, over a visible variant of an id enum (clippy's
 # `wildcard_enum_match_arm`, denied outside tests in inf-wire and inf-server).
 # A site is counted in the function that holds it (`mod::Type::fn`, or the
 # `const`/`static` item, or `<module>`); one outside any function or item (a
@@ -114,7 +114,7 @@
 #   bound with no type written (an untyped `let` or closure argument, a
 #   pattern's binding) or of a field;
 # - a third fork that calls an entry point's own function from a new site,
-#   or one inside inf-wire that calls `RowIndex::find`;
+#   or one inside the table's module that calls `RowIndex::find`;
 # - `lookup` or `resolve` re-exported and called through `crate::` from
 #   another file, or through a dependency renamed in a manifest
 #   (`package = "inf-wire"`).

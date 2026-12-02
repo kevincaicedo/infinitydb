@@ -395,14 +395,14 @@ impl<const BUCKETS: usize> RowIndex<BUCKETS> {
     }
 
     /// The row whose name equals `name` under ASCII case folding of letters.
-    /// Crate-private in a shipped build: other crates reach a table name
-    /// through [`resolve_name`] alone, whose calls the command-predicate
-    /// gate holds to the fork's two sites (ADR-0143 A1.4). A test or a fuzz
-    /// target judges its own fixture index with it.
+    /// Private to the table's module in a shipped build: all other code
+    /// reaches a table name through [`resolve_name`] alone, whose calls the
+    /// command-predicate gate holds to the fork's two sites (ADR-0143 A1.4).
+    /// A test or a fuzz target judges its own fixture index with it.
     #[cfg(not(any(test, fuzzing)))]
     #[inline]
     #[must_use]
-    pub(crate) fn find(&self, name: &[u8]) -> Option<&'static CommandRow> {
+    fn find(&self, name: &[u8]) -> Option<&'static CommandRow> {
         self.probe(name)
     }
 
