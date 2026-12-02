@@ -40,8 +40,11 @@ use crate::durable::{
 };
 use crate::net::Plant;
 
-/// The index of the trim leg: db 0's, a memory database, so a flush reaches it.
+/// The index of the trim and census legs: db 0's, a memory database, so a
+/// flush reaches it.
 const TRIM_INDEX: IndexId = IndexId(3);
+/// [`TRIM_INDEX`]'s path: every string of a document's `t` array.
+const TRIM_PATH: &str = "$.t[*]";
 
 /// The two declarations under test: a numeric chain and a string chain
 /// (the `[*]` multi-match class is store-level-proven in
@@ -185,7 +188,9 @@ pub(crate) fn cell_truth(
     now: Nanos,
 ) -> BTreeSet<(Vec<u8>, u64)> {
     let mut out = BTreeSet::new();
-    let Some(store) = ks.ns_store(ns) else { return out };
+    // A numbered database's store is not a named namespace's.
+    let numbered = || usize::try_from(ns.0).ok().and_then(|db| ks.db(db));
+    let Some(store) = ks.ns_store(ns).or_else(numbered) else { return out };
     let mut buf = IndexKeyBuf::new();
     let mut cursor = 0u64;
     loop {
@@ -483,7 +488,7 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
         generation: u64::from(TRIM_INDEX.0),
         ns: NsId(0),
         name: b"trim".to_vec(),
-        program: compile(b"$.t[*]").expect("valid index path").as_bytes().to_vec(),
+        program: compile(TRIM_PATH.as_bytes()).expect("valid index path").as_bytes().to_vec(),
         key_type: IndexKeyType::Utf8,
         state: IndexState::Declared,
     });
@@ -634,6 +639,7 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
             }
         }
         alias_leg(scenario, &mut node, &mut rng, &clock, &disk, ns, &mut report);
+        census_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
         trim_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
         for cell in 0..usize::from(scenario.cells) {
             let ks = node.plane(cell).keyspace();
@@ -690,9 +696,8 @@ fn trim_leg(
         }
         ok
     };
-    // 48 documents of 100 entries of 40 bytes. Each is written from a cell
-    // that does not own it: a cell's own numbered-db write takes the inline
-    // lane, where no index bracket runs.
+    // 48 documents of 100 entries of 40 bytes, each written from a cell that
+    // does not own it.
     let router = SlotRouter::new_contiguous(scenario.cells);
     for key in 0..48u32 {
         let entry = |n: u32| format!("\"{:040}\"", key * 100 + n);
@@ -736,6 +741,196 @@ fn trim_leg(
         let ks = node.plane(cell).keyspace();
         report.tree_walks +=
             walk_tree(&ks, cell, NsId(0), TRIM_INDEX, "trim leg", &mut report.violations);
+    }
+}
+
+/// A numbered-db write entry (ADR-0139 A1.1 row 3).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Entry {
+    /// The key's own cell executes the command as it parses it.
+    Inline,
+    /// The key's own cell stages the command and executes it with its batch.
+    ParseStage,
+    /// Another cell forwards the command; the owner runs its owned funnel.
+    Owned,
+}
+
+impl Entry {
+    fn name(self) -> &'static str {
+        match self {
+            Entry::Inline => "inline",
+            Entry::ParseStage => "parse-stage",
+            Entry::Owned => "owned",
+        }
+    }
+}
+
+/// A key cell 0 owns, named for its entry and role.
+fn census_key(router: &SlotRouter, entry: Entry, role: &str) -> Vec<u8> {
+    (0u32..)
+        .map(|n| format!("census:{}:{role}:{n}", entry.name()).into_bytes())
+        .find(|key| router.is_local(key, CellId(0)))
+        .expect("cell 0 owns some key")
+}
+
+/// Every cell's db-0 tree against its from-scratch truth, after `context`.
+/// Answers the truth's size on cell 0.
+fn db0_against_truth(
+    node: &Node,
+    cells: u16,
+    now: Nanos,
+    context: &str,
+    report: &mut BackfillReport,
+) -> usize {
+    let program = compile(TRIM_PATH.as_bytes()).expect("valid index path");
+    let mut owner_truth = 0;
+    for cell in 0..usize::from(cells) {
+        let ks = node.plane(cell).keyspace();
+        let truth = cell_truth(&ks, NsId(0), &program, IndexKeyType::Utf8, now);
+        let tree = cell_tree(&ks, NsId(0), TRIM_INDEX);
+        if tree != truth {
+            report.violations.push(format!(
+                "census leg: {context}: cell {cell} tree ≠ truth ({} missing, {} stale)",
+                truth.difference(&tree).count(),
+                tree.difference(&truth).count()
+            ));
+        }
+        report.tree_walks +=
+            walk_tree(&ks, cell, NsId(0), TRIM_INDEX, "census leg", &mut report.violations);
+        if cell == 0 {
+            owner_truth = truth.len();
+        }
+    }
+    owner_truth
+}
+
+/// The entry census (ADR-0185 D2 row W1.6.1; ADR-0139 A1.1 row 3), through
+/// the wire on the converged fleet: on db 0's index and keys cell 0 owns, a
+/// `JSON.SET`, a `SET` over a document and a `DEL` through each numbered-db
+/// write entry: cell 0's own client inline and through the parse stage, and
+/// cell 1's client through cell 0's owned funnel. The documents the `SET`
+/// and the `DEL` replace are written first, from cell 1. After each entry's
+/// commands every cell's tree must equal its from-scratch truth. The leg
+/// asserts its own engagement: the parse stage ran exactly its entry's three
+/// commands, and each entry's commands left cell 0's truth two entries larger
+/// than before its setup (the new document's two, the replaced ones gone).
+fn census_leg(
+    scenario: &BackfillScenario,
+    node: &mut Node,
+    rng: &mut SplitMix64,
+    clock: &Rc<VirtualClock>,
+    disk: &SimDisk,
+    report: &mut BackfillReport,
+) {
+    // A walk still running would index what an entry left out.
+    let walked = |node: &Node| {
+        (0..usize::from(scenario.cells)).all(|cell| {
+            let ks = node.plane(cell).keyspace();
+            ks.idx_registry().cell_state(TRIM_INDEX) == Some(IndexState::Ready)
+        })
+    };
+    for _ in 0..400_000u64 {
+        if walked(node) {
+            break;
+        }
+        if node.step(rng, clock, disk, scenario.step_ns_max).is_err() {
+            report.violations.push("census leg: a step failed".into());
+            return;
+        }
+        report.scheduler_steps += 1;
+    }
+    if !walked(node) {
+        report.violations.push("census leg: db 0's index never finished its walk".into());
+        return;
+    }
+    let mut census = Census {
+        router: SlotRouter::new_contiguous(scenario.cells),
+        clients: [0, 1].map(|cell| MiniClient::connect(node, cell)),
+        rng,
+        clock,
+        disk,
+        step_ns_max: scenario.step_ns_max,
+    };
+    let mut before = db0_against_truth(node, scenario.cells, clock.now(), "before", report);
+    for entry in [Entry::Inline, Entry::ParseStage, Entry::Owned] {
+        let Some(staged) = census.entry(node, entry, report) else { return };
+        let name = entry.name();
+        let expected = if entry == Entry::ParseStage { 3 } else { 0 };
+        if staged != expected {
+            report.violations.push(format!(
+                "census leg VACUOUS: {name} entry: the parse stage ran {staged} commands, \
+                 not {expected}"
+            ));
+        }
+        let context = format!("{name}-entry");
+        let after = db0_against_truth(node, scenario.cells, clock.now(), &context, report);
+        if after != before + 2 {
+            report.violations.push(format!(
+                "census leg VACUOUS: {name} entry: cell 0's truth went from {before} to {after} \
+                 entries, not two more"
+            ));
+        }
+        before = after;
+    }
+}
+
+/// The census leg's driver: its two clients, cell 0's and cell 1's.
+struct Census<'a> {
+    router: SlotRouter,
+    clients: [MiniClient; 2],
+    rng: &'a mut SplitMix64,
+    clock: &'a Rc<VirtualClock>,
+    disk: &'a SimDisk,
+    step_ns_max: u64,
+}
+
+impl Census<'_> {
+    /// `argv` from cell `from`'s client; `false` with a violation unless it
+    /// answered without an error.
+    fn send(
+        &mut self,
+        node: &mut Node,
+        report: &mut BackfillReport,
+        from: usize,
+        argv: &[&[u8]],
+    ) -> bool {
+        let reply =
+            self.clients[from].call(node, self.rng, self.clock, self.disk, self.step_ns_max, argv);
+        let ok = matches!(&reply, Ok(Some(reply)) if reply.first() != Some(&b'-'));
+        if !ok {
+            report.violations.push(format!("census leg: {:?} answered {reply:?}", argv[0]));
+        }
+        ok
+    }
+
+    /// One entry's setup and its three commands; answers the commands cell
+    /// 0's parse stage ran, `None` when a command was refused.
+    fn entry(&mut self, node: &mut Node, entry: Entry, report: &mut BackfillReport) -> Option<u64> {
+        let name = entry.name();
+        let [set, over, del] =
+            ["set", "over", "del"].map(|role| census_key(&self.router, entry, role));
+        for (key, role) in [(&over, "over"), (&del, "del")] {
+            let doc = format!("{{\"t\":[\"{name}-{role}\"]}}");
+            if !self.send(node, report, 1, &[b"JSON.SET", key, b"$", doc.as_bytes()]) {
+                return None;
+            }
+        }
+        let from = if entry == Entry::Owned { 1 } else { 0 };
+        node.plane_mut(0).set_parse_batch_prefetch(entry == Entry::ParseStage);
+        let staged_before = node.plane(0).parse_stage_commands();
+        let doc = format!("{{\"t\":[\"{name}-set-a\",\"{name}-set-b\"]}}");
+        let script: [&[&[u8]]; 3] = [
+            &[b"JSON.SET", &set, b"$", doc.as_bytes()],
+            &[b"SET", &over, b"plain"],
+            &[b"DEL", &del],
+        ];
+        let mut answered = true;
+        for argv in script {
+            answered = answered && self.send(node, report, from, argv);
+        }
+        let staged = node.plane(0).parse_stage_commands() - staged_before;
+        node.plane_mut(0).set_parse_batch_prefetch(false);
+        answered.then_some(staged)
     }
 }
 

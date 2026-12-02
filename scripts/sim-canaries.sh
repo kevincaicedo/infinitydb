@@ -1460,6 +1460,10 @@ ordered_rows=(
   # counts it until then. Planted, the slot vacates first, and the stop passes with deltas in
   # flight.
   "inf_canary_draining_vacates_before_acks crate-test inf-server lib the_stop_waits_for_a_draining_slots_acks quiet-before-acks"
+  # Every numbered-db write entry opens the index bracket (ADR-0139 A1.1 row 3). Planted, the
+  # inline lane and the parse stage write unbracketed, and the census leg's tree misses the
+  # document the inline lane wrote and keeps the one its SET replaced.
+  "inf_canary_entry_skips_bracket m45-backfill inline-entry:"
   # The end of stream keeps the parser and answers what was read before it (ADR-0196 A1.1).
   # Planted, it closes the slot at once, and the half-closed client misses its replies: one row
   # with the last chunk and the FIN in one reap, one behind a held reply.

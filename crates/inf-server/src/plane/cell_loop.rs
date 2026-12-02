@@ -432,7 +432,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let now = self.shared.now.get();
         let scope = ExecScope::of(conn_cx);
         let reply = out.open();
-        execute(argv, &mut self.shared.store.borrow_mut(), conn_cx, now, reply);
+        let (db, proto) = (conn_cx.db, conn_cx.proto);
+        #[cfg(not(inf_canary_entry_skips_bracket))]
+        self.shared.with_index_bracket(db, &argv_slices, proto, &mut *reply, |reply| {
+            execute(argv, &mut self.shared.store.borrow_mut(), conn_cx, now, reply);
+        });
+        // Canary: the inline lane writes an indexed database unbracketed.
+        #[cfg(inf_canary_entry_skips_bracket)]
+        {
+            let _ = (db, proto);
+            execute(argv, &mut self.shared.store.borrow_mut(), conn_cx, now, reply);
+        }
         self.shared.observer.borrow_mut().on_execute(
             self.shared.cell,
             origin,

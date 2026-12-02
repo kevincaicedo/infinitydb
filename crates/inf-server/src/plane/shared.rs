@@ -8,9 +8,9 @@ use super::*;
 
 // ---- shared cell state (futures hold an Rc) -----------------------------------
 
-/// One armed maintenance bracket (M4.5-S04, ADR-0076 D3): the write-set
-/// keys plus the optional mutation path the prune consumes. The `NsId`
-/// variant carries the resolved numbered-db namespace.
+/// One armed maintenance bracket (ADR-0139 D3): the write-set keys plus
+/// the optional mutation path the prune consumes. The `NsId` variant
+/// carries the resolved numbered-db namespace.
 #[cfg(feature = "doc")]
 type ArmedDbBracket<'a> = (NsId, Vec<&'a [u8]>, Option<inf_doc::PathProgram>);
 #[cfg(feature = "doc")]
@@ -119,68 +119,72 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
                 self.node.doc_log_admission.set(None);
             }
         }
-        // Numbered-db maintenance bracket (M4.5-S04, ADR-0076 D3 row 3):
-        // every numbered-db write funnels through this function, so one
-        // attachment covers the mirror, the MSET legs, and the fabric
-        // apply structurally. Named-ns calls (`Some(ns)`) are bracketed
-        // at their two plane sites, where the commit half must follow
-        // effect staging. Zero-index namespaces pay one guard branch.
-        #[cfg(feature = "doc")]
-        let bracket: Option<ArmedDbBracket<'_>> = if ns.is_none() {
-            let target = NsId(u32::from(db));
-            if self.store.borrow().ns_indexed(target) {
-                match lookup(argv[0]) {
-                    // COPY is store-mini-bracketed (ADR-0076 D3): its
-                    // destination may live in another database.
-                    Some(meta)
-                        if meta.flags.contains(CmdFlags::WRITE) && meta.id != CommandId::Copy =>
-                    {
-                        let keys = extract_keys_slices(meta, argv);
-                        if keys.is_empty() {
-                            None
-                        } else {
-                            let path = self.json_mutation_path(meta.id, argv);
-                            Some((target, keys, path))
-                        }
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        #[cfg(feature = "doc")]
-        if let Some((target, keys, path)) = &bracket
-            && let Err(refusal) =
-                self.store.borrow_mut().idx_bracket_begin(*target, keys, path.as_ref())
-        {
-            // Typed refusal before anything changed (ADR-0072 D7.1).
-            RespWriter::new(out, proto).error(refusal.message());
-            self.node.doc_log_admission.set(None);
-            self.observer.borrow_mut().on_execute(
-                self.cell,
-                origin,
-                ExecScope::of(&cx),
-                argv,
-                out.bytes(),
-                now,
-            );
-            return false;
-        }
         let scope = ExecScope::of(&cx);
-        execute_slices(argv, &mut self.store.borrow_mut(), &mut cx, now, out);
-        #[cfg(feature = "doc")]
-        if let Some((target, keys, _)) = &bracket {
-            // Numbered dbs never stage — the commit half attaches at the
-            // same boundary with the staging call absent (ADR-0072 D3).
-            self.store.borrow_mut().idx_bracket_commit(*target, keys);
+        // Named-ns calls (`Some(ns)`) are bracketed at their two plane
+        // sites, where the commit half must follow effect staging.
+        match ns {
+            None => self.with_index_bracket(db, argv, proto, out, |out| {
+                execute_slices(argv, &mut self.store.borrow_mut(), &mut cx, now, out);
+            }),
+            Some(_) => execute_slices(argv, &mut self.store.borrow_mut(), &mut cx, now, out),
         }
         #[cfg(feature = "doc")]
         self.node.doc_log_admission.set(None);
         self.observer.borrow_mut().on_execute(self.cell, origin, scope, argv, out.bytes(), now);
         cx.close_requested.get()
+    }
+
+    /// Runs one numbered-db command inside its index bracket (ADR-0139
+    /// A1.1 row 3): the inline lane, the parse stage and the owned funnel
+    /// each call this, so no write entry of a numbered database reaches an
+    /// indexed store unbracketed. A database with no index pays one branch
+    /// (`ns_indexed`). A pre-half refusal answers in `out` and the body
+    /// never runs (ADR-0072 D7.1: nothing changed).
+    pub(super) fn with_index_bracket(
+        &self,
+        db: u16,
+        argv: &[&[u8]],
+        proto: Protocol,
+        out: &mut ReplyBuf,
+        body: impl FnOnce(&mut ReplyBuf),
+    ) {
+        #[cfg(feature = "doc")]
+        if let Some((target, keys, path)) = self.db_bracket(db, argv) {
+            let begun = self.store.borrow_mut().idx_bracket_begin(target, &keys, path.as_ref());
+            if let Err(refusal) = begun {
+                RespWriter::new(out, proto).error(refusal.message());
+                return;
+            }
+            body(out);
+            // Numbered dbs never stage: the commit half attaches at the
+            // same boundary with the staging call absent (ADR-0072 D3).
+            self.store.borrow_mut().idx_bracket_commit(target, &keys);
+            return;
+        }
+        #[cfg(not(feature = "doc"))]
+        let _ = (db, argv, proto);
+        body(out);
+    }
+
+    /// The bracket a numbered-db command opens: none on a database with no
+    /// index, for a command that writes no key, and for `COPY`, which the
+    /// store mini-brackets because its destination may be another database
+    /// (ADR-0139 D3).
+    #[cfg(feature = "doc")]
+    fn db_bracket<'a>(&self, db: u16, argv: &[&'a [u8]]) -> Option<ArmedDbBracket<'a>> {
+        let target = NsId(u32::from(db));
+        if !self.store.borrow().ns_indexed(target) {
+            return None;
+        }
+        let meta = lookup(argv[0])?;
+        if !meta.flags.contains(CmdFlags::WRITE) || meta.id == CommandId::Copy {
+            return None;
+        }
+        let keys = extract_keys_slices(meta, argv);
+        if keys.is_empty() {
+            return None;
+        }
+        Some((target, keys, self.json_mutation_path(meta.id, argv)))
     }
 
     /// The mutation's path program for the S04 static path-overlap prune

@@ -581,6 +581,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// prefetch), then executes the batch in parse order. Off by default
     /// until its binding A/B (`--parse-batch-prefetch`).
     parse_prefetch: Cell<bool>,
+    /// Commands the parse stage executed, cumulative per boot, population
+    /// this cell: the engagement count of a test that drives that entry.
+    parse_stage_commands: Cell<u64>,
     /// De-async dispatch (M2.5 Phase H, ADR-0030 D4): the pump tries a
     /// synchronous fast path per command (single-owner remote `Apply`,
     /// local mirror) before constructing the `dispatch_one` future.
@@ -1155,6 +1158,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 loading: Cell::new(false),
                 apply_prefetch: Cell::new(false),
                 parse_prefetch: Cell::new(false),
+                parse_stage_commands: Cell::new(0),
                 deasync_dispatch: Cell::new(false),
                 #[cfg(feature = "bench-diagnostics")]
                 blind_overwrite_ceiling: Cell::new(false),
@@ -2065,6 +2069,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// store lines, then executes in parse order.
     pub fn set_parse_batch_prefetch(&mut self, on: bool) {
         self.shared.parse_prefetch.set(on);
+    }
+
+    /// Commands this cell's parse stage executed since boot.
+    pub fn parse_stage_commands(&self) -> u64 {
+        self.shared.parse_stage_commands.get()
     }
 
     /// De-async dispatch (M2.5 Phase H, ADR-0030 D4 lever): the pump

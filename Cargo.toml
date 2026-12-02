@@ -160,6 +160,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_drop_closes_handles)',
     'cfg(inf_canary_due_covered_by_any_entry)',
     'cfg(inf_canary_due_outlives_coverage)',
+    'cfg(inf_canary_entry_skips_bracket)',
     'cfg(inf_canary_eof_closes_at_once)',
     'cfg(inf_canary_epoch_mark_class_blind)',
     'cfg(inf_canary_epoch_mark_class_per_seq)',

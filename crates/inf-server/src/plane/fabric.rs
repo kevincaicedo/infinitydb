@@ -483,7 +483,18 @@ pub(super) fn flush_parse_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
         // One reply per staged command, each opened at the stream's end, so
         // its start and outcome are its own (ADR-0190 A1.3).
         let reply = out.open();
-        execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);
+        shared.parse_stage_commands.set(shared.parse_stage_commands.get() + 1);
+        let (db, proto) = (conn_cx.db, conn_cx.proto);
+        #[cfg(not(inf_canary_entry_skips_bracket))]
+        shared.with_index_bracket(db, argv, proto, &mut *reply, |reply| {
+            execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);
+        });
+        // Canary: the parse stage writes an indexed database unbracketed.
+        #[cfg(inf_canary_entry_skips_bracket)]
+        {
+            let _ = (db, proto);
+            execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);
+        }
         shared.observer.borrow_mut().on_execute(
             shared.cell,
             origin,
