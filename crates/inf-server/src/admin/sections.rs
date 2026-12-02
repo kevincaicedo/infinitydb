@@ -229,6 +229,12 @@ fn memory_section(
     // used_memory and the namespace budgets — never a second ledger.
     push(text, &format!("used_memory_idx_tree:{}", g.idx_tree_bytes));
     push(text, &format!("used_memory_idx_slack:{}", g.idx_slack_bytes));
+    // The namespace section the catalog writer retains (ADR-0215 D3): node
+    // population whatever `memory_scope` says, one copy on the control
+    // thread, outside `used_memory` and every cell's fold.
+    let retained =
+        node.ddl_gauges.borrow().as_deref().map_or(0, |writer| writer.catalog_ns_retained_bytes());
+    push(text, &format!("used_memory_catalog_ns_retained:{retained}"));
     text.push_str("\r\n");
 }
 

@@ -1039,7 +1039,10 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
             + sum_field(&infos, "doc_scratch_bytes")
             + sum_field(&infos, "doc_path_cache_bytes")
             + sum_field(&infos, "wire_buffers_bytes")
-            + sum_field(&infos, "conn_state_bytes");
+            + sum_field(&infos, "conn_state_bytes")
+            // Node population: the catalog writer's one copy, read once,
+            // never summed over cells.
+            + max_field(&infos, "used_memory_catalog_ns_retained");
         let doc_domains = sum_field(&infos, "doc_resident_bytes")
             + sum_field(&infos, "doc_scratch_bytes")
             + sum_field(&infos, "doc_path_cache_bytes");
