@@ -37,10 +37,13 @@
 # `lookup`, `resolve` or `resolve_name`; a `type` alias of an id enum;
 # `Self::` in an `impl` of one: each hides a path or a call from every shape.
 # The build refuses an `as` cast of a `TableId` or `SubId` (each has an
-# uninhabited variant), and `RowIndex::find` outside inf-wire in a shipped
-# build (crate-private but under `test` or `fuzzing`).
+# uninhabited variant), `RowIndex::find` outside inf-wire in a shipped build
+# (crate-private but under `test` or `fuzzing`), and a catch-all arm, `_` or a
+# binding, over a visible variant of an id enum (clippy's
+# `wildcard_enum_match_arm`, denied outside tests in inf-wire and inf-server).
 # A site is counted in the function that holds it (`mod::Type::fn`, or the
-# `const`/`static` item, or `<module>`).
+# `const`/`static` item, or `<module>`); one outside any function or item (a
+# macro's body) counts itself.
 #
 # The legacy sites are the baseline, docs/command-predicates.tsv, one row a
 # `shape<TAB>count<TAB>file<TAB>fn`: for S1 to S3, S7 and S9 the count is the
@@ -90,6 +93,22 @@
 # Trading inside one function (an arm out, another in) keeps a count level:
 # review holds it, and the OK line prints each function whose named ids moved
 # against the base tip. `--inventory` prints every site as a baseline row.
+#
+# What a text scan cannot see is held by review, L13's last rung; each one
+# found is a shape and a plant here, or a refusal by the build, before the
+# next merge:
+# - code a proc macro, a build script or an `include!` of a file outside the
+#   scope writes, and a name a macro pastes together;
+# - an id enum handed to a macro (`$e::$v`, with `$e` given `CommandId`);
+# - a decision a trait impl or a derive carries over the enums with no path
+#   or match written: a set or map keyed by ids filled from values (`Hash`,
+#   `Ord`), an id's `Debug` text, `core::mem::discriminant`, a generic bound
+#   (`T: PartialEq<SubId>`);
+# - a list or a comparison built from id values with no path written
+#   (`[a.sub(), b.sub()]`, `a.sub() == b.sub()`), and a cast of a `CommandId`
+#   that is no parameter (a local, a field, a closure's argument);
+# - a third fork that calls an entry point's own function from a new site,
+#   or one inside inf-wire that calls `RowIndex::find`.
 #
 # INF_CHECK_ROOT=<dir> reads another tree (the self-test's fixtures);
 # INF_COMMAND_PREDICATES_BASE_REF=<ref> names the base tip (default origin/main).

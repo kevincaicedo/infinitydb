@@ -6,6 +6,13 @@ comments and literal contents masked (a literal is `@S<n>@`, a character `@C@`, 
 kept), so braces, keywords and paths are read from code alone; and the literal list, which S4
 and S5 read. Items (`mod`, `impl`, `trait`, `fn`, `const`, `static`) are found by brace
 matching on the masked text, and a site belongs to the innermost one.
+
+The shapes it counts are the shell gate's header. What a text scan cannot see is held by review
+(L13's last rung), as that header lists it: code a proc macro, a build script or an `include!`
+writes; an id enum handed to a macro (`$e::$v`); a decision a trait or a derive carries (`Hash`
+or `Ord` keys, `Debug` text, `discriminant`, a generic bound); a list, comparison or cast built
+from id values with no path written and no parameter cast; a fork through an entry point's own
+function, or through `RowIndex::find` inside inf-wire.
 """
 
 import os
