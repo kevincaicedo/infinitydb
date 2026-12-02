@@ -731,6 +731,13 @@ fn a_verdict_is_answered_over_a_durable_payload() {
             Err(Err(token)) => answered(token, word, |_| true),
         };
         assert_eq!(answer, None, "writer.ack_after_swap: {decl:?} answered over a failed swap");
+        // The counters move only after the swap returns (ADR-0216 D4): the
+        // next program reserves what the old `META` carries.
+        let id = ticket.reserve_index_id().expect("an id").id();
+        let generation = ticket.reserve_index_generation().expect("a generation").generation();
+        let counters = (id.0, generation);
+        let old = (held().next_id, held().next_generation);
+        assert_eq!(counters, old, "writer.floors_cover: {decl:?} published past a failed swap");
         drop(ticket);
         let rig = Rig::boot(rig.fs);
         assert_eq!(rig.meta().index, held(), "the boot after a failed swap: {decl:?}");
