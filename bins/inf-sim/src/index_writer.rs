@@ -34,11 +34,12 @@ use inf_foundation::bounded::CapCensus;
 use inf_foundation::fault::{self, FaultSpec};
 use inf_log::NsId;
 use inf_log::fs::SegmentFs;
-use inf_server::{ControlHandle, ControlInbox, SimDisk, load_catalog_from};
+use inf_server::{ControlHandle, ControlInbox, SimDisk};
 use inf_store::ddl::Answer;
 use inf_store::{
-    INDEXES_PER_NODE_MAX, IndexCatalog, IndexDeclaration, IndexId, IndexKeyType, IndexPair,
-    IndexSpec, IndexState, Keyspace, NsCatalog, NsMode, NsSpec, ReadinessDelta, StoreConfig,
+    CatalogError, INDEXES_PER_NODE_MAX, IndexCatalog, IndexDeclaration, IndexId, IndexKeyType,
+    IndexPair, IndexSpec, IndexState, Keyspace, NsCatalog, NsMode, NsSpec, ReadinessDelta,
+    StoreConfig,
 };
 
 const DIR: &str = "/node";
@@ -89,13 +90,20 @@ struct Trace {
 }
 
 impl Trace {
-    /// The properties a refused boot breaks: the ones the trace bars.
-    fn properties(&self) -> String {
-        let mut names: Vec<&str> = self.barred.iter().map(|b| b.property).collect();
-        if self.dropped.is_some() {
-            names.push("writer.ns_live");
+    /// A boot's refusal of `META`, named by the property it breaks: an
+    /// index on the namespace this trace dropped is `writer.ns_live`; any
+    /// other refusal is the decoder's alone and names no property.
+    fn refusal(&self, err: &Unbootable) -> String {
+        match err {
+            Unbootable::Refused(CatalogError::IndexUnknownNamespace(ns))
+                if self.dropped.is_some_and(|(dropped, _)| dropped == *ns) =>
+            {
+                format!("writer.ns_live: a boot refuses META: {err}")
+            }
+            Unbootable::Refused(_) | Unbootable::Unread(_) => {
+                format!("a boot refuses META: {err}")
+            }
         }
-        names.join(", ")
     }
 }
 
@@ -179,11 +187,30 @@ fn catalog(records: &[IndexSpec]) -> NsCatalog {
     }
 }
 
-fn meta(disk: &SimDisk) -> Result<NsCatalog, String> {
-    match load_catalog_from(disk, Path::new(DIR)) {
-        Ok(Some(meta)) => Ok(meta),
-        Ok(None) => Err("no META".to_owned()),
-        Err(err) => Err(err.to_string()),
+/// Why no boot reads a catalog from `META`.
+#[derive(Debug)]
+enum Unbootable {
+    /// No `META`, or its envelope is unreadable.
+    Unread(String),
+    /// The payload's decoder refuses it.
+    Refused(CatalogError),
+}
+
+impl std::fmt::Display for Unbootable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unbootable::Unread(err) => f.write_str(err),
+            Unbootable::Refused(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+/// `META` decoded as a boot decodes it, its refusal typed.
+fn meta(disk: &SimDisk) -> Result<NsCatalog, Unbootable> {
+    match inf_log::meta::read_meta(disk, Path::new(DIR)) {
+        Ok(Some(payload)) => NsCatalog::decode(&payload).map_err(Unbootable::Refused),
+        Ok(None) => Err(Unbootable::Unread("no META".to_owned())),
+        Err(err) => Err(Unbootable::Unread(err.to_string())),
     }
 }
 
@@ -274,9 +301,7 @@ impl Node {
 fn judge_boot(trace: &Trace, disk: SimDisk, steps: usize, label: &str) -> Vec<String> {
     let meta = match meta(&disk) {
         Ok(meta) => meta,
-        Err(err) => {
-            return vec![format!("{label}: a boot refuses META ({}): {err}", trace.properties())];
-        }
+        Err(err) => return vec![format!("{label}: {}", trace.refusal(&err))],
     };
     let mut found = Vec::new();
     for barred in trace.barred.iter().filter(|b| b.from <= steps) {
@@ -301,7 +326,7 @@ fn judge_boot(trace: &Trace, disk: SimDisk, steps: usize, label: &str) -> Vec<St
     let node = match Node::boot(disk, &[]) {
         Ok(node) => node,
         Err(err) => {
-            found.push(format!("{label}: {err} ({})", trace.properties()));
+            found.push(format!("{label}: {err}"));
             return found;
         }
     };
@@ -334,7 +359,7 @@ struct Uncut {
 
 fn uncut(trace: &Trace) -> Result<Uncut, String> {
     let mut node = Node::fresh(trace)?;
-    let mut metas = vec![meta(&node.disk)?];
+    let mut metas = vec![meta(&node.disk).map_err(|e| e.to_string())?];
     let mut swapped = Vec::new();
     for (at, step) in trace.steps.iter().enumerate() {
         let epoch = node.control.persisted_epoch();
@@ -348,14 +373,9 @@ fn uncut(trace: &Trace) -> Result<Uncut, String> {
                 trace.name
             ));
         }
-        // A `META` no boot decodes breaks what the trace bars, as `judge_boot`
-        // reads a refused boot: the decoder's own refusal is the evidence.
+        // A `META` no boot decodes is named as `judge_boot` names it.
         let after = meta(&node.disk).map_err(|err| {
-            format!(
-                "{}: uncut: a boot refuses META after {step:?} ({}): {err}",
-                trace.name,
-                trace.properties()
-            )
+            format!("{}: uncut: after {step:?}: {}", trace.name, trace.refusal(&err))
         })?;
         metas.push(after);
     }
