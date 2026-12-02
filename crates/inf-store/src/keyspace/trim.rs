@@ -243,7 +243,7 @@ mod tests {
     use crate::index_key::IndexKeyType;
     use crate::limits::{
         IDX_TRIM_ALLOCATIONS_PER_TICK_MAX, IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX,
-        POOL_SPARE_CHUNKS_KEEP,
+        IDX_TRIM_STEP_ALLOCATIONS, POOL_SPARE_CHUNKS_KEEP,
     };
     use crate::ordered::PkRef;
     use crate::ordered::tests::{ALLOC, view};
@@ -758,6 +758,29 @@ mod tests {
             }
             assert_eq!(TrimAllowance::write().left, IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX);
         }
+    }
+
+    /// The gate, reached through `free_for_write`, frees at most its row of
+    /// spares and answers `OOM` with a tree still marked and no key dead: the
+    /// row binds, the pass's own bound being no lower (RV-W15C-06).
+    #[test]
+    fn a_write_at_the_limit_frees_its_row_and_no_more() {
+        let row = u64::from(IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX);
+        let mut ks = indexed(&[2]);
+        // Ascending keys leave leaves of 31: about 570 spare allocations.
+        fill(&mut ks, NsId(0), IndexId(2), 0..1_100_000);
+        ks.flush_all(NOW);
+        set_keys(&mut ks, NsId(0), 100);
+        let policy = EvictionPolicy::AllKeysRandom;
+        ks.set_pressure(PressureConfig { limit_bytes: 1, policy, samples: 5 });
+        let (before, held) = (ks.idx_backing().trim_allocations, ks.db(0).expect("db 0").len());
+        assert_eq!(ks.free_for_write(NOW), Err(OpError::OutOfMemory));
+        let freed = ks.idx_backing().trim_allocations - before;
+        let step = u64::from(IDX_TRIM_STEP_ALLOCATIONS);
+        assert!(freed <= row && freed + step > row, "the gate freed {freed} of its {row}");
+        assert_eq!(ks.db(0).expect("db 0").len(), held, "a key died with a tree marked");
+        assert!(ks.trees.marked_stores() > 0, "VACUOUS: the spares ran out before the row");
+        check_marks(&ks);
     }
 
     /// Once no counted tree is marked the pass evicts, and what it spent on

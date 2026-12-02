@@ -85,6 +85,12 @@ pub const DEFAULT_DBS: usize = 16;
 /// the MAINTAIN slice drains to the watermark — the bounded-everything
 /// trade (Redis evicts unboundedly inline; recorded deviation).
 const INLINE_MAX_EVICTIONS: u32 = 512;
+// A spare freed inline counts against the pass's bound too, so a row above it
+// could never bind (RV-W15C-06).
+const _: () = assert!(
+    crate::limits::IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX <= INLINE_MAX_EVICTIONS,
+    "the write's trim row binds within the inline pass"
+);
 /// Zero-yield eviction steps tolerated per rotation member before the
 /// global sweep concludes nothing is evictable (each step examines ≤ 256
 /// slots). The effective limit scales with the rotation set — ADR-0068 D2:

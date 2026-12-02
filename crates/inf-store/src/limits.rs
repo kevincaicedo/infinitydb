@@ -222,10 +222,12 @@ pub const POOL_SPARE_CHUNKS_KEEP: u32 = 1;
 pub const IDX_TRIM_ALLOCATIONS_PER_TICK_MAX: u32 = 16;
 
 /// Allocations of index trees' backing one write at the limit may free
-/// before its verdict: the inline gate's whole allowance, which the keys it
-/// evicts spend too. Owner: the gate's `TrimAllowance`. Crossing: no key is
-/// evicted while a tree the gate counts is marked, and the write is refused
-/// `OOM`. A lower value refuses writes this one admits.
+/// before its verdict. Keys never spend it; an allocation freed also counts
+/// as one of the inline pass's evictions, a bound a const assertion holds at
+/// or above this row, so this row is the one that binds the spares. Owner:
+/// the gate's `TrimAllowance`. Crossing: no key is evicted while a tree the
+/// gate counts is marked, and the write is refused `OOM`. A lower value
+/// refuses writes this one admits.
 pub const IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX: u32 = 512;
 
 /// Allocations a budget covers to be sure one trim step frees something: a
