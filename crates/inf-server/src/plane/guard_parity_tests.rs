@@ -18,9 +18,9 @@
 //! The program lane: an `Apply` (an `ApplyNs` on a named namespace) with
 //! the program mark, at the owner. A state the base cannot build is counted
 //! `UNREACHABLE`: a subscriber on an unavailable default; for a program, a
-//! subscription or an unavailable default. The scripted node has no
-//! control plane, so a client's `INF.NS CREATE`, `SET` or `DROP` that
-//! reaches the DDL program is counted, not compared.
+//! subscription or an unavailable default. A client's `INF.NS CREATE`,
+//! `SET` or `DROP` runs on a node with a detached control plane, so the DDL
+//! program it reaches answers it; every other form on a node without one.
 
 // A slim build answers the JSON rows unknown command: the product reads the
 // shipping surface.
@@ -117,6 +117,8 @@ struct Sub {
     greatest: Option<usize>,
     /// The class of the handler's refusal of an argc outside the bounds.
     miss: Class,
+    /// The DDL program answers it, and that program needs a control plane.
+    control_plane: bool,
 }
 
 const fn sub(
@@ -126,7 +128,12 @@ const fn sub(
     greatest: Option<usize>,
     miss: Class,
 ) -> Sub {
-    Sub { row, name, least, greatest, miss }
+    Sub { row, name, least, greatest, miss, control_plane: false }
+}
+
+/// A sub-form the namespace-DDL program answers.
+const fn ddl(name: &'static str, least: usize, greatest: Option<usize>) -> Sub {
+    Sub { control_plane: true, ..sub("INF.NS", name, least, greatest, Class::Arity) }
 }
 
 /// Built at run time, so no name stands in a static table beside the
@@ -152,10 +159,10 @@ fn subs() -> &'static [Sub] {
             sub("DEBUG", "JMAP", 2, None, Class::SubRow),
             sub("DEBUG", "SET-ACTIVE-EXPIRE", 2, None, Class::SubRow),
             sub("DEBUG", "OBJECT", 3, Some(3), Class::Arity),
-            sub("INF.NS", "CREATE", 3, None, Class::Arity),
+            ddl("CREATE", 3, None),
             sub("INF.NS", "USE", 3, Some(3), Class::Arity),
-            sub("INF.NS", "SET", 5, None, Class::Arity),
-            sub("INF.NS", "DROP", 3, Some(3), Class::Arity),
+            ddl("SET", 5, None),
+            ddl("DROP", 3, Some(3)),
             sub("INF.NS", "LIST", 2, None, Class::SubRow),
             sub("INF.NS", "INFO", 3, Some(3), Class::Arity),
             sub("OBJECT", "HELP", 2, None, Class::SubRow),
@@ -197,6 +204,11 @@ impl Form {
     /// The form puts a sub-command where its container reads one.
     fn at_sub(&self) -> bool {
         self.container && self.argc >= 2
+    }
+
+    /// The form runs on the node with a control plane.
+    fn on_control_plane(&self) -> bool {
+        self.sub.is_some_and(|sub| sub.control_plane)
     }
 }
 
@@ -353,7 +365,7 @@ fn classify(reply: Option<&[u8]>) -> Class {
 /// A difference the halves keep from an old lane, by its rule: a row is
 /// its class, the cases it covers (it only shrinks) and its owner. Each is
 /// one of four, measured, not read; all go with the old lanes
-/// at the registry's migration (ADR-0143 A1.1, stage 2).
+/// at the registry's migration (ADR-0143 A1.1).
 struct Known {
     class: &'static str,
     holds: fn(&Form, State, Lane, Class, Class) -> bool,
@@ -387,7 +399,9 @@ const KNOWN: [Known; 4] = [
         cases: KNOWN_CASES[1],
     },
     // A form that never reads its store runs on a dropped namespace; the
-    // owner's half refuses every form there (the scope column, stage 2).
+    // owner's half refuses every form there (the scope column, read when the
+    // registry migrates). `INF.NS CREATE`, `SET` and `DROP` are of it: the
+    // DDL program runs on any connection's namespace.
     Known {
         class: "3-dropped-no-store",
         holds: |form, s, _, old, half| {
@@ -421,10 +435,11 @@ const KNOWN: [Known; 4] = [
 ];
 
 /// The cases each `KNOWN` row covers, measured on this tree.
-const KNOWN_CASES: [u64; 4] = [11_280, 720, 644, 5_662];
+const KNOWN_CASES: [u64; 4] = [11_280, 720, 698, 5_662];
 
-/// Client cases the DDL program answers without a control plane.
-const NO_CONTROL_PLANE_CASES: u64 = 798;
+/// Client cases compared on the node with a control plane: the DDL
+/// program's forms at every state, lane and dispatcher, measured.
+const CONTROL_PLANE_CASES: u64 = 1_918;
 
 struct Case {
     form: usize,
@@ -476,7 +491,7 @@ struct Tally {
     unreachable_client_states: u64,
     unreachable_program_states: u64,
     l4_parked: u64,
-    no_control_plane: u64,
+    control_plane: u64,
     /// Agreeing cases per lane and class: the engagement read.
     agree: BTreeMap<(Lane, Dispatcher, Class), u64>,
     known: BTreeMap<&'static str, u64>,
@@ -497,11 +512,13 @@ impl Tally {
         reply: Option<&[u8]>,
     ) {
         let text = reply.map(String::from_utf8_lossy);
-        if text.is_some_and(|text| text.contains("requires the node control plane")) {
-            self.no_control_plane += 1;
-            return;
-        }
+        assert!(
+            !text.is_some_and(|text| text.contains("requires the node control plane")),
+            "engagement: a DDL form runs where a control plane answers it ({})",
+            form.label()
+        );
         self.cases += 1;
+        self.control_plane += u64::from(form.on_control_plane());
         if old == half {
             *self.agree.entry((lane, dispatcher, old)).or_default() += 1;
             return;
@@ -519,9 +536,19 @@ impl Tally {
     }
 }
 
-/// Every client case of one state on a fresh node, on one pump dispatcher.
-fn client_state(s: State, dispatcher: Dispatcher, cx: &Product, tally: &mut Tally) {
-    let mut rig = Rig::with_namespaces(2, &[spec()]);
+/// Every client case of one state on a fresh node, on one pump dispatcher:
+/// the forms that need a control plane on a node with one, or the others.
+fn client_state(
+    s: State,
+    dispatcher: Dispatcher,
+    control_plane: bool,
+    cx: &Product,
+    tally: &mut Tally,
+) {
+    let mut rig = match control_plane {
+        true => Rig::with_control(2, &[spec()]),
+        false => Rig::with_namespaces(2, &[spec()]),
+    };
     rig.cells[0].plane.shared.deasync_dispatch.set(dispatcher == Dispatcher::Fast);
     let local = rig.key_on(0, "lk");
     let remote = rig.key_on(1, "rk");
@@ -534,7 +561,8 @@ fn client_state(s: State, dispatcher: Dispatcher, cx: &Product, tally: &mut Tall
     *rig.cells[0].plane.shared.node.conn_default_ns.borrow_mut() = default_ns;
     let mut cases = Vec::new();
     let mut fd: RawFd = 1000;
-    for (i, form) in cx.forms.iter().enumerate() {
+    let forms = cx.forms.iter().enumerate().filter(|(_, f)| f.on_control_plane() == control_plane);
+    for (i, form) in forms {
         for lane in CLIENT_LANES {
             let key = if lane == Lane::L2Remote { &remote } else { &local };
             cases.push(Case { form: i, lane, fd, argv: argv_for(form, key) });
@@ -641,6 +669,20 @@ fn client_state(s: State, dispatcher: Dispatcher, cx: &Product, tally: &mut Tall
         .collect();
     send_batched(&mut rig, &sends);
     rig.rounds(64);
+    // The DDL programs run one at a time on the node (ADR-0108 D1): rounds
+    // until each case has its reply, bounded.
+    let answered = |rig: &Rig| {
+        cases.iter().zip(&base).all(|(case, base)| {
+            let skip = usize::from(case.lane != Lane::L1Local && case.lane != Lane::L2Remote);
+            nth_reply(&rig.written(0, case.fd)[*base..], skip).is_some()
+        })
+    };
+    for _ in 0..64 {
+        if !control_plane || answered(&rig) {
+            break;
+        }
+        rig.rounds(16);
+    }
     for ((case, base), answered_frozen) in cases.iter().zip(base).zip(answered_frozen) {
         let written = rig.written(0, case.fd);
         let form = &cx.forms[case.form];
@@ -757,7 +799,8 @@ fn the_guard_halves_answer_as_the_old_lanes() {
     let states = states();
     for s in &states {
         for dispatcher in [Dispatcher::Async, Dispatcher::Fast] {
-            client_state(*s, dispatcher, &cx, &mut tally);
+            client_state(*s, dispatcher, false, &cx, &mut tally);
+            client_state(*s, dispatcher, true, &cx, &mut tally);
         }
         program_state(*s, &cx, &mut tally);
     }
@@ -768,7 +811,7 @@ fn the_guard_halves_answer_as_the_old_lanes() {
         KNOWN.iter().map(|k| tally.known.get(k.class).copied().unwrap_or(0)).collect();
     eprintln!(
         "FACT-DATA states={} forms={} cases={} known={known:?} unreachable_client_states={} \
-         unreachable_program_states={} unreachable_l4_cases={} l4_parked={} no_control_plane={}",
+         unreachable_program_states={} unreachable_l4_cases={} l4_parked={} control_plane={}",
         states.len() * 2,
         cx.forms.len(),
         tally.cases,
@@ -776,7 +819,7 @@ fn the_guard_halves_answer_as_the_old_lanes() {
         tally.unreachable_program_states,
         tally.unreachable_cases,
         tally.l4_parked,
-        tally.no_control_plane,
+        tally.control_plane,
     );
     if !tally.outside.is_empty() {
         let mut lines = Vec::new();
@@ -792,9 +835,9 @@ fn the_guard_halves_answer_as_the_old_lanes() {
     for (known, n) in KNOWN.iter().zip(&known) {
         assert_eq!(*n, known.cases, "KNOWN {}: the cases it covers moved", known.class);
     }
-    assert_eq!(tally.unreachable_client_states, 16, "a subscriber on an unavailable default");
+    assert_eq!(tally.unreachable_client_states, 32, "a subscriber on an unavailable default");
     assert_eq!(tally.unreachable_program_states, 32, "a program: no subscription, no default");
-    assert_eq!(tally.no_control_plane, NO_CONTROL_PLANE_CASES, "the DDL cases moved");
+    assert_eq!(tally.control_plane, CONTROL_PLANE_CASES, "the DDL cases moved");
     assert!(tally.l4_parked > 0, "VACUOUS: L4 never parks behind the blocked GET");
     // Engagement: each refusal class, unknown command, the arity error and a
     // run agree at least once on every lane and dispatcher they can occur on.
