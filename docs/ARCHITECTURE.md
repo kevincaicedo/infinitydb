@@ -707,7 +707,7 @@ commands from clients, checks arity, checks the namespace is available,
 applies the out-of-memory check to `DENYOOM` commands, then the RESP2
 subscriber restriction, and executes against the selected store; writes then
 refresh the cell's memory-pressure flag. Before that, the parse step refuses
-every client command not flagged `LOADING` while the node loads, ahead of the
+every registry command not flagged `LOADING` while the node loads, ahead of the
 internal fence and the arity; no other lane checks loading. A command
 deferred to the pump is checked at its origin for the internal fence, then,
 when its arity holds, for the unavailable namespace and the subscriber
