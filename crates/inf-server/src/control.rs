@@ -2203,7 +2203,7 @@ impl ControlHandle {
 }
 
 /// Reads the catalog at boot (`None` = fresh node). Corruption is a typed
-/// error — the node must refuse to start, never guess (§8.4).
+/// error — the node must refuse to start, never guess.
 pub fn load_catalog(data_dir: &Path) -> std::io::Result<Option<NsCatalog>> {
     load_catalog_from(&StdSegmentFs, data_dir)
 }
@@ -2212,7 +2212,7 @@ pub fn load_catalog(data_dir: &Path) -> std::io::Result<Option<NsCatalog>> {
 /// boots its catalog from the `SimDisk` surviving image).
 ///
 /// # Errors
-/// Envelope or schema corruption — fail-stop, never guess (§8.4).
+/// Envelope or schema corruption — fail-stop, never guess.
 pub fn load_catalog_from<F: inf_log::fs::SegmentFs>(
     fs: &F,
     data_dir: &Path,
@@ -2596,7 +2596,8 @@ impl ControlInbox {
     /// verdict); failed unlinks are ignored (boot GC re-collects).
     ///
     /// # Errors
-    /// The catalog META swap failed — a DDL was acked against it (§8.4).
+    /// The catalog META swap failed — a DDL was acked against it: the
+    /// host's fail-stop (ADR-0026 D2).
     pub fn drain<F: inf_log::fs::SegmentFs>(
         &mut self,
         fs: &F,
@@ -2909,8 +2910,8 @@ pub use runner::spawn_in;
 /// `cell_wake`, the park board the worker ends a parked cell's park through.
 ///
 /// The thread fail-stops the process on a failed swap: the catalog is
-/// durability metadata and a lost DDL after its `+OK` would be a §8.2
-/// violation — same rule class as fsync failure.
+/// durability metadata and a lost DDL after its `+OK` would break the
+/// durability contract — same rule class as fsync failure.
 ///
 /// # Errors
 /// [`ControlBootRefused`]: the catalog or the boot reservation is refused
@@ -2932,14 +2933,12 @@ where
 /// A swap's result on the control thread.
 fn swap_or_stop(swapped: std::io::Result<()>) {
     if let Err(err) = swapped {
-        // §8.4 fail-stop: a DDL was acked against this
-        // swap. `process::exit`, never `panic!` — this
-        // thread is detached (the JoinHandle is dropped),
-        // so an unwind would kill only the control plane
-        // and leave cells serving with catalog
-        // persistence, checkpoint epochs, and delegated
-        // unlinks silently dead (the ADR-0026 D2
-        // swallowed-death class; M2.5-S16 audit fix).
+        // A failed swap is a fail-stop: a DDL may be acknowledged
+        // against it. `process::exit`, never `panic!`: this thread
+        // is detached (its JoinHandle is dropped), so an unwind
+        // would end the control plane alone and leave cells serving
+        // with catalog persistence, checkpoint epochs and delegated
+        // unlinks silently dead, a swallowed death (ADR-0026 D2).
         eprintln!("FATAL: catalog META swap failed (fail-stop): {err}");
         std::process::exit(crate::EXIT_DURABLE_FAILSTOP);
     }
