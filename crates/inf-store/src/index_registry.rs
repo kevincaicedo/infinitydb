@@ -668,8 +668,10 @@ impl IndexRegistry {
         self.entries.is_empty()
     }
 
-    /// Catalog snapshot for the persist path (the `export_catalog` leg).
-    pub fn export(&self) -> Vec<IndexSpec> {
+    /// Canary: every record as the registry holds it, for an export that
+    /// claims index state.
+    #[cfg(inf_canary_idx_snapshot_wins)]
+    pub fn specs(&self) -> Vec<IndexSpec> {
         self.entries.iter().map(|e| e.spec.clone()).collect()
     }
 

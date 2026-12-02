@@ -602,7 +602,8 @@ impl<J: SegmentFile + FinalClose> RetireWorker<J> {
     }
 
     /// One iteration of the control loop: at most one message, handed to
-    /// `handle`, the wait only after a whole circuit of empty visits since
+    /// `handle` with the inbox (the readiness deltas right behind one are
+    /// that message's), the wait only after a whole circuit of empty visits since
     /// the last job and the last set bell
     /// ([`inf_foundation::grants::Bell::worker_turn`]), then a pass unless
     /// that circuit is still empty. Returns whether every sender is gone.
@@ -610,7 +611,7 @@ impl<J: SegmentFile + FinalClose> RetireWorker<J> {
         &mut self,
         inbox: &mut I,
         fs: &F,
-        handle: impl FnOnce(I::Msg),
+        handle: impl FnOnce(I::Msg, &mut I),
     ) -> bool {
         let circuit_empty = self.circuit_empty();
         let board = Arc::clone(&self.board);
@@ -627,7 +628,7 @@ impl<J: SegmentFile + FinalClose> RetireWorker<J> {
             self.idle = 0;
         }
         if let Some(message) = turn.message {
-            handle(message);
+            handle(message, inbox);
         }
         if !self.circuit_empty() {
             self.pass(fs);
@@ -1165,7 +1166,7 @@ impl<J: SegmentFile + FinalClose> DetachedTier<J> {
     /// simulator's step and the test hosts' pump (ADR-0156 D3's planeless
     /// adapter, whose receive is the inbox's drain).
     pub fn iterate<F: SegmentFs<File = J>>(&mut self, fs: &F) {
-        let _ = self.worker.iterate(&mut NeverWait, fs, drop);
+        let _ = self.worker.iterate(&mut NeverWait, fs, |_, _| ());
     }
 }
 

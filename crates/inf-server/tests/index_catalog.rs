@@ -12,9 +12,12 @@
 
 use inf_server::{ControlHandle, StdSegmentFs, load_catalog};
 use inf_store::{
-    FsyncClass, IndexBindError, IndexId, IndexSpec, IndexState, Keyspace, NsId, NsMode, NsSpec,
-    StoreConfig,
+    FsyncClass, IndexBindError, IndexCatalog, IndexDeclaration, IndexId, IndexPair, IndexSpec,
+    IndexState, Keyspace, NsCatalog, NsExport, NsId, NsMode, NsSpec, ReadinessDelta, StoreConfig,
 };
+
+#[path = "../../../tests/crash-matrix/receipt.rs"]
+mod receipt;
 
 const CELLS: u16 = 8;
 
@@ -77,8 +80,7 @@ fn fleet() -> (Vec<Keyspace>, std::sync::Arc<ControlHandle>, inf_server::Control
 #[test]
 fn no_planning_until_the_last_cell_reports_ready() {
     let (mut cells, control, _inbox) = fleet();
-    let id = IndexId(control.alloc_index_id());
-    let generation = control.alloc_index_generation();
+    let (id, generation) = (IndexId(1), 1u64);
     let slot = 0usize;
     // Fan: declare on every cell, then start backfill everywhere.
     for ks in &mut cells {
@@ -121,8 +123,7 @@ fn no_planning_until_the_last_cell_reports_ready() {
 #[test]
 fn drop_during_query_fails_the_binding_typed() {
     let (mut cells, control, _inbox) = fleet();
-    let id = IndexId(control.alloc_index_id());
-    let generation = control.alloc_index_generation();
+    let (id, generation) = (IndexId(1), 1u64);
     for ks in &mut cells {
         ks.idx_create(idx_spec(id.0, generation, b"by-price")).expect("fan apply");
         let reg = ks.idx_registry_mut();
@@ -149,9 +150,7 @@ fn drop_during_query_fails_the_binding_typed() {
     );
     // Re-creating under the same name takes a fresh id + generation —
     // the old binding can never resolve against the successor.
-    let id2 = IndexId(control.alloc_index_id());
-    let generation2 = control.alloc_index_generation();
-    assert!(id2 != id, "ids are never reused");
+    let (id2, generation2) = (IndexId(2), 2u64);
     cells[0].idx_create(idx_spec(id2.0, generation2, b"by-price")).expect("recreate");
     assert_eq!(
         cells[0].idx_registry().validate_binding(NsId(16), id, generation),
@@ -159,46 +158,39 @@ fn drop_during_query_fails_the_binding_typed() {
     );
 }
 
-/// The restart AC over the real control-plane store: persist through
-/// the `META` swap (the inbox drain — the exact control-thread code
-/// path), load, seed — declarations survive, states map per ADR-0216
-/// D8, allocator counters never regress, and driving the rebuild to
-/// completion restores `ready`.
+/// The restart AC over the real control-plane store: a boot seeds the
+/// writer's book from `META`, a namespace `SET` whose cell holds no index
+/// is swapped through the inbox drain (the exact control-thread path), and
+/// the next boot reads the declarations back — states map per ADR-0216 D8,
+/// the counters never regress, and driving the rebuild to completion
+/// restores `ready`.
 #[test]
 fn declarations_survive_restart_through_the_meta_swap() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let dir =
         std::env::temp_dir().join(format!("inf-m45-s03-meta-{}-{}", std::process::id(), line!()));
     std::fs::create_dir_all(&dir).expect("mkdir");
-    let (mut cells, control, mut inbox) = fleet();
-    let ready_id = IndexId(control.alloc_index_id());
-    let ready_generation = control.alloc_index_generation();
-    let dropping_id = IndexId(control.alloc_index_id());
-    let dropping_generation = control.alloc_index_generation();
-    let origin = &mut cells[0];
-    origin.idx_create(idx_spec(ready_id.0, ready_generation, b"was-ready")).expect("create");
-    origin.idx_create(idx_spec(dropping_id.0, dropping_generation, b"mid-drop")).expect("create");
-    let reg = origin.idx_registry_mut();
-    reg.set_catalog_state(ready_id, IndexState::Backfilling).expect("edge");
-    reg.set_catalog_state(ready_id, IndexState::Ready).expect("edge");
-    reg.set_catalog_state(dropping_id, IndexState::Dropping).expect("edge");
-    // Persist exactly like the DDL program: export + counters, swap
-    // through the (detached) control plane, epoch published.
-    control.request_persist(origin.export_catalog(
-        control.next_ns_id(),
-        control.next_index_id(),
-        control.next_index_generation(),
-    ));
+    let (ready_id, ready_generation) = (IndexId(1), 1u64);
+    let dropping_id = IndexId(2);
+    let ready = IndexSpec { state: IndexState::Ready, ..idx_spec(1, 1, b"was-ready") };
+    let dropping = IndexSpec { state: IndexState::Dropping, ..idx_spec(2, 2, b"mid-drop") };
+    let index =
+        inf_store::IndexCatalog { next_id: 3, next_generation: 3, entries: vec![ready, dropping] };
+    let seed = inf_store::NsExport::new(17, vec![ledger_spec()]).with_index(index);
+    inf_log::meta::write_meta(&StdSegmentFs, &dir, &seed.encode()).expect("seed META");
+    let (control, mut inbox, _issuers, _tier) =
+        ControlHandle::detached_with_catalog::<StdSegmentFs>(Some(&seed), cell_count(), 0)
+            .expect("the catalog boots");
+    let mut origin = Keyspace::new(StoreConfig::default());
+    origin.ns_create(ledger_spec(), &census).expect("ns create");
+    drop(control.request_set(origin.export_catalog(control.next_ns_id()), NsId(16)));
     inbox.drain(&StdSegmentFs, &dir).expect("META swap");
     assert_eq!(control.persisted_epoch(), 1, "the swap answered: the word covers its request");
 
     // "Reboot": load the catalog, re-seed control plane + a fresh cell.
     let loaded = load_catalog(&dir).expect("readable").expect("present");
-    let (control2, _inbox2, _issuers2, _tier2) =
-        ControlHandle::detached_with_catalog::<StdSegmentFs>(Some(&loaded), cell_count(), 0)
-            .expect("the catalog boots");
-    assert!(control2.next_index_id() > dropping_id.0, "ids never regress");
-    assert!(control2.next_index_generation() > dropping_generation, "generations never regress");
+    let counters = (loaded.index.next_id, loaded.index.next_generation);
+    assert_eq!(counters, (3, 3), "ids and generations never regress");
     let mut fresh = Keyspace::new(StoreConfig::default());
     fresh.seed_catalog(&loaded, &census).expect("seed");
     let reg = fresh.idx_registry();
@@ -214,4 +206,106 @@ fn declarations_survive_restart_through_the_meta_swap() {
         .validate_binding(NsId(16), ready_id, ready_generation)
         .expect("ready again after rebuild");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// One acceptance of each kind the catalog writer swaps for.
+#[derive(Clone, Copy, Debug)]
+enum Acceptance {
+    /// A namespace `DROP` of `ns17`.
+    NsDrop,
+    /// A declaration delta: the `Create` of the counters' next pair.
+    Declare,
+    /// Cell 0's readiness delta of the `Backfilling` index.
+    Ready,
+}
+
+/// A detached node on a fresh file system, booted from a catalog of two
+/// namespaces and one index `Backfilling`, sends `kind` with `point` armed
+/// at its first pass. Returns `META` before and after the drain, whether the
+/// drain was cut and whether the word moved.
+fn accept_cut(kind: Acceptance, point: Option<&'static str>) -> (NsCatalog, NsCatalog, bool, bool) {
+    use inf_foundation::fault::{self, FaultSpec};
+    use inf_log::fs::SegmentFs as _;
+    let fs = inf_log::fs::mem::MemFs::new();
+    let dir = std::path::Path::new("/node");
+    fs.create_dir_all(dir).expect("the data directory");
+    let mut gone = ledger_spec();
+    (gone.id, gone.name) = (NsId(17), b"gone".to_vec());
+    let entries = vec![ledger_spec(), gone];
+    let index =
+        IndexCatalog { next_id: 2, next_generation: 2, entries: vec![idx_spec(1, 1, b"by")] };
+    let boot = NsCatalog { next_id: 40, entries: entries.clone(), index, dropped: Vec::new() };
+    inf_log::meta::write_meta(&fs, dir, &boot.encode()).expect("the boot META");
+    let parts = ControlHandle::detached_with_catalog::<inf_log::fs::mem::MemFs>(
+        Some(&boot),
+        cell_count(),
+        0,
+    );
+    let (control, mut inbox, _issuers, _tier) = parts.expect("the catalog boots");
+    let load = || inf_server::load_catalog_from(&fs, dir).expect("META decodes").expect("META");
+    let old = load();
+    let before = control.persisted_epoch();
+    if let Some(point) = point {
+        fault::arm(point, FaultSpec::Nth(1));
+    }
+    let ticket = control.ddl_try_acquire(0).expect("the ticket is free");
+    match kind {
+        Acceptance::NsDrop => {
+            drop(control.request_drop(NsExport::new(40, entries), NsId(17), false));
+        }
+        Acceptance::Declare => {
+            let id = ticket.reserve_index_id().expect("an id is left");
+            let generation = ticket.reserve_index_generation().expect("a generation is left");
+            let pair = IndexPair { id: id.id(), generation: generation.generation() };
+            let program = idx_spec(2, 2, b"by2").program;
+            let declared = IndexDeclaration::try_new(
+                pair,
+                NsId(16),
+                b"by2".to_vec(),
+                program,
+                inf_store::IndexKeyType::F64,
+            );
+            let declared = declared.expect("a valid declaration");
+            drop(control.request_index_create(declared, id, generation));
+        }
+        Acceptance::Ready => {
+            let pair = IndexPair { id: IndexId(1), generation: 1 };
+            assert!(control.report_ready(ReadinessDelta(pair)), "the inbox has room");
+        }
+    }
+    let cut = inbox.drain(&fs, dir).is_err();
+    drop(ticket);
+    fault::disarm_all();
+    let answered = control.persisted_epoch() > before;
+    (old, load(), cut, answered)
+}
+
+/// The catalog writer's three swap cuts at the detached inbox, for each
+/// kind of acceptance: a cut before the swap leaves the old `META` and no
+/// answer, one after it the new `META` whole and no answer, one after the
+/// answer the new `META` and the word moved (ADR-0189 D2, ADR-0216 D20). A
+/// boot is a decode of `META`: the writer holds nothing else.
+#[test]
+fn a_cut_at_each_step_of_each_acceptance_leaves_meta_old_or_new() {
+    use inf_server::fault::{
+        CATALOG_CUT_AFTER_ANSWER, CATALOG_CUT_AFTER_SWAP, CATALOG_CUT_BEFORE_SWAP,
+    };
+    let cuts = [
+        (CATALOG_CUT_BEFORE_SWAP, false, false, "meta-old-unanswered"),
+        (CATALOG_CUT_AFTER_SWAP, true, false, "meta-new-unanswered"),
+        (CATALOG_CUT_AFTER_ANSWER, true, true, "meta-new-answered"),
+    ];
+    for (point, durable, answers, expect) in cuts {
+        for kind in [Acceptance::NsDrop, Acceptance::Declare, Acceptance::Ready] {
+            let (old, new, uncut, answered) = accept_cut(kind, None);
+            assert!(!uncut && answered, "{kind:?}: the uncut twin is answered");
+            assert_ne!(old, new, "{kind:?}: the acceptance changes META");
+            let (_, meta, cut, answered) = accept_cut(kind, Some(point));
+            assert!(cut, "{point} {kind:?}: the cut never fired");
+            assert_eq!(answered, answers, "{point} {kind:?}: writer.ack_after_swap");
+            let want = if durable { &new } else { &old };
+            assert_eq!(&meta, want, "{point} {kind:?}: META is the old or the new catalog whole");
+        }
+        receipt::verified(point, expect);
+    }
 }

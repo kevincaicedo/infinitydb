@@ -78,8 +78,16 @@ def manifest(path):
     return path in MANIFEST_WRITES
 
 
+# ADR-0189 D2: the write of the catalog's `META`, the catalog writer's swap's.
+CATALOG_WRITES = {"inf_log::meta::write_meta"}
+
+
+def catalog(path):
+    return path in CATALOG_WRITES
+
+
 def listing(path):
-    return path.startswith("inf_log::") and not manifest(path)
+    return path.startswith("inf_log::") and not manifest(path) and not catalog(path)
 
 
 # ADR-0209 D3, A1.2: every `std::env` entry, and libc's environment spellings
@@ -122,12 +130,14 @@ for key in ("disallowed-methods", "disallowed-types", "await-holding-invalid-typ
 # each lands with its own plant (the lint-scopes gate requires the entry for
 # every public type of `bounded` with a lifetime parameter). A whole
 # directory listing is an `inf_log::` method of its own family (ADR-0202 D7),
-# a write of a MANIFEST one of another (ADR-0221 D5), a start of the entry
+# a write of a MANIFEST one of another (ADR-0221 D5), the write of the
+# catalog's `META` one of its own (ADR-0189 D2), a start of the entry
 # meter an `EntryMeter` method of its (ADR-0217 D6), and what drops or makes a
 # data directory's hold a family over three crates (ADR-0222 D3).
 CENSUS = (("disallowed-methods", "disallowed_methods", filesystem, "filesystem", 37),
           ("disallowed-methods", "disallowed_methods", listing, "listing", 3),
           ("disallowed-methods", "disallowed_methods", manifest, "manifest", 2),
+          ("disallowed-methods", "disallowed_methods", catalog, "catalog write", 1),
           ("disallowed-methods", "disallowed_methods", environment, "environment", 12),
           ("disallowed-methods", "disallowed_methods", meter, "entry meter", 4),
           ("disallowed-methods", "disallowed_methods", hold, "directory hold", 6),
@@ -292,7 +302,8 @@ if errors:
     sys.exit(1)
 print(f"lint-scopes probe OK: {len(plants)} exact lint/path plants, "
       f"{len(controls)} clean controls; 36 stable filesystem methods, three whole listings, two "
-      "MANIFEST writes, three entry meter starts (scratch resolved-only), eight "
+      "MANIFEST writes, one catalog META write, three entry meter starts (scratch resolved-only), "
+      "eight "
       f"std::env functions (four libc environment entries resolved-only), two of a directory hold's "
       f"(its seven third-party entries resolved-only), five filesystem types, "
       f"three containers and 11 slot types across an await covered{disclosed}")

@@ -1559,6 +1559,7 @@ mod tests {
             "used_memory_doc_path_cache",
             "used_memory_idx_tree",
             "used_memory_idx_slack",
+            "used_memory_catalog_ns_retained",
             "docs_live",
         ] {
             assert!(memory.contains(&format!("{name}:")), "missing {name}: {memory}");

@@ -347,16 +347,13 @@ fn lagging_arm(
     Ok(())
 }
 
-/// Queues cell `cell`'s export as a request with no change, the shape of
-/// cell 0's readiness persist sent while a DDL waits.
+/// Queues cell `cell`'s export as a `SET` whose answer nobody reads, while
+/// a DDL waits.
 fn lagging_export(node: &mut Node, cell: usize, report: &mut NsDropWindowReport) {
     let control = std::sync::Arc::clone(&node.control);
-    let export = node.plane(cell).keyspace().export_catalog(
-        control.next_ns_id(),
-        control.next_index_id(),
-        control.next_index_generation(),
-    );
-    control.request_persist(export);
+    let keyspace = node.plane(cell).keyspace();
+    let export = keyspace.export_catalog(control.next_ns_id());
+    drop(control.request_set(export, NsId(inf_store::FIRST_NAMED_NS_ID)));
     report.lagging_exports += 1;
 }
 

@@ -93,6 +93,8 @@
     )
 )]
 
+mod index_book;
+
 use core::fmt;
 
 use inf_log::fs::TierIoMode;
@@ -105,6 +107,10 @@ use crate::index_registry::{
     IndexSpec, IndexState,
 };
 use crate::ns::{FIRST_NAMED_NS_ID, NsMode, NsSpec, TierSpec, is_default_name, valid_ns_name};
+
+pub use index_book::{
+    IndexBook, IndexDeclaration, IndexDelta, IndexPair, IndexRebuild, Readiness, ReadinessDelta,
+};
 
 /// v4 = v3 + the drop-tombstone section (ADR-0100 D1); the index
 /// section is always present in v4.
@@ -153,6 +159,37 @@ impl IndexCatalog {
             && self.next_id == FIRST_INDEX_ID
             && self.next_generation == FIRST_INDEX_GENERATION
     }
+
+    /// Every record keeps ADR-0216 D11.4's namespace rule against
+    /// `ns_entries`, a payload's namespace section ([`index_namespace_rule`]):
+    /// the first record that breaks it, as its decode refusal.
+    ///
+    /// # Errors
+    /// `IndexUnknownNamespace` or `IndexOnTieredNamespace` of that record.
+    pub fn namespaces_held(&self, ns_entries: &[NsSpec]) -> Result<(), CatalogError> {
+        self.entries.iter().try_for_each(|record| index_namespace_rule(record.ns, ns_entries))
+    }
+}
+
+/// ADR-0216 D11.4's namespace rule for one index record: a default namespace
+/// (`0..16`) is always valid; a named one is an entry of the same payload's
+/// namespace section, and not tiered (ADR-0072 D8a). The decoder refuses a
+/// record that breaks it, and the catalog writer stops before a swap whose
+/// payload would, so no payload the writer swaps is one a boot refuses.
+///
+/// # Errors
+/// `IndexUnknownNamespace` for a named namespace the section lacks;
+/// `IndexOnTieredNamespace` for a tiered one.
+pub fn index_namespace_rule(ns: NsId, ns_entries: &[NsSpec]) -> Result<(), CatalogError> {
+    if ns.0 < FIRST_NAMED_NS_ID {
+        return Ok(());
+    }
+    let spec =
+        ns_entries.iter().find(|e| e.id == ns).ok_or(CatalogError::IndexUnknownNamespace(ns.0))?;
+    if spec.tier.is_some() {
+        return Err(CatalogError::IndexOnTieredNamespace(ns.0));
+    }
+    Ok(())
 }
 
 /// The node's namespace catalog: the id counter plus every named entry,
@@ -172,6 +209,65 @@ pub struct NsCatalog {
     /// may still name them. Owned by the catalog writer — cell exports
     /// leave it empty. Strictly ascending; never a live entry.
     pub dropped: Vec<u32>,
+}
+
+/// The namespace section of a catalog: the id counter and every named
+/// entry. It is what a cell exports of its registry for a namespace DDL,
+/// and what the catalog writer keeps of the payload it last wrote. It has
+/// no index section and no tombstones: both are the writer's own, so no
+/// export can carry index state into a payload (ADR-0215 D3).
+///
+/// ```
+/// let next_id = inf_store::FIRST_NAMED_NS_ID;
+/// let _ = inf_store::NsExport { next_id, entries: Vec::new() };
+/// ```
+///
+/// ```compile_fail,E0560
+/// let next_id = inf_store::FIRST_NAMED_NS_ID;
+/// let index = Some(inf_store::IndexCatalog::default());
+/// let _ = inf_store::NsExport { next_id, entries: Vec::new(), index };
+/// ```
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NsExport {
+    /// As [`NsCatalog::next_id`].
+    pub next_id: u32,
+    pub entries: Vec<NsSpec>,
+    /// Canary: an export claims index state, as it did when the writer
+    /// shaped its payload from one.
+    #[cfg(inf_canary_idx_snapshot_wins)]
+    pub index: Option<IndexCatalog>,
+}
+
+impl NsExport {
+    /// The section of `next_id` and `entries`.
+    #[must_use]
+    pub fn new(next_id: u32, entries: Vec<NsSpec>) -> NsExport {
+        NsExport {
+            next_id,
+            entries,
+            #[cfg(inf_canary_idx_snapshot_wins)]
+            index: None,
+        }
+    }
+
+    /// The payload of this section, `index` and the `dropped` tombstones:
+    /// [`NsCatalog::encode`]'s bytes for them.
+    #[must_use]
+    pub fn encode_with(&self, index: &IndexCatalog, dropped: &[u32]) -> Vec<u8> {
+        encode_parts(self.next_id, &self.entries, index, dropped)
+    }
+
+    /// The catalog of this section and `index`, with no tombstone.
+    #[must_use]
+    pub fn with_index(self, index: IndexCatalog) -> NsCatalog {
+        NsCatalog { next_id: self.next_id, entries: self.entries, index, dropped: Vec::new() }
+    }
+
+    /// The section's encoded size.
+    #[must_use]
+    pub fn encoded_bytes(&self) -> usize {
+        section_bytes(&self.entries)
+    }
 }
 
 /// Why a catalog payload failed to decode. Every variant means the `META`
@@ -314,56 +410,7 @@ impl NsCatalog {
     /// live) — the writer builds it, so that is a violated invariant.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        // A capacity hint only: saturating, never a wrapped (small) one.
-        let payload = self.entries.iter().fold(0usize, |sum, e| {
-            let tier_len = if e.tier.is_some() { TIER_BLOCK_BYTES } else { 0 };
-            sum.saturating_add(17).saturating_add(tier_len).saturating_add(e.name.len())
-        });
-        let dropped_len = self.dropped.len().saturating_mul(4);
-        let mut out = Vec::with_capacity(payload.saturating_add(9).saturating_add(dropped_len));
-        let pristine = self.index.is_pristine();
-        let version = if !self.dropped.is_empty() {
-            CATALOG_VERSION_V4
-        } else if pristine {
-            CATALOG_VERSION
-        } else {
-            CATALOG_VERSION_V3
-        };
-        out.push(version);
-        out.extend_from_slice(&self.next_id.to_le_bytes());
-        out.extend_from_slice(&len_u32(self.entries.len()).to_le_bytes());
-        for e in &self.entries {
-            debug_assert!(valid_ns_name(&e.name), "catalog entries carry validated names");
-            out.extend_from_slice(&e.id.0.to_le_bytes());
-            out.push(mode_to_byte(e.mode));
-            out.push(fsync_to_byte(e));
-            out.push(policy_to_byte(e.policy));
-            out.extend_from_slice(&e.maxmemory.unwrap_or(u64::MAX).to_le_bytes());
-            match &e.tier {
-                None => out.push(0),
-                Some(tier) => {
-                    debug_assert!(tier.validate().is_ok(), "registered tier specs are validated");
-                    out.push(1);
-                    encode_tier_block(tier, &mut out);
-                }
-            }
-            out.extend_from_slice(&len_u16(e.name.len()).to_le_bytes());
-            out.extend_from_slice(&e.name);
-        }
-        if version >= CATALOG_VERSION_V3 {
-            encode_index_section(&self.index, &mut out);
-        }
-        if version >= CATALOG_VERSION_V4 {
-            debug_assert!(
-                validate_dropped(&self.dropped, self.next_id, &self.entries).is_ok(),
-                "the writer builds a rule-abiding tombstone set"
-            );
-            out.extend_from_slice(&len_u32(self.dropped.len()).to_le_bytes());
-            for id in &self.dropped {
-                out.extend_from_slice(&id.to_le_bytes());
-            }
-        }
-        out
+        encode_parts(self.next_id, &self.entries, &self.index, &self.dropped)
     }
 
     /// Decodes a v1, v2, v3, or v4 payload, enforcing every format and
@@ -409,6 +456,78 @@ impl NsCatalog {
         }
         Ok(NsCatalog { next_id, entries, index, dropped })
     }
+}
+
+/// A namespace entry's fixed bytes, its tier block and its name aside.
+const NS_ENTRY_FIXED_BYTES: usize = 18;
+/// The namespace section's own header: the counter and the entry count.
+const NS_SECTION_HEADER_BYTES: usize = 8;
+
+/// The namespace section's encoded size. Saturating: a capacity hint and a
+/// gauge, never an offset.
+fn section_bytes(entries: &[NsSpec]) -> usize {
+    entries.iter().fold(NS_SECTION_HEADER_BYTES, |sum, e| {
+        let tier = if e.tier.is_some() { TIER_BLOCK_BYTES } else { 0 };
+        sum.saturating_add(NS_ENTRY_FIXED_BYTES).saturating_add(tier).saturating_add(e.name.len())
+    })
+}
+
+/// The one encoder of a payload, from its parts ([`NsCatalog::encode`]).
+fn encode_parts(
+    next_id: u32,
+    entries: &[NsSpec],
+    index: &IndexCatalog,
+    dropped: &[u32],
+) -> Vec<u8> {
+    let dropped_len = dropped.len().saturating_mul(4);
+    let capacity = section_bytes(entries).saturating_add(1).saturating_add(dropped_len);
+    let mut out = Vec::with_capacity(capacity);
+    let version = if !dropped.is_empty() {
+        CATALOG_VERSION_V4
+    } else if index.is_pristine() {
+        CATALOG_VERSION
+    } else {
+        CATALOG_VERSION_V3
+    };
+    out.push(version);
+    out.extend_from_slice(&next_id.to_le_bytes());
+    out.extend_from_slice(&len_u32(entries.len()).to_le_bytes());
+    for entry in entries {
+        encode_entry(entry, &mut out);
+    }
+    if version >= CATALOG_VERSION_V3 {
+        encode_index_section(index, &mut out);
+    }
+    if version >= CATALOG_VERSION_V4 {
+        debug_assert!(
+            validate_dropped(dropped, next_id, entries).is_ok(),
+            "the writer builds a rule-abiding tombstone set"
+        );
+        out.extend_from_slice(&len_u32(dropped.len()).to_le_bytes());
+        for id in dropped {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn encode_entry(e: &NsSpec, out: &mut Vec<u8>) {
+    debug_assert!(valid_ns_name(&e.name), "catalog entries carry validated names");
+    out.extend_from_slice(&e.id.0.to_le_bytes());
+    out.push(mode_to_byte(e.mode));
+    out.push(fsync_to_byte(e));
+    out.push(policy_to_byte(e.policy));
+    out.extend_from_slice(&e.maxmemory.unwrap_or(u64::MAX).to_le_bytes());
+    match &e.tier {
+        None => out.push(0),
+        Some(tier) => {
+            debug_assert!(tier.validate().is_ok(), "registered tier specs are validated");
+            out.push(1);
+            encode_tier_block(tier, out);
+        }
+    }
+    out.extend_from_slice(&len_u16(e.name.len()).to_le_bytes());
+    out.extend_from_slice(&e.name);
 }
 
 /// The v4 tombstone rules (ADR-0100 D1): strictly ascending, each a named
@@ -565,19 +684,9 @@ fn decode_index_record(
     if generation < FIRST_INDEX_GENERATION {
         return Err(CatalogError::InvalidIndexRecord("reserved generation 0"));
     }
-    let ns = r.u32_le()?;
-    if ns >= FIRST_NAMED_NS_ID {
-        // Defaults (0..16) are implicitly valid; a named target must
-        // exist in this same payload, and tiered namespaces refuse
-        // indexes (ADR-0072 D8a) — bytes claiming one are corrupt.
-        let spec = ns_entries
-            .iter()
-            .find(|e| e.id.0 == ns)
-            .ok_or(CatalogError::IndexUnknownNamespace(ns))?;
-        if spec.tier.is_some() {
-            return Err(CatalogError::IndexOnTieredNamespace(ns));
-        }
-    }
+    let ns = NsId(r.u32_le()?);
+    // Bytes that break the namespace rule are corrupt.
+    index_namespace_rule(ns, ns_entries)?;
     let state = index_state_from_byte(r.u8()?)?;
     let key_type = index_key_type_from_byte(r.u8()?)?;
     let encoding_version = r.u16_le()?;
@@ -600,7 +709,7 @@ fn decode_index_record(
     if !valid_ns_name(&name) {
         return Err(CatalogError::InvalidIndexRecord("invalid index name"));
     }
-    Ok(IndexSpec { id: IndexId(id), generation, ns: NsId(ns), name, program, key_type, state })
+    Ok(IndexSpec { id: IndexId(id), generation, ns, name, program, key_type, state })
 }
 
 fn index_state_to_byte(state: IndexState) -> u8 {
@@ -843,6 +952,23 @@ mod tests {
             out.extend_from_slice(&e.name);
         }
         out
+    }
+
+    /// The section's size is what it encodes to, and a payload from its
+    /// parts is the catalog's own.
+    #[test]
+    fn a_section_encodes_as_its_catalog_and_counts_its_bytes() {
+        let tier = Some(TierSpec::for_budget(3 << 20));
+        let tiered = NsSpec { tier, ..entry(17, b"tiered", NsMode::Durable) };
+        for entries in [vec![], vec![entry(16, b"cache", NsMode::Memory), tiered]] {
+            let section = NsExport::new(20, entries);
+            let catalog = section.clone().with_index(IndexCatalog::default());
+            let bytes = section.encode_with(&catalog.index, &[]);
+            assert_eq!(bytes, catalog.encode());
+            assert_eq!(bytes.len(), section.encoded_bytes() + 1, "the version byte aside");
+            let dropped = NsCatalog { dropped: vec![18, 19], ..catalog };
+            assert_eq!(section.encode_with(&dropped.index, &[18, 19]), dropped.encode());
+        }
     }
 
     #[test]

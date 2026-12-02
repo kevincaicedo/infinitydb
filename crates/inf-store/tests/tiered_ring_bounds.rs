@@ -215,7 +215,7 @@ fn legacy_catalog_threshold_normalizes_at_seed() {
     source
         .ns_create(tiered_spec(16, b"legacy", TierSpec::for_budget(4 << 20)), &census)
         .expect("create");
-    let mut catalog = source.export_catalog(17, 0, 1);
+    let mut catalog = source.export_catalog(17).with_index(inf_store::IndexCatalog::default());
     // Forge the pre-rule shape: the registry never admits it, so write
     // the entry directly.
     catalog.entries[0].tier.as_mut().expect("tiered").blob_threshold_bytes = 1 << 24;

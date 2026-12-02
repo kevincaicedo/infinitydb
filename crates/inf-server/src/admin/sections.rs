@@ -229,6 +229,12 @@ fn memory_section(
     // used_memory and the namespace budgets — never a second ledger.
     push(text, &format!("used_memory_idx_tree:{}", g.idx_tree_bytes));
     push(text, &format!("used_memory_idx_slack:{}", g.idx_slack_bytes));
+    // The namespace section the catalog writer retains (ADR-0215 D3): node
+    // population whatever `memory_scope` says, one copy on the control
+    // thread, outside `used_memory` and every cell's fold.
+    let retained =
+        node.ddl_gauges.borrow().as_deref().map_or(0, |writer| writer.catalog_ns_retained_bytes());
+    push(text, &format!("used_memory_catalog_ns_retained:{retained}"));
     text.push_str("\r\n");
 }
 
@@ -236,7 +242,10 @@ fn memory_section(
 /// they stand: the tombstone book's word (live, ready, paceable,
 /// blocked), the writer's word, its pending DDL, the notices that retired
 /// none, the cap's paces and refusals, the tiered lifetime bound's refusals
-/// (ADR-0148 D1) and the namespace id space's (ADR-0148 D4).
+/// (ADR-0148 D1) and the namespace id space's (ADR-0148 D4), the index
+/// declaration deltas refused and the readiness deltas dropped, applied
+/// and confirmed (ADR-0216 D4, D20), and the encoded size of the namespace
+/// section the writer retains.
 fn ddl_gauge_lines(text: &mut String, node: &NodeInfo) {
     let gauges = node.ddl_gauges.borrow();
     let Some(g) = gauges.as_deref() else {
@@ -248,7 +257,8 @@ fn ddl_gauge_lines(text: &mut String, node: &NodeInfo) {
     let t = g.tombstones();
     let (busy, limit) = g.refused_capacity();
     let (tiered_busy, tiered_limit) = g.tiered_refused();
-    let values = [
+    // One value a field, by type: a field without its value does not compile.
+    let values: [u64; DDL_GAUGE_FIELDS.len()] = [
         u64::from(t.live),
         u64::from(t.ready),
         u64::from(t.paceable),
@@ -263,6 +273,11 @@ fn ddl_gauge_lines(text: &mut String, node: &NodeInfo) {
         tiered_busy,
         tiered_limit,
         g.ns_id_refused_exhausted(),
+        g.idx_delta_refused(),
+        g.idx_delta_stale(),
+        g.idx_readiness_applied(),
+        g.idx_readiness_confirmed(),
+        g.catalog_ns_retained_bytes(),
     ];
     for (field, value) in DDL_GAUGE_FIELDS.iter().zip(values) {
         push(text, &format!("{field}:{value}"));
@@ -270,7 +285,7 @@ fn ddl_gauge_lines(text: &mut String, node: &NodeInfo) {
 }
 
 /// The catalog writer's `INFO persistence` fields, in render order.
-const DDL_GAUGE_FIELDS: [&str; 14] = [
+const DDL_GAUGE_FIELDS: [&str; 19] = [
     "ns_drop_tombstones",
     "ns_drop_tombstones_ready",
     "ns_drop_tombstones_paceable",
@@ -285,6 +300,11 @@ const DDL_GAUGE_FIELDS: [&str; 14] = [
     "tiered_ns_refused_busy",
     "tiered_ns_refused_limit",
     "ns_id_refused_exhausted",
+    "idx_delta_refused",
+    "idx_delta_stale",
+    "idx_readiness_applied",
+    "idx_readiness_confirmed",
+    "catalog_ns_retained_bytes",
 ];
 
 /// `INFO` — the persistence lines.

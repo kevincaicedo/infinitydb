@@ -43,6 +43,10 @@ disallowed-methods = [
     # caller holds the reasoned allow; a test root writes its fixtures'.
     { path = "inf_log::manifest_envelope", reason = "a MANIFEST names a covered image: CoveredImage::manifest's caller alone (ADR-0221 D5)" },
     { path = "inf_log::write_manifest", reason = "a MANIFEST names a covered image: CoveredImage::manifest's caller alone (ADR-0221 D5)" },
+    # ADR-0189 D2, ADR-0216 D20: the catalog's META is written by the catalog
+    # writer's one swap, behind its commit's cuts and before any answer; a
+    # test or simulator root writes its fixtures'.
+    { path = "inf_log::meta::write_meta", reason = "the catalog's META is the catalog writer's commit's alone, behind its cuts (ADR-0189 D2)" },
     { path = "std::thread::sleep", reason = "cells park via the backend driver idle strategy, never thread::sleep" },
     # Review 2026-08-30 F-L18-05 (batch 14, ADR-0106 first amendment): the
     # ambient-clock ban is type-resolved — `use std::time::Instant;` and a

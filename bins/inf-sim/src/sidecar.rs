@@ -345,10 +345,10 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         report.trace_hash = inf_foundation::hash64(&trace, 0x4501_51DE);
         return report;
     };
-    let mut catalog = node.plane(0).keyspace().export_catalog(node.control.next_ns_id(), 3, 3);
+    let mut declared = Vec::new();
     for &(id, path, key_type) in INDEXES {
         let program = compile(path.as_bytes()).expect("valid index path").as_bytes().to_vec();
-        catalog.index.entries.push(IndexSpec {
+        declared.push(IndexSpec {
             id: IndexId(id),
             generation: u64::from(id),
             ns,
@@ -358,7 +358,11 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
             state: IndexState::Declared,
         });
     }
-    node.control.request_persist(catalog);
+    if let Err(error) =
+        crate::harness::declare_indexes(&disk, std::path::Path::new("node"), declared)
+    {
+        report.violations.push(format!("setup: the declarations' META: {error}"));
+    }
     for _ in 0..64 {
         if node.step(&mut rng, &clock, &disk, scenario.step_ns_max).is_err() {
             report.violations.push("setup: persist drain failed".into());

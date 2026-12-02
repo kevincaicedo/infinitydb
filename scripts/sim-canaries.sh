@@ -1561,6 +1561,65 @@ ordered_rows=(
   # it: the fourth ring of a killed node keeps nothing.
   "inf_canary_hold_other_description crate-test inf-server lib a_hold_alone_keeps_the_directory_locked_until_it_drops the hold alone keeps the directory locked"
   "inf_canary_hold_other_description crate-test infinityd test:owner_hold a_killed_nodes_directory_stays_locked_until_its_last_ring_is_gone the directory is free with"
+  # ADR-0216 D2, D4, D8, D20: the writer's index book, a plant a rule, each
+  # judged by the property it breaks.
+  # A delta that names a value other than its counter's next is accepted (ADR-0216 D4).
+  "inf_canary_idx_accepts_not_next crate-test inf-store test:index_book a_delta_names_the_counters_next_or_is_refused writer.next_only"
+  # A declaration delta's verdict is answered before its META swap returns (ADR-0189 D2).
+  "inf_canary_idx_answer_before_swap crate-test inf-server lib a_verdict_is_answered_over_a_durable_payload writer.ack_after_swap"
+  # A readiness delta over a Declared record is dropped (ADR-0216 D20).
+  "inf_canary_idx_backfilling_only crate-test inf-store test:index_book readiness_is_applied_from_declared_and_from_backfilling writer.readiness_outcome"
+  # A boot reads the index counters back from the records: a retired pair is issued again.
+  "inf_canary_idx_boot_counters_from_book crate-test inf-store test:index_book a_boot_keeps_the_payloads_counters writer.pair_never_reused"
+  # A Create is admitted past 64 records, over a name in use, and on no live namespace (D2).
+  "inf_canary_idx_cap_unchecked crate-test inf-store test:index_book the_book_holds_sixty_four_records writer.cap_holds"
+  # A confirmed readiness delta counts stale (ADR-0216 D20).
+  "inf_canary_idx_confirmed_counts_stale crate-test inf-server lib only_an_applied_delta_writes_and_only_a_dropped_one_is_stale writer.stale_counted"
+  # A confirmed readiness delta writes META.
+  "inf_canary_idx_confirmed_writes crate-test inf-server lib only_an_applied_delta_writes_and_only_a_dropped_one_is_stale writer.confirmed_writes_nothing"
+  "inf_canary_idx_create_ignores_name crate-test inf-store test:index_book a_name_is_unique_in_its_namespace_and_free_at_retirement writer.name_unique"
+  "inf_canary_idx_create_ignores_namespace crate-test inf-store test:index_book a_create_names_a_live_namespace writer.ns_live"
+  # A payload carries the boot's counters, not the book's: no boot decodes it (D4).
+  "inf_canary_idx_floors_not_covered crate-test inf-server lib a_payload_carries_the_books_counters writer.floors_cover"
+  # The hint moves before its swap (D20).
+  "inf_canary_idx_hint_before_swap crate-test inf-server lib the_hint_names_only_what_is_durable writer.hint_durable"
+  # A namespace DROP leaves the hint at the ranks it moved (D20).
+  "inf_canary_idx_hint_patched crate-test inf-server lib cell_0_goes_quiet_after_a_rank_shift cell 0 still sends on a quiet node"
+  # A payload whose book names a namespace its section lacks is swapped: no boot decodes it (D11.4).
+  "inf_canary_idx_payload_ns_unchecked crate-test inf-server lib a_payload_names_only_namespaces_it_holds writer.ns_live"
+  # A readiness delta declares the pair it names, or acts past the generation it names (D20).
+  "inf_canary_idx_readiness_creates crate-test inf-store test:index_book a_readiness_delta_ahead_of_its_create_is_dropped writer.readiness_inert"
+  "inf_canary_idx_readiness_ignores_generation crate-test inf-store test:index_book a_readiness_delta_acts_on_the_exact_generation writer.readiness_outcome"
+  # A Rebuild acts past the generation it names, or is refused from any state but Ready (D2).
+  "inf_canary_idx_rebuild_ignores_old crate-test inf-store test:index_book a_rebuild_names_the_current_generation writer.rebuild_exact"
+  "inf_canary_idx_rebuild_needs_ready crate-test inf-store test:index_book a_rebuild_is_accepted_from_every_state writer.verdict_table"
+  # A refused delta moves the book.
+  "inf_canary_idx_refusal_moves_state crate-test inf-store test:index_book a_refusal_moves_nothing writer.refusal_inert"
+  # A refused declaration delta writes META (ADR-0216 D4: a refusal moves and writes nothing).
+  "inf_canary_idx_refusal_writes crate-test inf-server lib a_refusal_moves_and_writes_nothing writer.refusal_inert"
+  # A Retire acts by id, past the generation it names (D2).
+  "inf_canary_idx_retire_by_id crate-test inf-store test:index_book a_retire_acts_on_the_exact_pair writer.retire_exact"
+  # A legacy `Dropping` record is seeded (ADR-0216 D8).
+  "inf_canary_idx_seed_keeps_dropping crate-test inf-store test:index_book a_legacy_dropping_record_is_never_seeded writer.dropping_not_seeded"
+  # A boot does not derive the hint (D20).
+  "inf_canary_idx_seed_skips_hint crate-test inf-server lib a_boot_derives_the_hint writer.hint_derived"
+  # A payload keeps the boot's legacy `Dropping` records (D8).
+  "inf_canary_idx_shape_keeps_dropping crate-test inf-server lib a_dropping_record_leaves_at_the_first_swap writer.dropping_removed"
+  # An export's index section replaces the writer's book (ADR-0215 D3).
+  "inf_canary_idx_snapshot_wins crate-test inf-server lib no_export_reaches_the_index_catalog writer.snapshot_inert"
+  # The same plant under ADR-0075 A1's races, cut at every step and booted from the disk: each
+  # race's barred record comes back.
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_retired_index_stays_retired_through_every_cut writer.no_resurrect"
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib an_index_never_declared_reaches_no_catalog_through_any_cut writer.no_phantom"
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_rebuilt_index_keeps_no_old_generation_through_any_cut writer.no_resurrect"
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_ready_index_rebuilt_keeps_no_old_generation_through_any_cut writer.no_resurrect"
+  # The export re-seeds the dropped namespace's record: the writer stops before
+  # the swap whose payload no boot decodes (ADR-0216 D11.4).
+  "inf_canary_idx_snapshot_wins crate-test inf-sim lib a_dropped_namespace_keeps_no_index_through_any_cut the book names a namespace its payload lacks"
+  # A dropped readiness delta counts nothing.
+  "inf_canary_idx_stale_uncounted crate-test inf-server lib only_an_applied_delta_writes_and_only_a_dropped_one_is_stale writer.stale_counted"
+  # A Create on a tiered namespace is accepted: no boot decodes its payload (D3, D11).
+  "inf_canary_idx_tiered_accepted crate-test inf-store test:index_book a_create_on_a_tiered_namespace_is_refused the payload decodes at a boot"
   # A keyed wait dropped under its queue's hold keeps its slot until the hold is released
   # (ADR-0177 D4), so the hold reads that slot and no later occupant. Planted, the drop frees the
   # slot at once, and the gate holds one slot fewer than the model.
@@ -1624,6 +1683,8 @@ ordered_rows=(
   # A cell makes one ns-apply pump per peer at plane start, the class's `N - 1` slots full at
   # assembly (ADR-0177 D2). Planted, plane start makes one more, and the class refuses it there.
   "inf_canary_ns_apply_pump_extra m0-smoke ns-apply-tasks-full-at-assembly"
+  # A namespace DROP keeps its index records in the writer's book (ADR-0216 D2).
+  "inf_canary_ns_index_record_kept crate-test inf-store test:index_book a_dropped_namespaces_records_leave_with_it writer.ns_live"
   # ADR-0218 A2: a list's number is its members whose slot no `PUBLISH` counts. Planted: the end
   # of stream leaves it (too low), a commit joins every member counted (too low), and a removal
   # takes an uncounted member out as a counted one (too high). Each is read at the wire too, where

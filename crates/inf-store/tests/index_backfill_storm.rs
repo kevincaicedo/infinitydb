@@ -505,6 +505,13 @@ fn eviction_during_backfill_converges() {
     let _ = rng;
 }
 
+/// The catalog a boot of `ks` would seed: its namespaces and declarations.
+fn seeded_catalog(ks: &Keyspace) -> inf_store::NsCatalog {
+    let entries = ks.idx_registry().iter().cloned().collect();
+    let index = inf_store::IndexCatalog { next_id: 100, next_generation: 100, entries };
+    ks.export_catalog(17).with_index(index)
+}
+
 /// The restart regression (S05 AC 3's keyspace-level leg; ADR-0216 D8 +
 /// D15): a "boot" mid-walk regresses every index to
 /// `backfilling`, the binding gate refuses typed while rebuilding, the
@@ -525,7 +532,7 @@ fn restart_regresses_and_rebuilds_cleanly() {
     assert!(!all_cell_ready(&ks), "mid-walk by construction");
     let scanned_before: u64 = ks.idx_backfill_progress().iter().map(|p| p.docs_scanned).sum();
     assert!(scanned_before > 0, "the walk had progress to lose");
-    let catalog = ks.export_catalog(17, 100, 100);
+    let catalog = seeded_catalog(&ks);
     ks.seed_catalog(&catalog, &census).expect("seed");
     // Regression: every state is backfilling, no job survives, binding
     // refuses typed — partial results are unrepresentable.
@@ -547,7 +554,7 @@ fn restart_regresses_and_rebuilds_cleanly() {
         for &(id, ..) in INDEXES {
             ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
         }
-        ks.export_catalog(17, 100, 100)
+        seeded_catalog(&ks)
     };
     ks.seed_catalog(&ready_catalog, &census).expect("seed");
     for &(id, ..) in INDEXES {
@@ -641,12 +648,15 @@ fn slots_reports_and_candidates_track_the_registry() {
     for (rank, &(id, ..)) in INDEXES.iter().enumerate() {
         assert_eq!(ks.idx_slot_of(IndexId(id)), Some(rank), "rank = id order");
     }
-    assert!(ks.idx_ready_reports().is_empty(), "nothing ready before the walk");
+    assert!(
+        ks.idx_ready_reports(&ks.idx_slot_ranks()).collect::<Vec<_>>().is_empty(),
+        "nothing ready before the walk"
+    );
     run_to_ready(&mut ks, now, BackfillBudget::default(), 64);
-    let mut reports = ks.idx_ready_reports();
+    let mut reports = ks.idx_ready_reports(&ks.idx_slot_ranks()).collect::<Vec<_>>();
     reports.sort_unstable();
     assert_eq!(reports, vec![(0, 1), (1, 2), (2, 3), (3, 4)], "slot → generation");
-    let candidates = ks.idx_fleet_candidates();
+    let candidates = ks.idx_fleet_candidates(&ks.idx_slot_ranks());
     assert_eq!(candidates.len(), INDEXES.len(), "catalog still backfilling pre-flip");
     // The flip (the plane's half, driven manually here) retires the
     // candidates and the published rows.
@@ -654,9 +664,13 @@ fn slots_reports_and_candidates_track_the_registry() {
         ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
     }
     ks.idx_backfill_tick(now, BackfillBudget::default());
-    assert!(ks.idx_fleet_candidates().is_empty());
+    assert!(ks.idx_fleet_candidates(&ks.idx_slot_ranks()).is_empty());
     assert!(ks.idx_backfill_progress().is_empty(), "published rows retire on the flip");
-    assert_eq!(ks.idx_ready_reports().len(), INDEXES.len(), "republication continues");
+    assert_eq!(
+        ks.idx_ready_reports(&ks.idx_slot_ranks()).collect::<Vec<_>>().len(),
+        INDEXES.len(),
+        "republication continues"
+    );
     // Dropping index 2 shifts later ranks; generation-exact matching
     // keeps stale board words harmless (ADR-0216 D17 — asserted at the
     // board level in inf-server's tests).
@@ -754,7 +768,10 @@ fn rebuild_resets_the_job_at_the_new_generation() {
     let spec = ks.idx_registry().get_by_id(IndexId(1)).expect("entry");
     assert_eq!(spec.generation, 51);
     assert_eq!(
-        ks.idx_ready_reports().iter().find(|&&(slot, _)| slot == 0),
+        ks.idx_ready_reports(&ks.idx_slot_ranks())
+            .collect::<Vec<_>>()
+            .iter()
+            .find(|&&(slot, _)| slot == 0),
         Some(&(0usize, 51u64)),
         "the report carries the rebuilt generation"
     );
