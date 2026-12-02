@@ -162,11 +162,12 @@ fn a_table_command_waits_behind_a_blocked_command() {
     assert_eq!(String::from_utf8_lossy(&rig.written(0, 7)), want);
 }
 
-/// The record's order: `resolve`'s refusals before any guard (no guard
-/// ran: the resolved count stays 0), then the loading node, the unavailable
-/// namespace, the RESP2 subscriber; the owner's dropped namespace last.
+/// A table command is refused in one order: `resolve`'s refusals before any
+/// guard (no guard ran: the resolved count stays 0), then the origin's half
+/// (the loading node, the unavailable namespace, the RESP2 subscriber), then
+/// the owner's (its dropped namespace).
 #[test]
-fn table_refusals_come_in_the_records_order() {
+fn table_refusals_come_resolve_then_origin_then_owner() {
     let mut rig = node(None);
     rig.accept(0, 7);
     rig.rounds(2);

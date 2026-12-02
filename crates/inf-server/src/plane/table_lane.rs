@@ -59,7 +59,7 @@ fn note_resolved<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 }
 
 /// The form's placement. A table command's owners receive it as a typed op
-/// and run their own half; stage 1's forms run on the connection's cell.
+/// and run their own half; a `Local` form runs on the connection's cell.
 fn route<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     routed: Routed,
