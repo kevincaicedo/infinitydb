@@ -262,6 +262,7 @@ impl Rig {
         let seed = NsExport::new(40, NAMED.map(namespace).to_vec()).with_index(index);
         let fs = MemFs::new();
         fs.create_dir_all(Path::new(DIR)).expect("the data directory");
+        #[allow(clippy::disallowed_methods, reason = "test-only: a fixture's own META")]
         inf_log::meta::write_meta(&fs, Path::new(DIR), &seed.encode()).expect("seed META");
         Rig::boot(fs)
     }
