@@ -41,7 +41,10 @@ use inf_alloc::ArenaAddr;
 use inf_doc::path::compile;
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
-use inf_store::{Index, IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, NsId, StoreConfig};
+use inf_store::{
+    Index, IndexId, IndexKeyType, IndexSpec, IndexState, InstanceIssuer, Keyspace, NsId,
+    StoreConfig,
+};
 
 const ROUNDS: usize = 15;
 const OPS_PER_ROUND: usize = 200_000;
@@ -138,7 +141,7 @@ fn removing_updates(n: u64) {
 }
 
 fn each_exact_walks(n: u64) {
-    let mut index: Index = Index::with_capacity(n as usize);
+    let mut index: Index = Index::with_capacity(n as usize, InstanceIssuer::new().mint());
     let mut rng = SplitMix(0xA11A_1DE7);
     let hashes: Vec<u64> = (0..n).map(|_| rng.next()).collect();
     for (i, hash) in hashes.iter().enumerate() {

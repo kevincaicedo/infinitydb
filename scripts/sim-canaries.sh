@@ -1288,6 +1288,10 @@ ordered_rows=(
   # A panicked cell's ring is closed, and its memory freed, under the kernel's requests (the panic's end, inf-runtime).
   "inf_canary_cell_panic_unwinds crate-test inf-runtime/uring test:owner_hold a_panicked_cells_memory_is_whole_until_its_process_has_ended memory the kernel is over was freed"
   "inf_canary_cell_panic_unwinds crate-test infinityd test:owner_hold a_panicked_cell_ends_the_node_with_its_ring_and_its_log_open ring is open until the process has ended"
+  # A checkpoint walk's chain position is honoured only by the record table that issued it
+  # (ADR-0213 D3). Planted, by any table rebuilt as often.
+  "inf_canary_chainpos_rebuilds_only crate-test inf-store lib a_chain_position_is_void_in_a_table_that_did_not_issue_it a new table restarts the group"
+  "inf_canary_chainpos_rebuilds_only crate-test inf-store test:ckpt_walk_resume a_position_is_void_in_the_table_a_keyspace_replaces every key of the new table"
   # A slot takes the largest power-of-two chunk one 64 KiB allocation holds, at most 64 slots,
   # and the builder takes no other count (ADR-0194 A1). Planted, chunk_slots_for answers 64 at
   # every width, the fixed chunk, and a slab of 1,032 B slots in chunks of 32 is refused.
@@ -1417,6 +1421,10 @@ ordered_rows=(
   # its map filled whole at assembly (ADR-0177 D5). Planted, the build also holds the cell's
   # own id, past the map's cap of `cells - 1`, and the plane's assembly refuses it.
   "inf_canary_credit_waiter_key_extra m0-smoke credit-waiter-keys-full-at-assembly"
+  # An index cursor's hint is honoured only by the tree that issued it (ADR-0213 D3). Planted, by
+  # any tree at the hint's mutation count.
+  "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_across_each_site_that_empties_a_tree the first past the resume"
+  "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_in_a_tree_that_did_not_issue_it the first pair past the resume pair"
   # The DDL wait list holds its one key from its build, as the checkpoint list does. Planted,
   # the build holds a second key, and the plane's assembly refuses it.
   "inf_canary_ddl_waiter_key_extra m0-smoke ddl-waiter-keys-full-at-assembly"
@@ -1534,6 +1542,20 @@ ordered_rows=(
   # arm, where the escaped clone must keep the finished task Retired.
   "inf_canary_header_reused_with_wakers crate-test inf-runtime test:waker_threads a_retired_slot_is_never_reused_while_a_waker_names_its_header no stale clone activates the new occupant"
   "inf_canary_header_reused_with_wakers crate-test inf-runtime test:executor escaped_waker_clone_on_fast_path_is_harmless the escaped clone keeps the finished task Retired"
+  # An ordered map's suffix heap, against its model: a block is rounded up to a power of two; a
+  # free takes any length at its address; a free takes a block that is free already; an acquire
+  # leaves the list heads to the first draw after it; the trim mark counts spares under a live
+  # last chunk; a block that merges with the one before it keeps its first tag; a free merges
+  # with no neighbour; a draw takes its free block whole. Each test replays the operation of the
+  # model's property, at the shipped sizes.
+  "inf_canary_heap_blocks_power_of_two crate-test inf-store lib one_length_holds_its_blocks_alone B an entry past its suffix"
+  "inf_canary_heap_free_ignores_length crate-test inf-store lib a_free_of_another_length_is_refused 32 B were freed as"
+  "inf_canary_heap_free_unchecked crate-test inf-store lib a_second_free_is_refused a free block was freed again"
+  "inf_canary_heap_heads_late crate-test inf-store lib an_owned_draw_makes_no_allocator_call an owned draw called the allocator"
+  "inf_canary_heap_mark_counts_pinned crate-test inf-store lib a_spare_under_a_live_last_chunk_is_pinned a heap no step can trim is marked"
+  "inf_canary_heap_merge_keeps_tag crate-test inf-store lib a_block_that_merged_backward_is_not_freed_again a merged block was freed again"
+  "inf_canary_heap_merge_skipped crate-test inf-store lib freed_neighbours_are_one_block two freed neighbours serve a request of their sum"
+  "inf_canary_heap_never_splits crate-test inf-store lib a_draw_is_its_requests_size a draw leaves the rest of the block it was cut from"
   # The hold a boot mints is the description of the directory it locked, so its rings keep the
   # lock (ADR-0222 D1, D3). Planted, the hold is another open of the directory, with no lock on
   # it: the fourth ring of a killed node keeps nothing.
@@ -1771,6 +1793,13 @@ ordered_rows=(
   # is dropped with its edit: the documents hold, the replies do not.
   "inf_canary_plan_contained_skipped crate-test inf-doc test:json_apply contained_sites_keep_their_verdicts_and_the_outer_edits_document right: 6"
   "inf_canary_plan_contained_skipped crate-test inf-doc test:json_apply contained_array_sites_answer_from_the_pre_image right: [Some("
+  # An ordered map's node pool, against its model and the allocator's own
+  # account: the debug check of a second release is gone; a release
+  # allocates; a chunk no id entered is left out of the bytes. Each test
+  # replays the operation of the model's property, at the shipped sizes.
+  "inf_canary_pool_double_release crate-test inf-store lib a_second_release_of_an_id_is_caught a free id was released again"
+  "inf_canary_pool_release_allocs crate-test inf-store lib a_release_makes_no_allocator_call a release called the allocator"
+  "inf_canary_pool_spare_uncounted crate-test inf-store lib a_spare_chunk_is_counted memory after Acquire"
   # ADR-0156 D3: a control post sends the worker's wake after its message.
   # Planted, it sends none, and a waiting worker sleeps with the message
   # queued.
@@ -1938,6 +1967,12 @@ ordered_rows=(
   # A ring holds the data directory from before its first request (ADR-0222 D3). Planted, it
   # registers nothing and is still given a pin.
   "inf_canary_ring_unpinned crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
+  "inf_canary_sep_copies_whole_key crate-test inf-store lib one_length_holds_its_blocks_alone B an entry past its suffix"
+  "inf_canary_sep_keeps_length_past_key crate-test inf-store lib every_cut_and_repoint_parts_its_keys re-pointed at"
+  "inf_canary_sep_keeps_shared_only crate-test inf-store lib the_directed_rows_hold_after_every_step left: Err(Fence"
+  "inf_canary_sep_repoint_after_free crate-test inf-store lib the_directed_rows_hold_after_every_step a separator reads the block a removal frees"
+  "inf_canary_sep_repoint_keeps_ref crate-test inf-store lib every_cut_and_repoint_parts_its_keys re-pointed at"
+  "inf_canary_sep_repoint_missed crate-test inf-store lib an_insert_in_front_repoints_the_separator left: Err(View"
   # The resumable JSON serializer: a step's rules, one plant each, read by the frozen serializer
   # and the per-step holds of `inf-doc`'s `ser_tests`.
   # A value's indentation starts at the depth of the wrapper it nests in. Planted, at 0.
@@ -2032,6 +2067,14 @@ ordered_rows=(
   # Planted, the clock alone, and at the stall's end a client whose PING waits in the net for a
   # receive buffer is closed with it unread.
   "inf_canary_timeout_since_ignores_stall crate-test inf-sim lib timeout_spares_the_replies_of_a_stalled_cell reply-owed-close"
+  # A flush, a rebuild, a sidecar's discard and a boot veto's discharge empty an index's tree in
+  # place, and the ticks free its chunks. Planted, a new tree takes its place and the old one is
+  # dropped in the step.
+  "inf_canary_tree_dropped_inline crate-test inf-store lib a_site_that_empties_a_tree_frees_nothing_and_the_ticks_free_the_rest chunks freed inside the step"
+  # A trim step of that pool frees past its budget.
+  "inf_canary_trim_unbounded crate-test inf-store lib a_trim_step_keeps_to_its_budget on a budget of 1"
+  # And so does the cell's MAINTAIN tick, over every marked tree's pools.
+  "inf_canary_trim_unbounded crate-test inf-store lib a_tick_keeps_to_its_budget a tick of 0 freed"
   # ADR-0156 D3: only a consumed `Unlinked` or `AlreadyAbsent` drops a file's
   # owner. Planted, the cell drops it at any result, so a failed unlink is
   # never retried, and the dropped namespace's file is on the disk once

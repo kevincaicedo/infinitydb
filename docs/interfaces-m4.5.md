@@ -8,7 +8,7 @@ Status column tracks arrival.
 
 | Interface | Crate | Status |
 |-----------|-------|--------|
-| Ordered-map API (insert/remove/range-cursor over (typed key bytes, ref); re-seek cursors, never pinned) | `inf-store` | implemented (M4.5-S01 — `OrderedMap` over the `Fixed8`/`VarKey` schemes, `OrderedCursor`; arena/node layout internal) |
+| Ordered-map API (insert/remove/range-cursor over (typed key bytes, ref); re-seek cursors, never pinned) | `inf-store` | implemented (M4.5-S01 — `OrderedMap` over the `Fixed8`/`VarKey` schemes, `OrderedCursor`; arena/node layout internal; `OrderedMap::new` takes the instance's stamp, minted by the cell's one `InstanceIssuer`, and there is no `Default`; a cursor's hint is honoured only by the instance and mutation count that issued it, and otherwise the cursor re-seeks from the resume pair it owns, ADR-0213) |
 | Typed index-key encoding v1 (order-preserving; version bound out-of-band) | `inf-store` | implemented (M4.5-S02, ADR-0074 — `index_key`; `INDEX_KEY_ENCODING_VERSION = 1` binds in the registry + sidecar header, never in key bytes) |
 | Index registry entry `{id, generation, ns, path program bytes, key type, state}` | `inf-store` | implemented (M4.5-S03, ADR-0216 D10 — `IndexSpec`/`IndexRegistry`, per cell; `INDEXES_PER_NODE_MAX = 64`) |
 | Index catalog persistence (namespace-catalog payload **v3**; v2 byte-identical while pristine) | `inf-store` (encoding) / `inf-server` (swap) | implemented (M4.5-S03, ADR-0216 D11 — index records + never-regressing id/generation counters ride the `META` swap; `fuzz_catalog` in the same PR) |
@@ -58,6 +58,15 @@ Status column tracks arrival.
 - **Accounting (ADR-0216 D12):** `idx_tree_bytes`/`idx_slack_bytes` are
   L5 domains folded into `MemoryReport`, `INFO memory`, and the
   namespace budget comparison (`MAXMEMORY` counts index bytes).
+- **Teardown:** `FLUSH*`, a rebuild, a sidecar's discard and a boot
+  veto's discharge empty an index's tree in place (`IndexTree::truncate`,
+  O(1), no allocator call); its chunks stay in `idx_tree_bytes` as spares.
+  `Keyspace::idx_trim_tick` (MAINTAIN, one Maintenance unit an allocation)
+  frees them, all but one a pool, and an eviction pass over its target
+  frees the spares that target counts before any key. `INFO`, this cell:
+  `idx_trim_allocations` and `idx_tree_unsliced_drops` (chunks a drop
+  freed at once) and `idx_reserve_short` are counters of the boot,
+  `idx_heap_free_bytes` and `idx_heap_pinned_bytes` gauges.
 
 ## Maintenance surface (M4.5-S04; mechanics ADR-0139, which supersedes ADR-0076)
 
@@ -199,7 +208,9 @@ Status column tracks arrival.
 - **Writer:** the checkpoint's sidecar phase runs after `walk_done`
   (derived data last) — `Keyspace::idx_sidecar_candidates` captures the
   emission plan (converged + non-degraded only, D1),
-  `idx_sidecar_emit` streams each tree through its re-seek cursor, and
+  `idx_sidecar_emit` streams each tree through its re-seek cursor (a tree
+  that took the first one's place is a new instance: the cursor re-seeks in
+  it and the stream stays strictly ascending, ADR-0213 D4), and
   `IckStream::stage_idx_entry / stage_idx_final` (sync tier:
   `SyncIckWriter::append_idx_entry / append_idx_final`) frame the
   sections. Eligibility re-checks between slices; any change abandons

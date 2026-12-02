@@ -28,10 +28,10 @@ use inf_log::{
 use inf_store::KeyHasher;
 use inf_store::{
     AddrClass, AddressSpaceConfig, CompactionConfig, CompactionWork, DemotionConfig, Displaced,
-    Index, KeyWindow, LogicalAddr, RebuildStep, SHADOW_READS_IN_FLIGHT, SHADOW_TICKETS_CAP,
-    SettleError, SettleOutcome, SettleReason, SettleSlot, ShadowProbe, ShadowRebuildError,
-    ShadowRefusal, ShadowVerdict, TieredLookup, TieredMode, TieredTable, forced_collision_pair,
-    forced_collision_triple,
+    Index, InstanceIssuer, KeyWindow, LogicalAddr, RebuildStep, SHADOW_READS_IN_FLIGHT,
+    SHADOW_TICKETS_CAP, SettleError, SettleOutcome, SettleReason, SettleSlot, ShadowProbe,
+    ShadowRebuildError, ShadowRefusal, ShadowVerdict, TieredLookup, TieredMode, TieredTable,
+    forced_collision_pair, forced_collision_triple,
 };
 
 /// A rebuild driver for tables whose walk must hand back nothing: any
@@ -84,6 +84,7 @@ impl Harness {
             64,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("reservation");
         // The arm under test; the shipping default is off (ADR-0093 D8).
@@ -292,7 +293,7 @@ fn ram_verified_slot_outranks_a_cold_twin() {
     let cold = LogicalAddr::from_raw(100).expect("small");
     let ram = LogicalAddr::from_raw(200).expect("small");
     for order in [[cold, ram], [ram, cold]] {
-        let mut index: Index<TieredMode> = Index::with_capacity(16);
+        let mut index: Index<TieredMode> = Index::with_capacity(16, InstanceIssuer::new().mint());
         for addr in order {
             index.insert(hash, addr);
         }
@@ -563,7 +564,7 @@ fn the_probe_distinguishes_exact_from_fingerprint_candidates() {
     // Many: two exact-hash cold slots — forced at the index level (the
     // probe's classifier is what is under test).
     let forced = 0x1234_5678_9ABC_DEF0u64;
-    let mut index: Index<TieredMode> = Index::with_capacity(16);
+    let mut index: Index<TieredMode> = Index::with_capacity(16, InstanceIssuer::new().mint());
     index.insert(forced, LogicalAddr::from_raw(10).expect("small"));
     index.insert(forced, LogicalAddr::from_raw(20).expect("small"));
     let mut n = 0;
@@ -676,6 +677,7 @@ fn recovery_appliers_reform_pairs_in_both_orders() {
             64,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("reservation")
     };
@@ -937,6 +939,7 @@ fn recovered_table_sized(initial_keys: usize) -> TieredTable {
         initial_keys,
         KeyHasher::default(),
         &census,
+        &mut InstanceIssuer::new(),
     )
     .expect("reservation");
     t.seed_recovered_files(
@@ -1508,6 +1511,7 @@ impl Rig {
             2048,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("ring");
         let flush = TierFlush::new(

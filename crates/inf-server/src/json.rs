@@ -2083,6 +2083,7 @@ pub static JSON_REPLY_SHAPES: &[ReplyShape] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use inf_store::InstanceIssuer;
     use inf_wire::Protocol;
 
     fn durable_cx(budget: usize, record_max: usize) -> ConnCx {
@@ -2102,7 +2103,7 @@ mod tests {
             (1, usize::MAX, b"-BUSY".as_slice()),
             (usize::MAX, 1, b"-ERR document too large".as_slice()),
         ] {
-            let mut store = CellStore::new(Default::default());
+            let mut store = CellStore::new(Default::default(), &mut InstanceIssuer::new());
             let cx = durable_cx(budget, record_max);
             let mut out = inf_wire::ReplyStream::new(Vec::new());
             {
@@ -2134,7 +2135,7 @@ mod tests {
     /// staging admission, with the doc-log scratch cleared afterwards.
     fn pop_store(budget: usize) -> (CellStore, Vec<u8>) {
         let config = inf_store::StoreConfig { doc_max_reply_bytes: budget, ..Default::default() };
-        let mut store = CellStore::new(config);
+        let mut store = CellStore::new(config, &mut InstanceIssuer::new());
         let cx = durable_cx(usize::MAX, usize::MAX);
         let element = format!("\"{}\"", "y".repeat(40_000));
         let doc = format!("[[[{element}]]]");
@@ -2203,7 +2204,7 @@ mod tests {
     /// one entry less pays for the walk and not for the writer's last block.
     #[test]
     fn a_reply_writer_the_meter_stops_leaves_its_refusal_alone() {
-        let mut store = CellStore::new(Default::default());
+        let mut store = CellStore::new(Default::default(), &mut InstanceIssuer::new());
         let cx = ConnCx::try_default().expect("fixture cache allocation");
         let now = Nanos::from_millis(1);
         let key = "k".repeat(1000);
@@ -2291,7 +2292,7 @@ mod tests {
     /// empties the set by hand to reach the one state the type rules out.
     #[test]
     fn a_committed_edit_without_a_delta_count_logs_its_full_image() {
-        let mut store = CellStore::new(Default::default());
+        let mut store = CellStore::new(Default::default(), &mut InstanceIssuer::new());
         let cx = durable_cx(usize::MAX, usize::MAX);
         let now = Nanos::from_millis(1);
         let set = run(&[b"JSON.SET", b"doc", b"$", br#"{"arr":[1]}"#], &mut store, &cx, now);
@@ -2325,7 +2326,7 @@ mod tests {
     #[test]
     fn reply_refusals_fold_into_this_cells_counters() {
         let config = inf_store::StoreConfig { doc_max_reply_bytes: 11, ..Default::default() };
-        let mut store = CellStore::new(config);
+        let mut store = CellStore::new(config, &mut InstanceIssuer::new());
         let cx = durable_cx(usize::MAX, usize::MAX);
         let now = Nanos::from_millis(1);
         let node = &cx.node;
@@ -2381,7 +2382,7 @@ mod tests {
     /// test clears it after setup and before each refused command.
     #[test]
     fn path_refusals_change_nothing() {
-        let mut store = CellStore::new(Default::default());
+        let mut store = CellStore::new(Default::default(), &mut InstanceIssuer::new());
         let cx = durable_cx(usize::MAX, usize::MAX);
         let now = Nanos::from_millis(1);
         let (arrays, objects) = (nested_arrays(DEPTH_FIXTURE), nested_objects(DEPTH_FIXTURE));

@@ -25,6 +25,7 @@ use inf_foundation::time::Nanos;
 use crate::doc::{self, DocStore};
 use crate::evict::{self, EvictState, EvictStats, EvictionPolicy, Tracking};
 use crate::index::{ChainPos, Index, WalkCursor};
+use crate::instance::InstanceIssuer;
 use crate::record::{
     HEADER_LEN, InternalDeadline, MAX_EXPIRE_MS, MAX_KEY_LEN, MAX_VAL_LEN, RecordKind, RecordSpec,
     RecordView, TypeTag, flags_ref_decrement, flags_ref_saturate, flags_ref_write,
@@ -1679,15 +1680,17 @@ impl CellStore {
 
     /// `FLUSHDB`/`FLUSHALL` (this cell's slice): drop every record, reset
     /// the schedule with the table, keep lifetime counters (Redis flush
-    /// does not reset stats).
-    pub fn flush(&mut self, now: Nanos) {
+    /// does not reset stats). `issuer` is the cell's: every table and tree
+    /// that takes an old one's place is a new instance (ADR-0213 D2).
+    pub fn flush(&mut self, now: Nanos, issuer: &mut InstanceIssuer) {
         self.arena = Arena::new(self.cfg.arena);
-        self.reset_records(self.cfg.initial_keys.max(64), now.0 / 1_000_000);
+        let keys = self.cfg.initial_keys.max(64);
+        self.reset_records(keys, now.0 / 1_000_000, issuer.mint());
         self.docs.reset(&self.cfg);
         // FLUSH* is a removal class (ADR-0072 D6): a bulk replace runs
         // the whole-namespace index truncate, never N removals.
         // Declarations survive; an empty namespace projects empty trees.
-        self.idx.truncate_all();
+        self.idx.truncate_all(issuer);
         self.evict.hand = 0;
     }
 }

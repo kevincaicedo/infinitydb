@@ -11,7 +11,8 @@ use std::collections::HashMap;
 
 use inf_foundation::time::Nanos;
 use inf_store::{
-    CellStore, ExpireCond, OpError, SetCond, SetExpire, SetOptions, SetOutcome, StoreConfig, Ttl,
+    CellStore, ExpireCond, InstanceIssuer, OpError, SetCond, SetExpire, SetOptions, SetOutcome,
+    StoreConfig, Ttl,
 };
 
 /// Reference model: value + optional absolute expiry (ms).
@@ -43,7 +44,7 @@ fn ms(now_ms: u64) -> Nanos {
 #[test]
 fn storm_matches_reference_model() {
     let ops: usize = if cfg!(miri) { 1_500 } else { 120_000 };
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
     let mut model = Model::default();
     let mut now_ms: u64 = 1;
 
@@ -245,7 +246,7 @@ fn storm_matches_reference_model() {
 
 #[test]
 fn get_many_matches_get_including_duplicate_expired_keys() {
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
     store.set(b"live", b"v", SetOptions::default(), ms(1)).expect("set");
     store
         .set(
@@ -270,7 +271,7 @@ fn get_many_matches_get_including_duplicate_expired_keys() {
 
 #[test]
 fn getdel_and_type_basics() {
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
     let now = Nanos(0);
     assert_eq!(store.getdel(b"nope", now), None);
     store.set(b"k", b"v1", SetOptions::default(), now).expect("set");
@@ -282,11 +283,14 @@ fn getdel_and_type_basics() {
 
 #[test]
 fn out_of_memory_is_an_error_not_a_panic() {
-    let mut store = CellStore::new(StoreConfig {
-        arena: inf_alloc::ArenaConfig { chunk_size: 64 << 10, max_resident: Some(64 << 10) },
-        initial_keys: 16,
-        ..StoreConfig::default()
-    });
+    let mut store = CellStore::new(
+        StoreConfig {
+            arena: inf_alloc::ArenaConfig { chunk_size: 64 << 10, max_resident: Some(64 << 10) },
+            initial_keys: 16,
+            ..StoreConfig::default()
+        },
+        &mut InstanceIssuer::new(),
+    );
     let now = Nanos(0);
     let value = vec![0xAB; 1 << 10];
     let mut wrote = 0;
@@ -340,7 +344,7 @@ fn get_many_never_reads_a_record_the_exact_path_reaped() {
     const KEY_J: &str = "l05-04:j:16700306";
     // The default table is 128 slots = 8 groups (`initial_keys.max(64)`).
     const GROUP_MASK: u64 = 7;
-    let mut store = CellStore::new(StoreConfig::default());
+    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
     let fp = |h: u64| h >> 42;
     let (h_i, h_x, h_j) = (
         store.hash_key(KEY_I.as_bytes()),

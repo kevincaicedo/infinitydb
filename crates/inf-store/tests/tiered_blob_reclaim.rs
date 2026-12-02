@@ -46,7 +46,7 @@ use inf_log::{
 use inf_store::KeyHasher;
 use inf_store::{
     AddressSpaceConfig, BLOB_RECLAIM_PER_SLICE_DEFAULT, BlobConfig, CompactionConfig,
-    CompactionWork, DemotionConfig, LogicalAddr, TieredTable,
+    CompactionWork, DemotionConfig, InstanceIssuer, LogicalAddr, TieredTable,
 };
 
 #[cfg(unix)]
@@ -117,6 +117,7 @@ impl<F: SegmentFs + Clone> Rig<F> {
             2048,
             KeyHasher::default(),
             &census,
+            &mut InstanceIssuer::new(),
         )
         .expect("ring");
         table.set_blob_config(BlobConfig { threshold_bytes: THRESHOLD, max_bytes: 1 << 20 });
@@ -443,6 +444,7 @@ fn boot_orphan_sweep_quarantines_before_destruction() {
         2048,
         KeyHasher::default(),
         &census,
+        &mut InstanceIssuer::new(),
     )
     .expect("ring");
     boot.restore_extent_entry(addr1, e1, len1);
@@ -501,6 +503,7 @@ fn boot_orphan_sweep_quarantines_before_destruction() {
         2048,
         KeyHasher::default(),
         &census,
+        &mut InstanceIssuer::new(),
     )
     .expect("ring");
     boot2.restore_extent_entry(addr1, e1, len1);

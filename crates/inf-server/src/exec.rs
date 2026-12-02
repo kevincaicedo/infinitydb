@@ -1693,7 +1693,7 @@ fn flush(
         }
     }
     match db {
-        Some(db) => ks.db_mut(usize::from(db)).flush(now),
+        Some(db) => ks.flush_ns(inf_store::NsId(u32::from(db)), now),
         None => ks.flush_all(now),
     }
     w.simple("OK");
@@ -3777,11 +3777,65 @@ mod tests {
         assert!(ks.over_limit(), "pressure visible immediately after CONFIG SET");
         let mut rounds = 0;
         while ks.over_limit() && rounds < 10_000 {
-            ks.evict_tick(Nanos(1), inf_store::EvictBudget::default());
+            let spares = &mut inf_store::TrimAllowance::tick();
+            ks.evict_tick(Nanos(1), inf_store::EvictBudget::default(), spares);
             rounds += 1;
         }
         assert!(ks.used_bytes() <= limit, "MAINTAIN slices must reach the new budget");
         let info = String::from_utf8(run(&mut cx, &mut ks, &[b"INFO", b"stats"])).expect("ascii");
         assert!(!info.contains("evicted_keys:0"), "evicted_keys must be real: {info}");
+    }
+
+    /// `FLUSHDB` of an indexed db frees none of its trees: `INFO` counts
+    /// their bytes until the MAINTAIN ticks free them, and counts what they
+    /// freed.
+    #[cfg(feature = "doc")]
+    #[test]
+    fn info_reads_the_trim_of_a_flushed_index() {
+        use inf_store::{IndexId, IndexKeyType, IndexSpec, IndexState, NsId, PkRef};
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut ks = Keyspace::new(StoreConfig::default());
+        let id = IndexId(1);
+        ks.idx_create(IndexSpec {
+            id,
+            generation: 1,
+            ns: NsId(0),
+            name: b"by-n".to_vec(),
+            program: inf_doc::path::compile(b"$.n").expect("a path").as_bytes().to_vec(),
+            key_type: IndexKeyType::Utf8,
+            state: IndexState::Declared,
+        })
+        .expect("declare");
+        for v in 0..20_000u64 {
+            let key = format!("{v:048}");
+            let inserted = ks.idx_tree_insert(NsId(0), id, key.as_bytes(), PkRef::from_key_hash(v));
+            assert_eq!(inserted, Some(Ok(true)));
+        }
+        let mut read = |ks: &mut Keyspace| {
+            let reply = run(&mut cx, ks, &[b"INFO", b"everything"]);
+            let info = String::from_utf8(reply).expect("ascii");
+            let names = ["idx_trim_allocations", "idx_tree_unsliced_drops", "idx_reserve_short"];
+            let gauges = ["idx_heap_free_bytes", "idx_heap_pinned_bytes", "idx_tree_bytes"];
+            let line = |name: &str| {
+                let at = info.lines().find_map(|l| l.strip_prefix(&format!("{name}:")));
+                at.unwrap_or_else(|| panic!("no {name} in {info}")).trim().parse::<u64>()
+            };
+            (names.map(line).map(Result::unwrap), gauges.map(line).map(Result::unwrap))
+        };
+        let (counters, [free, pinned, bytes]) = read(&mut ks);
+        assert_eq!((counters, pinned), ([0; 3], 0));
+        assert!(free < bytes / 4, "{free} of {bytes}");
+        let mut other = ConnCx::try_default().expect("fixture cache allocation");
+        assert_eq!(run(&mut other, &mut ks, &[b"FLUSHDB"]), b"+OK\r\n");
+        let (counters, [free, pinned, after]) = read(&mut ks);
+        assert_eq!((counters, pinned, after), ([0; 3], 0, bytes), "a flush frees nothing");
+        assert!(free > bytes / 4, "its heap is free space: {free} of {bytes}");
+        let mut freed = 0;
+        while let step @ 1.. = ks.idx_trim_tick(u32::MAX, &mut inf_store::TrimAllowance::tick()) {
+            freed += u64::from(step);
+        }
+        let (counters, [_, _, kept]) = read(&mut ks);
+        assert_eq!(counters, [freed, 0, 0]);
+        assert!(kept < bytes / 20, "{kept} of {bytes}");
     }
 }

@@ -31,6 +31,8 @@ dst = [
     "inf-foundation/fault-points",
     # The collision-key builders live behind inf-store's forwarder (batch 47).
     "inf-store/collision-oracle",
+    # A planted fault in an index tree, for the walk oracle's own test.
+    "inf-store/test-support",
     # The fabric gate's first generation and wrap count (the near-wrap leg).
     "inf-server/fault-points",
     # The node's custody of the tier-file transport at a life's end

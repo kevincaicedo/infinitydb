@@ -12,7 +12,8 @@ use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_log::FsyncClass;
 use inf_store::{
-    CellStore, JsonSetOptions, Keyspace, MemoryReport, NsId, NsMode, NsSpec, StoreConfig,
+    CellStore, InstanceIssuer, JsonSetOptions, Keyspace, MemoryReport, NsId, NsMode, NsSpec,
+    StoreConfig,
 };
 
 const NOW: Nanos = Nanos(1);
@@ -163,8 +164,10 @@ fn corpus_shape_bytes_per_document_table() {
         let name = doc.name;
         let idoc = parser.parse(doc.json.as_bytes()).expect("reference corpus parses");
         let documents = (TARGET_LIVE_BYTES / idoc.len()).clamp(16, 65_536);
-        let mut store =
-            CellStore::new(StoreConfig { initial_keys: documents, ..StoreConfig::default() });
+        let mut store = CellStore::new(
+            StoreConfig { initial_keys: documents, ..StoreConfig::default() },
+            &mut InstanceIssuer::new(),
+        );
         for index in 0..documents {
             store
                 .json_set(

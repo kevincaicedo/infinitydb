@@ -147,14 +147,15 @@ fn main() {
         let seed = CanonicalDoc::validate(&seed).expect("canonical fixture");
         ks.db_mut(0).json_set(b"bench:hot", &seed, Default::default(), now).expect("seed");
         ks.idx_bracket_commit(ns, &[b"bench:hot"]);
-        let tree = ks.idx_tree_mut(ns, IndexId(1)).expect("tree");
         let started = Instant::now();
         for i in 0..TREE_FILL {
             // Shuffled-ish fill (odd multiplier walks the space) so the
             // tree shape matches a random corpus, not an append run.
             let v = (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11) as f64;
             let word = v.to_bits() | 0x8000_0000_0000_0000;
-            tree.insert(&word.to_be_bytes(), PkRef::from_key_hash(i)).expect("fill");
+            let pair =
+                ks.idx_tree_insert(ns, IndexId(1), &word.to_be_bytes(), PkRef::from_key_hash(i));
+            pair.expect("tree").expect("fill");
         }
         eprintln!(
             "# fill: {TREE_FILL} entries in {:.1}s (len {})",

@@ -12,7 +12,8 @@ use inf_fabric::{Mesh, MeshConfig};
 use inf_foundation::KeySlot;
 use inf_foundation::fault::FaultSpec;
 use inf_store::{
-    AddrClass, LogicalAddr, NsSpec, ShadowProbe, ShadowVerdict, StoreConfig, TierSpec, TieredTable,
+    AddrClass, InstanceIssuer, LogicalAddr, NsSpec, ShadowProbe, ShadowVerdict, StoreConfig,
+    TierSpec, TieredTable,
 };
 
 use crate::fault::SHADOW_TWIN_READ_FAIL;
@@ -1004,8 +1005,11 @@ fn remote_plan(legs: usize) -> super::split::GatherPlan {
 /// one does not (37 B fits at two legs; 46 B at three).
 #[cfg(feature = "doc")]
 fn small_limit() -> inf_store::ReplyLimit {
-    inf_store::CellStore::new(StoreConfig { doc_max_reply_bytes: 40, ..StoreConfig::default() })
-        .doc_reply_limit()
+    inf_store::CellStore::new(
+        StoreConfig { doc_max_reply_bytes: 40, ..StoreConfig::default() },
+        &mut InstanceIssuer::new(),
+    )
+    .doc_reply_limit()
 }
 
 /// The gather of `answers`, its legs' waiters on a gate of the test's own,

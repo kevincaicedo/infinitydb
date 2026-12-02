@@ -668,7 +668,10 @@ I	2	crates/inf-store/src/index.rs	expect	slot addr is 48-bit by masking	the slot
 I	1	crates/inf-store/src/index_sidecar.rs	assert	sections after the checkpoint footer	sidecar loader state machine / registry edges (ADR-0216 D2)
 I	1	crates/inf-store/src/index_sidecar.rs	expect	a seeded index is Backfilling; Backfilling → Ready is a D3 edge	sidecar loader state machine / registry edges (ADR-0216 D2)
 I	1	crates/inf-store/src/index_sidecar.rs	unreachable	finish_load discarded every open stream	sidecar loader state machine / registry edges (ADR-0216 D2)
+I	1	crates/inf-store/src/index_trim.rs	assert	a mask bit an attach ordinal	compile-time const assertion (a store's mark mask has a bit for every attach ordinal); a violation fails the build
+F	1	crates/inf-store/src/instance.rs	expect	the instance stamps are exhausted	2⁶⁴ − 2 mints (5.8 × 10⁴ years at 10⁷ a second): a wrapped stamp would honour a position of another instance (ADR-0213 D1)
 C	1	crates/inf-store/src/keyspace.rs	assert	db index validated at the command layer	`crates/inf-server/src/admin.rs:default_db_index` (SELECT / COPY DB / MOVE parse n < DEFAULT_DBS); the connection's selected db is stored only from it
+I	1	crates/inf-store/src/keyspace.rs	assert	the write's trim row binds within the inline pass	compile-time const assertion (the write's trim row, `IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX`, is at or under the inline pass's `INLINE_MAX_EVICTIONS`, else it could never bind); a violation fails the build
 C	1	crates/inf-store/src/keyspace.rs	expect	catalog decode validated the record	`crates/inf-store/src/catalog.rs:decode_index_record` runs `validate_index_program` on every decoded index record
 I	1	crates/inf-store/src/keyspace.rs	expect	just created	same-function sequencing: the entry was materialized / checked in the preceding statement
 I	1	crates/inf-store/src/keyspace/index.rs	expect	just rebuilt	same-function sequencing: the entry was materialized / checked in the preceding statement
@@ -681,6 +684,7 @@ C	1	crates/inf-store/src/keyspace/tiering.rs	expect	seed_catalog materialized th
 I	1	crates/inf-store/src/limits.rs	assert	<no message>  assert!(DOC_BODY_BYTES_MAX <= inf_doc::limits::DOC_BYTES_MAX);	compile-time const assertion (the record clamp only lowers the format ceiling, ADR-0169 D2); a violation fails the build
 I	1	crates/inf-store/src/limits.rs	assert	<no message>  assert!(DOC_IDOC_BYTES_MAX <= inf_log::DOC_VERSION_MASK as usize);	compile-time const assertion (a stored idoc length fits the u24 `post_len` field, ADR-0169 I4); a violation fails the build
 I	1	crates/inf-store/src/limits.rs	assert	a tiered probe group is 272 bytes	compile-time const assertion — the ticket rebuild's group price is the bytes `Index::GROUP_BYTES` derives for a tiered group; a violation fails the build
+I	1	crates/inf-store/src/limits.rs	assert	a whole tick covers a trim step	compile-time const assertion (a tick's limit is at least a chunk and its four pages); a violation fails the build
 C	1	crates/inf-store/src/live_set.rs	assert	a manifested file inside the new life	`crates/inf-log/src/manifest.rs:Manifest::decode_tiers` refuses typed unless ranges strictly ascend and end ≤ flushed (= life_origin)
 C	1	crates/inf-store/src/live_set.rs	assert	catalog ranges must not overlap	`crates/inf-log/src/manifest.rs:Manifest::decode_tiers` refuses typed unless ranges strictly ascend and end ≤ flushed (= life_origin)
 I	1	crates/inf-store/src/live_set.rs	assert	chunk below filed coverage	live-set accounting invariants (ADR-0058 D4): coverage_end, file order, dead ≤ data are the set's own state
@@ -699,15 +703,28 @@ I	2	crates/inf-store/src/ns.rs	expect	bounded above	min with a u32 const before 
 I	1	crates/inf-store/src/ns/ddl.rs	expect	catalog epochs exhausted in one boot	an invariant on the writer's own counter: `CatalogEpochs::take` numbers one dequeued request at a time from 1 each boot with `checked_add`; 2^64 − 1 requests is ≈ 5.8 × 10^5 years at 10^6 a second, past which the node stops (the catalog epoch's limit row)
 I	1	crates/inf-store/src/ns/ddl.rs	unreachable	an answered slot holds verdict code {other}	the slot's own state: its one store is `DdlVerdict::code`, written before the epoch that makes the slot readable, so an answered slot holds one of the three codes
 C	1	crates/inf-store/src/ordered.rs	assert	Fixed8 keys are exactly 8 bytes	`crates/inf-store/src/index_key.rs:index_scalar_coerce` refuses utf8 keys above ORDERED_KEY_MAX and `index_key_encode` emits exactly 8 bytes for fixed8 types
-I	1	crates/inf-store/src/ordered.rs	assert	get2_mut requires distinct ids	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
 C	1	crates/inf-store/src/ordered.rs	assert	key exceeds ORDERED_KEY_MAX	`crates/inf-store/src/index_key.rs:index_scalar_coerce` refuses utf8 keys above ORDERED_KEY_MAX and `index_key_encode` emits exactly 8 bytes for fixed8 types
 I	2	crates/inf-store/src/ordered.rs	assert	tree height invariant violated	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
 I	1	crates/inf-store/src/ordered.rs	expect	meta planned	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
 I	1	crates/inf-store/src/ordered.rs	expect	plan covered the full run	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
-I	1	crates/inf-store/src/ordered.rs	expect	planned separator	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
 I	1	crates/inf-store/src/ordered.rs	assert	fanout: at least 8	compile-time const block — never executes
 I	1	crates/inf-store/src/ordered.rs	assert	fanout: at most 256	compile-time const block — never executes
 I	1	crates/inf-store/src/ordered.rs	assert	fanout: even	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/heap.rs	assert	a free block's start fits the smallest block	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/heap.rs	assert	the longest suffix fits the largest block	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/heap.rs	assert	every exact list and the larger one have a head	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/heap.rs	assert	an address names them all	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/heap.rs	assert	the heads and the spare map are one kilobyte	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/heap.rs	assert	a heap chunk is never regrown	the heap's own arithmetic: a block ends inside its chunk, and a chunk is reserved whole
+I	2	crates/inf-store/src/ordered/heap.rs	expect	a block and a spare are in a held chunk	the heap's own arithmetic: a list, a link and the spare map name blocks and spares of held chunks alone
+I	1	crates/inf-store/src/ordered/heap.rs	expect	the heads are owned before the first chunk	the heap's own arithmetic: `acquire` and a growing draw take the heads before any chunk
+I	1	crates/inf-store/src/ordered/pool.rs	assert	a node no chunk holds	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/pool.rs	assert	get2_mut requires distinct ids	B+ tree structural invariants (height bound, distinct ids, InsertPlan sequencing)
+I	1	crates/inf-store/src/ordered/directory.rs	assert	the root holds every level it needs	compile-time const block — never executes
+I	1	crates/inf-store/src/ordered/pool.rs	assert	a node chunk is never regrown	the pool's own arithmetic: a frontier slot is below its chunk's count, and a chunk is reserved whole
+I	1	crates/inf-store/src/ordered/pool.rs	expect	the frontier is in a held chunk	the pool's own arithmetic: the frontier is below the slots its chunks hold
+I	1	crates/inf-store/src/ordered/pool.rs	expect	a pool and a heap count all that they hold	the pool's and the heap's own arithmetic: a count falls only by what the list, the frontier, the tags and the map say it held
+I	1	crates/inf-store/src/ordered/pool.rs	expect	two live ids name two held chunks	the pool's own arithmetic: a live id is below the slots its chunks hold
 C	1	crates/inf-store/src/record.rs	assert	expiry exceeds u40 ms	`crates/inf-store/src/store.rs:CellStore::set` and `CellStore::expire` clamp to MAX_EXPIRE_MS; replayed / carried deadlines decode from the u40 TTL extension
 C	1	crates/inf-store/src/record.rs	assert	key exceeds u8 length	`crates/inf-store/src/store.rs:check_bounds` (every CellStore writer), `crates/inf-store/src/tiered.rs:TieredTable::append` (every tiered writer; `update`'s in-place arm rewrites an existing record's exact length under the same key), `TieredTable::append_extent`, `TieredTable::apply_image`, and `crates/inf-server/src/exec.rs` pre-checks MSET pairs
 C	1	crates/inf-store/src/record.rs	assert	value exceeds u24 length	`crates/inf-store/src/store.rs:check_bounds` (every CellStore writer), `crates/inf-store/src/tiered.rs:TieredTable::append` (every tiered writer; `update`'s in-place arm rewrites an existing record's exact length under the same key), `TieredTable::append_extent`, `TieredTable::apply_image`, and `crates/inf-server/src/exec.rs` pre-checks MSET pairs

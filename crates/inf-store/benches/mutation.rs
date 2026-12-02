@@ -31,7 +31,9 @@ use std::time::Instant;
 
 use inf_alloc::{Arena, ArenaAddr, ArenaConfig};
 use inf_store::KeyHasher;
-use inf_store::{AddressSpace, AddressSpaceConfig, DemotionConfig, LogicalAddr, TieredTable};
+use inf_store::{
+    AddressSpace, AddressSpaceConfig, DemotionConfig, InstanceIssuer, LogicalAddr, TieredTable,
+};
 
 const KEY_LEN: usize = 16;
 const VAL_LEN: usize = 64;
@@ -211,7 +213,7 @@ fn bench_relocate(n: usize, label: &str) {
     let small_len = RECORD_LEN;
     let large_len = RECORD_LEN + 40;
     let mut arena = Arena::new(ArenaConfig::default());
-    let mut index: Index<MemoryMode> = Index::with_capacity(n * 2);
+    let mut index: Index<MemoryMode> = Index::with_capacity(n * 2, InstanceIssuer::new().mint());
     let mut entries: Vec<(u64, ArenaAddr, usize)> = Vec::with_capacity(n);
     for i in 0..n {
         let key = key_of(i);
@@ -252,6 +254,7 @@ fn bench_relocate(n: usize, label: &str) {
         n * 2,
         KeyHasher::default(),
         &census,
+        &mut InstanceIssuer::new(),
     )
     .expect("reservation");
     let mut tiered: Vec<(u64, LogicalAddr, usize, u32)> = Vec::with_capacity(n);
@@ -310,6 +313,7 @@ fn main() {
         64,
         KeyHasher::default(),
         &census,
+        &mut InstanceIssuer::new(),
     )
     .expect("reservation");
     let key = key_of(7);
