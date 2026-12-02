@@ -184,10 +184,8 @@ pub fn index_namespace_rule(ns: NsId, ns_entries: &[NsSpec]) -> Result<(), Catal
     if ns.0 < FIRST_NAMED_NS_ID {
         return Ok(());
     }
-    let spec = ns_entries
-        .iter()
-        .find(|e| e.id == ns)
-        .ok_or(CatalogError::IndexUnknownNamespace(ns.0))?;
+    let spec =
+        ns_entries.iter().find(|e| e.id == ns).ok_or(CatalogError::IndexUnknownNamespace(ns.0))?;
     if spec.tier.is_some() {
         return Err(CatalogError::IndexOnTieredNamespace(ns.0));
     }
