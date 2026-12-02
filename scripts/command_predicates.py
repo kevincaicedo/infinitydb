@@ -362,7 +362,7 @@ CALLED = r"(?:\s*::\s*<[^;{}()]*>)?\s*\("
 # through the name and a `name: Type` are none; a turbofish with no call after it is one.
 NOT_CALLED = rf"\b(?!{CALLED})(?!\s*(?:!|:(?!:\s*<)))"
 DECLARES = re.compile(r"\b(?:fn|mod|let|mut|struct|enum|const|static|type)\s*$")
-# Read at any root (RV-W11C-01): an alias of inf_wire, a `crate::` re-export, any path reaches
+# Read at any root: an alias of inf_wire, a `crate::` re-export, any path reaches
 # the fork's function by its own name, which no other function of the tree bears.
 ANY_ROOT = ("resolve_name",)
 

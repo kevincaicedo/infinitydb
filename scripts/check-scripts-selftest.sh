@@ -12963,8 +12963,8 @@ root=$(cp_case by-value crates/inf-server/src/plane/lane.rs 'fn fork4(name: &[u8
 }')
 expect_red_because "command-predicates: S6, resolve_name taken as a value" \
     "fork4: S6 over the table's types, resolve_name as a value" cp_run "$root"
-# A fork spelled through another root or a turbofish (RV-W11C-01): `resolve_name` counts at any
-# root, a call admits `::<…>` before its `(`, and a renamed inf_wire is refused.
+# A fork spelled through another root or a turbofish: `resolve_name` counts at any root, a call
+# admits `::<…>` before its `(`, and a renamed inf_wire is refused.
 for plant in \
     "alias|fork8: S6 over the table's types, resolve_name(|use inf_wire as wire;
 
