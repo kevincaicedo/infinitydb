@@ -45,7 +45,7 @@ use std::time::{Duration, Instant, SystemTime};
 use inf_foundation::LogHistogram;
 
 use crate::cli::Flags;
-use crate::gaterun::{ServerGuard, scrape_cells, spawn_infinityd, sum_field};
+use crate::gaterun::{ServerGuard, attributed_bytes, scrape_cells, spawn_infinityd, sum_field};
 use crate::load::{LoadReport, LoadSpec, render, run as run_load};
 use crate::m2rows::delta_pct;
 use crate::resp::{connect, encode_command, reply_len, request};
@@ -294,27 +294,6 @@ fn control(port: u16, argv: &[&[u8]]) -> Result<Vec<u8>, String> {
     Err("server stayed in LOADING for 10 s".into())
 }
 
-/// The 12 M2 attribution domains plus the RSS-resident tiering terms
-/// (committed ring pages + index/sidecar). `tiering_reserved_bytes` is
-/// deliberately absent: reserved VA is not resident memory, and adding
-/// it would "improve" divergence with bytes RSS never saw.
-fn sum_domains(infos: &[std::collections::BTreeMap<String, String>]) -> u64 {
-    sum_field(infos, "records_resident_bytes")
-        + sum_field(infos, "index_bytes")
-        + sum_field(infos, "wheel_bytes")
-        + sum_field(infos, "evict_bytes")
-        + sum_field(infos, "doc_resident_bytes")
-        + sum_field(infos, "doc_scratch_bytes")
-        + sum_field(infos, "doc_path_cache_bytes")
-        + sum_field(infos, "wire_buffers_bytes")
-        + sum_field(infos, "conn_state_bytes")
-        + sum_field(infos, "pubsub_state_bytes")
-        + sum_field(infos, "log_staging_bytes")
-        + sum_field(infos, "ckpt_buffer_bytes")
-        + sum_field(infos, "tiering_committed_bytes")
-        + sum_field(infos, "tiering_index_bytes")
-}
-
 fn cpus_allowed() -> String {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -432,7 +411,7 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
     std::thread::sleep(Duration::from_secs(1));
     let rss_baseline =
         server.proc_sample().map_err(|e| format!("mixed-audit: baseline VmRSS: {e}"))?.rss_bytes();
-    let domains_baseline = sum_domains(&scrape_cells(port, cells)?);
+    let domains_baseline = attributed_bytes(&scrape_cells(port, cells)?);
 
     // The tiered dataset has to exist before anything can read it cold.
     // A fill converges rather than benchmarks: the durable admission path
@@ -518,7 +497,7 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
                 // Bracket the scrape with RSS reads: the domains are not
                 // an instant, so pair them with the midpoint.
                 let rss_now = (rss_before + rss_after) / 2;
-                let domains = sum_domains(&infos);
+                let domains = attributed_bytes(&infos);
                 let rss_grow = rss_now.saturating_sub(rss_baseline);
                 let dom_grow = domains.saturating_sub(domains_baseline);
                 // Below the floor the ratio is noise, not attribution.

@@ -292,6 +292,20 @@ pub(crate) fn sum_field(infos: &[BTreeMap<String, String>], field: &str) -> u64 
     infos.iter().filter_map(|i| i.get(field)).filter_map(|v| v.parse::<u64>().ok()).sum()
 }
 
+/// `sum(domains)` of the cells' INFO: each row of
+/// [`ATTRIBUTION_DOMAINS`](inf_foundation::tripwire::ATTRIBUTION_DOMAINS)
+/// once, a cell's summed over the cells and the node's read once.
+pub(crate) fn attributed_bytes(infos: &[BTreeMap<String, String>]) -> u64 {
+    use inf_foundation::tripwire::{ATTRIBUTION_DOMAINS, Population};
+    ATTRIBUTION_DOMAINS
+        .iter()
+        .map(|&(field, population)| match population {
+            Population::CellSum => sum_field(infos, field),
+            Population::NodeOnce => max_field(infos, field),
+        })
+        .sum()
+}
+
 pub fn max_field(infos: &[BTreeMap<String, String>], field: &str) -> u64 {
     infos
         .iter()
@@ -1033,16 +1047,7 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
             .map_err(|e| format!("infinityd RSS after the fill: {e}"))?
             .rss_bytes();
         let infos = scrape_cells(ours.port, cells)?;
-        let domains = sum_field(&infos, "records_resident_bytes")
-            + sum_field(&infos, "index_bytes")
-            + sum_field(&infos, "doc_resident_bytes")
-            + sum_field(&infos, "doc_scratch_bytes")
-            + sum_field(&infos, "doc_path_cache_bytes")
-            + sum_field(&infos, "wire_buffers_bytes")
-            + sum_field(&infos, "conn_state_bytes")
-            // Node population: the catalog writer's one copy, read once,
-            // never summed over cells.
-            + max_field(&infos, "used_memory_catalog_ns_retained");
+        let domains = attributed_bytes(&infos);
         let doc_domains = sum_field(&infos, "doc_resident_bytes")
             + sum_field(&infos, "doc_scratch_bytes")
             + sum_field(&infos, "doc_path_cache_bytes");
@@ -1091,6 +1096,21 @@ fn cmd_gate_run_m0(flags: &Flags) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fold counts a cell's domain once a cell and the node's once,
+    /// and reads a field a leg does not render as 0.
+    #[test]
+    fn attribution_counts_each_population_once() {
+        let cell = |resident: &str| -> BTreeMap<String, String> {
+            [("records_resident_bytes", resident), ("used_memory_catalog_ns_retained", "1000")]
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect()
+        };
+        let infos = [cell("10"), cell("20"), cell("30")];
+        assert_eq!(attributed_bytes(&infos), 10 + 20 + 30 + 1000);
+        assert_eq!(attributed_bytes(&[]), 0);
+    }
 
     #[test]
     fn unmeasured_stop_gates_refuse_in_both_tiers() {
