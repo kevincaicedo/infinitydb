@@ -18,7 +18,8 @@
 //!   probing one built tree instead. `loop=hammer` maps, writes and unmaps
 //!   a page as fast as it can: the planted red, whose percentiles must move.
 //!   A p99 moves where over 1 % of the reads are hit; unmapping 1 MiB at a
-//!   time spends itself on page faults and hits 0.1 % of them.
+//!   time spends itself on page faults, and raised no shootdowns on the
+//!   readers' CPUs over `loop=idle` (measured 2026-12-01).
 //!   `tlb_shootdowns` on the readers' CPUs is the liveness figure. The reads
 //!   are the store's: no command of the wire declares an index tree.
 //!
