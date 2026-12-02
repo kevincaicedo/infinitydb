@@ -32,6 +32,12 @@ TABLE_DIR = "crates/inf-wire/src/command/"
 LEGACY_TYPES = ("CommandId", "CommandMeta")
 TABLE_TYPES = ("TableId", "SubId", "Resolved", "Form", "Forms", "SubRow", "Listed", "CommandRow")
 ID_ENUMS = {"CommandId": "legacy", "TableId": "table", "SubId": "table", "Forms": "table"}
+# S9 counts every path of these, wherever it stands: a list, a tuple, `.eq`, `.contains`, an
+# index. A `use` that renames one of ID_ENUMS or imports its variants, a `type` alias of one, and
+# `Self::` inside an `impl` of one are refused: each hides the paths every shape reads.
+PATH_ENUMS = ("CommandId", "TableId", "SubId")
+# The table's row literals: in the table's file, a `static` or `const` item of these types.
+ROW_LITERAL_TYPES = ("CommandRow", "SubRow", "Form", "Forms")
 # The table's admitted matches (ADR-0143 A1.4, A2.3): (file, function, enum), each exactly one
 # `match` on that enum, no wildcard arm. The lanes' matches on SubId join as they land: the
 # table lane's handlers (ADR-0143 D4).
@@ -40,10 +46,12 @@ ADMITTED = (
     (TABLE_FILE, "rows", "Forms"),
     (TABLE_FILE, "Forms::check", "Forms"),
     (TABLE_FILE, "check_rows", "Forms"),
+    # check_rows's slot of a form: the enum refuses `as` casts, so its slot is a match, private.
+    (TABLE_FILE, "SubId::slot", "SubId"),
     (PLANE + "table_lane.rs", "run", "SubId"),
 )
 # The census (ADR-0143 D8, A1.4): the lists the ADR names, each
-# a function or item of the first baseline.
+# a function or item of the baseline.
 KNOWN = (
     ("crates/inf-server/src/plane/dispatch.rs", "is_scatter"),
     ("crates/inf-server/src/plane/dispatch.rs", "is_conn_state"),
@@ -55,6 +63,7 @@ KNOWN = (
     ("crates/inf-server/src/exec.rs", "unavailable_default_allows"),
     ("crates/inf-server/src/pubsub.rs", "allowed_in_subscriber_mode"),
     ("crates/inf-server/src/pubsub.rs", "is_plane_pubsub"),
+    ("crates/inf-server/src/pubsub.rs", "const SUBSCRIBE_FAMILY"),
     ("crates/inf-server/src/json.rs", "is_json_write"),
     ("crates/inf-server/src/json.rs", "static JSON_REPLY_SHAPES"),
     ("crates/inf-wire/src/command.rs", "keyspace_scope"),
@@ -67,7 +76,35 @@ KNOWN = (
     ("bins/inf-sim/src/harness.rs", "is_scatter_class"),
     ("tests/compat/tests/node_twin.rs", "twin_check"),
 )
-SHAPES = ("S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8")
+# The table's ids as test data, per (file, function or item): fixture rows and the literal
+# models that judge `resolve`. A count is exact; any other table id path is red.
+TABLE_DATA = {
+    ("crates/inf-server/fuzz/fuzz_targets/command_resolve.rs", "<module>"): 1,
+    ("crates/inf-server/fuzz/fuzz_targets/command_resolve.rs", "const INDEX_MODEL"): 4,
+    ("crates/inf-server/fuzz/fuzz_targets/command_resolve.rs", "const QL"): 1,
+    ("crates/inf-server/fuzz/fuzz_targets/command_resolve.rs", "const QUERY_MODEL"): 2,
+    ("crates/inf-server/fuzz/fuzz_targets/command_resolve.rs", "row"): 1,
+    ("crates/inf-server/fuzz/fuzz_targets/command_resolve.rs", "static INDEX_SUBS"): 4,
+    ("crates/inf-server/fuzz/fuzz_targets/command_resolve.rs", "static MODEL"): 4,
+    ("crates/inf-server/fuzz/fuzz_targets/command_resolve.rs", "static QUERY_SUBS"): 2,
+    ("crates/inf-server/src/plane/guard_parity_tests.rs", "table_rows"): 2,
+    ("crates/inf-server/src/plane/table_lane_tests.rs", "static FIXTURES"): 7,
+    ("crates/inf-server/src/plane/table_lane_tests.rs", "static IDX_SUBS"): 2,
+    ("crates/inf-wire/src/command/table_tests.rs", "const EXACT_MODEL"): 1,
+    ("crates/inf-wire/src/command/table_tests.rs", "const FEW_MODEL"): 2,
+    ("crates/inf-wire/src/command/table_tests.rs", "const FULL_MODEL"): 16,
+    ("crates/inf-wire/src/command/table_tests.rs", "const QUERY_MODEL"): 2,
+    ("crates/inf-wire/src/command/table_tests.rs", "model_row"): 1,
+    ("crates/inf-wire/src/command/table_tests.rs", "row"): 1,
+    ("crates/inf-wire/src/command/table_tests.rs", "static EXACT"): 1,
+    ("crates/inf-wire/src/command/table_tests.rs", "static FEW"): 2,
+    ("crates/inf-wire/src/command/table_tests.rs", "static FIXTURES"): 9,
+    ("crates/inf-wire/src/command/table_tests.rs", "static FULL"): 16,
+    ("crates/inf-wire/src/command/table_tests.rs", "static QUERY"): 2,
+}
+SHAPES = ("S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9")
+# S9 counts a function's paths only where no row of these counts them already.
+PATH_COUNTED = ("S1", "S2", "S3", "S7")
 CALL_SHAPES = ("S4", "S5", "S6")
 MARKER = re.compile(r"command-predicate-allow:(.*)$")
 errors, notes = [], []
@@ -474,6 +511,28 @@ def shapes(src, names_upper):
                 all(src.lits[int(x.group(1))][1].upper() in names_upper for x in lits):
             for x in lits:
                 add("S5", "legacy", m.start(), f'"{src.lits[int(x.group(1))][1]}" in a list')
+    # S9: every id path, outside the table's row literals and an admitted match (each a site of
+    # its own, held by the S7 check).
+    for m in re.finditer(rf"\b({'|'.join(path_enums(src, tables))})\s*::\s*([A-Z]\w*)", m_):
+        space = "legacy" if m.group(1) == "CommandId" else "table"
+        if space == "table" and (row_literal(src, m.start()) or in_admitted_match(src, m.start())):
+            continue
+        add("S9", space, m.start(), f"{m.group(1)}::{m.group(2)}")
+    # Refused in both spaces: what hides an id path from every shape.
+    gated = "|".join(e for e in ID_ENUMS if e == "CommandId" or e in tables)
+    for m in re.finditer(r"\buse\b[^;]*;", m_):
+        text = m.group()
+        if re.search(rf"\b(?:{gated})\s+as\b", text):
+            add("R", "both", m.start(), "a `use` that renames an id enum")
+        elif re.search(rf"\b(?:{gated})\s*::", text):
+            add("R", "both", m.start(), "a `use` of an id enum's variants")
+    for m in re.finditer(rf"\btype\s+\w+\s*(?:<[^=;]*>)?\s*=\s*(?:[\w:]*::)?(?:{gated})\s*;",
+                         m_):
+        add("R", "both", m.start(), "a `type` alias of an id enum")
+    for begin, end, kind, name, _ in src.items:
+        if kind == "impl" and name in ID_ENUMS and (name == "CommandId" or name in tables):
+            for m in re.finditer(r"\bSelf\s*::\s*[A-Z]\w*", m_[begin:end]):
+                add("R", "both", begin + m.start(), f"`Self::` in an impl of {name}")
     homes_lookup = (REGISTRY,)
     homes_table = (TABLE_FILE, TABLE_DIR)
     for name, homes, space in (("lookup", homes_lookup, "legacy"),
@@ -482,6 +541,44 @@ def shapes(src, names_upper):
         for pos in calls(src, name, homes):
             add("S6", space, pos, f"{name}(")
     return sites
+
+
+def path_enums(src, tables):
+    return ["CommandId"] + [e for e in PATH_ENUMS[1:] if e in tables]
+
+
+def enclosing(src, pos, opener):
+    """The innermost `opener` bracket holding `pos`: (open, close), or None."""
+    best = None
+    for o, c in src.close_of.items():
+        if o < pos < c and src.masked[o] == opener and (best is None or o > best[0]):
+            best = (o, c)
+    return best
+
+
+def row_literal(src, pos):
+    """A table id in the table's own row literals: a `static` or `const` item of a row type."""
+    if src.path != TABLE_FILE:
+        return False
+    for begin, end, kind, _, _ in src.items:
+        if kind in ("static", "const") and begin <= pos <= end:
+            head = src.masked[begin:src.masked.find("=", begin, end + 1)]
+            return re.search(rf"\b({'|'.join(ROW_LITERAL_TYPES)})\b", head) is not None
+    return False
+
+
+def in_admitted_match(src, pos):
+    """The path is a pattern or arm of a `match` an ADMITTED row names (S7 holds it there)."""
+    key, _ = src.scope(pos)
+    if not any(a[0] == src.path and a[1] == key for a in ADMITTED):
+        return False
+    brace = enclosing(src, pos, "{")
+    while brace is not None:
+        head = src.masked[max(0, brace[0] - 200):brace[0]]
+        if re.search(r"\bmatch\b[^{};]*$", head):
+            return True
+        brace = enclosing(src, brace[0], "{")
+    return False
 
 
 def plane_entry(src):
@@ -504,13 +601,13 @@ def markers(src):
         if not m or "//" not in line[:m.start()]:
             continue
         reason = m.group(1).strip()
-        found.append((n, reason))
         target = n
         if not masked_lines[n - 1].strip():
             target = n + 1
             while target <= len(lines) and not masked_lines[target - 1].strip():
                 target += 1
         admitted[target] = reason
+        found.append((n, reason, target))
     return admitted, found
 
 
@@ -566,7 +663,7 @@ def site_rows(sources, names_upper):
             s4_files.add(f)
     for f, sites in per_file.items():
         admitted, found = markers(sources[f])
-        marks += [(f, n, r) for n, r in found]
+        marks += [(f, n, r, t) for n, r, t in found]
         for shape, space, key, line, detail in sites:
             if shape == "S4?":
                 if f not in s4_files:
@@ -596,10 +693,13 @@ def legacy_ids(src, key):
 
 
 def tally(sources, sites):
-    """{(shape, file, fn): count} of the legacy sites no marker admits."""
+    """{(shape, file, fn): count} of the legacy sites no marker admits. S9 is a row where no
+    S1 to S3 or S7 row counts the function's paths."""
     rows, seen = Counter(), set()
+    counted = {(f, key) for shape, space, f, key, *_ in sites
+               if space == "legacy" and shape in PATH_COUNTED}
     for shape, space, f, key, line, detail, mark in sites:
-        if space != "legacy" or mark is not None:
+        if space != "legacy" or mark is not None or (shape == "S9" and (f, key) in counted):
             continue
         if shape in CALL_SHAPES:
             rows[(shape, f, key)] += 1
@@ -609,7 +709,7 @@ def tally(sources, sites):
     return rows
 
 
-ROW = re.compile(r"^(S[1-8])\t(0|[1-9][0-9]*)\t((?:crates|bins|tests)/[^\t ]+\.rs)\t([^\t]+)$")
+ROW = re.compile(r"^(S[1-9])\t(0|[1-9][0-9]*)\t((?:crates|bins|tests)/[^\t ]+\.rs)\t([^\t]+)$")
 
 
 def parse_baseline(text, label, strict):
@@ -650,7 +750,27 @@ def own_max(text, label):
     return int(found[0])
 
 
-def approved_copies(table, rows_max):
+def copy_rows(ref, f, names_upper, s4_files, cache):
+    """This gate's rows of `f` as `ref` holds it: a row an older gate could not see is admitted
+    where the copy's own source holds its site, at no lower count."""
+    if (ref, f) not in cache:
+        shown = git("show", f"{ref}:{f}")
+        rows = Counter()
+        if shown.returncode == 0:
+            src = Source(f, shown.stdout)
+            sites = []
+            for shape, space, key, line, detail in shapes(src, names_upper):
+                if shape == "S4?":
+                    if f not in s4_files:
+                        continue
+                    shape = "S4"
+                sites.append([shape, space, f, key, line, detail, None])
+            rows = tally({f: src}, sites)
+        cache[(ref, f)] = rows
+    return cache[(ref, f)]
+
+
+def approved_copies(table, rows_max, names_upper, s4_files):
     if git("rev-parse", "--git-dir").returncode != 0:
         scope_error("not a git repository — the approved copies cannot be read")
     intro = git("log", "--diff-filter=A", "--format=%H", "--", BASELINE).stdout.split()
@@ -670,9 +790,7 @@ def approved_copies(table, rows_max):
         if gate.returncode != 0 or not GATE_MAX.search(gate.stdout):
             notes.append(f"{label} predates the gate (bootstrap)")
             continue
-        if rows_max > own_max(gate.stdout, f"{label}:{SELF}"):
-            errors.append(f"COMMAND_PREDICATE_ROWS_MAX = {rows_max} is above the {label}'s "
-                          f"{own_max(gate.stdout, label)} — only a lower number may replace it")
+        copy_max = own_max(gate.stdout, f"{label}:{SELF}")
         if shown.returncode != 0:
             errors.append(f"{label} ({ref}) has the gate and no {BASELINE} — a deleted table "
                           "is not a bootstrap")
@@ -683,14 +801,27 @@ def approved_copies(table, rows_max):
             cols = line.split("\t")
             if len(cols) == 3 and cols[0].startswith("R"):
                 renamed[cols[2]] = cols[1]
+        cache, seen_new = {}, 0
         for (shape, f, fn), n in sorted(table.items()):
             was = approved.get((shape, f, fn), approved.get((shape, renamed.get(f), fn)))
-            if was is None:
-                errors.append(f"{shape} {f} {fn}: a row the {label} does not hold — a row "
-                              "cannot arrive with its site")
-            elif n > was:
+            if was is not None and n <= was:
+                continue
+            old = renamed.get(f, f)
+            seen = copy_rows(ref, old, names_upper, s4_files, cache).get((shape, old, fn))
+            if seen is not None and n <= seen:
+                seen_new += int(was is None)
+            elif was is None:
+                errors.append(f"{shape} {f} {fn}: a row the {label} does not hold, nor its "
+                              "source — a row cannot arrive with its site")
+            else:
                 errors.append(f"{shape} {f} {fn}: {n} above the {label}'s {was} — a count "
                               "never rises")
+        if rows_max > copy_max + seen_new:
+            errors.append(f"COMMAND_PREDICATE_ROWS_MAX = {rows_max} is above the {label}'s "
+                          f"{copy_max} and the {seen_new} row(s) its source holds — only a "
+                          "lower number may replace it")
+        elif seen_new:
+            notes.append(f"{seen_new} row(s) the {label}'s gate did not read, its source holds")
 
 
 def ids_moved(sources, table):
@@ -744,20 +875,36 @@ def main():
         sys.exit(0 if ok else 1)
     sources, names_upper, (nfiles, nlines, legacy_n, table_n) = scan_tree()
     sites, s4_files, marks = site_rows(sources, names_upper)
-    for f, n, reason in marks:
+    for f, n, reason, _ in marks:
         if not reason:
             errors.append(f"{f}:{n}: a command-predicate-allow marker with no reason")
     sites, listed = admitted_matches(sites)
+    data = Counter((f, key) for shape, space, f, key, *_ in sites
+                   if shape == "S9" and space == "table")
     rows = tally(sources, sites)
     if MODE == "inventory":
         for (shape, f, fn), n in sorted(rows.items()):
             print(f"{shape}\t{n}\t{f}\t{fn}")
+        for (f, key), n in sorted(data.items()):
+            print(f"# table data\t{n}\t{f}\t{key}")
         for shape, space, f, key, line, detail, mark in sites:
-            if space == "table":
-                print(f"# table {shape} {f}:{line} {key}: {detail}")
+            if space != "legacy" and shape != "S9":
+                print(f"# {space} {shape} {f}:{line} {key}: {detail}")
         return
+    for (f, key), n in sorted(data.items()):
+        held = TABLE_DATA.get((f, key))
+        if held != n:
+            errors.append(f"{f} {key}: {n} table id path(s), TABLE_DATA holds {held} — a "
+                          "table command's behavior is a column of its row (ADR-0143 A1.4)")
+    for (f, key), held in sorted(TABLE_DATA.items()):
+        if f in sources and (f, key) not in data:
+            errors.append(f"{f} {key}: TABLE_DATA holds {held} path(s) and the tree none — "
+                          "delete its entry")
     for shape, space, f, key, line, detail, mark in sorted(sites):
-        if space != "table":
+        if shape == "R":
+            errors.append(f"{f}:{line} {key}: {detail} — it hides an id path from every shape; "
+                          "spell the enum's name at each path")
+        if space != "table" or shape == "S9":
             continue
         if mark is not None and shape in CALL_SHAPES:
             continue
@@ -803,7 +950,7 @@ def main():
     elif len(table) < rows_max:
         errors.append(f"{BASELINE} holds {len(table)} rows, below COMMAND_PREDICATE_ROWS_MAX "
                       f"= {rows_max} — lower the maximum to {len(table)} in {SELF}")
-    approved_copies(table, rows_max)
+    approved_copies(table, rows_max, names_upper, s4_files)
     if errors:
         for e in errors:
             print(f"COMMAND-PREDICATES violation: {e}")
@@ -819,7 +966,9 @@ def main():
         print(f"    S4 set: {a} not built yet")
     for line in listed:
         print(f"    admitted: {line}")
-    for f, n, reason in marks:
+    print(f"    table data: {len(data)} items, {sum(data.values())} id paths "
+          "(fixture rows and models)")
+    for f, n, reason, _ in marks:
         print(f"    marker: {f}:{n}: {reason}")
     for m in ids_moved(sources, table):
         print(f"    ids moved since {BASE_REF}: {m}")

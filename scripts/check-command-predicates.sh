@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Command-predicate ratchet (ADR-0143 D8, A1.4, A2.3): what a command is lives in
 # its row, so code that decides by a command's identity outside the row is a
-# list some new command must join. Eight shapes find that code, over both id
+# list some new command must join. Nine shapes find that code, over both id
 # spaces: the legacy registry's `CommandId` and `CommandMeta`, and the command
 # table's `TableId`, `SubId`, `Resolved`, `Form`, `Forms`, `SubRow`, `Listed`
 # and `CommandRow`.
@@ -22,7 +22,14 @@
 #   S7  a `match`, `if let`, `while let` or `let … else` whose patterns name an
 #       id path: the forests;
 #   S8  a function, `From`, `TryFrom`, `Into` or `TryInto` from a table type to
-#       a legacy one.
+#       a legacy one;
+#   S9  an id path (`CommandId::…`, `TableId::…`, `SubId::…`) anywhere else: a
+#       list, a tuple, `.eq`, `.contains`, an index; a row where no S1 to S3 or
+#       S7 row counts the function's paths.
+# Refused in both spaces, with no row: a `use` that renames an id enum or
+# imports its variants, a `type` alias of one, `Self::` in an `impl` of one:
+# each hides a path from every shape. An `as` cast of a `TableId` or `SubId`
+# does not build (each has an uninhabited variant).
 # A site is counted in the function that holds it (`mod::Type::fn`, or the
 # `const`/`static` item, or `<module>`).
 #
@@ -33,18 +40,25 @@
 # or whose site is gone is red until it comes down. The table's types have no
 # row: a site over one is red from the first commit, except the matches the
 # table admits (ADMITTED in command_predicates.py: one `match` on `Forms` in each of `resolve`,
-# `rows`, `Forms::check` and `check_rows`, and the lanes' matches on `SubId` as
-# they land), each listed on the OK line. Such a match names no wildcard arm.
+# `rows`, `Forms::check` and `check_rows`, `check_rows`'s private slot of a
+# `SubId`, and the lanes' matches on `SubId` as they land), each listed on the
+# OK line, and the table's ids as test data (TABLE_DATA: fixture rows and the
+# literal models, an exact count per function or item). Such a match names no
+# wildcard arm.
 #
 # The baseline is held against its approved copies (HEAD when the tree has
 # edits, the base branch tip, its introducing commit): no row or count may
-# exceed a copy's, so a rise cannot arrive with its own row. A renamed file
+# exceed a copy's, so a rise cannot arrive with its own row, except where this
+# gate reads the site in the copy's own source at no lower count (a shape the
+# copy's gate lacked); the row maximum may pass a copy's by those rows alone.
+# A renamed file
 # keeps its rows (git's rename detection); a function split or renamed is a
 # site with no row. COMMAND_PREDICATE_ROWS_MAX is the baseline's row count and
 # only falls, held against the gate's own approved copies. The census canary:
 # `--census <file>` is red unless the baseline <file> holds a row for each list
-# ADR-0143 names in D8 and A1.4 (KNOWN in command_predicates.py);
-# the self-test runs it on the first baseline, the introducing commit's copy.
+# ADR-0143 names in D8 and A1.4, and each one found since (KNOWN in
+# command_predicates.py); the self-test runs it on the tree's baseline, and a
+# list leaves KNOWN with its row, when it moves into the table.
 #
 # A per-site `command-predicate-allow: <why>` comment, on the site's line or
 # the comment line above it, admits a legacy site or a table-space S4 to S6
@@ -66,7 +80,7 @@
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 cd "${INF_CHECK_ROOT:-$SCRIPT_DIR/..}"
-COMMAND_PREDICATE_ROWS_MAX=228
+COMMAND_PREDICATE_ROWS_MAX=250
 MODE=check
 CENSUS_FILE=""
 case "${1:-}" in

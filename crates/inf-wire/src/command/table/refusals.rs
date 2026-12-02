@@ -259,6 +259,20 @@ let _ = inf_wire::arity_ok(",
     ", 2);"
 );
 refused!(
+    a_form_cast_to_a_number,
+    "E0605",
+    "let _: usize = ",
+    ["SubId::Ql as usize", "core::mem::size_of::<SubId>()"],
+    ";"
+);
+refused!(
+    a_table_command_cast_to_a_number,
+    "E0605",
+    "let _: u8 = ",
+    ["TableId::InfQl as u8", "u8::from(TableId::InfQl == TableId::InfIdx)"],
+    ";"
+);
+refused!(
     a_ninety_second_legacy_row,
     "E0080",
     "const META: CommandMeta = CommandMeta { id: CommandId::Get, name: \"GET\", arity: 2,

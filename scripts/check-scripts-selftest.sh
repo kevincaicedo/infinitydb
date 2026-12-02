@@ -12631,12 +12631,14 @@ fn stages(id: CommandId) -> u8 {
 fn scope(id: CommandId) -> u8 {
     if let CommandId::Ping = id { 1 } else { 0 }
 }
+
+const FAMILY: [(CommandId, u8); 2] = [(CommandId::Get, 1), (CommandId::Set, 2)];
 EOF
 printf '%s\n' 'pub fn run() {}' >"$cp_base/bins/inf-sim/src/harness.rs"
 printf '%s\n' 'fn twin() {}' >"$cp_base/tests/compat/tests/node_twin.rs"
-printf 'S2\t2\tcrates/inf-server/src/plane/scatter.rs\tstages\nS7\t1\tcrates/inf-server/src/plane/scatter.rs\tscope\nS7\t3\tcrates/inf-server/src/plane/dispatch.rs\tdispatch_one\n' \
+printf 'S2\t2\tcrates/inf-server/src/plane/scatter.rs\tstages\nS7\t1\tcrates/inf-server/src/plane/scatter.rs\tscope\nS7\t3\tcrates/inf-server/src/plane/dispatch.rs\tdispatch_one\nS9\t2\tcrates/inf-server/src/plane/scatter.rs\tconst FAMILY\nS9\t5\tcrates/inf-wire/src/command.rs\tstatic COMMANDS\n' \
     >"$cp_base/docs/command-predicates.tsv"
-printf '%s\n' 'COMMAND_PREDICATE_ROWS_MAX=3' >"$cp_base/scripts/check-command-predicates.sh"
+printf '%s\n' 'COMMAND_PREDICATE_ROWS_MAX=5' >"$cp_base/scripts/check-command-predicates.sh"
 git -C "$cp_base" init -q
 fx_git "$cp_base" add -A
 fx_git "$cp_base" -c user.name=fixture -c user.email=fixture@invalid commit -qm base
@@ -12644,7 +12646,7 @@ fx_git "$cp_base" -c user.name=fixture -c user.email=fixture@invalid commit -qm 
 expect green "command-predicates: the base fixture is green" cp_run "$cp_base"
 
 # The control: the sanctioned shapes. A handler comparing b"NX" outside S4's set,
-# argv built with a name, a marked entry point's resolve, a local `Resolved`.
+# argv built with a name, the lane's entry point's resolve, a local `Resolved`.
 root=$(cp_case control crates/inf-server/src/exec.rs 'fn set(argv: &[&[u8]]) -> bool {
     argv[3].eq_ignore_ascii_case(b"NX")
 }
@@ -12654,10 +12656,10 @@ fn argv() -> [&'"'"'static [u8]; 2] {
 }')
 printf '%s\n' 'use inf_wire::resolve;
 
-fn fork(row: &'"'"'static CommandRow, argv: &[&[u8]]) {
+fn admit(row: &'"'"'static CommandRow, argv: &[&[u8]]) {
     // command-predicate-allow: the fork, an entry point
     let _ = resolve(row, argv);
-}' >"$root/crates/inf-server/src/plane/lane.rs"
+}' >"$root/crates/inf-server/src/plane/guards.rs"
 printf '%s\n' 'enum Resolved {
     Hit,
 }
@@ -12669,9 +12671,9 @@ expect green "command-predicates: the control's sanctioned shapes are green" cp_
 expect_output "command-predicates: the OK line lists the admitted matches" \
     "admitted: crates/inf-wire/src/command/table.rs:" cp_run "$root"
 expect_output "command-predicates: the OK line prints each marker" \
-    "marker: crates/inf-server/src/plane/lane.rs:4: the fork, an entry point" cp_run "$root"
+    "marker: crates/inf-server/src/plane/guards.rs:4: the fork, an entry point" cp_run "$root"
 expect_output "command-predicates: the OK line prints S4's derived set" \
-    "S4 set (4): crates/inf-server/src/plane/dispatch.rs crates/inf-server/src/plane/lane.rs" \
+    "S4 set (4): crates/inf-server/src/plane/dispatch.rs crates/inf-server/src/plane/guards.rs" \
     cp_run "$root"
 
 # D8's plants.
@@ -12770,9 +12772,77 @@ cp_edit "$root" crates/inf-server/src/plane/scatter.rs "CommandId::Del | Command
 expect_red_because "command-predicates: a row above its count comes down" \
     "stages: S2 counts 1, the row 2 — lower the row" cp_run "$root"
 root=$(cp_case max crates/inf-server/src/plane/scatter.rs '')
-cp_edit "$root" scripts/check-command-predicates.sh "MAX=3" "MAX=4"
+cp_edit "$root" scripts/check-command-predicates.sh "MAX=5" "MAX=6"
 expect_red_because "command-predicates: the row maximum above its approved copy" \
-    "COMMAND_PREDICATE_ROWS_MAX = 4 is above the HEAD's 3" cp_run "$root"
+    "COMMAND_PREDICATE_ROWS_MAX = 6 is above the HEAD's 5" cp_run "$root"
+
+# S9, an id path wherever it stands, and what hides one (ADR-0143 A1.4): each red.
+root=$(cp_case s9-entry crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-server/src/plane/scatter.rs "(CommandId::Set, 2)]" \
+    "(CommandId::Set, 2), (CommandId::Del, 3)]"
+expect_red_because "command-predicates: S9, a baselined list gains an entry" \
+    "const FAMILY: S9 counts 3, the row 2" cp_run "$root"
+for plant in \
+    "contains|static NEWLIST|static NEWLIST: [CommandId; 2] = [CommandId::Get, CommandId::Set];
+fn pick(id: CommandId) -> u8 { u8::from(NEWLIST.contains(&id)) }" \
+    "eq|pick|fn pick(id: CommandId) -> u8 { u8::from(id.eq(&CommandId::Get)) }" \
+    "tuple|pick|fn pick() -> (CommandId, u8) { (CommandId::Get, 1) }" \
+    "index|weight|fn weight(w: &[u8]) -> u8 { w[CommandId::Get as usize] }"; do
+    cp_name=${plant%%|*}
+    cp_rest=${plant#*|}
+    root=$(cp_case "s9-$cp_name" crates/inf-server/src/exec.rs "${cp_rest#*|}")
+    expect_red_because "command-predicates: S9, a legacy id in a new $cp_name" \
+        "exec.rs ${cp_rest%%|*}: a S9 site with no row" cp_run "$root"
+done
+for plant in \
+    "list|static SERVED: [SubId; 2] = [SubId::IdxList, SubId::Ql];
+fn served(id: SubId) -> u8 { u8::from(SERVED.contains(&id)) }" \
+    "eq|fn probe(id: SubId) -> u8 { u8::from(id.eq(&SubId::Ql)) }" \
+    "tuple|fn which() -> (TableId, u8) { (TableId::InfQl, 1) }"; do
+    root=$(cp_case "s9-t-${plant%%|*}" crates/inf-server/src/plane/scatter.rs "${plant#*|}")
+    expect_red_because "command-predicates: S9, a table id in a ${plant%%|*}" \
+        "table id path(s), TABLE_DATA holds None" cp_run "$root"
+done
+for plant in \
+    "rename|a \`use\` that renames an id enum|use inf_wire::CommandId as Cx;
+fn pick(id: Cx) -> u8 { u8::from(matches!(id, Cx::Get | Cx::Set)) }" \
+    "glob|a \`use\` of an id enum's variants|fn pick(id: CommandId) -> u8 {
+    use inf_wire::CommandId::*;
+    u8::from(matches!(id, Get | Set))
+}" \
+    "alias|a \`type\` alias of an id enum|type Cx = inf_wire::CommandId;" \
+    "self|\`Self::\` in an impl of CommandId|impl CommandId {
+    fn is_get(self) -> bool { matches!(self, Self::Get) }
+}"; do
+    cp_rest=${plant#*|}
+    root=$(cp_case "hide-${plant%%|*}" crates/inf-server/src/exec.rs "${cp_rest#*|}")
+    expect_red_because "command-predicates: ${cp_rest%%|*}" "${cp_rest%%|*}" cp_run "$root"
+done
+
+# Approved copies: a row an older gate could not read arrives where the copy's own source holds
+# its site, and only there.
+# The older fixture's first commit holds the site and a baseline an older gate wrote without it.
+root="$work/cp-older"
+mkdir -p "$root"
+fx_git "$cp_base" archive HEAD | tar -x -C "$root"
+printf '%s\n' \
+    'const SUBSCRIBE_FAMILY: [(CommandId, u8); 2] = [(CommandId::Get, 1), (CommandId::Set, 2)];' \
+    >"$root/crates/inf-server/src/pubsub.rs"
+git -C "$root" init -q
+fx_git "$root" add -A
+fx_git "$root" -c user.name=fixture -c user.email=fixture@invalid commit -qm older
+printf 'S9\t2\tcrates/inf-server/src/pubsub.rs\tconst SUBSCRIBE_FAMILY\n' \
+    >>"$root/docs/command-predicates.tsv"
+cp_edit "$root" scripts/check-command-predicates.sh "MAX=5" "MAX=6"
+expect green "command-predicates: a row the copy's source holds arrives with the gate's shape" \
+    cp_run "$root"
+root=$(cp_case arrives crates/inf-server/src/pubsub.rs \
+    'const SUBSCRIBE_FAMILY: [(CommandId, u8); 2] = [(CommandId::Get, 1), (CommandId::Set, 2)];')
+printf 'S9\t2\tcrates/inf-server/src/pubsub.rs\tconst SUBSCRIBE_FAMILY\n' \
+    >>"$root/docs/command-predicates.tsv"
+cp_edit "$root" scripts/check-command-predicates.sh "MAX=5" "MAX=6"
+expect_red_because "command-predicates: a row that arrives with its site" \
+    "a row the HEAD does not hold, nor its source" cp_run "$root"
 
 # The table's types (A1.4, A2.3), each red with no row to buy it.
 for plant in \
@@ -12850,17 +12920,12 @@ expect_red_because "command-predicates: S4's set must hold scatter.rs" \
 fx_build_empty
 expect_red_because "command-predicates: a missing scope directory" "SCOPE ERROR" cp_run "$work/empty"
 
-# The census canary: the first baseline holds every known list, and the same with one removed is red.
-first=$(git log --diff-filter=A --format=%H -- docs/command-predicates.tsv | tail -n 1) || first=""
-if [ -n "$first" ]; then
-    git show "$first:docs/command-predicates.tsv" >"$work/cp-first.tsv"
-else
-    cat docs/command-predicates.tsv >"$work/cp-first.tsv"
-fi
-expect green "command-predicates: the first baseline holds every known list" \
-    "$CP" --census "$work/cp-first.tsv"
+# The census canary: the baseline holds every known list, and the same with one removed is red.
+# A list leaves KNOWN with its row, when it moves into the table.
+expect green "command-predicates: the baseline holds every known list" \
+    "$CP" --census docs/command-predicates.tsv
 awk -F'\t' '!($3 == "crates/inf-server/src/plane/dispatch.rs" && $4 == "is_scatter")' \
-    "$work/cp-first.tsv" >"$work/cp-census.tsv"
+    docs/command-predicates.tsv >"$work/cp-census.tsv"
 expect_red_because "command-predicates: a baseline missing a known list's row" \
     "holds no row for the known list crates/inf-server/src/plane/dispatch.rs is_scatter" \
     "$CP" --census "$work/cp-census.tsv"

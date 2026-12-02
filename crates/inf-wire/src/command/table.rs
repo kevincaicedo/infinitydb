@@ -42,6 +42,11 @@ pub enum TableId {
     InfIdx,
     /// `INF.QL`: a query statement.
     InfQl,
+    /// No value: its field is uninhabited, so no `match` names it. It makes
+    /// an `as` cast of the enum a compile error, so no code turns a command
+    /// into a number of its own to index a list by (ADR-0143 A1.4).
+    #[doc(hidden)]
+    Uncastable(core::convert::Infallible),
 }
 
 /// A form of the table: one value for each, a plain form and a base
@@ -82,6 +87,46 @@ pub enum SubId {
     Test9,
     #[cfg(test)]
     Test10,
+    /// No value, as [`TableId::Uncastable`]: no `as` cast of a form builds.
+    #[doc(hidden)]
+    Uncastable(core::convert::Infallible),
+}
+
+impl SubId {
+    /// The form's slot in [`check_rows`]'s table of the forms seen: a
+    /// `match`, since the enum refuses an `as` cast. Private, so the slot is
+    /// no index any other code can key a list by.
+    const fn slot(self) -> usize {
+        match self {
+            SubId::IdxCreate => 0,
+            SubId::IdxDrop => 1,
+            SubId::IdxList => 2,
+            SubId::IdxRebuild => 3,
+            SubId::Ql => 4,
+            #[cfg(test)]
+            SubId::Test0 => 5,
+            #[cfg(test)]
+            SubId::Test1 => 6,
+            #[cfg(test)]
+            SubId::Test2 => 7,
+            #[cfg(test)]
+            SubId::Test3 => 8,
+            #[cfg(test)]
+            SubId::Test4 => 9,
+            #[cfg(test)]
+            SubId::Test5 => 10,
+            #[cfg(test)]
+            SubId::Test6 => 11,
+            #[cfg(test)]
+            SubId::Test7 => 12,
+            #[cfg(test)]
+            SubId::Test8 => 13,
+            #[cfg(test)]
+            SubId::Test9 => 14,
+            #[cfg(test)]
+            SubId::Test10 => 15,
+        }
+    }
 }
 
 /// One row of the command table.
@@ -291,7 +336,7 @@ const fn mark_subs(seen: &mut [bool; 256], subs: &[SubRow]) {
 }
 
 const fn mark(seen: &mut [bool; 256], form: &Form) {
-    let slot = &mut seen[form.sub as usize];
+    let slot = &mut seen[form.sub.slot()];
     assert!(!*slot, "two forms share a SubId");
     *slot = true;
 }

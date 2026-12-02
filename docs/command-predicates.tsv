@@ -1,10 +1,12 @@
 # Command-predicate baseline (ADR-0143 D8, A1.4; scripts/check-command-predicates.sh): every
 # site that decides by a legacy command's identity outside its row, one row a
-# (shape, function): shape<TAB>count<TAB>file<TAB>function. For S1 to S3 and S7 the count is
-# the `CommandId::` paths the function names, for S4 to S6 its literals or calls. A count
-# never rises and a row never arrives; a row comes down, or goes, with its code. The table's
-# types (`TableId`, `SubId`, `Resolved`, `Form`, `Forms`, `SubRow`, `Listed`, `CommandRow`)
-# have no row. The table is empty when the legacy registry has moved into the command table.
+# (shape, function): shape<TAB>count<TAB>file<TAB>function. For S1 to S3, S7 and S9 the count
+# is the `CommandId::` paths the function names, for S4 to S6 its literals or calls; S9 is a
+# function or item whose paths no S1 to S3 or S7 row counts (a list, a tuple, `.eq`, an index).
+# A count never rises and a row never arrives with its site; a row comes down, or goes, with its
+# code. The table's types (`TableId`, `SubId`, `Resolved`, `Form`, `Forms`, `SubRow`, `Listed`,
+# `CommandRow`) have no row. The table is empty when the legacy registry has moved into the
+# command table. Written by `scripts/check-command-predicates.sh --inventory`, never by hand.
 S1	6	bins/inf-sim/src/harness.rs	is_scatter_class
 S1	10	crates/inf-server/src/exec.rs	unavailable_default_allows
 S1	13	crates/inf-server/src/json.rs	is_json_write
@@ -233,3 +235,25 @@ S7	3	crates/inf-server/src/plane/tiered/write.rs	incr
 S7	1	crates/inf-wire/src/command.rs	key_spec
 S7	91	crates/inf-wire/tests/keyspec.rs	oracle_key_indices
 S7	5	tests/compat/tests/node_twin.rs	every_registry_command_is_scripted
+S9	1	crates/inf-server/src/json.rs	tests::exact_full_image_admission_refuses_before_root_commit
+S9	1	crates/inf-server/src/move_tests.rs	arena_exhaustion_preserves_source_and_existing_destination
+S9	1	crates/inf-server/src/move_tests.rs	cleanup_failure_keeps_destination_copy
+S9	1	crates/inf-server/src/move_tests.rs	default_anchor_zero_deadline_is_missing
+S9	1	crates/inf-server/src/move_tests.rs	delayed_put_preserves_absolute_deadline
+S9	3	crates/inf-server/src/move_tests.rs	destination_refusal_preserves_source
+S9	1	crates/inf-server/src/move_tests.rs	malformed_put_reply_never_authorizes_source_delete
+S9	3	crates/inf-server/src/move_tests.rs	malformed_snapshot_never_reaches_destination
+S9	2	crates/inf-server/src/move_tests.rs	rename_does_not_count_internal_reads
+S9	1	crates/inf-server/src/move_tests.rs	renamenx_racing_destination_preserves_both_values
+S9	2	crates/inf-server/src/move_tests.rs	renamenx_retry_after_busy_is_a_noop
+S9	1	crates/inf-server/src/move_tests.rs	source_deadline_deletion_and_expiry_invalidate_cleanup
+S9	1	crates/inf-server/src/move_tests.rs	source_replacement_is_not_deleted
+S9	3	crates/inf-server/src/plane/split.rs	tests::the_plan_tiles_every_key_spec_shape
+S9	4	crates/inf-server/src/pubsub.rs	const SUBSCRIBE_FAMILY
+S9	1	crates/inf-server/src/reply_outcome_tests.rs	reply_outcome_config_set_invalid_is_the_reply
+S9	1	crates/inf-server/src/reply_outcome_tests.rs	reply_outcome_copy_read_leg_error_is_the_reply
+S9	1	crates/inf-server/src/reply_outcome_tests.rs	reply_outcome_copy_refused_put_is_the_reply
+S9	1	crates/inf-server/src/reply_outcome_tests.rs	reply_outcome_rename_take_leg_error_is_the_reply
+S9	91	crates/inf-wire/src/command.rs	static COMMANDS
+S9	6	crates/inf-wire/src/command.rs	tests::every_command_has_one_keyspace_scope
+S9	1	crates/inf-wire/src/command.rs	tests::lookup_agrees_with_case_insensitive_equality_on_every_spelling_class
