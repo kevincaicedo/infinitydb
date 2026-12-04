@@ -83,7 +83,8 @@ pub struct BackfillTickStats {
     pub completed: u32,
     /// Jobs parked degraded this tick (ADR-0216 D18 — typed, counted).
     pub parked: u32,
-    /// Walking jobs remaining after the tick.
+    /// Jobs still owed a walk after the tick: walking, or queued for their
+    /// store's turn (ADR-0223 D16).
     pub active: u32,
 }
 
@@ -326,7 +327,9 @@ impl Keyspace {
         stats.active = self
             .backfill
             .iter()
-            .filter(|job| self.job_phase(job) == BackfillPhase::Walking)
+            .filter(|job| {
+                matches!(self.job_phase(job), BackfillPhase::Walking | BackfillPhase::Queued)
+            })
             .count() as u32;
         self.idx_backfill_note_totals(&stats);
         stats
