@@ -1040,6 +1040,15 @@ impl SlotRouter {
 }
 ```
 
+> **ADR-0224 (2026-12-04), implementation open:** the methods above that
+> free, move or edit a stored body, and the reads that reap (`get`,
+> `exists`, `strlen`, `ttl`, `type_of`, `get_with_hash`, `get_many`),
+> are `StoreMut<'_>`'s, names and arguments unchanged; `Keyspace::lend`
+> alone builds one (`db_mut(n)` and `ns_store_mut(id)` call it). A bare
+> `CellStore` is built and reports as before. A version a reader holds
+> leaves its store's `report` at its retirement (ADR-0212 OD-13). Not
+> built.
+
 ## 6b. `inf-server` — command execution (M0-S15; implemented core; pending changes marked)
 
 > **Accepted 2026-09-22, implementation open — ADR-0150:** bounded,
