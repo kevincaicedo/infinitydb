@@ -397,4 +397,17 @@ mod tests {
             the_need_covers::<VarKey>(seed, 1_200);
         }
     }
+
+    /// The same at the scale the bound is claimed for: 10⁶ diffs, 417 seeds
+    /// past the default's two, 1,200 batches each, both schemes. A seed's
+    /// tree is fresh: the edge fill grows a tree by a level each time, so one
+    /// long run would measure the fill, not the diffs.
+    #[test]
+    #[ignore = "10⁶ diffs, minutes in a debug build: run once a slice, by name"]
+    fn the_need_covers_a_million_batches() {
+        for seed in 3..=419 {
+            the_need_covers::<Fixed8>(seed, 1_200);
+            the_need_covers::<VarKey>(seed, 1_200);
+        }
+    }
 }
