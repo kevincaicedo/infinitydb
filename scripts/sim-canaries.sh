@@ -1791,15 +1791,21 @@ ordered_rows=(
   "inf_canary_owner_wait_unbounded crate-test infinityd bin a_lock_held_past_the_bound_is_refused_and_changes_nothing no refusal at the bound"
   # ADR-0212 D7 (K16): a fan leg draws on the general bytes and waits there.
   "inf_canary_pair_fan_leg_general crate-test inf-server lib a_fan_leg_never_waits_on_general_bytes the leg waited on bytes"
-  # In DST: two cells publish maximum messages to each other's channels and the key is lowered
-  # while they are parked; a leg on the general bytes finds the pair full of the INF.PUBs
-  # and is refused, which the reserve's count reads.
+  # In DST (ADR-0212 F11): two cells publish maximum messages to each other's channels and the
+  # key is lowered while they are parked; a leg on the general bytes finds the pair full of the
+  # INF.PUBs and is refused, which the reserve's count, summed over the cells, reads.
   "inf_canary_pair_fan_leg_general m45-request-bytes fan.reserve"
   # ADR-0212 D7 (K19): a fresh frame that fits passes an older waiter.
   "inf_canary_pair_fifo_bypassed crate-test inf-server lib a_frame_that_does_not_fit_waits_and_no_later_frame_passes_it passed an older waiter"
+  # In DST (ADR-0212 F10), the grant schedule with the owner held: a 1 B SET fits the room two
+  # maximum frames leave, stages past the waiting third, and its reply is read first.
+  "inf_canary_pair_fifo_bypassed m45-request-bytes pair.grant"
   # ADR-0212 D7 (K18): `Fmax` is the configured frame bound alone, below
   # two program frames under a lowered key.
   "inf_canary_pair_fmax_configured crate-test inf-server lib a_lowered_key_keeps_two_program_frames_a_pair a program frame passes Fmax"
+  # In DST (ADR-0212 F9), the rename schedule under 1mb with the owner held: the second put
+  # waits behind the first, one maximum value on the pair.
+  "inf_canary_pair_fmax_configured m45-request-bytes pair.floor"
   # ADR-0212 D7 (K9): a data op stages with no charge to its pair's bytes.
   "inf_canary_pair_uncharged crate-test inf-server lib a_staged_op_holds_its_frame_until_its_reply_drains the pair charge is the frame"
   # The parked-bytes gauge sums the bytes behind the entries in the per-origin deques: a pop
