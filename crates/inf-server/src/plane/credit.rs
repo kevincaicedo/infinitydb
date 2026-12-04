@@ -372,7 +372,9 @@ impl PlaneFabric {
     }
 
     /// A waiter woken off `to`'s FIFO claims the head it was promoted to,
-    /// its token; a wake with no promotion claims nothing.
+    /// its token; a wake with no promotion claims nothing. The plane's one
+    /// caller writes the token into the send's place in the FIFO, whose
+    /// drop gives it back, as `join`'s caller does.
     pub(super) fn claim(&mut self, to: CellId) -> Option<PairHead> {
         let pair = &mut self.pairs[usize::from(to.0)];
         if pair.head == Head::Promoted {

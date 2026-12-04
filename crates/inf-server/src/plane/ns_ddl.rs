@@ -1405,15 +1405,14 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             continue;
         }
         // A wake with no promotion (a starved wait, derived never) waits
-        // again; the promoted waiter claims the head in its first step.
-        let head = loop {
+        // again; the promoted waiter claims the head in its first step, the
+        // token written into its place, so no path holds it outside one.
+        debug_assert!(place.is_some(), "a waiter behind the head holds its place");
+        loop {
             shared.credit_waiters.wait(to).await;
-            if let Some(head) = shared.fabric.borrow_mut().claim(to) {
-                break head;
+            if place.as_mut().is_some_and(PairWait::claim) {
+                break;
             }
-        };
-        if let Some(waiting) = place.as_mut() {
-            waiting.head = Some(head);
         }
     }
 }
@@ -1434,6 +1433,15 @@ impl<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> PairWait<'u
     fn join(shared: &'u Rc<Shared<O, F>>, to: CellId) -> PairWait<'u, O, F> {
         let head = shared.fabric.borrow_mut().join(to);
         PairWait { shared, to, head }
+    }
+
+    /// Claims the head a promotion woke this place to, writing its token
+    /// into the place, the one holder whose drop gives it back; false for a
+    /// wake with no promotion.
+    fn claim(&mut self) -> bool {
+        debug_assert!(self.head.is_none(), "a place behind the head claims it once");
+        self.head = self.shared.fabric.borrow_mut().claim(self.to);
+        self.head.is_some()
     }
 }
 
