@@ -503,13 +503,21 @@ pub(super) enum Popped {
     Finished,
 }
 
+/// The pump's read of its queue: the oldest entry, or the empty read.
+/// `done`, the command the pump executed or staged since its last pop,
+/// leaves the queue's account in the same borrow (ADR-0212 D7): no await
+/// lies between the two, so its release keeps its place and the pop pays
+/// the slot's lookup once.
 fn pop_or_quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     key: ConnKey,
     pending_empty: bool,
+    done: Option<HeldCmd>,
 ) -> Popped {
     let takes = shared.inbox_takes.get();
+    let mut released = None;
     let popped = shared.with_conn(key, |conn| {
+        released = done.map(|held| conn.release_held(held));
         let next = conn.queue.pop_front();
         if conn.drained() {
             shared.parse_resumes.borrow_mut().push(key);
@@ -527,7 +535,29 @@ fn pop_or_quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             None => Popped::Empty,
         }
     });
+    if let Some(cmd) = released {
+        shared.recycle_cmd_buf(cmd.into_buf());
+    }
     popped.unwrap_or(Popped::Finished)
+}
+
+/// `done`'s bytes leave the queue's account where no pop follows before
+/// the pump's next await (ADR-0212 D7).
+fn release_done<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    key: ConnKey,
+    done: HeldCmd,
+) {
+    let released = shared.with_conn(key, |conn| {
+        let cmd = conn.release_held(done);
+        if conn.drained() {
+            shared.parse_resumes.borrow_mut().push(key);
+        }
+        cmd
+    });
+    if let Some(cmd) = released {
+        shared.recycle_cmd_buf(cmd.into_buf());
+    }
 }
 
 /// The pump's empty read with nothing pending, by the slot's state: a
@@ -844,13 +874,16 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     // A command held back by the conn-state barrier, its bytes still in the
     // queue's account.
     let mut held: Option<HeldCmd> = None;
+    // The command last executed or staged, its bytes still charged: the
+    // next pop releases it in its own borrow, else the window's end does.
+    let mut done: Option<HeldCmd> = None;
     loop {
         // ---- dispatch: fill the window in pipeline order.
         while pending.len() < PENDING_REPLIES_MAX && units.free() > 0 {
             let fresh = held.is_none();
             let cmd = match held.take() {
                 Some(cmd) => cmd,
-                None => match pop_or_quiesce(&shared, key, pending.is_empty()) {
+                None => match pop_or_quiesce(&shared, key, pending.is_empty(), done.take()) {
                     Popped::Cmd(cmd) => cmd,
                     // No barrier: a conn-state command is read from commands.
                     Popped::Reply(reply) => {
@@ -894,20 +927,14 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 return None; // the slot is vacant
             }
             // Executed, or its last op staged: its bytes leave the queue's
-            // account (ADR-0212 D7), and a receive at both low waters
-            // re-arms. Its flat buffer then recycles (waiters own their
-            // inputs via `ApplyArgs`/reply slots — nothing borrows `cmd`
-            // past this point).
-            let released = shared.with_conn(key, |conn| {
-                let cmd = conn.release_held(cmd);
-                if conn.drained() {
-                    shared.parse_resumes.borrow_mut().push(key);
-                }
-                cmd
-            });
-            if let Some(cmd) = released {
-                shared.recycle_cmd_buf(cmd.into_buf());
-            }
+            // account (ADR-0212 D7) at the next pop, before any await, and a
+            // receive at both low waters re-arms. Its flat buffer then
+            // recycles (waiters own their inputs via `ApplyArgs`/reply
+            // slots — nothing borrows `cmd` past this point).
+            done = Some(cmd);
+        }
+        if let Some(cmd) = done.take() {
+            release_done(&shared, key, cmd);
         }
 
         // ---- emit: resolve the front reply. Awaiting an already-parked
