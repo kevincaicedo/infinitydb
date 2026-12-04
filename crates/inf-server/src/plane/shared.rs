@@ -321,12 +321,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         meta: Option<&'static inf_wire::CommandMeta>,
         argv: &[&'a [u8]],
     ) -> Option<ArmedDbBracket<'a>> {
-        let target = NsId(u32::from(db));
-        if !self.store.borrow().ns_indexed(target) {
+        // The command's own flag first: a read decides here and borrows no
+        // keyspace.
+        let meta = meta?;
+        if !meta.flags.contains(CmdFlags::WRITE) {
             return None;
         }
-        let meta = meta?;
-        if !meta.flags.contains(CmdFlags::WRITE) || keyspace_level(meta, argv) {
+        let target = NsId(u32::from(db));
+        if !self.store.borrow().ns_indexed(target) || keyspace_level(meta, argv) {
             return None;
         }
         let keys = extract_keys_slices(meta, argv);
