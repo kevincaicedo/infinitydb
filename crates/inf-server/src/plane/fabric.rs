@@ -79,15 +79,12 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
 ) {
     match op {
         Op::Reply { token, outcome } => {
-            // An adopt ack (ADR-0128): the drain returned its credit; it
-            // completes no gate and records no hop RTT.
+            // An adopt ack (ADR-0128): the drain returned its credit and
+            // settled its pair charge; it completes no gate and records no
+            // hop RTT. The pair's waiters wake once the drain ends.
             if shared.retire_adopt_ack(token.0) {
-                shared.credit_waiters.wake_one(from);
                 return;
             }
-            // The drained reply already returned one data credit; wake one
-            // sender blocked on that destination.
-            shared.credit_waiters.wake_one(from);
             let outcome = owned_outcome(shared, outcome);
             // A recorded hop's round trip is taken here, at delivery, from
             // the send time its holder kept: recording at the pump's await

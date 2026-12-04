@@ -269,6 +269,13 @@ pub struct NodeState {
     pub fabric_parked_bytes: Cell<u64>,
     pub fabric_parked_bytes_max: Cell<u64>,
     pub fabric_parked_refused: Cell<u64>,
+    /// The request bytes this cell has in flight toward its peers as an
+    /// origin (ADR-0212 D7; cell scope, `# Tripwires`): the sum of its pair
+    /// accounts, each op's encoded frame from its stage to its first
+    /// outcome's drain (`fabric_request_bytes`), and its high water since
+    /// boot, published at each FABRIC-IN pass.
+    pub fabric_request_bytes: Cell<u64>,
+    pub fabric_request_bytes_max: Cell<u64>,
     /// The most command bytes any connection of this cell has held queued
     /// or held by its pump since boot (ADR-0212 D7; cell scope, `#
     /// Tripwires`): the highest of its connections' queue accounts.

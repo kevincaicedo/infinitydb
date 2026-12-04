@@ -1789,6 +1789,15 @@ ordered_rows=(
   # A boot's wait for a data directory's last owner is refused at its bound (ADR-0222 D2).
   # Planted, it has none.
   "inf_canary_owner_wait_unbounded crate-test infinityd bin a_lock_held_past_the_bound_is_refused_and_changes_nothing no refusal at the bound"
+  # ADR-0212 D7 (K16): a fan leg draws on the general bytes and waits there.
+  "inf_canary_pair_fan_leg_general crate-test inf-server lib a_fan_leg_never_waits_on_general_bytes the leg waited on bytes"
+  # ADR-0212 D7 (K19): a fresh frame that fits passes an older waiter.
+  "inf_canary_pair_fifo_bypassed crate-test inf-server lib a_frame_that_does_not_fit_waits_and_no_later_frame_passes_it passed an older waiter"
+  # ADR-0212 D7 (K18): `Fmax` is the configured frame bound alone, below
+  # two program frames under a lowered key.
+  "inf_canary_pair_fmax_configured crate-test inf-server lib a_lowered_key_keeps_two_program_frames_a_pair a program frame passes Fmax"
+  # ADR-0212 D7 (K9): a data op stages with no charge to its pair's bytes.
+  "inf_canary_pair_uncharged crate-test inf-server lib a_staged_op_holds_its_frame_until_its_reply_drains the pair charge is the frame"
   # The parked-bytes gauge sums the bytes behind the entries in the per-origin deques: a pop
   # subtracts its entry's (ADR-0177 D6). Planted, a pop subtracts nothing, so the peer that
   # parked the small-credit leg's applies reads its gauge above 0 once every reply is in.

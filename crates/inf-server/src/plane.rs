@@ -42,8 +42,7 @@ use std::sync::atomic::{AtomicBool, Ordering, fence};
 
 use inf_alloc::{BufferId, LeaseKind};
 use inf_fabric::{
-    ApplyArgs, CellFabric, ErrCode, FabricToken, MAX_APPLY_ARGS, MAX_INLINE_APPLY_ARGS, Op,
-    Outcome, SendError,
+    ApplyArgs, CellFabric, ErrCode, FabricToken, MAX_APPLY_ARGS, MAX_INLINE_APPLY_ARGS, Op, Outcome,
 };
 use inf_foundation::CellId;
 use inf_foundation::bounded::{
@@ -114,7 +113,7 @@ use conn::{
     SelfFrames, Sink, SlotMut, SweepClock,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
-use credit::{FanLegs, FanReserve, PlaneFabric, PointOp, PubFanArgv};
+use credit::{FanLegs, FanReserve, Paced, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn};
 pub use credit::{MeshConfigRefused, checked_mesh_config};
 use dispatch::Drained;
 use dispatch::{
@@ -549,7 +548,12 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The cell's wait nodes (ADR-0177 D5): every wait list of the cell
     /// takes them, its durable and tiered cells' among them.
     wait_nodes: WaitNodes,
+    /// Each pair's FIFO of sends waiting behind its head (ADR-0212 D7): a
+    /// waiter is woken only when the head's leaving promotes it.
     credit_waiters: WaitList<CellId>,
+    /// Each pair's FIFO head, woken at each settled charge of its pair to
+    /// retry: at most one waiter a peer.
+    pair_heads: WaitList<CellId>,
     observer: RefCell<O>,
     node: Rc<NodeInfo>,
     /// Loop-granularity clock for futures (set each step from `cx.now`).
@@ -1091,6 +1095,8 @@ pub enum PlaneBuildError {
     /// The fabric gate's holders were refused (ADR-0177 D4): `H` past its
     /// ceiling, or the allocator.
     Gate(inf_foundation::bounded::CapError),
+    /// The pair-charge map's cap or build (ADR-0212 D7).
+    PairCharges(inf_foundation::bounded::CapError),
     /// The cell's wait nodes were refused (ADR-0177 D5).
     WaitNodes(inf_foundation::bounded::CapError),
     /// A keyed wait list's keys were refused (ADR-0177 D5): the cells past
@@ -1129,6 +1135,7 @@ impl core::fmt::Display for PlaneBuildError {
             PlaneBuildError::Executor(refused) => write!(f, "{refused}"),
             PlaneBuildError::Assembly(refused) => write!(f, "{refused}"),
             PlaneBuildError::Gate(refused) => write!(f, "the fabric gate: {refused}"),
+            PlaneBuildError::PairCharges(refused) => write!(f, "the pair charges: {refused}"),
             PlaneBuildError::WaitNodes(refused) => write!(f, "the wait nodes: {refused}"),
             PlaneBuildError::Waiters(refused) => write!(f, "{refused}"),
         }
@@ -1200,6 +1207,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let peers = peers.chain([cell]);
         let credit_waiters = WaitList::keyed(&wait_nodes, credit_keys, &census, peers)
             .map_err(PlaneBuildError::Waiters)?;
+        let head_keys = crate::limits::pair_head_keys(cells)
+            .map_err(|refused| PlaneBuildError::Waiters(inf_runtime::KeysRefused::Cap(refused)))?;
+        let heads = (0..cells).filter(|&peer| peer != cell.0).map(CellId);
+        let pair_heads = WaitList::keyed(&wait_nodes, head_keys, &census, heads)
+            .map_err(PlaneBuildError::Waiters)?;
         // Canary: the DDL list's build holds a second key.
         #[cfg(inf_canary_ddl_waiter_key_extra)]
         let ddl_keys_held = [0u8, 1];
@@ -1222,7 +1234,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         node.cap_census.replace(Some(Rc::clone(&census)));
         // ADR-0123 D5: the connection knobs before the first accept.
         let knobs = crate::config::conn_knobs(&node.config.borrow(), cells);
-        let (fabric, fan_reserve) = PlaneFabric::new(fabric);
+        let (fabric, fan_reserve) =
+            PlaneFabric::new(fabric, &census).map_err(PlaneBuildError::PairCharges)?;
         let gated = Rc::new(GatedBook::new(parked.gated, Rc::clone(&node)));
         let plane = ServerPlane {
             shared: Rc::new(Shared {
@@ -1240,6 +1253,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 gate: RefCell::new(gate),
                 wait_nodes,
                 credit_waiters,
+                pair_heads,
                 observer: RefCell::new(observer),
                 node,
                 now: Cell::new(Nanos(0)),
@@ -2089,7 +2103,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let token = fabric.next_token();
         // A general send: a refusal, the reserve's included, keeps the
         // socket local, as a peer without credit always did.
-        if fabric.stage_general(to, &PointOp::adopt_conn(token, fd)).is_err() {
+        if fabric.stage_general(to, &PointOp::adopt_conn(token, fd), Turn::Fresh).is_err() {
             return false;
         }
         shared.adopt_acks.borrow_mut().push(token.0);
@@ -2476,7 +2490,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// Outstanding async work: pending fabric replies + credit waiters.
     /// Quiescence (sim) means zero.
     pub fn suspended(&self) -> usize {
-        self.shared.gate.borrow().holders() + self.shared.credit_waiters.waiting()
+        self.shared.gate.borrow().holders()
+            + self.shared.credit_waiters.waiting()
+            + self.shared.pair_heads.waiting()
     }
 
     /// This cell's fabric counters (the DST's drain-fairness oracle,

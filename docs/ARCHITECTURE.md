@@ -1468,6 +1468,7 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Queued commands per connection | 1,024 (resume at 64) | stop receiving; TCP pushes back |
 | Remote ops / pending replies per connection, tested before each command | 32 / 256 | the pump dispatches no further command until replies arrive; one command then adds one op per remote key (at most 1,023 under the 1,024-argument cap) or one per other cell it reaches, so at most 31 plus one command's ops are in flight: 1,054 on a node of up to 1,024 cells |
 | Fabric credits per destination | 1,024 (1,023 for general traffic, one kept for the publish fan) | sender waits for a credit |
+| Request bytes per destination | two of the largest frame a cell sends (the parser's frame bound, never below a maximum value's program frame) for general traffic, or one frame of any size into an empty account, plus the publish fan's one leg | sender waits, oldest first: no later frame passes an older one |
 | Fabric drain per iteration | about 1,024 messages (checked between 8-slot chunks, so it can overshoot by one chunk) | the rest next iteration |
 | Resumed futures per iteration | 1,024 | the rest next iteration |
 | Expirations per slice | 4,096 | the rest next slice |
