@@ -871,19 +871,23 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) -> Option<SubNotes> {
     let shared = Rc::clone(shared);
     let mut pending: VecDeque<PendingReply<'_>> = VecDeque::new();
-    // A command held back by the conn-state barrier, its bytes still in the
-    // queue's account.
-    let mut held: Option<HeldCmd> = None;
-    // The command last executed or staged, its bytes still charged: the
-    // next pop releases it in its own borrow, else the window's end does.
-    let mut done: Option<HeldCmd> = None;
+    // A command of the pump's whose bytes are still in the queue's account:
+    // held back by the conn-state barrier (`barrier`), or executed or staged,
+    // its release folded into the next pop's borrow, else the window's end.
+    // The two never coexist, since the pop that takes a command releases the
+    // one before it, so one slot keeps the task's stride.
+    let mut kept: Option<HeldCmd> = None;
+    let mut barrier = false;
     loop {
         // ---- dispatch: fill the window in pipeline order.
         while pending.len() < PENDING_REPLIES_MAX && units.free() > 0 {
-            let fresh = held.is_none();
-            let cmd = match held.take() {
-                Some(cmd) => cmd,
-                None => match pop_or_quiesce(&shared, key, pending.is_empty(), done.take()) {
+            let fresh = !barrier;
+            let cmd = match kept.take() {
+                Some(cmd) if barrier => {
+                    barrier = false;
+                    cmd
+                }
+                done => match pop_or_quiesce(&shared, key, pending.is_empty(), done) {
                     Popped::Cmd(cmd) => cmd,
                     // No barrier: a conn-state command is read from commands.
                     Popped::Reply(reply) => {
@@ -908,7 +912,8 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 if fresh {
                     note_barrier_hold(&shared.node, &cmd);
                 }
-                held = Some(cmd);
+                kept = Some(cmd);
+                barrier = true;
                 break;
             }
             // De-async fast path (ADR-0030 D4): hot arms dispatch without
@@ -931,9 +936,9 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             // receive at both low waters re-arms. Its flat buffer then
             // recycles (waiters own their inputs via `ApplyArgs`/reply
             // slots — nothing borrows `cmd` past this point).
-            done = Some(cmd);
+            kept = Some(cmd);
         }
-        if let Some(cmd) = done.take() {
+        if !barrier && let Some(cmd) = kept.take() {
             release_done(&shared, key, cmd);
         }
 
