@@ -932,6 +932,7 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_alias_kept:{}", idx.alias_kept));
         push(text, &format!("idx_alias_held_marks:{}", idx.alias_held_marks));
         push(text, &format!("idx_cover_alias:{}", idx.cover_alias));
+        push(text, &format!("idx_cover_overwrite:{}", idx.cover_overwrite));
         push(text, &format!("idx_alias_walk_over:{}", idx.alias_walk_over));
         push(text, &format!("idx_alias_walk_groups_max:{}", idx.alias_walk_groups_max));
         push(text, &format!("idx_gate_forget:{}", idx.gate_forget));

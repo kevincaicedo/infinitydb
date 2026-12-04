@@ -195,7 +195,12 @@ Status column tracks arrival.
     set and no index is pruned; with a prune engaged the hook runs for
     the pruned indexes and the mask clears (`idx_prune_void`);
   - a hash in the write set whose key is not is an alias: hooked, and
-    counted (`idx_cover_alias`).
+    counted (`idx_cover_alias`);
+  - a document overwritten by a value that is not a document (`SET`,
+    `MSET`) takes the same decision as a death in a command body: with no
+    open bracket covering its key, its hook runs once the new record's slot
+    is secured and before the old bytes change, so a refused write keeps
+    both (`idx_cover_overwrite`).
 - **Failure contract:** typed refusals at the pre-half or at a funnel's
   admit (`IdxMaintRefusal::{ReserveMemory, ReserveIds, EntryFlood,
   NoBracket, RebuildWindowWalking, RebuildWindowStopped}`; fault points

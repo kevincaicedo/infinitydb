@@ -322,6 +322,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_one_cell_unpinned)',
     'cfg(inf_canary_origin_guard_order)',
     'cfg(inf_canary_overrun_any_held)',
+    'cfg(inf_canary_overwrite_runs_no_hook)',
     'cfg(inf_canary_owner_pub_pump_extra)',
     'cfg(inf_canary_owner_wait_skipped)',
     'cfg(inf_canary_owner_wait_unbounded)',

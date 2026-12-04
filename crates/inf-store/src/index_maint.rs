@@ -199,6 +199,10 @@ pub struct IdxCounters {
     /// Deaths whose hash was in the open bracket's write set while their
     /// full key was not — the cases a hash-only coverage rule got wrong.
     pub cover_alias: u64,
+    /// Documents overwritten by a value that is not a document whose hook
+    /// ran: no open bracket covered the key (ADR-0139 A1, D4's overwrite
+    /// row).
+    pub cover_overwrite: u64,
     /// Enumerations that crossed a walk budget (`AliasWalk::Over`).
     pub alias_walk_over: u64,
     /// The longest probe chain an enumeration loaded, in control groups
@@ -247,6 +251,7 @@ impl IdxCounters {
         self.alias_groups += other.alias_groups;
         self.alias_held_marks += other.alias_held_marks;
         self.cover_alias += other.cover_alias;
+        self.cover_overwrite += other.cover_overwrite;
         self.alias_walk_over += other.alias_walk_over;
         self.alias_walk_groups_max = self.alias_walk_groups_max.max(other.alias_walk_groups_max);
         self.gate_forget += other.gate_forget;
@@ -1142,6 +1147,18 @@ mod imp {
                     DeathHook::All
                 }
             }
+        }
+
+        /// Coverage for a document overwritten by a value that is not a
+        /// document (ADR-0139 A1, D4's overwrite row): the same decision as
+        /// a death in a command body, since the old document's entries leave
+        /// exactly as a dying one's. A hook that runs is counted.
+        pub(crate) fn overwrite_hook_wanted(&mut self, hash: u64, key: &[u8]) -> DeathHook {
+            let hook = self.death_hook_wanted(hash, key);
+            if hook != DeathHook::Covered {
+                self.store_counters.cover_overwrite += 1;
+            }
+            hook
         }
 
         /// A record dying at an **eviction entry point** is never covered

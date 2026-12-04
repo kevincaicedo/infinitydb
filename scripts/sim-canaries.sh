@@ -1801,6 +1801,10 @@ ordered_rows=(
   # The same product. Planted, the origin's half checks the unavailable namespace before the
   # loading node: a loading node with an unavailable default answers -LOADING on the client lanes.
   "inf_canary_origin_guard_order crate-test inf-server lib the_guard_halves_answer_as_the_old_lanes P2 differs outside KNOWN:"
+  # ADR-0139 A1, D4's overwrite row: a document overwritten by a value that is not a document,
+  # with no bracket covering its key, leaves its entries through its hook. Planted, the overwrite
+  # runs no hook and the old entries stay in the trees.
+  "inf_canary_overwrite_runs_no_hook crate-test inf-store test:index_prospect an_overwrite_or_a_death_with_no_bracket_runs_the_old_documents_hook after the overwrite and the death"
   # The owner pump is one task of its cell, made at plane start before the cell serves; its
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and
   # the class refuses it there.

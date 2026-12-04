@@ -413,6 +413,46 @@ fn a_document_write_no_bracket_noted_is_refused_and_changes_nothing() {
     assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
 }
 
+/// A document overwritten by a value that is not a document, or deleted,
+/// with no bracket open leaves its entries through its hook (ADR-0139 A1,
+/// D4's overwrite row): after a `SET` over one document and a `DEL` of
+/// another, both trees equal the model. A `SET` the arena refuses keeps the
+/// document and its entries; one a bracket covers leaves them through the
+/// diff, and runs no hook. The red: an overwrite that runs no hook, as
+/// before this row, which leaves the old document's entries behind.
+#[test]
+fn an_overwrite_or_a_death_with_no_bracket_runs_the_old_documents_hook() {
+    let arena = ArenaConfig { chunk_size: 64 << 10, max_resident: Some(256 << 10) };
+    let mut ks = Keyspace::new(StoreConfig { arena, ..Default::default() });
+    declare(&mut ks, DB0, IDX_V, "$.v");
+    declare(&mut ks, DB0, IDX_W, "$.w");
+    walk(&mut ks, BackfillBudget::default());
+    for (key, v) in [(&b"over"[..], 1), (b"gone", 2), (b"kept", 3), (b"covered", 4)] {
+        put(&mut ks, DB0, key, &format!(r#"{{"v":{v},"w":{v}}}"#));
+    }
+    let kept = image(&mut ks, b"kept");
+    let store = ks.db_mut(0);
+    let set = |s: &mut CellStore, key: &[u8], value: &[u8]| {
+        s.set(key, value, SetOptions::default(), T0).map(drop)
+    };
+    assert_eq!(set(store, b"over", b"plain"), Ok(()));
+    assert!(store.del(b"gone", T0), "the DEL ran");
+    let past_the_arena = vec![b'x'; 512 << 10];
+    assert_eq!(set(store, b"kept", &past_the_arena), Err(OpError::OutOfMemory));
+    let hooked = ks.idx_counters_total().cover_overwrite;
+    let covered = bracketed(&mut ks, DB0, &[b"covered"], |s| set(s, b"covered", b"plain"));
+    assert_eq!(covered, Ok(()));
+    assert_eq!(image(&mut ks, b"kept"), kept, "the refused SET left the document");
+    for id in [IDX_V, IDX_W] {
+        let want = expected(&[(b"kept", 3)]);
+        assert_eq!(tree(&ks, DB0, id), want, "{id:?} after the overwrite and the death");
+    }
+    assert_eq!(hooked, 1, "the SET's hook ran; the refused SET's did not");
+    let counters = ks.idx_counters_total();
+    assert_eq!(counters.cover_overwrite, 1, "the covered SET left its entries through the diff");
+    assert_eq!(counters.degraded_trips, 0, "no index degraded");
+}
+
 /// The flood boundary (ADR-0223 D5, I10): a document at 65,536 matches is
 /// admitted; a root `JSON.SET` to 65,537, and the general lane's publication
 /// of the same post-image (`json_replace`, the store's half of `ARRAPPEND`
