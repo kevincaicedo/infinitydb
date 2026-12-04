@@ -259,6 +259,16 @@ impl<T: PoolNode> Pool<T> {
         Ok(id)
     }
 
+    /// A slot for `node` inside a reservation: from what the pool owns. A
+    /// draw that finds nothing owned is the counted shortfall of ADR-0139 D5,
+    /// and the pool then grows: the backstop's fallback, never the design.
+    pub(super) fn alloc_reserved(&mut self, node: T) -> Result<u32, OrderedMapError> {
+        if self.owned_free() == 0 {
+            self.shorts += 1;
+        }
+        self.alloc(node)
+    }
+
     /// Returns a live id. No allocator call: the link goes in the node.
     pub(super) fn release(&mut self, id: u32) {
         #[cfg(inf_canary_pool_release_allocs)]
@@ -275,10 +285,6 @@ impl<T: PoolNode> Pool<T> {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the admit's reservation (ADR-0139 D5) calls these")
-)]
 impl<T> Pool<T> {
     /// Owns `need` free slots; `Ok` is the chunk count it started from. A
     /// refusal returns every chunk and page this call took.
@@ -298,9 +304,31 @@ impl<T> Pool<T> {
     /// A bracket's close: of the chunks taken since `snapshot` that no id
     /// entered, all but `keep` go back.
     pub(super) fn settle(&mut self, snapshot: u32, keep: u32) {
-        while self.spare_chunks().min(self.chunks.chunks().saturating_sub(snapshot)) > keep {
+        while self.taken_spares(snapshot) > keep {
             self.chunks.pop();
         }
+    }
+
+    /// The chunks taken since `snapshot` that no id entered: the last ones.
+    pub(super) fn taken_spares(&self, snapshot: u32) -> u32 {
+        self.spare_chunks().min(self.chunks.chunks().saturating_sub(snapshot))
+    }
+
+    /// A reservation's close (ADR-0139 D5's release): of the chunks taken
+    /// since `snapshot` that no id entered, one stays when the pool could not
+    /// otherwise own `want` free slots, the next one-entry need; the rest go
+    /// back. `want` 0 keeps none.
+    pub(super) fn close(&mut self, snapshot: u32, want: u32) {
+        let taken = self.taken_spares(snapshot);
+        let rest = Self::capacity(lowered(self.chunks.chunks(), taken));
+        let limit = self.id_limit();
+        let usable = u32::try_from(rest).map_or(limit, |held| held.min(limit));
+        // Spares were never entered, so the ids issued all sit below them.
+        let without = self.free_len + lowered(usable, self.bumped);
+        let keep = u32::from(taken > 0 && without < want);
+        #[cfg(inf_canary_reserve_kept)]
+        let keep = taken;
+        self.settle(snapshot, keep);
     }
 }
 

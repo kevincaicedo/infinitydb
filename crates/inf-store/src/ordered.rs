@@ -56,12 +56,15 @@ use crate::instance::{InstanceId, InstanceStamp};
 mod directory;
 mod heap;
 mod pool;
+mod reserve;
 mod validate;
 
+pub use reserve::{Keep, Need};
 pub use validate::OrderedMapInvalid;
 
 use heap::KeyHeap;
 use pool::{Pool, PoolNode};
+use reserve::Reservation;
 
 /// Structural cap on a tree key (u16-safe; the DynamoDB key-cap
 /// precedent). S02's encoding ADR owns the semantic cap and the
@@ -392,6 +395,8 @@ pub struct OrderedMap<S: KeyScheme, const F: usize = 32> {
     /// the heap holds, it tells a cursor's intact hint from one that must
     /// re-seek.
     epoch: u64,
+    /// A bracket's share of its admit's reservation, held to its close.
+    reservation: Option<Reservation>,
     _scheme: PhantomData<S>,
 }
 
@@ -413,6 +418,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             height: 0,
             len: 0,
             epoch: 0,
+            reservation: None,
             _scheme: PhantomData,
         }
     }
@@ -423,17 +429,6 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
-    }
-
-    /// Whether `additional` inserts are guaranteed inside the tree's
-    /// structural limits (u32 node-id spaces; the heap's own refusal is
-    /// per-op atomic) — the S04 reservation's arithmetic headroom check
-    /// (ADR-0076 D5). Conservative: each insert is charged one leaf plus
-    /// its split chain; no allocation happens here.
-    pub fn insert_headroom(&self, additional: u64) -> bool {
-        let margin = additional.saturating_add(2 * MAX_HEIGHT as u64);
-        u64::from(self.leaves.issued()).saturating_add(margin) < u64::from(NONE)
-            && u64::from(self.internals.issued()).saturating_add(margin) < u64::from(NONE)
     }
 
     /// L5 attribution snapshot from maintained counts; O(1).
@@ -453,6 +448,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// every chunk is a spare, [`trim_step`](Self::trim_step)'s to free. No
     /// allocator call.
     pub fn truncate(&mut self, stamp: InstanceStamp) {
+        debug_assert!(self.reservation.is_none(), "no bracket is open across a truncate");
         self.leaves.truncate();
         self.internals.truncate();
         self.heap.truncate(stamp);
@@ -479,6 +475,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// `keep` each, while `budget` covers a chunk and the pages it empties.
     /// Answers the allocations freed, never above `budget`.
     pub fn trim_step(&mut self, budget: u32, keep: u32) -> u32 {
+        debug_assert!(self.reservation.is_none(), "a trim never frees a reservation's chunks");
         let mut freed = self.leaves.trim_step(budget, keep);
         freed += self.internals.trim_step(budget.saturating_sub(freed), keep);
         freed += self.heap.trim_step(budget.saturating_sub(freed), keep);
@@ -758,7 +755,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         let mut leaf = Leaf::new();
         write_slot(&mut leaf, 0, probe.prefix, meta, entry_ref);
         leaf.count = 1;
-        match self.leaves.alloc(leaf) {
+        match self.draw_leaf(leaf) {
             Ok(id) => self.root = id,
             Err(error) => {
                 self.free_meta(meta);
@@ -775,7 +772,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         let mut word = [0; INLINE_BYTES];
         match word.get_mut(..probe.suffix.len()) {
             Some(inline) => inline.copy_from_slice(probe.suffix),
-            None => word = self.heap.alloc(probe.suffix)?.to_le_bytes(),
+            None => word = self.draw_block(probe.suffix)?.to_le_bytes(),
         }
         Ok(S::meta_new(word, probe.len))
     }
@@ -902,6 +899,14 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         self.len += 1;
     }
 
+    /// The heap names no chunk past those it holds, so a need its owned
+    /// blocks cannot cover is `HeapFull`: for the suites of the admit's
+    /// refusal by class (ADR-0139 A1.4).
+    #[cfg(test)]
+    pub fn plant_heap_full(&mut self) {
+        self.heap.geometry.chunks_max = self.heap.chunks();
+    }
+
     /// Whether the separator on the left of `path`'s leaf, where it reads a
     /// block, reads that of the leaf's first entry.
     fn names_first(&self, leaf_id: u32, path: &[(u32, u16); MAX_HEIGHT]) -> bool {
@@ -968,7 +973,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         path: &[(u32, u16); MAX_HEIGHT],
     ) -> Result<(), OrderedMapError> {
         plan.entry_meta_planned = Some(self.store_meta(probe)?);
-        plan.right_leaf = self.leaves.alloc(Leaf::new())?;
+        plan.right_leaf = self.draw_leaf(Leaf::new())?;
         // One internal split per consecutively-full ancestor, walking
         // from the immediate parent toward the root. A leaf-only tree
         // has no ancestors: the split itself grows the first root.
@@ -983,10 +988,10 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             plan.grow_root = level == 0;
         }
         for _ in 0..plan.full_run {
-            plan.push_internal(self.internals.alloc(Internal::new())?);
+            plan.push_internal(self.draw_internal()?);
         }
         if plan.grow_root {
-            plan.new_root = self.internals.alloc(Internal::new())?;
+            plan.new_root = self.draw_internal()?;
         }
         plan.entry_meta_final();
         Ok(())
@@ -1165,13 +1170,13 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// Removal cannot fail: it allocates nothing.
     ///
     /// `aliases` is the witness that the ref's alias group was enumerated
-    /// (ADR-0139 D2 rule 2): an entry is a fact about every document that
-    /// shares the ref, so a removal decided on the hash alone does not
-    /// compile. Whether a member still holds `key` is the caller's
-    /// evaluation — the tree cannot read documents.
-    pub fn remove(&mut self, key: &[u8], entry_ref: PkRef, aliases: &AliasView) -> bool {
-        debug_assert_eq!(aliases.pk_ref(), entry_ref, "the view enumerated another ref");
-        let entry_ref = entry_ref.0;
+    /// (ADR-0139 D2 rule 2), and the entry ref is the one it enumerated:
+    /// an entry is a fact about every document that shares the ref, so a
+    /// removal decided on the hash alone, or on another ref than the one
+    /// seen, does not compile. Whether a member still holds `key` is the
+    /// caller's evaluation — the tree cannot read documents.
+    pub fn remove(&mut self, key: &[u8], aliases: &AliasView<'_>) -> bool {
+        let entry_ref = aliases.pk_ref().0;
         if self.root == NONE {
             return false;
         }
@@ -1244,12 +1249,25 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             }
             return false;
         }
-        if self.leaves.get(leaf_id).count as usize >= Self::LEAF_MIN {
+        let count = self.leaves.get(leaf_id).count as usize;
+        if count >= Self::LEAF_MIN {
+            return false;
+        }
+        // The plant: a leaf a removal left short but not empty is not
+        // rebalanced, so a leaf under a parent stays below its minimum
+        // (I7's floor, which `validate` reads).
+        if cfg!(inf_canary_rebalance_skipped) && count > 0 {
             return false;
         }
         let level = self.height as usize - 1;
         let (parent_id, child_idx) = path[level];
         if self.leaf_borrow(parent_id, child_idx as usize, leaf_id) {
+            // The plant: the leaf borrows again until it is back at its
+            // minimum, so one removal borrows more than once (I7).
+            #[cfg(inf_canary_borrow_loops)]
+            while (self.leaves.get(leaf_id).count as usize) < Self::LEAF_MIN
+                && self.leaf_borrow(parent_id, child_idx as usize, leaf_id)
+            {}
             return true;
         }
         self.leaf_merge(parent_id, child_idx as usize, leaf_id);
@@ -1760,7 +1778,7 @@ pub(crate) mod tests {
     }
 
     /// These suites drive a bare tree: no record table, so no aliases.
-    pub(crate) fn view(raw: u64) -> AliasView {
+    pub(crate) fn view(raw: u64) -> AliasView<'static> {
         AliasView::unaliased_for_tests(pk(raw))
     }
 
@@ -1815,8 +1833,8 @@ pub(crate) mod tests {
         assert!(!map.insert(&key8(5), pk(1)).unwrap(), "exact pair is idempotent");
         assert!(map.contains(&key8(5), pk(1)));
         assert!(!map.contains(&key8(5), pk(3)));
-        assert!(map.remove(&key8(5), pk(1), &view(1)));
-        assert!(!map.remove(&key8(5), pk(1), &view(1)), "remove-if-present");
+        assert!(map.remove(&key8(5), &view(1)));
+        assert!(!map.remove(&key8(5), &view(1)), "remove-if-present");
         assert_eq!(map.len(), 1);
         map.check_invariants();
     }
@@ -1853,7 +1871,7 @@ pub(crate) mod tests {
         assert_eq!(map.len(), n);
         map.check_invariants();
         for v in 0..n {
-            assert!(map.remove(&key8(v.wrapping_mul(0x9E37_79B9_7F4A_7C15)), pk(v), &view(v)));
+            assert!(map.remove(&key8(v.wrapping_mul(0x9E37_79B9_7F4A_7C15)), &view(v)));
         }
         assert_eq!(map.len(), 0);
         assert!(map.is_empty());
@@ -1889,7 +1907,7 @@ pub(crate) mod tests {
         }
         // Mutate mid-scan: delete everything already seen, insert odds.
         for v in seen.clone() {
-            assert!(map.remove(&key8(v), pk(v / 2), &view(v / 2)));
+            assert!(map.remove(&key8(v), &view(v / 2)));
         }
         for v in 0..100u64 {
             map.insert(&key8(v * 2 + 1), pk(1_000 + v)).unwrap();
@@ -1946,7 +1964,7 @@ pub(crate) mod tests {
         let (mut cursor, mut map) = replaced_under_a_cursor(290);
         for _ in 0..150 {
             assert!(map.insert(&key8(9), pk(9)).unwrap());
-            assert!(map.remove(&key8(9), pk(9), &view(9)));
+            assert!(map.remove(&key8(9), &view(9)));
         }
         assert_eq!(map.epoch, 300, "the epoch the hint was issued at");
         assert_eq!(cursor.next(&map), None, "nothing is past the resume pair");
@@ -1978,7 +1996,7 @@ pub(crate) mod tests {
                 1 => (cursor, last) = (OrderedCursor::from_start(), None),
                 2..5 => {
                     let v = draw(48);
-                    assert_eq!(map.remove(&key8(v), pk(v), &view(v)), held.remove(&v));
+                    assert_eq!(map.remove(&key8(v), &view(v)), held.remove(&v));
                 }
                 5..9 => {
                     let v = draw(48);
@@ -2075,7 +2093,7 @@ pub(crate) mod tests {
                 assert_eq!(inserted, model.insert((key.clone(), *entry_ref)));
             }
             Op::Remove(key, entry_ref) => {
-                let removed = map.remove(key, pk(*entry_ref), &view(*entry_ref));
+                let removed = map.remove(key, &view(*entry_ref));
                 assert_eq!(removed, model.remove(&(key.clone(), *entry_ref)));
             }
         }
@@ -2122,7 +2140,7 @@ pub(crate) mod tests {
             let key = format!("k{i:05}");
             map.append(key.as_bytes(), pk(i)).expect("ascending");
         }
-        assert!(map.remove(b"k00007", pk(7), &view(7)));
+        assert!(map.remove(b"k00007", &view(7)));
         assert!(map.insert(b"a-before-everything", pk(1)).unwrap());
         map.append(b"z-after-everything", pk(9)).expect("still the maximum edge");
         assert_eq!(map.append(b"k99999", pk(1)), Err(AppendError::OutOfOrder));
@@ -2165,7 +2183,7 @@ pub(crate) mod tests {
         let mut removes = |i: u64| {
             let (key, aliases) = (key_with_suffix(i, 8), view(i));
             let calls = ALLOC.thread_allocations();
-            let removed = map.remove(&key, pk(i), &aliases);
+            let removed = map.remove(&key, &aliases);
             assert_eq!(ALLOC.thread_allocations(), calls, "a removal called the allocator");
             assert!(removed);
             leaf_counts(&map)
@@ -2304,7 +2322,7 @@ pub(crate) mod tests {
                 },
                 Op::Remove(key, entry_ref) => {
                     prop_assert_eq!(
-                        map.remove(key, pk(*entry_ref), &view(*entry_ref)),
+                        map.remove(key, &view(*entry_ref)),
                         model.remove(&(key.clone(), *entry_ref))
                     );
                 }

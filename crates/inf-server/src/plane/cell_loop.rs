@@ -338,11 +338,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             return Flow::Next;
         }
         if staging.enabled && parse_stageable(meta, argv) {
-            self.stage_parsed(argv, conn_cx, staging);
+            self.stage_parsed(meta, argv, conn_cx, staging);
             return Flow::Next;
         }
         staging.flush(&self.shared, origin, conn_cx, out);
-        self.execute_inline(argv, conn_cx, out, origin)
+        self.execute_inline(meta, argv, conn_cx, out, origin)
     }
 
     /// A reply PARSE writes itself, `-LOADING` or a protocol error, by the
@@ -403,7 +403,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// argv copy + key hash + phase-1 index-line prefetch; the batch
     /// executes at the next barrier or end of buffer with its record lines
     /// prefetched.
-    fn stage_parsed(&self, argv: &ArgvRef<'_>, conn_cx: &ConnCx, staging: &mut Staging<'_>) {
+    fn stage_parsed(
+        &self,
+        meta: Option<&'static inf_wire::CommandMeta>,
+        argv: &ArgvRef<'_>,
+        conn_cx: &ConnCx,
+        staging: &mut Staging<'_>,
+    ) {
         let (hash, has_key) = match argv.len() >= 2 {
             true => {
                 let hash = self.shared.hasher.hash(argv.arg(1));
@@ -415,7 +421,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             false => (0, false),
         };
         let off = stage_argv_block_argv(staging.bytes, argv);
-        staging.stage.push(StagedParse { off, hash, has_key });
+        staging.stage.push(StagedParse { off, hash, has_key, meta });
     }
 
     /// An inline command executed into `out`: `Flow::Quit` when it was
@@ -423,6 +429,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// after `QUIT`); the slot is marked and closes once the `+OK` flushed.
     fn execute_inline(
         &self,
+        meta: Option<&'static inf_wire::CommandMeta>,
         argv: &ArgvRef<'_>,
         conn_cx: &mut ConnCx,
         out: &mut ReplyStream,
@@ -432,7 +439,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let now = self.shared.now.get();
         let scope = ExecScope::of(conn_cx);
         let reply = out.open();
-        execute(argv, &mut self.shared.store.borrow_mut(), conn_cx, now, reply);
+        let (db, proto) = (conn_cx.db, conn_cx.proto);
+        #[cfg(not(inf_canary_entry_skips_bracket))]
+        self.shared.with_index_bracket(db, meta, &argv_slices, proto, &mut *reply, |reply| {
+            execute(argv, &mut self.shared.store.borrow_mut(), conn_cx, now, reply);
+        });
+        // Canary: the inline lane writes an indexed database unbracketed.
+        #[cfg(inf_canary_entry_skips_bracket)]
+        {
+            let _ = (db, meta, proto);
+            execute(argv, &mut self.shared.store.borrow_mut(), conn_cx, now, reply);
+        }
         self.shared.observer.borrow_mut().on_execute(
             self.shared.cell,
             origin,

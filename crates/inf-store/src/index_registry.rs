@@ -14,6 +14,8 @@
 //! reads a cached per-namespace flag recomputed here at DDL transitions
 //! (ADR-0072 D2), and everything else is DDL/MAINTAIN-rate work.
 
+use core::num::NonZeroU32;
+
 use inf_log::NsId;
 
 use crate::index_alias::AliasView;
@@ -21,7 +23,7 @@ use crate::index_key::{INDEX_KEY_ENCODING_VERSION, IndexKeyType};
 use crate::instance::InstanceStamp;
 use crate::ns::valid_ns_name;
 use crate::ordered::{
-    AppendError, Fixed8, OrderedCursor, OrderedMap, OrderedMapBacking, OrderedMapError,
+    AppendError, Fixed8, Keep, OrderedCursor, OrderedMap, OrderedMapBacking, OrderedMapError,
     OrderedMapInvalid, OrderedMapMemory, PkRef, VarKey,
 };
 
@@ -300,6 +302,15 @@ impl IndexTree {
         }
     }
 
+    /// See [`OrderedMap::plant_heap_full`].
+    #[cfg(test)]
+    pub fn plant_heap_full(&mut self) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.plant_heap_full(),
+            TreeScheme::Var(map) => map.plant_heap_full(),
+        }
+    }
+
     /// Whether [`trim_step`](Self::trim_step) can free something.
     #[inline]
     pub fn trim_marked(&self, keep: u32) -> bool {
@@ -365,13 +376,48 @@ impl IndexTree {
         }
     }
 
-    /// Whether `additional` inserts are guaranteed inside the tree's
-    /// structural limits — the S04 reservation's arithmetic headroom
-    /// check (ADR-0139 D5's limits row): no allocation, conservative.
-    pub fn insert_headroom(&self, additional: u64) -> bool {
+    /// Owns what `ins` inserts can draw; see [`OrderedMap::reserve`].
+    ///
+    /// # Errors
+    /// The tree's refusal; it is as it was.
+    pub fn reserve(&mut self, ins: NonZeroU32) -> Result<u32, OrderedMapError> {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.reserve(ins),
+            TreeScheme::Var(map) => map.reserve(ins),
+        }
+    }
+
+    /// A held share no insert reaches any more; see [`OrderedMap::relax`].
+    pub fn relax(&mut self) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.relax(),
+            TreeScheme::Var(map) => map.relax(),
+        }
+    }
+
+    /// The last admit's share given back; see [`OrderedMap::undo`].
+    pub fn undo(&mut self) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.undo(),
+            TreeScheme::Var(map) => map.undo(),
+        }
+    }
+
+    /// The reservation's close; see [`OrderedMap::close`].
+    pub fn close(&mut self, keep: Keep) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.close(keep),
+            TreeScheme::Var(map) => map.close(keep),
+        }
+    }
+
+    /// Whether a bracket's share is held; see
+    /// [`OrderedMap::holds_reservation`].
+    #[must_use]
+    pub fn holds_reservation(&self) -> bool {
         match &self.0 {
-            TreeScheme::Fixed8(map) => map.insert_headroom(additional),
-            TreeScheme::Var(map) => map.insert_headroom(additional),
+            TreeScheme::Fixed8(map) => map.holds_reservation(),
+            TreeScheme::Var(map) => map.holds_reservation(),
         }
     }
 
@@ -398,10 +444,10 @@ impl IndexTree {
     /// Remove-if-present on the exact pair; `true` when it was present.
     /// `aliases` witnesses the ref's alias-group enumeration (ADR-0139
     /// D2 rule 2) — see [`OrderedMap::remove`].
-    pub fn remove(&mut self, key: &[u8], entry_ref: PkRef, aliases: &AliasView) -> bool {
+    pub fn remove(&mut self, key: &[u8], aliases: &AliasView<'_>) -> bool {
         match &mut self.0 {
-            TreeScheme::Fixed8(map) => map.remove(key, entry_ref, aliases),
-            TreeScheme::Var(map) => map.remove(key, entry_ref, aliases),
+            TreeScheme::Fixed8(map) => map.remove(key, aliases),
+            TreeScheme::Var(map) => map.remove(key, aliases),
         }
     }
 

@@ -278,14 +278,28 @@ impl Unapplied {
     }
 }
 
+/// The caller's answer when an in-place probe has decided it will patch:
+/// the probe asks once, after it located a same-width edit and before it
+/// writes. A store whose index admission declines the patch answers
+/// `Declined`, and the probe falls through `Unsupported` with no byte
+/// changed (ADR-0099 A1), so the general engine decides exactly (ADR-0223
+/// D5).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ScalarLane {
+    Open,
+    Declined,
+}
+
 /// Allocation-free same-width scalar patch over a plain stored tape.
 /// Only simple Child/Index paths enter; all other shapes fall through
-/// before a byte changes (ADR-0043 D1).
+/// before a byte changes (ADR-0043 D1), and so does an edit `admit`
+/// declines, asked once the probe has decided it would write.
 #[allow(clippy::disallowed_methods, reason = "raw: the scalar probe, one simple path a command")]
 pub fn patch_scalar_in_place(
     idoc: &mut [u8],
     program: &PathProgram,
     op: &ApplyOp<'_>,
+    admit: impl FnOnce() -> ScalarLane,
 ) -> Result<ScalarPatch, ApplyError> {
     if idoc.get(3).copied().unwrap_or(0) != 0 {
         return Ok(ScalarPatch::Unsupported(Unapplied::new()));
@@ -312,23 +326,24 @@ pub fn patch_scalar_in_place(
             let result = number_op(current, operand, matches!(op, ApplyOp::NumMultBy(_)))?;
             let mut encoded = [0u8; emit::I64_MAX_LEN];
             let len = encode_number(result, &mut encoded);
-            if len != end - at {
+            if len != end - at || admit() == ScalarLane::Declined {
                 return Ok(ScalarPatch::Unsupported(Unapplied::new()));
             }
             idoc[HEADER_LEN + at..HEADER_LEN + end].copy_from_slice(&encoded[..len]);
             Ok(ScalarPatch::Number(result))
         }
-        ApplyOp::Toggle => match body[at] {
-            TAG_FALSE => {
-                idoc[HEADER_LEN + at] = TAG_TRUE;
-                Ok(ScalarPatch::Toggled(true))
+        ApplyOp::Toggle => {
+            let (toggled, tag) = match body[at] {
+                TAG_FALSE => (true, TAG_TRUE),
+                TAG_TRUE => (false, TAG_FALSE),
+                _ => return Ok(ScalarPatch::Skipped),
+            };
+            if admit() == ScalarLane::Declined {
+                return Ok(ScalarPatch::Unsupported(Unapplied::new()));
             }
-            TAG_TRUE => {
-                idoc[HEADER_LEN + at] = TAG_FALSE;
-                Ok(ScalarPatch::Toggled(false))
-            }
-            _ => Ok(ScalarPatch::Skipped),
-        },
+            idoc[HEADER_LEN + at] = tag;
+            Ok(ScalarPatch::Toggled(toggled))
+        }
         ApplyOp::SetReplace { .. }
         | ApplyOp::SetMember { .. }
         | ApplyOp::Del
@@ -1322,5 +1337,56 @@ mod tests {
         assert_eq!(outcome.expect("within the cap").applied, SITES as u32);
         assert!(skipped >= 2 * ELEMENTS as u64, "VACUOUS: {skipped} values skipped");
         assert!(skipped < 3 * ELEMENTS as u64, "{skipped} values skipped");
+    }
+
+    /// The probe asks its admit once, and only for an edit it would write: a
+    /// missing path, a type skip and a width change ask nothing; a declined
+    /// edit leaves both forms' bytes as they were (ADR-0223 D5, ADR-0099 A1).
+    #[test]
+    fn the_scalar_probe_asks_only_for_an_edit_it_writes() {
+        use crate::arena::ArenaDoc;
+        use inf_alloc::arena::{Arena, ArenaConfig};
+        let original =
+            JsonParser::new().parse(br#"{"n":40,"s":"x","b":false}"#).expect("fixture parses");
+        let cases: [(&[u8], ApplyOp<'_>, bool); 5] = [
+            (b"$.absent", ApplyOp::Toggle, false),
+            (b"$.s", ApplyOp::Toggle, false),
+            (b"$.n", ApplyOp::NumIncrBy(Number::I64(1 << 40)), false),
+            (b"$.n", ApplyOp::NumIncrBy(Number::I64(1)), true),
+            (b"$.b", ApplyOp::Toggle, true),
+        ];
+        for (path, op, writes) in cases {
+            let program = crate::path::compile(path).expect("path compiles");
+            for lane in [ScalarLane::Declined, ScalarLane::Open] {
+                let mut asked = 0;
+                let mut tape = original.clone();
+                let verdict = patch_scalar_in_place(&mut tape, &program, &op, || {
+                    asked += 1;
+                    lane
+                });
+                let mut arena = Arena::new(ArenaConfig::default());
+                let doc = TapeDoc::from_validated_bytes(&original);
+                let mut tree = ArenaDoc::from_tape(&doc, &mut arena).expect("morph");
+                let before = tree.freeze(&arena).expect("freeze");
+                let tree_verdict = tree.patch_scalar(&mut arena, &program, &op, || {
+                    asked += 1;
+                    lane
+                });
+                let what = (String::from_utf8_lossy(path), lane);
+                assert_eq!(asked, if writes { 2 } else { 0 }, "{what:?}");
+                let declined = writes && lane == ScalarLane::Declined;
+                let applied = |v: &Result<ScalarPatch, ApplyError>| {
+                    matches!(v, Ok(ScalarPatch::Number(_) | ScalarPatch::Toggled(_)))
+                };
+                assert_eq!(applied(&verdict), writes && !declined, "{what:?}");
+                assert_eq!(applied(&tree_verdict), writes && !declined, "{what:?}");
+                if declined {
+                    assert!(matches!(verdict, Ok(ScalarPatch::Unsupported(_))), "{what:?}");
+                    assert_eq!(tape, original, "{what:?}: no byte changed");
+                    let after = tree.freeze(&arena).expect("freeze");
+                    assert_eq!(after, before, "{what:?}: no byte changed");
+                }
+            }
+        }
     }
 }

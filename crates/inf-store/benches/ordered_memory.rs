@@ -120,7 +120,7 @@ fn fixed_row<const F: usize>(id: &str, n: u64, ascending: bool) {
         for at in (0..n).filter(|at| !at.is_multiple_of(4)) {
             let pk_ref = PkRef::from_key_hash(word_of(at));
             let aliases = AliasView::unaliased_for_tests(pk_ref);
-            assert!(map.remove(&word_of(at).to_be_bytes(), pk_ref, &aliases), "it was filled");
+            assert!(map.remove(&word_of(at).to_be_bytes(), &aliases), "it was filled");
         }
         filled.entries = map.len();
         filled.key_bytes = 8 * filled.entries;
@@ -264,7 +264,7 @@ fn drift_row(keys: u64) {
             if let Some(was) = before {
                 key_of(at, suffix_of(was), &mut key);
                 let aliases = AliasView::unaliased_for_tests(pk_ref);
-                assert!(map.remove(&key, pk_ref, &aliases), "every key is held");
+                assert!(map.remove(&key, &aliases), "every key is held");
                 seen.live -= was;
             }
             key_of(at, suffix_of(bytes), &mut key);
@@ -297,7 +297,7 @@ fn ladder_row(peak: u64) {
             let pk_ref = Refs::Hashed.of(at);
             key_of(at, suffix_of(bytes), &mut key);
             let aliases = AliasView::unaliased_for_tests(pk_ref);
-            assert!(map.remove(&key, pk_ref, &aliases), "every key is held");
+            assert!(map.remove(&key, &aliases), "every key is held");
             seen.live -= bytes;
         }
         bytes *= 2;

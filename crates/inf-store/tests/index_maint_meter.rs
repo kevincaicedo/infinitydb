@@ -27,8 +27,8 @@ use inf_doc::path::{EntryMeter, EvalLimits, compile};
 use inf_doc::{CanonicalDoc, DocLimits, HEADER_LEN, JsonParser, TapeDoc};
 use inf_foundation::time::Nanos;
 use inf_store::{
-    BackfillBudget, CellStore, IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, NsId,
-    OrderedCursor, StoreConfig,
+    BackfillBudget, CellStore, IdxMaintRefusal, IndexId, IndexKeyType, IndexSpec, IndexState,
+    Keyspace, NsId, OrderedCursor, StoreConfig,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -87,17 +87,25 @@ fn degraded(ks: &Keyspace, indexes: usize) -> Vec<u32> {
         .collect()
 }
 
-/// One mutation of `KEY` in its bracket, as the plane runs it; the refusal's
-/// text when the pre-half refuses it.
+/// One mutation of `KEY` in its bracket, as the plane runs it; the refusal
+/// when the pre-half refuses it.
 fn bracketed<R>(
     ks: &mut Keyspace,
     path: Option<&str>,
     mutate: impl FnOnce(&mut CellStore) -> R,
-) -> Result<R, &'static str> {
+) -> Result<R, IdxMaintRefusal> {
     let path = path.map(|path| compile(path.as_bytes()).expect("path compiles"));
-    ks.idx_bracket_begin(NS, &[KEY], path.as_ref()).map_err(|refusal| refusal.message())?;
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = match ks.idx_bracket_begin(NS, &[KEY], path.as_ref()) {
+        Ok(bracket) => bracket,
+        Err(refusal) => {
+            ks.idx_bracket_exit(NS);
+            return Err(refusal);
+        }
+    };
     let result = mutate(ks.db_mut(0));
-    ks.idx_bracket_commit(NS, &[KEY]);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
     Ok(result)
 }
 
@@ -133,8 +141,8 @@ fn edit(ks: &mut Keyspace, path: &str, program: &str, op: &ApplyOp<'_>) -> bool 
     true
 }
 
-/// `DEL KEY`, or the refusal's text.
-fn del(ks: &mut Keyspace) -> Result<bool, &'static str> {
+/// `DEL KEY`, or the refusal.
+fn del(ks: &mut Keyspace) -> Result<bool, IdxMaintRefusal> {
     bracketed(ks, None, |store| store.del(KEY, NOW))
 }
 

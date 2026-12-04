@@ -286,7 +286,7 @@ mod tests {
 
     fn remove(ks: &mut Keyspace, ns: NsId, id: IndexId, v: u64) -> bool {
         let tree = ks.idx_sidecar_tree_mut(ns, id).expect("attached");
-        tree.remove(&key(id, v), PkRef::from_key_hash(v), &view(v))
+        tree.remove(&key(id, v), &view(v))
     }
 
     /// The keyspace with an index on db 0, `[1, 2]` of them.

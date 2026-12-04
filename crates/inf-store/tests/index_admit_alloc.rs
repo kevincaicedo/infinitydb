@@ -1,0 +1,122 @@
+//! I4 of the pre-apply index contract (ADR-0139 D5, "No allocation after
+//! publication"): once an admit's record is written, the commit-half's tree
+//! ops draw only what the admit reserved, so they make no allocator call.
+//!
+//! The window opens when the publishing funnel returns and closes after the
+//! commit-half's last tree op. The record write lies before it, and with it
+//! A1.3's deviation (an arena-form old document's `free_ref`), which is no
+//! tree op. The first row's trees own nothing before the bracket, so a
+//! commit-half that drew without its reservation would grow a pool inside the
+//! window; the admit's chunk count shows that the reservation engaged. The
+//! control: an in-place stage's commit-half evaluates its post-image, and
+//! `path::eval` allocates its match set there (ADR-0139 D10's deviation), so
+//! the counter is live in this window. Counts are per thread.
+
+#![cfg(feature = "doc")]
+
+use inf_alloc::CountingAllocator;
+use inf_doc::path::compile;
+use inf_doc::{ApplyOp, CanonicalDoc, JsonParser, Number, ScalarPatch};
+use inf_foundation::time::Nanos;
+use inf_store::{
+    BackfillBudget, CellStore, IndexId, IndexKeyType, IndexSpec, IndexState, JsonSetOptions,
+    Keyspace, NsId, StoreConfig,
+};
+
+#[global_allocator]
+static ALLOC: CountingAllocator = CountingAllocator::new();
+
+const NS: NsId = NsId(0);
+const IDX_N: IndexId = IndexId(1);
+const IDX_S: IndexId = IndexId(2);
+const T0: Nanos = Nanos(1_000_000_000);
+/// Entries a row's document holds in each index: past one leaf chunk's worth.
+const ENTRIES: i64 = 600;
+
+/// `$.n[*]` as `I64` (a `Fixed8` tree) and `$.s[*]` as `Utf8` (a `VarKey`
+/// tree, whose suffixes draw heap blocks), on db 0, walked.
+fn fixture() -> Keyspace {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    for (id, path, key_type) in
+        [(IDX_N, "$.n[*]", IndexKeyType::I64), (IDX_S, "$.s[*]", IndexKeyType::Utf8)]
+    {
+        ks.idx_create(IndexSpec {
+            id,
+            generation: u64::from(id.0),
+            ns: NS,
+            name: format!("idx-{}", id.0).into_bytes(),
+            program: compile(path.as_bytes()).expect("valid path").as_bytes().to_vec(),
+            key_type,
+            state: IndexState::Declared,
+        })
+        .expect("declare");
+    }
+    ks.db_mut(0);
+    for _ in 0..1_000 {
+        if ks.idx_backfill_tick(T0, BackfillBudget::default()).active == 0 {
+            return ks;
+        }
+    }
+    panic!("a walk outlived its tick bound");
+}
+
+/// A document of `values` in both arrays, each string past a node's bytes.
+fn doc(values: core::ops::Range<i64>) -> Vec<u8> {
+    let numbers: Vec<String> = values.clone().map(|v| v.to_string()).collect();
+    let strings: Vec<String> =
+        values.map(|v| format!("\"s-{v:06}-a string past a node's bytes\"")).collect();
+    let json = format!(r#"{{"n":[{}],"s":[{}]}}"#, numbers.join(","), strings.join(","));
+    JsonParser::new().parse(json.as_bytes()).expect("valid test JSON")
+}
+
+fn json_set(store: &mut CellStore, key: &[u8], idoc: &[u8]) {
+    let doc = CanonicalDoc::validate(idoc).expect("canonical fixture");
+    store.json_set(key, &doc, JsonSetOptions::default(), T0).expect("admitted");
+}
+
+/// `body` in a bracket over `keys`, as the plane runs it: the allocator calls
+/// this thread made from the body's return to the commit-half's end.
+fn after_publication(ks: &mut Keyspace, keys: &[&[u8]], body: impl FnOnce(&mut CellStore)) -> u64 {
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, keys, None).expect("the pre-half admits");
+    body(ks.db_mut(0));
+    let before = ALLOC.thread_allocations();
+    ks.idx_bracket_commit(NS, bracket);
+    let calls = ALLOC.thread_allocations() - before;
+    ks.idx_bracket_exit(NS);
+    calls
+}
+
+fn entries(ks: &Keyspace, id: IndexId) -> u64 {
+    ks.idx_tree(NS, id).expect("attached").len()
+}
+
+#[test]
+fn after_publication_the_trees_allocate_nothing() {
+    let mut ks = fixture();
+    let reserved = ks.idx_counters_total().reserve_chunks;
+    let fresh = after_publication(&mut ks, &[b"doc"], |s| json_set(s, b"doc", &doc(0..ENTRIES)));
+    assert_eq!(fresh, 0, "a new key's image: the commit-half called the allocator");
+    let taken = ks.idx_counters_total().reserve_chunks - reserved;
+    assert!(taken > 0, "VACUOUS: the admit took no chunk, so a draw outside it could not grow");
+    let overwrite = doc(ENTRIES..2 * ENTRIES);
+    let over = after_publication(&mut ks, &[b"doc"], |s| json_set(s, b"doc", &overwrite));
+    assert_eq!(over, 0, "an image over a tape-form document: the commit-half called the allocator");
+    let moved = after_publication(&mut ks, &[b"doc", b"moved"], |s| {
+        assert_eq!(s.rename(b"doc", b"moved", T0), Ok(true), "the move publishes");
+    });
+    assert_eq!(moved, 0, "a move's image: the commit-half called the allocator");
+    assert_eq!(ks.idx_backing().reserve_short, 0, "an owned draw found nothing");
+    for id in [IDX_N, IDX_S] {
+        assert_eq!(entries(&ks, id), ENTRIES as u64, "index {} holds the moved image", id.0);
+    }
+    assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no index degraded");
+
+    let first = compile(b"$.n[0]").expect("a path");
+    let incr = ApplyOp::NumIncrBy(Number::I64(1));
+    let control = after_publication(&mut ks, &[b"moved"], |s| {
+        let patched = s.json_patch_scalar(b"moved", &first, &incr, T0);
+        assert!(matches!(patched, Ok(Some(ScalarPatch::Number(_)))), "{patched:?}");
+    });
+    assert!(control > 0, "the control is live: an in-place stage's commit-half evaluates");
+}

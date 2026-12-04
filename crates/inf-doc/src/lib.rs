@@ -86,8 +86,8 @@ mod ser_tests;
 pub mod tape;
 
 pub use apply::{
-    ApplyError, ApplyOp, ApplyOutcome, MatchResult, Number, PoppedAt, ScalarPatch, Unapplied,
-    Written, array_operand, merge_absent_document, patch_scalar_in_place,
+    ApplyError, ApplyOp, ApplyOutcome, MatchResult, Number, PoppedAt, ScalarLane, ScalarPatch,
+    Unapplied, Written, array_operand, merge_absent_document, patch_scalar_in_place,
 };
 pub use arena::{ArenaDoc, DocMemReport, DocRef, FreezeScratch};
 pub use build::TapeBuilder;

@@ -82,9 +82,11 @@ fn doc_of(v: u64) -> Vec<u8> {
 }
 
 fn bracketed_set(ks: &mut Keyspace, key: &[u8], idoc: &CanonicalDoc<'_>) {
-    ks.idx_bracket_begin(NsId(0), &[key], None).expect("headroom");
+    ks.idx_bracket_enter(NsId(0)).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NsId(0), &[key], None).expect("headroom");
     ks.db_mut(0).json_set(key, black_box(idoc), Default::default(), NOW).expect("set");
-    ks.idx_bracket_commit(NsId(0), &[key]);
+    ks.idx_bracket_commit(NsId(0), bracket);
+    ks.idx_bracket_exit(NsId(0));
 }
 
 /// `(idx_alias_walk_over, longest chain in groups)` — the one function

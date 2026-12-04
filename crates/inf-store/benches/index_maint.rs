@@ -79,14 +79,16 @@ fn sweep_set(label: &str, ks: &mut Keyspace, ns: NsId, indexed: bool) -> f64 {
         let started = (round != 0).then(Instant::now);
         for i in 0..OPS_PER_ROUND {
             let doc = if i % 2 == 0 { &doc_a } else { &doc_b };
-            if indexed {
-                ks.idx_bracket_begin(ns, &[key], None).expect("headroom");
-            }
+            let bracket = indexed.then(|| {
+                ks.idx_bracket_enter(ns).expect("the guard is free");
+                ks.idx_bracket_begin(ns, &[key], None).expect("headroom")
+            });
             ks.db_mut(ns.0 as usize)
                 .json_set(key, black_box(doc), Default::default(), now)
                 .expect("set");
-            if indexed {
-                ks.idx_bracket_commit(ns, &[key]);
+            if let Some(bracket) = bracket {
+                ks.idx_bracket_commit(ns, bracket);
+                ks.idx_bracket_exit(ns);
             }
             checksum = checksum.wrapping_add(i as u64);
         }
@@ -109,8 +111,11 @@ fn sweep_bracket(label: &str, ks: &mut Keyspace, ns: NsId, path: Option<&str>) -
     for round in 0..=ROUNDS {
         let started = (round != 0).then(Instant::now);
         for _ in 0..OPS_PER_ROUND {
-            ks.idx_bracket_begin(ns, &[key], black_box(program.as_ref())).expect("headroom");
-            ks.idx_bracket_commit(ns, &[key]);
+            ks.idx_bracket_enter(ns).expect("the guard is free");
+            let bracket =
+                ks.idx_bracket_begin(ns, &[key], black_box(program.as_ref())).expect("headroom");
+            ks.idx_bracket_commit(ns, bracket);
+            ks.idx_bracket_exit(ns);
         }
         if let Some(started) = started {
             rounds.push(started.elapsed().as_nanos() as f64 / OPS_PER_ROUND as f64);
@@ -143,10 +148,12 @@ fn main() {
     declare(&mut ks, ns, 1, "$.price", IndexKeyType::F64);
     {
         let seed = parse(r#"{"price":0.5,"pad":"xxxxxxxxxxxxxxxx"}"#);
-        ks.idx_bracket_begin(ns, &[b"bench:hot"], None).expect("headroom");
+        ks.idx_bracket_enter(ns).expect("the guard is free");
+        let bracket = ks.idx_bracket_begin(ns, &[b"bench:hot"], None).expect("headroom");
         let seed = CanonicalDoc::validate(&seed).expect("canonical fixture");
         ks.db_mut(0).json_set(b"bench:hot", &seed, Default::default(), now).expect("seed");
-        ks.idx_bracket_commit(ns, &[b"bench:hot"]);
+        ks.idx_bracket_commit(ns, bracket);
+        ks.idx_bracket_exit(ns);
         let started = Instant::now();
         for i in 0..TREE_FILL {
             // Shuffled-ish fill (odd multiplier walks the space) so the
@@ -175,10 +182,12 @@ fn main() {
     let doc = parse(
         r#"{"price":10.5,"name":"alpha","qty":7,"tags":["a","b"],"other":1,"pad":"xxxxxxxx"}"#,
     );
-    ks4.idx_bracket_begin(ns, &[b"bench:hot"], None).expect("headroom");
+    ks4.idx_bracket_enter(ns).expect("the guard is free");
+    let bracket = ks4.idx_bracket_begin(ns, &[b"bench:hot"], None).expect("headroom");
     let doc = CanonicalDoc::validate(&doc).expect("canonical fixture");
     ks4.db_mut(0).json_set(b"bench:hot", &doc, Default::default(), now).expect("seed");
-    ks4.idx_bracket_commit(ns, &[b"bench:hot"]);
+    ks4.idx_bracket_commit(ns, bracket);
+    ks4.idx_bracket_exit(ns);
     let unpruned = sweep_bracket("bracket_4idx_unpruned", &mut ks4, ns, None);
     let pruned = sweep_bracket("bracket_4idx_pruned", &mut ks4, ns, Some("$.other"));
     println!(

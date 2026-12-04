@@ -79,9 +79,11 @@ pub use index_key::{
     IndexScalar, KeySkip, compare_i64_f64, index_key_decode, index_key_encode,
     index_key_escape_prefix, index_scalar_coerce,
 };
+#[cfg(feature = "doc")]
+pub use index_maint::IndexBracket;
 pub use index_maint::{
     BRACKET_ENTRY_CAP, IDX_MAINT_RULES, IDX_MAINT_RULES_VERSION, IdxCounters, IdxMaintRefusal,
-    MaintMode, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,
+    MaintMode, RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,
 };
 #[cfg(feature = "doc")]
 pub use index_registry::validate_index_program;
@@ -109,8 +111,8 @@ pub use keyspace::{
 pub use live_set::{FileLiveSet, LiveSet};
 pub use ns::{FIRST_NAMED_NS_ID, NsError, NsMode, NsSpec, TierSpec, ddl, valid_ns_name};
 pub use ordered::{
-    AppendError, Fixed8, KeyScheme, ORDERED_KEY_MAX, OrderedCursor, OrderedMap, OrderedMapBacking,
-    OrderedMapError, OrderedMapInvalid, OrderedMapMemory, PkRef, VarKey,
+    AppendError, Fixed8, Keep, KeyScheme, Need, ORDERED_KEY_MAX, OrderedCursor, OrderedMap,
+    OrderedMapBacking, OrderedMapError, OrderedMapInvalid, OrderedMapMemory, PkRef, VarKey,
 };
 pub use record::{
     ColdKey, ColdKeyError, EXTENT_REF_LEN, ExtentRef, InternalDeadline, MAX_EXPIRE_MS, MAX_KEY_LEN,

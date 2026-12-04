@@ -315,7 +315,7 @@ mod tests {
 
         fn remove(&mut self, key: &[u8], entry_ref: u64) {
             let calls = ALLOC.thread_allocations();
-            let removed = self.map.remove(key, pk(entry_ref), &view(entry_ref));
+            let removed = self.map.remove(key, &view(entry_ref));
             assert_eq!(ALLOC.thread_allocations(), calls, "a removal called the allocator");
             assert_eq!(removed, self.pairs.remove(&(key.to_vec(), entry_ref)));
             self.check();
@@ -531,6 +531,34 @@ mod tests {
             let last = shadow.pairs.last().cloned().expect("a pair");
             shadow.remove(&last.0, last.1);
             assert_eq!(leaf_counts(&shadow.map), [8, 8, 4], "a merge");
+            shadow.check_found();
+        }
+    }
+
+    // A leaf under a parent that is not the rightmost keeps its minimum:
+    // removals from the first leaf take it to the minimum, then each one
+    // borrows from the right sibling while that one is above it, then the
+    // two merge. `Shadow::remove` reads the floor in `validate` every step.
+    #[test]
+    fn no_leaf_but_the_rightmost_is_left_below_its_minimum() {
+        for corpus in corpora(25) {
+            let mut shadow = Shadow::filled(&corpus);
+            let remove_first = |shadow: &mut Shadow| {
+                let first = shadow.pairs.first().cloned().expect("a pair");
+                shadow.remove(&first.0, first.1);
+                leaf_counts(&shadow.map)
+            };
+            for left in (4..8).rev() {
+                assert_eq!(remove_first(&mut shadow), [left, 8, 8, 1], "at or above the minimum");
+            }
+            for lent in 1..=4 {
+                assert_eq!(
+                    remove_first(&mut shadow),
+                    [4, 8 - lent, 8, 1],
+                    "a borrow from the right"
+                );
+            }
+            assert_eq!(remove_first(&mut shadow), [7, 8, 1], "a merge");
             shadow.check_found();
         }
     }

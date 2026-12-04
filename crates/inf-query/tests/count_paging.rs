@@ -93,7 +93,7 @@ impl Docs {
         assert!(self.docs.remove(&pk).is_some());
         // The fixture has no record table: no ref has an alias.
         let unaliased = AliasView::unaliased_for_tests(pk_ref(pk));
-        assert!(tree.remove(&i64_key(price), pk_ref(pk), &unaliased));
+        assert!(tree.remove(&i64_key(price), &unaliased));
     }
 }
 

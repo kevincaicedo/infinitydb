@@ -358,10 +358,6 @@ impl KeyHeap {
     /// Draws of any size that cannot fail and make no allocator call: a draw
     /// takes at most one largest block's bytes of one free block or spare,
     /// and a free takes none.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the admit's reservation (ADR-0139 D5) reads it")
-    )]
     pub(super) fn owned_blocks(&self) -> u32 {
         self.regions
     }
@@ -557,16 +553,22 @@ impl KeyHeap {
     }
 
     /// A block for `suffix` from what the heap owns. No allocator call.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the admit's reservation (ADR-0139 D5) calls it")
-    )]
     pub(super) fn alloc_owned(&mut self, suffix: &[u8]) -> Result<u32, Short> {
         #[cfg(inf_canary_heap_heads_late)]
         let _ = self.take_heads();
         let drawn = self.draw(suffix);
         self.shorts += u64::from(drawn.is_none());
         drawn.ok_or(Short)
+    }
+
+    /// A block for `suffix` inside a reservation: from what the heap owns. A
+    /// draw that finds nothing owned is the counted shortfall of ADR-0139 D5,
+    /// and the heap then grows: the backstop's fallback, never the design.
+    pub(super) fn alloc_reserved(&mut self, suffix: &[u8]) -> Result<u32, OrderedMapError> {
+        match self.alloc_owned(suffix) {
+            Ok(addr) => Ok(addr),
+            Err(Short) => self.alloc(suffix),
+        }
     }
 
     /// Takes a free block of the suffix's size, or splits a larger one.
@@ -674,11 +676,12 @@ impl KeyHeap {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the admit's reservation (ADR-0139 D5) calls these")
-)]
 impl KeyHeap {
+    /// Whether the list heads are owned: a heap without them holds no chunk.
+    pub(super) fn has_heads(&self) -> bool {
+        self.heads.is_some()
+    }
+
     /// Owns `need` largest blocks, and the heads before them; `Ok` is the
     /// chunk count it started from. A refusal returns every chunk and page
     /// this call took, and the heads when it took them.
@@ -705,10 +708,38 @@ impl KeyHeap {
     /// A bracket's close: of the chunks taken since `snapshot` that are
     /// spares at the heap's end, all but `keep` go back.
     pub(super) fn settle(&mut self, snapshot: u32, keep: u32) {
-        let taken = (snapshot..self.chunks.chunks()).rev();
-        let spares = taken.take_while(|chunk| self.is_spare(*chunk)).count() as u32;
-        for _ in keep..spares {
+        for _ in keep..self.taken_spares(snapshot) {
             self.pop_spare();
+        }
+    }
+
+    /// The chunks taken since `snapshot` that are spares at the heap's end.
+    pub(super) fn taken_spares(&self, snapshot: u32) -> u32 {
+        let taken = (snapshot..self.chunks.chunks()).rev();
+        // In range: a heap names at most 2^12 chunks.
+        taken.take_while(|chunk| self.is_spare(*chunk)).count() as u32
+    }
+
+    /// A reservation's close (ADR-0139 D5's release): of the spares taken
+    /// since `snapshot`, one stays when the heap could not otherwise serve
+    /// `want` largest blocks, the next one-entry need; the rest go back.
+    /// `want` 0 keeps none, and `heads` gives back the heads the reservation
+    /// took, which no chunk needs once its chunks are gone.
+    pub(super) fn close(&mut self, snapshot: u32, want: u32, heads: bool) {
+        let taken = self.taken_spares(snapshot);
+        let geometry = self.geometry();
+        let end = self.chunks.chunks();
+        let regions = (end - taken..end)
+            .map(|chunk| geometry.regions(u64::from(geometry.chunk_bytes(chunk))))
+            .sum::<u32>();
+        let without = lowered(self.owned_blocks(), regions);
+        let keep = u32::from(taken > 0 && without < want);
+        #[cfg(inf_canary_reserve_kept)]
+        let keep = taken;
+        self.settle(snapshot, keep);
+        if heads && self.chunks.chunks() == 0 {
+            debug_assert_eq!(self.live, 0, "a heap with no chunk holds no block");
+            self.heads = None;
         }
     }
 }

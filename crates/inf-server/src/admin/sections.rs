@@ -932,10 +932,15 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_alias_kept:{}", idx.alias_kept));
         push(text, &format!("idx_alias_held_marks:{}", idx.alias_held_marks));
         push(text, &format!("idx_cover_alias:{}", idx.cover_alias));
+        push(text, &format!("idx_cover_overwrite:{}", idx.cover_overwrite));
         push(text, &format!("idx_alias_walk_over:{}", idx.alias_walk_over));
         push(text, &format!("idx_alias_walk_groups_max:{}", idx.alias_walk_groups_max));
         push(text, &format!("idx_gate_forget:{}", idx.gate_forget));
         push(text, &format!("idx_prune_void:{}", idx.prune_void));
+        push(text, &format!("idx_bracket_lost:{}", idx.bracket_lost));
+        push(text, &format!("idx_window_refused:{}", idx.window_refused));
+        push(text, &format!("idx_reserve_chunks:{}", idx.reserve_chunks));
+        push(text, &format!("idx_reserve_refused:{}", idx.reserve_refused));
     }
     // The index trees' backing on this cell: counters of this boot, then two
     // gauges. A draw past its reservation and a tree freed in one step are
@@ -953,6 +958,10 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
     // cumulative deviation as the idx_* lines above).
     {
         let backfill = ks.idx_backfill_info();
+        // Indexes a lost bracket closed until a walk begun after the loss
+        // ends, a gauge (ADR-0139 A1.1).
+        let lost = ks.idx_counters_total().lost_rebuilding;
+        push(text, &format!("idx_lost_bracket_rebuilding:{lost}"));
         push(text, &format!("idx_backfill_walking:{}", backfill.walking));
         push(text, &format!("idx_backfill_parked:{}", backfill.parked));
         push(text, &format!("idx_backfill_published:{}", backfill.published));

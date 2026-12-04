@@ -170,10 +170,12 @@ fn bracketed<R>(
     keys: &[&[u8]],
     mutate: impl FnOnce(&mut CellStore) -> R,
 ) -> R {
-    ks.idx_bracket_begin(ns, keys, None).expect("reservation headroom");
+    ks.idx_bracket_enter(ns).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(ns, keys, None).expect("reservation headroom");
     let store = ks.db_mut(ns.0 as usize);
     let result = mutate(store);
-    ks.idx_bracket_commit(ns, keys);
+    ks.idx_bracket_commit(ns, bracket);
+    ks.idx_bracket_exit(ns);
     result
 }
 

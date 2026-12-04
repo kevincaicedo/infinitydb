@@ -40,6 +40,11 @@
 #                              try (a later one keeps an earlier draw, owned
 #                              free); the insert then proceeds and ends
 #                              equal to a twin tree never refused
+#   ids-refusal-leaves-no-trace — the heap's ceiling at an admit (ADR-0139
+#                              A1.4): typed `ReserveIds`, a limit and not
+#                              memory, before the record; document, trees,
+#                              their chunks and accounting unchanged, and
+#                              the same write admitted once disarmed
 
 # No memfs-tier rows here, so the runner executes none; the key is
 # required by the schema.
@@ -80,6 +85,12 @@ point = "idx_backing_refuse"
 tier = "node"
 test = "inf-store::ordered_storm::a_refused_chunk_page_or_heads_rolls_the_insert_back"
 expect = "backing-refusal-rolls-back"
+
+[[row]]
+point = "idx_heap_full"
+tier = "node"
+test = "inf-store::index_maint_storm::a_full_heap_refuses_the_need_as_a_limit_and_mutates_nothing"
+expect = "ids-refusal-leaves-no-trace"
 
 # The sidecar boot's commit gate (ADR-0078 A1; review F-L07-04): a trip
 # in the CatchUp tail turns a loaded index into a rebuild — never a

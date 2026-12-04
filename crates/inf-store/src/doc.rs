@@ -31,7 +31,7 @@ use inf_doc::ser::ReplyTooLarge;
 #[cfg(feature = "doc")]
 use inf_doc::{
     ApplyError, ApplyOp, ArenaDoc, CanonicalDoc, DocError, DocLimits, DocMemReport, DocRef,
-    FreezeScratch, MatchValue, ScalarPatch, TapeDoc, patch_scalar_in_place,
+    FreezeScratch, MatchValue, ScalarLane, ScalarPatch, TapeDoc, patch_scalar_in_place,
 };
 #[cfg(feature = "doc")]
 use inf_foundation::time::Nanos;
@@ -39,18 +39,18 @@ use inf_foundation::time::Nanos;
 use inf_log::DocLineage;
 
 #[cfg(feature = "doc")]
+use crate::index_maint::{AdmitLane, IdxAdmit, InPlaceAdmit};
+#[cfg(feature = "doc")]
 use crate::keyspace::ReplayError;
 #[cfg(feature = "doc")]
 use crate::limits::{DOC_BODY_BYTES_MAX, DOC_IDOC_BYTES_MAX};
 #[cfg(feature = "doc")]
-use crate::record::{
-    MAX_EXPIRE_MS, MAX_KEY_LEN, RecordKind, RecordSpec, RecordView, TypeTag, bump_version_in_place,
-};
+use crate::record::{MAX_EXPIRE_MS, MAX_KEY_LEN, RecordView, TypeTag, bump_version_in_place};
 #[cfg(not(feature = "doc"))]
 use crate::record::{RecordView, TypeTag};
 use crate::store::StoreConfig;
 #[cfg(feature = "doc")]
-use crate::store::{CellStore, OpError, SetCond, SetExpire, record_at};
+use crate::store::{CellStore, OpError, RecordWrite, SetCond, SetExpire, WriteKind, record_at};
 
 #[cfg(feature = "doc")]
 pub(crate) const FORM_INLINE: u8 = 0;
@@ -335,6 +335,58 @@ pub(crate) struct DocStoreReport {
 
 #[cfg(feature = "doc")]
 impl DocStore {
+    /// The ADR-0043 scalar probe over the record at `(addr, len)` in
+    /// whichever form it is stored, its tree's accounting and handle kept.
+    /// `admit` is asked once, before the probe's write.
+    fn patch_scalar(
+        &mut self,
+        arena: &mut Arena,
+        (addr, len): (ArenaAddr, usize),
+        program: &inf_doc::PathProgram,
+        op: &ApplyOp<'_>,
+        admit: impl FnOnce() -> ScalarLane,
+    ) -> Result<ScalarPatch, ApplyError> {
+        let view = RecordView::new(arena.bytes(addr, len));
+        let value_off = view.value_offset();
+        match view.value()[0] {
+            FORM_INLINE => {
+                let record = arena.bytes_mut(addr, len);
+                patch_scalar_in_place(
+                    &mut record[value_off + VALUE_PREFIX_LEN..],
+                    program,
+                    op,
+                    admit,
+                )
+            }
+            FORM_TAPE => {
+                let (doc_addr, doc_len) = decode_tape_handle(view.value());
+                patch_scalar_in_place(
+                    self.arena.bytes_mut(doc_addr, doc_len as usize),
+                    program,
+                    op,
+                    admit,
+                )
+            }
+            FORM_TREE => {
+                let cadence = cadence_of(view.value());
+                let lineage = lineage_of(view.value());
+                let (root, before, frozen_len) = decode_tree_handle(view.value());
+                let mut doc = ArenaDoc::from_parts(root, before);
+                let verdict = doc.patch_scalar(&mut self.arena, program, op, admit)?;
+                if matches!(verdict, ScalarPatch::Number(_) | ScalarPatch::Toggled(_)) {
+                    let after = doc.report();
+                    shift(&mut self.domain.arena_bytes, before.node_bytes, after.node_bytes);
+                    shift(&mut self.domain.slack_bytes, before.slack_bytes, after.slack_bytes);
+                    let handle =
+                        encode_tree_handle(doc.root_ref(), after, frozen_len, cadence, lineage);
+                    arena.bytes_mut(addr, len)[value_off..value_off + 35].copy_from_slice(&handle);
+                }
+                Ok(verdict)
+            }
+            other => unreachable!("store-written form byte is 0..=2, got {other}"),
+        }
+    }
+
     pub fn new(cfg: &StoreConfig) -> DocStore {
         DocStore {
             arena: Arena::new(cfg.doc_arena),
@@ -613,6 +665,7 @@ impl CellStore {
             existing,
             idoc,
             DocWriteMeta { lineage, version, expire_at_ms, cadence: DocCadence::default() },
+            AdmitLane::Live,
         )?;
         Ok(JsonSetOutcome::Applied)
     }
@@ -665,6 +718,21 @@ impl CellStore {
         op: &ApplyOp<'_>,
         now: Nanos,
     ) -> Result<Option<JsonScalarPatch>, OpError> {
+        self.json_patch_scalar_on(key, program, op, now, AdmitLane::Live)
+    }
+
+    /// The scalar lane for a live command or a replayed record. The probe
+    /// asks its admit once it has decided to write, after every resolve and
+    /// before a byte changes (ADR-0223 D5); a declined or refused admit is
+    /// the probe's `Unsupported`, so nothing changed (ADR-0099 A1).
+    fn json_patch_scalar_on(
+        &mut self,
+        key: &[u8],
+        program: &inf_doc::PathProgram,
+        op: &ApplyOp<'_>,
+        now: Nanos,
+        lane: AdmitLane,
+    ) -> Result<Option<JsonScalarPatch>, OpError> {
         let Some((addr, len)) = self.resolve(key, now) else {
             return Ok(None);
         };
@@ -672,47 +740,30 @@ impl CellStore {
         if view.type_tag() != TypeTag::JsonDoc {
             return Err(OpError::WrongType);
         }
-        let value_off = view.value_offset();
-        let form = view.value()[0];
-        let verdict = match form {
-            FORM_INLINE => {
-                let record = self.arena.bytes_mut(addr, len);
-                patch_scalar_in_place(&mut record[value_off + VALUE_PREFIX_LEN..], program, op)
+        let hash = self.idx.is_active().then(|| self.hash_key(key));
+        let mut admitted = None;
+        let idx = &mut self.idx;
+        let admit = || {
+            let answer = match hash {
+                Some(hash) => idx.admit_in_place(lane, hash, key),
+                None => Ok(InPlaceAdmit::Open(idx.unindexed())),
+            };
+            let open = matches!(answer, Ok(InPlaceAdmit::Open(_)));
+            admitted = Some(answer);
+            if open { ScalarLane::Open } else { ScalarLane::Declined }
+        };
+        let verdict = self.docs.patch_scalar(&mut self.arena, (addr, len), program, op, admit);
+        let verdict = verdict.map_err(op_from_apply)?;
+        match admitted {
+            Some(Ok(InPlaceAdmit::Open(admit))) => {
+                debug_assert!(matches!(verdict, ScalarPatch::Number(_) | ScalarPatch::Toggled(_)));
+                bump_version_in_place(self.arena.bytes_mut(addr, len));
+                // The in-place lane's publishing write (ADR-0223 D5, step 5).
+                self.idx.publish(admit);
+                self.stats.json_scalar_patches_in_place += 1;
             }
-            FORM_TAPE => {
-                let (doc_addr, doc_len) = decode_tape_handle(view.value());
-                patch_scalar_in_place(
-                    self.docs.arena.bytes_mut(doc_addr, doc_len as usize),
-                    program,
-                    op,
-                )
-            }
-            FORM_TREE => {
-                let cadence = cadence_of(view.value());
-                let lineage = lineage_of(view.value());
-                let (root, before, frozen_len) = decode_tree_handle(view.value());
-                let mut doc = ArenaDoc::from_parts(root, before);
-                let verdict = match doc.patch_scalar(&mut self.docs.arena, program, op) {
-                    Ok(verdict) => verdict,
-                    Err(error) => return Err(op_from_apply(error)),
-                };
-                if matches!(verdict, ScalarPatch::Number(_) | ScalarPatch::Toggled(_)) {
-                    let after = doc.report();
-                    shift(&mut self.docs.domain.arena_bytes, before.node_bytes, after.node_bytes);
-                    shift(&mut self.docs.domain.slack_bytes, before.slack_bytes, after.slack_bytes);
-                    let handle =
-                        encode_tree_handle(doc.root_ref(), after, frozen_len, cadence, lineage);
-                    let record = self.arena.bytes_mut(addr, len);
-                    record[value_off..value_off + 35].copy_from_slice(&handle);
-                }
-                Ok(verdict)
-            }
-            other => unreachable!("store-written form byte is 0..=2, got {other}"),
-        }
-        .map_err(op_from_apply)?;
-        if matches!(verdict, ScalarPatch::Number(_) | ScalarPatch::Toggled(_)) {
-            bump_version_in_place(self.arena.bytes_mut(addr, len));
-            self.stats.json_scalar_patches_in_place += 1;
+            Some(Err(refusal)) => return Err(OpError::IndexMaintenance(refusal)),
+            Some(Ok(InPlaceAdmit::Declined)) | None => {}
         }
         Ok(Some(verdict))
     }
@@ -829,6 +880,7 @@ impl CellStore {
             existing,
             &idoc,
             DocWriteMeta { lineage, version, expire_at_ms: None, cadence: DocCadence::default() },
+            AdmitLane::Replay,
         )
         .map_err(ReplayError::Store)?;
         self.docs.observe_lineage(lineage);
@@ -871,7 +923,7 @@ impl CellStore {
         }
         if witness.match_count == 1 && current_len == witness.post_len {
             match self
-                .json_patch_scalar(key, program, op, now)
+                .json_patch_scalar_on(key, program, op, now, AdmitLane::Replay)
                 .map_err(ReplayError::Store)?
                 .expect("record resolved above")
             {
@@ -911,7 +963,9 @@ impl CellStore {
                 "document delta replay output disagrees with recorded bounds",
             ));
         }
-        let replaced = self.json_replace(key, &document, now).map_err(ReplayError::Store)?;
+        let replaced = self
+            .json_replace_on(key, &document, now, AdmitLane::Replay)
+            .map_err(ReplayError::Store)?;
         debug_assert!(replaced, "record resolved above");
         Ok(DocReplayOutcome::Applied)
     }
@@ -924,6 +978,16 @@ impl CellStore {
         key: &[u8],
         idoc: &CanonicalDoc<'_>,
         now: Nanos,
+    ) -> Result<bool, OpError> {
+        self.json_replace_on(key, idoc, now, AdmitLane::Live)
+    }
+
+    fn json_replace_on(
+        &mut self,
+        key: &[u8],
+        idoc: &CanonicalDoc<'_>,
+        now: Nanos,
+        lane: AdmitLane,
     ) -> Result<bool, OpError> {
         let Some((addr, len)) = self.resolve(key, now) else {
             return Ok(false);
@@ -941,6 +1005,7 @@ impl CellStore {
             Some((addr, len)),
             idoc,
             DocWriteMeta { lineage, version, expire_at_ms: deadline, cadence },
+            lane,
         )?;
         Ok(true)
     }
@@ -972,14 +1037,10 @@ impl CellStore {
         let adoc = ArenaDoc::from_tape(&tape, &mut self.docs.arena).map_err(op_from_doc)?;
         let mem = adoc.report();
         let handle = encode_tree_handle(adoc.root_ref(), mem, plain.len() as u32, cadence, lineage);
-        let spec = RecordSpec {
-            key,
-            value: &handle,
-            version,
-            expire_at_ms: deadline,
-            kind: RecordKind::JsonDoc,
-        };
-        match self.write_record_releasing(key, Some((addr, len)), spec) {
+        // A form change: the canonical bytes, and so every entry, are equal.
+        let kind = WriteKind::JsonDoc(self.idx.unindexed());
+        let write = RecordWrite { value: &handle, version, expire_at_ms: deadline, kind };
+        match self.write_record_releasing(key, Some((addr, len)), write) {
             Ok(()) => {
                 shift(&mut self.docs.domain.arena_bytes, 0, mem.node_bytes);
                 shift(&mut self.docs.domain.slack_bytes, 0, mem.slack_bytes);
@@ -1196,18 +1257,35 @@ impl CellStore {
     /// content passes here, so its first step refuses a document no
     /// `DocFull` can carry, before it allocates (ADR-0169 D5). Releases
     /// any replaced payload only after the write succeeds; frees this
-    /// attempt's allocations on failure (leak-free abort).
+    /// attempt's allocations on failure (leak-free abort). Its admit,
+    /// `prospect`, comes before anything is allocated (ADR-0223 D5): a
+    /// refusal leaves everything as it was, and a write refused after it
+    /// leaves the key staged, which the commit-half drops.
     pub(crate) fn json_write_value(
         &mut self,
         key: &[u8],
         existing: Option<(ArenaAddr, usize)>,
         idoc: &CanonicalDoc<'_>,
         meta: DocWriteMeta,
+        lane: AdmitLane,
     ) -> Result<(), OpError> {
         if !doc_fits_record(idoc) {
             return Err(OpError::TooLarge);
         }
         let idoc = idoc.as_bytes();
+        let admit = self.idx_prospect(lane, key, idoc).map_err(OpError::IndexMaintenance)?;
+        self.json_publish_value(key, existing, idoc, meta, admit)
+    }
+
+    /// `json_write_value`'s placement and write, under its admit.
+    fn json_publish_value(
+        &mut self,
+        key: &[u8],
+        existing: Option<(ArenaAddr, usize)>,
+        idoc: &[u8],
+        meta: DocWriteMeta,
+        admit: IdxAdmit,
+    ) -> Result<(), OpError> {
         let DocWriteMeta { lineage, version, expire_at_ms, cadence } = meta;
         if idoc.len() >= self.cfg.doc_morph_bytes_min {
             // Node tree, built from the plain form (trees never intern).
@@ -1216,14 +1294,9 @@ impl CellStore {
             let mem = adoc.report();
             let handle =
                 encode_tree_handle(adoc.root_ref(), mem, idoc.len() as u32, cadence, lineage);
-            let spec = RecordSpec {
-                key,
-                value: &handle,
-                version,
-                expire_at_ms,
-                kind: RecordKind::JsonDoc,
-            };
-            match self.write_record_releasing(key, existing, spec) {
+            let kind = WriteKind::JsonDoc(admit);
+            let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
+            match self.write_record_releasing(key, existing, write) {
                 Ok(()) => {
                     shift(&mut self.docs.domain.arena_bytes, 0, mem.node_bytes);
                     shift(&mut self.docs.domain.slack_bytes, 0, mem.slack_bytes);
@@ -1250,14 +1323,9 @@ impl CellStore {
                 scratch.resize(VALUE_PREFIX_LEN, 0);
                 write_prefix(&mut scratch, FORM_INLINE, cadence, lineage);
                 scratch.extend_from_slice(stored);
-                let spec = RecordSpec {
-                    key,
-                    value: &scratch,
-                    version,
-                    expire_at_ms,
-                    kind: RecordKind::JsonDoc,
-                };
-                let outcome = self.write_record_releasing(key, existing, spec);
+                let kind = WriteKind::JsonDoc(admit);
+                let write = RecordWrite { value: &scratch, version, expire_at_ms, kind };
+                let outcome = self.write_record_releasing(key, existing, write);
                 self.docs.scratch = scratch;
                 outcome?;
                 shift(&mut self.docs.domain.inline_bytes, 0, stored.len());
@@ -1284,14 +1352,9 @@ impl CellStore {
                     if self.docs.arena.resize_in_place(blob_addr, old_blob_len, stored.len()) {
                         let handle =
                             encode_tape_handle(blob_addr, stored.len() as u32, cadence, lineage);
-                        let spec = RecordSpec {
-                            key,
-                            value: &handle,
-                            version,
-                            expire_at_ms,
-                            kind: RecordKind::JsonDoc,
-                        };
-                        return match self.write_record_carrying(key, existing, spec) {
+                        let kind = WriteKind::JsonDoc(admit);
+                        let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
+                        return match self.write_record_carrying(key, existing, write) {
                             Ok(()) => {
                                 self.docs
                                     .arena
@@ -1321,14 +1384,9 @@ impl CellStore {
                 let blob = self.docs.arena.alloc(stored.len()).ok_or(OpError::OutOfMemory)?;
                 self.docs.arena.bytes_mut(blob, stored.len()).copy_from_slice(stored);
                 let handle = encode_tape_handle(blob, stored.len() as u32, cadence, lineage);
-                let spec = RecordSpec {
-                    key,
-                    value: &handle,
-                    version,
-                    expire_at_ms,
-                    kind: RecordKind::JsonDoc,
-                };
-                match self.write_record_releasing(key, existing, spec) {
+                let kind = WriteKind::JsonDoc(admit);
+                let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
+                match self.write_record_releasing(key, existing, write) {
                     Ok(()) => {
                         shift(&mut self.docs.domain.tape_bytes, 0, stored.len());
                         shift(&mut self.docs.domain.intern_bytes, 0, dict_len as usize);
@@ -1467,7 +1525,7 @@ mod tests {
             cadence: DocCadence::default(),
         };
         let idoc = CanonicalDoc::validate(&idoc).expect("within the format ceiling");
-        let written = store.json_write_value(b"doc", None, &idoc, meta);
+        let written = store.json_write_value(b"doc", None, &idoc, meta, AdmitLane::Live);
         assert_eq!(written, Err(OpError::TooLarge));
         assert!(store.json_freeze(b"doc", NOW).unwrap().is_none(), "nothing stored");
         assert_eq!(store.doc_domain().docs_live, 0, "no document accounted");

@@ -32,7 +32,7 @@ use inf_alloc::Arena;
 use super::*;
 use crate::index_alias::{AliasWalk, Candidate, alias_view};
 #[cfg(feature = "doc")]
-use crate::index_maint::{AliasCtx, DeathHook};
+use crate::index_maint::{AliasCtx, DeathHook, IdxAdmit};
 use crate::instance::{InstanceIssuer, InstanceStamp};
 use crate::limits::{EXPIRY_SWEEP_CHUNK_SLOTS, IDX_ALIAS_GROUP_MAX};
 use crate::schedule::{ExpirySchedule, Fire, PassEnd, Removal, Survivors, Transition};
@@ -47,6 +47,41 @@ use crate::wheel::{FireNext, Placement};
 pub(crate) struct RecordIndex {
     table: Index,
     schedule: ExpirySchedule,
+}
+
+/// A record write's kind as the writer takes it: a value, or a document
+/// with the admit its funnel made (ADR-0223 D5). No document is published
+/// without one, and the writer marks the admit's keys published once the
+/// record is written.
+#[derive(Debug)]
+pub(crate) enum WriteKind {
+    /// A plain string; `raw` as [`RecordKind::String`].
+    String { raw: bool },
+    /// A string stored out of line.
+    StringExtent,
+    #[cfg(feature = "doc")]
+    JsonDoc(IdxAdmit),
+}
+
+impl WriteKind {
+    fn record_kind(&self) -> RecordKind {
+        match self {
+            WriteKind::String { raw } => RecordKind::String { raw: *raw },
+            WriteKind::StringExtent => RecordKind::StringExtent,
+            #[cfg(feature = "doc")]
+            WriteKind::JsonDoc(_) => RecordKind::JsonDoc,
+        }
+    }
+}
+
+/// One record write: the value's bytes, its version and deadline, its kind.
+#[derive(Debug)]
+pub(crate) struct RecordWrite<'a> {
+    pub(crate) value: &'a [u8],
+    pub(crate) version: u32,
+    /// Absolute deadline on the injected clock, milliseconds.
+    pub(crate) expire_at_ms: Option<u64>,
+    pub(crate) kind: WriteKind,
 }
 
 impl Deref for RecordIndex {
@@ -603,9 +638,9 @@ impl CellStore {
         &mut self,
         key: &[u8],
         existing: Option<(ArenaAddr, usize)>,
-        spec: RecordSpec<'_>,
+        write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
-        self.write_record_releasing(key, existing, spec)
+        self.write_record_releasing(key, existing, write)
     }
 
     /// [`write_record_carrying`](Self::write_record_carrying) plus the
@@ -616,10 +651,10 @@ impl CellStore {
         &mut self,
         key: &[u8],
         existing: Option<(ArenaAddr, usize)>,
-        spec: RecordSpec<'_>,
+        write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
         let old_payload = existing.map(|(addr, len)| doc::payload_of(&self.arena, addr, len));
-        self.write_record_carrying(key, existing, spec)?;
+        self.write_record_carrying(key, existing, write)?;
         if let Some(payload) = old_payload {
             self.docs.release(payload);
         }
@@ -635,25 +670,44 @@ impl CellStore {
     ///
     /// The write transition (ADR-0008 A1 rule 2) runs after the write
     /// succeeds and only when the deadline changed: an `Err` leaves the
-    /// record, the census and the schedule unchanged.
+    /// record, the census and the schedule unchanged. A document's admit is
+    /// published once its record is written (ADR-0223 D5, step 5); refused,
+    /// the admit's key stays staged.
     pub(crate) fn write_record_carrying(
         &mut self,
         key: &[u8],
         existing: Option<(ArenaAddr, usize)>,
-        spec: RecordSpec<'_>,
+        write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
+        let RecordWrite { value, version, expire_at_ms, kind } = write;
+        #[cfg(feature = "doc")]
+        if cfg!(debug_assertions)
+            && let (WriteKind::JsonDoc(admit), Some((addr, len))) = (&kind, existing)
+            && admit.is_unchanged()
+        {
+            let carried = RecordView::new(self.arena.bytes(addr, len)).value() == value;
+            debug_assert!(carried, "an unchanged admit carries the document's bytes verbatim");
+        }
+        let spec = RecordSpec { key, value, version, expire_at_ms, kind: kind.record_kind() };
         let hash = self.hash_key(key);
         let old = existing
             .and_then(|(addr, len)| RecordView::new(self.arena.bytes(addr, len)).expire_at_ms());
         let new = spec.expire_at_ms;
         let written = self.write_record_at(hash, existing, spec)?;
+        match kind {
+            WriteKind::String { .. } | WriteKind::StringExtent => {}
+            #[cfg(feature = "doc")]
+            WriteKind::JsonDoc(admit) => self.idx.publish(admit),
+        }
         if old != new {
             self.deadline_changed(hash, old, new, written);
         }
         Ok(())
     }
 
-    /// The physical write; returns the record's address.
+    /// The physical write; returns the record's address. The slot is
+    /// secured before the old record's bytes change, and an overwrite's
+    /// hook runs between the two (`overwrite_hook`).
     fn write_record_at(
         &mut self,
         hash: u64,
@@ -667,11 +721,13 @@ impl CellStore {
         // impersonate a hot set.
         let written = match existing {
             Some((addr, old_len)) if self.arena.resize_in_place(addr, old_len, new_len) => {
+                self.overwrite_hook(hash, addr, spec.kind);
                 spec.write(self.arena.bytes_mut(addr, new_len));
                 addr
             }
             Some((addr, old_len)) => {
                 let new_addr = self.arena.alloc(new_len).ok_or(OpError::OutOfMemory)?;
+                self.overwrite_hook(hash, addr, spec.kind);
                 spec.write(self.arena.bytes_mut(new_addr, new_len));
                 self.index.table.replace(hash, addr, new_addr);
                 self.arena.free(addr, old_len);
@@ -693,6 +749,34 @@ impl CellStore {
         self.touch_write(hash, written);
         Ok(written)
     }
+
+    /// D4's overwrite row (ADR-0139 A1): a document replaced by a value
+    /// that is not a document leaves its index entries through its hook,
+    /// as at a death, unless an open bracket covers the key and its diff
+    /// owns the change. Called once the write can no longer fail and
+    /// before the old record's bytes change: a refused write keeps both
+    /// the document and its entries, and the hook still reads the old one
+    /// (an inline document lives in the record itself).
+    #[cfg(feature = "doc")]
+    fn overwrite_hook(&mut self, hash: u64, old: ArenaAddr, kind: RecordKind) {
+        if !self.idx.is_active() || kind == RecordKind::JsonDoc {
+            return;
+        }
+        let CellStore { arena, idx, .. } = self;
+        let view = record_at(arena, old);
+        // A document overwritten outside a covering bracket runs its hook
+        // before its bytes change. The plant: it runs none, and the old
+        // document's entries stay behind.
+        if view.type_tag() != TypeTag::JsonDoc || cfg!(inf_canary_overwrite_runs_no_hook) {
+            return;
+        }
+        let hook = idx.overwrite_hook_wanted(hash, view.key());
+        self.run_death_hook(hook, hash, old);
+    }
+
+    #[cfg(not(feature = "doc"))]
+    #[inline]
+    fn overwrite_hook(&mut self, _hash: u64, _old: ArenaAddr, _kind: RecordKind) {}
 
     /// The write transition. A cleared deadline asks the group without
     /// the rewritten record (it no longer carries a deadline).

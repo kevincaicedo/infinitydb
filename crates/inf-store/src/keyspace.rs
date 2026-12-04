@@ -1029,19 +1029,11 @@ impl Keyspace {
             return Ok(crate::store::CopyResult::SourceMissing);
         };
         // Cross-db COPY is excluded from the plane brackets (ADR-0139
-        // D3): the destination store is only unambiguous here. The
-        // bracket commits on every outcome — see `CellStore::copy`.
+        // D3): the destination store is only unambiguous here.
         let dst_store = self.db_mut(target_db);
         #[cfg(feature = "doc")]
         {
-            dst_store.idx_bracket_begin(&[target], None).map_err(OpError::IndexMaintenance)?;
-            let result = dst_store.copy_in(target, &rec, replace, now);
-            #[cfg(inf_canary_copy_abort_after_death)]
-            if !matches!(result, Ok(crate::store::CopyResult::Copied)) {
-                dst_store.idx_bracket_abort_canary();
-            }
-            dst_store.idx_bracket_commit(&[target], crate::index_maint::MaintMode::Strict);
-            result
+            dst_store.idx_copy_bracket(target, |store| store.copy_in(target, &rec, replace, now))
         }
         #[cfg(not(feature = "doc"))]
         dst_store.copy_in(target, &rec, replace, now)
@@ -1534,8 +1526,8 @@ impl Keyspace {
                 let maint = store.idx_replay_begin(key);
                 let outcome = store.replay_set(key, value, now);
                 #[cfg(feature = "doc")]
-                if let Some(mode) = maint {
-                    store.idx_bracket_commit(&[key], mode);
+                if let Some(open) = maint {
+                    store.idx_replay_end(open);
                 }
                 outcome.map_err(ReplayError::Store)?;
                 Ok(ReplayOutcome::Applied)
@@ -1548,8 +1540,8 @@ impl Keyspace {
                 let maint = store.idx_replay_begin(key);
                 store.replay_del(key, now);
                 #[cfg(feature = "doc")]
-                if let Some(mode) = maint {
-                    store.idx_bracket_commit(&[key], mode);
+                if let Some(open) = maint {
+                    store.idx_replay_end(open);
                 }
                 Ok(ReplayOutcome::Applied)
             }
@@ -1587,8 +1579,8 @@ impl Keyspace {
                 {
                     let maint = store.idx_replay_begin(key);
                     let outcome = store.replay_json_full(key, lineage, version, idoc, now);
-                    if let Some(mode) = maint {
-                        store.idx_bracket_commit(&[key], mode);
+                    if let Some(open) = maint {
+                        store.idx_replay_end(open);
                     }
                     outcome?;
                     Ok(ReplayOutcome::Applied)
@@ -1632,8 +1624,8 @@ impl Keyspace {
                         &op,
                         now,
                     );
-                    if let Some(mode) = maint {
-                        store.idx_bracket_commit(&[key], mode);
+                    if let Some(open) = maint {
+                        store.idx_replay_end(open);
                     }
                     match outcome? {
                         crate::doc::DocReplayOutcome::Applied => Ok(ReplayOutcome::Applied),
@@ -1944,6 +1936,7 @@ fn install_ns_attaches(
     issuer: &mut InstanceIssuer,
     trees: &crate::index_trim::CellTrees,
 ) {
+    store.idx.join_cell(trees);
     for spec in indexes.iter().filter(|s| s.ns == ns) {
         store.idx.install(spec.id, spec.generation, spec.key_type, &spec.program, issuer, trees);
     }

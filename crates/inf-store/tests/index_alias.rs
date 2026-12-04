@@ -30,7 +30,7 @@ use inf_store::limits::{BRACKET_KEY_BYTES_MAX, IDX_ALIAS_GROUP_MAX, IDX_ALIAS_RE
 use inf_store::{
     ArenaConfig, COLLISION_KEY_PREFIX, CellStore, EvictionPolicy, IdxMaintRefusal, IndexId,
     IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, JsonSetOptions, KeyHasher,
-    Keyspace, NsId, OrderedCursor, PkRef, PressureConfig, SetCond, SetExpire, SetOptions,
+    Keyspace, NsId, OpError, OrderedCursor, PkRef, PressureConfig, SetCond, SetExpire, SetOptions,
     StoreConfig, index_key_encode,
 };
 
@@ -85,6 +85,20 @@ fn fixture() -> Keyspace {
     fixture_with(StoreConfig::default())
 }
 
+/// `fixture` with `key` holding `json` from before the declaration: an
+/// indexed store takes a document write only in a bracket (ADR-0223 D13),
+/// and this one's scratch no bracket has grown.
+fn fixture_seeded(key: &[u8], json: &str) -> Keyspace {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    let idoc = parse(json);
+    let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    let seeded = ks.db_mut(0).json_set(key, &doc, JsonSetOptions::default(), T0);
+    seeded.expect("a store with no index takes any write");
+    declare(&mut ks, IDX_V, "$.v", IndexKeyType::I64);
+    ks.idx_set_converged(NS, IDX_V, true);
+    ks
+}
+
 /// The plane's bracket order (ADR-0139 step table): pre-half → gate →
 /// body → commit-half. `gate` is where the inline eviction runs.
 fn bracketed<R>(
@@ -95,10 +109,12 @@ fn bracketed<R>(
     body: impl FnOnce(&mut CellStore) -> R,
 ) -> R {
     let program = path.map(|p| compile(p.as_bytes()).expect("valid path"));
-    ks.idx_bracket_begin(NS, keys, program.as_ref()).expect("pre-half admits");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, keys, program.as_ref()).expect("pre-half admits");
     gate(ks);
     let result = body(ks.db_mut(0));
-    ks.idx_bracket_commit(NS, keys);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
     result
 }
 
@@ -403,12 +419,14 @@ fn cross_db_copy_refused_after_reaping_its_expired_target_removes_the_targets_en
     ks.idx_set_converged(DB1, IDX_DB1, true);
     let put_db1 = |ks: &mut Keyspace, key: &[u8], json: &str, expire: SetExpire| {
         let idoc = parse(json);
-        ks.idx_bracket_begin(DB1, &[key], None).expect("pre-half admits");
+        ks.idx_bracket_enter(DB1).expect("the guard is free");
+        let bracket = ks.idx_bracket_begin(DB1, &[key], None).expect("pre-half admits");
         let opts = JsonSetOptions { expire, ..JsonSetOptions::default() };
         ks.db_mut(1)
             .json_set(key, &CanonicalDoc::validate(&idoc).expect("canonical fixture"), opts, T0)
             .expect("json_set");
-        ks.idx_bracket_commit(DB1, &[key]);
+        ks.idx_bracket_commit(DB1, bracket);
+        ks.idx_bracket_exit(DB1);
     };
     let filler = "x".repeat(40 << 10);
     let big = format!(r#"{{"v":1,"pad":"{filler}"}}"#);
@@ -433,10 +451,12 @@ fn cross_db_copy_refused_after_reaping_its_expired_target_removes_the_targets_en
 // ---- ADR-0139 D12: the participating set is complete at open ---------------
 
 /// Three wildcard indexes; a **create** whose post-image floods the
-/// second. Every index the bracket can touch degrades — the third one
-/// included, which otherwise stays "healthy" while lacking the document.
+/// second. Live, the flood is refused at the admit: nothing is written and
+/// nothing degrades (ADR-0223 D5, I10). The blast radius of a commit-half
+/// trip after that refusal is every index the bracket can touch — the third
+/// one included, which the evaluation never reached (ADR-0139 D12).
 #[test]
-fn a_create_that_floods_one_index_degrades_every_participating_index() {
+fn a_flooding_create_is_refused_and_a_trip_degrades_every_participating_index() {
     let config = StoreConfig { doc_max_path_matches: 8, ..StoreConfig::default() };
     let mut ks = Keyspace::new(config);
     let ids = [IndexId(1), IndexId(2), IndexId(3)];
@@ -446,16 +466,21 @@ fn a_create_that_floods_one_index_degrades_every_participating_index() {
     ks.db_mut(0);
     let key = b"doc:flood";
     let idoc = parse(r#"{"a":[1],"b":[1,2,3,4,5,6,7,8,9,10],"c":[1]}"#);
-    bracketed(&mut ks, &[key], None, no_gate, |store| {
-        store
-            .json_set(
-                key,
-                &CanonicalDoc::validate(&idoc).expect("canonical fixture"),
-                JsonSetOptions::default(),
-                T0,
-            )
-            .expect("json_set");
-    });
+    let create = |store: &mut CellStore| {
+        let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+        store.json_set(key, &doc, JsonSetOptions::default(), T0)
+    };
+    let refused = bracketed(&mut ks, &[key], None, no_gate, create);
+    assert_eq!(refused.err(), Some(OpError::IndexMaintenance(IdxMaintRefusal::EntryFlood)));
+    assert!(ks.db_mut(0).json_get(key, T0).expect("read").is_none(), "nothing was written");
+    assert_eq!(ks.idx_counters_total().degraded_trips, 0, "a live flood degrades nothing");
+    let tripped = |_: &mut Keyspace| {
+        fault::arm(inf_store::fault::IDX_APPLY_TRIP, FaultSpec::Always);
+    };
+    let refused = bracketed(&mut ks, &[key], None, tripped, create);
+    let fired = fault::fired(inf_store::fault::IDX_APPLY_TRIP);
+    fault::disarm_all();
+    assert!(refused.is_err() && fired == 1, "the trip fired after the refusal");
     for id in ids {
         assert_eq!(ks.idx_degraded(NS, id), Some(true), "index {} degraded", id.0);
     }
@@ -800,35 +825,29 @@ fn scratch_growth_failure_at_the_pre_half_is_a_typed_refusal() {
     let mut sites = 0u64;
     for nth in 1u64.. {
         // A fresh store owns no scratch, so every buffer must grow; the
-        // seed is unbracketed for the same reason.
-        let mut ks = fixture();
-        {
-            let store = ks.db_mut(0);
-            let idoc = parse(r#"{"v":7,"w":1}"#);
-            store
-                .json_set(
-                    key,
-                    &CanonicalDoc::validate(&idoc).expect("canonical fixture"),
-                    JsonSetOptions::default(),
-                    T0,
-                )
-                .expect("unbracketed seed");
-        }
+        // seed is written before the declaration for the same reason.
+        let mut ks = fixture_seeded(key, r#"{"v":7,"w":1}"#);
         fault::arm(inf_store::fault::IDX_SCRATCH_REFUSE, FaultSpec::Nth(nth));
+        ks.idx_bracket_enter(NS).expect("the guard is free");
         let outcome = ks.idx_bracket_begin(NS, &[key], None);
         let fired = fault::fired(inf_store::fault::IDX_SCRATCH_REFUSE);
         fault::disarm_all();
         if fired == 0 {
-            outcome.expect("past the last growth site the pre-half admits");
-            ks.idx_bracket_commit(NS, &[key]);
+            let bracket = outcome.expect("past the last growth site the pre-half admits");
+            ks.idx_bracket_commit(NS, bracket);
+            ks.idx_bracket_exit(NS);
             break;
         }
         sites += 1;
-        assert_eq!(outcome, Err(IdxMaintRefusal::Reserve), "site {nth}");
+        assert_eq!(outcome.err(), Some(IdxMaintRefusal::ReserveMemory), "site {nth}");
+        ks.idx_bracket_exit(NS);
         assert_eq!(ks.idx_degraded(NS, IDX_V), Some(false), "a refusal degrades nothing");
         // Nothing changed and no bracket is left open: the next one opens.
-        ks.idx_bracket_begin(NS, &[key], None).expect("the refused bracket left nothing");
-        ks.idx_bracket_commit(NS, &[key]);
+        ks.idx_bracket_enter(NS).expect("the guard is free");
+        let bracket =
+            ks.idx_bracket_begin(NS, &[key], None).expect("the refused bracket left nothing");
+        ks.idx_bracket_commit(NS, bracket);
+        ks.idx_bracket_exit(NS);
     }
     assert!(sites >= 4, "write-set table, key bytes, `old`, encoded keys: {sites} sites reached");
     receipt::verified("idx_scratch_refuse", "scratch-refusal-leaves-no-trace");
@@ -838,17 +857,20 @@ fn scratch_growth_failure_at_the_pre_half_is_a_typed_refusal() {
 /// the document — into scratch the pre-half already owns (`new ⊆ old`).
 /// With **every** store scratch growth refused after the pre-half the
 /// trees stay exact and nothing degrades. The control leg proves the
-/// plant is live: a growing post-image under the same arming degrades.
+/// plant is live: a growing post-image under the same arming is refused at
+/// its admit.
 #[test]
 fn a_key_that_reaches_no_funnel_needs_no_scratch_after_the_pre_half() {
     let key = b"doc:expire";
     let mut ks = tags_fixture();
     put(&mut ks, key, r#"{"tags":[1,2,3,4,5,6,7,8]}"#, SetExpire::Keep);
-    ks.idx_bracket_begin(NS, &[key], None).expect("pre-half");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[key], None).expect("pre-half");
     fault::arm(inf_store::fault::IDX_SCRATCH_REFUSE, FaultSpec::Always);
     let deadline = Some(inf_store::InternalDeadline::At(Nanos(900_000 * 1_000_000)));
     assert!(ks.db_mut(0).expire(key, deadline, inf_store::ExpireCond::Always, T0));
-    ks.idx_bracket_commit(NS, &[key]);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
     assert_eq!(fault::fired(inf_store::fault::IDX_SCRATCH_REFUSE), 0, "no growth was attempted");
     assert_eq!(ks.idx_degraded(NS, IDX_TAGS), Some(false));
     assert_eq!(tree_entries(&ks, IDX_TAGS), expected_tags(&[(key, &[1, 2, 3, 4, 5, 6, 7, 8])]));
@@ -859,7 +881,8 @@ fn a_key_that_reaches_no_funnel_needs_no_scratch_after_the_pre_half() {
     let grown: Vec<String> = (0..4096).map(|i| i.to_string()).collect();
     let bigger = parse(&format!(r#"{{"tags":[{}]}}"#, grown.join(",")));
     for refused in ["nx", "no-such-path"] {
-        ks.idx_bracket_begin(NS, &[key], None).expect("pre-half");
+        ks.idx_bracket_enter(NS).expect("the guard is free");
+        let bracket = ks.idx_bracket_begin(NS, &[key], None).expect("pre-half");
         let published = match refused {
             "nx" => {
                 let opts = JsonSetOptions { cond: SetCond::IfAbsent, ..JsonSetOptions::default() };
@@ -883,33 +906,29 @@ fn a_key_that_reaches_no_funnel_needs_no_scratch_after_the_pre_half() {
             }
         };
         assert!(!published, "{refused}: nothing was published");
-        ks.idx_bracket_commit(NS, &[key]);
+        ks.idx_bracket_commit(NS, bracket);
+        ks.idx_bracket_exit(NS);
         assert_eq!(fault::fired(inf_store::fault::IDX_SCRATCH_REFUSE), 0, "{refused}");
         assert_eq!(ks.idx_degraded(NS, IDX_TAGS), Some(false), "{refused}");
         let unchanged = expected_tags(&[(key, &[1, 2, 3, 4, 5, 6, 7, 8])]);
         assert_eq!(tree_entries(&ks, IDX_TAGS), unchanged, "{refused}");
     }
 
-    // Control: the post-image outgrows what the pre-half reserved.
-    ks.idx_bracket_begin(NS, &[key], None).expect("pre-half");
+    // Control: the post-image outgrows what the pre-half reserved, so its
+    // admit grows scratch, is refused, and nothing changes (ADR-0223 D5).
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[key], None).expect("pre-half");
     let grown: Vec<String> = (0..4096).map(|i| i.to_string()).collect();
     let idoc = parse(&format!(r#"{{"tags":[{}]}}"#, grown.join(",")));
-    ks.db_mut(0)
-        .json_set(
-            key,
-            &CanonicalDoc::validate(&idoc).expect("canonical fixture"),
-            JsonSetOptions::default(),
-            T0,
-        )
-        .expect("json_set");
-    ks.idx_bracket_commit(NS, &[key]);
+    let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    let refused = ks.db_mut(0).json_set(key, &doc, JsonSetOptions::default(), T0);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
     assert!(fault::fired(inf_store::fault::IDX_SCRATCH_REFUSE) > 0, "the plant is live");
     fault::disarm_all();
-    assert_eq!(
-        ks.idx_degraded(NS, IDX_TAGS),
-        Some(true),
-        "the mutation stands, the index degrades"
-    );
+    assert_eq!(refused.err(), Some(OpError::IndexMaintenance(IdxMaintRefusal::ReserveMemory)));
+    assert_eq!(ks.idx_degraded(NS, IDX_TAGS), Some(false), "a refusal degrades nothing");
+    assert_eq!(tree_entries(&ks, IDX_TAGS), expected_tags(&[(key, &[1, 2, 3, 4, 5, 6, 7, 8])]));
     receipt::verified("idx_scratch_refuse", "scratch-owned-before-publish");
 }
 
@@ -918,18 +937,7 @@ fn a_key_that_reaches_no_funnel_needs_no_scratch_after_the_pre_half() {
 #[test]
 fn scratch_growth_failure_in_a_death_hook_degrades_the_index() {
     let key = b"doc:dying";
-    let mut ks = fixture();
-    {
-        let idoc = parse(r#"{"v":7,"w":1}"#);
-        ks.db_mut(0)
-            .json_set(
-                key,
-                &CanonicalDoc::validate(&idoc).expect("canonical fixture"),
-                JsonSetOptions::default(),
-                T0,
-            )
-            .expect("seed");
-    }
+    let mut ks = fixture_seeded(key, r#"{"v":7,"w":1}"#);
     fault::arm(inf_store::fault::IDX_SCRATCH_REFUSE, FaultSpec::Always);
     assert!(ks.db_mut(0).del(key, T0), "an unbracketed death runs the hook");
     let fired = fault::fired(inf_store::fault::IDX_SCRATCH_REFUSE);
@@ -940,9 +948,9 @@ fn scratch_growth_failure_in_a_death_hook_degrades_the_index() {
 
 /// 64 `utf8` indexes on one wildcard path: a ≈ 0.5 MiB document encodes
 /// to exactly `BRACKET_KEY_BYTES_MAX` of keys per phase — admitted — and
-/// one more short string crosses the cap. As a pre-image that is the
-/// typed `EntryFlood` refusal; as a create's post-image every one of the
-/// 64 participating indexes degrades.
+/// one more short string crosses the cap. As a pre-image and as a create's
+/// post-image (at its admit, ADR-0223 D5) that is the typed `EntryFlood`
+/// refusal, and nothing degrades.
 #[test]
 fn the_key_bytes_cap_bounds_a_phase() {
     const INDEXES: usize = 64;
@@ -957,37 +965,45 @@ fn the_key_bytes_cap_bounds_a_phase() {
     let at_cap = format!(r#"{{"tags":[{}]}}"#, at_cap.join(","));
     let over_cap = at_cap.replacen('[', r#"["one more","#, 1);
 
-    let build = || {
+    let key = b"doc:wide";
+    // `seed`: a document written before the declarations.
+    let build = |seed: Option<&str>| {
         let mut ks = Keyspace::new(StoreConfig::default());
+        if let Some(json) = seed {
+            let idoc = parse(json);
+            let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+            ks.db_mut(0).json_set(key, &doc, JsonSetOptions::default(), T0).expect("seed");
+        }
         for id in 1..=INDEXES as u32 {
             declare(&mut ks, IndexId(id), "$.tags[*]", IndexKeyType::Utf8);
         }
         ks.db_mut(0);
         ks
     };
-    let key = b"doc:wide";
-    let mut ks = build();
+    let mut ks = build(None);
     put(&mut ks, key, &at_cap, SetExpire::Keep);
     assert_eq!(ks.idx_counters_total().degraded_trips, 0, "exactly at the cap is admitted");
     // The pre-image at the cap is admitted too; one over is refused.
-    ks.idx_bracket_begin(NS, &[key], None).expect("a pre-image at the cap");
-    ks.idx_bracket_commit(NS, &[key]);
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[key], None).expect("a pre-image at the cap");
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
 
-    let mut ks = build();
-    put(&mut ks, key, &over_cap, SetExpire::Keep);
-    assert_eq!(ks.idx_counters_total().degraded_trips, INDEXES as u64, "every index degrades");
-    // Un-degraded indexes meet the same document as a pre-image.
-    let mut ks = build();
+    let mut ks = build(None);
     let idoc = parse(&over_cap);
-    ks.db_mut(0)
-        .json_set(
-            key,
-            &CanonicalDoc::validate(&idoc).expect("canonical fixture"),
-            JsonSetOptions::default(),
-            T0,
-        )
-        .expect("unbracketed seed");
-    assert_eq!(ks.idx_bracket_begin(NS, &[key], None), Err(IdxMaintRefusal::EntryFlood));
+    let refused = bracketed(&mut ks, &[key], None, no_gate, |store| {
+        let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+        store.json_set(key, &doc, JsonSetOptions::default(), T0)
+    });
+    assert_eq!(refused.err(), Some(OpError::IndexMaintenance(IdxMaintRefusal::EntryFlood)));
+    assert!(ks.db_mut(0).json_get(key, T0).expect("read").is_none(), "nothing was written");
+    assert_eq!(ks.idx_counters_total().degraded_trips, 0, "a live flood degrades nothing");
+    // The same document as a pre-image.
+    let mut ks = build(Some(&over_cap));
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let refusal = ks.idx_bracket_begin(NS, &[key], None).err();
+    ks.idx_bracket_exit(NS);
+    assert_eq!(refusal, Some(IdxMaintRefusal::EntryFlood));
 }
 
 /// Liveness of the counters the rows above read: one gate pass over an

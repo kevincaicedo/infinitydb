@@ -118,6 +118,8 @@ pub use key_hash::{
     verify_key_hash_binding,
 };
 pub use loop_snapshot::LoopSnapshot;
+#[cfg(all(feature = "doc", feature = "test-support"))]
+pub use plane::BracketPlant;
 pub use plane::{
     ConnOwners, ExecOrigin, ExecScope, NoopObserver, OwnedOutcome, PlaneBuildError, PlaneObserver,
     ServerPlane, StopHold, StopPhase, TimerAssemblyError, TimerRole, fold_live_entries,

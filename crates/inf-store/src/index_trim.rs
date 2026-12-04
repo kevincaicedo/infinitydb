@@ -6,6 +6,7 @@
 //! passes through [`MarkedTree`], which keeps the mark, and whose drop counts
 //! what it frees at once: no site can do either uncounted.
 
+use core::num::NonZeroU32;
 use core::ops::Deref;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -16,12 +17,12 @@ use crate::index_key::IndexKeyType;
 use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexTree};
 use crate::instance::InstanceStamp;
 use crate::limits::POOL_SPARE_CHUNKS_KEEP;
-use crate::ordered::{AppendError, OrderedMapError, PkRef};
+use crate::ordered::{AppendError, Keep, OrderedMapError, PkRef};
 
 const _: () = assert!(INDEXES_PER_NODE_MAX <= u64::BITS as usize, "a mask bit an attach ordinal");
 
-/// What a cell's attached trees add up to; the keyspace's, shared with its
-/// stores. Population: cell.
+/// What a cell's attached trees add up to, and the cell's bracket guard;
+/// the keyspace's, shared with its stores. Population: cell.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CellTrees(Rc<Counts>);
 
@@ -30,9 +31,24 @@ struct Counts {
     marked_stores: Cell<u32>,
     unsliced_drops: Cell<u64>,
     reserve_shorts: Cell<u64>,
+    /// Set while a bracket's span is live on the cell: one bracket a cell at
+    /// a time (ADR-0139 A1.1). Every store reads it beside its own open mark.
+    bracket_guard: Cell<bool>,
 }
 
 impl CellTrees {
+    /// Whether a bracket's span holds the cell's guard.
+    #[inline]
+    pub(crate) fn guard_held(&self) -> bool {
+        self.0.bracket_guard.get()
+    }
+
+    /// Takes or releases the cell's guard.
+    #[inline]
+    pub(crate) fn set_guard(&self, held: bool) {
+        self.0.bracket_guard.set(held);
+    }
+
     /// Stores with a marked tree.
     #[inline]
     pub(crate) fn marked_stores(&self) -> u32 {
@@ -157,10 +173,36 @@ impl MarkedTree {
     }
 
     #[inline]
-    pub(crate) fn remove(&mut self, key: &[u8], at: PkRef, aliases: &AliasView) -> bool {
-        let removed = self.tree.remove(key, at, aliases);
+    pub(crate) fn remove(&mut self, key: &[u8], aliases: &AliasView<'_>) -> bool {
+        let removed = self.tree.remove(key, aliases);
         self.refresh();
         removed
+    }
+
+    /// Owns what `ins` inserts can draw (ADR-0139 D5): its chunks are spares,
+    /// which a trim would free, until the close.
+    pub(crate) fn reserve(&mut self, ins: NonZeroU32) -> Result<u32, OrderedMapError> {
+        let reserved = self.tree.reserve(ins);
+        self.refresh();
+        reserved
+    }
+
+    /// A held share no insert reaches any more; see [`IndexTree::relax`].
+    pub(crate) fn relax(&mut self) {
+        self.tree.relax();
+        self.refresh();
+    }
+
+    /// A refused admit's share goes back: the reservation is as it found it.
+    pub(crate) fn undo(&mut self) {
+        self.tree.undo();
+        self.refresh();
+    }
+
+    /// The reservation's close: what it took goes back but for a spare.
+    pub(crate) fn close(&mut self, keep: Keep) {
+        self.tree.close(keep);
+        self.refresh();
     }
 
     /// Empties the tree in place: nothing is freed here.
@@ -181,6 +223,12 @@ impl MarkedTree {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn plant_fault(&mut self) {
         self.tree.plant_fault();
+    }
+
+    /// See [`IndexTree::plant_heap_full`].
+    #[cfg(test)]
+    pub(crate) fn plant_heap_full(&mut self) {
+        self.tree.plant_heap_full();
     }
 
     /// Today's teardown, planted: a new tree in this one's place.
@@ -238,8 +286,8 @@ impl AttachedTree {
     }
 
     #[inline]
-    pub fn remove(&mut self, key: &[u8], at: PkRef, aliases: &AliasView) -> bool {
-        self.tree.remove(key, at, aliases)
+    pub fn remove(&mut self, key: &[u8], aliases: &AliasView<'_>) -> bool {
+        self.tree.remove(key, aliases)
     }
 
     pub fn truncate(&mut self, stamp: InstanceStamp) {
@@ -278,7 +326,7 @@ mod tests {
         }
         assert!(!tree.is_marked(), "the fill took them back");
         for i in 0..20_000 {
-            assert!(tree.remove(&key(i), at(i), &AliasView::unaliased_for_tests(at(i))));
+            assert!(tree.remove(&key(i), &AliasView::unaliased_for_tests(at(i))));
         }
         assert!(tree.is_marked(), "the emptied heap's last chunks are spares");
     }

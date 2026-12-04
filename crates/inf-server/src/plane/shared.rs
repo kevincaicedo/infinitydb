@@ -8,13 +8,65 @@ use super::*;
 
 // ---- shared cell state (futures hold an Rc) -----------------------------------
 
-/// One armed maintenance bracket (M4.5-S04, ADR-0076 D3): the write-set
-/// keys plus the optional mutation path the prune consumes. The `NsId`
-/// variant carries the resolved numbered-db namespace.
+/// One armed maintenance bracket (ADR-0139 D3): the write-set keys plus
+/// the optional mutation path the prune consumes. The `NsId` variant
+/// carries the resolved numbered-db namespace.
 #[cfg(feature = "doc")]
 type ArmedDbBracket<'a> = (NsId, Vec<&'a [u8]>, Option<inf_doc::PathProgram>);
 #[cfg(feature = "doc")]
 type ArmedNsBracket<'a> = (Vec<&'a [u8]>, Option<inf_doc::PathProgram>);
+
+/// The cell's bracket guard, held for one bracket's span (ADR-0139 A1.1):
+/// taken before `begin`, and its drop is the guard's exit on every path out
+/// of the span, so a token lost on some branch is found there, before the
+/// cell runs another command. Never held across a suspension: a span opens
+/// and ends inside one synchronous step.
+#[cfg(feature = "doc")]
+pub(super) struct BracketSpan<'a> {
+    store: &'a RefCell<Keyspace>,
+    ns: NsId,
+}
+
+#[cfg(feature = "doc")]
+impl<'a> BracketSpan<'a> {
+    /// Enters the guard for a bracket on `ns`.
+    ///
+    /// # Errors
+    /// `NoBracket` while another bracket's span is live on the cell.
+    pub(super) fn enter(
+        store: &'a RefCell<Keyspace>,
+        ns: NsId,
+    ) -> Result<BracketSpan<'a>, inf_store::IdxMaintRefusal> {
+        store.borrow_mut().idx_bracket_enter(ns)?;
+        Ok(BracketSpan { store, ns })
+    }
+}
+
+#[cfg(feature = "doc")]
+impl Drop for BracketSpan<'_> {
+    fn drop(&mut self) {
+        self.store.borrow_mut().idx_bracket_exit(self.ns);
+    }
+}
+
+/// A begun bracket: the cell's guard held for its span, and its token.
+#[cfg(feature = "doc")]
+type Begun<'s> = (BracketSpan<'s>, inf_store::IndexBracket);
+
+/// A defect of the plane planted in a cell's next numbered-db index bracket:
+/// a test host's entries to the refusals only a defect reaches (ADR-0139
+/// A1.1, A1.4), so that a client's write meets them through the wire. The
+/// next write of an indexed database takes the plant, whichever entry runs it.
+#[cfg(all(feature = "doc", feature = "test-support"))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BracketPlant {
+    /// The command runs with no bracket begun, `execute` called directly: the
+    /// store's admit refuses a document write `NoBracket`, nothing changed.
+    Unbracketed,
+    /// The bracket begins and its body runs, and its token is lost: no
+    /// commit, so the guard's exit closes the indexes the bracket noted.
+    TokenLost,
+}
 
 impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// The command table's index the fork resolves a registry miss with: a
@@ -119,9 +171,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             program,
         };
         let now = self.now.get();
+        // One lookup for the doc-log capture and the bracket; a slim build
+        // has neither.
         #[cfg(feature = "doc")]
-        let capture_doc_log = lookup(argv[0])
-            .is_some_and(|meta| crate::json::is_json_write(meta.id))
+        let meta = lookup(argv[0]);
+        #[cfg(not(feature = "doc"))]
+        let meta = None;
+        #[cfg(feature = "doc")]
+        let capture_doc_log = meta.is_some_and(|meta| crate::json::is_json_write(meta.id))
             && self.node.doc_log_admission.get().is_some();
         #[cfg(feature = "doc")]
         {
@@ -131,68 +188,154 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
                 self.node.doc_log_admission.set(None);
             }
         }
-        // Numbered-db maintenance bracket (M4.5-S04, ADR-0076 D3 row 3):
-        // every numbered-db write funnels through this function, so one
-        // attachment covers the mirror, the MSET legs, and the fabric
-        // apply structurally. Named-ns calls (`Some(ns)`) are bracketed
-        // at their two plane sites, where the commit half must follow
-        // effect staging. Zero-index namespaces pay one guard branch.
-        #[cfg(feature = "doc")]
-        let bracket: Option<ArmedDbBracket<'_>> = if ns.is_none() {
-            let target = NsId(u32::from(db));
-            if self.store.borrow().ns_indexed(target) {
-                match lookup(argv[0]) {
-                    // COPY is store-mini-bracketed (ADR-0076 D3): its
-                    // destination may live in another database.
-                    Some(meta)
-                        if meta.flags.contains(CmdFlags::WRITE) && meta.id != CommandId::Copy =>
-                    {
-                        let keys = extract_keys_slices(meta, argv);
-                        if keys.is_empty() {
-                            None
-                        } else {
-                            let path = self.json_mutation_path(meta.id, argv);
-                            Some((target, keys, path))
-                        }
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        #[cfg(feature = "doc")]
-        if let Some((target, keys, path)) = &bracket
-            && let Err(refusal) =
-                self.store.borrow_mut().idx_bracket_begin(*target, keys, path.as_ref())
-        {
-            // Typed refusal before anything changed (ADR-0072 D7.1).
-            RespWriter::new(out, proto).error(refusal.message());
-            self.node.doc_log_admission.set(None);
-            self.observer.borrow_mut().on_execute(
-                self.cell,
-                origin,
-                ExecScope::of(&cx),
-                argv,
-                out.bytes(),
-                now,
-            );
-            return false;
-        }
         let scope = ExecScope::of(&cx);
-        execute_slices(argv, &mut self.store.borrow_mut(), &mut cx, now, out);
-        #[cfg(feature = "doc")]
-        if let Some((target, keys, _)) = &bracket {
-            // Numbered dbs never stage — the commit half attaches at the
-            // same boundary with the staging call absent (ADR-0072 D3).
-            self.store.borrow_mut().idx_bracket_commit(*target, keys);
+        // Named-ns calls (`Some(ns)`) are bracketed at their two plane
+        // sites, where the commit half must follow effect staging.
+        match ns {
+            None => self.with_index_bracket(db, meta, argv, proto, out, |out| {
+                execute_slices(argv, &mut self.store.borrow_mut(), &mut cx, now, out);
+            }),
+            Some(_) => execute_slices(argv, &mut self.store.borrow_mut(), &mut cx, now, out),
         }
         #[cfg(feature = "doc")]
         self.node.doc_log_admission.set(None);
         self.observer.borrow_mut().on_execute(self.cell, origin, scope, argv, out.bytes(), now);
         cx.close_requested.get()
+    }
+
+    /// Runs one numbered-db command inside its index bracket (ADR-0139
+    /// A1.1 row 3): the inline lane, the parse stage and the owned funnel
+    /// each call this, so no write entry of a numbered database reaches an
+    /// indexed store unbracketed. A database with no index pays one branch
+    /// (`ns_indexed`). A pre-half refusal answers in `out` and the body
+    /// never runs (ADR-0072 D7.1: nothing changed). `meta` is the caller's
+    /// lookup of `argv[0]`.
+    pub(super) fn with_index_bracket(
+        &self,
+        db: u16,
+        meta: Option<&'static inf_wire::CommandMeta>,
+        argv: &[&[u8]],
+        proto: Protocol,
+        out: &mut ReplyBuf,
+        body: impl FnOnce(&mut ReplyBuf),
+    ) {
+        #[cfg(feature = "doc")]
+        if let Some((target, keys, path)) = self.db_bracket(db, meta, argv) {
+            #[cfg(feature = "test-support")]
+            if let Some(plant) = self.bracket_plant.take() {
+                self.planted_bracket(plant, (target, &keys, path.as_ref()), proto, out, body);
+                return;
+            }
+            let begun = match self.begin_bracket(target, &keys, path.as_ref()) {
+                Ok(begun) => begun,
+                Err(refusal) => {
+                    RespWriter::new(out, proto).error(refusal.render());
+                    return;
+                }
+            };
+            body(out);
+            // Numbered dbs never stage: the commit half attaches at the
+            // same boundary with the staging call absent (ADR-0072 D3).
+            #[cfg(not(inf_canary_commit_forgotten))]
+            self.end_bracket(target, Some(begun));
+            #[cfg(inf_canary_commit_forgotten)]
+            drop(begun);
+            return;
+        }
+        #[cfg(not(feature = "doc"))]
+        let _ = (db, meta, argv, proto);
+        body(out);
+    }
+
+    /// Runs a numbered-db command's `body` as the planted defect would.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    fn planted_bracket(
+        &self,
+        plant: BracketPlant,
+        (ns, keys, path): (NsId, &[&[u8]], Option<&inf_doc::PathProgram>),
+        proto: Protocol,
+        out: &mut ReplyBuf,
+        body: impl FnOnce(&mut ReplyBuf),
+    ) {
+        match plant {
+            BracketPlant::Unbracketed => body(out),
+            BracketPlant::TokenLost => match self.begin_bracket(ns, keys, path) {
+                Ok((span, token)) => {
+                    body(out);
+                    // A token lost on some branch in a release build: neither
+                    // committed nor dropped, so the span's exit finds the mark.
+                    core::mem::forget(token);
+                    drop(span);
+                }
+                Err(refusal) => RespWriter::new(out, proto).error(refusal.render()),
+            },
+        }
+    }
+
+    /// Takes the cell's guard and begins the bracket on `ns` over `keys`
+    /// (ADR-0139 A1.1): its span and its token, or the refusal's class. A
+    /// refused begin has left the guard as it found it.
+    #[cfg(feature = "doc")]
+    pub(super) fn begin_bracket(
+        &self,
+        ns: NsId,
+        keys: &[&[u8]],
+        path: Option<&inf_doc::PathProgram>,
+    ) -> Result<Begun<'_>, inf_wire::Refusal> {
+        let span = BracketSpan::enter(&self.store, ns).map_err(crate::exec::index_refusal)?;
+        let begun = self.store.borrow_mut().idx_bracket_begin(ns, keys, path);
+        let token = begun.map_err(crate::exec::index_refusal)?;
+        Ok((span, token))
+    }
+
+    /// A named-namespace command's bracket, when it has one.
+    #[cfg(feature = "doc")]
+    fn begin_ns_bracket(
+        &self,
+        ns: NsId,
+        armed: Option<&ArmedNsBracket<'_>>,
+    ) -> Result<Option<Begun<'_>>, inf_wire::Refusal> {
+        armed.map(|(keys, path)| self.begin_bracket(ns, keys, path.as_ref())).transpose()
+    }
+
+    /// The bracket's commit half, over the keys its begin noted, then its
+    /// guard's exit.
+    #[cfg(feature = "doc")]
+    pub(super) fn end_bracket(&self, ns: NsId, begun: Option<Begun<'_>>) {
+        if let Some((span, token)) = begun {
+            self.store.borrow_mut().idx_bracket_commit(ns, token);
+            drop(span);
+        }
+    }
+
+    /// The bracket a numbered-db command opens: none on a database with no
+    /// index, for a command that writes no key, and for a keyspace-level
+    /// command (`keyspace_level`), which `execute` runs over the whole
+    /// keyspace: `COPY` mini-brackets the store its destination lives in,
+    /// which may be another database's, and `FLUSH*` truncates whole trees
+    /// (ADR-0139 D3).
+    #[cfg(feature = "doc")]
+    fn db_bracket<'a>(
+        &self,
+        db: u16,
+        meta: Option<&'static inf_wire::CommandMeta>,
+        argv: &[&'a [u8]],
+    ) -> Option<ArmedDbBracket<'a>> {
+        // The command's own flag first: a read decides here and borrows no
+        // keyspace.
+        let meta = meta?;
+        if !meta.flags.contains(CmdFlags::WRITE) {
+            return None;
+        }
+        let target = NsId(u32::from(db));
+        if !self.store.borrow().ns_indexed(target) || keyspace_level(meta, argv) {
+            return None;
+        }
+        let keys = extract_keys_slices(meta, argv);
+        if keys.is_empty() {
+            return None;
+        }
+        Some((target, keys, self.json_mutation_path(meta.id, argv)))
     }
 
     /// The mutation's path program for the S04 static path-overlap prune
@@ -613,11 +756,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         }
         // Maintenance bracket, fabric named-ns row (ADR-0072 D3 /
         // ADR-0076 D3 row 1): pre-half after admission, before execute;
-        // commit-half after effect staging, before the reply queues.
+        // commit-half after effect staging, before the reply queues. A
+        // keyspace-level command brackets itself, as `db_bracket` says.
         #[cfg(feature = "doc")]
         let bracket: Option<ArmedNsBracket<'_>> = match meta {
             Some(meta)
-                if is_write && meta.id != CommandId::Copy && self.store.borrow().ns_indexed(ns) =>
+                if is_write
+                    && !keyspace_level(meta, argv)
+                    && self.store.borrow().ns_indexed(ns) =>
             {
                 let keys = extract_keys_slices(meta, argv);
                 if keys.is_empty() {
@@ -630,12 +776,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             _ => None,
         };
         #[cfg(feature = "doc")]
-        if let Some((keys, path)) = &bracket
-            && let Err(refusal) = self.store.borrow_mut().idx_bracket_begin(ns, keys, path.as_ref())
-        {
-            RespWriter::new(out, proto).error(refusal.message());
-            return NsApplyOutcome::Reply;
-        }
+        let begun = match self.begin_ns_bracket(ns, bracket.as_ref()) {
+            Ok(begun) => begun,
+            Err(refusal) => {
+                RespWriter::new(out, proto).error(refusal.render());
+                return NsApplyOutcome::Reply;
+            }
+        };
         self.execute_owned_into(
             ExecOrigin::Fabric(from),
             argv,
@@ -652,9 +799,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         debug_assert!(!out.bytes().is_empty(), "every command writes at least one frame");
         let outcome = self.settle_ns_apply(read, gate, ns, argv, out);
         #[cfg(feature = "doc")]
-        if let Some((keys, _)) = &bracket {
-            self.store.borrow_mut().idx_bracket_commit(ns, keys);
-        }
+        self.end_bracket(ns, begun);
         outcome
     }
 

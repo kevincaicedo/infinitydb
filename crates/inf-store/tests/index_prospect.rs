@@ -1,0 +1,734 @@
+#![allow(
+    clippy::disallowed_types,
+    reason = "test target: std containers in test code, outside cell code (ADR-0163 D2)"
+)]
+//! The pre-apply index contract's pairing (ADR-0139 A1.1): a bracket is a
+//! token, the store's open mark and the cell's guard. A begin inside an open
+//! bracket, at any site, is refused `NoBracket` and leaves that bracket as it
+//! was; a bracket whose commit never ran is found at its guard's exit, and the
+//! indexes it took part in close there, until a walk begun after the loss
+//! ends. No live command degrades an index on this path: it is refused.
+//!
+//! Each document funnel admits its key in the open bracket before it writes
+//! (ADR-0223 D5): a post-image over a cap is refused there, a stage whose
+//! record is not written applies nothing, and replay degrades rather than
+//! refuse.
+//!
+//! The oracle is a hand-kept model `pk → value` per store: the expected tree
+//! is `{(enc(value), hash(pk))}` over it. It shares the keyed hasher (the ref
+//! is that hash) and `index_key_encode`, and nothing of `index_maint`.
+
+#![cfg(feature = "doc")]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use inf_doc::PathProgram;
+use inf_doc::path::compile;
+use inf_doc::{ApplyOp, CanonicalDoc, JsonParser, Number, ScalarPatch};
+use inf_foundation::fault::{self, FaultSpec};
+use inf_foundation::time::Nanos;
+use inf_store::fault::IDX_BACKING_REFUSE;
+use inf_store::{
+    ArenaConfig, BRACKET_ENTRY_CAP, BackfillBudget, BackfillPhase, CellStore, CopyResult,
+    IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState,
+    JsonSetOptions, KeyHasher, Keyspace, MaintMode, NoSpill, NsId, OpError, OrderedCursor,
+    OrderedMapMemory, PkRef, RebuildRequest, SetExpire, SetOptions, StoreConfig, WallAnchor,
+    index_key_encode,
+};
+
+const DB0: NsId = NsId(0);
+const DB1: NsId = NsId(1);
+const IDX_V: IndexId = IndexId(1);
+const IDX_W: IndexId = IndexId(2);
+const IDX_FAR: IndexId = IndexId(3);
+const IDX_A: IndexId = IndexId(4);
+const T0: Nanos = Nanos(1_000_000_000);
+
+fn declare(ks: &mut Keyspace, ns: NsId, id: IndexId, path: &str) {
+    declare_typed(ks, ns, id, path, IndexKeyType::I64);
+}
+
+fn declare_typed(ks: &mut Keyspace, ns: NsId, id: IndexId, path: &str, key_type: IndexKeyType) {
+    let program = compile(path.as_bytes()).expect("valid path").as_bytes().to_vec();
+    ks.idx_create(IndexSpec {
+        id,
+        generation: u64::from(id.0),
+        ns,
+        name: format!("idx-{}", id.0).into_bytes(),
+        program,
+        key_type,
+        state: IndexState::Declared,
+    })
+    .expect("declare");
+    ks.db_mut(ns.0 as usize);
+}
+
+/// Ticks this one-cell node's walks until none is left walking.
+fn walk(ks: &mut Keyspace, budget: BackfillBudget) {
+    for _ in 0..1_000 {
+        if ks.idx_backfill_tick(T0, budget).active == 0 {
+            return;
+        }
+    }
+    panic!("a walk outlived its tick bound");
+}
+
+/// `$.v` and `$.w` on db 0, `$.v` on db 1: one cell, two indexed stores, each
+/// index walked and `Ready` in the catalog, as the plane flips it once the
+/// fleet reports.
+fn fixture() -> Keyspace {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    declare(&mut ks, DB0, IDX_V, "$.v");
+    declare(&mut ks, DB0, IDX_W, "$.w");
+    declare(&mut ks, DB1, IDX_FAR, "$.v");
+    walk(&mut ks, BackfillBudget::default());
+    for id in [IDX_V, IDX_W, IDX_FAR] {
+        ks.idx_registry_mut().set_catalog_state(id, IndexState::Ready).expect("walked");
+    }
+    ks
+}
+
+fn canonical(json: &str) -> Vec<u8> {
+    JsonParser::new().parse(json.as_bytes()).expect("valid test JSON")
+}
+
+/// `body` on `ns`'s store in a bracket over `keys`, as the plane runs it.
+fn bracketed<R>(
+    ks: &mut Keyspace,
+    ns: NsId,
+    keys: &[&[u8]],
+    body: impl FnOnce(&mut CellStore) -> R,
+) -> R {
+    ks.idx_bracket_enter(ns).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(ns, keys, None).expect("the pre-half admits");
+    let out = body(ks.db_mut(ns.0 as usize));
+    ks.idx_bracket_commit(ns, bracket);
+    ks.idx_bracket_exit(ns);
+    out
+}
+
+/// A root `JSON.SET` of `json` on `store`.
+fn json_set(store: &mut CellStore, key: &[u8], json: &str) -> Result<(), OpError> {
+    let idoc = canonical(json);
+    let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    store.json_set(key, &doc, JsonSetOptions::default(), T0).map(drop)
+}
+
+/// The document at `key` on db 0: its canonical bytes and its version.
+fn image(ks: &mut Keyspace, key: &[u8]) -> (Vec<u8>, u32) {
+    let store = ks.db_mut(0);
+    let version = store.json_get(key, T0).expect("a document").expect("present").version;
+    (store.json_freeze(key, T0).expect("a document").expect("present"), version)
+}
+
+/// `$.a[*]` on db 0, walked and `Ready`.
+fn wide_fixture() -> Keyspace {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    declare(&mut ks, DB0, IDX_A, "$.a[*]");
+    walk(&mut ks, BackfillBudget::default());
+    ks.idx_registry_mut().set_catalog_state(IDX_A, IndexState::Ready).expect("walked");
+    ks
+}
+
+fn array_doc(values: impl Iterator<Item = i64>) -> String {
+    let joined: Vec<String> = values.map(|v| v.to_string()).collect();
+    format!(r#"{{"a":[{}]}}"#, joined.join(","))
+}
+
+fn set_doc(ks: &mut Keyspace, ns: NsId, key: &[u8], json: &str) {
+    let idoc = JsonParser::new().parse(json.as_bytes()).expect("valid test JSON");
+    let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    ks.db_mut(ns.0 as usize).json_set(key, &doc, JsonSetOptions::default(), T0).expect("set");
+}
+
+/// `JSON.SET key $ json` in its bracket, as the plane runs it.
+fn put(ks: &mut Keyspace, ns: NsId, key: &[u8], json: &str) {
+    attempt(ks, ns, key, None, json).expect("the pre-half admits");
+}
+
+/// A write of `json` (the document after the command; `path` the command's
+/// own, for the prune) in its bracket, as the plane runs it: a refused begin
+/// runs no body and leaves the document as it was.
+fn attempt(
+    ks: &mut Keyspace,
+    ns: NsId,
+    key: &[u8],
+    path: Option<&PathProgram>,
+    json: &str,
+) -> Result<(), IdxMaintRefusal> {
+    ks.idx_bracket_enter(ns)?;
+    let bracket = match ks.idx_bracket_begin(ns, &[key], path) {
+        Ok(bracket) => bracket,
+        Err(refusal) => {
+            ks.idx_bracket_exit(ns);
+            return Err(refusal);
+        }
+    };
+    set_doc(ks, ns, key, json);
+    ks.idx_bracket_commit(ns, bracket);
+    ks.idx_bracket_exit(ns);
+    Ok(())
+}
+
+/// The window's gauge on db 0 for `id`.
+fn closed(ks: &Keyspace, id: IndexId) -> u64 {
+    ks.idx_counters(DB0, id).expect("attached").lost_rebuilding
+}
+
+fn tree(ks: &Keyspace, ns: NsId, id: IndexId) -> BTreeSet<(Vec<u8>, PkRef)> {
+    let mut out = BTreeSet::new();
+    let tree = ks.idx_tree(ns, id).expect("attached");
+    let mut cursor = OrderedCursor::from_start();
+    while let Some((key, entry_ref)) = tree.cursor_next(&mut cursor) {
+        out.insert((key.to_vec(), entry_ref));
+    }
+    out
+}
+
+/// The model's tree: `{(enc(v), hash(pk))}`.
+fn expected(rows: &[(&[u8], i64)]) -> BTreeSet<(Vec<u8>, PkRef)> {
+    let model: BTreeMap<&[u8], i64> = rows.iter().copied().collect();
+    let mut buf = IndexKeyBuf::new();
+    model
+        .iter()
+        .map(|(pk, v)| {
+            index_key_encode(IndexKeyType::I64, IndexScalar::I64(*v), &mut buf).expect("i64");
+            (buf.as_bytes().to_vec(), PkRef::from_key_hash(KeyHasher::default().hash(pk)))
+        })
+        .collect()
+}
+
+/// The model's tree over keys holding several values: `{(enc(v), hash(pk))}`.
+fn expected_many(rows: &[(&[u8], &[i64])]) -> BTreeSet<(Vec<u8>, PkRef)> {
+    let mut buf = IndexKeyBuf::new();
+    let mut out = BTreeSet::new();
+    for &(pk, values) in rows {
+        for &v in values {
+            index_key_encode(IndexKeyType::I64, IndexScalar::I64(v), &mut buf).expect("i64");
+            out.insert((
+                buf.as_bytes().to_vec(),
+                PkRef::from_key_hash(KeyHasher::default().hash(pk)),
+            ));
+        }
+    }
+    out
+}
+
+/// A begin inside an open bracket, on its own store or on another of the
+/// cell's, answers `NoBracket` and runs nothing; the open bracket's scratch
+/// is not wiped, so its commit leaves the trees equal to the model. The red:
+/// a begin that wipes the open bracket and opens its own.
+#[test]
+fn a_begin_inside_an_open_bracket_is_refused_and_the_open_one_commits() {
+    let mut ks = fixture();
+    put(&mut ks, DB0, b"k", r#"{"v":1,"w":1}"#);
+    ks.idx_bracket_enter(DB0).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(DB0, &[b"k"], None).expect("the pre-half admits");
+    set_doc(&mut ks, DB0, b"k", r#"{"v":2,"w":2}"#);
+    for ns in [DB0, DB1] {
+        let inner = ks.idx_bracket_enter(ns);
+        assert_eq!(
+            inner,
+            Err(IdxMaintRefusal::NoBracket),
+            "a begin inside an open bracket answers NoBracket ({ns:?})"
+        );
+    }
+    ks.idx_bracket_commit(DB0, bracket);
+    ks.idx_bracket_exit(DB0);
+    assert_eq!(tree(&ks, DB0, IDX_V), expected(&[(b"k", 2)]), "the open bracket committed");
+    assert_eq!(tree(&ks, DB0, IDX_W), expected(&[(b"k", 2)]));
+    assert_eq!(ks.idx_degraded(DB0, IDX_V), Some(false), "a refusal degrades nothing");
+    assert_eq!(ks.idx_counters_total().bracket_lost, 0, "no bracket was lost");
+    // The guard is free again: the next bracket opens.
+    put(&mut ks, DB0, b"k", r#"{"v":3,"w":3}"#);
+    assert_eq!(tree(&ks, DB0, IDX_V), expected(&[(b"k", 3)]));
+}
+
+/// `COPY`'s mini-bracket holds the cell's guard around its own begin and
+/// commit: inside an open bracket it is refused `NoBracket` before its body
+/// runs, into the same database and into another, and changes nothing; with
+/// the guard free it is admitted, and the target's tree equals the model. The
+/// red: a mini-bracket that begins with no guard of its own.
+#[test]
+fn a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted() {
+    let mut ks = fixture();
+    put(&mut ks, DB0, b"src", r#"{"v":7,"w":7}"#);
+    put(&mut ks, DB0, b"other", r#"{"v":1,"w":1}"#);
+    ks.idx_bracket_enter(DB0).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(DB0, &[b"other"], None).expect("the pre-half admits");
+    for (db, target) in [(1, b"far".as_slice()), (0, b"near".as_slice())] {
+        let copied = ks.copy_between(0, b"src", db, target, false, T0);
+        assert_eq!(
+            copied,
+            Err(OpError::IndexMaintenance(IdxMaintRefusal::NoBracket)),
+            "a COPY inside an open bracket answers NoBracket (db {db})"
+        );
+        assert!(ks.db_mut(db).get(target, T0).is_none(), "the refused COPY wrote nothing");
+    }
+    ks.idx_bracket_commit(DB0, bracket);
+    ks.idx_bracket_exit(DB0);
+    assert_eq!(tree(&ks, DB1, IDX_FAR), expected(&[]), "the refused COPY indexed nothing");
+    let rows: [(&[u8], i64); 2] = [(b"src", 7), (b"other", 1)];
+    assert_eq!(tree(&ks, DB0, IDX_V), expected(&rows));
+    assert_eq!(ks.copy_between(0, b"src", 1, b"far", false, T0), Ok(CopyResult::Copied));
+    assert_eq!(ks.copy_between(0, b"src", 0, b"near", false, T0), Ok(CopyResult::Copied));
+    assert_eq!(tree(&ks, DB1, IDX_FAR), expected(&[(b"far", 7)]), "the mini-bracket indexed");
+    let rows: [(&[u8], i64); 3] = [(b"src", 7), (b"other", 1), (b"near", 7)];
+    assert_eq!(tree(&ks, DB0, IDX_V), expected(&rows));
+    assert_eq!(ks.idx_degraded(DB1, IDX_FAR), Some(false));
+}
+
+/// A bracket whose token is lost after its body wrote, on a store with two
+/// `Ready` indexes, its prune leaving `$.w` out (ADR-0139 A1.1's lost path):
+/// the guard's exit closes `$.v`, before any other begin, and asks for the
+/// node-wide rebuild. A bracket that meets `$.v` answers the stopped window
+/// before the rebuild's apply and the walking one while its walk runs; a path
+/// write to `$.w` is admitted throughout. The walk's end reopens `$.v`, its
+/// tree equal to the model. Nothing degrades (I10): `degraded_trips` reads 0.
+/// The reds: an exit that leaves the loss to the next begin; a rebuild that
+/// keeps the tree the loss left stale; a window that refuses the whole store.
+#[test]
+fn a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks() {
+    let mut ks = fixture();
+    put(&mut ks, DB0, b"k", r#"{"v":1,"w":1}"#);
+    let (v_path, w_path) = (compile(b"$.v").expect("a path"), compile(b"$.w").expect("a path"));
+    ks.idx_bracket_enter(DB0).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(DB0, &[b"k"], Some(&v_path)).expect("the pre-half admits");
+    set_doc(&mut ks, DB0, b"k", r#"{"v":2,"w":1}"#);
+    // The release shape of a token lost on some branch: no commit, no drop.
+    std::mem::forget(bracket);
+    ks.idx_bracket_exit(DB0);
+    assert_eq!(ks.idx_degraded(DB0, IDX_V), Some(true), "the guard's exit closed the noted index");
+    assert_eq!((closed(&ks, IDX_V), closed(&ks, IDX_W)), (1, 0), "the window is $.v's alone");
+    assert_eq!(ks.idx_rebuild_request(DB0, IDX_V), Some(RebuildRequest::Asked), "Ready: asked");
+    assert_eq!(ks.idx_rebuild_request(DB0, IDX_W), Some(RebuildRequest::None));
+    assert_eq!(ks.idx_degraded(DB0, IDX_W), Some(false), "the pruned index serves");
+    let before = (tree(&ks, DB0, IDX_V), tree(&ks, DB0, IDX_W));
+    let stopped = attempt(&mut ks, DB0, b"j", None, r#"{"v":5,"w":5}"#);
+    assert_eq!(stopped, Err(IdxMaintRefusal::RebuildWindowStopped), "no rebuild walks yet");
+    assert!(ks.db_mut(0).get(b"j", T0).is_none(), "the refused write ran no body");
+    assert_eq!((tree(&ks, DB0, IDX_V), tree(&ks, DB0, IDX_W)), before, "nothing changed");
+    let kept_off = attempt(&mut ks, DB0, b"k", Some(&w_path), r#"{"v":2,"w":3}"#);
+    assert_eq!(kept_off, Ok(()), "a write the prune keeps off the closed index is admitted");
+    assert_eq!(tree(&ks, DB0, IDX_W), expected(&[(b"k", 3)]));
+    // The rebuild's apply, as the fan will run it: the veto and the request
+    // go, the window stays until the walk it starts ends.
+    ks.idx_rebuild(IDX_V, 10).expect("Ready rebuilds");
+    assert_eq!(ks.idx_rebuild_request(DB0, IDX_V), Some(RebuildRequest::None), "the apply");
+    assert_eq!((ks.idx_degraded(DB0, IDX_V), closed(&ks, IDX_V)), (Some(false), 1));
+    let walking = attempt(&mut ks, DB0, b"j", None, r#"{"v":5,"w":5}"#);
+    assert_eq!(walking, Err(IdxMaintRefusal::RebuildWindowWalking), "its rebuild will walk");
+    walk(&mut ks, BackfillBudget::default());
+    assert_eq!(closed(&ks, IDX_V), 0, "the walk begun after the loss closed the window");
+    let model = expected(&[(b"k", 2)]);
+    assert_eq!(tree(&ks, DB0, IDX_V), model, "the walk begun after the loss left the model");
+    put(&mut ks, DB0, b"j", r#"{"v":5,"w":5}"#);
+    assert_eq!(tree(&ks, DB0, IDX_V), expected(&[(b"k", 2), (b"j", 5)]), "writes resume");
+    let total = ks.idx_counters_total();
+    assert_eq!((total.bracket_lost, total.window_refused), (1, 2));
+    assert_eq!(total.degraded_trips, 0, "no live command degraded an index");
+}
+
+/// The backstop for an exit that did not look: a begin that finds its store's
+/// mark still set loses that bracket first, closing its indexes, and is then
+/// refused by the window it just opened; the span's exit asks the rebuilds.
+#[test]
+fn a_begin_over_a_mark_no_exit_cleared_loses_that_bracket_first() {
+    let mut ks = fixture();
+    put(&mut ks, DB0, b"k", r#"{"v":1,"w":1}"#);
+    ks.idx_bracket_enter(DB0).expect("the guard is free");
+    let lost = ks.idx_bracket_begin(DB0, &[b"k"], None).expect("the pre-half admits");
+    set_doc(&mut ks, DB0, b"k", r#"{"v":2,"w":2}"#);
+    std::mem::forget(lost);
+    let refused = ks.idx_bracket_begin(DB0, &[b"j"], None);
+    assert_eq!(refused.err(), Some(IdxMaintRefusal::RebuildWindowStopped), "the window refuses");
+    assert_eq!(ks.idx_counters_total().bracket_lost, 1, "the begin found the mark");
+    assert_eq!((closed(&ks, IDX_V), closed(&ks, IDX_W)), (1, 1));
+    ks.idx_bracket_exit(DB0);
+    for id in [IDX_V, IDX_W] {
+        assert_eq!(ks.idx_rebuild_request(DB0, id), Some(RebuildRequest::Asked), "{id:?}");
+    }
+    assert_eq!(ks.idx_counters_total().bracket_lost, 1, "the exit lost nothing more");
+    assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
+}
+
+/// A loss while the index's first walk is half done: the loss's
+/// veto parks the walk at its next tick, so the walk reports nothing; the
+/// index stays closed, asks for no rebuild (it is not `Ready`), refuses a
+/// read, and a write that meets it answers the stopped window. The red: a
+/// walk the loss found keeps walking, and its end reopens the index.
+#[test]
+fn a_loss_during_a_first_walk_parks_it_and_the_index_stays_closed() {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    for n in 0..400i64 {
+        set_doc(&mut ks, DB0, format!("d{n}").as_bytes(), &format!(r#"{{"v":{n}}}"#));
+    }
+    declare(&mut ks, DB0, IDX_V, "$.v");
+    let slice = BackfillBudget { max_docs: 16, max_steps: 4096 };
+    let first = ks.idx_backfill_tick(T0, slice);
+    assert_eq!(first.active, 1, "VACUOUS: the first walk ended in one tick");
+    assert!(first.docs_scanned > 0, "VACUOUS: the first tick walked nothing");
+    ks.idx_bracket_enter(DB0).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(DB0, &[b"d3"], None).expect("a walking index admits");
+    set_doc(&mut ks, DB0, b"d3", r#"{"v":1000}"#);
+    std::mem::forget(bracket);
+    ks.idx_bracket_exit(DB0);
+    assert_eq!(ks.idx_rebuild_request(DB0, IDX_V), Some(RebuildRequest::None), "not Ready");
+    walk(&mut ks, slice);
+    let phases: Vec<BackfillPhase> = ks.idx_backfill_progress().iter().map(|p| p.phase).collect();
+    assert_eq!(phases, [BackfillPhase::Parked], "the veto parked the walk the loss found");
+    assert_eq!(ks.idx_registry().cell_state(IDX_V), Some(IndexState::Backfilling), "no report");
+    assert_eq!(ks.idx_degraded(DB0, IDX_V), Some(true), "a read is refused");
+    assert_eq!(closed(&ks, IDX_V), 1);
+    let refused = attempt(&mut ks, DB0, b"d5", None, r#"{"v":5}"#);
+    assert_eq!(refused, Err(IdxMaintRefusal::RebuildWindowStopped), "the walk is parked");
+    assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
+}
+
+/// A document write with no bracket open, or in a bracket that did not note
+/// its key, is a defect of the plane: each funnel answers `NoBracket` before
+/// anything is evaluated, and the document, its version and the trees are as
+/// before (ADR-0223 D13, I1). The red: an admit that does not read the
+/// store's mark, which writes and leaves the tree stale.
+#[test]
+fn a_document_write_no_bracket_noted_is_refused_and_changes_nothing() {
+    let mut ks = fixture();
+    put(&mut ks, DB0, b"k", r#"{"v":1,"w":1}"#);
+    let before = image(&mut ks, b"k");
+    let v = compile(b"$.v").expect("a path");
+    let incr = ApplyOp::NumIncrBy(Number::I64(1));
+    let store = ks.db_mut(0);
+    let refused = [
+        json_set(store, b"k", r#"{"v":2,"w":2}"#),
+        store.json_patch_scalar(b"k", &v, &incr, T0).map(drop),
+        store.rename(b"k", b"j", T0).map(drop),
+    ];
+    let elsewhere = bracketed(&mut ks, DB0, &[b"other"], |s| json_set(s, b"k", r#"{"v":3}"#));
+    for outcome in refused.into_iter().chain([elsewhere]) {
+        assert_eq!(outcome, Err(OpError::IndexMaintenance(IdxMaintRefusal::NoBracket)));
+    }
+    assert_eq!(image(&mut ks, b"k"), before, "the document is as before");
+    assert!(ks.db_mut(0).get(b"j", T0).is_none(), "the refused rename moved nothing");
+    assert_eq!(tree(&ks, DB0, IDX_V), expected(&[(b"k", 1)]));
+    assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
+}
+
+/// A document overwritten by a value that is not a document, or deleted,
+/// with no bracket open leaves its entries through its hook (ADR-0139 A1,
+/// D4's overwrite row): after a `SET` over one document and a `DEL` of
+/// another, both trees equal the model. A `SET` the arena refuses keeps the
+/// document and its entries; one a bracket covers leaves them through the
+/// diff, and runs no hook. The red: an overwrite that runs no hook, as
+/// before this row, which leaves the old document's entries behind.
+#[test]
+fn an_overwrite_or_a_death_with_no_bracket_runs_the_old_documents_hook() {
+    let arena = ArenaConfig { chunk_size: 64 << 10, max_resident: Some(256 << 10) };
+    let mut ks = Keyspace::new(StoreConfig { arena, ..Default::default() });
+    declare(&mut ks, DB0, IDX_V, "$.v");
+    declare(&mut ks, DB0, IDX_W, "$.w");
+    walk(&mut ks, BackfillBudget::default());
+    for (key, v) in [(&b"over"[..], 1), (b"gone", 2), (b"kept", 3), (b"covered", 4)] {
+        put(&mut ks, DB0, key, &format!(r#"{{"v":{v},"w":{v}}}"#));
+    }
+    let kept = image(&mut ks, b"kept");
+    let store = ks.db_mut(0);
+    let set = |s: &mut CellStore, key: &[u8], value: &[u8]| {
+        s.set(key, value, SetOptions::default(), T0).map(drop)
+    };
+    assert_eq!(set(store, b"over", b"plain"), Ok(()));
+    assert!(store.del(b"gone", T0), "the DEL ran");
+    let past_the_arena = vec![b'x'; 512 << 10];
+    assert_eq!(set(store, b"kept", &past_the_arena), Err(OpError::OutOfMemory));
+    let hooked = ks.idx_counters_total().cover_overwrite;
+    let covered = bracketed(&mut ks, DB0, &[b"covered"], |s| set(s, b"covered", b"plain"));
+    assert_eq!(covered, Ok(()));
+    assert_eq!(image(&mut ks, b"kept"), kept, "the refused SET left the document");
+    for id in [IDX_V, IDX_W] {
+        let want = expected(&[(b"kept", 3)]);
+        assert_eq!(tree(&ks, DB0, id), want, "{id:?} after the overwrite and the death");
+    }
+    assert_eq!(hooked, 1, "the SET's hook ran; the refused SET's did not");
+    let counters = ks.idx_counters_total();
+    assert_eq!(counters.cover_overwrite, 1, "the covered SET left its entries through the diff");
+    assert_eq!(counters.degraded_trips, 0, "no index degraded");
+}
+
+/// The flood boundary (ADR-0223 D5, I10): a document at 65,536 matches is
+/// admitted; a root `JSON.SET` to 65,537, and the general lane's publication
+/// of the same post-image (`json_replace`, the store's half of `ARRAPPEND`
+/// and `MERGE`), are refused `EntryFlood` at the admit. The document's bytes,
+/// its version and the tree are as before, and nothing degrades. The red: a
+/// post-image left to the commit-half, which floods there and degrades.
+#[test]
+fn a_post_image_over_the_cap_is_refused_at_its_admit() {
+    let mut ks = wide_fixture();
+    let cap = BRACKET_ENTRY_CAP as i64;
+    put(&mut ks, DB0, b"wide", &array_doc(0..cap));
+    let values: Vec<i64> = (0..cap).collect();
+    let model = expected_many(&[(b"wide", &values)]);
+    assert_eq!(tree(&ks, DB0, IDX_A), model, "exactly at the cap is admitted");
+    let before = image(&mut ks, b"wide");
+    let over = canonical(&array_doc(0..=cap));
+    let doc = CanonicalDoc::validate(&over).expect("canonical fixture");
+    let root_set = bracketed(&mut ks, DB0, &[b"wide"], |s| {
+        s.json_set(b"wide", &doc, JsonSetOptions::default(), T0).map(drop)
+    });
+    let replaced = bracketed(&mut ks, DB0, &[b"wide"], |s| s.json_replace(b"wide", &doc, T0));
+    let flood = Err(OpError::IndexMaintenance(IdxMaintRefusal::EntryFlood));
+    assert_eq!(root_set, flood, "a live flood is refused at its admit");
+    assert_eq!(replaced.map(drop), flood, "a live flood is refused at its admit");
+    assert_eq!(image(&mut ks, b"wide"), before, "the document is as before");
+    assert_eq!(tree(&ks, DB0, IDX_A), model, "the tree is as before");
+    assert_eq!(ks.idx_degraded(DB0, IDX_A), Some(false));
+    assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
+}
+
+/// The in-place lane at the cap (ADR-0223 D5): a same-width `NUMINCRBY` on
+/// a document at 65,536 entries could add one, so its admit declines and the
+/// probe answers `Unsupported` with no byte changed; the general lane's exact
+/// admit then publishes the post-image. Under the cap the lane patches in
+/// place, and the commit-half's evaluation leaves the tree equal to the model.
+#[test]
+fn the_in_place_lane_declines_at_the_cap_and_the_general_lane_decides() {
+    let mut ks = wide_fixture();
+    let cap = BRACKET_ENTRY_CAP as i64;
+    put(&mut ks, DB0, b"wide", &array_doc(0..cap));
+    put(&mut ks, DB0, b"narrow", &array_doc(0..4));
+    let first = compile(b"$.a[0]").expect("a path");
+    let incr = ApplyOp::NumIncrBy(Number::I64(1));
+    let before = image(&mut ks, b"wide");
+    let declined =
+        bracketed(&mut ks, DB0, &[b"wide"], |s| s.json_patch_scalar(b"wide", &first, &incr, T0));
+    assert!(matches!(declined, Ok(Some(ScalarPatch::Unsupported(_)))), "{declined:?}");
+    assert_eq!(image(&mut ks, b"wide"), before, "the declined probe changed no byte");
+    let mut values: Vec<i64> = (0..cap).collect();
+    values[0] = 1;
+    let post = canonical(&array_doc(values.iter().copied()));
+    let doc = CanonicalDoc::validate(&post).expect("canonical fixture");
+    let replaced = bracketed(&mut ks, DB0, &[b"wide"], |s| s.json_replace(b"wide", &doc, T0));
+    assert_eq!(replaced, Ok(true), "the general lane decides exactly");
+    let patched = bracketed(&mut ks, DB0, &[b"narrow"], |s| {
+        s.json_patch_scalar(b"narrow", &first, &incr, T0)
+    });
+    assert!(matches!(patched, Ok(Some(ScalarPatch::Number(_)))), "{patched:?}");
+    let rows: [(&[u8], &[i64]); 2] = [(b"wide", &values), (b"narrow", &[1, 1, 2, 3])];
+    assert_eq!(tree(&ks, DB0, IDX_A), expected_many(&rows));
+    assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
+}
+
+/// An admit whose record is not written (ADR-0223 D5, I8): a `JSON.SET`
+/// whose document arena refuses the image after its admit, and a `RENAME`
+/// whose record arena refuses the target's record after its move admit.
+/// Each stage is dropped at the commit-half, `staged_at_close` counts it, and
+/// the tree equals the model. A second admit of one key in a bracket discards
+/// the first's stage: one stage applies, not two. The red: a stage applied
+/// though its record was not written.
+#[test]
+fn a_stage_whose_record_is_not_written_applies_nothing() {
+    let arena = ArenaConfig { chunk_size: 64 << 10, max_resident: Some(256 << 10) };
+    let doc_arena = ArenaConfig { chunk_size: 64 << 10, max_resident: Some(64 << 10) };
+    let mut ks = Keyspace::new(StoreConfig { arena, doc_arena, ..Default::default() });
+    declare(&mut ks, DB0, IDX_V, "$.v");
+    walk(&mut ks, BackfillBudget::default());
+    put(&mut ks, DB0, b"k", r#"{"v":1}"#);
+    put(&mut ks, DB0, b"src", r#"{"v":7}"#);
+    // Two admits of one key: an image after an image, an in-place patch after it.
+    let v = compile(b"$.v").expect("a path");
+    let incr = ApplyOp::NumIncrBy(Number::I64(1));
+    let twice = bracketed(&mut ks, DB0, &[b"k"], |s| {
+        json_set(s, b"k", r#"{"v":2}"#)?;
+        json_set(s, b"k", r#"{"v":4}"#)?;
+        s.json_patch_scalar(b"k", &v, &incr, T0)
+    });
+    assert!(matches!(twice, Ok(Some(ScalarPatch::Number(_)))), "{twice:?}");
+    assert_eq!(ks.idx_counters_total().stages_discarded, 2, "a second admit discards the first");
+    assert_eq!(tree(&ks, DB0, IDX_V), expected(&[(b"k", 5), (b"src", 7)]));
+    let big = format!(r#"{{"v":9,"pad":"{}"}}"#, "x".repeat(96 << 10));
+    let refused = bracketed(&mut ks, DB0, &[b"k"], |s| json_set(s, b"k", &big));
+    assert_eq!(refused, Err(OpError::OutOfMemory), "the document arena refused the image");
+    let mut pads = 0u32;
+    while ks
+        .db_mut(0)
+        .set(format!("pad{pads:06}").as_bytes(), b"x", SetOptions::default(), T0)
+        .is_ok()
+    {
+        pads += 1;
+        assert!(pads < 1 << 20, "the record arena never filled");
+    }
+    let target: &[u8] = b"a-target-key-longer-than-any-pad-record-so-it-cannot-fit";
+    let moved = bracketed(&mut ks, DB0, &[b"src", target], |s| s.rename(b"src", target, T0));
+    assert_eq!(moved, Err(OpError::OutOfMemory), "the record arena refused the target");
+    let model = expected(&[(b"k", 5), (b"src", 7)]);
+    assert_eq!(tree(&ks, DB0, IDX_V), model, "an unpublished stage applies nothing");
+    let closed = ks.idx_counters_total().staged_at_close;
+    assert!(closed >= 3, "VACUOUS: {closed} stages reached the commit-half unpublished");
+    assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
+}
+
+/// The admit sits after every resolve (ADR-0223 D5, I8): a `RENAME` whose
+/// source has expired, onto a live target, and a `RENAME` of a key onto
+/// itself return before their write and make no admit. The expired source's
+/// entry leaves through its death; none lands under the target's ref. The
+/// red: the move admit made before the resolves.
+#[test]
+fn a_rename_that_returns_before_its_write_makes_no_admit() {
+    let mut ks = fixture();
+    let deadline = Nanos(T0.0 + 1_000_000_000);
+    let expiring = JsonSetOptions { expire: SetExpire::At(deadline), ..Default::default() };
+    let idoc = canonical(r#"{"v":1,"w":1}"#);
+    let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    let set = bracketed(&mut ks, DB0, &[b"src"], |s| s.json_set(b"src", &doc, expiring, T0));
+    set.expect("set");
+    put(&mut ks, DB0, b"dst", r#"{"v":2,"w":2}"#);
+    let later = Nanos(deadline.0 + 1_000_000_000);
+    let before = ks.idx_counters_total().admit_calls;
+    let moved = bracketed(&mut ks, DB0, &[b"src", b"dst"], |s| s.rename(b"src", b"dst", later));
+    assert_eq!(moved, Ok(false), "an expired source is no key");
+    let same = bracketed(&mut ks, DB0, &[b"dst"], |s| s.rename(b"dst", b"dst", later));
+    assert_eq!(same, Ok(true), "a rename onto itself");
+    let made = ks.idx_counters_total().admit_calls - before;
+    assert_eq!(made, 0, "no admit before the write's resolves");
+    assert_eq!(tree(&ks, DB0, IDX_V), expected(&[(b"dst", 2)]), "nothing of the dead source");
+    // Control: a rename that writes makes its admit, and the tree follows it.
+    let renamed = bracketed(&mut ks, DB0, &[b"dst", b"far"], |s| s.rename(b"dst", b"far", later));
+    assert_eq!(renamed, Ok(true));
+    assert_eq!(ks.idx_counters_total().admit_calls - before, 1, "the control's admit counted");
+    assert_eq!(tree(&ks, DB0, IDX_V), expected(&[(b"far", 2)]), "the move's stage applied");
+}
+
+/// Recovery never refuses (ADR-0223 D5's replay arm, I10): a replayed record
+/// whose post-image floods degrades every live index, and the record
+/// applies. With the replay dial off no bracket is open: the record applies
+/// and nothing is maintained or degraded.
+#[test]
+fn a_replayed_flood_degrades_every_live_index_and_the_record_applies() {
+    use inf_log::{DocLineage, RecordView};
+    let ns = NsId(16);
+    let anchor = WallAnchor { internal_ms: 0, unix_ms: 0 };
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let idoc = canonical(r#"{"v":1,"a":[1,2,3,4,5]}"#);
+    for dial in [Some(MaintMode::Strict), None] {
+        let config = StoreConfig { doc_max_path_matches: 4, ..StoreConfig::default() };
+        let mut ks = Keyspace::new(config);
+        let spec = inf_store::NsSpec {
+            id: ns,
+            name: b"ledger".to_vec(),
+            mode: inf_store::NsMode::Durable,
+            fsync: Some(inf_store::FsyncClass::Always),
+            policy: None,
+            maxmemory: None,
+            tier: None,
+        };
+        ks.ns_create(spec, &census).expect("create a durable namespace");
+        for (id, path) in [(IDX_V, "$.v"), (IDX_A, "$.a[*]")] {
+            let program = compile(path.as_bytes()).expect("valid path").as_bytes().to_vec();
+            let name = format!("idx-{}", id.0).into_bytes();
+            let (generation, key_type, state) =
+                (u64::from(id.0), IndexKeyType::I64, IndexState::Declared);
+            let spec = IndexSpec { id, generation, ns, name, program, key_type, state };
+            ks.idx_create(spec).expect("declare");
+        }
+        ks.idx_set_replay_maintenance(ns, dial);
+        let rec = RecordView::DocFull {
+            ns,
+            key: b"k",
+            lineage: DocLineage::FIRST,
+            version: 1,
+            idoc: &idoc,
+        };
+        inf_store::drive_record(&mut ks, &rec, T0, anchor, &mut NoSpill, u64::MAX)
+            .expect("recovery never refuses");
+        let store = ks.ns_store_mut(ns).expect("created");
+        assert_eq!(store.json_freeze(b"k", T0), Ok(Some(idoc.clone())), "the record applies");
+        for id in [IDX_V, IDX_A] {
+            let degraded = ks.idx_degraded(ns, id);
+            assert_eq!(degraded, Some(dial.is_some()), "{id:?} under the dial {dial:?}");
+        }
+        let trips = ks.idx_counters_total().degraded_trips;
+        assert_eq!(trips, if dial.is_some() { 2 } else { 0 }, "{dial:?}");
+    }
+}
+
+/// The trees of db 0's indexes `ids`: what they hold, chunks and pages.
+fn backing(ks: &Keyspace, ids: &[IndexId]) -> Vec<OrderedMapMemory> {
+    ids.iter().map(|&id| ks.idx_tree(DB0, id).expect("attached").memory()).collect()
+}
+
+/// An admit refused at any try of its reservation (ADR-0139 D5, I3): the
+/// allocator refuses the k-th chunk, page or head of a first write into an
+/// `I64` and a `Utf8` tree, swept over every k until the write is admitted.
+/// Each refusal answers `Reserve` with the document absent and every tree's
+/// chunks, pages and heads as before; the admitted write's tree equals the
+/// model. The red: a refusal that keeps what an earlier tree or pool took.
+#[test]
+fn a_refused_admit_gives_back_what_it_took_at_every_try() {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    declare(&mut ks, DB0, IDX_V, "$.v");
+    declare_typed(&mut ks, DB0, IDX_W, "$.s", IndexKeyType::Utf8);
+    walk(&mut ks, BackfillBudget::default());
+    let ids = [IDX_V, IDX_W];
+    let before = backing(&ks, &ids);
+    let json = r#"{"v":7,"s":"a string past a node's bytes"}"#;
+    let mut refused = 0u32;
+    for k in 1..=64u64 {
+        fault::arm(IDX_BACKING_REFUSE, FaultSpec::Nth(k));
+        let written = bracketed(&mut ks, DB0, &[b"k"], |s| json_set(s, b"k", json));
+        fault::disarm(IDX_BACKING_REFUSE);
+        match written {
+            Ok(()) => break,
+            Err(refusal) => {
+                let reserve = OpError::IndexMaintenance(IdxMaintRefusal::ReserveMemory);
+                assert_eq!(refusal, reserve, "try {k}");
+                assert_eq!(backing(&ks, &ids), before, "try {k}: what the admit took is back");
+                assert!(ks.db_mut(0).json_get(b"k", T0).expect("no type error").is_none());
+                refused += 1;
+            }
+        }
+    }
+    assert!(refused >= 4, "VACUOUS: {refused} tries refused, not one a pool of both trees");
+    assert_eq!(ks.idx_counters_total().reserve_refused, u64::from(refused));
+    assert_eq!(tree(&ks, DB0, IDX_V), expected(&[(b"k", 7)]));
+    assert_eq!(ks.idx_backing().reserve_short, 0, "the admitted write drew what it owned");
+}
+
+/// A write that inserts nothing is never refused for capacity (ADR-0139 D5,
+/// I6): with every allocation refused, a `DEL` and a `JSON.SET` that shrinks
+/// a document are admitted and the tree equals the model. The control: under
+/// the same refusal, a write whose inserts need a chunk is refused.
+#[test]
+fn a_write_that_inserts_nothing_is_never_refused_for_capacity() {
+    let mut ks = wide_fixture();
+    put(&mut ks, DB0, b"big", &array_doc(0..64));
+    put(&mut ks, DB0, b"small", &array_doc(0..4));
+    fault::arm(IDX_BACKING_REFUSE, FaultSpec::Always);
+    let grows = bracketed(&mut ks, DB0, &[b"new"], |s| json_set(s, b"new", &array_doc(0..512)));
+    let deleted = bracketed(&mut ks, DB0, &[b"big"], |s| s.del(b"big", T0));
+    let shrunk = bracketed(&mut ks, DB0, &[b"small"], |s| json_set(s, b"small", &array_doc(0..2)));
+    let fired = fault::fired(IDX_BACKING_REFUSE);
+    fault::disarm(IDX_BACKING_REFUSE);
+    let reserve = OpError::IndexMaintenance(IdxMaintRefusal::ReserveMemory);
+    assert_eq!(grows, Err(reserve), "the control: an insert that needs a chunk is refused");
+    assert!(fired > 0, "VACUOUS: no allocation was refused");
+    assert!(deleted, "the DEL ran");
+    assert_eq!(shrunk, Ok(()), "a shrinking write is admitted");
+    assert_eq!(tree(&ks, DB0, IDX_A), expected_many(&[(b"small", &[0, 1])]));
+    assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no index degraded");
+}
+
+/// A close keeps the chunk the next write needs and nothing more (ADR-0139
+/// D5's release, I3, falsifier 1's first suspect): over one-entry writes of
+/// new keys, every chunk a reservation took is a chunk the trees still hold,
+/// so no bracket takes a chunk and frees it, and no owned draw found nothing.
+#[test]
+fn one_entry_writes_take_a_chunk_only_as_the_tree_grows() {
+    let mut ks = fixture();
+    for i in 0..2_000i64 {
+        put(&mut ks, DB0, format!("k{i:05}").as_bytes(), &format!(r#"{{"v":{i},"w":{i}}}"#));
+    }
+    let held: u64 =
+        [IDX_V, IDX_W].iter().map(|&id| ks.idx_tree(DB0, id).expect("a tree").chunks()).sum();
+    let taken = ks.idx_counters_total().reserve_chunks;
+    assert!(taken > 0, "VACUOUS: no reservation took a chunk");
+    assert!(taken <= held, "{taken} chunks taken, {held} held: a bracket freed what it took");
+    assert_eq!(ks.idx_backing().reserve_short, 0, "an owned draw found nothing");
+}
