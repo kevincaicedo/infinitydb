@@ -115,6 +115,9 @@ pub(super) struct Conn {
     /// whoever queues a command for it, or moves its slot, wakes it by id.
     /// While clear, the pump owns the connection's execution order.
     pub(super) pump_parked: bool,
+    /// Whether PARSE holds the rest of a received buffer at the queue's
+    /// byte mark (ADR-0212 D7), to resume once the queue drains.
+    parse_hold: ParseHold,
     /// Remote-publish sequence (ADR-0101 D1): a subscribed connection's
     /// forwarded `PUBLISH` carries `(key, seq)` so the owner's fan leg
     /// back to this cell can pair the publisher's own frames with its
@@ -485,6 +488,22 @@ impl ConfirmStep<'_> {
 }
 
 /// What a `Peer` run-out found (ADR-0196 D2, A1.1).
+/// Where PARSE stands on a connection's received bytes (ADR-0212 D7). At
+/// the queue's byte mark PARSE takes no further command from a buffer: the
+/// rest stays in the parser's carry, complete frames and all, and is parsed
+/// once the queue drains to its low water, before any later buffer, so the
+/// queue holds at most the mark and the one frame completed below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParseHold {
+    /// Every complete frame received is parsed.
+    Running,
+    /// PARSE stopped at the byte mark: the carry may hold complete frames.
+    Held,
+    /// The queue drained to its low water: the key is on PARSE's resume
+    /// list, its carry parsed at the next take.
+    Due,
+}
+
 pub(super) enum RunOut {
     /// A take completed since the slot entered its `Peer` state: the
     /// parser ended and the selector is `Plane`.
@@ -501,6 +520,7 @@ impl Conn {
             queue: ConnQueue::default(),
             pump,
             pump_parked: false,
+            parse_hold: ParseHold::Running,
             publish_seq: 0,
             reserving: None,
             slot: Slot::admitted(link, parser),
@@ -751,6 +771,14 @@ impl Conn {
                 *recv = RecvArm::Disarmed;
                 Some(link.fd)
             }
+            // A receive that completed after its disarm found the queue at
+            // the mark again before RESPOND re-armed it: the re-arm waits.
+            SlotMut::Active { recv, .. }
+                if *recv == RecvArm::RearmDue && self.queue.at_high_water() =>
+            {
+                *recv = RecvArm::Disarmed;
+                None
+            }
             SlotMut::Active { .. }
             | SlotMut::Open { .. }
             | SlotMut::Ended { .. }
@@ -759,18 +787,18 @@ impl Conn {
         }
     }
 
-    /// A held command's bytes leave the queue's account (ADR-0212 D7); a
-    /// disarmed receive whose queue is now at both low waters re-arms at
-    /// RESPOND. The command returns for recycling.
+    /// A held command's bytes leave the queue's account (ADR-0212 D7); the
+    /// caller reads [`Conn::drained`]. The command returns for recycling.
     pub(super) fn release_held(&mut self, held: HeldCmd) -> OwnedCmd {
-        let cmd = self.queue.release(held);
-        self.rearm_if_low();
-        cmd
+        self.queue.release(held)
     }
 
-    /// A disarmed receive whose queue is at both low waters is due to
-    /// re-arm; RESPOND pushes it.
-    pub(super) fn rearm_if_low(&mut self) {
+    /// The queue's account fell, by a release or a pop: at both low waters
+    /// a disarmed receive is due to re-arm, RESPOND pushing it, and a parse
+    /// held at the byte mark is due to resume. Returns whether it became
+    /// due, once a hold: the caller puts the key on PARSE's resume list.
+    #[must_use = "a parse due to resume joins PARSE's resume list"]
+    pub(super) fn drained(&mut self) -> bool {
         let low = self.queue.at_low_water();
         if let SlotMut::Active { recv, .. } = self.slot.parts()
             && *recv == RecvArm::Disarmed
@@ -778,6 +806,27 @@ impl Conn {
         {
             *recv = RecvArm::RearmDue;
         }
+        if low && self.parse_hold == ParseHold::Held {
+            self.parse_hold = ParseHold::Due;
+            return true;
+        }
+        false
+    }
+
+    /// PARSE's reading at an entry's end: whether it held the rest of the
+    /// buffer at the byte mark. A resume due stays due until its take.
+    pub(super) fn parse_held(&mut self, held: bool) {
+        self.parse_hold = match (held, self.parse_hold) {
+            (_, ParseHold::Due) => ParseHold::Due,
+            (true, ParseHold::Running | ParseHold::Held) => ParseHold::Held,
+            (false, ParseHold::Running | ParseHold::Held) => ParseHold::Running,
+        };
+    }
+
+    /// PARSE takes a due resume off its list: the carry is parsed now.
+    pub(super) fn parse_resumed(&mut self) {
+        debug_assert_eq!(self.parse_hold, ParseHold::Due, "a resume runs for a due hold");
+        self.parse_hold = ParseHold::Running;
     }
 
     /// The pump to wake, clearing its park flag in the same step.
@@ -947,8 +996,11 @@ impl Conn {
             SlotMut::Active { .. } | SlotMut::Open { .. } | SlotMut::Closing { .. } => return None,
         };
         let ClosedBy::Peer { taken_at, .. } = by else { return None };
+        // A parse held at the byte mark keeps complete frames in the carry,
+        // and the empty queue made it due: its take comes first.
+        let held = self.parse_hold != ParseHold::Running;
         // Canary: the run-out's test reads false, so the parser never ends.
-        if inbox_takes == *taken_at || cfg!(inf_canary_draining_reader_never_ends) {
+        if inbox_takes == *taken_at || held || cfg!(inf_canary_draining_reader_never_ends) {
             return Some(RunOut::Wait);
         }
         end_reader(by);
@@ -967,6 +1019,7 @@ impl Conn {
             queue,
             pump: _,
             pump_parked,
+            parse_hold,
             publish_seq: _,
             // Open only while its pump runs the command, which `pump_parked`
             // reads.
@@ -1022,7 +1075,9 @@ impl Conn {
         } = link;
         let stalled = clock.now < clock.stall_end;
         let unoffered = !out.is_empty() && !*send_inflight;
-        if stalled || !*pump_parked || !queue.is_empty() || unoffered || unparsed {
+        // A held parse's carry is work the server owes, not the client.
+        let held = *parse_hold != ParseHold::Running;
+        if stalled || !*pump_parked || !queue.is_empty() || unoffered || unparsed || held {
             return Idleness::Serving { since_ms: *last_active_ms };
         }
         // Canary: idle since the clock alone, the stall's end ignored.

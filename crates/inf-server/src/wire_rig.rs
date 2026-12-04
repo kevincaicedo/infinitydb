@@ -41,6 +41,9 @@ struct Script {
     deliver: Vec<Delivery>,
     /// The receive arm the plane pushed for each descriptor, latest last.
     armed: Vec<(RawFd, CompletionToken)>,
+    /// Every receive arm (true) and disarm (false) the plane pushed, in
+    /// order.
+    recv_ops: Vec<(RawFd, bool)>,
     /// Sends pushed since the last reap.
     sends: Vec<(RawFd, BufferId, u32, CompletionToken)>,
     /// Every byte the plane sent, per descriptor.
@@ -87,7 +90,11 @@ impl BackendDriver for ScriptDriver {
     fn push(&mut self, op: IoOp) {
         let script = self.script.get_mut();
         match op {
-            IoOp::RecvArm { fd, token } => script.armed.push((fd, token)),
+            IoOp::RecvArm { fd, token } => {
+                script.armed.push((fd, token));
+                script.recv_ops.push((fd, true));
+            }
+            IoOp::RecvDisarm { fd } => script.recv_ops.push((fd, false)),
             IoOp::Send { fd, buf, len, token } => script.sends.push((fd, buf, len, token)),
             IoOp::Close { fd, token } => script.closes.push((fd, token)),
             _ => {}
@@ -412,6 +419,15 @@ impl Rig {
     pub(super) fn recv_arms(&self, cell: usize, fd: RawFd) -> usize {
         let script = self.cells[cell].reactor.driver().script.borrow();
         script.armed.iter().filter(|(armed, _)| *armed == fd).count()
+    }
+
+    /// Whether `fd`'s receive on `cell` is armed: the last arm or disarm
+    /// the plane pushed for it is an arm. The fixture still delivers to a
+    /// disarmed receive, as a receive in flight at the disarm completes.
+    pub(super) fn recv_armed(&self, cell: usize, fd: RawFd) -> bool {
+        let script = self.cells[cell].reactor.driver().script.borrow();
+        let last = script.recv_ops.iter().rev().find(|(op_fd, _)| *op_fd == fd);
+        last.is_some_and(|(_, armed)| *armed)
     }
 
     /// Every byte the plane sent on `fd`.

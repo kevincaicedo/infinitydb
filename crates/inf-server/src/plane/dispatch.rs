@@ -511,7 +511,9 @@ fn pop_or_quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let takes = shared.inbox_takes.get();
     let popped = shared.with_conn(key, |conn| {
         let next = conn.queue.pop_front();
-        conn.rearm_if_low();
+        if conn.drained() {
+            shared.parse_resumes.borrow_mut().push(key);
+        }
         match next {
             Some(Taken::Command(cmd)) => {
                 if let ConnSlot::Closing { .. } | ConnSlot::Draining { .. } = conn.slot() {
@@ -896,7 +898,14 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             // re-arms. Its flat buffer then recycles (waiters own their
             // inputs via `ApplyArgs`/reply slots — nothing borrows `cmd`
             // past this point).
-            if let Some(cmd) = shared.with_conn(key, |conn| conn.release_held(cmd)) {
+            let released = shared.with_conn(key, |conn| {
+                let cmd = conn.release_held(cmd);
+                if conn.drained() {
+                    shared.parse_resumes.borrow_mut().push(key);
+                }
+                cmd
+            });
+            if let Some(cmd) = released {
                 shared.recycle_cmd_buf(cmd.into_buf());
             }
         }

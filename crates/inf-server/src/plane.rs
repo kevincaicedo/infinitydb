@@ -690,6 +690,11 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// push it, so RESPOND pushes it for each key still `Flushing` `Open`.
     /// At most one entry a mark, so at most the occupied slots.
     mark_rearms: RefCell<Vec<ConnKey>>,
+    /// The connections whose parse PARSE held at the queue's byte mark and
+    /// whose queue has since drained to its low water (ADR-0212 D7): the
+    /// next take parses each one's carry before any received buffer. A key
+    /// joins once a hold, so at most the occupied slots.
+    parse_resumes: RefCell<Vec<ConnKey>>,
     /// Node control-thread handle (id allocation + catalog persistence).
     control: RefCell<Option<Arc<ControlHandle>>>,
     /// DDL pumps parked on catalog persistence (ADR-0015 D3).
@@ -1302,6 +1307,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 reader_waiters,
                 reader_waiting: Cell::new(0),
                 mark_rearms: RefCell::new(Vec::new()),
+                parse_resumes: RefCell::new(Vec::new()),
                 control: RefCell::new(None),
                 ddl_waiters,
                 ckpt_waiters,

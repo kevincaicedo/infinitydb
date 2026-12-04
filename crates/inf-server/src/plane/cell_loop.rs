@@ -33,14 +33,31 @@ enum ReplyRoute<'a> {
 }
 
 /// One entry's parse: the slot's sink, whether the pump owed the connection
-/// a reply when the entry began, and the entries the buffer queues.
+/// a reply when the entry began, the entries the buffer queues and the
+/// queue's account with them.
 struct ParseInto<'a> {
     sink: Sink<'a>,
     pump_busy: bool,
     deferred: Vec<Queued>,
+    /// The queue's account when the entry began, and each command it
+    /// deferred since (ADR-0212 D7).
+    queued_bytes: u64,
 }
 
 impl ParseInto<'_> {
+    /// Queues `cmd` behind the replies owed, charged to the entry's reading
+    /// of the queue's account.
+    fn defer(&mut self, cmd: OwnedCmd) {
+        self.queued_bytes += cmd.len_bytes();
+        self.deferred.push(Queued::Command(cmd));
+    }
+
+    /// Whether the queue, with what this entry deferred, is at its byte
+    /// mark: PARSE takes no further command from the buffer (ADR-0212 D7).
+    fn at_high_water(&self) -> bool {
+        QueueBytes::at_high_water(self.queued_bytes)
+    }
+
     /// The reply route, read by the three writes PARSE makes (an inline
     /// command, `-LOADING`, a protocol error): `Owed` while the pump owes
     /// the connection a reply or a command of this buffer deferred, else
@@ -65,11 +82,22 @@ impl ParseInto<'_> {
     }
 }
 
-/// What one buffer's parse did: its commands, and whether a `QUIT` or a
-/// protocol error stopped it (the slot is then marked).
+/// What one buffer's parse did: its commands, whether a `QUIT` or a
+/// protocol error stopped it (the slot is then marked), and whether the
+/// queue's byte mark held the rest of it in the parser's carry.
 struct BufferParsed {
     commands: u32,
     stop: bool,
+    held: bool,
+}
+
+/// What PARSE takes for a connection: a received buffer, or the carry of a
+/// parse held at the queue's byte mark, once the queue drained (ADR-0212
+/// D7).
+#[derive(Clone, Copy)]
+enum ParseEntry {
+    Received(BufferId, u32),
+    Resumed,
 }
 
 /// Whether a parsed command lets the buffer go on.
@@ -186,13 +214,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// `Peer`) parse it by one function, the rest release it (ADR-0196 D1,
     /// D2, A1.1). A closing or draining parser's inline replies render into
     /// a recycled buffer, discarded at the entry's end: the slot holds no
-    /// `out`. Returns the commands parsed.
+    /// `out`. A resumed entry parses the carry a parse held at the queue's
+    /// byte mark left (ADR-0212 D7). Returns the commands parsed.
     fn parse_entry(
         &self,
         cx: &mut LoopCx<'_>,
         key: ConnKey,
-        buf: BufferId,
-        len: u32,
+        entry: ParseEntry,
         staging: &mut Staging<'_>,
     ) -> u32 {
         // The parked pump to wake once the deferred commands are queued.
@@ -201,15 +229,23 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let (commands, draining) = {
             let mut conns = self.shared.conns.borrow_mut();
             let Some(conn) = conns.get_mut(key) else { return 0 };
+            if let ParseEntry::Resumed = entry {
+                conn.parse_resumed();
+            }
+            let queued_bytes = conn.queue.bytes();
             let make_sink = || ReplyStream::new(self.shared.take_reply_buf());
             let Some(target) = conn.parse_sink(&mut dropped_out, cx.now, make_sink) else {
                 return 0;
             };
             let ParseTarget { parser, cx: conn_cx, sink, pump_busy, draining } = target;
-            let mut into = ParseInto { sink, pump_busy, deferred: Vec::new() };
-            let data = &cx.pool.bytes(buf)[..len as usize];
+            let mut into = ParseInto { sink, pump_busy, deferred: Vec::new(), queued_bytes };
+            let data: &[u8] = match entry {
+                ParseEntry::Received(buf, len) => &cx.pool.bytes(buf)[..len as usize],
+                ParseEntry::Resumed => &[],
+            };
             let parsed = self.parse_buffer(key, parser, conn_cx, &mut into, data, staging);
             let ParseInto { deferred, .. } = into;
+            conn.parse_held(parsed.held);
             if parsed.stop && conn.mark(self.shared.step_at(key)) {
                 self.shared.mark_rearms.borrow_mut().push(key);
             }
@@ -235,7 +271,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         if let Some(out) = dropped_out {
             self.shared.recycle_reply_buf(out.into_vec());
         }
-        if draining {
+        if draining && let ParseEntry::Received(..) = entry {
             let node = &self.shared.node;
             node.closed_reader_entries.set(node.closed_reader_entries.get() + 1);
         }
@@ -249,7 +285,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// every parsing state runs (L13): inline commands execute into `out`,
     /// deferred ones queue behind the first that must defer, and a `QUIT`
     /// or a protocol error ends the buffer (Redis discards what follows
-    /// either).
+    /// either). At the queue's byte mark it takes no further command: the
+    /// rest stays in the parser's carry until the queue drains, so the
+    /// queue holds at most the mark and one frame (ADR-0212 D7).
     fn parse_buffer(
         &self,
         key: ConnKey,
@@ -260,9 +298,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         staging: &mut Staging<'_>,
     ) -> BufferParsed {
         let origin = ExecOrigin::Conn(key.slot, key.generation);
-        let mut parsed = BufferParsed { commands: 0, stop: false };
+        let mut parsed = BufferParsed { commands: 0, stop: false, held: false };
         let mut iter = parser.feed(data);
-        while let Some(next) = iter.next() {
+        loop {
+            // One compare a command; a deferral alone moves the reading.
+            if into.at_high_water() {
+                parsed.held = true;
+                break;
+            }
+            let Some(next) = iter.next() else { break };
             match next {
                 Parsed::Command(argv) | Parsed::Inline(argv) => {
                     parsed.commands += 1;
@@ -317,14 +361,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             );
             return Flow::Next;
         }
-        let (route, deferred) = into.route();
+        let (route, _) = into.route();
         let out = match route {
             ReplyRoute::Out(out) => out,
             ReplyRoute::Owed => {
-                deferred.push(Queued::Command(OwnedCmd::from_argv_into(
-                    argv,
-                    self.shared.take_cmd_buf(),
-                )));
+                into.defer(OwnedCmd::from_argv_into(argv, self.shared.take_cmd_buf()));
                 return Flow::Next;
             }
         };
@@ -335,8 +376,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             // Pump replies emit after the fast-path replies already in
             // `out` — flush so the staged batch keeps its pipeline position.
             staging.flush(&self.shared, origin, conn_cx, out);
-            deferred
-                .push(Queued::Command(OwnedCmd::from_argv_into(argv, self.shared.take_cmd_buf())));
+            into.defer(OwnedCmd::from_argv_into(argv, self.shared.take_cmd_buf()));
             return Flow::Next;
         }
         if staging.enabled && parse_stageable(meta, argv) {
@@ -1024,9 +1064,16 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             stage: &mut stage,
             bytes: &mut stage_bytes,
         };
+        // A parse held at the queue's byte mark whose queue has drained takes
+        // its carry before any buffer of this take (ADR-0212 D7).
+        let resumes = core::mem::take(&mut *self.shared.parse_resumes.borrow_mut());
+        for key in resumes {
+            let commands = self.parse_entry(cx, key, ParseEntry::Resumed, &mut staging);
+            cx.charge(GroupClass::Foreground, commands);
+        }
         let inbox = core::mem::take(&mut self.inbox);
         for (key, buf, len) in inbox {
-            let commands = self.parse_entry(cx, key, buf, len, &mut staging);
+            let commands = self.parse_entry(cx, key, ParseEntry::Received(buf, len), &mut staging);
             cx.pool.release(buf);
             cx.charge(GroupClass::Foreground, commands);
         }
