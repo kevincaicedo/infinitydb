@@ -680,8 +680,9 @@ impl CellStore {
         write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
         let RecordWrite { value, version, expire_at_ms, kind } = write;
-        #[cfg(all(feature = "doc", debug_assertions))]
-        if let (WriteKind::JsonDoc(admit), Some((addr, len))) = (&kind, existing)
+        #[cfg(feature = "doc")]
+        if cfg!(debug_assertions)
+            && let (WriteKind::JsonDoc(admit), Some((addr, len))) = (&kind, existing)
             && admit.is_unchanged()
         {
             let carried = RecordView::new(self.arena.bytes(addr, len)).value() == value;
