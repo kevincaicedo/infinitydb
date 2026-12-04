@@ -382,6 +382,19 @@ struct QueueBytes {
     bytes: u64,
 }
 
+impl QueueBytes {
+    /// Whether an account of `bytes` is at its high water (ADR-0212 D7):
+    /// the one reading of the mark, by the receive's disarm and by PARSE,
+    /// which takes no further command from a buffer there, so the queue
+    /// holds at most the mark and the one frame completed below it.
+    fn at_high_water(bytes: u64) -> bool {
+        // Canary: the mark is never read, so the count alone disarms the
+        // receive and PARSE queues whole buffers past the mark.
+        !cfg!(inf_canary_queue_bytes_unmarked)
+            && bytes >= crate::limits::CONN_QUEUE_BYTES_HIGH_WATER
+    }
+}
+
 /// An entry the pump took from its queue: a command it holds, or a reply.
 enum Taken {
     Command(HeldCmd),
@@ -450,8 +463,7 @@ impl ConnQueue {
 
     /// Whether a receive disarms: the count's high water or the bytes'.
     fn at_high_water(&self) -> bool {
-        self.entries.len() >= PENDING_HIGH_WATER
-            || self.bytes.bytes >= crate::limits::CONN_QUEUE_BYTES_HIGH_WATER
+        self.entries.len() >= PENDING_HIGH_WATER || QueueBytes::at_high_water(self.bytes.bytes)
     }
 
     /// Whether a disarmed receive re-arms: the count and the bytes each at

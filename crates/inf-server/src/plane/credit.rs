@@ -261,8 +261,11 @@ impl PlaneFabric {
         }
         let fits = pair.general == 0
             || pair.general.checked_add(charge.bytes).is_some_and(|sum| sum <= self.capacity);
-        // Canary: a data op stages with no room for its bytes.
-        if fits || cfg!(inf_canary_pair_uncharged) { Ok(()) } else { Err(Paced::Bytes) }
+        // Canaries: a data op stages with no room for its bytes, uncharged
+        // (`pair_uncharged`) or charged (`pair_fit_ignored`), so the pair's
+        // gauge passes its bound.
+        let planted = cfg!(inf_canary_pair_uncharged) || cfg!(inf_canary_pair_fit_ignored);
+        if fits || planted { Ok(()) } else { Err(Paced::Bytes) }
     }
 
     /// Sends `op` toward `to` and records its charge under its token, in

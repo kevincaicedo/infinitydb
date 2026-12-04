@@ -71,8 +71,9 @@ const STALL_STEPS_MAX: u64 = 64;
 const VALUE_MAX: usize = inf_store::MAX_VAL_LEN;
 /// A maximum publish's message, under the 16mb key with room for its channel.
 const MESSAGE_BYTES: usize = inf_wire::DEFAULT_MAX_BULK_BYTES - 1024;
-/// The queue client's small `SET`s after its maximum one: 1.5 MiB, past the mark.
-const SMALL_SETS: usize = 24;
+/// The queue client's small `SET`s after its maximum one: 3 MiB, past the mark, so a queue that
+/// takes them behind its held maximum frame passes the mark and one frame by some 2 MB.
+const SMALL_SETS: usize = 48;
 const SMALL_VALUE_BYTES: usize = 64 << 10;
 /// The pipelines each publishing cell sends, each of two publishes.
 const PUBLISHERS_PER_CELL: usize = 4;
