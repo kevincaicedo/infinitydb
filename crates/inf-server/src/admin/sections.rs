@@ -938,6 +938,8 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_prune_void:{}", idx.prune_void));
         push(text, &format!("idx_bracket_lost:{}", idx.bracket_lost));
         push(text, &format!("idx_window_refused:{}", idx.window_refused));
+        push(text, &format!("idx_reserve_chunks:{}", idx.reserve_chunks));
+        push(text, &format!("idx_reserve_refused:{}", idx.reserve_refused));
     }
     // The index trees' backing on this cell: counters of this boot, then two
     // gauges. A draw past its reservation and a tree freed in one step are
