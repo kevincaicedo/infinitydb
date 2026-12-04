@@ -14,6 +14,7 @@
 use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::time::Clock;
 use inf_server::BracketPlant;
+use inf_store::IdxCounters;
 
 use super::{
     BackfillReport, BackfillScenario, CellId, MiniClient, Node, Rc, SimDisk, SlotRouter,
@@ -83,8 +84,9 @@ impl Wire<'_> {
 
     /// One row over each protocol: `arm` before each write, `document` the
     /// write's value, `want` its reply. The write is refused, so cell 0's db
-    /// 0 is as before it; `engaged` reads, after each write, whether the
-    /// row's cause was the one that answered.
+    /// 0 is as before it; `engaged` reads, after each write and with cell
+    /// 0's index counters from before it, whether the row's cause was the
+    /// one that answered.
     fn refused(
         &mut self,
         node: &mut Node,
@@ -92,18 +94,19 @@ impl Wire<'_> {
         (row, want): (&str, &[u8]),
         document: &[u8],
         mut arm: impl FnMut(&mut Node),
-        mut engaged: impl FnMut(&Node) -> Option<String>,
+        mut engaged: impl FnMut(&Node, &IdxCounters) -> Option<String>,
     ) {
         for (proto, which) in PROTOCOLS.into_iter().enumerate() {
             let key = self.key(row, proto);
             let before = db0(node);
+            let counted = counters(node);
             arm(node);
             let Some(reply) = self.call(node, report, proto, &[b"JSON.SET", &key, b"$", document])
             else {
                 return;
             };
             judge(report, row, proto, &reply, want);
-            if let Some(clause) = engaged(node) {
+            if let Some(clause) = engaged(node, &counted) {
                 report.violations.push(format!("admit wire leg VACUOUS {row}: {which}: {clause}"));
             }
             if db0(node) != before {
@@ -152,6 +155,45 @@ fn fired_once(point: &'static str) -> Option<String> {
 /// The plant was taken by the row's write, or the clause that says not.
 fn plant_taken(node: &Node) -> Option<String> {
     node.plane(0).index_bracket_planted().then(|| "no write took the plant".to_owned())
+}
+
+/// Cell 0's index counters, over every store.
+fn counters(node: &Node) -> IdxCounters {
+    node.plane(0).keyspace().idx_counters_total()
+}
+
+/// How far a write moved cell 0's admits, `Reserve` refusals and window
+/// refusals, from `before`.
+fn moved(node: &Node, before: &IdxCounters) -> [u64; 3] {
+    let after = counters(node);
+    [
+        after.admit_calls.wrapping_sub(before.admit_calls),
+        after.reserve_refused.wrapping_sub(before.reserve_refused),
+        after.window_refused.wrapping_sub(before.window_refused),
+    ]
+}
+
+/// A flood's refusal, or the clause that says otherwise. Three causes answer
+/// `LimitReached(Index)`: a write whose admit ran (so no window refused its
+/// begin) and that counted no `Reserve` refusal was refused by the flood.
+fn flood_engaged(node: &Node, before: &IdxCounters) -> Option<String> {
+    let [admits, reserve, window] = moved(node, before);
+    (admits != 1 || reserve != 0 || window != 0).then(|| {
+        format!(
+            "admits {admits}, Reserve refusals {reserve}, window refusals {window}: not 1, 0, 0"
+        )
+    })
+}
+
+/// The stopped window's refusal, or the clause that says otherwise: its
+/// begin is refused, so the write counts one window refusal and no admit.
+fn stopped_engaged(node: &Node, before: &IdxCounters) -> Option<String> {
+    let [admits, reserve, window] = moved(node, before);
+    (admits != 0 || reserve != 0 || window != 1).then(|| {
+        format!(
+            "admits {admits}, Reserve refusals {reserve}, window refusals {window}: not 0, 0, 1"
+        )
+    })
 }
 
 /// The `INFO` counters the leg's refusals move, read on cell 0, in order:
@@ -219,14 +261,14 @@ fn reserve_rows(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillRepor
     let strings: Vec<String> = (0..entries).map(|n| format!("\"{n}\"")).collect();
     let flood = format!("{{\"t\":[{}]}}", strings.join(","));
     let row = ("entry-flood", LIMIT);
-    wire.refused(node, report, row, flood.as_bytes(), |_| {}, |_| None);
+    wire.refused(node, report, row, flood.as_bytes(), |_| {}, flood_engaged);
     let document = br#"{"t":["reserve"]}"#;
     for (row, want, point) in [
         ("reserve-memory", MEMORY, inf_store::fault::IDX_RESERVE_REFUSE),
         ("reserve-ids", LIMIT, inf_store::fault::IDX_HEAP_FULL),
     ] {
         let arm = |_: &mut Node| fault::arm(point, FaultSpec::Nth(1));
-        wire.refused(node, report, (row, want), document, arm, |_| fired_once(point));
+        wire.refused(node, report, (row, want), document, arm, |_, _| fired_once(point));
     }
 }
 
@@ -236,7 +278,8 @@ fn bracket_rows(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillRepor
     let document = br#"{"t":["bracket"]}"#;
     let unbracketed =
         |node: &mut Node| node.plane_mut(0).plant_index_bracket(BracketPlant::Unbracketed);
-    wire.refused(node, report, ("no-bracket", BRACKET), document, unbracketed, plant_taken);
+    let taken = |node: &Node, _: &IdxCounters| plant_taken(node);
+    wire.refused(node, report, ("no-bracket", BRACKET), document, unbracketed, taken);
     let lost_before = node.plane(0).keyspace().idx_counters_total().bracket_lost;
     node.plane_mut(0).plant_index_bracket(BracketPlant::TokenLost);
     let key = wire.key("lost", 0);
@@ -253,7 +296,7 @@ fn bracket_rows(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillRepor
         report.violations.push(format!("admit wire leg VACUOUS lost-bracket: {lost} lost, not 1"));
     }
     let document = br#"{"t":["stopped"]}"#;
-    wire.refused(node, report, ("stopped-window", LIMIT), document, |_| {}, |_| None);
+    wire.refused(node, report, ("stopped-window", LIMIT), document, |_| {}, stopped_engaged);
 }
 
 /// The rebuild's apply on cell 0 with both clients' writes queued, so both
