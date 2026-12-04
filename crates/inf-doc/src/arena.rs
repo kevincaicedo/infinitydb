@@ -487,14 +487,14 @@ impl ArenaDoc {
                 };
                 let result =
                     number_op(current_number, operand, matches!(op, ApplyOp::NumMultBy(_)))?;
-                if canonical_number_len(current_number) != canonical_number_len(result)
-                    || !number_ref_fits(current, result)
-                    || admit() == ScalarLane::Declined
-                {
+                let same_len = canonical_number_len(current_number) == canonical_number_len(result);
+                let Some(fit) = NumberFit::of(current, result).filter(|_| same_len) else {
+                    return Ok(ScalarPatch::Unsupported(Unapplied::new()));
+                };
+                if admit() == ScalarLane::Declined {
                     return Ok(ScalarPatch::Unsupported(Unapplied::new()));
                 }
-                let written = patch_number_ref(arena, &mut self.root, slot, current, result);
-                debug_assert!(written, "a fitting number is written in place");
+                fit.write(arena, &mut self.root, slot);
                 Ok(ScalarPatch::Number(result))
             }
             ApplyOp::Toggle => {
@@ -655,46 +655,44 @@ fn write_slot(arena: &mut Arena, root: &mut DocRef, slot: RefSlot, value: DocRef
     }
 }
 
-/// Whether `result` replaces `current` in its cell or slot as it stands: the
-/// decision [`patch_number_ref`] writes on.
-fn number_ref_fits(current: DocRef, result: Number) -> bool {
-    match (current.tag(), result) {
-        (RefTag::F64, Number::F64(_)) => true,
-        (RefTag::IntInline, Number::I64(value)) => DocRef::inline_int(value).is_some(),
-        (RefTag::IntHeap, Number::I64(value)) => DocRef::inline_int(value).is_none(),
-        _ => false,
-    }
+/// A number that replaces its current ref where it stands, and what the
+/// write puts there. Built only by [`NumberFit::of`], the accept test, and
+/// consumed by [`NumberFit::write`], which cannot fail: what is accepted is
+/// what is written.
+enum NumberFit {
+    /// The number's own cell (an `f64`, or an integer outside the inline
+    /// range that stays outside it) takes these bits; the ref is unchanged.
+    Cell { addr: ArenaAddr, bits: u64 },
+    /// The slot takes this inline integer ref.
+    Inline(DocRef),
 }
 
-fn patch_number_ref(
-    arena: &mut Arena,
-    root: &mut DocRef,
-    slot: RefSlot,
-    current: DocRef,
-    result: Number,
-) -> bool {
-    match (current.tag(), result) {
-        (RefTag::F64, Number::F64(value)) => {
-            arena
-                .bytes_mut(current.addr(), NUM_CELL)
-                .copy_from_slice(&value.to_bits().to_le_bytes());
-            true
-        }
-        (RefTag::IntInline, Number::I64(value)) => {
-            let Some(next) = DocRef::inline_int(value) else { return false };
-            write_slot(arena, root, slot, next);
-            true
-        }
-        (RefTag::IntHeap, Number::I64(value)) => {
-            if DocRef::inline_int(value).is_some() {
-                return false;
+impl NumberFit {
+    /// `None` when `result` needs another representation than `current`'s:
+    /// an inline integer that leaves the inline range, a heap integer that
+    /// enters it, or a change of kind.
+    fn of(current: DocRef, result: Number) -> Option<NumberFit> {
+        match (current.tag(), result) {
+            (RefTag::F64, Number::F64(value)) => {
+                Some(NumberFit::Cell { addr: current.addr(), bits: value.to_bits() })
             }
-            arena
-                .bytes_mut(current.addr(), NUM_CELL)
-                .copy_from_slice(&value.cast_unsigned().to_le_bytes());
-            true
+            (RefTag::IntInline, Number::I64(value)) => {
+                DocRef::inline_int(value).map(NumberFit::Inline)
+            }
+            (RefTag::IntHeap, Number::I64(value)) => DocRef::inline_int(value)
+                .is_none()
+                .then(|| NumberFit::Cell { addr: current.addr(), bits: value.cast_unsigned() }),
+            _ => None,
         }
-        _ => false,
+    }
+
+    fn write(self, arena: &mut Arena, root: &mut DocRef, slot: RefSlot) {
+        match self {
+            NumberFit::Cell { addr, bits } => {
+                arena.bytes_mut(addr, NUM_CELL).copy_from_slice(&bits.to_le_bytes());
+            }
+            NumberFit::Inline(next) => write_slot(arena, root, slot, next),
+        }
     }
 }
 
@@ -1144,5 +1142,56 @@ mod tests {
             assert!(locate_arr_ref(&arena, doc.root_ref(), index).is_none());
         }
         doc.free(&mut arena);
+    }
+
+    /// The document `{"n":<number>}` in `arena`, built from its text.
+    fn number_doc(arena: &mut Arena, number: &str) -> ArenaDoc {
+        let text = format!("{{\"n\":{number}}}");
+        let bytes = crate::JsonParser::new().parse(text.as_bytes()).unwrap();
+        ArenaDoc::from_tape(&TapeDoc::from_bytes(&bytes).unwrap(), arena).unwrap()
+    }
+
+    /// That document frozen: the oracle a patched document is compared with.
+    fn frozen(number: &str) -> Vec<u8> {
+        let mut arena = Arena::new(ArenaConfig::default());
+        number_doc(&mut arena, number).freeze(&arena).unwrap()
+    }
+
+    // An in-place number patch writes the number its reply carries, or
+    // nothing: at each edge of the inline integer range (the representation
+    // changes there, the canonical length does not) and for an f64 cell.
+    #[test]
+    fn an_in_place_number_patch_writes_what_it_answers_or_nothing() {
+        let program = crate::path::compile(b"$.n").unwrap();
+        let max = INLINE_INT_MAX;
+        let rows: [(&str, Number, Option<Number>); 5] = [
+            (&(max - 1).to_string(), Number::I64(1), Some(Number::I64(max))),
+            (&max.to_string(), Number::I64(1), None),
+            (&(max + 2).to_string(), Number::I64(-1), Some(Number::I64(max + 1))),
+            (&(max + 1).to_string(), Number::I64(-1), None),
+            ("1.5", Number::F64(0.25), Some(Number::F64(1.75))),
+        ];
+        for (start, by, written) in rows {
+            let mut arena = Arena::new(ArenaConfig::default());
+            let mut doc = number_doc(&mut arena, start);
+            let op = ApplyOp::NumIncrBy(by);
+            let patch = doc.patch_scalar(&mut arena, &program, &op, || ScalarLane::Open);
+            let after = doc.freeze(&arena).unwrap();
+            match (patch, written) {
+                (Ok(ScalarPatch::Number(answer)), Some(want)) => {
+                    assert_eq!(answer, want, "{start} + {by:?}");
+                    let want_text = match want {
+                        Number::I64(value) => value.to_string(),
+                        Number::F64(value) => value.to_string(),
+                    };
+                    assert_eq!(after, frozen(&want_text), "{start} + {by:?} wrote its answer");
+                }
+                (Ok(ScalarPatch::Unsupported(_)), None) => {
+                    assert_eq!(after, frozen(start), "{start} + {by:?} changed nothing");
+                }
+                (patch, _) => panic!("{start} + {by:?}: {patch:?}"),
+            }
+            doc.free(&mut arena);
+        }
     }
 }
