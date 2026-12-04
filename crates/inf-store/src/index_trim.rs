@@ -6,6 +6,7 @@
 //! passes through [`MarkedTree`], which keeps the mark, and whose drop counts
 //! what it frees at once: no site can do either uncounted.
 
+use core::num::NonZeroU32;
 use core::ops::Deref;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -180,10 +181,16 @@ impl MarkedTree {
 
     /// Owns what `ins` inserts can draw (ADR-0139 D5): its chunks are spares,
     /// which a trim would free, until the close.
-    pub(crate) fn reserve(&mut self, ins: u32) -> Result<u32, OrderedMapError> {
+    pub(crate) fn reserve(&mut self, ins: NonZeroU32) -> Result<u32, OrderedMapError> {
         let reserved = self.tree.reserve(ins);
         self.refresh();
         reserved
+    }
+
+    /// A held share no insert reaches any more; see [`IndexTree::relax`].
+    pub(crate) fn relax(&mut self) {
+        self.tree.relax();
+        self.refresh();
     }
 
     /// A refused admit's share goes back: the reservation is as it found it.
@@ -216,6 +223,12 @@ impl MarkedTree {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn plant_fault(&mut self) {
         self.tree.plant_fault();
+    }
+
+    /// See [`IndexTree::plant_heap_full`].
+    #[cfg(test)]
+    pub(crate) fn plant_heap_full(&mut self) {
+        self.tree.plant_heap_full();
     }
 
     /// Today's teardown, planted: a new tree in this one's place.

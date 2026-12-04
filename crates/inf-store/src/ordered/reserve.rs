@@ -2,6 +2,8 @@
 //! diff can draw, owned before the publication, drawn from while it is held,
 //! and given back at its close but for one chunk a pool the next write needs.
 
+use core::num::NonZeroU32;
+
 use super::{Internal, KeyScheme, Leaf, MAX_HEIGHT, NONE, OrderedMap, OrderedMapError};
 
 /// What a diff of `ins` inserts can draw from one tree.
@@ -85,12 +87,14 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// later admit of the same bracket calls it again with the bracket's new
     /// count, and only a shortfall is taken. Answers the chunks it took. A
     /// refusal returns every chunk, page and head this call took, and the
-    /// reservation is as it was.
+    /// reservation is as it was. A diff with no insert never calls it, so it
+    /// is never refused for capacity (I6): its arm is [`relax`](Self::relax).
     ///
     /// # Errors
     /// `NodeLimit` when the id space cannot hold the batch, `HeapFull` when no
     /// chunk is left to name, `NoMemory` when the allocator refuses.
-    pub fn reserve(&mut self, ins: u32) -> Result<u32, OrderedMapError> {
+    pub fn reserve(&mut self, ins: NonZeroU32) -> Result<u32, OrderedMapError> {
+        let ins = ins.get();
         // The batch itself can raise the height, so the limit charges each
         // insert its leaf and a full path at `MAX_HEIGHT` (D5's limits row).
         let ids = u64::from(ins) * (MAX_HEIGHT as u64 + 1);
@@ -127,6 +131,18 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             }
         }
         Ok(taken)
+    }
+
+    /// The bracket's inserts no longer reach this tree, since a later admit
+    /// discarded the stage that had them: the held need falls to nothing.
+    /// Nothing is acquired or given back, so nothing can refuse; an
+    /// [`undo`](Self::undo) restores the need. A tree that holds no share is
+    /// left as it is.
+    pub fn relax(&mut self) {
+        let before = self.chunk_counts();
+        let Some(held) = &mut self.reservation else { return };
+        held.last = Some(Last { need: held.need, before, heads: false });
+        held.need = Need::default();
     }
 
     /// The last admit's refusal: what its call to [`reserve`](Self::reserve)
@@ -316,7 +332,7 @@ mod tests {
             }
             ops.sort_unstable();
             let inserts = ops.iter().filter(|(_, insert)| *insert).count() as u32;
-            if inserts > 0 {
+            if let Some(inserts) = NonZeroU32::new(inserts) {
                 map.reserve(inserts).expect("the allocator grants every need here");
             }
             for &(id, insert) in &ops {
@@ -347,9 +363,10 @@ mod tests {
         let mut issuer = InstanceIssuer::new();
         let mut map: OrderedMap<VarKey, 8> = OrderedMap::new(issuer.mint());
         let empty = map.memory();
-        assert!(map.reserve(1).expect("granted") > 0, "an empty tree takes chunks");
+        assert!(map.reserve(NonZeroU32::MIN).expect("granted") > 0, "an empty tree takes chunks");
         let first = map.memory();
-        assert!(map.reserve(400).expect("granted") > 0, "VACUOUS: the second share took none");
+        let second = NonZeroU32::new(400).expect("nonzero");
+        assert!(map.reserve(second).expect("granted") > 0, "VACUOUS: the second share took none");
         map.undo();
         assert_eq!(map.memory(), first, "the second admit's share is back");
         let need = map.reservation.as_ref().map(|held| held.need);

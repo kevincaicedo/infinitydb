@@ -818,7 +818,7 @@ fn reservation_refusal_is_typed_and_mutates_nothing() {
     });
     let reached = fault::occurrences(inf_store::fault::IDX_RESERVE_REFUSE);
     fault::disarm(inf_store::fault::IDX_RESERVE_REFUSE);
-    let refusal = inf_store::IdxMaintRefusal::Reserve;
+    let refusal = inf_store::IdxMaintRefusal::ReserveMemory;
     assert_eq!(refused.map(drop), Err(inf_store::OpError::IndexMaintenance(refusal)));
     assert!(reached >= 4, "VACUOUS: the point was reached at {reached} tree(s), not four");
 

@@ -839,7 +839,7 @@ fn scratch_growth_failure_at_the_pre_half_is_a_typed_refusal() {
             break;
         }
         sites += 1;
-        assert_eq!(outcome.err(), Some(IdxMaintRefusal::Reserve), "site {nth}");
+        assert_eq!(outcome.err(), Some(IdxMaintRefusal::ReserveMemory), "site {nth}");
         ks.idx_bracket_exit(NS);
         assert_eq!(ks.idx_degraded(NS, IDX_V), Some(false), "a refusal degrades nothing");
         // Nothing changed and no bracket is left open: the next one opens.
@@ -926,7 +926,7 @@ fn a_key_that_reaches_no_funnel_needs_no_scratch_after_the_pre_half() {
     ks.idx_bracket_exit(NS);
     assert!(fault::fired(inf_store::fault::IDX_SCRATCH_REFUSE) > 0, "the plant is live");
     fault::disarm_all();
-    assert_eq!(refused.err(), Some(OpError::IndexMaintenance(IdxMaintRefusal::Reserve)));
+    assert_eq!(refused.err(), Some(OpError::IndexMaintenance(IdxMaintRefusal::ReserveMemory)));
     assert_eq!(ks.idx_degraded(NS, IDX_TAGS), Some(false), "a refusal degrades nothing");
     assert_eq!(tree_entries(&ks, IDX_TAGS), expected_tags(&[(key, &[1, 2, 3, 4, 5, 6, 7, 8])]));
     receipt::verified("idx_scratch_refuse", "scratch-owned-before-publish");

@@ -637,7 +637,7 @@ fn a_refused_admit_gives_back_what_it_took_at_every_try() {
         match written {
             Ok(()) => break,
             Err(refusal) => {
-                let reserve = OpError::IndexMaintenance(IdxMaintRefusal::Reserve);
+                let reserve = OpError::IndexMaintenance(IdxMaintRefusal::ReserveMemory);
                 assert_eq!(refusal, reserve, "try {k}");
                 assert_eq!(backing(&ks, &ids), before, "try {k}: what the admit took is back");
                 assert!(ks.db_mut(0).json_get(b"k", T0).expect("no type error").is_none());
@@ -666,7 +666,7 @@ fn a_write_that_inserts_nothing_is_never_refused_for_capacity() {
     let shrunk = bracketed(&mut ks, DB0, &[b"small"], |s| json_set(s, b"small", &array_doc(0..2)));
     let fired = fault::fired(IDX_BACKING_REFUSE);
     fault::disarm(IDX_BACKING_REFUSE);
-    let reserve = OpError::IndexMaintenance(IdxMaintRefusal::Reserve);
+    let reserve = OpError::IndexMaintenance(IdxMaintRefusal::ReserveMemory);
     assert_eq!(grows, Err(reserve), "the control: an insert that needs a chunk is refused");
     assert!(fired > 0, "VACUOUS: no allocation was refused");
     assert!(deleted, "the DEL ran");

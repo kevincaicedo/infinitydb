@@ -899,6 +899,14 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         self.len += 1;
     }
 
+    /// The heap names no chunk past those it holds, so a need its owned
+    /// blocks cannot cover is `HeapFull`: for the suites of the admit's
+    /// refusal by class (ADR-0139 A1.4).
+    #[cfg(test)]
+    pub fn plant_heap_full(&mut self) {
+        self.heap.geometry.chunks_max = self.heap.chunks();
+    }
+
     /// Whether the separator on the left of `path`'s leaf, where it reads a
     /// block, reads that of the leaf's first entry.
     fn names_first(&self, leaf_id: u32, path: &[(u32, u16); MAX_HEIGHT]) -> bool {

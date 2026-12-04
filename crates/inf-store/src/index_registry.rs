@@ -14,6 +14,8 @@
 //! reads a cached per-namespace flag recomputed here at DDL transitions
 //! (ADR-0072 D2), and everything else is DDL/MAINTAIN-rate work.
 
+use core::num::NonZeroU32;
+
 use inf_log::NsId;
 
 use crate::index_alias::AliasView;
@@ -300,6 +302,15 @@ impl IndexTree {
         }
     }
 
+    /// See [`OrderedMap::plant_heap_full`].
+    #[cfg(test)]
+    pub fn plant_heap_full(&mut self) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.plant_heap_full(),
+            TreeScheme::Var(map) => map.plant_heap_full(),
+        }
+    }
+
     /// Whether [`trim_step`](Self::trim_step) can free something.
     #[inline]
     pub fn trim_marked(&self, keep: u32) -> bool {
@@ -369,10 +380,18 @@ impl IndexTree {
     ///
     /// # Errors
     /// The tree's refusal; it is as it was.
-    pub fn reserve(&mut self, ins: u32) -> Result<u32, OrderedMapError> {
+    pub fn reserve(&mut self, ins: NonZeroU32) -> Result<u32, OrderedMapError> {
         match &mut self.0 {
             TreeScheme::Fixed8(map) => map.reserve(ins),
             TreeScheme::Var(map) => map.reserve(ins),
+        }
+    }
+
+    /// A held share no insert reaches any more; see [`OrderedMap::relax`].
+    pub fn relax(&mut self) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.relax(),
+            TreeScheme::Var(map) => map.relax(),
         }
     }
 

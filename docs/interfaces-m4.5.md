@@ -197,12 +197,13 @@ Status column tracks arrival.
   - a hash in the write set whose key is not is an alias: hooked, and
     counted (`idx_cover_alias`).
 - **Failure contract:** typed refusals at the pre-half or at a funnel's
-  admit (`IdxMaintRefusal::{Reserve, EntryFlood, NoBracket,
-  RebuildWindowWalking, RebuildWindowStopped}`; fault points
+  admit (`IdxMaintRefusal::{ReserveMemory, ReserveIds, EntryFlood,
+  NoBracket, RebuildWindowWalking, RebuildWindowStopped}`; fault points
   `idx_reserve_refuse` at the admit's reservation, `idx_scratch_refuse`),
   each answered before any
-  effect in its class (ADR-0172): `EntryFlood` as `ERR index limit
-  reached`, `Reserve` as `OOM index reservation refused`, `NoBracket` as
+  effect in its class (ADR-0172): `EntryFlood` and `ReserveIds` (a tree's
+  node ids or heap chunks cannot hold the need) as `ERR index limit
+  reached`, `ReserveMemory` as `OOM index reservation refused`, `NoBracket` as
   `ERR index bracket limit reached`, the window's two as `TRYAGAIN index
   capacity in use` and `ERR index limit reached`. `EntryFlood` covers the
   entry cap, the match cap and `BRACKET_KEY_BYTES_MAX` (32 MiB of encoded
