@@ -599,6 +599,24 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
     }
 }
 
+/// FABRIC-IN's end (ADR-0212 D7): each pair whose charges settled in the
+/// drain wakes one waiter of its FIFO, its head or its oldest, promoted, and
+/// the cell's request-bytes gauges read the pair accounts' sum.
+pub(super) fn wake_pairs<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+) {
+    let mut fabric = shared.fabric.borrow_mut();
+    fabric.wakes(|peer, wake| {
+        match wake {
+            PairWake::Head => shared.pair_heads.wake_one(peer),
+            PairWake::Promote => shared.credit_waiters.wake_one(peer),
+        };
+    });
+    let (request_bytes, request_bytes_max) = fabric.request_bytes();
+    shared.node.fabric_request_bytes.set(request_bytes);
+    shared.node.fabric_request_bytes_max.set(request_bytes_max);
+}
+
 /// Execute the staged applies: one record-line pass and one document-root
 /// pass over the whole batch (§7.3 + ADR-0044 — dependent misses overlap
 /// across the batch instead of serializing per op), then execution in

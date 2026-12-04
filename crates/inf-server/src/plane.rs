@@ -122,7 +122,8 @@ use dispatch::{
 };
 use fabric::{
     StagedApply, flush_apply_stage, flush_parse_stage, handle_fabric_op, parse_stageable,
-    stage_argv_block, stage_argv_block_argv, stage_or_handle, staged_outcome, wire_reply,
+    stage_argv_block, stage_argv_block_argv, stage_or_handle, staged_outcome, wake_pairs,
+    wire_reply,
 };
 #[cfg(feature = "doc")]
 pub use json_gather::parse_json_mget_leg;
