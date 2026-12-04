@@ -365,9 +365,9 @@ pub const FABRIC_CREDITS_PER_PEER_MAX: u32 = 1_536;
 
 /// Frames of `Fmax` one origin's general data ops toward one peer hold in
 /// bytes at most, `k` (ADR-0212 D7): a pair's account admits a general op
-/// while its bytes in flight and the op's encoded frame fit `k × Fmax`, or
-/// while it holds none. Unit: frames of [`frame_bytes_max`] per directed
-/// cell pair. Owner: the plane's `PairBytes`. Crossing: pacing; a send that
+/// while its general bytes in flight and the op's encoded frame fit
+/// `k × Fmax`, or while its general lane holds none. Unit: frames of
+/// [`frame_bytes_max`] per directed cell pair. Owner: the plane's `PairBytes`. Crossing: pacing; a send that
 /// does not fit waits, oldest first, where a send waits for a credit, and
 /// the client sees latency, never a refusal.
 pub const PAIR_BYTES_FRAMES: u64 = 2;

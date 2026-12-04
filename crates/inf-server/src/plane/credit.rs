@@ -18,9 +18,10 @@
 //! frame, [`PairCharge`], in the step that spends its data credit, and the
 //! charge returns when the op's first outcome drains at this cell. A general
 //! op fits while the pair's general bytes and its frame fit `k × Fmax`, or
-//! while the pair holds none, so every frame is attainable; sends that do
-//! not fit wait in the pair's FIFO, which grants its oldest waiter alone,
-//! so a later small frame never passes an older large one. A fan leg is
+//! while the pair's general lane holds none, a fan leg in flight or not,
+//! so every frame is attainable; sends that do not fit wait in the pair's
+//! FIFO, which grants its oldest waiter alone, so a later small frame never
+//! passes an older large one. A fan leg is
 //! charged to the pair's fan lane, one leg whatever its size, and never
 //! waits on bytes a general op holds: ADR-0192 D2's argument, for bytes.
 //!
@@ -248,7 +249,8 @@ impl PlaneFabric {
     /// The pair's FIFO and bytes for a general op (ADR-0212 D7): a fresh
     /// send stages only while no waiter is ahead of it, and a frame fits
     /// while the pair's general bytes and it fit `k × Fmax`, or while the
-    /// pair holds none, whatever the frame's size: a frame parsed before
+    /// pair's general lane holds none, whatever the frame's size and
+    /// whatever fan leg is in flight: a frame parsed before
     /// `proto-max-bulk-len` was lowered keeps its size and still goes out.
     fn admit_general(&self, turn: Turn<'_>, charge: &PairCharge) -> Result<(), Paced> {
         let pair = &self.pairs[usize::from(turn.to().0)];
@@ -413,7 +415,7 @@ impl PlaneFabric {
     /// pushes the parser limits: every pair's capacity becomes `k × Fmax`.
     /// A lowered bound shrinks it, never below `k` program frames, and
     /// refuses nothing: bytes already in flight past it drain, and a frame
-    /// waits until it fits or its pair holds none.
+    /// waits until it fits or its pair's general lane holds none.
     pub(super) fn set_frame_bound(&mut self, max_frame_bytes: usize) {
         self.capacity = pair_capacity(frame_bytes_max(max_frame_bytes));
     }
@@ -661,7 +663,7 @@ impl PairCharge {
 /// One directed pair's bytes in flight, as an origin, and its FIFO.
 struct PairBytes {
     /// General ops' charges: at most `k × Fmax`, or one frame of any size
-    /// staged while the pair held none.
+    /// staged while this lane held none.
     general: u64,
     /// The one fan leg's charge in flight, if any.
     fan: u64,

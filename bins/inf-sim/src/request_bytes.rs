@@ -23,9 +23,10 @@
 //! cell each step, until the window's reading.
 //!
 //! The oracles. F1: after every iteration, each directed pair's request bytes, both lanes, stand
-//! at most 3 × Fmax, Fmax computed here from the largest `proto-max-bulk-len` the run sets by the
-//! record's formula over `limits`; and every cell's queue high water at most its byte mark plus
-//! one frame. F4: a schedule ends when every client holds every reply and every subscriber every
+//! at most 3 × Fmax (ADR-0212 D7), Fmax computed here from `limits` at the largest
+//! `proto-max-bulk-len` the run sets: the larger of the parser's frame bound and the largest
+//! program frame, plus the codec's per-op overhead; and every cell's queue high water at most its
+//! byte mark plus one frame. F4: a schedule ends when every client holds every reply and every subscriber every
 //! message; cells that make no progress for [`QUIET_STEPS`] steps while any is owed are
 //! quiescent with a client that reads all it is sent still waiting: red, read at each end and at
 //! each wait for a schedule's frames to be parsed. Every reply that is an error is red.

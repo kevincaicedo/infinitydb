@@ -675,8 +675,8 @@ two cells wait for each other.
 of its data operations from the send to the drain of their reply. General
 traffic sends while those bytes and the new operation's fit two of the
 largest frame a cell sends (the parser's frame bound, never below the frame a
-move builds from a maximum value), or while it has none in flight, so any
-frame can go. A send that does not fit, or finds no credit, waits in that
+move builds from a maximum value), or while it has no general traffic in
+flight, whatever fan leg is, so any frame can go. A send that does not fit, or finds no credit, waits in that
 peer's queue, and the queue admits its oldest waiter alone: a later small
 frame never passes an older large one. The publish fan's one leg toward a
 peer is counted apart and never waits on bytes general traffic holds, so the
