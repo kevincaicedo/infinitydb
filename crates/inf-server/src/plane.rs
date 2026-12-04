@@ -113,7 +113,9 @@ use conn::{
     SelfFrames, Sink, SlotMut, SweepClock,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
-use credit::{FanLegs, FanReserve, Paced, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn};
+use credit::{
+    FanLegs, FanReserve, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
+};
 pub use credit::{MeshConfigRefused, checked_mesh_config};
 use dispatch::Drained;
 use dispatch::{
@@ -2104,7 +2106,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let token = fabric.next_token();
         // A general send: a refusal, the reserve's included, keeps the
         // socket local, as a peer without credit always did.
-        if fabric.stage_general(to, &PointOp::adopt_conn(token, fd), Turn::Fresh).is_err() {
+        if fabric.stage_general(Turn::Fresh(to), &PointOp::adopt_conn(token, fd)).is_err() {
             return false;
         }
         shared.adopt_acks.borrow_mut().push(token.0);

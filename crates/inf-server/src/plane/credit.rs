@@ -214,14 +214,10 @@ impl PlaneFabric {
     /// # Errors
     /// [`Paced`]: no credit beside the reserve, a waiter ahead, or no room
     /// for the frame's bytes. Nothing is staged or charged.
-    pub(super) fn stage_general(
-        &mut self,
-        to: CellId,
-        op: &PointOp<'_>,
-        turn: Turn,
-    ) -> Result<(), Paced> {
+    pub(super) fn stage_general(&mut self, turn: Turn<'_>, op: &PointOp<'_>) -> Result<(), Paced> {
+        let to = turn.to();
         self.keep_reserve(to)?;
-        self.admit_general(to, &op.charge, turn)?;
+        self.admit_general(turn, &op.charge)?;
         self.charge_and_send(to, &op.op, &op.charge, Lane::General)?;
         // A point op cost one credit, so the reserve is still free. This
         // reads it on a stage made at the floor; the unit test reads that
@@ -254,10 +250,11 @@ impl PlaneFabric {
     /// while the pair's general bytes and it fit `k × Fmax`, or while the
     /// pair holds none, whatever the frame's size: a frame parsed before
     /// `proto-max-bulk-len` was lowered keeps its size and still goes out.
-    fn admit_general(&self, to: CellId, charge: &PairCharge, turn: Turn) -> Result<(), Paced> {
-        let pair = &self.pairs[usize::from(to.0)];
+    fn admit_general(&self, turn: Turn<'_>, charge: &PairCharge) -> Result<(), Paced> {
+        let pair = &self.pairs[usize::from(turn.to().0)];
         // Canary: a fresh send passes the waiters ahead of it.
-        if turn == Turn::Fresh && pair.waiters > 0 && !cfg!(inf_canary_pair_fifo_bypassed) {
+        let fresh = matches!(turn, Turn::Fresh(_));
+        if fresh && pair.waiters > 0 && !cfg!(inf_canary_pair_fifo_bypassed) {
             return Err(Paced::Behind);
         }
         let fits = pair.general == 0
@@ -359,52 +356,57 @@ impl PlaneFabric {
         }
     }
 
-    /// A send refused at its turn takes a place in `to`'s FIFO: the head
-    /// when no waiter holds it, else behind. Returns whether it is the head.
-    pub(super) fn join(&mut self, to: CellId) -> bool {
+    /// A send refused at its turn takes a place in `to`'s FIFO: the head,
+    /// whose token it is given, when no waiter holds it; else behind, with
+    /// none.
+    pub(super) fn join(&mut self, to: CellId) -> Option<PairHead> {
         let pair = &mut self.pairs[usize::from(to.0)];
         pair.waiters += 1;
         if pair.head == Head::Free {
             pair.head = Head::Taken;
-            return true;
+            return Some(PairHead { to });
         }
-        false
+        None
     }
 
-    /// A waiter woken off `to`'s FIFO claims the head it was promoted to.
-    /// Returns whether it was: a wake with no promotion claims nothing.
-    pub(super) fn claim(&mut self, to: CellId) -> bool {
+    /// A waiter woken off `to`'s FIFO claims the head it was promoted to,
+    /// its token; a wake with no promotion claims nothing.
+    pub(super) fn claim(&mut self, to: CellId) -> Option<PairHead> {
         let pair = &mut self.pairs[usize::from(to.0)];
         if pair.head == Head::Promoted {
             pair.head = Head::Taken;
-            return true;
+            return Some(PairHead { to });
         }
-        false
+        None
     }
 
-    /// A waiter leaves `to`'s FIFO, staged, refused or dropped; the head's
-    /// leaving promotes the next. Returns whether the oldest waiter is to
-    /// be woken as the new head.
-    pub(super) fn leave(&mut self, to: CellId, head: bool) -> bool {
-        let pair = &mut self.pairs[usize::from(to.0)];
+    /// The head leaves its FIFO, staged, refused or dropped, giving its
+    /// token back; its leaving promotes the next. Returns whether the
+    /// oldest waiter is to be woken as the new head.
+    pub(super) fn leave_head(&mut self, head: PairHead) -> bool {
+        let pair = &mut self.pairs[usize::from(head.to.0)];
         debug_assert!(pair.waiters > 0, "a waiter leaves a FIFO it joined");
-        pair.waiters -= 1;
-        if !head {
-            // A promoted waiter dropped before its claim passes its wake on
-            // (the wait list's baton); with no waiter left to take it, the
-            // head is free again.
-            if pair.waiters == 0 && pair.head == Head::Promoted {
-                pair.head = Head::Free;
-            }
-            return false;
-        }
         debug_assert_eq!(pair.head, Head::Taken, "the head leaves the head it holds");
+        pair.waiters -= 1;
         pair.head = Head::Free;
         if pair.waiters == 0 {
             return false;
         }
         pair.head = Head::Promoted;
         true
+    }
+
+    /// A waiter behind the head leaves `to`'s FIFO, refused or dropped. A
+    /// promoted waiter dropped before its claim passes its wake on (the
+    /// wait list's baton); with no waiter left to take it, the head is free
+    /// again.
+    pub(super) fn leave_behind(&mut self, to: CellId) {
+        let pair = &mut self.pairs[usize::from(to.0)];
+        debug_assert!(pair.waiters > 0, "a waiter leaves a FIFO it joined");
+        pair.waiters -= 1;
+        if pair.waiters == 0 && pair.head == Head::Promoted {
+            pair.head = Head::Free;
+        }
     }
 
     /// Reads `Fmax` from the parser's frame bound, at the MAINTAIN that
@@ -467,7 +469,7 @@ impl PlaneFabric {
     /// falls back to the general path's wait.
     #[cfg(inf_canary_pair_fan_leg_general)]
     fn stage_leg(&mut self, to: CellId, op: &FanLegOp<'_>) -> Result<(), Paced> {
-        self.admit_general(to, &op.charge, Turn::Fresh)?;
+        self.admit_general(Turn::Fresh(to), &op.charge)?;
         self.charge_and_send(to, &op.op, &op.charge, Lane::General)
     }
 
@@ -693,13 +695,35 @@ struct InFlight {
     to: CellId,
 }
 
-/// A send's standing in its pair's FIFO.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Turn {
-    /// It has not waited: it stages only while no waiter is ahead.
-    Fresh,
-    /// It holds the FIFO's head.
-    Head,
+/// A send's pair and its standing in that pair's FIFO.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Turn<'h> {
+    /// It has not waited, toward this peer: it stages only while no waiter
+    /// is ahead.
+    Fresh(CellId),
+    /// It holds its pair's head, the token naming the pair.
+    Head(&'h PairHead),
+}
+
+impl Turn<'_> {
+    /// The peer the send goes to.
+    pub(super) fn to(self) -> CellId {
+        match self {
+            Turn::Fresh(to) => to,
+            Turn::Head(head) => head.to,
+        }
+    }
+}
+
+/// The head of one pair's FIFO, held (ADR-0212 D7): granted only by
+/// [`PlaneFabric::join`] on a FIFO whose head is free and by
+/// [`PlaneFabric::claim`] after a promotion, and given back by
+/// [`PlaneFabric::leave_head`]. Neither `Clone` nor `Copy`, and built only
+/// here, so a pair has one at a time, and a send that does not hold it
+/// stages as a fresh send, behind every waiter.
+#[derive(Debug)]
+pub(super) struct PairHead {
+    to: CellId,
 }
 
 /// Why a general send did not stage; nothing was staged or charged.
@@ -915,7 +939,7 @@ mod tests {
         let argv: [&[u8]; 3] = [b"SET", b"key", b"value"];
         let op = set_of(&mut plane, &argv);
         let frame = inf_fabric::encoded_len(&op.op) as u64;
-        assert_eq!(plane.stage_general(PEER, &op, Turn::Fresh), Ok(()));
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &op), Ok(()));
         assert_eq!(plane.request_bytes(), (frame, frame), "the pair charge is the frame");
         assert!(answer_all(&mut plane, &mut peer).is_empty(), "no waiter to wake");
         assert_eq!(plane.request_bytes(), (0, frame), "the drained reply settled it");
@@ -933,21 +957,21 @@ mod tests {
         let first: [&[u8]; 3] = [b"SET", b"b", &big];
         let small: [&[u8]; 3] = [b"SET", b"c", b"x"];
         let op = set_of(&mut plane, &first);
-        assert_eq!(plane.stage_general(PEER, &op, Turn::Fresh), Ok(()));
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &op), Ok(()));
         let waiter = set_of(&mut plane, &large);
-        assert_eq!(plane.stage_general(PEER, &waiter, Turn::Fresh), Err(Paced::Bytes));
-        assert!(plane.join(PEER), "the first waiter holds the head");
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &waiter), Err(Paced::Bytes));
+        let head = plane.join(PEER).expect("the first waiter holds the head");
         let later = set_of(&mut plane, &small);
         assert_eq!(
-            plane.stage_general(PEER, &later, Turn::Fresh),
+            plane.stage_general(Turn::Fresh(PEER), &later),
             Err(Paced::Behind),
             "a later frame that fits passed an older waiter"
         );
-        assert_eq!(plane.stage_general(PEER, &waiter, Turn::Head), Err(Paced::Bytes));
+        assert_eq!(plane.stage_general(Turn::Head(&head), &waiter), Err(Paced::Bytes));
         assert_eq!(answer_all(&mut plane, &mut peer), [super::PairWake::Head]);
-        assert_eq!(plane.stage_general(PEER, &waiter, Turn::Head), Ok(()));
-        assert!(!plane.leave(PEER, true), "no waiter behind the head");
-        assert_eq!(plane.stage_general(PEER, &later, Turn::Fresh), Ok(()));
+        assert_eq!(plane.stage_general(Turn::Head(&head), &waiter), Ok(()));
+        assert!(!plane.leave_head(head), "no waiter behind the head");
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &later), Ok(()));
         answer_all(&mut plane, &mut peer);
         // An empty pair admits one frame past its capacity, whatever its
         // size: a frame parsed before the bound was lowered still goes.
@@ -955,9 +979,9 @@ mod tests {
         let whole: [&[u8]; 3] = [b"SET", b"d", &past];
         let op = set_of(&mut plane, &whole);
         assert!(inf_fabric::encoded_len(&op.op) as u64 > plane.capacity);
-        assert_eq!(plane.stage_general(PEER, &op, Turn::Fresh), Ok(()));
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &op), Ok(()));
         let after = set_of(&mut plane, &small);
-        assert_eq!(plane.stage_general(PEER, &after, Turn::Fresh), Err(Paced::Bytes));
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &after), Err(Paced::Bytes));
     }
 
     /// The FIFO's promotion: the head's leaving wakes the oldest waiter
@@ -966,19 +990,52 @@ mod tests {
     #[test]
     fn the_heads_leaving_promotes_the_oldest_waiter() {
         let (mut plane, _reserve, _peer) = two_cells();
-        assert!(plane.join(PEER));
-        assert!(!plane.join(PEER), "the second waits behind the head");
-        assert!(!plane.claim(PEER), "nothing promoted yet");
-        assert!(plane.leave(PEER, true), "the head's leaving promotes the next");
-        assert!(plane.claim(PEER), "the promoted waiter claims the head");
-        assert!(!plane.leave(PEER, true), "the last waiter leaves no one to promote");
+        let head = plane.join(PEER).expect("the first waiter holds the head");
+        assert!(plane.join(PEER).is_none(), "the second waits behind the head");
+        assert!(plane.claim(PEER).is_none(), "nothing promoted yet");
+        assert!(plane.leave_head(head), "the head's leaving promotes the next");
+        let head = plane.claim(PEER).expect("the promoted waiter claims the head");
+        assert!(!plane.leave_head(head), "the last waiter leaves no one to promote");
         // A promoted waiter dropped before its claim, with no one behind:
         // the head is free for the next send that waits.
-        assert!(plane.join(PEER));
-        assert!(!plane.join(PEER));
-        assert!(plane.leave(PEER, true));
-        assert!(!plane.leave(PEER, false));
-        assert!(plane.join(PEER), "a stranded promotion would hold the head");
+        let head = plane.join(PEER).expect("a free head");
+        assert!(plane.join(PEER).is_none());
+        assert!(plane.leave_head(head));
+        plane.leave_behind(PEER);
+        assert!(plane.join(PEER).is_some(), "a stranded promotion would hold the head");
+    }
+
+    /// The head is a token (ADR-0212 D7, K19's class): a pair grants one at
+    /// a time, to the waiter `join` found the FIFO free for or `claim`
+    /// found promoted. A waiter granted none, or a waiter woken with no
+    /// promotion, stages only as a fresh send, behind every waiter, until
+    /// the head's leaving hands it the one token.
+    #[test]
+    fn a_head_is_claimed_only_by_the_waiter_its_token_was_granted_to() {
+        let (mut plane, _reserve, mut peer) = two_cells();
+        let big = vec![b'v'; 20 << 20];
+        let first: [&[u8]; 3] = [b"SET", b"a", &big];
+        let held: [&[u8]; 3] = [b"SET", b"b", &big[..16 << 20]];
+        let small: [&[u8]; 3] = [b"SET", b"c", b"x"];
+        let op = set_of(&mut plane, &first);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &op), Ok(()));
+        let older = set_of(&mut plane, &held);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &older), Err(Paced::Bytes));
+        let head = plane.join(PEER).expect("a free FIFO grants its head");
+        let behind = set_of(&mut plane, &small);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &behind), Err(Paced::Behind));
+        assert!(plane.join(PEER).is_none(), "a second waiter is granted no head");
+        assert!(plane.claim(PEER).is_none(), "a wake with no promotion claims no head");
+        // The waiter behind, woken before the head left, still holds no
+        // token: its only stage is a fresh one, which waits.
+        assert_eq!(answer_all(&mut plane, &mut peer), [super::PairWake::Head]);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &behind), Err(Paced::Behind));
+        assert_eq!(plane.stage_general(Turn::Head(&head), &older), Ok(()));
+        assert!(plane.leave_head(head), "the head's leaving promotes the waiter behind");
+        let next = plane.claim(PEER).expect("the promoted waiter is granted the token");
+        assert!(plane.claim(PEER).is_none(), "one token a pair");
+        assert_eq!(plane.stage_general(Turn::Head(&next), &behind), Ok(()));
+        assert!(!plane.leave_head(next));
     }
 
     /// A fan leg's bytes are the fan lane's (ADR-0212 D7, K16): with the
@@ -991,9 +1048,9 @@ mod tests {
         let first: [&[u8]; 3] = [b"SET", b"b", &big];
         let second: [&[u8]; 3] = [b"SET", b"a", &big[..13 << 20]];
         let op = set_of(&mut plane, &first);
-        assert_eq!(plane.stage_general(PEER, &op, Turn::Fresh), Ok(()));
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &op), Ok(()));
         let full = set_of(&mut plane, &second);
-        assert_eq!(plane.stage_general(PEER, &full, Turn::Fresh), Err(Paced::Bytes));
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &full), Err(Paced::Bytes));
         let refused = Cell::new(0);
         let mut legs = FanLegs::open(&mut reserve, &refused);
         let token = plane.next_token();
@@ -1054,11 +1111,11 @@ mod tests {
         ];
         for (stage, op) in ops.iter().enumerate() {
             let before = plane.fabric.credits(PEER);
-            assert_eq!(plane.stage_general(PEER, op, Turn::Fresh), Ok(()), "stage {stage}");
+            assert_eq!(plane.stage_general(Turn::Fresh(PEER), op), Ok(()), "stage {stage}");
             assert_eq!(plane.fabric.credits(PEER), before - 1, "stage {stage} costs one credit");
         }
         let fourth = apply(&mut plane);
-        assert_eq!(plane.stage_general(PEER, &fourth, Turn::Fresh), Err(Paced::NoCredit));
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &fourth), Err(Paced::NoCredit));
         let mut legs = FanLegs::open(&mut reserve, &refused);
         let op = leg(&mut plane);
         assert_eq!(plane.stage_fan_leg(&mut legs, PEER, &op), Ok(()));
@@ -1081,7 +1138,7 @@ mod tests {
         assert_eq!(plane.stage_fan_leg(&mut legs, PEER, &second), Err(FanLegRefused::NotAscending));
         assert_eq!(plane.fabric.credits(PEER), before, "a refused leg stages nothing");
         assert_eq!(refused.get(), 1, "the refusal is counted once");
-        assert_eq!(plane.stage_general(PEER, &second.into_general(), Turn::Fresh), Ok(()));
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &second.into_general()), Ok(()));
         assert_eq!(plane.fabric.credits(PEER), before - 1);
         settle(legs);
     }
@@ -1094,7 +1151,7 @@ mod tests {
         let refused = Cell::new(0);
         for _ in 0..3 {
             let op = apply(&mut plane);
-            assert_eq!(plane.stage_general(PEER, &op, Turn::Fresh), Ok(()));
+            assert_eq!(plane.stage_general(Turn::Fresh(PEER), &op), Ok(()));
         }
         let mut legs = FanLegs::open(&mut reserve, &refused);
         let op = leg(&mut plane);

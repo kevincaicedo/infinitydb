@@ -1169,21 +1169,6 @@ impl SendRefused {
 /// A send's reply waiter, or why there is none.
 pub(super) type Sent<'u> = Result<GateWait<'u, OwnedOutcome>, SendRefused>;
 
-/// Where one attempt stages: the peer, and the send's standing in that
-/// pair's FIFO (ADR-0212 D7).
-#[derive(Clone, Copy)]
-struct Toward {
-    to: CellId,
-    turn: Turn,
-}
-
-impl Toward {
-    /// A send that has not waited.
-    fn fresh(to: CellId) -> Toward {
-        Toward { to, turn: Turn::Fresh }
-    }
-}
-
 /// What one stage attempt did.
 enum Stage {
     Sent,
@@ -1226,18 +1211,18 @@ enum Staging<'s, 'a, 'r, 'u> {
 
 impl Staging<'_, '_, '_, '_> {
     /// Stages toward its peer, into `fabric`'s outbound pack, under `token`,
-    /// the key of this attempt's holder, at its turn in the pair's FIFO.
+    /// the key of this attempt's holder, at its turn in the pair's FIFO
+    /// (ADR-0212 D7): the head's only with the pair's head token.
     fn stage(
         &mut self,
         fabric: &RefCell<PlaneFabric>,
-        toward: Toward,
+        turn: Turn<'_>,
         token: FabricToken,
     ) -> Stage {
-        let Toward { to, turn } = toward;
         match self {
             Staging::Point(op) => {
                 op.stamp(token);
-                Stage::from(fabric.borrow_mut().stage_general(to, op, turn))
+                Stage::from(fabric.borrow_mut().stage_general(turn, op))
             }
             Staging::FanLeg { fan, cmd, first, legs } => {
                 // The point op is the likely stage. Unhinted, the fabric's
@@ -1246,10 +1231,10 @@ impl Staging<'_, '_, '_, '_> {
                 core::hint::cold_path();
                 let Some(op) = fan.op(token, *cmd) else { return Stage::TooWide };
                 let mut fabric = fabric.borrow_mut();
-                if core::mem::take(first) && fabric.stage_fan_leg(legs, to, &op).is_ok() {
+                if core::mem::take(first) && fabric.stage_fan_leg(legs, turn.to(), &op).is_ok() {
                     return Stage::Sent;
                 }
-                Stage::from(fabric.stage_general(to, &op.into_general(), turn))
+                Stage::from(fabric.stage_general(turn, &op.into_general()))
             }
         }
     }
@@ -1338,7 +1323,7 @@ fn attempt<'u>(
     gate: &'u RefCell<FabricGate<OwnedOutcome>>,
     fabric: &RefCell<PlaneFabric>,
     units: &'u GateUnits,
-    toward: Toward,
+    turn: Turn<'_>,
     hop: Hop,
     now: Nanos,
     stage: &mut Staging<'_, '_, '_, 'u>,
@@ -1352,7 +1337,7 @@ fn attempt<'u>(
             // every send, copied at each move from the reservation to the
             // holder's publish. Stopped here, an unwind names no value.
             let stops = StopOnUnwind;
-            let staged = stage.stage(fabric, toward, FabricToken(permit.key()));
+            let staged = stage.stage(fabric, turn, FabricToken(permit.key()));
             core::mem::forget(stops);
             match staged {
                 Stage::Sent => Attempt::Sent(register_hop(permit, gate, hop, now)),
@@ -1383,19 +1368,16 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     // the next waiter, so no exit strands the FIFO.
     let mut place: Option<PairWait<'u, O, F>> = None;
     loop {
-        let turn = if place.is_some() { Turn::Head } else { Turn::Fresh };
+        // The head's turn only with its token: a place behind the head has
+        // none until its promotion's claim hands it over.
+        let turn = match place.as_ref().and_then(|waiting| waiting.head.as_ref()) {
+            Some(head) => Turn::Head(head),
+            None => Turn::Fresh(to),
+        };
         // The attempt's answer ends with this statement: held across a park
         // below, its wait's bytes would be the task's at every suspension.
         let now = shared.now.get();
-        let full = match attempt(
-            &shared.gate,
-            &shared.fabric,
-            units,
-            Toward { to, turn },
-            hop,
-            now,
-            &mut stage,
-        ) {
+        let full = match attempt(&shared.gate, &shared.fabric, units, turn, hop, now, &mut stage) {
             Attempt::Sent(waiter) => return Ok(waiter),
             Attempt::TooWide => return Err(SendRefused::Reply(too_many_args_reply(proto))),
             Attempt::NoUnit => return Err(SendRefused::NoUnit),
@@ -1412,25 +1394,22 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
         // leaving promotes it, and then retries at once. The waits sit in
         // this loop, not in a future of their own, so the task's slot holds
         // one place and one wait.
-        let head = match place.as_ref().map(|waiting| waiting.head) {
-            Some(head) => head,
-            None => place.insert(PairWait::join(shared, to)).head,
+        let waiting = match place {
+            Some(ref mut waiting) => waiting,
+            None => place.insert(PairWait::join(shared, to)),
         };
-        if head {
+        if waiting.head.is_some() {
             shared.pair_heads.wait(to).await;
             continue;
         }
         // A wake with no promotion (a starved wait, derived never) waits
         // again; the promoted waiter claims the head in its first step.
-        loop {
+        waiting.head = Some(loop {
             shared.credit_waiters.wait(to).await;
-            if shared.fabric.borrow_mut().claim(to) {
-                break;
+            if let Some(head) = shared.fabric.borrow_mut().claim(to) {
+                break head;
             }
-        }
-        if let Some(waiting) = place.as_mut() {
-            waiting.head = true;
-        }
+        });
     }
 }
 
@@ -1440,11 +1419,13 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
 struct PairWait<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> {
     shared: &'u Rc<Shared<O, F>>,
     to: CellId,
-    head: bool,
+    /// The pair's head token, held from its grant to the drop.
+    head: Option<PairHead>,
 }
 
 impl<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> PairWait<'u, O, F> {
-    /// Joins `to`'s FIFO: its head when no waiter holds it, else behind.
+    /// Joins `to`'s FIFO: its head, with the token, when no waiter holds
+    /// it, else behind.
     fn join(shared: &'u Rc<Shared<O, F>>, to: CellId) -> PairWait<'u, O, F> {
         let head = shared.fabric.borrow_mut().join(to);
         PairWait { shared, to, head }
@@ -1453,7 +1434,17 @@ impl<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> PairWait<'u
 
 impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Drop for PairWait<'_, O, F> {
     fn drop(&mut self) {
-        if self.shared.fabric.borrow_mut().leave(self.to, self.head) {
+        let promoted = {
+            let mut fabric = self.shared.fabric.borrow_mut();
+            match self.head.take() {
+                Some(head) => fabric.leave_head(head),
+                None => {
+                    fabric.leave_behind(self.to);
+                    false
+                }
+            }
+        };
+        if promoted {
             self.shared.credit_waiters.wake_one(self.to);
         }
     }
@@ -1522,7 +1513,7 @@ pub(super) fn try_send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Clon
     let mut op = PointOp::apply(FabricToken(0), slot, cmd_byte(proto, db), args, program);
     let mut stage = Staging::Point(&mut op);
     let (hop, now) = (apply_hop(argv), shared.now.get());
-    match attempt(&shared.gate, &shared.fabric, units, Toward::fresh(to), hop, now, &mut stage) {
+    match attempt(&shared.gate, &shared.fabric, units, Turn::Fresh(to), hop, now, &mut stage) {
         Attempt::Sent(waiter) => SendNow::Sent(waiter),
         Attempt::TooWide => SendNow::Refused(too_many_args_reply(proto)),
         Attempt::Paced | Attempt::NoUnit | Attempt::Full => SendNow::NoCredit,
@@ -1657,7 +1648,7 @@ mod tests {
         let slot = SlotRouter::slot_of(b"");
         let mut op = PointOp::apply(FabricToken(0), slot, 2, ApplyArgs::EMPTY, true);
         let mut stage = Staging::Point(&mut op);
-        attempt(gate, fabric, units, Toward::fresh(PEER), Hop::Unrecorded, Nanos(0), &mut stage)
+        attempt(gate, fabric, units, Turn::Fresh(PEER), Hop::Unrecorded, Nanos(0), &mut stage)
     }
 
     /// Each op the peer reads was staged under a key of its own, the key
@@ -1706,7 +1697,7 @@ mod tests {
         let mut legs = FanLegs::open(&mut reserve, &refused);
         let mut leg = Staging::FanLeg { fan: &fan, cmd: 2, first: true, legs: &mut legs };
         let Attempt::Sent(wait) =
-            attempt(&gate, &fabric, &units, Toward::fresh(PEER), Hop::Recorded, Nanos(0), &mut leg)
+            attempt(&gate, &fabric, &units, Turn::Fresh(PEER), Hop::Recorded, Nanos(0), &mut leg)
         else {
             panic!("a fan leg did not stage on the fan's own credit")
         };
@@ -1720,7 +1711,7 @@ mod tests {
                 &gate,
                 &fabric,
                 &units,
-                Toward::fresh(PEER),
+                Turn::Fresh(PEER),
                 Hop::Recorded,
                 Nanos(0),
                 &mut again,
@@ -1758,7 +1749,7 @@ mod tests {
                 &gate,
                 &fabric,
                 &units,
-                Toward::fresh(PEER),
+                Turn::Fresh(PEER),
                 Hop::Recorded,
                 Nanos(0),
                 &mut stage,
@@ -1773,7 +1764,7 @@ mod tests {
                 &gate,
                 &fabric,
                 &units,
-                Toward::fresh(PEER),
+                Turn::Fresh(PEER),
                 Hop::Recorded,
                 Nanos(0),
                 &mut third,
