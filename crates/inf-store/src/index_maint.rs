@@ -6,10 +6,12 @@
 //!
 //! The bracket (ADR-0139 step table, ordering load-bearing): the write
 //! set and the participating set are noted, the pre-image is evaluated
-//! into per-store scratch and the `new` side's scratch is reserved → the
-//! mutation applies (and stages) → post-image evaluation → entry diff
-//! (deduplicated `(typed key, pk ref)` pairs) → tree ops. A bracket ends
-//! only in its commit-half; there is no abort.
+//! into per-store scratch and the `new` side's scratch is reserved → a
+//! document funnel's admit stages its post-image and makes each tree its
+//! inserts reach own what they can draw → the mutation applies (and stages)
+//! → entry diff (deduplicated `(typed key, pk ref)` pairs) → tree ops, drawn
+//! from what the trees own → the reservation closes. A bracket ends only in
+//! its commit-half; there is no abort.
 //!
 //! **Identity (ADR-0139 D2).** The pk ref is the store's keyed hash of
 //! the full key, so two keys can share one, and two such documents with
@@ -73,9 +75,9 @@ const WRITE_SET_LINEAR_MAX: usize = 64;
 /// to its refusal class and renders the reply (ADR-0172 D2).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum IdxMaintRefusal {
-    /// The plan-then-commit reservation found no headroom, or the
+    /// An admit's trees could not own what its inserts can draw, or the
     /// bracket's scratch could not grow (`idx_reserve_refuse`,
-    /// `idx_scratch_refuse`).
+    /// `idx_backing_refuse`, `idx_scratch_refuse`).
     Reserve,
     /// The pre-image's evaluation, or at the admit the post-image's or its
     /// bound, overflowed the entry, match or key-bytes caps.
@@ -220,6 +222,11 @@ pub struct IdxCounters {
     pub staged_at_close: u64,
     /// Stages a second admit of the same key discarded before its own.
     pub stages_discarded: u64,
+    /// Chunks the admits' reservations allocated (ADR-0139 D5): ≈ 0 a
+    /// bracket in steady state, since a close keeps the chunk a pool needs.
+    pub reserve_chunks: u64,
+    /// Admits refused `Reserve` at their trees' reservation.
+    pub reserve_refused: u64,
 }
 
 impl IdxCounters {
@@ -246,6 +253,8 @@ impl IdxCounters {
         self.admit_calls += other.admit_calls;
         self.staged_at_close += other.staged_at_close;
         self.stages_discarded += other.stages_discarded;
+        self.reserve_chunks += other.reserve_chunks;
+        self.reserve_refused += other.reserve_refused;
     }
 
     #[cfg(feature = "doc")]
@@ -286,7 +295,7 @@ mod imp {
     use crate::index_trim::{CellTrees, MarkedTree, StoreMarks};
     use crate::instance::InstanceIssuer;
     use crate::limits::BRACKET_KEY_BYTES_MAX;
-    use crate::ordered::PkRef;
+    use crate::ordered::{Keep, PkRef};
     use crate::record::MAX_KEY_LEN;
     use crate::store::{CellStore, CopyResult, OpError, record_at};
 
@@ -298,9 +307,6 @@ mod imp {
         pub(crate) generation: u64,
         key_type: IndexKeyType,
         program: PathProgram,
-        /// Precomputed: the program contains a `[*]` step, so its
-        /// worst-case entry count per document is the match cap, not 1.
-        has_wildcard: bool,
         pub(crate) tree: MarkedTree,
         /// The ADR-0072 D7.2 serving veto — cell-local, cleared only by
         /// rebuild. Not a lifecycle state: a fact beside it (ADR-0216 D5).
@@ -699,6 +705,9 @@ mod imp {
         /// radius of every degrade that names "the participating set".
         /// Complete at open (ADR-0139 D12).
         participating: u64,
+        /// Bit `ord` set ⇔ that index's tree holds the open bracket's
+        /// reservation (ADR-0139 D5), from its admit to the commit-half.
+        reserved: u64,
         open: bool,
         key_buf: IndexKeyBuf,
         death_bytes: Vec<u8>,
@@ -829,6 +838,35 @@ mod imp {
             (range.len(), range.iter().map(|e| usize::from(e.len)).sum())
         }
 
+        /// Adds to `ins`, per attach ordinal, the distinct entries of `slot`'s
+        /// image stage that its pre-image does not hold: the inserts its diff
+        /// can make. Both ranges are sorted in place by `(ordinal, key)`; the
+        /// commit-half sorts the whole sets again, and nothing reads a range's
+        /// order before it. A forgotten pre-image entry left the tree at its
+        /// death, so its key counts as an insert.
+        fn image_inserts(&mut self, slot: usize, ins: &mut [u32; INDEXES_PER_NODE_MAX]) {
+            let wk = self.write_keys[slot];
+            let MaintScratch { bytes, old, new, .. } = self;
+            let order = |e: &ScratchEntry| (e.ord & ORD_MASK, e.key_in(bytes));
+            let old = &mut old[wk.old_start as usize..wk.old_end as usize];
+            let new = &mut new[wk.new_start as usize..wk.new_end as usize];
+            old.sort_unstable_by(|a, b| order(a).cmp(&order(b)));
+            new.sort_unstable_by(|a, b| order(a).cmp(&order(b)));
+            let mut held = old.iter().filter(|e| e.ord & ORD_DEAD == 0).peekable();
+            let mut previous = None;
+            for entry in new.iter().filter(|e| e.ord & ORD_DEAD == 0) {
+                let at = order(entry);
+                if previous == Some(at) {
+                    continue;
+                }
+                previous = Some(at);
+                while held.next_if(|e| order(e) < at).is_some() {}
+                if held.peek().is_none_or(|e| order(e) != at) {
+                    ins[entry.ordinal()] += 1;
+                }
+            }
+        }
+
         /// Write-set membership by **full key**; the hash is only the
         /// prefilter (ADR-0139 D4).
         fn write_set_hit(&self, hash: u64, key: &[u8]) -> WriteSetHit {
@@ -908,6 +946,59 @@ mod imp {
             }
             shrink_past(&mut self.death_bytes, SCRATCH_RETAIN_BYTES);
             shrink_past(&mut self.death_entries, SCRATCH_RETAIN_ENTRIES);
+        }
+    }
+
+    /// One admit's reservation while its trees are taken (ADR-0139 D5, I3):
+    /// dropped unkept, every tree it reserved gives back this admit's share,
+    /// so a refusal returns what the admit took before its `Err` leaves.
+    struct Taking<'a> {
+        entries: &'a mut [AttachedIndex],
+        taken: u64,
+        /// Chunks the trees' shares allocated, a refused one's included.
+        chunks: u64,
+    }
+
+    impl Taking<'_> {
+        /// `ins` inserts' need on the tree at `ord`. The fault point refuses
+        /// once the tree's share is held, so a planted refusal gives back this
+        /// tree's share too.
+        fn reserve(&mut self, ord: usize, ins: u32) -> Result<(), IdxMaintRefusal> {
+            let tree = &mut self.entries[ord].tree;
+            let taken = tree.reserve(ins).map_err(|_| IdxMaintRefusal::Reserve)?;
+            self.taken |= 1 << ord;
+            self.chunks += u64::from(taken);
+            if ins > 0 && fault::fire(crate::fault::IDX_RESERVE_REFUSE) {
+                return Err(IdxMaintRefusal::Reserve);
+            }
+            Ok(())
+        }
+
+        /// The admit holds what it took: the mask of the trees it reserved.
+        fn keep(mut self) -> u64 {
+            core::mem::take(&mut self.taken)
+        }
+    }
+
+    impl Drop for Taking<'_> {
+        fn drop(&mut self) {
+            for (ord, entry) in self.entries.iter_mut().enumerate() {
+                if self.taken & (1 << ord) != 0 {
+                    entry.tree.undo();
+                }
+            }
+        }
+    }
+
+    /// Closes the reservation of every tree whose bit `reserved` sets.
+    fn close_trees(entries: &mut [AttachedIndex], reserved: u64, keep: Keep) {
+        if reserved == 0 {
+            return;
+        }
+        for (ord, entry) in entries.iter_mut().enumerate() {
+            if reserved & (1 << ord) != 0 {
+                entry.tree.close(keep);
+            }
         }
     }
 
@@ -1065,7 +1156,6 @@ mod imp {
             debug_assert!(self.entries.len() < INDEXES_PER_NODE_MAX);
             let program =
                 PathProgram::from_bytes(program_bytes).expect("registry validated the program");
-            let has_wildcard = program.steps().any(|s| matches!(s, PathStep::Wild));
             let marks = self.marks.get_or_insert_with(|| Rc::new(StoreMarks::new(trees)));
             let tree = IndexTree::new(key_type, issuer.mint());
             self.entries.push(AttachedIndex {
@@ -1073,7 +1163,6 @@ mod imp {
                 generation,
                 key_type,
                 program,
-                has_wildcard,
                 tree: MarkedTree::new(tree, self.entries.len(), marks),
                 degraded: false,
                 converged: false,
@@ -1407,6 +1496,9 @@ mod imp {
         }
 
         fn clear_scratch(&mut self) {
+            // Every exit but a published commit's: what the reservation took
+            // goes back whole (ADR-0139 D5's release).
+            self.close_reservation(Keep::Nothing);
             let scratch = &mut self.scratch;
             scratch.open = false;
             scratch.bytes.clear();
@@ -1525,27 +1617,6 @@ mod imp {
             grow(&mut scratch.bytes, scratch.old_key_bytes)
         }
 
-        /// The plan-then-commit reservation (ADR-0072 D7.1): arithmetic
-        /// headroom per participating tree, plus the
-        /// `idx_reserve_refuse` fault point. Failure ⇒ the mutation is
-        /// refused before anything changes.
-        fn reserve(&self, max_matches: u32) -> Result<(), IdxMaintRefusal> {
-            if fault::fire(crate::fault::IDX_RESERVE_REFUSE) {
-                return Err(IdxMaintRefusal::Reserve);
-            }
-            let per_key = self.scratch.write_keys.len().max(1) as u64;
-            for (ord, entry) in self.entries.iter().enumerate() {
-                if entry.degraded || self.scratch.prune_mask & (1 << ord) != 0 {
-                    continue;
-                }
-                let per_doc = if entry.has_wildcard { u64::from(max_matches) } else { 1 };
-                if !entry.tree.insert_headroom(per_doc.saturating_mul(per_key)) {
-                    return Err(IdxMaintRefusal::Reserve);
-                }
-            }
-            Ok(())
-        }
-
         /// Opens the bracket over the noted write set; a wide set is
         /// sorted by hash once so the per-death membership test is a
         /// binary search (a `DEL` of N keys was N² hash compares). The
@@ -1575,7 +1646,7 @@ mod imp {
         /// refusal, an unfinished alias walk or the planted
         /// `idx_apply_trip` lands in the degraded backstop, never in a
         /// wrong result (ADR-0072 D7.2).
-        fn apply(&mut self, mode: MaintMode, ctx: &AliasCtx<'_>, max_matches: u32) {
+        fn apply(&mut self, mode: MaintMode, ctx: &AliasCtx<'_>, max_matches: u32, keep: Keep) {
             debug_assert!(self.scratch.open, "apply without an open bracket");
             if fault::fire(crate::fault::IDX_APPLY_TRIP) {
                 self.degrade_participating();
@@ -1603,6 +1674,7 @@ mod imp {
                             debug_assert_eq!(entry.tree.len(), entry.tree.memory().entries);
                         }
                     }
+                    self.close_reservation(keep);
                 }
                 DiffEnd::WalkOver => {
                     self.store_counters.alias_walk_over += 1;
@@ -1711,7 +1783,8 @@ mod imp {
                 self.reset_slot(slot);
                 return Ok(InPlaceAdmit::Declined);
             }
-            self.settle(lane, slot, None, bound.map(|()| Stage::InPlace)).map(InPlaceAdmit::Open)
+            let reserved = bound.and_then(|()| self.reserve_trees());
+            self.settle(lane, slot, None, reserved.map(|()| Stage::InPlace)).map(InPlaceAdmit::Open)
         }
 
         /// `admit_move`: a rename moves the handle, not the image, so the
@@ -1814,7 +1887,8 @@ mod imp {
                 // In range: a phase holds at most `BRACKET_ENTRY_CAP` entries.
                 (wk.new_start, wk.new_end) = (start as u32, self.scratch.new.len() as u32);
                 wk.admit = AdmitState::Staged(Stage::Image);
-                self.hold_commit_bound()
+                self.hold_commit_bound()?;
+                self.reserve_trees()
             });
             if staged.is_err() {
                 // The stage was the last thing pushed: nothing of `old` or of
@@ -1855,7 +1929,7 @@ mod imp {
             let source = &mut write_keys[source_slot];
             (source.new_start, source.new_end) = (end, end);
             source.admit = AdmitState::Staged(Stage::Image);
-            let bound = self.hold_commit_bound();
+            let bound = self.hold_commit_bound().and_then(|()| self.reserve_trees());
             if bound.is_err() {
                 self.scratch.new.truncate(start);
                 self.scratch.new_key_bytes = key_bytes_mark;
@@ -1908,6 +1982,73 @@ mod imp {
             let mask = self.scratch.participating;
             let ords = self.entries.iter().enumerate();
             ords.filter(|(ord, e)| mask & (1 << ord) != 0 && e.key_type.fixed8()).count()
+        }
+
+        /// The trees' share of the admit (ADR-0139 D5): each participating
+        /// tree the bracket's inserts reach owns their need before the record
+        /// changes, the stages of earlier admits counted with this one's. A
+        /// tree no insert reaches reserves nothing and refuses nothing (I6).
+        /// Refused, every tree is as this admit found it (I3).
+        fn reserve_trees(&mut self) -> Result<(), IdxMaintRefusal> {
+            let ins = self.stage_inserts();
+            let (mask, held) = (self.scratch.participating, self.scratch.reserved);
+            let mut taking = Taking { entries: &mut self.entries, taken: 0, chunks: 0 };
+            let mut refused = None;
+            for (ord, &ins) in ins.iter().enumerate() {
+                let bit = 1 << ord;
+                // A held share is resized to the bracket's need, which a
+                // discarded stage left smaller: never refused.
+                if mask & bit == 0 || (ins == 0 && held & bit == 0) {
+                    continue;
+                }
+                if let Err(refusal) = taking.reserve(ord, ins) {
+                    refused = Some(refusal);
+                    break;
+                }
+            }
+            self.store_counters.reserve_chunks += taking.chunks;
+            match refused {
+                None => {
+                    self.scratch.reserved |= taking.keep();
+                    Ok(())
+                }
+                Some(refusal) => {
+                    drop(taking);
+                    self.store_counters.reserve_refused += 1;
+                    Err(refusal)
+                }
+            }
+        }
+
+        /// The inserts the commit-half's diff can make, per attach ordinal, over
+        /// the write set: an image stage's entries its key's pre-image lacks,
+        /// one a participating `Fixed8` tree for an in-place stage, and none
+        /// for a key that re-evaluates to `new ⊆ old`.
+        fn stage_inserts(&mut self) -> [u32; INDEXES_PER_NODE_MAX] {
+            let mut ins = [0u32; INDEXES_PER_NODE_MAX];
+            for slot in 0..self.scratch.write_keys.len() {
+                match self.scratch.write_keys[slot].admit {
+                    AdmitState::Staged(Stage::Image) | AdmitState::Published(Stage::Image) => {
+                        self.scratch.image_inserts(slot, &mut ins);
+                    }
+                    AdmitState::Staged(Stage::InPlace) | AdmitState::Published(Stage::InPlace) => {
+                        let mask = self.scratch.participating;
+                        for (ord, entry) in self.entries.iter().enumerate() {
+                            if mask & (1 << ord) != 0 && entry.key_type.fixed8() {
+                                ins[ord] += 1;
+                            }
+                        }
+                    }
+                    AdmitState::Unadmitted => {}
+                }
+            }
+            ins
+        }
+
+        /// The open bracket's reservation, closed on every tree that holds it.
+        fn close_reservation(&mut self, keep: Keep) {
+            close_trees(&mut self.entries, self.scratch.reserved, keep);
+            self.scratch.reserved = 0;
         }
 
         /// A second admit of a staged or published key discards the first
@@ -2044,13 +2185,26 @@ mod imp {
         limits: &EvalLimits,
     ) -> Result<u32, ()> {
         let collected = scratch.collect_death_keys(entry, hash, root, limits).is_ok();
-        let headroom_wanted = scratch.death_entries.len() as u64;
-        if !collected
-            || fault::fire(crate::fault::IDX_BACKFILL_TRIP)
-            || !entry.tree.insert_headroom(headroom_wanted)
-        {
+        if !collected || fault::fire(crate::fault::IDX_BACKFILL_TRIP) {
             return Err(());
         }
+        // In range: a document's entries are at most the bracket's entry cap.
+        let ins = scratch.death_entries.len() as u32;
+        // The walk's batch owns its need as an admit does (ADR-0139 D5); a
+        // refusal parks the build (ADR-0077 D7).
+        entry.tree.reserve(ins).map_err(drop)?;
+        let inserted = insert_walked(entry, scratch, hash);
+        entry.tree.close(Keep::Spare);
+        inserted
+    }
+
+    /// The walked document's sorted, deduplicated keys into the tree, drawing
+    /// what its reservation owns.
+    fn insert_walked(
+        entry: &mut AttachedIndex,
+        scratch: &MaintScratch,
+        hash: u64,
+    ) -> Result<u32, ()> {
         let key_of = |e: &ScratchEntry| e.key_in(&scratch.death_bytes);
         let pk_ref = PkRef::from_key_hash(hash);
         let mut fresh = 0u32;
@@ -2062,9 +2216,8 @@ mod imp {
                 continue;
             }
             previous = Some(e);
-            // Headroom counts node ids alone: an allocation refused
-            // (`NoMemory`) and a full heap (`HeapFull`) both reach here, and
-            // the caller degrades the index.
+            // Past the reservation, only a defect or a plant: the fallback's
+            // refusal degrades the index at the caller.
             if entry.tree.insert(key_of(e), pk_ref).map_err(|_| ())? {
                 fresh += 1;
             }
@@ -2454,8 +2607,7 @@ mod imp {
                 idx.collect(Phase::Old, hash, root, max_matches)?;
                 idx.scratch.write_keys[noted].old_end = idx.scratch.old.len() as u32;
             }
-            self.idx.reserve_new_side()?;
-            self.idx.reserve(max_matches)
+            self.idx.reserve_new_side()
         }
 
         /// The bracket commit-half (ADR-0223 step 6): a key whose admit was
@@ -2475,6 +2627,13 @@ mod imp {
             debug_assert!(opened, "the store's open mark is its own token's");
             let max_matches = self.cfg.doc_max_path_matches;
             self.idx.debug_assert_participation();
+            // A published stage's reservation keeps the chunk the next write
+            // needs; any other gives back all it took (ADR-0139 D5's release).
+            let published =
+                self.idx.scratch.write_keys.iter().any(|wk| {
+                    matches!(wk.admit, AdmitState::Published(Stage::Image | Stage::InPlace))
+                });
+            let keep = if published { Keep::Spare } else { Keep::Nothing };
             // The noted keys' bytes, lent out of the scratch for the walk: the
             // evaluation writes the scratch's entry sets and reads no key.
             let key_bytes = core::mem::take(&mut self.idx.scratch.write_key_bytes);
@@ -2522,7 +2681,7 @@ mod imp {
             }
             let hasher = self.cfg.hasher;
             let CellStore { arena, index, docs, idx, .. } = self;
-            idx.apply(mode, &AliasCtx { arena, index, docs, hasher }, max_matches);
+            idx.apply(mode, &AliasCtx { arena, index, docs, hasher }, max_matches, keep);
         }
 
         /// `prospect` for `key`'s publication of `idoc` (ADR-0223 D5): the

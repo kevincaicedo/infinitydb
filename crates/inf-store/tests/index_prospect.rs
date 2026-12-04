@@ -25,12 +25,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use inf_doc::PathProgram;
 use inf_doc::path::compile;
 use inf_doc::{ApplyOp, CanonicalDoc, JsonParser, Number, ScalarPatch};
+use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::time::Nanos;
+use inf_store::fault::IDX_BACKING_REFUSE;
 use inf_store::{
     ArenaConfig, BRACKET_ENTRY_CAP, BackfillBudget, BackfillPhase, CellStore, CopyResult,
     IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState,
-    JsonSetOptions, KeyHasher, Keyspace, MaintMode, NoSpill, NsId, OpError, OrderedCursor, PkRef,
-    RebuildRequest, SetExpire, SetOptions, StoreConfig, WallAnchor, index_key_encode,
+    JsonSetOptions, KeyHasher, Keyspace, MaintMode, NoSpill, NsId, OpError, OrderedCursor,
+    OrderedMapMemory, PkRef, RebuildRequest, SetExpire, SetOptions, StoreConfig, WallAnchor,
+    index_key_encode,
 };
 
 const DB0: NsId = NsId(0);
@@ -42,6 +45,10 @@ const IDX_A: IndexId = IndexId(4);
 const T0: Nanos = Nanos(1_000_000_000);
 
 fn declare(ks: &mut Keyspace, ns: NsId, id: IndexId, path: &str) {
+    declare_typed(ks, ns, id, path, IndexKeyType::I64);
+}
+
+fn declare_typed(ks: &mut Keyspace, ns: NsId, id: IndexId, path: &str, key_type: IndexKeyType) {
     let program = compile(path.as_bytes()).expect("valid path").as_bytes().to_vec();
     ks.idx_create(IndexSpec {
         id,
@@ -49,7 +56,7 @@ fn declare(ks: &mut Keyspace, ns: NsId, id: IndexId, path: &str) {
         ns,
         name: format!("idx-{}", id.0).into_bytes(),
         program,
-        key_type: IndexKeyType::I64,
+        key_type,
         state: IndexState::Declared,
     })
     .expect("declare");
@@ -600,4 +607,88 @@ fn a_replayed_flood_degrades_every_live_index_and_the_record_applies() {
         let trips = ks.idx_counters_total().degraded_trips;
         assert_eq!(trips, if dial.is_some() { 2 } else { 0 }, "{dial:?}");
     }
+}
+
+/// The trees of db 0's indexes `ids`: what they hold, chunks and pages.
+fn backing(ks: &Keyspace, ids: &[IndexId]) -> Vec<OrderedMapMemory> {
+    ids.iter().map(|&id| ks.idx_tree(DB0, id).expect("attached").memory()).collect()
+}
+
+/// An admit refused at any try of its reservation (ADR-0139 D5, I3): the
+/// allocator refuses the k-th chunk, page or head of a first write into an
+/// `I64` and a `Utf8` tree, swept over every k until the write is admitted.
+/// Each refusal answers `Reserve` with the document absent and every tree's
+/// chunks, pages and heads as before; the admitted write's tree equals the
+/// model. The red: a refusal that keeps what an earlier tree or pool took.
+#[test]
+fn a_refused_admit_gives_back_what_it_took_at_every_try() {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    declare(&mut ks, DB0, IDX_V, "$.v");
+    declare_typed(&mut ks, DB0, IDX_W, "$.s", IndexKeyType::Utf8);
+    walk(&mut ks, BackfillBudget::default());
+    let ids = [IDX_V, IDX_W];
+    let before = backing(&ks, &ids);
+    let json = r#"{"v":7,"s":"a string past a node's bytes"}"#;
+    let mut refused = 0u32;
+    for k in 1..=64u64 {
+        fault::arm(IDX_BACKING_REFUSE, FaultSpec::Nth(k));
+        let written = bracketed(&mut ks, DB0, &[b"k"], |s| json_set(s, b"k", json));
+        fault::disarm(IDX_BACKING_REFUSE);
+        match written {
+            Ok(()) => break,
+            Err(refusal) => {
+                let reserve = OpError::IndexMaintenance(IdxMaintRefusal::Reserve);
+                assert_eq!(refusal, reserve, "try {k}");
+                assert_eq!(backing(&ks, &ids), before, "try {k}: what the admit took is back");
+                assert!(ks.db_mut(0).json_get(b"k", T0).expect("no type error").is_none());
+                refused += 1;
+            }
+        }
+    }
+    assert!(refused >= 4, "VACUOUS: {refused} tries refused, not one a pool of both trees");
+    assert_eq!(ks.idx_counters_total().reserve_refused, u64::from(refused));
+    assert_eq!(tree(&ks, DB0, IDX_V), expected(&[(b"k", 7)]));
+    assert_eq!(ks.idx_backing().reserve_short, 0, "the admitted write drew what it owned");
+}
+
+/// A write that inserts nothing is never refused for capacity (ADR-0139 D5,
+/// I6): with every allocation refused, a `DEL` and a `JSON.SET` that shrinks
+/// a document are admitted and the tree equals the model. The control: under
+/// the same refusal, a write whose inserts need a chunk is refused.
+#[test]
+fn a_write_that_inserts_nothing_is_never_refused_for_capacity() {
+    let mut ks = wide_fixture();
+    put(&mut ks, DB0, b"big", &array_doc(0..64));
+    put(&mut ks, DB0, b"small", &array_doc(0..4));
+    fault::arm(IDX_BACKING_REFUSE, FaultSpec::Always);
+    let grows = bracketed(&mut ks, DB0, &[b"new"], |s| json_set(s, b"new", &array_doc(0..512)));
+    let deleted = bracketed(&mut ks, DB0, &[b"big"], |s| s.del(b"big", T0));
+    let shrunk = bracketed(&mut ks, DB0, &[b"small"], |s| json_set(s, b"small", &array_doc(0..2)));
+    let fired = fault::fired(IDX_BACKING_REFUSE);
+    fault::disarm(IDX_BACKING_REFUSE);
+    let reserve = OpError::IndexMaintenance(IdxMaintRefusal::Reserve);
+    assert_eq!(grows, Err(reserve), "the control: an insert that needs a chunk is refused");
+    assert!(fired > 0, "VACUOUS: no allocation was refused");
+    assert!(deleted, "the DEL ran");
+    assert_eq!(shrunk, Ok(()), "a shrinking write is admitted");
+    assert_eq!(tree(&ks, DB0, IDX_A), expected_many(&[(b"small", &[0, 1])]));
+    assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no index degraded");
+}
+
+/// A close keeps the chunk the next write needs and nothing more (ADR-0139
+/// D5's release, I3, falsifier 1's first suspect): over one-entry writes of
+/// new keys, every chunk a reservation took is a chunk the trees still hold,
+/// so no bracket takes a chunk and frees it, and no owned draw found nothing.
+#[test]
+fn one_entry_writes_take_a_chunk_only_as_the_tree_grows() {
+    let mut ks = fixture();
+    for i in 0..2_000i64 {
+        put(&mut ks, DB0, format!("k{i:05}").as_bytes(), &format!(r#"{{"v":{i},"w":{i}}}"#));
+    }
+    let held: u64 =
+        [IDX_V, IDX_W].iter().map(|&id| ks.idx_tree(DB0, id).expect("a tree").chunks()).sum();
+    let taken = ks.idx_counters_total().reserve_chunks;
+    assert!(taken > 0, "VACUOUS: no reservation took a chunk");
+    assert!(taken <= held, "{taken} chunks taken, {held} held: a bracket freed what it took");
+    assert_eq!(ks.idx_backing().reserve_short, 0, "an owned draw found nothing");
 }

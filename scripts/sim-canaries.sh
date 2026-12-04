@@ -1989,6 +1989,13 @@ ordered_rows=(
   # as a command's and refuses past the ceiling, and a delta the log holds
   # fails at boot.
   "inf_canary_replay_meter_refuses crate-test inf-store test:doc_durability a_delta_whose_walk_passes_the_ceiling_replays TooManyEntries"
+  # ADR-0139 D5: a refused admit gives back every chunk its trees took.
+  # Planted, a close keeps what it took, and the refused write leaves chunks.
+  "inf_canary_reserve_kept crate-test inf-store test:index_maint_storm reservation_refusal_is_typed_and_mutates_nothing chunks kept"
+  # ADR-0139 D5: the need's internal term covers a split of every node on the
+  # path and a new root. Planted, it charges the height alone, and a one-insert
+  # diff on a full right edge draws past its need.
+  "inf_canary_reserve_uncharged crate-test inf-store lib the_need_covers_every_batch_on_a_full_right_edge internals drawn"
   # A general send keeps one credit free for the publish fan (ADR-0192 D2), so an origin parks
   # at most 7 applies at a peer of 8 credits. Planted, the guard is gone and all 8 arrive.
   "inf_canary_reserve_unguarded m0-capacity applies-high-water --close-leg small-credit"
@@ -2138,6 +2145,9 @@ ordered_rows=(
   # turn. Planted, it waits for the release in a loop, so a held control
   # thread holds the cell past its stop deadline.
   "inf_canary_stop_waits_worker crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_NO_EXIT:"
+  # ADR-0139 A1.2: the need charges a heap block an insert. Planted, it
+  # charges none, and a long key's insert draws past its need.
+  "inf_canary_suffix_uncharged crate-test inf-store lib the_need_covers_every_batch_on_a_full_right_edge blocks drawn"
   # A failed barrier of the shard's directory over a MANIFEST's rename is followed by a new
   # staging, rename and barrier (ADR-0221 D4). Planted, it is believed: the commit frees
   # what the old MANIFEST names over a rename no barrier covered.

@@ -21,7 +21,7 @@ use crate::index_key::{INDEX_KEY_ENCODING_VERSION, IndexKeyType};
 use crate::instance::InstanceStamp;
 use crate::ns::valid_ns_name;
 use crate::ordered::{
-    AppendError, Fixed8, OrderedCursor, OrderedMap, OrderedMapBacking, OrderedMapError,
+    AppendError, Fixed8, Keep, OrderedCursor, OrderedMap, OrderedMapBacking, OrderedMapError,
     OrderedMapInvalid, OrderedMapMemory, PkRef, VarKey,
 };
 
@@ -365,13 +365,30 @@ impl IndexTree {
         }
     }
 
-    /// Whether `additional` inserts are guaranteed inside the tree's
-    /// structural limits — the S04 reservation's arithmetic headroom
-    /// check (ADR-0139 D5's limits row): no allocation, conservative.
-    pub fn insert_headroom(&self, additional: u64) -> bool {
-        match &self.0 {
-            TreeScheme::Fixed8(map) => map.insert_headroom(additional),
-            TreeScheme::Var(map) => map.insert_headroom(additional),
+    /// Owns what `ins` inserts can draw; see [`OrderedMap::reserve`].
+    ///
+    /// # Errors
+    /// The tree's refusal; it is as it was.
+    pub fn reserve(&mut self, ins: u32) -> Result<u32, OrderedMapError> {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.reserve(ins),
+            TreeScheme::Var(map) => map.reserve(ins),
+        }
+    }
+
+    /// The last admit's share given back; see [`OrderedMap::undo`].
+    pub fn undo(&mut self) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.undo(),
+            TreeScheme::Var(map) => map.undo(),
+        }
+    }
+
+    /// The reservation's close; see [`OrderedMap::close`].
+    pub fn close(&mut self, keep: Keep) {
+        match &mut self.0 {
+            TreeScheme::Fixed8(map) => map.close(keep),
+            TreeScheme::Var(map) => map.close(keep),
         }
     }
 

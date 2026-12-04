@@ -56,12 +56,15 @@ use crate::instance::{InstanceId, InstanceStamp};
 mod directory;
 mod heap;
 mod pool;
+mod reserve;
 mod validate;
 
+pub use reserve::{Keep, Need};
 pub use validate::OrderedMapInvalid;
 
 use heap::KeyHeap;
 use pool::{Pool, PoolNode};
+use reserve::Reservation;
 
 /// Structural cap on a tree key (u16-safe; the DynamoDB key-cap
 /// precedent). S02's encoding ADR owns the semantic cap and the
@@ -392,6 +395,8 @@ pub struct OrderedMap<S: KeyScheme, const F: usize = 32> {
     /// the heap holds, it tells a cursor's intact hint from one that must
     /// re-seek.
     epoch: u64,
+    /// A bracket's share of its admit's reservation, held to its close.
+    reservation: Option<Reservation>,
     _scheme: PhantomData<S>,
 }
 
@@ -413,6 +418,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             height: 0,
             len: 0,
             epoch: 0,
+            reservation: None,
             _scheme: PhantomData,
         }
     }
@@ -423,17 +429,6 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
-    }
-
-    /// Whether `additional` inserts are guaranteed inside the tree's
-    /// structural limits (u32 node-id spaces; the heap's own refusal is
-    /// per-op atomic) — the S04 reservation's arithmetic headroom check
-    /// (ADR-0076 D5). Conservative: each insert is charged one leaf plus
-    /// its split chain; no allocation happens here.
-    pub fn insert_headroom(&self, additional: u64) -> bool {
-        let margin = additional.saturating_add(2 * MAX_HEIGHT as u64);
-        u64::from(self.leaves.issued()).saturating_add(margin) < u64::from(NONE)
-            && u64::from(self.internals.issued()).saturating_add(margin) < u64::from(NONE)
     }
 
     /// L5 attribution snapshot from maintained counts; O(1).
@@ -453,6 +448,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// every chunk is a spare, [`trim_step`](Self::trim_step)'s to free. No
     /// allocator call.
     pub fn truncate(&mut self, stamp: InstanceStamp) {
+        debug_assert!(self.reservation.is_none(), "no bracket is open across a truncate");
         self.leaves.truncate();
         self.internals.truncate();
         self.heap.truncate(stamp);
@@ -479,6 +475,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// `keep` each, while `budget` covers a chunk and the pages it empties.
     /// Answers the allocations freed, never above `budget`.
     pub fn trim_step(&mut self, budget: u32, keep: u32) -> u32 {
+        debug_assert!(self.reservation.is_none(), "a trim never frees a reservation's chunks");
         let mut freed = self.leaves.trim_step(budget, keep);
         freed += self.internals.trim_step(budget.saturating_sub(freed), keep);
         freed += self.heap.trim_step(budget.saturating_sub(freed), keep);
@@ -758,7 +755,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         let mut leaf = Leaf::new();
         write_slot(&mut leaf, 0, probe.prefix, meta, entry_ref);
         leaf.count = 1;
-        match self.leaves.alloc(leaf) {
+        match self.draw_leaf(leaf) {
             Ok(id) => self.root = id,
             Err(error) => {
                 self.free_meta(meta);
@@ -775,7 +772,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         let mut word = [0; INLINE_BYTES];
         match word.get_mut(..probe.suffix.len()) {
             Some(inline) => inline.copy_from_slice(probe.suffix),
-            None => word = self.heap.alloc(probe.suffix)?.to_le_bytes(),
+            None => word = self.draw_block(probe.suffix)?.to_le_bytes(),
         }
         Ok(S::meta_new(word, probe.len))
     }
@@ -968,7 +965,7 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         path: &[(u32, u16); MAX_HEIGHT],
     ) -> Result<(), OrderedMapError> {
         plan.entry_meta_planned = Some(self.store_meta(probe)?);
-        plan.right_leaf = self.leaves.alloc(Leaf::new())?;
+        plan.right_leaf = self.draw_leaf(Leaf::new())?;
         // One internal split per consecutively-full ancestor, walking
         // from the immediate parent toward the root. A leaf-only tree
         // has no ancestors: the split itself grows the first root.
@@ -983,10 +980,10 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             plan.grow_root = level == 0;
         }
         for _ in 0..plan.full_run {
-            plan.push_internal(self.internals.alloc(Internal::new())?);
+            plan.push_internal(self.draw_internal()?);
         }
         if plan.grow_root {
-            plan.new_root = self.internals.alloc(Internal::new())?;
+            plan.new_root = self.draw_internal()?;
         }
         plan.entry_meta_final();
         Ok(())

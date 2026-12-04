@@ -777,10 +777,12 @@ fn replay_maintenance_matches_live() {
     }
 }
 
-/// The plan-then-commit reservation refusal (ADR-0072 D7.1, S04 AC 3):
-/// fault-injected via `idx_reserve_refuse` — the mutation fails typed
-/// with document, index, and accounting unchanged, and the bracket
-/// closes cleanly.
+/// The reservation's refusal (ADR-0139 D5, I3): fault-injected via
+/// `idx_reserve_refuse` once the fourth tree an insert reaches holds its
+/// share, so every tree has reserved when the admit refuses: forty tags need
+/// more leaves than `$.tags[*]`'s first chunk owns, and the chunk goes back.
+/// The write fails typed at its admit; the document, every tree, its chunks
+/// and the accounting are as before, and the bracket commits cleanly.
 #[test]
 fn reservation_refusal_is_typed_and_mutates_nothing() {
     use inf_foundation::fault::{self, FaultSpec};
@@ -799,37 +801,46 @@ fn reservation_refusal_is_typed_and_mutates_nothing() {
     });
     let trees_before: Vec<_> =
         INDEXES.iter().map(|&(id, ..)| tree_entries(&ks, ns, IndexId(id))).collect();
+    let memory_before: Vec<_> = INDEXES
+        .iter()
+        .map(|&(id, ..)| ks.idx_tree(ns, IndexId(id)).expect("attached").memory())
+        .collect();
     let counters_before = ks.idx_counters_total();
     let used_before = ks.used_bytes();
 
-    fault::arm(inf_store::fault::IDX_RESERVE_REFUSE, FaultSpec::Always);
-    ks.idx_bracket_enter(ns).expect("the guard is free");
-    let refusal = ks
-        .idx_bracket_begin(ns, &[b"doc:new".as_slice()], None)
-        .expect_err("armed reservation refuses");
-    ks.idx_bracket_exit(ns);
+    let tags: Vec<String> = (0..40).map(|t| format!(r#""tag{t}""#)).collect();
+    let doc2 = format!(r#"{{"price":6.5,"name":"post","qty":2,"tags":[{}]}}"#, tags.join(","));
+    let doc2 = parse(&doc2);
+    let doc2 = CanonicalDoc::validate(&doc2).expect("canonical fixture");
+    fault::arm(inf_store::fault::IDX_RESERVE_REFUSE, FaultSpec::Nth(4));
+    let refused = bracketed(&mut ks, ns, &[b"doc:new".as_slice()], None, |s| {
+        s.json_set(b"doc:new", &doc2, Default::default(), now)
+    });
+    let reached = fault::occurrences(inf_store::fault::IDX_RESERVE_REFUSE);
     fault::disarm(inf_store::fault::IDX_RESERVE_REFUSE);
-    assert_eq!(refusal, inf_store::IdxMaintRefusal::Reserve);
+    let refusal = inf_store::IdxMaintRefusal::Reserve;
+    assert_eq!(refused.map(drop), Err(inf_store::OpError::IndexMaintenance(refusal)));
+    assert!(reached >= 4, "VACUOUS: the point was reached at {reached} tree(s), not four");
 
-    // The plane never executes a refused command: document absent,
-    // trees, counters, and accounting all unchanged.
+    // Refused at the admit, before the record: document absent, trees, their
+    // chunks and the accounting all unchanged.
     assert!(ks.db_mut(0).get(b"doc:new", now).is_none());
     for (i, &(id, ..)) in INDEXES.iter().enumerate() {
         assert_eq!(tree_entries(&ks, ns, IndexId(id)), trees_before[i], "tree {id} unchanged");
+        let memory = ks.idx_tree(ns, IndexId(id)).expect("attached").memory();
+        assert_eq!(memory, memory_before[i], "tree {id}: what the admit took is back");
     }
-    assert_eq!(ks.idx_counters_total(), counters_before, "counters unchanged");
+    let counters = ks.idx_counters_total();
+    let took = counters.reserve_chunks - counters_before.reserve_chunks;
+    assert!(took > 0, "VACUOUS: no tree took a chunk for the refusal to give back");
+    assert_eq!(counters.reserve_refused, counters_before.reserve_refused + 1, "counted");
+    assert_eq!(counters.degraded_trips, counters_before.degraded_trips, "nothing degraded");
+    assert_eq!(counters.maint_inserts, counters_before.maint_inserts, "nothing inserted");
     assert_eq!(ks.used_bytes(), used_before, "accounting unchanged");
 
     // The bracket closed cleanly — the next mutation maintains normally.
-    let doc2 = parse(r#"{"price":6.5,"name":"post","qty":2,"tags":["b"]}"#);
     bracketed(&mut ks, ns, &[b"doc:new".as_slice()], None, |s| {
-        s.json_set(
-            b"doc:new",
-            &CanonicalDoc::validate(&doc2).expect("canonical fixture"),
-            Default::default(),
-            now,
-        )
-        .expect("set")
+        s.json_set(b"doc:new", &doc2, Default::default(), now).expect("set")
     });
     assert_equivalence(&mut ks, ns, now, "after disarm");
     receipt::verified("idx_reserve_refuse", "refusal-leaves-no-trace");

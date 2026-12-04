@@ -7,9 +7,10 @@
 //!
 //! - point — site — documented failure path
 //! - ---|---|---
-//! - `idx_reserve_refuse` — `CellIndexes::reserve` (the bracket pre-half, before the mutation
-//!   applies) — the plan-then-commit reservation refuses: the mutation fails with a typed error and
-//!   document, index, and accounting are all unchanged (ADR-0072 D7.1)
+//! - `idx_reserve_refuse` — `index_maint::Taking::reserve` (an admit's reservation, once a
+//!   tree an insert reaches holds its share, before the record changes) — the reservation
+//!   refuses: the write fails with a typed `Reserve`, every tree the admit reserved is given back
+//!   whole, and document, index and accounting are all unchanged (ADR-0139 D5)
 //! - `idx_apply_trip` — `CellIndexes::apply_diff` (the bracket commit-half, after the mutation
 //!   staged) — a mid-diff invariant trip: the index marks `degraded` (counted), the document
 //!   mutation

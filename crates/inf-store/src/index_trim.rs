@@ -16,7 +16,7 @@ use crate::index_key::IndexKeyType;
 use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexTree};
 use crate::instance::InstanceStamp;
 use crate::limits::POOL_SPARE_CHUNKS_KEEP;
-use crate::ordered::{AppendError, OrderedMapError, PkRef};
+use crate::ordered::{AppendError, Keep, OrderedMapError, PkRef};
 
 const _: () = assert!(INDEXES_PER_NODE_MAX <= u64::BITS as usize, "a mask bit an attach ordinal");
 
@@ -176,6 +176,26 @@ impl MarkedTree {
         let removed = self.tree.remove(key, at, aliases);
         self.refresh();
         removed
+    }
+
+    /// Owns what `ins` inserts can draw (ADR-0139 D5): its chunks are spares,
+    /// which a trim would free, until the close.
+    pub(crate) fn reserve(&mut self, ins: u32) -> Result<u32, OrderedMapError> {
+        let reserved = self.tree.reserve(ins);
+        self.refresh();
+        reserved
+    }
+
+    /// A refused admit's share goes back: the reservation is as it found it.
+    pub(crate) fn undo(&mut self) {
+        self.tree.undo();
+        self.refresh();
+    }
+
+    /// The reservation's close: what it took goes back but for a spare.
+    pub(crate) fn close(&mut self, keep: Keep) {
+        self.tree.close(keep);
+        self.refresh();
     }
 
     /// Empties the tree in place: nothing is freed here.
