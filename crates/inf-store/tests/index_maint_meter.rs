@@ -536,13 +536,18 @@ fn expected(docs: &[(Vec<u8>, i64)]) -> BTreeSet<(Vec<u8>, u64)> {
 
 /// `JSON.SET key $ json` in its bracket.
 fn put(ks: &mut Keyspace, key: &[u8], json: &str) {
+    put_in(ks, 0, key, json);
+}
+
+/// `put` in database `db`.
+fn put_in(ks: &mut Keyspace, db: u32, key: &[u8], json: &str) {
     let idoc = parse(json);
     let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
-    ks.idx_bracket_enter(NS).expect("the guard is free");
-    let bracket = ks.idx_bracket_begin(NS, &[key], None).expect("admitted");
-    ks.db_mut(0).json_set(key, &document, Default::default(), NOW).expect("set");
-    ks.idx_bracket_commit(NS, bracket);
-    ks.idx_bracket_exit(NS);
+    ks.idx_bracket_enter(NsId(db)).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NsId(db), &[key], None).expect("admitted");
+    ks.db_mut(db as usize).json_set(key, &document, Default::default(), NOW).expect("set");
+    ks.idx_bracket_commit(NsId(db), bracket);
+    ks.idx_bracket_exit(NsId(db));
 }
 
 /// A bracket over `key` that ends without its commit: its guard's exit loses it.
@@ -686,4 +691,36 @@ fn a_restart_queues_a_loss_at_its_generation() {
     let rows = ks.idx_sidecar_candidates(NS);
     assert_eq!(rows.first().map(|row| row.1), Some(generation), "the restart moved the generation");
     assert_eq!(entries(&ks, 1), expected(&in_turn_docs(4)));
+}
+
+/// A store materialized after its index reads `Ready` installs the index
+/// queued; the next tick owes it a walk, which takes the write the queued
+/// index did not measure and converges, the cell staying `Ready`.
+#[test]
+fn a_store_materialized_after_its_index_is_ready_walks_it() {
+    let (db, id) = (NsId(3), IndexId(1));
+    let mut ks = Keyspace::new(StoreConfig::default());
+    ks.idx_create(IndexSpec {
+        id,
+        generation: 1,
+        ns: db,
+        name: b"late".to_vec(),
+        program: compile(b"$.b").expect("path compiles").as_bytes().to_vec(),
+        key_type: IndexKeyType::I64,
+        state: IndexState::Ready,
+    })
+    .expect("declare");
+    assert_eq!(ks.idx_phase(db, id), None, "VACUOUS: the store is not materialized");
+    put_in(&mut ks, db.0, b"d0", r#"{"a":[0],"b":0}"#);
+    assert_eq!(ks.idx_phase(db, id), Some(AttachState::Queued), "installed at materialization");
+    ks.idx_backfill_tick(NOW, BackfillBudget::default());
+    assert_eq!(ks.idx_phase(db, id), Some(AttachState::Converged), "a queued copy left unwalked");
+    let tree = ks.idx_tree(db, id).expect("attached");
+    let mut cursor = OrderedCursor::from_start();
+    let mut held = BTreeSet::new();
+    while let Some((key, entry)) = tree.cursor_next(&mut cursor) {
+        held.insert((key.to_vec(), entry.to_raw()));
+    }
+    assert_eq!(held, expected(&in_turn_docs(1)), "the walk takes what the write did not");
+    assert_eq!(ks.idx_registry().cell_state(id), Some(IndexState::Ready));
 }

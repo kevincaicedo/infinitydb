@@ -299,10 +299,14 @@ impl Keyspace {
                 job.entries_inserted += u64::from(out.inserted);
                 // A walk that ended Ready alone (ADR-0216 D7); a stopped
                 // one is parked, and the next in its store's turn may begin.
+                // A copy installed or restarted under a cell already `Ready`
+                // walks without leaving it: no edge moves at its end.
                 if ended {
-                    self.idx_registry_mut()
-                        .set_cell_state(id, IndexState::Ready)
-                        .expect("Backfilling → Ready is an ADR-0075 D3 edge");
+                    if self.idx_registry().cell_state(id) == Some(IndexState::Backfilling) {
+                        self.idx_registry_mut()
+                            .set_cell_state(id, IndexState::Ready)
+                            .expect("Backfilling → Ready is an ADR-0075 D3 edge");
+                    }
                     stats.completed += 1;
                 }
             }
@@ -440,9 +444,11 @@ impl Keyspace {
     ///   old-generation evaluations must never enter a new-generation
     ///   tree, ADR-0216 D15);
     /// - `published` jobs retire once the catalog flips `ready`;
-    /// - cell state `declared`/`backfilling` without a job ⇒ a job is
-    ///   created, flipping `declared → backfilling` at both scopes (the
-    ///   ADR-0216 D7 local start edge).
+    /// - cell state `declared`/`backfilling`, or a queued attach entry,
+    ///   without a job ⇒ a job is created, flipping `declared →
+    ///   backfilling` at both scopes (the ADR-0216 D7 local start edge).
+    ///   Every way into `Queued` (a `CREATE`'s apply, a boot's seed, a
+    ///   store's materialization, a requeue) so has its walk at the pick.
     ///
     /// A park needs no scan: the phase is the entry's, and the stores'
     /// parked counts are taken here.
@@ -463,24 +469,17 @@ impl Keyspace {
             at += 1;
             !retired[at - 1]
         });
-        let missing: Vec<(NsId, IndexId, u64, bool)> = {
-            let (backfill, indexes) = self.backfill_and_registry_mut();
-            indexes
-                .iter()
-                .filter(|spec| spec.state != IndexState::Dropping)
-                .filter(|spec| {
-                    matches!(
-                        indexes.cell_state(spec.id),
-                        Some(IndexState::Declared | IndexState::Backfilling)
-                    )
-                })
-                .filter(|spec| backfill.iter().all(|j| j.id != spec.id))
-                .map(|spec| {
-                    let declared = indexes.cell_state(spec.id) == Some(IndexState::Declared);
-                    (spec.ns, spec.id, spec.generation, declared)
-                })
-                .collect()
-        };
+        let indexes = self.idx_registry();
+        let missing: Vec<(NsId, IndexId, u64, bool)> = indexes
+            .iter()
+            .filter(|spec| spec.state != IndexState::Dropping)
+            .filter(|spec| self.walk_owed(spec.ns, spec.id))
+            .filter(|spec| self.backfill.iter().all(|j| j.id != spec.id))
+            .map(|spec| {
+                let declared = indexes.cell_state(spec.id) == Some(IndexState::Declared);
+                (spec.ns, spec.id, spec.generation, declared)
+            })
+            .collect();
         for (ns, id, generation, declared) in missing {
             if declared {
                 self.idx_registry_mut()
@@ -506,6 +505,25 @@ impl Keyspace {
             });
         }
         stats.parked += self.idx_backfill_take_parked();
+    }
+
+    /// Whether `(ns, id)` owes a walk: its cell machine is not yet `Ready`,
+    /// or its copy here is queued (installed or requeued under a cell
+    /// already `Ready`: a store materialized after its index, a restart).
+    fn walk_owed(&self, ns: NsId, id: IndexId) -> bool {
+        let state = self.idx_registry().cell_state(id);
+        if matches!(state, Some(IndexState::Declared | IndexState::Backfilling)) {
+            return true;
+        }
+        #[cfg(feature = "doc")]
+        {
+            self.idx_phase(ns, id) == Some(AttachState::Queued)
+        }
+        #[cfg(not(feature = "doc"))]
+        {
+            let _ = ns;
+            false
+        }
     }
 
     /// Progress rows for every live build on this cell (ADR-0216 D19).

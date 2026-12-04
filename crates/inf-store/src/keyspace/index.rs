@@ -82,11 +82,6 @@ impl Keyspace {
         &self.indexes
     }
 
-    /// Split borrow for the backfill sync's retain pass (M4.5-S05).
-    pub(crate) fn backfill_and_registry_mut(&mut self) -> (&mut Vec<BackfillJob>, &IndexRegistry) {
-        (&mut self.backfill, &self.indexes)
-    }
-
     /// Folds one tick into the cumulative INFO totals (M4.5-S05).
     pub(crate) fn idx_backfill_note_totals(&mut self, stats: &BackfillTickStats) {
         self.backfill_docs_total += stats.docs_scanned;
