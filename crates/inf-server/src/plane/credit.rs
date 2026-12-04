@@ -418,6 +418,13 @@ impl PlaneFabric {
         self.capacity = pair_capacity(frame_bytes_max(max_frame_bytes));
     }
 
+    /// One pair's bytes in flight, both lanes, and its FIFO's waiters: the
+    /// simulator's reading between iterations, never the data plane's.
+    pub(super) fn pair_for_sim(&self, peer: CellId) -> (u64, u32) {
+        let pair = &self.pairs[usize::from(peer.0)];
+        (pair.general + pair.fan, pair.waiters)
+    }
+
     /// `fabric_request_bytes` and its high water: this cell's pair accounts
     /// as an origin, summed.
     pub(super) fn request_bytes(&self) -> (u64, u64) {

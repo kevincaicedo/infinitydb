@@ -394,6 +394,28 @@ fn main() {
         });
         std::process::exit(exit.code());
     }
+    // ADR-0212 D7: request bytes under a maximum-frame flood, a pipeline past the queue's mark
+    // and the three lowering schedules, F1's bounds after every iteration, F4 at each end.
+    if scenario_name == "m45-request-bytes" {
+        let run_one = inf_sim::run_request_bytes_scenario;
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            let reached = &report.reached;
+            println!(
+                "inf-sim: scenario m45-request-bytes seed {seed:#x}: pair peaks {:?} B, \
+                 fifo waits {}, queue peak {} B, lowered under parked {:?}, schedule steps \
+                 {:?}, {} steps, hash {:#018x}",
+                reached.pair_peak,
+                reached.fifo_waits,
+                reached.queue_peak,
+                reached.lowered_parked,
+                reached.steps,
+                report.scheduler_steps,
+                report.trace_hash
+            );
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
     // The M4-S21 disk-budget admission scenario (typed DISKFULL, refusal
     // purity, the compaction reserve, automatic recovery — ADR-0063).
     if scenario_name == "m4-diskfull" {

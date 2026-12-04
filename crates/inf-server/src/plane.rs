@@ -2498,6 +2498,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             + self.shared.pair_heads.waiting()
     }
 
+    /// The request bytes this cell, as an origin, holds in flight toward
+    /// `peer`, both lanes, and the waiters in that pair's FIFO (ADR-0212
+    /// D7): the DST's pair oracle and its engagement read them between
+    /// iterations (tooling, never the data plane).
+    pub fn pair_bytes_for_sim(&self, peer: CellId) -> (u64, u32) {
+        self.shared.fabric.borrow().pair_for_sim(peer)
+    }
+
     /// This cell's fabric counters (the DST's drain-fairness oracle,
     /// F-L12-02; tooling — never the data plane).
     pub fn fabric_stats(&self) -> inf_fabric::FabricStats {
