@@ -124,7 +124,7 @@
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 cd "${INF_CHECK_ROOT:-$SCRIPT_DIR/..}"
-COMMAND_PREDICATE_ROWS_MAX=248
+COMMAND_PREDICATE_ROWS_MAX=246
 MODE=check
 CENSUS_FILE=""
 case "${1:-}" in

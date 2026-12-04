@@ -709,11 +709,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         }
         // Maintenance bracket, fabric named-ns row (ADR-0072 D3 /
         // ADR-0076 D3 row 1): pre-half after admission, before execute;
-        // commit-half after effect staging, before the reply queues.
+        // commit-half after effect staging, before the reply queues. A
+        // keyspace-level command brackets itself, as `db_bracket` says.
         #[cfg(feature = "doc")]
         let bracket: Option<ArmedNsBracket<'_>> = match meta {
             Some(meta)
-                if is_write && meta.id != CommandId::Copy && self.store.borrow().ns_indexed(ns) =>
+                if is_write
+                    && !keyspace_level(meta, argv)
+                    && self.store.borrow().ns_indexed(ns) =>
             {
                 let keys = extract_keys_slices(meta, argv);
                 if keys.is_empty() {

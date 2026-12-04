@@ -367,10 +367,11 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
     }
     // Maintenance bracket, local pump named-ns row (ADR-0072 D3 /
     // ADR-0076 D3 row 2): pre-half after the admission loop, before
-    // execute; commit-half after the staging window.
+    // execute; commit-half after the staging window. A keyspace-level
+    // command brackets itself, as `db_bracket` says.
     #[cfg(feature = "doc")]
     let bracket: Option<Option<inf_doc::PathProgram>> = if is_write
-        && meta.id != CommandId::Copy
+        && !keyspace_level
         && !keys.is_empty()
         && shared.store.borrow().ns_indexed(ns)
     {
