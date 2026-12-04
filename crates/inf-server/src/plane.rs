@@ -145,6 +145,8 @@ use scatter::{
 pub use scatter::{
     fold_live_entries, parse_array_header, parse_counts, parse_scan_head, parse_take_reply,
 };
+#[cfg(all(feature = "doc", feature = "test-support"))]
+pub use shared::BracketPlant;
 use shared::{
     ApplyGate, ClientAck, DurableAdmission, GatedBook, NsApplyOutcome, NsApplyRead, Parked,
     ParkedDeques, ParkedFull, PeerDeques, apply_drop, handle_ns_apply, tier_to_fan,
@@ -594,6 +596,10 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// Commands the parse stage executed, cumulative per boot, population
     /// this cell: the engagement count of a test that drives that entry.
     parse_stage_commands: Cell<u64>,
+    /// The defect planted in this cell's next numbered-db index bracket, a
+    /// test host's entry ([`BracketPlant`]); its write takes it.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    bracket_plant: Cell<Option<BracketPlant>>,
     /// De-async dispatch (M2.5 Phase H, ADR-0030 D4): the pump tries a
     /// synchronous fast path per command (single-owner remote `Apply`,
     /// local mirror) before constructing the `dispatch_one` future.
@@ -1171,6 +1177,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 apply_prefetch: Cell::new(false),
                 parse_prefetch: Cell::new(false),
                 parse_stage_commands: Cell::new(0),
+                #[cfg(all(feature = "doc", feature = "test-support"))]
+                bracket_plant: Cell::new(None),
                 deasync_dispatch: Cell::new(false),
                 #[cfg(feature = "bench-diagnostics")]
                 blind_overwrite_ceiling: Cell::new(false),
@@ -2086,6 +2094,38 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// Commands this cell's parse stage executed since boot.
     pub fn parse_stage_commands(&self) -> u64 {
         self.shared.parse_stage_commands.get()
+    }
+
+    /// Plants a defect in this cell's next numbered-db index bracket (see
+    /// [`BracketPlant`]): a test host's entry to the refusals a client meets
+    /// only through a defect of the plane.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn plant_index_bracket(&mut self, plant: BracketPlant) {
+        self.shared.bracket_plant.set(Some(plant));
+    }
+
+    /// Whether a planted bracket defect still waits for its write: `false`
+    /// once a write took it, the plant's engagement.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn index_bracket_planted(&self) -> bool {
+        self.shared.bracket_plant.get().is_some()
+    }
+
+    /// The rebuild's apply on this cell alone, as the node-wide rebuild's fan
+    /// runs it on each cell (ADR-0216 D2; ADR-0139 A1.1 step 3): the index's
+    /// next generation, a fresh tree, and the walk whose end closes a window
+    /// a lost bracket opened. A test host's entry: the catalog is not told.
+    /// Answers the new generation.
+    ///
+    /// # Errors
+    /// `Unknown` for an undeclared index, `InvalidTransition` unless `Ready`.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_rebuild(&mut self, id: inf_store::IndexId) -> Result<u64, inf_store::IndexError> {
+        let mut store = self.shared.store.borrow_mut();
+        let spec = store.idx_registry().get_by_id(id).ok_or(inf_store::IndexError::Unknown)?;
+        let generation = spec.generation + 1;
+        store.idx_rebuild(id, generation)?;
+        Ok(generation)
     }
 
     /// De-async dispatch (M2.5 Phase H, ADR-0030 D4 lever): the pump

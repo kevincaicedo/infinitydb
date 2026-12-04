@@ -53,6 +53,21 @@ impl Drop for BracketSpan<'_> {
 #[cfg(feature = "doc")]
 type Begun<'s> = (BracketSpan<'s>, inf_store::IndexBracket);
 
+/// A defect of the plane planted in a cell's next numbered-db index bracket:
+/// a test host's entries to the refusals only a defect reaches (ADR-0139
+/// A1.1, A1.4), so that a client's write meets them through the wire. The
+/// next write of an indexed database takes the plant, whichever entry runs it.
+#[cfg(all(feature = "doc", feature = "test-support"))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BracketPlant {
+    /// The command runs with no bracket begun, `execute` called directly: the
+    /// store's admit refuses a document write `NoBracket`, nothing changed.
+    Unbracketed,
+    /// The bracket begins and its body runs, and its token is lost: no
+    /// commit, so the guard's exit closes the indexes the bracket noted.
+    TokenLost,
+}
+
 impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// The command table's index the fork resolves a registry miss with: a
     /// test's fixtures under `cfg(test)`, else the shipped static.
@@ -206,6 +221,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     ) {
         #[cfg(feature = "doc")]
         if let Some((target, keys, path)) = self.db_bracket(db, meta, argv) {
+            #[cfg(feature = "test-support")]
+            if let Some(plant) = self.bracket_plant.take() {
+                self.planted_bracket(plant, (target, &keys, path.as_ref()), proto, out, body);
+                return;
+            }
             let begun = match self.begin_bracket(target, &keys, path.as_ref()) {
                 Ok(begun) => begun,
                 Err(refusal) => {
@@ -225,6 +245,31 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         #[cfg(not(feature = "doc"))]
         let _ = (db, meta, argv, proto);
         body(out);
+    }
+
+    /// Runs a numbered-db command's `body` as the planted defect would.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    fn planted_bracket(
+        &self,
+        plant: BracketPlant,
+        (ns, keys, path): (NsId, &[&[u8]], Option<&inf_doc::PathProgram>),
+        proto: Protocol,
+        out: &mut ReplyBuf,
+        body: impl FnOnce(&mut ReplyBuf),
+    ) {
+        match plant {
+            BracketPlant::Unbracketed => body(out),
+            BracketPlant::TokenLost => match self.begin_bracket(ns, keys, path) {
+                Ok((span, token)) => {
+                    body(out);
+                    // A token lost on some branch in a release build: neither
+                    // committed nor dropped, so the span's exit finds the mark.
+                    core::mem::forget(token);
+                    drop(span);
+                }
+                Err(refusal) => RespWriter::new(out, proto).error(refusal.render()),
+            },
+        }
     }
 
     /// Takes the cell's guard and begins the bracket on `ns` over `keys`
