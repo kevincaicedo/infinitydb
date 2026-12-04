@@ -1808,6 +1808,10 @@ ordered_rows=(
   "inf_canary_pair_fmax_configured m45-request-bytes pair.floor"
   # ADR-0212 D7 (K9): a data op stages with no charge to its pair's bytes.
   "inf_canary_pair_uncharged crate-test inf-server lib a_staged_op_holds_its_frame_until_its_reply_drains the pair charge is the frame"
+  # ADR-0212 D7: a pair whose charge settles wakes its FIFO's head. Planted, it wakes none: the
+  # flood's head waits for ever, its connection never read again, and the flood's parse wait
+  # reads F4's quiescence.
+  "inf_canary_pair_wake_dropped m45-request-bytes quiescence.flood-parse"
   # The parked-bytes gauge sums the bytes behind the entries in the per-origin deques: a pop
   # subtracts its entry's (ADR-0177 D6). Planted, a pop subtracts nothing, so the peer that
   # parked the small-credit leg's applies reads its gauge above 0 once every reply is in.

@@ -608,7 +608,10 @@ pub(super) fn wake_pairs<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     let mut fabric = shared.fabric.borrow_mut();
     fabric.wakes(|peer, wake| {
         match wake {
-            PairWake::Head => shared.pair_heads.wake_one(peer),
+            // Canary: a settled charge wakes no head, which then waits for ever.
+            PairWake::Head => {
+                !cfg!(inf_canary_pair_wake_dropped) && shared.pair_heads.wake_one(peer)
+            }
             PairWake::Promote => shared.credit_waiters.wake_one(peer),
         };
     });
