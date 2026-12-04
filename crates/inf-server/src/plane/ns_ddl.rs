@@ -1394,22 +1394,27 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
         // leaving promotes it, and then retries at once. The waits sit in
         // this loop, not in a future of their own, so the task's slot holds
         // one place and one wait.
-        let waiting = match place {
-            Some(ref mut waiting) => waiting,
-            None => place.insert(PairWait::join(shared, to)),
+        // No borrow of the place is held across a park: the task's slot
+        // would carry the reference at every suspension.
+        let holds_head = match place.as_ref() {
+            Some(waiting) => waiting.head.is_some(),
+            None => place.insert(PairWait::join(shared, to)).head.is_some(),
         };
-        if waiting.head.is_some() {
+        if holds_head {
             shared.pair_heads.wait(to).await;
             continue;
         }
         // A wake with no promotion (a starved wait, derived never) waits
         // again; the promoted waiter claims the head in its first step.
-        waiting.head = Some(loop {
+        let head = loop {
             shared.credit_waiters.wait(to).await;
             if let Some(head) = shared.fabric.borrow_mut().claim(to) {
                 break head;
             }
-        });
+        };
+        if let Some(waiting) = place.as_mut() {
+            waiting.head = Some(head);
+        }
     }
 }
 
