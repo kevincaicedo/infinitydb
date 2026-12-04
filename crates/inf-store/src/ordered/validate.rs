@@ -535,6 +535,34 @@ mod tests {
         }
     }
 
+    // A leaf under a parent that is not the rightmost keeps its minimum:
+    // removals from the first leaf take it to the minimum, then each one
+    // borrows from the right sibling while that one is above it, then the
+    // two merge. `Shadow::remove` reads the floor in `validate` every step.
+    #[test]
+    fn no_leaf_but_the_rightmost_is_left_below_its_minimum() {
+        for corpus in corpora(25) {
+            let mut shadow = Shadow::filled(&corpus);
+            let remove_first = |shadow: &mut Shadow| {
+                let first = shadow.pairs.first().cloned().expect("a pair");
+                shadow.remove(&first.0, first.1);
+                leaf_counts(&shadow.map)
+            };
+            for left in (4..8).rev() {
+                assert_eq!(remove_first(&mut shadow), [left, 8, 8, 1], "at or above the minimum");
+            }
+            for lent in 1..=4 {
+                assert_eq!(
+                    remove_first(&mut shadow),
+                    [4, 8 - lent, 8, 1],
+                    "a borrow from the right"
+                );
+            }
+            assert_eq!(remove_first(&mut shadow), [7, 8, 1], "a merge");
+            shadow.check_found();
+        }
+    }
+
     /// The model's directed rows: one key under twelve documents, keys one
     /// digit apart and far apart, in an order that puts new first entries
     /// into leaves; then every removal in a shuffled order.

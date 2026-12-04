@@ -1249,12 +1249,25 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             }
             return false;
         }
-        if self.leaves.get(leaf_id).count as usize >= Self::LEAF_MIN {
+        let count = self.leaves.get(leaf_id).count as usize;
+        if count >= Self::LEAF_MIN {
+            return false;
+        }
+        // The plant: a leaf a removal left short but not empty is not
+        // rebalanced, so a leaf under a parent stays below its minimum
+        // (I7's floor, which `validate` reads).
+        if cfg!(inf_canary_rebalance_skipped) && count > 0 {
             return false;
         }
         let level = self.height as usize - 1;
         let (parent_id, child_idx) = path[level];
         if self.leaf_borrow(parent_id, child_idx as usize, leaf_id) {
+            // The plant: the leaf borrows again until it is back at its
+            // minimum, so one removal borrows more than once (I7).
+            #[cfg(inf_canary_borrow_loops)]
+            while (self.leaves.get(leaf_id).count as usize) < Self::LEAF_MIN
+                && self.leaf_borrow(parent_id, child_idx as usize, leaf_id)
+            {}
             return true;
         }
         self.leaf_merge(parent_id, child_idx as usize, leaf_id);

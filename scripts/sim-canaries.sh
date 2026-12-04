@@ -1296,6 +1296,9 @@ ordered_rows=(
   # ADR-0148 D4: no cell is built after a refused boot reservation. Planted,
   # the assembly reserves again and builds the node regardless.
   "inf_canary_boot_reservation_ignored crate-test inf-server test:tier_boot_reservation boot_reservation_refusals_are_typed CELL_BUILT_AFTER_REFUSAL:"
+  # A removal borrows at most once (ADR-0139 D5): the rightmost split leaves the last leaf short,
+  # and it heals an entry a removal. Planted, the leaf borrows until it is back at its minimum.
+  "inf_canary_borrow_loops crate-test inf-store lib the_leaf_a_removal_empties_borrows_or_merges one borrow"
   # The capped slab's admission compare on the `conn` class, whose cap is the cell's share
   # (ADR-0177 D2), at its control: the fan leg's share of clients on one cell. One task short,
   # the class holds 3 of its 4 and the last client's accept is refused there, so the leg reads
@@ -1967,6 +1970,9 @@ ordered_rows=(
   # The end of stream ends the receive (ADR-0196 A1.3). Planted, the end-of-stream arm re-arms
   # the half-closed slot, and the net refuses an arm after its EOF.
   "inf_canary_rearm_after_eof m0-capacity recv-armed-after-eof --close-leg half-close"
+  # No leaf under a parent but the rightmost is left below its minimum (ADR-0139 D5); the
+  # tree's `validate` reads the floor. Planted, a leaf a removal left short is not rebalanced.
+  "inf_canary_rebalance_skipped crate-test inf-store lib no_leaf_but_the_rightmost_is_left_below_its_minimum Occupancy"
   # A closed index's rebuild truncates its tree, so the walk begun after the loss leaves the
   # model (ADR-0139 A1.1). Planted, the rebuild keeps the tree the loss left stale.
   "inf_canary_rebuild_keeps_tree crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the walk begun after the loss left the model"
