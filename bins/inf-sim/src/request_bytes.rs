@@ -26,10 +26,10 @@
 //! at most 3 × Fmax (ADR-0212 D7), Fmax computed here from `limits` at the largest
 //! `proto-max-bulk-len` the run sets: the larger of the parser's frame bound and the largest
 //! program frame, plus the codec's per-op overhead; and every cell's queue high water at most its
-//! byte mark plus one frame. F4: a schedule ends when every client holds every reply and every subscriber every
-//! message; cells that make no progress for [`QUIET_STEPS`] steps while any is owed are
-//! quiescent with a client that reads all it is sent still waiting: red, read at each end and at
-//! each wait for a schedule's frames to be parsed. Every reply that is an error is red.
+//! byte mark plus one frame. F4: a schedule ends when every client holds every reply and every
+//! subscriber every message; cells that make no progress for [`QUIET_STEPS`] steps while any is
+//! owed are quiescent with a client that reads all it is sent still waiting: red, read at each end
+//! and at each wait for a schedule's frames to be parsed. Every reply that is an error is red.
 //! ADR-0212 A2's rows: F9, in the rename schedule alone, a waiter on the origin's pair while it
 //! holds less than two maximum values; F10, a grant client reading its reply at an earlier step
 //! than an older waiter's; F11, a fan leg any cell refused (ADR-0192 D3: a leg never waits).
