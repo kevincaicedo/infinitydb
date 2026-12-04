@@ -236,6 +236,12 @@ pub struct IdxCounters {
     pub reserve_chunks: u64,
     /// Admits refused `Reserve` at their trees' reservation.
     pub reserve_refused: u64,
+    /// Kept bits a walk's end took from the indexes it struck (ADR-0223
+    /// D18).
+    pub kept_struck: u64,
+    /// Calls on an attach entry whose state their edge does not leave: a
+    /// defect, counted in release builds, asserted in debug ones.
+    pub attach_defects: u64,
 }
 
 impl IdxCounters {
@@ -265,6 +271,8 @@ impl IdxCounters {
         self.stages_discarded += other.stages_discarded;
         self.reserve_chunks += other.reserve_chunks;
         self.reserve_refused += other.reserve_refused;
+        self.kept_struck += other.kept_struck;
+        self.attach_defects += other.attach_defects;
     }
 
     #[cfg(feature = "doc")]
@@ -284,6 +292,13 @@ impl IdxCounters {
 }
 
 #[cfg(feature = "doc")]
+mod attach;
+#[cfg(feature = "doc")]
+pub use attach::{AttachState, ParkedBy, Requeue, StopCause, WalkToken};
+#[cfg(feature = "doc")]
+pub(crate) use attach::{WalkBegin, WalkEnd};
+
+#[cfg(feature = "doc")]
 mod imp {
     use core::num::NonZeroU32;
 
@@ -301,89 +316,33 @@ mod imp {
     use crate::index_key::{
         IndexKeyBuf, IndexKeySink, IndexKeyType, IndexScalar, KeySkip, index_key_encode,
     };
-    use std::rc::Rc;
 
+    use super::attach::{
+        AttachState, AttachTable, AttachedIndex, Half, Measured, Requeue, StopCause, TurnKey,
+        WalkBegin, WalkEnd, WalkToken,
+    };
     use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexMemory, IndexTree};
-    use crate::index_trim::{CellTrees, MarkedTree, StoreMarks};
+    use crate::index_trim::{CellTrees, MarkedTree};
     use crate::instance::InstanceIssuer;
     use crate::limits::BRACKET_KEY_BYTES_MAX;
     use crate::ordered::{Keep, OrderedMapError, PkRef};
     use crate::record::MAX_KEY_LEN;
     use crate::store::{CellStore, CopyResult, OpError, record_at};
 
-    /// One attached index: the maintenance-facing cache of the registry
-    /// entry (ADR-0139 D1 — recomputed at DDL transitions, never
-    /// consulted for planning) plus this store's tree for it.
-    pub(crate) struct AttachedIndex {
-        pub(crate) id: IndexId,
-        pub(crate) generation: u64,
-        key_type: IndexKeyType,
-        program: PathProgram,
-        pub(crate) tree: MarkedTree,
-        /// The ADR-0072 D7.2 serving veto — cell-local, cleared only by
-        /// rebuild. Not a lifecycle state: a fact beside it (ADR-0216 D5).
-        pub(crate) degraded: bool,
-        /// This cell reported the index ready (S05 sets it; rebuild and
-        /// restart clear it). Scopes the `Strict` found/fresh asserts —
-        /// during backfill, misses are legal by design.
-        pub(crate) converged: bool,
-        /// Closed by a lost bracket (ADR-0139 A1.1): set by the lost path,
-        /// cleared only where a walk begun after the loss ends. While set, a
-        /// bracket that meets the index is refused at `begin`. Volatile.
-        lost_rebuild: bool,
-        /// The rebuild the loss asks for; the rebuild's apply clears it.
-        rebuild: RebuildRequest,
-        pub(crate) counters: IdxCounters,
+    /// The counters with the window's gauge read now.
+    fn counters_now(entry: &AttachedIndex) -> IdxCounters {
+        IdxCounters { lost_rebuilding: u64::from(entry.lost_rebuild), ..entry.counters }
     }
 
-    impl AttachedIndex {
-        fn degrade(&mut self) {
-            if !self.degraded {
-                self.degraded = true;
-                self.counters.degraded_trips += 1;
-            }
-        }
-
-        /// The lost path's first step for this index (ADR-0139 A1.1): the
-        /// serving veto rises, so nothing that may be stale is served and a
-        /// walk in flight parks at its next tick, and the window opens. Not a
-        /// degrade: no live command degrades an index (`degraded_trips`
-        /// stays). The rebuild it asks for waits on the catalog.
-        fn close_lost(&mut self) {
-            // The plant: a walk the loss found keeps walking, so its end
-            // reopens an index whose tree may be stale.
-            if self.converged || !cfg!(inf_canary_parked_reopens) {
-                self.degraded = true;
-            }
-            self.lost_rebuild = true;
-            self.rebuild = RebuildRequest::Owed;
-        }
-
-        /// Whether a bracket that meets this closed index waits on a walk
-        /// that runs by itself: the veto is down only once the rebuild's apply
-        /// reset the tree and its job walks. Up, the walk is parked, or the
-        /// rebuild is asked with no program yet to run it (ADR-0139 A1.4).
-        fn window_refusal(&self) -> IdxMaintRefusal {
-            if self.degraded {
-                IdxMaintRefusal::RebuildWindowStopped
-            } else {
-                IdxMaintRefusal::RebuildWindowWalking
-            }
-        }
-
-        /// The counters with the window's gauge read now.
-        fn counters_now(&self) -> IdxCounters {
-            IdxCounters { lost_rebuilding: u64::from(self.lost_rebuild), ..self.counters }
-        }
-
-        /// The one way a site empties an index's tree: in place, and nothing
-        /// is freed here. What it held is the trim's.
-        fn empty(&mut self, issuer: &mut InstanceIssuer) {
-            let stamp = issuer.mint();
-            #[cfg(not(inf_canary_tree_dropped_inline))]
-            self.tree.truncate(stamp);
-            #[cfg(inf_canary_tree_dropped_inline)]
-            self.tree.replace(IndexTree::new(self.key_type, stamp));
+    /// Whether a bracket that meets this closed index waits on a walk that
+    /// runs by itself: the veto is down only once the rebuild's apply queued
+    /// it. Up, the walk is parked, or the rebuild is asked with no program yet
+    /// to run it (ADR-0139 A1.4).
+    fn window_refusal(entry: &AttachedIndex) -> IdxMaintRefusal {
+        if entry.state().is_vetoed() {
+            IdxMaintRefusal::RebuildWindowStopped
+        } else {
+            IdxMaintRefusal::RebuildWindowWalking
         }
     }
 
@@ -645,7 +604,7 @@ mod imp {
     /// `TooManyMatches` surfaces as `EntryFlood`: the document cannot
     /// enter or leave the index whole.
     fn eval_keys(
-        entry: &mut AttachedIndex,
+        index: &mut Measured<'_>,
         root: MatchValue<'_>,
         limits: &EvalLimits,
         key_buf: &mut IndexKeyBuf,
@@ -654,14 +613,15 @@ mod imp {
     ) -> Result<(), IdxMaintRefusal> {
         #[allow(clippy::disallowed_methods, reason = "meter: counts only; ADR-0219 D15 owns it")]
         let mut meter = EntryMeter::replay();
-        let evaluation = eval(&entry.program, root, limits, &mut meter)
-            .map_err(|_| IdxMaintRefusal::EntryFlood)?;
+        let (program, key_type, counters) = index.parts();
+        let evaluation =
+            eval(program, root, limits, &mut meter).map_err(|_| IdxMaintRefusal::EntryFlood)?;
         for &value in evaluation.values() {
-            let key = match_key(entry.key_type, value, key_buf, &mut meter)
+            let key = match_key(key_type, value, key_buf, &mut meter)
                 .map_err(|_| IdxMaintRefusal::EntryFlood)?;
             match key {
                 Ok(()) => sink(key_buf.as_bytes())?,
-                Err(skip) if skips == Skips::Counted => entry.counters.note_skip(skip),
+                Err(skip) if skips == Skips::Counted => counters.note_skip(skip),
                 Err(_) => {}
             }
         }
@@ -782,7 +742,7 @@ mod imp {
         /// degrades the index (ADR-0216 D18).
         fn collect_death_keys(
             &mut self,
-            entry: &mut AttachedIndex,
+            index: &mut Measured<'_>,
             hash: u64,
             root: MatchValue<'_>,
             limits: &EvalLimits,
@@ -791,7 +751,7 @@ mod imp {
             self.death_entries.clear();
             let MaintScratch { death_bytes, death_entries, key_buf, .. } = self;
             let mut key_bytes = 0usize;
-            eval_keys(entry, root, limits, key_buf, Skips::Counted, |encoded| {
+            eval_keys(index, root, limits, key_buf, Skips::Counted, |encoded| {
                 push_entry(death_bytes, death_entries, &mut key_bytes, encoded, 0, hash)
             })?;
             let bytes = &self.death_bytes;
@@ -979,7 +939,7 @@ mod imp {
     /// dropped unkept, every tree it reserved gives back this admit's share,
     /// so a refusal returns what the admit took before its `Err` leaves.
     struct Taking<'a> {
-        entries: &'a mut [AttachedIndex],
+        table: &'a mut AttachTable,
         taken: u64,
         /// Chunks the trees' shares allocated, a refused one's included.
         chunks: u64,
@@ -990,7 +950,7 @@ mod imp {
         /// for the allocator's refusal once the tree's share is held, so a
         /// planted refusal gives back this tree's share too.
         fn reserve(&mut self, ord: usize, ins: NonZeroU32) -> Result<(), IdxMaintRefusal> {
-            let tree = &mut self.entries[ord].tree;
+            let tree = self.table.tree_at(ord);
             let taken = tree.reserve(ins).map_err(reserve_refusal)?;
             self.taken |= 1 << ord;
             self.chunks += u64::from(taken);
@@ -1003,7 +963,7 @@ mod imp {
         /// A held share at `ord` that no insert reaches any more: its need
         /// falls to nothing, and a refusal later in this admit restores it.
         fn relax(&mut self, ord: usize) {
-            self.entries[ord].tree.relax();
+            self.table.tree_at(ord).relax();
             self.taken |= 1 << ord;
         }
 
@@ -1015,10 +975,11 @@ mod imp {
 
     impl Drop for Taking<'_> {
         fn drop(&mut self) {
-            for (ord, entry) in self.entries.iter_mut().enumerate() {
-                if self.taken & (1 << ord) != 0 {
-                    entry.tree.undo();
-                }
+            let mut taken = self.taken;
+            while taken != 0 {
+                let ord = taken.trailing_zeros() as usize;
+                taken &= taken - 1;
+                self.table.tree_at(ord).undo();
             }
         }
     }
@@ -1047,14 +1008,11 @@ mod imp {
     }
 
     /// Closes the reservation of every tree whose bit `reserved` sets.
-    fn close_trees(entries: &mut [AttachedIndex], reserved: u64, keep: Keep) {
-        if reserved == 0 {
-            return;
-        }
-        for (ord, entry) in entries.iter_mut().enumerate() {
-            if reserved & (1 << ord) != 0 {
-                entry.tree.close(keep);
-            }
+    fn close_trees(table: &mut AttachTable, mut reserved: u64, keep: Keep) {
+        while reserved != 0 {
+            let ord = reserved.trailing_zeros() as usize;
+            reserved &= reserved - 1;
+            table.tree_at(ord).close(keep);
         }
     }
 
@@ -1075,10 +1033,8 @@ mod imp {
     /// path pays (ADR-0072 D2).
     #[derive(Default)]
     pub(crate) struct CellIndexes {
-        entries: Vec<AttachedIndex>,
-        /// Which of `entries` a trim can free something of; made with the
-        /// first of them.
-        marks: Option<Rc<StoreMarks>>,
+        /// The entries, their states and trees (`attach.rs`).
+        table: AttachTable,
         /// Cached `!entries.is_empty()` — the write path's one branch.
         active: bool,
         /// Replay-time maintenance dial (ADR-0139 D7): `None` (boot
@@ -1095,9 +1051,6 @@ mod imp {
         cell: CellTrees,
         /// This store entered the cell's guard and has not exited it.
         guard_entered: bool,
-        /// Bit `ord` set ⇔ `entries[ord].lost_rebuild`, derived: the window's
-        /// fast path at `begin` is one branch on it.
-        lost: u64,
     }
 
     impl CellIndexes {
@@ -1188,14 +1141,13 @@ mod imp {
         }
 
         /// Voids the prune: returns the mask that was set; the unmasked
-        /// live indexes join `participating` (ADR-0139 D12 — the
+        /// measured indexes join `participating` (ADR-0139 D12 — the
         /// commit-half is about to evaluate them).
         fn clear_prune_mask(&mut self) -> u64 {
             let mask = core::mem::take(&mut self.scratch.prune_mask);
-            for (ord, entry) in self.entries.iter().enumerate() {
-                if mask & (1 << ord) != 0 && !entry.degraded {
-                    self.scratch.participating |= 1 << ord;
-                }
+            let mut plan = self.table.plan(Half::Hook(mask));
+            while let Some(index) = self.table.next(&mut plan) {
+                self.scratch.participating |= 1 << index.ord();
             }
             mask
         }
@@ -1205,66 +1157,36 @@ mod imp {
             self.scratch.open
         }
 
-        /// Installs one index (DDL create, seed, or store
-        /// materialization). `program_bytes` passed the ADR-0216 D11.4
-        /// gauntlet upstream — failure here is a violated invariant.
+        /// Installs one index queued (a `CREATE`'s apply, a boot's seed or a
+        /// store's materialization), kept where the catalog held it `Ready`.
+        /// `program_bytes` passed the ADR-0216 D11.4 gauntlet upstream —
+        /// failure here is a violated invariant.
         pub(crate) fn install(
             &mut self,
-            id: IndexId,
-            generation: u64,
-            key_type: IndexKeyType,
+            (id, generation, key_type): (IndexId, u64, IndexKeyType),
             program_bytes: &[u8],
+            kept: bool,
             issuer: &mut InstanceIssuer,
             trees: &CellTrees,
         ) {
-            debug_assert!(
-                self.entries.iter().all(|e| e.id != id),
-                "attach install is once per id (sync points, ADR-0139 D1)"
-            );
-            debug_assert!(self.entries.len() < INDEXES_PER_NODE_MAX);
+            debug_assert!(self.table.len() < INDEXES_PER_NODE_MAX);
+            debug_assert!(!self.scratch.open, "no bracket mark stands at a DDL apply");
             let program =
                 PathProgram::from_bytes(program_bytes).expect("registry validated the program");
-            let marks = self.marks.get_or_insert_with(|| Rc::new(StoreMarks::new(trees)));
-            let tree = IndexTree::new(key_type, issuer.mint());
-            self.entries.push(AttachedIndex {
-                id,
-                generation,
-                key_type,
-                program,
-                tree: MarkedTree::new(tree, self.entries.len(), marks),
-                degraded: false,
-                converged: false,
-                lost_rebuild: false,
-                rebuild: RebuildRequest::None,
-                counters: IdxCounters::default(),
-            });
+            self.table.install((id, generation, key_type), program, kept, issuer, trees);
             self.active = true;
         }
 
         /// Removes one index and its tree (drop completion).
         pub(crate) fn remove(&mut self, id: IndexId) {
-            self.entries.retain(|e| e.id != id);
-            for (ord, entry) in self.entries.iter_mut().enumerate() {
-                entry.tree.move_to(ord);
-            }
-            self.active = !self.entries.is_empty();
-            self.refresh_lost();
-        }
-
-        /// Recomputes the window's mask from the entries' own facts.
-        fn refresh_lost(&mut self) {
-            let mut mask = 0u64;
-            for (ord, entry) in self.entries.iter().enumerate() {
-                if entry.lost_rebuild {
-                    mask |= 1 << ord;
-                }
-            }
-            self.lost = mask;
+            debug_assert!(!self.scratch.open, "no bracket mark stands at a DDL apply");
+            self.table.remove(id);
+            self.active = self.table.len() > 0;
         }
 
         /// The marked trees' ordinals.
         fn mask(&self) -> u64 {
-            self.marks.as_ref().map_or(0, |marks| marks.mask())
+            self.table.marks_mask()
         }
 
         /// The marked trees.
@@ -1273,96 +1195,112 @@ mod imp {
             core::iter::from_fn(move || {
                 let ord = (mask != 0).then(|| mask.trailing_zeros() as usize)?;
                 mask &= mask - 1;
-                Some(self.entries[ord].id)
+                self.table.entries().nth(ord).map(|e| e.id)
             })
         }
 
         /// One trim step of `id`'s tree; answers the allocations freed.
         pub(crate) fn trim_step(&mut self, id: IndexId, budget: u32) -> u32 {
-            self.entry_mut(id).map_or(0, |entry| entry.tree.trim_step(budget))
+            self.table.trim_step(id, budget)
         }
 
         /// Every attached tree.
         pub(crate) fn trees(&self) -> impl Iterator<Item = (IndexId, &IndexTree)> {
-            self.entries.iter().map(|entry| (entry.id, &*entry.tree))
+            self.table.trees()
         }
 
-        /// Empties every tree, keeping declarations (`FLUSH*` — the
-        /// whole-namespace truncate hook, ADR-0072 D6).
+        /// Empties every tree, keeping declarations and states (`FLUSH*` —
+        /// the whole-namespace truncate hook, ADR-0072 D6).
         pub(crate) fn truncate_all(&mut self, issuer: &mut InstanceIssuer) {
-            for entry in &mut self.entries {
-                entry.empty(issuer);
-            }
+            self.table.truncate_all(issuer);
         }
 
-        /// Rebuild on this cell (generation already bumped by the
-        /// catalog): fresh tree, the veto, convergence and the rebuild
-        /// request cleared. The window stays: a lost bracket's index reopens
-        /// only where the walk this starts ends (ADR-0216 D3, D6).
-        pub(crate) fn reset_tree(
+        /// Queues `id` again: a `REBUILD`'s apply (the catalog bumped the
+        /// generation) or the cell's restart of a loss. The window stays: a
+        /// lost bracket's index reopens only where the walk this starts ends
+        /// (ADR-0216 D3, D6).
+        pub(crate) fn requeue(&mut self, id: IndexId, how: Requeue, issuer: &mut InstanceIssuer) {
+            self.table.requeue(id, how, issuer);
+        }
+
+        /// `id`'s state on this store.
+        pub(crate) fn state(&self, id: IndexId) -> Option<AttachState> {
+            self.table.state(id)
+        }
+
+        /// The one way into `Building` (ADR-0223 D16).
+        pub(crate) fn begin_walk(&mut self, id: IndexId) -> WalkBegin {
+            self.table.begin_walk(id)
+        }
+
+        /// The walk `token` of `id` ended: converged (ADR-0216 D7).
+        pub(crate) fn walk_ends(&mut self, id: IndexId, token: WalkToken) -> WalkEnd {
+            self.table.walk_ends(id, token)
+        }
+
+        /// Whether the walk `token` still walks its index here.
+        pub(crate) fn walking(&self, token: WalkToken) -> bool {
+            self.table.walking(token)
+        }
+
+        /// The walks parked here since the tick last took the count.
+        pub(crate) fn take_parked(&mut self) -> u32 {
+            self.table.take_parked()
+        }
+
+        /// `id`'s place in its store's turn while queued (ADR-0223 D16).
+        pub(crate) fn turn_key(&self, id: IndexId) -> Option<TurnKey> {
+            self.table.turn_key(id)
+        }
+
+        /// Whether an index of this store is building.
+        pub(crate) fn building(&self) -> bool {
+            self.table.building()
+        }
+
+        /// A stop mark of `(id, generation)` read by the cell's tick.
+        pub(crate) fn park_by_mark(
             &mut self,
-            id: IndexId,
-            new_generation: u64,
+            (id, generation): (IndexId, u64),
+            marker: inf_foundation::CellId,
             issuer: &mut InstanceIssuer,
-        ) {
-            if let Some(entry) = self.entry_mut(id) {
-                debug_assert!(new_generation > entry.generation, "rebuild bumps the generation");
-                entry.generation = new_generation;
-                // The plant: a closed index's rebuild keeps the tree the loss
-                // left stale, so the walk's inserts land beside its entries.
-                if !entry.lost_rebuild || !cfg!(inf_canary_rebuild_keeps_tree) {
-                    entry.empty(issuer);
-                }
-                entry.degraded = false;
-                entry.converged = false;
-                entry.rebuild = RebuildRequest::None;
-            }
+        ) -> bool {
+            self.table.park_by_mark(id, generation, marker, issuer)
         }
 
-        /// The sidecar's commit and tests set this; a walk's end goes through
-        /// [`walk_ended`](Self::walk_ended). The `Strict` found/fresh
-        /// asserts apply only past it.
-        pub(crate) fn set_converged(&mut self, id: IndexId, converged: bool) {
-            if let Some(entry) = self.entry_mut(id) {
-                entry.converged = converged;
-            }
+        /// `finish_load`, `commit_ready` (ADR-0223 D19).
+        pub(crate) fn mark_loaded(&mut self, id: IndexId) {
+            self.table.mark_loaded(id);
         }
 
-        /// This cell's walk of `id` ended (ADR-0216 D7): the tree is
-        /// converged, and a window a lost bracket opened closes. The walk that
-        /// ends began after the last loss, since a loss's veto parks a walk in
-        /// flight before its next slice (ADR-0139 A1.1 step 4).
-        pub(crate) fn walk_ended(&mut self, id: IndexId) {
-            if let Some(entry) = self.entry_mut(id) {
-                debug_assert!(!entry.degraded, "a vetoed walk parks; it never ends");
-                entry.converged = true;
-                entry.lost_rebuild = false;
-            }
-            self.refresh_lost();
+        pub(crate) fn commit_loaded(&mut self, id: IndexId) {
+            self.table.commit_loaded(id);
+        }
+
+        pub(crate) fn discharge(&mut self, id: IndexId, issuer: &mut InstanceIssuer) -> bool {
+            self.table.discharge(id, issuer)
+        }
+
+        /// Tests and benches: `id` converges at once.
+        #[cfg(any(test, feature = "test-support"))]
+        pub(crate) fn set_converged(&mut self, id: IndexId) {
+            self.table.set_converged(id);
         }
 
         /// The rebuild a lost bracket asked for `id`.
         pub(crate) fn rebuild_request(&self, id: IndexId) -> Option<RebuildRequest> {
-            self.entries.iter().find(|e| e.id == id).map(|e| e.rebuild)
+            self.table.entry(id).map(|e| e.rebuild)
         }
 
         /// Settles each request a loss left owed, by the catalog's state at
         /// that loss (ADR-0139 A1.1 step 3): an index `Ready` there asks for
         /// the node-wide rebuild; any other asks nothing, since a walk in
-        /// flight parks under the veto, and `rebuild` takes only `Ready`.
+        /// flight parks at the loss, and `rebuild` takes only `Ready`.
         pub(crate) fn settle_rebuild_requests(&mut self, catalog_ready: impl Fn(IndexId) -> bool) {
-            if self.lost == 0 {
+            if self.table.lost == 0 {
                 return;
             }
-            for entry in &mut self.entries {
-                if entry.rebuild == RebuildRequest::Owed {
-                    entry.rebuild = if catalog_ready(entry.id) {
-                        RebuildRequest::Asked
-                    } else {
-                        RebuildRequest::None
-                    };
-                }
-            }
+            self.table.settle_requests(catalog_ready);
         }
 
         /// Arms or disarms replay-time maintenance (ADR-0139 D7).
@@ -1374,88 +1312,89 @@ mod imp {
             self.replay
         }
 
-        /// Degrades every live index: the replay-refusal backstop
-        /// (recovery cannot refuse a record) and the death hook's `Over`
-        /// — a hook has no bracket mask, and the dying document may hold
-        /// keys in any index (ADR-0139 D9).
-        pub(crate) fn degrade_all_live(&mut self) {
-            for entry in &mut self.entries {
-                entry.degrade();
+        /// Stops every index of `plan`: the replay-refusal backstop
+        /// (recovery cannot refuse a record) and a hook's `Over` (ADR-0139
+        /// D9), whose dying document may hold keys in any of them.
+        fn stop_plan(&mut self, half: Half, cause: StopCause) {
+            let mut plan = self.table.plan(half);
+            let mut ords = 0u64;
+            while let Some(index) = self.table.next(&mut plan) {
+                ords |= 1 << index.ord();
+            }
+            self.stop_mask(ords, cause);
+        }
+
+        /// Stops each index whose bit `mask` sets.
+        fn stop_mask(&mut self, mut mask: u64, cause: StopCause) {
+            while mask != 0 {
+                let ord = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                self.table.stop(ord, cause);
             }
         }
 
-        pub(crate) fn is_degraded(&self, id: IndexId) -> Option<bool> {
-            self.entries.iter().find(|e| e.id == id).map(|e| e.degraded)
+        /// Unit tests: every index vetoed, as a replay's discard leaves it.
+        #[cfg(test)]
+        pub(crate) fn veto_all_for_test(&mut self) {
+            let ids: Vec<IndexId> = self.table.entries().map(|e| e.id).collect();
+            for id in ids {
+                if self.table.state(id) == Some(AttachState::Queued) {
+                    self.table.mark_loaded(id);
+                }
+            }
+            self.table.discard_loaded();
+            self.stop_plan(Half::Removal(0), StopCause::Sweep);
+        }
+
+        /// The serving veto: `Some(true)` while parked or vetoed.
+        pub(crate) fn is_vetoed(&self, id: IndexId) -> Option<bool> {
+            self.table.state(id).map(AttachState::is_vetoed)
         }
 
         pub(crate) fn tree(&self, id: IndexId) -> Option<&IndexTree> {
-            self.entries.iter().find(|e| e.id == id).map(|e| &*e.tree)
+            self.table.tree(id)
         }
 
+        #[cfg(any(test, feature = "test-support"))]
         pub(crate) fn tree_mut(&mut self, id: IndexId) -> Option<&mut MarkedTree> {
-            self.entries.iter_mut().find(|e| e.id == id).map(|e| &mut e.tree)
+            self.table.tree_mut(id)
+        }
+
+        /// The sidecar's stream into a queued tree (ADR-0078 D6).
+        pub(crate) fn load_tree(&mut self, id: IndexId) -> Option<&mut MarkedTree> {
+            self.table.load_tree(id)
         }
 
         /// Sidecar-eligible indexes on this store (M4.5-S06, ADR-0078
-        /// D1): converged and non-degraded only — a mid-backfill tree
-        /// is incomplete in a way no reader can repair, and a degraded
-        /// tree's contents are suspect by the veto's own definition.
-        /// Rows: `(id, generation, fixed8, entries)`.
+        /// D1): converged only — a building tree is incomplete in a way no
+        /// reader can repair, and a vetoed tree's contents are suspect by the
+        /// veto's own definition. Rows: `(id, generation, fixed8, entries)`.
         pub(crate) fn sidecar_candidates(&self) -> Vec<(IndexId, u64, bool, u64)> {
-            self.entries
-                .iter()
-                .filter(|e| e.converged && !e.degraded)
-                .map(|e| (e.id, e.generation, e.tree.fixed8(), e.tree.len()))
-                .collect()
+            self.table.converged_trees().collect()
         }
 
         /// Whether `(id, generation)` is still sidecar-eligible — the
         /// checkpoint driver re-checks between slices and abandons the
         /// stream (no FINAL) on any change (ADR-0078 D1).
         pub(crate) fn sidecar_eligible(&self, id: IndexId, generation: u64) -> bool {
-            self.entries
-                .iter()
-                .any(|e| e.id == id && e.generation == generation && e.converged && !e.degraded)
+            self.table.converged_trees().any(|(i, g, _, _)| i == id && g == generation)
         }
 
-        /// Empties one tree without touching generation or lifecycle —
-        /// the sidecar loader's body-class discard (ADR-0078 D6): the
-        /// entries are untrusted, the declaration is not.
+        /// Empties one queued tree, its state as it was — the sidecar
+        /// loader's body-class discard (ADR-0078 D6).
         pub(crate) fn reset_tree_contents(&mut self, id: IndexId, issuer: &mut InstanceIssuer) {
-            if let Some(entry) = self.entry_mut(id) {
-                entry.empty(issuer);
-            }
-        }
-
-        /// Discharges a veto raised during boot replay (ADR-0078 A1):
-        /// the tree empties and the veto clears — the boot-fresh state
-        /// the no-sidecar path has (ADR-0216 D8's rebuild without a
-        /// generation bump); the S05 walk starts from zero. `true` iff
-        /// the veto was set. Never a live-path repair: a serving cell's
-        /// veto clears only through the rebuild edge.
-        pub(crate) fn discharge_boot_veto(
-            &mut self,
-            id: IndexId,
-            issuer: &mut InstanceIssuer,
-        ) -> bool {
-            let Some(entry) = self.entry_mut(id) else { return false };
-            if !entry.degraded {
-                return false;
-            }
-            entry.empty(issuer);
-            entry.degraded = false;
-            entry.converged = false;
-            true
+            self.table.empty_queued(id, issuer);
         }
 
         pub(crate) fn counters(&self, id: IndexId) -> Option<IdxCounters> {
-            self.entries.iter().find(|e| e.id == id).map(AttachedIndex::counters_now)
+            self.table.entry(id).map(counters_now)
         }
 
         pub(crate) fn counters_fold(&self) -> IdxCounters {
             let mut total = self.store_counters;
-            for entry in &self.entries {
-                total.absorb(&entry.counters_now());
+            total.attach_defects += self.table.defects;
+            for entry in self.table.entries() {
+                total.absorb(&counters_now(entry));
             }
             total
         }
@@ -1464,14 +1403,10 @@ mod imp {
         /// source moved here by ADR-0139 D1, values unchanged).
         pub(crate) fn memory(&self) -> IndexMemory {
             let mut total = IndexMemory::default();
-            for entry in &self.entries {
-                total.absorb(entry.tree.memory());
+            for (_, tree) in self.trees() {
+                total.absorb(tree.memory());
             }
             total
-        }
-
-        fn entry_mut(&mut self, id: IndexId) -> Option<&mut AttachedIndex> {
-            self.entries.iter_mut().find(|e| e.id == id)
         }
 
         // ---- the bracket (ADR-0139 step table, per-store halves) ----
@@ -1519,13 +1454,7 @@ mod imp {
         fn lose_bracket(&mut self) {
             debug_assert!(self.scratch.open, "only an open bracket is lost");
             self.store_counters.bracket_lost += 1;
-            let mask = self.scratch.participating;
-            for (ord, entry) in self.entries.iter_mut().enumerate() {
-                if mask & (1 << ord) != 0 {
-                    entry.close_lost();
-                }
-            }
-            self.refresh_lost();
+            self.stop_mask(self.scratch.participating, StopCause::Loss);
             self.clear_scratch();
         }
 
@@ -1536,22 +1465,22 @@ mod imp {
         /// one that meets none opens as usual. A stopped index among those it
         /// meets makes the refusal stopped: retrying waits on it too.
         fn window(&mut self, pruned: Option<&PathProgram>) -> Result<(), IdxMaintRefusal> {
-            if self.lost == 0 {
+            if self.table.lost == 0 {
                 return Ok(());
             }
             let mut refusal = None;
-            for (ord, entry) in self.entries.iter().enumerate() {
-                if self.lost & (1 << ord) == 0 {
+            for (ord, entry) in self.table.entries().enumerate() {
+                if self.table.lost & (1 << ord) == 0 {
                     continue;
                 }
                 // The plant: the window refuses the whole store.
                 let untouched = !cfg!(inf_canary_window_refuses_store)
-                    && pruned.is_some_and(|path| programs_disjoint(path, &entry.program));
+                    && pruned.is_some_and(|path| self.table.disjoint(ord, path));
                 if untouched {
                     continue;
                 }
                 if refusal != Some(IdxMaintRefusal::RebuildWindowStopped) {
-                    refusal = Some(entry.window_refusal());
+                    refusal = Some(window_refusal(entry));
                 }
             }
             match refusal {
@@ -1604,13 +1533,13 @@ mod imp {
         /// provably disjoint ⇒ both evaluations skipped.
         fn set_prune_mask(&mut self, mutation_path: &PathProgram) {
             let mut mask = 0u64;
-            for (ord, entry) in self.entries.iter_mut().enumerate() {
-                if entry.degraded {
-                    continue;
-                }
-                if programs_disjoint(mutation_path, &entry.program) {
+            let mut plan = self.table.plan(Half::Removal(0));
+            while let Some(mut index) = self.table.next(&mut plan) {
+                let ord = index.ord();
+                let (program, _, counters) = index.parts();
+                if programs_disjoint(mutation_path, program) {
                     mask |= 1 << ord;
-                    entry.counters.maint_prunes += 1;
+                    counters.maint_prunes += 1;
                 }
             }
             self.scratch.prune_mask = mask;
@@ -1624,13 +1553,7 @@ mod imp {
             if cfg!(inf_canary_lazy_participation) {
                 return;
             }
-            let mut mask = 0u64;
-            for (ord, entry) in self.entries.iter().enumerate() {
-                if !entry.degraded && self.scratch.prune_mask & (1 << ord) == 0 {
-                    mask |= 1 << ord;
-                }
-            }
-            self.scratch.participating = mask;
+            self.scratch.participating = self.plan_mask(Half::Removal(self.scratch.prune_mask));
         }
 
         /// Evaluates one document state into the phase's entry set.
@@ -1645,7 +1568,7 @@ mod imp {
         ) -> Result<(), IdxMaintRefusal> {
             let Some(root) = root else { return Ok(()) };
             let limits = EvalLimits { max_matches };
-            let CellIndexes { entries, scratch, .. } = self;
+            let CellIndexes { table, scratch, .. } = self;
             let MaintScratch {
                 bytes,
                 old,
@@ -1657,18 +1580,17 @@ mod imp {
                 participating,
                 ..
             } = scratch;
-            let (list, phase_key_bytes) = match phase {
-                Phase::Old => (old, old_key_bytes),
-                Phase::New => (new, new_key_bytes),
+            let (list, phase_key_bytes, half) = match phase {
+                Phase::Old => (old, old_key_bytes, Half::Removal(*prune_mask)),
+                Phase::New => (new, new_key_bytes, Half::Insert(*prune_mask)),
             };
-            for (ord, entry) in entries.iter_mut().enumerate() {
-                if entry.degraded || *prune_mask & (1 << ord) != 0 {
-                    continue;
-                }
+            let mut plan = table.plan(half);
+            while let Some(mut index) = table.next(&mut plan) {
+                let ord = index.ord();
                 if cfg!(inf_canary_lazy_participation) {
                     *participating |= 1 << ord;
                 }
-                eval_keys(entry, root, &limits, key_buf, Skips::Counted, |encoded| {
+                eval_keys(&mut index, root, &limits, key_buf, Skips::Counted, |encoded| {
                     push_entry(bytes, list, phase_key_bytes, encoded, ord as u16, hash)
                 })?;
             }
@@ -1697,16 +1619,28 @@ mod imp {
             self.scratch.open = true;
         }
 
-        /// Marks every participating index degraded (the blast radius of
-        /// a bracket-level trip — ADR-0139 D12). The document mutation
+        /// The sweep (ADR-0139 D12): every participating index stops, the
+        /// blast radius of a bracket-level trip. The document mutation
         /// stands; serving refuses until rebuild.
-        fn degrade_participating(&mut self) {
-            let mask = self.scratch.participating;
-            for (ord, entry) in self.entries.iter_mut().enumerate() {
-                if mask & (1 << ord) != 0 {
-                    entry.degrade();
-                }
+        fn sweep(&mut self) {
+            self.stop_mask(self.scratch.participating, StopCause::Sweep);
+        }
+
+        /// The replay's backstop: recovery cannot refuse a record, so every
+        /// index it measures stops (a loaded one discards every loaded tree,
+        /// ADR-0223 D19).
+        fn replay_backstop(&mut self) {
+            self.stop_plan(Half::Removal(0), StopCause::Sweep);
+        }
+
+        /// The ordinals of `half`'s plan.
+        fn plan_mask(&mut self, half: Half) -> u64 {
+            let mut plan = self.table.plan(half);
+            let mut mask = 0u64;
+            while let Some(index) = self.table.next(&mut plan) {
+                mask |= 1 << index.ord();
             }
+            mask
         }
 
         /// The commit-half tail: compact the forgotten entries out, sort
@@ -1717,7 +1651,7 @@ mod imp {
         fn apply(&mut self, mode: MaintMode, ctx: &AliasCtx<'_>, max_matches: u32, keep: Keep) {
             debug_assert!(self.scratch.open, "apply without an open bracket");
             if fault::fire(crate::fault::IDX_APPLY_TRIP) {
-                self.degrade_participating();
+                self.sweep();
                 self.clear_scratch();
                 return;
             }
@@ -1737,16 +1671,16 @@ mod imp {
                 DiffEnd::Applied { touched } => {
                     // Cardinality reconciliation (ADR-0072 D5): tree len
                     // and its attribution agree after every bracket.
-                    for (ord, entry) in self.entries.iter().enumerate() {
+                    for (ord, (_, tree)) in self.table.trees().enumerate() {
                         if touched & (1 << ord) != 0 {
-                            debug_assert_eq!(entry.tree.len(), entry.tree.memory().entries);
+                            debug_assert_eq!(tree.len(), tree.memory().entries);
                         }
                     }
                     self.close_reservation(keep);
                 }
                 DiffEnd::WalkOver => {
                     self.store_counters.alias_walk_over += 1;
-                    self.degrade_participating();
+                    self.sweep();
                 }
             }
             self.scratch.bytes = bytes;
@@ -1941,7 +1875,7 @@ mod imp {
             match lane {
                 AdmitLane::Live => Err(refusal),
                 AdmitLane::Replay => {
-                    self.degrade_all_live();
+                    self.replay_backstop();
                     self.clear_scratch();
                     Ok(IdxAdmit { kind: AdmitKind::Degraded })
                 }
@@ -2053,8 +1987,8 @@ mod imp {
         /// index is a sparse skip either side of the patch).
         fn fixed8_participating(&self) -> usize {
             let mask = self.scratch.participating;
-            let ords = self.entries.iter().enumerate();
-            ords.filter(|(ord, e)| mask & (1 << ord) != 0 && e.key_type.fixed8()).count()
+            let ords = self.table.entries().enumerate();
+            ords.filter(|(ord, e)| mask & (1 << ord) != 0 && e.key_type().fixed8()).count()
         }
 
         /// The trees' share of the admit (ADR-0139 D5): each participating
@@ -2070,7 +2004,7 @@ mod imp {
                 return Ok(());
             }
             let (mask, held) = (self.scratch.participating, self.scratch.reserved);
-            let mut taking = Taking { entries: &mut self.entries, taken: 0, chunks: 0 };
+            let mut taking = Taking { table: &mut self.table, taken: 0, chunks: 0 };
             let mut refused = None;
             for (ord, &ins) in ins.iter().enumerate() {
                 let bit = 1 << ord;
@@ -2116,8 +2050,8 @@ mod imp {
                     }
                     AdmitState::Staged(Stage::InPlace) | AdmitState::Published(Stage::InPlace) => {
                         let mask = self.scratch.participating;
-                        for (ord, entry) in self.entries.iter().enumerate() {
-                            if mask & (1 << ord) != 0 && entry.key_type.fixed8() {
+                        for (ord, entry) in self.table.entries().enumerate() {
+                            if mask & (1 << ord) != 0 && entry.key_type().fixed8() {
                                 ins[ord] += 1;
                             }
                         }
@@ -2133,22 +2067,22 @@ mod imp {
         /// The `ins = 0` arm's trees (I6): every held share relaxes, and
         /// nothing is asked of the allocator.
         fn relax_trees(&mut self) {
-            let held = self.scratch.reserved;
-            for (ord, entry) in self.entries.iter_mut().enumerate() {
-                if held & (1 << ord) != 0 {
-                    entry.tree.relax();
-                }
+            let mut held = self.scratch.reserved;
+            while held != 0 {
+                let ord = held.trailing_zeros() as usize;
+                held &= held - 1;
+                self.table.tree_at(ord).relax();
             }
         }
 
         /// The open bracket's reservation, closed on every tree that holds it.
         fn close_reservation(&mut self, keep: Keep) {
-            close_trees(&mut self.entries, self.scratch.reserved, keep);
+            close_trees(&mut self.table, self.scratch.reserved, keep);
             self.scratch.reserved = 0;
             // I3: the mask names every tree an admit reserved, so no share
             // outlives its bracket into the next one.
             debug_assert!(
-                self.entries.iter().all(|entry| !entry.tree.holds_reservation()),
+                self.table.trees().all(|(_, tree)| !tree.holds_reservation()),
                 "a tree holds a share its bracket's mask does not name"
             );
         }
@@ -2197,32 +2131,25 @@ mod imp {
         /// sequential with the walk on the single-threaded cell).
         ///
         /// # Errors
-        /// `Err(())` after degrading the index (ADR-0216 D18).
+        /// `Err(())` once the walking index is stopped: parked here by its
+        /// own stop (ADR-0216 D18), or no longer the walk `token`'s.
         pub(crate) fn backfill_insert_doc(
             &mut self,
-            id: IndexId,
+            token: WalkToken,
             hash: u64,
             root: MatchValue<'_>,
             max_matches: u32,
         ) -> Result<u32, ()> {
             debug_assert!(!self.scratch.open, "backfill slices never run inside a bracket");
             let limits = EvalLimits { max_matches };
-            let CellIndexes { entries, scratch, .. } = self;
-            let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
-                debug_assert!(false, "backfill job outlived its attach entry (sync point bug)");
-                return Err(());
-            };
-            debug_assert!(!entry.converged, "a converged index never backfills");
-            if entry.degraded {
-                return Err(());
-            }
-            let inserted = backfill_insert_keys(entry, scratch, hash, root, &limits);
+            let CellIndexes { table, scratch, .. } = self;
+            let mut plan = table.plan(Half::Walk(token));
+            let Some(mut index) = table.next(&mut plan) else { return Err(()) };
+            let ord = index.ord();
+            let inserted = backfill_insert_keys(&mut index, scratch, hash, root, &limits);
             // Every exit: a refused document's keys are scratch too.
             scratch.release_death();
-            if inserted.is_err() {
-                entry.degrade();
-            }
-            inserted
+            inserted.map_err(|cause| table.stop(ord, cause))
         }
 
         /// The record-death hook (ADR-0072 D6, ADR-0139 D2 rule 2):
@@ -2245,28 +2172,29 @@ mod imp {
             self.store_counters.note_walk(tally.groups);
             let AliasWalk::Complete(view) = walk else {
                 self.store_counters.alias_walk_over += 1;
-                self.degrade_all_live();
+                self.stop_plan(Half::Hook(mask), StopCause::Over);
                 return;
             };
             if !view.is_empty() {
                 self.store_counters.alias_groups += 1;
             }
             let limits = EvalLimits { max_matches };
-            let CellIndexes { entries, scratch, .. } = self;
-            for (ord, entry) in entries.iter_mut().enumerate() {
-                if entry.degraded || mask & (1 << ord) == 0 {
-                    continue;
-                }
+            let CellIndexes { table, scratch, .. } = self;
+            let mut plan = table.plan(Half::Hook(mask));
+            let mut stopped = 0u64;
+            while let Some(mut index) = table.next(&mut plan) {
                 // A document whose evaluation exceeds the caps cannot
-                // have been inserted whole; degrade rather than leak.
-                if scratch.collect_death_keys(entry, hash, root, &limits).is_err()
-                    || mark_held_by_members(ctx, &view, entry, scratch, &limits).is_err()
+                // have been inserted whole; stop rather than leak.
+                if scratch.collect_death_keys(&mut index, hash, root, &limits).is_err()
+                    || mark_held_by_members(ctx, &view, &mut index, scratch, &limits).is_err()
                 {
-                    entry.degrade();
+                    stopped |= 1 << index.ord();
                     continue;
                 }
-                remove_unheld_death_entries(entry, scratch, &view);
+                remove_unheld_death_entries(&mut index, scratch, &view);
             }
+            self.stop_mask(stopped, StopCause::OwnMeasure);
+            let scratch = &mut self.scratch;
             // Every path that filled the death buffers ends here; the
             // two returns above precede the first fill.
             scratch.release_death();
@@ -2280,15 +2208,15 @@ mod imp {
     /// be indexed at all: degrade rather than serve a partial projection
     /// (the death-hook rule, ADR-0216 D18).
     fn backfill_insert_keys(
-        entry: &mut AttachedIndex,
+        index: &mut Measured<'_>,
         scratch: &mut MaintScratch,
         hash: u64,
         root: MatchValue<'_>,
         limits: &EvalLimits,
-    ) -> Result<u32, ()> {
-        let collected = scratch.collect_death_keys(entry, hash, root, limits).is_ok();
+    ) -> Result<u32, StopCause> {
+        let collected = scratch.collect_death_keys(index, hash, root, limits).is_ok();
         if !collected || fault::fire(crate::fault::IDX_BACKFILL_TRIP) {
-            return Err(());
+            return Err(StopCause::OwnMeasure);
         }
         // In range: a document's entries are at most the bracket's entry cap.
         let Some(ins) = NonZeroU32::new(scratch.death_entries.len() as u32) else {
@@ -2296,16 +2224,16 @@ mod imp {
         };
         // The walk's batch owns its need as an admit does (ADR-0139 D5); a
         // refusal parks the build (ADR-0077 D7).
-        entry.tree.reserve(ins).map_err(drop)?;
-        let inserted = insert_walked(entry, scratch, hash);
-        entry.tree.close(Keep::Spare);
-        inserted
+        index.tree_mut().reserve(ins).map_err(|_| StopCause::Shortage)?;
+        let inserted = insert_walked(index, scratch, hash);
+        index.tree_mut().close(Keep::Spare);
+        inserted.map_err(|()| StopCause::Shortage)
     }
 
     /// The walked document's sorted, deduplicated keys into the tree, drawing
     /// what its reservation owns.
     fn insert_walked(
-        entry: &mut AttachedIndex,
+        index: &mut Measured<'_>,
         scratch: &MaintScratch,
         hash: u64,
     ) -> Result<u32, ()> {
@@ -2322,7 +2250,7 @@ mod imp {
             previous = Some(e);
             // Past the reservation, only a defect or a plant: the fallback's
             // refusal degrades the index at the caller.
-            if entry.tree.insert(key_of(e), pk_ref).map_err(|_| ())? {
+            if index.tree_mut().insert(key_of(e), pk_ref).map_err(|_| ())? {
                 fresh += 1;
             }
         }
@@ -2335,7 +2263,7 @@ mod imp {
     fn mark_held_by_members(
         ctx: &AliasCtx<'_>,
         view: &AliasView,
-        entry: &mut AttachedIndex,
+        index: &mut Measured<'_>,
         scratch: &mut MaintScratch,
         limits: &EvalLimits,
     ) -> Result<(), IdxMaintRefusal> {
@@ -2345,18 +2273,18 @@ mod imp {
             // document is physically present, so it holds.
             let Some(root) = ctx.doc_root(member) else { continue };
             let mut marks = 0u64;
-            let marked = eval_keys(entry, root, limits, key_buf, Skips::Silent, |encoded| {
+            let marked = eval_keys(index, root, limits, key_buf, Skips::Silent, |encoded| {
                 marks += mark_held(death_entries, death_bytes, 0, encoded);
                 Ok(())
             });
-            entry.counters.alias_held_marks += marks;
+            index.counters().alias_held_marks += marks;
             marked?;
         }
         Ok(())
     }
 
     fn remove_unheld_death_entries(
-        entry: &mut AttachedIndex,
+        index: &mut Measured<'_>,
         scratch: &MaintScratch,
         view: &AliasView,
     ) {
@@ -2370,12 +2298,12 @@ mod imp {
                 continue;
             }
             if e.ord & ORD_HELD != 0 {
-                entry.counters.alias_kept += 1;
+                index.counters().alias_kept += 1;
                 continue;
             }
-            let found = entry.tree.remove(key_of(e), view);
-            entry.counters.maint_removes += 1;
-            if entry.converged {
+            let found = index.tree_mut().remove(key_of(e), view);
+            index.counters().maint_removes += 1;
+            if index.strict() {
                 debug_assert!(found, "Strict: a converged death removal finds its entry");
             }
         }
@@ -2471,14 +2399,16 @@ mod imp {
             };
             // Re-read: the enumeration may have marked this entry held.
             let candidate = self.indexes.scratch.old[oi];
-            let entry = &mut self.indexes.entries[candidate.ordinal()];
+            let Some(mut index) = self.indexes.table.measured_at(candidate.ordinal()) else {
+                return true;
+            };
             if candidate.ord & ORD_HELD != 0 {
-                entry.counters.alias_kept += 1;
+                index.counters().alias_kept += 1;
                 return true;
             }
-            let found = entry.tree.remove(candidate.key_in(self.bytes), view);
-            entry.counters.maint_removes += 1;
-            if entry.converged && self.mode == MaintMode::Strict {
+            let found = index.tree_mut().remove(candidate.key_in(self.bytes), view);
+            index.counters().maint_removes += 1;
+            if index.strict() && self.mode == MaintMode::Strict {
                 debug_assert!(found, "Strict: a converged remove finds its entry");
             }
             true
@@ -2490,7 +2420,7 @@ mod imp {
         /// `None` ⇔ `Over`.
         fn enumerate(&mut self, hash: u64) -> Option<AliasView<'c>> {
             let ctx = self.ctx;
-            let CellIndexes { entries, scratch, store_counters, .. } = &mut *self.indexes;
+            let CellIndexes { table, scratch, store_counters, .. } = &mut *self.indexes;
             let in_write_set = |key: &[u8]| scratch.write_set_hit(hash, key) == WriteSetHit::Key;
             let (walk, tally) =
                 alias_view(ctx.index, hash, |_| false, |a| ctx.inspect(a, hash, in_write_set));
@@ -2506,21 +2436,23 @@ mod imp {
             let run = &mut old[start..start + len];
             for member in view.members() {
                 let Some(root) = ctx.doc_root(member) else { continue };
-                for (ord, entry) in entries.iter_mut().enumerate() {
-                    if entry.degraded || *participating & (1 << ord) == 0 {
-                        continue;
-                    }
+                let mut ords = *participating;
+                while ords != 0 {
+                    let ord = ords.trailing_zeros() as usize;
+                    ords &= ords - 1;
+                    let Some(mut index) = table.measured_at(ord) else { continue };
                     let mut marks = 0u64;
+                    let limits = &self.limits;
                     let marked =
-                        eval_keys(entry, root, &self.limits, key_buf, Skips::Silent, |encoded| {
-                            marks += mark_held(run, self.bytes, ord as u16, encoded);
+                        eval_keys(&mut index, root, limits, key_buf, Skips::Silent, |key| {
+                            marks += mark_held(run, self.bytes, ord as u16, key);
                             Ok(())
                         });
-                    entry.counters.alias_held_marks += marks;
+                    index.counters().alias_held_marks += marks;
                     // A member that cannot be evaluated whole cannot
                     // have been inserted whole (ADR-0216 D18).
                     if marked.is_err() {
-                        entry.degrade();
+                        table.stop(ord, StopCause::OwnMeasure);
                     }
                 }
             }
@@ -2531,12 +2463,13 @@ mod imp {
         /// after the reservation is the backstop, not a control path.
         fn insert_at(&mut self, ni: usize) -> u64 {
             let candidate = self.indexes.scratch.new[ni];
-            let entry = &mut self.indexes.entries[candidate.ordinal()];
+            let ord = candidate.ordinal();
+            let Some(mut index) = self.indexes.table.measured_at(ord) else { return 0 };
             let key = candidate.key_in(self.bytes);
-            match entry.tree.insert(key, PkRef::from_key_hash(candidate.entry_ref)) {
+            match index.tree_mut().insert(key, PkRef::from_key_hash(candidate.entry_ref)) {
                 Ok(fresh) => {
-                    entry.counters.maint_inserts += 1;
-                    let strict = entry.converged && self.mode == MaintMode::Strict;
+                    index.counters().maint_inserts += 1;
+                    let strict = index.strict() && self.mode == MaintMode::Strict;
                     // Finding the pair present is legal iff an alias
                     // holds the key (ADR-0139 D2 rule 3).
                     #[cfg(debug_assertions)]
@@ -2547,7 +2480,7 @@ mod imp {
                     1 << candidate.ordinal()
                 }
                 Err(_) => {
-                    entry.degrade();
+                    self.indexes.table.stop(ord, StopCause::Shortage);
                     0
                 }
             }
@@ -2561,22 +2494,23 @@ mod imp {
         /// unfinished walk is not this check's finding.
         fn alias_holds(&mut self, candidate: ScratchEntry) -> bool {
             let ctx = self.ctx;
-            let CellIndexes { entries, scratch, .. } = &mut *self.indexes;
+            let CellIndexes { table, scratch, .. } = &mut *self.indexes;
             let hash = candidate.entry_ref;
             let in_write_set = |key: &[u8]| scratch.write_set_hit(hash, key) == WriteSetHit::Key;
             let (walk, _) =
                 alias_view(ctx.index, hash, |_| false, |a| ctx.inspect(a, hash, in_write_set));
             let AliasWalk::Complete(view) = walk else { return true };
             let wanted = candidate.key_in(self.bytes);
-            let entry = &mut entries[candidate.ordinal()];
+            let Some(mut index) = table.measured_at(candidate.ordinal()) else { return true };
             let mut holds = false;
             for member in view.members() {
                 let Some(root) = ctx.doc_root(member) else { continue };
                 let key_buf = &mut scratch.key_buf;
-                let _ = eval_keys(entry, root, &self.limits, key_buf, Skips::Silent, |encoded| {
-                    holds |= encoded == wanted;
-                    Ok(())
-                });
+                let _ =
+                    eval_keys(&mut index, root, &self.limits, key_buf, Skips::Silent, |encoded| {
+                        holds |= encoded == wanted;
+                        Ok(())
+                    });
             }
             holds
         }
@@ -2779,7 +2713,7 @@ mod imp {
                 // owned, so only a defect or a plant reaches this. The
                 // mutation stands and the participating indexes degrade,
                 // counted (D12).
-                self.idx.degrade_participating();
+                self.idx.sweep();
                 self.idx.clear_scratch();
                 return;
             }
@@ -2877,14 +2811,14 @@ mod imp {
             }
             if self.idx_bracket_enter().is_err() {
                 debug_assert!(false, "replay runs no command, so no span holds the guard");
-                self.idx.degrade_all_live();
+                self.idx.replay_backstop();
                 return None;
             }
             match self.idx_bracket_begin(&[key], None) {
                 Ok(bracket) => Some(ReplayBracket { bracket, mode }),
                 Err(_) => {
                     self.idx_bracket_exit();
-                    self.idx.degrade_all_live();
+                    self.idx.replay_backstop();
                     None
                 }
             }
@@ -2908,14 +2842,15 @@ mod imp {
     impl CellIndexes {
         /// ADR-0139 D12 at the commit-half: every index the bracket can
         /// touch is in the participating set.
-        fn debug_assert_participation(&self) {
+        fn debug_assert_participation(&mut self) {
             if cfg!(inf_canary_lazy_participation) {
                 return;
             }
-            for (ord, entry) in self.entries.iter().enumerate() {
-                let expected = !entry.degraded && self.scratch.prune_mask & (1 << ord) == 0;
+            let mut plan = self.table.plan(Half::Removal(self.scratch.prune_mask));
+            while let Some(index) = self.table.next(&mut plan) {
+                let ord = index.ord();
                 debug_assert!(
-                    !expected || self.scratch.participating & (1 << ord) != 0,
+                    self.scratch.participating & (1 << ord) != 0,
                     "index ordinal {ord} can be touched but is not participating"
                 );
             }
@@ -3015,13 +2950,13 @@ mod tests {
         let mut issuer = InstanceIssuer::new();
         let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
         store.idx.install(
-            IndexId(1),
-            1,
-            IndexKeyType::I64,
+            (IndexId(1), 1, IndexKeyType::I64),
             program("$.n").as_bytes(),
+            false,
             &mut issuer,
             &Default::default(),
         );
+        store.idx.set_converged(IndexId(1));
         let (member, alias) = forced_collision_pair(7);
         assert_eq!(store.hash_key(&member), store.hash_key(&alias));
         for n in [1usize, WRITE_SET_LINEAR_MAX, WRITE_SET_LINEAR_MAX + 1, 4 * WRITE_SET_LINEAR_MAX]
@@ -3062,13 +2997,13 @@ mod tests {
         let mut issuer = InstanceIssuer::new();
         let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
         store.idx.install(
-            IndexId(1),
-            1,
-            IndexKeyType::Utf8,
+            (IndexId(1), 1, IndexKeyType::Utf8),
             program("$.tags[*]").as_bytes(),
+            false,
             &mut issuer,
             &Default::default(),
         );
+        store.idx.set_converged(IndexId(1));
         let now = Nanos(1_000_000_000);
         let tags: Vec<String> = (0..20_000).map(|i| format!("\"t{i:05}\"")).collect();
         let json = format!(r#"{{"tags":[{}]}}"#, tags.join(","));
@@ -3105,13 +3040,13 @@ mod tests {
         let mut issuer = InstanceIssuer::new();
         let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
         store.idx.install(
-            IndexId(1),
-            1,
-            IndexKeyType::I64,
+            (IndexId(1), 1, IndexKeyType::I64),
             program("$.n").as_bytes(),
+            false,
             &mut issuer,
             &Default::default(),
         );
+        store.idx.set_converged(IndexId(1));
         let names: Vec<Vec<u8>> = (0..512u32).map(|i| format!("{i:0>255}").into_bytes()).collect();
         let keys: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
         store.idx_bracket_enter().expect("the guard is free");
@@ -3154,12 +3089,19 @@ mod tests {
         let install = |store: &mut CellStore, issuer: &mut InstanceIssuer| {
             let tags = program("$.tags[*]");
             let trees = Default::default();
-            store.idx.install(TAGS, 1, IndexKeyType::Utf8, tags.as_bytes(), issuer, &trees);
+            store.idx.install(
+                (TAGS, 1, IndexKeyType::Utf8),
+                tags.as_bytes(),
+                false,
+                issuer,
+                &trees,
+            );
         };
         // An indexed store takes a document write only in a bracket; a bare
         // seed is a document written before the declaration.
         if indexed {
             install(&mut store, &mut issuer);
+            store.idx.set_converged(TAGS);
         }
         let tags: Vec<String> = (0..20_000).map(|i| format!("\"t{i:05}\"")).collect();
         let json = format!(r#"{{"tags":[{}]}}"#, tags.join(","));
@@ -3203,7 +3145,10 @@ mod tests {
         assert_retained_within_bound(&store, "death hook");
 
         let mut store = big_doc_store(false);
-        store.idx_backfill_slice(TAGS, 0, u32::MAX, u32::MAX, NOW);
+        let crate::index_maint::WalkBegin::Began(token) = store.idx.begin_walk(TAGS) else {
+            panic!("queued")
+        };
+        store.idx_backfill_slice(token, 0, u32::MAX, u32::MAX, NOW);
         assert_eq!(store.idx.tree(TAGS).map(|t| t.len()), Some(20_000));
         assert_retained_within_bound(&store, "backfill");
     }
@@ -3218,7 +3163,10 @@ mod tests {
         use inf_foundation::fault::{self, FaultSpec};
         let evaluate = |store: &mut CellStore, backfill: bool| {
             if backfill {
-                store.idx_backfill_slice(TAGS, 0, u32::MAX, u32::MAX, NOW);
+                let crate::index_maint::WalkBegin::Began(token) = store.idx.begin_walk(TAGS) else {
+                    panic!("queued")
+                };
+                store.idx_backfill_slice(token, 0, u32::MAX, u32::MAX, NOW);
             } else {
                 assert!(store.del(BIG, NOW), "an unbracketed death runs the hook");
             }
@@ -3238,7 +3186,7 @@ mod tests {
                 let fired = fault::fired(crate::fault::IDX_SCRATCH_REFUSE);
                 fault::disarm_all();
                 assert_eq!(fired, 1, "site {nth} of {sites}");
-                assert_eq!(store.idx.is_degraded(TAGS), Some(true), "a death cannot refuse");
+                assert_eq!(store.idx.is_vetoed(TAGS), Some(true), "a death cannot refuse");
                 assert_retained_within_bound(&store, "refused evaluation");
             }
         }
@@ -3246,7 +3194,7 @@ mod tests {
         fault::arm(crate::fault::IDX_BACKFILL_TRIP, FaultSpec::Always);
         evaluate(&mut store, true);
         fault::disarm_all();
-        assert_eq!(store.idx.is_degraded(TAGS), Some(true), "the plant is live");
+        assert_eq!(store.idx.is_vetoed(TAGS), Some(true), "the plant is live");
         assert_retained_within_bound(&store, "backfill trip");
     }
 
@@ -3286,7 +3234,7 @@ mod tests {
         let fired = fault::fired(crate::fault::IDX_SCRATCH_REFUSE);
         fault::disarm_all();
         assert_eq!(fired, 0, "the commit-half re-evaluated into scratch it already owned");
-        assert_eq!(store.idx.is_degraded(TAGS), Some(false));
+        assert_eq!(store.idx.is_vetoed(TAGS), Some(false));
         assert_eq!(store.idx.tree(TAGS).map(|t| t.len()), Some(20_000), "the victim's key left");
         assert_retained_within_bound(&store, "bracket close");
     }
@@ -3305,8 +3253,10 @@ mod tests {
         let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
         let trees = Default::default();
         let (v, s) = (program("$.v"), program("$.s"));
-        store.idx.install(number, 1, IndexKeyType::I64, v.as_bytes(), &mut issuer, &trees);
-        store.idx.install(text, 2, IndexKeyType::Utf8, s.as_bytes(), &mut issuer, &trees);
+        store.idx.install((number, 1, IndexKeyType::I64), v.as_bytes(), false, &mut issuer, &trees);
+        store.idx.set_converged(number);
+        store.idx.install((text, 2, IndexKeyType::Utf8), s.as_bytes(), false, &mut issuer, &trees);
+        store.idx.set_converged(text);
         store.idx.tree_mut(text).expect("attached").plant_heap_full();
         let memory =
             |store: &CellStore| [number, text].map(|id| store.idx.tree(id).map(|t| t.memory()));
@@ -3328,7 +3278,7 @@ mod tests {
         let admitted = set(&mut store, b"n", br#"{"v":8}"#);
         assert_eq!(admitted, Ok(()), "the control: no insert reaches the full heap");
         assert_eq!(store.idx.tree(number).map(|t| t.len()), Some(1));
-        assert_eq!(store.idx.is_degraded(text), Some(false), "a refusal degrades nothing");
+        assert_eq!(store.idx.is_vetoed(text), Some(false), "a refusal degrades nothing");
     }
 
     /// The ADR-0139 D6 rule, case by case: only a proven per-step

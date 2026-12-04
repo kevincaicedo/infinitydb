@@ -962,6 +962,8 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         // ends, a gauge (ADR-0139 A1.1).
         let lost = ks.idx_counters_total().lost_rebuilding;
         push(text, &format!("idx_lost_bracket_rebuilding:{lost}"));
+        // A build waiting for its store's turn (ADR-0223 D16).
+        push(text, &format!("idx_backfill_queued:{}", backfill.queued));
         push(text, &format!("idx_backfill_walking:{}", backfill.walking));
         push(text, &format!("idx_backfill_parked:{}", backfill.parked));
         push(text, &format!("idx_backfill_published:{}", backfill.published));

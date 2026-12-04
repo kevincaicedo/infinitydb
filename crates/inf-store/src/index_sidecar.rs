@@ -233,7 +233,13 @@ impl SidecarLoader {
         }
         for at in 0..self.records.len() {
             let rec = &self.records[at];
-            if matches!(rec.state, LoadState::Loaded { .. }) && !self.armed.contains(&rec.ns) {
+            if !matches!(rec.state, LoadState::Loaded { .. }) {
+                continue;
+            }
+            // Marked before `CatchUp` is armed: the loaded trees are the
+            // tail's holders, no strict assert armed (ADR-0223 D19).
+            ks.idx_mark_loaded(rec.ns, rec.id);
+            if !self.armed.contains(&rec.ns) {
                 self.armed.push(rec.ns);
             }
         }
@@ -285,7 +291,7 @@ impl SidecarLoader {
             if let SidecarBootDecision::Loaded { entries } = decision {
                 info.loaded += 1;
                 info.entries_loaded += entries;
-                ks.idx_set_converged(ns, id, true);
+                ks.idx_commit_loaded(ns, id);
                 ks.idx_registry_mut()
                     .set_cell_state(id, IndexState::Ready)
                     .expect("a seeded index is Backfilling; Backfilling → Ready is a D3 edge");

@@ -131,8 +131,8 @@ impl Harness {
         declare(&mut ks, IDX_TAGS, "$.tags[*]");
         ks.db_mut(0);
         // Converged: the `Strict` found/fresh asserts are part of the oracle.
-        ks.idx_set_converged(NS, IDX_V, true);
-        ks.idx_set_converged(NS, IDX_TAGS, true);
+        ks.idx_set_converged(NS, IDX_V);
+        ks.idx_set_converged(NS, IDX_TAGS);
         Harness { ks, model: BTreeMap::new(), now_ms: 1_000, tallies: Tallies::default() }
     }
 

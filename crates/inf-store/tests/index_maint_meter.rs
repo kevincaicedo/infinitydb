@@ -25,10 +25,12 @@ use std::collections::BTreeSet;
 use inf_doc::apply::{ApplyOp, apply};
 use inf_doc::path::{EntryMeter, EvalLimits, compile};
 use inf_doc::{CanonicalDoc, DocLimits, HEADER_LEN, JsonParser, TapeDoc};
+use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_store::{
-    BackfillBudget, CellStore, IdxMaintRefusal, IndexId, IndexKeyType, IndexSpec, IndexState,
-    Keyspace, NsId, OrderedCursor, StoreConfig,
+    AttachState, BackfillBudget, CellStore, IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType,
+    IndexScalar, IndexSpec, IndexState, KeyHasher, Keyspace, NsId, OrderedCursor, ParkedBy, PkRef,
+    StopCause, StoreConfig, index_key_encode,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -71,11 +73,18 @@ fn declare(ks: &mut Keyspace, id: u32, path: &str) {
     .expect("declare");
 }
 
-/// A keyspace with index `n + 1` on the `n`th path.
+/// A keyspace with index `n + 1` on the `n`th path, each declared over an
+/// empty store and walked by one tick before any write: a queued index
+/// measures no write, so a row green only because its index waits is red here.
 fn keyspace(paths: &[String]) -> Keyspace {
     let mut ks = Keyspace::new(StoreConfig::default());
-    for (n, path) in paths.iter().enumerate() {
-        declare(&mut ks, u32::try_from(n + 1).expect("few indexes"), path);
+    let ids = 1..=u32::try_from(paths.len()).expect("few indexes");
+    for (id, path) in ids.clone().zip(paths) {
+        declare(&mut ks, id, path);
+    }
+    ks.idx_backfill_tick(NOW, BackfillBudget::default());
+    for id in ids {
+        assert_eq!(phase(&ks, id), AttachState::Converged, "index {id} walked the empty store");
     }
     ks
 }
@@ -486,4 +495,195 @@ fn a_pruned_index_equals_a_rebuild_over_generated_writes() {
         .expect("the prune's premise");
     let engaged = pruned_writes.get();
     assert!(engaged >= 128, "VACUOUS: {engaged} generated writes pruned the index");
+}
+
+// ---- a store's indexes as one state each, built in turn (ADR-0223 table 2, D16) ----
+
+/// One document a slice: the walk spans ticks.
+const SLICE: BackfillBudget = BackfillBudget { max_docs: 1, max_steps: 1 };
+
+/// `docs` documents `d<n>` = `{"a":[n],"b":n}` written before `ids` are
+/// declared over `$.a[*]` and `$.b`, alternately.
+fn in_turn(docs: u64, ids: &[u32], max_matches: u32) -> Keyspace {
+    let cfg = StoreConfig { doc_max_path_matches: max_matches, ..StoreConfig::default() };
+    let mut ks = Keyspace::new(cfg);
+    for (key, n) in in_turn_docs(docs) {
+        put(&mut ks, &key, &format!(r#"{{"a":[{n}],"b":{n}}}"#));
+    }
+    for &id in ids {
+        declare(&mut ks, id, if id % 2 == 1 { "$.a[*]" } else { "$.b" });
+    }
+    ks
+}
+
+/// The documents `in_turn` writes, as `(key, n)`.
+fn in_turn_docs(docs: u64) -> Vec<(Vec<u8>, i64)> {
+    (0..docs).map(|n| (format!("d{n}").into_bytes(), i64::try_from(n).expect("few"))).collect()
+}
+
+/// The in-turn rows' oracle, from the documents alone: `{"a":[n],"b":n}`
+/// under `key` is one entry `(n, key)` of either path. Its own arithmetic, no
+/// tree and no walk.
+fn expected(docs: &[(Vec<u8>, i64)]) -> BTreeSet<(Vec<u8>, u64)> {
+    let mut buf = IndexKeyBuf::new();
+    let hasher = KeyHasher::default();
+    let entry = |(key, n): &(Vec<u8>, i64)| {
+        index_key_encode(IndexKeyType::I64, IndexScalar::I64(*n), &mut buf).expect("an i64 key");
+        (buf.as_bytes().to_vec(), PkRef::from_key_hash(hasher.hash(key)).to_raw())
+    };
+    docs.iter().map(entry).collect()
+}
+
+/// `JSON.SET key $ json` in its bracket.
+fn put(ks: &mut Keyspace, key: &[u8], json: &str) {
+    let idoc = parse(json);
+    let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[key], None).expect("admitted");
+    ks.db_mut(0).json_set(key, &document, Default::default(), NOW).expect("set");
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+}
+
+/// A bracket over `key` that ends without its commit: its guard's exit loses it.
+fn lose(ks: &mut Keyspace, key: &[u8]) {
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[key], None).expect("admitted");
+    std::mem::forget(bracket);
+    ks.idx_bracket_exit(NS);
+}
+
+fn phase(ks: &Keyspace, id: u32) -> AttachState {
+    ks.idx_phase(NS, IndexId(id)).expect("attached")
+}
+
+fn building(ks: &Keyspace, ids: &[u32]) -> usize {
+    ids.iter().filter(|&&id| matches!(phase(ks, id), AttachState::Building(_))).count()
+}
+
+/// Ticks a slice at a time until no job walks or waits, at most `ticks`.
+fn settle(ks: &mut Keyspace, ids: &[u32], ticks: usize) {
+    for _ in 0..ticks {
+        ks.idx_backfill_tick(NOW, SLICE);
+        assert!(building(ks, ids) <= 1, "two indexes of one store building");
+        let waiting = ids
+            .iter()
+            .any(|&id| matches!(phase(ks, id), AttachState::Queued | AttachState::Building(_)));
+        if !waiting {
+            return;
+        }
+    }
+}
+
+fn mark(ks: &mut Keyspace, id: u32, cell: u16) -> bool {
+    let generation = ks.idx_registry().get_by_id(IndexId(id)).expect("declared").generation;
+    ks.idx_park_by_mark((NS, IndexId(id), generation), CellId(cell))
+}
+
+#[test]
+fn a_queued_index_is_measured_by_no_write() {
+    let mut ks = in_turn(4, &[1, 2], 1024);
+    ks.idx_backfill_tick(NOW, SLICE);
+    assert!(matches!(phase(&ks, 1), AttachState::Building(_)), "VACUOUS: index 1 walks");
+    assert_eq!(phase(&ks, 2), AttachState::Queued, "VACUOUS: index 2 waits");
+    put(&mut ks, b"fresh", r#"{"a":[7],"b":7}"#);
+    let counters = ks.idx_counters(NS, IndexId(2)).expect("attached");
+    assert_eq!(
+        (entries(&ks, 2).len(), counters.maint_inserts),
+        (0, 0),
+        "queued index 2 measured / holds entries"
+    );
+    settle(&mut ks, &[1, 2], 64);
+    let mut docs = in_turn_docs(4);
+    docs.push((b"fresh".to_vec(), 7));
+    assert_eq!(entries(&ks, 2), expected(&docs), "the walk takes what the write did not");
+}
+
+#[test]
+fn a_store_builds_one_index_at_a_time() {
+    let mut ks = in_turn(4, &[1, 2], 1024);
+    settle(&mut ks, &[1, 2], 64);
+    assert_eq!((phase(&ks, 1), phase(&ks, 2)), (AttachState::Converged, AttachState::Converged));
+    assert_eq!(entries(&ks, 1), expected(&in_turn_docs(4)));
+    assert_eq!(entries(&ks, 2), expected(&in_turn_docs(4)));
+}
+
+#[test]
+fn the_turn_takes_the_kept_before_a_lower_id() {
+    let mut ks = in_turn(4, &[1, 2], 1024);
+    settle(&mut ks, &[1, 2], 64);
+    assert!(mark(&mut ks, 1, 1), "index 1's kept bit cleared by its mark");
+    for id in [1, 2] {
+        let generation = ks.idx_registry().get_by_id(IndexId(id)).expect("declared").generation;
+        ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("ready");
+        ks.idx_rebuild(IndexId(id), generation + 10).expect("a ready index rebuilds");
+    }
+    ks.idx_backfill_tick(NOW, SLICE);
+    assert_eq!(phase(&ks, 1), AttachState::Queued, "a kept or closed one waited behind a lower id");
+    assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "the kept index 2 walks first");
+}
+
+#[test]
+fn a_parked_build_gives_up_its_turn() {
+    let mut ks = in_turn(4, &[1, 2], 1024);
+    ks.idx_backfill_tick(NOW, SLICE);
+    assert!(mark(&mut ks, 1, 1), "VACUOUS: the walking index 1 parks by a mark");
+    settle(&mut ks, &[1, 2], 64);
+    assert_eq!(
+        phase(&ks, 2),
+        AttachState::Converged,
+        "the next build never began behind a parked one"
+    );
+}
+
+#[test]
+fn a_mark_parks_a_walk_before_its_next_slice() {
+    let mut ks = in_turn(4, &[1], 1024);
+    ks.idx_backfill_tick(NOW, SLICE);
+    assert!(matches!(phase(&ks, 1), AttachState::Building(_)), "VACUOUS: index 1 walks");
+    assert!(mark(&mut ks, 1, 3));
+    let tick = ks.idx_backfill_tick(NOW, SLICE);
+    assert_eq!(tick.docs_scanned, 0, "a slice walked after its copy's park by a mark");
+    assert_eq!(phase(&ks, 1), AttachState::Parked(ParkedBy::Mark(CellId(3))));
+    assert!(entries(&ks, 1).is_empty(), "the mark empties the tree");
+}
+
+#[test]
+fn a_mark_replaces_a_loss_alone() {
+    // A stop of its own stands: the third document has three `a`s, past the cap.
+    let mut ks = in_turn(2, &[1], 2);
+    put(&mut ks, b"wide", r#"{"a":[1,2,3],"b":0}"#);
+    settle(&mut ks, &[1], 64);
+    let own = AttachState::Parked(ParkedBy::Stop(StopCause::OwnMeasure));
+    assert_eq!(phase(&ks, 1), own, "VACUOUS: the walk stops on its own measure");
+    assert!(mark(&mut ks, 1, 2));
+    assert_eq!(phase(&ks, 1), own, "`Parked(Stop(OwnMeasure))` read as `Mark`");
+    // A loss's park the mark replaces.
+    let mut ks = in_turn(4, &[1], 1024);
+    ks.idx_backfill_tick(NOW, SLICE);
+    lose(&mut ks, b"d0");
+    let loss = AttachState::Parked(ParkedBy::Stop(StopCause::Loss));
+    assert_eq!(phase(&ks, 1), loss, "VACUOUS: the loss parks the walk");
+    assert!(mark(&mut ks, 1, 2));
+    assert_eq!(phase(&ks, 1), AttachState::Parked(ParkedBy::Mark(CellId(2))));
+    // Two marks of one generation: the first stands.
+    assert!(mark(&mut ks, 1, 1));
+    assert_eq!(phase(&ks, 1), AttachState::Parked(ParkedBy::Mark(CellId(2))));
+}
+
+#[test]
+fn a_restart_queues_a_loss_at_its_generation() {
+    let mut ks = in_turn(4, &[1], 1024);
+    ks.idx_backfill_tick(NOW, SLICE);
+    lose(&mut ks, b"d0");
+    let loss = AttachState::Parked(ParkedBy::Stop(StopCause::Loss));
+    assert_eq!(phase(&ks, 1), loss, "VACUOUS: the loss parks the walk");
+    ks.idx_restart(NS, IndexId(1));
+    assert_eq!(phase(&ks, 1), AttachState::Queued);
+    settle(&mut ks, &[1], 64);
+    assert_eq!(phase(&ks, 1), AttachState::Converged);
+    let generation = ks.idx_registry().get_by_id(IndexId(1)).expect("declared").generation;
+    let rows = ks.idx_sidecar_candidates(NS);
+    assert_eq!(rows.first().map(|row| row.1), Some(generation), "the restart moved the generation");
+    assert_eq!(entries(&ks, 1), expected(&in_turn_docs(4)));
 }

@@ -81,6 +81,8 @@ pub use index_key::{
 };
 #[cfg(feature = "doc")]
 pub use index_maint::IndexBracket;
+#[cfg(feature = "doc")]
+pub use index_maint::{AttachState, ParkedBy, StopCause, WalkToken};
 pub use index_maint::{
     BRACKET_ENTRY_CAP, IDX_MAINT_RULES, IDX_MAINT_RULES_VERSION, IdxCounters, IdxMaintRefusal,
     MaintMode, RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,

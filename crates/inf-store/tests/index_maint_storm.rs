@@ -33,9 +33,9 @@ use inf_foundation::time::Nanos;
 use inf_store::KeyHasher;
 use inf_store::NoSpill;
 use inf_store::{
-    CellStore, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf, IndexKeyType,
-    IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor, PressureConfig, SetOptions,
-    StoreConfig, TrimAllowance, index_key_encode,
+    AttachState, BackfillBudget, CellStore, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId,
+    IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor,
+    PressureConfig, SetOptions, StoreConfig, TrimAllowance, index_key_encode,
 };
 
 // ---- deterministic driver ---------------------------------------------------
@@ -85,7 +85,18 @@ fn fixture(ns: NsId) -> Keyspace {
         })
         .expect("declare");
     }
+    walk_empty(&mut ks, ns, INDEXES.iter().map(|&(id, ..)| id));
     ks
+}
+
+/// One tick walks every index of `ids` over `ns`'s store, empty, before any
+/// write: a queued index measures no write, so each must be converged.
+fn walk_empty(ks: &mut Keyspace, ns: NsId, ids: impl IntoIterator<Item = u32>) {
+    ks.idx_backfill_tick(Nanos(1_000_000_000), BackfillBudget::default());
+    for id in ids {
+        let phase = ks.idx_phase(ns, IndexId(id));
+        assert_eq!(phase, Some(AttachState::Converged), "index {id} walked the empty store");
+    }
 }
 
 /// A durable named namespace carrying the same index set (the replay
@@ -119,6 +130,7 @@ fn durable_fixture(ns: NsId) -> Keyspace {
         })
         .expect("declare");
     }
+    walk_empty(&mut ks, ns, INDEXES.iter().map(|&(id, ..)| id));
     ks
 }
 
@@ -523,6 +535,7 @@ fn copy_maintains_destination_entries() {
         })
         .expect("declare");
     }
+    walk_empty(&mut ks, ns2, INDEXES.iter().map(|&(id, ..)| id + 10));
     ks.copy_between(0, b"src", 1, b"far", false, now).expect("cross-db copy");
     for &(id, path, key_type) in INDEXES {
         let expected = oracle_entries(&mut ks, ns2, path, key_type, now);
@@ -674,9 +687,14 @@ fn attach_blocks_sync_at_materialization_and_seed() {
         )
         .expect("set")
     });
-    assert_eq!(tree_entries(&ks, ns, IndexId(1)).len(), 1, "attach installed + maintained");
+    // Installed queued at the store's materialization: its walk takes the
+    // write the queued index did not measure.
+    assert_eq!(ks.idx_phase(ns, IndexId(1)), Some(AttachState::Queued), "attach installed");
+    assert!(tree_entries(&ks, ns, IndexId(1)).is_empty(), "a queued index measures no write");
+    ks.idx_backfill_tick(now, BackfillBudget::default());
+    assert_eq!(ks.idx_phase(ns, IndexId(1)), Some(AttachState::Converged));
+    assert_eq!(tree_entries(&ks, ns, IndexId(1)).len(), 1, "the walk took the write");
     // Rebuild resets the attach tree with the bumped generation.
-    ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Backfilling).expect("edge");
     ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
     ks.idx_rebuild(IndexId(1), 2).expect("rebuild");
     assert!(tree_entries(&ks, ns, IndexId(1)).is_empty(), "rebuild resets contents");
@@ -953,12 +971,14 @@ fn planted_apply_trip_degrades_and_never_lies() {
         assert!(tree_entries(&ks, ns, IndexId(id)).is_empty(), "degraded {id} unmaintained");
     }
 
-    // Rebuild is the named recovery path: the veto clears and
-    // maintenance resumes from the fresh tree.
-    ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Backfilling).expect("edge");
+    // Rebuild is the named recovery path: the veto clears, the index walks
+    // the store again from an empty tree, and maintenance resumes.
     ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
     ks.idx_rebuild(IndexId(1), 100).expect("rebuild");
     assert_eq!(ks.idx_degraded(ns, IndexId(1)), Some(false), "rebuild clears the veto");
+    ks.idx_backfill_tick(now, BackfillBudget::default());
+    assert_eq!(ks.idx_phase(ns, IndexId(1)), Some(AttachState::Converged), "the rebuild walked");
+    assert_eq!(tree_entries(&ks, ns, IndexId(1)).len(), 2, "the walk took both documents");
     let doc3 = parse(r#"{"price":9.5,"name":"fresh","qty":5,"tags":["e"]}"#);
     bracketed(&mut ks, ns, &[b"doc:fresh".as_slice()], None, |s| {
         s.json_set(
@@ -969,6 +989,6 @@ fn planted_apply_trip_degrades_and_never_lies() {
         )
         .expect("set")
     });
-    assert_eq!(tree_entries(&ks, ns, IndexId(1)).len(), 1, "maintenance resumed post-rebuild");
+    assert_eq!(tree_entries(&ks, ns, IndexId(1)).len(), 3, "maintenance resumed post-rebuild");
     receipt::verified("idx_apply_trip", "degrades-never-lies");
 }

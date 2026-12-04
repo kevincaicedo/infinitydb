@@ -1839,6 +1839,21 @@ ordered_rows=(
   # A loss found during a walk raises the veto, which parks the walk, so no walk a loss
   # interrupted ever ends (ADR-0139 A1.1). Planted, the walk keeps going and its end reopens.
   "inf_canary_parked_reopens crate-test inf-store test:index_prospect a_loss_during_a_first_walk_parks_it_and_the_index_stays_closed the veto parked the walk"
+  # A queued index is in no plan: a write measures the holders and the one building index
+  # alone (ADR-0223 table 2). Planted, a queued index is measured as a holder.
+  "inf_canary_queued_is_live crate-test inf-store test:index_maint_meter a_queued_index_is_measured_by_no_write queued index 2 measured / holds entries"
+  # One walk a store (ADR-0223 D16). Planted, the turn and the walk's begin let a second begin.
+  "inf_canary_two_builds_a_store crate-test inf-store test:index_maint_meter a_store_builds_one_index_at_a_time two indexes of one store building"
+  # The turn takes the closed, then the kept, then the lowest id. Planted, the id alone.
+  "inf_canary_build_turn_by_id crate-test inf-store test:index_maint_meter the_turn_takes_the_kept_before_a_lower_id a kept or closed one waited behind a lower id"
+  # A parked build gives up its turn. Planted, a parked one holds its store's turn.
+  "inf_canary_parked_keeps_the_turn crate-test inf-store test:index_maint_meter a_parked_build_gives_up_its_turn the next build never began behind a parked one"
+  # A stop mark parks a walking copy at its read (ADR-0223 A2 rule 1). Planted, the walk goes on.
+  "inf_canary_mark_spares_walking crate-test inf-store test:index_maint_meter a_mark_parks_a_walk_before_its_next_slice a slice walked after its copy's park by a mark"
+  # A mark replaces a loss's cause alone; any other first cause stands. Planted, a mark replaces any.
+  "inf_canary_mark_overwrites_cause crate-test inf-store test:index_maint_meter a_mark_replaces_a_loss_alone read as"
+  # Only a REBUILD moves the generation (ADR-0216 D5). Planted, the restart raises it.
+  "inf_canary_restart_raises_generation crate-test inf-store test:index_maint_meter a_restart_queues_a_loss_at_its_generation the restart moved the generation"
   # A reply PARSE writes itself (-LOADING, a protocol error) leaves after every reply the
   # connection owed before it: the route queues it behind them. Planted, it is written into out
   # whatever the route, ahead of the owed replies: the plane test and the DST leg.

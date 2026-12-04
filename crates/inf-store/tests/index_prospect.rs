@@ -628,6 +628,11 @@ fn a_replayed_flood_degrades_every_live_index_and_the_record_applies() {
             let spec = IndexSpec { id, generation, ns, name, program, key_type, state };
             ks.idx_create(spec).expect("declare");
         }
+        // Holders of the replay: converged over the empty store.
+        ks.ns_store_mut(ns).expect("created");
+        for id in [IDX_V, IDX_A] {
+            ks.idx_set_converged(ns, id);
+        }
         ks.idx_set_replay_maintenance(ns, dial);
         let rec = RecordView::DocFull {
             ns,

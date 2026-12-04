@@ -57,6 +57,9 @@ fn fixture() -> Keyspace {
         .expect("declare");
     }
     ks.db_mut(0);
+    for id in 1..=PATHS.len() as u32 {
+        ks.idx_set_converged(NS, IndexId(id));
+    }
     ks
 }
 

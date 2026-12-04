@@ -35,7 +35,10 @@ use std::time::Instant;
 use inf_doc::path::compile;
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
-use inf_store::{IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, NsId, PkRef, StoreConfig};
+use inf_store::{
+    AttachState, BackfillBudget, IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, NsId,
+    PkRef, StoreConfig,
+};
 
 const ROUNDS: usize = 15;
 const OPS_PER_ROUND: usize = 200_000;
@@ -62,6 +65,10 @@ fn declare(ks: &mut Keyspace, ns: NsId, id: u32, path: &str, key_type: IndexKeyT
         state: IndexState::Declared,
     })
     .expect("declare");
+    // Walked over the empty store before any write: a queued index measures
+    // no write, so a sweep over one would time the unindexed path.
+    ks.idx_backfill_tick(Nanos(1_000_000_000), BackfillBudget::default());
+    assert_eq!(ks.idx_phase(ns, IndexId(id)), Some(AttachState::Converged), "index {id}");
 }
 
 /// Median ns per bracketed `JSON.SET` alternating two documents.

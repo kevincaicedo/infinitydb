@@ -23,6 +23,8 @@ use inf_foundation::time::Nanos;
 use inf_log::NsId;
 
 use crate::catalog::IndexPair;
+#[cfg(feature = "doc")]
+use crate::index_maint::{AttachState, WalkBegin, WalkEnd, WalkToken};
 use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexState};
 use crate::keyspace::Keyspace;
 #[cfg(feature = "doc")]
@@ -85,9 +87,12 @@ pub struct BackfillTickStats {
     pub active: u32,
 }
 
-/// One build's observable phase (ADR-0216 D19).
+/// One build's observable phase (ADR-0216 D19), derived from its attach
+/// entry's state (ADR-0223 table 2): the job keeps no phase of its own.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BackfillPhase {
+    /// Waiting for its store's turn (ADR-0223 D16), or for its store.
+    Queued,
     /// Slices are consuming the walk.
     Walking,
     /// Degraded mid-build — no slices, no convergence, no publication;
@@ -101,6 +106,7 @@ pub enum BackfillPhase {
 impl BackfillPhase {
     pub fn name(self) -> &'static str {
         match self {
+            BackfillPhase::Queued => "queued",
             BackfillPhase::Walking => "walking",
             BackfillPhase::Parked => "parked",
             BackfillPhase::Published => "published",
@@ -124,6 +130,7 @@ pub struct BackfillProgress {
 /// S04 `idx_*` counter lines — the recorded RESETSTAT deviation).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct BackfillInfo {
+    pub queued: u32,
     pub walking: u32,
     pub parked: u32,
     pub published: u32,
@@ -143,7 +150,6 @@ pub(crate) struct BackfillJob {
     /// doc-gated, so the slim build never reads it.
     #[cfg_attr(not(feature = "doc"), allow(dead_code))]
     cursor: u64,
-    phase: BackfillPhase,
     docs_scanned: u64,
     entries_inserted: u64,
 }
@@ -177,7 +183,7 @@ impl CellStore {
     /// guarantee.
     pub(crate) fn idx_backfill_slice(
         &mut self,
-        id: IndexId,
+        token: WalkToken,
         cursor: u64,
         max_docs: u32,
         max_steps: u32,
@@ -206,6 +212,12 @@ impl CellStore {
                     self.free_record(hash, addr, len);
                     self.note_reap_lazy();
                     out.reaped += 1;
+                    // The reap's hook can stop the walking index: its walk
+                    // then never ends (ADR-0223 table 2).
+                    if !self.idx.walking(token) {
+                        out.tripped = true;
+                        return (cursor, out);
+                    }
                     continue;
                 }
                 if view.type_tag() != TypeTag::JsonDoc {
@@ -218,7 +230,7 @@ impl CellStore {
                     debug_assert!(false, "a JsonDoc record always has a root");
                     continue;
                 };
-                match idx.backfill_insert_doc(id, hash, root, max_matches) {
+                match idx.backfill_insert_doc(token, hash, root, max_matches) {
                     Ok(fresh) => {
                         out.docs += 1;
                         out.inserted += fresh;
@@ -261,33 +273,18 @@ impl Keyspace {
         {
             let mut docs_left = budget.max_docs;
             let mut steps_left = budget.max_steps;
+            let mut last = None;
             while docs_left > 0 && steps_left > 0 {
-                let Some(pos) =
-                    self.backfill.iter().position(|j| matches!(j.phase, BackfillPhase::Walking))
-                else {
-                    break;
-                };
+                let Some((pos, token)) = self.idx_backfill_pick() else { break };
+                last = Some(pos);
                 let (ns, id, cursor) = {
                     let job = &self.backfill[pos];
                     (job.ns, job.id, job.cursor)
                 };
-                // Materialize the owning store: an index on an unwritten
-                // namespace still converges (the bracket's own
-                // materialization precedent).
-                let store = if ns.0 < FIRST_NAMED_NS_ID {
-                    self.db_mut(ns.0 as usize)
-                } else {
-                    match self.ns_store_mut(ns) {
-                        Some(store) => store,
-                        None => {
-                            // The namespace vanished; the registry sync
-                            // will retire the entry — drop the job now.
-                            self.backfill.remove(pos);
-                            continue;
-                        }
-                    }
-                };
-                let (next, out) = store.idx_backfill_slice(id, cursor, docs_left, steps_left, now);
+                let store = self.backfill_store(ns).expect("the pick materialized it");
+                let (next, out) =
+                    store.idx_backfill_slice(token, cursor, docs_left, steps_left, now);
+                let ended = out.done && store.idx.walk_ends(id, token) == WalkEnd::Converged;
                 stats.docs_scanned += u64::from(out.docs);
                 stats.entries_inserted += u64::from(out.inserted);
                 stats.reaped += u64::from(out.reaped);
@@ -300,37 +297,143 @@ impl Keyspace {
                 job.cursor = next;
                 job.docs_scanned += u64::from(out.docs);
                 job.entries_inserted += u64::from(out.inserted);
-                if out.tripped {
-                    job.phase = BackfillPhase::Parked;
-                    stats.parked += 1;
-                    continue;
-                }
-                if out.done {
-                    job.phase = BackfillPhase::Published;
-                    self.idx_walk_ended(ns, id);
+                // A walk that ended Ready alone (ADR-0216 D7); a stopped
+                // one is parked, and the next in its store's turn may begin.
+                if ended {
                     self.idx_registry_mut()
                         .set_cell_state(id, IndexState::Ready)
                         .expect("Backfilling → Ready is an ADR-0075 D3 edge");
                     stats.completed += 1;
                 }
             }
-            // Tick-granularity round-robin (ADR-0216 D16): rotate so the
-            // next tick starts from the next job.
-            if self.backfill.len() > 1 {
-                self.backfill.rotate_left(1);
+            stats.parked += self.idx_backfill_take_parked();
+            // The rotation moves past the last job picked, so the next tick
+            // starts from the job after it (ADR-0216 D16).
+            if let Some(pos) = last {
+                let len = self.backfill.len();
+                self.backfill.rotate_left((pos + 1) % len.max(1));
             }
         }
         #[cfg(not(feature = "doc"))]
         let _ = (now, budget);
-        stats.active =
-            self.backfill.iter().filter(|j| matches!(j.phase, BackfillPhase::Walking)).count()
-                as u32;
+        stats.active = self
+            .backfill
+            .iter()
+            .filter(|job| self.job_phase(job) == BackfillPhase::Walking)
+            .count() as u32;
         self.idx_backfill_note_totals(&stats);
         stats
     }
 
+    /// The owning store of a job, materialized: an index on an unwritten
+    /// namespace still converges (the bracket's own precedent). `None` once
+    /// the namespace vanished.
+    #[cfg(feature = "doc")]
+    fn backfill_store(&mut self, ns: NsId) -> Option<&mut CellStore> {
+        if ns.0 < FIRST_NAMED_NS_ID {
+            Some(self.db_mut(ns.0 as usize))
+        } else {
+            self.ns_store_mut(ns)
+        }
+    }
+
+    /// The first job, in rotation, that is walking, or is queued and its
+    /// store's turn, whose walk this begins (ADR-0223 D16): its position and
+    /// its walk's token. `None` ends the tick, so the pick cannot spin.
+    #[cfg(feature = "doc")]
+    fn idx_backfill_pick(&mut self) -> Option<(usize, WalkToken)> {
+        let mut pos = 0;
+        while pos < self.backfill.len() {
+            let (ns, id) = (self.backfill[pos].ns, self.backfill[pos].id);
+            let Some(store) = self.backfill_store(ns) else {
+                // The namespace vanished; the registry sync retires the
+                // entry — drop the job now.
+                self.backfill.remove(pos);
+                continue;
+            };
+            match store.idx.state(id) {
+                Some(AttachState::Building(token)) => return Some((pos, token)),
+                Some(AttachState::Queued) if self.idx_turn(ns) == Some(id) => {
+                    let store = self.backfill_store(ns)?;
+                    let WalkBegin::Began(token) = store.idx.begin_walk(id) else { return None };
+                    self.backfill[pos].cursor = 0;
+                    return Some((pos, token));
+                }
+                Some(
+                    AttachState::Queued
+                    | AttachState::Loaded
+                    | AttachState::Converged
+                    | AttachState::Parked(_)
+                    | AttachState::Vetoed,
+                )
+                | None => pos += 1,
+            }
+        }
+        None
+    }
+
+    /// `turn(store)` (ADR-0223 D16): the queued job of `ns`'s store with the
+    /// least (not closed, not kept, id), while none of the store builds.
+    #[cfg(feature = "doc")]
+    fn idx_turn(&self, ns: NsId) -> Option<IndexId> {
+        let store = self.existing_store(ns)?;
+        // The plant: a second walk of the store begins beside the first.
+        if store.idx.building() && !cfg!(inf_canary_two_builds_a_store) {
+            return None;
+        }
+        // The plant: a parked build keeps its store's turn.
+        let parked = |job: &&BackfillJob| self.job_phase(job) == BackfillPhase::Parked;
+        if cfg!(inf_canary_parked_keeps_the_turn)
+            && self.backfill.iter().filter(|j| j.ns == ns).any(|j| parked(&j))
+        {
+            return None;
+        }
+        let queued = self.backfill.iter().filter(|job| job.ns == ns);
+        queued
+            .filter_map(|job| store.idx.turn_key(job.id).map(|key| (key, job.id)))
+            .min()
+            .map(|(_, id)| id)
+    }
+
+    /// The walks parked on the jobs' stores since the last take.
+    fn idx_backfill_take_parked(&mut self) -> u32 {
+        #[cfg(feature = "doc")]
+        {
+            let mut parked = 0;
+            for at in 0..self.backfill.len() {
+                let ns = self.backfill[at].ns;
+                if let Some(store) = self.existing_store_mut(ns) {
+                    parked += store.idx.take_parked();
+                }
+            }
+            parked
+        }
+        #[cfg(not(feature = "doc"))]
+        0
+    }
+
+    /// A job's phase, its attach entry's state read (ADR-0223 table 2): a
+    /// job of a store not yet materialized is queued.
+    fn job_phase(&self, job: &BackfillJob) -> BackfillPhase {
+        #[cfg(feature = "doc")]
+        {
+            match self.idx_phase(job.ns, job.id) {
+                // A loaded tree exists only in a replay, which ticks no walk.
+                None | Some(AttachState::Queued | AttachState::Loaded) => BackfillPhase::Queued,
+                Some(AttachState::Building(_)) => BackfillPhase::Walking,
+                Some(AttachState::Parked(_) | AttachState::Vetoed) => BackfillPhase::Parked,
+                Some(AttachState::Converged) => BackfillPhase::Published,
+            }
+        }
+        #[cfg(not(feature = "doc"))]
+        {
+            let _ = job;
+            BackfillPhase::Queued
+        }
+    }
+
     /// Reconciles the job list against the registry — the one place
-    /// jobs are created, reset, retired, or parked (ADR-0216 D7, D16):
+    /// jobs are created or retired (ADR-0216 D7, D16):
     ///
     /// - entry gone / catalog `dropping` / generation moved (rebuild) ⇒
     ///   the job is dropped (a rebuild's fresh job restarts at zero —
@@ -339,22 +442,29 @@ impl Keyspace {
     /// - `published` jobs retire once the catalog flips `ready`;
     /// - cell state `declared`/`backfilling` without a job ⇒ a job is
     ///   created, flipping `declared → backfilling` at both scopes (the
-    ///   ADR-0216 D7 local start edge);
-    /// - the `degraded` veto parks a walking job (set by the hook
-    ///   between slices — the walk half observes it here).
+    ///   ADR-0216 D7 local start edge).
+    ///
+    /// A park needs no scan: the phase is the entry's, and the stores'
+    /// parked counts are taken here.
     fn idx_backfill_sync(&mut self, stats: &mut BackfillTickStats) {
+        let retired: Vec<bool> = self
+            .backfill
+            .iter()
+            .map(|job| {
+                let Some(spec) = self.idx_registry().get_by_id(job.id) else { return true };
+                if spec.state == IndexState::Dropping || spec.generation != job.generation {
+                    return true;
+                }
+                self.job_phase(job) == BackfillPhase::Published && spec.state == IndexState::Ready
+            })
+            .collect();
+        let mut at = 0;
+        self.backfill.retain(|_| {
+            at += 1;
+            !retired[at - 1]
+        });
         let missing: Vec<(NsId, IndexId, u64, bool)> = {
             let (backfill, indexes) = self.backfill_and_registry_mut();
-            backfill.retain(|job| {
-                let Some(spec) = indexes.get_by_id(job.id) else { return false };
-                if spec.state == IndexState::Dropping || spec.generation != job.generation {
-                    return false;
-                }
-                if matches!(job.phase, BackfillPhase::Published) {
-                    return spec.state != IndexState::Ready;
-                }
-                true
-            });
             indexes
                 .iter()
                 .filter(|spec| spec.state != IndexState::Dropping)
@@ -391,25 +501,11 @@ impl Keyspace {
                 id,
                 generation,
                 cursor: 0,
-                phase: BackfillPhase::Walking,
                 docs_scanned: 0,
                 entries_inserted: 0,
             });
         }
-        // The degraded veto parks walking jobs (typed + counted at the
-        // trip site; the park itself is visible in the phase).
-        let parked: Vec<usize> = self
-            .backfill
-            .iter()
-            .enumerate()
-            .filter(|(_, j)| matches!(j.phase, BackfillPhase::Walking))
-            .filter(|(_, j)| self.idx_degraded(j.ns, j.id) == Some(true))
-            .map(|(at, _)| at)
-            .collect();
-        for at in parked {
-            self.backfill[at].phase = BackfillPhase::Parked;
-            stats.parked += 1;
-        }
+        stats.parked += self.idx_backfill_take_parked();
     }
 
     /// Progress rows for every live build on this cell (ADR-0216 D19).
@@ -420,7 +516,7 @@ impl Keyspace {
                 ns: job.ns,
                 id: job.id,
                 generation: job.generation,
-                phase: job.phase,
+                phase: self.job_phase(job),
                 docs_scanned: job.docs_scanned,
                 entries_inserted: job.entries_inserted,
             })
@@ -431,7 +527,8 @@ impl Keyspace {
     pub fn idx_backfill_info(&self) -> BackfillInfo {
         let mut info = self.backfill_totals();
         for job in &self.backfill {
-            match job.phase {
+            match self.job_phase(job) {
+                BackfillPhase::Queued => info.queued += 1,
                 BackfillPhase::Walking => info.walking += 1,
                 BackfillPhase::Parked => info.parked += 1,
                 BackfillPhase::Published => info.published += 1,

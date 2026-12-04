@@ -42,8 +42,8 @@ use inf_doc::path::compile;
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::{
-    Index, IndexId, IndexKeyType, IndexSpec, IndexState, InstanceIssuer, Keyspace, NsId,
-    StoreConfig,
+    AttachState, BackfillBudget, Index, IndexId, IndexKeyType, IndexSpec, IndexState,
+    InstanceIssuer, Keyspace, NsId, StoreConfig,
 };
 
 const ROUNDS: usize = 15;
@@ -108,6 +108,9 @@ fn removing_updates(n: u64) {
         state: IndexState::Declared,
     })
     .expect("declare");
+    // Walked over the empty store first: a queued index measures no write.
+    ks.idx_backfill_tick(NOW, BackfillBudget::default());
+    assert_eq!(ks.idx_phase(NsId(0), IndexId(1)), Some(AttachState::Converged));
     let started = Instant::now();
     for i in 0..n {
         let idoc = doc_of(i);

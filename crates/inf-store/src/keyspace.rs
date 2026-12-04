@@ -1938,7 +1938,9 @@ fn install_ns_attaches(
 ) {
     store.idx.join_cell(trees);
     for spec in indexes.iter().filter(|s| s.ns == ns) {
-        store.idx.install(spec.id, spec.generation, spec.key_type, &spec.program, issuer, trees);
+        let kept = indexes.was_ready(spec.id).unwrap_or(false);
+        let attach = (spec.id, spec.generation, spec.key_type);
+        store.idx.install(attach, &spec.program, kept, issuer, trees);
     }
 }
 

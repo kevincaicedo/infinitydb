@@ -789,10 +789,13 @@ fn progress_and_info_track_the_walk() {
     ks.idx_backfill_tick(now, BackfillBudget { max_docs: 10, max_steps: 16 });
     let progress = ks.idx_backfill_progress();
     assert_eq!(progress.len(), INDEXES.len(), "one job per declaration");
-    assert!(progress.iter().all(|p| p.phase == BackfillPhase::Walking));
+    // One walk a store: the front job walks, the rest wait for their turn.
+    let walking = progress.iter().filter(|p| p.phase == BackfillPhase::Walking).count();
+    let queued = progress.iter().filter(|p| p.phase == BackfillPhase::Queued).count();
+    assert_eq!((walking, queued), (1, INDEXES.len() - 1), "{progress:?}");
     assert!(progress.iter().any(|p| p.docs_scanned > 0), "the front job advanced");
     let info = ks.idx_backfill_info();
-    assert_eq!(info.walking, INDEXES.len() as u32);
+    assert_eq!((info.walking, info.queued), (1, INDEXES.len() as u32 - 1));
     assert!(info.docs_scanned_total > 0);
     run_to_ready(&mut ks, now, BackfillBudget::default(), 128);
     let info = ks.idx_backfill_info();

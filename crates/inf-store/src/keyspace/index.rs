@@ -34,7 +34,7 @@ impl Keyspace {
         let trees = self.trees.clone();
         #[cfg(feature = "doc")]
         if let Some((store, issuer)) = self.existing_store_and_issuer(attach.3) {
-            store.idx.install(attach.0, attach.1, attach.2, &program, issuer, &trees);
+            store.idx.install((attach.0, attach.1, attach.2), &program, false, issuer, &trees);
         }
         self.refresh_pressure();
         Ok(())
@@ -68,7 +68,8 @@ impl Keyspace {
         {
             let ns = self.indexes.get_by_id(id).expect("just rebuilt").ns;
             if let Some((store, issuer)) = self.existing_store_and_issuer(ns) {
-                store.idx.reset_tree(id, new_generation, issuer);
+                let how = crate::index_maint::Requeue::Rebuild(new_generation);
+                store.idx.requeue(id, how, issuer);
             }
         }
         self.refresh_pressure();
@@ -181,12 +182,32 @@ impl Keyspace {
         self.existing_store(ns).and_then(|s| s.idx.rebuild_request(id))
     }
 
-    /// This cell's walk of `(ns, id)` ended: converged, and a lost bracket's
-    /// window closes (ADR-0139 A1.1 step 4).
+    /// `(ns, id)`'s state on this cell (ADR-0223 table 2): the read `LIST`
+    /// renders. `None` until the store materializes or when undeclared.
     #[cfg(feature = "doc")]
-    pub(crate) fn idx_walk_ended(&mut self, ns: NsId, id: IndexId) {
-        if let Some(store) = self.existing_store_mut(ns) {
-            store.idx.walk_ended(id);
+    pub fn idx_phase(&self, ns: NsId, id: IndexId) -> Option<crate::index_maint::AttachState> {
+        self.existing_store(ns).and_then(|s| s.idx.state(id))
+    }
+
+    /// The cell's tick read a stop mark naming `(id, generation)` from cell
+    /// `marker` (ADR-0223 A2 rule 1): this cell's copy parks by it. `false`
+    /// where no copy of that generation is here.
+    #[cfg(feature = "doc")]
+    pub fn idx_park_by_mark(
+        &mut self,
+        (ns, id, generation): (NsId, IndexId, u64),
+        marker: inf_foundation::CellId,
+    ) -> bool {
+        self.existing_store_and_issuer(ns)
+            .is_some_and(|(store, issuer)| store.idx.park_by_mark((id, generation), marker, issuer))
+    }
+
+    /// The cell's restart of a loss (ADR-0216 D5; ADR-0223 A2 rule 9): the
+    /// copy is queued at its generation, its walk waiting for its turn.
+    #[cfg(feature = "doc")]
+    pub fn idx_restart(&mut self, ns: NsId, id: IndexId) {
+        if let Some((store, issuer)) = self.existing_store_and_issuer(ns) {
+            store.idx.requeue(id, crate::index_maint::Requeue::Restart, issuer);
         }
     }
 
@@ -240,7 +261,7 @@ impl Keyspace {
     /// Inserts a pair in `(ns, id)`'s tree: tests and benches grow one with
     /// no document corpus. `None` until the store materializes or when
     /// undeclared.
-    #[cfg(feature = "doc")]
+    #[cfg(all(feature = "doc", any(test, feature = "test-support")))]
     pub fn idx_tree_insert(
         &mut self,
         ns: NsId,
@@ -271,7 +292,7 @@ impl Keyspace {
     pub fn idx_degraded(&self, ns: NsId, id: IndexId) -> Option<bool> {
         #[cfg(feature = "doc")]
         {
-            self.existing_store(ns).and_then(|s| s.idx.is_degraded(id))
+            self.existing_store(ns).and_then(|s| s.idx.is_vetoed(id))
         }
         #[cfg(not(feature = "doc"))]
         {
@@ -303,13 +324,12 @@ impl Keyspace {
         total
     }
 
-    /// Marks this cell's copy of `(ns, id)` converged (S05 flips it when
-    /// the backfill walk completes; the `Strict` found/fresh asserts
-    /// apply only past it).
-    #[cfg(feature = "doc")]
-    pub fn idx_set_converged(&mut self, ns: NsId, id: IndexId, converged: bool) {
+    /// Tests and benches: this cell's copy of `(ns, id)` converges at once,
+    /// its walk skipped (a fixture that writes before any tick).
+    #[cfg(all(feature = "doc", any(test, feature = "test-support")))]
+    pub fn idx_set_converged(&mut self, ns: NsId, id: IndexId) {
         if let Some(store) = self.existing_store_mut(ns) {
-            store.idx.set_converged(id, converged);
+            store.idx.set_converged(id);
         }
     }
 
@@ -394,7 +414,7 @@ impl Keyspace {
         } else {
             self.ns_store_mut(ns)?
         };
-        store.idx.tree_mut(id)
+        store.idx.load_tree(id)
     }
 
     /// The loader's body-class discard: empty the tree, touch nothing
@@ -406,12 +426,28 @@ impl Keyspace {
         }
     }
 
-    /// The loader's commit gate (ADR-0078 A1): a veto raised during the
-    /// tail discharges into the boot-fresh state; `true` iff it was set.
+    /// The loader's commit gate (ADR-0078 A1): a tree the tail vetoed is
+    /// queued again, empty; `true` iff it was vetoed.
     #[cfg(feature = "doc")]
     pub(crate) fn idx_sidecar_discharge_veto(&mut self, ns: NsId, id: IndexId) -> bool {
         self.existing_store_and_issuer(ns)
-            .is_some_and(|(store, issuer)| store.idx.discharge_boot_veto(id, issuer))
+            .is_some_and(|(store, issuer)| store.idx.discharge(id, issuer))
+    }
+
+    /// `finish_load`: a complete stream's tree holds the tail (ADR-0223 D19).
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_mark_loaded(&mut self, ns: NsId, id: IndexId) {
+        if let Some(store) = self.existing_store_mut(ns) {
+            store.idx.mark_loaded(id);
+        }
+    }
+
+    /// `commit_ready`: a loaded tree the tail kept converges.
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_commit_loaded(&mut self, ns: NsId, id: IndexId) {
+        if let Some(store) = self.existing_store_mut(ns) {
+            store.idx.commit_loaded(id);
+        }
     }
 
     /// This boot's sidecar fold (`INFO stats` renders `idx_sidecar_*`).
@@ -515,7 +551,7 @@ mod tests {
         }),
         ("a sidecar's discard", false, |ks, ns| ks.idx_sidecar_reset(ns, ID)),
         ("a boot veto's discharge", false, |ks, ns| {
-            ks.existing_store_mut(ns).expect("a store").idx.degrade_all_live();
+            ks.existing_store_mut(ns).expect("a store").idx.veto_all_for_test();
             assert!(ks.idx_sidecar_discharge_veto(ns, ID), "the veto was set");
         }),
         ("a catalog seed", false, |ks, _| {
