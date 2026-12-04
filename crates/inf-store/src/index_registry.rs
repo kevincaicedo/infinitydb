@@ -411,6 +411,16 @@ impl IndexTree {
         }
     }
 
+    /// Whether a bracket's share is held; see
+    /// [`OrderedMap::holds_reservation`].
+    #[must_use]
+    pub fn holds_reservation(&self) -> bool {
+        match &self.0 {
+            TreeScheme::Fixed8(map) => map.holds_reservation(),
+            TreeScheme::Var(map) => map.holds_reservation(),
+        }
+    }
+
     /// Append a strictly-ascending pair — the S06 sidecar load path
     /// (ADR-0078 D5). Same semantics as `insert` on ascending input;
     /// out-of-order input refuses typed (the loader's bytes come from

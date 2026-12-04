@@ -2143,6 +2143,12 @@ mod imp {
         fn close_reservation(&mut self, keep: Keep) {
             close_trees(&mut self.entries, self.scratch.reserved, keep);
             self.scratch.reserved = 0;
+            // I3: the mask names every tree an admit reserved, so no share
+            // outlives its bracket into the next one.
+            debug_assert!(
+                self.entries.iter().all(|entry| !entry.tree.holds_reservation()),
+                "a tree holds a share its bracket's mask does not name"
+            );
         }
 
         /// A second admit of a staged or published key discards the first

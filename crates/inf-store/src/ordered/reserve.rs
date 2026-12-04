@@ -167,6 +167,12 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
         self.give_back(last.before, last.heads);
     }
 
+    /// Whether a bracket's share is held: what its close gives back.
+    #[must_use]
+    pub fn holds_reservation(&self) -> bool {
+        self.reservation.is_some()
+    }
+
     /// The reservation's close (ADR-0139 D5's release): its chunks no draw
     /// entered go back, but for one a pool when `keep` is `Spare` and the
     /// pool could not otherwise cover a one-entry need. Work: the chunks it
