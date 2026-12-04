@@ -518,7 +518,15 @@ pub static DECLARED: &[Declared] = &[
          refusal: a path write whose result would nest past 128 containers answers `ERR document \
          nesting too deep` and changes nothing, where RedisJSON stores a document its own \
          JSON.SET cannot read back — a permanent product boundary (ADR-0042 A1); root sets \
-         preserve TTL (as RedisJSON — S22 probe); durable writes use M3-S17 document records",
+         preserve TTL (as RedisJSON — S22 probe); durable writes use M3-S17 document records; on a \
+         database with an index, a write the index cannot take is refused before it changes \
+         anything (ADR-0139 A1.4), where RedisJSON has no index and answers: `ERR index limit \
+         reached` (a document past the index's entry or key-bytes cap for one write, an index past \
+         its id or heap space, or an index a lost bracket closed whose rebuild cannot run by \
+         itself), `OOM index reservation refused` (memory refused for the index's reservation), \
+         `TRYAGAIN index capacity in use` (an index a lost bracket closed, while its rebuild runs) \
+         and `ERR index bracket limit reached` (a write no index bracket covers: a defect of the \
+         server)",
     ),
     d(
         "JSON.GET",
@@ -542,14 +550,18 @@ pub static DECLARED: &[Declared] = &[
         "JSON.DEL",
         Status::Partial,
         "M3",
-        "recursive-overlap result count differs from RedisJSON while post-state is identical",
+        "recursive-overlap result count differs from RedisJSON while post-state is identical; on a \
+         database with an index it can be refused as JSON.SET's note lists, before it changes \
+         anything",
     ),
     d(
         "JSON.FORGET",
         Status::Partial,
         "M3",
         "alias of JSON.DEL — inherits its recursive-overlap count difference (S22 probe: the \
-         oracle reports 2 where InfinityDB reports 3 raw matches); own S21 corpus case exact",
+         oracle reports 2 where InfinityDB reports 3 raw matches); own S21 corpus case exact; on a \
+         database with an index it can be refused as JSON.SET's note lists, before it changes \
+         anything",
     ),
     d(
         "JSON.TYPE",
@@ -564,14 +576,16 @@ pub static DECLARED: &[Declared] = &[
         "M3",
         "i64 preserved exactly; i64 overflow errors atomically where the pinned RedisJSON \
          wraps to i64::MIN (S22 probe); non-finite results error on both; value echoes share \
-         JSON.GET's large-exponent f64 deviation",
+         JSON.GET's large-exponent f64 deviation; on a database with an index it can be refused as \
+         JSON.SET's note lists, before it changes anything",
     ),
     d(
         "JSON.NUMMULTBY",
         Status::Partial,
         "M3",
         "same numeric model and deviation classes as JSON.NUMINCRBY; S21 RESP2/RESP3 corpus \
-         exact",
+         exact; on a database with an index it can be refused as JSON.SET's note lists, before it \
+         changes anything",
     ),
     d(
         "JSON.STRAPPEND",
@@ -579,7 +593,8 @@ pub static DECLARED: &[Declared] = &[
         "M3",
         "lengths reported in bytes and the implicit legacy root path match the pinned oracle \
          (S21 corpus + S22 probes); past the family's entry limit it is refused, where \
-         RedisJSON answers",
+         RedisJSON answers; on a database with an index it can be refused as JSON.SET's note \
+         lists, before it changes anything",
     ),
     d(
         "JSON.STRLEN",
@@ -594,7 +609,8 @@ pub static DECLARED: &[Declared] = &[
         "M3",
         "S21 RESP2/RESP3 corpus exact; on a non-boolean the modern path skips and the legacy \
          path errors, as the pinned RedisJSON does; the legacy error text differs from \
-         RedisJSON's in path spelling and wording, and no corpus case compares it",
+         RedisJSON's in path spelling and wording, and no corpus case compares it; on a database \
+         with an index it can be refused as JSON.SET's note lists, before it changes anything",
     ),
     d(
         "JSON.CLEAR",
@@ -602,7 +618,8 @@ pub static DECLARED: &[Declared] = &[
         "M3",
         "already-empty containers and zero numbers skip (uncounted), matching the pinned \
          oracle (S21 corpus + S22 probe); past the family's entry limit it is refused, where \
-         RedisJSON answers",
+         RedisJSON answers; on a database with an index it can be refused as JSON.SET's note \
+         lists, before it changes anything",
     ),
     // ---- M3-S13/S14 · array + object ops, MERGE (ADR-0042). The same S21
     // corpus/allowlist rule applies.
@@ -615,14 +632,16 @@ pub static DECLARED: &[Declared] = &[
          permanent product boundary (ADR-0042 A1) — and a 128-level element's refusal text \
          (RedisJSON answers its recursion-limit parse error; both refuse before the key \
          lookup); three-argument form appends one value at the legacy root, a form the pinned \
-         RedisJSON rejects with an arity error (S22 probe)",
+         RedisJSON rejects with an arity error (S22 probe); on a database with an index it can be \
+         refused as JSON.SET's note lists, before it changes anything",
     ),
     d(
         "JSON.ARRINSERT",
         Status::Partial,
         "M3",
         "resolved index outside 0..=len aborts the whole command atomically; \
-         RedisJSON can mutate an earlier match before a later index error",
+         RedisJSON can mutate an earlier match before a later index error; on a database with an \
+         index it can be refused as JSON.SET's note lists, before it changes anything",
     ),
     d(
         "JSON.ARRINDEX",
@@ -643,14 +662,16 @@ pub static DECLARED: &[Declared] = &[
         "M3",
         "out-of-range clamps and empty-array null match the pinned oracle (S22 probes); the \
          popped-value text shares JSON.GET's large-exponent f64 deviation (the oracle echoes \
-         a 3e72 literal as 2.9999999999999996e72); S21 corpus exact",
+         a 3e72 literal as 2.9999999999999996e72); S21 corpus exact; on a database with an index \
+         it can be refused as JSON.SET's note lists, before it changes anything",
     ),
     d(
         "JSON.ARRTRIM",
         Status::Partial,
         "M3",
         "inclusive window and out-of-range clamps; overlapping mixed-type reply/error shape \
-         differs from RedisJSON with the same post-state",
+         differs from RedisJSON with the same post-state; on a database with an index it can be \
+         refused as JSON.SET's note lists, before it changes anything",
     ),
     d(
         "JSON.OBJKEYS",
@@ -673,7 +694,9 @@ pub static DECLARED: &[Declared] = &[
         "M3",
         "RFC 7386 at the selected value; null members inside object patches delete keys, while \
          a path-targeted null is literal (ADR-0042 D6); retaining overlaps use one immutable \
-         snapshot rather than RedisJSON cascade semantics; missing keys create at the root only",
+         snapshot rather than RedisJSON cascade semantics; missing keys create at the root only; \
+         on a database with an index it can be refused as JSON.SET's note lists, before it changes \
+         anything",
     ),
     d(
         "JSON.DEBUG",
