@@ -671,6 +671,18 @@ traffic leaves one credit toward each peer free, and only the publish fan's
 legs, one in flight toward each peer, take it. So there is no cycle in which
 two cells wait for each other.
 
+**Request bytes.** Each cell also counts, toward each peer, the encoded bytes
+of its data operations from the send to the drain of their reply. General
+traffic sends while those bytes and the new operation's fit two of the
+largest frame a cell sends (the parser's frame bound, never below the frame a
+move builds from a maximum value), or while it has none in flight, so any
+frame can go. A send that does not fit, or finds no credit, waits in that
+peer's queue, and the queue admits its oldest waiter alone: a later small
+frame never passes an older large one. The publish fan's one leg toward a
+peer is counted apart and never waits on bytes general traffic holds, so the
+argument above holds for bytes as for credits. Lowering `proto-max-bulk-len`
+shrinks the bound at the cell's next maintenance step and refuses nothing.
+
 **Draining.** FABRIC-IN drains about 1,024 messages per iteration,
 round-robin over peers from a rotating starting point. Slots are consumed
 in chunks of 8 and the budget is checked between chunks, so a drain can
