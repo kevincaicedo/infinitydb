@@ -270,6 +270,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_listing_repeat_skips)',
     'cfg(inf_canary_listing_residue_unscaled)',
     'cfg(inf_canary_listing_resume_rewinds)',
+    'cfg(inf_canary_loaded_is_converged)',
     'cfg(inf_canary_log_doc_skips_space)',
     'cfg(inf_canary_log_fabric_ignores_refusal)',
     'cfg(inf_canary_log_geometry_unchecked)',

@@ -1854,6 +1854,10 @@ ordered_rows=(
   "inf_canary_mark_overwrites_cause crate-test inf-store test:index_maint_meter a_mark_replaces_a_loss_alone read as"
   # Only a REBUILD moves the generation (ADR-0216 D5). Planted, the restart raises it.
   "inf_canary_restart_raises_generation crate-test inf-store test:index_maint_meter a_restart_queues_a_loss_at_its_generation the restart moved the generation"
+  # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
+  # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
+  # tree is read as converged and the tail's removal asserts.
+  "inf_canary_loaded_is_converged crate-test inf-store test:index_sidecar a_loaded_tree_takes_a_tail_it_already_holds a converged death removal finds its entry"
   # A reply PARSE writes itself (-LOADING, a protocol error) leaves after every reply the
   # connection owed before it: the route queues it behind them. Planted, it is written into out
   # whatever the route, ahead of the owed replies: the plane test and the DST leg.

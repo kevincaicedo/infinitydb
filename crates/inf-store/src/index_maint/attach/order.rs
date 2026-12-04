@@ -53,9 +53,14 @@ impl Measured<'_> {
     pub(crate) fn tree_mut(&mut self) -> &mut MarkedTree {
         &mut self.entry.tree
     }
-    /// The strict found/fresh asserts read a converged index alone.
+    /// The strict found/fresh asserts read a converged index alone: a loaded
+    /// tree is cut after the images, so its tail may remove an entry it no
+    /// longer holds or insert one it holds already (ADR-0223 D19).
     pub(crate) fn strict(&self) -> bool {
-        self.entry.state == AttachState::Converged
+        // The plant: a loaded tree is read as converged.
+        let loaded =
+            cfg!(inf_canary_loaded_is_converged) && self.entry.state == AttachState::Loaded;
+        self.entry.state == AttachState::Converged || loaded
     }
 }
 

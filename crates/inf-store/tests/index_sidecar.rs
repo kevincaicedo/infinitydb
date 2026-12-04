@@ -55,8 +55,8 @@ use inf_log::{
 use inf_store::KeyHasher;
 use inf_store::NoSpill;
 use inf_store::{
-    BackfillBudget, CellStore, FsyncClass, INDEX_KEY_ENCODING_VERSION, IndexId, IndexKeyBuf,
-    IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, NsMode, NsSpec,
+    AttachState, BackfillBudget, CellStore, FsyncClass, INDEX_KEY_ENCODING_VERSION, IndexId,
+    IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, NsMode, NsSpec,
     OrderedCursor, SetOptions, SidecarBootDecision, SidecarLoader, SidecarRebuildReason,
     StoreConfig, WallAnchor, index_key_encode,
 };
@@ -1159,6 +1159,49 @@ fn a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready() {
             tree_entries(&ks2, IndexId(id)),
             oracle_entries(&mut ks2, path_expr, key_type, now),
             "index {id} diverged from the oracle after the degraded-tail rebuild"
+        );
+    }
+}
+
+// ---- a replay's loaded trees: holders of the tail, unarmed (ADR-0223 D19) ----
+
+/// A sidecar's tree is cut after the images, so its tail may remove an entry
+/// the tree no longer holds: the loaded tree is the tail's holder with no
+/// strict assert armed, and commits converged and exact. The document `gone`
+/// is in the images and not in the trees (written and deleted between the
+/// two cuts); the tail's `ExpireAt` reaps it.
+#[test]
+fn a_loaded_tree_takes_a_tail_it_already_holds() {
+    let (mut ks1, mut corpus, _rng, mut now) = converged_fixture(40, 0x5108);
+    let gone = b"doc:gone".to_vec();
+    corpus.push((gone.clone(), parse(r#"{"price":1.5,"name":"gone","qty":1,"tags":["g"]}"#)));
+    let (fs, path) = emit_sidecars(&mut ks1, 16, |_| {}, |meta| meta);
+    now.0 += 1_000_000_000;
+
+    let mut ks2 = rebooted(&ks1, &corpus, now);
+    let mut loader = SidecarLoader::default();
+    load_sections(&mut loader, &mut ks2, &fs, &path);
+    loader.finish_load(&mut ks2);
+    for &(id, ..) in INDEXES {
+        let phase = ks2.idx_phase(NS, IndexId(id));
+        assert_eq!(phase, Some(AttachState::Loaded), "index {id} loaded before the tail");
+    }
+    let reap = RecordView::ExpireAt { ns: NS, at_unix_ms: 1, key: &gone };
+    inf_store::drive_record(&mut ks2, &reap, now, ANCHOR, &mut NoSpill, u64::MAX)
+        .expect("tail replay");
+    let store = ks2.ns_store_mut(NS).expect("registered");
+    assert!(store.json_get(&gone, now).expect("read").is_none(), "VACUOUS: the tail reaped it");
+    let rows = loader.commit_ready(&mut ks2);
+    for row in &rows {
+        let loaded = matches!(row.decision, SidecarBootDecision::Loaded { .. });
+        assert!(loaded, "index {} loads: {:?}", row.id.0, row.decision);
+    }
+    for &(id, path_expr, key_type) in INDEXES {
+        assert_eq!(ks2.idx_phase(NS, IndexId(id)), Some(AttachState::Converged));
+        assert_eq!(
+            tree_entries(&ks2, IndexId(id)),
+            oracle_entries(&mut ks2, path_expr, key_type, now),
+            "index {id} diverged from the oracle after its tail"
         );
     }
 }
