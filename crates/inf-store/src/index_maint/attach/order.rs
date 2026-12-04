@@ -115,7 +115,7 @@ impl AttachTable {
         plan
     }
 
-    /// The plan's next index, in its order.
+    /// The next index `plan` yields, in its order.
     pub(crate) fn next<'a>(&'a mut self, plan: &mut MeasurePlan) -> Option<Measured<'a>> {
         let ord = if plan.holders != 0 {
             let ord = plan.holders.trailing_zeros() as usize;
