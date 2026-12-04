@@ -902,20 +902,23 @@ struct Census<'a> {
 }
 
 impl Census<'_> {
-    /// `argv` from cell `from`'s client; `false` with a violation unless it
-    /// answered without an error.
+    /// `argv` from cell `from`'s client; `false` with a violation, which
+    /// names `context` (the entry, or its setup), unless it answered without
+    /// an error.
     fn send(
         &mut self,
         node: &mut Node,
         report: &mut BackfillReport,
-        from: usize,
+        (from, context): (usize, &str),
         argv: &[&[u8]],
     ) -> bool {
         let reply =
             self.clients[from].call(node, self.rng, self.clock, self.disk, self.step_ns_max, argv);
         let ok = matches!(&reply, Ok(Some(reply)) if reply.first() != Some(&b'-'));
         if !ok {
-            report.violations.push(format!("census leg: {:?} answered {reply:?}", argv[0]));
+            let command = String::from_utf8_lossy(argv[0]);
+            let reply = reply.map(|r| r.map(|r| String::from_utf8_lossy(&r).into_owned()));
+            report.violations.push(format!("census leg: {context}: {command} answered {reply:?}"));
         }
         ok
     }
@@ -928,7 +931,8 @@ impl Census<'_> {
             ["set", "over", "del"].map(|role| census_key(&self.router, entry, role));
         for (key, role) in [(&over, "over"), (&del, "del")] {
             let doc = format!("{{\"t\":[\"{name}-{role}\"]}}");
-            if !self.send(node, report, 1, &[b"JSON.SET", key, b"$", doc.as_bytes()]) {
+            let setup = (1, &*format!("{name}-setup"));
+            if !self.send(node, report, setup, &[b"JSON.SET", key, b"$", doc.as_bytes()]) {
                 return None;
             }
         }
@@ -941,9 +945,10 @@ impl Census<'_> {
             &[b"SET", &over, b"plain"],
             &[b"DEL", &del],
         ];
+        let context = format!("{name}-entry");
         let mut answered = true;
         for argv in script {
-            answered = answered && self.send(node, report, from, argv);
+            answered = answered && self.send(node, report, (from, &context), argv);
         }
         let staged = node.plane(0).parse_stage_commands() - staged_before;
         node.plane_mut(0).set_parse_batch_prefetch(false);
