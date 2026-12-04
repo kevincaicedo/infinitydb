@@ -457,9 +457,10 @@ fn a_tail_trip_turns_the_load_into_a_rebuild() {
     fault::disarm(inf_store::fault::IDX_APPLY_TRIP);
     boot.expect("a vetoed tree never refuses a boot (L2)");
     assert_eq!(fired, 1, "the planted trip fired once, in the replayed tail");
-    // A loaded tree's stop discards every loaded tree and moves no degrade
-    // counter: the trip is counted at the commit, each index rebuilt for
-    // `Degraded` (ADR-0223 D19), below.
+    // A loaded tree's stop discards every loaded tree: the trip is counted
+    // at the commit, each index rebuilt for `Degraded` (below), and no
+    // degrade counter moves in a replay (ADR-0223 D19).
+    assert_eq!(ks.idx_counters_total().degraded_trips, 0, "a replay's trip is no degrade");
 
     // The commit gate: pre-fix the loaded indexes committed cell-Ready
     // with the veto set — the shape a query would answer from.
