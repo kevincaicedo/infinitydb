@@ -22,9 +22,10 @@
 //! one frame. F4: a schedule ends when every client holds every reply and every subscriber every
 //! message; unstalled cells that make no progress for [`QUIET_STEPS`] steps while any is owed are
 //! quiescent with a client that reads all it is sent still waiting: red. Every reply that is an
-//! error is red, and so is a fan leg any cell refused (ADR-0192 D3: a leg never waits). Engagement, read once a run is green: a pair at two maximum frames, a waiter in a
-//! pair's FIFO, the queue past its mark, each lowering under parked frames and the rename's program
-//! frame on its pair; a clause no schedule reached is `VACUOUS`.
+//! error is red, and so is a fan leg any cell refused (ADR-0192 D3: a leg never waits).
+//! Engagement, read once a run is green: a pair at two maximum frames, a waiter in a pair's FIFO,
+//! the queue past its mark, each lowering under parked frames and the rename's program frame on
+//! its pair; a clause no schedule reached is `VACUOUS`.
 
 use std::os::fd::RawFd;
 use std::rc::Rc;
