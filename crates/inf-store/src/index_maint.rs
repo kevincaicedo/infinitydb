@@ -2044,6 +2044,11 @@ mod imp {
         /// nothing (I6): a share it holds, from a stage since discarded,
         /// relaxes. Refused, every tree is as this admit found it (I3).
         fn reserve_trees(&mut self, Inserts(ins): Inserts) -> Result<(), IdxMaintRefusal> {
+            // The plant: an admit that reserves nothing, so the commit-half's
+            // draws grow their pools after the publication.
+            if cfg!(inf_canary_admit_reserves_nothing) {
+                return Ok(());
+            }
             let (mask, held) = (self.scratch.participating, self.scratch.reserved);
             let mut taking = Taking { entries: &mut self.entries, taken: 0, chunks: 0 };
             let mut refused = None;

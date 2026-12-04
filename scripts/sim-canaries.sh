@@ -1262,6 +1262,10 @@ ordered_rows=(
   # that returns before its write makes none. Planted, the admit is made first, and the counter
   # of admits sees it.
   "inf_canary_admit_before_resolve crate-test inf-store test:index_prospect a_rename_that_returns_before_its_write_makes_no_admit no admit before"
+  # After publication the commit-half's tree ops draw what the admit reserved and call no
+  # allocator (ADR-0139 D5, I4). Planted, the admit reserves nothing: a fresh tree's draws grow
+  # its pools inside the window, and the per-thread counter sees them.
+  "inf_canary_admit_reserves_nothing crate-test inf-store test:index_admit_alloc after_publication_the_trees_allocate_nothing the commit-half called the allocator"
   # A barrier hold keeps every barrier on the files it names: a standalone sync, a write's
   # linked sync and a write-through write, each whole until the hold lifts. Planted,
   # hold_barriers keeps standalone syncs alone, and the frame barriers complete while held.
