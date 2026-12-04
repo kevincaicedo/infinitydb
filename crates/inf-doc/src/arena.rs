@@ -17,7 +17,7 @@
 
 use inf_alloc::arena::{Arena, ArenaAddr};
 
-use crate::apply::{ApplyError, ApplyOp, Number, ScalarPatch, Unapplied, number_op};
+use crate::apply::{ApplyError, ApplyOp, Number, ScalarLane, ScalarPatch, Unapplied, number_op};
 use crate::build::{BFrame, TapeBuilder};
 use crate::error::DocError;
 use crate::path::{PathProgram, SearchCharge, SimpleStep};
@@ -456,12 +456,15 @@ impl ArenaDoc {
     }
 
     /// Allocation-free same-width scalar patch over the arena projection
-    /// (ADR-0043 D1). Unsupported shapes return before a byte changes.
+    /// (ADR-0043 D1). Unsupported shapes return before a byte changes, and
+    /// so does an edit `admit` declines, asked once the probe has decided it
+    /// would write.
     pub fn patch_scalar(
         &mut self,
         arena: &mut Arena,
         program: &PathProgram,
         op: &ApplyOp<'_>,
+        admit: impl FnOnce() -> ScalarLane,
     ) -> Result<ScalarPatch, ApplyError> {
         let Some(steps) = program.simple_steps() else {
             return Ok(ScalarPatch::Unsupported(Unapplied::new()));
@@ -485,10 +488,13 @@ impl ArenaDoc {
                 let result =
                     number_op(current_number, operand, matches!(op, ApplyOp::NumMultBy(_)))?;
                 if canonical_number_len(current_number) != canonical_number_len(result)
-                    || !patch_number_ref(arena, &mut self.root, slot, current, result)
+                    || !number_ref_fits(current, result)
+                    || admit() == ScalarLane::Declined
                 {
                     return Ok(ScalarPatch::Unsupported(Unapplied::new()));
                 }
+                let written = patch_number_ref(arena, &mut self.root, slot, current, result);
+                debug_assert!(written, "a fitting number is written in place");
                 Ok(ScalarPatch::Number(result))
             }
             ApplyOp::Toggle => {
@@ -503,6 +509,9 @@ impl ArenaDoc {
                     | RefTag::Obj
                     | RefTag::Arr => return Ok(ScalarPatch::Skipped),
                 };
+                if admit() == ScalarLane::Declined {
+                    return Ok(ScalarPatch::Unsupported(Unapplied::new()));
+                }
                 write_slot(arena, &mut self.root, slot, DocRef::bool_ref(toggled));
                 Ok(ScalarPatch::Toggled(toggled))
             }
@@ -643,6 +652,17 @@ fn write_slot(arena: &mut Arena, root: &mut DocRef, slot: RefSlot, value: DocRef
             arena.bytes_mut(addr, bytes)[offset..offset + 8]
                 .copy_from_slice(&value.0.to_le_bytes());
         }
+    }
+}
+
+/// Whether `result` replaces `current` in its cell or slot as it stands: the
+/// decision [`patch_number_ref`] writes on.
+fn number_ref_fits(current: DocRef, result: Number) -> bool {
+    match (current.tag(), result) {
+        (RefTag::F64, Number::F64(_)) => true,
+        (RefTag::IntInline, Number::I64(value)) => DocRef::inline_int(value).is_some(),
+        (RefTag::IntHeap, Number::I64(value)) => DocRef::inline_int(value).is_none(),
+        _ => false,
     }
 }
 

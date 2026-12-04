@@ -31,6 +31,7 @@ use crate::record::{
     RecordView, TypeTag, flags_ref_decrement, flags_ref_saturate, flags_ref_write,
 };
 use lifecycle::RecordIndex;
+pub(crate) use lifecycle::{RecordWrite, WriteKind};
 
 pub use crate::wheel::{ExpiryBudget, WheelNodesMax, WheelNodesMaxError};
 
@@ -1055,14 +1056,9 @@ impl CellStore {
                 return Ok(SetOutcome::Applied { old: old_value });
             }
         };
-        let spec = RecordSpec {
-            key,
-            value,
-            version,
-            expire_at_ms,
-            kind: RecordKind::String { raw: false },
-        };
-        self.write_record(key, existing, spec)?;
+        let write =
+            RecordWrite { value, version, expire_at_ms, kind: WriteKind::String { raw: false } };
+        self.write_record(key, existing, write)?;
         Ok(SetOutcome::Applied { old: old_value })
     }
 
@@ -1257,14 +1253,9 @@ impl CellStore {
         let next = current.checked_add(delta).ok_or(OpError::Overflow)?;
         let mut buf = [0u8; 20];
         let value = fmt_i64(&mut buf, next);
-        let spec = RecordSpec {
-            key,
-            value,
-            version,
-            expire_at_ms,
-            kind: RecordKind::String { raw: false },
-        };
-        self.write_record(key, existing, spec)?;
+        let write =
+            RecordWrite { value, version, expire_at_ms, kind: WriteKind::String { raw: false } };
+        self.write_record(key, existing, write)?;
         Ok(next)
     }
 
@@ -1297,14 +1288,13 @@ impl CellStore {
         // (Recorded deviation: Redis computes in 80-bit long double, so
         // extreme-precision tails can differ — compat-matrix entry.)
         let text = format!("{next}").into_bytes();
-        let spec = RecordSpec {
-            key,
+        let write = RecordWrite {
             value: &text,
             version,
             expire_at_ms,
-            kind: RecordKind::String { raw: false },
+            kind: WriteKind::String { raw: false },
         };
-        self.write_record(key, existing, spec)?;
+        self.write_record(key, existing, write)?;
         Ok(text)
     }
 
@@ -1327,14 +1317,9 @@ impl CellStore {
         check_bounds(key, &value)?;
         let new_len = value.len() as u64;
         let raw = existing.is_some();
-        let spec = RecordSpec {
-            key,
-            value: &value,
-            version,
-            expire_at_ms,
-            kind: RecordKind::String { raw },
-        };
-        self.write_record(key, existing, spec)?;
+        let write =
+            RecordWrite { value: &value, version, expire_at_ms, kind: WriteKind::String { raw } };
+        self.write_record(key, existing, write)?;
         Ok(new_len)
     }
 
@@ -1373,14 +1358,13 @@ impl CellStore {
         }
         value[offset..end].copy_from_slice(patch);
         let new_len = value.len() as u64;
-        let spec = RecordSpec {
-            key,
+        let write = RecordWrite {
             value: &value,
             version,
             expire_at_ms,
-            kind: RecordKind::String { raw: true },
+            kind: WriteKind::String { raw: true },
         };
-        self.write_record(key, existing, spec)?;
+        self.write_record(key, existing, write)?;
         Ok(new_len)
     }
 
@@ -1391,6 +1375,10 @@ impl CellStore {
     /// payload release (ADR-0037 D3) — the one deliberate `free_record`
     /// bypass in the store.
     pub fn rename(&mut self, source: &[u8], target: &[u8], now: Nanos) -> Result<bool, OpError> {
+        // The plant: the admit placed before the resolves, so a rename that
+        // returns before its write has made one (ADR-0223 D5's placement).
+        #[cfg(all(feature = "doc", inf_canary_admit_before_resolve))]
+        let early = self.idx_admit_move(source, target);
         if source == target {
             return Ok(self.exists(source, now));
         }
@@ -1415,10 +1403,27 @@ impl CellStore {
                 .map_or_else(|| self.docs.allocate_lineage(), doc::lineage_of_record);
             doc::write_lineage(&mut value, lineage);
         }
-        let spec = RecordSpec { key: target, value: &value, version, expire_at_ms: deadline, kind };
+        let kind = match kind {
+            RecordKind::String { raw } => WriteKind::String { raw },
+            RecordKind::StringExtent => WriteKind::StringExtent,
+            // After every resolve and early return, before the write (ADR-0223
+            // D5): the target's image is the source's, under the target's ref.
+            #[cfg(all(feature = "doc", not(inf_canary_admit_before_resolve)))]
+            RecordKind::JsonDoc => WriteKind::JsonDoc(
+                self.idx_admit_move(source, target).map_err(OpError::IndexMaintenance)?,
+            ),
+            #[cfg(all(feature = "doc", inf_canary_admit_before_resolve))]
+            RecordKind::JsonDoc => WriteKind::JsonDoc(early.map_err(OpError::IndexMaintenance)?),
+            #[cfg(not(feature = "doc"))]
+            RecordKind::JsonDoc => {
+                debug_assert!(false, "a slim build holds no document: replay refuses them");
+                return Err(OpError::WrongType);
+            }
+        };
+        let write = RecordWrite { value: &value, version, expire_at_ms: deadline, kind };
         // Releasing: the DESTINATION's old payload dies; the carried source
         // handle inside `value` is untouched by the release.
-        self.write_record_releasing(target, target_existing, spec)?;
+        self.write_record_releasing(target, target_existing, write)?;
         // Source removal: the target write never moves the source record, and the
         // payload now belongs to target — no release.
         self.remove_renamed_source(self.hash_key(source), source_addr, source_len);
@@ -1480,14 +1485,13 @@ impl CellStore {
         let dst_old =
             target_existing.map(|(addr, len)| RecordView::new(self.arena.bytes(addr, len)));
         let version = dst_old.map_or(1, |v| v.version().wrapping_add(1));
-        let spec = RecordSpec {
-            key: target,
+        let write = RecordWrite {
             value: &value,
             version,
             expire_at_ms: deadline,
-            kind: RecordKind::String { raw },
+            kind: WriteKind::String { raw },
         };
-        self.write_record(target, target_existing, spec)?;
+        self.write_record(target, target_existing, write)?;
         Ok(CopyResult::Copied)
     }
 
@@ -1528,6 +1532,7 @@ impl CellStore {
                 expire_at_ms: deadline,
                 cadence: doc::DocCadence::default(),
             },
+            crate::index_maint::AdmitLane::Live,
         )?;
         Ok(CopyResult::Copied)
     }
@@ -1563,11 +1568,20 @@ impl CellStore {
         now: Nanos,
     ) -> Result<CopyResult, OpError> {
         check_bounds(target, &rec.value)?;
-        #[cfg(feature = "doc")]
-        if rec.kind == RecordKind::JsonDoc {
+        let kind = match rec.kind {
+            RecordKind::String { raw } => WriteKind::String { raw },
+            RecordKind::StringExtent => WriteKind::StringExtent,
             // Exported documents carry canonical tape bytes; re-tier here.
-            return self.copy_doc_to(target, &rec.value, rec.expire_at_ms, replace, now);
-        }
+            #[cfg(feature = "doc")]
+            RecordKind::JsonDoc => {
+                return self.copy_doc_to(target, &rec.value, rec.expire_at_ms, replace, now);
+            }
+            #[cfg(not(feature = "doc"))]
+            RecordKind::JsonDoc => {
+                debug_assert!(false, "a slim build exports no document");
+                return Err(OpError::WrongType);
+            }
+        };
         let target_existing = self.resolve(target, now);
         if target_existing.is_some() && !replace {
             return Ok(CopyResult::DestinationExists);
@@ -1575,14 +1589,9 @@ impl CellStore {
         let dst_old =
             target_existing.map(|(addr, len)| RecordView::new(self.arena.bytes(addr, len)));
         let version = dst_old.map_or(1, |v| v.version().wrapping_add(1));
-        let spec = RecordSpec {
-            key: target,
-            value: &rec.value,
-            version,
-            expire_at_ms: rec.expire_at_ms,
-            kind: rec.kind,
-        };
-        self.write_record(target, target_existing, spec)?;
+        let write =
+            RecordWrite { value: &rec.value, version, expire_at_ms: rec.expire_at_ms, kind };
+        self.write_record(target, target_existing, write)?;
         Ok(CopyResult::Copied)
     }
 
@@ -1637,20 +1646,24 @@ impl CellStore {
         // may cross a size class, so the record borrow must end before the
         // write: copy out (TTL changes are rare; a same-class in-place
         // specialization stays reserved).
-        let key_owned = view.key().to_vec();
         let value_owned = view.value().to_vec();
         let version = view.version().wrapping_add(1);
-        let kind = view.kind();
-        let spec = RecordSpec {
-            key: &key_owned,
-            value: &value_owned,
-            version,
-            expire_at_ms: new_ms,
-            kind,
+        let kind = match view.kind() {
+            RecordKind::String { raw } => WriteKind::String { raw },
+            RecordKind::StringExtent => WriteKind::StringExtent,
+            // The document's bytes are carried: no entry changes (ADR-0223 D5).
+            #[cfg(feature = "doc")]
+            RecordKind::JsonDoc => WriteKind::JsonDoc(self.idx.unchanged()),
+            #[cfg(not(feature = "doc"))]
+            RecordKind::JsonDoc => {
+                debug_assert!(false, "a slim build holds no document: replay refuses them");
+                return false;
+            }
         };
+        let write = RecordWrite { value: &value_owned, version, expire_at_ms: new_ms, kind };
         // Carrying, not releasing: the value bytes (a document handle
         // included) move verbatim into the rewritten record (ADR-0037 D3).
-        self.write_record_carrying(key, Some((addr, len)), spec).is_ok()
+        self.write_record_carrying(key, Some((addr, len)), write).is_ok()
     }
 
     /// `RANDOMKEY` probe: first live key at/after a caller-rolled slot

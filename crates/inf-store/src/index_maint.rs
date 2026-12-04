@@ -47,9 +47,9 @@ pub const IDX_MAINT_RULES: inf_log::IdxSidecarRules =
     };
 
 /// Hard cap on scratch entries per bracket phase (bounded everything): a
-/// mutation whose pre-image would exceed this refuses typed; a post-image
-/// that would exceed it degrades the participating indexes (ADR-0139 D12
-/// — wrong results are never served either way).
+/// mutation whose pre-image, post-image or post-image bound would exceed
+/// it is refused typed before anything changes (ADR-0223 D5: the
+/// pre-half's flood check and the admit's).
 pub const BRACKET_ENTRY_CAP: usize = 65_536;
 
 /// Retained bracket scratch per store (ADR-0139 D10): a
@@ -77,8 +77,8 @@ pub enum IdxMaintRefusal {
     /// bracket's scratch could not grow (`idx_reserve_refuse`,
     /// `idx_scratch_refuse`).
     Reserve,
-    /// Pre-image evaluation overflowed the entry, match or key-bytes
-    /// caps.
+    /// The pre-image's evaluation, or at the admit the post-image's or its
+    /// bound, overflowed the entry, match or key-bytes caps.
     EntryFlood,
     /// A begin while the cell's guard is held: one bracket a cell at a
     /// time (ADR-0139 A1.1). A defect of the plane, never of the input.
@@ -211,6 +211,15 @@ pub struct IdxCounters {
     pub lost_rebuilding: u64,
     /// Brackets refused at `begin` because they met a closed index.
     pub window_refused: u64,
+    /// Admits made on an indexed store (`prospect`, `admit_in_place`,
+    /// `admit_move`): the placement's witness, since an exit before its
+    /// write makes none (ADR-0223 D5).
+    pub admit_calls: u64,
+    /// Keys a commit-half found staged and not published: the stage
+    /// dropped, the key evaluated from the store.
+    pub staged_at_close: u64,
+    /// Stages a second admit of the same key discarded before its own.
+    pub stages_discarded: u64,
 }
 
 impl IdxCounters {
@@ -234,6 +243,9 @@ impl IdxCounters {
         self.bracket_lost += other.bracket_lost;
         self.lost_rebuilding += other.lost_rebuilding;
         self.window_refused += other.window_refused;
+        self.admit_calls += other.admit_calls;
+        self.staged_at_close += other.staged_at_close;
+        self.stages_discarded += other.stages_discarded;
     }
 
     #[cfg(feature = "doc")]
@@ -255,7 +267,7 @@ impl IdxCounters {
 #[cfg(feature = "doc")]
 mod imp {
     use inf_doc::path::{EntryMeter, EvalError, EvalLimits, eval};
-    use inf_doc::{MatchValue, PathProgram, PathStep};
+    use inf_doc::{MatchValue, PathProgram, PathStep, TapeDoc};
     use inf_foundation::{KeyHasher, fault};
 
     use super::{
@@ -405,8 +417,9 @@ mod imp {
     }
 
     /// One write-set key of the open bracket: its hash (the prefilter),
-    /// its bytes (the identity — ADR-0139 D4) and the `old` range its
-    /// pre-image evaluated into.
+    /// its bytes (the identity — ADR-0139 D4), the `old` range its
+    /// pre-image evaluated into, and its admit with the `new` range an
+    /// image stage holds.
     #[derive(Copy, Clone, Debug)]
     struct WriteKey {
         hash: u64,
@@ -417,9 +430,90 @@ mod imp {
         named: bool,
         old_start: u32,
         old_end: u32,
+        new_start: u32,
+        new_end: u32,
+        admit: AdmitState,
     }
 
-    const _: () = assert!(size_of::<WriteKey>() == 24, "a write-set key is 24 B");
+    const _: () = assert!(size_of::<WriteKey>() == 40, "a write-set key is 40 B");
+
+    /// One write-set key's admit (ADR-0223 D5): an admit is not a
+    /// publication. Only the publishing write moves a key to `Published`,
+    /// and the commit-half applies a stage only there.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    enum AdmitState {
+        /// No admit: the commit-half evaluates the key from the store, and a
+        /// key no funnel published re-evaluates to `new ⊆ old`.
+        Unadmitted,
+        /// An admit returned `Ok`; its record is not written.
+        Staged(Stage),
+        /// The publishing write ran.
+        Published(Stage),
+    }
+
+    /// What an admit staged for its key.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    enum Stage {
+        /// The post-image's entries, the key's `new` range (`prospect`,
+        /// `admit_move`): the commit-half applies them as staged.
+        Image,
+        /// One location patched in place (`admit_in_place`): the commit-half
+        /// evaluates the post-image, whose bound the admit charged.
+        InPlace,
+    }
+
+    /// The store's leave to publish one document (ADR-0223 D5, D13), made
+    /// only by the open bracket's admits in this module. The record writer
+    /// takes it by value for a document record, and the in-place lane's
+    /// version bump takes it: the two writes that mark its keys `Published`.
+    /// No admit, no publication. Dropped unwritten, its key stays staged and
+    /// the commit-half drops the stage: no funnel undoes anything.
+    #[must_use = "an admit is taken by the write that publishes it"]
+    #[derive(Debug)]
+    pub(crate) struct IdxAdmit {
+        kind: AdmitKind,
+    }
+
+    #[derive(Debug)]
+    enum AdmitKind {
+        /// No index this write maintains: none is live on the store, the
+        /// replay dial leaves the record unmaintained (ADR-0223 D7), or a
+        /// form change keeps the canonical bytes.
+        Unindexed,
+        /// The record is rewritten with its document bytes carried verbatim
+        /// (`EXPIRE`, `PERSIST`): no entry changes, nothing is staged.
+        Unchanged,
+        /// A replayed record an admit would refuse: every live index
+        /// degraded, and the record applies (ADR-0223 D5's replay arm).
+        Degraded,
+        /// The noted key's stage; a move's source is published by the same
+        /// write.
+        Noted { slot: u32, source: Option<u32> },
+    }
+
+    impl IdxAdmit {
+        /// Whether the write carries the document's bytes verbatim: the
+        /// writer checks that it does.
+        pub(crate) fn is_unchanged(&self) -> bool {
+            matches!(self.kind, AdmitKind::Unchanged)
+        }
+    }
+
+    /// `admit_in_place`'s answer: the lane goes on with its admit, or it
+    /// declines at a cap and the general lane's `prospect` decides exactly.
+    #[derive(Debug)]
+    pub(crate) enum InPlaceAdmit {
+        Open(IdxAdmit),
+        Declined,
+    }
+
+    /// Who asks an admit: a live command, which a refusal answers, or a
+    /// replayed record, which recovery cannot refuse (ADR-0223 D5, D7).
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum AdmitLane {
+        Live,
+        Replay,
+    }
 
     /// How a dying record relates to the open bracket's write set.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -689,6 +783,9 @@ mod imp {
                 named,
                 old_start: at,
                 old_end: at,
+                new_start: 0,
+                new_end: 0,
+                admit: AdmitState::Unadmitted,
             });
             Ok(self.write_keys.len() - 1)
         }
@@ -706,6 +803,30 @@ mod imp {
             } else {
                 0
             }
+        }
+
+        /// The first slot that noted `key`, by full key; the hash is only
+        /// the prefilter (ADR-0139 D4).
+        fn slot_of(&self, hash: u64, key: &[u8]) -> Option<usize> {
+            let start = self.hash_run_start(hash);
+            for (slot, wk) in self.write_keys.iter().enumerate().skip(start) {
+                if wk.hash != hash {
+                    if self.write_keys_sorted {
+                        break;
+                    }
+                    continue;
+                }
+                if wk.named && self.write_key_bytes_of(wk) == key {
+                    return Some(slot);
+                }
+            }
+            None
+        }
+
+        /// The entries and key bytes of `range` in `list`.
+        fn span(list: &[ScratchEntry], start: u32, end: u32) -> (usize, usize) {
+            let range = &list[start as usize..end as usize];
+            (range.len(), range.iter().map(|e| usize::from(e.len)).sum())
         }
 
         /// Write-set membership by **full key**; the hash is only the
@@ -1466,6 +1587,8 @@ mod imp {
             if !cfg!(inf_canary_forget_in_place) {
                 self.scratch.old.retain(|e| e.ord & ORD_DEAD == 0);
             }
+            // A dropped stage's entries (ADR-0223 D5): never applied.
+            self.scratch.new.retain(|e| e.ord & ORD_DEAD == 0);
             let bytes = core::mem::take(&mut self.scratch.bytes);
             self.scratch.old.sort_unstable_by(|a, b| a.sort_key(&bytes).cmp(&b.sort_key(&bytes)));
             self.scratch.new.sort_unstable_by(|a, b| a.sort_key(&bytes).cmp(&b.sort_key(&bytes)));
@@ -1488,6 +1611,331 @@ mod imp {
             }
             self.scratch.bytes = bytes;
             self.clear_scratch();
+        }
+
+        // ---- the admits (ADR-0223 D5, step 4): the open bracket's methods ----
+
+        /// A form change whose canonical bytes are equal (`json_morph`): no
+        /// index effect, nothing staged.
+        pub(crate) fn unindexed(&self) -> IdxAdmit {
+            IdxAdmit { kind: AdmitKind::Unindexed }
+        }
+
+        /// A record rewritten with its document carried verbatim (`EXPIRE`,
+        /// `PERSIST`): no entry changes, so nothing is staged and nothing can
+        /// refuse; the commit-half evaluates the key as it finds it.
+        pub(crate) fn unchanged(&self) -> IdxAdmit {
+            IdxAdmit { kind: AdmitKind::Unchanged }
+        }
+
+        /// The slot the open bracket noted `key` in. A live document write
+        /// with no bracket of this store's own span open, or one that did not
+        /// note its key, is a defect of the plane: refused `NoBracket` before
+        /// anything is evaluated (ADR-0223 D13). A replay with no bracket is
+        /// one the dial leaves unmaintained: `None`.
+        fn noted_slot(
+            &self,
+            lane: AdmitLane,
+            hash: u64,
+            key: &[u8],
+        ) -> Result<Option<usize>, IdxMaintRefusal> {
+            let open = self.scratch.open && self.guard_entered;
+            match (open.then(|| self.scratch.slot_of(hash, key)).flatten(), lane) {
+                (Some(slot), AdmitLane::Live | AdmitLane::Replay) => Ok(Some(slot)),
+                (None, AdmitLane::Live) => Err(IdxMaintRefusal::NoBracket),
+                (None, AdmitLane::Replay) => {
+                    debug_assert!(!open, "a replay bracket notes its record's key");
+                    Ok(None)
+                }
+            }
+        }
+
+        /// `prospect`: `idoc`, the complete canonical post-image, evaluated
+        /// into the key's `new` range before the record changes, under the
+        /// flood rule on the commit-half's bound. Refused, the bracket is as
+        /// its begin left it. Replayed, a refusal degrades every live index
+        /// and the record applies.
+        ///
+        /// # Errors
+        /// `NoBracket`, `EntryFlood`, `Reserve` on the live lane.
+        pub(crate) fn prospect(
+            &mut self,
+            lane: AdmitLane,
+            hash: u64,
+            key: &[u8],
+            idoc: &[u8],
+            max_matches: u32,
+        ) -> Result<IdxAdmit, IdxMaintRefusal> {
+            if !self.active {
+                return Ok(self.unindexed());
+            }
+            let Some(slot) = self.noted_slot(lane, hash, key)? else {
+                return Ok(self.unindexed());
+            };
+            self.store_counters.admit_calls += 1;
+            self.discard_stage(slot);
+            // The plant: today's shape, the post-image left to the commit-half.
+            if cfg!(inf_canary_prospect_skip) {
+                return self.settle(lane, slot, None, Ok(Stage::InPlace));
+            }
+            let root = TapeDoc::from_validated_bytes(idoc).root();
+            let staged = self.stage_image(slot, hash, root, max_matches);
+            self.settle(lane, slot, None, staged.map(|()| Stage::Image))
+        }
+
+        /// `admit_in_place`: one location, same width, so the post-image is
+        /// the pre-image but for one scalar, which can add at most one entry
+        /// to each participating `Fixed8` tree. That bound is charged now; at
+        /// a cap the lane declines, and the general lane's `prospect` decides
+        /// exactly.
+        ///
+        /// # Errors
+        /// `NoBracket`, `Reserve` on the live lane.
+        pub(crate) fn admit_in_place(
+            &mut self,
+            lane: AdmitLane,
+            hash: u64,
+            key: &[u8],
+        ) -> Result<InPlaceAdmit, IdxMaintRefusal> {
+            if !self.active {
+                return Ok(InPlaceAdmit::Open(self.unindexed()));
+            }
+            let Some(slot) = self.noted_slot(lane, hash, key)? else {
+                return Ok(InPlaceAdmit::Open(self.unindexed()));
+            };
+            self.store_counters.admit_calls += 1;
+            self.discard_stage(slot);
+            self.scratch.write_keys[slot].admit = AdmitState::Staged(Stage::InPlace);
+            let bound = self.hold_commit_bound();
+            if bound == Err(IdxMaintRefusal::EntryFlood) {
+                self.reset_slot(slot);
+                return Ok(InPlaceAdmit::Declined);
+            }
+            self.settle(lane, slot, None, bound.map(|()| Stage::InPlace)).map(InPlaceAdmit::Open)
+        }
+
+        /// `admit_move`: a rename moves the handle, not the image, so the
+        /// target's post-image is the source's pre-image under the target's
+        /// ref, staged from `old` with nothing evaluated, and the source's is
+        /// no document. One write publishes both.
+        ///
+        /// # Errors
+        /// `NoBracket`, `EntryFlood`, `Reserve`.
+        pub(crate) fn admit_move(
+            &mut self,
+            (source_hash, source): (u64, &[u8]),
+            (target_hash, target): (u64, &[u8]),
+        ) -> Result<IdxAdmit, IdxMaintRefusal> {
+            if !self.active {
+                return Ok(self.unindexed());
+            }
+            let lane = AdmitLane::Live;
+            let Some(source_slot) = self.noted_slot(lane, source_hash, source)? else {
+                return Ok(self.unindexed());
+            };
+            let Some(target_slot) = self.noted_slot(lane, target_hash, target)? else {
+                return Ok(self.unindexed());
+            };
+            self.store_counters.admit_calls += 1;
+            self.discard_stage(source_slot);
+            self.discard_stage(target_slot);
+            let staged = self.stage_move(source_slot, target_slot, target_hash);
+            self.settle(lane, target_slot, Some(source_slot), staged.map(|()| Stage::Image))
+        }
+
+        /// The publishing write ran (ADR-0223 D5, step 5): the record writer
+        /// and the in-place lane's version bump, its two sites, mark the
+        /// admit's keys `Published`.
+        pub(crate) fn publish(&mut self, admit: IdxAdmit) {
+            let AdmitKind::Noted { slot, source } = admit.kind else { return };
+            debug_assert!(self.scratch.open, "a noted admit publishes inside its bracket");
+            for slot in core::iter::once(slot).chain(source) {
+                let wk = &mut self.scratch.write_keys[slot as usize];
+                match wk.admit {
+                    AdmitState::Staged(stage) => wk.admit = AdmitState::Published(stage),
+                    AdmitState::Unadmitted | AdmitState::Published(_) => {
+                        debug_assert!(false, "only a staged key publishes: {:?}", wk.admit);
+                    }
+                }
+            }
+        }
+
+        /// An admit's end: staged, the key's leave to publish; refused,
+        /// nothing changed. A replayed record cannot be refused: every live
+        /// index degrades, the bracket maintains nothing more, and the record
+        /// applies (ADR-0223 D5's replay arm).
+        fn settle(
+            &mut self,
+            lane: AdmitLane,
+            slot: usize,
+            source: Option<usize>,
+            staged: Result<Stage, IdxMaintRefusal>,
+        ) -> Result<IdxAdmit, IdxMaintRefusal> {
+            let refusal = match staged {
+                Ok(stage) => {
+                    for slot in core::iter::once(slot).chain(source) {
+                        self.scratch.write_keys[slot].admit = AdmitState::Staged(stage);
+                    }
+                    // In range: a slot indexes the write set, a request's keys.
+                    let (slot, source) = (slot as u32, source.map(|s| s as u32));
+                    return Ok(IdxAdmit { kind: AdmitKind::Noted { slot, source } });
+                }
+                Err(refusal) => refusal,
+            };
+            self.reset_slot(slot);
+            if let Some(source) = source {
+                self.reset_slot(source);
+            }
+            match lane {
+                AdmitLane::Live => Err(refusal),
+                AdmitLane::Replay => {
+                    self.degrade_all_live();
+                    self.clear_scratch();
+                    Ok(IdxAdmit { kind: AdmitKind::Degraded })
+                }
+            }
+        }
+
+        /// Evaluates `root` into `slot`'s `new` range under every
+        /// participating index, then holds the commit-half's bound. `Err`
+        /// leaves `new` and the key bytes as they were.
+        fn stage_image(
+            &mut self,
+            slot: usize,
+            hash: u64,
+            root: MatchValue<'_>,
+            max_matches: u32,
+        ) -> Result<(), IdxMaintRefusal> {
+            let start = self.scratch.new.len();
+            let (bytes_mark, key_bytes_mark) =
+                (self.scratch.bytes.len(), self.scratch.new_key_bytes);
+            let staged = self.collect(Phase::New, hash, Some(root), max_matches).and_then(|()| {
+                let wk = &mut self.scratch.write_keys[slot];
+                // In range: a phase holds at most `BRACKET_ENTRY_CAP` entries.
+                (wk.new_start, wk.new_end) = (start as u32, self.scratch.new.len() as u32);
+                wk.admit = AdmitState::Staged(Stage::Image);
+                self.hold_commit_bound()
+            });
+            if staged.is_err() {
+                // The stage was the last thing pushed: nothing of `old` or of
+                // another stage lies past the marks.
+                self.scratch.new.truncate(start);
+                self.scratch.bytes.truncate(bytes_mark);
+                self.scratch.new_key_bytes = key_bytes_mark;
+            }
+            staged
+        }
+
+        /// Stages the target's image from the source's `old` range under the
+        /// target's ref (the key bytes are shared, not copied) and the
+        /// source's empty one, then holds the commit-half's bound.
+        fn stage_move(
+            &mut self,
+            source_slot: usize,
+            target_slot: usize,
+            target_hash: u64,
+        ) -> Result<(), IdxMaintRefusal> {
+            let start = self.scratch.new.len();
+            let key_bytes_mark = self.scratch.new_key_bytes;
+            let MaintScratch { old, new, write_keys, new_key_bytes, .. } = &mut self.scratch;
+            let from = write_keys[source_slot];
+            grow(new, (from.old_end - from.old_start) as usize)?;
+            for entry in &old[from.old_start as usize..from.old_end as usize] {
+                // A forgotten entry's key died at the gate, and its hook
+                // removed what the entry claimed.
+                if entry.ord & ORD_DEAD == 0 {
+                    new.push(ScratchEntry { entry_ref: target_hash, ..*entry });
+                    *new_key_bytes += usize::from(entry.len);
+                }
+            }
+            let end = new.len() as u32;
+            let target = &mut write_keys[target_slot];
+            (target.new_start, target.new_end) = (start as u32, end);
+            target.admit = AdmitState::Staged(Stage::Image);
+            let source = &mut write_keys[source_slot];
+            (source.new_start, source.new_end) = (end, end);
+            source.admit = AdmitState::Staged(Stage::Image);
+            let bound = self.hold_commit_bound();
+            if bound.is_err() {
+                self.scratch.new.truncate(start);
+                self.scratch.new_key_bytes = key_bytes_mark;
+            }
+            bound
+        }
+
+        /// The flood rule on the bound (ADR-0223 D5: `|old| + ins` against
+        /// both caps), and the scratch the commit-half will fill owned now
+        /// (D10). An image stage holds its entries; an in-place stage its
+        /// pre-image and one insert a participating `Fixed8` tree; every other
+        /// key its pre-image, since it re-evaluates to `new ⊆ old`.
+        fn hold_commit_bound(&mut self) -> Result<(), IdxMaintRefusal> {
+            let gains = self.fixed8_participating();
+            let scratch = &mut self.scratch;
+            let (mut staged, mut staged_bytes) = (0usize, 0usize);
+            let (mut pending, mut pending_bytes) = (0usize, 0usize);
+            for wk in &scratch.write_keys {
+                let (old, old_bytes) = MaintScratch::span(&scratch.old, wk.old_start, wk.old_end);
+                match wk.admit {
+                    AdmitState::Staged(Stage::Image) | AdmitState::Published(Stage::Image) => {
+                        let (new, new_bytes) =
+                            MaintScratch::span(&scratch.new, wk.new_start, wk.new_end);
+                        staged += new;
+                        staged_bytes += new_bytes;
+                    }
+                    AdmitState::Staged(Stage::InPlace) | AdmitState::Published(Stage::InPlace) => {
+                        pending += old + gains;
+                        pending_bytes += old_bytes + 8 * gains;
+                    }
+                    AdmitState::Unadmitted => {
+                        pending += old;
+                        pending_bytes += old_bytes;
+                    }
+                }
+            }
+            if staged + pending > BRACKET_ENTRY_CAP
+                || staged_bytes + pending_bytes > BRACKET_KEY_BYTES_MAX
+            {
+                return Err(IdxMaintRefusal::EntryFlood);
+            }
+            grow(&mut scratch.new, pending)?;
+            grow(&mut scratch.bytes, pending_bytes)
+        }
+
+        /// Participating trees whose key is `Fixed8`: the trees one in-place
+        /// scalar can add an entry to (a number or a bool under a `Utf8`
+        /// index is a sparse skip either side of the patch).
+        fn fixed8_participating(&self) -> usize {
+            let mask = self.scratch.participating;
+            let ords = self.entries.iter().enumerate();
+            ords.filter(|(ord, e)| mask & (1 << ord) != 0 && e.key_type.fixed8()).count()
+        }
+
+        /// A second admit of a staged or published key discards the first
+        /// stage before it builds its own (ADR-0223 D5).
+        fn discard_stage(&mut self, slot: usize) {
+            if self.scratch.write_keys[slot].admit != AdmitState::Unadmitted {
+                self.store_counters.stages_discarded += 1;
+                self.drop_stage(slot);
+            }
+        }
+
+        /// A stage leaves the `new` phase: its entries are marked dead, for
+        /// the commit-half's compaction, and its key bytes leave the phase's
+        /// count. The key is `Unadmitted` again.
+        fn drop_stage(&mut self, slot: usize) {
+            let MaintScratch { write_keys, new, new_key_bytes, .. } = &mut self.scratch;
+            let wk = &write_keys[slot];
+            for entry in &mut new[wk.new_start as usize..wk.new_end as usize] {
+                entry.ord |= ORD_DEAD;
+                *new_key_bytes -= usize::from(entry.len);
+            }
+            self.reset_slot(slot);
+        }
+
+        fn reset_slot(&mut self, slot: usize) {
+            let wk = &mut self.scratch.write_keys[slot];
+            (wk.new_start, wk.new_end) = (0, 0);
+            wk.admit = AdmitState::Unadmitted;
         }
 
         /// One walked document's inserts for the backfilling index `id`
@@ -2010,13 +2458,15 @@ mod imp {
             self.idx.reserve(max_matches)
         }
 
-        /// The bracket commit-half (ADR-0139 step 6): post-image
-        /// evaluation of the keys the begin noted, dedup diff, tree ops.
-        /// Runs after the mutation applied (and, on durable namespaces,
-        /// staged); cannot refuse — failures land in the degraded
-        /// backstop. **A bracket ends only here** (ADR-0139 D3): there is
-        /// no abort, so a death the bracket covered can never be dropped
-        /// with `old`.
+        /// The bracket commit-half (ADR-0223 step 6): a key whose admit was
+        /// published applies its image stage as staged; a stage whose record
+        /// was not written is dropped, and that key, like every key no image
+        /// stage covers, is evaluated from the store, then the dedup diff and
+        /// the tree ops. Runs after the mutation applied (and, on durable
+        /// namespaces, staged); cannot refuse. The admits bound what it
+        /// evaluates, so no input reaches the degraded backstop. **A bracket
+        /// ends only here** (ADR-0139 D3): there is no abort, so a death the
+        /// bracket covered can never be dropped with `old`.
         pub(crate) fn idx_bracket_commit(&mut self, bracket: IndexBracket, mode: MaintMode) {
             let opened = bracket.into_opened();
             if !self.idx.bracket_open() {
@@ -2034,6 +2484,18 @@ mod imp {
                 if !noted.named {
                     continue;
                 }
+                match noted.admit {
+                    AdmitState::Published(Stage::Image) => continue,
+                    // The plant: a stage applied though its record was not written.
+                    AdmitState::Staged(Stage::Image) if cfg!(inf_canary_stage_without_publish) => {
+                        continue;
+                    }
+                    AdmitState::Staged(Stage::Image | Stage::InPlace) => {
+                        self.idx.store_counters.staged_at_close += 1;
+                        self.idx.drop_stage(slot);
+                    }
+                    AdmitState::Unadmitted | AdmitState::Published(Stage::InPlace) => {}
+                }
                 let start = noted.key_off as usize;
                 let key = &key_bytes[start..start + usize::from(noted.key_len)];
                 let CellStore { arena, index, docs, idx, .. } = self;
@@ -2049,9 +2511,11 @@ mod imp {
             }
             self.idx.scratch.write_key_bytes = key_bytes;
             if evaluated.is_err() {
-                // A post-image that floods, crosses the key-bytes cap or
-                // outgrows the pre-half's scratch: the mutation stands,
-                // the participating indexes degrade (ADR-0139 D12).
+                // The backstop (ADR-0223 D5): what is evaluated here is bounded
+                // by `|old|` and the in-place admits' charge, its scratch
+                // owned, so only a defect or a plant reaches this. The
+                // mutation stands and the participating indexes degrade,
+                // counted (D12).
                 self.idx.degrade_participating();
                 self.idx.clear_scratch();
                 return;
@@ -2059,6 +2523,40 @@ mod imp {
             let hasher = self.cfg.hasher;
             let CellStore { arena, index, docs, idx, .. } = self;
             idx.apply(mode, &AliasCtx { arena, index, docs, hasher }, max_matches);
+        }
+
+        /// `prospect` for `key`'s publication of `idoc` (ADR-0223 D5): the
+        /// zero-index store pays one branch.
+        ///
+        /// # Errors
+        /// The live lane's refusal; nothing changed.
+        pub(crate) fn idx_prospect(
+            &mut self,
+            lane: AdmitLane,
+            key: &[u8],
+            idoc: &[u8],
+        ) -> Result<IdxAdmit, IdxMaintRefusal> {
+            if !self.idx.is_active() {
+                return Ok(self.idx.unindexed());
+            }
+            let (hash, max_matches) = (self.hash_key(key), self.cfg.doc_max_path_matches);
+            self.idx.prospect(lane, hash, key, idoc, max_matches)
+        }
+
+        /// `admit_move` for a rename of `source` onto `target`.
+        ///
+        /// # Errors
+        /// The refusal; nothing changed.
+        pub(crate) fn idx_admit_move(
+            &mut self,
+            source: &[u8],
+            target: &[u8],
+        ) -> Result<IdxAdmit, IdxMaintRefusal> {
+            if !self.idx.is_active() {
+                return Ok(self.idx.unindexed());
+            }
+            let (source_hash, target_hash) = (self.hash_key(source), self.hash_key(target));
+            self.idx.admit_move((source_hash, source), (target_hash, target))
         }
 
         /// `COPY`'s mini-bracket on its target's store (ADR-0139 A1.1 rows 4
@@ -2181,7 +2679,7 @@ mod imp {
 #[cfg(all(test, feature = "doc"))]
 pub(crate) use imp::programs_disjoint;
 #[cfg(feature = "doc")]
-pub(crate) use imp::{AliasCtx, CellIndexes, DeathHook};
+pub(crate) use imp::{AdmitLane, AliasCtx, CellIndexes, DeathHook, IdxAdmit, InPlaceAdmit};
 
 /// Slim-build stub: no `doc`, no documents, no maintainable projections
 /// (a slim build refuses index-bearing catalogs — ADR-0216 D11.5). The
@@ -2390,14 +2888,16 @@ mod tests {
     fn big_doc_store(indexed: bool) -> CellStore {
         let mut issuer = InstanceIssuer::new();
         let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
-        store.idx.install(
-            TAGS,
-            1,
-            IndexKeyType::Utf8,
-            program("$.tags[*]").as_bytes(),
-            &mut issuer,
-            &Default::default(),
-        );
+        let install = |store: &mut CellStore, issuer: &mut InstanceIssuer| {
+            let tags = program("$.tags[*]");
+            let trees = Default::default();
+            store.idx.install(TAGS, 1, IndexKeyType::Utf8, tags.as_bytes(), issuer, &trees);
+        };
+        // An indexed store takes a document write only in a bracket; a bare
+        // seed is a document written before the declaration.
+        if indexed {
+            install(&mut store, &mut issuer);
+        }
         let tags: Vec<String> = (0..20_000).map(|i| format!("\"t{i:05}\"")).collect();
         let json = format!(r#"{{"tags":[{}]}}"#, tags.join(","));
         let idoc = inf_doc::JsonParser::new().parse(json.as_bytes()).expect("valid doc");
@@ -2416,6 +2916,8 @@ mod tests {
         if let Some(bracket) = bracket {
             store.idx_bracket_commit(bracket, MaintMode::Strict);
             store.idx_bracket_exit();
+        } else {
+            install(&mut store, &mut issuer);
         }
         store
     }

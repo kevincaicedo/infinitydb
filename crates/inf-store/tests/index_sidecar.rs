@@ -1062,35 +1062,33 @@ fn damaged_sections_count_into_the_info_fold() {
 /// F-L07-04 (full-codebase review, lane L07; ADR-0078 A1): a loaded
 /// index whose `CatchUp` tail replay raises the degraded veto commits
 /// as a rebuild, never as converged + cell-`Ready`. The trip here is
-/// the client-reachable one — ADR-0076 D5's post-half eval overflow, a
-/// `JSON.SET` after the checkpoint whose wildcard matches exceed
-/// `doc_max_path_matches`: live it degraded every participating index
-/// behind the veto; the reboot replays the same record under `CatchUp`
-/// and must not launder that veto into `Ready`.
+/// replay's: a `JSON.SET` after the checkpoint written under the default
+/// `doc_max_path_matches` and replayed by a node booted with a smaller
+/// one. Live, a write over the node's own cap is refused at its admit
+/// (ADR-0223 D5); a replayed record cannot be, so every live index
+/// degrades behind the veto, which the commit must not launder into
+/// `Ready`.
 #[test]
 fn a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready() {
     let cfg = StoreConfig { doc_max_path_matches: 4, ..StoreConfig::default() };
-    let (mut ks1, corpus, mut rng, mut now) = converged_fixture_with(cfg, 120, 0x5107);
+    let (mut ks1, corpus, mut rng, mut now) =
+        converged_fixture_with(StoreConfig::default(), 120, 0x5107);
     let (fs, path) = emit_sidecars(&mut ks1, 16, |_| {}, |meta| meta);
     now.0 += 1_000_000_000;
 
-    // The tail, recorded exactly as the log holds it: the flooding
-    // document (five tags over a cap of four) raises the veto on the
-    // live node, an overwrite shrinks it back, ordinary traffic follows.
+    // The tail, recorded exactly as the log holds it: a document of five
+    // tags, within the live node's cap and over the rebooted node's four,
+    // an overwrite that shrinks it back, ordinary traffic.
     let mut tail: Vec<TailOp> = Vec::new();
     let key = key_of(3);
     let flood = parse(r#"{"price":1,"name":"flood","qty":1,"tags":["a","b","c","d","e"]}"#);
     bracketed(&mut ks1, &[&key], |s| {
-        let _ = s.json_set(
-            &key,
-            &CanonicalDoc::validate(&flood).expect("canonical fixture"),
-            Default::default(),
-            now,
-        );
+        let doc = CanonicalDoc::validate(&flood).expect("canonical fixture");
+        s.json_set(&key, &doc, Default::default(), now).expect("within the live cap")
     });
     tail.push(TailOp::Doc(key.clone(), flood));
     for &(id, ..) in INDEXES {
-        assert_eq!(ks1.idx_degraded(NS, IndexId(id)), Some(true), "live: the flood vetoed {id}");
+        assert_eq!(ks1.idx_degraded(NS, IndexId(id)), Some(false), "live: within the cap {id}");
     }
     let small = parse(r#"{"price":2,"name":"small","qty":2,"tags":["a"]}"#);
     bracketed(&mut ks1, &[&key], |s| {
@@ -1107,8 +1105,8 @@ fn a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready() {
         now.0 += 1_000_000;
     }
 
-    // The fresh boot: load, arm CatchUp, replay the tail (the flood
-    // trips the veto again), commit.
+    // The fresh boot under the smaller cap: load, arm CatchUp, replay the
+    // tail (the five tags trip the veto), commit.
     let mut ks2 = rebooted_with(cfg, &ks1, &corpus, now);
     let mut loader = SidecarLoader::default();
     load_sections(&mut loader, &mut ks2, &fs, &path);

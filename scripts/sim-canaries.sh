@@ -345,7 +345,7 @@ rows=(
   # D9: the group budget is kept by the callback, not the traversal.
   "inf_canary_walk_callback_cap crate-test inf-store lib the_long_chain_state_loads_exactly_the_group_budget"
   # D12: the participating set is filled lazily, per evaluated index.
-  "inf_canary_lazy_participation crate-test inf-store test:index_alias a_create_that_floods_one_index_degrades_every_participating_index"
+  "inf_canary_lazy_participation crate-test inf-store test:index_alias a_flooding_create_is_refused_and_a_trip_degrades_every_participating_index"
   # ADR-0078 A2: the loader skips the maintenance-rules compare.
   "inf_canary_sidecar_rules_ignored crate-test inf-store test:index_sidecar a_sidecar_written_under_older_maintenance_rules_is_discarded_and_rebuilt"
   # ADR-0099 A1 — the JSON reply account, one plant per rule the types
@@ -1258,6 +1258,10 @@ ordered_rows=(
   # One row a witness, both in the bound row's one message.
   "inf_canary_ack_wakes_log_batch_skipped crate-test inf-sim lib acks_past_the_budget_follow_the_loops_schedule_and_an_owing_cell_never_parks wakes-schedule"
   "inf_canary_ack_wakes_log_batch_skipped crate-test inf-sim lib acks_past_the_budget_follow_the_loops_schedule_and_an_owing_cell_never_parks parked-owing"
+  # A rename's move admit sits after every resolve and early return (ADR-0223 D5, I8): a rename
+  # that returns before its write makes none. Planted, the admit is made first, and the counter
+  # of admits sees it.
+  "inf_canary_admit_before_resolve crate-test inf-store test:index_prospect a_rename_that_returns_before_its_write_makes_no_admit no admit before"
   # A barrier hold keeps every barrier on the files it names: a standalone sync, a write's
   # linked sync and a write-through write, each whole until the hold lifts. Planted,
   # hold_barriers keeps standalone syncs alone, and the frame barriers complete while held.
@@ -1886,6 +1890,10 @@ ordered_rows=(
   # Planted, it sends none, and a waiting worker sleeps with the message
   # queued.
   "inf_canary_post_rings_no_wake loom inf-foundation loom_the_worker_never_waits_with_a_job_published_or_a_message_queued LOST_WAKE:"
+  # A document write's post-image is evaluated at its admit, and over a cap it is refused there
+  # (ADR-0223 D5, I10). Planted, `prospect` stages nothing, the post-image is left to the
+  # commit-half, and the write is admitted.
+  "inf_canary_prospect_skip crate-test inf-store test:index_prospect a_post_image_over_the_cap_is_refused_at_its_admit refused at its admit"
   # A subscribe-family command's place in the pipeline (ADR-0218 D1), on the rig's frozen cells and
   # on two cells' sockets: the bytes of the subscriber's wire and the publisher's counts. Planted,
   # `effective_at_dispatch` is every effective point the decision replaced, and each other plant one
@@ -2095,6 +2103,9 @@ ordered_rows=(
   # stage in the first poll after its footer's push.
   "inf_canary_stage_past_footer crate-test inf-sim lib everysec_an_image_is_named_once_the_durable_log_completes_it captured past durable"
   "inf_canary_stage_past_footer crate-test inf-sim lib everysec_a_loaded_index_is_its_tables captured past durable"
+  # Only a published stage applies (ADR-0223 D5, I8): a stage whose record was not written is
+  # dropped at the commit-half. Planted, the commit-half applies an unpublished image stage.
+  "inf_canary_stage_without_publish crate-test inf-store test:index_prospect a_stage_whose_record_is_not_written_applies_nothing an unpublished stage applies nothing"
   # Each poll of a boot's wait reads the stop flag before it tries the lock (ADR-0222 D2).
   # Planted, a stop requested in the wait is not served in it.
   "inf_canary_stop_ignored_in_wait crate-test infinityd test:owner_hold a_stop_in_the_wait_exits_zero_and_changes_nothing a stop in the wait is served"

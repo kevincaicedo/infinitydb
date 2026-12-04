@@ -32,7 +32,7 @@ use inf_alloc::Arena;
 use super::*;
 use crate::index_alias::{AliasWalk, Candidate, alias_view};
 #[cfg(feature = "doc")]
-use crate::index_maint::{AliasCtx, DeathHook};
+use crate::index_maint::{AliasCtx, DeathHook, IdxAdmit};
 use crate::instance::{InstanceIssuer, InstanceStamp};
 use crate::limits::{EXPIRY_SWEEP_CHUNK_SLOTS, IDX_ALIAS_GROUP_MAX};
 use crate::schedule::{ExpirySchedule, Fire, PassEnd, Removal, Survivors, Transition};
@@ -47,6 +47,41 @@ use crate::wheel::{FireNext, Placement};
 pub(crate) struct RecordIndex {
     table: Index,
     schedule: ExpirySchedule,
+}
+
+/// A record write's kind as the writer takes it: a value, or a document
+/// with the admit its funnel made (ADR-0223 D5). No document is published
+/// without one, and the writer marks the admit's keys published once the
+/// record is written.
+#[derive(Debug)]
+pub(crate) enum WriteKind {
+    /// A plain string; `raw` as [`RecordKind::String`].
+    String { raw: bool },
+    /// A string stored out of line.
+    StringExtent,
+    #[cfg(feature = "doc")]
+    JsonDoc(IdxAdmit),
+}
+
+impl WriteKind {
+    fn record_kind(&self) -> RecordKind {
+        match self {
+            WriteKind::String { raw } => RecordKind::String { raw: *raw },
+            WriteKind::StringExtent => RecordKind::StringExtent,
+            #[cfg(feature = "doc")]
+            WriteKind::JsonDoc(_) => RecordKind::JsonDoc,
+        }
+    }
+}
+
+/// One record write: the value's bytes, its version and deadline, its kind.
+#[derive(Debug)]
+pub(crate) struct RecordWrite<'a> {
+    pub(crate) value: &'a [u8],
+    pub(crate) version: u32,
+    /// Absolute deadline on the injected clock, milliseconds.
+    pub(crate) expire_at_ms: Option<u64>,
+    pub(crate) kind: WriteKind,
 }
 
 impl Deref for RecordIndex {
@@ -603,9 +638,9 @@ impl CellStore {
         &mut self,
         key: &[u8],
         existing: Option<(ArenaAddr, usize)>,
-        spec: RecordSpec<'_>,
+        write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
-        self.write_record_releasing(key, existing, spec)
+        self.write_record_releasing(key, existing, write)
     }
 
     /// [`write_record_carrying`](Self::write_record_carrying) plus the
@@ -616,10 +651,10 @@ impl CellStore {
         &mut self,
         key: &[u8],
         existing: Option<(ArenaAddr, usize)>,
-        spec: RecordSpec<'_>,
+        write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
         let old_payload = existing.map(|(addr, len)| doc::payload_of(&self.arena, addr, len));
-        self.write_record_carrying(key, existing, spec)?;
+        self.write_record_carrying(key, existing, write)?;
         if let Some(payload) = old_payload {
             self.docs.release(payload);
         }
@@ -635,18 +670,34 @@ impl CellStore {
     ///
     /// The write transition (ADR-0008 A1 rule 2) runs after the write
     /// succeeds and only when the deadline changed: an `Err` leaves the
-    /// record, the census and the schedule unchanged.
+    /// record, the census and the schedule unchanged. A document's admit is
+    /// published once its record is written (ADR-0223 D5, step 5); refused,
+    /// the admit's key stays staged.
     pub(crate) fn write_record_carrying(
         &mut self,
         key: &[u8],
         existing: Option<(ArenaAddr, usize)>,
-        spec: RecordSpec<'_>,
+        write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
+        let RecordWrite { value, version, expire_at_ms, kind } = write;
+        #[cfg(all(feature = "doc", debug_assertions))]
+        if let (WriteKind::JsonDoc(admit), Some((addr, len))) = (&kind, existing)
+            && admit.is_unchanged()
+        {
+            let carried = RecordView::new(self.arena.bytes(addr, len)).value() == value;
+            debug_assert!(carried, "an unchanged admit carries the document's bytes verbatim");
+        }
+        let spec = RecordSpec { key, value, version, expire_at_ms, kind: kind.record_kind() };
         let hash = self.hash_key(key);
         let old = existing
             .and_then(|(addr, len)| RecordView::new(self.arena.bytes(addr, len)).expire_at_ms());
         let new = spec.expire_at_ms;
         let written = self.write_record_at(hash, existing, spec)?;
+        match kind {
+            WriteKind::String { .. } | WriteKind::StringExtent => {}
+            #[cfg(feature = "doc")]
+            WriteKind::JsonDoc(admit) => self.idx.publish(admit),
+        }
         if old != new {
             self.deadline_changed(hash, old, new, written);
         }
