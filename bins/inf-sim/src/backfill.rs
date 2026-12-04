@@ -40,6 +40,8 @@ use crate::durable::{
 };
 use crate::net::Plant;
 
+mod admit_wire;
+
 /// The index of the trim and census legs: db 0's, a memory database, so a
 /// flush reaches it.
 const TRIM_INDEX: IndexId = IndexId(3);
@@ -641,6 +643,7 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
         alias_leg(scenario, &mut node, &mut rng, &clock, &disk, ns, &mut report);
         census_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
         trim_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
+        admit_wire::admit_wire_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
         for cell in 0..usize::from(scenario.cells) {
             let ks = node.plane(cell).keyspace();
             for &(id, ..) in INDEXES {

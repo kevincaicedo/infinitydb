@@ -2180,6 +2180,11 @@ pub(crate) fn index_refusal(refusal: inf_store::IdxMaintRefusal) -> inf_wire::Re
         IdxMaintRefusal::ReserveIds => Refusal::LimitReached(Domain::Index),
         IdxMaintRefusal::NoBracket => Refusal::LimitReached(Domain::IndexBracket),
         IdxMaintRefusal::RebuildWindowWalking => Refusal::CapacityBusy(Domain::Index),
+        // The plant: the stopped window answers as the walking one, so its
+        // client retries a write that cannot pass until a rebuild runs.
+        IdxMaintRefusal::RebuildWindowStopped if cfg!(inf_canary_window_reply_unsplit) => {
+            Refusal::CapacityBusy(Domain::Index)
+        }
         IdxMaintRefusal::RebuildWindowStopped => Refusal::LimitReached(Domain::Index),
     }
 }

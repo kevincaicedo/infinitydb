@@ -2242,6 +2242,10 @@ ordered_rows=(
   # The window refuses a bracket that meets a closed index, and admits one its prune keeps off
   # (ADR-0139 A1.1). Planted, the window refuses the whole store.
   "inf_canary_window_refuses_store crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the prune keeps off"
+  # The window's reply is split by its walk's state (ADR-0139 A1.4): `TRYAGAIN` only while a walk
+  # will reopen the index. Planted, the stopped window answers `TRYAGAIN` too, and the admit wire
+  # leg reads the stopped rows' bytes from both protocols' clients.
+  "inf_canary_window_reply_unsplit m45-backfill stopped-window:"
   # It settles with legs out behind it, which it keeps. Planted, they are lost.
   "inf_canary_window_settle_drops_younger crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 30 GETs and CHANNELS behind 30 GETs"
   # A word resolves its slot by the generation bits it carries, the low bits of the occupant's
