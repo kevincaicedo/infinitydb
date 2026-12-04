@@ -217,7 +217,7 @@ fn expected_many(rows: &[(&[u8], &[i64])]) -> BTreeSet<(Vec<u8>, PkRef)> {
 /// A begin inside an open bracket, on its own store or on another of the
 /// cell's, answers `NoBracket` and runs nothing; the open bracket's scratch
 /// is not wiped, so its commit leaves the trees equal to the model. The red:
-/// today's begin, which wiped the open bracket and opened its own.
+/// a begin that wipes the open bracket and opens its own.
 #[test]
 fn a_begin_inside_an_open_bracket_is_refused_and_the_open_one_commits() {
     let mut ks = fixture();
@@ -352,7 +352,7 @@ fn a_begin_over_a_mark_no_exit_cleared_loses_that_bracket_first() {
     assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
 }
 
-/// A loss while the index's first walk is half done (RV-W1-33): the loss's
+/// A loss while the index's first walk is half done: the loss's
 /// veto parks the walk at its next tick, so the walk reports nothing; the
 /// index stays closed, asks for no rebuild (it is not `Ready`), refuses a
 /// read, and a write that meets it answers the stopped window. The red: a

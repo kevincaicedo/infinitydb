@@ -174,7 +174,7 @@ impl Keyspace {
     }
 
     /// The rebuild a lost bracket asked for `(ns, id)` on this cell (ADR-0139
-    /// A1.1 step 3); M4.5-S10's program runs it. `None` until the store
+    /// A1.1 step 3); the index's rebuild program runs it. `None` until the store
     /// materializes or when undeclared.
     #[cfg(feature = "doc")]
     pub fn idx_rebuild_request(&self, ns: NsId, id: IndexId) -> Option<crate::RebuildRequest> {

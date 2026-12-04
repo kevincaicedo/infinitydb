@@ -807,7 +807,7 @@ fn db0_against_truth(
     owner_truth
 }
 
-/// The entry census (ADR-0185 D2 row W1.6.1; ADR-0139 A1.1 row 3), through
+/// The entry census (ADR-0185 D2; ADR-0139 A1.1 row 3), through
 /// the wire on the converged fleet: on db 0's index and keys cell 0 owns, a
 /// `JSON.SET`, a `SET` over a document and a `DEL` through each numbered-db
 /// write entry: cell 0's own client inline and through the parse stage, and

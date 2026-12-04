@@ -1287,7 +1287,7 @@ ordered_rows=(
   "inf_canary_base_prefix_names crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [Subs/NamesNone SubsOrOther/NamesNone]:"
   # A begin inside an open index bracket is refused `NoBracket` at the cell's guard, and the open
   # bracket commits untouched (ADR-0139 A1.1). Planted, the guard admits the begin, which wipes the
-  # open bracket's scratch as the begin did before the guard.
+  # open bracket's scratch.
   "inf_canary_begin_wipes_open crate-test inf-store test:index_prospect a_begin_inside_an_open_bracket_is_refused_and_the_open_one_commits answers NoBracket"
   # ADR-0148 D4: every payload of the reservation is reserved fallibly.
   # Planted, the receipts are made by an infallible `collect`, and the child

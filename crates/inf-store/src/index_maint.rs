@@ -1816,7 +1816,9 @@ mod imp {
             self.store_counters.admit_calls += 1;
             self.discard_stage(slot);
             let mark = self.scratch.mark();
-            // The plant: today's shape, the post-image left to the commit-half.
+            // The admit stages the post-image's entries, so a refusal comes
+            // before the record changes. The plant: it stages nothing and
+            // leaves the post-image to the commit-half.
             if cfg!(inf_canary_prospect_skip) {
                 return self.settle(lane, (slot, None), mark, Ok(Stage::InPlace));
             }

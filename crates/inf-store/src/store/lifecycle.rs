@@ -764,7 +764,9 @@ impl CellStore {
         }
         let CellStore { arena, idx, .. } = self;
         let view = record_at(arena, old);
-        // The plant: today's overwrite, which left the old entries behind.
+        // A document overwritten outside a covering bracket runs its hook
+        // before its bytes change. The plant: it runs none, and the old
+        // document's entries stay behind.
         if view.type_tag() != TypeTag::JsonDoc || cfg!(inf_canary_overwrite_runs_no_hook) {
             return;
         }
