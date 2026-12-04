@@ -22,7 +22,7 @@
 //! one frame. F4: a schedule ends when every client holds every reply and every subscriber every
 //! message; unstalled cells that make no progress for [`QUIET_STEPS`] steps while any is owed are
 //! quiescent with a client that reads all it is sent still waiting: red. Every reply that is an
-//! error is red. Engagement, read once a run is green: a pair at two maximum frames, a waiter in a
+//! error is red, and so is a fan leg any cell refused (ADR-0192 D3: a leg never waits). Engagement, read once a run is green: a pair at two maximum frames, a waiter in a
 //! pair's FIFO, the queue past its mark, each lowering under parked frames and the rename's program
 //! frame on its pair; a clause no schedule reached is `VACUOUS`.
 
@@ -44,9 +44,11 @@ use crate::resp::reply_len;
 
 const CELLS: u16 = 3;
 const STEP_NS: u64 = 10_000;
-/// A receive buffer: a maximum frame arrives in 256 reaps.
-const RECV_BUFFER_BYTES: usize = 64 << 10;
-const RECV_BUFFERS: usize = 64;
+/// A receive buffer holds a maximum frame, so each client's frames reach their cell's pumps at
+/// the rate the cell reaps, a frame a reap: the pairs fill, and their FIFOs hold waiters, before
+/// the owners answer. Eight a cell.
+const RECV_BUFFER_BYTES: usize = inf_wire::DEFAULT_MAX_BULK_BYTES + inf_wire::FRAME_HEADROOM_BYTES;
+const RECV_BUFFERS: usize = 8;
 /// Steps of unstalled cells with no progress, every reply not in: quiescence (F4).
 const QUIET_STEPS: u64 = 20_000;
 /// A schedule's hang bound, in steps: past it the run is red, never green.
@@ -60,7 +62,7 @@ const MESSAGE_BYTES: usize = inf_wire::DEFAULT_MAX_BULK_BYTES - 1024;
 const SMALL_SETS: usize = 24;
 const SMALL_VALUE_BYTES: usize = 64 << 10;
 /// The pipelines each publishing cell sends, each of two publishes.
-const PUBLISHERS_PER_CELL: usize = 2;
+const PUBLISHERS_PER_CELL: usize = 4;
 const PUBLISHES_PER_PIPELINE: usize = 2;
 const LOWERED: &[u8] = b"1mb";
 const DEFAULT_KEY: &[u8] = b"16mb";
@@ -96,6 +98,8 @@ pub struct Reached {
     pub lowered_parked: [bool; 2],
     /// Steps the schedules took, each.
     pub steps: [u64; 3],
+    /// Fan legs the cells' reserves refused, summed at the run's end: derived never.
+    pub legs_refused: u64,
 }
 
 #[derive(Debug)]
@@ -368,7 +372,8 @@ impl Run {
         let (start, mut last, mut quiet) = (self.step, self.progress(), 0);
         while self.owed() > 0 {
             if self.step - start >= SCHEDULE_STEPS_MAX {
-                self.violations.push(format!("hang: {what} owed {} past the bound", self.owed()));
+                self.violations
+                    .push(format!("hang.{what}: {} frames owed past the bound", self.owed()));
                 return;
             }
             self.step(false);
@@ -380,7 +385,7 @@ impl Run {
                 let label = waiting.map_or("none", |client| client.label.as_str());
                 let (owed, step) = (self.owed(), self.step);
                 self.violations.push(format!(
-                    "quiescence: {what} at step {step}, no step enabled for {QUIET_STEPS} steps, \
+                    "quiescence.{what}: at step {step} no step enabled for {QUIET_STEPS} steps, \
                      {owed} frames owed, {label} still waiting"
                 ));
                 return;
@@ -434,7 +439,7 @@ fn flood(run: &mut Run, owner: usize) {
     }
     run.reached.lowered_parked[0] = run.parked(&origins, &[owner]);
     run.set_key(clients[0], LOWERED);
-    run.settle("the flood");
+    run.settle("flood");
 }
 
 /// Schedule 2: under 1mb, two clients of `origin` build maximum strings and rename them to
@@ -459,7 +464,7 @@ fn rename(run: &mut Run, origin: usize, owner: usize) {
         pipeline.push(wire(&[b"STRLEN", &target]));
         run.send(client, &pipeline);
     }
-    run.settle("the rename");
+    run.settle("rename");
     let moved = format!(":{VALUE_MAX}\r\n").into_bytes();
     for &client in &clients {
         let Client { label, small, .. } = &run.clients[client];
@@ -480,14 +485,14 @@ fn publish(run: &mut Run, left: usize, right: usize) {
     let limit: &[u8] = b"client-output-buffer-limit";
     run.send(config, &[wire(&[b"CONFIG", b"SET", limit, b"pubsub 0 0 0"])]);
     run.set_key(config, DEFAULT_KEY);
-    run.settle("the publish's config");
+    run.settle("publish-config");
     let wanted: Vec<_> = (0..usize::from(CELLS)).map(|c| (c, format!("subscriber.{c}"))).collect();
     let subscribers = run.accept(&wanted);
     let messages = 2 * PUBLISHERS_PER_CELL * PUBLISHES_PER_PIPELINE;
     for &subscriber in &subscribers {
         run.send(subscriber, &[wire(&[b"PSUBSCRIBE", b"chan*"])]);
     }
-    run.settle("the subscriptions");
+    run.settle("subscriptions");
     for &subscriber in &subscribers {
         run.clients[subscriber].owed += messages;
     }
@@ -508,7 +513,7 @@ fn publish(run: &mut Run, left: usize, right: usize) {
     }
     run.reached.lowered_parked[1] = run.parked(&cells, &cells);
     run.set_key(config, LOWERED);
-    run.settle("the publish");
+    run.settle("publish");
 }
 
 impl Run {
@@ -547,6 +552,13 @@ pub fn run_request_bytes_scenario(seed: u64) -> RequestBytesReport {
     }
     if run.violations.is_empty() {
         publish(&mut run, other, owner);
+    }
+    // The publish fan's reserve (ADR-0192 D3, ADR-0212 D7): a leg never waits, on a credit or
+    // on bytes a general op holds, so no cell's count of refused legs moves.
+    let legs_refused = run.cells.iter().map(|c| c.node.fabric_reserve_refused_cell.get()).sum();
+    run.reached.legs_refused = legs_refused;
+    if legs_refused > 0 {
+        run.violations.push(format!("fan.reserve: {legs_refused} fan legs found no room"));
     }
     run.vacuous();
     let state = format!("{:?} {} {owner} {other}", run.reached, run.step);

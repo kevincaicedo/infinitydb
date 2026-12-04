@@ -403,12 +403,13 @@ fn main() {
             println!(
                 "inf-sim: scenario m45-request-bytes seed {seed:#x}: pair peaks {:?} B, \
                  fifo waits {}, queue peak {} B, lowered under parked {:?}, schedule steps \
-                 {:?}, {} steps, hash {:#018x}",
+                 {:?}, legs refused {}, {} steps, hash {:#018x}",
                 reached.pair_peak,
                 reached.fifo_waits,
                 reached.queue_peak,
                 reached.lowered_parked,
                 reached.steps,
+                reached.legs_refused,
                 report.scheduler_steps,
                 report.trace_hash
             );
