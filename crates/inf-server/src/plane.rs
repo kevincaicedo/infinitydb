@@ -194,6 +194,9 @@ pub(super) struct StagedParse {
     /// `hasher.hash(argv[1])` when the command carries a key.
     hash: u64,
     has_key: bool,
+    /// The parse loop's lookup of `argv[0]`, which the flush's index
+    /// bracket reads instead of a second one.
+    meta: Option<&'static inf_wire::CommandMeta>,
 }
 
 /// One fabric-origin namespace apply parked for its origin's FIFO pump

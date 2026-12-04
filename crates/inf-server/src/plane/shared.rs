@@ -156,9 +156,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             program,
         };
         let now = self.now.get();
+        // One lookup for the doc-log capture and the bracket; a slim build
+        // has neither.
         #[cfg(feature = "doc")]
-        let capture_doc_log = lookup(argv[0])
-            .is_some_and(|meta| crate::json::is_json_write(meta.id))
+        let meta = lookup(argv[0]);
+        #[cfg(not(feature = "doc"))]
+        let meta = None;
+        #[cfg(feature = "doc")]
+        let capture_doc_log = meta.is_some_and(|meta| crate::json::is_json_write(meta.id))
             && self.node.doc_log_admission.get().is_some();
         #[cfg(feature = "doc")]
         {
@@ -172,7 +177,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         // Named-ns calls (`Some(ns)`) are bracketed at their two plane
         // sites, where the commit half must follow effect staging.
         match ns {
-            None => self.with_index_bracket(db, argv, proto, out, |out| {
+            None => self.with_index_bracket(db, meta, argv, proto, out, |out| {
                 execute_slices(argv, &mut self.store.borrow_mut(), &mut cx, now, out);
             }),
             Some(_) => execute_slices(argv, &mut self.store.borrow_mut(), &mut cx, now, out),
@@ -188,17 +193,19 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// each call this, so no write entry of a numbered database reaches an
     /// indexed store unbracketed. A database with no index pays one branch
     /// (`ns_indexed`). A pre-half refusal answers in `out` and the body
-    /// never runs (ADR-0072 D7.1: nothing changed).
+    /// never runs (ADR-0072 D7.1: nothing changed). `meta` is the caller's
+    /// lookup of `argv[0]`.
     pub(super) fn with_index_bracket(
         &self,
         db: u16,
+        meta: Option<&'static inf_wire::CommandMeta>,
         argv: &[&[u8]],
         proto: Protocol,
         out: &mut ReplyBuf,
         body: impl FnOnce(&mut ReplyBuf),
     ) {
         #[cfg(feature = "doc")]
-        if let Some((target, keys, path)) = self.db_bracket(db, argv) {
+        if let Some((target, keys, path)) = self.db_bracket(db, meta, argv) {
             let begun = match self.begin_bracket(target, &keys, path.as_ref()) {
                 Ok(begun) => begun,
                 Err(refusal) => {
@@ -216,7 +223,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             return;
         }
         #[cfg(not(feature = "doc"))]
-        let _ = (db, argv, proto);
+        let _ = (db, meta, argv, proto);
         body(out);
     }
 
@@ -257,17 +264,24 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     }
 
     /// The bracket a numbered-db command opens: none on a database with no
-    /// index, for a command that writes no key, and for `COPY`, which the
-    /// store mini-brackets because its destination may be another database
+    /// index, for a command that writes no key, and for a keyspace-level
+    /// command (`keyspace_level`), which `execute` runs over the whole
+    /// keyspace: `COPY` mini-brackets the store its destination lives in,
+    /// which may be another database's, and `FLUSH*` truncates whole trees
     /// (ADR-0139 D3).
     #[cfg(feature = "doc")]
-    fn db_bracket<'a>(&self, db: u16, argv: &[&'a [u8]]) -> Option<ArmedDbBracket<'a>> {
+    fn db_bracket<'a>(
+        &self,
+        db: u16,
+        meta: Option<&'static inf_wire::CommandMeta>,
+        argv: &[&'a [u8]],
+    ) -> Option<ArmedDbBracket<'a>> {
         let target = NsId(u32::from(db));
         if !self.store.borrow().ns_indexed(target) {
             return None;
         }
-        let meta = lookup(argv[0])?;
-        if !meta.flags.contains(CmdFlags::WRITE) || meta.id == CommandId::Copy {
+        let meta = meta?;
+        if !meta.flags.contains(CmdFlags::WRITE) || keyspace_level(meta, argv) {
             return None;
         }
         let keys = extract_keys_slices(meta, argv);
