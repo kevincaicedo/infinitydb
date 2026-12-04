@@ -315,7 +315,7 @@ mod tests {
 
         fn remove(&mut self, key: &[u8], entry_ref: u64) {
             let calls = ALLOC.thread_allocations();
-            let removed = self.map.remove(key, pk(entry_ref), &view(entry_ref));
+            let removed = self.map.remove(key, &view(entry_ref));
             assert_eq!(ALLOC.thread_allocations(), calls, "a removal called the allocator");
             assert_eq!(removed, self.pairs.remove(&(key.to_vec(), entry_ref)));
             self.check();

@@ -348,7 +348,7 @@ mod tests {
                     assert_eq!(map.insert(&key_of::<S>(id), pk(id)), Ok(true), "batch {batch}");
                     live.insert(id);
                 } else {
-                    assert!(map.remove(&key_of::<S>(id), pk(id), &view(id)), "batch {batch}");
+                    assert!(map.remove(&key_of::<S>(id), &view(id)), "batch {batch}");
                     live.remove(&id);
                 }
             }

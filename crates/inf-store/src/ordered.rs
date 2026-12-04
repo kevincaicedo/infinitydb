@@ -1170,13 +1170,13 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
     /// Removal cannot fail: it allocates nothing.
     ///
     /// `aliases` is the witness that the ref's alias group was enumerated
-    /// (ADR-0139 D2 rule 2): an entry is a fact about every document that
-    /// shares the ref, so a removal decided on the hash alone does not
-    /// compile. Whether a member still holds `key` is the caller's
-    /// evaluation — the tree cannot read documents.
-    pub fn remove(&mut self, key: &[u8], entry_ref: PkRef, aliases: &AliasView) -> bool {
-        debug_assert_eq!(aliases.pk_ref(), entry_ref, "the view enumerated another ref");
-        let entry_ref = entry_ref.0;
+    /// (ADR-0139 D2 rule 2), and the entry ref is the one it enumerated:
+    /// an entry is a fact about every document that shares the ref, so a
+    /// removal decided on the hash alone, or on another ref than the one
+    /// seen, does not compile. Whether a member still holds `key` is the
+    /// caller's evaluation — the tree cannot read documents.
+    pub fn remove(&mut self, key: &[u8], aliases: &AliasView<'_>) -> bool {
+        let entry_ref = aliases.pk_ref().0;
         if self.root == NONE {
             return false;
         }
@@ -1765,7 +1765,7 @@ pub(crate) mod tests {
     }
 
     /// These suites drive a bare tree: no record table, so no aliases.
-    pub(crate) fn view(raw: u64) -> AliasView {
+    pub(crate) fn view(raw: u64) -> AliasView<'static> {
         AliasView::unaliased_for_tests(pk(raw))
     }
 
@@ -1820,8 +1820,8 @@ pub(crate) mod tests {
         assert!(!map.insert(&key8(5), pk(1)).unwrap(), "exact pair is idempotent");
         assert!(map.contains(&key8(5), pk(1)));
         assert!(!map.contains(&key8(5), pk(3)));
-        assert!(map.remove(&key8(5), pk(1), &view(1)));
-        assert!(!map.remove(&key8(5), pk(1), &view(1)), "remove-if-present");
+        assert!(map.remove(&key8(5), &view(1)));
+        assert!(!map.remove(&key8(5), &view(1)), "remove-if-present");
         assert_eq!(map.len(), 1);
         map.check_invariants();
     }
@@ -1858,7 +1858,7 @@ pub(crate) mod tests {
         assert_eq!(map.len(), n);
         map.check_invariants();
         for v in 0..n {
-            assert!(map.remove(&key8(v.wrapping_mul(0x9E37_79B9_7F4A_7C15)), pk(v), &view(v)));
+            assert!(map.remove(&key8(v.wrapping_mul(0x9E37_79B9_7F4A_7C15)), &view(v)));
         }
         assert_eq!(map.len(), 0);
         assert!(map.is_empty());
@@ -1894,7 +1894,7 @@ pub(crate) mod tests {
         }
         // Mutate mid-scan: delete everything already seen, insert odds.
         for v in seen.clone() {
-            assert!(map.remove(&key8(v), pk(v / 2), &view(v / 2)));
+            assert!(map.remove(&key8(v), &view(v / 2)));
         }
         for v in 0..100u64 {
             map.insert(&key8(v * 2 + 1), pk(1_000 + v)).unwrap();
@@ -1951,7 +1951,7 @@ pub(crate) mod tests {
         let (mut cursor, mut map) = replaced_under_a_cursor(290);
         for _ in 0..150 {
             assert!(map.insert(&key8(9), pk(9)).unwrap());
-            assert!(map.remove(&key8(9), pk(9), &view(9)));
+            assert!(map.remove(&key8(9), &view(9)));
         }
         assert_eq!(map.epoch, 300, "the epoch the hint was issued at");
         assert_eq!(cursor.next(&map), None, "nothing is past the resume pair");
@@ -1983,7 +1983,7 @@ pub(crate) mod tests {
                 1 => (cursor, last) = (OrderedCursor::from_start(), None),
                 2..5 => {
                     let v = draw(48);
-                    assert_eq!(map.remove(&key8(v), pk(v), &view(v)), held.remove(&v));
+                    assert_eq!(map.remove(&key8(v), &view(v)), held.remove(&v));
                 }
                 5..9 => {
                     let v = draw(48);
@@ -2080,7 +2080,7 @@ pub(crate) mod tests {
                 assert_eq!(inserted, model.insert((key.clone(), *entry_ref)));
             }
             Op::Remove(key, entry_ref) => {
-                let removed = map.remove(key, pk(*entry_ref), &view(*entry_ref));
+                let removed = map.remove(key, &view(*entry_ref));
                 assert_eq!(removed, model.remove(&(key.clone(), *entry_ref)));
             }
         }
@@ -2127,7 +2127,7 @@ pub(crate) mod tests {
             let key = format!("k{i:05}");
             map.append(key.as_bytes(), pk(i)).expect("ascending");
         }
-        assert!(map.remove(b"k00007", pk(7), &view(7)));
+        assert!(map.remove(b"k00007", &view(7)));
         assert!(map.insert(b"a-before-everything", pk(1)).unwrap());
         map.append(b"z-after-everything", pk(9)).expect("still the maximum edge");
         assert_eq!(map.append(b"k99999", pk(1)), Err(AppendError::OutOfOrder));
@@ -2170,7 +2170,7 @@ pub(crate) mod tests {
         let mut removes = |i: u64| {
             let (key, aliases) = (key_with_suffix(i, 8), view(i));
             let calls = ALLOC.thread_allocations();
-            let removed = map.remove(&key, pk(i), &aliases);
+            let removed = map.remove(&key, &aliases);
             assert_eq!(ALLOC.thread_allocations(), calls, "a removal called the allocator");
             assert!(removed);
             leaf_counts(&map)
@@ -2309,7 +2309,7 @@ pub(crate) mod tests {
                 },
                 Op::Remove(key, entry_ref) => {
                     prop_assert_eq!(
-                        map.remove(key, pk(*entry_ref), &view(*entry_ref)),
+                        map.remove(key, &view(*entry_ref)),
                         model.remove(&(key.clone(), *entry_ref))
                     );
                 }

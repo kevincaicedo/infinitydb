@@ -173,8 +173,8 @@ impl MarkedTree {
     }
 
     #[inline]
-    pub(crate) fn remove(&mut self, key: &[u8], at: PkRef, aliases: &AliasView) -> bool {
-        let removed = self.tree.remove(key, at, aliases);
+    pub(crate) fn remove(&mut self, key: &[u8], aliases: &AliasView<'_>) -> bool {
+        let removed = self.tree.remove(key, aliases);
         self.refresh();
         removed
     }
@@ -286,8 +286,8 @@ impl AttachedTree {
     }
 
     #[inline]
-    pub fn remove(&mut self, key: &[u8], at: PkRef, aliases: &AliasView) -> bool {
-        self.tree.remove(key, at, aliases)
+    pub fn remove(&mut self, key: &[u8], aliases: &AliasView<'_>) -> bool {
+        self.tree.remove(key, aliases)
     }
 
     pub fn truncate(&mut self, stamp: InstanceStamp) {
@@ -326,7 +326,7 @@ mod tests {
         }
         assert!(!tree.is_marked(), "the fill took them back");
         for i in 0..20_000 {
-            assert!(tree.remove(&key(i), at(i), &AliasView::unaliased_for_tests(at(i))));
+            assert!(tree.remove(&key(i), &AliasView::unaliased_for_tests(at(i))));
         }
         assert!(tree.is_marked(), "the emptied heap's last chunks are spares");
     }

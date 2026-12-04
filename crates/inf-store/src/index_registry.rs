@@ -434,10 +434,10 @@ impl IndexTree {
     /// Remove-if-present on the exact pair; `true` when it was present.
     /// `aliases` witnesses the ref's alias-group enumeration (ADR-0139
     /// D2 rule 2) — see [`OrderedMap::remove`].
-    pub fn remove(&mut self, key: &[u8], entry_ref: PkRef, aliases: &AliasView) -> bool {
+    pub fn remove(&mut self, key: &[u8], aliases: &AliasView<'_>) -> bool {
         match &mut self.0 {
-            TreeScheme::Fixed8(map) => map.remove(key, entry_ref, aliases),
-            TreeScheme::Var(map) => map.remove(key, entry_ref, aliases),
+            TreeScheme::Fixed8(map) => map.remove(key, aliases),
+            TreeScheme::Var(map) => map.remove(key, aliases),
         }
     }
 

@@ -28,7 +28,7 @@ fn pk(raw: u64) -> PkRef {
 }
 
 /// A bare tree has no record table behind it, so no ref has an alias.
-fn unaliased(raw: u64) -> AliasView {
+fn unaliased(raw: u64) -> AliasView<'static> {
     AliasView::unaliased_for_tests(pk(raw))
 }
 
@@ -61,7 +61,7 @@ fn storm_var(seed: u64, ops: usize, key_space: u64, ref_space: u64) {
             let inserted = map.insert(&key, pk(entry_ref)).expect("capacity");
             assert_eq!(inserted, model.insert((key, entry_ref)), "insert verdict @op {op}");
         } else {
-            let removed = map.remove(&key, pk(entry_ref), &unaliased(entry_ref));
+            let removed = map.remove(&key, &unaliased(entry_ref));
             assert_eq!(removed, model.remove(&(key, entry_ref)), "remove verdict @op {op}");
         }
         if op % 100_000 == 0 {
@@ -89,7 +89,7 @@ fn storm_fixed(seed: u64, ops: usize, key_space: u64) {
             let inserted = map.insert(&key_val.to_be_bytes(), pk(entry_ref)).expect("capacity");
             assert_eq!(inserted, model.insert((key_val, entry_ref)), "insert verdict @op {op}");
         } else {
-            let removed = map.remove(&key_val.to_be_bytes(), pk(entry_ref), &unaliased(entry_ref));
+            let removed = map.remove(&key_val.to_be_bytes(), &unaliased(entry_ref));
             assert_eq!(removed, model.remove(&(key_val, entry_ref)), "remove verdict @op {op}");
         }
     }

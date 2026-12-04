@@ -68,7 +68,7 @@ impl Subject for IndexTree {
         self.insert(key, at).expect("capacity")
     }
     fn take(&mut self, key: &[u8], at: PkRef) -> bool {
-        self.remove(key, at, &AliasView::unaliased_for_tests(at))
+        self.remove(key, &AliasView::unaliased_for_tests(at))
     }
     fn empty(&mut self, issuer: &mut InstanceIssuer) {
         self.truncate(issuer.mint());
@@ -86,7 +86,7 @@ impl Subject for AttachedTree {
         self.insert(key, at).expect("capacity")
     }
     fn take(&mut self, key: &[u8], at: PkRef) -> bool {
-        self.remove(key, at, &AliasView::unaliased_for_tests(at))
+        self.remove(key, &AliasView::unaliased_for_tests(at))
     }
     fn empty(&mut self, issuer: &mut InstanceIssuer) {
         self.truncate(issuer.mint());

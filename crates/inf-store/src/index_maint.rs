@@ -2365,7 +2365,7 @@ mod imp {
                 entry.counters.alias_kept += 1;
                 continue;
             }
-            let found = entry.tree.remove(key_of(e), view.pk_ref(), view);
+            let found = entry.tree.remove(key_of(e), view);
             entry.counters.maint_removes += 1;
             if entry.converged {
                 debug_assert!(found, "Strict: a converged death removal finds its entry");
@@ -2400,11 +2400,11 @@ mod imp {
         mode: MaintMode,
     }
 
-    impl BracketDiff<'_, '_> {
+    impl<'c> BracketDiff<'_, 'c> {
         fn run(mut self) -> DiffEnd {
             let (mut oi, mut ni) = (0usize, 0usize);
             let mut touched = 0u64;
-            let mut view: Option<AliasView> = None;
+            let mut view: Option<AliasView<'c>> = None;
             loop {
                 let scratch = &self.indexes.scratch;
                 let key = |e: &ScratchEntry| e.sort_key(self.bytes);
@@ -2448,13 +2448,13 @@ mod imp {
 
         /// Removes `old[oi]` unless an alias holds it. `false` ⇔ the
         /// enumeration ended `Over`.
-        fn remove_at(&mut self, oi: usize, view: &mut Option<AliasView>) -> bool {
+        fn remove_at(&mut self, oi: usize, view: &mut Option<AliasView<'c>>) -> bool {
             let candidate = self.indexes.scratch.old[oi];
             if cfg!(inf_canary_forget_in_place) && candidate.ord & ORD_DEAD != 0 {
                 return true;
             }
             let pk_ref = PkRef::from_key_hash(candidate.entry_ref);
-            let view: &AliasView = match view {
+            let view: &AliasView<'c> = match view {
                 Some(current) if current.pk_ref() == pk_ref => current,
                 stale => {
                     let Some(fresh) = self.enumerate(candidate.entry_ref) else { return false };
@@ -2468,7 +2468,7 @@ mod imp {
                 entry.counters.alias_kept += 1;
                 return true;
             }
-            let found = entry.tree.remove(candidate.key_in(self.bytes), pk_ref, view);
+            let found = entry.tree.remove(candidate.key_in(self.bytes), view);
             entry.counters.maint_removes += 1;
             if entry.converged && self.mode == MaintMode::Strict {
                 debug_assert!(found, "Strict: a converged remove finds its entry");
@@ -2480,7 +2480,7 @@ mod imp {
         /// key — the diff already merged the write set as a group) and
         /// marks *held* every `old` entry of this ref a member yields.
         /// `None` ⇔ `Over`.
-        fn enumerate(&mut self, hash: u64) -> Option<AliasView> {
+        fn enumerate(&mut self, hash: u64) -> Option<AliasView<'c>> {
             let ctx = self.ctx;
             let CellIndexes { entries, scratch, store_counters, .. } = &mut *self.indexes;
             let in_write_set = |key: &[u8]| scratch.write_set_hit(hash, key) == WriteSetHit::Key;

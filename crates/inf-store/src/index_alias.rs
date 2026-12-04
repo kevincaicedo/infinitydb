@@ -5,11 +5,15 @@
 //! `h` without first seeing the group.
 //!
 //! This module is the **only** place an [`AliasView`] is built, and the
-//! tree's `remove` takes one: a removal that skipped the enumeration does
-//! not compile. The walk is bounded three ways (`limits`), inside the
-//! traversal; an unfinished walk yields [`AliasWalk::Over`], which
-//! carries no view — an unanswered question decides nothing.
+//! tree's `remove` takes one and reads the entry ref from it: a removal
+//! that skipped the enumeration, or that names another ref, does not
+//! compile. The view borrows the record table it enumerated, so the
+//! table cannot change while a decision still rests on it. The walk is
+//! bounded three ways (`limits`), inside the traversal; an unfinished walk
+//! yields [`AliasWalk::Over`], which carries no view — an unanswered
+//! question decides nothing.
 
+use core::marker::PhantomData;
 use core::ops::ControlFlow;
 
 use inf_alloc::ArenaAddr;
@@ -32,17 +36,42 @@ pub enum AliasLimit {
 
 /// The members of one alias group, minus whoever the caller excluded
 /// (the dying record, or the bracket's write set). Holding one proves a
-/// **complete** enumeration ran for [`pk_ref`](Self::pk_ref).
+/// **complete** enumeration ran for [`pk_ref`](Self::pk_ref) over the
+/// record table it borrows: a member address names a record only while
+/// that table is unchanged, so holding a view across a mutation of the
+/// table does not compile.
+///
+/// ```compile_fail,E0502
+/// use inf_store::{AliasView, Index, InstanceIssuer, PkRef};
+/// let mut index: Index = Index::with_capacity(16, InstanceIssuer::new().mint());
+/// let view = AliasView::over_table_for_tests(&index, PkRef::from_key_hash(7));
+/// let addr = inf_alloc::ArenaAddr::from_raw(64).expect("not zero");
+/// index.remove_if_present(7, addr);
+/// assert_eq!(view.pk_ref(), PkRef::from_key_hash(7));
+/// ```
+///
+/// The same steps with the view's last use before the mutation compile, so
+/// the refusal above is the borrow and nothing else:
+///
+/// ```
+/// use inf_store::{AliasView, Index, InstanceIssuer, PkRef};
+/// let mut index: Index = Index::with_capacity(16, InstanceIssuer::new().mint());
+/// let view = AliasView::over_table_for_tests(&index, PkRef::from_key_hash(7));
+/// assert_eq!(view.pk_ref(), PkRef::from_key_hash(7));
+/// let addr = inf_alloc::ArenaAddr::from_raw(64).expect("not zero");
+/// assert!(!index.remove_if_present(7, addr));
+/// ```
 #[derive(Debug)]
-pub struct AliasView {
+pub struct AliasView<'table> {
     pk_ref: PkRef,
     /// `Some` for the first `count` slots — a fixed array, so the common
     /// one-member group costs no allocation.
     members: [Option<ArenaAddr>; IDX_ALIAS_GROUP_MAX],
     count: usize,
+    table: PhantomData<&'table Index>,
 }
 
-impl AliasView {
+impl<'table> AliasView<'table> {
     /// The hash this view enumerated.
     #[must_use]
     pub fn pk_ref(&self) -> PkRef {
@@ -65,20 +94,28 @@ impl AliasView {
     /// from shipping builds (`check-shipping-features.sh`).
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub fn unaliased_for_tests(pk_ref: PkRef) -> AliasView {
+    pub fn unaliased_for_tests(pk_ref: PkRef) -> AliasView<'static> {
         AliasView::empty(pk_ref)
     }
 
-    fn empty(pk_ref: PkRef) -> AliasView {
-        AliasView { pk_ref, members: [None; IDX_ALIAS_GROUP_MAX], count: 0 }
+    /// A view with no members that borrows `table` as an enumeration
+    /// does: what a test holds to show the borrow is the table's.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn over_table_for_tests(_table: &'table Index, pk_ref: PkRef) -> AliasView<'table> {
+        AliasView::empty(pk_ref)
+    }
+
+    fn empty(pk_ref: PkRef) -> AliasView<'table> {
+        AliasView { pk_ref, members: [None; IDX_ALIAS_GROUP_MAX], count: 0, table: PhantomData }
     }
 }
 
 /// One enumeration's outcome. `Over` means the question could not be
 /// answered within the budgets, so it carries nothing to decide on.
 #[derive(Debug)]
-pub enum AliasWalk {
-    Complete(AliasView),
+pub enum AliasWalk<'table> {
+    Complete(AliasView<'table>),
     Over(AliasLimit),
 }
 
@@ -119,12 +156,12 @@ pub(crate) enum Candidate {
 /// needs no record — the death sites' dying address — and is free.
 /// The expiry schedule's removal and fire questions are its callers too,
 /// in every build (ADR-0008 A1 rules 4 and 5).
-pub(crate) fn alias_view(
-    index: &Index,
+pub(crate) fn alias_view<'table>(
+    index: &'table Index,
     hash: u64,
     mut skip: impl FnMut(ArenaAddr) -> bool,
     mut inspect: impl FnMut(ArenaAddr) -> Candidate,
-) -> (AliasWalk, AliasTally) {
+) -> (AliasWalk<'table>, AliasTally) {
     let mut view = AliasView::empty(PkRef::from_key_hash(hash));
     let mut tally = AliasTally::default();
     if cfg!(inf_canary_alias_blind) {
@@ -221,17 +258,21 @@ mod tests {
     }
 
     /// The death sites' shape: the excluded record is known by address.
-    fn enumerate(index: &Index, hashes: &[u64], exclude: Option<u64>) -> (AliasWalk, AliasTally) {
+    fn enumerate<'t>(
+        index: &'t Index,
+        hashes: &[u64],
+        exclude: Option<u64>,
+    ) -> (AliasWalk<'t>, AliasTally) {
         alias_view(index, TARGET, |a| Some(a.to_raw()) == exclude, by_hash(hashes))
     }
 
     /// The bracket's shape: exclusion is by full key, so it reads the
     /// record — addresses below `write_set` stand in for write-set keys.
-    fn enumerate_bracket(
-        index: &Index,
+    fn enumerate_bracket<'t>(
+        index: &'t Index,
         hashes: &[u64],
         write_set: u64,
-    ) -> (AliasWalk, AliasTally, u32) {
+    ) -> (AliasWalk<'t>, AliasTally, u32) {
         let mut reads = 0u32;
         let mut classify = by_hash(hashes);
         let (walk, tally) = alias_view(
@@ -262,26 +303,31 @@ mod tests {
     #[test]
     fn members_eight_serve_nine_are_over() {
         let eight = [TARGET; IDX_ALIAS_GROUP_MAX];
-        let (walk, _) = enumerate(&table(&eight), &eight, None);
+        let index = table(&eight);
+        let (walk, _) = enumerate(&index, &eight, None);
         let AliasWalk::Complete(view) = walk else { panic!("eight members fit: {walk:?}") };
         assert_eq!(view.members().count(), IDX_ALIAS_GROUP_MAX);
         let nine = [TARGET; IDX_ALIAS_GROUP_MAX + 1];
-        let (walk, _) = enumerate(&table(&nine), &nine, None);
+        let index = table(&nine);
+        let (walk, _) = enumerate(&index, &nine, None);
         assert!(matches!(walk, AliasWalk::Over(AliasLimit::Members)), "{walk:?}");
         // The excluded record is not a view member: nine in the group,
         // eight in the view.
-        let (walk, _) = enumerate(&table(&nine), &nine, Some(3));
+        let index = table(&nine);
+        let (walk, _) = enumerate(&index, &nine, Some(3));
         assert!(matches!(walk, AliasWalk::Complete(_)), "{walk:?}");
     }
 
     #[test]
     fn rehashes_sixteen_serve_the_seventeenth_is_never_fetched() {
         let sixteen: Vec<u64> = (0..IDX_ALIAS_REHASH_MAX as u64).map(neighbour).collect();
-        let (walk, tally) = enumerate(&table(&sixteen), &sixteen, None);
+        let index = table(&sixteen);
+        let (walk, tally) = enumerate(&index, &sixteen, None);
         assert!(matches!(walk, AliasWalk::Complete(_)), "{walk:?}");
         assert_eq!(tally.fetches as usize, IDX_ALIAS_REHASH_MAX);
         let seventeen: Vec<u64> = (0..=IDX_ALIAS_REHASH_MAX as u64).map(neighbour).collect();
-        let (walk, tally) = enumerate(&table(&seventeen), &seventeen, None);
+        let index = table(&seventeen);
+        let (walk, tally) = enumerate(&index, &seventeen, None);
         assert!(matches!(walk, AliasWalk::Over(AliasLimit::Rehashes)), "{walk:?}");
         assert_eq!(tally.fetches as usize, IDX_ALIAS_REHASH_MAX, "stopped before the 17th");
     }
@@ -294,12 +340,14 @@ mod tests {
     #[test]
     fn an_excluded_record_is_a_charged_fetch() {
         let sixteen = [TARGET; IDX_ALIAS_REHASH_MAX];
-        let (walk, tally, reads) = enumerate_bracket(&table(&sixteen), &sixteen, 16);
+        let index = table(&sixteen);
+        let (walk, tally, reads) = enumerate_bracket(&index, &sixteen, 16);
         let AliasWalk::Complete(view) = walk else { panic!("sixteen fetches fit: {walk:?}") };
         assert_eq!(view.members().count(), 0, "the whole group is the write set");
         assert_eq!((tally.fetches, reads), (16, 16));
         let seventeen = [TARGET; IDX_ALIAS_REHASH_MAX + 1];
-        let (walk, tally, reads) = enumerate_bracket(&table(&seventeen), &seventeen, 17);
+        let index = table(&seventeen);
+        let (walk, tally, reads) = enumerate_bracket(&index, &seventeen, 17);
         assert!(matches!(walk, AliasWalk::Over(AliasLimit::Rehashes)), "{walk:?}");
         assert_eq!(reads as usize, IDX_ALIAS_REHASH_MAX, "the 17th record is never read");
         assert_eq!(tally.fetches, reads, "the tally is the closure's own call count");
@@ -311,11 +359,13 @@ mod tests {
     #[test]
     fn the_member_cap_applies_after_exclusion() {
         let twelve = [TARGET; IDX_ALIAS_GROUP_MAX + 4];
-        let (walk, tally, _) = enumerate_bracket(&table(&twelve), &twelve, 4);
+        let index = table(&twelve);
+        let (walk, tally, _) = enumerate_bracket(&index, &twelve, 4);
         let AliasWalk::Complete(view) = walk else { panic!("eight view members fit: {walk:?}") };
         assert_eq!(view.members().count(), IDX_ALIAS_GROUP_MAX);
         assert_eq!(tally.fetches, 12);
-        let (walk, ..) = enumerate_bracket(&table(&twelve), &twelve, 3);
+        let index = table(&twelve);
+        let (walk, ..) = enumerate_bracket(&index, &twelve, 3);
         assert!(matches!(walk, AliasWalk::Over(AliasLimit::Members)), "{walk:?}");
     }
 

@@ -228,7 +228,7 @@ fn var_timed_rows(n: u64, shape: Shape) {
         |key, i| {
             let pk_ref = PkRef::from_key_hash(i);
             assert!(
-                map.remove(key, pk_ref, &AliasView::unaliased_for_tests(pk_ref)),
+                map.remove(key, &AliasView::unaliased_for_tests(pk_ref)),
                 "every removed entry was held"
             );
             true
