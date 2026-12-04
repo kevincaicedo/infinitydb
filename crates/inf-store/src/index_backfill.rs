@@ -281,7 +281,10 @@ impl Keyspace {
                     let job = &self.backfill[pos];
                     (job.ns, job.id, job.cursor)
                 };
-                let store = self.backfill_store(ns).expect("the pick materialized it");
+                let Some(store) = self.backfill_store(ns) else {
+                    debug_assert!(false, "the pick materialized the job's store");
+                    break;
+                };
                 let (next, out) =
                     store.idx_backfill_slice(token, cursor, docs_left, steps_left, now);
                 let ended = out.done && store.idx.walk_ends(id, token) == WalkEnd::Converged;

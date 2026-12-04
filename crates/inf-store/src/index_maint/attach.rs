@@ -163,7 +163,8 @@ pub(crate) struct AttachTable {
     pub(crate) lost: u64,
     /// Walks parked here since the tick last took the count.
     parked: u32,
-    /// The last walk token minted.
+    /// The last walk token minted: at most 64 walks begin a tick, so a
+    /// `u64` is never exhausted; at its end it saturates, never reaching 0.
     walks: u64,
     /// Calls on a state their edge does not leave (release builds).
     pub(crate) defects: u64,
@@ -296,8 +297,9 @@ impl AttachTable {
             return WalkBegin::OtherBuilding;
         }
         debug_assert!(self.entries[at].tree.is_empty(), "a queued tree is empty");
-        self.walks += 1;
-        let token = WalkToken(NonZeroU64::new(self.walks).expect("counted from one"));
+        // Counted from one, so never zero; saturating, never wrapping to it.
+        self.walks = self.walks.saturating_add(1);
+        let token = WalkToken(NonZeroU64::MIN.saturating_add(self.walks - 1));
         self.entries[at].state = AttachState::Building(token);
         WalkBegin::Began(token)
     }
