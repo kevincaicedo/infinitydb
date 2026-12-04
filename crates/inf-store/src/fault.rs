@@ -27,12 +27,18 @@
 //!   ordered map's node pools and suffix heap, and the heap's list heads) — the allocator's
 //!   refusal: a growing insert or append is the typed `NoMemory` with the tree unchanged, and a
 //!   refused reservation returns every chunk and page it took, and the heads when it took them
+//! - `idx_heap_full` — `ordered::reserve` (an admit's reservation on a tree whose need draws a
+//!   heap block, before anything is taken) — the heap's ceiling: it names no chunk past those it
+//!   holds, so the write fails with a typed `ReserveIds` (a limit, not memory: no retry passes
+//!   until the index shrinks or is rebuilt), and document, index and accounting are unchanged
+//!   (ADR-0139 A1.4)
 
 pub const IDX_RESERVE_REFUSE: &str = "idx_reserve_refuse";
 pub const IDX_APPLY_TRIP: &str = "idx_apply_trip";
 pub const IDX_BACKFILL_TRIP: &str = "idx_backfill_trip";
 pub const IDX_SCRATCH_REFUSE: &str = "idx_scratch_refuse";
 pub const IDX_BACKING_REFUSE: &str = "idx_backing_refuse";
+pub const IDX_HEAP_FULL: &str = "idx_heap_full";
 
 /// Inventory for the CI coverage check.
 pub const ALL: &[&str] = &[
@@ -41,4 +47,5 @@ pub const ALL: &[&str] = &[
     IDX_BACKFILL_TRIP,
     IDX_SCRATCH_REFUSE,
     IDX_BACKING_REFUSE,
+    IDX_HEAP_FULL,
 ];

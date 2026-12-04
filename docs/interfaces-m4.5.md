@@ -219,8 +219,8 @@ Status column tracks arrival.
 - **Failure contract:** typed refusals at the pre-half or at a funnel's
   admit (`IdxMaintRefusal::{ReserveMemory, ReserveIds, EntryFlood,
   NoBracket, RebuildWindowWalking, RebuildWindowStopped}`; fault points
-  `idx_reserve_refuse` at the admit's reservation, `idx_scratch_refuse`),
-  each answered before any
+  `idx_reserve_refuse` at the admit's reservation, `idx_heap_full` for the
+  heap's ceiling there, `idx_scratch_refuse`), each answered before any
   effect in its class (ADR-0172): `EntryFlood` and `ReserveIds` (a tree's
   node ids or heap chunks cannot hold the need) as `ERR index limit
   reached`, `ReserveMemory` as `OOM index reservation refused`, `NoBracket` as

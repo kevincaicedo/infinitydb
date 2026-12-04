@@ -81,7 +81,8 @@ pub enum IdxMaintRefusal {
     /// Retryable: memory can come back (ADR-0139 A1.4).
     ReserveMemory,
     /// A tree's node ids, or its heap's chunks, cannot hold the need: no
-    /// retry succeeds until the index is rebuilt or shrinks (A1.4).
+    /// retry succeeds until the index is rebuilt or shrinks (A1.4;
+    /// `idx_heap_full`).
     ReserveIds,
     /// The pre-image's evaluation, or at the admit the post-image's or its
     /// bound, overflowed the entry, match or key-bytes caps.

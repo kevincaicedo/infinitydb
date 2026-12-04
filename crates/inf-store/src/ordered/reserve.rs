@@ -4,6 +4,8 @@
 
 use core::num::NonZeroU32;
 
+use inf_foundation::fault;
+
 use super::{Internal, KeyScheme, Leaf, MAX_HEIGHT, NONE, OrderedMap, OrderedMapError};
 
 /// What a diff of `ins` inserts can draw from one tree.
@@ -103,6 +105,12 @@ impl<S: KeyScheme, const F: usize> OrderedMap<S, F> {
             return Err(OrderedMapError::NodeLimit);
         }
         let need = Reservation::need(ins, self.height, S::FIXED);
+        // `idx_heap_full` stands for the heap's ceiling as `idx_backing_refuse`
+        // stands for the allocator: a need that draws a block is refused before
+        // anything is taken, as a heap that can name no chunk more refuses it.
+        if need.blocks > 0 && fault::fire(crate::fault::IDX_HEAP_FULL) {
+            return Err(OrderedMapError::HeapFull);
+        }
         let before = self.chunk_counts();
         let had_heads = self.heap.has_heads();
         self.heap.acquire(need.blocks)?;

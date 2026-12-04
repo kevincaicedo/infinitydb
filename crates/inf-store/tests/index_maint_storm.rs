@@ -846,6 +846,65 @@ fn reservation_refusal_is_typed_and_mutates_nothing() {
     receipt::verified("idx_reserve_refuse", "refusal-leaves-no-trace");
 }
 
+/// The heap's ceiling at an admit (ADR-0139 A1.4), by its fault point: a
+/// write whose inserts draw a heap block is refused `ReserveIds`, a limit and
+/// not memory, before its record. The document, every tree and its chunks,
+/// the accounting and every counter but `reserve_refused` are as before; a
+/// fixed-width tree reserved ahead of the refused one gives its share back.
+/// The control: disarmed, the same write is admitted and the trees equal
+/// their from-scratch derivation.
+#[test]
+fn a_full_heap_refuses_the_need_as_a_limit_and_mutates_nothing() {
+    use inf_foundation::fault::{self, FaultSpec};
+    let ns = NsId(0);
+    let mut ks = fixture(ns);
+    let now = Nanos(1_000_000_000);
+    let doc = parse(r#"{"price":5.5,"name":"pre","qty":1,"tags":["a"]}"#);
+    let doc = CanonicalDoc::validate(&doc).expect("canonical fixture");
+    bracketed(&mut ks, ns, &[b"doc:pre".as_slice()], None, |s| {
+        s.json_set(b"doc:pre", &doc, Default::default(), now).expect("set")
+    });
+    let trees_before: Vec<_> =
+        INDEXES.iter().map(|&(id, ..)| tree_entries(&ks, ns, IndexId(id))).collect();
+    let memory_before: Vec<_> = INDEXES
+        .iter()
+        .map(|&(id, ..)| ks.idx_tree(ns, IndexId(id)).expect("attached").memory())
+        .collect();
+    let counters_before = ks.idx_counters_total();
+    let used_before = ks.used_bytes();
+
+    let post = parse(r#"{"price":6.5,"name":"post","qty":2,"tags":["b","c"]}"#);
+    let post = CanonicalDoc::validate(&post).expect("canonical fixture");
+    fault::arm(inf_store::fault::IDX_HEAP_FULL, FaultSpec::Nth(1));
+    let refused = bracketed(&mut ks, ns, &[b"doc:new".as_slice()], None, |s| {
+        s.json_set(b"doc:new", &post, Default::default(), now)
+    });
+    let fired = fault::fired(inf_store::fault::IDX_HEAP_FULL);
+    fault::disarm(inf_store::fault::IDX_HEAP_FULL);
+    let refusal = inf_store::IdxMaintRefusal::ReserveIds;
+    assert_eq!(refused.map(drop), Err(inf_store::OpError::IndexMaintenance(refusal)));
+    assert_eq!(fired, 1, "VACUOUS: the ceiling stood in {fired} times, not once");
+
+    assert!(ks.db_mut(0).get(b"doc:new", now).is_none(), "the refused write ran no body");
+    for (i, &(id, ..)) in INDEXES.iter().enumerate() {
+        assert_eq!(tree_entries(&ks, ns, IndexId(id)), trees_before[i], "tree {id} unchanged");
+        let memory = ks.idx_tree(ns, IndexId(id)).expect("attached").memory();
+        assert_eq!(memory, memory_before[i], "tree {id}: what the admit took is back");
+    }
+    let counters = ks.idx_counters_total();
+    assert_eq!(counters.reserve_refused, counters_before.reserve_refused + 1, "counted");
+    assert_eq!(counters.degraded_trips, counters_before.degraded_trips, "nothing degraded");
+    assert_eq!(counters.maint_inserts, counters_before.maint_inserts, "nothing inserted");
+    assert_eq!(ks.used_bytes(), used_before, "accounting unchanged");
+
+    bracketed(&mut ks, ns, &[b"doc:new".as_slice()], None, |s| {
+        s.json_set(b"doc:new", &post, Default::default(), now).expect("set")
+    });
+    assert_eq!(tree_entries(&ks, ns, IndexId(4)).len(), trees_before[3].len() + 2, "admitted");
+    assert_equivalence(&mut ks, ns, now, "after disarm");
+    receipt::verified("idx_heap_full", "ids-refusal-leaves-no-trace");
+}
+
 /// The degraded-marking backstop proven by a planted trip (ADR-0072
 /// D7.2, S04 AC 3): the document mutation stands, every participating
 /// index flips its cell-local serving veto (queries refuse through
