@@ -283,8 +283,13 @@ worst-case capacity for every small value.
   `src/lib.rs`, `src/main.rs` and `src/bin/*.rs` root under `crates/`
   and `bins/` (ADR-0144 D1; `scripts/check-lint-scopes.sh`). The two
   reasoned exceptions: a foreign `#[non_exhaustive]` enum (`foreign:`,
-  saying what the rest means) and the frozen `CommandId` list that
-  ADR-0143's table deletes.
+  saying what the rest means) and the frozen `CommandId` list. The
+  registry's 91 commands keep their own lanes, a second dispatcher beside
+  the command table's, until they migrate to the table, which deletes the
+  list and its allows: the deviation expires at that event (ADR-0143
+  A1.5). A new command is a table row, matched by its form's `SubId`; a
+  ratchet keeps the old lanes from growing
+  (`scripts/check-command-predicates.sh`).
 - **Never infer an outcome from encoded output** (a reply's first byte,
   a length, an empty buffer). The operation returns its effect as a type
   and the consumer matches on it.

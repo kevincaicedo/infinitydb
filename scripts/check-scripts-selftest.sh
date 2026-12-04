@@ -12525,4 +12525,525 @@ fx_held "nextest-config: a tracked source the gate cannot stat fails the gate" \
     lock.rs 'static WAKE: std::sync::Condvar = std::sync::Condvar::new();' "$NC"
 }
 
+# ------------------------------------------------------- command predicates
+group_command_predicates() {
+# ADR-0143 D8, A1.4 and A2.3: the command-predicate ratchet. One base fixture,
+# committed: a registry of five names, a forest in dispatch.rs, a list and an
+# `if let` in scatter.rs, the table's row literal and its admitted matches on
+# `Forms` in table.rs, the baseline of those three sites and the row maximum.
+# Each plant is a copy of it with one shape added, red by that shape's own
+# message; the control copy adds the sanctioned shapes and stays green.
+CP="$SCRIPT_DIR/check-command-predicates.sh"
+local cp_name cp_rest
+cp_run() { env INF_CHECK_ROOT="$1" INF_COMMAND_PREDICATES_BASE_REF=HEAD "$CP" "${@:2}"; }
+# cp_case <name> <file> <text>: a copy of the base, <text> appended to <file>.
+cp_case() {
+    local root="$work/cp-$1"
+    fx_copy "$cp_base" "$root"
+    mkdir -p "$(dirname "$root/$2")"
+    printf '%s\n' "$3" >>"$root/$2"
+    echo "$root"
+}
+# cp_edit <root> <file> <old> <new>: <old>, found once in <file>, becomes <new>.
+cp_edit() {
+    python3 -B -I -c 'import sys
+p, old, new = sys.argv[1:]
+s = open(p).read()
+assert s.count(old) == 1, (p, old)
+open(p, "w").write(s.replace(old, new))' "$1/$2" "$3" "$4" || exit 2
+}
+cp_base="$work/cp-base"
+mkdir -p "$cp_base/crates/inf-wire/src/command" "$cp_base/crates/inf-server/src/plane" \
+    "$cp_base/bins/inf-sim/src" "$cp_base/tests/compat/tests" "$cp_base/docs" "$cp_base/scripts"
+cat >"$cp_base/crates/inf-wire/src/command.rs" <<'EOF'
+pub static COMMANDS: [CommandMeta; 5] = [
+    cmd(CommandId::Get, "GET", 2, RO, KeySpec::FIRST),
+    cmd(CommandId::Set, "SET", -3, WR, KeySpec::FIRST),
+    cmd(CommandId::Del, "DEL", -2, WR, KeySpec::ALL),
+    cmd(CommandId::Ping, "PING", -1, FAST, KeySpec::NONE),
+    cmd(CommandId::JsonSet, "JSON.SET", -4, WR, KeySpec::FIRST),
+];
+EOF
+cat >"$cp_base/crates/inf-wire/src/command/table.rs" <<'EOF'
+pub enum Forms {
+    Plain(Form),
+    Subs { subs: &'static [SubRow] },
+}
+
+impl Forms {
+    pub const fn check(&self) {
+        match self {
+            Forms::Plain(_) => {}
+            Forms::Subs { subs } => check_subs(subs),
+        }
+    }
+}
+
+const fn check_subs(subs: &[SubRow]) {
+    let mut rest = subs;
+    while let [_sub, tail @ ..] = rest {
+        rest = tail;
+    }
+}
+
+pub const fn check_rows(rows: &[CommandRow]) {
+    let mut rest = rows;
+    while let [row, tail @ ..] = rest {
+        match &row.forms {
+            Forms::Plain(_) => {}
+            Forms::Subs { .. } => {}
+        }
+        rest = tail;
+    }
+}
+
+pub fn resolve(row: &'static CommandRow, argv: &[&[u8]]) -> Option<&'static Form> {
+    let _found = TABLE[0].resolve(argv[0], 1);
+    match &row.forms {
+        Forms::Plain(form) => Some(form),
+        Forms::Subs { subs } => subs.iter().find(|sub| sub.name.as_bytes() == argv[1]).map(|s| &s.form),
+    }
+}
+
+static ROWS: [CommandRow; 1] = [CommandRow {
+    id: TableId::InfQl,
+    name: "INF.QL",
+    row_flags: CmdFlags::NONE,
+    forms: Forms::Plain(Form { sub: SubId::Ql, arity: -2 }),
+}];
+EOF
+cat >"$cp_base/crates/inf-server/src/plane/dispatch.rs" <<'EOF'
+use inf_wire::{CommandId, CommandMeta};
+
+fn dispatch_one(meta: &CommandMeta) -> u8 {
+    let _ = inf_wire::resolve_name(&TABLE, b"T.ROW");
+    match meta.id {
+        CommandId::Get => 1,
+        CommandId::Set => 2,
+        CommandId::Del => 3,
+    }
+}
+EOF
+cat >"$cp_base/crates/inf-server/src/plane/scatter.rs" <<'EOF'
+fn stages(id: CommandId) -> u8 {
+    if matches!(id, CommandId::Del | CommandId::Set) { 1 } else { 0 }
+}
+
+fn scope(id: CommandId) -> u8 {
+    if let CommandId::Ping = id { 1 } else { 0 }
+}
+
+const FAMILY: [(CommandId, u8); 2] = [(CommandId::Get, 1), (CommandId::Set, 2)];
+EOF
+printf '%s\n' 'pub fn run() {}' >"$cp_base/bins/inf-sim/src/harness.rs"
+printf '%s\n' 'fn twin() {}' >"$cp_base/tests/compat/tests/node_twin.rs"
+printf 'S2\t2\tcrates/inf-server/src/plane/scatter.rs\tstages\nS7\t1\tcrates/inf-server/src/plane/scatter.rs\tscope\nS7\t3\tcrates/inf-server/src/plane/dispatch.rs\tdispatch_one\nS9\t2\tcrates/inf-server/src/plane/scatter.rs\tconst FAMILY\nS9\t5\tcrates/inf-wire/src/command.rs\tstatic COMMANDS\n' \
+    >"$cp_base/docs/command-predicates.tsv"
+printf '%s\n' 'COMMAND_PREDICATE_ROWS_MAX=5' >"$cp_base/scripts/check-command-predicates.sh"
+# The older-gate fixture's tree, copied before the base has a history of its own.
+fx_copy "$cp_base" "$work/cp-older"
+git -C "$cp_base" init -q
+fx_git "$cp_base" add -A
+fx_git "$cp_base" -c user.name=fixture -c user.email=fixture@invalid commit -qm base
+
+expect green "command-predicates: the base fixture is green" cp_run "$cp_base"
+
+# The control: the sanctioned shapes. A handler comparing b"NX" outside S4's set,
+# argv built with a name, the lane's entry point's resolve, a local `Resolved`.
+root=$(cp_case control crates/inf-server/src/exec.rs 'fn set(argv: &[&[u8]]) -> bool {
+    argv[3].eq_ignore_ascii_case(b"NX")
+}
+
+fn argv() -> [&'"'"'static [u8]; 2] {
+    [b"GET", b"k"]
+}')
+printf '%s\n' 'use inf_wire::resolve;
+
+fn admit(row: &'"'"'static CommandRow, argv: &[&[u8]]) {
+    // command-predicate-allow: the fork, an entry point
+    let _ = resolve(row, argv);
+}' >"$root/crates/inf-server/src/plane/guards.rs"
+printf '%s\n' 'enum Resolved {
+    Hit,
+}
+
+fn hit(r: &Resolved) -> bool {
+    matches!(r, Resolved::Hit)
+}' >"$root/crates/inf-server/src/plane/tiered.rs"
+expect green "command-predicates: the control's sanctioned shapes are green" cp_run "$root"
+expect_output "command-predicates: the OK line lists the admitted matches" \
+    "admitted: crates/inf-wire/src/command/table.rs:" cp_run "$root"
+expect_output "command-predicates: the OK line prints each marker" \
+    "marker: crates/inf-server/src/plane/guards.rs:4: the fork, an entry point" cp_run "$root"
+expect_output "command-predicates: the OK line prints each entry point" \
+    "entry point: crates/inf-server/src/plane/guards.rs:5 admit (the table lane's entry)" \
+    cp_run "$root"
+expect_output "command-predicates: the OK line prints S4's derived set" \
+    "S4 set (4): crates/inf-server/src/plane/dispatch.rs crates/inf-server/src/plane/guards.rs" \
+    cp_run "$root"
+
+# D8's plants.
+root=$(cp_case s4 crates/inf-server/src/plane/lane.rs 'use inf_wire::resolve;
+
+fn fork(row: &'"'"'static CommandRow, argv: &[&[u8]]) {
+    // command-predicate-allow: the fork, an entry point
+    let _ = resolve(row, argv);
+}
+
+fn is_ns_ddl_sub(sub: Option<&[u8]>) -> bool {
+    sub.is_some_and(|s| s.eq_ignore_ascii_case(b"CREATE") || s.eq_ignore_ascii_case(b"DROP"))
+}')
+expect_red_because "command-predicates: S4, is_ns_ddl_sub in a file that calls resolve" \
+    "lane.rs is_ns_ddl_sub: a S4 site with no row" cp_run "$root"
+root=$(cp_case s2-table-module crates/inf-wire/src/command.rs 'pub fn keyspace_scope(meta: &CommandMeta) -> Scope {
+    if matches!(meta.id, CommandId::Get | CommandId::Del) { Scope::Node } else { Scope::Key }
+}')
+expect_red_because "command-predicates: S2, keyspace_scope's list in the registry's own module" \
+    "command.rs keyspace_scope: a S2 site with no row" cp_run "$root"
+root=$(cp_case s1 crates/inf-server/src/plane/scatter.rs 'fn is_x(id: CommandId) -> bool {
+    let _ = id;
+    false
+}')
+expect_red_because "command-predicates: S1, a bool predicate over CommandId" \
+    "scatter.rs is_x: a S1 site with no row" cp_run "$root"
+root=$(cp_case s3 crates/inf-server/src/plane/scatter.rs 'fn binds(meta: &CommandMeta) -> u8 {
+    if meta.id == CommandId::Get { 1 } else { 0 }
+}')
+expect_red_because "command-predicates: S3, an id equality" \
+    "scatter.rs binds: a S3 site with no row" cp_run "$root"
+root=$(cp_case bare crates/inf-server/src/plane/scatter.rs '// command-predicate-allow:
+fn plain() {}')
+expect_red_because "command-predicates: a marker with no reason" \
+    "a command-predicate-allow marker with no reason" cp_run "$root"
+
+# The scope's bins/, S5 three ways, S6.
+root=$(cp_case bins bins/inf-sim/src/harness.rs 'fn is_scatter_class(id: CommandId) -> bool {
+    matches!(id, CommandId::Del | CommandId::Get)
+}')
+expect_red_because "command-predicates: is_scatter_class under bins/" \
+    "harness.rs is_scatter_class: a S2 site with no row" cp_run "$root"
+root=$(cp_case twin tests/compat/tests/node_twin.rs 'fn twin_check(head: &str) -> u8 {
+    match head {
+        "GET" => 1,
+        "SET" | "DEL" => 2,
+        _ => 0,
+    }
+}')
+expect_red_because "command-predicates: S5, twin_check's name arms" \
+    "node_twin.rs twin_check: a S5 site with no row" cp_run "$root"
+root=$(cp_case counted crates/inf-server/src/plane/dispatch.rs 'fn apply(argv: &[&[u8]]) -> usize {
+    let counted = [&b"DEL"[..], b"GET", b"SET"].iter().any(|n| argv[0].eq_ignore_ascii_case(n));
+    usize::from(counted)
+}')
+expect_red_because "command-predicates: S5, the counted list of names" \
+    "dispatch.rs apply: a S5 site with no row" cp_run "$root"
+root=$(cp_case shapes crates/inf-server/src/json.rs \
+    'pub static JSON_REPLY_SHAPES: &[ReplyShape] = &[ReplyShape { name: "JSON.SET" }];')
+expect_red_because "command-predicates: S5, a static table's name field outside inf-wire" \
+    "json.rs static JSON_REPLY_SHAPES: a S5 site with no row" cp_run "$root"
+root=$(cp_case lookup crates/inf-server/src/handler.rs 'use inf_wire::lookup;
+
+fn handler(argv: &Argv) -> bool {
+    lookup(argv.arg(0)).is_some()
+}')
+expect_red_because "command-predicates: S6, a handler's lookup" \
+    "handler.rs handler: a S6 site with no row" cp_run "$root"
+
+# The ratchet's plants.
+root=$(cp_case arm crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-server/src/plane/dispatch.rs "CommandId::Del => 3," \
+    "CommandId::Del => 3,
+        CommandId::Ping => 4,"
+expect_red_because "command-predicates: a new arm in a forest" \
+    "dispatch_one: S7 counts 4, the row 3" cp_run "$root"
+root=$(cp_case entry crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-server/src/plane/scatter.rs "CommandId::Del | CommandId::Set" \
+    "CommandId::Del | CommandId::Set | CommandId::Get"
+expect_red_because "command-predicates: a new id in a list" \
+    "stages: S2 counts 3, the row 2" cp_run "$root"
+root=$(cp_case rise crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-server/src/plane/dispatch.rs "CommandId::Del => 3," \
+    "CommandId::Del => 3,
+        CommandId::Ping => 4,"
+cp_edit "$root" docs/command-predicates.tsv "S7	3	" "S7	4	"
+expect_red_because "command-predicates: a rise that brings its own row" \
+    "dispatch_one: 4 above the HEAD's 3" cp_run "$root"
+root=$(cp_case moved crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-server/src/plane/dispatch.rs "fn dispatch_one(" "fn dispatch_two("
+expect_red_because "command-predicates: a site moved to a function with no row" \
+    "dispatch.rs dispatch_two: a S7 site with no row" cp_run "$root"
+root=$(cp_case fell crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-server/src/plane/scatter.rs "CommandId::Del | CommandId::Set" \
+    "CommandId::Del"
+expect_red_because "command-predicates: a row above its count comes down" \
+    "stages: S2 counts 1, the row 2 — lower the row" cp_run "$root"
+root=$(cp_case max crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" scripts/check-command-predicates.sh "MAX=5" "MAX=6"
+expect_red_because "command-predicates: the row maximum above its approved copy" \
+    "COMMAND_PREDICATE_ROWS_MAX = 6 is above the HEAD's 5" cp_run "$root"
+
+# S9, an id path wherever it stands, and what hides one (ADR-0143 A1.4): each red.
+root=$(cp_case s9-entry crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-server/src/plane/scatter.rs "(CommandId::Set, 2)]" \
+    "(CommandId::Set, 2), (CommandId::Del, 3)]"
+expect_red_because "command-predicates: S9, a baselined list gains an entry" \
+    "const FAMILY: S9 counts 3, the row 2" cp_run "$root"
+for plant in \
+    "contains|static NEWLIST|static NEWLIST: [CommandId; 2] = [CommandId::Get, CommandId::Set];
+fn pick(id: CommandId) -> u8 { u8::from(NEWLIST.contains(&id)) }" \
+    "eq|pick|fn pick(id: CommandId) -> u8 { u8::from(id.eq(&CommandId::Get)) }" \
+    "tuple|pick|fn pick() -> (CommandId, u8) { (CommandId::Get, 1) }" \
+    "index|weight|fn weight(w: &[u8]) -> u8 { w[CommandId::Get as usize] }" \
+    "cast|weight|fn weight(id: CommandId) -> u8 { [1, 2, 3][id as usize % 3] }" \
+    "closure-cast|weight_of|fn weight_of(meta: &CommandMeta) -> u8 {
+    let w = |c: CommandId| [1u8, 2, 3][c as usize % 3];
+    w(meta.id)
+}" \
+    "let-cast|weight_of|fn weight_of(meta: &CommandMeta) -> u8 {
+    let id: CommandId = meta.id;
+    [1u8, 2, 3][id as usize % 3]
+}" \
+    'macro|<module>|macro_rules! ids { ($($v:ident),*) => { [$(CommandId::$v),*] } }'; do
+    cp_name=${plant%%|*}
+    cp_rest=${plant#*|}
+    root=$(cp_case "s9-$cp_name" crates/inf-server/src/exec.rs "${cp_rest#*|}")
+    expect_red_because "command-predicates: S9, a legacy id in a new $cp_name" \
+        "exec.rs ${cp_rest%%|*}: a S9 site with no row" cp_run "$root"
+done
+for plant in \
+    "list|static SERVED: [SubId; 2] = [SubId::IdxList, SubId::Ql];
+fn served(id: SubId) -> u8 { u8::from(SERVED.contains(&id)) }" \
+    "eq|fn probe(id: SubId) -> u8 { u8::from(id.eq(&SubId::Ql)) }" \
+    "tuple|fn which() -> (TableId, u8) { (TableId::InfQl, 1) }" \
+    'macro|macro_rules! subs { ($($v:ident),*) => { [$(SubId::$v),*] } }'; do
+    root=$(cp_case "s9-t-${plant%%|*}" crates/inf-server/src/plane/scatter.rs "${plant#*|}")
+    expect_red_because "command-predicates: S9, a table id in a ${plant%%|*}" \
+        "table id path(s), TABLE_DATA holds None" cp_run "$root"
+done
+for plant in \
+    "rename|a \`use\` that renames an id enum|use inf_wire::CommandId as Cx;
+fn pick(id: Cx) -> u8 { u8::from(matches!(id, Cx::Get | Cx::Set)) }" \
+    "glob|a \`use\` of an id enum's variants|fn pick(id: CommandId) -> u8 {
+    use inf_wire::CommandId::*;
+    u8::from(matches!(id, Get | Set))
+}" \
+    "alias|a \`type\` alias of an id enum|type Cx = inf_wire::CommandId;" \
+    "self|\`Self::\` in an impl of CommandId|impl CommandId {
+    fn is_get(self) -> bool { matches!(self, Self::Get) }
+}" \
+    'macro|a `use` whose path holds a macro variable|macro_rules! re {
+    ($e:ident, $a:ident) => { pub use inf_wire::$e as $a; }
+}'; do
+    cp_rest=${plant#*|}
+    root=$(cp_case "hide-${plant%%|*}" crates/inf-server/src/exec.rs "${cp_rest#*|}")
+    expect_red_because "command-predicates: ${cp_rest%%|*}" "${cp_rest%%|*}" cp_run "$root"
+done
+
+# A marker admits a baselined legacy site or an entry point, and nothing new.
+root=$(cp_case marked-new crates/inf-server/src/exec.rs 'fn pick(id: CommandId) -> u8 {
+    // command-predicate-allow: a new list
+    u8::from(matches!(id, CommandId::Get | CommandId::Set))
+}')
+expect_red_because "command-predicates: a marker on a new legacy site" \
+    "a marker admits only a baselined legacy site or an entry point" cp_run "$root"
+root=$(cp_case marked-fork crates/inf-server/src/plane/lane.rs 'use inf_wire::resolve_name;
+
+fn fork3(name: &[u8]) -> bool {
+    // command-predicate-allow: a third fork
+    resolve_name(&TABLE, name).is_some()
+}')
+expect_red_because "command-predicates: a marker on a third fork site" \
+    "a marker admits only a baselined legacy site or an entry point" cp_run "$root"
+root=$(cp_case entry-twice crates/inf-server/src/plane/guards.rs 'use inf_wire::resolve;
+
+fn admit(row: &'"'"'static CommandRow, argv: &[&[u8]]) {
+    let _ = resolve(row, argv);
+    let _ = resolve(row, argv);
+}')
+expect_red_because "command-predicates: an entry point admits one call" \
+    "admits one S6 site and finds 2" cp_run "$root"
+
+# Approved copies: a row an older gate could not read arrives where the copy's own source holds
+# its site, and only there.
+# The older fixture's first commit holds the site and a baseline an older gate wrote without it.
+root="$work/cp-older"
+printf '%s\n' \
+    'const SUBSCRIBE_FAMILY: [(CommandId, u8); 2] = [(CommandId::Get, 1), (CommandId::Set, 2)];' \
+    >"$root/crates/inf-server/src/pubsub.rs"
+git -C "$root" init -q
+fx_git "$root" add -A
+fx_git "$root" -c user.name=fixture -c user.email=fixture@invalid commit -qm older
+printf 'S9\t2\tcrates/inf-server/src/pubsub.rs\tconst SUBSCRIBE_FAMILY\n' \
+    >>"$root/docs/command-predicates.tsv"
+cp_edit "$root" scripts/check-command-predicates.sh "MAX=5" "MAX=6"
+expect green "command-predicates: a row the copy's source holds arrives with the gate's shape" \
+    cp_run "$root"
+root=$(cp_case arrives crates/inf-server/src/pubsub.rs \
+    'const SUBSCRIBE_FAMILY: [(CommandId, u8); 2] = [(CommandId::Get, 1), (CommandId::Set, 2)];')
+printf 'S9\t2\tcrates/inf-server/src/pubsub.rs\tconst SUBSCRIBE_FAMILY\n' \
+    >>"$root/docs/command-predicates.tsv"
+cp_edit "$root" scripts/check-command-predicates.sh "MAX=5" "MAX=6"
+expect_red_because "command-predicates: a row that arrives with its site" \
+    "a row the HEAD does not hold, nor its source" cp_run "$root"
+
+# The table's types (A1.4, A2.3), each red with no row to buy it.
+for plant in \
+    "list|S2|fn is_query(id: TableId) -> u8 {
+    if matches!(id, TableId::InfQl) { 1 } else { 0 }
+}" \
+    "back|S8|fn legacy(id: TableId) -> CommandId {
+    let _ = id;
+    CommandId::Get
+}" \
+    "form|S1|fn is_plain(form: &Form) -> bool {
+    form.arity < 0
+}" \
+    "iflet|S7|fn is_ql(id: SubId) -> u8 {
+    if let SubId::Ql = id { 1 } else { 0 }
+}" \
+    "letelse|S7|fn ql_only(id: SubId) -> u8 {
+    let SubId::Ql = id else { return 0 };
+    1
+}" \
+    "eq|S3|fn same(id: SubId) -> u8 {
+    u8::from(id == SubId::Ql)
+}"; do
+    cp_name=${plant%%|*}
+    cp_rest=${plant#*|}
+    root=$(cp_case "t-$cp_name" crates/inf-server/src/plane/scatter.rs "${cp_rest#*|}")
+    expect_red_because "command-predicates: ${cp_rest%%|*} over a table type ($cp_name)" \
+        "${cp_rest%%|*} over the table's types" cp_run "$root"
+done
+root=$(cp_case fifth crates/inf-wire/src/command/table.rs 'fn shape(forms: &Forms) -> u8 {
+    match forms {
+        Forms::Plain(_) => 0,
+        Forms::Subs { .. } => 1,
+    }
+}')
+expect_red_because "command-predicates: a match on Forms in a fifth function" \
+    "shape: S7 over the table's types, match Forms" cp_run "$root"
+root=$(cp_case second crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-wire/src/command/table.rs "let _found = TABLE[0].resolve(argv[0], 1);" \
+    "let _found = TABLE[0].resolve(argv[0], 1);
+    let _kind = match &row.forms {
+        Forms::Plain(_) => 0,
+        Forms::Subs { .. } => 1,
+    };"
+expect_red_because "command-predicates: a second match on Forms in an admitted function" \
+    "resolve: S7 over the table's types, match Forms" cp_run "$root"
+root=$(cp_case wildcard crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-wire/src/command/table.rs "            Forms::Subs { .. } => {}" \
+    "            _ => {}"
+expect_red_because "command-predicates: an admitted match with a wildcard arm" \
+    "(a wildcard arm)" cp_run "$root"
+root=$(cp_case binding crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-wire/src/command/table.rs "            Forms::Subs { .. } => {}" \
+    "            other => {}"
+expect_red_because "command-predicates: an admitted match with a binding catch-all arm" \
+    "(a wildcard arm)" cp_run "$root"
+root=$(cp_case attributed crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-wire/src/command/table.rs "            Forms::Subs { .. } => {}" \
+    "            #[cfg(not(test))]
+            _ => {}"
+expect_red_because "command-predicates: an admitted match with an attributed wildcard arm" \
+    "(a wildcard arm)" cp_run "$root"
+# An admitted match admits its arms' patterns alone: an arm's body or guard is code like any other.
+for plant in \
+    "body|            Forms::Plain(form) => { let _ = [SubId::Ql].contains(&form.sub); }" \
+    "guard|            Forms::Plain(form) if [SubId::Ql].contains(&form.sub) => {}"; do
+    root=$(cp_case "arm-${plant%%|*}" crates/inf-server/src/plane/scatter.rs '')
+    cp_edit "$root" crates/inf-wire/src/command/table.rs "            Forms::Plain(_) => {}
+            Forms::Subs { .. } => {}" "${plant#*|}
+            Forms::Subs { .. } => {}"
+    expect_red_because "command-predicates: an id list in an admitted match's arm ${plant%%|*}" \
+        "check_rows: 1 table id path(s), TABLE_DATA holds None" cp_run "$root"
+done
+root=$(cp_case marked crates/inf-server/src/plane/scatter.rs 'fn marked(id: SubId) -> u8 {
+    // command-predicate-allow: a lane
+    if let SubId::Ql = id { 1 } else { 0 }
+}')
+expect_red_because "command-predicates: a marker admits no table-type S7 site" \
+    "a marker admits no table-type site" cp_run "$root"
+root=$(cp_case unmarked crates/inf-server/src/plane/lane.rs 'use inf_wire::resolve;
+
+fn fork(row: &'"'"'static CommandRow, argv: &[&[u8]]) {
+    let _ = resolve(row, argv);
+}')
+expect_red_because "command-predicates: S6, the table's resolve outside an entry point" \
+    "fork: S6 over the table's types, resolve(" cp_run "$root"
+root=$(cp_case by-value crates/inf-server/src/plane/lane.rs 'fn fork4(name: &[u8]) -> bool {
+    let f: fn(&TableIndex, &[u8]) -> Option<&'"'"'static CommandRow> = inf_wire::resolve_name;
+    f(&TABLE, name).is_some()
+}')
+expect_red_because "command-predicates: S6, resolve_name taken as a value" \
+    "fork4: S6 over the table's types, resolve_name as a value" cp_run "$root"
+# A fork spelled through another root or a turbofish: `resolve_name` counts at any root, a call
+# admits `::<…>` before its `(`, and a renamed inf_wire is refused.
+for plant in \
+    "alias|fork8: S6 over the table's types, resolve_name(|use inf_wire as wire;
+
+fn fork8(name: &[u8]) -> bool {
+    wire::resolve_name(&wire::TABLE, name).is_some()
+}" \
+    "turbofish|fork9: S6 over the table's types, resolve_name(|fn fork9(name: &[u8]) -> bool {
+    inf_wire::resolve_name::<>(&inf_wire::TABLE, name).is_some()
+}" \
+    "resolve-turbofish|fork11: S6 over the table's types, resolve(|fn fork11(row: &'static CommandRow, argv: &[&[u8]]) {
+    let _ = inf_wire::resolve::<>(row, argv);
+}" \
+    "turbofish-value|fork12: S6 over the table's types, resolve_name as a value|fn fork12() {
+    let _f = inf_wire::resolve_name::<>;
+}" \
+    "use-as|that renames inf_wire|use inf_wire as wire;" \
+    "use-self|that renames inf_wire|use inf_wire::{Parsed, self as wire};" \
+    "extern|that renames inf_wire|extern crate inf_wire as wire;"; do
+    cp_rest=${plant#*|}
+    root=$(cp_case "root-${plant%%|*}" crates/inf-server/src/plane/lane.rs "${cp_rest#*|}")
+    expect_red_because "command-predicates: S6 through another root (${plant%%|*})" \
+        "${cp_rest%%|*}" cp_run "$root"
+done
+root=$(cp_case reexport crates/inf-server/src/lib.rs 'pub(crate) use inf_wire::resolve_name;')
+printf '%s\n' 'fn fork10(name: &[u8]) -> bool {
+    crate::resolve_name(&TABLE, name).is_some()
+}' >"$root/crates/inf-server/src/plane/lane.rs"
+expect_red_because "command-predicates: S6, resolve_name re-exported and called through crate::" \
+    "fork10: S6 over the table's types, resolve_name(" cp_run "$root"
+root=$(cp_case slot crates/inf-wire/src/command/table.rs 'impl SubId {
+    pub const fn weight(self) -> u8 {
+        [1, 2, 3, 4, 5][self.slot()]
+    }
+}')
+expect_red_because "command-predicates: a form's slot read outside mark" \
+    "SubId::weight: 1 table id path(s), TABLE_DATA holds None" cp_run "$root"
+root=$(cp_case slot-path crates/inf-wire/src/command/table.rs 'impl SubId {
+    pub const fn weight(self) -> u8 {
+        [1, 2, 3, 4, 5][<SubId>::slot(self)]
+    }
+}')
+expect_red_because "command-predicates: a form's slot read through a qualified path" \
+    "SubId::weight: 1 table id path(s), TABLE_DATA holds None" cp_run "$root"
+
+# The scope.
+root=$(cp_case unscanned crates/inf-server/src/plane/scatter.rs '')
+mv "$root/bins/inf-sim/src/harness.rs" "$root/bins/inf-sim/src/harness.rs.off"
+expect_red_because "command-predicates: the scope must hold bins/inf-sim/src/harness.rs" \
+    "bins/inf-sim/src/harness.rs is not in the scan" cp_run "$root"
+root=$(cp_case s4set crates/inf-server/src/plane/scatter.rs '')
+cp_edit "$root" crates/inf-server/src/plane/scatter.rs "if let CommandId::Ping = id { 1 } else { 0 }" "0"
+expect_red_because "command-predicates: S4's set must hold scatter.rs" \
+    "S4's derived file set does not hold crates/inf-server/src/plane/scatter.rs" cp_run "$root"
+fx_build_empty
+expect_red_because "command-predicates: a missing scope directory" "SCOPE ERROR" cp_run "$work/empty"
+
+# The census canary: the baseline holds every known list, and the same with one removed is red.
+# A list leaves KNOWN with its row, when it moves into the table.
+expect green "command-predicates: the baseline holds every known list" \
+    "$CP" --census docs/command-predicates.tsv
+awk -F'\t' '!($3 == "crates/inf-server/src/plane/dispatch.rs" && $4 == "is_scatter")' \
+    docs/command-predicates.tsv >"$work/cp-census.tsv"
+expect_red_because "command-predicates: a baseline missing a known list's row" \
+    "holds no row for the known list crates/inf-server/src/plane/dispatch.rs is_scatter" \
+    "$CP" --census "$work/cp-census.tsv"
+}
+
 selftest_main "$SCRIPT_DIR/check-scripts-selftest.sh" "$@"

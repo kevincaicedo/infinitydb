@@ -81,6 +81,7 @@ mod conn;
 mod credit;
 mod dispatch;
 mod fabric;
+mod guards;
 mod ns_ddl;
 mod publish;
 mod pumps;
@@ -104,6 +105,7 @@ mod timers;
 mod json_gather;
 #[cfg(feature = "doc")]
 mod split;
+mod table_lane;
 
 pub use conn::OwnedOutcome;
 use conn::{
@@ -571,6 +573,11 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// `-LOADING` until every cell's recovery completes. One predictable
     /// `Cell<bool>` load on the command path; false forever after boot.
     loading: Cell<bool>,
+    /// A test's command table, for the fork's misses (ADR-0143 A1.5). A
+    /// shipped build reads the static `inf_wire::TABLE` instead
+    /// ([`Shared::table_index`]), so no field of `Shared` moves for it.
+    #[cfg(test)]
+    table: Cell<&'static inf_wire::TableIndex>,
     /// Fabric-apply staged prefetch (M2.5 Phase H, ADR-0005 shape): FABRIC-IN
     /// stages drained applies, prefetches the whole batch's store lines, then
     /// executes. Off by default until its binding A/B (`--fabric-apply-prefetch`).
@@ -1156,6 +1163,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 #[cfg(inf_canary_ckpt_sweep_own_slot_zero)]
                 ckpt_sweep: RefCell::new(BoardSweep::new(CellId(0))),
                 loading: Cell::new(false),
+                #[cfg(test)]
+                table: Cell::new(&inf_wire::TABLE),
                 apply_prefetch: Cell::new(false),
                 parse_prefetch: Cell::new(false),
                 parse_stage_commands: Cell::new(0),
@@ -2464,6 +2473,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         reaped
     }
 
+    /// The fork at the inline lane: a name the registry does not hold is a
+    /// table command when the table holds it, and a table command runs on
+    /// the pump, never inline or staged (ADR-0143 A1.5). Out of line, so a
+    /// registry hit's path holds no instruction of it.
+    #[cold]
+    #[inline(never)]
+    fn table_command(&self, name: &[u8]) -> bool {
+        // command-predicate-allow: the fork, the inline lane's miss arm
+        inf_wire::resolve_name(self.shared.table_index(), name).is_some()
+    }
+
     fn token(class: TokenClass, key: ConnKey) -> CompletionToken {
         CompletionToken::new(class, key.slot, key.generation)
     }
@@ -2476,7 +2496,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// key is owned by another cell, or it is a keyspace-wide scatter
     /// command on a multi-cell node (M1-S02).
     fn needs_fabric(&self, argv: &ArgvRef<'_>) -> bool {
-        let Some(meta) = lookup(argv.arg(0)) else { return false };
+        let Some(meta) = lookup(argv.arg(0)) else { return self.table_command(argv.arg(0)) };
         if !arity_ok(meta, argv.len()) {
             return false;
         }

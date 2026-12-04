@@ -787,6 +787,11 @@ fn dispatch_one_fast<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
             };
         }
     }
+    // A name the registry missed is the async path's: its miss arm is the
+    // pump's one fork to the table lane (ADR-0143 A1.5).
+    if meta.is_none() {
+        return FastDispatch::Fallback;
+    }
     if dispatch_mirror(shared, key, owned, argv, origin, proto, id, db, conn_ns, pending) {
         FastDispatch::Handled
     } else {
@@ -1288,7 +1293,21 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
             let scope = ScatterScope::Db;
             pending.push_back(send_whole(shared, units, first_owner, proto, db, scope, argv).await);
         }
-        _ => {
+        // The fork at the pump: a name the registry missed runs in the table
+        // lane when the table holds it (ADR-0143 A1.5).
+        None => {
+            // command-predicate-allow: the fork, the pump's miss arm
+            let Some(row) = inf_wire::resolve_name(shared.table_index(), argv[0]) else {
+                return dispatch_mirror(
+                    shared, key, owned, argv, origin, proto, id, db, conn_ns, pending,
+                );
+            };
+            let Some(reply) = super::table_lane::dispatch_table(shared, key, row, argv) else {
+                return false;
+            };
+            pending.push_back(PendingReply::Done(reply));
+        }
+        Some(_) => {
             return dispatch_mirror(
                 shared, key, owned, argv, origin, proto, id, db, conn_ns, pending,
             );
