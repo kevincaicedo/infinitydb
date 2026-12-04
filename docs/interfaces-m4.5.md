@@ -14,7 +14,7 @@ Status column tracks arrival.
 | Index catalog persistence (namespace-catalog payload **v3**; v2 byte-identical while pristine) | `inf-store` (encoding) / `inf-server` (swap) | implemented (M4.5-S03, ADR-0216 D11 — index records + never-regressing id/generation counters ride the `META` swap; `fuzz_catalog` in the same PR) |
 | Declaration lifecycle {declared → backfilling → ready → dropping} + fleet-readiness aggregation | `inf-store` / `inf-server::control` | implemented (M4.5-S03, ADR-0075 D3–D5 — explicit invalid-transition rejection; `IndexBoard` per-cell × per-slot ready generations; catalog `ready` ⟺ every cell reports the exact generation) |
 | Cursor/compile binding gate `{ns, index id, generation}` | `inf-store` | implemented (M4.5-S03, ADR-0216 D13 — `IndexRegistry::validate_binding`, typed `{UnknownIndex, StaleGeneration, NotReady}`; S09/S11 consult it) |
-| At-mutation maintenance hook (a bracket around each indexed write — pre-image evaluation and node reservation before the mutation applies, post-image diff and tree ops after its effect stages, ADR-0072 D3 — plus the record-death removal sites) | `inf-store`/`inf-server` | implemented (M4.5-S04; mechanics ADR-0139 — alias-group identity, coverage by entry point and full key, bounded enumeration; attach-block custody, the keyed-hash pk ref (`KeyHasher`, ADR-0094 — `hash64(key)` before 2026-08-28), the numbered-db funnel bracket, death hook + truncate + replay arm) |
+| At-mutation maintenance hook (a bracket around each indexed write — pre-image evaluation at its begin, each document funnel's admit of its post-image with the trees' reservation before the record changes, the diff applied from that capacity at its commit, ADR-0072 D3, ADR-0139 D5 — plus the record-death and overwrite removal sites) | `inf-store`/`inf-server` | implemented (M4.5-S04; mechanics ADR-0139 — alias-group identity, coverage by entry point and full key, bounded enumeration; attach-block custody, the keyed-hash pk ref (`KeyHasher`, ADR-0094 — `hash64(key)` before 2026-08-28), the numbered-db funnel bracket, death hook + truncate + replay arm, the funnels' admit) |
 | Backfill state machine (MAINTAIN slices, resumable watermark) | `inf-store` | implemented (M4.5-S05, ADR-0216 D7, D14–D17 — store-resident walk, volatile resume-only watermark (crash ⇒ restart), per-index jobs, slot = id-rank, MAINTAIN-edge catalog flip) |
 | Index checkpoint sidecar v1 (`.ick` v2 tag 0x06) | `inf-log` | implemented (M4.5-S06, ADR-0078; tag 0x06 on `.ick` v2, framed `{tag, body_len, entry_count}` before the footer like every section, CRCs in the footer's digest chain, outside the per-namespace entry counts, one namespace per section, each body bound to `{index id, generation}` and the key-encoding version, ADR-0073 — 36-byte self-describing body meta `{ns, index id, generation, key-encoding version, key scheme, flags, entries_before, total_entries}` + strictly-ascending `(typed key bytes, entry_ref)` pairs, FINAL-closed streams; the only *soft* body class: damage rebuilds one projection, never refuses a boot) |
 | Access-program form v1 | `inf-query` | implemented (M4.5-S09, ADR-0080 — `access::AccessProgram`: one access step + residual + page spec, serialized/versioned, `from_bytes` trust boundary; EXPLAIN rendering golden-pinned) |
@@ -157,10 +157,25 @@ Status column tracks arrival.
   (`begin`) sets the store's open mark, notes the write set once (hash
   **and** key bytes), sets the participating set whole before evaluating
   anything (D12), evaluates each key's physical pre-image, reserves the
-  `new` side of scratch at `|old|`, checks tree headroom and returns an
-  `IndexBracket` token (`#[must_use]`, neither `Copy` nor `Clone`). The
-  commit-half takes the token, evaluates the post-image of the keys the
-  begin noted, diffs and applies. **A bracket ends only in its commit-half
+  `new` side of scratch at `|old|` and returns an `IndexBracket` token
+  (`#[must_use]`, neither `Copy` nor `Clone`). **Each document funnel
+  admits its key before it writes** (ADR-0139 D5): the record write takes
+  an `IdxAdmit` by value, built only by the open bracket, so a document
+  write that no open bracket noted is refused `NoBracket` before anything
+  is evaluated. `prospect` (`json_write_value`) evaluates the post-image,
+  checks the flood bound and reserves its trees' need
+  (`Reservation::need`; a write that inserts nothing reserves nothing);
+  `admit_in_place` stages a one-location patch, or declines at the entry
+  cap to the general lane; `admit_move` (`RENAME`) stages the source's
+  image under the target's ref; `unchanged` (`EXPIRE`, `PERSIST`) and
+  `unindexed` (a store with no live index) reserve nothing. The record
+  write publishes its admit; a stage whose record was not written is
+  dropped at the commit-half and its reservation returned. The
+  commit-half takes the token, diffs each published stage, and each noted
+  key no funnel admitted (`SET`, `DEL`) against its record, and applies
+  from the capacity the admits reserved: after publication the trees call
+  no allocator, and each pool keeps at most one spare chunk.
+  **A bracket ends only in its commit-half
   — there is no abort**; the `COPY` mini-brackets commit on every
   outcome. The token is affine, so `exit`, run on every path out of the
   span, finds a mark no commit cleared: that bracket is lost
@@ -213,13 +228,16 @@ Status column tracks arrival.
   capacity in use` and `ERR index limit reached`. `EntryFlood` covers the
   entry cap, the match cap and `BRACKET_KEY_BYTES_MAX` (32 MiB of encoded
   keys per phase). Every bracket and death-hook scratch growth is
-  `try_reserve`. Post-half failures — a flooding or growing post-image,
-  `AliasWalk::Over`, the planted `idx_apply_trip` — set the cell-local
+  `try_reserve`. A post-image over a cap, or a need the trees cannot
+  reserve, is refused at its admit with nothing changed, so no live command
+  degrades an index; replay never refuses, and a record that would be
+  refused applies and degrades every live index (D7). Commit-half failures
+  — `AliasWalk::Over`, the planted `idx_apply_trip` — set the cell-local
   `degraded` serving veto on **every** participating index
   (`Keyspace::idx_degraded` — S09/S11 must consult it beside
   `validate_binding`); a death hook that cannot evaluate or grow degrades
-  the index. Rebuild clears the veto. The pre-apply refusal of a
-  post-image is ADR-0139 D5, not built.
+  the index. Rebuild clears the veto. A draw past its admit's reservation
+  is counted (`idx_reserve_short`) and reads 0.
 - **Replay arm:** `Keyspace::idx_set_replay_maintenance(ns,
   Option<MaintMode>)` — `None` at boot (the no-sidecar path rebuilds via
   S05); S06's sidecar load arms `CatchUp`. Same code path as live,
@@ -230,8 +248,10 @@ Status column tracks arrival.
   prunes, degraded trips, `alias_kept`, `alias_held_marks` — the held
   marking's work, ≤ the entries the removals evaluated) plus the
   store-scoped
-  `alias_groups`, `cover_alias`, `alias_walk_over`,
-  `alias_walk_groups_max` (a maximum), `gate_forget`, `prune_void`, via
+  `alias_groups`, `cover_alias`, `cover_overwrite`, `alias_walk_over`,
+  `alias_walk_groups_max` (a maximum), `gate_forget`, `prune_void`,
+  `bracket_lost`, `window_refused`, `admit_calls`, `staged_at_close`,
+  `stages_discarded`, `reserve_chunks`, `reserve_refused`, via
   `Keyspace::idx_counters[_total]`; `INFO stats` renders the fold as
   `idx_*`; `INF.IDX LIST` (S10) renders per-index detail.
 
