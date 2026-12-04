@@ -121,8 +121,9 @@ type Plane = ServerPlane<NoopObserver, StdSegmentFs>;
 pub struct Reached {
     /// The highest pair reading of each schedule, in bytes.
     pub pair_peak: [u64; 4],
-    /// Steps a pair's FIFO held a waiter.
-    pub fifo_waits: u64,
+    /// Steps a pair's FIFO held a waiter, each schedule's: the flood's is where its waiters' head
+    /// is woken, the reading the wake plant takes away.
+    pub fifo_waits: [u64; 4],
     /// The highest queue high water of any cell.
     pub queue_peak: u64,
     /// Lowerings sent while a pair held or waited on frames: the flood's and the publish's.
@@ -421,7 +422,7 @@ impl Run {
                 let (bytes, waiters) = cell.plane.pair_bytes_for_sim(CellId(peer));
                 let peak = &mut self.reached.pair_peak[self.schedule];
                 *peak = (*peak).max(bytes);
-                self.reached.fifo_waits += u64::from(waiters > 0);
+                self.reached.fifo_waits[self.schedule] += u64::from(waiters > 0);
                 if bytes > PAIR_BYTES_BOUND && !self.pair_red {
                     self.pair_red = true;
                     self.violations.push(format!(
@@ -778,7 +779,7 @@ impl Run {
         let grant = reached.later_behind_waiter == [true; 2] && reached.grant_replied;
         for (clause, engaged) in [
             ("pair-at-two-frames", reached.pair_peak[0] >= TWO_VALUES),
-            ("fifo-waiter", reached.fifo_waits > 0),
+            ("fifo-waiter", reached.fifo_waits[0] > 0),
             ("queue-past-mark", reached.queue_peak >= mark),
             ("lowered-under-parked-flood", reached.lowered_parked[0]),
             ("program-frame-on-pair", reached.pair_peak[1] >= VALUE_MAX as u64),

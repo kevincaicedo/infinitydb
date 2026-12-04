@@ -403,7 +403,7 @@ fn main() {
             let reached = &report.reached;
             println!(
                 "inf-sim: scenario m45-request-bytes seed {seed:#x}: pair peaks {:?} B, \
-                 fifo waits {}, queue peak {} B, lowered under parked {:?}, origin lowered {}, \
+                 fifo waits {:?}, queue peak {} B, lowered under parked {:?}, origin lowered {}, \
                  held at two values {}, later behind waiter {:?}, grant replied {}, schedule \
                  steps {:?}, legs refused {}, {} steps, hash {:#018x}",
                 reached.pair_peak,
