@@ -41,6 +41,9 @@ check:
     # silences a lint of the ADR only as a reasoned allow of one of that
     # lint's classes, the ADR-0143 exemptions are frozen, and the probe's
     # plants draw their lint.
+    # ADR-0143 D8, A1.4: no list, predicate, forest arm or name compare by a
+    # command's identity grows outside the row: the legacy sites are a baseline
+    # that only shrinks, and the command table's types have none.
     # ADR-0165 D2: every saturating_/wrapping_ call in a deny-arith scope is a
     # counted row of docs/arith-spellings.tsv, reviewed against D1's rows.
     # ADR-0121: every `src/lib.rs`, `src/main.rs` and `src/bin/*.rs` root of
@@ -65,7 +68,7 @@ check:
     # run-alone or long test has its nextest override, CI installs the nextest
     # the config requires, and no test file reads free space or leaves a
     # tiered namespace's stall bound unstated.
-    ./scripts/check-stage.sh check-doc-artifacts.sh check-dep-dag.sh check-cell-denylist.sh check-fault-points.sh check-fsync-fail-stop.sh check-panic-policy.sh check-reply-outcome.sh check-node-spawn.sh check-refusal-text.sh check-raw-tier.sh check-release-asserts.sh check-safety-inventory.sh check-file-length.sh check-line-width.sh check-lint-ratchet.sh check-lint-scopes.sh check-arith-spellings.sh check-unsafe-roots.sh check-shipping-features.sh check-fuzz-targets.sh check-clock-ban.sh check-waker-atomics.sh check-nextest-config.sh
+    ./scripts/check-stage.sh check-doc-artifacts.sh check-dep-dag.sh check-cell-denylist.sh check-fault-points.sh check-fsync-fail-stop.sh check-panic-policy.sh check-reply-outcome.sh check-node-spawn.sh check-refusal-text.sh check-raw-tier.sh check-release-asserts.sh check-safety-inventory.sh check-file-length.sh check-line-width.sh check-lint-ratchet.sh check-lint-scopes.sh check-arith-spellings.sh check-command-predicates.sh check-unsafe-roots.sh check-shipping-features.sh check-fuzz-targets.sh check-clock-ban.sh check-waker-atomics.sh check-nextest-config.sh
     cargo clippy --workspace --all-targets -- -D warnings
     # ADR-0164: the document gates of the combined checkout; a standalone
     # checkout prints the skip. They run after clippy, so a compile or lint

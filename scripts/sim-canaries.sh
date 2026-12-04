@@ -1262,6 +1262,21 @@ ordered_rows=(
   # linked sync and a write-through write, each whole until the hold lifts. Planted,
   # hold_barriers keeps standalone syncs alone, and the frame barriers complete while held.
   "inf_canary_barrier_hold_standalone_only crate-test inf-sim test:disk a_barrier_hold_keeps_every_barrier_until_it_lifts barrier-completed-while-held"
+  # A table command's form and its refusals (ADR-0143 A2.2), judged by P1 against a literal
+  # model. Each witness names every shape and cell that differs, so another red is no catch.
+  # Planted, the INTERNAL fence is judged after the form: a client that asks an INTERNAL row
+  # with no base reads the row's own error, so it learns that the row exists.
+  "inf_canary_base_fence_after_form crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [Subs/Fenced]:"
+  # Planted, a name is compared with bit 5 of every byte cleared: 0x0D names a `-`.
+  "inf_canary_base_fold_bit5 crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [Subs/NamesNone SubsOrOther/NamesNone]:"
+  # Planted, a word is compared without its last byte, at the name's length.
+  "inf_canary_base_last_byte_ignored crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [Subs/NamesNone SubsOrOther/NamesNone]:"
+  # Planted, a sub-row that refuses the argc gives its base: a bare `EXPLAIN` is a statement.
+  "inf_canary_base_on_sub_arity crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [SubsOrOther/Named]:"
+  # Planted, a row with a base for any other word refuses a word that names no sub-row.
+  "inf_canary_base_other_refused crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [SubsOrOther/NamesNone]:"
+  # Planted, a longer word is compared over the name's length alone, so it names the sub-row.
+  "inf_canary_base_prefix_names crate-test inf-wire lib resolve_answers_as_the_model_over_every_shape_origin_argc_and_word P1 differs at [Subs/NamesNone SubsOrOther/NamesNone]:"
   # ADR-0148 D4: every payload of the reservation is reserved fallibly.
   # Planted, the receipts are made by an infallible `collect`, and the child
   # whose receipts' allocation is refused dies by SIGABRT.
@@ -1468,6 +1483,10 @@ ordered_rows=(
   # An `always` write whose verdict is an error reply leaves at once, not gated (ADR-0177 D6).
   # Planted, the error waits as a verdict for the next record's `seq`, and so for the hold.
   "inf_canary_error_reply_gated m0-capacity error-held --close-leg gated-error"
+  # The guard halves held to the registry's lanes (ADR-0143 A1.3): P2, every registry form at
+  # three arity points, every built state, every lane. Planted, the owner's half reads no
+  # dropped namespace, and a form a registry lane refuses there runs.
+  "inf_canary_exec_guard_skip crate-test inf-server lib the_guard_halves_answer_as_the_old_lanes P2 differs outside KNOWN:"
   # The executor's drop drops every live future in place and resumes past one whose drop
   # unwinds, then closes, frees and releases as it would have. Planted, the drop stops at that
   # future, and the slabs are freed under the live futures after it.
@@ -1753,6 +1772,9 @@ ordered_rows=(
   # Each cell of a durable node recovers over a ring that holds the data directory (ADR-0222
   # D3). Planted, the node's third ring registers nothing and is still given a pin.
   "inf_canary_one_cell_unpinned crate-test infinityd test:owner_hold every_ring_of_a_node_holds_its_data_directory every ring of the node holds its directory"
+  # The same product. Planted, the origin's half checks the unavailable namespace before the
+  # loading node: a loading node with an unavailable default answers -LOADING on the client lanes.
+  "inf_canary_origin_guard_order crate-test inf-server lib the_guard_halves_answer_as_the_old_lanes P2 differs outside KNOWN:"
   # The owner pump is one task of its cell, made at plane start before the cell serves; its
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and
   # the class refuses it there.

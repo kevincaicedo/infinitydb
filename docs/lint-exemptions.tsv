@@ -1,8 +1,10 @@
 # ADR-0144 D1: the frozen `ADR-0143:` wildcard exemptions over CommandId.
-# Owner: ARCH-W1.1 (ADR-0143 build); expiry: its Done. The table only shrinks
+# Owner: the registry's migration to the command table (ADR-0143 A1.1 stage 2, A1.5);
+# expiry: its completion, an event with no date. The table only shrinks
 # (scripts/check-lint-scopes.sh). file<TAB>fn<TAB>column
 # column: the label after `ADR-0143: column` in the allow's reason (the two must agree).
-# `effect_bytes` and `json_path` are not columns of ADR-0143's row schema.
+# `effect_bytes` and `json_path` are columns of ADR-0143's frozen row schema (A1.2),
+# built at the migration.
 crates/inf-server/src/exec.rs	execute	handler
 crates/inf-server/src/exec.rs	inf_move_snapshot	handler
 crates/inf-server/src/json.rs	execute_json	handler

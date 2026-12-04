@@ -17,6 +17,18 @@ type ArmedDbBracket<'a> = (NsId, Vec<&'a [u8]>, Option<inf_doc::PathProgram>);
 type ArmedNsBracket<'a> = (Vec<&'a [u8]>, Option<inf_doc::PathProgram>);
 
 impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
+    /// The command table's index the fork resolves a registry miss with: a
+    /// test's fixtures under `cfg(test)`, else the shipped static.
+    #[cfg(test)]
+    pub(super) fn table_index(&self) -> &'static inf_wire::TableIndex {
+        self.table.get()
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn table_index(&self) -> &'static inf_wire::TableIndex {
+        &inf_wire::TABLE
+    }
+
     /// Retires an adopt ack (ADR-0128): `true` when `token` was one of
     /// this cell's hand-offs — its credit came back with the drain and
     /// no gate waits on it.

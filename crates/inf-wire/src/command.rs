@@ -18,6 +18,8 @@
 
 use crate::parser::ArgvRef;
 
+pub(crate) mod table;
+
 /// Every command in the M0+M1 surface (milestones M0-S15, M1-E1).
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
@@ -148,6 +150,7 @@ pub enum CommandId {
 pub struct CmdFlags(u8);
 
 impl CmdFlags {
+    pub const NONE: CmdFlags = CmdFlags(0);
     pub const READONLY: CmdFlags = CmdFlags(1);
     pub const WRITE: CmdFlags = CmdFlags(1 << 1);
     pub const ADMIN: CmdFlags = CmdFlags(1 << 2);
@@ -255,9 +258,11 @@ const fn cmd(
     CommandMeta { id, name, arity, flags, keys }
 }
 
-/// The registry. M1+ append here (and only here) — the hash table below is
-/// derived mechanically at compile time.
-pub static COMMANDS: [CommandMeta; 91] = [
+/// The legacy registry, closed at [`LEGACY_ROWS`] rows: a new command is a
+/// row of the command table ([`table`]), which the old dispatch lanes cannot
+/// name (ADR-0143 A1.5). The hash table below is derived mechanically at
+/// compile time.
+pub static COMMANDS: [CommandMeta; LEGACY_ROWS] = [
     cmd(CommandId::Ping, "PING", -1, CmdFlags::FAST, KeySpec::NONE),
     cmd(CommandId::Echo, "ECHO", 2, LOADING_FAST, KeySpec::NONE),
     cmd(CommandId::Hello, "HELLO", -1, LOADING_FAST, KeySpec::NONE),
@@ -377,6 +382,17 @@ pub static COMMANDS: [CommandMeta; 91] = [
     cmd(CommandId::JsonDebug, "JSON.DEBUG", 3, RO_FAST, KeySpec::SECOND),
 ];
 
+/// Rows of the legacy registry, closed until its commands move to the
+/// command table (ADR-0143 A1.5). A row more fails the build.
+const LEGACY_ROWS: usize = 91;
+
+const _: () = check_legacy_rows(&COMMANDS);
+
+/// Refuses a legacy registry of any length but the one it closed at.
+pub const fn check_legacy_rows(rows: &[CommandMeta]) {
+    assert!(rows.len() == LEGACY_ROWS, "the legacy registry is closed at its row count");
+}
+
 // ---- Compile-time perfect hash ---------------------------------------------
 
 const BUCKET_BITS: u32 = 9;
@@ -446,23 +462,40 @@ const fn pack_folded(name: &[u8]) -> [u64; 2] {
 
 #[inline(always)]
 const fn hash_words(words: [u64; 2]) -> usize {
-    ((words[0].wrapping_mul(HASH_MULTIPLIER_LO) ^ words[1].wrapping_mul(HASH_MULTIPLIER_HI))
-        >> (64 - BUCKET_BITS)) as usize
+    bucket_of(words, BUCKET_BITS)
 }
 
-/// One bucket of the table: a registry name's raw words, its care mask and
+/// The bucket of a name's hash words in a table of `2^bits` buckets, `bits`
+/// in 1 to 63. Both registries' tables reach the hash through it.
+#[inline(always)]
+const fn bucket_of(words: [u64; 2], bits: u32) -> usize {
+    ((words[0].wrapping_mul(HASH_MULTIPLIER_LO) ^ words[1].wrapping_mul(HASH_MULTIPLIER_HI))
+        >> (64 - bits)) as usize
+}
+
+/// One bucket of a table: a registry name's raw words, its care mask and
 /// its length, precomputed so the verify reads the probed entry alone, and
 /// its row. An empty bucket has length 0, which no probed input has, and
 /// no row.
-#[derive(Clone, Copy)]
-struct Bucket {
+#[derive(Debug)]
+struct Bucket<R: 'static> {
     name: [u64; 2],
     care: [u64; 2],
     len: u8,
-    row: Option<&'static CommandMeta>,
+    row: Option<&'static R>,
 }
 
-impl Bucket {
+impl<R> Bucket<R> {
+    const EMPTY: Bucket<R> = Bucket { name: [0; 2], care: [0; 2], len: 0, row: None };
+
+    /// The bucket of `name`, which a registry names `row`.
+    const fn of(name: &[u8], row: &'static R) -> Bucket<R> {
+        assert!(name.len() <= MAX_NAME_LEN, "command name exceeds MAX_NAME_LEN");
+        // Exact: the assert above bounds the length by MAX_NAME_LEN.
+        let len = name.len() as u8;
+        Bucket { name: pack_raw(name), care: care_mask(name), len, row: Some(row) }
+    }
+
     /// The verify: `Some(row)` exactly when the input of `len` bytes, whose
     /// zero-padded little-endian words are `raw`, is this bucket's name in
     /// some letter case. The length first, then the bytes: where the name
@@ -470,7 +503,7 @@ impl Bucket {
     /// alone; every other byte, the zero padding included, must be equal.
     /// An empty bucket has length 0, which no probed input has.
     #[inline(always)]
-    fn resolve(&self, raw: [u64; 2], len: usize) -> Option<&'static CommandMeta> {
+    fn resolve(&self, raw: [u64; 2], len: usize) -> Option<&'static R> {
         let differ =
             ((raw[0] ^ self.name[0]) & self.care[0]) | ((raw[1] ^ self.name[1]) & self.care[1]);
         if len != usize::from(self.len) || differ != 0 {
@@ -481,24 +514,17 @@ impl Bucket {
 }
 
 /// `bucket → Bucket`, built at compile time. Collisions fail the build.
-static TABLE: [Bucket; BUCKETS] = build_table();
+static TABLE: [Bucket<CommandMeta>; BUCKETS] = build_table();
 
-const fn build_table() -> [Bucket; BUCKETS] {
-    const EMPTY: Bucket = Bucket { name: [0; 2], care: [0; 2], len: 0, row: None };
-    let mut table = [EMPTY; BUCKETS];
+const fn build_table() -> [Bucket<CommandMeta>; BUCKETS] {
+    let mut table = [const { Bucket::EMPTY }; BUCKETS];
     let mut i = 0;
     while i < COMMANDS.len() {
         let name = COMMANDS[i].name.as_bytes();
-        assert!(name.len() <= MAX_NAME_LEN, "command name exceeds MAX_NAME_LEN");
+        let entry = Bucket::of(name, &COMMANDS[i]);
         let bucket = hash_words(pack_folded(name));
         assert!(table[bucket].row.is_none(), "perfect-hash collision — re-search the multipliers");
-        table[bucket] = Bucket {
-            name: pack_raw(name),
-            care: care_mask(name),
-            // Exact: the assert above bounds the length by MAX_NAME_LEN.
-            len: name.len() as u8,
-            row: Some(&COMMANDS[i]),
-        };
+        table[bucket] = entry;
         i += 1;
     }
     table

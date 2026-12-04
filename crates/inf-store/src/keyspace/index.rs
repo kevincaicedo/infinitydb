@@ -437,22 +437,23 @@ mod tests {
 
     type Site = fn(&mut Keyspace, NsId);
 
-    /// The sites that put an empty tree in an index's place; FLUSHDB and
-    /// FLUSHALL replace the record table too.
-    const SITES: [(&str, Site); 6] = [
-        ("FLUSHDB", |ks, ns| ks.flush_ns(ns, Nanos(0))),
-        ("FLUSHALL", |ks, _| ks.flush_all(Nanos(0))),
-        ("a rebuild", |ks, _| {
+    /// The sites that put an empty tree in an index's place, each with whether
+    /// it touches every namespace: FLUSHDB and FLUSHALL replace the record
+    /// table of any namespace too; the others touch the index `ID` in `DB`.
+    const SITES: [(&str, bool, Site); 6] = [
+        ("FLUSHDB", true, |ks, ns| ks.flush_ns(ns, Nanos(0))),
+        ("FLUSHALL", true, |ks, _| ks.flush_all(Nanos(0))),
+        ("a rebuild", false, |ks, _| {
             let generation = ks.idx_registry().get_by_id(ID).expect("declared").generation;
             ks.idx_rebuild(ID, generation + 1).expect("ready");
             ks.indexes.set_catalog_state(ID, IndexState::Ready).expect("backfilling");
         }),
-        ("a sidecar's discard", |ks, ns| ks.idx_sidecar_reset(ns, ID)),
-        ("a boot veto's discharge", |ks, ns| {
+        ("a sidecar's discard", false, |ks, ns| ks.idx_sidecar_reset(ns, ID)),
+        ("a boot veto's discharge", false, |ks, ns| {
             ks.existing_store_mut(ns).expect("a store").idx.degrade_all_live();
             assert!(ks.idx_sidecar_discharge_veto(ns, ID), "the veto was set");
         }),
-        ("a catalog seed", |ks, _| {
+        ("a catalog seed", false, |ks, _| {
             let census = CapCensus::new(inf_foundation::CellId(0)).0;
             // The export carries no index section: the registry's own
             // records are the catalog's here, as the writer's book would be.
@@ -469,7 +470,7 @@ mod tests {
     #[test]
     fn a_hint_is_void_across_each_site_that_empties_a_tree() {
         let census = CapCensus::new(inf_foundation::CellId(0)).0;
-        for (site, empty) in SITES {
+        for (site, _, empty) in SITES {
             for ns in [DB, CACHE] {
                 let mut ks = Keyspace::new(StoreConfig::default());
                 ks.ns_create(ns_spec(16, b"cache", NsMode::Memory), &census).expect("create");
@@ -525,10 +526,9 @@ mod tests {
         for (at, instance) in held.iter().enumerate() {
             assert!(!held[..at].contains(instance), "two instances share {instance:?}");
         }
-        for (site, empty) in SITES {
+        for (site, every_ns, empty) in SITES {
             for ns in [NsId(0), NsId(16), NsId(17)] {
-                let touches = ns == DB || ["FLUSHDB", "FLUSHALL"].contains(&site);
-                if !touches {
+                if ns != DB && !every_ns {
                     continue;
                 }
                 empty(&mut ks, ns);

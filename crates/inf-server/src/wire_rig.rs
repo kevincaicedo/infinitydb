@@ -192,7 +192,21 @@ pub(super) struct RigCell {
 pub(super) struct Rig {
     pub(super) cells: Vec<RigCell>,
     pub(super) clock: Rc<VirtualClock>,
+    /// The node's detached control plane, when one is wired: its catalog
+    /// writer answers on an in-memory file system after every round.
+    control: Option<RigControl>,
 }
+
+struct RigControl {
+    inbox: crate::control::ControlInbox,
+    fs: inf_log::fs::mem::MemFs,
+    /// The tier-file transport the boot built, held unstepped: no rig
+    /// namespace is tiered.
+    _tier: Box<dyn std::any::Any>,
+}
+
+/// Where the rig's catalog writer keeps `META`, in its in-memory file system.
+const CATALOG_DIR: &str = "/rig-catalog";
 
 impl Rig {
     /// Every cell built and run until its listener is armed.
@@ -204,6 +218,26 @@ impl Rig {
     /// uncataloged at boot.
     pub(super) fn with_namespaces(cells: u16, namespaces: &[inf_store::NsSpec]) -> Rig {
         Rig::with_config(cells, namespaces, LoopConfig::default(), None)
+    }
+
+    /// [`with_namespaces`](Self::with_namespaces) with a detached control
+    /// plane wired to every cell, as `infinityd` wires its thread's: the
+    /// node serves namespace DDL, its writer's inbox drained after each
+    /// round. The cells stay memory-only.
+    pub(super) fn with_control(cells: u16, namespaces: &[inf_store::NsSpec]) -> Rig {
+        let mut rig = Rig::with_namespaces(cells, namespaces);
+        let count = inf_foundation::CellCount::new(cells).expect("a cell count");
+        let (control, inbox, issuers, tier) =
+            crate::control::ControlHandle::detached::<StdSegmentFs>(count, 0)
+                .expect("an empty catalog boots");
+        for (cell, issuer) in rig.cells.iter_mut().zip(issuers.cells) {
+            cell.plane.set_control(Arc::clone(&control), issuer).expect("the cell's own issuer");
+        }
+        let fs = inf_log::fs::mem::MemFs::new();
+        fs.create_dir_all(std::path::Path::new(CATALOG_DIR)).expect("the catalog's directory");
+        rig.control = Some(RigControl { inbox, fs, _tier: Box::new(tier) });
+        rig.rounds(2);
+        rig
     }
 
     /// [`new`](Self::new) with the node's boot capacity `maxclients`, as `infinityd
@@ -273,7 +307,7 @@ impl Rig {
             );
             RigCell { reactor, plane, frozen: false }
         });
-        let mut rig = Rig { cells: built.collect(), clock };
+        let mut rig = Rig { cells: built.collect(), clock, control: None };
         rig.rounds(2);
         rig
     }
@@ -283,6 +317,10 @@ impl Rig {
         for _ in 0..rounds {
             for cell in self.cells.iter_mut().filter(|cell| !cell.frozen) {
                 cell.reactor.run_iteration(&mut cell.plane).expect("the script never fails");
+            }
+            if let Some(control) = &mut self.control {
+                let dir = std::path::Path::new(CATALOG_DIR);
+                control.inbox.drain(&control.fs, dir).expect("the catalog writer's swap");
             }
         }
     }
