@@ -363,6 +363,20 @@ pub const FABRIC_CREDITS_PER_PEER: u32 = 1024;
 /// one refuses its assembly.
 pub const FABRIC_CREDITS_PER_PEER_MAX: u32 = 1_536;
 
+/// Command bytes a connection's queue holds before its receive disarms
+/// (ADR-0212 D7), beside the count's high water: the bytes of the commands
+/// PARSE queued and of the one its pump holds until it executes or stages
+/// its last op. Unit: flat command bytes per connection. Owner: the
+/// connection's `QueueBytes`. Crossing: the receive disarms, TCP pushes
+/// back, and the queue holds at most this plus one frame the parser
+/// completed.
+pub const CONN_QUEUE_BYTES_HIGH_WATER: u64 = 1 << 20;
+
+/// The queue's bytes at or under which a disarmed receive re-arms, the
+/// count being at or under its own low water too (ADR-0212 D7). Unit, owner
+/// and crossing: as [`CONN_QUEUE_BYTES_HIGH_WATER`].
+pub const CONN_QUEUE_BYTES_LOW_WATER: u64 = 64 << 10;
+
 /// Bytes one entry of a per-origin deque takes at most (ADR-0177 D6): the
 /// request or reply bytes sit behind one pointer, so `d` entries of a peer
 /// fit one deque's backing at the ceiling of credits. Unit: bytes per

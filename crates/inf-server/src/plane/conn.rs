@@ -737,7 +737,8 @@ impl Conn {
     }
 
     /// Queues the commands one buffer deferred. An active slot whose queue
-    /// reached the high water disarms its receive: returns the descriptor
+    /// reached either high water, its count's or its bytes' (ADR-0212 D7),
+    /// disarms its receive: returns the descriptor
     /// whose `RecvDisarm` goes out. No other state holds a receive to
     /// disarm, so a `Peer` parser's queue grows only by the bytes read
     /// before its end.
@@ -745,7 +746,7 @@ impl Conn {
         self.queue.extend(deferred);
         match self.slot.parts() {
             SlotMut::Active { link, recv, .. }
-                if *recv == RecvArm::Armed && self.queue.len() >= PENDING_HIGH_WATER =>
+                if *recv == RecvArm::Armed && self.queue.at_high_water() =>
             {
                 *recv = RecvArm::Disarmed;
                 Some(link.fd)
@@ -755,6 +756,27 @@ impl Conn {
             | SlotMut::Ended { .. }
             | SlotMut::Closing { .. }
             | SlotMut::Draining { .. } => None,
+        }
+    }
+
+    /// A held command's bytes leave the queue's account (ADR-0212 D7); a
+    /// disarmed receive whose queue is now at both low waters re-arms at
+    /// RESPOND. The command returns for recycling.
+    pub(super) fn release_held(&mut self, held: HeldCmd) -> OwnedCmd {
+        let cmd = self.queue.release(held);
+        self.rearm_if_low();
+        cmd
+    }
+
+    /// A disarmed receive whose queue is at both low waters is due to
+    /// re-arm; RESPOND pushes it.
+    pub(super) fn rearm_if_low(&mut self) {
+        let low = self.queue.at_low_water();
+        if let SlotMut::Active { recv, .. } = self.slot.parts()
+            && *recv == RecvArm::Disarmed
+            && low
+        {
+            *recv = RecvArm::RearmDue;
         }
     }
 

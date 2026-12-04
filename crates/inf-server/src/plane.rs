@@ -361,22 +361,105 @@ impl Queued {
     }
 }
 
-/// A connection's queue, oldest entry first.
+/// A connection's queue, oldest entry first, with its byte account.
 #[allow(clippy::disallowed_types, reason = "container: A")]
 #[derive(Default)]
 pub(super) struct ConnQueue {
     entries: VecDeque<Queued>,
+    bytes: QueueBytes,
+}
+
+/// A connection's queue account (ADR-0212 D7): the flat bytes of the
+/// commands PARSE queued, and of the one its pump took and holds until it
+/// executes it or stages its last op. Its two marks arm the receive beside
+/// the count's: at `CONN_QUEUE_BYTES_HIGH_WATER` it disarms, and it re-arms
+/// at or under `CONN_QUEUE_BYTES_LOW_WATER`. A queued reply is no command
+/// and takes no charge here.
+#[derive(Default)]
+struct QueueBytes {
+    bytes: u64,
+}
+
+/// An entry the pump took from its queue: a command it holds, or a reply.
+enum Taken {
+    Command(HeldCmd),
+    Reply(OwnedReply),
+}
+
+/// A command its pump took from the queue: its flat bytes, its charge, stay
+/// in the queue's account until [`ConnQueue::release`] takes it back, once
+/// the pump executed it or staged its last op, and hands the command back
+/// for recycling. Built only by the queue's pop and neither `Copy` nor
+/// `Clone`, so its bytes leave the account once, and the charge is the
+/// command's own length, never a second word beside it.
+#[must_use = "a held command's bytes return to its queue's account"]
+struct HeldCmd {
+    cmd: OwnedCmd,
+}
+
+impl core::ops::Deref for HeldCmd {
+    type Target = OwnedCmd;
+
+    fn deref(&self) -> &OwnedCmd {
+        &self.cmd
+    }
 }
 
 impl ConnQueue {
+    /// Queues `entries`, each command charged its flat bytes.
     fn extend(&mut self, entries: Vec<Queued>) {
+        for entry in &entries {
+            if let Queued::Command(cmd) = entry {
+                self.bytes.bytes += cmd.len_bytes();
+            }
+        }
         self.entries.extend(entries);
     }
 
-    fn pop_front(&mut self) -> Option<Queued> {
-        self.entries.pop_front()
+    /// The oldest entry; a command comes held, its bytes still in the
+    /// account while the pump holds it.
+    fn pop_front(&mut self) -> Option<Taken> {
+        Some(match self.entries.pop_front()? {
+            Queued::Command(cmd) => {
+                // Canary: a command the pump takes leaves the account at
+                // once, so the receive re-arms while the pump holds it.
+                if cfg!(inf_canary_queue_held_uncharged) {
+                    self.bytes.bytes -= cmd.len_bytes();
+                }
+                Taken::Command(HeldCmd { cmd })
+            }
+            Queued::Reply(reply) => Taken::Reply(reply),
+        })
     }
 
+    /// A held command's bytes leave the account, the pump having executed
+    /// it or staged its last op; the command returns for recycling.
+    fn release(&mut self, held: HeldCmd) -> OwnedCmd {
+        let bytes = if cfg!(inf_canary_queue_held_uncharged) { 0 } else { held.cmd.len_bytes() };
+        debug_assert!(self.bytes.bytes >= bytes, "a queue releases what it charged");
+        self.bytes.bytes -= bytes;
+        held.cmd
+    }
+
+    /// The account's bytes: queued commands and the one the pump holds.
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes.bytes
+    }
+
+    /// Whether a receive disarms: the count's high water or the bytes'.
+    fn at_high_water(&self) -> bool {
+        self.entries.len() >= PENDING_HIGH_WATER
+            || self.bytes.bytes >= crate::limits::CONN_QUEUE_BYTES_HIGH_WATER
+    }
+
+    /// Whether a disarmed receive re-arms: the count and the bytes each at
+    /// or under its low water.
+    fn at_low_water(&self) -> bool {
+        self.entries.len() <= PENDING_LOW_WATER
+            && self.bytes.bytes <= crate::limits::CONN_QUEUE_BYTES_LOW_WATER
+    }
+
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
     }
@@ -389,9 +472,51 @@ impl ConnQueue {
         self.entries.iter()
     }
 
-    /// Takes every entry out.
+    /// Takes every entry out, each command's bytes with it; a command the
+    /// pump holds stays charged until its release.
     fn drain(&mut self) -> impl Iterator<Item = Queued> {
+        for entry in &self.entries {
+            if let Queued::Command(cmd) = entry {
+                self.bytes.bytes -= cmd.len_bytes();
+            }
+        }
         self.entries.drain(..)
+    }
+}
+
+/// The queue's account (ADR-0212 D7): F1's queue oracle at its owner.
+#[cfg(test)]
+mod queue_bytes_tests {
+    use super::{ConnQueue, OwnedCmd, Queued};
+    use crate::limits::{CONN_QUEUE_BYTES_HIGH_WATER, CONN_QUEUE_BYTES_LOW_WATER};
+
+    fn command(bytes: usize) -> Queued {
+        Queued::Command(OwnedCmd::from_staged(vec![0; bytes]))
+    }
+
+    /// A command its pump took stays charged until its release (K29), a
+    /// drained command leaves with the drain, and the byte marks arm the
+    /// receive beside the count's.
+    #[test]
+    fn a_held_command_stays_charged_until_its_release() {
+        let mut queue = ConnQueue::default();
+        let half = usize::try_from(CONN_QUEUE_BYTES_HIGH_WATER / 2).expect("fits");
+        queue.extend(vec![command(half), command(half), command(8)]);
+        assert_eq!(queue.bytes(), CONN_QUEUE_BYTES_HIGH_WATER + 8);
+        assert!(queue.at_high_water(), "the bytes' high water disarms with three entries");
+        let Some(super::Taken::Command(held)) = queue.pop_front() else {
+            panic!("a held command");
+        };
+        assert_eq!(queue.bytes(), CONN_QUEUE_BYTES_HIGH_WATER + 8, "the held command left");
+        let drained = queue.drain().count();
+        assert_eq!(drained, 2);
+        assert_eq!(queue.bytes() as usize, half, "the held command stays charged");
+        assert!(!queue.at_low_water(), "a held command keeps the receive disarmed");
+        let _ = queue.release(held);
+        assert_eq!(queue.bytes(), 0);
+        assert!(queue.at_low_water());
+        queue.extend(vec![command(usize::try_from(CONN_QUEUE_BYTES_LOW_WATER).expect("fits"))]);
+        assert!(queue.at_low_water(), "the low water re-arms at its value");
     }
 }
 

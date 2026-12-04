@@ -1924,6 +1924,8 @@ ordered_rows=(
   "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point --sweep 32"
   "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"
   "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
+  # ADR-0212 D7 (K29): a command the pump holds leaves its queue's charge.
+  "inf_canary_queue_held_uncharged crate-test inf-server lib a_held_command_stays_charged_until_its_release the held command left"
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
   # behind the QUIT run.
   "inf_canary_quit_keeps_queue m0-capacity post-quit-ran --close-leg deferred-quit"

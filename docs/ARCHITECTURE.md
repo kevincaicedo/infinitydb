@@ -584,8 +584,10 @@ adds one operation per remote key when it is split across cells (at most
 1,023 under the parser's 1,024-argument cap), or one per other cell it
 reaches, so a connection has at most 31 operations in flight plus one
 command's: at most 1,054 on a node of up to 1,024 cells. If a connection
-has 1,024 commands queued, the cell disarms its receive, so TCP flow control
-pushes back on the client; receiving resumes when the queue drains to 64.
+has 1,024 commands queued, or 1 MiB of command bytes queued or held by its
+pump until it executes them or sends their last operation, the cell disarms
+its receive, so TCP flow control pushes back on the client; receiving resumes
+when the queue drains to 64 commands and 64 KiB.
 
 Besides remote keys, a few kinds of command always use the pump even when
 every key is local: commands on a named namespace (their acknowledgments may

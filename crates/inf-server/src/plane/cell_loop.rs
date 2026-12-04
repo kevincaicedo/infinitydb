@@ -217,6 +217,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             if let Some(fd) = conn.enqueue(deferred) {
                 cx.push(IoOp::RecvDisarm { fd });
             }
+            let node = &self.shared.node;
+            node.conn_queue_bytes_max.set(node.conn_queue_bytes_max.get().max(conn.queue.bytes()));
             // A command queued for a parked pump wakes it; the flag
             // clears in this step, and the pump reads its queue in the
             // poll the wake queues.

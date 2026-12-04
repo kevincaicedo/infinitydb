@@ -481,7 +481,9 @@ impl LegWindow for GatherLegs<'_> {
 
 /// What the pump found when it asked the connection for more work.
 pub(super) enum Popped {
-    Cmd(OwnedCmd),
+    /// A command, its bytes held in the queue's account until the pump
+    /// executed it or staged its last op (ADR-0212 D7).
+    Cmd(HeldCmd),
     /// A reply PARSE queued behind the replies owed before it: it takes
     /// its place in the window as one executed at dispatch.
     Reply(OwnedReply),
@@ -509,22 +511,16 @@ fn pop_or_quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let takes = shared.inbox_takes.get();
     let popped = shared.with_conn(key, |conn| {
         let next = conn.queue.pop_front();
-        let low = conn.queue.len() <= PENDING_LOW_WATER;
-        if let SlotMut::Active { recv, .. } = conn.slot_parts()
-            && *recv == RecvArm::Disarmed
-            && low
-        {
-            *recv = RecvArm::RearmDue;
-        }
+        conn.rearm_if_low();
         match next {
-            Some(Queued::Command(cmd)) => {
+            Some(Taken::Command(cmd)) => {
                 if let ConnSlot::Closing { .. } | ConnSlot::Draining { .. } = conn.slot() {
                     let node = &shared.node;
                     node.closed_queue_commands.set(node.closed_queue_commands.get() + 1);
                 }
                 Popped::Cmd(cmd)
             }
-            Some(Queued::Reply(reply)) => Popped::Reply(reply),
+            Some(Taken::Reply(reply)) => Popped::Reply(reply),
             None if pending_empty => quiesce(shared, key, conn, takes),
             None => Popped::Empty,
         }
@@ -843,8 +839,9 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) -> Option<SubNotes> {
     let shared = Rc::clone(shared);
     let mut pending: VecDeque<PendingReply<'_>> = VecDeque::new();
-    // A command held back by the conn-state barrier.
-    let mut held: Option<OwnedCmd> = None;
+    // A command held back by the conn-state barrier, its bytes still in the
+    // queue's account.
+    let mut held: Option<HeldCmd> = None;
     loop {
         // ---- dispatch: fill the window in pipeline order.
         while pending.len() < PENDING_REPLIES_MAX && units.free() > 0 {
@@ -894,10 +891,14 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             if !handled && !dispatch_one(&shared, units, key, &cmd, &mut pending).await {
                 return None; // the slot is vacant
             }
-            // The command's flat buffer recycles once dispatched (waiters
-            // own their inputs via `ApplyArgs`/reply slots — nothing
-            // borrows `cmd` past this point).
-            shared.recycle_cmd_buf(cmd.into_buf());
+            // Executed, or its last op staged: its bytes leave the queue's
+            // account (ADR-0212 D7), and a receive at both low waters
+            // re-arms. Its flat buffer then recycles (waiters own their
+            // inputs via `ApplyArgs`/reply slots — nothing borrows `cmd`
+            // past this point).
+            if let Some(cmd) = shared.with_conn(key, |conn| conn.release_held(cmd)) {
+                shared.recycle_cmd_buf(cmd.into_buf());
+            }
         }
 
         // ---- emit: resolve the front reply. Awaiting an already-parked
