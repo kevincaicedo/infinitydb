@@ -1299,6 +1299,8 @@ ordered_rows=(
   # A removal borrows at most once (ADR-0139 D5): the rightmost split leaves the last leaf short,
   # and it heals an entry a removal. Planted, the leaf borrows until it is back at its minimum.
   "inf_canary_borrow_loops crate-test inf-store lib the_leaf_a_removal_empties_borrows_or_merges one borrow"
+  # The turn takes the closed, then the kept, then the lowest id. Planted, the id alone.
+  "inf_canary_build_turn_by_id crate-test inf-store test:index_maint_meter the_turn_takes_the_kept_before_a_lower_id a kept or closed one waited behind a lower id"
   # The capped slab's admission compare on the `conn` class, whose cap is the cell's share
   # (ADR-0177 D2), at its control: the fan leg's share of clients on one cell. One task short,
   # the class holds 3 of its 4 and the last client's accept is refused there, so the leg reads
@@ -1673,6 +1675,10 @@ ordered_rows=(
   # Planted, the drop leaves both: the hold reads it waiting, the routes fill, and a gate of 8
   # answers full.
   "inf_canary_keyed_route_kept_on_drop crate-test inf-runtime lib a_dropped_keyed_wait_leaves_no_route route-kept-on-drop"
+  # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
+  # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
+  # tree is read as converged and the tail's removal asserts.
+  "inf_canary_loaded_is_converged crate-test inf-store test:index_sidecar a_loaded_tree_takes_a_tail_it_already_holds a converged death removal finds its entry"
   # A document above the ring's estimate asks the space ahead of its exact check (ADR-0221
   # D3). Planted, it reads none and is staged past the exhaustion.
   "inf_canary_log_doc_skips_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it over the ring's estimate at the exhaustion answered +OK"
@@ -1714,6 +1720,10 @@ ordered_rows=(
   # The mark of a slot whose receive is disarmed pushes one RecvArm (ADR-0196 A1.3). Planted, it
   # pushes none.
   "inf_canary_mark_keeps_disarmed crate-test inf-server lib mark_rearms_a_disarmed_receive no-rearm-at-mark"
+  # A mark replaces a loss's cause alone; any other first cause stands. Planted, a mark replaces any.
+  "inf_canary_mark_overwrites_cause crate-test inf-store test:index_maint_meter a_mark_replaces_a_loss_alone read as"
+  # A stop mark parks a walking copy at its read (ADR-0223 A2 rule 1). Planted, the walk goes on.
+  "inf_canary_mark_spares_walking crate-test inf-store test:index_maint_meter a_mark_parks_a_walk_before_its_next_slice a slice walked after its copy's park by a mark"
   # A subscriber marked by `QUIT` whose stream is open still counts as a receiver, as Redis's
   # does (ADR-0196 D4, A1.2). Planted, the open stream reads as uncounted.
   "inf_canary_marked_slot_uncounted crate-test inf-server lib half_closed_subscriber_not_counted count-after-eof"
@@ -1832,6 +1842,8 @@ ordered_rows=(
   # A per-origin deque holds its origin's credits' worth of ops, so none is refused (ADR-0177
   # D6); the durable driver reads the refusals at each life's end. Planted, a deque holds one.
   "inf_canary_parked_deque_of_one m2-durable PARKED"
+  # A parked build gives up its turn. Planted, a parked one holds its store's turn.
+  "inf_canary_parked_keeps_the_turn crate-test inf-store test:index_maint_meter a_parked_build_gives_up_its_turn the next build never began behind a parked one"
   # A command queued for a connection's parked pump wakes it by id: the pump parks only after it
   # reads its queue empty with nothing pending (ADR-0177 D2). Planted, PARSE queues the command
   # and wakes nothing, so a deferred command's client waits for a reply no task makes.
@@ -1839,25 +1851,6 @@ ordered_rows=(
   # A loss found during a walk raises the veto, which parks the walk, so no walk a loss
   # interrupted ever ends (ADR-0139 A1.1). Planted, the walk keeps going and its end reopens.
   "inf_canary_parked_reopens crate-test inf-store test:index_prospect a_loss_during_a_first_walk_parks_it_and_the_index_stays_closed the veto parked the walk"
-  # A queued index is in no plan: a write measures the holders and the one building index
-  # alone (ADR-0223 table 2). Planted, a queued index is measured as a holder.
-  "inf_canary_queued_is_live crate-test inf-store test:index_maint_meter a_queued_index_is_measured_by_no_write queued index 2 measured / holds entries"
-  # One walk a store (ADR-0223 D16). Planted, the turn and the walk's begin let a second begin.
-  "inf_canary_two_builds_a_store crate-test inf-store test:index_maint_meter a_store_builds_one_index_at_a_time two indexes of one store building"
-  # The turn takes the closed, then the kept, then the lowest id. Planted, the id alone.
-  "inf_canary_build_turn_by_id crate-test inf-store test:index_maint_meter the_turn_takes_the_kept_before_a_lower_id a kept or closed one waited behind a lower id"
-  # A parked build gives up its turn. Planted, a parked one holds its store's turn.
-  "inf_canary_parked_keeps_the_turn crate-test inf-store test:index_maint_meter a_parked_build_gives_up_its_turn the next build never began behind a parked one"
-  # A stop mark parks a walking copy at its read (ADR-0223 A2 rule 1). Planted, the walk goes on.
-  "inf_canary_mark_spares_walking crate-test inf-store test:index_maint_meter a_mark_parks_a_walk_before_its_next_slice a slice walked after its copy's park by a mark"
-  # A mark replaces a loss's cause alone; any other first cause stands. Planted, a mark replaces any.
-  "inf_canary_mark_overwrites_cause crate-test inf-store test:index_maint_meter a_mark_replaces_a_loss_alone read as"
-  # Only a REBUILD moves the generation (ADR-0216 D5). Planted, the restart raises it.
-  "inf_canary_restart_raises_generation crate-test inf-store test:index_maint_meter a_restart_queues_a_loss_at_its_generation the restart moved the generation"
-  # A replay's loaded tree is the tail's holder with no strict assert armed: cut after the
-  # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
-  # tree is read as converged and the tail's removal asserts.
-  "inf_canary_loaded_is_converged crate-test inf-store test:index_sidecar a_loaded_tree_takes_a_tail_it_already_holds a converged death removal finds its entry"
   # A reply PARSE writes itself (-LOADING, a protocol error) leaves after every reply the
   # connection owed before it: the route queues it behind them. Planted, it is written into out
   # whatever the route, ahead of the owed replies: the plane test and the DST leg.
@@ -1983,6 +1976,9 @@ ordered_rows=(
   "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point --sweep 32"
   "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"
   "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
+  # A queued index is in no plan: a write measures the holders and the one building index
+  # alone (ADR-0223 table 2). Planted, a queued index is measured as a holder.
+  "inf_canary_queued_is_live crate-test inf-store test:index_maint_meter a_queued_index_is_measured_by_no_write queued index 2 measured / holds entries"
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
   # behind the QUIT run.
   "inf_canary_quit_keeps_queue m0-capacity post-quit-ran --close-leg deferred-quit"
@@ -2032,6 +2028,8 @@ ordered_rows=(
   # A general send keeps one credit free for the publish fan (ADR-0192 D2), so an origin parks
   # at most 7 applies at a peer of 8 credits. Planted, the guard is gone and all 8 arrive.
   "inf_canary_reserve_unguarded m0-capacity applies-high-water --close-leg small-credit"
+  # Only a REBUILD moves the generation (ADR-0216 D5). Planted, the restart raises it.
+  "inf_canary_restart_raises_generation crate-test inf-store test:index_maint_meter a_restart_queues_a_loss_at_its_generation the restart moved the generation"
   # ADR-0156 D3: the worker's wake holds no message's slot or turn. Planted,
   # the bell rings into the control channel, and each ring takes the turn
   # of a message queued behind it.
@@ -2236,6 +2234,8 @@ ordered_rows=(
   "inf_canary_trim_unbounded crate-test inf-store lib a_trim_step_keeps_to_its_budget on a budget of 1"
   # And so does the cell's MAINTAIN tick, over every marked tree's pools.
   "inf_canary_trim_unbounded crate-test inf-store lib a_tick_keeps_to_its_budget a tick of 0 freed"
+  # One walk a store (ADR-0223 D16). Planted, the turn and the walk's begin let a second begin.
+  "inf_canary_two_builds_a_store crate-test inf-store test:index_maint_meter a_store_builds_one_index_at_a_time two indexes of one store building"
   # ADR-0156 D3: only a consumed `Unlinked` or `AlreadyAbsent` drops a file's
   # owner. Planted, the cell drops it at any result, so a failed unlink is
   # never retried, and the dropped namespace's file is on the disk once
