@@ -459,7 +459,9 @@ pub fn encode(op: &Op<'_>, out: &mut Vec<u8>) {
 /// sender charges a request's frame to its account before it stages it
 /// (ADR-0212 D7). The same two-level walk as the encoder, each field's
 /// width as `encode_leaf_payload` writes it; the round-trip tests hold the
-/// two to one length.
+/// two to one length. The widths add by `saturating_add` (ADR-0165 D1,
+/// refuse): every operand is the length of bytes in memory or a constant,
+/// so the sum stays far below `usize::MAX`, which no frame could reach.
 #[must_use]
 pub fn encoded_len(op: &Op<'_>) -> usize {
     let Op::Batch { ops } = op else { return HEADER_LEN.saturating_add(leaf_payload_len(op)) };
@@ -517,9 +519,8 @@ fn outcome_len(outcome: &Outcome<'_>) -> usize {
 
 /// The LEB128 width of `v`: one byte for every 7 bits, at least one.
 const fn varint_len(v: u64) -> usize {
-    // `v | 1` has a set bit, so its leading zeros are at most 63.
-    let bits = u64::BITS.saturating_sub((v | 1).leading_zeros());
-    bits.div_ceil(7) as usize
+    // `v | 1` is not zero, so its log is at most 63 and the width at most 10.
+    (((v | 1).ilog2() / 7) as usize).saturating_add(1)
 }
 
 /// Writes the header with a `len` placeholder; returns the frame start.
