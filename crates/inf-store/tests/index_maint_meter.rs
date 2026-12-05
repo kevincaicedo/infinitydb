@@ -1212,6 +1212,65 @@ fn a_building_index_stop_in_place_is_noted() {
     assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.v[*]"), "the holder keeps the key");
 }
 
+/// Indexes 1 and 2 on `$.v[*]`, 1 converged and 2 walking, `KEY` =
+/// `{"v":[0 × 600]}` written under the build, so each holds its 600 entries;
+/// then B lowered to 512 and the entry cap to the two states and one more: the
+/// holder's rows and its gain fit, the build's on top pass it.
+fn patched_under_the_build() -> Keyspace {
+    let mut ks = keyspace(&["$.v[*]".to_string()]);
+    put(&mut ks, b"d0", r#"{"v":[0]}"#);
+    put(&mut ks, b"d1", r#"{"v":[0]}"#);
+    declare(&mut ks, 2, "$.v[*]");
+    ks.idx_backfill_tick(NOW, SLICE);
+    assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "VACUOUS: index 2 walks");
+    set_root(&mut ks, &parse(&format!(r#"{{"v":{}}}"#, array(600, "0"))));
+    let lowered =
+        MaintLimits { insert_entries_max: 512, entries_max: 1_201, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    ks
+}
+
+/// `JSON.NUMINCRBY KEY $.v[0] 1` as the plane runs it, in one bracket: in
+/// place, or, the probe declined, the general lane's image. `true` when in
+/// place.
+fn incremented_as_the_plane(ks: &mut Keyspace) -> Result<bool, OpError> {
+    let program = compile(b"$.v[0]").expect("path compiles");
+    let incr = ApplyOp::NumIncrBy(Number::I64(1));
+    let path = Some(("$.v[0]", WriteClass::Keeps));
+    let answer = bracketed(ks, path, |store| {
+        match store.json_patch_scalar(KEY, &program, &incr, NOW)? {
+            Some(ScalarPatch::Number(_)) => return Ok(true),
+            Some(ScalarPatch::Unsupported(_)) => {}
+            other => panic!("a live number probed: {other:?}"),
+        }
+        let frozen = store.json_freeze(KEY, NOW)?.expect("live");
+        let doc = TapeDoc::from_validated_bytes(&frozen);
+        let limits = (&EvalLimits::default(), DocLimits::FORMAT);
+        let outcome = apply(&doc, &program, &incr, limits.0, limits.1, &mut EntryMeter::new());
+        let document = outcome.expect("a number").document.expect("an image");
+        store.json_replace(KEY, &document, NOW).map(|_| false)
+    });
+    answer.expect("the patch's pre-half admits it")
+}
+
+/// W17: the in-place bound holds the build's rows apart (ADR-0223 D10, D17).
+/// The holder's rows and its gain fit the entry cap; the build's on top pass
+/// it, so the build is noted and the patch stays in place: one admit, never
+/// the general lane's, where the lowered B refuses the holder.
+#[test]
+#[ignore = "red on the base: the in-place bound counts the build's rows as held"]
+fn a_patch_is_not_declined_for_the_build() {
+    let mut ks = patched_under_the_build();
+    let calls = ks.idx_counters_total().admit_calls;
+    let patch = incremented_as_the_plane(&mut ks);
+    let red = "a patch declined for the build's rows";
+    let admits = ks.idx_counters_total().admit_calls - calls;
+    assert_eq!(patch, Ok(true), "{red}: admit_calls {admits}");
+    assert_eq!(admits, 1, "{red}");
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{red}: the build parks");
+    assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.v[*]"), "{red}: the holder keeps it");
+}
+
 // ---- backfill ---------------------------------------------------------------
 
 /// A store holding `json`, then index 1 on `first` built to `Ready`, then
