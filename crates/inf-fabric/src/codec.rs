@@ -455,6 +455,74 @@ pub fn encode(op: &Op<'_>, out: &mut Vec<u8>) {
     finish_frame(out, start);
 }
 
+/// The bytes [`encode`] appends for `op`, measured without writing them: a
+/// sender charges a request's frame to its account before it stages it
+/// (ADR-0212 D7). The same two-level walk as the encoder, each field's
+/// width as `encode_leaf_payload` writes it; the round-trip tests hold the
+/// two to one length. The widths add by `saturating_add` (ADR-0165 D1,
+/// refuse): every operand is the length of bytes in memory or a constant,
+/// so the sum stays far below `usize::MAX`, which no frame could reach.
+#[must_use]
+pub fn encoded_len(op: &Op<'_>) -> usize {
+    let Op::Batch { ops } = op else { return HEADER_LEN.saturating_add(leaf_payload_len(op)) };
+    let mut len = HEADER_LEN.saturating_add(varint_len(ops.len() as u64));
+    for nested in ops {
+        len = len.saturating_add(HEADER_LEN).saturating_add(leaf_payload_len(nested));
+    }
+    len
+}
+
+/// The payload bytes `encode_leaf_payload` writes for `op`.
+fn leaf_payload_len(op: &Op<'_>) -> usize {
+    // token u64, slot u16, cmd u8
+    const APPLY_FIXED: usize = 8 + 2 + 1;
+    match op {
+        Op::Read { key, .. } => (8usize + 2).saturating_add(bytes_len(key)),
+        Op::Write { key, value, expire_at, .. } => {
+            let expire = if expire_at.is_some() { 1 + 8 } else { 1 };
+            (8usize + 2 + 1)
+                .saturating_add(expire)
+                .saturating_add(bytes_len(key))
+                .saturating_add(bytes_len(value))
+        }
+        Op::Apply { args, .. } => APPLY_FIXED.saturating_add(args_len(args)),
+        Op::ApplyNs { args, .. } => (APPLY_FIXED + 4).saturating_add(args_len(args)),
+        Op::Batch { .. } => 0,
+        Op::Reply { outcome, .. } => 8usize.saturating_add(outcome_len(outcome)),
+        Op::AdoptConn { .. } => 8 + 4,
+    }
+}
+
+fn args_len(args: &ApplyArgs<'_>) -> usize {
+    let mut len = varint_len(args.len() as u64);
+    for arg in args.as_slice() {
+        len = len.saturating_add(bytes_len(arg));
+    }
+    len
+}
+
+fn bytes_len(bytes: &[u8]) -> usize {
+    varint_len(bytes.len() as u64).saturating_add(bytes.len())
+}
+
+fn outcome_len(outcome: &Outcome<'_>) -> usize {
+    match outcome {
+        Outcome::Ok | Outcome::Nil => 1,
+        Outcome::Bytes(bytes) | Outcome::ErrorReply(bytes) => {
+            1usize.saturating_add(bytes_len(bytes))
+        }
+        Outcome::Int(_) => 1 + 8,
+        Outcome::Bool(_) => 1 + 1,
+        Outcome::Err(_) => 1 + 2,
+    }
+}
+
+/// The LEB128 width of `v`: one byte for every 7 bits, at least one.
+const fn varint_len(v: u64) -> usize {
+    // `v | 1` is not zero, so its log is at most 63 and the width at most 10.
+    (((v | 1).ilog2() / 7) as usize).saturating_add(1)
+}
+
 /// Writes the header with a `len` placeholder; returns the frame start.
 fn begin_frame(op: &Op<'_>, out: &mut Vec<u8>) -> usize {
     let start = out.len();
@@ -862,7 +930,57 @@ mod tests {
         encode(op, &mut out);
         let decoded = decode(&out).expect("round trip decode");
         assert_eq!(&decoded, op);
+        assert_eq!(encoded_len(op), out.len(), "the measure is the encoder's length");
         out
+    }
+
+    /// An `ApplyNs` of `MAX_APPLY_ARGS` empty arguments is the widest frame
+    /// header: its length less one byte an argument is the overhead const,
+    /// and a narrower `Apply` adds no more.
+    #[test]
+    fn apply_frame_overhead_is_the_widest_header() {
+        use crate::limits::APPLY_FRAME_OVERHEAD_BYTES_MAX;
+        for argc in [0, 1, 127, 128, MAX_APPLY_ARGS] {
+            let slices = vec![b"".as_slice(); argc];
+            let args = || ApplyArgs::new(&slices).unwrap();
+            let ns = Op::ApplyNs {
+                token: token(1, 2),
+                slot: slot(3),
+                cmd: 0,
+                ns: 16,
+                args: args(),
+                program: false,
+            };
+            let apply = Op::Apply {
+                token: token(1, 2),
+                slot: slot(3),
+                cmd: 0,
+                args: args(),
+                program: false,
+            };
+            assert!(encoded_len(&apply) - argc <= encoded_len(&ns) - argc);
+            assert!(encoded_len(&ns) - argc <= APPLY_FRAME_OVERHEAD_BYTES_MAX, "{argc}");
+        }
+        let slices = vec![b"".as_slice(); MAX_APPLY_ARGS];
+        let args = ApplyArgs::new(&slices).unwrap();
+        let widest =
+            Op::ApplyNs { token: token(1, 2), slot: slot(3), cmd: 0, ns: 16, args, program: false };
+        assert_eq!(encoded_len(&widest) - MAX_APPLY_ARGS, APPLY_FRAME_OVERHEAD_BYTES_MAX);
+    }
+
+    /// The measure's varint width at each LEB128 byte boundary, read
+    /// against the encoder it stands beside.
+    #[test]
+    fn varint_len_is_the_encoders_width_at_every_boundary() {
+        let mut values = vec![0, 1, u64::MAX];
+        for bits in (7..64).step_by(7) {
+            values.extend([(1u64 << bits) - 1, 1u64 << bits]);
+        }
+        for value in values {
+            let mut out = Vec::new();
+            varint::encode_u64(value, &mut out);
+            assert_eq!(varint_len(value), out.len(), "{value}");
+        }
     }
 
     #[test]

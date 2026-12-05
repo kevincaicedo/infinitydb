@@ -13,6 +13,18 @@
 //! only on acks each peer sends at its drain. [`PlaneFabric`] is the one
 //! holder of the cell's `CellFabric` and has no other path to its `send`.
 //!
+//! Beside the credits, each directed pair keeps an account of bytes
+//! (ADR-0212 D7), [`PairBytes`]: every data op is charged its encoded
+//! frame, [`PairCharge`], in the step that spends its data credit, and the
+//! charge returns when the op's first outcome drains at this cell. A general
+//! op fits while the pair's general bytes and its frame fit `k × Fmax`, or
+//! while the pair's general lane holds none, a fan leg in flight or not,
+//! so every frame is attainable; sends that do not fit wait in the pair's
+//! FIFO, which grants its oldest waiter alone, so a later small frame never
+//! passes an older large one. A fan leg is charged to the pair's fan lane,
+//! one leg whatever its size, and never waits on bytes a general op holds:
+//! ADR-0192 D2's argument, for bytes.
+//!
 //! Every mesh the plane runs on is checked once, by [`checked_mesh_config`]:
 //! the shipped binary's mesh and every simulator mesh are `const`s through
 //! it, so a refused pair fails the build, and a mesh sized by a flag is
@@ -23,15 +35,22 @@
 use core::cell::Cell;
 use core::fmt;
 
+use std::rc::Rc;
+
 use inf_fabric::{
     ApplyArgs, CellFabric, FabricStats, FabricToken, MeshConfig, Op, Outcome, SendError,
+    encoded_len,
 };
+use inf_foundation::bounded::{Admission, CapCensus, CapError, CappedMap, MapBuilt, MapRetired};
 use inf_foundation::{CellId, KeySlot};
 use inf_runtime::GateWait;
 use inf_store::SlotRouter;
 
 use super::OwnedOutcome;
-use crate::limits::{FABRIC_CREDITS_PER_PEER_MAX, FAN_RESERVE_PER_PEER};
+use crate::limits::{
+    FABRIC_CREDITS_PER_PEER_MAX, FAN_RESERVE_PER_PEER, PAIR_BYTES_FRAMES, frame_bytes_max,
+    pair_charges,
+};
 
 /// Why a mesh the plane would run on was refused; each variant names the
 /// numbers it refused.
@@ -127,14 +146,37 @@ const GENERAL_CREDITS_NEEDED: u32 = FAN_RESERVE_PER_PEER + 1;
 /// fabric's `send`, so a new sender picks one of the two.
 pub(super) struct PlaneFabric {
     fabric: CellFabric,
+    /// One account a peer, indexed by its cell id; this cell's own entry
+    /// is never charged.
+    pairs: Box<[PairBytes]>,
+    /// Each in-flight data op's charge under its token, settled when its
+    /// first outcome drains: `None` on a node of one cell, which sends none.
+    charges: Option<CappedMap<u64, InFlight>>,
+    /// `k × Fmax`, every pair's capacity for general ops: set at the
+    /// MAINTAIN that pushes the parser limits.
+    capacity: u64,
+    /// The peers whose charges settled in the drain under way, each once.
+    due: Vec<CellId>,
+    /// `fabric_request_bytes`: the sum of this cell's pair accounts as an
+    /// origin, and its high water.
+    request_bytes: u64,
+    request_bytes_max: u64,
 }
 
 impl PlaneFabric {
-    /// Wraps the cell's handle and makes the cell's one [`FanReserve`].
-    /// The shipped binary and the simulator build every mesh through
+    /// Wraps the cell's handle, builds its pair accounts at the parser's
+    /// default frame bound and makes the cell's one [`FanReserve`]. The
+    /// shipped binary and the simulator build every mesh through
     /// [`checked_mesh_config`]; a test's literal mesh is held here, in
     /// debug builds, to the same floor.
-    pub(super) fn new(fabric: CellFabric) -> (PlaneFabric, FanReserve) {
+    ///
+    /// # Errors
+    /// The charge map's cap or build refusal (`CapError`), before the cell
+    /// serves.
+    pub(super) fn new(
+        fabric: CellFabric,
+        census: &Rc<CapCensus>,
+    ) -> Result<(PlaneFabric, FanReserve), CapError> {
         debug_assert!(
             (0..fabric.cells())
                 .map(CellId)
@@ -142,22 +184,42 @@ impl PlaneFabric {
                 .all(|peer| fabric.credits(peer) >= GENERAL_CREDITS_NEEDED),
             "a plane's mesh keeps a general window beside the publish fan's reserve"
         );
-        (PlaneFabric { fabric }, FanReserve { _sealed: () })
+        let charges = match pair_charges(fabric.cells(), fabric.data_credits())? {
+            Some(cap) => Some(build_charges(CappedMap::builder(cap, census)?)?),
+            None => None,
+        };
+        let cells = fabric.cells();
+        let pairs = (0..cells).map(|_| PairBytes::EMPTY).collect();
+        let default_frame = inf_wire::ParserLimits::default().max_frame_bytes;
+        let plane = PlaneFabric {
+            fabric,
+            pairs,
+            charges,
+            capacity: pair_capacity(frame_bytes_max(default_frame)),
+            due: Vec::with_capacity(usize::from(cells)),
+            request_bytes: 0,
+            request_bytes_max: 0,
+        };
+        Ok((plane, FanReserve { _sealed: () }))
     }
 
-    /// Stages a general op toward `to` only if the publish fan's reserve
-    /// stays free after it: `credits(to) > FAN_RESERVE_PER_PEER`, one
-    /// comparison, since a [`PointOp`] costs one credit. A refusal is the
-    /// fabric's own `NoCredit`, which each funnel answers as it did before
-    /// the reserve: `send_apply` and `send_apply_ns` park on the cell's
-    /// credit waiters, `try_send_apply` falls back to the async path, and the
-    /// accept hand-off keeps the socket local.
+    /// Stages a general op toward `to` with its [`PairCharge`]: only if the
+    /// publish fan's reserve stays free after it (`credits(to) >
+    /// FAN_RESERVE_PER_PEER`, one comparison, since a [`PointOp`] costs one
+    /// credit), only at its turn in the pair's FIFO, and only if its frame
+    /// fits the pair's bytes. Each funnel answers a refusal as it answered a
+    /// missing credit: `send_apply` and `send_apply_ns` wait in the pair's
+    /// FIFO, `try_send_apply` falls back to the async path, and the accept
+    /// hand-off keeps the socket local.
     ///
     /// # Errors
-    /// [`SendError::NoCredit`] with `needed` the op and the reserve.
-    pub(super) fn stage_general(&mut self, to: CellId, op: &PointOp<'_>) -> Result<(), SendError> {
+    /// [`Paced`]: no credit beside the reserve, a waiter ahead, or no room
+    /// for the frame's bytes. Nothing is staged or charged.
+    pub(super) fn stage_general(&mut self, turn: Turn<'_>, op: &PointOp<'_>) -> Result<(), Paced> {
+        let to = turn.to();
         self.keep_reserve(to)?;
-        self.fabric.send(to, &op.0)?;
+        self.admit_general(turn, &op.charge)?;
+        self.charge_and_send(to, &op.op, &op.charge, Lane::General)?;
         // A point op cost one credit, so the reserve is still free. This
         // reads it on a stage made at the floor; the unit test reads that
         // each stage costs exactly one at any count.
@@ -170,19 +232,210 @@ impl PlaneFabric {
 
     /// The reserve's guard: one comparison on the fabric's credit probe.
     #[cfg(not(inf_canary_reserve_unguarded))]
-    fn keep_reserve(&self, to: CellId) -> Result<(), SendError> {
-        let available = self.fabric.credits(to);
-        if available >= GENERAL_CREDITS_NEEDED {
+    fn keep_reserve(&self, to: CellId) -> Result<(), Paced> {
+        if self.fabric.credits(to) >= GENERAL_CREDITS_NEEDED {
             return Ok(());
         }
-        Err(SendError::NoCredit { needed: GENERAL_CREDITS_NEEDED, available })
+        Err(Paced::NoCredit)
     }
 
     /// Canary: no guard, so a general send may take the publish fan's last
     /// credit and a fan leg then finds none.
     #[cfg(inf_canary_reserve_unguarded)]
-    fn keep_reserve(&self, _to: CellId) -> Result<(), SendError> {
+    fn keep_reserve(&self, _to: CellId) -> Result<(), Paced> {
         Ok(())
+    }
+
+    /// The pair's FIFO and bytes for a general op (ADR-0212 D7): a fresh
+    /// send stages only while no waiter is ahead of it, and a frame fits
+    /// while the pair's general bytes and it fit `k × Fmax`, or while the
+    /// pair's general lane holds none, whatever the frame's size and
+    /// whatever fan leg is in flight: a frame parsed before
+    /// `proto-max-bulk-len` was lowered keeps its size and still goes out.
+    fn admit_general(&self, turn: Turn<'_>, charge: &PairCharge) -> Result<(), Paced> {
+        let pair = &self.pairs[usize::from(turn.to().0)];
+        // Canary: a fresh send passes the waiters ahead of it.
+        let fresh = matches!(turn, Turn::Fresh(_));
+        if fresh && pair.waiters > 0 && !cfg!(inf_canary_pair_fifo_bypassed) {
+            return Err(Paced::Behind);
+        }
+        let fits = pair.general == 0
+            || pair.general.checked_add(charge.bytes).is_some_and(|sum| sum <= self.capacity);
+        // Canaries: a data op stages with no room for its bytes, uncharged
+        // (`pair_uncharged`) or charged (`pair_fit_ignored`), so the pair's
+        // gauge passes its bound.
+        let planted = cfg!(inf_canary_pair_uncharged) || cfg!(inf_canary_pair_fit_ignored);
+        if fits || planted { Ok(()) } else { Err(Paced::Bytes) }
+    }
+
+    /// Sends `op` toward `to` and records its charge under its token, in
+    /// one step: the map's slot is taken first, so a send never leaves its
+    /// charge unrecorded, and a refused send leaves the map as it was.
+    fn charge_and_send(
+        &mut self,
+        to: CellId,
+        op: &Op<'_>,
+        charge: &PairCharge,
+        lane: Lane,
+    ) -> Result<(), Paced> {
+        let PlaneFabric { fabric, pairs, charges, request_bytes, request_bytes_max, .. } = self;
+        // Canary: the op is sent with no bytes charged.
+        let bytes = if cfg!(inf_canary_pair_uncharged) { 0 } else { charge.bytes };
+        let Some(charges) = charges.as_mut() else {
+            debug_assert!(false, "a node of one cell sends no data op");
+            return Err(Paced::NoCredit);
+        };
+        let slot = match charges.admit(op_token(op).0) {
+            Admission::Vacant(slot) => slot,
+            Admission::Occupied(_) | Admission::Full => {
+                // Derived never: a live token is unique, and each op in
+                // flight holds one of the `(cells − 1) × d` credits.
+                debug_assert!(false, "an in-flight token is charged once, under the cap");
+                return Err(Paced::NoCredit);
+            }
+        };
+        match fabric.send(to, op) {
+            Ok(()) => {}
+            Err(SendError::NoCredit { .. }) => return Err(Paced::NoCredit),
+        }
+        slot.publish(InFlight { bytes, lane, to });
+        let pair = &mut pairs[usize::from(to.0)];
+        match lane {
+            Lane::General => pair.general += bytes,
+            Lane::Fan => pair.fan += bytes,
+        }
+        *request_bytes += bytes;
+        *request_bytes_max = (*request_bytes_max).max(*request_bytes);
+        Ok(())
+    }
+
+    /// Settles the charge of the op `token` names, whose first outcome
+    /// drained from `from`; the pair is woken once the drain ends. A reply
+    /// with no charge (a duplicate, which the gate counts stale) settles
+    /// nothing.
+    fn settle(
+        pairs: &mut [PairBytes],
+        charges: &mut Option<CappedMap<u64, InFlight>>,
+        request_bytes: &mut u64,
+        due: &mut Vec<CellId>,
+        from: CellId,
+        token: FabricToken,
+    ) {
+        let Some(charge) = charges.as_mut().and_then(|map| map.remove(token.0)) else { return };
+        // The pair the op was charged to, never the reply's sender read
+        // again: a reply comes from the op's owner, so the two are one.
+        debug_assert_eq!(charge.to, from, "a reply comes from the peer its op was sent to");
+        let pair = &mut pairs[usize::from(charge.to.0)];
+        let lane = match charge.lane {
+            Lane::General => &mut pair.general,
+            Lane::Fan => &mut pair.fan,
+        };
+        debug_assert!(*lane >= charge.bytes, "a pair settles no more than it was charged");
+        *lane -= charge.bytes;
+        *request_bytes -= charge.bytes;
+        if !pair.due {
+            pair.due = true;
+            due.push(charge.to);
+        }
+    }
+
+    /// Hands each pair that settled a charge in the last drain to `each`
+    /// with the waiter its FIFO wakes: its head, which retries; else, with
+    /// waiters and no head, the oldest, promoted to head. A release wakes
+    /// one waiter at most, and a head that stages wakes the next.
+    pub(super) fn wakes(&mut self, mut each: impl FnMut(CellId, PairWake)) {
+        let PlaneFabric { pairs, due, .. } = self;
+        for peer in due.drain(..) {
+            let pair = &mut pairs[usize::from(peer.0)];
+            pair.due = false;
+            let wake = match pair.head {
+                Head::Taken => PairWake::Head,
+                Head::Promoted => continue,
+                Head::Free if pair.waiters == 0 => continue,
+                Head::Free => {
+                    pair.head = Head::Promoted;
+                    PairWake::Promote
+                }
+            };
+            each(peer, wake);
+        }
+    }
+
+    /// A send refused at its turn takes a place in `to`'s FIFO: the head,
+    /// whose token it is given, when no waiter holds it; else behind, with
+    /// none.
+    pub(super) fn join(&mut self, to: CellId) -> Option<PairHead> {
+        let pair = &mut self.pairs[usize::from(to.0)];
+        pair.waiters += 1;
+        if pair.head == Head::Free {
+            pair.head = Head::Taken;
+            return Some(PairHead { to });
+        }
+        None
+    }
+
+    /// A waiter woken off `to`'s FIFO claims the head it was promoted to,
+    /// its token; a wake with no promotion claims nothing. The plane's one
+    /// caller writes the token into the send's place in the FIFO, whose
+    /// drop gives it back, as `join`'s caller does.
+    pub(super) fn claim(&mut self, to: CellId) -> Option<PairHead> {
+        let pair = &mut self.pairs[usize::from(to.0)];
+        if pair.head == Head::Promoted {
+            pair.head = Head::Taken;
+            return Some(PairHead { to });
+        }
+        None
+    }
+
+    /// The head leaves its FIFO, staged, refused or dropped, giving its
+    /// token back; its leaving promotes the next. Returns whether the
+    /// oldest waiter is to be woken as the new head.
+    pub(super) fn leave_head(&mut self, head: PairHead) -> bool {
+        let pair = &mut self.pairs[usize::from(head.to.0)];
+        debug_assert!(pair.waiters > 0, "a waiter leaves a FIFO it joined");
+        debug_assert_eq!(pair.head, Head::Taken, "the head leaves the head it holds");
+        pair.waiters -= 1;
+        pair.head = Head::Free;
+        if pair.waiters == 0 {
+            return false;
+        }
+        pair.head = Head::Promoted;
+        true
+    }
+
+    /// A waiter behind the head leaves `to`'s FIFO, refused or dropped. A
+    /// promoted waiter dropped before its claim passes its wake on (the
+    /// wait list's baton); with no waiter left to take it, the head is free
+    /// again.
+    pub(super) fn leave_behind(&mut self, to: CellId) {
+        let pair = &mut self.pairs[usize::from(to.0)];
+        debug_assert!(pair.waiters > 0, "a waiter leaves a FIFO it joined");
+        pair.waiters -= 1;
+        if pair.waiters == 0 && pair.head == Head::Promoted {
+            pair.head = Head::Free;
+        }
+    }
+
+    /// Reads `Fmax` from the parser's frame bound, at the MAINTAIN that
+    /// pushes the parser limits: every pair's capacity becomes `k × Fmax`.
+    /// A lowered bound shrinks it, never below `k` program frames, and
+    /// refuses nothing: bytes already in flight past it drain, and a frame
+    /// waits until it fits or its pair's general lane holds none.
+    pub(super) fn set_frame_bound(&mut self, max_frame_bytes: usize) {
+        self.capacity = pair_capacity(frame_bytes_max(max_frame_bytes));
+    }
+
+    /// One pair's bytes in flight, both lanes, and its FIFO's waiters: the
+    /// simulator's reading between iterations, never the data plane's.
+    pub(super) fn pair_for_sim(&self, peer: CellId) -> (u64, u32) {
+        let pair = &self.pairs[usize::from(peer.0)];
+        (pair.general + pair.fan, pair.waiters)
+    }
+
+    /// `fabric_request_bytes` and its high water: this cell's pair accounts
+    /// as an origin, summed.
+    pub(super) fn request_bytes(&self) -> (u64, u64) {
+        (self.request_bytes, self.request_bytes_max)
     }
 
     /// Stages one publish fan leg toward `to`, which may take the credit
@@ -205,16 +458,33 @@ impl PlaneFabric {
         let refused = if legs.last.is_some_and(|last| to.0 <= last.0) {
             FanLegRefused::NotAscending
         } else {
-            match self.fabric.send(to, &op.0) {
+            match self.stage_leg(to, op) {
                 Ok(()) => {
                     legs.last = Some(to);
                     return Ok(());
                 }
-                Err(SendError::NoCredit { .. }) => FanLegRefused::NoCredit,
+                Err(Paced::NoCredit | Paced::Behind | Paced::Bytes) => FanLegRefused::NoCredit,
             }
         };
         legs.refused.set(legs.refused.get() + 1);
         Err(refused)
+    }
+
+    /// A fan leg's charge goes to its pair's fan lane, whatever its size:
+    /// one leg is in flight toward a peer at most, so the lane holds one
+    /// leg, and a leg never waits on bytes a general op holds (ADR-0212 D7).
+    #[cfg(not(inf_canary_pair_fan_leg_general))]
+    fn stage_leg(&mut self, to: CellId, op: &FanLegOp<'_>) -> Result<(), Paced> {
+        debug_assert_eq!(self.pairs[usize::from(to.0)].fan, 0, "one fan leg a peer in flight");
+        self.charge_and_send(to, &op.op, &op.charge, Lane::Fan)
+    }
+
+    /// Canary: a fan leg draws on the general bytes and, refused there,
+    /// falls back to the general path's wait.
+    #[cfg(inf_canary_pair_fan_leg_general)]
+    fn stage_leg(&mut self, to: CellId, op: &FanLegOp<'_>) -> Result<(), Paced> {
+        self.admit_general(Turn::Fresh(to), &op.charge)?;
+        self.charge_and_send(to, &op.op, &op.charge, Lane::General)
     }
 
     pub(super) fn next_token(&mut self) -> FabricToken {
@@ -229,8 +499,18 @@ impl PlaneFabric {
         self.fabric.flush()
     }
 
-    pub(super) fn drain(&mut self, max: usize, f: impl FnMut(CellId, Op<'_>)) -> usize {
-        self.fabric.drain(max, f)
+    /// FABRIC-IN: drains up to `max` ops into `f`, settling each reply's
+    /// pair charge first, so an op's charge returns as its first outcome
+    /// drains (ADR-0212 D7); [`PlaneFabric::wakes`] then names the pairs
+    /// whose FIFO moves.
+    pub(super) fn drain(&mut self, max: usize, mut f: impl FnMut(CellId, Op<'_>)) -> usize {
+        let PlaneFabric { fabric, pairs, charges, request_bytes, due, .. } = self;
+        fabric.drain(max, |from, op| {
+            if let Op::Reply { token, .. } = op {
+                PlaneFabric::settle(pairs, charges, request_bytes, due, from, token);
+            }
+            f(from, op);
+        })
     }
 
     pub(super) fn doorbell_pending(&self) -> bool {
@@ -254,10 +534,18 @@ impl PlaneFabric {
 /// `ApplyNs` or an `AdoptConn`, the shapes the plane's general funnels send,
 /// never a `Batch` (one credit per member) or a `Reply` (credit-free, sent
 /// through `reply`), so the reserve's guard is one comparison and no cost
-/// is computed or copied here.
-pub(super) struct PointOp<'a>(Op<'a>);
+/// is copied here. Its [`PairCharge`] is measured once, as it is built.
+pub(super) struct PointOp<'a> {
+    op: Op<'a>,
+    charge: PairCharge,
+}
 
 impl<'a> PointOp<'a> {
+    fn new(op: Op<'a>) -> PointOp<'a> {
+        let charge = PairCharge::request(&op);
+        PointOp { op, charge }
+    }
+
     pub(super) fn apply(
         token: FabricToken,
         slot: KeySlot,
@@ -265,7 +553,7 @@ impl<'a> PointOp<'a> {
         args: ApplyArgs<'a>,
         program: bool,
     ) -> PointOp<'a> {
-        PointOp(Op::Apply { token, slot, cmd, args, program })
+        PointOp::new(Op::Apply { token, slot, cmd, args, program })
     }
 
     pub(super) fn apply_ns(
@@ -276,18 +564,19 @@ impl<'a> PointOp<'a> {
         args: ApplyArgs<'a>,
         program: bool,
     ) -> PointOp<'a> {
-        PointOp(Op::ApplyNs { token, slot, cmd, ns, args, program })
+        PointOp::new(Op::ApplyNs { token, slot, cmd, ns, args, program })
     }
 
     pub(super) fn adopt_conn(token: FabricToken, fd: u32) -> PointOp<'static> {
-        PointOp(Op::AdoptConn { token, fd })
+        PointOp::new(Op::AdoptConn { token, fd })
     }
 
     /// The op under `token`, the key of this attempt's holder: a send that
     /// parked for a credit stamps its next key on the op it built once, so
-    /// its arguments are never built or copied again.
+    /// its arguments are never built or copied again. The token is fixed
+    /// width, so the charge stands.
     pub(super) fn stamp(&mut self, token: FabricToken) {
-        match &mut self.0 {
+        match &mut self.op {
             Op::Apply { token: at, .. }
             | Op::ApplyNs { token: at, .. }
             | Op::AdoptConn { token: at, .. } => *at = token,
@@ -333,7 +622,9 @@ impl<'a> PubFanArgv<'a> {
     pub(super) fn op(&self, token: FabricToken, cmd: u8) -> Option<FanLegOp<'a>> {
         let args = ApplyArgs::new(self.argv())?;
         let slot = SlotRouter::slot_of(self.argv[1]);
-        Some(FanLegOp(Op::Apply { token, slot, cmd, args, program: true }))
+        let op = Op::Apply { token, slot, cmd, args, program: true };
+        let charge = PairCharge::request(&op);
+        Some(FanLegOp { op, charge })
     }
 }
 
@@ -341,14 +632,169 @@ impl<'a> PubFanArgv<'a> {
 const PUBFAN_NAME: &[u8] = b"INF.PUBFAN";
 
 /// One fan leg's op: an `INF.PUBFAN` `Apply`, built only by
-/// [`PubFanArgv::op`], so a leg carries no other op.
-pub(super) struct FanLegOp<'a>(Op<'a>);
+/// [`PubFanArgv::op`], so a leg carries no other op, with its charge.
+pub(super) struct FanLegOp<'a> {
+    op: Op<'a>,
+    charge: PairCharge,
+}
 
 impl<'a> FanLegOp<'a> {
     /// A refused leg's fallback (derived never; ADR-0192 D3): the same
-    /// `Apply`, a point op, staged through the general path and its wait.
+    /// `Apply`, a point op, staged through the general path and its wait,
+    /// with the same charge.
     pub(super) fn into_general(self) -> PointOp<'a> {
-        PointOp(self.0)
+        PointOp { op: self.op, charge: self.charge }
+    }
+}
+
+// ---- the pair's account (ADR-0212 D7) ---------------------------------------------
+
+/// The bytes one data op holds of its pair's account from its stage to the
+/// drain of its first outcome: its encoded frame (ADR-0212 D7). Measured
+/// only from its op, when the op is built, and neither `Copy` nor `Clone`:
+/// every staged op carries its own.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PairCharge {
+    bytes: u64,
+}
+
+impl PairCharge {
+    /// The request term, the frame the codec writes for `op`.
+    fn request(op: &Op<'_>) -> PairCharge {
+        PairCharge { bytes: encoded_len(op) as u64 }
+    }
+}
+
+/// One directed pair's bytes in flight, as an origin, and its FIFO.
+struct PairBytes {
+    /// General ops' charges: at most `k × Fmax`, or one frame of any size
+    /// staged while this lane held none.
+    general: u64,
+    /// The one fan leg's charge in flight, if any.
+    fan: u64,
+    /// Sends waiting in the FIFO, its head among them.
+    waiters: u32,
+    head: Head,
+    /// A charge settled in the drain under way: the pair is in `due`.
+    due: bool,
+}
+
+impl PairBytes {
+    const EMPTY: PairBytes =
+        PairBytes { general: 0, fan: 0, waiters: 0, head: Head::Free, due: false };
+}
+
+/// The FIFO's head: the oldest waiter, the only one that may stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Head {
+    /// No waiter holds it.
+    Free,
+    /// The oldest waiter was woken to take it and has not yet run.
+    Promoted,
+    /// A waiter holds it: retrying, or parked on the pair's head list.
+    Taken,
+}
+
+/// The lane a charge was taken from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    General,
+    Fan,
+}
+
+/// An in-flight op's charge, under its token, with the pair it holds.
+struct InFlight {
+    bytes: u64,
+    lane: Lane,
+    to: CellId,
+}
+
+/// A send's pair and its standing in that pair's FIFO.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Turn<'h> {
+    /// It has not waited, toward this peer: it stages only while no waiter
+    /// is ahead.
+    Fresh(CellId),
+    /// It holds its pair's head, the token naming the pair.
+    Head(&'h PairHead),
+}
+
+impl Turn<'_> {
+    /// The peer the send goes to.
+    pub(super) fn to(self) -> CellId {
+        match self {
+            Turn::Fresh(to) => to,
+            Turn::Head(head) => head.to,
+        }
+    }
+}
+
+/// The head of one pair's FIFO, held (ADR-0212 D7): granted only by
+/// [`PlaneFabric::join`] on a FIFO whose head is free and by
+/// [`PlaneFabric::claim`] after a promotion, and given back by
+/// [`PlaneFabric::leave_head`]. Neither `Clone` nor `Copy`, and built only
+/// here, so a pair has one at a time, and a send that does not hold it
+/// stages as a fresh send, behind every waiter.
+#[derive(Debug)]
+pub(super) struct PairHead {
+    to: CellId,
+}
+
+/// Why a general send did not stage; nothing was staged or charged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Paced {
+    /// No credit toward the peer beside the publish fan's reserve.
+    NoCredit,
+    /// A waiter is ahead of this fresh send in the pair's FIFO.
+    Behind,
+    /// The frame's bytes do not fit the pair's account.
+    Bytes,
+}
+
+/// What a pair's settled charges wake once the drain ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PairWake {
+    /// The head, which retries on its head list.
+    Head,
+    /// The oldest waiter on the FIFO, promoted to head.
+    Promote,
+}
+
+/// `k × Fmax`.
+const fn pair_capacity(frame_bytes_max: u64) -> u64 {
+    frame_bytes_max.saturating_mul(PAIR_BYTES_FRAMES)
+}
+
+/// The token a point op or a fan leg carries.
+fn op_token(op: &Op<'_>) -> FabricToken {
+    match op {
+        Op::Apply { token, .. } | Op::ApplyNs { token, .. } | Op::AdoptConn { token, .. } => *token,
+        Op::Read { token, .. } | Op::Write { token, .. } | Op::Reply { token, .. } => *token,
+        Op::Batch { .. } => {
+            debug_assert!(false, "a staged data op is never a batch");
+            FabricToken(0)
+        }
+    }
+}
+
+/// Steps the charge map's build to its end; a refused build retires its
+/// prefix by steps before it answers. Each step allocates or frees one
+/// chunk or directory, so each loop runs at most the map's chunks and
+/// directories times.
+fn build_charges(
+    mut builder: inf_foundation::bounded::MapBuilder<u64, InFlight>,
+) -> Result<CappedMap<u64, InFlight>, CapError> {
+    loop {
+        builder = match builder.step() {
+            MapBuilt::More(next) => next,
+            MapBuilt::Live(map) => return Ok(map),
+            MapBuilt::Refused(mut retiring, refused) => loop {
+                retiring = match retiring.step() {
+                    MapRetired::More(next) => next,
+                    MapRetired::Done => return Err(refused),
+                };
+            },
+        };
     }
 }
 
@@ -420,11 +866,12 @@ mod tests {
     use core::pin::pin;
     use core::task::{Context, Poll, Waker};
 
-    use inf_fabric::{ApplyArgs, FabricToken, Mesh, MeshConfig, Outcome, SendError};
+    use inf_fabric::{ApplyArgs, FabricToken, Mesh, MeshConfig, Outcome};
+    use inf_foundation::bounded::CapCensus;
     use inf_foundation::{CellId, KeySlot};
 
     use super::{
-        FanLegRefused, FanLegs, MeshConfigRefused, PlaneFabric, PointOp, PubFanArgv,
+        FanLegRefused, FanLegs, MeshConfigRefused, Paced, PlaneFabric, PointOp, PubFanArgv, Turn,
         checked_mesh_config,
     };
 
@@ -436,7 +883,9 @@ mod tests {
     fn two_cells() -> (PlaneFabric, super::FanReserve, inf_fabric::CellFabric) {
         let mut cells = Mesh::new(2, MeshConfig { ring_capacity: 16, data_credits: 4 });
         let peer = cells.pop().expect("two cells");
-        let (plane, reserve) = PlaneFabric::new(cells.pop().expect("two cells"));
+        let (census, _mark) = CapCensus::new(CellId(0));
+        let (plane, reserve) =
+            PlaneFabric::new(cells.pop().expect("two cells"), &census).expect("built");
         (plane, reserve, peer)
     }
 
@@ -462,6 +911,198 @@ mod tests {
         assert!(matches!(poll, Poll::Ready(())), "a fan with no waiter settles at once");
     }
 
+    /// A general `SET`-shaped apply carrying `value`, toward the peer.
+    fn set_of<'a>(plane: &mut PlaneFabric, argv: &'a [&'a [u8]]) -> PointOp<'a> {
+        let token = plane.next_token();
+        let args = ApplyArgs::new(argv).expect("three slices");
+        PointOp::apply(token, KeySlot::new(0).expect("slot 0"), 2, args, false)
+    }
+
+    /// The peer answers every op it reads; the plane drains the replies,
+    /// which settle their charges, and hands its pairs' wakes back.
+    fn answer_all(
+        plane: &mut PlaneFabric,
+        peer: &mut inf_fabric::CellFabric,
+    ) -> Vec<super::PairWake> {
+        plane.flush();
+        let mut tokens = Vec::new();
+        peer.drain(64, |_, op| {
+            if let inf_fabric::Op::Apply { token, .. } = op {
+                tokens.push(token);
+            }
+        });
+        for token in tokens {
+            peer.reply(CellId(0), token, &Outcome::Ok);
+        }
+        peer.flush();
+        plane.drain(64, |_, _| {});
+        let mut wakes = Vec::new();
+        plane.wakes(|at, wake| {
+            assert_eq!(at, PEER);
+            wakes.push(wake);
+        });
+        wakes
+    }
+
+    /// F1's pair oracle at the account (ADR-0212 D7): a staged op holds
+    /// its encoded frame, exactly, until its reply drains, and the cell's
+    /// gauge and its high water read it.
+    #[test]
+    fn a_staged_op_holds_its_frame_until_its_reply_drains() {
+        let (mut plane, _reserve, mut peer) = two_cells();
+        let argv: [&[u8]; 3] = [b"SET", b"key", b"value"];
+        let op = set_of(&mut plane, &argv);
+        let frame = inf_fabric::encoded_len(&op.op) as u64;
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &op), Ok(()));
+        assert_eq!(plane.request_bytes(), (frame, frame), "the pair charge is the frame");
+        assert!(answer_all(&mut plane, &mut peer).is_empty(), "no waiter to wake");
+        assert_eq!(plane.request_bytes(), (0, frame), "the drained reply settled it");
+    }
+
+    /// The pair's bytes and its FIFO (ADR-0212 D7, K19): a frame past
+    /// `k × Fmax` waits as the FIFO's head, a later small frame that fits
+    /// waits behind it, a settled charge wakes the head, and only then does
+    /// the small frame go. An empty pair admits a frame of any size.
+    #[test]
+    fn a_frame_that_does_not_fit_waits_and_no_later_frame_passes_it() {
+        let (mut plane, _reserve, mut peer) = two_cells();
+        let big = vec![b'v'; 20 << 20];
+        let large: [&[u8]; 3] = [b"SET", b"a", &big[..13 << 20]];
+        let first: [&[u8]; 3] = [b"SET", b"b", &big];
+        let small: [&[u8]; 3] = [b"SET", b"c", b"x"];
+        let op = set_of(&mut plane, &first);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &op), Ok(()));
+        let waiter = set_of(&mut plane, &large);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &waiter), Err(Paced::Bytes));
+        let head = plane.join(PEER).expect("the first waiter holds the head");
+        let later = set_of(&mut plane, &small);
+        assert_eq!(
+            plane.stage_general(Turn::Fresh(PEER), &later),
+            Err(Paced::Behind),
+            "a later frame that fits passed an older waiter"
+        );
+        assert_eq!(plane.stage_general(Turn::Head(&head), &waiter), Err(Paced::Bytes));
+        assert_eq!(answer_all(&mut plane, &mut peer), [super::PairWake::Head]);
+        assert_eq!(plane.stage_general(Turn::Head(&head), &waiter), Ok(()));
+        assert!(!plane.leave_head(head), "no waiter behind the head");
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &later), Ok(()));
+        answer_all(&mut plane, &mut peer);
+        // An empty pair admits one frame past its capacity, whatever its
+        // size: a frame parsed before the bound was lowered still goes.
+        let past = vec![b'v'; 33 << 20];
+        let whole: [&[u8]; 3] = [b"SET", b"d", &past];
+        let op = set_of(&mut plane, &whole);
+        assert!(inf_fabric::encoded_len(&op.op) as u64 > plane.capacity);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &op), Ok(()));
+        let after = set_of(&mut plane, &small);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &after), Err(Paced::Bytes));
+    }
+
+    /// The FIFO's promotion: the head's leaving wakes the oldest waiter
+    /// behind it, which claims the head; a waiter never promoted claims
+    /// nothing.
+    #[test]
+    fn the_heads_leaving_promotes_the_oldest_waiter() {
+        let (mut plane, _reserve, _peer) = two_cells();
+        let head = plane.join(PEER).expect("the first waiter holds the head");
+        assert!(plane.join(PEER).is_none(), "the second waits behind the head");
+        assert!(plane.claim(PEER).is_none(), "nothing promoted yet");
+        assert!(plane.leave_head(head), "the head's leaving promotes the next");
+        let head = plane.claim(PEER).expect("the promoted waiter claims the head");
+        assert!(!plane.leave_head(head), "the last waiter leaves no one to promote");
+        // A promoted waiter dropped before its claim, with no one behind:
+        // the head is free for the next send that waits.
+        let head = plane.join(PEER).expect("a free head");
+        assert!(plane.join(PEER).is_none());
+        assert!(plane.leave_head(head));
+        plane.leave_behind(PEER);
+        assert!(plane.join(PEER).is_some(), "a stranded promotion would hold the head");
+    }
+
+    /// The head is a token (ADR-0212 D7, K19's class): a pair grants one at
+    /// a time, to the waiter `join` found the FIFO free for or `claim`
+    /// found promoted. A waiter granted none, or a waiter woken with no
+    /// promotion, stages only as a fresh send, behind every waiter, until
+    /// the head's leaving hands it the one token.
+    #[test]
+    fn a_head_is_claimed_only_by_the_waiter_its_token_was_granted_to() {
+        let (mut plane, _reserve, mut peer) = two_cells();
+        let big = vec![b'v'; 20 << 20];
+        let first: [&[u8]; 3] = [b"SET", b"a", &big];
+        let held: [&[u8]; 3] = [b"SET", b"b", &big[..16 << 20]];
+        let small: [&[u8]; 3] = [b"SET", b"c", b"x"];
+        let op = set_of(&mut plane, &first);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &op), Ok(()));
+        let older = set_of(&mut plane, &held);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &older), Err(Paced::Bytes));
+        let head = plane.join(PEER).expect("a free FIFO grants its head");
+        let behind = set_of(&mut plane, &small);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &behind), Err(Paced::Behind));
+        assert!(plane.join(PEER).is_none(), "a second waiter is granted no head");
+        assert!(plane.claim(PEER).is_none(), "a wake with no promotion claims no head");
+        // The waiter behind, woken before the head left, still holds no
+        // token: its only stage is a fresh one, which waits.
+        assert_eq!(answer_all(&mut plane, &mut peer), [super::PairWake::Head]);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &behind), Err(Paced::Behind));
+        assert_eq!(plane.stage_general(Turn::Head(&head), &older), Ok(()));
+        assert!(plane.leave_head(head), "the head's leaving promotes the waiter behind");
+        let next = plane.claim(PEER).expect("the promoted waiter is granted the token");
+        assert!(plane.claim(PEER).is_none(), "one token a pair");
+        assert_eq!(plane.stage_general(Turn::Head(&next), &behind), Ok(()));
+        assert!(!plane.leave_head(next));
+    }
+
+    /// A fan leg's bytes are the fan lane's (ADR-0212 D7, K16): with the
+    /// general bytes full, a leg of any size still stages on the fan's
+    /// credit, and its charge settles at its reply's drain.
+    #[test]
+    fn a_fan_leg_never_waits_on_general_bytes() {
+        let (mut plane, mut reserve, mut peer) = two_cells();
+        let big = vec![b'v'; 20 << 20];
+        let first: [&[u8]; 3] = [b"SET", b"b", &big];
+        let second: [&[u8]; 3] = [b"SET", b"a", &big[..13 << 20]];
+        let op = set_of(&mut plane, &first);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &op), Ok(()));
+        let full = set_of(&mut plane, &second);
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &full), Err(Paced::Bytes));
+        let refused = Cell::new(0);
+        let mut legs = FanLegs::open(&mut reserve, &refused);
+        let token = plane.next_token();
+        let leg = PubFanArgv::new(b"chan", &big[..16 << 20], None).op(token, 2).expect("fits");
+        assert_eq!(plane.stage_fan_leg(&mut legs, PEER, &leg), Ok(()), "the leg waited on bytes");
+        assert_eq!(refused.get(), 0);
+        settle(legs);
+        answer_all(&mut plane, &mut peer);
+        assert_eq!(plane.request_bytes().0, 0, "the leg's and the op's charges settled");
+    }
+
+    /// `Fmax` under a lowered key (ADR-0212 D7, K18): the frame bound at
+    /// its floor still holds a move's put of a maximum value under a
+    /// maximum key, so a pair holds `k` program frames whatever the key.
+    #[test]
+    fn a_lowered_key_keeps_two_program_frames_a_pair() {
+        let value = vec![b'v'; inf_store::MAX_VAL_LEN];
+        let key = vec![b'k'; inf_store::MAX_KEY_LEN];
+        let deadline = u64::MAX.to_string();
+        let put: [&[u8]; 5] = [b"INF.PUT", &key, &value, deadline.as_bytes(), b"NX"];
+        let args = ApplyArgs::new(&put).expect("five slices");
+        let op = inf_fabric::Op::ApplyNs {
+            token: FabricToken(1),
+            slot: KeySlot::new(0).expect("slot 0"),
+            cmd: 2,
+            ns: 16,
+            args,
+            program: true,
+        };
+        let lowered = inf_wire::ParserLimits::for_bulk_cap(1 << 20).max_frame_bytes;
+        let fmax = crate::limits::frame_bytes_max(lowered);
+        assert!(inf_fabric::encoded_len(&op) as u64 <= fmax, "a program frame passes Fmax");
+        let (mut plane, _reserve, _peer) = two_cells();
+        plane.set_frame_bound(lowered);
+        assert_eq!(plane.capacity, 2 * fmax);
+        assert!(plane.capacity >= 2 * inf_fabric::encoded_len(&op) as u64);
+    }
+
     /// Each general stage, of each point shape, costs exactly one
     /// credit; the stage that would take the reserve is refused with the
     /// fabric's own `NoCredit`, and a fan leg then takes the last credit.
@@ -484,14 +1125,11 @@ mod tests {
         ];
         for (stage, op) in ops.iter().enumerate() {
             let before = plane.fabric.credits(PEER);
-            assert_eq!(plane.stage_general(PEER, op), Ok(()), "stage {stage}");
+            assert_eq!(plane.stage_general(Turn::Fresh(PEER), op), Ok(()), "stage {stage}");
             assert_eq!(plane.fabric.credits(PEER), before - 1, "stage {stage} costs one credit");
         }
         let fourth = apply(&mut plane);
-        assert_eq!(
-            plane.stage_general(PEER, &fourth),
-            Err(SendError::NoCredit { needed: 2, available: 1 })
-        );
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &fourth), Err(Paced::NoCredit));
         let mut legs = FanLegs::open(&mut reserve, &refused);
         let op = leg(&mut plane);
         assert_eq!(plane.stage_fan_leg(&mut legs, PEER, &op), Ok(()));
@@ -514,7 +1152,7 @@ mod tests {
         assert_eq!(plane.stage_fan_leg(&mut legs, PEER, &second), Err(FanLegRefused::NotAscending));
         assert_eq!(plane.fabric.credits(PEER), before, "a refused leg stages nothing");
         assert_eq!(refused.get(), 1, "the refusal is counted once");
-        assert_eq!(plane.stage_general(PEER, &second.into_general()), Ok(()));
+        assert_eq!(plane.stage_general(Turn::Fresh(PEER), &second.into_general()), Ok(()));
         assert_eq!(plane.fabric.credits(PEER), before - 1);
         settle(legs);
     }
@@ -527,7 +1165,7 @@ mod tests {
         let refused = Cell::new(0);
         for _ in 0..3 {
             let op = apply(&mut plane);
-            assert_eq!(plane.stage_general(PEER, &op), Ok(()));
+            assert_eq!(plane.stage_general(Turn::Fresh(PEER), &op), Ok(()));
         }
         let mut legs = FanLegs::open(&mut reserve, &refused);
         let op = leg(&mut plane);

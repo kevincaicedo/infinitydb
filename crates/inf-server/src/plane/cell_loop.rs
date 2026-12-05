@@ -217,6 +217,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             if let Some(fd) = conn.enqueue(deferred) {
                 cx.push(IoOp::RecvDisarm { fd });
             }
+            let node = &self.shared.node;
+            node.conn_queue_bytes_max.set(node.conn_queue_bytes_max.get().max(conn.queue.bytes()));
             // A command queued for a parked pump wakes it; the flag
             // clears in this step, and the pump reads its queue in the
             // poll the wake queues.
@@ -977,6 +979,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             }
         });
         flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
+        wake_pairs(shared);
         // ADR-0177 D3: a verdict waiting with the `gated` task parked wakes
         // the task, even on a fabric-quiet iteration: an apply pump fills
         // its verdict in run_ready, not in this drain, and a task cannot
@@ -1366,6 +1369,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             let limits = crate::config::parser_limits(&self.shared.node.config.borrow());
             if limits != self.shared.parser_limits.get() {
                 self.shared.parser_limits.set(limits);
+                // ADR-0212 D7: the pairs' `Fmax` is read where the parser
+                // limits are pushed, so a pair and this cell's parsers move
+                // together; frames parsed under the old bound keep their
+                // size and still go out.
+                self.shared.fabric.borrow_mut().set_frame_bound(limits.max_frame_bytes);
                 self.shared.conns.borrow_mut().for_each_mut(|conn| match conn.slot_parts() {
                     SlotMut::Active { parser, .. }
                     | SlotMut::Ended { by: ClosedBy::Peer { parser, .. }, .. }

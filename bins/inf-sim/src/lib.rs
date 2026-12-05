@@ -80,6 +80,7 @@ pub mod nslifetimes;
 pub mod pressure;
 pub mod push_order;
 pub mod recovery;
+pub mod request_bytes;
 pub mod resp;
 pub mod sidecar;
 pub mod state;
@@ -111,6 +112,7 @@ pub use push_order::{PushOrderReport, run_push_order_scenario};
 pub use recovery::{
     RecoveryReport, RecoveryScenario, SealCensus, SeedClass, SpecVariant, run_recovery_scenario,
 };
+pub use request_bytes::{RequestBytesReport, run_request_bytes_scenario};
 pub use sidecar::{SidecarReport, SidecarScenario, run_sidecar_scenario};
 pub use steel::{SteelReport, SteelScenario, run_steel_scenario};
 pub use tiered::{TieredNodeReport, TieredScenario, run_tiered_scenario};
@@ -165,6 +167,7 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::single("m45-backfill"),
     ScenarioRow::single("m45-sidecar"),
     ScenarioRow::sweeps("m45-push-order"),
+    ScenarioRow::single("m45-request-bytes"),
     ScenarioRow::single("m1-pub-cross").with_default_leg(LegValue::PubTarget(PubTarget::Next)),
 ];
 
