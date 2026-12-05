@@ -53,7 +53,8 @@ const KEYS: u8 = 6;
 const MATCHES_MAX: usize = 4;
 const LIVE_MAX: usize = 3;
 const MOVES_MAX: usize = 200;
-const CASES: u32 = 2_000;
+/// The record's CI count (§6.2): ≈ 94 s in a debug build, beside the other tests.
+const CASES: u32 = 20_000;
 /// One group a tick: a tick slices once, so at most one walk begins in it.
 const SLICE: BackfillBudget = BackfillBudget { max_docs: 1, max_steps: 1 };
 const REST_TICKS: usize = 64;
