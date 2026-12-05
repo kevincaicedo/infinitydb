@@ -35,8 +35,9 @@ use inf_store::{
     AttachState, BackfillBudget, BackfillTickStats, COLLISION_KEY_PREFIX, CellStore,
     EvictionPolicy, ExpireCond, IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar,
     IndexSpec, IndexState, InternalDeadline, JsonSetOptions, KeyHasher, Keyspace, MaintLimits,
-    NsId, OpError, OrderedCursor, ParkedBy, PathMutation, PkRef, PressureConfig, SetExpire,
-    SetOptions, StopCause, StoreConfig, WriteClass, index_key_encode,
+    NsId, OpError, OrderedCursor, ParkedBy, PathMutation, PkRef, PressureConfig,
+    SCRATCH_RETAIN_ENTRIES, SetExpire, SetOptions, StopCause, StoreConfig, WriteClass,
+    index_key_encode,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -1083,9 +1084,11 @@ fn a_building_index_s_shortage_refuses_no_write() {
 
 /// The building index's share of the commit half's scratch, reserved at step 1
 /// apart from the holders' (ADR-0223 D10, D17): refused, its stop is noted. A
-/// `SET` and a `DEL` of a key it holds an entry of are admitted and park the
+/// `SET` and a `DEL` of a key it holds entries of are admitted and park the
 /// build for its shortage; an `EXPIRE` changes no document, and the build goes
 /// on to a fresh tree. In each the holder's tree is exact and nothing degrades.
+/// The key holds one entry past what a bracket's entry set retains, so its
+/// share is an allocation, the one place the point fires.
 #[test]
 fn a_building_index_s_refused_new_side_is_noted() {
     use inf_foundation::fault::{self, FaultSpec};
@@ -1100,9 +1103,11 @@ fn a_building_index_s_refused_new_side_is_noted() {
     let idoc = parse(r#"{"h":[0],"x":[2]}"#);
     let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
     let deadline = Some(InternalDeadline::At(LATER));
+    let stored = format!(r#"{{"h":[0],"x":{}}}"#, array(SCRATCH_RETAIN_ENTRIES, "1"));
     for leg in [Leg::Set, Leg::Del, Leg::Expire] {
         let mut ks = building_beside_holder();
-        put(&mut ks, KEY, r#"{"h":[0],"x":[1]}"#);
+        ks.db_mut(0).maint_limits_for_test(MaintLimits::SHIPPED);
+        put(&mut ks, KEY, &stored);
         fault::arm(inf_store::fault::IDX_NEW_SIDE_BUILD_REFUSE, FaultSpec::Always);
         let answer = bracketed(&mut ks, None, |store| match leg {
             Leg::Set => store.json_set(KEY, &document, Default::default(), NOW).map(|_| true),
@@ -1130,6 +1135,24 @@ fn a_building_index_s_refused_new_side_is_noted() {
         assert_eq!(entries(&ks, 2), expected(&[(KEY.to_vec(), 1)]), "equal to a fresh tree");
     }
     receipt::verified("idx_new_side_build_refuse", "build-shortage-noted");
+}
+
+/// A share the bracket's retained entry set already covers allocates nothing,
+/// so nothing refuses it (ADR-0223 D10): armed, the point never fires, and a
+/// `DEL` of a key the build holds an entry of leaves the build going.
+#[test]
+fn a_building_index_s_owned_new_side_is_never_refused() {
+    use inf_foundation::fault::{self, FaultSpec};
+    use inf_store::fault::IDX_NEW_SIDE_BUILD_REFUSE;
+    let mut ks = building_beside_holder();
+    put(&mut ks, KEY, r#"{"h":[0],"x":[1]}"#);
+    fault::arm(IDX_NEW_SIDE_BUILD_REFUSE, FaultSpec::Always);
+    let answer = del(&mut ks);
+    let fired = fault::fired(IDX_NEW_SIDE_BUILD_REFUSE);
+    fault::disarm(IDX_NEW_SIDE_BUILD_REFUSE);
+    assert_eq!(answer, Ok(true), "the DEL was refused");
+    assert_eq!(fired, 0, "a share the bracket owned was refused");
+    assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "the build parked");
 }
 
 // ---- the in-place lane ------------------------------------------------------

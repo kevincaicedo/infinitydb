@@ -26,9 +26,10 @@
 //!   set) degrades, counted
 //! - `idx_new_side_build_refuse` — `CellIndexes::reserve_new_side` (step 1's reservation of the
 //!   commit half's entry set: the building index's share, apart from the holders', once its
-//!   pass wrote rows) — the reservation refuses: the building index's stop is noted (`Shortage`),
-//!   its rows cut, and the write goes on; the bracket's end parks it where a key changed, and a
-//!   command that changes nothing leaves its build going (ADR-0223 D10, D17)
+//!   pass wrote rows, where the share needs capacity the bracket does not already own) — the
+//!   reservation refuses: the building index's stop is noted (`Shortage`), its rows cut, and
+//!   the write goes on; the bracket's end parks it where a key changed, and a command that
+//!   changes nothing leaves its build going (ADR-0223 D10, D17)
 //! - `idx_backing_refuse` — `ordered::directory::reserve` (every chunk and directory page of an
 //!   ordered map's node pools and suffix heap, and the heap's list heads) — the allocator's
 //!   refusal: a growing insert or append is the typed `NoMemory` with the tree unchanged, and a

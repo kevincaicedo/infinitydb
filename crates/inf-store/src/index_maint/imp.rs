@@ -308,11 +308,17 @@ impl AliasCtx<'_> {
     }
 }
 
+/// Whether `buf` already owns room for `additional` more: growth within it
+/// allocates nothing, so nothing can refuse it.
+fn owns<T>(buf: &Vec<T>, additional: usize) -> bool {
+    buf.capacity() - buf.len() >= additional
+}
+
 /// Grows a scratch buffer fallibly (ADR-0139 D10): capacity the
 /// bracket already owns is free; anything more is a `try_reserve`,
 /// and the `idx_scratch_refuse` fault point stands in for its failure.
 fn grow<T>(buf: &mut Vec<T>, additional: usize) -> Result<(), IdxMaintRefusal> {
-    if buf.capacity() - buf.len() >= additional {
+    if owns(buf, additional) {
         return Ok(());
     }
     if fault::fire(crate::fault::IDX_SCRATCH_REFUSE) {
@@ -1615,10 +1621,15 @@ impl CellIndexes {
         // The share is the building pass's rows: none where it noted (its
         // rows were cut) or did not run.
         let Some(ord) = building.filter(|_| scratch.old.len() > cut.old) else { return Ok(()) };
-        // The fault point stands in for the allocator's refusal of the share.
+        let (entries, key_bytes) = (scratch.old.len(), scratch.old_sums.key_bytes);
+        if owns(&scratch.new, entries) && owns(&scratch.bytes, key_bytes) {
+            return Ok(());
+        }
+        // The fault point stands in for the allocator's refusal of the share, as
+        // `grow`'s does: only where the share needs capacity the bracket does not own.
         let refused = fault::fire(crate::fault::IDX_NEW_SIDE_BUILD_REFUSE)
-            || grow(&mut scratch.new, scratch.old.len()).is_err()
-            || grow(&mut scratch.bytes, scratch.old_sums.key_bytes).is_err();
+            || grow(&mut scratch.new, entries).is_err()
+            || grow(&mut scratch.bytes, key_bytes).is_err();
         if !refused {
             return Ok(());
         }
