@@ -143,3 +143,9 @@ point = "catalog_cut_after_answer"
 tier = "node"
 test = "inf-server::index_catalog::a_cut_at_each_step_of_each_acceptance_leaves_meta_old_or_new"
 expect = "meta-new-answered"
+
+[[row]]
+point = "idx_admit_build_refuse"
+tier = "node"
+test = "inf-store::index_maint_meter::a_refused_build_share_is_noted_at_every_admit"
+expect = "admit-build-shortage-noted"

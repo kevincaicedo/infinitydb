@@ -156,8 +156,7 @@ impl CellIndexes {
     /// leaves the bracket in the same call, its rows cut (ADR-0223 D17).
     fn hook_parks_builder(&mut self, stopped: u64, cause: StopCause) {
         let Some(build) = self.scratch.build else { return };
-        // The plant: the hook parks the build and leaves its rows.
-        if stopped & (1 << build.ord) != 0 && !cfg!(inf_canary_hook_park_keeps_share) {
+        if stopped & (1 << build.ord) != 0 {
             self.build_leaves(cause);
         }
     }

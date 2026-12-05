@@ -135,14 +135,10 @@ impl MaintScratch {
         if self.new.is_empty() {
             self.bytes.truncate(build.cut.bytes);
         }
-        // The plants: the staged rows stay; or they are cut as `new`'s tail
-        // from the build's first row, a holder's sorted after it with them.
-        let first = self.new.iter().position(|e| e.ord & ORD_DEAD == 0 && e.ordinal() == ord);
-        let tail = if cfg!(inf_canary_step4_note_cuts_tail) { first } else { None };
+        // The plant: the staged rows stay.
         let kept = cfg!(inf_canary_step4_note_keeps_stages) && step4;
-        for (at, entry) in self.new.iter_mut().enumerate() {
-            let cut = entry.ordinal() == ord || tail.is_some_and(|first| at >= first);
-            if kept || entry.ord & ORD_DEAD != 0 || !cut {
+        for entry in &mut self.new {
+            if kept || entry.ord & ORD_DEAD != 0 || entry.ordinal() != ord {
                 continue;
             }
             entry.ord |= ORD_DEAD;

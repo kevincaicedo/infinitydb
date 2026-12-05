@@ -322,10 +322,19 @@ fn owns<T>(buf: &Vec<T>, additional: usize) -> bool {
 /// bracket already owns is free; anything more is a `try_reserve`,
 /// and the `idx_scratch_refuse` fault point stands in for its failure.
 fn grow<T>(buf: &mut Vec<T>, additional: usize) -> Result<(), IdxMaintRefusal> {
+    grow_at(buf, additional, crate::fault::IDX_SCRATCH_REFUSE)
+}
+
+/// `grow`, `point` standing in for the allocator's refusal.
+fn grow_at<T>(
+    buf: &mut Vec<T>,
+    additional: usize,
+    point: &'static str,
+) -> Result<(), IdxMaintRefusal> {
     if owns(buf, additional) {
         return Ok(());
     }
-    if fault::fire(crate::fault::IDX_SCRATCH_REFUSE) {
+    if fault::fire(point) {
         return Err(IdxMaintRefusal::ReserveMemory);
     }
     buf.try_reserve(additional).map_err(|_| IdxMaintRefusal::ReserveMemory)
@@ -334,14 +343,24 @@ fn grow<T>(buf: &mut Vec<T>, additional: usize) -> Result<(), IdxMaintRefusal> {
 /// Appends one encoded key to a phase's set, under the caps its sums
 /// hold and fallible growth.
 fn push_entry(
-    (bytes, list): (&mut Vec<u8>, &mut Vec<ScratchEntry>),
-    (sums, limits): (&mut PhaseSums, &MaintLimits),
+    bufs: (&mut Vec<u8>, &mut Vec<ScratchEntry>),
+    sums: (&mut PhaseSums, &MaintLimits),
     encoded: &[u8],
     ord: u16,
     hash: u64,
 ) -> Result<(), EvalStop> {
+    push_entry_at(bufs, sums, (encoded, ord, hash), crate::fault::IDX_SCRATCH_REFUSE)
+}
+
+/// `push_entry`, `point` standing in for the growth's refusal.
+fn push_entry_at(
+    (bytes, list): (&mut Vec<u8>, &mut Vec<ScratchEntry>),
+    (sums, limits): (&mut PhaseSums, &MaintLimits),
+    (encoded, ord, hash): (&[u8], u16, u64),
+    point: &'static str,
+) -> Result<(), EvalStop> {
     sums.take(encoded.len(), limits)?;
-    let grown = grow(bytes, encoded.len()).and_then(|()| grow(list, 1));
+    let grown = grow_at(bytes, encoded.len(), point).and_then(|()| grow_at(list, 1, point));
     if grown.is_err() {
         // The take is undone: what the sums hold is what was pushed.
         *sums = PhaseSums { entries: sums.entries - 1, key_bytes: sums.key_bytes - encoded.len() };
@@ -1650,11 +1669,17 @@ impl CellIndexes {
                 Some(apart) => scratch.new_sums.plus(apart.span()),
                 None => scratch.new_sums,
             };
+            // The build's growth is its own: its refusal a stop (ADR-0223 D10).
+            let point = match apart {
+                Some(_) => crate::fault::IDX_ADMIT_BUILD_REFUSE,
+                None => crate::fault::IDX_SCRATCH_REFUSE,
+            };
             let measured = if push {
                 let MaintScratch { bytes, new, key_buf, .. } = &mut *scratch;
                 let skips = Skips::Counted;
                 eval_keys(&mut index, &mut meter, root, &limits, key_buf, skips, |encoded| {
-                    push_entry((bytes, new), (&mut sums, &caps), encoded, ord as u16, hash)
+                    let row = (encoded, ord as u16, hash);
+                    push_entry_at((bytes, new), (&mut sums, &caps), row, point)
                 })
             } else {
                 let key_buf = &mut scratch.key_buf;
@@ -1853,8 +1878,10 @@ impl CellIndexes {
         if self.scratch.apart_ord().is_none() {
             return Ok(());
         }
-        // The build's share on top of the held: its stop is its note.
-        let both = held.plus(staged.build).plus(pending.build);
+        // The build's share on top of the held: its stop is its note. The
+        // plant: the build's share checked alone.
+        let build = staged.build.plus(pending.build);
+        let both = if cfg!(inf_canary_step4_build_sum_alone) { build } else { held.plus(build) };
         let point = crate::fault::IDX_ADMIT_BUILD_REFUSE;
         let stop = both.past(&caps).map_or_else(|| self.scratch.grow_build(pending, point), Err);
         match stop {
@@ -2042,6 +2069,11 @@ impl CellIndexes {
         let both = scratch.new_sums.plus(scratch.apart_sum().unwrap_or_default().span());
         let caps = self.limits;
         debug_assert!(both.span().past(&caps).is_none(), "the two shares pass the entry cap");
+        if let Some(build) = scratch.build {
+            let building = self.table.builder().map(|(ord, _)| ord);
+            let ord = Some(usize::from(build.ord));
+            debug_assert!(building == ord, "a builder that left its bracket holds a share");
+        }
         let Some(noted) = scratch.noted else { return };
         let ord = usize::from(noted.ord);
         let live = |e: &ScratchEntry| e.ord & ORD_DEAD == 0 && e.ordinal() == ord;

@@ -1784,6 +1784,13 @@ ordered_rows=(
   # asserts that only a lowered removal start stops a holder, and a release build would apply
   # the rewrite, which the test's own assertion refuses.
   "inf_canary_match_cap_sweeps crate-test inf-store test:index_maint_meter a_pre_image_past_a_lowered_match_cap_is_refused a holder's removal stopped"
+  "inf_canary_step4_bound_counts_build crate-test inf-store test:index_maint_meter a_patch_is_not_declined_for_the_build a patch declined for the build's rows"
+  "inf_canary_step4_sums_shared crate-test inf-store test:index_maint_meter two_staged_keys_keep_the_holders_sum_apart the second key refused for the build's rows of the first"
+  "inf_canary_step4_share_refuses crate-test inf-store test:index_maint_meter a_refused_build_share_is_noted_at_every_admit the write refused for the build's scratch"
+  "inf_canary_step4_note_keeps_stages crate-test inf-store test:index_maint_meter two_staged_keys_keep_the_holders_sum_apart a noted index holds a staged row"
+  "inf_canary_step4_note_keeps_old crate-test inf-store test:index_maint_meter a_step4_note_cuts_every_key a noted index holds a row of"
+  "inf_canary_step4_note_keeps_ranges crate-test inf-store test:index_maint_meter a_step4_note_cuts_every_key range past"
+  "inf_canary_step4_build_sum_alone crate-test inf-store test:index_maint_meter two_shares_stay_inside_the_cap the two shares pass the entry cap"
   # COPY's mini-bracket holds the cell's guard around its own begin and commit (ADR-0139 A1.1).
   # Planted, it begins with no guard, and the begin site's check finds it.
   "inf_canary_mini_skips_guard crate-test inf-store test:index_prospect a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted holds the cell's guard"

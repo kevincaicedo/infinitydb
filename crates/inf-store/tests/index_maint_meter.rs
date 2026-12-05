@@ -52,6 +52,8 @@ const ENTRIES_MAX: usize = 1 << 22;
 
 /// The indexes a node holds, each on its own.
 const INDEXES: usize = 64;
+/// The bracket's shipped entry cap.
+const BRACKET_CAP_SHIPPED: usize = MaintLimits::SHIPPED.entries_max;
 
 fn parse(json: &str) -> Vec<u8> {
     JsonParser::new().parse(json.as_bytes()).expect("fixture parses")
@@ -1234,9 +1236,14 @@ fn patched_under_the_build() -> Keyspace {
 /// place, or, the probe declined, the general lane's image. `true` when in
 /// place.
 fn incremented_as_the_plane(ks: &mut Keyspace) -> Result<bool, OpError> {
-    let program = compile(b"$.v[0]").expect("path compiles");
+    incremented_at(ks, "$.v[0]")
+}
+
+/// `incremented_as_the_plane` at `path`.
+fn incremented_at(ks: &mut Keyspace, at: &str) -> Result<bool, OpError> {
+    let program = compile(at.as_bytes()).expect("path compiles");
     let incr = ApplyOp::NumIncrBy(Number::I64(1));
-    let path = Some(("$.v[0]", WriteClass::Keeps));
+    let path = Some((at, WriteClass::Keeps));
     let answer = bracketed(ks, path, |store| {
         match store.json_patch_scalar(KEY, &program, &incr, NOW)? {
             Some(ScalarPatch::Number(_)) => return Ok(true),
@@ -1268,6 +1275,135 @@ fn a_patch_is_not_declined_for_the_build() {
     assert_eq!(admits, 1, "{red}");
     assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{red}: the build parks");
     assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.v[*]"), "{red}: the holder keeps it");
+}
+
+/// One bracket over `keys`, `body` its command, as the plane runs one; the
+/// refusal when the pre-half refuses it.
+fn bracketed_keys<R>(
+    ks: &mut Keyspace,
+    keys: &[&[u8]],
+    body: impl FnOnce(&mut CellStore) -> R,
+) -> Result<R, IdxMaintRefusal> {
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = match ks.idx_bracket_begin(NS, keys, None) {
+        Ok(bracket) => bracket,
+        Err(refusal) => {
+            ks.idx_bracket_exit(NS);
+            return Err(refusal);
+        }
+    };
+    let result = body(ks.db_mut(0));
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+    Ok(result)
+}
+
+/// `JSON.SET key $ json` for each pair, in one bracket over their keys.
+fn set_all(ks: &mut Keyspace, docs: &[(&[u8], String)]) -> Result<(), OpError> {
+    let keys: Vec<&[u8]> = docs.iter().map(|(key, _)| *key).collect();
+    let answer = bracketed_keys(ks, &keys, |store| {
+        for (key, json) in docs {
+            let idoc = parse(json);
+            let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+            store.json_set(key, &document, Default::default(), NOW)?;
+        }
+        Ok(())
+    });
+    answer.expect("the pre-half admits new keys")
+}
+
+/// `building_beside_holder` with the entry cap lowered to `entries_max`.
+fn capped_beside_holder(entries_max: usize) -> Keyspace {
+    let mut ks = building_beside_holder();
+    let lowered = MaintLimits { insert_entries_max: 1_024, entries_max, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    ks
+}
+
+/// W20 (ADR-0223 D10, D15): two documents in one bracket, the build's rows of
+/// the first at the cap less the holder's one. The second key's holder is
+/// measured on the holders' sum alone, so it is not refused; the build, on
+/// both sums, stops there, and its note kills the first key's staged rows.
+#[test]
+fn two_staged_keys_keep_the_holders_sum_apart() {
+    let mut ks = capped_beside_holder(600);
+    let first = format!(r#"{{"h":[0],"x":{}}}"#, array(599, "1"));
+    let second = r#"{"h":[0],"x":[1]}"#.to_string();
+    let answer = set_all(&mut ks, &[(KEY, first), (b"k1", second)]);
+    let red = "the second key refused for the build's rows of the first";
+    assert_eq!(answer, Ok(()), "{red}");
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{red}: the build parks");
+    assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.h[*]"), "the holder holds the key");
+    assert!(degraded(&ks, 1).is_empty(), "the holder degraded");
+}
+
+/// W25 (I23): two keys whose build rows fit the entry cap by themselves and
+/// pass it with the holders': the build is noted at the admit that passes it,
+/// and the two sums never pass the cap together.
+#[test]
+fn two_shares_stay_inside_the_cap() {
+    let mut ks = capped_beside_holder(500);
+    let json = format!(r#"{{"h":{},"x":{}}}"#, array(150, "0"), array(150, "1"));
+    let answer = set_all(&mut ks, &[(KEY, json.clone()), (b"k1", json)]);
+    let red = "the two shares pass the entry cap";
+    assert_eq!(answer, Ok(()), "{red}");
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{red}: the build parks");
+    assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.h[*]"), "the holder holds the key");
+}
+
+/// R40 (ADR-0223 D17; I7, I20): a key the build holds rewritten past its B
+/// alone, beside a first key it staged rows for: the note at step 4 cuts the
+/// build's `old` rows, its runs and its staged rows of both keys.
+#[test]
+fn a_step4_note_cuts_every_key() {
+    let mut ks = capped_beside_holder(BRACKET_CAP_SHIPPED);
+    put(&mut ks, KEY, r#"{"h":[0],"x":[1,2]}"#);
+    let past = format!(r#"{{"h":[0],"x":{}}}"#, array(1_100, "1"));
+    let fits = r#"{"h":[0],"x":[3]}"#.to_string();
+    let answer = set_all(&mut ks, &[(b"k1", fits), (KEY, past)]);
+    let red = "a noted index holds a row";
+    assert_eq!(answer, Ok(()), "{red}");
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{red}: the build parks");
+    assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.h[*]"), "the holder holds the key");
+}
+
+/// R39 (ADR-0223 D10, D17): the build's share of the scratch refused at step
+/// 4, in `prospect` and in place: each write admitted, the build parked for
+/// its shortage, the holder whole. Armed past the capacity the bracket owns,
+/// the point fires in each. A lone move's build rows are the capacity step 1
+/// already owns for its pre-images, so no move leg can need more.
+#[test]
+fn a_refused_build_share_is_noted_at_every_admit() {
+    use inf_foundation::fault::{self, FaultSpec};
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    enum Leg {
+        Prospect,
+        InPlace,
+    }
+    let short = AttachState::Parked(ParkedBy::Stop(StopCause::Shortage));
+    let red = "the write refused for the build's scratch";
+    let point = inf_store::fault::IDX_ADMIT_BUILD_REFUSE;
+    let wide = SCRATCH_RETAIN_ENTRIES;
+    for leg in [Leg::Prospect, Leg::InPlace] {
+        let mut ks = capped_beside_holder(BRACKET_CAP_SHIPPED);
+        ks.db_mut(0).maint_limits_for_test(MaintLimits::SHIPPED);
+        put(&mut ks, KEY, &format!(r#"{{"h":[0],"x":{}}}"#, array(wide, "1")));
+        fault::arm(point, FaultSpec::Always);
+        let answer = match leg {
+            Leg::Prospect => {
+                let json = format!(r#"{{"h":[0],"x":{}}}"#, array(2 * wide, "2"));
+                set_all(&mut ks, &[(KEY, json)]).map(|()| true)
+            }
+            Leg::InPlace => incremented_at(&mut ks, "$.x[0]"),
+        };
+        let fired = fault::fired(point);
+        fault::disarm(point);
+        assert!(fired >= 1, "VACUOUS: {leg:?}: the build's share was never refused");
+        assert_eq!(answer, Ok(true), "{leg:?}: {red}");
+        assert_eq!(phase(&ks, 2), short, "{leg:?}: the build parks for its shortage");
+        assert!(degraded(&ks, 1).is_empty(), "{leg:?}: the holder degraded");
+    }
+    receipt::verified("idx_admit_build_refuse", "admit-build-shortage-noted");
 }
 
 // ---- backfill ---------------------------------------------------------------
