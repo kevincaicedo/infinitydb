@@ -384,9 +384,9 @@ struct QueueBytes {
 
 impl QueueBytes {
     /// Whether an account of `bytes` is at its high water (ADR-0212 D7):
-    /// the one reading of the mark, by the receive's disarm and by PARSE,
-    /// which takes no further command from a buffer there, so the queue
-    /// holds at most the mark and the one frame completed below it.
+    /// the one reading of the mark, by the receive's disarm once a received
+    /// buffer is queued; the bound that leaves the queue is
+    /// [`crate::limits::CONN_QUEUE_BYTES_HIGH_WATER`]'s crossing.
     fn at_high_water(bytes: u64) -> bool {
         // Canary: the mark is never read, so the count alone disarms the
         // receive and PARSE queues whole buffers past the mark.

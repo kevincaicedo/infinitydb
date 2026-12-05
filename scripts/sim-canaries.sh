@@ -1952,7 +1952,7 @@ ordered_rows=(
   "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
   # In DST (ADR-0212 F1): the queue's byte mark is never read, so only the count disarms the
   # receive, and the flood's queue client's small SETs queue behind its held maximum frame, past
-  # the mark and one frame.
+  # the mark, one frame and one receive buffer (F1's bound under the recorded deviation from D7).
   "inf_canary_queue_bytes_unmarked m45-request-bytes queue.bound"
   # ADR-0212 D7 (K29): a command the pump holds leaves its queue's charge.
   "inf_canary_queue_held_uncharged crate-test inf-server lib a_held_command_stays_charged_until_its_release the held command left"

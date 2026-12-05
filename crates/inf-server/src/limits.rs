@@ -441,8 +441,10 @@ pub(crate) const fn pair_charges(cells: u16, data_credits: u32) -> Result<Option
 /// PARSE queued and of the one its pump holds until it executes or stages
 /// its last op. Unit: flat command bytes per connection. Owner: the
 /// connection's `QueueBytes`. Crossing: the receive disarms, TCP pushes
-/// back, and the queue holds at most this plus one frame the parser
-/// completed.
+/// back. The disarm reads the mark once a received buffer, after PARSE
+/// queued every command the buffer completed, so the queue holds at most
+/// this, one frame and the rest of one receive buffer: a recorded deviation
+/// from D7's mark and one frame (REPLY-BYTES's, until its Done).
 pub const CONN_QUEUE_BYTES_HIGH_WATER: u64 = 1 << 20;
 
 /// The queue's bytes at or under which a disarmed receive re-arms, the
