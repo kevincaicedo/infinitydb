@@ -71,9 +71,10 @@ impl MaintScratch {
     pub(super) fn settle_sums(&mut self, start: ScratchMark) {
         let pushed = self.new_span(start.new..self.new.len());
         self.new_sums = start.new_sums.plus(pushed.held);
-        // The plant: the build's rows are summed with the holders'.
+        // The plant: the build's rows are summed with the holders', not apart.
         if cfg!(inf_canary_step4_sums_shared) {
             self.new_sums = self.new_sums.plus(pushed.build);
+            return;
         }
         if let Some(BuildShare { sum: BuildSum::Apart(sum), .. }) = &mut self.build {
             *sum = start.apart.unwrap_or_default().plus(pushed.build);
@@ -172,6 +173,8 @@ impl MaintScratch {
                 self.new_sums.key_bytes -= usize::from(entry.len);
             }
         }
+        // I7 at the cut: no run names a row past `old`.
+        self.debug_assert_runs_in_old();
         let bit = 1u64 << ord;
         let share = (self.reserved & bit != 0).then_some(ord);
         self.reserved &= !bit;
