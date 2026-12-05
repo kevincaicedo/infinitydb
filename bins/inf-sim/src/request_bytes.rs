@@ -3,8 +3,8 @@
 //! One node of [`CELLS`] cells runs four schedules in turn, each to its end:
 //!
 //! 1. **Flood.** Every origin pipelines maximum-value `SET`s to keys one owner holds, and one
-//!    client of each origin a maximum `SET` and then small ones past its queue's byte mark. Once
-//!    every frame is parsed, while the origins' pairs still hold or wait on them,
+//!    client of each origin [`QUEUE_MAX_SETS`] of them and then small ones, past its queue's byte
+//!    mark. Once every frame is parsed, while the origins' pairs still hold or wait on them,
 //!    `proto-max-bulk-len` is lowered to 1mb from the owner.
 //! 2. **Rename.** Under 1mb, read at the origin, two clients of one origin build a maximum string
 //!    by `APPEND`s of 1 MiB, give it a deadline and `RENAME` it to a key of `MAX_KEY_LEN` bytes
@@ -26,10 +26,12 @@
 //! at most 3 × Fmax (ADR-0212 D7), Fmax computed here from `limits` at the largest
 //! `proto-max-bulk-len` the run sets: the larger of the parser's frame bound and the largest
 //! program frame, plus the codec's per-op overhead; and every cell's queue high water at most its
-//! byte mark plus one frame. F4: a schedule ends when every client holds every reply and every
-//! subscriber every message; cells that make no progress for [`QUIET_STEPS`] steps while any is
-//! owed are quiescent with a client that reads all it is sent still waiting: red, read at each end
-//! and at each wait for a schedule's frames to be parsed. Every reply that is an error is red.
+//! byte mark, one frame and the rest of one receive buffer, a recorded deviation from ADR-0212
+//! D7's mark and one frame (REPLY-BYTES's, until its Done). F4: a schedule ends when every client
+//! holds every reply and every subscriber every message; cells that make no progress for
+//! [`QUIET_STEPS`] steps while any is owed are quiescent with a client that reads all it is sent
+//! still waiting: red, read at each end and at each wait for a schedule's frames to be parsed.
+//! Every reply that is an error is red.
 //! ADR-0212 A2's rows: F9, in the rename schedule alone, a waiter on the origin's pair while it
 //! holds less than two maximum values; F10, a grant client reading its reply at an earlier step
 //! than an older waiter's; F11, a fan leg any cell refused (ADR-0192 D3: a leg never waits).
@@ -71,8 +73,9 @@ const STALL_STEPS_MAX: u64 = 64;
 const VALUE_MAX: usize = inf_store::MAX_VAL_LEN;
 /// A maximum publish's message, under the 16mb key with room for its channel.
 const MESSAGE_BYTES: usize = inf_wire::DEFAULT_MAX_BULK_BYTES - 1024;
-/// The queue client's small `SET`s after its maximum one: 3 MiB, past the mark, so a queue that
-/// takes them behind its held maximum frame passes the mark and one frame by some 2 MB.
+/// The queue client's maximum `SET`s, then its small ones, some 104 MB: a queue that takes them
+/// behind its held maximum frame, past the mark, holds frames past F1's queue bound.
+const QUEUE_MAX_SETS: usize = 6;
 const SMALL_SETS: usize = 48;
 const SMALL_VALUE_BYTES: usize = 64 << 10;
 /// The pipelines each publishing cell sends, each of two publishes.
@@ -111,9 +114,19 @@ const fn frame_bytes_max_at_default() -> u64 {
 const PAIR_CAPACITY_AT_DEFAULT: u64 = 2 * frame_bytes_max_at_default();
 /// F1's pair bound: `k × Fmax` and the one frame an empty account admits past it.
 const PAIR_BYTES_BOUND: u64 = PAIR_CAPACITY_AT_DEFAULT + frame_bytes_max_at_default();
-/// F1's queue bound: the byte mark and the one frame the parser completed past it.
+/// F1's queue bound: the byte mark, one frame the parser completed and the rest of one receive
+/// buffer, since the receive's disarm reads the mark once a buffer, after PARSE queued every
+/// command the buffer completed. A recorded deviation from ADR-0212 D7's mark and one frame
+/// (REPLY-BYTES's, until its Done).
 const QUEUE_BYTES_BOUND: u64 = inf_server::limits::CONN_QUEUE_BYTES_HIGH_WATER
-    + inf_wire::ParserLimits::for_bulk_cap(inf_wire::DEFAULT_MAX_BULK_BYTES).max_frame_bytes as u64;
+    + inf_wire::ParserLimits::for_bulk_cap(inf_wire::DEFAULT_MAX_BULK_BYTES).max_frame_bytes as u64
+    + RECV_BUFFER_BYTES as u64;
+// The queue client's pipeline exceeds F1's queue bound by a quarter of it at least, so the plant
+// that never reads the mark has the bytes to pass it with margin.
+const _: () = assert!(
+    (QUEUE_MAX_SETS * VALUE_MAX + SMALL_SETS * SMALL_VALUE_BYTES) as u64
+        > QUEUE_BYTES_BOUND + QUEUE_BYTES_BOUND / 4
+);
 
 type Plane = ServerPlane<NoopObserver, StdSegmentFs>;
 
@@ -438,7 +451,7 @@ impl Run {
                 self.queue_red = true;
                 self.violations.push(format!(
                     "queue.bound: cell {origin}'s queue high water {queue} B at step {step}, \
-                     past the mark plus one frame = {QUEUE_BYTES_BOUND} B"
+                     past the mark, a frame and a receive buffer = {QUEUE_BYTES_BOUND} B"
                 ));
             }
         }
@@ -585,6 +598,7 @@ fn flood(run: &mut Run, owner: usize) {
         let key = owned_by(owner, &label);
         let mut pipeline = vec![wire(&[b"SET", &key, &value])];
         if label.starts_with("flood.queue") {
+            pipeline.extend((1..QUEUE_MAX_SETS).map(|_| wire(&[b"SET", &key, &value])));
             for n in 0..SMALL_SETS {
                 let small_key = owned_by(owner, &format!("{label}.{n}"));
                 pipeline.push(wire(&[b"SET", &small_key, &small]));
