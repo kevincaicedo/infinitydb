@@ -151,6 +151,11 @@ pub struct IdxCounters {
     pub prune_counted: u64,
     /// Admits step 4's measure refused (ADR-0223 D15, D14).
     pub meter_refused: u64,
+    /// Holders a spent removal meter stopped, at step 1, a hook, an alias
+    /// member or a commit-half evaluation (ADR-0223 D15): 0 on every cell
+    /// unless a test lowered the removal start, since every stored state
+    /// fits its holders (I-M).
+    pub meter_removal_degraded: u64,
 }
 
 impl IdxCounters {
@@ -184,6 +189,7 @@ impl IdxCounters {
         self.attach_defects += other.attach_defects;
         self.prune_counted += other.prune_counted;
         self.meter_refused += other.meter_refused;
+        self.meter_removal_degraded += other.meter_removal_degraded;
     }
 
     #[cfg(feature = "doc")]

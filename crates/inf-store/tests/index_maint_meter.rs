@@ -29,10 +29,11 @@ use inf_doc::{CanonicalDoc, DocLimits, HEADER_LEN, JsonParser, Number, ScalarPat
 use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_store::{
-    AttachState, BackfillBudget, BackfillTickStats, COLLISION_KEY_PREFIX, CellStore, ExpireCond,
-    IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState,
-    InternalDeadline, KeyHasher, Keyspace, MaintLimits, NsId, OpError, OrderedCursor, ParkedBy,
-    PathMutation, PkRef, SetOptions, StopCause, StoreConfig, WriteClass, index_key_encode,
+    AttachState, BackfillBudget, BackfillTickStats, COLLISION_KEY_PREFIX, CellStore,
+    EvictionPolicy, ExpireCond, IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar,
+    IndexSpec, IndexState, InternalDeadline, JsonSetOptions, KeyHasher, Keyspace, MaintLimits,
+    NsId, OpError, OrderedCursor, ParkedBy, PathMutation, PkRef, PressureConfig, SetExpire,
+    SetOptions, StopCause, StoreConfig, WriteClass, index_key_encode,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -559,6 +560,157 @@ fn a_string_over_a_noted_document_parks_the_build() {
         assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{red}: {} keys", keys.len());
         assert_eq!(phase(&ks, 1), AttachState::Converged, "the holder serves");
     }
+}
+
+/// `put` with a deadline a millisecond after `NOW`: a volatile key.
+fn put_volatile(ks: &mut Keyspace, key: &[u8], json: &str) {
+    let idoc = parse(json);
+    let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    let expire = SetExpire::At(Nanos(NOW.0 + 1_000_000));
+    let opts = JsonSetOptions { expire, ..JsonSetOptions::default() };
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[key], None).expect("admitted");
+    ks.db_mut(0).json_set(key, &document, opts, NOW).expect("set");
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+}
+
+/// The write gate under a 1-byte limit: every volatile key evicted, and the
+/// command's answer `-OOM`.
+fn gate_evicts_volatile(ks: &mut Keyspace) {
+    let pressure = |limit_bytes, policy| PressureConfig { limit_bytes, policy, samples: 5 };
+    ks.set_pressure(pressure(1, EvictionPolicy::VolatileTtl));
+    assert!(ks.free_for_write(NOW).is_err(), "a 1-byte limit answers -OOM");
+    ks.set_pressure(pressure(0, EvictionPolicy::NoEviction));
+}
+
+/// `k1` and `dying` beside the building index, each holding 600 of its
+/// `1`s, `dying` volatile; the entry cap lowered so the two keys' sum is
+/// past it: a bracket over both notes the build at step 1, on their sum.
+fn noted_beside(dying: &[u8], aliases: &[Vec<u8>]) -> Keyspace {
+    let mut ks = building_beside_holder();
+    let json = format!(r#"{{"h":[0],"x":{}}}"#, array(600, "1"));
+    for alias in aliases {
+        put(&mut ks, alias, r#"{"h":[0]}"#);
+    }
+    put_volatile(&mut ks, dying, &json);
+    put(&mut ks, b"k1", &json);
+    let lowered =
+        MaintLimits { insert_entries_max: 1_024, entries_max: 1_000, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    ks
+}
+
+/// A bracket over `dying` and `k1` noting the build, the gate evicting
+/// `dying`, then `body`.
+fn gate_in_noted_bracket(ks: &mut Keyspace, dying: &[u8], body: impl FnOnce(&mut CellStore)) {
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[dying, b"k1"], None).expect("admitted");
+    gate_evicts_volatile(ks);
+    body(ks.db_mut(0));
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+}
+
+/// The gate's hook measures and removes a dying document's entries under a
+/// noted build too (ADR-0223 D17): the command then ends `-OOM`, nothing
+/// changed, the note is dropped and the build converges without them. Where
+/// the hook's alias walk is `Over`, the noted build stops with the holder,
+/// and a commit that stops it again keeps the first cause and one trip.
+#[test]
+fn the_gate_s_hook_reaches_a_noted_build() {
+    let mut ks = noted_beside(b"k0", &[]);
+    gate_in_noted_bracket(&mut ks, b"k0", |_| {});
+    settle(&mut ks, &[1, 2], 64);
+    assert_eq!(phase(&ks, 2), AttachState::Converged, "the note was dropped");
+    let dead = PkRef::from_key_hash(KeyHasher::default().hash(b"k0")).to_raw();
+    let stays = entries(&ks, 2).iter().any(|(_, at)| *at == dead);
+    assert!(!stays, "the evicted key's entry stays in a noted build");
+    let over = AttachState::Parked(ParkedBy::Stop(StopCause::Over));
+    let aliases: Vec<Vec<u8>> = (b'b'..=b'j').map(|m| alias_key(25, m)).collect();
+    for delete in [false, true] {
+        let mut ks = noted_beside(&alias_key(25, b'a'), &aliases);
+        gate_in_noted_bracket(&mut ks, &alias_key(25, b'a'), |store| {
+            if delete {
+                assert!(store.del(b"k1", NOW), "k1 is live");
+            }
+        });
+        assert_eq!(ks.idx_counters_total().alias_walk_over, 1, "VACUOUS: the walk is Over");
+        assert_eq!(phase(&ks, 2), over, "the hook's Over spared the noted build");
+        assert_eq!(phase(&ks, 1), AttachState::Vetoed, "the holder stops with it");
+        let trips = ks.idx_counters(NS, IndexId(2)).expect("attached").degraded_trips;
+        assert_eq!(trips, 1, "idx_degraded_trips {trips} for one index (deleted: {delete})");
+    }
+}
+
+/// `JSON.SET KEY $.x` over an expired document the body reaps, `$.y`'s
+/// index pruned: the void prune's hook removes the pruned index's entries
+/// alone, and the diff the other's, each found once (ADR-0223 D4).
+#[test]
+fn a_void_prune_hooks_the_pruned_index_alone() {
+    let mut ks = keyspace(&["$.x".to_string(), "$.y".to_string()]);
+    put_volatile(&mut ks, KEY, r#"{"x":1,"y":2}"#);
+    let idoc = parse(r#"{"x":3,"y":2}"#);
+    let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    let later = Nanos(NOW.0 + 1_000_000_000);
+    let path = Some(("$.x", WriteClass::Keeps));
+    let replaced = bracketed(&mut ks, path, |store| store.json_replace(KEY, &document, later));
+    assert_eq!(replaced, Ok(Ok(false)), "the body reaps the expired document");
+    assert_eq!(ks.idx_counters_total().prune_void, 1, "VACUOUS: the prune was voided");
+    assert!(entries(&ks, 1).is_empty() && entries(&ks, 2).is_empty(), "the dead key's entries");
+}
+
+/// A removal start lowered to 1,000 under one index on `$.h[*]`: `a` and
+/// its alias `b` each charge about 602, so one fits and the two together
+/// do not. Each member's evaluation is its own removal half: deleting `a`,
+/// in a bracket or at the gate, marks `b`'s entries held and degrades
+/// nothing (ADR-0223 D9, D15).
+#[test]
+fn an_alias_member_measures_on_its_own_meter() {
+    let doc = format!(r#"{{"h":{}}}"#, array(600, "0"));
+    let lowered = MaintLimits { removal_entries_max: 1_000, ..MaintLimits::SHIPPED };
+    let (a, b) = (alias_key(23, b'a'), alias_key(23, b'b'));
+    for gate in [false, true] {
+        let mut ks = keyspace(&["$.h[*]".to_string()]);
+        if gate {
+            put_volatile(&mut ks, &a, &doc);
+        } else {
+            put(&mut ks, &a, &doc);
+        }
+        put(&mut ks, &b, &doc);
+        ks.db_mut(0).maint_limits_for_test(lowered);
+        if gate {
+            gate_evicts_volatile(&mut ks);
+        } else {
+            assert_eq!(del_keys(&mut ks, &[&a]), Ok(()), "a removal is never refused");
+        }
+        let red = "an alias member's diff walk shared the key's meter";
+        assert_eq!(degraded(&ks, 1), Vec::<u32>::new(), "{red} (gate: {gate})");
+        assert_eq!(ks.idx_counters_total().alias_kept, 1, "VACUOUS: b holds the entry");
+        assert_eq!(ks.idx_counters_total().meter_removal_degraded, 0);
+    }
+}
+
+/// A removal start lowered below a stored document's charge, the one row
+/// where a holder's removal can stop: a rewrite's step 1 sweeps, the
+/// bracket opens and the write applies, counted (ADR-0223 D15, D12).
+#[test]
+fn a_spent_removal_meter_sweeps_and_the_write_applies() {
+    let mut ks = keyspace(&["$.h[*]".to_string()]);
+    set_root(&mut ks, &parse(&format!(r#"{{"h":{}}}"#, array(600, "0"))));
+    let lowered = MaintLimits { removal_entries_max: 500, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    let idoc = parse(r#"{"h":[1]}"#);
+    let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    let root = Some(("$", WriteClass::Keeps));
+    let answer = bracketed(&mut ks, root, |store| {
+        store.json_set(KEY, &document, Default::default(), NOW).map(drop)
+    });
+    assert_eq!(answer, Ok(Ok(())), "a removal meter's spend refused the write");
+    assert_eq!(degraded(&ks, 1), [1], "the participating set is swept");
+    assert_eq!(ks.idx_counters_total().meter_removal_degraded, 1);
+    let frozen = ks.db_mut(0).json_freeze(KEY, NOW).expect("a document").expect("live");
+    assert_eq!(&frozen[..], &parse(r#"{"h":[1]}"#)[..], "the write applied");
 }
 
 // ---- the in-place lane ------------------------------------------------------

@@ -31,6 +31,9 @@ pub struct MaintLimits {
     pub key_bytes_max: usize,
     /// The walk units a tick spends walking this store.
     pub walk_tick_units: u64,
+    /// A removal half's meter: the ceiling, 2²², whatever B is. Lowered by a
+    /// test alone, where a holder's removal can stop (ADR-0223 D15's I-M).
+    pub removal_entries_max: u64,
 }
 
 impl MaintLimits {
@@ -40,6 +43,7 @@ impl MaintLimits {
         entries_max: BRACKET_ENTRY_CAP,
         key_bytes_max: BRACKET_KEY_BYTES_MAX,
         walk_tick_units: WALK_TICK_CHARGES_MAX,
+        removal_entries_max: PATH_WALK_ENTRIES_MAX,
     };
 
     /// T (ADR-0223 D15): an evaluation of b tape bytes charges at most 2b,
@@ -51,6 +55,12 @@ impl MaintLimits {
         let caps = if entries < keys { entries } else { keys };
         let half_b = self.insert_entries_max / 2;
         CountThreshold(if half_b < caps { half_b } else { caps })
+    }
+
+    /// Whether a removal half starts below the ceiling: only a test's, where
+    /// a holder's removal stop is reachable (ADR-0223 D15's I-M).
+    pub(crate) fn removal_lowered(&self) -> bool {
+        self.removal_entries_max < PATH_WALK_ENTRIES_MAX
     }
 }
 
@@ -153,8 +163,8 @@ impl From<EvalError> for EvalStop {
 /// stays spent.
 pub(crate) struct StateMeter {
     meter: EntryMeter,
-    /// What it started at: `None` for a counting meter.
-    start: Option<u64>,
+    /// What it started at.
+    start: u64,
     spent: bool,
     /// The charges its evaluations took: a walk's units (ADR-0223 A1).
     charged: u64,
@@ -165,7 +175,7 @@ impl StateMeter {
     pub(crate) fn insert(entries_max: u64) -> StateMeter {
         #[allow(clippy::disallowed_methods, reason = "meter: one a state (ADR-0223 D15)")]
         let meter = EntryMeter::with_limit(entries_max);
-        StateMeter { meter, start: Some(entries_max), spent: false, charged: 0 }
+        StateMeter { meter, start: entries_max, spent: false, charged: 0 }
     }
 
     /// The in-place lane's and a tail's post-image: the ceiling, since the
@@ -174,27 +184,21 @@ impl StateMeter {
         StateMeter::insert(PATH_WALK_ENTRIES_MAX)
     }
 
-    /// A removal half's: the ceiling, 2²², whatever B is (ADR-0223 D15).
-    pub(crate) fn removal() -> StateMeter {
-        StateMeter::removal_after(0)
+    /// A removal half's (step 1, a hook, an alias member, a commit-half
+    /// evaluation): the ceiling, 2²², whatever B is (ADR-0223 D15).
+    pub(crate) fn removal(limits: &MaintLimits) -> StateMeter {
+        StateMeter::removal_after(limits, 0)
     }
 
     /// Step 1's building pass: the ceiling less what the holders' pass
     /// charged the same state, so the two passes spend one meter.
-    pub(crate) fn removal_after(charged: u64) -> StateMeter {
-        debug_assert!(charged <= PATH_WALK_ENTRIES_MAX, "a pass charges at most its meter");
-        let left = PATH_WALK_ENTRIES_MAX - charged;
+    pub(crate) fn removal_after(limits: &MaintLimits, charged: u64) -> StateMeter {
+        let start = limits.removal_entries_max;
+        debug_assert!(charged <= start, "a pass charges at most its meter");
+        let left = start.saturating_sub(charged);
         #[allow(clippy::disallowed_methods, reason = "meter: one a state (ADR-0223 D15)")]
         let meter = EntryMeter::with_limit(left);
-        StateMeter { meter, start: Some(left), spent: false, charged: 0 }
-    }
-
-    /// A meter that stops nothing: a hook's, a commit half's, a walk's and a
-    /// replay's until each measures (ADR-0223 D15's starts).
-    pub(crate) fn counting() -> StateMeter {
-        #[allow(clippy::disallowed_methods, reason = "meter: counts only (ADR-0223 D15)")]
-        let meter = EntryMeter::replay();
-        StateMeter { meter, start: None, spent: false, charged: 0 }
+        StateMeter { meter, start: left, spent: false, charged: 0 }
     }
 
     /// One index's evaluation of the state: refused at once where an earlier
@@ -221,7 +225,7 @@ impl StateMeter {
     /// an evaluation, so nothing bounds a state's walks together.
     fn begin_evaluation(&mut self) -> Result<(), EvalStop> {
         if cfg!(inf_canary_maint_meter_per_eval) {
-            *self = self.start.map_or_else(StateMeter::counting, StateMeter::insert);
+            *self = StateMeter::insert(self.start);
         }
         // The plant: a spent meter charged again.
         if self.spent && !cfg!(inf_canary_spent_unlatched) {
@@ -234,10 +238,10 @@ impl StateMeter {
     /// starts anew, so a state spends 2 × B; it is not measured at all.
     pub(crate) fn share_with_building(&mut self) {
         if cfg!(inf_canary_building_meter_restarts) {
-            *self = self.start.map_or_else(StateMeter::counting, StateMeter::insert);
+            *self = StateMeter::insert(self.start);
         }
         if cfg!(inf_canary_commit_uncounts_building) {
-            *self = StateMeter::counting();
+            *self = StateMeter::insert_unchanged();
         }
     }
 }

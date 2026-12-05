@@ -1269,6 +1269,7 @@ ordered_rows=(
   # A walk counts the store's holders with the walking index, on one meter and the caps' sums
   # (ADR-0223 D15). Planted, the walking index is measured alone, and the second build converges:
   # the schedule's store then holds a document its converged indexes cannot hold together.
+  "inf_canary_alias_members_share_walk crate-test inf-store test:index_maint_meter an_alias_member_measures_on_its_own_meter an alias member's diff walk shared the key's meter"
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_later_index_that_passes_the_ceiling_parks_its_own_build the walking index measured alone"
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_later_index_that_passes_the_entry_cap_parks_its_own_build the walking index measured alone"
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged passes its converged indexes together"
@@ -1633,6 +1634,7 @@ ordered_rows=(
   # ADR-0216 D2, D4, D8, D20: the writer's index book, a plant a rule, each
   # judged by the property it breaks.
   # A delta that names a value other than its counter's next is accepted (ADR-0216 D4).
+  "inf_canary_hook_skips_noted crate-test inf-store test:index_maint_meter the_gate_s_hook_reaches_a_noted_build the evicted key's entry stays in a noted build"
   "inf_canary_idx_accepts_not_next crate-test inf-store test:index_book a_delta_names_the_counters_next_or_is_refused writer.next_only"
   # A declaration delta's verdict is answered before its META swap returns (ADR-0189 D2).
   "inf_canary_idx_answer_before_swap crate-test inf-server lib a_verdict_is_answered_over_a_durable_payload writer.ack_after_swap"
@@ -1851,6 +1853,7 @@ ordered_rows=(
   # ADR-0139 A1, D4's overwrite row: a document overwritten by a value that is not a document,
   # with no bracket covering its key, leaves its entries through its hook. Planted, the overwrite
   # runs no hook and the old entries stay in the trees.
+  "inf_canary_over_spares_noted crate-test inf-store test:index_maint_meter the_gate_s_hook_reaches_a_noted_build the hook's Over spared the noted build"
   "inf_canary_overwrite_not_a_death crate-test inf-store test:index_maint_meter a_string_over_a_noted_document_parks_the_build the build converged over a string's old entries"
   "inf_canary_overwrite_runs_no_hook crate-test inf-store test:index_prospect an_overwrite_or_a_death_with_no_bracket_runs_the_old_documents_hook after the overwrite and the death"
   # The owner pump is one task of its cell, made at plane start before the cell serves; its
@@ -2109,6 +2112,7 @@ ordered_rows=(
   # ADR-0217 D7: replay's meter counts and refuses nothing. Planted, it starts
   # as a command's and refuses past the ceiling, and a delta the log holds
   # fails at boot.
+  "inf_canary_removal_meter_refuses crate-test inf-store test:index_maint_meter a_spent_removal_meter_sweeps_and_the_write_applies a removal meter's spend refused the write"
   "inf_canary_replay_meter_refuses crate-test inf-store test:doc_durability a_delta_whose_walk_passes_the_ceiling_replays TooManyEntries"
   # ADR-0139 D5: a refused admit gives back every chunk its trees took.
   # Planted, a close keeps what it took, and the refused write leaves chunks.
@@ -2212,6 +2216,7 @@ ordered_rows=(
   # A ring holds the data directory from before its first request (ADR-0222 D3). Planted, it
   # registers nothing and is still given a pin.
   "inf_canary_ring_unpinned crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
+  "inf_canary_second_stop_counts crate-test inf-store test:index_maint_meter the_gate_s_hook_reaches_a_noted_build idx_degraded_trips 2 for one index"
   "inf_canary_sep_copies_whole_key crate-test inf-store lib one_length_holds_its_blocks_alone B an entry past its suffix"
   "inf_canary_sep_keeps_length_past_key crate-test inf-store lib every_cut_and_repoint_parts_its_keys re-pointed at"
   "inf_canary_sep_keeps_shared_only crate-test inf-store lib the_directed_rows_hold_after_every_step left: Err(Fence"
@@ -2351,6 +2356,7 @@ ordered_rows=(
   # A wait dropped while queued unlinks its node and gives it back to the cell's pool in the
   # same step (ADR-0177 D5). Planted, the drop leaves the node linked: the pool keeps it, and a
   # thousand drops on one key fill the pool and starve the first polls after them.
+  "inf_canary_void_hook_all crate-test inf-store test:index_maint_meter a_void_prune_hooks_the_pruned_index_alone a converged remove finds its entry"
   "inf_canary_wait_drop_keeps_node crate-test inf-runtime lib a_wait_dropped_while_queued_leaves_no_entry wait-node-kept"
   # The cell's wait nodes and its watermark gate's entry array, one entry a node, are resident
   # from the pool's build (ADR-0177 D5, D8 with A1), inside the gate row's per-cell remainder.

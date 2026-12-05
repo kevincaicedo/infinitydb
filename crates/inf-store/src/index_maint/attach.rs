@@ -17,7 +17,7 @@ use crate::index_trim::{CellTrees, MarkedTree, StoreMarks};
 use crate::instance::InstanceIssuer;
 
 mod order;
-pub(crate) use order::{Half, Measured, Owed, StoreTurn};
+pub(crate) use order::{Half, HookSet, Measured, Owed, StoreTurn};
 
 /// An index's state on this store (ADR-0223 table 2). `dropped` is absence
 /// from the table; the serving veto is derived: [`AttachState::is_vetoed`].
@@ -423,7 +423,14 @@ impl AttachTable {
             }
             AttachState::Converged => entry.state = AttachState::Vetoed,
             AttachState::Loaded => return self.discard_loaded(),
-            AttachState::Parked(_) | AttachState::Vetoed => return,
+            // A second stop keeps the first cause and counts no trip. The
+            // plant: it counts one.
+            AttachState::Parked(_) | AttachState::Vetoed => {
+                if cfg!(inf_canary_second_stop_counts) && cause != StopCause::Loss {
+                    entry.counters.degraded_trips += 1;
+                }
+                return;
+            }
             AttachState::Queued => return self.defect("a queued index is in no plan"),
         }
         let entry = &mut self.entries[ord];

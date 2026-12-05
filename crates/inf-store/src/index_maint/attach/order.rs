@@ -23,11 +23,23 @@ pub(crate) enum Half {
     /// A post-image: the holders, then the building one, each pruned one
     /// owed a count; `.1` the noted, absent (ADR-0223 D15, D17).
     Insert(u64, u64),
-    /// A death's hook over the holders and the building one, `m` alone.
-    Hook(u64),
+    /// A death's hook over the holders and the building one: a noted one
+    /// too, since the hook alone removes a dying document's entries.
+    Hook(HookSet),
     /// A walked document: the holders, each owed a count, then the walking
     /// index (ADR-0223 D15).
     Walk(WalkToken),
+}
+
+/// Which indexes a death's hook measures (ADR-0223 D4).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HookSet {
+    /// Every holder and the building index, the pruned and a noted one too:
+    /// the variant holds no mask, so none is left out.
+    All,
+    /// A covered death that voids the prune: the pruned ones alone, since
+    /// the bracket's diff removes the others' entries.
+    Masked(u64),
 }
 
 /// One pass over the table in D15's order: the holders by ordinal, then the
@@ -154,7 +166,8 @@ impl AttachTable {
                 plan.counted = pruned;
                 (u64::MAX, None, noted)
             }
-            Half::Hook(set) => (set, None, 0),
+            Half::Hook(HookSet::All) => (u64::MAX, None, 0),
+            Half::Hook(HookSet::Masked(set)) => (set, None, 0),
             // The holders are counted, never pushed: the walking index is the
             // one evaluated. The plant: it is measured alone.
             Half::Walk(token) => {

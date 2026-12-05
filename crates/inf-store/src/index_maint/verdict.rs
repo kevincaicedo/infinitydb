@@ -8,7 +8,6 @@ use super::{IdxMaintRefusal, StopCause};
 
 /// Where an evaluation of a document state runs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "a site is named once its half measures"))]
 pub(crate) enum Site {
     /// Step 1's pre-images, both passes.
     Step1,

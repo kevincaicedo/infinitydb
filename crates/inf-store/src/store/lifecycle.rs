@@ -505,16 +505,14 @@ impl CellStore {
 
     #[cfg(feature = "doc")]
     fn run_death_hook(&mut self, hook: DeathHook, hash: u64, addr: ArenaAddr) {
-        let mask = match hook {
-            DeathHook::Covered => return,
-            DeathHook::All => u64::MAX,
-            DeathHook::Masked(mask) => mask,
-        };
+        if hook == DeathHook::Covered {
+            return;
+        }
         let max_matches = self.cfg.doc_max_path_matches;
         let hasher = self.cfg.hasher;
         let CellStore { arena, index, docs, idx, .. } = self;
         let ctx = AliasCtx { arena, index, docs, hasher };
-        idx.remove_doc_entries(&ctx, hash, addr, mask, max_matches);
+        idx.remove_doc_entries(&ctx, hash, addr, hook, max_matches);
     }
 
     /// The death transition (ADR-0008 A1 rule 2): the record leaves the
@@ -910,7 +908,7 @@ fn wheel_reap(ctx: &mut ReapCtx<'_>, hash: u64, addr: ArenaAddr, len: usize) {
         debug_assert!(!ctx.idx.bracket_open(), "the wheel never ticks inside a bracket");
         let alias =
             AliasCtx { arena: ctx.arena, index: ctx.index, docs: ctx.docs, hasher: ctx.hasher };
-        ctx.idx.remove_doc_entries(&alias, hash, addr, u64::MAX, ctx.max_matches);
+        ctx.idx.remove_doc_entries(&alias, hash, addr, DeathHook::All, ctx.max_matches);
     }
     let payload = doc::payload_of(ctx.arena, addr, len);
     ctx.index.remove(hash, addr);

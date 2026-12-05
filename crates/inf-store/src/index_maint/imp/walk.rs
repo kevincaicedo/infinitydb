@@ -9,16 +9,17 @@ use inf_doc::path::EvalLimits;
 use inf_foundation::fault;
 
 use super::{
-    AliasCtx, CellIndexes, MaintScratch, ORD_HELD, ScratchEntry, mark_held, push_entry,
+    AliasCtx, CellIndexes, DeathHook, MaintScratch, ORD_HELD, ScratchEntry, mark_held, push_entry,
     reserve_stop,
 };
 use crate::index_alias::{AliasView, AliasWalk, alias_view};
-use crate::index_maint::attach::{Half, Measured, Owed, StopCause, WalkToken};
+use crate::index_maint::attach::{Half, HookSet, Measured, Owed, StopCause, WalkToken};
 use crate::index_maint::meter::{
     EntryCharges, EvalStop, MaintLimits, PhaseSums, Skips, StateMeter, TapeBytes, count_keys,
     count_owed, eval_keys,
 };
-use crate::index_maint::verdict::{Site, Verdict, verdict};
+use crate::index_maint::verdict::{Role, Site, Verdict, verdict};
+use crate::limits::IDX_ALIAS_GROUP_MAX;
 use crate::ordered::{Keep, PkRef};
 
 impl CellIndexes {
@@ -99,52 +100,139 @@ impl CellIndexes {
         walked
     }
 
-    /// The record-death hook (ADR-0072 D6, ADR-0139 D2 rule 2):
-    /// evaluate the dying document's entries and remove each one no
-    /// other member of its alias group holds. Infallible — what it
-    /// cannot decide degrades. `dying` is still slotted, and is
-    /// excluded from the group by address. `mask` selects the
-    /// indexes ([`DeathHook`]).
+    /// The record-death hook (ADR-0072 D6, ADR-0223 D4, D9, D15): evaluate
+    /// the dying document's entries and remove each one no other member of
+    /// its alias group holds. A removal half, its indexes in the plan's order:
+    /// the dying state on one meter at the ceiling, each member on one of its
+    /// own. Infallible — what it cannot decide stops. `dying` is still
+    /// slotted, and is excluded from the group by address.
     pub(crate) fn remove_doc_entries(
         &mut self,
         ctx: &AliasCtx<'_>,
         hash: u64,
         dying: inf_alloc::ArenaAddr,
-        mask: u64,
+        hook: DeathHook,
         max_matches: u32,
     ) {
+        let set = match hook {
+            DeathHook::Covered => return,
+            DeathHook::All => HookSet::All,
+            // The plant: a void prune's hook runs for every index, and the
+            // diff then removes entries the hook removed.
+            DeathHook::Masked(_) if cfg!(inf_canary_void_hook_all) => HookSet::All,
+            DeathHook::Masked(mask) => HookSet::Masked(mask),
+        };
         let Some(root) = ctx.doc_root(dying) else { return };
         let (walk, tally) =
             alias_view(ctx.index, hash, |a| a == dying, |a| ctx.inspect(a, hash, |_| false));
         self.store_counters.note_walk(tally.groups);
         let AliasWalk::Complete(view) = walk else {
             self.store_counters.alias_walk_over += 1;
-            self.stop_plan(Half::Hook(mask), StopCause::Over);
+            self.hook_over();
             return;
         };
         if !view.is_empty() {
             self.store_counters.alias_groups += 1;
         }
-        let limits = EvalLimits { max_matches };
-        let CellIndexes { table, scratch, .. } = self;
-        let mut plan = table.plan(Half::Hook(mask));
-        let mut stopped = 0u64;
+        self.hook_measure(ctx, (hash, root), &view, set, max_matches);
+        // Every path that filled the death buffers ends here; the returns
+        // above precede the first fill.
+        self.scratch.release_death();
+    }
+
+    /// A hook's `Over` (ADR-0223 D9): nothing can be decided on it, so every
+    /// holder and the building index stop, a pruned or noted one too.
+    fn hook_over(&mut self) {
+        let mut over = self.plan_mask(Half::Hook(HookSet::All));
+        // The plant: the noted index is spared, and keeps the dying entries.
+        if cfg!(inf_canary_over_spares_noted) {
+            over &= !self.scratch.noted_mask();
+        }
+        self.stop_mask(over, StopCause::Over);
+    }
+
+    /// The hook's plan over the dying state. A stop is [`verdict`]'s; a spent
+    /// meter stops every index after the one it stopped too, swept, and a
+    /// cap's stop is that index's alone (ADR-0223 D15).
+    fn hook_measure(
+        &mut self,
+        ctx: &AliasCtx<'_>,
+        (hash, root): (u64, MatchValue<'_>),
+        view: &AliasView,
+        set: HookSet,
+        max_matches: u32,
+    ) {
+        let (limits, caps) = (EvalLimits { max_matches }, self.limits);
+        let noted = self.scratch.noted_mask();
+        let CellIndexes { table, scratch, store_counters, .. } = self;
+        let mut plan = table.plan(Half::Hook(set));
+        let mut meters = HookMeters::new(&caps);
+        let mut spent = false;
         while let Some(mut index) = table.next(&mut plan) {
-            // A document whose evaluation exceeds the caps cannot
-            // have been inserted whole; stop rather than leak.
-            if scratch.collect_death_keys(&mut index, hash, root, &limits).is_err()
-                || mark_held_by_members(ctx, &view, &mut index, scratch, &limits).is_err()
-            {
-                stopped |= 1 << index.ord();
+            let (ord, role) = (index.ord(), index.role());
+            // The plant: the hook leaves a noted index out, as its bracket does.
+            if cfg!(inf_canary_hook_skips_noted) && noted & (1 << ord) != 0 {
                 continue;
             }
-            remove_unheld_death_entries(&mut index, scratch, &view);
+            if spent {
+                table.stop(ord, StopCause::Sweep);
+                continue;
+            }
+            let state = (root, &limits);
+            let measured = scratch
+                .collect_death_keys(&mut index, &mut meters.dying, hash, state)
+                .and_then(|()| {
+                    mark_held_by_members(ctx, view, &mut index, scratch, (&mut meters, &limits))
+                });
+            let Err(stop) = measured else {
+                remove_unheld_death_entries(&mut index, scratch, view);
+                continue;
+            };
+            let cause = match verdict(Site::Hook, role, stop, 1) {
+                Verdict::Degrade(cause) | Verdict::Park(cause) => cause,
+                other @ (Verdict::Refuse(_)
+                | Verdict::Decline
+                | Verdict::Note(_)
+                | Verdict::Strike
+                | Verdict::DiscardLoaded) => {
+                    debug_assert!(false, "a hook's stop degrades or parks: {other:?}");
+                    stop.cause()
+                }
+            };
+            if stop == EvalStop::Meter {
+                spent = true;
+                if role == Role::Holder {
+                    store_counters.meter_removal_degraded += 1;
+                }
+            }
+            table.stop(ord, cause);
         }
-        self.stop_mask(stopped, StopCause::OwnMeasure);
-        let scratch = &mut self.scratch;
-        // Every path that filled the death buffers ends here; the
-        // two returns above precede the first fill.
-        scratch.release_death();
+    }
+}
+
+/// A hook's meters (ADR-0223 D9, D15): the dying state's, and one for each
+/// member of its alias group, each across the hook's indexes.
+struct HookMeters {
+    dying: StateMeter,
+    members: [StateMeter; IDX_ALIAS_GROUP_MAX],
+}
+
+impl HookMeters {
+    fn new(caps: &MaintLimits) -> HookMeters {
+        let members = core::array::from_fn(|_| StateMeter::removal(caps));
+        HookMeters { dying: StateMeter::removal(caps), members }
+    }
+
+    /// The `at`th member's meter. A view holds at most
+    /// `IDX_ALIAS_GROUP_MAX` members, past which it is `Over`. The plant: a
+    /// member's walk is charged to the dying state's meter.
+    fn member(&mut self, at: usize) -> &mut StateMeter {
+        debug_assert!(at < IDX_ALIAS_GROUP_MAX, "a complete view holds at most its cap");
+        if at < IDX_ALIAS_GROUP_MAX && !cfg!(inf_canary_alias_members_share_walk) {
+            &mut self.members[at]
+        } else {
+            &mut self.dying
+        }
     }
 }
 
@@ -250,22 +338,22 @@ fn insert_walked(
 }
 
 /// Marks *held* every death entry some alias member also yields for
-/// `entry`'s program. Allocates nothing of its own: a member's keys
-/// stream through the one key buffer (ADR-0139 D9).
+/// `entry`'s program, each member on its own meter (ADR-0223 D9). Allocates
+/// nothing of its own: a member's keys stream through the one key buffer.
 fn mark_held_by_members(
     ctx: &AliasCtx<'_>,
     view: &AliasView,
     index: &mut Measured<'_>,
     scratch: &mut MaintScratch,
-    limits: &EvalLimits,
+    (meters, limits): (&mut HookMeters, &EvalLimits),
 ) -> Result<(), EvalStop> {
     let MaintScratch { death_bytes, death_entries, key_buf, .. } = scratch;
-    for member in view.members() {
+    for (at, member) in view.members().enumerate() {
         // A string record holds nothing; an expired-but-unreaped
         // document is physically present, so it holds.
         let Some(root) = ctx.doc_root(member) else { continue };
         let mut marks = 0u64;
-        let meter = &mut StateMeter::counting();
+        let meter = meters.member(at);
         let marked = eval_keys(index, meter, root, limits, key_buf, Skips::Silent, |encoded| {
             marks += mark_held(death_entries, death_bytes, 0, encoded);
             Ok(())

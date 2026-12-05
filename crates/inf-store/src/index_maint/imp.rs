@@ -19,8 +19,8 @@ use crate::index_alias::{AliasView, AliasWalk, Candidate, alias_view};
 use crate::index_key::{IndexKeyBuf, IndexKeyType};
 
 use super::attach::{
-    AttachState, AttachTable, AttachedIndex, Half, Measured, Owed, Requeue, StopCause, StoreTurn,
-    WalkBegin, WalkEnd, WalkToken,
+    AttachState, AttachTable, AttachedIndex, Half, HookSet, Measured, Owed, Requeue, StopCause,
+    StoreTurn, WalkBegin, WalkEnd, WalkToken,
 };
 use super::meter::{
     EvalStop, MaintLimits, PhaseSums, Skips, StateMeter, TapeBytes, count_keys, count_owed,
@@ -505,23 +505,22 @@ impl MaintScratch {
 
     /// Fills the death-side buffers with `root`'s encoded keys for
     /// `entry`, sorted — one ref per document, so dedup is byte
-    /// equality on the run. `Err` = the document cannot be evaluated
-    /// whole (match cap, key-bytes cap, scratch growth): it cannot
-    /// enter or leave the index whole either, and the caller
-    /// degrades the index (ADR-0216 D18).
+    /// equality on the run — charged to the dying state's `meter`.
+    /// `Err` = the document cannot be evaluated whole (the meter, the
+    /// match cap, a cap's sum, scratch growth): it cannot leave the index
+    /// whole either, and the caller stops the index (ADR-0223 D15).
     fn collect_death_keys(
         &mut self,
         index: &mut Measured<'_>,
+        meter: &mut StateMeter,
         hash: u64,
-        root: MatchValue<'_>,
-        limits: &EvalLimits,
+        (root, limits): (MatchValue<'_>, &EvalLimits),
     ) -> Result<(), EvalStop> {
         self.death_bytes.clear();
         self.death_entries.clear();
         let MaintScratch { death_bytes, death_entries, key_buf, .. } = self;
         let (mut sums, caps) = (PhaseSums::default(), MaintLimits::SHIPPED);
-        let mut meter = StateMeter::counting();
-        eval_keys(index, &mut meter, root, limits, key_buf, Skips::Counted, |encoded| {
+        eval_keys(index, meter, root, limits, key_buf, Skips::Counted, |encoded| {
             push_entry((death_bytes, death_entries), (&mut sums, &caps), encoded, 0, hash)
         })?;
         let bytes = &self.death_bytes;
@@ -850,6 +849,14 @@ pub(crate) struct Noted {
     cause: StopCause,
 }
 
+/// A commit-half evaluation's end: it fits (a building index's stop parked
+/// it), or a holder's stop swept the participating set (ADR-0223 D15).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CommitEnd {
+    Fits,
+    Swept,
+}
+
 /// One state's insert half at step 4: it fits, the in-place lane
 /// declines to `prospect`, or the building index's stop is noted.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -857,6 +864,15 @@ pub(crate) enum InsertEnd {
     Fits,
     Declined,
     Noted(Noted),
+}
+
+/// Stops each index whose bit `mask` sets, with `cause`.
+fn stop_set(table: &mut AttachTable, mut mask: u64, cause: StopCause) {
+    while mask != 0 {
+        let ord = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        table.stop(ord, cause);
+    }
 }
 
 /// Closes the reservation of every tree whose bit `reserved` sets.
@@ -1019,7 +1035,7 @@ impl CellIndexes {
     /// commit-half is about to evaluate them).
     fn clear_prune_mask(&mut self) -> u64 {
         let mask = core::mem::take(&mut self.scratch.prune_mask);
-        let mut plan = self.table.plan(Half::Hook(mask));
+        let mut plan = self.table.plan(Half::Hook(HookSet::Masked(mask)));
         while let Some(index) = self.table.next(&mut plan) {
             self.scratch.participating |= 1 << index.ord();
         }
@@ -1200,12 +1216,8 @@ impl CellIndexes {
     }
 
     /// Stops each index whose bit `mask` sets.
-    fn stop_mask(&mut self, mut mask: u64, cause: StopCause) {
-        while mask != 0 {
-            let ord = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            self.table.stop(ord, cause);
-        }
+    fn stop_mask(&mut self, mask: u64, cause: StopCause) {
+        stop_set(&mut self.table, mask, cause);
     }
 
     /// Unit tests: every index vetoed, as a replay's discard leaves it.
@@ -1450,8 +1462,8 @@ impl CellIndexes {
         let wk = self.scratch.write_keys[slot];
         let start = self.scratch.old.len();
         let mut meter = match pass {
-            OldPass::Holders => StateMeter::removal(),
-            OldPass::Building => StateMeter::removal_after(u64::from(wk.charged)),
+            OldPass::Holders => StateMeter::removal(&self.limits),
+            OldPass::Building => StateMeter::removal_after(&self.limits, u64::from(wk.charged)),
         };
         let measured = match root {
             Some(root) => self.measure_old(pass, wk.hash, root, &mut meter, max_matches),
@@ -1506,6 +1518,10 @@ impl CellIndexes {
                 // In range: an attach ordinal is below 64.
                 Verdict::Note(cause) => Ok(OldEnd::Noted(Noted { ord: ord as u8, cause })),
                 Verdict::Refuse(refusal) => Err(refusal),
+                // The plant: a holder's spent removal meter refuses the write.
+                Verdict::Degrade(_) if cfg!(inf_canary_removal_meter_refuses) => {
+                    Err(stop.refusal())
+                }
                 Verdict::Degrade(_) => Ok(OldEnd::Swept),
                 Verdict::Decline | Verdict::Park(_) | Verdict::Strike | Verdict::DiscardLoaded => {
                     debug_assert!(false, "step 1 neither declines, parks, strikes nor discards");
@@ -1518,35 +1534,49 @@ impl CellIndexes {
 
     /// Evaluates one document state into the `new` entry set, the commit
     /// half's: the holders, then the building one, the pruned and the noted
-    /// left out (ADR-0223 D15, D17). `root` is `None` for absent keys and
-    /// non-document records (sparse semantics: strings never enter an
-    /// index).
-    fn collect(
-        &mut self,
-        hash: u64,
-        root: Option<MatchValue<'_>>,
-        max_matches: u32,
-    ) -> Result<(), IdxMaintRefusal> {
-        let Some(root) = root else { return Ok(()) };
+    /// left out (ADR-0223 D15, D17). A removal half: one meter the state at
+    /// the ceiling, and a stop is [`verdict`]'s: a holder's sweeps, the
+    /// building index's parks it and the commit goes on. `root` is `None`
+    /// for absent keys and non-document records (sparse semantics: strings
+    /// never enter an index).
+    fn collect(&mut self, hash: u64, root: Option<MatchValue<'_>>, max_matches: u32) -> CommitEnd {
+        let Some(root) = root else { return CommitEnd::Fits };
         let (limits, caps) = (EvalLimits { max_matches }, self.limits);
         let absent = self.scratch.prune_mask | self.scratch.noted_mask();
-        let CellIndexes { table, scratch, .. } = self;
+        let keys = self.scratch.write_keys.len();
+        let CellIndexes { table, scratch, store_counters, .. } = self;
         let MaintScratch { bytes, new: list, new_sums: sums, key_buf, participating, .. } = scratch;
         let mut plan = table.plan(Half::Removal(absent));
-        // One meter the state; it stops nothing until a removal half measures.
-        let mut meter = StateMeter::counting();
+        let mut meter = StateMeter::removal(&caps);
         while let Some(mut index) = table.next(&mut plan) {
-            let ord = index.ord();
+            let (ord, role) = (index.ord(), index.role());
             if cfg!(inf_canary_lazy_participation) {
                 *participating |= 1 << ord;
             }
             let skips = Skips::Counted;
-            eval_keys(&mut index, &mut meter, root, &limits, key_buf, skips, |encoded| {
-                push_entry((bytes, list), (sums, &caps), encoded, ord as u16, hash)
-            })
-            .map_err(EvalStop::refusal)?;
+            let measured = eval_keys(&mut index, &mut meter, root, &limits, key_buf, skips, |e| {
+                push_entry((bytes, list), (sums, &caps), e, ord as u16, hash)
+            });
+            let Err(stop) = measured else { continue };
+            match verdict(Site::CommitHalf, role, stop, keys) {
+                Verdict::Park(cause) => table.stop(ord, cause),
+                Verdict::Degrade(_) => {
+                    if stop == EvalStop::Meter {
+                        store_counters.meter_removal_degraded += 1;
+                    }
+                    return CommitEnd::Swept;
+                }
+                other @ (Verdict::Refuse(_)
+                | Verdict::Decline
+                | Verdict::Note(_)
+                | Verdict::Strike
+                | Verdict::DiscardLoaded) => {
+                    debug_assert!(false, "a commit half sweeps or parks: {other:?}");
+                    return CommitEnd::Swept;
+                }
+            }
         }
-        Ok(())
+        CommitEnd::Fits
     }
 
     /// Owns, before the mutation, the scratch the commit-half needs
@@ -2291,10 +2321,13 @@ impl<'c> BracketDiff<'_, 'c> {
     /// Enumerates `G(hash)` minus the write set (excluded by full
     /// key — the diff already merged the write set as a group) and
     /// marks *held* every `old` entry of this ref a member yields.
-    /// `None` ⇔ `Over`.
+    /// Each member's evaluation is a removal half of its own, one meter
+    /// the member across the participating indexes (ADR-0223 D9, D15); a
+    /// stop is [`verdict`]'s: a holder's sweeps, the building index's parks
+    /// it. `None` ⇔ `Over`.
     fn enumerate(&mut self, hash: u64) -> Option<AliasView<'c>> {
         let ctx = self.ctx;
-        let CellIndexes { table, scratch, store_counters, .. } = &mut *self.indexes;
+        let CellIndexes { table, scratch, store_counters, limits: caps, .. } = &mut *self.indexes;
         let in_write_set = |key: &[u8]| scratch.write_set_hit(hash, key) == WriteSetHit::Key;
         let (walk, tally) =
             alias_view(ctx.index, hash, |_| false, |a| ctx.inspect(a, hash, in_write_set));
@@ -2306,27 +2339,56 @@ impl<'c> BracketDiff<'_, 'c> {
         store_counters.alias_groups += 1;
         let start = scratch.old.partition_point(|e| e.entry_ref < hash);
         let len = scratch.old[start..].partition_point(|e| e.entry_ref == hash);
-        let MaintScratch { old, key_buf, participating, .. } = scratch;
+        let MaintScratch { old, key_buf, participating, write_keys, .. } = scratch;
         let run = &mut old[start..start + len];
+        // The plant: every member charges the key's own meter, on from what
+        // its pre-image charged.
+        let key_charged = if cfg!(inf_canary_alias_members_share_walk) {
+            write_keys.iter().filter(|wk| wk.hash == hash).map(|wk| u64::from(wk.charged)).max()
+        } else {
+            None
+        };
+        let mut shared = StateMeter::removal_after(caps, key_charged.unwrap_or(0));
+        let mut swept = false;
         for member in view.members() {
             let Some(root) = ctx.doc_root(member) else { continue };
+            let mut own = StateMeter::removal(caps);
             let mut ords = *participating;
-            while ords != 0 {
+            while ords != 0 && !swept {
                 let ord = ords.trailing_zeros() as usize;
                 ords &= ords - 1;
                 let Some(mut index) = table.measured_at(ord) else { continue };
+                let shares = cfg!(inf_canary_alias_members_share_walk);
+                let meter = if shares { &mut shared } else { &mut own };
                 let mut marks = 0u64;
-                let (limits, meter) = (&self.limits, &mut StateMeter::counting());
+                let limits = &self.limits;
                 let marked =
                     eval_keys(&mut index, meter, root, limits, key_buf, Skips::Silent, |key| {
                         marks += mark_held(run, self.bytes, ord as u16, key);
                         Ok(())
                     });
                 index.counters().alias_held_marks += marks;
-                // A member that cannot be evaluated whole cannot
-                // have been inserted whole (ADR-0216 D18).
-                if marked.is_err() {
-                    table.stop(ord, StopCause::OwnMeasure);
+                let role = index.role();
+                // A member that cannot be evaluated whole cannot have been
+                // inserted whole (ADR-0223 D15).
+                let Err(stop) = marked else { continue };
+                match verdict(Site::CommitHalf, role, stop, 1) {
+                    Verdict::Park(cause) => table.stop(ord, cause),
+                    Verdict::Degrade(_) => {
+                        if stop == EvalStop::Meter {
+                            store_counters.meter_removal_degraded += 1;
+                        }
+                        stop_set(table, *participating, StopCause::Sweep);
+                        swept = true;
+                    }
+                    other @ (Verdict::Refuse(_)
+                    | Verdict::Decline
+                    | Verdict::Note(_)
+                    | Verdict::Strike
+                    | Verdict::DiscardLoaded) => {
+                        debug_assert!(false, "an alias member sweeps or parks: {other:?}");
+                        table.stop(ord, stop.cause());
+                    }
                 }
             }
         }
@@ -2382,7 +2444,9 @@ impl BracketDiff<'_, '_> {
         let mut holds = false;
         for member in view.members() {
             let Some(root) = ctx.doc_root(member) else { continue };
-            let (key_buf, meter) = (&mut scratch.key_buf, &mut StateMeter::counting());
+            // A check, not a maintenance: it reads at the ceiling.
+            let meter = &mut StateMeter::removal(&MaintLimits::SHIPPED);
+            let key_buf = &mut scratch.key_buf;
             let limits = &self.limits;
             let _ = eval_keys(&mut index, meter, root, limits, key_buf, Skips::Silent, |encoded| {
                 holds |= encoded == wanted;
@@ -2515,7 +2579,10 @@ impl CellStore {
                     return Ok(());
                 }
                 OldEnd::Swept => {
-                    debug_assert!(false, "a holder's state fits B, below the removal ceiling");
+                    // I-M: a stored state fits its holders, at most B, so only
+                    // a test's lowered removal start reaches this (ADR-0223 D15).
+                    debug_assert!(idx.limits.removal_lowered(), "a holder's removal stopped");
+                    idx.store_counters.meter_removal_degraded += 1;
                     idx.sweep();
                 }
             }
@@ -2553,7 +2620,7 @@ impl CellStore {
         // The noted keys' bytes, lent out of the scratch for the walk: the
         // evaluation writes the scratch's entry sets and reads no key.
         let key_bytes = core::mem::take(&mut self.idx.scratch.write_key_bytes);
-        let mut evaluated = Ok(());
+        let mut evaluated = CommitEnd::Fits;
         for slot in 0..self.idx.scratch.write_keys.len() {
             let noted = self.idx.scratch.write_keys[slot];
             if !noted.named {
@@ -2580,17 +2647,17 @@ impl CellStore {
                 "a death voids the prune, so a pruned document is alive (ADR-0139 D6)"
             );
             evaluated = idx.collect(noted.hash, root, max_matches);
-            if evaluated.is_err() {
+            if evaluated == CommitEnd::Swept {
                 break;
             }
         }
         self.idx.scratch.write_key_bytes = key_bytes;
-        if evaluated.is_err() {
-            // The backstop (ADR-0223 D5): what is evaluated here is bounded
-            // by `|old|` and the in-place admits' charge, its scratch
-            // owned, so only a defect or a plant reaches this. The
-            // mutation stands and the participating indexes degrade,
-            // counted (D12).
+        if evaluated == CommitEnd::Swept {
+            // A holder's stop (ADR-0223 D15, D12): what is evaluated here is
+            // bounded by `|old|` and the in-place admits' charge, its scratch
+            // owned, so only a lowered removal start, a defect or a plant
+            // reaches this. The mutation stands and the participating
+            // indexes stop, counted.
             self.idx.sweep();
             self.idx.clear_scratch();
             return;
@@ -2629,6 +2696,7 @@ impl CellStore {
             entries_max: limits.entries_max.min(shipped.entries_max),
             key_bytes_max: limits.key_bytes_max.min(shipped.key_bytes_max),
             walk_tick_units: limits.walk_tick_units.min(shipped.walk_tick_units),
+            removal_entries_max: limits.removal_entries_max.min(shipped.removal_entries_max),
         };
     }
 

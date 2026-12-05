@@ -22,6 +22,9 @@
 //!   parked.
 //! - `progress`: ticked to rest, no index is queued or building.
 //! - `no_defect`: at rest, no call was on a state its edge does not leave.
+//! - `removal_holds`: at rest, no holder's removal meter was spent: what a
+//!   store holds fits its holders (I-M), so a removal is never refused and
+//!   degrades nothing (ADR-0223 D15).
 //! - `sum_bounded`: every document a store holds fits under its converged
 //!   indexes together, on one meter at B and under the caps (ADR-0223 D15).
 //!
@@ -974,6 +977,8 @@ impl Judge {
         // A release build counts what a debug build asserts.
         let defects = ks.idx_counters_total().attach_defects;
         prop_assert_eq!(defects, 0, "a state's call its edge does not leave");
+        let removals = ks.idx_counters_total().meter_removal_degraded;
+        prop_assert_eq!(removals, 0, "a holder's removal meter spent");
         Ok(())
     }
 }
