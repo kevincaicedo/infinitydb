@@ -57,9 +57,8 @@ use inf_store::NoSpill;
 use inf_store::{
     AttachState, BackfillBudget, CellStore, FsyncClass, INDEX_KEY_ENCODING_VERSION, IndexId,
     IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, MaintLimits, NsId,
-    NsMode, NsSpec,
-    OrderedCursor, SetOptions, SidecarBootDecision, SidecarLoader, SidecarRebuildReason,
-    StoreConfig, WallAnchor, index_key_encode,
+    NsMode, NsSpec, OrderedCursor, SetOptions, SidecarBootDecision, SidecarLoader,
+    SidecarRebuildReason, StoreConfig, WallAnchor, index_key_encode,
 };
 
 const NS: NsId = NsId(16);
