@@ -465,13 +465,41 @@ fn del_keys(ks: &mut Keyspace, keys: &[&[u8]]) -> Result<(), IdxMaintRefusal> {
     Ok(())
 }
 
+/// `MSET` of strings over `keys` in one bracket, or the refusal: each
+/// overwrite of a document is a death the bracket covers.
+fn mset_keys(ks: &mut Keyspace, keys: &[&[u8]]) -> Result<(), IdxMaintRefusal> {
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = match ks.idx_bracket_begin(NS, keys, None) {
+        Ok(bracket) => bracket,
+        Err(refusal) => {
+            ks.idx_bracket_exit(NS);
+            return Err(refusal);
+        }
+    };
+    for key in keys {
+        ks.db_mut(0).set(key, b"x", SetOptions::default(), NOW).expect("set");
+    }
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+    Ok(())
+}
+
+/// A write that removes every key of its set from the indexes: `DEL`, or
+/// `MSET` of strings.
+type Removal = fn(&mut Keyspace, &[&[u8]]) -> Result<(), IdxMaintRefusal>;
+
 /// Step 1's two passes (ADR-0223 D15, D17): every key's holders first, then
 /// the building index on what each key's meter left. Each key holds `h` `0`s
 /// for the holder and `x` `1`s for the build, admitted under the shipped
-/// caps; the entry cap is lowered to `cap` for the `DEL`. The holders hold the
-/// keys together, the build does not: the `DEL` is admitted, the build's stop
-/// noted and parked, and the holder keeps none of the keys.
-fn del_past_the_build(keys: &[&[u8]], (h, x, cap): (usize, usize, usize), red: &str) {
+/// caps; the entry cap is lowered to `cap` for the `remove`. The holders hold
+/// the keys together, the build does not: the write is admitted, the build's
+/// stop noted and parked, and the holder keeps none of the keys.
+fn del_past_the_build(
+    keys: &[&[u8]],
+    (h, x, cap): (usize, usize, usize),
+    remove: Removal,
+    red: &str,
+) {
     let mut ks = building_beside_holder();
     let json = format!(r#"{{"h":{},"x":{}}}"#, array(h, "0"), array(x, "1"));
     for key in keys {
@@ -481,30 +509,32 @@ fn del_past_the_build(keys: &[&[u8]], (h, x, cap): (usize, usize, usize), red: &
     let lowered =
         MaintLimits { insert_entries_max: 1_024, entries_max: cap, ..MaintLimits::SHIPPED };
     ks.db_mut(0).maint_limits_for_test(lowered);
-    assert_eq!(del_keys(&mut ks, keys), Ok(()), "{red}");
+    assert_eq!(remove(&mut ks, keys), Ok(()), "{red}");
     assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{red}: the build parks");
     assert_eq!(phase(&ks, 1), AttachState::Converged, "{red}: the holder serves");
     let hasher = KeyHasher::default();
     let refs: Vec<u64> =
         keys.iter().map(|key| PkRef::from_key_hash(hasher.hash(key)).to_raw()).collect();
     let kept = entries(&ks, 1).into_iter().filter(|(_, at)| refs.contains(at)).count();
-    assert_eq!(kept, 0, "{red}: the holder keeps a deleted key");
+    assert_eq!(kept, 0, "{red}: the holder keeps a removed key");
 }
 
 /// One key the build cannot hold, the holder can: the build's stop at step 1
 /// is noted, never the write's refusal.
 #[test]
 fn a_del_past_the_building_index_is_admitted() {
-    del_past_the_build(&[b"k0"], (8, 600, 512), "DEL refused for a never-converged build");
+    let red = "DEL refused for a never-converged build";
+    del_past_the_build(&[b"k0"], (8, 600, 512), del_keys, red);
 }
 
 /// Two entries a key for the holder, two keys, at the entry cap: the holders
 /// of both are measured before the build, which stops on the first key. One
 /// pass, the first key's build entry would pass the cap at the second key's
-/// holder, and the `DEL` would be refused.
+/// holder, and a `DEL` or an `MSET` of the two would be refused.
 #[test]
 fn a_two_key_del_measures_the_holders_first() {
-    del_past_the_build(&[b"k0", b"k1"], (2, 1, 4), "DEL of two keys refused");
+    del_past_the_build(&[b"k0", b"k1"], (2, 1, 4), del_keys, "DEL of two keys refused");
+    del_past_the_build(&[b"k0", b"k1"], (2, 1, 4), mset_keys, "MSET of two keys refused");
 }
 
 /// The build fits the first key and stops on the second: the note empties the
@@ -512,7 +542,7 @@ fn a_two_key_del_measures_the_holders_first() {
 /// `old` (the close of step 1 asserts it).
 #[test]
 fn a_note_on_the_second_key_empties_the_first_run() {
-    del_past_the_build(&[b"k0", b"k1"], (8, 600, 1_024), "the note on the second key");
+    del_past_the_build(&[b"k0", b"k1"], (8, 600, 1_024), del_keys, "the note on the second key");
 }
 
 /// The published twin: the noted build parks at the write's commit, and ticks
