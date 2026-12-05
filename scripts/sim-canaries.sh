@@ -1266,6 +1266,10 @@ ordered_rows=(
   # allocator (ADR-0139 D5, I4). Planted, the admit reserves nothing: a fresh tree's draws grow
   # its pools inside the window, and the per-thread counter sees them.
   "inf_canary_admit_reserves_nothing crate-test inf-store test:index_admit_alloc after_publication_the_trees_allocate_nothing the commit-half called the allocator"
+  # A walk counts the store's holders with the walking index, on one meter and the caps' sums
+  # (ADR-0223 D15). Planted, the walking index is measured alone, and the second build converges.
+  "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_later_index_that_passes_the_ceiling_parks_its_own_build the walking index measured alone"
+  "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_later_index_that_passes_the_entry_cap_parks_its_own_build the walking index measured alone"
   # A barrier hold keeps every barrier on the files it names: a standalone sync, a write's
   # linked sync and a write-through write, each whole until the hold lifts. Planted,
   # hold_barriers keeps standalone syncs alone, and the frame barriers complete while held.
@@ -1710,6 +1714,9 @@ ordered_rows=(
   # (ADR-0221 D3). Planted, the tiered arms stage on.
   "inf_canary_log_writer_ignores_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it tiered SET at the exhaustion answered +OK"
   "inf_canary_log_writer_ignores_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_the_writers_of_another_cell tiered SET at the exhaustion answered +OK"
+  # A lost bracket stops the index its admit noted with its participating set (ADR-0223 D13).
+  # Planted, the note is forgotten, and the pruned build walks on and converges over the loss.
+  "inf_canary_loss_forgets_note crate-test inf-store test:index_maint_meter a_lost_bracket_s_noted_build_walks_again_and_parks_at_its_document the pruned building index converged over an unseen loss"
   # One meter a document state across its indexes (ADR-0223 D15). Planted, one meter an
   # evaluation, so 64 indexes each under B admit a state past it together.
   "inf_canary_maint_meter_per_eval crate-test inf-store test:index_maint_meter a_key_past_the_ceiling_is_refused_and_nothing_degrades the write past the meter or a cap is refused"
@@ -1968,6 +1975,9 @@ ordered_rows=(
   "inf_canary_prune_index_sign crate-test inf-store test:index_maint_meter a_pruned_index_equals_a_rebuild_over_generated_writes pruned index ≠ a rebuild"
   "inf_canary_prune_index_sign crate-test inf-store test:index_maint_meter a_removal_maintains_the_elements_it_shifts behind a write at"
   "inf_canary_prune_index_sign crate-test inf-store test:index_maint_meter a_write_at_a_negative_index_maintains_the_element_it_names behind a write at"
+  # T is min(B / 2, the entry cap, the key-bytes cap / 8) (ADR-0223 D15). Planted, four times
+  # that, and the caps row's pruned index goes uncounted: its append is admitted.
+  "inf_canary_prune_threshold_loose crate-test inf-store test:index_maint_meter disjoint_appends_past_the_entry_cap_together_are_refused the write past the meter or a cap is refused"
   # A pruned index is counted past T (ADR-0223 D15). Planted, no count is owed, and two
   # disjoint appends past the entry cap together are admitted: the key's DEL floods.
   "inf_canary_prune_uncounted crate-test inf-store test:index_maint_meter disjoint_appends_past_the_entry_cap_together_are_refused the write past the meter or a cap is refused"
@@ -2014,6 +2024,10 @@ ordered_rows=(
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
   # behind the QUIT run.
   "inf_canary_quit_keeps_queue m0-capacity post-quit-ran --close-leg deferred-quit"
+  # A slice reads its walking index's state after each unit, so a walk its own reap's hook
+  # parked never wraps (ADR-0223 A1 rule 3). Planted, the read is skipped, the slice wraps
+  # and the tick ends a walk whose token is dead.
+  "inf_canary_reaped_walk_ends crate-test inf-store test:index_maint_meter a_walk_its_reap_parked_is_never_published a walk ends while its token lives"
   # The end of stream ends the receive (ADR-0196 A1.3). Planted, the end-of-stream arm re-arms
   # the half-closed slot, and the net refuses an arm after its EOF.
   "inf_canary_rearm_after_eof m0-capacity recv-armed-after-eof --close-leg half-close"
@@ -2300,6 +2314,36 @@ ordered_rows=(
   # (56 + 24) B at 4 cells. The bytes are that product at the strides the bill's test reads; a
   # stride that moves moves them with it.
   "inf_canary_wait_nodes_oversized binary idle-resident IDLE-RESIDENT-OVER --plant-bytes-cell 2712000 --control-bytes-cell 262144 --plant-row wait-nodes"
+  # A walk counts the holders alone (ADR-0223 D15). Planted, a queued or parked neighbour
+  # that holds nothing is counted too, and the index that fits parks at the hopeless one.
+  "inf_canary_walk_counts_neighbours crate-test inf-store test:index_maint_meter the_hopeless_index_parks_alone the build that fits parks at its neighbour's count"
+  # Every entry a walk offers a tree weighs, one it holds already too (ADR-0223 A1 rule 1).
+  # Planted, a fresh insert alone weighs, and 63 documents the writes put in the tree pass in one tick.
+  "inf_canary_walk_entry_fresh_only crate-test inf-store test:index_maint_meter a_tick_weighs_an_entry_its_tree_holds 63 documents the tree already holds in one tick"
+  # An entry offered weighs 20 units and one a 16 B of key (ADR-0223 A1 rule 1). Planted,
+  # it weighs nothing, and 64 documents of 4,096 numbers pass in one tick.
+  "inf_canary_walk_entry_unweighed crate-test inf-store test:index_maint_meter a_tick_weighs_the_entries_it_offers 64 documents of 4,096 numbers in one tick"
+  # A slice cut inside a group resumes past the last hash it passed (ADR-0223 A1 rule 2).
+  # Planted, the hash is not kept, and a group of budget-sized documents never ends.
+  "inf_canary_walk_group_restarts crate-test inf-store test:index_maint_meter a_group_past_the_budget_ends a group past the budget never ends"
+  # A group's documents are walked in hash order under a position that names a hash
+  # (ADR-0223 A1 rule 2). Planted, in slot order, and the lower hash behind it is never walked.
+  "inf_canary_walk_group_unsorted crate-test inf-store test:index_maint_meter a_tick_ended_inside_a_group_resumes_by_hash the converged tree lacks a key"
+  # A holder a walk counts sums its key bytes with the walking index's (ADR-0223 D15).
+  # Planted, they leave the sum, and the walk past the key-bytes cap converges.
+  "inf_canary_walk_key_bytes_unsummed crate-test inf-store test:index_maint_meter a_walk_sums_a_holders_key_bytes a counted index's key bytes left a walk's sum"
+  # A walk's group is read masked by the table it reads (ADR-0223 A1 rule 2). Planted,
+  # unmasked, and after a FLUSHALL's smaller table the position indexes past it.
+  "inf_canary_walk_position_unmasked crate-test inf-store test:index_maint_meter a_flush_under_a_walk_masks_its_position index past the table"
+  # A unit passes once every member is measured or reaped (ADR-0223 A1 rule 2). Planted, a
+  # reap ends its unit, and the live member of the hash after it is never walked.
+  "inf_canary_walk_reap_ends_unit crate-test inf-store test:index_maint_meter a_unit_whose_member_is_reaped_walks_its_live_one the converged tree lacks a key"
+  # A tick of the walk spends 2²² units (ADR-0223 A1 rule 1). Planted, the units are never
+  # read, and documents each past the budget pass in one tick.
+  "inf_canary_walk_tick_uncharged crate-test inf-store test:index_maint_meter a_tick_spends_its_units_and_one_more a tick spent past its budget and one unit"
+  # The documents of one hash are one unit, passed whole (ADR-0223 A1 rule 2). Planted, one
+  # a document, and the second of the hash is at the position: never walked.
+  "inf_canary_walk_unit_split crate-test inf-store test:index_maint_meter two_keys_of_a_hash_pass_as_one_unit the converged tree lacks a key"
   # A fan past its units settles its oldest leg and keeps its outcome (ADR-0177 D4). Planted, the
   # outcome settled is lost, in the window that folds and the one that keeps it.
   "inf_canary_window_drops_settled crate-test inf-server lib a_full_window_settles_its_oldest window-lost-a-leg: NUMSUB behind 31 GETs and CHANNELS behind 31 GETs"
