@@ -530,10 +530,16 @@ fn a_del_past_the_building_index_is_admitted() {
 /// Two entries a key for the holder, two keys, at the entry cap: the holders
 /// of both are measured before the build, which stops on the first key. One
 /// pass, the first key's build entry would pass the cap at the second key's
-/// holder, and a `DEL` or an `MSET` of the two would be refused.
+/// holder, and a `DEL` of the two would be refused.
 #[test]
 fn a_two_key_del_measures_the_holders_first() {
     del_past_the_build(&[b"k0", b"k1"], (2, 1, 4), del_keys, "DEL of two keys refused");
+}
+
+/// The same with `MSET` of strings over the two documents: each overwrite is
+/// a death the bracket covers, and step 1 is the same two passes.
+#[test]
+fn a_two_key_mset_measures_the_holders_first() {
     del_past_the_build(&[b"k0", b"k1"], (2, 1, 4), mset_keys, "MSET of two keys refused");
 }
 
