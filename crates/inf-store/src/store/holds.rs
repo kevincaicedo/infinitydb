@@ -30,8 +30,9 @@ use core::ops::Deref;
 use inf_alloc::{Arena, ArenaAddr, ArenaConfig};
 use inf_log::NsId;
 
-use super::CellStore;
+use super::{CellStore, RecordIndex, StoreConfig, StoreStats};
 use crate::doc::{DocPayload, DocStore};
+use crate::evict::EvictState;
 use crate::instance::InstanceId;
 use crate::limits::REPLY_RETAINED_CHARGE_BYTES_MIN;
 
@@ -173,7 +174,10 @@ impl Drop for HeldArena {
 }
 
 impl HeldArena {
-    pub(crate) fn new(cfg: ArenaConfig, kind: ArenaKind) -> HeldArena {
+    /// Built only in this module, for a new store or a flush's reset: a
+    /// store's arena is replaced only by [`CellLend::reset_store`]
+    /// (ADR-0224 D2).
+    fn new(cfg: ArenaConfig, kind: ArenaKind) -> HeldArena {
         HeldArena { arena: Arena::new(cfg), kind, retained: Retained::default() }
     }
 
@@ -621,7 +625,7 @@ impl CellLend<'_> {
     pub(crate) fn reset_store(&mut self, store: &mut CellStore) {
         self.unlink_store(store);
         store.arena = HeldArena::new(store.cfg.arena, ArenaKind::Record);
-        store.docs.reset(&store.cfg);
+        store.docs = new_docs(&store.cfg);
     }
 
     /// A namespace drop or the boot re-seed: the store's retained entries
@@ -630,6 +634,39 @@ impl CellLend<'_> {
         self.unlink_store(&mut store);
         drop(store);
     }
+}
+
+impl CellStore {
+    /// A store around a fresh record table, its two arenas built here, the
+    /// one place an arena is made (ADR-0224 D2).
+    pub(super) fn assemble(cfg: StoreConfig, index: RecordIndex, evict: EvictState) -> CellStore {
+        CellStore {
+            arena: HeldArena::new(cfg.arena, ArenaKind::Record),
+            index,
+            stats: StoreStats::default(),
+            evict,
+            docs: new_docs(&cfg),
+            idx: crate::index_maint::CellIndexes::new(),
+            cfg,
+        }
+    }
+}
+
+/// A store's fields leave it only together: a `Drop` type moves no field
+/// out, so a fresh store cannot hand its arena to a live one, whose arena a
+/// flush replaces only through [`CellLend::reset_store`] (ADR-0224 D2).
+impl Drop for CellStore {
+    fn drop(&mut self) {}
+}
+
+#[cfg(feature = "doc")]
+fn new_docs(cfg: &StoreConfig) -> DocStore {
+    DocStore::new(HeldArena::new(cfg.doc_arena, ArenaKind::Doc))
+}
+
+#[cfg(not(feature = "doc"))]
+fn new_docs(cfg: &StoreConfig) -> DocStore {
+    DocStore::new(cfg)
 }
 
 /// A blob's or a tree's key address; `None` for a body in its record.

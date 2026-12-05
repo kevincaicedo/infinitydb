@@ -156,21 +156,10 @@ impl CellStore {
     /// `issuer` is its cell's (ADR-0213 D1).
     pub fn new(cfg: StoreConfig, issuer: &mut InstanceIssuer) -> CellStore {
         let evict = EvictState { rng: cfg.evict_seed, ..EvictState::default() };
-        CellStore {
-            arena: HeldArena::new(cfg.arena, ArenaKind::Record),
-            // Cursor 0: the first tick fast-forwards to `now` (empty wheel).
-            index: RecordIndex::new(
-                cfg.initial_keys.max(64),
-                0,
-                cfg.wheel_nodes_max,
-                issuer.mint(),
-            ),
-            stats: StoreStats::default(),
-            evict,
-            docs: DocStore::new(&cfg),
-            idx: crate::index_maint::CellIndexes::new(),
-            cfg,
-        }
+        // Cursor 0: the first tick fast-forwards to `now` (empty wheel).
+        let index =
+            RecordIndex::new(cfg.initial_keys.max(64), 0, cfg.wheel_nodes_max, issuer.mint());
+        CellStore::assemble(cfg, index, evict)
     }
 
     /// The instance of this store's record table: what a version's key

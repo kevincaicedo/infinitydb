@@ -408,19 +408,16 @@ impl DocStore {
         }
     }
 
-    pub fn new(cfg: &StoreConfig) -> DocStore {
+    /// A document store over `arena`, which only a store's construction or
+    /// a flush's reset builds (ADR-0224 D2).
+    pub(crate) fn new(arena: HeldArena) -> DocStore {
         DocStore {
-            arena: HeldArena::new(cfg.doc_arena, ArenaKind::Doc),
+            arena,
             domain: DocDomain::default(),
             scratch: Vec::new(),
             freeze: FreezeScratch::default(),
             next_lineage: DocLineage::FIRST.get(),
         }
-    }
-
-    /// FLUSH: drop every document with the arena (O(1), exact).
-    pub fn reset(&mut self, cfg: &StoreConfig) {
-        *self = DocStore::new(cfg);
     }
 
     #[inline]
@@ -567,8 +564,6 @@ impl DocStore {
     pub fn new(_cfg: &StoreConfig) -> DocStore {
         DocStore {}
     }
-
-    pub fn reset(&mut self, _cfg: &StoreConfig) {}
 
     #[inline]
     pub fn report(&self) -> DocStoreReport {
