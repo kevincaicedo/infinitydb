@@ -1246,7 +1246,7 @@ fn booted(seed: u64) -> (Keyspace, Keyspace, SidecarLoader, Nanos) {
 /// lowered one, keeps every loaded tree, which commits exact.
 #[test]
 fn a_tail_state_past_a_lowered_b_keeps_the_loaded_trees() {
-    let (_, mut ks2, mut loader, now) = booted(0x5109);
+    let (_, mut ks2, loader, now) = booted(0x5109);
     let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
     ks2.ns_store_mut(NS).expect("registered").maint_limits_for_test(lowered);
     replay_tail(&mut ks2, &[TailOp::Doc(key_of(3), wide_doc())], now);
@@ -1268,7 +1268,7 @@ fn a_tail_state_past_a_lowered_b_keeps_the_loaded_trees() {
 fn a_tail_trip_in_the_commit_half_discards_every_loaded_tree() {
     use inf_foundation::fault::{self, FaultSpec};
     use inf_store::fault::IDX_APPLY_TRIP;
-    let (_, mut ks2, mut loader, now) = booted(0x510A);
+    let (_, mut ks2, loader, now) = booted(0x510A);
     let doc = parse(r#"{"price":3.5,"name":"tripped","qty":3,"tags":["t"]}"#);
     fault::arm(IDX_APPLY_TRIP, FaultSpec::Always);
     replay_tail(&mut ks2, &[TailOp::Doc(key_of(5), doc)], now);
