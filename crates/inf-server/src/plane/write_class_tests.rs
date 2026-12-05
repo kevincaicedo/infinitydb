@@ -5,9 +5,12 @@
 //! column of its one table) and run by the command's own handler. The index
 //! then holds exactly what a fresh walk of the written document derives: the
 //! truth is a second keyspace holding the post-image, its index declared
-//! after the write and walked, so it shares no code with the maintenance it
-//! judges. The index's path walks the document; the documents carry the
-//! leaves each verb reads: numbers, booleans, strings and null.
+//! after the write and walked. That walk evaluates through the same key
+//! evaluation, path match and tree insert as the write's maintenance, so it
+//! is independent of what this judges, the prune and the verb's class, and
+//! not of the maintenance as a whole. The index's path walks the document;
+//! the documents carry the leaves each verb reads: numbers, booleans,
+//! strings and null.
 
 use std::collections::BTreeSet;
 
