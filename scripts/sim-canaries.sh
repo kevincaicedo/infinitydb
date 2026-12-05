@@ -1219,11 +1219,6 @@ rows=(
   # the_scan_batching_oracle_judges_pages_and_sets_others_aside holds both), and planted, its
   # judged pages are red.
   "inf_canary_scan_chunk_of_one m4-tiered scan-one-read-an-entry --seed 0x51ee082e"
-  # The hold table's answer while its cell holds no read hold is one load and one branch: it
-  # never reads the listing (ADR-0212 D9). Planted, the branch is gone and every free or rewrite
-  # probes the listing; the store-tier test sees a listing it must not read. Its cost is read
-  # on the shipped node apart, on a quiet box.
-  "inf_canary_reply_answer_probes_always crate-test inf-store lib an_answer_with_no_hold_in_the_cell_reads_no_listing"
 )
 # The rows above keep the order they were added in and take no new row:
 # `historical_rows` counts them, and falls only as one is deleted. The rows
@@ -2041,6 +2036,11 @@ ordered_rows=(
   # as a command's and refuses past the ceiling, and a delta the log holds
   # fails at boot.
   "inf_canary_replay_meter_refuses crate-test inf-store test:doc_durability a_delta_whose_walk_passes_the_ceiling_replays TooManyEntries"
+  # The hold table's answer while its cell holds no read hold is one load and one branch: it
+  # never reads the listing (ADR-0212 D9). Planted, the branch is gone and every free or rewrite
+  # probes the listing; the store-tier test sees a listing it must not read. Its cost is read
+  # on the shipped node apart, on a quiet box.
+  "inf_canary_reply_answer_probes_always crate-test inf-store lib an_answer_with_no_hold_in_the_cell_reads_no_listing"
   # ADR-0139 D5: a refused admit gives back every chunk its trees took.
   # Planted, a close keeps what it took, and the refused write leaves chunks.
   "inf_canary_reserve_kept crate-test inf-store test:index_maint_storm reservation_refusal_is_typed_and_mutates_nothing chunks kept"
