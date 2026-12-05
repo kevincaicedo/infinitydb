@@ -264,6 +264,8 @@ fn disjoint_updates_past_the_ceiling_together_are_refused() {
     let answer = edit_answer(&mut ks, "$.b", "$.b", &op).map(drop);
     assert_refused(&mut ks, answer, 2, 1);
     assert_eq!(del(&mut ks), Ok(true), "a removal is never refused");
+    let removals = ks.idx_counters_total().meter_removal_degraded;
+    assert_eq!(removals, 0, "the DEL spent a holder's removal meter");
 }
 
 /// Sixty-four indexes on absent root keys, each searching the whole root: the
@@ -1379,20 +1381,28 @@ fn a_lost_bracket_s_noted_build_walks_again_and_parks_at_its_document() {
 }
 
 /// The last document a walk meets is expired, and past the building index's
-/// match cap: its reap's hook parks the walk (the hook's meter counts, so
-/// the cap stops it), and the walk never ends `Ready` (ADR-0223 A1 rule 3).
+/// match cap, or past the hook's removal meter under a lowered start: its
+/// reap's hook parks the walk, and the walk never ends `Ready` (ADR-0223 A1
+/// rule 3, D15).
 #[test]
 fn a_walk_its_reap_parked_is_never_published() {
-    let cfg = StoreConfig { doc_max_path_matches: 4, ..StoreConfig::default() };
-    let mut ks = Keyspace::new(cfg);
-    set_root(&mut ks, &parse(r#"{"a":[0,1,2,3,4,5,6,7]}"#));
-    expire_soon(&mut ks, KEY);
-    declare(&mut ks, 1, "$.a[*]");
-    let stats = ks.idx_backfill_tick(LATER, BackfillBudget::default());
-    assert_eq!(stats.reaped, 1, "VACUOUS: the document is reaped");
-    assert_eq!(phase(&ks, 1), parked_by_own_measure(), "the reap's hook parks the walk");
-    let state = ks.idx_registry().cell_state(IndexId(1));
-    assert_ne!(state, Some(IndexState::Ready), "a parked index published `Ready`");
+    for by_meter in [true, false] {
+        let doc_max_path_matches = if by_meter { 1_024 } else { 4 };
+        let mut ks = Keyspace::new(StoreConfig { doc_max_path_matches, ..StoreConfig::default() });
+        set_root(&mut ks, &parse(r#"{"a":[0,1,2,3,4,5,6,7]}"#));
+        expire_soon(&mut ks, KEY);
+        if by_meter {
+            let lowered = MaintLimits { removal_entries_max: 4, ..MaintLimits::SHIPPED };
+            ks.db_mut(0).maint_limits_for_test(lowered);
+        }
+        declare(&mut ks, 1, "$.a[*]");
+        let stats = ks.idx_backfill_tick(LATER, BackfillBudget::default());
+        assert_eq!(stats.reaped, 1, "VACUOUS: the document is reaped");
+        let red = "the reap's hook parks the walk";
+        assert_eq!(phase(&ks, 1), parked_by_own_measure(), "{red} (by the meter: {by_meter})");
+        let state = ks.idx_registry().cell_state(IndexId(1));
+        assert_ne!(state, Some(IndexState::Ready), "a parked index published `Ready`");
+    }
 }
 
 /// `count` documents `<prefix><n>` = `{"v":[<elements>]}`.
