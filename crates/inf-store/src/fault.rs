@@ -21,8 +21,14 @@
 //!   parks — the cell never reports ready for an unservable tree; rebuild resets
 //! - `idx_scratch_refuse` — `index_maint::grow` (every bracket and death-hook scratch growth the
 //!   store does not already own, ADR-0139 D10) — the `try_reserve` fails: at the pre-half a typed
-//!   `Reserve` refusal with nothing changed; in a death hook or the commit-half the index (or the
-//!   participating set) degrades, counted
+//!   `Reserve` refusal with nothing changed, but a building index's own share, whose failure is its
+//!   stop, noted (ADR-0223 D17); in a death hook or the commit-half the index (or the participating
+//!   set) degrades, counted
+//! - `idx_new_side_build_refuse` — `CellIndexes::reserve_new_side` (step 1's reservation of the
+//!   commit half's entry set: the building index's share, apart from the holders', once its
+//!   pass wrote rows) — the reservation refuses: the building index's stop is noted (`Shortage`),
+//!   its rows cut, and the write goes on; the bracket's end parks it where a key changed, and a
+//!   command that changes nothing leaves its build going (ADR-0223 D10, D17)
 //! - `idx_backing_refuse` — `ordered::directory::reserve` (every chunk and directory page of an
 //!   ordered map's node pools and suffix heap, and the heap's list heads) — the allocator's
 //!   refusal: a growing insert or append is the typed `NoMemory` with the tree unchanged, and a
@@ -39,6 +45,7 @@ pub const IDX_BACKFILL_TRIP: &str = "idx_backfill_trip";
 pub const IDX_SCRATCH_REFUSE: &str = "idx_scratch_refuse";
 pub const IDX_BACKING_REFUSE: &str = "idx_backing_refuse";
 pub const IDX_HEAP_FULL: &str = "idx_heap_full";
+pub const IDX_NEW_SIDE_BUILD_REFUSE: &str = "idx_new_side_build_refuse";
 
 /// Inventory for the CI coverage check.
 pub const ALL: &[&str] = &[
@@ -48,4 +55,5 @@ pub const ALL: &[&str] = &[
     IDX_SCRATCH_REFUSE,
     IDX_BACKING_REFUSE,
     IDX_HEAP_FULL,
+    IDX_NEW_SIDE_BUILD_REFUSE,
 ];

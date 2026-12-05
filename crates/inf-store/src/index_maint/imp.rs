@@ -1599,11 +1599,45 @@ impl CellIndexes {
     /// Owns, before the mutation, the scratch the commit-half needs
     /// for a key that reaches no publishing funnel (`EXPIRE`,
     /// `PERSIST`, an error reply): such a key re-evaluates to `new ⊆
-    /// old`, so `|old|` entries and bytes cover it (ADR-0139 D10).
-    fn reserve_new_side(&mut self) -> Result<(), IdxMaintRefusal> {
+    /// old`, so `|old|` entries and bytes cover it (ADR-0139 D10). The
+    /// holders' share first, its failure the write's refusal; then the
+    /// building index's, its rows past `cut`, apart: its failure is its own
+    /// stop, answered by [`verdict`] (ADR-0223 D10, D17).
+    fn reserve_new_side(
+        &mut self,
+        building: Option<usize>,
+        cut: OldCut,
+    ) -> Result<(), IdxMaintRefusal> {
+        let keys = self.scratch.write_keys.len();
         let scratch = &mut self.scratch;
-        grow(&mut scratch.new, scratch.old.len())?;
-        grow(&mut scratch.bytes, scratch.old_sums.key_bytes)
+        grow(&mut scratch.new, cut.old)?;
+        grow(&mut scratch.bytes, cut.old_sums.key_bytes)?;
+        // The share is the building pass's rows: none where it noted (its
+        // rows were cut) or did not run.
+        let Some(ord) = building.filter(|_| scratch.old.len() > cut.old) else { return Ok(()) };
+        // The fault point stands in for the allocator's refusal of the share.
+        let refused = fault::fire(crate::fault::IDX_NEW_SIDE_BUILD_REFUSE)
+            || grow(&mut scratch.new, scratch.old.len()).is_err()
+            || grow(&mut scratch.bytes, scratch.old_sums.key_bytes).is_err();
+        if !refused {
+            return Ok(());
+        }
+        match verdict(Site::Step1, Role::Building, EvalStop::Scratch, keys) {
+            Verdict::Note(cause) => {
+                // In range: an attach ordinal is below 64.
+                scratch.note_at_step1(cut, Noted { ord: ord as u8, cause });
+                Ok(())
+            }
+            Verdict::Refuse(refusal) => Err(refusal),
+            other @ (Verdict::Decline
+            | Verdict::Degrade(_)
+            | Verdict::Park(_)
+            | Verdict::Strike
+            | Verdict::DiscardLoaded) => {
+                debug_assert!(false, "a building index's shortage at step 1 is noted: {other:?}");
+                Err(EvalStop::Scratch.refusal())
+            }
+        }
     }
 
     /// Opens the bracket over the noted write set; a wide set is
@@ -2582,13 +2616,15 @@ impl CellStore {
         // sorts the write set, which pairs each key with its run.
         self.idx_collect_pass(keys, OldPass::Holders, max_matches)?;
         let absent = self.idx.scratch.prune_mask;
-        let builds = self.idx.table.plan(Half::Removal(absent)).building().is_some();
+        let building = self.idx.table.plan(Half::Removal(absent)).building();
+        // The building pass's rows begin here: its share is reserved apart.
+        let cut = self.idx.scratch.old_cut();
         // The plant: one pass measured the building index with the holders.
-        if builds && !cfg!(inf_canary_building_one_pass) {
+        if building.is_some() && !cfg!(inf_canary_building_one_pass) {
             self.idx_collect_pass(keys, OldPass::Building, max_matches)?;
         }
         self.idx.scratch.debug_assert_runs_in_old();
-        self.idx.reserve_new_side()
+        self.idx.reserve_new_side(building, cut)
     }
 
     /// One pass of step 1 over the write set. The building index's stop is

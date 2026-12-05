@@ -1323,6 +1323,9 @@ ordered_rows=(
   # The building index's shortage of memory, ids or scratch is its own stop: noted, never
   # the command's refusal (ADR-0223 D5, D17). Planted, it refuses the write.
   "inf_canary_building_shortage_refuses crate-test inf-store test:index_maint_meter a_building_index_s_shortage_refuses_no_write the write refused for a building index's shortage"
+  # Its share of the commit half's scratch is reserved apart at step 1 (ADR-0223 D10).
+  # Planted, that share refused refuses the write.
+  "inf_canary_building_shortage_refuses crate-test inf-store test:index_maint_meter a_building_index_s_refused_new_side_is_noted the write refused for a building index's shortage"
   # The building index's stop at step 1 is its own: noted, and parked where a key changed
   # (ADR-0223 D17). Planted, it sweeps the participating set, and the holder is vetoed.
   "inf_canary_building_stop_is_the_set crate-test inf-store test:index_maint_meter a_later_index_is_measured_last_and_stops_alone holder vetoed by a building index's stop"

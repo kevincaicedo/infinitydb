@@ -20,6 +20,9 @@
 )]
 #![cfg(feature = "doc")]
 
+#[path = "../../../tests/crash-matrix/receipt.rs"]
+mod receipt;
+
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
@@ -1014,6 +1017,57 @@ fn a_building_index_s_shortage_refuses_no_write() {
     assert!(fired >= 1, "VACUOUS: the build's scratch was refused");
     assert_eq!(answer, Ok(true), "DEL: {red}");
     assert_eq!(phase(&ks, 2), short, "DEL: the build parks for its shortage");
+}
+
+/// The building index's share of the commit half's scratch, reserved at step 1
+/// apart from the holders' (ADR-0223 D10, D17): refused, its stop is noted. A
+/// `SET` and a `DEL` of a key it holds an entry of are admitted and park the
+/// build for its shortage; an `EXPIRE` changes no document, and the build goes
+/// on to a fresh tree. In each the holder's tree is exact and nothing degrades.
+#[test]
+fn a_building_index_s_refused_new_side_is_noted() {
+    use inf_foundation::fault::{self, FaultSpec};
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    enum Leg {
+        Set,
+        Del,
+        Expire,
+    }
+    let short = AttachState::Parked(ParkedBy::Stop(StopCause::Shortage));
+    let red = "the write refused for a building index's shortage";
+    let idoc = parse(r#"{"h":[0],"x":[2]}"#);
+    let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    let deadline = Some(InternalDeadline::At(LATER));
+    for leg in [Leg::Set, Leg::Del, Leg::Expire] {
+        let mut ks = building_beside_holder();
+        put(&mut ks, KEY, r#"{"h":[0],"x":[1]}"#);
+        fault::arm(inf_store::fault::IDX_NEW_SIDE_BUILD_REFUSE, FaultSpec::Always);
+        let answer = bracketed(&mut ks, None, |store| match leg {
+            Leg::Set => store.json_set(KEY, &document, Default::default(), NOW).map(|_| true),
+            Leg::Del => Ok(store.del(KEY, NOW)),
+            Leg::Expire => Ok(store.expire(KEY, deadline, ExpireCond::Always, NOW)),
+        });
+        let fired = fault::fired(inf_store::fault::IDX_NEW_SIDE_BUILD_REFUSE);
+        fault::disarm(inf_store::fault::IDX_NEW_SIDE_BUILD_REFUSE);
+        assert!(fired >= 1, "VACUOUS: {leg:?}: the build's share was never refused");
+        assert_eq!(answer, Ok(Ok(true)), "{leg:?}: {red}");
+        assert!(degraded(&ks, 1).is_empty(), "{leg:?}: the holder degraded");
+        if leg == Leg::Del {
+            assert!(key_entries(&ks, 1).is_empty(), "the holder keeps the deleted key");
+        } else {
+            assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.h[*]"), "{leg:?}: the holder");
+        }
+        if leg != Leg::Expire {
+            assert_eq!(phase(&ks, 2), short, "{leg:?}: the build parks for its shortage");
+            continue;
+        }
+        let parked = "EXPIRE parked the build for a share it never needed";
+        assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "{parked}");
+        settle(&mut ks, &[1, 2], 64);
+        assert_eq!(phase(&ks, 2), AttachState::Converged, "the build went on");
+        assert_eq!(entries(&ks, 2), expected(&[(KEY.to_vec(), 1)]), "equal to a fresh tree");
+    }
+    receipt::verified("idx_new_side_build_refuse", "build-shortage-noted");
 }
 
 // ---- the in-place lane ------------------------------------------------------
