@@ -1406,6 +1406,49 @@ fn a_refused_build_share_is_noted_at_every_admit() {
     receipt::verified("idx_admit_build_refuse", "admit-build-shortage-noted");
 }
 
+/// `building_beside_holder`'s store with `s`, a document of build rows
+/// alone, and a volatile member of a colliding family whose other nine
+/// members hold the holder's rows: the gate's eviction of it walks an alias
+/// group past its bound, so its hook is `Over`.
+fn hook_over_beside_a_move() -> Keyspace {
+    let mut ks = building_beside_holder();
+    for member in b'b'..=b'j' {
+        put(&mut ks, &alias_key(25, member), r#"{"h":[0]}"#);
+    }
+    put_volatile(&mut ks, &alias_key(25, b'a'), r#"{"h":[0],"x":[9]}"#);
+    put(&mut ks, b"s", r#"{"x":[1,2,3]}"#);
+    ks
+}
+
+/// W21 (ADR-0223 D9, D17): a `RENAME s t` whose gate evicts a third key and
+/// whose hook is `Over` parks the bracket's builder, which leaves the bracket
+/// in the same call: its rows of `s` are cut, so the move stages none and
+/// asks its tree for nothing, and the tree's refusal, armed, never fires. The
+/// `RENAME` is admitted; the build stays parked by the hook's cause.
+#[test]
+fn a_hook_parked_build_leaves_the_bracket() {
+    use inf_foundation::fault::{self, FaultSpec};
+    use inf_store::fault::IDX_RESERVE_REFUSE;
+    let mut ks = hook_over_beside_a_move();
+    let red = "`RENAME` refused for a parked build's tree";
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[b"s", b"t"], None).expect("admitted");
+    gate_evicts_volatile(&mut ks);
+    fault::arm(IDX_RESERVE_REFUSE, FaultSpec::Always);
+    let answer = ks.db_mut(0).rename(b"s", b"t", NOW);
+    let fired = fault::fired(IDX_RESERVE_REFUSE);
+    fault::disarm(IDX_RESERVE_REFUSE);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+    assert_eq!(ks.idx_counters_total().alias_walk_over, 1, "VACUOUS: the hook's walk is Over");
+    assert_eq!(answer, Ok(true), "{red}");
+    assert_eq!(fired, 0, "{red}: the parked build's tree was asked");
+    let over = AttachState::Parked(ParkedBy::Stop(StopCause::Over));
+    assert_eq!(phase(&ks, 2), over, "the hook's park");
+    let trips = ks.idx_counters(NS, IndexId(2)).expect("attached").degraded_trips;
+    assert_eq!(trips, 1, "the bracket's end stopped the parked build again");
+}
+
 // ---- backfill ---------------------------------------------------------------
 
 /// A store holding `json`, then index 1 on `first` built to `Ready`, then

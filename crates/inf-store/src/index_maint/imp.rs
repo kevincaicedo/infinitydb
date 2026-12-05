@@ -1328,8 +1328,12 @@ impl CellIndexes {
     /// The builder leaves its bracket (ADR-0223 D17): its rows cut, and its
     /// tree's share, where it holds one, closed: no reservation.
     fn build_leaves(&mut self, cause: StopCause) {
+        let Some(build) = self.scratch.build else { return };
         if let Some(ord) = self.scratch.build_leaves(cause) {
             self.table.tree_at(ord).close(Keep::Nothing);
+        }
+        if cfg!(debug_assertions) {
+            self.scratch.debug_assert_left(build);
         }
     }
 

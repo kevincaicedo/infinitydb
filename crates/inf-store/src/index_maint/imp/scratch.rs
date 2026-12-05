@@ -177,6 +177,21 @@ impl MaintScratch {
         share
     }
 
+    /// I20: a builder that left the bracket holds no live row of `old` or
+    /// `new` and no tree share; a kept one an `Over` parked keeps its bit
+    /// alone (ADR-0223 D12, D18).
+    pub(super) fn debug_assert_left(&self, build: BuildShare) {
+        let ord = usize::from(build.ord);
+        let who = match build.sum {
+            BuildSum::Held => "a kept builder left the bracket and",
+            BuildSum::Apart(_) => "a noted index",
+        };
+        let live = |e: &ScratchEntry| e.ord & ORD_DEAD == 0 && e.ordinal() == ord;
+        debug_assert!(!self.new.iter().any(live), "{who} holds a staged row");
+        debug_assert!(!self.old.iter().any(live), "{who} holds a row of `old`");
+        debug_assert!(self.reserved & (1 << ord) == 0, "{who} holds a tree share");
+    }
+
     /// The held share's growth (ADR-0223 D10): `need` past what `new` and
     /// `bytes` hold, its refusal the write's.
     pub(super) fn grow_held(&mut self, need: Span) -> Result<(), IdxMaintRefusal> {

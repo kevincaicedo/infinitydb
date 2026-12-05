@@ -156,9 +156,16 @@ impl CellIndexes {
     /// leaves the bracket in the same call, its rows cut (ADR-0223 D17).
     fn hook_parks_builder(&mut self, stopped: u64, cause: StopCause) {
         let Some(build) = self.scratch.build else { return };
-        if stopped & (1 << build.ord) != 0 {
-            self.build_leaves(cause);
+        if stopped & (1 << build.ord) == 0 {
+            return;
         }
+        // The plant: the share leaves uncut, its rows, bit and tree share kept.
+        if cfg!(inf_canary_hook_park_keeps_share) {
+            self.scratch.build = None;
+            self.scratch.debug_assert_left(build);
+            return;
+        }
+        self.build_leaves(cause);
     }
 
     /// The hook's plan over the dying state. A stop is [`verdict`]'s; a spent
