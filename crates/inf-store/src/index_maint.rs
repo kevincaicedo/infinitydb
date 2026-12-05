@@ -31,9 +31,6 @@
 //! a slim build compiles it out entirely (it refuses index-bearing
 //! catalogs, ADR-0216 D11.5).
 
-#[cfg(feature = "doc")]
-use crate::index_key::KeySkip;
-
 /// The maintenance rules this binary keeps its trees under (ADR-0139
 /// D11): `1` = group identity and coverage by entry point and full key.
 /// A sidecar written under any other value is discarded and rebuilt
@@ -170,126 +167,8 @@ impl Drop for IndexBracket {
     }
 }
 
-/// Maintenance counters (ADR-0139 D8; skip vocabulary ADR-0074 D6).
-/// Population: **cell** — one index on one store, or the store itself
-/// for the death- and bracket-scoped events; the fold is the node.
-/// Nothing skips, prunes, degrades or suppresses silently (L10).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct IdxCounters {
-    /// Sparse-index skips (missing path / type mismatch / null) — the
-    /// DynamoDB *feature*, surfaced anyway.
-    pub skipped_sparse: u64,
-    pub skipped_inexact: u64,
-    pub skipped_nan: u64,
-    pub skipped_toolong: u64,
-    pub maint_inserts: u64,
-    pub maint_removes: u64,
-    /// Brackets in which the static path-overlap prune skipped both
-    /// evaluations for this index (§4.1 arithmetic made observable).
-    pub maint_prunes: u64,
-    pub degraded_trips: u64,
-    /// Removals suppressed because another member of the ref's alias
-    /// group holds the key (ADR-0139 D2 rule 2).
-    pub alias_kept: u64,
-    /// Enumerations that found at least one alias.
-    pub alias_groups: u64,
-    /// Scratch entries marked *held* — the alias marking's work. An
-    /// equal run is marked once, so this is at most the entries the
-    /// removals evaluated, however often a member repeats a value.
-    pub alias_held_marks: u64,
-    /// Deaths whose hash was in the open bracket's write set while their
-    /// full key was not — the cases a hash-only coverage rule got wrong.
-    pub cover_alias: u64,
-    /// Documents overwritten by a value that is not a document whose hook
-    /// ran: no open bracket covered the key (ADR-0139 A1, D4's overwrite
-    /// row).
-    pub cover_overwrite: u64,
-    /// Enumerations that crossed a walk budget (`AliasWalk::Over`).
-    pub alias_walk_over: u64,
-    /// The longest probe chain an enumeration loaded, in control groups
-    /// (a maximum, not a sum).
-    pub alias_walk_groups_max: u64,
-    /// Write-set keys that died at an eviction entry point inside their
-    /// own bracket (ADR-0139 D4's forget).
-    pub gate_forget: u64,
-    /// Pruned brackets whose key died in the command body.
-    pub prune_void: u64,
-    /// Brackets whose scope ended with their mark still set: no commit ran,
-    /// and the indexes they took part in closed (ADR-0139 A1.1).
-    pub bracket_lost: u64,
-    /// A gauge, not a count: indexes a lost bracket closed that no walk begun
-    /// after the loss has ended yet (ADR-0139 A1.1's window).
-    pub lost_rebuilding: u64,
-    /// Brackets refused at `begin` because they met a closed index.
-    pub window_refused: u64,
-    /// Admits made on an indexed store (`prospect`, `admit_in_place`,
-    /// `admit_move`): the placement's witness, since an exit before its
-    /// write makes none (ADR-0223 D5).
-    pub admit_calls: u64,
-    /// Keys a commit-half found staged and not published: the stage
-    /// dropped, the key evaluated from the store.
-    pub staged_at_close: u64,
-    /// Stages a second admit of the same key discarded before its own.
-    pub stages_discarded: u64,
-    /// Chunks the admits' reservations allocated (ADR-0139 D5): ≈ 0 a
-    /// bracket in steady state, since a close keeps the chunk a pool needs.
-    pub reserve_chunks: u64,
-    /// Admits refused `Reserve` at their trees' reservation.
-    pub reserve_refused: u64,
-    /// Kept bits a walk's end took from the indexes it struck (ADR-0223
-    /// D18).
-    pub kept_struck: u64,
-    /// Calls on an attach entry whose state their edge does not leave: a
-    /// defect, counted in release builds, asserted in debug ones.
-    pub attach_defects: u64,
-}
-
-impl IdxCounters {
-    pub(crate) fn absorb(&mut self, other: &IdxCounters) {
-        self.skipped_sparse += other.skipped_sparse;
-        self.skipped_inexact += other.skipped_inexact;
-        self.skipped_nan += other.skipped_nan;
-        self.skipped_toolong += other.skipped_toolong;
-        self.maint_inserts += other.maint_inserts;
-        self.maint_removes += other.maint_removes;
-        self.maint_prunes += other.maint_prunes;
-        self.degraded_trips += other.degraded_trips;
-        self.alias_kept += other.alias_kept;
-        self.alias_groups += other.alias_groups;
-        self.alias_held_marks += other.alias_held_marks;
-        self.cover_alias += other.cover_alias;
-        self.cover_overwrite += other.cover_overwrite;
-        self.alias_walk_over += other.alias_walk_over;
-        self.alias_walk_groups_max = self.alias_walk_groups_max.max(other.alias_walk_groups_max);
-        self.gate_forget += other.gate_forget;
-        self.prune_void += other.prune_void;
-        self.bracket_lost += other.bracket_lost;
-        self.lost_rebuilding += other.lost_rebuilding;
-        self.window_refused += other.window_refused;
-        self.admit_calls += other.admit_calls;
-        self.staged_at_close += other.staged_at_close;
-        self.stages_discarded += other.stages_discarded;
-        self.reserve_chunks += other.reserve_chunks;
-        self.reserve_refused += other.reserve_refused;
-        self.kept_struck += other.kept_struck;
-        self.attach_defects += other.attach_defects;
-    }
-
-    #[cfg(feature = "doc")]
-    fn note_walk(&mut self, groups: u32) {
-        self.alias_walk_groups_max = self.alias_walk_groups_max.max(u64::from(groups));
-    }
-
-    #[cfg(feature = "doc")]
-    fn note_skip(&mut self, skip: KeySkip) {
-        match skip {
-            KeySkip::Sparse => self.skipped_sparse += 1,
-            KeySkip::Inexact => self.skipped_inexact += 1,
-            KeySkip::NotANumber => self.skipped_nan += 1,
-            KeySkip::TooLong => self.skipped_toolong += 1,
-        }
-    }
-}
+mod counters;
+pub use counters::IdxCounters;
 
 #[cfg(feature = "doc")]
 mod attach;
@@ -298,7 +177,13 @@ pub use attach::{AttachState, ParkedBy, Requeue, StopCause, WalkToken};
 #[cfg(feature = "doc")]
 pub(crate) use attach::{WalkBegin, WalkEnd};
 #[cfg(feature = "doc")]
+mod meter;
+#[cfg(feature = "doc")]
+pub use meter::MaintLimits;
+#[cfg(feature = "doc")]
 mod prune;
+#[cfg(feature = "doc")]
+mod verdict;
 #[cfg(feature = "doc")]
 pub(crate) use prune::programs_disjoint;
 #[cfg(feature = "doc")]
@@ -308,26 +193,27 @@ pub use prune::{PathMutation, WriteClass};
 mod imp {
     use core::num::NonZeroU32;
 
-    use inf_doc::path::{EntryMeter, EvalError, EvalLimits, eval};
+    use inf_doc::path::EvalLimits;
     use inf_doc::{MatchValue, PathProgram, TapeDoc};
     use inf_foundation::{KeyHasher, fault};
 
     use super::{
-        BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, PathMutation,
-        RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX,
-        programs_disjoint,
+        IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, PathMutation, RebuildRequest,
+        SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX, programs_disjoint,
     };
     use crate::doc;
     use crate::index::Index;
     use crate::index_alias::{AliasView, AliasWalk, Candidate, alias_view};
-    use crate::index_key::{
-        IndexKeyBuf, IndexKeySink, IndexKeyType, IndexScalar, KeySkip, index_key_encode,
-    };
+    use crate::index_key::{IndexKeyBuf, IndexKeyType};
 
     use super::attach::{
-        AttachState, AttachTable, AttachedIndex, Half, Measured, Requeue, StopCause, TurnKey,
+        AttachState, AttachTable, AttachedIndex, Half, Measured, Owed, Requeue, StopCause, TurnKey,
         WalkBegin, WalkEnd, WalkToken,
     };
+    use super::meter::{
+        EvalStop, MaintLimits, PhaseSums, Skips, StateMeter, count_keys, count_owed, eval_keys,
+    };
+    use super::verdict::{Role, Site, Verdict, verdict};
     use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexMemory, IndexTree};
     use crate::index_trim::{CellTrees, MarkedTree};
     use crate::instance::InstanceIssuer;
@@ -417,6 +303,9 @@ mod imp {
         new_start: u32,
         new_end: u32,
         admit: AdmitState,
+        /// The key's record died inside the bracket where D4 covers the
+        /// death: a change the bracket's end reads (ADR-0223 D17).
+        died: bool,
     }
 
     const _: () = assert!(size_of::<WriteKey>() == 40, "a write-set key is 40 B");
@@ -573,65 +462,27 @@ mod imp {
         buf.try_reserve(additional).map_err(|_| IdxMaintRefusal::ReserveMemory)
     }
 
-    /// Appends one encoded key to a phase's set, under the entry cap and
-    /// the key-bytes cap (`EntryFlood`) and fallible growth (`Reserve`).
+    /// Appends one encoded key to a phase's set, under the caps its sums
+    /// hold and fallible growth.
     fn push_entry(
-        bytes: &mut Vec<u8>,
-        list: &mut Vec<ScratchEntry>,
-        phase_key_bytes: &mut usize,
+        (bytes, list): (&mut Vec<u8>, &mut Vec<ScratchEntry>),
+        (sums, limits): (&mut PhaseSums, &MaintLimits),
         encoded: &[u8],
         ord: u16,
         hash: u64,
-    ) -> Result<(), IdxMaintRefusal> {
-        if list.len() == BRACKET_ENTRY_CAP
-            || *phase_key_bytes + encoded.len() > BRACKET_KEY_BYTES_MAX
-        {
-            return Err(IdxMaintRefusal::EntryFlood);
+    ) -> Result<(), EvalStop> {
+        sums.take(encoded.len(), limits)?;
+        let grown = grow(bytes, encoded.len()).and_then(|()| grow(list, 1));
+        if grown.is_err() {
+            // The take is undone: what the sums hold is what was pushed.
+            *sums =
+                PhaseSums { entries: sums.entries - 1, key_bytes: sums.key_bytes - encoded.len() };
+            return Err(EvalStop::Scratch);
         }
-        grow(bytes, encoded.len())?;
-        grow(list, 1)?;
         // In range: both phases together stay under `u32::MAX` (above).
         let off = bytes.len() as u32;
         bytes.extend_from_slice(encoded);
-        *phase_key_bytes += encoded.len();
         list.push(ScratchEntry { ord, entry_ref: hash, off, len: encoded.len() as u16 });
-        Ok(())
-    }
-
-    /// Whether an evaluation's sparse/inexact skips are this index's
-    /// maintenance events (counted) or an alias member being read on
-    /// another document's behalf (silent).
-    #[derive(Copy, Clone, PartialEq, Eq)]
-    enum Skips {
-        Counted,
-        Silent,
-    }
-
-    /// Streams one document's encoded keys for `entry` through `sink`.
-    /// `TooManyMatches` surfaces as `EntryFlood`: the document cannot
-    /// enter or leave the index whole.
-    fn eval_keys(
-        index: &mut Measured<'_>,
-        root: MatchValue<'_>,
-        limits: &EvalLimits,
-        key_buf: &mut IndexKeyBuf,
-        skips: Skips,
-        mut sink: impl FnMut(&[u8]) -> Result<(), IdxMaintRefusal>,
-    ) -> Result<(), IdxMaintRefusal> {
-        #[allow(clippy::disallowed_methods, reason = "meter: counts only; ADR-0219 D15 owns it")]
-        let mut meter = EntryMeter::replay();
-        let (program, key_type, counters) = index.parts();
-        let evaluation =
-            eval(program, root, limits, &mut meter).map_err(|_| IdxMaintRefusal::EntryFlood)?;
-        for &value in evaluation.values() {
-            let key = match_key(key_type, value, key_buf, &mut meter)
-                .map_err(|_| IdxMaintRefusal::EntryFlood)?;
-            match key {
-                Ok(()) => sink(key_buf.as_bytes())?,
-                Err(skip) if skips == Skips::Counted => counters.note_skip(skip),
-                Err(_) => {}
-            }
-        }
         Ok(())
     }
 
@@ -671,8 +522,8 @@ mod imp {
         bytes: Vec<u8>,
         old: Vec<ScratchEntry>,
         new: Vec<ScratchEntry>,
-        old_key_bytes: usize,
-        new_key_bytes: usize,
+        old_sums: PhaseSums,
+        new_sums: PhaseSums,
         write_keys: Vec<WriteKey>,
         write_key_bytes: Vec<u8>,
         /// True once `write_keys` is sorted by hash (wide sets only).
@@ -687,6 +538,9 @@ mod imp {
         /// Bit `ord` set ⇔ that index's tree holds the open bracket's
         /// reservation (ADR-0139 D5), from its admit to the commit-half.
         reserved: u64,
+        /// The building index whose stop the bracket noted: out of the rest
+        /// of it, parked at its end if a key changed (ADR-0223 D17).
+        noted: Option<Noted>,
         open: bool,
         key_buf: IndexKeyBuf,
         death_bytes: Vec<u8>,
@@ -711,9 +565,28 @@ mod imp {
 
     impl MaintScratch {
         fn mark(&self) -> ScratchMark {
-            let (new, bytes, new_key_bytes) =
-                (self.new.len(), self.bytes.len(), self.new_key_bytes);
-            ScratchMark { new, bytes, new_key_bytes }
+            ScratchMark { new: self.new.len(), bytes: self.bytes.len(), new_sums: self.new_sums }
+        }
+
+        /// The sums after a state's measure: what it pushed since `start`,
+        /// its counted share gone with the state (ADR-0223 D15).
+        fn settle_sums(&mut self, start: ScratchMark) {
+            self.new_sums = PhaseSums {
+                entries: start.new_sums.entries + (self.new.len() - start.new),
+                key_bytes: start.new_sums.key_bytes + (self.bytes.len() - start.bytes),
+            };
+        }
+
+        /// The building index's stop is noted (ADR-0223 D17): it leaves the
+        /// bracket's participating set; its rows were cut by the caller.
+        fn note(&mut self, noted: Noted) {
+            debug_assert!(self.noted.is_none(), "one building index a store");
+            self.participating &= !(1u64 << noted.ord);
+            self.noted = Some(noted);
+        }
+
+        fn noted_mask(&self) -> u64 {
+            self.noted.map_or(0, |noted| 1 << noted.ord)
         }
 
         /// A refused admit's stage leaves: nothing of `old` or of another
@@ -721,7 +594,7 @@ mod imp {
         fn truncate(&mut self, mark: ScratchMark) {
             self.new.truncate(mark.new);
             self.bytes.truncate(mark.bytes);
-            self.new_key_bytes = mark.new_key_bytes;
+            self.new_sums = mark.new_sums;
         }
 
         /// Capacity the write-set table holds — descriptors **and** the
@@ -753,13 +626,14 @@ mod imp {
             hash: u64,
             root: MatchValue<'_>,
             limits: &EvalLimits,
-        ) -> Result<(), IdxMaintRefusal> {
+        ) -> Result<(), EvalStop> {
             self.death_bytes.clear();
             self.death_entries.clear();
             let MaintScratch { death_bytes, death_entries, key_buf, .. } = self;
-            let mut key_bytes = 0usize;
-            eval_keys(index, root, limits, key_buf, Skips::Counted, |encoded| {
-                push_entry(death_bytes, death_entries, &mut key_bytes, encoded, 0, hash)
+            let (mut sums, caps) = (PhaseSums::default(), MaintLimits::SHIPPED);
+            let mut meter = StateMeter::counting();
+            eval_keys(index, &mut meter, root, limits, key_buf, Skips::Counted, |encoded| {
+                push_entry((death_bytes, death_entries), (&mut sums, &caps), encoded, 0, hash)
             })?;
             let bytes = &self.death_bytes;
             self.death_entries.sort_unstable_by(|a, b| a.key_in(bytes).cmp(b.key_in(bytes)));
@@ -788,6 +662,7 @@ mod imp {
                 new_start: 0,
                 new_end: 0,
                 admit: AdmitState::Unadmitted,
+                died: false,
             });
             Ok(self.write_keys.len() - 1)
         }
@@ -906,6 +781,24 @@ mod imp {
             }
         }
 
+        /// Every write key equal to the dying `key` died covered.
+        fn mark_died(&mut self, hash: u64, key: &[u8]) {
+            let start = self.hash_run_start(hash);
+            let MaintScratch { write_keys, write_key_bytes, write_keys_sorted, .. } = self;
+            for wk in &mut write_keys[start..] {
+                if wk.hash != hash {
+                    if *write_keys_sorted {
+                        break;
+                    }
+                    continue;
+                }
+                let bytes = &write_key_bytes[wk.key_off as usize..][..wk.key_len as usize];
+                if wk.named && bytes == key {
+                    wk.died = true;
+                }
+            }
+        }
+
         /// Bracket close: shrinks any bracket buffer a pathological
         /// document grew past the retention bound (ADR-0139 D10) — a
         /// capacity compare per buffer on the common path, a
@@ -994,10 +887,11 @@ mod imp {
     /// A tree's refusal to own an admit's need, by its class (ADR-0139
     /// A1.4): the allocator's can pass, a full id space or heap cannot.
     fn reserve_refusal(refused: OrderedMapError) -> IdxMaintRefusal {
-        match refused {
-            OrderedMapError::NoMemory => IdxMaintRefusal::ReserveMemory,
-            OrderedMapError::NodeLimit | OrderedMapError::HeapFull => IdxMaintRefusal::ReserveIds,
-        }
+        let stop = match refused {
+            OrderedMapError::NoMemory => EvalStop::Capacity,
+            OrderedMapError::NodeLimit | OrderedMapError::HeapFull => EvalStop::Ids,
+        };
+        stop.refusal()
     }
 
     /// The inserts a bracket's stages can make, per attach ordinal, when a
@@ -1011,7 +905,23 @@ mod imp {
     struct ScratchMark {
         new: usize,
         bytes: usize,
-        new_key_bytes: usize,
+        new_sums: PhaseSums,
+    }
+
+    /// The building index a bracket noted, and its stop's cause.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Noted {
+        ord: u8,
+        cause: StopCause,
+    }
+
+    /// One state's insert half at step 4: it fits, the in-place lane
+    /// declines to `prospect`, or the building index's stop is noted.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum InsertEnd {
+        Fits,
+        Declined,
+        Noted(Noted),
     }
 
     /// Closes the reservation of every tree whose bit `reserved` sets.
@@ -1058,6 +968,8 @@ mod imp {
         cell: CellTrees,
         /// This store entered the cell's guard and has not exited it.
         guard_entered: bool,
+        /// B and the bracket's caps (ADR-0223 D15).
+        limits: MaintLimits,
     }
 
     impl CellIndexes {
@@ -1090,9 +1002,13 @@ mod imp {
                 return DeathHook::All;
             }
             match self.scratch.write_set_hit(hash, key) {
-                WriteSetHit::Key if self.scratch.prune_mask == 0 => DeathHook::Covered,
-                WriteSetHit::Key if cfg!(inf_canary_prune_survives_death) => DeathHook::Covered,
                 WriteSetHit::Key => {
+                    // A covered death is a change the bracket's end reads, the
+                    // void prune's too (ADR-0223 D17).
+                    self.scratch.mark_died(hash, key);
+                    if self.scratch.prune_mask == 0 || cfg!(inf_canary_prune_survives_death) {
+                        return DeathHook::Covered;
+                    }
                     self.store_counters.prune_void += 1;
                     DeathHook::Masked(self.clear_prune_mask())
                 }
@@ -1461,7 +1377,9 @@ mod imp {
         fn lose_bracket(&mut self) {
             debug_assert!(self.scratch.open, "only an open bracket is lost");
             self.store_counters.bracket_lost += 1;
-            self.stop_mask(self.scratch.participating, StopCause::Loss);
+            // D13's lost set: the noted index's entries may be stale too.
+            let lost = self.scratch.participating | self.scratch.noted_mask();
+            self.stop_mask(lost, StopCause::Loss);
             self.clear_scratch();
         }
 
@@ -1508,8 +1426,9 @@ mod imp {
             scratch.bytes.clear();
             scratch.old.clear();
             scratch.new.clear();
-            scratch.old_key_bytes = 0;
-            scratch.new_key_bytes = 0;
+            scratch.old_sums = PhaseSums::default();
+            scratch.new_sums = PhaseSums::default();
+            scratch.noted = None;
             scratch.write_keys.clear();
             scratch.write_key_bytes.clear();
             scratch.write_keys_sorted = false;
@@ -1563,9 +1482,11 @@ mod imp {
             self.scratch.participating = self.plan_mask(Half::Removal(self.scratch.prune_mask));
         }
 
-        /// Evaluates one document state into the phase's entry set.
-        /// `root` is `None` for absent keys and non-document records
-        /// (sparse semantics: strings never enter an index).
+        /// Evaluates one document state into the phase's entry set, a removal
+        /// half: the holders, then the building one, the pruned and the noted
+        /// left out (ADR-0223 D15, D17). `root` is `None` for absent keys and
+        /// non-document records (sparse semantics: strings never enter an
+        /// index).
         fn collect(
             &mut self,
             phase: Phase,
@@ -1574,32 +1495,29 @@ mod imp {
             max_matches: u32,
         ) -> Result<(), IdxMaintRefusal> {
             let Some(root) = root else { return Ok(()) };
-            let limits = EvalLimits { max_matches };
+            let (limits, caps) = (EvalLimits { max_matches }, self.limits);
+            let absent = self.scratch.prune_mask | self.scratch.noted_mask();
             let CellIndexes { table, scratch, .. } = self;
             let MaintScratch {
-                bytes,
-                old,
-                new,
-                old_key_bytes,
-                new_key_bytes,
-                key_buf,
-                prune_mask,
-                participating,
-                ..
+                bytes, old, new, old_sums, new_sums, key_buf, participating, ..
             } = scratch;
-            let (list, phase_key_bytes, half) = match phase {
-                Phase::Old => (old, old_key_bytes, Half::Removal(*prune_mask)),
-                Phase::New => (new, new_key_bytes, Half::Insert(*prune_mask)),
+            let (list, sums) = match phase {
+                Phase::Old => (old, old_sums),
+                Phase::New => (new, new_sums),
             };
-            let mut plan = table.plan(half);
+            let mut plan = table.plan(Half::Removal(absent));
+            // One meter the state; it stops nothing until a removal half measures.
+            let mut meter = StateMeter::counting();
             while let Some(mut index) = table.next(&mut plan) {
                 let ord = index.ord();
                 if cfg!(inf_canary_lazy_participation) {
                     *participating |= 1 << ord;
                 }
-                eval_keys(&mut index, root, &limits, key_buf, Skips::Counted, |encoded| {
-                    push_entry(bytes, list, phase_key_bytes, encoded, ord as u16, hash)
-                })?;
+                let skips = Skips::Counted;
+                eval_keys(&mut index, &mut meter, root, &limits, key_buf, skips, |encoded| {
+                    push_entry((bytes, list), (sums, &caps), encoded, ord as u16, hash)
+                })
+                .map_err(EvalStop::refusal)?;
             }
             Ok(())
         }
@@ -1611,7 +1529,7 @@ mod imp {
         fn reserve_new_side(&mut self) -> Result<(), IdxMaintRefusal> {
             let scratch = &mut self.scratch;
             grow(&mut scratch.new, scratch.old.len())?;
-            grow(&mut scratch.bytes, scratch.old_key_bytes)
+            grow(&mut scratch.bytes, scratch.old_sums.key_bytes)
         }
 
         /// Opens the bracket over the noted write set; a wide set is
@@ -1763,24 +1681,30 @@ mod imp {
             if cfg!(inf_canary_prospect_skip) {
                 return self.settle(lane, (slot, None), mark, Ok(Stage::InPlace));
             }
-            let root = TapeDoc::from_validated_bytes(idoc).root();
-            let staged = self.stage_image(slot, hash, root, max_matches);
+            let state = (TapeDoc::from_validated_bytes(idoc).root(), idoc.len());
+            let site = match lane {
+                AdmitLane::Live => Site::Prospect,
+                AdmitLane::Replay => Site::Replay,
+            };
+            let staged = self.stage_image(site, slot, hash, state, max_matches);
             self.settle(lane, (slot, None), mark, staged.map(|()| Stage::Image))
         }
 
         /// `admit_in_place`: one location, same width, so the post-image is
         /// the pre-image but for one scalar, which can add at most one entry
-        /// to each participating `Fixed8` tree. That bound is charged now; at
-        /// a cap the lane declines, and the general lane's `prospect` decides
-        /// exactly.
+        /// to each participating `Fixed8` tree. `measured` is the unpatched
+        /// document's insert half on the ceiling ([`Self::measure_insert`]):
+        /// a holder's stop declines, the building index's is noted. The bound
+        /// is charged now; at a cap the lane declines, and the general lane's
+        /// `prospect` decides exactly.
         ///
         /// # Errors
         /// `NoBracket`, `ReserveMemory`, `ReserveIds` on the live lane.
         pub(crate) fn admit_in_place(
             &mut self,
             lane: AdmitLane,
-            hash: u64,
-            key: &[u8],
+            (hash, key): (u64, &[u8]),
+            measured: InsertEnd,
         ) -> Result<InPlaceAdmit, IdxMaintRefusal> {
             if !self.active {
                 return Ok(InPlaceAdmit::Open(self.unindexed()));
@@ -1790,6 +1714,11 @@ mod imp {
             };
             self.store_counters.admit_calls += 1;
             self.discard_stage(slot);
+            match measured {
+                InsertEnd::Fits => {}
+                InsertEnd::Declined => return Ok(InPlaceAdmit::Declined),
+                InsertEnd::Noted(noted) => self.scratch.note(noted),
+            }
             let mark = self.scratch.mark();
             self.scratch.write_keys[slot].admit = AdmitState::Staged(Stage::InPlace);
             let bound = self.hold_commit_bound();
@@ -1900,18 +1829,115 @@ mod imp {
             IdxAdmit { kind: AdmitKind::Noted { slot, source } }
         }
 
-        /// Evaluates `root` into `slot`'s `new` range under every
-        /// participating index, then holds the commit-half's bound. On `Err`
-        /// the admit's settle truncates `new` and the key bytes back.
+        /// Step 4's insert half over one state (ADR-0223 D15): the holders by
+        /// ordinal on one meter, a pruned one counted past T, then the building
+        /// one on what they left. A stop is [`verdict`]'s: a refusal, the
+        /// in-place lane's decline, or the building index's note, its rows
+        /// cut. `Prospect` pushes the evaluated rows into `new`; `InPlace`
+        /// pushes nothing, the commit half evaluating its post-image; a
+        /// replay counts nothing.
+        pub(crate) fn measure_insert(
+            &mut self,
+            site: Site,
+            hash: u64,
+            (root, tape_bytes): (MatchValue<'_>, usize),
+            max_matches: u32,
+        ) -> Result<InsertEnd, IdxMaintRefusal> {
+            let (limits, caps) = (EvalLimits { max_matches }, self.limits);
+            let keys = self.scratch.write_keys.len();
+            let mut plan =
+                self.table.plan(Half::Insert(self.scratch.prune_mask, self.scratch.noted_mask()));
+            let counts =
+                site != Site::Replay && count_owed(plan.len(), tape_bytes, caps.count_threshold());
+            // The plant: the in-place lane meets the namespace's B.
+            let at_b = site == Site::Prospect || cfg!(inf_canary_patch_at_namespace);
+            let mut meter = if at_b {
+                StateMeter::insert(caps.insert_entries_max)
+            } else {
+                StateMeter::insert_unchanged()
+            };
+            let start = self.scratch.mark();
+            let CellIndexes { table, scratch, store_counters, .. } = self;
+            let mut end = Ok(InsertEnd::Fits);
+            while let Some(mut index) = table.next(&mut plan) {
+                let (ord, role) = (index.ord(), index.role());
+                let push = index.owed() == Owed::Evaluate && site != Site::InPlace;
+                if !push && !counts {
+                    continue;
+                }
+                if role == Role::Building {
+                    meter.share_with_building();
+                }
+                let begin = scratch.mark();
+                let measured = if push {
+                    let MaintScratch { bytes, new, new_sums, key_buf, .. } = &mut *scratch;
+                    let skips = Skips::Counted;
+                    eval_keys(&mut index, &mut meter, root, &limits, key_buf, skips, |encoded| {
+                        push_entry((bytes, new), (new_sums, &caps), encoded, ord as u16, hash)
+                    })
+                } else {
+                    let MaintScratch { new_sums, key_buf, .. } = &mut *scratch;
+                    count_keys(&mut index, &mut meter, root, (&limits, &caps), key_buf, new_sums)
+                };
+                let Err(stop) = measured else { continue };
+                end = match verdict(site, role, stop, keys) {
+                    Verdict::Note(cause) => {
+                        scratch.truncate(begin);
+                        // In range: an attach ordinal is below 64.
+                        Ok(InsertEnd::Noted(Noted { ord: ord as u8, cause }))
+                    }
+                    Verdict::Decline => Ok(InsertEnd::Declined),
+                    Verdict::Refuse(refusal) => {
+                        store_counters.meter_refused += 1;
+                        Err(refusal)
+                    }
+                    // A replay's: the admit's settle discards, and the record applies.
+                    Verdict::DiscardLoaded => Err(stop.refusal()),
+                    Verdict::Degrade(_) | Verdict::Park(_) | Verdict::Strike => {
+                        debug_assert!(false, "step 4 neither degrades, parks nor strikes");
+                        Err(stop.refusal())
+                    }
+                };
+                break;
+            }
+            // The counted share leaves the sums with the state.
+            scratch.settle_sums(start);
+            end
+        }
+
+        /// The in-place lane's measure of the unpatched document, on the
+        /// ceiling: its charges and entries are the patched one's. Taken
+        /// before the probe borrows the record; its admit applies it.
+        pub(crate) fn measure_in_place(
+            &mut self,
+            root: MatchValue<'_>,
+            tape_bytes: usize,
+            max_matches: u32,
+        ) -> InsertEnd {
+            if !self.scratch.open {
+                return InsertEnd::Fits;
+            }
+            let measured = self.measure_insert(Site::InPlace, 0, (root, tape_bytes), max_matches);
+            measured.unwrap_or(InsertEnd::Declined)
+        }
+
+        /// Measures `state` into `slot`'s `new` range, then holds the
+        /// commit-half's bound. On `Err` the admit's settle truncates `new`
+        /// and the sums back.
         fn stage_image(
             &mut self,
+            site: Site,
             slot: usize,
             hash: u64,
-            root: MatchValue<'_>,
+            state: (MatchValue<'_>, usize),
             max_matches: u32,
         ) -> Result<(), IdxMaintRefusal> {
             let start = self.scratch.new.len();
-            self.collect(Phase::New, hash, Some(root), max_matches)?;
+            match self.measure_insert(site, hash, state, max_matches)? {
+                InsertEnd::Fits => {}
+                InsertEnd::Noted(noted) => self.scratch.note(noted),
+                InsertEnd::Declined => debug_assert!(false, "only the in-place lane declines"),
+            }
             let wk = &mut self.scratch.write_keys[slot];
             // In range: a phase holds at most `BRACKET_ENTRY_CAP` entries.
             (wk.new_start, wk.new_end) = (start as u32, self.scratch.new.len() as u32);
@@ -1930,7 +1956,7 @@ mod imp {
             target_hash: u64,
         ) -> Result<(), IdxMaintRefusal> {
             let start = self.scratch.new.len();
-            let MaintScratch { old, new, write_keys, new_key_bytes, .. } = &mut self.scratch;
+            let MaintScratch { old, new, write_keys, new_sums, .. } = &mut self.scratch;
             let from = write_keys[source_slot];
             grow(new, (from.old_end - from.old_start) as usize)?;
             for entry in &old[from.old_start as usize..from.old_end as usize] {
@@ -1938,7 +1964,8 @@ mod imp {
                 // removed what the entry claimed.
                 if entry.ord & ORD_DEAD == 0 {
                     new.push(ScratchEntry { entry_ref: target_hash, ..*entry });
-                    *new_key_bytes += usize::from(entry.len);
+                    new_sums.entries += 1;
+                    new_sums.key_bytes += usize::from(entry.len);
                 }
             }
             let end = new.len() as u32;
@@ -1980,8 +2007,9 @@ mod imp {
                     }
                 }
             }
-            if staged + pending > BRACKET_ENTRY_CAP
-                || staged_bytes + pending_bytes > BRACKET_KEY_BYTES_MAX
+            let caps = self.limits;
+            if staged + pending > caps.entries_max
+                || staged_bytes + pending_bytes > caps.key_bytes_max
             {
                 return Err(IdxMaintRefusal::EntryFlood);
             }
@@ -2107,11 +2135,12 @@ mod imp {
         /// the commit-half's compaction, and its key bytes leave the phase's
         /// count. The key is `Unadmitted` again.
         fn drop_stage(&mut self, slot: usize) {
-            let MaintScratch { write_keys, new, new_key_bytes, .. } = &mut self.scratch;
+            let MaintScratch { write_keys, new, new_sums, .. } = &mut self.scratch;
             let wk = &write_keys[slot];
             for entry in &mut new[wk.new_start as usize..wk.new_end as usize] {
                 entry.ord |= ORD_DEAD;
-                *new_key_bytes -= usize::from(entry.len);
+                new_sums.entries -= 1;
+                new_sums.key_bytes -= usize::from(entry.len);
             }
             self.reset_slot(slot);
         }
@@ -2273,14 +2302,15 @@ mod imp {
         index: &mut Measured<'_>,
         scratch: &mut MaintScratch,
         limits: &EvalLimits,
-    ) -> Result<(), IdxMaintRefusal> {
+    ) -> Result<(), EvalStop> {
         let MaintScratch { death_bytes, death_entries, key_buf, .. } = scratch;
         for member in view.members() {
             // A string record holds nothing; an expired-but-unreaped
             // document is physically present, so it holds.
             let Some(root) = ctx.doc_root(member) else { continue };
             let mut marks = 0u64;
-            let marked = eval_keys(index, root, limits, key_buf, Skips::Silent, |encoded| {
+            let meter = &mut StateMeter::counting();
+            let marked = eval_keys(index, meter, root, limits, key_buf, Skips::Silent, |encoded| {
                 marks += mark_held(death_entries, death_bytes, 0, encoded);
                 Ok(())
             });
@@ -2396,6 +2426,10 @@ mod imp {
             if cfg!(inf_canary_forget_in_place) && candidate.ord & ORD_DEAD != 0 {
                 return true;
             }
+            // The diff's set is `participating`: a noted index's rows stay out.
+            if self.indexes.scratch.participating & (1 << candidate.ordinal()) == 0 {
+                return true;
+            }
             let pk_ref = PkRef::from_key_hash(candidate.entry_ref);
             let view: &AliasView<'c> = match view {
                 Some(current) if current.pk_ref() == pk_ref => current,
@@ -2449,9 +2483,9 @@ mod imp {
                     ords &= ords - 1;
                     let Some(mut index) = table.measured_at(ord) else { continue };
                     let mut marks = 0u64;
-                    let limits = &self.limits;
+                    let (limits, meter) = (&self.limits, &mut StateMeter::counting());
                     let marked =
-                        eval_keys(&mut index, root, limits, key_buf, Skips::Silent, |key| {
+                        eval_keys(&mut index, meter, root, limits, key_buf, Skips::Silent, |key| {
                             marks += mark_held(run, self.bytes, ord as u16, key);
                             Ok(())
                         });
@@ -2471,6 +2505,9 @@ mod imp {
         fn insert_at(&mut self, ni: usize) -> u64 {
             let candidate = self.indexes.scratch.new[ni];
             let ord = candidate.ordinal();
+            if self.indexes.scratch.participating & (1 << ord) == 0 {
+                return 0;
+            }
             let Some(mut index) = self.indexes.table.measured_at(ord) else { return 0 };
             let key = candidate.key_in(self.bytes);
             match index.tree_mut().insert(key, PkRef::from_key_hash(candidate.entry_ref)) {
@@ -2512,36 +2549,16 @@ mod imp {
             let mut holds = false;
             for member in view.members() {
                 let Some(root) = ctx.doc_root(member) else { continue };
-                let key_buf = &mut scratch.key_buf;
+                let (key_buf, meter) = (&mut scratch.key_buf, &mut StateMeter::counting());
+                let limits = &self.limits;
                 let _ =
-                    eval_keys(&mut index, root, &self.limits, key_buf, Skips::Silent, |encoded| {
+                    eval_keys(&mut index, meter, root, limits, key_buf, Skips::Silent, |encoded| {
                         holds |= encoded == wanted;
                         Ok(())
                     });
             }
             holds
         }
-    }
-
-    /// A matched value's key, a string's text charged to `meter` (containers
-    /// are never indexable — sparse semantics, plan S04).
-    fn match_key(
-        key_type: IndexKeyType,
-        value: MatchValue<'_>,
-        out: &mut IndexKeyBuf,
-        meter: &mut EntryMeter,
-    ) -> Result<Result<(), KeySkip>, EvalError> {
-        let scalar = match value {
-            MatchValue::Null => IndexScalar::Null,
-            MatchValue::Bool(b) => IndexScalar::Bool(b),
-            MatchValue::I64(v) => IndexScalar::I64(v),
-            MatchValue::F64(f) => IndexScalar::F64(f),
-            MatchValue::Str(text) => {
-                return text.text_into(&mut IndexKeySink::new(key_type, out), meter);
-            }
-            MatchValue::Obj(_) | MatchValue::Arr(_) => return Ok(Err(KeySkip::Sparse)),
-        };
-        Ok(index_key_encode(key_type, scalar, out))
     }
 
     // ---- CellStore-level bracket wrappers (the split borrows live here) ----
@@ -2651,6 +2668,7 @@ mod imp {
             debug_assert!(opened, "the store's open mark is its own token's");
             let max_matches = self.cfg.doc_max_path_matches;
             self.idx.debug_assert_participation();
+            self.idx.park_noted();
             // A published stage's reservation keeps the chunk the next write
             // needs; any other gives back all it took (ADR-0139 D5's release).
             let published =
@@ -2724,6 +2742,19 @@ mod imp {
             }
             let (hash, max_matches) = (self.hash_key(key), self.cfg.doc_max_path_matches);
             self.idx.prospect(lane, hash, key, idoc, max_matches)
+        }
+
+        /// Tests: B and the bracket's caps lowered, the rows a shipped store
+        /// cannot reach at a test's size (ADR-0223 D15). A limit lowers the
+        /// shipped one and never raises it.
+        #[cfg(any(test, feature = "test-support"))]
+        pub fn maint_limits_for_test(&mut self, limits: MaintLimits) {
+            let shipped = MaintLimits::SHIPPED;
+            self.idx.limits = MaintLimits {
+                insert_entries_max: limits.insert_entries_max.min(shipped.insert_entries_max),
+                entries_max: limits.entries_max.min(shipped.entries_max),
+                key_bytes_max: limits.key_bytes_max.min(shipped.key_bytes_max),
+            };
         }
 
         /// `admit_move` for a rename of `source` onto `target`.
@@ -2826,13 +2857,29 @@ mod imp {
     }
 
     impl CellIndexes {
+        /// The bracket's end reads the note (ADR-0223 D17): the noted index
+        /// parks if a key of the write set changed, published under an admit
+        /// or dead where the bracket covers it. A command that changed nothing
+        /// leaves it as it was.
+        fn park_noted(&mut self) {
+            let Some(noted) = self.scratch.noted else { return };
+            let changed = self.scratch.write_keys.iter().any(|wk| {
+                wk.died || matches!(wk.admit, AdmitState::Published(Stage::Image | Stage::InPlace))
+            });
+            // The plant: the note does not reach the commit half.
+            if changed && !cfg!(inf_canary_note_forgotten) {
+                self.table.stop(usize::from(noted.ord), noted.cause);
+            }
+        }
+
         /// ADR-0139 D12 at the commit-half: every index the bracket can
         /// touch is in the participating set.
         fn debug_assert_participation(&mut self) {
             if cfg!(inf_canary_lazy_participation) {
                 return;
             }
-            let mut plan = self.table.plan(Half::Removal(self.scratch.prune_mask));
+            let absent = self.scratch.prune_mask | self.scratch.noted_mask();
+            let mut plan = self.table.plan(Half::Removal(absent));
             while let Some(index) = self.table.next(&mut plan) {
                 let ord = index.ord();
                 debug_assert!(
@@ -2861,7 +2908,9 @@ mod imp {
 }
 
 #[cfg(feature = "doc")]
-pub(crate) use imp::{AdmitLane, AliasCtx, CellIndexes, DeathHook, IdxAdmit, InPlaceAdmit};
+pub(crate) use imp::{
+    AdmitLane, AliasCtx, CellIndexes, DeathHook, IdxAdmit, InPlaceAdmit, InsertEnd,
+};
 
 /// Slim-build stub: no `doc`, no documents, no maintainable projections
 /// (a slim build refuses index-bearing catalogs — ADR-0216 D11.5). The

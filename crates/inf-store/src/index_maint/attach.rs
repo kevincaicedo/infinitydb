@@ -17,7 +17,7 @@ use crate::index_trim::{CellTrees, MarkedTree, StoreMarks};
 use crate::instance::InstanceIssuer;
 
 mod order;
-pub(crate) use order::{Half, Measured, TurnKey};
+pub(crate) use order::{Half, Measured, Owed, TurnKey};
 
 /// An index's state on this store (ADR-0223 table 2). `dropped` is absence
 /// from the table; the serving veto is derived: [`AttachState::is_vetoed`].

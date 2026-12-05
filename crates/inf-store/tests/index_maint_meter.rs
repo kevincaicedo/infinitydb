@@ -1,12 +1,13 @@
-//! Index maintenance's work and its prune's premise (ADR-0219 D6, D15).
+//! Index maintenance's work and its prune's premise (ADR-0223 D6, D15, D17).
 //!
-//! A written key's post-image is evaluated under every live index of its
-//! store on one meter of 2²² entries, a pruned index walked for its count,
-//! and its entries are summed over those indexes against the bracket's caps:
-//! so every state an index holds entries for can be removed again, and a
-//! `DEL` or a rewrite is never refused. A state past either degrades the
-//! indexes it was walked under, the write standing; a backfill that meets one
-//! parks its own build.
+//! A written key's post-image is measured at its admit under every converged
+//! index of its store on one meter of B entries, a pruned one walked for its
+//! count past T, then under the building index on what they left, and its
+//! entries are summed over them against the bracket's caps: so every state an
+//! index holds entries for can be removed again, and a `DEL` or a rewrite is
+//! never refused. A state the converged indexes cannot hold is refused, and
+//! nothing degrades; one the building index alone cannot hold is admitted and
+//! parks it; a backfill that meets one parks its own build.
 //!
 //! The prune skips an index whose entries the mutation cannot change: an
 //! index pruned for any other reason keeps a stale entry.
@@ -24,13 +25,14 @@ use std::collections::BTreeSet;
 
 use inf_doc::apply::{ApplyOp, apply};
 use inf_doc::path::{EntryMeter, EvalLimits, compile};
-use inf_doc::{CanonicalDoc, DocLimits, HEADER_LEN, JsonParser, TapeDoc};
+use inf_doc::{CanonicalDoc, DocLimits, HEADER_LEN, JsonParser, Number, ScalarPatch, TapeDoc};
 use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_store::{
     AttachState, BackfillBudget, CellStore, IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType,
-    IndexScalar, IndexSpec, IndexState, KeyHasher, Keyspace, NsId, OrderedCursor, ParkedBy,
-    PathMutation, PkRef, StopCause, StoreConfig, WriteClass, index_key_encode,
+    IndexScalar, IndexSpec, IndexState, KeyHasher, Keyspace, MaintLimits, NsId, OpError,
+    OrderedCursor, ParkedBy, PathMutation, PkRef, StopCause, StoreConfig, WriteClass,
+    index_key_encode,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -124,11 +126,15 @@ fn bracketed<R>(
 
 /// `JSON.SET KEY $ <idoc>`.
 fn set_root(ks: &mut Keyspace, idoc: &[u8]) {
+    set_root_answer(ks, idoc).expect("set");
+}
+
+/// `JSON.SET KEY $ <idoc>`, or its admit's refusal.
+fn set_root_answer(ks: &mut Keyspace, idoc: &[u8]) -> Result<(), OpError> {
     let document = CanonicalDoc::validate(idoc).expect("canonical fixture");
     let root = Some(("$", WriteClass::Keeps));
-    bracketed(ks, root, |store| store.json_set(KEY, &document, Default::default(), NOW))
-        .expect("a root write is never refused")
-        .expect("set");
+    bracketed(ks, root, |store| store.json_set(KEY, &document, Default::default(), NOW).map(drop))
+        .expect("a root write's pre-half admits it")
 }
 
 /// The path write `op` at `program`, its bracket given the command's `path`
@@ -137,6 +143,16 @@ fn set_root(ks: &mut Keyspace, idoc: &[u8]) {
 /// `op`: a removal is `JSON.DEL`'s or `JSON.FORGET`'s, every other op keeps
 /// what its path names. The plane's own property reads that table.
 fn edit(ks: &mut Keyspace, path: &str, program: &str, op: &ApplyOp<'_>) -> bool {
+    edit_answer(ks, path, program, op).expect("the path write is admitted")
+}
+
+/// `edit`'s write, or its admit's refusal.
+fn edit_answer(
+    ks: &mut Keyspace,
+    path: &str,
+    program: &str,
+    op: &ApplyOp<'_>,
+) -> Result<bool, OpError> {
     let frozen = ks.db_mut(0).json_freeze(KEY, NOW).expect("a document").expect("live");
     let doc = TapeDoc::from_validated_bytes(&frozen);
     let program = compile(program.as_bytes()).expect("path compiles");
@@ -148,16 +164,15 @@ fn edit(ks: &mut Keyspace, path: &str, program: &str, op: &ApplyOp<'_>) -> bool 
         DocLimits::FORMAT,
         &mut EntryMeter::new(),
     ) else {
-        return false;
+        return Ok(false);
     };
-    let Some(document) = outcome.document else { return false };
+    let Some(document) = outcome.document else { return Ok(false) };
     let class = if matches!(op, ApplyOp::Del) { WriteClass::Removes } else { WriteClass::Keeps };
     let replaced =
         bracketed(ks, Some((path, class)), |store| store.json_replace(KEY, &document, NOW))
-            .expect("the path write is admitted")
-            .expect("replace");
+            .expect("the path write's pre-half admits it")?;
     assert!(replaced, "the document is live");
-    true
+    Ok(true)
 }
 
 /// `DEL KEY`, or the refusal.
@@ -208,20 +223,27 @@ fn a_key_at_the_ceiling_is_maintained_rewritten_and_deleted() {
     }
 }
 
-/// One element past it, the write stands and every index it was evaluated
-/// under degrades: one meter a key, not one an evaluation.
+/// `answer` is the admit's `EntryFlood`: nothing degraded, the key absent and
+/// the refusal counted.
+fn assert_refused(ks: &mut Keyspace, answer: Result<(), OpError>, indexes: usize, refused: u64) {
+    let flood = Err(OpError::IndexMaintenance(IdxMaintRefusal::EntryFlood));
+    assert_eq!(answer, flood, "the write past the meter or a cap is refused");
+    assert!(degraded(ks, indexes).is_empty(), "nothing degrades");
+    assert_eq!(ks.idx_counters_total().meter_refused, refused, "the refusal is counted");
+}
+
+/// One element past it, the write is refused at its admit and nothing
+/// degrades: one meter a key, not one an evaluation.
 #[test]
-#[ignore = "each index evaluates a written key under a budget of its own, which nothing bounds; \
-            red until a key's post-image spends one meter across its indexes"]
-fn a_key_past_the_ceiling_degrades_the_indexes_it_was_walked_under() {
+fn a_key_past_the_ceiling_is_refused_and_nothing_degrades() {
     let rows = [(INDEXES, ENTRIES_MAX / INDEXES + 1), (1, ENTRIES_MAX + 1), (INDEXES, ENTRIES_MAX)];
     for (indexes, zeros) in rows {
         let mut ks = star_indexes(indexes);
-        set_root(&mut ks, &parse(&array(zeros, "0")));
-        assert!(ks.db_mut(0).json_get(KEY, NOW).expect("a document").is_some(), "the write stands");
-        let all: Vec<u32> = (1..=u32::try_from(indexes).expect("few indexes")).collect();
-        assert_eq!(degraded(&ks, indexes), all, "{indexes} indexes over {zeros} elements");
-        assert_eq!(del(&mut ks), Ok(true), "a removal is never refused");
+        let answer = set_root_answer(&mut ks, &parse(&array(zeros, "0")));
+        assert_refused(&mut ks, answer, indexes, 1);
+        let read = ks.db_mut(0).json_get(KEY, NOW).expect("a read");
+        assert!(read.is_none(), "the key stays absent");
+        assert_eq!(del(&mut ks), Ok(false), "a removal is never refused");
     }
 }
 
@@ -229,29 +251,25 @@ fn a_key_past_the_ceiling_degrades_the_indexes_it_was_walked_under() {
 
 /// Two subtrees grown by disjoint updates to just under the ceiling each: the
 /// second update prunes the first's index, whose walk is counted, so the sum
-/// is past the ceiling and the key stays deletable.
+/// is past the ceiling and the update is refused; the key stays deletable.
 #[test]
-#[ignore = "a pruned index is not evaluated, so disjoint updates grow a key's total past the \
-            ceiling unseen; red until a pruned index is walked for its count"]
-fn disjoint_updates_past_the_ceiling_together_degrade() {
+fn disjoint_updates_past_the_ceiling_together_are_refused() {
     let mut ks = keyspace(&["$.a[*].zz".to_string(), "$.b[*].zz".to_string()]);
     set_root(&mut ks, &parse(r#"{"a":[],"b":[]}"#));
     let grown = fragment(&array(ENTRIES_MAX - 16, "0"));
     let op = ApplyOp::SetReplace { fragment: &grown };
     assert!(edit(&mut ks, "$.a", "$.a", &op));
     assert!(degraded(&ks, 2).is_empty(), "one subtree under the ceiling is maintained");
-    assert!(edit(&mut ks, "$.b", "$.b", &op));
-    assert_eq!(degraded(&ks, 2), [1, 2], "two are past it together");
+    let answer = edit_answer(&mut ks, "$.b", "$.b", &op).map(drop);
+    assert_refused(&mut ks, answer, 2, 1);
     assert_eq!(del(&mut ks), Ok(true), "a removal is never refused");
 }
 
 /// Sixty-four indexes on absent root keys, each searching the whole root: the
 /// member that takes the root to 2¹⁶ entries meets the ceiling exactly, the
-/// next one passes it.
+/// next one passes it and is refused.
 #[test]
-#[ignore = "a create prunes every index of another member, so each member it adds lengthens their \
-            searches unseen; red until a pruned index is walked for its count"]
-fn creates_that_lengthen_pruned_searches_past_the_ceiling_degrade() {
+fn creates_that_lengthen_pruned_searches_past_the_ceiling_are_refused() {
     let paths: Vec<String> = (1..=INDEXES).map(|n| format!("$.q{n}")).collect();
     let mut ks = keyspace(&paths);
     let members: Vec<String> =
@@ -260,23 +278,32 @@ fn creates_that_lengthen_pruned_searches_past_the_ceiling_degrade() {
     let null = fragment("null");
     let create = |ks: &mut Keyspace, name: &str| {
         let op = ApplyOp::SetMember { key: name.as_bytes(), fragment: &null };
-        edit(ks, &format!("$.{name}"), "$", &op)
+        edit_answer(ks, &format!("$.{name}"), "$", &op).map(drop)
     };
-    assert!(create(&mut ks, "last"));
-    assert!(degraded(&ks, INDEXES).is_empty(), "64 searches of 2¹⁶ entries meet the ceiling");
-    assert!(create(&mut ks, "past"));
-    let all: Vec<u32> = (1..=u32::try_from(INDEXES).expect("few")).collect();
-    assert_eq!(degraded(&ks, INDEXES), all, "64 of 2¹⁶ + 1 pass it");
+    assert_eq!(create(&mut ks, "last"), Ok(()), "64 searches of 2¹⁶ entries meet the ceiling");
+    let answer = create(&mut ks, "past");
+    assert_refused(&mut ks, answer, INDEXES, 1);
     assert_eq!(del(&mut ks), Ok(true), "a removal is never refused");
+}
+
+/// `$.a[*]` and `$.b[*]` over `{"a":[0],"b":[0]}`.
+fn two_arrays() -> Keyspace {
+    let mut ks = keyspace(&["$.a[*]".to_string(), "$.b[*]".to_string()]);
+    set_root(&mut ks, &parse(r#"{"a":[0],"b":[0]}"#));
+    ks
+}
+
+/// `path`'s array grown by one append to `count` elements, or the refusal.
+fn append(ks: &mut Keyspace, path: &str, count: usize) -> Result<(), OpError> {
+    let zeros = fragment(&array(count - 1, "0"));
+    edit_answer(ks, path, path, &ApplyOp::ArrAppend { elements: &zeros }).map(drop)
 }
 
 /// `$.a[*]` and `$.b[*]`, each array grown by one append to the counts given.
 fn appended(a: usize, b: usize) -> Keyspace {
-    let mut ks = keyspace(&["$.a[*]".to_string(), "$.b[*]".to_string()]);
-    set_root(&mut ks, &parse(r#"{"a":[0],"b":[0]}"#));
+    let mut ks = two_arrays();
     for (path, count) in [("$.a", a), ("$.b", b)] {
-        let zeros = fragment(&array(count - 1, "0"));
-        assert!(edit(&mut ks, path, path, &ApplyOp::ArrAppend { elements: &zeros }));
+        append(&mut ks, path, count).expect("the append is admitted");
     }
     ks
 }
@@ -290,18 +317,209 @@ fn disjoint_appends_at_the_entry_cap_together_are_maintained_and_deleted() {
     assert_eq!(del(&mut ks), Ok(true));
 }
 
-/// 40,000 and 40,000 pass it: the append that crosses degrades both indexes,
-/// and neither the key's `DEL` nor a root rewrite is refused.
+/// 40,000 and 40,000 pass it: the append that crosses is refused, counted
+/// with the pruned index's entries, and neither the key's `DEL` nor a root
+/// rewrite is refused.
 #[test]
-#[ignore = "the entry cap counts the participating indexes alone, so disjoint appends grow a key \
-            past it and its DEL is refused; red until a pruned index's entries are counted"]
-fn disjoint_appends_past_the_entry_cap_together_leave_the_key_deletable() {
-    let mut ks = appended(40_000, 40_000);
-    assert_eq!(del(&mut ks), Ok(true), "the key's DEL is refused");
-    let mut ks = appended(40_000, 40_000);
-    set_root(&mut ks, &parse("{}"));
-    let ks = appended(40_000, 40_000);
-    assert_eq!(degraded(&ks, 2), [1, 2], "the append past the cap degrades both");
+fn disjoint_appends_past_the_entry_cap_together_are_refused() {
+    for rewrite in [false, true] {
+        let mut ks = two_arrays();
+        append(&mut ks, "$.a", 40_000).expect("one array under the cap");
+        let answer = append(&mut ks, "$.b", 40_000);
+        // Its witness: uncounted, the append is admitted and the key's DEL floods.
+        assert_refused(&mut ks, answer, 2, 1);
+        if rewrite {
+            set_root(&mut ks, &parse("{}"));
+        } else {
+            assert_eq!(del(&mut ks), Ok(true), "the caps row's DEL is admitted");
+        }
+    }
+}
+
+/// The key bytes a counted index's entries encode join the sum: two arrays of
+/// sixty under a key-bytes cap of 100 eight-byte keys.
+#[test]
+fn a_counted_index_sums_its_key_bytes() {
+    let mut ks = two_arrays();
+    let lowered = MaintLimits { key_bytes_max: 800, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    append(&mut ks, "$.a", 60).expect("480 B and one key under 800 B");
+    let answer = append(&mut ks, "$.b", 60);
+    assert!(answer.is_err(), "a counted index's key bytes left the sum");
+    assert_refused(&mut ks, answer, 2, 1);
+}
+
+// ---- the building index's stop is its own -----------------------------------
+
+/// `id`'s entries for `KEY` alone.
+fn key_entries(ks: &Keyspace, id: u32) -> BTreeSet<(Vec<u8>, u64)> {
+    let key_ref = PkRef::from_key_hash(KeyHasher::default().hash(KEY)).to_raw();
+    entries(ks, id).into_iter().filter(|(_, at)| *at == key_ref).collect()
+}
+
+/// Index 1 on `$.h[*]` converged, index 2 on `$.x[*]` one document into its
+/// walk of two that hold nothing for it, and B lowered to 1,024.
+fn building_beside_holder() -> Keyspace {
+    let mut ks = keyspace(&["$.h[*]".to_string()]);
+    for key in [&b"d0"[..], b"d1"] {
+        put(&mut ks, key, r#"{"h":[0]}"#);
+    }
+    declare(&mut ks, 2, "$.x[*]");
+    ks.idx_backfill_tick(NOW, SLICE);
+    assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "index 2 walks");
+    let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    ks
+}
+
+fn parked_by_own_measure() -> AttachState {
+    AttachState::Parked(ParkedBy::Stop(StopCause::OwnMeasure))
+}
+
+/// A state the converged index holds and the building one cannot, alone or
+/// on what the converged left: admitted, the holder keeps it and the build
+/// parks by its own measure. Shrunk and built again, the index equals a fresh
+/// one.
+#[test]
+fn a_state_past_the_building_index_parks_it_and_the_holder_keeps_it() {
+    let legs = [
+        (8, 1_100, "the build converges over a state past its meter"),
+        (600, 600, "2 × B spent on one state"),
+    ];
+    for (h, x, red) in legs {
+        let mut ks = building_beside_holder();
+        let json = format!(r#"{{"h":{},"x":{}}}"#, array(h, "0"), array(x, "1"));
+        set_root(&mut ks, &parse(&json));
+        assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{red}");
+        assert_eq!(phase(&ks, 1), AttachState::Converged, "{red}: the holder serves");
+        assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.h[*]"), "the holder keeps the key");
+        assert!(degraded(&ks, 1).is_empty(), "no holder degrades");
+        set_root(&mut ks, &parse(r#"{"h":[0],"x":[1]}"#));
+        // The catalog never read it `Ready`: dropped and declared again.
+        ks.idx_drop_finish(IndexId(2)).expect("a parked index drops");
+        declare(&mut ks, 3, "$.x[*]");
+        settle(&mut ks, &[1, 3], 64);
+        assert_eq!(phase(&ks, 3), AttachState::Converged, "the new build converges");
+        assert_eq!(entries(&ks, 3), rebuilt(&mut ks, "$.x[*]"), "equal to a fresh tree");
+    }
+}
+
+/// The published twin: the noted build parks at the write's commit, and ticks
+/// to rest never converge it.
+#[test]
+fn a_published_write_parks_the_index_its_admit_noted() {
+    let mut ks = building_beside_holder();
+    set_root(&mut ks, &parse(&format!(r#"{{"h":[0],"x":{}}}"#, array(1_100, "1"))));
+    settle(&mut ks, &[1, 2], 64);
+    let red = "the build converged: its stop was not parked";
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{red}");
+}
+
+/// The bracket's end reads the note: a refused admit changes nothing and the
+/// build goes on; the same with the key deleted after it in the bracket, a
+/// covered death, parks it.
+#[test]
+fn a_noted_build_parks_only_where_a_key_changed() {
+    use inf_foundation::fault::{self, FaultSpec};
+    use inf_store::fault::IDX_RESERVE_REFUSE;
+    // A new entry under the holder, so its admit reserves, and the fault fires.
+    let past = parse(&format!(r#"{{"h":[5],"x":{}}}"#, array(1_100, "1")));
+    let document = CanonicalDoc::validate(&past).expect("canonical fixture");
+    for delete in [false, true] {
+        let mut ks = building_beside_holder();
+        set_root(&mut ks, &parse(r#"{"h":[0],"x":[1]}"#));
+        let walking = phase(&ks, 2);
+        let answer = bracketed(&mut ks, None, |store| {
+            fault::arm(IDX_RESERVE_REFUSE, FaultSpec::Always);
+            let set = store.json_set(KEY, &document, Default::default(), NOW).map(drop);
+            fault::disarm(IDX_RESERVE_REFUSE);
+            let deleted = delete.then(|| store.del(KEY, NOW));
+            (set, deleted)
+        });
+        let (set, _) = answer.expect("the pre-half admits it");
+        let refusal = Err(OpError::IndexMaintenance(IdxMaintRefusal::ReserveMemory));
+        assert_eq!(set, refusal, "the admit refused");
+        let expected = if delete { parked_by_own_measure() } else { walking };
+        assert_eq!(phase(&ks, 2), expected, "deleted: {delete}");
+        settle(&mut ks, &[1, 2], 64);
+        if !delete {
+            assert_eq!(phase(&ks, 2), AttachState::Converged, "the build went on");
+            assert_eq!(entries(&ks, 2), rebuilt(&mut ks, "$.x[*]"), "equal to a fresh tree");
+        }
+    }
+}
+
+/// A bracket lost after its admit noted the build closes it too (ADR-0223
+/// D13's lost set): its entries for the key may be stale.
+#[test]
+fn a_lost_bracket_closes_the_index_its_admit_noted() {
+    let mut ks = building_beside_holder();
+    let past = parse(&format!(r#"{{"h":[0],"x":{}}}"#, array(1_100, "1")));
+    let document = CanonicalDoc::validate(&past).expect("canonical fixture");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[KEY], None).expect("admitted");
+    ks.db_mut(0).json_set(KEY, &document, Default::default(), NOW).expect("set");
+    std::mem::forget(bracket);
+    ks.idx_bracket_exit(NS);
+    assert_eq!(phase(&ks, 2), AttachState::Parked(ParkedBy::Stop(StopCause::Loss)));
+    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "the holder it measured closes too");
+}
+
+// ---- the in-place lane ------------------------------------------------------
+
+/// `{"v":[0 × 600],"w":[1 × 600],"n":1}` under index 1 on `$.v[*]`, converged,
+/// and, with `building`, index 2 on `$.w[*]` walking; then B lowered to 512.
+fn patched(building: bool) -> Keyspace {
+    let mut ks = keyspace(&["$.v[*]".to_string()]);
+    put(&mut ks, b"d0", r#"{"v":[0],"w":[1],"n":1}"#);
+    put(&mut ks, b"d1", r#"{"v":[0],"w":[1],"n":1}"#);
+    let json = format!(r#"{{"v":{},"w":{},"n":1}}"#, array(600, "0"), array(600, "1"));
+    set_root(&mut ks, &parse(&json));
+    if building {
+        declare(&mut ks, 2, "$.w[*]");
+        ks.idx_backfill_tick(NOW, SLICE);
+        assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "index 2 walks");
+    }
+    // Under the shipped caps a building index cannot stop in place below
+    // 2²² charges: the entry cap lowered stands in for that.
+    let entries_max = if building { 1_000 } else { MaintLimits::SHIPPED.entries_max };
+    let lowered = MaintLimits { insert_entries_max: 512, entries_max, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    ks
+}
+
+/// `JSON.NUMINCRBY KEY $.n 1` on the in-place lane.
+fn incremented(ks: &mut Keyspace) -> Result<Option<ScalarPatch>, OpError> {
+    let program = compile(b"$.n").expect("path compiles");
+    let incr = ApplyOp::NumIncrBy(Number::I64(1));
+    let path = Some(("$.n", WriteClass::Keeps));
+    bracketed(ks, path, |store| store.json_patch_scalar(KEY, &program, &incr, NOW))
+        .expect("the patch's pre-half admits it")
+}
+
+/// A key admitted before B was lowered: patched in place, measured on the
+/// ceiling, admitted; rewritten to the same value, measured at B, refused.
+#[test]
+fn a_patch_in_place_is_measured_on_the_ceiling() {
+    let mut ks = patched(false);
+    let patch = incremented(&mut ks);
+    let red = "`NUMINCRBY` refused under a lowered B";
+    assert!(matches!(patch, Ok(Some(ScalarPatch::Number(_)))), "{red}: {patch:?}");
+    let frozen = ks.db_mut(0).json_freeze(KEY, NOW).expect("a document").expect("live");
+    let answer = set_root_answer(&mut ks, &frozen);
+    assert_refused(&mut ks, answer, 1, 1);
+}
+
+/// The same with an index walking that the patched state passes: its stop
+/// in place is noted, never declined to B, and the patch parks it.
+#[test]
+fn a_building_index_stop_in_place_is_noted() {
+    let mut ks = patched(true);
+    let patch = incremented(&mut ks);
+    let red = "a patch refused for a never-kept build";
+    assert!(matches!(patch, Ok(Some(ScalarPatch::Number(_)))), "{red}: {patch:?}");
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "the patch parks the build");
+    assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.v[*]"), "the holder keeps the key");
 }
 
 // ---- backfill ---------------------------------------------------------------

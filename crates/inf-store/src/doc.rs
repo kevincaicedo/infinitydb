@@ -39,7 +39,7 @@ use inf_foundation::time::Nanos;
 use inf_log::DocLineage;
 
 #[cfg(feature = "doc")]
-use crate::index_maint::{AdmitLane, IdxAdmit, InPlaceAdmit};
+use crate::index_maint::{AdmitLane, IdxAdmit, InPlaceAdmit, InsertEnd};
 #[cfg(feature = "doc")]
 use crate::keyspace::ReplayError;
 #[cfg(feature = "doc")]
@@ -741,11 +741,12 @@ impl CellStore {
             return Err(OpError::WrongType);
         }
         let hash = self.idx.is_active().then(|| self.hash_key(key));
+        let measured = self.idx_measure_in_place(lane, (addr, len));
         let mut admitted = None;
         let idx = &mut self.idx;
         let admit = || {
             let answer = match hash {
-                Some(hash) => idx.admit_in_place(lane, hash, key),
+                Some(hash) => idx.admit_in_place(lane, (hash, key), measured),
                 None => Ok(InPlaceAdmit::Open(idx.unindexed())),
             };
             let open = matches!(answer, Ok(InPlaceAdmit::Open(_)));
@@ -766,6 +767,23 @@ impl CellStore {
             Some(Ok(InPlaceAdmit::Declined)) | None => {}
         }
         Ok(Some(verdict))
+    }
+
+    /// The in-place lane's measure of the unpatched document (ADR-0223 D15),
+    /// before the probe borrows the record. A replay measures no admit.
+    fn idx_measure_in_place(
+        &mut self,
+        lane: AdmitLane,
+        (addr, len): (ArenaAddr, usize),
+    ) -> InsertEnd {
+        if lane == AdmitLane::Replay || !self.idx.bracket_open() {
+            return InsertEnd::Fits;
+        }
+        let tape_bytes = self.json_canonical_len(RecordView::new(self.arena.bytes(addr, len)));
+        let max_matches = self.cfg.doc_max_path_matches;
+        let CellStore { arena, docs, idx, .. } = self;
+        let Some(root) = doc_root_at(arena, docs, addr, len) else { return InsertEnd::Fits };
+        idx.measure_in_place(root, tape_bytes as usize, max_matches)
     }
 
     /// Decide and account one durable path mutation after logical commit.

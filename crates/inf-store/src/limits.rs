@@ -46,6 +46,14 @@ pub const IDX_ALIAS_GROUP_MAX: usize = 8;
 /// it); a death hook ⇒ the index degrades (a death cannot refuse).
 pub const BRACKET_KEY_BYTES_MAX: usize = 32 << 20;
 
+/// T at the shipped limits (ADR-0223 D15): tape bytes × indexes an insert
+/// half may measure before it owes a count of its pruned indexes. An
+/// evaluation of b bytes charges ≤ 2b, yields ≤ b entries and ≤ 8b key
+/// bytes, so under this product no total can pass the meter or a cap.
+/// Crossing: the state is walked under every pruned index for its count;
+/// a client observes nothing.
+pub const PRUNE_COUNT_BYTES_MAX: u64 = 65_536;
+
 /// Asks of `AddressSpace::room` one replayed record may make (ADR-0174 D2
 /// rule 1: `Demote`, `Pad`, `Demote`, `Fits`). Owner: boot replay's room
 /// loop. Crossing: a fifth ask is the typed boot refusal `RoomAsks`,

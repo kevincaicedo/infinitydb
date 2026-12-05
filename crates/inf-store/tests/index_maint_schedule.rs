@@ -22,8 +22,10 @@
 //!   parked.
 //! - `progress`: ticked to rest, no index is queued or building.
 //!
-//! A refused write is accepted only where a measured index cannot hold the
-//! key's old or new state, or a closed index stands in the store.
+//! A refused write is accepted only where a converged index cannot hold the
+//! key's old or new state, the building one its old state, or a closed index
+//! stands in the store. A document's new state the building index alone
+//! cannot hold is admitted, and parks it by its own measure (ADR-0223 D17).
 #![cfg(feature = "doc")]
 
 use std::cell::RefCell;
@@ -165,6 +167,8 @@ struct Engaged {
     restart_converged: u64,
     rebuild_walking: u64,
     own_measure: u64,
+    /// Writes that parked the building index at their admit.
+    noted_parks: u64,
     served_entries: u64,
 }
 
@@ -262,12 +266,23 @@ impl Judge {
     /// Whether a refused write of `key` in `store` is one the judge accepts.
     fn refusal_owed(&self, before: &Phases, store: usize, key: u8, new: Option<&Value>) -> bool {
         let old = self.docs[store].get(&key);
+        let unfit = |value: Option<&Value>, path| value.is_some_and(|v| !v.fits(path));
         self.indexes.iter().filter(|ix| ix.store == store).any(|ix| {
-            let measured =
-                matches!(before[&ix.id], Some(AttachState::Building(_) | AttachState::Converged));
-            let unfit = [old, new].into_iter().flatten().any(|v| !v.fits(ix.path));
-            ix.closed || (measured && unfit)
+            let holder = before[&ix.id] == Some(AttachState::Converged);
+            let building = matches!(before[&ix.id], Some(AttachState::Building(_)));
+            let state_unfit = unfit(old, ix.path) || holder && unfit(new, ix.path);
+            ix.closed || (holder || building) && state_unfit
         })
+    }
+
+    /// The building index of `store` that a document's new state passes:
+    /// noted at its admit and parked by the write (ADR-0223 D17).
+    fn noted(&self, before: &Phases, store: usize, new: Option<&Value>) -> Option<u32> {
+        let new = new.filter(|value| matches!(value, Value::Doc { .. }))?;
+        let ix = self.indexes.iter().find(|ix| {
+            ix.store == store && matches!(before[&ix.id], Some(AttachState::Building(_)))
+        })?;
+        (!new.fits(ix.path)).then_some(ix.id)
     }
 
     fn step(&mut self, ks: &mut Keyspace, mv: &Move, engaged: &mut Engaged) -> TestCaseResult {
@@ -328,11 +343,21 @@ impl Judge {
             .iter()
             .any(|ix| ix.store == store && matches!(before[&ix.id], Some(AttachState::Queued)));
         engaged.queued_unmeasured += u64::from(queued);
+        let noted = self.noted(before, store, value.as_ref());
         match value {
             Some(value) => self.docs[store].insert(key, value),
             None => self.docs[store].remove(&key),
         };
-        let after = self.phases(ks);
+        let mut after = self.phases(ks);
+        if let Some(id) = noted {
+            let parked = Some(AttachState::Parked(ParkedBy::Stop(StopCause::OwnMeasure)));
+            prop_assert_eq!(after[&id], parked, "index {} noted at the admit", id);
+            engaged.noted_parks += 1;
+            let ix = self.indexes.iter_mut().find(|ix| ix.id == id).expect("live");
+            (ix.stopped, ix.kept) =
+                (Some(Stopped::Parked(ParkedBy::Stop(StopCause::OwnMeasure))), false);
+            after.insert(id, before[&id]);
+        }
         prop_assert!(unmoved(before, &after), "a write moved an index's state: {:?}", after);
         Ok(())
     }
@@ -659,6 +684,7 @@ fn a_schedule_keeps_every_index_state_judged() {
         ("restart_converged", engaged.restart_converged),
         ("rebuild_walking", engaged.rebuild_walking),
         ("own_measure", engaged.own_measure),
+        ("noted_parks", engaged.noted_parks),
         ("served_entries", engaged.served_entries),
     ];
     for (name, count) in floors {

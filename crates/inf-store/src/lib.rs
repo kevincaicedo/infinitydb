@@ -88,7 +88,7 @@ pub use index_maint::{
     MaintMode, RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,
 };
 #[cfg(feature = "doc")]
-pub use index_maint::{PathMutation, WriteClass};
+pub use index_maint::{MaintLimits, PathMutation, WriteClass};
 #[cfg(feature = "doc")]
 pub use index_registry::validate_index_program;
 pub use index_registry::{

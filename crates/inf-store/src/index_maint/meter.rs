@@ -1,0 +1,332 @@
+//! The maintenance meters (ADR-0223 D15): one meter a document state a half,
+//! what stopped an evaluation, the half's sums held against the bracket's
+//! caps, and T's skip. The one place the crate's index maintenance starts an
+//! `EntryMeter`.
+
+use inf_doc::MatchValue;
+use inf_doc::limits::PATH_WALK_ENTRIES_MAX;
+use inf_doc::path::{EntryMeter, EvalError, EvalLimits, eval};
+
+use super::attach::Measured;
+use super::{BRACKET_ENTRY_CAP, IdxMaintRefusal, StopCause};
+use crate::index_key::{
+    IndexKeyBuf, IndexKeySink, IndexKeyType, IndexScalar, KeySkip, index_key_encode,
+};
+use crate::limits::{BRACKET_KEY_BYTES_MAX, PRUNE_COUNT_BYTES_MAX};
+
+/// What one store's maintenance measures under: B, the insert half's meter,
+/// and the bracket's two caps (ADR-0223 D15, D5). Shipped, B is the ceiling,
+/// 2²², until a namespace sets its own; a test lowers all three through
+/// `CellStore::maint_limits_for_test`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MaintLimits {
+    /// B: the entries an insert half may charge one state.
+    pub insert_entries_max: u64,
+    /// The entries a phase's sums may hold.
+    pub entries_max: usize,
+    /// The encoded key bytes a phase's sums may hold.
+    pub key_bytes_max: usize,
+}
+
+impl MaintLimits {
+    /// The shipped limits.
+    pub const SHIPPED: MaintLimits = MaintLimits {
+        insert_entries_max: PATH_WALK_ENTRIES_MAX,
+        entries_max: BRACKET_ENTRY_CAP,
+        key_bytes_max: BRACKET_KEY_BYTES_MAX,
+    };
+
+    /// T (ADR-0223 D15): an evaluation of b tape bytes charges at most 2b,
+    /// yields at most b entries and encodes at most 8b key bytes, so n
+    /// evaluations with n × b at most T can pass neither B nor a cap.
+    pub(crate) const fn count_threshold(&self) -> u64 {
+        // Widening: both caps are `usize` of at most 2⁶⁴.
+        let (entries, keys) = (self.entries_max as u64, self.key_bytes_max as u64 / 8);
+        let caps = if entries < keys { entries } else { keys };
+        let half_b = self.insert_entries_max / 2;
+        if half_b < caps { half_b } else { caps }
+    }
+}
+
+const _: () = assert!(
+    MaintLimits::SHIPPED.count_threshold() == PRUNE_COUNT_BYTES_MAX,
+    "T at the shipped limits is its limits row"
+);
+
+impl Default for MaintLimits {
+    fn default() -> MaintLimits {
+        MaintLimits::SHIPPED
+    }
+}
+
+/// Whether a half owes its counts (ADR-0223 D15's skip): `indexes` rows over
+/// a state of `tape_bytes` plain canonical bytes pass T. Below it no row can
+/// stop, so every count is passed over. No overflow: ≤ 64 rows of < 2³² B.
+pub(crate) fn count_owed(indexes: usize, tape_bytes: usize, threshold: u64) -> bool {
+    // The plant: no count is ever owed.
+    if cfg!(inf_canary_prune_uncounted) {
+        return false;
+    }
+    // Widening: a plan has ≤ 64 rows and a document < 2³² bytes.
+    (indexes as u64) * (tape_bytes as u64) > threshold
+}
+
+/// Why one state's evaluation under one index stopped (ADR-0223 §1.3's
+/// rows): its own measure, or a shortage.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EvalStop {
+    /// The state's meter is spent; it stays spent for every index after.
+    Meter,
+    /// This index's matches pass the match cap.
+    MatchCap,
+    /// The half's summed entries pass the entry cap.
+    EntrySum,
+    /// The half's summed key bytes pass the key-bytes cap.
+    KeySum,
+    /// The bracket's scratch cannot grow.
+    Scratch,
+    /// A tree's node ids or heap chunks cannot hold the need.
+    Ids,
+    /// The allocator refused a tree's chunk or page.
+    Capacity,
+}
+
+impl EvalStop {
+    /// D14's refusal for the stop.
+    pub(crate) fn refusal(self) -> IdxMaintRefusal {
+        match self {
+            EvalStop::Meter | EvalStop::MatchCap | EvalStop::EntrySum | EvalStop::KeySum => {
+                IdxMaintRefusal::EntryFlood
+            }
+            EvalStop::Scratch | EvalStop::Capacity => IdxMaintRefusal::ReserveMemory,
+            EvalStop::Ids => IdxMaintRefusal::ReserveIds,
+        }
+    }
+
+    /// The cause a park or a note carries: its own measure, or a shortage.
+    pub(crate) fn cause(self) -> StopCause {
+        match self {
+            EvalStop::Meter | EvalStop::MatchCap | EvalStop::EntrySum | EvalStop::KeySum => {
+                StopCause::OwnMeasure
+            }
+            EvalStop::Scratch | EvalStop::Ids | EvalStop::Capacity => StopCause::Shortage,
+        }
+    }
+}
+
+impl From<EvalError> for EvalStop {
+    fn from(error: EvalError) -> EvalStop {
+        match error {
+            EvalError::TooManyMatches => EvalStop::MatchCap,
+            EvalError::TooManyEntries => EvalStop::Meter,
+        }
+    }
+}
+
+/// One document state's meter in one half, across every index the half
+/// measures it under (ADR-0223 D15). Moved by `&mut`, never cloned, so an
+/// index after another goes on from what the earlier left; once refused it
+/// stays spent.
+pub(crate) struct StateMeter {
+    meter: EntryMeter,
+    /// What it started at: `None` for a counting meter.
+    start: Option<u64>,
+    spent: bool,
+}
+
+impl StateMeter {
+    /// An insert half's (`prospect`): the namespace's B.
+    pub(crate) fn insert(entries_max: u64) -> StateMeter {
+        #[allow(clippy::disallowed_methods, reason = "meter: one a state (ADR-0223 D15)")]
+        let meter = EntryMeter::with_limit(entries_max);
+        StateMeter { meter, start: Some(entries_max), spent: false }
+    }
+
+    /// The in-place lane's and a tail's post-image: the ceiling, since the
+    /// state's cost was admitted under what B was then.
+    pub(crate) fn insert_unchanged() -> StateMeter {
+        StateMeter::insert(PATH_WALK_ENTRIES_MAX)
+    }
+
+    /// A meter that stops nothing: the removal halves', a walk's and a
+    /// replay's until each measures (ADR-0223 D15's starts).
+    pub(crate) fn counting() -> StateMeter {
+        #[allow(clippy::disallowed_methods, reason = "meter: counts only (ADR-0223 D15)")]
+        let meter = EntryMeter::replay();
+        StateMeter { meter, start: None, spent: false }
+    }
+
+    /// One index's evaluation of the state: refused at once where an earlier
+    /// one spent the meter, and spending it for every later one where it does.
+    fn evaluate(
+        &mut self,
+        run: impl FnOnce(&mut EntryMeter) -> Result<(), EvalStop>,
+    ) -> Result<(), EvalStop> {
+        self.begin_evaluation()?;
+        let ran = run(&mut self.meter);
+        self.spent = ran == Err(EvalStop::Meter);
+        ran
+    }
+
+    /// The next index's evaluation of the same state. The plant: one meter
+    /// an evaluation, so nothing bounds a state's walks together.
+    fn begin_evaluation(&mut self) -> Result<(), EvalStop> {
+        if cfg!(inf_canary_maint_meter_per_eval) {
+            *self = self.start.map_or_else(StateMeter::counting, StateMeter::insert);
+        }
+        // The plant: a spent meter charged again.
+        if self.spent && !cfg!(inf_canary_spent_unlatched) {
+            return Err(EvalStop::Meter);
+        }
+        Ok(())
+    }
+
+    /// The building index measures on what the holders left. The plants: it
+    /// starts anew, so a state spends 2 × B; it is not measured at all.
+    pub(crate) fn share_with_building(&mut self) {
+        if cfg!(inf_canary_building_meter_restarts) {
+            *self = self.start.map_or_else(StateMeter::counting, StateMeter::insert);
+        }
+        if cfg!(inf_canary_commit_uncounts_building) {
+            *self = StateMeter::counting();
+        }
+    }
+}
+
+/// A phase's sums over every index its states are measured under, pushed or
+/// counted: what the bracket's two caps hold (ADR-0223 D5, D15).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PhaseSums {
+    pub(crate) entries: usize,
+    pub(crate) key_bytes: usize,
+}
+
+impl PhaseSums {
+    /// Takes one encoded key of `len` bytes, or stops past a cap.
+    pub(crate) fn take(&mut self, len: usize, limits: &MaintLimits) -> Result<(), EvalStop> {
+        if self.entries >= limits.entries_max {
+            return Err(EvalStop::EntrySum);
+        }
+        if self.key_bytes + len > limits.key_bytes_max {
+            return Err(EvalStop::KeySum);
+        }
+        self.entries += 1;
+        self.key_bytes += len;
+        Ok(())
+    }
+}
+
+/// Whether an evaluation's sparse/inexact skips are this index's maintenance
+/// events (counted) or a read on another's behalf (silent).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Skips {
+    Counted,
+    Silent,
+}
+
+/// Streams one document state's encoded keys under `index` through `sink`,
+/// charged to the state's `meter`.
+pub(crate) fn eval_keys(
+    index: &mut Measured<'_>,
+    meter: &mut StateMeter,
+    root: MatchValue<'_>,
+    limits: &EvalLimits,
+    key_buf: &mut IndexKeyBuf,
+    skips: Skips,
+    mut sink: impl FnMut(&[u8]) -> Result<(), EvalStop>,
+) -> Result<(), EvalStop> {
+    let (program, key_type, counters) = index.parts();
+    meter.evaluate(|meter| {
+        let evaluation = eval(program, root, limits, meter)?;
+        for &value in evaluation.values() {
+            match match_key(key_type, value, key_buf, meter)? {
+                Ok(()) => sink(key_buf.as_bytes())?,
+                Err(skip) if skips == Skips::Counted => counters.note_skip(skip),
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Walks a state under an index whose entries it does not push (ADR-0223
+/// D15's count): its charges on the state's meter, its entries and key bytes
+/// into `sums`, nothing kept.
+pub(crate) fn count_keys(
+    index: &mut Measured<'_>,
+    meter: &mut StateMeter,
+    root: MatchValue<'_>,
+    limits: (&EvalLimits, &MaintLimits),
+    key_buf: &mut IndexKeyBuf,
+    sums: &mut PhaseSums,
+) -> Result<(), EvalStop> {
+    index.counters().prune_counted += 1;
+    let (eval_limits, caps) = limits;
+    eval_keys(index, meter, root, eval_limits, key_buf, Skips::Silent, |encoded| {
+        // The plant: a counted index's key bytes leave the sum.
+        let len = if cfg!(inf_canary_count_key_bytes_unsummed) { 0 } else { encoded.len() };
+        sums.take(len, caps)
+    })
+}
+
+/// A matched value's key, a string's text charged to `meter` (containers are
+/// never indexable: sparse semantics).
+pub(crate) fn match_key(
+    key_type: IndexKeyType,
+    value: MatchValue<'_>,
+    out: &mut IndexKeyBuf,
+    meter: &mut EntryMeter,
+) -> Result<Result<(), KeySkip>, EvalError> {
+    let scalar = match value {
+        MatchValue::Null => IndexScalar::Null,
+        MatchValue::Bool(b) => IndexScalar::Bool(b),
+        MatchValue::I64(v) => IndexScalar::I64(v),
+        MatchValue::F64(f) => IndexScalar::F64(f),
+        MatchValue::Str(text) => {
+            return text.text_into(&mut IndexKeySink::new(key_type, out), meter);
+        }
+        MatchValue::Obj(_) | MatchValue::Arr(_) => return Ok(Err(KeySkip::Sparse)),
+    };
+    Ok(index_key_encode(key_type, scalar, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EvalStop, MaintLimits, PRUNE_COUNT_BYTES_MAX, StateMeter, count_owed};
+
+    /// A stop on the meter is the state's: the next index is refused at once,
+    /// unevaluated. A cap's stop is the index's own and spends nothing.
+    #[test]
+    fn a_spent_meter_stays_spent() {
+        let mut meter = StateMeter::insert(8);
+        assert_eq!(meter.evaluate(|_| Err(EvalStop::Meter)), Err(EvalStop::Meter));
+        let mut ran = false;
+        let next = meter.evaluate(|_| {
+            ran = true;
+            Ok(())
+        });
+        assert!(!ran && next == Err(EvalStop::Meter), "a spent meter charged again: {next:?}");
+        let mut capped = StateMeter::insert(8);
+        assert_eq!(capped.evaluate(|_| Err(EvalStop::EntrySum)), Err(EvalStop::EntrySum));
+        assert_eq!(capped.evaluate(|_| Ok(())), Ok(()), "a cap's stop spends no meter");
+    }
+
+    #[test]
+    fn t_is_the_entry_cap_at_the_shipped_limits_and_halves_a_lowered_b() {
+        assert_eq!(MaintLimits::SHIPPED.count_threshold(), PRUNE_COUNT_BYTES_MAX);
+        assert_eq!(PRUNE_COUNT_BYTES_MAX, 65_536);
+        let lowered =
+            MaintLimits { insert_entries_max: 1_024, entries_max: 1_024, key_bytes_max: 8_192 };
+        assert_eq!(lowered.count_threshold(), 512);
+        let keys = MaintLimits { key_bytes_max: 800, ..lowered };
+        assert_eq!(keys.count_threshold(), 100, "the key-bytes cap over 8");
+    }
+
+    #[test]
+    fn a_count_is_owed_past_t_alone() {
+        assert!(!count_owed(4, 16_384, 65_536), "at T exactly nothing can stop");
+        assert!(count_owed(4, 16_385, 65_536));
+        assert!(!count_owed(0, usize::MAX >> 32, 65_536));
+        assert!(count_owed(64, u32::MAX as usize, 65_536), "no overflow at the widest");
+    }
+}

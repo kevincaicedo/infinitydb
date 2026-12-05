@@ -9,6 +9,7 @@ use inf_doc::PathProgram;
 use super::{AttachState, AttachTable, AttachedIndex, Kept, WalkToken};
 use crate::index_key::IndexKeyType;
 use crate::index_maint::IdxCounters;
+use crate::index_maint::verdict::Role;
 use crate::index_maint::{PathMutation, programs_disjoint};
 use crate::index_registry::IndexId;
 use crate::index_trim::MarkedTree;
@@ -18,8 +19,9 @@ use crate::index_trim::MarkedTree;
 pub(crate) enum Half {
     /// A pre-image, unpruned: the holders, then the building one.
     Removal(u64),
-    /// A post-image, unpruned: the same order.
-    Insert(u64),
+    /// A post-image: the holders, then the building one, each pruned one
+    /// owed a count; `.1` the noted, absent (ADR-0223 D15, D17).
+    Insert(u64, u64),
     /// A death's hook over the holders and the building one, `m` alone.
     Hook(u64),
     /// A walked document: the walking index alone.
@@ -31,17 +33,43 @@ pub(crate) enum Half {
 pub(crate) struct MeasurePlan {
     holders: u64,
     building: Option<usize>,
+    /// The planned indexes whose entries the half does not push.
+    counted: u64,
+}
+
+impl MeasurePlan {
+    /// The indexes still planned: T's `n` (ADR-0223 D15).
+    pub(crate) fn len(&self) -> usize {
+        self.holders.count_ones() as usize + usize::from(self.building.is_some())
+    }
+}
+
+/// What a half owes a planned index (ADR-0223 D15).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Owed {
+    /// Its entries: evaluated and pushed.
+    Evaluate,
+    /// Its charges, entries and key bytes alone, and only past T.
+    Count,
 }
 
 /// One planned index: its program, key type, counters and tree.
 pub(crate) struct Measured<'a> {
     entry: &'a mut AttachedIndex,
     ord: usize,
+    role: Role,
+    owed: Owed,
 }
 
 impl Measured<'_> {
     pub(crate) fn ord(&self) -> usize {
         self.ord
+    }
+    pub(crate) fn role(&self) -> Role {
+        self.role
+    }
+    pub(crate) fn owed(&self) -> Owed {
+        self.owed
     }
     /// The program, its key type and counters, borrowed together.
     pub(crate) fn parts(&mut self) -> (&PathProgram, IndexKeyType, &mut IdxCounters) {
@@ -83,14 +111,22 @@ impl AttachedIndex {
 impl AttachTable {
     /// The plan of one half over this table's states.
     pub(crate) fn plan(&self, half: Half) -> MeasurePlan {
-        let mut plan = MeasurePlan { holders: 0, building: None };
-        let (unpruned, walking) = match half {
-            Half::Removal(pruned) | Half::Insert(pruned) => (!pruned, None),
-            Half::Hook(set) => (set, None),
-            Half::Walk(token) => (0, Some(token)),
+        let mut plan = MeasurePlan { holders: 0, building: None, counted: 0 };
+        let (unpruned, walking, absent) = match half {
+            Half::Removal(pruned) => (!pruned, None, 0),
+            // The pruned are planned too, for their count.
+            Half::Insert(pruned, noted) => {
+                plan.counted = pruned;
+                (u64::MAX, None, noted)
+            }
+            Half::Hook(set) => (set, None, 0),
+            Half::Walk(token) => (0, Some(token), 0),
         };
         for (ord, entry) in self.entries.iter().enumerate() {
             let bit = 1u64 << ord;
+            if absent & bit != 0 {
+                continue;
+            }
             match entry.state {
                 AttachState::Building(token) if walking.is_none_or(|t| t == token) => {
                     if walking.is_some() || unpruned & bit != 0 {
@@ -112,19 +148,21 @@ impl AttachTable {
                 | AttachState::Vetoed => {}
             }
         }
+        plan.counted &= plan.holders | plan.building.map_or(0, |ord| 1 << ord);
         plan
     }
 
     /// The next index `plan` yields, in its order.
     pub(crate) fn next<'a>(&'a mut self, plan: &mut MeasurePlan) -> Option<Measured<'a>> {
-        let ord = if plan.holders != 0 {
+        let (ord, role) = if plan.holders != 0 {
             let ord = plan.holders.trailing_zeros() as usize;
             plan.holders &= plan.holders - 1;
-            ord
+            (ord, Role::Holder)
         } else {
-            plan.building.take()?
+            (plan.building.take()?, Role::Building)
         };
-        Some(Measured { entry: &mut self.entries[ord], ord })
+        let owed = if plan.counted & (1 << ord) != 0 { Owed::Count } else { Owed::Evaluate };
+        Some(Measured { entry: &mut self.entries[ord], ord, role, owed })
     }
 
     /// The participating index at `ord`, while a holder or building: the
@@ -134,7 +172,15 @@ impl AttachTable {
         // The plant: a queued index is measured as a holder.
         let planted = cfg!(inf_canary_queued_is_live);
         let entry = self.entries.get_mut(ord).filter(|e| e.measured() || planted)?;
-        Some(Measured { entry, ord })
+        let role = match entry.state {
+            AttachState::Building(_) => Role::Building,
+            AttachState::Queued
+            | AttachState::Loaded
+            | AttachState::Converged
+            | AttachState::Parked(_)
+            | AttachState::Vetoed => Role::Holder,
+        };
+        Some(Measured { entry, ord, role, owed: Owed::Evaluate })
     }
 
     /// Whether the path a mutation writes is disjoint from `ord`'s program
