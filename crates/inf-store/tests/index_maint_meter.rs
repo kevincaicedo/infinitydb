@@ -1451,6 +1451,27 @@ fn a_note_spares_a_holder_of_a_higher_ordinal() {
     assert!(!key_entries(&ks, 1).is_empty(), "{red}: the holder holds nothing of the key");
 }
 
+/// W19 (ADR-0223 D17; I7): `RENAME a KEY` where the build cannot hold `a`'s
+/// pre-image, past the lowered entry cap with the holder's row: step 1 notes
+/// it and cuts its run of `a`, so the move stages the holder's rows alone and
+/// reads no range past `old`. The build parks, as a key changed; the holder
+/// holds the target.
+#[test]
+fn a_move_after_a_note_stages_no_build_row() {
+    let mut ks = building_beside_holder();
+    put(&mut ks, b"a", &format!(r#"{{"h":[0],"x":{}}}"#, array(600, "1")));
+    let lowered =
+        MaintLimits { insert_entries_max: 1_024, entries_max: 500, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    let answer = bracketed_keys(&mut ks, &[b"a", KEY], |store| store.rename(b"a", KEY, NOW));
+    assert_eq!(answer, Ok(Ok(true)), "the move refused for the noted build's rows");
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "the noted build parks");
+    let red = "the target's stage holds a row of the noted build";
+    assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.h[*]"), "{red}: the holder");
+    let target = PkRef::from_key_hash(KeyHasher::default().hash(KEY)).to_raw();
+    assert!(!entries(&ks, 2).iter().any(|(_, at)| *at == target), "{red}");
+}
+
 /// `building_beside_holder`'s store with `s`, a document of build rows
 /// alone, and a volatile member of a colliding family whose other nine
 /// members hold the holder's rows: the gate's eviction of it walks an alias
