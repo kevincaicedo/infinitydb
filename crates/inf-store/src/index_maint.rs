@@ -300,9 +300,9 @@ pub(crate) use attach::{WalkBegin, WalkEnd};
 #[cfg(feature = "doc")]
 mod prune;
 #[cfg(feature = "doc")]
-pub use prune::{PathMutation, WriteClass};
-#[cfg(feature = "doc")]
 pub(crate) use prune::programs_disjoint;
+#[cfg(feature = "doc")]
+pub use prune::{PathMutation, WriteClass};
 
 #[cfg(feature = "doc")]
 mod imp {
@@ -2901,8 +2901,8 @@ impl CellIndexes {
 
 #[cfg(all(test, feature = "doc"))]
 mod tests {
-    use super::imp::SCRATCH_RETAINED_MAX;
     use super::MaintMode;
+    use super::imp::SCRATCH_RETAINED_MAX;
     use crate::index_key::IndexKeyType;
     use crate::index_registry::IndexId;
     use crate::instance::InstanceIssuer;
