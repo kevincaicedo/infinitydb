@@ -872,7 +872,8 @@ fn lent(
     let mut emit = loop {
         steps += 1;
         assert!(steps <= whole_len + 1, "the lent measure runs past the whole run's length");
-        match measure.step(&idoc.to_vec(), opts, budget(budgets)) {
+        let copy = idoc.to_vec();
+        match measure.step(&copy, opts, budget(budgets)) {
             LentMeasureStep::Yield(next) => measure = next,
             LentMeasureStep::Measured(emit) => break emit,
             LentMeasureStep::Refused(_, error) => panic!("the lent measure was refused: {error}"),
@@ -881,7 +882,8 @@ fn lent(
     let mut out = Vec::new();
     loop {
         let before = out.len();
-        let end = emit.step(&idoc.to_vec(), opts, &mut out, budget(budgets)).expect("a step");
+        let copy = idoc.to_vec();
+        let end = emit.step(&copy, opts, &mut out, budget(budgets)).expect("a step");
         let step = SlicedStep { bytes: &out[before..], examined: emit.examined(), end };
         hold_step(&step, budgets.0);
         assert!(out.len() <= whole_len, "the lent bytes run past the whole run's length");

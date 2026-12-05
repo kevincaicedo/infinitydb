@@ -962,21 +962,8 @@ impl DocRoot {
 
     /// The root's region and the document's table, re-sliced in O(1).
     fn source(self, doc: &[u8]) -> TapeSource<'_> {
-        TapeSource { region: &doc[wide(self.region_at)..], dict: self.dict(doc) }
-    }
-
-    #[cfg(feature = "doc-intern-keys")]
-    fn dict(self, doc: &[u8]) -> Dict<'_> {
-        match doc.get(HEADER_LEN..wide(self.dict_end)) {
-            Some(table) if !table.is_empty() => Dict::new(table),
-            Some(_) | None => Dict::empty(),
-        }
-    }
-
-    #[cfg(not(feature = "doc-intern-keys"))]
-    fn dict(self, _doc: &[u8]) -> Dict<'_> {
-        debug_assert_eq!(wide(self.dict_end), HEADER_LEN, "an interned table without the feature");
-        Dict::empty()
+        let dict = Dict::of_table(&doc[HEADER_LEN..wide(self.dict_end)]);
+        TapeSource { region: &doc[wide(self.region_at)..], dict }
     }
 }
 

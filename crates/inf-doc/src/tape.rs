@@ -148,8 +148,20 @@ impl<'a> Dict<'a> {
 
     #[cfg(feature = "doc-intern-keys")]
     #[inline]
-    pub(crate) fn new(table: &'a [u8]) -> Dict<'a> {
+    fn new(table: &'a [u8]) -> Dict<'a> {
         Dict { table }
+    }
+
+    /// The table a validated document holds at `table` (empty on a plain
+    /// document): a step lent the document re-slices it from positions.
+    #[inline]
+    pub(crate) fn of_table(table: &'a [u8]) -> Dict<'a> {
+        #[cfg(feature = "doc-intern-keys")]
+        if !table.is_empty() {
+            return Dict::new(table);
+        }
+        debug_assert!(table.is_empty(), "an interned table without the feature");
+        Dict::empty()
     }
 
     #[inline]
