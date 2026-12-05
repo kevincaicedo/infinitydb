@@ -524,7 +524,11 @@ impl CellLend<'_> {
         // A release assert: a free in another instance frees another
         // version's bytes.
         assert_eq!(store.instance(), key.instance, "a retained free in another store instance");
+        // The retained free moves no store's report: the bytes left it at
+        // their retirement (ADR-0212 OD-13).
+        let used = store.used_bytes();
         free_body(store, body);
+        debug_assert_eq!(store.used_bytes(), used, "a retained free moved its store's report");
         self.holds.retained_charge_bytes -= charge;
         self.holds.vacate(entry);
         true
@@ -909,5 +913,101 @@ mod tests {
         store.lend.holds.holds_live = 1;
         store.lend.holds.return_hold(hold);
         assert_eq!(store.lend.holds.holds_live(), 0);
+    }
+
+    /// A held retirement lowers its store's report as an inline free would,
+    /// and the retained free moves it no further (ADR-0212 OD-13). Two cells
+    /// take the same writes; in one a reader holds the string's, the tape's
+    /// and the tree's versions before each is overwritten. After the
+    /// overwrites both reports agree on every field the comparable reads,
+    /// and the retained account is each version's charge; after the
+    /// retained frees the held cell's report is the plain cell's, field for
+    /// field, and the account is empty. A retirement that skipped the hold,
+    /// or a retained free that moved the report, reads apart.
+    #[cfg(feature = "doc")]
+    #[test]
+    fn a_held_retirement_reports_as_an_inline_free_and_its_free_moves_nothing() {
+        use crate::JsonSetOptions;
+        use crate::doc::{DocPayload, payload_of};
+        use crate::store::{MemoryReport, SetOptions};
+        use inf_doc::{CanonicalDoc, JsonParser};
+        use inf_foundation::time::Nanos;
+
+        const NOW: Nanos = Nanos(1);
+        let cfg = StoreConfig { doc_morph_bytes_min: 32 * 1024, ..StoreConfig::default() };
+        let mut parser = JsonParser::new();
+        let doc = |parser: &mut JsonParser, pad: usize| {
+            parser.parse(format!(r#"{{"pad":"{}"}}"#, "x".repeat(pad)).as_bytes()).expect("doc")
+        };
+        // Each overwrite changes the body's size class, so neither cell
+        // rewrites in place and both allocate the same replacements.
+        let write = |ks: &mut Keyspace, parser: &mut JsonParser, round: usize| {
+            let mut store = ks.db_mut(0);
+            let value = vec![b'v'; 100 * round];
+            store.set(b"string", &value, SetOptions::default(), NOW).expect("set");
+            for (key, pad) in [(b"tape".as_slice(), 20_000 / round), (b"tree", 40_000 * round)] {
+                let idoc = doc(parser, pad);
+                let receipt = CanonicalDoc::validate(&idoc).expect("canonical");
+                store.json_set(key, &receipt, JsonSetOptions::default(), NOW).expect("json set");
+            }
+        };
+        let mut held = Keyspace::new(cfg);
+        let mut plain = Keyspace::new(cfg);
+        write(&mut held, &mut parser, 1);
+        write(&mut plain, &mut parser, 1);
+
+        let (holds, charge) = {
+            let mut store = held.db_mut(0);
+            let at = store.store_key();
+            let mut holds = Vec::new();
+            let mut charge = 0;
+            let floor = crate::limits::REPLY_RETAINED_CHARGE_BYTES_MIN;
+            let (addr, len) = store.resolve(b"string", NOW).expect("string");
+            holds.push(store.lend.holds.capture(at.version(ArenaKind::Record, addr.to_raw())));
+            charge += (len as u64).max(floor);
+            for key in [b"tape".as_slice(), b"tree"] {
+                let (addr, len) = store.resolve(key, NOW).expect("document");
+                let (body, bytes) = match payload_of(&store.store.arena, addr, len) {
+                    DocPayload::Blob { addr, len } => (addr.to_raw(), u64::from(len)),
+                    DocPayload::Tree { root, mem } => {
+                        (root.to_raw(), (mem.node_bytes + mem.slack_bytes) as u64)
+                    }
+                    DocPayload::None | DocPayload::Inline { .. } => panic!("{key:?}: a shell"),
+                };
+                holds.push(store.lend.holds.capture(at.version(ArenaKind::Doc, body)));
+                charge += bytes.max(floor);
+            }
+            (holds, charge)
+        };
+        assert!(charge > 3 * crate::limits::REPLY_RETAINED_CHARGE_BYTES_MIN, "one body over");
+        write(&mut held, &mut parser, 2);
+        write(&mut plain, &mut parser, 2);
+
+        let comparable = |r: MemoryReport| {
+            let docs = (r.doc_tape_bytes, r.doc_arena_bytes, r.doc_slack_bytes, r.doc_intern_bytes);
+            (r.records_live_bytes, r.live_records, r.docs_live, docs)
+        };
+        let report = |ks: &Keyspace| ks.db(0).expect("db 0").report();
+        let used = |ks: &Keyspace| ks.db(0).expect("db 0").used_bytes();
+        assert_eq!(comparable(report(&held)), comparable(report(&plain)), "held as inline");
+        assert_eq!(used(&held), used(&plain));
+        assert_eq!(held.db_mut(0).cell().holds().retained_charge_bytes(), charge);
+
+        let before = report(&held);
+        {
+            let mut store = held.db_mut(0);
+            for hold in holds {
+                store.lend.holds.return_hold(hold);
+            }
+            let mut freed = 0;
+            while store.free_queued_oldest() {
+                freed += 1;
+            }
+            assert_eq!(freed, 3);
+            assert_eq!(store.cell().holds().retained_charge_bytes(), 0);
+        }
+        assert_eq!(comparable(report(&held)), comparable(before), "the retained free");
+        assert_eq!(report(&held), report(&plain), "every field, once freed");
+        assert_eq!(used(&held), used(&plain));
     }
 }
