@@ -1319,6 +1319,9 @@ ordered_rows=(
   # left (ADR-0223 D15). Planted, one pass: a key's build entries precede the next key's
   # holders, which pass the entry cap, and a DEL the holders hold together is refused.
   "inf_canary_building_one_pass crate-test inf-store test:index_maint_meter a_two_key_del_measures_the_holders_first DEL of two keys refused"
+  # The building index's shortage of memory, ids or scratch is its own stop: noted, never
+  # the command's refusal (ADR-0223 D5, D17). Planted, it refuses the write.
+  "inf_canary_building_shortage_refuses crate-test inf-store test:index_maint_meter a_building_index_s_shortage_refuses_no_write the write refused for a building index's shortage"
   # The building index's stop at step 1 is its own: noted, and parked where a key changed
   # (ADR-0223 D17). Planted, it sweeps the participating set, and the holder is vetoed.
   "inf_canary_building_stop_is_the_set crate-test inf-store test:index_maint_meter a_later_index_is_measured_last_and_stops_alone holder vetoed by a building index's stop"

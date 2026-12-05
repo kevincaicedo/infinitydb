@@ -937,6 +937,42 @@ fn expire_and_persist_leave_every_index() {
     assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.h[*]"), "the holder keeps the key");
 }
 
+/// The building index's shortage is its own stop (ADR-0223 D5, D17): its tree
+/// refused at a `SET`'s admit, or its scratch at a `DEL`'s step 1, the write
+/// is admitted and the build parks for it. In each the fault can reach no
+/// other index: the holder's tree gains nothing, and holds nothing of the key.
+#[test]
+fn a_building_index_s_shortage_refuses_no_write() {
+    use inf_foundation::fault::{self, FaultSpec};
+    use inf_store::fault::{IDX_RESERVE_REFUSE, IDX_SCRATCH_REFUSE};
+    let short = AttachState::Parked(ParkedBy::Stop(StopCause::Shortage));
+    let red = "the write refused for a building index's shortage";
+    let mut ks = building_beside_holder();
+    set_root(&mut ks, &parse(r#"{"h":[0],"x":[1]}"#));
+    let idoc = parse(r#"{"h":[0],"x":[2]}"#);
+    let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    let root = Some(("$", WriteClass::Keeps));
+    fault::arm(IDX_RESERVE_REFUSE, FaultSpec::Always);
+    let answer = bracketed(&mut ks, root, |store| {
+        store.json_set(KEY, &document, Default::default(), NOW).map(drop)
+    });
+    let fired = fault::fired(IDX_RESERVE_REFUSE);
+    fault::disarm(IDX_RESERVE_REFUSE);
+    assert!(fired >= 1, "VACUOUS: the building tree's reservation was refused");
+    assert_eq!(answer, Ok(Ok(())), "SET: {red}");
+    assert_eq!(phase(&ks, 2), short, "SET: the build parks for its shortage");
+    assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.h[*]"), "the holder keeps the key");
+    let mut ks = building_beside_holder();
+    put(&mut ks, KEY, &format!(r#"{{"x":{}}}"#, array(600, "1")));
+    fault::arm(IDX_SCRATCH_REFUSE, FaultSpec::Always);
+    let answer = del(&mut ks);
+    let fired = fault::fired(IDX_SCRATCH_REFUSE);
+    fault::disarm(IDX_SCRATCH_REFUSE);
+    assert!(fired >= 1, "VACUOUS: the build's scratch was refused");
+    assert_eq!(answer, Ok(true), "DEL: {red}");
+    assert_eq!(phase(&ks, 2), short, "DEL: the build parks for its shortage");
+}
+
 // ---- the in-place lane ------------------------------------------------------
 
 /// `{"v":[0 × 600],"w":[1 × 600],"n":1}` under index 1 on `$.v[*]`, converged,

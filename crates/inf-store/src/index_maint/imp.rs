@@ -755,15 +755,24 @@ impl Taking<'_> {
     /// `ins` inserts' need on the tree at `ord`. The fault point stands in
     /// for the allocator's refusal once the tree's share is held, so a
     /// planted refusal gives back this tree's share too.
-    fn reserve(&mut self, ord: usize, ins: NonZeroU32) -> Result<(), IdxMaintRefusal> {
+    fn reserve(&mut self, ord: usize, ins: NonZeroU32) -> Result<(), EvalStop> {
         let tree = self.table.tree_at(ord);
-        let taken = tree.reserve(ins).map_err(reserve_refusal)?;
+        let taken = tree.reserve(ins).map_err(reserve_stop)?;
         self.taken |= 1 << ord;
         self.chunks += u64::from(taken);
         if fault::fire(crate::fault::IDX_RESERVE_REFUSE) {
-            return Err(IdxMaintRefusal::ReserveMemory);
+            return Err(EvalStop::Capacity);
         }
         Ok(())
+    }
+
+    /// The share at `ord` this admit took, given back: a building index's
+    /// whose shortage is its own stop.
+    fn give_back(&mut self, ord: usize) {
+        if self.taken & (1 << ord) != 0 {
+            self.table.tree_at(ord).undo();
+            self.taken &= !(1 << ord);
+        }
     }
 
     /// A held share at `ord` that no insert reaches any more: its need
@@ -790,10 +799,14 @@ impl Drop for Taking<'_> {
     }
 }
 
-/// A tree's refusal to own an admit's need, by its class (ADR-0139
-/// A1.4): the allocator's can pass, a full id space or heap cannot.
-fn reserve_refusal(refused: OrderedMapError) -> IdxMaintRefusal {
-    reserve_stop(refused).refusal()
+/// The site an admit's reservation is judged at: the live lane's stage, or
+/// a replay.
+fn admit_site(lane: AdmitLane, stage: Stage) -> Site {
+    match (lane, stage) {
+        (AdmitLane::Live, Stage::Image) => Site::Prospect,
+        (AdmitLane::Live, Stage::InPlace) => Site::InPlace,
+        (AdmitLane::Replay, Stage::Image | Stage::InPlace) => Site::Replay,
+    }
 }
 
 /// A tree's refusal as the stop it is: memory, or ids.
@@ -1858,7 +1871,7 @@ impl CellIndexes {
                 self.relax_trees();
                 return Ok(self.staged(slot, source, stage));
             }
-            Ok((stage, Some(ins))) => match self.reserve_trees(ins) {
+            Ok((stage, Some(ins))) => match self.reserve_trees(ins, admit_site(lane, stage)) {
                 Ok(()) => return Ok(self.staged(slot, source, stage)),
                 Err(refusal) => refusal,
             },
@@ -2095,15 +2108,19 @@ impl CellIndexes {
     /// tree no insert reaches asks the allocator nothing and refuses
     /// nothing (I6): a share it holds, from a stage since discarded,
     /// relaxes. Refused, every tree is as this admit found it (I3).
-    fn reserve_trees(&mut self, Inserts(ins): Inserts) -> Result<(), IdxMaintRefusal> {
+    fn reserve_trees(&mut self, Inserts(ins): Inserts, site: Site) -> Result<(), IdxMaintRefusal> {
         // The plant: an admit that reserves nothing, so the commit-half's
         // draws grow their pools after the publication.
         if cfg!(inf_canary_admit_reserves_nothing) {
             return Ok(());
         }
         let (mask, held) = (self.scratch.participating, self.scratch.reserved);
+        // A replay's trees are the loaded: none builds.
+        let building =
+            (site != Site::Replay).then(|| self.table.plan(Half::Removal(0)).building()).flatten();
+        let keys = self.scratch.write_keys.len();
         let mut taking = Taking { table: &mut self.table, taken: 0, chunks: 0 };
-        let mut refused = None;
+        let (mut refused, mut short) = (None, None);
         for (ord, &ins) in ins.iter().enumerate() {
             let bit = 1 << ord;
             if mask & bit == 0 {
@@ -2115,15 +2132,27 @@ impl CellIndexes {
                 }
                 continue;
             };
-            if let Err(refusal) = taking.reserve(ord, ins) {
-                refused = Some(refusal);
-                break;
+            let Err(stop) = taking.reserve(ord, ins) else { continue };
+            // The building index's shortage is its own stop (ADR-0223 D5,
+            // D17): noted, its share given back, and the admit goes on.
+            if Some(ord) == building
+                && let Verdict::Note(cause) = verdict(site, Role::Building, stop, keys)
+            {
+                taking.give_back(ord);
+                // In range: an attach ordinal is below 64.
+                short = Some(Noted { ord: ord as u8, cause });
+                continue;
             }
+            refused = Some(stop.refusal());
+            break;
         }
         self.store_counters.reserve_chunks += taking.chunks;
         match refused {
             None => {
                 self.scratch.reserved |= taking.keep();
+                if let Some(noted) = short {
+                    self.scratch.note(noted);
+                }
                 Ok(())
             }
             Some(refusal) => {
