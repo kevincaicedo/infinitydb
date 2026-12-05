@@ -2475,3 +2475,236 @@ fn a_flush_under_a_walk_masks_its_position() {
     assert_eq!(phase(&ks, 1), AttachState::Converged, "index past the table");
     assert_eq!(entries(&ks, 1), expected(&docs), "the walk's tree is the writes'");
 }
+
+// ---- the kept: counted at step 4 and in a walk, struck (ADR-0223 D18) ------
+
+/// B and the caps lowered, the tick's units at B: 1,100 numbers pass what
+/// one index can hold.
+const KEPT_LOWERED: MaintLimits = MaintLimits { walk_tick_units: 1_024, ..LOWERED };
+
+/// How a served index is left waiting, kept.
+#[derive(Copy, Clone, Debug)]
+enum Waits {
+    /// A `REBUILD`: queued.
+    Rebuilt,
+    /// Its commit's trip: the sweep vetoes it.
+    Swept,
+}
+
+/// `JSON.SET key $ json` under the commit's trip: the sweep vetoes every
+/// participating index (ADR-0223 D12), and the write stands.
+fn put_tripped(ks: &mut Keyspace, key: &[u8], json: &str) {
+    use inf_foundation::fault::{self, FaultSpec};
+    use inf_store::fault::IDX_APPLY_TRIP;
+    fault::arm(IDX_APPLY_TRIP, FaultSpec::Always);
+    put(ks, key, json);
+    fault::disarm(IDX_APPLY_TRIP);
+}
+
+/// Index 1 on `$.x[*]` served over `d`'s 1,100 numbers, left waiting by
+/// `how`, kept; then B lowered.
+fn kept_waiting(how: Waits) -> Keyspace {
+    let mut ks = keyspace(&["$.x[*]".to_string()]);
+    put(&mut ks, b"d", &format!(r#"{{"x":{}}}"#, array(1_100, "0")));
+    match how {
+        Waits::Rebuilt => {
+            ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
+            ks.idx_rebuild(IndexId(1), 3).expect("a ready index rebuilds");
+        }
+        Waits::Swept => put_tripped(&mut ks, b"t", r#"{"x":[1]}"#),
+    }
+    ks.db_mut(0).maint_limits_for_test(KEPT_LOWERED);
+    ks
+}
+
+fn flood() -> Result<(), OpError> {
+    Err(OpError::IndexMaintenance(IdxMaintRefusal::EntryFlood))
+}
+
+/// 1,100 numbers under `$.x[*]`: past B for index 1 alone.
+fn past_b() -> String {
+    format!(r#"{{"x":{}}}"#, array(1_100, "1"))
+}
+
+/// Rows 13 and 15 (ADR-0223 D18): a served index left waiting, rebuilt or
+/// swept by its commit's trip, keeps its bit, so step 4 counts it: a write it
+/// cannot hold is refused though no holder stands. Admitted, its walk would
+/// park at it.
+#[test]
+fn a_write_the_waiting_kept_cannot_hold_is_refused() {
+    for (how, red) in [
+        (Waits::Rebuilt, "a served index parked by an accepted write, after a `REBUILD`"),
+        (Waits::Swept, "a swept served index's write was admitted"),
+    ] {
+        let mut ks = kept_waiting(how);
+        let waits = phase(&ks, 1);
+        let left = matches!(waits, AttachState::Queued | AttachState::Vetoed);
+        assert!(left, "VACUOUS: {how:?} leaves it {waits:?}");
+        assert_eq!(set_all(&mut ks, &[(b"u", past_b())]), flood(), "{red}");
+        let small = r#"{"x":[1]}"#.to_string();
+        assert_eq!(set_all(&mut ks, &[(b"u", small)]), Ok(()), "{how:?}: a write it holds");
+    }
+}
+
+/// Index 1 swept, waiting and kept over `d`'s 1,100 numbers in the walk's
+/// first group, B lowered; index 2 on `$.y[*]` declared and ticked one
+/// document: its walk meets `d` first, which index 1 cannot hold under B,
+/// and strikes index 1 (ADR-0223 D18). With `parks`, a document `p` index 2
+/// cannot hold waits in a later group. The key `d` and the first tick's
+/// charges.
+fn struck_by_a_walk(parks: bool) -> (Keyspace, Vec<u8>, u64) {
+    let mut ks = keyspace(&["$.x[*]".to_string()]);
+    let groups = group_count(&mut ks);
+    let d = keys_in_group("d", 1, groups, 0).remove(0);
+    let doc = format!(r#"{{"x":{},"y":{}}}"#, array(1_100, "0"), array(600, "7"));
+    put(&mut ks, &d, &doc);
+    if parks {
+        let p = keys_in_group("p", 1, groups, groups / 2).remove(0);
+        put(&mut ks, &p, &format!(r#"{{"y":{}}}"#, array(1_100, "1")));
+    }
+    let t = keys_in_group("t", 1, groups, groups - 1).remove(0);
+    put_tripped(&mut ks, &t, r#"{"x":[1]}"#);
+    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the trip sweeps the served index");
+    ks.db_mut(0).maint_limits_for_test(KEPT_LOWERED);
+    declare(&mut ks, 2, "$.y[*]");
+    let first = ks.idx_backfill_tick(NOW, ONE_DOC);
+    assert_eq!(first.docs_scanned, 1, "VACUOUS: the walk meets `d` first");
+    assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "VACUOUS: index 2 walks on");
+    (ks, d, first.charges)
+}
+
+fn kept_struck(ks: &Keyspace, id: u32) -> u64 {
+    ks.idx_counters(NS, IndexId(id)).expect("attached").kept_struck
+}
+
+/// Rows 16 and 17 (ADR-0223 D18): a walk that meets a document a kept index
+/// cannot hold strikes it, its slice ending with the document unpassed and
+/// charged once; the next slice walks it again without the struck one. Until
+/// the walk ends the struck one is counted at step 4; at its end it loses its
+/// bit, and the walking index converges with the document's entries.
+#[test]
+fn a_walk_strikes_the_kept_it_cannot_hold_and_walks_the_document_again() {
+    let (mut ks, d, first) = struck_by_a_walk(false);
+    let red = "a write the struck one cannot hold was admitted before its walk ended";
+    assert_eq!(set_all(&mut ks, &[(b"u", past_b())]), flood(), "{red}");
+    assert!(first <= 1_280, "a slice charged 2 × B for a document: {first}");
+    let docs = ks.idx_backfill_tick(NOW, ONE_DOC).docs_scanned;
+    assert_eq!(docs, 1, "VACUOUS: the document in two slices");
+    settle(&mut ks, &[2], 16);
+    assert_eq!(phase(&ks, 2), AttachState::Converged, "the other index's walk parked");
+    let at = PkRef::from_key_hash(KeyHasher::default().hash(&d)).to_raw();
+    let held = entries(&ks, 2).iter().any(|(_, entry)| *entry == at);
+    assert!(held, "the walk converged without the struck document");
+    assert_eq!(kept_struck(&ks, 1), 1, "VACUOUS: the walk's end took the struck bit");
+    assert!(ks.idx_backfill_info().walk_ticks_cut >= 1, "VACUOUS: the strike spent the tick");
+    assert_eq!(set_all(&mut ks, &[(b"u", past_b())]), Ok(()), "the bit outlived its walk");
+}
+
+/// Rows 17 and 17b (ADR-0223 D18): a walk that strikes and then parks takes
+/// no bit, so the struck one is still counted; a later walk of the same
+/// index, over documents both hold, ends and takes none either.
+#[test]
+fn a_parked_walk_leaves_its_strike_and_a_later_walk_takes_none() {
+    let (mut ks, d, _) = struck_by_a_walk(true);
+    settle(&mut ks, &[2], 16);
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "VACUOUS: the walk parks at `p`");
+    let red = "a write the struck one cannot hold was admitted: its walk parked";
+    assert_eq!(set_all(&mut ks, &[(b"u", past_b())]), flood(), "{red}");
+    let groups = group_count(&mut ks);
+    let p = keys_in_group("p", 1, groups, groups / 2).remove(0);
+    assert_eq!(del_keys(&mut ks, &[&d, &p]), Ok(()), "a `DEL` measures no kept index");
+    ks.idx_registry_mut().set_catalog_state(IndexId(2), IndexState::Ready).expect("edge");
+    ks.idx_rebuild(IndexId(2), 5).expect("a ready index rebuilds");
+    settle(&mut ks, &[2], 16);
+    assert_eq!(phase(&ks, 2), AttachState::Converged, "VACUOUS: the later walk ends");
+    assert_eq!(kept_struck(&ks, 1), 0, "a struck bit taken by a later walk");
+}
+
+/// Row 35 (ADR-0223 A2 rule 1, D18): a mark parks the struck copy and takes
+/// its bit; the walk that struck it then ends and counts no bit.
+#[test]
+fn a_mark_takes_a_struck_bit_and_the_walk_counts_none() {
+    let (mut ks, _, _) = struck_by_a_walk(false);
+    assert!(mark(&mut ks, 1, 2), "VACUOUS: the mark parks the struck copy");
+    settle(&mut ks, &[2], 16);
+    assert_eq!(phase(&ks, 2), AttachState::Converged, "VACUOUS: the walk ends");
+    assert_eq!(kept_struck(&ks, 1), 0, "`idx_kept_struck` 1 for a bit a mark cleared");
+}
+
+/// Row 16 (ADR-0223 D18): two kept indexes that one document cannot hold
+/// together, each rebuilt. The walking one is measured before the other
+/// kept, so it converges and strikes the other: of two, the one whose walk
+/// ends first stays, and the other's own walk parks at the document.
+#[test]
+fn a_kept_walker_is_measured_before_the_kept_it_strikes() {
+    let mut ks = keyspace(&["$.x[*]".to_string(), "$.y[*]".to_string()]);
+    put(&mut ks, b"d", &format!(r#"{{"x":{},"y":{}}}"#, array(600, "0"), array(600, "1")));
+    for id in [1, 2] {
+        ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
+        ks.idx_rebuild(IndexId(id), u64::from(10 + id)).expect("a ready index rebuilds");
+    }
+    ks.db_mut(0).maint_limits_for_test(KEPT_LOWERED);
+    settle(&mut ks, &[1, 2], 32);
+    let red = "the kept walker parked: measured after the kept it struck";
+    assert_eq!(phase(&ks, 1), AttachState::Converged, "{red}");
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "the struck one's own walk parks");
+    assert_eq!(kept_struck(&ks, 2), 1, "VACUOUS: the walk struck the other kept one");
+}
+
+/// Row 14 (ADR-0223 D18): a kept builder has no part in a removal. Its own
+/// key's stop at step 1, a spent removal meter or a cap's sum over one key,
+/// notes it: one key's `DEL` stands, the holder whole, and the build parks.
+#[test]
+fn a_kept_builders_own_key_stop_refuses_no_del() {
+    let meter = MaintLimits { removal_entries_max: 100, ..MaintLimits::SHIPPED };
+    let cap = MaintLimits { entries_max: 300, ..MaintLimits::SHIPPED };
+    for (form, lowered) in [("meter", meter), ("cap", cap)] {
+        let mut ks = kept_building_beside_holder();
+        put(&mut ks, KEY, &format!(r#"{{"h":[0],"x":{}}}"#, array(600, "1")));
+        ks.db_mut(0).maint_limits_for_test(lowered);
+        let red = "one key's `DEL` refused, or the holder degraded";
+        let own = "`DEL a` refused: the stop is its own key's";
+        assert_eq!(del(&mut ks), Ok(true), "{form}: {red}; {own}");
+        assert!(degraded(&ks, 1).is_empty(), "{form}: {red}");
+        assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{form}: the noted kept build parks");
+    }
+}
+
+/// Row 14 (ADR-0223 D18): a kept builder's stop on a cap's sum over two keys
+/// is the bracket's, as a holder's would be: their `DEL` is refused, and the
+/// build walks on.
+#[test]
+fn a_kept_builders_sum_over_two_keys_refuses_their_del() {
+    let mut ks = kept_building_beside_holder();
+    for key in [&b"a"[..], b"b"] {
+        put(&mut ks, key, &format!(r#"{{"h":[0],"x":{}}}"#, array(200, "1")));
+    }
+    let cap = MaintLimits { entries_max: 300, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(cap);
+    let red = "`DEL a b` admitted where a holder refuses it";
+    assert_eq!(del_keys(&mut ks, &[b"a", b"b"]), Err(IdxMaintRefusal::EntryFlood), "{red}");
+    assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "the refused `DEL` parked it");
+}
+
+/// I24 (ADR-0223 D12, D18): a kept builder an `Over` parked is never noted
+/// and keeps its bit, so step 4 counts it: in its bracket and after, a write
+/// it cannot hold is refused.
+#[test]
+fn step_4_counts_an_over_parked_kept_builder() {
+    let mut ks = hook_over_beside_a_move(true);
+    ks.db_mut(0).maint_limits_for_test(KEPT_LOWERED);
+    let idoc = parse(&past_b());
+    let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[b"s", b"k9"], None).expect("admitted");
+    gate_evicts_volatile(&mut ks);
+    let answer = ks.db_mut(0).json_set(b"k9", &document, Default::default(), NOW).map(|_| ());
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+    assert_eq!(ks.idx_counters_total().alias_walk_over, 1, "VACUOUS: the hook's walk is Over");
+    let over = AttachState::Parked(ParkedBy::Stop(StopCause::Over));
+    assert_eq!(phase(&ks, 2), over, "VACUOUS: the hook's park");
+    let red = "a write the Over-parked kept builder cannot hold was admitted";
+    assert_eq!(answer, flood(), "{red}, in its bracket");
+    assert_eq!(set_all(&mut ks, &[(b"k9", past_b())]), flood(), "{red}, after it");
+}

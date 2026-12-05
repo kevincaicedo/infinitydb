@@ -1720,9 +1720,25 @@ ordered_rows=(
   # its rows cut (ADR-0223 D17, D18). Planted, its rows stay.
   "inf_canary_kept_build_leaves_uncut crate-test inf-store test:index_maint_meter a_kept_builders_note_cuts_its_runs a kept builder left the bracket and holds a row"
   "inf_canary_kept_build_leaves_uncut crate-test inf-store test:index_maint_meter a_hook_parked_kept_builder_leaves_the_bracket a kept builder left the bracket and holds a row"
+  # A kept builder's cap over one key is that key's own stop, noted (ADR-0223 D18). Planted, it
+  # is the bracket's, and one key's DEL is refused.
+  "inf_canary_kept_caps_one_key crate-test inf-store test:index_maint_meter a_kept_builders_own_key_stop_refuses_no_del the stop is its own key's"
+  # A kept builder has no part in a removal (ADR-0223 D18). Planted, it takes a holder's at step 1,
+  # and its own key's stop degrades the holder or refuses the DEL.
+  "inf_canary_kept_holds_removals crate-test inf-store test:index_maint_meter a_kept_builders_own_key_stop_refuses_no_del or the holder degraded"
+  # A kept builder's stop on a cap's sum over several keys is the bracket's and refuses (ADR-0223
+  # D18). Planted, it is noted, and a DEL a holder refuses is admitted.
+  "inf_canary_kept_noted_on_sums crate-test inf-store test:index_maint_meter a_kept_builders_sum_over_two_keys_refuses_their_del admitted where a holder refuses it"
   # A kept builder's rows are the held share's (ADR-0223 D18): a move stages them with the
   # holders'. Planted, its run is left out, and the target loses its entries.
   "inf_canary_kept_old_unheld crate-test inf-store test:index_maint_meter a_kept_builder_is_staged_with_the_holders a kept builder's entries missing at a"
+  # Step 4 counts the kept that neither hold nor build (ADR-0223 D18). Planted, it counts none,
+  # and a write a waiting served index cannot hold is admitted.
+  "inf_canary_kept_uncounted crate-test inf-store test:index_maint_meter a_write_the_waiting_kept_cannot_hold_is_refused a served index parked by an accepted write"
+  "inf_canary_kept_uncounted crate-test inf-store test:index_maint_meter step_4_counts_an_over_parked_kept_builder a write the Over-parked kept builder cannot hold was admitted"
+  # A kept walking index is measured before the other kept (ADR-0223 D18). Planted, after them,
+  # and it parks at a document the one it would strike shares.
+  "inf_canary_kept_walker_last crate-test inf-store test:index_maint_meter a_kept_walker_is_measured_before_the_kept_it_strikes the kept walker parked"
   # A keyed wait dropped under its queue's hold keeps its slot until the hold is released
   # (ADR-0177 D4), so the hold reads that slot and no later occupant. Planted, the drop frees the
   # slot at once, and the gate holds one slot fewer than the model.
@@ -1735,6 +1751,9 @@ ordered_rows=(
   # images, its tail may remove an entry it no longer holds (ADR-0223 D19). Planted, a loaded
   # tree is read as converged and the tail's removal asserts.
   "inf_canary_loaded_is_converged crate-test inf-store test:index_sidecar a_loaded_tree_takes_a_tail_it_already_holds a converged death removal finds its entry"
+  # A loaded tree's stop in a replay discards every loaded tree (ADR-0223 D19). Planted, the
+  # commit half's trip leaves them loaded, and they commit served.
+  "inf_canary_loaded_stop_kept crate-test inf-store test:index_sidecar a_tail_trip_in_the_commit_half_discards_every_loaded_tree a loaded tree served after a stop in its tail"
   # A document above the ring's estimate asks the space ahead of its exact check (ADR-0221
   # D3). Planted, it reads none and is staged past the exhaustion.
   "inf_canary_log_doc_skips_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it over the ring's estimate at the exhaustion answered +OK"
@@ -1779,6 +1798,9 @@ ordered_rows=(
   # The plane's mark ends the parser at once (QUIT's rule). Planted, it is a side flag beside a
   # live parser, and a SET reaped after a QUIT, while its +OK is unsent, runs.
   "inf_canary_mark_applied_late crate-test inf-server lib a_set_after_quit_does_not_run post-quit-ran"
+  # A mark's park takes a struck bit (ADR-0223 A2 rule 1, D18). Planted, the strike outlives it,
+  # and the walk's end counts a bit the mark took.
+  "inf_canary_mark_counts_strike crate-test inf-store test:index_maint_meter a_mark_takes_a_struck_bit_and_the_walk_counts_none 1 for a bit a mark cleared"
   # The mark of a slot whose receive is disarmed pushes one RecvArm (ADR-0196 A1.3). Planted, it
   # pushes none.
   "inf_canary_mark_keeps_disarmed crate-test inf-server lib mark_rearms_a_disarmed_receive no-rearm-at-mark"
@@ -2127,6 +2149,9 @@ ordered_rows=(
   # No leaf under a parent but the rightmost is left below its minimum (ADR-0139 D5); the
   # tree's `validate` reads the floor. Planted, a leaf a removal left short is not rebalanced.
   "inf_canary_rebalance_skipped crate-test inf-store lib no_leaf_but_the_rightmost_is_left_below_its_minimum Occupancy"
+  # A REBUILD leaves the kept bit (ADR-0223 D18). Planted, it takes it, and step 4 no longer
+  # counts the rebuilt index.
+  "inf_canary_rebuild_forgets_kept crate-test inf-store test:index_maint_meter a_write_the_waiting_kept_cannot_hold_is_refused parked by an accepted write, after a"
   # A closed index's rebuild truncates its tree, so the walk begun after the loss leaves the
   # model (ADR-0139 A1.1). Planted, the rebuild keeps the tree the loss left stale.
   "inf_canary_rebuild_keeps_tree crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the walk begun after the loss left the model"
@@ -2157,7 +2182,13 @@ ordered_rows=(
   # as a command's and refuses past the ceiling, and a delta the log holds
   # fails at boot.
   "inf_canary_removal_meter_refuses crate-test inf-store test:index_maint_meter a_spent_removal_meter_sweeps_and_the_write_applies a removal meter's spend refused the write"
+  # A tail's states meet the ceiling, never the namespace's B (ADR-0223 D19). Planted, at B, and
+  # a state admitted under a higher B discards every loaded tree.
+  "inf_canary_replay_at_namespace crate-test inf-store test:index_sidecar a_tail_state_past_a_lowered_b_keeps_the_loaded_trees a loaded tree discarded by a lowered B"
   "inf_canary_replay_meter_refuses crate-test inf-store test:doc_durability a_delta_whose_walk_passes_the_ceiling_replays TooManyEntries"
+  # A replay cannot refuse a record: its refusal stops every tree it measures (ADR-0223 D19).
+  # Planted, the loaded trees stay live over the record they did not take.
+  "inf_canary_replay_refusal_keeps_live crate-test inf-store test:index_sidecar a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready replay: the flood vetoed"
   # ADR-0139 D5: a refused admit gives back every chunk its trees took.
   # Planted, a close keeps what it took, and the refused write leaves chunks.
   "inf_canary_reserve_kept crate-test inf-store test:index_maint_storm reservation_refusal_is_typed_and_mutates_nothing chunks kept"
@@ -2328,6 +2359,19 @@ ordered_rows=(
   # turn. Planted, it waits for the release in a loop, so a held control
   # thread holds the cell past its stop deadline.
   "inf_canary_stop_waits_worker crate-test infinityd test:graceful_stop a_held_control_thread_ends_the_stop_at_its_deadline HELD_NODE_NO_EXIT:"
+  # A strike passes nothing: the document is walked again without the struck one (ADR-0223 D18).
+  # Planted, it counts as passed, and the walk converges without its entries.
+  "inf_canary_strike_advances crate-test inf-store test:index_maint_meter a_walk_strikes_the_kept_it_cannot_hold_and_walks_the_document_again the walk converged without the struck document"
+  # A struck index keeps its bit until the walk that struck it ends (ADR-0223 D18). Planted, the
+  # strike takes it at once, and a write it cannot hold is admitted, the walk ending or parking.
+  "inf_canary_strike_at_once crate-test inf-store test:index_maint_meter a_walk_strikes_the_kept_it_cannot_hold_and_walks_the_document_again admitted before its walk ended"
+  "inf_canary_strike_at_once crate-test inf-store test:index_maint_meter a_parked_walk_leaves_its_strike_and_a_later_walk_takes_none admitted: its walk parked"
+  # A strike ends its slice, the document charged once there (ADR-0223 D18). Planted, the slice
+  # measures it again at once, and one slice charges it twice.
+  "inf_canary_strike_goes_on crate-test inf-store test:index_maint_meter a_walk_strikes_the_kept_it_cannot_hold_and_walks_the_document_again a slice charged 2"
+  # A strike is the walk's that made it, a token never reissued (ADR-0223 D18). Planted, a later
+  # walk takes the first's token, and its end takes the bit the parked walk struck.
+  "inf_canary_strike_token_reused crate-test inf-store test:index_maint_meter a_parked_walk_leaves_its_strike_and_a_later_walk_takes_none a struck bit taken by a later walk"
   # ADR-0139 A1.2: the need charges a heap block an insert. Planted, it
   # charges none, and a long key's insert draws past its need.
   "inf_canary_suffix_uncharged crate-test inf-store lib the_need_covers_every_batch_on_a_full_right_edge blocks drawn"
@@ -2341,6 +2385,9 @@ ordered_rows=(
   # The same of the staged MANIFEST's own barrier. Planted, it is believed and the rename
   # puts bytes the cut takes over the old MANIFEST.
   "inf_canary_swap_stage_believed crate-test inf-sim lib a_failed_manifest_barrier_is_not_believed Stage, seed 0, 1 failed, cut at 2: the boot refused"
+  # The sweep and an Over leave the kept bit; only an index's own measure takes it (ADR-0223
+  # D18). Planted, the sweep takes it, and a swept served index stops counting at step 4.
+  "inf_canary_sweep_strikes_kept crate-test inf-store test:index_maint_meter a_write_the_waiting_kept_cannot_hold_is_refused a swept served index's write was admitted"
   # ADR-0038 D5: an interned document's reads walk its key table, each entry charged:
   # a lookup's needle once, a yielded key's, a reply's one pass. Planted, the table is
   # walked free, and each charge row of an interned form reads the plain form's count.
@@ -2348,6 +2395,12 @@ ordered_rows=(
   "inf_canary_table_walk_free crate-test inf-doc/doc-intern-keys test:intern_equiv a_tabled_key_yielded_is_charged_the_table_entries_it_passes table entries charged"
   "inf_canary_table_walk_free crate-test inf-doc/doc-intern-keys test:intern_equiv a_reply_of_an_interned_value_is_charged_one_pass_of_its_table table entries charged"
   "inf_canary_table_walk_free crate-test inf-doc/doc-intern-keys test:intern_equiv a_walk_past_tabled_keys_is_charged_its_searches_alone table entries charged"
+  # No idx_meter counter moves in a replay (ADR-0223 D19). Planted, a tail's discard counts as a
+  # live refusal.
+  "inf_canary_tail_counts_live crate-test inf-store test:index_sidecar a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready an idx_meter counter moved in a replay"
+  # A tail's discard leaves the kept bit as the boot seeded it (ADR-0223 D18, D19). Planted, it
+  # takes it, and a discharged index stops counting at step 4.
+  "inf_canary_tail_forgets_kept crate-test inf-store test:index_sidecar a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready after a tail's discard"
   # A class handle carries its slab's `SlabInstance`, which `reserve` compares first (ADR-0171
   # A2.1). Planted, the compare is skipped, and another executor's class, built alike, is
   # granted.
@@ -2439,6 +2492,9 @@ ordered_rows=(
   # A holder a walk counts sums its key bytes with the walking index's (ADR-0223 D15).
   # Planted, they leave the sum, and the walk past the key-bytes cap converges.
   "inf_canary_walk_key_bytes_unsummed crate-test inf-store test:index_maint_meter a_walk_sums_a_holders_key_bytes a counted index's key bytes left a walk's sum"
+  # A kept index's stop in another's walk strikes it, never parks the walking one (ADR-0223 D18).
+  # Planted, it parks the walking one, as a holder's would.
+  "inf_canary_walk_parks_for_kept crate-test inf-store test:index_maint_meter a_walk_strikes_the_kept_it_cannot_hold_and_walks_the_document_again the other index's walk parked"
   # A walk's group is read masked by the table it reads (ADR-0223 A1 rule 2). Planted,
   # unmasked, and after a FLUSHALL's smaller table the position indexes past it.
   "inf_canary_walk_position_unmasked crate-test inf-store test:index_maint_meter a_flush_under_a_walk_masks_its_position index past the table"

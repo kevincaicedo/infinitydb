@@ -28,10 +28,6 @@ pub(crate) enum Site {
 /// An index's role in a plan, in the order an insert half measures them
 /// (ADR-0223 D15).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "a counted kept index is planned with the strike")
-)]
 pub(crate) enum Role {
     /// A converged index; in a replay a loaded one.
     Holder,
@@ -108,6 +104,10 @@ pub(crate) fn verdict(site: Site, role: Role, stop: EvalStop, keys: usize) -> Ve
         (Site::Walk | Site::Hook | Site::CommitHalf, Role::KeptBuilding | Role::Building) => {
             Verdict::Park(cause)
         }
+        // The plant: a kept index's stop parks the walking one, as a holder's.
+        (Site::Walk, Role::KeptCounted) if cfg!(inf_canary_walk_parks_for_kept) => {
+            Verdict::Park(StopCause::OwnMeasure)
+        }
         (Site::Walk, Role::KeptCounted) => Verdict::Strike,
         // The caller degrades each holder after a spent meter's with `Sweep`.
         (Site::Hook, Role::Holder) => Verdict::Degrade(StopCause::OwnMeasure),
@@ -123,8 +123,12 @@ pub(crate) fn verdict(site: Site, role: Role, stop: EvalStop, keys: usize) -> Ve
 /// A kept builder's stop that is the bracket's, not its own key's: a cap's
 /// sum over several keys, or the scratch's memory (ADR-0223 D18).
 fn bracket_stop(stop: EvalStop, keys: usize) -> bool {
+    // The plants: a sum over several keys is the kept builder's own, or a
+    // sum over one key is the bracket's.
+    let several = if cfg!(inf_canary_kept_caps_one_key) { 1 } else { 2 };
     match stop {
-        EvalStop::EntrySum | EvalStop::KeySum => keys > 1,
+        EvalStop::EntrySum | EvalStop::KeySum if cfg!(inf_canary_kept_noted_on_sums) => false,
+        EvalStop::EntrySum | EvalStop::KeySum => keys >= several,
         EvalStop::Scratch | EvalStop::Ids | EvalStop::Capacity => true,
         EvalStop::Meter | EvalStop::MatchCap => false,
     }

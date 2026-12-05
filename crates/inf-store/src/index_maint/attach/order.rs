@@ -20,14 +20,15 @@ use crate::index_trim::MarkedTree;
 pub(crate) enum Half {
     /// A pre-image, unpruned: the holders, then the building one.
     Removal(u64),
-    /// A post-image: the holders, then the building one, each pruned one
-    /// owed a count; `.1` the noted, absent (ADR-0223 D15, D17).
+    /// A post-image: the holders, the kept, then the building one, each
+    /// pruned one owed a count; `.1` the noted, absent (ADR-0223 D15, D17).
     Insert(u64, u64),
     /// A death's hook over the holders and the building one: a noted one
     /// too, since the hook alone removes a dying document's entries.
     Hook(HookSet),
-    /// A walked document: the holders, each owed a count, then the walking
-    /// index (ADR-0223 D15).
+    /// A walked document: the holders and the kept, each owed a count, the
+    /// walking index evaluated; a kept one this walk struck absent
+    /// (ADR-0223 D15, D18).
     Walk(WalkToken),
 }
 
@@ -42,11 +43,13 @@ pub(crate) enum HookSet {
     Masked(u64),
 }
 
-/// One pass over the table in D15's order: the holders by ordinal, then the
-/// building one, its role by its *kept* bit. Four words on the stack; nothing
-/// allocated.
+/// One pass over the table in D15's order: the holders by ordinal, a kept
+/// builder, the other kept by ordinal, then a builder that is not kept.
+/// Five words on the stack; nothing allocated.
 pub(crate) struct MeasurePlan {
     holders: u64,
+    /// The kept that neither hold nor build: counted (ADR-0223 D18).
+    kept: u64,
     building: Option<usize>,
     /// The building one is kept (ADR-0223 D18): a held role.
     building_kept: bool,
@@ -57,7 +60,8 @@ pub(crate) struct MeasurePlan {
 impl MeasurePlan {
     /// The indexes still planned: T's `n` (ADR-0223 D15).
     pub(crate) fn len(&self) -> PlanLen {
-        PlanLen(self.holders.count_ones() as usize + usize::from(self.building.is_some()))
+        let counted = (self.holders | self.kept).count_ones() as usize;
+        PlanLen(counted + usize::from(self.building.is_some()))
     }
 
     /// The building index, while the plan has yet to yield it: in a walk, the
@@ -155,6 +159,18 @@ impl AttachedIndex {
         self.kept != Kept::No
     }
 
+    /// A kept index that neither holds nor builds, which an insert half
+    /// counts (ADR-0223 D18): queued, parked or vetoed. In the walk `walk`
+    /// one it struck is not; a strike of a dead walk reads as kept.
+    fn counted_kept(&self, walk: Option<WalkToken>) -> bool {
+        let waits = match self.state {
+            AttachState::Queued | AttachState::Parked(_) | AttachState::Vetoed => true,
+            AttachState::Building(_) | AttachState::Loaded | AttachState::Converged => false,
+        };
+        let struck = walk.is_some_and(|token| self.kept == Kept::Struck(token));
+        waits && self.kept != Kept::No && !struck
+    }
+
     /// A holder (a converged index, and in a replay a loaded one) or the
     /// store's one building index: what a plan measures.
     fn measured(&self) -> bool {
@@ -165,6 +181,13 @@ impl AttachedIndex {
     }
 }
 
+/// The lowest ordinal of `mask`, taken from it.
+fn take_lowest(mask: &mut u64) -> usize {
+    let ord = mask.trailing_zeros() as usize;
+    *mask &= *mask - 1;
+    ord
+}
+
 /// A builder's role in a plan: a kept one is held (ADR-0223 D15, D18).
 fn builder_role(kept: bool) -> Role {
     if kept { Role::KeptBuilding } else { Role::Building }
@@ -173,7 +196,15 @@ fn builder_role(kept: bool) -> Role {
 impl AttachTable {
     /// The plan of one half over this table's states.
     pub(crate) fn plan(&self, half: Half) -> MeasurePlan {
-        let mut plan = MeasurePlan { holders: 0, building: None, building_kept: false, counted: 0 };
+        let mut plan =
+            MeasurePlan { holders: 0, kept: 0, building: None, building_kept: false, counted: 0 };
+        // Only the insert halves read *kept* (ADR-0223 D18). The plant: step
+        // 4 counts no kept index.
+        let reads_kept = match half {
+            Half::Insert(..) => !cfg!(inf_canary_kept_uncounted),
+            Half::Walk(_) => true,
+            Half::Removal(_) | Half::Hook(_) => false,
+        };
         let (unpruned, walking, absent) = match half {
             Half::Removal(pruned) => (!pruned, None, 0),
             // The pruned are planned too, for their count.
@@ -194,6 +225,10 @@ impl AttachTable {
         for (ord, entry) in self.entries.iter().enumerate() {
             let bit = 1u64 << ord;
             if absent & bit != 0 {
+                continue;
+            }
+            if reads_kept && entry.counted_kept(walking) {
+                plan.kept |= bit;
                 continue;
             }
             match entry.state {
@@ -226,21 +261,27 @@ impl AttachTable {
                 | AttachState::Vetoed => {}
             }
         }
-        // A walk's walking index is evaluated; an insert's pruned builder counted.
+        // A walk's walking index is evaluated; an insert's pruned builder
+        // counted; the kept are counted in either.
         let evaluated = if walking.is_some() { plan.building } else { None };
         plan.counted &= (plan.holders | plan.building.map_or(0, |ord| 1 << ord))
             & !evaluated.map_or(0, |ord| 1 << ord);
+        plan.counted |= plan.kept;
         plan
     }
 
-    /// The next index `plan` yields, in its order.
+    /// The next index `plan` yields, in its order: the holders, a kept
+    /// builder before the other kept, a builder that is not kept after them
+    /// (ADR-0223 D15, D18).
     pub(crate) fn next<'a>(&'a mut self, plan: &mut MeasurePlan) -> Option<Measured<'a>> {
         // The plant: the building index is measured before the holders.
         let building_first = cfg!(inf_canary_building_measured_first) && plan.building.is_some();
+        // The plant: a kept builder is measured after the other kept.
+        let kept_leads = plan.building_kept && !cfg!(inf_canary_kept_walker_last);
         let (ord, role) = if plan.holders != 0 && !building_first {
-            let ord = plan.holders.trailing_zeros() as usize;
-            plan.holders &= plan.holders - 1;
-            (ord, Role::Holder)
+            (take_lowest(&mut plan.holders), Role::Holder)
+        } else if plan.kept != 0 && !(kept_leads && plan.building.is_some()) {
+            (take_lowest(&mut plan.kept), Role::KeptCounted)
         } else {
             (plan.building.take()?, builder_role(plan.building_kept))
         };

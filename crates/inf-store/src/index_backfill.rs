@@ -293,7 +293,8 @@ impl CellStore {
     /// post-convergence death removals always find their entries), a string
     /// passed over. After each unit and each group's end the slice reads, in
     /// this order: the walking index stopped (its own stop or a reap's hook),
-    /// the cursor wrapped, a budget of `left` spent.
+    /// a kept index struck (the unit not passed), the cursor wrapped, a
+    /// budget of `left` spent.
     pub(crate) fn idx_backfill_slice(
         &mut self,
         token: WalkToken,
@@ -329,6 +330,7 @@ impl CellStore {
                 }
                 match unit {
                     UnitEnd::Stopped => return (SliceEnd::Stopped, out),
+                    UnitEnd::Struck => return (SliceEnd::Struck, out),
                     UnitEnd::Passed(passed) => position.advance(passed),
                 }
                 if at < units.len() && left.spent() {
@@ -413,7 +415,11 @@ impl CellStore {
         out.inserted += walked.fresh;
         left.docs = left.docs.saturating_sub(1);
         left.spend(walked.charges + walked.entries.units(), out);
-        if self.idx.walking(token) { MemberEnd::Measured } else { MemberEnd::Stopped }
+        match (self.idx.walking(token), walked.struck) {
+            (false, _) => MemberEnd::Stopped,
+            (true, true) => MemberEnd::Struck,
+            (true, false) => MemberEnd::Measured,
+        }
     }
 }
 

@@ -1206,6 +1206,13 @@ impl CellIndexes {
         let mut plan = table.plan(Half::Removal(absent));
         while let Some(mut index) = table.next(&mut plan) {
             let (ord, role) = (index.ord(), index.role());
+            // A kept builder has no part in a removal (ADR-0223 D18). The
+            // plant: it takes a holder's.
+            let role = if cfg!(inf_canary_kept_holds_removals) && role == Role::KeptBuilding {
+                Role::Holder
+            } else {
+                role
+            };
             let building = matches!(role, Role::Building | Role::KeptBuilding);
             // The plant: one pass, each key's holders and then its building index.
             if !cfg!(inf_canary_building_one_pass) && building != (pass == OldPass::Building) {
@@ -1619,7 +1626,12 @@ impl CellIndexes {
         match lane {
             AdmitLane::Live => Err(refusal),
             AdmitLane::Replay => {
-                self.replay_backstop();
+                // The replay cannot refuse a record: every tree it measures
+                // stops, a loaded one discarding every loaded tree (ADR-0223
+                // D19). The plant: the refused record leaves them live.
+                if !cfg!(inf_canary_replay_refusal_keeps_live) {
+                    self.replay_backstop();
+                }
                 self.clear_scratch();
                 Ok(IdxAdmit { kind: AdmitKind::Degraded })
             }
@@ -1658,8 +1670,11 @@ impl CellIndexes {
             self.table.plan(Half::Insert(self.scratch.prune_mask, self.scratch.noted_mask()));
         let counts = site != Site::Replay
             && count_owed(plan.len(), TapeBytes(tape_bytes), caps.count_threshold());
-        // The plant: the in-place lane meets the namespace's B.
-        let at_b = site == Site::Prospect || cfg!(inf_canary_patch_at_namespace);
+        // A tail's states meet the ceiling, never the namespace's B (ADR-0223
+        // D19). The plants: the in-place lane, or a tail, meets B.
+        let at_b = site == Site::Prospect
+            || (site == Site::InPlace && cfg!(inf_canary_patch_at_namespace))
+            || (site == Site::Replay && cfg!(inf_canary_replay_at_namespace));
         let mut meter = if at_b {
             StateMeter::insert(caps.insert_entries_max)
         } else {
@@ -1705,8 +1720,15 @@ impl CellIndexes {
                     store_counters.meter_refused += 1;
                     Err(refusal)
                 }
-                // A replay's: the admit's settle discards, and the record applies.
-                Verdict::DiscardLoaded => Err(stop.refusal()),
+                // A replay's: the admit's settle discards, and the record
+                // applies; no `idx_meter_*` counter moves in a replay (ADR-0223
+                // D19). The plant: the discard counts as a live refusal.
+                Verdict::DiscardLoaded => {
+                    if cfg!(inf_canary_tail_counts_live) {
+                        store_counters.meter_refused += 1;
+                    }
+                    Err(stop.refusal())
+                }
                 Verdict::Degrade(_) | Verdict::Park(_) | Verdict::Strike => {
                     debug_assert!(false, "step 4 neither degrades, parks nor strikes");
                     Err(stop.refusal())

@@ -27,6 +27,10 @@
 //!   degrades nothing (ADR-0223 D15).
 //! - `sum_bounded`: every document a store holds fits under its converged
 //!   indexes together, on one meter at B and under the caps (ADR-0223 D15).
+//! - `kept_keeps`: step 4 counts the kept that neither hold nor build, so a
+//!   write the holders and the kept cannot hold together is refused; a walk
+//!   strikes a kept one it cannot hold, and the bit goes only where that
+//!   walk ends (ADR-0223 D18).
 //!
 //! It runs at the lowered limits: B 1,024, the entry cap 1,024, the
 //! key-bytes cap 8,192, so T is 512, and the match cap 1,024; a document is
@@ -425,6 +429,12 @@ struct Engaged {
     key_sum: u64,
     /// Refusals and parks that every index alone holds: the sum stopped.
     summed_stop: u64,
+    /// Writes refused for a kept index that neither holds nor builds.
+    kept_refuses: u64,
+    /// Kept bits a walk's end took from an index it struck: no floor, since
+    /// every document these moves store was measured with the kept, so no
+    /// walk meets one a kept index cannot hold (ADR-0223 D18's premise).
+    struck: u64,
 }
 
 struct Judge {
@@ -520,6 +530,19 @@ impl Judge {
         Some(out)
     }
 
+    /// The paths of `store`'s kept indexes that neither hold nor build: an
+    /// insert half counts them (ADR-0223 D18).
+    fn kept_paths(&self, phases: &Phases, store: usize) -> Vec<Path> {
+        let waits = |phase: Option<AttachState>| {
+            matches!(
+                phase,
+                Some(AttachState::Queued | AttachState::Parked(_) | AttachState::Vetoed)
+            )
+        };
+        let of_store = self.indexes.iter().filter(|ix| ix.store == store && ix.kept);
+        of_store.filter(|ix| waits(phases[&ix.id])).map(|ix| ix.path).collect()
+    }
+
     /// The paths of `store`'s indexes whose phase `measured` selects.
     fn paths(
         &self,
@@ -547,7 +570,21 @@ impl Judge {
         if let Some(ix) = builder.filter(|ix| !self.old_unfit_with(before, ix, key)) {
             held.push(ix.path);
         }
+        held.extend(self.kept_paths(before, store));
         closed || old_unfit || new.is_some_and(|new| !new.fits(Half::Insert, held))
+    }
+
+    /// Whether the kept that neither hold nor build alone owe a write's
+    /// refusal: the new state fits the rest of the held share without them.
+    fn kept_owed(&self, before: &Phases, store: usize, new: Option<&Value>) -> bool {
+        let kept = self.kept_paths(before, store);
+        let mut held = self.paths(before, store, is_holder);
+        held.extend(self.builder(before, store).filter(|ix| ix.kept).map(|ix| ix.path));
+        new.is_some_and(|new| {
+            !kept.is_empty()
+                && new.fits(Half::Insert, held.iter().copied())
+                && !new.fits(Half::Insert, held.into_iter().chain(kept))
+        })
     }
 
     /// The building index of `store`, kept or not.
@@ -591,6 +628,8 @@ impl Judge {
         let mut together = self.paths(before, store, is_holder);
         together.push(ix.path);
         let old_unfit = self.old_unfit_with(before, ix, key);
+        // At step 4 the build measures on what the holders and the kept left.
+        together.extend(self.kept_paths(before, store));
         // A kept builder's stop at step 4 refuses: an admitted write never notes it there.
         let new = new.filter(|value| matches!(value, Value::Doc { .. }) && !ix.kept);
         let new_unfit = new.is_some_and(|new| !new.fits(Half::Insert, together));
@@ -656,6 +695,7 @@ impl Judge {
             prop_assert!(owed || wrongtype, "a write refused that every measured index holds");
             engaged.summed_stop += u64::from(owed && alone);
             engaged.key_sum += u64::from(owed && key_sum);
+            engaged.kept_refuses += u64::from(self.kept_owed(before, store, value.as_ref()));
             return Ok(());
         }
         prop_assert!(!wrongtype, "`JSON.SET` over a string applied");
@@ -824,9 +864,29 @@ impl Judge {
         engaged: &mut Engaged,
     ) -> TestCaseResult {
         let counted = ks.idx_counters_total().prune_counted;
+        let struck = |ks: &Keyspace, ix: &Index| {
+            ks.idx_counters(ns(ix.store), IndexId(ix.id)).map_or(0, |c| c.kept_struck)
+        };
+        let struck_before: Vec<u64> = self.indexes.iter().map(|ix| struck(ks, ix)).collect();
         ks.idx_backfill_tick(NOW, budget);
         engaged.count_owed += u64::from(ks.idx_counters_total().prune_counted > counted);
         let after = self.phases(ks);
+        // A strike's bit goes where the walk that struck it ends: a walk of
+        // its store converged in this tick, and it was kept (ADR-0223 D18).
+        for (at, was) in struck_before.into_iter().enumerate() {
+            let ix = &self.indexes[at];
+            if struck(ks, ix) == was {
+                continue;
+            }
+            let ended = self.indexes.iter().any(|other| {
+                other.store == ix.store
+                    && is_building(before[&other.id])
+                    && after[&other.id] == Some(AttachState::Converged)
+            });
+            prop_assert!(ix.kept && ended, "index {}'s bit taken by no walk's end", ix.id);
+            engaged.struck += 1;
+            self.indexes[at].kept = false;
+        }
         let queued = |phase: Option<AttachState>| matches!(phase, None | Some(AttachState::Queued));
         for at in 0..self.indexes.len() {
             let (id, store) = (self.indexes[at].id, self.indexes[at].store);
@@ -844,8 +904,11 @@ impl Judge {
                 {
                     let path = self.indexes[at].path;
                     prop_assert_eq!(cause, StopCause::OwnMeasure, "index {} parked by a tick", id);
-                    // A walk counts its store's converged indexes before it.
-                    let walked = self.paths(&after, store, is_holder).into_iter().chain([path]);
+                    // A walk counts its store's converged indexes before it,
+                    // and the kept it has not struck.
+                    let kept = self.kept_paths(before, store);
+                    let walked = self.paths(&after, store, is_holder).into_iter().chain(kept);
+                    let walked = walked.chain([path]);
                     let walked: Vec<Path> = walked.collect();
                     let unfit: Vec<&Value> = self.docs[store]
                         .values()
@@ -1053,6 +1116,7 @@ fn a_schedule_keeps_every_index_state_judged() {
         ("past_t", engaged.past_t),
         ("summed_stop", engaged.summed_stop),
         ("key_sum", engaged.key_sum),
+        ("kept_refuses", engaged.kept_refuses),
     ];
     for (name, count) in floors {
         assert!(count > 0, "VACUOUS: {name} never reached ({engaged:?})");

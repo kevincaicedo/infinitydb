@@ -286,6 +286,11 @@ impl AttachTable {
                 debug_assert!(generation > entry.generation, "a rebuild raises the generation");
                 entry.generation = generation;
                 entry.rebuild = RebuildRequest::None;
+                // A `REBUILD` leaves *kept* (ADR-0223 D18). The plant: it
+                // takes the bit.
+                if cfg!(inf_canary_rebuild_forgets_kept) {
+                    entry.kept = Kept::No;
+                }
                 // The plant: a closed index's rebuild keeps the tree the loss
                 // left stale, so the walk's inserts land beside its entries.
                 if !entry.lost_rebuild || !cfg!(inf_canary_rebuild_keeps_tree) {
@@ -326,7 +331,12 @@ impl AttachTable {
         }
         debug_assert!(self.entries[at].tree.is_empty(), "a queued tree is empty");
         // Counted from one, so never zero; saturating, never wrapping to it.
-        self.walks = self.walks.saturating_add(1);
+        // The plant: every walk after the first takes the first's token.
+        self.walks = if cfg!(inf_canary_strike_token_reused) {
+            self.walks.max(1)
+        } else {
+            self.walks.saturating_add(1)
+        };
         let token = WalkToken(NonZeroU64::MIN.saturating_add(self.walks - 1));
         self.entries[at].state = AttachState::Building(token);
         WalkBegin::Began(token)
@@ -354,6 +364,19 @@ impl AttachTable {
         entry.lost_rebuild = false;
         self.refresh_lost();
         WalkEnd::Converged
+    }
+
+    /// A kept index that stopped in the walk `token` is struck from it
+    /// (ADR-0223 D18): that walk measures it no more, and it keeps its bit
+    /// until that walk ends, and keeps it where that walk parks. Only a
+    /// kept entry is struck.
+    pub(crate) fn strike(&mut self, ord: usize, token: WalkToken) {
+        let entry = &mut self.entries[ord];
+        if entry.kept == Kept::No {
+            return self.defect("only a kept index is struck");
+        }
+        // The plant: the strike takes the bit at once.
+        entry.kept = if cfg!(inf_canary_strike_at_once) { Kept::No } else { Kept::Struck(token) };
     }
 
     /// `finish_load`: a sidecar's complete stream is a holder of the tail.
@@ -396,6 +419,11 @@ impl AttachTable {
         for entry in &mut self.entries {
             if entry.state == AttachState::Loaded {
                 entry.state = AttachState::Vetoed;
+                // A discard leaves *kept* as the seed set it (ADR-0223 D18).
+                // The plant: it takes the bit.
+                if cfg!(inf_canary_tail_forgets_kept) {
+                    entry.kept = Kept::No;
+                }
             }
         }
     }
@@ -422,6 +450,8 @@ impl AttachTable {
                 self.parked += 1;
             }
             AttachState::Converged => entry.state = AttachState::Vetoed,
+            // The plant: a loaded tree's stop leaves the loaded trees served.
+            AttachState::Loaded if cfg!(inf_canary_loaded_stop_kept) => return,
             AttachState::Loaded => return self.discard_loaded(),
             // A second stop keeps the first cause and counts no trip. The
             // plant: it counts one.
@@ -438,7 +468,11 @@ impl AttachTable {
         if cause != StopCause::Loss {
             entry.counters.degraded_trips += 1;
         }
-        if cause == StopCause::OwnMeasure {
+        // Only its own measure takes *kept* (ADR-0223 D18). The plant: the
+        // sweep and an `Over` take it too.
+        let planted = cfg!(inf_canary_sweep_strikes_kept)
+            && matches!(cause, StopCause::Sweep | StopCause::Over);
+        if cause == StopCause::OwnMeasure || planted {
             entry.kept = Kept::No;
         }
     }
@@ -483,7 +517,11 @@ impl AttachTable {
             return true;
         }
         entry.empty(issuer);
-        entry.kept = Kept::No;
+        // The plant: a strike outlives the mark's park, and its walk's end
+        // counts a bit the mark took.
+        if !(cfg!(inf_canary_mark_counts_strike) && matches!(entry.kept, Kept::Struck(_))) {
+            entry.kept = Kept::No;
+        }
         entry.state = AttachState::Parked(by);
         true
     }

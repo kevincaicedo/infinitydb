@@ -56,7 +56,8 @@ use inf_store::KeyHasher;
 use inf_store::NoSpill;
 use inf_store::{
     AttachState, BackfillBudget, CellStore, FsyncClass, INDEX_KEY_ENCODING_VERSION, IndexId,
-    IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, NsMode, NsSpec,
+    IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, MaintLimits, NsId,
+    NsMode, NsSpec,
     OrderedCursor, SetOptions, SidecarBootDecision, SidecarLoader, SidecarRebuildReason,
     StoreConfig, WallAnchor, index_key_encode,
 };
@@ -1115,6 +1116,10 @@ fn a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready() {
     for &(id, ..) in INDEXES {
         assert_eq!(ks2.idx_degraded(NS, IndexId(id)), Some(true), "replay: the flood vetoed {id}");
     }
+    // A replay's discard is no live refusal (ADR-0223 D19).
+    let counters = ks2.idx_counters_total();
+    let meters = (counters.meter_refused, counters.meter_removal_degraded);
+    assert_eq!(meters, (0, 0), "an idx_meter counter moved in a replay");
     let rows = loader.commit_ready(&mut ks2);
 
     // The commit gate: no index reports Ready over a vetoed tree — the
@@ -1148,6 +1153,19 @@ fn a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready() {
     }
     let info = ks2.idx_sidecar_info();
     assert_eq!((info.loaded, info.rebuilt, info.damaged_sections), (0, 4, 0));
+    // Discharged, each is queued and kept as the boot seeded it (ADR-0223
+    // D18): step 4 counts it, so a state index 4 cannot hold is refused.
+    let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
+    ks2.ns_store_mut(NS).expect("registered").maint_limits_for_test(lowered);
+    let wide = wide_doc();
+    let key = key_of(7);
+    let answer = bracketed(&mut ks2, &[&key], |s| {
+        let doc = CanonicalDoc::validate(&wide).expect("canonical fixture");
+        s.json_set(&key, &doc, Default::default(), now)
+    });
+    let red = "a served index parked by an accepted write, after a tail's discard";
+    assert!(answer.is_err(), "{red}");
+    ks2.ns_store_mut(NS).expect("registered").maint_limits_for_test(MaintLimits::SHIPPED);
 
     // The S05 machine rebuilds from zero and converges to the oracle —
     // the trees serve the post-tail store, the flood long overwritten.
@@ -1204,4 +1222,65 @@ fn a_loaded_tree_takes_a_tail_it_already_holds() {
             "index {id} diverged from the oracle after its tail"
         );
     }
+}
+
+/// A document whose 1,100 tags pass a B of 1,024 for `$.tags[*]` alone.
+fn wide_doc() -> Vec<u8> {
+    let tags = (0..1_100).map(|n| format!(r#""t{n}""#)).collect::<Vec<_>>().join(",");
+    parse(&format!(r#"{{"price":1,"name":"wide","qty":1,"tags":[{tags}]}}"#))
+}
+
+/// A converged node's sidecars, a reboot that loads them, and its loader.
+fn booted(seed: u64) -> (Keyspace, Keyspace, SidecarLoader, Nanos) {
+    let (mut ks1, corpus, _rng, mut now) = converged_fixture(40, seed);
+    let (fs, path) = emit_sidecars(&mut ks1, 16, |_| {}, |meta| meta);
+    now.0 += 1_000_000_000;
+    let mut ks2 = rebooted(&ks1, &corpus, now);
+    let mut loader = SidecarLoader::default();
+    load_sections(&mut loader, &mut ks2, &fs, &path);
+    loader.finish_load(&mut ks2);
+    (ks1, ks2, loader, now)
+}
+
+/// Row 18 (ADR-0223 D19): a tail's state meets the ceiling, never the
+/// namespace's B: a document admitted under a higher B, replayed under a
+/// lowered one, keeps every loaded tree, which commits exact.
+#[test]
+fn a_tail_state_past_a_lowered_b_keeps_the_loaded_trees() {
+    let (_, mut ks2, mut loader, now) = booted(0x5109);
+    let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
+    ks2.ns_store_mut(NS).expect("registered").maint_limits_for_test(lowered);
+    replay_tail(&mut ks2, &[TailOp::Doc(key_of(3), wide_doc())], now);
+    let rows = loader.commit_ready(&mut ks2);
+    for row in &rows {
+        let loaded = matches!(row.decision, SidecarBootDecision::Loaded { .. });
+        assert!(loaded, "a loaded tree discarded by a lowered B: {} {:?}", row.id.0, row.decision);
+    }
+    for &(id, path_expr, key_type) in INDEXES {
+        assert_eq!(ks2.idx_phase(NS, IndexId(id)), Some(AttachState::Converged));
+        let tree = tree_entries(&ks2, IndexId(id));
+        assert_eq!(tree, oracle_entries(&mut ks2, path_expr, key_type, now), "index {id}");
+    }
+}
+
+/// Row 37 (ADR-0223 D19): a stop in a replay's commit half, the trip, is
+/// every loaded tree's: each is discarded and rebuilt, none served.
+#[test]
+fn a_tail_trip_in_the_commit_half_discards_every_loaded_tree() {
+    use inf_foundation::fault::{self, FaultSpec};
+    use inf_store::fault::IDX_APPLY_TRIP;
+    let (_, mut ks2, mut loader, now) = booted(0x510A);
+    let doc = parse(r#"{"price":3.5,"name":"tripped","qty":3,"tags":["t"]}"#);
+    fault::arm(IDX_APPLY_TRIP, FaultSpec::Always);
+    replay_tail(&mut ks2, &[TailOp::Doc(key_of(5), doc)], now);
+    let fired = fault::fired(IDX_APPLY_TRIP);
+    fault::disarm(IDX_APPLY_TRIP);
+    assert!(fired > 0, "VACUOUS: the replay's commit half tripped");
+    let rows = loader.commit_ready(&mut ks2);
+    for &(id, ..) in INDEXES {
+        let served = ks2.idx_phase(NS, IndexId(id)) == Some(AttachState::Converged);
+        assert!(!served, "a loaded tree served after a stop in its tail: index {id}");
+    }
+    let degraded = SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::Degraded };
+    assert!(rows.iter().all(|row| row.decision == degraded), "each rebuilt: {rows:?}");
 }
