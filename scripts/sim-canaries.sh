@@ -1273,6 +1273,7 @@ ordered_rows=(
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_later_index_that_passes_the_ceiling_parks_its_own_build the walking index measured alone"
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_later_index_that_passes_the_entry_cap_parks_its_own_build the walking index measured alone"
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged passes its converged indexes together"
+  "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_key_the_indexes_measured_together_is_deleted the later index's DEL"
   # A barrier hold keeps every barrier on the files it names: a standalone sync, a write's
   # linked sync and a write-through write, each whole until the hold lifts. Planted,
   # hold_barriers keeps standalone syncs alone, and the frame barriers complete while held.
@@ -2046,6 +2047,7 @@ ordered_rows=(
   # A pruned index is counted past T (ADR-0223 D15). Planted, no count is owed, and two
   # disjoint appends past the entry cap together are admitted: the key's DEL floods.
   "inf_canary_prune_uncounted crate-test inf-store test:index_maint_meter disjoint_appends_past_the_entry_cap_together_are_refused the write past the meter or a cap is refused"
+  "inf_canary_prune_uncounted crate-test inf-store test:index_maint_meter a_key_the_indexes_measured_together_is_deleted the pruned updates' DEL"
   # A subscribe-family command's place in the pipeline (ADR-0218 D1), on the rig's frozen cells and
   # on two cells' sockets: the bytes of the subscriber's wire and the publisher's counts. Planted,
   # `effective_at_dispatch` is every effective point the decision replaced, and each other plant one

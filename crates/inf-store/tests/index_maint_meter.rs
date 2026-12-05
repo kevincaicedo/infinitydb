@@ -339,6 +339,43 @@ fn disjoint_appends_past_the_entry_cap_together_are_refused() {
     }
 }
 
+/// A key whose states the indexes measured together is deleted, never
+/// refused and degrading nothing, in the meter's form (B and the removal
+/// start at 1,024) and the caps' (an entry cap of 1,024): its holders' removal
+/// meter and caps hold what their insert halves held (ADR-0223 D15). Two ways
+/// a state would pass them unmeasured: disjoint updates of two arrays, the
+/// first's index pruned from the second's and counted; and a later index's
+/// walk beside a converged one. The `DEL` comes first, the rows after.
+#[test]
+fn a_key_the_indexes_measured_together_is_deleted() {
+    let caps = MaintLimits { entries_max: 1_024, ..MaintLimits::SHIPPED };
+    for limits in [MEASURED_LAST, caps] {
+        let mut ks = two_arrays();
+        ks.db_mut(0).maint_limits_for_test(limits);
+        let first = append(&mut ks, "$.a", 600);
+        let second = append(&mut ks, "$.b", 600);
+        let leg = "the pruned updates' DEL";
+        assert_eq!(del(&mut ks), Ok(true), "{leg}: a removal is never refused");
+        let removals = ks.idx_counters_total().meter_removal_degraded;
+        assert_eq!(removals, 0, "{leg} spent a holder's removal meter");
+        assert!(degraded(&ks, 2).is_empty(), "{leg} degraded an index");
+        assert_eq!(first, Ok(()), "one array under the limits");
+        assert!(second.is_err(), "the update that passes them is refused");
+        let mut ks = keyspace(&["$.a[*]".to_string()]);
+        let json = format!(r#"{{"a":{},"b":{}}}"#, array(600, "0"), array(600, "1"));
+        set_root(&mut ks, &parse(&json));
+        ks.db_mut(0).maint_limits_for_test(limits);
+        declare(&mut ks, 2, "$.b[*]");
+        settle(&mut ks, &[1, 2], 16);
+        let leg = "the later index's DEL";
+        assert_eq!(del(&mut ks), Ok(true), "{leg}: a removal is never refused");
+        let removals = ks.idx_counters_total().meter_removal_degraded;
+        assert_eq!(removals, 0, "{leg} spent a holder's removal meter");
+        assert_eq!(phase(&ks, 1), AttachState::Converged, "{leg} degraded the holder");
+        assert_eq!(phase(&ks, 2), parked_by_own_measure(), "the later build parks");
+    }
+}
+
 /// The key bytes a counted index's entries encode join the sum: two arrays of
 /// sixty under a key-bytes cap of 100 eight-byte keys.
 #[test]
