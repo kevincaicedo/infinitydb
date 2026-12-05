@@ -1310,6 +1310,10 @@ ordered_rows=(
   # A state's meter is one across its indexes: the building index goes on from what the
   # converged left (ADR-0223 D15). Planted, its share starts anew, so a state spends 2 × B.
   "inf_canary_building_meter_restarts crate-test inf-store test:index_maint_meter a_state_past_the_building_index_parks_it_and_the_holder_keeps_it 2 × B spent on one state"
+  # Step 1 measures every key's holders, then the building index on what each key's meter
+  # left (ADR-0223 D15). Planted, one pass: a key's build entries precede the next key's
+  # holders, which pass the entry cap, and a DEL the holders hold together is refused.
+  "inf_canary_building_one_pass crate-test inf-store test:index_maint_meter a_two_key_del_measures_the_holders_first DEL of two keys refused"
   # The capped slab's admission compare on the `conn` class, whose cap is the cell's share
   # (ADR-0177 D2), at its control: the fan leg's share of clients on one cell. One task short,
   # the class holds 3 of its 4 and the last client's accept is refused there, so the leg reads
@@ -1428,13 +1432,6 @@ ordered_rows=(
   # A new state is measured under the building index at its admit (ADR-0223 D15, D17).
   # Planted, its share stops nothing, and the build takes a state past its meter.
   "inf_canary_commit_uncounts_building crate-test inf-store test:index_maint_meter a_state_past_the_building_index_parks_it_and_the_holder_keeps_it the build converges over a state past its meter"
-  # Step 1 measures every key's holders, then the building index on what each key's meter
-  # left (ADR-0223 D15). Planted, one pass: a key's build entries precede the next key's
-  # holders, which pass the entry cap, and a DEL the holders hold together is refused.
-  "inf_canary_building_one_pass crate-test inf-store test:index_maint_meter a_two_key_del_measures_the_holders_first DEL of two keys refused"
-  # A building index's stop at step 1 is noted, never the write's refusal (ADR-0223 D17).
-  # Planted, it refuses: a DEL the holders hold is refused for a build that never converged.
-  "inf_canary_del_refused_for_building crate-test inf-store test:index_maint_meter a_del_past_the_building_index_is_admitted DEL refused for a never-converged build"
   # A compaction read is taken only by spending a slot of its pass's room, so no namespace is
   # marked in flight with no task to run its chain (ADR-0177 D2). Planted, the read is taken
   # and marked first, the room asked after, and a one-slot pass marks its second namespace.
@@ -1486,6 +1483,9 @@ ordered_rows=(
   # The DDL wait list holds its one key from its build, as the checkpoint list does. Planted,
   # the build holds a second key, and the plane's assembly refuses it.
   "inf_canary_ddl_waiter_key_extra m0-smoke ddl-waiter-keys-full-at-assembly"
+  # A building index's stop at step 1 is noted, never the write's refusal (ADR-0223 D17).
+  # Planted, it refuses: a DEL the holders hold is refused for a build that never converged.
+  "inf_canary_del_refused_for_building crate-test inf-store test:index_maint_meter a_del_past_the_building_index_is_admitted DEL refused for a never-converged build"
   # The divert parks an origin's durable apply behind its pump while the pump is applying or
   # holds its work (ADR-0083 D1), so an origin has one open gated slot, its back (ADR-0177 D6).
   # Planted, the queue alone diverts: a flat write runs inline while a tiered write of the same
