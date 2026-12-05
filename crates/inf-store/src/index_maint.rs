@@ -207,7 +207,7 @@ mod attach;
 #[cfg(feature = "doc")]
 pub use attach::{AttachState, ParkedBy, Requeue, StopCause, WalkToken};
 #[cfg(feature = "doc")]
-pub(crate) use attach::{WalkBegin, WalkEnd};
+pub(crate) use attach::{StoreTurn, WalkBegin, WalkEnd};
 #[cfg(feature = "doc")]
 mod meter;
 #[cfg(feature = "doc")]
@@ -239,8 +239,8 @@ mod imp {
     use crate::index_key::{IndexKeyBuf, IndexKeyType};
 
     use super::attach::{
-        AttachState, AttachTable, AttachedIndex, Half, Measured, Owed, Requeue, StopCause, TurnKey,
-        WalkBegin, WalkEnd, WalkToken,
+        AttachState, AttachTable, AttachedIndex, Half, Measured, Owed, Requeue, StopCause,
+        StoreTurn, WalkBegin, WalkEnd, WalkToken,
     };
     use super::meter::{
         EvalStop, MaintLimits, PhaseSums, Skips, StateMeter, TapeBytes, count_keys, count_owed,
@@ -1204,14 +1204,10 @@ mod imp {
             self.table.take_parked()
         }
 
-        /// `id`'s place in its store's turn while queued (ADR-0223 D16).
-        pub(crate) fn turn_key(&self, id: IndexId) -> Option<TurnKey> {
-            self.table.turn_key(id)
-        }
-
-        /// Whether an index of this store is building.
-        pub(crate) fn building(&self) -> bool {
-            self.table.building()
+        /// This store's turn, its entries read once (ADR-0223 D16): `has_job`
+        /// names the indexes that have a job.
+        pub(crate) fn turn(&self, has_job: impl Fn(IndexId) -> bool) -> StoreTurn {
+            self.table.turn(has_job)
         }
 
         /// A stop mark of `(id, generation)` read by the cell's tick.

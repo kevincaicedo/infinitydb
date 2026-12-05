@@ -26,7 +26,14 @@
 //!   S04 A/B reports both so the gate number is an artifact, not
 //!   folklore).
 //!
-//! Run: `taskset -c 4 cargo bench -p inf-store --bench index_maint`
+//! - `turn_one_store_64_end` — one tick in which the 64 walks of one store
+//!   over an empty namespace each begin in turn and end, against
+//!   `turn_one_store_64_sync`, the same 64 jobs ticked with no budget (the
+//!   tick's sync alone). Their difference bounds what the picks cost (the
+//!   store's turn worked out a slice, ADR-0223 D16) with the 64 walks.
+//!
+//! Run: `taskset -c 4 cargo bench -p inf-store --bench index_maint`; the
+//! argument `turn` runs the turn rows alone.
 //! Artifact: 3 replicates recorded under `.artifacts/m4.5/s04/`.
 
 use std::hint::black_box;
@@ -43,6 +50,11 @@ use inf_store::{
 const ROUNDS: usize = 15;
 const OPS_PER_ROUND: usize = 200_000;
 const TREE_FILL: u64 = 10_000_000;
+/// One tick a round: a round's walks end, so each round builds a keyspace.
+const TURN_ROUNDS: usize = 201;
+/// A tick that ends every walk of the store; one that only syncs.
+const TURN_BUDGET: BackfillBudget = BackfillBudget { max_docs: 1 << 20, max_steps: 1 << 20 };
+const TURN_SYNC: BackfillBudget = BackfillBudget { max_docs: 0, max_steps: 0 };
 
 fn median(mut xs: Vec<f64>) -> f64 {
     xs.sort_by(|a, b| a.partial_cmp(b).expect("no NaN rounds"));
@@ -53,7 +65,7 @@ fn parse(json: &str) -> Vec<u8> {
     JsonParser::new().parse(json.as_bytes()).expect("valid bench JSON")
 }
 
-fn declare(ks: &mut Keyspace, ns: NsId, id: u32, path: &str, key_type: IndexKeyType) {
+fn declare_queued(ks: &mut Keyspace, ns: NsId, id: u32, path: &str, key_type: IndexKeyType) {
     let program = compile(path.as_bytes()).expect("valid path").as_bytes().to_vec();
     ks.idx_create(IndexSpec {
         id: IndexId(id),
@@ -65,6 +77,10 @@ fn declare(ks: &mut Keyspace, ns: NsId, id: u32, path: &str, key_type: IndexKeyT
         state: IndexState::Declared,
     })
     .expect("declare");
+}
+
+fn declare(ks: &mut Keyspace, ns: NsId, id: u32, path: &str, key_type: IndexKeyType) {
+    declare_queued(ks, ns, id, path, key_type);
     // Walked over the empty store before any write: a queued index measures
     // no write, so a sweep over one would time the unindexed path.
     ks.idx_backfill_tick(Nanos(1_000_000_000), BackfillBudget::default());
@@ -138,6 +154,41 @@ fn sweep_bracket(label: &str, ks: &mut Keyspace, ns: NsId, path: Option<&str>) -
     ns_op
 }
 
+/// Median ns of one tick over 64 indexes of one store, each round a fresh
+/// keyspace whose store exists and whose 64 jobs one tick with no budget made.
+fn sweep_turn(label: &str, budget: BackfillBudget, ends: u32) -> f64 {
+    let ns = NsId(0);
+    let now = Nanos(1_000_000_000);
+    let mut rounds = Vec::with_capacity(TURN_ROUNDS);
+    for round in 0..=TURN_ROUNDS {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        // The store exists before the tick: none is made inside the timing.
+        ks.db_mut(0);
+        for id in 1..=64 {
+            declare_queued(&mut ks, ns, id, "$.price", IndexKeyType::F64);
+        }
+        let synced = ks.idx_backfill_tick(now, TURN_SYNC);
+        assert_eq!(synced.active, 64, "every index has its job");
+        let started = Instant::now();
+        let tick = ks.idx_backfill_tick(now, black_box(budget));
+        let elapsed = started.elapsed().as_nanos() as f64;
+        assert_eq!(tick.completed, ends, "{label}: walks ended in the tick");
+        if round != 0 {
+            rounds.push(elapsed);
+        }
+    }
+    report_samples(label, &rounds);
+    let ns_tick = median(rounds);
+    println!("row={label} ticks={TURN_ROUNDS} ns_per_tick={ns_tick:.1}");
+    ns_tick
+}
+
+fn turn_rows() {
+    let ended = sweep_turn("turn_one_store_64_end", TURN_BUDGET, 64);
+    let synced = sweep_turn("turn_one_store_64_sync", TURN_SYNC, 0);
+    println!("row=turn_64_walks_one_tick ns_over_sync={:.1} bound_ns=25000..45000", ended - synced);
+}
+
 fn report_samples(label: &str, samples: &[f64]) {
     for (round, ns_per_op) in samples.iter().enumerate() {
         println!("sample={label} round={round} ops={OPS_PER_ROUND} ns_per_op={ns_per_op:.6}");
@@ -145,6 +196,10 @@ fn report_samples(label: &str, samples: &[f64]) {
 }
 
 fn main() {
+    if std::env::args().any(|arg| arg == "turn") {
+        turn_rows();
+        return;
+    }
     println!("# index_maint rounds={ROUNDS} ops={OPS_PER_ROUND} warmup_rounds=1");
     let ns = NsId(0);
     let now = Nanos(1_000_000_000);
@@ -205,4 +260,5 @@ fn main() {
         "row=prune_delta unpruned_ns={unpruned:.1} pruned_ns={pruned:.1} ratio={:.1}x",
         unpruned / pruned.max(0.1)
     );
+    turn_rows();
 }

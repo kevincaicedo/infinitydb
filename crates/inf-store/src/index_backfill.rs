@@ -24,7 +24,7 @@ use inf_log::NsId;
 
 use crate::catalog::IndexPair;
 #[cfg(feature = "doc")]
-use crate::index_maint::{AttachState, WalkBegin, WalkEnd, WalkToken};
+use crate::index_maint::{AttachState, StoreTurn, WalkBegin, WalkEnd, WalkToken};
 use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexState};
 use crate::keyspace::Keyspace;
 #[cfg(feature = "doc")]
@@ -167,6 +167,77 @@ pub(crate) struct BackfillSliceOutcome {
     tripped: bool,
 }
 
+/// One tick's turns by store (ADR-0223 D16), on the stack. A store's turn is
+/// worked out from its entries once, at the first pick that meets one of its
+/// jobs, and again only after its own slice, since a walk that begins, ends
+/// or parks there moves its store's turn alone. A pick reads each job's turn
+/// here, so a tick costs one pass of a store's entries a slice, not one a job
+/// the pick scans.
+#[cfg(feature = "doc")]
+struct TurnMemo {
+    /// The jobs' index ids, ascending: a queued index takes its store's turn
+    /// only with a job.
+    job_ids: [u32; INDEXES_PER_NODE_MAX],
+    job_count: usize,
+    /// Each job's store, by the job's position: an index into `stores`.
+    store_of: [usize; INDEXES_PER_NODE_MAX],
+    /// Each store a job names, and its turn once worked out.
+    stores: [(NsId, Option<StoreTurn>); INDEXES_PER_NODE_MAX],
+    store_count: usize,
+}
+
+#[cfg(feature = "doc")]
+impl TurnMemo {
+    fn new(jobs: &[BackfillJob]) -> TurnMemo {
+        // A job is one an index, and the registry refuses a 65th declaration.
+        debug_assert!(jobs.len() <= INDEXES_PER_NODE_MAX, "a job list past the registry's cap");
+        let mut memo = TurnMemo {
+            job_ids: [0; INDEXES_PER_NODE_MAX],
+            job_count: 0,
+            store_of: [0; INDEXES_PER_NODE_MAX],
+            stores: [(NsId(0), None); INDEXES_PER_NODE_MAX],
+            store_count: 0,
+        };
+        for (at, job) in jobs.iter().enumerate().take(INDEXES_PER_NODE_MAX) {
+            memo.job_ids[at] = job.id.0;
+            let known = memo.stores[..memo.store_count].iter().position(|&(ns, _)| ns == job.ns);
+            memo.store_of[at] = known.unwrap_or(memo.store_count);
+            if known.is_none() {
+                memo.stores[memo.store_count] = (job.ns, None);
+                memo.store_count += 1;
+            }
+            memo.job_count += 1;
+        }
+        memo.job_ids[..memo.job_count].sort_unstable();
+        memo
+    }
+
+    /// Whether the index `id` has a job.
+    fn has_job(&self, id: IndexId) -> bool {
+        self.job_ids[..self.job_count].binary_search(&id.0).is_ok()
+    }
+
+    /// The turn of the store of the job at `pos`, once worked out.
+    fn turn(&self, pos: usize) -> Option<StoreTurn> {
+        let slot = *self.store_of.get(pos)?;
+        self.stores[slot].1
+    }
+
+    fn set(&mut self, pos: usize, turn: Option<StoreTurn>) {
+        if let Some(&slot) = self.store_of.get(pos) {
+            self.stores[slot].1 = turn;
+        }
+    }
+
+    /// The job at `pos` left a list of `len` jobs: those after it move down.
+    fn remove(&mut self, pos: usize, len: usize) {
+        let len = len.min(INDEXES_PER_NODE_MAX);
+        if pos < len {
+            self.store_of.copy_within(pos + 1..len, pos);
+        }
+    }
+}
+
 #[cfg(feature = "doc")]
 impl CellStore {
     /// One budgeted walk slice for the backfilling index `id` (ADR-0216
@@ -275,8 +346,9 @@ impl Keyspace {
             let mut docs_left = budget.max_docs;
             let mut steps_left = budget.max_steps;
             let mut last = None;
+            let mut turns = TurnMemo::new(&self.backfill);
             while docs_left > 0 && steps_left > 0 {
-                let Some((pos, token)) = self.idx_backfill_pick() else { break };
+                let Some((pos, token)) = self.idx_backfill_pick(&mut turns) else { break };
                 last = Some(pos);
                 let (ns, id, cursor) = {
                     let job = &self.backfill[pos];
@@ -289,6 +361,8 @@ impl Keyspace {
                 let (next, out) =
                     store.idx_backfill_slice(token, cursor, docs_left, steps_left, now);
                 let ended = out.done && store.idx.walk_ends(id, token) == WalkEnd::Converged;
+                // The slice moved its own store's turn alone.
+                turns.set(pos, None);
                 stats.docs_scanned += u64::from(out.docs);
                 stats.entries_inserted += u64::from(out.inserted);
                 stats.reaped += u64::from(out.reaped);
@@ -351,58 +425,38 @@ impl Keyspace {
     /// store's turn, whose walk this begins (ADR-0223 D16): its position and
     /// its walk's token. `None` ends the tick, so the pick cannot spin.
     #[cfg(feature = "doc")]
-    fn idx_backfill_pick(&mut self) -> Option<(usize, WalkToken)> {
+    fn idx_backfill_pick(&mut self, turns: &mut TurnMemo) -> Option<(usize, WalkToken)> {
         let mut pos = 0;
         while pos < self.backfill.len() {
             let (ns, id) = (self.backfill[pos].ns, self.backfill[pos].id);
-            let Some(store) = self.backfill_store(ns) else {
-                // The namespace vanished; the registry sync retires the
-                // entry — drop the job now.
-                self.backfill.remove(pos);
-                continue;
-            };
-            match store.idx.state(id) {
-                Some(AttachState::Building(token)) => return Some((pos, token)),
-                Some(AttachState::Queued) if self.idx_turn(ns) == Some(id) => {
-                    let store = self.backfill_store(ns)?;
-                    let WalkBegin::Began(token) = store.idx.begin_walk(id) else { return None };
-                    self.backfill[pos].cursor = 0;
-                    return Some((pos, token));
+            let turn = match turns.turn(pos) {
+                Some(turn) => turn,
+                None => {
+                    let len = self.backfill.len();
+                    let Some(store) = self.backfill_store(ns) else {
+                        // The namespace vanished; the registry sync retires
+                        // the entry — drop the job now.
+                        self.backfill.remove(pos);
+                        turns.remove(pos, len);
+                        continue;
+                    };
+                    let turn = store.idx.turn(|id| turns.has_job(id));
+                    turns.set(pos, Some(turn));
+                    turn
                 }
-                Some(
-                    AttachState::Queued
-                    | AttachState::Loaded
-                    | AttachState::Converged
-                    | AttachState::Parked(_)
-                    | AttachState::Vetoed,
-                )
-                | None => pos += 1,
+            };
+            if let Some(token) = turn.walk_of(id) {
+                return Some((pos, token));
             }
+            if turn.begins(id) {
+                let store = self.backfill_store(ns)?;
+                let WalkBegin::Began(token) = store.idx.begin_walk(id) else { return None };
+                self.backfill[pos].cursor = 0;
+                return Some((pos, token));
+            }
+            pos += 1;
         }
         None
-    }
-
-    /// `turn(store)` (ADR-0223 D16): the queued job of `ns`'s store with the
-    /// least (not closed, not kept, id), while none of the store builds.
-    #[cfg(feature = "doc")]
-    fn idx_turn(&self, ns: NsId) -> Option<IndexId> {
-        let store = self.existing_store(ns)?;
-        // The plant: a second walk of the store begins beside the first.
-        if store.idx.building() && !cfg!(inf_canary_two_builds_a_store) {
-            return None;
-        }
-        // The plant: a parked build keeps its store's turn.
-        let parked = |job: &&BackfillJob| self.job_phase(job) == BackfillPhase::Parked;
-        if cfg!(inf_canary_parked_keeps_the_turn)
-            && self.backfill.iter().filter(|j| j.ns == ns).any(|j| parked(&j))
-        {
-            return None;
-        }
-        let queued = self.backfill.iter().filter(|job| job.ns == ns);
-        queued
-            .filter_map(|job| store.idx.turn_key(job.id).map(|key| (key, job.id)))
-            .min()
-            .map(|(_, id)| id)
     }
 
     /// The walks parked on the jobs' stores since the last take.

@@ -17,7 +17,7 @@ use crate::index_trim::{CellTrees, MarkedTree, StoreMarks};
 use crate::instance::InstanceIssuer;
 
 mod order;
-pub(crate) use order::{Half, Measured, Owed, TurnKey};
+pub(crate) use order::{Half, Measured, Owed, StoreTurn};
 
 /// An index's state on this store (ADR-0223 table 2). `dropped` is absence
 /// from the table; the serving veto is derived: [`AttachState::is_vetoed`].
@@ -505,11 +505,6 @@ impl AttachTable {
     /// Whether the walk `token` still walks its index.
     pub(crate) fn walking(&self, token: WalkToken) -> bool {
         self.entries.iter().any(|e| e.state == AttachState::Building(token))
-    }
-
-    /// Whether an index of this store is building.
-    pub(crate) fn building(&self) -> bool {
-        self.entries.iter().any(|e| matches!(e.state, AttachState::Building(_)))
     }
 
     /// The tree at `ord` for custody alone (a reservation, its close or

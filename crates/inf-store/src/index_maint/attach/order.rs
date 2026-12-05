@@ -96,9 +96,36 @@ impl Measured<'_> {
 /// An index's place in its store's turn (ADR-0223 D16): the closed first,
 /// then the kept, then the lowest id. Opaque: only the order is read.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct TurnKey(bool, bool, u32);
+struct TurnKey(bool, bool, u32);
+
+/// A store's turn (ADR-0223 D16), its entries read once: its one walk, and
+/// while none walks, the queued index whose walk begins next.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StoreTurn {
+    walking: Option<(IndexId, WalkToken)>,
+    next: Option<IndexId>,
+}
+
+impl StoreTurn {
+    /// The token of the store's walk, where `id` is the index it walks.
+    pub(crate) fn walk_of(self, id: IndexId) -> Option<WalkToken> {
+        self.walking.filter(|&(walking, _)| walking == id).map(|(_, token)| token)
+    }
+
+    /// Whether `id`'s walk is the one the store begins next.
+    pub(crate) fn begins(self, id: IndexId) -> bool {
+        self.next == Some(id)
+    }
+}
 
 impl AttachedIndex {
+    /// Its place in its store's turn, while it is queued.
+    fn turn_key(&self) -> TurnKey {
+        // The plant: the turn reads the id alone.
+        let rank = !cfg!(inf_canary_build_turn_by_id);
+        TurnKey(rank && !self.lost_rebuild, rank && self.kept == Kept::No, self.id.0)
+    }
+
     /// A holder (a converged index, and in a replay a loaded one) or the
     /// store's one building index: what a plan measures.
     fn measured(&self) -> bool {
@@ -190,12 +217,41 @@ impl AttachTable {
         programs_disjoint(mutation, &self.entries[ord].program)
     }
 
-    /// `id`'s place in its store's turn, while it is queued.
-    pub(crate) fn turn_key(&self, id: IndexId) -> Option<TurnKey> {
-        let entry = self.entry(id).filter(|e| e.state == AttachState::Queued)?;
-        // The plant: the turn reads the id alone.
-        let rank = !cfg!(inf_canary_build_turn_by_id);
-        let kept = entry.kept != Kept::No;
-        Some(TurnKey(rank && !entry.lost_rebuild, rank && !kept, id.0))
+    /// This store's turn, its entries read once (ADR-0223 D16): the walking
+    /// index, and while none walks, the least (not closed, not kept, id) of
+    /// the queued ones with a job (`has_job`).
+    pub(crate) fn turn(&self, has_job: impl Fn(IndexId) -> bool) -> StoreTurn {
+        let mut turn = StoreTurn::default();
+        let mut least: Option<TurnKey> = None;
+        let mut parked = false;
+        for entry in &self.entries {
+            match entry.state {
+                AttachState::Building(token) => turn.walking = Some((entry.id, token)),
+                AttachState::Queued if has_job(entry.id) => {
+                    let key = entry.turn_key();
+                    if least.is_none_or(|least| key < least) {
+                        least = Some(key);
+                        turn.next = Some(entry.id);
+                    }
+                }
+                // The plant: a parked build keeps its store's turn.
+                AttachState::Parked(_) | AttachState::Vetoed
+                    if cfg!(inf_canary_parked_keeps_the_turn) =>
+                {
+                    parked |= has_job(entry.id);
+                }
+                AttachState::Queued
+                | AttachState::Loaded
+                | AttachState::Converged
+                | AttachState::Parked(_)
+                | AttachState::Vetoed => {}
+            }
+        }
+        // The plant: a second walk of the store begins beside the first.
+        let walks = turn.walking.is_some() && !cfg!(inf_canary_two_builds_a_store);
+        if walks || parked {
+            turn.next = None;
+        }
+        turn
     }
 }

@@ -845,6 +845,23 @@ fn a_store_builds_one_index_at_a_time() {
     assert_eq!(entries(&ks, 2), expected(&in_turn_docs(4)));
 }
 
+/// One store's 64 walks each begin in turn and end in one tick (ADR-0223
+/// D16): the tick's pick works out the store's turn once a slice, so 64 ends
+/// cost 64 passes of the store's entries (`benches/index_maint.rs` times it).
+#[test]
+fn a_store_ends_its_64_walks_in_one_tick() {
+    let ids: Vec<u32> = (1..=u32::try_from(INDEXES).expect("few")).collect();
+    let mut ks = in_turn(4, &ids, 1024);
+    let budget = BackfillBudget { max_docs: 1 << 20, max_steps: 1 << 20 };
+    let tick = ks.idx_backfill_tick(NOW, budget);
+    assert_eq!(tick.completed, u32::try_from(INDEXES).expect("few"), "a walk ended past the tick");
+    for &id in &ids {
+        assert_eq!(phase(&ks, id), AttachState::Converged, "index {id}");
+    }
+    assert_eq!(entries(&ks, 63), expected(&in_turn_docs(4)));
+    assert_eq!(entries(&ks, 64), expected(&in_turn_docs(4)));
+}
+
 #[test]
 fn the_turn_takes_the_kept_before_a_lower_id() {
     let mut ks = in_turn(4, &[1, 2], 1024);
