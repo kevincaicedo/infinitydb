@@ -1617,6 +1617,50 @@ fn an_over_parked_kept_builder_is_lost_with_its_bracket() {
     assert_eq!(lost, 1, "the kept builder left the lost set: its `lost_rebuild` unset");
 }
 
+/// W22 (ADR-0223 D15, D18), a move under a build: a served index rebuilt
+/// waits kept and queued behind a walking build, and a document the two
+/// cannot hold together under a lowered B is renamed to a key the walk has
+/// passed. The move measures nothing, so the build takes the document's
+/// entries by the diff and converges, and the served index's own walk then
+/// parks at it. ADR-0223's successor counts the moved state for the build at
+/// the move: the build parks, and the served index converges.
+#[test]
+#[ignore = "O1: ADR-0223's successor"]
+fn a_move_under_a_build_keeps_the_served_index() {
+    let mut ks = keyspace(&["$.h[*]".to_string()]);
+    for key in [&b"d0"[..], b"d1"] {
+        put(&mut ks, key, r#"{"h":[0],"x":[0]}"#);
+    }
+    put(&mut ks, b"s", &format!(r#"{{"h":{},"x":{}}}"#, array(600, "1"), array(600, "2")));
+    declare(&mut ks, 2, "$.x[*]");
+    let hasher = KeyHasher::default();
+    let held = |ks: &Keyspace, key: &[u8]| {
+        let at = PkRef::from_key_hash(hasher.hash(key)).to_raw();
+        entries(ks, 2).iter().any(|(_, entry)| *entry == at)
+    };
+    let mut passed = None;
+    for _ in 0..3 {
+        ks.idx_backfill_tick(NOW, SLICE);
+        passed = [&b"d0"[..], b"d1"].into_iter().find(|key| held(&ks, key));
+        if passed.is_some() {
+            break;
+        }
+    }
+    let passed = passed.expect("VACUOUS: the walk passed a document");
+    assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "VACUOUS: index 2 walks");
+    ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
+    ks.idx_rebuild(IndexId(1), 3).expect("a ready index rebuilds");
+    assert_eq!(phase(&ks, 1), AttachState::Queued, "VACUOUS: the served index waits");
+    let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    let answer = bracketed_keys(&mut ks, &[b"s", passed], |store| store.rename(b"s", passed, NOW));
+    assert_eq!(answer, Ok(Ok(true)), "the move refused");
+    settle(&mut ks, &[1, 2], 64);
+    let red = "a `RENAME` parked a served index";
+    assert_eq!(phase(&ks, 1), AttachState::Converged, "{red}");
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{red}: the build converged");
+}
+
 // ---- backfill ---------------------------------------------------------------
 
 /// A store holding `json`, then index 1 on `first` built to `Ready`, then
