@@ -66,7 +66,11 @@ pub(crate) enum Verdict {
 pub(crate) fn verdict(site: Site, role: Role, stop: EvalStop, keys: usize) -> Verdict {
     let cause = stop.cause();
     match (site, role) {
-        (Site::Step1, Role::Holder) if stop == EvalStop::Meter => {
+        // A holder's spent removal meter sweeps; its caps refuse (ADR-0223 D15). The
+        // plant: every holder stop at step 1 sweeps, a match cap's too.
+        (Site::Step1, Role::Holder)
+            if stop == EvalStop::Meter || cfg!(inf_canary_match_cap_sweeps) =>
+        {
             Verdict::Degrade(StopCause::Sweep)
         }
         (Site::Step1 | Site::Prospect, Role::Holder)

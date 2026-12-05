@@ -1778,6 +1778,11 @@ ordered_rows=(
   # A subscriber marked by `QUIT` whose stream is open still counts as a receiver, as Redis's
   # does (ADR-0196 D4, A1.2). Planted, the open stream reads as uncounted.
   "inf_canary_marked_slot_uncounted crate-test inf-server lib half_closed_subscriber_not_counted count-after-eof"
+  # A holder's stop at step 1 on a pre-image is a refusal, nothing changed; only its spent
+  # removal meter sweeps (ADR-0223 D15). Planted, a match cap's stop sweeps too: step 1's sweep
+  # asserts that only a lowered removal start stops a holder, and a release build would apply
+  # the rewrite, which the test's own assertion refuses.
+  "inf_canary_match_cap_sweeps crate-test inf-store test:index_maint_meter a_pre_image_past_a_lowered_match_cap_is_refused a holder's removal stopped"
   # COPY's mini-bracket holds the cell's guard around its own begin and commit (ADR-0139 A1.1).
   # Planted, it begins with no guard, and the begin site's check finds it.
   "inf_canary_mini_skips_guard crate-test inf-store test:index_prospect a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted holds the cell's guard"

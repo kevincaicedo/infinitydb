@@ -299,6 +299,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_mark_overwrites_cause)',
     'cfg(inf_canary_mark_spares_walking)',
     'cfg(inf_canary_marked_slot_uncounted)',
+    'cfg(inf_canary_match_cap_sweeps)',
     'cfg(inf_canary_mini_skips_guard)',
     'cfg(inf_canary_named_drop_keeps_generation)',
     'cfg(inf_canary_net_data_after_eof)',
