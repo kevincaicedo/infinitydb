@@ -38,8 +38,8 @@ use crate::store::{CellStore, CopyResult, OpError, record_at};
 mod scratch;
 mod walk;
 
-use scratch::{MaintScratch, OldCut, ScratchMark};
 pub(crate) use scratch::SCRATCH_RETAINED_MAX;
+use scratch::{MaintScratch, OldCut, ScratchMark};
 
 /// The counters with the window's gauge read now.
 fn counters_now(entry: &AttachedIndex) -> IdxCounters {
@@ -380,7 +380,6 @@ fn mark_held(list: &mut [ScratchEntry], bytes: &[u8], ord: u16, key: &[u8]) -> u
     }
     marked
 }
-
 
 /// One admit's reservation while its trees are taken (ADR-0139 D5, I3):
 /// dropped unkept, every tree it reserved gives back this admit's share,

@@ -163,7 +163,11 @@ impl MaintScratch {
 
     /// Notes one write-set key: the hash and — for a key that can
     /// name a record — its bytes (≤ 255 B, one `memcpy`).
-    pub(super) fn note_write_key(&mut self, hash: u64, key: &[u8]) -> Result<usize, IdxMaintRefusal> {
+    pub(super) fn note_write_key(
+        &mut self,
+        hash: u64,
+        key: &[u8],
+    ) -> Result<usize, IdxMaintRefusal> {
         let named = key.len() <= MAX_KEY_LEN;
         grow(&mut self.write_keys, 1)?;
         // In range: ≤ 1 × the request's own argv bytes.
