@@ -652,18 +652,7 @@ impl CellStore {
         write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
         let old_payload = existing.map(|(addr, len)| doc::payload_of(&self.arena, addr, len));
-        #[cfg(feature = "doc")]
-        let overwrites_document = self.idx.bracket_open()
-            && write.kind.record_kind() != RecordKind::JsonDoc
-            && existing.is_some_and(|(addr, _)| {
-                record_at(&self.arena, addr).type_tag() == TypeTag::JsonDoc
-            });
         self.write_record_carrying(key, existing, write)?;
-        #[cfg(feature = "doc")]
-        if overwrites_document {
-            let hash = self.hash_key(key);
-            self.idx.overwritten(hash, key);
-        }
         if let Some(payload) = old_payload {
             self.docs.release(payload);
         }
@@ -762,10 +751,11 @@ impl CellStore {
     /// D4's overwrite row (ADR-0139 A1): a document replaced by a value
     /// that is not a document leaves its index entries through its hook,
     /// as at a death, unless an open bracket covers the key and its diff
-    /// owns the change. Called once the write can no longer fail and
+    /// owns the change, which the same decision marks for the bracket's end
+    /// (ADR-0223 D17). Called once the write can no longer fail and
     /// before the old record's bytes change: a refused write keeps both
-    /// the document and its entries, and the hook still reads the old one
-    /// (an inline document lives in the record itself).
+    /// the document and its entries, marks nothing, and the hook still
+    /// reads the old one (an inline document lives in the record itself).
     #[cfg(feature = "doc")]
     fn overwrite_hook(&mut self, hash: u64, old: ArenaAddr, kind: RecordKind) {
         if !self.idx.is_active() || kind == RecordKind::JsonDoc {

@@ -1003,27 +1003,22 @@ impl CellIndexes {
     }
 
     /// Coverage for a document overwritten by a value that is not a
-    /// document (ADR-0139 A1, D4's overwrite row): the same decision as
-    /// a death in a command body, since the old document's entries leave
-    /// exactly as a dying one's. A hook that runs is counted. The key's
-    /// change is the write's, read once it succeeded ([`Self::overwritten`]).
+    /// document (ADR-0139 A1, D4's overwrite row), asked once the write
+    /// can no longer fail: the death's own decision, since the old
+    /// document's entries leave exactly as a dying one's, and a covered
+    /// overwrite is a change the bracket's end reads, since no admit
+    /// publishes a string (ADR-0223 D4, D17). A hook that runs is counted.
     pub(crate) fn overwrite_hook_wanted(&mut self, hash: u64, key: &[u8]) -> DeathHook {
-        let hook = self.covering_hook(hash, key);
+        // The plant: an overwrite is not a death, and its change goes unmarked.
+        let hook = if cfg!(inf_canary_overwrite_not_a_death) {
+            self.covering_hook(hash, key)
+        } else {
+            self.death_hook_wanted(hash, key)
+        };
         if hook != DeathHook::Covered {
             self.store_counters.cover_overwrite += 1;
         }
         hook
-    }
-
-    /// A document the open bracket covers was overwritten by a record that
-    /// is not one (`SET`, `MSET`), and the write succeeded: a change its end
-    /// reads, as a covered death is, since no admit publishes a string
-    /// (ADR-0223 D4, D17). A refused write changed nothing.
-    pub(crate) fn overwritten(&mut self, hash: u64, key: &[u8]) {
-        // The plant: an overwrite is not a death, and the note is dropped.
-        if self.scratch.open && !cfg!(inf_canary_overwrite_not_a_death) {
-            self.scratch.mark_died(hash, key);
-        }
     }
 
     /// A record dying at an **eviction entry point** is never covered
