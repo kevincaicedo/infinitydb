@@ -148,7 +148,8 @@ impl MaintScratch {
                 wk.old[1] = OldRun::EMPTY;
             }
         }
-        if !(cfg!(inf_canary_step4_note_keeps_old) && step4) && !uncut {
+        let old_kept = (cfg!(inf_canary_step4_note_keeps_old) && step4) || uncut;
+        if !old_kept {
             self.old.truncate(build.cut.old);
             self.old_sums = build.cut.old_sums;
         }
