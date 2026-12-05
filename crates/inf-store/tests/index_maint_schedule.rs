@@ -22,24 +22,33 @@
 //!   parked.
 //! - `progress`: ticked to rest, no index is queued or building.
 //! - `no_defect`: at rest, no call was on a state its edge does not leave.
+//! - `sum_bounded`: every document a store holds fits under its converged
+//!   indexes together, on one meter at B and under the caps (ADR-0223 D15).
 //!
-//! A refused write is accepted only where a converged index cannot hold the
-//! key's old or new state, the building one its old state, or a closed index
-//! stands in the store. A document's new state the building index alone
-//! cannot hold is admitted, and parks it by its own measure (ADR-0223 D17).
+//! It runs at the lowered limits: B 1,024, the entry cap 1,024, the
+//! key-bytes cap 8,192, so T is 512, and the match cap 1,024; a document is
+//! two arrays of `0`s and `null`s of 40 to 1,200 tape bytes, so one index or
+//! three straddle T, B and the caps. The judge charges each state by its own
+//! arithmetic (`cost`, pinned to the evaluator by
+//! `the_judge_charges_as_the_evaluator`) and sums every index a half
+//! measures: a write is refused exactly where the converged indexes cannot
+//! hold the key's new state together, or the converged and the building one
+//! its old state, or a closed index stands in the store. A new state the
+//! converged hold and the building one cannot on what they left is admitted,
+//! and parks the building one by its own measure (ADR-0223 D17).
 #![cfg(feature = "doc")]
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use inf_doc::path::compile;
+use inf_doc::path::{EntryMeter, EvalError, EvalLimits, compile, eval};
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_store::{
     AttachState, BackfillBudget, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec,
-    IndexState, KeyHasher, Keyspace, NsId, OrderedCursor, ParkedBy, PkRef, SetOptions, StopCause,
-    StoreConfig, index_key_encode,
+    IndexState, KeyHasher, Keyspace, MaintLimits, NsId, OrderedCursor, ParkedBy, PkRef, SetOptions,
+    StopCause, StoreConfig, index_key_encode,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestCaseResult, TestRng, TestRunner};
@@ -47,14 +56,33 @@ use proptest::test_runner::{Config, RngAlgorithm, TestCaseResult, TestRng, TestR
 const NOW: Nanos = Nanos(1_000_000_000);
 /// Two stores, databases 0 and 1: the turn is a store's, the pick the cell's.
 const STORES: usize = 2;
-const KEYS: u8 = 6;
-/// The match cap: a document of more `a` elements than this, one index on
-/// `$.a[*]` cannot hold.
-const MATCHES_MAX: usize = 4;
+const KEYS: u8 = 64;
+/// B, the entry cap and the key-bytes cap, lowered so a document of at most
+/// 1,200 tape bytes reaches each (ADR-0223 D15).
+const LIMITS: MaintLimits = MaintLimits {
+    insert_entries_max: 1_024,
+    entries_max: 1_024,
+    key_bytes_max: 8_192,
+    ..MaintLimits::SHIPPED
+};
+/// T at `LIMITS`: an evaluation of b tape bytes charges at most 2b, yields
+/// at most b entries of at most 8b key bytes, so n indexes over b bytes with
+/// n × b at most min(B / 2, the entry cap, the key-bytes cap / 8) stop none.
+const T: u64 = 512;
+/// The match cap: a document of more elements than this in an array, an
+/// index on that array cannot hold.
+const MATCHES_MAX: u64 = 1_024;
+/// An encoded `i64` key's bytes.
+const I64_KEY_BYTES: u64 = 8;
+/// A document's tape bytes past its arrays' elements: the 8-byte header,
+/// the object's and the two arrays' 4-byte heads, two one-byte keys of 2.
+const DOC_TAPE_BYTES_FIXED: u64 = 24;
+/// The elements of a document: 40 to 1,200 tape bytes.
+const ELEMENTS_MIN: u16 = 16;
+const ELEMENTS_MAX: u16 = 1_176;
 const LIVE_MAX: usize = 3;
 const MOVES_MAX: usize = 200;
-/// The CI count: every index state judged over 20,000 schedules, ≈ 94 s in a
-/// debug build beside the other tests.
+/// The CI count: every index state judged over 20,000 schedules.
 const CASES: u32 = 20_000;
 /// One group a tick: a tick slices once, so at most one walk begins in it.
 const SLICE: BackfillBudget = BackfillBudget { max_docs: 1, max_steps: 1 };
@@ -70,36 +98,109 @@ impl Path {
     fn source(self) -> &'static str {
         match self {
             Path::A => "$.a[*]",
-            Path::B => "$.b",
+            Path::B => "$.b[*]",
         }
+    }
+}
+
+/// An array of `zeros` `0`s then `nulls` `null`s: a `0` is an entry of an
+/// `i64` index, a `null` a match it skips, so the two set a state's charges
+/// and its entries apart.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct Arr {
+    zeros: u16,
+    nulls: u16,
+}
+
+impl Arr {
+    fn len(self) -> u64 {
+        u64::from(self.zeros) + u64::from(self.nulls)
+    }
+
+    fn json(self) -> String {
+        let zeros = std::iter::repeat_n("0", usize::from(self.zeros));
+        let nulls = std::iter::repeat_n("null", usize::from(self.nulls));
+        format!("[{}]", zeros.chain(nulls).collect::<Vec<_>>().join(","))
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Value {
-    Doc { a: Vec<i64>, b: Option<i64> },
+    Doc { a: Arr, b: Arr },
     Str,
 }
 
+/// What one index's evaluation of a state takes, by the evaluator's charge
+/// rule (ADR-0217 D6): the root's key search passes one entry a key up to
+/// its own, then one charge an element; each `0` one entry of 8 key bytes.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct Cost {
+    charges: u64,
+    matches: u64,
+    entries: u64,
+    key_bytes: u64,
+}
+
+/// The half a state is measured in: the removal half's meter is the
+/// ceiling, which no document here reaches, so only its caps stop.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Half {
+    Removal,
+    Insert,
+}
+
 impl Value {
-    /// The values `path` matches, or `None` where they pass the match cap.
-    fn matches(&self, path: Path) -> Option<BTreeSet<i64>> {
-        match (self, path) {
-            (Value::Str, _) => Some(BTreeSet::new()),
-            (Value::Doc { a, .. }, Path::A) if a.len() > MATCHES_MAX => None,
-            (Value::Doc { a, .. }, Path::A) => Some(a.iter().copied().collect()),
-            (Value::Doc { b, .. }, Path::B) => Some(b.iter().copied().collect()),
+    fn cost(&self, path: Path) -> Cost {
+        let (searched, arr) = match (self, path) {
+            (Value::Str, _) => return Cost::default(),
+            (Value::Doc { a, .. }, Path::A) => (1, *a),
+            (Value::Doc { b, .. }, Path::B) => (2, *b),
+        };
+        let entries = u64::from(arr.zeros);
+        Cost {
+            charges: searched + arr.len(),
+            matches: arr.len(),
+            entries,
+            key_bytes: entries * I64_KEY_BYTES,
         }
     }
 
-    fn fits(&self, path: Path) -> bool {
-        self.matches(path).is_some()
+    /// Whether `paths`, measured in order on the half's one meter, hold the
+    /// state together: no match cap passed, the summed charges at most B in
+    /// the insert half, the summed entries and key bytes at most the caps.
+    fn fits(&self, half: Half, paths: impl IntoIterator<Item = Path>) -> bool {
+        let mut sum = Cost::default();
+        for path in paths {
+            let cost = self.cost(path);
+            if cost.matches > MATCHES_MAX {
+                return false;
+            }
+            sum.charges += cost.charges;
+            sum.entries += cost.entries;
+            sum.key_bytes += cost.key_bytes;
+        }
+        let meter = half == Half::Removal || sum.charges <= LIMITS.insert_entries_max;
+        let entries = sum.entries <= LIMITS.entries_max as u64;
+        meter && entries && sum.key_bytes <= LIMITS.key_bytes_max as u64
+    }
+
+    fn tape_bytes(&self) -> u64 {
+        match self {
+            Value::Doc { a, b } => DOC_TAPE_BYTES_FIXED + a.len() + b.len(),
+            Value::Str => 0,
+        }
+    }
+
+    /// The `0` entry's presence under `path`, or `None` where `path` alone
+    /// cannot hold the state.
+    fn entry(&self, path: Path) -> Option<bool> {
+        self.fits(Half::Insert, [path]).then(|| self.cost(path).entries > 0)
     }
 }
 
 #[derive(Clone, Debug)]
 enum Move {
-    Set { store: usize, key: u8, a: Vec<i64>, b: Option<i64> },
+    Set { store: usize, key: u8, a: Arr, b: Arr },
     Del { store: usize, key: u8 },
     Str { store: usize, key: u8 },
     Create { store: usize, path: Path },
@@ -112,14 +213,32 @@ enum Move {
     Flush,
 }
 
+/// A document of 40 to 1,200 tape bytes, most of them small: its elements,
+/// the share of them in `a`, and the share of each array's that are `0`s.
+fn arb_doc() -> impl Strategy<Value = (Arr, Arr)> {
+    let elements = prop_oneof![
+        7 => ELEMENTS_MIN..=64,
+        2 => 128u16..=600,
+        1 => 600u16..=ELEMENTS_MAX,
+    ];
+    let share = || 0u32..=100;
+    (elements, share(), share(), share()).prop_map(|(elements, in_a, a_zeros, b_zeros)| {
+        let split = |n: u16, percent: u32| {
+            let part = u16::try_from(u32::from(n) * percent / 100).expect("at most n");
+            (part, n - part)
+        };
+        let (a, b) = split(elements, in_a);
+        let ((a_zeros, a_nulls), (b_zeros, b_nulls)) = (split(a, a_zeros), split(b, b_zeros));
+        (Arr { zeros: a_zeros, nulls: a_nulls }, Arr { zeros: b_zeros, nulls: b_nulls })
+    })
+}
+
 fn arb_move() -> impl Strategy<Value = Move> {
     let store = 0..STORES;
     let key = 0..KEYS;
-    let values = prop::collection::vec(0i64..6, 0..=MATCHES_MAX + 1);
-    let b = prop::option::of(0i64..6);
     prop_oneof![
-        8 => (store.clone(), key.clone(), values, b)
-            .prop_map(|(store, key, a, b)| Move::Set { store, key, a, b }),
+        8 => (store.clone(), key.clone(), arb_doc())
+            .prop_map(|(store, key, (a, b))| Move::Set { store, key, a, b }),
         2 => (store.clone(), key.clone()).prop_map(|(store, key)| Move::Del { store, key }),
         1 => (store.clone(), key.clone()).prop_map(|(store, key)| Move::Str { store, key }),
         3 => (store.clone(), prop_oneof![Just(Path::A), Just(Path::B)])
@@ -173,6 +292,12 @@ struct Engaged {
     /// Writes that parked the building index at their admit.
     noted_parks: u64,
     served_entries: u64,
+    /// Ticks whose walk counted a converged index: a count owed past T.
+    count_owed: u64,
+    /// Writes whose insert half measured n indexes over b bytes, n × b > T.
+    past_t: u64,
+    /// Refusals and parks that every index alone holds: the sum stopped.
+    summed_stop: u64,
 }
 
 struct Judge {
@@ -192,12 +317,16 @@ fn key_bytes(key: u8) -> Vec<u8> {
     format!("k{key}").into_bytes()
 }
 
-fn json(a: &[i64], b: Option<i64>) -> String {
-    let a: Vec<String> = a.iter().map(i64::to_string).collect();
-    match b {
-        Some(b) => format!(r#"{{"a":[{}],"b":{b}}}"#, a.join(",")),
-        None => format!(r#"{{"a":[{}]}}"#, a.join(",")),
-    }
+fn json(a: Arr, b: Arr) -> String {
+    format!(r#"{{"a":{},"b":{}}}"#, a.json(), b.json())
+}
+
+fn is_holder(phase: Option<AttachState>) -> bool {
+    phase == Some(AttachState::Converged)
+}
+
+fn is_building(phase: Option<AttachState>) -> bool {
+    matches!(phase, Some(AttachState::Building(_)))
 }
 
 fn entries(ks: &Keyspace, store: usize, id: u32) -> BTreeSet<(Vec<u8>, u64)> {
@@ -221,7 +350,7 @@ fn bracketed(ks: &mut Keyspace, store: usize, key: &[u8], value: Option<&Value>)
     let target = ks.db_mut(store);
     let applied = match value {
         Some(Value::Doc { a, b }) => {
-            let idoc = JsonParser::new().parse(json(a, *b).as_bytes()).expect("a document");
+            let idoc = JsonParser::new().parse(json(*a, *b).as_bytes()).expect("a document");
             let doc = CanonicalDoc::validate(&idoc).expect("canonical");
             target.json_set(key, &doc, Default::default(), NOW).is_ok()
         }
@@ -251,48 +380,71 @@ impl Judge {
     }
 
     /// What an index on `path` of `store` holds converged; `None` where a
-    /// document of the store passes its match cap.
+    /// document of the store passes what it alone can hold.
     fn expected(&self, store: usize, path: Path) -> Option<BTreeSet<(Vec<u8>, u64)>> {
         let hasher = KeyHasher::default();
-        let mut buf = IndexKeyBuf::new();
+        let mut zero = IndexKeyBuf::new();
+        index_key_encode(IndexKeyType::I64, IndexScalar::I64(0), &mut zero).expect("i64");
         let mut out = BTreeSet::new();
         for (&key, value) in &self.docs[store] {
-            let pk = PkRef::from_key_hash(hasher.hash(&key_bytes(key))).to_raw();
-            for n in value.matches(path)? {
-                index_key_encode(IndexKeyType::I64, IndexScalar::I64(n), &mut buf).expect("i64");
-                out.insert((buf.as_bytes().to_vec(), pk));
+            if value.entry(path)? {
+                let pk = PkRef::from_key_hash(hasher.hash(&key_bytes(key))).to_raw();
+                out.insert((zero.as_bytes().to_vec(), pk));
             }
         }
         Some(out)
     }
 
-    /// Whether a refused write of `key` in `store` is one the judge accepts.
+    /// The paths of `store`'s indexes whose phase `measured` selects.
+    fn paths(
+        &self,
+        phases: &Phases,
+        store: usize,
+        measured: fn(Option<AttachState>) -> bool,
+    ) -> Vec<Path> {
+        let of_store = self.indexes.iter().filter(|ix| ix.store == store);
+        of_store.filter(|ix| measured(phases[&ix.id])).map(|ix| ix.path).collect()
+    }
+
+    /// Whether a write of `new` over `key` in `store` is refused: a closed
+    /// index stands in the store; the converged and the building one cannot
+    /// hold the old state together (the removal half); or the converged
+    /// cannot hold the new one together (the insert half).
     fn refusal_owed(&self, before: &Phases, store: usize, key: u8, new: Option<&Value>) -> bool {
+        let closed = self.indexes.iter().any(|ix| ix.store == store && ix.closed);
+        let measured = self.paths(before, store, |phase| is_holder(phase) || is_building(phase));
+        let old_unfit =
+            self.docs[store].get(&key).is_some_and(|old| !old.fits(Half::Removal, measured));
+        let holders = self.paths(before, store, is_holder);
+        closed || old_unfit || new.is_some_and(|new| !new.fits(Half::Insert, holders))
+    }
+
+    /// Whether every index the write measures holds each state alone, so a
+    /// stop of it is the sum's.
+    fn each_alone(&self, before: &Phases, store: usize, key: u8, new: Option<&Value>) -> bool {
         let old = self.docs[store].get(&key);
-        let unfit = |value: Option<&Value>, path| value.is_some_and(|v| !v.fits(path));
-        self.indexes.iter().filter(|ix| ix.store == store).any(|ix| {
-            let holder = before[&ix.id] == Some(AttachState::Converged);
-            let building = matches!(before[&ix.id], Some(AttachState::Building(_)));
-            let state_unfit = unfit(old, ix.path) || holder && unfit(new, ix.path);
-            ix.closed || (holder || building) && state_unfit
+        let measured = self.paths(before, store, |phase| is_holder(phase) || is_building(phase));
+        measured.into_iter().all(|path| {
+            old.is_none_or(|old| old.fits(Half::Removal, [path]))
+                && new.is_none_or(|new| new.fits(Half::Insert, [path]))
         })
     }
 
-    /// The building index of `store` that a document's new state passes:
-    /// noted at its admit and parked by the write (ADR-0223 D17).
+    /// The building index of `store` that a document's new state passes on
+    /// what the converged ones left: noted at its admit and parked by the
+    /// write (ADR-0223 D17).
     fn noted(&self, before: &Phases, store: usize, new: Option<&Value>) -> Option<u32> {
         let new = new.filter(|value| matches!(value, Value::Doc { .. }))?;
-        let ix = self.indexes.iter().find(|ix| {
-            ix.store == store && matches!(before[&ix.id], Some(AttachState::Building(_)))
-        })?;
-        (!new.fits(ix.path)).then_some(ix.id)
+        let ix = self.indexes.iter().find(|ix| ix.store == store && is_building(before[&ix.id]))?;
+        let together = self.paths(before, store, is_holder).into_iter().chain([ix.path]);
+        (!new.fits(Half::Insert, together)).then_some(ix.id)
     }
 
     fn step(&mut self, ks: &mut Keyspace, mv: &Move, engaged: &mut Engaged) -> TestCaseResult {
         let before = self.phases(ks);
         match *mv {
-            Move::Set { store, key, ref a, b } => {
-                let value = Value::Doc { a: a.clone(), b };
+            Move::Set { store, key, a, b } => {
+                let value = Value::Doc { a, b };
                 self.write(ks, &before, store, key, Some(value), engaged)?;
             }
             Move::Str { store, key } => {
@@ -333,14 +485,22 @@ impl Judge {
         engaged: &mut Engaged,
     ) -> TestCaseResult {
         let owed = self.refusal_owed(before, store, key, value.as_ref());
+        let alone = self.each_alone(before, store, key, value.as_ref());
         // `JSON.SET` over a string is `WRONGTYPE`: nothing changes.
         let wrongtype = matches!(value, Some(Value::Doc { .. }))
             && self.docs[store].get(&key) == Some(&Value::Str);
+        if let Some(new) = &value {
+            let measured =
+                self.paths(before, store, |phase| is_holder(phase) || is_building(phase));
+            engaged.past_t += u64::from(measured.len() as u64 * new.tape_bytes() > T);
+        }
         if !bracketed(ks, store, &key_bytes(key), value.as_ref()) {
             prop_assert!(owed || wrongtype, "a write refused that every measured index holds");
+            engaged.summed_stop += u64::from(owed && alone);
             return Ok(());
         }
         prop_assert!(!wrongtype, "`JSON.SET` over a string applied");
+        prop_assert!(!owed, "a write admitted that the measured indexes cannot hold together");
         let queued = self
             .indexes
             .iter()
@@ -356,6 +516,7 @@ impl Judge {
             let parked = Some(AttachState::Parked(ParkedBy::Stop(StopCause::OwnMeasure)));
             prop_assert_eq!(after[&id], parked, "index {} noted at the admit", id);
             engaged.noted_parks += 1;
+            engaged.summed_stop += u64::from(alone);
             let ix = self.indexes.iter_mut().find(|ix| ix.id == id).expect("live");
             (ix.stopped, ix.kept) =
                 (Some(Stopped::Parked(ParkedBy::Stop(StopCause::OwnMeasure))), false);
@@ -498,7 +659,9 @@ impl Judge {
         budget: BackfillBudget,
         engaged: &mut Engaged,
     ) -> TestCaseResult {
+        let counted = ks.idx_counters_total().prune_counted;
         ks.idx_backfill_tick(NOW, budget);
+        engaged.count_owed += u64::from(ks.idx_counters_total().prune_counted > counted);
         let after = self.phases(ks);
         let queued = |phase: Option<AttachState>| matches!(phase, None | Some(AttachState::Queued));
         for at in 0..self.indexes.len() {
@@ -517,9 +680,21 @@ impl Judge {
                 {
                     let path = self.indexes[at].path;
                     prop_assert_eq!(cause, StopCause::OwnMeasure, "index {} parked by a tick", id);
-                    let unfit = self.docs[store].values().any(|value| !value.fits(path));
-                    prop_assert!(unfit, "index {} parked with every document fitting", id);
+                    // A walk counts its store's converged indexes before it.
+                    let walked = self.paths(&after, store, is_holder).into_iter().chain([path]);
+                    let walked: Vec<Path> = walked.collect();
+                    let unfit: Vec<&Value> = self.docs[store]
+                        .values()
+                        .filter(|value| !value.fits(Half::Insert, walked.iter().copied()))
+                        .collect();
+                    prop_assert!(
+                        !unfit.is_empty(),
+                        "index {} parked with every document fitting",
+                        id
+                    );
                     engaged.own_measure += 1;
+                    let alone = unfit.iter().all(|value| value.fits(Half::Insert, [path]));
+                    engaged.summed_stop += u64::from(alone);
                     let ix = &mut self.indexes[at];
                     (ix.stopped, ix.kept) = (Some(Stopped::Parked(ParkedBy::Stop(cause))), false);
                 }
@@ -621,6 +796,19 @@ impl Judge {
             }
         }
         prop_assert!(walks.iter().all(|&n| n <= 1), "two indexes of one store building");
+        for store in 0..STORES {
+            let phases = self.phases(ks);
+            let holders = self.paths(&phases, store, is_holder);
+            for (key, value) in &self.docs[store] {
+                let fits = value.fits(Half::Insert, holders.iter().copied());
+                prop_assert!(
+                    fits,
+                    "store {}'s key {} passes its converged indexes together",
+                    store,
+                    key
+                );
+            }
+        }
         Ok(())
     }
 
@@ -669,6 +857,9 @@ fn a_schedule_keeps_every_index_state_judged() {
                 ..StoreConfig::default()
             };
             let mut ks = Keyspace::new(cfg);
+            for store in 0..STORES {
+                ks.db_mut(store).maint_limits_for_test(LIMITS);
+            }
             let mut judge = Judge::new();
             let mut engaged = engaged.borrow_mut();
             for mv in &moves {
@@ -692,8 +883,45 @@ fn a_schedule_keeps_every_index_state_judged() {
         ("own_measure", engaged.own_measure),
         ("noted_parks", engaged.noted_parks),
         ("served_entries", engaged.served_entries),
+        ("count_owed", engaged.count_owed),
+        ("past_t", engaged.past_t),
+        ("summed_stop", engaged.summed_stop),
     ];
     for (name, count) in floors {
         assert!(count > 0, "VACUOUS: {name} never reached ({engaged:?})");
+    }
+}
+
+/// The judge's arithmetic is the evaluator's: each shape's charges and
+/// matches as `eval` takes them, the match cap where `eval` refuses, and the
+/// tape bytes the canonical document's. Red here, the property's judge is
+/// wrong, not the engine.
+#[test]
+fn the_judge_charges_as_the_evaluator() {
+    let shapes = [(0, 0, 0, 0), (1, 0, 0, 1), (3, 2, 5, 7), (600, 0, 0, 552), (0, 1_176, 0, 0)];
+    for (a_zeros, a_nulls, b_zeros, b_nulls) in shapes {
+        let a = Arr { zeros: a_zeros, nulls: a_nulls };
+        let b = Arr { zeros: b_zeros, nulls: b_nulls };
+        let value = Value::Doc { a, b };
+        let idoc = JsonParser::new().parse(json(a, b).as_bytes()).expect("a document");
+        assert_eq!(idoc.len() as u64, value.tape_bytes(), "{value:?}'s tape bytes");
+        let doc = CanonicalDoc::validate(&idoc).expect("canonical");
+        for path in [Path::A, Path::B] {
+            let program = compile(path.source().as_bytes()).expect("a path");
+            let cost = value.cost(path);
+            let mut meter = EntryMeter::new();
+            let left = meter.left();
+            let unbounded = EvalLimits { max_matches: u32::MAX };
+            let evaluation =
+                eval(&program, doc.tape().root(), &unbounded, &mut meter).expect("under 2²²");
+            assert_eq!(left - meter.left(), cost.charges, "{value:?} under {path:?}: charges");
+            assert_eq!(evaluation.values().len() as u64, cost.matches, "{value:?}: matches");
+            if cost.matches > 0 {
+                let max_matches = u32::try_from(cost.matches - 1).expect("small");
+                let capped = EvalLimits { max_matches };
+                let refused = eval(&program, doc.tape().root(), &capped, &mut EntryMeter::new());
+                assert!(matches!(refused, Err(EvalError::TooManyMatches)), "{value:?}: the cap");
+            }
+        }
     }
 }
