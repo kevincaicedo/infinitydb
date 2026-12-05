@@ -1828,7 +1828,8 @@ mod cap_tests {
         };
         ks.ns_create(spec, &census).expect("create");
         let ns = Lent::Named(NsId(16));
-        let used = |ks: &mut Keyspace| ks.ns_store_mut(NsId(16)).expect("materialized").used_bytes();
+        let used =
+            |ks: &mut Keyspace| ks.ns_store_mut(NsId(16)).expect("materialized").used_bytes();
         let big = 600 << 10;
         set(&mut ks, ns, b"v", big);
         let hold = capture(&mut ks, ns, b"v", 1, 0);
