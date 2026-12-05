@@ -102,9 +102,9 @@ impl CellIndexes {
 
     /// The record-death hook (ADR-0072 D6, ADR-0223 D4, D9, D15): evaluate
     /// the dying document's entries and remove each one no other member of
-    /// its alias group holds. A removal half, its indexes in the plan's order:
-    /// the dying state on one meter at the ceiling, each member on one of its
-    /// own. Infallible — what it cannot decide stops. `dying` is still
+    /// its alias group holds. A removal half, the holders then the building
+    /// index: the dying state on one meter at the ceiling, each member on one
+    /// of its own. Infallible — what it cannot decide stops. `dying` is still
     /// slotted, and is excluded from the group by address.
     pub(crate) fn remove_doc_entries(
         &mut self,
