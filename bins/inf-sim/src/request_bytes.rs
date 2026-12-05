@@ -26,8 +26,8 @@
 //! at most 3 × Fmax (ADR-0212 D7), Fmax computed here from `limits` at the largest
 //! `proto-max-bulk-len` the run sets: the larger of the parser's frame bound and the largest
 //! program frame, plus the codec's per-op overhead; and every cell's queue high water at most its
-//! byte mark, one frame and the rest of one receive buffer, a recorded deviation from ADR-0212
-//! D7's mark and one frame (REPLY-BYTES's, until its Done). F4: a schedule ends when every client
+//! byte mark, one frame and the receive buffers completed before the disarm lands (one in this
+//! net, which applies a disarm at once), a deviation from ADR-0212 D7's mark and one frame. F4: a schedule ends when every client
 //! holds every reply and every subscriber every message; cells that make no progress for
 //! [`QUIET_STEPS`] steps while any is owed are quiescent with a client that reads all it is sent
 //! still waiting: red, read at each end and at each wait for a schedule's frames to be parsed.
@@ -114,10 +114,10 @@ const fn frame_bytes_max_at_default() -> u64 {
 const PAIR_CAPACITY_AT_DEFAULT: u64 = 2 * frame_bytes_max_at_default();
 /// F1's pair bound: `k × Fmax` and the one frame an empty account admits past it.
 const PAIR_BYTES_BOUND: u64 = PAIR_CAPACITY_AT_DEFAULT + frame_bytes_max_at_default();
-/// F1's queue bound: the byte mark, one frame the parser completed and the rest of one receive
-/// buffer, since the receive's disarm reads the mark once a buffer, after PARSE queued every
-/// command the buffer completed. A recorded deviation from ADR-0212 D7's mark and one frame
-/// (REPLY-BYTES's, until its Done).
+/// F1's queue bound: the byte mark, one frame the parser completed and one receive buffer,
+/// since the receive's disarm reads the mark once a buffer, after PARSE queued every command the
+/// buffer completed, and this net delivers one buffer a connection a reap and applies a disarm at
+/// once. A deviation from ADR-0212 D7's mark and one frame.
 const QUEUE_BYTES_BOUND: u64 = inf_server::limits::CONN_QUEUE_BYTES_HIGH_WATER
     + inf_wire::ParserLimits::for_bulk_cap(inf_wire::DEFAULT_MAX_BULK_BYTES).max_frame_bytes as u64
     + RECV_BUFFER_BYTES as u64;

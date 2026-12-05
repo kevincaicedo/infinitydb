@@ -21,9 +21,9 @@
 //! while the pair's general lane holds none, a fan leg in flight or not,
 //! so every frame is attainable; sends that do not fit wait in the pair's
 //! FIFO, which grants its oldest waiter alone, so a later small frame never
-//! passes an older large one. A fan leg is
-//! charged to the pair's fan lane, one leg whatever its size, and never
-//! waits on bytes a general op holds: ADR-0192 D2's argument, for bytes.
+//! passes an older large one. A fan leg is charged to the pair's fan lane,
+//! one leg whatever its size, and never waits on bytes a general op holds:
+//! ADR-0192 D2's argument, for bytes.
 //!
 //! Every mesh the plane runs on is checked once, by [`checked_mesh_config`]:
 //! the shipped binary's mesh and every simulator mesh are `const`s through
