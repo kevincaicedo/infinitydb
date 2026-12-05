@@ -529,26 +529,24 @@ impl Judge {
     }
 
     /// Whether a write of `new` over `key` in `store` is refused: a closed
-    /// index stands in the store; the converged and the building one cannot
-    /// hold the old state together (the removal half); or the converged
-    /// cannot hold the new one together (the insert half).
+    /// index stands in the store, or the converged cannot hold the old state
+    /// together (the removal half) or the new one (the insert half). The
+    /// building index's stop is noted, never the write's (ADR-0223 D17).
     fn refusal_owed(&self, before: &Phases, store: usize, key: u8, new: Option<&Value>) -> bool {
         let closed = self.indexes.iter().any(|ix| ix.store == store && ix.closed);
-        let measured = self.paths(before, store, |phase| is_holder(phase) || is_building(phase));
-        let old_unfit =
-            self.docs[store].get(&key).is_some_and(|old| !old.fits(Half::Removal, measured));
         let holders = self.paths(before, store, is_holder);
+        let old_unfit = self.docs[store]
+            .get(&key)
+            .is_some_and(|old| !old.fits(Half::Removal, holders.iter().copied()));
         closed || old_unfit || new.is_some_and(|new| !new.fits(Half::Insert, holders))
     }
 
     /// Whether the key-bytes cap alone owes a write's refusal: of the old
-    /// state under the converged and the building index, or of the new under
-    /// the converged.
+    /// state or of the new under the converged.
     fn key_sum_owed(&self, before: &Phases, store: usize, key: u8, new: Option<&Value>) -> bool {
-        let measured = self.paths(before, store, |phase| is_holder(phase) || is_building(phase));
         let old = self.docs[store].get(&key);
         let holders = self.paths(before, store, is_holder);
-        old.is_some_and(|old| old.key_sum_alone(Half::Removal, measured))
+        old.is_some_and(|old| old.key_sum_alone(Half::Removal, holders.iter().copied()))
             || new.is_some_and(|new| new.key_sum_alone(Half::Insert, holders))
     }
 
@@ -563,14 +561,19 @@ impl Judge {
         })
     }
 
-    /// The building index of `store` that a document's new state passes on
-    /// what the converged ones left: noted at its admit and parked by the
-    /// write (ADR-0223 D17).
-    fn noted(&self, before: &Phases, store: usize, new: Option<&Value>) -> Option<u32> {
-        let new = new.filter(|value| matches!(value, Value::Doc { .. }))?;
+    /// The building index of `store` that the key's old state or a
+    /// document's new one passes on what the converged ones left: noted at
+    /// step 1 or at its admit, and parked by the write (ADR-0223 D17).
+    fn noted(&self, before: &Phases, store: usize, key: u8, new: Option<&Value>) -> Option<u32> {
         let ix = self.indexes.iter().find(|ix| ix.store == store && is_building(before[&ix.id]))?;
-        let together = self.paths(before, store, is_holder).into_iter().chain([ix.path]);
-        (!new.fits(Half::Insert, together)).then_some(ix.id)
+        let mut together = self.paths(before, store, is_holder);
+        together.push(ix.path);
+        let old_unfit = self.docs[store]
+            .get(&key)
+            .is_some_and(|old| !old.fits(Half::Removal, together.iter().copied()));
+        let new = new.filter(|value| matches!(value, Value::Doc { .. }));
+        let new_unfit = new.is_some_and(|new| !new.fits(Half::Insert, together));
+        (old_unfit || new_unfit).then_some(ix.id)
     }
 
     fn step(&mut self, ks: &mut Keyspace, mv: &Move, engaged: &mut Engaged) -> TestCaseResult {
@@ -641,7 +644,7 @@ impl Judge {
             .iter()
             .any(|ix| ix.store == store && matches!(before[&ix.id], Some(AttachState::Queued)));
         engaged.queued_unmeasured += u64::from(queued);
-        let noted = self.noted(before, store, value.as_ref());
+        let noted = self.noted(before, store, key, value.as_ref());
         match value {
             Some(value) => self.docs[store].insert(key, value),
             None => self.docs[store].remove(&key),
@@ -654,8 +657,9 @@ impl Judge {
             engaged.summed_stop += u64::from(alone);
             let building = self.indexes.iter().find(|ix| ix.id == id).map(|ix| ix.path);
             let together = self.paths(before, store, is_holder).into_iter().chain(building);
-            let new = self.docs[store].get(&key).expect("the noted write applied");
-            engaged.key_sum += u64::from(new.key_sum_alone(Half::Insert, together));
+            if let Some(new) = self.docs[store].get(&key) {
+                engaged.key_sum += u64::from(new.key_sum_alone(Half::Insert, together));
+            }
             let ix = self.indexes.iter_mut().find(|ix| ix.id == id).expect("live");
             (ix.stopped, ix.kept) =
                 (Some(Stopped::Parked(ParkedBy::Stop(StopCause::OwnMeasure))), false);

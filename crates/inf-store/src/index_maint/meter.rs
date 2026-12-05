@@ -174,7 +174,22 @@ impl StateMeter {
         StateMeter::insert(PATH_WALK_ENTRIES_MAX)
     }
 
-    /// A meter that stops nothing: the removal halves', a walk's and a
+    /// A removal half's: the ceiling, 2²², whatever B is (ADR-0223 D15).
+    pub(crate) fn removal() -> StateMeter {
+        StateMeter::removal_after(0)
+    }
+
+    /// Step 1's building pass: the ceiling less what the holders' pass
+    /// charged the same state, so the two passes spend one meter.
+    pub(crate) fn removal_after(charged: u64) -> StateMeter {
+        debug_assert!(charged <= PATH_WALK_ENTRIES_MAX, "a pass charges at most its meter");
+        let left = PATH_WALK_ENTRIES_MAX - charged;
+        #[allow(clippy::disallowed_methods, reason = "meter: one a state (ADR-0223 D15)")]
+        let meter = EntryMeter::with_limit(left);
+        StateMeter { meter, start: Some(left), spent: false, charged: 0 }
+    }
+
+    /// A meter that stops nothing: a hook's, a commit half's, a walk's and a
     /// replay's until each measures (ADR-0223 D15's starts).
     pub(crate) fn counting() -> StateMeter {
         #[allow(clippy::disallowed_methods, reason = "meter: counts only (ADR-0223 D15)")]

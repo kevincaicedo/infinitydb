@@ -1428,6 +1428,13 @@ ordered_rows=(
   # A new state is measured under the building index at its admit (ADR-0223 D15, D17).
   # Planted, its share stops nothing, and the build takes a state past its meter.
   "inf_canary_commit_uncounts_building crate-test inf-store test:index_maint_meter a_state_past_the_building_index_parks_it_and_the_holder_keeps_it the build converges over a state past its meter"
+  # Step 1 measures every key's holders, then the building index on what each key's meter
+  # left (ADR-0223 D15). Planted, one pass: a key's build entries precede the next key's
+  # holders, which pass the entry cap, and a DEL the holders hold together is refused.
+  "inf_canary_building_one_pass crate-test inf-store test:index_maint_meter a_two_key_del_measures_the_holders_first DEL of two keys refused"
+  # A building index's stop at step 1 is noted, never the write's refusal (ADR-0223 D17).
+  # Planted, it refuses: a DEL the holders hold is refused for a build that never converged.
+  "inf_canary_del_refused_for_building crate-test inf-store test:index_maint_meter a_del_past_the_building_index_is_admitted DEL refused for a never-converged build"
   # A compaction read is taken only by spending a slot of its pass's room, so no namespace is
   # marked in flight with no task to run its chain (ADR-0177 D2). Planted, the read is taken
   # and marked first, the room asked after, and a one-slot pass marks its second namespace.
@@ -1762,6 +1769,9 @@ ordered_rows=(
   # The bracket's end parks the index its admit noted where a key changed (ADR-0223 D17).
   # Planted, the note never reaches the commit half, and the build converges.
   "inf_canary_note_forgotten crate-test inf-store test:index_maint_meter a_published_write_parks_the_index_its_admit_noted the build converged: its stop was not parked"
+  # The note at step 1 empties every key's building run before it cuts `old` back (ADR-0223
+  # D17); the close of step 1 asserts no run names a row past it. Planted, the runs are kept.
+  "inf_canary_note_keeps_ranges crate-test inf-store test:index_maint_meter a_note_on_the_second_key_empties_the_first_run range past"
   # A cell makes one ns-apply pump per peer at plane start, the class's `N - 1` slots full at
   # assembly (ADR-0177 D2). Planted, plane start makes one more, and the class refuses it there.
   "inf_canary_ns_apply_pump_extra m0-smoke ns-apply-tasks-full-at-assembly"

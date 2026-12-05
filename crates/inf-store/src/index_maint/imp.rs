@@ -117,6 +117,9 @@ struct WriteKey {
     key_off: u32,
     new_start: u32,
     new_end: u32,
+    /// What the holders' pass charged the key's removal meter, at most the
+    /// ceiling 2²², so the building index's pass goes on from it.
+    charged: u32,
     old: [OldRun; 2],
     key_len: u8,
     /// False for an argv key longer than `MAX_KEY_LEN`: it cannot
@@ -131,15 +134,12 @@ struct WriteKey {
 const _: () = assert!(size_of::<WriteKey>() == 40, "a write-set key is 40 B");
 const _: () = assert!(MAX_KEY_LEN <= u8::MAX as usize, "a named key's length fits u8");
 
-/// A write key's run of `old` entries, both ends inclusive; `None` is the
-/// empty run. `old` takes only what the pre-image phase's sums admit, at
-/// most `BRACKET_ENTRY_CAP` = 2¹⁶ entries, so an entry's index fits `u16`
-/// where an exclusive end would not.
+/// A write key's run of `old` entries, `[first, last]`: empty where `first`
+/// is past `last`, as an inclusive range is. `old` takes only what the
+/// pre-image phase's sums admit, at most `BRACKET_ENTRY_CAP` = 2¹⁶ entries,
+/// so an entry's index fits `u16` where an exclusive end would not.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct OldRun(Option<RunEnds>);
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct RunEnds {
+struct OldRun {
     first: u16,
     last: u16,
 }
@@ -147,7 +147,7 @@ struct RunEnds {
 const _: () = assert!(BRACKET_ENTRY_CAP <= u16::MAX as usize + 1, "an old index fits u16");
 
 impl OldRun {
-    const EMPTY: OldRun = OldRun(None);
+    const EMPTY: OldRun = OldRun { first: 1, last: 0 };
 
     /// The run `[start, end)` of `old`.
     fn of(start: usize, end: usize) -> OldRun {
@@ -157,15 +157,15 @@ impl OldRun {
             return OldRun::EMPTY;
         }
         // In range: `end ≤ BRACKET_ENTRY_CAP` = `u16::MAX + 1` (above).
-        OldRun(Some(RunEnds { first: start as u16, last: (end - 1) as u16 }))
+        OldRun { first: start as u16, last: (end - 1) as u16 }
     }
 
     /// The run as a range of `old`.
     fn range(self) -> core::ops::Range<usize> {
-        match self.0 {
-            None => 0..0,
-            Some(ends) => usize::from(ends.first)..usize::from(ends.last) + 1,
+        if self.first > self.last {
+            return 0..0;
         }
+        usize::from(self.first)..usize::from(self.last) + 1
     }
 }
 
@@ -443,6 +443,37 @@ impl MaintScratch {
         self.noted = Some(noted);
     }
 
+    /// Where step 1's building pass begins: what its note cuts back to.
+    fn old_cut(&self) -> OldCut {
+        OldCut { old: self.old.len(), bytes: self.bytes.len(), old_sums: self.old_sums }
+    }
+
+    /// The note at step 1 (ADR-0223 D17): every key's building run is
+    /// emptied, those already written too, before `old`, `bytes` and the
+    /// sums are cut back to where the building pass began, so no run names
+    /// a row past `old`; then the index leaves the participating set.
+    fn note_at_step1(&mut self, cut: OldCut, noted: Noted) {
+        // The plant: the runs the building pass wrote are kept.
+        if !cfg!(inf_canary_note_keeps_ranges) {
+            for wk in &mut self.write_keys {
+                wk.old[1] = OldRun::EMPTY;
+            }
+        }
+        self.old.truncate(cut.old);
+        self.bytes.truncate(cut.bytes);
+        self.old_sums = cut.old_sums;
+        self.note(noted);
+    }
+
+    /// Step 1's close: every run lies inside `old`.
+    fn debug_assert_runs_in_old(&self) {
+        for wk in &self.write_keys {
+            for run in wk.old {
+                debug_assert!(run.range().end <= self.old.len(), "range past `old`");
+            }
+        }
+    }
+
     fn noted_mask(&self) -> u64 {
         self.noted.map_or(0, |noted| 1 << noted.ord)
     }
@@ -514,6 +545,7 @@ impl MaintScratch {
             key_off,
             new_start: 0,
             new_end: 0,
+            charged: 0,
             old: [OldRun::EMPTY; 2],
             // In range: a named key is at most `MAX_KEY_LEN` bytes.
             key_len: if named { key.len() as u8 } else { 0 },
@@ -785,6 +817,32 @@ struct ScratchMark {
     new_sums: PhaseSums,
 }
 
+/// `old`, `bytes` and the pre-image sums where step 1's building pass began.
+#[derive(Copy, Clone)]
+struct OldCut {
+    old: usize,
+    bytes: usize,
+    old_sums: PhaseSums,
+}
+
+/// Step 1's two passes over the write set (ADR-0223 D15): the holders, then
+/// the building index on what they left of each key's meter.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum OldPass {
+    Holders,
+    Building,
+}
+
+/// One key's measure in a pass of step 1.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum OldEnd {
+    Fits,
+    /// The building index stopped: noted, its rows cut (ADR-0223 D17).
+    Noted(Noted),
+    /// A holder's removal meter spent: the sweep (ADR-0223 D12).
+    Swept,
+}
+
 /// The building index a bracket noted, and its stop's cause.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Noted {
@@ -814,12 +872,6 @@ fn shrink_past<T>(buf: &mut Vec<T>, retain: usize) {
     if buf.capacity() > retain {
         buf.shrink_to(retain);
     }
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum Phase {
-    Old,
-    New,
 }
 
 /// The attach block: this store's live indexes and their trees, the
@@ -1362,14 +1414,93 @@ impl CellIndexes {
         self.scratch.participating = self.plan_mask(Half::Removal(self.scratch.prune_mask));
     }
 
-    /// Evaluates one document state into the phase's entry set, a removal
-    /// half: the holders, then the building one, the pruned and the noted
+    /// One write key's pre-image in one of step 1's passes (ADR-0223 D15):
+    /// the holders on a removal meter, or the building index on what they
+    /// left of it; its run of `old` and the holders' charge written. `root`
+    /// is `None` for absent keys and non-document records.
+    fn collect_old(
+        &mut self,
+        pass: OldPass,
+        slot: usize,
+        root: Option<MatchValue<'_>>,
+        max_matches: u32,
+    ) -> Result<OldEnd, IdxMaintRefusal> {
+        let wk = self.scratch.write_keys[slot];
+        let start = self.scratch.old.len();
+        let mut meter = match pass {
+            OldPass::Holders => StateMeter::removal(),
+            OldPass::Building => StateMeter::removal_after(u64::from(wk.charged)),
+        };
+        let measured = match root {
+            Some(root) => self.measure_old(pass, wk.hash, root, &mut meter, max_matches),
+            None => Ok(OldEnd::Fits),
+        };
+        let run = OldRun::of(start, self.scratch.old.len());
+        let wk = &mut self.scratch.write_keys[slot];
+        match pass {
+            OldPass::Holders => {
+                wk.old[0] = run;
+                // In range: a meter charges at most its start, the ceiling 2²².
+                wk.charged = meter.charged() as u32;
+            }
+            OldPass::Building => wk.old[1] = run,
+        }
+        measured
+    }
+
+    /// The pass's indexes of the plan on one state, pushed into `old` under
+    /// the bracket's caps; a stop's consequence is the verdict's (ADR-0223
+    /// D15, D17): a holder's refuses, the building index's is noted.
+    fn measure_old(
+        &mut self,
+        pass: OldPass,
+        hash: u64,
+        root: MatchValue<'_>,
+        meter: &mut StateMeter,
+        max_matches: u32,
+    ) -> Result<OldEnd, IdxMaintRefusal> {
+        let (limits, caps) = (EvalLimits { max_matches }, self.limits);
+        let keys = self.scratch.write_keys.len();
+        let absent = self.scratch.prune_mask | self.scratch.noted_mask();
+        let CellIndexes { table, scratch, .. } = self;
+        let MaintScratch { bytes, old, old_sums, key_buf, participating, .. } = scratch;
+        let mut plan = table.plan(Half::Removal(absent));
+        while let Some(mut index) = table.next(&mut plan) {
+            let (ord, role) = (index.ord(), index.role());
+            let building = matches!(role, Role::Building | Role::KeptBuilding);
+            // The plant: one pass, each key's holders and then its building index.
+            if !cfg!(inf_canary_building_one_pass) && building != (pass == OldPass::Building) {
+                continue;
+            }
+            if cfg!(inf_canary_lazy_participation) {
+                *participating |= 1 << ord;
+            }
+            let skips = Skips::Counted;
+            let measured = eval_keys(&mut index, meter, root, &limits, key_buf, skips, |encoded| {
+                push_entry((bytes, old), (old_sums, &caps), encoded, ord as u16, hash)
+            });
+            let Err(stop) = measured else { continue };
+            return match verdict(Site::Step1, role, stop, keys) {
+                // In range: an attach ordinal is below 64.
+                Verdict::Note(cause) => Ok(OldEnd::Noted(Noted { ord: ord as u8, cause })),
+                Verdict::Refuse(refusal) => Err(refusal),
+                Verdict::Degrade(_) => Ok(OldEnd::Swept),
+                Verdict::Decline | Verdict::Park(_) | Verdict::Strike | Verdict::DiscardLoaded => {
+                    debug_assert!(false, "step 1 neither declines, parks, strikes nor discards");
+                    Err(stop.refusal())
+                }
+            };
+        }
+        Ok(OldEnd::Fits)
+    }
+
+    /// Evaluates one document state into the `new` entry set, the commit
+    /// half's: the holders, then the building one, the pruned and the noted
     /// left out (ADR-0223 D15, D17). `root` is `None` for absent keys and
     /// non-document records (sparse semantics: strings never enter an
     /// index).
     fn collect(
         &mut self,
-        phase: Phase,
         hash: u64,
         root: Option<MatchValue<'_>>,
         max_matches: u32,
@@ -1378,12 +1509,7 @@ impl CellIndexes {
         let (limits, caps) = (EvalLimits { max_matches }, self.limits);
         let absent = self.scratch.prune_mask | self.scratch.noted_mask();
         let CellIndexes { table, scratch, .. } = self;
-        let MaintScratch { bytes, old, new, old_sums, new_sums, key_buf, participating, .. } =
-            scratch;
-        let (list, sums) = match phase {
-            Phase::Old => (old, old_sums),
-            Phase::New => (new, new_sums),
-        };
+        let MaintScratch { bytes, new: list, new_sums: sums, key_buf, participating, .. } = scratch;
         let mut plan = table.plan(Half::Removal(absent));
         // One meter the state; it stops nothing until a removal half measures.
         let mut meter = StateMeter::counting();
@@ -2319,10 +2445,9 @@ impl CellStore {
         for key in keys {
             let hash = self.hash_key(key);
             let CellStore { arena, index, docs, idx, .. } = self;
-            let noted = idx.scratch.note_write_key(hash, key)?;
-            let start = idx.scratch.old.len();
-            let root = peek_doc_root(arena, index, docs, key, hash);
+            idx.scratch.note_write_key(hash, key)?;
             if let Some(mutation) = prunable {
+                let root = peek_doc_root(arena, index, docs, key, hash);
                 let pruned = root.is_some().then_some(mutation);
                 idx.window(pruned)?;
                 if let Some(mutation) = pruned {
@@ -2330,10 +2455,50 @@ impl CellStore {
                 }
                 idx.set_participating();
             }
-            idx.collect(Phase::Old, hash, root, max_matches)?;
-            idx.scratch.write_keys[noted].old[0] = OldRun::of(start, idx.scratch.old.len());
         }
+        // The holders of every key first, then the building index on what
+        // each key's meter left, so the holders' sums never hold the
+        // builder's; the second lookup is a builder's price alone (ADR-0223
+        // D15). The building pass runs in the noted order, before `open`
+        // sorts the write set, which pairs each key with its run.
+        self.idx_collect_pass(keys, OldPass::Holders, max_matches)?;
+        let absent = self.idx.scratch.prune_mask;
+        let builds = self.idx.table.plan(Half::Removal(absent)).building().is_some();
+        // The plant: one pass measured the building index with the holders.
+        if builds && !cfg!(inf_canary_building_one_pass) {
+            self.idx_collect_pass(keys, OldPass::Building, max_matches)?;
+        }
+        self.idx.scratch.debug_assert_runs_in_old();
         self.idx.reserve_new_side()
+    }
+
+    /// One pass of step 1 over the write set. The building index's stop is
+    /// noted at once and the pass ends (ADR-0223 D17); a holder's spent
+    /// meter sweeps the participating set and the bracket opens (D12).
+    fn idx_collect_pass(
+        &mut self,
+        keys: &[&[u8]],
+        pass: OldPass,
+        max_matches: u32,
+    ) -> Result<(), IdxMaintRefusal> {
+        let cut = self.idx.scratch.old_cut();
+        for (slot, key) in keys.iter().enumerate() {
+            let hash = self.idx.scratch.write_keys[slot].hash;
+            let CellStore { arena, index, docs, idx, .. } = self;
+            let root = peek_doc_root(arena, index, docs, key, hash);
+            match idx.collect_old(pass, slot, root, max_matches)? {
+                OldEnd::Fits => {}
+                OldEnd::Noted(noted) => {
+                    idx.scratch.note_at_step1(cut, noted);
+                    return Ok(());
+                }
+                OldEnd::Swept => {
+                    debug_assert!(false, "a holder's state fits B, below the removal ceiling");
+                    idx.sweep();
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The bracket commit-half (ADR-0223 step 6): a key whose admit was
@@ -2392,7 +2557,7 @@ impl CellStore {
                 idx.scratch.prune_mask == 0 || root.is_some(),
                 "a death voids the prune, so a pruned document is alive (ADR-0139 D6)"
             );
-            evaluated = idx.collect(Phase::New, noted.hash, root, max_matches);
+            evaluated = idx.collect(noted.hash, root, max_matches);
             if evaluated.is_err() {
                 break;
             }
