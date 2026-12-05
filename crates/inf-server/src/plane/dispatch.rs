@@ -519,9 +519,7 @@ fn pop_or_quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let popped = shared.with_conn(key, |conn| {
         released = done.map(|held| conn.release_held(held));
         let next = conn.queue.pop_front();
-        if conn.drained() {
-            shared.parse_resumes.borrow_mut().push(key);
-        }
+        conn.rearm_if_low();
         match next {
             Some(Taken::Command(cmd)) => {
                 if let ConnSlot::Closing { .. } | ConnSlot::Draining { .. } = conn.slot() {
@@ -548,14 +546,7 @@ fn release_done<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     key: ConnKey,
     done: HeldCmd,
 ) {
-    let released = shared.with_conn(key, |conn| {
-        let cmd = conn.release_held(done);
-        if conn.drained() {
-            shared.parse_resumes.borrow_mut().push(key);
-        }
-        cmd
-    });
-    if let Some(cmd) = released {
+    if let Some(cmd) = shared.with_conn(key, |conn| conn.release_held(done)) {
         shared.recycle_cmd_buf(cmd.into_buf());
     }
 }

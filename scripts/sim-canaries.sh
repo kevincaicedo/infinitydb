@@ -1950,12 +1950,9 @@ ordered_rows=(
   "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point --sweep 32"
   "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"
   "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
-  # ADR-0212 D7: at the queue's byte mark PARSE takes no further command from a buffer and the
-  # receive disarms. Planted, the mark is never read: at the shipped 4,096 B buffer the queue
-  # passes the mark and one frame.
-  "inf_canary_queue_bytes_unmarked crate-test inf-server lib a_parse_takes_no_command_past_the_queues_byte_mark the queue held"
-  # In DST (ADR-0212 F1), the same plant: only the count disarms the receive, and the flood's
-  # queue client's small SETs queue behind its held maximum frame, past the mark and one frame.
+  # In DST (ADR-0212 F1): the queue's byte mark is never read, so only the count disarms the
+  # receive, and the flood's queue client's small SETs queue behind its held maximum frame, past
+  # the mark and one frame.
   "inf_canary_queue_bytes_unmarked m45-request-bytes queue.bound"
   # ADR-0212 D7 (K29): a command the pump holds leaves its queue's charge.
   "inf_canary_queue_held_uncharged crate-test inf-server lib a_held_command_stays_charged_until_its_release the held command left"
