@@ -941,6 +941,8 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_window_refused:{}", idx.window_refused));
         push(text, &format!("idx_reserve_chunks:{}", idx.reserve_chunks));
         push(text, &format!("idx_reserve_refused:{}", idx.reserve_refused));
+        // An index state's call its edge does not leave: a defect, read 0.
+        push(text, &format!("idx_attach_defects:{}", idx.attach_defects));
     }
     // The index trees' backing on this cell: counters of this boot, then two
     // gauges. A draw past its reservation and a tree freed in one step are

@@ -370,6 +370,7 @@ fn check_serving_contract(
     for (cell, spec) in verify {
         verify_cell_index(node, cell, ns, spec, now, context, report);
     }
+    no_attach_defects(node, cells, context, report);
 }
 
 /// Runs one seeded scenario. Structure: setup boot (DDL + corpus +
@@ -644,6 +645,7 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
         census_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
         trim_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
         admit_wire::admit_wire_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
+        no_attach_defects(&node, scenario.cells, "final", &mut report);
         for cell in 0..usize::from(scenario.cells) {
             let ks = node.plane(cell).keyspace();
             for &(id, ..) in INDEXES {
@@ -890,6 +892,20 @@ fn no_bracket_lost(node: &Node, cells: u16, context: &str, report: &mut Backfill
             report
                 .violations
                 .push(format!("census leg: {context}: cell {cell} lost {lost} index brackets"));
+        }
+    }
+}
+
+/// An index state's call its edge does not leave is a defect: debug builds
+/// assert, and a release build counts it. Every cell's count stays 0, read at
+/// each life's check and after the final legs.
+fn no_attach_defects(node: &Node, cells: u16, context: &str, report: &mut BackfillReport) {
+    for cell in 0..usize::from(cells) {
+        let defects = node.plane(cell).keyspace().idx_counters_total().attach_defects;
+        if defects != 0 {
+            report
+                .violations
+                .push(format!("{context}: cell {cell} counted {defects} index state defects"));
         }
     }
 }

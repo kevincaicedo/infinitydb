@@ -21,6 +21,7 @@
 //! - `loss_vetoes`: a lost bracket leaves each index it measured vetoed or
 //!   parked.
 //! - `progress`: ticked to rest, no index is queued or building.
+//! - `no_defect`: at rest, no call was on a state its edge does not leave.
 //!
 //! A refused write is accepted only where a converged index cannot hold the
 //! key's old or new state, the building one its old state, or a closed index
@@ -637,6 +638,9 @@ impl Judge {
         for (id, phase) in self.phases(ks) {
             prop_assert!(!moving(&phase), "index {} never converged at rest: {:?}", id, phase);
         }
+        // A release build counts what a debug build asserts.
+        let defects = ks.idx_counters_total().attach_defects;
+        prop_assert_eq!(defects, 0, "a state's call its edge does not leave");
         Ok(())
     }
 }
