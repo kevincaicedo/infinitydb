@@ -513,6 +513,11 @@ impl CellLend<'_> {
         dbs + self.others.named.iter().map(|side| side.len()).sum::<usize>()
     }
 
+    /// Whether the hold table names a version of the lent store.
+    pub(crate) fn names_lent_store(&self) -> bool {
+        self.holds.entries.iter().flatten().any(|entry| entry.key.store == self.lent)
+    }
+
     /// Retires a record extent (ADR-0212 D9): unheld, freed inline; held,
     /// kept at its address, charged, and out of its store's report.
     pub(crate) fn retire_record(
@@ -1133,6 +1138,45 @@ mod tests {
     #[should_panic(expected = "the answer names another document's body")]
     fn a_document_record_refuses_another_bodys_proof() {
         doc_shell(b"a");
+    }
+
+    /// A reserve re-mints its store's instance (ADR-0213), recovery's
+    /// presize of a named store through the cell's issuer: on an empty store
+    /// whose table names no version it reserves; a version retired Held, its
+    /// key deleted while a reader holds it, fails the reserve's assert.
+    fn reserve_over(held: bool) {
+        use crate::store::SetOptions;
+        use inf_foundation::time::Nanos;
+
+        let mut ks = Keyspace::new(StoreConfig::default());
+        let census = CapCensus::new(CellId(0)).0;
+        ks.ns_create(memory_spec(17, b"reserved"), &census).expect("create");
+        let before = {
+            let mut store = ks.ns_store_mut(NsId(17)).expect("registered");
+            store.set(b"k", b"v", SetOptions::default(), Nanos(1)).expect("set");
+            let (addr, _) = store.resolve(b"k", Nanos(1)).expect("k");
+            let key = store.store_key().version(ArenaKind::Record, addr.to_raw());
+            if held {
+                let _ = store.lend.holds.capture(key);
+            }
+            assert!(store.del(b"k", Nanos(1)), "deleted");
+            store.store_key()
+        };
+        ks.reserve_ns(NsId(17), 1024);
+        let after = ks.lend(Lent::Named(NsId(17))).expect("materialized").store_key();
+        assert_ne!(after, before, "a reserve re-mints the instance");
+    }
+
+    #[test]
+    fn a_reserve_of_a_store_the_table_does_not_name_re_mints_it() {
+        reserve_over(false);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a reserve strands a retained version")]
+    fn a_reserve_finds_no_retained_version_of_its_store() {
+        reserve_over(true);
     }
 
     /// A held retirement lowers its store's report as an inline free would,
