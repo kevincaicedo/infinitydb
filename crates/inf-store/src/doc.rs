@@ -1177,6 +1177,14 @@ impl CellStore {
         self.cfg.doc_max_path_matches
     }
 
+    /// Tests: the match cap lowered under stored documents, which a shipped
+    /// store cannot do (it has no setter, so a stored state fits the cap its
+    /// holders measure at step 1; ADR-0223 D15). It lowers and never raises.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn doc_max_path_matches_for_test(&mut self, max_matches: u32) {
+        self.cfg.doc_max_path_matches = self.cfg.doc_max_path_matches.min(max_matches);
+    }
+
     /// Namespace-resolved reply budget (ADR-0173 D1): one account for the
     /// whole RESP reply of a `JSON.*` command, `JSON.MGET` across cells
     /// included; a reply that would cross it answers the pinned

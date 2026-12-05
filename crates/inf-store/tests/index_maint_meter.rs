@@ -760,6 +760,32 @@ fn a_spent_removal_meter_sweeps_and_the_write_applies() {
     assert_eq!(&frozen[..], &parse(r#"{"h":[1]}"#)[..], "the write applied");
 }
 
+/// The same pre-image past a match cap lowered under it (a test-support
+/// setter; a shipped store has none): the holder's step 1 meets the cap, not
+/// its meter, and the rewrite is refused `EntryFlood`, nothing changed
+/// (ADR-0223 D14, D15). Only the meter's spend sweeps.
+#[test]
+fn a_pre_image_past_a_lowered_match_cap_is_refused() {
+    let mut ks = keyspace(&["$.h[*]".to_string()]);
+    let stored = parse(&format!(r#"{{"h":{}}}"#, array(600, "0")));
+    set_root(&mut ks, &stored);
+    let tree = entries(&ks, 1);
+    ks.db_mut(0).doc_max_path_matches_for_test(500);
+    let idoc = parse(r#"{"h":[1]}"#);
+    let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    let root = Some(("$", WriteClass::Keeps));
+    let answer = bracketed(&mut ks, root, |store| {
+        store.json_set(KEY, &document, Default::default(), NOW).map(drop)
+    });
+    let red = "a pre-image past the match cap was not refused";
+    assert_eq!(answer, Err(IdxMaintRefusal::EntryFlood), "{red}");
+    assert!(degraded(&ks, 1).is_empty(), "the refusal swept the participating set");
+    assert_eq!(ks.idx_counters_total().meter_removal_degraded, 0, "counted as a meter's spend");
+    assert_eq!(entries(&ks, 1), tree, "the tree changed");
+    let frozen = ks.db_mut(0).json_freeze(KEY, NOW).expect("a document").expect("live");
+    assert_eq!(&frozen[..], &stored[..], "the document changed");
+}
+
 /// B and the removal start lowered together, as both ship at the ceiling.
 const MEASURED_LAST: MaintLimits =
     MaintLimits { insert_entries_max: 1_024, removal_entries_max: 1_024, ..MaintLimits::SHIPPED };
