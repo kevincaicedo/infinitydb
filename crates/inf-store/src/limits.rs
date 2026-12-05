@@ -281,6 +281,14 @@ pub const HEAP_CHUNKS_MAX: u32 = 1 << 12;
 /// table. Crossing: the turn stops and the next turn frees the rest.
 pub const REPLY_RELEASES_PER_TURN: usize = 1_024;
 
+/// The retained account's cap a cell, at least: versions retired while a
+/// read hold named them, Held or Queued (ADR-0212 D9). The cell's cap is
+/// the larger of this and one maximum document reply. Owner: the cell's
+/// hold table. Crossing: the step that passes it frees the oldest Queued
+/// version, else revokes the least fresh Held one, until it fits; no
+/// writer waits and nothing is refused.
+pub const REPLY_RETAINED_BYTES_MAX: u64 = 128 * 1024 * 1024;
+
 /// The least charge of a version in the retained account,
 /// ⌈`MAX_VAL_LEN` ÷ `REPLY_RELEASES_PER_TURN`⌉ (ADR-0212 A1.1): a version is
 /// charged the bytes its free would release and at least this, so a

@@ -40,10 +40,10 @@ mod lifecycle;
 mod scan;
 
 pub use holds::{
-    Answer, ArenaKind, CellHolds, CellLend, HeldMark, HoldId, Lent, OtherArenas, StoreMut, Unheld,
-    VersionKey,
+    Answer, ArenaKind, CellHolds, CellLend, HeldMark, HoldId, HoldOwner, Lent, OtherArenas, Pulled,
+    StepWork, StoreMut, TurnWork, Unheld, VersionKey,
 };
-pub(crate) use holds::{CellStores, HeldArena, NamedStore, StoreKey};
+pub(crate) use holds::{CellStores, HeldArena, NamedStore, Own, StoreKey};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 

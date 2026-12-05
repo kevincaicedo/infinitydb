@@ -2041,6 +2041,26 @@ ordered_rows=(
   # probes the listing; the store-tier test sees a listing it must not read. Its cost is read
   # on the shipped node apart, on a quiet box.
   "inf_canary_reply_answer_probes_always crate-test inf-store lib an_answer_with_no_hold_in_the_cell_reads_no_listing"
+  # The retained cap's order is the cell's, over every store (ADR-0212 D9, A1.2; ADR-0224 D1).
+  # Planted, a victim in another store is left for that store's next step, and the step ends
+  # with the account over its cap.
+  "inf_canary_reply_cap_other_store_later crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap at most its cap"
+  # Planted, the cap reads the lent store's versions alone: a Queued version in another store
+  # waits while the step revokes its own Held one.
+  "inf_canary_reply_cap_own_store_only crate-test inf-store lib the_cap_frees_the_oldest_queued_version_in_another_store_first the Queued version freed"
+  # The cap frees the oldest Queued version before it revokes a Held one (ADR-0212 A1.2).
+  # Planted, it skips the queue and revokes a Held version while a Queued one waits.
+  "inf_canary_reply_cap_skips_queued crate-test inf-store lib the_cap_frees_the_oldest_queued_version_in_another_store_first the Queued version freed"
+  # A version is charged at least the least charge (ADR-0212 A1.1), so a retiring step frees at
+  # most its charge over it in versions. Planted, a version is charged its bytes, and one step
+  # keeps more versions than the cap over the least charge, and frees past its bound.
+  "inf_canary_reply_charge_below_floor crate-test inf-store lib a_retiring_step_frees_at_most_its_charge_over_the_least_charge over the least charge"
+  # A revocation visits no holder: a writer's step returns no hold (ADR-0212 A1.4). Planted, it
+  # returns the revoked version's holds in the writer's step.
+  "inf_canary_reply_eager_revoke crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap returns no hold"
+  # A victim's named store is found by its id (ADR-0212 D9). Planted, it is taken by its
+  # position, the free lands in another store, and the instance assert fires.
+  "inf_canary_reply_victim_store_by_position crate-test inf-store lib a_victim_in_a_named_store_is_found_by_its_id another store instance"
   # ADR-0139 D5: a refused admit gives back every chunk its trees took.
   # Planted, a close keeps what it took, and the refused write leaves chunks.
   "inf_canary_reserve_kept crate-test inf-store test:index_maint_storm reservation_refusal_is_typed_and_mutates_nothing chunks kept"

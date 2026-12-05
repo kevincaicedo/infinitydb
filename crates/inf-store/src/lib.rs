@@ -123,10 +123,10 @@ pub use router::SlotRouter;
 pub use store::ExpiryAudit;
 pub use store::{
     Answer, ArenaKind, CellHolds, CellLend, CellStore, CheckpointImage, CopyResult, DiskFullCause,
-    Encoding, ExpireCond, ExpiryBudget, ExpiryStats, HeldMark, HoldId, Lent, LogFullImage,
-    MemoryReport, OpError, OtherArenas, PostImage, SetCond, SetExpire, SetOptions, SetOutcome,
-    StoreConfig, StoreMut, StoreStats, SweepState, SweepStop, Ttl, TtlUpdate, Unheld, VersionKey,
-    WheelNodesMax, WheelNodesMaxError,
+    Encoding, ExpireCond, ExpiryBudget, ExpiryStats, HeldMark, HoldId, HoldOwner, Lent,
+    LogFullImage, MemoryReport, OpError, OtherArenas, PostImage, Pulled, SetCond, SetExpire,
+    SetOptions, SetOutcome, StepWork, StoreConfig, StoreMut, StoreStats, SweepState, SweepStop,
+    Ttl, TtlUpdate, TurnWork, Unheld, VersionKey, WheelNodesMax, WheelNodesMaxError,
 };
 pub use tiered::compact::{CompactionApplied, CompactionConfig, CompactionWork};
 pub use tiered::promote::PromotionCounters;

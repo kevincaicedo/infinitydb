@@ -34,7 +34,9 @@ use super::{CellStore, RecordIndex, StoreConfig, StoreStats};
 use crate::doc::{DocPayload, DocStore};
 use crate::evict::EvictState;
 use crate::instance::InstanceId;
-use crate::limits::REPLY_RETAINED_CHARGE_BYTES_MIN;
+use crate::limits::{
+    REPLY_RELEASES_PER_TURN, REPLY_RETAINED_BYTES_MAX, REPLY_RETAINED_CHARGE_BYTES_MIN,
+};
 
 /// The store a lend borrows (ADR-0224 D1), and a version's store in its
 /// cell's hold table.
@@ -44,6 +46,9 @@ pub enum Lent {
     Db(usize),
     /// The named namespace whose id this is.
     Named(NsId),
+    /// No store: the cell's stores are all others (a MAINTAIN turn). No
+    /// version is of this store.
+    Cell,
 }
 
 /// Which arena of a store holds a version's body.
@@ -290,15 +295,17 @@ enum Body {
 enum EntryState {
     /// Still its key's version; a reader holds it.
     Live,
-    /// Retired while a reader held it: kept and charged.
+    /// Retired while a reader held it: kept, charged, in the Held order.
     Held,
-    /// Retired, and its last hold returned: kept and charged, freed oldest
-    /// first.
+    /// Retired, and its last hold returned: kept, charged, in the queue.
     Queued,
-    /// Its bytes left with its store's arena while a hold still names it;
-    /// the entry leaves with its last hold.
+    /// Its bytes are freed (revoked, or gone with its store's arena) while
+    /// a hold still names it; the entry leaves with its last hold.
     Gone,
 }
+
+/// No entry: the end of a thread.
+const NIL: u32 = u32::MAX;
 
 #[derive(Debug)]
 struct Entry {
@@ -308,36 +315,227 @@ struct Entry {
     /// Set at a held retirement.
     body: Option<Body>,
     charge_bytes: u64,
+    /// Held: the injected clock of the latest pull by a stream that holds
+    /// it; a tie is broken by `retire_seq` (ADR-0212 A1.2).
+    fresh_ms: u64,
+    retire_seq: u64,
+    /// The stream that captured it last, its holds on it, and its latest
+    /// pull: a held retirement's freshness while it still holds it.
+    capturer: HoldOwner,
+    capturer_holds: u32,
+    capturer_pull_ms: u64,
+    /// Neighbours in the Held order or the queue, the one its state
+    /// threads.
+    prev: u32,
+    next: u32,
 }
 
-/// A read hold on one version: the handle a reader keeps across steps,
-/// never an address.
+impl Entry {
+    fn order(&self) -> (u64, u64) {
+        (self.fresh_ms, self.retire_seq)
+    }
+}
+
+/// A slot of the entry table: a hold names its index and generation, so a
+/// handle to a vacated slot is stale. A slot is vacated only when no hold
+/// names it, so its generation wraps with no holder of an old handle.
+#[derive(Debug, Default)]
+struct Slot {
+    generation: u32,
+    entry: Option<Entry>,
+}
+
+fn entry(slots: &[Slot], at: u32) -> &Entry {
+    slots[at as usize].entry.as_ref().expect("a thread or a hold names a live entry")
+}
+
+fn entry_mut(slots: &mut [Slot], at: u32) -> &mut Entry {
+    slots[at as usize].entry.as_mut().expect("a thread or a hold names a live entry")
+}
+
+/// An order threaded through the entries: the Held order, least fresh
+/// first, or the queue, oldest first. An entry is in at most one.
+#[derive(Clone, Copy, Debug)]
+struct Thread {
+    head: u32,
+    tail: u32,
+    len: u32,
+}
+
+impl Default for Thread {
+    fn default() -> Self {
+        Thread { head: NIL, tail: NIL, len: 0 }
+    }
+}
+
+impl Thread {
+    /// Threads `at` after `after` (`NIL`: at the head).
+    fn insert_after(&mut self, slots: &mut [Slot], after: u32, at: u32) {
+        let next = if after == NIL { self.head } else { entry(slots, after).next };
+        {
+            let it = entry_mut(slots, at);
+            debug_assert!(it.prev == NIL && it.next == NIL, "an entry is in one thread");
+            it.prev = after;
+            it.next = next;
+        }
+        if after == NIL {
+            self.head = at;
+        } else {
+            entry_mut(slots, after).next = at;
+        }
+        if next == NIL {
+            self.tail = at;
+        } else {
+            entry_mut(slots, next).prev = at;
+        }
+        self.len += 1;
+    }
+
+    fn push_back(&mut self, slots: &mut [Slot], at: u32) {
+        self.insert_after(slots, self.tail, at);
+    }
+
+    /// Threads `at` by its (freshness, retirement) order: from the tail,
+    /// since a stamp is the newest clock and a retirement the newest
+    /// sequence.
+    fn insert_ordered(&mut self, slots: &mut [Slot], at: u32) {
+        let order = entry(slots, at).order();
+        let mut after = self.tail;
+        while after != NIL && entry(slots, after).order() > order {
+            after = entry(slots, after).prev;
+        }
+        self.insert_after(slots, after, at);
+    }
+
+    fn unlink(&mut self, slots: &mut [Slot], at: u32) {
+        let (prev, next) = {
+            let it = entry_mut(slots, at);
+            let ends = (it.prev, it.next);
+            it.prev = NIL;
+            it.next = NIL;
+            ends
+        };
+        if prev == NIL {
+            self.head = next;
+        } else {
+            entry_mut(slots, prev).next = next;
+        }
+        if next == NIL {
+            self.tail = prev;
+        } else {
+            entry_mut(slots, next).prev = prev;
+        }
+        self.len -= 1;
+    }
+
+    /// The first entry from the head that `keep` accepts.
+    fn first(&self, slots: &[Slot], keep: impl Fn(&Entry) -> bool) -> Option<u32> {
+        let mut at = self.head;
+        while at != NIL {
+            let it = entry(slots, at);
+            if keep(it) {
+                return Some(at);
+            }
+            at = it.next;
+        }
+        None
+    }
+}
+
+/// A read stream's key in its cell's hold table, the plane's: the store
+/// sees no stream (ADR-0212 D9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoldOwner(pub u64);
+
+/// A read hold on one version: the entry's handle and its owner's key, the
+/// one thing a reader keeps across steps, never an address. Not `Copy`: a
+/// hold returns once.
 #[derive(Debug, PartialEq, Eq)]
-pub struct HoldId(u32);
+pub struct HoldId {
+    entry: u32,
+    generation: u32,
+    owner: HoldOwner,
+}
+
+/// What a stream's own step reads of its holds (ADR-0212 A1.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pulled {
+    /// Every source is its own: each Held one is stamped with this pull.
+    Sources,
+    /// A source was taken (revoked, flushed or dropped): the stream returns
+    /// its holds and answers `Released`.
+    Released,
+}
+
+/// One retiring step's work (ADR-0212 A1.4): the versions its cap rule
+/// freed, at most ⌈its charge ÷ the least charge⌉, and the holds it
+/// returned, none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepWork {
+    pub charge_bytes: u64,
+    pub versions_freed: u32,
+    pub holds_returned: u32,
+}
+
+/// One MAINTAIN turn's release (ADR-0212 D9): at least one Queued version,
+/// then until `REPLY_RELEASES_PER_TURN` versions or one maximum value's
+/// bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TurnWork {
+    pub versions_freed: u32,
+    pub bytes_freed: u64,
+}
 
 /// The cell's hold table (ADR-0212 D9 with A1), owned by the keyspace and
 /// lent with every store.
 ///
-/// The table is the steel thread's: its entries, listing and queue are
-/// growable vectors that only a hold grows, and no production step takes a
-/// hold yet. The capped table, the Held order and the cap rule replace them
-/// before a stream captures.
-#[derive(Debug, Default)]
+/// A retained version is charged at least the least charge and the cap
+/// rule holds the account to its cap at every step's end, so the Held and
+/// Queued entries are at most the cap over the least charge, plus the one
+/// a step is retiring; a listed entry has a hold, so the rest are at most
+/// the holds open.
+#[derive(Debug)]
 pub struct CellHolds {
     /// Read holds open in the cell: zero is `answer`'s fast path.
     holds_live: u32,
-    entries: Vec<Option<Entry>>,
+    slots: Vec<Slot>,
     vacant: Vec<u32>,
     /// The versions a hold names that are still their key's, in key order:
     /// `answer`'s probe.
     listed: Vec<(KeyOrder, u32)>,
-    /// Queued entries, oldest first.
-    queue: Vec<u32>,
-    /// The retained account, bytes charged (ADR-0212 A1.1).
+    held: Thread,
+    queue: Thread,
+    /// The retained account, bytes charged (ADR-0212 A1.1), and its cap,
+    /// `REPLY_RETAINED_BYTES_MAX`: one maximum reply, at least 128 MiB.
     retained_charge_bytes: u64,
+    retained_cap_bytes: u64,
+    /// The injected clock, the latest a capture or a pull passed in.
+    now_ms: u64,
+    next_retire: u64,
+    /// The last retiring step's work (FM2's counter).
+    last_retirement: StepWork,
 }
 
 impl CellHolds {
+    /// An empty table whose cap is one maximum reply of `cfg`, and at least
+    /// 128 MiB (ADR-0212 D9).
+    pub(crate) fn new(cfg: &StoreConfig) -> CellHolds {
+        let reply = u64::try_from(cfg.doc_max_reply_bytes).unwrap_or(u64::MAX);
+        CellHolds {
+            holds_live: 0,
+            slots: Vec::new(),
+            vacant: Vec::new(),
+            listed: Vec::new(),
+            held: Thread::default(),
+            queue: Thread::default(),
+            retained_charge_bytes: 0,
+            retained_cap_bytes: REPLY_RETAINED_BYTES_MAX.max(reply),
+            now_ms: 0,
+            next_retire: 0,
+            last_retirement: StepWork::default(),
+        }
+    }
+
     /// The answer for a step about to free, move or edit `key`'s body:
     /// while the cell holds no read hold, one load and one branch.
     #[inline]
@@ -364,77 +562,160 @@ impl CellHolds {
         self.retained_charge_bytes
     }
 
+    /// The retained account's cap, the cell's.
+    #[must_use]
+    pub fn retained_cap_bytes(&self) -> u64 {
+        self.retained_cap_bytes
+    }
+
     /// Read holds open in the cell.
     #[must_use]
     pub fn holds_live(&self) -> u32 {
         self.holds_live
     }
 
-    /// Takes a read hold on `key`, the live version of its key.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn capture(&mut self, key: VersionKey) -> HoldId {
-        let entry = match self.listed.binary_search_by_key(&key.order(), |(order, _)| *order) {
-            Ok(at) => self.listed[at].1,
-            Err(at) => {
-                let fresh =
-                    Entry { key, holds: 0, state: EntryState::Live, body: None, charge_bytes: 0 };
-                let entry = self.occupy(fresh);
-                self.listed.insert(at, (key.order(), entry));
-                entry
+    /// Versions Held and Queued.
+    #[must_use]
+    pub fn retained_versions(&self) -> (u32, u32) {
+        (self.held.len, self.queue.len)
+    }
+
+    /// The last retiring step's work.
+    #[must_use]
+    pub fn last_retirement(&self) -> StepWork {
+        self.last_retirement
+    }
+
+    /// The most versions one retiring step may free (ADR-0212 A1.4).
+    #[must_use]
+    pub fn step_frees_max(charge_bytes: u64) -> u64 {
+        charge_bytes.div_ceil(REPLY_RETAINED_CHARGE_BYTES_MIN)
+    }
+
+    /// Takes a read hold on `key`, the live version of its key, for
+    /// `owner`, whose latest pull (its `StreamReady` if none) is
+    /// `last_pull_ms`.
+    pub fn capture(&mut self, owner: HoldOwner, key: VersionKey, last_pull_ms: u64) -> HoldId {
+        self.now_ms = self.now_ms.max(last_pull_ms);
+        let at = match self.listed.binary_search_by_key(&key.order(), |(order, _)| *order) {
+            Ok(found) => self.listed[found].1,
+            Err(found) => {
+                let at = self.occupy(key, owner);
+                self.listed.insert(found, (key.order(), at));
+                at
             }
         };
-        self.entry_mut(entry).holds += 1;
+        let it = entry_mut(&mut self.slots, at);
+        debug_assert_eq!(it.state, EntryState::Live, "a capture names a live version");
+        if it.capturer != owner {
+            it.capturer = owner;
+            it.capturer_holds = 0;
+        }
+        it.capturer_holds += 1;
+        it.capturer_pull_ms = last_pull_ms;
+        it.holds += 1;
         self.holds_live += 1;
-        HoldId(entry)
+        HoldId { entry: at, generation: self.slots[at as usize].generation, owner }
+    }
+
+    /// A stream's own step (ADR-0212 A1.4): it reads every hold's entry,
+    /// ends `Released` on a lost source, and otherwise stamps each Held
+    /// version it holds with this pull.
+    pub fn pull(&mut self, owner: HoldOwner, holds: &[HoldId], now_ms: u64) -> Pulled {
+        self.now_ms = self.now_ms.max(now_ms);
+        for hold in holds {
+            debug_assert_eq!(hold.owner, owner, "a stream reads its own holds");
+            if self.slots[hold.entry as usize].generation != hold.generation
+                || entry(&self.slots, hold.entry).state == EntryState::Gone
+            {
+                return Pulled::Released;
+            }
+        }
+        for hold in holds {
+            let at = hold.entry;
+            let it = entry_mut(&mut self.slots, at);
+            match it.state {
+                EntryState::Held => {
+                    it.fresh_ms = now_ms;
+                    self.held.unlink(&mut self.slots, at);
+                    self.held.insert_ordered(&mut self.slots, at);
+                }
+                EntryState::Live if it.capturer == owner => it.capturer_pull_ms = now_ms,
+                EntryState::Live | EntryState::Queued | EntryState::Gone => {}
+            }
+        }
+        Pulled::Sources
     }
 
     /// Returns a read hold: a Held version left with none becomes Queued, a
-    /// gone one's entry leaves.
-    #[cfg(any(test, feature = "test-support"))]
+    /// gone one's entry leaves, a live one leaves the listing.
     pub fn return_hold(&mut self, hold: HoldId) {
-        let HoldId(entry) = hold;
-        let left = {
-            let it = self.entry_mut(entry);
+        let HoldId { entry: at, generation, owner } = hold;
+        if self.slots[at as usize].generation != generation {
+            // A hold the table already returned (a revocation that returned
+            // its holds): nothing settles twice.
+            return;
+        }
+        let (left, state) = {
+            let it = entry_mut(&mut self.slots, at);
             it.holds -= 1;
-            it.holds
+            if it.capturer == owner {
+                it.capturer_holds = it.capturer_holds.saturating_sub(1);
+            }
+            (it.holds, it.state)
         };
         self.holds_live -= 1;
         if left > 0 {
             return;
         }
-        match self.entry_mut(entry).state {
+        match state {
             EntryState::Live => {
-                let key = self.entry_mut(entry).key;
+                let key = entry(&self.slots, at).key;
                 self.unlist(key);
-                self.vacate(entry);
+                self.vacate(at);
             }
             EntryState::Held => {
-                self.entry_mut(entry).state = EntryState::Queued;
-                self.queue.push(entry);
+                self.held.unlink(&mut self.slots, at);
+                entry_mut(&mut self.slots, at).state = EntryState::Queued;
+                self.queue.push_back(&mut self.slots, at);
             }
-            EntryState::Gone => self.vacate(entry),
+            EntryState::Gone => self.vacate(at),
             EntryState::Queued => debug_assert!(false, "a Queued version has no hold"),
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    fn occupy(&mut self, entry: Entry) -> u32 {
+    fn occupy(&mut self, key: VersionKey, capturer: HoldOwner) -> u32 {
+        let fresh = Entry {
+            key,
+            holds: 0,
+            state: EntryState::Live,
+            body: None,
+            charge_bytes: 0,
+            fresh_ms: 0,
+            retire_seq: 0,
+            capturer,
+            capturer_holds: 0,
+            capturer_pull_ms: 0,
+            prev: NIL,
+            next: NIL,
+        };
         if let Some(at) = self.vacant.pop() {
-            self.entries[at as usize] = Some(entry);
+            self.slots[at as usize].entry = Some(fresh);
             return at;
         }
-        let at = u32::try_from(self.entries.len()).expect("hold entries fit in u32");
-        self.entries.push(Some(entry));
+        let at = u32::try_from(self.slots.len()).expect("hold entries fit in u32");
+        debug_assert!(at < NIL, "the thread end is no entry");
+        self.slots.push(Slot { generation: 0, entry: Some(fresh) });
         at
     }
 
-    fn vacate(&mut self, entry: u32) {
-        self.entries[entry as usize] = None;
-        self.vacant.push(entry);
-    }
-
-    fn entry_mut(&mut self, entry: u32) -> &mut Entry {
-        self.entries[entry as usize].as_mut().expect("a hold names a live entry")
+    /// Frees a slot no hold names: its generation moves, so a handle to it
+    /// is stale.
+    fn vacate(&mut self, at: u32) {
+        let slot = &mut self.slots[at as usize];
+        slot.entry = None;
+        slot.generation = slot.generation.wrapping_add(1);
+        self.vacant.push(at);
     }
 
     fn unlist(&mut self, key: VersionKey) {
@@ -443,21 +724,100 @@ impl CellHolds {
         }
     }
 
-    /// A held retirement: the entry leaves the listing, is kept and charged
-    /// at least the least charge (ADR-0212 A1.1).
-    fn retire_held(&mut self, mark: HeldMark, body: Body, bytes: u64) {
-        let charge = bytes.max(REPLY_RETAINED_CHARGE_BYTES_MIN);
+    /// A version's charge: the bytes its free releases, at least the least
+    /// charge (ADR-0212 A1.1).
+    fn charge(bytes: u64) -> u64 {
+        // The plant: a version charged its bytes alone, so the queue holds
+        // more versions than the cap over the least charge, and one
+        // retiring step frees past its bound.
+        if cfg!(inf_canary_reply_charge_below_floor) {
+            return bytes;
+        }
+        bytes.max(REPLY_RETAINED_CHARGE_BYTES_MIN)
+    }
+
+    /// A held retirement: the entry leaves the listing, is charged, and
+    /// joins the Held order at its capturer's latest pull while that stream
+    /// still holds it, else at the retirement (ADR-0212 A1.2).
+    fn retire_held(&mut self, mark: HeldMark, body: Body, bytes: u64) -> u64 {
+        let charge = Self::charge(bytes);
+        let (seq, now) = (self.next_retire, self.now_ms);
+        self.next_retire += 1;
         let key = {
-            let entry = self.entry_mut(mark.entry);
-            debug_assert_eq!(entry.state, EntryState::Live);
-            entry.state = EntryState::Held;
-            entry.body = Some(body);
-            entry.charge_bytes = charge;
-            entry.key
+            let it = entry_mut(&mut self.slots, mark.entry);
+            debug_assert_eq!(it.state, EntryState::Live);
+            it.state = EntryState::Held;
+            it.body = Some(body);
+            it.charge_bytes = charge;
+            it.retire_seq = seq;
+            it.fresh_ms = if it.capturer_holds > 0 { it.capturer_pull_ms } else { now };
+            it.key
         };
         self.unlist(key);
+        self.held.insert_ordered(&mut self.slots, mark.entry);
         self.retained_charge_bytes += charge;
+        let versions = u64::from(self.held.len) + u64::from(self.queue.len);
+        debug_assert!(
+            versions <= self.retained_cap_bytes / REPLY_RETAINED_CHARGE_BYTES_MIN + 1,
+            "retained versions past the cap over the least charge",
+        );
+        charge
     }
+
+    /// The cap rule's next victim (ADR-0212 A1.2): the cell's oldest Queued
+    /// version, else its least fresh Held one, whichever store holds it.
+    fn cap_victim(&self, lent: Lent) -> Option<u32> {
+        // The plant: the order read over the lent store's versions alone.
+        let own_only = cfg!(inf_canary_reply_cap_own_store_only);
+        let in_order = |it: &Entry| !own_only || it.key.store == lent;
+        // The plant: the queue skipped, so a Held version is revoked while
+        // a Queued one waits.
+        if !cfg!(inf_canary_reply_cap_skips_queued)
+            && let Some(at) = self.queue.first(&self.slots, in_order)
+        {
+            return Some(at);
+        }
+        self.held.first(&self.slots, in_order)
+    }
+
+    /// Takes a retained version's bytes back: a Queued entry leaves; a Held
+    /// one is revoked, Gone until its last hold returns, its holders
+    /// visited by no one (ADR-0212 A1.2). Returns the key, the body to free
+    /// where it lies, its bytes and the holds returned.
+    fn take_retained(&mut self, at: u32) -> (VersionKey, Body, u32) {
+        let state = entry(&self.slots, at).state;
+        match state {
+            EntryState::Queued => self.queue.unlink(&mut self.slots, at),
+            EntryState::Held => self.held.unlink(&mut self.slots, at),
+            EntryState::Live | EntryState::Gone => debug_assert!(false, "only a retained one"),
+        }
+        let (key, body, charge, holds) = {
+            let it = entry_mut(&mut self.slots, at);
+            it.state = EntryState::Gone;
+            let body = it.body.take().expect("a retained version keeps its body");
+            (it.key, body, it.charge_bytes, it.holds)
+        };
+        self.retained_charge_bytes -= charge;
+        let mut returned = 0;
+        if holds == 0 {
+            self.vacate(at);
+        } else if cfg!(inf_canary_reply_eager_revoke) {
+            // The plant: a revocation that returns its holders' holds in
+            // the writer's step.
+            self.holds_live -= holds;
+            returned = holds;
+            self.vacate(at);
+        }
+        (key, body, returned)
+    }
+}
+
+/// The lent store's two arenas and its identity: where a version of the
+/// lent store is freed.
+pub(crate) struct Own<'a> {
+    pub(crate) records: &'a mut HeldArena,
+    pub(crate) docs: &'a mut DocStore,
+    pub(crate) key: StoreKey,
 }
 
 /// The cell's stores other than the lent one, split around it. Reachable
@@ -483,10 +843,16 @@ impl OtherArenas<'_> {
                 };
                 found?.as_deref_mut()
             }
+            // The plant: a named store taken by its position, not found by
+            // its id.
+            Lent::Named(_) if cfg!(inf_canary_reply_victim_store_by_position) => {
+                self.named.iter_mut().find_map(|side| Some(side.first_mut()?.store.as_mut()))
+            }
             Lent::Named(id) => self.named.iter_mut().find_map(|side| {
                 let at = side.binary_search_by_key(&id.0, |entry| entry.id.0).ok()?;
                 Some(side[at].store.as_mut())
             }),
+            Lent::Cell => None,
         }
     }
 }
@@ -505,6 +871,11 @@ impl CellLend<'_> {
         self.holds
     }
 
+    /// The cell's hold table, for a stream's capture, pull and return.
+    pub fn holds_mut(&mut self) -> &mut CellHolds {
+        self.holds
+    }
+
     /// How many of the cell's stores other than the lent one are
     /// materialized: the stores a retained free may reach.
     #[must_use]
@@ -515,14 +886,20 @@ impl CellLend<'_> {
 
     /// Whether the hold table names a version of the lent store.
     pub(crate) fn names_lent_store(&self) -> bool {
-        self.holds.entries.iter().flatten().any(|entry| entry.key.store == self.lent)
+        let lent = self.lent;
+        self.holds
+            .slots
+            .iter()
+            .filter_map(|slot| slot.entry.as_ref())
+            .any(|it| it.key.store == lent)
     }
 
     /// Retires a record extent (ADR-0212 D9): unheld, freed inline; held,
-    /// kept at its address, charged, and out of its store's report.
+    /// kept at its address, charged, out of its store's report, and the cap
+    /// rule runs.
     pub(crate) fn retire_record(
         &mut self,
-        records: &mut HeldArena,
+        own: &mut Own<'_>,
         (addr, len): (ArenaAddr, usize),
         answer: Answer,
     ) {
@@ -533,12 +910,13 @@ impl CellLend<'_> {
                     addr.to_raw(),
                     "the answer names another version"
                 );
-                records.free(unheld, len);
+                own.records.free(unheld, len);
             }
             Answer::Held(mark) => {
-                records.retained.live_bytes += len as u64;
-                records.retained.allocs += 1;
-                self.holds.retire_held(mark, Body::Record { addr, len }, len as u64);
+                own.records.retained.live_bytes += len as u64;
+                own.records.retained.allocs += 1;
+                let charge = self.holds.retire_held(mark, Body::Record { addr, len }, len as u64);
+                self.after_held_retirement(own, charge);
             }
         }
     }
@@ -546,54 +924,91 @@ impl CellLend<'_> {
     /// Retires a document payload: a blob or a tree takes the answer for
     /// its key; an inline body lies in its record, retired with it, so only
     /// the domain's counters move.
-    pub(crate) fn retire_payload(
-        &mut self,
-        docs: &mut DocStore,
-        store: StoreKey,
-        payload: DocPayload,
-    ) {
+    pub(crate) fn retire_payload(&mut self, own: &mut Own<'_>, payload: DocPayload) {
         let Some(addr) = payload_key(payload) else {
-            docs.release_logical(payload);
+            own.docs.release_logical(payload);
             return;
         };
-        match self.holds.answer(store.version(ArenaKind::Doc, addr)) {
-            Answer::Unheld(unheld) => docs.release(payload, unheld),
+        match self.holds.answer(own.key.version(ArenaKind::Doc, addr)) {
+            Answer::Unheld(unheld) => own.docs.release(payload, unheld),
             Answer::Held(mark) => {
-                let bytes = docs.retain(payload);
-                self.holds.retire_held(mark, Body::Doc(payload), bytes);
+                let bytes = own.docs.retain(payload);
+                let charge = self.holds.retire_held(mark, Body::Doc(payload), bytes);
+                self.after_held_retirement(own, charge);
             }
         }
     }
 
-    /// Frees the oldest Queued version where it lies, in `own` or another
-    /// store of the cell; `false` when none is Queued.
-    pub(crate) fn free_queued_oldest(&mut self, own: &mut CellStore) -> bool {
-        if self.holds.queue.is_empty() {
-            return false;
+    /// A held retirement's cap rule, in its step (ADR-0212 D9, A1.2): while
+    /// the account is over its cap, the cell's oldest Queued version is
+    /// freed, else its least fresh Held one revoked, each where it lies. So
+    /// a multi-key step passes the cap by at most the version it retires,
+    /// and ends each key at or under it.
+    fn after_held_retirement(&mut self, own: &mut Own<'_>, charge_bytes: u64) {
+        let mut work = StepWork { charge_bytes, ..StepWork::default() };
+        while self.holds.retained_charge_bytes > self.holds.retained_cap_bytes {
+            let Some(at) = self.holds.cap_victim(self.lent) else {
+                debug_assert!(false, "an account over its cap has a victim");
+                break;
+            };
+            let store = entry(&self.holds.slots, at).key.store;
+            // The plant: a victim in another store left for that store's
+            // next step, so the account ends this step over its cap.
+            if cfg!(inf_canary_reply_cap_other_store_later) && store != self.lent {
+                break;
+            }
+            let (key, body, returned) = self.holds.take_retained(at);
+            self.free_where_it_lies(Some(&mut *own), key, body);
+            work.versions_freed += 1;
+            work.holds_returned += returned;
         }
-        let entry = self.holds.queue.remove(0);
-        let (key, body, charge) = {
-            let it = self.holds.entry_mut(entry);
-            debug_assert_eq!(it.state, EntryState::Queued);
-            (it.key, it.body.take().expect("a Queued version keeps its body"), it.charge_bytes)
-        };
-        let lent = self.lent;
-        let store = if key.store == lent {
-            own
-        } else {
-            self.others.find(key.store).expect("a retained version's store is materialized")
-        };
-        // A release assert: a free in another instance frees another
-        // version's bytes.
+        debug_assert!(
+            self.holds.retained_charge_bytes <= self.holds.retained_cap_bytes,
+            "a retiring step ends with the retained account at most its cap",
+        );
+        self.holds.last_retirement = work;
+    }
+
+    /// A MAINTAIN turn (ADR-0212 D9): Queued versions freed oldest first,
+    /// each where it lies, at least one, then until
+    /// `REPLY_RELEASES_PER_TURN` versions or one maximum value's bytes.
+    pub(crate) fn release_turn(&mut self) -> TurnWork {
+        let mut work = TurnWork::default();
+        while self.holds.queue.head != NIL {
+            let versions = u64::from(work.versions_freed);
+            if versions > 0
+                && (versions >= REPLY_RELEASES_PER_TURN as u64
+                    || work.bytes_freed >= crate::record::MAX_VAL_LEN as u64)
+            {
+                break;
+            }
+            let at = self.holds.queue.head;
+            let bytes = body_bytes(entry(&self.holds.slots, at));
+            let (key, body, _) = self.holds.take_retained(at);
+            self.free_where_it_lies(None, key, body);
+            work.versions_freed += 1;
+            work.bytes_freed += bytes;
+        }
+        work
+    }
+
+    /// The retained free of `body` where it lies: in the lent store, or in
+    /// the other store its key names, found by id. Its instance is asserted
+    /// there (a free in another instance frees another version's bytes),
+    /// and it moves no store's report (ADR-0212 OD-13).
+    fn free_where_it_lies(&mut self, own: Option<&mut Own<'_>>, key: VersionKey, body: Body) {
+        if let Some(own) = own.filter(|own| own.key.store == key.store) {
+            assert_eq!(own.key.instance, key.instance, "a retained free in another store instance");
+            free_body(own.records, own.docs, body);
+            return;
+        }
+        let store =
+            self.others.find(key.store).expect("a retained version's store is materialized");
         assert_eq!(store.instance(), key.instance, "a retained free in another store instance");
-        // The retained free moves no store's report: the bytes left it at
-        // their retirement (ADR-0212 OD-13).
         let used = store.used_bytes();
-        free_body(store, body);
+        let CellStore { arena, docs, .. } = &mut *store;
+        free_body(arena, docs, body);
         debug_assert_eq!(store.used_bytes(), used, "a retained free moved its store's report");
-        self.holds.retained_charge_bytes -= charge;
-        self.holds.vacate(entry);
-        true
     }
 
     /// Unlinks and uncharges every entry of the lent store before its
@@ -603,24 +1018,27 @@ impl CellLend<'_> {
         let instance = store.instance();
         let lent = self.lent;
         let holds = &mut *self.holds;
-        holds.queue.retain(|entry| {
-            holds.entries[*entry as usize].as_ref().is_some_and(|it| it.key.store != lent)
-        });
         holds.listed.retain(|(order, _)| order.0 != lent);
-        for at in 0..holds.entries.len() {
-            let Some(entry) = holds.entries[at].as_mut() else { continue };
-            if entry.key.store != lent || entry.state == EntryState::Gone {
+        for at in 0..holds.slots.len() {
+            let at = u32::try_from(at).expect("hold entries fit in u32");
+            let Some(it) = holds.slots[at as usize].entry.as_ref() else { continue };
+            if it.key.store != lent || it.state == EntryState::Gone {
                 continue;
             }
-            debug_assert_eq!(entry.key.instance, instance, "a store keeps one instance's entries");
-            if let Some(body) = entry.body.take() {
-                unretain(store, body);
-                holds.retained_charge_bytes -= entry.charge_bytes;
+            debug_assert_eq!(it.key.instance, instance, "a store keeps one instance's entries");
+            match it.state {
+                EntryState::Held => holds.held.unlink(&mut holds.slots, at),
+                EntryState::Queued => holds.queue.unlink(&mut holds.slots, at),
+                EntryState::Live | EntryState::Gone => {}
             }
-            entry.state = EntryState::Gone;
-            if entry.holds == 0 {
-                holds.entries[at] = None;
-                holds.vacant.push(u32::try_from(at).expect("hold entries fit in u32"));
+            let it = entry_mut(&mut holds.slots, at);
+            if let Some(body) = it.body.take() {
+                unretain(store, body);
+                holds.retained_charge_bytes -= it.charge_bytes;
+            }
+            it.state = EntryState::Gone;
+            if it.holds == 0 {
+                holds.vacate(at);
             }
         }
     }
@@ -638,6 +1056,15 @@ impl CellLend<'_> {
     pub(crate) fn drop_store(&mut self, mut store: Box<CellStore>) {
         self.unlink_store(&mut store);
         drop(store);
+    }
+}
+
+/// A retained version's bytes, as its free releases them.
+fn body_bytes(it: &Entry) -> u64 {
+    match it.body {
+        Some(Body::Record { len, .. }) => len as u64,
+        Some(Body::Doc(payload)) => payload_bytes(payload),
+        None => 0,
     }
 }
 
@@ -688,10 +1115,23 @@ fn payload_key(payload: DocPayload) -> Option<u64> {
 }
 
 /// The retained free of a body where it lies.
-fn free_body(store: &mut CellStore, body: Body) {
+fn free_body(records: &mut HeldArena, docs: &mut DocStore, body: Body) {
     match body {
-        Body::Record { addr, len } => store.arena.free_retained(addr, len),
-        Body::Doc(payload) => store.docs.free_retained(payload),
+        Body::Record { addr, len } => records.free_retained(addr, len),
+        Body::Doc(payload) => docs.free_retained(payload),
+    }
+}
+
+/// A blob's or a tree's bytes, as its retained free releases them.
+fn payload_bytes(payload: DocPayload) -> u64 {
+    match payload {
+        DocPayload::None => 0,
+        #[cfg(feature = "doc")]
+        DocPayload::Inline { .. } => 0,
+        #[cfg(feature = "doc")]
+        DocPayload::Blob { len, .. } => u64::from(len),
+        #[cfg(feature = "doc")]
+        DocPayload::Tree { mem, .. } => (mem.node_bytes + mem.slack_bytes) as u64,
     }
 }
 
@@ -833,19 +1273,22 @@ impl<'a> StoreMut<'a> {
 
     /// Retires the lent store's record at `(addr, len)` with `answer`.
     pub(crate) fn retire_record(&mut self, record: (ArenaAddr, usize), answer: Answer) {
-        self.lend.retire_record(&mut self.store.arena, record, answer);
+        let key = self.store_key();
+        let mut own = Own { records: &mut self.store.arena, docs: &mut self.store.docs, key };
+        self.lend.retire_record(&mut own, record, answer);
     }
 
     /// Retires a document payload of the lent store.
     pub(crate) fn retire_payload(&mut self, payload: DocPayload) {
-        let store = self.store_key();
-        self.lend.retire_payload(&mut self.store.docs, store, payload);
+        let key = self.store_key();
+        let mut own = Own { records: &mut self.store.arena, docs: &mut self.store.docs, key };
+        self.lend.retire_payload(&mut own, payload);
     }
 
-    /// Frees the cell's oldest Queued version where it lies; `false` when
-    /// none is Queued.
-    pub fn free_queued_oldest(&mut self) -> bool {
-        self.lend.free_queued_oldest(self.store)
+    /// The cell's half of this lend, for a stream's capture, pull and
+    /// return.
+    pub fn cell_mut(&mut self) -> &mut CellLend<'a> {
+        &mut self.lend
     }
 }
 
@@ -951,12 +1394,20 @@ impl CellStores {
     ) -> Option<StoreMut<'a>> {
         match lent {
             Lent::Db(db) if db < self.dbs.len() => self.lend_position(holds, db),
-            Lent::Db(_) => None,
+            Lent::Db(_) | Lent::Cell => None,
             Lent::Named(id) => {
                 let at = self.named_position(id).ok()?;
                 self.lend_position(holds, self.dbs.len() + at)
             }
         }
+    }
+
+    /// Lend the cell with no store: every store is another, reachable only
+    /// to free a retained version where it lies (a MAINTAIN turn).
+    pub(crate) fn lend_cell<'a>(&'a mut self, holds: &'a mut CellHolds) -> CellLend<'a> {
+        let others =
+            OtherArenas { dbs: [&mut self.dbs, &mut []], named: [&mut self.named, &mut []] };
+        CellLend { lent: Lent::Cell, holds, others }
     }
 
     /// Lend the materialized store at rotation `position`: the one
@@ -993,6 +1444,18 @@ impl CellStores {
         true
     }
 
+    /// Drops every store, each after unlinking its retained entries: the
+    /// cell's teardown, which no hold outlives (ADR-0212 D9).
+    pub(crate) fn drop_all(&mut self, holds: &mut CellHolds) {
+        self.drop_all_named(holds);
+        for db in 0..self.dbs.len() {
+            let Some(store) = self.dbs[db].take() else { continue };
+            let others =
+                OtherArenas { dbs: [&mut self.dbs, &mut []], named: [&mut self.named, &mut []] };
+            CellLend { lent: Lent::Db(db), holds, others }.drop_store(store);
+        }
+    }
+
     /// Drops every named store, each after unlinking its retained entries
     /// (the boot re-seed).
     pub(crate) fn drop_all_named(&mut self, holds: &mut CellHolds) {
@@ -1001,6 +1464,214 @@ impl CellStores {
                 OtherArenas { dbs: [&mut self.dbs, &mut []], named: [&mut self.named, &mut []] };
             CellLend { lent: Lent::Named(entry.id), holds, others }.drop_store(entry.store);
         }
+    }
+}
+
+#[cfg(test)]
+mod cap_tests {
+    // The retained account's cap rule, its Held order and MAINTAIN's turn
+    // (ADR-0212 D9 with A1.1, A1.2, A1.4), each read against a value worked
+    // out by hand from the rule, with no model.
+
+    use inf_foundation::CellId;
+    use inf_foundation::bounded::CapCensus;
+    use inf_foundation::time::Nanos;
+    use inf_log::NsId;
+
+    use super::{ArenaKind, CellHolds, HoldId, HoldOwner, Pulled};
+    use crate::Keyspace;
+    use crate::limits::REPLY_RETAINED_CHARGE_BYTES_MIN as MIN;
+    use crate::ns::{NsMode, NsSpec};
+    use crate::store::{Lent, SetOptions, StoreConfig};
+
+    const NOW: Nanos = Nanos(1);
+    /// A value whose record is charged the least charge.
+    const SMALL: usize = 1_000;
+
+    fn cell(cap_bytes: u64) -> Keyspace {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        ks.db_mut(0).lend.holds.retained_cap_bytes = cap_bytes;
+        ks
+    }
+
+    fn set(ks: &mut Keyspace, lent: Lent, key: &[u8], len: usize) {
+        let mut store = ks.lend(lent).expect("materialized");
+        store.set(key, &vec![b'v'; len], SetOptions::default(), NOW).expect("set");
+    }
+
+    /// `owner`, last pulled at `pull_ms`, captures `key`'s value in `lent`.
+    fn capture(ks: &mut Keyspace, lent: Lent, key: &[u8], owner: u64, pull_ms: u64) -> HoldId {
+        let mut store = ks.lend(lent).expect("materialized");
+        let (addr, _) = store.resolve(key, NOW).expect("stored");
+        let version = store.store_key().version(ArenaKind::Record, addr.to_raw());
+        store.lend.holds.capture(HoldOwner(owner), version, pull_ms)
+    }
+
+    /// `key`'s value, written in `lent` and held by `owner`, then overwritten:
+    /// retired Held.
+    fn retire_held(ks: &mut Keyspace, lent: Lent, key: &[u8], owner: u64, pull_ms: u64) -> HoldId {
+        set(ks, lent, key, SMALL);
+        let hold = capture(ks, lent, key, owner, pull_ms);
+        set(ks, lent, key, SMALL + 1);
+        hold
+    }
+
+    fn holds(ks: &mut Keyspace) -> &mut CellHolds {
+        &mut *ks.db_mut(0).lend.holds
+    }
+
+    fn pull(ks: &mut Keyspace, owner: u64, hold: &HoldId, now_ms: u64) -> Pulled {
+        holds(ks).pull(HoldOwner(owner), core::slice::from_ref(hold), now_ms)
+    }
+
+    fn named(ks: &mut Keyspace, census: &std::rc::Rc<CapCensus>, id: u32) {
+        let spec = NsSpec {
+            id: NsId(id),
+            name: format!("ns{id}").into_bytes(),
+            mode: NsMode::Memory,
+            fsync: None,
+            policy: None,
+            maxmemory: None,
+            tier: None,
+        };
+        ks.ns_create(spec, census).expect("create");
+        let _ = ks.ns_store_mut(NsId(id)).expect("registered");
+    }
+
+    /// The cap frees the cell's oldest Queued version first, though it lies in
+    /// another store than the step's, and revokes no Held one while one waits.
+    /// A rule that skips the queue, or reads the lent store's versions alone,
+    /// revokes a Held version here, and its reader learns `Released`.
+    #[test]
+    fn the_cap_frees_the_oldest_queued_version_in_another_store_first() {
+        let mut ks = cell(2 * MIN);
+        let queued = retire_held(&mut ks, Lent::Db(1), b"q", 1, 0);
+        holds(&mut ks).return_hold(queued);
+        let a = retire_held(&mut ks, Lent::Db(0), b"a", 2, 0);
+        assert_eq!(holds(&mut ks).retained_versions(), (1, 1));
+        let b = retire_held(&mut ks, Lent::Db(0), b"b", 3, 0);
+        let table = holds(&mut ks);
+        assert_eq!(table.retained_versions(), (2, 0), "the Queued version freed");
+        assert_eq!(table.retained_charge_bytes(), 2 * MIN);
+        assert_eq!(table.last_retirement().versions_freed, 1);
+        assert_eq!(pull(&mut ks, 2, &a, 1), Pulled::Sources, "a's source kept");
+        assert_eq!(pull(&mut ks, 3, &b, 1), Pulled::Sources, "b's source kept");
+    }
+
+    /// A victim in another store than the step's is freed in that step, where
+    /// it lies, and moves that store's report no further; the writer's step
+    /// returns no hold, and the reader learns at its own pull.
+    #[test]
+    fn a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap() {
+        let mut ks = cell(MIN);
+        let x = retire_held(&mut ks, Lent::Db(1), b"x", 1, 0);
+        let used = ks.db(1).expect("db 1").used_bytes();
+        let y = retire_held(&mut ks, Lent::Db(0), b"y", 2, 5);
+        let table = holds(&mut ks);
+        assert_eq!(table.retained_charge_bytes(), MIN, "at the cap at the step's end");
+        let work = table.last_retirement();
+        assert_eq!(work.versions_freed, 1);
+        assert_eq!(work.holds_returned, 0, "a writer's step returns no hold");
+        assert_eq!(table.holds_live(), 2, "both holds still the readers'");
+        assert_eq!(ks.db(1).expect("db 1").used_bytes(), used, "the retained free moves no report");
+        assert_eq!(pull(&mut ks, 1, &x, 6), Pulled::Released, "x's reader learns at its own step");
+        assert_eq!(pull(&mut ks, 2, &y, 6), Pulled::Sources);
+        holds(&mut ks).return_hold(x);
+        holds(&mut ks).return_hold(y);
+        assert_eq!(holds(&mut ks).retained_versions(), (0, 1));
+    }
+
+    /// A victim's named store is found by its id: two named stores, the one
+    /// of higher id materialized first, a victim in it freed from a database's
+    /// step. Taken by its position, the free lands in the other store and its
+    /// instance assert fires.
+    #[test]
+    fn a_victim_in_a_named_store_is_found_by_its_id() {
+        let mut ks = cell(MIN);
+        let census = CapCensus::new(CellId(0)).0;
+        named(&mut ks, &census, 17);
+        named(&mut ks, &census, 16);
+        let x = retire_held(&mut ks, Lent::Named(NsId(17)), b"x", 1, 0);
+        let _other = retire_held(&mut ks, Lent::Db(0), b"y", 2, 5);
+        assert_eq!(holds(&mut ks).retained_charge_bytes(), MIN);
+        assert_eq!(pull(&mut ks, 1, &x, 6), Pulled::Released, "freed in its own store");
+    }
+
+    /// The Held order is by freshness, the latest pull of a stream that holds
+    /// the version, then by retirement: a pull stamps its Held versions, so
+    /// the version retired first but pulled since outlives one retired later
+    /// and never pulled.
+    #[test]
+    fn the_least_fresh_held_version_is_revoked_and_a_pull_freshens_its_own() {
+        let mut ks = cell(2 * MIN);
+        let first = retire_held(&mut ks, Lent::Db(0), b"first", 1, 0);
+        let second = retire_held(&mut ks, Lent::Db(0), b"second", 2, 0);
+        assert_eq!(pull(&mut ks, 1, &first, 10), Pulled::Sources);
+        let third = retire_held(&mut ks, Lent::Db(0), b"third", 3, 20);
+        assert_eq!(pull(&mut ks, 2, &second, 21), Pulled::Released, "the least fresh revoked");
+        assert_eq!(pull(&mut ks, 1, &first, 21), Pulled::Sources);
+        assert_eq!(pull(&mut ks, 3, &third, 21), Pulled::Sources);
+    }
+
+    /// FM2 (ADR-0212 A1.4): a retiring step frees at most ⌈its charge ÷ the
+    /// least charge⌉ versions. Eight one-byte versions Queued, then one of
+    /// twice the least charge retired Held: charged at least the least charge
+    /// each, the queue holds two of them and the step frees three; charged
+    /// their bytes, it holds all eight, past the cap over the least charge, and
+    /// the step would free nine.
+    #[test]
+    fn a_retiring_step_frees_at_most_its_charge_over_the_least_charge() {
+        let mut ks = cell(2 * MIN);
+        for round in 0..8u8 {
+            let key = [b'k', round];
+            set(&mut ks, Lent::Db(0), &key, 1);
+            let hold = capture(&mut ks, Lent::Db(0), &key, 1, 0);
+            set(&mut ks, Lent::Db(0), &key, 2);
+            let work = holds(&mut ks).last_retirement();
+            assert!(u64::from(work.versions_freed) <= CellHolds::step_frees_max(work.charge_bytes));
+            holds(&mut ks).return_hold(hold);
+        }
+        let big = usize::try_from(2 * MIN).expect("fits");
+        set(&mut ks, Lent::Db(0), b"big", big);
+        let _hold = capture(&mut ks, Lent::Db(0), b"big", 2, 0);
+        set(&mut ks, Lent::Db(0), b"big", 1);
+        let work = holds(&mut ks).last_retirement();
+        assert!(work.charge_bytes > 2 * MIN);
+        assert!(
+            u64::from(work.versions_freed) <= CellHolds::step_frees_max(work.charge_bytes),
+            "{work:?}",
+        );
+        assert_eq!(work.versions_freed, 3);
+    }
+
+    /// A MAINTAIN turn frees Queued versions oldest first, at least one, then
+    /// until its count or one maximum value's bytes (ADR-0212 D9).
+    #[test]
+    fn a_maintain_turn_stops_at_its_count_or_one_maximum_value() {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        let count = crate::limits::REPLY_RELEASES_PER_TURN + 1;
+        for round in 0..count {
+            let key = format!("k{round}").into_bytes();
+            let hold = retire_held(&mut ks, Lent::Db(0), &key, 1, 0);
+            holds(&mut ks).return_hold(hold);
+        }
+        let turn = ks.release_retained_turn();
+        assert_eq!(turn.versions_freed as usize, count - 1, "the count's limit");
+        assert_eq!(ks.release_retained_turn().versions_freed, 1);
+        assert_eq!(ks.release_retained_turn().versions_freed, 0, "nothing Queued");
+
+        let six = 6 << 20;
+        for key in [b"a", b"b", b"c", b"d"] {
+            set(&mut ks, Lent::Db(0), key, six);
+            let hold = capture(&mut ks, Lent::Db(0), key, 2, 0);
+            set(&mut ks, Lent::Db(0), key, 1);
+            holds(&mut ks).return_hold(hold);
+        }
+        let turn = ks.release_retained_turn();
+        assert_eq!(turn.versions_freed, 3, "past one maximum value's bytes after the third");
+        assert!(turn.bytes_freed >= crate::record::MAX_VAL_LEN as u64);
+        assert_eq!(ks.release_retained_turn().versions_freed, 1);
+        assert_eq!(holds(&mut ks).retained_charge_bytes(), 0);
     }
 }
 
@@ -1014,7 +1685,9 @@ mod tests {
     use crate::ns::{NsMode, NsSpec};
     use crate::store::{Lent, StoreConfig};
 
-    use super::{Answer, ArenaKind};
+    use super::{Answer, ArenaKind, HoldOwner};
+
+    const OWNER: HoldOwner = HoldOwner(1);
 
     fn memory_spec(id: u32, name: &[u8]) -> NsSpec {
         NsSpec {
@@ -1064,7 +1737,7 @@ mod tests {
         let mut ks = Keyspace::new(StoreConfig::default());
         let store = ks.db_mut(0);
         let key = store.store_key().version(ArenaKind::Record, 64);
-        let hold = store.lend.holds.capture(key);
+        let hold = store.lend.holds.capture(OWNER, key, 0);
         assert!(matches!(store.lend.holds.answer(key), Answer::Held(_)), "a held version");
         store.lend.holds.holds_live = 0;
         let answer = store.lend.holds.answer(key);
@@ -1157,7 +1830,7 @@ mod tests {
             let (addr, _) = store.resolve(b"k", Nanos(1)).expect("k");
             let key = store.store_key().version(ArenaKind::Record, addr.to_raw());
             if held {
-                let _ = store.lend.holds.capture(key);
+                let _ = store.lend.holds.capture(OWNER, key, 0);
             }
             assert!(store.del(b"k", Nanos(1)), "deleted");
             store.store_key()
@@ -1227,7 +1900,11 @@ mod tests {
             let mut charge = 0;
             let floor = crate::limits::REPLY_RETAINED_CHARGE_BYTES_MIN;
             let (addr, len) = store.resolve(b"string", NOW).expect("string");
-            holds.push(store.lend.holds.capture(at.version(ArenaKind::Record, addr.to_raw())));
+            holds.push(store.lend.holds.capture(
+                OWNER,
+                at.version(ArenaKind::Record, addr.to_raw()),
+                0,
+            ));
             charge += (len as u64).max(floor);
             for key in [b"tape".as_slice(), b"tree"] {
                 let (addr, len) = store.resolve(key, NOW).expect("document");
@@ -1238,7 +1915,7 @@ mod tests {
                     }
                     DocPayload::None | DocPayload::Inline { .. } => panic!("{key:?}: a shell"),
                 };
-                holds.push(store.lend.holds.capture(at.version(ArenaKind::Doc, body)));
+                holds.push(store.lend.holds.capture(OWNER, at.version(ArenaKind::Doc, body), 0));
                 charge += bytes.max(floor);
             }
             (holds, charge)
@@ -1259,17 +1936,13 @@ mod tests {
 
         let before = report(&held);
         {
-            let mut store = held.db_mut(0);
+            let store = held.db_mut(0);
             for hold in holds {
                 store.lend.holds.return_hold(hold);
             }
-            let mut freed = 0;
-            while store.free_queued_oldest() {
-                freed += 1;
-            }
-            assert_eq!(freed, 3);
-            assert_eq!(store.cell().holds().retained_charge_bytes(), 0);
         }
+        assert_eq!(held.release_retained_turn().versions_freed, 3);
+        assert_eq!(held.db_mut(0).cell().holds().retained_charge_bytes(), 0);
         assert_eq!(comparable(report(&held)), comparable(before), "the retained free");
         assert_eq!(report(&held), report(&plain), "every field, once freed");
         assert_eq!(used(&held), used(&plain));

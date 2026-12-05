@@ -944,8 +944,9 @@ fn wheel_reap(ctx: &mut ReapCtx<'_, '_>, hash: u64, addr: ArenaAddr, len: usize)
     let payload = doc::payload_of(ctx.arena, addr, len);
     ctx.index.remove(hash, addr);
     let answer = ctx.lend.holds().answer(ctx.store.version(ArenaKind::Record, addr.to_raw()));
-    ctx.lend.retire_record(ctx.arena, (addr, len), answer);
-    ctx.lend.retire_payload(ctx.docs, ctx.store, payload);
+    let mut own = Own { records: &mut *ctx.arena, docs: &mut *ctx.docs, key: ctx.store };
+    ctx.lend.retire_record(&mut own, (addr, len), answer);
+    ctx.lend.retire_payload(&mut own, payload);
 }
 
 /// A group fire as the schedule's answer, tallied for `StoreStats`.

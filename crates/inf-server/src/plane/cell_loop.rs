@@ -1141,6 +1141,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                 cx.charge(GroupClass::Maintenance, units);
             }
         }
+        // ---- the retained account (ADR-0212 D9): Queued versions freed,
+        // one version to the turn's two limits, charged to Maintenance.
+        let released = self.shared.store.borrow_mut().release_retained_turn();
+        if released.versions_freed > 0 {
+            cx.charge(GroupClass::Maintenance, released.versions_freed);
+        }
         // ---- durable plane (M2-S08): segment prealloc rides MAINTAIN
         // (rotation stays a pointer swap — S02); durable counters flush
         // into NodeInfo for INFO persistence (S21 vocabulary).

@@ -349,6 +349,15 @@ struct TieredEntry<'a> {
     hash: u64,
 }
 
+/// A cell's teardown drops each store after unlinking its retained
+/// entries, so no arena is dropped with a retired version in it (ADR-0224
+/// D2).
+impl Drop for Keyspace {
+    fn drop(&mut self) {
+        self.stores.drop_all(&mut self.holds);
+    }
+}
+
 impl Keyspace {
     /// `cfg.evict_seed` seeds the per-db eviction streams (vary it per cell
     /// — L7: all randomness is injected).
@@ -357,7 +366,7 @@ impl Keyspace {
     pub fn new(cfg: StoreConfig) -> Keyspace {
         let mut ks = Keyspace {
             stores: CellStores::new(),
-            holds: CellHolds::default(),
+            holds: CellHolds::new(&cfg),
             cfg,
             named: NsRegistry::default(),
             tiered_stores: Vec::new(),
@@ -432,7 +441,7 @@ impl Keyspace {
     pub fn lend(&mut self, lent: Lent) -> Option<StoreMut<'_>> {
         match lent {
             Lent::Db(db) if db < DEFAULT_DBS => Some(self.db_mut(db)),
-            Lent::Db(_) => None,
+            Lent::Db(_) | Lent::Cell => None,
             Lent::Named(id) => self.ns_store_mut(id),
         }
     }
@@ -839,6 +848,14 @@ impl Keyspace {
     #[must_use]
     pub fn ns_over_limit(&self, ns: NsId) -> bool {
         self.stores.named().iter().any(|e| e.id == ns && e.over_limit)
+    }
+
+    /// A MAINTAIN turn's release of the retained account (ADR-0212 D9):
+    /// Queued versions freed oldest first, each where it lies, at least one,
+    /// then until `REPLY_RELEASES_PER_TURN` versions or one maximum value's
+    /// bytes. Nothing Queued, it frees nothing.
+    pub fn release_retained_turn(&mut self) -> crate::store::TurnWork {
+        self.stores.lend_cell(&mut self.holds).release_turn()
     }
 
     /// One eviction MAINTAIN slice: CMS decay everywhere it is armed, the
