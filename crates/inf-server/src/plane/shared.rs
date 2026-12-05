@@ -2077,3 +2077,7 @@ mod parked_tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "doc"))]
+#[path = "write_class_tests.rs"]
+mod write_class_tests;
