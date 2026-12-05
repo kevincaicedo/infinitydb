@@ -1939,6 +1939,14 @@ ordered_rows=(
   # (ADR-0223 D5, I10). Planted, `prospect` stages nothing, the post-image is left to the
   # commit-half, and the write is admitted.
   "inf_canary_prospect_skip crate-test inf-store test:index_prospect a_post_image_over_the_cap_is_refused_at_its_admit refused at its admit"
+  # The prune reads two unequal index steps as disjoint only within one sign, and never at a
+  # removal's last step, which moves the elements after it (ADR-0223 D6). Planted, any two
+  # unequal index steps prune: a write at [-1] keeps an index on [5] of six stale, and a removal
+  # at [3] one on [5].
+  "inf_canary_prune_index_sign crate-test inf-server lib a_pruned_index_equals_a_rebuild_over_the_planes_verbs pruned index ≠ a rebuild after"
+  "inf_canary_prune_index_sign crate-test inf-store test:index_maint_meter a_pruned_index_equals_a_rebuild_over_generated_writes pruned index ≠ a rebuild"
+  "inf_canary_prune_index_sign crate-test inf-store test:index_maint_meter a_removal_maintains_the_elements_it_shifts behind a write at"
+  "inf_canary_prune_index_sign crate-test inf-store test:index_maint_meter a_write_at_a_negative_index_maintains_the_element_it_names behind a write at"
   # A subscribe-family command's place in the pipeline (ADR-0218 D1), on the rig's frozen cells and
   # on two cells' sockets: the bytes of the subscriber's wire and the publisher's counts. Planted,
   # `effective_at_dispatch` is every effective point the decision replaced, and each other plant one
@@ -2249,6 +2257,10 @@ ordered_rows=(
   # a positive result. Planted, a zero result re-arms it too, and the half-closed socket posts
   # a second zero-length Recv.
   "inf_canary_uring_eof_rearms crate-test inf-runtime/uring test:driver_conformance eof_ends_the_receive recv-after-eof"
+  # A JSON write's class is one table of the command surface (ADR-0223 D6): JSON.DEL and
+  # JSON.FORGET remove what their path names. Planted, the table reads them as writes in place,
+  # and a removal at [3] keeps an index on [5] stale.
+  "inf_canary_verb_class_in_place crate-test inf-server lib a_pruned_index_equals_a_rebuild_over_the_planes_verbs pruned index ≠ a rebuild after"
   # A wait dropped while queued unlinks its node and gives it back to the cell's pool in the
   # same step (ADR-0177 D5). Planted, the drop leaves the node linked: the pool keeps it, and a
   # thousand drops on one key fill the pool and starve the first polls after them.
