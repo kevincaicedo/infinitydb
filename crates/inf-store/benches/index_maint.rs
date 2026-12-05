@@ -259,9 +259,8 @@ fn sweep_walk(label: &str, indexes: u32, bytes: usize) -> (f64, u64) {
     }
     report_samples(label, &rounds);
     let ns_doc = median(rounds);
-    println!(
-        "row={label} docs={WALK_DOCS} doc_bytes<={bytes} ns_per_doc={ns_doc:.1} counted_per_doc={counts}"
-    );
+    let shape = format!("docs={WALK_DOCS} doc_bytes<={bytes}");
+    println!("row={label} {shape} ns_per_doc={ns_doc:.1} counted_per_doc={counts}");
     (ns_doc, counts)
 }
 
