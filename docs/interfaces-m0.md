@@ -656,7 +656,12 @@ pub struct GroupScheduler;  // deficit-weighted, burst-capped; refill/budget/cha
 > `progress_credits`, at least 1, and a ring needs `ring_capacity ≥ 2 ×
 > (data_credits + progress_credits)`: 16 in the shipped mesh, 1 at the
 > default. A reply of at most one chunk travels inline and a larger one
-> streams (ADR-0212 D3, D4). Not built.
+> streams (ADR-0212 D3, D4). Built: the three payloads in the codec, with
+> `Released`'s cause byte (`0` Capacity, `1` Changed); `MeshConfig`'s
+> progress term; the mesh's progress lane (`stream_step` spends a progress
+> credit, `stream_result` rides the reserved headroom, a drained
+> `StreamResult` returns its credit). Not built: the producers and
+> consumers that open, pull and end a stream.
 
 > **ADR-0190 (2026-10-29):** `Outcome` has
 > `ErrorReply(&'a [u8])`, outcome tag 7, encoded as `Bytes` is: a leg's
@@ -696,9 +701,17 @@ pub enum Op<'a> {
     /// publication point to connection admission or terminal refusal close;
     /// incoming credit backs custody until then. This lifetime is unbuilt.
     AdoptConn { token: FabricToken, fd: u32 },
+    /// ADR-0212 D4 (opcodes 8, 9): the progress lane, never in a Batch, no flags.
+    StreamStep { progress: ProgressToken, stream: StreamId, sequence: u64,
+                 action: StreamAction },            // Next | Cancel
+    StreamResult { progress: ProgressToken, stream: StreamId, sequence: u64,
+                   result: StreamResult<'a> },      // Chunk | Cancelled | Stale | Released(cause)
 }
 pub enum Outcome<'a> { Ok, Bytes(&'a [u8]), ErrorReply(&'a [u8]), Int(i64), Nil, Bool(bool),
-                       Err(ErrCode) }   // ErrorReply: tag 7; ErrCode::EmptyReply: 5
+                       Err(ErrCode), StreamReady { stream: StreamId, length: StreamLength } }
+    // ErrorReply: tag 7; ErrCode::EmptyReply: 5; StreamReady: tag 6
+pub struct StreamId { pub request_token: FabricToken, pub owner_generation: NonZeroU64 }
+pub struct Chunk<'a>;   // Chunk::new(last, bytes): ≤ REPLY_CHUNK_BYTES_MAX, nonempty unless last
 pub fn encode(op: &Op<'_>, out: &mut Vec<u8>);
 pub fn decode(frame: &[u8]) -> Result<Op<'_>, CodecError>;
 
