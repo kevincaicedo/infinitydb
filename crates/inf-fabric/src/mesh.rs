@@ -16,11 +16,12 @@
 //! - Every data op is answered by exactly one `Reply`; draining the reply at
 //!   the origin returns its credit.
 //! - **Replies are always sendable**: each directed ring is sized
-//!   `≥ 2 × data_credits` ([`MeshConfig::has_reply_headroom`], the relation's
-//!   one statement, which [`Mesh::new`] asserts), so even with both
-//!   directions saturated (D data frames from us + D replies owed to the
-//!   peer's D outstanding ops) the ring cannot be full of unsendable traffic,
-//!   and [`CellFabric::drain`] never has to block to make room.
+//!   `≥ 2 × (data_credits + progress_credits)`
+//!   ([`MeshConfig::has_reply_headroom`], the relation's one statement, which
+//!   [`Mesh::new`] asserts), so even with both directions saturated (D data
+//!   frames and P progress requests from us, and the D + P replies owed to
+//!   the peer's outstanding ops) the ring cannot be full of unsendable
+//!   traffic, and [`CellFabric::drain`] never has to block to make room.
 //!
 //! So a reply sent in the drain pass that read its op never waits. A reply
 //! the user defers past that drain closes no wait-for cycle only under one
@@ -58,6 +59,7 @@ use inf_foundation::CellId;
 use inf_foundation::limits::{GATE_KEY_GENERATION_BITS, GATE_KEY_INDEX_BITS};
 
 use crate::codec::{Op, Outcome, encode};
+use crate::limits::{DEFAULT_RING_CAPACITY, PROGRESS_CREDITS_PER_RING};
 use crate::msg::{FabricMsg, FabricToken};
 use crate::ring::{Consumer, Producer, ring};
 
@@ -72,32 +74,54 @@ const _: () = assert!(
 );
 
 /// Mesh tuning. `ring_capacity` is per directed pair and must be a power of
-/// two with reply headroom over `data_credits`: the relation is
-/// [`MeshConfig::has_reply_headroom`], its one statement.
+/// two with reply headroom over `data_credits` and `progress_credits`: the
+/// relation is [`MeshConfig::has_reply_headroom`], its one statement.
 #[derive(Copy, Clone, Debug)]
 pub struct MeshConfig {
     pub ring_capacity: usize,
     pub data_credits: u32,
+    /// Progress requests (a stream's Next or Cancel) in flight per directed
+    /// pair, apart from the data credits: a data op never spends one
+    /// (ADR-0212 D3). At least [`PROGRESS_CREDITS_PER_RING`].
+    pub progress_credits: u32,
 }
 
+/// The default mesh's data credits: half its ring less its progress
+/// credits, derived from the two `limits` rows (ADR-0212 D3; 511).
+const DEFAULT_DATA_CREDITS: u32 = {
+    let half = DEFAULT_RING_CAPACITY / 2;
+    assert!(half <= u32::MAX as usize, "the default ring's half fits a credit count");
+    half as u32 - PROGRESS_CREDITS_PER_RING
+};
+
 impl MeshConfig {
-    /// The ring relation that makes [`CellFabric::reply`] infallible: each
-    /// directed ring holds at least `2 × data_credits` slots, so the peer's
-    /// replies to every outstanding op fit beside this side's data frames.
-    /// Written as a floor division, equal to `ring_capacity ≥ 2 ×
-    /// data_credits` for every integer pair and with no product to
-    /// overflow. [`Mesh::new`] asserts it; a checker of a mesh reads this
-    /// function and keeps no copy, so a change to the relation is one edit
-    /// here (ADR-0192 D5).
+    /// The ring relation that makes [`CellFabric::reply`] infallible: at
+    /// least [`PROGRESS_CREDITS_PER_RING`] progress credits, and each
+    /// directed ring holds at least `2 × (data_credits + progress_credits)`
+    /// slots, so the peer's replies to every outstanding op and progress
+    /// request fit beside this side's own frames. Written as a floor
+    /// division over a sum widened to `u64`, equal to the doubled rule for
+    /// every integer triple, with no product and no sum to overflow
+    /// (`u32::MAX` credits included). [`Mesh::new`] asserts it; a checker of
+    /// a mesh reads this function and keeps no copy, so a change to the
+    /// relation is one edit here (ADR-0192 D5, ADR-0212 D3).
     #[must_use]
     pub const fn has_reply_headroom(self) -> bool {
-        self.ring_capacity / 2 >= self.data_credits as usize
+        if self.progress_credits < PROGRESS_CREDITS_PER_RING {
+            return false;
+        }
+        let owed = self.data_credits as u64 + self.progress_credits as u64;
+        (self.ring_capacity / 2) as u64 >= owed
     }
 }
 
 impl Default for MeshConfig {
     fn default() -> MeshConfig {
-        MeshConfig { ring_capacity: 1024, data_credits: 512 }
+        MeshConfig {
+            ring_capacity: DEFAULT_RING_CAPACITY,
+            data_credits: DEFAULT_DATA_CREDITS,
+            progress_credits: PROGRESS_CREDITS_PER_RING,
+        }
     }
 }
 
@@ -276,9 +300,10 @@ impl Mesh {
         assert!(config.data_credits > 0, "data_credits must be non-zero");
         assert!(
             config.has_reply_headroom(),
-            "ring_capacity {} < 2 × data_credits {} — replies must always have headroom",
+            "ring {} < 2 × (data {} + progress {} credits) — replies must always have headroom",
             config.ring_capacity,
             config.data_credits,
+            config.progress_credits,
         );
         let n = usize::from(cells);
         let mut fabrics: Vec<CellFabric> = (0..cells)
@@ -632,7 +657,14 @@ mod token_tests {
     /// running into `FabricToken::new`'s assert, or into a gate's keys.
     #[test]
     fn next_token_wraps_below_the_gate_tag() {
-        let mut cells = Mesh::new(2, MeshConfig { ring_capacity: 64, data_credits: 8 });
+        let mut cells = Mesh::new(
+            2,
+            MeshConfig {
+                ring_capacity: 64,
+                data_credits: 8,
+                progress_credits: PROGRESS_CREDITS_PER_RING,
+            },
+        );
         let a = &mut cells[0];
         a.next_seq = HANDOFF_SEQ_MAX - 1;
         let t1 = a.next_token();
@@ -645,19 +677,44 @@ mod token_tests {
         assert_ne!(t2, t3);
     }
 
-    /// The relation's one statement is the doubled-credit rule it replaced,
-    /// at every pair around the boundary: the floor division neither admits
-    /// an odd ring one slot short nor refuses the exact double.
+    /// The relation's one statement is the doubled rule over both credit
+    /// kinds, at every triple around the boundary: the floor division
+    /// neither admits an odd ring one slot short nor refuses the exact
+    /// double, and a mesh with no progress credit fails whatever its ring.
     #[test]
-    fn reply_headroom_is_twice_the_credits() {
+    fn reply_headroom_is_twice_both_credits() {
         for ring_capacity in 0..=520usize {
             for data_credits in 0..=300u32 {
-                let config = MeshConfig { ring_capacity, data_credits };
-                let doubled = ring_capacity >= 2 * data_credits as usize;
-                assert_eq!(config.has_reply_headroom(), doubled, "{config:?}");
+                for progress_credits in 0..=3u32 {
+                    let config = MeshConfig { ring_capacity, data_credits, progress_credits };
+                    let owed = data_credits as usize + progress_credits as usize;
+                    let doubled = progress_credits >= 1 && ring_capacity >= 2 * owed;
+                    assert_eq!(config.has_reply_headroom(), doubled, "{config:?}");
+                }
             }
         }
-        let widest = MeshConfig { ring_capacity: usize::MAX, data_credits: u32::MAX };
-        assert!(widest.has_reply_headroom(), "no product to overflow");
+        let widest = MeshConfig {
+            ring_capacity: usize::MAX,
+            data_credits: u32::MAX,
+            progress_credits: u32::MAX,
+        };
+        assert!(widest.has_reply_headroom(), "no sum or product to overflow");
+    }
+
+    /// ADR-0150 A1's three checks (K23): the default's credits are derived,
+    /// and a literal 512 at its 1,024 slots fails the relation; the
+    /// boundary at 16 slots holds with 7 data credits and fails with 8.
+    #[test]
+    fn the_default_is_derived_and_the_boundary_moves_with_the_progress_term() {
+        let default = MeshConfig::default();
+        assert_eq!(default.ring_capacity, DEFAULT_RING_CAPACITY);
+        assert_eq!(default.progress_credits, PROGRESS_CREDITS_PER_RING);
+        assert_eq!(default.data_credits, 511, "OD-9's 511, from the two rows");
+        assert!(default.has_reply_headroom());
+        let literal = MeshConfig { data_credits: 512, ..default };
+        assert!(!literal.has_reply_headroom(), "512 credits leave no progress headroom");
+        let boundary = MeshConfig { ring_capacity: 16, data_credits: 7, progress_credits: 1 };
+        assert!(boundary.has_reply_headroom(), "16 = 2 × (7 + 1), exactly");
+        assert!(!MeshConfig { data_credits: 8, ..boundary }.has_reply_headroom());
     }
 }

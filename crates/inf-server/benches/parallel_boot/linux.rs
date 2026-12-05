@@ -296,7 +296,14 @@ fn boot_once(root: &Path, cells: u16) -> f64 {
     for _ in 1..cells {
         listeners.push(listen_reuseport(port).expect("listen same port"));
     }
-    let fabrics = Mesh::new(cells, MeshConfig { ring_capacity: 1024, data_credits: 256 });
+    let fabrics = Mesh::new(
+        cells,
+        MeshConfig {
+            ring_capacity: 1024,
+            data_credits: 256,
+            progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+        },
+    );
     let boot_unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

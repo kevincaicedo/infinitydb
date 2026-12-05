@@ -1060,7 +1060,7 @@ fn checked_cells(value: u64) -> u16 {
 fn checked_credits(fabric: inf_fabric::MeshConfig, value: u64) -> inf_fabric::MeshConfig {
     let checked =
         u32::try_from(value).map_err(|_| format!("is past {}", u32::MAX)).and_then(|credits| {
-            inf_server::checked_mesh_config(fabric.ring_capacity, credits)
+            inf_server::checked_mesh_config(fabric.ring_capacity, credits, fabric.progress_credits)
                 .map_err(|refused| refused.to_string())
         });
     match checked {

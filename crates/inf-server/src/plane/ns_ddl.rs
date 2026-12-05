@@ -1629,7 +1629,11 @@ mod tests {
     const PEER: CellId = CellId(1);
     /// Four credits a peer: three a general send may take, and the publish
     /// fan's one (ADR-0192 D2).
-    const MESH: MeshConfig = MeshConfig { ring_capacity: 16, data_credits: 4 };
+    const MESH: MeshConfig = MeshConfig {
+        ring_capacity: 16,
+        data_credits: 4,
+        progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+    };
 
     /// A gate of cell 0 with eight units.
     fn gate() -> RefCell<FabricGate<OwnedOutcome>> {

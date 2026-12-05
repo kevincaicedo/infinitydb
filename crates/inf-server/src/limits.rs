@@ -354,6 +354,15 @@ pub const FAN_RESERVE_PER_PEER: u32 = 1;
 /// returned credit.
 pub const FABRIC_CREDITS_PER_PEER: u32 = 1024;
 
+/// Progress credits per directed cell pair of the shipped binary's mesh
+/// (ADR-0212 D3, OD-2): 16, at most 16 chunks of a pair's streams in
+/// flight at once. Unit: progress requests in flight. Owner: `infinityd`'s
+/// mesh constant, built through `checked_mesh_config`. Crossing: a stream's
+/// Next or Cancel waits for a credit in the fair cursor's turn; a data op
+/// never spends one. The shipped ring holds it beside its data credits
+/// (4,096 ≥ 2 × (1,024 + 16)).
+pub const FABRIC_PROGRESS_CREDITS_PER_PEER: u32 = 16;
+
 /// Data credits per directed cell pair at most (ADR-0177 D6): the ceiling
 /// of `d`, the credits a mesh gives each peer, which bounds the work one
 /// cell parks for one peer. Unit: data credits per directed cell pair.

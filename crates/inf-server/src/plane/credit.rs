@@ -64,8 +64,9 @@ pub enum MeshConfigRefused {
     AboveCeiling { data_credits: u32, ceiling: u32 },
     /// The fabric's rings are power-of-two sized.
     RingNotPowerOfTwo { ring_capacity: usize },
-    /// The ring cannot hold the peer's replies beside this side's frames.
-    NoReplyHeadroom { ring_capacity: usize, data_credits: u32 },
+    /// The ring cannot hold the peer's replies beside this side's frames
+    /// and progress requests, or the mesh reserves no progress credit.
+    NoReplyHeadroom { ring_capacity: usize, data_credits: u32, progress_credits: u32 },
 }
 
 impl fmt::Display for MeshConfigRefused {
@@ -88,12 +89,18 @@ impl fmt::Display for MeshConfigRefused {
             // statement of the fabric's ring relation, and the message would
             // name a refused count as the bound once the relation moves
             // (ADR-0192 D5). The function named is the relation.
-            MeshConfigRefused::NoReplyHeadroom { ring_capacity, data_credits } => write!(
-                f,
-                "ring_capacity {ring_capacity} has no reply headroom for data_credits \
-                 {data_credits}: the fabric's ring relation (MeshConfig::has_reply_headroom) \
-                 refuses the pair"
-            ),
+            MeshConfigRefused::NoReplyHeadroom {
+                ring_capacity,
+                data_credits,
+                progress_credits,
+            } => {
+                write!(
+                    f,
+                    "ring_capacity {ring_capacity} has no reply headroom for data_credits \
+                     {data_credits} and progress_credits {progress_credits}: the fabric's ring \
+                     relation (MeshConfig::has_reply_headroom) refuses the triple"
+                )
+            }
         }
     }
 }
@@ -102,14 +109,16 @@ impl std::error::Error for MeshConfigRefused {}
 
 /// The one check of a mesh the plane runs on (ADR-0192 D5): more data
 /// credits per directed pair than the publish fan's reserve, a power-of-two
-/// ring, and the fabric's reply headroom. `const`, so a mesh written as a
-/// constant is checked when the program is built.
+/// ring, and the fabric's reply headroom over the data and progress credits
+/// (ADR-0212 D3). `const`, so a mesh written as a constant is checked when
+/// the program is built.
 ///
 /// # Errors
 /// [`MeshConfigRefused`], in that order of checks.
 pub const fn checked_mesh_config(
     ring_capacity: usize,
     data_credits: u32,
+    progress_credits: u32,
 ) -> Result<MeshConfig, MeshConfigRefused> {
     if data_credits <= FAN_RESERVE_PER_PEER {
         return Err(MeshConfigRefused::BelowFanReserve {
@@ -126,9 +135,13 @@ pub const fn checked_mesh_config(
     if !ring_capacity.is_power_of_two() {
         return Err(MeshConfigRefused::RingNotPowerOfTwo { ring_capacity });
     }
-    let config = MeshConfig { ring_capacity, data_credits };
+    let config = MeshConfig { ring_capacity, data_credits, progress_credits };
     if !config.has_reply_headroom() {
-        return Err(MeshConfigRefused::NoReplyHeadroom { ring_capacity, data_credits });
+        return Err(MeshConfigRefused::NoReplyHeadroom {
+            ring_capacity,
+            data_credits,
+            progress_credits,
+        });
     }
     Ok(config)
 }
@@ -874,6 +887,8 @@ mod tests {
         FanLegRefused, FanLegs, MeshConfigRefused, Paced, PlaneFabric, PointOp, PubFanArgv, Turn,
         checked_mesh_config,
     };
+    use crate::limits::FABRIC_PROGRESS_CREDITS_PER_PEER;
+    use inf_fabric::limits::PROGRESS_CREDITS_PER_RING;
 
     const PEER: CellId = CellId(1);
 
@@ -881,7 +896,14 @@ mod tests {
     /// fabric's relation and its successor with a progress term admit: the
     /// plane on cell 0, and cell 1's raw handle to answer it.
     fn two_cells() -> (PlaneFabric, super::FanReserve, inf_fabric::CellFabric) {
-        let mut cells = Mesh::new(2, MeshConfig { ring_capacity: 16, data_credits: 4 });
+        let mut cells = Mesh::new(
+            2,
+            MeshConfig {
+                ring_capacity: 16,
+                data_credits: 4,
+                progress_credits: PROGRESS_CREDITS_PER_RING,
+            },
+        );
         let peer = cells.pop().expect("two cells");
         let (census, _mark) = CapCensus::new(CellId(0));
         let (plane, reserve) =
@@ -1198,27 +1220,46 @@ mod tests {
     /// the relation; the boundary case reads the fabric's function.
     #[test]
     fn checked_mesh_config_refuses_each_shape_and_reads_the_fabric_relation() {
-        assert!(checked_mesh_config(8, 2).is_ok());
-        assert!(checked_mesh_config(4096, 1024).is_ok());
+        let one = PROGRESS_CREDITS_PER_RING;
+        assert!(checked_mesh_config(8, 2, one).is_ok());
+        assert!(checked_mesh_config(4096, 1024, FABRIC_PROGRESS_CREDITS_PER_PEER).is_ok());
         assert_eq!(
-            checked_mesh_config(8, 1).err(),
+            checked_mesh_config(8, 1, one).err(),
             Some(MeshConfigRefused::BelowFanReserve { data_credits: 1, floor: 2 })
         );
         assert_eq!(
-            checked_mesh_config(8, 5).err(),
-            Some(MeshConfigRefused::NoReplyHeadroom { ring_capacity: 8, data_credits: 5 })
+            checked_mesh_config(8, 5, one).err(),
+            Some(MeshConfigRefused::NoReplyHeadroom {
+                ring_capacity: 8,
+                data_credits: 5,
+                progress_credits: one
+            })
         );
         assert_eq!(
-            checked_mesh_config(12, 2).err(),
+            checked_mesh_config(8, 2, 0).err(),
+            Some(MeshConfigRefused::NoReplyHeadroom {
+                ring_capacity: 8,
+                data_credits: 2,
+                progress_credits: 0
+            }),
+            "a mesh with no progress credit fails the ring check"
+        );
+        assert_eq!(
+            checked_mesh_config(12, 2, one).err(),
             Some(MeshConfigRefused::RingNotPowerOfTwo { ring_capacity: 12 })
         );
-        let boundary = MeshConfig { ring_capacity: 8, data_credits: 4 };
-        assert_eq!(checked_mesh_config(8, 4).is_ok(), boundary.has_reply_headroom());
+        for data_credits in [3, 4] {
+            let boundary = MeshConfig { ring_capacity: 8, data_credits, progress_credits: one };
+            assert_eq!(
+                checked_mesh_config(8, data_credits, one).is_ok(),
+                boundary.has_reply_headroom()
+            );
+        }
         // The ceiling of a peer's parked work (ADR-0177 D6): 1,536 credits
         // pass, 1,537 are refused before the ring relation is read.
-        assert!(checked_mesh_config(4096, 1_536).is_ok());
+        assert!(checked_mesh_config(4096, 1_536, FABRIC_PROGRESS_CREDITS_PER_PEER).is_ok());
         assert_eq!(
-            checked_mesh_config(4096, 1_537).err(),
+            checked_mesh_config(4096, 1_537, FABRIC_PROGRESS_CREDITS_PER_PEER).err(),
             Some(MeshConfigRefused::AboveCeiling { data_credits: 1_537, ceiling: 1_536 })
         );
     }

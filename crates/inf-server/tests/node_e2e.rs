@@ -869,7 +869,14 @@ impl Node {
         for _ in 1..cells {
             listeners.push(listen_reuseport(port).expect("listen same port"));
         }
-        let fabrics = Mesh::new(cells, MeshConfig { ring_capacity: 1024, data_credits: 256 });
+        let fabrics = Mesh::new(
+            cells,
+            MeshConfig {
+                ring_capacity: 1024,
+                data_credits: 256,
+                progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+            },
+        );
         // Catalog before cells (ADR-0015 D3): the id→definition map must
         // exist before any cell replays records that name ids.
         // ADR-0159 A1.5: a test may start the checkpoint clock near the top
@@ -7220,7 +7227,15 @@ fn set_control_refuses_the_checkpoint_issuer_of_another_cell() {
     let (control, _inbox, issuers, _tier) =
         inf_server::ControlHandle::detached::<inf_server::StdSegmentFs>(two, 0)
             .expect("an empty catalog boots");
-    let mut fabrics = Mesh::new(2, MeshConfig { ring_capacity: 64, data_credits: 16 }).into_iter();
+    let mut fabrics = Mesh::new(
+        2,
+        MeshConfig {
+            ring_capacity: 64,
+            data_credits: 16,
+            progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+        },
+    )
+    .into_iter();
     let mut plane = |cell: u16| unwired_plane(cell, 2, fabrics.next().expect("a fabric per cell"));
     let (mut first, mut second) = (plane(0), plane(1));
     let mut issuers = issuers.cells.into_iter();
@@ -7274,7 +7289,15 @@ fn set_control_refuses_an_issuer_of_another_boot() {
     let (other, _other_inbox, other_issuers, _other_tier) =
         inf_server::ControlHandle::detached::<inf_server::StdSegmentFs>(two, 0)
             .expect("an empty catalog boots");
-    let mut fabrics = Mesh::new(2, MeshConfig { ring_capacity: 64, data_credits: 16 }).into_iter();
+    let mut fabrics = Mesh::new(
+        2,
+        MeshConfig {
+            ring_capacity: 64,
+            data_credits: 16,
+            progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+        },
+    )
+    .into_iter();
     let mut plane = unwired_plane(0, 2, fabrics.next().expect("cell 0's fabric"));
     let foreign = other_issuers.cells.into_iter().next().expect("the other boot's cell 0");
     let refused = plane.set_control(control, foreign).expect_err("another boot's issuer");
@@ -7293,7 +7316,15 @@ fn set_control_refuses_a_board_of_another_cell_count() {
     let (control, _inbox, issuers, _tier) =
         inf_server::ControlHandle::detached::<inf_server::StdSegmentFs>(two, 0)
             .expect("an empty catalog boots");
-    let mut fabrics = Mesh::new(4, MeshConfig { ring_capacity: 64, data_credits: 16 }).into_iter();
+    let mut fabrics = Mesh::new(
+        4,
+        MeshConfig {
+            ring_capacity: 64,
+            data_credits: 16,
+            progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+        },
+    )
+    .into_iter();
     let mut plane = unwired_plane(0, 4, fabrics.next().expect("cell 0's fabric"));
     let zero = issuers.cells.into_iter().next().expect("cell 0's issuer");
     let refused = plane.set_control(control, zero).expect_err("a 4-cell plane, a 2-cell board");

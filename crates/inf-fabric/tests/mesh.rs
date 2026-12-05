@@ -12,11 +12,15 @@
 
 use std::collections::HashMap;
 
+use inf_fabric::limits::PROGRESS_CREDITS_PER_RING;
 use inf_fabric::{CellFabric, FabricToken, Mesh, MeshConfig, Op, Outcome, SendError};
 use inf_foundation::{CellId, KeySlot};
 
 fn small_mesh(cells: u16, ring_capacity: usize, data_credits: u32) -> Vec<CellFabric> {
-    Mesh::new(cells, MeshConfig { ring_capacity, data_credits })
+    Mesh::new(
+        cells,
+        MeshConfig { ring_capacity, data_credits, progress_credits: PROGRESS_CREDITS_PER_RING },
+    )
 }
 
 fn read_op(token: FabricToken, key: &[u8]) -> Op<'_> {
@@ -25,7 +29,7 @@ fn read_op(token: FabricToken, key: &[u8]) -> Op<'_> {
 
 #[test]
 fn send_flush_drain_reply_returns_credit() {
-    let mut cells = small_mesh(2, 8, 4);
+    let mut cells = small_mesh(2, 8, 3);
     let mut b = cells.pop().expect("cell 1");
     let mut a = cells.pop().expect("cell 0");
     let to_b = CellId(1);
@@ -164,10 +168,11 @@ fn slow_consumer_growth_is_bounded_by_credits_exactly() {
 #[test]
 fn replies_always_fit_reserved_headroom_under_full_duplex_saturation() {
     // Both directions saturate their data credits, then both reply to
-    // everything. With ring_capacity == 2 × data_credits the replies must
-    // flush completely without a single retry stall — the deadlock-freedom
-    // sizing invariant, exercised at the boundary.
-    let credits = 8u32;
+    // everything. With ring_capacity == 2 × (data_credits + the progress
+    // term) the replies must flush completely without a single retry stall —
+    // the deadlock-freedom sizing invariant, exercised at the boundary.
+    let credits = 7u32;
+    assert_eq!(16, 2 * (credits + PROGRESS_CREDITS_PER_RING), "the boundary, exactly");
     let mut cells = small_mesh(2, 16, credits);
     let mut b = cells.pop().expect("cell 1");
     let mut a = cells.pop().expect("cell 0");
@@ -222,7 +227,7 @@ fn spill_tripwire_counts_oversize_frames() {
     // Packed transport (M0-R1): spills are counted per sealed SLOT — one
     // heap allocation amortized over the whole pack, surfaced at seal time
     // (flush or pack-cap), not per send.
-    let mut cells = small_mesh(2, 8, 4);
+    let mut cells = small_mesh(2, 8, 3);
     let _b = cells.pop();
     let mut a = cells.pop().expect("cell 0");
     let token = a.next_token();
@@ -335,13 +340,20 @@ fn threaded_all_to_all_saturation_quiesces() {
 #[test]
 #[should_panic(expected = "replies must always have headroom")]
 fn mesh_rejects_undersized_rings() {
-    let _ = Mesh::new(2, MeshConfig { ring_capacity: 16, data_credits: 9 });
+    let _ = Mesh::new(
+        2,
+        MeshConfig {
+            ring_capacity: 16,
+            data_credits: 9,
+            progress_credits: PROGRESS_CREDITS_PER_RING,
+        },
+    );
 }
 
 #[test]
 #[should_panic(expected = "Op::Reply goes through CellFabric::reply")]
 fn send_rejects_reply_ops() {
-    let mut cells = small_mesh(2, 8, 4);
+    let mut cells = small_mesh(2, 8, 3);
     let _b = cells.pop();
     let mut a = cells.pop().expect("cell 0");
     let token = a.next_token();

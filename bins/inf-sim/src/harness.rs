@@ -245,7 +245,17 @@ pub struct Scenario {
 /// simulator is built: every scenario's mesh is a `const` through it, so a
 /// refused pair fails the build (ADR-0192 D5).
 pub(crate) const fn scenario_mesh(ring_capacity: usize, data_credits: u32) -> MeshConfig {
-    match inf_server::checked_mesh_config(ring_capacity, data_credits) {
+    progress_mesh(ring_capacity, data_credits, inf_fabric::limits::PROGRESS_CREDITS_PER_RING)
+}
+
+/// A simulator mesh with its progress credits named: the binary's mirror
+/// takes the shipped count, every other scenario the ring's least.
+const fn progress_mesh(
+    ring_capacity: usize,
+    data_credits: u32,
+    progress_credits: u32,
+) -> MeshConfig {
+    match inf_server::checked_mesh_config(ring_capacity, data_credits, progress_credits) {
         Ok(mesh) => mesh,
         Err(_) => panic!("a simulator mesh fails the plane's mesh check"),
     }
@@ -256,9 +266,10 @@ pub(crate) const fn scenario_mesh(ring_capacity: usize, data_credits: u32) -> Me
 pub(crate) const FROZEN_MESH: MeshConfig = scenario_mesh(1024, 256);
 
 /// The shipped binary's mesh, from the rows the binary reads.
-const BINARY_MESH: MeshConfig = scenario_mesh(
+const BINARY_MESH: MeshConfig = progress_mesh(
     inf_server::limits::FABRIC_RING_SLOTS_PER_PEER,
     inf_server::limits::FABRIC_CREDITS_PER_PEER,
+    inf_server::limits::FABRIC_PROGRESS_CREDITS_PER_PEER,
 );
 
 /// `m1-pub-cross`'s mesh: eight credits per directed pair, a window its
