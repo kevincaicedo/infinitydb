@@ -219,7 +219,9 @@ impl AttachTable {
 
     /// The next index `plan` yields, in its order.
     pub(crate) fn next<'a>(&'a mut self, plan: &mut MeasurePlan) -> Option<Measured<'a>> {
-        let (ord, role) = if plan.holders != 0 {
+        // The plant: the building index is measured before the holders.
+        let building_first = cfg!(inf_canary_building_measured_first) && plan.building.is_some();
+        let (ord, role) = if plan.holders != 0 && !building_first {
             let ord = plan.holders.trailing_zeros() as usize;
             plan.holders &= plan.holders - 1;
             (ord, Role::Holder)

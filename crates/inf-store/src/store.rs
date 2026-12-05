@@ -1653,7 +1653,14 @@ impl CellStore {
             RecordKind::StringExtent => WriteKind::StringExtent,
             // The document's bytes are carried: no entry changes (ADR-0223 D5).
             #[cfg(feature = "doc")]
-            RecordKind::JsonDoc => WriteKind::JsonDoc(self.idx.unchanged()),
+            RecordKind::JsonDoc => {
+                // The plant: the carried document measured at the namespace's B.
+                #[cfg(inf_canary_expire_measured)]
+                if !self.idx_canary_measure_carried(key) {
+                    return false;
+                }
+                WriteKind::JsonDoc(self.idx.unchanged())
+            }
             #[cfg(not(feature = "doc"))]
             RecordKind::JsonDoc => {
                 debug_assert!(false, "a slim build holds no document: replay refuses them");

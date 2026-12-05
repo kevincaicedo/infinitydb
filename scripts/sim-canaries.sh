@@ -1308,6 +1308,10 @@ ordered_rows=(
   "inf_canary_borrow_loops crate-test inf-store lib the_leaf_a_removal_empties_borrows_or_merges one borrow"
   # The turn takes the closed, then the kept, then the lowest id. Planted, the id alone.
   "inf_canary_build_turn_by_id crate-test inf-store test:index_maint_meter the_turn_takes_the_kept_before_a_lower_id a kept or closed one waited behind a lower id"
+  # A store's indexes are measured in one order: the holders, then the building index on
+  # what they left (ADR-0223 D15). Planted, the building index first: its share is the
+  # holders', and a state they hold is refused.
+  "inf_canary_building_measured_first crate-test inf-store test:index_maint_meter a_later_index_is_measured_last_and_stops_alone the later build's stop was its"
   # A state's meter is one across its indexes: the building index goes on from what the
   # converged left (ADR-0223 D15). Planted, its share starts anew, so a state spends 2 × B.
   "inf_canary_building_meter_restarts crate-test inf-store test:index_maint_meter a_state_past_the_building_index_parks_it_and_the_holder_keeps_it 2 × B spent on one state"
@@ -1315,6 +1319,9 @@ ordered_rows=(
   # left (ADR-0223 D15). Planted, one pass: a key's build entries precede the next key's
   # holders, which pass the entry cap, and a DEL the holders hold together is refused.
   "inf_canary_building_one_pass crate-test inf-store test:index_maint_meter a_two_key_del_measures_the_holders_first DEL of two keys refused"
+  # The building index's stop at step 1 is its own: noted, and parked where a key changed
+  # (ADR-0223 D17). Planted, it sweeps the participating set, and the holder is vetoed.
+  "inf_canary_building_stop_is_the_set crate-test inf-store test:index_maint_meter a_later_index_is_measured_last_and_stops_alone holder vetoed by a building index's stop"
   # The capped slab's admission compare on the `conn` class, whose cap is the cell's share
   # (ADR-0177 D2), at its control: the fan leg's share of clients on one cell. One task short,
   # the class holds 3 of its 4 and the last client's accept is refused there, so the leg reads
@@ -1539,6 +1546,9 @@ ordered_rows=(
   # unwinds, then closes, frees and releases as it would have. Planted, the drop stops at that
   # future, and the slabs are freed under the live futures after it.
   "inf_canary_executor_drop_stops_at_unwind crate-test inf-runtime test:executor the_executors_drop_resumes_past_an_unwinding_drop drop-unwind-stopped"
+  # EXPIRE and PERSIST carry their document: nothing is admitted, so a B lowered since it was
+  # stored refuses neither (ADR-0223 D5, D15). Planted, the document is measured at B.
+  "inf_canary_expire_measured crate-test inf-store test:index_maint_meter expire_and_persist_leave_every_index EXPIRE refused under a lowered B"
   # The first poll runs in its class's spare, in its slot, where every later poll and the drop
   # find it (ADR-0194 D1's note), and a wake it raises is kept. Planted, the cell moves to another
   # slot of its class at the task's next activation, and the future reads a second address.
@@ -1563,6 +1573,10 @@ ordered_rows=(
   # A flushing slot is written no message published after its mark (ADR-0196 D4). Planted, the
   # delivery writes into it, and a message follows the subscriber's +OK.
   "inf_canary_flushing_takes_delivery m0-capacity push-after-quit --close-leg quit-subscriber"
+  # The gate's eviction of a written key marks both of its runs dead (ADR-0223 D4), since
+  # its hook took both trees' entries. Planted, the holders' run alone: the building tree
+  # keeps none of the key's entries after a SET of the same value.
+  "inf_canary_forget_one_range crate-test inf-store test:index_maint_meter the_gate_s_eviction_of_a_written_key_forgets_both_runs the evicted key's entry stays"
   # A data directory on overlayfs is refused before any lock (ADR-0222 D6). Planted, it passes.
   "inf_canary_fs_check_skipped crate-test inf-server lib overlayfs_alone_is_refused_of_the_file_systems overlayfs is refused"
   # A fabric holder whose waiter drops waits, Orphaned, for its request's one completion, so no
@@ -1774,6 +1788,12 @@ ordered_rows=(
   # The note at step 1 empties every key's building run before it cuts `old` back (ADR-0223
   # D17); the close of step 1 asserts no run names a row past it. Planted, the runs are kept.
   "inf_canary_note_keeps_ranges crate-test inf-store test:index_maint_meter a_note_on_the_second_key_empties_the_first_run range past"
+  # A note at step 1 parks the build only at the bracket's end, where a key changed
+  # (ADR-0223 D17). Planted, it parks at once, for a command that changes nothing.
+  "inf_canary_note_parks_at_open crate-test inf-store test:index_maint_meter a_command_that_changes_nothing_leaves_its_noted_build the build parked by a command that changed nothing"
+  # A noted index is in no commit-half evaluation of its bracket (ADR-0223 D17). Planted, an
+  # unpublished key's evaluation measures it and parks it.
+  "inf_canary_noted_reevaluated crate-test inf-store test:index_maint_meter a_command_that_changes_nothing_leaves_its_noted_build the build parked by a command that changed nothing"
   # A cell makes one ns-apply pump per peer at plane start, the class's `N - 1` slots full at
   # assembly (ADR-0177 D2). Planted, plane start makes one more, and the class refuses it there.
   "inf_canary_ns_apply_pump_extra m0-smoke ns-apply-tasks-full-at-assembly"
@@ -2336,6 +2356,9 @@ ordered_rows=(
   "inf_canary_trim_unbounded crate-test inf-store lib a_tick_keeps_to_its_budget a tick of 0 freed"
   # One walk a store (ADR-0223 D16). Planted, the turn and the walk's begin let a second begin.
   "inf_canary_two_builds_a_store crate-test inf-store test:index_maint_meter a_store_builds_one_index_at_a_time two indexes of one store building"
+  # The bracket's end parks a noted build only where a key changed (ADR-0223 D17). Planted,
+  # it parks it always, so an EXPIRE of a document past the build parks it.
+  "inf_canary_unchanged_parks crate-test inf-store test:index_maint_meter expire_and_persist_leave_every_index EXPIRE parked the build"
   # ADR-0156 D3: only a consumed `Unlinked` or `AlreadyAbsent` drops a file's
   # owner. Planted, the cell drops it at any result, so a failed unlink is
   # never retried, and the dropped namespace's file is on the disk once

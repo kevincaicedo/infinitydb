@@ -511,7 +511,12 @@ fn a_noted_build_parks_only_where_a_key_changed() {
         let refusal = Err(OpError::IndexMaintenance(IdxMaintRefusal::ReserveMemory));
         assert_eq!(set, refusal, "the admit refused");
         let expected = if delete { parked_by_own_measure() } else { walking };
-        assert_eq!(phase(&ks, 2), expected, "deleted: {delete}");
+        let red = if delete {
+            "a deleted key's noted build went on"
+        } else {
+            "the build parked by a command that changed nothing"
+        };
+        assert_eq!(phase(&ks, 2), expected, "{red}");
         settle(&mut ks, &[1, 2], 64);
         if !delete {
             assert_eq!(phase(&ks, 2), AttachState::Converged, "the build went on");
@@ -713,6 +718,223 @@ fn a_spent_removal_meter_sweeps_and_the_write_applies() {
     assert_eq!(ks.idx_counters_total().meter_removal_degraded, 1);
     let frozen = ks.db_mut(0).json_freeze(KEY, NOW).expect("a document").expect("live");
     assert_eq!(&frozen[..], &parse(r#"{"h":[1]}"#)[..], "the write applied");
+}
+
+/// B and the removal start lowered together, as both ship at the ceiling.
+const MEASURED_LAST: MaintLimits =
+    MaintLimits { insert_entries_max: 1_024, removal_entries_max: 1_024, ..MaintLimits::SHIPPED };
+
+/// Index 1 on `$.h[*]` over `d0`, `d1` and `KEY` = `stored`; index 2 on
+/// `$.x[*]` declared after, one document into its walk or still queued; then
+/// `limits`.
+fn later_index(stored: &str, walking: bool, limits: MaintLimits) -> Keyspace {
+    let mut ks = keyspace(&["$.h[*]".to_string()]);
+    for key in [&b"d0"[..], b"d1"] {
+        put(&mut ks, key, r#"{"h":[0]}"#);
+    }
+    put(&mut ks, KEY, stored);
+    declare(&mut ks, 2, "$.x[*]");
+    if walking {
+        ks.idx_backfill_tick(NOW, SLICE);
+        assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "VACUOUS: index 2 walks");
+    }
+    ks.db_mut(0).maint_limits_for_test(limits);
+    ks
+}
+
+/// A later index's stop is its own (ADR-0223 D15, D17): the holder is
+/// measured first, keeps the key and degrades for nothing; the building
+/// index parks, a queued one is not measured. The legs: a state the two
+/// cannot hold together written over one they can, a same-state rewrite of
+/// such a state, and the caps' `DEL`.
+#[test]
+fn a_later_index_is_measured_last_and_stops_alone() {
+    let both = format!(r#"{{"h":{},"x":{}}}"#, array(600, "0"), array(600, "1"));
+    let caps = format!(r#"{{"h":{},"x":{}}}"#, array(8, "0"), array(600, "1"));
+    let capped = MaintLimits { entries_max: 512, ..MEASURED_LAST };
+    let legs = [
+        ("a state past the build", r#"{"h":[0],"x":[1]}"#, both.as_str(), MEASURED_LAST),
+        ("a same-state rewrite", both.as_str(), both.as_str(), MEASURED_LAST),
+        ("the caps' DEL", caps.as_str(), "", capped),
+    ];
+    let red = "the later build's stop was its";
+    for walking in [true, false] {
+        for (leg, stored, written, limits) in legs {
+            let mut ks = later_index(stored, walking, limits);
+            let answer = if written.is_empty() {
+                del(&mut ks).map(drop).map_err(OpError::IndexMaintenance)
+            } else {
+                set_root_answer(&mut ks, &parse(written))
+            };
+            assert_eq!(answer, Ok(()), "{leg}: the write refused: {red}");
+            let vetoed = "holder vetoed by a building index's stop";
+            assert_eq!(phase(&ks, 1), AttachState::Converged, "{leg}: {vetoed}");
+            assert!(degraded(&ks, 1).is_empty(), "{leg}: holder degraded: {red}");
+            assert_eq!(ks.idx_counters_total().meter_removal_degraded, 0, "{leg}: {red}");
+            let kept =
+                if written.is_empty() { BTreeSet::new() } else { rebuilt(&mut ks, "$.h[*]") };
+            assert_eq!(key_entries(&ks, 1), kept, "{leg}: the holder keeps the key");
+            let later = if walking { parked_by_own_measure() } else { AttachState::Queued };
+            assert_eq!(phase(&ks, 2), later, "{leg}: the building one parks, a queued one waits");
+        }
+    }
+}
+
+/// The gate evicts a written key the building index's walk has passed, and
+/// the command's `SET` writes the same value after: the hook takes the dead
+/// document's entries from both trees, and the forget marks both of the key's
+/// runs, so the build's tree takes the key's entries anew and its walk ends
+/// equal to a fresh tree (ADR-0223 D4).
+#[test]
+fn the_gate_s_eviction_of_a_written_key_forgets_both_runs() {
+    let json = r#"{"h":[0],"x":[1]}"#;
+    let mut ks = keyspace(&["$.h[*]".to_string()]);
+    put_volatile(&mut ks, KEY, json);
+    // Two documents behind `KEY` in its home group: the walk passes it first.
+    let (hasher, groups) = (KeyHasher::default(), group_count(&mut ks));
+    let at = hasher.hash(KEY);
+    let behind: Vec<Vec<u8>> = keys_in_group("d", 64, groups, at & (groups - 1))
+        .into_iter()
+        .filter(|key| hasher.hash(key) > at)
+        .take(2)
+        .collect();
+    for key in &behind {
+        put(&mut ks, key, json);
+    }
+    declare(&mut ks, 2, "$.x[*]");
+    ks.idx_backfill_tick(NOW, ONE_DOC);
+    assert!(!key_entries(&ks, 2).is_empty(), "VACUOUS: the walk passed the key");
+    assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "VACUOUS: the build walks on");
+    let idoc = parse(json);
+    let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[KEY], None).expect("admitted");
+    gate_evicts_volatile(&mut ks);
+    assert!(!ks.db_mut(0).exists(KEY, NOW), "VACUOUS: the gate evicted the written key");
+    ks.db_mut(0).json_set(KEY, &document, Default::default(), NOW).expect("set");
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+    settle(&mut ks, &[1, 2], 16);
+    assert_eq!(phase(&ks, 2), AttachState::Converged, "the walk ends");
+    let red = "tree ≠ fresh: the evicted key's entry stays";
+    let docs: Vec<(Vec<u8>, i64)> =
+        behind.into_iter().chain([KEY.to_vec()]).map(|k| (k, 1)).collect();
+    assert_eq!(entries(&ks, 2), expected(&docs), "{red}");
+    assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.h[*]"), "the holder's: {red}");
+}
+
+/// `k0` and `k1` each holding 600 of the building index's `1`s, the entry cap
+/// lowered under their sum: a bracket over both notes the build at step 1.
+fn two_past_the_build() -> Keyspace {
+    let mut ks = building_beside_holder();
+    for key in [&b"k0"[..], b"k1"] {
+        put(&mut ks, key, &format!(r#"{{"h":[0],"x":{}}}"#, array(600, "1")));
+    }
+    let lowered =
+        MaintLimits { insert_entries_max: 1_024, entries_max: 1_000, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    ks
+}
+
+/// Commands over two keys past the building index that change no document,
+/// a `RENAMENX` answering 0, a gate's `-OOM` and a refused admit: their
+/// commit halves evaluate the noted index nowhere, so the build goes on and
+/// converges. A `RENAME` of the same keys publishes, and the build parks
+/// (ADR-0223 D17).
+#[test]
+fn a_command_that_changes_nothing_leaves_its_noted_build() {
+    let pressure = |limit_bytes| PressureConfig {
+        limit_bytes,
+        policy: EvictionPolicy::NoEviction,
+        samples: 5,
+    };
+    use inf_foundation::fault::{self, FaultSpec};
+    use inf_store::fault::IDX_RESERVE_REFUSE;
+    // A new entry under the holder, so the admit reserves and the fault fires.
+    let refused = parse(r#"{"h":[5],"x":[1]}"#);
+    let refused = CanonicalDoc::validate(&refused).expect("canonical fixture");
+    let legs = ["RENAMENX answering 0", "-OOM", "a refused admit", "RENAME"];
+    for leg in legs {
+        let mut ks = two_past_the_build();
+        ks.idx_bracket_enter(NS).expect("the guard is free");
+        let bracket = ks.idx_bracket_begin(NS, &[b"k0", b"k1"], None).expect("admitted");
+        match leg {
+            "RENAMENX answering 0" => assert!(ks.db_mut(0).exists(b"k1", NOW), "the target"),
+            "-OOM" => {
+                ks.set_pressure(pressure(1));
+                assert!(ks.free_for_write(NOW).is_err(), "a 1-byte limit answers -OOM");
+                ks.set_pressure(pressure(0));
+            }
+            "a refused admit" => {
+                fault::arm(IDX_RESERVE_REFUSE, FaultSpec::Always);
+                let set = ks.db_mut(0).json_set(b"k0", &refused, Default::default(), NOW);
+                fault::disarm(IDX_RESERVE_REFUSE);
+                let refusal = Err(OpError::IndexMaintenance(IdxMaintRefusal::ReserveMemory));
+                assert_eq!(set.map(drop), refusal, "the admit refused");
+            }
+            _ => assert_eq!(ks.db_mut(0).rename(b"k0", b"k1", NOW), Ok(true)),
+        }
+        ks.idx_bracket_commit(NS, bracket);
+        ks.idx_bracket_exit(NS);
+        if leg == "RENAME" {
+            assert_eq!(phase(&ks, 2), parked_by_own_measure(), "the published twin parks");
+            continue;
+        }
+        let red = "the build parked by a command that changed nothing";
+        assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "{leg}: {red}");
+        let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
+        ks.db_mut(0).maint_limits_for_test(lowered);
+        settle(&mut ks, &[1, 2], 64);
+        assert_eq!(phase(&ks, 2), AttachState::Converged, "{leg}: the build went on");
+        let docs = [(b"k0".to_vec(), 1), (b"k1".to_vec(), 1)];
+        assert_eq!(entries(&ks, 2), expected(&docs), "{leg}: equal to a fresh tree");
+    }
+}
+
+/// `EXPIRE` and `PERSIST` of a document the building index cannot hold beside
+/// the holder change no document: noted at step 1, the build goes on, and
+/// walked to its end equals a fresh tree; the `DEL` after parks it. A key the
+/// holder took before B was lowered takes both (ADR-0223 D15, D17).
+#[test]
+fn expire_and_persist_leave_every_index() {
+    let deadline = Some(InternalDeadline::At(LATER));
+    for delete in [false, true] {
+        let mut ks = building_beside_holder();
+        put(&mut ks, b"k0", &format!(r#"{{"h":{},"x":{}}}"#, array(8, "0"), array(600, "1")));
+        let lowered =
+            MaintLimits { insert_entries_max: 1_024, entries_max: 512, ..MaintLimits::SHIPPED };
+        ks.db_mut(0).maint_limits_for_test(lowered);
+        for at in [deadline, None] {
+            ks.idx_bracket_enter(NS).expect("the guard is free");
+            let bracket = ks.idx_bracket_begin(NS, &[b"k0"], None).expect("admitted");
+            assert!(ks.db_mut(0).expire(b"k0", at, ExpireCond::Always, NOW), "applied");
+            ks.idx_bracket_commit(NS, bracket);
+            ks.idx_bracket_exit(NS);
+            let red = "EXPIRE parked the build";
+            assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "{red} ({at:?})");
+        }
+        if delete {
+            assert_eq!(del_keys(&mut ks, &[b"k0"]), Ok(()), "the DEL is admitted");
+            assert_eq!(phase(&ks, 2), parked_by_own_measure(), "the DEL after parks it");
+            continue;
+        }
+        let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
+        ks.db_mut(0).maint_limits_for_test(lowered);
+        settle(&mut ks, &[1, 2], 64);
+        assert_eq!(phase(&ks, 2), AttachState::Converged, "the build went on");
+        assert_eq!(entries(&ks, 2), expected(&[(b"k0".to_vec(), 1)]), "equal to a fresh tree");
+    }
+    let mut ks = keyspace(&["$.h[*]".to_string()]);
+    set_root(&mut ks, &parse(&format!(r#"{{"h":{}}}"#, array(600, "0"))));
+    let lowered = MaintLimits { insert_entries_max: 512, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    for at in [deadline, None] {
+        let answer =
+            bracketed(&mut ks, None, |store| store.expire(KEY, at, ExpireCond::Always, NOW));
+        assert_eq!(answer, Ok(true), "EXPIRE refused under a lowered B ({at:?})");
+    }
+    assert!(degraded(&ks, 1).is_empty(), "nothing degrades");
+    assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.h[*]"), "the holder keeps the key");
 }
 
 // ---- the in-place lane ------------------------------------------------------

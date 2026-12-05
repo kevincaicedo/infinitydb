@@ -79,6 +79,10 @@ pub(crate) fn verdict(site: Site, role: Role, stop: EvalStop, keys: usize) -> Ve
         (Site::Step1, Role::KeptBuilding) => Verdict::Note(cause),
         // The plant: a building index's stop in place declines to B.
         (Site::InPlace, Role::Building) if cfg!(inf_canary_patch_stop_declines) => Verdict::Decline,
+        // The plant: a building index's stop at step 1 is the set's, the sweep.
+        (Site::Step1, Role::Building) if cfg!(inf_canary_building_stop_is_the_set) => {
+            Verdict::Degrade(StopCause::Sweep)
+        }
         // The plant: a building index's stop at step 1 refuses the write.
         (Site::Step1, Role::Building) if cfg!(inf_canary_del_refused_for_building) => {
             Verdict::Refuse(stop.refusal())

@@ -677,7 +677,9 @@ impl MaintScratch {
             if !same_key && !cfg!(inf_canary_cover_by_hash) {
                 continue;
             }
-            for run in wk.old {
+            // The plant: the holders' run alone is marked.
+            let runs = if cfg!(inf_canary_forget_one_range) { &wk.old[..1] } else { &wk.old[..] };
+            for &run in runs {
                 for entry in &mut old[run.range()] {
                     entry.ord |= ORD_DEAD;
                 }
@@ -1542,7 +1544,9 @@ impl CellIndexes {
     fn collect(&mut self, hash: u64, root: Option<MatchValue<'_>>, max_matches: u32) -> CommitEnd {
         let Some(root) = root else { return CommitEnd::Fits };
         let (limits, caps) = (EvalLimits { max_matches }, self.limits);
-        let absent = self.scratch.prune_mask | self.scratch.noted_mask();
+        // The plant: the noted index is evaluated with the others.
+        let noted = if cfg!(inf_canary_noted_reevaluated) { 0 } else { self.scratch.noted_mask() };
+        let absent = self.scratch.prune_mask | noted;
         let keys = self.scratch.write_keys.len();
         let CellIndexes { table, scratch, store_counters, .. } = self;
         let MaintScratch { bytes, new: list, new_sums: sums, key_buf, participating, .. } = scratch;
@@ -2575,6 +2579,11 @@ impl CellStore {
             match idx.collect_old(pass, slot, root, max_matches)? {
                 OldEnd::Fits => {}
                 OldEnd::Noted(noted) => {
+                    // The plant: the note parks the build at once, whatever the
+                    // command then changes.
+                    if cfg!(inf_canary_note_parks_at_open) {
+                        idx.table.stop(usize::from(noted.ord), noted.cause);
+                    }
                     idx.scratch.note_at_step1(cut, noted);
                     return Ok(());
                 }
@@ -2683,6 +2692,22 @@ impl CellStore {
         }
         let (hash, max_matches) = (self.hash_key(key), self.cfg.doc_max_path_matches);
         self.idx.prospect(lane, hash, key, idoc, max_matches)
+    }
+
+    /// The plant: a carried document (`EXPIRE`, `PERSIST`) measured as a
+    /// write at the namespace's B; `false` where a holder's stop refuses it.
+    #[cfg(inf_canary_expire_measured)]
+    pub(crate) fn idx_canary_measure_carried(&mut self, key: &[u8]) -> bool {
+        if !self.idx.bracket_open() {
+            return true;
+        }
+        let (hash, max_matches) = (self.hash_key(key), self.cfg.doc_max_path_matches);
+        let CellStore { arena, index, docs, idx, .. } = self;
+        let Some(root) = peek_doc_root(arena, index, docs, key, hash) else { return true };
+        let mark = idx.scratch.mark();
+        let measured = idx.measure_insert(Site::Prospect, hash, (root, 0), max_matches);
+        idx.scratch.truncate(mark);
+        measured.is_ok()
     }
 
     /// Tests: B, the bracket's caps and a walk's units a tick lowered, the
@@ -2809,7 +2834,9 @@ impl CellIndexes {
         let changed = self.scratch.write_keys.iter().any(|wk| {
             wk.died || matches!(wk.admit, AdmitState::Published(Stage::Image | Stage::InPlace))
         });
-        // The plant: the note does not reach the commit half.
+        // The plants: the note does not reach the commit half; it parks the
+        // build whatever the command changed.
+        let changed = changed || cfg!(inf_canary_unchanged_parks);
         if changed && !cfg!(inf_canary_note_forgotten) {
             self.table.stop(usize::from(noted.ord), noted.cause);
         }
