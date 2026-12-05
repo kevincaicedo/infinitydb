@@ -116,8 +116,11 @@ impl RecordIndex {
 
 /// What the wheel's reap borrows from the store while the schedule ticks
 /// (the schedule itself is the one field it cannot reach — I3).
-struct ReapCtx<'a> {
-    arena: &'a mut Arena,
+struct ReapCtx<'a, 'cell> {
+    arena: &'a mut HeldArena,
+    /// The cell's half of the lend: a reap retires through it.
+    lend: &'a mut CellLend<'cell>,
+    store: StoreKey,
     index: &'a mut Index,
     docs: &'a mut DocStore,
     #[cfg(feature = "doc")]
@@ -154,7 +157,7 @@ impl CellStore {
     pub fn new(cfg: StoreConfig, issuer: &mut InstanceIssuer) -> CellStore {
         let evict = EvictState { rng: cfg.evict_seed, ..EvictState::default() };
         CellStore {
-            arena: Arena::new(cfg.arena),
+            arena: HeldArena::new(cfg.arena),
             // Cursor 0: the first tick fast-forwards to `now` (empty wheel).
             index: RecordIndex::new(
                 cfg.initial_keys.max(64),
@@ -168,6 +171,12 @@ impl CellStore {
             idx: crate::index_maint::CellIndexes::new(),
             cfg,
         }
+    }
+
+    /// The instance of this store's record table: what a version's key
+    /// carries, re-minted at each flush and reserve (ADR-0213).
+    pub(crate) fn instance(&self) -> crate::instance::InstanceId {
+        self.index.table.instance()
     }
 
     /// The drain predicate (ADR-0008 A1 O3): the wheel has caught up to
@@ -327,12 +336,15 @@ impl StoreMut<'_> {
         #[cfg(feature = "doc")]
         let max_matches = self.store.cfg.doc_max_path_matches;
         let hasher = self.store.cfg.hasher;
+        let store = self.store_key();
         let CellStore { arena, index, docs, idx, .. } = &mut *self.store;
         let RecordIndex { table, schedule } = index;
         #[cfg(not(feature = "doc"))]
         let _ = &idx;
         let mut ctx = ReapCtx {
             arena,
+            lend: &mut self.lend,
+            store,
             index: table,
             docs,
             #[cfg(feature = "doc")]
@@ -457,8 +469,8 @@ impl StoreMut<'_> {
 
     /// CLOCK aging: drop one reference generation (eviction sweep).
     pub(crate) fn age_record(&mut self, addr: ArenaAddr) {
-        let head = self.store.arena.bytes_mut(addr, 1);
-        head[0] = flags_ref_decrement(head[0]);
+        let head = self.store.arena.head_mut(addr);
+        *head = flags_ref_decrement(*head);
     }
 
     /// Reaps a record the eviction sweep found already expired. An
@@ -534,8 +546,11 @@ impl StoreMut<'_> {
         let payload = doc::payload_of(&self.store.arena, addr, len);
         self.store.index.table.remove(hash, addr);
         let deadline = record_at(&self.store.arena, addr).expire_at_ms();
-        self.store.arena.free(addr, len);
-        self.store.docs.release(payload);
+        // A blob's or a tree's record is a shell no hold names; a string's
+        // or an inline document's is its body.
+        let answer = self.answer_record(addr);
+        self.retire_record((addr, len), answer);
+        self.retire_payload(payload);
         // The plant: a death path that skips the transition, as one that
         // bypassed this choke point would (the canary of O1's stale fire).
         if !cfg!(inf_canary_wheel_death_skips_transition) {
@@ -549,7 +564,8 @@ impl StoreMut<'_> {
     pub(crate) fn remove_renamed_source(&mut self, hash: u64, addr: ArenaAddr, len: usize) {
         self.store.index.table.remove(hash, addr);
         let deadline = record_at(&self.store.arena, addr).expire_at_ms();
-        self.store.arena.free(addr, len);
+        let answer = self.answer_record(addr);
+        self.retire_record((addr, len), answer);
         self.record_died(hash, deadline);
     }
 
@@ -632,8 +648,8 @@ impl StoreMut<'_> {
         match self.store.evict.tracking {
             Tracking::None => {}
             Tracking::Clock => {
-                let head = self.store.arena.bytes_mut(addr, 1);
-                head[0] = flags_ref_saturate(head[0]);
+                let head = self.store.arena.head_mut(addr);
+                *head = flags_ref_saturate(*head);
             }
             Tracking::Lfu => {
                 let roll = self.store.evict.next_roll();
@@ -668,7 +684,7 @@ impl StoreMut<'_> {
         let old_payload = existing.map(|(addr, len)| doc::payload_of(&self.store.arena, addr, len));
         self.write_record_carrying(key, existing, write)?;
         if let Some(payload) = old_payload {
-            self.store.docs.release(payload);
+            self.retire_payload(payload);
         }
         Ok(())
     }
@@ -733,19 +749,33 @@ impl StoreMut<'_> {
         // repeated reads are what saturate recency, so churn cannot
         // impersonate a hot set.
         let written = match existing {
-            Some((addr, old_len)) if self.store.arena.resize_in_place(addr, old_len, new_len) => {
-                self.overwrite_hook(hash, addr, spec.kind);
-                spec.write(self.store.arena.bytes_mut(addr, new_len));
-                addr
-            }
-            Some((addr, old_len)) => {
-                let new_addr = self.store.arena.alloc(new_len).ok_or(OpError::OutOfMemory)?;
-                self.overwrite_hook(hash, addr, spec.kind);
-                spec.write(self.store.arena.bytes_mut(new_addr, new_len));
-                self.store.index.table.replace(hash, addr, new_addr);
-                self.store.arena.free(addr, old_len);
-                new_addr
-            }
+            // A record a reader holds is never rewritten in place: its
+            // replacement is a fresh allocation and it is retired Held.
+            Some((addr, old_len)) => match self.answer_record(addr) {
+                Answer::Unheld(unheld)
+                    if self.store.arena.resize(addr, old_len, new_len, &unheld) =>
+                {
+                    self.overwrite_hook(hash, addr, spec.kind);
+                    spec.write(self.store.arena.bytes_mut(addr, new_len, &unheld));
+                    addr
+                }
+                // Unheld without room in place, or Held: a fresh copy.
+                answer @ (Answer::Unheld(_) | Answer::Held(_)) => {
+                    let new_addr = self
+                        .store
+                        .arena
+                        .build_fresh(|arena| {
+                            let new_addr = arena.alloc(new_len)?;
+                            spec.write(arena.bytes_mut(new_addr, new_len));
+                            Some(new_addr)
+                        })
+                        .ok_or(OpError::OutOfMemory)?;
+                    self.overwrite_hook(hash, addr, spec.kind);
+                    self.store.index.table.replace(hash, addr, new_addr);
+                    self.retire_record((addr, old_len), answer);
+                    new_addr
+                }
+            },
             None => {
                 if self.store.index.needs_grow() {
                     let hasher = self.store.cfg.hasher;
@@ -756,8 +786,15 @@ impl StoreMut<'_> {
                         .grow(|addr, _| hasher.hash(record_at(arena, addr).key()));
                     self.store.stats.index_grows += 1;
                 }
-                let new_addr = self.store.arena.alloc(new_len).ok_or(OpError::OutOfMemory)?;
-                spec.write(self.store.arena.bytes_mut(new_addr, new_len));
+                let new_addr = self
+                    .store
+                    .arena
+                    .build_fresh(|arena| {
+                        let new_addr = arena.alloc(new_len)?;
+                        spec.write(arena.bytes_mut(new_addr, new_len));
+                        Some(new_addr)
+                    })
+                    .ok_or(OpError::OutOfMemory)?;
                 self.store.index.table.insert(hash, new_addr);
                 new_addr
             }
@@ -824,8 +861,8 @@ impl StoreMut<'_> {
         match self.store.evict.tracking {
             Tracking::None => {}
             Tracking::Clock => {
-                let head = self.store.arena.bytes_mut(addr, 1);
-                head[0] = flags_ref_write(head[0]);
+                let head = self.store.arena.head_mut(addr);
+                *head = flags_ref_write(*head);
             }
             Tracking::Lfu => {
                 let roll = self.store.evict.next_roll();
@@ -874,7 +911,7 @@ fn alias(arena: &Arena, hasher: KeyHasher, hash: u64, addr: ArenaAddr) -> Candid
 /// is `now > deadline`), so the least of them + 1 is later than `now`.
 /// `least_deadline_ms` is taken over every member with a deadline, reaped
 /// or not — what the schedule's I4 check at fire compares the node with.
-fn fire_group(ctx: &mut ReapCtx<'_>, hash: u64, now: Nanos) -> GroupFire {
+fn fire_group(ctx: &mut ReapCtx<'_, '_>, hash: u64, now: Nanos) -> GroupFire {
     let (walk, _) = {
         let arena: &Arena = ctx.arena;
         alias_view(ctx.index, hash, |_| false, |addr| alias(arena, ctx.hasher, hash, addr))
@@ -909,7 +946,7 @@ fn fire_group(ctx: &mut ReapCtx<'_>, hash: u64, now: Nanos) -> GroupFire {
 /// The wheel's reap: the ADR-0072 D6 death hook and the record's release,
 /// without the death transition — the node's fate is the fire's answer.
 /// MAINTAIN slices never run inside a command, so no bracket can cover it.
-fn wheel_reap(ctx: &mut ReapCtx<'_>, hash: u64, addr: ArenaAddr, len: usize) {
+fn wheel_reap(ctx: &mut ReapCtx<'_, '_>, hash: u64, addr: ArenaAddr, len: usize) {
     #[cfg(feature = "doc")]
     if ctx.idx.is_active() {
         debug_assert!(!ctx.idx.bracket_open(), "the wheel never ticks inside a bracket");
@@ -919,8 +956,9 @@ fn wheel_reap(ctx: &mut ReapCtx<'_>, hash: u64, addr: ArenaAddr, len: usize) {
     }
     let payload = doc::payload_of(ctx.arena, addr, len);
     ctx.index.remove(hash, addr);
-    ctx.arena.free(addr, len);
-    ctx.docs.release(payload);
+    let answer = ctx.lend.holds().answer(ctx.store.version(ArenaKind::Record, addr.to_raw()));
+    ctx.lend.retire_record(ctx.arena, (addr, len), answer);
+    ctx.lend.retire_payload(ctx.docs, ctx.store, payload);
 }
 
 /// A group fire as the schedule's answer, tallied for `StoreStats`.

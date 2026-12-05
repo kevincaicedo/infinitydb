@@ -1219,6 +1219,11 @@ rows=(
   # the_scan_batching_oracle_judges_pages_and_sets_others_aside holds both), and planted, its
   # judged pages are red.
   "inf_canary_scan_chunk_of_one m4-tiered scan-one-read-an-entry --seed 0x51ee082e"
+  # The hold table's answer while its cell holds no read hold is one load and one branch: it
+  # never reads the listing (ADR-0212 D9). Planted, the branch is gone and every free or rewrite
+  # probes the listing; the store-tier test sees a listing it must not read. Its cost is read
+  # on the shipped node apart, on a quiet box.
+  "inf_canary_reply_answer_probes_always crate-test inf-store lib an_answer_with_no_hold_in_the_cell_reads_no_listing"
 )
 # The rows above keep the order they were added in and take no new row:
 # `historical_rows` counts them, and falls only as one is deleted. The rows

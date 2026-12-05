@@ -1,4 +1,6 @@
-//! A store's mutators borrow their cell (ADR-0224 D1, D2).
+//! A store's mutators borrow their cell (ADR-0224 D1, D2), and a stored
+//! body is freed, moved or edited only with the hold table's answer
+//! (ADR-0212 D9 with A1).
 //!
 //! A cell holds up to sixteen databases and its named namespaces, each a
 //! [`CellStore`] with its own arenas. A step that retires a version a reader
@@ -13,26 +15,399 @@
 //! `StoreMut` dereferences to `&CellStore` and has no `DerefMut`: every
 //! mutation of a store is a method of `StoreMut`, so no `&mut CellStore`
 //! leaves the keyspace.
+//!
+//! The typed free: both arenas of a store are [`HeldArena`]s, which free a
+//! body only for [`CellLend::retire_record`], [`CellLend::retire_payload`]
+//! and the retained free, and rewrite one in place only with an
+//! [`Unheld`]. Only [`CellHolds::answer`] builds an [`Answer`], so a site
+//! that frees or edits a body without asking does not compile. A version a
+//! reader holds is retired Held: its bytes stay at their address, its
+//! charge enters the retained account, and its store's report no longer
+//! counts it (ADR-0212 OD-13).
 
 use core::ops::Deref;
 
+use inf_alloc::{Arena, ArenaAddr, ArenaConfig};
 use inf_log::NsId;
 
 use super::CellStore;
+use crate::doc::{DocPayload, DocStore};
+use crate::instance::InstanceId;
 use crate::keyspace::NamedStore;
+use crate::limits::REPLY_RETAINED_CHARGE_BYTES_MIN;
 
-/// The cell's hold table (ADR-0212 D9): the versions a reader holds, owned
-/// by the keyspace and lent with every store.
-#[derive(Debug, Default)]
-pub struct CellHolds {}
-
-/// The store a lend borrows (ADR-0224 D1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The store a lend borrows (ADR-0224 D1), and a version's store in its
+/// cell's hold table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Lent {
     /// Numbered database `n`, `n < DEFAULT_DBS`.
     Db(usize),
     /// The named namespace whose id this is.
     Named(NsId),
+}
+
+/// Which arena of a store holds a version's body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ArenaKind {
+    /// The record arena: a string's value, an inline document.
+    Record,
+    /// The document arena: a tape's blob, a tree.
+    Doc,
+}
+
+/// A stored version's identity in its cell (ADR-0212 A1.3): its store, the
+/// store's instance, the arena and the address (a tree's root reference).
+/// A freed address is recycled and a flush re-mints the instance, so the
+/// table lists a version only while its bytes are allocated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VersionKey {
+    pub(crate) store: Lent,
+    pub(crate) instance: InstanceId,
+    pub(crate) arena: ArenaKind,
+    pub(crate) addr: u64,
+}
+
+/// The store half of a [`VersionKey`]: a lent store's identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StoreKey {
+    pub(crate) store: Lent,
+    pub(crate) instance: InstanceId,
+}
+
+impl StoreKey {
+    /// The key of the body at `addr` in this store's `arena`.
+    pub(crate) fn version(self, arena: ArenaKind, addr: u64) -> VersionKey {
+        VersionKey { store: self.store, instance: self.instance, arena, addr }
+    }
+}
+
+/// The table's order over versions.
+type KeyOrder = (Lent, InstanceId, ArenaKind, u64);
+
+impl VersionKey {
+    fn order(self) -> KeyOrder {
+        (self.store, self.instance, self.arena, self.addr)
+    }
+}
+
+/// The hold table's answer for a step about to free, move or edit a
+/// version's body (ADR-0212 D9). Not `Copy`, and built only by
+/// [`CellHolds::answer`].
+#[derive(Debug)]
+#[must_use = "a free, move or edit of a stored body takes the hold table's answer"]
+pub enum Answer {
+    /// No reader holds the version: free it inline or edit it in place.
+    Unheld(Unheld),
+    /// A reader holds it: its body stays at its address, a replacement is
+    /// a fresh allocation, and the version is retired Held.
+    Held(HeldMark),
+}
+
+/// No reader holds the version it names: the proof an inline free or an
+/// in-place rewrite takes.
+#[derive(Debug)]
+pub struct Unheld {
+    key: VersionKey,
+}
+
+/// A reader holds the version: the table's entry for it.
+#[derive(Debug)]
+pub struct HeldMark {
+    entry: u32,
+}
+
+/// Bytes a [`HeldArena`] keeps for retired versions, in its store
+/// report's units: `report()` subtracts each from
+/// its field, so a held retirement lowers `used_bytes` as an inline free
+/// would and the retained free moves it no further (ADR-0212 OD-13).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Retained {
+    /// Requested bytes and allocations of record extents
+    /// (`records_live_bytes`, `live_records`).
+    pub(crate) live_bytes: u64,
+    pub(crate) allocs: u64,
+    /// A tape's blob bytes (`doc_tape_bytes`).
+    pub(crate) tape_bytes: u64,
+    /// A tree's node and slack bytes (`doc_arena_bytes`, `doc_slack_bytes`).
+    pub(crate) tree_bytes: u64,
+    pub(crate) slack_bytes: u64,
+}
+
+/// A store's arena behind the typed free (ADR-0224 D2): it frees a body
+/// only for a retirement or the retained free and rewrites one in place
+/// only with an [`Unheld`]. Reads go through `Deref` to the arena; there is
+/// no `DerefMut`. Dropped while it keeps a retired version, it fails its
+/// assert: a store is reset or dropped only after its retained entries are
+/// unlinked ([`CellLend::reset_store`], [`CellLend::drop_store`]).
+pub struct HeldArena {
+    arena: Arena,
+    retained: Retained,
+}
+
+impl Deref for HeldArena {
+    type Target = Arena;
+
+    fn deref(&self) -> &Arena {
+        &self.arena
+    }
+}
+
+impl Drop for HeldArena {
+    fn drop(&mut self) {
+        debug_assert!(
+            std::thread::panicking() || self.retained == Retained::default(),
+            "an arena dropped with retired versions in it: unlink them first",
+        );
+    }
+}
+
+impl HeldArena {
+    pub(crate) fn new(cfg: ArenaConfig) -> HeldArena {
+        HeldArena { arena: Arena::new(cfg), retained: Retained::default() }
+    }
+
+    /// What this arena keeps for retired versions.
+    pub(crate) fn retained(&self) -> Retained {
+        self.retained
+    }
+
+    /// The record head byte at `addr` (its CLOCK bits): outside every
+    /// hold's extent, so it takes no answer.
+    pub(crate) fn head_mut(&mut self, addr: ArenaAddr) -> &mut u8 {
+        &mut self.arena.bytes_mut(addr, 1)[0]
+    }
+
+    /// A stored document record's 15-byte prefix: outside every hold's
+    /// extent, so it takes no answer.
+    #[cfg(feature = "doc")]
+    pub(crate) fn doc_prefix_mut(&mut self, addr: ArenaAddr, len: usize) -> &mut [u8] {
+        let value_off = crate::record::RecordView::new(self.arena.bytes(addr, len)).value_offset();
+        let end = value_off + crate::doc::VALUE_PREFIX_LEN;
+        &mut self.arena.bytes_mut(addr, len)[value_off..end]
+    }
+
+    /// Resizes an allocation in place (`Arena::resize_in_place`) for a
+    /// rewrite no reader can see.
+    pub(crate) fn resize(&mut self, addr: ArenaAddr, old: usize, new: usize, _: &Unheld) -> bool {
+        self.arena.resize_in_place(addr, old, new)
+    }
+
+    /// The bytes of a version no reader holds, or of the record that is
+    /// its shell, to rewrite in place.
+    pub(crate) fn bytes_mut(&mut self, addr: ArenaAddr, len: usize, _: &Unheld) -> &mut [u8] {
+        self.arena.bytes_mut(addr, len)
+    }
+
+    /// The arena, for a document tree's in-place edit or free of the
+    /// version the proof names.
+    #[cfg(feature = "doc")]
+    pub(crate) fn lend(&mut self, _: &Unheld) -> &mut Arena {
+        &mut self.arena
+    }
+
+    /// The arena, for a body this step builds and has not published: it
+    /// allocates, writes, and frees only what `build` itself allocated.
+    pub(crate) fn build_fresh<T>(&mut self, build: impl FnOnce(&mut Arena) -> T) -> T {
+        build(&mut self.arena)
+    }
+
+    /// Frees the allocation of a version no reader holds.
+    pub(crate) fn free(&mut self, addr: ArenaAddr, len: usize, unheld: Unheld) {
+        debug_assert_eq!(unheld.key.addr, addr.to_raw(), "the answer names another version");
+        self.arena.free(addr, len);
+    }
+
+    /// The retained free of a record extent: the field and its retained
+    /// count fall together, so the store's report does not move.
+    fn free_retained(&mut self, addr: ArenaAddr, len: usize) {
+        self.retained.live_bytes -= len as u64;
+        self.retained.allocs -= 1;
+        self.arena.free(addr, len);
+    }
+}
+
+/// What a held retirement keeps until the retained free.
+#[derive(Clone, Copy, Debug)]
+enum Body {
+    /// A record extent in the record arena.
+    Record { addr: ArenaAddr, len: usize },
+    /// A tape's blob or a tree in the document arena.
+    Doc(DocPayload),
+}
+
+/// A version's place in the retained account (ADR-0212 D9 with A1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryState {
+    /// Still its key's version; a reader holds it.
+    Live,
+    /// Retired while a reader held it: kept and charged.
+    Held,
+    /// Retired, and its last hold returned: kept and charged, freed oldest
+    /// first.
+    Queued,
+    /// Its bytes left with its store's arena while a hold still names it;
+    /// the entry leaves with its last hold.
+    Gone,
+}
+
+#[derive(Debug)]
+struct Entry {
+    key: VersionKey,
+    holds: u32,
+    state: EntryState,
+    /// Set at a held retirement.
+    body: Option<Body>,
+    charge_bytes: u64,
+}
+
+/// A read hold on one version: the handle a reader keeps across steps,
+/// never an address.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HoldId(u32);
+
+/// The cell's hold table (ADR-0212 D9 with A1), owned by the keyspace and
+/// lent with every store.
+///
+/// The table is the steel thread's: its entries, listing and queue are
+/// growable vectors that only a hold grows, and no production step takes a
+/// hold yet. The capped table, the Held order and the cap rule replace them
+/// before a stream captures.
+#[derive(Debug, Default)]
+pub struct CellHolds {
+    /// Read holds open in the cell: zero is `answer`'s fast path.
+    holds_live: u32,
+    entries: Vec<Option<Entry>>,
+    vacant: Vec<u32>,
+    /// The versions a hold names that are still their key's, in key order:
+    /// `answer`'s probe.
+    listed: Vec<(KeyOrder, u32)>,
+    /// Queued entries, oldest first.
+    queue: Vec<u32>,
+    /// The retained account, bytes charged (ADR-0212 A1.1).
+    retained_charge_bytes: u64,
+}
+
+impl CellHolds {
+    /// The answer for a step about to free, move or edit `key`'s body:
+    /// while the cell holds no read hold, one load and one branch.
+    #[inline]
+    pub fn answer(&self, key: VersionKey) -> Answer {
+        // The plant: the no-hold branch removed, so every free and rewrite
+        // probes the table: the canary of the fast path's cost.
+        if self.holds_live == 0 && !cfg!(inf_canary_reply_answer_probes_always) {
+            return Answer::Unheld(Unheld { key });
+        }
+        self.probe(key)
+    }
+
+    fn probe(&self, key: VersionKey) -> Answer {
+        match self.listed.binary_search_by_key(&key.order(), |(order, _)| *order) {
+            Ok(at) => Answer::Held(HeldMark { entry: self.listed[at].1 }),
+            Err(_) => Answer::Unheld(Unheld { key }),
+        }
+    }
+
+    /// The retained account's charged bytes, the cell's
+    /// (`reply_retained_bytes`).
+    #[must_use]
+    pub fn retained_charge_bytes(&self) -> u64 {
+        self.retained_charge_bytes
+    }
+
+    /// Read holds open in the cell.
+    #[must_use]
+    pub fn holds_live(&self) -> u32 {
+        self.holds_live
+    }
+
+    /// Takes a read hold on `key`, the live version of its key.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn capture(&mut self, key: VersionKey) -> HoldId {
+        let entry = match self.listed.binary_search_by_key(&key.order(), |(order, _)| *order) {
+            Ok(at) => self.listed[at].1,
+            Err(at) => {
+                let fresh =
+                    Entry { key, holds: 0, state: EntryState::Live, body: None, charge_bytes: 0 };
+                let entry = self.occupy(fresh);
+                self.listed.insert(at, (key.order(), entry));
+                entry
+            }
+        };
+        self.entry_mut(entry).holds += 1;
+        self.holds_live += 1;
+        HoldId(entry)
+    }
+
+    /// Returns a read hold: a Held version left with none becomes Queued, a
+    /// gone one's entry leaves.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn return_hold(&mut self, hold: HoldId) {
+        let HoldId(entry) = hold;
+        let left = {
+            let it = self.entry_mut(entry);
+            it.holds -= 1;
+            it.holds
+        };
+        self.holds_live -= 1;
+        if left > 0 {
+            return;
+        }
+        match self.entry_mut(entry).state {
+            EntryState::Live => {
+                let key = self.entry_mut(entry).key;
+                self.unlist(key);
+                self.vacate(entry);
+            }
+            EntryState::Held => {
+                self.entry_mut(entry).state = EntryState::Queued;
+                self.queue.push(entry);
+            }
+            EntryState::Gone => self.vacate(entry),
+            EntryState::Queued => debug_assert!(false, "a Queued version has no hold"),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn occupy(&mut self, entry: Entry) -> u32 {
+        if let Some(at) = self.vacant.pop() {
+            self.entries[at as usize] = Some(entry);
+            return at;
+        }
+        let at = u32::try_from(self.entries.len()).expect("hold entries fit in u32");
+        self.entries.push(Some(entry));
+        at
+    }
+
+    fn vacate(&mut self, entry: u32) {
+        self.entries[entry as usize] = None;
+        self.vacant.push(entry);
+    }
+
+    fn entry_mut(&mut self, entry: u32) -> &mut Entry {
+        self.entries[entry as usize].as_mut().expect("a hold names a live entry")
+    }
+
+    fn unlist(&mut self, key: VersionKey) {
+        if let Ok(at) = self.listed.binary_search_by_key(&key.order(), |(order, _)| *order) {
+            self.listed.remove(at);
+        }
+    }
+
+    /// A held retirement: the entry leaves the listing, is kept and charged
+    /// at least the least charge (ADR-0212 A1.1).
+    fn retire_held(&mut self, mark: HeldMark, body: Body, bytes: u64) {
+        let charge = bytes.max(REPLY_RETAINED_CHARGE_BYTES_MIN);
+        let key = {
+            let entry = self.entry_mut(mark.entry);
+            debug_assert_eq!(entry.state, EntryState::Live);
+            entry.state = EntryState::Held;
+            entry.body = Some(body);
+            entry.charge_bytes = charge;
+            entry.key
+        };
+        self.unlist(key);
+        self.retained_charge_bytes += charge;
+    }
 }
 
 /// The cell's stores other than the lent one, split around it. Reachable
@@ -44,8 +419,31 @@ pub struct OtherArenas<'a> {
     named: [&'a mut [NamedStore]; 2],
 }
 
+impl OtherArenas<'_> {
+    /// The other store `store` names, found by id: a database by its index,
+    /// a named store by binary search.
+    fn find(&mut self, store: Lent) -> Option<&mut CellStore> {
+        match store {
+            Lent::Db(db) => {
+                let [before, after] = &mut self.dbs;
+                let found = if db < before.len() {
+                    before.get_mut(db)
+                } else {
+                    after.get_mut(db.checked_sub(before.len() + 1)?)
+                };
+                found?.as_deref_mut()
+            }
+            Lent::Named(id) => self.named.iter_mut().find_map(|side| {
+                let at = side.binary_search_by_key(&id.0, |entry| entry.id.0).ok()?;
+                Some(side[at].store.as_mut())
+            }),
+        }
+    }
+}
+
 /// The cell's half of a lend: its hold table and its other stores.
 pub struct CellLend<'a> {
+    lent: Lent,
     holds: &'a mut CellHolds,
     others: OtherArenas<'a>,
 }
@@ -64,6 +462,222 @@ impl CellLend<'_> {
         let dbs = self.others.dbs.iter().flat_map(|side| side.iter()).flatten().count();
         dbs + self.others.named.iter().map(|side| side.len()).sum::<usize>()
     }
+
+    /// Retires a record extent (ADR-0212 D9): unheld, freed inline; held,
+    /// kept at its address, charged, and out of its store's report.
+    pub(crate) fn retire_record(
+        &mut self,
+        records: &mut HeldArena,
+        (addr, len): (ArenaAddr, usize),
+        answer: Answer,
+    ) {
+        match answer {
+            Answer::Unheld(unheld) => records.free(addr, len, unheld),
+            Answer::Held(mark) => {
+                records.retained.live_bytes += len as u64;
+                records.retained.allocs += 1;
+                self.holds.retire_held(mark, Body::Record { addr, len }, len as u64);
+            }
+        }
+    }
+
+    /// Retires a document payload: a blob or a tree takes the answer for
+    /// its key; an inline body lies in its record, retired with it, so only
+    /// the domain's counters move.
+    pub(crate) fn retire_payload(
+        &mut self,
+        docs: &mut DocStore,
+        store: StoreKey,
+        payload: DocPayload,
+    ) {
+        let Some(addr) = payload_key(payload) else {
+            docs.release_logical(payload);
+            return;
+        };
+        match self.holds.answer(store.version(ArenaKind::Doc, addr)) {
+            Answer::Unheld(unheld) => docs.release(payload, unheld),
+            Answer::Held(mark) => {
+                let bytes = docs.retain(payload);
+                self.holds.retire_held(mark, Body::Doc(payload), bytes);
+            }
+        }
+    }
+
+    /// Frees the oldest Queued version where it lies, in `own` or another
+    /// store of the cell; `false` when none is Queued.
+    pub(crate) fn free_queued_oldest(&mut self, own: &mut CellStore) -> bool {
+        if self.holds.queue.is_empty() {
+            return false;
+        }
+        let entry = self.holds.queue.remove(0);
+        let (key, body, charge) = {
+            let it = self.holds.entry_mut(entry);
+            debug_assert_eq!(it.state, EntryState::Queued);
+            (it.key, it.body.take().expect("a Queued version keeps its body"), it.charge_bytes)
+        };
+        let lent = self.lent;
+        let store = if key.store == lent {
+            own
+        } else {
+            self.others.find(key.store).expect("a retained version's store is materialized")
+        };
+        // A release assert: a free in another instance frees another
+        // version's bytes.
+        assert_eq!(store.instance(), key.instance, "a retained free in another store instance");
+        free_body(store, body);
+        self.holds.retained_charge_bytes -= charge;
+        self.holds.vacate(entry);
+        true
+    }
+
+    /// Unlinks and uncharges every entry of the lent store before its
+    /// arenas are reset or dropped (ADR-0224 D2): a Held or Queued version leaves
+    /// with the arena, and a hold on it learns at its own step.
+    fn unlink_store(&mut self, store: &mut CellStore) {
+        let instance = store.instance();
+        let lent = self.lent;
+        let holds = &mut *self.holds;
+        holds.queue.retain(|entry| {
+            holds.entries[*entry as usize].as_ref().is_some_and(|it| it.key.store != lent)
+        });
+        holds.listed.retain(|(order, _)| order.0 != lent);
+        for at in 0..holds.entries.len() {
+            let Some(entry) = holds.entries[at].as_mut() else { continue };
+            if entry.key.store != lent || entry.state == EntryState::Gone {
+                continue;
+            }
+            debug_assert_eq!(entry.key.instance, instance, "a store keeps one instance's entries");
+            if let Some(body) = entry.body.take() {
+                unretain(store, body);
+                holds.retained_charge_bytes -= entry.charge_bytes;
+            }
+            entry.state = EntryState::Gone;
+            if entry.holds == 0 {
+                holds.entries[at] = None;
+                holds.vacant.push(u32::try_from(at).expect("hold entries fit in u32"));
+            }
+        }
+    }
+
+    /// A flush: the store's retained entries unlinked and uncharged, then
+    /// its arenas replaced whole under a new instance (ADR-0212 A1.3).
+    pub(crate) fn reset_store(&mut self, store: &mut CellStore) {
+        self.unlink_store(store);
+        store.arena = HeldArena::new(store.cfg.arena);
+        store.docs.reset(&store.cfg);
+    }
+
+    /// A namespace drop or the boot re-seed: the store's retained entries
+    /// unlinked and uncharged, then the store dropped.
+    pub(crate) fn drop_store(&mut self, mut store: Box<CellStore>) {
+        self.unlink_store(&mut store);
+        drop(store);
+    }
+}
+
+/// A blob's or a tree's key address; `None` for a body in its record.
+fn payload_key(payload: DocPayload) -> Option<u64> {
+    match payload {
+        DocPayload::None => None,
+        #[cfg(feature = "doc")]
+        DocPayload::Inline { .. } => None,
+        #[cfg(feature = "doc")]
+        DocPayload::Blob { addr, .. } => Some(addr.to_raw()),
+        #[cfg(feature = "doc")]
+        DocPayload::Tree { root, .. } => Some(root.to_raw()),
+    }
+}
+
+/// The retained free of a body where it lies.
+fn free_body(store: &mut CellStore, body: Body) {
+    match body {
+        Body::Record { addr, len } => store.arena.free_retained(addr, len),
+        Body::Doc(payload) => store.docs.free_retained(payload),
+    }
+}
+
+/// A body that leaves with its store's arena: its retained count falls,
+/// and the arena takes its bytes.
+fn unretain(store: &mut CellStore, body: Body) {
+    match body {
+        Body::Record { len, .. } => {
+            store.arena.retained.live_bytes -= len as u64;
+            store.arena.retained.allocs -= 1;
+        }
+        Body::Doc(payload) => store.docs.unretain(payload),
+    }
+}
+
+#[cfg(feature = "doc")]
+impl DocStore {
+    /// A held retirement of a blob or a tree: the document leaves the
+    /// domain's live counts, and its bytes stay, kept by the arena's
+    /// retained count, which the report subtracts. Returns the bytes its
+    /// free will release.
+    fn retain(&mut self, payload: DocPayload) -> u64 {
+        let bytes = match payload {
+            DocPayload::Blob { addr, len } => {
+                let dict_len = crate::doc::dict_len_of(self.arena.bytes(addr, len as usize));
+                crate::doc::shift(&mut self.domain.intern_bytes, dict_len as usize, 0);
+                self.arena.retained.tape_bytes += u64::from(len);
+                u64::from(len)
+            }
+            DocPayload::Tree { mem, .. } => {
+                self.arena.retained.tree_bytes += mem.node_bytes as u64;
+                self.arena.retained.slack_bytes += mem.slack_bytes as u64;
+                (mem.node_bytes + mem.slack_bytes) as u64
+            }
+            DocPayload::None | DocPayload::Inline { .. } => {
+                debug_assert!(false, "only a blob or a tree lies in the document arena");
+                return 0;
+            }
+        };
+        self.domain.docs_live -= 1;
+        bytes
+    }
+
+    /// The retained free of a blob or a tree: the domain's field and the
+    /// arena's retained count fall together, so the report does not move.
+    fn free_retained(&mut self, payload: DocPayload) {
+        self.unretain(payload);
+        match payload {
+            DocPayload::Blob { addr, len } => {
+                crate::doc::shift(&mut self.domain.tape_bytes, len as usize, 0);
+                self.arena.arena.free(addr, len as usize);
+            }
+            DocPayload::Tree { root, mem } => {
+                crate::doc::shift(&mut self.domain.arena_bytes, mem.node_bytes, 0);
+                crate::doc::shift(&mut self.domain.slack_bytes, mem.slack_bytes, 0);
+                inf_doc::ArenaDoc::from_parts(root, mem).free(&mut self.arena.arena);
+            }
+            DocPayload::None | DocPayload::Inline { .. } => {}
+        }
+    }
+
+    /// A kept blob or tree that leaves with its arena.
+    fn unretain(&mut self, payload: DocPayload) {
+        let kept = &mut self.arena.retained;
+        match payload {
+            DocPayload::Blob { len, .. } => kept.tape_bytes -= u64::from(len),
+            DocPayload::Tree { mem, .. } => {
+                kept.tree_bytes -= mem.node_bytes as u64;
+                kept.slack_bytes -= mem.slack_bytes as u64;
+            }
+            DocPayload::None | DocPayload::Inline { .. } => {}
+        }
+    }
+}
+
+/// Without documents no body lies in a document arena.
+#[cfg(not(feature = "doc"))]
+impl DocStore {
+    fn retain(&mut self, _payload: DocPayload) -> u64 {
+        0
+    }
+
+    fn free_retained(&mut self, _payload: DocPayload) {}
+
+    fn unretain(&mut self, _payload: DocPayload) {}
 }
 
 /// A store lent with its cell: the receiver of every mutation of a store
@@ -99,6 +713,40 @@ impl<'a> StoreMut<'a> {
     #[must_use]
     pub fn cell(&self) -> &CellLend<'_> {
         &self.lend
+    }
+
+    /// The lent store's identity in its cell's hold table.
+    pub(crate) fn store_key(&self) -> StoreKey {
+        StoreKey { store: self.lend.lent, instance: self.store.instance() }
+    }
+
+    /// The hold table's answer for the record at `addr`.
+    pub(crate) fn answer_record(&self, addr: ArenaAddr) -> Answer {
+        self.lend.holds.answer(self.store_key().version(ArenaKind::Record, addr.to_raw()))
+    }
+
+    /// The hold table's answer for the document body at `addr` (a tape's
+    /// blob address, a tree's root reference).
+    #[cfg(feature = "doc")]
+    pub(crate) fn answer_doc(&self, addr: u64) -> Answer {
+        self.lend.holds.answer(self.store_key().version(ArenaKind::Doc, addr))
+    }
+
+    /// Retires the lent store's record at `(addr, len)` with `answer`.
+    pub(crate) fn retire_record(&mut self, record: (ArenaAddr, usize), answer: Answer) {
+        self.lend.retire_record(&mut self.store.arena, record, answer);
+    }
+
+    /// Retires a document payload of the lent store.
+    pub(crate) fn retire_payload(&mut self, payload: DocPayload) {
+        let store = self.store_key();
+        self.lend.retire_payload(&mut self.store.docs, store, payload);
+    }
+
+    /// Frees the cell's oldest Queued version where it lies; `false` when
+    /// none is Queued.
+    pub fn free_queued_oldest(&mut self) -> bool {
+        self.lend.free_queued_oldest(self.store)
     }
 }
 
@@ -159,14 +807,37 @@ impl CellStores {
         if let Some(at) = position.checked_sub(dbs_len) {
             let (before, rest) = self.named.split_at_mut_checked(at)?;
             let (this, after) = rest.split_first_mut()?;
+            let lent = Lent::Named(this.id);
             let others = OtherArenas { dbs: [&mut self.dbs, &mut []], named: [before, after] };
-            return Some(StoreMut { store: this.store.as_mut(), lend: CellLend { holds, others } });
+            let lend = CellLend { lent, holds, others };
+            return Some(StoreMut { store: this.store.as_mut(), lend });
         }
         let (before, rest) = self.dbs.split_at_mut(position);
         let (this, after) = rest.split_first_mut()?;
         let store = this.as_deref_mut()?;
         let others = OtherArenas { dbs: [before, after], named: [&mut self.named, &mut []] };
-        Some(StoreMut { store, lend: CellLend { holds, others } })
+        Some(StoreMut { store, lend: CellLend { lent: Lent::Db(position), holds, others } })
+    }
+
+    /// Drops named store `id` after unlinking its retained entries (a
+    /// namespace drop). `false` when it is not materialized.
+    pub(crate) fn drop_named(&mut self, holds: &mut CellHolds, id: NsId) -> bool {
+        let Ok(at) = self.named_position(id) else { return false };
+        let entry = self.named.remove(at);
+        let others =
+            OtherArenas { dbs: [&mut self.dbs, &mut []], named: [&mut self.named, &mut []] };
+        CellLend { lent: Lent::Named(id), holds, others }.drop_store(entry.store);
+        true
+    }
+
+    /// Drops every named store, each after unlinking its retained entries
+    /// (the boot re-seed).
+    pub(crate) fn drop_all_named(&mut self, holds: &mut CellHolds) {
+        while let Some(entry) = self.named.pop() {
+            let others =
+                OtherArenas { dbs: [&mut self.dbs, &mut []], named: [&mut self.named, &mut []] };
+            CellLend { lent: Lent::Named(entry.id), holds, others }.drop_store(entry.store);
+        }
     }
 }
 
@@ -179,6 +850,8 @@ mod tests {
     use crate::Keyspace;
     use crate::ns::{NsMode, NsSpec};
     use crate::store::{Lent, StoreConfig};
+
+    use super::{Answer, ArenaKind};
 
     fn memory_spec(id: u32, name: &[u8]) -> NsSpec {
         NsSpec {
@@ -216,5 +889,25 @@ mod tests {
         assert!(ks.lend(Lent::Db(16)).is_none(), "past the last database");
         assert!(ks.lend(Lent::Named(NsId(19))).is_none(), "not this cell's");
         assert_eq!(ks.ns_store(NsId(17)).map(|s| s.len()), Some(0));
+    }
+
+    /// ADR-0212 D9: while the cell holds no read hold, the answer is one
+    /// load and one branch and never reads the listing. The test lists a
+    /// version under a hold count of zero, a state no capture leaves, so an
+    /// answer that probes anyway (the canary's build) reads it and answers
+    /// Held.
+    #[test]
+    fn an_answer_with_no_hold_in_the_cell_reads_no_listing() {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        let store = ks.db_mut(0);
+        let key = store.store_key().version(ArenaKind::Record, 64);
+        let hold = store.lend.holds.capture(key);
+        assert!(matches!(store.lend.holds.answer(key), Answer::Held(_)), "a held version");
+        store.lend.holds.holds_live = 0;
+        let answer = store.lend.holds.answer(key);
+        assert!(matches!(answer, Answer::Unheld(_)), "the no-hold branch read the listing");
+        store.lend.holds.holds_live = 1;
+        store.lend.holds.return_hold(hold);
+        assert_eq!(store.lend.holds.holds_live(), 0);
     }
 }

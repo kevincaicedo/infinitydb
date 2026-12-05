@@ -26,6 +26,9 @@
 
 #[cfg(feature = "doc")]
 use crate::store::StoreMut;
+use crate::store::Unheld;
+#[cfg(feature = "doc")]
+use crate::store::{Answer, HeldArena};
 #[cfg(feature = "doc")]
 use inf_alloc::{Arena, ArenaAddr};
 #[cfg(feature = "doc")]
@@ -133,7 +136,7 @@ pub struct DocDomain {
 /// Move a counter by `after − before` with overflow checks — domain
 /// counters may shrink (tree edits free nodes) but never go negative.
 #[cfg(feature = "doc")]
-fn shift(counter: &mut u64, before: usize, after: usize) {
+pub(crate) fn shift(counter: &mut u64, before: usize, after: usize) {
     *counter = counter
         .checked_add(after as u64)
         .expect("domain counter overflow")
@@ -298,12 +301,12 @@ fn decode_tree_handle(value: &[u8]) -> (DocRef, DocMemReport, u32) {
 
 /// Interned key-table region length of stored idoc bytes (0 when plain).
 #[cfg(all(feature = "doc", feature = "doc-intern-keys"))]
-fn dict_len_of(idoc: &[u8]) -> u32 {
+pub(crate) fn dict_len_of(idoc: &[u8]) -> u32 {
     TapeDoc::from_validated_bytes(idoc).dict_len() as u32
 }
 
 #[cfg(all(feature = "doc", not(feature = "doc-intern-keys")))]
-fn dict_len_of(_idoc: &[u8]) -> u32 {
+pub(crate) fn dict_len_of(_idoc: &[u8]) -> u32 {
     0
 }
 
@@ -313,8 +316,9 @@ fn dict_len_of(_idoc: &[u8]) -> u32 {
 /// a reusable ingest scratch buffer. A fieldless no-op without the `doc`
 /// feature (ADR-0037 D7).
 pub(crate) struct DocStore {
+    /// The document arena, behind the typed free (ADR-0224 D2).
     #[cfg(feature = "doc")]
-    pub(crate) arena: Arena,
+    pub(crate) arena: HeldArena,
     #[cfg(feature = "doc")]
     pub(crate) domain: DocDomain,
     #[cfg(feature = "doc")]
@@ -340,19 +344,21 @@ impl DocStore {
     /// The ADR-0043 scalar probe over the record at `(addr, len)` in
     /// whichever form it is stored, its tree's accounting and handle kept.
     /// `admit` is asked once, before the probe's write.
+    /// `unheld` is the answer for the document's body: no reader holds it.
     fn patch_scalar(
         &mut self,
-        arena: &mut Arena,
+        arena: &mut HeldArena,
         (addr, len): (ArenaAddr, usize),
         program: &inf_doc::PathProgram,
         op: &ApplyOp<'_>,
         admit: impl FnOnce() -> ScalarLane,
+        unheld: &Unheld,
     ) -> Result<ScalarPatch, ApplyError> {
         let view = RecordView::new(arena.bytes(addr, len));
         let value_off = view.value_offset();
         match view.value()[0] {
             FORM_INLINE => {
-                let record = arena.bytes_mut(addr, len);
+                let record = arena.bytes_mut(addr, len, unheld);
                 patch_scalar_in_place(
                     &mut record[value_off + VALUE_PREFIX_LEN..],
                     program,
@@ -363,7 +369,7 @@ impl DocStore {
             FORM_TAPE => {
                 let (doc_addr, doc_len) = decode_tape_handle(view.value());
                 patch_scalar_in_place(
-                    self.arena.bytes_mut(doc_addr, doc_len as usize),
+                    self.arena.bytes_mut(doc_addr, doc_len as usize, unheld),
                     program,
                     op,
                     admit,
@@ -374,14 +380,15 @@ impl DocStore {
                 let lineage = lineage_of(view.value());
                 let (root, before, frozen_len) = decode_tree_handle(view.value());
                 let mut doc = ArenaDoc::from_parts(root, before);
-                let verdict = doc.patch_scalar(&mut self.arena, program, op, admit)?;
+                let verdict = doc.patch_scalar(self.arena.lend(unheld), program, op, admit)?;
                 if matches!(verdict, ScalarPatch::Number(_) | ScalarPatch::Toggled(_)) {
                     let after = doc.report();
                     shift(&mut self.domain.arena_bytes, before.node_bytes, after.node_bytes);
                     shift(&mut self.domain.slack_bytes, before.slack_bytes, after.slack_bytes);
                     let handle =
                         encode_tree_handle(doc.root_ref(), after, frozen_len, cadence, lineage);
-                    arena.bytes_mut(addr, len)[value_off..value_off + 35].copy_from_slice(&handle);
+                    let record = arena.bytes_mut(addr, len, unheld);
+                    record[value_off..value_off + 35].copy_from_slice(&handle);
                 }
                 Ok(verdict)
             }
@@ -391,7 +398,7 @@ impl DocStore {
 
     pub fn new(cfg: &StoreConfig) -> DocStore {
         DocStore {
-            arena: Arena::new(cfg.doc_arena),
+            arena: HeldArena::new(cfg.doc_arena),
             domain: DocDomain::default(),
             scratch: Vec::new(),
             freeze: FreezeScratch::default(),
@@ -405,9 +412,17 @@ impl DocStore {
     }
 
     #[inline]
+    /// A document retired while a reader held it is counted by the cell's
+    /// retained account, not here: the domain's tape, tree and slack bytes
+    /// subtract what the arena keeps (ADR-0212 OD-13).
     pub fn report(&self) -> DocStoreReport {
+        let kept = self.arena.retained();
+        let mut domain = self.domain;
+        domain.tape_bytes -= kept.tape_bytes;
+        domain.arena_bytes -= kept.tree_bytes;
+        domain.slack_bytes -= kept.slack_bytes;
         DocStoreReport {
-            domain: self.domain,
+            domain,
             resident_bytes: self.arena.report().resident_bytes,
             scratch_bytes: (self.scratch.capacity() + self.freeze.bytes()) as u64,
         }
@@ -460,29 +475,45 @@ impl DocStore {
         }
     }
 
-    /// Release a captured payload: frees blob bytes / tree subtrees and
-    /// keeps the domain exact. The one choke point (ADR-0037 D3).
-    pub fn release(&mut self, payload: DocPayload) {
+    /// Release a captured payload no reader holds: frees blob bytes / tree
+    /// subtrees and keeps the domain exact. The one choke point (ADR-0037
+    /// D3); `unheld` is the hold table's answer for the payload's body.
+    pub fn release(&mut self, payload: DocPayload, unheld: Unheld) {
         match payload {
-            DocPayload::None => return,
-            DocPayload::Inline { idoc_len, dict_len } => {
-                shift(&mut self.domain.inline_bytes, idoc_len as usize, 0);
-                shift(&mut self.domain.intern_bytes, dict_len as usize, 0);
-                self.domain.inline_docs -= 1;
+            DocPayload::None | DocPayload::Inline { .. } => {
+                self.release_logical(payload);
+                return;
             }
             DocPayload::Blob { addr, len } => {
                 let dict_len = dict_len_of(self.arena.bytes(addr, len as usize));
-                self.arena.free(addr, len as usize);
+                self.arena.free(addr, len as usize, unheld);
                 shift(&mut self.domain.tape_bytes, len as usize, 0);
                 shift(&mut self.domain.intern_bytes, dict_len as usize, 0);
             }
             DocPayload::Tree { root, mem } => {
-                ArenaDoc::from_parts(root, mem).free(&mut self.arena);
+                ArenaDoc::from_parts(root, mem).free(self.arena.lend(&unheld));
                 shift(&mut self.domain.arena_bytes, mem.node_bytes, 0);
                 shift(&mut self.domain.slack_bytes, mem.slack_bytes, 0);
             }
         }
         self.domain.docs_live -= 1;
+    }
+
+    /// Release a payload whose body is its record's, or none: the domain's
+    /// counters only, the record retired with it.
+    pub fn release_logical(&mut self, payload: DocPayload) {
+        match payload {
+            DocPayload::None => {}
+            DocPayload::Inline { idoc_len, dict_len } => {
+                shift(&mut self.domain.inline_bytes, idoc_len as usize, 0);
+                shift(&mut self.domain.intern_bytes, dict_len as usize, 0);
+                self.domain.inline_docs -= 1;
+                self.domain.docs_live -= 1;
+            }
+            DocPayload::Blob { .. } | DocPayload::Tree { .. } => {
+                debug_assert!(false, "a blob or a tree takes the hold table's answer");
+            }
+        }
     }
 }
 
@@ -533,7 +564,9 @@ impl DocStore {
     #[inline]
     pub fn prefetch_root(&self, _view: RecordView<'_>) {}
 
-    pub fn release(&mut self, _payload: DocPayload) {}
+    pub fn release(&mut self, _payload: DocPayload, _unheld: Unheld) {}
+
+    pub fn release_logical(&mut self, _payload: DocPayload) {}
 }
 
 // ---- CellStore document API (feature `doc`) --------------------------------
@@ -882,6 +915,16 @@ impl StoreMut<'_> {
         if view.type_tag() != TypeTag::JsonDoc {
             return Err(OpError::WrongType);
         }
+        // A document a reader holds is never patched in place: the general
+        // path writes a fresh one and retires this one Held.
+        let answer = match view.value()[0] {
+            FORM_INLINE => self.answer_record(addr),
+            FORM_TAPE => self.answer_doc(decode_tape_handle(view.value()).0.to_raw()),
+            _ => self.answer_doc(decode_tree_handle(view.value()).0.to_raw()),
+        };
+        let Answer::Unheld(unheld) = answer else {
+            return Ok(Some(ScalarPatch::Unsupported(inf_doc::Unapplied::held())));
+        };
         let hash = self.store.idx.is_active().then(|| self.hash_key(key));
         let mut admitted = None;
         let idx = &mut self.store.idx;
@@ -894,13 +937,19 @@ impl StoreMut<'_> {
             admitted = Some(answer);
             if open { ScalarLane::Open } else { ScalarLane::Declined }
         };
-        let verdict =
-            self.store.docs.patch_scalar(&mut self.store.arena, (addr, len), program, op, admit);
+        let verdict = self.store.docs.patch_scalar(
+            &mut self.store.arena,
+            (addr, len),
+            program,
+            op,
+            admit,
+            &unheld,
+        );
         let verdict = verdict.map_err(op_from_apply)?;
         match admitted {
             Some(Ok(InPlaceAdmit::Open(admit))) => {
                 debug_assert!(matches!(verdict, ScalarPatch::Number(_) | ScalarPatch::Toggled(_)));
-                bump_version_in_place(self.store.arena.bytes_mut(addr, len));
+                bump_version_in_place(self.store.arena.bytes_mut(addr, len, &unheld));
                 // The in-place lane's publishing write (ADR-0223 D5, step 5).
                 self.store.idx.publish(admit);
                 self.store.stats.json_scalar_patches_in_place += 1;
@@ -926,7 +975,6 @@ impl StoreMut<'_> {
         if view.type_tag() != TypeTag::JsonDoc {
             return None;
         }
-        let value_off = view.value_offset();
         let form = view.value()[0];
         let current_bytes = self.json_canonical_len(view) as usize;
         let cadence = cadence_of(view.value());
@@ -947,8 +995,7 @@ impl StoreMut<'_> {
                 .expect("store-owned valid documents always freeze within the format bound")
         });
         let next = if full { DocCadence::default() } else { prospective };
-        let record = self.store.arena.bytes_mut(addr, len);
-        write_prefix(&mut record[value_off..value_off + VALUE_PREFIX_LEN], form, next, lineage);
+        write_prefix(self.store.arena.doc_prefix_mut(addr, len), form, next, lineage);
         match idoc {
             Some(idoc) => JsonLogDecision::Full { lineage, version, idoc, expire_at_ms },
             None => JsonLogDecision::Delta {
@@ -975,7 +1022,6 @@ impl StoreMut<'_> {
         if view.type_tag() != TypeTag::JsonDoc {
             return None;
         }
-        let value_off = view.value_offset();
         let version = view.version();
         let lineage = lineage_of(view.value());
         let expire_at_ms = view.expire_at_ms();
@@ -984,7 +1030,7 @@ impl StoreMut<'_> {
             .expect("store-owned valid documents always freeze within the format bound");
         let form = view.value()[0];
         write_prefix(
-            &mut self.store.arena.bytes_mut(addr, len)[value_off..value_off + VALUE_PREFIX_LEN],
+            self.store.arena.doc_prefix_mut(addr, len),
             form,
             DocCadence::default(),
             lineage,
@@ -1165,7 +1211,12 @@ impl StoreMut<'_> {
         // D3), so interned tapes go through their plain form.
         let plain = self.stored_plain_bytes(view);
         let tape = TapeDoc::from_validated_bytes(&plain);
-        let adoc = ArenaDoc::from_tape(&tape, &mut self.store.docs.arena).map_err(op_from_doc)?;
+        let adoc = self
+            .store
+            .docs
+            .arena
+            .build_fresh(|arena| ArenaDoc::from_tape(&tape, arena))
+            .map_err(op_from_doc)?;
         let mem = adoc.report();
         let handle = encode_tree_handle(adoc.root_ref(), mem, plain.len() as u32, cadence, lineage);
         // A form change: the canonical bytes, and so every entry, are equal.
@@ -1179,7 +1230,7 @@ impl StoreMut<'_> {
                 Ok(true)
             }
             Err(e) => {
-                adoc.free(&mut self.store.docs.arena);
+                self.store.docs.arena.build_fresh(|arena| adoc.free(arena));
                 Err(e)
             }
         }
@@ -1219,8 +1270,13 @@ impl StoreMut<'_> {
         let cadence = cadence_of(view.value());
         let lineage = lineage_of(view.value());
         let (root, before, frozen_len_before) = decode_tree_handle(view.value());
+        // In place only: a tree a reader holds is refused as a form this
+        // edit does not take.
+        let Answer::Unheld(unheld) = self.answer_doc(root.to_raw()) else {
+            return Err(OpError::WrongType);
+        };
         let mut adoc = ArenaDoc::from_parts(root, before);
-        let outcome = edit(&mut adoc, &mut self.store.docs.arena);
+        let outcome = edit(&mut adoc, self.store.docs.arena.lend(&unheld));
         let after = adoc.report();
         // Physical accounting reconciles in both outcomes — the tree may
         // have grown before a failure; logical atomicity is S16's plan
@@ -1235,7 +1291,7 @@ impl StoreMut<'_> {
             frozen_len_before
         };
         let handle = encode_tree_handle(adoc.root_ref(), after, frozen_len, cadence, lineage);
-        let record = self.store.arena.bytes_mut(addr, len);
+        let record = self.store.arena.bytes_mut(addr, len, &unheld);
         record[value_off..value_off + 35].copy_from_slice(&handle);
         match outcome {
             Ok(value) => {
@@ -1297,8 +1353,12 @@ impl StoreMut<'_> {
         if idoc.len() >= self.store.cfg.doc_morph_bytes_min {
             // Node tree, built from the plain form (trees never intern).
             let tape = TapeDoc::from_validated_bytes(idoc);
-            let adoc =
-                ArenaDoc::from_tape(&tape, &mut self.store.docs.arena).map_err(op_from_doc)?;
+            let adoc = self
+                .store
+                .docs
+                .arena
+                .build_fresh(|arena| ArenaDoc::from_tape(&tape, arena))
+                .map_err(op_from_doc)?;
             let mem = adoc.report();
             let handle =
                 encode_tree_handle(adoc.root_ref(), mem, idoc.len() as u32, cadence, lineage);
@@ -1312,7 +1372,7 @@ impl StoreMut<'_> {
                     Ok(())
                 }
                 Err(e) => {
-                    adoc.free(&mut self.store.docs.arena);
+                    self.store.docs.arena.build_fresh(|arena| adoc.free(arena));
                     Err(e)
                 }
             }
@@ -1351,14 +1411,16 @@ impl StoreMut<'_> {
                 // the record write commits before blob bytes change, so
                 // a refused write leaves the old document fully intact
                 // (ADR-0037 D3); the class-local resize is reversible.
+                // A blob a reader holds is never rewritten in place.
                 if let Some((record_addr, record_len)) = existing
                     && let DocPayload::Blob { addr: blob_addr, len: blob_len } =
                         payload_of(&self.store.arena, record_addr, record_len)
+                    && let Answer::Unheld(unheld) = self.answer_doc(blob_addr.to_raw())
                 {
                     let old_blob_len = blob_len as usize;
                     let old_dict_len =
                         dict_len_of(self.store.docs.arena.bytes(blob_addr, old_blob_len));
-                    if self.store.docs.arena.resize_in_place(blob_addr, old_blob_len, stored.len())
+                    if self.store.docs.arena.resize(blob_addr, old_blob_len, stored.len(), &unheld)
                     {
                         let handle =
                             encode_tape_handle(blob_addr, stored.len() as u32, cadence, lineage);
@@ -1369,7 +1431,7 @@ impl StoreMut<'_> {
                                 self.store
                                     .docs
                                     .arena
-                                    .bytes_mut(blob_addr, stored.len())
+                                    .bytes_mut(blob_addr, stored.len(), &unheld)
                                     .copy_from_slice(stored);
                                 shift(
                                     &mut self.store.docs.domain.tape_bytes,
@@ -1385,10 +1447,11 @@ impl StoreMut<'_> {
                                 Ok(())
                             }
                             Err(e) => {
-                                let restored = self.store.docs.arena.resize_in_place(
+                                let restored = self.store.docs.arena.resize(
                                     blob_addr,
                                     stored.len(),
                                     old_blob_len,
+                                    &unheld,
                                 );
                                 debug_assert!(restored, "same-class blob resize is reversible");
                                 Err(e)
@@ -1396,8 +1459,16 @@ impl StoreMut<'_> {
                         };
                     }
                 }
-                let blob = self.store.docs.arena.alloc(stored.len()).ok_or(OpError::OutOfMemory)?;
-                self.store.docs.arena.bytes_mut(blob, stored.len()).copy_from_slice(stored);
+                let blob = self
+                    .store
+                    .docs
+                    .arena
+                    .build_fresh(|arena| {
+                        let blob = arena.alloc(stored.len())?;
+                        arena.bytes_mut(blob, stored.len()).copy_from_slice(stored);
+                        Some(blob)
+                    })
+                    .ok_or(OpError::OutOfMemory)?;
                 let handle = encode_tape_handle(blob, stored.len() as u32, cadence, lineage);
                 let kind = WriteKind::JsonDoc(admit);
                 let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
@@ -1409,7 +1480,7 @@ impl StoreMut<'_> {
                         Ok(())
                     }
                     Err(e) => {
-                        self.store.docs.arena.free(blob, stored.len());
+                        self.store.docs.arena.build_fresh(|arena| arena.free(blob, stored.len()));
                         Err(e)
                     }
                 }

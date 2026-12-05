@@ -276,6 +276,13 @@ impl Unapplied {
     pub(crate) fn new() -> Unapplied {
         Unapplied { _probe_wrote_nothing: () }
     }
+
+    /// A probe its store did not run: a body a reader holds is never
+    /// patched in place, so its edit takes the general path (ADR-0212 D9).
+    #[must_use]
+    pub fn held() -> Unapplied {
+        Unapplied::new()
+    }
 }
 
 /// The caller's answer when an in-place probe has decided it will patch:

@@ -39,8 +39,11 @@ mod holds;
 mod lifecycle;
 mod scan;
 
-pub(crate) use holds::CellStores;
-pub use holds::{CellHolds, CellLend, Lent, OtherArenas, StoreMut};
+pub use holds::{
+    Answer, ArenaKind, CellHolds, CellLend, HeldMark, HoldId, Lent, OtherArenas, StoreMut, Unheld,
+    VersionKey,
+};
+pub(crate) use holds::{CellStores, HeldArena, StoreKey};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
@@ -613,7 +616,8 @@ impl MemoryReport {
 /// One cell's keyspace slice. Single-threaded by construction (owns a
 /// `!Send` arena); all time is injected.
 pub struct CellStore {
-    pub(crate) arena: Arena,
+    /// The record arena, behind the typed free (ADR-0224 D2).
+    pub(crate) arena: HeldArena,
     /// The record table and its expiry schedule, mutated only through the
     /// `lifecycle` choke points (ADR-0008 A1 I2, I9).
     pub(crate) index: RecordIndex,
@@ -705,12 +709,18 @@ impl CellStore {
     }
 
     /// Byte-exact attribution snapshot (L5).
+    ///
+    /// A version retired while a reader held it stays in its arena until
+    /// the retained free and is counted by the cell's retained account, not
+    /// here: `records_live_bytes`, `live_records` and the document fields
+    /// subtract what the arenas keep (ADR-0212 OD-13).
     pub fn report(&self) -> MemoryReport {
         let arena = self.arena.report();
+        let kept = self.arena.retained();
         let docs = self.docs.report();
         let idx = self.idx.memory();
         MemoryReport {
-            records_live_bytes: arena.live_bytes,
+            records_live_bytes: arena.live_bytes - kept.live_bytes,
             records_slack_bytes: arena.slack_bytes,
             records_resident_bytes: arena.resident_bytes,
             index_bytes: self.index.memory_bytes() as u64,
@@ -728,7 +738,7 @@ impl CellStore {
             doc_path_cache_bytes: 0,
             idx_tree_bytes: idx.idx_tree_bytes,
             idx_slack_bytes: idx.idx_slack_bytes,
-            live_records: arena.live_allocs,
+            live_records: arena.live_allocs - kept.allocs,
             docs_live: docs.domain.docs_live,
         }
     }
@@ -1696,10 +1706,11 @@ impl StoreMut<'_> {
     /// does not reset stats). `issuer` is the cell's: every table and tree
     /// that takes an old one's place is a new instance (ADR-0213 D2).
     pub fn flush(&mut self, now: Nanos, issuer: &mut InstanceIssuer) {
-        self.store.arena = Arena::new(self.store.cfg.arena);
+        // The store's retained versions are unlinked and uncharged before
+        // its arenas are replaced (ADR-0224 D2), under the instance they carry.
+        self.lend.reset_store(self.store);
         let keys = self.store.cfg.initial_keys.max(64);
         self.reset_records(keys, now.0 / 1_000_000, issuer.mint());
-        self.store.docs.reset(&self.store.cfg);
         // FLUSH* is a removal class (ADR-0072 D6): a bulk replace runs
         // the whole-namespace index truncate, never N removals.
         // Declarations survive; an empty namespace projects empty trees.

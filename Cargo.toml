@@ -421,6 +421,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_replay_settle_unchecked)',
     'cfg(inf_canary_replay_stall_seal)',
     'cfg(inf_canary_replay_yield_uncharged)',
+    'cfg(inf_canary_reply_answer_probes_always)',
     'cfg(inf_canary_reply_lie)',
     'cfg(inf_canary_reply_outcome_untagged)',
     'cfg(inf_canary_request_raise_relaxed)',

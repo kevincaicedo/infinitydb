@@ -275,3 +275,18 @@ pub const HEAP_CHUNKS_A_SIZE: u32 = 8;
 /// so about 3.94 GiB in all. Owner: the heap. Crossing: `HeapFull`, typed
 /// and the tree unchanged, when every chunk is owned and none has room.
 pub const HEAP_CHUNKS_MAX: u32 = 1 << 12;
+
+/// Versions one MAINTAIN turn frees at most from the retained account, the
+/// most keys one stream can name (ADR-0212 D9). Owner: the cell's hold
+/// table. Crossing: the turn stops and the next turn frees the rest.
+pub const REPLY_RELEASES_PER_TURN: usize = 1_024;
+
+/// The least charge of a version in the retained account,
+/// ⌈`MAX_VAL_LEN` ÷ `REPLY_RELEASES_PER_TURN`⌉ (ADR-0212 A1.1): a version is
+/// charged the bytes its free would release and at least this, so a
+/// retiring step frees at most ⌈its charge ÷ this⌉ versions. Owner: the
+/// cell's hold table. Crossing: none, a floor.
+pub const REPLY_RETAINED_CHARGE_BYTES_MIN: u64 =
+    (crate::record::MAX_VAL_LEN as u64).div_ceil(REPLY_RELEASES_PER_TURN as u64);
+
+const _: () = assert!(REPLY_RETAINED_CHARGE_BYTES_MIN == 16 * 1024);

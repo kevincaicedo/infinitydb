@@ -34,7 +34,7 @@ impl InstanceStamp {
 
 /// Which instance a position is of. Zero is none, so an `Option` of one costs
 /// nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct InstanceId(NonZeroU64);
 
 /// Mints a cell's stamps. The cell's `Keyspace` owns the one issuer and lends

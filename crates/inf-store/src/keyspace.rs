@@ -1211,7 +1211,8 @@ impl Keyspace {
     fn drop_named(&mut self, name: &[u8]) -> Result<NsSpec, NsError> {
         let spec = self.named.drop_ns(name)?;
         let id = spec.id;
-        self.stores.named.retain(|e| e.id != id);
+        // Its retained versions are unlinked before its arenas go (ADR-0224 D2).
+        self.stores.drop_named(&mut self.holds, id);
         self.tiered_stores.retain(|(nid, _)| *nid != id);
         // A namespace drop takes its index declarations and trees
         // with it (M4.5-S03) — their ids stay retired.
@@ -1393,7 +1394,7 @@ impl Keyspace {
         census: &Rc<CapCensus>,
     ) -> Result<(), NsError> {
         self.named = NsRegistry::default();
-        self.stores.named.clear();
+        self.stores.drop_all_named(&mut self.holds);
         self.tiered_stores.clear();
         self.indexes = IndexRegistry::default();
         self.dropped_ns = cat.dropped.iter().map(|&id| NsId(id)).collect();
