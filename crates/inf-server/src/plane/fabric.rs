@@ -79,15 +79,12 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
 ) {
     match op {
         Op::Reply { token, outcome } => {
-            // An adopt ack (ADR-0128): the drain returned its credit; it
-            // completes no gate and records no hop RTT.
+            // An adopt ack (ADR-0128): the drain returned its credit and
+            // settled its pair charge; it completes no gate and records no
+            // hop RTT. The pair's waiters wake once the drain ends.
             if shared.retire_adopt_ack(token.0) {
-                shared.credit_waiters.wake_one(from);
                 return;
             }
-            // The drained reply already returned one data credit; wake one
-            // sender blocked on that destination.
-            shared.credit_waiters.wake_one(from);
             let outcome = owned_outcome(shared, outcome);
             // A recorded hop's round trip is taken here, at delivery, from
             // the send time its holder kept: recording at the pump's await
@@ -611,6 +608,27 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
             handle_fabric_leaf(shared, now, from, other, scratch, staged, orphans);
         }
     }
+}
+
+/// FABRIC-IN's end (ADR-0212 D7): each pair whose charges settled in the
+/// drain wakes one waiter of its FIFO, its head or its oldest, promoted, and
+/// the cell's request-bytes gauges read the pair accounts' sum.
+pub(super) fn wake_pairs<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+) {
+    let mut fabric = shared.fabric.borrow_mut();
+    fabric.wakes(|peer, wake| {
+        match wake {
+            // Canary: a settled charge wakes no head, which then waits for ever.
+            PairWake::Head => {
+                !cfg!(inf_canary_pair_wake_dropped) && shared.pair_heads.wake_one(peer)
+            }
+            PairWake::Promote => shared.credit_waiters.wake_one(peer),
+        };
+    });
+    let (request_bytes, request_bytes_max) = fabric.request_bytes();
+    shared.node.fabric_request_bytes.set(request_bytes);
+    shared.node.fabric_request_bytes_max.set(request_bytes_max);
 }
 
 /// Execute the staged applies: one record-line pass and one document-root

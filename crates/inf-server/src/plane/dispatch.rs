@@ -481,7 +481,9 @@ impl LegWindow for GatherLegs<'_> {
 
 /// What the pump found when it asked the connection for more work.
 pub(super) enum Popped {
-    Cmd(OwnedCmd),
+    /// A command, its bytes held in the queue's account until the pump
+    /// executed it or staged its last op (ADR-0212 D7).
+    Cmd(HeldCmd),
     /// A reply PARSE queued behind the replies owed before it: it takes
     /// its place in the window as one executed at dispatch.
     Reply(OwnedReply),
@@ -501,35 +503,52 @@ pub(super) enum Popped {
     Finished,
 }
 
+/// The pump's read of its queue: the oldest entry, or the empty read.
+/// `done`, the command the pump executed or staged since its last pop,
+/// leaves the queue's account in the same borrow (ADR-0212 D7): no await
+/// lies between the two, so its release keeps its place and the pop pays
+/// the slot's lookup once.
 fn pop_or_quiesce<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     key: ConnKey,
     pending_empty: bool,
+    done: Option<HeldCmd>,
 ) -> Popped {
     let takes = shared.inbox_takes.get();
+    let mut released = None;
     let popped = shared.with_conn(key, |conn| {
+        released = done.map(|held| conn.release_held(held));
         let next = conn.queue.pop_front();
-        let low = conn.queue.len() <= PENDING_LOW_WATER;
-        if let SlotMut::Active { recv, .. } = conn.slot_parts()
-            && *recv == RecvArm::Disarmed
-            && low
-        {
-            *recv = RecvArm::RearmDue;
-        }
+        conn.rearm_if_low();
         match next {
-            Some(Queued::Command(cmd)) => {
+            Some(Taken::Command(cmd)) => {
                 if let ConnSlot::Closing { .. } | ConnSlot::Draining { .. } = conn.slot() {
                     let node = &shared.node;
                     node.closed_queue_commands.set(node.closed_queue_commands.get() + 1);
                 }
                 Popped::Cmd(cmd)
             }
-            Some(Queued::Reply(reply)) => Popped::Reply(reply),
+            Some(Taken::Reply(reply)) => Popped::Reply(reply),
             None if pending_empty => quiesce(shared, key, conn, takes),
             None => Popped::Empty,
         }
     });
+    if let Some(cmd) = released {
+        shared.recycle_cmd_buf(cmd.into_buf());
+    }
     popped.unwrap_or(Popped::Finished)
+}
+
+/// `done`'s bytes leave the queue's account where no pop follows before
+/// the pump's next await (ADR-0212 D7).
+fn release_done<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    key: ConnKey,
+    done: HeldCmd,
+) {
+    if let Some(cmd) = shared.with_conn(key, |conn| conn.release_held(done)) {
+        shared.recycle_cmd_buf(cmd.into_buf());
+    }
 }
 
 /// The pump's empty read with nothing pending, by the slot's state: a
@@ -843,15 +862,23 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) -> Option<SubNotes> {
     let shared = Rc::clone(shared);
     let mut pending: VecDeque<PendingReply<'_>> = VecDeque::new();
-    // A command held back by the conn-state barrier.
-    let mut held: Option<OwnedCmd> = None;
+    // A command of the pump's whose bytes are still in the queue's account:
+    // held back by the conn-state barrier (`barrier`), or executed or staged,
+    // its release folded into the next pop's borrow, else the window's end.
+    // The two never coexist, since the pop that takes a command releases the
+    // one before it, so one slot keeps the task's stride.
+    let mut kept: Option<HeldCmd> = None;
+    let mut barrier = false;
     loop {
         // ---- dispatch: fill the window in pipeline order.
         while pending.len() < PENDING_REPLIES_MAX && units.free() > 0 {
-            let fresh = held.is_none();
-            let cmd = match held.take() {
-                Some(cmd) => cmd,
-                None => match pop_or_quiesce(&shared, key, pending.is_empty()) {
+            let fresh = !barrier;
+            let cmd = match kept.take() {
+                Some(cmd) if barrier => {
+                    barrier = false;
+                    cmd
+                }
+                done => match pop_or_quiesce(&shared, key, pending.is_empty(), done) {
                     Popped::Cmd(cmd) => cmd,
                     // No barrier: a conn-state command is read from commands.
                     Popped::Reply(reply) => {
@@ -876,7 +903,8 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 if fresh {
                     note_barrier_hold(&shared.node, &cmd);
                 }
-                held = Some(cmd);
+                kept = Some(cmd);
+                barrier = true;
                 break;
             }
             // De-async fast path (ADR-0030 D4): hot arms dispatch without
@@ -894,10 +922,15 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             if !handled && !dispatch_one(&shared, units, key, &cmd, &mut pending).await {
                 return None; // the slot is vacant
             }
-            // The command's flat buffer recycles once dispatched (waiters
-            // own their inputs via `ApplyArgs`/reply slots — nothing
-            // borrows `cmd` past this point).
-            shared.recycle_cmd_buf(cmd.into_buf());
+            // Executed, or its last op staged: its bytes leave the queue's
+            // account (ADR-0212 D7) at the next pop, before any await, and a
+            // receive at both low waters re-arms. Its flat buffer then
+            // recycles (waiters own their inputs via `ApplyArgs`/reply
+            // slots — nothing borrows `cmd` past this point).
+            kept = Some(cmd);
+        }
+        if !barrier && let Some(cmd) = kept.take() {
+            release_done(&shared, key, cmd);
         }
 
         // ---- emit: resolve the front reply. Awaiting an already-parked

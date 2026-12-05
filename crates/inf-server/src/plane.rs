@@ -42,8 +42,7 @@ use std::sync::atomic::{AtomicBool, Ordering, fence};
 
 use inf_alloc::{BufferId, LeaseKind};
 use inf_fabric::{
-    ApplyArgs, CellFabric, ErrCode, FabricToken, MAX_APPLY_ARGS, MAX_INLINE_APPLY_ARGS, Op,
-    Outcome, SendError,
+    ApplyArgs, CellFabric, ErrCode, FabricToken, MAX_APPLY_ARGS, MAX_INLINE_APPLY_ARGS, Op, Outcome,
 };
 use inf_foundation::CellId;
 use inf_foundation::bounded::{
@@ -114,7 +113,9 @@ use conn::{
     SelfFrames, Sink, SlotMut, SweepClock,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
-use credit::{FanLegs, FanReserve, PlaneFabric, PointOp, PubFanArgv};
+use credit::{
+    FanLegs, FanReserve, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
+};
 pub use credit::{MeshConfigRefused, checked_mesh_config};
 use dispatch::Drained;
 use dispatch::{
@@ -123,7 +124,8 @@ use dispatch::{
 };
 use fabric::{
     StagedApply, flush_apply_stage, flush_parse_stage, handle_fabric_op, parse_stageable,
-    stage_argv_block, stage_argv_block_argv, stage_or_handle, staged_outcome, wire_reply,
+    stage_argv_block, stage_argv_block_argv, stage_or_handle, staged_outcome, wake_pairs,
+    wire_reply,
 };
 #[cfg(feature = "doc")]
 pub use json_gather::parse_json_mget_leg;
@@ -366,22 +368,117 @@ impl Queued {
     }
 }
 
-/// A connection's queue, oldest entry first.
+/// A connection's queue, oldest entry first, with its byte account.
 #[allow(clippy::disallowed_types, reason = "container: A")]
 #[derive(Default)]
 pub(super) struct ConnQueue {
     entries: VecDeque<Queued>,
+    bytes: QueueBytes,
+}
+
+/// A connection's queue account (ADR-0212 D7): the flat bytes of the
+/// commands PARSE queued, and of the one its pump took and holds until it
+/// executes it or stages its last op. Its two marks arm the receive beside
+/// the count's: at `CONN_QUEUE_BYTES_HIGH_WATER` it disarms, and it re-arms
+/// at or under `CONN_QUEUE_BYTES_LOW_WATER`. A queued reply is no command
+/// and takes no charge here.
+#[derive(Default)]
+struct QueueBytes {
+    bytes: u64,
+}
+
+impl QueueBytes {
+    /// Whether an account of `bytes` is at its high water (ADR-0212 D7):
+    /// the one reading of the mark, by the receive's disarm once a received
+    /// buffer is queued; the bound that leaves the queue is
+    /// [`crate::limits::CONN_QUEUE_BYTES_HIGH_WATER`]'s crossing.
+    fn at_high_water(bytes: u64) -> bool {
+        // Canary: the mark is never read, so the count alone disarms the
+        // receive and PARSE queues whole buffers past the mark.
+        !cfg!(inf_canary_queue_bytes_unmarked)
+            && bytes >= crate::limits::CONN_QUEUE_BYTES_HIGH_WATER
+    }
+}
+
+/// An entry the pump took from its queue: a command it holds, or a reply.
+enum Taken {
+    Command(HeldCmd),
+    Reply(OwnedReply),
+}
+
+/// A command its pump took from the queue: its flat bytes, its charge, stay
+/// in the queue's account until [`ConnQueue::release`] takes it back, once
+/// the pump executed it or staged its last op, and hands the command back
+/// for recycling. Built only by the queue's pop and neither `Copy` nor
+/// `Clone`, so its bytes leave the account once, and the charge is the
+/// command's own length, never a second word beside it.
+#[must_use = "a held command's bytes return to its queue's account"]
+struct HeldCmd {
+    cmd: OwnedCmd,
+}
+
+impl core::ops::Deref for HeldCmd {
+    type Target = OwnedCmd;
+
+    fn deref(&self) -> &OwnedCmd {
+        &self.cmd
+    }
 }
 
 impl ConnQueue {
+    /// Queues `entries`, each command charged its flat bytes.
     fn extend(&mut self, entries: Vec<Queued>) {
+        for entry in &entries {
+            if let Queued::Command(cmd) = entry {
+                self.bytes.bytes += cmd.len_bytes();
+            }
+        }
         self.entries.extend(entries);
     }
 
-    fn pop_front(&mut self) -> Option<Queued> {
-        self.entries.pop_front()
+    /// The oldest entry; a command comes held, its bytes still in the
+    /// account while the pump holds it.
+    fn pop_front(&mut self) -> Option<Taken> {
+        Some(match self.entries.pop_front()? {
+            Queued::Command(cmd) => {
+                // Canary: a command the pump takes leaves the account at
+                // once, so the receive re-arms while the pump holds it.
+                if cfg!(inf_canary_queue_held_uncharged) {
+                    self.bytes.bytes -= cmd.len_bytes();
+                }
+                Taken::Command(HeldCmd { cmd })
+            }
+            Queued::Reply(reply) => Taken::Reply(reply),
+        })
     }
 
+    /// A held command's bytes leave the account, the pump having executed
+    /// it or staged its last op; the command returns for recycling.
+    fn release(&mut self, held: HeldCmd) -> OwnedCmd {
+        let bytes = if cfg!(inf_canary_queue_held_uncharged) { 0 } else { held.cmd.len_bytes() };
+        debug_assert!(self.bytes.bytes >= bytes, "a queue releases what it charged");
+        self.bytes.bytes -= bytes;
+        held.cmd
+    }
+
+    /// The account's bytes: queued commands and the one the pump holds.
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes.bytes
+    }
+
+    /// Whether a receive disarms: the count's high water or the bytes'.
+    fn at_high_water(&self) -> bool {
+        self.entries.len() >= PENDING_HIGH_WATER || QueueBytes::at_high_water(self.bytes.bytes)
+    }
+
+    /// Whether a disarmed receive re-arms: the count and the bytes each at
+    /// or under its low water.
+    fn at_low_water(&self) -> bool {
+        self.entries.len() <= PENDING_LOW_WATER
+            && self.bytes.bytes <= crate::limits::CONN_QUEUE_BYTES_LOW_WATER
+    }
+
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
     }
@@ -394,9 +491,51 @@ impl ConnQueue {
         self.entries.iter()
     }
 
-    /// Takes every entry out.
+    /// Takes every entry out, each command's bytes with it; a command the
+    /// pump holds stays charged until its release.
     fn drain(&mut self) -> impl Iterator<Item = Queued> {
+        for entry in &self.entries {
+            if let Queued::Command(cmd) = entry {
+                self.bytes.bytes -= cmd.len_bytes();
+            }
+        }
         self.entries.drain(..)
+    }
+}
+
+/// The queue's account (ADR-0212 D7): F1's queue oracle at its owner.
+#[cfg(test)]
+mod queue_bytes_tests {
+    use super::{ConnQueue, OwnedCmd, Queued};
+    use crate::limits::{CONN_QUEUE_BYTES_HIGH_WATER, CONN_QUEUE_BYTES_LOW_WATER};
+
+    fn command(bytes: usize) -> Queued {
+        Queued::Command(OwnedCmd::from_staged(vec![0; bytes]))
+    }
+
+    /// A command its pump took stays charged until its release (K29), a
+    /// drained command leaves with the drain, and the byte marks arm the
+    /// receive beside the count's.
+    #[test]
+    fn a_held_command_stays_charged_until_its_release() {
+        let mut queue = ConnQueue::default();
+        let half = usize::try_from(CONN_QUEUE_BYTES_HIGH_WATER / 2).expect("fits");
+        queue.extend(vec![command(half), command(half), command(8)]);
+        assert_eq!(queue.bytes(), CONN_QUEUE_BYTES_HIGH_WATER + 8);
+        assert!(queue.at_high_water(), "the bytes' high water disarms with three entries");
+        let Some(super::Taken::Command(held)) = queue.pop_front() else {
+            panic!("a held command");
+        };
+        assert_eq!(queue.bytes(), CONN_QUEUE_BYTES_HIGH_WATER + 8, "the held command left");
+        let drained = queue.drain().count();
+        assert_eq!(drained, 2);
+        assert_eq!(queue.bytes() as usize, half, "the held command stays charged");
+        assert!(!queue.at_low_water(), "a held command keeps the receive disarmed");
+        let _ = queue.release(held);
+        assert_eq!(queue.bytes(), 0);
+        assert!(queue.at_low_water());
+        queue.extend(vec![command(usize::try_from(CONN_QUEUE_BYTES_LOW_WATER).expect("fits"))]);
+        assert!(queue.at_low_water(), "the low water re-arms at its value");
     }
 }
 
@@ -429,7 +568,12 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The cell's wait nodes (ADR-0177 D5): every wait list of the cell
     /// takes them, its durable and tiered cells' among them.
     wait_nodes: WaitNodes,
+    /// Each pair's FIFO of sends waiting behind its head (ADR-0212 D7): a
+    /// waiter is woken only when the head's leaving promotes it.
     credit_waiters: WaitList<CellId>,
+    /// Each pair's FIFO head, woken at each settled charge of its pair to
+    /// retry: at most one waiter a peer.
+    pair_heads: WaitList<CellId>,
     observer: RefCell<O>,
     node: Rc<NodeInfo>,
     /// Loop-granularity clock for futures (set each step from `cx.now`).
@@ -978,6 +1122,8 @@ pub enum PlaneBuildError {
     /// The fabric gate's holders were refused (ADR-0177 D4): `H` past its
     /// ceiling, or the allocator.
     Gate(inf_foundation::bounded::CapError),
+    /// The pair-charge map's cap or build (ADR-0212 D7).
+    PairCharges(inf_foundation::bounded::CapError),
     /// The cell's wait nodes were refused (ADR-0177 D5).
     WaitNodes(inf_foundation::bounded::CapError),
     /// A keyed wait list's keys were refused (ADR-0177 D5): the cells past
@@ -1016,6 +1162,7 @@ impl core::fmt::Display for PlaneBuildError {
             PlaneBuildError::Executor(refused) => write!(f, "{refused}"),
             PlaneBuildError::Assembly(refused) => write!(f, "{refused}"),
             PlaneBuildError::Gate(refused) => write!(f, "the fabric gate: {refused}"),
+            PlaneBuildError::PairCharges(refused) => write!(f, "the pair charges: {refused}"),
             PlaneBuildError::WaitNodes(refused) => write!(f, "the wait nodes: {refused}"),
             PlaneBuildError::Waiters(refused) => write!(f, "{refused}"),
         }
@@ -1087,6 +1234,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let peers = peers.chain([cell]);
         let credit_waiters = WaitList::keyed(&wait_nodes, credit_keys, &census, peers)
             .map_err(PlaneBuildError::Waiters)?;
+        let head_keys = crate::limits::pair_head_keys(cells)
+            .map_err(|refused| PlaneBuildError::Waiters(inf_runtime::KeysRefused::Cap(refused)))?;
+        let heads = (0..cells).filter(|&peer| peer != cell.0).map(CellId);
+        let pair_heads = WaitList::keyed(&wait_nodes, head_keys, &census, heads)
+            .map_err(PlaneBuildError::Waiters)?;
         // Canary: the DDL list's build holds a second key.
         #[cfg(inf_canary_ddl_waiter_key_extra)]
         let ddl_keys_held = [0u8, 1];
@@ -1109,7 +1261,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         node.cap_census.replace(Some(Rc::clone(&census)));
         // ADR-0123 D5: the connection knobs before the first accept.
         let knobs = crate::config::conn_knobs(&node.config.borrow(), cells);
-        let (fabric, fan_reserve) = PlaneFabric::new(fabric);
+        let (fabric, fan_reserve) =
+            PlaneFabric::new(fabric, &census).map_err(PlaneBuildError::PairCharges)?;
         let gated = Rc::new(GatedBook::new(parked.gated, Rc::clone(&node)));
         let plane = ServerPlane {
             shared: Rc::new(Shared {
@@ -1127,6 +1280,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 gate: RefCell::new(gate),
                 wait_nodes,
                 credit_waiters,
+                pair_heads,
                 observer: RefCell::new(observer),
                 node,
                 now: Cell::new(Nanos(0)),
@@ -1979,7 +2133,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let token = fabric.next_token();
         // A general send: a refusal, the reserve's included, keeps the
         // socket local, as a peer without credit always did.
-        if fabric.stage_general(to, &PointOp::adopt_conn(token, fd)).is_err() {
+        if fabric.stage_general(Turn::Fresh(to), &PointOp::adopt_conn(token, fd)).is_err() {
             return false;
         }
         shared.adopt_acks.borrow_mut().push(token.0);
@@ -2403,7 +2557,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// Outstanding async work: pending fabric replies + credit waiters.
     /// Quiescence (sim) means zero.
     pub fn suspended(&self) -> usize {
-        self.shared.gate.borrow().holders() + self.shared.credit_waiters.waiting()
+        self.shared.gate.borrow().holders()
+            + self.shared.credit_waiters.waiting()
+            + self.shared.pair_heads.waiting()
+    }
+
+    /// The request bytes this cell, as an origin, holds in flight toward
+    /// `peer`, both lanes, and the waiters in that pair's FIFO (ADR-0212
+    /// D7): the DST's pair oracle and its engagement read them between
+    /// iterations (tooling, never the data plane).
+    pub fn pair_bytes_for_sim(&self, peer: CellId) -> (u64, u32) {
+        self.shared.fabric.borrow().pair_for_sim(peer)
     }
 
     /// This cell's fabric counters (the DST's drain-fairness oracle,

@@ -363,6 +363,97 @@ pub const FABRIC_CREDITS_PER_PEER: u32 = 1024;
 /// one refuses its assembly.
 pub const FABRIC_CREDITS_PER_PEER_MAX: u32 = 1_536;
 
+/// Frames of `Fmax` one origin's general data ops toward one peer hold in
+/// bytes at most, `k` (ADR-0212 D7): a pair's account admits a general op
+/// while its general bytes in flight and the op's encoded frame fit
+/// `k × Fmax`, or while its general lane holds none. Unit: frames of
+/// [`frame_bytes_max`] per directed cell pair. Owner: the plane's
+/// `PairBytes`. Crossing: pacing; a send that does not fit waits, oldest
+/// first, where a send waits for a credit, and the client sees latency,
+/// never a refusal.
+pub const PAIR_BYTES_FRAMES: u64 = 2;
+
+/// Argument bytes of the largest frame a plane program builds from a stored
+/// value (ADR-0212 D7), whatever `proto-max-bulk-len` says: a move's put or
+/// conditional delete carries a value of `MAX_VAL_LEN` and a key of
+/// `MAX_KEY_LEN`, beside fixed arguments (`INF.PUT`, a deadline, `NX`) and
+/// each argument's length varint, 128 B at most. Unit: encoded argument
+/// bytes. Owner: [`frame_bytes_max`]. Crossing: none; it is the floor of a
+/// pair's `Fmax`, so a lowered key never shrinks a pair below `k` program
+/// frames.
+pub const PROGRAM_FRAME_BYTES_MAX: usize =
+    inf_store::MAX_VAL_LEN + inf_store::MAX_KEY_LEN + PROGRAM_FRAME_FIXED_BYTES_MAX;
+
+/// The fixed arguments and length varints of a program frame, at most: the
+/// verb, a 20-digit deadline, `NX` and five varints fit in it.
+const PROGRAM_FRAME_FIXED_BYTES_MAX: usize = 128;
+
+/// `Fmax` (ADR-0212 D7): the encoded bytes of the largest data op this cell
+/// sends, the larger of the parser's frame bound `max_frame_bytes` and
+/// [`PROGRAM_FRAME_BYTES_MAX`], plus the codec's per-op overhead. A client
+/// frame's arguments encode in no more bytes than its RESP frame (a length
+/// varint is never wider than its decimal digits and RESP's `\r\n`s). Read
+/// at the MAINTAIN that pushes the parser limits. Unit: bytes. Owner: the
+/// plane's `PlaneFabric`. Crossing: a pair's capacity is `k` times it.
+#[must_use]
+pub const fn frame_bytes_max(max_frame_bytes: usize) -> u64 {
+    // Canary: the program frame's floor dropped, so a lowered key shrinks
+    // a pair below two program frames.
+    let floor = if cfg!(inf_canary_pair_fmax_configured) { 0 } else { PROGRAM_FRAME_BYTES_MAX };
+    let largest = if max_frame_bytes > floor { max_frame_bytes } else { floor };
+    largest.saturating_add(inf_fabric::limits::APPLY_FRAME_OVERHEAD_BYTES_MAX) as u64
+}
+
+/// Data ops one cell has in flight toward its peers with their pair
+/// charges (ADR-0212 D7): each holds one data credit from its stage to its
+/// reply's drain, so a node of `cells` cells holds at most `(cells − 1) ×
+/// d`. The ceiling, census name `pair-charges`, filled while serving. Unit:
+/// in-flight ops per cell. Owner: the plane's `PlaneFabric`, which releases
+/// each op's charge at its reply's drain by its token. Crossing: derived
+/// never, as the credits bound the ops in flight.
+pub const PAIR_CHARGES: Cap = Cap::entries::<{ (CELLS_MAX - 1) * FABRIC_CREDITS_PER_PEER_MAX }>(
+    "pair-charges",
+    CapFill::Serving,
+);
+
+/// The pair-charge map's cap on a node of `cells` cells and `d` credits a
+/// peer: `(cells − 1) × d`, `None` at one cell, which sends no data op.
+///
+/// # Errors
+/// `CapError::Layout` when the cells are 0 or the product passes
+/// [`PAIR_CHARGES`].
+pub(crate) const fn pair_charges(cells: u16, data_credits: u32) -> Result<Option<Cap>, CapError> {
+    match cells {
+        0 => Err(CapError::Layout),
+        1 => Ok(None),
+        cells => match (cells as u32 - 1).checked_mul(data_credits) {
+            Some(entries) => match Cap::derived(&PAIR_CHARGES, entries) {
+                Ok(cap) => Ok(Some(cap)),
+                Err(refused) => Err(refused),
+            },
+            None => Err(CapError::Layout),
+        },
+    }
+}
+
+/// Command bytes a connection's queue holds before its receive disarms
+/// (ADR-0212 D7), beside the count's high water: the bytes of the commands
+/// PARSE queued and of the one its pump holds until it executes or stages
+/// its last op. Unit: flat command bytes per connection. Owner: the
+/// connection's `QueueBytes`. Crossing: the receive disarms, TCP pushes
+/// back. The disarm reads the mark once a received buffer, after PARSE
+/// queued every command the buffer completed, and lands as a cancel: every
+/// buffer completed before it lands is parsed too (one on a oneshot recv,
+/// at most the cell's provided group on a multishot one). So the queue
+/// holds at most this, one frame and those buffers: a deviation from ADR-0212
+/// D7's mark and one frame.
+pub const CONN_QUEUE_BYTES_HIGH_WATER: u64 = 1 << 20;
+
+/// The queue's bytes at or under which a disarmed receive re-arms, the
+/// count being at or under its own low water too (ADR-0212 D7). Unit, owner
+/// and crossing: as [`CONN_QUEUE_BYTES_HIGH_WATER`].
+pub const CONN_QUEUE_BYTES_LOW_WATER: u64 = 64 << 10;
+
 /// Bytes one entry of a per-origin deque takes at most (ADR-0177 D6): the
 /// request or reply bytes sit behind one pointer, so `d` entries of a peer
 /// fit one deque's backing at the ceiling of credits. Unit: bytes per
@@ -618,6 +709,28 @@ pub(crate) const WAIT_NODES_PLANT_FLOOR_BYTES: u64 = 10 * 262_144;
 /// a build past it ends the assembly with `credit-waiter-keys-full-at-assembly`.
 pub const CREDIT_WAITER_KEYS: Cap =
     Cap::entries::<{ CELLS_MAX - 1 }>("credit-waiter-keys", CapFill::Assembly);
+
+/// Keys one cell's pair-head wait list holds (ADR-0212 D7): one per peer, `cells − 1`, the
+/// head of each pair's FIFO waiting there for its pair's next settled charge. The ceiling of
+/// `cells − 1`, census name `pair-head-keys`, filled whole at assembly. Unit, owner and
+/// crossing: as [`CREDIT_WAITER_KEYS`], the plane's pair-head list.
+pub const PAIR_HEAD_KEYS: Cap =
+    Cap::entries::<{ CELLS_MAX - 1 }>("pair-head-keys", CapFill::Assembly);
+
+/// The pair-head list's keys of a node of `cells` cells: as [`credit_waiter_keys`].
+///
+/// # Errors
+/// `CapError::Layout` when the cells are 0 or above `CELLS_MAX`.
+pub(crate) const fn pair_head_keys(cells: u16) -> Result<Option<Cap>, CapError> {
+    match cells {
+        0 => Err(CapError::Layout),
+        1 => Ok(None),
+        cells => match Cap::derived(&PAIR_HEAD_KEYS, cells as u32 - 1) {
+            Ok(cap) => Ok(Some(cap)),
+            Err(refused) => Err(refused),
+        },
+    }
+}
 
 /// Keys the DDL wait list holds (ADR-0177 D5): the one key its pumps wait on, held from the
 /// list's build. Census name `ddl-waiter-keys`, filled whole at assembly. Unit, owner and

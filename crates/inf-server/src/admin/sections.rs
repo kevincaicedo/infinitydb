@@ -539,6 +539,13 @@ fn tripwires_section(
     push(text, &format!("fabric_parked_bytes:{}", node.fabric_parked_bytes.get()));
     push(text, &format!("fabric_parked_bytes_max:{}", node.fabric_parked_bytes_max.get()));
     push(text, &format!("fabric_parked_refused:{}", node.fabric_parked_refused.get()));
+    // The request bytes in flight to peers, now and their high water
+    // (ADR-0212 D7; cell scope).
+    push(text, &format!("fabric_request_bytes:{}", node.fabric_request_bytes.get()));
+    push(text, &format!("fabric_request_bytes_max:{}", node.fabric_request_bytes_max.get()));
+    // The most command bytes any connection's queue held (ADR-0212 D7; cell
+    // scope).
+    push(text, &format!("conn_queue_bytes_max:{}", node.conn_queue_bytes_max.get()));
     // The fabric gate's reserves on a full gate and completions for no
     // waiting holder, each derived never (ADR-0177 D4; cell scope).
     push(text, &format!("gate_full:{}", node.gate_full.get()));

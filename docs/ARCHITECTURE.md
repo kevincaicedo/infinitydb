@@ -584,8 +584,10 @@ adds one operation per remote key when it is split across cells (at most
 1,023 under the parser's 1,024-argument cap), or one per other cell it
 reaches, so a connection has at most 31 operations in flight plus one
 command's: at most 1,054 on a node of up to 1,024 cells. If a connection
-has 1,024 commands queued, the cell disarms its receive, so TCP flow control
-pushes back on the client; receiving resumes when the queue drains to 64.
+has 1,024 commands queued, or 1 MiB of command bytes queued or held by its
+pump until it executes them or sends their last operation, the cell disarms
+its receive, so TCP flow control pushes back on the client; receiving resumes
+when the queue drains to 64 commands and 64 KiB.
 
 Besides remote keys, a few kinds of command always use the pump even when
 every key is local: commands on a named namespace (their acknowledgments may
@@ -668,6 +670,18 @@ from credits no held-back operation can hold, each answered in a drain: general
 traffic leaves one credit toward each peer free, and only the publish fan's
 legs, one in flight toward each peer, take it. So there is no cycle in which
 two cells wait for each other.
+
+**Request bytes.** Each cell also counts, toward each peer, the encoded bytes
+of its data operations from the send to the drain of their reply. General
+traffic sends while those bytes and the new operation's fit two of the
+largest frame a cell sends (the parser's frame bound, never below the frame a
+move builds from a maximum value), or while it has no general traffic in
+flight, whatever fan leg is in flight, so any frame can go. A send that does
+not fit, or finds no credit, waits in that peer's queue, and the queue admits
+its oldest waiter alone: a later small frame never passes an older large one.
+The publish fan's one leg toward a peer is counted apart and never waits on bytes general traffic holds, so the
+argument above holds for bytes as for credits. Lowering `proto-max-bulk-len`
+shrinks the bound at the cell's next maintenance step and refuses nothing.
 
 **Draining.** FABRIC-IN drains about 1,024 messages per iteration,
 round-robin over peers from a rotating starting point. Slots are consumed
@@ -1466,6 +1480,7 @@ background I/O is not budgeted and checkpoints are paced at a fixed rate.
 | Queued commands per connection | 1,024 (resume at 64) | stop receiving; TCP pushes back |
 | Remote ops / pending replies per connection, tested before each command | 32 / 256 | the pump dispatches no further command until replies arrive; one command then adds one op per remote key (at most 1,023 under the 1,024-argument cap) or one per other cell it reaches, so at most 31 plus one command's ops are in flight: 1,054 on a node of up to 1,024 cells |
 | Fabric credits per destination | 1,024 (1,023 for general traffic, one kept for the publish fan) | sender waits for a credit |
+| Request bytes per destination | two of the largest frame a cell sends (the parser's frame bound, never below a maximum value's program frame) for general traffic, or one frame of any size into an empty account, plus the publish fan's one leg | sender waits, oldest first: no later frame passes an older one |
 | Fabric drain per iteration | about 1,024 messages (checked between 8-slot chunks, so it can overshoot by one chunk) | the rest next iteration |
 | Resumed futures per iteration | 1,024 | the rest next iteration |
 | Expirations per slice | 4,096 | the rest next slice |

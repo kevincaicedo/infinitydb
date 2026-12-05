@@ -1822,6 +1822,32 @@ ordered_rows=(
   # A boot's wait for a data directory's last owner is refused at its bound (ADR-0222 D2).
   # Planted, it has none.
   "inf_canary_owner_wait_unbounded crate-test infinityd bin a_lock_held_past_the_bound_is_refused_and_changes_nothing no refusal at the bound"
+  # ADR-0212 D7 (K16): a fan leg draws on the general bytes and waits there.
+  "inf_canary_pair_fan_leg_general crate-test inf-server lib a_fan_leg_never_waits_on_general_bytes the leg waited on bytes"
+  # In DST (ADR-0212 F11): two cells publish maximum messages to each other's channels and the
+  # key is lowered while they are parked; a leg on the general bytes finds the pair full of the
+  # INF.PUBs and is refused, which the reserve's count, summed over the cells, reads.
+  "inf_canary_pair_fan_leg_general m45-request-bytes fan.reserve"
+  # ADR-0212 D7 (K19): a fresh frame that fits passes an older waiter.
+  "inf_canary_pair_fifo_bypassed crate-test inf-server lib a_frame_that_does_not_fit_waits_and_no_later_frame_passes_it passed an older waiter"
+  # In DST (ADR-0212 F10), the grant schedule with the owner held: a 1 B SET fits the room two
+  # maximum frames leave, stages past the waiting third, and its reply is read first.
+  "inf_canary_pair_fifo_bypassed m45-request-bytes pair.grant"
+  # In DST (ADR-0212 F1): a general op stages whatever the room, its bytes charged. The flood's
+  # maximum frames, 10 to 12 an origin toward one owner, stage at once, past 3 x Fmax.
+  "inf_canary_pair_fit_ignored m45-request-bytes pair.bound"
+  # ADR-0212 D7 (K18): `Fmax` is the configured frame bound alone, below
+  # two program frames under a lowered key.
+  "inf_canary_pair_fmax_configured crate-test inf-server lib a_lowered_key_keeps_two_program_frames_a_pair a program frame passes Fmax"
+  # In DST (ADR-0212 F9), the rename schedule under 1mb with the owner held: the second put
+  # waits behind the first, one maximum value on the pair.
+  "inf_canary_pair_fmax_configured m45-request-bytes pair.floor"
+  # ADR-0212 D7 (K9): a data op stages with no charge to its pair's bytes.
+  "inf_canary_pair_uncharged crate-test inf-server lib a_staged_op_holds_its_frame_until_its_reply_drains the pair charge is the frame"
+  # ADR-0212 D7: a pair whose charge settles wakes its FIFO's head. Planted, it wakes none: the
+  # flood's head waits for ever, its connection never read again, and the flood's parse wait
+  # reads F4's quiescence.
+  "inf_canary_pair_wake_dropped m45-request-bytes quiescence.flood-parse"
   # The parked-bytes gauge sums the bytes behind the entries in the per-origin deques: a pop
   # subtracts its entry's (ADR-0177 D6). Planted, a pop subtracts nothing, so the peer that
   # parked the small-credit leg's applies reads its gauge above 0 once every reply is in.
@@ -1964,6 +1990,13 @@ ordered_rows=(
   "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point --sweep 32"
   "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"
   "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
+  # In DST (ADR-0212 F1): the queue's byte mark is never read, so only the count disarms the
+  # receive, and the queue client's maximum SETs queue past the mark, one frame and one receive
+  # buffer (F1's bound under the deviation from D7). At the lane seed three maximum SETs queue
+  # (45 % over the bound); planted, 11 of 13 seeds read red, the other two queue two frames.
+  "inf_canary_queue_bytes_unmarked m45-request-bytes queue.bound"
+  # ADR-0212 D7 (K29): a command the pump holds leaves its queue's charge.
+  "inf_canary_queue_held_uncharged crate-test inf-server lib a_held_command_stays_charged_until_its_release the held command left"
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
   # behind the QUIT run.
   "inf_canary_quit_keeps_queue m0-capacity post-quit-ran --close-leg deferred-quit"
