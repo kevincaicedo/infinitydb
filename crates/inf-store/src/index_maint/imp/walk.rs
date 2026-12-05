@@ -149,6 +149,17 @@ impl CellIndexes {
             over &= !self.scratch.noted_mask();
         }
         self.stop_mask(over, StopCause::Over);
+        self.hook_parks_builder(over, StopCause::Over);
+    }
+
+    /// Where a hook stopped the open bracket's builder, kept or not, it
+    /// leaves the bracket in the same call, its rows cut (ADR-0223 D17).
+    fn hook_parks_builder(&mut self, stopped: u64, cause: StopCause) {
+        let Some(build) = self.scratch.build else { return };
+        // The plant: the hook parks the build and leaves its rows.
+        if stopped & (1 << build.ord) != 0 && !cfg!(inf_canary_hook_park_keeps_share) {
+            self.build_leaves(cause);
+        }
     }
 
     /// The hook's plan over the dying state. A stop is [`verdict`]'s; a spent
@@ -164,10 +175,13 @@ impl CellIndexes {
     ) {
         let (limits, caps) = (EvalLimits { max_matches }, self.limits);
         let noted = self.scratch.noted_mask();
+        let build = self.scratch.build.map(|b| usize::from(b.ord));
         let CellIndexes { table, scratch, store_counters, .. } = self;
         let mut plan = table.plan(Half::Hook(set));
         let mut meters = HookMeters::new(&caps);
         let mut spent = false;
+        // The cause the hook stopped the open bracket's builder with.
+        let mut builder = None;
         while let Some(mut index) = table.next(&mut plan) {
             let (ord, role) = (index.ord(), index.role());
             // The plant: the hook leaves a noted index out, as its bracket does.
@@ -176,6 +190,9 @@ impl CellIndexes {
             }
             if spent {
                 table.stop(ord, StopCause::Sweep);
+                if build == Some(ord) {
+                    builder = Some(StopCause::Sweep);
+                }
                 continue;
             }
             let state = (root, &limits);
@@ -206,6 +223,12 @@ impl CellIndexes {
                 }
             }
             table.stop(ord, cause);
+            if build == Some(ord) {
+                builder = Some(cause);
+            }
+        }
+        if let (Some(ord), Some(cause)) = (build, builder) {
+            self.hook_parks_builder(1 << ord, cause);
         }
     }
 }

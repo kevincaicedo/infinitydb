@@ -1482,13 +1482,14 @@ impl CellIndexes {
         match measured {
             InsertEnd::Fits => {}
             InsertEnd::Declined => return Ok(InPlaceAdmit::Declined),
-            InsertEnd::Noted(noted) => self.scratch.note(noted),
+            InsertEnd::Noted(noted) => self.build_leaves(noted.cause),
         }
         let mark = self.scratch.mark();
         self.scratch.write_keys[slot].admit = AdmitState::Staged(Stage::InPlace);
-        let bound = self.hold_commit_bound();
+        let bound = self.hold_commit_bound(Site::InPlace);
         if bound == Err(IdxMaintRefusal::EntryFlood) {
             self.reset_slot(slot);
+            self.debug_assert_left_out();
             return Ok(InPlaceAdmit::Declined);
         }
         let staged = bound.map(|()| Stage::InPlace);
@@ -1522,6 +1523,7 @@ impl CellIndexes {
         self.discard_stage(target_slot);
         let mark = self.scratch.mark();
         let staged = self.stage_move(source_slot, target_slot, target_hash);
+        debug_assert!(admit_site(lane, Stage::Image) == Site::Prospect, "a move stages an image");
         let slots = (target_slot, Some(source_slot));
         self.settle(lane, slots, mark, staged.map(|()| Stage::Image))
     }
@@ -1573,6 +1575,7 @@ impl CellIndexes {
         if let Some(source) = source {
             self.reset_slot(source);
         }
+        self.debug_assert_left_out();
         match lane {
             AdmitLane::Live => Err(refusal),
             AdmitLane::Replay => {
@@ -1589,6 +1592,7 @@ impl CellIndexes {
         for slot in core::iter::once(slot).chain(source) {
             self.scratch.write_keys[slot].admit = AdmitState::Staged(stage);
         }
+        self.debug_assert_left_out();
         // In range: a slot indexes the write set, a request's keys.
         let (slot, source) = (slot as u32, source.map(|s| s as u32));
         IdxAdmit { kind: AdmitKind::Noted { slot, source } }
@@ -1634,16 +1638,31 @@ impl CellIndexes {
                 meter.share_with_building();
             }
             let begin = scratch.mark();
+            // A never-kept builder's rows stand on its own sum, checked on
+            // the held one's plus it; `settle_sums` counts the rows after.
+            // The plants: the held sum takes them; or they are checked alone.
+            let apart = (role == Role::Building && !cfg!(inf_canary_step4_sums_shared))
+                .then_some(begin.apart)
+                .flatten();
+            let alone = cfg!(inf_canary_step4_build_sum_alone);
+            let mut sums = match apart {
+                Some(apart) if alone => apart,
+                Some(apart) => scratch.new_sums.plus(apart.span()),
+                None => scratch.new_sums,
+            };
             let measured = if push {
-                let MaintScratch { bytes, new, new_sums, key_buf, .. } = &mut *scratch;
+                let MaintScratch { bytes, new, key_buf, .. } = &mut *scratch;
                 let skips = Skips::Counted;
                 eval_keys(&mut index, &mut meter, root, &limits, key_buf, skips, |encoded| {
-                    push_entry((bytes, new), (new_sums, &caps), encoded, ord as u16, hash)
+                    push_entry((bytes, new), (&mut sums, &caps), encoded, ord as u16, hash)
                 })
             } else {
-                let MaintScratch { new_sums, key_buf, .. } = &mut *scratch;
-                count_keys(&mut index, &mut meter, root, (&limits, &caps), key_buf, new_sums)
+                let key_buf = &mut scratch.key_buf;
+                count_keys(&mut index, &mut meter, root, (&limits, &caps), key_buf, &mut sums)
             };
+            if apart.is_none() {
+                scratch.new_sums = sums;
+            }
             let Err(stop) = measured else { continue };
             end = match verdict(site, role, stop, keys) {
                 Verdict::Note(cause) => {
@@ -1700,20 +1719,23 @@ impl CellIndexes {
         let start = self.scratch.new.len();
         match self.measure_insert(site, hash, state, max_matches)? {
             InsertEnd::Fits => {}
-            InsertEnd::Noted(noted) => self.scratch.note(noted),
+            InsertEnd::Noted(noted) => self.build_leaves(noted.cause),
             InsertEnd::Declined => debug_assert!(false, "only the in-place lane declines"),
         }
         let wk = &mut self.scratch.write_keys[slot];
         // In range: a phase holds at most `BRACKET_ENTRY_CAP` entries.
         (wk.new_start, wk.new_end) = (start as u32, self.scratch.new.len() as u32);
         wk.admit = AdmitState::Staged(Stage::Image);
-        self.hold_commit_bound()
+        self.hold_commit_bound(site)
     }
 
     /// Stages the target's image from the source's `old` range under the
     /// target's ref (the key bytes are shared, not copied) and the
-    /// source's empty one, then holds the commit-half's bound. On `Err`
-    /// the admit's settle truncates `new` back.
+    /// source's empty one, then holds the commit-half's bound. The held
+    /// share is staged first, its growth the write's refusal; a never-kept
+    /// builder's run after it, its growth a stop that notes it, no row of
+    /// it staged (ADR-0223 D10, D17). On `Err` the admit's settle truncates
+    /// `new` back.
     fn stage_move(
         &mut self,
         source_slot: usize,
@@ -1721,19 +1743,18 @@ impl CellIndexes {
         target_hash: u64,
     ) -> Result<(), IdxMaintRefusal> {
         let start = self.scratch.new.len();
-        let MaintScratch { old, new, write_keys, new_sums, .. } = &mut self.scratch;
-        let from = write_keys[source_slot];
-        let [holders, building] = from.old.map(OldRun::range);
-        grow(new, holders.len() + building.len())?;
-        for entry in old[holders].iter().chain(&old[building]) {
-            // A forgotten entry's key died at the gate, and its hook
-            // removed what the entry claimed.
-            if entry.ord & ORD_DEAD == 0 {
-                new.push(ScratchEntry { entry_ref: target_hash, ..*entry });
-                new_sums.entries += 1;
-                new_sums.key_bytes += usize::from(entry.len);
-            }
+        let from = self.scratch.write_keys[source_slot];
+        let spans = self.scratch.old_span(&from);
+        let only = |span: Span| Span { entries: span.entries, key_bytes: 0 };
+        self.scratch.grow_held(only(spans.held))?;
+        self.stage_rows(&from, target_hash, false);
+        let build = Spans { held: Span::default(), build: only(spans.build) };
+        let point = crate::fault::IDX_ADMIT_BUILD_REFUSE;
+        match self.scratch.grow_build(build, point) {
+            Ok(()) => self.stage_rows(&from, target_hash, true),
+            Err(stop) => self.build_stop(Site::Prospect, stop)?,
         }
+        let MaintScratch { new, write_keys, .. } = &mut self.scratch;
         let end = new.len() as u32;
         let target = &mut write_keys[target_slot];
         (target.new_start, target.new_end) = (start as u32, end);
@@ -1741,7 +1762,58 @@ impl CellIndexes {
         let source = &mut write_keys[source_slot];
         (source.new_start, source.new_end) = (end, end);
         source.admit = AdmitState::Staged(Stage::Image);
-        self.hold_commit_bound()
+        self.hold_commit_bound(Site::Prospect)
+    }
+
+    /// Pushes `from`'s live `old` rows of one share under `target_hash`,
+    /// each on its share's sum; the capacity is owned already.
+    fn stage_rows(&mut self, from: &WriteKey, target_hash: u64, build: bool) {
+        let apart = self.scratch.apart_ord();
+        let MaintScratch { old, new, new_sums, build: share, .. } = &mut self.scratch;
+        let [holders, building] = from.old.map(OldRun::range);
+        for entry in old[holders].iter().chain(&old[building]) {
+            // A forgotten entry's key died at the gate, and its hook
+            // removed what the entry claimed.
+            let ours = (apart == Some(entry.ordinal())) == build;
+            if entry.ord & ORD_DEAD != 0 || !ours {
+                continue;
+            }
+            debug_assert!(new.capacity() > new.len(), "a staged row's capacity is owned");
+            new.push(ScratchEntry { entry_ref: target_hash, ..*entry });
+            let row = Span { entries: 1, key_bytes: usize::from(entry.len) };
+            match share {
+                Some(BuildShare { sum: BuildSum::Apart(sum), .. }) if build => {
+                    *sum = sum.plus(row);
+                }
+                Some(_) | None => *new_sums = new_sums.plus(row),
+            }
+        }
+    }
+
+    /// A never-kept builder's stop at step 4 (ADR-0223 D17): `verdict`'s
+    /// note, the builder leaving with its rows, and the admit goes on.
+    fn build_stop(&mut self, site: Site, stop: EvalStop) -> Result<(), IdxMaintRefusal> {
+        let keys = self.scratch.write_keys.len();
+        // The plant: the build's shortage is the write's refusal.
+        if cfg!(inf_canary_step4_share_refuses) && stop == EvalStop::Scratch {
+            return Err(stop.refusal());
+        }
+        match verdict(site, Role::Building, stop, keys) {
+            Verdict::Note(cause) => {
+                self.build_leaves(cause);
+                Ok(())
+            }
+            Verdict::Refuse(refusal) => Err(refusal),
+            // In place, a decline is the bound's flood (a plant's verdict).
+            Verdict::Decline => Err(IdxMaintRefusal::EntryFlood),
+            other @ (Verdict::Degrade(_)
+            | Verdict::Park(_)
+            | Verdict::Strike
+            | Verdict::DiscardLoaded) => {
+                debug_assert!(false, "a building index's stop at step 4 is noted: {other:?}");
+                Err(stop.refusal())
+            }
+        }
     }
 
     /// The flood rule on the bound (ADR-0223 D5: `|old| + ins` against
@@ -1749,48 +1821,64 @@ impl CellIndexes {
     /// (D10). An image stage holds its entries; an in-place stage its
     /// pre-image and one insert a participating `Fixed8` tree; every other
     /// key its pre-image, since it re-evaluates to `new ⊆ old`.
-    fn hold_commit_bound(&mut self) -> Result<(), IdxMaintRefusal> {
-        let gains = self.fixed8_participating();
-        let scratch = &mut self.scratch;
-        let (mut staged, mut staged_bytes) = (0usize, 0usize);
-        let (mut pending, mut pending_bytes) = (0usize, 0usize);
+    fn hold_commit_bound(&mut self, site: Site) -> Result<(), IdxMaintRefusal> {
+        let gains = self.fixed8_gains();
+        let scratch = &self.scratch;
+        let (mut staged, mut pending) = (Spans::default(), Spans::default());
         for wk in &scratch.write_keys {
-            let (old, old_bytes) = scratch.old_span(wk);
+            let old = scratch.old_span(wk);
             match wk.admit {
                 AdmitState::Staged(Stage::Image) | AdmitState::Published(Stage::Image) => {
-                    let (new, new_bytes) = MaintScratch::span(
-                        &scratch.new,
-                        wk.new_start as usize..wk.new_end as usize,
-                    );
-                    staged += new;
-                    staged_bytes += new_bytes;
+                    let range = wk.new_start as usize..wk.new_end as usize;
+                    staged = staged.plus(scratch.new_span(range));
                 }
                 AdmitState::Staged(Stage::InPlace) | AdmitState::Published(Stage::InPlace) => {
-                    pending += old + gains;
-                    pending_bytes += old_bytes + 8 * gains;
+                    pending = pending.plus(old).plus(gains);
                 }
-                AdmitState::Unadmitted => {
-                    pending += old;
-                    pending_bytes += old_bytes;
-                }
+                AdmitState::Unadmitted => pending = pending.plus(old),
             }
         }
         let caps = self.limits;
-        if staged + pending > caps.entries_max || staged_bytes + pending_bytes > caps.key_bytes_max
-        {
+        let held = staged.held.plus(pending.held);
+        // The plant: the bound counts the build's rows as held.
+        let flood = if cfg!(inf_canary_step4_bound_counts_build) {
+            held.plus(staged.build).plus(pending.build)
+        } else {
+            held
+        };
+        if flood.past(&caps).is_some() {
             return Err(IdxMaintRefusal::EntryFlood);
         }
-        grow(&mut scratch.new, pending)?;
-        grow(&mut scratch.bytes, pending_bytes)
+        self.scratch.grow_held(pending.held)?;
+        if self.scratch.apart_ord().is_none() {
+            return Ok(());
+        }
+        // The build's share on top of the held: its stop is its note.
+        let both = held.plus(staged.build).plus(pending.build);
+        let point = crate::fault::IDX_ADMIT_BUILD_REFUSE;
+        let stop = both.past(&caps).map_or_else(|| self.scratch.grow_build(pending, point), Err);
+        match stop {
+            Ok(()) => Ok(()),
+            Err(stop) => self.build_stop(site, stop),
+        }
     }
 
-    /// Participating trees whose key is `Fixed8`: the trees one in-place
-    /// scalar can add an entry to (a number or a bool under a `Utf8`
-    /// index is a sparse skip either side of the patch).
-    fn fixed8_participating(&self) -> usize {
-        let mask = self.scratch.participating;
-        let ords = self.table.entries().enumerate();
-        ords.filter(|(ord, e)| mask & (1 << ord) != 0 && e.key_type().fixed8()).count()
+    /// Participating trees whose key is `Fixed8`, one entry each: the
+    /// trees one in-place scalar can add an entry to (a number or a bool
+    /// under a `Utf8` index is a sparse skip either side of the patch), by
+    /// share: a never-kept builder's apart.
+    fn fixed8_gains(&self) -> Spans {
+        let (mask, apart) = (self.scratch.participating, self.scratch.apart_ord());
+        let mut gains = Spans::default();
+        for (ord, entry) in self.table.entries().enumerate() {
+            if mask & (1 << ord) == 0 || !entry.key_type().fixed8() {
+                continue;
+            }
+            let share = if apart == Some(ord) { &mut gains.build } else { &mut gains.held };
+            share.entries += 1;
+            share.key_bytes += 8;
+        }
+        gains
     }
 
     /// The trees' share of the admit (ADR-0139 D5): each participating
@@ -1806,9 +1894,9 @@ impl CellIndexes {
             return Ok(());
         }
         let (mask, held) = (self.scratch.participating, self.scratch.reserved);
-        // A replay's trees are the loaded: none builds.
-        let building =
-            (site != Site::Replay).then(|| self.table.plan(Half::Removal(0)).building()).flatten();
+        // The builder is the bracket's share, never the live plan's: a kept
+        // one's tree is held, and a replay has none (ADR-0223 D17, D18).
+        let building = self.scratch.apart_ord().filter(|_| site != Site::Replay);
         let keys = self.scratch.write_keys.len();
         let mut taking = Taking { table: &mut self.table, taken: 0, chunks: 0 };
         let (mut refused, mut short) = (None, None);
@@ -1842,7 +1930,7 @@ impl CellIndexes {
             None => {
                 self.scratch.reserved |= taking.keep();
                 if let Some(noted) = short {
-                    self.scratch.note(noted);
+                    self.build_leaves(noted.cause);
                 }
                 Ok(())
             }
@@ -1918,14 +2006,48 @@ impl CellIndexes {
     /// the commit-half's compaction, and its key bytes leave the phase's
     /// count. The key is `Unadmitted` again.
     fn drop_stage(&mut self, slot: usize) {
-        let MaintScratch { write_keys, new, new_sums, .. } = &mut self.scratch;
+        let apart = self.scratch.apart_ord();
+        let MaintScratch { write_keys, new, new_sums, build, .. } = &mut self.scratch;
         let wk = &write_keys[slot];
         for entry in &mut new[wk.new_start as usize..wk.new_end as usize] {
+            // A row a note killed left its sum then.
+            if entry.ord & ORD_DEAD != 0 {
+                continue;
+            }
             entry.ord |= ORD_DEAD;
-            new_sums.entries -= 1;
-            new_sums.key_bytes -= usize::from(entry.len);
+            let sum = match build {
+                Some(BuildShare { sum: BuildSum::Apart(sum), .. })
+                    if apart == Some(entry.ordinal()) =>
+                {
+                    sum
+                }
+                Some(_) | None => &mut *new_sums,
+            };
+            sum.entries -= 1;
+            sum.key_bytes -= usize::from(entry.len);
         }
         self.reset_slot(slot);
+    }
+
+    /// I20 and I23 at an admit's close and the commit half's entry: the
+    /// builder that left holds no live row of `old` or `new` and no tree
+    /// share; the two shares' sums are within both caps together; no run
+    /// names a row past `old` (I7).
+    fn debug_assert_left_out(&self) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let scratch = &self.scratch;
+        scratch.debug_assert_runs_in_old();
+        let both = scratch.new_sums.plus(scratch.apart_sum().unwrap_or_default().span());
+        let caps = self.limits;
+        debug_assert!(both.span().past(&caps).is_none(), "the two shares pass the entry cap");
+        let Some(noted) = scratch.noted else { return };
+        let ord = usize::from(noted.ord);
+        let live = |e: &ScratchEntry| e.ord & ORD_DEAD == 0 && e.ordinal() == ord;
+        debug_assert!(!scratch.new.iter().any(live), "a noted index holds a staged row");
+        debug_assert!(!scratch.old.iter().any(live), "a noted index holds a row of `old`");
+        debug_assert!(scratch.reserved & (1 << ord) == 0, "a noted index holds a tree share");
     }
 
     fn reset_slot(&mut self, slot: usize) {

@@ -1258,7 +1258,6 @@ fn incremented_as_the_plane(ks: &mut Keyspace) -> Result<bool, OpError> {
 /// it, so the build is noted and the patch stays in place: one admit, never
 /// the general lane's, where the lowered B refuses the holder.
 #[test]
-#[ignore = "red on the base: the in-place bound counts the build's rows as held"]
 fn a_patch_is_not_declined_for_the_build() {
     let mut ks = patched_under_the_build();
     let calls = ks.idx_counters_total().admit_calls;

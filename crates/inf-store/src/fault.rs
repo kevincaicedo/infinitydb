@@ -30,6 +30,11 @@
 //!   reservation refuses: the building index's stop is noted (`Shortage`), its rows cut, and
 //!   the write goes on; the bracket's end parks it where a key changed, and a command that
 //!   changes nothing leaves its build going (ADR-0223 D10, D17)
+//! - `idx_admit_build_refuse` — `MaintScratch::grow_build` at step 4 (a move's stage and the
+//!   commit-half bound: a never-kept building index's share of the entry set on top of the
+//!   holders', where it needs capacity the bracket does not already own) — the growth
+//!   refuses: the building index's stop is noted (`Shortage`), its rows of every write key
+//!   cut, and the write goes on (ADR-0223 D10, D17).
 //! - `idx_backing_refuse` — `ordered::directory::reserve` (every chunk and directory page of an
 //!   ordered map's node pools and suffix heap, and the heap's list heads) — the allocator's
 //!   refusal: a growing insert or append is the typed `NoMemory` with the tree unchanged, and a
@@ -47,6 +52,7 @@ pub const IDX_SCRATCH_REFUSE: &str = "idx_scratch_refuse";
 pub const IDX_BACKING_REFUSE: &str = "idx_backing_refuse";
 pub const IDX_HEAP_FULL: &str = "idx_heap_full";
 pub const IDX_NEW_SIDE_BUILD_REFUSE: &str = "idx_new_side_build_refuse";
+pub const IDX_ADMIT_BUILD_REFUSE: &str = "idx_admit_build_refuse";
 
 /// Inventory for the CI coverage check.
 pub const ALL: &[&str] = &[
@@ -57,4 +63,5 @@ pub const ALL: &[&str] = &[
     IDX_BACKING_REFUSE,
     IDX_HEAP_FULL,
     IDX_NEW_SIDE_BUILD_REFUSE,
+    IDX_ADMIT_BUILD_REFUSE,
 ];

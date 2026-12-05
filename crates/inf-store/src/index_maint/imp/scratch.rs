@@ -60,25 +60,41 @@ const WRITE_SET_RETAIN_KEY_BYTES: usize = SCRATCH_RETAIN_BYTES / 2;
 
 impl MaintScratch {
     pub(super) fn mark(&self) -> ScratchMark {
-        ScratchMark { new: self.new.len(), bytes: self.bytes.len(), new_sums: self.new_sums }
+        let (new, bytes, new_sums) = (self.new.len(), self.bytes.len(), self.new_sums);
+        ScratchMark { new, bytes, new_sums, apart: self.apart_sum() }
     }
 
-    /// The sums after a state's measure: what it pushed since `start`,
-    /// its counted share gone with the state (ADR-0223 D15).
+    /// The sums after a state's measure: the live rows it pushed since
+    /// `start`, each on its share's sum, its counted share gone with the
+    /// state (ADR-0223 D15). Never a length: rows a note killed lie inside
+    /// live stages.
     pub(super) fn settle_sums(&mut self, start: ScratchMark) {
-        self.new_sums = PhaseSums {
-            entries: start.new_sums.entries + (self.new.len() - start.new),
-            key_bytes: start.new_sums.key_bytes + (self.bytes.len() - start.bytes),
-        };
+        let pushed = self.new_span(start.new..self.new.len());
+        self.new_sums = start.new_sums.plus(pushed.held);
+        // The plant: the build's rows are summed with the holders'.
+        if cfg!(inf_canary_step4_sums_shared) {
+            self.new_sums = self.new_sums.plus(pushed.build);
+        }
+        if let Some(BuildShare { sum: BuildSum::Apart(sum), .. }) = &mut self.build {
+            *sum = start.apart.unwrap_or_default().plus(pushed.build);
+        }
     }
 
-    /// The building index's stop is noted (ADR-0223 D17): it leaves the
-    /// bracket's participating set; its rows were cut by the caller.
-    pub(super) fn note(&mut self, noted: Noted) {
-        debug_assert!(self.noted.is_none(), "one building index a store");
-        self.participating &= !(1u64 << noted.ord);
-        self.noted = Some(noted);
-        self.build = None;
+    /// The ordinal whose rows are the build's share: a never-kept builder
+    /// still in the bracket. A kept builder's rows are held.
+    pub(super) fn apart_ord(&self) -> Option<usize> {
+        match self.build {
+            Some(BuildShare { ord, sum: BuildSum::Apart(_), .. }) => Some(usize::from(ord)),
+            Some(BuildShare { sum: BuildSum::Held, .. }) | None => None,
+        }
+    }
+
+    /// The build share's sum, where the builder is never-kept.
+    pub(super) fn apart_sum(&self) -> Option<PhaseSums> {
+        match self.build {
+            Some(BuildShare { sum: BuildSum::Apart(sum), .. }) => Some(sum),
+            Some(BuildShare { sum: BuildSum::Held, .. }) | None => None,
+        }
     }
 
     /// Where step 1's building pass begins: what its note cuts back to.
@@ -98,23 +114,35 @@ impl MaintScratch {
     pub(super) fn build_leaves(&mut self, cause: StopCause) -> Option<usize> {
         let build = self.build.take()?;
         let ord = usize::from(build.ord);
+        // The plants read a note at step 4: the bracket is open.
+        let step4 = self.open;
         for wk in &self.write_keys {
             debug_assert!(wk.old[0].range().end <= build.cut.old, "a holder's row past the cut");
         }
         // The plant: the runs the building pass wrote are kept.
-        if !cfg!(inf_canary_note_keeps_ranges) {
+        let planted =
+            [cfg!(inf_canary_note_keeps_ranges), cfg!(inf_canary_step4_note_keeps_ranges)];
+        if !planted[usize::from(step4)] {
             for wk in &mut self.write_keys {
                 wk.old[1] = OldRun::EMPTY;
             }
         }
-        self.old.truncate(build.cut.old);
-        self.old_sums = build.cut.old_sums;
+        if !(cfg!(inf_canary_step4_note_keeps_old) && step4) {
+            self.old.truncate(build.cut.old);
+            self.old_sums = build.cut.old_sums;
+        }
         // Stage bytes may lie past the build's `old` bytes: they stay to the close.
         if self.new.is_empty() {
             self.bytes.truncate(build.cut.bytes);
         }
-        for entry in &mut self.new {
-            if entry.ord & ORD_DEAD != 0 || entry.ordinal() != ord {
+        // The plants: the staged rows stay; or they are cut as `new`'s tail
+        // from the build's first row, a holder's sorted after it with them.
+        let first = self.new.iter().position(|e| e.ord & ORD_DEAD == 0 && e.ordinal() == ord);
+        let tail = if cfg!(inf_canary_step4_note_cuts_tail) { first } else { None };
+        let kept = cfg!(inf_canary_step4_note_keeps_stages) && step4;
+        for (at, entry) in self.new.iter_mut().enumerate() {
+            let cut = entry.ordinal() == ord || tail.is_some_and(|first| at >= first);
+            if kept || entry.ord & ORD_DEAD != 0 || !cut {
                 continue;
             }
             entry.ord |= ORD_DEAD;
@@ -178,6 +206,12 @@ impl MaintScratch {
         self.new.truncate(mark.new);
         self.bytes.truncate(mark.bytes);
         self.new_sums = mark.new_sums;
+        // A build that left meanwhile stays out: the note stands.
+        if let (Some(BuildShare { sum: BuildSum::Apart(sum), .. }), Some(apart)) =
+            (&mut self.build, mark.apart)
+        {
+            *sum = apart;
+        }
     }
 
     /// Capacity the write-set table holds — descriptors **and** the
@@ -286,16 +320,29 @@ impl MaintScratch {
         None
     }
 
-    /// The entries and key bytes of `range` in `list`.
-    pub(super) fn span(list: &[ScratchEntry], range: core::ops::Range<usize>) -> (usize, usize) {
-        let range = &list[range];
-        (range.len(), range.iter().map(|e| usize::from(e.len)).sum())
+    /// The live rows of `range` in `list`, by share (ADR-0223 D10).
+    fn span(&self, list: &[ScratchEntry], range: core::ops::Range<usize>) -> Spans {
+        let apart = self.apart_ord();
+        let mut spans = Spans::default();
+        for entry in list[range].iter().filter(|e| e.ord & ORD_DEAD == 0) {
+            let share =
+                if apart == Some(entry.ordinal()) { &mut spans.build } else { &mut spans.held };
+            share.entries += 1;
+            share.key_bytes += usize::from(entry.len);
+        }
+        spans
     }
 
-    /// The entries and key bytes of both of `wk`'s `old` runs.
-    pub(super) fn old_span(&self, wk: &WriteKey) -> (usize, usize) {
-        let [holders, building] = wk.old.map(|run| MaintScratch::span(&self.old, run.range()));
-        (holders.0 + building.0, holders.1 + building.1)
+    /// The live rows of a range of `new`, by share.
+    pub(super) fn new_span(&self, range: core::ops::Range<usize>) -> Spans {
+        self.span(&self.new, range)
+    }
+
+    /// The live rows of both of `wk`'s `old` runs, by share: a kept
+    /// builder's `old[1]` is held.
+    pub(super) fn old_span(&self, wk: &WriteKey) -> Spans {
+        let [holders, building] = wk.old.map(|run| self.span(&self.old, run.range()));
+        holders.plus(building)
     }
 
     /// Adds to `ins`, per attach ordinal, the distinct entries of `slot`'s
@@ -443,6 +490,8 @@ impl MaintScratch {
 /// truncates back to it, since the stage was the last thing pushed.
 #[derive(Copy, Clone)]
 pub(super) struct ScratchMark {
+    /// The build share's sum at the mark.
+    pub(super) apart: Option<PhaseSums>,
     pub(super) new: usize,
     pub(super) bytes: usize,
     pub(super) new_sums: PhaseSums,
@@ -461,6 +510,45 @@ pub(super) struct OldCut {
 pub(super) struct Span {
     pub(super) entries: usize,
     pub(super) key_bytes: usize,
+}
+
+impl Span {
+    pub(super) fn plus(self, other: Span) -> Span {
+        Span { entries: self.entries + other.entries, key_bytes: self.key_bytes + other.key_bytes }
+    }
+
+    /// Past either of the bracket's caps (ADR-0223 D5): the stop it is.
+    pub(super) fn past(self, caps: &MaintLimits) -> Option<EvalStop> {
+        if self.entries > caps.entries_max {
+            Some(EvalStop::EntrySum)
+        } else if self.key_bytes > caps.key_bytes_max {
+            Some(EvalStop::KeySum)
+        } else {
+            None
+        }
+    }
+}
+
+impl Spans {
+    /// Each share added to its own.
+    pub(super) fn plus(self, other: Spans) -> Spans {
+        Spans { held: self.held.plus(other.held), build: self.build.plus(other.build) }
+    }
+}
+
+impl PhaseSums {
+    /// The sums with a share's rows added.
+    pub(super) fn plus(self, span: Span) -> PhaseSums {
+        PhaseSums {
+            entries: self.entries + span.entries,
+            key_bytes: self.key_bytes + span.key_bytes,
+        }
+    }
+
+    /// The sums as a span, to add to another's.
+    pub(super) fn span(self) -> Span {
+        Span { entries: self.entries, key_bytes: self.key_bytes }
+    }
 }
 
 /// Rows split by share (ADR-0223 D10): the held roles' and a never-kept
