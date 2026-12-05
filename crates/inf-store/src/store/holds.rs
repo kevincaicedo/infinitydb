@@ -1121,7 +1121,15 @@ impl CellLend<'_> {
         let instance = store.instance();
         let lent = self.lent;
         let holds = &mut *self.holds;
-        for state in [EntryState::Live, EntryState::Held, EntryState::Queued] {
+        // The plant: a flush that keeps the holds on its store's live
+        // versions, listed and live, so their holders read on in the new
+        // arena and never learn `Released`.
+        let states: &[EntryState] = if cfg!(inf_canary_reply_flush_keeps_holds) {
+            &[EntryState::Held, EntryState::Queued]
+        } else {
+            &[EntryState::Live, EntryState::Held, EntryState::Queued]
+        };
+        for &state in states {
             // One pass from the head: the next link is read before an entry
             // of the store leaves its thread.
             let mut at = holds.thread(state).head;
@@ -1685,6 +1693,42 @@ mod cap_tests {
         holds(&mut ks).return_hold(flushed);
         assert_eq!(holds(&mut ks).entries().0, 0, "the last returns free both entries");
         assert_eq!(holds(&mut ks).holds_live(), 0);
+    }
+
+    /// A flush releases every hold on its store in its step (ADR-0212 D9,
+    /// A1.3): its Held and Queued versions leave the account with its arena,
+    /// and a holder of a version, live or Held, learns `Released` at its own
+    /// pull; a hold in another store keeps its source, and the new arena's
+    /// version at a flushed address is unheld. A flush that keeps the holds
+    /// on its live versions lets their holder read on in the new arena.
+    #[test]
+    fn a_flush_releases_every_hold_on_its_store() {
+        let mut ks = cell(4 * MIN);
+        set(&mut ks, Lent::Db(0), b"live", SMALL);
+        let live = capture(&mut ks, Lent::Db(0), b"live", 1, 0);
+        let held = retire_held(&mut ks, Lent::Db(0), b"held", 2, 0);
+        let queued = retire_held(&mut ks, Lent::Db(0), b"queued", 3, 0);
+        holds(&mut ks).return_hold(queued);
+        let other = retire_held(&mut ks, Lent::Db(1), b"other", 4, 0);
+        assert_eq!(holds(&mut ks).retained_versions(), (2, 1));
+        ks.flush_ns(NsId(0), NOW);
+        let table = holds(&mut ks);
+        assert_eq!(table.retained_versions(), (1, 0), "db 0's versions left with its arena");
+        assert_eq!(table.retained_charge_bytes(), MIN, "db 1's version alone charged");
+        assert_eq!(table.holds_live(), 3, "the flush visits no holder");
+        assert_eq!(pull(&mut ks, 1, &live, 1), Pulled::Released, "a flushed live source is lost");
+        assert_eq!(pull(&mut ks, 2, &held, 1), Pulled::Released, "a flushed Held source is lost");
+        assert_eq!(pull(&mut ks, 4, &other, 1), Pulled::Sources, "another store's source kept");
+        set(&mut ks, Lent::Db(0), b"live", SMALL);
+        let mut store = ks.lend(Lent::Db(0)).expect("db 0");
+        let (addr, _) = store.resolve(b"live", NOW).expect("stored");
+        assert!(matches!(store.answer_record(addr), super::Answer::Unheld(_)), "the new arena's");
+        let table = store.cell_mut().holds_mut();
+        for hold in [live, held, other] {
+            table.return_hold(hold);
+        }
+        assert_eq!(table.entries().0, 1, "db 1's Queued version keeps its entry");
+        assert_eq!(table.holds_live(), 0);
     }
 
     /// The cap frees the cell's oldest Queued version first, though it lies in

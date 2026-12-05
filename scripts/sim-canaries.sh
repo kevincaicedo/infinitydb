@@ -2058,6 +2058,9 @@ ordered_rows=(
   # A revocation visits no holder: a writer's step returns no hold (ADR-0212 A1.4). Planted, it
   # returns the revoked version's holds in the writer's step.
   "inf_canary_reply_eager_revoke crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap returns no hold"
+  # A flush releases every hold on its store in its step (ADR-0212 D9, A1.3). Planted, it keeps
+  # the holds on its store's live versions, and their holder reads on in the new arena.
+  "inf_canary_reply_flush_keeps_holds crate-test inf-store lib a_flush_releases_every_hold_on_its_store flushed live source"
   # A victim's named store is found by its id (ADR-0212 D9). Planted, it is taken by its
   # position, the free lands in another store, and the instance assert fires.
   "inf_canary_reply_victim_store_by_position crate-test inf-store lib a_victim_in_a_named_store_is_found_by_its_id another store instance"
