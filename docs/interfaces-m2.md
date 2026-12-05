@@ -1464,6 +1464,10 @@ takes the later pair whole: the back's deaths wait for the later class's
 barrier, a crossing on the row); the covered front pops again. A merge never
 makes reclaim earlier than the uncapped rule's.
 
+> **Accepted 2026-12-05, implementation open — ADR-0220:** the marks serve
+> ADR-0061 D5's rule as built, which ADR-0220 D20 restates; ADR-0220 D5
+> replaces that rule at N1.1, and this row goes with the site.
+
 **Extent-seal window (`extent-window`, ADR-0061 D3).** A blob `SET`'s extent
 barrier holds the extent's open file until the barrier folds into the
 ledger's durable prefix, so each cell's `GroupCommit` bounds its extent
@@ -1660,6 +1664,13 @@ count the arrivals that found it full.
   retained log; ADR-0221 D13). A failed barrier before that name is durable
   abandons the attempt, and a refused open of its directory is asked again; a
   failure after it stages, renames and syncs anew (ADR-0221 D4).
+
+  > **Accepted 2026-12-05, implementation open — ADR-0220:** when N1.1
+  > builds the root, the publication point is an edit's durable append at
+  > the root's end (D2), and the guard above becomes the add gate of D4: an
+  > object is added only once the log is durable through the last position
+  > it holds. Until then the swap and the guard above are what the tree
+  > does.
 
 - Truncation: sealed segments below the durable floor are forgotten by
   the rotor and their unlinks **delegated to the control thread**
@@ -1902,6 +1913,12 @@ count the arrivals that found it full.
      verifies-and-**appends** per frame (streamed chunks compose; one
      window of resident staging). Decoder: `parse_extent_header` +
      `inspect_extent_bytes`, fuzzed by `extent_decode`.
+
+     > **Accepted 2026-12-05, implementation open — ADR-0220:** `extent_id`
+     > carries the name (epoch, counter), the epoch in the high 32 bits and
+     > the counter in the low 32 (D7). No byte of the header, of tag 9 or of
+     > the 0x05 entry moves.
+
   2. **Record vocabulary**: store `TypeTag::StringExtent = 3` — value
      bytes are the 24-byte `ExtentRef {extent_id u64, offset u64 (0 in
      v1), len u64}`; WAL/image `RecordType::StringExtentRef = 9` (no
@@ -1934,6 +1951,24 @@ count the arrivals that found it full.
      re-registration** (`ExtentRefs::register`) — the ADR-0057 D4
      at-least-once physics applied to the reclaim queue (found by the
      DST sweep; ADR-0061 D5).
+
+     > **Accepted 2026-12-05, implementation open — ADR-0220:** an extent is
+     > deleted when no live section or pin of the durable root names it and
+     > its span meets no held window: after its section's checkpoint has
+     > passed the tail record that names it and every lease and hold over it
+     > has ended, not when its killing record is durable (D5, D7). A
+     > checkpoint's edit adds the extent an entry names; before that the tail
+     > names it. N1.1's reclaimer waits for its own in-flight reads on an
+     > extent as on a tier file (D5). Until N1.1 builds this, item 4 above is
+     > what the tree does but for its "∧ plane read pins": an extent's
+     > reclaim reads no pin, and a read in flight is held by its own open
+     > handle, on a local file system only (ADR-0220 D20, a deviation that
+     > ends at N1.1's reclaim slice). ADR-0220 D20 is item 4's rule until
+     > then. ADR-0061 is superseded by ADR-0220: D13 to D19 restate items 1
+     > to 3, D20 item 4 as built. A boot orphan is still probed and
+     > quarantined, and unlinked by a later owner (ADR-0096, read on the
+     > root's verdict).
+
 - **Accepted 2026-09-22, built — ADR-0148:** bounded tiered
   namespace lifetimes amends the namespace DDL contract below. The catalog
   writer reserves a tiered lifetime grant before publication;
