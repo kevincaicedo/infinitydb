@@ -8,48 +8,93 @@ use inf_doc::MatchValue;
 use inf_doc::path::EvalLimits;
 use inf_foundation::fault;
 
-use super::{AliasCtx, CellIndexes, MaintScratch, ORD_HELD, ScratchEntry, mark_held};
+use super::{
+    AliasCtx, CellIndexes, MaintScratch, ORD_HELD, ScratchEntry, mark_held, push_entry,
+    reserve_stop,
+};
 use crate::index_alias::{AliasView, AliasWalk, alias_view};
-use crate::index_maint::attach::{Half, Measured, StopCause, WalkToken};
-use crate::index_maint::meter::{EvalStop, Skips, StateMeter, eval_keys};
+use crate::index_maint::attach::{Half, Measured, Owed, StopCause, WalkToken};
+use crate::index_maint::meter::{
+    EntryCharges, EvalStop, MaintLimits, PhaseSums, Skips, StateMeter, TapeBytes, count_keys,
+    count_owed, eval_keys,
+};
+use crate::index_maint::verdict::{Site, Verdict, verdict};
 use crate::ordered::{Keep, PkRef};
 
 impl CellIndexes {
-    /// One walked document's inserts for the backfilling index `id`
-    /// (M4.5-S05, ADR-0216 D14, D18): evaluate, encode, dedup per
-    /// document, insert-if-absent — the walk half of the convergence
-    /// argument (the always-on bracket is the other half). Returns
-    /// the fresh-insert count; re-emitted documents are no-ops by
-    /// idempotence. `Err` means the document cannot enter the index
-    /// whole (eval overflow) or the tree has no headroom — the index
-    /// is degraded and counted here, and the caller parks the build
-    /// (a partial `ready` is unrepresentable). Inserts never
-    /// enumerate an alias group: the tree is a set (ADR-0139 D2).
+    /// One walked document under the walk `token` (ADR-0223 D15): on one
+    /// meter at the namespace's B, each holder counted past T, then the
+    /// walking index evaluated on what they left, the entries and key bytes
+    /// of all of them summed against the bracket's caps. A stop is
+    /// [`verdict`]'s: the walking index parks with its cause, whoever
+    /// stopped. Whole, its keys go into its tree, sorted and deduplicated,
+    /// insert-if-absent (ADR-0216 D14); the tree is a set, so no alias group
+    /// is enumerated (ADR-0139 D2).
     ///
-    /// Runs only from MAINTAIN slices — never inside a bracket (the
-    /// death scratch is shared with the death hook, which is
-    /// sequential with the walk on the single-threaded cell).
-    ///
-    /// # Errors
-    /// `Err(())` once the walking index is stopped: parked here by its
-    /// own stop (ADR-0216 D18), or no longer the walk `token`'s.
-    pub(crate) fn backfill_insert_doc(
+    /// Runs only from MAINTAIN slices, never inside a bracket: the death
+    /// scratch is shared with the death hook, sequential with the walk on
+    /// the cell.
+    pub(crate) fn walk_doc(
         &mut self,
         token: WalkToken,
         hash: u64,
-        root: MatchValue<'_>,
+        (root, tape_bytes): (MatchValue<'_>, usize),
         max_matches: u32,
-    ) -> Result<u32, ()> {
+    ) -> WalkedDoc {
         debug_assert!(!self.scratch.open, "backfill slices never run inside a bracket");
-        let limits = EvalLimits { max_matches };
+        let (limits, caps) = (EvalLimits { max_matches }, self.limits);
         let CellIndexes { table, scratch, .. } = self;
+        let mut walked = WalkedDoc { charges: 0, entries: EntryCharges::default(), fresh: 0 };
         let mut plan = table.plan(Half::Walk(token));
-        let Some(mut index) = table.next(&mut plan) else { return Err(()) };
-        let ord = index.ord();
-        let inserted = backfill_insert_keys(&mut index, scratch, hash, root, &limits);
+        let Some(walker) = plan.building() else { return walked };
+        let counts = count_owed(plan.len(), TapeBytes(tape_bytes), caps.count_threshold());
+        let mut meter = StateMeter::insert(caps.insert_entries_max);
+        let mut sums = PhaseSums::default();
+        let mut stopped = None;
+        while let Some(mut index) = table.next(&mut plan) {
+            let measured = match index.owed() {
+                Owed::Count if !counts => continue,
+                Owed::Count => {
+                    walk_count(&mut index, &mut meter, root, (&limits, &caps), scratch, &mut sums)
+                }
+                Owed::Evaluate => {
+                    let state = (hash, root);
+                    walk_insert(
+                        &mut index,
+                        &mut meter,
+                        state,
+                        (&limits, &caps),
+                        scratch,
+                        &mut sums,
+                        &mut walked,
+                    )
+                }
+            };
+            if let Err(stop) = measured {
+                stopped = Some((index.role(), stop));
+                break;
+            }
+        }
+        walked.charges = meter.charged();
         // Every exit: a refused document's keys are scratch too.
         scratch.release_death();
-        inserted.map_err(|cause| table.stop(ord, cause))
+        if let Some((role, stop)) = stopped {
+            let cause = match verdict(Site::Walk, role, stop, 1) {
+                Verdict::Park(cause) => cause,
+                // No kept index is planned in a walk until it is read (S6).
+                other @ (Verdict::Refuse(_)
+                | Verdict::Decline
+                | Verdict::Degrade(_)
+                | Verdict::Note(_)
+                | Verdict::Strike
+                | Verdict::DiscardLoaded) => {
+                    debug_assert!(false, "a walk's stop parks its walking index: {other:?}");
+                    stop.cause()
+                }
+            };
+            table.stop(walker, cause);
+        }
+        walked
     }
 
     /// The record-death hook (ADR-0072 D6, ADR-0139 D2 rule 2):
@@ -101,53 +146,102 @@ impl CellIndexes {
     }
 }
 
-/// The insert half of [`CellIndexes::backfill_insert_doc`]; `Err` ⇒
-/// the walking index parks by that cause. A pre-declaration document
-/// whose matches exceed the cap cannot be indexed whole, and a corpus
-/// that outgrew the tree's structural limits (or the planted trip)
-/// cannot be indexed at all: park rather than serve a partial
-/// projection (ADR-0223 table 2).
-fn backfill_insert_keys(
-    index: &mut Measured<'_>,
-    scratch: &mut MaintScratch,
-    hash: u64,
-    root: MatchValue<'_>,
-    limits: &EvalLimits,
-) -> Result<u32, StopCause> {
-    let collected = scratch.collect_death_keys(index, hash, root, limits).is_ok();
-    if !collected || fault::fire(crate::fault::IDX_BACKFILL_TRIP) {
-        return Err(StopCause::OwnMeasure);
-    }
-    // In range: a document's entries are at most the bracket's entry cap.
-    let Some(ins) = NonZeroU32::new(scratch.death_entries.len() as u32) else {
-        return Ok(0);
-    };
-    // The walk's batch owns its need as an admit does (ADR-0139 D5); a
-    // refusal parks the build (ADR-0077 D7).
-    index.tree_mut().reserve(ins).map_err(|_| StopCause::Shortage)?;
-    let inserted = insert_walked(index, scratch, hash);
-    index.tree_mut().close(Keep::Spare);
-    inserted.map_err(|()| StopCause::Shortage)
+/// What one walked document spent (ADR-0223 A1 rule 1): its evaluations'
+/// charges, the counted ones' too, and the entries it offered the walking
+/// index's tree. Its end is the walking index's state: parked, or walking on.
+pub(crate) struct WalkedDoc {
+    pub(crate) charges: u64,
+    pub(crate) entries: EntryCharges,
+    /// Fresh inserts.
+    pub(crate) fresh: u32,
 }
 
-/// The walked document's sorted, deduplicated keys into the tree, drawing
-/// what its reservation owns.
-fn insert_walked(index: &mut Measured<'_>, scratch: &MaintScratch, hash: u64) -> Result<u32, ()> {
+/// A holder counted in a walk: its charges on the state's meter, its entries
+/// and key bytes into the sums (ADR-0223 D15's count).
+fn walk_count(
+    index: &mut Measured<'_>,
+    meter: &mut StateMeter,
+    root: MatchValue<'_>,
+    limits: (&EvalLimits, &MaintLimits),
+    scratch: &mut MaintScratch,
+    sums: &mut PhaseSums,
+) -> Result<(), EvalStop> {
+    let key_bytes = sums.key_bytes;
+    let counted = count_keys(index, meter, root, limits, &mut scratch.key_buf, sums);
+    // The plant: a counted index's key bytes leave a walk's sum.
+    if cfg!(inf_canary_walk_key_bytes_unsummed) {
+        sums.key_bytes = key_bytes;
+    }
+    counted
+}
+
+/// The walking index's evaluation, summed with what the holders counted,
+/// then its sorted keys into its tree, drawing a reservation as an admit does
+/// (ADR-0139 D5). A pre-declaration document past its caps cannot be indexed
+/// whole, and a corpus past the tree's limits (or the planted trip) not at
+/// all: the walking index stops (ADR-0223 table 2).
+fn walk_insert(
+    index: &mut Measured<'_>,
+    meter: &mut StateMeter,
+    (hash, root): (u64, MatchValue<'_>),
+    (limits, caps): (&EvalLimits, &MaintLimits),
+    scratch: &mut MaintScratch,
+    sums: &mut PhaseSums,
+    walked: &mut WalkedDoc,
+) -> Result<(), EvalStop> {
+    scratch.death_bytes.clear();
+    scratch.death_entries.clear();
+    let MaintScratch { death_bytes, death_entries, key_buf, .. } = &mut *scratch;
+    eval_keys(index, meter, root, limits, key_buf, Skips::Counted, |encoded| {
+        push_entry((death_bytes, death_entries), (sums, caps), encoded, 0, hash)
+    })?;
+    if fault::fire(crate::fault::IDX_BACKFILL_TRIP) {
+        return Err(EvalStop::MatchCap);
+    }
+    let bytes = &scratch.death_bytes;
+    scratch.death_entries.sort_unstable_by(|a, b| a.key_in(bytes).cmp(b.key_in(bytes)));
+    // In range: a document's entries are at most the bracket's entry cap.
+    let Some(ins) = NonZeroU32::new(scratch.death_entries.len() as u32) else {
+        return Ok(());
+    };
+    index.tree_mut().reserve(ins).map_err(reserve_stop)?;
+    let inserted = insert_walked(index, scratch, hash, &mut walked.entries);
+    index.tree_mut().close(Keep::Spare);
+    walked.fresh = inserted?;
+    Ok(())
+}
+
+/// The walked document's sorted keys into the tree, drawing what its
+/// reservation owns; every one is offered and weighed, a duplicate too.
+fn insert_walked(
+    index: &mut Measured<'_>,
+    scratch: &MaintScratch,
+    hash: u64,
+    offered: &mut EntryCharges,
+) -> Result<u32, EvalStop> {
     let key_of = |e: &ScratchEntry| e.key_in(&scratch.death_bytes);
     let pk_ref = PkRef::from_key_hash(hash);
     let mut fresh = 0u32;
     let mut previous: Option<&ScratchEntry> = None;
     for e in &scratch.death_entries {
-        // One ref for the whole document ⇒ dedup is byte equality on
-        // the sorted run (the death-hook pattern).
+        let weighed = !cfg!(inf_canary_walk_entry_fresh_only);
+        if weighed {
+            offered.offer(key_of(e).len());
+        }
+        // One ref for the whole document: dedup is byte equality on the
+        // sorted run (the death-hook pattern).
         if previous.is_some_and(|p| key_of(p) == key_of(e)) {
             continue;
         }
         previous = Some(e);
-        // Past the reservation, only a defect or a plant: the fallback's
-        // refusal parks the walking index, a shortage.
-        if index.tree_mut().insert(key_of(e), pk_ref).map_err(|_| ())? {
+        // Past the reservation, only a defect or a plant: the walking index
+        // stops, a shortage.
+        if index.tree_mut().insert(key_of(e), pk_ref).map_err(reserve_stop)? {
             fresh += 1;
+            // The plant: only a fresh insert weighs.
+            if !weighed {
+                offered.offer(key_of(e).len());
+            }
         }
     }
     Ok(fresh)

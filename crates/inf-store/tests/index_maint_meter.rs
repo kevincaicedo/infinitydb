@@ -29,10 +29,10 @@ use inf_doc::{CanonicalDoc, DocLimits, HEADER_LEN, JsonParser, Number, ScalarPat
 use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_store::{
-    AttachState, BackfillBudget, CellStore, IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType,
-    IndexScalar, IndexSpec, IndexState, KeyHasher, Keyspace, MaintLimits, NsId, OpError,
-    OrderedCursor, ParkedBy, PathMutation, PkRef, StopCause, StoreConfig, WriteClass,
-    index_key_encode,
+    AttachState, BackfillBudget, BackfillTickStats, COLLISION_KEY_PREFIX, CellStore, ExpireCond,
+    IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState,
+    InternalDeadline, KeyHasher, Keyspace, MaintLimits, NsId, OpError, OrderedCursor, ParkedBy,
+    PathMutation, PkRef, SetOptions, StopCause, StoreConfig, WriteClass, index_key_encode,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -545,17 +545,19 @@ fn built_in_turn(json: &str, first: &str, second: &str) -> Keyspace {
 /// The second build measured the key with the first index included, parked
 /// itself and left the first index serving.
 fn assert_second_parked(ks: &mut Keyspace) {
-    assert_eq!(degraded(ks, 2), [2], "the second build's own index alone degrades");
+    assert_eq!(
+        degraded(ks, 2),
+        [2],
+        "the walking index measured alone: the second build converged"
+    );
     assert_ne!(ks.idx_registry().cell_state(IndexId(2)), Some(IndexState::Ready), "it parks");
     assert_eq!(ks.idx_registry().cell_state(IndexId(1)), Some(IndexState::Ready));
     assert_eq!(del(ks), Ok(true), "a removal is never refused");
 }
 
 /// A key costing one index the ceiling less one, and a second index whose
-/// walk costs two.
+/// walk costs two: the walk counts the first, and its build parks.
 #[test]
-#[ignore = "a backfill evaluates a key under the building index alone, so a later index takes the \
-            key past the ceiling unseen; red until the store's other indexes are counted with it"]
 fn a_later_index_that_passes_the_ceiling_parks_its_own_build() {
     let mut ks = built_in_turn(&array(ENTRIES_MAX - 1, "0"), "$[*].zz", "$[1]");
     assert_second_parked(&mut ks);
@@ -563,8 +565,6 @@ fn a_later_index_that_passes_the_ceiling_parks_its_own_build() {
 
 /// The caps' form: 40,000 entries in the first index, 40,000 in the second.
 #[test]
-#[ignore = "a backfill holds its caps on the building index alone, so a later index takes a key's \
-            entries past the cap unseen; red until the store's other indexes are counted with it"]
 fn a_later_index_that_passes_the_entry_cap_parks_its_own_build() {
     let zeros = array(40_000, "0");
     let mut ks = built_in_turn(&format!(r#"{{"a":{zeros},"b":{zeros}}}"#), "$.a[*]", "$.b[*]");
@@ -972,4 +972,359 @@ fn a_store_materialized_after_its_index_is_ready_walks_it() {
     }
     assert_eq!(held, expected(&in_turn_docs(1)), "the walk takes what the write did not");
     assert_eq!(ks.idx_registry().cell_state(id), Some(IndexState::Ready));
+}
+
+// ---- the walk: D15's order, the budget and the position (ADR-0223 D15, A1) ----
+
+/// The indexes' limits the walk rows lower: B, the caps and T at 512.
+const LOWERED: MaintLimits = MaintLimits {
+    insert_entries_max: 1_024,
+    entries_max: 1_024,
+    key_bytes_max: 8_192,
+    ..MaintLimits::SHIPPED
+};
+
+/// A tick that ends only where the walk's units, or the walk, do.
+const UNITS_ONLY: BackfillBudget = BackfillBudget { max_docs: 1 << 20, max_steps: 1 << 20 };
+
+/// A tick of one document, and as many groups as it takes to meet one.
+const ONE_DOC: BackfillBudget = BackfillBudget { max_docs: 1, max_steps: 1 << 20 };
+
+const LATER: Nanos = Nanos(NOW.0 + 1_000_000_000);
+
+/// `count` keys `<prefix><n>` whose home group in a table of `groups` groups
+/// is `group`.
+fn keys_in_group(prefix: &str, count: usize, groups: u64, group: u64) -> Vec<Vec<u8>> {
+    let hasher = KeyHasher::default();
+    (0u32..)
+        .map(|n| format!("{prefix}{n}").into_bytes())
+        .filter(|key| hasher.hash(key) & (groups - 1) == group)
+        .take(count)
+        .collect()
+}
+
+/// The store's home groups.
+fn group_count(ks: &mut Keyspace) -> u64 {
+    (ks.db_mut(0).index_capacity() / 16) as u64
+}
+
+/// A key of the colliding family `tag`: every member shares its full hash.
+fn alias_key(tag: u64, member: u8) -> Vec<u8> {
+    let mut out = COLLISION_KEY_PREFIX.to_vec();
+    out.extend_from_slice(&tag.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&[member; 16]);
+    out
+}
+
+/// `SET key x` in its bracket: a record no index holds.
+fn put_string(ks: &mut Keyspace, key: &[u8]) {
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[key], None).expect("admitted");
+    ks.db_mut(0).set(key, b"x", SetOptions::default(), NOW).expect("set");
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+}
+
+/// `key` expires a millisecond after `NOW`: dead at `LATER`.
+fn expire_soon(ks: &mut Keyspace, key: &[u8]) {
+    let at = Some(InternalDeadline::At(Nanos(NOW.0 + 1_000_000)));
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[key], None).expect("admitted");
+    assert!(ks.db_mut(0).expire(key, at, ExpireCond::Always, NOW), "a live key");
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+}
+
+/// Ticks at `now` with `budget` until index 1 neither waits nor walks, at
+/// most `ticks`; the ticks taken.
+fn walk_out(ks: &mut Keyspace, budget: BackfillBudget, now: Nanos, ticks: usize) -> usize {
+    for tick in 1..=ticks {
+        ks.idx_backfill_tick(now, budget);
+        if !matches!(phase(ks, 1), AttachState::Queued | AttachState::Building(_)) {
+            return tick;
+        }
+    }
+    ticks + 1
+}
+
+/// `rv4`: one document under two indexes, one of which cannot hold it by
+/// the meter or by its match cap, built in either order. The hopeless index
+/// parks alone: a neighbour that holds nothing is not counted, and the one
+/// that fits converges (ADR-0223 D15, D16).
+#[test]
+fn the_hopeless_index_parks_alone() {
+    // The meter's form passes B with no entry; the match form passes its cap.
+    for (hopeless, max_matches) in [("$.x[*].zz", 4_096), ("$.m[*]", 512)] {
+        for hopeless_id in [1, 2] {
+            let cfg = StoreConfig { doc_max_path_matches: max_matches, ..StoreConfig::default() };
+            let mut ks = Keyspace::new(cfg);
+            let json = format!(r#"{{"x":{},"m":{},"y":7}}"#, array(1_100, "0"), array(600, "1"));
+            set_root(&mut ks, &parse(&json));
+            ks.db_mut(0).maint_limits_for_test(LOWERED);
+            for id in [1, 2] {
+                declare(&mut ks, id, if id == hopeless_id { hopeless } else { "$.y" });
+            }
+            settle(&mut ks, &[1, 2], 16);
+            let fits = 3 - hopeless_id;
+            let red = "the build that fits parks at its neighbour's count";
+            assert_eq!(
+                phase(&ks, fits),
+                AttachState::Converged,
+                "{hopeless}, {hopeless_id}: {red}"
+            );
+            assert_eq!(phase(&ks, hopeless_id), parked_by_own_measure(), "{hopeless}: it parks");
+            assert_eq!(
+                entries(&ks, fits),
+                rebuilt(&mut ks, "$.y"),
+                "the one that fits holds the key"
+            );
+        }
+    }
+}
+
+/// The caps' form of a walk: a holder's sixty 8-byte keys and the walking
+/// index's sixty pass a key-bytes cap of 800 together, so the walk parks and
+/// the holder keeps the key.
+#[test]
+fn a_walk_sums_a_holders_key_bytes() {
+    let mut ks = keyspace(&["$.a[*]".to_string()]);
+    ks.db_mut(0).maint_limits_for_test(MaintLimits { key_bytes_max: 800, ..MaintLimits::SHIPPED });
+    let json = format!(r#"{{"a":{},"b":{}}}"#, array(60, "0"), array(60, "1"));
+    set_root(&mut ks, &parse(&json));
+    declare(&mut ks, 2, "$.b[*]");
+    settle(&mut ks, &[1, 2], 16);
+    let red = "a counted index's key bytes left a walk's sum";
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{red}");
+    assert_eq!(phase(&ks, 1), AttachState::Converged, "the holder serves");
+    assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.a[*]"), "the holder keeps the key");
+}
+
+/// A building index pruned from a write and noted at its admit, the bracket
+/// then lost by the test-support drop: the loss parks the noted build too
+/// (D13's lost set), and restarted, it walks again and parks at that
+/// document, which the converged one and it cannot hold together.
+#[test]
+fn a_lost_bracket_s_noted_build_walks_again_and_parks_at_its_document() {
+    let mut ks = building_beside_holder();
+    set_root(&mut ks, &parse(&format!(r#"{{"h":[0],"x":{}}}"#, array(600, "1"))));
+    let grown = parse(&format!(r#"{{"h":{},"x":{}}}"#, array(600, "0"), array(600, "1")));
+    let document = CanonicalDoc::validate(&grown).expect("canonical fixture");
+    let mutation =
+        PathMutation { program: compile(b"$.h").expect("compiles"), class: WriteClass::Keeps };
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[KEY], Some(&mutation)).expect("admitted");
+    let replaced = ks.db_mut(0).json_replace(KEY, &document, NOW).expect("the holder admits it");
+    assert!(replaced, "the document is live");
+    std::mem::forget(bracket);
+    ks.idx_bracket_exit(NS);
+    settle(&mut ks, &[1, 2], 16);
+    let red = "the pruned building index converged over an unseen loss";
+    assert_ne!(phase(&ks, 2), AttachState::Converged, "{red}");
+    assert_eq!(phase(&ks, 2), AttachState::Parked(ParkedBy::Stop(StopCause::Loss)), "{red}");
+    for id in [1, 2] {
+        ks.idx_restart(NS, IndexId(id));
+    }
+    settle(&mut ks, &[1, 2], 64);
+    assert_eq!(phase(&ks, 1), AttachState::Converged, "the holder walks again first");
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "the build parks at that document");
+}
+
+/// The last document a walk meets is expired, and past the building index's
+/// match cap: its reap's hook parks the walk (the hook's meter counts, so
+/// the cap stops it), and the walk never ends `Ready` (ADR-0223 A1 rule 3).
+#[test]
+fn a_walk_its_reap_parked_is_never_published() {
+    let cfg = StoreConfig { doc_max_path_matches: 4, ..StoreConfig::default() };
+    let mut ks = Keyspace::new(cfg);
+    set_root(&mut ks, &parse(r#"{"a":[0,1,2,3,4,5,6,7]}"#));
+    expire_soon(&mut ks, KEY);
+    declare(&mut ks, 1, "$.a[*]");
+    let stats = ks.idx_backfill_tick(LATER, BackfillBudget::default());
+    assert_eq!(stats.reaped, 1, "VACUOUS: the document is reaped");
+    assert_eq!(phase(&ks, 1), parked_by_own_measure(), "the reap's hook parks the walk");
+    let state = ks.idx_registry().cell_state(IndexId(1));
+    assert_ne!(state, Some(IndexState::Ready), "a parked index published `Ready`");
+}
+
+/// `count` documents `<prefix><n>` = `{"v":[<elements>]}`.
+fn put_docs(ks: &mut Keyspace, prefix: &str, count: usize, elements: &str) {
+    for n in 0..count {
+        put(ks, format!("{prefix}{n}").as_bytes(), &format!(r#"{{"v":[{elements}]}}"#));
+    }
+}
+
+/// Three documents each past a tick's units (200 entries of 21 units, a
+/// budget of 4,096): a tick walks one, and spends under its budget and one
+/// unit's (ADR-0223 A1 rule 1).
+#[test]
+fn a_tick_spends_its_units_and_one_more() {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    let elements = (0..200).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    put_docs(&mut ks, "d", 3, &elements);
+    declare(&mut ks, 1, "$.v[*]");
+    ks.db_mut(0)
+        .maint_limits_for_test(MaintLimits { walk_tick_units: 4_096, ..MaintLimits::SHIPPED });
+    for tick in 0..3 {
+        let stats = ks.idx_backfill_tick(NOW, UNITS_ONLY);
+        let red = "a tick spent past its budget and one unit";
+        assert_eq!(stats.docs_scanned, 1, "tick {tick}: {red}");
+        // A document is 200 entries of 21 units and its ≈ 200 charges.
+        assert!(stats.cut && stats.charges < 4_096 + 4_500, "tick {tick}: {red}: {stats:?}");
+    }
+    assert!(walk_out(&mut ks, UNITS_ONLY, NOW, 2) <= 1, "the groups after the last document");
+    assert_eq!(ks.idx_backfill_info().walk_ticks_cut, 3, "idx_walk_ticks_cut counts the three");
+}
+
+/// 64 documents of 4,096 numbers under `$.v[*]`: each entry offered weighs
+/// 21 units, so a tick of 2²² walks at most 47 (2²² / (4,096 × 22)).
+#[test]
+fn a_tick_weighs_the_entries_it_offers() {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    let elements = (0..4_096).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    put_docs(&mut ks, "d", 64, &elements);
+    declare(&mut ks, 1, "$.v[*]");
+    let stats: BackfillTickStats = ks.idx_backfill_tick(NOW, UNITS_ONLY);
+    assert!(stats.docs_scanned <= 47, "64 documents of 4,096 numbers in one tick: {stats:?}");
+    assert!(stats.cut, "the units ended it");
+    assert!(walk_out(&mut ks, UNITS_ONLY, NOW, 4) <= 2, "the walk ends in two more ticks");
+}
+
+/// 64 documents, one walked, then all rewritten to 4,096 copies of one
+/// number under the build: the 63 ahead offer what their writes put in the
+/// tree. Each is weighed, found and inserts nothing: ≤ 47 a tick.
+#[test]
+fn a_tick_weighs_an_entry_its_tree_holds() {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    put_docs(&mut ks, "d", 64, "");
+    declare(&mut ks, 1, "$.v[*]");
+    assert_eq!(ks.idx_backfill_tick(NOW, ONE_DOC).docs_scanned, 1, "VACUOUS: a tick of one");
+    put_docs(&mut ks, "d", 64, &vec!["7"; 4_096].join(","));
+    let stats = ks.idx_backfill_tick(NOW, UNITS_ONLY);
+    let red = "63 documents the tree already holds in one tick";
+    assert!(stats.docs_scanned <= 47, "{red}: {stats:?}");
+    assert_eq!(stats.entries_inserted, 0, "VACUOUS: the writes put every entry in the tree");
+}
+
+/// A group of three documents each past a tick's units, the table doubled
+/// between ticks: the position is a hash, so the walk goes on where it was
+/// and ends in at most four ticks (ADR-0223 A1 rule 2).
+#[test]
+fn a_group_past_the_budget_ends() {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    let groups = group_count(&mut ks);
+    // The cursor's last group: the walk ends in the tick of its last unit.
+    let elements = (0..200).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    for key in keys_in_group("g", 3, groups, groups - 1) {
+        put(&mut ks, &key, &format!(r#"{{"v":[{elements}]}}"#));
+    }
+    declare(&mut ks, 1, "$.v[*]");
+    ks.db_mut(0)
+        .maint_limits_for_test(MaintLimits { walk_tick_units: 4_096, ..MaintLimits::SHIPPED });
+    assert_eq!(ks.idx_backfill_tick(NOW, UNITS_ONLY).docs_scanned, 1, "VACUOUS: one a tick");
+    for n in 0..120 {
+        put_string(&mut ks, format!("s{n}").as_bytes());
+    }
+    assert!(group_count(&mut ks) > groups, "VACUOUS: the table doubled");
+    let ticks = 1 + walk_out(&mut ks, UNITS_ONLY, NOW, 16);
+    assert!(ticks <= 4, "a group past the budget never ends: {ticks} ticks");
+    assert_eq!(phase(&ks, 1), AttachState::Converged);
+}
+
+/// `{"a":[n],"b":n}` under each key of `keys`, in that order; the oracle's
+/// documents.
+fn put_numbered(ks: &mut Keyspace, keys: &[Vec<u8>]) -> Vec<(Vec<u8>, i64)> {
+    let docs: Vec<(Vec<u8>, i64)> =
+        keys.iter().enumerate().map(|(n, key)| (key.clone(), n as i64)).collect();
+    for (key, n) in &docs {
+        put(ks, key, &format!(r#"{{"a":[{n}],"b":{n}}}"#));
+    }
+    docs
+}
+
+/// Two documents of one group, a tick of one document: the walk resumes past
+/// the first's hash, whichever lies in the earlier slot, and converges whole.
+#[test]
+fn a_tick_ended_inside_a_group_resumes_by_hash() {
+    for reversed in [false, true] {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        let groups = group_count(&mut ks);
+        let mut keys = keys_in_group("u", 2, groups, 3);
+        if reversed {
+            keys.reverse();
+        }
+        let docs = put_numbered(&mut ks, &keys);
+        declare(&mut ks, 1, "$.a[*]");
+        walk_out(&mut ks, ONE_DOC, NOW, 32);
+        assert_eq!(phase(&ks, 1), AttachState::Converged);
+        assert_eq!(
+            entries(&ks, 1),
+            expected(&docs),
+            "reversed {reversed}: the converged tree lacks a key"
+        );
+    }
+}
+
+/// Two keys of one hash (`collision-oracle`), a tick of one document, then a
+/// `RENAME` of the first onto a third of the hash: the two are one unit,
+/// passed whole, and the walk converges with both (ADR-0223 A1 rule 2).
+#[test]
+fn two_keys_of_a_hash_pass_as_one_unit() {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    let (a, b, c) = (alias_key(7, 1), alias_key(7, 2), alias_key(7, 3));
+    let docs = put_numbered(&mut ks, &[a.clone(), b.clone()]);
+    declare(&mut ks, 1, "$.a[*]");
+    let first = ks.idx_backfill_tick(NOW, ONE_DOC);
+    assert!(first.docs_scanned >= 1, "VACUOUS: the walk met the unit: {first:?}");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[&a[..], &c[..]], None).expect("admitted");
+    assert_eq!(ks.db_mut(0).rename(&a, &c, NOW), Ok(true), "the rename");
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+    walk_out(&mut ks, ONE_DOC, NOW, 32);
+    assert_eq!(phase(&ks, 1), AttachState::Converged);
+    assert_eq!(entries(&ks, 1), expected(&docs), "the converged tree lacks a key");
+}
+
+/// The same two, one expired, in either order: the reap ends no unit, so the
+/// live one is walked whatever the order.
+#[test]
+fn a_unit_whose_member_is_reaped_walks_its_live_one() {
+    for expired in [1, 2] {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        let (a, b) = (alias_key(9, 1), alias_key(9, 2));
+        let docs = put_numbered(&mut ks, &[a.clone(), b.clone()]);
+        let (dead, live) = if expired == 1 { (&a, &docs[1]) } else { (&b, &docs[0]) };
+        expire_soon(&mut ks, dead);
+        declare(&mut ks, 1, "$.a[*]");
+        walk_out(&mut ks, ONE_DOC, LATER, 32);
+        assert_eq!(phase(&ks, 1), AttachState::Converged);
+        let want = expected(std::slice::from_ref(live));
+        assert_eq!(entries(&ks, 1), want, "expired {expired}: the converged tree lacks a key");
+    }
+}
+
+/// A table grown to 256 groups, a walk cut inside group 128, then `FLUSHALL`
+/// and keys written in all 8 groups of the fresh table: the position is
+/// read masked, and the walk converges over what the writes made.
+#[test]
+fn a_flush_under_a_walk_masks_its_position() {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    for n in 0..2_000 {
+        put_string(&mut ks, format!("s{n}").as_bytes());
+    }
+    let big = group_count(&mut ks);
+    assert!(big >= 256, "VACUOUS: the table grew to {big} groups");
+    put_numbered(&mut ks, &keys_in_group("w", 2, big, big / 2));
+    declare(&mut ks, 1, "$.a[*]");
+    let cut = ks.idx_backfill_tick(NOW, ONE_DOC);
+    assert_eq!(cut.docs_scanned, 1, "VACUOUS: the walk is cut inside the group");
+    ks.flush_all(NOW);
+    let small = group_count(&mut ks);
+    assert!(small <= 8, "VACUOUS: the flush's table is smaller");
+    let keys: Vec<Vec<u8>> = (0..small).flat_map(|g| keys_in_group("f", 2, small, g)).collect();
+    let docs = put_numbered(&mut ks, &keys);
+    walk_out(&mut ks, ONE_DOC, NOW, 64);
+    assert_eq!(phase(&ks, 1), AttachState::Converged, "index past the table");
+    assert_eq!(entries(&ks, 1), expected(&docs), "the walk's tree is the writes'");
 }

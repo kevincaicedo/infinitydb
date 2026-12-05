@@ -54,6 +54,22 @@ pub const BRACKET_KEY_BYTES_MAX: usize = 32 << 20;
 /// a client observes nothing.
 pub const PRUNE_COUNT_BYTES_MAX: u64 = 65_536;
 
+/// Walk units one MAINTAIN tick of the index walk spends (ADR-0223 A1 rule
+/// 1): a charge of a document its walk measures, an entry offered to a tree
+/// and a record reaped. Read after each unit the walk passes and before the
+/// tick picks another job: crossing it ends the tick, so a tick is under
+/// this and one unit's (`idx_walk_ticks_cut`); a client observes pacing.
+pub const WALK_TICK_CHARGES_MAX: u64 = 1 << 22;
+
+/// The units an entry offered to a tree weighs, and a record reaped
+/// (ADR-0223 A1 rule 1; INF: S05's walked document, 578 ns, over a charge's
+/// 29 ns).
+pub const WALK_ENTRY_CHARGES: u64 = 20;
+
+/// The key bytes each further unit of an offered entry covers (ADR-0223 A1
+/// rule 1; INF, rejected by the utf8 walk row past 31 ns a unit).
+pub const WALK_KEY_BYTES_PER_CHARGE: u64 = 16;
+
 /// Asks of `AddressSpace::room` one replayed record may make (ADR-0174 D2
 /// rule 1: `Demote`, `Pad`, `Demote`, `Fits`). Owner: boot replay's room
 /// loop. Crossing: a fifth ask is the typed boot refusal `RoomAsks`,

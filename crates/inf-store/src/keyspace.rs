@@ -250,6 +250,7 @@ pub struct Keyspace {
     /// counter lines).
     backfill_docs_total: u64,
     backfill_inserted_total: u64,
+    backfill_ticks_cut: u64,
     /// This boot's sidecar load fold (M4.5-S06, ADR-0078 D6) — written
     /// once by the loader's commit, rendered by `INFO stats`.
     sidecar_info: crate::index_sidecar::SidecarBootInfo,
@@ -394,6 +395,7 @@ impl Keyspace {
             backfill: Vec::new(),
             backfill_docs_total: 0,
             backfill_inserted_total: 0,
+            backfill_ticks_cut: 0,
             sidecar_info: Default::default(),
             cataloging: Cataloging::Uncataloged,
             issuer: InstanceIssuer::new(),

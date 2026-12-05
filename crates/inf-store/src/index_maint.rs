@@ -211,6 +211,8 @@ pub(crate) use attach::{StoreTurn, WalkBegin, WalkEnd};
 #[cfg(feature = "doc")]
 mod meter;
 #[cfg(feature = "doc")]
+pub(crate) use meter::EntryCharges;
+#[cfg(feature = "doc")]
 pub use meter::MaintLimits;
 #[cfg(feature = "doc")]
 mod prune;
@@ -477,6 +479,13 @@ mod tests {
         store
     }
 
+    /// One slice of the walk `token` with no budget but the units'.
+    fn walk_whole(store: &mut CellStore, token: crate::index_maint::WalkToken) {
+        let unbounded = crate::BackfillBudget { max_docs: u32::MAX, max_steps: u32::MAX };
+        let mut left = crate::index_backfill::TickLeft::new(unbounded);
+        store.idx_backfill_slice(token, &mut Default::default(), &mut left, NOW);
+    }
+
     fn assert_retained_within_bound(store: &CellStore, what: &str) {
         let retained = store.idx.scratch_bytes();
         assert!(retained <= SCRATCH_RETAINED_MAX, "{what}: retained {retained} B of scratch");
@@ -498,7 +507,7 @@ mod tests {
         let crate::index_maint::WalkBegin::Began(token) = store.idx.begin_walk(TAGS) else {
             panic!("queued")
         };
-        store.idx_backfill_slice(token, 0, u32::MAX, u32::MAX, NOW);
+        walk_whole(&mut store, token);
         assert_eq!(store.idx.tree(TAGS).map(|t| t.len()), Some(20_000));
         assert_retained_within_bound(&store, "backfill");
     }
@@ -516,7 +525,7 @@ mod tests {
                 let crate::index_maint::WalkBegin::Began(token) = store.idx.begin_walk(TAGS) else {
                     panic!("queued")
                 };
-                store.idx_backfill_slice(token, 0, u32::MAX, u32::MAX, NOW);
+                walk_whole(store, token);
             } else {
                 assert!(store.del(BIG, NOW), "an unbracketed death runs the hook");
             }

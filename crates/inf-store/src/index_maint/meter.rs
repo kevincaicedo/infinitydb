@@ -12,12 +12,15 @@ use super::{BRACKET_ENTRY_CAP, IdxMaintRefusal, StopCause};
 use crate::index_key::{
     IndexKeyBuf, IndexKeySink, IndexKeyType, IndexScalar, KeySkip, index_key_encode,
 };
-use crate::limits::{BRACKET_KEY_BYTES_MAX, PRUNE_COUNT_BYTES_MAX};
+use crate::limits::{
+    BRACKET_KEY_BYTES_MAX, PRUNE_COUNT_BYTES_MAX, WALK_ENTRY_CHARGES, WALK_KEY_BYTES_PER_CHARGE,
+    WALK_TICK_CHARGES_MAX,
+};
 
 /// What one store's maintenance measures under: B, the insert half's meter,
-/// and the bracket's two caps (ADR-0223 D15, D5). Shipped, B is the ceiling,
-/// 2²², until a namespace sets its own; a test lowers all three through
-/// `CellStore::maint_limits_for_test`.
+/// the bracket's two caps (ADR-0223 D15, D5) and a walk's units a tick (its
+/// A1). Shipped, B is the ceiling, 2²², until a namespace sets its own; a test
+/// lowers each through `CellStore::maint_limits_for_test`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct MaintLimits {
     /// B: the entries an insert half may charge one state.
@@ -26,6 +29,8 @@ pub struct MaintLimits {
     pub entries_max: usize,
     /// The encoded key bytes a phase's sums may hold.
     pub key_bytes_max: usize,
+    /// The walk units a tick spends walking this store.
+    pub walk_tick_units: u64,
 }
 
 impl MaintLimits {
@@ -34,6 +39,7 @@ impl MaintLimits {
         insert_entries_max: PATH_WALK_ENTRIES_MAX,
         entries_max: BRACKET_ENTRY_CAP,
         key_bytes_max: BRACKET_KEY_BYTES_MAX,
+        walk_tick_units: WALK_TICK_CHARGES_MAX,
     };
 
     /// T (ADR-0223 D15): an evaluation of b tape bytes charges at most 2b,
@@ -83,6 +89,8 @@ pub(crate) fn count_owed(
     if cfg!(inf_canary_prune_uncounted) {
         return false;
     }
+    // The plant: T four times too loose, so a count that can stop is skipped.
+    let threshold = if cfg!(inf_canary_prune_threshold_loose) { threshold * 4 } else { threshold };
     // Widening: a plan has ≤ 64 rows and a document < 2³² bytes.
     (indexes as u64) * (tape_bytes as u64) > threshold
 }
@@ -148,6 +156,8 @@ pub(crate) struct StateMeter {
     /// What it started at: `None` for a counting meter.
     start: Option<u64>,
     spent: bool,
+    /// The charges its evaluations took: a walk's units (ADR-0223 A1).
+    charged: u64,
 }
 
 impl StateMeter {
@@ -155,7 +165,7 @@ impl StateMeter {
     pub(crate) fn insert(entries_max: u64) -> StateMeter {
         #[allow(clippy::disallowed_methods, reason = "meter: one a state (ADR-0223 D15)")]
         let meter = EntryMeter::with_limit(entries_max);
-        StateMeter { meter, start: Some(entries_max), spent: false }
+        StateMeter { meter, start: Some(entries_max), spent: false, charged: 0 }
     }
 
     /// The in-place lane's and a tail's post-image: the ceiling, since the
@@ -169,7 +179,7 @@ impl StateMeter {
     pub(crate) fn counting() -> StateMeter {
         #[allow(clippy::disallowed_methods, reason = "meter: counts only (ADR-0223 D15)")]
         let meter = EntryMeter::replay();
-        StateMeter { meter, start: None, spent: false }
+        StateMeter { meter, start: None, spent: false, charged: 0 }
     }
 
     /// One index's evaluation of the state: refused at once where an earlier
@@ -179,9 +189,17 @@ impl StateMeter {
         run: impl FnOnce(&mut EntryMeter) -> Result<(), EvalStop>,
     ) -> Result<(), EvalStop> {
         self.begin_evaluation()?;
+        let left = self.meter.left();
         let ran = run(&mut self.meter);
+        // A refused charge spends nothing, so the meter only falls.
+        self.charged += left - self.meter.left();
         self.spent = ran == Err(EvalStop::Meter);
         ran
+    }
+
+    /// The charges every evaluation of the state took, a refused one's too.
+    pub(crate) fn charged(&self) -> u64 {
+        self.charged
     }
 
     /// The next index's evaluation of the same state. The plant: one meter
@@ -206,6 +224,35 @@ impl StateMeter {
         if cfg!(inf_canary_commit_uncounts_building) {
             *self = StateMeter::counting();
         }
+    }
+}
+
+/// The units a walk's entries weigh (ADR-0223 A1 rule 1): every entry offered
+/// to a tree, there already or not, equal to the one before it or not, and
+/// every record a walk reaps.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EntryCharges(u64);
+
+impl EntryCharges {
+    /// One entry of `key_bytes` encoded bytes offered to a tree: the weight's
+    /// one function.
+    pub(crate) fn offer(&mut self, key_bytes: usize) {
+        // The plant: an entry weighs nothing, so a tick spends on charges alone.
+        if cfg!(inf_canary_walk_entry_unweighed) {
+            return;
+        }
+        // Widening: an encoded key is at most `ORDERED_KEY_MAX` bytes.
+        self.0 += WALK_ENTRY_CHARGES + (key_bytes as u64).div_ceil(WALK_KEY_BYTES_PER_CHARGE);
+    }
+
+    /// One record reaped.
+    pub(crate) fn reap(&mut self) {
+        self.0 += WALK_ENTRY_CHARGES;
+    }
+
+    /// The units, all told.
+    pub(crate) fn units(self) -> u64 {
+        self.0
     }
 }
 
@@ -334,8 +381,12 @@ mod tests {
     fn t_is_the_entry_cap_at_the_shipped_limits_and_halves_a_lowered_b() {
         assert_eq!(MaintLimits::SHIPPED.count_threshold(), CountThreshold(PRUNE_COUNT_BYTES_MAX));
         assert_eq!(PRUNE_COUNT_BYTES_MAX, 65_536);
-        let lowered =
-            MaintLimits { insert_entries_max: 1_024, entries_max: 1_024, key_bytes_max: 8_192 };
+        let lowered = MaintLimits {
+            insert_entries_max: 1_024,
+            entries_max: 1_024,
+            key_bytes_max: 8_192,
+            ..MaintLimits::SHIPPED
+        };
         assert_eq!(lowered.count_threshold(), CountThreshold(512));
         let keys = MaintLimits { key_bytes_max: 800, ..lowered };
         assert_eq!(keys.count_threshold(), CountThreshold(100), "the key-bytes cap over 8");

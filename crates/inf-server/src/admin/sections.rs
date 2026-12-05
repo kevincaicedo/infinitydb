@@ -971,6 +971,8 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_backfill_published:{}", backfill.published));
         push(text, &format!("idx_backfill_scanned:{}", backfill.docs_scanned_total));
         push(text, &format!("idx_backfill_inserted:{}", backfill.entries_inserted_total));
+        // Ticks a walk's units ended (ADR-0223 A1 rule 1).
+        push(text, &format!("idx_walk_ticks_cut:{}", backfill.walk_ticks_cut));
     }
     // M4.5-S06 (ADR-0078 D6): this boot's sidecar rebuild-vs-load
     // fold (per-index rows ride `INF.IDX LIST` at S10; damaged

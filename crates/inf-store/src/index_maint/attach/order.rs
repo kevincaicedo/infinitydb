@@ -25,7 +25,8 @@ pub(crate) enum Half {
     Insert(u64, u64),
     /// A death's hook over the holders and the building one, `m` alone.
     Hook(u64),
-    /// A walked document: the walking index alone.
+    /// A walked document: the holders, each owed a count, then the walking
+    /// index (ADR-0223 D15).
     Walk(WalkToken),
 }
 
@@ -42,6 +43,12 @@ impl MeasurePlan {
     /// The indexes still planned: T's `n` (ADR-0223 D15).
     pub(crate) fn len(&self) -> PlanLen {
         PlanLen(self.holders.count_ones() as usize + usize::from(self.building.is_some()))
+    }
+
+    /// The building index, while the plan has yet to yield it: in a walk, the
+    /// one a stop parks.
+    pub(crate) fn building(&self) -> Option<usize> {
+        self.building
     }
 }
 
@@ -148,7 +155,13 @@ impl AttachTable {
                 (u64::MAX, None, noted)
             }
             Half::Hook(set) => (set, None, 0),
-            Half::Walk(token) => (0, Some(token), 0),
+            // The holders are counted, never pushed: the walking index is the
+            // one evaluated. The plant: it is measured alone.
+            Half::Walk(token) => {
+                let holders = if cfg!(inf_canary_backfill_one_index) { 0 } else { u64::MAX };
+                plan.counted = holders;
+                (holders, Some(token), 0)
+            }
         };
         for (ord, entry) in self.entries.iter().enumerate() {
             let bit = 1u64 << ord;
@@ -168,6 +181,14 @@ impl AttachTable {
                 AttachState::Loaded | AttachState::Converged if unpruned & bit != 0 => {
                     plan.holders |= bit;
                 }
+                // The plant: a walk counts the neighbours that hold nothing.
+                AttachState::Queued | AttachState::Parked(_) | AttachState::Vetoed
+                    if walking.is_some()
+                        && cfg!(inf_canary_walk_counts_neighbours)
+                        && unpruned & bit != 0 =>
+                {
+                    plan.holders |= bit;
+                }
                 AttachState::Building(_)
                 | AttachState::Queued
                 | AttachState::Loaded
@@ -176,7 +197,10 @@ impl AttachTable {
                 | AttachState::Vetoed => {}
             }
         }
-        plan.counted &= plan.holders | plan.building.map_or(0, |ord| 1 << ord);
+        // A walk's walking index is evaluated; an insert's pruned builder counted.
+        let evaluated = if walking.is_some() { plan.building } else { None };
+        plan.counted &= (plan.holders | plan.building.map_or(0, |ord| 1 << ord))
+            & !evaluated.map_or(0, |ord| 1 << ord);
         plan
     }
 

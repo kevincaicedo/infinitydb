@@ -700,11 +700,15 @@ impl Drop for Taking<'_> {
 /// A tree's refusal to own an admit's need, by its class (ADR-0139
 /// A1.4): the allocator's can pass, a full id space or heap cannot.
 fn reserve_refusal(refused: OrderedMapError) -> IdxMaintRefusal {
-    let stop = match refused {
+    reserve_stop(refused).refusal()
+}
+
+/// A tree's refusal as the stop it is: memory, or ids.
+fn reserve_stop(refused: OrderedMapError) -> EvalStop {
+    match refused {
         OrderedMapError::NoMemory => EvalStop::Capacity,
         OrderedMapError::NodeLimit | OrderedMapError::HeapFull => EvalStop::Ids,
-    };
-    stop.refusal()
+    }
 }
 
 /// The inserts a bracket's stages can make, per attach ordinal, when a
@@ -781,7 +785,7 @@ pub(crate) struct CellIndexes {
     cell: CellTrees,
     /// This store entered the cell's guard and has not exited it.
     guard_entered: bool,
-    /// B and the bracket's caps (ADR-0223 D15).
+    /// B, the bracket's caps (ADR-0223 D15) and a walk's units a tick (A1).
     limits: MaintLimits,
 }
 
@@ -1044,6 +1048,11 @@ impl CellIndexes {
         self.replay
     }
 
+    /// What this store's maintenance measures under (ADR-0223 D15, A1).
+    pub(crate) fn limits(&self) -> MaintLimits {
+        self.limits
+    }
+
     /// Stops every index of `plan`: the replay-refusal backstop
     /// (recovery cannot refuse a record) and a hook's `Over` (ADR-0223
     /// D9), whose dying document may hold keys in any of them.
@@ -1186,8 +1195,10 @@ impl CellIndexes {
     fn lose_bracket(&mut self) {
         debug_assert!(self.scratch.open, "only an open bracket is lost");
         self.store_counters.bracket_lost += 1;
-        // D13's lost set: the noted index's entries may be stale too.
-        let lost = self.scratch.participating | self.scratch.noted_mask();
+        // D13's lost set: the noted index's entries may be stale too. The
+        // plant: the note is forgotten, and the noted build walks on.
+        let noted = if cfg!(inf_canary_loss_forgets_note) { 0 } else { self.scratch.noted_mask() };
+        let lost = self.scratch.participating | noted;
         self.stop_mask(lost, StopCause::Loss);
         self.clear_scratch();
     }
@@ -2356,9 +2367,9 @@ impl CellStore {
         self.idx.prospect(lane, hash, key, idoc, max_matches)
     }
 
-    /// Tests: B and the bracket's caps lowered, the rows a shipped store
-    /// cannot reach at a test's size (ADR-0223 D15). A limit lowers the
-    /// shipped one and never raises it.
+    /// Tests: B, the bracket's caps and a walk's units a tick lowered, the
+    /// rows a shipped store cannot reach at a test's size (ADR-0223 D15, A1).
+    /// A limit lowers the shipped one and never raises it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn maint_limits_for_test(&mut self, limits: MaintLimits) {
         let shipped = MaintLimits::SHIPPED;
@@ -2366,6 +2377,7 @@ impl CellStore {
             insert_entries_max: limits.insert_entries_max.min(shipped.insert_entries_max),
             entries_max: limits.entries_max.min(shipped.entries_max),
             key_bytes_max: limits.key_bytes_max.min(shipped.key_bytes_max),
+            walk_tick_units: limits.walk_tick_units.min(shipped.walk_tick_units),
         };
     }
 

@@ -11,34 +11,43 @@
 //! interleaving converge without membership decisions (ADR-0216 D14; the
 //! case analysis is written out in `tests/index_backfill_storm.rs`).
 //!
-//! The watermark (the cursor on a [`BackfillJob`]) exists **only** for
-//! resuming the next slice: it is never consulted for entry membership
-//! (rehash moves table positions mid-walk — the M1 SCAN lesson), it is
-//! never persisted, and a crash restarts the build from zero (ADR-0216
-//! D15 — correct because ops are idempotent and `ready` only follows a
-//! completed walk; the S06 sidecar, not a watermark, answers expensive
-//! re-walks).
+//! The watermark (the position on a [`BackfillJob`]: the group cursor and the
+//! last hash passed in its group, ADR-0223 A1 rule 2) exists **only** for
+//! resuming the next slice: it names no slot (a rehash moves table positions
+//! mid-walk — the M1 SCAN lesson), it is never persisted, and a crash
+//! restarts the build from zero (ADR-0216 D15 — correct because ops are
+//! idempotent and `ready` only follows a completed walk; the S06 sidecar, not
+//! a watermark, answers expensive re-walks). A tick spends a budget of walk
+//! units as well as documents and groups (ADR-0223 A1 rule 1).
+
+#[cfg(feature = "doc")]
+mod position;
 
 use inf_foundation::time::Nanos;
 use inf_log::NsId;
 
 use crate::catalog::IndexPair;
 #[cfg(feature = "doc")]
-use crate::index_maint::{AttachState, StoreTurn, WalkBegin, WalkEnd, WalkToken};
+use crate::index_maint::{AttachState, EntryCharges, StoreTurn, WalkBegin, WalkEnd, WalkToken};
 use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexState};
 use crate::keyspace::Keyspace;
+#[cfg(feature = "doc")]
+use crate::limits::WALK_TICK_CHARGES_MAX;
 #[cfg(feature = "doc")]
 use crate::ns::FIRST_NAMED_NS_ID;
 #[cfg(feature = "doc")]
 use crate::record::TypeTag;
 #[cfg(feature = "doc")]
-use crate::store::{CellStore, next_rev_cursor, record_at};
+use crate::store::{CellStore, record_at};
+#[cfg(feature = "doc")]
+use position::{MemberEnd, SliceEnd, UnitEnd, WalkPosition, walk_unit};
 
 /// Budget for one backfill MAINTAIN tick (ADR-0216 D16). Both axes bound
 /// the tick: `max_docs` caps evaluated documents (the cost driver — the
 /// foreground-p99.9 co-gate is won by this bound riding the Maintenance
 /// deficit class), `max_steps` caps home-group visits (bounded even when
-/// the table is large and sparse).
+/// the table is large and sparse). A third is fixed: the walk units of
+/// `WALK_TICK_CHARGES_MAX` (ADR-0223 A1 rule 1).
 #[derive(Copy, Clone, Debug)]
 pub struct BackfillBudget {
     pub max_docs: u32,
@@ -87,6 +96,11 @@ pub struct BackfillTickStats {
     /// Jobs still owed a walk after the tick: walking, or queued for their
     /// store's turn (ADR-0223 D16).
     pub active: u32,
+    /// Walk units spent: the charges of the documents measured, the entries
+    /// offered to a tree and the records reaped, weighed (ADR-0223 A1 rule 1).
+    pub charges: u64,
+    /// The units ended the tick (`idx_walk_ticks_cut`).
+    pub cut: bool,
 }
 
 /// One build's observable phase (ADR-0216 D19), derived from its attach
@@ -139,6 +153,8 @@ pub struct BackfillInfo {
     pub published: u32,
     pub docs_scanned_total: u64,
     pub entries_inserted_total: u64,
+    /// Ticks the walk units ended (ADR-0223 A1 rule 1).
+    pub walk_ticks_cut: u64,
 }
 
 /// One per-index build on this cell (ADR-0216 D16: one job per
@@ -149,10 +165,10 @@ pub(crate) struct BackfillJob {
     ns: NsId,
     id: IndexId,
     generation: u64,
-    /// The resume-only watermark (module docs; ADR-0216 D15). Slices are
-    /// doc-gated, so the slim build never reads it.
-    #[cfg_attr(not(feature = "doc"), allow(dead_code))]
-    cursor: u64,
+    /// The resume-only watermark (module docs; ADR-0223 A1 rule 2). Slices
+    /// are doc-gated, so the slim build has none.
+    #[cfg(feature = "doc")]
+    position: WalkPosition,
     docs_scanned: u64,
     entries_inserted: u64,
 }
@@ -165,8 +181,35 @@ pub(crate) struct BackfillSliceOutcome {
     inserted: u32,
     reaped: u32,
     steps: u32,
-    done: bool,
-    tripped: bool,
+    units: u64,
+}
+
+/// What a tick has left to spend (ADR-0216 D16; ADR-0223 A1 rule 1): one
+/// spent ends it.
+#[cfg(feature = "doc")]
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct TickLeft {
+    docs: u32,
+    steps: u32,
+    units: u64,
+}
+
+#[cfg(feature = "doc")]
+impl TickLeft {
+    pub(crate) fn new(budget: BackfillBudget) -> TickLeft {
+        TickLeft { docs: budget.max_docs, steps: budget.max_steps, units: WALK_TICK_CHARGES_MAX }
+    }
+
+    fn spent(&self) -> bool {
+        // The plant: the units are never read.
+        let units = self.units == 0 && !cfg!(inf_canary_walk_tick_uncharged);
+        self.docs == 0 || self.steps == 0 || units
+    }
+
+    fn spend(&mut self, units: u64, out: &mut BackfillSliceOutcome) {
+        self.units = self.units.saturating_sub(units);
+        out.units += units;
+    }
 }
 
 /// One tick's turns by store (ADR-0223 D16), on the stack. A store's turn is
@@ -242,90 +285,135 @@ impl TurnMemo {
 
 #[cfg(feature = "doc")]
 impl CellStore {
-    /// One budgeted walk slice for the backfilling index `id` (ADR-0216
-    /// D14): resize-stable home-group enumeration from `cursor`, reaping
-    /// expired records on encounter (the `SCAN` semantics — keeps the
-    /// ADR-0076 D4 physical-view invariant so post-convergence death
-    /// removals always find their entries), evaluating each live
-    /// document through the attach block's idempotent insert. Returns
-    /// the next cursor and the slice outcome; `done` means the cursor
-    /// wrapped (walk complete), `tripped` means the walking index parked
-    /// mid-slice, stopped by its own measure, a shortage or a reap's hook,
-    /// so its walk never ends (ADR-0223 table 2).
-    ///
-    /// Any partial (non-`done`, non-`tripped`) return has visited at
-    /// least one home group — the tick's budget loop terminates on that
-    /// guarantee.
+    /// One budgeted walk slice for the walk `token` (ADR-0216 D14; ADR-0223
+    /// A1): from `position`, a home group at a time, its documents in hash
+    /// order, ahead of the last hash passed, one unit a hash. Each live
+    /// document is measured (ADR-0223 D15), each expired one reaped (the
+    /// `SCAN` semantics — keeps the ADR-0076 D4 physical-view invariant so
+    /// post-convergence death removals always find their entries), a string
+    /// passed over. After each unit and each group's end the slice reads, in
+    /// this order: the walking index stopped (its own stop or a reap's hook),
+    /// the cursor wrapped, a budget of `left` spent.
     pub(crate) fn idx_backfill_slice(
         &mut self,
         token: WalkToken,
-        cursor: u64,
-        max_docs: u32,
-        max_steps: u32,
+        position: &mut WalkPosition,
+        left: &mut TickLeft,
         now: Nanos,
-    ) -> (u64, BackfillSliceOutcome) {
+    ) -> (SliceEnd, BackfillSliceOutcome) {
         debug_assert!(!self.idx.bracket_open(), "backfill slices never run inside a bracket");
-        let mask = self.index.group_count() as u64 - 1;
-        let mut cursor = cursor & mask;
+        // A test's store spends fewer units a tick; the shipped one its row.
+        left.units = left.units.min(self.idx.limits().walk_tick_units);
         let mut out = BackfillSliceOutcome::default();
-        let mut batch: Vec<inf_alloc::ArenaAddr> = Vec::new();
+        let mut units: Vec<(u64, inf_alloc::ArenaAddr)> = Vec::new();
         loop {
-            batch.clear();
-            {
-                let arena = &self.arena;
-                let hasher = self.cfg.hasher;
-                self.index.scan_home_group(
-                    cursor as usize,
-                    |addr| hasher.hash(record_at(arena, addr).key()),
-                    |addr| batch.push(addr),
-                );
-            }
-            for &addr in &batch {
-                let view = record_at(&self.arena, addr);
-                if view.is_expired(now) {
-                    let (hash, len) = (self.hash_key(view.key()), view.encoded_len());
-                    self.free_record(hash, addr, len);
-                    self.note_reap_lazy();
-                    out.reaped += 1;
-                    // The reap's hook can stop the walking index: its walk
-                    // then never ends (ADR-0223 table 2).
-                    if !self.idx.walking(token) {
-                        out.tripped = true;
-                        return (cursor, out);
-                    }
-                    continue;
+            let mask = self.index.group_count() as u64 - 1;
+            let group = position.group(mask);
+            debug_assert!(group <= mask, "a walk's position: index past the table");
+            self.walk_gather(group, position, &mut units);
+            let mut at = 0;
+            while at < units.len() {
+                let hash = units[at].0;
+                let run = units[at..].iter().take_while(|&&(h, _)| h == hash).count();
+                // The plant: one unit a document, so two of one hash split.
+                let run = if cfg!(inf_canary_walk_unit_split) { 1 } else { run };
+                let members = units[at..at + run].iter().map(|&(_, addr)| addr);
+                let unit = walk_unit(hash, members, |addr| {
+                    self.walk_member(token, addr, now, left, &mut out)
+                });
+                at += run;
+                // The reap's check: a hook that parked the walking index
+                // leaves its unit passed. The plant: it is not read.
+                if !self.idx.walking(token) && !cfg!(inf_canary_reaped_walk_ends) {
+                    return (SliceEnd::Stopped, out);
                 }
-                if view.type_tag() != TypeTag::JsonDoc {
-                    continue; // strings never enter an index (sparse).
+                match unit {
+                    UnitEnd::Stopped => return (SliceEnd::Stopped, out),
+                    UnitEnd::Passed(passed) => position.advance(passed),
                 }
-                let (hash, len) = (self.hash_key(view.key()), view.encoded_len());
-                let max_matches = self.cfg.doc_max_path_matches;
-                let CellStore { arena, docs, idx, .. } = self;
-                let Some(root) = crate::doc::doc_root_at(arena, docs, addr, len) else {
-                    debug_assert!(false, "a JsonDoc record always has a root");
-                    continue;
-                };
-                match idx.backfill_insert_doc(token, hash, root, max_matches) {
-                    Ok(fresh) => {
-                        out.docs += 1;
-                        out.inserted += fresh;
-                    }
-                    Err(()) => {
-                        out.tripped = true;
-                        return (cursor, out);
-                    }
+                if at < units.len() && left.spent() {
+                    return (SliceEnd::Budget, out);
                 }
             }
             out.steps += 1;
-            cursor = next_rev_cursor(cursor, mask);
-            if cursor == 0 {
-                out.done = true;
-                return (0, out);
+            left.steps = left.steps.saturating_sub(1);
+            if position.next_group(mask) {
+                return (SliceEnd::Wrapped, out);
             }
-            if out.docs >= max_docs || out.steps >= max_steps {
-                return (cursor, out);
+            if left.spent() {
+                return (SliceEnd::Budget, out);
             }
         }
+    }
+
+    /// The home group `group`'s records ahead of `position`, as `(hash,
+    /// addr)` in hash order (ADR-0223 A1 rule 2).
+    fn walk_gather(
+        &self,
+        group: u64,
+        position: &WalkPosition,
+        units: &mut Vec<(u64, inf_alloc::ArenaAddr)>,
+    ) {
+        units.clear();
+        let (arena, hasher) = (&self.arena, self.cfg.hasher);
+        let hashed = core::cell::Cell::new(0);
+        self.index.scan_home_group(
+            group as usize,
+            |addr| {
+                hashed.set(hasher.hash(record_at(arena, addr).key()));
+                hashed.get()
+            },
+            |addr| units.push((hashed.get(), addr)),
+        );
+        units.retain(|&(hash, _)| !position.behind(hash));
+        // The plant: the group is walked in slot order.
+        if !cfg!(inf_canary_walk_group_unsorted) {
+            units.sort_unstable_by_key(|&(hash, _)| hash);
+        }
+    }
+
+    /// One member of a unit: an expired record reaped, a string passed over,
+    /// a document measured. Each spends its units of `left`.
+    fn walk_member(
+        &mut self,
+        token: WalkToken,
+        addr: inf_alloc::ArenaAddr,
+        now: Nanos,
+        left: &mut TickLeft,
+        out: &mut BackfillSliceOutcome,
+    ) -> MemberEnd {
+        if !self.idx.walking(token) {
+            return MemberEnd::Stopped;
+        }
+        let view = record_at(&self.arena, addr);
+        let (hash, len) = (self.hash_key(view.key()), view.encoded_len());
+        if view.is_expired(now) {
+            self.free_record(hash, addr, len);
+            self.note_reap_lazy();
+            out.reaped += 1;
+            // A record reaped weighs its own; its hook's charges and entries
+            // are the run of deaths' (ADR-0223 D15, M4.5-S55 S7).
+            let mut reaped = EntryCharges::default();
+            reaped.reap();
+            left.spend(reaped.units(), out);
+            return MemberEnd::Reaped;
+        }
+        if view.type_tag() != TypeTag::JsonDoc {
+            return MemberEnd::Skipped; // strings never enter an index (sparse).
+        }
+        let tape_bytes = self.json_canonical_len(view) as usize;
+        let max_matches = self.cfg.doc_max_path_matches;
+        let CellStore { arena, docs, idx, .. } = self;
+        let Some(root) = crate::doc::doc_root_at(arena, docs, addr, len) else {
+            debug_assert!(false, "a JsonDoc record always has a root");
+            return MemberEnd::Skipped;
+        };
+        let walked = idx.walk_doc(token, hash, (root, tape_bytes), max_matches);
+        out.docs += 1;
+        out.inserted += walked.fresh;
+        left.docs = left.docs.saturating_sub(1);
+        left.spend(walked.charges + walked.entries.units(), out);
+        if self.idx.walking(token) { MemberEnd::Measured } else { MemberEnd::Stopped }
     }
 }
 
@@ -346,36 +434,34 @@ impl Keyspace {
         self.idx_backfill_sync(&mut stats);
         #[cfg(feature = "doc")]
         {
-            let mut docs_left = budget.max_docs;
-            let mut steps_left = budget.max_steps;
+            let mut left = TickLeft::new(budget);
             let mut last = None;
             let mut turns = TurnMemo::new(&self.backfill);
-            while docs_left > 0 && steps_left > 0 {
+            // Each slice passes a unit or a group, parks its walk or ends it,
+            // or spends a budget: this is what terminates the loop.
+            while !left.spent() {
                 let Some((pos, token)) = self.idx_backfill_pick(&mut turns) else { break };
                 last = Some(pos);
-                let (ns, id, cursor) = {
-                    let job = &self.backfill[pos];
-                    (job.ns, job.id, job.cursor)
-                };
+                let (ns, id) = (self.backfill[pos].ns, self.backfill[pos].id);
+                let mut position = core::mem::take(&mut self.backfill[pos].position);
                 let Some(store) = self.backfill_store(ns) else {
                     debug_assert!(false, "the pick materialized the job's store");
                     break;
                 };
-                let (next, out) =
-                    store.idx_backfill_slice(token, cursor, docs_left, steps_left, now);
-                let ended = out.done && store.idx.walk_ends(id, token) == WalkEnd::Converged;
+                let (end, out) = store.idx_backfill_slice(token, &mut position, &mut left, now);
+                // A walk that ends `Ready` is one whose slice wrapped under its
+                // token; a stopped one is parked (ADR-0223 A1 rule 3).
+                let ended = end == SliceEnd::Wrapped
+                    && store.idx.walk_ends(id, token) == WalkEnd::Converged;
                 // The slice moved its own store's turn alone.
                 turns.set(pos, None);
                 stats.docs_scanned += u64::from(out.docs);
                 stats.entries_inserted += u64::from(out.inserted);
                 stats.reaped += u64::from(out.reaped);
                 stats.steps += out.steps;
-                docs_left = docs_left.saturating_sub(out.docs);
-                // Any partial return visited ≥ 1 group (the slice's
-                // stated guarantee) — this is what terminates the loop.
-                steps_left = steps_left.saturating_sub(out.steps.max(1));
+                stats.charges += out.units;
                 let job = &mut self.backfill[pos];
-                job.cursor = next;
+                job.position = position;
                 job.docs_scanned += u64::from(out.docs);
                 job.entries_inserted += u64::from(out.inserted);
                 // A walk that ended Ready alone (ADR-0216 D7); a stopped
@@ -391,6 +477,7 @@ impl Keyspace {
                     stats.completed += 1;
                 }
             }
+            stats.cut = left.units == 0;
             stats.parked += self.idx_backfill_take_parked();
             // The rotation moves past the last job picked, so the next tick
             // starts from the job after it (ADR-0216 D16).
@@ -454,7 +541,7 @@ impl Keyspace {
             if turn.begins(id) {
                 let store = self.backfill_store(ns)?;
                 let WalkBegin::Began(token) = store.idx.begin_walk(id) else { return None };
-                self.backfill[pos].cursor = 0;
+                self.backfill[pos].position = WalkPosition::default();
                 return Some((pos, token));
             }
             pos += 1;
@@ -562,7 +649,8 @@ impl Keyspace {
                 ns,
                 id,
                 generation,
-                cursor: 0,
+                #[cfg(feature = "doc")]
+                position: WalkPosition::default(),
                 docs_scanned: 0,
                 entries_inserted: 0,
             });

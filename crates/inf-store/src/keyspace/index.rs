@@ -86,6 +86,7 @@ impl Keyspace {
     pub(crate) fn idx_backfill_note_totals(&mut self, stats: &BackfillTickStats) {
         self.backfill_docs_total += stats.docs_scanned;
         self.backfill_inserted_total += stats.entries_inserted;
+        self.backfill_ticks_cut += u64::from(stats.cut);
     }
 
     /// The cumulative walk totals half of [`BackfillInfo`] (M4.5-S05).
@@ -93,6 +94,7 @@ impl Keyspace {
         BackfillInfo {
             docs_scanned_total: self.backfill_docs_total,
             entries_inserted_total: self.backfill_inserted_total,
+            walk_ticks_cut: self.backfill_ticks_cut,
             ..BackfillInfo::default()
         }
     }
