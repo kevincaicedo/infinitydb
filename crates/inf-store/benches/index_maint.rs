@@ -32,8 +32,16 @@
 //!   tick's sync alone). Their difference bounds what the picks cost (the
 //!   store's turn worked out a slice, ADR-0223 D16) with the 64 walks.
 //!
+//! - `walk_4idx_1k`, `walk_64idx_1k`, `walk_64idx_2k` — the walk of the last
+//!   of 4 or 64 indexes over 2,000 documents of at most 1 or 2 KiB, the
+//!   others converged: median ns a document and the counts a document
+//!   (ADR-0223 D15's skip: 0 at n × b ≤ T, 63 at 64 × 2 KiB; else `VACUOUS`).
+//! - `walk_utf8_250` — A1's weight (the record's F9): a walk over documents of
+//!   4,096 strings of 250 B sharing a 234 B prefix, median ns a unit, beside
+//!   `walk_s05_corpus`, S05's documents, its control. Rejected at ≥ 31 ns.
+//!
 //! Run: `taskset -c 4 cargo bench -p inf-store --bench index_maint`; the
-//! argument `turn` runs the turn rows alone.
+//! argument `turn` runs the turn rows alone, `walk` the walk rows.
 //! Artifact: 3 replicates recorded under `.artifacts/m4.5/s04/`.
 
 use std::hint::black_box;
@@ -189,6 +197,134 @@ fn turn_rows() {
     println!("row=turn_64_walks_one_tick ns_over_sync={:.1} bound_ns=25000..45000", ended - synced);
 }
 
+/// Rounds of a walk row; documents of the D15 rows.
+const WALK_ROUNDS: usize = 15;
+const WALK_DOCS: usize = 2_000;
+/// A tick of the walk's units alone (`WALK_TICK_CHARGES_MAX`).
+const WALK_BUDGET: BackfillBudget = BackfillBudget { max_docs: 1 << 20, max_steps: 1 << 20 };
+
+/// `{"f0":0, …, "f63":63, "pad":"x…"}`, its plain image at most `bytes`.
+fn fields_doc(bytes: usize) -> Vec<u8> {
+    let fields: Vec<String> = (0..64).map(|f| format!(r#""f{f}":{f}"#)).collect();
+    let bare = parse(&format!(r#"{{{},"pad":""}}"#, fields.join(",")));
+    let pad = "x".repeat(bytes.saturating_sub(bare.len() + 8));
+    let doc = parse(&format!(r#"{{{},"pad":"{pad}"}}"#, fields.join(",")));
+    assert!(doc.len() <= bytes, "{} B over {bytes}", doc.len());
+    doc
+}
+
+/// Writes `docs` copies of `doc` under keys `w<n>`, each in its bracket.
+fn write_docs(ks: &mut Keyspace, ns: NsId, doc: &[u8], docs: usize) {
+    let doc = CanonicalDoc::validate(doc).expect("canonical fixture");
+    let now = Nanos(1_000_000_000);
+    for n in 0..docs {
+        let key = format!("w{n}").into_bytes();
+        ks.idx_bracket_enter(ns).expect("the guard is free");
+        let bracket = ks.idx_bracket_begin(ns, &[&key[..]], None).expect("headroom");
+        ks.db_mut(ns.0 as usize).json_set(&key, &doc, Default::default(), now).expect("set");
+        ks.idx_bracket_commit(ns, bracket);
+        ks.idx_bracket_exit(ns);
+    }
+}
+
+/// Ticks until index `id` converges: the ns, the units and the walk's counts.
+fn timed_walk(ks: &mut Keyspace, ns: NsId, id: u32) -> (f64, u64, u64) {
+    let counted = ks.idx_counters_total().prune_counted;
+    let (mut units, started) = (0, Instant::now());
+    while ks.idx_phase(ns, IndexId(id)) != Some(AttachState::Converged) {
+        units += black_box(ks.idx_backfill_tick(Nanos(1_000_000_000), WALK_BUDGET)).charges;
+    }
+    let elapsed = started.elapsed().as_nanos() as f64;
+    (elapsed, units, ks.idx_counters_total().prune_counted - counted)
+}
+
+/// The walk of index `indexes` over `WALK_DOCS` documents of at most `bytes`,
+/// the others converged before the writes: median ns a document, and the
+/// counts a document.
+fn sweep_walk(label: &str, indexes: u32, bytes: usize) -> (f64, u64) {
+    let (ns, doc) = (NsId(0), fields_doc(bytes));
+    let (mut rounds, mut counts) = (Vec::with_capacity(WALK_ROUNDS), 0);
+    for round in 0..=WALK_ROUNDS {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        for id in 1..indexes {
+            declare(&mut ks, ns, id, &format!("$.f{}", id - 1), IndexKeyType::I64);
+        }
+        write_docs(&mut ks, ns, &doc, WALK_DOCS);
+        declare_queued(&mut ks, ns, indexes, &format!("$.f{}", indexes - 1), IndexKeyType::I64);
+        let (elapsed, _, counted) = timed_walk(&mut ks, ns, indexes);
+        counts = counted / WALK_DOCS as u64;
+        if round != 0 {
+            rounds.push(elapsed / WALK_DOCS as f64);
+        }
+    }
+    report_samples(label, &rounds);
+    let ns_doc = median(rounds);
+    println!(
+        "row={label} docs={WALK_DOCS} doc_bytes<={bytes} ns_per_doc={ns_doc:.1} counted_per_doc={counts}"
+    );
+    (ns_doc, counts)
+}
+
+/// The walk of one index on `path` over `docs` copies of `json`: median ns a
+/// unit (ADR-0223 A1 rule 1).
+fn sweep_walk_units(
+    label: &str,
+    json: &str,
+    path: &str,
+    key_type: IndexKeyType,
+    docs: usize,
+) -> f64 {
+    let (ns, doc) = (NsId(0), parse(json));
+    let mut rounds = Vec::with_capacity(WALK_ROUNDS);
+    let mut units = 0;
+    for round in 0..=WALK_ROUNDS {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        write_docs(&mut ks, ns, &doc, docs);
+        declare_queued(&mut ks, ns, 1, path, key_type);
+        let (elapsed, spent, _) = timed_walk(&mut ks, ns, 1);
+        units = spent;
+        if round != 0 {
+            rounds.push(elapsed / spent.max(1) as f64);
+        }
+    }
+    report_samples(label, &rounds);
+    let ns_unit = median(rounds);
+    println!("row={label} docs={docs} units={units} ns_per_unit={ns_unit:.2}");
+    ns_unit
+}
+
+fn walk_rows() {
+    let (_, four) = sweep_walk("walk_4idx_1k", 4, 1_024);
+    let (_, small) = sweep_walk("walk_64idx_1k", 64, 1_024);
+    let (_, large) = sweep_walk("walk_64idx_2k", 64, 2_048);
+    // D15's skip: nothing is counted at n × b ≤ T, every neighbour past it.
+    let live = four == 0 && small == 0 && large == 63;
+    println!("row=walk_skip counted={four}/{small}/{large} want=0/0/63 {}", verdict(live));
+    let prefix = "p".repeat(234);
+    let strings: Vec<String> = (0..4_096).map(|n| format!(r#""{prefix}{n:016}""#)).collect();
+    let utf8 = sweep_walk_units(
+        "walk_utf8_250",
+        &format!(r#"{{"s":[{}]}}"#, strings.join(",")),
+        "$.s[*]",
+        IndexKeyType::Utf8,
+        16,
+    );
+    let control = sweep_walk_units(
+        "walk_s05_corpus",
+        r#"{"price":1234.5,"pad":"xxxxxxxxxxxxxxxx"}"#,
+        "$.price",
+        IndexKeyType::F64,
+        20_000,
+    );
+    println!(
+        "row=walk_weight utf8_ns_per_unit={utf8:.2} s05_ns_per_unit={control:.2} reject_at=31"
+    );
+}
+
+fn verdict(live: bool) -> &'static str {
+    if live { "LIVE" } else { "VACUOUS" }
+}
+
 fn report_samples(label: &str, samples: &[f64]) {
     for (round, ns_per_op) in samples.iter().enumerate() {
         println!("sample={label} round={round} ops={OPS_PER_ROUND} ns_per_op={ns_per_op:.6}");
@@ -198,6 +334,10 @@ fn report_samples(label: &str, samples: &[f64]) {
 fn main() {
     if std::env::args().any(|arg| arg == "turn") {
         turn_rows();
+        return;
+    }
+    if std::env::args().any(|arg| arg == "walk") {
+        walk_rows();
         return;
     }
     println!("# index_maint rounds={ROUNDS} ops={OPS_PER_ROUND} warmup_rounds=1");
@@ -261,4 +401,5 @@ fn main() {
         unpruned / pruned.max(0.1)
     );
     turn_rows();
+    walk_rows();
 }
