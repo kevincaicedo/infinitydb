@@ -1406,6 +1406,51 @@ fn a_refused_build_share_is_noted_at_every_admit() {
     receipt::verified("idx_admit_build_refuse", "admit-build-shortage-noted");
 }
 
+/// Index 2 on `$.x[*]` installed first, so at ordinal 0, walking, never kept;
+/// index 1 on `$.h[*]` at ordinal 1, converged: the lower id walks first
+/// (ADR-0223 D16), so the builder's ordinal is below the holder's.
+fn building_below_holder() -> Keyspace {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    for key in [&b"d0"[..], b"d1", b"d2"] {
+        put(&mut ks, key, r#"{"h":[0]}"#);
+    }
+    declare(&mut ks, 2, "$.x[*]");
+    declare(&mut ks, 1, "$.h[*]");
+    for _ in 0..16 {
+        if matches!(phase(&ks, 2), AttachState::Building(_)) {
+            break;
+        }
+        ks.idx_backfill_tick(NOW, SLICE);
+    }
+    assert_eq!(phase(&ks, 1), AttachState::Converged, "VACUOUS: index 1 holds");
+    assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "VACUOUS: index 2 walks");
+    ks
+}
+
+/// W23 (ADR-0223 D17; I22): one key written under a builder whose ordinal is
+/// below the holder's, the builder's tree refused at the admit's trees. The
+/// key's stage is sorted by ordinal there, so the builder's rows come first;
+/// the note kills them by ordinal, and the holder's rows after them live: the
+/// holder's tree holds the key after the commit, and the build parks for its
+/// shortage.
+#[test]
+fn a_note_spares_a_holder_of_a_higher_ordinal() {
+    use inf_foundation::fault::{self, FaultSpec};
+    use inf_store::fault::IDX_RESERVE_REFUSE;
+    let mut ks = building_below_holder();
+    fault::arm(IDX_RESERVE_REFUSE, FaultSpec::Nth(1));
+    let answer = set_all(&mut ks, &[(KEY, r#"{"h":[7],"x":[1,2]}"#.to_string())]);
+    let fired = fault::fired(IDX_RESERVE_REFUSE);
+    fault::disarm(IDX_RESERVE_REFUSE);
+    assert_eq!(fired, 1, "VACUOUS: the builder's tree was refused once");
+    assert_eq!(answer, Ok(()), "the write refused for the builder's tree");
+    let short = AttachState::Parked(ParkedBy::Stop(StopCause::Shortage));
+    assert_eq!(phase(&ks, 2), short, "the build parks for its shortage");
+    let red = "a holder's staged row died with the note";
+    assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.h[*]"), "{red}");
+    assert!(!key_entries(&ks, 1).is_empty(), "{red}: the holder holds nothing of the key");
+}
+
 /// `building_beside_holder`'s store with `s`, a document of build rows
 /// alone, and a volatile member of a colliding family whose other nine
 /// members hold the holder's rows: the gate's eviction of it walks an alias

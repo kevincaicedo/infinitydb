@@ -155,8 +155,13 @@ impl MaintScratch {
         }
         // The plant: the staged rows stay.
         let kept = cfg!(inf_canary_step4_note_keeps_stages) && step4;
-        for entry in &mut self.new {
-            if kept || entry.ord & ORD_DEAD != 0 || entry.ordinal() != ord {
+        // The plant: the build's rows cut as a tail, from its first one on.
+        let first = (cfg!(inf_canary_step4_note_cuts_tail) && step4)
+            .then(|| self.new.iter().position(|e| e.ord & ORD_DEAD == 0 && e.ordinal() == ord))
+            .flatten();
+        for (at, entry) in self.new.iter_mut().enumerate() {
+            let in_tail = first.is_some_and(|first| at >= first);
+            if kept || entry.ord & ORD_DEAD != 0 || (entry.ordinal() != ord && !in_tail) {
                 continue;
             }
             entry.ord |= ORD_DEAD;

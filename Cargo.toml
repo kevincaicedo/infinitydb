@@ -525,6 +525,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_stage_without_publish)',
     'cfg(inf_canary_step4_bound_counts_build)',
     'cfg(inf_canary_step4_build_sum_alone)',
+    'cfg(inf_canary_step4_note_cuts_tail)',
     'cfg(inf_canary_step4_note_keeps_old)',
     'cfg(inf_canary_step4_note_keeps_ranges)',
     'cfg(inf_canary_step4_note_keeps_stages)',

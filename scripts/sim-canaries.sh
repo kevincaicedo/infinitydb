@@ -2305,6 +2305,7 @@ ordered_rows=(
   "inf_canary_stage_without_publish crate-test inf-store test:index_prospect a_stage_whose_record_is_not_written_applies_nothing an unpublished stage applies nothing"
   "inf_canary_step4_bound_counts_build crate-test inf-store test:index_maint_meter a_patch_is_not_declined_for_the_build a patch declined for the build's rows"
   "inf_canary_step4_build_sum_alone crate-test inf-store test:index_maint_meter two_shares_stay_inside_the_cap the two shares pass the entry cap"
+  "inf_canary_step4_note_cuts_tail crate-test inf-store test:index_maint_meter a_note_spares_a_holder_of_a_higher_ordinal a holder's staged row died with the note"
   "inf_canary_step4_note_keeps_old crate-test inf-store test:index_maint_meter a_step4_note_cuts_every_key a noted index holds a row of"
   "inf_canary_step4_note_keeps_ranges crate-test inf-store test:index_maint_meter a_step4_note_cuts_every_key range past"
   "inf_canary_step4_note_keeps_stages crate-test inf-store test:index_maint_meter two_staged_keys_keep_the_holders_sum_apart a noted index holds a staged row"
