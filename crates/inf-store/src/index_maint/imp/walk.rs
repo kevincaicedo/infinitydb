@@ -32,8 +32,8 @@ impl CellIndexes {
     /// summed against the bracket's caps. A stop is [`verdict`]'s: a kept
     /// one's strikes it from the walk, so the document is not passed and is
     /// walked again without it; any other parks the walking index with its
-    /// cause. Whole, the walking index's keys go into its tree after the
-    /// plan's last row, so a strike inserts none: sorted and deduplicated,
+    /// cause. Whole, the walking index's keys go into its tree after every
+    /// planned index is measured, so a strike inserts none: sorted and deduplicated,
     /// insert-if-absent (ADR-0216 D14); the tree is a set, so no alias group
     /// is enumerated (ADR-0139 D2).
     ///
@@ -351,7 +351,7 @@ fn walk_eval(
     Ok(())
 }
 
-/// After the plan's last row, the walking index's sorted keys into its tree,
+/// Once every planned index is measured, the walking index's sorted keys into its tree,
 /// drawing a reservation as an admit does (ADR-0139 D5). A corpus past the
 /// tree's limits cannot be indexed: the walking index stops.
 fn walk_commit(
