@@ -39,7 +39,7 @@ mod scratch;
 mod walk;
 
 pub(crate) use scratch::SCRATCH_RETAINED_MAX;
-use scratch::{MaintScratch, OldCut, ScratchMark};
+use scratch::{BuildShare, BuildSum, MaintScratch, ScratchMark, Span, Spans};
 
 /// The counters with the window's gauge read now.
 fn counters_now(entry: &AttachedIndex) -> IdxCounters {
@@ -1028,6 +1028,7 @@ impl CellIndexes {
         scratch.old_sums = PhaseSums::default();
         scratch.new_sums = PhaseSums::default();
         scratch.noted = None;
+        scratch.build = None;
         scratch.write_keys.clear();
         scratch.write_key_bytes.clear();
         scratch.write_keys_sorted = false;
@@ -1116,16 +1117,15 @@ impl CellIndexes {
     }
 
     /// One key's run of a step-1 pass, and its end's consequence: a note
-    /// cuts the building index's rows back to `cut`, where the pass began
-    /// (ADR-0223 D17); a holder's spent meter sweeps the participating set
-    /// (D12). The end is returned: a note ends the pass.
+    /// is the builder's leaving, its rows of every key cut (ADR-0223 D17);
+    /// a holder's spent meter sweeps the participating set (D12). The end
+    /// is returned: a note ends the pass.
     fn collect_step1(
         &mut self,
         pass: OldPass,
         slot: usize,
         root: Option<MatchValue<'_>>,
         max_matches: u32,
-        cut: OldCut,
     ) -> Result<OldEnd, IdxMaintRefusal> {
         let end = self.collect_old(pass, slot, root, max_matches)?;
         match end {
@@ -1136,7 +1136,8 @@ impl CellIndexes {
                 if cfg!(inf_canary_note_parks_at_open) {
                     self.table.stop(usize::from(noted.ord), noted.cause);
                 }
-                self.scratch.note_at_step1(cut, noted);
+                debug_assert!(self.scratch.build.is_some_and(|b| b.ord == noted.ord));
+                self.build_leaves(noted.cause);
             }
             OldEnd::Swept => {
                 // I-M: a stored state fits its holders, at most B, so only
@@ -1251,38 +1252,29 @@ impl CellIndexes {
     /// Owns, before the mutation, the scratch the commit-half needs
     /// for a key that reaches no publishing funnel (`EXPIRE`,
     /// `PERSIST`, an error reply): such a key re-evaluates to `new ⊆
-    /// old`, so `|old|` entries and bytes cover it (ADR-0139 D10). The
-    /// holders' share first, its failure the write's refusal; then the
-    /// building index's, its rows past `cut`, apart: its failure is its own
-    /// stop, answered by [`verdict`] (ADR-0223 D10, D17).
-    fn reserve_new_side(
-        &mut self,
-        building: Option<usize>,
-        cut: OldCut,
-    ) -> Result<(), IdxMaintRefusal> {
+    /// old`, so `|old|` entries and bytes cover it (ADR-0139 D10). The held
+    /// share first, its failure the write's refusal; then a never-kept
+    /// builder's on top, its failure its own stop, answered by [`verdict`]
+    /// (ADR-0223 D10, D17).
+    fn reserve_new_side(&mut self) -> Result<(), IdxMaintRefusal> {
         let keys = self.scratch.write_keys.len();
         let scratch = &mut self.scratch;
-        grow(&mut scratch.new, cut.old)?;
-        grow(&mut scratch.bytes, cut.old_sums.key_bytes)?;
-        // The share is the building pass's rows: none where it noted (its
-        // rows were cut) or did not run.
-        let Some(ord) = building.filter(|_| scratch.old.len() > cut.old) else { return Ok(()) };
-        let (entries, key_bytes) = (scratch.old.len(), scratch.old_sums.key_bytes);
-        if owns(&scratch.new, entries) && owns(&scratch.bytes, key_bytes) {
+        let all = scratch.old_sums;
+        let all = Span { entries: all.entries, key_bytes: all.key_bytes };
+        let build = scratch.build.filter(|b| matches!(b.sum, BuildSum::Apart(_)));
+        let Some(build) = build else { return scratch.grow_held(all) };
+        let cut = build.cut.old_sums;
+        let held = Span { entries: cut.entries, key_bytes: cut.key_bytes };
+        scratch.grow_held(held)?;
+        let rest =
+            Span { entries: all.entries - held.entries, key_bytes: all.key_bytes - held.key_bytes };
+        let point = crate::fault::IDX_NEW_SIDE_BUILD_REFUSE;
+        let Err(stop) = scratch.grow_build(Spans { held, build: rest }, point) else {
             return Ok(());
-        }
-        // The fault point stands in for the allocator's refusal of the share, as
-        // `grow`'s does: only where the share needs capacity the bracket does not own.
-        let refused = fault::fire(crate::fault::IDX_NEW_SIDE_BUILD_REFUSE)
-            || grow(&mut scratch.new, entries).is_err()
-            || grow(&mut scratch.bytes, key_bytes).is_err();
-        if !refused {
-            return Ok(());
-        }
-        match verdict(Site::Step1, Role::Building, EvalStop::Scratch, keys) {
+        };
+        match verdict(Site::Step1, Role::Building, stop, keys) {
             Verdict::Note(cause) => {
-                // In range: an attach ordinal is below 64.
-                scratch.note_at_step1(cut, Noted { ord: ord as u8, cause });
+                self.build_leaves(cause);
                 Ok(())
             }
             Verdict::Refuse(refusal) => Err(refusal),
@@ -1294,6 +1286,14 @@ impl CellIndexes {
                 debug_assert!(false, "a building index's shortage at step 1 is noted: {other:?}");
                 Err(EvalStop::Scratch.refusal())
             }
+        }
+    }
+
+    /// The builder leaves its bracket (ADR-0223 D17): its rows cut, and its
+    /// tree's share, where it holds one, closed: no reservation.
+    fn build_leaves(&mut self, cause: StopCause) {
+        if let Some(ord) = self.scratch.build_leaves(cause) {
+            self.table.tree_at(ord).close(Keep::Nothing);
         }
     }
 
@@ -2264,14 +2264,17 @@ impl CellStore {
         // sorts the write set, which pairs each key with its run.
         let absent = self.idx.scratch.prune_mask;
         let building = self.idx.table.plan(Half::Removal(absent)).building();
-        // The building pass's rows begin here: its share is reserved apart.
+        // The store's builder, pruned or not: its rows begin here, and its
+        // exits from the bracket cut back to here (ADR-0223 D17).
         let cut = self.idx.scratch.old_cut();
+        let builder = self.idx.table.builder();
+        self.idx.scratch.build = builder.map(|(ord, role)| BuildShare::of(ord, role, cut));
         // The plant: one pass measured the building index with the holders.
         if building.is_some() && !cfg!(inf_canary_building_one_pass) {
             self.idx_collect_pass(keys, OldPass::Building, max_matches)?;
         }
         self.idx.scratch.debug_assert_runs_in_old();
-        self.idx.reserve_new_side(building, cut)
+        self.idx.reserve_new_side()
     }
 
     /// Step 1 of the prunable shape, one key: its one lookup decides the
@@ -2294,8 +2297,7 @@ impl CellStore {
             idx.set_prune_mask(mutation);
         }
         idx.set_participating();
-        let cut = idx.scratch.old_cut();
-        idx.collect_step1(OldPass::Holders, slot, root, max_matches, cut)?;
+        idx.collect_step1(OldPass::Holders, slot, root, max_matches)?;
         Ok(())
     }
 
@@ -2308,12 +2310,11 @@ impl CellStore {
         pass: OldPass,
         max_matches: u32,
     ) -> Result<(), IdxMaintRefusal> {
-        let cut = self.idx.scratch.old_cut();
         for (slot, key) in keys.iter().enumerate() {
             let hash = self.idx.scratch.write_keys[slot].hash;
             let CellStore { arena, index, docs, idx, .. } = self;
             let root = peek_doc_root(arena, index, docs, key, hash);
-            let end = idx.collect_step1(pass, slot, root, max_matches, cut)?;
+            let end = idx.collect_step1(pass, slot, root, max_matches)?;
             if matches!(end, OldEnd::Noted(_)) {
                 return Ok(());
             }

@@ -232,6 +232,15 @@ impl AttachTable {
         Some(Measured { entry: &mut self.entries[ord], ord, role, owed })
     }
 
+    /// The store's builder, pruned or not, and its role in a plan: what a
+    /// bracket's share for it is taken from (ADR-0223 D17, D18). Its role
+    /// is the plan's, so a builder is measured and cut by one reading.
+    pub(crate) fn builder(&self) -> Option<(usize, Role)> {
+        let building = |e: &AttachedIndex| matches!(e.state, AttachState::Building(_));
+        let ord = self.entries.iter().position(building)?;
+        Some((ord, Role::Building))
+    }
+
     /// The participating index at `ord`, while a holder or building: the
     /// commit's apply and the diff's alias evaluation. One a stop stopped
     /// meanwhile is `None`.

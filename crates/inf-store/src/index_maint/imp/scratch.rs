@@ -32,6 +32,10 @@ pub(super) struct MaintScratch {
     /// The building index whose stop the bracket noted: out of the rest
     /// of it, parked at its end if a key changed (ADR-0223 D17).
     pub(super) noted: Option<Noted>,
+    /// The bracket's builder while it takes part in it (ADR-0223 D17,
+    /// D18): set at step 1, `None` after it leaves, in a replay and where
+    /// the store has none.
+    pub(super) build: Option<BuildShare>,
     pub(super) open: bool,
     pub(super) key_buf: IndexKeyBuf,
     pub(super) death_bytes: Vec<u8>,
@@ -74,6 +78,7 @@ impl MaintScratch {
         debug_assert!(self.noted.is_none(), "one building index a store");
         self.participating &= !(1u64 << noted.ord);
         self.noted = Some(noted);
+        self.build = None;
     }
 
     /// Where step 1's building pass begins: what its note cuts back to.
@@ -81,21 +86,77 @@ impl MaintScratch {
         OldCut { old: self.old.len(), bytes: self.bytes.len(), old_sums: self.old_sums }
     }
 
-    /// The note at step 1 (ADR-0223 D17): every key's building run is
-    /// emptied, those already written too, before `old`, `bytes` and the
-    /// sums are cut back to where the building pass began, so no run names
-    /// a row past `old`; then the index leaves the participating set.
-    pub(super) fn note_at_step1(&mut self, cut: OldCut, noted: Noted) {
+    /// The builder leaves the bracket (ADR-0223 D17), by its note or the
+    /// hook's park, its rows of every write key cut; the one writer of
+    /// `noted`. Each run first, so no run names a row past `old` (I7); then
+    /// `old` back to where the build's rows began, its tail; then its staged
+    /// rows by ordinal, since a range sorted by ordinal puts a holder's
+    /// rows after them. A kept builder an `Over` parks stays in the
+    /// participating set and unnoted: an `Over` is no measure of its own
+    /// (D12), so *kept* stands (D18). Returns the ordinal whose tree share
+    /// the caller closes; a second call does nothing.
+    pub(super) fn build_leaves(&mut self, cause: StopCause) -> Option<usize> {
+        let build = self.build.take()?;
+        let ord = usize::from(build.ord);
+        for wk in &self.write_keys {
+            debug_assert!(wk.old[0].range().end <= build.cut.old, "a holder's row past the cut");
+        }
         // The plant: the runs the building pass wrote are kept.
         if !cfg!(inf_canary_note_keeps_ranges) {
             for wk in &mut self.write_keys {
                 wk.old[1] = OldRun::EMPTY;
             }
         }
-        self.old.truncate(cut.old);
-        self.bytes.truncate(cut.bytes);
-        self.old_sums = cut.old_sums;
-        self.note(noted);
+        self.old.truncate(build.cut.old);
+        self.old_sums = build.cut.old_sums;
+        // Stage bytes may lie past the build's `old` bytes: they stay to the close.
+        if self.new.is_empty() {
+            self.bytes.truncate(build.cut.bytes);
+        }
+        for entry in &mut self.new {
+            if entry.ord & ORD_DEAD != 0 || entry.ordinal() != ord {
+                continue;
+            }
+            entry.ord |= ORD_DEAD;
+            if build.sum == BuildSum::Held {
+                self.new_sums.entries -= 1;
+                self.new_sums.key_bytes -= usize::from(entry.len);
+            }
+        }
+        let bit = 1u64 << ord;
+        let share = (self.reserved & bit != 0).then_some(ord);
+        self.reserved &= !bit;
+        if build.sum == BuildSum::Held && cause == StopCause::Over {
+            return share;
+        }
+        debug_assert!(self.noted.is_none(), "one building index a store");
+        self.participating &= !bit;
+        self.noted = Some(Noted { ord: build.ord, cause });
+        share
+    }
+
+    /// The held share's growth (ADR-0223 D10): `need` past what `new` and
+    /// `bytes` hold, its refusal the write's.
+    pub(super) fn grow_held(&mut self, need: Span) -> Result<(), IdxMaintRefusal> {
+        grow(&mut self.new, need.entries)?;
+        grow(&mut self.bytes, need.key_bytes)
+    }
+
+    /// The build's share on top of the held one's: a stop, never the
+    /// write's refusal, so only `verdict` answers it (ADR-0223 D10, D17).
+    /// `point` stands in for the allocator's refusal, and fires only where
+    /// the share needs capacity the bracket does not own.
+    pub(super) fn grow_build(&mut self, spans: Spans, point: &'static str) -> Result<(), EvalStop> {
+        let entries = spans.held.entries + spans.build.entries;
+        let key_bytes = spans.held.key_bytes + spans.build.key_bytes;
+        if owns(&self.new, entries) && owns(&self.bytes, key_bytes) {
+            return Ok(());
+        }
+        if fault::fire(point) {
+            return Err(EvalStop::Scratch);
+        }
+        let grown = grow(&mut self.new, entries).and_then(|()| grow(&mut self.bytes, key_bytes));
+        grown.map_err(|_| EvalStop::Scratch)
     }
 
     /// Step 1's close: every run lies inside `old`.
@@ -393,4 +454,56 @@ pub(super) struct OldCut {
     pub(super) old: usize,
     pub(super) bytes: usize,
     pub(super) old_sums: PhaseSums,
+}
+
+/// A share's live rows: what a bound checks and a growth owns.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Span {
+    pub(super) entries: usize,
+    pub(super) key_bytes: usize,
+}
+
+/// Rows split by share (ADR-0223 D10): the held roles' and a never-kept
+/// builder's. No method sums the two: the held are checked alone.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Spans {
+    pub(super) held: Span,
+    pub(super) build: Span,
+}
+
+/// The bracket's builder (ADR-0223 D17, D18), in either role: what its
+/// exits from the bracket cut, and whose sum its rows stand on.
+#[derive(Copy, Clone)]
+pub(super) struct BuildShare {
+    pub(super) ord: u8,
+    pub(super) cut: OldCut,
+    pub(super) sum: BuildSum,
+}
+
+/// Whose sum a builder's staged rows stand on.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum BuildSum {
+    /// A never-kept builder (`Role::Building`): a sum of its own, checked
+    /// on `new_sums` plus it, so the holders' never hold its rows.
+    Apart(PhaseSums),
+    /// A kept builder (`Role::KeptBuilding`): `new_sums`, with the
+    /// holders', as its stop at step 4 refuses (D18).
+    Held,
+}
+
+impl BuildShare {
+    /// The share of the builder at `ord` in `role`, its rows beginning at
+    /// `cut`.
+    pub(super) fn of(ord: usize, role: Role, cut: OldCut) -> BuildShare {
+        let sum = match role {
+            Role::KeptBuilding => BuildSum::Held,
+            Role::Building => BuildSum::Apart(PhaseSums::default()),
+            Role::Holder | Role::KeptCounted => {
+                debug_assert!(false, "a {role:?} index is no builder");
+                BuildSum::Held
+            }
+        };
+        // In range: an attach ordinal is below 64.
+        BuildShare { ord: ord as u8, cut, sum }
+    }
 }
