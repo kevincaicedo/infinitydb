@@ -765,23 +765,27 @@ fn encode_leaf_payload(op: &Op<'_>, out: &mut Vec<u8>) {
         }
         Op::StreamResult { progress, stream, sequence, result } => {
             encode_stream_fixed(*progress, *stream, *sequence, out);
-            match result {
-                StreamResult::Chunk(chunk) => {
-                    out.push(RESULT_CHUNK);
-                    out.push(u8::from(chunk.last));
-                    out.extend_from_slice(&chunk.wire_len().to_le_bytes());
-                    out.extend_from_slice(chunk.bytes);
-                }
-                StreamResult::Cancelled => out.push(RESULT_CANCELLED),
-                StreamResult::Stale => out.push(RESULT_STALE),
-                StreamResult::Released(cause) => {
-                    out.push(RESULT_RELEASED);
-                    out.push(match cause {
-                        ReleaseCause::Capacity => CAUSE_CAPACITY,
-                        ReleaseCause::Changed => CAUSE_CHANGED,
-                    });
-                }
-            }
+            encode_stream_result(result, out);
+        }
+    }
+}
+
+fn encode_stream_result(result: &StreamResult<'_>, out: &mut Vec<u8>) {
+    match result {
+        StreamResult::Chunk(chunk) => {
+            out.push(RESULT_CHUNK);
+            out.push(u8::from(chunk.last));
+            out.extend_from_slice(&chunk.wire_len().to_le_bytes());
+            out.extend_from_slice(chunk.bytes);
+        }
+        StreamResult::Cancelled => out.push(RESULT_CANCELLED),
+        StreamResult::Stale => out.push(RESULT_STALE),
+        StreamResult::Released(cause) => {
+            out.push(RESULT_RELEASED);
+            out.push(match cause {
+                ReleaseCause::Capacity => CAUSE_CAPACITY,
+                ReleaseCause::Changed => CAUSE_CHANGED,
+            });
         }
     }
 }
@@ -1014,15 +1018,7 @@ fn decode_leaf(header: FrameHeader<'_>) -> Result<Op<'_>, CodecError> {
             let fd = reader.u32_le()?;
             Op::AdoptConn { token, fd }
         }
-        OP_STREAM_STEP => {
-            let (progress, stream, sequence) = reader.stream_fixed()?;
-            let action = match reader.u8()? {
-                STEP_NEXT => StreamAction::Next,
-                STEP_CANCEL => StreamAction::Cancel,
-                tag => return Err(CodecError::InvalidTag(tag)),
-            };
-            Op::StreamStep { progress, stream, sequence, action }
-        }
+        OP_STREAM_STEP => reader.stream_step()?,
         OP_STREAM_RESULT => {
             let (progress, stream, sequence) = reader.stream_fixed()?;
             let result = reader.stream_result()?;
@@ -1166,6 +1162,16 @@ impl<'a> Reader<'a> {
         let stream = self.stream_id()?;
         let sequence = self.u64_le()?;
         Ok((progress, stream, sequence))
+    }
+
+    fn stream_step(&mut self) -> Result<Op<'a>, CodecError> {
+        let (progress, stream, sequence) = self.stream_fixed()?;
+        let action = match self.u8()? {
+            STEP_NEXT => StreamAction::Next,
+            STEP_CANCEL => StreamAction::Cancel,
+            tag => return Err(CodecError::InvalidTag(tag)),
+        };
+        Ok(Op::StreamStep { progress, stream, sequence, action })
     }
 
     fn stream_result(&mut self) -> Result<StreamResult<'a>, CodecError> {
