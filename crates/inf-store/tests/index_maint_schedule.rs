@@ -909,6 +909,7 @@ fn the_judge_charges_as_the_evaluator() {
         for path in [Path::A, Path::B] {
             let program = compile(path.source().as_bytes()).expect("a path");
             let cost = value.cost(path);
+            #[allow(clippy::disallowed_methods, reason = "meter: the judge's, read against eval's")]
             let mut meter = EntryMeter::new();
             let left = meter.left();
             let unbounded = EvalLimits { max_matches: u32::MAX };
@@ -919,7 +920,9 @@ fn the_judge_charges_as_the_evaluator() {
             if cost.matches > 0 {
                 let max_matches = u32::try_from(cost.matches - 1).expect("small");
                 let capped = EvalLimits { max_matches };
-                let refused = eval(&program, doc.tape().root(), &capped, &mut EntryMeter::new());
+                #[allow(clippy::disallowed_methods, reason = "meter: the cap, against eval's")]
+                let mut meter = EntryMeter::new();
+                let refused = eval(&program, doc.tape().root(), &capped, &mut meter);
                 assert!(matches!(refused, Err(EvalError::TooManyMatches)), "{value:?}: the cap");
             }
         }
