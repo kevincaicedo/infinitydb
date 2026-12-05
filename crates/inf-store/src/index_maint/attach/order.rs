@@ -9,6 +9,7 @@ use inf_doc::PathProgram;
 use super::{AttachState, AttachTable, AttachedIndex, Kept, WalkToken};
 use crate::index_key::IndexKeyType;
 use crate::index_maint::IdxCounters;
+use crate::index_maint::meter::PlanLen;
 use crate::index_maint::verdict::Role;
 use crate::index_maint::{PathMutation, programs_disjoint};
 use crate::index_registry::IndexId;
@@ -39,8 +40,8 @@ pub(crate) struct MeasurePlan {
 
 impl MeasurePlan {
     /// The indexes still planned: T's `n` (ADR-0223 D15).
-    pub(crate) fn len(&self) -> usize {
-        self.holders.count_ones() as usize + usize::from(self.building.is_some())
+    pub(crate) fn len(&self) -> PlanLen {
+        PlanLen(self.holders.count_ones() as usize + usize::from(self.building.is_some()))
     }
 }
 

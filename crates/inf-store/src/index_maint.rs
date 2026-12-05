@@ -243,7 +243,8 @@ mod imp {
         WalkBegin, WalkEnd, WalkToken,
     };
     use super::meter::{
-        EvalStop, MaintLimits, PhaseSums, Skips, StateMeter, count_keys, count_owed, eval_keys,
+        EvalStop, MaintLimits, PhaseSums, Skips, StateMeter, TapeBytes, count_keys, count_owed,
+        eval_keys,
     };
     use super::verdict::{Role, Site, Verdict, verdict};
     use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexMemory, IndexTree};
@@ -1879,8 +1880,8 @@ mod imp {
             let keys = self.scratch.write_keys.len();
             let mut plan =
                 self.table.plan(Half::Insert(self.scratch.prune_mask, self.scratch.noted_mask()));
-            let counts =
-                site != Site::Replay && count_owed(plan.len(), tape_bytes, caps.count_threshold());
+            let counts = site != Site::Replay
+                && count_owed(plan.len(), TapeBytes(tape_bytes), caps.count_threshold());
             // The plant: the in-place lane meets the namespace's B.
             let at_b = site == Site::Prospect || cfg!(inf_canary_patch_at_namespace);
             let mut meter = if at_b {

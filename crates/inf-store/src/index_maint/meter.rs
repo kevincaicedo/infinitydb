@@ -39,17 +39,29 @@ impl MaintLimits {
     /// T (ADR-0223 D15): an evaluation of b tape bytes charges at most 2b,
     /// yields at most b entries and encodes at most 8b key bytes, so n
     /// evaluations with n × b at most T can pass neither B nor a cap.
-    pub(crate) const fn count_threshold(&self) -> u64 {
+    pub(crate) const fn count_threshold(&self) -> CountThreshold {
         // Widening: both caps are `usize` of at most 2⁶⁴.
         let (entries, keys) = (self.entries_max as u64, self.key_bytes_max as u64 / 8);
         let caps = if entries < keys { entries } else { keys };
         let half_b = self.insert_entries_max / 2;
-        if half_b < caps { half_b } else { caps }
+        CountThreshold(if half_b < caps { half_b } else { caps })
     }
 }
 
+/// T's `n`: the indexes a half's plan measures.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlanLen(pub(crate) usize);
+
+/// T's `b`: the plain canonical image's tape bytes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TapeBytes(pub(crate) usize);
+
+/// D15's T, read from the limits alone.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CountThreshold(u64);
+
 const _: () = assert!(
-    MaintLimits::SHIPPED.count_threshold() == PRUNE_COUNT_BYTES_MAX,
+    MaintLimits::SHIPPED.count_threshold().0 == PRUNE_COUNT_BYTES_MAX,
     "T at the shipped limits is its limits row"
 );
 
@@ -62,7 +74,11 @@ impl Default for MaintLimits {
 /// Whether a half owes its counts (ADR-0223 D15's skip): `indexes` rows over
 /// a state of `tape_bytes` plain canonical bytes pass T. Below it no row can
 /// stop, so every count is passed over. No overflow: ≤ 64 rows of < 2³² B.
-pub(crate) fn count_owed(indexes: usize, tape_bytes: usize, threshold: u64) -> bool {
+pub(crate) fn count_owed(
+    PlanLen(indexes): PlanLen,
+    TapeBytes(tape_bytes): TapeBytes,
+    CountThreshold(threshold): CountThreshold,
+) -> bool {
     // The plant: no count is ever owed.
     if cfg!(inf_canary_prune_uncounted) {
         return false;
@@ -292,7 +308,10 @@ pub(crate) fn match_key(
 
 #[cfg(test)]
 mod tests {
-    use super::{EvalStop, MaintLimits, PRUNE_COUNT_BYTES_MAX, StateMeter, count_owed};
+    use super::{
+        CountThreshold, EvalStop, MaintLimits, PRUNE_COUNT_BYTES_MAX, PlanLen, StateMeter,
+        TapeBytes, count_owed,
+    };
 
     /// A stop on the meter is the state's: the next index is refused at once,
     /// unevaluated. A cap's stop is the index's own and spends nothing.
@@ -313,20 +332,24 @@ mod tests {
 
     #[test]
     fn t_is_the_entry_cap_at_the_shipped_limits_and_halves_a_lowered_b() {
-        assert_eq!(MaintLimits::SHIPPED.count_threshold(), PRUNE_COUNT_BYTES_MAX);
+        assert_eq!(MaintLimits::SHIPPED.count_threshold(), CountThreshold(PRUNE_COUNT_BYTES_MAX));
         assert_eq!(PRUNE_COUNT_BYTES_MAX, 65_536);
         let lowered =
             MaintLimits { insert_entries_max: 1_024, entries_max: 1_024, key_bytes_max: 8_192 };
-        assert_eq!(lowered.count_threshold(), 512);
+        assert_eq!(lowered.count_threshold(), CountThreshold(512));
         let keys = MaintLimits { key_bytes_max: 800, ..lowered };
-        assert_eq!(keys.count_threshold(), 100, "the key-bytes cap over 8");
+        assert_eq!(keys.count_threshold(), CountThreshold(100), "the key-bytes cap over 8");
     }
 
     #[test]
     fn a_count_is_owed_past_t_alone() {
-        assert!(!count_owed(4, 16_384, 65_536), "at T exactly nothing can stop");
-        assert!(count_owed(4, 16_385, 65_536));
-        assert!(!count_owed(0, usize::MAX >> 32, 65_536));
-        assert!(count_owed(64, u32::MAX as usize, 65_536), "no overflow at the widest");
+        let t = CountThreshold(65_536);
+        assert!(!count_owed(PlanLen(4), TapeBytes(16_384), t), "at T exactly nothing can stop");
+        assert!(count_owed(PlanLen(4), TapeBytes(16_385), t));
+        assert!(!count_owed(PlanLen(0), TapeBytes(usize::MAX >> 32), t));
+        assert!(
+            count_owed(PlanLen(64), TapeBytes(u32::MAX as usize), t),
+            "no overflow at the widest"
+        );
     }
 }
