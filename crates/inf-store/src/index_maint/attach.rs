@@ -67,11 +67,11 @@ pub enum StopCause {
     OwnMeasure,
     /// Its own shortage of memory, ids or scratch.
     Shortage,
-    /// An alias enumeration past its bound (ADR-0139 D9).
+    /// An alias enumeration past its bound (ADR-0223 D9).
     Over,
-    /// The participating set's sweep (ADR-0139 D12).
+    /// The participating set's sweep (ADR-0223 D12).
     Sweep,
-    /// A lost bracket (ADR-0139 A1.1), which closes the index too.
+    /// A lost bracket (ADR-0223 D13), which closes the index too.
     Loss,
 }
 
@@ -116,7 +116,7 @@ pub(crate) enum WalkEnd {
 }
 
 /// One attached index: the maintenance-facing copy of its registry entry
-/// (ADR-0139 D1) and this store's tree for it.
+/// (ADR-0223 D1) and this store's tree for it.
 pub(crate) struct AttachedIndex {
     id: IndexId,
     /// Moved by a `REBUILD`'s requeue alone (ADR-0216 D5).
@@ -126,7 +126,7 @@ pub(crate) struct AttachedIndex {
     tree: MarkedTree,
     state: AttachState,
     kept: Kept,
-    /// Closed by a lost bracket (ADR-0139 A1.1): cleared only where a walk
+    /// Closed by a lost bracket (ADR-0223 D13): cleared only where a walk
     /// begun after the loss ends, with the table's `lost` bit. Volatile.
     lost_rebuild: bool,
     /// The rebuild the loss asks for; the rebuild's apply clears it.
@@ -240,7 +240,7 @@ impl AttachTable {
         issuer: &mut InstanceIssuer,
         trees: &CellTrees,
     ) {
-        debug_assert!(self.find(id).is_none(), "attach install is once per id (ADR-0139 D1)");
+        debug_assert!(self.find(id).is_none(), "attach install is once per id (ADR-0223 D1)");
         let marks = self.marks.get_or_insert_with(|| Rc::new(StoreMarks::new(trees)));
         let tree = IndexTree::new(key_type, issuer.mint());
         self.entries.push(AttachedIndex {

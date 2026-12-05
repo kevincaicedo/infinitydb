@@ -263,7 +263,7 @@ mod imp {
     /// Whether a bracket that meets this closed index waits on a walk that
     /// runs by itself: the veto is down only once the rebuild's apply queued
     /// it. Up, the walk is parked, or the rebuild is asked with no program yet
-    /// to run it (ADR-0139 A1.4).
+    /// to run it (ADR-0223 D13).
     fn window_refusal(entry: &AttachedIndex) -> IdxMaintRefusal {
         if entry.state().is_vetoed() {
             IdxMaintRefusal::RebuildWindowStopped
@@ -1097,7 +1097,7 @@ mod imp {
         }
 
         /// Voids the prune: returns the mask that was set; the unmasked
-        /// measured indexes join `participating` (ADR-0139 D12 — the
+        /// measured indexes join `participating` (ADR-0223 D12 — the
         /// commit-half is about to evaluate them).
         fn clear_prune_mask(&mut self) -> u64 {
             let mask = core::mem::take(&mut self.scratch.prune_mask);
@@ -1265,7 +1265,7 @@ mod imp {
         }
 
         /// Stops every index of `plan`: the replay-refusal backstop
-        /// (recovery cannot refuse a record) and a hook's `Over` (ADR-0139
+        /// (recovery cannot refuse a record) and a hook's `Over` (ADR-0223
         /// D9), whose dying document may hold keys in any of them.
         fn stop_plan(&mut self, half: Half, cause: StopCause) {
             let mut plan = self.table.plan(half);
@@ -1573,7 +1573,7 @@ mod imp {
             self.scratch.open = true;
         }
 
-        /// The sweep (ADR-0139 D12): every participating index stops, the
+        /// The sweep (ADR-0223 D12): every participating index stops, the
         /// blast radius of a bracket-level trip. The document mutation
         /// stands; serving refuses until rebuild.
         fn sweep(&mut self) {
