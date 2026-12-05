@@ -157,7 +157,7 @@ impl CellStore {
     pub fn new(cfg: StoreConfig, issuer: &mut InstanceIssuer) -> CellStore {
         let evict = EvictState { rng: cfg.evict_seed, ..EvictState::default() };
         CellStore {
-            arena: HeldArena::new(cfg.arena),
+            arena: HeldArena::new(cfg.arena, ArenaKind::Record),
             // Cursor 0: the first tick fast-forwards to `now` (empty wheel).
             index: RecordIndex::new(
                 cfg.initial_keys.max(64),
@@ -752,11 +752,9 @@ impl StoreMut<'_> {
             // A record a reader holds is never rewritten in place: its
             // replacement is a fresh allocation and it is retired Held.
             Some((addr, old_len)) => match self.answer_record(addr) {
-                Answer::Unheld(unheld)
-                    if self.store.arena.resize(addr, old_len, new_len, &unheld) =>
-                {
+                Answer::Unheld(unheld) if self.store.arena.resize(&unheld, old_len, new_len) => {
                     self.overwrite_hook(hash, addr, spec.kind);
-                    spec.write(self.store.arena.bytes_mut(addr, new_len, &unheld));
+                    spec.write(self.store.arena.bytes_mut(&unheld, new_len));
                     addr
                 }
                 // Unheld without room in place, or Held: a fresh copy.

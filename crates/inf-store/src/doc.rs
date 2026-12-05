@@ -28,7 +28,7 @@
 use crate::store::StoreMut;
 use crate::store::Unheld;
 #[cfg(feature = "doc")]
-use crate::store::{Answer, HeldArena};
+use crate::store::{Answer, ArenaKind, HeldArena};
 #[cfg(feature = "doc")]
 use inf_alloc::{Arena, ArenaAddr};
 #[cfg(feature = "doc")]
@@ -299,6 +299,18 @@ fn decode_tree_handle(value: &[u8]) -> (DocRef, DocMemReport, u32) {
     (root, DocMemReport { node_bytes, slack_bytes }, frozen_len)
 }
 
+/// The arena and key address of a stored document's body, what a hold on
+/// the document names (ADR-0212 D9): the record itself for an inline body,
+/// its handle's blob for a tape, its handle's root for a tree.
+#[cfg(feature = "doc")]
+pub(crate) fn body_key(record: ArenaAddr, view: RecordView<'_>) -> (ArenaKind, u64) {
+    match view.value()[0] {
+        FORM_INLINE => (ArenaKind::Record, record.to_raw()),
+        FORM_TAPE => (ArenaKind::Doc, decode_tape_handle(view.value()).0.to_raw()),
+        _ => (ArenaKind::Doc, decode_tree_handle(view.value()).0.to_raw()),
+    }
+}
+
 /// Interned key-table region length of stored idoc bytes (0 when plain).
 #[cfg(all(feature = "doc", feature = "doc-intern-keys"))]
 pub(crate) fn dict_len_of(idoc: &[u8]) -> u32 {
@@ -358,7 +370,7 @@ impl DocStore {
         let value_off = view.value_offset();
         match view.value()[0] {
             FORM_INLINE => {
-                let record = arena.bytes_mut(addr, len, unheld);
+                let record = arena.bytes_mut(unheld, len);
                 patch_scalar_in_place(
                     &mut record[value_off + VALUE_PREFIX_LEN..],
                     program,
@@ -367,9 +379,9 @@ impl DocStore {
                 )
             }
             FORM_TAPE => {
-                let (doc_addr, doc_len) = decode_tape_handle(view.value());
+                let (_, doc_len) = decode_tape_handle(view.value());
                 patch_scalar_in_place(
-                    self.arena.bytes_mut(doc_addr, doc_len as usize, unheld),
+                    self.arena.bytes_mut(unheld, doc_len as usize),
                     program,
                     op,
                     admit,
@@ -378,16 +390,16 @@ impl DocStore {
             FORM_TREE => {
                 let cadence = cadence_of(view.value());
                 let lineage = lineage_of(view.value());
-                let (root, before, frozen_len) = decode_tree_handle(view.value());
-                let mut doc = ArenaDoc::from_parts(root, before);
-                let verdict = doc.patch_scalar(self.arena.lend(unheld), program, op, admit)?;
+                let (_, before, frozen_len) = decode_tree_handle(view.value());
+                let (mut doc, tree_arena) = self.arena.lend_tree(unheld, before);
+                let verdict = doc.patch_scalar(tree_arena, program, op, admit)?;
                 if matches!(verdict, ScalarPatch::Number(_) | ScalarPatch::Toggled(_)) {
                     let after = doc.report();
                     shift(&mut self.domain.arena_bytes, before.node_bytes, after.node_bytes);
                     shift(&mut self.domain.slack_bytes, before.slack_bytes, after.slack_bytes);
                     let handle =
                         encode_tree_handle(doc.root_ref(), after, frozen_len, cadence, lineage);
-                    let record = arena.bytes_mut(addr, len, unheld);
+                    let record = arena.doc_shell_mut(addr, len, unheld);
                     record[value_off..value_off + 35].copy_from_slice(&handle);
                 }
                 Ok(verdict)
@@ -398,7 +410,7 @@ impl DocStore {
 
     pub fn new(cfg: &StoreConfig) -> DocStore {
         DocStore {
-            arena: HeldArena::new(cfg.doc_arena),
+            arena: HeldArena::new(cfg.doc_arena, ArenaKind::Doc),
             domain: DocDomain::default(),
             scratch: Vec::new(),
             freeze: FreezeScratch::default(),
@@ -486,12 +498,14 @@ impl DocStore {
             }
             DocPayload::Blob { addr, len } => {
                 let dict_len = dict_len_of(self.arena.bytes(addr, len as usize));
-                self.arena.free(addr, len as usize, unheld);
+                self.arena.free(unheld, len as usize);
                 shift(&mut self.domain.tape_bytes, len as usize, 0);
                 shift(&mut self.domain.intern_bytes, dict_len as usize, 0);
             }
             DocPayload::Tree { root, mem } => {
-                ArenaDoc::from_parts(root, mem).free(self.arena.lend(&unheld));
+                let (tree, arena) = self.arena.lend_tree(&unheld, mem);
+                debug_assert!(tree.root_ref() == root, "the answer names another tree");
+                tree.free(arena);
                 shift(&mut self.domain.arena_bytes, mem.node_bytes, 0);
                 shift(&mut self.domain.slack_bytes, mem.slack_bytes, 0);
             }
@@ -917,11 +931,8 @@ impl StoreMut<'_> {
         }
         // A document a reader holds is never patched in place: the general
         // path writes a fresh one and retires this one Held.
-        let answer = match view.value()[0] {
-            FORM_INLINE => self.answer_record(addr),
-            FORM_TAPE => self.answer_doc(decode_tape_handle(view.value()).0.to_raw()),
-            _ => self.answer_doc(decode_tree_handle(view.value()).0.to_raw()),
-        };
+        let (arena, body) = body_key(addr, view);
+        let answer = self.cell().holds().answer(self.store_key().version(arena, body));
         let Answer::Unheld(unheld) = answer else {
             return Ok(Some(ScalarPatch::Unsupported(inf_doc::Unapplied::held())));
         };
@@ -949,7 +960,7 @@ impl StoreMut<'_> {
         match admitted {
             Some(Ok(InPlaceAdmit::Open(admit))) => {
                 debug_assert!(matches!(verdict, ScalarPatch::Number(_) | ScalarPatch::Toggled(_)));
-                bump_version_in_place(self.store.arena.bytes_mut(addr, len, &unheld));
+                bump_version_in_place(self.store.arena.doc_shell_mut(addr, len, &unheld));
                 // The in-place lane's publishing write (ADR-0223 D5, step 5).
                 self.store.idx.publish(admit);
                 self.store.stats.json_scalar_patches_in_place += 1;
@@ -1275,8 +1286,8 @@ impl StoreMut<'_> {
         let Answer::Unheld(unheld) = self.answer_doc(root.to_raw()) else {
             return Err(OpError::WrongType);
         };
-        let mut adoc = ArenaDoc::from_parts(root, before);
-        let outcome = edit(&mut adoc, self.store.docs.arena.lend(&unheld));
+        let (mut adoc, tree_arena) = self.store.docs.arena.lend_tree(&unheld, before);
+        let outcome = edit(&mut adoc, tree_arena);
         let after = adoc.report();
         // Physical accounting reconciles in both outcomes — the tree may
         // have grown before a failure; logical atomicity is S16's plan
@@ -1291,7 +1302,7 @@ impl StoreMut<'_> {
             frozen_len_before
         };
         let handle = encode_tree_handle(adoc.root_ref(), after, frozen_len, cadence, lineage);
-        let record = self.store.arena.bytes_mut(addr, len, &unheld);
+        let record = self.store.arena.doc_shell_mut(addr, len, &unheld);
         record[value_off..value_off + 35].copy_from_slice(&handle);
         match outcome {
             Ok(value) => {
@@ -1420,8 +1431,7 @@ impl StoreMut<'_> {
                     let old_blob_len = blob_len as usize;
                     let old_dict_len =
                         dict_len_of(self.store.docs.arena.bytes(blob_addr, old_blob_len));
-                    if self.store.docs.arena.resize(blob_addr, old_blob_len, stored.len(), &unheld)
-                    {
+                    if self.store.docs.arena.resize(&unheld, old_blob_len, stored.len()) {
                         let handle =
                             encode_tape_handle(blob_addr, stored.len() as u32, cadence, lineage);
                         let kind = WriteKind::JsonDoc(admit);
@@ -1431,7 +1441,7 @@ impl StoreMut<'_> {
                                 self.store
                                     .docs
                                     .arena
-                                    .bytes_mut(blob_addr, stored.len(), &unheld)
+                                    .bytes_mut(&unheld, stored.len())
                                     .copy_from_slice(stored);
                                 shift(
                                     &mut self.store.docs.domain.tape_bytes,
@@ -1448,10 +1458,9 @@ impl StoreMut<'_> {
                             }
                             Err(e) => {
                                 let restored = self.store.docs.arena.resize(
-                                    blob_addr,
+                                    &unheld,
                                     stored.len(),
                                     old_blob_len,
-                                    &unheld,
                                 );
                                 debug_assert!(restored, "same-class blob resize is reversible");
                                 Err(e)

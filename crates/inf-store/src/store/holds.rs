@@ -109,6 +109,15 @@ pub struct Unheld {
     key: VersionKey,
 }
 
+impl Unheld {
+    /// The address of the version the proof names, a record or a tape's
+    /// blob: an in-place write takes its address from the proof, so it
+    /// cannot reach bytes the table was not asked about.
+    fn addr(&self) -> ArenaAddr {
+        ArenaAddr::from_raw(self.key.addr).expect("a record's or a blob's key is its address")
+    }
+}
+
 /// A reader holds the version: the table's entry for it.
 #[derive(Debug)]
 pub struct HeldMark {
@@ -140,6 +149,9 @@ pub(crate) struct Retained {
 /// unlinked ([`CellLend::reset_store`], [`CellLend::drop_store`]).
 pub struct HeldArena {
     arena: Arena,
+    /// Which of its store's arenas this is: a proof for a version of the
+    /// other one names no bytes here.
+    kind: ArenaKind,
     retained: Retained,
 }
 
@@ -161,8 +173,13 @@ impl Drop for HeldArena {
 }
 
 impl HeldArena {
-    pub(crate) fn new(cfg: ArenaConfig) -> HeldArena {
-        HeldArena { arena: Arena::new(cfg), retained: Retained::default() }
+    pub(crate) fn new(cfg: ArenaConfig, kind: ArenaKind) -> HeldArena {
+        HeldArena { arena: Arena::new(cfg), kind, retained: Retained::default() }
+    }
+
+    /// The proof names a version of this arena.
+    fn own(&self, unheld: &Unheld) {
+        debug_assert_eq!(unheld.key.arena, self.kind, "the answer names the other arena's version");
     }
 
     /// What this arena keeps for retired versions.
@@ -185,23 +202,53 @@ impl HeldArena {
         &mut self.arena.bytes_mut(addr, len)[value_off..end]
     }
 
-    /// Resizes an allocation in place (`Arena::resize_in_place`) for a
-    /// rewrite no reader can see.
-    pub(crate) fn resize(&mut self, addr: ArenaAddr, old: usize, new: usize, _: &Unheld) -> bool {
-        self.arena.resize_in_place(addr, old, new)
+    /// Resizes the allocation the proof names in place
+    /// (`Arena::resize_in_place`), for a rewrite no reader can see.
+    pub(crate) fn resize(&mut self, unheld: &Unheld, old: usize, new: usize) -> bool {
+        self.own(unheld);
+        self.arena.resize_in_place(unheld.addr(), old, new)
     }
 
-    /// The bytes of a version no reader holds, or of the record that is
-    /// its shell, to rewrite in place.
-    pub(crate) fn bytes_mut(&mut self, addr: ArenaAddr, len: usize, _: &Unheld) -> &mut [u8] {
+    /// The bytes of the version the proof names, to rewrite in place.
+    pub(crate) fn bytes_mut(&mut self, unheld: &Unheld, len: usize) -> &mut [u8] {
+        self.own(unheld);
+        self.arena.bytes_mut(unheld.addr(), len)
+    }
+
+    /// A stored document record, whose body the proof names (the record
+    /// itself for an inline body, its handle's blob or tree otherwise), to
+    /// rewrite its handle or bump its version in place.
+    #[cfg(feature = "doc")]
+    pub(crate) fn doc_shell_mut(
+        &mut self,
+        addr: ArenaAddr,
+        len: usize,
+        body: &Unheld,
+    ) -> &mut [u8] {
+        debug_assert_eq!(
+            self.kind,
+            ArenaKind::Record,
+            "a document's record is in the record arena"
+        );
+        debug_assert_eq!(
+            crate::doc::body_key(addr, crate::record::RecordView::new(self.arena.bytes(addr, len))),
+            (body.key.arena, body.key.addr),
+            "the answer names another document's body",
+        );
         self.arena.bytes_mut(addr, len)
     }
 
-    /// The arena, for a document tree's in-place edit or free of the
-    /// version the proof names.
+    /// The tree the proof names, with this arena, for its in-place edit or
+    /// its free: its root is the proof's.
     #[cfg(feature = "doc")]
-    pub(crate) fn lend(&mut self, _: &Unheld) -> &mut Arena {
-        &mut self.arena
+    pub(crate) fn lend_tree(
+        &mut self,
+        unheld: &Unheld,
+        mem: inf_doc::DocMemReport,
+    ) -> (inf_doc::ArenaDoc, &mut Arena) {
+        self.own(unheld);
+        let root = inf_doc::DocRef::from_raw(unheld.key.addr).expect("a tree's key is its root");
+        (inf_doc::ArenaDoc::from_parts(root, mem), &mut self.arena)
     }
 
     /// The arena, for a body this step builds and has not published: it
@@ -210,10 +257,10 @@ impl HeldArena {
         build(&mut self.arena)
     }
 
-    /// Frees the allocation of a version no reader holds.
-    pub(crate) fn free(&mut self, addr: ArenaAddr, len: usize, unheld: Unheld) {
-        debug_assert_eq!(unheld.key.addr, addr.to_raw(), "the answer names another version");
-        self.arena.free(addr, len);
+    /// Frees the allocation of the version the proof names.
+    pub(crate) fn free(&mut self, unheld: Unheld, len: usize) {
+        self.own(&unheld);
+        self.arena.free(unheld.addr(), len);
     }
 
     /// The retained free of a record extent: the field and its retained
@@ -471,7 +518,14 @@ impl CellLend<'_> {
         answer: Answer,
     ) {
         match answer {
-            Answer::Unheld(unheld) => records.free(addr, len, unheld),
+            Answer::Unheld(unheld) => {
+                debug_assert_eq!(
+                    unheld.key.addr,
+                    addr.to_raw(),
+                    "the answer names another version"
+                );
+                records.free(unheld, len);
+            }
             Answer::Held(mark) => {
                 records.retained.live_bytes += len as u64;
                 records.retained.allocs += 1;
@@ -566,7 +620,7 @@ impl CellLend<'_> {
     /// its arenas replaced whole under a new instance (ADR-0212 A1.3).
     pub(crate) fn reset_store(&mut self, store: &mut CellStore) {
         self.unlink_store(store);
-        store.arena = HeldArena::new(store.cfg.arena);
+        store.arena = HeldArena::new(store.cfg.arena, ArenaKind::Record);
         store.docs.reset(&store.cfg);
     }
 
@@ -976,6 +1030,72 @@ mod tests {
         store.lend.holds.holds_live = 1;
         store.lend.holds.return_hold(hold);
         assert_eq!(store.lend.holds.holds_live(), 0);
+    }
+
+    /// An in-place write takes its address from the hold table's answer,
+    /// so a proof reaches only the version it names: one for a version of
+    /// the document arena writes nothing in the record arena.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "the answer names the other arena's version")]
+    fn a_proof_for_the_other_arena_writes_nothing_here() {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        let store = ks.db_mut(0);
+        let key = store.store_key().version(ArenaKind::Doc, 64);
+        let Answer::Unheld(unheld) = store.lend.holds.answer(key) else { panic!("no hold") };
+        let _ = store.store.arena.bytes_mut(&unheld, 8);
+    }
+
+    /// Two stored tapes, `a` and `b`: the record of `written` takes a
+    /// version bump in place with the answer for `b`'s blob.
+    #[cfg(feature = "doc")]
+    fn doc_shell(written: &[u8]) {
+        use crate::JsonSetOptions;
+        use crate::doc::{DocPayload, payload_of};
+        use inf_doc::{CanonicalDoc, JsonParser};
+        use inf_foundation::time::Nanos;
+
+        const NOW: Nanos = Nanos(1);
+        let cfg = StoreConfig { doc_morph_bytes_min: 32 * 1024, ..StoreConfig::default() };
+        let mut ks = Keyspace::new(cfg);
+        let mut store = ks.db_mut(0);
+        let mut parser = JsonParser::new();
+        for key in [b"a".as_slice(), b"b"] {
+            let pad = format!(r#"{{"pad":"{}"}}"#, "x".repeat(20_000));
+            let idoc = parser.parse(pad.as_bytes()).expect("doc");
+            let receipt = CanonicalDoc::validate(&idoc).expect("canonical");
+            store.json_set(key, &receipt, JsonSetOptions::default(), NOW).expect("json set");
+        }
+        let a = store.resolve(b"a", NOW).expect("a");
+        let b = store.resolve(b"b", NOW).expect("b");
+        let DocPayload::Blob { addr: blob, .. } = payload_of(&store.store.arena, b.0, b.1) else {
+            panic!("b is a tape");
+        };
+        let key = store.store_key().version(ArenaKind::Doc, blob.to_raw());
+        let Answer::Unheld(unheld) = store.lend.holds.answer(key) else { panic!("no hold") };
+        let (addr, len) = if written == b"b" { b } else { a };
+        let version = crate::record::RecordView::new(store.store.arena.bytes(addr, len)).version();
+        let record = store.store.arena.doc_shell_mut(addr, len, &unheld);
+        crate::record::bump_version_in_place(record);
+        let after = crate::record::RecordView::new(store.store.arena.bytes(addr, len)).version();
+        assert_eq!(after, version + 1, "the version lands in the record the proof's body names");
+    }
+
+    /// A document's record is written in place (its handle, its version)
+    /// with the answer for its own body.
+    #[cfg(feature = "doc")]
+    #[test]
+    fn a_document_record_is_written_with_its_own_bodys_proof() {
+        doc_shell(b"b");
+    }
+
+    /// A proof for another document's body writes no record: the record's
+    /// handle names the body the proof must name.
+    #[cfg(all(feature = "doc", debug_assertions))]
+    #[test]
+    #[should_panic(expected = "the answer names another document's body")]
+    fn a_document_record_refuses_another_bodys_proof() {
+        doc_shell(b"a");
     }
 
     /// A held retirement lowers its store's report as an inline free would,
