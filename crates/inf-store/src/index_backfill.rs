@@ -81,7 +81,8 @@ pub struct BackfillTickStats {
     pub steps: u32,
     /// Jobs whose walk completed this tick (cell state now `Ready`).
     pub completed: u32,
-    /// Jobs parked degraded this tick (ADR-0216 D18 — typed, counted).
+    /// Walks parked this tick, by a stop's cause or a stop mark (ADR-0223
+    /// table 2).
     pub parked: u32,
     /// Jobs still owed a walk after the tick: walking, or queued for their
     /// store's turn (ADR-0223 D16).
@@ -96,8 +97,9 @@ pub enum BackfillPhase {
     Queued,
     /// Slices are consuming the walk.
     Walking,
-    /// Degraded mid-build — no slices, no convergence, no publication;
-    /// rebuild resets (ADR-0216 D7, D18).
+    /// Its walk parked by a stop's cause or a stop mark, or its converged
+    /// or loaded copy vetoed (ADR-0223 table 2): no slices, no convergence,
+    /// nothing served, until a rebuild or a restart queues it again.
     Parked,
     /// This cell completed and reported ready; the row retires when the
     /// catalog flips `ready` (the fleet caught up).
@@ -247,8 +249,9 @@ impl CellStore {
     /// removals always find their entries), evaluating each live
     /// document through the attach block's idempotent insert. Returns
     /// the next cursor and the slice outcome; `done` means the cursor
-    /// wrapped (walk complete), `tripped` means the index degraded
-    /// (ADR-0216 D18) and the caller parks the build.
+    /// wrapped (walk complete), `tripped` means the walking index parked
+    /// mid-slice, stopped by its own measure, a shortage or a reap's hook,
+    /// so its walk never ends (ADR-0223 table 2).
     ///
     /// Any partial (non-`done`, non-`tripped`) return has visited at
     /// least one home group — the tick's budget loop terminates on that
@@ -328,16 +331,16 @@ impl CellStore {
 
 impl Keyspace {
     /// One budgeted backfill MAINTAIN tick (ADR-0216 D16): sync jobs from
-    /// the registry (create / rebuild-reset / drop / park), then spend
-    /// the budget on walking jobs, rotating at tick end so no job
+    /// the registry (create / rebuild-reset / drop), then spend the
+    /// budget on walking jobs, rotating at tick end so no job
     /// starves. **Serving cells only** — callers must not tick while
     /// boot replay runs (replay maintains nothing by default, ADR-0076
     /// D7, so a walk over a half-replayed store would go stale
     /// silently; the plane gates on recovery completion).
     ///
-    /// Completion (ADR-0216 D7): store materialized → converged flag
-    /// armed → cell machine `Ready` — publication to the `IndexBoard`
-    /// is the plane's half (it owns the cell id and the board).
+    /// Completion (ADR-0216 D7): store materialized → the walk ends, its
+    /// entry `Converged` → cell machine `Ready` — publication to the
+    /// `IndexBoard` is the plane's half (it owns the cell id and the board).
     pub fn idx_backfill_tick(&mut self, now: Nanos, budget: BackfillBudget) -> BackfillTickStats {
         let mut stats = BackfillTickStats::default();
         self.idx_backfill_sync(&mut stats);

@@ -2267,11 +2267,11 @@ mod imp {
     }
 
     /// The insert half of [`CellIndexes::backfill_insert_doc`]; `Err` ⇒
-    /// the caller degrades the index. A pre-declaration document whose
-    /// matches exceed the cap cannot be indexed whole, and a corpus that
-    /// outgrew the tree's structural limits (or the planted trip) cannot
-    /// be indexed at all: degrade rather than serve a partial projection
-    /// (the death-hook rule, ADR-0216 D18).
+    /// the walking index parks by that cause. A pre-declaration document
+    /// whose matches exceed the cap cannot be indexed whole, and a corpus
+    /// that outgrew the tree's structural limits (or the planted trip)
+    /// cannot be indexed at all: park rather than serve a partial
+    /// projection (ADR-0223 table 2).
     fn backfill_insert_keys(
         index: &mut Measured<'_>,
         scratch: &mut MaintScratch,
@@ -2314,7 +2314,7 @@ mod imp {
             }
             previous = Some(e);
             // Past the reservation, only a defect or a plant: the fallback's
-            // refusal degrades the index at the caller.
+            // refusal parks the walking index, a shortage.
             if index.tree_mut().insert(key_of(e), pk_ref).map_err(|_| ())? {
                 fresh += 1;
             }
