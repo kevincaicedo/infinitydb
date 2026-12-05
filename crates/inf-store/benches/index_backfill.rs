@@ -58,7 +58,10 @@ fn quantile(sorted: &[u64], q: f64) -> u64 {
 
 fn main() {
     let ns = NsId(0);
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let now = Nanos(1_000_000_000);
 
     // ---- corpus (no index exists yet — the population the walk covers)

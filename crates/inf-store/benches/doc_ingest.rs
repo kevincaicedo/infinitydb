@@ -36,7 +36,10 @@ fn bench_doc_ingest(c: &mut Criterion) {
         b.iter(|| black_box(parser.parse(black_box(text.as_bytes()))).expect("parses"))
     });
     group.bench_function("store_set", |b| {
-        let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         let mut i = 0u64;
         b.iter(|| {
@@ -48,7 +51,10 @@ fn bench_doc_ingest(c: &mut Criterion) {
         })
     });
     group.bench_function("json_set_prebuilt", |b| {
-        let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         let mut i = 0u64;
         b.iter(|| {
@@ -58,7 +64,10 @@ fn bench_doc_ingest(c: &mut Criterion) {
         })
     });
     group.bench_function("parse_plus_json_set", |b| {
-        let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         let mut i = 0u64;
         b.iter(|| {
@@ -73,7 +82,10 @@ fn bench_doc_ingest(c: &mut Criterion) {
     // The S05-slice-2 reuse arm: one recycled parse buffer per cell — the
     // shape S11's command path will actually run.
     group.bench_function("parse_into_plus_json_set", |b| {
-        let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         let mut buf = Vec::new();
         let mut i = 0u64;

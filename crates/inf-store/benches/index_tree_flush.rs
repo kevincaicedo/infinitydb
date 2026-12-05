@@ -39,7 +39,10 @@ fn held_bytes() -> i128 {
 }
 
 fn indexed(entries: u64) -> Keyspace {
-    let mut keyspace = Keyspace::new(StoreConfig::default());
+    let mut keyspace = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     keyspace
         .idx_create(IndexSpec {
             id: INDEX,

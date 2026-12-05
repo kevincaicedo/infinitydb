@@ -534,7 +534,10 @@ mod tests {
         let census = CapCensus::new(inf_foundation::CellId(0)).0;
         for (site, _, empty) in SITES {
             for ns in [DB, CACHE] {
-                let mut ks = Keyspace::new(StoreConfig::default());
+                let mut ks = Keyspace::new(
+                    StoreConfig::default(),
+                    &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+                );
                 ks.ns_create(ns_spec(16, b"cache", NsMode::Memory), &census).expect("create");
                 declare(&mut ks, ns, ID);
                 for round in 0..3 {
@@ -560,7 +563,10 @@ mod tests {
     #[test]
     fn no_two_instances_of_a_cell_share_a_stamp() {
         let census = CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let tier = Some(crate::ns::TierSpec::for_budget(64 << 20));
         for spec in [
             ns_spec(16, b"cache", NsMode::Memory),

@@ -46,7 +46,10 @@ fn cfg() -> DurableConfig {
 
 fn keyspace() -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for (id, name) in [(FULL, &b"ledger"[..]), (EMPTY, &b"fresh"[..])] {
         ks.ns_create(
             NsSpec {

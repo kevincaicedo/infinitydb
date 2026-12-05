@@ -299,7 +299,10 @@ fn sealed_backlog(seal_steps: u32) -> Keyspace {
         page_bytes: PAGE as usize,
         life_origin: LogicalAddr::ZERO,
     };
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     assert!(ks.materialize_tiered(NsId(16), space, demote, 2048, &cell_census).is_ok());
     let table = ks.tiered_store_mut(NsId(16)).expect("materialized");
     let hasher = KeyHasher::default();
@@ -583,7 +586,10 @@ fn a_round_above_the_class_cap_issues_in_groups_of_at_most_the_cap() {
     const SLICE: u64 = 8 << 20;
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
     cell.create_ns(NsId(16), &TierSpec { maintain_slice_bytes: SLICE, ..spec() });
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     sealed_backlog_on(&mut ks, NsId(16), 16 << 20, SLICE);
     let mut admission = Recording { inner: plane_budget(reference_model(), 2), offers: Vec::new() };
     let cap = admission.inner.0.cap(IoClass::TierFlush);
@@ -626,7 +632,10 @@ fn a_second_namespace_is_granted_within_its_bound_beside_a_backlog() {
     let spec = TierSpec { maintain_slice_bytes: SLICE, ..spec() };
     cell.create_ns(NsId(16), &spec);
     cell.create_ns(NsId(17), &spec);
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     sealed_backlog_on(&mut ks, NsId(16), 16 << 20, 6 << 20);
     sealed_backlog_on(&mut ks, NsId(17), 1 << 20, 4 << 10);
     let model = DeviceModel {
@@ -684,7 +693,10 @@ fn a_cold_read_below_the_confirmable_length_fills_its_window_while_a_round_is_he
         NsId(16),
         &TierSpec { maintain_slice_bytes: SLICE, tier_io_mode: TierIoMode::Buffered, ..spec() },
     );
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let addrs = sealed_backlog_on(&mut ks, NsId(16), 1 << 20, 160 << 10);
     let mut admission = NoBudget;
     // Round 1: plan and writes, then barriers, each completed; the third
@@ -745,7 +757,10 @@ fn a_cold_read_below_the_confirmable_length_fills_its_window_while_a_round_is_he
 fn a_retry_group_is_offered_and_charged_like_any_group() {
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
     cell.create_ns(NsId(16), &TierSpec { maintain_slice_bytes: 64 << 10, ..spec() });
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     sealed_backlog_on(&mut ks, NsId(16), 1 << 20, 64 << 10);
     let mut admission = Recording { inner: plane_budget(reference_model(), 1), offers: Vec::new() };
     // The first group: the header, the 16-frame batch and the tail frame
@@ -859,7 +874,10 @@ fn compaction_fixture() -> (Standalone<SimDisk>, Keyspace) {
     let mut cell =
         TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), Rc::clone(&cell_census));
     let tier = TierSpec { maintain_slice_bytes: 6 << 10, ..spec() };
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for (at, ns) in [NsId(16), NsId(17)].into_iter().enumerate() {
         cell.create_ns(ns, &tier);
         let config = flush_config_of(&cell, ns, 4 << 10, 6 << 10);
@@ -988,7 +1006,10 @@ fn shadow_tickets_on(ks: &mut Keyspace, ns: NsId, tickets: u32) {
 fn one_shadow_pass(tickets: u32, room: u32) -> (usize, u64) {
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
     cell.create_ns(NsId(16), &spec());
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     shadow_tickets_on(&mut ks, NsId(16), tickets);
     let waits = Cell::new(0);
     let reads = cell.shadow_pass(&mut ks, &mut TaskRoom::new(room, &waits));
@@ -1016,7 +1037,10 @@ fn a_shadow_room_rotates_by_id() {
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
     cell.create_ns(NsId(16), &spec());
     cell.create_ns(NsId(17), &spec());
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     shadow_tickets_on(&mut ks, NsId(16), 3);
     shadow_tickets_on(&mut ks, NsId(17), 3);
     let waits = Cell::new(0);
@@ -1042,7 +1066,10 @@ fn a_refused_group_ends_the_pass_and_its_namespace_is_visited_first_next_turn() 
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
     cell.create_ns(NsId(16), &spec());
     cell.create_ns(NsId(17), &spec());
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     sealed_backlog_on(&mut ks, NsId(16), 4 << 20, 2 << 20);
     sealed_backlog_on(&mut ks, NsId(17), 4 << 20, 2 << 20);
     let (lane16, lane17) = (cell.nth(0).lane(), cell.nth(1).lane());
@@ -1080,7 +1107,10 @@ fn a_refused_group_ends_the_pass_and_its_namespace_is_visited_first_next_turn() 
 #[test]
 fn the_cell_plans_one_round_per_turn_in_id_order() {
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for id in [18, 16, 17] {
         cell.create_ns(NsId(id), &spec());
         sealed_backlog_on(&mut ks, NsId(id), 4 << 20, 1 << 20);
@@ -1135,7 +1165,10 @@ fn every_offer_fits_one_group_on_every_device_model() {
     for (row, model) in rows {
         let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
         cell.create_ns(NsId(16), &TierSpec { maintain_slice_bytes: 8 << 20, ..spec() });
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         sealed_backlog_on(&mut ks, NsId(16), 16 << 20, 8 << 20);
         let mut recorded = Recording { inner: NoBudget, offers: Vec::new() };
         let mut budgeted =
@@ -1284,7 +1317,10 @@ fn a_draining_round_holds_its_position_until_terminal() {
 fn a_retry_with_a_done_run_between_its_failed_writes_completes() {
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
     cell.create_ns(NsId(16), &TierSpec { maintain_slice_bytes: 64 << 20, ..spec() });
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     sealed_backlog_on(&mut ks, NsId(16), 128 << 20, 64 << 20);
     let mut admission = NoBudget;
     // Turn 1: the first group. Write 0 stays in flight; the rest land.
@@ -1359,7 +1395,10 @@ fn a_write_error_on_the_first_a_middle_and_the_last_group_is_a_charged_retry() {
         let row = format!("{pick:?} group");
         let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
         cell.create_ns(NsId(16), &TierSpec { maintain_slice_bytes: SLICE, ..spec() });
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         sealed_backlog_on(&mut ks, NsId(16), 16 << 20, SLICE);
         let mut admission =
             Recording { inner: plane_budget(reference_model(), 2), offers: Vec::new() };
@@ -1421,7 +1460,10 @@ fn a_dropped_namespace_drains_from_every_round_state() {
     for state in [State::Prepared, State::Writes, State::Barriers] {
         let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
         cell.create_ns(NsId(16), &TierSpec { maintain_slice_bytes: 8 << 20, ..spec() });
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         sealed_backlog_on(&mut ks, NsId(16), 16 << 20, 8 << 20);
         let in_flight = match state {
             State::Prepared => {
@@ -1457,7 +1499,10 @@ fn a_dropped_namespace_drains_from_every_round_state() {
             .count();
         assert_eq!(matches!(state, State::Barriers), unsent == 0, "{state:?}: unsent ops");
         // The drop: Retiring published, the owner Draining with its round.
-        let mut gone = Keyspace::new(StoreConfig::default());
+        let mut gone = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         cell.drop_ns(NsId(16));
         assert_eq!(cell.live_count(), 0, "{state:?}: dropped");
         assert_eq!(cell.draining(), (1, 1), "{state:?}: the round parks whole");
@@ -1496,7 +1541,10 @@ fn a_dropped_namespace_drains_from_every_round_state() {
 #[test]
 fn a_dropped_holder_releases_the_turn_to_the_namespace_after_the_one_served_last() {
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for (id, name) in [(16, &b"t16"[..]), (17, b"t17"), (18, b"t18")] {
         register_tiered(&mut ks, NsId(id), name, eight_mib_rounds());
         cell.create_ns(NsId(id), &eight_mib_rounds());
@@ -1533,7 +1581,10 @@ fn a_dropped_holder_releases_the_turn_to_the_namespace_after_the_one_served_last
 #[test]
 fn a_dropped_planned_last_passes_the_plan_to_the_first_id_above_it() {
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for (id, name) in [(16, &b"t16"[..]), (17, b"t17"), (18, b"t18")] {
         register_tiered(&mut ks, NsId(id), name, eight_mib_rounds());
         cell.create_ns(NsId(id), &eight_mib_rounds());
@@ -1590,7 +1641,10 @@ fn marks_fixture() -> (Standalone<MemFs>, Keyspace) {
         page_bytes: PAGE as usize,
         life_origin: LogicalAddr::ZERO,
     };
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     assert!(ks.materialize_tiered(NsId(16), space, demote, 64, &cell_census).is_ok());
     let mut cell =
         TierCell::standalone(MemFs::new(), 0, PathBuf::from("/shard-0"), Rc::clone(&cell_census));
@@ -1693,7 +1747,10 @@ fn a_round_over_a_coarse_cut_history_stays_within_the_op_bound() {
     let spec = TierSpec { tier_io_mode: TierIoMode::Buffered, ..TierSpec::for_budget(512 << 20) };
     spec.validate().expect("a valid namespace");
     cell.create_ns(NsId(16), &spec);
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let demote = spec.demotion_config();
     let space = AddressSpaceConfig {
         reserve_bytes: demote.ring_reserve_bytes().expect("validated geometry"),
@@ -1754,7 +1811,10 @@ fn sixty_five_drops_with_held_rounds_stay_within_sixty_four_lifetimes() {
     const LIFETIMES: u32 = 65;
     let tier = TierSpec { maintain_slice_bytes: 64 << 10, ..spec() };
     let mut cell = TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), census());
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut held = Vec::new();
     let mut refused = Vec::new();
     for at in 0..LIFETIMES {
@@ -1806,7 +1866,10 @@ fn flushed_namespace() -> (Standalone<SimDisk>, Keyspace, Vec<LogicalAddr>) {
     let tier =
         TierSpec { maintain_slice_bytes: 64 << 10, tier_io_mode: TierIoMode::Buffered, ..spec() };
     cell.create_ns(NsId(16), &tier);
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let addrs = sealed_backlog_on(&mut ks, NsId(16), 1 << 20, 64 << 10);
     for turn in 0..2 {
         let ops = pass(&mut cell, &mut ks, turn, &mut NoBudget);
@@ -1920,7 +1983,10 @@ fn retired_files(files: u32) -> (Standalone<SimDisk>, Keyspace, Vec<PathBuf>) {
         page_bytes: PAGE as usize,
         life_origin: LogicalAddr::ZERO,
     };
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     assert!(ks.materialize_tiered(NsId(16), space, demote, 64, &cell_census).is_ok());
     let mut cell =
         TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), Rc::clone(&cell_census));
@@ -2109,7 +2175,10 @@ fn same_numbered_retired_files(id: u32) -> (Standalone<SimDisk>, Keyspace, [Path
         page_bytes: PAGE as usize,
         life_origin: LogicalAddr::ZERO,
     };
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut cell =
         TierCell::standalone(SimDisk::new(), 0, PathBuf::from("/shard-0"), Rc::clone(&cell_census));
     for ns in [NsId(16), NsId(17)] {

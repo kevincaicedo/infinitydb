@@ -36,7 +36,10 @@ const ENTRIES: i64 = 600;
 /// `$.n[*]` as `I64` (a `Fixed8` tree) and `$.s[*]` as `Utf8` (a `VarKey`
 /// tree, whose suffixes draw heap blocks), on db 0, walked.
 fn fixture() -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for (id, path, key_type) in
         [(IDX_N, "$.n[*]", IndexKeyType::I64), (IDX_S, "$.s[*]", IndexKeyType::Utf8)]
     {

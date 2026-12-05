@@ -1071,10 +1071,10 @@ pub fn run_cold_storm_scenario(scenario: &ColdStormScenario) -> ColdStormReport 
         slice_bytes: 16 << 10,
     };
     let ring = demote.ring_reserve_bytes().expect("valid budget");
-    let mut ks = Keyspace::new(StoreConfig {
-        hasher: KeyHasher::from_seed(scenario.seed),
-        ..Default::default()
-    });
+    let mut ks = Keyspace::new(
+        StoreConfig { hasher: KeyHasher::from_seed(scenario.seed), ..Default::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     assert!(
         ks.materialize_tiered(
             NS,

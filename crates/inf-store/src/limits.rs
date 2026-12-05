@@ -3,7 +3,7 @@
 //! limit on everything"). Bounds older than this module still live
 //! beside their code; a new one lands here.
 
-use inf_foundation::bounded::{Cap, CapFill};
+use inf_foundation::bounded::{Cap, CapError, CapFill};
 
 /// The index-id counter's value once the last id, `u32::MAX - 1`, is
 /// declared (ADR-0216 D4): no id follows it for the data directory's life.
@@ -298,3 +298,44 @@ pub const REPLY_RETAINED_CHARGE_BYTES_MIN: u64 =
     (crate::record::MAX_VAL_LEN as u64).div_ceil(REPLY_RELEASES_PER_TURN as u64);
 
 const _: () = assert!(REPLY_RETAINED_CHARGE_BYTES_MIN == 16 * 1024);
+
+/// The most entries a cell's hold table is built with: its retained cap
+/// over the least charge, plus the one version a step is retiring, for a
+/// cap of at most 4 GiB (a `doc-max-reply-bytes` past it is refused when
+/// the cell is assembled). Owner: the cell's hold table.
+pub const REPLY_HOLD_ENTRIES_MAX: u32 = (1 << 18) + 1;
+
+const _: () = assert!(REPLY_RETAINED_BYTES_MAX < 4 << 30);
+const _: () = assert!(REPLY_HOLD_ENTRIES_MAX as u64 == (4 << 30) / 16_384 + 1);
+
+/// A cell's hold table's version entries, each named by its holds' handles
+/// (ADR-0212 D9 with A1): the cell's retained cap over the least charge,
+/// plus one, derived at assembly from the cap. Owner: the cell's hold
+/// table. Crossing: a held retirement takes no entry, so the cap rule
+/// keeps the Held and Queued ones within it; a capture past it is a
+/// fail-stop of the cell.
+pub const REPLY_HOLD_ENTRIES: Cap =
+    Cap::entries::<REPLY_HOLD_ENTRIES_MAX>("reply-hold-entries", CapFill::Serving);
+
+/// The hold table's listing, the versions a hold names that are still
+/// their key's, by exact key: as many as its entries. Owner and crossing:
+/// as `REPLY_HOLD_ENTRIES`.
+pub const REPLY_HOLD_LISTING: Cap =
+    Cap::entries::<REPLY_HOLD_ENTRIES_MAX>("reply-hold-listing", CapFill::Serving);
+
+/// The hold table's two caps for a cell whose retained cap is
+/// `retained_cap_bytes`: that cap over the least charge, plus one, entries
+/// each. `CapError::Layout` past `REPLY_HOLD_ENTRIES_MAX`.
+pub(crate) const fn reply_hold_caps(retained_cap_bytes: u64) -> Result<[Cap; 2], CapError> {
+    let versions = retained_cap_bytes / REPLY_RETAINED_CHARGE_BYTES_MIN + 1;
+    if versions > REPLY_HOLD_ENTRIES_MAX as u64 {
+        return Err(CapError::Layout);
+    }
+    // At most `REPLY_HOLD_ENTRIES_MAX` by the check above: exact.
+    let versions = versions as u32;
+    match (Cap::derived(&REPLY_HOLD_ENTRIES, versions), Cap::derived(&REPLY_HOLD_LISTING, versions))
+    {
+        (Ok(entries), Ok(listing)) => Ok([entries, listing]),
+        (Err(refused), _) | (_, Err(refused)) => Err(refused),
+    }
+}

@@ -58,7 +58,10 @@ impl Harness {
         let demote = DemotionConfig::for_budget(BUDGET, PAGE);
         let ring = demote.ring_reserve_bytes().expect("valid budget");
         assert_eq!(ring as u64, (BUDGET + PAGE).next_power_of_two(), "ADR-0052 D1 derivation");
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert!(
             ks.materialize_tiered(
                 NS,
@@ -239,7 +242,10 @@ fn pressure_response_routes_by_namespace_mode() {
     assert_eq!(h.ks.pressure_response(NS), EvictionPressure::Demote);
     assert_eq!(h.ks.pressure_response(OTHER_NS), EvictionPressure::Evict);
 
-    let mut cache_only = Keyspace::new(StoreConfig::default());
+    let mut cache_only = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let stats = cache_only.demote_tick();
     assert_eq!(stats.tables_active, 0, "no tiered tables — nothing executes");
     assert_eq!(stats.sealed_bytes + stats.released_bytes, 0);

@@ -171,11 +171,14 @@ fn threshold_rows(corpus: &[(String, Vec<u8>)]) {
              operations={operations} reps={reps}"
     );
     for threshold in thresholds {
-        let mut keyspace_store = inf_store::Keyspace::new(StoreConfig {
-            initial_keys: documents,
-            doc_inline_bytes_max: threshold,
-            ..StoreConfig::default()
-        });
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig {
+                initial_keys: documents,
+                doc_inline_bytes_max: threshold,
+                ..StoreConfig::default()
+            },
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         let receipts: Vec<CanonicalDoc<'_>> = corpus
             .iter()
@@ -218,13 +221,16 @@ fn prefetch_rows(gate: &[u8]) {
     let operations = env_usize("INF_DOC_PREFETCH_OPS", 1_000_000);
     let replicates = env_usize("INF_DOC_PREFETCH_REPS", 3);
     assert!((3..=5).contains(&replicates), "gate evidence requires 3..=5 replicates");
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig {
-        initial_keys: documents,
-        // Hold the 953-byte gate idoc externally even if the threshold
-        // decision changes: this row isolates the dependent tape-root miss.
-        doc_inline_bytes_max: 512,
-        ..StoreConfig::default()
-    });
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig {
+            initial_keys: documents,
+            // Hold the 953-byte gate idoc externally even if the threshold
+            // decision changes: this row isolates the dependent tape-root miss.
+            doc_inline_bytes_max: 512,
+            ..StoreConfig::default()
+        },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     println!(
         "prefetch corpus=gate-1KiB idoc_bytes={} documents={documents} operations={operations} \

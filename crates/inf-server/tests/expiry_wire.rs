@@ -35,7 +35,10 @@ fn info_field(info: &[u8], field: &str) -> u64 {
 
 #[test]
 fn pexpire_rewrites_on_one_key_keep_one_wheel_node() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut cx = ConnCx::try_default().expect("fixture cache allocation");
     assert_eq!(run(&mut ks, &mut cx, &[b"SET", b"k", b"v"]), b"+OK\r\n");
     for i in 0..REWRITES {

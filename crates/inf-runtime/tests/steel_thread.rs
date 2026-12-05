@@ -379,7 +379,10 @@ fn build_demoted_corpus(
     dir: &std::path::Path,
 ) -> (Rc<RefCell<Ctx>>, Corpus, TierWriter<StdSegmentFs>) {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     assert!(
         ks.materialize_tiered(
             NS,

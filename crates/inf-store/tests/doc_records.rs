@@ -26,7 +26,10 @@ fn now() -> Nanos {
 
 /// A keyspace whose database 0 is the store under test (ADR-0224 D3).
 fn store() -> inf_store::Keyspace {
-    inf_store::Keyspace::new(StoreConfig::default())
+    inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    )
 }
 
 /// ADR-0046: ingest tree residency is config-opt-in (the default is tape
@@ -37,7 +40,10 @@ fn tree_config() -> StoreConfig {
 }
 
 fn tree_store() -> inf_store::Keyspace {
-    inf_store::Keyspace::new(tree_config())
+    inf_store::Keyspace::new(
+        tree_config(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    )
 }
 
 /// A document whose idoc size lands in the requested placement tier:
@@ -293,7 +299,10 @@ fn same_width_scalar_lane_patches_every_storage_form_once() {
         StoreConfig { doc_morph_bytes_min: 0, ..Default::default() },
     ];
     for cfg in configs {
-        let mut keyspace_store = inf_store::Keyspace::new(cfg);
+        let mut keyspace_store = inf_store::Keyspace::new(
+            cfg,
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         set(&mut store, b"doc", &before);
         let verdict = store
@@ -322,7 +331,10 @@ fn scalar_lane_falls_back_before_width_change_or_error() {
     for cfg in
         [StoreConfig::default(), StoreConfig { doc_morph_bytes_min: 0, ..Default::default() }]
     {
-        let mut keyspace_store = inf_store::Keyspace::new(cfg);
+        let mut keyspace_store = inf_store::Keyspace::new(
+            cfg,
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         set(&mut store, b"doc", &idoc);
         let before_domain = store.doc_domain();
@@ -390,7 +402,10 @@ fn every_free_site_releases_the_payload() {
     let base = tree_config();
     // DEL, across all tiers.
     let mut issuer = InstanceIssuer::new();
-    let mut keyspace_s = inf_store::Keyspace::new(base);
+    let mut keyspace_s = inf_store::Keyspace::new(
+        base,
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut s = keyspace_s.db_mut(0);
     for (key, doc) in
         [(b"a".as_slice(), doc_of_size(100)), (b"b", doc_of_size(1024)), (b"c", tree_doc())]
@@ -527,7 +542,10 @@ fn rename_transfers_and_copy_deep_copies() {
 
 #[test]
 fn cross_db_copy_re_tiers_in_the_destination_store() {
-    let mut ks = Keyspace::new(tree_config());
+    let mut ks = Keyspace::new(
+        tree_config(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let doc = tree_doc();
     ks.db_mut(0)
         .json_set(
@@ -555,7 +573,10 @@ fn ingest_failure_aborts_leak_free_and_keeps_the_old_record() {
         doc_arena: ArenaConfig { chunk_size: 64 << 10, max_resident: Some(64 << 10) },
         ..StoreConfig::default()
     };
-    let mut keyspace_s = inf_store::Keyspace::new(cfg);
+    let mut keyspace_s = inf_store::Keyspace::new(
+        cfg,
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut s = keyspace_s.db_mut(0);
     let small = doc_of_size(600); // blob tier, fits the budget
     set(&mut s, b"k", &small);

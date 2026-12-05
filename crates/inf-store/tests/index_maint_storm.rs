@@ -71,7 +71,10 @@ const INDEXES: &[(u32, &str, IndexKeyType)] = &[
 ];
 
 fn fixture(ns: NsId) -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for &(id, path, key_type) in INDEXES {
         let program = compile(path.as_bytes()).expect("valid path").as_bytes().to_vec();
         ks.idx_create(IndexSpec {
@@ -92,7 +95,10 @@ fn fixture(ns: NsId) -> Keyspace {
 /// arm's host — defaults never log, L2).
 fn durable_fixture(ns: NsId) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(
         inf_store::NsSpec {
             id: ns,
@@ -650,7 +656,10 @@ fn static_prune_skips_disjoint_path_mutations() {
 #[test]
 fn attach_blocks_sync_at_materialization_and_seed() {
     let ns = NsId(5);
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let program = compile(b"$.price").expect("valid path").as_bytes().to_vec();
     ks.idx_create(IndexSpec {
         id: IndexId(1),

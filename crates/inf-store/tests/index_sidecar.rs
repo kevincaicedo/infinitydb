@@ -99,7 +99,8 @@ fn durable_keyspace() -> Keyspace {
 
 fn durable_keyspace_with(cfg: StoreConfig) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(cfg);
+    let mut ks =
+        Keyspace::new(cfg, &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0);
     ks.ns_create(
         NsSpec {
             id: NS,
@@ -399,7 +400,8 @@ fn rebooted_with(
     now: Nanos,
 ) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(cfg);
+    let mut ks =
+        Keyspace::new(cfg, &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0);
     let entries = source.idx_registry().iter().cloned().collect();
     let index = inf_store::IndexCatalog { next_id: 100, next_generation: 100, entries };
     ks.seed_catalog(&source.export_catalog(100).with_index(index), &census).expect("seed");

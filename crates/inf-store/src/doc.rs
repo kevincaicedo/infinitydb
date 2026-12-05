@@ -1606,7 +1606,10 @@ mod tests {
             inf_doc::model::Value::Obj(vec![("s".into(), inf_doc::model::Value::Str(text))]);
         let idoc = inf_doc::model::encode(&value).expect("under the format ceiling");
         assert_eq!(idoc.len(), over);
-        let mut keyspace_store = crate::Keyspace::new(StoreConfig::default());
+        let mut keyspace_store = crate::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         let meta = DocWriteMeta {
             lineage: DocLineage::FIRST,

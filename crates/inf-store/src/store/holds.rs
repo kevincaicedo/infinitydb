@@ -26,8 +26,13 @@
 //! counts it (ADR-0212 OD-13).
 
 use core::ops::Deref;
+use std::rc::Rc;
 
 use inf_alloc::{Arena, ArenaAddr, ArenaConfig};
+use inf_foundation::bounded::{
+    Admission, Built, Cap, CapCensus, CapError, CappedMap, CappedSlab, Lookup, LookupMut, MapBuilt,
+    MapRetired, Retiring, SlabReserved, SlotId, Taken, WrapWithProof,
+};
 use inf_log::NsId;
 
 use super::{CellStore, RecordIndex, StoreConfig, StoreStats};
@@ -36,6 +41,7 @@ use crate::evict::EvictState;
 use crate::instance::InstanceId;
 use crate::limits::{
     REPLY_RELEASES_PER_TURN, REPLY_RETAINED_BYTES_MAX, REPLY_RETAINED_CHARGE_BYTES_MIN,
+    reply_hold_caps,
 };
 
 /// The store a lend borrows (ADR-0224 D1), and a version's store in its
@@ -86,12 +92,16 @@ impl StoreKey {
     }
 }
 
-/// The table's order over versions.
-type KeyOrder = (Lent, InstanceId, ArenaKind, u64);
-
 impl VersionKey {
-    fn order(self) -> KeyOrder {
-        (self.store, self.instance, self.arena, self.addr)
+    /// The version's exact key in the table's listing: its instance, unique
+    /// in the cell, beside its arena's bit, then its address. Exact because
+    /// an instance stamp stays under 2^63 (`InstanceIssuer::mint`).
+    fn listing_key(self) -> (u64, u64) {
+        let arena = match self.arena {
+            ArenaKind::Record => 0,
+            ArenaKind::Doc => 1,
+        };
+        ((self.instance.get() << 1) | arena, self.addr)
     }
 }
 
@@ -127,7 +137,7 @@ impl Unheld {
 /// A reader holds the version: the table's entry for it.
 #[derive(Debug)]
 pub struct HeldMark {
-    entry: u32,
+    entry: EntryId,
 }
 
 /// Bytes a [`HeldArena`] keeps for retired versions, in its store
@@ -304,8 +314,17 @@ enum EntryState {
     Gone,
 }
 
-/// No entry: the end of a thread.
-const NIL: u32 = u32::MAX;
+/// A hold's and a thread's name for an entry: its slot's index, the
+/// generation its occupant took and the table's instance.
+type EntryId = SlotId<u32>;
+
+/// The entry table: a slot is taken back only when no hold names it, so a
+/// generation wraps with no holder of an old handle (`WrapWithProof`).
+type Entries = CappedSlab<Entry, u32, WrapWithProof>;
+
+/// The versions a hold names that are still their key's, by their exact
+/// listing key: `answer`'s probe.
+type Listing = CappedMap<(u64, u64), EntryId>;
 
 #[derive(Debug)]
 struct Entry {
@@ -324,10 +343,10 @@ struct Entry {
     capturer: HoldOwner,
     capturer_holds: u32,
     capturer_pull_ms: u64,
-    /// Neighbours in the Held order or the queue, the one its state
-    /// threads.
-    prev: u32,
-    next: u32,
+    /// Neighbours in the thread its state names: the live versions, the
+    /// Held order or the queue. A Gone entry is in none.
+    prev: Option<EntryId>,
+    next: Option<EntryId>,
 }
 
 impl Entry {
@@ -336,105 +355,97 @@ impl Entry {
     }
 }
 
-/// A slot of the entry table: a hold names its index and generation, so a
-/// handle to a vacated slot is stale. A slot is vacated only when no hold
-/// names it, so its generation wraps with no holder of an old handle.
-#[derive(Debug, Default)]
-struct Slot {
-    generation: u32,
-    entry: Option<Entry>,
+fn entry(entries: &Entries, at: EntryId) -> &Entry {
+    let found = match entries.get(at) {
+        Lookup::Live(it) => Some(it),
+        Lookup::Stale | Lookup::Vacant => None,
+    };
+    found.expect("a thread or a hold names a live entry")
 }
 
-fn entry(slots: &[Slot], at: u32) -> &Entry {
-    slots[at as usize].entry.as_ref().expect("a thread or a hold names a live entry")
+fn entry_mut(entries: &mut Entries, at: EntryId) -> &mut Entry {
+    let found = match entries.get_mut(at) {
+        LookupMut::Live(it) => Some(it),
+        LookupMut::Stale | LookupMut::Vacant => None,
+    };
+    found.expect("a thread or a hold names a live entry")
 }
 
-fn entry_mut(slots: &mut [Slot], at: u32) -> &mut Entry {
-    slots[at as usize].entry.as_mut().expect("a thread or a hold names a live entry")
-}
-
-/// An order threaded through the entries: the Held order, least fresh
-/// first, or the queue, oldest first. An entry is in at most one.
-#[derive(Clone, Copy, Debug)]
+/// An order threaded through the entries: the live versions, the Held
+/// order, least fresh first, or the queue, oldest first. An entry is in at
+/// most one, the one its state names.
+#[derive(Clone, Copy, Debug, Default)]
 struct Thread {
-    head: u32,
-    tail: u32,
+    head: Option<EntryId>,
+    tail: Option<EntryId>,
     len: u32,
 }
 
-impl Default for Thread {
-    fn default() -> Self {
-        Thread { head: NIL, tail: NIL, len: 0 }
-    }
-}
-
 impl Thread {
-    /// Threads `at` after `after` (`NIL`: at the head).
-    fn insert_after(&mut self, slots: &mut [Slot], after: u32, at: u32) {
-        let next = if after == NIL { self.head } else { entry(slots, after).next };
+    /// Threads `at` after `after` (`None`: at the head).
+    fn insert_after(&mut self, entries: &mut Entries, after: Option<EntryId>, at: EntryId) {
+        let next = match after {
+            None => self.head,
+            Some(after) => entry(entries, after).next,
+        };
         {
-            let it = entry_mut(slots, at);
-            debug_assert!(it.prev == NIL && it.next == NIL, "an entry is in one thread");
+            let it = entry_mut(entries, at);
+            debug_assert!(it.prev.is_none() && it.next.is_none(), "an entry is in one thread");
             it.prev = after;
             it.next = next;
         }
-        if after == NIL {
-            self.head = at;
-        } else {
-            entry_mut(slots, after).next = at;
+        match after {
+            None => self.head = Some(at),
+            Some(after) => entry_mut(entries, after).next = Some(at),
         }
-        if next == NIL {
-            self.tail = at;
-        } else {
-            entry_mut(slots, next).prev = at;
+        match next {
+            None => self.tail = Some(at),
+            Some(next) => entry_mut(entries, next).prev = Some(at),
         }
         self.len += 1;
     }
 
-    fn push_back(&mut self, slots: &mut [Slot], at: u32) {
-        self.insert_after(slots, self.tail, at);
+    fn push_back(&mut self, entries: &mut Entries, at: EntryId) {
+        self.insert_after(entries, self.tail, at);
     }
 
     /// Threads `at` by its (freshness, retirement) order: from the tail,
     /// since a stamp is the newest clock and a retirement the newest
     /// sequence.
-    fn insert_ordered(&mut self, slots: &mut [Slot], at: u32) {
-        let order = entry(slots, at).order();
+    fn insert_ordered(&mut self, entries: &mut Entries, at: EntryId) {
+        let order = entry(entries, at).order();
         let mut after = self.tail;
-        while after != NIL && entry(slots, after).order() > order {
-            after = entry(slots, after).prev;
+        while let Some(before) = after
+            && entry(entries, before).order() > order
+        {
+            after = entry(entries, before).prev;
         }
-        self.insert_after(slots, after, at);
+        self.insert_after(entries, after, at);
     }
 
-    fn unlink(&mut self, slots: &mut [Slot], at: u32) {
+    fn unlink(&mut self, entries: &mut Entries, at: EntryId) {
         let (prev, next) = {
-            let it = entry_mut(slots, at);
-            let ends = (it.prev, it.next);
-            it.prev = NIL;
-            it.next = NIL;
-            ends
+            let it = entry_mut(entries, at);
+            (it.prev.take(), it.next.take())
         };
-        if prev == NIL {
-            self.head = next;
-        } else {
-            entry_mut(slots, prev).next = next;
+        match prev {
+            None => self.head = next,
+            Some(prev) => entry_mut(entries, prev).next = next,
         }
-        if next == NIL {
-            self.tail = prev;
-        } else {
-            entry_mut(slots, next).prev = prev;
+        match next {
+            None => self.tail = prev,
+            Some(next) => entry_mut(entries, next).prev = prev,
         }
         self.len -= 1;
     }
 
     /// The first entry from the head that `keep` accepts.
-    fn first(&self, slots: &[Slot], keep: impl Fn(&Entry) -> bool) -> Option<u32> {
+    fn first(&self, entries: &Entries, keep: impl Fn(&Entry) -> bool) -> Option<EntryId> {
         let mut at = self.head;
-        while at != NIL {
-            let it = entry(slots, at);
+        while let Some(here) = at {
+            let it = entry(entries, here);
             if keep(it) {
-                return Some(at);
+                return Some(here);
             }
             at = it.next;
         }
@@ -452,8 +463,7 @@ pub struct HoldOwner(pub u64);
 /// hold returns once.
 #[derive(Debug, PartialEq, Eq)]
 pub struct HoldId {
-    entry: u32,
-    generation: u32,
+    entry: EntryId,
     owner: HoldOwner,
 }
 
@@ -487,22 +497,20 @@ pub struct TurnWork {
 }
 
 /// The cell's hold table (ADR-0212 D9 with A1), owned by the keyspace and
-/// lent with every store.
+/// lent with every store; its entry slab and listing are capped containers
+/// of the cell's census (ADR-0163 D2).
 ///
 /// A retained version is charged at least the least charge and the cap
 /// rule holds the account to its cap at every step's end, so the Held and
 /// Queued entries are at most the cap over the least charge, plus the one
-/// a step is retiring; a listed entry has a hold, so the rest are at most
-/// the holds open.
-#[derive(Debug)]
+/// a step is retiring: the table's entries. A retirement takes no entry (a
+/// Live one becomes Held in its slot); only a capture takes one.
 pub struct CellHolds {
     /// Read holds open in the cell: zero is `answer`'s fast path.
     holds_live: u32,
-    slots: Vec<Slot>,
-    vacant: Vec<u32>,
-    /// The versions a hold names that are still their key's, in key order:
-    /// `answer`'s probe.
-    listed: Vec<(KeyOrder, u32)>,
+    entries: Entries,
+    listed: Listing,
+    live: Thread,
     held: Thread,
     queue: Thread,
     /// The retained account, bytes charged (ADR-0212 A1.1), and its cap,
@@ -516,24 +524,56 @@ pub struct CellHolds {
     last_retirement: StepWork,
 }
 
+impl core::fmt::Debug for CellHolds {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CellHolds")
+            .field("holds_live", &self.holds_live)
+            .field("entries", &self.entries.len())
+            .field("listed", &self.listed.len())
+            .field("live", &self.live.len)
+            .field("held", &self.held.len)
+            .field("queued", &self.queue.len)
+            .field("retained_charge_bytes", &self.retained_charge_bytes)
+            .field("retained_cap_bytes", &self.retained_cap_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 impl CellHolds {
     /// An empty table whose cap is one maximum reply of `cfg`, and at least
-    /// 128 MiB (ADR-0212 D9).
-    pub(crate) fn new(cfg: &StoreConfig) -> CellHolds {
+    /// 128 MiB (ADR-0212 D9), its entry slab and listing on `census`, each
+    /// of the cap over the least charge, plus one, entries, built whole by
+    /// steps before it serves.
+    ///
+    /// # Errors
+    /// `CapError::Layout` for a cap whose entries pass
+    /// `REPLY_HOLD_ENTRIES`'s ceiling, `Alloc` for a refused step; what was
+    /// built retires by steps first.
+    pub(crate) fn new(cfg: &StoreConfig, census: &Rc<CapCensus>) -> Result<CellHolds, CapError> {
         let reply = u64::try_from(cfg.doc_max_reply_bytes).unwrap_or(u64::MAX);
-        CellHolds {
+        let retained_cap_bytes = REPLY_RETAINED_BYTES_MAX.max(reply);
+        let [entries_cap, listing_cap] = reply_hold_caps(retained_cap_bytes)?;
+        let entries = build_entries(entries_cap, census)?;
+        let listed = match build_listing(listing_cap, census) {
+            Ok(listed) => listed,
+            Err(refused) => {
+                retire_entries(entries);
+                return Err(refused);
+            }
+        };
+        Ok(CellHolds {
             holds_live: 0,
-            slots: Vec::new(),
-            vacant: Vec::new(),
-            listed: Vec::new(),
+            entries,
+            listed,
+            live: Thread::default(),
             held: Thread::default(),
             queue: Thread::default(),
             retained_charge_bytes: 0,
-            retained_cap_bytes: REPLY_RETAINED_BYTES_MAX.max(reply),
+            retained_cap_bytes,
             now_ms: 0,
             next_retire: 0,
             last_retirement: StepWork::default(),
-        }
+        })
     }
 
     /// The answer for a step about to free, move or edit `key`'s body:
@@ -549,9 +589,9 @@ impl CellHolds {
     }
 
     fn probe(&self, key: VersionKey) -> Answer {
-        match self.listed.binary_search_by_key(&key.order(), |(order, _)| *order) {
-            Ok(at) => Answer::Held(HeldMark { entry: self.listed[at].1 }),
-            Err(_) => Answer::Unheld(Unheld { key }),
+        match self.listed.get(key.listing_key()) {
+            Some(&entry) => Answer::Held(HeldMark { entry }),
+            None => Answer::Unheld(Unheld { key }),
         }
     }
 
@@ -580,6 +620,13 @@ impl CellHolds {
         (self.held.len, self.queue.len)
     }
 
+    /// The entries the table holds, and the most it may: its census row's
+    /// live count and cap.
+    #[must_use]
+    pub fn entries(&self) -> (u32, u32) {
+        (self.entries.len(), self.listed.entries_max())
+    }
+
     /// The last retiring step's work.
     #[must_use]
     pub fn last_retirement(&self) -> StepWork {
@@ -597,15 +644,11 @@ impl CellHolds {
     /// `last_pull_ms`.
     pub fn capture(&mut self, owner: HoldOwner, key: VersionKey, last_pull_ms: u64) -> HoldId {
         self.now_ms = self.now_ms.max(last_pull_ms);
-        let at = match self.listed.binary_search_by_key(&key.order(), |(order, _)| *order) {
-            Ok(found) => self.listed[found].1,
-            Err(found) => {
-                let at = self.occupy(key, owner);
-                self.listed.insert(found, (key.order(), at));
-                at
-            }
+        let at = match self.listed.get(key.listing_key()) {
+            Some(&found) => found,
+            None => self.occupy(key, owner),
         };
-        let it = entry_mut(&mut self.slots, at);
+        let it = entry_mut(&mut self.entries, at);
         debug_assert_eq!(it.state, EntryState::Live, "a capture names a live version");
         if it.capturer != owner {
             it.capturer = owner;
@@ -615,7 +658,7 @@ impl CellHolds {
         it.capturer_pull_ms = last_pull_ms;
         it.holds += 1;
         self.holds_live += 1;
-        HoldId { entry: at, generation: self.slots[at as usize].generation, owner }
+        HoldId { entry: at, owner }
     }
 
     /// A stream's own step (ADR-0212 A1.4): it reads every hold's entry,
@@ -625,20 +668,22 @@ impl CellHolds {
         self.now_ms = self.now_ms.max(now_ms);
         for hold in holds {
             debug_assert_eq!(hold.owner, owner, "a stream reads its own holds");
-            if self.slots[hold.entry as usize].generation != hold.generation
-                || entry(&self.slots, hold.entry).state == EntryState::Gone
-            {
+            let lost = match self.entries.get(hold.entry) {
+                Lookup::Live(it) => it.state == EntryState::Gone,
+                Lookup::Stale | Lookup::Vacant => true,
+            };
+            if lost {
                 return Pulled::Released;
             }
         }
         for hold in holds {
             let at = hold.entry;
-            let it = entry_mut(&mut self.slots, at);
+            let it = entry_mut(&mut self.entries, at);
             match it.state {
                 EntryState::Held => {
                     it.fresh_ms = now_ms;
-                    self.held.unlink(&mut self.slots, at);
-                    self.held.insert_ordered(&mut self.slots, at);
+                    self.held.unlink(&mut self.entries, at);
+                    self.held.insert_ordered(&mut self.entries, at);
                 }
                 EntryState::Live if it.capturer == owner => it.capturer_pull_ms = now_ms,
                 EntryState::Live | EntryState::Queued | EntryState::Gone => {}
@@ -650,19 +695,18 @@ impl CellHolds {
     /// Returns a read hold: a Held version left with none becomes Queued, a
     /// gone one's entry leaves, a live one leaves the listing.
     pub fn return_hold(&mut self, hold: HoldId) {
-        let HoldId { entry: at, generation, owner } = hold;
-        if self.slots[at as usize].generation != generation {
+        let HoldId { entry: at, owner } = hold;
+        let (left, state) = match self.entries.get_mut(at) {
+            LookupMut::Live(it) => {
+                it.holds -= 1;
+                if it.capturer == owner {
+                    it.capturer_holds = it.capturer_holds.saturating_sub(1);
+                }
+                (it.holds, it.state)
+            }
             // A hold the table already returned (a revocation that returned
             // its holds): nothing settles twice.
-            return;
-        }
-        let (left, state) = {
-            let it = entry_mut(&mut self.slots, at);
-            it.holds -= 1;
-            if it.capturer == owner {
-                it.capturer_holds = it.capturer_holds.saturating_sub(1);
-            }
-            (it.holds, it.state)
+            LookupMut::Stale | LookupMut::Vacant => return,
         };
         self.holds_live -= 1;
         if left > 0 {
@@ -670,21 +714,23 @@ impl CellHolds {
         }
         match state {
             EntryState::Live => {
-                let key = entry(&self.slots, at).key;
-                self.unlist(key);
+                self.live.unlink(&mut self.entries, at);
+                let key = entry(&self.entries, at).key;
+                self.listed.remove(key.listing_key());
                 self.vacate(at);
             }
             EntryState::Held => {
-                self.held.unlink(&mut self.slots, at);
-                entry_mut(&mut self.slots, at).state = EntryState::Queued;
-                self.queue.push_back(&mut self.slots, at);
+                self.held.unlink(&mut self.entries, at);
+                entry_mut(&mut self.entries, at).state = EntryState::Queued;
+                self.queue.push_back(&mut self.entries, at);
             }
             EntryState::Gone => self.vacate(at),
             EntryState::Queued => debug_assert!(false, "a Queued version has no hold"),
         }
     }
 
-    fn occupy(&mut self, key: VersionKey, capturer: HoldOwner) -> u32 {
+    /// A Live entry for `key`, listed and on the live thread.
+    fn occupy(&mut self, key: VersionKey, capturer: HoldOwner) -> EntryId {
         let fresh = Entry {
             key,
             holds: 0,
@@ -696,32 +742,29 @@ impl CellHolds {
             capturer,
             capturer_holds: 0,
             capturer_pull_ms: 0,
-            prev: NIL,
-            next: NIL,
+            prev: None,
+            next: None,
         };
-        if let Some(at) = self.vacant.pop() {
-            self.slots[at as usize].entry = Some(fresh);
-            return at;
+        let at = match self.entries.reserve() {
+            SlabReserved::Slot(slot) => Some(slot.publish(fresh)),
+            SlabReserved::Full | SlabReserved::Exhausted => None,
+        };
+        let at = at.expect("a capture finds a free hold entry");
+        match self.listed.admit(key.listing_key()) {
+            Admission::Vacant(slot) => slot.publish(at),
+            Admission::Occupied(_) | Admission::Full => {
+                debug_assert!(false, "a new entry's key is unlisted and the listing has room");
+            }
         }
-        let at = u32::try_from(self.slots.len()).expect("hold entries fit in u32");
-        debug_assert!(at < NIL, "the thread end is no entry");
-        self.slots.push(Slot { generation: 0, entry: Some(fresh) });
+        self.live.push_back(&mut self.entries, at);
         at
     }
 
-    /// Frees a slot no hold names: its generation moves, so a handle to it
-    /// is stale.
-    fn vacate(&mut self, at: u32) {
-        let slot = &mut self.slots[at as usize];
-        slot.entry = None;
-        slot.generation = slot.generation.wrapping_add(1);
-        self.vacant.push(at);
-    }
-
-    fn unlist(&mut self, key: VersionKey) {
-        if let Ok(at) = self.listed.binary_search_by_key(&key.order(), |(order, _)| *order) {
-            self.listed.remove(at);
-        }
+    /// Frees a slot no hold names and no thread holds: its generation
+    /// moves, so a handle to it is stale.
+    fn vacate(&mut self, at: EntryId) {
+        let taken = self.entries.take(at);
+        debug_assert!(matches!(taken, Taken::Value(_)), "a vacated entry is live");
     }
 
     /// A version's charge: the bytes its free releases, at least the least
@@ -743,8 +786,9 @@ impl CellHolds {
         let charge = Self::charge(bytes);
         let (seq, now) = (self.next_retire, self.now_ms);
         self.next_retire += 1;
+        self.live.unlink(&mut self.entries, mark.entry);
         let key = {
-            let it = entry_mut(&mut self.slots, mark.entry);
+            let it = entry_mut(&mut self.entries, mark.entry);
             debug_assert_eq!(it.state, EntryState::Live);
             it.state = EntryState::Held;
             it.body = Some(body);
@@ -753,8 +797,8 @@ impl CellHolds {
             it.fresh_ms = if it.capturer_holds > 0 { it.capturer_pull_ms } else { now };
             it.key
         };
-        self.unlist(key);
-        self.held.insert_ordered(&mut self.slots, mark.entry);
+        self.listed.remove(key.listing_key());
+        self.held.insert_ordered(&mut self.entries, mark.entry);
         self.retained_charge_bytes += charge;
         let versions = u64::from(self.held.len) + u64::from(self.queue.len);
         debug_assert!(
@@ -766,33 +810,33 @@ impl CellHolds {
 
     /// The cap rule's next victim (ADR-0212 A1.2): the cell's oldest Queued
     /// version, else its least fresh Held one, whichever store holds it.
-    fn cap_victim(&self, lent: Lent) -> Option<u32> {
+    fn cap_victim(&self, lent: Lent) -> Option<EntryId> {
         // The plant: the order read over the lent store's versions alone.
         let own_only = cfg!(inf_canary_reply_cap_own_store_only);
         let in_order = |it: &Entry| !own_only || it.key.store == lent;
         // The plant: the queue skipped, so a Held version is revoked while
         // a Queued one waits.
         if !cfg!(inf_canary_reply_cap_skips_queued)
-            && let Some(at) = self.queue.first(&self.slots, in_order)
+            && let Some(at) = self.queue.first(&self.entries, in_order)
         {
             return Some(at);
         }
-        self.held.first(&self.slots, in_order)
+        self.held.first(&self.entries, in_order)
     }
 
     /// Takes a retained version's bytes back: a Queued entry leaves; a Held
     /// one is revoked, Gone until its last hold returns, its holders
     /// visited by no one (ADR-0212 A1.2). Returns the key, the body to free
     /// where it lies, its bytes and the holds returned.
-    fn take_retained(&mut self, at: u32) -> (VersionKey, Body, u32) {
-        let state = entry(&self.slots, at).state;
+    fn take_retained(&mut self, at: EntryId) -> (VersionKey, Body, u32) {
+        let state = entry(&self.entries, at).state;
         match state {
-            EntryState::Queued => self.queue.unlink(&mut self.slots, at),
-            EntryState::Held => self.held.unlink(&mut self.slots, at),
+            EntryState::Queued => self.queue.unlink(&mut self.entries, at),
+            EntryState::Held => self.held.unlink(&mut self.entries, at),
             EntryState::Live | EntryState::Gone => debug_assert!(false, "only a retained one"),
         }
         let (key, body, charge, holds) = {
-            let it = entry_mut(&mut self.slots, at);
+            let it = entry_mut(&mut self.entries, at);
             it.state = EntryState::Gone;
             let body = it.body.take().expect("a retained version keeps its body");
             (it.key, body, it.charge_bytes, it.holds)
@@ -809,6 +853,71 @@ impl CellHolds {
             self.vacate(at);
         }
         (key, body, returned)
+    }
+
+    /// The thread an entry in `state` is on; a Gone entry is on none.
+    fn thread(&self, state: EntryState) -> Thread {
+        match state {
+            EntryState::Live => self.live,
+            EntryState::Held => self.held,
+            EntryState::Queued => self.queue,
+            EntryState::Gone => Thread::default(),
+        }
+    }
+
+    /// Whether a live, Held or Queued entry is of `store`: the versions
+    /// whose bytes the store's arenas still hold.
+    fn names_store(&self, store: Lent) -> bool {
+        let of_store = |it: &Entry| it.key.store == store;
+        [self.live, self.held, self.queue]
+            .iter()
+            .any(|thread| thread.first(&self.entries, of_store).is_some())
+    }
+}
+
+/// The entry slab, built whole by steps: one chunk or directory a step.
+fn build_entries(cap: Cap, census: &Rc<CapCensus>) -> Result<Entries, CapError> {
+    let mut builder = Entries::builder(cap, census)?;
+    loop {
+        builder = match builder.step() {
+            Built::More(next) => next,
+            Built::Live(entries) => return Ok(entries),
+            Built::Refused(mut retiring, refused) => loop {
+                retiring = match retiring.step() {
+                    Retiring::More(next) => next,
+                    Retiring::Done => return Err(refused),
+                };
+            },
+        };
+    }
+}
+
+/// The listing, built whole by steps.
+fn build_listing(cap: Cap, census: &Rc<CapCensus>) -> Result<Listing, CapError> {
+    let mut builder = Listing::builder(cap, census)?;
+    loop {
+        builder = match builder.step() {
+            MapBuilt::More(next) => next,
+            MapBuilt::Live(listed) => return Ok(listed),
+            MapBuilt::Refused(mut retiring, refused) => loop {
+                retiring = match retiring.step() {
+                    MapRetired::More(next) => next,
+                    MapRetired::Done => return Err(refused),
+                };
+            },
+        };
+    }
+}
+
+/// A built entry slab retired by steps, when the listing's build is
+/// refused.
+fn retire_entries(entries: Entries) {
+    let mut retiring = entries.retire();
+    loop {
+        retiring = match retiring.step() {
+            Retiring::More(next) => next,
+            Retiring::Done => return,
+        };
     }
 }
 
@@ -886,12 +995,7 @@ impl CellLend<'_> {
 
     /// Whether the hold table names a version of the lent store.
     pub(crate) fn names_lent_store(&self) -> bool {
-        let lent = self.lent;
-        self.holds
-            .slots
-            .iter()
-            .filter_map(|slot| slot.entry.as_ref())
-            .any(|it| it.key.store == lent)
+        self.holds.names_store(self.lent)
     }
 
     /// Retires a record extent (ADR-0212 D9): unheld, freed inline; held,
@@ -951,7 +1055,7 @@ impl CellLend<'_> {
                 debug_assert!(false, "an account over its cap has a victim");
                 break;
             };
-            let store = entry(&self.holds.slots, at).key.store;
+            let store = entry(&self.holds.entries, at).key.store;
             // The plant: a victim in another store left for that store's
             // next step, so the account ends this step over its cap.
             if cfg!(inf_canary_reply_cap_other_store_later) && store != self.lent {
@@ -974,7 +1078,7 @@ impl CellLend<'_> {
     /// `REPLY_RELEASES_PER_TURN` versions or one maximum value's bytes.
     pub(crate) fn release_turn(&mut self) -> TurnWork {
         let mut work = TurnWork::default();
-        while self.holds.queue.head != NIL {
+        while let Some(at) = self.holds.queue.head {
             let versions = u64::from(work.versions_freed);
             if versions > 0
                 && (versions >= REPLY_RELEASES_PER_TURN as u64
@@ -982,8 +1086,7 @@ impl CellLend<'_> {
             {
                 break;
             }
-            let at = self.holds.queue.head;
-            let bytes = body_bytes(entry(&self.holds.slots, at));
+            let bytes = body_bytes(entry(&self.holds.entries, at));
             let (key, body, _) = self.holds.take_retained(at);
             self.free_where_it_lies(None, key, body);
             work.versions_freed += 1;
@@ -1018,27 +1121,42 @@ impl CellLend<'_> {
         let instance = store.instance();
         let lent = self.lent;
         let holds = &mut *self.holds;
-        holds.listed.retain(|(order, _)| order.0 != lent);
-        for at in 0..holds.slots.len() {
-            let at = u32::try_from(at).expect("hold entries fit in u32");
-            let Some(it) = holds.slots[at as usize].entry.as_ref() else { continue };
-            if it.key.store != lent || it.state == EntryState::Gone {
-                continue;
-            }
-            debug_assert_eq!(it.key.instance, instance, "a store keeps one instance's entries");
-            match it.state {
-                EntryState::Held => holds.held.unlink(&mut holds.slots, at),
-                EntryState::Queued => holds.queue.unlink(&mut holds.slots, at),
-                EntryState::Live | EntryState::Gone => {}
-            }
-            let it = entry_mut(&mut holds.slots, at);
-            if let Some(body) = it.body.take() {
-                unretain(store, body);
-                holds.retained_charge_bytes -= it.charge_bytes;
-            }
-            it.state = EntryState::Gone;
-            if it.holds == 0 {
-                holds.vacate(at);
+        for state in [EntryState::Live, EntryState::Held, EntryState::Queued] {
+            // One pass from the head: the next link is read before an entry
+            // of the store leaves its thread.
+            let mut at = holds.thread(state).head;
+            while let Some(here) = at {
+                let (next, of_store) = {
+                    let it = entry(&holds.entries, here);
+                    (it.next, it.key.store == lent)
+                };
+                at = next;
+                if !of_store {
+                    continue;
+                }
+                debug_assert_eq!(entry(&holds.entries, here).key.instance, instance);
+                let CellHolds { entries, live, held, queue, .. } = &mut *holds;
+                match state {
+                    EntryState::Live => live.unlink(entries, here),
+                    EntryState::Held => held.unlink(entries, here),
+                    EntryState::Queued => queue.unlink(entries, here),
+                    EntryState::Gone => {}
+                }
+                let it = entry_mut(&mut holds.entries, here);
+                it.state = EntryState::Gone;
+                let (key, body, charge, left) = (it.key, it.body.take(), it.charge_bytes, it.holds);
+                match body {
+                    None => {
+                        holds.listed.remove(key.listing_key());
+                    }
+                    Some(body) => {
+                        unretain(store, body);
+                        holds.retained_charge_bytes -= charge;
+                    }
+                }
+                if left == 0 {
+                    holds.vacate(here);
+                }
             }
         }
     }
@@ -1480,7 +1598,7 @@ mod cap_tests {
 
     use super::{ArenaKind, CellHolds, HoldId, HoldOwner, Pulled};
     use crate::Keyspace;
-    use crate::limits::REPLY_RETAINED_CHARGE_BYTES_MIN as MIN;
+    use crate::limits::{REPLY_RETAINED_BYTES_MAX, REPLY_RETAINED_CHARGE_BYTES_MIN as MIN};
     use crate::ns::{NsMode, NsSpec};
     use crate::store::{Lent, SetOptions, StoreConfig};
 
@@ -1489,7 +1607,7 @@ mod cap_tests {
     const SMALL: usize = 1_000;
 
     fn cell(cap_bytes: u64) -> Keyspace {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(StoreConfig::default(), &CapCensus::new(CellId(0)).0);
         ks.db_mut(0).lend.holds.retained_cap_bytes = cap_bytes;
         ks
     }
@@ -1536,6 +1654,37 @@ mod cap_tests {
         };
         ks.ns_create(spec, census).expect("create");
         let _ = ks.ns_store_mut(NsId(id)).expect("registered");
+    }
+
+    /// The hold table's entry slab and listing are rows of the cell's census,
+    /// each of the retained cap over the least charge, plus one, entries
+    /// (ADR-0163 D2): a capture takes an entry, a held retirement keeps it,
+    /// a flush leaves it Gone while its hold remains, and the return frees
+    /// it, the live count back to zero.
+    #[test]
+    fn the_hold_table_is_capped_on_the_cell_census() {
+        let census = CapCensus::new(CellId(0)).0;
+        let mut ks = Keyspace::new(StoreConfig::default(), &census);
+        let versions = u32::try_from(REPLY_RETAINED_BYTES_MAX / MIN + 1).expect("fits");
+        for name in ["reply-hold-entries", "reply-hold-listing"] {
+            let row = census.row(name).expect("the table's rows are on the cell's census");
+            assert_eq!(row.entries_max, versions, "{name}");
+            assert_eq!(row.high_water, 0, "{name}");
+        }
+        assert_eq!(holds(&mut ks).entries(), (0, versions));
+        let live = retire_held(&mut ks, Lent::Db(0), b"held", 1, 0);
+        set(&mut ks, Lent::Db(0), b"live", SMALL);
+        let flushed = capture(&mut ks, Lent::Db(0), b"live", 2, 0);
+        assert_eq!(holds(&mut ks).entries().0, 2, "a retirement takes no entry");
+        assert_eq!(census.row("reply-hold-entries").expect("row").high_water, 2);
+        ks.flush_all(NOW);
+        assert_eq!(holds(&mut ks).retained_versions(), (0, 0), "the flush unlinked the Held one");
+        assert_eq!(holds(&mut ks).entries().0, 2, "each Gone entry stays while its hold does");
+        assert_eq!(pull(&mut ks, 2, &flushed, 1), Pulled::Released, "a flushed source is lost");
+        holds(&mut ks).return_hold(live);
+        holds(&mut ks).return_hold(flushed);
+        assert_eq!(holds(&mut ks).entries().0, 0, "the last returns free both entries");
+        assert_eq!(holds(&mut ks).holds_live(), 0);
     }
 
     /// The cap frees the cell's oldest Queued version first, though it lies in
@@ -1648,7 +1797,10 @@ mod cap_tests {
     /// until its count or one maximum value's bytes (ADR-0212 D9).
     #[test]
     fn a_maintain_turn_stops_at_its_count_or_one_maximum_value() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let count = crate::limits::REPLY_RELEASES_PER_TURN + 1;
         for round in 0..count {
             let key = format!("k{round}").into_bytes();
@@ -1707,7 +1859,10 @@ mod tests {
     /// are kept in id order), and an unheld lend is `None`.
     #[test]
     fn a_lend_holds_every_other_store_of_its_cell() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let census = CapCensus::new(CellId(0)).0;
         ks.ns_create(memory_spec(18, b"later"), &census).expect("create");
         ks.ns_create(memory_spec(17, b"earlier"), &census).expect("create");
@@ -1734,7 +1889,10 @@ mod tests {
     /// Held.
     #[test]
     fn an_answer_with_no_hold_in_the_cell_reads_no_listing() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let store = ks.db_mut(0);
         let key = store.store_key().version(ArenaKind::Record, 64);
         let hold = store.lend.holds.capture(OWNER, key, 0);
@@ -1754,7 +1912,10 @@ mod tests {
     #[test]
     #[should_panic(expected = "the answer names the other arena's version")]
     fn a_proof_for_the_other_arena_writes_nothing_here() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let store = ks.db_mut(0);
         let key = store.store_key().version(ArenaKind::Doc, 64);
         let Answer::Unheld(unheld) = store.lend.holds.answer(key) else { panic!("no hold") };
@@ -1772,7 +1933,10 @@ mod tests {
 
         const NOW: Nanos = Nanos(1);
         let cfg = StoreConfig { doc_morph_bytes_min: 32 * 1024, ..StoreConfig::default() };
-        let mut ks = Keyspace::new(cfg);
+        let mut ks = Keyspace::new(
+            cfg,
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = ks.db_mut(0);
         let mut parser = JsonParser::new();
         for key in [b"a".as_slice(), b"b"] {
@@ -1821,7 +1985,10 @@ mod tests {
         use crate::store::SetOptions;
         use inf_foundation::time::Nanos;
 
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let census = CapCensus::new(CellId(0)).0;
         ks.ns_create(memory_spec(17, b"reserved"), &census).expect("create");
         let before = {
@@ -1888,8 +2055,14 @@ mod tests {
                 store.json_set(key, &receipt, JsonSetOptions::default(), NOW).expect("json set");
             }
         };
-        let mut held = Keyspace::new(cfg);
-        let mut plain = Keyspace::new(cfg);
+        let mut held = Keyspace::new(
+            cfg,
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut plain = Keyspace::new(
+            cfg,
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         write(&mut held, &mut parser, 1);
         write(&mut plain, &mut parser, 1);
 

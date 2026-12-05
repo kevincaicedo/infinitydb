@@ -42,7 +42,10 @@ fn alias_key(member: u8) -> [u8; 48] {
 }
 
 fn fixture() -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for (at, path) in PATHS.iter().enumerate() {
         let id = at as u32 + 1;
         ks.idx_create(IndexSpec {

@@ -299,7 +299,7 @@ impl KeyspaceSeed {
         match self {
             KeyspaceSeed::Cataloged { cfg, catalog } => Keyspace::cataloged(cfg, &catalog, census),
             KeyspaceSeed::Uncataloged { cfg, specs } => {
-                let mut ks = Keyspace::new(cfg);
+                let mut ks = Keyspace::new(cfg, census);
                 for spec in specs {
                     ks.ns_create(spec, census)?;
                 }
@@ -362,11 +362,18 @@ impl Keyspace {
     /// `cfg.evict_seed` seeds the per-db eviction streams (vary it per cell
     /// — L7: all randomness is injected).
     /// An uncataloged keyspace (ADR-0189 D4): a model's, a planeless
-    /// tier's or a test's, whose namespace mutators take no receipt.
-    pub fn new(cfg: StoreConfig) -> Keyspace {
+    /// tier's or a test's, whose namespace mutators take no receipt. Its
+    /// hold table's capped containers register on `census`, the cell's
+    /// (ADR-0163 D2).
+    ///
+    /// # Panics
+    /// When the hold table's build is refused, at the cell's assembly: an
+    /// allocation the process cannot make, or a `doc_max_reply_bytes` past
+    /// the table's 4 GiB ceiling.
+    pub fn new(cfg: StoreConfig, census: &Rc<CapCensus>) -> Keyspace {
         let mut ks = Keyspace {
             stores: CellStores::new(),
-            holds: CellHolds::new(&cfg),
+            holds: CellHolds::new(&cfg, census).expect("the cell's hold table is built"),
             cfg,
             named: NsRegistry::default(),
             tiered_stores: Vec::new(),
@@ -428,7 +435,7 @@ impl Keyspace {
         catalog: &NsCatalog,
         census: &Rc<CapCensus>,
     ) -> Result<Keyspace, NsError> {
-        let mut ks = Keyspace::new(cfg);
+        let mut ks = Keyspace::new(cfg, census);
         ks.seed_from_catalog(catalog, census)?;
         ks.cataloging = Cataloging::Cataloged;
         Ok(ks)
@@ -2266,7 +2273,10 @@ mod tests {
 
     #[test]
     fn dbs_materialize_lazily_and_isolate() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(ks.dbs().count(), 1, "db0 eager, others lazy");
         ks.db_mut(3).set(b"k", b"three", SetOptions::default(), now()).expect("set");
         ks.db_mut(0).set(b"k", b"zero", SetOptions::default(), now()).expect("set");
@@ -2278,7 +2288,10 @@ mod tests {
 
     #[test]
     fn flush_scopes_per_db_and_flush_all_clears() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.db_mut(0).set(b"a", b"1", SetOptions::default(), now()).expect("set");
         ks.db_mut(1).set(b"a", b"2", SetOptions::default(), now()).expect("set");
         ks.flush_ns(NsId(1), now());
@@ -2290,7 +2303,10 @@ mod tests {
 
     #[test]
     fn report_reconciles_with_per_db_sums() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for db in [0usize, 2, 7] {
             for i in 0..50 {
                 let key = format!("k:{i}");
@@ -2307,7 +2323,10 @@ mod tests {
 
     #[test]
     fn noeviction_returns_oom_and_del_recovers() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for i in 0..100 {
             let key = format!("fill:{i}");
             ks.db_mut(0)
@@ -2334,7 +2353,10 @@ mod tests {
 
     #[test]
     fn allkeys_eviction_frees_below_limit() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for i in 0..500 {
             let key = format!("fill:{i}");
             ks.db_mut(0)
@@ -2355,7 +2377,10 @@ mod tests {
 
     #[test]
     fn volatile_policy_with_no_ttl_keys_is_an_honest_oom() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for i in 0..200 {
             let key = format!("fill:{i}");
             ks.db_mut(0)
@@ -2377,7 +2402,10 @@ mod tests {
 
     #[test]
     fn maintain_tick_drives_to_low_watermark_after_config_shrink() {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for i in 0..500 {
             let key = format!("fill:{i}");
             ks.db_mut(0)
@@ -2420,7 +2448,10 @@ mod tests {
     #[test]
     fn named_stores_are_isolated_and_dropped_with_their_namespace() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let now = Nanos(1);
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         ks.db_mut(0).set(b"k", b"db0", SetOptions::default(), now).expect("set db0");
@@ -2445,7 +2476,10 @@ mod tests {
     fn a_namespaces_reply_limit_is_read_without_making_its_store() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let cfg = StoreConfig { doc_max_reply_bytes: 64, ..StoreConfig::default() };
-        let mut ks = Keyspace::new(cfg);
+        let mut ks = Keyspace::new(
+            cfg,
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         ks.ns_create(
             NsSpec {
@@ -2471,10 +2505,16 @@ mod tests {
     #[test]
     fn catalog_seed_and_export_round_trip() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         let cat = ks.export_catalog(17).with_index(IndexCatalog::default());
-        let mut fresh = Keyspace::new(StoreConfig::default());
+        let mut fresh = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         fresh.seed_catalog(&cat, &census).expect("seed");
         assert_eq!(fresh.export_catalog(17).entries, cat.entries);
         assert!(fresh.ns_store_mut(NsId(16)).is_some());
@@ -2487,7 +2527,10 @@ mod tests {
     #[test]
     fn a_cataloged_keyspace_drops_only_with_a_receipt() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut model = Keyspace::new(StoreConfig::default());
+        let mut model = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         model.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         let cat = model.export_catalog(17).with_index(IndexCatalog::default());
         let mut node =
@@ -2537,7 +2580,10 @@ mod tests {
     #[test]
     fn idx_create_gates_by_namespace_mode() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         ks.ns_create(
             NsSpec {
@@ -2578,7 +2624,10 @@ mod tests {
     #[test]
     fn catalog_restart_maps_index_states_per_d4() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         ks.idx_create(idx_spec(1, 10, 16, b"was-ready", IndexState::Declared)).expect("create");
         ks.idx_create(idx_spec(2, 11, 16, b"mid-backfill", IndexState::Declared)).expect("create");
@@ -2592,7 +2641,10 @@ mod tests {
         let index = IndexCatalog { next_id: 4, next_generation: 13, entries };
         let cat = ks.export_catalog(17).with_index(index);
 
-        let mut fresh = Keyspace::new(StoreConfig::default());
+        let mut fresh = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         fresh.seed_catalog(&cat, &census).expect("seed");
         let reg = fresh.idx_registry();
         // The dropping entry resumed its drop: not seeded.
@@ -2623,7 +2675,10 @@ mod tests {
     #[test]
     fn idx_tree_bytes_count_toward_the_namespace_budget() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(
             NsSpec {
                 id: NsId(16),
@@ -2676,7 +2731,10 @@ mod tests {
     #[test]
     fn ns_drop_removes_its_index_declarations() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         ks.idx_create(idx_spec(1, 1, 16, b"by-price", IndexState::Declared)).expect("create");
         assert!(ks.ns_has_indexes(NsId(16)));
@@ -2692,7 +2750,10 @@ mod tests {
     #[test]
     fn catalog_round_trip_preserves_memory_pressure_enforcement() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let spec = NsSpec {
             id: NsId(16),
             name: b"cache".to_vec(),
@@ -2704,7 +2765,10 @@ mod tests {
         };
         ks.ns_create(spec, &census).expect("create");
         let cat = ks.export_catalog(17).with_index(IndexCatalog::default());
-        let mut fresh = Keyspace::new(StoreConfig::default());
+        let mut fresh = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         fresh.seed_catalog(&cat, &census).expect("seed");
         let store = fresh.ns_store_mut(NsId(16)).expect("live");
         assert_eq!(store.eviction_policy(), crate::EvictionPolicy::AllKeysRandom);
@@ -2714,7 +2778,10 @@ mod tests {
         );
         // An inheriting store without a budget answers through the global
         // gate instead.
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(
             NsSpec {
                 id: NsId(16),
@@ -2736,7 +2803,10 @@ mod tests {
     #[test]
     fn tiered_spec_with_maxmemory_is_refused() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let spec = NsSpec {
             maxmemory: Some(1 << 20),
             tier: Some(crate::TierSpec::for_budget(64 << 20)),
@@ -2752,7 +2822,10 @@ mod tests {
     #[test]
     fn ns_set_memory_scopes_and_applies_hot() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         ks.ns_create(
             NsSpec {
@@ -2793,7 +2866,10 @@ mod tests {
     #[test]
     fn apply_record_is_a_blind_idempotent_upsert() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let now = Nanos::from_millis(10);
         let anchor = WallAnchor { internal_ms: 0, unix_ms: 1_750_000_000_000 };
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
@@ -2849,7 +2925,10 @@ mod tests {
     #[test]
     fn post_image_reads_without_touching_stats() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let now = Nanos(1);
         ks.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         let mut store = ks.ns_store_mut(NsId(16)).expect("live");
@@ -2881,8 +2960,14 @@ mod tests {
     #[test]
     fn digest_is_insertion_order_independent() {
         let now = Nanos(1);
-        let mut a = Keyspace::new(StoreConfig::default());
-        let mut b = Keyspace::new(StoreConfig::default());
+        let mut a = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut b = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for i in 0..500 {
             let key = format!("k:{i}");
             let val = format!("v:{i}");
@@ -2901,14 +2986,20 @@ mod tests {
         // Same final logical state via different histories: overwrites,
         // deletes, and a different db-materialization order.
         let now = Nanos(1);
-        let mut a = Keyspace::new(StoreConfig::default());
+        let mut a = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         a.db_mut(2).set(b"x", b"seen", SetOptions::default(), now).unwrap();
         a.db_mut(0).set(b"k", b"old", SetOptions::default(), now).unwrap();
         a.db_mut(0).set(b"k", b"final", SetOptions::default(), now).unwrap();
         a.db_mut(0).set(b"dead", b"gone", SetOptions::default(), now).unwrap();
         a.db_mut(0).del(b"dead", now);
 
-        let mut b = Keyspace::new(StoreConfig::default());
+        let mut b = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         b.db_mut(0).set(b"k", b"final", SetOptions::default(), now).unwrap();
         b.db_mut(2).set(b"x", b"seen", SetOptions::default(), now).unwrap();
         // A materialized-but-empty db must not perturb the digest.
@@ -2922,7 +3013,10 @@ mod tests {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let now = Nanos(1);
         let base = |value: &[u8], expire: SetExpire, db: usize| {
-            let mut ks = Keyspace::new(StoreConfig::default());
+            let mut ks = Keyspace::new(
+                StoreConfig::default(),
+                &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            );
             ks.db_mut(db)
                 .set(b"k", value, SetOptions { expire, ..SetOptions::default() }, now)
                 .unwrap();
@@ -2937,7 +3031,10 @@ mod tests {
         );
         assert_ne!(reference, base(b"v", SetExpire::Clear, 1), "db identity must bind");
 
-        let mut named = Keyspace::new(StoreConfig::default());
+        let mut named = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         named.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         named.ns_store_mut(NsId(16)).unwrap().set(b"k", b"v", SetOptions::default(), now).unwrap();
         assert_ne!(reference, named.state_digest(now), "namespace identity must bind");
@@ -2947,7 +3044,10 @@ mod tests {
     #[test]
     fn digest_excludes_expired_entries_without_reaping() {
         let now = Nanos(1);
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.db_mut(0).set(b"live", b"v", SetOptions::default(), now).unwrap();
         ks.db_mut(0)
             .set(
@@ -2958,7 +3058,10 @@ mod tests {
             )
             .unwrap();
 
-        let mut only_live = Keyspace::new(StoreConfig::default());
+        let mut only_live = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         only_live.db_mut(0).set(b"live", b"v", SetOptions::default(), now).unwrap();
 
         let after = Nanos::from_millis(10);

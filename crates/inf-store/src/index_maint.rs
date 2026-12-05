@@ -3013,7 +3013,10 @@ mod tests {
         use crate::store::StoreConfig;
         use crate::tiered::shadow::forced_collision_pair;
         let mut issuer = InstanceIssuer::new();
-        let mut keyspace_store = crate::Keyspace::new(StoreConfig::default());
+        let mut keyspace_store = crate::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         store.idx_mut().install(
             IndexId(1),
@@ -3062,7 +3065,10 @@ mod tests {
         use crate::store::StoreConfig;
         use inf_foundation::time::Nanos;
         let mut issuer = InstanceIssuer::new();
-        let mut keyspace_store = crate::Keyspace::new(StoreConfig::default());
+        let mut keyspace_store = crate::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         store.idx_mut().install(
             IndexId(1),
@@ -3106,7 +3112,10 @@ mod tests {
     fn write_set_table_retention_is_one_combined_bound() {
         use super::SCRATCH_RETAIN_BYTES;
         let mut issuer = InstanceIssuer::new();
-        let mut keyspace_store = crate::Keyspace::new(StoreConfig::default());
+        let mut keyspace_store = crate::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         store.idx_mut().install(
             IndexId(1),
@@ -3154,7 +3163,10 @@ mod tests {
     /// or seeded bare (a pre-declaration document, backfill's input).
     fn big_doc_store(indexed: bool) -> crate::Keyspace {
         let mut issuer = InstanceIssuer::new();
-        let mut keyspace_store = crate::Keyspace::new(StoreConfig::default());
+        let mut keyspace_store = crate::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         let install = |store: &mut crate::StoreMut<'_>, issuer: &mut InstanceIssuer| {
             let tags = program("$.tags[*]");
@@ -3313,7 +3325,10 @@ mod tests {
         use crate::store::OpError;
         let (number, text) = (IndexId(1), IndexId(2));
         let mut issuer = InstanceIssuer::new();
-        let mut keyspace_store = crate::Keyspace::new(StoreConfig::default());
+        let mut keyspace_store = crate::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         let trees = Default::default();
         let (v, s) = (program("$.v"), program("$.s"));

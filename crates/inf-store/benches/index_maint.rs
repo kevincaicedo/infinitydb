@@ -139,12 +139,18 @@ fn main() {
     let now = Nanos(1_000_000_000);
 
     // Baseline: no indexes anywhere — the zero-index branch.
-    let mut plain = Keyspace::new(StoreConfig::default());
+    let mut plain = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let zero = sweep_set("json_set_zero_index", &mut plain, ns, false);
 
     // One f64 index, tree pre-filled to 10M synthetic entries (§4.1:
     // the budget binds at 10M). The hot doc's own entry rides on top.
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, ns, 1, "$.price", IndexKeyType::F64);
     {
         let seed = parse(r#"{"price":0.5,"pad":"xxxxxxxxxxxxxxxx"}"#);
@@ -174,7 +180,10 @@ fn main() {
     println!("row=maintenance_pair_at_10m ns_per_pair={:.1} budget=600", indexed - zero);
 
     // Prune A/B: four indexes on paths disjoint from `$.other`.
-    let mut ks4 = Keyspace::new(StoreConfig::default());
+    let mut ks4 = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks4, ns, 1, "$.price", IndexKeyType::F64);
     declare(&mut ks4, ns, 2, "$.name", IndexKeyType::Utf8);
     declare(&mut ks4, ns, 3, "$.qty", IndexKeyType::I64);

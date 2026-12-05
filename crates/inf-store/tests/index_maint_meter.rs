@@ -73,7 +73,10 @@ fn declare(ks: &mut Keyspace, id: u32, path: &str) {
 
 /// A keyspace with index `n + 1` on the `n`th path.
 fn keyspace(paths: &[String]) -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for (n, path) in paths.iter().enumerate() {
         declare(&mut ks, u32::try_from(n + 1).expect("few indexes"), path);
     }
@@ -290,7 +293,10 @@ fn disjoint_appends_past_the_entry_cap_together_leave_the_key_deletable() {
 /// A store holding `json`, then index 1 on `first` built to `Ready`, then
 /// index 2 on `second` ticked until its build can only have ended.
 fn built_in_turn(json: &str, first: &str, second: &str) -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     set_root(&mut ks, &parse(json));
     for (id, path) in [(1, first), (2, second)] {
         declare(&mut ks, id, path);

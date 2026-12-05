@@ -249,7 +249,10 @@ impl Node {
         let (control, inbox, _issuers, _tier) =
             parts.map_err(|e| format!("a boot refuses the catalog: {e}"))?;
         let census: Rc<CapCensus> = CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut cell = Keyspace::new(StoreConfig::default());
+        let mut cell = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         cell.seed_catalog(&catalog(lagging), &census).map_err(|e| format!("the cell: {e:?}"))?;
         Ok(Node { disk, control, inbox, cell })
     }

@@ -74,7 +74,10 @@ fn declare(ks: &mut Keyspace, id: IndexId, path: &str, key_type: IndexKeyType) {
 /// One `i64` index on `$.v`, converged so the `Strict` found/fresh
 /// asserts are live ("`Strict` silent" is part of every row's verdict).
 fn fixture_with(config: StoreConfig) -> Keyspace {
-    let mut ks = Keyspace::new(config);
+    let mut ks = Keyspace::new(
+        config,
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, IDX_V, "$.v", IndexKeyType::I64);
     ks.db_mut(0);
     ks.idx_set_converged(NS, IDX_V, true);
@@ -89,7 +92,10 @@ fn fixture() -> Keyspace {
 /// indexed store takes a document write only in a bracket (ADR-0223 D13),
 /// and this one's scratch no bracket has grown.
 fn fixture_seeded(key: &[u8], json: &str) -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let idoc = parse(json);
     let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
     let seeded = ks.db_mut(0).json_set(key, &doc, JsonSetOptions::default(), T0);
@@ -458,7 +464,10 @@ fn cross_db_copy_refused_after_reaping_its_expired_target_removes_the_targets_en
 #[test]
 fn a_flooding_create_is_refused_and_a_trip_degrades_every_participating_index() {
     let config = StoreConfig { doc_max_path_matches: 8, ..StoreConfig::default() };
-    let mut ks = Keyspace::new(config);
+    let mut ks = Keyspace::new(
+        config,
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let ids = [IndexId(1), IndexId(2), IndexId(3)];
     declare(&mut ks, ids[0], "$.a[*]", IndexKeyType::I64);
     declare(&mut ks, ids[1], "$.b[*]", IndexKeyType::I64);
@@ -509,7 +518,10 @@ fn held_mark_covers_a_duplicated_write_set_key() {
 const IDX_TAGS: IndexId = IndexId(2);
 
 fn tags_fixture() -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, IDX_TAGS, "$.tags[*]", IndexKeyType::I64);
     ks.db_mut(0);
     ks.idx_set_converged(NS, IDX_TAGS, true);
@@ -968,7 +980,10 @@ fn the_key_bytes_cap_bounds_a_phase() {
     let key = b"doc:wide";
     // `seed`: a document written before the declarations.
     let build = |seed: Option<&str>| {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         if let Some(json) = seed {
             let idoc = parse(json);
             let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");

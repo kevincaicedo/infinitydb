@@ -97,7 +97,10 @@ fn walk_tallies(ks: &Keyspace) -> (u64, u64) {
 }
 
 fn removing_updates(n: u64) {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.idx_create(IndexSpec {
         id: IndexId(1),
         generation: 1,

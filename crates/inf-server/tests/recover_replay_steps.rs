@@ -3017,7 +3017,10 @@ const START_AT_ONE: StartSizes = StartSizes { extents: 20_000, dropped_names: 2_
 fn start_keyspace() -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let entries = tiered_keyspace().ns_iter().cloned().collect();
-    let mut ks = Keyspace::new(inf_store::StoreConfig::default());
+    let mut ks = Keyspace::new(
+        inf_store::StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let catalog = inf_store::NsCatalog {
         next_id: DROPPED_NS.0 + 1,
         entries,

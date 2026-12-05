@@ -16,7 +16,10 @@ fn now() -> Nanos {
 
 /// Database 0 of the returned keyspace holds `s` = `value` (ADR-0224 D3).
 fn store_with(value: &[u8]) -> inf_store::Keyspace {
-    let mut keyspace = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     keyspace.db_mut(0).set(b"s", value, SetOptions::default(), now()).expect("set");
     keyspace
 }

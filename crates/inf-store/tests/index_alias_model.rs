@@ -126,7 +126,10 @@ fn declare(ks: &mut Keyspace, id: IndexId, path: &str) {
 
 impl Harness {
     fn new() -> Harness {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         declare(&mut ks, IDX_V, "$.v");
         declare(&mut ks, IDX_TAGS, "$.tags[*]");
         ks.db_mut(0);

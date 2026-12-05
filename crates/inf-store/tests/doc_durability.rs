@@ -46,7 +46,10 @@ fn set_doc(store: &mut inf_store::StoreMut<'_>, key: &[u8], idoc: &[u8]) {
 
 fn durable_keyspace() -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(
         NsSpec {
             id: NS,
@@ -70,7 +73,10 @@ fn cadence_substitutes_one_full_at_count_and_byte_boundaries() {
         ("pad".into(), Value::Str("x".repeat(5_000))),
     ]))
     .expect("fixture");
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     set_doc(&mut store, b"doc", &idoc);
     let program = compile(b"$.n").expect("path");
@@ -102,7 +108,10 @@ fn cadence_substitutes_one_full_at_count_and_byte_boundaries() {
     ));
 
     // The byte-ratio arm independently substitutes a full image.
-    let mut keyspace_second = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_second = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut second = keyspace_second.db_mut(0);
     set_doc(&mut second, b"doc", &idoc);
     second.json_patch_scalar(b"doc", &program, &op, NOW).unwrap();
@@ -114,7 +123,10 @@ fn cadence_substitutes_one_full_at_count_and_byte_boundaries() {
 
     // A single operand at least as large as the document is never called
     // a delta even when accumulated bytes are still below the threshold.
-    let mut keyspace_third = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_third = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut third = keyspace_third.db_mut(0);
     set_doc(&mut third, b"doc", &idoc);
     third.json_patch_scalar(b"doc", &program, &op, NOW).unwrap();
@@ -127,7 +139,10 @@ fn cadence_substitutes_one_full_at_count_and_byte_boundaries() {
 #[test]
 fn delete_recreate_allocates_a_fresh_monotonic_lineage() {
     let idoc = JsonParser::new().parse(br#"{"n":1}"#).expect("fixture");
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     set_doc(&mut store, b"doc", &idoc);
     let Some(JsonLogDecision::Full { lineage: first, .. }) = store.json_log_full(b"doc", NOW)
@@ -301,11 +316,10 @@ fn replay_uses_recorded_bounds_not_lowered_boot_config() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let initial = JsonParser::new().parse(br#"{"a":[1,2],"pad":"xxxxxxxx"}"#).expect("fixture");
     let expected = JsonParser::new().parse(br#"{"a":[2,3],"pad":"xxxxxxxx"}"#).expect("fixture");
-    let mut ks = Keyspace::new(StoreConfig {
-        doc_max_bytes: 8,
-        doc_max_path_matches: 1,
-        ..StoreConfig::default()
-    });
+    let mut ks = Keyspace::new(
+        StoreConfig { doc_max_bytes: 8, doc_max_path_matches: 1, ..StoreConfig::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(
         NsSpec {
             id: NS,
@@ -592,7 +606,10 @@ fn size_row(body: usize) -> SizeRow {
     let payload = vec![b'y'; SIZE_ROW_PAYLOAD];
     let op = ApplyOp::StrAppend(&payload);
     let program = compile(b"$.s").expect("path");
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     set_doc(&mut store, b"doc", &pre);
     let before = stored(&mut store);

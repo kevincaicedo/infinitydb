@@ -14,7 +14,10 @@ fuzz_target!(|data: &[u8]| {
 
     // A small store seeded from the input so table sizes vary.
     let now = Nanos(1);
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     let keys = data.first().copied().unwrap_or(0) as usize % 64;
     for i in 0..keys {

@@ -25,7 +25,10 @@ fn over_long_key() -> Vec<u8> {
 #[test]
 fn rv_f_l05_01_set_rejects_an_over_long_key_without_panicking() {
     // The control: `SET` honors the record writer's contract today.
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     let result = store.set(&over_long_key(), b"v", SetOptions::default(), now());
     assert!(result.is_err(), "SET must reject a 256-byte key with a typed error");
@@ -33,7 +36,10 @@ fn rv_f_l05_01_set_rejects_an_over_long_key_without_panicking() {
 
 #[test]
 fn rv_f_l05_01_incr_rejects_an_over_long_key_without_panicking() {
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     let result = store.incr_by(&over_long_key(), 1, now());
     assert!(
@@ -44,7 +50,10 @@ fn rv_f_l05_01_incr_rejects_an_over_long_key_without_panicking() {
 
 #[test]
 fn rv_f_l05_01_incrbyfloat_rejects_an_over_long_key_without_panicking() {
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     let result = store.incr_by_float(&over_long_key(), 1.5, now());
     assert!(
@@ -56,7 +65,10 @@ fn rv_f_l05_01_incrbyfloat_rejects_an_over_long_key_without_panicking() {
 #[test]
 fn rv_f_l05_01_the_boundary_is_exactly_255_bytes() {
     // 255 bytes must work, so the fix is a bound check and not a smaller cap.
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     let key = vec![b'k'; 255];
     assert_eq!(store.incr_by(&key, 1, now()).expect("255-byte key is legal"), 1);

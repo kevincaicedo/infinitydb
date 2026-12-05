@@ -65,7 +65,10 @@ fn walk_refusing(store: &mut inf_store::StoreMut<'_>, refuse_every: u64) -> Vec<
 
 #[test]
 fn a_refusal_resumes_at_the_refused_entry_with_no_miss_and_no_duplicate() {
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     let keys: BTreeSet<Vec<u8>> = (0..3000u32).map(|i| format!("k:{i:05}").into_bytes()).collect();
     for key in &keys {
@@ -93,7 +96,10 @@ fn persistent_keys_survive_refusals_under_interleaved_churn() {
     let rounds = if cfg!(miri) { 2 } else { 24 };
     let mut x: u64 = 0x1DEA_0117;
     for round in 0..rounds {
-        let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         let persistent: Vec<Vec<u8>> = (0..200 + xorshift(&mut x) % 400)
             .map(|i| format!("p:{round}:{i}").into_bytes())
@@ -286,7 +292,10 @@ fn a_position_is_void_in_the_table_that_replaces_its_own() {
         }),
     ];
     for (site, replace) in sites {
-        let mut ks = Keyspace::new(one_chain_a_group());
+        let mut ks = Keyspace::new(
+            one_chain_a_group(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         ks.ns_create(memory_spec(NS), &census).expect("create");
         fill(&mut ks.ns_store_mut(NS).expect("registered"), 0);
@@ -318,7 +327,10 @@ fn a_position_is_void_in_the_table_a_keyspace_replaces() {
         [("FLUSHDB", |ks, ns| ks.flush_ns(ns, NOW)), ("FLUSHALL", |ks, _| ks.flush_all(NOW))];
     for (site, replace) in sites {
         for ns in [NsId(0), NsId(16)] {
-            let mut ks = Keyspace::new(one_chain_a_group());
+            let mut ks = Keyspace::new(
+                one_chain_a_group(),
+                &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            );
             let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
             ks.ns_create(memory_spec(NsId(16)), &census).expect("create");
             fn store(ks: &mut Keyspace, ns: NsId) -> inf_store::StoreMut<'_> {

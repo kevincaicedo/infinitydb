@@ -43,7 +43,10 @@ fn ms(now_ms: u64) -> Nanos {
 #[test]
 fn storm_matches_reference_model() {
     let ops: usize = if cfg!(miri) { 1_500 } else { 120_000 };
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     let mut model = Model::default();
     let mut now_ms: u64 = 1;
@@ -246,7 +249,10 @@ fn storm_matches_reference_model() {
 
 #[test]
 fn get_many_matches_get_including_duplicate_expired_keys() {
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     store.set(b"live", b"v", SetOptions::default(), ms(1)).expect("set");
     store
@@ -272,7 +278,10 @@ fn get_many_matches_get_including_duplicate_expired_keys() {
 
 #[test]
 fn getdel_and_type_basics() {
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     let now = Nanos(0);
     assert_eq!(store.getdel(b"nope", now), None);
@@ -285,11 +294,14 @@ fn getdel_and_type_basics() {
 
 #[test]
 fn out_of_memory_is_an_error_not_a_panic() {
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig {
-        arena: inf_alloc::ArenaConfig { chunk_size: 64 << 10, max_resident: Some(64 << 10) },
-        initial_keys: 16,
-        ..StoreConfig::default()
-    });
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig {
+            arena: inf_alloc::ArenaConfig { chunk_size: 64 << 10, max_resident: Some(64 << 10) },
+            initial_keys: 16,
+            ..StoreConfig::default()
+        },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     let now = Nanos(0);
     let value = vec![0xAB; 1 << 10];
@@ -344,7 +356,10 @@ fn get_many_never_reads_a_record_the_exact_path_reaped() {
     const KEY_J: &str = "l05-04:j:16700306";
     // The default table is 128 slots = 8 groups (`initial_keys.max(64)`).
     const GROUP_MASK: u64 = 7;
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     let fp = |h: u64| h >> 42;
     let (h_i, h_x, h_j) = (

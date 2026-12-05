@@ -322,7 +322,10 @@ fn record_key(i: u64) -> [u8; 24] {
 fn read_cell(cpu: usize, ready: &Barrier, stop: &AtomicBool) -> Histogram {
     pin(cpu);
     let now = Nanos(1_000_000_000);
-    let mut keyspace = Keyspace::new(StoreConfig::default());
+    let mut keyspace = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let store: &mut inf_store::StoreMut<'_> = &mut keyspace.db_mut(0);
     for i in 0..RECORDS {
         let set = store.set(&record_key(i), &[7u8; 64], SetOptions::default(), now);

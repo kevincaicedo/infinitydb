@@ -76,7 +76,10 @@ fn walk(ks: &mut Keyspace, budget: BackfillBudget) {
 /// index walked and `Ready` in the catalog, as the plane flips it once the
 /// fleet reports.
 fn fixture() -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, DB0, IDX_V, "$.v");
     declare(&mut ks, DB0, IDX_W, "$.w");
     declare(&mut ks, DB1, IDX_FAR, "$.v");
@@ -122,7 +125,10 @@ fn image(ks: &mut Keyspace, key: &[u8]) -> (Vec<u8>, u32) {
 
 /// `$.a[*]` on db 0, walked and `Ready`.
 fn wide_fixture() -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, DB0, IDX_A, "$.a[*]");
     walk(&mut ks, BackfillBudget::default());
     ks.idx_registry_mut().set_catalog_state(IDX_A, IndexState::Ready).expect("walked");
@@ -358,7 +364,10 @@ fn a_begin_over_a_mark_no_exit_cleared_loses_that_bracket_first() {
 /// walk the loss found keeps walking, and its end reopens the index.
 #[test]
 fn a_loss_during_a_first_walk_parks_it_and_the_index_stays_closed() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for n in 0..400i64 {
         set_doc(&mut ks, DB0, format!("d{n}").as_bytes(), &format!(r#"{{"v":{n}}}"#));
     }
@@ -422,7 +431,10 @@ fn a_document_write_no_bracket_noted_is_refused_and_changes_nothing() {
 #[test]
 fn an_overwrite_or_a_death_with_no_bracket_runs_the_old_documents_hook() {
     let arena = ArenaConfig { chunk_size: 64 << 10, max_resident: Some(256 << 10) };
-    let mut ks = Keyspace::new(StoreConfig { arena, ..Default::default() });
+    let mut ks = Keyspace::new(
+        StoreConfig { arena, ..Default::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, DB0, IDX_V, "$.v");
     declare(&mut ks, DB0, IDX_W, "$.w");
     walk(&mut ks, BackfillBudget::default());
@@ -526,7 +538,10 @@ fn the_in_place_lane_declines_at_the_cap_and_the_general_lane_decides() {
 fn a_stage_whose_record_is_not_written_applies_nothing() {
     let arena = ArenaConfig { chunk_size: 64 << 10, max_resident: Some(256 << 10) };
     let doc_arena = ArenaConfig { chunk_size: 64 << 10, max_resident: Some(64 << 10) };
-    let mut ks = Keyspace::new(StoreConfig { arena, doc_arena, ..Default::default() });
+    let mut ks = Keyspace::new(
+        StoreConfig { arena, doc_arena, ..Default::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, DB0, IDX_V, "$.v");
     walk(&mut ks, BackfillBudget::default());
     put(&mut ks, DB0, b"k", r#"{"v":1}"#);
@@ -608,7 +623,10 @@ fn a_replayed_flood_degrades_every_live_index_and_the_record_applies() {
     let idoc = canonical(r#"{"v":1,"a":[1,2,3,4,5]}"#);
     for dial in [Some(MaintMode::Strict), None] {
         let config = StoreConfig { doc_max_path_matches: 4, ..StoreConfig::default() };
-        let mut ks = Keyspace::new(config);
+        let mut ks = Keyspace::new(
+            config,
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let spec = inf_store::NsSpec {
             id: ns,
             name: b"ledger".to_vec(),
@@ -661,7 +679,10 @@ fn backing(ks: &Keyspace, ids: &[IndexId]) -> Vec<OrderedMapMemory> {
 /// model. The red: a refusal that keeps what an earlier tree or pool took.
 #[test]
 fn a_refused_admit_gives_back_what_it_took_at_every_try() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, DB0, IDX_V, "$.v");
     declare_typed(&mut ks, DB0, IDX_W, "$.s", IndexKeyType::Utf8);
     walk(&mut ks, BackfillBudget::default());

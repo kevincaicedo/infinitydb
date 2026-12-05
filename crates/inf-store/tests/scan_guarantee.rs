@@ -34,7 +34,10 @@ fn persistent_keys_always_emitted_under_interleaved_churn() {
         x
     };
     for round in 0..rounds {
-        let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         // The persistent set: present before the scan starts, never touched.
         let persistent: Vec<Vec<u8>> =
@@ -101,7 +104,10 @@ fn persistent_keys_always_emitted_under_interleaved_churn() {
 #[test]
 fn scan_terminates_and_covers_on_static_tables_of_all_sizes() {
     for size in [0usize, 1, 15, 16, 17, 100, 1_000, if cfg!(miri) { 1_001 } else { 50_000 }] {
-        let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         for i in 0..size {
             let key = format!("k:{i}");

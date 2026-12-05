@@ -520,8 +520,10 @@ pub(crate) fn equivalence_check(
     };
     let mut canary = scenario.replay_canary;
     for cell in 0..scenario.cells {
-        let mut shadow =
-            Keyspace::new(StoreConfig { hasher: node_hasher(scenario.seed), ..Default::default() });
+        let mut shadow = Keyspace::new(
+            StoreConfig { hasher: node_hasher(scenario.seed), ..Default::default() },
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         if let Err(err) = shadow.seed_catalog(&catalog, &census) {
             violations.push(format!(
                 "REPLAY EQUIVALENCE VIOLATION seed {:#x} [{label}]: seed_catalog: {err:?}",

@@ -25,7 +25,10 @@ impl Db {
 
     fn with_config(cfg: StoreConfig) -> Db {
         Db {
-            ks: Keyspace::new(cfg),
+            ks: Keyspace::new(
+                cfg,
+                &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            ),
             cx: ConnCx::try_default().expect("fixture cache allocation"),
             clock: 0,
         }

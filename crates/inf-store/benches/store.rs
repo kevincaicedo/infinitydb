@@ -54,8 +54,10 @@ fn main() {
     let value = [0xABu8; 64];
 
     println!("--- inf-store gate bench: {n} keys x (16 B key, 64 B value) ---");
-    let mut keyspace_store =
-        inf_store::Keyspace::new(StoreConfig { initial_keys: n as usize, ..Default::default() });
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig { initial_keys: n as usize, ..Default::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
 
     let t = Instant::now();

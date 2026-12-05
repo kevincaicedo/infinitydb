@@ -67,7 +67,10 @@ fn gate_doc() -> Vec<u8> {
 
 fn keyspace(documents: usize) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig { initial_keys: documents, ..Default::default() });
+    let mut ks = Keyspace::new(
+        StoreConfig { initial_keys: documents, ..Default::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(
         NsSpec {
             id: NS,
@@ -116,7 +119,10 @@ fn volume_ratio(idoc: &[u8], histories: usize) -> (u64, u64, f64) {
         compile(b"$.o").expect("object path"),
     ];
     let array = model::encode_fragment(&Value::Arr(vec![Value::I64(1)])).expect("fragment");
-    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut store = keyspace_store.db_mut(0);
     let initial = CanonicalDoc::validate(idoc).expect("the fixture is canonical");
     store.json_set(b"doc", &initial, JsonSetOptions::default(), NOW).expect("initial document");

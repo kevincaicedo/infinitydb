@@ -114,9 +114,18 @@ mod tests {
 
         let n: usize = if cfg!(miri) { 500 } else { 100_000 };
         let router = SlotRouter::new_contiguous(4);
-        let mut shards: Vec<crate::Keyspace> =
-            (0..4).map(|_| crate::Keyspace::new(StoreConfig::default())).collect();
-        let mut keyspace_oracle = crate::Keyspace::new(StoreConfig::default());
+        let mut shards: Vec<crate::Keyspace> = (0..4)
+            .map(|_| {
+                crate::Keyspace::new(
+                    StoreConfig::default(),
+                    &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+                )
+            })
+            .collect();
+        let mut keyspace_oracle = crate::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut oracle = keyspace_oracle.db_mut(0);
         let now = Nanos(0);
 

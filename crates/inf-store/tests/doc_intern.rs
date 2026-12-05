@@ -34,10 +34,15 @@ fn wide_doc() -> Vec<u8> {
 fn interning_on_and_off_are_observationally_identical() {
     let doc = wide_doc();
     let mut issuer = InstanceIssuer::new();
-    let mut keyspace_off = inf_store::Keyspace::new(StoreConfig::default());
+    let mut keyspace_off = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut off = keyspace_off.db_mut(0);
-    let mut keyspace_on =
-        inf_store::Keyspace::new(StoreConfig { doc_intern_keys: true, ..StoreConfig::default() });
+    let mut keyspace_on = inf_store::Keyspace::new(
+        StoreConfig { doc_intern_keys: true, ..StoreConfig::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut on = keyspace_on.db_mut(0);
     for store in [&mut off, &mut on] {
         store
@@ -91,8 +96,10 @@ fn interning_on_and_off_are_observationally_identical() {
 
 #[test]
 fn documents_without_winning_keys_stay_plain_under_the_knob() {
-    let mut keyspace_s =
-        inf_store::Keyspace::new(StoreConfig { doc_intern_keys: true, ..StoreConfig::default() });
+    let mut keyspace_s = inf_store::Keyspace::new(
+        StoreConfig { doc_intern_keys: true, ..StoreConfig::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut s = keyspace_s.db_mut(0);
     let doc = model::encode(&Value::Obj(vec![(
         "solo".into(),
@@ -124,8 +131,10 @@ fn oversized_intern_table_stays_readable() {
     let distinct = usize::from(u16::MAX) + 1;
     let obj = || Value::Obj((0..distinct).map(|i| (format!("{i:04x}"), Value::I64(0))).collect());
     let doc = model::encode(&Value::Arr(vec![obj(), obj(), obj(), obj()])).expect("encodes");
-    let mut keyspace_on =
-        inf_store::Keyspace::new(StoreConfig { doc_intern_keys: true, ..StoreConfig::default() });
+    let mut keyspace_on = inf_store::Keyspace::new(
+        StoreConfig { doc_intern_keys: true, ..StoreConfig::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut on = keyspace_on.db_mut(0);
     on.json_set(
         b"k",

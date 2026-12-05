@@ -45,7 +45,10 @@ fn constructed_report_sums_only_disjoint_resident_domains() {
 #[test]
 fn keyspace_report_is_the_per_namespace_field_sum() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(
         NsSpec {
             id: NS,
@@ -161,10 +164,10 @@ fn corpus_shape_bytes_per_document_table() {
         let name = doc.name;
         let idoc = parser.parse(doc.json.as_bytes()).expect("reference corpus parses");
         let documents = (TARGET_LIVE_BYTES / idoc.len()).clamp(16, 65_536);
-        let mut keyspace_store = inf_store::Keyspace::new(StoreConfig {
-            initial_keys: documents,
-            ..StoreConfig::default()
-        });
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig { initial_keys: documents, ..StoreConfig::default() },
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         for index in 0..documents {
             store

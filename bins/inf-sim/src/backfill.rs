@@ -1033,7 +1033,10 @@ mod tests {
     #[test]
     fn a_walk_reports_a_planted_fault() {
         let (ns, id) = (NsId(0), IndexId(1));
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.idx_create(IndexSpec {
             id,
             generation: 1,

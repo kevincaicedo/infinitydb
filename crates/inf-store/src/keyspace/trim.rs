@@ -292,7 +292,10 @@ mod tests {
 
     /// The keyspace with an index on db 0, `[1, 2]` of them.
     fn indexed(ids: &[u32]) -> Keyspace {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for &id in ids {
             declare(&mut ks, NsId(0), IndexId(id));
         }
@@ -570,7 +573,10 @@ mod tests {
     fn the_node_hand_frees_the_spares_of_every_store_it_counts() {
         for mode in [NsMode::Memory, NsMode::Durable] {
             for tick in [false, true] {
-                let mut ks = Keyspace::new(StoreConfig::default());
+                let mut ks = Keyspace::new(
+                    StoreConfig::default(),
+                    &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+                );
                 named(&mut ks, mode, None, None);
                 declare(&mut ks, CACHE, IndexId(1));
                 fill(&mut ks, CACHE, IndexId(1), 0..20_000);

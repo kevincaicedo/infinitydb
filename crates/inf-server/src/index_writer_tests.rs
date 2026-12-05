@@ -521,7 +521,10 @@ fn a_dropping_record_leaves_at_the_first_swap() {
         section(vec![record(1, DB, IndexState::Dropping), record(2, DB, IndexState::Backfilling)])
     };
     let mut rig = Rig::of(legacy());
-    let mut cell = Keyspace::new(StoreConfig::default());
+    let mut cell = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     cell.seed_catalog(&rig.meta(), &census).expect("the cell seeds");
     assert!(cell.idx_registry().get_by_id(IndexId(1)).is_none());
@@ -535,7 +538,10 @@ fn a_dropping_record_leaves_at_the_first_swap() {
 fn cell_0_goes_quiet_after_a_rank_shift() {
     let records = vec![record(1, NAMED[0], IndexState::Ready), record(2, DB, IndexState::Ready)];
     let mut rig = Rig::of(section(records));
-    let mut cell = Keyspace::new(StoreConfig::default());
+    let mut cell = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     cell.seed_catalog(&rig.meta(), &census).expect("the cell seeds");
     for id in [IndexId(1), IndexId(2)] {

@@ -54,7 +54,8 @@ proptest! {
             },
             _ => unreachable!("strategy emits 0..3"),
         };
-        let mut keyspace_store = inf_store::Keyspace::new(cfg);
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        let mut keyspace_store = inf_store::Keyspace::new(cfg, &census);
         let mut store = keyspace_store.db_mut(0);
         let receipt = CanonicalDoc::validate(&idoc).expect("canonical fixture");
         store.json_set(b"doc", &receipt, JsonSetOptions::default(), NOW).expect("set");

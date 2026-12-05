@@ -28,7 +28,10 @@ const NOW: Nanos = Nanos::from_millis(10_000);
 
 fn durable_keyspace() -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let catalog = NsCatalog {
         next_id: NS + 1,
         entries: vec![NsSpec {

@@ -2102,7 +2102,10 @@ mod tests {
             (1, usize::MAX, b"-BUSY".as_slice()),
             (usize::MAX, 1, b"-ERR document too large".as_slice()),
         ] {
-            let mut keyspace_store = inf_store::Keyspace::new(Default::default());
+            let mut keyspace_store = inf_store::Keyspace::new(
+                Default::default(),
+                &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            );
             let mut store = keyspace_store.db_mut(0);
             let cx = durable_cx(budget, record_max);
             let mut out = inf_wire::ReplyStream::new(Vec::new());
@@ -2135,7 +2138,10 @@ mod tests {
     /// staging admission, with the doc-log scratch cleared afterwards.
     fn pop_store(budget: usize) -> (inf_store::Keyspace, Vec<u8>) {
         let config = inf_store::StoreConfig { doc_max_reply_bytes: budget, ..Default::default() };
-        let mut keyspace_store = inf_store::Keyspace::new(config);
+        let mut keyspace_store = inf_store::Keyspace::new(
+            config,
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
 
         let cx = durable_cx(usize::MAX, usize::MAX);
         let element = format!("\"{}\"", "y".repeat(40_000));
@@ -2212,7 +2218,10 @@ mod tests {
     /// one entry less pays for the walk and not for the writer's last block.
     #[test]
     fn a_reply_writer_the_meter_stops_leaves_its_refusal_alone() {
-        let mut keyspace_store = inf_store::Keyspace::new(Default::default());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            Default::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         let cx = ConnCx::try_default().expect("fixture cache allocation");
         let now = Nanos::from_millis(1);
@@ -2302,7 +2311,10 @@ mod tests {
     /// empties the set by hand to reach the one state the type rules out.
     #[test]
     fn a_committed_edit_without_a_delta_count_logs_its_full_image() {
-        let mut keyspace_store = inf_store::Keyspace::new(Default::default());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            Default::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         let cx = durable_cx(usize::MAX, usize::MAX);
         let now = Nanos::from_millis(1);
@@ -2337,7 +2349,10 @@ mod tests {
     #[test]
     fn reply_refusals_fold_into_this_cells_counters() {
         let config = inf_store::StoreConfig { doc_max_reply_bytes: 11, ..Default::default() };
-        let mut keyspace_store = inf_store::Keyspace::new(config);
+        let mut keyspace_store = inf_store::Keyspace::new(
+            config,
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         let cx = durable_cx(usize::MAX, usize::MAX);
         let now = Nanos::from_millis(1);
@@ -2394,7 +2409,10 @@ mod tests {
     /// test clears it after setup and before each refused command.
     #[test]
     fn path_refusals_change_nothing() {
-        let mut keyspace_store = inf_store::Keyspace::new(Default::default());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            Default::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut store = keyspace_store.db_mut(0);
         let cx = durable_cx(usize::MAX, usize::MAX);
         let now = Nanos::from_millis(1);

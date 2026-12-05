@@ -506,8 +506,10 @@ fn build_world(leg: PressureLeg, seed: u64) -> Rc<RefCell<World>> {
     let demote = DemotionConfig::for_budget(shape.budget, PAGE);
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let ring = demote.ring_reserve_bytes().expect("valid budget");
-    let mut ks =
-        Keyspace::new(StoreConfig { hasher: KeyHasher::from_seed(seed), ..Default::default() });
+    let mut ks = Keyspace::new(
+        StoreConfig { hasher: KeyHasher::from_seed(seed), ..Default::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     assert!(
         ks.materialize_tiered(
             NS,

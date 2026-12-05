@@ -93,7 +93,10 @@ fn drain(table: &mut TieredTable, flush: &mut TierFlush<MemFs>) {
 #[test]
 fn aggregate_va_bounds_creation_and_drop_returns_capacity() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let tier = TierSpec::for_budget(8 << 20);
     let ring = tier.demotion_config().ring_reserve_bytes().expect("valid") as u64;
     assert_eq!(ring, 16 << 20, "next_pow2(8 MiB + 1 MiB)");
@@ -135,7 +138,10 @@ fn aggregate_va_bounds_creation_and_drop_returns_capacity() {
 #[test]
 fn spec_materialization_and_hot_reload_apply_together() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let tier = TierSpec {
         disk_budget_bytes: 64 << 20,
         mutable_permille: 100,
@@ -206,7 +212,10 @@ fn spec_materialization_and_hot_reload_apply_together() {
 #[test]
 fn memory_fill_respects_each_namespace_budget() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let tier = TierSpec { mutable_permille: 100, ..TierSpec::for_budget(8 << 20) };
     ks.ns_create(tiered_spec(16, b"fill-a", tier), &census).expect("create");
     ks.ns_create(tiered_spec(17, b"fill-b", tier), &census).expect("create");
@@ -259,7 +268,10 @@ fn memory_fill_respects_each_namespace_budget() {
 #[test]
 fn disk_pressure_engages_before_the_cap() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     // Disk budget 16 MiB: the 7/8 threshold leaves 2 MiB of headroom —
     // two MAINTAIN slices — so a per-slice pressure check must observe
     // the signal strictly before the cap (the polling cadence the plane
@@ -375,7 +387,10 @@ fn namespace_drop_returns_disk_va_and_accounting_to_zero() {
     }
     let _cleanup = Cleanup(root.clone());
 
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let tier = TierSpec {
         mutable_permille: 100,
         blob_threshold_bytes: 4 << 10,
