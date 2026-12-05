@@ -1498,6 +1498,40 @@ impl CellIndexes {
         measured
     }
 
+    /// One key's run of a step-1 pass, and its end's consequence: a note
+    /// cuts the building index's rows back to `cut`, where the pass began
+    /// (ADR-0223 D17); a holder's spent meter sweeps the participating set
+    /// (D12). The end is returned: a note ends the pass.
+    fn collect_step1(
+        &mut self,
+        pass: OldPass,
+        slot: usize,
+        root: Option<MatchValue<'_>>,
+        max_matches: u32,
+        cut: OldCut,
+    ) -> Result<OldEnd, IdxMaintRefusal> {
+        let end = self.collect_old(pass, slot, root, max_matches)?;
+        match end {
+            OldEnd::Fits => {}
+            OldEnd::Noted(noted) => {
+                // The plant: the note parks the build at once, whatever the
+                // command then changes.
+                if cfg!(inf_canary_note_parks_at_open) {
+                    self.table.stop(usize::from(noted.ord), noted.cause);
+                }
+                self.scratch.note_at_step1(cut, noted);
+            }
+            OldEnd::Swept => {
+                // I-M: a stored state fits its holders, at most B, so only
+                // a test's lowered removal start reaches this (ADR-0223 D15).
+                debug_assert!(self.limits.removal_lowered(), "a holder's removal stopped");
+                self.store_counters.meter_removal_degraded += 1;
+                self.sweep();
+            }
+        }
+        Ok(end)
+    }
+
     /// The pass's indexes of the plan on one state, pushed into `old` under
     /// the bracket's caps; a stop's consequence is the verdict's (ADR-0223
     /// D15, D17): a holder's refuses, the building index's is noted.
@@ -2591,28 +2625,19 @@ impl CellStore {
         // document exists — creation, deletion, and multi-key
         // commands evaluate in full (ADR-0223 D6). Either way the
         // participating set is whole before the first evaluation
-        // (D12); the prunable shape has one key, so its one peek
-        // decides the mask first.
-        let prunable = match (keys, mutation) {
-            ([_], Some(mutation)) if !mutation.program.is_root() => Some(mutation),
-            _ => None,
-        };
-        if prunable.is_none() {
-            self.idx.window(None)?;
-            self.idx.set_participating();
-        }
-        for key in keys {
-            let hash = self.hash_key(key);
-            let CellStore { arena, index, docs, idx, .. } = self;
-            idx.scratch.note_write_key(hash, key)?;
-            if let Some(mutation) = prunable {
-                let root = peek_doc_root(arena, index, docs, key, hash);
-                let pruned = root.is_some().then_some(mutation);
-                idx.window(pruned)?;
-                if let Some(mutation) = pruned {
-                    idx.set_prune_mask(mutation);
+        // (D12).
+        match (keys, mutation) {
+            ([key], Some(mutation)) if !mutation.program.is_root() => {
+                self.idx_collect_prunable(key, mutation, max_matches)?;
+            }
+            _ => {
+                self.idx.window(None)?;
+                self.idx.set_participating();
+                for key in keys {
+                    let hash = self.hash_key(key);
+                    self.idx.scratch.note_write_key(hash, key)?;
                 }
-                idx.set_participating();
+                self.idx_collect_pass(keys, OldPass::Holders, max_matches)?;
             }
         }
         // The holders of every key first, then the building index on what
@@ -2620,7 +2645,6 @@ impl CellStore {
         // builder's; the second lookup is a builder's price alone (ADR-0223
         // D15). The building pass runs in the noted order, before `open`
         // sorts the write set, which pairs each key with its run.
-        self.idx_collect_pass(keys, OldPass::Holders, max_matches)?;
         let absent = self.idx.scratch.prune_mask;
         let building = self.idx.table.plan(Half::Removal(absent)).building();
         // The building pass's rows begin here: its share is reserved apart.
@@ -2631,6 +2655,31 @@ impl CellStore {
         }
         self.idx.scratch.debug_assert_runs_in_old();
         self.idx.reserve_new_side(building, cut)
+    }
+
+    /// Step 1 of the prunable shape, one key: its one lookup decides the
+    /// mask before any evaluation (ADR-0223 D6, D12), and the holders'
+    /// pass measures the root it found, so a store with no building index
+    /// looks the key up once.
+    fn idx_collect_prunable(
+        &mut self,
+        key: &[u8],
+        mutation: &PathMutation,
+        max_matches: u32,
+    ) -> Result<(), IdxMaintRefusal> {
+        let hash = self.hash_key(key);
+        let CellStore { arena, index, docs, idx, .. } = self;
+        let slot = idx.scratch.note_write_key(hash, key)?;
+        let root = peek_doc_root(arena, index, docs, key, hash);
+        let pruned = root.is_some().then_some(mutation);
+        idx.window(pruned)?;
+        if let Some(mutation) = pruned {
+            idx.set_prune_mask(mutation);
+        }
+        idx.set_participating();
+        let cut = idx.scratch.old_cut();
+        idx.collect_step1(OldPass::Holders, slot, root, max_matches, cut)?;
+        Ok(())
     }
 
     /// One pass of step 1 over the write set. The building index's stop is
@@ -2647,24 +2696,9 @@ impl CellStore {
             let hash = self.idx.scratch.write_keys[slot].hash;
             let CellStore { arena, index, docs, idx, .. } = self;
             let root = peek_doc_root(arena, index, docs, key, hash);
-            match idx.collect_old(pass, slot, root, max_matches)? {
-                OldEnd::Fits => {}
-                OldEnd::Noted(noted) => {
-                    // The plant: the note parks the build at once, whatever the
-                    // command then changes.
-                    if cfg!(inf_canary_note_parks_at_open) {
-                        idx.table.stop(usize::from(noted.ord), noted.cause);
-                    }
-                    idx.scratch.note_at_step1(cut, noted);
-                    return Ok(());
-                }
-                OldEnd::Swept => {
-                    // I-M: a stored state fits its holders, at most B, so only
-                    // a test's lowered removal start reaches this (ADR-0223 D15).
-                    debug_assert!(idx.limits.removal_lowered(), "a holder's removal stopped");
-                    idx.store_counters.meter_removal_degraded += 1;
-                    idx.sweep();
-                }
+            let end = idx.collect_step1(pass, slot, root, max_matches, cut)?;
+            if matches!(end, OldEnd::Noted(_)) {
+                return Ok(());
             }
         }
         Ok(())
