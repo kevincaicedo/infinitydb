@@ -27,8 +27,9 @@
 //! `proto-max-bulk-len` the run sets: the larger of the parser's frame bound and the largest
 //! program frame, plus the codec's per-op overhead; and every cell's queue high water at most its
 //! byte mark, one frame and the receive buffers completed before the disarm lands (one in this
-//! net, which applies a disarm at once), a deviation from ADR-0212 D7's mark and one frame. F4: a schedule ends when every client
-//! holds every reply and every subscriber every message; cells that make no progress for
+//! net, which applies a disarm at once), a deviation from ADR-0212 D7's mark and one frame.
+//! F4: a schedule ends when every client holds every reply and every subscriber every message;
+//! cells that make no progress for
 //! [`QUIET_STEPS`] steps while any is owed are quiescent with a client that reads all it is sent
 //! still waiting: red, read at each end and at each wait for a schedule's frames to be parsed.
 //! Every reply that is an error is red.

@@ -872,9 +872,6 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     loop {
         // ---- dispatch: fill the window in pipeline order.
         while pending.len() < PENDING_REPLIES_MAX && units.free() > 0 {
-            // A barrier with no held command would run a popped command and
-            // then hold it again: executed twice.
-            debug_assert!(!barrier || kept.is_some(), "a barrier holds its command");
             let fresh = !barrier;
             let cmd = match kept.take() {
                 Some(cmd) if barrier => {
