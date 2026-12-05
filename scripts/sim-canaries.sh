@@ -1851,6 +1851,7 @@ ordered_rows=(
   # ADR-0139 A1, D4's overwrite row: a document overwritten by a value that is not a document,
   # with no bracket covering its key, leaves its entries through its hook. Planted, the overwrite
   # runs no hook and the old entries stay in the trees.
+  "inf_canary_overwrite_not_a_death crate-test inf-store test:index_maint_meter a_string_over_a_noted_document_parks_the_build the build converged over a string's old entries"
   "inf_canary_overwrite_runs_no_hook crate-test inf-store test:index_prospect an_overwrite_or_a_death_with_no_bracket_runs_the_old_documents_hook after the overwrite and the death"
   # The owner pump is one task of its cell, made at plane start before the cell serves; its
   # class's one slot is full at assembly (ADR-0177 D2). Planted, plane start makes a second, and

@@ -654,7 +654,18 @@ impl CellStore {
         write: RecordWrite<'_>,
     ) -> Result<(), OpError> {
         let old_payload = existing.map(|(addr, len)| doc::payload_of(&self.arena, addr, len));
+        #[cfg(feature = "doc")]
+        let overwrites_document = self.idx.bracket_open()
+            && write.kind.record_kind() != RecordKind::JsonDoc
+            && existing.is_some_and(|(addr, _)| {
+                record_at(&self.arena, addr).type_tag() == TypeTag::JsonDoc
+            });
         self.write_record_carrying(key, existing, write)?;
+        #[cfg(feature = "doc")]
+        if overwrites_document {
+            let hash = self.hash_key(key);
+            self.idx.overwritten(hash, key);
+        }
         if let Some(payload) = old_payload {
             self.docs.release(payload);
         }

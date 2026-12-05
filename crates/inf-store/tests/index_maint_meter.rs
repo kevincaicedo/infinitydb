@@ -533,6 +533,34 @@ fn a_lost_bracket_closes_the_index_its_admit_noted() {
     assert_eq!(phase(&ks, 1), AttachState::Vetoed, "the holder it measured closes too");
 }
 
+/// `SET` (one key) and `MSET` (two) of strings over documents the build
+/// holds, its stop noted at step 1 under a lowered entry cap: the overwrite
+/// is a covered death, a change the bracket's end reads, so the build parks.
+/// No admit publishes a string, so nothing else marks the change.
+#[test]
+fn a_string_over_a_noted_document_parks_the_build() {
+    for keys in [&[&b"k0"[..]][..], &[b"k0", b"k1"]] {
+        let mut ks = building_beside_holder();
+        let json = format!(r#"{{"h":{},"x":{}}}"#, array(8, "0"), array(600, "1"));
+        for key in keys {
+            put(&mut ks, key, &json);
+        }
+        let lowered =
+            MaintLimits { insert_entries_max: 1_024, entries_max: 512, ..MaintLimits::SHIPPED };
+        ks.db_mut(0).maint_limits_for_test(lowered);
+        ks.idx_bracket_enter(NS).expect("the guard is free");
+        let bracket = ks.idx_bracket_begin(NS, keys, None).expect("admitted");
+        for key in keys {
+            ks.db_mut(0).set(key, b"x", SetOptions::default(), NOW).expect("set");
+        }
+        ks.idx_bracket_commit(NS, bracket);
+        ks.idx_bracket_exit(NS);
+        let red = "the build converged over a string's old entries";
+        assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{red}: {} keys", keys.len());
+        assert_eq!(phase(&ks, 1), AttachState::Converged, "the holder serves");
+    }
+}
+
 // ---- the in-place lane ------------------------------------------------------
 
 /// `{"v":[0 × 600],"w":[1 × 600],"n":1}` under index 1 on `$.v[*]`, converged,
