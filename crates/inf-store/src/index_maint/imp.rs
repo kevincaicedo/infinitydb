@@ -9,8 +9,9 @@ use inf_doc::{MatchValue, PathProgram, TapeDoc};
 use inf_foundation::{KeyHasher, fault};
 
 use super::{
-    IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, PathMutation, RebuildRequest,
-    SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX, programs_disjoint,
+    BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, PathMutation,
+    RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX,
+    programs_disjoint,
 };
 use crate::doc;
 use crate::index::Index;
@@ -101,21 +102,26 @@ impl ScratchEntry {
 }
 
 /// One write-set key of the open bracket: its hash (the prefilter),
-/// its bytes (the identity — ADR-0139 D4), the `old` range its
-/// pre-image evaluated into, and its admit with the `new` range an
-/// image stage holds.
+/// its bytes (the identity — ADR-0139 D4), the two `old` runs its
+/// pre-image evaluated into (the holders', then the building index's),
+/// and its admit with the `new` range an image stage holds.
+///
+/// Each field is as narrow as its bound, so the key stays the 40 B
+/// ADR-0223 D10 budgets: `key_len` is at most `MAX_KEY_LEN` = 255; an
+/// `old` index is below `BRACKET_ENTRY_CAP` (an [`OldRun`]); `new` keeps
+/// `u32` ends because a discarded stage's dead entries stay in it, past
+/// the phase's cap.
 #[derive(Copy, Clone, Debug)]
 struct WriteKey {
     hash: u64,
     key_off: u32,
-    key_len: u16,
+    new_start: u32,
+    new_end: u32,
+    old: [OldRun; 2],
+    key_len: u8,
     /// False for an argv key longer than `MAX_KEY_LEN`: it cannot
     /// name a record, is not copied, and never tests as a member.
     named: bool,
-    old_start: u32,
-    old_end: u32,
-    new_start: u32,
-    new_end: u32,
     admit: AdmitState,
     /// The key's record died inside the bracket where D4 covers the
     /// death: a change the bracket's end reads (ADR-0223 D17).
@@ -123,6 +129,45 @@ struct WriteKey {
 }
 
 const _: () = assert!(size_of::<WriteKey>() == 40, "a write-set key is 40 B");
+const _: () = assert!(MAX_KEY_LEN <= u8::MAX as usize, "a named key's length fits u8");
+
+/// A write key's run of `old` entries, both ends inclusive; `None` is the
+/// empty run. `old` takes only what the pre-image phase's sums admit, at
+/// most `BRACKET_ENTRY_CAP` = 2¹⁶ entries, so an entry's index fits `u16`
+/// where an exclusive end would not.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct OldRun(Option<RunEnds>);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct RunEnds {
+    first: u16,
+    last: u16,
+}
+
+const _: () = assert!(BRACKET_ENTRY_CAP <= u16::MAX as usize + 1, "an old index fits u16");
+
+impl OldRun {
+    const EMPTY: OldRun = OldRun(None);
+
+    /// The run `[start, end)` of `old`.
+    fn of(start: usize, end: usize) -> OldRun {
+        debug_assert!(start <= end, "a run's start is not past its end");
+        debug_assert!(end <= BRACKET_ENTRY_CAP, "old holds what its sums took");
+        if start == end {
+            return OldRun::EMPTY;
+        }
+        // In range: `end ≤ BRACKET_ENTRY_CAP` = `u16::MAX + 1` (above).
+        OldRun(Some(RunEnds { first: start as u16, last: (end - 1) as u16 }))
+    }
+
+    /// The run as a range of `old`.
+    fn range(self) -> core::ops::Range<usize> {
+        match self.0 {
+            None => 0..0,
+            Some(ends) => usize::from(ends.first)..usize::from(ends.last) + 1,
+        }
+    }
+}
 
 /// One write-set key's admit (ADR-0223 D5): an admit is not a
 /// publication. Only the publishing write moves a key to `Published`,
@@ -464,16 +509,15 @@ impl MaintScratch {
             grow(&mut self.write_key_bytes, key.len())?;
             self.write_key_bytes.extend_from_slice(key);
         }
-        let at = self.old.len() as u32;
         self.write_keys.push(WriteKey {
             hash,
             key_off,
-            key_len: if named { key.len() as u16 } else { 0 },
-            named,
-            old_start: at,
-            old_end: at,
             new_start: 0,
             new_end: 0,
+            old: [OldRun::EMPTY; 2],
+            // In range: a named key is at most `MAX_KEY_LEN` bytes.
+            key_len: if named { key.len() as u8 } else { 0 },
+            named,
             admit: AdmitState::Unadmitted,
             died: false,
         });
@@ -514,9 +558,15 @@ impl MaintScratch {
     }
 
     /// The entries and key bytes of `range` in `list`.
-    fn span(list: &[ScratchEntry], start: u32, end: u32) -> (usize, usize) {
-        let range = &list[start as usize..end as usize];
+    fn span(list: &[ScratchEntry], range: core::ops::Range<usize>) -> (usize, usize) {
+        let range = &list[range];
         (range.len(), range.iter().map(|e| usize::from(e.len)).sum())
+    }
+
+    /// The entries and key bytes of both of `wk`'s `old` runs.
+    fn old_span(&self, wk: &WriteKey) -> (usize, usize) {
+        let [holders, building] = wk.old.map(|run| MaintScratch::span(&self.old, run.range()));
+        (holders.0 + building.0, holders.1 + building.1)
     }
 
     /// Adds to `ins`, per attach ordinal, the distinct entries of `slot`'s
@@ -529,11 +579,15 @@ impl MaintScratch {
         let wk = self.write_keys[slot];
         let MaintScratch { bytes, old, new, .. } = self;
         let order = |e: &ScratchEntry| (e.ord & ORD_MASK, e.key_in(bytes));
-        let old = &mut old[wk.old_start as usize..wk.old_end as usize];
+        for run in wk.old {
+            old[run.range()].sort_unstable_by(|a, b| order(a).cmp(&order(b)));
+        }
         let new = &mut new[wk.new_start as usize..wk.new_end as usize];
-        old.sort_unstable_by(|a, b| order(a).cmp(&order(b)));
         new.sort_unstable_by(|a, b| order(a).cmp(&order(b)));
-        let mut held = old.iter().filter(|e| e.ord & ORD_DEAD == 0).peekable();
+        // The two runs hold disjoint ordinals: an entry is held where either
+        // holds it.
+        let held_in = |run: OldRun| old[run.range()].iter().filter(|e| e.ord & ORD_DEAD == 0);
+        let mut held = wk.old.map(|run| held_in(run).peekable());
         let mut previous = None;
         for entry in new.iter().filter(|e| e.ord & ORD_DEAD == 0) {
             let at = order(entry);
@@ -541,8 +595,12 @@ impl MaintScratch {
                 continue;
             }
             previous = Some(at);
-            while held.next_if(|e| order(e) < at).is_some() {}
-            if held.peek().is_none_or(|e| order(e) != at) {
+            let mut is_held = false;
+            for run in &mut held {
+                while run.next_if(|e| order(e) < at).is_some() {}
+                is_held |= run.peek().is_some_and(|e| order(e) == at);
+            }
+            if !is_held {
                 ins[entry.ordinal()] += 1;
             }
         }
@@ -588,8 +646,10 @@ impl MaintScratch {
             if !same_key && !cfg!(inf_canary_cover_by_hash) {
                 continue;
             }
-            for entry in &mut old[wk.old_start as usize..wk.old_end as usize] {
-                entry.ord |= ORD_DEAD;
+            for run in wk.old {
+                for entry in &mut old[run.range()] {
+                    entry.ord |= ORD_DEAD;
+                }
             }
         }
     }
@@ -1777,8 +1837,9 @@ impl CellIndexes {
         let start = self.scratch.new.len();
         let MaintScratch { old, new, write_keys, new_sums, .. } = &mut self.scratch;
         let from = write_keys[source_slot];
-        grow(new, (from.old_end - from.old_start) as usize)?;
-        for entry in &old[from.old_start as usize..from.old_end as usize] {
+        let [holders, building] = from.old.map(OldRun::range);
+        grow(new, holders.len() + building.len())?;
+        for entry in old[holders].iter().chain(&old[building]) {
             // A forgotten entry's key died at the gate, and its hook
             // removed what the entry claimed.
             if entry.ord & ORD_DEAD == 0 {
@@ -1808,11 +1869,13 @@ impl CellIndexes {
         let (mut staged, mut staged_bytes) = (0usize, 0usize);
         let (mut pending, mut pending_bytes) = (0usize, 0usize);
         for wk in &scratch.write_keys {
-            let (old, old_bytes) = MaintScratch::span(&scratch.old, wk.old_start, wk.old_end);
+            let (old, old_bytes) = scratch.old_span(wk);
             match wk.admit {
                 AdmitState::Staged(Stage::Image) | AdmitState::Published(Stage::Image) => {
-                    let (new, new_bytes) =
-                        MaintScratch::span(&scratch.new, wk.new_start, wk.new_end);
+                    let (new, new_bytes) = MaintScratch::span(
+                        &scratch.new,
+                        wk.new_start as usize..wk.new_end as usize,
+                    );
                     staged += new;
                     staged_bytes += new_bytes;
                 }
@@ -2257,6 +2320,7 @@ impl CellStore {
             let hash = self.hash_key(key);
             let CellStore { arena, index, docs, idx, .. } = self;
             let noted = idx.scratch.note_write_key(hash, key)?;
+            let start = idx.scratch.old.len();
             let root = peek_doc_root(arena, index, docs, key, hash);
             if let Some(mutation) = prunable {
                 let pruned = root.is_some().then_some(mutation);
@@ -2267,7 +2331,7 @@ impl CellStore {
                 idx.set_participating();
             }
             idx.collect(Phase::Old, hash, root, max_matches)?;
-            idx.scratch.write_keys[noted].old_end = idx.scratch.old.len() as u32;
+            idx.scratch.write_keys[noted].old[0] = OldRun::of(start, idx.scratch.old.len());
         }
         self.idx.reserve_new_side()
     }
