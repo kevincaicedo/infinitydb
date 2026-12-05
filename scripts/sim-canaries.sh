@@ -1267,9 +1267,11 @@ ordered_rows=(
   # its pools inside the window, and the per-thread counter sees them.
   "inf_canary_admit_reserves_nothing crate-test inf-store test:index_admit_alloc after_publication_the_trees_allocate_nothing the commit-half called the allocator"
   # A walk counts the store's holders with the walking index, on one meter and the caps' sums
-  # (ADR-0223 D15). Planted, the walking index is measured alone, and the second build converges.
+  # (ADR-0223 D15). Planted, the walking index is measured alone, and the second build converges:
+  # the schedule's store then holds a document its converged indexes cannot hold together.
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_later_index_that_passes_the_ceiling_parks_its_own_build the walking index measured alone"
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_later_index_that_passes_the_entry_cap_parks_its_own_build the walking index measured alone"
+  "inf_canary_backfill_one_index crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged passes its converged indexes together"
   # A barrier hold keeps every barrier on the files it names: a standalone sync, a write's
   # linked sync and a write-through write, each whole until the hold lifts. Planted,
   # hold_barriers keeps standalone syncs alone, and the frame barriers complete while held.
