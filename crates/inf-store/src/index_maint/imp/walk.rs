@@ -81,7 +81,9 @@ impl CellIndexes {
         if let Some((role, stop)) = stopped {
             let cause = match verdict(Site::Walk, role, stop, 1) {
                 Verdict::Park(cause) => cause,
-                // No kept index is planned in a walk until it is read (S6).
+                // A walk's plan holds no kept index while *kept* is unread, so
+                // only a holder's stop or the walking index's own reaches here
+                // (ADR-0223 D18).
                 other @ (Verdict::Refuse(_)
                 | Verdict::Decline
                 | Verdict::Degrade(_)

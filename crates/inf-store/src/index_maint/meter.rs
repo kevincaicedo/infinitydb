@@ -95,8 +95,8 @@ pub(crate) fn count_owed(
     (indexes as u64) * (tape_bytes as u64) > threshold
 }
 
-/// Why one state's evaluation under one index stopped (ADR-0223 §1.3's
-/// rows): its own measure, or a shortage.
+/// Why one state's evaluation under one index stopped (the stop table of
+/// ADR-0223 D15, D17, D18): its own measure, or a shortage.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EvalStop {
     /// The state's meter is spent; it stays spent for every index after.

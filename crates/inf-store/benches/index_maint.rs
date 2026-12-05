@@ -36,7 +36,7 @@
 //!   of 4 or 64 indexes over 2,000 documents of at most 1 or 2 KiB, the
 //!   others converged: median ns a document and the counts a document
 //!   (ADR-0223 D15's skip: 0 at n × b ≤ T, 63 at 64 × 2 KiB; else `VACUOUS`).
-//! - `walk_utf8_250` — A1's weight (the record's F9): a walk over documents of
+//! - `walk_utf8_250` — A1's weight (ADR-0223 A1 rule 1): a walk over documents of
 //!   4,096 strings of 250 B sharing a 234 B prefix, median ns a unit, beside
 //!   `walk_s05_corpus`, S05's documents, its control. Rejected at ≥ 31 ns.
 //!

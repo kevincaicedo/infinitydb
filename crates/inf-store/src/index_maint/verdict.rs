@@ -150,8 +150,8 @@ mod tests {
         }
     }
 
-    /// Every planned cell of ADR-0223 §1.3's table, each stop and both write-set
-    /// sizes, against the table read independently here.
+    /// Every planned cell of the stop table (ADR-0223 D15, D17, D18), each stop
+    /// and both write-set sizes, against the table read independently here.
     #[test]
     fn every_planned_cell_answers_the_table() {
         for stop in STOPS {

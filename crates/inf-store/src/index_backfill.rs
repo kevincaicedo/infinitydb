@@ -391,8 +391,8 @@ impl CellStore {
             self.free_record(hash, addr, len);
             self.note_reap_lazy();
             out.reaped += 1;
-            // A record reaped weighs its own; its hook's charges and entries
-            // are the run of deaths' (ADR-0223 D15, M4.5-S55 S7).
+            // A record reaped weighs one unit (ADR-0223 A1 rule 1); its hook's
+            // charges and entries are not yet in the tick's units.
             let mut reaped = EntryCharges::default();
             reaped.reap();
             left.spend(reaped.units(), out);
