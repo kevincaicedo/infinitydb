@@ -137,15 +137,17 @@ impl MaintScratch {
         for wk in &self.write_keys {
             debug_assert!(wk.old[0].range().end <= build.cut.old, "a holder's row past the cut");
         }
+        // The plant: a kept builder leaves with its rows uncut.
+        let uncut = cfg!(inf_canary_kept_build_leaves_uncut) && build.sum == BuildSum::Held;
         // The plant: the runs the building pass wrote are kept.
         let planted =
             [cfg!(inf_canary_note_keeps_ranges), cfg!(inf_canary_step4_note_keeps_ranges)];
-        if !planted[usize::from(step4)] {
+        if !planted[usize::from(step4)] && !uncut {
             for wk in &mut self.write_keys {
                 wk.old[1] = OldRun::EMPTY;
             }
         }
-        if !(cfg!(inf_canary_step4_note_keeps_old) && step4) {
+        if !(cfg!(inf_canary_step4_note_keeps_old) && step4) && !uncut {
             self.old.truncate(build.cut.old);
             self.old_sums = build.cut.old_sums;
         }
@@ -154,7 +156,7 @@ impl MaintScratch {
             self.bytes.truncate(build.cut.bytes);
         }
         // The plant: the staged rows stay.
-        let kept = cfg!(inf_canary_step4_note_keeps_stages) && step4;
+        let kept = (cfg!(inf_canary_step4_note_keeps_stages) && step4) || uncut;
         // The plant: the build's rows cut as a tail, from its first one on.
         let first = (cfg!(inf_canary_step4_note_cuts_tail) && step4)
             .then(|| self.new.iter().position(|e| e.ord & ORD_DEAD == 0 && e.ordinal() == ord))

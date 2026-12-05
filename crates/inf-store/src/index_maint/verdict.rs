@@ -28,7 +28,10 @@ pub(crate) enum Site {
 /// An index's role in a plan, in the order an insert half measures them
 /// (ADR-0223 D15).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the kept roles are planned once kept is read"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a counted kept index is planned with the strike")
+)]
 pub(crate) enum Role {
     /// A converged index; in a replay a loaded one.
     Holder,

@@ -1472,12 +1472,13 @@ fn a_move_after_a_note_stages_no_build_row() {
     assert!(!entries(&ks, 2).iter().any(|(_, at)| *at == target), "{red}");
 }
 
-/// `building_beside_holder`'s store with `s`, a document of build rows
+/// `building_beside_holder`'s store, or with `kept` the kept builder's, with
+/// `s`, a document of build rows
 /// alone, and a volatile member of a colliding family whose other nine
 /// members hold the holder's rows: the gate's eviction of it walks an alias
 /// group past its bound, so its hook is `Over`.
-fn hook_over_beside_a_move() -> Keyspace {
-    let mut ks = building_beside_holder();
+fn hook_over_beside_a_move(kept: bool) -> Keyspace {
+    let mut ks = if kept { kept_building_beside_holder() } else { building_beside_holder() };
     for member in b'b'..=b'j' {
         put(&mut ks, &alias_key(25, member), r#"{"h":[0]}"#);
     }
@@ -1495,7 +1496,7 @@ fn hook_over_beside_a_move() -> Keyspace {
 fn a_hook_parked_build_leaves_the_bracket() {
     use inf_foundation::fault::{self, FaultSpec};
     use inf_store::fault::IDX_RESERVE_REFUSE;
-    let mut ks = hook_over_beside_a_move();
+    let mut ks = hook_over_beside_a_move(false);
     let red = "`RENAME` refused for a parked build's tree";
     ks.idx_bracket_enter(NS).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(NS, &[b"s", b"t"], None).expect("admitted");
@@ -1513,6 +1514,107 @@ fn a_hook_parked_build_leaves_the_bracket() {
     assert_eq!(phase(&ks, 2), over, "the hook's park");
     let trips = ks.idx_counters(NS, IndexId(2)).expect("attached").degraded_trips;
     assert_eq!(trips, 1, "the bracket's end stopped the parked build again");
+}
+
+/// Index 1 on `$.h[*]` and index 2 on `$.x[*]` converged, then index 2
+/// rebuilt (ADR-0216 D5) and one document into its walk of two: a kept
+/// builder beside a holder (ADR-0223 D18).
+fn kept_building_beside_holder() -> Keyspace {
+    let mut ks = keyspace(&["$.h[*]".to_string(), "$.x[*]".to_string()]);
+    for key in [&b"d0"[..], b"d1"] {
+        put(&mut ks, key, r#"{"h":[0]}"#);
+    }
+    ks.idx_registry_mut().set_catalog_state(IndexId(2), IndexState::Ready).expect("edge");
+    ks.idx_rebuild(IndexId(2), 3).expect("a ready index rebuilds");
+    ks.idx_backfill_tick(NOW, SLICE);
+    assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "VACUOUS: index 2 walks again");
+    ks
+}
+
+/// The kept builder's stop at `prospect` refuses the write (ADR-0223 D18):
+/// a state it cannot hold under a lowered B. A never-kept one is noted.
+fn assert_builder_kept(ks: &mut Keyspace) {
+    let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    let past = format!(r#"{{"h":[0],"x":{}}}"#, array(1_100, "1"));
+    let answer = set_all(ks, &[(b"k9", past)]);
+    let flood = Err(OpError::IndexMaintenance(IdxMaintRefusal::EntryFlood));
+    assert_eq!(answer, flood, "VACUOUS: the builder is not read as kept");
+    ks.db_mut(0).maint_limits_for_test(MaintLimits::SHIPPED);
+}
+
+/// W24 (ADR-0223 D15, D18; I21): a `RENAME s KEY` under a kept builder stages
+/// its rows of `s` with the holders', so the commit moves its entries to the
+/// target at once; its walk then ends with a tree equal to a rebuild's.
+#[test]
+fn a_kept_builder_is_staged_with_the_holders() {
+    let mut ks = kept_building_beside_holder();
+    assert_builder_kept(&mut ks);
+    put(&mut ks, b"s", r#"{"x":[1,2,3]}"#);
+    let answer = bracketed_keys(&mut ks, &[b"s", KEY], |store| store.rename(b"s", KEY, NOW));
+    assert_eq!(answer, Ok(Ok(true)), "the move refused under a kept builder");
+    let red = "a kept builder's entries missing at a `RENAME`'s target";
+    assert_eq!(key_entries(&ks, 2).len(), 3, "{red}");
+    settle(&mut ks, &[1, 2], 64);
+    assert_eq!(phase(&ks, 2), AttachState::Converged, "the walk ends");
+    assert_eq!(key_entries(&ks, 2), rebuilt(&mut ks, "$.x[*]"), "{red}: at the walk's end");
+}
+
+/// W24 (ADR-0223 D17, D18; I21): `DEL a KEY` where the kept builder cannot
+/// hold `KEY`'s stored state, its own key's stop under a lowered removal
+/// start: noted at step 1, its rows and runs of both keys cut, the `DEL`
+/// admitted and the build parked by its own measure.
+#[test]
+fn a_kept_builders_note_cuts_its_runs() {
+    let mut ks = kept_building_beside_holder();
+    put(&mut ks, b"a", r#"{"h":[0],"x":[1]}"#);
+    put(&mut ks, KEY, &format!(r#"{{"h":[0],"x":{}}}"#, array(600, "1")));
+    let lowered = MaintLimits { removal_entries_max: 100, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    let answer =
+        bracketed_keys(&mut ks, &[b"a", KEY], |store| (store.del(b"a", NOW), store.del(KEY, NOW)));
+    let red = "a kept builder left the bracket and holds a row";
+    assert_eq!(answer, Ok((true, true)), "{red}: the `DEL` refused");
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "the noted build parks");
+    assert!(degraded(&ks, 1).is_empty(), "the holder degraded");
+    assert!(key_entries(&ks, 1).is_empty(), "the holder keeps the deleted key");
+}
+
+/// W24 (ADR-0223 D9, D17; I21, I24): the gate's hook `Over` parks a kept
+/// builder inside a `RENAME`'s bracket: its rows are cut in the same call,
+/// so the move stages none of them, and the `RENAME` is admitted.
+#[test]
+fn a_hook_parked_kept_builder_leaves_the_bracket() {
+    let mut ks = hook_over_beside_a_move(true);
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[b"s", b"t"], None).expect("admitted");
+    gate_evicts_volatile(&mut ks);
+    let answer = ks.db_mut(0).rename(b"s", b"t", NOW);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+    assert_eq!(ks.idx_counters_total().alias_walk_over, 1, "VACUOUS: the hook's walk is Over");
+    assert_eq!(answer, Ok(true), "the move refused under a parked kept builder");
+    let over = AttachState::Parked(ParkedBy::Stop(StopCause::Over));
+    assert_eq!(phase(&ks, 2), over, "the hook's park");
+}
+
+/// I24 (ADR-0223 D12, D13, D18): a kept builder an `Over` parked keeps its
+/// participating bit and is never noted, so a bracket lost after the hook
+/// closes it: the loss stops it again, `Over` standing, and owes its rebuild.
+#[test]
+fn an_over_parked_kept_builder_is_lost_with_its_bracket() {
+    let mut ks = hook_over_beside_a_move(true);
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[b"s", b"t"], None).expect("admitted");
+    gate_evicts_volatile(&mut ks);
+    assert_eq!(ks.db_mut(0).rename(b"s", b"t", NOW), Ok(true), "the move admitted");
+    std::mem::forget(bracket);
+    ks.idx_bracket_exit(NS);
+    assert_eq!(ks.idx_counters_total().alias_walk_over, 1, "VACUOUS: the hook's walk is Over");
+    let over = AttachState::Parked(ParkedBy::Stop(StopCause::Over));
+    assert_eq!(phase(&ks, 2), over, "the loss keeps the hook's cause");
+    let lost = ks.idx_counters(NS, IndexId(2)).expect("attached").lost_rebuilding;
+    assert_eq!(lost, 1, "the kept builder left the lost set: its `lost_rebuild` unset");
 }
 
 // ---- backfill ---------------------------------------------------------------

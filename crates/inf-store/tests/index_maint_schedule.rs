@@ -537,11 +537,30 @@ impl Judge {
     /// building index's stop is noted, never the write's (ADR-0223 D17).
     fn refusal_owed(&self, before: &Phases, store: usize, key: u8, new: Option<&Value>) -> bool {
         let closed = self.indexes.iter().any(|ix| ix.store == store && ix.closed);
-        let holders = self.paths(before, store, is_holder);
+        let mut held = self.paths(before, store, is_holder);
         let old_unfit = self.docs[store]
             .get(&key)
-            .is_some_and(|old| !old.fits(Half::Removal, holders.iter().copied()));
-        closed || old_unfit || new.is_some_and(|new| !new.fits(Half::Insert, holders))
+            .is_some_and(|old| !old.fits(Half::Removal, held.iter().copied()));
+        // A kept builder is held at step 4, its stop the write's refusal, unless
+        // its own key's old state noted it at step 1 (ADR-0223 D18).
+        let builder = self.builder(before, store).filter(|ix| ix.kept);
+        if let Some(ix) = builder.filter(|ix| !self.old_unfit_with(before, ix, key)) {
+            held.push(ix.path);
+        }
+        closed || old_unfit || new.is_some_and(|new| !new.fits(Half::Insert, held))
+    }
+
+    /// The building index of `store`, kept or not.
+    fn builder(&self, before: &Phases, store: usize) -> Option<&Index> {
+        self.indexes.iter().find(|ix| ix.store == store && is_building(before[&ix.id]))
+    }
+
+    /// Whether the key's old state passes the converged ones and `ix` together.
+    fn old_unfit_with(&self, before: &Phases, ix: &Index, key: u8) -> bool {
+        let mut together = self.paths(before, ix.store, is_holder);
+        together.push(ix.path);
+        let old = self.docs[ix.store].get(&key);
+        old.is_some_and(|old| !old.fits(Half::Removal, together.iter().copied()))
     }
 
     /// Whether the key-bytes cap alone owes a write's refusal: of the old
@@ -568,13 +587,12 @@ impl Judge {
     /// document's new one passes on what the converged ones left: noted at
     /// step 1 or at its admit, and parked by the write (ADR-0223 D17).
     fn noted(&self, before: &Phases, store: usize, key: u8, new: Option<&Value>) -> Option<u32> {
-        let ix = self.indexes.iter().find(|ix| ix.store == store && is_building(before[&ix.id]))?;
+        let ix = self.builder(before, store)?;
         let mut together = self.paths(before, store, is_holder);
         together.push(ix.path);
-        let old_unfit = self.docs[store]
-            .get(&key)
-            .is_some_and(|old| !old.fits(Half::Removal, together.iter().copied()));
-        let new = new.filter(|value| matches!(value, Value::Doc { .. }));
+        let old_unfit = self.old_unfit_with(before, ix, key);
+        // A kept builder's stop at step 4 refuses: an admitted write never notes it there.
+        let new = new.filter(|value| matches!(value, Value::Doc { .. }) && !ix.kept);
         let new_unfit = new.is_some_and(|new| !new.fits(Half::Insert, together));
         (old_unfit || new_unfit).then_some(ix.id)
     }

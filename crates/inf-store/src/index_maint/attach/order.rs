@@ -43,10 +43,13 @@ pub(crate) enum HookSet {
 }
 
 /// One pass over the table in D15's order: the holders by ordinal, then the
-/// building one. Four words on the stack; nothing allocated.
+/// building one, its role by its *kept* bit. Four words on the stack; nothing
+/// allocated.
 pub(crate) struct MeasurePlan {
     holders: u64,
     building: Option<usize>,
+    /// The building one is kept (ADR-0223 D18): a held role.
+    building_kept: bool,
     /// The planned indexes whose entries the half does not push.
     counted: u64,
 }
@@ -145,6 +148,13 @@ impl AttachedIndex {
         TurnKey(rank && !self.lost_rebuild, rank && self.kept == Kept::No, self.id.0)
     }
 
+    /// A building index that is kept: a served one rebuilt, or a boot's
+    /// seed of a `Ready` one (ADR-0223 D18). A builder is never struck, and
+    /// a strike of a dead walk reads as kept.
+    fn builds_kept(&self) -> bool {
+        self.kept != Kept::No
+    }
+
     /// A holder (a converged index, and in a replay a loaded one) or the
     /// store's one building index: what a plan measures.
     fn measured(&self) -> bool {
@@ -155,10 +165,15 @@ impl AttachedIndex {
     }
 }
 
+/// A builder's role in a plan: a kept one is held (ADR-0223 D15, D18).
+fn builder_role(kept: bool) -> Role {
+    if kept { Role::KeptBuilding } else { Role::Building }
+}
+
 impl AttachTable {
     /// The plan of one half over this table's states.
     pub(crate) fn plan(&self, half: Half) -> MeasurePlan {
-        let mut plan = MeasurePlan { holders: 0, building: None, counted: 0 };
+        let mut plan = MeasurePlan { holders: 0, building: None, building_kept: false, counted: 0 };
         let (unpruned, walking, absent) = match half {
             Half::Removal(pruned) => (!pruned, None, 0),
             // The pruned are planned too, for their count.
@@ -185,6 +200,7 @@ impl AttachTable {
                 AttachState::Building(token) if walking.is_none_or(|t| t == token) => {
                     if walking.is_some() || unpruned & bit != 0 {
                         plan.building = Some(ord);
+                        plan.building_kept = entry.builds_kept();
                     }
                 }
                 // The plant: a queued index is measured as a holder.
@@ -226,7 +242,7 @@ impl AttachTable {
             plan.holders &= plan.holders - 1;
             (ord, Role::Holder)
         } else {
-            (plan.building.take()?, Role::Building)
+            (plan.building.take()?, builder_role(plan.building_kept))
         };
         let owed = if plan.counted & (1 << ord) != 0 { Owed::Count } else { Owed::Evaluate };
         Some(Measured { entry: &mut self.entries[ord], ord, role, owed })
@@ -239,7 +255,7 @@ impl AttachTable {
     pub(crate) fn builder(&self) -> Option<(usize, Role)> {
         let building = |e: &AttachedIndex| matches!(e.state, AttachState::Building(_));
         let ord = self.entries.iter().position(building)?;
-        Some((ord, Role::Building))
+        Some((ord, builder_role(self.entries[ord].builds_kept())))
     }
 
     /// The participating index at `ord`, while a holder or building: the
@@ -250,7 +266,7 @@ impl AttachTable {
         let planted = cfg!(inf_canary_queued_is_live);
         let entry = self.entries.get_mut(ord).filter(|e| e.measured() || planted)?;
         let role = match entry.state {
-            AttachState::Building(_) => Role::Building,
+            AttachState::Building(_) => builder_role(entry.builds_kept()),
             AttachState::Queued
             | AttachState::Loaded
             | AttachState::Converged

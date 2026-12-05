@@ -1799,7 +1799,11 @@ impl CellIndexes {
     fn stage_rows(&mut self, from: &WriteKey, target_hash: u64, build: bool) {
         let apart = self.scratch.apart_ord();
         let MaintScratch { old, new, new_sums, build: share, .. } = &mut self.scratch;
-        let [holders, building] = from.old.map(OldRun::range);
+        let [holders, mut building] = from.old.map(OldRun::range);
+        // The plant: a kept builder's run is left out of the held share.
+        if cfg!(inf_canary_kept_old_unheld) && matches!(share, Some(b) if b.sum == BuildSum::Held) {
+            building = 0..0;
+        }
         for entry in old[holders].iter().chain(&old[building]) {
             // A forgotten entry's key died at the gate, and its hook
             // removed what the entry claimed.

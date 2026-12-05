@@ -1716,6 +1716,13 @@ ordered_rows=(
   "inf_canary_idx_stale_uncounted crate-test inf-server lib only_an_applied_delta_writes_and_only_a_dropped_one_is_stale writer.stale_counted"
   # A Create on a tiered namespace is accepted: no boot decodes its payload (D3, D11).
   "inf_canary_idx_tiered_accepted crate-test inf-store test:index_book a_create_on_a_tiered_namespace_is_refused the payload decodes at a boot"
+  # A kept builder leaves its bracket, by its own key's note at step 1 or the hook's park, with
+  # its rows cut (ADR-0223 D17, D18). Planted, its rows stay.
+  "inf_canary_kept_build_leaves_uncut crate-test inf-store test:index_maint_meter a_kept_builders_note_cuts_its_runs a kept builder left the bracket and holds a row"
+  "inf_canary_kept_build_leaves_uncut crate-test inf-store test:index_maint_meter a_hook_parked_kept_builder_leaves_the_bracket a kept builder left the bracket and holds a row"
+  # A kept builder's rows are the held share's (ADR-0223 D18): a move stages them with the
+  # holders'. Planted, its run is left out, and the target loses its entries.
+  "inf_canary_kept_old_unheld crate-test inf-store test:index_maint_meter a_kept_builder_is_staged_with_the_holders a kept builder's entries missing at a"
   # A keyed wait dropped under its queue's hold keeps its slot until the hold is released
   # (ADR-0177 D4), so the hold reads that slot and no later occupant. Planted, the drop frees the
   # slot at once, and the gate holds one slot fewer than the model.
