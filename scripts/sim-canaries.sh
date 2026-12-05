@@ -2065,6 +2065,10 @@ ordered_rows=(
   # A flush releases every hold on its store in its step (ADR-0212 D9, A1.3). Planted, it keeps
   # the holds on its store's live versions, and their holder reads on in the new arena.
   "inf_canary_reply_flush_keeps_holds crate-test inf-store lib a_flush_releases_every_hold_on_its_store flushed live source"
+  # A held retirement lowers its store's `maxmemory` comparable as an inline free would, and the
+  # retained free moves it no further (ADR-0212 OD-13). Planted, the arena's retained versions
+  # stay in its report, and a hold flags its namespace.
+  "inf_canary_reply_retained_in_comparable crate-test inf-store lib a_held_version_leaves_its_namespace_budget_at_its_retirement flagged its namespace"
   # A victim's named store is found by its id (ADR-0212 D9). Planted, it is taken by its
   # position, the free lands in another store, and the instance assert fires.
   "inf_canary_reply_victim_store_by_position crate-test inf-store lib a_victim_in_a_named_store_is_found_by_its_id another store instance"

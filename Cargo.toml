@@ -431,6 +431,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_flush_keeps_holds)',
     'cfg(inf_canary_reply_lie)',
     'cfg(inf_canary_reply_outcome_untagged)',
+    'cfg(inf_canary_reply_retained_in_comparable)',
     'cfg(inf_canary_reply_victim_store_by_position)',
     'cfg(inf_canary_request_raise_relaxed)',
     'cfg(inf_canary_request_read_relaxed)',

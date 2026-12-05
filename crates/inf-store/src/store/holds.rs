@@ -203,6 +203,11 @@ impl HeldArena {
 
     /// What this arena keeps for retired versions.
     pub(crate) fn retained(&self) -> Retained {
+        // The plant: retired versions left in their store's report, so a
+        // hold moves the `maxmemory` comparable until the retained free.
+        if cfg!(inf_canary_reply_retained_in_comparable) {
+            return Retained::default();
+        }
         self.retained
     }
 
@@ -1800,6 +1805,45 @@ mod cap_tests {
             "the DEL passed its cap by more than the one version a key retires: {}",
             table.retained_high_water_bytes(),
         );
+    }
+
+    /// A version a reader holds leaves its store's `maxmemory` comparable at
+    /// its retirement, as an inline free would (ADR-0212 OD-13): a namespace
+    /// near its `MAXMEMORY` whose stalled reader holds an overwritten value
+    /// is not flagged and refuses no write; the cap then frees that version
+    /// from another store's step, and the namespace's report does not move.
+    /// A comparable that keeps held bytes flags the namespace for a hold.
+    #[test]
+    fn a_held_version_leaves_its_namespace_budget_at_its_retirement() {
+        let mut ks = cell(u64::MAX);
+        let census = CapCensus::new(CellId(0)).0;
+        let spec = NsSpec {
+            id: NsId(16),
+            name: b"budget".to_vec(),
+            mode: NsMode::Memory,
+            fsync: None,
+            policy: None,
+            maxmemory: Some(1 << 20),
+            tier: None,
+        };
+        ks.ns_create(spec, &census).expect("create");
+        let ns = Lent::Named(NsId(16));
+        let used = |ks: &mut Keyspace| ks.ns_store_mut(NsId(16)).expect("materialized").used_bytes();
+        let big = 600 << 10;
+        set(&mut ks, ns, b"v", big);
+        let hold = capture(&mut ks, ns, b"v", 1, 0);
+        set(&mut ks, ns, b"v", big + 1);
+        ks.refresh_pressure();
+        assert!(!ks.ns_over_limit(NsId(16)), "a held version flagged its namespace");
+        assert!(matches!(ks.ns_free_for_write(NsId(16), NOW), Some(Ok(()))), "a hold refused");
+        let before = used(&mut ks);
+        assert!(before < 1 << 20, "the new value alone: {before}");
+        let charge = holds(&mut ks).retained_charge_bytes();
+        holds(&mut ks).retained_cap_bytes = charge;
+        let _fresher = retire_held(&mut ks, Lent::Db(0), b"x", 2, 5);
+        assert_eq!(holds(&mut ks).retained_charge_bytes(), MIN, "the namespace's version freed");
+        assert_eq!(used(&mut ks), before, "the retained free moved its namespace's report");
+        assert_eq!(pull(&mut ks, 1, &hold, 6), Pulled::Released);
     }
 
     /// The cap frees the cell's oldest Queued version first, though it lies in
