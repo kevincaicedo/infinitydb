@@ -1388,7 +1388,7 @@ fn a_refused_build_share_is_noted_at_every_admit() {
         let mut ks = capped_beside_holder(BRACKET_CAP_SHIPPED);
         ks.db_mut(0).maint_limits_for_test(MaintLimits::SHIPPED);
         put(&mut ks, KEY, &format!(r#"{{"h":[0],"x":{}}}"#, array(wide, "1")));
-        fault::arm(point, FaultSpec::Always);
+        fault::arm(inf_store::fault::IDX_ADMIT_BUILD_REFUSE, FaultSpec::Always);
         let answer = match leg {
             Leg::Prospect => {
                 let json = format!(r#"{{"h":[0],"x":{}}}"#, array(2 * wide, "2"));

@@ -89,6 +89,24 @@ impl MaintScratch {
         }
     }
 
+    /// A measured index's sum and growth at step 4 (ADR-0223 D10, D15): a
+    /// never-kept builder's rows on its own sum, checked on the held one's
+    /// plus it, its growth its own; `settle_sums` counts the rows after.
+    /// The plants: the held sum takes them; or they are checked alone.
+    pub(super) fn measure_sums(
+        &self,
+        role: Role,
+        begin: ScratchMark,
+    ) -> (Option<PhaseSums>, PhaseSums, Growth) {
+        let shared = cfg!(inf_canary_step4_sums_shared);
+        let apart = (role == Role::Building && !shared).then_some(begin.apart).flatten();
+        match apart {
+            Some(sum) if cfg!(inf_canary_step4_build_sum_alone) => (apart, sum, Growth::BuildStep4),
+            Some(sum) => (apart, self.new_sums.plus(sum.span()), Growth::BuildStep4),
+            None => (None, self.new_sums, Growth::Held),
+        }
+    }
+
     /// The build share's sum, where the builder is never-kept.
     pub(super) fn apart_sum(&self) -> Option<PhaseSums> {
         match self.build {
@@ -168,15 +186,15 @@ impl MaintScratch {
 
     /// The build's share on top of the held one's: a stop, never the
     /// write's refusal, so only `verdict` answers it (ADR-0223 D10, D17).
-    /// `point` stands in for the allocator's refusal, and fires only where
-    /// the share needs capacity the bracket does not own.
-    pub(super) fn grow_build(&mut self, spans: Spans, point: &'static str) -> Result<(), EvalStop> {
+    /// `growth`'s point stands in for the allocator's refusal, and fires
+    /// only where the share needs capacity the bracket does not own.
+    pub(super) fn grow_build(&mut self, spans: Spans, growth: Growth) -> Result<(), EvalStop> {
         let entries = spans.held.entries + spans.build.entries;
         let key_bytes = spans.held.key_bytes + spans.build.key_bytes;
         if owns(&self.new, entries) && owns(&self.bytes, key_bytes) {
             return Ok(());
         }
-        if fault::fire(point) {
+        if growth.refused() {
             return Err(EvalStop::Scratch);
         }
         let grown = grow(&mut self.new, entries).and_then(|()| grow(&mut self.bytes, key_bytes));

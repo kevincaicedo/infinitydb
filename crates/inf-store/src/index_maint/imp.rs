@@ -322,19 +322,37 @@ fn owns<T>(buf: &Vec<T>, additional: usize) -> bool {
 /// bracket already owns is free; anything more is a `try_reserve`,
 /// and the `idx_scratch_refuse` fault point stands in for its failure.
 fn grow<T>(buf: &mut Vec<T>, additional: usize) -> Result<(), IdxMaintRefusal> {
-    grow_at(buf, additional, crate::fault::IDX_SCRATCH_REFUSE)
+    grow_at(buf, additional, Growth::Held)
 }
 
-/// `grow`, `point` standing in for the allocator's refusal.
-fn grow_at<T>(
-    buf: &mut Vec<T>,
-    additional: usize,
-    point: &'static str,
-) -> Result<(), IdxMaintRefusal> {
+/// Whose growth a scratch buffer's is: the fault point that stands in for
+/// the allocator's refusal of it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Growth {
+    /// The held share's, a death's and a walk's: `idx_scratch_refuse`.
+    Held,
+    /// A never-kept builder's share at step 1: `idx_new_side_build_refuse`.
+    BuildStep1,
+    /// The same at step 4: `idx_admit_build_refuse`.
+    BuildStep4,
+}
+
+impl Growth {
+    fn refused(self) -> bool {
+        match self {
+            Growth::Held => fault::fire(crate::fault::IDX_SCRATCH_REFUSE),
+            Growth::BuildStep1 => fault::fire(crate::fault::IDX_NEW_SIDE_BUILD_REFUSE),
+            Growth::BuildStep4 => fault::fire(crate::fault::IDX_ADMIT_BUILD_REFUSE),
+        }
+    }
+}
+
+/// `grow`, `growth`'s fault point standing in for the allocator's refusal.
+fn grow_at<T>(buf: &mut Vec<T>, additional: usize, growth: Growth) -> Result<(), IdxMaintRefusal> {
     if owns(buf, additional) {
         return Ok(());
     }
-    if fault::fire(point) {
+    if growth.refused() {
         return Err(IdxMaintRefusal::ReserveMemory);
     }
     buf.try_reserve(additional).map_err(|_| IdxMaintRefusal::ReserveMemory)
@@ -349,18 +367,18 @@ fn push_entry(
     ord: u16,
     hash: u64,
 ) -> Result<(), EvalStop> {
-    push_entry_at(bufs, sums, (encoded, ord, hash), crate::fault::IDX_SCRATCH_REFUSE)
+    push_entry_at(bufs, sums, (encoded, ord, hash), Growth::Held)
 }
 
-/// `push_entry`, `point` standing in for the growth's refusal.
+/// `push_entry` under `growth`'s fault point.
 fn push_entry_at(
     (bytes, list): (&mut Vec<u8>, &mut Vec<ScratchEntry>),
     (sums, limits): (&mut PhaseSums, &MaintLimits),
     (encoded, ord, hash): (&[u8], u16, u64),
-    point: &'static str,
+    growth: Growth,
 ) -> Result<(), EvalStop> {
     sums.take(encoded.len(), limits)?;
-    let grown = grow_at(bytes, encoded.len(), point).and_then(|()| grow_at(list, 1, point));
+    let grown = grow_at(bytes, encoded.len(), growth).and_then(|()| grow_at(list, 1, growth));
     if grown.is_err() {
         // The take is undone: what the sums hold is what was pushed.
         *sums = PhaseSums { entries: sums.entries - 1, key_bytes: sums.key_bytes - encoded.len() };
@@ -1287,8 +1305,7 @@ impl CellIndexes {
         scratch.grow_held(held)?;
         let rest =
             Span { entries: all.entries - held.entries, key_bytes: all.key_bytes - held.key_bytes };
-        let point = crate::fault::IDX_NEW_SIDE_BUILD_REFUSE;
-        let Err(stop) = scratch.grow_build(Spans { held, build: rest }, point) else {
+        let Err(stop) = scratch.grow_build(Spans { held, build: rest }, Growth::BuildStep1) else {
             return Ok(());
         };
         match verdict(Site::Step1, Role::Building, stop, keys) {
@@ -1657,29 +1674,13 @@ impl CellIndexes {
                 meter.share_with_building();
             }
             let begin = scratch.mark();
-            // A never-kept builder's rows stand on its own sum, checked on
-            // the held one's plus it; `settle_sums` counts the rows after.
-            // The plants: the held sum takes them; or they are checked alone.
-            let apart = (role == Role::Building && !cfg!(inf_canary_step4_sums_shared))
-                .then_some(begin.apart)
-                .flatten();
-            let alone = cfg!(inf_canary_step4_build_sum_alone);
-            let mut sums = match apart {
-                Some(apart) if alone => apart,
-                Some(apart) => scratch.new_sums.plus(apart.span()),
-                None => scratch.new_sums,
-            };
-            // The build's growth is its own: its refusal a stop (ADR-0223 D10).
-            let point = match apart {
-                Some(_) => crate::fault::IDX_ADMIT_BUILD_REFUSE,
-                None => crate::fault::IDX_SCRATCH_REFUSE,
-            };
+            let (apart, mut sums, growth) = scratch.measure_sums(role, begin);
             let measured = if push {
                 let MaintScratch { bytes, new, key_buf, .. } = &mut *scratch;
                 let skips = Skips::Counted;
                 eval_keys(&mut index, &mut meter, root, &limits, key_buf, skips, |encoded| {
                     let row = (encoded, ord as u16, hash);
-                    push_entry_at((bytes, new), (&mut sums, &caps), row, point)
+                    push_entry_at((bytes, new), (&mut sums, &caps), row, growth)
                 })
             } else {
                 let key_buf = &mut scratch.key_buf;
@@ -1774,8 +1775,7 @@ impl CellIndexes {
         self.scratch.grow_held(only(spans.held))?;
         self.stage_rows(&from, target_hash, false);
         let build = Spans { held: Span::default(), build: only(spans.build) };
-        let point = crate::fault::IDX_ADMIT_BUILD_REFUSE;
-        match self.scratch.grow_build(build, point) {
+        match self.scratch.grow_build(build, Growth::BuildStep4) {
             Ok(()) => self.stage_rows(&from, target_hash, true),
             Err(stop) => self.build_stop(Site::Prospect, stop)?,
         }
@@ -1882,8 +1882,8 @@ impl CellIndexes {
         // plant: the build's share checked alone.
         let build = staged.build.plus(pending.build);
         let both = if cfg!(inf_canary_step4_build_sum_alone) { build } else { held.plus(build) };
-        let point = crate::fault::IDX_ADMIT_BUILD_REFUSE;
-        let stop = both.past(&caps).map_or_else(|| self.scratch.grow_build(pending, point), Err);
+        let grown = || self.scratch.grow_build(pending, Growth::BuildStep4);
+        let stop = both.past(&caps).map_or_else(grown, Err);
         match stop {
             Ok(()) => Ok(()),
             Err(stop) => self.build_stop(site, stop),
