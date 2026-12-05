@@ -31,6 +31,9 @@
 //! a slim build compiles it out entirely (it refuses index-bearing
 //! catalogs, ADR-0216 D11.5).
 
+#[cfg(feature = "doc")]
+use crate::index_key::KeySkip;
+
 /// The maintenance rules this binary keeps its trees under (ADR-0139
 /// D11): `1` = group identity and coverage by entry point and full key.
 /// A sidecar written under any other value is discarded and rebuilt
@@ -67,108 +70,137 @@ pub const SCRATCH_RETAIN_ENTRIES: usize = 4096;
 #[cfg(feature = "doc")]
 const WRITE_SET_LINEAR_MAX: usize = 64;
 
-/// Why the bracket refused the command, before any effect of it (ADR-0072
-/// D7.1: nothing changed). The store returns the cause; the server maps it
-/// to its refusal class and renders the reply (ADR-0172 D2).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum IdxMaintRefusal {
-    /// The allocator refused what an admit's trees must own (a chunk, a page
-    /// on its path, the heap's heads) or the bracket's scratch
-    /// (`idx_reserve_refuse`, `idx_backing_refuse`, `idx_scratch_refuse`).
-    /// Retryable: memory can come back (ADR-0139 A1.4).
-    ReserveMemory,
-    /// A tree's node ids, or its heap's chunks, cannot hold the need: no
-    /// retry succeeds until the index is rebuilt or shrinks (A1.4;
-    /// `idx_heap_full`).
-    ReserveIds,
-    /// The pre-image's evaluation, or at the admit the post-image's or its
-    /// bound, overflowed the entry, match or key-bytes caps.
-    EntryFlood,
-    /// A begin while the cell's guard is held: one bracket a cell at a
-    /// time (ADR-0139 A1.1). A defect of the plane, never of the input.
-    NoBracket,
-    /// The bracket meets an index a lost bracket closed, and that index's
-    /// rebuild walks by itself: retrying succeeds once the walk ends on this
-    /// cell (ADR-0139 A1.4's fifth row).
-    RebuildWindowWalking,
-    /// The same, where the rebuild cannot walk by itself: its walk is parked,
-    /// or its rebuild is asked with no program yet to run it. Retrying cannot
-    /// succeed until a rebuild runs (A1.4's sixth row).
-    RebuildWindowStopped,
-}
-
-/// The rebuild a lost bracket asks for one index on this cell (ADR-0139
-/// A1.1 step 3; ADR-0216 D6). Apart from the window: the rebuild's apply
-/// clears the request, and the end of the walk it starts clears the window.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum RebuildRequest {
-    /// Nothing is asked.
-    None,
-    /// A loss closed the index here; whether it asks is the catalog's to
-    /// say, which the keyspace reads at the same guard's exit.
-    Owed,
-    /// The catalog read `Ready` at the loss: the node-wide `Rebuild` delta
-    /// (a new generation) is asked for, every cell re-walking.
-    Asked,
-}
-
-/// Assertion strictness for one maintenance pass (ADR-0072 D5: op
-/// semantics are identical — only the found/fresh debug checks differ).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum MaintMode {
-    /// Live path and rebuild-from-scratch.
-    Strict,
-    /// S06 sidecar tail-replay: remove-may-miss / insert-may-exist.
-    CatchUp,
-}
-
-/// One begun index bracket (ADR-0139 A1.1): `idx_bracket_begin` returns it
-/// and only `idx_bracket_commit` takes it, so the write set is noted and
-/// hashed once, at the begin. Neither `Copy` nor `Clone`. Rust makes it
-/// affine, not linear: a token dropped on some branch compiles, so a
-/// bracket's span is also held by the cell's guard, whose exit finds a mark
-/// that no commit cleared. A drop without its commit is a debug assertion.
+mod bracket;
 #[cfg(feature = "doc")]
-#[must_use = "a bracket ends only in its commit"]
-#[derive(Debug)]
-pub struct IndexBracket {
-    /// The begin set its store's open mark: the store had a live index.
-    opened: bool,
+pub use bracket::IndexBracket;
+pub use bracket::{IdxMaintRefusal, MaintMode, RebuildRequest};
+
+/// Maintenance counters (ADR-0139 D8; skip vocabulary ADR-0074 D6).
+/// Population: **cell** — one index on one store, or the store itself
+/// for the death- and bracket-scoped events; the fold is the node.
+/// Nothing skips, prunes, degrades or suppresses silently (L10).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdxCounters {
+    /// Sparse-index skips (missing path / type mismatch / null) — the
+    /// DynamoDB *feature*, surfaced anyway.
+    pub skipped_sparse: u64,
+    pub skipped_inexact: u64,
+    pub skipped_nan: u64,
+    pub skipped_toolong: u64,
+    pub maint_inserts: u64,
+    pub maint_removes: u64,
+    /// Brackets in which the static path-overlap prune skipped both
+    /// evaluations for this index (§4.1 arithmetic made observable).
+    pub maint_prunes: u64,
+    pub degraded_trips: u64,
+    /// Removals suppressed because another member of the ref's alias
+    /// group holds the key (ADR-0139 D2 rule 2).
+    pub alias_kept: u64,
+    /// Enumerations that found at least one alias.
+    pub alias_groups: u64,
+    /// Scratch entries marked *held* — the alias marking's work. An
+    /// equal run is marked once, so this is at most the entries the
+    /// removals evaluated, however often a member repeats a value.
+    pub alias_held_marks: u64,
+    /// Deaths whose hash was in the open bracket's write set while their
+    /// full key was not — the cases a hash-only coverage rule got wrong.
+    pub cover_alias: u64,
+    /// Documents overwritten by a value that is not a document whose hook
+    /// ran: no open bracket covered the key (ADR-0139 A1, D4's overwrite
+    /// row).
+    pub cover_overwrite: u64,
+    /// Enumerations that crossed a walk budget (`AliasWalk::Over`).
+    pub alias_walk_over: u64,
+    /// The longest probe chain an enumeration loaded, in control groups
+    /// (a maximum, not a sum).
+    pub alias_walk_groups_max: u64,
+    /// Write-set keys that died at an eviction entry point inside their
+    /// own bracket (ADR-0139 D4's forget).
+    pub gate_forget: u64,
+    /// Pruned brackets whose key died in the command body.
+    pub prune_void: u64,
+    /// Brackets whose scope ended with their mark still set: no commit ran,
+    /// and the indexes they took part in closed (ADR-0139 A1.1).
+    pub bracket_lost: u64,
+    /// A gauge, not a count: indexes a lost bracket closed that no walk begun
+    /// after the loss has ended yet (ADR-0139 A1.1's window).
+    pub lost_rebuilding: u64,
+    /// Brackets refused at `begin` because they met a closed index.
+    pub window_refused: u64,
+    /// Admits made on an indexed store (`prospect`, `admit_in_place`,
+    /// `admit_move`): the placement's witness, since an exit before its
+    /// write makes none (ADR-0223 D5).
+    pub admit_calls: u64,
+    /// Keys a commit-half found staged and not published: the stage
+    /// dropped, the key evaluated from the store.
+    pub staged_at_close: u64,
+    /// Stages a second admit of the same key discarded before its own.
+    pub stages_discarded: u64,
+    /// Chunks the admits' reservations allocated (ADR-0139 D5): ≈ 0 a
+    /// bracket in steady state, since a close keeps the chunk a pool needs.
+    pub reserve_chunks: u64,
+    /// Admits refused `Reserve` at their trees' reservation.
+    pub reserve_refused: u64,
+    /// Kept bits a walk's end took from the indexes it struck (ADR-0223
+    /// D18).
+    pub kept_struck: u64,
+    /// Calls on an attach entry whose state their edge does not leave: a
+    /// defect, counted in release builds, asserted in debug ones.
+    pub attach_defects: u64,
+    /// Insert halves a pruned index's count walked (ADR-0223 D15).
+    pub prune_counted: u64,
+    /// Admits step 4's measure refused (ADR-0223 D15, D14).
+    pub meter_refused: u64,
 }
 
-#[cfg(feature = "doc")]
-impl IndexBracket {
-    /// The token of a begin that set its store's open mark.
-    fn opened() -> IndexBracket {
-        IndexBracket { opened: true }
+impl IdxCounters {
+    pub(crate) fn absorb(&mut self, other: &IdxCounters) {
+        self.skipped_sparse += other.skipped_sparse;
+        self.skipped_inexact += other.skipped_inexact;
+        self.skipped_nan += other.skipped_nan;
+        self.skipped_toolong += other.skipped_toolong;
+        self.maint_inserts += other.maint_inserts;
+        self.maint_removes += other.maint_removes;
+        self.maint_prunes += other.maint_prunes;
+        self.degraded_trips += other.degraded_trips;
+        self.alias_kept += other.alias_kept;
+        self.alias_groups += other.alias_groups;
+        self.alias_held_marks += other.alias_held_marks;
+        self.cover_alias += other.cover_alias;
+        self.cover_overwrite += other.cover_overwrite;
+        self.alias_walk_over += other.alias_walk_over;
+        self.alias_walk_groups_max = self.alias_walk_groups_max.max(other.alias_walk_groups_max);
+        self.gate_forget += other.gate_forget;
+        self.prune_void += other.prune_void;
+        self.bracket_lost += other.bracket_lost;
+        self.lost_rebuilding += other.lost_rebuilding;
+        self.window_refused += other.window_refused;
+        self.admit_calls += other.admit_calls;
+        self.staged_at_close += other.staged_at_close;
+        self.stages_discarded += other.stages_discarded;
+        self.reserve_chunks += other.reserve_chunks;
+        self.reserve_refused += other.reserve_refused;
+        self.kept_struck += other.kept_struck;
+        self.attach_defects += other.attach_defects;
+        self.prune_counted += other.prune_counted;
+        self.meter_refused += other.meter_refused;
     }
 
-    /// The token of a begin on a store with no live index: no mark set.
-    pub(crate) fn unopened() -> IndexBracket {
-        IndexBracket { opened: false }
+    #[cfg(feature = "doc")]
+    fn note_walk(&mut self, groups: u32) {
+        self.alias_walk_groups_max = self.alias_walk_groups_max.max(u64::from(groups));
     }
 
-    /// Ends the token's life at its commit: the commit is the bracket's end.
-    pub(crate) fn into_opened(self) -> bool {
-        let opened = self.opened;
-        core::mem::forget(self);
-        opened
+    #[cfg(feature = "doc")]
+    fn note_skip(&mut self, skip: KeySkip) {
+        match skip {
+            KeySkip::Sparse => self.skipped_sparse += 1,
+            KeySkip::Inexact => self.skipped_inexact += 1,
+            KeySkip::NotANumber => self.skipped_nan += 1,
+            KeySkip::TooLong => self.skipped_toolong += 1,
+        }
     }
 }
-
-#[cfg(feature = "doc")]
-impl Drop for IndexBracket {
-    fn drop(&mut self) {
-        // A token lost while a panic unwinds is the panic's to report.
-        debug_assert!(
-            std::thread::panicking(),
-            "an index bracket's token was dropped without its commit"
-        );
-    }
-}
-
-mod counters;
-pub use counters::IdxCounters;
 
 #[cfg(feature = "doc")]
 mod attach;

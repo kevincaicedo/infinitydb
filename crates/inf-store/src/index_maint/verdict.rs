@@ -1,5 +1,5 @@
 //! What a stop does, one total function (ADR-0223 D15, D17, D18): the site
-//! the evaluation ran at, the stopping index's role in the plan, why it
+//! the evaluation ran at, the stopping index's role in the measuring order, why it
 //! stopped and how many keys the write set holds decide the consequence.
 //! No caller decides one: every stop of a measured state is answered here.
 
