@@ -890,41 +890,47 @@ fn a_command_that_changes_nothing_leaves_its_noted_build() {
     // A new entry under the holder, so the admit reserves and the fault fires.
     let refused = parse(r#"{"h":[5],"x":[1]}"#);
     let refused = CanonicalDoc::validate(&refused).expect("canonical fixture");
-    let legs = ["RENAMENX answering 0", "-OOM", "a refused admit", "RENAME"];
-    for leg in legs {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    enum Leg {
+        RenameNxAnswersZero,
+        GateOom,
+        RefusedAdmit,
+        Rename,
+    }
+    for leg in [Leg::RenameNxAnswersZero, Leg::GateOom, Leg::RefusedAdmit, Leg::Rename] {
         let mut ks = two_past_the_build();
         ks.idx_bracket_enter(NS).expect("the guard is free");
         let bracket = ks.idx_bracket_begin(NS, &[b"k0", b"k1"], None).expect("admitted");
         match leg {
-            "RENAMENX answering 0" => assert!(ks.db_mut(0).exists(b"k1", NOW), "the target"),
-            "-OOM" => {
+            Leg::RenameNxAnswersZero => assert!(ks.db_mut(0).exists(b"k1", NOW), "the target"),
+            Leg::GateOom => {
                 ks.set_pressure(pressure(1));
                 assert!(ks.free_for_write(NOW).is_err(), "a 1-byte limit answers -OOM");
                 ks.set_pressure(pressure(0));
             }
-            "a refused admit" => {
+            Leg::RefusedAdmit => {
                 fault::arm(IDX_RESERVE_REFUSE, FaultSpec::Always);
                 let set = ks.db_mut(0).json_set(b"k0", &refused, Default::default(), NOW);
                 fault::disarm(IDX_RESERVE_REFUSE);
                 let refusal = Err(OpError::IndexMaintenance(IdxMaintRefusal::ReserveMemory));
                 assert_eq!(set.map(drop), refusal, "the admit refused");
             }
-            _ => assert_eq!(ks.db_mut(0).rename(b"k0", b"k1", NOW), Ok(true)),
+            Leg::Rename => assert_eq!(ks.db_mut(0).rename(b"k0", b"k1", NOW), Ok(true)),
         }
         ks.idx_bracket_commit(NS, bracket);
         ks.idx_bracket_exit(NS);
-        if leg == "RENAME" {
+        if leg == Leg::Rename {
             assert_eq!(phase(&ks, 2), parked_by_own_measure(), "the published twin parks");
             continue;
         }
         let red = "the build parked by a command that changed nothing";
-        assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "{leg}: {red}");
+        assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "{leg:?}: {red}");
         let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
         ks.db_mut(0).maint_limits_for_test(lowered);
         settle(&mut ks, &[1, 2], 64);
-        assert_eq!(phase(&ks, 2), AttachState::Converged, "{leg}: the build went on");
+        assert_eq!(phase(&ks, 2), AttachState::Converged, "{leg:?}: the build went on");
         let docs = [(b"k0".to_vec(), 1), (b"k1".to_vec(), 1)];
-        assert_eq!(entries(&ks, 2), expected(&docs), "{leg}: equal to a fresh tree");
+        assert_eq!(entries(&ks, 2), expected(&docs), "{leg:?}: equal to a fresh tree");
     }
 }
 
