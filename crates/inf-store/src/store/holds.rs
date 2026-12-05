@@ -33,7 +33,6 @@ use inf_log::NsId;
 use super::CellStore;
 use crate::doc::{DocPayload, DocStore};
 use crate::instance::InstanceId;
-use crate::keyspace::NamedStore;
 use crate::limits::REPLY_RETAINED_CHARGE_BYTES_MIN;
 
 /// The store a lend borrows (ADR-0224 D1), and a version's store in its
@@ -754,17 +753,81 @@ impl<'a> StoreMut<'a> {
     }
 }
 
+/// One materialized named-namespace store with its per-namespace pressure
+/// state (ADR-0068 D2 budget leg). Its store is reachable only through
+/// [`NamedStore::store`] and a lend: no `&mut CellStore` leaves this module.
+pub(crate) struct NamedStore {
+    pub(crate) id: NsId,
+    store: Box<CellStore>,
+    /// This cell's share of the spec's `MAXMEMORY` (`maxmemory /
+    /// budget_shares`, floored at 1 so a sub-cell-count budget stays a
+    /// budget); 0 = no per-namespace budget (the inheritance leg).
+    pub(crate) budget_share: u64,
+    /// Cached `used > budget_share`: the same one-branch write-path pattern
+    /// as the global `over_limit`, recomputed at the same touch points
+    /// (`Keyspace::refresh_pressure`).
+    pub(crate) over_limit: bool,
+}
+
+impl NamedStore {
+    pub(crate) fn new(id: NsId, store: Box<CellStore>, budget_share: u64) -> NamedStore {
+        NamedStore { id, store, budget_share, over_limit: false }
+    }
+
+    /// The store, to read.
+    pub(crate) fn store(&self) -> &CellStore {
+        &self.store
+    }
+}
+
 /// The cell's two store containers (ADR-0224 D1): the numbered databases,
 /// materialized on first touch, and the named stores, kept in id order so
-/// a lend finds one by binary search and a victim's store by its id.
+/// a lend finds one by binary search and a victim's store by its id. Both
+/// are private: a store is added by `materialize_db` or `insert_named`,
+/// mutated only through a lend, and dropped only by `drop_named` or
+/// `drop_all_named`, which unlink its retained versions first.
 pub(crate) struct CellStores {
-    pub(crate) dbs: [Option<Box<CellStore>>; crate::keyspace::DEFAULT_DBS],
-    pub(crate) named: Vec<NamedStore>,
+    dbs: [Option<Box<CellStore>>; crate::keyspace::DEFAULT_DBS],
+    named: Vec<NamedStore>,
 }
 
 impl CellStores {
     pub(crate) fn new() -> Self {
         Self { dbs: Default::default(), named: Vec::new() }
+    }
+
+    /// Database `db`, when materialized.
+    pub(crate) fn db(&self, db: usize) -> Option<&CellStore> {
+        self.dbs.get(db).and_then(|store| store.as_deref())
+    }
+
+    /// The materialized databases, in index order.
+    pub(crate) fn dbs(&self) -> impl Iterator<Item = (usize, &CellStore)> {
+        let dbs = self.dbs.iter().enumerate();
+        dbs.filter_map(|(db, store)| store.as_deref().map(|store| (db, store)))
+    }
+
+    /// The named stores, in id order.
+    pub(crate) fn named(&self) -> &[NamedStore] {
+        &self.named
+    }
+
+    /// The named stores' pressure fields, to write: a `NamedStore` lends no
+    /// `&mut CellStore`, and a slice adds or drops none.
+    pub(crate) fn named_mut(&mut self) -> &mut [NamedStore] {
+        &mut self.named
+    }
+
+    /// Materializes database `db` with `store`.
+    pub(crate) fn materialize_db(&mut self, db: usize, store: CellStore) {
+        debug_assert!(self.dbs[db].is_none(), "database {db} materialized twice");
+        self.dbs[db] = Some(Box::new(store));
+    }
+
+    /// Materializes a named store at `at`, its place in id order.
+    pub(crate) fn insert_named(&mut self, at: usize, entry: NamedStore) {
+        debug_assert_eq!(self.named_position(entry.id), Err(at), "a named store out of id order");
+        self.named.insert(at, entry);
     }
 
     /// The position of named store `id`, or where it would be inserted.

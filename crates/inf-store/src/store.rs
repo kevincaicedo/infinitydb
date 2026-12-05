@@ -43,7 +43,7 @@ pub use holds::{
     Answer, ArenaKind, CellHolds, CellLend, HeldMark, HoldId, Lent, OtherArenas, StoreMut, Unheld,
     VersionKey,
 };
-pub(crate) use holds::{CellStores, HeldArena, StoreKey};
+pub(crate) use holds::{CellStores, HeldArena, NamedStore, StoreKey};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 

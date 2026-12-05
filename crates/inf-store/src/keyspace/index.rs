@@ -132,9 +132,9 @@ impl Keyspace {
     #[cfg(feature = "doc")]
     pub(crate) fn existing_store(&self, ns: NsId) -> Option<&CellStore> {
         if ns.0 < FIRST_NAMED_NS_ID {
-            self.stores.dbs.get(ns.0 as usize).and_then(|s| s.as_deref())
+            self.stores.db(ns.0 as usize)
         } else {
-            self.stores.named.iter().find(|e| e.id == ns).map(|e| e.store.as_ref())
+            self.stores.named().iter().find(|e| e.id == ns).map(crate::store::NamedStore::store)
         }
     }
 

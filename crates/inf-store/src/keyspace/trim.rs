@@ -148,9 +148,8 @@ impl Keyspace {
     /// Every materialized store, its namespace, and whether the node hand's
     /// target counts its bytes.
     fn stores_by_ns(&self) -> impl Iterator<Item = (NsId, &CellStore, bool)> {
-        let dbs = self.stores.dbs.iter().enumerate();
-        dbs.filter_map(|(db, store)| Some((NsId(db as u32), store.as_deref()?, true)))
-            .chain(self.stores.named.iter().map(|e| (e.id, e.store.as_ref(), e.budget_share == 0)))
+        let dbs = self.stores.dbs().map(|(db, store)| (NsId(db as u32), store, true));
+        dbs.chain(self.stores.named().iter().map(|e| (e.id, e.store(), e.budget_share == 0)))
     }
 
     /// `INFO`'s figures: at most 64 words of a spare map a string tree, and
