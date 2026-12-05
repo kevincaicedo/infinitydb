@@ -58,7 +58,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use inf_foundation::CellId;
 use inf_foundation::limits::{GATE_KEY_GENERATION_BITS, GATE_KEY_INDEX_BITS};
 
-use crate::codec::{Op, Outcome, encode};
+use crate::codec::{Op, Outcome, ProgressToken, StreamAction, StreamId, StreamResult, encode};
 use crate::limits::{DEFAULT_RING_CAPACITY, PROGRESS_CREDITS_PER_RING};
 use crate::msg::{FabricMsg, FabricToken};
 use crate::ring::{Consumer, Producer, ring};
@@ -134,6 +134,12 @@ pub enum SendError {
     NoCredit { needed: u32, available: u32 },
 }
 
+/// Every progress credit toward a stream's producer is out (ADR-0212 D3):
+/// the step's intent stays in its stream's entry until a `StreamResult`
+/// returns one. Its own type, so a data send cannot be refused for it.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct NoProgressCredit;
+
 impl core::fmt::Display for SendError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -189,6 +195,8 @@ struct Outbound {
     staged: Vec<FabricMsg>,
     /// Remaining data credits toward this destination.
     credits: u32,
+    /// Remaining progress credits toward this destination (ADR-0212 D3).
+    progress: u32,
     /// Open pack: concatenated encoded frames (each self-delimiting via the
     /// codec header) that will seal into ONE ring slot. This is the M0-R1
     /// frame-packing remediation: per-op slots and per-op spill allocations
@@ -199,6 +207,23 @@ struct Outbound {
 }
 
 impl Outbound {
+    /// The credit a drained answer returns to this side's budget toward its
+    /// sender: a `Reply` its data credit, a `StreamResult` its progress
+    /// credit, exactly one each (ADR-0212 D4); every other op none.
+    fn return_credit(&mut self, op: &Op<'_>) {
+        match op {
+            Op::Reply { .. } => self.credits += 1,
+            Op::StreamResult { .. } => self.progress += 1,
+            Op::Read { .. }
+            | Op::Write { .. }
+            | Op::Apply { .. }
+            | Op::ApplyNs { .. }
+            | Op::Batch { .. }
+            | Op::AdoptConn { .. }
+            | Op::StreamStep { .. } => {}
+        }
+    }
+
     /// Seals the open pack into one staged ring slot. Returns whether the
     /// sealed slot heap-spilled (one allocation for the whole pack).
     fn seal(&mut self) -> bool {
@@ -332,6 +357,7 @@ impl Mesh {
                     doorbell: Arc::clone(&doorbell),
                     staged: Vec::new(),
                     credits: config.data_credits,
+                    progress: config.progress_credits,
                     pack: Vec::with_capacity(PACK_SEAL_BYTES),
                     pack_frames: 0,
                 });
@@ -380,7 +406,7 @@ impl CellFabric {
     fn credit_cost(op: &Op<'_>) -> u32 {
         match op {
             Op::Batch { ops } => ops.len() as u32,
-            Op::Reply { .. } => 0,
+            Op::Reply { .. } | Op::StreamStep { .. } | Op::StreamResult { .. } => 0,
             Op::Read { .. }
             | Op::Write { .. }
             | Op::Apply { .. }
@@ -403,12 +429,18 @@ impl CellFabric {
     /// op. Nothing is staged; the caller backpressures and retries later.
     ///
     /// # Panics
-    /// Panics on `Op::Reply` (use [`Self::reply`] — replies are credit-free)
-    /// and on `to == self.cell()` (local ops never ride the fabric).
+    /// Panics on `Op::Reply` (use [`Self::reply`] — replies are credit-free),
+    /// on `Op::StreamStep` and `Op::StreamResult` (the progress lane's,
+    /// [`Self::stream_step`] and [`Self::stream_result`]) and on `to ==
+    /// self.cell()` (local ops never ride the fabric).
     pub fn send(&mut self, to: CellId, op: &Op<'_>) -> Result<(), SendError> {
         assert!(
             !matches!(op, Op::Reply { .. }),
             "Op::Reply goes through CellFabric::reply (reserved headroom)"
+        );
+        assert!(
+            !matches!(op, Op::StreamStep { .. } | Op::StreamResult { .. }),
+            "a progress op goes through the progress lane, never a data credit"
         );
         let cost = Self::credit_cost(op);
         let sealed_spill = {
@@ -425,6 +457,68 @@ impl CellFabric {
             self.stats.spilled_frames += 1;
         }
         Ok(())
+    }
+
+    /// Stages a stream's Next or Cancel toward its producer `to`, spending
+    /// one progress credit, never a data credit (ADR-0212 D3, D4); its
+    /// `StreamResult` returns the credit when this side drains it.
+    ///
+    /// # Errors
+    /// [`NoProgressCredit`] when every progress credit toward
+    /// `to` is out; nothing is staged, and the intent waits in its stream's
+    /// entry for the fair cursor's next turn.
+    pub fn stream_step(
+        &mut self,
+        to: CellId,
+        progress: ProgressToken,
+        stream: StreamId,
+        sequence: u64,
+        action: StreamAction,
+    ) -> Result<(), NoProgressCredit> {
+        let sealed_spill = {
+            let outbound = self.outbound_mut(to);
+            if outbound.progress == 0 {
+                return Err(NoProgressCredit);
+            }
+            outbound.progress -= 1;
+            let op = Op::StreamStep { progress, stream, sequence, action };
+            encode(&op, &mut outbound.pack);
+            outbound.pack_frames += 1;
+            outbound.seal_if_full()
+        };
+        if sealed_spill {
+            self.stats.spilled_frames += 1;
+        }
+        Ok(())
+    }
+
+    /// Stages a producer's answer to a step toward its consumer `to`.
+    /// Infallible, as [`Self::reply`] is: it rides the ring headroom the
+    /// relation reserves for the peer's progress requests, never a credit.
+    pub fn stream_result(
+        &mut self,
+        to: CellId,
+        progress: ProgressToken,
+        stream: StreamId,
+        sequence: u64,
+        result: StreamResult<'_>,
+    ) {
+        let sealed_spill = {
+            let outbound = self.outbound_mut(to);
+            let op = Op::StreamResult { progress, stream, sequence, result };
+            encode(&op, &mut outbound.pack);
+            outbound.pack_frames += 1;
+            outbound.seal_if_full()
+        };
+        if sealed_spill {
+            self.stats.spilled_frames += 1;
+        }
+    }
+
+    /// Progress credits free toward `to` (ADR-0212 D3).
+    #[must_use]
+    pub fn progress_available(&self, to: CellId) -> u32 {
+        self.outbound(to).progress
     }
 
     /// Stages a reply toward `to`. Infallible by design: replies consume the
@@ -537,7 +631,7 @@ impl CellFabric {
             inbound.skip_streak = 0;
             // Split borrows: credits live in `out[source]`, frames in
             // `inn[source]` — disjoint fields.
-            let mut credits = self.out[source].as_mut().map(|o| &mut o.credits);
+            let mut outbound = self.out[source].as_mut();
             let stats = &mut self.stats;
             while drained_total < max {
                 let chunk = DRAIN_SLOT_CHUNK.min(max - drained_total);
@@ -547,10 +641,8 @@ impl CellFabric {
                     while !bytes.is_empty() {
                         match crate::codec::decode_prefix(bytes) {
                             Ok((op, used)) => {
-                                if matches!(op, Op::Reply { .. })
-                                    && let Some(credits) = credits.as_deref_mut()
-                                {
-                                    *credits += 1;
+                                if let Some(outbound) = outbound.as_deref_mut() {
+                                    outbound.return_credit(&op);
                                 }
                                 f(CellId(source as u16), op);
                                 frames += 1;

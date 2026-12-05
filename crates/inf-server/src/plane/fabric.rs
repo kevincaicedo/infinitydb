@@ -35,7 +35,9 @@ pub(super) fn handle_fabric_op<O: PlaneObserver + 'static, F: SegmentFs + Clone 
         | Op::Apply { .. }
         | Op::ApplyNs { .. }
         | Op::Reply { .. }
-        | Op::AdoptConn { .. }) => {
+        | Op::AdoptConn { .. }
+        | Op::StreamStep { .. }
+        | Op::StreamResult { .. }) => {
             handle_fabric_leaf(shared, now, from, leaf, scratch, staged, orphans)
         }
     }
@@ -60,7 +62,9 @@ fn drop_nested_batch<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             | Op::Apply { .. }
             | Op::ApplyNs { .. }
             | Op::Reply { .. }
-            | Op::AdoptConn { .. } => dropped += 1,
+            | Op::AdoptConn { .. }
+            | Op::StreamStep { .. }
+            | Op::StreamResult { .. } => dropped += 1,
         }
     }
     shared.nested_batch_ops_dropped.set(shared.nested_batch_ops_dropped.get() + dropped);
@@ -210,6 +214,9 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         // The M0 plane speaks Apply; a typed Write from a future peer gets
         // a typed refusal rather than silence.
         Op::Write { token, .. } => staged.push((from, token, StagedReply::Refused)),
+        // No stream table exists in this build: a progress frame from a peer
+        // is a protocol violation, counted and dropped (ADR-0212 D4).
+        Op::StreamStep { .. } | Op::StreamResult { .. } => note_stream_unowned(shared),
         Op::AdoptConn { token, fd } => {
             // ADR-0128: a peer's accepted socket becomes this cell's once
             // the drain ends (admission needs the loop context); the ack
@@ -546,7 +553,9 @@ pub(super) fn stage_or_handle<O: PlaneObserver + 'static, F: SegmentFs + Clone +
         | Op::Apply { .. }
         | Op::ApplyNs { .. }
         | Op::Reply { .. }
-        | Op::AdoptConn { .. }) => stage_or_handle_leaf(
+        | Op::AdoptConn { .. }
+        | Op::StreamStep { .. }
+        | Op::StreamResult { .. }) => stage_or_handle_leaf(
             shared,
             now,
             from,
@@ -603,7 +612,9 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
         | Op::Apply { .. }
         | Op::ApplyNs { .. }
         | Op::Reply { .. }
-        | Op::AdoptConn { .. }) => {
+        | Op::AdoptConn { .. }
+        | Op::StreamStep { .. }
+        | Op::StreamResult { .. }) => {
             flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
             handle_fabric_leaf(shared, now, from, other, scratch, staged, orphans);
         }
@@ -704,7 +715,20 @@ fn owned_outcome<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         Outcome::Nil => OwnedOutcome::Nil,
         Outcome::Bool(b) => OwnedOutcome::Bool(b),
         Outcome::Err(code) => OwnedOutcome::Err(code),
+        // No consumer table exists in this build to pull the stream: the
+        // gate completes with the fabric refusal (ADR-0212 D4).
+        Outcome::StreamReady { .. } => {
+            note_stream_unowned(shared);
+            OwnedOutcome::Err(ErrCode::Unknown(0))
+        }
     }
+}
+
+/// Counts a progress-lane frame that reached a cell with no stream table.
+fn note_stream_unowned<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+) {
+    shared.stream_ops_unowned.set(shared.stream_ops_unowned.get().saturating_add(1));
 }
 
 /// The origin's copy of a leg's reply, its outcome from the wire's variant
@@ -842,5 +866,68 @@ mod fabric_batch_depth {
             }
             assert_eq!(staged.len(), 1, "prefetch={prefetch}");
         }
+    }
+
+    /// A progress frame or a `StreamReady` reaching a cell with no stream
+    /// table is counted, answers nothing, and a `StreamReady` completes its
+    /// gate with the fabric refusal (ADR-0212 D4).
+    #[test]
+    fn a_progress_frame_without_a_stream_table_is_counted_and_dropped() {
+        let mut fabrics = Mesh::new(2, MeshConfig::default());
+        let fabric = fabrics.remove(0);
+        let (fixture_node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
+        let (plane, _serve_mark, _timer_set, _executor) =
+            ServerPlane::<_, crate::StdSegmentFs>::new(
+                CellId(0),
+                2,
+                -1,
+                KeyspaceSeed::Uncataloged { cfg: StoreConfig::default(), specs: Vec::new() },
+                fabric,
+                Rc::new(fixture_node),
+                admission,
+                NoopObserver,
+                false,
+            )
+            .expect("the server's timer owners fit their cap");
+        let shared = &plane.shared;
+        let stream = inf_fabric::StreamId {
+            request_token: FabricToken(7),
+            owner_generation: std::num::NonZeroU64::MIN,
+        };
+        let progress = inf_fabric::ProgressToken(1);
+        let step = Op::StreamStep {
+            progress,
+            stream,
+            sequence: 0,
+            action: inf_fabric::StreamAction::Next,
+        };
+        let result = Op::StreamResult {
+            progress,
+            stream,
+            sequence: 0,
+            result: inf_fabric::StreamResult::Stale,
+        };
+        let (mut scratch, mut staged, mut orphans) =
+            (ReplyStream::new(Vec::new()), Vec::new(), 0u64);
+        for op in [step, result] {
+            handle_fabric_op(
+                shared,
+                Nanos(0),
+                CellId(1),
+                op,
+                &mut scratch,
+                &mut staged,
+                &mut orphans,
+            );
+        }
+        assert!(staged.is_empty(), "nothing answered");
+        assert_eq!(shared.stream_ops_unowned.get(), 2);
+        let ready = inf_fabric::Outcome::StreamReady {
+            stream,
+            length: inf_fabric::StreamLength::Unmeasured,
+        };
+        let owned = super::owned_outcome(shared, ready);
+        assert!(matches!(owned, super::OwnedOutcome::Err(super::ErrCode::Unknown(0))), "{owned:?}");
+        assert_eq!(shared.stream_ops_unowned.get(), 3);
     }
 }

@@ -601,6 +601,11 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The codec refuses that shape on the wire, so this counts only an
     /// in-process producer that bypassed it — a tripwire, not a stat.
     nested_batch_ops_dropped: Cell<u64>,
+    /// Progress-lane frames (`StreamStep`, `StreamResult`, and a reply's
+    /// `StreamReady`) that reached a cell holding no stream table: the
+    /// cells run one binary, so a peer that sends one is a protocol
+    /// violation, diagnosed here and never answered (ADR-0212 D4).
+    stream_ops_unowned: Cell<u64>,
     /// Accept hand-off (ADR-0128, lane L11 N19): where the kernel does
     /// not spread a listener group, the accepting cell rotates accepted
     /// sockets across the node. `handoff_next` is this cell's own cursor;
@@ -1291,6 +1296,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 recv_dropped: Cell::new(0),
                 accept_errors: Cell::new(0),
                 nested_batch_ops_dropped: Cell::new(0),
+                stream_ops_unowned: Cell::new(0),
                 accept_handoff: Cell::new(false),
                 handoff_next: Cell::new(0),
                 adopted: RefCell::new(Vec::new()),

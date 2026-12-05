@@ -593,7 +593,12 @@ impl<'a> PointOp<'a> {
             Op::Apply { token: at, .. }
             | Op::ApplyNs { token: at, .. }
             | Op::AdoptConn { token: at, .. } => *at = token,
-            Op::Read { .. } | Op::Write { .. } | Op::Batch { .. } | Op::Reply { .. } => {
+            Op::Read { .. }
+            | Op::Write { .. }
+            | Op::Batch { .. }
+            | Op::Reply { .. }
+            | Op::StreamStep { .. }
+            | Op::StreamResult { .. } => {
                 debug_assert!(false, "a point op is an apply, an apply-ns or an adopt");
             }
         }
@@ -783,8 +788,8 @@ fn op_token(op: &Op<'_>) -> FabricToken {
     match op {
         Op::Apply { token, .. } | Op::ApplyNs { token, .. } | Op::AdoptConn { token, .. } => *token,
         Op::Read { token, .. } | Op::Write { token, .. } | Op::Reply { token, .. } => *token,
-        Op::Batch { .. } => {
-            debug_assert!(false, "a staged data op is never a batch");
+        Op::Batch { .. } | Op::StreamStep { .. } | Op::StreamResult { .. } => {
+            debug_assert!(false, "a staged data op is never a batch or a progress op");
             FabricToken(0)
         }
     }

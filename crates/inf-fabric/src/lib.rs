@@ -27,11 +27,12 @@ mod msg;
 mod ring;
 
 pub use codec::{
-    ApplyArgs, CODEC_VERSION, CodecError, ErrCode, MAX_APPLY_ARGS, MAX_BATCH_OPS,
-    MAX_INLINE_APPLY_ARGS, Op, Outcome, WriteFlags, decode, encode, encoded_len,
+    ApplyArgs, CODEC_VERSION, Chunk, CodecError, ErrCode, MAX_APPLY_ARGS, MAX_BATCH_OPS,
+    MAX_INLINE_APPLY_ARGS, Op, Outcome, ProgressToken, ReleaseCause, StreamAction, StreamId,
+    StreamLength, StreamResult, WriteFlags, decode, encode, encoded_len,
 };
 #[cfg(not(loom))]
-pub use mesh::{CellFabric, FabricStats, Mesh, MeshConfig, SendError};
+pub use mesh::{CellFabric, FabricStats, Mesh, MeshConfig, NoProgressCredit, SendError};
 pub use msg::{FabricMsg, FabricToken, INLINE_MSG_CAP};
 pub use ring::{
     Consumer, Permit, Producer, RETAINED_RING_SLOTS, Reservation, RetainedConsumer,

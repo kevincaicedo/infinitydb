@@ -32,3 +32,29 @@ pub const PROGRESS_CREDITS_PER_RING: u32 = 1;
 /// from it and [`PROGRESS_CREDITS_PER_RING`], never written as a literal
 /// (ADR-0212 D3). Crossing: none; a configured mesh names its own ring.
 pub const DEFAULT_RING_CAPACITY: usize = 1024;
+
+/// Encoded reply bytes one stream chunk carries at most, and the largest
+/// reply that travels inline (ADR-0212 D3): 65,536. Owner: the codec, which
+/// refuses a larger chunk at decode and cannot build one to encode, and the
+/// server's producers, which yield before passing it. Crossing: a larger
+/// reply streams in chunks; no reply is refused for its size here.
+pub const REPLY_CHUNK_BYTES_MAX: usize = 65_536;
+
+/// Bytes a `StreamResult` frame's payload adds before its chunk's bytes
+/// (ADR-0212 D3, D4): the progress token (8), the stream (16), the sequence
+/// (8), the result (1), `last` (1) and the length (4). Owner: the codec,
+/// whose encoder writes exactly these. Crossing: none; a term of the frame
+/// relation below.
+pub const STREAM_RESULT_HEADER_BYTES: usize = 8 + 16 + 8 + 1 + 1 + 4;
+
+/// Payload bytes one fabric frame carries at most: the header's `len`
+/// field's width, `u32::MAX`. Owner: the codec, which reads `len` as a
+/// `u32` and refuses to encode a longer payload. Crossing: an encoder past
+/// it is a programming error; a decoder cannot be offered one.
+pub const FABRIC_FRAME_PAYLOAD_BYTES_MAX: usize = u32::MAX as usize;
+
+// A chunk and its header fit one frame (ADR-0212 D3).
+const _: () = assert!(
+    REPLY_CHUNK_BYTES_MAX + STREAM_RESULT_HEADER_BYTES <= FABRIC_FRAME_PAYLOAD_BYTES_MAX,
+    "a reply chunk and its header fit one fabric frame"
+);
