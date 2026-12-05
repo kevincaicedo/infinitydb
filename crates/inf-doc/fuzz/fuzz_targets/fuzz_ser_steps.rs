@@ -10,7 +10,8 @@
 //! serializer's and the length is the measured one.
 //!
 //! Bytes `TapeDoc::from_bytes` accepts, interned tapes among them, are then
-//! written by the core step. The references share no stepping with it:
+//! written by the core step, sliced and through a lent emit, each step
+//! lent the bytes. The references share no stepping with it:
 //!
 //! - the sliced run's bytes are the one-shot run's, and the counting
 //!   sink's total is their length;
@@ -34,8 +35,9 @@ use inf_doc::limits::{CHECK_OVERSHOOT_BYTES_MAX, EMIT_OVERSHOOT_BYTES_MAX, ESCAP
 use inf_doc::model::{self, Value};
 use inf_doc::ser::{measure_sliced, serialize_sliced};
 use inf_doc::{
-    CanonicalDoc, CheckStep, DocError, EmitStep, FLAG_INTERNED, MatchValue, Measure, MeasureStep,
-    OwnedEmit, SerializeOpts, StepBudget, TapeDoc, serialize_into,
+    CanonicalDoc, CheckStep, DocError, EmitStep, FLAG_INTERNED, LentEmit, LentMeasureStep,
+    MatchValue, Measure, MeasureStep, OwnedEmit, SerializeOpts, StepBudget, TapeDoc,
+    serialize_into,
 };
 
 /// Three steps' budgets, used in turn.
@@ -200,6 +202,39 @@ fn stepped_emit(
     }
 }
 
+/// A stored document, plain or interned, measured and emitted in steps
+/// with its bytes lent to each: its bytes and its measured length. As in
+/// [`stepped_emit`], `whole_len` bounds both loops.
+fn lent_emit(
+    idoc: &[u8],
+    opts: &SerializeOpts<'_>,
+    schedule: &mut Schedule,
+    whole_len: usize,
+) -> (Vec<u8>, u64) {
+    let mut measure = LentEmit::new(idoc).expect("a validated document has a tape root");
+    let mut steps = 0;
+    let mut emit = loop {
+        steps += 1;
+        assert!(steps <= whole_len + 1, "the lent measure ran past the whole run's length");
+        match measure.step(idoc, opts, schedule.next()) {
+            LentMeasureStep::Yield(rest) => measure = rest,
+            LentMeasureStep::Measured(emit) => break emit,
+            LentMeasureStep::Refused(_, error) => panic!("the lent measure was refused: {error}"),
+        }
+    };
+    let mut out = Vec::new();
+    loop {
+        let budget = schedule.next();
+        let before = out.len();
+        let end = emit.step(idoc, opts, &mut out, budget).expect("a lent emit step");
+        hold_step(out.len() - before, emit.examined(), end, budget);
+        assert!(out.len() <= whole_len, "the lent emit wrote past the whole run's length");
+        if end == EmitStep::Done {
+            return (out, emit.length());
+        }
+    }
+}
+
 /// One sliced run of the core step, every step held; in compact text the
 /// values each step begins are held to its work budget too.
 fn sliced_run(
@@ -297,6 +332,11 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(emitted, whole, "the owned emit's bytes");
         assert_eq!(length, whole.len() as u64, "the measured length");
     }
+
+    let mut budgets = schedule.restarted();
+    let (lent, length) = lent_emit(idoc, &opts, &mut budgets, whole.len());
+    assert_eq!(lent, whole, "the lent emit's bytes");
+    assert_eq!(length, whole.len() as u64, "the lent measure's length");
 
     let mut budgets = schedule.restarted();
     let sliced = sliced_run(value, &opts, &mut budgets, whole.len(), false);

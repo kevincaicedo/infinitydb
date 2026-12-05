@@ -148,7 +148,7 @@ impl<'a> Dict<'a> {
 
     #[cfg(feature = "doc-intern-keys")]
     #[inline]
-    fn new(table: &'a [u8]) -> Dict<'a> {
+    pub(crate) fn new(table: &'a [u8]) -> Dict<'a> {
         Dict { table }
     }
 
@@ -401,6 +401,12 @@ impl<'a> TapeDoc<'a> {
     #[inline]
     pub fn dict_len(&self) -> usize {
         self.dict.bytes().len()
+    }
+
+    /// The interned-key table (empty on plain tapes).
+    #[inline]
+    pub(crate) fn dict(&self) -> Dict<'a> {
+        self.dict
     }
 
     /// The root value, as a command reads it.

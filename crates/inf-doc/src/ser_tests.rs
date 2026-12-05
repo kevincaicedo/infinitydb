@@ -19,9 +19,9 @@ use crate::limits::{
 use crate::model::{self, Value};
 use crate::path::EntryMeter;
 use crate::ser::{
-    CheckStep, EmitError, EmitStep, Measure, MeasureStep, OwnedEmit, Reply, SerializeOpts,
-    SerializeStop, SlicedStep, StepBudget, measure_sliced, serialize_into, serialize_into_bounded,
-    serialize_reply_into_bounded, serialize_sliced,
+    CheckStep, EmitError, EmitStep, LentEmit, LentMeasureStep, Measure, MeasureStep, OwnedEmit,
+    Reply, SerializeOpts, SerializeStop, SlicedStep, StepBudget, measure_sliced, serialize_into,
+    serialize_into_bounded, serialize_reply_into_bounded, serialize_sliced,
 };
 use crate::ser_frozen as frozen;
 use crate::tape::{self, TAG_ARR, TAG_NULL, TAG_OBJ, TAG_STR24, TapeDoc};
@@ -856,6 +856,83 @@ fn owned_emit_measures_then_emits_the_frozen_bytes() {
             }
         }
     }
+}
+
+/// A stored document measured and emitted in steps, its bytes lent to each
+/// step from a fresh copy, so no position may outlive its step's borrow:
+/// its bytes and its measured length, every step held to its budgets.
+fn lent(
+    idoc: &[u8],
+    opts: &SerializeOpts<'_>,
+    budgets: (u32, u32),
+    whole_len: usize,
+) -> (Vec<u8>, u64) {
+    let mut measure = LentEmit::new(idoc).expect("a stored document");
+    let mut steps = 0;
+    let mut emit = loop {
+        steps += 1;
+        assert!(steps <= whole_len + 1, "the lent measure runs past the whole run's length");
+        match measure.step(&idoc.to_vec(), opts, budget(budgets)) {
+            LentMeasureStep::Yield(next) => measure = next,
+            LentMeasureStep::Measured(emit) => break emit,
+            LentMeasureStep::Refused(_, error) => panic!("the lent measure was refused: {error}"),
+        }
+    };
+    let mut out = Vec::new();
+    loop {
+        let before = out.len();
+        let end = emit.step(&idoc.to_vec(), opts, &mut out, budget(budgets)).expect("a step");
+        let step = SlicedStep { bytes: &out[before..], examined: emit.examined(), end };
+        hold_step(&step, budgets.0);
+        assert!(out.len() <= whole_len, "the lent bytes run past the whole run's length");
+        if end == EmitStep::Done {
+            return (out, emit.length());
+        }
+    }
+}
+
+/// `LentEmit` row: a stored document, plain or interned, measured and
+/// emitted with its bytes lent to each step. The bytes are the frozen
+/// walker's and the measured length is theirs, at every budget pair.
+#[test]
+fn lent_emit_measures_then_emits_the_frozen_bytes() {
+    let mut interned = 0;
+    for idoc in corpus() {
+        interned += usize::from(idoc[3] != 0);
+        for opts in [COMPACT, FORMATTED] {
+            let want = whole(root(&idoc), &opts);
+            for bytes_max in BUDGETS {
+                for nodes_max in [1, 2, 4_096, u32::MAX] {
+                    let (emitted, length) = lent(&idoc, &opts, (bytes_max, nodes_max), want.len());
+                    assert!(emitted == want, "the lent bytes differ at ({bytes_max}, {nodes_max})");
+                    assert_eq!(length, len_u64(&want), "the lent measure differs");
+                }
+            }
+        }
+    }
+    let feature = cfg!(feature = "doc-intern-keys");
+    assert_eq!(interned > 0, feature, "VACUOUS: interned documents in the corpus with the feature");
+}
+
+/// `LentEmit` row: option lengths other than the measure's are refused at
+/// the emit, and nothing is written.
+#[test]
+fn a_lent_emit_refuses_other_option_lengths() {
+    let idoc = encode(&Value::Arr(vec![Value::I64(1), Value::I64(2)]));
+    let LentMeasureStep::Measured(mut emit) =
+        LentEmit::new(&idoc).expect("stored").step(&idoc, &FORMATTED, budget((u32::MAX, u32::MAX)))
+    else {
+        panic!("a measure with no bound ends in one step");
+    };
+    let mut out = Vec::new();
+    let other = SerializeOpts { space: b"", ..FORMATTED };
+    let refused = emit.step(&idoc, &other, &mut out, budget((u32::MAX, u32::MAX)));
+    let taken = "a lent step with other option lengths was taken";
+    assert_eq!(refused, Err(EmitError::OptionsChanged), "{taken}");
+    assert!(out.is_empty(), "a refused step wrote");
+    let done = emit.step(&idoc, &FORMATTED, &mut out, budget((u32::MAX, u32::MAX)));
+    assert_eq!(done, Ok(EmitStep::Done));
+    assert_eq!(out, whole(root(&idoc), &FORMATTED));
 }
 
 fn checked(idoc: &[u8]) -> OwnedEmit<Measure> {

@@ -101,9 +101,10 @@ pub use limits::DocLimits;
 pub use path::Matches;
 pub use path::{PathError, PathErrorKind, PathProgram, PathStep, PathSteps, ProgramCache};
 pub use ser::{
-    Check, CheckStep, Emit, EmitError, EmitSink, EmitStep, Measure, MeasureStep, OwnedEmit, Reply,
-    ReplyTooLarge, SerializeOpts, SerializeStop, StepBudget, serialize_canonical_into,
-    serialize_into, serialize_into_bounded, serialize_number_text, serialize_reply_into_bounded,
+    Check, CheckStep, Emit, EmitError, EmitSink, EmitStep, LentEmit, LentMeasureStep, Measure,
+    MeasureStep, OwnedEmit, Reply, ReplyTooLarge, SerializeOpts, SerializeStop, StepBudget,
+    serialize_canonical_into, serialize_into, serialize_into_bounded, serialize_number_text,
+    serialize_reply_into_bounded,
 };
 #[cfg(any(test, fuzzing))]
 pub use ser::{SlicedStep, measure_sliced, serialize_sliced};

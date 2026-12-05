@@ -2197,6 +2197,8 @@ ordered_rows=(
   "inf_canary_ser_measure_skips_separators crate-test inf-doc lib the_measure_equals_the_emitted_length the measure differs"
   # A step with option lengths other than the first measure step's is refused. Planted, taken.
   "inf_canary_ser_options_unchecked crate-test inf-doc lib a_step_with_changed_option_lengths_is_refused changed options were measured"
+  # The lent emit shares the phase: its step with other option lengths is refused too.
+  "inf_canary_ser_options_unchecked crate-test inf-doc lib a_lent_emit_refuses_other_option_lengths other option lengths was taken"
   # A root string is stepped like any string. Planted, it is one token, written whole.
   "inf_canary_ser_root_str_atomic crate-test inf-doc lib a_root_string_is_stepped_at_every_entry a step wrote past its byte budget"
   # A string's scan reads no further than its window. Planted, to the string's next escape.
