@@ -22,7 +22,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use inf_doc::PathProgram;
 use inf_doc::path::compile;
 use inf_doc::{ApplyOp, CanonicalDoc, JsonParser, Number, ScalarPatch};
 use inf_foundation::fault::{self, FaultSpec};
@@ -32,8 +31,8 @@ use inf_store::{
     ArenaConfig, BRACKET_ENTRY_CAP, BackfillBudget, BackfillPhase, CellStore, CopyResult,
     IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState,
     JsonSetOptions, KeyHasher, Keyspace, MaintMode, NoSpill, NsId, OpError, OrderedCursor,
-    OrderedMapMemory, PkRef, RebuildRequest, SetExpire, SetOptions, StoreConfig, WallAnchor,
-    index_key_encode,
+    OrderedMapMemory, PathMutation, PkRef, RebuildRequest, SetExpire, SetOptions, StoreConfig,
+    WallAnchor, WriteClass, index_key_encode,
 };
 
 const DB0: NsId = NsId(0);
@@ -153,7 +152,7 @@ fn attempt(
     ks: &mut Keyspace,
     ns: NsId,
     key: &[u8],
-    path: Option<&PathProgram>,
+    path: Option<&PathMutation>,
     json: &str,
 ) -> Result<(), IdxMaintRefusal> {
     ks.idx_bracket_enter(ns)?;
@@ -291,7 +290,11 @@ fn a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted() {
 fn a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks() {
     let mut ks = fixture();
     put(&mut ks, DB0, b"k", r#"{"v":1,"w":1}"#);
-    let (v_path, w_path) = (compile(b"$.v").expect("a path"), compile(b"$.w").expect("a path"));
+    let in_place = |text: &[u8]| PathMutation {
+        program: compile(text).expect("a path"),
+        class: WriteClass::Keeps,
+    };
+    let (v_path, w_path) = (in_place(b"$.v"), in_place(b"$.w"));
     ks.idx_bracket_enter(DB0).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(DB0, &[b"k"], Some(&v_path)).expect("the pre-half admits");
     set_doc(&mut ks, DB0, b"k", r#"{"v":2,"w":1}"#);

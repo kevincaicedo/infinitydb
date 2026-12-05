@@ -220,10 +220,10 @@ impl Keyspace {
         &mut self,
         ns: NsId,
         keys: &[&[u8]],
-        mutation_path: Option<&inf_doc::PathProgram>,
+        mutation: Option<&crate::PathMutation>,
     ) -> Result<crate::IndexBracket, crate::IdxMaintRefusal> {
         match self.bracket_store_mut(ns) {
-            Some(store) => store.idx_bracket_begin(keys, mutation_path),
+            Some(store) => store.idx_bracket_begin(keys, mutation),
             None => Ok(crate::IndexBracket::unopened()),
         }
     }

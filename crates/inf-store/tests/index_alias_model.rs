@@ -27,7 +27,8 @@ use inf_foundation::time::Nanos;
 use inf_store::{
     COLLISION_KEY_PREFIX, CellStore, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf,
     IndexKeyType, IndexScalar, IndexSpec, IndexState, JsonSetOptions, KeyHasher, Keyspace, NsId,
-    OrderedCursor, PkRef, PressureConfig, SetExpire, SetOptions, StoreConfig, index_key_encode,
+    OrderedCursor, PathMutation, PkRef, PressureConfig, SetExpire, SetOptions, StoreConfig,
+    WriteClass, index_key_encode,
 };
 
 const NS: NsId = NsId(0);
@@ -181,7 +182,11 @@ impl Harness {
         gate: bool,
         body: impl FnOnce(&mut CellStore, Nanos) -> R,
     ) -> R {
-        let program = path.map(|p| compile(p.as_bytes()).expect("valid path"));
+        // Every path these rows write changes what it names in place.
+        let program = path.map(|p| PathMutation {
+            program: compile(p.as_bytes()).expect("valid path"),
+            class: WriteClass::Keeps,
+        });
         self.ks.idx_bracket_enter(NS).expect("the guard is free");
         let bracket =
             self.ks.idx_bracket_begin(NS, keys, program.as_ref()).expect("pre-half admits");

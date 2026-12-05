@@ -5,16 +5,18 @@
 use core::convert::Infallible;
 
 use super::*;
+#[cfg(feature = "doc")]
+use inf_store::{PathMutation, WriteClass};
 
 // ---- shared cell state (futures hold an Rc) -----------------------------------
 
 /// One armed maintenance bracket (ADR-0139 D3): the write-set keys plus
-/// the optional mutation path the prune consumes. The `NsId` variant
+/// the optional path mutation the prune consumes. The `NsId` variant
 /// carries the resolved numbered-db namespace.
 #[cfg(feature = "doc")]
-type ArmedDbBracket<'a> = (NsId, Vec<&'a [u8]>, Option<inf_doc::PathProgram>);
+type ArmedDbBracket<'a> = (NsId, Vec<&'a [u8]>, Option<PathMutation>);
 #[cfg(feature = "doc")]
-type ArmedNsBracket<'a> = (Vec<&'a [u8]>, Option<inf_doc::PathProgram>);
+type ArmedNsBracket<'a> = (Vec<&'a [u8]>, Option<PathMutation>);
 
 /// The cell's bracket guard, held for one bracket's span (ADR-0139 A1.1):
 /// taken before `begin`, and its drop is the guard's exit on every path out
@@ -252,7 +254,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     fn planted_bracket(
         &self,
         plant: BracketPlant,
-        (ns, keys, path): (NsId, &[&[u8]], Option<&inf_doc::PathProgram>),
+        (ns, keys, path): (NsId, &[&[u8]], Option<&PathMutation>),
         proto: Protocol,
         out: &mut ReplyBuf,
         body: impl FnOnce(&mut ReplyBuf),
@@ -280,7 +282,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         &self,
         ns: NsId,
         keys: &[&[u8]],
-        path: Option<&inf_doc::PathProgram>,
+        path: Option<&PathMutation>,
     ) -> Result<Begun<'_>, inf_wire::Refusal> {
         let span = BracketSpan::enter(&self.store, ns).map_err(crate::exec::index_refusal)?;
         let begun = self.store.borrow_mut().idx_bracket_begin(ns, keys, path);
@@ -338,40 +340,52 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         Some((target, keys, self.json_mutation_path(meta.id, argv)))
     }
 
-    /// The mutation's path program for the S04 static path-overlap prune
-    /// (ADR-0076 D6): only unambiguous path-carrying JSON writes yield
-    /// one — everything else evaluates in full. A path that fails to
-    /// compile never prunes (the command will fail with its own error).
+    /// The path a JSON write gives the static path-overlap prune, and its
+    /// class (ADR-0223 D6): the verb's class is a column of this one table,
+    /// so no begin site decides one. `JSON.DEL` and `JSON.FORGET` remove
+    /// what their path names, moving an array's later elements down one;
+    /// every other write changes what it names in place. An array verb that
+    /// shifts elements (`ARRPOP`, `ARRTRIM`, `ARRINSERT`) names the array, a
+    /// prefix of every index under it, so it overlaps whatever its class.
+    /// Only an unambiguous path position yields one; everything else
+    /// evaluates in full. A path that fails to compile never prunes (the
+    /// command fails with its own error).
     #[cfg(feature = "doc")]
     #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column json_path")]
-    pub(super) fn json_mutation_path(
-        &self,
-        id: CommandId,
-        argv: &[&[u8]],
-    ) -> Option<inf_doc::PathProgram> {
-        let text: &[u8] = match id {
-            CommandId::JsonSet if argv.len() >= 4 => argv[2],
-            CommandId::JsonNumIncrBy | CommandId::JsonNumMultBy if argv.len() >= 4 => argv[2],
-            CommandId::JsonDel | CommandId::JsonForget if argv.len() >= 3 => argv[2],
+    pub(super) fn json_mutation_path(&self, id: CommandId, argv: &[&[u8]]) -> Option<PathMutation> {
+        // The plant: a removal read as a write in place.
+        let removes = if cfg!(inf_canary_verb_class_in_place) {
+            WriteClass::Keeps
+        } else {
+            WriteClass::Removes
+        };
+        let (text, class): (&[u8], WriteClass) = match id {
+            CommandId::JsonDel | CommandId::JsonForget if argv.len() >= 3 => (argv[2], removes),
+            CommandId::JsonSet
+            | CommandId::JsonNumIncrBy
+            | CommandId::JsonNumMultBy
+            | CommandId::JsonArrAppend
+            | CommandId::JsonArrInsert
+            | CommandId::JsonArrTrim
+            | CommandId::JsonMerge
+                if argv.len() >= 4 =>
+            {
+                (argv[2], WriteClass::Keeps)
+            }
             CommandId::JsonToggle | CommandId::JsonClear | CommandId::JsonArrPop
                 if argv.len() >= 3 =>
             {
-                argv[2]
+                (argv[2], WriteClass::Keeps)
             }
-            CommandId::JsonArrAppend | CommandId::JsonArrInsert | CommandId::JsonArrTrim
-                if argv.len() >= 4 =>
-            {
-                argv[2]
-            }
-            CommandId::JsonMerge if argv.len() >= 4 => argv[2],
             // With three args the trailing one is the value (legacy root
             // path) — ambiguous positions never prune.
-            CommandId::JsonStrAppend if argv.len() == 4 => argv[2],
+            CommandId::JsonStrAppend if argv.len() == 4 => (argv[2], WriteClass::Keeps),
             _ => return None,
         };
         let max_path_bytes = self.store.borrow().db(0)?.doc_max_path_bytes();
         let mut cache = self.node.path_cache.borrow_mut();
-        cache.get_or_compile(text, max_path_bytes).ok().cloned()
+        let program = cache.get_or_compile(text, max_path_bytes).ok()?.clone();
+        Some(PathMutation { program, class })
     }
 
     /// An empty reply buffer, recycled when possible.

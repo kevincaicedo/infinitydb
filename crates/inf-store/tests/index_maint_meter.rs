@@ -29,8 +29,8 @@ use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_store::{
     AttachState, BackfillBudget, CellStore, IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType,
-    IndexScalar, IndexSpec, IndexState, KeyHasher, Keyspace, NsId, OrderedCursor, ParkedBy, PkRef,
-    StopCause, StoreConfig, index_key_encode,
+    IndexScalar, IndexSpec, IndexState, KeyHasher, Keyspace, NsId, OrderedCursor, ParkedBy,
+    PathMutation, PkRef, StopCause, StoreConfig, WriteClass, index_key_encode,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -96,16 +96,20 @@ fn degraded(ks: &Keyspace, indexes: usize) -> Vec<u32> {
         .collect()
 }
 
-/// One mutation of `KEY` in its bracket, as the plane runs it; the refusal
-/// when the pre-half refuses it.
+/// One mutation of `KEY` in its bracket, as the plane runs it, the path
+/// it gives the prune written with its class; the refusal when the
+/// pre-half refuses it.
 fn bracketed<R>(
     ks: &mut Keyspace,
-    path: Option<&str>,
+    path: Option<(&str, WriteClass)>,
     mutate: impl FnOnce(&mut CellStore) -> R,
 ) -> Result<R, IdxMaintRefusal> {
-    let path = path.map(|path| compile(path.as_bytes()).expect("path compiles"));
+    let mutation = path.map(|(path, class)| PathMutation {
+        program: compile(path.as_bytes()).expect("path compiles"),
+        class,
+    });
     ks.idx_bracket_enter(NS).expect("the guard is free");
-    let bracket = match ks.idx_bracket_begin(NS, &[KEY], path.as_ref()) {
+    let bracket = match ks.idx_bracket_begin(NS, &[KEY], mutation.as_ref()) {
         Ok(bracket) => bracket,
         Err(refusal) => {
             ks.idx_bracket_exit(NS);
@@ -121,13 +125,17 @@ fn bracketed<R>(
 /// `JSON.SET KEY $ <idoc>`.
 fn set_root(ks: &mut Keyspace, idoc: &[u8]) {
     let document = CanonicalDoc::validate(idoc).expect("canonical fixture");
-    bracketed(ks, Some("$"), |store| store.json_set(KEY, &document, Default::default(), NOW))
+    let root = Some(("$", WriteClass::Keeps));
+    bracketed(ks, root, |store| store.json_set(KEY, &document, Default::default(), NOW))
         .expect("a root write is never refused")
         .expect("set");
 }
 
-/// The path write `op` at `program`, its bracket given the command's `path`,
-/// as the plane commits it. `false` when the op plans no edit.
+/// The path write `op` at `program`, its bracket given the command's `path`
+/// and class, as the plane commits it. `false` when the op plans no edit.
+/// The class is the one the plane's verb table gives the command that runs
+/// `op`: a removal is `JSON.DEL`'s or `JSON.FORGET`'s, every other op keeps
+/// what its path names. The plane's own property reads that table.
 fn edit(ks: &mut Keyspace, path: &str, program: &str, op: &ApplyOp<'_>) -> bool {
     let frozen = ks.db_mut(0).json_freeze(KEY, NOW).expect("a document").expect("live");
     let doc = TapeDoc::from_validated_bytes(&frozen);
@@ -143,9 +151,11 @@ fn edit(ks: &mut Keyspace, path: &str, program: &str, op: &ApplyOp<'_>) -> bool 
         return false;
     };
     let Some(document) = outcome.document else { return false };
-    let replaced = bracketed(ks, Some(path), |store| store.json_replace(KEY, &document, NOW))
-        .expect("the path write is admitted")
-        .expect("replace");
+    let class = if matches!(op, ApplyOp::Del) { WriteClass::Removes } else { WriteClass::Keeps };
+    let replaced =
+        bracketed(ks, Some((path, class)), |store| store.json_replace(KEY, &document, NOW))
+            .expect("the path write is admitted")
+            .expect("replace");
     assert!(replaced, "the document is live");
     true
 }
@@ -359,8 +369,6 @@ fn assert_not_pruned(json: &str, path: &str, write: &str, op: &ApplyOp<'_>) {
 
 /// `[-1]` and `[5]` name one element of six.
 #[test]
-#[ignore = "two unequal index steps are read as disjoint whatever their signs, so a write at [-1] \
-            prunes an index on the same element; red until only same-sign steps prune"]
 fn a_write_at_a_negative_index_maintains_the_element_it_names() {
     let json = r#"[{"x":0},{"x":1},{"x":2},{"x":3},{"x":4},{"x":5}]"#;
     let seven = fragment("7");
@@ -369,8 +377,6 @@ fn a_write_at_a_negative_index_maintains_the_element_it_names() {
 
 /// `JSON.DEL k $.a[3]` moves `a[6]` to `a[5]`.
 #[test]
-#[ignore = "two unequal index steps are read as disjoint whatever the verb, so a removal prunes an \
-            index on an element it shifts; red until a removal's last index step never prunes"]
 fn a_removal_maintains_the_elements_it_shifts() {
     assert_not_pruned(r#"{"a":[0,1,2,3,4,5,6]}"#, "$.a[5]", "$.a[3]", &ApplyOp::Del);
 }
@@ -473,8 +479,6 @@ fn run_verb(ks: &mut Keyspace, path: &str, verb: &Verb) -> bool {
 /// The premise: for a generated document, write and index, an index the prune
 /// skips holds the entries a rebuild derives from the post-image.
 #[test]
-#[ignore = "the prune skips an index whose element a negative index names or a removal shifts; \
-            red until its index rule needs one sign and no removal's last step"]
 fn a_pruned_index_equals_a_rebuild_over_generated_writes() {
     let pruned_writes = Cell::new(0u32);
     let config = Config { cases: 8192, failure_persistence: None, ..Config::default() };
@@ -488,7 +492,17 @@ fn a_pruned_index_equals_a_rebuild_over_generated_writes() {
             if run_verb(&mut ks, &path, &verb) {
                 let prunes = ks.idx_counters(NS, IndexId(1)).expect("attached").maint_prunes;
                 pruned_writes.set(pruned_writes.get() + u32::from(prunes > 0));
-                prop_assert_eq!(entries(&ks, 1), rebuilt(&mut ks, &index));
+                let state = if prunes > 0 { "pruned" } else { "evaluated" };
+                let (held, fresh) = (entries(&ks, 1), rebuilt(&mut ks, &index));
+                prop_assert_eq!(
+                    held,
+                    fresh,
+                    "{} index ≠ a rebuild: {} after {:?} at {}",
+                    state,
+                    index,
+                    verb,
+                    path
+                );
             }
             Ok(())
         })

@@ -30,8 +30,8 @@ use inf_store::limits::{BRACKET_KEY_BYTES_MAX, IDX_ALIAS_GROUP_MAX, IDX_ALIAS_RE
 use inf_store::{
     ArenaConfig, COLLISION_KEY_PREFIX, CellStore, EvictionPolicy, IdxMaintRefusal, IndexId,
     IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, JsonSetOptions, KeyHasher,
-    Keyspace, NsId, OpError, OrderedCursor, PkRef, PressureConfig, SetCond, SetExpire, SetOptions,
-    StoreConfig, index_key_encode,
+    Keyspace, NsId, OpError, OrderedCursor, PathMutation, PkRef, PressureConfig, SetCond,
+    SetExpire, SetOptions, StoreConfig, WriteClass, index_key_encode,
 };
 
 const NS: NsId = NsId(0);
@@ -108,7 +108,11 @@ fn bracketed<R>(
     gate: impl FnOnce(&mut Keyspace),
     body: impl FnOnce(&mut CellStore) -> R,
 ) -> R {
-    let program = path.map(|p| compile(p.as_bytes()).expect("valid path"));
+    // Every path these rows write changes what it names in place.
+    let program = path.map(|p| PathMutation {
+        program: compile(p.as_bytes()).expect("valid path"),
+        class: WriteClass::Keeps,
+    });
     ks.idx_bracket_enter(NS).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(NS, keys, program.as_ref()).expect("pre-half admits");
     gate(ks);

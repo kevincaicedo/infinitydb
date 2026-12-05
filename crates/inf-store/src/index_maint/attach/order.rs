@@ -9,7 +9,7 @@ use inf_doc::PathProgram;
 use super::{AttachState, AttachTable, AttachedIndex, Kept, WalkToken};
 use crate::index_key::IndexKeyType;
 use crate::index_maint::IdxCounters;
-use crate::index_maint::imp::programs_disjoint;
+use crate::index_maint::{PathMutation, programs_disjoint};
 use crate::index_registry::IndexId;
 use crate::index_trim::MarkedTree;
 
@@ -138,8 +138,8 @@ impl AttachTable {
     }
 
     /// Whether the path a mutation writes is disjoint from `ord`'s program
-    /// (ADR-0139 D6); no program leaves the table.
-    pub(crate) fn disjoint(&self, ord: usize, mutation: &PathProgram) -> bool {
+    /// (ADR-0223 D6); no program leaves the table.
+    pub(crate) fn disjoint(&self, ord: usize, mutation: &PathMutation) -> bool {
         programs_disjoint(mutation, &self.entries[ord].program)
     }
 

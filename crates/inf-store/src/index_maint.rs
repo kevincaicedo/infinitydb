@@ -297,18 +297,25 @@ mod attach;
 pub use attach::{AttachState, ParkedBy, Requeue, StopCause, WalkToken};
 #[cfg(feature = "doc")]
 pub(crate) use attach::{WalkBegin, WalkEnd};
+#[cfg(feature = "doc")]
+mod prune;
+#[cfg(feature = "doc")]
+pub use prune::{PathMutation, WriteClass};
+#[cfg(feature = "doc")]
+pub(crate) use prune::programs_disjoint;
 
 #[cfg(feature = "doc")]
 mod imp {
     use core::num::NonZeroU32;
 
     use inf_doc::path::{EntryMeter, EvalError, EvalLimits, eval};
-    use inf_doc::{MatchValue, PathProgram, PathStep, TapeDoc};
+    use inf_doc::{MatchValue, PathProgram, TapeDoc};
     use inf_foundation::{KeyHasher, fault};
 
     use super::{
-        BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, RebuildRequest,
-        SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX,
+        BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, PathMutation,
+        RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX,
+        programs_disjoint,
     };
     use crate::doc;
     use crate::index::Index;
@@ -1464,7 +1471,7 @@ mod imp {
         /// (`pruned`: the single-key path mutation of a live document, D6);
         /// one that meets none opens as usual. A stopped index among those it
         /// meets makes the refusal stopped: retrying waits on it too.
-        fn window(&mut self, pruned: Option<&PathProgram>) -> Result<(), IdxMaintRefusal> {
+        fn window(&mut self, pruned: Option<&PathMutation>) -> Result<(), IdxMaintRefusal> {
             if self.table.lost == 0 {
                 return Ok(());
             }
@@ -1529,15 +1536,15 @@ mod imp {
         }
 
         /// Computes and records the prune mask for a path-scoped
-        /// mutation on an existing document (ADR-0139 D6): bit set ⇒
+        /// mutation on an existing document (ADR-0223 D6): bit set ⇒
         /// provably disjoint ⇒ both evaluations skipped.
-        fn set_prune_mask(&mut self, mutation_path: &PathProgram) {
+        fn set_prune_mask(&mut self, mutation: &PathMutation) {
             let mut mask = 0u64;
             let mut plan = self.table.plan(Half::Removal(0));
             while let Some(mut index) = self.table.next(&mut plan) {
                 let ord = index.ord();
                 let (program, _, counters) = index.parts();
-                if programs_disjoint(mutation_path, program) {
+                if programs_disjoint(mutation, program) {
                     mask |= 1 << ord;
                     counters.maint_prunes += 1;
                 }
@@ -2516,27 +2523,6 @@ mod imp {
         }
     }
 
-    /// The ADR-0139 D6 disjointness rule, conservative by construction:
-    /// only a proven per-step mismatch prunes; `Wild`, `Other`, mixed
-    /// step kinds, and either chain ending all mean "may overlap".
-    pub(crate) fn programs_disjoint(mutation: &PathProgram, index: &PathProgram) -> bool {
-        let mut m = mutation.steps();
-        let mut i = index.steps();
-        loop {
-            let (Some(ms), Some(is)) = (m.next(), i.next()) else {
-                // A chain ended: prefix relationship — overlap.
-                return false;
-            };
-            match (ms, is) {
-                (PathStep::Child(a), PathStep::Child(b)) if a != b => return true,
-                (PathStep::Index(a), PathStep::Index(b)) if a != b => return true,
-                (PathStep::Other, _) | (_, PathStep::Other) => return false,
-                // Equal steps, wildcards, and mixed kinds: keep walking.
-                _ => {}
-            }
-        }
-    }
-
     /// A matched value's key, a string's text charged to `meter` (containers
     /// are never indexable — sparse semantics, plan S04).
     fn match_key(
@@ -2590,13 +2576,13 @@ mod imp {
         pub(crate) fn idx_bracket_begin(
             &mut self,
             keys: &[&[u8]],
-            mutation_path: Option<&PathProgram>,
+            mutation: Option<&PathMutation>,
         ) -> Result<IndexBracket, IdxMaintRefusal> {
             if !self.idx.is_active() {
                 return Ok(IndexBracket::unopened());
             }
             self.idx.begin();
-            let outcome = self.idx_collect_pre_images(keys, mutation_path);
+            let outcome = self.idx_collect_pre_images(keys, mutation);
             match outcome {
                 Ok(()) => {
                     self.idx.open();
@@ -2612,20 +2598,20 @@ mod imp {
         fn idx_collect_pre_images(
             &mut self,
             keys: &[&[u8]],
-            mutation_path: Option<&PathProgram>,
+            mutation: Option<&PathMutation>,
         ) -> Result<(), IdxMaintRefusal> {
             let max_matches = self.cfg.doc_max_path_matches;
             // The prune applies only to a single-key path mutation whose
             // document exists — creation, deletion, and multi-key
-            // commands evaluate in full (ADR-0139 D6). Either way the
+            // commands evaluate in full (ADR-0223 D6). Either way the
             // participating set is whole before the first evaluation
             // (D12); the prunable shape has one key, so its one peek
             // decides the mask first.
-            let prune_path = match (keys, mutation_path) {
-                ([_], Some(path)) if !path.is_root() => Some(path),
+            let prunable = match (keys, mutation) {
+                ([_], Some(mutation)) if !mutation.program.is_root() => Some(mutation),
                 _ => None,
             };
-            if prune_path.is_none() {
+            if prunable.is_none() {
                 self.idx.window(None)?;
                 self.idx.set_participating();
             }
@@ -2634,11 +2620,11 @@ mod imp {
                 let CellStore { arena, index, docs, idx, .. } = self;
                 let noted = idx.scratch.note_write_key(hash, key)?;
                 let root = peek_doc_root(arena, index, docs, key, hash);
-                if let Some(path) = prune_path {
-                    let pruned = root.is_some().then_some(path);
+                if let Some(mutation) = prunable {
+                    let pruned = root.is_some().then_some(mutation);
                     idx.window(pruned)?;
-                    if let Some(path) = pruned {
-                        idx.set_prune_mask(path);
+                    if let Some(mutation) = pruned {
+                        idx.set_prune_mask(mutation);
                     }
                     idx.set_participating();
                 }
@@ -2874,8 +2860,6 @@ mod imp {
     }
 }
 
-#[cfg(all(test, feature = "doc"))]
-pub(crate) use imp::programs_disjoint;
 #[cfg(feature = "doc")]
 pub(crate) use imp::{AdmitLane, AliasCtx, CellIndexes, DeathHook, IdxAdmit, InPlaceAdmit};
 
@@ -2918,7 +2902,7 @@ impl CellIndexes {
 #[cfg(all(test, feature = "doc"))]
 mod tests {
     use super::imp::SCRATCH_RETAINED_MAX;
-    use super::{MaintMode, programs_disjoint};
+    use super::MaintMode;
     use crate::index_key::IndexKeyType;
     use crate::index_registry::IndexId;
     use crate::instance::InstanceIssuer;
@@ -3279,51 +3263,5 @@ mod tests {
         assert_eq!(admitted, Ok(()), "the control: no insert reaches the full heap");
         assert_eq!(store.idx.tree(number).map(|t| t.len()), Some(1));
         assert_eq!(store.idx.is_vetoed(text), Some(false), "a refusal degrades nothing");
-    }
-
-    /// The ADR-0139 D6 rule, case by case: only a proven per-step
-    /// mismatch prunes; everything ambiguous overlaps. Wrong-side errors
-    /// (claiming disjoint when a mutation can touch the indexed path)
-    /// are wrong *results*, so the conservative side of every case is
-    /// pinned here.
-    #[test]
-    fn prune_disjointness_is_conservative() {
-        let disjoint = [
-            ("$.a", "$.b"),
-            ("$.a.b", "$.a.c"),
-            ("$.a[0]", "$.a[1]"),
-            ("$.items[2].price", "$.items[3].price"),
-            // Mismatch decided before the chains diverge in length.
-            ("$.a.b.c", "$.b"),
-        ];
-        for (mutation, index) in disjoint {
-            assert!(
-                programs_disjoint(&program(mutation), &program(index)),
-                "{mutation} vs {index} must prune"
-            );
-        }
-        let overlapping = [
-            ("$.a", "$.a"),
-            // Prefix relationships in both directions.
-            ("$.a", "$.a.b"),
-            ("$.a.b", "$.a"),
-            // Wildcards may match anything at their position.
-            ("$.tags[3]", "$.tags[*]"),
-            ("$.a[*].x", "$.a[0].x"),
-            // Outside-fence mutation selectors are `Other` ⇒ overlap.
-            ("$..price", "$.price"),
-            ("$.a[1:3]", "$.a[0]"),
-            ("$['a','b']", "$.a"),
-            // Mixed step kinds stay conservative (ADR-0139 D6).
-            ("$.a[0]", "$.a.b"),
-            // Root mutation (no steps) is a prefix of everything.
-            ("$", "$.price"),
-        ];
-        for (mutation, index) in overlapping {
-            assert!(
-                !programs_disjoint(&program(mutation), &program(index)),
-                "{mutation} vs {index} must NOT prune"
-            );
-        }
     }
 }

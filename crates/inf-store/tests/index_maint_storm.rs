@@ -35,7 +35,8 @@ use inf_store::NoSpill;
 use inf_store::{
     AttachState, BackfillBudget, CellStore, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId,
     IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor,
-    PressureConfig, SetOptions, StoreConfig, TrimAllowance, index_key_encode,
+    PathMutation, PressureConfig, SetOptions, StoreConfig, TrimAllowance, WriteClass,
+    index_key_encode,
 };
 
 // ---- deterministic driver ---------------------------------------------------
@@ -145,7 +146,11 @@ fn bracketed<R>(
     path: Option<&str>,
     mutate: impl FnOnce(&mut CellStore) -> R,
 ) -> R {
-    let program = path.map(|p| compile(p.as_bytes()).expect("valid path"));
+    // Every path these rows write changes what it names in place.
+    let program = path.map(|p| PathMutation {
+        program: compile(p.as_bytes()).expect("valid path"),
+        class: WriteClass::Keeps,
+    });
     ks.idx_bracket_enter(ns).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(ns, keys, program.as_ref()).expect("reservation headroom");
     let store = if ns.0 < inf_store::FIRST_NAMED_NS_ID {

@@ -37,7 +37,7 @@ use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::{
     AttachState, BackfillBudget, IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, NsId,
-    PkRef, StoreConfig,
+    PathMutation, PkRef, StoreConfig, WriteClass,
 };
 
 const ROUNDS: usize = 15;
@@ -113,7 +113,11 @@ fn sweep_set(label: &str, ks: &mut Keyspace, ns: NsId, indexed: bool) -> f64 {
 /// Median ns per bracket around a no-op mutation (pure hook overhead).
 fn sweep_bracket(label: &str, ks: &mut Keyspace, ns: NsId, path: Option<&str>) -> f64 {
     let key = b"bench:hot";
-    let program = path.map(|p| compile(p.as_bytes()).expect("valid path"));
+    // Every path these rows write changes what it names in place.
+    let program = path.map(|p| PathMutation {
+        program: compile(p.as_bytes()).expect("valid path"),
+        class: WriteClass::Keeps,
+    });
     let mut rounds = Vec::with_capacity(ROUNDS);
     for round in 0..=ROUNDS {
         let started = (round != 0).then(Instant::now);
