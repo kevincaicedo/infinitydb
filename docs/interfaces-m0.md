@@ -1056,14 +1056,15 @@ impl SlotRouter {
 }
 ```
 
-> **ADR-0224 (2026-12-04), implementation open:** the methods above that
-> free, move or edit a stored body, and the reads that reap (`get`,
-> `exists`, `strlen`, `ttl`, `type_of`, `get_with_hash`, `get_many`),
-> are `StoreMut<'_>`'s, names and arguments unchanged; `Keyspace::lend`
-> alone builds one (`db_mut(n)` and `ns_store_mut(id)` call it). A bare
-> `CellStore` is built and reports as before. A version a reader holds
-> leaves its store's `report` at its retirement (ADR-0212 OD-13). Not
-> built.
+> **ADR-0224:** the methods above that free, move or edit a stored
+> body, the reads that reap (`get`, `exists`, `strlen`, `ttl`, `type_of`,
+> `get_with_hash`, `get_many`) and every other `&mut self` method are
+> `StoreMut<'_>`'s, names and arguments unchanged. `Keyspace::lend(Lent)`
+> lends a store with its cell's hold table and its cell's other stores
+> (`db_mut(n)` and `ns_store_mut(id)` are its two arms); `StoreMut`
+> dereferences to `&CellStore` and has no `DerefMut`. A bare `CellStore`
+> is built and reports as before. Open: a version a reader holds leaves
+> its store's `report` at its retirement (ADR-0212 OD-13).
 
 ## 6b. `inf-server` — command execution (M0-S15; implemented core; pending changes marked)
 
@@ -1430,7 +1431,7 @@ state and no change to ordinary GET/SET paths (Correctness-only).
 ADR-0110 first amendment (2026-09-07): snapshots require exact framing,
 checked length arithmetic and no trailing bytes. `INF.PEEK key ABS NOSTATS`
 and conditional TAKE omit client hit/miss counters; COPY retains counted ABS.
-`CellStore::peek_str` keeps string type checks and expiry/access resolution
+`StoreMut::peek_str` keeps string type checks and expiry/access resolution
 without those counters. The SET builder represents optional expiry with an
 `Option`, and accepts zero from injected anchors. Changed-source cleanup
 returns `-BUSY source changed during cross-cell move; destination may contain
@@ -1440,7 +1441,7 @@ a copy`; RENAMENX retry may return `:0` against that copy. The hidden
 ADR-0110 third amendment (2026-09-08): a third registered internal
 command, `INF.PUT key value unix_expiry_ms [NX]` — the RENAME/RENAMENX
 destination leg. Registry flags are RENAME's (`write`, no `denyoom`); the put
-is `CellStore::set` (store bounds typed, arena exhaustion answers OOM, any
+is `StoreMut::set` (store bounds typed, arena exhaustion answers OOM, any
 type at the destination is overwritten as RENAME does); the deadline is `-1`
 or a positive Unix-ms timestamp (otherwise `ERR invalid move snapshot
 deadline`, before any mutation); replies are SET's (`+OK`, null on a refused
@@ -1457,7 +1458,7 @@ it converts to `inf_store::InternalDeadline::BeforeOrigin`, expired at every
 reading of the clock, and each store write that receives it leaves no key —
 `SET`'s overwrite is a delete, `GETEX` answers and then deletes, the `EXPIRE`
 family deletes, replay deletes. Two frozen shapes of §6 changed with it:
-`CellStore::expire` takes `Option<InternalDeadline>` where it took
+`StoreMut::expire` takes `Option<InternalDeadline>` where it took
 `Option<Nanos>`, and `SetExpire` gains `BeforeOrigin`, as does `TtlUpdate`.
 A declared counter deviation follows: Redis stores such a key from
 `SET … EXAT`/`PXAT`, unreadable, and counts it in `INFO` `expired_keys`

@@ -15,7 +15,7 @@ use inf_doc::model::{self, Value};
 use inf_doc::path::{EntryMeter, EvalLimits, compile};
 use inf_doc::{CanonicalDoc, TapeDoc};
 use inf_foundation::time::Nanos;
-use inf_store::{CellStore, InstanceIssuer, JsonSetOptions, StoreConfig};
+use inf_store::{JsonSetOptions, StoreConfig};
 use proptest::prelude::*;
 
 const NOW: Nanos = Nanos::from_millis(1);
@@ -54,7 +54,8 @@ proptest! {
             },
             _ => unreachable!("strategy emits 0..3"),
         };
-        let mut store = CellStore::new(cfg, &mut InstanceIssuer::new());
+        let mut keyspace_store = inf_store::Keyspace::new(cfg);
+        let mut store = keyspace_store.db_mut(0);
         let receipt = CanonicalDoc::validate(&idoc).expect("canonical fixture");
         store.json_set(b"doc", &receipt, JsonSetOptions::default(), NOW).expect("set");
         let before_bytes = store.json_freeze(b"doc", NOW).unwrap().unwrap();

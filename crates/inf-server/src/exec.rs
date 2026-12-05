@@ -22,8 +22,8 @@ use std::rc::Rc;
 
 use inf_foundation::time::Nanos;
 use inf_store::{
-    CellStore, CopyResult, ExpireCond, InternalDeadline, Keyspace, MAX_KEY_LEN, MAX_VAL_LEN,
-    OpError, SetCond, SetExpire, SetOptions, SetOutcome, Ttl, TtlUpdate,
+    CopyResult, ExpireCond, InternalDeadline, Keyspace, MAX_KEY_LEN, MAX_VAL_LEN, OpError, SetCond,
+    SetExpire, SetOptions, SetOutcome, StoreMut, Ttl, TtlUpdate,
 };
 use inf_wire::{ArgvRef, CmdFlags, CommandId, Protocol, ReplyBuf, RespWriter, arity_ok, lookup};
 
@@ -1028,14 +1028,14 @@ pub fn execute(
                 // Named-namespace path (M2-S08): resolve by id — the
                 // registry is authoritative, so a namespace dropped after
                 // `INF.NS USE` answers a typed error, never a ghost store.
-                let Some(store) = ks.ns_store_mut(id) else {
+                let Some(mut store) = ks.ns_store_mut(id) else {
                     let mut w = RespWriter::new(out, cx.proto);
                     return w.error("ERR the selected namespace was dropped (INF.NS USE again)");
                 };
-                execute_db(meta, argv, store, cx, now, out);
+                execute_db(meta, argv, &mut store, cx, now, out);
             } else {
                 let db = usize::from(cx.db);
-                execute_db(meta, argv, ks.db_mut(db), cx, now, out);
+                execute_db(meta, argv, &mut ks.db_mut(db), cx, now, out);
             }
         }
     }
@@ -1050,7 +1050,7 @@ pub fn execute(
 fn execute_db(
     meta: &'static inf_wire::CommandMeta,
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &mut ConnCx,
     now: Nanos,
     out: &mut ReplyBuf,
@@ -1439,7 +1439,7 @@ pub(crate) fn next_rand(node: &NodeInfo) -> u64 {
 
 fn set(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     node: &NodeInfo,
     now: Nanos,
     w: &mut RespWriter<'_>,
@@ -1517,7 +1517,7 @@ fn set(
 
 fn getex(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     node: &NodeInfo,
     now: Nanos,
     w: &mut RespWriter<'_>,
@@ -1590,7 +1590,7 @@ fn pairs_within_bounds(argv: &(impl Argv + ?Sized)) -> bool {
     true
 }
 
-fn mset(argv: &(impl Argv + ?Sized), store: &mut CellStore, now: Nanos, w: &mut RespWriter<'_>) {
+fn mset(argv: &(impl Argv + ?Sized), store: &mut StoreMut<'_>, now: Nanos, w: &mut RespWriter<'_>) {
     if argv.len().is_multiple_of(2) {
         return arity_error("MSET", w);
     }
@@ -1617,7 +1617,12 @@ fn mset(argv: &(impl Argv + ?Sized), store: &mut CellStore, now: Nanos, w: &mut 
     w.simple("OK");
 }
 
-fn msetnx(argv: &(impl Argv + ?Sized), store: &mut CellStore, now: Nanos, w: &mut RespWriter<'_>) {
+fn msetnx(
+    argv: &(impl Argv + ?Sized),
+    store: &mut StoreMut<'_>,
+    now: Nanos,
+    w: &mut RespWriter<'_>,
+) {
     if argv.len().is_multiple_of(2) {
         return arity_error("MSETNX", w);
     }
@@ -1716,7 +1721,7 @@ fn flush(
 
 // ---- KEYS / SCAN ---------------------------------------------------------------
 
-fn keys(pattern: &[u8], store: &mut CellStore, now: Nanos, proto: Protocol, out: &mut ReplyBuf) {
+fn keys(pattern: &[u8], store: &mut StoreMut<'_>, now: Nanos, proto: Protocol, out: &mut ReplyBuf) {
     // Bounded per-cell slice semantics arrive with the plane's scatter
     // (M1-S02); locally this is one full home-group sweep.
     let mut hits: Vec<Vec<u8>> = Vec::new();
@@ -1740,7 +1745,7 @@ fn keys(pattern: &[u8], store: &mut CellStore, now: Nanos, proto: Protocol, out:
 
 fn scan(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     now: Nanos,
     proto: Protocol,
     out: &mut ReplyBuf,
@@ -1816,7 +1821,7 @@ pub fn parse_cursor(bytes: &[u8]) -> Option<u64> {
 
 fn object(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     node: &NodeInfo,
     now: Nanos,
     w: &mut RespWriter<'_>,
@@ -1907,7 +1912,7 @@ enum Deadline {
 
 fn expire(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     now: Nanos,
     deadline: Deadline,
     name: &str,
@@ -1971,7 +1976,7 @@ fn expire(
 
 // ---- INCR family ----------------------------------------------------------------
 
-fn incr(store: &mut CellStore, key: &[u8], delta: i64, now: Nanos, w: &mut RespWriter<'_>) {
+fn incr(store: &mut StoreMut<'_>, key: &[u8], delta: i64, now: Nanos, w: &mut RespWriter<'_>) {
     match store.incr_by(key, delta, now) {
         Ok(value) => w.int(value),
         Err(e) => op_error(e, w),
@@ -1986,7 +1991,7 @@ fn incr(store: &mut CellStore, key: &[u8], delta: i64, now: Nanos, w: &mut RespW
 /// RENAME/COPY program rides these (M1-S02).
 fn inf_take_peek(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     take: bool,
     now: Nanos,
     w: &mut RespWriter<'_>,
@@ -2017,7 +2022,7 @@ fn inf_take_peek(
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column handler")]
 fn inf_move_snapshot(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     command: CommandId,
     node: &NodeInfo,
     now: Nanos,
@@ -2080,7 +2085,7 @@ fn inf_move_snapshot(
 /// The arena's own refusal (`OpError::OutOfMemory`) still answers OOM.
 fn inf_move_put(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     node: &NodeInfo,
     now: Nanos,
     w: &mut RespWriter<'_>,
@@ -3407,7 +3412,7 @@ mod tests {
             let mut out = ReplyStream::new(Vec::new());
             let mut w = RespWriter::new(out.open(), Protocol::Resp2);
             let put: &[&[u8]] = &[b"INF.PUT", b"m", b"v", b"1"];
-            inf_move_put(put, store.db_mut(0), &cx.node, now, &mut w);
+            inf_move_put(put, &mut store.db_mut(0), &cx.node, now, &mut w);
             assert_eq!(out.as_bytes(), b"+OK\r\n");
             assert_eq!(run_at(&mut cx, &mut store, now, &[b"EXISTS", b"m"]), b":0\r\n", "{now}");
         }

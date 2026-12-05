@@ -1092,7 +1092,7 @@ pub fn fold_live_entries(
     let dbs: Vec<usize> = ks.dbs().map(|(i, _)| i).collect();
     for db in dbs {
         let scope = ExecScope::Db(u16::try_from(db).expect("db index validated at SELECT"));
-        walk_live_entries(ks.db_mut(db), scope, now, &mut emit);
+        walk_live_entries(&mut ks.db_mut(db), scope, now, &mut emit);
     }
     let named: Vec<(NsId, bool)> =
         ks.ns_iter().map(|spec| (spec.id, spec.tier.is_some())).collect();
@@ -1107,8 +1107,8 @@ pub fn fold_live_entries(
         if ks.ns_store(id).is_none() {
             continue;
         }
-        let store = ks.ns_store_mut(id).expect("materialized, checked above");
-        walk_live_entries(store, ExecScope::Ns(id), now, &mut emit);
+        let mut store = ks.ns_store_mut(id).expect("materialized, checked above");
+        walk_live_entries(&mut store, ExecScope::Ns(id), now, &mut emit);
     }
     tiered_skipped
 }
@@ -1116,7 +1116,7 @@ pub fn fold_live_entries(
 /// One store's live entries through the resize-stable checkpoint walk, run
 /// to completion; documents emit their canonical idoc bytes as the value.
 fn walk_live_entries(
-    store: &mut CellStore,
+    store: &mut inf_store::StoreMut<'_>,
     scope: ExecScope,
     now: Nanos,
     emit: &mut impl FnMut(ExecScope, &[u8], &[u8], Option<u64>),

@@ -94,7 +94,7 @@ fuzz_target!(|data: &[u8]| {
         ANCHOR,
         &mut inf_store::NoSpill, u64::MAX);
     let (domain, applied_is_canonical) = {
-        let store = ks.ns_store_mut(NS).expect("materialized");
+        let mut store = ks.ns_store_mut(NS).expect("materialized");
         let domain = store.doc_domain();
         assert_eq!(store.doc_live_bytes(), domain.tape_bytes + domain.arena_bytes);
         assert!(domain.slack_bytes <= domain.arena_bytes);

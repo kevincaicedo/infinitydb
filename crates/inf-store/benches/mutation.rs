@@ -16,7 +16,7 @@
 //!   an index repoint vs tiered copy-to-tail (S06), amortized over ring
 //!   drains / arena reuse.
 //!
-//! The command-level SET row (full `CellStore::set` layers) joins the
+//! The command-level SET row (full `StoreMut::set` layers) joins the
 //! campaign when tiered namespaces are command-wired (S22) — this bench
 //! proves the substrate, not the command.
 //!

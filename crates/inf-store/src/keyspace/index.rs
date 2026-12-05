@@ -33,8 +33,8 @@ impl Keyspace {
         #[cfg(feature = "doc")]
         let trees = self.trees.clone();
         #[cfg(feature = "doc")]
-        if let Some((store, issuer)) = self.existing_store_and_issuer(attach.3) {
-            store.idx.install(attach.0, attach.1, attach.2, &program, issuer, &trees);
+        if let Some((mut store, issuer)) = self.existing_store_and_issuer(attach.3) {
+            store.idx_mut().install(attach.0, attach.1, attach.2, &program, issuer, &trees);
         }
         self.refresh_pressure();
         Ok(())
@@ -48,8 +48,8 @@ impl Keyspace {
     pub fn idx_drop_finish(&mut self, id: IndexId) -> Result<(), IndexError> {
         let spec = self.indexes.remove(id)?;
         #[cfg(feature = "doc")]
-        if let Some(store) = self.existing_store_mut(spec.ns) {
-            store.idx.remove(id);
+        if let Some(mut store) = self.existing_store_mut(spec.ns) {
+            store.idx_mut().remove(id);
         }
         #[cfg(not(feature = "doc"))]
         let _ = spec;
@@ -67,8 +67,8 @@ impl Keyspace {
         #[cfg(feature = "doc")]
         {
             let ns = self.indexes.get_by_id(id).expect("just rebuilt").ns;
-            if let Some((store, issuer)) = self.existing_store_and_issuer(ns) {
-                store.idx.reset_tree(id, new_generation, issuer);
+            if let Some((mut store, issuer)) = self.existing_store_and_issuer(ns) {
+                store.idx_mut().reset_tree(id, new_generation, issuer);
             }
         }
         self.refresh_pressure();
@@ -124,7 +124,7 @@ impl Keyspace {
     /// The store owning `ns` **iff already materialized** (attach sync
     /// points must never force materialization on the DDL path).
     #[cfg(feature = "doc")]
-    pub(crate) fn existing_store_mut(&mut self, ns: NsId) -> Option<&mut CellStore> {
+    pub(crate) fn existing_store_mut(&mut self, ns: NsId) -> Option<StoreMut<'_>> {
         self.existing_store_and_issuer(ns).map(|(store, _)| store)
     }
 
@@ -132,9 +132,9 @@ impl Keyspace {
     #[cfg(feature = "doc")]
     pub(crate) fn existing_store(&self, ns: NsId) -> Option<&CellStore> {
         if ns.0 < FIRST_NAMED_NS_ID {
-            self.dbs.get(ns.0 as usize).and_then(|s| s.as_deref())
+            self.stores.dbs.get(ns.0 as usize).and_then(|s| s.as_deref())
         } else {
-            self.named_stores.iter().find(|e| e.id == ns).map(|e| e.store.as_ref())
+            self.stores.named.iter().find(|e| e.id == ns).map(|e| e.store.as_ref())
         }
     }
 
@@ -150,7 +150,7 @@ impl Keyspace {
     #[cfg(feature = "doc")]
     pub fn idx_bracket_enter(&mut self, ns: NsId) -> Result<(), crate::IdxMaintRefusal> {
         match self.bracket_store_mut(ns) {
-            Some(store) => store.idx_bracket_enter(),
+            Some(mut store) => store.idx_bracket_enter(),
             None => Ok(()),
         }
     }
@@ -161,16 +161,11 @@ impl Keyspace {
     /// (ADR-0139 A1.1 step 3), the catalog being the keyspace's to read.
     #[cfg(feature = "doc")]
     pub fn idx_bracket_exit(&mut self, ns: NsId) {
-        let Keyspace { dbs, named_stores, indexes, .. } = self;
-        let store = if ns.0 < FIRST_NAMED_NS_ID {
-            dbs.get_mut(ns.0 as usize).and_then(|s| s.as_deref_mut())
-        } else {
-            named_stores.iter_mut().find(|e| e.id == ns).map(|e| e.store.as_mut())
-        };
-        let Some(store) = store else { return };
+        let Keyspace { stores, holds, indexes, .. } = self;
+        let Some(mut store) = stores.lend(holds, super::lent_of(ns)) else { return };
         store.idx_bracket_exit();
         let ready = |id| indexes.get_by_id(id).is_some_and(|spec| spec.state == IndexState::Ready);
-        store.idx.settle_rebuild_requests(ready);
+        store.idx_mut().settle_rebuild_requests(ready);
     }
 
     /// The rebuild a lost bracket asked for `(ns, id)` on this cell (ADR-0139
@@ -185,8 +180,8 @@ impl Keyspace {
     /// window closes (ADR-0139 A1.1 step 4).
     #[cfg(feature = "doc")]
     pub(crate) fn idx_walk_ended(&mut self, ns: NsId, id: IndexId) {
-        if let Some(store) = self.existing_store_mut(ns) {
-            store.idx.walk_ended(id);
+        if let Some(mut store) = self.existing_store_mut(ns) {
+            store.idx_mut().walk_ended(id);
         }
     }
 
@@ -207,7 +202,7 @@ impl Keyspace {
         mutation_path: Option<&inf_doc::PathProgram>,
     ) -> Result<crate::IndexBracket, crate::IdxMaintRefusal> {
         match self.bracket_store_mut(ns) {
-            Some(store) => store.idx_bracket_begin(keys, mutation_path),
+            Some(mut store) => store.idx_bracket_begin(keys, mutation_path),
             None => Ok(crate::IndexBracket::unopened()),
         }
     }
@@ -218,7 +213,9 @@ impl Keyspace {
     #[cfg(feature = "doc")]
     pub fn idx_bracket_commit(&mut self, ns: NsId, bracket: crate::IndexBracket) {
         match self.existing_store_mut(ns) {
-            Some(store) => store.idx_bracket_commit(bracket, crate::index_maint::MaintMode::Strict),
+            Some(mut store) => {
+                store.idx_bracket_commit(bracket, crate::index_maint::MaintMode::Strict)
+            }
             None => {
                 let opened = bracket.into_opened();
                 debug_assert!(!opened, "a bracket that set a mark keeps its store");
@@ -229,7 +226,7 @@ impl Keyspace {
     /// The store a bracket on `ns` runs on, materialized; `None` for a
     /// named namespace this cell does not hold.
     #[cfg(feature = "doc")]
-    fn bracket_store_mut(&mut self, ns: NsId) -> Option<&mut CellStore> {
+    fn bracket_store_mut(&mut self, ns: NsId) -> Option<StoreMut<'_>> {
         if ns.0 < FIRST_NAMED_NS_ID {
             Some(self.db_mut(ns.0 as usize))
         } else {
@@ -248,7 +245,7 @@ impl Keyspace {
         key: &[u8],
         at: crate::ordered::PkRef,
     ) -> Option<Result<bool, crate::ordered::OrderedMapError>> {
-        self.existing_store_mut(ns)?.idx.tree_mut(id).map(|tree| tree.insert(key, at))
+        self.existing_store_mut(ns)?.into_idx_mut().tree_mut(id).map(|tree| tree.insert(key, at))
     }
 
     /// This cell's tree for `(ns, id)` (tests, S05's walk, S11's range
@@ -308,8 +305,8 @@ impl Keyspace {
     /// apply only past it).
     #[cfg(feature = "doc")]
     pub fn idx_set_converged(&mut self, ns: NsId, id: IndexId, converged: bool) {
-        if let Some(store) = self.existing_store_mut(ns) {
-            store.idx.set_converged(id, converged);
+        if let Some(mut store) = self.existing_store_mut(ns) {
+            store.idx_mut().set_converged(id, converged);
         }
     }
 
@@ -394,15 +391,15 @@ impl Keyspace {
         } else {
             self.ns_store_mut(ns)?
         };
-        store.idx.tree_mut(id)
+        store.into_idx_mut().tree_mut(id)
     }
 
     /// The loader's body-class discard: empty the tree, touch nothing
     /// else (ADR-0078 D6).
     #[cfg(feature = "doc")]
     pub(crate) fn idx_sidecar_reset(&mut self, ns: NsId, id: IndexId) {
-        if let Some((store, issuer)) = self.existing_store_and_issuer(ns) {
-            store.idx.reset_tree_contents(id, issuer);
+        if let Some((mut store, issuer)) = self.existing_store_and_issuer(ns) {
+            store.idx_mut().reset_tree_contents(id, issuer);
         }
     }
 
@@ -411,7 +408,7 @@ impl Keyspace {
     #[cfg(feature = "doc")]
     pub(crate) fn idx_sidecar_discharge_veto(&mut self, ns: NsId, id: IndexId) -> bool {
         self.existing_store_and_issuer(ns)
-            .is_some_and(|(store, issuer)| store.idx.discharge_boot_veto(id, issuer))
+            .is_some_and(|(mut store, issuer)| store.idx_mut().discharge_boot_veto(id, issuer))
     }
 
     /// This boot's sidecar fold (`INFO stats` renders `idx_sidecar_*`).
@@ -436,13 +433,13 @@ impl Keyspace {
         ns: NsId,
         mode: Option<crate::index_maint::MaintMode>,
     ) {
-        let store = if ns.0 < FIRST_NAMED_NS_ID {
+        let mut store = if ns.0 < FIRST_NAMED_NS_ID {
             self.db_mut(ns.0 as usize)
         } else {
             let Some(store) = self.ns_store_mut(ns) else { return };
             store
         };
-        store.idx.set_replay_maintenance(mode);
+        store.idx_mut().set_replay_maintenance(mode);
     }
 }
 
@@ -515,7 +512,7 @@ mod tests {
         }),
         ("a sidecar's discard", false, |ks, ns| ks.idx_sidecar_reset(ns, ID)),
         ("a boot veto's discharge", false, |ks, ns| {
-            ks.existing_store_mut(ns).expect("a store").idx.degrade_all_live();
+            ks.existing_store_mut(ns).expect("a store").idx_mut().degrade_all_live();
             assert!(ks.idx_sidecar_discharge_veto(ns, ID), "the veto was set");
         }),
         ("a catalog seed", false, |ks, _| {

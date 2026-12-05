@@ -63,8 +63,8 @@ use inf_runtime::{
 #[cfg(feature = "doc")]
 use inf_store::JsonLogDecision;
 use inf_store::{
-    CellStore, EvictBudget, ExpiryBudget, Keyspace, KeyspaceSeed, LogFullImage, NsId, NsMode,
-    SlotRouter, TrimAllowance, WallAnchor,
+    EvictBudget, ExpiryBudget, Keyspace, KeyspaceSeed, LogFullImage, NsId, NsMode, SlotRouter,
+    TrimAllowance, WallAnchor,
 };
 use inf_wire::{
     ArgvRef, CmdFlags, CommandId, ConnParser, ErrorPassthrough, OpenReply, OwnedReply, Parsed,

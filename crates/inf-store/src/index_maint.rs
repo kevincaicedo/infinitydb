@@ -309,7 +309,7 @@ mod imp {
     use crate::limits::BRACKET_KEY_BYTES_MAX;
     use crate::ordered::{Keep, OrderedMapError, PkRef};
     use crate::record::MAX_KEY_LEN;
-    use crate::store::{CellStore, CopyResult, OpError, record_at};
+    use crate::store::{CellStore, CopyResult, OpError, StoreMut, record_at};
 
     /// One attached index: the maintenance-facing cache of the registry
     /// entry (ADR-0139 D1 — recomputed at DDL transitions, never
@@ -2626,7 +2626,7 @@ mod imp {
 
     // ---- CellStore-level bracket wrappers (the split borrows live here) ----
 
-    impl CellStore {
+    impl StoreMut<'_> {
         /// Enters the cell's guard for one bracket's span (ADR-0139 A1.1).
         /// Every begin site holds it: the plane by an RAII value it takes
         /// before `begin`, the store's own sites around their begin and
@@ -2636,13 +2636,13 @@ mod imp {
         /// [`IdxMaintRefusal::NoBracket`] while another span is live on the
         /// cell; the open bracket is untouched.
         pub(crate) fn idx_bracket_enter(&mut self) -> Result<(), IdxMaintRefusal> {
-            self.idx.enter()
+            self.store.idx.enter()
         }
 
         /// The guard's exit, on every path out of the span. A mark still set
         /// is a lost bracket, closed here.
         pub(crate) fn idx_bracket_exit(&mut self) {
-            self.idx.exit();
+            self.store.idx.exit();
         }
 
         /// The bracket pre-half (ADR-0139 step 1): the write set (hash +
@@ -2658,18 +2658,18 @@ mod imp {
             keys: &[&[u8]],
             mutation_path: Option<&PathProgram>,
         ) -> Result<IndexBracket, IdxMaintRefusal> {
-            if !self.idx.is_active() {
+            if !self.store.idx.is_active() {
                 return Ok(IndexBracket::unopened());
             }
-            self.idx.begin();
+            self.store.idx.begin();
             let outcome = self.idx_collect_pre_images(keys, mutation_path);
             match outcome {
                 Ok(()) => {
-                    self.idx.open();
+                    self.store.idx.open();
                     Ok(IndexBracket::opened())
                 }
                 Err(refusal) => {
-                    self.idx.clear_scratch();
+                    self.store.idx.clear_scratch();
                     Err(refusal)
                 }
             }
@@ -2680,7 +2680,7 @@ mod imp {
             keys: &[&[u8]],
             mutation_path: Option<&PathProgram>,
         ) -> Result<(), IdxMaintRefusal> {
-            let max_matches = self.cfg.doc_max_path_matches;
+            let max_matches = self.store.cfg.doc_max_path_matches;
             // The prune applies only to a single-key path mutation whose
             // document exists — creation, deletion, and multi-key
             // commands evaluate in full (ADR-0139 D6). Either way the
@@ -2692,12 +2692,12 @@ mod imp {
                 _ => None,
             };
             if prune_path.is_none() {
-                self.idx.window(None)?;
-                self.idx.set_participating();
+                self.store.idx.window(None)?;
+                self.store.idx.set_participating();
             }
             for key in keys {
                 let hash = self.hash_key(key);
-                let CellStore { arena, index, docs, idx, .. } = self;
+                let CellStore { arena, index, docs, idx, .. } = &mut *self.store;
                 let noted = idx.scratch.note_write_key(hash, key)?;
                 let root = peek_doc_root(arena, index, docs, key, hash);
                 if let Some(path) = prune_path {
@@ -2711,7 +2711,7 @@ mod imp {
                 idx.collect(Phase::Old, hash, root, max_matches)?;
                 idx.scratch.write_keys[noted].old_end = idx.scratch.old.len() as u32;
             }
-            self.idx.reserve_new_side()
+            self.store.idx.reserve_new_side()
         }
 
         /// The bracket commit-half (ADR-0223 step 6): a key whose admit was
@@ -2725,25 +2725,25 @@ mod imp {
         /// bracket covered can never be dropped with `old`.
         pub(crate) fn idx_bracket_commit(&mut self, bracket: IndexBracket, mode: MaintMode) {
             let opened = bracket.into_opened();
-            if !self.idx.bracket_open() {
+            if !self.store.idx.bracket_open() {
                 return;
             }
             debug_assert!(opened, "the store's open mark is its own token's");
-            let max_matches = self.cfg.doc_max_path_matches;
-            self.idx.debug_assert_participation();
+            let max_matches = self.store.cfg.doc_max_path_matches;
+            self.store.idx.debug_assert_participation();
             // A published stage's reservation keeps the chunk the next write
             // needs; any other gives back all it took (ADR-0139 D5's release).
             let published =
-                self.idx.scratch.write_keys.iter().any(|wk| {
+                self.store.idx.scratch.write_keys.iter().any(|wk| {
                     matches!(wk.admit, AdmitState::Published(Stage::Image | Stage::InPlace))
                 });
             let keep = if published { Keep::Spare } else { Keep::Nothing };
             // The noted keys' bytes, lent out of the scratch for the walk: the
             // evaluation writes the scratch's entry sets and reads no key.
-            let key_bytes = core::mem::take(&mut self.idx.scratch.write_key_bytes);
+            let key_bytes = core::mem::take(&mut self.store.idx.scratch.write_key_bytes);
             let mut evaluated = Ok(());
-            for slot in 0..self.idx.scratch.write_keys.len() {
-                let noted = self.idx.scratch.write_keys[slot];
+            for slot in 0..self.store.idx.scratch.write_keys.len() {
+                let noted = self.store.idx.scratch.write_keys[slot];
                 if !noted.named {
                     continue;
                 }
@@ -2754,14 +2754,14 @@ mod imp {
                         continue;
                     }
                     AdmitState::Staged(Stage::Image | Stage::InPlace) => {
-                        self.idx.store_counters.staged_at_close += 1;
-                        self.idx.drop_stage(slot);
+                        self.store.idx.store_counters.staged_at_close += 1;
+                        self.store.idx.drop_stage(slot);
                     }
                     AdmitState::Unadmitted | AdmitState::Published(Stage::InPlace) => {}
                 }
                 let start = noted.key_off as usize;
                 let key = &key_bytes[start..start + usize::from(noted.key_len)];
-                let CellStore { arena, index, docs, idx, .. } = self;
+                let CellStore { arena, index, docs, idx, .. } = &mut *self.store;
                 let root = peek_doc_root(arena, index, docs, key, noted.hash);
                 debug_assert!(
                     idx.scratch.prune_mask == 0 || root.is_some(),
@@ -2772,19 +2772,19 @@ mod imp {
                     break;
                 }
             }
-            self.idx.scratch.write_key_bytes = key_bytes;
+            self.store.idx.scratch.write_key_bytes = key_bytes;
             if evaluated.is_err() {
                 // The backstop (ADR-0223 D5): what is evaluated here is bounded
                 // by `|old|` and the in-place admits' charge, its scratch
                 // owned, so only a defect or a plant reaches this. The
                 // mutation stands and the participating indexes degrade,
                 // counted (D12).
-                self.idx.degrade_participating();
-                self.idx.clear_scratch();
+                self.store.idx.degrade_participating();
+                self.store.idx.clear_scratch();
                 return;
             }
-            let hasher = self.cfg.hasher;
-            let CellStore { arena, index, docs, idx, .. } = self;
+            let hasher = self.store.cfg.hasher;
+            let CellStore { arena, index, docs, idx, .. } = &mut *self.store;
             idx.apply(mode, &AliasCtx { arena, index, docs, hasher }, max_matches, keep);
         }
 
@@ -2799,11 +2799,11 @@ mod imp {
             key: &[u8],
             idoc: &[u8],
         ) -> Result<IdxAdmit, IdxMaintRefusal> {
-            if !self.idx.is_active() {
-                return Ok(self.idx.unindexed());
+            if !self.store.idx.is_active() {
+                return Ok(self.store.idx.unindexed());
             }
-            let (hash, max_matches) = (self.hash_key(key), self.cfg.doc_max_path_matches);
-            self.idx.prospect(lane, hash, key, idoc, max_matches)
+            let (hash, max_matches) = (self.hash_key(key), self.store.cfg.doc_max_path_matches);
+            self.store.idx.prospect(lane, hash, key, idoc, max_matches)
         }
 
         /// `admit_move` for a rename of `source` onto `target`.
@@ -2815,11 +2815,11 @@ mod imp {
             source: &[u8],
             target: &[u8],
         ) -> Result<IdxAdmit, IdxMaintRefusal> {
-            if !self.idx.is_active() {
-                return Ok(self.idx.unindexed());
+            if !self.store.idx.is_active() {
+                return Ok(self.store.idx.unindexed());
             }
             let (source_hash, target_hash) = (self.hash_key(source), self.hash_key(target));
-            self.idx.admit_move((source_hash, source), (target_hash, target))
+            self.store.idx.admit_move((source_hash, source), (target_hash, target))
         }
 
         /// `COPY`'s mini-bracket on its target's store (ADR-0139 A1.1 rows 4
@@ -2832,7 +2832,7 @@ mod imp {
         pub(crate) fn idx_copy_bracket(
             &mut self,
             target: &[u8],
-            body: impl FnOnce(&mut CellStore) -> Result<CopyResult, OpError>,
+            body: impl FnOnce(&mut StoreMut<'_>) -> Result<CopyResult, OpError>,
         ) -> Result<CopyResult, OpError> {
             #[cfg(not(inf_canary_mini_skips_guard))]
             self.idx_bracket_enter().map_err(OpError::IndexMaintenance)?;
@@ -2859,8 +2859,8 @@ mod imp {
         /// `COPY` row has teeth: it drops `old` after a covered death.
         #[cfg(inf_canary_copy_abort_after_death)]
         fn idx_bracket_abort_canary(&mut self) {
-            if self.idx.bracket_open() {
-                self.idx.clear_scratch();
+            if self.store.idx.bracket_open() {
+                self.store.idx.clear_scratch();
             }
         }
 
@@ -2871,20 +2871,20 @@ mod imp {
         /// refusal degrades every live index instead (the trees cannot be
         /// maintained truthfully) and replay proceeds unmaintained.
         pub(crate) fn idx_replay_begin(&mut self, key: &[u8]) -> Option<ReplayBracket> {
-            let mode = self.idx.replay_mode()?;
-            if !self.idx.is_active() {
+            let mode = self.store.idx.replay_mode()?;
+            if !self.store.idx.is_active() {
                 return None;
             }
             if self.idx_bracket_enter().is_err() {
                 debug_assert!(false, "replay runs no command, so no span holds the guard");
-                self.idx.degrade_all_live();
+                self.store.idx.degrade_all_live();
                 return None;
             }
             match self.idx_bracket_begin(&[key], None) {
                 Ok(bracket) => Some(ReplayBracket { bracket, mode }),
                 Err(_) => {
                     self.idx_bracket_exit();
-                    self.idx.degrade_all_live();
+                    self.store.idx.degrade_all_live();
                     None
                 }
             }
@@ -3010,11 +3010,12 @@ mod tests {
         use super::imp::DeathHook;
         use crate::index_key::IndexKeyType;
         use crate::index_registry::IndexId;
-        use crate::store::{CellStore, StoreConfig};
+        use crate::store::StoreConfig;
         use crate::tiered::shadow::forced_collision_pair;
         let mut issuer = InstanceIssuer::new();
-        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
-        store.idx.install(
+        let mut keyspace_store = crate::Keyspace::new(StoreConfig::default());
+        let mut store = keyspace_store.db_mut(0);
+        store.idx_mut().install(
             IndexId(1),
             1,
             IndexKeyType::I64,
@@ -3034,11 +3035,12 @@ mod tests {
             assert!(store.idx.bracket_open());
             for key in &keys {
                 let hash = store.hash_key(key);
-                let hook = store.idx.death_hook_wanted(hash, key);
+                let hook = store.idx_mut().death_hook_wanted(hash, key);
                 assert_eq!(hook, DeathHook::Covered, "noted key covered (n = {n})");
             }
             let before = store.idx.counters_fold().cover_alias;
-            let hook = store.idx.death_hook_wanted(store.hash_key(&alias), &alias);
+            let hash = store.hash_key(&alias);
+            let hook = store.idx_mut().death_hook_wanted(hash, &alias);
             assert_eq!(hook, DeathHook::All, "an alias of a noted key is hooked (n = {n})");
             assert_eq!(store.idx.counters_fold().cover_alias, before + 1);
             store.idx_bracket_commit(bracket, super::MaintMode::Strict);
@@ -3057,11 +3059,12 @@ mod tests {
         use super::imp::SCRATCH_RETAINED_MAX;
         use crate::index_key::IndexKeyType;
         use crate::index_registry::IndexId;
-        use crate::store::{CellStore, StoreConfig};
+        use crate::store::StoreConfig;
         use inf_foundation::time::Nanos;
         let mut issuer = InstanceIssuer::new();
-        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
-        store.idx.install(
+        let mut keyspace_store = crate::Keyspace::new(StoreConfig::default());
+        let mut store = keyspace_store.db_mut(0);
+        store.idx_mut().install(
             IndexId(1),
             1,
             IndexKeyType::Utf8,
@@ -3103,8 +3106,9 @@ mod tests {
     fn write_set_table_retention_is_one_combined_bound() {
         use super::SCRATCH_RETAIN_BYTES;
         let mut issuer = InstanceIssuer::new();
-        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
-        store.idx.install(
+        let mut keyspace_store = crate::Keyspace::new(StoreConfig::default());
+        let mut store = keyspace_store.db_mut(0);
+        store.idx_mut().install(
             IndexId(1),
             1,
             IndexKeyType::I64,
@@ -3148,13 +3152,14 @@ mod tests {
     /// — ≈ 0.5 MiB of scratch for whoever evaluates it, eight times the
     /// retention bound. `indexed`: through a bracket (the tree holds it)
     /// or seeded bare (a pre-declaration document, backfill's input).
-    fn big_doc_store(indexed: bool) -> CellStore {
+    fn big_doc_store(indexed: bool) -> crate::Keyspace {
         let mut issuer = InstanceIssuer::new();
-        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
-        let install = |store: &mut CellStore, issuer: &mut InstanceIssuer| {
+        let mut keyspace_store = crate::Keyspace::new(StoreConfig::default());
+        let mut store = keyspace_store.db_mut(0);
+        let install = |store: &mut crate::StoreMut<'_>, issuer: &mut InstanceIssuer| {
             let tags = program("$.tags[*]");
             let trees = Default::default();
-            store.idx.install(TAGS, 1, IndexKeyType::Utf8, tags.as_bytes(), issuer, &trees);
+            store.idx_mut().install(TAGS, 1, IndexKeyType::Utf8, tags.as_bytes(), issuer, &trees);
         };
         // An indexed store takes a document write only in a bracket; a bare
         // seed is a document written before the declaration.
@@ -3182,7 +3187,7 @@ mod tests {
         } else {
             install(&mut store, &mut issuer);
         }
-        store
+        keyspace_store
     }
 
     fn assert_retained_within_bound(store: &CellStore, what: &str) {
@@ -3197,12 +3202,14 @@ mod tests {
     /// scratch until the next one.
     #[test]
     fn death_scratch_is_released_after_a_large_death_and_a_large_backfill() {
-        let mut store = big_doc_store(true);
+        let mut keyspace = big_doc_store(true);
+        let mut store = keyspace.db_mut(0);
         assert!(store.del(BIG, NOW), "an unbracketed death runs the hook");
         assert_eq!(store.idx.tree(TAGS).map(|t| t.len()), Some(0));
         assert_retained_within_bound(&store, "death hook");
 
-        let mut store = big_doc_store(false);
+        let mut keyspace = big_doc_store(false);
+        let mut store = keyspace.db_mut(0);
         store.idx_backfill_slice(TAGS, 0, u32::MAX, u32::MAX, NOW);
         assert_eq!(store.idx.tree(TAGS).map(|t| t.len()), Some(20_000));
         assert_retained_within_bound(&store, "backfill");
@@ -3216,7 +3223,7 @@ mod tests {
     #[test]
     fn death_scratch_is_released_when_the_evaluation_is_refused() {
         use inf_foundation::fault::{self, FaultSpec};
-        let evaluate = |store: &mut CellStore, backfill: bool| {
+        let evaluate = |store: &mut crate::StoreMut<'_>, backfill: bool| {
             if backfill {
                 store.idx_backfill_slice(TAGS, 0, u32::MAX, u32::MAX, NOW);
             } else {
@@ -3225,14 +3232,16 @@ mod tests {
         };
         for backfill in [false, true] {
             // Count the growth sites with a plant that never fires.
-            let mut store = big_doc_store(!backfill);
+            let mut keyspace = big_doc_store(!backfill);
+            let mut store = keyspace.db_mut(0);
             fault::arm(crate::fault::IDX_SCRATCH_REFUSE, FaultSpec::Nth(u64::MAX));
             evaluate(&mut store, backfill);
             let sites = fault::occurrences(crate::fault::IDX_SCRATCH_REFUSE);
             fault::disarm_all();
             assert!(sites >= 20, "≈ 0.5 MiB grown by doubling: {sites} sites");
             for nth in [1, sites / 2, sites] {
-                let mut store = big_doc_store(!backfill);
+                let mut keyspace = big_doc_store(!backfill);
+                let mut store = keyspace.db_mut(0);
                 fault::arm(crate::fault::IDX_SCRATCH_REFUSE, FaultSpec::Nth(nth));
                 evaluate(&mut store, backfill);
                 let fired = fault::fired(crate::fault::IDX_SCRATCH_REFUSE);
@@ -3242,7 +3251,8 @@ mod tests {
                 assert_retained_within_bound(&store, "refused evaluation");
             }
         }
-        let mut store = big_doc_store(false);
+        let mut keyspace = big_doc_store(false);
+        let mut store = keyspace.db_mut(0);
         fault::arm(crate::fault::IDX_BACKFILL_TRIP, FaultSpec::Always);
         evaluate(&mut store, true);
         fault::disarm_all();
@@ -3258,7 +3268,8 @@ mod tests {
     #[test]
     fn a_death_inside_an_open_bracket_leaves_the_brackets_reservation() {
         use inf_foundation::fault::{self, FaultSpec};
-        let mut store = big_doc_store(true);
+        let mut keyspace = big_doc_store(true);
+        let mut store = keyspace.db_mut(0);
         let victim: &[u8] = b"doc:victim";
         let idoc = inf_doc::JsonParser::new().parse(br#"{"tags":["v"]}"#).expect("valid doc");
         store.idx_bracket_enter().expect("the guard is free");
@@ -3302,16 +3313,17 @@ mod tests {
         use crate::store::OpError;
         let (number, text) = (IndexId(1), IndexId(2));
         let mut issuer = InstanceIssuer::new();
-        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
+        let mut keyspace_store = crate::Keyspace::new(StoreConfig::default());
+        let mut store = keyspace_store.db_mut(0);
         let trees = Default::default();
         let (v, s) = (program("$.v"), program("$.s"));
-        store.idx.install(number, 1, IndexKeyType::I64, v.as_bytes(), &mut issuer, &trees);
-        store.idx.install(text, 2, IndexKeyType::Utf8, s.as_bytes(), &mut issuer, &trees);
-        store.idx.tree_mut(text).expect("attached").plant_heap_full();
+        store.idx_mut().install(number, 1, IndexKeyType::I64, v.as_bytes(), &mut issuer, &trees);
+        store.idx_mut().install(text, 2, IndexKeyType::Utf8, s.as_bytes(), &mut issuer, &trees);
+        store.idx_mut().tree_mut(text).expect("attached").plant_heap_full();
         let memory =
             |store: &CellStore| [number, text].map(|id| store.idx.tree(id).map(|t| t.memory()));
         let before = memory(&store);
-        let set = |store: &mut CellStore, key: &[u8], json: &[u8]| {
+        let set = |store: &mut crate::StoreMut<'_>, key: &[u8], json: &[u8]| {
             let idoc = inf_doc::JsonParser::new().parse(json).expect("valid doc");
             let doc = inf_doc::CanonicalDoc::validate(&idoc).expect("canonical fixture");
             store.idx_bracket_enter().expect("the guard is free");

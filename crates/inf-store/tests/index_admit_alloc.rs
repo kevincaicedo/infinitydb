@@ -19,8 +19,8 @@ use inf_doc::path::compile;
 use inf_doc::{ApplyOp, CanonicalDoc, JsonParser, Number, ScalarPatch};
 use inf_foundation::time::Nanos;
 use inf_store::{
-    BackfillBudget, CellStore, IndexId, IndexKeyType, IndexSpec, IndexState, JsonSetOptions,
-    Keyspace, NsId, StoreConfig,
+    BackfillBudget, IndexId, IndexKeyType, IndexSpec, IndexState, JsonSetOptions, Keyspace, NsId,
+    StoreConfig,
 };
 
 #[global_allocator]
@@ -69,17 +69,21 @@ fn doc(values: core::ops::Range<i64>) -> Vec<u8> {
     JsonParser::new().parse(json.as_bytes()).expect("valid test JSON")
 }
 
-fn json_set(store: &mut CellStore, key: &[u8], idoc: &[u8]) {
+fn json_set(store: &mut inf_store::StoreMut<'_>, key: &[u8], idoc: &[u8]) {
     let doc = CanonicalDoc::validate(idoc).expect("canonical fixture");
     store.json_set(key, &doc, JsonSetOptions::default(), T0).expect("admitted");
 }
 
 /// `body` in a bracket over `keys`, as the plane runs it: the allocator calls
 /// this thread made from the body's return to the commit-half's end.
-fn after_publication(ks: &mut Keyspace, keys: &[&[u8]], body: impl FnOnce(&mut CellStore)) -> u64 {
+fn after_publication(
+    ks: &mut Keyspace,
+    keys: &[&[u8]],
+    body: impl FnOnce(&mut inf_store::StoreMut<'_>),
+) -> u64 {
     ks.idx_bracket_enter(NS).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(NS, keys, None).expect("the pre-half admits");
-    body(ks.db_mut(0));
+    body(&mut ks.db_mut(0));
     let before = ALLOC.thread_allocations();
     ks.idx_bracket_commit(NS, bracket);
     let calls = ALLOC.thread_allocations() - before;

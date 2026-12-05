@@ -25,6 +25,8 @@
 //! S19 wires them into `INFO memory`.
 
 #[cfg(feature = "doc")]
+use crate::store::StoreMut;
+#[cfg(feature = "doc")]
 use inf_alloc::{Arena, ArenaAddr};
 #[cfg(feature = "doc")]
 use inf_doc::ser::ReplyTooLarge;
@@ -536,7 +538,7 @@ impl DocStore {
 
 // ---- CellStore document API (feature `doc`) --------------------------------
 
-/// Options for [`CellStore::json_set`] (root document writes). TTL
+/// Options for [`StoreMut::json_set`] (root document writes). TTL
 /// semantics are the caller's (S11 pins them against the oracle).
 #[cfg(feature = "doc")]
 #[derive(Copy, Clone, Debug, Default)]
@@ -614,241 +616,6 @@ pub struct JsonRead<'a> {
 
 #[cfg(feature = "doc")]
 impl CellStore {
-    /// `JSON.SET key $ value` (root set). `idoc` is the receipt of a
-    /// canonical plain document (ADR-0169 D4). Version chains like `SET`;
-    /// setting over a non-document key is `WrongType` (ADR-0037 D6); a
-    /// document no `DocFull` can carry answers `TooLarge` first.
-    pub fn json_set(
-        &mut self,
-        key: &[u8],
-        idoc: &CanonicalDoc<'_>,
-        opts: JsonSetOptions,
-        now: Nanos,
-    ) -> Result<JsonSetOutcome, OpError> {
-        if key.len() > MAX_KEY_LEN || !doc_fits_record(idoc) {
-            return Err(OpError::TooLarge);
-        }
-        let existing = self.resolve(key, now);
-        let old_view = existing.map(|(addr, len)| RecordView::new(self.arena.bytes(addr, len)));
-        if let Some(v) = old_view
-            && v.type_tag() != TypeTag::JsonDoc
-        {
-            return Err(OpError::WrongType);
-        }
-        let applies = match opts.cond {
-            SetCond::Always => true,
-            SetCond::IfAbsent => existing.is_none(),
-            SetCond::IfPresent => existing.is_some(),
-        };
-        if !applies {
-            return Ok(JsonSetOutcome::Skipped);
-        }
-        let version = old_view.map_or(1, |v| v.version().wrapping_add(1));
-        let old_deadline = old_view.and_then(|v| v.expire_at_ms());
-        let expire_at_ms = match opts.expire {
-            SetExpire::Clear => None,
-            SetExpire::Keep => old_deadline,
-            SetExpire::At(at) => Some((at.0 / 1_000_000).min(MAX_EXPIRE_MS)),
-            // Expired at every reading of the clock (ADR-0111 A1): the
-            // overwrite is a delete, and a new key never takes a lineage.
-            SetExpire::BeforeOrigin => {
-                if let Some((addr, len)) = existing {
-                    self.free_record(self.hash_key(key), addr, len);
-                }
-                return Ok(JsonSetOutcome::Removed);
-            }
-        };
-        let lineage =
-            old_view.map_or_else(|| self.docs.allocate_lineage(), |v| lineage_of(v.value()));
-        self.json_write_value(
-            key,
-            existing,
-            idoc,
-            DocWriteMeta { lineage, version, expire_at_ms, cadence: DocCadence::default() },
-            AdmitLane::Live,
-        )?;
-        Ok(JsonSetOutcome::Applied)
-    }
-
-    /// Read a document as a form-agnostic cursor (expire-on-read applies,
-    /// like every read). `WrongType` for non-document records.
-    pub fn json_get(&mut self, key: &[u8], now: Nanos) -> Result<Option<JsonRead<'_>>, OpError> {
-        let Some((addr, len)) = self.resolve(key, now) else {
-            self.stats.keyspace_misses += 1;
-            return Ok(None);
-        };
-        self.stats.keyspace_hits += 1;
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        if view.type_tag() != TypeTag::JsonDoc {
-            return Err(OpError::WrongType);
-        }
-        let version = view.version();
-        let root = doc_root_at(&self.arena, &self.docs, addr, len)
-            .expect("type tag checked: the record is a document");
-        Ok(Some(JsonRead { root, version }))
-    }
-
-    /// Exact bytes attributable to one document key for
-    /// `JSON.DEBUG MEMORY`: record allocation request plus any external
-    /// doc-arena allocation request. Shared cell pools and allocator slack
-    /// have no honest per-key partition and remain in `INFO memory`; this is
-    /// therefore deliberately `partial` relative to RedisJSON.
-    pub fn json_memory_usage(&mut self, key: &[u8], now: Nanos) -> Result<Option<u64>, OpError> {
-        let Some((addr, len)) = self.resolve(key, now) else { return Ok(None) };
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        if view.type_tag() != TypeTag::JsonDoc {
-            return Err(OpError::WrongType);
-        }
-        let external = match payload_of(&self.arena, addr, len) {
-            DocPayload::Inline { .. } => 0,
-            DocPayload::Blob { len, .. } => u64::from(len),
-            DocPayload::Tree { mem, .. } => mem.node_bytes as u64,
-            DocPayload::None => unreachable!("the record type was checked above"),
-        };
-        Ok(Some(len as u64 + external))
-    }
-
-    /// Try the ADR-0043 allocation-free same-width scalar lane. The
-    /// canonical general planner remains the fallback on `Unsupported`.
-    /// A committed patch bumps the record version exactly once.
-    pub fn json_patch_scalar(
-        &mut self,
-        key: &[u8],
-        program: &inf_doc::PathProgram,
-        op: &ApplyOp<'_>,
-        now: Nanos,
-    ) -> Result<Option<JsonScalarPatch>, OpError> {
-        self.json_patch_scalar_on(key, program, op, now, AdmitLane::Live)
-    }
-
-    /// The scalar lane for a live command or a replayed record. The probe
-    /// asks its admit once it has decided to write, after every resolve and
-    /// before a byte changes (ADR-0223 D5); a declined or refused admit is
-    /// the probe's `Unsupported`, so nothing changed (ADR-0099 A1).
-    fn json_patch_scalar_on(
-        &mut self,
-        key: &[u8],
-        program: &inf_doc::PathProgram,
-        op: &ApplyOp<'_>,
-        now: Nanos,
-        lane: AdmitLane,
-    ) -> Result<Option<JsonScalarPatch>, OpError> {
-        let Some((addr, len)) = self.resolve(key, now) else {
-            return Ok(None);
-        };
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        if view.type_tag() != TypeTag::JsonDoc {
-            return Err(OpError::WrongType);
-        }
-        let hash = self.idx.is_active().then(|| self.hash_key(key));
-        let mut admitted = None;
-        let idx = &mut self.idx;
-        let admit = || {
-            let answer = match hash {
-                Some(hash) => idx.admit_in_place(lane, hash, key),
-                None => Ok(InPlaceAdmit::Open(idx.unindexed())),
-            };
-            let open = matches!(answer, Ok(InPlaceAdmit::Open(_)));
-            admitted = Some(answer);
-            if open { ScalarLane::Open } else { ScalarLane::Declined }
-        };
-        let verdict = self.docs.patch_scalar(&mut self.arena, (addr, len), program, op, admit);
-        let verdict = verdict.map_err(op_from_apply)?;
-        match admitted {
-            Some(Ok(InPlaceAdmit::Open(admit))) => {
-                debug_assert!(matches!(verdict, ScalarPatch::Number(_) | ScalarPatch::Toggled(_)));
-                bump_version_in_place(self.arena.bytes_mut(addr, len));
-                // The in-place lane's publishing write (ADR-0223 D5, step 5).
-                self.idx.publish(admit);
-                self.stats.json_scalar_patches_in_place += 1;
-            }
-            Some(Err(refusal)) => return Err(OpError::IndexMaintenance(refusal)),
-            Some(Ok(InPlaceAdmit::Declined)) | None => {}
-        }
-        Ok(Some(verdict))
-    }
-
-    /// Decide and account one durable path mutation after logical commit.
-    /// The caller already admitted worst-case full-image bytes, so the
-    /// returned choice can be staged without failure (ADR-0043 D5).
-    pub fn json_log_delta_decision(
-        &mut self,
-        key: &[u8],
-        delta_record_bytes: usize,
-        operand_bytes: usize,
-        now: Nanos,
-    ) -> Option<JsonLogDecision> {
-        let (addr, len) = self.json_log_record(key, now)?;
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        if view.type_tag() != TypeTag::JsonDoc {
-            return None;
-        }
-        let value_off = view.value_offset();
-        let form = view.value()[0];
-        let current_bytes = self.json_canonical_len(view) as usize;
-        let cadence = cadence_of(view.value());
-        let prospective = DocCadence {
-            deltas: cadence.deltas.saturating_add(1),
-            bytes: cadence
-                .bytes
-                .saturating_add(u32::try_from(delta_record_bytes).unwrap_or(u32::MAX)),
-        };
-        let full = prospective.deltas >= DOC_FULL_AFTER_DELTAS
-            || prospective.bytes as usize >= current_bytes
-            || operand_bytes >= current_bytes;
-        let version = view.version();
-        let lineage = lineage_of(view.value());
-        let expire_at_ms = view.expire_at_ms();
-        let idoc = full.then(|| {
-            self.frozen_bytes_of(view)
-                .expect("store-owned valid documents always freeze within the format bound")
-        });
-        let next = if full { DocCadence::default() } else { prospective };
-        let record = self.arena.bytes_mut(addr, len);
-        write_prefix(&mut record[value_off..value_off + VALUE_PREFIX_LEN], form, next, lineage);
-        match idoc {
-            Some(idoc) => JsonLogDecision::Full { lineage, version, idoc, expire_at_ms },
-            None => JsonLogDecision::Delta {
-                lineage,
-                base_version: version.wrapping_sub(1) & inf_log::DOC_VERSION_MASK,
-                post_len: u32::try_from(current_bytes).expect("idoc length is u24"),
-            },
-        }
-        .into()
-    }
-
-    /// Root-set/full-image staging. Resets volatile cadence state.
-    pub fn json_log_full(&mut self, key: &[u8], now: Nanos) -> Option<JsonLogDecision> {
-        let (addr, len) = self.json_log_record(key, now)?;
-        self.json_log_full_resolved(addr, len)
-    }
-
-    pub(crate) fn json_log_full_resolved(
-        &mut self,
-        addr: ArenaAddr,
-        len: usize,
-    ) -> Option<JsonLogDecision> {
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        if view.type_tag() != TypeTag::JsonDoc {
-            return None;
-        }
-        let value_off = view.value_offset();
-        let version = view.version();
-        let lineage = lineage_of(view.value());
-        let expire_at_ms = view.expire_at_ms();
-        let idoc = self
-            .frozen_bytes_of(view)
-            .expect("store-owned valid documents always freeze within the format bound");
-        let form = view.value()[0];
-        write_prefix(
-            &mut self.arena.bytes_mut(addr, len)[value_off..value_off + VALUE_PREFIX_LEN],
-            form,
-            DocCadence::default(),
-            lineage,
-        );
-        Some(JsonLogDecision::Full { lineage, version, idoc, expire_at_ms })
-    }
-
     /// Canonical full-image size for durable admission, without access
     /// tracking, expiry reaping, or tree freezing. `None` means the key is
     /// absent, expired, or not a document.
@@ -859,273 +626,6 @@ impl CellStore {
             return None;
         }
         Some(self.json_canonical_len(view) as usize)
-    }
-
-    /// Blind idempotent document post-image apply (DocFull/checkpoint).
-    pub(crate) fn replay_json_full(
-        &mut self,
-        key: &[u8],
-        lineage: DocLineage,
-        version: u32,
-        idoc: &[u8],
-        now: Nanos,
-    ) -> Result<(), ReplayError> {
-        let idoc = CanonicalDoc::validate(idoc).map_err(ReplayError::InvalidDocument)?;
-        if key.len() > MAX_KEY_LEN || !doc_fits_record(&idoc) {
-            return Err(ReplayError::Store(OpError::TooLarge));
-        }
-        let existing = self.resolve(key, now);
-        self.json_write_value(
-            key,
-            existing,
-            &idoc,
-            DocWriteMeta { lineage, version, expire_at_ms: None, cadence: DocCadence::default() },
-            AdmitLane::Replay,
-        )
-        .map_err(ReplayError::Store)?;
-        self.docs.observe_lineage(lineage);
-        Ok(())
-    }
-
-    /// Exactly-once delta apply under ADR-0043's modular u24 rule.
-    pub(crate) fn replay_json_delta(
-        &mut self,
-        key: &[u8],
-        witness: DocDeltaWitness,
-        program: &inf_doc::PathProgram,
-        op: &ApplyOp<'_>,
-        now: Nanos,
-    ) -> Result<DocReplayOutcome, ReplayError> {
-        let Some((addr, len)) = self.resolve(key, now) else {
-            return Ok(DocReplayOutcome::SkippedMissing);
-        };
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        if view.type_tag() != TypeTag::JsonDoc {
-            return Ok(DocReplayOutcome::SkippedStale);
-        }
-        let current_lineage = lineage_of(view.value());
-        if current_lineage != witness.lineage {
-            return if current_lineage > witness.lineage {
-                Ok(DocReplayOutcome::SkippedStale)
-            } else {
-                Err(ReplayError::CorruptDocument("document delta lineage is ahead"))
-            };
-        }
-        let current_len = self.json_canonical_len(view);
-        let current = view.version();
-        let distance = current.wrapping_sub(witness.base_version) & inf_log::DOC_VERSION_MASK;
-        if distance != 0 {
-            return if distance < (1 << 23) {
-                Ok(DocReplayOutcome::SkippedStale)
-            } else {
-                Err(ReplayError::CorruptDocument("document delta base version is ahead"))
-            };
-        }
-        if witness.match_count == 1 && current_len == witness.post_len {
-            match self
-                .json_patch_scalar_on(key, program, op, now, AdmitLane::Replay)
-                .map_err(ReplayError::Store)?
-                .expect("record resolved above")
-            {
-                ScalarPatch::Number(_) | ScalarPatch::Toggled(_) => {
-                    return Ok(DocReplayOutcome::Applied);
-                }
-                ScalarPatch::Missing | ScalarPatch::Skipped => {
-                    return Err(ReplayError::CorruptDocument(
-                        "document delta produced no live mutation",
-                    ));
-                }
-                ScalarPatch::Unsupported(_) => {}
-            }
-        }
-        // The recorded idoc length bounds the output's body, clamped to the
-        // record; replay never reads boot configuration (ADR-0169 D2,
-        // ADR-0043 D6).
-        let Some(body_bytes) = (witness.post_len as usize).checked_sub(inf_doc::HEADER_LEN) else {
-            return Err(ReplayError::CorruptDocument("document delta length is below the header"));
-        };
-        let doc_limits = record_doc_limits(inf_doc::limits::DEPTH_MAX, body_bytes);
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        let frozen = self.frozen_bytes_of(view).map_err(ReplayError::Store)?;
-        let doc = TapeDoc::from_validated_bytes(&frozen);
-        let limits = inf_doc::path::EvalLimits { max_matches: witness.match_count };
-        #[allow(clippy::disallowed_methods, reason = "meter: replay never refuses (ADR-0217 D7)")]
-        let mut meter = inf_doc::path::EntryMeter::replay();
-        let outcome = inf_doc::apply::apply(&doc, program, op, &limits, doc_limits, &mut meter)
-            .map_err(ReplayError::InvalidMutation)?;
-        let Some(document) = outcome.document else {
-            return Err(ReplayError::CorruptDocument("document delta produced no canonical edit"));
-        };
-        if outcome.results.len() != witness.match_count as usize
-            || document.as_bytes().len() != witness.post_len as usize
-        {
-            return Err(ReplayError::CorruptDocument(
-                "document delta replay output disagrees with recorded bounds",
-            ));
-        }
-        let replaced = self
-            .json_replace_on(key, &document, now, AdmitLane::Replay)
-            .map_err(ReplayError::Store)?;
-        debug_assert!(replaced, "record resolved above");
-        Ok(DocReplayOutcome::Applied)
-    }
-
-    /// Replace a document's content — the path-mutation shape (S16's
-    /// subtree-replace fallback): TTL preserved, version bumps exactly
-    /// once, placement re-tiered. `Ok(false)` = key missing.
-    pub fn json_replace(
-        &mut self,
-        key: &[u8],
-        idoc: &CanonicalDoc<'_>,
-        now: Nanos,
-    ) -> Result<bool, OpError> {
-        self.json_replace_on(key, idoc, now, AdmitLane::Live)
-    }
-
-    fn json_replace_on(
-        &mut self,
-        key: &[u8],
-        idoc: &CanonicalDoc<'_>,
-        now: Nanos,
-        lane: AdmitLane,
-    ) -> Result<bool, OpError> {
-        let Some((addr, len)) = self.resolve(key, now) else {
-            return Ok(false);
-        };
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        if view.type_tag() != TypeTag::JsonDoc {
-            return Err(OpError::WrongType);
-        }
-        let version = view.version().wrapping_add(1);
-        let lineage = lineage_of(view.value());
-        let deadline = view.expire_at_ms();
-        let cadence = cadence_of(view.value());
-        self.json_write_value(
-            key,
-            Some((addr, len)),
-            idoc,
-            DocWriteMeta { lineage, version, expire_at_ms: deadline, cadence },
-            lane,
-        )?;
-        Ok(true)
-    }
-
-    /// One-way tape → tree morph (ADR-0036 D8; S16 owns the policy of
-    /// *when*). A physical re-representation: the version does NOT bump
-    /// (§3.4 R3 — replay reproduces versions and morphs are never logged).
-    /// `Ok(false)` = key missing; already-tree documents are `Ok(true)`.
-    pub fn json_morph(&mut self, key: &[u8], now: Nanos) -> Result<bool, OpError> {
-        let Some((addr, len)) = self.resolve(key, now) else {
-            return Ok(false);
-        };
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        if view.type_tag() != TypeTag::JsonDoc {
-            return Err(OpError::WrongType);
-        }
-        if view.value()[0] == FORM_TREE {
-            return Ok(true);
-        }
-        let version = view.version();
-        let lineage = lineage_of(view.value());
-        let deadline = view.expire_at_ms();
-        let cadence = cadence_of(view.value());
-        // Copy the tape out: the blob lives in the arena the tree build
-        // must borrow mutably; the tree form is never interned (ADR-0038
-        // D3), so interned tapes go through their plain form.
-        let plain = self.stored_plain_bytes(view);
-        let tape = TapeDoc::from_validated_bytes(&plain);
-        let adoc = ArenaDoc::from_tape(&tape, &mut self.docs.arena).map_err(op_from_doc)?;
-        let mem = adoc.report();
-        let handle = encode_tree_handle(adoc.root_ref(), mem, plain.len() as u32, cadence, lineage);
-        // A form change: the canonical bytes, and so every entry, are equal.
-        let kind = WriteKind::JsonDoc(self.idx.unindexed());
-        let write = RecordWrite { value: &handle, version, expire_at_ms: deadline, kind };
-        match self.write_record_releasing(key, Some((addr, len)), write) {
-            Ok(()) => {
-                shift(&mut self.docs.domain.arena_bytes, 0, mem.node_bytes);
-                shift(&mut self.docs.domain.slack_bytes, 0, mem.slack_bytes);
-                self.docs.domain.docs_live += 1;
-                Ok(true)
-            }
-            Err(e) => {
-                adoc.free(&mut self.docs.arena);
-                Err(e)
-            }
-        }
-    }
-
-    /// Edit a tree-form document in place. `edit` runs against the
-    /// rehydrated [`ArenaDoc`] and the doc arena; on `Ok` the record's
-    /// handle fields refresh and the version bumps **exactly once**. On
-    /// `Err` the version and record stay untouched (physical accounting
-    /// still reconciles). `Ok(None)` = key missing. Non-tree forms are
-    /// `WrongType`: morph first. It refreshes exact frozen length through
-    /// recycled scratch in O(doc).
-    ///
-    /// Test support only (ADR-0169 D4): it is the one writer of new tree
-    /// content that reaches no sink — no receipt, no depth check, no record
-    /// bound — so no shipping build may call it (the shipping-feature
-    /// fence, ADR-0107 D1). A future in-place engine re-types it by ADR
-    /// first, so that it ends in the receipt and the record check. Its
-    /// accounting stays pinned meanwhile: `tests/doc_storm.rs` drives it
-    /// inside the reconciliation storm and `tests/doc_records.rs` pins the
-    /// `Err`/wrong-form/missing arms.
-    #[cfg(feature = "test-support")]
-    pub fn json_edit_tree<T>(
-        &mut self,
-        key: &[u8],
-        now: Nanos,
-        edit: impl FnOnce(&mut ArenaDoc, &mut Arena) -> Result<T, DocError>,
-    ) -> Result<Option<T>, OpError> {
-        let Some((addr, len)) = self.resolve(key, now) else {
-            return Ok(None);
-        };
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        if view.type_tag() != TypeTag::JsonDoc || view.value()[0] != FORM_TREE {
-            return Err(OpError::WrongType);
-        }
-        let value_off = view.value_offset();
-        let cadence = cadence_of(view.value());
-        let lineage = lineage_of(view.value());
-        let (root, before, frozen_len_before) = decode_tree_handle(view.value());
-        let mut adoc = ArenaDoc::from_parts(root, before);
-        let outcome = edit(&mut adoc, &mut self.docs.arena);
-        let after = adoc.report();
-        // Physical accounting reconciles in both outcomes — the tree may
-        // have grown before a failure; logical atomicity is S16's plan
-        // phase (§3.4 R4), the store's guarantee is version/log untouched.
-        shift(&mut self.docs.domain.arena_bytes, before.node_bytes, after.node_bytes);
-        shift(&mut self.docs.domain.slack_bytes, before.slack_bytes, after.slack_bytes);
-        let frozen_len = if outcome.is_ok() {
-            adoc.freeze_recycled(&self.docs.arena, &mut self.docs.freeze)
-                .map_err(op_from_doc)?
-                .len() as u32
-        } else {
-            frozen_len_before
-        };
-        let handle = encode_tree_handle(adoc.root_ref(), after, frozen_len, cadence, lineage);
-        let record = self.arena.bytes_mut(addr, len);
-        record[value_off..value_off + 35].copy_from_slice(&handle);
-        match outcome {
-            Ok(value) => {
-                bump_version_in_place(record);
-                Ok(Some(value))
-            }
-            Err(e) => Err(op_from_doc(e)),
-        }
-    }
-
-    /// Canonical plain tape bytes for any form — the ADR-0032 D6 contract
-    /// (S17's checkpoint walker, M4 demotion, COPY). `Ok(None)` = missing.
-    pub fn json_freeze(&mut self, key: &[u8], now: Nanos) -> Result<Option<Vec<u8>>, OpError> {
-        let Some((addr, len)) = self.resolve(key, now) else {
-            return Ok(None);
-        };
-        let view = RecordView::new(self.arena.bytes(addr, len));
-        if view.type_tag() != TypeTag::JsonDoc {
-            return Err(OpError::WrongType);
-        }
-        self.frozen_bytes_of(view).map(Some)
     }
 
     /// The namespace's document bounds under the record clamp: what every
@@ -1251,6 +751,513 @@ impl CellStore {
         }
         stored.to_vec()
     }
+}
+
+#[cfg(feature = "doc")]
+impl StoreMut<'_> {
+    /// `JSON.SET key $ value` (root set). `idoc` is the receipt of a
+    /// canonical plain document (ADR-0169 D4). Version chains like `SET`;
+    /// setting over a non-document key is `WrongType` (ADR-0037 D6); a
+    /// document no `DocFull` can carry answers `TooLarge` first.
+    pub fn json_set(
+        &mut self,
+        key: &[u8],
+        idoc: &CanonicalDoc<'_>,
+        opts: JsonSetOptions,
+        now: Nanos,
+    ) -> Result<JsonSetOutcome, OpError> {
+        if key.len() > MAX_KEY_LEN || !doc_fits_record(idoc) {
+            return Err(OpError::TooLarge);
+        }
+        let existing = self.resolve(key, now);
+        let old_view =
+            existing.map(|(addr, len)| RecordView::new(self.store.arena.bytes(addr, len)));
+        if let Some(v) = old_view
+            && v.type_tag() != TypeTag::JsonDoc
+        {
+            return Err(OpError::WrongType);
+        }
+        let applies = match opts.cond {
+            SetCond::Always => true,
+            SetCond::IfAbsent => existing.is_none(),
+            SetCond::IfPresent => existing.is_some(),
+        };
+        if !applies {
+            return Ok(JsonSetOutcome::Skipped);
+        }
+        let version = old_view.map_or(1, |v| v.version().wrapping_add(1));
+        let old_deadline = old_view.and_then(|v| v.expire_at_ms());
+        let expire_at_ms = match opts.expire {
+            SetExpire::Clear => None,
+            SetExpire::Keep => old_deadline,
+            SetExpire::At(at) => Some((at.0 / 1_000_000).min(MAX_EXPIRE_MS)),
+            // Expired at every reading of the clock (ADR-0111 A1): the
+            // overwrite is a delete, and a new key never takes a lineage.
+            SetExpire::BeforeOrigin => {
+                if let Some((addr, len)) = existing {
+                    self.free_record(self.hash_key(key), addr, len);
+                }
+                return Ok(JsonSetOutcome::Removed);
+            }
+        };
+        let lineage =
+            old_view.map_or_else(|| self.store.docs.allocate_lineage(), |v| lineage_of(v.value()));
+        self.json_write_value(
+            key,
+            existing,
+            idoc,
+            DocWriteMeta { lineage, version, expire_at_ms, cadence: DocCadence::default() },
+            AdmitLane::Live,
+        )?;
+        Ok(JsonSetOutcome::Applied)
+    }
+
+    /// Read a document as a form-agnostic cursor (expire-on-read applies,
+    /// like every read). `WrongType` for non-document records.
+    pub fn json_get(&mut self, key: &[u8], now: Nanos) -> Result<Option<JsonRead<'_>>, OpError> {
+        let Some((addr, len)) = self.resolve(key, now) else {
+            self.store.stats.keyspace_misses += 1;
+            return Ok(None);
+        };
+        self.store.stats.keyspace_hits += 1;
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if view.type_tag() != TypeTag::JsonDoc {
+            return Err(OpError::WrongType);
+        }
+        let version = view.version();
+        let root = doc_root_at(&self.store.arena, &self.store.docs, addr, len)
+            .expect("type tag checked: the record is a document");
+        Ok(Some(JsonRead { root, version }))
+    }
+
+    /// Exact bytes attributable to one document key for
+    /// `JSON.DEBUG MEMORY`: record allocation request plus any external
+    /// doc-arena allocation request. Shared cell pools and allocator slack
+    /// have no honest per-key partition and remain in `INFO memory`; this is
+    /// therefore deliberately `partial` relative to RedisJSON.
+    pub fn json_memory_usage(&mut self, key: &[u8], now: Nanos) -> Result<Option<u64>, OpError> {
+        let Some((addr, len)) = self.resolve(key, now) else { return Ok(None) };
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if view.type_tag() != TypeTag::JsonDoc {
+            return Err(OpError::WrongType);
+        }
+        let external = match payload_of(&self.store.arena, addr, len) {
+            DocPayload::Inline { .. } => 0,
+            DocPayload::Blob { len, .. } => u64::from(len),
+            DocPayload::Tree { mem, .. } => mem.node_bytes as u64,
+            DocPayload::None => unreachable!("the record type was checked above"),
+        };
+        Ok(Some(len as u64 + external))
+    }
+
+    /// Try the ADR-0043 allocation-free same-width scalar lane. The
+    /// canonical general planner remains the fallback on `Unsupported`.
+    /// A committed patch bumps the record version exactly once.
+    pub fn json_patch_scalar(
+        &mut self,
+        key: &[u8],
+        program: &inf_doc::PathProgram,
+        op: &ApplyOp<'_>,
+        now: Nanos,
+    ) -> Result<Option<JsonScalarPatch>, OpError> {
+        self.json_patch_scalar_on(key, program, op, now, AdmitLane::Live)
+    }
+
+    /// The scalar lane for a live command or a replayed record. The probe
+    /// asks its admit once it has decided to write, after every resolve and
+    /// before a byte changes (ADR-0223 D5); a declined or refused admit is
+    /// the probe's `Unsupported`, so nothing changed (ADR-0099 A1).
+    fn json_patch_scalar_on(
+        &mut self,
+        key: &[u8],
+        program: &inf_doc::PathProgram,
+        op: &ApplyOp<'_>,
+        now: Nanos,
+        lane: AdmitLane,
+    ) -> Result<Option<JsonScalarPatch>, OpError> {
+        let Some((addr, len)) = self.resolve(key, now) else {
+            return Ok(None);
+        };
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if view.type_tag() != TypeTag::JsonDoc {
+            return Err(OpError::WrongType);
+        }
+        let hash = self.store.idx.is_active().then(|| self.hash_key(key));
+        let mut admitted = None;
+        let idx = &mut self.store.idx;
+        let admit = || {
+            let answer = match hash {
+                Some(hash) => idx.admit_in_place(lane, hash, key),
+                None => Ok(InPlaceAdmit::Open(idx.unindexed())),
+            };
+            let open = matches!(answer, Ok(InPlaceAdmit::Open(_)));
+            admitted = Some(answer);
+            if open { ScalarLane::Open } else { ScalarLane::Declined }
+        };
+        let verdict =
+            self.store.docs.patch_scalar(&mut self.store.arena, (addr, len), program, op, admit);
+        let verdict = verdict.map_err(op_from_apply)?;
+        match admitted {
+            Some(Ok(InPlaceAdmit::Open(admit))) => {
+                debug_assert!(matches!(verdict, ScalarPatch::Number(_) | ScalarPatch::Toggled(_)));
+                bump_version_in_place(self.store.arena.bytes_mut(addr, len));
+                // The in-place lane's publishing write (ADR-0223 D5, step 5).
+                self.store.idx.publish(admit);
+                self.store.stats.json_scalar_patches_in_place += 1;
+            }
+            Some(Err(refusal)) => return Err(OpError::IndexMaintenance(refusal)),
+            Some(Ok(InPlaceAdmit::Declined)) | None => {}
+        }
+        Ok(Some(verdict))
+    }
+
+    /// Decide and account one durable path mutation after logical commit.
+    /// The caller already admitted worst-case full-image bytes, so the
+    /// returned choice can be staged without failure (ADR-0043 D5).
+    pub fn json_log_delta_decision(
+        &mut self,
+        key: &[u8],
+        delta_record_bytes: usize,
+        operand_bytes: usize,
+        now: Nanos,
+    ) -> Option<JsonLogDecision> {
+        let (addr, len) = self.json_log_record(key, now)?;
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if view.type_tag() != TypeTag::JsonDoc {
+            return None;
+        }
+        let value_off = view.value_offset();
+        let form = view.value()[0];
+        let current_bytes = self.json_canonical_len(view) as usize;
+        let cadence = cadence_of(view.value());
+        let prospective = DocCadence {
+            deltas: cadence.deltas.saturating_add(1),
+            bytes: cadence
+                .bytes
+                .saturating_add(u32::try_from(delta_record_bytes).unwrap_or(u32::MAX)),
+        };
+        let full = prospective.deltas >= DOC_FULL_AFTER_DELTAS
+            || prospective.bytes as usize >= current_bytes
+            || operand_bytes >= current_bytes;
+        let version = view.version();
+        let lineage = lineage_of(view.value());
+        let expire_at_ms = view.expire_at_ms();
+        let idoc = full.then(|| {
+            self.frozen_bytes_of(view)
+                .expect("store-owned valid documents always freeze within the format bound")
+        });
+        let next = if full { DocCadence::default() } else { prospective };
+        let record = self.store.arena.bytes_mut(addr, len);
+        write_prefix(&mut record[value_off..value_off + VALUE_PREFIX_LEN], form, next, lineage);
+        match idoc {
+            Some(idoc) => JsonLogDecision::Full { lineage, version, idoc, expire_at_ms },
+            None => JsonLogDecision::Delta {
+                lineage,
+                base_version: version.wrapping_sub(1) & inf_log::DOC_VERSION_MASK,
+                post_len: u32::try_from(current_bytes).expect("idoc length is u24"),
+            },
+        }
+        .into()
+    }
+
+    /// Root-set/full-image staging. Resets volatile cadence state.
+    pub fn json_log_full(&mut self, key: &[u8], now: Nanos) -> Option<JsonLogDecision> {
+        let (addr, len) = self.json_log_record(key, now)?;
+        self.json_log_full_resolved(addr, len)
+    }
+
+    pub(crate) fn json_log_full_resolved(
+        &mut self,
+        addr: ArenaAddr,
+        len: usize,
+    ) -> Option<JsonLogDecision> {
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if view.type_tag() != TypeTag::JsonDoc {
+            return None;
+        }
+        let value_off = view.value_offset();
+        let version = view.version();
+        let lineage = lineage_of(view.value());
+        let expire_at_ms = view.expire_at_ms();
+        let idoc = self
+            .frozen_bytes_of(view)
+            .expect("store-owned valid documents always freeze within the format bound");
+        let form = view.value()[0];
+        write_prefix(
+            &mut self.store.arena.bytes_mut(addr, len)[value_off..value_off + VALUE_PREFIX_LEN],
+            form,
+            DocCadence::default(),
+            lineage,
+        );
+        Some(JsonLogDecision::Full { lineage, version, idoc, expire_at_ms })
+    }
+
+    /// Blind idempotent document post-image apply (DocFull/checkpoint).
+    pub(crate) fn replay_json_full(
+        &mut self,
+        key: &[u8],
+        lineage: DocLineage,
+        version: u32,
+        idoc: &[u8],
+        now: Nanos,
+    ) -> Result<(), ReplayError> {
+        let idoc = CanonicalDoc::validate(idoc).map_err(ReplayError::InvalidDocument)?;
+        if key.len() > MAX_KEY_LEN || !doc_fits_record(&idoc) {
+            return Err(ReplayError::Store(OpError::TooLarge));
+        }
+        let existing = self.resolve(key, now);
+        self.json_write_value(
+            key,
+            existing,
+            &idoc,
+            DocWriteMeta { lineage, version, expire_at_ms: None, cadence: DocCadence::default() },
+            AdmitLane::Replay,
+        )
+        .map_err(ReplayError::Store)?;
+        self.store.docs.observe_lineage(lineage);
+        Ok(())
+    }
+
+    /// Exactly-once delta apply under ADR-0043's modular u24 rule.
+    pub(crate) fn replay_json_delta(
+        &mut self,
+        key: &[u8],
+        witness: DocDeltaWitness,
+        program: &inf_doc::PathProgram,
+        op: &ApplyOp<'_>,
+        now: Nanos,
+    ) -> Result<DocReplayOutcome, ReplayError> {
+        let Some((addr, len)) = self.resolve(key, now) else {
+            return Ok(DocReplayOutcome::SkippedMissing);
+        };
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if view.type_tag() != TypeTag::JsonDoc {
+            return Ok(DocReplayOutcome::SkippedStale);
+        }
+        let current_lineage = lineage_of(view.value());
+        if current_lineage != witness.lineage {
+            return if current_lineage > witness.lineage {
+                Ok(DocReplayOutcome::SkippedStale)
+            } else {
+                Err(ReplayError::CorruptDocument("document delta lineage is ahead"))
+            };
+        }
+        let current_len = self.json_canonical_len(view);
+        let current = view.version();
+        let distance = current.wrapping_sub(witness.base_version) & inf_log::DOC_VERSION_MASK;
+        if distance != 0 {
+            return if distance < (1 << 23) {
+                Ok(DocReplayOutcome::SkippedStale)
+            } else {
+                Err(ReplayError::CorruptDocument("document delta base version is ahead"))
+            };
+        }
+        if witness.match_count == 1 && current_len == witness.post_len {
+            match self
+                .json_patch_scalar_on(key, program, op, now, AdmitLane::Replay)
+                .map_err(ReplayError::Store)?
+                .expect("record resolved above")
+            {
+                ScalarPatch::Number(_) | ScalarPatch::Toggled(_) => {
+                    return Ok(DocReplayOutcome::Applied);
+                }
+                ScalarPatch::Missing | ScalarPatch::Skipped => {
+                    return Err(ReplayError::CorruptDocument(
+                        "document delta produced no live mutation",
+                    ));
+                }
+                ScalarPatch::Unsupported(_) => {}
+            }
+        }
+        // The recorded idoc length bounds the output's body, clamped to the
+        // record; replay never reads boot configuration (ADR-0169 D2,
+        // ADR-0043 D6).
+        let Some(body_bytes) = (witness.post_len as usize).checked_sub(inf_doc::HEADER_LEN) else {
+            return Err(ReplayError::CorruptDocument("document delta length is below the header"));
+        };
+        let doc_limits = record_doc_limits(inf_doc::limits::DEPTH_MAX, body_bytes);
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        let frozen = self.frozen_bytes_of(view).map_err(ReplayError::Store)?;
+        let doc = TapeDoc::from_validated_bytes(&frozen);
+        let limits = inf_doc::path::EvalLimits { max_matches: witness.match_count };
+        #[allow(clippy::disallowed_methods, reason = "meter: replay never refuses (ADR-0217 D7)")]
+        let mut meter = inf_doc::path::EntryMeter::replay();
+        let outcome = inf_doc::apply::apply(&doc, program, op, &limits, doc_limits, &mut meter)
+            .map_err(ReplayError::InvalidMutation)?;
+        let Some(document) = outcome.document else {
+            return Err(ReplayError::CorruptDocument("document delta produced no canonical edit"));
+        };
+        if outcome.results.len() != witness.match_count as usize
+            || document.as_bytes().len() != witness.post_len as usize
+        {
+            return Err(ReplayError::CorruptDocument(
+                "document delta replay output disagrees with recorded bounds",
+            ));
+        }
+        let replaced = self
+            .json_replace_on(key, &document, now, AdmitLane::Replay)
+            .map_err(ReplayError::Store)?;
+        debug_assert!(replaced, "record resolved above");
+        Ok(DocReplayOutcome::Applied)
+    }
+
+    /// Replace a document's content — the path-mutation shape (S16's
+    /// subtree-replace fallback): TTL preserved, version bumps exactly
+    /// once, placement re-tiered. `Ok(false)` = key missing.
+    pub fn json_replace(
+        &mut self,
+        key: &[u8],
+        idoc: &CanonicalDoc<'_>,
+        now: Nanos,
+    ) -> Result<bool, OpError> {
+        self.json_replace_on(key, idoc, now, AdmitLane::Live)
+    }
+
+    fn json_replace_on(
+        &mut self,
+        key: &[u8],
+        idoc: &CanonicalDoc<'_>,
+        now: Nanos,
+        lane: AdmitLane,
+    ) -> Result<bool, OpError> {
+        let Some((addr, len)) = self.resolve(key, now) else {
+            return Ok(false);
+        };
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if view.type_tag() != TypeTag::JsonDoc {
+            return Err(OpError::WrongType);
+        }
+        let version = view.version().wrapping_add(1);
+        let lineage = lineage_of(view.value());
+        let deadline = view.expire_at_ms();
+        let cadence = cadence_of(view.value());
+        self.json_write_value(
+            key,
+            Some((addr, len)),
+            idoc,
+            DocWriteMeta { lineage, version, expire_at_ms: deadline, cadence },
+            lane,
+        )?;
+        Ok(true)
+    }
+
+    /// One-way tape → tree morph (ADR-0036 D8; S16 owns the policy of
+    /// *when*). A physical re-representation: the version does NOT bump
+    /// (§3.4 R3 — replay reproduces versions and morphs are never logged).
+    /// `Ok(false)` = key missing; already-tree documents are `Ok(true)`.
+    pub fn json_morph(&mut self, key: &[u8], now: Nanos) -> Result<bool, OpError> {
+        let Some((addr, len)) = self.resolve(key, now) else {
+            return Ok(false);
+        };
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if view.type_tag() != TypeTag::JsonDoc {
+            return Err(OpError::WrongType);
+        }
+        if view.value()[0] == FORM_TREE {
+            return Ok(true);
+        }
+        let version = view.version();
+        let lineage = lineage_of(view.value());
+        let deadline = view.expire_at_ms();
+        let cadence = cadence_of(view.value());
+        // Copy the tape out: the blob lives in the arena the tree build
+        // must borrow mutably; the tree form is never interned (ADR-0038
+        // D3), so interned tapes go through their plain form.
+        let plain = self.stored_plain_bytes(view);
+        let tape = TapeDoc::from_validated_bytes(&plain);
+        let adoc = ArenaDoc::from_tape(&tape, &mut self.store.docs.arena).map_err(op_from_doc)?;
+        let mem = adoc.report();
+        let handle = encode_tree_handle(adoc.root_ref(), mem, plain.len() as u32, cadence, lineage);
+        // A form change: the canonical bytes, and so every entry, are equal.
+        let kind = WriteKind::JsonDoc(self.store.idx.unindexed());
+        let write = RecordWrite { value: &handle, version, expire_at_ms: deadline, kind };
+        match self.write_record_releasing(key, Some((addr, len)), write) {
+            Ok(()) => {
+                shift(&mut self.store.docs.domain.arena_bytes, 0, mem.node_bytes);
+                shift(&mut self.store.docs.domain.slack_bytes, 0, mem.slack_bytes);
+                self.store.docs.domain.docs_live += 1;
+                Ok(true)
+            }
+            Err(e) => {
+                adoc.free(&mut self.store.docs.arena);
+                Err(e)
+            }
+        }
+    }
+
+    /// Edit a tree-form document in place. `edit` runs against the
+    /// rehydrated [`ArenaDoc`] and the doc arena; on `Ok` the record's
+    /// handle fields refresh and the version bumps **exactly once**. On
+    /// `Err` the version and record stay untouched (physical accounting
+    /// still reconciles). `Ok(None)` = key missing. Non-tree forms are
+    /// `WrongType`: morph first. It refreshes exact frozen length through
+    /// recycled scratch in O(doc).
+    ///
+    /// Test support only (ADR-0169 D4): it is the one writer of new tree
+    /// content that reaches no sink — no receipt, no depth check, no record
+    /// bound — so no shipping build may call it (the shipping-feature
+    /// fence, ADR-0107 D1). A future in-place engine re-types it by ADR
+    /// first, so that it ends in the receipt and the record check. Its
+    /// accounting stays pinned meanwhile: `tests/doc_storm.rs` drives it
+    /// inside the reconciliation storm and `tests/doc_records.rs` pins the
+    /// `Err`/wrong-form/missing arms.
+    #[cfg(feature = "test-support")]
+    pub fn json_edit_tree<T>(
+        &mut self,
+        key: &[u8],
+        now: Nanos,
+        edit: impl FnOnce(&mut ArenaDoc, &mut Arena) -> Result<T, DocError>,
+    ) -> Result<Option<T>, OpError> {
+        let Some((addr, len)) = self.resolve(key, now) else {
+            return Ok(None);
+        };
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if view.type_tag() != TypeTag::JsonDoc || view.value()[0] != FORM_TREE {
+            return Err(OpError::WrongType);
+        }
+        let value_off = view.value_offset();
+        let cadence = cadence_of(view.value());
+        let lineage = lineage_of(view.value());
+        let (root, before, frozen_len_before) = decode_tree_handle(view.value());
+        let mut adoc = ArenaDoc::from_parts(root, before);
+        let outcome = edit(&mut adoc, &mut self.store.docs.arena);
+        let after = adoc.report();
+        // Physical accounting reconciles in both outcomes — the tree may
+        // have grown before a failure; logical atomicity is S16's plan
+        // phase (§3.4 R4), the store's guarantee is version/log untouched.
+        shift(&mut self.store.docs.domain.arena_bytes, before.node_bytes, after.node_bytes);
+        shift(&mut self.store.docs.domain.slack_bytes, before.slack_bytes, after.slack_bytes);
+        let frozen_len = if outcome.is_ok() {
+            adoc.freeze_recycled(&self.store.docs.arena, &mut self.store.docs.freeze)
+                .map_err(op_from_doc)?
+                .len() as u32
+        } else {
+            frozen_len_before
+        };
+        let handle = encode_tree_handle(adoc.root_ref(), after, frozen_len, cadence, lineage);
+        let record = self.store.arena.bytes_mut(addr, len);
+        record[value_off..value_off + 35].copy_from_slice(&handle);
+        match outcome {
+            Ok(value) => {
+                bump_version_in_place(record);
+                Ok(Some(value))
+            }
+            Err(e) => Err(op_from_doc(e)),
+        }
+    }
+
+    /// Canonical plain tape bytes for any form — the ADR-0032 D6 contract
+    /// (S17's checkpoint walker, M4 demotion, COPY). `Ok(None)` = missing.
+    pub fn json_freeze(&mut self, key: &[u8], now: Nanos) -> Result<Option<Vec<u8>>, OpError> {
+        let Some((addr, len)) = self.resolve(key, now) else {
+            return Ok(None);
+        };
+        let view = RecordView::new(self.store.arena.bytes(addr, len));
+        if view.type_tag() != TypeTag::JsonDoc {
+            return Err(OpError::WrongType);
+        }
+        self.frozen_bytes_of(view).map(Some)
+    }
 
     /// Store `idoc` at `key`, tiering placement per ADR-0037 D2 and
     /// interning per ADR-0038 when enabled. Every piece of new document
@@ -1287,10 +1294,11 @@ impl CellStore {
         admit: IdxAdmit,
     ) -> Result<(), OpError> {
         let DocWriteMeta { lineage, version, expire_at_ms, cadence } = meta;
-        if idoc.len() >= self.cfg.doc_morph_bytes_min {
+        if idoc.len() >= self.store.cfg.doc_morph_bytes_min {
             // Node tree, built from the plain form (trees never intern).
             let tape = TapeDoc::from_validated_bytes(idoc);
-            let adoc = ArenaDoc::from_tape(&tape, &mut self.docs.arena).map_err(op_from_doc)?;
+            let adoc =
+                ArenaDoc::from_tape(&tape, &mut self.store.docs.arena).map_err(op_from_doc)?;
             let mem = adoc.report();
             let handle =
                 encode_tree_handle(adoc.root_ref(), mem, idoc.len() as u32, cadence, lineage);
@@ -1298,27 +1306,27 @@ impl CellStore {
             let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
             match self.write_record_releasing(key, existing, write) {
                 Ok(()) => {
-                    shift(&mut self.docs.domain.arena_bytes, 0, mem.node_bytes);
-                    shift(&mut self.docs.domain.slack_bytes, 0, mem.slack_bytes);
-                    self.docs.domain.docs_live += 1;
+                    shift(&mut self.store.docs.domain.arena_bytes, 0, mem.node_bytes);
+                    shift(&mut self.store.docs.domain.slack_bytes, 0, mem.slack_bytes);
+                    self.store.docs.domain.docs_live += 1;
                     Ok(())
                 }
                 Err(e) => {
-                    adoc.free(&mut self.docs.arena);
+                    adoc.free(&mut self.store.docs.arena);
                     Err(e)
                 }
             }
         } else {
             #[cfg(feature = "doc-intern-keys")]
             let interned: Option<Vec<u8>> =
-                if self.cfg.doc_intern_keys { inf_doc::intern::intern(idoc) } else { None };
+                if self.store.cfg.doc_intern_keys { inf_doc::intern::intern(idoc) } else { None };
             #[cfg(feature = "doc-intern-keys")]
             let stored: &[u8] = interned.as_deref().unwrap_or(idoc);
             #[cfg(not(feature = "doc-intern-keys"))]
             let stored: &[u8] = idoc;
             let dict_len = dict_len_of(stored);
-            if stored.len() <= self.cfg.doc_inline_bytes_max {
-                let mut scratch = core::mem::take(&mut self.docs.scratch);
+            if stored.len() <= self.store.cfg.doc_inline_bytes_max {
+                let mut scratch = core::mem::take(&mut self.store.docs.scratch);
                 scratch.clear();
                 scratch.resize(VALUE_PREFIX_LEN, 0);
                 write_prefix(&mut scratch, FORM_INLINE, cadence, lineage);
@@ -1326,12 +1334,12 @@ impl CellStore {
                 let kind = WriteKind::JsonDoc(admit);
                 let write = RecordWrite { value: &scratch, version, expire_at_ms, kind };
                 let outcome = self.write_record_releasing(key, existing, write);
-                self.docs.scratch = scratch;
+                self.store.docs.scratch = scratch;
                 outcome?;
-                shift(&mut self.docs.domain.inline_bytes, 0, stored.len());
-                shift(&mut self.docs.domain.intern_bytes, 0, dict_len as usize);
-                self.docs.domain.inline_docs += 1;
-                self.docs.domain.docs_live += 1;
+                shift(&mut self.store.docs.domain.inline_bytes, 0, stored.len());
+                shift(&mut self.store.docs.domain.intern_bytes, 0, dict_len as usize);
+                self.store.docs.domain.inline_docs += 1;
+                self.store.docs.domain.docs_live += 1;
                 Ok(())
             } else {
                 // A same-size-class overwrite of an existing tape blob
@@ -1345,24 +1353,31 @@ impl CellStore {
                 // (ADR-0037 D3); the class-local resize is reversible.
                 if let Some((record_addr, record_len)) = existing
                     && let DocPayload::Blob { addr: blob_addr, len: blob_len } =
-                        payload_of(&self.arena, record_addr, record_len)
+                        payload_of(&self.store.arena, record_addr, record_len)
                 {
                     let old_blob_len = blob_len as usize;
-                    let old_dict_len = dict_len_of(self.docs.arena.bytes(blob_addr, old_blob_len));
-                    if self.docs.arena.resize_in_place(blob_addr, old_blob_len, stored.len()) {
+                    let old_dict_len =
+                        dict_len_of(self.store.docs.arena.bytes(blob_addr, old_blob_len));
+                    if self.store.docs.arena.resize_in_place(blob_addr, old_blob_len, stored.len())
+                    {
                         let handle =
                             encode_tape_handle(blob_addr, stored.len() as u32, cadence, lineage);
                         let kind = WriteKind::JsonDoc(admit);
                         let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
                         return match self.write_record_carrying(key, existing, write) {
                             Ok(()) => {
-                                self.docs
+                                self.store
+                                    .docs
                                     .arena
                                     .bytes_mut(blob_addr, stored.len())
                                     .copy_from_slice(stored);
-                                shift(&mut self.docs.domain.tape_bytes, old_blob_len, stored.len());
                                 shift(
-                                    &mut self.docs.domain.intern_bytes,
+                                    &mut self.store.docs.domain.tape_bytes,
+                                    old_blob_len,
+                                    stored.len(),
+                                );
+                                shift(
+                                    &mut self.store.docs.domain.intern_bytes,
                                     old_dict_len as usize,
                                     dict_len as usize,
                                 );
@@ -1370,7 +1385,7 @@ impl CellStore {
                                 Ok(())
                             }
                             Err(e) => {
-                                let restored = self.docs.arena.resize_in_place(
+                                let restored = self.store.docs.arena.resize_in_place(
                                     blob_addr,
                                     stored.len(),
                                     old_blob_len,
@@ -1381,20 +1396,20 @@ impl CellStore {
                         };
                     }
                 }
-                let blob = self.docs.arena.alloc(stored.len()).ok_or(OpError::OutOfMemory)?;
-                self.docs.arena.bytes_mut(blob, stored.len()).copy_from_slice(stored);
+                let blob = self.store.docs.arena.alloc(stored.len()).ok_or(OpError::OutOfMemory)?;
+                self.store.docs.arena.bytes_mut(blob, stored.len()).copy_from_slice(stored);
                 let handle = encode_tape_handle(blob, stored.len() as u32, cadence, lineage);
                 let kind = WriteKind::JsonDoc(admit);
                 let write = RecordWrite { value: &handle, version, expire_at_ms, kind };
                 match self.write_record_releasing(key, existing, write) {
                     Ok(()) => {
-                        shift(&mut self.docs.domain.tape_bytes, 0, stored.len());
-                        shift(&mut self.docs.domain.intern_bytes, 0, dict_len as usize);
-                        self.docs.domain.docs_live += 1;
+                        shift(&mut self.store.docs.domain.tape_bytes, 0, stored.len());
+                        shift(&mut self.store.docs.domain.intern_bytes, 0, dict_len as usize);
+                        self.store.docs.domain.docs_live += 1;
                         Ok(())
                     }
                     Err(e) => {
-                        self.docs.arena.free(blob, stored.len());
+                        self.store.docs.arena.free(blob, stored.len());
                         Err(e)
                     }
                 }
@@ -1501,7 +1516,6 @@ fn op_from_apply(e: ApplyError) -> OpError {
 #[cfg(all(test, feature = "doc"))]
 mod tests {
     use super::*;
-    use crate::instance::InstanceIssuer;
 
     const NOW: Nanos = Nanos::from_millis(1);
 
@@ -1517,7 +1531,8 @@ mod tests {
             inf_doc::model::Value::Obj(vec![("s".into(), inf_doc::model::Value::Str(text))]);
         let idoc = inf_doc::model::encode(&value).expect("under the format ceiling");
         assert_eq!(idoc.len(), over);
-        let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+        let mut keyspace_store = crate::Keyspace::new(StoreConfig::default());
+        let mut store = keyspace_store.db_mut(0);
         let meta = DocWriteMeta {
             lineage: DocLineage::FIRST,
             version: 1,

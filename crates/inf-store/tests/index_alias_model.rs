@@ -25,9 +25,9 @@ use inf_doc::path::compile;
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::{
-    COLLISION_KEY_PREFIX, CellStore, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf,
-    IndexKeyType, IndexScalar, IndexSpec, IndexState, JsonSetOptions, KeyHasher, Keyspace, NsId,
-    OrderedCursor, PkRef, PressureConfig, SetExpire, SetOptions, StoreConfig, index_key_encode,
+    COLLISION_KEY_PREFIX, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf, IndexKeyType,
+    IndexScalar, IndexSpec, IndexState, JsonSetOptions, KeyHasher, Keyspace, NsId, OrderedCursor,
+    PkRef, PressureConfig, SetExpire, SetOptions, StoreConfig, index_key_encode,
 };
 
 const NS: NsId = NsId(0);
@@ -179,7 +179,7 @@ impl Harness {
         keys: &[&[u8]],
         path: Option<&str>,
         gate: bool,
-        body: impl FnOnce(&mut CellStore, Nanos) -> R,
+        body: impl FnOnce(&mut inf_store::StoreMut<'_>, Nanos) -> R,
     ) -> R {
         let program = path.map(|p| compile(p.as_bytes()).expect("valid path"));
         self.ks.idx_bracket_enter(NS).expect("the guard is free");
@@ -189,7 +189,7 @@ impl Harness {
             self.gate_evict_all_volatile();
         }
         let now = self.now();
-        let result = body(self.ks.db_mut(0), now);
+        let result = body(&mut self.ks.db_mut(0), now);
         self.ks.idx_bracket_commit(NS, bracket);
         self.ks.idx_bracket_exit(NS);
         result

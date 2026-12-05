@@ -1,6 +1,6 @@
 //! M2-S10 AC: checkpoint a randomized cell state → load the `.ick` →
 //! state digest equal (empty tail). The walk streams through
-//! `CellStore::scan_post_images` (the resize-stable SCAN cursor) into
+//! `StoreMut::scan_post_images` (the resize-stable SCAN cursor) into
 //! `inf-log`'s `SyncIckWriter` over the fault-injectable `MemFs`, and the
 //! loader replays through the same `Keyspace::apply_record` upsert the
 //! log tail uses (ADR-0221 D7 — one replay vocabulary).
@@ -52,7 +52,7 @@ fn durable_keyspace() -> Keyspace {
 /// `NOW` never appear (reaped, not emitted).
 fn contents(ks: &mut Keyspace) -> BTreeMap<Vec<u8>, (Vec<u8>, Option<u64>)> {
     let mut map = BTreeMap::new();
-    let store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
+    let mut store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
     let mut cursor = 0u64;
     loop {
         cursor = store.scan_post_images(cursor, 64, NOW, |key, value, expire| {
@@ -76,7 +76,7 @@ fn key_bytes(key: u8) -> Vec<u8> {
 }
 
 fn apply(ks: &mut Keyspace, op: &Op) {
-    let store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
+    let mut store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
     match op {
         Op::Set { key, value } => store.replay_set(&key_bytes(*key), value, NOW).expect("set"),
         Op::SetWithDeadline { key, value, at_ms } => {
@@ -123,7 +123,7 @@ proptest! {
         let mut writer =
             SyncIckWriter::create(fs.clone(), dir, &cfg, 0, 1, begin, &[NS]).expect("create");
         {
-            let store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
+            let mut store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
             let mut cursor = 0u64;
             loop {
                 let mut staged: Vec<(Vec<u8>, Vec<u8>, Option<u64>)> = Vec::new();

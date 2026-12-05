@@ -659,7 +659,7 @@ pub fn assert_model(recovered: &mut Recovered, model: &Model, context: &str) {
         model.len() as u64,
         "{context}: recovered entry count vs model"
     );
-    let store = recovered.ks.ns_store_mut(NS).expect("ns store");
+    let mut store = recovered.ks.ns_store_mut(NS).expect("ns store");
     for (key, (value, _expire)) in model {
         let got = store.get(key, now()).map(<[u8]>::to_vec);
         assert_eq!(

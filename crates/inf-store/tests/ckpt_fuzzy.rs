@@ -57,7 +57,7 @@ fn key_bytes(i: u64) -> Vec<u8> {
 
 fn contents(ks: &mut Keyspace) -> BTreeMap<Vec<u8>, (Vec<u8>, Option<u64>)> {
     let mut map = BTreeMap::new();
-    let store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
+    let mut store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
     let mut cursor = 0u64;
     loop {
         cursor = store.scan_post_images(cursor, 64, NOW, |key, value, expire| {
@@ -74,7 +74,7 @@ fn contents(ks: &mut Keyspace) -> BTreeMap<Vec<u8>, (Vec<u8>, Option<u64>)> {
 fn mutate(ks: &mut Keyspace, staging: &mut StagingRing, rng: &mut SplitMix64) {
     let ns = NsId(NS);
     let key = key_bytes(rng.next_u64() % KEYSPACE);
-    let store = ks.ns_store_mut(ns).expect("ns registered");
+    let mut store = ks.ns_store_mut(ns).expect("ns registered");
     match rng.next_u64() % 10 {
         // Delete (also covers deleting keys the walker already emitted).
         0..=1 => {
@@ -170,7 +170,7 @@ fn run_seed(seed: u64) {
         }
         // One bounded walk slice.
         let mut staged: Vec<(Vec<u8>, Vec<u8>, Option<u64>)> = Vec::new();
-        let store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
+        let mut store = ks.ns_store_mut(NsId(NS)).expect("ns registered");
         cursor = store.scan_post_images(cursor, 8, NOW, |key, value, expire| {
             staged.push((key.to_vec(), value.to_vec(), expire));
         });

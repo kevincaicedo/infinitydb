@@ -24,8 +24,9 @@ fn now() -> Nanos {
     Nanos::from_millis(1)
 }
 
-fn store() -> CellStore {
-    CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new())
+/// A keyspace whose database 0 is the store under test (ADR-0224 D3).
+fn store() -> inf_store::Keyspace {
+    inf_store::Keyspace::new(StoreConfig::default())
 }
 
 /// ADR-0046: ingest tree residency is config-opt-in (the default is tape
@@ -35,8 +36,8 @@ fn tree_config() -> StoreConfig {
     StoreConfig { doc_morph_bytes_min: 4096, ..StoreConfig::default() }
 }
 
-fn tree_store() -> CellStore {
-    CellStore::new(tree_config(), &mut InstanceIssuer::new())
+fn tree_store() -> inf_store::Keyspace {
+    inf_store::Keyspace::new(tree_config())
 }
 
 /// A document whose idoc size lands in the requested placement tier:
@@ -59,7 +60,7 @@ fn tree_doc() -> Vec<u8> {
     model::encode(&Value::Arr((0..2000i64).map(Value::I64).collect())).expect("encodes")
 }
 
-fn set(store: &mut CellStore, key: &[u8], idoc: &[u8]) {
+fn set(store: &mut inf_store::StoreMut<'_>, key: &[u8], idoc: &[u8]) {
     let outcome = store
         .json_set(
             key,
@@ -81,7 +82,8 @@ fn reconcile(store: &CellStore) {
 
 #[test]
 fn placement_tiers_by_the_two_thresholds() {
-    let mut s = store();
+    let mut keyspace_s = store();
+    let mut s = keyspace_s.db_mut(0);
     // ≤ 512 B: inline (nothing in the doc arena).
     set(&mut s, b"small", &doc_of_size(200));
     let d = s.doc_domain();
@@ -103,7 +105,8 @@ fn placement_tiers_by_the_two_thresholds() {
     assert!(d.tape_bytes >= 1024 + tree_doc().len() as u64, "both blobs attributed");
     reconcile(&s);
     // Tree residency remains config-opt-in for the forced-form arms.
-    let mut t = tree_store();
+    let mut keyspace_t = tree_store();
+    let mut t = keyspace_t.db_mut(0);
     set(&mut t, b"large", &tree_doc());
     let d = t.doc_domain();
     assert!(d.arena_bytes > 0, "tree bytes attributed under the opt-in config");
@@ -119,7 +122,8 @@ fn placement_tiers_by_the_two_thresholds() {
 
 #[test]
 fn document_root_prefetch_is_hint_only_for_every_record_form() {
-    let mut s = tree_store();
+    let mut keyspace_s = tree_store();
+    let mut s = keyspace_s.db_mut(0);
     let cases = [
         (b"inline".as_slice(), doc_of_size(200)),
         (b"tape", doc_of_size(1_024)),
@@ -152,7 +156,8 @@ fn document_root_prefetch_is_hint_only_for_every_record_form() {
 
 #[test]
 fn json_set_version_chains_and_conditions() {
-    let mut s = tree_store();
+    let mut keyspace_s = tree_store();
+    let mut s = keyspace_s.db_mut(0);
     let doc = doc_of_size(100);
     set(&mut s, b"k", &doc);
     assert_eq!(s.json_get(b"k", now()).unwrap().unwrap().version, 1);
@@ -187,7 +192,8 @@ fn json_set_version_chains_and_conditions() {
 
 #[test]
 fn replace_bumps_once_and_retiers() {
-    let mut s = store();
+    let mut keyspace_s = store();
+    let mut s = keyspace_s.db_mut(0);
     set(&mut s, b"k", &doc_of_size(100));
     assert!(
         s.json_replace(
@@ -214,7 +220,8 @@ fn replace_bumps_once_and_retiers() {
 
 #[test]
 fn morph_is_version_neutral_and_edit_bumps_once() {
-    let mut s = store();
+    let mut keyspace_s = store();
+    let mut s = keyspace_s.db_mut(0);
     let arr = model::encode(&Value::Arr(vec![Value::I64(1)])).expect("encodes");
     set(&mut s, b"k", &arr);
     assert!(s.json_morph(b"k", now()).expect("morph"));
@@ -252,7 +259,8 @@ fn morph_is_version_neutral_and_edit_bumps_once() {
 
 #[test]
 fn freeze_reproduces_canonical_bytes_on_every_tier() {
-    let mut s = tree_store();
+    let mut keyspace_s = tree_store();
+    let mut s = keyspace_s.db_mut(0);
     for (key, doc) in [
         (b"small".as_slice(), doc_of_size(100)),
         (b"medium", doc_of_size(1024)),
@@ -285,7 +293,8 @@ fn same_width_scalar_lane_patches_every_storage_form_once() {
         StoreConfig { doc_morph_bytes_min: 0, ..Default::default() },
     ];
     for cfg in configs {
-        let mut store = CellStore::new(cfg, &mut InstanceIssuer::new());
+        let mut keyspace_store = inf_store::Keyspace::new(cfg);
+        let mut store = keyspace_store.db_mut(0);
         set(&mut store, b"doc", &before);
         let verdict = store
             .json_patch_scalar(b"doc", &number_path, &ApplyOp::NumIncrBy(Number::I64(2)), now())
@@ -313,7 +322,8 @@ fn scalar_lane_falls_back_before_width_change_or_error() {
     for cfg in
         [StoreConfig::default(), StoreConfig { doc_morph_bytes_min: 0, ..Default::default() }]
     {
-        let mut store = CellStore::new(cfg, &mut InstanceIssuer::new());
+        let mut keyspace_store = inf_store::Keyspace::new(cfg);
+        let mut store = keyspace_store.db_mut(0);
         set(&mut store, b"doc", &idoc);
         let before_domain = store.doc_domain();
         let verdict = store
@@ -329,7 +339,8 @@ fn scalar_lane_falls_back_before_width_change_or_error() {
     let max = JsonParser::new()
         .parse(format!(r#"{{"n":{}}}"#, i64::MAX).as_bytes())
         .expect("fixture parses");
-    let mut store = store();
+    let mut keyspace_store = store();
+    let mut store = keyspace_store.db_mut(0);
     set(&mut store, b"doc", &max);
     let before_domain = store.doc_domain();
     assert_eq!(
@@ -343,7 +354,8 @@ fn scalar_lane_falls_back_before_width_change_or_error() {
 
 #[test]
 fn wrong_type_is_refused_in_both_directions() {
-    let mut s = store();
+    let mut keyspace_s = store();
+    let mut s = keyspace_s.db_mut(0);
     s.set(b"str", b"v", SetOptions::default(), now()).expect("set");
     let doc = doc_of_size(100);
     assert_eq!(
@@ -378,7 +390,8 @@ fn every_free_site_releases_the_payload() {
     let base = tree_config();
     // DEL, across all tiers.
     let mut issuer = InstanceIssuer::new();
-    let mut s = CellStore::new(base, &mut issuer);
+    let mut keyspace_s = inf_store::Keyspace::new(base);
+    let mut s = keyspace_s.db_mut(0);
     for (key, doc) in
         [(b"a".as_slice(), doc_of_size(100)), (b"b", doc_of_size(1024)), (b"c", tree_doc())]
     {
@@ -458,7 +471,8 @@ fn every_free_site_releases_the_payload() {
 
 #[test]
 fn rename_transfers_and_copy_deep_copies() {
-    let mut s = tree_store();
+    let mut keyspace_s = tree_store();
+    let mut s = keyspace_s.db_mut(0);
     let doc = doc_of_size(1024);
     set(&mut s, b"src", &doc);
     let inf_store::JsonLogDecision::Full { lineage: source_lineage, .. } =
@@ -487,7 +501,8 @@ fn rename_transfers_and_copy_deep_copies() {
     reconcile(&s);
 
     // COPY: deep copy — two independent documents, byte-identical frozen.
-    let mut s = store();
+    let mut keyspace_s = store();
+    let mut s = keyspace_s.db_mut(0);
     set(&mut s, b"src", &doc);
     assert_eq!(s.copy(b"src", b"copy", false, now()).expect("copy"), CopyResult::Copied);
     let d = s.doc_domain();
@@ -540,7 +555,8 @@ fn ingest_failure_aborts_leak_free_and_keeps_the_old_record() {
         doc_arena: ArenaConfig { chunk_size: 64 << 10, max_resident: Some(64 << 10) },
         ..StoreConfig::default()
     };
-    let mut s = CellStore::new(cfg, &mut InstanceIssuer::new());
+    let mut keyspace_s = inf_store::Keyspace::new(cfg);
+    let mut s = keyspace_s.db_mut(0);
     let small = doc_of_size(600); // blob tier, fits the budget
     set(&mut s, b"k", &small);
     // Blob-tier exhaustion: fill the budget with blobs until one refuses.
@@ -592,7 +608,8 @@ fn a_pre_origin_root_set_answers_removed_and_leaves_no_document() {
     let canonical = CanonicalDoc::validate(&doc).expect("canonical fixture");
     let before = JsonSetOptions { expire: SetExpire::BeforeOrigin, ..JsonSetOptions::default() };
     for at in [Nanos(1), Nanos(999_999), Nanos::from_millis(5_000)] {
-        let mut s = store();
+        let mut keyspace_s = store();
+        let mut s = keyspace_s.db_mut(0);
         let fresh = s.json_set(b"fresh", &canonical, before, at).expect("set");
         assert_eq!(fresh, JsonSetOutcome::Removed, "a fresh key at {at}");
         assert!(s.json_get(b"fresh", at).expect("ok").is_none(), "fresh at {at}");
@@ -613,7 +630,8 @@ fn a_pre_origin_root_set_answers_removed_and_leaves_no_document() {
 
 #[test]
 fn ttl_semantics_ride_json_set_options() {
-    let mut s = store();
+    let mut keyspace_s = store();
+    let mut s = keyspace_s.db_mut(0);
     let doc = doc_of_size(100);
     let opts = JsonSetOptions {
         expire: SetExpire::At(Nanos::from_millis(500)),
@@ -660,7 +678,8 @@ fn ttl_semantics_ride_json_set_options() {
 /// TTL, and exact accounting; a cross-class overwrite still relocates.
 #[test]
 fn same_class_blob_overwrite_rewrites_in_place() {
-    let mut s = store();
+    let mut keyspace_s = store();
+    let mut s = keyspace_s.db_mut(0);
     let first = doc_of_size(1024);
     set(&mut s, b"doc", &first);
     assert!(s.expire(b"doc", Some(At(Nanos::from_millis(1_000))), ExpireCond::Always, now()));

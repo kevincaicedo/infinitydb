@@ -29,11 +29,10 @@ use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::time::Nanos;
 use inf_store::fault::IDX_BACKING_REFUSE;
 use inf_store::{
-    ArenaConfig, BRACKET_ENTRY_CAP, BackfillBudget, BackfillPhase, CellStore, CopyResult,
-    IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState,
-    JsonSetOptions, KeyHasher, Keyspace, MaintMode, NoSpill, NsId, OpError, OrderedCursor,
-    OrderedMapMemory, PkRef, RebuildRequest, SetExpire, SetOptions, StoreConfig, WallAnchor,
-    index_key_encode,
+    ArenaConfig, BRACKET_ENTRY_CAP, BackfillBudget, BackfillPhase, CopyResult, IdxMaintRefusal,
+    IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, JsonSetOptions,
+    KeyHasher, Keyspace, MaintMode, NoSpill, NsId, OpError, OrderedCursor, OrderedMapMemory, PkRef,
+    RebuildRequest, SetExpire, SetOptions, StoreConfig, WallAnchor, index_key_encode,
 };
 
 const DB0: NsId = NsId(0);
@@ -97,18 +96,18 @@ fn bracketed<R>(
     ks: &mut Keyspace,
     ns: NsId,
     keys: &[&[u8]],
-    body: impl FnOnce(&mut CellStore) -> R,
+    body: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
 ) -> R {
     ks.idx_bracket_enter(ns).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(ns, keys, None).expect("the pre-half admits");
-    let out = body(ks.db_mut(ns.0 as usize));
+    let out = body(&mut ks.db_mut(ns.0 as usize));
     ks.idx_bracket_commit(ns, bracket);
     ks.idx_bracket_exit(ns);
     out
 }
 
 /// A root `JSON.SET` of `json` on `store`.
-fn json_set(store: &mut CellStore, key: &[u8], json: &str) -> Result<(), OpError> {
+fn json_set(store: &mut inf_store::StoreMut<'_>, key: &[u8], json: &str) -> Result<(), OpError> {
     let idoc = canonical(json);
     let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
     store.json_set(key, &doc, JsonSetOptions::default(), T0).map(drop)
@@ -116,7 +115,7 @@ fn json_set(store: &mut CellStore, key: &[u8], json: &str) -> Result<(), OpError
 
 /// The document at `key` on db 0: its canonical bytes and its version.
 fn image(ks: &mut Keyspace, key: &[u8]) -> (Vec<u8>, u32) {
-    let store = ks.db_mut(0);
+    let mut store = ks.db_mut(0);
     let version = store.json_get(key, T0).expect("a document").expect("present").version;
     (store.json_freeze(key, T0).expect("a document").expect("present"), version)
 }
@@ -397,9 +396,9 @@ fn a_document_write_no_bracket_noted_is_refused_and_changes_nothing() {
     let before = image(&mut ks, b"k");
     let v = compile(b"$.v").expect("a path");
     let incr = ApplyOp::NumIncrBy(Number::I64(1));
-    let store = ks.db_mut(0);
+    let mut store = ks.db_mut(0);
     let refused = [
-        json_set(store, b"k", r#"{"v":2,"w":2}"#),
+        json_set(&mut store, b"k", r#"{"v":2,"w":2}"#),
         store.json_patch_scalar(b"k", &v, &incr, T0).map(drop),
         store.rename(b"k", b"j", T0).map(drop),
     ];
@@ -431,14 +430,14 @@ fn an_overwrite_or_a_death_with_no_bracket_runs_the_old_documents_hook() {
         put(&mut ks, DB0, key, &format!(r#"{{"v":{v},"w":{v}}}"#));
     }
     let kept = image(&mut ks, b"kept");
-    let store = ks.db_mut(0);
-    let set = |s: &mut CellStore, key: &[u8], value: &[u8]| {
+    let mut store = ks.db_mut(0);
+    let set = |s: &mut inf_store::StoreMut<'_>, key: &[u8], value: &[u8]| {
         s.set(key, value, SetOptions::default(), T0).map(drop)
     };
-    assert_eq!(set(store, b"over", b"plain"), Ok(()));
+    assert_eq!(set(&mut store, b"over", b"plain"), Ok(()));
     assert!(store.del(b"gone", T0), "the DEL ran");
     let past_the_arena = vec![b'x'; 512 << 10];
-    assert_eq!(set(store, b"kept", &past_the_arena), Err(OpError::OutOfMemory));
+    assert_eq!(set(&mut store, b"kept", &past_the_arena), Err(OpError::OutOfMemory));
     let hooked = ks.idx_counters_total().cover_overwrite;
     let covered = bracketed(&mut ks, DB0, &[b"covered"], |s| set(s, b"covered", b"plain"));
     assert_eq!(covered, Ok(()));
@@ -638,7 +637,7 @@ fn a_replayed_flood_degrades_every_live_index_and_the_record_applies() {
         };
         inf_store::drive_record(&mut ks, &rec, T0, anchor, &mut NoSpill, u64::MAX)
             .expect("recovery never refuses");
-        let store = ks.ns_store_mut(ns).expect("created");
+        let mut store = ks.ns_store_mut(ns).expect("created");
         assert_eq!(store.json_freeze(b"k", T0), Ok(Some(idoc.clone())), "the record applies");
         for id in [IDX_V, IDX_A] {
             let degraded = ks.idx_degraded(ns, id);

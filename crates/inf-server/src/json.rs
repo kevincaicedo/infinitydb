@@ -41,7 +41,7 @@ use inf_doc::{
 use inf_foundation::time::Nanos;
 use inf_store::{
     CellStore, JsonRead, JsonScalarPatch, JsonSetOptions, JsonSetOutcome, OpError, SetCond,
-    SetExpire,
+    SetExpire, StoreMut,
 };
 use inf_wire::{CommandId, Protocol, RespWriter};
 
@@ -188,7 +188,7 @@ fn durable_full_fits(cx: &ConnCx, key: &[u8], idoc: &[u8]) -> Result<(), ReplyEr
 pub(crate) fn execute_json(
     id: CommandId,
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     w: &mut RespWriter<'_>,
@@ -245,7 +245,7 @@ pub(crate) fn fold_reply_refusals(node: &NodeInfo, refusals: u64, refused_bytes:
 
 fn debug(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     now: Nanos,
     reply: JsonReply<'_, '_>,
 ) -> Settled {
@@ -313,7 +313,7 @@ const CREATE_AT_ROOT: &str = "ERR new objects must be created at the root";
 
 /// A document read for a read command: `None` when the key is missing.
 fn read_doc<'s>(
-    store: &'s mut CellStore,
+    store: &'s mut StoreMut<'_>,
     key: &[u8],
     now: Nanos,
 ) -> Result<Option<JsonRead<'s>>, ReplyError<'static>> {
@@ -324,7 +324,7 @@ fn read_doc<'s>(
 /// missing key answers `missing`. The freeze copy is the interim ADR-0041
 /// D5 backend (S16 owns the in-place fast path).
 fn frozen_doc(
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     key: &[u8],
     now: Nanos,
     missing: &'static str,
@@ -355,7 +355,7 @@ enum CommitOutcome {
 
 /// Commit a mutation outcome: the staging admission, then the rewrite and
 /// one version bump when an edit applied (ADR-0041 D8).
-fn commit(store: &mut CellStore, edit: &PathEdit<'_>, cx: &ConnCx, now: Nanos) -> CommitOutcome {
+fn commit(store: &mut StoreMut<'_>, edit: &PathEdit<'_>, cx: &ConnCx, now: Nanos) -> CommitOutcome {
     let Some(document) = &edit.outcome.document else { return CommitOutcome::NoEdit };
     if let Err(error) = durable_full_fits(cx, edit.key, document.as_bytes()) {
         return CommitOutcome::Refused(error);
@@ -386,7 +386,7 @@ fn commit(store: &mut CellStore, edit: &PathEdit<'_>, cx: &ConnCx, now: Nanos) -
 fn commit_delta<'w, 'b, 'a>(
     mut reply: JsonReply<'w, 'b>,
     edit: &PathEdit<'_>,
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     build: impl FnOnce(&mut JsonReply<'w, 'b>) -> ReplyBuild<'a>,
@@ -418,7 +418,7 @@ fn last_applied(results: &[MatchResult]) -> Option<MatchResult> {
 
 fn set(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     reply: JsonReply<'_, '_>,
@@ -452,7 +452,7 @@ fn set(
 /// semantics: preserved (the key is replaced, not recreated).
 fn set_root(
     reply: JsonReply<'_, '_>,
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     key: &[u8],
     cond: SetCond,
     idoc: &CanonicalDoc<'_>,
@@ -496,7 +496,7 @@ struct SetTarget<'t> {
 /// Path sets run replace-or-create per ADR-0041 D6.
 fn set_path(
     mut reply: JsonReply<'_, '_>,
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     target: &SetTarget<'_>,
     cx: &ConnCx,
     now: Nanos,
@@ -543,7 +543,7 @@ fn set_path(
 #[allow(clippy::too_many_arguments)]
 fn set_apply(
     mut reply: JsonReply<'_, '_>,
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     target: &SetTarget<'_>,
     doc: &TapeDoc<'_>,
     program: &PathProgram,
@@ -608,7 +608,7 @@ fn parse_get_args<'a>(argv: &'a (impl Argv + ?Sized)) -> Result<GetArgs<'a>, Rep
 
 fn get(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     mut reply: JsonReply<'_, '_>,
@@ -619,7 +619,7 @@ fn get(
 
 fn get_build<'a>(
     argv: &'a (impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     reply: &mut JsonReply<'_, '_>,
@@ -662,7 +662,7 @@ fn path_reply<'a>(program: &PathProgram, evaluation: Evaluation<'a>) -> Option<R
 
 fn mget(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     mut reply: JsonReply<'_, '_>,
@@ -682,7 +682,7 @@ fn mget(
 /// the refusal in place of everything written.
 fn mget_build(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     program: &PathProgram,
     now: Nanos,
     reply: &mut JsonReply<'_, '_>,
@@ -716,7 +716,7 @@ fn mget_build(
 
 fn del(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     mut reply: JsonReply<'_, '_>,
@@ -753,7 +753,7 @@ fn del(
 /// after the delete, so the `Count` shape is reserved first.
 fn del_root(
     reply: JsonReply<'_, '_>,
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     key: &[u8],
     cx: &ConnCx,
     now: Nanos,
@@ -782,7 +782,7 @@ fn del_root(
 
 fn type_of(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     mut reply: JsonReply<'_, '_>,
@@ -793,7 +793,7 @@ fn type_of(
 
 fn type_of_build<'a>(
     argv: &'a (impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     reply: &mut JsonReply<'_, '_>,
@@ -857,7 +857,7 @@ fn type_name(value: &MatchValue<'_>) -> &'static str {
 fn num_op(
     id: CommandId,
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     reply: JsonReply<'_, '_>,
@@ -975,7 +975,7 @@ fn parse_number_operand(text: &[u8]) -> Option<Number> {
 
 fn str_append(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     mut reply: JsonReply<'_, '_>,
@@ -1023,7 +1023,7 @@ fn string_len_result(result: &MatchResult) -> Option<i64> {
 
 fn str_len(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     reply: JsonReply<'_, '_>,
@@ -1046,7 +1046,7 @@ fn str_len(
 /// error. A projection that loops charges the command's meter.
 fn int_read(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     mut reply: JsonReply<'_, '_>,
@@ -1060,7 +1060,7 @@ fn int_read(
 
 fn int_read_build<'a>(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     reply: &mut JsonReply<'_, '_>,
@@ -1103,7 +1103,7 @@ fn count_int(count: u64) -> i64 {
 /// carries the fixed floor (ADR-0099 A1, "Fixed, then charged").
 fn toggle(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     reply: JsonReply<'_, '_>,
@@ -1184,7 +1184,7 @@ fn toggle_reply<'a>(
 
 fn clear(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     mut reply: JsonReply<'_, '_>,
@@ -1205,7 +1205,7 @@ fn clear(
 
 fn arr_append(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     reply: JsonReply<'_, '_>,
@@ -1225,7 +1225,7 @@ fn arr_append(
 
 fn arr_insert(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     reply: JsonReply<'_, '_>,
@@ -1244,7 +1244,7 @@ fn arr_insert(
 
 fn arr_trim(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     reply: JsonReply<'_, '_>,
@@ -1275,7 +1275,7 @@ fn array_len_result(r: &MatchResult) -> Option<i64> {
 
 fn arr_pop(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     mut reply: JsonReply<'_, '_>,
@@ -1355,7 +1355,7 @@ fn pop_reply<'a>(
 
 fn arr_len(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     reply: JsonReply<'_, '_>,
@@ -1422,7 +1422,7 @@ fn scalar_eq(
 
 fn arr_index(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     mut reply: JsonReply<'_, '_>,
@@ -1453,7 +1453,7 @@ struct ArraySearch<'n> {
 
 fn arr_index_build<'a>(
     argv: &'a (impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     reply: &mut JsonReply<'_, '_>,
@@ -1524,7 +1524,7 @@ fn array_search(
 
 fn obj_len(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     reply: JsonReply<'_, '_>,
@@ -1542,7 +1542,7 @@ fn obj_len(
 
 fn obj_keys(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     mut reply: JsonReply<'_, '_>,
@@ -1555,7 +1555,7 @@ fn obj_keys(
 /// duplicate union members repeat a match up to `max_matches` times.
 fn obj_keys_build<'a>(
     argv: &'a (impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     reply: &mut JsonReply<'_, '_>,
@@ -1606,7 +1606,7 @@ fn write_keys(object: &MatchObj<'_>, reply: &mut JsonReply<'_, '_>) -> ReplyBuil
 
 fn merge(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     now: Nanos,
     reply: JsonReply<'_, '_>,
@@ -1632,7 +1632,7 @@ fn merge(
 #[allow(clippy::too_many_arguments)]
 fn merge_parsed(
     mut reply: JsonReply<'_, '_>,
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     key: &[u8],
     path: &[u8],
     program: &PathProgram,
@@ -1689,7 +1689,7 @@ fn merge_parsed(
 /// the store call: the `Status` shape is reserved first.
 fn merge_create(
     reply: JsonReply<'_, '_>,
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     key: &[u8],
     fragment: &[u8],
     cx: &ConnCx,
@@ -1729,7 +1729,7 @@ struct MergeTarget<'t> {
 /// output, ADR-0041 D8) is still `+OK`.
 fn merge_apply(
     mut reply: JsonReply<'_, '_>,
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     target: &MergeTarget<'_>,
     program: &PathProgram,
     op: &ApplyOp<'_>,
@@ -1774,7 +1774,7 @@ fn parse_array_operand(
 /// compiled program too — reply shaping branches on its recorded mode
 /// (ADR-0217 D2: mode lives on the program, never re-derived from text).
 fn mutate(
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     key: &[u8],
     path: &[u8],
@@ -1791,7 +1791,7 @@ fn mutate(
 /// scalar probe's `Unsupported` arm). One freeze/apply/error mapping path
 /// keeps fast-path fallback behavior identical to ordinary mutations.
 fn mutate_with(
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     key: &[u8],
     program: &PathProgram,
     op: &ApplyOp<'_>,
@@ -1816,7 +1816,7 @@ struct PerMatchCount {
 #[allow(clippy::too_many_arguments)]
 fn mutate_counting(
     mut reply: JsonReply<'_, '_>,
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     cx: &ConnCx,
     key: &[u8],
     path: &[u8],
@@ -2083,7 +2083,6 @@ pub static JSON_REPLY_SHAPES: &[ReplyShape] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inf_store::InstanceIssuer;
     use inf_wire::Protocol;
 
     fn durable_cx(budget: usize, record_max: usize) -> ConnCx {
@@ -2103,7 +2102,8 @@ mod tests {
             (1, usize::MAX, b"-BUSY".as_slice()),
             (usize::MAX, 1, b"-ERR document too large".as_slice()),
         ] {
-            let mut store = CellStore::new(Default::default(), &mut InstanceIssuer::new());
+            let mut keyspace_store = inf_store::Keyspace::new(Default::default());
+            let mut store = keyspace_store.db_mut(0);
             let cx = durable_cx(budget, record_max);
             let mut out = inf_wire::ReplyStream::new(Vec::new());
             {
@@ -2121,7 +2121,7 @@ mod tests {
         }
     }
 
-    fn run(argv: &[&[u8]], store: &mut CellStore, cx: &ConnCx, now: Nanos) -> Vec<u8> {
+    fn run(argv: &[&[u8]], store: &mut StoreMut<'_>, cx: &ConnCx, now: Nanos) -> Vec<u8> {
         let meta = inf_wire::lookup(argv[0]).expect("a registered JSON command");
         let mut out = inf_wire::ReplyStream::new(Vec::new());
         {
@@ -2133,16 +2133,22 @@ mod tests {
 
     /// `[[["y"×40000]]]`, written through the handler under an unbounded
     /// staging admission, with the doc-log scratch cleared afterwards.
-    fn pop_store(budget: usize) -> (CellStore, Vec<u8>) {
+    fn pop_store(budget: usize) -> (inf_store::Keyspace, Vec<u8>) {
         let config = inf_store::StoreConfig { doc_max_reply_bytes: budget, ..Default::default() };
-        let mut store = CellStore::new(config, &mut InstanceIssuer::new());
+        let mut keyspace_store = inf_store::Keyspace::new(config);
+
         let cx = durable_cx(usize::MAX, usize::MAX);
         let element = format!("\"{}\"", "y".repeat(40_000));
         let doc = format!("[[[{element}]]]");
         let now = Nanos::from_millis(1);
-        let reply = run(&[b"JSON.SET", b"p", b"$", doc.as_bytes()], &mut store, &cx, now);
+        let reply = run(
+            &[b"JSON.SET", b"p", b"$", doc.as_bytes()],
+            &mut keyspace_store.db_mut(0),
+            &cx,
+            now,
+        );
         assert_eq!(reply, b"+OK\r\n");
-        (store, element.into_bytes())
+        (keyspace_store, element.into_bytes())
     }
 
     /// ADR-0099 A1 (R2, R5): a refused path mutation leaves no reply byte,
@@ -2150,7 +2156,8 @@ mod tests {
     /// 40 KB element are 160,052 reply bytes against a 64 KiB budget.
     #[test]
     fn refused_reply_leaves_the_document_and_the_doc_log_untouched() {
-        let (mut store, _) = pop_store(64 << 10);
+        let (mut keyspace, _) = pop_store(64 << 10);
+        let mut store = keyspace.db_mut(0);
         let cx = durable_cx(usize::MAX, usize::MAX);
         let now = Nanos::from_millis(2);
         let before = store.json_freeze(b"p", now).unwrap().expect("fixture document");
@@ -2168,7 +2175,8 @@ mod tests {
     /// built frame back and answers exactly its own error line.
     #[test]
     fn commit_refusal_replaces_the_built_reply() {
-        let (mut store, _) = pop_store(inf_store::StoreConfig::default().doc_max_reply_bytes);
+        let (mut keyspace, _) = pop_store(inf_store::StoreConfig::default().doc_max_reply_bytes);
+        let mut store = keyspace.db_mut(0);
         let cx = durable_cx(1, usize::MAX);
         let now = Nanos::from_millis(2);
         let reply = run(&[b"JSON.ARRPOP", b"p", b"$[0][0]"], &mut store, &cx, now);
@@ -2204,7 +2212,8 @@ mod tests {
     /// one entry less pays for the walk and not for the writer's last block.
     #[test]
     fn a_reply_writer_the_meter_stops_leaves_its_refusal_alone() {
-        let mut store = CellStore::new(Default::default(), &mut InstanceIssuer::new());
+        let mut keyspace_store = inf_store::Keyspace::new(Default::default());
+        let mut store = keyspace_store.db_mut(0);
         let cx = ConnCx::try_default().expect("fixture cache allocation");
         let now = Nanos::from_millis(1);
         let key = "k".repeat(1000);
@@ -2220,7 +2229,7 @@ mod tests {
             (vec![b"JSON.GET".as_slice(), b"doc", b"$"], whole),
             (vec![b"JSON.GET".as_slice(), b"doc", b"$", b"$.a"], 1 + whole),
         ] {
-            let at = |entries: u64, store: &mut CellStore| {
+            let at = |entries: u64, store: &mut StoreMut<'_>| {
                 under_meter(entries, limit, |reply| get(&argv[..], store, &cx, now, reply))
             };
             let (answer, settled) = at(answered_at, &mut store);
@@ -2235,7 +2244,7 @@ mod tests {
         // The length's 2 entries, each key's entry and its copy: 1 block and
         // 16. The second key's copy is refused behind a header and a key.
         let argv: [&[u8]; 3] = [b"JSON.OBJKEYS", b"doc", b"$"];
-        let at = |entries: u64, store: &mut CellStore| {
+        let at = |entries: u64, store: &mut StoreMut<'_>| {
             under_meter(entries, limit, |reply| obj_keys(&argv[..], store, &cx, now, reply))
         };
         let answered_at = 2 + (1 + 1) + (1 + 16);
@@ -2255,13 +2264,14 @@ mod tests {
     fn a_pop_reply_the_meter_stops_applies_nothing() {
         for (path, shape) in [(b"$[0][0]".as_slice(), "*1\r\n"), (b"[0][0]", "")] {
             let budget = inf_store::StoreConfig::default().doc_max_reply_bytes;
-            let (mut store, element) = pop_store(budget);
+            let (mut keyspace, element) = pop_store(budget);
+            let mut store = keyspace.db_mut(0);
             let cx = durable_cx(usize::MAX, usize::MAX);
             let now = Nanos::from_millis(2);
             let limit = store.doc_reply_limit();
             let before = store.json_freeze(b"p", now).unwrap().expect("fixture document");
             let argv: [&[u8]; 3] = [b"JSON.ARRPOP", b"p", path];
-            let at = |entries: u64, store: &mut CellStore| {
+            let at = |entries: u64, store: &mut StoreMut<'_>| {
                 under_meter(entries, limit, |reply| arr_pop(&argv[..], store, &cx, now, reply))
             };
             // Two indexes, the pop's length and its element, and 40,002
@@ -2292,7 +2302,8 @@ mod tests {
     /// empties the set by hand to reach the one state the type rules out.
     #[test]
     fn a_committed_edit_without_a_delta_count_logs_its_full_image() {
-        let mut store = CellStore::new(Default::default(), &mut InstanceIssuer::new());
+        let mut keyspace_store = inf_store::Keyspace::new(Default::default());
+        let mut store = keyspace_store.db_mut(0);
         let cx = durable_cx(usize::MAX, usize::MAX);
         let now = Nanos::from_millis(1);
         let set = run(&[b"JSON.SET", b"doc", b"$", br#"{"arr":[1]}"#], &mut store, &cx, now);
@@ -2326,7 +2337,8 @@ mod tests {
     #[test]
     fn reply_refusals_fold_into_this_cells_counters() {
         let config = inf_store::StoreConfig { doc_max_reply_bytes: 11, ..Default::default() };
-        let mut store = CellStore::new(config, &mut InstanceIssuer::new());
+        let mut keyspace_store = inf_store::Keyspace::new(config);
+        let mut store = keyspace_store.db_mut(0);
         let cx = durable_cx(usize::MAX, usize::MAX);
         let now = Nanos::from_millis(1);
         let node = &cx.node;
@@ -2369,7 +2381,7 @@ mod tests {
     }
 
     /// The canonical bytes and version of `key`.
-    fn state_of(store: &mut CellStore, key: &[u8], now: Nanos) -> (Vec<u8>, u32) {
+    fn state_of(store: &mut StoreMut<'_>, key: &[u8], now: Nanos) -> (Vec<u8>, u32) {
         let version = store.json_get(key, now).unwrap().expect("fixture document").version;
         (store.json_freeze(key, now).unwrap().expect("fixture document"), version)
     }
@@ -2382,7 +2394,8 @@ mod tests {
     /// test clears it after setup and before each refused command.
     #[test]
     fn path_refusals_change_nothing() {
-        let mut store = CellStore::new(Default::default(), &mut InstanceIssuer::new());
+        let mut keyspace_store = inf_store::Keyspace::new(Default::default());
+        let mut store = keyspace_store.db_mut(0);
         let cx = durable_cx(usize::MAX, usize::MAX);
         let now = Nanos::from_millis(1);
         let (arrays, objects) = (nested_arrays(DEPTH_FIXTURE), nested_objects(DEPTH_FIXTURE));

@@ -1862,7 +1862,7 @@ fn watched(f: &Fixture) -> Vec<&'static str> {
 
 fn state(db: &mut Db, f: &Fixture) -> Vec<Option<Vec<u8>>> {
     let now = Nanos(db.clock);
-    let store = db.ks.db_mut(0);
+    let mut store = db.ks.db_mut(0);
     watched(f)
         .iter()
         .map(|key| store.json_freeze(key.as_bytes(), now).expect("watched keys hold documents"))

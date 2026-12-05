@@ -33,9 +33,9 @@ use inf_foundation::time::Nanos;
 use inf_store::KeyHasher;
 use inf_store::NoSpill;
 use inf_store::{
-    CellStore, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf, IndexKeyType,
-    IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor, PressureConfig, SetOptions,
-    StoreConfig, TrimAllowance, index_key_encode,
+    EvictBudget, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar,
+    IndexSpec, IndexState, Keyspace, NsId, OrderedCursor, PressureConfig, SetOptions, StoreConfig,
+    TrimAllowance, index_key_encode,
 };
 
 // ---- deterministic driver ---------------------------------------------------
@@ -131,17 +131,17 @@ fn bracketed<R>(
     ns: NsId,
     keys: &[&[u8]],
     path: Option<&str>,
-    mutate: impl FnOnce(&mut CellStore) -> R,
+    mutate: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
 ) -> R {
     let program = path.map(|p| compile(p.as_bytes()).expect("valid path"));
     ks.idx_bracket_enter(ns).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(ns, keys, program.as_ref()).expect("reservation headroom");
-    let store = if ns.0 < inf_store::FIRST_NAMED_NS_ID {
+    let mut store = if ns.0 < inf_store::FIRST_NAMED_NS_ID {
         ks.db_mut(ns.0 as usize)
     } else {
         ks.ns_store_mut(ns).expect("named store exists")
     };
-    let result = mutate(store);
+    let result = mutate(&mut store);
     ks.idx_bracket_commit(ns, bracket);
     ks.idx_bracket_exit(ns);
     result
@@ -152,7 +152,7 @@ fn bracketed<R>(
 /// Entries one live document contributes to one index — derived from
 /// public APIs only (independent of the hook's implementation).
 fn doc_entries(
-    store: &mut CellStore,
+    store: &mut inf_store::StoreMut<'_>,
     key: &[u8],
     path: &str,
     key_type: IndexKeyType,
@@ -195,7 +195,7 @@ fn oracle_entries(
     key_type: IndexKeyType,
     now: Nanos,
 ) -> BTreeSet<(Vec<u8>, u64)> {
-    let store = ks.db_mut(ns.0 as usize);
+    let mut store = ks.db_mut(ns.0 as usize);
     let mut keys: Vec<Vec<u8>> = Vec::new();
     let mut cursor = 0u64;
     loop {
@@ -206,7 +206,7 @@ fn oracle_entries(
     }
     let mut expected = BTreeSet::new();
     for key in &keys {
-        doc_entries(store, key, path, key_type, now, &mut expected);
+        doc_entries(&mut store, key, path, key_type, now, &mut expected);
     }
     expected
 }

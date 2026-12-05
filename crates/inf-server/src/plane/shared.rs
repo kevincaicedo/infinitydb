@@ -431,7 +431,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         let del = name.eq_ignore_ascii_case(b"DEL") || name.eq_ignore_ascii_case(b"UNLINK");
         let hit = {
             let mut ks = self.store.borrow_mut();
-            let store = ks.db_mut(usize::from(db));
+            let mut store = ks.db_mut(usize::from(db));
             if del { store.del(key, now) } else { store.exists(key, now) }
         };
         let mut reply = OpenReply::new(Vec::new());
@@ -583,7 +583,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         let mut ks = self.store.borrow_mut();
         let mut durable = self.durable.borrow_mut();
         let cell = durable.as_mut().expect("emission requires the durable plane");
-        let store = ks.ns_store_mut(ns)?;
+        let mut store = ks.ns_store_mut(ns)?;
         let now = self.now.get();
         let anchor = self.wall_anchor();
         let mut last = None;

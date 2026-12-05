@@ -57,8 +57,8 @@ use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::KeyHasher;
 use inf_store::{
-    BackfillBudget, BackfillPhase, CellStore, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId,
-    IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor,
+    BackfillBudget, BackfillPhase, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf,
+    IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor,
     PressureConfig, SetOptions, StoreConfig, TrimAllowance, index_key_encode,
 };
 
@@ -168,12 +168,12 @@ fn bracketed<R>(
     ks: &mut Keyspace,
     ns: NsId,
     keys: &[&[u8]],
-    mutate: impl FnOnce(&mut CellStore) -> R,
+    mutate: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
 ) -> R {
     ks.idx_bracket_enter(ns).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(ns, keys, None).expect("reservation headroom");
-    let store = ks.db_mut(ns.0 as usize);
-    let result = mutate(store);
+    let mut store = ks.db_mut(ns.0 as usize);
+    let result = mutate(&mut store);
     ks.idx_bracket_commit(ns, bracket);
     ks.idx_bracket_exit(ns);
     result
@@ -243,7 +243,7 @@ fn storm_step(ks: &mut Keyspace, ns: NsId, rng: &mut Rng, now: &mut Nanos) {
 // ---- the from-scratch oracle (S04's, unchanged on purpose) ------------------
 
 fn doc_entries(
-    store: &mut CellStore,
+    store: &mut inf_store::StoreMut<'_>,
     key: &[u8],
     path: &str,
     key_type: IndexKeyType,
@@ -284,7 +284,7 @@ fn oracle_entries(
     key_type: IndexKeyType,
     now: Nanos,
 ) -> BTreeSet<(Vec<u8>, u64)> {
-    let store = ks.db_mut(ns.0 as usize);
+    let mut store = ks.db_mut(ns.0 as usize);
     let mut keys: Vec<Vec<u8>> = Vec::new();
     let mut cursor = 0u64;
     loop {
@@ -295,7 +295,7 @@ fn oracle_entries(
     }
     let mut expected = BTreeSet::new();
     for key in &keys {
-        doc_entries(store, key, path, key_type, now, &mut expected);
+        doc_entries(&mut store, key, path, key_type, now, &mut expected);
     }
     expected
 }

@@ -10,7 +10,7 @@
 
 use inf_foundation::time::Nanos;
 use inf_store::{
-    CellStore, EvictionPolicy, Keyspace, NsError, NsMode, NsSpec, PressureConfig, TierSpec,
+    EvictionPolicy, Keyspace, NsError, NsMode, NsSpec, PressureConfig, StoreMut, TierSpec,
 };
 use inf_wire::{CmdFlags, Protocol, ReplyBuf, RespWriter};
 
@@ -1009,7 +1009,7 @@ fn render_client_lines(cx: &ConnCx, now: Nanos, ids: Option<&[u64]>) -> String {
 
 pub(crate) fn debug(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     now: Nanos,
     w: &mut RespWriter<'_>,
 ) {
@@ -1634,7 +1634,7 @@ mod tests {
                 &census,
             )
             .expect("create");
-        let cache = store.ns_store_mut(inf_store::NsId(16)).expect("registered");
+        let mut cache = store.ns_store_mut(inf_store::NsId(16)).expect("registered");
         for i in 0..64u32 {
             let key = format!("c:{i}");
             cache.set(key.as_bytes(), &[b'v'; 4096], SetOptions::default(), Nanos(1)).expect("set");

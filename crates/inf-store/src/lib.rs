@@ -122,10 +122,10 @@ pub use router::SlotRouter;
 #[cfg(feature = "test-support")]
 pub use store::ExpiryAudit;
 pub use store::{
-    CellStore, CheckpointImage, CopyResult, DiskFullCause, Encoding, ExpireCond, ExpiryBudget,
-    ExpiryStats, LogFullImage, MemoryReport, OpError, PostImage, SetCond, SetExpire, SetOptions,
-    SetOutcome, StoreConfig, StoreStats, SweepState, SweepStop, Ttl, TtlUpdate, WheelNodesMax,
-    WheelNodesMaxError,
+    CellHolds, CellLend, CellStore, CheckpointImage, CopyResult, DiskFullCause, Encoding,
+    ExpireCond, ExpiryBudget, ExpiryStats, Lent, LogFullImage, MemoryReport, OpError, OtherArenas,
+    PostImage, SetCond, SetExpire, SetOptions, SetOutcome, StoreConfig, StoreMut, StoreStats,
+    SweepState, SweepStop, Ttl, TtlUpdate, WheelNodesMax, WheelNodesMaxError,
 };
 pub use tiered::compact::{CompactionApplied, CompactionConfig, CompactionWork};
 pub use tiered::promote::PromotionCounters;

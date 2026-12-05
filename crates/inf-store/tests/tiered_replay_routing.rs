@@ -58,7 +58,7 @@ fn tiered_records_route_to_the_table_not_the_shell() {
     let addr = ram_addr(&mut ks, b"k");
     let table = ks.tiered_store_mut(NS).expect("materialized");
     assert_eq!(table.record(addr).value, b"v1");
-    let shell = ks.ns_store_mut(NS).expect("shell exists");
+    let mut shell = ks.ns_store_mut(NS).expect("shell exists");
     assert_eq!(shell.get(b"k", NOW), None, "the shell must never see tiered records");
 }
 

@@ -55,10 +55,10 @@ use inf_log::{
 use inf_store::KeyHasher;
 use inf_store::NoSpill;
 use inf_store::{
-    BackfillBudget, CellStore, FsyncClass, INDEX_KEY_ENCODING_VERSION, IndexId, IndexKeyBuf,
-    IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, NsMode, NsSpec,
-    OrderedCursor, SetOptions, SidecarBootDecision, SidecarLoader, SidecarRebuildReason,
-    StoreConfig, WallAnchor, index_key_encode,
+    BackfillBudget, FsyncClass, INDEX_KEY_ENCODING_VERSION, IndexId, IndexKeyBuf, IndexKeyType,
+    IndexScalar, IndexSpec, IndexState, Keyspace, NsId, NsMode, NsSpec, OrderedCursor, SetOptions,
+    SidecarBootDecision, SidecarLoader, SidecarRebuildReason, StoreConfig, WallAnchor,
+    index_key_encode,
 };
 
 const NS: NsId = NsId(16);
@@ -225,11 +225,15 @@ fn live_op_over(
     }
 }
 
-fn bracketed<R>(ks: &mut Keyspace, keys: &[&[u8]], mutate: impl FnOnce(&mut CellStore) -> R) -> R {
+fn bracketed<R>(
+    ks: &mut Keyspace,
+    keys: &[&[u8]],
+    mutate: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
+) -> R {
     ks.idx_bracket_enter(NS).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(NS, keys, None).expect("reservation headroom");
-    let store = ks.ns_store_mut(NS).expect("registered");
-    let result = mutate(store);
+    let mut store = ks.ns_store_mut(NS).expect("registered");
+    let result = mutate(&mut store);
     ks.idx_bracket_commit(NS, bracket);
     ks.idx_bracket_exit(NS);
     result
@@ -253,7 +257,7 @@ fn oracle_entries(
     key_type: IndexKeyType,
     now: Nanos,
 ) -> BTreeSet<(Vec<u8>, u64)> {
-    let store = ks.ns_store_mut(NS).expect("registered");
+    let mut store = ks.ns_store_mut(NS).expect("registered");
     let mut keys: Vec<Vec<u8>> = Vec::new();
     let mut cursor = 0u64;
     loop {

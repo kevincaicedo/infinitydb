@@ -23,8 +23,8 @@ use inf_foundation::time::Nanos;
 use inf_log::{DocLineage, FsyncClass, NsId, RecordView};
 use inf_store::NoSpill;
 use inf_store::{
-    CellStore, InstanceIssuer, JsonLogDecision, JsonScalarPatch, JsonSetOptions, Keyspace, NsMode,
-    NsSpec, ReplayOutcome, StoreConfig, WallAnchor,
+    JsonLogDecision, JsonScalarPatch, JsonSetOptions, Keyspace, NsMode, NsSpec, ReplayOutcome,
+    StoreConfig, WallAnchor,
 };
 
 const NS: NsId = NsId(16);
@@ -84,7 +84,7 @@ fn keyspace(documents: usize) -> Keyspace {
     ks
 }
 
-fn apply_mutation(store: &mut CellStore, program: &PathProgram, op: &ApplyOp<'_>) {
+fn apply_mutation(store: &mut inf_store::StoreMut<'_>, program: &PathProgram, op: &ApplyOp<'_>) {
     match store.json_patch_scalar(b"doc", program, op, NOW).expect("scalar probe") {
         Some(JsonScalarPatch::Number(_) | JsonScalarPatch::Toggled(_)) => return,
         Some(JsonScalarPatch::Unsupported(_)) => {}
@@ -116,7 +116,8 @@ fn volume_ratio(idoc: &[u8], histories: usize) -> (u64, u64, f64) {
         compile(b"$.o").expect("object path"),
     ];
     let array = model::encode_fragment(&Value::Arr(vec![Value::I64(1)])).expect("fragment");
-    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+    let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default());
+    let mut store = keyspace_store.db_mut(0);
     let initial = CanonicalDoc::validate(idoc).expect("the fixture is canonical");
     store.json_set(b"doc", &initial, JsonSetOptions::default(), NOW).expect("initial document");
     let mut actual = 0u64;
@@ -217,7 +218,8 @@ fn replay_once(documents: usize, histories: usize, idoc: &[u8]) -> f64 {
         }
     }
     let elapsed = start.elapsed().as_secs_f64();
-    let sample = ks.ns_store_mut(NS).expect("store").json_get(&key_of(0), NOW).unwrap().unwrap();
+    let mut store = ks.ns_store_mut(NS).expect("store");
+    let sample = store.json_get(&key_of(0), NOW).unwrap().unwrap();
     assert_eq!(sample.version, 1 + histories as u32);
     elapsed
 }

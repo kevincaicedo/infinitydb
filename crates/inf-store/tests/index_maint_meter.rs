@@ -27,8 +27,8 @@ use inf_doc::path::{EntryMeter, EvalLimits, compile};
 use inf_doc::{CanonicalDoc, DocLimits, HEADER_LEN, JsonParser, TapeDoc};
 use inf_foundation::time::Nanos;
 use inf_store::{
-    BackfillBudget, CellStore, IdxMaintRefusal, IndexId, IndexKeyType, IndexSpec, IndexState,
-    Keyspace, NsId, OrderedCursor, StoreConfig,
+    BackfillBudget, IdxMaintRefusal, IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, NsId,
+    OrderedCursor, StoreConfig,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -92,7 +92,7 @@ fn degraded(ks: &Keyspace, indexes: usize) -> Vec<u32> {
 fn bracketed<R>(
     ks: &mut Keyspace,
     path: Option<&str>,
-    mutate: impl FnOnce(&mut CellStore) -> R,
+    mutate: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
 ) -> Result<R, IdxMaintRefusal> {
     let path = path.map(|path| compile(path.as_bytes()).expect("path compiles"));
     ks.idx_bracket_enter(NS).expect("the guard is free");
@@ -103,7 +103,7 @@ fn bracketed<R>(
             return Err(refusal);
         }
     };
-    let result = mutate(ks.db_mut(0));
+    let result = mutate(&mut ks.db_mut(0));
     ks.idx_bracket_commit(NS, bracket);
     ks.idx_bracket_exit(NS);
     Ok(result)

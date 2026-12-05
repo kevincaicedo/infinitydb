@@ -705,10 +705,11 @@ fn evict_step_timing_witness() {
         (EvictionPolicy::VolatileTtl, 100),
         (EvictionPolicy::VolatileLru, 100),
     ] {
-        let mut store = CellStore::new(
-            StoreConfig { initial_keys: KEYS as usize, ..StoreConfig::default() },
-            &mut InstanceIssuer::new(),
-        );
+        let mut keyspace_store = inf_store::Keyspace::new(StoreConfig {
+            initial_keys: KEYS as usize,
+            ..StoreConfig::default()
+        });
+        let mut store = keyspace_store.db_mut(0);
         for i in 0..KEYS {
             let key = format!("k:{i:08}");
             let expire = if i % ttl_every == 0 {

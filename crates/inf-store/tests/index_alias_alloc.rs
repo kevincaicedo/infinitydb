@@ -85,7 +85,8 @@ fn reevaluation_allocations(ks: &mut Keyspace, key: &[u8]) -> u64 {
     let programs: Vec<_> = PATHS.iter().map(|p| compile(p.as_bytes()).expect("path")).collect();
     let limits = EvalLimits::default();
     let before = ALLOC.thread_allocations();
-    let read = ks.db_mut(0).json_get(key, T0).expect("read").expect("present");
+    let mut store = ks.db_mut(0);
+    let read = store.json_get(key, T0).expect("read").expect("present");
     let root_read = ALLOC.thread_allocations() - before;
     for program in &programs {
         let evaluation =

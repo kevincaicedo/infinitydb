@@ -200,7 +200,7 @@ fn fuzzy_checkpoint_overlap_counts_stale_and_missing_deltas() {
     assert_eq!(stats.doc_deltas_skipped_stale, 2);
     assert_eq!(stats.doc_deltas_skipped_missing, 1);
 
-    let store = recovered.ns_store_mut(NS).expect("namespace");
+    let mut store = recovered.ns_store_mut(NS).expect("namespace");
     let read = store.json_get(b"a", NOW).unwrap().unwrap();
     assert_eq!(read.version, 3);
     let want = JsonParser::new().parse(br#"{"n":3}"#).expect("fixture");

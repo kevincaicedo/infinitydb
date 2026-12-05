@@ -644,7 +644,7 @@ pub(crate) fn survival_audit(
             ));
             continue;
         };
-        let Some(store) = ks.ns_store_mut(ns) else {
+        let Some(mut store) = ks.ns_store_mut(ns) else {
             tally.violations.push(format!("survival audit: ns {ns:?} has no store"));
             continue;
         };

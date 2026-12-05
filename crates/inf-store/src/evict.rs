@@ -32,7 +32,6 @@
 use inf_foundation::time::Nanos;
 
 use crate::record::RecordView;
-use crate::store::CellStore;
 
 /// The eight Redis `maxmemory-policy` values (M1-S06).
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -275,9 +274,13 @@ const MAX_SLOTS_PER_STEP: usize = 256;
 ///
 /// Expired records met during the sweep are reaped as *expirations* (cheaper
 /// than evicting live data and already-correct memory to reclaim first).
-pub(crate) fn evict_one(store: &mut CellStore, samples: u32, now: Nanos) -> EvictStats {
+pub(crate) fn evict_one(
+    store: &mut crate::store::StoreMut<'_>,
+    samples: u32,
+    now: Nanos,
+) -> EvictStats {
     let mut stats = EvictStats::default();
-    let policy = store.evict.policy;
+    let policy = store.store.evict.policy;
     if policy == EvictionPolicy::NoEviction || store.index.is_empty() {
         return stats;
     }
@@ -286,9 +289,9 @@ pub(crate) fn evict_one(store: &mut CellStore, samples: u32, now: Nanos) -> Evic
     // Random policies roll a fresh slot per step; clock policies resume the
     // hand (aging persists across steps — that IS the clock).
     let mut hand = if random {
-        (store.evict.next_roll() as usize) & (store.index.capacity() - 1)
+        (store.store.evict.next_roll() as usize) & (store.index.capacity() - 1)
     } else {
-        store.evict.hand
+        store.store.evict.hand
     };
 
     let clock = matches!(policy, EvictionPolicy::AllKeysLru | EvictionPolicy::VolatileLru);
@@ -311,7 +314,7 @@ pub(crate) fn evict_one(store: &mut CellStore, samples: u32, now: Nanos) -> Evic
         {
             let arena = &store.arena;
             let index = &store.index;
-            let cms = store.evict.cms.as_ref();
+            let cms = store.store.evict.cms.as_ref();
             hand = index.live_walk(hand, span, |addr| {
                 if seen >= sample_cap || found_zero {
                     return;
@@ -355,7 +358,7 @@ pub(crate) fn evict_one(store: &mut CellStore, samples: u32, now: Nanos) -> Evic
         }
     }
     if !random {
-        store.evict.hand = hand;
+        store.store.evict.hand = hand;
     }
     // Decrement happens after the walk (the walk borrows the arena shared).
     for addr in aged {

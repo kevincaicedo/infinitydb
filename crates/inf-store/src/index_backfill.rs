@@ -19,6 +19,8 @@
 //! completed walk; the S06 sidecar, not a watermark, answers expensive
 //! re-walks).
 
+#[cfg(feature = "doc")]
+use crate::store::StoreMut;
 use inf_foundation::time::Nanos;
 use inf_log::NsId;
 
@@ -161,7 +163,7 @@ pub(crate) struct BackfillSliceOutcome {
 }
 
 #[cfg(feature = "doc")]
-impl CellStore {
+impl StoreMut<'_> {
     /// One budgeted walk slice for the backfilling index `id` (ADR-0216
     /// D14): resize-stable home-group enumeration from `cursor`, reaping
     /// expired records on encounter (the `SCAN` semantics — keeps the
@@ -183,24 +185,24 @@ impl CellStore {
         max_steps: u32,
         now: Nanos,
     ) -> (u64, BackfillSliceOutcome) {
-        debug_assert!(!self.idx.bracket_open(), "backfill slices never run inside a bracket");
-        let mask = self.index.group_count() as u64 - 1;
+        debug_assert!(!self.store.idx.bracket_open(), "backfill slices never run inside a bracket");
+        let mask = self.store.index.group_count() as u64 - 1;
         let mut cursor = cursor & mask;
         let mut out = BackfillSliceOutcome::default();
         let mut batch: Vec<inf_alloc::ArenaAddr> = Vec::new();
         loop {
             batch.clear();
             {
-                let arena = &self.arena;
-                let hasher = self.cfg.hasher;
-                self.index.scan_home_group(
+                let arena = &self.store.arena;
+                let hasher = self.store.cfg.hasher;
+                self.store.index.scan_home_group(
                     cursor as usize,
                     |addr| hasher.hash(record_at(arena, addr).key()),
                     |addr| batch.push(addr),
                 );
             }
             for &addr in &batch {
-                let view = record_at(&self.arena, addr);
+                let view = record_at(&self.store.arena, addr);
                 if view.is_expired(now) {
                     let (hash, len) = (self.hash_key(view.key()), view.encoded_len());
                     self.free_record(hash, addr, len);
@@ -212,8 +214,8 @@ impl CellStore {
                     continue; // strings never enter an index (sparse).
                 }
                 let (hash, len) = (self.hash_key(view.key()), view.encoded_len());
-                let max_matches = self.cfg.doc_max_path_matches;
-                let CellStore { arena, docs, idx, .. } = self;
+                let max_matches = self.store.cfg.doc_max_path_matches;
+                let CellStore { arena, docs, idx, .. } = &mut *self.store;
                 let Some(root) = crate::doc::doc_root_at(arena, docs, addr, len) else {
                     debug_assert!(false, "a JsonDoc record always has a root");
                     continue;
@@ -274,7 +276,7 @@ impl Keyspace {
                 // Materialize the owning store: an index on an unwritten
                 // namespace still converges (the bracket's own
                 // materialization precedent).
-                let store = if ns.0 < FIRST_NAMED_NS_ID {
+                let mut store = if ns.0 < FIRST_NAMED_NS_ID {
                     self.db_mut(ns.0 as usize)
                 } else {
                     match self.ns_store_mut(ns) {

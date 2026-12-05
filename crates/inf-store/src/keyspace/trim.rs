@@ -99,7 +99,9 @@ impl Keyspace {
     ) -> TrimStep {
         let Some((ns, id)) = self.next_marked(scope) else { return TrimStep::Unmarked };
         let budget = budget.min(spares.left);
-        let step = self.existing_store_mut(ns).map_or(0, |store| store.idx.trim_step(id, budget));
+        let step = self
+            .existing_store_mut(ns)
+            .map_or(0, |mut store| store.idx_mut().trim_step(id, budget));
         if step == 0 {
             return TrimStep::Short;
         }
@@ -146,9 +148,9 @@ impl Keyspace {
     /// Every materialized store, its namespace, and whether the node hand's
     /// target counts its bytes.
     fn stores_by_ns(&self) -> impl Iterator<Item = (NsId, &CellStore, bool)> {
-        let dbs = self.dbs.iter().enumerate();
+        let dbs = self.stores.dbs.iter().enumerate();
         dbs.filter_map(|(db, store)| Some((NsId(db as u32), store.as_deref()?, true)))
-            .chain(self.named_stores.iter().map(|e| (e.id, e.store.as_ref(), e.budget_share == 0)))
+            .chain(self.stores.named.iter().map(|e| (e.id, e.store.as_ref(), e.budget_share == 0)))
     }
 
     /// `INFO`'s figures: at most 64 words of a spare map a string tree, and
@@ -324,7 +326,8 @@ mod tests {
 
     fn set_keys(ks: &mut Keyspace, ns: NsId, keys: u32) {
         for i in 0..keys {
-            let store = if ns.0 < 16 { ks.db_mut(0) } else { ks.ns_store_mut(ns).expect("store") };
+            let mut store =
+                if ns.0 < 16 { ks.db_mut(0) } else { ks.ns_store_mut(ns).expect("store") };
             let name = format!("k{i}");
             store.set(name.as_bytes(), &[0u8; 128], SetOptions::default(), NOW).expect("set");
         }
@@ -388,7 +391,7 @@ mod tests {
                 }
             }),
             ("a boot veto's discharge", |ks| {
-                ks.db_mut(0).idx.degrade_all_live();
+                ks.db_mut(0).idx_mut().degrade_all_live();
                 for id in [1, 2] {
                     assert!(ks.idx_sidecar_discharge_veto(NsId(0), IndexId(id)), "it was set");
                 }
