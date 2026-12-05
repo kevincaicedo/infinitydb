@@ -1139,11 +1139,7 @@ fn execute_db(
         },
         CommandId::Getex => getex(argv, store, &cx.node, now, &mut w),
         CommandId::Del | CommandId::Unlink => {
-            let mut removed = 0;
-            for i in 1..argv.len() {
-                removed += i64::from(store.del(argv.arg(i), now));
-            }
-            w.int(removed);
+            w.int(store.del_keys((1..argv.len()).map(|i| argv.arg(i)), now));
         }
         CommandId::Exists | CommandId::Touch => {
             let mut found = 0;

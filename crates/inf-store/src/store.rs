@@ -1146,6 +1146,24 @@ impl StoreMut<'_> {
         }
     }
 
+    /// `DEL` and `UNLINK` of `keys` in one step, each retired in turn: a
+    /// held one's cap rule runs after its key, so the step passes the
+    /// retained cap by at most the one version it is retiring (ADR-0212 D9).
+    /// The keys removed.
+    pub fn del_keys<'k>(&mut self, keys: impl IntoIterator<Item = &'k [u8]>, now: Nanos) -> i64 {
+        // The plant: the cap rule deferred over the keys, run once after
+        // the last.
+        #[cfg(inf_canary_reply_del_cap_once)]
+        self.defer_cap_rule(true);
+        let mut removed = 0;
+        for key in keys {
+            removed += i64::from(self.del(key, now));
+        }
+        #[cfg(inf_canary_reply_del_cap_once)]
+        self.defer_cap_rule(false);
+        removed
+    }
+
     /// `GETDEL`: the value, removing the key. String records only — a
     /// document's value bytes are a physical handle, never a reply
     /// (ADR-0037 D6); the command layer maps the `None`-vs-error split.

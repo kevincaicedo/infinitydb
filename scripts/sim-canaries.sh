@@ -2055,6 +2055,10 @@ ordered_rows=(
   # most its charge over it in versions. Planted, a version is charged its bytes, and one step
   # keeps more versions than the cap over the least charge, and frees past its bound.
   "inf_canary_reply_charge_below_floor crate-test inf-store lib a_retiring_step_frees_at_most_its_charge_over_the_least_charge over the least charge"
+  # A multi-key DEL applies the cap rule after each key, so the step passes the retained cap by
+  # at most the one version it is retiring (ADR-0212 D9). Planted, the rule runs once after the
+  # last key, and the account's high water passes the cap by every key's version.
+  "inf_canary_reply_del_cap_once crate-test inf-store lib a_multi_key_del_applies_the_cap_rule_after_each_key more than the one version"
   # A revocation visits no holder: a writer's step returns no hold (ADR-0212 A1.4). Planted, it
   # returns the revoked version's holds in the writer's step.
   "inf_canary_reply_eager_revoke crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap returns no hold"

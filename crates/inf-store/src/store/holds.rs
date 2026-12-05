@@ -517,6 +517,12 @@ pub struct CellHolds {
     /// `REPLY_RETAINED_BYTES_MAX`: one maximum reply, at least 128 MiB.
     retained_charge_bytes: u64,
     retained_cap_bytes: u64,
+    /// The account's high water, the cell's: at most the cap plus the one
+    /// version a step is retiring (ADR-0212 D9's bound).
+    retained_high_water_bytes: u64,
+    /// The plant's switch: a multi-key DEL's cap rule deferred to its end.
+    #[cfg(inf_canary_reply_del_cap_once)]
+    cap_deferred: bool,
     /// The injected clock, the latest a capture or a pull passed in.
     now_ms: u64,
     next_retire: u64,
@@ -570,6 +576,9 @@ impl CellHolds {
             queue: Thread::default(),
             retained_charge_bytes: 0,
             retained_cap_bytes,
+            retained_high_water_bytes: 0,
+            #[cfg(inf_canary_reply_del_cap_once)]
+            cap_deferred: false,
             now_ms: 0,
             next_retire: 0,
             last_retirement: StepWork::default(),
@@ -600,6 +609,12 @@ impl CellHolds {
     #[must_use]
     pub fn retained_charge_bytes(&self) -> u64 {
         self.retained_charge_bytes
+    }
+
+    /// The retained account's high water since the cell began, the cell's.
+    #[must_use]
+    pub fn retained_high_water_bytes(&self) -> u64 {
+        self.retained_high_water_bytes
     }
 
     /// The retained account's cap, the cell's.
@@ -800,6 +815,8 @@ impl CellHolds {
         self.listed.remove(key.listing_key());
         self.held.insert_ordered(&mut self.entries, mark.entry);
         self.retained_charge_bytes += charge;
+        self.retained_high_water_bytes =
+            self.retained_high_water_bytes.max(self.retained_charge_bytes);
         let versions = u64::from(self.held.len) + u64::from(self.queue.len);
         debug_assert!(
             versions <= self.retained_cap_bytes / REPLY_RETAINED_CHARGE_BYTES_MIN + 1,
@@ -1049,6 +1066,12 @@ impl CellLend<'_> {
     /// a multi-key step passes the cap by at most the version it retires,
     /// and ends each key at or under it.
     fn after_held_retirement(&mut self, own: &mut Own<'_>, charge_bytes: u64) {
+        // The plant: a multi-key DEL's retirements leave the rule to one run
+        // after its last key, so the step passes the cap by every key's.
+        #[cfg(inf_canary_reply_del_cap_once)]
+        if self.holds.cap_deferred {
+            return;
+        }
         let mut work = StepWork { charge_bytes, ..StepWork::default() };
         while self.holds.retained_charge_bytes > self.holds.retained_cap_bytes {
             let Some(at) = self.holds.cap_victim(self.lent) else {
@@ -1411,6 +1434,18 @@ impl<'a> StoreMut<'a> {
         self.lend.retire_payload(&mut own, payload);
     }
 
+    /// The plant's switch: `true` defers the cap rule; `false` ends the
+    /// deferral and runs the rule once.
+    #[cfg(inf_canary_reply_del_cap_once)]
+    pub(crate) fn defer_cap_rule(&mut self, deferred: bool) {
+        self.lend.holds.cap_deferred = deferred;
+        if !deferred {
+            let key = self.store_key();
+            let mut own = Own { records: &mut self.store.arena, docs: &mut self.store.docs, key };
+            self.lend.after_held_retirement(&mut own, 0);
+        }
+    }
+
     /// The cell's half of this lend, for a stream's capture, pull and
     /// return.
     pub fn cell_mut(&mut self) -> &mut CellLend<'a> {
@@ -1729,6 +1764,42 @@ mod cap_tests {
         }
         assert_eq!(table.entries().0, 1, "db 1's Queued version keeps its entry");
         assert_eq!(table.holds_live(), 0);
+    }
+
+    /// A multi-key DEL applies the cap rule after each key (ADR-0212 D9's
+    /// bound): two Queued versions fill the cap, then a DEL of two held keys
+    /// of the same charge frees one Queued version after each, and the
+    /// account passes its cap by at most the one version a key retires. A
+    /// rule run once after the last key passes it by both.
+    #[test]
+    fn a_multi_key_del_applies_the_cap_rule_after_each_key() {
+        let mut ks = cell(u64::MAX);
+        let two = usize::try_from(2 * MIN).expect("fits");
+        let mut charge = 0;
+        for key in [b"q1", b"q2"] {
+            set(&mut ks, Lent::Db(0), key, two);
+            let hold = capture(&mut ks, Lent::Db(0), key, 1, 0);
+            set(&mut ks, Lent::Db(0), key, 1);
+            charge = holds(&mut ks).last_retirement().charge_bytes;
+            holds(&mut ks).return_hold(hold);
+        }
+        assert!(charge > 2 * MIN, "one version over two least charges");
+        holds(&mut ks).retained_cap_bytes = 2 * charge;
+        holds(&mut ks).retained_high_water_bytes = 0;
+        for key in [b"d1", b"d2"] {
+            set(&mut ks, Lent::Db(0), key, two);
+            let _held = capture(&mut ks, Lent::Db(0), key, 2, 0);
+        }
+        let removed = ks.lend(Lent::Db(0)).expect("db 0").del_keys([b"d1".as_slice(), b"d2"], NOW);
+        assert_eq!(removed, 2);
+        let table = holds(&mut ks);
+        assert_eq!(table.retained_versions(), (2, 0), "both Queued versions freed");
+        assert_eq!(table.retained_charge_bytes(), 2 * charge, "at its cap at the step's end");
+        assert!(
+            table.retained_high_water_bytes() <= table.retained_cap_bytes() + charge,
+            "the DEL passed its cap by more than the one version a key retires: {}",
+            table.retained_high_water_bytes(),
+        );
     }
 
     /// The cap frees the cell's oldest Queued version first, though it lies in

@@ -426,6 +426,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_cap_own_store_only)',
     'cfg(inf_canary_reply_cap_skips_queued)',
     'cfg(inf_canary_reply_charge_below_floor)',
+    'cfg(inf_canary_reply_del_cap_once)',
     'cfg(inf_canary_reply_eager_revoke)',
     'cfg(inf_canary_reply_flush_keeps_holds)',
     'cfg(inf_canary_reply_lie)',
