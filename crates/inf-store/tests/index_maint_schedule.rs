@@ -27,10 +27,12 @@
 //!
 //! It runs at the lowered limits: B 1,024, the entry cap 1,024, the
 //! key-bytes cap 8,192, so T is 512, and the match cap 1,024; a document is
-//! two arrays of `0`s and `null`s of 40 to 1,200 tape bytes, so one index or
-//! three straddle T, B and the caps. The judge charges each state by its own
-//! arithmetic (`cost`, pinned to the evaluator by
-//! `the_judge_charges_as_the_evaluator`) and sums every index a half
+//! two arrays of `0`s and `null`s and one of strings of 9 to 64 bytes, of 40
+//! to 1,200 tape bytes, so one index or three straddle T, B and the caps, and
+//! an `i64` index and a string one measured together can pass the key-bytes
+//! cap alone, which 8-byte keys never do before the entry cap. The judge
+//! charges each state by its own arithmetic (`cost`, pinned to the evaluator
+//! by `the_judge_charges_as_the_evaluator`) and sums every index a half
 //! measures: a write is refused exactly where the converged indexes cannot
 //! hold the key's new state together, or the converged and the building one
 //! its old state, or a closed index stands in the store. A new state the
@@ -75,11 +77,19 @@ const MATCHES_MAX: u64 = 1_024;
 /// An encoded `i64` key's bytes.
 const I64_KEY_BYTES: u64 = 8;
 /// A document's tape bytes past its arrays' elements: the 8-byte header,
-/// the object's and the two arrays' 4-byte heads, two one-byte keys of 2.
-const DOC_TAPE_BYTES_FIXED: u64 = 24;
+/// the object's and the three arrays' 4-byte heads, three one-byte keys of 2.
+const DOC_TAPE_BYTES_FIXED: u64 = 30;
 /// The elements of a document: 40 to 1,200 tape bytes.
-const ELEMENTS_MIN: u16 = 16;
-const ELEMENTS_MAX: u16 = 1_176;
+const ELEMENTS_MIN: u16 = 10;
+const ELEMENTS_MAX: u16 = 1_170;
+/// A string element's length: an encoded key of 10 to 65 bytes, past the
+/// 8 bytes of an `i64` one.
+const STR_LEN_MIN: u8 = 9;
+const STR_LEN_MAX: u8 = 64;
+/// The charges a document shaped to pass the key-bytes cap alone leaves for
+/// its `0`s and strings under an index on `a` and one on `s`: B less the two
+/// key searches, of 1 and 3.
+const KEY_SUM_CHARGES: u16 = 1_020;
 const LIVE_MAX: usize = 3;
 const MOVES_MAX: usize = 200;
 /// The CI count: every index state judged over 20,000 schedules.
@@ -92,6 +102,7 @@ const REST_TICKS: usize = 64;
 enum Path {
     A,
     B,
+    S,
 }
 
 impl Path {
@@ -99,6 +110,14 @@ impl Path {
         match self {
             Path::A => "$.a[*]",
             Path::B => "$.b[*]",
+            Path::S => "$.s[*]",
+        }
+    }
+
+    fn key_type(self) -> IndexKeyType {
+        match self {
+            Path::A | Path::B => IndexKeyType::I64,
+            Path::S => IndexKeyType::Utf8,
         }
     }
 }
@@ -124,15 +143,44 @@ impl Arr {
     }
 }
 
+/// `count` strings of `len` `x`s: each an entry of a string index of
+/// `len + 1` key bytes (the bytes and a terminator).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct Strs {
+    count: u8,
+    len: u8,
+}
+
+impl Strs {
+    const NONE: Strs = Strs { count: 0, len: STR_LEN_MIN };
+
+    fn text(self) -> String {
+        "x".repeat(usize::from(self.len))
+    }
+
+    fn json(self) -> String {
+        let one = format!(r#""{}""#, self.text());
+        format!("[{}]", vec![one; usize::from(self.count)].join(","))
+    }
+
+    /// A string's tape bytes: a 1-byte header to 31 bytes, 2 to 255, then
+    /// its bytes.
+    fn tape_bytes(self) -> u64 {
+        let header = if self.len <= 31 { 1 } else { 2 };
+        u64::from(self.count) * (header + u64::from(self.len))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Value {
-    Doc { a: Arr, b: Arr },
+    Doc { a: Arr, b: Arr, s: Strs },
     Str,
 }
 
 /// What one index's evaluation of a state takes, by the evaluator's charge
 /// rule (ADR-0217 D6): the root's key search passes one entry a key up to
-/// its own, then one charge an element; each `0` one entry of 8 key bytes.
+/// its own, then one charge an element; each `0` one entry of 8 key bytes;
+/// a string's key one charge more a 64-byte block of its text.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 struct Cost {
     charges: u64,
@@ -155,6 +203,12 @@ impl Value {
             (Value::Str, _) => return Cost::default(),
             (Value::Doc { a, .. }, Path::A) => (1, *a),
             (Value::Doc { b, .. }, Path::B) => (2, *b),
+            (Value::Doc { s, .. }, Path::S) => {
+                let count = u64::from(s.count);
+                let key_bytes = count * (u64::from(s.len) + 1);
+                let charges = 3 + count + self.text_charges(path);
+                return Cost { charges, matches: count, entries: count, key_bytes };
+            }
         };
         let entries = u64::from(arr.zeros);
         Cost {
@@ -165,42 +219,88 @@ impl Value {
         }
     }
 
-    /// Whether `paths`, measured in order on the half's one meter, hold the
-    /// state together: no match cap passed, the summed charges at most B in
-    /// the insert half, the summed entries and key bytes at most the caps.
-    fn fits(&self, half: Half, paths: impl IntoIterator<Item = Path>) -> bool {
+    /// What encoding `path`'s strings into keys charges past `eval`: one
+    /// charge a 64-byte block of a string's text (ADR-0217 D8).
+    fn text_charges(&self, path: Path) -> u64 {
+        match (self, path) {
+            (Value::Doc { s, .. }, Path::S) => u64::from(s.count) * u64::from(s.len).div_ceil(64),
+            (Value::Doc { .. } | Value::Str, _) => 0,
+        }
+    }
+
+    /// What `paths`, measured in order on the half's one meter, take of the
+    /// state together; `None` where one passes the match cap.
+    fn summed(&self, paths: impl IntoIterator<Item = Path>) -> Option<Cost> {
         let mut sum = Cost::default();
         for path in paths {
             let cost = self.cost(path);
             if cost.matches > MATCHES_MAX {
-                return false;
+                return None;
             }
             sum.charges += cost.charges;
             sum.entries += cost.entries;
             sum.key_bytes += cost.key_bytes;
         }
+        Some(sum)
+    }
+
+    /// Whether the sum is within B in the insert half and the entry cap.
+    fn under_meter_and_entries(half: Half, sum: Cost) -> bool {
         let meter = half == Half::Removal || sum.charges <= LIMITS.insert_entries_max;
-        let entries = sum.entries <= LIMITS.entries_max as u64;
-        meter && entries && sum.key_bytes <= LIMITS.key_bytes_max as u64
+        meter && sum.entries <= LIMITS.entries_max as u64
+    }
+
+    /// Whether `paths` hold the state together: no match cap passed, the
+    /// summed charges at most B in the insert half, the summed entries and
+    /// key bytes at most the caps.
+    fn fits(&self, half: Half, paths: impl IntoIterator<Item = Path>) -> bool {
+        self.summed(paths).is_some_and(|sum| {
+            Value::under_meter_and_entries(half, sum)
+                && sum.key_bytes <= LIMITS.key_bytes_max as u64
+        })
+    }
+
+    /// Whether the key-bytes cap alone stops `paths` on the state: whatever
+    /// their order, the stop is `KeySum`.
+    fn key_sum_alone(&self, half: Half, paths: impl IntoIterator<Item = Path>) -> bool {
+        self.summed(paths).is_some_and(|sum| {
+            Value::under_meter_and_entries(half, sum) && sum.key_bytes > LIMITS.key_bytes_max as u64
+        })
     }
 
     fn tape_bytes(&self) -> u64 {
         match self {
-            Value::Doc { a, b } => DOC_TAPE_BYTES_FIXED + a.len() + b.len(),
+            Value::Doc { a, b, s } => DOC_TAPE_BYTES_FIXED + a.len() + b.len() + s.tape_bytes(),
             Value::Str => 0,
         }
     }
 
-    /// The `0` entry's presence under `path`, or `None` where `path` alone
-    /// cannot hold the state.
-    fn entry(&self, path: Path) -> Option<bool> {
-        self.fits(Half::Insert, [path]).then(|| self.cost(path).entries > 0)
+    /// The encoded key every entry under `path` has: `None` where `path`
+    /// alone cannot hold the state, `Some(None)` where it yields no entry.
+    fn entry_key(&self, path: Path) -> Option<Option<Vec<u8>>> {
+        if !self.fits(Half::Insert, [path]) {
+            return None;
+        }
+        if self.cost(path).entries == 0 {
+            return Some(None);
+        }
+        let mut buf = IndexKeyBuf::new();
+        let encoded = match self {
+            Value::Doc { s, .. } if path == Path::S => {
+                index_key_encode(IndexKeyType::Utf8, IndexScalar::Utf8(&s.text()), &mut buf)
+            }
+            Value::Doc { .. } | Value::Str => {
+                index_key_encode(IndexKeyType::I64, IndexScalar::I64(0), &mut buf)
+            }
+        };
+        encoded.expect("a key the type takes");
+        Some(Some(buf.as_bytes().to_vec()))
     }
 }
 
 #[derive(Clone, Debug)]
 enum Move {
-    Set { store: usize, key: u8, a: Arr, b: Arr },
+    Set { store: usize, key: u8, a: Arr, b: Arr, s: Strs },
     Del { store: usize, key: u8 },
     Str { store: usize, key: u8 },
     Create { store: usize, path: Path },
@@ -213,24 +313,46 @@ enum Move {
     Flush,
 }
 
-/// A document of 40 to 1,200 tape bytes, most of them small: its elements,
-/// the share of them in `a`, and the share of each array's that are `0`s.
-fn arb_doc() -> impl Strategy<Value = (Arr, Arr)> {
+/// A document of 40 to 1,200 tape bytes, most of them small: its strings,
+/// its elements less the strings' bytes, the share of them in `a`, and the
+/// share of each array's that are `0`s. One in eleven is shaped to pass the
+/// key-bytes cap alone under an index on `a` and one on `s`.
+fn arb_doc() -> impl Strategy<Value = (Arr, Arr, Strs)> {
     let elements = prop_oneof![
         7 => ELEMENTS_MIN..=64,
         2 => 128u16..=600,
         1 => 600u16..=ELEMENTS_MAX,
     ];
+    let strs = prop_oneof![
+        3 => Just(Strs::NONE),
+        1 => (1u8..=3, STR_LEN_MIN..=STR_LEN_MAX).prop_map(|(count, len)| Strs { count, len }),
+    ];
     let share = || 0u32..=100;
-    (elements, share(), share(), share()).prop_map(|(elements, in_a, a_zeros, b_zeros)| {
-        let split = |n: u16, percent: u32| {
-            let part = u16::try_from(u32::from(n) * percent / 100).expect("at most n");
-            (part, n - part)
-        };
-        let (a, b) = split(elements, in_a);
-        let ((a_zeros, a_nulls), (b_zeros, b_nulls)) = (split(a, a_zeros), split(b, b_zeros));
-        (Arr { zeros: a_zeros, nulls: a_nulls }, Arr { zeros: b_zeros, nulls: b_nulls })
-    })
+    let spread = (elements, strs, share(), share(), share()).prop_map(
+        |(elements, s, in_a, a_zeros, b_zeros)| {
+            let room = ELEMENTS_MAX - u16::try_from(s.tape_bytes()).expect("at most 198 B");
+            let elements = elements.min(room);
+            let split = |n: u16, percent: u32| {
+                let part = u16::try_from(u32::from(n) * percent / 100).expect("at most n");
+                (part, n - part)
+            };
+            let (a, b) = split(elements, in_a);
+            let ((a_zeros, a_nulls), (b_zeros, b_nulls)) = (split(a, a_zeros), split(b, b_zeros));
+            let (a, b) =
+                (Arr { zeros: a_zeros, nulls: a_nulls }, Arr { zeros: b_zeros, nulls: b_nulls });
+            (a, b, s)
+        },
+    );
+    // As many `0`s as B leaves past the strings, less a few: 8 key bytes a
+    // `0` and more a string, so the two indexes pass the key-bytes cap
+    // within B and the entry cap where the strings are long enough.
+    let key_sum = (1u8..=2, STR_LEN_MIN..=STR_LEN_MAX, 0u16..=8).prop_map(|(count, len, less)| {
+        let s = Strs { count, len };
+        let strings = u16::from(count) * (1 + u16::from(len).div_ceil(64));
+        let a = Arr { zeros: KEY_SUM_CHARGES - strings - less, nulls: 0 };
+        (a, Arr { zeros: 0, nulls: 0 }, s)
+    });
+    prop_oneof![10 => spread, 1 => key_sum]
 }
 
 fn arb_move() -> impl Strategy<Value = Move> {
@@ -238,10 +360,10 @@ fn arb_move() -> impl Strategy<Value = Move> {
     let key = 0..KEYS;
     prop_oneof![
         8 => (store.clone(), key.clone(), arb_doc())
-            .prop_map(|(store, key, (a, b))| Move::Set { store, key, a, b }),
+            .prop_map(|(store, key, (a, b, s))| Move::Set { store, key, a, b, s }),
         2 => (store.clone(), key.clone()).prop_map(|(store, key)| Move::Del { store, key }),
         1 => (store.clone(), key.clone()).prop_map(|(store, key)| Move::Str { store, key }),
-        3 => (store.clone(), prop_oneof![Just(Path::A), Just(Path::B)])
+        3 => (store.clone(), prop_oneof![Just(Path::A), Just(Path::B), Just(Path::S)])
             .prop_map(|(store, path)| Move::Create { store, path }),
         1 => any::<usize>().prop_map(|pick| Move::Drop { pick }),
         3 => any::<usize>().prop_map(|pick| Move::Rebuild { pick }),
@@ -296,6 +418,8 @@ struct Engaged {
     count_owed: u64,
     /// Writes whose insert half measured n indexes over b bytes, n × b > T.
     past_t: u64,
+    /// Refusals and parks that the key-bytes cap alone owes: `KeySum`.
+    key_sum: u64,
     /// Refusals and parks that every index alone holds: the sum stopped.
     summed_stop: u64,
 }
@@ -317,8 +441,8 @@ fn key_bytes(key: u8) -> Vec<u8> {
     format!("k{key}").into_bytes()
 }
 
-fn json(a: Arr, b: Arr) -> String {
-    format!(r#"{{"a":{},"b":{}}}"#, a.json(), b.json())
+fn json(a: Arr, b: Arr, s: Strs) -> String {
+    format!(r#"{{"a":{},"b":{},"s":{}}}"#, a.json(), b.json(), s.json())
 }
 
 fn is_holder(phase: Option<AttachState>) -> bool {
@@ -349,8 +473,8 @@ fn bracketed(ks: &mut Keyspace, store: usize, key: &[u8], value: Option<&Value>)
     };
     let target = ks.db_mut(store);
     let applied = match value {
-        Some(Value::Doc { a, b }) => {
-            let idoc = JsonParser::new().parse(json(*a, *b).as_bytes()).expect("a document");
+        Some(Value::Doc { a, b, s }) => {
+            let idoc = JsonParser::new().parse(json(*a, *b, *s).as_bytes()).expect("a document");
             let doc = CanonicalDoc::validate(&idoc).expect("canonical");
             target.json_set(key, &doc, Default::default(), NOW).is_ok()
         }
@@ -383,13 +507,11 @@ impl Judge {
     /// document of the store passes what it alone can hold.
     fn expected(&self, store: usize, path: Path) -> Option<BTreeSet<(Vec<u8>, u64)>> {
         let hasher = KeyHasher::default();
-        let mut zero = IndexKeyBuf::new();
-        index_key_encode(IndexKeyType::I64, IndexScalar::I64(0), &mut zero).expect("i64");
         let mut out = BTreeSet::new();
         for (&key, value) in &self.docs[store] {
-            if value.entry(path)? {
+            if let Some(entry) = value.entry_key(path)? {
                 let pk = PkRef::from_key_hash(hasher.hash(&key_bytes(key))).to_raw();
-                out.insert((zero.as_bytes().to_vec(), pk));
+                out.insert((entry, pk));
             }
         }
         Some(out)
@@ -419,6 +541,17 @@ impl Judge {
         closed || old_unfit || new.is_some_and(|new| !new.fits(Half::Insert, holders))
     }
 
+    /// Whether the key-bytes cap alone owes a write's refusal: of the old
+    /// state under the converged and the building index, or of the new under
+    /// the converged.
+    fn key_sum_owed(&self, before: &Phases, store: usize, key: u8, new: Option<&Value>) -> bool {
+        let measured = self.paths(before, store, |phase| is_holder(phase) || is_building(phase));
+        let old = self.docs[store].get(&key);
+        let holders = self.paths(before, store, is_holder);
+        old.is_some_and(|old| old.key_sum_alone(Half::Removal, measured))
+            || new.is_some_and(|new| new.key_sum_alone(Half::Insert, holders))
+    }
+
     /// Whether every index the write measures holds each state alone, so a
     /// stop of it is the sum's.
     fn each_alone(&self, before: &Phases, store: usize, key: u8, new: Option<&Value>) -> bool {
@@ -443,8 +576,8 @@ impl Judge {
     fn step(&mut self, ks: &mut Keyspace, mv: &Move, engaged: &mut Engaged) -> TestCaseResult {
         let before = self.phases(ks);
         match *mv {
-            Move::Set { store, key, a, b } => {
-                let value = Value::Doc { a, b };
+            Move::Set { store, key, a, b, s } => {
+                let value = Value::Doc { a, b, s };
                 self.write(ks, &before, store, key, Some(value), engaged)?;
             }
             Move::Str { store, key } => {
@@ -486,6 +619,7 @@ impl Judge {
     ) -> TestCaseResult {
         let owed = self.refusal_owed(before, store, key, value.as_ref());
         let alone = self.each_alone(before, store, key, value.as_ref());
+        let key_sum = self.key_sum_owed(before, store, key, value.as_ref());
         // `JSON.SET` over a string is `WRONGTYPE`: nothing changes.
         let wrongtype = matches!(value, Some(Value::Doc { .. }))
             && self.docs[store].get(&key) == Some(&Value::Str);
@@ -497,6 +631,7 @@ impl Judge {
         if !bracketed(ks, store, &key_bytes(key), value.as_ref()) {
             prop_assert!(owed || wrongtype, "a write refused that every measured index holds");
             engaged.summed_stop += u64::from(owed && alone);
+            engaged.key_sum += u64::from(owed && key_sum);
             return Ok(());
         }
         prop_assert!(!wrongtype, "`JSON.SET` over a string applied");
@@ -517,6 +652,10 @@ impl Judge {
             prop_assert_eq!(after[&id], parked, "index {} noted at the admit", id);
             engaged.noted_parks += 1;
             engaged.summed_stop += u64::from(alone);
+            let building = self.indexes.iter().find(|ix| ix.id == id).map(|ix| ix.path);
+            let together = self.paths(before, store, is_holder).into_iter().chain(building);
+            let new = self.docs[store].get(&key).expect("the noted write applied");
+            engaged.key_sum += u64::from(new.key_sum_alone(Half::Insert, together));
             let ix = self.indexes.iter_mut().find(|ix| ix.id == id).expect("live");
             (ix.stopped, ix.kept) =
                 (Some(Stopped::Parked(ParkedBy::Stop(StopCause::OwnMeasure))), false);
@@ -538,7 +677,7 @@ impl Judge {
             ns: ns(store),
             name: format!("idx-{id}").into_bytes(),
             program: compile(path.source().as_bytes()).expect("a path").as_bytes().to_vec(),
-            key_type: IndexKeyType::I64,
+            key_type: path.key_type(),
             state: IndexState::Declared,
         })
         .expect("declare");
@@ -886,6 +1025,7 @@ fn a_schedule_keeps_every_index_state_judged() {
         ("count_owed", engaged.count_owed),
         ("past_t", engaged.past_t),
         ("summed_stop", engaged.summed_stop),
+        ("key_sum", engaged.key_sum),
     ];
     for (name, count) in floors {
         assert!(count > 0, "VACUOUS: {name} never reached ({engaged:?})");
@@ -898,15 +1038,27 @@ fn a_schedule_keeps_every_index_state_judged() {
 /// wrong, not the engine.
 #[test]
 fn the_judge_charges_as_the_evaluator() {
-    let shapes = [(0, 0, 0, 0), (1, 0, 0, 1), (3, 2, 5, 7), (600, 0, 0, 552), (0, 1_176, 0, 0)];
-    for (a_zeros, a_nulls, b_zeros, b_nulls) in shapes {
+    let shapes = [
+        (0, 0, 0, 0, Strs::NONE),
+        (1, 0, 0, 1, Strs { count: 1, len: STR_LEN_MIN }),
+        (3, 2, 5, 7, Strs { count: 2, len: 31 }),
+        (600, 0, 0, 552, Strs { count: 3, len: 32 }),
+        (0, 1_170, 0, 0, Strs::NONE),
+        (1_016, 0, 0, 0, Strs { count: 2, len: STR_LEN_MAX }),
+    ];
+    for (a_zeros, a_nulls, b_zeros, b_nulls, s) in shapes {
         let a = Arr { zeros: a_zeros, nulls: a_nulls };
         let b = Arr { zeros: b_zeros, nulls: b_nulls };
-        let value = Value::Doc { a, b };
-        let idoc = JsonParser::new().parse(json(a, b).as_bytes()).expect("a document");
+        let value = Value::Doc { a, b, s };
+        let idoc = JsonParser::new().parse(json(a, b, s).as_bytes()).expect("a document");
         assert_eq!(idoc.len() as u64, value.tape_bytes(), "{value:?}'s tape bytes");
         let doc = CanonicalDoc::validate(&idoc).expect("canonical");
-        for path in [Path::A, Path::B] {
+        let mut text = IndexKeyBuf::new();
+        index_key_encode(IndexKeyType::Utf8, IndexScalar::Utf8(&s.text()), &mut text)
+            .expect("a key");
+        let s_bytes = u64::from(s.count) * text.as_bytes().len() as u64;
+        assert_eq!(value.cost(Path::S).key_bytes, s_bytes, "{s:?}'s key bytes");
+        for path in [Path::A, Path::B, Path::S] {
             let program = compile(path.source().as_bytes()).expect("a path");
             let cost = value.cost(path);
             #[allow(clippy::disallowed_methods, reason = "meter: the judge's, read against eval's")]
@@ -915,7 +1067,8 @@ fn the_judge_charges_as_the_evaluator() {
             let unbounded = EvalLimits { max_matches: u32::MAX };
             let evaluation =
                 eval(&program, doc.tape().root(), &unbounded, &mut meter).expect("under 2²²");
-            assert_eq!(left - meter.left(), cost.charges, "{value:?} under {path:?}: charges");
+            let charges = cost.charges - value.text_charges(path);
+            assert_eq!(left - meter.left(), charges, "{value:?} under {path:?}: charges");
             assert_eq!(evaluation.values().len() as u64, cost.matches, "{value:?}: matches");
             if cost.matches > 0 {
                 let max_matches = u32::try_from(cost.matches - 1).expect("small");
