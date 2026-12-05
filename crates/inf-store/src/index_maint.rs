@@ -257,7 +257,7 @@ mod imp {
 
     /// The counters with the window's gauge read now.
     fn counters_now(entry: &AttachedIndex) -> IdxCounters {
-        IdxCounters { lost_rebuilding: u64::from(entry.lost_rebuild), ..entry.counters }
+        IdxCounters { lost_rebuilding: u64::from(entry.lost_rebuild()), ..*entry.counters() }
     }
 
     /// Whether a bracket that meets this closed index waits on a walk that
@@ -1151,7 +1151,7 @@ mod imp {
             core::iter::from_fn(move || {
                 let ord = (mask != 0).then(|| mask.trailing_zeros() as usize)?;
                 mask &= mask - 1;
-                self.table.entries().nth(ord).map(|e| e.id)
+                self.table.entries().nth(ord).map(|e| e.id())
             })
         }
 
@@ -1241,7 +1241,7 @@ mod imp {
 
         /// The rebuild a lost bracket asked for `id`.
         pub(crate) fn rebuild_request(&self, id: IndexId) -> Option<RebuildRequest> {
-            self.table.entry(id).map(|e| e.rebuild)
+            self.table.entry(id).map(|e| e.rebuild())
         }
 
         /// Settles each request a loss left owed, by the catalog's state at
@@ -1249,7 +1249,7 @@ mod imp {
         /// the node-wide rebuild; any other asks nothing, since a walk in
         /// flight parks at the loss, and `rebuild` takes only `Ready`.
         pub(crate) fn settle_rebuild_requests(&mut self, catalog_ready: impl Fn(IndexId) -> bool) {
-            if self.table.lost == 0 {
+            if self.table.lost() == 0 {
                 return;
             }
             self.table.settle_requests(catalog_ready);
@@ -1288,7 +1288,7 @@ mod imp {
         /// Unit tests: every index vetoed, as a replay's discard leaves it.
         #[cfg(test)]
         pub(crate) fn veto_all_for_test(&mut self) {
-            let ids: Vec<IndexId> = self.table.entries().map(|e| e.id).collect();
+            let ids: Vec<IndexId> = self.table.entries().map(|e| e.id()).collect();
             for id in ids {
                 if self.table.state(id) == Some(AttachState::Queued) {
                     self.table.mark_loaded(id);
@@ -1344,7 +1344,7 @@ mod imp {
 
         pub(crate) fn counters_fold(&self) -> IdxCounters {
             let mut total = self.store_counters;
-            total.attach_defects += self.table.defects;
+            total.attach_defects += self.table.defects();
             for entry in self.table.entries() {
                 total.absorb(&counters_now(entry));
             }
@@ -1419,12 +1419,12 @@ mod imp {
         /// one that meets none opens as usual. A stopped index among those it
         /// meets makes the refusal stopped: retrying waits on it too.
         fn window(&mut self, pruned: Option<&PathMutation>) -> Result<(), IdxMaintRefusal> {
-            if self.table.lost == 0 {
+            if self.table.lost() == 0 {
                 return Ok(());
             }
             let mut refusal = None;
             for (ord, entry) in self.table.entries().enumerate() {
-                if self.table.lost & (1 << ord) == 0 {
+                if self.table.lost() & (1 << ord) == 0 {
                     continue;
                 }
                 // The plant: the window refuses the whole store.

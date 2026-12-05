@@ -118,24 +118,42 @@ pub(crate) enum WalkEnd {
 /// One attached index: the maintenance-facing copy of its registry entry
 /// (ADR-0139 D1) and this store's tree for it.
 pub(crate) struct AttachedIndex {
-    pub(crate) id: IndexId,
-    pub(crate) generation: u64,
+    id: IndexId,
+    /// Moved by a `REBUILD`'s requeue alone (ADR-0216 D5).
+    generation: u64,
     key_type: IndexKeyType,
     program: PathProgram,
     tree: MarkedTree,
     state: AttachState,
     kept: Kept,
     /// Closed by a lost bracket (ADR-0139 A1.1): cleared only where a walk
-    /// begun after the loss ends. Volatile.
-    pub(crate) lost_rebuild: bool,
+    /// begun after the loss ends, with the table's `lost` bit. Volatile.
+    lost_rebuild: bool,
     /// The rebuild the loss asks for; the rebuild's apply clears it.
-    pub(crate) rebuild: RebuildRequest,
-    pub(crate) counters: IdxCounters,
+    rebuild: RebuildRequest,
+    counters: IdxCounters,
 }
 
 impl AttachedIndex {
+    pub(crate) fn id(&self) -> IndexId {
+        self.id
+    }
+
     pub(crate) fn state(&self) -> AttachState {
         self.state
+    }
+
+    /// Whether a lost bracket closed it and no walk since has ended.
+    pub(crate) fn lost_rebuild(&self) -> bool {
+        self.lost_rebuild
+    }
+
+    pub(crate) fn rebuild(&self) -> RebuildRequest {
+        self.rebuild
+    }
+
+    pub(crate) fn counters(&self) -> &IdxCounters {
+        &self.counters
     }
 
     pub(crate) fn key_type(&self) -> IndexKeyType {
@@ -160,19 +178,29 @@ pub(crate) struct AttachTable {
     /// Which trees a trim can free something of; made with the first.
     marks: Option<Rc<StoreMarks>>,
     /// Bit `ord` set ⇔ `entries[ord].lost_rebuild`, derived.
-    pub(crate) lost: u64,
+    lost: u64,
     /// Walks parked here since the tick last took the count.
     parked: u32,
     /// The last walk token minted: at most 64 walks begin a tick, so a
     /// `u64` is never exhausted; at its end it saturates, never reaching 0.
     walks: u64,
     /// Calls on a state their edge does not leave (release builds).
-    pub(crate) defects: u64,
+    defects: u64,
 }
 
 impl AttachTable {
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// The closed indexes' ordinals: bit `ord` ⇔ a lost bracket closed it.
+    pub(crate) fn lost(&self) -> u64 {
+        self.lost
+    }
+
+    /// The calls on a state their edge does not leave (`idx_attach_defects`).
+    pub(crate) fn defects(&self) -> u64 {
+        self.defects
     }
 
     fn find(&self, id: IndexId) -> Option<usize> {
@@ -192,7 +220,7 @@ impl AttachTable {
         self.find(id).map(|at| &self.entries[at])
     }
 
-    pub(crate) fn entry_mut(&mut self, id: IndexId) -> Option<&mut AttachedIndex> {
+    fn entry_mut(&mut self, id: IndexId) -> Option<&mut AttachedIndex> {
         self.entries.iter_mut().find(|e| e.id == id)
     }
 
