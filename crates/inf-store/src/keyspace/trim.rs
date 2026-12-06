@@ -240,6 +240,7 @@ impl Keyspace {
 #[cfg(all(test, feature = "doc"))]
 mod tests {
     use super::*;
+    use crate::death::DeathRun;
     use crate::index_key::IndexKeyType;
     use crate::limits::{
         IDX_TRIM_ALLOCATIONS_PER_TICK_MAX, IDX_TRIM_ALLOCATIONS_PER_WRITE_MAX,
@@ -341,7 +342,12 @@ mod tests {
 
     /// A tick's eviction pass alone.
     fn evict_tick(ks: &mut Keyspace, max_evictions: u32) -> EvictStats {
-        ks.evict_tick(NOW, EvictBudget { max_evictions }, &mut TrimAllowance::tick())
+        ks.evict_tick(
+            NOW,
+            EvictBudget { max_evictions },
+            &mut TrimAllowance::tick(),
+            &mut DeathRun::new(),
+        )
     }
 
     /// Ticks while a store is marked; each frees something.
@@ -388,7 +394,7 @@ mod tests {
                 }
             }),
             ("a boot veto's discharge", |ks| {
-                ks.db_mut(0).idx.degrade_all_live();
+                ks.db_mut(0).idx.veto_all_for_test();
                 for id in [1, 2] {
                     assert!(ks.idx_sidecar_discharge_veto(NsId(0), IndexId(id)), "it was set");
                 }
@@ -710,7 +716,12 @@ mod tests {
             let (was, held) = (ks.idx_backing().trim_allocations, keys(&ks));
             let mut left = TrimAllowance::tick();
             let trimmed = ks.idx_trim_tick([0, 5, u32::MAX][ticks % 3], &mut left);
-            let pass = ks.evict_tick(NOW, EvictBudget { max_evictions: 4096 }, &mut left);
+            let pass = ks.evict_tick(
+                NOW,
+                EvictBudget { max_evictions: 4096 },
+                &mut left,
+                &mut DeathRun::new(),
+            );
             let freed = ks.idx_backing().trim_allocations - was;
             assert_eq!(freed, u64::from(trimmed) + pass.spares_freed);
             assert!(freed <= u64::from(IDX_TRIM_ALLOCATIONS_PER_TICK_MAX), "a tick freed {freed}");
@@ -747,9 +758,16 @@ mod tests {
             for left in [0, 1, 4, 5, 7] {
                 let spares = &mut TrimAllowance { left };
                 let pass = if of_namespace {
-                    ks.evict_ns_toward(0, 1, INLINE_MAX_EVICTIONS, spares, NOW)
+                    ks.evict_ns_toward(
+                        0,
+                        1,
+                        INLINE_MAX_EVICTIONS,
+                        spares,
+                        NOW,
+                        &mut DeathRun::new(),
+                    )
                 } else {
-                    ks.evict_toward(1, INLINE_MAX_EVICTIONS, spares, NOW)
+                    ks.evict_toward(1, INLINE_MAX_EVICTIONS, spares, NOW, &mut DeathRun::new())
                 };
                 assert!(pass.spares_freed <= u64::from(left), "{} of {left}", pass.spares_freed);
                 assert!(left < 5 || pass.spares_freed > 0, "an allowance of {left} freed nothing");

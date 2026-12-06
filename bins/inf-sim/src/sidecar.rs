@@ -560,7 +560,7 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     // ---- cut 3: a veto raised by the tail outranks the load (F-L07-04) --
     // Checkpoint under quiet, publish, a tail of mutations, then a trip
     // planted in the reboot's `CatchUp` tail (`idx_apply_trip`, the
-    // ADR-0076 D5 post-half backstop — fires once, in the first replayed
+    // ADR-0139 D5 post-half backstop — fires once, in the first replayed
     // bracket of whichever cell gets there first). The tripped cell must
     // commit its loaded trees as rebuilds and re-earn ready through S05
     // (ADR-0078 A1); a cell reporting ready over a vetoed tree is the

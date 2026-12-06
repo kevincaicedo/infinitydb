@@ -27,7 +27,9 @@
 //! with a deadline scheduled (I7) and the sweep goes idle.
 
 use crate::store::SweepState;
-use crate::wheel::{Due, ExpiryBudget, FireNext, Placement, TickStats, TtlWheel, WheelNodesMax};
+use crate::wheel::{
+    Due, ExpiryBudget, FireNext, Fired, Placement, TickStats, TtlWheel, WheelNodesMax,
+};
 
 /// The removal question's answer about the rest of a key hash's group
 /// (ADR-0139 D9's enumeration; ADR-0008 A1 rule 4).
@@ -73,6 +75,9 @@ pub(crate) struct Fire {
     pub reaped: u32,
     pub next: FireNext,
     pub least_deadline_ms: Option<u64>,
+    /// The tick's run of deaths is spent: this fire is the slice's last
+    /// (ADR-0223 D15).
+    pub last: bool,
 }
 
 /// Where a sweep pass stands.
@@ -323,7 +328,7 @@ impl ExpirySchedule {
                 "a node fired after its group's least deadline + 1 (I4)"
             );
             reaped += u64::from(answer.reaped);
-            answer.next
+            Fired { next: answer.next, last: answer.last }
         });
         self.ttl_live -= reaped;
         for _ in 0..stats.owed {
@@ -482,6 +487,7 @@ mod tests {
             reaped: 0,
             next: FireNext::Release,
             least_deadline_ms: Some(least_deadline_ms),
+            last: false,
         }
     }
 

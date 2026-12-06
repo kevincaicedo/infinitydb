@@ -28,13 +28,13 @@ impl Keyspace {
         #[cfg(feature = "doc")]
         let program = spec.program.clone();
         self.indexes.create(spec, false)?;
-        // Attach-block sync point (ADR-0076 D1): a materialized store
+        // Attach-block sync point (ADR-0139 D1): a materialized store
         // gets its tree now; a lazy store installs at materialization.
         #[cfg(feature = "doc")]
         let trees = self.trees.clone();
         #[cfg(feature = "doc")]
         if let Some((store, issuer)) = self.existing_store_and_issuer(attach.3) {
-            store.idx.install(attach.0, attach.1, attach.2, &program, issuer, &trees);
+            store.idx.install((attach.0, attach.1, attach.2), &program, false, issuer, &trees);
         }
         self.refresh_pressure();
         Ok(())
@@ -58,7 +58,7 @@ impl Keyspace {
     }
 
     /// Rebuild on this cell: the catalog transition (generation bump,
-    /// ADR-0216 D2) and the attach tree reset (ADR-0076 D1) together.
+    /// ADR-0216 D2) and the attach tree reset (ADR-0139 D1) together.
     ///
     /// # Errors
     /// `Unknown` / `InvalidTransition` (only `Ready` rebuilds).
@@ -68,7 +68,8 @@ impl Keyspace {
         {
             let ns = self.indexes.get_by_id(id).expect("just rebuilt").ns;
             if let Some((store, issuer)) = self.existing_store_and_issuer(ns) {
-                store.idx.reset_tree(id, new_generation, issuer);
+                let how = crate::index_maint::Requeue::Rebuild(new_generation);
+                store.idx.requeue(id, how, issuer);
             }
         }
         self.refresh_pressure();
@@ -81,15 +82,11 @@ impl Keyspace {
         &self.indexes
     }
 
-    /// Split borrow for the backfill sync's retain pass (M4.5-S05).
-    pub(crate) fn backfill_and_registry_mut(&mut self) -> (&mut Vec<BackfillJob>, &IndexRegistry) {
-        (&mut self.backfill, &self.indexes)
-    }
-
     /// Folds one tick into the cumulative INFO totals (M4.5-S05).
     pub(crate) fn idx_backfill_note_totals(&mut self, stats: &BackfillTickStats) {
         self.backfill_docs_total += stats.docs_scanned;
         self.backfill_inserted_total += stats.entries_inserted;
+        self.backfill_ticks_cut += u64::from(stats.cut);
     }
 
     /// The cumulative walk totals half of [`BackfillInfo`] (M4.5-S05).
@@ -97,6 +94,7 @@ impl Keyspace {
         BackfillInfo {
             docs_scanned_total: self.backfill_docs_total,
             entries_inserted_total: self.backfill_inserted_total,
+            walk_ticks_cut: self.backfill_ticks_cut,
             ..BackfillInfo::default()
         }
     }
@@ -113,7 +111,7 @@ impl Keyspace {
         self.indexes.has_indexes(ns)
     }
 
-    /// The plane's bracket guard (M4.5-S04, ADR-0076 D3): one cheap test
+    /// The plane's bracket guard (M4.5-S04, ADR-0139 D3): one cheap test
     /// per write command — with zero indexes anywhere it is a load of an
     /// empty list's length.
     #[must_use]
@@ -181,12 +179,32 @@ impl Keyspace {
         self.existing_store(ns).and_then(|s| s.idx.rebuild_request(id))
     }
 
-    /// This cell's walk of `(ns, id)` ended: converged, and a lost bracket's
-    /// window closes (ADR-0139 A1.1 step 4).
+    /// `(ns, id)`'s state on this cell (ADR-0223 table 2): the read `LIST`
+    /// renders. `None` until the store materializes or when undeclared.
     #[cfg(feature = "doc")]
-    pub(crate) fn idx_walk_ended(&mut self, ns: NsId, id: IndexId) {
-        if let Some(store) = self.existing_store_mut(ns) {
-            store.idx.walk_ended(id);
+    pub fn idx_phase(&self, ns: NsId, id: IndexId) -> Option<crate::index_maint::AttachState> {
+        self.existing_store(ns).and_then(|s| s.idx.state(id))
+    }
+
+    /// The cell's tick read a stop mark naming `(id, generation)` from cell
+    /// `marker` (ADR-0223 A2 rule 1): this cell's copy parks by it. `false`
+    /// where no copy of that generation is here.
+    #[cfg(feature = "doc")]
+    pub fn idx_park_by_mark(
+        &mut self,
+        (ns, id, generation): (NsId, IndexId, u64),
+        marker: inf_foundation::CellId,
+    ) -> bool {
+        self.existing_store_and_issuer(ns)
+            .is_some_and(|(store, issuer)| store.idx.park_by_mark((id, generation), marker, issuer))
+    }
+
+    /// The cell's restart of a loss (ADR-0216 D5; ADR-0223 A2 rule 9): the
+    /// copy is queued at its generation, its walk waiting for its turn.
+    #[cfg(feature = "doc")]
+    pub fn idx_restart(&mut self, ns: NsId, id: IndexId) {
+        if let Some((store, issuer)) = self.existing_store_and_issuer(ns) {
+            store.idx.requeue(id, crate::index_maint::Requeue::Restart, issuer);
         }
     }
 
@@ -204,10 +222,10 @@ impl Keyspace {
         &mut self,
         ns: NsId,
         keys: &[&[u8]],
-        mutation_path: Option<&inf_doc::PathProgram>,
+        mutation: Option<&crate::PathMutation>,
     ) -> Result<crate::IndexBracket, crate::IdxMaintRefusal> {
         match self.bracket_store_mut(ns) {
-            Some(store) => store.idx_bracket_begin(keys, mutation_path),
+            Some(store) => store.idx_bracket_begin(keys, mutation),
             None => Ok(crate::IndexBracket::unopened()),
         }
     }
@@ -240,7 +258,7 @@ impl Keyspace {
     /// Inserts a pair in `(ns, id)`'s tree: tests and benches grow one with
     /// no document corpus. `None` until the store materializes or when
     /// undeclared.
-    #[cfg(feature = "doc")]
+    #[cfg(all(feature = "doc", any(test, feature = "test-support")))]
     pub fn idx_tree_insert(
         &mut self,
         ns: NsId,
@@ -271,7 +289,7 @@ impl Keyspace {
     pub fn idx_degraded(&self, ns: NsId, id: IndexId) -> Option<bool> {
         #[cfg(feature = "doc")]
         {
-            self.existing_store(ns).and_then(|s| s.idx.is_degraded(id))
+            self.existing_store(ns).and_then(|s| s.idx.is_vetoed(id))
         }
         #[cfg(not(feature = "doc"))]
         {
@@ -303,13 +321,12 @@ impl Keyspace {
         total
     }
 
-    /// Marks this cell's copy of `(ns, id)` converged (S05 flips it when
-    /// the backfill walk completes; the `Strict` found/fresh asserts
-    /// apply only past it).
-    #[cfg(feature = "doc")]
-    pub fn idx_set_converged(&mut self, ns: NsId, id: IndexId, converged: bool) {
+    /// Tests and benches: this cell's copy of `(ns, id)` converges at once,
+    /// its walk skipped (a fixture that writes before any tick).
+    #[cfg(all(feature = "doc", any(test, feature = "test-support")))]
+    pub fn idx_set_converged(&mut self, ns: NsId, id: IndexId) {
         if let Some(store) = self.existing_store_mut(ns) {
-            store.idx.set_converged(id, converged);
+            store.idx.set_converged(id);
         }
     }
 
@@ -394,7 +411,7 @@ impl Keyspace {
         } else {
             self.ns_store_mut(ns)?
         };
-        store.idx.tree_mut(id)
+        store.idx.load_tree(id)
     }
 
     /// The loader's body-class discard: empty the tree, touch nothing
@@ -406,12 +423,28 @@ impl Keyspace {
         }
     }
 
-    /// The loader's commit gate (ADR-0078 A1): a veto raised during the
-    /// tail discharges into the boot-fresh state; `true` iff it was set.
+    /// The loader's commit gate (ADR-0078 A1): a tree the tail vetoed is
+    /// queued again, empty; `true` iff it was vetoed.
     #[cfg(feature = "doc")]
     pub(crate) fn idx_sidecar_discharge_veto(&mut self, ns: NsId, id: IndexId) -> bool {
         self.existing_store_and_issuer(ns)
-            .is_some_and(|(store, issuer)| store.idx.discharge_boot_veto(id, issuer))
+            .is_some_and(|(store, issuer)| store.idx.discharge(id, issuer))
+    }
+
+    /// `finish_load`: a complete stream's tree holds the tail (ADR-0223 D19).
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_mark_loaded(&mut self, ns: NsId, id: IndexId) {
+        if let Some(store) = self.existing_store_mut(ns) {
+            store.idx.mark_loaded(id);
+        }
+    }
+
+    /// `commit_ready`: a loaded tree the tail kept converges.
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_commit_loaded(&mut self, ns: NsId, id: IndexId) {
+        if let Some(store) = self.existing_store_mut(ns) {
+            store.idx.commit_loaded(id);
+        }
     }
 
     /// This boot's sidecar fold (`INFO stats` renders `idx_sidecar_*`).
@@ -426,7 +459,7 @@ impl Keyspace {
         self.sidecar_info = info;
     }
 
-    /// Arms replay-time maintenance on `ns` (ADR-0076 D7): `None` (the
+    /// Arms replay-time maintenance on `ns` (ADR-0139 D7): `None` (the
     /// boot default) means replay does not maintain — the no-sidecar
     /// path rebuilds via S05. S06's sidecar load arms `CatchUp`;
     /// rebuild-through-replay tests arm `Strict`.
@@ -515,7 +548,7 @@ mod tests {
         }),
         ("a sidecar's discard", false, |ks, ns| ks.idx_sidecar_reset(ns, ID)),
         ("a boot veto's discharge", false, |ks, ns| {
-            ks.existing_store_mut(ns).expect("a store").idx.degrade_all_live();
+            ks.existing_store_mut(ns).expect("a store").idx.veto_all_for_test();
             assert!(ks.idx_sidecar_discharge_veto(ns, ID), "the veto was set");
         }),
         ("a catalog seed", false, |ks, _| {

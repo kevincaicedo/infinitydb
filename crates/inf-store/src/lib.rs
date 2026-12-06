@@ -14,6 +14,7 @@
 
 mod address_space;
 mod catalog;
+mod death;
 mod demote;
 mod doc;
 mod evict;
@@ -54,6 +55,7 @@ pub use catalog::{
     CatalogError, IndexBook, IndexCatalog, IndexDeclaration, IndexDelta, IndexPair, IndexRebuild,
     NsCatalog, NsExport, Readiness, ReadinessDelta,
 };
+pub use death::DeathRun;
 pub use demote::{DemoteStats, DemotionConfig, EvictionPressure, MUTABLE_PERMILLE_DEFAULT};
 pub use doc::DocDomain;
 #[cfg(feature = "doc")]
@@ -81,10 +83,14 @@ pub use index_key::{
 };
 #[cfg(feature = "doc")]
 pub use index_maint::IndexBracket;
+#[cfg(feature = "doc")]
+pub use index_maint::{AttachState, ParkedBy, StopCause, WalkToken};
 pub use index_maint::{
     BRACKET_ENTRY_CAP, IDX_MAINT_RULES, IDX_MAINT_RULES_VERSION, IdxCounters, IdxMaintRefusal,
     MaintMode, RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,
 };
+#[cfg(feature = "doc")]
+pub use index_maint::{MaintLimits, PathMutation, WriteClass};
 #[cfg(feature = "doc")]
 pub use index_registry::validate_index_program;
 pub use index_registry::{

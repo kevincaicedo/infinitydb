@@ -799,14 +799,6 @@ const MAX_EXPIRY_FIRES_PER_SLICE: u32 = 4096;
 /// and costs a unit by itself (ADR-0008 A1 rule 6).
 const EXPIRY_WALK_PER_UNIT: u32 = 64;
 
-/// Hard caps on one backfill MAINTAIN tick (M4.5-S05, ADR-0216 D16): the
-/// deficit budget scales the slice, these bound its worst case — the
-/// docs cap keeps one tick well under the 2 ms foreground co-gate at
-/// the measured per-document walk cost.
-#[cfg(feature = "doc")]
-const MAX_BACKFILL_DOCS_PER_TICK: u32 = 1024;
-#[cfg(feature = "doc")]
-const MAX_BACKFILL_STEPS_PER_TICK: u32 = 8192;
 /// SCAN cursor layout (M1-S02): `{cell:16 | per-cell cursor:48}`.
 const SCAN_CELL_SHIFT: u32 = 48;
 const SCAN_LOCAL_MASK: u64 = (1 << SCAN_CELL_SHIFT) - 1;
@@ -2717,7 +2709,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let mut ks = self.shared.store.borrow_mut();
         let mut reaped = 0;
         for _ in 0..inf_store::limits::EXPIRY_DRAIN_SLICES_MAX {
-            let stats = ks.expire_tick(now, ExpiryBudget::UNBOUNDED);
+            // A slice is a tick's: its own run of deaths (ADR-0223 D15).
+            let mut run = ks.death_run();
+            let stats = ks.expire_tick(now, ExpiryBudget::UNBOUNDED, &mut run);
+            ks.death_run_end(run, now);
             reaped += stats.reaped + stats.swept;
             if ks.expiry_settled(now) {
                 break;

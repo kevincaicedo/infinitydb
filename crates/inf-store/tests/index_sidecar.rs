@@ -55,10 +55,10 @@ use inf_log::{
 use inf_store::KeyHasher;
 use inf_store::NoSpill;
 use inf_store::{
-    BackfillBudget, CellStore, FsyncClass, INDEX_KEY_ENCODING_VERSION, IndexId, IndexKeyBuf,
-    IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, NsMode, NsSpec,
-    OrderedCursor, SetOptions, SidecarBootDecision, SidecarLoader, SidecarRebuildReason,
-    StoreConfig, WallAnchor, index_key_encode,
+    AttachState, BackfillBudget, CellStore, FsyncClass, INDEX_KEY_ENCODING_VERSION, IndexId,
+    IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, MaintLimits, NsId,
+    NsMode, NsSpec, OrderedCursor, SetOptions, SidecarBootDecision, SidecarLoader,
+    SidecarRebuildReason, StoreConfig, WallAnchor, index_key_encode,
 };
 
 const NS: NsId = NsId(16);
@@ -383,7 +383,7 @@ fn load_sections(loader: &mut SidecarLoader, ks: &mut Keyspace, fs: &MemFs, path
 }
 
 /// A fresh "rebooted" node: same catalog, phase-A corpus replayed with
-/// maintenance unarmed (the boot default — ADR-0076 D7).
+/// maintenance unarmed (the boot default — ADR-0139 D7).
 fn rebooted(source: &Keyspace, corpus: &[(Vec<u8>, Vec<u8>)], now: Nanos) -> Keyspace {
     rebooted_with(StoreConfig::default(), source, corpus, now)
 }
@@ -1115,6 +1115,10 @@ fn a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready() {
     for &(id, ..) in INDEXES {
         assert_eq!(ks2.idx_degraded(NS, IndexId(id)), Some(true), "replay: the flood vetoed {id}");
     }
+    // A replay's discard is no live refusal (ADR-0223 D19).
+    let counters = ks2.idx_counters_total();
+    let meters = (counters.meter_refused, counters.meter_removal_degraded);
+    assert_eq!(meters, (0, 0), "an idx_meter counter moved in a replay");
     let rows = loader.commit_ready(&mut ks2);
 
     // The commit gate: no index reports Ready over a vetoed tree — the
@@ -1148,6 +1152,19 @@ fn a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready() {
     }
     let info = ks2.idx_sidecar_info();
     assert_eq!((info.loaded, info.rebuilt, info.damaged_sections), (0, 4, 0));
+    // Discharged, each is queued and kept as the boot seeded it (ADR-0223
+    // D18): step 4 counts it, so a state index 4 cannot hold is refused.
+    let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
+    ks2.ns_store_mut(NS).expect("registered").maint_limits_for_test(lowered);
+    let wide = wide_doc();
+    let key = key_of(7);
+    let answer = bracketed(&mut ks2, &[&key], |s| {
+        let doc = CanonicalDoc::validate(&wide).expect("canonical fixture");
+        s.json_set(&key, &doc, Default::default(), now)
+    });
+    let red = "a served index parked by an accepted write, after a tail's discard";
+    assert!(answer.is_err(), "{red}");
+    ks2.ns_store_mut(NS).expect("registered").maint_limits_for_test(MaintLimits::SHIPPED);
 
     // The S05 machine rebuilds from zero and converges to the oracle —
     // the trees serve the post-tail store, the flood long overwritten.
@@ -1161,4 +1178,294 @@ fn a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready() {
             "index {id} diverged from the oracle after the degraded-tail rebuild"
         );
     }
+}
+
+// ---- a replay's loaded trees: holders of the tail, unarmed (ADR-0223 D19) ----
+
+/// A sidecar's tree is cut after the images, so its tail may remove an entry
+/// the tree no longer holds: the loaded tree is the tail's holder with no
+/// strict assert armed, and commits converged and exact. The document `gone`
+/// is in the images and not in the trees (written and deleted between the
+/// two cuts); the tail's `ExpireAt` reaps it.
+#[test]
+fn a_loaded_tree_takes_a_tail_it_already_holds() {
+    let (mut ks1, mut corpus, _rng, mut now) = converged_fixture(40, 0x5108);
+    let gone = b"doc:gone".to_vec();
+    corpus.push((gone.clone(), parse(r#"{"price":1.5,"name":"gone","qty":1,"tags":["g"]}"#)));
+    let (fs, path) = emit_sidecars(&mut ks1, 16, |_| {}, |meta| meta);
+    now.0 += 1_000_000_000;
+
+    let mut ks2 = rebooted(&ks1, &corpus, now);
+    let mut loader = SidecarLoader::default();
+    load_sections(&mut loader, &mut ks2, &fs, &path);
+    loader.finish_load(&mut ks2);
+    for &(id, ..) in INDEXES {
+        let phase = ks2.idx_phase(NS, IndexId(id));
+        assert_eq!(phase, Some(AttachState::Loaded), "index {id} loaded before the tail");
+    }
+    let reap = RecordView::ExpireAt { ns: NS, at_unix_ms: 1, key: &gone };
+    inf_store::drive_record(&mut ks2, &reap, now, ANCHOR, &mut NoSpill, u64::MAX)
+        .expect("tail replay");
+    let store = ks2.ns_store_mut(NS).expect("registered");
+    assert!(store.json_get(&gone, now).expect("read").is_none(), "VACUOUS: the tail reaped it");
+    let rows = loader.commit_ready(&mut ks2);
+    for row in &rows {
+        let loaded = matches!(row.decision, SidecarBootDecision::Loaded { .. });
+        assert!(loaded, "index {} loads: {:?}", row.id.0, row.decision);
+    }
+    for &(id, path_expr, key_type) in INDEXES {
+        assert_eq!(ks2.idx_phase(NS, IndexId(id)), Some(AttachState::Converged));
+        assert_eq!(
+            tree_entries(&ks2, IndexId(id)),
+            oracle_entries(&mut ks2, path_expr, key_type, now),
+            "index {id} diverged from the oracle after its tail"
+        );
+    }
+}
+
+/// A document whose 1,100 tags pass a B of 1,024 for `$.tags[*]` alone.
+fn wide_doc() -> Vec<u8> {
+    let tags = (0..1_100).map(|n| format!(r#""t{n}""#)).collect::<Vec<_>>().join(",");
+    parse(&format!(r#"{{"price":1,"name":"wide","qty":1,"tags":[{tags}]}}"#))
+}
+
+/// A converged node's sidecars, a reboot that loads them, and its loader.
+fn booted(seed: u64) -> (Keyspace, Keyspace, SidecarLoader, Nanos) {
+    booted_with(StoreConfig::default(), seed)
+}
+
+/// `booted`, the reboot under `cfg`.
+fn booted_with(cfg: StoreConfig, seed: u64) -> (Keyspace, Keyspace, SidecarLoader, Nanos) {
+    let (mut ks1, corpus, _rng, mut now) = converged_fixture(40, seed);
+    let (fs, path) = emit_sidecars(&mut ks1, 16, |_| {}, |meta| meta);
+    now.0 += 1_000_000_000;
+    let mut ks2 = rebooted_with(cfg, &ks1, &corpus, now);
+    let mut loader = SidecarLoader::default();
+    load_sections(&mut loader, &mut ks2, &fs, &path);
+    loader.finish_load(&mut ks2);
+    (ks1, ks2, loader, now)
+}
+
+/// Row 18 (ADR-0223 D19): a tail's state meets the ceiling, never the
+/// namespace's B: a document admitted under a higher B, replayed under a
+/// lowered one, keeps every loaded tree, which commits exact.
+#[test]
+fn a_tail_state_past_a_lowered_b_keeps_the_loaded_trees() {
+    let (_, mut ks2, loader, now) = booted(0x5109);
+    let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
+    ks2.ns_store_mut(NS).expect("registered").maint_limits_for_test(lowered);
+    replay_tail(&mut ks2, &[TailOp::Doc(key_of(3), wide_doc())], now);
+    let rows = loader.commit_ready(&mut ks2);
+    for row in &rows {
+        let loaded = matches!(row.decision, SidecarBootDecision::Loaded { .. });
+        assert!(loaded, "a loaded tree discarded by a lowered B: {} {:?}", row.id.0, row.decision);
+    }
+    for &(id, path_expr, key_type) in INDEXES {
+        assert_eq!(ks2.idx_phase(NS, IndexId(id)), Some(AttachState::Converged));
+        let tree = tree_entries(&ks2, IndexId(id));
+        assert_eq!(tree, oracle_entries(&mut ks2, path_expr, key_type, now), "index {id}");
+    }
+}
+
+/// Row 23 (ADR-0223 D19): a replay cannot refuse a record. One tail record,
+/// and no other, whose post-image passes the rebooted node's match cap of four
+/// stops every loaded tree: each is vetoed and rebuilt, and the record applies.
+#[test]
+fn one_refused_tail_record_discards_every_loaded_tree() {
+    let cfg = StoreConfig { doc_max_path_matches: 4, ..StoreConfig::default() };
+    let (_, mut ks2, loader, now) = booted_with(cfg, 0x510B);
+    let key = key_of(1_000);
+    let flood = parse(r#"{"price":1,"name":"flood","qty":1,"tags":["a","b","c","d","e"]}"#);
+    replay_tail(&mut ks2, &[TailOp::Doc(key.clone(), flood)], now);
+    let store = ks2.ns_store_mut(NS).expect("registered");
+    assert!(store.json_get(&key, now).expect("read").is_some(), "the refused record applied");
+    for &(id, ..) in INDEXES {
+        let vetoed = ks2.idx_degraded(NS, IndexId(id)) == Some(true);
+        assert!(vetoed, "a loaded tree kept after a refused record: index {id}");
+    }
+    let rows = loader.commit_ready(&mut ks2);
+    let degraded = SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::Degraded };
+    assert!(rows.iter().all(|row| row.decision == degraded), "each rebuilt: {rows:?}");
+}
+
+/// Row 8 (ADR-0223 D19): a replay's hook moves no `idx_meter_*` counter. A
+/// tail's `ExpireAt` reaps a document whose entries pass a lowered removal
+/// start: the hook's meter is spent, so every loaded tree is discarded, and
+/// `idx_meter_removal_degraded` stays 0.
+#[test]
+fn a_replay_s_spent_hook_counts_no_meter() {
+    let (_, mut ks2, loader, now) = booted(0x510C);
+    let lowered = MaintLimits { removal_entries_max: 1, ..MaintLimits::SHIPPED };
+    ks2.ns_store_mut(NS).expect("registered").maint_limits_for_test(lowered);
+    let key = key_of(3);
+    let reap = RecordView::ExpireAt { ns: NS, at_unix_ms: 1, key: &key };
+    inf_store::drive_record(&mut ks2, &reap, now, ANCHOR, &mut NoSpill, u64::MAX)
+        .expect("tail replay");
+    let counters = ks2.idx_counters_total();
+    let meters = (counters.meter_refused, counters.meter_removal_degraded);
+    assert_eq!(meters, (0, 0), "an idx_meter counter moved in a replay's hook");
+    let store = ks2.ns_store_mut(NS).expect("registered");
+    assert!(store.json_get(&key, now).expect("read").is_none(), "VACUOUS: the tail reaped it");
+    for &(id, ..) in INDEXES {
+        let stopped = ks2.idx_degraded(NS, IndexId(id)) == Some(true);
+        assert!(stopped, "VACUOUS: the spent hook stopped index {id}");
+    }
+    let rows = loader.commit_ready(&mut ks2);
+    let degraded = SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::Degraded };
+    assert!(rows.iter().all(|row| row.decision == degraded), "each rebuilt: {rows:?}");
+}
+
+/// A document of `count` zeros in `$.a`: `$.a[*].z` and `$.a[*].w` charge
+/// each element and yield no entry.
+fn zeros_doc(count: u64) -> Vec<u8> {
+    let mut json = String::from(r#"{"a":[0"#);
+    for _ in 1..count {
+        json.push_str(",0");
+    }
+    json.push_str("]}");
+    parse(&json)
+}
+
+/// What `path` charges on the removal meter for `zeros_doc(count)`.
+fn zeros_charge(ks: &mut Keyspace, path: &str, count: u64, now: Nanos) -> u64 {
+    let store = ks.ns_store_mut(NS).expect("registered");
+    let idoc = zeros_doc(count);
+    let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    store.json_set(b"probe", &doc, Default::default(), now).expect("set");
+    let read = store.json_get(b"probe", now).expect("read").expect("stored");
+    let program = compile(path.as_bytes()).expect("valid path");
+    let mut meter = EntryMeter::new();
+    eval(&program, read.root, &EvalLimits::default(), &mut meter).expect("under the ceiling");
+    let charged = EntryMeter::new().left() - meter.left();
+    assert!(store.del(b"probe", now), "the probe deleted");
+    charged
+}
+
+/// ADR-0223 D15, D19: at shipped limits a tail passes the ceiling. Index 1
+/// alone charges a stored document under 2²², so it is admitted; the images
+/// are cut, index 2 is created, the document deleted before index 2's walk,
+/// and index 2 converges; sidecars, a crash. At boot the tail's `DEL`
+/// charges both loaded trees past 2²² on one removal meter: the replay
+/// sweeps, and every loaded tree is discarded and rebuilt.
+#[test]
+fn a_tail_pre_image_past_the_ceiling_sweeps_the_loaded_trees() {
+    let mut ks1 = durable_keyspace();
+    let now = Nanos(1_000_000_000);
+    // The smallest document that one index charges under the ceiling and
+    // two past it: a charge of `per` an element and `base` a document.
+    let (one, two) =
+        (zeros_charge(&mut ks1, "$.a[*].z", 1, now), zeros_charge(&mut ks1, "$.a[*].z", 2, now));
+    let (per, base) = (two - one, 2 * one - two);
+    let ceiling = EntryMeter::new().left();
+    let count = (ceiling - 2 * base) / (2 * per) + 1;
+    assert!(2 * (per * count + base) > ceiling && per * count + base <= ceiling, "the arithmetic");
+    let declare = |ks: &mut Keyspace, id: u32, path: &str| {
+        let program = compile(path.as_bytes()).expect("valid path").as_bytes().to_vec();
+        let spec = IndexSpec {
+            id: IndexId(id),
+            generation: u64::from(id),
+            ns: NS,
+            name: format!("idx-{id}").into_bytes(),
+            program,
+            key_type: IndexKeyType::F64,
+            state: IndexState::Declared,
+        };
+        ks.idx_create(spec).expect("declare");
+    };
+    let small = parse(r#"{"a":[{"z":1,"w":2}]}"#);
+    let doc = CanonicalDoc::validate(&small).expect("canonical fixture");
+    let (key, wide) = (key_of(0), key_of(1));
+    bracketed(&mut ks1, &[&key], |store| store.json_set(&key, &doc, Default::default(), now))
+        .expect("set");
+    declare(&mut ks1, 1, "$.a[*].z");
+    backfill_to_convergence(&mut ks1, now);
+    let idoc = zeros_doc(count);
+    let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    let answer =
+        bracketed(&mut ks1, &[&wide], |store| store.json_set(&wide, &doc, Default::default(), now));
+    assert!(answer.is_ok(), "index 1 alone admits the wide document: {answer:?}");
+    // The images' cut: both documents stored, index 2 not yet declared.
+    let corpus = vec![(key.clone(), small), (wide.clone(), idoc)];
+    declare(&mut ks1, 2, "$.a[*].w");
+    assert!(bracketed(&mut ks1, &[&wide], |store| store.del(&wide, now)), "the `DEL`");
+    backfill_to_convergence(&mut ks1, now);
+    for id in [1, 2] {
+        ks1.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("flip");
+    }
+    let (fs, path) = emit_sidecars(&mut ks1, 16, |_| {}, |meta| meta);
+    let mut ks2 = rebooted(&ks1, &corpus, now);
+    let mut loader = SidecarLoader::default();
+    load_sections(&mut loader, &mut ks2, &fs, &path);
+    loader.finish_load(&mut ks2);
+    replay_tail(&mut ks2, &[TailOp::Del(wide.clone())], now);
+    let store = ks2.ns_store_mut(NS).expect("registered");
+    assert!(store.json_get(&wide, now).expect("read").is_none(), "the tail's `DEL` applied");
+    for id in [1, 2] {
+        let stopped = ks2.idx_degraded(NS, IndexId(id)) == Some(true);
+        assert!(stopped, "VACUOUS: the replay did not sweep loaded index {id}");
+    }
+    let rows = loader.commit_ready(&mut ks2);
+    let degraded = SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::Degraded };
+    assert_eq!(rows.len(), 2, "VACUOUS: both trees loaded: {rows:?}");
+    assert!(rows.iter().all(|row| row.decision == degraded), "each rebuilt: {rows:?}");
+}
+
+/// Twelve keys of one forced 64-bit alias (`collision-oracle`, ADR-0094 D3):
+/// one group, past the eight members an enumeration confirms.
+fn family_key_of(i: u64) -> Vec<u8> {
+    let group: u64 = 0x5107;
+    let member = u8::try_from(i).expect("a dozen members");
+    let mut key = inf_store::COLLISION_KEY_PREFIX.to_vec();
+    key.extend_from_slice(&group.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+    key.extend_from_slice(&group.to_le_bytes());
+    key.extend_from_slice(&[b'a' + member; 16]);
+    key
+}
+
+/// Row 37 (ADR-0223 D19): a replay's commit half whose diff enumerates an
+/// alias group past its bound, `Over`, stops every loaded tree: each is
+/// discarded and rebuilt, none served.
+#[test]
+fn a_tail_over_in_the_commit_half_discards_every_loaded_tree() {
+    let (mut ks1, corpus, _rng, mut now) =
+        converged_fixture_over(family_key_of, StoreConfig::default(), 12, 0x510D);
+    let (fs, path) = emit_sidecars(&mut ks1, 16, |_| {}, |meta| meta);
+    now.0 += 1_000_000_000;
+    let mut ks2 = rebooted(&ks1, &corpus, now);
+    let mut loader = SidecarLoader::default();
+    load_sections(&mut loader, &mut ks2, &fs, &path);
+    loader.finish_load(&mut ks2);
+    let doc = parse(r#"{"price":3.5,"name":"over","qty":3,"tags":["o"]}"#);
+    replay_tail(&mut ks2, &[TailOp::Doc(family_key_of(0), doc)], now);
+    let over = ks2.idx_counters_total().alias_walk_over;
+    assert_eq!(over, 1, "VACUOUS: the commit half's walk is Over");
+    let rows = loader.commit_ready(&mut ks2);
+    for &(id, ..) in INDEXES {
+        let served = ks2.idx_phase(NS, IndexId(id)) == Some(AttachState::Converged);
+        assert!(!served, "a loaded tree served after a stop in its tail: index {id}");
+    }
+    let degraded = SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::Degraded };
+    assert!(rows.iter().all(|row| row.decision == degraded), "each rebuilt: {rows:?}");
+}
+
+/// Row 37 (ADR-0223 D19): a stop in a replay's commit half, the trip, is
+/// every loaded tree's: each is discarded and rebuilt, none served.
+#[test]
+fn a_tail_trip_in_the_commit_half_discards_every_loaded_tree() {
+    use inf_foundation::fault::{self, FaultSpec};
+    use inf_store::fault::IDX_APPLY_TRIP;
+    let (_, mut ks2, loader, now) = booted(0x510A);
+    let doc = parse(r#"{"price":3.5,"name":"tripped","qty":3,"tags":["t"]}"#);
+    fault::arm(IDX_APPLY_TRIP, FaultSpec::Always);
+    replay_tail(&mut ks2, &[TailOp::Doc(key_of(5), doc)], now);
+    let fired = fault::fired(IDX_APPLY_TRIP);
+    fault::disarm(IDX_APPLY_TRIP);
+    assert!(fired > 0, "VACUOUS: the replay's commit half tripped");
+    let rows = loader.commit_ready(&mut ks2);
+    for &(id, ..) in INDEXES {
+        let served = ks2.idx_phase(NS, IndexId(id)) == Some(AttachState::Converged);
+        assert!(!served, "a loaded tree served after a stop in its tail: index {id}");
+    }
+    let degraded = SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::Degraded };
+    assert!(rows.iter().all(|row| row.decision == degraded), "each rebuilt: {rows:?}");
 }

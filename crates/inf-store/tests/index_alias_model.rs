@@ -27,7 +27,8 @@ use inf_foundation::time::Nanos;
 use inf_store::{
     COLLISION_KEY_PREFIX, CellStore, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf,
     IndexKeyType, IndexScalar, IndexSpec, IndexState, JsonSetOptions, KeyHasher, Keyspace, NsId,
-    OrderedCursor, PkRef, PressureConfig, SetExpire, SetOptions, StoreConfig, index_key_encode,
+    OrderedCursor, PathMutation, PkRef, PressureConfig, SetExpire, SetOptions, StoreConfig,
+    WriteClass, index_key_encode,
 };
 
 const NS: NsId = NsId(0);
@@ -131,8 +132,8 @@ impl Harness {
         declare(&mut ks, IDX_TAGS, "$.tags[*]");
         ks.db_mut(0);
         // Converged: the `Strict` found/fresh asserts are part of the oracle.
-        ks.idx_set_converged(NS, IDX_V, true);
-        ks.idx_set_converged(NS, IDX_TAGS, true);
+        ks.idx_set_converged(NS, IDX_V);
+        ks.idx_set_converged(NS, IDX_TAGS);
         Harness { ks, model: BTreeMap::new(), now_ms: 1_000, tallies: Tallies::default() }
     }
 
@@ -181,7 +182,11 @@ impl Harness {
         gate: bool,
         body: impl FnOnce(&mut CellStore, Nanos) -> R,
     ) -> R {
-        let program = path.map(|p| compile(p.as_bytes()).expect("valid path"));
+        // Every path these rows write changes what it names in place.
+        let program = path.map(|p| PathMutation {
+            program: compile(p.as_bytes()).expect("valid path"),
+            class: WriteClass::Keeps,
+        });
         self.ks.idx_bracket_enter(NS).expect("the guard is free");
         let bracket =
             self.ks.idx_bracket_begin(NS, keys, program.as_ref()).expect("pre-half admits");
@@ -235,7 +240,11 @@ impl Harness {
     /// present record is live and the shadow can be compared.
     fn drain_expiry(&mut self) {
         loop {
-            let stats = self.ks.expire_tick(self.now(), ExpiryBudget::default());
+            let stats = self.ks.expire_tick(
+                self.now(),
+                ExpiryBudget::default(),
+                &mut inf_store::DeathRun::new(),
+            );
             if stats.reaped == 0 && stats.lag_ms == 0 {
                 break;
             }

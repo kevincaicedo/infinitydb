@@ -573,7 +573,7 @@ pub struct MemoryReport {
     pub doc_slack_bytes: u64,
     /// Retained parser/ingest/freeze/effect scratch owned by this report's
     /// store or cell, plus the index-maintenance bracket scratch (bounded
-    /// in retention — ADR-0076 A1). `CellStore::report` contributes
+    /// in retention — ADR-0139 D10). `CellStore::report` contributes
     /// store-local scratch; the command plane adds its one-per-cell
     /// buffers.
     pub doc_scratch_bytes: u64,
@@ -617,7 +617,7 @@ pub struct CellStore {
     pub(crate) evict: EvictState,
     /// Document arena + domain counters (ADR-0037; no-op without `doc`).
     pub(crate) docs: DocStore,
-    /// Index attach block (M4.5-S04, ADR-0076 D1): this namespace's live
+    /// Index attach block (M4.5-S04, ADR-0139 D1): this namespace's live
     /// indexes and their trees, synced from the registry at DDL
     /// transitions. A zero-index store pays one cached branch; slim
     /// builds get the folded-away stub.
@@ -725,7 +725,7 @@ impl CellStore {
             doc_intern_bytes: docs.domain.intern_bytes,
             doc_slack_bytes: docs.domain.slack_bytes,
             // The index-maintenance bracket scratch rides the same
-            // retained-scratch domain (ADR-0076 A1: bounded, attributed).
+            // retained-scratch domain (ADR-0139 D10: bounded, attributed).
             doc_scratch_bytes: docs.scratch_bytes + self.idx.scratch_bytes(),
             doc_path_cache_bytes: 0,
             idx_tree_bytes: idx.idx_tree_bytes,
@@ -735,7 +735,7 @@ impl CellStore {
         }
     }
 
-    /// L5 fold of this store's attached index trees (M4.5-S04, ADR-0076
+    /// L5 fold of this store's attached index trees (M4.5-S04, ADR-0139
     /// D1 — the S03 `idx_*` domains, source moved with tree custody).
     pub fn idx_memory(&self) -> crate::index_registry::IndexMemory {
         self.idx.memory()
@@ -857,7 +857,7 @@ impl CellStore {
                             continue;
                         } else if view.is_expired(now) {
                             let len = view.encoded_len();
-                            self.free_record(hashes[i], addr, len);
+                            let _ = self.free_record(hashes[i], addr, len);
                             self.note_reap_lazy();
                             mark_stale(&mut redo, &candidates, i, addr);
                             self.stats.keyspace_misses += 1;
@@ -1051,7 +1051,7 @@ impl CellStore {
             // record could ever serve it, so the overwrite is a delete.
             SetExpire::BeforeOrigin => {
                 if let Some((addr, len)) = existing {
-                    self.free_record(self.hash_key(key), addr, len);
+                    let _ = self.free_record(self.hash_key(key), addr, len);
                 }
                 return Ok(SetOutcome::Applied { old: old_value });
             }
@@ -1066,7 +1066,7 @@ impl CellStore {
     pub fn del(&mut self, key: &[u8], now: Nanos) -> bool {
         match self.resolve(key, now) {
             Some((addr, len)) => {
-                self.free_record(self.hash_key(key), addr, len);
+                let _ = self.free_record(self.hash_key(key), addr, len);
                 true
             }
             None => false,
@@ -1083,7 +1083,7 @@ impl CellStore {
             return None;
         }
         let value = view.value().to_vec();
-        self.free_record(self.hash_key(key), addr, len);
+        let _ = self.free_record(self.hash_key(key), addr, len);
         Some(value)
     }
 
@@ -1638,7 +1638,7 @@ impl CellStore {
             None => None,
             Some(InternalDeadline::At(at)) if ms_of(at) > now.0 / 1_000_000 => Some(ms_of(at)),
             Some(InternalDeadline::At(_) | InternalDeadline::BeforeOrigin) => {
-                self.free_record(self.hash_key(key), addr, len);
+                let _ = self.free_record(self.hash_key(key), addr, len);
                 return true;
             }
         };
@@ -1653,7 +1653,14 @@ impl CellStore {
             RecordKind::StringExtent => WriteKind::StringExtent,
             // The document's bytes are carried: no entry changes (ADR-0223 D5).
             #[cfg(feature = "doc")]
-            RecordKind::JsonDoc => WriteKind::JsonDoc(self.idx.unchanged()),
+            RecordKind::JsonDoc => {
+                // The plant: the carried document measured at the namespace's B.
+                #[cfg(inf_canary_expire_measured)]
+                if !self.idx_canary_measure_carried(key) {
+                    return false;
+                }
+                WriteKind::JsonDoc(self.idx.unchanged())
+            }
             #[cfg(not(feature = "doc"))]
             RecordKind::JsonDoc => {
                 debug_assert!(false, "a slim build holds no document: replay refuses them");
@@ -1677,7 +1684,7 @@ impl CellStore {
                 return Some(view.key().to_vec());
             }
             let (hash, len) = (self.hash_key(view.key()), view.encoded_len());
-            self.free_record(hash, addr, len);
+            let _ = self.free_record(hash, addr, len);
             self.note_reap_lazy();
         }
     }

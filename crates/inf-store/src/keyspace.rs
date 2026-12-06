@@ -44,6 +44,7 @@ use inf_foundation::LogicalAddr;
 
 use crate::address_space::{AddressSpaceConfig, TieringCounters};
 use crate::catalog::{NsCatalog, NsExport};
+use crate::death::DeathRun;
 use crate::demote::{DemoteStats, DemotionConfig, EvictionPressure};
 #[cfg(feature = "doc")]
 use crate::doc::ReplyLimit;
@@ -212,6 +213,12 @@ pub struct Keyspace {
     /// Expiry rotation cursor over the same position space as `hand_db`:
     /// the first store the previous slice left unserved (F-L05-03).
     expire_hand: usize,
+    /// The charges a run of deaths spends: `DEATH_RUN_CHARGES_MAX`, or a
+    /// test's lowered value (ADR-0223 D15).
+    death_run_charges: u64,
+    /// Runs of deaths their budget stopped with work left, a command's and a
+    /// tick's (`idx_death_runs_cut`, the cell's).
+    death_runs_cut: u64,
     /// This cell's share of the node's reserved-VA admission bound
     /// (M4-S19, ADR-0062 D4). Admission-only: lowering it under standing
     /// reservations refuses new creations, never evicts.
@@ -250,6 +257,7 @@ pub struct Keyspace {
     /// counter lines).
     backfill_docs_total: u64,
     backfill_inserted_total: u64,
+    backfill_ticks_cut: u64,
     /// This boot's sidecar load fold (M4.5-S06, ADR-0078 D6) — written
     /// once by the loader's commit, rendered by `INFO stats`.
     sidecar_info: crate::index_sidecar::SidecarBootInfo,
@@ -384,6 +392,8 @@ impl Keyspace {
             over_limit: false,
             hand_db: 0,
             expire_hand: 0,
+            death_run_charges: crate::limits::DEATH_RUN_CHARGES_MAX,
+            death_runs_cut: 0,
             tiered_va_limit_bytes: TIERED_VA_LIMIT_DEFAULT,
             tier_promote: true,
             tier_shadow: false,
@@ -394,6 +404,7 @@ impl Keyspace {
             backfill: Vec::new(),
             backfill_docs_total: 0,
             backfill_inserted_total: 0,
+            backfill_ticks_cut: 0,
             sidecar_info: Default::default(),
             cataloging: Cataloging::Uncataloged,
             issuer: InstanceIssuer::new(),
@@ -453,7 +464,7 @@ impl Keyspace {
             cfg.evict_seed = self.cfg.evict_seed ^ (db as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let mut store = Box::new(CellStore::new(cfg, &mut self.issuer));
             store.set_eviction_policy(self.pressure.policy);
-            // Attach-block sync point (ADR-0076 D1): declarations that
+            // Attach-block sync point (ADR-0139 D1): declarations that
             // predate materialization install their trees now.
             #[cfg(feature = "doc")]
             install_ns_attaches(
@@ -520,7 +531,7 @@ impl Keyspace {
             total.doc_scratch_bytes += r.doc_scratch_bytes;
             total.doc_path_cache_bytes += r.doc_path_cache_bytes;
             // Index trees live in the owning store's attach block since
-            // ADR-0076 D1 — the fold rides the per-store reports.
+            // ADR-0139 D1 — the fold rides the per-store reports.
             total.idx_tree_bytes += r.idx_tree_bytes;
             total.idx_slack_bytes += r.idx_slack_bytes;
             total.live_records += r.live_records;
@@ -633,7 +644,15 @@ impl Keyspace {
     /// served or not (it drives the plane's debt escalation and renders as
     /// `expiry_debt_ms`); a store the slice never reached reports its
     /// standing debt, never 0.
-    pub fn expire_tick(&mut self, now: Nanos, budget: ExpiryBudget) -> ExpiryStats {
+    ///
+    /// Every death spends `run` (ADR-0223 D15): spent, the slice ends, its
+    /// store unserved, and the tick's eviction gets nothing of it.
+    pub fn expire_tick(
+        &mut self,
+        now: Nanos,
+        budget: ExpiryBudget,
+        run: &mut DeathRun,
+    ) -> ExpiryStats {
         let mut total = ExpiryStats::default();
         let mut left = budget;
         let rotation = DEFAULT_DBS + self.named_stores.len();
@@ -649,14 +668,15 @@ impl Keyspace {
             } else {
                 self.named_stores[at - DEFAULT_DBS].store.as_mut()
             };
-            if left.max_fires == 0 || left.max_steps == 0 {
+            if left.max_fires == 0 || left.max_steps == 0 || run.is_spent() {
                 unserved.get_or_insert(at);
                 break;
             }
             // A store whose sweep an earlier store's slots left no budget
             // is unserved; one that spent the budget itself had its turn.
             let withheld = left.max_sweep_slots == 0;
-            let s = store.expire_tick(now, left);
+            run.begin_loop();
+            let s = store.expire_tick(now, left, run);
             if withheld && s.sweep_stop == SweepStop::Budget {
                 unserved.get_or_insert(at);
             }
@@ -805,9 +825,64 @@ impl Keyspace {
             return Ok(());
         }
         let limit = self.pressure.limit_bytes;
-        self.evict_toward(limit, INLINE_MAX_EVICTIONS, &mut TrimAllowance::write(), now);
+        // A command's run of deaths (ADR-0223 D15): cut, the gate answers as
+        // at its last victim. It stopped early where the limit is still passed.
+        let mut run = self.death_run();
+        self.evict_toward(limit, INLINE_MAX_EVICTIONS, &mut TrimAllowance::write(), now, &mut run);
         self.refresh_pressure();
+        self.death_run_close(run, |ks| ks.over_limit);
         if self.over_limit { Err(OpError::OutOfMemory) } else { Ok(()) }
+    }
+
+    /// A run of deaths at this cell's budget (ADR-0223 D15): one a command's
+    /// OOM gate, one a MAINTAIN tick, ended by [`death_run_end`](Self::death_run_end).
+    #[must_use]
+    pub fn death_run(&self) -> DeathRun {
+        DeathRun::with_limit(self.death_run_charges)
+    }
+
+    /// Ends a MAINTAIN tick's `run` at `now`: counted cut where its budget
+    /// stopped the tick with work left, the expiry behind `now` or the
+    /// eviction over its target (ADR-0223 D15).
+    pub fn death_run_end(&mut self, run: DeathRun, now: Nanos) {
+        self.death_run_close(run, |ks| ks.expiry_owed(now) || ks.evict_over_target());
+    }
+
+    /// Counts `run` cut (`idx_death_runs_cut`) where it is spent and work is
+    /// left (`work_left`, read only then): a run spent on its last needed
+    /// death stopped nothing early (ADR-0223 D15).
+    fn death_run_close(&mut self, run: DeathRun, work_left: impl FnOnce(&Keyspace) -> bool) {
+        if run.is_spent() && work_left(self) {
+            self.death_runs_cut += 1;
+        }
+    }
+
+    /// Whether any store's expiry is behind `now`.
+    fn expiry_owed(&self, now: Nanos) -> bool {
+        self.all_stores().any(|store| store.expiry_owed(now))
+    }
+
+    /// Whether a MAINTAIN eviction slice is over its target: the pool over
+    /// the node's low watermark, or a budgeted namespace over its own.
+    fn evict_over_target(&self) -> bool {
+        let limit = self.pressure.limit_bytes;
+        let over = |share: u64, bytes: u64| share != 0 && bytes > low_watermark(share);
+        over(limit, self.pool_used_bytes())
+            || self.named_stores.iter().any(|e| over(e.budget_share, e.pressure_bytes()))
+    }
+
+    /// Runs of deaths their budget cut, this boot (the cell's).
+    #[must_use]
+    pub fn death_runs_cut(&self) -> u64 {
+        self.death_runs_cut
+    }
+
+    /// Tests: a run of deaths spends `charges`, lowered from the shipped
+    /// `DEATH_RUN_CHARGES_MAX` and never raised past it, nor to 0: a run makes
+    /// at least one death.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn death_run_for_test(&mut self, charges: u64) {
+        self.death_run_charges = charges.clamp(1, crate::limits::DEATH_RUN_CHARGES_MAX);
     }
 
     /// The namespace-scoped write-path OOM gate (M4-S27, ADR-0068 D4):
@@ -830,8 +905,10 @@ impl Keyspace {
         }
         let target = self.named_stores[i].budget_share;
         let spares = &mut TrimAllowance::write();
-        self.evict_ns_toward(i, target, INLINE_MAX_EVICTIONS, spares, now);
+        let mut run = self.death_run();
+        self.evict_ns_toward(i, target, INLINE_MAX_EVICTIONS, spares, now, &mut run);
         self.refresh_pressure();
+        self.death_run_close(run, |ks| ks.named_stores[i].over_limit);
         Some(if self.named_stores[i].over_limit { Err(OpError::OutOfMemory) } else { Ok(()) })
     }
 
@@ -850,12 +927,14 @@ impl Keyspace {
     /// the slice). Proactive — a config change shows observable effect
     /// within one MAINTAIN round even with no writes arriving (M1-S03 AC).
     /// `spares` is the tick's one allowance for the index trees' spares: what
-    /// [`idx_trim_tick`](Self::idx_trim_tick) left of it.
+    /// [`idx_trim_tick`](Self::idx_trim_tick) left of it. `run` is the tick's
+    /// run of deaths, what its expiry left (ADR-0223 D15).
     pub fn evict_tick(
         &mut self,
         now: Nanos,
         budget: EvictBudget,
         spares: &mut TrimAllowance,
+        run: &mut DeathRun,
     ) -> EvictStats {
         for store in self.dbs.iter_mut().flatten() {
             store.evict_maintain(now);
@@ -867,7 +946,7 @@ impl Keyspace {
         let mut left = budget.max_evictions;
         let limit = self.pressure.limit_bytes;
         if limit != 0 {
-            let step = self.evict_toward(limit - limit / 16, left, spares, now);
+            let step = self.evict_toward(low_watermark(limit), left, spares, now, run);
             left -= step.spent().min(left);
             stats.absorb(step);
         }
@@ -875,7 +954,7 @@ impl Keyspace {
         while i < self.named_stores.len() && left > 0 {
             let share = self.named_stores[i].budget_share;
             if share != 0 {
-                let step = self.evict_ns_toward(i, share - share / 16, left, spares, now);
+                let step = self.evict_ns_toward(i, low_watermark(share), left, spares, now, run);
                 left -= step.spent().min(left);
                 stats.absorb(step);
             }
@@ -896,13 +975,15 @@ impl Keyspace {
     /// never turn into numbered-db key death. Spares before keys:
     /// while a tree the target counts is marked, the pass trims it, each
     /// allocation freed spending of `spares` and as an eviction does, and no
-    /// key dies: past either the pass ends.
+    /// key dies: past either the pass ends. Each death spends `run`; spent,
+    /// the pass ends before its dry-step rule (ADR-0223 D15).
     fn evict_toward(
         &mut self,
         target: u64,
         max_evictions: u32,
         spares: &mut TrimAllowance,
         now: Nanos,
+        run: &mut DeathRun,
     ) -> EvictStats {
         let mut stats = EvictStats::default();
         let samples = self.pressure.samples;
@@ -911,6 +992,7 @@ impl Keyspace {
         let dry_limit = DRY_STEPS_PER_MEMBER * (DEFAULT_DBS as u32 + eligible_named);
         let rotation = DEFAULT_DBS + self.named_stores.len();
         let mut dry_steps = 0u32;
+        run.begin_loop();
         while self.pool_used_bytes() > target && stats.spent() < max_evictions {
             match self.trim_step(TrimScope::Pool, trim_budget(max_evictions, &stats), spares) {
                 TrimStep::Freed(freed) => {
@@ -924,7 +1006,7 @@ impl Keyspace {
                 // Nothing in the rotation set may evict — the honest OOM path.
                 break;
             }
-            if dry_steps >= dry_limit {
+            if run.is_spent() || dry_steps >= dry_limit {
                 break;
             }
             // Rotate to the next hand member without spending dry budget
@@ -938,7 +1020,7 @@ impl Keyspace {
             let at = self.hand_db;
             let step = if at < DEFAULT_DBS {
                 match self.dbs[at].as_mut() {
-                    Some(store) if !store.is_empty() => store.evict_step(samples, now),
+                    Some(store) if !store.is_empty() => store.evict_step(samples, now, run),
                     _ => EvictStats::default(),
                 }
             } else {
@@ -946,7 +1028,7 @@ impl Keyspace {
                 if store.is_empty() {
                     EvictStats::default()
                 } else {
-                    store.evict_step(samples, now)
+                    store.evict_step(samples, now, run)
                 }
             };
             if step.evicted == 0 && step.freed_bytes == 0 {
@@ -974,7 +1056,8 @@ impl Keyspace {
     /// `target`, bounded by `max_evictions` and [`NS_DRY_STEP_LIMIT`].
     /// Spares before keys, as [`evict_toward`](Self::evict_toward).
     /// Isolation is structural: no other store's keys or trees and no global
-    /// dry-step accounting are touched.
+    /// dry-step accounting are touched. Each death spends `run`, as
+    /// [`evict_toward`](Self::evict_toward)'s.
     fn evict_ns_toward(
         &mut self,
         i: usize,
@@ -982,11 +1065,13 @@ impl Keyspace {
         max_evictions: u32,
         spares: &mut TrimAllowance,
         now: Nanos,
+        run: &mut DeathRun,
     ) -> EvictStats {
         let samples = self.pressure.samples;
         let scope = TrimScope::Namespace(self.named_stores[i].id);
         let mut stats = EvictStats::default();
         let mut dry_steps = 0u32;
+        run.begin_loop();
         while self.named_stores[i].pressure_bytes() > target && stats.spent() < max_evictions {
             match self.trim_step(scope, trim_budget(max_evictions, &stats), spares) {
                 TrimStep::Freed(freed) => {
@@ -998,10 +1083,10 @@ impl Keyspace {
             }
             let store = &mut self.named_stores[i].store;
             let evicts = store.eviction_policy() != EvictionPolicy::NoEviction;
-            if !evicts || dry_steps >= NS_DRY_STEP_LIMIT {
+            if !evicts || run.is_spent() || dry_steps >= NS_DRY_STEP_LIMIT {
                 break;
             }
-            let step = store.evict_step(samples, now);
+            let step = store.evict_step(samples, now, run);
             let dry = step.evicted == 0 && step.freed_bytes == 0;
             dry_steps = if dry { dry_steps + 1 } else { 0 };
             stats.absorb(step);
@@ -1284,7 +1369,7 @@ impl Keyspace {
         cfg.evict_seed = self.cfg.evict_seed ^ u64::from(id.0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut store = Box::new(CellStore::new(cfg, &mut self.issuer));
         store.set_eviction_policy(policy);
-        // Attach-block sync point (ADR-0076 D1): declarations that
+        // Attach-block sync point (ADR-0139 D1): declarations that
         // predate materialization install their trees now.
         #[cfg(feature = "doc")]
         install_ns_attaches(&self.indexes, id, &mut store, &mut self.issuer, &self.trees);
@@ -1421,7 +1506,7 @@ impl Keyspace {
             // refusal here is a violated invariant, not an operating error.
             self.indexes.create(seeded, was_ready).expect("catalog decode validated the record");
         }
-        // Attach-block resync (ADR-0076 D1): default dbs survive a
+        // Attach-block resync (ADR-0139 D1): default dbs survive a
         // re-seed materialized, so any stale attach is rebuilt from the
         // fresh registry (named stores were just cleared and rebuild
         // their attaches at materialization).
@@ -1902,6 +1987,12 @@ impl Keyspace {
 /// Adds one store's slice to the keyspace total: counts sum, the sweep
 /// state folds to the least-settled store, and the stop to the most
 /// constrained one.
+/// The target a MAINTAIN eviction slice frees toward under `limit` bytes,
+/// `limit − limit/16`: below the limit a write's gate checks.
+fn low_watermark(limit: u64) -> u64 {
+    limit - limit / 16
+}
+
 fn fold_expiry(total: &mut ExpiryStats, s: &ExpiryStats) {
     total.fired += s.fired;
     total.reaped += s.reaped;
@@ -1926,7 +2017,7 @@ fn fold_expiry(total: &mut ExpiryStats, s: &ExpiryStats) {
 /// budget smaller than the cell count floors at 1 byte per cell — a
 /// nonsense-tiny budget stays a budget, never accidentally unlimited.
 /// Install every declaration of `ns` into a store's attach block — the
-/// ADR-0076 D1 sync helper shared by materialization, DDL, and the seed
+/// ADR-0139 D1 sync helper shared by materialization, DDL, and the seed
 /// resync. The registry validated each program at its trust boundary.
 #[cfg(feature = "doc")]
 fn install_ns_attaches(
@@ -1938,7 +2029,9 @@ fn install_ns_attaches(
 ) {
     store.idx.join_cell(trees);
     for spec in indexes.iter().filter(|s| s.ns == ns) {
-        store.idx.install(spec.id, spec.generation, spec.key_type, &spec.program, issuer, trees);
+        let kept = indexes.was_ready(spec.id).unwrap_or(false);
+        let attach = (spec.id, spec.generation, spec.key_type);
+        store.idx.install(attach, &spec.program, kept, issuer, trees);
     }
 }
 
@@ -2367,7 +2460,12 @@ mod tests {
         // No writes arrive; MAINTAIN alone must surface the new budget.
         let mut slices = 0;
         while ks.over_limit() && slices < 1_000 {
-            ks.evict_tick(now(), EvictBudget::default(), &mut TrimAllowance::tick());
+            ks.evict_tick(
+                now(),
+                EvictBudget::default(),
+                &mut TrimAllowance::tick(),
+                &mut DeathRun::new(),
+            );
             slices += 1;
         }
         assert!(ks.used_bytes() <= limit, "maintain must reach the budget");

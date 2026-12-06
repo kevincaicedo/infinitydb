@@ -45,6 +45,12 @@
 #                              memory, before the record; document, trees,
 #                              their chunks and accounting unchanged, and
 #                              the same write admitted once disarmed
+#   build-shortage-noted     — the building index's share of the commit
+#                              half's scratch refused at step 1 (ADR-0223
+#                              D10, D17): no refusal, the build's stop
+#                              noted; a `SET` and a `DEL` park it
+#                              `Shortage`, an `EXPIRE` leaves it to
+#                              converge to a fresh tree, the holder exact
 
 # No memfs-tier rows here, so the runner executes none; the key is
 # required by the schema.
@@ -92,6 +98,12 @@ tier = "node"
 test = "inf-store::index_maint_storm::a_full_heap_refuses_the_need_as_a_limit_and_mutates_nothing"
 expect = "ids-refusal-leaves-no-trace"
 
+[[row]]
+point = "idx_new_side_build_refuse"
+tier = "node"
+test = "inf-store::index_maint_meter::a_building_index_s_refused_new_side_is_noted"
+expect = "build-shortage-noted"
+
 # The sidecar boot's commit gate (ADR-0078 A1; review F-L07-04): a trip
 # in the CatchUp tail turns a loaded index into a rebuild — never a
 # cell-Ready over a vetoed tree.
@@ -131,3 +143,9 @@ point = "catalog_cut_after_answer"
 tier = "node"
 test = "inf-server::index_catalog::a_cut_at_each_step_of_each_acceptance_leaves_meta_old_or_new"
 expect = "meta-new-answered"
+
+[[row]]
+point = "idx_admit_build_refuse"
+tier = "node"
+test = "inf-store::index_maint_meter::a_refused_build_share_is_noted_at_every_admit"
+expect = "admit-build-shortage-noted"
