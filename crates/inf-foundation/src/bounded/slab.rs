@@ -692,7 +692,10 @@ impl<T, G: Generation, P: GenerationPolicy, const CHUNK_SLOTS: usize>
     }
 
     /// The admission compare, `live < capacity_now`. The cap-minus-one
-    /// canary admits one occupant fewer on a `Serving` row.
+    /// canary admits one occupant fewer on a `Serving` row. The admits-at-cap
+    /// canary admits at the cap: with a slot left the free chain is empty and
+    /// `reserve` is `Full` as before, so only a slab whose every slot retired
+    /// reads it, `Full` where `Exhausted`.
     #[inline]
     fn has_room(&self) -> bool {
         let capacity = self.store.capacity_now();
@@ -702,7 +705,11 @@ impl<T, G: Generation, P: GenerationPolicy, const CHUNK_SLOTS: usize>
             let short = capacity.checked_sub(1).unwrap_or_default();
             self.counts.live < if serving { short } else { capacity }
         }
-        #[cfg(not(inf_canary_cap_minus_one))]
+        #[cfg(all(not(inf_canary_cap_minus_one), inf_canary_slab_admits_at_cap))]
+        {
+            self.counts.live <= capacity
+        }
+        #[cfg(all(not(inf_canary_cap_minus_one), not(inf_canary_slab_admits_at_cap)))]
         {
             self.counts.live < capacity
         }
