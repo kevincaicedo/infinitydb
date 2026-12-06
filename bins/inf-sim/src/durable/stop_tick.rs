@@ -36,14 +36,14 @@
 use super::*;
 
 /// The latest the hold lifts after the arming, injected time: well past
-/// the wheel's one-second tick, so every dirty cell meets a tick inside it.
+/// the everysec owner's one-second tick, so every dirty cell meets a tick in it.
 const LIFT_AFTER: Nanos = Nanos::from_secs(5);
 
 /// How long the hold stays engaged (the driver holding a log fdatasync)
 /// before it lifts on that alone: no bound but `LIFT_AFTER`'s.
 #[cfg(not(inf_canary_stop_tick_short_hold))]
 const ENGAGED_FOR: Option<Nanos> = None;
-/// Plant: the hold lifts 1 ms after it engages, before the wheel's tick
+/// Plant: the hold lifts 1 ms after it engages, before the everysec tick
 /// can meet a held barrier, so no dirty cell counts a covered tick.
 #[cfg(inf_canary_stop_tick_short_hold)]
 const ENGAGED_FOR: Option<Nanos> = Some(Nanos::from_millis(1));
