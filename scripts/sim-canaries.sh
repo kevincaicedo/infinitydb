@@ -2175,8 +2175,9 @@ ordered_rows=(
   # counts the rebuilt index.
   "inf_canary_rebuild_forgets_kept crate-test inf-store test:index_maint_meter a_write_the_waiting_kept_cannot_hold_is_refused parked by an accepted write, after a"
   # A closed index's rebuild truncates its tree, so the walk begun after the loss leaves the
-  # model (ADR-0139 A1.1). Planted, the rebuild keeps the tree the loss left stale.
-  "inf_canary_rebuild_keeps_tree crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the walk begun after the loss left the model"
+  # model (ADR-0139 A1.1). Planted, the rebuild keeps the tree the loss left stale, and the
+  # next walk's begin, the one way into `Building`, asserts its queued tree empty first.
+  "inf_canary_rebuild_keeps_tree crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks a queued tree is empty"
   # ADR-0156 D3: a dropped namespace's receipt waits for every job's result. Planted, the
   # terminal step ignores the jobs out: with the worker held, the cell test's MAINTAIN
   # publishes the receipt with jobs out, and the simulator's successor CREATE is accepted while
