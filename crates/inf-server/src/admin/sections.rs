@@ -950,7 +950,18 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_reserve_refused:{}", idx.reserve_refused));
         // An index state's call its edge does not leave: a defect, read 0.
         push(text, &format!("idx_attach_defects:{}", idx.attach_defects));
+        // The maintenance meter (ADR-0223 D8, D15, D18): insert halves step 4
+        // refused, holders a spent removal meter stopped (0 unless a test
+        // lowered its start), counts a pruned index walked, and kept bits a
+        // walk's end took from the indexes it struck.
+        push(text, &format!("idx_meter_refused:{}", idx.meter_refused));
+        push(text, &format!("idx_meter_removal_degraded:{}", idx.meter_removal_degraded));
+        push(text, &format!("idx_prune_counted:{}", idx.prune_counted));
+        push(text, &format!("idx_kept_struck:{}", idx.kept_struck));
     }
+    // Runs of deaths, a command's gate's and a MAINTAIN tick's, their budget
+    // cut (ADR-0223 D15).
+    push(text, &format!("idx_death_runs_cut:{}", ks.death_runs_cut()));
     // The index trees' backing on this cell: counters of this boot, then two
     // gauges. A draw past its reservation and a tree freed in one step are
     // defects, or deviations, that read 0.

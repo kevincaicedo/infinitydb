@@ -1540,6 +1540,26 @@ mod tests {
 
     #[cfg(feature = "doc")]
     #[test]
+    fn info_stats_renders_the_maintenance_meters_counters() {
+        let mut cx = ConnCx::try_default().expect("fixture cache allocation");
+        let mut store = Keyspace::new(StoreConfig::default());
+        let stats =
+            String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"stats"])).expect("ascii");
+        // ADR-0223 D8: every counter the maintenance meter adds is rendered,
+        // the cell's fold.
+        for name in [
+            "idx_meter_refused",
+            "idx_meter_removal_degraded",
+            "idx_prune_counted",
+            "idx_kept_struck",
+            "idx_death_runs_cut",
+            "idx_backfill_queued",
+        ] {
+            assert!(stats.contains(&format!("\r\n{name}:0\r\n")), "missing {name}: {stats}");
+        }
+    }
+
+    #[test]
     fn info_exposes_every_document_and_tripwire_domain() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
         let mut store = Keyspace::new(StoreConfig::default());

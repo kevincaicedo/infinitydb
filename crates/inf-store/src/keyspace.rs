@@ -855,10 +855,11 @@ impl Keyspace {
     }
 
     /// Tests: a run of deaths spends `charges`, lowered from the shipped
-    /// `DEATH_RUN_CHARGES_MAX` and never raised past it.
+    /// `DEATH_RUN_CHARGES_MAX` and never raised past it, nor to 0: a run makes
+    /// at least one death.
     #[cfg(any(test, feature = "test-support"))]
     pub fn death_run_for_test(&mut self, charges: u64) {
-        self.death_run_charges = charges.min(crate::limits::DEATH_RUN_CHARGES_MAX);
+        self.death_run_charges = charges.clamp(1, crate::limits::DEATH_RUN_CHARGES_MAX);
     }
 
     /// The namespace-scoped write-path OOM gate (M4-S27, ADR-0068 D4):
