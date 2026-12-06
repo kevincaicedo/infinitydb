@@ -1100,7 +1100,8 @@ enum StopCheckpoint {
 }
 
 /// Why [`ServerPlane::new`] built no plane: nothing was written to its
-/// node, and what was built dropped while the census assembles.
+/// node, and what was built dropped while the census assembles; the
+/// node's boot arrival, if it owed one, dropped too, failing its group.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum PlaneBuildError {
     /// The keyspace's seed was refused (ADR-0189 D4): a catalog the seeding
@@ -1182,15 +1183,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// constructor), before anything is written to `node`; the plane keeps
     /// the owners. The host hands the mark and the set to the cell's loop,
     /// which takes the mark as its first iteration begins (ADR-0163 D2,
-    /// ADR-0154 D1, ADR-0189 D4).
+    /// ADR-0154 D1, ADR-0189 D4). A node in a boot group arrives here, last,
+    /// once every owner exists (ADR-0149 D1).
     ///
     /// # Errors
     /// The seed's refusal, the timer assembly's or a per-origin deque's: no
     /// plane, `node` unwritten, and what was built dropped while the census
-    /// assembles. The timer assembly's is derived never on a correct build
-    /// but for the allocator's refusal; a deque's, but for the allocator's
-    /// and a mesh past `FABRIC_CREDITS_PER_PEER_MAX` that no mesh check
-    /// passed.
+    /// assembles; a boot group's arrival is dropped, failing the group, so
+    /// no peer arms its listener (ADR-0149 D1). The timer assembly's is
+    /// derived never on a correct build but for the allocator's refusal; a
+    /// deque's, but for the allocator's and a mesh past
+    /// `FABRIC_CREDITS_PER_PEER_MAX` that no mesh check passed.
     #[allow(clippy::too_many_arguments)] // construction-time wiring, not an API surface
     pub fn new(
         cell: CellId,
@@ -1203,6 +1206,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         observer: O,
         route_local_only: bool,
     ) -> Result<(ServerPlane<O, F>, ServeMark, TimerSet, CellExecutor), PlaneBuildError> {
+        // The cell's boot arrival, taken before its first owner is built:
+        // every refusal below drops it, failing the boot group, so no peer
+        // arms its listener (ADR-0149 D1); it completes once every owner
+        // exists, after plane start.
+        let arrival = node.take_boot_arrival();
         let (census, serve_mark) = CapCensus::new(cell);
         let share = node.config.borrow().boot_share(cells);
         let caps = crate::limits::plane_task_caps(share, cells).map_err(PlaneBuildError::Tasks)?;
@@ -1376,6 +1384,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             .map_err(PlaneBuildError::Assembly)?;
         let set = plane.shared.peer_pumps.set(peer_pumps);
         debug_assert!(set.is_ok(), "plane start runs once");
+        if let Some(arrival) = arrival {
+            arrival.complete();
+        }
         Ok((plane, serve_mark, timer_set, executor))
     }
 

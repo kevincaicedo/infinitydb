@@ -126,7 +126,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             CacheBootStatus::Pending => return false,
             CacheBootStatus::Failed => {
                 self.boot_error.get_or_insert_with(|| {
-                    std::io::Error::other("a peer failed cache construction before admission")
+                    std::io::Error::other("a peer failed its cache or plane build before admission")
                 });
                 return false;
             }

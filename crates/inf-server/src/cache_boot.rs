@@ -1,5 +1,6 @@
-//! ADR-0146: all cell caches exist before any plane submits its first accept.
-//! Only startup readiness crosses threads; caches never leave their cell.
+//! Every cell's caches (ADR-0146) and its plane's owners (ADR-0149 D1) exist
+//! before any plane submits its first accept. Only startup readiness crosses
+//! threads; caches never leave their cell.
 
 use core::num::NonZeroU16;
 use std::sync::Arc;
@@ -57,7 +58,8 @@ impl Drop for CacheBootGroup {
     }
 }
 
-/// A linear arrival. Only a successfully built NodeInfo can complete it.
+/// A linear arrival. Its cell's node holds it, and only that node's plane
+/// build completes it, once every owner of the cell exists (ADR-0149 D1).
 /// Failure, unwind, or abandoning a cell leaves every peer's listener unarmed.
 #[derive(Debug)]
 #[must_use = "an unused cache boot permit fails the whole boot group"]

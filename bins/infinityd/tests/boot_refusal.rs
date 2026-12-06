@@ -330,3 +330,35 @@ fn a_log_ending_below_the_manifest_begin_refuses_with_the_quoted_line() {
     assert_eq!(shape(line), shape(&quoted_refusal(OBSERVABILITY_PAGE)), "the page's quote");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A refused plane build ends the node with exit 1 and its cell's line, and
+/// no client is answered: at two cells, `--maxclients 1048578` gives each
+/// cell `C` = 2^19 + 1 connection slots of 32 gate units, past the fabric
+/// gate's key field, so each cell's plane is refused before any owner is
+/// built and before its boot arrival completes (ADR-0149 D1). `wait_up`'s
+/// `DBSIZE` probe is the client: an answer is a red.
+#[test]
+fn a_refused_plane_build_ends_the_node_unserved() {
+    let dir = data_root("plane");
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let stderr = dir.join("stderr");
+    let child = NodeBinary::built()
+        .command()
+        .args(["--port", "0", "--cells", "2", "--maxclients", "1048578"])
+        .args(["--device-probe", "off"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(std::fs::File::create(&stderr).expect("stderr file")))
+        .spawn()
+        .expect("spawn infinityd");
+    let (code, stderr) = match wait_up(Launched { child, stderr }) {
+        Err(refused) => refused,
+        Ok(_) => panic!("served a client with its plane build refused"),
+    };
+    assert_eq!(code, 1, "{stderr}");
+    let refused = stderr.lines().any(|line| {
+        line.starts_with("infinityd: cell ") && line.contains(" failed: the fabric gate: ")
+    });
+    assert!(refused, "no cell's refusal line: {stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

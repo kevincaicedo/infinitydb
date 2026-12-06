@@ -1329,6 +1329,7 @@ type Boot = Option<(
 )>;
 
 /// Cache refusal crosses the same boot Result before a listener can be created.
+/// The node holds the cell's boot arrival until its plane is built (ADR-0149 D1).
 fn boot_node_info(
     config: inf_server::ConfigStore,
     permit: inf_server::CacheBootPermit,
@@ -1547,8 +1548,10 @@ fn cell_main(
         durable = Some((cfg, std::sync::Arc::clone(control)));
     }
     mark(15); // setup:plane
-    // A refused seed or timer assembly ends the cell's setup before its
-    // loop exists, and the cell's thread ends the process with its text.
+    // A refused build (its seed, executor, timers or plane start) ends the
+    // cell's setup before its loop exists and before its boot arrival
+    // completes, so no peer arms its listener (ADR-0149 D1); the cell's
+    // thread ends the process with its text.
     let built = ServerPlane::new(
         CellId(cell),
         args.cells.get(),

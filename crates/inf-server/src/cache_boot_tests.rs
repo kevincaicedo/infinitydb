@@ -103,6 +103,27 @@ fn plane_on(permit: crate::CacheBootPermit, clock: Rc<VirtualClock>) -> (TestLoo
     (reactor, plane)
 }
 
+/// What a peer's plane build returns: the plane and the owners its loop would take.
+type PeerBuilt = (ServerPlane, ServeMark, TimerSet, CellExecutor);
+
+/// The peer, cell 1: `node`'s plane, built from `seed`.
+fn peer_plane(
+    node: Rc<NodeInfo>,
+    admission: crate::ClientAdmission,
+    seed: KeyspaceSeed,
+) -> Result<PeerBuilt, PlaneBuildError> {
+    let fabric =
+        Mesh::new(2, MeshConfig { ring_capacity: 8, data_credits: 4 }).into_iter().nth(1).unwrap();
+    ServerPlane::new(CellId(1), 2, -1, seed, fabric, node, admission, NoopObserver, false)
+}
+
+fn empty_seed() -> KeyspaceSeed {
+    KeyspaceSeed::Uncataloged { cfg: StoreConfig::default(), specs: Vec::new() }
+}
+
+/// A peer arrives once its plane is built, not once its node is: a peer
+/// whose caches exist and whose plane does not arms no listener (ADR-0149
+/// D1).
 #[test]
 fn delayed_cache_never_arms_a_peer_listener() {
     let (first, second) = permits();
@@ -112,11 +133,80 @@ fn delayed_cache_never_arms_a_peer_listener() {
         assert_eq!(reactor.driver().arms, 0, "peer cache is still pending");
         assert!(plane.take_boot_error().is_none());
     }
-    let _peer = NodeInfo::try_default().unwrap().0.into_boot_group(second);
+    let (node, admission) = NodeInfo::try_default().unwrap();
+    let node = node.into_boot_group(second);
+    for _ in 0..4 {
+        reactor.run_iteration(&mut plane).unwrap();
+    }
+    assert_eq!(reactor.driver().arms, 0, "the peer's node exists, its plane does not");
+    assert!(plane.take_boot_error().is_none());
+    let _peer = peer_plane(node, admission, empty_seed()).expect("the peer's plane builds");
     for _ in 0..4 {
         reactor.run_iteration(&mut plane).unwrap();
     }
     assert_eq!(reactor.driver().arms, 1, "the ready group must arm exactly once");
+}
+
+/// The two refusals of a peer's plane build the test plants: its fabric
+/// gate's holders past their key field, refused before any owner is built
+/// (`C` = 2^19 + 1 connection slots of 32 units at two cells), and a seed
+/// whose catalog names one namespace twice, refused after the executor and
+/// the wait nodes are built.
+fn refused_builds() -> [(&'static str, crate::ConfigStore, KeyspaceSeed, PlaneBuildError); 2] {
+    let cells = inf_foundation::CellCount::new(2).expect("two cells");
+    let capacity = crate::config::BootCapacity::new((1 << 20) + 2, cells).expect("C fits");
+    let holders = crate::ConfigStore::default().with_boot_capacity(capacity);
+    let twice = |id| inf_store::NsSpec {
+        id: NsId(id),
+        name: b"twice".to_vec(),
+        mode: NsMode::Memory,
+        fsync: None,
+        policy: None,
+        maxmemory: None,
+        tier: None,
+    };
+    let mut catalog = inf_store::NsCatalog::empty();
+    catalog.entries = vec![twice(16), twice(17)];
+    let seed = KeyspaceSeed::Cataloged { cfg: StoreConfig::default(), catalog };
+    [
+        (
+            "gate holders",
+            holders,
+            empty_seed(),
+            PlaneBuildError::Gate(inf_foundation::bounded::CapError::Layout),
+        ),
+        (
+            "seed",
+            crate::ConfigStore::default(),
+            seed,
+            PlaneBuildError::Seed(inf_store::NsError::Exists),
+        ),
+    ]
+}
+
+/// A peer whose caches were built and whose plane's build is refused fails
+/// the group at the refusal: its arrival drops with the build, so this cell
+/// arms no listener and its loop reads the peer's failure (ADR-0149 D1). The
+/// trigger is each refusal of `refused_builds`; with the arrival completed
+/// beside the caches, the group reads ready and this cell arms its listener.
+#[test]
+fn a_refused_peer_plane_never_arms_a_listener() {
+    use crate::cache_boot::CacheBootStatus;
+
+    for (what, config, seed, expected) in refused_builds() {
+        let (first, second) = permits();
+        let group = first.reader();
+        let (mut reactor, mut plane) = plane(first);
+        let (node, admission) = NodeInfo::try_new(config).expect("fixture cache allocation");
+        let node = node.into_boot_group(second);
+        let refused = peer_plane(node, admission, seed).err().expect("the peer's build refused");
+        assert_eq!(refused, expected, "{what}: the planted refusal");
+        assert_eq!(group.status(), CacheBootStatus::Failed, "{what}: the group must fail");
+        submit_two_iterations(&mut reactor, &mut plane);
+        assert_eq!(reactor.driver().arms, 0, "{what}: a refused peer plane must prevent accepts");
+        let error = plane.take_boot_error().expect("the peer's refusal must reach boot");
+        assert!(error.to_string().contains("cache or plane build"), "{what}: {error}");
+    }
 }
 
 #[cfg(feature = "doc")]
@@ -135,7 +225,7 @@ fn cache_refusal_never_arms_a_peer_listener() {
         submit_two_iterations(&mut reactor, &mut plane);
         assert_eq!(reactor.driver().arms, 0, "failed peer cache must prevent accepts");
         let error = plane.take_boot_error().expect("peer cache failure must reach boot");
-        assert!(error.to_string().contains("cache construction"));
+        assert!(error.to_string().contains("cache or plane build"));
     }
 }
 
