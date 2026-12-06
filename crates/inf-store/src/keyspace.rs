@@ -1984,15 +1984,15 @@ impl Keyspace {
     }
 }
 
-/// Adds one store's slice to the keyspace total: counts sum, the sweep
-/// state folds to the least-settled store, and the stop to the most
-/// constrained one.
 /// The target a MAINTAIN eviction slice frees toward under `limit` bytes,
 /// `limit − limit/16`: below the limit a write's gate checks.
 fn low_watermark(limit: u64) -> u64 {
     limit - limit / 16
 }
 
+/// Adds one store's slice to the keyspace total: counts sum, the sweep
+/// state folds to the least-settled store, and the stop to the most
+/// constrained one.
 fn fold_expiry(total: &mut ExpiryStats, s: &ExpiryStats) {
     total.fired += s.fired;
     total.reaped += s.reaped;
