@@ -2709,10 +2709,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let mut ks = self.shared.store.borrow_mut();
         let mut reaped = 0;
         for _ in 0..inf_store::limits::EXPIRY_DRAIN_SLICES_MAX {
-            // A slice is a tick's: its own run of deaths (ADR-0223 D15).
+            // A slice spends a run of deaths as a tick's does (ADR-0223 D15).
+            // A drain is no MAINTAIN tick and evicts nothing: its runs are
+            // never counted cut.
             let mut run = ks.death_run();
             let stats = ks.expire_tick(now, ExpiryBudget::UNBOUNDED, &mut run);
-            ks.death_run_end(run, now);
             reaped += stats.reaped + stats.swept;
             if ks.expiry_settled(now) {
                 break;

@@ -2037,13 +2037,21 @@ fn put(ks: &mut Keyspace, key: &[u8], json: &str) {
     put_in(ks, 0, key, json);
 }
 
-/// `put` in database `db`.
+/// The store of `ns`: a numbered database, or a named store created first.
+fn store_mut(ks: &mut Keyspace, ns: u32) -> &mut CellStore {
+    match ns {
+        ns if ns < FIRST_NAMED_NS_ID => ks.db_mut(ns as usize),
+        ns => ks.ns_store_mut(NsId(ns)).expect("a named store created first"),
+    }
+}
+
+/// `put` in database `db`, or the named store `db`.
 fn put_in(ks: &mut Keyspace, db: u32, key: &[u8], json: &str) {
     let idoc = parse(json);
     let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
     ks.idx_bracket_enter(NsId(db)).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(NsId(db), &[key], None).expect("admitted");
-    ks.db_mut(db as usize).json_set(key, &document, Default::default(), NOW).expect("set");
+    store_mut(ks, db).json_set(key, &document, Default::default(), NOW).expect("set");
     ks.idx_bracket_commit(NsId(db), bracket);
     ks.idx_bracket_exit(NsId(db));
 }
@@ -3025,7 +3033,7 @@ fn put_expiring_by(ks: &mut Keyspace, db: u32, count: usize, after_ms: impl Fn(u
         put_in(ks, db, &key, &format!(r#"{{"v":[{elements}]}}"#));
         ks.idx_bracket_enter(NsId(db)).expect("the guard is free");
         let bracket = ks.idx_bracket_begin(NsId(db), &[&key], None).expect("admitted");
-        let applied = ks.db_mut(db as usize).expire(&key, at, ExpireCond::Always, NOW);
+        let applied = store_mut(ks, db).expire(&key, at, ExpireCond::Always, NOW);
         assert!(applied, "a live key");
         ks.idx_bracket_commit(NsId(db), bracket);
         ks.idx_bracket_exit(NsId(db));
@@ -3109,6 +3117,51 @@ fn a_run_spent_on_its_last_needed_death_is_not_cut() {
         assert!(run.is_spent(), "VACUOUS: the second death spends the tick's run");
         ks.death_run_end(run, LATER);
         assert_eq!(ks.death_runs_cut(), cut, "a tick's run cut where {expiring} were expiring");
+    }
+}
+
+/// Eviction is work left only where a policy evicts (ADR-0223 D15): a tick's
+/// run spent on its last due death, expiry caught up, over the node's low
+/// watermark under `noeviction`, or a namespace's own under a `noeviction`
+/// namespace, stopped nothing early, so it is not counted cut. The evicting
+/// twin of each over the same pool counts one.
+#[test]
+fn a_run_over_a_watermark_no_policy_evicts_toward_is_not_cut() {
+    let charges = one_death_charges();
+    let census = inf_foundation::bounded::CapCensus::new(CellId(0)).0;
+    for (node, evicting, cut) in
+        [(true, false, 0), (true, true, 1), (false, false, 0), (false, true, 1)]
+    {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        let db = if node { 0 } else { FIRST_NAMED_NS_ID };
+        let policy =
+            if evicting { EvictionPolicy::AllKeysRandom } else { EvictionPolicy::NoEviction };
+        if !node {
+            let spec = NsSpec {
+                id: NsId(db),
+                name: b"cache".to_vec(),
+                mode: NsMode::Memory,
+                fsync: None,
+                policy: Some(policy),
+                maxmemory: Some(1),
+                tier: None,
+            };
+            ks.ns_create(spec, &census).expect("a named store");
+        }
+        declare_converged(&mut ks, db, 1, "$.v[*]");
+        put_expiring(&mut ks, db, 2);
+        ks.death_run_for_test(2 * charges);
+        let limit_bytes = if node { 1 } else { 0 };
+        let node_policy = if node { policy } else { EvictionPolicy::NoEviction };
+        ks.set_pressure(PressureConfig { limit_bytes, policy: node_policy, samples: 5 });
+        let mut run = ks.death_run();
+        let stats = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
+        assert_eq!(stats.reaped, 2, "VACUOUS: two deaths");
+        assert!(run.is_spent(), "VACUOUS: the second death spends the tick's run");
+        ks.death_run_end(run, LATER);
+        let at = if node { "the node" } else { "a namespace" };
+        let red = format!("a run cut over {at}'s watermark, evicting {evicting}");
+        assert_eq!(ks.death_runs_cut(), cut, "{red}");
     }
 }
 

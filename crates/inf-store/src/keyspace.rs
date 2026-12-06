@@ -862,13 +862,19 @@ impl Keyspace {
         self.all_stores().any(|store| store.expiry_owed(now))
     }
 
-    /// Whether a MAINTAIN eviction slice is over its target: the pool over
-    /// the node's low watermark, or a budgeted namespace over its own.
+    /// Whether a MAINTAIN eviction slice is over a target it evicts toward:
+    /// the pool over the node's low watermark under an evicting node policy,
+    /// or a budgeted namespace over its own under its own evicting policy. A
+    /// target no policy evicts toward is no work left (ADR-0223 D15).
     fn evict_over_target(&self) -> bool {
         let limit = self.pressure.limit_bytes;
         let over = |share: u64, bytes: u64| share != 0 && bytes > low_watermark(share);
-        over(limit, self.pool_used_bytes())
-            || self.named_stores.iter().any(|e| over(e.budget_share, e.pressure_bytes()))
+        let evicts = |policy: EvictionPolicy| policy != EvictionPolicy::NoEviction;
+        let node = evicts(self.pressure.policy) && over(limit, self.pool_used_bytes());
+        node || self
+            .named_stores
+            .iter()
+            .any(|e| evicts(e.store.eviction_policy()) && over(e.budget_share, e.pressure_bytes()))
     }
 
     /// Runs of deaths their budget cut, this boot (the cell's).
