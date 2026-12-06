@@ -1215,9 +1215,16 @@ pub mod mem {
             if inf_foundation::fault::fire(crate::fault::DIR_LISTING_OPEN_FAIL) {
                 return Err(crate::fault::injected(crate::fault::DIR_LISTING_OPEN_FAIL));
             }
-            if !self.state.borrow().dirs.contains(dir) {
+            let state = self.state.borrow();
+            if !state.dirs.contains(dir) {
+                // `Absent` is the directory's own ENOENT; a file at the path
+                // is ENOTDIR, an `Err`, as the std tier answers.
+                if state.files.contains_key(dir) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
                 return Ok(OpenedDir::Absent);
             }
+            drop(state);
             Ok(OpenedDir::Open(MemDirStream {
                 state: Rc::clone(&self.state),
                 dir: dir.to_path_buf(),

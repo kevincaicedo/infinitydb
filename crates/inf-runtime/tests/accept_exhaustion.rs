@@ -237,7 +237,7 @@ fn emfile_parks_the_arm_and_a_close_resumes_it() {
 
     // An fd returns through `Close`: the arm resumes on its own and one
     // queued client is let in (a second queued client may meet `EMFILE`
-    // again — one more error, parked again; the plane's retry wheel is the
+    // again — one more error, parked again; the plane's accept-retry owner is the
     // other resume path).
     driver.push(IoOp::Close { fd: conn0, token: CompletionToken::new(TokenClass::Close, 0, 0) });
     let seen = pump_until(&mut driver, &mut pool, &mut out, |c| {
@@ -254,7 +254,7 @@ fn emfile_parks_the_arm_and_a_close_resumes_it() {
     // The limit lifts (descriptors freed outside the driver): the
     // consumer's re-arm lets every remaining client in. io_uring may
     // deliver one stale EMFILE captured under the old limit; re-arming
-    // (the retry wheel) re-prepares under the lifted limit.
+    // (the accept-retry owner) re-prepares under the lifted limit.
     set_nofile(original.rlim_cur);
     for &fd in &extras[connected_extras..] {
         raw_connect(fd, port);
@@ -284,7 +284,7 @@ fn emfile_parks_the_arm_and_a_close_resumes_it() {
     // accept per client — a second multishot arm would double-deliver).
     // io_uring captured the OLD limit when the resumed arm was prepared,
     // so this client may meet one more `EMFILE`; the consumer's re-arm
-    // (the plane's retry wheel) re-prepares under the lifted limit.
+    // (the plane's accept-retry owner) re-prepares under the lifted limit.
     for _ in 0..2 {
         driver.push(IoOp::AcceptArm {
             listener: listener_fd,

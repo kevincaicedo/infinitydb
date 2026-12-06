@@ -42,7 +42,7 @@ impl GroupScheduler {
     /// Panics if any weight or the quantum is zero — a zero-weight group
     /// would silently starve, which is exactly what this scheduler exists to
     /// prevent — or if `quantum × weight` does not fit `u32` (the initial
-    /// deficit; batch 61 — it wrapped in release).
+    /// deficit, which would otherwise wrap in release).
     pub fn new(
         quantum: u32,
         max_deficit: u32,
@@ -100,9 +100,8 @@ impl GroupScheduler {
 mod tests {
     use super::*;
 
-    /// Batch 61 (lane L11 `sched.rs:58-60`): the initial deficit is
-    /// `quantum × weight`; a product past `u32` is refused by name, not
-    /// wrapped in release.
+    /// `GroupScheduler::new`'s initial deficit is `quantum × weight`; a
+    /// product past `u32` is refused by name, not wrapped in release.
     #[test]
     #[should_panic(expected = "quantum × weight")]
     fn a_quantum_weight_product_past_u32_is_refused() {
