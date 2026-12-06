@@ -11,7 +11,9 @@
 //!
 //! - `queued_empty`: a queued index holds nothing.
 //! - `one_walk`: at most one index of a store is building.
-//! - `served_exact`: a converged index holds exactly its documents' entries.
+//! - `served_exact`: a converged index holds exactly its documents' entries;
+//!   the members of an alias family are documents each, and the entries they
+//!   share are one: their key's hash is one.
 //! - `turn`: a walk begins only where its store builds nothing, and at the
 //!   least (not closed, not kept, id) of the store's queued indexes.
 //! - `cause`: a parked index carries what parked it, kept until it leaves; a
@@ -48,9 +50,14 @@
 //!   index it touches; a patch in place is measured on the ceiling (ADR-0223
 //!   D6, D13, D15).
 //! - `deaths`: an expiry, an eviction, a gate's eviction inside a bracket
-//!   and the body's reap of an expired document each remove the dying
-//!   entries, parking a builder that alone cannot hold the state and no
-//!   holder; a void prune's hook is the pruned indexes', each on its caps.
+//!   (of a two-key command's first key too: its old rows forgotten, step 4
+//!   measures what is stored) and the body's reap of an expired document
+//!   each remove the dying entries, parking a builder that alone cannot hold
+//!   the state and no holder; a void prune's hook is the pruned indexes',
+//!   each on its caps. A family member's eviction whose walk meets more
+//!   members than a view holds is `Over`: every holder vetoed and the builder
+//!   parked, by no measure of their own, *kept* as it was (ADR-0139 D9,
+//!   ADR-0223 D9, D12, D18).
 //! - `run_bounded`: at a budget of one charge, a run makes one death at
 //!   least and no second that charges (ADR-0223 D15).
 //!
@@ -79,13 +86,13 @@ use inf_foundation::CellId;
 use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::time::Nanos;
 use inf_store::fault::IDX_ADMIT_BUILD_REFUSE;
-use inf_store::limits::DEATH_RUN_CHARGES_MAX;
+use inf_store::limits::{DEATH_RUN_CHARGES_MAX, IDX_ALIAS_GROUP_MAX};
 use inf_store::{
-    AttachState, BackfillBudget, CellStore, EvictBudget, EvictionPolicy, ExpireCond, ExpiryBudget,
-    IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, InternalDeadline,
-    KeyHasher, Keyspace, MaintLimits, NsId, OrderedCursor, ParkedBy, PathMutation, PkRef,
-    PressureConfig, SetOptions, StopCause, StoreConfig, TrimAllowance, WriteClass,
-    index_key_encode,
+    AttachState, BackfillBudget, COLLISION_KEY_PREFIX, CellStore, EvictBudget, EvictionPolicy,
+    ExpireCond, ExpiryBudget, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec,
+    IndexState, InternalDeadline, KeyHasher, Keyspace, MaintLimits, NsId, OrderedCursor, ParkedBy,
+    PathMutation, PkRef, PressureConfig, SetOptions, StopCause, StoreConfig, TrimAllowance,
+    WriteClass, index_key_encode,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestCaseResult, TestRng, TestRunner};
@@ -98,6 +105,18 @@ const LATER_NS: u64 = 1_000_000_000;
 /// Two stores, databases 0 and 1: the turn is a store's, the pick the cell's.
 const STORES: usize = 2;
 const KEYS: u8 = 64;
+/// Each store's alias family, keys `KEYS` on: every member's key hashes as
+/// the others' (`COLLISION_KEY_PREFIX`), so one member's death with the rest
+/// held walks more members than a view holds, `Over` (ADR-0139 D9). Only
+/// `AliasOver` writes a member, and gives one a deadline.
+const ALIAS_MEMBERS: u8 = 10;
+const _: () = assert!(ALIAS_MEMBERS as usize == IDX_ALIAS_GROUP_MAX + 2);
+/// A member's document: one entry under each index, far under every cap.
+const ALIAS_DOC: Value = Value::Doc {
+    a: Arr { zeros: 1, nulls: 0 },
+    b: Arr { zeros: 1, nulls: 0 },
+    s: Strs { count: 1, len: STR_LEN_MIN },
+};
 /// B, the entry cap and the key-bytes cap, lowered so a document of at most
 /// 1,200 tape bytes reaches each (ADR-0223 D15).
 const LIMITS: MaintLimits = MaintLimits {
@@ -131,8 +150,9 @@ const STR_LEN_MAX: u8 = 64;
 const KEY_SUM_CHARGES: u16 = 1_020;
 const LIVE_MAX: usize = 3;
 const MOVES_MAX: usize = 200;
-/// The CI count: every index state judged over 20,000 schedules.
-const CASES: u32 = 20_000;
+/// The CI count: every index state judged over 18,000 schedules, about 190 s
+/// in a debug build.
+const CASES: u32 = 18_000;
 /// One group a tick: a tick slices once, so at most one walk begins in it.
 const SLICE: BackfillBudget = BackfillBudget { max_docs: 1, max_steps: 1 };
 const REST_TICKS: usize = 64;
@@ -366,7 +386,10 @@ impl Value {
 /// volatile key in its bracket, `k` too, so it answers `-OOM`; `Evict`, a
 /// MAINTAIN tick's expiry or eviction of every volatile key; `Run`, a run of
 /// deaths at a lowered budget, an eviction pass (one loop) or an expiry tick
-/// (a loop a store).
+/// (a loop a store). `GateTwo` is `Two` whose OOM gate, between step 1 and
+/// the first write, evicts every volatile key, the first key among them where
+/// the store has one, and then lets the writes run; `AliasOver`, the store's
+/// alias family written whole and its last member evicted.
 #[derive(Clone, Debug)]
 enum Move {
     Set { store: usize, key: u8, a: Arr, b: Arr, s: Strs },
@@ -391,6 +414,8 @@ enum Move {
     Gate { store: usize, key: u8 },
     Evict { expiry: bool },
     Run { per_store: bool },
+    GateTwo { store: usize, pick: u8, gap: u8, docs: [(Arr, Arr, Strs); 2] },
+    AliasOver { store: usize },
 }
 
 /// A document of 40 to 1,200 tape bytes, most of them small: its strings,
@@ -475,9 +500,13 @@ fn arb_move() -> impl Strategy<Value = Move> {
         1 => (store.clone(), key.clone(), arb_field(), arb_doc()).prop_map(
             |(store, key, field, (a, b, s))| Move::Void { store, key, field, a, b, s }
         ),
-        1 => (store, key).prop_map(|(store, key)| Move::Gate { store, key }),
+        1 => (store.clone(), key.clone()).prop_map(|(store, key)| Move::Gate { store, key }),
         1 => any::<bool>().prop_map(|expiry| Move::Evict { expiry }),
         1 => any::<bool>().prop_map(|per_store| Move::Run { per_store }),
+        1 => (store.clone(), key.clone(), 1..KEYS, arb_doc(), arb_doc()).prop_map(
+            |(store, pick, gap, one, two)| Move::GateTwo { store, pick, gap, docs: [one, two] }
+        ),
+        1 => store.prop_map(|store| Move::AliasOver { store }),
     ]
 }
 
@@ -571,6 +600,10 @@ struct Engaged {
     hook_parks: u64,
     /// Runs at a lowered budget that left a victim for the next.
     runs_cut: u64,
+    /// Two-key commands whose gate killed their first key, a write standing.
+    gate_first_key: u64,
+    /// Family members' `Over`s that stopped a holder or the builder.
+    alias_overs: u64,
 }
 
 /// Step 1 of a bracket over two keys.
@@ -660,7 +693,15 @@ fn ns(store: usize) -> NsId {
 }
 
 fn key_bytes(key: u8) -> Vec<u8> {
-    format!("k{key}").into_bytes()
+    if key < KEYS {
+        return format!("k{key}").into_bytes();
+    }
+    // A family member: the hashtag and a 16-byte tag hash alike, so the key
+    // hashes as every member's; its last 16 bytes make it a key of its own.
+    let mut out = COLLISION_KEY_PREFIX.to_vec();
+    out.extend_from_slice(&[b'f'; 16]);
+    out.extend_from_slice(&[key; 16]);
+    out
 }
 
 fn json(a: Arr, b: Arr, s: Strs) -> String {
@@ -1123,6 +1164,18 @@ impl Judge {
                 self.deaths(ks, &before, &dead, engaged)?;
             }
             Move::Run { per_store } => self.run(ks, &before, per_store, engaged)?,
+            Move::GateTwo { store, pick, gap, docs } => {
+                // The first key is one of the store's volatile keys where it
+                // has one: a key of 64 drawn at random is seldom volatile.
+                let volatile = &self.volatile[store];
+                let at = usize::from(pick) % volatile.len().max(1);
+                let first = volatile.iter().nth(at).copied().unwrap_or(pick);
+                let [(a, b, s), (c, d, t)] = docs;
+                let one = (first, Value::Doc { a, b, s });
+                let two = ((first + gap) % KEYS, Value::Doc { a: c, b: d, s: t });
+                self.gate_two(ks, &before, store, [one, two], engaged)?;
+            }
+            Move::AliasOver { store } => self.alias_over(ks, store, engaged)?,
             Move::Create { store, path } => self.create(ks, store, path),
             Move::Drop { pick } => {
                 if let Some(at) = self.pick(pick) {
@@ -1444,6 +1497,121 @@ impl Judge {
         self.deaths(ks, before, &dead, engaged)
     }
 
+    /// `JSON.SET` of two keys in one bracket whose OOM gate, between step 1
+    /// and the first write, evicts every volatile key, then lets the writes
+    /// run as a gate that freed its room would. A written key's death at the
+    /// gate forgets its old rows and its hook runs as another key's, so step
+    /// 4 measures both new states on what the store holds after the gate
+    /// (ADR-0223 D4, D5, D15, D17). Step 1 measured the old states before it.
+    fn gate_two(
+        &mut self,
+        ks: &mut Keyspace,
+        before: &Phases,
+        store: usize,
+        writes: [(u8, Value); 2],
+        engaged: &mut Engaged,
+    ) -> TestCaseResult {
+        let closed = self.indexes.iter().any(|ix| ix.store == store && ix.closed);
+        let begin = self.begin_two(before, store, writes.each_ref().map(|(key, _)| *key));
+        let keys = writes.each_ref().map(|(key, _)| key_bytes(*key));
+        ks.idx_bracket_enter(ns(store)).expect("the guard is free");
+        let Ok(bracket) = ks.idx_bracket_begin(ns(store), &[&keys[0], &keys[1]], None) else {
+            ks.idx_bracket_exit(ns(store));
+            let refused = closed || begin == Begin::Refused;
+            prop_assert!(refused, "two gated keys refused at step 1 that their holders hold");
+            return Ok(());
+        };
+        let victims = self.victims();
+        pressure(ks, 1);
+        let answer = ks.free_for_write(self.now);
+        pressure(ks, 0);
+        let dead = self.probe(ks, &victims);
+        let parks = self.death_parks(before, &dead, &[]);
+        for &(of, key) in &dead {
+            self.store_doc(of, key, None);
+        }
+        // A builder the hook parked left the bracket as a noted one does.
+        let hooked = self.builder(before, store).is_some_and(|ix| parks.contains(&ix.id));
+        let noted = matches!(begin, Begin::Open { noted: true }) || hooked;
+        let owed = self.admit_two(before, store, &writes, noted);
+        let now = self.now;
+        let target = ks.db_mut(store);
+        let written = writes.iter().zip(&keys);
+        let count =
+            written.take_while(|((_, value), key)| applied(target, key, Some(value), now)).count();
+        ks.idx_bracket_commit(ns(store), bracket);
+        ks.idx_bracket_exit(ns(store));
+        prop_assert!(answer.is_err(), "a 1-byte limit answers -OOM");
+        prop_assert!(!closed, "two gated keys admitted beside a closed index");
+        prop_assert!(begin != Begin::Refused, "two gated keys admitted past their holders' sums");
+        prop_assert_eq!(count, owed.applied, "two gated keys: the keys applied");
+        engaged.gate_deaths += u64::from(!dead.is_empty());
+        engaged.gate_first_key += u64::from(dead.contains(&(store, writes[0].0)) && count > 0);
+        engaged.deaths += dead.len() as u64;
+        let builder = self.builder(before, store).map(|ix| ix.id);
+        let mut parked = parks;
+        if let Some(id) = builder.filter(|id| owed.noted && count > 0 && !parked.contains(id)) {
+            parked.push(id);
+        }
+        for (key, value) in writes.into_iter().take(count) {
+            self.store_doc(store, key, Some(value));
+        }
+        let mut after = self.phases(ks);
+        for id in parked {
+            self.noted_parked((before, &mut after), id, StopCause::OwnMeasure)?;
+        }
+        prop_assert!(unmoved(before, &after), "two gated keys moved a state: {:?}", after);
+        for of in 0..STORES {
+            prop_assert_eq!(keys_of(ks, of), self.docs[of].len(), "store {}'s keys", of);
+        }
+        Ok(())
+    }
+
+    /// The store's alias family written whole, then its last member given a
+    /// deadline and evicted: its hook's walk meets the other members, more
+    /// than a view holds, so it is `Over` (ADR-0139 D9). It runs only where no
+    /// key is volatile, so the member's death is the pass's one and leaves the
+    /// other moves' victims alone, and the family is written before any
+    /// member is volatile: no write over a member walks its group.
+    fn alias_over(
+        &mut self,
+        ks: &mut Keyspace,
+        store: usize,
+        engaged: &mut Engaged,
+    ) -> TestCaseResult {
+        if !self.victims().is_empty() {
+            return Ok(());
+        }
+        let dying = KEYS + ALIAS_MEMBERS - 1;
+        for member in KEYS..=dying {
+            if self.docs[store].contains_key(&member) {
+                continue;
+            }
+            let before = self.phases(ks);
+            if !self.write(ks, &before, (store, member), Some(ALIAS_DOC), false, engaged)? {
+                return Ok(());
+            }
+        }
+        let before = self.phases(ks);
+        self.expire(ks, &before, (store, dying), false, engaged)?;
+        if !self.volatile[store].contains(&dying) {
+            return Ok(());
+        }
+        let before = self.phases(ks);
+        let victims = [(store, dying)];
+        let walks_over = ks.idx_counters_total().alias_walk_over;
+        let mut run = ks.death_run();
+        evict_pass(ks, self.now, &mut run);
+        ks.death_run_end(run);
+        let dead = self.probe(ks, &victims);
+        prop_assert_eq!(&dead, &victims, "the family's member outlived its eviction");
+        let walks_over = ks.idx_counters_total().alias_walk_over - walks_over;
+        let live = self.paths(&before, store, |phase| is_holder(phase) || is_building(phase));
+        prop_assert!(walks_over <= 1, "{} walks `Over` for one member's death", walks_over);
+        prop_assert!(live.is_empty() || walks_over == 1, "a member's walk past a view not `Over`");
+        self.deaths(ks, &before, &dead, engaged)
+    }
+
     /// A run of deaths at a budget of one charge: every death that charges
     /// spends it, so a run makes one at least and no second that charges
     /// (ADR-0223 D15). An eviction pass is one loop; an expiry tick one a
@@ -1509,7 +1677,9 @@ impl Judge {
     /// `dead` died outside any bracket's diff: each hook measures its state
     /// under the holders and the builder on one meter at the ceiling, each
     /// index on its own caps, so a builder that alone cannot hold one parks
-    /// by its own measure and no holder stops (I-M; ADR-0223 D9, D15).
+    /// by its own measure and no holder stops (I-M; ADR-0223 D9, D15). A
+    /// family member's hook is `Over` where its walk meets more members than
+    /// a view holds: nothing is measured (ADR-0139 D9, ADR-0223 D9).
     fn deaths(
         &mut self,
         ks: &Keyspace,
@@ -1517,22 +1687,15 @@ impl Judge {
         dead: &[(usize, u8)],
         engaged: &mut Engaged,
     ) -> TestCaseResult {
-        let mut parks = Vec::new();
-        for store in 0..STORES {
-            let Some(ix) = self.builder(before, store) else { continue };
-            let mut states = dead.iter().filter(|(of, _)| *of == store);
-            let docs = &self.docs[store];
-            let unfit = |&(_, key): &(usize, u8)| {
-                docs.get(&key).is_some_and(|old| !old.fits(Half::Removal, [ix.path]))
-            };
-            if states.any(unfit) {
-                parks.push(ix.id);
-            }
-        }
+        let overs = self.overs(dead);
+        let parks = self.death_parks(before, dead, &overs);
         for &(store, key) in dead {
             self.store_doc(store, key, None);
         }
         let mut after = self.phases(ks);
+        for store in overs {
+            self.over_stopped(store, (before, &mut after), engaged)?;
+        }
         for id in parks {
             engaged.hook_parks += 1;
             self.noted_parked((before, &mut after), id, StopCause::OwnMeasure)?;
@@ -1543,6 +1706,68 @@ impl Judge {
             let held = keys_of(ks, store);
             prop_assert_eq!(held, self.docs[store].len(), "store {}'s keys after deaths", store);
         }
+        Ok(())
+    }
+
+    /// The builders the hooks of `dead` park by their own measure: each that
+    /// alone cannot hold a dying state of its store, read before they die. A
+    /// store whose hook is `Over` measures nothing.
+    fn death_parks(&self, before: &Phases, dead: &[(usize, u8)], overs: &[usize]) -> Vec<u32> {
+        let mut parks = Vec::new();
+        for store in (0..STORES).filter(|store| !overs.contains(store)) {
+            let Some(ix) = self.builder(before, store) else { continue };
+            let mut states = dead.iter().filter(|(of, _)| *of == store);
+            let docs = &self.docs[store];
+            let unfit = |&(_, key): &(usize, u8)| {
+                docs.get(&key).is_some_and(|old| !old.fits(Half::Removal, [ix.path]))
+            };
+            if states.any(unfit) {
+                parks.push(ix.id);
+            }
+        }
+        parks
+    }
+
+    /// The stores where a dying family member's walk is `Over`: its store
+    /// holds more of the other members than a view holds. Read before they
+    /// die; a member dies only alone in its store (`alias_over`).
+    fn overs(&self, dead: &[(usize, u8)]) -> Vec<usize> {
+        let mut out = Vec::new();
+        for &(store, key) in dead.iter().filter(|(_, key)| *key >= KEYS) {
+            let member = |other: &&u8| **other >= KEYS && **other != key;
+            if self.docs[store].keys().filter(member).count() > IDX_ALIAS_GROUP_MAX {
+                out.push(store);
+            }
+        }
+        out
+    }
+
+    /// A hook's `Over` in `store` (ADR-0223 D9, D12, D18): each holder vetoed,
+    /// the builder parked by it, neither by its own measure, so *kept* stays;
+    /// a queued, parked or vetoed index is in no plan. `after` reads them as
+    /// unmoved.
+    fn over_stopped(
+        &mut self,
+        store: usize,
+        (before, after): (&Phases, &mut Phases),
+        engaged: &mut Engaged,
+    ) -> TestCaseResult {
+        let over = ParkedBy::Stop(StopCause::Over);
+        let mut stopped = 0u64;
+        for ix in self.indexes.iter_mut().filter(|ix| ix.store == store) {
+            let (judged, phase) = match before[&ix.id] {
+                Some(AttachState::Converged) => (Stopped::Vetoed, AttachState::Vetoed),
+                Some(AttachState::Building(_)) => {
+                    (Stopped::Parked(over), AttachState::Parked(over))
+                }
+                _ => continue,
+            };
+            prop_assert_eq!(after[&ix.id], Some(phase), "index {} after an `Over`", ix.id);
+            ix.stopped = Some(judged);
+            after.insert(ix.id, before[&ix.id]);
+            stopped += 1;
+        }
+        engaged.alias_overs += u64::from(stopped > 0);
         Ok(())
     }
 
@@ -2115,6 +2340,8 @@ fn a_schedule_keeps_every_index_state_judged() {
         ("gate_own_key", engaged.gate_own_key),
         ("deaths", engaged.deaths),
         ("runs_cut", engaged.runs_cut),
+        ("gate_first_key", engaged.gate_first_key),
+        ("alias_overs", engaged.alias_overs),
     ];
     for (name, count) in floors {
         assert!(count > 0, "VACUOUS: {name} never reached ({engaged:?})");
