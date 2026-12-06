@@ -109,8 +109,10 @@ pub(crate) fn verdict(site: Site, role: Role, stop: EvalStop, keys: usize) -> Ve
             Verdict::Park(StopCause::OwnMeasure)
         }
         (Site::Walk, Role::KeptCounted) => Verdict::Strike,
+        // A holder's own stop at the hook is its cause: a cap's its own measure,
+        // its death scratch's a shortage, which leaves *kept* (ADR-0223 D18).
         // The caller degrades each holder after a spent meter's with `Sweep`.
-        (Site::Hook, Role::Holder) => Verdict::Degrade(StopCause::OwnMeasure),
+        (Site::Hook, Role::Holder) => Verdict::Degrade(cause),
         (Site::CommitHalf, Role::Holder) => Verdict::Degrade(StopCause::Sweep),
         (Site::Replay, Role::Holder) => Verdict::DiscardLoaded,
         (Site::Step1 | Site::Hook | Site::CommitHalf, Role::KeptCounted)
@@ -202,8 +204,7 @@ mod tests {
                 assert_eq!(at(Site::Walk, Role::KeptBuilding), Verdict::Park(cause(stop)));
                 assert_eq!(at(Site::Walk, Role::KeptCounted), Verdict::Strike);
                 assert_eq!(at(Site::Walk, Role::Building), Verdict::Park(cause(stop)));
-                let hook = Verdict::Degrade(StopCause::OwnMeasure);
-                assert_eq!(at(Site::Hook, Role::Holder), hook);
+                assert_eq!(at(Site::Hook, Role::Holder), Verdict::Degrade(cause(stop)), "{stop:?}");
                 assert_eq!(at(Site::CommitHalf, Role::Holder), Verdict::Degrade(StopCause::Sweep));
                 for site in [Site::Hook, Site::CommitHalf] {
                     for role in [Role::KeptBuilding, Role::Building] {

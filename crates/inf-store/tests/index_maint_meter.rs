@@ -1652,6 +1652,34 @@ fn a_hook_shortage_keeps_the_kept_builder_counted() {
     assert_builder_kept(&mut ks);
 }
 
+/// ADR-0223 D18: the gate's hook vetoes a holder for its death scratch's
+/// shortage, no measure of its own, so the holder stays kept: a later write
+/// of a state it cannot hold, under a lowered B, is refused (`KeptCounted`).
+#[test]
+fn a_hook_shortage_leaves_a_holder_kept() {
+    use inf_foundation::fault::{self, FaultSpec};
+    use inf_store::fault::IDX_SCRATCH_REFUSE;
+    let mut ks = keyspace(&["$.h[*]".to_string()]);
+    put(&mut ks, b"d0", r#"{"h":[0]}"#);
+    put_volatile(&mut ks, b"v", r#"{"h":[9]}"#);
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[b"k9"], None).expect("admitted");
+    fault::arm(IDX_SCRATCH_REFUSE, FaultSpec::Always);
+    gate_evicts_volatile(&mut ks);
+    let fired = fault::fired(IDX_SCRATCH_REFUSE);
+    fault::disarm(IDX_SCRATCH_REFUSE);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+    assert!(fired >= 1, "VACUOUS: no scratch growth was refused");
+    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the hook vetoed the holder");
+    let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    let past = format!(r#"{{"h":{}}}"#, array(1_100, "1"));
+    let red = "a write the vetoed holder cannot hold admitted: its shortage took *kept*";
+    let flood = Err(OpError::IndexMaintenance(IdxMaintRefusal::EntryFlood));
+    assert_eq!(set_all(&mut ks, &[(b"k9", past)]), flood, "{red}");
+}
+
 /// W22 (ADR-0223 D15, D18), a move under a build: a served index rebuilt
 /// waits kept and queued behind a walking build, and a document the two
 /// cannot hold together under a lowered B is renamed to a key the walk has
