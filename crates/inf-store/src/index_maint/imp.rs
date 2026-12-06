@@ -2119,6 +2119,14 @@ impl CellIndexes {
         let both = scratch.new_sums.plus(scratch.apart_sum().unwrap_or_default().span());
         let caps = self.limits;
         debug_assert!(both.span().past(&caps).is_none(), "the two shares pass the entry cap");
+        // The build's running sum is its live rows of `new`, recounted in one
+        // pass (ADR-0223 D10, D15); not under the plant that sums those rows
+        // with the holders' and leaves it stale.
+        let apart = scratch.apart_sum().filter(|_| !cfg!(inf_canary_step4_sums_shared));
+        if let Some(sum) = apart {
+            let live = scratch.new_span(0..scratch.new.len()).build;
+            debug_assert!(live == sum.span(), "the build's sum is not its live rows");
+        }
         if let Some(build) = scratch.build {
             let building = self.table.builder().map(|(ord, _)| ord);
             let ord = Some(usize::from(build.ord));
