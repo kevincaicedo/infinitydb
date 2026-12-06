@@ -2738,6 +2738,26 @@ EOF
 nf_case "rule 5: a '\"' char literal opens no string" 1 "rule 5, a field of OddQuote" <<'EOF'
 pub struct OddQuote(Wrap<{ b'"' }>, pub u8, Wrap<{ "x".len() as u8 }>);
 EOF
+# An array length is read opaque from its `;` to its `]`: a shift or a compare there is no
+# generics. Unread, Shl's << left the header open (a scope error), and Shr's >> closed it early
+# with the later compare rebalancing the count (green, its field unread).
+nf_case "rule 5: an array length's << opens no generics" 2 "rule 5, a field of Shl" <<'EOF'
+pub struct Shl<T = [u8; 1 << 2]> {
+    pub planted: T,
+}
+EOF
+nf_case "rule 5: an array length's >> closes no generics" 2 "rule 5, a field of Shr" <<'EOF'
+pub struct Shr<T = [u8; 8 >> 1]> {
+    pub planted: T,
+}
+const LESS: bool = 1 < 2 && 3 < 4;
+EOF
+nf_case "rule 5: an array length's own brackets are counted to its ]" 2 \
+    "rule 5, a field of Indexed" <<'EOF'
+pub struct Indexed<T = [[u8; SIZES[0] << 1]; 2]> {
+    pub planted: T,
+}
+EOF
 cat >>"$NS_ROOT/$NSM" <<'EOF'
 macro_rules! make {
     (struct $name:ident) => {

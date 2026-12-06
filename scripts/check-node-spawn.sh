@@ -69,7 +69,8 @@
 #     next `*/`;
 #   - rule 5 reads the bodies the `struct` keyword opens in the module's own
 #     file, char and string literals emptied by the same per-line count, a
-#     brace inside a header's generics or brackets read as a const block,
+#     brace inside a header's generics or brackets read as a const block, an
+#     array length read whole from its `;` to its `]`,
 #     and takes every `pub` inside a body for a field's visibility: not a
 #     `union`, a visibility a macro writes, a struct of the module declared
 #     in another file, nor a `pub const` or `pub static` that holds a path;
@@ -335,7 +336,8 @@ function word_at(s, i, w,   before, after) {
 # keyword `struct` opens a header; its first `{` or `(` outside the generics
 # and brackets opens the body (a `(` after `where` opens a bound, not the
 # body), and `;` there ends a unit struct. Inside the generics or brackets a
-# brace opens a const block, read whole; a `>` after `-` or `=` is an arrow.
+# brace opens a const block, read whole; a `;` inside brackets opens an array
+# length, read whole to its `]`; a `>` after `-` or `=` is an arrow.
 # A `struct`, `impl` or `fn` item met before the body opens is a scope error.
 # The body ends at its matching `}` or `)`, and every `pub` inside it is the
 # visibility of a field: no type holds the keyword.
@@ -372,12 +374,18 @@ function fields(text, l,   i, c, n, pad) {
                 state5 = 0
                 continue
             }
-            if (c == "{" && (angle5 != 0 || square5 != 0)) {
+            if (opaque5 > 0) {
+                # inside an array length: only its own brackets count, to its `]`
+                if (c == "[") { opaque5++ }
+                else if (c == "]" && --opaque5 == 0) { square5-- }
+            } else if (c == "{" && (angle5 != 0 || square5 != 0)) {
                 brace5++
             } else if (c == "}" && brace5 > 0) {
                 brace5--
             } else if (brace5 > 0) {
                 # inside a const block: nothing there bounds the header
+            } else if (c == ";" && square5 > 0) {
+                opaque5 = 1
             } else if (c == "[") {
                 square5++
             } else if (c == "]") {
