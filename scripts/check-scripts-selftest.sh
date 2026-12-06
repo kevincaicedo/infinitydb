@@ -10256,13 +10256,13 @@ FUZZ=./scripts/check-fuzz-targets.sh
 # assignment shape (an inline `$(…)` in the echo drops its status) at the
 # commit the matrix job checks out, each fuzz call names the row's target and
 # seeds in its own command, its step the row's directory, each cargo-deny call
-# the row's manifest; the nightly, the full smoke and PR CI's cargo-deny each read their
-# mode; PR CI's one-target smoke, `resp_parse`, is the one literal (D3), and
-# its step runs no cargo-deny; and the justfile runs cargo-deny only in
-# `deny`, each call over `--matrix deny`'s row. A list kept by hand beside the
-# census would pass every other gate. Stdlib python, a line-and-indent reader
-# of these files' layout that fails closed, as legs_cover: it judges a call
-# written unquoted on one line of a step (jobs at two columns, steps at
+# the row's manifest; the nightly, the full smoke and PR CI's cargo-deny each
+# read their mode; PR CI's one-target smoke, `resp_parse`, is the one literal
+# (D3), and its step runs no cargo-deny; and the justfile runs cargo-deny only
+# in `deny`, each call over `--matrix deny`'s row. A list kept by hand beside
+# the census would pass every other gate. Stdlib python, a line-and-indent
+# reader of these files' layout that fails closed, as legs_cover: it judges a
+# call written unquoted on one line of a step (jobs at two columns, steps at
 # `      - `) or of a recipe, and any other spelling of a fuzz run or of
 # cargo-deny (the reader's first comment lists them), in any case or quoting,
 # folded or continued across lines, is red: a call it cannot place. It
