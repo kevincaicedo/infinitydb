@@ -240,12 +240,13 @@ just deny
 `scripts/` (dependency DAG, cell deny-list, fault points, fsync fail-stop,
 panic policy, release-assert inventory, unsafe inventory and crate roots,
 shipping features, file length and line width, lint ratchet and scopes,
-documentation links); the gates' own self-test, which runs each gate on
-planted cases and requires each to exit non-zero (a case written with
-`expect_red_because` also requires its cause in the gate's output); clippy
-with `-D warnings`; and the tests of the workspace and of two feature sets,
-each test a process of its own under `cargo nextest run`, which runs every
-test binary even after a red, and their doctests under `cargo test --doc`.
+documentation links); clippy with `-D warnings`; the gates' own self-test,
+after clippy so a compile or lint red stops the run first, which runs each
+gate on planted cases and requires each to exit non-zero (a case written
+with `expect_red_because` also requires its cause in the gate's output);
+and the tests of the workspace and of two feature sets, each test a process
+of its own under `cargo nextest run`, which runs every test binary even
+after a red, and their doctests under `cargo test --doc`.
 The `check` recipe in the [`justfile`](justfile) is the exact list. While
 you edit one crate, its clippy and `cargo nextest run -p <crate>` are the
 quick loop.

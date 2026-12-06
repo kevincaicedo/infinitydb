@@ -52,6 +52,12 @@ impl Holdings {
 /// Reads all three halves for `root`, whose regular files may hold only the
 /// `residual` (absolute or relative to the working directory; each must be a
 /// regular file under the root).
+///
+/// Cost: O(files × residual) compares, each walked file searched for in the
+/// residual still unmatched, one `lstat` a file, plus one read of the
+/// descriptor table and of the maps. A leg's residual is its flush's few tier
+/// files, so a linear search is the cheapest; a residual of thousands would
+/// want a sorted or hashed set.
 pub fn holdings(root: &Path, residual: &[PathBuf]) -> Holdings {
     let root = std::fs::canonicalize(root)
         .unwrap_or_else(|e| panic!("the leg's root {} does not resolve: {e}", root.display()));

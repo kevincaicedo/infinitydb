@@ -445,7 +445,10 @@ expect_red_because "driver: a helper making \"\$work/\$name\" makes only what it
 # Every way the lint counts a name as made: each r_ group reads a name its form
 # does not make and is refused, each g_ group reads what its form made and runs
 # green. Quoted text and heredoc bodies make nothing; a read before the making
-# is red; a helper hands a name it was passed on to the helper it calls.
+# is red; a helper hands a name it was passed on to the helper it calls. A form
+# the lint does not read is refused: an unquoted heredoc body naming `$work`, a
+# backquote, a `${work<op>…}` other than the guard `${work:?}`; an exported
+# assignment is a read, and an `rm` reads nothing.
 f=$(drv_fixture forms 'mk_whole() { local name=$1; mkdir -p "$work/$name"; }' \
     'mk_pre() { mkdir -p "$work/p-$1"; }' 'mk_suf() { : >"$work/$1.s"; }' \
     'mk_via() { mk_pre "$1"; }' 'rd_pre() { test -e "$work/p-$1"; }' \
@@ -476,6 +479,12 @@ f=$(drv_fixture forms 'mk_whole() { local name=$1; mkdir -p "$work/$name"; }' \
     'expect red "x" test -e "$work/x"' '}' \
     'group_r_heredoc() {' 'cat >/dev/null <<'"'"'H'"'"'' 'mkdir -p "$work/x"' 'H' \
     'expect red "x" test -e "$work/x"' '}' \
+    'group_r_heredoc_live() {' 'expect red "x" sh <<H' 'cd "$work/x"' 'H' '}' \
+    'group_r_backquote() {' 'x=`ls "$work/x"`' '}' \
+    'group_r_export() {' 'export INF_X="$work/x"' '}' \
+    'group_r_declare_x() {' 'declare -x INF_X="$work/x"' '}' \
+    'group_r_braced_guard() {' 'expect red "x" test -e "${work:?}/x"' '}' \
+    'group_r_braced_op() {' 'mkdir -p "$work/x"' 'expect green "x" test -d "${work%/}/x"' '}' \
     'group_g_whole() {' 'mk_whole x' 'expect green "mk_whole x made x" test -d "$work/x"' '}' \
     'group_g_prefix() {' 'mk_pre x' 'expect green "mk_pre x made p-x" test -d "$work/p-x"' '}' \
     'group_g_suffix() {' 'mk_suf x' 'expect green "mk_suf x made x.s" test -f "$work/x.s"' '}' \
@@ -502,6 +511,16 @@ f=$(drv_fixture forms 'mk_whole() { local name=$1; mkdir -p "$work/$name"; }' \
     'expect green "o1, o2" ls "$work"/o[12]' '}' \
     'group_g_loop() {' \
     'for v in a b; do : >"$work/d-$v"; expect green "d-$v" test -f "$work/d-$v"; done' '}' \
+    'group_g_heredoc_live() {' 'cat >"$work/h" <<H' 'a $SELFTEST_LIB_DIR b' 'H' \
+    'expect green "h" test -f "$work/h"' '}' \
+    'group_g_dollar_paren() {' 'mkdir -p "$work/x"' 'x=$(ls -d "$work/x")' \
+    'expect green "x" test -d "$x"' '}' \
+    'group_g_export() {' 'mkdir -p "$work/x"' 'export INF_X="$work/x"' \
+    'expect green "x" test -d "$INF_X"' '}' \
+    'group_g_declare_x() {' 'mkdir -p "$work/x"' 'declare -x INF_X="$work/x"' \
+    'expect green "x" test -d "$INF_X"' '}' \
+    'group_g_braced() {' 'mkdir -p "${work}/x"' 'expect green "x" test -d "${work:?}/x"' '}' \
+    'group_g_rm() {' 'rm -rf "${work:?}/gone"' 'expect green "a removal reads nothing" true' '}' \
     'group_g_log() {' 'expect green "a case" true' 'expect green "its log" test -f "$work/log"' '}')
 drv_forms_red() { # the lint is red, naming each r_ group once and no g_ group
     local out g n=0
@@ -514,10 +533,10 @@ drv_forms_red() { # the lint is red, naming each r_ group once and no g_ group
             return 1
         }
     done
-    [ "$n" -eq 20 ] && ! grep -q '^SELFTEST LINT: group_g_' <<<"$out" &&
+    [ "$n" -eq 26 ] && ! grep -q '^SELFTEST LINT: group_g_' <<<"$out" &&
         grep -qx "selftest lint: .* calls followed, $n unbuilt fixture(s)" <<<"$out"
 }
-expect green "driver: the lint refuses the unbuilt read of each of 20 forms, naming its group" \
+expect green "driver: the lint refuses the unbuilt read of each of 26 forms, naming its group" \
     drv_forms_red "$f"
 drv_forms_green() { # each g_ group runs green: what the lint counts as made exists
     local g n=0
@@ -529,10 +548,16 @@ drv_forms_green() { # each g_ group runs green: what the lint counts as made exi
             return 1
         }
     done
-    [ "$n" -eq 19 ]
+    [ "$n" -eq 25 ]
 }
-expect green "driver: each of 19 forms the lint counts as making makes what it reads (controls)" \
+expect green "driver: each of 25 forms the lint counts as making makes what it reads (controls)" \
     drv_forms_green "$f"
+# The lint's known limit (its docstring): an assignment is taken as making its
+# path, and a read through the variable is not seen, so this vacuous read is
+# green. A lint that closes the limit turns the case red, and it changes then.
+f=$(drv_fixture limit 'group_one() {' 'local r="$work/empty"' 'expect red "b" test -e "$r/x"' '}')
+expect green "driver: the lint's known limit: an assignment is a promise, a read through it unseen" \
+    drv_run "$f" --lint
 # Two groups at once: each waits until the other has started (so they overlap),
 # then finds its own fixture and not the other's, and its own case log only.
 f=$(drv_fixture overlap \
@@ -5653,10 +5678,11 @@ expect_output "release-asserts: resolved pointers are counted" "1 proof pointers
 # piped stripper took SIGPIPE under pipefail once the file outgrew the
 # pipe buffer (plane.rs at 320 KiB went red on an unrelated edit). The
 # fixture defines the symbol first and then outgrows any pipe buffer.
+ra_filler=$(awk 'BEGIN { for (i = 0; i < 12000; i++) printf "pub fn filler_%d(n: usize) -> usize { n + %d }\n", i, i }')
 root_big=$(fixture ra-early-def-large-file <<EOF
 pub fn write(len: usize) { assert!(len <= 255, "caller validated the length"); }
 pub fn check_bounds(len: usize) -> bool { len <= 255 }
-$(awk 'BEGIN { for (i = 0; i < 12000; i++) printf "pub fn filler_%d(n: usize) -> usize { n + %d }\n", i, i }')
+$ra_filler
 EOF
 )
 inventory "$root_big" <<'EOF'
