@@ -48,11 +48,7 @@ pub const IDX_MAINT_RULES: inf_log::IdxSidecarRules =
         None => panic!("the maintenance-rules version outgrew the sidecar's three bits"),
     };
 
-/// Hard cap on scratch entries per bracket phase (bounded everything): a
-/// mutation whose pre-image, post-image or post-image bound would exceed
-/// it is refused typed before anything changes (ADR-0223 D5: the
-/// pre-half's flood check and the admit's).
-pub const BRACKET_ENTRY_CAP: usize = 65_536;
+pub use crate::limits::BRACKET_ENTRY_CAP;
 
 /// Retained bracket scratch per store (ADR-0139 D10): a
 /// pathological wildcard document grows the scratch to its match set —

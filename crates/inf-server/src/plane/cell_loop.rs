@@ -1298,8 +1298,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 let budget = cx.budget(GroupClass::Maintenance);
                 if budget > 0 {
                     let slice = inf_store::BackfillBudget {
-                        max_docs: budget.saturating_mul(4).min(MAX_BACKFILL_DOCS_PER_TICK),
-                        max_steps: budget.saturating_mul(32).min(MAX_BACKFILL_STEPS_PER_TICK),
+                        max_docs: budget
+                            .saturating_mul(4)
+                            .min(inf_store::limits::BACKFILL_TICK_DOCS_MAX),
+                        max_steps: budget
+                            .saturating_mul(32)
+                            .min(inf_store::limits::BACKFILL_TICK_STEPS_MAX),
                     };
                     let stats = store.idx_backfill_tick(cx.now, slice);
                     let units = (stats.docs_scanned + stats.reaped).min(u64::from(u32::MAX)) as u32

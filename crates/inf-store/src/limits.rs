@@ -38,6 +38,24 @@ pub const IDX_ALIAS_REHASH_MAX: usize = 16;
 /// allocates nothing. Crossing (a 9th view member) ⇒ `AliasWalk::Over`.
 pub const IDX_ALIAS_GROUP_MAX: usize = 8;
 
+/// Entries one bracket phase may hold, the holders', the kept and the
+/// building index's summed (ADR-0223 D5, D15). Owner: the bracket's sums.
+/// Crossing: step 4 refuses the write typed, `ERR index limit reached`,
+/// before anything changes; a building index that is not kept stops alone
+/// and the write succeeds; a walk parks its index.
+pub const BRACKET_ENTRY_CAP: usize = 65_536;
+
+/// Documents one MAINTAIN tick of the index walk measures, at most
+/// (ADR-0216 D16): the plane scales a tick's dial by its deficit up to this.
+/// Owner: the plane's backfill slice. Crossing: the tick ends; a client
+/// observes pacing.
+pub const BACKFILL_TICK_DOCS_MAX: u32 = 1024;
+
+/// Home groups one MAINTAIN tick of the index walk visits, at most
+/// (ADR-0216 D16), so a large sparse table is walked in bounded slices.
+/// Owner and crossing as [`BACKFILL_TICK_DOCS_MAX`]'s.
+pub const BACKFILL_TICK_STEPS_MAX: u32 = 8192;
+
 /// Encoded index-key bytes one bracket phase may hold (ADR-0139 D10;
 /// **Proposed** value). Without it a ≈ 1 MiB document under 64 indexes
 /// reaches 65,536 × 1,024 B = 64 MiB per phase. Crossing: a pre-image ⇒

@@ -220,7 +220,10 @@ Status column tracks arrival.
   admit (`IdxMaintRefusal::{ReserveMemory, ReserveIds, EntryFlood,
   NoBracket, RebuildWindowWalking, RebuildWindowStopped}`; fault points
   `idx_reserve_refuse` at the admit's reservation, `idx_heap_full` for the
-  heap's ceiling there, `idx_scratch_refuse`), each answered before any
+  heap's ceiling there, `idx_scratch_refuse`; `idx_new_side_build_refuse`
+  and `idx_admit_build_refuse` at a building index's share of a key's new
+  side and of step 4's entry set, whose refusal stops that index alone and
+  the write goes on (ADR-0223 D10, D17)), each answered before any
   effect in its class (ADR-0172): `EntryFlood` and `ReserveIds` (a tree's
   node ids or heap chunks cannot hold the need) as `ERR index limit
   reached`, `ReserveMemory` as `OOM index reservation refused`, `NoBracket` as
@@ -251,15 +254,29 @@ Status column tracks arrival.
   `alias_groups`, `cover_alias`, `cover_overwrite`, `alias_walk_over`,
   `alias_walk_groups_max` (a maximum), `gate_forget`, `prune_void`,
   `bracket_lost`, `window_refused`, `admit_calls`, `staged_at_close`,
-  `stages_discarded`, `reserve_chunks`, `reserve_refused`, via
+  `stages_discarded`, `reserve_chunks`, `reserve_refused`, and the
+  maintenance meter's `meter_refused`, `meter_removal_degraded`,
+  `prune_counted`, `kept_struck` (ADR-0223 D8), via
   `Keyspace::idx_counters[_total]`; `INFO stats` renders the fold as
   `idx_*`; `INF.IDX LIST` (S10) renders per-index detail.
+- **A run of deaths (ADR-0223 D15):** a death's hook returns its charges
+  and the entries it offered (`DeathCharges`). `DeathRun` spends
+  `limits::DEATH_RUN_CHARGES_MAX` (2²²) of charges: one run a command's OOM
+  gate (`free_for_write`, `ns_free_for_write`), one a MAINTAIN tick
+  (`Keyspace::death_run`, passed to `expire_tick` and then `evict_tick`,
+  ended by `death_run_end`). It is read after each death: an eviction pass
+  stops, the wheel cuts after the fire, the sweep after the chunk's death
+  without walking that chunk. A gate it cut answers `-OOM` where its limit
+  is still passed; the next tick goes on (`idx_death_runs_cut`).
 
 ## Backfill surface (M4.5-S05, ADR-0216 D7, D14–D19 — the backfill machine as built)
 
 - **The tick:** `Keyspace::idx_backfill_tick(now, BackfillBudget)` —
   registry sync (job create / rebuild-reset / drop / park) then budgeted
-  walk slices, tick-granularity round-robin across jobs. **Serving cells
+  walk slices, tick-granularity round-robin across jobs. A tick spends
+  `WALK_TICK_CHARGES_MAX` units: a document's charges, 20 + ⌈key bytes /
+  16⌉ an entry offered to a tree, and a record reaped 20 with its hook's
+  charges and the entries it offered (ADR-0223 A1 rule 1). **Serving cells
   only**: the plane gates on recovery completion (replay maintains
   nothing by default, ADR-0076 D7). The walk is `CellStore`-resident on
   the reverse-binary home-group enumeration (the SCAN guarantee), reaps
