@@ -1361,10 +1361,25 @@ impl CellIndexes {
         self.scratch.open = true;
     }
 
-    /// The sweep (ADR-0223 D12): every participating index stops, the
-    /// blast radius of a bracket-level trip. The document mutation
-    /// stands; serving refuses until rebuild.
+    /// Step 1's sweep (ADR-0223 D12): every participating index stops, the
+    /// blast radius of a bracket-level trip. The document mutation stands;
+    /// serving refuses until rebuild. The bracket goes on to its admits, so
+    /// the builder among them leaves by the one cut, as at every exit (D17):
+    /// its rows go, and a kept one keeps its bit, as the sweep leaves *kept*
+    /// (D18).
     fn sweep(&mut self) {
+        let set = self.scratch.participating;
+        self.stop_mask(set, StopCause::Sweep);
+        if self.scratch.build.is_some_and(|build| set & (1u64 << build.ord) != 0) {
+            self.build_leaves(StopCause::Sweep);
+        }
+    }
+
+    /// The commit half's sweep (ADR-0223 D12): every participating index
+    /// stops, and the bracket ends in the same call, `clear_scratch` taking
+    /// every share. No cut: nothing reads the share after, and once the
+    /// diff has sorted `old` its rows lie at no length.
+    fn sweep_closing(&mut self) {
         self.stop_mask(self.scratch.participating, StopCause::Sweep);
     }
 
@@ -1393,7 +1408,7 @@ impl CellIndexes {
     fn apply(&mut self, mode: MaintMode, ctx: &AliasCtx<'_>, max_matches: u32, keep: Keep) {
         debug_assert!(self.scratch.open, "apply without an open bracket");
         if fault::fire(crate::fault::IDX_APPLY_TRIP) {
-            self.sweep();
+            self.sweep_closing();
             self.clear_scratch();
             return;
         }
@@ -1422,7 +1437,7 @@ impl CellIndexes {
             }
             DiffEnd::WalkOver => {
                 self.store_counters.alias_walk_over += 1;
-                self.sweep();
+                self.sweep_closing();
             }
         }
         self.scratch.bytes = bytes;
@@ -2580,7 +2595,7 @@ impl CellStore {
             // owned, so only a lowered removal start, a defect or a plant
             // reaches this. The mutation stands and the participating
             // indexes stop, counted.
-            self.idx.sweep();
+            self.idx.sweep_closing();
             self.idx.clear_scratch();
             return;
         }
