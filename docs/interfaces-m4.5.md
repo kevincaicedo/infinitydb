@@ -278,7 +278,7 @@ Status column tracks arrival.
   16⌉ an entry offered to a tree, and a record reaped 20 with its hook's
   charges and the entries it offered (ADR-0223 A1 rule 1). **Serving cells
   only**: the plane gates on recovery completion (replay maintains
-  nothing by default, ADR-0076 D7). The walk is `CellStore`-resident on
+  nothing by default, ADR-0139 D7). The walk is `CellStore`-resident on
   the reverse-binary home-group enumeration (the SCAN guarantee), reaps
   expired records on encounter, and inserts via the attach block's
   idempotent `backfill_insert_doc`.

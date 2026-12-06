@@ -1126,7 +1126,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         // on the Maintenance class, then readiness publication and the D7
         // catalog flip. Guarded on registry emptiness (one Vec-len load
         // when the feature is unused) and on recovery completion — replay
-        // maintains nothing by default (ADR-0076 D7), so a walk over a
+        // maintains nothing by default (ADR-0139 D7), so a walk over a
         // half-replayed store would go stale silently.
         self.maintain_backfill(cx);
         // ---- CLIENT KILL sweep: the registry carries each id's slab key

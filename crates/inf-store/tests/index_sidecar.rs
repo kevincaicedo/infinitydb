@@ -383,7 +383,7 @@ fn load_sections(loader: &mut SidecarLoader, ks: &mut Keyspace, fs: &MemFs, path
 }
 
 /// A fresh "rebooted" node: same catalog, phase-A corpus replayed with
-/// maintenance unarmed (the boot default — ADR-0076 D7).
+/// maintenance unarmed (the boot default — ADR-0139 D7).
 fn rebooted(source: &Keyspace, corpus: &[(Vec<u8>, Vec<u8>)], now: Nanos) -> Keyspace {
     rebooted_with(StoreConfig::default(), source, corpus, now)
 }

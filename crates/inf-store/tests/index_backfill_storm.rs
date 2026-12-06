@@ -27,7 +27,7 @@
 //! - 7 — K deleted before W scanned it — — — removal misses (legal); W never emits a dead key
 //! - 8 — K deleted then re-created mid-walk — composition of 6/7 then 2/3 — composition
 //! - 9 — K expired-but-unreaped when W arrives — — — W reaps on encounter; the death hook removes
-//!   write-time entries — keeps the ADR-0076 D4 physical-view invariant
+//!   write-time entries — keeps the ADR-0139 D2 physical-view invariant
 //! - 10 — K expires after W scanned it — W inserted — the later reap's death hook removes them —
 //!   post-convergence this is the `Strict` found assert
 //! - 11 — rehash (doubling) mid-walk — W may emit K twice — — — at-least-once emission; duplicates

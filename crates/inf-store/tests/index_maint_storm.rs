@@ -1,5 +1,5 @@
 //! M4.5-S04 — the maintenance hook's correctness suite (plan S04 ACs;
-//! contract ADR-0072 D3/D5/D6/D7, mechanics ADR-0076).
+//! contract ADR-0072 D3/D5/D6/D7, mechanics ADR-0139).
 //!
 //! The compass property is **local equivalence**: after any interleaving
 //! of mutations, expiry, and eviction, every attached tree's contents
@@ -510,7 +510,7 @@ fn flush_truncates_trees_but_keeps_declarations() {
 }
 
 /// COPY maintains the destination's entries under new pk refs — the
-/// same-db mini-bracket and the cross-db `copy_between` leg (ADR-0076
+/// same-db mini-bracket and the cross-db `copy_between` leg (ADR-0139
 /// D3's named exception).
 #[test]
 fn copy_maintains_destination_entries() {
@@ -669,7 +669,7 @@ fn static_prune_skips_disjoint_path_mutations() {
 
 /// Declarations that predate materialization install their trees when
 /// the store materializes; a re-seed resyncs stale attaches (the
-/// ADR-0076 D1 sync points).
+/// ADR-0139 D1 sync points).
 #[test]
 fn attach_blocks_sync_at_materialization_and_seed() {
     let ns = NsId(5);
@@ -710,7 +710,7 @@ fn attach_blocks_sync_at_materialization_and_seed() {
     assert!(tree_entries(&ks, ns, IndexId(1)).is_empty(), "rebuild resets contents");
 }
 
-/// Replay maintenance (ADR-0072 D4 / ADR-0076 D7): with the dial armed,
+/// Replay maintenance (ADR-0072 D4 / ADR-0139 D7): with the dial armed,
 /// applying the log records reproduces exactly the live-path trees —
 /// rebuild ≡ live, one code path. With the dial off (the boot default),
 /// replay maintains nothing.

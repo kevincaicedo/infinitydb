@@ -439,7 +439,7 @@ fn damaged_sidecar_body_rebuilds_one_index_and_boots() {
 
 /// F-L07-04 (full-codebase review, lane L07; ADR-0078 A1) at the
 /// recovery-driver tier: a trip during the `CatchUp` tail — planted
-/// through `idx_apply_trip`, the ADR-0076 D5 post-half backstop, in the
+/// through `idx_apply_trip`, the ADR-0139 D5 post-half backstop, in the
 /// first replayed bracket — turns the load into a rebuild. The cell
 /// never reports `Ready` over a tree the veto says stopped tracking the
 /// tail; the S05 machine rebuilds from zero. Row `degraded-tail-rebuilds`

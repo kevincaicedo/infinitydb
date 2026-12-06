@@ -1,7 +1,7 @@
 //! The data directory's key-hash secret (ADR-0094 D2): `key-hash.toml`.
 //!
 //! Every index a data directory persists — the checkpoint's `(hash,
-//! addr)` refs, the tiered sidecar's 64-bit hashes, the ADR-0076
+//! addr)` refs, the tiered sidecar's 64-bit hashes, the ADR-0139
 //! primary-key refs — is a function of the node's [`KeyHasher`], so the
 //! secret is written at the directory's **first boot**, before the
 //! catalog and before any cell creates a log, and never changes for the

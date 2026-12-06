@@ -769,7 +769,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             }
         }
         // Maintenance bracket, fabric named-ns row (ADR-0072 D3 /
-        // ADR-0076 D3 row 1): pre-half after admission, before execute;
+        // ADR-0139 D3 row 1): pre-half after admission, before execute;
         // commit-half after effect staging, before the reply queues. A
         // keyspace-level command brackets itself, as `db_bracket` says.
         #[cfg(feature = "doc")]

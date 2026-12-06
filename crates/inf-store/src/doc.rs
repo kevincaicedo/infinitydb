@@ -210,7 +210,7 @@ pub(crate) fn payload_of(
 /// The form-agnostic root of the document record at `addr`
 /// (`None` for non-document records). Free-standing — the M4.5-S04
 /// maintenance hook calls it from destructured death sites and bracket
-/// peeks (ADR-0076 D1); `json_get` shares it so the form dispatch has
+/// peeks (ADR-0139 D1); `json_get` shares it so the form dispatch has
 /// exactly one implementation.
 #[cfg(feature = "doc")]
 pub(crate) fn doc_root_at<'a>(

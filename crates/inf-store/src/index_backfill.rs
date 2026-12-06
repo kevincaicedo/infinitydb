@@ -289,7 +289,7 @@ impl CellStore {
     /// A1): from `position`, a home group at a time, its documents in hash
     /// order, ahead of the last hash passed, one unit a hash. Each live
     /// document is measured (ADR-0223 D15), each expired one reaped (the
-    /// `SCAN` semantics — keeps the ADR-0076 D4 physical-view invariant so
+    /// `SCAN` semantics — keeps the ADR-0139 D2 physical-view invariant so
     /// post-convergence death removals always find their entries), a string
     /// passed over. After each unit and each group's end the slice reads, in
     /// this order: the walking index stopped (its own stop or a reap's hook),
@@ -426,7 +426,7 @@ impl Keyspace {
     /// the registry (create / rebuild-reset / drop), then spend the
     /// budget on walking jobs, rotating at tick end so no job
     /// starves. **Serving cells only** — callers must not tick while
-    /// boot replay runs (replay maintains nothing by default, ADR-0076
+    /// boot replay runs (replay maintains nothing by default, ADR-0139
     /// D7, so a walk over a half-replayed store would go stale
     /// silently; the plane gates on recovery completion).
     ///

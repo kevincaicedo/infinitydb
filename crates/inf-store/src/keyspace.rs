@@ -464,7 +464,7 @@ impl Keyspace {
             cfg.evict_seed = self.cfg.evict_seed ^ (db as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let mut store = Box::new(CellStore::new(cfg, &mut self.issuer));
             store.set_eviction_policy(self.pressure.policy);
-            // Attach-block sync point (ADR-0076 D1): declarations that
+            // Attach-block sync point (ADR-0139 D1): declarations that
             // predate materialization install their trees now.
             #[cfg(feature = "doc")]
             install_ns_attaches(
@@ -531,7 +531,7 @@ impl Keyspace {
             total.doc_scratch_bytes += r.doc_scratch_bytes;
             total.doc_path_cache_bytes += r.doc_path_cache_bytes;
             // Index trees live in the owning store's attach block since
-            // ADR-0076 D1 — the fold rides the per-store reports.
+            // ADR-0139 D1 — the fold rides the per-store reports.
             total.idx_tree_bytes += r.idx_tree_bytes;
             total.idx_slack_bytes += r.idx_slack_bytes;
             total.live_records += r.live_records;
@@ -1346,7 +1346,7 @@ impl Keyspace {
         cfg.evict_seed = self.cfg.evict_seed ^ u64::from(id.0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut store = Box::new(CellStore::new(cfg, &mut self.issuer));
         store.set_eviction_policy(policy);
-        // Attach-block sync point (ADR-0076 D1): declarations that
+        // Attach-block sync point (ADR-0139 D1): declarations that
         // predate materialization install their trees now.
         #[cfg(feature = "doc")]
         install_ns_attaches(&self.indexes, id, &mut store, &mut self.issuer, &self.trees);
@@ -1483,7 +1483,7 @@ impl Keyspace {
             // refusal here is a violated invariant, not an operating error.
             self.indexes.create(seeded, was_ready).expect("catalog decode validated the record");
         }
-        // Attach-block resync (ADR-0076 D1): default dbs survive a
+        // Attach-block resync (ADR-0139 D1): default dbs survive a
         // re-seed materialized, so any stale attach is rebuilt from the
         // fresh registry (named stores were just cleared and rebuild
         // their attaches at materialization).
@@ -1988,7 +1988,7 @@ fn fold_expiry(total: &mut ExpiryStats, s: &ExpiryStats) {
 /// budget smaller than the cell count floors at 1 byte per cell — a
 /// nonsense-tiny budget stays a budget, never accidentally unlimited.
 /// Install every declaration of `ns` into a store's attach block — the
-/// ADR-0076 D1 sync helper shared by materialization, DDL, and the seed
+/// ADR-0139 D1 sync helper shared by materialization, DDL, and the seed
 /// resync. The registry validated each program at its trust boundary.
 #[cfg(feature = "doc")]
 fn install_ns_attaches(

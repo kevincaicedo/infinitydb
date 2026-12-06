@@ -1,4 +1,4 @@
-//! Named fault points this crate declares (M4.5-S04, ADR-0076 D5;
+//! Named fault points this crate declares (M4.5-S04, ADR-0139 D5;
 //! registry and cost contract in `inf_foundation::fault` — compiled out
 //! of release builds, armed by tests through dev-dependency feature
 //! unification). `scripts/check-fault-points.sh` discovers this

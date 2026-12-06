@@ -573,7 +573,7 @@ pub struct MemoryReport {
     pub doc_slack_bytes: u64,
     /// Retained parser/ingest/freeze/effect scratch owned by this report's
     /// store or cell, plus the index-maintenance bracket scratch (bounded
-    /// in retention — ADR-0076 A1). `CellStore::report` contributes
+    /// in retention — ADR-0139 D10). `CellStore::report` contributes
     /// store-local scratch; the command plane adds its one-per-cell
     /// buffers.
     pub doc_scratch_bytes: u64,
@@ -617,7 +617,7 @@ pub struct CellStore {
     pub(crate) evict: EvictState,
     /// Document arena + domain counters (ADR-0037; no-op without `doc`).
     pub(crate) docs: DocStore,
-    /// Index attach block (M4.5-S04, ADR-0076 D1): this namespace's live
+    /// Index attach block (M4.5-S04, ADR-0139 D1): this namespace's live
     /// indexes and their trees, synced from the registry at DDL
     /// transitions. A zero-index store pays one cached branch; slim
     /// builds get the folded-away stub.
@@ -725,7 +725,7 @@ impl CellStore {
             doc_intern_bytes: docs.domain.intern_bytes,
             doc_slack_bytes: docs.domain.slack_bytes,
             // The index-maintenance bracket scratch rides the same
-            // retained-scratch domain (ADR-0076 A1: bounded, attributed).
+            // retained-scratch domain (ADR-0139 D10: bounded, attributed).
             doc_scratch_bytes: docs.scratch_bytes + self.idx.scratch_bytes(),
             doc_path_cache_bytes: 0,
             idx_tree_bytes: idx.idx_tree_bytes,
@@ -735,7 +735,7 @@ impl CellStore {
         }
     }
 
-    /// L5 fold of this store's attached index trees (M4.5-S04, ADR-0076
+    /// L5 fold of this store's attached index trees (M4.5-S04, ADR-0139
     /// D1 — the S03 `idx_*` domains, source moved with tree custody).
     pub fn idx_memory(&self) -> crate::index_registry::IndexMemory {
         self.idx.memory()

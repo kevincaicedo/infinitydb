@@ -28,7 +28,7 @@ impl Keyspace {
         #[cfg(feature = "doc")]
         let program = spec.program.clone();
         self.indexes.create(spec, false)?;
-        // Attach-block sync point (ADR-0076 D1): a materialized store
+        // Attach-block sync point (ADR-0139 D1): a materialized store
         // gets its tree now; a lazy store installs at materialization.
         #[cfg(feature = "doc")]
         let trees = self.trees.clone();
@@ -58,7 +58,7 @@ impl Keyspace {
     }
 
     /// Rebuild on this cell: the catalog transition (generation bump,
-    /// ADR-0216 D2) and the attach tree reset (ADR-0076 D1) together.
+    /// ADR-0216 D2) and the attach tree reset (ADR-0139 D1) together.
     ///
     /// # Errors
     /// `Unknown` / `InvalidTransition` (only `Ready` rebuilds).
@@ -111,7 +111,7 @@ impl Keyspace {
         self.indexes.has_indexes(ns)
     }
 
-    /// The plane's bracket guard (M4.5-S04, ADR-0076 D3): one cheap test
+    /// The plane's bracket guard (M4.5-S04, ADR-0139 D3): one cheap test
     /// per write command — with zero indexes anywhere it is a load of an
     /// empty list's length.
     #[must_use]
@@ -459,7 +459,7 @@ impl Keyspace {
         self.sidecar_info = info;
     }
 
-    /// Arms replay-time maintenance on `ns` (ADR-0076 D7): `None` (the
+    /// Arms replay-time maintenance on `ns` (ADR-0139 D7): `None` (the
     /// boot default) means replay does not maintain — the no-sidecar
     /// path rebuilds via S05. S06's sidecar load arms `CatchUp`;
     /// rebuild-through-replay tests arm `Strict`.

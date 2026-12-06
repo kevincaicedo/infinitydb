@@ -4,7 +4,7 @@
 //!
 //! The two are not interchangeable. Every index a client can populate
 //! (the memory-mode and tiered indexes, the tiered 64-bit sidecar, the
-//! checkpoint's `(hash, addr)` refs, the ADR-0076 primary-key refs)
+//! checkpoint's `(hash, addr)` refs, the ADR-0139 primary-key refs)
 //! places entries by [`KeyHasher`]: a PRF under a secret the client
 //! never learns, so no key set an attacker chooses degrades a probe
 //! chain or forges 64-bit "exact" evidence. The secret is a value
