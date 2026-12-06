@@ -51,10 +51,8 @@ const NOW: Nanos = Nanos(1_000_000_000);
 /// The document's two images, `$.other` 1 and 2, every indexed field equal.
 fn images(pad: usize) -> [Vec<u8>; 2] {
     [1, 2].map(|other| {
-        let json = format!(
-            r#"{{"price":10.5,"name":"alpha","qty":7,"tags":["a","b"],"other":{other},"pad":"{}"}}"#,
-            "x".repeat(pad)
-        );
+        let indexed = r#""price":10.5,"name":"alpha","qty":7,"tags":["a","b"]"#;
+        let json = format!(r#"{{{indexed},"other":{other},"pad":"{}"}}"#, "x".repeat(pad));
         JsonParser::new().parse(json.as_bytes()).expect("a document")
     })
 }
