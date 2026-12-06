@@ -1327,6 +1327,9 @@ ordered_rows=(
   # Its share of the commit half's scratch is reserved apart at step 1 (ADR-0223 D10).
   # Planted, that share refused refuses the write.
   "inf_canary_building_shortage_refuses crate-test inf-store test:index_maint_meter a_building_index_s_refused_new_side_is_noted the write refused for a building index's shortage"
+  # The schedule property arms the build's point for one JSON.SET: where it fires, the write
+  # stands and the build parks for its shortage. Planted, the property sees the refusal.
+  "inf_canary_building_shortage_refuses crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged the write refused for the build's scratch"
   # The building index's stop at step 1 is its own: noted, and parked where a key changed
   # (ADR-0223 D17). Planted, it sweeps the participating set, and the holder is vetoed.
   "inf_canary_building_stop_is_the_set crate-test inf-store test:index_maint_meter a_later_index_is_measured_last_and_stops_alone holder vetoed by a building index's stop"
@@ -1732,6 +1735,9 @@ ordered_rows=(
   # A kept builder's rows are the held share's (ADR-0223 D18): a move stages them with the
   # holders'. Planted, its run is left out, and the target loses its entries.
   "inf_canary_kept_old_unheld crate-test inf-store test:index_maint_meter a_kept_builder_is_staged_with_the_holders a kept builder's entries missing at a"
+  # The schedule property's RENAME under a kept builder: planted, the builder converges
+  # without the moved document's entries.
+  "inf_canary_kept_old_unheld crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged differs from its documents"
   # Step 4 counts the kept that neither hold nor build (ADR-0223 D18). Planted, it counts none,
   # and a write a waiting served index cannot hold is admitted.
   "inf_canary_kept_uncounted crate-test inf-store test:index_maint_meter a_write_the_waiting_kept_cannot_hold_is_refused a served index parked by an accepted write"
@@ -2349,6 +2355,9 @@ ordered_rows=(
   "inf_canary_step4_note_keeps_stages crate-test inf-store test:index_maint_meter two_staged_keys_keep_the_holders_sum_apart a noted index holds a staged row"
   "inf_canary_step4_share_refuses crate-test inf-store test:index_maint_meter a_refused_build_share_is_noted_at_every_admit the write refused for the build's scratch"
   "inf_canary_step4_sums_shared crate-test inf-store test:index_maint_meter two_staged_keys_keep_the_holders_sum_apart the second key refused for the build's rows of the first"
+  # The schedule property's two keys in one bracket keep the build's rows off the held sum.
+  # Planted, a second key is refused for the first key's build rows.
+  "inf_canary_step4_sums_shared crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged the keys applied"
   # Each poll of a boot's wait reads the stop flag before it tries the lock (ADR-0222 D2).
   # Planted, a stop requested in the wait is not served in it.
   "inf_canary_stop_ignored_in_wait crate-test infinityd test:owner_hold a_stop_in_the_wait_exits_zero_and_changes_nothing a stop in the wait is served"
