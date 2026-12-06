@@ -408,6 +408,8 @@ f=$(drv_fixture failing 'group_one() {' 'expect green "one passes" true' '}' \
     'group_two() {' 'expect green "a planted failing case" false' '}')
 expect_red_because "driver: one failing case is red, naming it" \
     "expected green, got exit 1 — a planted failing case" drv_run "$f"
+expect_red_because "driver: a group with a failing case is named, with its re-run command" \
+    "SELFTEST DRIVER: group two red: 1 failed case(s); re-run: $f --group two\$" drv_run "$f"
 f=$(drv_fixture unbuilt 'fx_build_empty() { mkdir -p "$work/empty/crates"; }' \
     'group_one() {' 'fx_build_empty' 'expect red "one reads its own" test -e "$work/empty/nothing"' '}' \
     'group_two() {' 'expect red "two reads another'"'"'s" test -e "$work/empty/nothing"' '}')
