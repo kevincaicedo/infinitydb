@@ -10748,6 +10748,18 @@ cm_plant seeds-echo "$CM_NIGHTLY" ' ${{ matrix.seeds }} -- -max_total_time=19800
     ' -- -max_total_time=19800; echo ${{ matrix.seeds }}'
 cm_red "a fuzz run whose seeds sit in another command" \
     "infinity-fuzz-nightly.yml fuzz-hour: a fuzz run that does not name its row's"
+# A block's lines are cut at line ends, but a line continued at a trailing
+# backslash is joined to the next, as a shell runs them.
+CM_CALL='cargo +nightly fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }}'
+CM_REST='${{ matrix.seeds }} -- -max_total_time=19800'
+cm_plant seeds-next-line "$CM_NIGHTLY" "        run: $CM_CALL $CM_REST" \
+    $'        run: |\n'"          $CM_CALL"$'\n'"          $CM_REST"
+cm_red "a fuzz run whose seeds sit on the next line of its block" \
+    "infinity-fuzz-nightly.yml fuzz-hour: a fuzz run that does not name its row's"
+cm_plant seeds-continued "$CM_NIGHTLY" "        run: $CM_CALL $CM_REST" \
+    $'        run: |\n'"          $CM_CALL \\"$'\n'"            $CM_REST"
+expect green "census-matrices: a fuzz run continued at a backslash names its next line's seeds" \
+    census_matrices "$CM_ROOT"
 cm_plant inline "$CM_NIGHTLY" $'          matrix=$(./scripts/check-fuzz-targets.sh --matrix nightly)\n          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"' \
     '          echo "matrix=$(./scripts/check-fuzz-targets.sh --matrix nightly)" >> "$GITHUB_OUTPUT"'
 cm_red "the census step's inline form" "\`targets\`'s census step is not one"
