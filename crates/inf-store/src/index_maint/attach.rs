@@ -1,8 +1,8 @@
 //! The attach table: one entry per index of this store, its state one value
-//! (ADR-0223 table 2, D1). The state, the *kept* bit, the program and the
-//! tree are private here: a state moves only through the edges below, one
-//! function an event, and an evaluation needs a program, which only a
-//! [`Measured`] the plan yields gives out (ADR-0223 D15's order).
+//! (ADR-0223 table 2, D1). The program and the tree are private here, the
+//! states and *kept* bits in [`states`]: a state moves only through the edges
+//! below, one function an event, and an evaluation needs a program, which
+//! only a [`Measured`] the plan yields gives out (ADR-0223 D15's order).
 
 use core::num::NonZeroU64;
 use std::rc::Rc;
@@ -17,7 +17,9 @@ use crate::index_trim::{CellTrees, MarkedTree, StoreMarks};
 use crate::instance::InstanceIssuer;
 
 mod order;
+mod states;
 pub(crate) use order::{Half, HookSet, Measured, Owed, StoreTurn};
+use states::{EntryStates, OrdinalMove};
 
 /// An index's state on this store (ADR-0223 table 2). `dropped` is absence
 /// from the table; the serving veto is derived: [`AttachState::is_vetoed`].
@@ -131,7 +133,8 @@ pub(crate) enum WalkEnd {
 }
 
 /// One attached index: the maintenance-facing copy of its registry entry
-/// (ADR-0223 D1) and this store's tree for it.
+/// (ADR-0223 D1) and this store's tree for it. Its state and *kept* bit are
+/// the table's [`EntryStates`], at its ordinal.
 pub(crate) struct AttachedIndex {
     id: IndexId,
     /// Moved by a `REBUILD`'s requeue alone (ADR-0216 D5).
@@ -139,8 +142,6 @@ pub(crate) struct AttachedIndex {
     key_type: IndexKeyType,
     program: PathProgram,
     tree: MarkedTree,
-    state: AttachState,
-    kept: Kept,
     /// Closed by a lost bracket (ADR-0223 D13): cleared only where a walk
     /// begun after the loss ends, with the table's `lost` bit. Volatile.
     lost_rebuild: bool,
@@ -152,10 +153,6 @@ pub(crate) struct AttachedIndex {
 impl AttachedIndex {
     pub(crate) fn id(&self) -> IndexId {
         self.id
-    }
-
-    pub(crate) fn state(&self) -> AttachState {
-        self.state
     }
 
     /// Whether a lost bracket closed it and no walk since has ended.
@@ -186,77 +183,12 @@ impl AttachedIndex {
     }
 }
 
-/// Each state's and each *kept* value's ordinals, derived from the entries:
-/// what a plan reads in place of a pass over them (ADR-0223 D15). Written
-/// only by [`AttachTable::set_state`], [`AttachTable::set_kept`] and a
-/// recount, and checked against a recount in debug builds at each of those
-/// writes and at each plan, so the masks cannot drift from the entries.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-struct StateMasks {
-    /// `Loaded` or `Converged`: the holders.
-    holding: u64,
-    /// `Building(_)`.
-    building: u64,
-    /// `Queued`.
-    queued: u64,
-    /// `Queued`, `Parked(_)` or `Vetoed`: those an insert half counts kept.
-    waiting: u64,
-    /// *kept*: `Yes` or `Struck(_)`.
-    kept: u64,
-    /// `Struck(_)`, by any walk.
-    struck: u64,
-}
-
-impl StateMasks {
-    /// The masks of `entries`, counted one entry at a time.
-    fn count(entries: &[AttachedIndex]) -> StateMasks {
-        let mut masks = StateMasks::default();
-        for (ord, entry) in entries.iter().enumerate() {
-            masks.place_state(ord, entry.state);
-            masks.place_kept(ord, entry.kept);
-        }
-        masks
-    }
-
-    /// `ord`'s bit moved to the masks of `state`.
-    fn place_state(&mut self, ord: usize, state: AttachState) {
-        let bit = 1u64 << ord;
-        for mask in [&mut self.holding, &mut self.building, &mut self.queued, &mut self.waiting] {
-            *mask &= !bit;
-        }
-        match state {
-            AttachState::Loaded | AttachState::Converged => self.holding |= bit,
-            AttachState::Building(_) => self.building |= bit,
-            AttachState::Queued => {
-                self.queued |= bit;
-                self.waiting |= bit;
-            }
-            AttachState::Parked(_) | AttachState::Vetoed => self.waiting |= bit,
-        }
-    }
-
-    /// `ord`'s bit moved to the masks of `kept`.
-    fn place_kept(&mut self, ord: usize, kept: Kept) {
-        let bit = 1u64 << ord;
-        self.kept &= !bit;
-        self.struck &= !bit;
-        match kept {
-            Kept::No => {}
-            Kept::Yes => self.kept |= bit,
-            Kept::Struck(_) => {
-                self.kept |= bit;
-                self.struck |= bit;
-            }
-        }
-    }
-}
-
 /// This store's attach entries.
 #[derive(Default)]
 pub(crate) struct AttachTable {
     entries: Vec<AttachedIndex>,
-    /// The entries' states and *kept* bits by ordinal, derived.
-    masks: StateMasks,
+    /// The entries' states and *kept* bits by ordinal, and their masks.
+    states: EntryStates,
     /// Which trees a trim can free something of; made with the first.
     marks: Option<Rc<StoreMarks>>,
     /// Bit `ord` set ⇔ `entries[ord].lost_rebuild`, derived.
@@ -294,37 +226,13 @@ impl AttachTable {
         self.defects += 1;
     }
 
-    /// The one writer of an entry's state: its masks move with it.
-    fn set_state(&mut self, ord: usize, state: AttachState) {
-        self.entries[ord].state = state;
-        self.masks.place_state(ord, state);
-        self.debug_assert_masks();
-    }
-
-    /// The one writer of an entry's *kept* bit: its masks move with it.
-    fn set_kept(&mut self, ord: usize, kept: Kept) {
-        self.entries[ord].kept = kept;
-        self.masks.place_kept(ord, kept);
-        self.debug_assert_masks();
-    }
-
-    /// The masks counted again, where ordinals move (an install, a `DROP`).
-    fn recount(&mut self) {
-        self.masks = StateMasks::count(&self.entries);
-    }
-
-    /// The masks are the entries' (debug builds): a write that bypassed
-    /// [`Self::set_state`] or [`Self::set_kept`] is caught at the next one
-    /// or at the next plan.
-    fn debug_assert_masks(&self) {
-        if cfg!(debug_assertions) {
-            let counted = StateMasks::count(&self.entries);
-            debug_assert_eq!(self.masks, counted, "the state masks drifted from the entries");
-        }
-    }
-
     pub(crate) fn state(&self, id: IndexId) -> Option<AttachState> {
-        self.find(id).map(|at| self.entries[at].state)
+        self.find(id).map(|at| self.states.state(at))
+    }
+
+    /// Every entry's state, by ordinal.
+    pub(crate) fn states(&self) -> impl Iterator<Item = AttachState> + '_ {
+        self.states.states()
     }
 
     pub(crate) fn entry(&self, id: IndexId) -> Option<&AttachedIndex> {
@@ -367,23 +275,22 @@ impl AttachTable {
             key_type,
             program,
             tree: MarkedTree::new(tree, self.entries.len(), marks),
-            state: AttachState::Queued,
-            kept: if kept { Kept::Yes } else { Kept::No },
             lost_rebuild: false,
             rebuild: RebuildRequest::None,
             counters: IdxCounters::default(),
         });
-        self.recount();
+        self.states.recount(OrdinalMove::Install(if kept { Kept::Yes } else { Kept::No }));
     }
 
     /// `DROP`: the entry goes; no token, mask or strike is keyed by ordinal.
     pub(crate) fn remove(&mut self, id: IndexId) {
-        self.entries.retain(|e| e.id != id);
+        let Some(at) = self.find(id) else { return };
+        self.entries.remove(at);
+        self.states.recount(OrdinalMove::Remove(at));
         for (ord, entry) in self.entries.iter_mut().enumerate() {
             entry.tree.move_to(ord);
         }
         self.refresh_lost();
-        self.recount();
     }
 
     /// Recomputes the window's mask from the entries' own facts.
@@ -414,12 +321,12 @@ impl AttachTable {
                 // A `REBUILD` leaves *kept* (ADR-0223 D18). The plant: it
                 // takes the bit.
                 if cfg!(inf_canary_rebuild_forgets_kept) {
-                    self.set_kept(at, Kept::No);
+                    self.states.set_kept(at, Kept::No);
                 }
             }
             Requeue::Restart => {
                 let lossy = matches!(
-                    entry.state,
+                    self.states.state(at),
                     AttachState::Parked(ParkedBy::Stop(StopCause::Loss)) | AttachState::Vetoed
                 );
                 if !lossy {
@@ -432,14 +339,14 @@ impl AttachTable {
                 entry.empty(issuer);
             }
         }
-        self.set_state(at, AttachState::Queued);
+        self.states.set_state(at, AttachState::Queued);
     }
 
     /// The store's turn begins this index's walk: the one way into
     /// `Building`, at most one a store (ADR-0223 D16).
     pub(crate) fn begin_walk(&mut self, id: IndexId) -> WalkBegin {
-        let building = self.entries.iter().any(|e| matches!(e.state, AttachState::Building(_)));
-        let Some(at) = self.find(id).filter(|&at| self.entries[at].state == AttachState::Queued)
+        let building = self.states.masks().building != 0;
+        let Some(at) = self.find(id).filter(|&at| self.states.state(at) == AttachState::Queued)
         else {
             self.defect("only a queued index begins a walk");
             return WalkBegin::NotQueued;
@@ -458,7 +365,7 @@ impl AttachTable {
             self.walks.saturating_add(1)
         };
         let token = WalkToken(NonZeroU64::MIN.saturating_add(self.walks - 1));
-        self.set_state(at, AttachState::Building(token));
+        self.states.set_state(at, AttachState::Building(token));
         WalkBegin::Began(token)
     }
 
@@ -467,19 +374,19 @@ impl AttachTable {
     /// bit (ADR-0223 D18).
     pub(crate) fn walk_ends(&mut self, id: IndexId, token: WalkToken) -> WalkEnd {
         let live =
-            self.find(id).filter(|&at| self.entries[at].state == AttachState::Building(token));
+            self.find(id).filter(|&at| self.states.state(at) == AttachState::Building(token));
         let Some(at) = live else {
             debug_assert!(false, "a walk ends while its token lives");
             return WalkEnd::TokenDead;
         };
         for ord in 0..self.entries.len() {
-            if self.entries[ord].kept == Kept::Struck(token) {
-                self.set_kept(ord, Kept::No);
+            if self.states.kept(ord) == Kept::Struck(token) {
+                self.states.set_kept(ord, Kept::No);
                 self.entries[ord].counters.kept_struck += 1;
             }
         }
-        self.set_state(at, AttachState::Converged);
-        self.set_kept(at, Kept::Yes);
+        self.states.set_state(at, AttachState::Converged);
+        self.states.set_kept(at, Kept::Yes);
         self.entries[at].lost_rebuild = false;
         self.refresh_lost();
         WalkEnd::Converged
@@ -490,19 +397,19 @@ impl AttachTable {
     /// until that walk ends, and keeps it where that walk parks. Only a
     /// kept entry is struck.
     pub(crate) fn strike(&mut self, ord: usize, token: WalkToken) {
-        if self.entries[ord].kept == Kept::No {
+        if self.states.kept(ord) == Kept::No {
             return self.defect("only a kept index is struck");
         }
         // The plant: the strike takes the bit at once.
         let kept = if cfg!(inf_canary_strike_at_once) { Kept::No } else { Kept::Struck(token) };
-        self.set_kept(ord, kept);
+        self.states.set_kept(ord, kept);
     }
 
     /// `finish_load`: a sidecar's complete stream is a holder of the tail.
     pub(crate) fn mark_loaded(&mut self, id: IndexId) {
         match self.find(id) {
-            Some(at) if self.entries[at].state == AttachState::Queued => {
-                self.set_state(at, AttachState::Loaded);
+            Some(at) if self.states.state(at) == AttachState::Queued => {
+                self.states.set_state(at, AttachState::Loaded);
             }
             Some(_) | None => self.defect("only a queued tree loads"),
         }
@@ -511,9 +418,9 @@ impl AttachTable {
     /// `commit_ready`: a loaded tree the tail kept converges, kept.
     pub(crate) fn commit_loaded(&mut self, id: IndexId) {
         match self.find(id) {
-            Some(at) if self.entries[at].state == AttachState::Loaded => {
-                self.set_state(at, AttachState::Converged);
-                self.set_kept(at, Kept::Yes);
+            Some(at) if self.states.state(at) == AttachState::Loaded => {
+                self.states.set_state(at, AttachState::Converged);
+                self.states.set_kept(at, Kept::Yes);
             }
             Some(_) | None => self.defect("only a loaded tree commits"),
         }
@@ -523,12 +430,11 @@ impl AttachTable {
     /// *kept* as the seed set it. `true` iff it was vetoed.
     pub(crate) fn discharge(&mut self, id: IndexId, issuer: &mut InstanceIssuer) -> bool {
         let Some(at) = self.find(id) else { return false };
-        let entry = &mut self.entries[at];
-        if entry.state != AttachState::Vetoed {
+        if self.states.state(at) != AttachState::Vetoed {
             return false;
         }
-        entry.empty(issuer);
-        self.set_state(at, AttachState::Queued);
+        self.entries[at].empty(issuer);
+        self.states.set_state(at, AttachState::Queued);
         true
     }
 
@@ -536,12 +442,12 @@ impl AttachTable {
     /// replay cannot refuse a record, so none of them is served.
     pub(crate) fn discard_loaded(&mut self) {
         for ord in 0..self.entries.len() {
-            if self.entries[ord].state == AttachState::Loaded {
-                self.set_state(ord, AttachState::Vetoed);
+            if self.states.state(ord) == AttachState::Loaded {
+                self.states.set_state(ord, AttachState::Vetoed);
                 // A discard leaves *kept* as the seed set it (ADR-0223 D18).
                 // The plant: it takes the bit.
                 if cfg!(inf_canary_tail_forgets_kept) {
-                    self.set_kept(ord, Kept::No);
+                    self.states.set_kept(ord, Kept::No);
                 }
             }
         }
@@ -552,7 +458,7 @@ impl AttachTable {
     /// loaded tree. A loss closes the index whatever its state.
     pub(crate) fn stop(&mut self, ord: usize, cause: StopCause) {
         let entry = &mut self.entries[ord];
-        let state = entry.state;
+        let state = self.states.state(ord);
         if cause == StopCause::Loss {
             entry.lost_rebuild = true;
             entry.rebuild = RebuildRequest::Owed;
@@ -565,10 +471,10 @@ impl AttachTable {
                 if cause == StopCause::Loss && cfg!(inf_canary_parked_reopens) {
                     return;
                 }
-                self.set_state(ord, AttachState::Parked(ParkedBy::Stop(cause)));
+                self.states.set_state(ord, AttachState::Parked(ParkedBy::Stop(cause)));
                 self.parked += 1;
             }
-            AttachState::Converged => self.set_state(ord, AttachState::Vetoed),
+            AttachState::Converged => self.states.set_state(ord, AttachState::Vetoed),
             // The plant: a loaded tree's stop leaves the loaded trees served.
             AttachState::Loaded if cfg!(inf_canary_loaded_stop_kept) => return,
             AttachState::Loaded => return self.discard_loaded(),
@@ -591,7 +497,7 @@ impl AttachTable {
         let planted = cfg!(inf_canary_sweep_strikes_kept)
             && matches!(cause, StopCause::Sweep | StopCause::Over);
         if !cause.leaves_kept() || planted {
-            self.set_kept(ord, Kept::No);
+            self.states.set_kept(ord, Kept::No);
         }
     }
 
@@ -608,11 +514,11 @@ impl AttachTable {
         issuer: &mut InstanceIssuer,
     ) -> bool {
         let Some(at) = self.find(id) else { return false };
-        let entry = &mut self.entries[at];
-        if entry.generation != generation {
+        if self.entries[at].generation != generation {
             return false;
         }
-        let by = match entry.state {
+        let state = self.states.state(at);
+        let by = match state {
             AttachState::Loaded => {
                 self.defect("a boot's loaded tree is parked at its commit, not before");
                 return false;
@@ -629,18 +535,18 @@ impl AttachTable {
             | AttachState::Converged
             | AttachState::Vetoed => ParkedBy::Mark(marker),
         };
-        let entry = &mut self.entries[at];
         // The plant: the walking copy's park waits for its walk's end.
-        if matches!(entry.state, AttachState::Building(_)) && cfg!(inf_canary_mark_spares_walking) {
+        if matches!(state, AttachState::Building(_)) && cfg!(inf_canary_mark_spares_walking) {
             return true;
         }
-        entry.empty(issuer);
+        self.entries[at].empty(issuer);
         // The plant: a strike outlives the mark's park, and its walk's end
         // counts a bit the mark took.
-        if !(cfg!(inf_canary_mark_counts_strike) && matches!(entry.kept, Kept::Struck(_))) {
-            self.set_kept(at, Kept::No);
+        let struck = matches!(self.states.kept(at), Kept::Struck(_));
+        if !(cfg!(inf_canary_mark_counts_strike) && struck) {
+            self.states.set_kept(at, Kept::No);
         }
-        self.set_state(at, AttachState::Parked(by));
+        self.states.set_state(at, AttachState::Parked(by));
         true
     }
 
@@ -674,9 +580,10 @@ impl AttachTable {
     /// The sidecar's body-class discard: a queued tree emptied, its state as
     /// it was (ADR-0078 D6).
     pub(crate) fn empty_queued(&mut self, id: IndexId, issuer: &mut InstanceIssuer) {
-        if let Some(entry) = self.entry_mut(id) {
-            debug_assert_eq!(entry.state, AttachState::Queued, "a sidecar loads a queued tree");
-            entry.empty(issuer);
+        if let Some(at) = self.find(id) {
+            let state = self.states.state(at);
+            debug_assert_eq!(state, AttachState::Queued, "a sidecar loads a queued tree");
+            self.entries[at].empty(issuer);
         }
     }
 
@@ -695,7 +602,7 @@ impl AttachTable {
 
     /// Whether the walk `token` still walks its index.
     pub(crate) fn walking(&self, token: WalkToken) -> bool {
-        self.entries.iter().any(|e| e.state == AttachState::Building(token))
+        self.states.states().any(|state| state == AttachState::Building(token))
     }
 
     /// The tree at `ord` for custody alone (a reservation, its close or
@@ -712,23 +619,26 @@ impl AttachTable {
 
     /// `id`'s tree while queued in a boot: the sidecar's stream loads it.
     pub(crate) fn load_tree(&mut self, id: IndexId) -> Option<&mut MarkedTree> {
-        let entry = self.entry_mut(id)?;
-        debug_assert_eq!(entry.state, AttachState::Queued, "a sidecar loads a queued tree");
-        Some(&mut entry.tree)
+        let at = self.find(id)?;
+        let state = self.states.state(at);
+        debug_assert_eq!(state, AttachState::Queued, "a sidecar loads a queued tree");
+        Some(&mut self.entries[at].tree)
     }
 
     /// A converged tree to the sidecar's cut: `(id, generation, fixed8, len)`.
     pub(crate) fn converged_trees(&self) -> impl Iterator<Item = (IndexId, u64, bool, u64)> {
-        let converged = self.entries.iter().filter(|e| e.state == AttachState::Converged);
-        converged.map(|e| (e.id, e.generation, e.tree.fixed8(), e.tree.len()))
+        let states = self.states.states();
+        let converged =
+            self.entries.iter().zip(states).filter(|(_, state)| *state == AttachState::Converged);
+        converged.map(|(e, _)| (e.id, e.generation, e.tree.fixed8(), e.tree.len()))
     }
 
     /// Tests and benches: `id` converges at once, kept, its walk skipped.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_converged(&mut self, id: IndexId) {
         if let Some(at) = self.find(id) {
-            self.set_state(at, AttachState::Converged);
-            self.set_kept(at, Kept::Yes);
+            self.states.set_state(at, AttachState::Converged);
+            self.states.set_kept(at, Kept::Yes);
         }
     }
 

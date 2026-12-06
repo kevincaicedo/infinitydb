@@ -50,8 +50,8 @@ fn counters_now(entry: &AttachedIndex) -> IdxCounters {
 /// runs by itself: the veto is down only once the rebuild's apply queued
 /// it. Up, the walk is parked, or the rebuild is asked with no program yet
 /// to run it (ADR-0223 D13).
-fn window_refusal(entry: &AttachedIndex) -> IdxMaintRefusal {
-    if entry.state().is_vetoed() {
+fn window_refusal(state: AttachState) -> IdxMaintRefusal {
+    if state.is_vetoed() {
         IdxMaintRefusal::RebuildWindowStopped
     } else {
         IdxMaintRefusal::RebuildWindowWalking
@@ -1040,7 +1040,7 @@ impl CellIndexes {
             return Ok(());
         }
         let mut refusal = None;
-        for (ord, entry) in self.table.entries().enumerate() {
+        for (ord, state) in self.table.states().enumerate() {
             if self.table.lost() & (1 << ord) == 0 {
                 continue;
             }
@@ -1051,7 +1051,7 @@ impl CellIndexes {
                 continue;
             }
             if refusal != Some(IdxMaintRefusal::RebuildWindowStopped) {
-                refusal = Some(window_refusal(entry));
+                refusal = Some(window_refusal(state));
             }
         }
         match refusal {

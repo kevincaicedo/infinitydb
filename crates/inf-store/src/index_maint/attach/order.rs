@@ -1,12 +1,13 @@
 //! The two orders a store's attach entries are read in: the plan, one pass
 //! in ADR-0223 D15's order over the indexes a half measures, and the turn,
 //! the order its queued indexes begin their walks (D16). A child of the
-//! table's module, it reads the entries' private state; a program leaves
-//! only through a [`Measured`].
+//! table's module, it reads the entries' private fields and their states,
+//! which only the states' own setters write; a program leaves only through a
+//! [`Measured`].
 
 use inf_doc::PathProgram;
 
-use super::{AttachState, AttachTable, AttachedIndex, Kept, WalkToken};
+use super::{AttachState, AttachTable, AttachedIndex, EntryStates, Kept, WalkToken};
 use crate::index_key::IndexKeyType;
 use crate::index_maint::IdxCounters;
 use crate::index_maint::meter::PlanLen;
@@ -90,9 +91,11 @@ pub(crate) enum Owed {
     Count,
 }
 
-/// One planned index: its program, key type, counters and tree.
+/// One planned index: its program, key type, counters and tree, and the
+/// table's states, read only.
 pub(crate) struct Measured<'a> {
     entry: &'a mut AttachedIndex,
+    states: &'a EntryStates,
     ord: usize,
     role: Role,
     owed: Owed,
@@ -123,9 +126,9 @@ impl Measured<'_> {
     /// longer holds or insert one it holds already (ADR-0223 D19).
     pub(crate) fn strict(&self) -> bool {
         // The plant: a loaded tree is read as converged.
-        let loaded =
-            cfg!(inf_canary_loaded_is_converged) && self.entry.state == AttachState::Loaded;
-        self.entry.state == AttachState::Converged || loaded
+        let state = self.states.state(self.ord);
+        let loaded = cfg!(inf_canary_loaded_is_converged) && state == AttachState::Loaded;
+        state == AttachState::Converged || loaded
     }
 }
 
@@ -155,27 +158,27 @@ impl StoreTurn {
 }
 
 impl AttachedIndex {
-    /// Its place in its store's turn, while it is queued.
-    fn turn_key(&self) -> TurnKey {
+    /// Its place in its store's turn, while it is queued, *kept* as `kept`.
+    fn turn_key(&self, kept: Kept) -> TurnKey {
         // The plant: the turn reads the id alone.
         let rank = !cfg!(inf_canary_build_turn_by_id);
-        TurnKey(rank && !self.lost_rebuild, rank && self.kept == Kept::No, self.id.0)
+        TurnKey(rank && !self.lost_rebuild, rank && kept == Kept::No, self.id.0)
     }
+}
 
-    /// A building index that is kept: a served one rebuilt, or a boot's
-    /// seed of a `Ready` one (ADR-0223 D18). A builder is never struck, and
-    /// a strike of a dead walk reads as kept.
-    fn builds_kept(&self) -> bool {
-        self.kept != Kept::No
-    }
+/// A building index that is kept: a served one rebuilt, or a boot's seed of
+/// a `Ready` one (ADR-0223 D18). A builder is never struck, and a strike of a
+/// dead walk reads as kept.
+fn builds_kept(kept: Kept) -> bool {
+    kept != Kept::No
+}
 
-    /// A holder (a converged index, and in a replay a loaded one) or the
-    /// store's one building index: what a plan measures.
-    fn measured(&self) -> bool {
-        match self.state {
-            AttachState::Building(_) | AttachState::Loaded | AttachState::Converged => true,
-            AttachState::Queued | AttachState::Parked(_) | AttachState::Vetoed => false,
-        }
+/// A holder (a converged index, and in a replay a loaded one) or the store's
+/// one building index: what a plan measures.
+fn measured(state: AttachState) -> bool {
+    match state {
+        AttachState::Building(_) | AttachState::Loaded | AttachState::Converged => true,
+        AttachState::Queued | AttachState::Parked(_) | AttachState::Vetoed => false,
     }
 }
 
@@ -220,8 +223,7 @@ impl AttachTable {
                 (holders, Some(token), 0)
             }
         };
-        self.debug_assert_masks();
-        let masks = self.masks;
+        let masks = self.states.masks();
         // A kept index that neither holds nor builds is counted (ADR-0223
         // D18): queued, parked or vetoed. In a walk one it struck is not; a
         // strike of a dead walk reads as kept.
@@ -264,10 +266,10 @@ impl AttachTable {
     /// its entry, and only a walk's own document plans by token.
     fn struck_by(&self, token: WalkToken) -> u64 {
         let mut struck = 0;
-        let mut each = self.masks.struck;
+        let mut each = self.states.masks().struck;
         while each != 0 {
             let ord = take_lowest(&mut each);
-            struck |= u64::from(self.entries[ord].kept == Kept::Struck(token)) << ord;
+            struck |= u64::from(self.states.kept(ord) == Kept::Struck(token)) << ord;
         }
         struck
     }
@@ -275,10 +277,10 @@ impl AttachTable {
     /// The entries the walk `token` walks: one, or none where it ended.
     fn walked_by(&self, token: WalkToken) -> u64 {
         let mut walked = 0;
-        let mut each = self.masks.building;
+        let mut each = self.states.masks().building;
         while each != 0 {
             let ord = take_lowest(&mut each);
-            let walks = self.entries[ord].state == AttachState::Building(token);
+            let walks = self.states.state(ord) == AttachState::Building(token);
             walked |= u64::from(walks) << ord;
         }
         walked
@@ -300,7 +302,8 @@ impl AttachTable {
             (plan.building.take()?, builder_role(plan.building_kept))
         };
         let owed = if plan.counted & (1 << ord) != 0 { Owed::Count } else { Owed::Evaluate };
-        Some(Measured { entry: &mut self.entries[ord], ord, role, owed })
+        let (entry, states) = (&mut self.entries[ord], &self.states);
+        Some(Measured { entry, states, ord, role, owed })
     }
 
     /// The store's builder, pruned or not, and its role in a plan: what a
@@ -308,12 +311,12 @@ impl AttachTable {
     /// is the one a measure plan yields, so a builder is measured and cut
     /// by one reading.
     pub(crate) fn builder(&self) -> Option<(usize, Role)> {
-        let building = self.masks.building;
+        let building = self.states.masks().building;
         if building == 0 {
             return None;
         }
         let ord = building.trailing_zeros() as usize;
-        Some((ord, builder_role(self.entries[ord].builds_kept())))
+        Some((ord, builder_role(builds_kept(self.states.kept(ord)))))
     }
 
     /// The participating index at `ord`, while a holder or building: the
@@ -322,16 +325,20 @@ impl AttachTable {
     pub(crate) fn measured_at(&mut self, ord: usize) -> Option<Measured<'_>> {
         // The plant: a queued index is measured as a holder.
         let planted = cfg!(inf_canary_queued_is_live);
-        let entry = self.entries.get_mut(ord).filter(|e| e.measured() || planted)?;
-        let role = match entry.state {
-            AttachState::Building(_) => builder_role(entry.builds_kept()),
+        let entry = self.entries.get_mut(ord)?;
+        let state = self.states.state(ord);
+        if !(measured(state) || planted) {
+            return None;
+        }
+        let role = match state {
+            AttachState::Building(_) => builder_role(builds_kept(self.states.kept(ord))),
             AttachState::Queued
             | AttachState::Loaded
             | AttachState::Converged
             | AttachState::Parked(_)
             | AttachState::Vetoed => Role::Holder,
         };
-        Some(Measured { entry, ord, role, owed: Owed::Evaluate })
+        Some(Measured { entry, states: &self.states, ord, role, owed: Owed::Evaluate })
     }
 
     /// Whether the path a mutation writes is disjoint from `ord`'s program
@@ -347,11 +354,11 @@ impl AttachTable {
         let mut turn = StoreTurn::default();
         let mut least: Option<TurnKey> = None;
         let mut parked = false;
-        for entry in &self.entries {
-            match entry.state {
+        for (ord, entry) in self.entries.iter().enumerate() {
+            match self.states.state(ord) {
                 AttachState::Building(token) => turn.walking = Some((entry.id, token)),
                 AttachState::Queued if has_job(entry.id) => {
-                    let key = entry.turn_key();
+                    let key = entry.turn_key(self.states.kept(ord));
                     if least.is_none_or(|least| key < least) {
                         least = Some(key);
                         turn.next = Some(entry.id);
