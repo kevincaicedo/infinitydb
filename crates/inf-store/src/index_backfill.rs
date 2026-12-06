@@ -101,6 +101,9 @@ pub struct BackfillTickStats {
     pub charges: u64,
     /// The units ended the tick (`idx_walk_ticks_cut`).
     pub cut: bool,
+    /// Picks that found a job to slice: one a slice, since a tick works out
+    /// each store's turn once a slice (ADR-0223 D16).
+    pub picks: u32,
 }
 
 /// One build's observable phase (ADR-0216 D19), derived from its attach
@@ -445,6 +448,7 @@ impl Keyspace {
             // or spends a budget: this is what terminates the loop.
             while !left.spent() {
                 let Some((pos, token)) = self.idx_backfill_pick(&mut turns) else { break };
+                stats.picks += 1 + self.idx_backfill_repick();
                 last = Some(pos);
                 let (ns, id) = (self.backfill[pos].ns, self.backfill[pos].id);
                 let mut position = core::mem::take(&mut self.backfill[pos].position);
@@ -551,6 +555,22 @@ impl Keyspace {
             pos += 1;
         }
         None
+    }
+
+    /// The picks a slice makes past its first: none, since a tick works out
+    /// each store's turn once a slice (ADR-0223 D16). The plant: the pick
+    /// runs once a job, each time from turns worked out afresh, and finds the
+    /// job it found first again.
+    #[cfg(feature = "doc")]
+    fn idx_backfill_repick(&mut self) -> u32 {
+        let mut again = 0;
+        if cfg!(inf_canary_pick_per_job) {
+            for _ in 1..INDEXES_PER_NODE_MAX {
+                let mut afresh = TurnMemo::new(&self.backfill);
+                again += u32::from(self.idx_backfill_pick(&mut afresh).is_some());
+            }
+        }
+        again
     }
 
     /// The walks parked on the jobs' stores since the last take.

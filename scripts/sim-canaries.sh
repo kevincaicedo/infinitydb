@@ -2066,6 +2066,9 @@ ordered_rows=(
   # A cell asks the path again, its ring pinned, before its first read (ADR-0222 D1): the device
   # probe lies after the first check. Planted, the second passes whatever the path names.
   "inf_canary_path_recheck_skipped crate-test infinityd test:owner_hold a_directory_replaced_in_the_device_probe_is_refused_before_its_log_is_read the path is asked again"
+  # A tick works out each store's turn once a slice, so one pick a slice (ADR-0223 D16).
+  # Planted, the pick runs once a job a slice, and the picks of 64 stores' ticks are not the ticks.
+  "inf_canary_pick_per_job crate-test inf-store test:index_maint_meter a_tick_of_64_stores_picks_once_a_slice the pick's count is the ticks"
   # A ring holds the one open description that is locked (ADR-0222 D3). Planted, it registers
   # another open of the same directory, whose lock is free.
   "inf_canary_pin_other_descriptor crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"

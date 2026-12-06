@@ -33,11 +33,11 @@ use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_store::{
     AttachState, BackfillBudget, BackfillTickStats, COLLISION_KEY_PREFIX, CellStore, EvictBudget,
-    EvictionPolicy, ExpireCond, ExpiryBudget, IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType,
-    IndexScalar, IndexSpec, IndexState, InternalDeadline, JsonSetOptions, KeyHasher, Keyspace,
-    MaintLimits, NsId, OpError, OrderedCursor, ParkedBy, PathMutation, PkRef, PressureConfig,
-    SCRATCH_RETAIN_ENTRIES, SetExpire, SetOptions, StopCause, StoreConfig, TrimAllowance,
-    WheelNodesMax, WriteClass, index_key_encode,
+    EvictionPolicy, ExpireCond, ExpiryBudget, FIRST_NAMED_NS_ID, IdxMaintRefusal, IndexId,
+    IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, InternalDeadline,
+    JsonSetOptions, KeyHasher, Keyspace, MaintLimits, NsId, NsMode, NsSpec, OpError, OrderedCursor,
+    ParkedBy, PathMutation, PkRef, PressureConfig, SCRATCH_RETAIN_ENTRIES, SetExpire, SetOptions,
+    StopCause, StoreConfig, TrimAllowance, WheelNodesMax, WriteClass, index_key_encode,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -2113,6 +2113,72 @@ fn a_store_ends_its_64_walks_in_one_tick() {
     }
     assert_eq!(entries(&ks, 63), expected(&in_turn_docs(4)));
     assert_eq!(entries(&ks, 64), expected(&in_turn_docs(4)));
+}
+
+/// 64 stores, the 16 numbered and 48 named, each of `docs` documents `{"b":n}`
+/// and one job: index `n + 1` on store `n`'s `$.b`, declared after the writes.
+fn one_job_a_store(docs: u64) -> Keyspace {
+    let census = inf_foundation::bounded::CapCensus::new(CellId(0)).0;
+    let mut ks = Keyspace::new(StoreConfig::default());
+    for n in 0..u32::try_from(INDEXES).expect("few") {
+        if n >= FIRST_NAMED_NS_ID {
+            let name = format!("s{n}").into_bytes();
+            let spec = NsSpec {
+                id: NsId(n),
+                name,
+                mode: NsMode::Memory,
+                fsync: None,
+                policy: None,
+                maxmemory: None,
+                tier: None,
+            };
+            ks.ns_create(spec, &census).expect("a named store");
+        }
+        let store = match n {
+            n if n < FIRST_NAMED_NS_ID => ks.db_mut(n as usize),
+            n => ks.ns_store_mut(NsId(n)).expect("created"),
+        };
+        for (key, b) in in_turn_docs(docs) {
+            let idoc = parse(&format!(r#"{{"b":{b}}}"#));
+            let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+            store.json_set(&key, &document, Default::default(), NOW).expect("set");
+        }
+        ks.idx_create(IndexSpec {
+            id: IndexId(n + 1),
+            generation: u64::from(n + 1),
+            ns: NsId(n),
+            name: format!("idx-{n}").into_bytes(),
+            program: compile(b"$.b").expect("path compiles").as_bytes().to_vec(),
+            key_type: IndexKeyType::I64,
+            state: IndexState::Declared,
+        })
+        .expect("declare");
+    }
+    ks
+}
+
+/// A tick of a document or a group slices one store's walk, so it picks once
+/// (ADR-0223 D16): a store's turn is worked out once a slice, not once a job
+/// the pick passes. 64 stores' walks, each begun at its turn, stay open over
+/// the ticks; the picks of those ticks are the ticks.
+#[test]
+fn a_tick_of_64_stores_picks_once_a_slice() {
+    const TICKS: u32 = 256;
+    let mut ks = one_job_a_store(64);
+    let mut picks = 0;
+    for _ in 0..TICKS {
+        let tick = ks.idx_backfill_tick(NOW, SLICE);
+        assert_eq!(tick.completed, 0, "VACUOUS: a walk ended, so a tick found no slice");
+        assert_eq!(tick.active, u32::try_from(INDEXES).expect("few"), "a job left");
+        picks += tick.picks;
+    }
+    let walking = (0..u32::try_from(INDEXES).expect("few"))
+        .filter(|&n| {
+            matches!(ks.idx_phase(NsId(n), IndexId(n + 1)), Some(AttachState::Building(_)))
+        })
+        .count();
+    assert_eq!(walking, INDEXES, "VACUOUS: a store's walk never began");
+    assert_eq!(picks, TICKS, "the pick's count is the ticks");
 }
 
 #[test]
