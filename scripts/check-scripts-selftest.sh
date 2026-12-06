@@ -17,10 +17,14 @@
 # The cases live in group functions, `group_<name>() {`, one a gate's
 # section or a part of one, each building every fixture it reads: the driver
 # in scripts/selftest-lib.sh runs every group in a process and a work
-# directory of its own, several at once, and folds their counts (`--group
-# <name>` runs one). A group's body is not indented: its heredocs and
-# multi-line strings are fixture bytes. INF_SELFTEST_CASE_LOG=<an empty
-# directory> writes one record a case (the lib's header says what it holds).
+# directory of its own, at most CARGO_BUILD_JOBS (default 4) at once, and
+# folds their counts. `--group <name>` runs one group, `--list-groups` prints
+# the groups' names and `--lint` runs the fixture lint alone. CARGO_BUILD_JOBS
+# is a positive integer with no leading zero: the self-test exits 2 on cargo's
+# `default` and on a negative count, which cargo accepts for build.jobs. A
+# group's body is not indented: its heredocs and multi-line strings are
+# fixture bytes. INF_SELFTEST_CASE_LOG=<an empty directory> writes one record
+# a case (the lib's header says what it holds).
 # A group the driver runs for more than 20 s is cut, each part building its
 # own fixtures: the longest group is the line's floor. The OK line names the
 # longest group with its seconds on every run, which is where a cut shows.
