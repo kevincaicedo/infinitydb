@@ -42,6 +42,9 @@
 //! - `move_unmeasured`: a `RENAME` is refused only at its step 1, since a
 //!   move measures nothing (ADR-0223 D15), so a walk may converge over the
 //!   moved document unmeasured: such a document is held to the caps alone.
+//! - `move_carries`: a builder a `RENAME` leaves walking holds the moved
+//!   entry at the target at once, a kept one's with the holders' rows
+//!   (ADR-0223 D15, D18).
 //! - `shortage_noted`: where the armed point fires, the write stands and
 //!   the building index parks for its shortage (ADR-0223 D10, D17).
 //! - `write_stands`: `EXPIRE` and `PERSIST` are refused only by the rebuild
@@ -578,6 +581,8 @@ struct Engaged {
     shares_summed: u64,
     /// `RENAME`s of a document with a builder left in their bracket.
     move_under_build: u64,
+    /// `RENAME`s that left a kept builder walking with the moved entry.
+    move_kept_rows: u64,
     /// `EXPIRE`s and `PERSIST`s applied, each beside a live index.
     expires: u64,
     persists: u64,
@@ -724,6 +729,12 @@ fn entries(ks: &Keyspace, store: usize, id: u32) -> BTreeSet<(Vec<u8>, u64)> {
         out.insert((key.to_vec(), entry.to_raw()));
     }
     out
+}
+
+/// The entries index `id` of `store` holds for `key`.
+fn held_at(ks: &Keyspace, store: usize, id: u32, key: u8) -> BTreeSet<(Vec<u8>, u64)> {
+    let pk = PkRef::from_key_hash(KeyHasher::default().hash(&key_bytes(key))).to_raw();
+    entries(ks, store, id).into_iter().filter(|(_, at)| *at == pk).collect()
 }
 
 /// One command over `keys` in its bracket, as the plane runs it: `None`
@@ -1864,6 +1875,11 @@ impl Judge {
     ) -> TestCaseResult {
         let closed = self.indexes.iter().any(|ix| ix.store == store && ix.closed);
         let begin = self.begin_two(before, store, [source, target]);
+        // The builder's entry at the target, and the target's old state:
+        // the commit diffs the old rows against the new.
+        let held_before = self.builder(before, store).map(|ix| held_at(ks, store, ix.id, target));
+        let old_target = self.docs[store].get(&target).cloned();
+        let old_half = self.held_in(store, target);
         let (from, to) = (key_bytes(source), key_bytes(target));
         let now = self.now;
         let answer = in_bracket(ks, (store, None), &[&from, &to], |db| db.rename(&from, &to, now));
@@ -1893,10 +1909,12 @@ impl Judge {
         let never_kept = build.filter(|ix| !ix.kept).is_some();
         let walks_on = never_kept && !noted && matches!(value, Value::Doc { .. });
         engaged.move_under_build += u64::from(walks_on);
+        let walking =
+            build.filter(|ix| is_building(after[&ix.id])).map(|ix| (ix.id, ix.path, ix.kept));
         let unmeasured = self.unmeasured[store].contains(&source) || walks_on;
         let volatile = self.volatile[store].contains(&source);
         self.store_doc(store, source, None);
-        self.store_doc(store, target, Some(value));
+        self.store_doc(store, target, Some(value.clone()));
         if volatile {
             self.volatile[store].insert(target);
         }
@@ -1905,6 +1923,26 @@ impl Judge {
         }
         if let Some(id) = builder.filter(|_| noted) {
             self.noted_parked((before, &mut after), id, StopCause::OwnMeasure)?;
+        }
+        // `move_carries`: the builder the move leaves walking holds the moved
+        // entry at the target at once, a kept one's staged with the holders'
+        // rows (ADR-0223 D15, D18); its walk may have passed the target. The
+        // target's old entry equal to it, the diff leaves the tree as it was. A
+        // state it alone cannot hold is its walk's to park.
+        if let Some((id, path, kept)) = walking
+            && let Some(entry) = value.entry_key(path, self.held_in(store, target))
+            && let Some(old_entry) =
+                old_target.map_or(Some(None), |old| old.entry_key(path, old_half))
+        {
+            let pk = PkRef::from_key_hash(KeyHasher::default().hash(&key_bytes(target))).to_raw();
+            let moved: BTreeSet<_> = if old_entry == entry {
+                held_before.unwrap_or_default()
+            } else {
+                entry.into_iter().map(|key| (key, pk)).collect()
+            };
+            engaged.move_kept_rows += u64::from(kept && !moved.is_empty());
+            let held = held_at(ks, store, id, target);
+            prop_assert_eq!(held, moved, "a builder's entry missing at a `RENAME`'s target");
         }
         prop_assert!(unmoved(before, &after), "a `RENAME` moved an index's state: {:?}", after);
         Ok(())
@@ -2346,6 +2384,7 @@ fn a_schedule_keeps_every_index_state_judged() {
         ("two_keys", engaged.two_keys),
         ("shares_summed", engaged.shares_summed),
         ("move_under_build", engaged.move_under_build),
+        ("move_kept_rows", engaged.move_kept_rows),
         ("expires", engaged.expires),
         ("persists", engaged.persists),
         ("pruned", engaged.pruned),

@@ -1746,9 +1746,9 @@ ordered_rows=(
   # A kept builder's rows are the held share's (ADR-0223 D18): a move stages them with the
   # holders'. Planted, its run is left out, and the target loses its entries.
   "inf_canary_kept_old_unheld crate-test inf-store test:index_maint_meter a_kept_builder_is_staged_with_the_holders a kept builder's entries missing at a"
-  # The schedule property's RENAME under a kept builder: planted, the builder converges
-  # without the moved document's entries.
-  "inf_canary_kept_old_unheld crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged differs from its documents"
+  # The schedule property's RENAME under a kept builder (`move_carries`): planted, the
+  # target lacks the builder's entry as the move commits, before any walk can add it.
+  "inf_canary_kept_old_unheld crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged a builder's entry missing at a"
   # Step 4 counts the kept that neither hold nor build (ADR-0223 D18). Planted, it counts none,
   # and a write a waiting served index cannot hold is admitted.
   "inf_canary_kept_uncounted crate-test inf-store test:index_maint_meter a_write_the_waiting_kept_cannot_hold_is_refused a served index parked by an accepted write"
