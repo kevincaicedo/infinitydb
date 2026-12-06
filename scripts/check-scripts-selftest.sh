@@ -2389,6 +2389,13 @@ expect green "node-spawn: a marker on its line or the line above sanctions its h
 expect_output "node-spawn: a marked site is listed with its reason" \
     "allowed: $P:2: a fixture stand-in named for the engine" ns "$NS_ROOT"
 ns_reset
+# awk reads an operand `name=value` as an assignment and never opens it: the
+# markers pass reads each path as `./path`, so this marker is read and listed.
+ns_put 'a=b.rs' \
+    <<<'pub const B: &str = env!("CARGO_BIN_EXE_infinityd"); // node-spawn-allow: an awk operand'
+expect_output "node-spawn: a marker in a file named name=value is read and listed" \
+    "allowed: a=b.rs:1: an awk operand" ns "$NS_ROOT"
+ns_reset
 ns_put bins/infinityd/tests/support/other.rs <"$NS_ROOT/bins/infinityd/tests/support/node.rs"
 expect_red_because "node-spawn: the module's own tokens in another file are red" \
     "other.rs:3: rule 1," ns "$NS_ROOT"
