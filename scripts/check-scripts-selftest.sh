@@ -2538,6 +2538,20 @@ expect_red_because "node-spawn: an inf-runtime tests/<name>/main.rs ring with no
     "ring census: crates/inf-runtime/tests/multi/main.rs builds 1 ring(s) and checks 0 engaged" \
     ns "$NS_ROOT"
 ns_reset
+# A support module of that target (tests/<name>/<file>.rs, not main.rs) is no
+# test target: its ring, counted by its census row, needs no engagement call.
+# It runs a copy of the gate whose table holds the module's row.
+NSH=crates/inf-runtime/tests/multi/helper.rs
+fx_scripts_copy ns-gate-helper
+awk -v row="$NSH|test|1|0" '{ print } $0 == "tests/crash-matrix/tests/fsyncgate.rs|test|1|0" { print row }' \
+    "$SCRIPT_DIR/check-node-spawn.sh" >"$work/ns-gate-helper/check-node-spawn.sh"
+grep -qx "$NSH|test|1|0" "$work/ns-gate-helper/check-node-spawn.sh" ||
+    { echo "selftest: the node-spawn gate copy holds no row for $NSH" >&2; exit 2; }
+printf 'mod helper;\n' | ns_put crates/inf-runtime/tests/multi/main.rs
+printf 'pub fn census(config: u32) {\n    let _ = UringDriver::new(config);\n}\n' | ns_put "$NSH"
+expect green "node-spawn: a ring in a tests/<name>/ support module needs no engagement call" \
+    env INF_CHECK_ROOT="$NS_ROOT" bash "$work/ns-gate-helper/check-node-spawn.sh"
+ns_reset
 printf 'fn census(config: u32) {\n    let _ = UringDriver::new(config);\n    // uring_env::assert_engaged(&caps);\n}\n' \
     >"$NS_ROOT/$NSE"
 expect_red_because "node-spawn: an engagement call inside a comment alone is red" \
