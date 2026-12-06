@@ -295,7 +295,7 @@ impl StoreMut<'_> {
             // keeps the one it was retired under, so a reserve finds none
             // in the hold table: only recovery reserves, before any reader
             // holds (ADR-0212 A1.3).
-            debug_assert!(!self.lend.names_lent_store(), "a reserve strands a retained version");
+            debug_assert!(!self.names_own_versions(), "a reserve strands a retained version");
             let start_ms = self.store.index.schedule().cursor_ms();
             self.reset_records(keys.min(MAX_RESERVE), start_ms, issuer.mint());
         }

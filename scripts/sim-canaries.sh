@@ -2062,9 +2062,10 @@ ordered_rows=(
   # A revocation visits no holder: a writer's step returns no hold (ADR-0212 A1.4). Planted, it
   # returns the revoked version's holds in the writer's step.
   "inf_canary_reply_eager_revoke crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap returns no hold"
-  # A flush releases every hold on its store in its step (ADR-0212 D9, A1.3). Planted, it keeps
-  # the holds on its store's live versions, and their holder reads on in the new arena.
-  "inf_canary_reply_flush_keeps_holds crate-test inf-store lib a_flush_releases_every_hold_on_its_store flushed live source"
+  # A flush's holders learn at their own pull, a live version's by the store's instance (ADR-0212
+  # A1.3). Planted, the pull reads the entry's state alone, and a flushed live version's holder
+  # reads on in the new arena.
+  "inf_canary_reply_flush_keeps_holds crate-test inf-store lib a_flushed_source_is_lost_at_its_holders_pull flushed live source"
   # A held retirement lowers its store's `maxmemory` comparable as an inline free would, and the
   # retained free moves it no further (ADR-0212 OD-13). Planted, the arena's retained versions
   # stay in its report, and a hold flags its namespace.

@@ -68,8 +68,9 @@ pub enum ArenaKind {
 
 /// A stored version's identity in its cell (ADR-0212 A1.3): its store, the
 /// store's instance, the arena and the address (a tree's root reference).
-/// A freed address is recycled and a flush re-mints the instance, so the
-/// table lists a version only while its bytes are allocated.
+/// A freed address is recycled and a flush re-mints the instance, so a
+/// listed key is never a later version's: a live version a flush took stays
+/// listed under its old instance until its last hold returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VersionKey {
     pub(crate) store: Lent,
@@ -681,15 +682,34 @@ impl CellHolds {
         HoldId { entry: at, owner }
     }
 
-    /// A stream's own step (ADR-0212 A1.4): it reads every hold's entry,
-    /// ends `Released` on a lost source, and otherwise stamps each Held
-    /// version it holds with this pull.
-    pub fn pull(&mut self, owner: HoldOwner, holds: &[HoldId], now_ms: u64) -> Pulled {
+    /// A stream's own step (ADR-0212 A1.4) in `store`, the store its step
+    /// lends: it reads every hold's entry, ends `Released` on a lost source,
+    /// and otherwise stamps each Held version it holds with this pull. A
+    /// source is lost when its bytes are freed (Gone) or when its entry
+    /// carries another instance than the store's: a flush re-mints the
+    /// instance and leaves a live version's entry listed under the old one
+    /// (A1.3: every read hold on the store is dead from that step), one
+    /// compare a hold.
+    pub(crate) fn pull(
+        &mut self,
+        owner: HoldOwner,
+        store: StoreKey,
+        holds: &[HoldId],
+        now_ms: u64,
+    ) -> Pulled {
         self.now_ms = self.now_ms.max(now_ms);
+        // The plant: the entry's state read alone, so a hold on a flushed
+        // store's live version reads on in the new arena and never learns
+        // `Released`.
+        let instance_read = !cfg!(inf_canary_reply_flush_keeps_holds);
         for hold in holds {
             debug_assert_eq!(hold.owner, owner, "a stream reads its own holds");
             let lost = match self.entries.get(hold.entry) {
-                Lookup::Live(it) => it.state == EntryState::Gone,
+                Lookup::Live(it) => {
+                    debug_assert_eq!(it.key.store, store.store, "a stream holds its store's");
+                    it.state == EntryState::Gone
+                        || (instance_read && it.key.instance != store.instance)
+                }
                 Lookup::Stale | Lookup::Vacant => true,
             };
             if lost {
@@ -887,10 +907,11 @@ impl CellHolds {
         }
     }
 
-    /// Whether a live, Held or Queued entry is of `store`: the versions
-    /// whose bytes the store's arenas still hold.
-    fn names_store(&self, store: Lent) -> bool {
-        let of_store = |it: &Entry| it.key.store == store;
+    /// Whether a live, Held or Queued entry is of `store`'s instance: the
+    /// versions whose bytes the store's arenas still hold. A live entry a
+    /// flush left under the old instance names none of them.
+    fn names_store(&self, store: StoreKey) -> bool {
+        let of_store = |it: &Entry| it.key.instance == store.instance;
         [self.live, self.held, self.queue]
             .iter()
             .any(|thread| thread.first(&self.entries, of_store).is_some())
@@ -1015,11 +1036,6 @@ impl CellLend<'_> {
         dbs + self.others.named.iter().map(|side| side.len()).sum::<usize>()
     }
 
-    /// Whether the hold table names a version of the lent store.
-    pub(crate) fn names_lent_store(&self) -> bool {
-        self.holds.names_store(self.lent)
-    }
-
     /// Retires a record extent (ADR-0212 D9): unheld, freed inline; held,
     /// kept at its address, charged, out of its store's report, and the cap
     /// rule runs.
@@ -1142,22 +1158,19 @@ impl CellLend<'_> {
         debug_assert_eq!(store.used_bytes(), used, "a retained free moved its store's report");
     }
 
-    /// Unlinks and uncharges every entry of the lent store before its
-    /// arenas are reset or dropped (ADR-0224 D2): a Held or Queued version leaves
-    /// with the arena, and a hold on it learns at its own step.
+    /// Unlinks and uncharges the lent store's retained entries before its
+    /// arenas are reset or dropped (ADR-0224 D2, ADR-0212 A1.3): a Held
+    /// version leaves with the arena, Gone while a hold names it, and a
+    /// Queued one is free. A live version is not visited: it stays listed
+    /// under the instance it was captured in, which no later key of the
+    /// store carries, and its holders learn by that instance at their own
+    /// pull. So the walk is the Held order and the queue, at most the cap
+    /// over the least charge.
     fn unlink_store(&mut self, store: &mut CellStore) {
         let instance = store.instance();
         let lent = self.lent;
         let holds = &mut *self.holds;
-        // The plant: a flush that keeps the holds on its store's live
-        // versions, listed and live, so their holders read on in the new
-        // arena and never learn `Released`.
-        let states: &[EntryState] = if cfg!(inf_canary_reply_flush_keeps_holds) {
-            &[EntryState::Held, EntryState::Queued]
-        } else {
-            &[EntryState::Live, EntryState::Held, EntryState::Queued]
-        };
-        for &state in states {
+        for state in [EntryState::Held, EntryState::Queued] {
             // One pass from the head: the next link is read before an entry
             // of the store leaves its thread.
             let mut at = holds.thread(state).head;
@@ -1171,25 +1184,19 @@ impl CellLend<'_> {
                     continue;
                 }
                 debug_assert_eq!(entry(&holds.entries, here).key.instance, instance);
-                let CellHolds { entries, live, held, queue, .. } = &mut *holds;
+                let CellHolds { entries, held, queue, .. } = &mut *holds;
                 match state {
-                    EntryState::Live => live.unlink(entries, here),
                     EntryState::Held => held.unlink(entries, here),
                     EntryState::Queued => queue.unlink(entries, here),
-                    EntryState::Gone => {}
+                    EntryState::Live | EntryState::Gone => {
+                        debug_assert!(false, "the walk reads the retained threads alone");
+                    }
                 }
                 let it = entry_mut(&mut holds.entries, here);
                 it.state = EntryState::Gone;
-                let (key, body, charge, left) = (it.key, it.body.take(), it.charge_bytes, it.holds);
-                match body {
-                    None => {
-                        holds.listed.remove(key.listing_key());
-                    }
-                    Some(body) => {
-                        unretain(store, body);
-                        holds.retained_charge_bytes -= charge;
-                    }
-                }
+                let (body, charge, left) = (it.body.take(), it.charge_bytes, it.holds);
+                unretain(store, body.expect("a retained version keeps its body"));
+                holds.retained_charge_bytes -= charge;
                 if left == 0 {
                     holds.vacate(here);
                 }
@@ -1411,6 +1418,18 @@ impl<'a> StoreMut<'a> {
     /// The lent store's identity in its cell's hold table.
     pub(crate) fn store_key(&self) -> StoreKey {
         StoreKey { store: self.lend.lent, instance: self.store.instance() }
+    }
+
+    /// Whether the hold table names a version of this store's instance.
+    pub(crate) fn names_own_versions(&self) -> bool {
+        self.lend.holds.names_store(self.store_key())
+    }
+
+    /// A stream's step in this store: [`CellHolds::pull`] with the store's
+    /// key, so a hold on a version of an earlier instance is lost.
+    pub(crate) fn pull(&mut self, owner: HoldOwner, holds: &[HoldId], now_ms: u64) -> Pulled {
+        let store = self.store_key();
+        self.lend.holds.pull(owner, store, holds, now_ms)
     }
 
     /// The hold table's answer for the record at `addr`.
@@ -1686,8 +1705,9 @@ mod cap_tests {
         &mut *ks.db_mut(0).lend.holds
     }
 
-    fn pull(ks: &mut Keyspace, owner: u64, hold: &HoldId, now_ms: u64) -> Pulled {
-        holds(ks).pull(HoldOwner(owner), core::slice::from_ref(hold), now_ms)
+    /// `owner`'s step over `hold` in `lent`, its store.
+    fn pull(ks: &mut Keyspace, lent: Lent, owner: u64, hold: &HoldId, now_ms: u64) -> Pulled {
+        ks.pull(lent, HoldOwner(owner), core::slice::from_ref(hold), now_ms)
     }
 
     fn named(ks: &mut Keyspace, census: &std::rc::Rc<CapCensus>, id: u32) {
@@ -1707,8 +1727,9 @@ mod cap_tests {
     /// The hold table's entry slab and listing are rows of the cell's census,
     /// each of the retained cap over the least charge, plus one, entries
     /// (ADR-0163 D2): a capture takes an entry, a held retirement keeps it,
-    /// a flush leaves it Gone while its hold remains, and the return frees
-    /// it, the live count back to zero.
+    /// a flush leaves a Held one Gone and a live one listed under its old
+    /// instance while their holds remain, and the returns free both, the
+    /// live count back to zero.
     #[test]
     fn the_hold_table_is_capped_on_the_cell_census() {
         let census = CapCensus::new(CellId(0)).0;
@@ -1720,29 +1741,33 @@ mod cap_tests {
             assert_eq!(row.high_water, 0, "{name}");
         }
         assert_eq!(holds(&mut ks).entries(), (0, versions));
-        let live = retire_held(&mut ks, Lent::Db(0), b"held", 1, 0);
+        let held = retire_held(&mut ks, Lent::Db(0), b"held", 1, 0);
         set(&mut ks, Lent::Db(0), b"live", SMALL);
-        let flushed = capture(&mut ks, Lent::Db(0), b"live", 2, 0);
+        let live = capture(&mut ks, Lent::Db(0), b"live", 2, 0);
         assert_eq!(holds(&mut ks).entries().0, 2, "a retirement takes no entry");
         assert_eq!(census.row("reply-hold-entries").expect("row").high_water, 2);
         ks.flush_all(NOW);
         assert_eq!(holds(&mut ks).retained_versions(), (0, 0), "the flush unlinked the Held one");
-        assert_eq!(holds(&mut ks).entries().0, 2, "each Gone entry stays while its hold does");
-        assert_eq!(pull(&mut ks, 2, &flushed, 1), Pulled::Released, "a flushed source is lost");
+        assert_eq!(holds(&mut ks).entries().0, 2, "each entry stays while its hold does");
+        let pulled = pull(&mut ks, Lent::Db(0), 2, &live, 1);
+        assert_eq!(pulled, Pulled::Released, "a flushed source is lost");
+        holds(&mut ks).return_hold(held);
         holds(&mut ks).return_hold(live);
-        holds(&mut ks).return_hold(flushed);
         assert_eq!(holds(&mut ks).entries().0, 0, "the last returns free both entries");
         assert_eq!(holds(&mut ks).holds_live(), 0);
     }
 
-    /// A flush releases every hold on its store in its step (ADR-0212 D9,
-    /// A1.3): its Held and Queued versions leave the account with its arena,
-    /// and a holder of a version, live or Held, learns `Released` at its own
-    /// pull; a hold in another store keeps its source, and the new arena's
-    /// version at a flushed address is unheld. A flush that keeps the holds
-    /// on its live versions lets their holder read on in the new arena.
+    /// A flush unlinks its store's Held and Queued versions in its step
+    /// (ADR-0212 A1.3): they leave the account with its arena, a Held one
+    /// Gone while its hold remains, a Queued one free. It visits no live
+    /// version: that entry stays listed under the store's old instance, and
+    /// its holder learns `Released` at its own pull, by the instance, as a
+    /// Held one's does by its state. A hold in another store keeps its
+    /// source; the new arena's version at a flushed address is unheld, and
+    /// its capture takes an entry of its own. A pull that reads the entry's
+    /// state alone lets the live version's holder read on in the new arena.
     #[test]
-    fn a_flush_releases_every_hold_on_its_store() {
+    fn a_flushed_source_is_lost_at_its_holders_pull() {
         let mut ks = cell(4 * MIN);
         set(&mut ks, Lent::Db(0), b"live", SMALL);
         let live = capture(&mut ks, Lent::Db(0), b"live", 1, 0);
@@ -1751,24 +1776,53 @@ mod cap_tests {
         holds(&mut ks).return_hold(queued);
         let other = retire_held(&mut ks, Lent::Db(1), b"other", 4, 0);
         assert_eq!(holds(&mut ks).retained_versions(), (2, 1));
+        assert_eq!(holds(&mut ks).entries().0, 4);
         ks.flush_ns(NsId(0), NOW);
         let table = holds(&mut ks);
         assert_eq!(table.retained_versions(), (1, 0), "db 0's versions left with its arena");
         assert_eq!(table.retained_charge_bytes(), MIN, "db 1's version alone charged");
+        assert_eq!(table.entries().0, 3, "the Queued one free, the live one listed still");
         assert_eq!(table.holds_live(), 3, "the flush visits no holder");
-        assert_eq!(pull(&mut ks, 1, &live, 1), Pulled::Released, "a flushed live source is lost");
-        assert_eq!(pull(&mut ks, 2, &held, 1), Pulled::Released, "a flushed Held source is lost");
-        assert_eq!(pull(&mut ks, 4, &other, 1), Pulled::Sources, "another store's source kept");
+        let pulled = pull(&mut ks, Lent::Db(0), 1, &live, 1);
+        assert_eq!(pulled, Pulled::Released, "a flushed live source is lost");
+        let pulled = pull(&mut ks, Lent::Db(0), 2, &held, 1);
+        assert_eq!(pulled, Pulled::Released, "a flushed Held source is lost");
+        let pulled = pull(&mut ks, Lent::Db(1), 4, &other, 1);
+        assert_eq!(pulled, Pulled::Sources, "another store's source kept");
         set(&mut ks, Lent::Db(0), b"live", SMALL);
-        let mut store = ks.lend(Lent::Db(0)).expect("db 0");
-        let (addr, _) = store.resolve(b"live", NOW).expect("stored");
-        assert!(matches!(store.answer_record(addr), super::Answer::Unheld(_)), "the new arena's");
-        let table = store.cell_mut().holds_mut();
-        for hold in [live, held, other] {
-            table.return_hold(hold);
+        {
+            let mut store = ks.lend(Lent::Db(0)).expect("db 0");
+            let (addr, _) = store.resolve(b"live", NOW).expect("stored");
+            let answer = store.answer_record(addr);
+            assert!(matches!(answer, super::Answer::Unheld(_)), "the new arena's");
         }
-        assert_eq!(table.entries().0, 1, "db 1's Queued version keeps its entry");
-        assert_eq!(table.holds_live(), 0);
+        let fresh = capture(&mut ks, Lent::Db(0), b"live", 5, 1);
+        assert_eq!(holds(&mut ks).entries().0, 4, "the new instance's capture takes its own");
+        assert_eq!(pull(&mut ks, Lent::Db(0), 5, &fresh, 2), Pulled::Sources);
+        for hold in [live, held, other, fresh] {
+            holds(&mut ks).return_hold(hold);
+        }
+        assert_eq!(holds(&mut ks).entries().0, 1, "db 1's Queued version keeps its entry");
+        assert_eq!(holds(&mut ks).holds_live(), 0);
+    }
+
+    /// A dropped namespace has no lend, so a stream holding its versions
+    /// reads `Released` at its own step (ADR-0212 A1.3): its live version's
+    /// entry stays until the hold returns.
+    #[test]
+    fn a_dropped_stores_holder_reads_released() {
+        let mut ks = cell(4 * MIN);
+        let census = CapCensus::new(CellId(0)).0;
+        named(&mut ks, &census, 17);
+        let ns = Lent::Named(NsId(17));
+        set(&mut ks, ns, b"live", SMALL);
+        let live = capture(&mut ks, ns, b"live", 1, 0);
+        assert_eq!(pull(&mut ks, ns, 1, &live, 1), Pulled::Sources);
+        ks.ns_drop_uncataloged(b"ns17").expect("dropped");
+        assert_eq!(pull(&mut ks, ns, 1, &live, 2), Pulled::Released, "a dropped source is lost");
+        assert_eq!(holds(&mut ks).entries().0, 1, "its entry stays while its hold does");
+        holds(&mut ks).return_hold(live);
+        assert_eq!(holds(&mut ks).entries().0, 0);
     }
 
     /// A multi-key DEL applies the cap rule after each key (ADR-0212 D9's
@@ -1844,7 +1898,7 @@ mod cap_tests {
         let _fresher = retire_held(&mut ks, Lent::Db(0), b"x", 2, 5);
         assert_eq!(holds(&mut ks).retained_charge_bytes(), MIN, "the namespace's version freed");
         assert_eq!(used(&mut ks), before, "the retained free moved its namespace's report");
-        assert_eq!(pull(&mut ks, 1, &hold, 6), Pulled::Released);
+        assert_eq!(pull(&mut ks, ns, 1, &hold, 6), Pulled::Released);
     }
 
     /// The cap frees the cell's oldest Queued version first, though it lies in
@@ -1863,8 +1917,8 @@ mod cap_tests {
         assert_eq!(table.retained_versions(), (2, 0), "the Queued version freed");
         assert_eq!(table.retained_charge_bytes(), 2 * MIN);
         assert_eq!(table.last_retirement().versions_freed, 1);
-        assert_eq!(pull(&mut ks, 2, &a, 1), Pulled::Sources, "a's source kept");
-        assert_eq!(pull(&mut ks, 3, &b, 1), Pulled::Sources, "b's source kept");
+        assert_eq!(pull(&mut ks, Lent::Db(0), 2, &a, 1), Pulled::Sources, "a's source kept");
+        assert_eq!(pull(&mut ks, Lent::Db(0), 3, &b, 1), Pulled::Sources, "b's source kept");
     }
 
     /// A victim in another store than the step's is freed in that step, where
@@ -1883,8 +1937,12 @@ mod cap_tests {
         assert_eq!(work.holds_returned, 0, "a writer's step returns no hold");
         assert_eq!(table.holds_live(), 2, "both holds still the readers'");
         assert_eq!(ks.db(1).expect("db 1").used_bytes(), used, "the retained free moves no report");
-        assert_eq!(pull(&mut ks, 1, &x, 6), Pulled::Released, "x's reader learns at its own step");
-        assert_eq!(pull(&mut ks, 2, &y, 6), Pulled::Sources);
+        assert_eq!(
+            pull(&mut ks, Lent::Db(1), 1, &x, 6),
+            Pulled::Released,
+            "x's reader learns at its own step"
+        );
+        assert_eq!(pull(&mut ks, Lent::Db(0), 2, &y, 6), Pulled::Sources);
         holds(&mut ks).return_hold(x);
         holds(&mut ks).return_hold(y);
         assert_eq!(holds(&mut ks).retained_versions(), (0, 1));
@@ -1903,7 +1961,11 @@ mod cap_tests {
         let x = retire_held(&mut ks, Lent::Named(NsId(17)), b"x", 1, 0);
         let _other = retire_held(&mut ks, Lent::Db(0), b"y", 2, 5);
         assert_eq!(holds(&mut ks).retained_charge_bytes(), MIN);
-        assert_eq!(pull(&mut ks, 1, &x, 6), Pulled::Released, "freed in its own store");
+        assert_eq!(
+            pull(&mut ks, Lent::Named(NsId(17)), 1, &x, 6),
+            Pulled::Released,
+            "freed in its own store"
+        );
     }
 
     /// The Held order is by freshness, the latest pull of a stream that holds
@@ -1915,11 +1977,15 @@ mod cap_tests {
         let mut ks = cell(2 * MIN);
         let first = retire_held(&mut ks, Lent::Db(0), b"first", 1, 0);
         let second = retire_held(&mut ks, Lent::Db(0), b"second", 2, 0);
-        assert_eq!(pull(&mut ks, 1, &first, 10), Pulled::Sources);
+        assert_eq!(pull(&mut ks, Lent::Db(0), 1, &first, 10), Pulled::Sources);
         let third = retire_held(&mut ks, Lent::Db(0), b"third", 3, 20);
-        assert_eq!(pull(&mut ks, 2, &second, 21), Pulled::Released, "the least fresh revoked");
-        assert_eq!(pull(&mut ks, 1, &first, 21), Pulled::Sources);
-        assert_eq!(pull(&mut ks, 3, &third, 21), Pulled::Sources);
+        assert_eq!(
+            pull(&mut ks, Lent::Db(0), 2, &second, 21),
+            Pulled::Released,
+            "the least fresh revoked"
+        );
+        assert_eq!(pull(&mut ks, Lent::Db(0), 1, &first, 21), Pulled::Sources);
+        assert_eq!(pull(&mut ks, Lent::Db(0), 3, &third, 21), Pulled::Sources);
     }
 
     /// FM2 (ADR-0212 A1.4): a retiring step frees at most ⌈its charge ÷ the

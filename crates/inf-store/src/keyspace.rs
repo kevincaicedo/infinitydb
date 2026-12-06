@@ -55,8 +55,8 @@ use crate::ns::ddl::{DropApplied, DropPersisted};
 use crate::ns::{FIRST_NAMED_NS_ID, NsError, NsMode, NsRegistry, NsSpec};
 use crate::record::{ExtentRef, InternalDeadline};
 use crate::store::{
-    CellHolds, CellStore, CellStores, CheckpointImage, ExpiryStats, Lent, MemoryReport, NamedStore,
-    OpError, StoreConfig, StoreMut, StoreStats, SweepStop,
+    CellHolds, CellStore, CellStores, CheckpointImage, ExpiryStats, HoldId, HoldOwner, Lent,
+    MemoryReport, NamedStore, OpError, Pulled, StoreConfig, StoreMut, StoreStats, SweepStop,
 };
 use crate::tiered::TieredTable;
 use crate::tiered::promote::PromotionCounters;
@@ -863,6 +863,16 @@ impl Keyspace {
     /// bytes. Nothing Queued, it frees nothing.
     pub fn release_retained_turn(&mut self) -> crate::store::TurnWork {
         self.stores.lend_cell(&mut self.holds).release_turn()
+    }
+
+    /// A stream's own step (ADR-0212 A1.4) over its `holds` in `lent`, the
+    /// store it reads, lent for the pull. A store with no lend, its
+    /// namespace dropped, has lost every source: `Released`.
+    pub fn pull(&mut self, lent: Lent, owner: HoldOwner, holds: &[HoldId], now_ms: u64) -> Pulled {
+        match self.lend(lent) {
+            Some(mut store) => store.pull(owner, holds, now_ms),
+            None => Pulled::Released,
+        }
     }
 
     /// One eviction MAINTAIN slice: CMS decay everywhere it is armed, the
