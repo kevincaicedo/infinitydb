@@ -1,7 +1,8 @@
 //! The engine's property of an index's states (ADR-0223 table 2, D16; A2
-//! rules 1, 8, 9): a generated schedule of writes, declarations, drops,
-//! rebuilds, lost brackets, stop marks, restarts, flushes and ticks over two
-//! stores, judged after every move.
+//! rules 1, 8, 9): a generated schedule of writes, two keys' writes in one
+//! bracket, renames, declarations, drops, rebuilds, lost brackets, stop
+//! marks, restarts, flushes and ticks over two stores, judged after every
+//! move; one kind of write arms `idx_admit_build_refuse` for its command.
 //!
 //! The judge reads the states as the engine shows them (`idx_phase`) and
 //! keeps its own records: each store's documents and so each tree's entries,
@@ -31,6 +32,16 @@
 //!   write the holders and the kept cannot hold together is refused; a walk
 //!   strikes a kept one it cannot hold, and the bit goes only where that
 //!   walk ends (ADR-0223 D18).
+//! - `two_sums`: two keys in one bracket: step 1 sums both old states, the
+//!   builder's on top; step 4 measures each new state on its own meter, on
+//!   the held rows staged before it and the later keys' old ones, the
+//!   build's rows apart on top, so a refusal or a note falls where the sums
+//!   pass a cap (ADR-0223 D5, D15, D17).
+//! - `move_unmeasured`: a `RENAME` is refused only at its step 1, since a
+//!   move measures nothing (ADR-0223 D15), so a walk may converge over the
+//!   moved document unmeasured: such a document is held to the caps alone.
+//! - `shortage_noted`: where the armed point fires, the write stands and
+//!   the building index parks for its shortage (ADR-0223 D10, D17).
 //!
 //! It runs at the lowered limits: B 1,024, the entry cap 1,024, the
 //! key-bytes cap 8,192, so T is 512, and the match cap 1,024; a document is
@@ -53,11 +64,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use inf_doc::path::{EntryMeter, EvalError, EvalLimits, compile, eval};
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::CellId;
+use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::time::Nanos;
+use inf_store::fault::IDX_ADMIT_BUILD_REFUSE;
 use inf_store::{
-    AttachState, BackfillBudget, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec,
-    IndexState, KeyHasher, Keyspace, MaintLimits, NsId, OrderedCursor, ParkedBy, PkRef, SetOptions,
-    StopCause, StoreConfig, index_key_encode,
+    AttachState, BackfillBudget, CellStore, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar,
+    IndexSpec, IndexState, KeyHasher, Keyspace, MaintLimits, NsId, OrderedCursor, ParkedBy, PkRef,
+    SetOptions, StopCause, StoreConfig, index_key_encode,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestCaseResult, TestRng, TestRunner};
@@ -196,6 +209,23 @@ struct Cost {
     key_bytes: u64,
 }
 
+impl Cost {
+    /// Two sums of rows: their charges, entries and key bytes.
+    fn plus(self, other: Cost) -> Cost {
+        Cost {
+            charges: self.charges + other.charges,
+            matches: 0,
+            entries: self.entries + other.entries,
+            key_bytes: self.key_bytes + other.key_bytes,
+        }
+    }
+
+    /// Whether the entries and key bytes are within the bracket's caps.
+    fn under_caps(self) -> bool {
+        self.entries <= LIMITS.entries_max as u64 && self.key_bytes <= LIMITS.key_bytes_max as u64
+    }
+}
+
 /// The half a state is measured in: the removal half's meter is the
 /// ceiling, which no document here reaches, so only its caps stop.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -283,9 +313,10 @@ impl Value {
     }
 
     /// The encoded key every entry under `path` has: `None` where `path`
-    /// alone cannot hold the state, `Some(None)` where it yields no entry.
-    fn entry_key(&self, path: Path) -> Option<Option<Vec<u8>>> {
-        if !self.fits(Half::Insert, [path]) {
+    /// alone cannot hold the state in `half`, `Some(None)` where it yields
+    /// no entry.
+    fn entry_key(&self, path: Path, half: Half) -> Option<Option<Vec<u8>>> {
+        if !self.fits(half, [path]) {
             return None;
         }
         if self.cost(path).entries == 0 {
@@ -305,9 +336,15 @@ impl Value {
     }
 }
 
+/// A move of the schedule: `Short` is `JSON.SET` with `idx_admit_build_refuse`
+/// armed for its command; `Two`, `JSON.SET` of two keys in one bracket, in
+/// order, as `MULTI` runs it.
 #[derive(Clone, Debug)]
 enum Move {
     Set { store: usize, key: u8, a: Arr, b: Arr, s: Strs },
+    Short { store: usize, key: u8, a: Arr, b: Arr, s: Strs },
+    Two { store: usize, keys: [u8; 2], docs: [(Arr, Arr, Strs); 2] },
+    Rename { store: usize, source: u8, target: u8 },
     Del { store: usize, key: u8 },
     Str { store: usize, key: u8 },
     Create { store: usize, path: Path },
@@ -368,6 +405,17 @@ fn arb_move() -> impl Strategy<Value = Move> {
     prop_oneof![
         8 => (store.clone(), key.clone(), arb_doc())
             .prop_map(|(store, key, (a, b, s))| Move::Set { store, key, a, b, s }),
+        2 => (store.clone(), key.clone(), arb_doc())
+            .prop_map(|(store, key, (a, b, s))| Move::Short { store, key, a, b, s }),
+        // The second key is another: `gap` is below `KEYS`.
+        3 => (store.clone(), key.clone(), 1..KEYS, arb_doc(), arb_doc()).prop_map(
+            |(store, first, gap, one, two)| {
+                Move::Two { store, keys: [first, (first + gap) % KEYS], docs: [one, two] }
+            }
+        ),
+        2 => (store.clone(), key.clone(), 1..KEYS).prop_map(|(store, source, gap)| {
+            Move::Rename { store, source, target: (source + gap) % KEYS }
+        }),
         2 => (store.clone(), key.clone()).prop_map(|(store, key)| Move::Del { store, key }),
         1 => (store.clone(), key.clone()).prop_map(|(store, key)| Move::Str { store, key }),
         3 => (store.clone(), prop_oneof![Just(Path::A), Just(Path::B), Just(Path::S)])
@@ -431,14 +479,49 @@ struct Engaged {
     summed_stop: u64,
     /// Writes refused for a kept index that neither holds nor builds.
     kept_refuses: u64,
-    /// Kept bits a walk's end took from an index it struck: no floor, since
-    /// every document these moves store was measured with the kept, so no
-    /// walk meets one a kept index cannot hold (ADR-0223 D18's premise).
+    /// Kept bits a walk's end took from an index it struck. No floor: only a
+    /// move leaves a stored document no walk measured with a kept index
+    /// (ADR-0223 D15: a move measures nothing), and a strike then needs three
+    /// indexes of one store, one converged over the moved document, a kept
+    /// one waiting unqueued and a third walking over it: a chain the CI count
+    /// does not reach.
     struck: u64,
+    /// Armed writes whose point fired: the build parked for its shortage.
+    short_parks: u64,
+    /// Two keys' writes that both applied.
+    two_keys: u64,
+    /// Two keys' writes whose refusal or note fell on the two keys' sums,
+    /// where each key alone fits.
+    shares_summed: u64,
+    /// `RENAME`s of a document with a builder left in their bracket.
+    move_under_build: u64,
+}
+
+/// Step 1 of a bracket over two keys.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Begin {
+    Refused,
+    /// The bracket opened; the builder noted where it cannot hold the old
+    /// states on what the holders left.
+    Open {
+        noted: bool,
+    },
+}
+
+/// Step 4 over two keys: how many applied before a refusal, whether the
+/// build was noted, and whether a stop fell on the sums alone.
+#[derive(Copy, Clone, Debug, Default)]
+struct Admitted {
+    applied: usize,
+    noted: bool,
+    summed: bool,
 }
 
 struct Judge {
     docs: [BTreeMap<u8, Value>; STORES],
+    /// Each store's keys whose document a `RENAME` moved past every meter
+    /// with a builder in its bracket: held to the caps alone.
+    unmeasured: [BTreeSet<u8>; STORES],
     indexes: Vec<Index>,
     next_id: u32,
     next_generation: u64,
@@ -476,16 +559,28 @@ fn entries(ks: &Keyspace, store: usize, id: u32) -> BTreeSet<(Vec<u8>, u64)> {
     out
 }
 
-/// The `JSON.SET`, `DEL` or `SET` of `key` in its bracket, as the plane runs
-/// it: `false` where the bracket or the write refused it.
-fn bracketed(ks: &mut Keyspace, store: usize, key: &[u8], value: Option<&Value>) -> bool {
+/// One command over `keys` in its bracket, as the plane runs it: `None`
+/// where the bracket's begin refused it.
+fn in_bracket<R>(
+    ks: &mut Keyspace,
+    store: usize,
+    keys: &[&[u8]],
+    body: impl FnOnce(&mut CellStore) -> R,
+) -> Option<R> {
     ks.idx_bracket_enter(ns(store)).expect("the guard is free");
-    let Ok(bracket) = ks.idx_bracket_begin(ns(store), &[key], None) else {
+    let Ok(bracket) = ks.idx_bracket_begin(ns(store), keys, None) else {
         ks.idx_bracket_exit(ns(store));
-        return false;
+        return None;
     };
-    let target = ks.db_mut(store);
-    let applied = match value {
+    let answer = body(ks.db_mut(store));
+    ks.idx_bracket_commit(ns(store), bracket);
+    ks.idx_bracket_exit(ns(store));
+    Some(answer)
+}
+
+/// The `JSON.SET`, `DEL` or `SET` of `key`: `false` where it was refused.
+fn applied(target: &mut CellStore, key: &[u8], value: Option<&Value>) -> bool {
+    match value {
         Some(Value::Doc { a, b, s }) => {
             let idoc = JsonParser::new().parse(json(*a, *b, *s).as_bytes()).expect("a document");
             let doc = CanonicalDoc::validate(&idoc).expect("canonical");
@@ -496,15 +591,39 @@ fn bracketed(ks: &mut Keyspace, store: usize, key: &[u8], value: Option<&Value>)
             target.del(key, NOW);
             true
         }
-    };
-    ks.idx_bracket_commit(ns(store), bracket);
-    ks.idx_bracket_exit(ns(store));
-    applied
+    }
+}
+
+/// One write of `key` in its bracket: `false` where the bracket or the
+/// write refused it.
+fn bracketed(ks: &mut Keyspace, store: usize, key: &[u8], value: Option<&Value>) -> bool {
+    in_bracket(ks, store, &[key], |target| applied(target, key, value)).unwrap_or(false)
 }
 
 impl Judge {
     fn new() -> Judge {
-        Judge { docs: Default::default(), indexes: Vec::new(), next_id: 1, next_generation: 1 }
+        Judge {
+            docs: Default::default(),
+            unmeasured: Default::default(),
+            indexes: Vec::new(),
+            next_id: 1,
+            next_generation: 1,
+        }
+    }
+
+    /// The half a stored document is held to: the insert half's B, but a
+    /// document moved unmeasured, the caps alone.
+    fn held_in(&self, store: usize, key: u8) -> Half {
+        if self.unmeasured[store].contains(&key) { Half::Removal } else { Half::Insert }
+    }
+
+    /// `key`'s new state, or its end: a moved document's mark goes with it.
+    fn store_doc(&mut self, store: usize, key: u8, value: Option<Value>) {
+        self.unmeasured[store].remove(&key);
+        match value {
+            Some(value) => self.docs[store].insert(key, value),
+            None => self.docs[store].remove(&key),
+        };
     }
 
     fn phases(&self, ks: &Keyspace) -> Phases {
@@ -522,7 +641,7 @@ impl Judge {
         let hasher = KeyHasher::default();
         let mut out = BTreeSet::new();
         for (&key, value) in &self.docs[store] {
-            if let Some(entry) = value.entry_key(path)? {
+            if let Some(entry) = value.entry_key(path, self.held_in(store, key))? {
                 let pk = PkRef::from_key_hash(hasher.hash(&key_bytes(key))).to_raw();
                 out.insert((entry, pk));
             }
@@ -636,17 +755,151 @@ impl Judge {
         (old_unfit || new_unfit).then_some(ix.id)
     }
 
+    /// `paths`' rows of `key`'s stored state; none for no document.
+    fn old_rows(&self, store: usize, key: u8, paths: &[Path]) -> Cost {
+        let old = self.docs[store].get(&key);
+        // Step 1 measured each such state, or the bracket would not be open.
+        old.and_then(|old| old.summed(paths.iter().copied())).unwrap_or_default()
+    }
+
+    /// Step 1 over two keys (ADR-0223 D15, D17, D18): the converged indexes'
+    /// rows of both old states on one sum, a stop refusing; then the
+    /// builder's on top, key by key, its stop a note, or for a kept one a
+    /// refusal where it is a cap's sum over the two keys.
+    fn begin_two(&self, before: &Phases, store: usize, keys: [u8; 2]) -> Begin {
+        let holders = self.paths(before, store, is_holder);
+        let olds = keys.map(|key| self.docs[store].get(&key));
+        let mut sum = Cost::default();
+        for old in olds.into_iter().flatten() {
+            let Some(rows) = old.summed(holders.iter().copied()) else { return Begin::Refused };
+            sum = sum.plus(rows);
+        }
+        if !sum.under_caps() {
+            return Begin::Refused;
+        }
+        let Some(ix) = self.builder(before, store) else { return Begin::Open { noted: false } };
+        for old in olds.into_iter().flatten() {
+            let rows = old.cost(ix.path);
+            if rows.matches > MATCHES_MAX {
+                return Begin::Open { noted: true };
+            }
+            sum = sum.plus(rows);
+            if !sum.under_caps() {
+                return if ix.kept { Begin::Refused } else { Begin::Open { noted: true } };
+            }
+        }
+        Begin::Open { noted: false }
+    }
+
+    /// Step 4 over two keys' new states, in order (ADR-0223 D5, D15, D17):
+    /// each on its own meter at B, the held roles first, the kept counted only
+    /// past T; the held sum carries the rows staged before it, the build's
+    /// its own on top. The bound adds the later keys' old rows. A held stop
+    /// refuses the key, and the keys before it stand; the build's notes it.
+    fn admit_two(
+        &self,
+        before: &Phases,
+        store: usize,
+        writes: &[(u8, Value); 2],
+        noted: bool,
+    ) -> Admitted {
+        let holders = self.paths(before, store, is_holder);
+        let kept = self.kept_paths(before, store);
+        let mut build = self.builder(before, store).filter(|_| !noted);
+        let mut out = Admitted { applied: 0, noted, summed: false };
+        let (mut staged, mut apart) = (Cost::default(), Cost::default());
+        let b = LIMITS.insert_entries_max;
+        for (at, (key, new)) in writes.iter().enumerate() {
+            // `JSON.SET` over a string answers `WRONGTYPE` before its admit.
+            if self.docs[store].get(key) == Some(&Value::Str) {
+                return out;
+            }
+            let held_paths: Vec<Path> = holders
+                .iter()
+                .copied()
+                .chain(build.filter(|ix| ix.kept).map(|ix| ix.path))
+                .collect();
+            let n = (holders.len() + kept.len() + usize::from(build.is_some())) as u64;
+            let counted = if n * new.tape_bytes() > T { kept.as_slice() } else { &[] };
+            let measured = held_paths.iter().chain(counted).copied();
+            let Some(held) = new.summed(measured) else { return out };
+            if held.charges > b || !held.under_caps() {
+                return out;
+            }
+            if !staged.plus(held).under_caps() {
+                out.summed = true;
+                return out;
+            }
+            let later: Vec<u8> = writes[at + 1..].iter().map(|(key, _)| *key).collect();
+            let builder = build.filter(|ix| !ix.kept);
+            if let Some(ix) = builder {
+                let own = new.cost(ix.path);
+                let alone = own.matches <= MATCHES_MAX
+                    && held.charges + own.charges <= b
+                    && held.plus(own).under_caps();
+                // A cap stops a push: a build that pushes no row passes the
+                // sums, whatever the held and its own share hold together.
+                let summed = staged.plus(held).plus(apart).plus(own);
+                if !alone || (own.entries > 0 && !summed.under_caps()) {
+                    out.summed |= alone;
+                    (out.noted, build, apart) = (true, None, Cost::default());
+                }
+            }
+            // The bound: the held rows staged, with every later key's old ones.
+            let rows = new.summed(held_paths.iter().copied()).expect("measured");
+            let pending: Cost = later
+                .iter()
+                .map(|&key| self.old_rows(store, key, &held_paths))
+                .fold(Cost::default(), Cost::plus);
+            let bound = staged.plus(rows).plus(pending);
+            if !bound.under_caps() {
+                out.summed = true;
+                return out;
+            }
+            if let Some(ix) = build.filter(|ix| !ix.kept) {
+                let own = new.cost(ix.path);
+                let paths = [ix.path];
+                let owed = later.iter().map(|&key| self.old_rows(store, key, &paths));
+                let pending = owed.fold(Cost::default(), Cost::plus);
+                if !bound.plus(apart).plus(own).plus(pending).under_caps() {
+                    out.summed = true;
+                    (out.noted, build, apart) = (true, None, Cost::default());
+                } else {
+                    apart = apart.plus(own);
+                }
+            }
+            staged = staged.plus(rows);
+            out.applied = at + 1;
+        }
+        out
+    }
+
     fn step(&mut self, ks: &mut Keyspace, mv: &Move, engaged: &mut Engaged) -> TestCaseResult {
         let before = self.phases(ks);
         match *mv {
             Move::Set { store, key, a, b, s } => {
                 let value = Value::Doc { a, b, s };
-                self.write(ks, &before, store, key, Some(value), engaged)?;
+                self.write(ks, &before, (store, key), Some(value), false, engaged)?;
+            }
+            Move::Short { store, key, a, b, s } => {
+                let value = Value::Doc { a, b, s };
+                self.write(ks, &before, (store, key), Some(value), true, engaged)?;
+            }
+            Move::Two { store, keys, docs } => {
+                let [(a, b, s), (c, d, t)] = docs;
+                let one = (keys[0], Value::Doc { a, b, s });
+                let two = (keys[1], Value::Doc { a: c, b: d, s: t });
+                self.two(ks, &before, store, [one, two], engaged)?;
+            }
+            Move::Rename { store, source, target } => {
+                self.rename(ks, &before, store, (source, target), engaged)?;
             }
             Move::Str { store, key } => {
-                self.write(ks, &before, store, key, Some(Value::Str), engaged)?
+                self.write(ks, &before, (store, key), Some(Value::Str), false, engaged)?
             }
-            Move::Del { store, key } => self.write(ks, &before, store, key, None, engaged)?,
+            Move::Del { store, key } => {
+                self.write(ks, &before, (store, key), None, false, engaged)?
+            }
             Move::Create { store, path } => self.create(ks, store, path),
             Move::Drop { pick } => {
                 if let Some(at) = self.pick(pick) {
@@ -666,18 +919,23 @@ impl Judge {
                 for docs in &mut self.docs {
                     docs.clear();
                 }
+                for unmeasured in &mut self.unmeasured {
+                    unmeasured.clear();
+                }
             }
         }
         self.judge(ks, engaged)
     }
 
+    /// One write of `key`; `armed`, under `idx_admit_build_refuse` armed for
+    /// its command and read back by `fault::fired` (ADR-0223 D10, D17).
     fn write(
         &mut self,
         ks: &mut Keyspace,
         before: &Phases,
-        store: usize,
-        key: u8,
+        (store, key): (usize, u8),
         value: Option<Value>,
+        armed: bool,
         engaged: &mut Engaged,
     ) -> TestCaseResult {
         let owed = self.refusal_owed(before, store, key, value.as_ref());
@@ -691,7 +949,14 @@ impl Judge {
                 self.paths(before, store, |phase| is_holder(phase) || is_building(phase));
             engaged.past_t += u64::from(measured.len() as u64 * new.tape_bytes() > T);
         }
-        if !bracketed(ks, store, &key_bytes(key), value.as_ref()) {
+        if armed {
+            fault::arm(IDX_ADMIT_BUILD_REFUSE, FaultSpec::Always);
+        }
+        let written = bracketed(ks, store, &key_bytes(key), value.as_ref());
+        let fired = fault::fired(IDX_ADMIT_BUILD_REFUSE);
+        fault::disarm(IDX_ADMIT_BUILD_REFUSE);
+        if !written {
+            prop_assert_eq!(fired, 0, "the write refused for the build's scratch");
             prop_assert!(owed || wrongtype, "a write refused that every measured index holds");
             engaged.summed_stop += u64::from(owed && alone);
             engaged.key_sum += u64::from(owed && key_sum);
@@ -705,28 +970,143 @@ impl Judge {
             .iter()
             .any(|ix| ix.store == store && matches!(before[&ix.id], Some(AttachState::Queued)));
         engaged.queued_unmeasured += u64::from(queued);
-        let noted = self.noted(before, store, key, value.as_ref());
-        match value {
-            Some(value) => self.docs[store].insert(key, value),
-            None => self.docs[store].remove(&key),
+        // The point stands for the growth of a never-kept builder's rows at
+        // step 4, which is checked before each row's push: fired, the build
+        // stopped there for its shortage, before any sum of it could.
+        let noted = if fired > 0 {
+            let builder = self.builder(before, store).filter(|ix| !ix.kept);
+            prop_assert!(builder.is_some(), "the build's point fired with no never-kept builder");
+            builder.map(|ix| (ix.id, StopCause::Shortage))
+        } else {
+            let noted = self.noted(before, store, key, value.as_ref());
+            noted.map(|id| (id, StopCause::OwnMeasure))
         };
+        self.store_doc(store, key, value);
         let mut after = self.phases(ks);
-        if let Some(id) = noted {
-            let parked = Some(AttachState::Parked(ParkedBy::Stop(StopCause::OwnMeasure)));
-            prop_assert_eq!(after[&id], parked, "index {} noted at the admit", id);
-            engaged.noted_parks += 1;
-            engaged.summed_stop += u64::from(alone);
-            let building = self.indexes.iter().find(|ix| ix.id == id).map(|ix| ix.path);
-            let together = self.paths(before, store, is_holder).into_iter().chain(building);
-            if let Some(new) = self.docs[store].get(&key) {
-                engaged.key_sum += u64::from(new.key_sum_alone(Half::Insert, together));
+        if let Some((id, cause)) = noted {
+            self.noted_parked((before, &mut after), id, cause)?;
+            if cause == StopCause::Shortage {
+                engaged.short_parks += 1;
+            } else {
+                engaged.noted_parks += 1;
+                engaged.summed_stop += u64::from(alone);
+                let building = self.indexes.iter().find(|ix| ix.id == id).map(|ix| ix.path);
+                let together = self.paths(before, store, is_holder).into_iter().chain(building);
+                if let Some(new) = self.docs[store].get(&key) {
+                    engaged.key_sum += u64::from(new.key_sum_alone(Half::Insert, together));
+                }
             }
-            let ix = self.indexes.iter_mut().find(|ix| ix.id == id).expect("live");
-            (ix.stopped, ix.kept) =
-                (Some(Stopped::Parked(ParkedBy::Stop(StopCause::OwnMeasure))), false);
-            after.insert(id, before[&id]);
         }
         prop_assert!(unmoved(before, &after), "a write moved an index's state: {:?}", after);
+        Ok(())
+    }
+
+    /// The builder `id` a command noted, parked by `cause` at its end since
+    /// a key changed (ADR-0223 D17): the judge's record follows, and `after`
+    /// reads it as unmoved.
+    fn noted_parked(
+        &mut self,
+        (before, after): (&Phases, &mut Phases),
+        id: u32,
+        cause: StopCause,
+    ) -> TestCaseResult {
+        let parked = ParkedBy::Stop(cause);
+        prop_assert_eq!(after[&id], Some(AttachState::Parked(parked)), "index {} noted", id);
+        let ix = self.indexes.iter_mut().find(|ix| ix.id == id).expect("live");
+        (ix.stopped, ix.kept) = (Some(Stopped::Parked(parked)), false);
+        after.insert(id, before[&id]);
+        Ok(())
+    }
+
+    /// `JSON.SET` of two keys in one bracket, as `MULTI` runs it: a refused
+    /// key's command answers an error, the keys before it stand.
+    fn two(
+        &mut self,
+        ks: &mut Keyspace,
+        before: &Phases,
+        store: usize,
+        writes: [(u8, Value); 2],
+        engaged: &mut Engaged,
+    ) -> TestCaseResult {
+        let closed = self.indexes.iter().any(|ix| ix.store == store && ix.closed);
+        let begin = self.begin_two(before, store, writes.each_ref().map(|(key, _)| *key));
+        let owed = match begin {
+            Begin::Refused => Admitted::default(),
+            Begin::Open { noted } => self.admit_two(before, store, &writes, noted),
+        };
+        let keys = writes.each_ref().map(|(key, _)| key_bytes(*key));
+        let answer = in_bracket(ks, store, &[&keys[0], &keys[1]], |target| {
+            let written = writes.iter().zip(&keys);
+            written.take_while(|((_, value), key)| applied(target, key, Some(value))).count()
+        });
+        let Some(count) = answer else {
+            let refused = closed || begin == Begin::Refused;
+            prop_assert!(refused, "two keys refused at step 1 that their holders hold together");
+            return Ok(());
+        };
+        prop_assert!(!closed, "two keys admitted beside a closed index");
+        prop_assert!(begin != Begin::Refused, "two keys admitted past their holders' sums");
+        prop_assert_eq!(count, owed.applied, "two keys in one bracket: the keys applied");
+        engaged.two_keys += u64::from(count == 2);
+        engaged.shares_summed += u64::from(owed.summed);
+        let noted = (owed.noted && count > 0).then(|| self.builder(before, store).map(|ix| ix.id));
+        for (key, value) in writes.into_iter().take(count) {
+            self.store_doc(store, key, Some(value));
+        }
+        let mut after = self.phases(ks);
+        if let Some(id) = noted.flatten() {
+            self.noted_parked((before, &mut after), id, StopCause::OwnMeasure)?;
+        }
+        prop_assert!(unmoved(before, &after), "two keys moved an index's state: {:?}", after);
+        Ok(())
+    }
+
+    /// `RENAME source target` in one bracket over both keys: step 1 is two
+    /// keys' (`begin_two`), and the move measures nothing (ADR-0223 D15), so
+    /// it is refused only there. The target's document is the source's;
+    /// moved with a builder in the bracket, it is measured by no meter at B,
+    /// and a walk may converge over it: it is held to the caps alone.
+    fn rename(
+        &mut self,
+        ks: &mut Keyspace,
+        before: &Phases,
+        store: usize,
+        (source, target): (u8, u8),
+        engaged: &mut Engaged,
+    ) -> TestCaseResult {
+        let closed = self.indexes.iter().any(|ix| ix.store == store && ix.closed);
+        let begin = self.begin_two(before, store, [source, target]);
+        let (from, to) = (key_bytes(source), key_bytes(target));
+        let answer = in_bracket(ks, store, &[&from, &to], |db| db.rename(&from, &to, NOW));
+        let Some(answer) = answer else {
+            let refused = closed || begin == Begin::Refused;
+            prop_assert!(refused, "a `RENAME` refused that its holders hold together");
+            return Ok(());
+        };
+        prop_assert!(!closed, "a `RENAME` admitted beside a closed index");
+        let Begin::Open { noted } = begin else {
+            return Err(TestCaseError::fail("a `RENAME` admitted past its holders' sums"));
+        };
+        let moved = self.docs[store].get(&source).cloned();
+        prop_assert_eq!(answer, Ok(moved.is_some()), "a `RENAME`'s answer");
+        let mut after = self.phases(ks);
+        let Some(value) = moved else {
+            prop_assert!(unmoved(before, &after), "a `RENAME` of nothing moved a state");
+            return Ok(());
+        };
+        let builder = self.builder(before, store).map(|ix| ix.id);
+        let walks_on = builder.is_some() && !noted && matches!(value, Value::Doc { .. });
+        engaged.move_under_build += u64::from(walks_on);
+        let unmeasured = self.unmeasured[store].contains(&source) || walks_on;
+        self.store_doc(store, source, None);
+        self.store_doc(store, target, Some(value));
+        if unmeasured {
+            self.unmeasured[store].insert(target);
+        }
+        if let Some(id) = builder.filter(|_| noted) {
+            self.noted_parked((before, &mut after), id, StopCause::OwnMeasure)?;
+        }
+        prop_assert!(unmoved(before, &after), "a `RENAME` moved an index's state: {:?}", after);
         Ok(())
     }
 
@@ -1027,7 +1407,7 @@ impl Judge {
             let phases = self.phases(ks);
             let holders = self.paths(&phases, store, is_holder);
             for (key, value) in &self.docs[store] {
-                let fits = value.fits(Half::Insert, holders.iter().copied());
+                let fits = value.fits(self.held_in(store, *key), holders.iter().copied());
                 prop_assert!(
                     fits,
                     "store {}'s key {} passes its converged indexes together",
@@ -1117,6 +1497,10 @@ fn a_schedule_keeps_every_index_state_judged() {
         ("summed_stop", engaged.summed_stop),
         ("key_sum", engaged.key_sum),
         ("kept_refuses", engaged.kept_refuses),
+        ("short_parks", engaged.short_parks),
+        ("two_keys", engaged.two_keys),
+        ("shares_summed", engaged.shares_summed),
+        ("move_under_build", engaged.move_under_build),
     ];
     for (name, count) in floors {
         assert!(count > 0, "VACUOUS: {name} never reached ({engaged:?})");
