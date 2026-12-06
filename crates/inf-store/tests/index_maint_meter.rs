@@ -16,7 +16,8 @@
 //! entries up to the key or all of them, an index's ordinal + 1.
 #![allow(
     clippy::disallowed_methods,
-    reason = "test target: each call starts its own entry meter, not cell code"
+    reason = "test target: each call starts its own entry meter, and a property's case count is \
+              an environment knob, not cell code"
 )]
 #![cfg(feature = "doc")]
 
@@ -1947,12 +1948,23 @@ fn run_verb(ks: &mut Keyspace, path: &str, verb: &Verb) -> bool {
     }
 }
 
+/// The premise property's cases: 8,192 unless `INF_PREMISE_CASES` sets more
+/// (400,000 for the prune's evidence, the nightly 10⁶). The runner draws each
+/// case in turn from one fixed ChaCha stream, so a longer run is the default's
+/// cases and then more.
+fn premise_cases() -> u32 {
+    std::env::var("INF_PREMISE_CASES").map_or(8192, |count| {
+        count.parse().unwrap_or_else(|_| panic!("INF_PREMISE_CASES is a count, not {count:?}"))
+    })
+}
+
 /// The premise: for a generated document, write and index, an index the prune
 /// skips holds the entries a rebuild derives from the post-image.
 #[test]
 fn a_pruned_index_equals_a_rebuild_over_generated_writes() {
     let pruned_writes = Cell::new(0u32);
-    let config = Config { cases: 8192, failure_persistence: None, ..Config::default() };
+    let cases = premise_cases();
+    let config = Config { cases, failure_persistence: None, ..Config::default() };
     let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
     let mut runner = TestRunner::new_with_rng(config, rng);
     let case = (arb_document(), arb_path(), arb_path(), arb_verb());
@@ -1979,6 +1991,7 @@ fn a_pruned_index_equals_a_rebuild_over_generated_writes() {
         })
         .expect("the prune's premise");
     let engaged = pruned_writes.get();
+    println!("premise: {cases} cases, {engaged} writes pruned the index");
     assert!(engaged >= 128, "VACUOUS: {engaged} generated writes pruned the index");
 }
 
