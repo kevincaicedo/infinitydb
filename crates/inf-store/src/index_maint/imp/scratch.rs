@@ -123,7 +123,7 @@ impl MaintScratch {
 
     /// The builder leaves the bracket (ADR-0223 D17), by its note or the
     /// hook's park, its rows of every write key cut; the one writer of
-    /// `noted`. Each run first, so no run names a row past `old` (I7); then
+    /// `noted`. Each run first, so no run names a row past `old` (D10); then
     /// `old` back to where the build's rows began, its tail; then its staged
     /// rows by ordinal, since a range sorted by ordinal puts a holder's
     /// rows after them. A kept builder whose cause leaves *kept* (a
@@ -175,7 +175,7 @@ impl MaintScratch {
                 self.new_sums.key_bytes -= usize::from(entry.len);
             }
         }
-        // I7 at the cut: no run names a row past `old`.
+        // At the cut no run names a row past `old` (ADR-0223 D10).
         self.debug_assert_runs_in_old();
         let bit = 1u64 << ord;
         let share = (self.reserved & bit != 0).then_some(ord);
@@ -189,9 +189,9 @@ impl MaintScratch {
         share
     }
 
-    /// I20: a builder that left the bracket holds no live row of `old` or
-    /// `new` and no tree share; a kept one whose cause leaves *kept* keeps
-    /// its bit alone (ADR-0223 D12, D18).
+    /// A builder that left the bracket holds no live row of `old` or `new`
+    /// and no tree share (ADR-0223 D17); a kept one whose cause leaves
+    /// *kept* keeps its bit alone (D12, D18).
     pub(super) fn debug_assert_left(&self, build: BuildShare) {
         let ord = usize::from(build.ord);
         let who = match build.sum {

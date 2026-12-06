@@ -2091,10 +2091,10 @@ impl CellIndexes {
         self.reset_slot(slot);
     }
 
-    /// I20 and I23 at an admit's close and the commit half's entry: the
-    /// builder that left holds no live row of `old` or `new` and no tree
-    /// share; the two shares' sums are within both caps together; no run
-    /// names a row past `old` (I7).
+    /// At an admit's close and the commit half's entry: the builder that
+    /// left holds no live row of `old` or `new` and no tree share (ADR-0223
+    /// D17); the two shares' sums are within both caps together, and no run
+    /// names a row past `old` (D10).
     fn debug_assert_left_out(&self) {
         if !cfg!(debug_assertions) {
             return;
