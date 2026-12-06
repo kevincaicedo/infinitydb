@@ -2749,6 +2749,27 @@ fn a_parked_walk_leaves_its_strike_and_a_later_walk_takes_none() {
     assert_eq!(kept_struck(&ks, 1), 0, "a struck bit taken by a later walk");
 }
 
+/// Row 17b (ADR-0223 D18): where a walk parks its mask goes and no bit does,
+/// so a later walk of the same index, over the document the struck one
+/// cannot hold, strikes it again and at its end takes the bit.
+#[test]
+fn a_later_walk_strikes_again_where_a_parked_walk_struck() {
+    let (mut ks, _, _) = struck_by_a_walk(true);
+    settle(&mut ks, &[2], 16);
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "VACUOUS: the walk parks at `p`");
+    assert_eq!(kept_struck(&ks, 1), 0, "a parked walk took the struck bit");
+    let groups = group_count(&mut ks);
+    let p = keys_in_group("p", 1, groups, groups / 2).remove(0);
+    assert_eq!(del_keys(&mut ks, &[&p]), Ok(()), "a `DEL` measures no kept index");
+    ks.idx_registry_mut().set_catalog_state(IndexId(2), IndexState::Ready).expect("edge");
+    ks.idx_rebuild(IndexId(2), 5).expect("a ready index rebuilds");
+    settle(&mut ks, &[2], 16);
+    assert_eq!(phase(&ks, 2), AttachState::Converged, "VACUOUS: the later walk ends");
+    let red = "a later walk passed the document a parked walk's strike named";
+    assert_eq!(kept_struck(&ks, 1), 1, "{red}: no bit taken");
+    assert_eq!(set_all(&mut ks, &[(b"u", past_b())]), Ok(()), "{red}: the bit kept");
+}
+
 /// Row 35 (ADR-0223 A2 rule 1, D18): a mark parks the struck copy and takes
 /// its bit; the walk that struck it then ends and counts no bit.
 #[test]
