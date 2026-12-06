@@ -42,6 +42,17 @@
 //!   moved document unmeasured: such a document is held to the caps alone.
 //! - `shortage_noted`: where the armed point fires, the write stands and
 //!   the building index parks for its shortage (ADR-0223 D10, D17).
+//! - `write_stands`: `EXPIRE` and `PERSIST` are refused only by the rebuild
+//!   window and move no index; a path write's step 1, and below T its step
+//!   4, measure no pruned index, and the window refuses it only for a closed
+//!   index it touches; a patch in place is measured on the ceiling (ADR-0223
+//!   D6, D13, D15).
+//! - `deaths`: an expiry, an eviction, a gate's eviction inside a bracket
+//!   and the body's reap of an expired document each remove the dying
+//!   entries, parking a builder that alone cannot hold the state and no
+//!   holder; a void prune's hook is the pruned indexes', each on its caps.
+//! - `run_bounded`: at a budget of one charge, a run makes one death at
+//!   least and no second that charges (ADR-0223 D15).
 //!
 //! It runs at the lowered limits: B 1,024, the entry cap 1,024, the
 //! key-bytes cap 8,192, so T is 512, and the match cap 1,024; a document is
@@ -61,21 +72,29 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use inf_doc::apply::ApplyOp;
 use inf_doc::path::{EntryMeter, EvalError, EvalLimits, compile, eval};
-use inf_doc::{CanonicalDoc, JsonParser};
+use inf_doc::{CanonicalDoc, JsonParser, Number, ScalarPatch};
 use inf_foundation::CellId;
 use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::time::Nanos;
 use inf_store::fault::IDX_ADMIT_BUILD_REFUSE;
+use inf_store::limits::DEATH_RUN_CHARGES_MAX;
 use inf_store::{
-    AttachState, BackfillBudget, CellStore, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar,
-    IndexSpec, IndexState, KeyHasher, Keyspace, MaintLimits, NsId, OrderedCursor, ParkedBy, PkRef,
-    SetOptions, StopCause, StoreConfig, index_key_encode,
+    AttachState, BackfillBudget, CellStore, EvictBudget, EvictionPolicy, ExpireCond, ExpiryBudget,
+    IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, InternalDeadline,
+    KeyHasher, Keyspace, MaintLimits, NsId, OrderedCursor, ParkedBy, PathMutation, PkRef,
+    PressureConfig, SetOptions, StopCause, StoreConfig, TrimAllowance, WriteClass,
+    index_key_encode,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestCaseResult, TestRng, TestRunner};
 
 const NOW: Nanos = Nanos(1_000_000_000);
+/// What `EXPIRE` gives a key: dead at the next move that moves the clock.
+const SOON_NS: u64 = 1_000_000;
+/// How far a move that lets time pass moves the clock: past every deadline.
+const LATER_NS: u64 = 1_000_000_000;
 /// Two stores, databases 0 and 1: the turn is a store's, the pick the cell's.
 const STORES: usize = 2;
 const KEYS: u8 = 64;
@@ -338,7 +357,16 @@ impl Value {
 
 /// A move of the schedule: `Short` is `JSON.SET` with `idx_admit_build_refuse`
 /// armed for its command; `Two`, `JSON.SET` of two keys in one bracket, in
-/// order, as `MULTI` runs it.
+/// order, as `MULTI` runs it. `Expire` is `EXPIRE k` (dead at the next move
+/// that lets time pass) or `PERSIST k`; `Prune`, `JSON.SET k $.<field>` over a
+/// stored document, every index on another field pruned; `Patch`,
+/// `JSON.NUMINCRBY k $.a[0] 0` on the in-place lane, as the plane runs it;
+/// `Died`, `JSON.SET k $` over the key's own expired document, and `Void`
+/// the pruned one, void; `Gate`, `JSON.SET k $` whose OOM gate evicts every
+/// volatile key in its bracket, `k` too, so it answers `-OOM`; `Evict`, a
+/// MAINTAIN tick's expiry or eviction of every volatile key; `Run`, a run of
+/// deaths at a lowered budget, an eviction pass (one loop) or an expiry tick
+/// (a loop a store).
 #[derive(Clone, Debug)]
 enum Move {
     Set { store: usize, key: u8, a: Arr, b: Arr, s: Strs },
@@ -355,6 +383,14 @@ enum Move {
     Restart { pick: usize },
     Tick,
     Flush,
+    Expire { store: usize, key: u8, persist: bool },
+    Prune { store: usize, key: u8, field: Path, a: Arr, b: Arr, s: Strs },
+    Patch { store: usize, key: u8 },
+    Died { store: usize, key: u8, a: Arr, b: Arr, s: Strs },
+    Void { store: usize, key: u8, field: Path, a: Arr, b: Arr, s: Strs },
+    Gate { store: usize, key: u8 },
+    Evict { expiry: bool },
+    Run { per_store: bool },
 }
 
 /// A document of 40 to 1,200 tape bytes, most of them small: its strings,
@@ -422,13 +458,31 @@ fn arb_move() -> impl Strategy<Value = Move> {
             .prop_map(|(store, path)| Move::Create { store, path }),
         1 => any::<usize>().prop_map(|pick| Move::Drop { pick }),
         3 => any::<usize>().prop_map(|pick| Move::Rebuild { pick }),
-        2 => (store, key).prop_map(|(store, key)| Move::Lose { store, key }),
+        2 => (store.clone(), key.clone()).prop_map(|(store, key)| Move::Lose { store, key }),
         2 => (any::<usize>(), 1u16..4, prop::bool::weighted(0.2))
             .prop_map(|(pick, cell, stale)| Move::Mark { pick, cell, stale }),
         2 => any::<usize>().prop_map(|pick| Move::Restart { pick }),
         14 => Just(Move::Tick),
         1 => Just(Move::Flush),
+        2 => (store.clone(), key.clone(), any::<bool>())
+            .prop_map(|(store, key, persist)| Move::Expire { store, key, persist }),
+        3 => (store.clone(), key.clone(), arb_field(), arb_doc()).prop_map(
+            |(store, key, field, (a, b, s))| Move::Prune { store, key, field, a, b, s }
+        ),
+        2 => (store.clone(), key.clone()).prop_map(|(store, key)| Move::Patch { store, key }),
+        1 => (store.clone(), key.clone(), arb_doc())
+            .prop_map(|(store, key, (a, b, s))| Move::Died { store, key, a, b, s }),
+        1 => (store.clone(), key.clone(), arb_field(), arb_doc()).prop_map(
+            |(store, key, field, (a, b, s))| Move::Void { store, key, field, a, b, s }
+        ),
+        1 => (store, key).prop_map(|(store, key)| Move::Gate { store, key }),
+        1 => any::<bool>().prop_map(|expiry| Move::Evict { expiry }),
+        1 => any::<bool>().prop_map(|per_store| Move::Run { per_store }),
     ]
+}
+
+fn arb_field() -> impl Strategy<Value = Path> {
+    prop_oneof![Just(Path::A), Just(Path::B), Just(Path::S)]
 }
 
 /// The judge's record of one live index.
@@ -495,6 +549,28 @@ struct Engaged {
     shares_summed: u64,
     /// `RENAME`s of a document with a builder left in their bracket.
     move_under_build: u64,
+    /// `EXPIRE`s and `PERSIST`s applied, each beside a live index.
+    expires: u64,
+    persists: u64,
+    /// Path writes applied with a live index pruned, and those past T.
+    pruned: u64,
+    pruned_counted: u64,
+    /// Patches applied in place beside a live index.
+    patched: u64,
+    /// Writes over the key's own expired document, and void prunes.
+    died_sets: u64,
+    voids: u64,
+    /// Deaths at a bracket's gate, outside one, and the builders they parked.
+    gate_deaths: u64,
+    gate_own_key: u64,
+    deaths: u64,
+    /// No floor: a hook parks a builder only for a dying document the builder
+    /// alone cannot hold, which a write would have refused or noted, so only
+    /// one stored before its walk began and not yet walked; and it must die
+    /// in that window. The meter rows reach it (`index_maint_meter.rs`).
+    hook_parks: u64,
+    /// Runs at a lowered budget that left a victim for the next.
+    runs_cut: u64,
 }
 
 /// Step 1 of a bracket over two keys.
@@ -517,7 +593,57 @@ struct Admitted {
     summed: bool,
 }
 
+/// The lane a single key's write takes: its whole state at the root, a path
+/// write that prunes every index on another field, or the in-place patch of
+/// `$.a[0]`, whose new state is measured on the ceiling (ADR-0223 D15).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Lane {
+    Root,
+    Pruned(Path),
+    InPlace,
+}
+
+impl Lane {
+    /// The path an in-place patch writes.
+    const PATCHED: &'static str = "$.a[0]";
+
+    /// Whether the write's path prunes an index on `path` (ADR-0223 D6): its
+    /// state is measured at neither step 1 nor, below T, step 4.
+    fn prunes(self, path: Path) -> bool {
+        match self {
+            Lane::Root => false,
+            Lane::Pruned(field) => field != path,
+            Lane::InPlace => path != Path::A,
+        }
+    }
+
+    /// The half a new state is measured in: the in-place lane's meter is the
+    /// ceiling (ADR-0223 D15), its caps the bracket's.
+    fn new_half(self) -> Half {
+        if self == Lane::InPlace { Half::Removal } else { Half::Insert }
+    }
+
+    fn mutation(self) -> Option<PathMutation> {
+        let path = match self {
+            Lane::Root => return None,
+            Lane::Pruned(Path::A) => "$.a",
+            Lane::Pruned(Path::B) => "$.b",
+            Lane::Pruned(Path::S) => "$.s",
+            Lane::InPlace => Lane::PATCHED,
+        };
+        let program = compile(path.as_bytes()).expect("a path");
+        Some(PathMutation { program, class: WriteClass::Keeps })
+    }
+}
+
 struct Judge {
+    /// The clock every move reads; a move that lets time pass moves it past
+    /// every deadline, and reaps every key it kills before it ends.
+    now: Nanos,
+    /// The lane of the write being judged.
+    lane: Lane,
+    /// Each store's keys with a deadline.
+    volatile: [BTreeSet<u8>; STORES],
     docs: [BTreeMap<u8, Value>; STORES],
     /// Each store's keys whose document a `RENAME` moved past every meter
     /// with a builder in its bracket: held to the caps alone.
@@ -563,12 +689,12 @@ fn entries(ks: &Keyspace, store: usize, id: u32) -> BTreeSet<(Vec<u8>, u64)> {
 /// where the bracket's begin refused it.
 fn in_bracket<R>(
     ks: &mut Keyspace,
-    store: usize,
+    (store, mutation): (usize, Option<&PathMutation>),
     keys: &[&[u8]],
     body: impl FnOnce(&mut CellStore) -> R,
 ) -> Option<R> {
     ks.idx_bracket_enter(ns(store)).expect("the guard is free");
-    let Ok(bracket) = ks.idx_bracket_begin(ns(store), keys, None) else {
+    let Ok(bracket) = ks.idx_bracket_begin(ns(store), keys, mutation) else {
         ks.idx_bracket_exit(ns(store));
         return None;
     };
@@ -579,30 +705,61 @@ fn in_bracket<R>(
 }
 
 /// The `JSON.SET`, `DEL` or `SET` of `key`: `false` where it was refused.
-fn applied(target: &mut CellStore, key: &[u8], value: Option<&Value>) -> bool {
+fn applied(target: &mut CellStore, key: &[u8], value: Option<&Value>, now: Nanos) -> bool {
     match value {
         Some(Value::Doc { a, b, s }) => {
             let idoc = JsonParser::new().parse(json(*a, *b, *s).as_bytes()).expect("a document");
             let doc = CanonicalDoc::validate(&idoc).expect("canonical");
-            target.json_set(key, &doc, Default::default(), NOW).is_ok()
+            target.json_set(key, &doc, Default::default(), now).is_ok()
         }
-        Some(Value::Str) => target.set(key, b"plain", SetOptions::default(), NOW).is_ok(),
+        Some(Value::Str) => target.set(key, b"plain", SetOptions::default(), now).is_ok(),
         None => {
-            target.del(key, NOW);
+            target.del(key, now);
             true
         }
     }
 }
 
-/// One write of `key` in its bracket: `false` where the bracket or the
-/// write refused it.
-fn bracketed(ks: &mut Keyspace, store: usize, key: &[u8], value: Option<&Value>) -> bool {
-    in_bracket(ks, store, &[key], |target| applied(target, key, value)).unwrap_or(false)
+/// A path write's image of a stored document, as the plane commits it:
+/// `false` where it was refused, or the key held none.
+fn replaced(target: &mut CellStore, key: &[u8], value: &Value, now: Nanos) -> bool {
+    let Value::Doc { a, b, s } = value else { panic!("a path write of a string") };
+    let idoc = JsonParser::new().parse(json(*a, *b, *s).as_bytes()).expect("a document");
+    let doc = CanonicalDoc::validate(&idoc).expect("canonical");
+    matches!(target.json_replace(key, &doc, now), Ok(true))
+}
+
+/// The write of `key` on `lane`. The patch is the plane's: in place, or,
+/// its probe declined, the general lane's image in the same bracket.
+fn lane_applied(
+    target: &mut CellStore,
+    key: &[u8],
+    value: Option<&Value>,
+    (lane, now): (Lane, Nanos),
+) -> bool {
+    match (lane, value) {
+        (Lane::Root, _) => applied(target, key, value, now),
+        (Lane::Pruned(_), Some(value)) => replaced(target, key, value, now),
+        (Lane::InPlace, Some(value)) => {
+            let program = compile(Lane::PATCHED.as_bytes()).expect("a path");
+            let incr = ApplyOp::NumIncrBy(Number::I64(0));
+            match target.json_patch_scalar(key, &program, &incr, now) {
+                Ok(Some(ScalarPatch::Number(_))) => true,
+                Ok(Some(ScalarPatch::Unsupported(_))) => replaced(target, key, value, now),
+                Err(_) => false,
+                other => panic!("a stored `0` probed: {other:?}"),
+            }
+        }
+        (Lane::Pruned(_) | Lane::InPlace, None) => panic!("a path write's deletion"),
+    }
 }
 
 impl Judge {
     fn new() -> Judge {
         Judge {
+            now: NOW,
+            lane: Lane::Root,
+            volatile: Default::default(),
             docs: Default::default(),
             unmeasured: Default::default(),
             indexes: Vec::new(),
@@ -617,9 +774,17 @@ impl Judge {
         if self.unmeasured[store].contains(&key) { Half::Removal } else { Half::Insert }
     }
 
-    /// `key`'s new state, or its end: a moved document's mark goes with it.
+    /// `key`'s new state, or its end: a moved document's mark goes with it,
+    /// and its deadline, but a path write's.
     fn store_doc(&mut self, store: usize, key: u8, value: Option<Value>) {
-        self.unmeasured[store].remove(&key);
+        // A patch in place is measured on the ceiling: its document is held
+        // as it was.
+        if self.lane != Lane::InPlace {
+            self.unmeasured[store].remove(&key);
+        }
+        if self.lane == Lane::Root || value.is_none() {
+            self.volatile[store].remove(&key);
+        }
         match value {
             Some(value) => self.docs[store].insert(key, value),
             None => self.docs[store].remove(&key),
@@ -678,11 +843,11 @@ impl Judge {
     /// together (the removal half) or the new one (the insert half). The
     /// building index's stop is noted, never the write's (ADR-0223 D17).
     fn refusal_owed(&self, before: &Phases, store: usize, key: u8, new: Option<&Value>) -> bool {
-        let closed = self.indexes.iter().any(|ix| ix.store == store && ix.closed);
+        let closed = self.closed_met(store);
         let mut held = self.paths(before, store, is_holder);
-        let old_unfit = self.docs[store]
-            .get(&key)
-            .is_some_and(|old| !old.fits(Half::Removal, held.iter().copied()));
+        let step1 = held.iter().copied().filter(|path| !self.lane.prunes(*path));
+        let old_unfit =
+            self.docs[store].get(&key).is_some_and(|old| !old.fits(Half::Removal, step1));
         // A kept builder is held at step 4, its stop the write's refusal, unless
         // its own key's old state noted it at step 1 (ADR-0223 D18).
         let builder = self.builder(before, store).filter(|ix| ix.kept);
@@ -690,7 +855,7 @@ impl Judge {
             held.push(ix.path);
         }
         held.extend(self.kept_paths(before, store));
-        closed || old_unfit || new.is_some_and(|new| !new.fits(Half::Insert, held))
+        closed || old_unfit || new.is_some_and(|new| !new.fits(self.lane.new_half(), held))
     }
 
     /// Whether the kept that neither hold nor build alone owe a write's
@@ -706,14 +871,27 @@ impl Judge {
         })
     }
 
+    /// Whether the write meets a closed index of `store`: the rebuild window
+    /// refuses it at its begin, but where its prune proves the index
+    /// untouched (ADR-0139 A1.1 step 4, ADR-0223 D13).
+    fn closed_met(&self, store: usize) -> bool {
+        let met = |ix: &&Index| ix.store == store && ix.closed && !self.lane.prunes(ix.path);
+        self.indexes.iter().any(|ix| met(&ix))
+    }
+
     /// The building index of `store`, kept or not.
     fn builder(&self, before: &Phases, store: usize) -> Option<&Index> {
         self.indexes.iter().find(|ix| ix.store == store && is_building(before[&ix.id]))
     }
 
-    /// Whether the key's old state passes the converged ones and `ix` together.
+    /// Whether the key's old state passes the converged ones and `ix` together
+    /// at step 1, which measures no pruned index (ADR-0223 D6).
     fn old_unfit_with(&self, before: &Phases, ix: &Index, key: u8) -> bool {
+        if self.lane.prunes(ix.path) {
+            return false;
+        }
         let mut together = self.paths(before, ix.store, is_holder);
+        together.retain(|path| !self.lane.prunes(*path));
         together.push(ix.path);
         let old = self.docs[ix.store].get(&key);
         old.is_some_and(|old| !old.fits(Half::Removal, together.iter().copied()))
@@ -751,7 +929,7 @@ impl Judge {
         together.extend(self.kept_paths(before, store));
         // A kept builder's stop at step 4 refuses: an admitted write never notes it there.
         let new = new.filter(|value| matches!(value, Value::Doc { .. }) && !ix.kept);
-        let new_unfit = new.is_some_and(|new| !new.fits(Half::Insert, together));
+        let new_unfit = new.is_some_and(|new| !new.fits(self.lane.new_half(), together));
         (old_unfit || new_unfit).then_some(ix.id)
     }
 
@@ -895,11 +1073,56 @@ impl Judge {
                 self.rename(ks, &before, store, (source, target), engaged)?;
             }
             Move::Str { store, key } => {
-                self.write(ks, &before, (store, key), Some(Value::Str), false, engaged)?
+                self.write(ks, &before, (store, key), Some(Value::Str), false, engaged)?;
             }
             Move::Del { store, key } => {
-                self.write(ks, &before, (store, key), None, false, engaged)?
+                self.write(ks, &before, (store, key), None, false, engaged)?;
             }
+            Move::Expire { store, key, persist } => {
+                // `PERSIST` takes one of the store's volatile keys where it has
+                // one: a key of 64 drawn at random is seldom volatile.
+                let volatile = &self.volatile[store];
+                let at = usize::from(key) % volatile.len().max(1);
+                let key =
+                    if persist { volatile.iter().nth(at).copied().unwrap_or(key) } else { key };
+                self.expire(ks, &before, (store, key), persist, engaged)?
+            }
+            Move::Prune { store, key, field, a, b, s } => {
+                let Some(value) = with_field(self.docs[store].get(&key), field, (a, b, s)) else {
+                    return self.judge(ks, engaged);
+                };
+                self.path_write(ks, &before, (store, key), Lane::Pruned(field), value, engaged)?
+            }
+            Move::Patch { store, key } => {
+                let Some(old @ Value::Doc { a, .. }) = self.docs[store].get(&key).cloned() else {
+                    return self.judge(ks, engaged);
+                };
+                if a.zeros > 0 {
+                    self.path_write(ks, &before, (store, key), Lane::InPlace, old, engaged)?;
+                }
+            }
+            Move::Died { store, key, a, b, s } => {
+                self.died(ks, (store, key), Lane::Root, (a, b, s), engaged)?
+            }
+            Move::Void { store, key, field, a, b, s } => {
+                self.died(ks, (store, key), Lane::Pruned(field), (a, b, s), engaged)?
+            }
+            Move::Gate { store, key } => self.gate(ks, &before, (store, key), engaged)?,
+            Move::Evict { expiry: true } => {
+                self.now = Nanos(self.now.0 + LATER_NS);
+                let victims = self.victims();
+                reap_all(ks, self.now)?;
+                self.deaths(ks, &before, &victims, engaged)?;
+            }
+            Move::Evict { expiry: false } => {
+                let victims = self.victims();
+                let mut run = ks.death_run();
+                evict_pass(ks, self.now, &mut run);
+                ks.death_run_end(run);
+                let dead = self.probe(ks, &victims);
+                self.deaths(ks, &before, &dead, engaged)?;
+            }
+            Move::Run { per_store } => self.run(ks, &before, per_store, engaged)?,
             Move::Create { store, path } => self.create(ks, store, path),
             Move::Drop { pick } => {
                 if let Some(at) = self.pick(pick) {
@@ -915,12 +1138,15 @@ impl Judge {
             Move::Restart { pick } => self.restart(ks, &before, pick, engaged),
             Move::Tick => self.tick(ks, &before, SLICE, engaged)?,
             Move::Flush => {
-                ks.flush_all(NOW);
+                ks.flush_all(self.now);
                 for docs in &mut self.docs {
                     docs.clear();
                 }
                 for unmeasured in &mut self.unmeasured {
                     unmeasured.clear();
+                }
+                for volatile in &mut self.volatile {
+                    volatile.clear();
                 }
             }
         }
@@ -937,7 +1163,7 @@ impl Judge {
         value: Option<Value>,
         armed: bool,
         engaged: &mut Engaged,
-    ) -> TestCaseResult {
+    ) -> Result<bool, TestCaseError> {
         let owed = self.refusal_owed(before, store, key, value.as_ref());
         let alone = self.each_alone(before, store, key, value.as_ref());
         let key_sum = self.key_sum_owed(before, store, key, value.as_ref());
@@ -952,7 +1178,12 @@ impl Judge {
         if armed {
             fault::arm(IDX_ADMIT_BUILD_REFUSE, FaultSpec::Always);
         }
-        let written = bracketed(ks, store, &key_bytes(key), value.as_ref());
+        let (key_b, lane) = (key_bytes(key), (self.lane, self.now));
+        let mutation = self.lane.mutation();
+        let written = in_bracket(ks, (store, mutation.as_ref()), &[&key_b], |target| {
+            lane_applied(target, &key_b, value.as_ref(), lane)
+        });
+        let written = written.unwrap_or(false);
         let fired = fault::fired(IDX_ADMIT_BUILD_REFUSE);
         fault::disarm(IDX_ADMIT_BUILD_REFUSE);
         if !written {
@@ -961,7 +1192,7 @@ impl Judge {
             engaged.summed_stop += u64::from(owed && alone);
             engaged.key_sum += u64::from(owed && key_sum);
             engaged.kept_refuses += u64::from(self.kept_owed(before, store, value.as_ref()));
-            return Ok(());
+            return Ok(false);
         }
         prop_assert!(!wrongtype, "`JSON.SET` over a string applied");
         prop_assert!(!owed, "a write admitted that the measured indexes cannot hold together");
@@ -998,6 +1229,320 @@ impl Judge {
             }
         }
         prop_assert!(unmoved(before, &after), "a write moved an index's state: {:?}", after);
+        Ok(true)
+    }
+
+    /// `EXPIRE k` (dead at the next move that lets time pass) or `PERSIST k`
+    /// in its bracket: never refused but beside a closed index, and no index
+    /// moves (ADR-0223 D15: `EXPIRE` and `PERSIST` change no document).
+    fn expire(
+        &mut self,
+        ks: &mut Keyspace,
+        before: &Phases,
+        (store, key): (usize, u8),
+        persist: bool,
+        engaged: &mut Engaged,
+    ) -> TestCaseResult {
+        let closed = self.indexes.iter().any(|ix| ix.store == store && ix.closed);
+        let (key_b, now) = (key_bytes(key), self.now);
+        let at = (!persist).then_some(InternalDeadline::At(Nanos(now.0 + SOON_NS)));
+        let answer = in_bracket(ks, (store, None), &[&key_b], |db| {
+            db.expire(&key_b, at, ExpireCond::Always, now)
+        });
+        let Some(applied) = answer else {
+            prop_assert!(closed, "`EXPIRE` or `PERSIST` refused beside no closed index");
+            return Ok(());
+        };
+        let live = self.docs[store].contains_key(&key);
+        if persist {
+            let had = self.volatile[store].remove(&key);
+            prop_assert!(!had || applied, "`PERSIST` of a volatile key not applied");
+        } else {
+            prop_assert_eq!(applied, live, "`EXPIRE`'s answer");
+            if live {
+                self.volatile[store].insert(key);
+            }
+        }
+        let measured = self.paths(before, store, |phase| is_holder(phase) || is_building(phase));
+        if applied && !measured.is_empty() {
+            *(if persist { &mut engaged.persists } else { &mut engaged.expires }) += 1;
+        }
+        let after = self.phases(ks);
+        prop_assert!(unmoved(before, &after), "`EXPIRE` moved an index's state: {:?}", after);
+        Ok(())
+    }
+
+    /// A path write of `value` on `lane`: step 1 and, below T, step 4 measure
+    /// no pruned index; past T step 4 counts each (ADR-0223 D6, D15).
+    fn path_write(
+        &mut self,
+        ks: &mut Keyspace,
+        before: &Phases,
+        (store, key): (usize, u8),
+        lane: Lane,
+        value: Value,
+        engaged: &mut Engaged,
+    ) -> TestCaseResult {
+        let counted = ks.idx_counters_total().prune_counted;
+        let live = self.paths(before, store, |phase| is_holder(phase) || is_building(phase));
+        self.lane = lane;
+        let written = self.write(ks, before, (store, key), Some(value), false, engaged);
+        self.lane = Lane::Root;
+        if written? && live.iter().any(|&path| lane.prunes(path)) {
+            *(if lane == Lane::InPlace { &mut engaged.patched } else { &mut engaged.pruned }) += 1;
+            engaged.pruned_counted += u64::from(ks.idx_counters_total().prune_counted > counted);
+        }
+        Ok(())
+    }
+
+    /// A write over the key's own expired document: `EXPIRE`d first where it
+    /// had no deadline, then the clock moved past it, then the write, then
+    /// every other key the clock killed reaped. The root write is any
+    /// write's (ADR-0223 D17: the body's death is a change); the pruned one
+    /// is void.
+    fn died(
+        &mut self,
+        ks: &mut Keyspace,
+        (store, key): (usize, u8),
+        lane: Lane,
+        (a, b, s): (Arr, Arr, Strs),
+        engaged: &mut Engaged,
+    ) -> TestCaseResult {
+        let Some(old @ Value::Doc { .. }) = self.docs[store].get(&key).cloned() else {
+            return Ok(());
+        };
+        if !self.volatile[store].contains(&key) {
+            let before = self.phases(ks);
+            self.expire(ks, &before, (store, key), false, engaged)?;
+            if !self.volatile[store].contains(&key) {
+                return Ok(());
+            }
+            self.judge(ks, engaged)?;
+        }
+        self.now = Nanos(self.now.0 + LATER_NS);
+        let before = self.phases(ks);
+        match lane {
+            Lane::Root => {
+                self.died_set(ks, &before, (store, key), Value::Doc { a, b, s }, engaged)?
+            }
+            Lane::Pruned(field) => {
+                let value = with_field(Some(&old), field, (a, b, s)).expect("a document");
+                self.void(ks, &before, (store, key), field, (old, value), engaged)?;
+            }
+            Lane::InPlace => unreachable!("no patch over an expired document"),
+        }
+        self.judge(ks, engaged)?;
+        let (before, victims) = (self.phases(ks), self.victims());
+        reap_all(ks, self.now)?;
+        self.deaths(ks, &before, &victims, engaged)
+    }
+
+    /// `JSON.SET k $` over its expired document: the body reaps it, then
+    /// admits the new state. Refused there, the key is gone all the same, a
+    /// change, so a step-1 note parks (ADR-0223 D17).
+    fn died_set(
+        &mut self,
+        ks: &mut Keyspace,
+        before: &Phases,
+        (store, key): (usize, u8),
+        value: Value,
+        engaged: &mut Engaged,
+    ) -> TestCaseResult {
+        let held = keys_of(ks, store);
+        if self.write(ks, before, (store, key), Some(value), false, engaged)? {
+            engaged.died_sets += 1;
+            return Ok(());
+        }
+        if keys_of(ks, store) == held {
+            return Ok(());
+        }
+        let noted = self.builder(before, store).filter(|ix| self.old_unfit_with(before, ix, key));
+        let noted = noted.map(|ix| ix.id);
+        self.store_doc(store, key, None);
+        let mut after = self.phases(ks);
+        if let Some(id) = noted {
+            self.noted_parked((before, &mut after), id, StopCause::OwnMeasure)?;
+        }
+        prop_assert!(unmoved(before, &after), "a refused write moved a state: {:?}", after);
+        Ok(())
+    }
+
+    /// The pruned `JSON.SET` over the key's own expired document: the body
+    /// reaps it and nothing is written. The pruned indexes' entries leave by
+    /// the void prune's hook, each index on its own caps; the others' by the
+    /// diff, a step-1 note parking (ADR-0223 D4, D17).
+    fn void(
+        &mut self,
+        ks: &mut Keyspace,
+        before: &Phases,
+        (store, key): (usize, u8),
+        field: Path,
+        (old, value): (Value, Value),
+        engaged: &mut Engaged,
+    ) -> TestCaseResult {
+        let lane = Lane::Pruned(field);
+        self.lane = lane;
+        let closed = self.closed_met(store);
+        let parks = self.builder(before, store).filter(|ix| {
+            let alone = !old.fits(Half::Removal, [ix.path]);
+            if lane.prunes(ix.path) { alone } else { self.old_unfit_with(before, ix, key) }
+        });
+        let parks = parks.map(|ix| ix.id);
+        self.lane = Lane::Root;
+        let voids = ks.idx_counters_total().prune_void;
+        let (key_b, now, mutation) = (key_bytes(key), self.now, lane.mutation());
+        let Value::Doc { a, b, s } = value else { unreachable!("a document") };
+        let idoc = JsonParser::new().parse(json(a, b, s).as_bytes()).expect("a document");
+        let doc = CanonicalDoc::validate(&idoc).expect("canonical");
+        let answer = in_bracket(ks, (store, mutation.as_ref()), &[&key_b], |target| {
+            target.json_replace(&key_b, &doc, now)
+        });
+        let Some(answer) = answer else {
+            prop_assert!(closed, "a void prune refused at step 1 beside no closed index");
+            return Ok(());
+        };
+        prop_assert_eq!(answer, Ok(false), "the body reaps the expired document");
+        engaged.voids += u64::from(ks.idx_counters_total().prune_void > voids);
+        self.store_doc(store, key, None);
+        let mut after = self.phases(ks);
+        if let Some(id) = parks {
+            engaged.hook_parks += 1;
+            self.noted_parked((before, &mut after), id, StopCause::OwnMeasure)?;
+        }
+        prop_assert!(unmoved(before, &after), "a void prune moved a state: {:?}", after);
+        Ok(())
+    }
+
+    /// `JSON.SET k $` whose OOM gate, inside its bracket, evicts every
+    /// volatile key it reaches, `k` too: the command answers `-OOM` and
+    /// writes nothing, so only the hooks move a state (ADR-0223 D9, D17).
+    fn gate(
+        &mut self,
+        ks: &mut Keyspace,
+        before: &Phases,
+        (store, key): (usize, u8),
+        engaged: &mut Engaged,
+    ) -> TestCaseResult {
+        let key_b = key_bytes(key);
+        ks.idx_bracket_enter(ns(store)).expect("the guard is free");
+        let Ok(bracket) = ks.idx_bracket_begin(ns(store), &[&key_b], None) else {
+            ks.idx_bracket_exit(ns(store));
+            let owed = self.refusal_owed(before, store, key, None);
+            prop_assert!(owed, "a gate's command refused at step 1 that its holders hold");
+            return Ok(());
+        };
+        let victims = self.victims();
+        pressure(ks, 1);
+        let answer = ks.free_for_write(self.now);
+        pressure(ks, 0);
+        ks.idx_bracket_commit(ns(store), bracket);
+        ks.idx_bracket_exit(ns(store));
+        prop_assert!(answer.is_err(), "a 1-byte limit answers -OOM");
+        let dead = self.probe(ks, &victims);
+        engaged.gate_deaths += u64::from(!dead.is_empty());
+        engaged.gate_own_key += u64::from(dead.contains(&(store, key)));
+        self.deaths(ks, before, &dead, engaged)
+    }
+
+    /// A run of deaths at a budget of one charge: every death that charges
+    /// spends it, so a run makes one at least and no second that charges
+    /// (ADR-0223 D15). An eviction pass is one loop; an expiry tick one a
+    /// store, on the one budget. What the run left dies after it.
+    fn run(
+        &mut self,
+        ks: &mut Keyspace,
+        before: &Phases,
+        per_store: bool,
+        engaged: &mut Engaged,
+    ) -> TestCaseResult {
+        let victims = self.victims();
+        let charges = |&(store, key): &(usize, u8)| {
+            let measured = self.paths(before, store, |p| is_holder(p) || is_building(p));
+            matches!(self.docs[store].get(&key), Some(Value::Doc { .. })) && !measured.is_empty()
+        };
+        let charging: Vec<(usize, u8)> = victims.iter().copied().filter(charges).collect();
+        ks.death_run_for_test(1);
+        let mut run = ks.death_run();
+        let died = if per_store {
+            self.now = Nanos(self.now.0 + LATER_NS);
+            let held = |ks: &Keyspace| (0..STORES).map(|store| keys_of(ks, store)).sum::<usize>();
+            let was = held(ks);
+            ks.expire_tick(self.now, ExpiryBudget::UNBOUNDED, &mut run);
+            was - held(ks)
+        } else {
+            evict_pass(ks, self.now, &mut run);
+            let dead = self.probe(ks, &victims);
+            let charged = dead.iter().filter(|victim| charging.contains(victim)).count();
+            prop_assert!(charged <= 1, "a run spent made a second death that charges");
+            dead.len()
+        };
+        let spent = run.is_spent();
+        ks.death_run_end(run);
+        ks.death_run_for_test(DEATH_RUN_CHARGES_MAX);
+        prop_assert!(died <= 1 + victims.len() - charging.len(), "a run of {} deaths", died);
+        if per_store {
+            prop_assert!(victims.is_empty() || died >= 1, "a run made no death");
+        }
+        engaged.runs_cut += u64::from(spent && died < victims.len());
+        let dead = if per_store {
+            reap_all(ks, self.now)?;
+            victims
+        } else {
+            self.probe(ks, &victims)
+        };
+        self.deaths(ks, before, &dead, engaged)
+    }
+
+    /// Every volatile key of every store.
+    fn victims(&self) -> Vec<(usize, u8)> {
+        let of = |store: usize| self.volatile[store].iter().map(move |&key| (store, key));
+        (0..STORES).flat_map(of).collect()
+    }
+
+    /// The live `victims` no longer held: none expired, so the read reaps none.
+    fn probe(&self, ks: &mut Keyspace, victims: &[(usize, u8)]) -> Vec<(usize, u8)> {
+        let gone =
+            |&&(store, key): &&(usize, u8)| !ks.db_mut(store).exists(&key_bytes(key), self.now);
+        victims.iter().filter(gone).copied().collect()
+    }
+
+    /// `dead` died outside any bracket's diff: each hook measures its state
+    /// under the holders and the builder on one meter at the ceiling, each
+    /// index on its own caps, so a builder that alone cannot hold one parks
+    /// by its own measure and no holder stops (I-M; ADR-0223 D9, D15).
+    fn deaths(
+        &mut self,
+        ks: &Keyspace,
+        before: &Phases,
+        dead: &[(usize, u8)],
+        engaged: &mut Engaged,
+    ) -> TestCaseResult {
+        let mut parks = Vec::new();
+        for store in 0..STORES {
+            let Some(ix) = self.builder(before, store) else { continue };
+            let mut states = dead.iter().filter(|(of, _)| *of == store);
+            let docs = &self.docs[store];
+            let unfit = |&(_, key): &(usize, u8)| {
+                docs.get(&key).is_some_and(|old| !old.fits(Half::Removal, [ix.path]))
+            };
+            if states.any(unfit) {
+                parks.push(ix.id);
+            }
+        }
+        for &(store, key) in dead {
+            self.store_doc(store, key, None);
+        }
+        let mut after = self.phases(ks);
+        for id in parks {
+            engaged.hook_parks += 1;
+            self.noted_parked((before, &mut after), id, StopCause::OwnMeasure)?;
+        }
+        engaged.deaths += dead.len() as u64;
+        prop_assert!(unmoved(before, &after), "a death moved an index's state: {:?}", after);
+        for store in 0..STORES {
+            let held = keys_of(ks, store);
+            prop_assert_eq!(held, self.docs[store].len(), "store {}'s keys after deaths", store);
+        }
         Ok(())
     }
 
@@ -1035,9 +1580,10 @@ impl Judge {
             Begin::Open { noted } => self.admit_two(before, store, &writes, noted),
         };
         let keys = writes.each_ref().map(|(key, _)| key_bytes(*key));
-        let answer = in_bracket(ks, store, &[&keys[0], &keys[1]], |target| {
+        let now = self.now;
+        let answer = in_bracket(ks, (store, None), &[&keys[0], &keys[1]], |target| {
             let written = writes.iter().zip(&keys);
-            written.take_while(|((_, value), key)| applied(target, key, Some(value))).count()
+            written.take_while(|((_, value), key)| applied(target, key, Some(value), now)).count()
         });
         let Some(count) = answer else {
             let refused = closed || begin == Begin::Refused;
@@ -1077,7 +1623,8 @@ impl Judge {
         let closed = self.indexes.iter().any(|ix| ix.store == store && ix.closed);
         let begin = self.begin_two(before, store, [source, target]);
         let (from, to) = (key_bytes(source), key_bytes(target));
-        let answer = in_bracket(ks, store, &[&from, &to], |db| db.rename(&from, &to, NOW));
+        let now = self.now;
+        let answer = in_bracket(ks, (store, None), &[&from, &to], |db| db.rename(&from, &to, now));
         let Some(answer) = answer else {
             let refused = closed || begin == Begin::Refused;
             prop_assert!(refused, "a `RENAME` refused that its holders hold together");
@@ -1105,8 +1652,12 @@ impl Judge {
         let walks_on = never_kept && !noted && matches!(value, Value::Doc { .. });
         engaged.move_under_build += u64::from(walks_on);
         let unmeasured = self.unmeasured[store].contains(&source) || walks_on;
+        let volatile = self.volatile[store].contains(&source);
         self.store_doc(store, source, None);
         self.store_doc(store, target, Some(value));
+        if volatile {
+            self.volatile[store].insert(target);
+        }
         if unmeasured {
             self.unmeasured[store].insert(target);
         }
@@ -1255,7 +1806,7 @@ impl Judge {
             ks.idx_counters(ns(ix.store), IndexId(ix.id)).map_or(0, |c| c.kept_struck)
         };
         let struck_before: Vec<u64> = self.indexes.iter().map(|ix| struck(ks, ix)).collect();
-        ks.idx_backfill_tick(NOW, budget);
+        ks.idx_backfill_tick(self.now, budget);
         engaged.count_owed += u64::from(ks.idx_counters_total().prune_counted > counted);
         let after = self.phases(ks);
         // A strike's bit goes where the walk that struck it ends: a walk of
@@ -1451,6 +2002,51 @@ impl Judge {
     }
 }
 
+/// `old` with `field` replaced from `doc`; `None` where `old` is no document.
+fn with_field(old: Option<&Value>, field: Path, (a, b, s): (Arr, Arr, Strs)) -> Option<Value> {
+    let Some(&Value::Doc { a: mut a0, b: mut b0, s: mut s0 }) = old else { return None };
+    match field {
+        Path::A => a0 = a,
+        Path::B => b0 = b,
+        Path::S => s0 = s,
+    }
+    Some(Value::Doc { a: a0, b: b0, s: s0 })
+}
+
+/// The node's limit: 1 byte under `volatile-ttl`, so every pass evicts each
+/// volatile key it reaches; 0 lifts it.
+fn pressure(ks: &mut Keyspace, limit_bytes: u64) {
+    let policy =
+        if limit_bytes == 0 { EvictionPolicy::NoEviction } else { EvictionPolicy::VolatileTtl };
+    ks.set_pressure(PressureConfig { limit_bytes, policy, samples: 5 });
+}
+
+/// A MAINTAIN tick's eviction pass at a 1-byte limit, on `run`.
+fn evict_pass(ks: &mut Keyspace, now: Nanos, run: &mut inf_store::DeathRun) {
+    pressure(ks, 1);
+    let budget = EvictBudget { max_evictions: 1_000 };
+    ks.evict_tick(now, budget, &mut TrimAllowance::tick(), run);
+    pressure(ks, 0);
+}
+
+/// Expiry ticks at `now` until every wheel has caught up: each a run.
+fn reap_all(ks: &mut Keyspace, now: Nanos) -> TestCaseResult {
+    for _ in 0..REST_TICKS {
+        if ks.expiry_settled(now) {
+            return Ok(());
+        }
+        let mut run = ks.death_run();
+        ks.expire_tick(now, ExpiryBudget::UNBOUNDED, &mut run);
+        ks.death_run_end(run);
+    }
+    prop_assert!(ks.expiry_settled(now), "the wheels never caught up");
+    Ok(())
+}
+
+fn keys_of(ks: &Keyspace, store: usize) -> usize {
+    ks.db(store).map_or(0, CellStore::len)
+}
+
 /// No state moved, but a store's materialization installing its indexes.
 fn unmoved(before: &Phases, after: &Phases) -> bool {
     before.iter().all(|(id, &was)| match was {
@@ -1508,6 +2104,17 @@ fn a_schedule_keeps_every_index_state_judged() {
         ("two_keys", engaged.two_keys),
         ("shares_summed", engaged.shares_summed),
         ("move_under_build", engaged.move_under_build),
+        ("expires", engaged.expires),
+        ("persists", engaged.persists),
+        ("pruned", engaged.pruned),
+        ("pruned_counted", engaged.pruned_counted),
+        ("patched", engaged.patched),
+        ("died_sets", engaged.died_sets),
+        ("voids", engaged.voids),
+        ("gate_deaths", engaged.gate_deaths),
+        ("gate_own_key", engaged.gate_own_key),
+        ("deaths", engaged.deaths),
+        ("runs_cut", engaged.runs_cut),
     ];
     for (name, count) in floors {
         assert!(count > 0, "VACUOUS: {name} never reached ({engaged:?})");
