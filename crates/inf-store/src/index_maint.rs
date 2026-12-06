@@ -197,6 +197,16 @@ impl IdxCounters {
         self.alias_walk_groups_max = self.alias_walk_groups_max.max(u64::from(groups));
     }
 
+    /// A spent removal meter stopped a holder (ADR-0223 D15): counted on the
+    /// live lane alone, since no `idx_meter_*` counter moves in a replay
+    /// (D19). The plant: a replay's counts as a live one.
+    #[cfg(feature = "doc")]
+    fn note_removal_degraded(&mut self, replay: Option<MaintMode>) {
+        if replay.is_none() || cfg!(inf_canary_tail_counts_live) {
+            self.meter_removal_degraded += 1;
+        }
+    }
+
     #[cfg(feature = "doc")]
     fn note_skip(&mut self, skip: KeySkip) {
         match skip {

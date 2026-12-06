@@ -2411,6 +2411,9 @@ ordered_rows=(
   # No idx_meter counter moves in a replay (ADR-0223 D19). Planted, a tail's discard counts as a
   # live refusal.
   "inf_canary_tail_counts_live crate-test inf-store test:index_sidecar a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready an idx_meter counter moved in a replay"
+  # Nor does a replay's hook: its spent removal meter is counted live alone. Planted, it
+  # counts in a replay.
+  "inf_canary_tail_counts_live crate-test inf-store test:index_sidecar a_replay_s_spent_hook_counts_no_meter an idx_meter counter moved in a replay's hook"
   # A tail's discard leaves the kept bit as the boot seeded it (ADR-0223 D18, D19). Planted, it
   # takes it, and a discharged index stops counting at step 4.
   "inf_canary_tail_forgets_kept crate-test inf-store test:index_sidecar a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready after a tail's discard"

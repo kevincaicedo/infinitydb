@@ -205,7 +205,7 @@ impl CellIndexes {
         let (limits, caps) = (EvalLimits { max_matches }, self.limits);
         let noted = self.scratch.noted_mask();
         let build = self.scratch.build.map(|b| usize::from(b.ord));
-        let CellIndexes { table, scratch, store_counters, .. } = self;
+        let CellIndexes { table, scratch, store_counters, replay, .. } = self;
         let mut plan = table.plan(Half::Hook(set));
         let mut meters = HookMeters::new(&caps);
         let mut spent = false;
@@ -248,7 +248,7 @@ impl CellIndexes {
             if stop == EvalStop::Meter {
                 spent = true;
                 if role == Role::Holder {
-                    store_counters.meter_removal_degraded += 1;
+                    store_counters.note_removal_degraded(*replay);
                 }
             }
             table.stop(ord, cause);

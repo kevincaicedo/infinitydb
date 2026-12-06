@@ -1288,6 +1288,33 @@ fn one_refused_tail_record_discards_every_loaded_tree() {
     assert!(rows.iter().all(|row| row.decision == degraded), "each rebuilt: {rows:?}");
 }
 
+/// Row 8 (ADR-0223 D19): a replay's hook moves no `idx_meter_*` counter. A
+/// tail's `ExpireAt` reaps a document whose entries pass a lowered removal
+/// start: the hook's meter is spent, so every loaded tree is discarded, and
+/// `idx_meter_removal_degraded` stays 0.
+#[test]
+fn a_replay_s_spent_hook_counts_no_meter() {
+    let (_, mut ks2, loader, now) = booted(0x510C);
+    let lowered = MaintLimits { removal_entries_max: 1, ..MaintLimits::SHIPPED };
+    ks2.ns_store_mut(NS).expect("registered").maint_limits_for_test(lowered);
+    let key = key_of(3);
+    let reap = RecordView::ExpireAt { ns: NS, at_unix_ms: 1, key: &key };
+    inf_store::drive_record(&mut ks2, &reap, now, ANCHOR, &mut NoSpill, u64::MAX)
+        .expect("tail replay");
+    let counters = ks2.idx_counters_total();
+    let meters = (counters.meter_refused, counters.meter_removal_degraded);
+    assert_eq!(meters, (0, 0), "an idx_meter counter moved in a replay's hook");
+    let store = ks2.ns_store_mut(NS).expect("registered");
+    assert!(store.json_get(&key, now).expect("read").is_none(), "VACUOUS: the tail reaped it");
+    for &(id, ..) in INDEXES {
+        let stopped = ks2.idx_degraded(NS, IndexId(id)) == Some(true);
+        assert!(stopped, "VACUOUS: the spent hook stopped index {id}");
+    }
+    let rows = loader.commit_ready(&mut ks2);
+    let degraded = SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::Degraded };
+    assert!(rows.iter().all(|row| row.decision == degraded), "each rebuilt: {rows:?}");
+}
+
 /// Twelve keys of one forced 64-bit alias (`collision-oracle`, ADR-0094 D3):
 /// one group, past the eight members an enumeration confirms.
 fn family_key_of(i: u64) -> Vec<u8> {

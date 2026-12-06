@@ -1180,7 +1180,7 @@ impl CellIndexes {
                 // I-M: a stored state fits its holders, at most B, so only
                 // a test's lowered removal start reaches this (ADR-0223 D15).
                 debug_assert!(self.limits.removal_lowered(), "a holder's removal stopped");
-                self.store_counters.meter_removal_degraded += 1;
+                self.store_counters.note_removal_degraded(self.replay);
                 self.sweep();
             }
         }
@@ -1258,7 +1258,7 @@ impl CellIndexes {
         let noted = if cfg!(inf_canary_noted_reevaluated) { 0 } else { self.scratch.noted_mask() };
         let absent = self.scratch.prune_mask | noted;
         let keys = self.scratch.write_keys.len();
-        let CellIndexes { table, scratch, store_counters, .. } = self;
+        let CellIndexes { table, scratch, store_counters, replay, .. } = self;
         let MaintScratch { bytes, new: list, new_sums: sums, key_buf, participating, .. } = scratch;
         let mut plan = table.plan(Half::Removal(absent));
         let mut meter = StateMeter::removal(&caps);
@@ -1276,7 +1276,7 @@ impl CellIndexes {
                 Verdict::Park(cause) => table.stop(ord, cause),
                 Verdict::Degrade(_) => {
                     if stop == EvalStop::Meter {
-                        store_counters.meter_removal_degraded += 1;
+                        store_counters.note_removal_degraded(*replay);
                     }
                     return CommitEnd::Swept;
                 }
@@ -2235,7 +2235,8 @@ impl<'c> BracketDiff<'_, 'c> {
     /// it. `None` ⇔ `Over`.
     fn enumerate(&mut self, hash: u64) -> Option<AliasView<'c>> {
         let ctx = self.ctx;
-        let CellIndexes { table, scratch, store_counters, limits: caps, .. } = &mut *self.indexes;
+        let CellIndexes { table, scratch, store_counters, limits: caps, replay, .. } =
+            &mut *self.indexes;
         let in_write_set = |key: &[u8]| scratch.write_set_hit(hash, key) == WriteSetHit::Key;
         let (walk, tally) =
             alias_view(ctx.index, hash, |_| false, |a| ctx.inspect(a, hash, in_write_set));
@@ -2284,7 +2285,7 @@ impl<'c> BracketDiff<'_, 'c> {
                     Verdict::Park(cause) => table.stop(ord, cause),
                     Verdict::Degrade(_) => {
                         if stop == EvalStop::Meter {
-                            store_counters.meter_removal_degraded += 1;
+                            store_counters.note_removal_degraded(*replay);
                         }
                         stop_set(table, *participating, StopCause::Sweep);
                         swept = true;
