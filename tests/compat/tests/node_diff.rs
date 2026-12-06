@@ -1234,7 +1234,8 @@ fn slow_reader(server: &mut TcpStream, key: &str) -> (usize, bool) {
     timeout_setup(server, key);
     let mut reader = sibling(server);
     receive_buffer(&reader, 256 * 1024);
-    reader.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+    // `in_time` judges the close; the bound, past its 3 s, only ends a hang.
+    reader.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
     let wire = encode_command(&["GET".to_string(), key.to_string()]);
     reader.write_all(&wire).expect("write");
     let mut read = 0usize;

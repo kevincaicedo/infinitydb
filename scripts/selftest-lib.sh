@@ -483,16 +483,16 @@ selftest_drive() {
         "planted case: $names)"
 }
 
-# selftest_main <self> [--group <name> | --list-groups | --lint]
+# selftest_main <self> [--group <name> | --list-groups | --lint]: each form
+# matches with its own argument count, so a trailing argument is refused.
 selftest_main() {
     local self=$1
     shift
-    case ${1:-} in
-    '') selftest_drive "$self" ;;
-    --group) [ "$#" -eq 2 ] || { echo "usage: $self [--group <name> | --list-groups | --lint]" >&2; exit 2; }
-        selftest_run_group "$self" "$2" ;;
-    --list-groups) selftest_declared ;;
-    --lint) selftest_lint ;;
+    case $#:${1:-} in
+    0:) selftest_drive "$self" ;;
+    2:--group) selftest_run_group "$self" "$2" ;;
+    1:--list-groups) selftest_declared ;;
+    1:--lint) selftest_lint ;;
     *) echo "usage: $self [--group <name> | --list-groups | --lint]" >&2; exit 2 ;;
     esac
 }

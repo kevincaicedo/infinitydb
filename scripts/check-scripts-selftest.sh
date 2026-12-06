@@ -380,6 +380,14 @@ expect_output "driver: --group runs one group and prints its count line" "group 
     drv_run "$f" --group two
 expect_red_because "driver: --group refuses a name no definition line holds" "no group 'three'" \
     drv_run "$f" --group three
+# Each form takes its own arguments and no more: a trailing one is refused.
+expect_red_because "driver: --list-groups refuses a trailing argument" "usage: $f" \
+    drv_run "$f" --list-groups two
+expect_red_because "driver: --lint refuses a trailing argument" "usage: $f" drv_run "$f" --lint two
+expect_red_because "driver: --group refuses a trailing argument" "usage: $f" \
+    drv_run "$f" --group two three
+expect_red_because "driver: an empty argument is refused, not read as none" "usage: $f" \
+    drv_run "$f" ''
 f=$(drv_fixture keyword 'group_one() {' 'expect green "one passes" true' '}' \
     'function group_two {' 'expect green "two passes" true' '}')
 expect_red_because "driver: a group defined as \`function group_x {\` is red, named" \
@@ -2537,6 +2545,20 @@ printf 'fn census(config: u32) {\n    let _ = UringDriver::new(config);\n}\n' |
 expect_red_because "node-spawn: an inf-runtime tests/<name>/main.rs ring with no engagement call is red" \
     "ring census: crates/inf-runtime/tests/multi/main.rs builds 1 ring(s) and checks 0 engaged" \
     ns "$NS_ROOT"
+ns_reset
+# A support module of that target (tests/<name>/<file>.rs, not main.rs) is no
+# test target: its ring, counted by its census row, needs no engagement call.
+# It runs a copy of the gate whose table holds the module's row.
+NSH=crates/inf-runtime/tests/multi/helper.rs
+fx_scripts_copy ns-gate-helper
+awk -v row="$NSH|test|1|0" '{ print } $0 == "tests/crash-matrix/tests/fsyncgate.rs|test|1|0" { print row }' \
+    "$SCRIPT_DIR/check-node-spawn.sh" >"$work/ns-gate-helper/check-node-spawn.sh"
+grep -qx "$NSH|test|1|0" "$work/ns-gate-helper/check-node-spawn.sh" ||
+    { echo "selftest: the node-spawn gate copy holds no row for $NSH" >&2; exit 2; }
+printf 'mod helper;\n' | ns_put crates/inf-runtime/tests/multi/main.rs
+printf 'pub fn census(config: u32) {\n    let _ = UringDriver::new(config);\n}\n' | ns_put "$NSH"
+expect green "node-spawn: a ring in a tests/<name>/ support module needs no engagement call" \
+    env INF_CHECK_ROOT="$NS_ROOT" bash "$work/ns-gate-helper/check-node-spawn.sh"
 ns_reset
 printf 'fn census(config: u32) {\n    let _ = UringDriver::new(config);\n    // uring_env::assert_engaged(&caps);\n}\n' \
     >"$NS_ROOT/$NSE"
@@ -10269,11 +10291,18 @@ FUZZ=./scripts/check-fuzz-targets.sh
 # strips a comment only where YAML or just does: a block scalar's
 # content and a recipe's body are read whole, because a quote the line does
 # not show (open across lines, nested in `$(…)`) decides where a shell's
-# comment starts, so a call spelled in a script's comment is red too. A line
-# it cannot read is red as well: a YAML anchor, alias or tag (an alias moves a
-# call to a line judged as something else), an escape in a double-quoted
-# scalar, a quote left open at the line's end outside a block or a recipe
-# body, a block indentation indicator. A job id or a `name:` runs nothing.
+# comment starts, so a call spelled in a script's comment is red too. The
+# subset it reads: YAML keys implicit, each on the line of its value or of its
+# value's block header (`key: |`, `- |`); a justfile recipe header at column
+# 0, its name, its parameters, then the first `:` outside quotes and
+# parentheses that is not `:=` (a default may hold either). A line outside it
+# is refused, exit 2, naming its form: a YAML anchor, alias or tag (an alias
+# moves a call to a line judged as something else), an escape in a
+# double-quoted scalar, a quote left open at the line's end outside a block or
+# a recipe body, a block indentation indicator, an explicit or empty key (`? `,
+# a leading `: `), a block header on a line of its own (its content's indent
+# is its key line's, which no one line shows); each could hide a call behind a
+# `#` the reader strips. A job id or a `name:` runs nothing.
 # Review holds what text cannot read: a call in another file a step or a
 # recipe runs or loads (a script, an action, an imported justfile, a cargo
 # alias), and one a shell or an expression assembles at run time (a variable,
@@ -10314,7 +10343,7 @@ WRITE = 'echo "matrix=$matrix" >> "$GITHUB_OUTPUT"'
 PR_SMOKE = ("infinity-ci.yml", "fuzz-smoke", "resp_parse")
 EXPECTED = {("infinity-fuzz-nightly.yml", "nightly"), ("infinity-ci-full.yml", "smoke"),
             ("infinity-ci.yml", "deny")}
-errors, read, found, pr_smoke = [], [], set(), 0
+errors, refused, read, found, pr_smoke = [], [], [], set(), 0
 
 
 def command(line):
@@ -10348,8 +10377,10 @@ def yaml_text(line):
     scalar only where a node starts (a line's start, after `- `, `? `, `: `,
     `[`, `{` or `,`), so an apostrophe inside a plain scalar is text; a node
     property (`&anchor`, `*alias`, `!tag`) can move a call where the reader
-    does not judge it; an escape can spell one the text does not show; and a
-    quoted scalar open at the line's end spans lines."""
+    does not judge it; an escape can spell one the text does not show; a
+    quoted scalar open at the line's end spans lines; and an explicit key
+    (`? `) or a value indicator with no key before it (`: `) puts a value on
+    a line no key names, whose block the reader would not see."""
     quote, start, why, i = None, True, None, 0
     while i < len(line):
         c, after = line[i], line[i + 1:i + 2]
@@ -10368,8 +10399,10 @@ def yaml_text(line):
             quote, start = c, False
         elif start and c in "&*!":
             why, start = why or "a YAML anchor, alias or tag", False
-        elif c in "-?" and start and after in ("", " ", "\t"):
+        elif c == "-" and start and after in ("", " ", "\t"):
             pass
+        elif c in "?:" and start and after in ("", " ", "\t"):
+            why = why or "an explicit or empty YAML key"
         elif c in ":[{," and (c != ":" or after in ("", " ", "\t")):
             start = True
         elif not c.isspace():
@@ -10397,17 +10430,47 @@ def just_text(line):
     return line, "a quote left open at the line's end" if quote else None
 
 
+def recipe_name(line):
+    """The recipe a justfile line heads, or None: a name at column 0 (after
+    `@`), its parameters, then the first `:` outside quotes and parentheses,
+    not `:=` (an assignment, `set` or `alias`). A default may hold `:` or
+    `:=` in a string or an expression, so a header is read through them."""
+    m = re.match(r"@?([A-Za-z_][\w-]*)(?=[ \t:])", line)
+    quote, depth, i = None, 0, m.end() if m else len(line)
+    while i < len(line):
+        c = line[i]
+        if quote == '"' and c == "\\":
+            i += 1
+        elif quote:
+            quote = None if c == quote else quote
+        elif c in "\"'`":
+            quote = c
+        elif c in "()":
+            depth += 1 if c == "(" else -1
+        elif c == "#":
+            return None
+        elif c == ":" and depth == 0:
+            return None if line[i + 1:i + 2] == "=" else m.group(1)
+        i += 1
+    return None
+
+
 def workflow_texts(lines):
     """Per line, the text the counter reads and why the reader cannot place
     it. A block scalar's content (`|` or `>`) is read whole: YAML strips no
     comment there, and a shell's comment is not this reader's to find, since
-    a quote open across lines or nested in `$(…)` decides where it starts."""
+    a quote open across lines or nested in `$(…)` decides where it starts.
+    A header with neither a key nor a `- ` on its line is its key line's
+    value: its content may sit at that line's indent plus one, which this
+    line does not show, so it is refused."""
     out, i = [], 0
     while i < len(lines):
         text, why = yaml_text(lines[i])
         m = BLOCK.fullmatch(text.rstrip())
         if m and m.group(4).strip("-+"):
             why = why or "a block indentation indicator"
+        if m and m.group(3) is None and not m.group(2):
+            why = why or "a block header on a line of its own"
         out.append((text, why))
         i += 1
         if not m:
@@ -10432,13 +10495,13 @@ def unplaced(name, lines, judged, texts):
     or just strips one), read as one stream so a call folded or continued
     across lines is seen, counted on the line it starts on: a line may hold
     no more than the calls the reader judged there. One it cannot place is
-    red, so a layout it does not read fails closed; so is a line it cannot
-    read."""
+    red, so a layout it does not read fails closed; a line it cannot read is
+    refused (`refused`, exit 2)."""
     stream, starts, offset, out = [], [], 0, []
     for number, (text, why) in enumerate(texts, 1):
         if why:
-            out.append(f"{name}:{number}: {why} this reader cannot place: "
-                       f"{lines[number - 1].strip()}")
+            refused.append(f"{name}:{number}: {why} this reader cannot place: "
+                           f"{lines[number - 1].strip()}")
         text = text.rstrip()
         stream.append(text[:-1] if text.endswith("\\") else text)
         starts.append(offset)
@@ -10645,9 +10708,9 @@ if pr_smoke != 1:
 just = open(os.path.join(root, "justfile"), encoding="utf-8").read().split("\n")
 recipes, body = {}, None
 for number, line in enumerate(just, 1):
-    m = re.match(r"@?([A-Za-z_][\w-]*)(?:[ \t]+[^:\n]*)?:(?!=)", line)
-    if m:
-        body = recipes.setdefault(m.group(1), [])
+    name = recipe_name(line)
+    if name:
+        body = recipes.setdefault(name, [])
     elif line[:1] in (" ", "\t") and body is not None:
         body.append((number, line))
     elif line.strip() and not line.startswith("#"):
@@ -10676,8 +10739,10 @@ for n, l in calls:  # per call: each one on the line names the row
 body_lines = {n for lines in recipes.values() for n, _ in lines}
 texts = [(l, None) if n in body_lines else just_text(l) for n, l in enumerate(just, 1)]
 errors.extend(unplaced("justfile", just, judged, texts))
-for e in errors:
+for e in refused + errors:
     print(f"{TOKEN}: {e}")
+if refused:  # a line outside the subset: refused, whatever the rest holds
+    sys.exit(2)
 if errors:
     sys.exit(1)
 print(f"{TOKEN} OK: {'; '.join(read)}; {PR_SMOKE[0]} {PR_SMOKE[1]} {PR_SMOKE[2]}, the PR "
@@ -10722,6 +10787,15 @@ CM_FULL=.github/workflows/infinity-ci-full.yml
 CM_PR=.github/workflows/infinity-ci.yml
 cm_red() { # <label> <pattern>: the last plant is red, naming its rule
     expect_red_because "census-matrices: $1" "$2" census_matrices "$CM_ROOT"
+}
+cm_exits() { # <status> <root>: the reader exits <status>
+    local rc=0
+    census_matrices "$2" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq "$1" ]
+}
+cm_refused() { # <label> <pattern>: the last plant is a line outside the subset, refused
+    cm_red "$1" "$2"
+    expect green "census-matrices: $1, refused (exit 2)" cm_exits 2 "$CM_ROOT"
 }
 cm_plant literal "$CM_NIGHTLY" '      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}' \
     $'      matrix:\n        include:\n          - { dir: crates/inf-wire, target: resp_parse, seeds: "" }'
@@ -10829,22 +10903,31 @@ cm_red "a fuzz run folded across lines" "plant.yml:8: a fuzz run this reader can
 # anchored text, a call on a name line or on a judged run line, into a step
 # the reader judges as something else.
 cm_add alias-name "$CM_JOB      - name: &fz $CM_FUZZ"$'\n        run: *fz'"$CM_WD"
-cm_red "a call aliased out of a step's name" \
+cm_refused "a call aliased out of a step's name" \
     "plant.yml:8: a YAML anchor, alias or tag this reader cannot place"
 CM_HOUR='cargo +nightly fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} ${{ matrix.seeds }} -- -max_total_time=19800'
 cm_plant alias-run "$CM_NIGHTLY" "        run: $CM_HOUR" "        run: &hour $CM_HOUR"
 printf '%s\n' '' '  plant:' '    runs-on: ubuntu-24.04' '    steps:' '      - uses: actions/checkout@v5' \
     '      - run: *hour' >>"$CM_ROOT/$CM_NIGHTLY"
-cm_red "a matrix call aliased into another job" \
+cm_refused "a matrix call aliased into another job" \
     "infinity-fuzz-nightly.yml:[0-9]*: a YAML anchor, alias or tag this reader cannot place"
 cm_add tag "$CM_JOB      - run: !!str cargo deny --manifest-path Cargo.toml check$CM_WD"
-cm_red "a tagged run" "plant.yml:8: a YAML anchor, alias or tag this reader cannot place"
+cm_refused "a tagged run" "plant.yml:8: a YAML anchor, alias or tag this reader cannot place"
 cm_add escape "$CM_JOB"'      - run: "cargo\x20deny --manifest-path Cargo.toml check"'
-cm_red "an escape that spells a call" "plant.yml:8: an escape in a double-quoted YAML scalar"
+cm_refused "an escape that spells a call" "plant.yml:8: an escape in a double-quoted YAML scalar"
 cm_add quote-lines "$CM_JOB"$'      - run: \'echo "\n          # "; cargo deny --manifest-path Cargo.toml check\''
-cm_red "a quoted scalar across lines" "plant.yml:8: a quote left open at the line's end"
+cm_refused "a quoted scalar across lines" "plant.yml:8: a quote left open at the line's end"
 cm_add indicator "$CM_JOB"$'      - run: |2\n            echo a\n          cargo deny --manifest-path Cargo.toml check'
-cm_red "a block indentation indicator" "plant.yml:8: a block indentation indicator"
+cm_refused "a block indentation indicator" "plant.yml:8: a block indentation indicator"
+# An explicit or empty key, or a block header on a line of its own, puts a
+# step's run where no key line names it (PyYAML reads each plant's run as the
+# call): the call's line, read as plain text, would hide it behind a `#`.
+CM_HIDDEN='x="$(echo "a # b")"; cargo deny --manifest-path Cargo.toml check'
+cm_add explicit-key "$CM_JOB"$'      - name: x\n        ? run\n        : |\n'"          $CM_HIDDEN"
+cm_refused "an explicit key" "plant.yml:9: an explicit or empty YAML key this reader cannot place"
+cm_red "an explicit key's value line" "plant.yml:10: an explicit or empty YAML key this reader cannot place"
+cm_add header-line "$CM_JOB"$'      - name: x\n        run:\n          |\n'"         $CM_HIDDEN"
+cm_refused "a block header on a line of its own" "plant.yml:10: a block header on a line of its own"
 # A block's content is read whole: a quote open across its lines, or nested
 # in `$(…)`, puts a call the shell runs after a `#`.
 cm_add open-quote "$CM_JOB"$'      - run: |\n          echo "\n          # "; '"$CM_FUZZ$CM_WD"
@@ -10903,7 +10986,18 @@ cm_red "a literal cargo-deny call beside the deny recipe's" \
 cm_plant recipe-quoted justfile $'\ntest:\n' $'\ndeny-root:\n    bash -c "cargo deny check"\n\ntest:\n'
 cm_red "a quoted cargo-deny call in a second recipe" "justfile:[0-9]*: a cargo-deny call this reader cannot place"
 cm_plant just-string justfile $'\ntest:\n' $'\nnote := """\n# """ + `cargo deny check`\n\ntest:\n'
-cm_red "a justfile string across lines" "justfile:[0-9]*: a quote left open at the line's end"
+cm_refused "a justfile string across lines" "justfile:[0-9]*: a quote left open at the line's end"
+# A recipe header is read through its quotes: a default holding `:=` is a
+# parameter's, so the recipe is found and its body read whole.
+cm_plant just-default justfile $'\ntest:\n' \
+    $'\nlint-deny flag=":=":\n    cargo deny --manifest-path Cargo.toml check\n\ntest:\n'
+cm_red "a recipe whose default holds :=" "recipe .lint-deny. runs cargo-deny outside .deny."
+cm_plant just-default-hidden justfile $'\ntest:\n' $'\nlint-deny flag=":=":\n    '"$CM_HIDDEN"$'\n\ntest:\n'
+cm_red "a call behind a # in a recipe whose default holds :=" \
+    "justfile:[0-9]*: a cargo-deny call this reader cannot place"
+cm_plant just-default-deny justfile $'\ndeny:\n' $'\ndeny flag=":=":\n'
+expect green "census-matrices: the deny recipe with a default holding := is read" \
+    census_matrices "$CM_ROOT"
 
 # The deny recipe, run as just runs it (its body a bash script in the
 # justfile's directory) against a stub census and a stub cargo that reads its
