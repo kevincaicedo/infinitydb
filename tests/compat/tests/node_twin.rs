@@ -49,7 +49,7 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::path::Path;
 
-use compat::harness::{count_frames, infinityd, parse_int_reply, read_frames};
+use compat::harness::{HANG_BOUND, count_frames, infinityd, parse_int_reply, read_frames};
 use compat::json_oracle::JSON_CASES;
 use compat::matrix::{Check, MATRIX};
 use compat::resp::encode_command;
@@ -450,7 +450,7 @@ fn one_cell_and_four_cell_nodes_answer_alike_under_every_binding() {
         for binding in Binding::ALL {
             let connect = |addr| {
                 let s = TcpStream::connect(addr).expect("connect twin");
-                s.set_read_timeout(Some(std::time::Duration::from_secs(10))).expect("timeout");
+                s.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
                 Conn { stream: s, buf: Vec::new() }
             };
             let mut one = connect(one_addr);
