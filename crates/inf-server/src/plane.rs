@@ -2666,7 +2666,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             // A slice is a tick's: its own run of deaths (ADR-0223 D15).
             let mut run = ks.death_run();
             let stats = ks.expire_tick(now, ExpiryBudget::UNBOUNDED, &mut run);
-            ks.death_run_end(run);
+            ks.death_run_end(run, now);
             reaped += stats.reaped + stats.swept;
             if ks.expiry_settled(now) {
                 break;

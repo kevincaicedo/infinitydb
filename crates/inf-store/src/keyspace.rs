@@ -216,8 +216,8 @@ pub struct Keyspace {
     /// The charges a run of deaths spends: `DEATH_RUN_CHARGES_MAX`, or a
     /// test's lowered value (ADR-0223 D15).
     death_run_charges: u64,
-    /// Runs of deaths cut by their budget, a command's and a tick's
-    /// (`idx_death_runs_cut`, the cell's).
+    /// Runs of deaths their budget stopped with work left, a command's and a
+    /// tick's (`idx_death_runs_cut`, the cell's).
     death_runs_cut: u64,
     /// This cell's share of the node's reserved-VA admission bound
     /// (M4-S19, ADR-0062 D4). Admission-only: lowering it under standing
@@ -826,11 +826,11 @@ impl Keyspace {
         }
         let limit = self.pressure.limit_bytes;
         // A command's run of deaths (ADR-0223 D15): cut, the gate answers as
-        // at its last victim.
+        // at its last victim. It stopped early where the limit is still passed.
         let mut run = self.death_run();
         self.evict_toward(limit, INLINE_MAX_EVICTIONS, &mut TrimAllowance::write(), now, &mut run);
-        self.death_run_end(run);
         self.refresh_pressure();
+        self.death_run_close(run, |ks| ks.over_limit);
         if self.over_limit { Err(OpError::OutOfMemory) } else { Ok(()) }
     }
 
@@ -841,11 +841,34 @@ impl Keyspace {
         DeathRun::with_limit(self.death_run_charges)
     }
 
-    /// Ends `run`: one its budget cut is counted (`idx_death_runs_cut`).
-    pub fn death_run_end(&mut self, run: DeathRun) {
-        if run.is_spent() {
+    /// Ends a MAINTAIN tick's `run` at `now`: counted cut where its budget
+    /// stopped the tick with work left, the expiry behind `now` or the
+    /// eviction over its target (ADR-0223 D15).
+    pub fn death_run_end(&mut self, run: DeathRun, now: Nanos) {
+        self.death_run_close(run, |ks| ks.expiry_owed(now) || ks.evict_over_target());
+    }
+
+    /// Counts `run` cut (`idx_death_runs_cut`) where it is spent and work is
+    /// left (`work_left`, read only then): a run spent on its last needed
+    /// death stopped nothing early (ADR-0223 D15).
+    fn death_run_close(&mut self, run: DeathRun, work_left: impl FnOnce(&Keyspace) -> bool) {
+        if run.is_spent() && work_left(self) {
             self.death_runs_cut += 1;
         }
+    }
+
+    /// Whether any store's expiry is behind `now`.
+    fn expiry_owed(&self, now: Nanos) -> bool {
+        self.all_stores().any(|store| store.expiry_owed(now))
+    }
+
+    /// Whether a MAINTAIN eviction slice is over its target: the pool over
+    /// the node's low watermark, or a budgeted namespace over its own.
+    fn evict_over_target(&self) -> bool {
+        let limit = self.pressure.limit_bytes;
+        let over = |share: u64, bytes: u64| share != 0 && bytes > low_watermark(share);
+        over(limit, self.pool_used_bytes())
+            || self.named_stores.iter().any(|e| over(e.budget_share, e.pressure_bytes()))
     }
 
     /// Runs of deaths their budget cut, this boot (the cell's).
@@ -884,8 +907,8 @@ impl Keyspace {
         let spares = &mut TrimAllowance::write();
         let mut run = self.death_run();
         self.evict_ns_toward(i, target, INLINE_MAX_EVICTIONS, spares, now, &mut run);
-        self.death_run_end(run);
         self.refresh_pressure();
+        self.death_run_close(run, |ks| ks.named_stores[i].over_limit);
         Some(if self.named_stores[i].over_limit { Err(OpError::OutOfMemory) } else { Ok(()) })
     }
 
@@ -923,7 +946,7 @@ impl Keyspace {
         let mut left = budget.max_evictions;
         let limit = self.pressure.limit_bytes;
         if limit != 0 {
-            let step = self.evict_toward(limit - limit / 16, left, spares, now, run);
+            let step = self.evict_toward(low_watermark(limit), left, spares, now, run);
             left -= step.spent().min(left);
             stats.absorb(step);
         }
@@ -931,7 +954,7 @@ impl Keyspace {
         while i < self.named_stores.len() && left > 0 {
             let share = self.named_stores[i].budget_share;
             if share != 0 {
-                let step = self.evict_ns_toward(i, share - share / 16, left, spares, now, run);
+                let step = self.evict_ns_toward(i, low_watermark(share), left, spares, now, run);
                 left -= step.spent().min(left);
                 stats.absorb(step);
             }
@@ -1964,6 +1987,12 @@ impl Keyspace {
 /// Adds one store's slice to the keyspace total: counts sum, the sweep
 /// state folds to the least-settled store, and the stop to the most
 /// constrained one.
+/// The target a MAINTAIN eviction slice frees toward under `limit` bytes,
+/// `limit − limit/16`: below the limit a write's gate checks.
+fn low_watermark(limit: u64) -> u64 {
+    limit - limit / 16
+}
+
 fn fold_expiry(total: &mut ExpiryStats, s: &ExpiryStats) {
     total.fired += s.fired;
     total.reaped += s.reaped;

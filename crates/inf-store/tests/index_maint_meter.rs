@@ -2988,11 +2988,47 @@ fn a_run_of_deaths_stops_at_its_budget() {
     let deaths = stats.reaped + stats.swept;
     assert!(deaths <= 2, "{deaths} deaths under a half budget in a tick");
     assert!(run.spent() < 2 * 2 * charges, "a run spends under twice its budget");
-    ks.death_run_end(run);
+    ks.death_run_end(run, LATER);
     assert_eq!(ks.death_runs_cut(), 2, "idx_death_runs_cut counts the tick's run");
     let mut run = ks.death_run();
     let next = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
     assert_eq!(next.reaped + next.swept, 2, "the next tick goes on");
+}
+
+/// A run spent on its last needed death stopped nothing early, so it is not
+/// counted cut (ADR-0223 D15's gate that stops early): a gate one death takes
+/// under its limit, at one death's charges, counts none, and one still over
+/// its limit counts one; a tick at two deaths' charges over two expired
+/// documents counts none, and over three, one left, counts one.
+#[test]
+fn a_run_spent_on_its_last_needed_death_is_not_cut() {
+    let charges = one_death_charges();
+    for (exact, cut) in [(true, 0), (false, 1)] {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        declare_converged(&mut ks, 0, 1, "$.v[*]");
+        put_expiring(&mut ks, 0, 4);
+        ks.death_run_for_test(charges);
+        let limit_bytes = if exact { ks.pool_used_bytes() - 1 } else { 1 };
+        let policy = EvictionPolicy::AllKeysRandom;
+        ks.set_pressure(PressureConfig { limit_bytes, policy, samples: 5 });
+        let before = ks.db_mut(0).len();
+        let answer = ks.free_for_write(NOW);
+        assert_eq!(before - ks.db_mut(0).len(), 1, "VACUOUS: one death spends the gate's run");
+        assert_eq!(answer.is_ok(), exact, "VACUOUS: the gate's limit after its death");
+        assert_eq!(ks.death_runs_cut(), cut, "a gate's run cut where its limit is passed");
+    }
+    for (expiring, cut) in [(2, 0), (3, 1)] {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        declare_converged(&mut ks, 0, 1, "$.v[*]");
+        put_expiring(&mut ks, 0, expiring);
+        ks.death_run_for_test(2 * charges);
+        let mut run = ks.death_run();
+        let stats = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
+        assert_eq!(stats.reaped, 2, "VACUOUS: two deaths, {expiring} expiring");
+        assert!(run.is_spent(), "VACUOUS: the second death spends the tick's run");
+        ks.death_run_end(run, LATER);
+        assert_eq!(ks.death_runs_cut(), cut, "a tick's run cut where {expiring} were expiring");
+    }
 }
 
 /// The wheel reads the run at a slot's end too (ADR-0223 D15): one document a
@@ -3012,7 +3048,7 @@ fn a_slot_whose_last_fire_spent_the_run_cuts_the_tick() {
     assert_eq!(stats.swept, 0, "VACUOUS: the wheel holds every deadline");
     assert!(stats.reaped <= 2, "{} deaths, one a slot, under two deaths' charges", stats.reaped);
     assert_eq!(stats.reaped, 2, "VACUOUS: the run is spent at its second death");
-    ks.death_run_end(run);
+    ks.death_run_end(run, LATER);
     let mut run = ks.death_run();
     let next = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
     assert_eq!(next.reaped, 2, "the next tick goes on");
@@ -3071,12 +3107,12 @@ fn a_run_of_deaths_is_one_budget_a_tick() {
         ks.evict_tick(LATER, EvictBudget::default(), &mut TrimAllowance::tick(), &mut run);
     assert!(run.spent() < 2 * 2 * charges, "a budget a loop: 2 × 2²² exceeded");
     assert_eq!(evicted.evicted, 0, "the eviction got what the expiry left");
-    ks.death_run_end(run);
+    ks.death_run_end(run, LATER);
     let mut swept = 0;
     for _ in 0..200 {
         let mut run = ks.death_run();
         swept += ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run).swept;
-        ks.death_run_end(run);
+        ks.death_run_end(run, LATER);
     }
     assert!(swept > 0, "VACUOUS: the sweep reaped under a run");
     assert_eq!(ks.db_mut(1).len() + ks.db_mut(0).len(), 0, "every run went on");

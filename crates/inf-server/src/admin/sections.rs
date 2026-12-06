@@ -960,7 +960,7 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_kept_struck:{}", idx.kept_struck));
     }
     // Runs of deaths, a command's gate's and a MAINTAIN tick's, their budget
-    // cut (ADR-0223 D15).
+    // stopped with work left (ADR-0223 D15).
     push(text, &format!("idx_death_runs_cut:{}", ks.death_runs_cut()));
     // The index trees' backing on this cell: counters of this boot, then two
     // gauges. A draw past its reservation and a tree freed in one step are

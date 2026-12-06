@@ -348,6 +348,15 @@ impl CellStore {
             && self.index.schedule.sweep_state().settled_since(now_ms)
     }
 
+    /// Whether this store's expiry is behind `now`: its wheel trails `now`
+    /// with a node armed, or its sweep owes or walks a pass. A pure read: a
+    /// run of deaths spent with it true left work (ADR-0223 D15).
+    #[must_use]
+    pub(crate) fn expiry_owed(&self, now: Nanos) -> bool {
+        let sweeping = matches!(self.index.schedule.sweep_state(), SweepState::Walking { .. });
+        self.expiry_lag_ms(now) > 0 || sweeping
+    }
+
     /// The wheel's standing debt in ms at `now` (0 with nothing scheduled
     /// — an idle wheel snaps to `now` on its next tick, so a stale cursor
     /// there is not backlog). Pure read, no tick: the per-store term of
