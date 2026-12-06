@@ -10232,8 +10232,8 @@ FUZZ=./scripts/check-fuzz-targets.sh
 # prints that matrix with `check-fuzz-targets.sh --matrix <mode>` in the
 # assignment shape (an inline `$(…)` in the echo drops its status) at the
 # commit the matrix job checks out, each fuzz call names the row's target and
-# its step the row's seeds and directory, each cargo-deny call the row's
-# manifest; the nightly, the full smoke and PR CI's cargo-deny each read their
+# seeds in its own command, its step the row's directory, each cargo-deny call
+# the row's manifest; the nightly, the full smoke and PR CI's cargo-deny each read their
 # mode; PR CI's one-target smoke, `resp_parse`, is the one literal (D3), and
 # its step runs no cargo-deny; and the justfile runs cargo-deny only in
 # `deny`, each call over `--matrix deny`'s row. A list kept by hand beside the
@@ -10281,6 +10281,7 @@ ROW_CALL = re.compile(FUZZ + r"\s+\$\{\{ matrix\.target \}\}(?=\s|$)")
 ROW_DENY = re.compile(DENY + r"\s+--manifest-path\s+\$\{\{ matrix\.manifest \}\}(?=\s|$)")
 RECIPE_DENY = re.compile(DENY + r'\s+--manifest-path\s+"\$manifest"(?=\s|$)')
 DENY_USES, ROW_MANIFEST = "EmbarkStudios/cargo-deny-action", "${{ matrix.manifest }}"
+SEEDS = "${{ matrix.seeds }}"
 SPELLED = (("a fuzz run", FUZZ_RUN), ("a cargo-deny call", DENY_RUN))
 NAME = {what: float("inf") for what, _ in SPELLED}  # a job id or a name runs nothing
 BLOCK = re.compile(r"(\s*)((?:-\s+)*)(?:(\S.*?):\s+)?[|>]([-+0-9]*)")
@@ -10297,6 +10298,25 @@ def command(line):
     """A shell line with its comment and quoted strings blanked: what it runs."""
     line = re.sub(r"\"[^\"]*\"|'[^']*'", '""', line)
     return re.sub(r"(^|\s)#.*", "", line)
+
+
+def unseeded(step):
+    """The fuzz runs of a step whose own command names no row's seeds. The
+    step's run text is read as a shell runs it after YAML removed its
+    comments: a line continued at a trailing backslash joined, comments and
+    quoted strings blanked, cut into commands at `;`, `&`, `|` and line ends.
+    Seeds in a comment or in another command are not the call's."""
+    logical, joined = [], ""
+    for line in step["run"]:
+        text = command(line).rstrip()
+        if text.endswith("\\"):
+            joined += text[:-1] + " "
+            continue
+        logical.append(joined + text)
+        joined = ""
+    logical.append(joined)
+    return sum(len(FUZZ_RUN.findall(part)) for line in logical
+               for part in re.split(r"[;&|]", line) if SEEDS not in part)
 
 
 def yaml_text(line):
@@ -10563,7 +10583,6 @@ for wf in files:
         judged.update({number: NAME for number in names})
         for step in steps:
             judge_lines(judged, step)
-            raw = " ".join(step["run"])
             text = " ".join(command(l) for l in step["run"])
             fuzz, deny = len(FUZZ_RUN.findall(text)), len(DENY_RUN.findall(text))
             action, where = step.get("uses", "").startswith(DENY_USES), f"{wf} {job}"
@@ -10579,8 +10598,7 @@ for wf in files:
                                       f"{PR_SMOKE[2]}, its one named target (ADR-0198 D3)")
             elif fuzz:
                 mode = under_census(where, "a fuzz run", ("nightly", "smoke"), job, shapes)
-                if mode and not (len(ROW_CALL.findall(text)) == fuzz
-                                 and "${{ matrix.seeds }}" in raw
+                if mode and not (len(ROW_CALL.findall(text)) == fuzz and unseeded(step) == 0
                                  and step.get("working-directory") == "${{ matrix.dir }}"):
                     errors.append(f"{where}: a fuzz run that does not name its row's "
                                   "`${{ matrix.target }}`, `${{ matrix.seeds }}` and "
@@ -10693,6 +10711,20 @@ cm_plant target "$CM_FULL" 'fuzz run ${{ matrix.target }} fuzz/corpus' 'fuzz run
 cm_red "a matrix job fuzzing a literal target" "fuzz-smoke: a fuzz run that does not name its row's"
 cm_plant seeds "$CM_NIGHTLY" ' ${{ matrix.seeds }} -- ' ' -- '
 cm_red "a fuzz run without its row's seeds" "fuzz-hour: a fuzz run that does not name its row's"
+# The seeds are the call's own: read in its command as a shell runs it, after YAML
+# removed its comments, never in a comment or in another command of the step.
+cm_plant seeds-comment "$CM_NIGHTLY" ' ${{ matrix.seeds }} -- -max_total_time=19800' \
+    ' -- -max_total_time=19800 # ${{ matrix.seeds }}'
+cm_red "a nightly fuzz run whose seeds sit in a comment" \
+    "infinity-fuzz-nightly.yml fuzz-hour: a fuzz run that does not name its row's"
+cm_plant seeds-comment-full "$CM_FULL" ' ${{ matrix.seeds }} -- -max_total_time=300' \
+    ' -- -max_total_time=300 # ${{ matrix.seeds }}'
+cm_red "a full-smoke fuzz run whose seeds sit in a comment" \
+    "infinity-ci-full.yml fuzz-smoke: a fuzz run that does not name its row's"
+cm_plant seeds-echo "$CM_NIGHTLY" ' ${{ matrix.seeds }} -- -max_total_time=19800' \
+    ' -- -max_total_time=19800; echo ${{ matrix.seeds }}'
+cm_red "a fuzz run whose seeds sit in another command" \
+    "infinity-fuzz-nightly.yml fuzz-hour: a fuzz run that does not name its row's"
 cm_plant inline "$CM_NIGHTLY" $'          matrix=$(./scripts/check-fuzz-targets.sh --matrix nightly)\n          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"' \
     '          echo "matrix=$(./scripts/check-fuzz-targets.sh --matrix nightly)" >> "$GITHUB_OUTPUT"'
 cm_red "the census step's inline form" "\`targets\`'s census step is not one"
