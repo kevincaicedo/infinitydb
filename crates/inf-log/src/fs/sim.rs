@@ -1739,7 +1739,7 @@ impl SimFile {
         drop(self);
         let (result, logged) = if inf_foundation::fault::fire(crate::fault::TIER_CLOSE_FAIL) {
             let point = crate::fault::TIER_CLOSE_FAIL;
-            (Err(io::Error::from_raw_os_error(libc::EIO)), CallResult::Injected(point))
+            (Err(eio()), CallResult::Injected(point))
         } else {
             (Ok(()), CallResult::Ok)
         };
