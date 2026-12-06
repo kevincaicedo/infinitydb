@@ -554,12 +554,14 @@ fn a_note_on_the_second_key_empties_the_first_run() {
     del_past_the_build(&[b"k0", b"k1"], (8, 600, 1_024), del_keys, "the note on the second key");
 }
 
-/// The published twin: the noted build parks at the write's commit, and ticks
-/// to rest never converge it.
+/// The published twin: the noted build parks at the write's commit. The
+/// document then shrinks to one the build holds, so no walk parks it in the
+/// note's place: a later write and ticks to rest never converge it.
 #[test]
 fn a_published_write_parks_the_index_its_admit_noted() {
     let mut ks = building_beside_holder();
     set_root(&mut ks, &parse(&format!(r#"{{"h":[0],"x":{}}}"#, array(1_100, "1"))));
+    set_root(&mut ks, &parse(r#"{"h":[0],"x":[1]}"#));
     settle(&mut ks, &[1, 2], 64);
     let red = "the build converged: its stop was not parked";
     assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{red}");
