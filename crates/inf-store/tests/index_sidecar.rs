@@ -1231,10 +1231,15 @@ fn wide_doc() -> Vec<u8> {
 
 /// A converged node's sidecars, a reboot that loads them, and its loader.
 fn booted(seed: u64) -> (Keyspace, Keyspace, SidecarLoader, Nanos) {
+    booted_with(StoreConfig::default(), seed)
+}
+
+/// `booted`, the reboot under `cfg`.
+fn booted_with(cfg: StoreConfig, seed: u64) -> (Keyspace, Keyspace, SidecarLoader, Nanos) {
     let (mut ks1, corpus, _rng, mut now) = converged_fixture(40, seed);
     let (fs, path) = emit_sidecars(&mut ks1, 16, |_| {}, |meta| meta);
     now.0 += 1_000_000_000;
-    let mut ks2 = rebooted(&ks1, &corpus, now);
+    let mut ks2 = rebooted_with(cfg, &ks1, &corpus, now);
     let mut loader = SidecarLoader::default();
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
@@ -1260,6 +1265,27 @@ fn a_tail_state_past_a_lowered_b_keeps_the_loaded_trees() {
         let tree = tree_entries(&ks2, IndexId(id));
         assert_eq!(tree, oracle_entries(&mut ks2, path_expr, key_type, now), "index {id}");
     }
+}
+
+/// Row 23 (ADR-0223 D19): a replay cannot refuse a record. One tail record,
+/// and no other, whose post-image passes the rebooted node's match cap of four
+/// stops every loaded tree: each is vetoed and rebuilt, and the record applies.
+#[test]
+fn one_refused_tail_record_discards_every_loaded_tree() {
+    let cfg = StoreConfig { doc_max_path_matches: 4, ..StoreConfig::default() };
+    let (_, mut ks2, loader, now) = booted_with(cfg, 0x510B);
+    let key = key_of(1_000);
+    let flood = parse(r#"{"price":1,"name":"flood","qty":1,"tags":["a","b","c","d","e"]}"#);
+    replay_tail(&mut ks2, &[TailOp::Doc(key.clone(), flood)], now);
+    let store = ks2.ns_store_mut(NS).expect("registered");
+    assert!(store.json_get(&key, now).expect("read").is_some(), "the refused record applied");
+    for &(id, ..) in INDEXES {
+        let vetoed = ks2.idx_degraded(NS, IndexId(id)) == Some(true);
+        assert!(vetoed, "a loaded tree kept after a refused record: index {id}");
+    }
+    let rows = loader.commit_ready(&mut ks2);
+    let degraded = SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::Degraded };
+    assert!(rows.iter().all(|row| row.decision == degraded), "each rebuilt: {rows:?}");
 }
 
 /// Row 37 (ADR-0223 D19): a stop in a replay's commit half, the trip, is

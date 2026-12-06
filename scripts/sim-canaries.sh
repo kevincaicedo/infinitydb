@@ -2188,7 +2188,7 @@ ordered_rows=(
   "inf_canary_replay_meter_refuses crate-test inf-store test:doc_durability a_delta_whose_walk_passes_the_ceiling_replays TooManyEntries"
   # A replay cannot refuse a record: its refusal stops every tree it measures (ADR-0223 D19).
   # Planted, the loaded trees stay live over the record they did not take.
-  "inf_canary_replay_refusal_keeps_live crate-test inf-store test:index_sidecar a_tail_trip_after_the_load_commits_as_a_rebuild_not_ready replay: the flood vetoed"
+  "inf_canary_replay_refusal_keeps_live crate-test inf-store test:index_sidecar one_refused_tail_record_discards_every_loaded_tree a loaded tree kept after a refused record"
   # ADR-0139 D5: a refused admit gives back every chunk its trees took.
   # Planted, a close keeps what it took, and the refused write leaves chunks.
   "inf_canary_reserve_kept crate-test inf-store test:index_maint_storm reservation_refusal_is_typed_and_mutates_nothing chunks kept"

@@ -2569,7 +2569,8 @@ fn struck_by_a_walk(parks: bool) -> (Keyspace, Vec<u8>, u64) {
     declare(&mut ks, 2, "$.y[*]");
     let first = ks.idx_backfill_tick(NOW, ONE_DOC);
     assert_eq!(first.docs_scanned, 1, "VACUOUS: the walk meets `d` first");
-    assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "VACUOUS: index 2 walks on");
+    let walks = matches!(phase(&ks, 2), AttachState::Building(_));
+    assert!(walks, "the other index's walk parked at the kept one's stop");
     (ks, d, first.charges)
 }
 
