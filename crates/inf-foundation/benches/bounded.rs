@@ -14,8 +14,9 @@
 //! And the capped map's row, reported and not judged: one op admits and
 //! publishes one fresh key, reads it back and removes the oldest, on a
 //! `HashMap` of foreign keys under the integer hasher (A) and on a
-//! `CappedMap<u64, _>` (B: its admission compare and its fill test), at cap
-//! 15,360, with the oldest key from a `VecDeque` of keys in both legs.
+//! `CappedMap<u64, _>` (B: its radix walks, which are nearly all of its
+//! cost, then its admission compare and its fill test), at cap 15,360, with
+//! the oldest key from a `VecDeque` of keys in both legs.
 //!
 //! The verdict rule: B − A ≤ 10 instructions per push-and-pop pair at the
 //! `call` shape, for either crossing at either cap; the `loop` shape is
@@ -60,22 +61,21 @@
 //!
 //! `v` is a leg of `LEGS`; `c` ∈ 16 | 1024 for a deque leg, 1024 | 16384 |
 //! 65536 for a slab leg, 15360 for a map leg; `n` ≥ 0 (0 is the I(0) leg);
-//! `s` ∈ call (the
-//! default: one op per `#[inline(never)]` call through `&mut`) | loop, a
-//! deque leg's alone. The deque is half full throughout, so every op pays
-//! the cap compare and no op crosses it; the slab and its `HashMap` hold
-//! `N / 2` entries throughout (`N` the cap), so no op crosses either and
-//! every op walks the directory depth of its `N`. The slab row's controls:
-//! A against A and B against B within 0.05 per op; `hashmap-plus-one` and
-//! `slab-plus-one` read A + 1.00 and B + 1.00, ± 0.05; `ids-only-u64` and
-//! `ids-only-slot`, the id queue alone (push one, pop the oldest) at each
-//! handle width, attribute the queue's own cost. The map and its `HashMap`
-//! hold `N / 2` entries throughout, 7,680 sparse 48-bit keys at `N` =
-//! 15,360, so no op crosses and every walk reads a tree of that population.
-//! The map row's controls: A against A and B against B within 0.05 per op;
-//! `hashmap-keys-plus-one` and `map-plus-one` read A + 1.00 and B + 1.00,
-//! ± 0.05; `keys-only`, the key queue and the keys' arithmetic alone,
-//! attributes their cost.
+//! `s` ∈ call (the default: one op per `#[inline(never)]` call through
+//! `&mut`) | loop, a deque leg's alone. The deque is half full throughout,
+//! so every op pays the cap compare and no op crosses it; the slab and its
+//! `HashMap` hold `N / 2` entries throughout (`N` the cap), so no op crosses
+//! either and every op walks the directory depth of its `N`. The slab row's
+//! controls: A against A and B against B within 0.05 per op;
+//! `hashmap-plus-one` and `slab-plus-one` read A + 1.00 and B + 1.00,
+//! ± 0.05; `ids-only-u64` and `ids-only-slot`, the id queue alone (push one,
+//! pop the oldest) at each handle width, attribute the queue's own cost. The
+//! map and its `HashMap` hold `N / 2` entries throughout, 7,680 sparse
+//! 48-bit keys at `N` = 15,360, so no op crosses and every walk reads a tree
+//! of that population. The map row's controls: A against A and B against B
+//! within 0.05 per op; `hashmap-keys-plus-one` and `map-plus-one` read
+//! A + 1.00 and B + 1.00, ± 0.05; `keys-only`, the key queue and the keys'
+//! arithmetic alone, attributes their cost.
 
 use std::collections::{HashMap, VecDeque};
 use std::hint::black_box;
