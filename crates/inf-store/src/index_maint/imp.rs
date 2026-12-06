@@ -2782,7 +2782,8 @@ impl CellIndexes {
     /// ADR-0139 D12 at the commit-half: every index the bracket can
     /// touch is in the participating set.
     fn debug_assert_participation(&mut self) {
-        if cfg!(inf_canary_lazy_participation) {
+        // A release build pays no plan for a check it cannot make.
+        if !cfg!(debug_assertions) || cfg!(inf_canary_lazy_participation) {
             return;
         }
         let absent = self.scratch.prune_mask | self.scratch.noted_mask();
