@@ -75,6 +75,21 @@ pub enum StopCause {
     Loss,
 }
 
+impl StopCause {
+    /// Whether a stop for this cause leaves *kept*: only the index's own
+    /// measure takes it; a shortage, an `Over`, the sweep and a loss leave
+    /// it (ADR-0223 D18). The one predicate: `stop` reads it for the bit,
+    /// and a kept builder that leaves its bracket keeps its participating
+    /// bit by it, so step 4 still counts it (D17, D18).
+    #[must_use]
+    pub(crate) fn leaves_kept(self) -> bool {
+        match self {
+            StopCause::OwnMeasure => false,
+            StopCause::Shortage | StopCause::Over | StopCause::Sweep | StopCause::Loss => true,
+        }
+    }
+}
+
 /// How an index is queued again: only a `REBUILD` moves the generation
 /// (ADR-0216 D5; ADR-0223 A2 rule 9).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -472,7 +487,7 @@ impl AttachTable {
         // sweep and an `Over` take it too.
         let planted = cfg!(inf_canary_sweep_strikes_kept)
             && matches!(cause, StopCause::Sweep | StopCause::Over);
-        if cause == StopCause::OwnMeasure || planted {
+        if !cause.leaves_kept() || planted {
             entry.kept = Kept::No;
         }
     }

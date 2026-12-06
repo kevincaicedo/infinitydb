@@ -126,10 +126,11 @@ impl MaintScratch {
     /// `noted`. Each run first, so no run names a row past `old` (I7); then
     /// `old` back to where the build's rows began, its tail; then its staged
     /// rows by ordinal, since a range sorted by ordinal puts a holder's
-    /// rows after them. A kept builder an `Over` parks stays in the
-    /// participating set and unnoted: an `Over` is no measure of its own
-    /// (D12), so *kept* stands (D18). Returns the ordinal whose tree share
-    /// the caller closes; a second call does nothing.
+    /// rows after them. A kept builder whose cause leaves *kept* (a
+    /// shortage, an `Over`, the sweep: no measure of its own, D12, D18)
+    /// stays in the participating set and unnoted, so step 4 still counts
+    /// it. Returns the ordinal whose tree share the caller closes; a second
+    /// call does nothing.
     pub(super) fn build_leaves(&mut self, cause: StopCause) -> Option<usize> {
         let build = self.build.take()?;
         let ord = usize::from(build.ord);
@@ -179,7 +180,7 @@ impl MaintScratch {
         let bit = 1u64 << ord;
         let share = (self.reserved & bit != 0).then_some(ord);
         self.reserved &= !bit;
-        if build.sum == BuildSum::Held && cause == StopCause::Over {
+        if build.sum == BuildSum::Held && cause.leaves_kept() {
             return share;
         }
         debug_assert!(self.noted.is_none(), "one building index a store");
@@ -189,8 +190,8 @@ impl MaintScratch {
     }
 
     /// I20: a builder that left the bracket holds no live row of `old` or
-    /// `new` and no tree share; a kept one an `Over` parked keeps its bit
-    /// alone (ADR-0223 D12, D18).
+    /// `new` and no tree share; a kept one whose cause leaves *kept* keeps
+    /// its bit alone (ADR-0223 D12, D18).
     pub(super) fn debug_assert_left(&self, build: BuildShare) {
         let ord = usize::from(build.ord);
         let who = match build.sum {

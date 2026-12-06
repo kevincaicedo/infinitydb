@@ -1617,6 +1617,41 @@ fn an_over_parked_kept_builder_is_lost_with_its_bracket() {
     assert_eq!(lost, 1, "the kept builder left the lost set: its `lost_rebuild` unset");
 }
 
+/// I24 (ADR-0223 D17, D18): the gate's hook parks a kept builder for its
+/// death scratch's shortage. A shortage leaves *kept*, so the builder keeps
+/// its participating bit, unnoted, and the bracket's own write of a state it
+/// cannot hold, under a lowered B, is refused (`KeptCounted`).
+#[test]
+fn a_hook_shortage_keeps_the_kept_builder_counted() {
+    use inf_foundation::fault::{self, FaultSpec};
+    use inf_store::fault::IDX_SCRATCH_REFUSE;
+    let mut ks = kept_building_beside_holder();
+    // No `$.h` entry: the holder's death scratch grows nothing, the builder's does.
+    put_volatile(&mut ks, b"v", r#"{"x":[9]}"#);
+    let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    let idoc = parse(&format!(r#"{{"h":[0],"x":{}}}"#, array(1_100, "1")));
+    let past = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[b"k9"], None).expect("admitted");
+    fault::arm(IDX_SCRATCH_REFUSE, FaultSpec::Always);
+    gate_evicts_volatile(&mut ks);
+    let fired = fault::fired(IDX_SCRATCH_REFUSE);
+    fault::disarm(IDX_SCRATCH_REFUSE);
+    let answer = ks.db_mut(0).json_set(b"k9", &past, Default::default(), NOW).map(|_| ());
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+    assert!(fired >= 1, "VACUOUS: no scratch growth was refused");
+    let short = AttachState::Parked(ParkedBy::Stop(StopCause::Shortage));
+    assert_eq!(phase(&ks, 2), short, "VACUOUS: the hook parked the kept builder short");
+    assert_eq!(phase(&ks, 1), AttachState::Converged, "VACUOUS: the holder's scratch refused");
+    let red = "a write the kept builder cannot hold admitted after the hook's shortage";
+    let flood = Err(OpError::IndexMaintenance(IdxMaintRefusal::EntryFlood));
+    assert_eq!(answer, flood, "{red}");
+    ks.db_mut(0).maint_limits_for_test(MaintLimits::SHIPPED);
+    assert_builder_kept(&mut ks);
+}
+
 /// W22 (ADR-0223 D15, D18), a move under a build: a served index rebuilt
 /// waits kept and queued behind a walking build, and a document the two
 /// cannot hold together under a lowered B is renamed to a key the walk has
