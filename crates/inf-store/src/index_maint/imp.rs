@@ -2543,6 +2543,7 @@ impl CellStore {
         }
         debug_assert!(opened, "the store's open mark is its own token's");
         let max_matches = self.cfg.doc_max_path_matches;
+        self.idx.debug_assert_left_out();
         self.idx.debug_assert_participation();
         self.idx.park_noted();
         // A published stage's reservation keeps the chunk the next write
