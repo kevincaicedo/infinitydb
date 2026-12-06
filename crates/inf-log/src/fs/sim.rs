@@ -1973,6 +1973,11 @@ impl SegmentFs for SimDisk {
             return Err(crate::fault::injected(crate::fault::DIR_LISTING_OPEN_FAIL));
         }
         if !state.dirs.contains(dir) {
+            // `Absent` is the directory's own ENOENT; a file at the path is
+            // ENOTDIR, an `Err`, as the std tier answers.
+            if state.os_names.contains_key(dir) {
+                return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
             return Ok(OpenedDir::Absent);
         }
         state.listings_opened += 1;

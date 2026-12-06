@@ -265,20 +265,31 @@ fn a_non_utf8_name_round_trips() {
 }
 
 /// `Absent` is the directory's own `ENOENT`, and `list_dir` reads it as
-/// `NotFound`; on the std tier a path that is a file is an `Err`.
+/// `NotFound`; on every tier a path that is a file is an `Err`
+/// (`ENOTDIR`), never `Absent`.
 #[test]
 fn an_absent_directory_opens_absent() {
     fn absent<F: SegmentFs>(fs: &F, dir: &Path) {
         assert!(matches!(fs.open_listing(dir).expect("open"), OpenedDir::Absent));
         assert_eq!(fs.list_dir(dir).expect_err("absent").kind(), std::io::ErrorKind::NotFound);
     }
-    absent(&MemFs::new(), Path::new(DIR));
-    absent(&SimDisk::new(), Path::new(DIR));
+    fn a_file<F: SegmentFs>(fs: &F, dir: &Path) {
+        let err = fs.open_listing(dir).err().expect("a file is no directory");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory, "{err}");
+    }
+    let (mem, sim) = (MemFs::new(), SimDisk::new());
+    absent(&mem, Path::new(DIR));
+    absent(&sim, Path::new(DIR));
+    let file = BTreeSet::from([b"a-file".to_vec()]);
+    create_all(&mem, Path::new(DIR), &file);
+    create_all(&sim, Path::new(DIR), &file);
+    a_file(&mem, &Path::new(DIR).join("a-file"));
+    a_file(&sim, &Path::new(DIR).join("a-file"));
     let dir = std_dir("absent");
     absent(&StdSegmentFs, &dir);
     StdSegmentFs.create_dir_all(dir.parent().expect("root")).expect("root");
     std::fs::write(&dir, b"a file").expect("file");
-    assert!(StdSegmentFs.open_listing(&dir).is_err(), "a file is no directory");
+    a_file(&StdSegmentFs, &dir);
     let _ = std::fs::remove_dir_all(dir.parent().expect("root"));
 }
 
