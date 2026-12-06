@@ -182,8 +182,12 @@ pub static DECLARED: &[Declared] = &[
              is this cell's slice except the values it renders from node state, among them \
              `loading` and the `loading_*` fields, the catalog writer's `ns_drop_*`, `ns_ddl_*` \
              and `catalog_epoch` fields and the `recover_node_tier_` fields; an unknown \
-             section name selects nothing (empty body, Redis shape); client-smoke CI is the \
-             open M1-S14 AC",
+             section name selects nothing (empty body, Redis shape); the `idx_*` stat lines \
+             are this cell's, cumulative per boot, fields Redis lacks, among them the index \
+             states' `idx_backfill_queued`, `idx_walk_ticks_cut` and `idx_attach_defects` and \
+             the maintenance meter's `idx_meter_refused`, `idx_meter_removal_degraded`, \
+             `idx_prune_counted`, `idx_kept_struck` and `idx_death_runs_cut` (ADR-0223); \
+             client-smoke CI is the open M1-S14 AC",
     ),
     d(
         "COMMAND",
