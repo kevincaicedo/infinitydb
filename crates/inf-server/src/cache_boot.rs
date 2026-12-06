@@ -1,5 +1,15 @@
-//! ADR-0146: all cell caches exist before any plane submits its first accept.
-//! Only startup readiness crosses threads; caches never leave their cell.
+//! Every cell's caches (ADR-0146) and its plane's owners (ADR-0149 D1) exist
+//! before any plane submits its first accept. Only startup readiness crosses
+//! threads; caches never leave their cell.
+//!
+//! A host's setup checks that need no plane run before its build, so they
+//! refuse before the cell arrives. Two steps come after the arrival, each
+//! needing what the build made; a refusal there exits the node, possibly
+//! after a peer served, and neither refuses on a correct boot:
+//! - `ServerPlane::set_control` wires the built plane; its one refusal, the
+//!   checkpoint issuer's wiring, the host checks before the build.
+//! - `CellLoop::pinned` is asked of the cell's loop, which the build's
+//!   owners make; it refuses a durable boot whose ring holds no directory.
 
 use core::num::NonZeroU16;
 use std::sync::Arc;
@@ -57,8 +67,10 @@ impl Drop for CacheBootGroup {
     }
 }
 
-/// A linear arrival. Only a successfully built NodeInfo can complete it.
-/// Failure, unwind, or abandoning a cell leaves every peer's listener unarmed.
+/// A linear arrival. Its cell's node holds it, and it completes only with
+/// plane start's witness, which exists once every owner of the cell does
+/// (ADR-0149 D1). Failure, unwind, or abandoning a cell leaves every peer's
+/// listener unarmed.
 #[derive(Debug)]
 #[must_use = "an unused cache boot permit fails the whole boot group"]
 pub struct CacheBootPermit {
@@ -71,7 +83,20 @@ impl CacheBootPermit {
         CacheBootReadiness::Group(Arc::clone(&self.board))
     }
 
-    pub(crate) fn complete(mut self) {
+    /// Arrives with the witness a started plane returns, so after every
+    /// owner of this permit's cell exists (ADR-0149 D1).
+    pub(crate) fn complete(self, _started: crate::plane::PlaneStarted) {
+        self.arrive();
+    }
+
+    /// This module's tests arrive with no plane: they read the board, not
+    /// the order. Private, so no other module's test can arrive this way.
+    #[cfg(test)]
+    fn complete_planeless(self) {
+        self.arrive();
+    }
+
+    fn arrive(mut self) {
         self.arrived = true;
         // The iterator issues exactly the initial count, and a permit is
         // consumed once. Refusal leaves a pending participant, never wraps.
@@ -135,9 +160,9 @@ mod tests {
         let reader = first.reader();
         assert!(permits.next().is_none());
         drop(permits);
-        second.complete();
+        second.complete_planeless();
         assert_eq!(reader.status(), CacheBootStatus::Pending);
-        first.complete();
+        first.complete_planeless();
         assert_eq!(reader.status(), CacheBootStatus::Ready);
     }
 
@@ -147,7 +172,7 @@ mod tests {
             let mut permits = group(2);
             let first = permits.next().unwrap();
             let reader = first.reader();
-            first.complete();
+            first.complete_planeless();
             if issue_second {
                 drop(permits.next().unwrap());
             }
@@ -162,9 +187,9 @@ mod tests {
         let first = permits.next().unwrap();
         let second = permits.next().unwrap();
         let reader = first.reader();
-        first.complete();
+        first.complete_planeless();
         assert_eq!(reader.status(), CacheBootStatus::Pending);
-        std::thread::spawn(move || second.complete()).join().unwrap();
+        std::thread::spawn(move || second.complete_planeless()).join().unwrap();
         assert_eq!(reader.status(), CacheBootStatus::Ready);
     }
 }

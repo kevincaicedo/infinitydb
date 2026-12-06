@@ -604,6 +604,10 @@ pub struct NodeState {
 pub struct NodeInfo {
     state: NodeState,
     pub(crate) cache_boot: crate::cache_boot::CacheBootReadiness,
+    /// The arrival this node owes its boot group: held from
+    /// [`into_boot_group`](Self::into_boot_group) until its plane's build
+    /// takes it; `None` when none is owed (a standalone node, or taken).
+    boot_arrival: RefCell<Option<crate::CacheBootPermit>>,
     /// One compiled-path cache shared by this cell's connections and namespaces.
     #[cfg(feature = "doc")]
     pub path_cache: RefCell<inf_doc::ProgramCache>,
@@ -679,6 +683,7 @@ impl NodeInfo {
         let node = Self {
             state: NodeState { config: RefCell::new(config), clients, ..NodeState::default() },
             cache_boot: crate::cache_boot::CacheBootReadiness::Standalone,
+            boot_arrival: RefCell::new(None),
             #[cfg(feature = "doc")]
             path_cache: RefCell::new(path_cache),
         };
@@ -689,13 +694,23 @@ impl NodeInfo {
         Self::try_new(ConfigStore::default())
     }
 
-    /// Install the boot reader before publishing this cell's arrival. The
-    /// non-cloneable permit makes the cache reservation precede readiness.
+    /// Installs the boot reader and holds this cell's arrival, which only
+    /// the build of the node's plane completes, once every owner of the
+    /// cell exists; a refused build drops it, failing the group, so no peer
+    /// arms its listener (ADR-0149 D1). The non-cloneable permit makes the
+    /// cache reservation precede readiness (ADR-0146).
     pub fn into_boot_group(mut self, permit: crate::CacheBootPermit) -> Rc<Self> {
         self.cache_boot = permit.reader();
-        let node = Rc::new(self);
-        permit.complete();
-        node
+        self.boot_arrival = RefCell::new(Some(permit));
+        Rc::new(self)
+    }
+
+    /// The arrival this node owes its boot group, taken once, by
+    /// `ServerPlane::new` before its build. Completing it takes plane
+    /// start's witness, so a take anywhere else can only drop it, failing
+    /// the group (ADR-0149 D1).
+    pub(crate) fn take_boot_arrival(&self) -> Option<crate::CacheBootPermit> {
+        self.boot_arrival.take()
     }
 
     /// Publish this cell's memory gauges to the node board and return the

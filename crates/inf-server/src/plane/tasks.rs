@@ -139,15 +139,23 @@ pub(super) fn admit_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     })
 }
 
+/// Plane start's witness: only a successful [`start_peer_pumps`] returns one, and plane start
+/// takes the plane's `Shared`, which holds every owner of the cell, so a boot arrival that
+/// completes with it completes after them (ADR-0149 D1). Its private field keeps every other
+/// module from making one.
+#[derive(Debug)]
+pub(crate) struct PlaneStarted(());
+
 /// Plane start (ADR-0177 D2): the peer pumps, made in the cell's setup before its loop's first
 /// iteration, so each `Assembly` class is full at the serve mark. Their first polls find their
-/// queues empty and park. A cell with no peers makes none.
+/// queues empty and park. A cell with no peers makes none. Returns the pumps' ids and the
+/// plane's start witness.
 pub(super) fn start_peer_pumps<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     executor: &mut CellExecutor,
     shared: &Rc<Shared<O, F>>,
-) -> Result<Option<PeerPumps>, AssemblyFull> {
+) -> Result<(Option<PeerPumps>, PlaneStarted), AssemblyFull> {
     let Some(peers) = &shared.tasks.peers else {
-        return Ok(None);
+        return Ok((None, PlaneStarted(())));
     };
     let (ns_class, ns_cap) = peers.ns_apply;
     let mut ns_apply = Vec::with_capacity(usize::from(shared.cells) - 1);
@@ -181,7 +189,7 @@ pub(super) fn start_peer_pumps<O: PlaneObserver + 'static, F: SegmentFs + Clone 
     // Canary: plane start makes a second `gated` pump.
     #[cfg(inf_canary_gated_pump_extra)]
     start_one(executor, peers.gated, || gated_pump(Rc::clone(shared)))?;
-    Ok(Some(PeerPumps { ns_apply, owner_pub, gated }))
+    Ok((Some(PeerPumps { ns_apply, owner_pub, gated }), PlaneStarted(())))
 }
 
 /// One plane-start pump of `class`, or the assembly's refusal naming its row.

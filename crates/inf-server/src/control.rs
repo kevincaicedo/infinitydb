@@ -822,28 +822,33 @@ impl CellIssuer {
 
     /// The wiring check of `ServerPlane::set_control`: every fact this
     /// allowance's use relies on, against the handle and the plane it is
-    /// handed to. Pure; the caller wires nothing unless it passes.
+    /// handed to. Pure, so a host also runs it before the plane's build,
+    /// where a refusal comes before its cell's boot arrival (ADR-0149 D1);
+    /// the caller wires nothing unless it passes.
     ///
     /// # Errors
-    /// The first [`IssuerMismatch`], in the order the variants list them.
-    pub(crate) fn check_wiring(
-        &self,
+    /// [`IssuerRefused`]: the first [`IssuerMismatch`], in the order the
+    /// variants list them, and the allowance, unspent.
+    pub fn check_wiring(
+        self,
         control: &ControlHandle,
         plane: CellId,
         plane_cells: u16,
-    ) -> Result<(), IssuerMismatch> {
+    ) -> Result<Self, IssuerRefused> {
         let clock = &*control.ckpt_clock;
-        if !self.quota.0.issues_on(clock) || !self.final_credit.credit.issues_on(clock) {
-            return Err(IssuerMismatch::OtherBoot);
-        }
+        let other_boot =
+            !self.quota.0.issues_on(clock) || !self.final_credit.credit.issues_on(clock);
         let board = clock.board().cell_count();
-        if usize::from(plane_cells) != board {
-            return Err(IssuerMismatch::CellCount { plane: plane_cells, board });
-        }
-        if self.cell() != plane {
-            return Err(IssuerMismatch::OtherCell { issuer: self.cell() });
-        }
-        Ok(())
+        let mismatch = if other_boot {
+            IssuerMismatch::OtherBoot
+        } else if usize::from(plane_cells) != board {
+            IssuerMismatch::CellCount { plane: plane_cells, board }
+        } else if self.cell() != plane {
+            IssuerMismatch::OtherCell { issuer: self.cell() }
+        } else {
+            return Ok(self);
+        };
+        Err(IssuerRefused { plane, mismatch, issuer: self })
     }
 }
 
