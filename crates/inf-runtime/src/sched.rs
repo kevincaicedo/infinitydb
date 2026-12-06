@@ -42,7 +42,7 @@ impl GroupScheduler {
     /// Panics if any weight or the quantum is zero — a zero-weight group
     /// would silently starve, which is exactly what this scheduler exists to
     /// prevent — or if `quantum × weight` does not fit `u32` (the initial
-    /// deficit; batch 61 — it wrapped in release).
+    /// deficit, which would otherwise wrap in release).
     pub fn new(
         quantum: u32,
         max_deficit: u32,
