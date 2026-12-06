@@ -1315,6 +1315,101 @@ fn a_replay_s_spent_hook_counts_no_meter() {
     assert!(rows.iter().all(|row| row.decision == degraded), "each rebuilt: {rows:?}");
 }
 
+/// A document of `count` zeros in `$.a`: `$.a[*].z` and `$.a[*].w` charge
+/// each element and yield no entry.
+fn zeros_doc(count: u64) -> Vec<u8> {
+    let mut json = String::from(r#"{"a":[0"#);
+    for _ in 1..count {
+        json.push_str(",0");
+    }
+    json.push_str("]}");
+    parse(&json)
+}
+
+/// What `path` charges on the removal meter for `zeros_doc(count)`.
+fn zeros_charge(ks: &mut Keyspace, path: &str, count: u64, now: Nanos) -> u64 {
+    let store = ks.ns_store_mut(NS).expect("registered");
+    let idoc = zeros_doc(count);
+    let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    store.json_set(b"probe", &doc, Default::default(), now).expect("set");
+    let read = store.json_get(b"probe", now).expect("read").expect("stored");
+    let program = compile(path.as_bytes()).expect("valid path");
+    let mut meter = EntryMeter::new();
+    eval(&program, read.root, &EvalLimits::default(), &mut meter).expect("under the ceiling");
+    let charged = EntryMeter::new().left() - meter.left();
+    assert!(store.del(b"probe", now), "the probe deleted");
+    charged
+}
+
+/// ADR-0223 D15, D19: at shipped limits a tail passes the ceiling. Index 1
+/// alone charges a stored document under 2²², so it is admitted; the images
+/// are cut, index 2 is created, the document deleted before index 2's walk,
+/// and index 2 converges; sidecars, a crash. At boot the tail's `DEL`
+/// charges both loaded trees past 2²² on one removal meter: the replay
+/// sweeps, and every loaded tree is discarded and rebuilt.
+#[test]
+fn a_tail_pre_image_past_the_ceiling_sweeps_the_loaded_trees() {
+    let mut ks1 = durable_keyspace();
+    let now = Nanos(1_000_000_000);
+    // The smallest document that one index charges under the ceiling and
+    // two past it: a charge of `per` an element and `base` a document.
+    let (one, two) =
+        (zeros_charge(&mut ks1, "$.a[*].z", 1, now), zeros_charge(&mut ks1, "$.a[*].z", 2, now));
+    let (per, base) = (two - one, 2 * one - two);
+    let ceiling = EntryMeter::new().left();
+    let count = (ceiling - 2 * base) / (2 * per) + 1;
+    assert!(2 * (per * count + base) > ceiling && per * count + base <= ceiling, "the arithmetic");
+    let declare = |ks: &mut Keyspace, id: u32, path: &str| {
+        let program = compile(path.as_bytes()).expect("valid path").as_bytes().to_vec();
+        let spec = IndexSpec {
+            id: IndexId(id),
+            generation: u64::from(id),
+            ns: NS,
+            name: format!("idx-{id}").into_bytes(),
+            program,
+            key_type: IndexKeyType::F64,
+            state: IndexState::Declared,
+        };
+        ks.idx_create(spec).expect("declare");
+    };
+    let small = parse(r#"{"a":[{"z":1,"w":2}]}"#);
+    let doc = CanonicalDoc::validate(&small).expect("canonical fixture");
+    let (key, wide) = (key_of(0), key_of(1));
+    bracketed(&mut ks1, &[&key], |store| store.json_set(&key, &doc, Default::default(), now))
+        .expect("set");
+    declare(&mut ks1, 1, "$.a[*].z");
+    backfill_to_convergence(&mut ks1, now);
+    let idoc = zeros_doc(count);
+    let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    let answer =
+        bracketed(&mut ks1, &[&wide], |store| store.json_set(&wide, &doc, Default::default(), now));
+    assert!(answer.is_ok(), "index 1 alone admits the wide document: {answer:?}");
+    // The images' cut: both documents stored, index 2 not yet declared.
+    let corpus = vec![(key.clone(), small), (wide.clone(), idoc)];
+    declare(&mut ks1, 2, "$.a[*].w");
+    assert!(bracketed(&mut ks1, &[&wide], |store| store.del(&wide, now)), "the `DEL`");
+    backfill_to_convergence(&mut ks1, now);
+    for id in [1, 2] {
+        ks1.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("flip");
+    }
+    let (fs, path) = emit_sidecars(&mut ks1, 16, |_| {}, |meta| meta);
+    let mut ks2 = rebooted(&ks1, &corpus, now);
+    let mut loader = SidecarLoader::default();
+    load_sections(&mut loader, &mut ks2, &fs, &path);
+    loader.finish_load(&mut ks2);
+    replay_tail(&mut ks2, &[TailOp::Del(wide.clone())], now);
+    let store = ks2.ns_store_mut(NS).expect("registered");
+    assert!(store.json_get(&wide, now).expect("read").is_none(), "the tail's `DEL` applied");
+    for id in [1, 2] {
+        let stopped = ks2.idx_degraded(NS, IndexId(id)) == Some(true);
+        assert!(stopped, "VACUOUS: the replay did not sweep loaded index {id}");
+    }
+    let rows = loader.commit_ready(&mut ks2);
+    let degraded = SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::Degraded };
+    assert_eq!(rows.len(), 2, "VACUOUS: both trees loaded: {rows:?}");
+    assert!(rows.iter().all(|row| row.decision == degraded), "each rebuilt: {rows:?}");
+}
+
 /// Twelve keys of one forced 64-bit alias (`collision-oracle`, ADR-0094 D3):
 /// one group, past the eight members an enumeration confirms.
 fn family_key_of(i: u64) -> Vec<u8> {

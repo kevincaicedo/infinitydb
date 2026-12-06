@@ -1178,8 +1178,13 @@ impl CellIndexes {
             }
             OldEnd::Swept => {
                 // I-M: a stored state fits its holders, at most B, so only
-                // a test's lowered removal start reaches this (ADR-0223 D15).
-                debug_assert!(self.limits.removal_lowered(), "a holder's removal stopped");
+                // a test's lowered removal start reaches this (ADR-0223 D15),
+                // or a replay: a tail is outside I-M and can pass the ceiling
+                // (D15, D19), and the sweep discards the loaded trees.
+                debug_assert!(
+                    self.limits.removal_lowered() || self.replay.is_some(),
+                    "a holder's removal stopped"
+                );
                 self.store_counters.note_removal_degraded(self.replay);
                 self.sweep();
             }
