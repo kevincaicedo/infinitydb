@@ -335,8 +335,11 @@ fn a_log_ending_below_the_manifest_begin_refuses_with_the_quoted_line() {
 /// no client is answered: at two cells, `--maxclients 1048578` gives each
 /// cell `C` = 2^19 + 1 connection slots of 32 gate units, past the fabric
 /// gate's key field, so each cell's plane is refused before any owner is
-/// built and before its boot arrival completes (ADR-0149 D1). `wait_up`'s
-/// `DBSIZE` probe is the client: an answer is a red.
+/// built. `wait_up`'s `DBSIZE` probe is the client: an answer is a red.
+/// Both cells refuse alike and neither reaches its loop, so this witnesses
+/// the refusal's end on the wire, not when a cell's boot arrival completes;
+/// that order's falsifier is the unit test
+/// `a_refused_peer_plane_never_arms_a_listener` (ADR-0149 D1).
 #[test]
 fn a_refused_plane_build_ends_the_node_unserved() {
     let dir = data_root("plane");

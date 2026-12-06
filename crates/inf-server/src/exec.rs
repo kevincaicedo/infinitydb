@@ -705,8 +705,10 @@ impl NodeInfo {
         Rc::new(self)
     }
 
-    /// The arrival this node owes its boot group, taken once: the plane's
-    /// build is its one caller.
+    /// The arrival this node owes its boot group, taken once, by
+    /// `ServerPlane::new` before its build. Completing it takes plane
+    /// start's witness, so a take anywhere else can only drop it, failing
+    /// the group (ADR-0149 D1).
     pub(crate) fn take_boot_arrival(&self) -> Option<crate::CacheBootPermit> {
         self.boot_arrival.take()
     }

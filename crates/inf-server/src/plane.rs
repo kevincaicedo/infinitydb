@@ -153,6 +153,7 @@ use shared::{
     ApplyGate, ClientAck, DurableAdmission, GatedBook, NsApplyOutcome, NsApplyRead, Parked,
     ParkedDeques, ParkedFull, PeerDeques, apply_drop, handle_ns_apply, tier_to_fan,
 };
+pub(crate) use tasks::PlaneStarted;
 use tasks::{PeerPumps, PlaneTasks};
 
 /// ADR-0189 D4's fail-stop: a namespace change `META` holds that this cell
@@ -1099,9 +1100,9 @@ enum StopCheckpoint {
     Requested(CheckpointEpoch),
 }
 
-/// Why [`ServerPlane::new`] built no plane: nothing was written to its
-/// node, and what was built dropped while the census assembles; the
-/// node's boot arrival, if it owed one, dropped too, failing its group.
+/// Why [`ServerPlane::new`] built no plane: what was built dropped while
+/// the census assembles, and of its node only the boot arrival it owed, if
+/// any, was taken, and dropped, failing its group; nothing was written.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum PlaneBuildError {
     /// The keyspace's seed was refused (ADR-0189 D4): a catalog the seeding
@@ -1172,6 +1173,10 @@ impl core::fmt::Display for PlaneBuildError {
 
 impl std::error::Error for PlaneBuildError {}
 
+/// What [`ServerPlane::new`] returns: the plane, its cell's serve mark, its
+/// cell's timer set and its cell's executor.
+type PlaneOwners<O, F> = (ServerPlane<O, F>, ServeMark, TimerSet, CellExecutor);
+
 impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, F> {
     /// `listener` must be a listening fd this plane's driver will own.
     /// Returns the plane, its cell's serve mark, its cell's timer set and its
@@ -1181,19 +1186,21 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// every capped store of the cell registers on that census; then the set
     /// and the server's timer owners (`ServerTimers::build`, their one
     /// constructor), before anything is written to `node`; the plane keeps
-    /// the owners. The host hands the mark and the set to the cell's loop,
-    /// which takes the mark as its first iteration begins (ADR-0163 D2,
-    /// ADR-0154 D1, ADR-0189 D4). A node in a boot group arrives here, last,
-    /// once every owner exists (ADR-0149 D1).
+    /// the owners, and `node` is written once nothing can refuse. The host
+    /// hands the mark and the set to the cell's loop, which takes the mark
+    /// as its first iteration begins (ADR-0163 D2, ADR-0154 D1, ADR-0189
+    /// D4). A node in a boot group arrives here, last: its arrival completes
+    /// with plane start's witness, which exists only once every owner of the
+    /// cell does, and nothing fallible follows it (ADR-0149 D1).
     ///
     /// # Errors
-    /// The seed's refusal, the timer assembly's or a per-origin deque's: no
-    /// plane, `node` unwritten, and what was built dropped while the census
-    /// assembles; a boot group's arrival is dropped, failing the group, so
-    /// no peer arms its listener (ADR-0149 D1). The timer assembly's is
-    /// derived never on a correct build but for the allocator's refusal; a
-    /// deque's, but for the allocator's and a mesh past
-    /// `FABRIC_CREDITS_PER_PEER_MAX` that no mesh check passed.
+    /// A [`PlaneBuildError`]: no plane, what was built dropped while the
+    /// census assembles, and nothing written to `node`; of `node` only its
+    /// boot arrival, if it owed one, was taken, and dropped, failing its
+    /// group, so no peer arms its listener (ADR-0149 D1). The timer
+    /// assembly's is derived never on a correct build but for the
+    /// allocator's refusal; a deque's, but for the allocator's and a mesh
+    /// past `FABRIC_CREDITS_PER_PEER_MAX` that no mesh check passed.
     #[allow(clippy::too_many_arguments)] // construction-time wiring, not an API surface
     pub fn new(
         cell: CellId,
@@ -1206,11 +1213,42 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         observer: O,
         route_local_only: bool,
     ) -> Result<(ServerPlane<O, F>, ServeMark, TimerSet, CellExecutor), PlaneBuildError> {
-        // The cell's boot arrival, taken before its first owner is built:
-        // every refusal below drops it, failing the boot group, so no peer
-        // arms its listener (ADR-0149 D1); it completes once every owner
-        // exists, after plane start.
+        // Taken before the build's first owner, so each of its refusals drops
+        // the arrival and fails the group; completing it takes the witness
+        // only a started plane returns (ADR-0149 D1).
         let arrival = node.take_boot_arrival();
+        let (built, started) = Self::build(
+            cell,
+            cells,
+            listener,
+            seed,
+            fabric,
+            node,
+            admission,
+            observer,
+            route_local_only,
+        )?;
+        if let Some(arrival) = arrival {
+            arrival.complete(started);
+        }
+        Ok(built)
+    }
+
+    /// [`new`](Self::new)'s build: every owner of the cell, then plane start,
+    /// whose witness it returns beside them; `node` is written after plane
+    /// start, the build's last refusal.
+    #[allow(clippy::too_many_arguments)] // construction-time wiring, not an API surface
+    fn build(
+        cell: CellId,
+        cells: u16,
+        listener: RawFd,
+        seed: KeyspaceSeed,
+        fabric: CellFabric,
+        node: Rc<NodeInfo>,
+        admission: crate::ClientAdmission,
+        observer: O,
+        route_local_only: bool,
+    ) -> Result<(PlaneOwners<O, F>, PlaneStarted), PlaneBuildError> {
         let (census, serve_mark) = CapCensus::new(cell);
         let share = node.config.borrow().boot_share(cells);
         let caps = crate::limits::plane_task_caps(share, cells).map_err(PlaneBuildError::Tasks)?;
@@ -1264,9 +1302,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let ckpt_waiters = WaitList::keyed(&wait_nodes, ckpt_keys, &census, ckpt_keys_held)
             .map_err(PlaneBuildError::Waiters)?;
         let reader_waiters = WaitList::unit(&wait_nodes);
-        node.cell.set(cell.0);
-        node.cells.set(cells);
-        node.cap_census.replace(Some(Rc::clone(&census)));
         // ADR-0123 D5: the connection knobs before the first accept.
         let knobs = crate::config::conn_knobs(&node.config.borrow(), cells);
         let (fabric, fan_reserve) =
@@ -1380,14 +1415,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         };
         // Plane start (ADR-0177 D2): the peer pumps, in the cell's setup,
         // before its loop exists; each parks at its first poll.
-        let peer_pumps = tasks::start_peer_pumps(&mut executor, &plane.shared)
+        let (peer_pumps, started) = tasks::start_peer_pumps(&mut executor, &plane.shared)
             .map_err(PlaneBuildError::Assembly)?;
         let set = plane.shared.peer_pumps.set(peer_pumps);
         debug_assert!(set.is_ok(), "plane start runs once");
-        if let Some(arrival) = arrival {
-            arrival.complete();
-        }
-        Ok((plane, serve_mark, timer_set, executor))
+        // The node's writes, past the last refusal: a refused build leaves
+        // `node` as it came, but for the arrival `new` took.
+        let node = &plane.shared.node;
+        node.cell.set(cell.0);
+        node.cells.set(cells);
+        node.cap_census.replace(Some(Rc::clone(&plane.shared.census)));
+        Ok(((plane, serve_mark, timer_set, executor), started))
     }
 
     /// Starts loop-resident boot recovery (M2-S15): the cell serves from
@@ -1986,10 +2024,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         control: Arc<ControlHandle>,
         issuer: CellIssuer,
     ) -> Result<(), IssuerRefused> {
-        let plane = self.shared.cell;
-        if let Err(mismatch) = issuer.check_wiring(&control, plane, self.shared.cells) {
-            return Err(IssuerRefused { plane, mismatch, issuer });
-        }
+        let issuer = issuer.check_wiring(&control, self.shared.cell, self.shared.cells)?;
         *self.shared.node.memory_board.borrow_mut() = Some(Arc::clone(control.memory_board()));
         *self.shared.node.ddl_gauges.borrow_mut() = Some(Arc::clone(control.ddl_gauges()));
         *self.shared.node.retire_board.borrow_mut() = Some(Arc::clone(control.retire_board()));
