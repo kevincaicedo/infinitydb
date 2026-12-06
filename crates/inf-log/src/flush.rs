@@ -1994,7 +1994,8 @@ mod tests {
     /// a create while the residue is held is deferred; then up to eight
     /// plans follow, each after the cell's walk and the control thread's
     /// worker as one MAINTAIN runs them (the held residue offered, its file
-    /// unlinked, its result consumed). Each clause is read: no retry answers
+    /// unlinked, its result consumed). The first unlink fails, so the slot
+    /// holds the name again for a retry. Each clause is read: no retry answers
     /// EEXIST, one of them makes the file only after the residue's unlink,
     /// and that file is the one the failed create named, so no file id is
     /// spent.
@@ -2023,8 +2024,10 @@ mod tests {
         );
         let mut eexist = 0;
         let mut unlinked_before_create = false;
+        let mut retried = 0;
         let mut created = false;
         let mut refusal_last = None;
+        inf_foundation::fault::arm(crate::fault::TIER_UNLINK_FAIL, FaultSpec::Nth(1));
         for _ in 0..RETRIES {
             if let Some(meta) = flush.take_residue(Nanos(0)) {
                 assert_eq!(meta.path, b, "the residue names the failed create's path");
@@ -2036,7 +2039,10 @@ mod tests {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         ResidueAnswer::AlreadyAbsent
                     }
-                    Err(_) => ResidueAnswer::Retry,
+                    Err(_) => {
+                        retried += 1;
+                        ResidueAnswer::Retry
+                    }
                 };
                 flush.settle_residue(meta, answer, Nanos(0));
             }
@@ -2053,7 +2059,9 @@ mod tests {
                 Err(err) => refusal_last = Some(err.to_string()),
             }
         }
+        let unlink_failed = inf_foundation::fault::fired(crate::fault::TIER_UNLINK_FAIL);
         inf_foundation::fault::disarm_all();
+        assert_eq!((unlink_failed, retried), (1, 1), "engagement: the first unlink failed once");
         assert_eq!(
             eexist,
             0,
