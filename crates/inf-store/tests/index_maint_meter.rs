@@ -2930,9 +2930,16 @@ fn declare_converged(ks: &mut Keyspace, db: u32, id: u32, path: &str) {
 /// `count` documents of 64 numbers in database `db`, each expiring a
 /// millisecond after `NOW`.
 fn put_expiring(ks: &mut Keyspace, db: u32, count: usize) {
+    put_expiring_by(ks, db, count, |_| 1);
+}
+
+/// `count` documents of 64 numbers in database `db`, the `n`-th expiring
+/// `after_ms(n)` milliseconds after `NOW`.
+fn put_expiring_by(ks: &mut Keyspace, db: u32, count: usize, after_ms: impl Fn(u64) -> u64) {
     let elements = (0..64).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
-    let at = Some(InternalDeadline::At(Nanos(NOW.0 + 1_000_000)));
     for n in 0..count {
+        let after_ns = after_ms(n as u64) * 1_000_000;
+        let at = Some(InternalDeadline::At(Nanos(NOW.0 + after_ns)));
         let key = format!("e{n}").into_bytes();
         put_in(ks, db, &key, &format!(r#"{{"v":[{elements}]}}"#));
         ks.idx_bracket_enter(NsId(db)).expect("the guard is free");
@@ -2986,6 +2993,29 @@ fn a_run_of_deaths_stops_at_its_budget() {
     let mut run = ks.death_run();
     let next = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
     assert_eq!(next.reaped + next.swept, 2, "the next tick goes on");
+}
+
+/// The wheel reads the run at a slot's end too (ADR-0223 D15): one document a
+/// millisecond, each slot's one fire is its last, and the slot whose fire
+/// spent the run cuts the tick, so a tick at two deaths' charges reaps two and
+/// the next goes on. A slot answered drained would let the tick fire every due
+/// slot on its spent run.
+#[test]
+fn a_slot_whose_last_fire_spent_the_run_cuts_the_tick() {
+    let charges = one_death_charges();
+    let mut ks = Keyspace::new(StoreConfig::default());
+    declare_converged(&mut ks, 0, 1, "$.v[*]");
+    put_expiring_by(&mut ks, 0, 6, |n| n + 1);
+    ks.death_run_for_test(2 * charges);
+    let mut run = ks.death_run();
+    let stats = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
+    assert_eq!(stats.swept, 0, "VACUOUS: the wheel holds every deadline");
+    assert!(stats.reaped <= 2, "{} deaths, one a slot, under two deaths' charges", stats.reaped);
+    assert_eq!(stats.reaped, 2, "VACUOUS: the run is spent at its second death");
+    ks.death_run_end(run);
+    let mut run = ks.death_run();
+    let next = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
+    assert_eq!(next.reaped, 2, "the next tick goes on");
 }
 
 /// One run a tick across two databases, the wheel, the sweep and eviction
