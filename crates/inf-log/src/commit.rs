@@ -60,7 +60,7 @@
 //! the covers value of the longest **done prefix**.
 //!
 //! **The due is a coverage target (ADR-0199).** What a barrier owes is a
-//! byte offset, `through`: every queued byte below it is owed coverage. A
+//! byte offset, `through_bytes`: every queued byte below it is owed coverage. A
 //! due exists while that offset is above the coverage tail (the newest
 //! unfolded entry's covers value, else the durable bytes) or while the frame
 //! that seals the staged records owes a barrier, a fact that exists only
@@ -583,7 +583,7 @@ pub enum SyncAsker {
 }
 
 /// What a barrier owes (ADR-0199 D1): every queued ledger byte below
-/// `through`, and whatever the staged records' frame owes. A due is this
+/// `through_bytes`, and whatever the staged records' frame owes. A due is this
 /// against the coverage tail ([`GroupCommit::sync_due`]); every combination
 /// of the two fields is legal, and nothing here says "due" for a clearer to
 /// forget.
@@ -593,8 +593,16 @@ struct Owed {
     /// it: raised by a tick over a dirty ledger to every byte queued, and to
     /// a queued frame's end by a due that stands once the frame's own
     /// barrier registered.
-    through: u64,
+    through_bytes: u64,
     unqueued: unqueued::Unqueued,
+}
+
+/// The coverage tail: the LSN the newest unfolded entry covers up to and its
+/// lifetime-cumulative ledger bytes, else the durable pair.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct CoverageTail {
+    covers_up_to: Lsn,
+    covers_bytes: u64,
 }
 
 /// The records staged since the last frame queued, in one byte: an
@@ -674,7 +682,7 @@ pub struct GroupCommit<File> {
     /// which checks it against the ledger's back in debug builds. Covers
     /// values are monotone and the fold leaves the folded entry's value in
     /// the durable pair, so the stored value is the derived one.
-    tail: (Lsn, u64),
+    tail: CoverageTail,
     /// Exclusive end of the last queued frame carrying `always` records:
     /// an `always` record is still owed while it is above the coverage
     /// tail.
@@ -785,7 +793,10 @@ impl<File: SegmentFile> GroupCommit<File> {
             .unwrap_or_else(|refused| panic!("the fsync ledger refused: {refused}"));
         GroupCommit {
             owed: Owed::default(),
-            tail: (Lsn::new(crate::lsn::SegmentId(0), 0), 0),
+            tail: CoverageTail {
+                covers_up_to: Lsn::new(crate::lsn::SegmentId(0), 0),
+                covers_bytes: 0,
+            },
             always_queued_up_to: None,
             flush_bound: bound,
             flush_in_flight: 0,
@@ -846,7 +857,7 @@ impl<File: SegmentFile> GroupCommit<File> {
             self.stats.idle_ticks += u64::from(of_the_tick);
             return;
         }
-        self.owed.through = self.queued_bytes;
+        self.owed.through_bytes = self.queued_bytes;
         // Canary: the footer's sync owes what is queued, not the builder.
         if cfg!(not(inf_canary_ckpt_footer_owes_no_frame)) || !matches!(asker, SyncAsker::Footer) {
             self.owed.unqueued.owe_frame();
@@ -859,7 +870,7 @@ impl<File: SegmentFile> GroupCommit<File> {
             // stranded due only a later frame clears.
             #[cfg(inf_canary_due_outlives_coverage)]
             {
-                self.owed.through = self.queued_bytes + 1;
+                self.owed.through_bytes = self.queued_bytes + 1;
             }
         }
     }
@@ -902,8 +913,8 @@ impl<File: SegmentFile> GroupCommit<File> {
     #[must_use]
     pub fn due(&self) -> Option<Due> {
         self.sync_due().then(|| Due {
-            through_bytes: self.owed.through,
-            covered_bytes: self.coverage_tail().1,
+            through_bytes: self.owed.through_bytes,
+            covered_bytes: self.coverage_tail().covers_bytes,
             frame_owes: self.owed.unqueued.frame_owes(),
         })
     }
@@ -915,14 +926,14 @@ impl<File: SegmentFile> GroupCommit<File> {
         // The target is assigned from `queued_bytes` or a queued frame's end,
         // which becomes it. The plant owes one byte past the queue on purpose.
         #[cfg(not(inf_canary_due_outlives_coverage))]
-        debug_assert!(self.owed.through <= self.queued_bytes, "the target is queued");
+        debug_assert!(self.owed.through_bytes <= self.queued_bytes, "the target is queued");
         // Canary: the target read as covered while any entry is unfolded, the
         // over-discharge a weaker fix makes.
         #[cfg(inf_canary_due_covered_by_any_entry)]
         if !self.pending.is_empty() {
             return unqueued.frame_owes();
         }
-        unqueued.frame_owes() || self.owed.through > self.coverage_tail().1
+        unqueued.frame_owes() || self.owed.through_bytes > self.coverage_tail().covers_bytes
     }
 
     /// True when no queued frame is still awaiting `LogWritten` — the
@@ -983,7 +994,7 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// pure-`always` cell pipeline K deep. Call before the seal.
     #[must_use]
     pub fn write_through_due(&self) -> bool {
-        self.sync_due() && self.coverage_tail().1 == self.queued_bytes
+        self.sync_due() && self.coverage_tail().covers_bytes == self.queued_bytes
     }
 
     /// The barrier the next frame may carry, or the hold and its reason
@@ -1093,7 +1104,7 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// carrying one ends above the coverage tail.
     fn always_owed(&self) -> bool {
         self.owed.unqueued.always()
-            || self.always_queued_up_to.is_some_and(|end| end > self.coverage_tail().0)
+            || self.always_queued_up_to.is_some_and(|end| end > self.coverage_tail().covers_up_to)
     }
 
     /// Every owed `always` record sits in a written frame — a standalone
@@ -1165,7 +1176,7 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// caller read [`LedgerClass::Prealloc`]'s room before it created the
     /// file.
     pub fn register_prealloc_barrier(&mut self, dir: File, now: Nanos) -> FsyncTicket {
-        let (covers_up_to, covers_bytes) = self.coverage_tail();
+        let CoverageTail { covers_up_to, covers_bytes } = self.coverage_tail();
         self.stats.fsyncs_prealloc_barrier += 1;
         self.push_pending(
             covers_up_to,
@@ -1193,7 +1204,7 @@ impl<File: SegmentFile> GroupCommit<File> {
         now: Nanos,
         effect: impl FnOnce() -> Result<(File, T), E>,
     ) -> ExtentRegistration<T, E> {
-        let (covers_up_to, covers_bytes) = self.coverage_tail();
+        let CoverageTail { covers_up_to, covers_bytes } = self.coverage_tail();
         let ticket = self.next_ticket();
         let Reserved::Slot(unit) = self.extent_window.reserve() else {
             return ExtentRegistration::Full;
@@ -1276,14 +1287,14 @@ impl<File: SegmentFile> GroupCommit<File> {
     /// active later), so nothing is held here. The caller read
     /// [`LedgerClass::ZeroFill`]'s room before it took the barrier.
     pub fn register_zero_fill_barrier(&mut self, now: Nanos) -> FsyncTicket {
-        let (covers_up_to, covers_bytes) = self.coverage_tail();
+        let CoverageTail { covers_up_to, covers_bytes } = self.coverage_tail();
         self.stats.fsyncs_zero_fill += 1;
         self.push_pending(covers_up_to, covers_bytes, now, SyncReason::ZeroFill, HeldHandle::None)
     }
 
     /// The ledger's current coverage tail — what a coverage-neutral
     /// barrier registers at, and what the due compares its target with.
-    fn coverage_tail(&self) -> (Lsn, u64) {
+    fn coverage_tail(&self) -> CoverageTail {
         debug_assert_eq!(
             self.tail,
             self.coverage_tail_derived(),
@@ -1294,15 +1305,16 @@ impl<File: SegmentFile> GroupCommit<File> {
 
     /// The tail from the ledger itself: the newest unfolded entry's covers
     /// pair, else the durable pair.
-    fn coverage_tail_derived(&self) -> (Lsn, u64) {
+    fn coverage_tail_derived(&self) -> CoverageTail {
         self.pending.back().map_or_else(
-            || {
-                (
-                    self.durable_up_to.unwrap_or(Lsn::new(crate::lsn::SegmentId(0), 0)),
-                    self.durable_bytes,
-                )
+            || CoverageTail {
+                covers_up_to: self.durable_up_to.unwrap_or(Lsn::new(crate::lsn::SegmentId(0), 0)),
+                covers_bytes: self.durable_bytes,
             },
-            |tail| (tail.covers_up_to, tail.covers_bytes),
+            |tail| CoverageTail {
+                covers_up_to: tail.covers_up_to,
+                covers_bytes: tail.covers_bytes,
+            },
         )
     }
 
@@ -1378,7 +1390,7 @@ impl<File: SegmentFile> GroupCommit<File> {
             self.always_queued_up_to = Some(end);
         }
         if self.due_over(taken) {
-            self.owed.through = end_bytes;
+            self.owed.through_bytes = end_bytes;
         }
         FrameQueued { id, barrier }
     }
@@ -1413,7 +1425,7 @@ impl<File: SegmentFile> GroupCommit<File> {
                 // did not write acks them before they are durable.
                 // Per-frame, free.
                 assert_eq!(
-                    self.coverage_tail().1,
+                    self.coverage_tail().covers_bytes,
                     self.queued_bytes,
                     "write-through frame must extend the durable prefix"
                 );
@@ -1548,7 +1560,7 @@ impl<File: SegmentFile> GroupCommit<File> {
             // cap, so the ledger has room.
             panic!("a ledger entry past the ledger's cap");
         };
-        self.tail = (covers_up_to, covers_bytes);
+        self.tail = CoverageTail { covers_up_to, covers_bytes };
         slot.publish(PendingFsync {
             ticket: ticket.0,
             covers_up_to,
