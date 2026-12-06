@@ -12,11 +12,11 @@ use super::{
     AliasCtx, CellIndexes, DeathHook, MaintScratch, ORD_HELD, ScratchEntry, mark_held, push_entry,
     reserve_stop,
 };
+use crate::death::{DeathCharges, EntryCharges};
 use crate::index_alias::{AliasView, AliasWalk, alias_view};
 use crate::index_maint::attach::{
     AttachTable, Half, HookSet, Measured, Owed, StopCause, WalkToken,
 };
-use crate::death::{DeathCharges, EntryCharges};
 use crate::index_maint::meter::{
     EvalStop, MaintLimits, PhaseSums, Skips, StateMeter, TapeBytes, count_keys, count_owed,
     eval_keys,

@@ -345,7 +345,7 @@ fn storm_step(ks: &mut Keyspace, ns: NsId, rng: &mut Rng, now: &mut Nanos) {
         }
         // Active expiry MAINTAIN slice.
         8 => {
-            ks.expire_tick(*now, ExpiryBudget::default());
+            ks.expire_tick(*now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
         }
         // RENAME under the bracket (both keys in the write set — the
         // deliberate free_record bypass, ADR-0072 D6).
@@ -421,7 +421,12 @@ fn eviction_churn_holds_equivalence() {
         samples: 5,
     });
     for round in 0..40 {
-        ks.evict_tick(now, EvictBudget { max_evictions: 32 }, &mut TrimAllowance::tick());
+        ks.evict_tick(
+            now,
+            EvictBudget { max_evictions: 32 },
+            &mut TrimAllowance::tick(),
+            &mut inf_store::DeathRun::new(),
+        );
         now.0 += 1_000_000;
         assert_equivalence(&mut ks, ns, now, &format!("evict round {round}"));
     }
@@ -458,13 +463,13 @@ fn expiry_wheel_churn_holds_equivalence() {
     }
     for round in 0..60 {
         now.0 += 1_000_000;
-        ks.expire_tick(now, ExpiryBudget::default());
+        ks.expire_tick(now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
         assert_equivalence(&mut ks, ns, now, &format!("expiry round {round}"));
     }
     // Everything armed has fired; all trees must be empty.
     now.0 += 60_000_000;
     for _ in 0..20 {
-        ks.expire_tick(now, ExpiryBudget::default());
+        ks.expire_tick(now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
     }
     for &(id, ..) in INDEXES {
         assert!(

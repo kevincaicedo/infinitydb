@@ -3812,7 +3812,12 @@ mod tests {
         let mut rounds = 0;
         while ks.over_limit() && rounds < 10_000 {
             let spares = &mut inf_store::TrimAllowance::tick();
-            ks.evict_tick(Nanos(1), inf_store::EvictBudget::default(), spares);
+            ks.evict_tick(
+                Nanos(1),
+                inf_store::EvictBudget::default(),
+                spares,
+                &mut inf_store::DeathRun::new(),
+            );
             rounds += 1;
         }
         assert!(ks.used_bytes() <= limit, "MAINTAIN slices must reach the new budget");

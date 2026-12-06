@@ -55,6 +55,7 @@ pub use catalog::{
     CatalogError, IndexBook, IndexCatalog, IndexDeclaration, IndexDelta, IndexPair, IndexRebuild,
     NsCatalog, NsExport, Readiness, ReadinessDelta,
 };
+pub use death::DeathRun;
 pub use demote::{DemoteStats, DemotionConfig, EvictionPressure, MUTABLE_PERMILLE_DEFAULT};
 pub use doc::DocDomain;
 #[cfg(feature = "doc")]

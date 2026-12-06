@@ -226,7 +226,9 @@ fn alias_pair_equal_value_survives_every_death_shape() {
     put_v_ttl(&mut ks, &a, 7, 2_000);
     put_v(&mut ks, &b, 7);
     let later = Nanos(10_000 * 1_000_000);
-    let reaped = ks.expire_tick(later, inf_store::ExpiryBudget::default()).reaped;
+    let reaped = ks
+        .expire_tick(later, inf_store::ExpiryBudget::default(), &mut inf_store::DeathRun::new())
+        .reaped;
     assert_eq!(reaped, 1, "the wheel reaped the expired alias");
     assert_eq!(tree_entries(&ks, IDX_V), expected_i64(&model_of(&[(&b, 7)])));
 

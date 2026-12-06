@@ -1089,6 +1089,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         // deficit budget; the `expiry_debt` lag escalates the slice (×1..16,
         // hard-capped) so storms drain on idle headroom while foreground
         // latency stays protected by the deficit scheduler.
+        // One run of deaths a tick (ADR-0223 D15): the expiry slice spends it,
+        // the eviction slice what is left.
+        let mut deaths = self.shared.store.borrow().death_run();
         let budget = cx.budget(GroupClass::Maintenance);
         if budget > 0 {
             let escalation = (self.expiry_lag / 1024).min(15) as u32 + 1;
@@ -1100,6 +1103,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     max_steps: max_fires.saturating_mul(8).max(4096),
                     max_sweep_slots: inf_store::limits::EXPIRY_SWEEP_SLOTS_PER_SLICE,
                 },
+                &mut deaths,
             );
             self.expiry_lag = stats.lag_ms;
             // Fires (each one bounded group walk, whatever it reaped — the
@@ -1134,13 +1138,16 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         let evict_budget = cx.budget(GroupClass::Maintenance);
         if evict_budget > 0 {
             let budget = EvictBudget { max_evictions: evict_budget };
-            let stats = self.shared.store.borrow_mut().evict_tick(cx.now, budget, &mut spares);
+            let mut store = self.shared.store.borrow_mut();
+            let stats = store.evict_tick(cx.now, budget, &mut spares, &mut deaths);
+            drop(store);
             let spent = u64::from(stats.spent());
             let units = (spent + stats.scanned_slots / 64).min(u64::from(u32::MAX)) as u32;
             if units > 0 {
                 cx.charge(GroupClass::Maintenance, units);
             }
         }
+        self.shared.store.borrow_mut().death_run_end(deaths);
         // ---- durable plane (M2-S08): segment prealloc rides MAINTAIN
         // (rotation stays a pointer swap — S02); durable counters flush
         // into NodeInfo for INFO persistence (S21 vocabulary).

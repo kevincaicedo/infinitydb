@@ -337,6 +337,12 @@ rows=(
   # D9: an excluded record's fetch is not charged to the re-hash budget.
   "inf_canary_fetch_uncharged crate-test inf-store lib an_excluded_record_is_a_charged_fetch"
   "inf_canary_fetch_uncharged crate-test inf-store test:index_alias a_write_set_of_aliases_is_charged_per_record_fetch"
+  # A run of deaths spends one budget, read after each death (ADR-0223 D15). Planted, the
+  # budget is never read, and the gate's 512 victims die each at half of it.
+  "inf_canary_death_run_unbounded crate-test inf-store test:index_maint_meter a_run_of_deaths_stops_at_its_budget 512 deaths under a half budget"
+  # A MAINTAIN tick's wheel, sweep and eviction share its one run. Planted, each loop starts
+  # a budget of its own, and a tick spends past twice it.
+  "inf_canary_death_run_a_loop crate-test inf-store test:index_maint_meter a_run_of_deaths_is_one_budget_a_tick a budget a loop: 2 × 2²² exceeded"
   # D10: the death side shrinks without clearing (a no-op past the length).
   "inf_canary_death_scratch_kept crate-test inf-store lib death_scratch_is_released_after_a_large_death_and_a_large_backfill"
   "inf_canary_write_set_split_cap crate-test inf-store lib write_set_table_retention_is_one_combined_bound"

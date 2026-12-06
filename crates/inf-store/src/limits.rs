@@ -70,6 +70,15 @@ pub const WALK_ENTRY_CHARGES: u64 = 20;
 /// rule 1; INF, rejected by the utf8 walk row past 31 ns a unit).
 pub const WALK_KEY_BYTES_PER_CHARGE: u64 = 16;
 
+/// Charges of death hooks one run of deaths spends (ADR-0223 D15): one run a
+/// command's OOM gate, one a MAINTAIN tick, whose wheel fires, expiry sweep and
+/// eviction passes share it. Read after each death, so a run spends under
+/// twice this, an alias group's members apart. Crossing: the gate stops and
+/// answers `-OOM` where the limit it frees for is still passed, the dead gone
+/// and nothing else changed; a tick's expiry and eviction stop, and the next
+/// tick goes on (`idx_death_runs_cut`).
+pub const DEATH_RUN_CHARGES_MAX: u64 = 1 << 22;
+
 /// Asks of `AddressSpace::room` one replayed record may make (ADR-0174 D2
 /// rule 1: `Demote`, `Pad`, `Demote`, `Fits`). Owner: boot replay's room
 /// loop. Crossing: a fifth ask is the typed boot refusal `RoomAsks`,

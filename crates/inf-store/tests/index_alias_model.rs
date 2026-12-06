@@ -240,7 +240,11 @@ impl Harness {
     /// present record is live and the shadow can be compared.
     fn drain_expiry(&mut self) {
         loop {
-            let stats = self.ks.expire_tick(self.now(), ExpiryBudget::default());
+            let stats = self.ks.expire_tick(
+                self.now(),
+                ExpiryBudget::default(),
+                &mut inf_store::DeathRun::new(),
+            );
             if stats.reaped == 0 && stats.lag_ms == 0 {
                 break;
             }

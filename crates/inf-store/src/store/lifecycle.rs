@@ -30,11 +30,11 @@ use core::ops::Deref;
 use inf_alloc::Arena;
 
 use super::*;
+use crate::death::{DeathCharges, DeathRun};
 use crate::index_alias::{AliasWalk, Candidate, alias_view};
 #[cfg(feature = "doc")]
 use crate::index_maint::{AliasCtx, DeathHook, IdxAdmit};
 use crate::instance::{InstanceIssuer, InstanceStamp};
-use crate::death::DeathCharges;
 use crate::limits::{EXPIRY_SWEEP_CHUNK_SLOTS, IDX_ALIAS_GROUP_MAX};
 use crate::schedule::{ExpirySchedule, Fire, PassEnd, Removal, Survivors, Transition};
 use crate::wheel::{FireNext, Placement};
@@ -136,7 +136,20 @@ enum GroupFire {
         reaped: u32,
         next_deadline_ms: Option<u64>,
         least_deadline_ms: Option<u64>,
+        /// Its reaps' hooks, summed: what the run of deaths reads after it.
+        death: DeathCharges,
     },
+}
+
+/// How a sweep chunk ended (ADR-0223 D15).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ChunkEnd {
+    /// Walked whole: the slot after it.
+    Walked(usize),
+    /// The run of deaths was spent inside it: it is not walked, lest its
+    /// pass end clean over a record with no wheel node (ADR-0008 A1's I7),
+    /// and the next slice walks it again.
+    Cut,
 }
 
 /// A slice's fire tallies, added to `StoreStats` once the tick returns.
@@ -177,13 +190,21 @@ impl CellStore {
     /// 5), then walk the sweep while it is owed (rule 6). Bounded by
     /// `budget` on fires, cursor steps and sweep slots, so a 1M-same-second
     /// storm cannot cliff the loop; a slice's sweep stops at a pass
-    /// boundary.
-    pub fn expire_tick(&mut self, now: Nanos, budget: ExpiryBudget) -> ExpiryStats {
+    /// boundary. Every death spends `run` (ADR-0223 D15): spent, the wheel
+    /// cuts after its fire and the sweep after its chunk's death.
+    pub fn expire_tick(
+        &mut self,
+        now: Nanos,
+        budget: ExpiryBudget,
+        run: &mut DeathRun,
+    ) -> ExpiryStats {
+        debug_assert!(!run.is_spent(), "a spent run reaps nothing more: its caller stops");
         let now_ms = now.0 / 1_000_000;
         let mut out = ExpiryStats::default();
-        let tick = self.wheel_tick(now, budget, &mut out);
+        let tick = self.wheel_tick(now, budget, &mut out, run);
         let fires_left = budget.max_fires.saturating_sub(tick.fired);
-        self.sweep_slice(now, fires_left, budget.max_sweep_slots, &mut out);
+        run.begin_loop();
+        self.sweep_slice(now, fires_left, budget.max_sweep_slots, &mut out, run);
         out.steps = tick.steps;
         out.lag_ms =
             if tick.caught_up { 0 } else { now_ms.saturating_sub(self.index.schedule.cursor_ms()) };
@@ -200,6 +221,7 @@ impl CellStore {
         now: Nanos,
         budget: ExpiryBudget,
         out: &mut ExpiryStats,
+        run: &mut DeathRun,
     ) -> crate::wheel::TickStats {
         let mut tally = FireTally::default();
         #[cfg(feature = "doc")]
@@ -220,7 +242,7 @@ impl CellStore {
             max_matches,
         };
         let tick = schedule.tick(now.0 / 1_000_000, budget, |hash| {
-            fire_answer(fire_group(&mut ctx, hash, now), &mut tally)
+            fire_answer(fire_group(&mut ctx, hash, now), &mut tally, run)
         });
         self.stats.expired_active += tally.reaped;
         self.stats.wheel_stale += tally.stale;
@@ -236,8 +258,15 @@ impl CellStore {
     /// The sweep half of a slice (rule 6): walks index slots in chunks of
     /// `EXPIRY_SWEEP_CHUNK_SLOTS` while a pass is owed, within `slots_max`
     /// slots and `fires_max` reaps (checked between chunks), and stops at
-    /// the pass's end.
-    fn sweep_slice(&mut self, now: Nanos, fires_max: u32, slots_max: u32, out: &mut ExpiryStats) {
+    /// the pass's end, or a chunk the run of deaths cut.
+    fn sweep_slice(
+        &mut self,
+        now: Nanos,
+        fires_max: u32,
+        slots_max: u32,
+        out: &mut ExpiryStats,
+        run: &mut DeathRun,
+    ) {
         let (capacity, rebuilds) = (self.index.capacity(), self.index.rebuilds());
         let Some(mut at) = self.index.schedule.sweep_begin(now.0 / 1_000_000, capacity, rebuilds)
         else {
@@ -256,11 +285,14 @@ impl CellStore {
                 return;
             }
             let span = EXPIRY_SWEEP_CHUNK_SLOTS.min(at.slots_left).min(slots_left);
-            if span == 0 || out.swept >= u64::from(fires_max) {
+            if span == 0 || out.swept >= u64::from(fires_max) || run.is_spent() {
                 out.sweep_stop = SweepStop::Budget;
                 return;
             }
-            let next = self.sweep_chunk(now, at.cursor, span, out);
+            let ChunkEnd::Walked(next) = self.sweep_chunk(now, at.cursor, span, out, run) else {
+                out.sweep_stop = SweepStop::Budget;
+                return;
+            };
             slots_left -= span;
             out.sweep_slots += span as u32;
             at = self.index.schedule.sweep_walked(next, span);
@@ -269,14 +301,17 @@ impl CellStore {
 
     /// One chunk: an expired record is reaped through the eviction-class
     /// death path (never bracket-covered, ADR-0139 D4); a live record with
-    /// a deadline is placed. Returns the slot after the chunk.
+    /// a deadline is placed. Each death spends `run`; spent, the chunk ends
+    /// [`ChunkEnd::Cut`], its records placed so far placed again by its next
+    /// walk (`Placement::Held`).
     fn sweep_chunk(
         &mut self,
         now: Nanos,
         cursor: usize,
         span: usize,
         out: &mut ExpiryStats,
-    ) -> usize {
+        run: &mut DeathRun,
+    ) -> ChunkEnd {
         let mut found = [None; EXPIRY_SWEEP_CHUNK_SLOTS];
         let mut count = 0;
         let next = self.index.live_walk(cursor, span, |addr| {
@@ -289,15 +324,18 @@ impl CellStore {
             let hash = self.hash_key(record.key());
             if record.is_expired(now) {
                 let len = record.encoded_len();
-                let _ = self.free_record_uncovered(hash, addr, len);
+                run.spend(self.free_record_uncovered(hash, addr, len));
                 self.stats.expired_active += 1;
                 self.stats.expired_swept += 1;
                 out.swept += 1;
+                if run.is_spent() {
+                    return ChunkEnd::Cut;
+                }
             } else if self.index.schedule.sweep_place(hash, deadline_ms) == Placement::Refused {
                 self.stats.wheel_fallback += 1;
             }
         }
-        next
+        ChunkEnd::Walked(next)
     }
 
     /// The drain predicate (ADR-0008 A1 O3): the wheel has caught up to
@@ -427,8 +465,9 @@ impl CellStore {
 
     /// Evicts at most one victim under the active policy (bounded candidate
     /// window, `samples` per selection). The pressure driver loops this.
-    pub fn evict_step(&mut self, samples: u32, now: Nanos) -> EvictStats {
-        evict::evict_one(self, samples, now)
+    /// Each death spends `run` (ADR-0223 D15).
+    pub fn evict_step(&mut self, samples: u32, now: Nanos, run: &mut DeathRun) -> EvictStats {
+        evict::evict_one(self, samples, now, run)
     }
 
     /// Periodic eviction maintenance: CMS Morris-counter decay on the
@@ -903,44 +942,50 @@ fn fire_group(ctx: &mut ReapCtx<'_>, hash: u64, now: Nanos) -> GroupFire {
             next_deadline_ms = Some(next_deadline_ms.map_or(deadline_ms, |d| d.min(deadline_ms)));
         }
     }
+    let mut death = DeathCharges::default();
     for (addr, len) in expired.into_iter().flatten() {
-        wheel_reap(ctx, hash, addr, len);
+        death = death.plus(wheel_reap(ctx, hash, addr, len));
     }
-    GroupFire::Complete { members, reaped, next_deadline_ms, least_deadline_ms }
+    GroupFire::Complete { members, reaped, next_deadline_ms, least_deadline_ms, death }
 }
 
 /// The wheel's reap: the ADR-0072 D6 death hook and the record's release,
 /// without the death transition — the node's fate is the fire's answer.
 /// MAINTAIN slices never run inside a command, so no bracket can cover it.
-fn wheel_reap(ctx: &mut ReapCtx<'_>, hash: u64, addr: ArenaAddr, len: usize) {
+fn wheel_reap(ctx: &mut ReapCtx<'_>, hash: u64, addr: ArenaAddr, len: usize) -> DeathCharges {
+    let mut death = DeathCharges::default();
     #[cfg(feature = "doc")]
     if ctx.idx.is_active() {
         debug_assert!(!ctx.idx.bracket_open(), "the wheel never ticks inside a bracket");
         let alias =
             AliasCtx { arena: ctx.arena, index: ctx.index, docs: ctx.docs, hasher: ctx.hasher };
-        let _ = ctx.idx.remove_doc_entries(&alias, hash, addr, DeathHook::All, ctx.max_matches);
+        death = ctx.idx.remove_doc_entries(&alias, hash, addr, DeathHook::All, ctx.max_matches);
     }
     let payload = doc::payload_of(ctx.arena, addr, len);
     ctx.index.remove(hash, addr);
     ctx.arena.free(addr, len);
     ctx.docs.release(payload);
+    death
 }
 
-/// A group fire as the schedule's answer, tallied for `StoreStats`.
-fn fire_answer(group: GroupFire, tally: &mut FireTally) -> Fire {
+/// A group fire as the schedule's answer, tallied for `StoreStats`; its
+/// reaps spend `run`, and a spent run makes it the slice's last.
+fn fire_answer(group: GroupFire, tally: &mut FireTally, run: &mut DeathRun) -> Fire {
     match group {
         GroupFire::Over => {
             tally.over += 1;
-            Fire { reaped: 0, next: FireNext::ReleaseOwe, least_deadline_ms: None }
+            let last = run.is_spent();
+            Fire { reaped: 0, next: FireNext::ReleaseOwe, least_deadline_ms: None, last }
         }
-        GroupFire::Complete { members, reaped, next_deadline_ms, least_deadline_ms } => {
+        GroupFire::Complete { members, reaped, next_deadline_ms, least_deadline_ms, death } => {
+            run.spend(death);
             tally.reaped += u64::from(reaped);
             tally.stale += u64::from(members == 0);
             let next = match next_deadline_ms {
                 Some(deadline_ms) => FireNext::Refile { deadline_ms },
                 None => FireNext::Release,
             };
-            Fire { reaped, next, least_deadline_ms }
+            Fire { reaped, next, least_deadline_ms, last: run.is_spent() }
         }
     }
 }

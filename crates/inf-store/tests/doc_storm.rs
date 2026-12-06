@@ -188,7 +188,7 @@ proptest! {
                     }
                 }
                 Op::WheelTick => {
-                    store.expire_tick(now, ExpiryBudget::default());
+                    store.expire_tick(now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
                 }
                 Op::Flush => {
                     store.flush(now, &mut issuer);

@@ -2,7 +2,7 @@
 //! hook spent and the entries it offered its trees, and the one budget a run
 //! of deaths spends, a command's at the OOM gate and a MAINTAIN tick's.
 
-use crate::limits::{WALK_ENTRY_CHARGES, WALK_KEY_BYTES_PER_CHARGE};
+use crate::limits::{DEATH_RUN_CHARGES_MAX, WALK_ENTRY_CHARGES, WALK_KEY_BYTES_PER_CHARGE};
 
 /// The units entries weigh (ADR-0223 A1 rule 1): every entry offered to a
 /// tree, by a walk's insert or a reap's removal, there already or not, found
@@ -45,11 +45,81 @@ pub(crate) struct DeathCharges {
 }
 
 impl DeathCharges {
+    /// Two deaths together: a fire's members.
+    pub(crate) fn plus(self, other: DeathCharges) -> DeathCharges {
+        DeathCharges {
+            charges: self.charges + other.charges,
+            entries: EntryCharges(self.entries.0 + other.entries.0),
+        }
+    }
+
     /// A walk's reap of the record (ADR-0223 A1 rule 1): its 20 units, the
     /// hook's charges and the entries it offered.
     pub(crate) fn reap_units(self) -> u64 {
         let mut record = self.entries;
         record.reap();
         self.charges + record.units()
+    }
+}
+
+/// One run of deaths' budget (ADR-0223 D15): `DEATH_RUN_CHARGES_MAX` charges
+/// of death hooks, one run a command's OOM gate and one a MAINTAIN tick, whose
+/// expiry and eviction share it. The guard is read after each death, so the
+/// death that reaches the budget is the run's last and a run spends under
+/// twice it, an alias group's members apart. Not `Clone`: a second copy would
+/// be a second budget.
+#[derive(Debug)]
+pub struct DeathRun {
+    spent: u64,
+    limit: u64,
+    /// What the run had spent where its current loop began: 0, but under the
+    /// plant that gives each loop a budget of its own.
+    loop_base: u64,
+}
+
+impl DeathRun {
+    /// A run at `limit` charges, the shipped `DEATH_RUN_CHARGES_MAX` or a
+    /// test's lowered one (`Keyspace::death_run`).
+    pub(crate) fn with_limit(limit: u64) -> DeathRun {
+        DeathRun { spent: 0, limit: limit.min(DEATH_RUN_CHARGES_MAX), loop_base: 0 }
+    }
+
+    /// A run at the shipped budget.
+    #[must_use]
+    pub fn new() -> DeathRun {
+        DeathRun::with_limit(DEATH_RUN_CHARGES_MAX)
+    }
+
+    /// A loop of deaths begins: a store's expiry, an eviction pass. Every
+    /// loop of a run shares its one budget.
+    pub(crate) fn begin_loop(&mut self) {
+        // The plant: each loop starts a budget of its own.
+        if cfg!(inf_canary_death_run_a_loop) {
+            self.loop_base = self.spent;
+        }
+    }
+
+    /// One death's charges.
+    pub(crate) fn spend(&mut self, death: DeathCharges) {
+        self.spent = self.spent.saturating_add(death.charges);
+    }
+
+    /// Whether the run has spent its budget: no further death in it.
+    #[must_use]
+    pub fn is_spent(&self) -> bool {
+        // The plant: the budget is never read, so a run's deaths are unbounded.
+        self.spent - self.loop_base >= self.limit && !cfg!(inf_canary_death_run_unbounded)
+    }
+
+    /// The charges its deaths spent.
+    #[must_use]
+    pub fn spent(&self) -> u64 {
+        self.spent
+    }
+}
+
+impl Default for DeathRun {
+    fn default() -> DeathRun {
+        DeathRun::new()
     }
 }

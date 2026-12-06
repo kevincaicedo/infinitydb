@@ -32,12 +32,12 @@ use inf_doc::{CanonicalDoc, DocLimits, HEADER_LEN, JsonParser, Number, ScalarPat
 use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_store::{
-    AttachState, BackfillBudget, BackfillTickStats, COLLISION_KEY_PREFIX, CellStore,
-    EvictionPolicy, ExpireCond, IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar,
-    IndexSpec, IndexState, InternalDeadline, JsonSetOptions, KeyHasher, Keyspace, MaintLimits,
-    NsId, OpError, OrderedCursor, ParkedBy, PathMutation, PkRef, PressureConfig,
-    SCRATCH_RETAIN_ENTRIES, SetExpire, SetOptions, StopCause, StoreConfig, WriteClass,
-    index_key_encode,
+    AttachState, BackfillBudget, BackfillTickStats, COLLISION_KEY_PREFIX, CellStore, EvictBudget,
+    EvictionPolicy, ExpireCond, ExpiryBudget, IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType,
+    IndexScalar, IndexSpec, IndexState, InternalDeadline, JsonSetOptions, KeyHasher, Keyspace,
+    MaintLimits, NsId, OpError, OrderedCursor, ParkedBy, PathMutation, PkRef, PressureConfig,
+    SCRATCH_RETAIN_ENTRIES, SetExpire, SetOptions, StopCause, StoreConfig, TrimAllowance,
+    WheelNodesMax, WriteClass, index_key_encode,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -2907,4 +2907,116 @@ fn step_4_counts_an_over_parked_kept_builder() {
     let red = "a write the Over-parked kept builder cannot hold was admitted";
     assert_eq!(answer, flood(), "{red}, in its bracket");
     assert_eq!(set_all(&mut ks, &[(b"k9", past_b())]), flood(), "{red}, after it");
+}
+
+/// Index `id` on `path` in database `db`, declared over its empty store and
+/// walked by one tick: converged before any write.
+fn declare_converged(ks: &mut Keyspace, db: u32, id: u32, path: &str) {
+    ks.idx_create(IndexSpec {
+        id: IndexId(id),
+        generation: u64::from(id),
+        ns: NsId(db),
+        name: format!("idx-{id}").into_bytes(),
+        program: compile(path.as_bytes()).expect("path compiles").as_bytes().to_vec(),
+        key_type: IndexKeyType::I64,
+        state: IndexState::Declared,
+    })
+    .expect("declare");
+    ks.idx_backfill_tick(NOW, UNITS_ONLY);
+    let phase = ks.idx_phase(NsId(db), IndexId(id)).expect("attached");
+    assert_eq!(phase, AttachState::Converged, "VACUOUS: the index holds every write");
+}
+
+/// `count` documents of 64 numbers in database `db`, each expiring a
+/// millisecond after `NOW`.
+fn put_expiring(ks: &mut Keyspace, db: u32, count: usize) {
+    let elements = (0..64).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    let at = Some(InternalDeadline::At(Nanos(NOW.0 + 1_000_000)));
+    for n in 0..count {
+        let key = format!("e{n}").into_bytes();
+        put_in(ks, db, &key, &format!(r#"{{"v":[{elements}]}}"#));
+        ks.idx_bracket_enter(NsId(db)).expect("the guard is free");
+        let bracket = ks.idx_bracket_begin(NsId(db), &[&key], None).expect("admitted");
+        let applied = ks.db_mut(db as usize).expire(&key, at, ExpireCond::Always, NOW);
+        assert!(applied, "a live key");
+        ks.idx_bracket_commit(NsId(db), bracket);
+        ks.idx_bracket_exit(NsId(db));
+    }
+}
+
+/// One death's charges under `$.v[*]`: a tick's run over one expired
+/// document of [`put_expiring`]'s shape, in a store of its own.
+fn one_death_charges() -> u64 {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    declare_converged(&mut ks, 0, 1, "$.v[*]");
+    put_expiring(&mut ks, 0, 1);
+    let mut run = ks.death_run();
+    let stats = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
+    assert_eq!(stats.reaped + stats.swept, 1, "VACUOUS: the document died");
+    assert!(run.spent() > 64, "VACUOUS: its hook walked its 64 numbers: {}", run.spent());
+    run.spent()
+}
+
+/// Deaths each half a run's budget (ADR-0223 D15): the gate's run stops at
+/// its second, and answers `-OOM`; a MAINTAIN tick's run reaps two, and the
+/// next tick goes on. Both cuts are counted.
+#[test]
+fn a_run_of_deaths_stops_at_its_budget() {
+    let charges = one_death_charges();
+    let mut ks = Keyspace::new(StoreConfig::default());
+    declare_converged(&mut ks, 0, 1, "$.v[*]");
+    put_expiring(&mut ks, 0, 600);
+    ks.death_run_for_test(2 * charges);
+    let pressure = |limit_bytes, policy| PressureConfig { limit_bytes, policy, samples: 5 };
+    ks.set_pressure(pressure(1, EvictionPolicy::AllKeysRandom));
+    let before = ks.db_mut(0).len();
+    assert!(ks.free_for_write(NOW).is_err(), "a gate its run cut answers -OOM");
+    let deaths = before - ks.db_mut(0).len();
+    assert!(deaths <= 2, "{deaths} deaths under a half budget");
+    assert_eq!(deaths, 2, "VACUOUS: the gate evicts until its run is spent");
+    assert_eq!(ks.death_runs_cut(), 1, "idx_death_runs_cut counts the gate's run");
+    ks.set_pressure(pressure(0, EvictionPolicy::NoEviction));
+    let mut run = ks.death_run();
+    let stats = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
+    let deaths = stats.reaped + stats.swept;
+    assert!(deaths <= 2, "{deaths} deaths under a half budget in a tick");
+    assert!(run.spent() < 2 * 2 * charges, "a run spends under twice its budget");
+    ks.death_run_end(run);
+    assert_eq!(ks.death_runs_cut(), 2, "idx_death_runs_cut counts the tick's run");
+    let mut run = ks.death_run();
+    let next = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
+    assert_eq!(next.reaped + next.swept, 2, "the next tick goes on");
+}
+
+/// One run a tick across two databases, the wheel, the sweep and eviction
+/// (ADR-0223 D15): a wheel of four nodes leaves most deadlines to the sweep,
+/// and the tick's eviction gets what its expiry left, nothing.
+#[test]
+fn a_run_of_deaths_is_one_budget_a_tick() {
+    let charges = one_death_charges();
+    let wheel_nodes_max = WheelNodesMax::new(4).expect("under the width bound");
+    let mut ks = Keyspace::new(StoreConfig { wheel_nodes_max, ..StoreConfig::default() });
+    for db in 0..2 {
+        declare_converged(&mut ks, db, db + 1, "$.v[*]");
+        put_expiring(&mut ks, db, 40);
+    }
+    ks.death_run_for_test(2 * charges);
+    let pressure =
+        PressureConfig { limit_bytes: 1, policy: EvictionPolicy::AllKeysRandom, samples: 5 };
+    ks.set_pressure(pressure);
+    let mut run = ks.death_run();
+    ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
+    let evicted =
+        ks.evict_tick(LATER, EvictBudget::default(), &mut TrimAllowance::tick(), &mut run);
+    assert!(run.spent() < 2 * 2 * charges, "a budget a loop: 2 × 2²² exceeded");
+    assert_eq!(evicted.evicted, 0, "the eviction got what the expiry left");
+    ks.death_run_end(run);
+    let mut swept = 0;
+    for _ in 0..200 {
+        let mut run = ks.death_run();
+        swept += ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run).swept;
+        ks.death_run_end(run);
+    }
+    assert!(swept > 0, "VACUOUS: the sweep reaped under a run");
+    assert_eq!(ks.db_mut(1).len() + ks.db_mut(0).len(), 0, "every run went on");
 }

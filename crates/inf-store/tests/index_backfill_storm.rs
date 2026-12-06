@@ -226,7 +226,7 @@ fn storm_step(ks: &mut Keyspace, ns: NsId, rng: &mut Rng, now: &mut Nanos) {
             let _ = ks.db_mut(db).get(&key, *now);
         }
         8 => {
-            ks.expire_tick(*now, ExpiryBudget::default());
+            ks.expire_tick(*now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
         }
         _ => {
             let target = key_of(rng.below(256));
@@ -457,7 +457,7 @@ fn expiry_across_the_walk_converges() {
     let mut ticks = 0u32;
     while !all_cell_ready(&ks) {
         now.0 += 1_000_000;
-        ks.expire_tick(now, ExpiryBudget::default());
+        ks.expire_tick(now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
         ks.idx_backfill_tick(now, slice);
         ticks += 1;
         assert!(ticks < 100_000, "walk starved");
@@ -466,7 +466,7 @@ fn expiry_across_the_walk_converges() {
     // Drain every remaining deadline: the trees empty with the corpus.
     now.0 += 60_000_000;
     for _ in 0..30 {
-        ks.expire_tick(now, ExpiryBudget::default());
+        ks.expire_tick(now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
     }
     for &(id, ..) in INDEXES {
         assert!(
@@ -492,7 +492,12 @@ fn eviction_during_backfill_converges() {
     let slice = BackfillBudget { max_docs: 16, max_steps: 32 };
     let mut ticks = 0u32;
     while !all_cell_ready(&ks) {
-        ks.evict_tick(now, EvictBudget { max_evictions: 8 }, &mut TrimAllowance::tick());
+        ks.evict_tick(
+            now,
+            EvictBudget { max_evictions: 8 },
+            &mut TrimAllowance::tick(),
+            &mut inf_store::DeathRun::new(),
+        );
         ks.idx_backfill_tick(now, slice);
         now.0 += 1_000_000;
         ticks += 1;
@@ -500,7 +505,12 @@ fn eviction_during_backfill_converges() {
     }
     // Continue evicting after convergence (case 12 under Strict).
     for _ in 0..20 {
-        ks.evict_tick(now, EvictBudget { max_evictions: 8 }, &mut TrimAllowance::tick());
+        ks.evict_tick(
+            now,
+            EvictBudget { max_evictions: 8 },
+            &mut TrimAllowance::tick(),
+            &mut inf_store::DeathRun::new(),
+        );
         now.0 += 1_000_000;
     }
     assert_equivalence(&mut ks, ns, now, "under eviction");
