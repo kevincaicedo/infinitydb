@@ -1652,6 +1652,39 @@ fn a_hook_shortage_keeps_the_kept_builder_counted() {
     assert_builder_kept(&mut ks);
 }
 
+/// ADR-0223 D12, D17, D18: the gate's hook sweeps a kept builder, the holder
+/// before it having spent the hook's meter under a lowered removal start. The
+/// sweep is no measure of the builder's own, so it keeps *kept* and its
+/// participating bit, unnoted, and the bracket's own write of a state it
+/// cannot hold, under a lowered B, is refused (`KeptCounted`).
+#[test]
+fn a_hook_sweep_keeps_the_kept_builder_counted() {
+    let mut ks = kept_building_beside_holder();
+    // 1,100 `$.h` matches spend the hook's meter at the holder, before the builder.
+    put_volatile(&mut ks, b"v", &format!(r#"{{"h":{},"x":[9]}}"#, array(1_100, "0")));
+    let lowered = MaintLimits {
+        insert_entries_max: 1_024,
+        removal_entries_max: 1_024,
+        ..MaintLimits::SHIPPED
+    };
+    ks.db_mut(0).maint_limits_for_test(lowered);
+    let idoc = parse(&format!(r#"{{"h":[0],"x":{}}}"#, array(1_100, "1")));
+    let past = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[b"k9"], None).expect("admitted");
+    gate_evicts_volatile(&mut ks);
+    let answer = ks.db_mut(0).json_set(b"k9", &past, Default::default(), NOW).map(|_| ());
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+    let swept = AttachState::Parked(ParkedBy::Stop(StopCause::Sweep));
+    assert_eq!(phase(&ks, 2), swept, "VACUOUS: the hook swept the kept builder");
+    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the holder spent the hook's meter");
+    let red = "a write the kept builder cannot hold admitted after the hook's sweep";
+    assert_eq!(answer, flood(), "{red}");
+    ks.db_mut(0).maint_limits_for_test(MaintLimits::SHIPPED);
+    assert_builder_kept(&mut ks);
+}
+
 /// ADR-0223 D18: the gate's hook vetoes a holder for its death scratch's
 /// shortage, no measure of its own, so the holder stays kept: a later write
 /// of a state it cannot hold, under a lowered B, is refused (`KeptCounted`).
