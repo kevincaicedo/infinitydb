@@ -525,13 +525,16 @@ impl CellStore {
     /// (ADR-0139 D4). Zero-index stores pay one cached branch. Returns what
     /// the hook spent (ADR-0223 D15), 0 under no index.
     pub(crate) fn free_record(&mut self, hash: u64, addr: ArenaAddr, len: usize) -> DeathCharges {
-        let mut death = DeathCharges::default();
         #[cfg(feature = "doc")]
-        if self.idx.is_active() {
+        let death = if self.idx.is_active() {
             let CellStore { arena, idx, .. } = self;
             let hook = idx.death_hook_wanted(hash, record_at(arena, addr).key());
-            death = self.run_death_hook(hook, hash, addr);
-        }
+            self.run_death_hook(hook, hash, addr)
+        } else {
+            DeathCharges::default()
+        };
+        #[cfg(not(feature = "doc"))]
+        let death = DeathCharges::default();
         self.release_record(hash, addr, len);
         death
     }
@@ -549,13 +552,16 @@ impl CellStore {
         addr: ArenaAddr,
         len: usize,
     ) -> DeathCharges {
-        let mut death = DeathCharges::default();
         #[cfg(feature = "doc")]
-        if self.idx.is_active() {
+        let death = if self.idx.is_active() {
             let CellStore { arena, idx, .. } = self;
             let hook = idx.note_uncovered_death(hash, record_at(arena, addr).key());
-            death = self.run_death_hook(hook, hash, addr);
-        }
+            self.run_death_hook(hook, hash, addr)
+        } else {
+            DeathCharges::default()
+        };
+        #[cfg(not(feature = "doc"))]
+        let death = DeathCharges::default();
         self.release_record(hash, addr, len);
         death
     }
@@ -953,14 +959,17 @@ fn fire_group(ctx: &mut ReapCtx<'_>, hash: u64, now: Nanos) -> GroupFire {
 /// without the death transition — the node's fate is the fire's answer.
 /// MAINTAIN slices never run inside a command, so no bracket can cover it.
 fn wheel_reap(ctx: &mut ReapCtx<'_>, hash: u64, addr: ArenaAddr, len: usize) -> DeathCharges {
-    let mut death = DeathCharges::default();
     #[cfg(feature = "doc")]
-    if ctx.idx.is_active() {
+    let death = if ctx.idx.is_active() {
         debug_assert!(!ctx.idx.bracket_open(), "the wheel never ticks inside a bracket");
         let alias =
             AliasCtx { arena: ctx.arena, index: ctx.index, docs: ctx.docs, hasher: ctx.hasher };
-        death = ctx.idx.remove_doc_entries(&alias, hash, addr, DeathHook::All, ctx.max_matches);
-    }
+        ctx.idx.remove_doc_entries(&alias, hash, addr, DeathHook::All, ctx.max_matches)
+    } else {
+        DeathCharges::default()
+    };
+    #[cfg(not(feature = "doc"))]
+    let death = DeathCharges::default();
     let payload = doc::payload_of(ctx.arena, addr, len);
     ctx.index.remove(hash, addr);
     ctx.arena.free(addr, len);
