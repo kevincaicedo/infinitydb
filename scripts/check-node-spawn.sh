@@ -69,13 +69,14 @@
 #     next `*/`;
 #   - rule 5 reads the bodies the `struct` keyword opens in the module's own
 #     file, char and string literals emptied by the same per-line count, a
-#     brace inside a header's generics or brackets read as a const block, an
-#     array length read whole from its `;` to its `]`,
-#     and takes every `pub` inside a body for a field's visibility: not a
-#     `union`, a visibility a macro writes, a struct of the module declared
-#     in another file, nor a `pub const` or `pub static` that holds a path;
-#     a later line of a multi-line string inside a body is read as code, so
-#     a `}` there closes the body and hides the fields after it.
+#     brace inside a header's generics or brackets read as a const block and
+#     an array length read whole from its `;` to its `]`, and takes every
+#     `pub` inside a body for a field's visibility: not a `union`, a
+#     visibility a macro writes, a struct of the module declared in another
+#     file, nor a `pub const` or `pub static` that holds a path; a `}` the
+#     count reads as code closes the body and hides the fields after it: one
+#     on a later line of a multi-line string inside a body, or one after a
+#     quote inside a one-line raw string (`r#"a"}"#`).
 # The same count reads some text as code, a false red a marker answers: a
 # quoted value inside a raw string, a comment after a `'"'` char literal, and
 # the rest of a nested block comment after its first `*/`. Rule 5 has three
