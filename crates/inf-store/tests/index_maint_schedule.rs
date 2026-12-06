@@ -1469,6 +1469,8 @@ impl Judge {
     /// `JSON.SET k $` whose OOM gate, inside its bracket, evicts every
     /// volatile key it reaches, `k` too: the command answers `-OOM` and
     /// writes nothing, so only the hooks move a state (ADR-0223 D9, D17).
+    /// `k` is made volatile first, so its own death at its gate is drawn
+    /// wherever it holds a value.
     fn gate(
         &mut self,
         ks: &mut Keyspace,
@@ -1476,6 +1478,9 @@ impl Judge {
         (store, key): (usize, u8),
         engaged: &mut Engaged,
     ) -> TestCaseResult {
+        if self.docs[store].contains_key(&key) {
+            self.expire(ks, before, (store, key), false, engaged)?;
+        }
         let key_b = key_bytes(key);
         ks.idx_bracket_enter(ns(store)).expect("the guard is free");
         let Ok(bracket) = ks.idx_bracket_begin(ns(store), &[&key_b], None) else {
@@ -1615,7 +1620,10 @@ impl Judge {
     /// A run of deaths at a budget of one charge: every death that charges
     /// spends it, so a run makes one at least and no second that charges
     /// (ADR-0223 D15). An eviction pass is one loop; an expiry tick one a
-    /// store, on the one budget. What the run left dies after it.
+    /// store, on the one budget. What the run left dies after it. Two
+    /// documents of the first store a holder measures are made volatile
+    /// first, so a run that charges is cut with a victim left; never alias
+    /// members, which `AliasOver` alone gives a deadline.
     fn run(
         &mut self,
         ks: &mut Keyspace,
@@ -1623,6 +1631,15 @@ impl Judge {
         per_store: bool,
         engaged: &mut Engaged,
     ) -> TestCaseResult {
+        let held = (0..STORES).find(|&store| !self.paths(before, store, is_holder).is_empty());
+        if let Some(store) = held {
+            let docs = self.docs[store].range(..KEYS);
+            let docs = docs.filter(|(_, value)| matches!(value, Value::Doc { .. }));
+            let keys: Vec<u8> = docs.map(|(&key, _)| key).take(2).collect();
+            for key in keys {
+                self.expire(ks, before, (store, key), false, engaged)?;
+            }
+        }
         let victims = self.victims();
         let charges = |&(store, key): &(usize, u8)| {
             let measured = self.paths(before, store, |p| is_holder(p) || is_building(p));
@@ -2337,14 +2354,17 @@ fn a_schedule_keeps_every_index_state_judged() {
         ("died_sets", engaged.died_sets),
         ("voids", engaged.voids),
         ("gate_deaths", engaged.gate_deaths),
-        ("gate_own_key", engaged.gate_own_key),
         ("deaths", engaged.deaths),
-        ("runs_cut", engaged.runs_cut),
         ("gate_first_key", engaged.gate_first_key),
         ("alias_overs", engaged.alias_overs),
     ];
     for (name, count) in floors {
         assert!(count > 0, "VACUOUS: {name} never reached ({engaged:?})");
+    }
+    // A run's cut and a gate's own key: each move makes its keys volatile, so each
+    // is drawn often, not once.
+    for (name, count) in [("gate_own_key", engaged.gate_own_key), ("runs_cut", engaged.runs_cut)] {
+        assert!(count >= 50, "VACUOUS: {name} reached {count} times, under 50 ({engaged:?})");
     }
 }
 
