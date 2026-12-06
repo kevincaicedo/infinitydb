@@ -2393,7 +2393,6 @@ fn a_schedule_keeps_every_index_state_judged() {
         ("two_keys", engaged.two_keys),
         ("shares_summed", engaged.shares_summed),
         ("move_under_build", engaged.move_under_build),
-        ("move_kept_rows", engaged.move_kept_rows),
         ("expires", engaged.expires),
         ("persists", engaged.persists),
         ("pruned", engaged.pruned),
@@ -2410,11 +2409,12 @@ fn a_schedule_keeps_every_index_state_judged() {
         assert!(count > 0, "VACUOUS: {name} never reached ({engaged:?})");
     }
     // A run's cut, a gate's own key and its survival: each drawn often, not
-    // once.
+    // once; a move that leaves a builder kept, under fewer draws.
     let floors = [
         ("gate_own_key", engaged.gate_own_key, 50),
         ("gate_own_survives", engaged.gate_own_survives, 50),
         ("runs_cut", engaged.runs_cut, 50),
+        ("move_kept_rows", engaged.move_kept_rows, 10),
     ];
     for (name, count, floor) in floors {
         println!("floor {name}: {count} (at least {floor})");
