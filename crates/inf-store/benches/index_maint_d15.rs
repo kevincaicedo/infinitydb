@@ -1,5 +1,5 @@
-//! ADR-0223 D15's measurement (DRR M4.5-S55-park F1; STOP rule 6): what a
-//! pruned write pays for its maintenance, under T the skip.
+//! ADR-0223 D15's measurement, its instrument named before it measures: what
+//! a pruned write pays for its maintenance, under T the skip.
 //!
 //! - Estimator and scope: the median ns an op over `ROUNDS` rounds of
 //!   `OPS` ops (one warm-up round dropped), at the gate's shape: four
@@ -12,10 +12,10 @@
 //! - Liveness, with its planted red: `idx_prune_counted` reads 0 over the
 //!   1 KiB row and 4 × the ops over the same row at 2 × T / 4 a document,
 //!   else `VACUOUS`; under `inf_canary_prune_uncounted` the second reads 0.
-//! - The decision is the base's: the tree before S1 builds this file and runs
-//!   it in the same session, run for run; Δ above the base's Δ by more than
-//!   the A/A spread rejects. The base leg drops `liveness` (no count exists
-//!   there) and keeps every other line.
+//! - The decision is the base's: the tree before ADR-0223's meter builds this
+//!   file and runs it in the same session, run for run; Δ above the base's Δ
+//!   by more than the A/A spread rejects. The base leg drops `liveness` (no
+//!   count exists there) and keeps every other line.
 //!
 //! Run: `taskset -c 4 cargo bench -p inf-store --features doc --bench index_maint_d15`.
 
