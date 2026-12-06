@@ -400,12 +400,15 @@ const BUCKETS: usize = 1 << BUCKET_BITS;
 /// Longest command name in the registry (verified in `build_table`).
 const MAX_NAME_LEN: usize = 16;
 /// Multiply-mix constants found offline over the registry's hash words: a
-/// name's bucket is `(w0·M1 ^ w1·M2) >> (64 − BUCKET_BITS)`, and the const
-/// builder below proves the pair collision-free at compile time, so a new
-/// command that collides fails the build. Then re-search the pair over odd
-/// constants from a seeded generator, so the search repeats; when a search
-/// is exhausted, raise `BUCKET_BITS` (ADR-0042 D7), which doubles the table
-/// (`BUCKETS` entries of one `Bucket` each) and keeps one probe per lookup.
+/// name's bucket is `hash_words(pack_folded(name))`, that is `(w0 ·
+/// HASH_MULTIPLIER_LO ^ w1 · HASH_MULTIPLIER_HI) >> (64 − BUCKET_BITS)` over
+/// `fold_for_hash`'s two words `[w0, w1]`, and the const builder below
+/// proves the pair collision-free at compile time, so a new command that
+/// collides fails the build. Then search odd constant pairs until the
+/// builder accepts one; the tree keeps no search tool, and any accepted pair
+/// serves. When no pair is found, raise `BUCKET_BITS` (ADR-0042 D7), which
+/// doubles the table (`BUCKETS` entries of one `Bucket` each) and keeps one
+/// probe per lookup.
 const HASH_MULTIPLIER_LO: u64 = 0x4C19_0974_F5FB_1CA9;
 const HASH_MULTIPLIER_HI: u64 = 0x0AD3_0175_CBB3_C0C5;
 /// The hash's case fold: bit 5 cleared in every byte (`a-z` → `A-Z`), so
