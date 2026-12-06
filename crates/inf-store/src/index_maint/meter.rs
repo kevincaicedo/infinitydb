@@ -12,10 +12,7 @@ use super::{BRACKET_ENTRY_CAP, IdxMaintRefusal, StopCause};
 use crate::index_key::{
     IndexKeyBuf, IndexKeySink, IndexKeyType, IndexScalar, KeySkip, index_key_encode,
 };
-use crate::limits::{
-    BRACKET_KEY_BYTES_MAX, PRUNE_COUNT_BYTES_MAX, WALK_ENTRY_CHARGES, WALK_KEY_BYTES_PER_CHARGE,
-    WALK_TICK_CHARGES_MAX,
-};
+use crate::limits::{BRACKET_KEY_BYTES_MAX, PRUNE_COUNT_BYTES_MAX, WALK_TICK_CHARGES_MAX};
 
 /// What one store's maintenance measures under: B, the insert half's meter,
 /// the bracket's two caps (ADR-0223 D15, D5) and a walk's units a tick (its
@@ -243,35 +240,6 @@ impl StateMeter {
         if cfg!(inf_canary_commit_uncounts_building) {
             *self = StateMeter::insert_unchanged();
         }
-    }
-}
-
-/// The units a walk's entries weigh (ADR-0223 A1 rule 1): every entry offered
-/// to a tree, there already or not, equal to the one before it or not, and
-/// every record a walk reaps.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct EntryCharges(u64);
-
-impl EntryCharges {
-    /// One entry of `key_bytes` encoded bytes offered to a tree: the weight's
-    /// one function.
-    pub(crate) fn offer(&mut self, key_bytes: usize) {
-        // The plant: an entry weighs nothing, so a tick spends on charges alone.
-        if cfg!(inf_canary_walk_entry_unweighed) {
-            return;
-        }
-        // Widening: an encoded key is at most `ORDERED_KEY_MAX` bytes.
-        self.0 += WALK_ENTRY_CHARGES + (key_bytes as u64).div_ceil(WALK_KEY_BYTES_PER_CHARGE);
-    }
-
-    /// One record reaped.
-    pub(crate) fn reap(&mut self) {
-        self.0 += WALK_ENTRY_CHARGES;
-    }
-
-    /// The units, all told.
-    pub(crate) fn units(self) -> u64 {
-        self.0
     }
 }
 

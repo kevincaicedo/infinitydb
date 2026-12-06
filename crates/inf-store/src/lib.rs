@@ -14,6 +14,7 @@
 
 mod address_space;
 mod catalog;
+mod death;
 mod demote;
 mod doc;
 mod evict;

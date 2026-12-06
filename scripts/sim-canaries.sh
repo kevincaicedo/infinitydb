@@ -2147,6 +2147,9 @@ ordered_rows=(
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
   # behind the QUIT run.
   "inf_canary_quit_keeps_queue m0-capacity post-quit-ran --close-leg deferred-quit"
+  # A reap weighs every entry its hook offers a tree, found or not (ADR-0223 A1 rule 1).
+  # Planted, only an entry the tree held weighs, and a tick reaps past its budget.
+  "inf_canary_reap_entry_found_only crate-test inf-store test:index_maint_meter a_reap_weighs_the_entries_it_offers 45 expired such reaped in one tick"
   # A slice reads its walking index's state after each unit, so a walk its own reap's hook
   # parked never wraps (ADR-0223 A1 rule 3). Planted, the read is skipped, the slice wraps
   # and the tick ends a walk whose token is dead.

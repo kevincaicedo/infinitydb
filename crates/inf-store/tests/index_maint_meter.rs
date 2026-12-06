@@ -2414,25 +2414,59 @@ fn put_docs(ks: &mut Keyspace, prefix: &str, count: usize, elements: &str) {
 }
 
 /// Three documents each past a tick's units (200 entries of 21 units, a
-/// budget of 4,096): a tick walks one, and spends under its budget and one
-/// unit's (ADR-0223 A1 rule 1).
+/// budget of 4,096), and a fourth expired: a tick walks one or reaps one,
+/// whose hook offers the building index its 200 entries, and spends under its
+/// budget and one unit's (ADR-0223 A1 rule 1).
 #[test]
 fn a_tick_spends_its_units_and_one_more() {
     let mut ks = Keyspace::new(StoreConfig::default());
     let elements = (0..200).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
-    put_docs(&mut ks, "d", 3, &elements);
+    put_docs(&mut ks, "d", 4, &elements);
+    expire_soon(&mut ks, b"d3");
     declare(&mut ks, 1, "$.v[*]");
     ks.db_mut(0)
         .maint_limits_for_test(MaintLimits { walk_tick_units: 4_096, ..MaintLimits::SHIPPED });
-    for tick in 0..3 {
-        let stats = ks.idx_backfill_tick(NOW, UNITS_ONLY);
+    let mut reaped = 0;
+    for tick in 0..4 {
+        let stats = ks.idx_backfill_tick(LATER, UNITS_ONLY);
         let red = "a tick spent past its budget and one unit";
-        assert_eq!(stats.docs_scanned, 1, "tick {tick}: {red}");
-        // A document is 200 entries of 21 units and its ≈ 200 charges.
+        assert_eq!(stats.docs_scanned + stats.reaped, 1, "tick {tick}: {red}: {stats:?}");
+        // A unit is 200 entries of 21 units and its ≈ 200 charges.
         assert!(stats.cut && stats.charges < 4_096 + 4_500, "tick {tick}: {red}: {stats:?}");
+        reaped += stats.reaped;
     }
-    assert!(walk_out(&mut ks, UNITS_ONLY, NOW, 2) <= 1, "the groups after the last document");
-    assert_eq!(ks.idx_backfill_info().walk_ticks_cut, 3, "idx_walk_ticks_cut counts the three");
+    assert_eq!(reaped, 1, "VACUOUS: the expired document is reaped in its own tick");
+    assert!(walk_out(&mut ks, UNITS_ONLY, LATER, 2) <= 1, "the groups after the last unit");
+    assert_eq!(ks.idx_backfill_info().walk_ticks_cut, 4, "idx_walk_ticks_cut counts the four");
+}
+
+/// 64 documents of 4,096 numbers, index 2 converged over them, every one
+/// expired before index 1's walk: each reap's hook removes index 2's entries
+/// and offers index 1 its own, none in its tree. Every entry offered weighs,
+/// found or not (ADR-0223 A1 rule 1), so a tick of 2²² reaps at most 24
+/// (2²² / (4,096 × 2 × 22)); weighing the found alone, 45.
+#[test]
+fn a_reap_weighs_the_entries_it_offers() {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    let elements = (0..4_096).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    put_docs(&mut ks, "d", 64, &elements);
+    declare(&mut ks, 2, "$.v[*]");
+    for _ in 0..4 {
+        ks.idx_backfill_tick(NOW, UNITS_ONLY);
+    }
+    assert_eq!(phase(&ks, 2), AttachState::Converged, "VACUOUS: index 2 holds the documents");
+    for n in 0..64 {
+        expire_soon(&mut ks, format!("d{n}").as_bytes());
+    }
+    declare(&mut ks, 1, "$.v[*]");
+    let removes = ks.idx_counters(NS, IndexId(2)).expect("attached").maint_removes;
+    let stats = ks.idx_backfill_tick(LATER, UNITS_ONLY);
+    let reaped = stats.reaped;
+    assert!(reaped <= 24, "{reaped} expired such reaped in one tick: {stats:?}");
+    assert!(stats.cut && reaped >= 1, "VACUOUS: the units ended a tick of reaps: {stats:?}");
+    let removed = ks.idx_counters(NS, IndexId(2)).expect("attached").maint_removes - removes;
+    assert!(removed >= 4_096, "VACUOUS: the reaps found index 2's entries: {removed}");
+    assert_eq!(stats.entries_inserted, 0, "VACUOUS: index 1's tree holds none of them");
 }
 
 /// 64 documents of 4,096 numbers under `$.v[*]`: each entry offered weighs

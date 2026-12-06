@@ -40,7 +40,7 @@ impl CellStore {
                 let view = record_at(&self.arena, addr);
                 if view.is_expired(now) {
                     let (hash, len) = (self.hash_key(view.key()), view.encoded_len());
-                    self.free_record(hash, addr, len);
+                    let _ = self.free_record(hash, addr, len);
                     self.note_reap_lazy();
                 } else {
                     emit(view.key());
@@ -137,7 +137,7 @@ impl CellStore {
                 let view = record_at(&self.arena, addr);
                 if view.is_expired(now) {
                     let (hash, len) = (self.hash_key(view.key()), view.encoded_len());
-                    self.free_record(hash, addr, len);
+                    let _ = self.free_record(hash, addr, len);
                     self.note_reap_lazy();
                     continue;
                 }

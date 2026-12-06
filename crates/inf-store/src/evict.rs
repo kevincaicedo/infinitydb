@@ -362,13 +362,13 @@ pub(crate) fn evict_one(store: &mut CellStore, samples: u32, now: Nanos) -> Evic
         store.age_record(addr);
     }
     for (hash, addr, len) in expired {
-        store.reap_expired_at(hash, addr, len);
+        let _ = store.reap_expired_at(hash, addr, len);
         stats.freed_bytes += len as u64;
     }
     if let Some((_, addr, hash, len)) = best {
         let hash = hash
             .unwrap_or_else(|| store.hash_key(crate::store::record_at(&store.arena, addr).key()));
-        store.evict_record(hash, addr, len);
+        let _ = store.evict_record(hash, addr, len);
         stats.evicted = 1;
         stats.freed_bytes += len as u64;
     }

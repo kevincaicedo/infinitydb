@@ -16,9 +16,10 @@ use crate::index_alias::{AliasView, AliasWalk, alias_view};
 use crate::index_maint::attach::{
     AttachTable, Half, HookSet, Measured, Owed, StopCause, WalkToken,
 };
+use crate::death::{DeathCharges, EntryCharges};
 use crate::index_maint::meter::{
-    EntryCharges, EvalStop, MaintLimits, PhaseSums, Skips, StateMeter, TapeBytes, count_keys,
-    count_owed, eval_keys,
+    EvalStop, MaintLimits, PhaseSums, Skips, StateMeter, TapeBytes, count_keys, count_owed,
+    eval_keys,
 };
 use crate::index_maint::verdict::{Role, Site, Verdict, verdict};
 use crate::limits::IDX_ALIAS_GROUP_MAX;
@@ -128,7 +129,8 @@ impl CellIndexes {
     /// its alias group holds. A removal half, the holders then the building
     /// index: the dying state on one meter at the ceiling, each member on one
     /// of its own. Infallible — what it cannot decide stops. `dying` is still
-    /// slotted, and is excluded from the group by address.
+    /// slotted, and is excluded from the group by address. Returns what the
+    /// hook spent: its meters' charges and the entries it offered.
     pub(crate) fn remove_doc_entries(
         &mut self,
         ctx: &AliasCtx<'_>,
@@ -136,31 +138,32 @@ impl CellIndexes {
         dying: inf_alloc::ArenaAddr,
         hook: DeathHook,
         max_matches: u32,
-    ) {
+    ) -> DeathCharges {
         let set = match hook {
-            DeathHook::Covered => return,
+            DeathHook::Covered => return DeathCharges::default(),
             DeathHook::All => HookSet::All,
             // The plant: a void prune's hook runs for every index, and the
             // diff then removes entries the hook removed.
             DeathHook::Masked(_) if cfg!(inf_canary_void_hook_all) => HookSet::All,
             DeathHook::Masked(mask) => HookSet::Masked(mask),
         };
-        let Some(root) = ctx.doc_root(dying) else { return };
+        let Some(root) = ctx.doc_root(dying) else { return DeathCharges::default() };
         let (walk, tally) =
             alias_view(ctx.index, hash, |a| a == dying, |a| ctx.inspect(a, hash, |_| false));
         self.store_counters.note_walk(tally.groups);
         let AliasWalk::Complete(view) = walk else {
             self.store_counters.alias_walk_over += 1;
             self.hook_over();
-            return;
+            return DeathCharges::default();
         };
         if !view.is_empty() {
             self.store_counters.alias_groups += 1;
         }
-        self.hook_measure(ctx, (hash, root), &view, set, max_matches);
+        let spent = self.hook_measure(ctx, (hash, root), &view, set, max_matches);
         // Every path that filled the death buffers ends here; the returns
         // above precede the first fill.
         self.scratch.release_death();
+        spent
     }
 
     /// A hook's `Over` (ADR-0223 D9): nothing can be decided on it, so every
@@ -200,13 +203,14 @@ impl CellIndexes {
         view: &AliasView,
         set: HookSet,
         max_matches: u32,
-    ) {
+    ) -> DeathCharges {
         let (limits, caps) = (EvalLimits { max_matches }, self.limits);
         let noted = self.scratch.noted_mask();
         let build = self.scratch.build.map(|b| usize::from(b.ord));
         let CellIndexes { table, scratch, store_counters, replay, .. } = self;
         let mut plan = table.plan(Half::Hook(set));
         let mut meters = HookMeters::new(&caps);
+        let mut offered = EntryCharges::default();
         let mut spent = false;
         // The cause the hook stopped the open bracket's builder with.
         let mut builder = None;
@@ -230,7 +234,7 @@ impl CellIndexes {
                     mark_held_by_members(ctx, view, &mut index, scratch, (&mut meters, &limits))
                 });
             let Err(stop) = measured else {
-                remove_unheld_death_entries(&mut index, scratch, view);
+                remove_unheld_death_entries(&mut index, scratch, view, &mut offered);
                 continue;
             };
             let cause = match verdict(Site::Hook, role, stop, 1) {
@@ -258,6 +262,7 @@ impl CellIndexes {
         if let (Some(ord), Some(cause)) = (build, builder) {
             self.hook_parks_builder(1 << ord, cause);
         }
+        DeathCharges { charges: meters.charged(), entries: offered }
     }
 }
 
@@ -277,6 +282,12 @@ impl HookMeters {
     /// The `at`th member's meter. A view holds at most
     /// `IDX_ALIAS_GROUP_MAX` members, past which it is `Over`. The plant: a
     /// member's walk is charged to the dying state's meter.
+    /// The charges of the dying state's meter and its members' (ADR-0223 D15:
+    /// a run of deaths reads them together).
+    fn charged(&self) -> u64 {
+        self.members.iter().fold(self.dying.charged(), |sum, m| sum + m.charged())
+    }
+
     fn member(&mut self, at: usize) -> &mut StateMeter {
         debug_assert!(at < IDX_ALIAS_GROUP_MAX, "a complete view holds at most its cap");
         if at < IDX_ALIAS_GROUP_MAX && !cfg!(inf_canary_alias_members_share_walk) {
@@ -439,10 +450,23 @@ fn mark_held_by_members(
     Ok(())
 }
 
-fn remove_unheld_death_entries(index: &mut Measured<'_>, scratch: &MaintScratch, view: &AliasView) {
+/// The dying entries no member holds out of the tree. Every entry the
+/// evaluation yielded is offered and weighed, found or not, held or a
+/// duplicate (ADR-0223 A1 rule 1).
+fn remove_unheld_death_entries(
+    index: &mut Measured<'_>,
+    scratch: &MaintScratch,
+    view: &AliasView,
+    offered: &mut EntryCharges,
+) {
     let key_of = |e: &ScratchEntry| e.key_in(&scratch.death_bytes);
     let entries = &scratch.death_entries;
+    // The plant: only an entry the tree held weighs.
+    let weighed = !cfg!(inf_canary_reap_entry_found_only);
     for (i, e) in entries.iter().enumerate() {
+        if weighed {
+            offered.offer(key_of(e).len());
+        }
         // The ref is one hash for the whole document, so dedup is
         // byte equality on the sorted run: keep a run's last, as the
         // bracket's diff does.
@@ -455,6 +479,9 @@ fn remove_unheld_death_entries(index: &mut Measured<'_>, scratch: &MaintScratch,
         }
         let found = index.tree_mut().remove(key_of(e), view);
         index.counters().maint_removes += 1;
+        if found && !weighed {
+            offered.offer(key_of(e).len());
+        }
         if index.strict() {
             debug_assert!(found, "Strict: a converged death removal finds its entry");
         }

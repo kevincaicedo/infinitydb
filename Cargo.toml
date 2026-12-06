@@ -414,6 +414,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_queued_is_live)',
     'cfg(inf_canary_quit_keeps_queue)',
     'cfg(inf_canary_ready_ignores_queued)',
+    'cfg(inf_canary_reap_entry_found_only)',
     'cfg(inf_canary_reaped_walk_ends)',
     'cfg(inf_canary_rearm_after_eof)',
     'cfg(inf_canary_rebalance_skipped)',

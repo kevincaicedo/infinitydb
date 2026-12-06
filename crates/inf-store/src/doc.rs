@@ -653,7 +653,7 @@ impl CellStore {
             // overwrite is a delete, and a new key never takes a lineage.
             SetExpire::BeforeOrigin => {
                 if let Some((addr, len)) = existing {
-                    self.free_record(self.hash_key(key), addr, len);
+                    let _ = self.free_record(self.hash_key(key), addr, len);
                 }
                 return Ok(JsonSetOutcome::Removed);
             }

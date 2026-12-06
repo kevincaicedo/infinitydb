@@ -28,7 +28,7 @@ use inf_log::NsId;
 
 use crate::catalog::IndexPair;
 #[cfg(feature = "doc")]
-use crate::index_maint::{AttachState, EntryCharges, StoreTurn, WalkBegin, WalkEnd, WalkToken};
+use crate::index_maint::{AttachState, StoreTurn, WalkBegin, WalkEnd, WalkToken};
 use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexState};
 use crate::keyspace::Keyspace;
 #[cfg(feature = "doc")]
@@ -390,14 +390,12 @@ impl CellStore {
         let view = record_at(&self.arena, addr);
         let (hash, len) = (self.hash_key(view.key()), view.encoded_len());
         if view.is_expired(now) {
-            self.free_record(hash, addr, len);
+            let death = self.free_record(hash, addr, len);
             self.note_reap_lazy();
             out.reaped += 1;
-            // A record reaped weighs one unit (ADR-0223 A1 rule 1); its hook's
-            // charges and entries are not yet in the tick's units.
-            let mut reaped = EntryCharges::default();
-            reaped.reap();
-            left.spend(reaped.units(), out);
+            // A record reaped weighs its 20 units, its hook's charges and the
+            // entries the hook offered its trees (ADR-0223 A1 rule 1).
+            left.spend(death.reap_units(), out);
             return MemberEnd::Reaped;
         }
         if view.type_tag() != TypeTag::JsonDoc {

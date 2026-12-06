@@ -34,6 +34,7 @@ use crate::index_alias::{AliasWalk, Candidate, alias_view};
 #[cfg(feature = "doc")]
 use crate::index_maint::{AliasCtx, DeathHook, IdxAdmit};
 use crate::instance::{InstanceIssuer, InstanceStamp};
+use crate::death::DeathCharges;
 use crate::limits::{EXPIRY_SWEEP_CHUNK_SLOTS, IDX_ALIAS_GROUP_MAX};
 use crate::schedule::{ExpirySchedule, Fire, PassEnd, Removal, Survivors, Transition};
 use crate::wheel::{FireNext, Placement};
@@ -288,7 +289,7 @@ impl CellStore {
             let hash = self.hash_key(record.key());
             if record.is_expired(now) {
                 let len = record.encoded_len();
-                self.free_record_uncovered(hash, addr, len);
+                let _ = self.free_record_uncovered(hash, addr, len);
                 self.stats.expired_active += 1;
                 self.stats.expired_swept += 1;
                 out.swept += 1;
@@ -452,16 +453,23 @@ impl CellStore {
 
     /// Reaps a record the eviction sweep found already expired. An
     /// eviction entry point: never bracket-covered (ADR-0139 D4).
-    pub(crate) fn reap_expired_at(&mut self, hash: u64, addr: ArenaAddr, len: usize) {
-        self.free_record_uncovered(hash, addr, len);
+    pub(crate) fn reap_expired_at(
+        &mut self,
+        hash: u64,
+        addr: ArenaAddr,
+        len: usize,
+    ) -> DeathCharges {
+        let death = self.free_record_uncovered(hash, addr, len);
         self.note_reap_lazy();
+        death
     }
 
     /// Removes an eviction victim (counted separately from expirations).
     /// An eviction entry point: never bracket-covered (ADR-0139 D4).
-    pub(crate) fn evict_record(&mut self, hash: u64, addr: ArenaAddr, len: usize) {
-        self.free_record_uncovered(hash, addr, len);
+    pub(crate) fn evict_record(&mut self, hash: u64, addr: ArenaAddr, len: usize) -> DeathCharges {
+        let death = self.free_record_uncovered(hash, addr, len);
         self.stats.evicted_keys += 1;
+        death
     }
 
     // ---- the death choke point ----
@@ -475,15 +483,18 @@ impl CellStore {
     /// are removed here — the last moment its values are readable —
     /// unless this death is bracket-covered: a write-set key, by **full
     /// key**, dying inside its own command with no index pruned
-    /// (ADR-0139 D4). Zero-index stores pay one cached branch.
-    pub(crate) fn free_record(&mut self, hash: u64, addr: ArenaAddr, len: usize) {
+    /// (ADR-0139 D4). Zero-index stores pay one cached branch. Returns what
+    /// the hook spent (ADR-0223 D15), 0 under no index.
+    pub(crate) fn free_record(&mut self, hash: u64, addr: ArenaAddr, len: usize) -> DeathCharges {
+        let mut death = DeathCharges::default();
         #[cfg(feature = "doc")]
         if self.idx.is_active() {
             let CellStore { arena, idx, .. } = self;
             let hook = idx.death_hook_wanted(hash, record_at(arena, addr).key());
-            self.run_death_hook(hook, hash, addr);
+            death = self.run_death_hook(hook, hash, addr);
         }
         self.release_record(hash, addr, len);
+        death
     }
 
     /// [`free_record`](Self::free_record) for the eviction entry points
@@ -493,26 +504,33 @@ impl CellStore {
     /// hook always runs, and an open bracket forgets what `old` claimed
     /// for the victim (ADR-0139 D4). There is no coverage question to
     /// ask, so this path never consults the prune mask for it.
-    pub(crate) fn free_record_uncovered(&mut self, hash: u64, addr: ArenaAddr, len: usize) {
+    pub(crate) fn free_record_uncovered(
+        &mut self,
+        hash: u64,
+        addr: ArenaAddr,
+        len: usize,
+    ) -> DeathCharges {
+        let mut death = DeathCharges::default();
         #[cfg(feature = "doc")]
         if self.idx.is_active() {
             let CellStore { arena, idx, .. } = self;
             let hook = idx.note_uncovered_death(hash, record_at(arena, addr).key());
-            self.run_death_hook(hook, hash, addr);
+            death = self.run_death_hook(hook, hash, addr);
         }
         self.release_record(hash, addr, len);
+        death
     }
 
     #[cfg(feature = "doc")]
-    fn run_death_hook(&mut self, hook: DeathHook, hash: u64, addr: ArenaAddr) {
+    fn run_death_hook(&mut self, hook: DeathHook, hash: u64, addr: ArenaAddr) -> DeathCharges {
         if hook == DeathHook::Covered {
-            return;
+            return DeathCharges::default();
         }
         let max_matches = self.cfg.doc_max_path_matches;
         let hasher = self.cfg.hasher;
         let CellStore { arena, index, docs, idx, .. } = self;
         let ctx = AliasCtx { arena, index, docs, hasher };
-        idx.remove_doc_entries(&ctx, hash, addr, hook, max_matches);
+        idx.remove_doc_entries(&ctx, hash, addr, hook, max_matches)
     }
 
     /// The death transition (ADR-0008 A1 rule 2): the record leaves the
@@ -601,7 +619,8 @@ impl CellStore {
         let view = record_at(arena, addr);
         let len = view.encoded_len();
         if view.is_expired(now) {
-            self.free_record(hash, addr, len);
+            // A lookup's reap has no run of deaths (ADR-0223 D15's third deviation).
+            let _ = self.free_record(hash, addr, len);
             self.note_reap_lazy();
             return Lookup::Reaped(addr);
         }
@@ -770,7 +789,8 @@ impl CellStore {
             return;
         }
         let hook = idx.overwrite_hook_wanted(hash, view.key());
-        self.run_death_hook(hook, hash, old);
+        // A command's own overwrite: its key's bound is D15's, no run's.
+        let _ = self.run_death_hook(hook, hash, old);
     }
 
     #[cfg(not(feature = "doc"))]
@@ -898,7 +918,7 @@ fn wheel_reap(ctx: &mut ReapCtx<'_>, hash: u64, addr: ArenaAddr, len: usize) {
         debug_assert!(!ctx.idx.bracket_open(), "the wheel never ticks inside a bracket");
         let alias =
             AliasCtx { arena: ctx.arena, index: ctx.index, docs: ctx.docs, hasher: ctx.hasher };
-        ctx.idx.remove_doc_entries(&alias, hash, addr, DeathHook::All, ctx.max_matches);
+        let _ = ctx.idx.remove_doc_entries(&alias, hash, addr, DeathHook::All, ctx.max_matches);
     }
     let payload = doc::payload_of(ctx.arena, addr, len);
     ctx.index.remove(hash, addr);

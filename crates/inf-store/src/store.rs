@@ -857,7 +857,7 @@ impl CellStore {
                             continue;
                         } else if view.is_expired(now) {
                             let len = view.encoded_len();
-                            self.free_record(hashes[i], addr, len);
+                            let _ = self.free_record(hashes[i], addr, len);
                             self.note_reap_lazy();
                             mark_stale(&mut redo, &candidates, i, addr);
                             self.stats.keyspace_misses += 1;
@@ -1051,7 +1051,7 @@ impl CellStore {
             // record could ever serve it, so the overwrite is a delete.
             SetExpire::BeforeOrigin => {
                 if let Some((addr, len)) = existing {
-                    self.free_record(self.hash_key(key), addr, len);
+                    let _ = self.free_record(self.hash_key(key), addr, len);
                 }
                 return Ok(SetOutcome::Applied { old: old_value });
             }
@@ -1066,7 +1066,7 @@ impl CellStore {
     pub fn del(&mut self, key: &[u8], now: Nanos) -> bool {
         match self.resolve(key, now) {
             Some((addr, len)) => {
-                self.free_record(self.hash_key(key), addr, len);
+                let _ = self.free_record(self.hash_key(key), addr, len);
                 true
             }
             None => false,
@@ -1083,7 +1083,7 @@ impl CellStore {
             return None;
         }
         let value = view.value().to_vec();
-        self.free_record(self.hash_key(key), addr, len);
+        let _ = self.free_record(self.hash_key(key), addr, len);
         Some(value)
     }
 
@@ -1638,7 +1638,7 @@ impl CellStore {
             None => None,
             Some(InternalDeadline::At(at)) if ms_of(at) > now.0 / 1_000_000 => Some(ms_of(at)),
             Some(InternalDeadline::At(_) | InternalDeadline::BeforeOrigin) => {
-                self.free_record(self.hash_key(key), addr, len);
+                let _ = self.free_record(self.hash_key(key), addr, len);
                 return true;
             }
         };
@@ -1684,7 +1684,7 @@ impl CellStore {
                 return Some(view.key().to_vec());
             }
             let (hash, len) = (self.hash_key(view.key()), view.encoded_len());
-            self.free_record(hash, addr, len);
+            let _ = self.free_record(hash, addr, len);
             self.note_reap_lazy();
         }
     }
