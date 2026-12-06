@@ -1359,7 +1359,8 @@ fn two_shares_stay_inside_the_cap() {
 fn three_keys_stage_the_build_on_one_running_sum() {
     let mut ks = capped_beside_holder(500);
     let json = format!(r#"{{"h":[0],"x":{}}}"#, array(100, "1"));
-    let docs: Vec<(&[u8], String)> = [&KEY[..], b"k1", b"k2"].map(|k| (k, json.clone())).into();
+    let keys: [&[u8]; 3] = [KEY, b"k1", b"k2"];
+    let docs: Vec<(&[u8], String)> = keys.map(|k| (k, json.clone())).into();
     assert_eq!(set_all(&mut ks, &docs), Ok(()), "a key refused under the cap");
     let walks = matches!(phase(&ks, 2), AttachState::Building(_));
     assert!(walks, "the build parked under the cap");
