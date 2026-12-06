@@ -87,6 +87,12 @@ pub struct ProcessGuard {
 /// Bytes of the kept log printed on failure.
 const LOG_TAIL_BYTES: usize = 16 * 1024;
 
+/// The hang bound on a harness connection's reads and on a node's readiness
+/// wait: it ends a hang and decides no verdict (ADR-0200 D7). A four-cell
+/// node beside a loaded box can answer past 5 s, so the bound is the
+/// readiness wait's 30 s.
+const HANG_BOUND: Duration = Duration::from_secs(30);
+
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
         // Whether the process ended on its own before the test did — a
@@ -209,7 +215,7 @@ fn connect_external(addr: &str) -> TcpStream {
             Err(e) => panic!("INF_COMPAT_ORACLE_ADDR={addr} never answered: {e}"),
         }
     };
-    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    stream.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
     stream
 }
 
@@ -273,7 +279,7 @@ fn spawn_redis() -> (ProcessGuard, TcpStream) {
             Err(e) => panic!("redis-server never came up on {port}: {e}"),
         }
     };
-    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    stream.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
     (guard, stream)
 }
 
@@ -405,7 +411,7 @@ pub fn infinityd_at(
 ) -> Result<(ProcessGuard, TcpStream), String> {
     let mut guard = spawn_infinityd_at(bin, cells, port, scratch_base);
     let dir = guard.scratch.clone().expect("spawned node has a scratch dir");
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + HANG_BOUND;
     let stream = loop {
         if let Ok(Some(status)) = guard.process.try_wait() {
             let log = std::fs::read_to_string(dir.join("infinityd.log")).unwrap_or_default();
@@ -418,7 +424,7 @@ pub fn infinityd_at(
             panic!("infinityd never answered PING on {port}; log tail:\n{log}");
         }
         if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
-            s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+            s.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
             if s.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
                 let mut buf = Vec::new();
                 // A reset or EOF here is a foreign socket on the port or a
