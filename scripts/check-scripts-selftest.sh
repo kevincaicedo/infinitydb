@@ -17,10 +17,14 @@
 # The cases live in group functions, `group_<name>() {`, one a gate's
 # section or a part of one, each building every fixture it reads: the driver
 # in scripts/selftest-lib.sh runs every group in a process and a work
-# directory of its own, several at once, and folds their counts (`--group
-# <name>` runs one). A group's body is not indented: its heredocs and
-# multi-line strings are fixture bytes. INF_SELFTEST_CASE_LOG=<an empty
-# directory> writes one record a case (the lib's header says what it holds).
+# directory of its own, at most CARGO_BUILD_JOBS (default 4) at once, and
+# folds their counts. `--group <name>` runs one group, `--list-groups` prints
+# the groups' names and `--lint` runs the fixture lint alone. CARGO_BUILD_JOBS
+# is a positive integer with no leading zero: the self-test exits 2 on cargo's
+# `default` and on a negative count, which cargo accepts for build.jobs. A
+# group's body is not indented: its heredocs and multi-line strings are
+# fixture bytes. INF_SELFTEST_CASE_LOG=<an empty directory> writes one record
+# a case (the lib's header says what it holds).
 # A group the driver runs for more than 20 s is cut, each part building its
 # own fixtures: the longest group is the line's floor. The OK line names the
 # longest group with its seconds on every run, which is where a cut shows.
@@ -408,6 +412,8 @@ f=$(drv_fixture failing 'group_one() {' 'expect green "one passes" true' '}' \
     'group_two() {' 'expect green "a planted failing case" false' '}')
 expect_red_because "driver: one failing case is red, naming it" \
     "expected green, got exit 1 — a planted failing case" drv_run "$f"
+expect_red_because "driver: a group with a failing case is named, with its re-run command" \
+    "SELFTEST DRIVER: group two red: 1 failed case(s); re-run: $f --group two\$" drv_run "$f"
 f=$(drv_fixture unbuilt 'fx_build_empty() { mkdir -p "$work/empty/crates"; }' \
     'group_one() {' 'fx_build_empty' 'expect red "one reads its own" test -e "$work/empty/nothing"' '}' \
     'group_two() {' 'expect red "two reads another'"'"'s" test -e "$work/empty/nothing"' '}')
@@ -2197,8 +2203,11 @@ while IFS="$(printf '\t')" read -r class path rings regs; do
         n=0
         while [ "$n" -lt "$rings" ]; do
             printf '    let _ = UringDriver::new(config);\n'
-            # ADR-0209 D5: an inf-runtime test file checks each ring engaged.
+            # ADR-0209 D5: an inf-runtime test target's file, tests/*.rs or
+            # tests/<name>/main.rs, checks each ring engaged.
             case $path in
+            crates/inf-runtime/tests/*/*/*) ;;
+            crates/inf-runtime/tests/*/main.rs) printf '    uring_env::assert_engaged(&caps);\n' ;;
             crates/inf-runtime/tests/*/*) ;;
             crates/inf-runtime/tests/*.rs) printf '    uring_env::assert_engaged(&caps);\n' ;;
             esac
@@ -2389,6 +2398,13 @@ expect green "node-spawn: a marker on its line or the line above sanctions its h
 expect_output "node-spawn: a marked site is listed with its reason" \
     "allowed: $P:2: a fixture stand-in named for the engine" ns "$NS_ROOT"
 ns_reset
+# awk reads an operand `name=value` as an assignment and never opens it: the
+# markers pass reads each path as `./path`, so this marker is read and listed.
+ns_put 'a=b.rs' \
+    <<<'pub const B: &str = env!("CARGO_BIN_EXE_infinityd"); // node-spawn-allow: an awk operand'
+expect_output "node-spawn: a marker in a file named name=value is read and listed" \
+    "allowed: a=b.rs:1: an awk operand" ns "$NS_ROOT"
+ns_reset
 ns_put bins/infinityd/tests/support/other.rs <"$NS_ROOT/bins/infinityd/tests/support/node.rs"
 expect_red_because "node-spawn: the module's own tokens in another file are red" \
     "other.rs:3: rule 1," ns "$NS_ROOT"
@@ -2513,6 +2529,13 @@ NSE=crates/inf-runtime/tests/file_ops.rs
 printf 'fn census(config: u32) {\n    let _ = UringDriver::new(config);\n}\n' >"$NS_ROOT/$NSE"
 expect_red_because "node-spawn: an inf-runtime test ring with no engagement call is red" \
     "ring census: $NSE builds 1 ring(s) and checks 0 engaged; call uring_env::assert_engaged(" \
+    ns "$NS_ROOT"
+ns_reset
+# Cargo's other test-target form, tests/<name>/main.rs, is checked the same.
+printf 'fn census(config: u32) {\n    let _ = UringDriver::new(config);\n}\n' |
+    ns_put crates/inf-runtime/tests/multi/main.rs
+expect_red_because "node-spawn: an inf-runtime tests/<name>/main.rs ring with no engagement call is red" \
+    "ring census: crates/inf-runtime/tests/multi/main.rs builds 1 ring(s) and checks 0 engaged" \
     ns "$NS_ROOT"
 ns_reset
 printf 'fn census(config: u32) {\n    let _ = UringDriver::new(config);\n    // uring_env::assert_engaged(&caps);\n}\n' \
@@ -10233,13 +10256,13 @@ FUZZ=./scripts/check-fuzz-targets.sh
 # assignment shape (an inline `$(…)` in the echo drops its status) at the
 # commit the matrix job checks out, each fuzz call names the row's target and
 # seeds in its own command, its step the row's directory, each cargo-deny call
-# the row's manifest; the nightly, the full smoke and PR CI's cargo-deny each read their
-# mode; PR CI's one-target smoke, `resp_parse`, is the one literal (D3), and
-# its step runs no cargo-deny; and the justfile runs cargo-deny only in
-# `deny`, each call over `--matrix deny`'s row. A list kept by hand beside the
-# census would pass every other gate. Stdlib python, a line-and-indent reader
-# of these files' layout that fails closed, as legs_cover: it judges a call
-# written unquoted on one line of a step (jobs at two columns, steps at
+# the row's manifest; the nightly, the full smoke and PR CI's cargo-deny each
+# read their mode; PR CI's one-target smoke, `resp_parse`, is the one literal
+# (D3), and its step runs no cargo-deny; and the justfile runs cargo-deny only
+# in `deny`, each call over `--matrix deny`'s row. A list kept by hand beside
+# the census would pass every other gate. Stdlib python, a line-and-indent
+# reader of these files' layout that fails closed, as legs_cover: it judges a
+# call written unquoted on one line of a step (jobs at two columns, steps at
 # `      - `) or of a recipe, and any other spelling of a fuzz run or of
 # cargo-deny (the reader's first comment lists them), in any case or quoting,
 # folded or continued across lines, is red: a call it cannot place. It
@@ -10725,6 +10748,18 @@ cm_plant seeds-echo "$CM_NIGHTLY" ' ${{ matrix.seeds }} -- -max_total_time=19800
     ' -- -max_total_time=19800; echo ${{ matrix.seeds }}'
 cm_red "a fuzz run whose seeds sit in another command" \
     "infinity-fuzz-nightly.yml fuzz-hour: a fuzz run that does not name its row's"
+# A block's lines are cut at line ends, but a line continued at a trailing
+# backslash is joined to the next, as a shell runs them.
+CM_CALL='cargo +nightly fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }}'
+CM_REST='${{ matrix.seeds }} -- -max_total_time=19800'
+cm_plant seeds-next-line "$CM_NIGHTLY" "        run: $CM_CALL $CM_REST" \
+    $'        run: |\n'"          $CM_CALL"$'\n'"          $CM_REST"
+cm_red "a fuzz run whose seeds sit on the next line of its block" \
+    "infinity-fuzz-nightly.yml fuzz-hour: a fuzz run that does not name its row's"
+cm_plant seeds-continued "$CM_NIGHTLY" "        run: $CM_CALL $CM_REST" \
+    $'        run: |\n'"          $CM_CALL \\"$'\n'"            $CM_REST"
+expect green "census-matrices: a fuzz run continued at a backslash names its next line's seeds" \
+    census_matrices "$CM_ROOT"
 cm_plant inline "$CM_NIGHTLY" $'          matrix=$(./scripts/check-fuzz-targets.sh --matrix nightly)\n          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"' \
     '          echo "matrix=$(./scripts/check-fuzz-targets.sh --matrix nightly)" >> "$GITHUB_OUTPUT"'
 cm_red "the census step's inline form" "\`targets\`'s census step is not one"

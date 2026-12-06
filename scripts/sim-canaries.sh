@@ -2170,6 +2170,10 @@ ordered_rows=(
   "inf_canary_ser_yield_early crate-test inf-doc lib sliced_steps_equal_the_whole_run_at_every_budget_pair a yield wrote nothing"
   # A step that yields under a bounded entry is not the value's end. Planted, it is taken for it.
   "inf_canary_ser_yield_is_ok crate-test inf-doc lib the_bounded_mapping_agrees_with_the_frozen_walker_at_every_limit the bounded verdict differs"
+  # A slab admits below its capacity now (ADR-0171 A1). Planted, it admits at it: with a slot
+  # left the free chain is empty and `reserve` answers `Full` as before, so only a slab whose
+  # every slot retired reads it, `Full` where `Exhausted`.
+  "inf_canary_slab_admits_at_cap crate-test inf-foundation lib retire_shrinks_the_capacity_to_exhausted_and_reports_it SlabReserved::Exhausted"
   # A Pending first poll takes its class's spare as its task's slot, so no id names the spare
   # (ADR-0177 D2). Planted, the task takes the spare's handle but the spare stays set, and the
   # next first poll writes over the suspended task, at its address.

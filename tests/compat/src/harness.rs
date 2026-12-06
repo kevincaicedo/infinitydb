@@ -87,11 +87,11 @@ pub struct ProcessGuard {
 /// Bytes of the kept log printed on failure.
 const LOG_TAIL_BYTES: usize = 16 * 1024;
 
-/// The hang bound on a harness connection's reads and on a node's readiness
-/// wait: it ends a hang and decides no verdict (ADR-0200 D7). A four-cell
-/// node beside a loaded box can answer past 5 s, so the bound is the
-/// readiness wait's 30 s.
-const HANG_BOUND: Duration = Duration::from_secs(30);
+/// The hang bound on a harness connection's reads, on a compat test's reads
+/// of a node and on a node's readiness wait: it ends a hang and decides no
+/// verdict (ADR-0200 D7). A four-cell node beside a loaded box can answer
+/// past 5 s, so the bound is the readiness wait's 30 s.
+pub const HANG_BOUND: Duration = Duration::from_secs(30);
 
 impl Drop for ProcessGuard {
     fn drop(&mut self) {

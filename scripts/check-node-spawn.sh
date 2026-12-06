@@ -62,11 +62,12 @@
 #     to the includer's directory, and a #[path] inside an inline module is
 #     resolved against the file's directory, not the module's: either is a
 #     scope error naming a path rustc does not read, or another file read;
-#   - the blanker's quote count: after a `'"'` char literal, or a raw string
-#     that ends in a backslash (`r"\"`), a `//` inside a later string on the
-#     line cuts the rest of the line, a token included; a later line of a
-#     multi-line string literal that holds `/*` blanks every line up to the
-#     next `*/`;
+#   - the blanker's quote count: after a `'"'` char literal, a raw string
+#     that ends in a backslash (`r"\"`) or a raw string holding one inner
+#     quote (`r#"a"b"#`), a `//` inside a later string on the line cuts the
+#     rest of the line, a token included; on a later line of a multi-line
+#     string literal, a `//` cuts the rest of that line and a `/*` blanks
+#     every line up to the next `*/`;
 #   - rule 5 reads the bodies the `struct` keyword opens in the module's own
 #     file, char and string literals emptied by the same per-line count, a
 #     brace inside a header's generics or brackets read as a const block and
@@ -102,11 +103,13 @@
 # outside the lock: its pages are counted against that test's bound when it
 # lands. `--census` prints the rows (class, file, rings, registrations) and
 # exits; the test rows are the list of ring holders outside the lock.
-# Each crates/inf-runtime/tests/*.rs file that builds a ring checks every ring
-# it builds engaged the mode its environment selects (ADR-0209 D5): the same
-# comment-blanked text names `uring_env::assert_engaged(` at least as often
-# as a constructor, else the file is red, naming the call. The count reads
-# that qualified spelling alone, so a call imported by `use` reads as missing.
+# Each inf-runtime test target's file that builds a ring, in either of
+# cargo's forms (crates/inf-runtime/tests/*.rs, tests/<name>/main.rs), checks
+# every ring it builds engaged the mode its environment selects (ADR-0209 D5):
+# the same comment-blanked text names `uring_env::assert_engaged(` at least as
+# often as a constructor, else the file is red, naming the call. The count
+# reads that qualified spelling alone, so a call imported by `use` reads as
+# missing.
 #
 # Portable bash 3.2 and POSIX awk (ADR-0106 D18): the CI matrix includes
 # macOS. INF_CHECK_ROOT names another checkout (the self-test's fixtures).
@@ -540,10 +543,11 @@ END {
                 " the table; add the row " f "|<test, bench or node>|" rings[f] "|" regs[f]
         }
     }
-    # ADR-0209 D5: every ring an inf-runtime test file builds is checked
-    # engaged, by the qualified call alone.
+    # ADR-0209 D5: every ring the file of an inf-runtime test target builds
+    # is checked engaged, by the qualified call alone.
     for (f in rings) {
-        if (rings[f] == 0 || f !~ "^crates/inf-runtime/tests/[^/]*[.]rs$") { continue }
+        if (rings[f] == 0 ||
+            f !~ "^crates/inf-runtime/tests/([^/]*[.]rs|[^/]*/main[.]rs)$") { continue }
         test_rings += rings[f]
         checked += (engaged[f] < rings[f]) ? engaged[f] : rings[f]
         if (engaged[f] < rings[f]) {

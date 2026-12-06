@@ -1618,7 +1618,7 @@ impl<File: SegmentFile> GroupCommit<File> {
             }
             self.written_up_to = Some(front.end);
             self.written_bytes = front.end_bytes;
-            self.queued.pop_front();
+            let _written = self.queued.pop_front(); // read above; `Written` holds no lease
         }
         WrittenFrame { lease, submitted_at, barrier }
     }
@@ -1703,7 +1703,7 @@ impl<File: SegmentFile> GroupCommit<File> {
             self.durable_up_to = Some(front.covers_up_to);
             self.durable_bytes = front.covers_bytes;
             let (reason, folded) = (front.reason, FsyncTicket(front.ticket));
-            self.pending.pop_front();
+            let _synced = self.pending.pop_front(); // read above; `done` dropped its handle
             self.class_folded(LedgerClass::of(reason));
             if reason == SyncReason::ExtentSeal {
                 self.fold_extent(folded);
