@@ -37,8 +37,14 @@
 //!   others converged: median ns a document and the counts a document
 //!   (ADR-0223 D15's skip: 0 at n × b ≤ T, 63 at 64 × 2 KiB; else `VACUOUS`).
 //! - `walk_utf8_250` — A1's weight (ADR-0223 A1 rule 1): a walk over documents of
-//!   4,096 strings of 250 B sharing a 234 B prefix, median ns a unit, beside
-//!   `walk_s05_corpus`, S05's documents, its control. Rejected at ≥ 31 ns.
+//!   4,096 strings of 250 B sharing a 234 B prefix, median ns a charge (a tick's
+//!   ns over its `charges`), run twice by the same binary, beside
+//!   `walk_s05_corpus`, S05's documents, its control. `row=walk_weight` prints
+//!   VOID when the two runs differ by more than 5 %, VACUOUS unless each
+//!   document offered its 4,096 entries (all fresh in this walk), REJECT when
+//!   the median less the two runs' difference is ≥ 31 ns, else PASS. Its planted
+//!   red: under `inf_canary_walk_entry_unweighed` an entry weighs nothing, and
+//!   the row reads ≥ 5 × its ns a charge.
 //!
 //! Run: `taskset -c 4 cargo bench -p inf-store --bench index_maint`; the
 //! argument `turn` runs the turn rows alone, `walk` the walk rows.
@@ -227,15 +233,26 @@ fn write_docs(ks: &mut Keyspace, ns: NsId, doc: &[u8], docs: usize) {
     }
 }
 
-/// Ticks until index `id` converges: the ns, the units and the walk's counts.
-fn timed_walk(ks: &mut Keyspace, ns: NsId, id: u32) -> (f64, u64, u64) {
+/// What a walk to its convergence spent.
+struct Walked {
+    elapsed_ns: f64,
+    charges: u64,
+    counted: u64,
+    inserted: u64,
+}
+
+/// Ticks until index `id` converges.
+fn timed_walk(ks: &mut Keyspace, ns: NsId, id: u32) -> Walked {
     let counted = ks.idx_counters_total().prune_counted;
-    let (mut units, started) = (0, Instant::now());
+    let (mut charges, mut inserted, started) = (0, 0, Instant::now());
     while ks.idx_phase(ns, IndexId(id)) != Some(AttachState::Converged) {
-        units += black_box(ks.idx_backfill_tick(Nanos(1_000_000_000), WALK_BUDGET)).charges;
+        let tick = black_box(ks.idx_backfill_tick(Nanos(1_000_000_000), WALK_BUDGET));
+        charges += tick.charges;
+        inserted += tick.entries_inserted;
     }
-    let elapsed = started.elapsed().as_nanos() as f64;
-    (elapsed, units, ks.idx_counters_total().prune_counted - counted)
+    let elapsed_ns = started.elapsed().as_nanos() as f64;
+    let counted = ks.idx_counters_total().prune_counted - counted;
+    Walked { elapsed_ns, charges, counted, inserted }
 }
 
 /// The walk of index `indexes` over `WALK_DOCS` documents of at most `bytes`,
@@ -251,10 +268,10 @@ fn sweep_walk(label: &str, indexes: u32, bytes: usize) -> (f64, u64) {
         }
         write_docs(&mut ks, ns, &doc, WALK_DOCS);
         declare_queued(&mut ks, ns, indexes, &format!("$.f{}", indexes - 1), IndexKeyType::I64);
-        let (elapsed, _, counted) = timed_walk(&mut ks, ns, indexes);
-        counts = counted / WALK_DOCS as u64;
+        let walked = timed_walk(&mut ks, ns, indexes);
+        counts = walked.counted / WALK_DOCS as u64;
         if round != 0 {
-            rounds.push(elapsed / WALK_DOCS as f64);
+            rounds.push(walked.elapsed_ns / WALK_DOCS as f64);
         }
     }
     report_samples(label, &rounds);
@@ -265,31 +282,47 @@ fn sweep_walk(label: &str, indexes: u32, bytes: usize) -> (f64, u64) {
 }
 
 /// The walk of one index on `path` over `docs` copies of `json`: median ns a
-/// unit (ADR-0223 A1 rule 1).
-fn sweep_walk_units(
+/// charge, a tick's ns over its `charges` (ADR-0223 A1 rule 1), and the
+/// entries each document inserted.
+fn sweep_walk_charges(
     label: &str,
     json: &str,
     path: &str,
     key_type: IndexKeyType,
     docs: usize,
-) -> f64 {
+) -> (f64, u64) {
     let (ns, doc) = (NsId(0), parse(json));
     let mut rounds = Vec::with_capacity(WALK_ROUNDS);
-    let mut units = 0;
+    let (mut charges, mut inserted) = (0, 0);
     for round in 0..=WALK_ROUNDS {
         let mut ks = Keyspace::new(StoreConfig::default());
         write_docs(&mut ks, ns, &doc, docs);
         declare_queued(&mut ks, ns, 1, path, key_type);
-        let (elapsed, spent, _) = timed_walk(&mut ks, ns, 1);
-        units = spent;
+        let walked = timed_walk(&mut ks, ns, 1);
+        (charges, inserted) = (walked.charges, walked.inserted / docs as u64);
         if round != 0 {
-            rounds.push(elapsed / spent.max(1) as f64);
+            rounds.push(walked.elapsed_ns / walked.charges.max(1) as f64);
         }
     }
     report_samples(label, &rounds);
-    let ns_unit = median(rounds);
-    println!("row={label} docs={docs} units={units} ns_per_unit={ns_unit:.2}");
-    ns_unit
+    let ns_charge = median(rounds);
+    let shape = format!("docs={docs} charges={charges} inserted_per_doc={inserted}");
+    println!("row={label} {shape} ns_per_charge={ns_charge:.2}");
+    (ns_charge, inserted)
+}
+
+/// F9's verdict on A1's weight: the utf8 row and its same-binary repeat.
+fn weight_verdict(utf8: f64, repeat: f64, inserted_per_doc: u64) -> &'static str {
+    const REJECT_AT_NS: f64 = 31.0;
+    const AA_SPREAD_MAX: f64 = 0.05;
+    let spread = (utf8 - repeat).abs();
+    if spread > AA_SPREAD_MAX * utf8.min(repeat) {
+        return "VOID";
+    }
+    if inserted_per_doc != 4_096 {
+        return "VACUOUS";
+    }
+    if utf8 - spread >= REJECT_AT_NS { "REJECT" } else { "PASS" }
 }
 
 fn walk_rows() {
@@ -301,22 +334,21 @@ fn walk_rows() {
     println!("row=walk_skip counted={four}/{small}/{large} want=0/0/63 {}", verdict(live));
     let prefix = "p".repeat(234);
     let strings: Vec<String> = (0..4_096).map(|n| format!(r#""{prefix}{n:016}""#)).collect();
-    let utf8 = sweep_walk_units(
-        "walk_utf8_250",
-        &format!(r#"{{"s":[{}]}}"#, strings.join(",")),
-        "$.s[*]",
-        IndexKeyType::Utf8,
-        16,
-    );
-    let control = sweep_walk_units(
+    let utf8_doc = format!(r#"{{"s":[{}]}}"#, strings.join(","));
+    let utf8_row = |label| sweep_walk_charges(label, &utf8_doc, "$.s[*]", IndexKeyType::Utf8, 16);
+    let (utf8, inserted) = utf8_row("walk_utf8_250");
+    let (repeat, _) = utf8_row("walk_utf8_250_repeat");
+    let (control, _) = sweep_walk_charges(
         "walk_s05_corpus",
         r#"{"price":1234.5,"pad":"xxxxxxxxxxxxxxxx"}"#,
         "$.price",
         IndexKeyType::F64,
         20_000,
     );
+    let verdict = weight_verdict(utf8, repeat, inserted);
     println!(
-        "row=walk_weight utf8_ns_per_unit={utf8:.2} s05_ns_per_unit={control:.2} reject_at=31"
+        "row=walk_weight utf8_ns_per_charge={utf8:.2} repeat_ns_per_charge={repeat:.2} \
+         inserted_per_doc={inserted} s05_ns_per_charge={control:.2} reject_at=31 {verdict}"
     );
 }
 
