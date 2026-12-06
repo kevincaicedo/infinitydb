@@ -903,9 +903,10 @@ fn no_attach_defects(node: &Node, cells: u16, context: &str, report: &mut Backfi
     for cell in 0..usize::from(cells) {
         let defects = node.plane(cell).keyspace().idx_counters_total().attach_defects;
         if defects != 0 {
-            report
-                .violations
-                .push(format!("{context}: cell {cell} counted {defects} index state defects"));
+            report.violations.push(format!(
+                "{context}: cell {cell} counted {defects} index state defects, \
+                 attach-defects:{defects}"
+            ));
         }
     }
 }

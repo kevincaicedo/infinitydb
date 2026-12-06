@@ -256,6 +256,13 @@ impl AttachTable {
         trees: &CellTrees,
     ) {
         debug_assert!(self.find(id).is_none(), "attach install is once per id (ADR-0223 D1)");
+        // The plant, read in a release build alone: the install of index 1,
+        // the first id a catalog issues, makes one call its edge does not
+        // leave, so its cell's count and `INFO` line read 1 where every edge
+        // was legal.
+        if cfg!(inf_canary_attach_defect_once) && id == IndexId(1) {
+            self.defect("the planted call at index 1's install");
+        }
         let marks = self.marks.get_or_insert_with(|| Rc::new(StoreMarks::new(trees)));
         let tree = IndexTree::new(key_type, issuer.mint());
         self.entries.push(AttachedIndex {

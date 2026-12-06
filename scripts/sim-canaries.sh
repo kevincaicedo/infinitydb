@@ -1270,6 +1270,11 @@ ordered_rows=(
   # (ADR-0223 D15). Planted, the walking index is measured alone, and the second build converges:
   # the schedule's store then holds a document its converged indexes cannot hold together.
   "inf_canary_alias_members_share_walk crate-test inf-store test:index_maint_meter an_alias_member_measures_on_its_own_meter an alias member's diff walk shared the key's meter"
+  # A call on an index state its edge does not leave asserts in a debug build and is counted in a
+  # release one, which the simulator is: every cell's count and cell 0's `INFO` line read 0.
+  # Planted, each attach table's first install makes one such call: both read 1.
+  "inf_canary_attach_defect_once m45-backfill attach-defects:1"
+  "inf_canary_attach_defect_once m45-backfill idx_attach_defects:1"
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_later_index_that_passes_the_ceiling_parks_its_own_build the walking index measured alone"
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_meter a_later_index_that_passes_the_entry_cap_parks_its_own_build the walking index measured alone"
   "inf_canary_backfill_one_index crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged passes its converged indexes together"

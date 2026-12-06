@@ -207,12 +207,22 @@ const COUNTERS: [&str; 4] = [
 ];
 
 /// `INFO stats` from the RESP2 client: [`COUNTERS`], each `None` if absent.
+/// Its `idx_attach_defects`, cell 0's count of calls on an index state their
+/// edge does not leave, reads 0: a release build counts what a debug build
+/// asserts, and this is where a client sees it.
 fn info(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillReport) -> [Option<u64>; 4] {
     let reply = wire.call(node, report, 0, &[b"INFO", b"stats"]).unwrap_or_default();
     let text = String::from_utf8_lossy(&reply);
-    COUNTERS.map(|name| {
+    let read = |name: &str| -> Option<u64> {
         text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':')?.parse().ok())
-    })
+    };
+    let defects = read("idx_attach_defects");
+    if defects != Some(0) {
+        let defects = defects.map_or_else(|| "nothing".to_owned(), |count| count.to_string());
+        let line = format!("admit wire leg: cell 0's INFO idx_attach_defects:{defects}");
+        report.violations.push(line);
+    }
+    COUNTERS.map(read)
 }
 
 /// The leg, after the trim leg on the final life (it leaves cell 0's index
