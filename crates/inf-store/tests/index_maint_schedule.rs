@@ -1094,8 +1094,15 @@ impl Judge {
             prop_assert!(unmoved(before, &after), "a `RENAME` of nothing moved a state");
             return Ok(());
         };
-        let builder = self.builder(before, store).map(|ix| ix.id);
-        let walks_on = builder.is_some() && !noted && matches!(value, Value::Doc { .. });
+        let build = self.builder(before, store);
+        let builder = build.map(|ix| ix.id);
+        // O1, ADR-0223 D15 as accepted: a move measures nothing, so under a
+        // never-kept build the moved document is held to the caps alone. A
+        // kept builder's moved state was admitted at B with the kept counted.
+        // ADR-0223's successor counts the move and deletes this rule; R45's red
+        // row, `a_move_under_a_build_keeps_the_served_index`, turns green then.
+        let never_kept = build.filter(|ix| !ix.kept).is_some();
+        let walks_on = never_kept && !noted && matches!(value, Value::Doc { .. });
         engaged.move_under_build += u64::from(walks_on);
         let unmeasured = self.unmeasured[store].contains(&source) || walks_on;
         self.store_doc(store, source, None);
