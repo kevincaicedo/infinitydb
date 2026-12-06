@@ -2197,8 +2197,11 @@ while IFS="$(printf '\t')" read -r class path rings regs; do
         n=0
         while [ "$n" -lt "$rings" ]; do
             printf '    let _ = UringDriver::new(config);\n'
-            # ADR-0209 D5: an inf-runtime test file checks each ring engaged.
+            # ADR-0209 D5: an inf-runtime test target's file, tests/*.rs or
+            # tests/<name>/main.rs, checks each ring engaged.
             case $path in
+            crates/inf-runtime/tests/*/*/*) ;;
+            crates/inf-runtime/tests/*/main.rs) printf '    uring_env::assert_engaged(&caps);\n' ;;
             crates/inf-runtime/tests/*/*) ;;
             crates/inf-runtime/tests/*.rs) printf '    uring_env::assert_engaged(&caps);\n' ;;
             esac
@@ -2520,6 +2523,13 @@ NSE=crates/inf-runtime/tests/file_ops.rs
 printf 'fn census(config: u32) {\n    let _ = UringDriver::new(config);\n}\n' >"$NS_ROOT/$NSE"
 expect_red_because "node-spawn: an inf-runtime test ring with no engagement call is red" \
     "ring census: $NSE builds 1 ring(s) and checks 0 engaged; call uring_env::assert_engaged(" \
+    ns "$NS_ROOT"
+ns_reset
+# Cargo's other test-target form, tests/<name>/main.rs, is checked the same.
+printf 'fn census(config: u32) {\n    let _ = UringDriver::new(config);\n}\n' |
+    ns_put crates/inf-runtime/tests/multi/main.rs
+expect_red_because "node-spawn: an inf-runtime tests/<name>/main.rs ring with no engagement call is red" \
+    "ring census: crates/inf-runtime/tests/multi/main.rs builds 1 ring(s) and checks 0 engaged" \
     ns "$NS_ROOT"
 ns_reset
 printf 'fn census(config: u32) {\n    let _ = UringDriver::new(config);\n    // uring_env::assert_engaged(&caps);\n}\n' \
