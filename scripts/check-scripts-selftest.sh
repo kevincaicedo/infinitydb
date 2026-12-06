@@ -380,6 +380,14 @@ expect_output "driver: --group runs one group and prints its count line" "group 
     drv_run "$f" --group two
 expect_red_because "driver: --group refuses a name no definition line holds" "no group 'three'" \
     drv_run "$f" --group three
+# Each form takes its own arguments and no more: a trailing one is refused.
+expect_red_because "driver: --list-groups refuses a trailing argument" "usage: $f" \
+    drv_run "$f" --list-groups two
+expect_red_because "driver: --lint refuses a trailing argument" "usage: $f" drv_run "$f" --lint two
+expect_red_because "driver: --group refuses a trailing argument" "usage: $f" \
+    drv_run "$f" --group two three
+expect_red_because "driver: an empty argument is refused, not read as none" "usage: $f" \
+    drv_run "$f" ''
 f=$(drv_fixture keyword 'group_one() {' 'expect green "one passes" true' '}' \
     'function group_two {' 'expect green "two passes" true' '}')
 expect_red_because "driver: a group defined as \`function group_x {\` is red, named" \
