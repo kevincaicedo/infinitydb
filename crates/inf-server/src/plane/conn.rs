@@ -100,6 +100,17 @@ impl OwnedCmd {
 
 // ---- connection entry --------------------------------------------------------
 
+/// RESPOND's reading of a connection's receive (ADR-0212 D7).
+pub(super) enum DueArm {
+    /// Due, its queue below both high waters: the descriptor whose
+    /// `RecvArm` goes out.
+    Arm(RawFd),
+    /// Due, its queue at a high water again: left disarmed, nothing pushed.
+    Withdrawn,
+    /// Armed, disarmed and not yet due, or no receive.
+    NotDue,
+}
+
 /// A connection's slab entry: its context, its queue and its pump, which
 /// every occupied state holds, and its state (ADR-0123 A2, ADR-0196 A1).
 pub(super) struct Conn {
@@ -777,6 +788,36 @@ impl Conn {
             && low
         {
             *recv = RecvArm::RearmDue;
+        }
+    }
+
+    /// RESPOND's arm of a due receive (ADR-0212 D7): a receive is armed only
+    /// below both high waters. A buffer completed before the disarm landed
+    /// may be parsed between the pop that made the receive due and RESPOND,
+    /// and refill the queue; the receive then stays disarmed, nothing is
+    /// pushed, and the next pop at both low waters makes it due again.
+    pub(super) fn arm_due_receive(&mut self) -> DueArm {
+        // Canary: RESPOND arms a due receive without reading its queue, so
+        // a buffer parsed after the pop arms it over the mark.
+        let over = self.queue.at_high_water() && !cfg!(inf_canary_queue_rearm_due_over_mark);
+        match self.slot.parts() {
+            SlotMut::Active { link, recv, .. } if *recv == RecvArm::RearmDue => {
+                if over {
+                    *recv = RecvArm::Disarmed;
+                    return DueArm::Withdrawn;
+                }
+                debug_assert!(
+                    !self.queue.at_high_water(),
+                    "a receive armed with its queue at a high water",
+                );
+                *recv = RecvArm::Armed;
+                DueArm::Arm(link.fd)
+            }
+            SlotMut::Active { .. }
+            | SlotMut::Open { .. }
+            | SlotMut::Ended { .. }
+            | SlotMut::Closing { .. }
+            | SlotMut::Draining { .. } => DueArm::NotDue,
         }
     }
 

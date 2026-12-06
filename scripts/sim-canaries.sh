@@ -1997,6 +1997,11 @@ ordered_rows=(
   "inf_canary_queue_bytes_unmarked m45-request-bytes queue.bound"
   # ADR-0212 D7 (K29): a command the pump holds leaves its queue's charge.
   "inf_canary_queue_held_uncharged crate-test inf-server lib a_held_command_stays_charged_until_its_release the held command left"
+  # ADR-0212 D7: RESPOND arms a due receive only below both of its queue's high waters. Planted,
+  # it arms without reading the queue, so a buffer parsed after the pop that made the receive
+  # due arms it over the mark: by the remote-first pass, and by a stall's end.
+  "inf_canary_queue_rearm_due_over_mark crate-test inf-server lib a_tail_parsed_after_a_remote_first_pop_withdraws_the_rearm armed with its queue at a high water"
+  "inf_canary_queue_rearm_due_over_mark crate-test inf-server lib a_tail_parsed_at_a_stalls_end_withdraws_the_rearm armed with its queue at a high water"
   # A QUIT the pump runs empties the queue behind it. Planted, the queue is kept, and the SETs
   # behind the QUIT run.
   "inf_canary_quit_keeps_queue m0-capacity post-quit-ran --close-leg deferred-quit"

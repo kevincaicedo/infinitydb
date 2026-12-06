@@ -546,6 +546,10 @@ fn tripwires_section(
     // The most command bytes any connection's queue held (ADR-0212 D7; cell
     // scope).
     push(text, &format!("conn_queue_bytes_max:{}", node.conn_queue_bytes_max.get()));
+    // Receives disarmed at a queue's high water, and due re-arms withdrawn
+    // over it (ADR-0212 D7; cell scope).
+    push(text, &format!("conn_recv_disarms:{}", node.conn_recv_disarms.get()));
+    push(text, &format!("conn_rearms_withdrawn:{}", node.conn_rearms_withdrawn.get()));
     // The fabric gate's reserves on a full gate and completions for no
     // waiting holder, each derived never (ADR-0177 D4; cell scope).
     push(text, &format!("gate_full:{}", node.gate_full.get()));

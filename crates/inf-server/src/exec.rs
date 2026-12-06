@@ -280,6 +280,12 @@ pub struct NodeState {
     /// or held by its pump since boot (ADR-0212 D7; cell scope, `#
     /// Tripwires`): the highest of its connections' queue accounts.
     pub conn_queue_bytes_max: Cell<u64>,
+    /// The receives this cell's connections disarmed at a queue's high
+    /// water, and the due re-arms RESPOND withdrew because a buffer the
+    /// receive completed before its disarm landed refilled the queue after
+    /// the pop (ADR-0212 D7; cell scope, `# Tripwires`).
+    pub conn_recv_disarms: Cell<u64>,
+    pub conn_rearms_withdrawn: Cell<u64>,
     /// The fabric gate's derived-never counters (ADR-0177 D4; cell scope,
     /// `# Tripwires`), published at the stats flush: reserves that found
     /// every holder taken (`gate_full`) and completions for no holder that

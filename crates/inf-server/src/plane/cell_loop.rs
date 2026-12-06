@@ -214,10 +214,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 self.shared.mark_rearms.borrow_mut().push(key);
             }
             let queued = !deferred.is_empty();
+            let node = &self.shared.node;
             if let Some(fd) = conn.enqueue(deferred) {
                 cx.push(IoOp::RecvDisarm { fd });
+                node.conn_recv_disarms.set(node.conn_recv_disarms.get() + 1);
             }
-            let node = &self.shared.node;
             node.conn_queue_bytes_max.set(node.conn_queue_bytes_max.get().max(conn.queue.bytes()));
             // A command queued for a parked pump wakes it; the flag
             // clears in this step, and the pump reads its queue in the
@@ -1178,18 +1179,20 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         let keys = self.shared.conns.borrow().keys();
         for key in keys {
             let close = self.shared.with_conn(key, |conn| {
-                match conn.slot_parts() {
-                    SlotMut::Active { link, recv, .. } => {
-                        if *recv == RecvArm::RearmDue {
-                            *recv = RecvArm::Armed;
-                            cx.push(IoOp::RecvArm {
-                                fd: link.fd,
-                                token: Self::token(TokenClass::Recv, key),
-                            });
-                        }
-                        Self::send_out(cx, key, link);
+                match conn.arm_due_receive() {
+                    DueArm::Arm(fd) => {
+                        cx.push(IoOp::RecvArm { fd, token: Self::token(TokenClass::Recv, key) });
                     }
-                    SlotMut::Open { link } | SlotMut::Ended { link, .. } => {
+                    DueArm::Withdrawn => {
+                        let node = &self.shared.node;
+                        node.conn_rearms_withdrawn.set(node.conn_rearms_withdrawn.get() + 1);
+                    }
+                    DueArm::NotDue => {}
+                }
+                match conn.slot_parts() {
+                    SlotMut::Active { link, .. }
+                    | SlotMut::Open { link }
+                    | SlotMut::Ended { link, .. } => {
                         Self::send_out(cx, key, link);
                     }
                     SlotMut::Closing { .. } | SlotMut::Draining { .. } => {

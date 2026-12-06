@@ -108,11 +108,15 @@ mod table_lane;
 
 pub use conn::OwnedOutcome;
 use conn::{
-    CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnSlab, ConnSlot, Emitted,
-    Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, RecvArm, RunOut,
-    SelfFrames, Sink, SlotMut, SweepClock,
+    CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnSlab, ConnSlot, DueArm, Emitted,
+    Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, RunOut, SelfFrames,
+    Sink, SlotMut, SweepClock,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
+// The receive arm's states, read by the plane's tests; RESPOND reads them
+// through `Conn::arm_due_receive`.
+#[cfg(test)]
+use conn::RecvArm;
 use credit::{
     FanLegs, FanReserve, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
 };
@@ -2896,6 +2900,10 @@ mod wire_rig;
 #[cfg(test)]
 #[path = "capacity_tests.rs"]
 mod capacity_tests;
+
+#[cfg(test)]
+#[path = "recv_arm_tests.rs"]
+mod recv_arm_tests;
 
 #[cfg(test)]
 #[path = "window_tests.rs"]
