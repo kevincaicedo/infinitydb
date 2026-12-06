@@ -2489,6 +2489,8 @@ enum Waits {
     Rebuilt,
     /// Its commit's trip: the sweep vetoes it.
     Swept,
+    /// A hook's `Over`: the hook vetoes it.
+    Over,
 }
 
 /// `JSON.SET key $ json` under the commit's trip: the sweep vetoes every
@@ -2512,9 +2514,26 @@ fn kept_waiting(how: Waits) -> Keyspace {
             ks.idx_rebuild(IndexId(1), 3).expect("a ready index rebuilds");
         }
         Waits::Swept => put_tripped(&mut ks, b"t", r#"{"x":[1]}"#),
+        Waits::Over => vetoed_by_an_over(&mut ks),
     }
     ks.db_mut(0).maint_limits_for_test(KEPT_LOWERED);
     ks
+}
+
+/// Nine members of a colliding family hold index 1's rows; the gate evicts
+/// the tenth, volatile, in a bracket over `t`: its hook walks the group past
+/// its bound, `Over`, and vetoes the converged index (ADR-0223 D9).
+fn vetoed_by_an_over(ks: &mut Keyspace) {
+    for member in b'b'..=b'j' {
+        put(ks, &alias_key(25, member), r#"{"x":[0]}"#);
+    }
+    put_volatile(ks, &alias_key(25, b'a'), r#"{"x":[9]}"#);
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[b"t"], None).expect("admitted");
+    gate_evicts_volatile(ks);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+    assert_eq!(ks.idx_counters_total().alias_walk_over, 1, "VACUOUS: the hook's walk is Over");
 }
 
 fn flood() -> Result<(), OpError> {
@@ -2544,6 +2563,19 @@ fn a_write_the_waiting_kept_cannot_hold_is_refused() {
         let small = r#"{"x":[1]}"#.to_string();
         assert_eq!(set_all(&mut ks, &[(b"u", small)]), Ok(()), "{how:?}: a write it holds");
     }
+}
+
+/// Row 15 (ADR-0223 D12, D18): an `Over` is no measure of a served index's
+/// own, so the hook's `Over` leaves it vetoed and kept: step 4 counts it, and
+/// a write it cannot hold is refused though no holder stands.
+#[test]
+fn an_over_vetoed_served_index_keeps_its_bit() {
+    let mut ks = kept_waiting(Waits::Over);
+    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the hook's Over vetoes it");
+    let red = "an Over-vetoed served index's write was admitted";
+    assert_eq!(set_all(&mut ks, &[(b"u", past_b())]), flood(), "{red}");
+    let small = r#"{"x":[1]}"#.to_string();
+    assert_eq!(set_all(&mut ks, &[(b"u", small)]), Ok(()), "a write it holds");
 }
 
 /// Index 1 swept, waiting and kept over `d`'s 1,100 numbers in the walk's

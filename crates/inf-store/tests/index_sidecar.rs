@@ -1288,6 +1288,44 @@ fn one_refused_tail_record_discards_every_loaded_tree() {
     assert!(rows.iter().all(|row| row.decision == degraded), "each rebuilt: {rows:?}");
 }
 
+/// Twelve keys of one forced 64-bit alias (`collision-oracle`, ADR-0094 D3):
+/// one group, past the eight members an enumeration confirms.
+fn family_key_of(i: u64) -> Vec<u8> {
+    let group: u64 = 0x5107;
+    let member = u8::try_from(i).expect("a dozen members");
+    let mut key = inf_store::COLLISION_KEY_PREFIX.to_vec();
+    key.extend_from_slice(&group.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+    key.extend_from_slice(&group.to_le_bytes());
+    key.extend_from_slice(&[b'a' + member; 16]);
+    key
+}
+
+/// Row 37 (ADR-0223 D19): a replay's commit half whose diff enumerates an
+/// alias group past its bound, `Over`, stops every loaded tree: each is
+/// discarded and rebuilt, none served.
+#[test]
+fn a_tail_over_in_the_commit_half_discards_every_loaded_tree() {
+    let (mut ks1, corpus, _rng, mut now) =
+        converged_fixture_over(family_key_of, StoreConfig::default(), 12, 0x510D);
+    let (fs, path) = emit_sidecars(&mut ks1, 16, |_| {}, |meta| meta);
+    now.0 += 1_000_000_000;
+    let mut ks2 = rebooted(&ks1, &corpus, now);
+    let mut loader = SidecarLoader::default();
+    load_sections(&mut loader, &mut ks2, &fs, &path);
+    loader.finish_load(&mut ks2);
+    let doc = parse(r#"{"price":3.5,"name":"over","qty":3,"tags":["o"]}"#);
+    replay_tail(&mut ks2, &[TailOp::Doc(family_key_of(0), doc)], now);
+    let over = ks2.idx_counters_total().alias_walk_over;
+    assert_eq!(over, 1, "VACUOUS: the commit half's walk is Over");
+    let rows = loader.commit_ready(&mut ks2);
+    for &(id, ..) in INDEXES {
+        let served = ks2.idx_phase(NS, IndexId(id)) == Some(AttachState::Converged);
+        assert!(!served, "a loaded tree served after a stop in its tail: index {id}");
+    }
+    let degraded = SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::Degraded };
+    assert!(rows.iter().all(|row| row.decision == degraded), "each rebuilt: {rows:?}");
+}
+
 /// Row 37 (ADR-0223 D19): a stop in a replay's commit half, the trip, is
 /// every loaded tree's: each is discarded and rebuilt, none served.
 #[test]

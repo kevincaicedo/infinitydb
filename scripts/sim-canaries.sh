@@ -1760,6 +1760,8 @@ ordered_rows=(
   # A loaded tree's stop in a replay discards every loaded tree (ADR-0223 D19). Planted, the
   # commit half's trip leaves them loaded, and they commit served.
   "inf_canary_loaded_stop_kept crate-test inf-store test:index_sidecar a_tail_trip_in_the_commit_half_discards_every_loaded_tree a loaded tree served after a stop in its tail"
+  # So is a commit half whose diff walks an alias group past its bound, `Over`.
+  "inf_canary_loaded_stop_kept crate-test inf-store test:index_sidecar a_tail_over_in_the_commit_half_discards_every_loaded_tree a loaded tree served after a stop in its tail"
   # A document above the ring's estimate asks the space ahead of its exact check (ADR-0221
   # D3). Planted, it reads none and is staged past the exhaustion.
   "inf_canary_log_doc_skips_space crate-test inf-sim lib a_cell_out_of_log_space_refuses_every_writer_and_its_swap_reopens_it over the ring's estimate at the exhaustion answered +OK"
@@ -2397,6 +2399,8 @@ ordered_rows=(
   # The sweep and an Over leave the kept bit; only an index's own measure takes it (ADR-0223
   # D18). Planted, the sweep takes it, and a swept served index stops counting at step 4.
   "inf_canary_sweep_strikes_kept crate-test inf-store test:index_maint_meter a_write_the_waiting_kept_cannot_hold_is_refused a swept served index's write was admitted"
+  # Planted, the hook's Over takes it, and an Over-vetoed served index stops counting.
+  "inf_canary_sweep_strikes_kept crate-test inf-store test:index_maint_meter an_over_vetoed_served_index_keeps_its_bit an Over-vetoed served index's write was admitted"
   # ADR-0038 D5: an interned document's reads walk its key table, each entry charged:
   # a lookup's needle once, a yielded key's, a reply's one pass. Planted, the table is
   # walked free, and each charge row of an interned form reads the plain form's count.
