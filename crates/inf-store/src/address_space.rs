@@ -1078,7 +1078,7 @@ impl AddressSpace {
         // a hole (zero-content ranges advance whole — ADR-0056 D3).
         while let Some(&hole) = self.hole_marks.front() {
             if hole.end() <= t {
-                self.hole_marks.pop_front();
+                let _passed = self.hole_marks.pop_front(); // `hole` is its copy
                 continue;
             }
             debug_assert!(t <= hole.start, "flushed lands inside a sealed-dead hole");
