@@ -3018,6 +3018,37 @@ fn a_slot_whose_last_fire_spent_the_run_cuts_the_tick() {
     assert_eq!(next.reaped, 2, "the next tick goes on");
 }
 
+/// An eviction window reaps the expired records it meets, then evicts its
+/// victim, and the run is read before each (ADR-0223 D15): a gate at two
+/// deaths' charges makes two deaths, both reaps, and no victim dies after the
+/// reap that spent its run. Two expired documents in the window spend it at
+/// the list's end, before the victim; six spend it inside the list. A sampled
+/// policy given more samples than live documents walks the whole table, so
+/// the window meets every expired one.
+#[test]
+fn a_reap_in_the_eviction_window_that_spends_the_run_is_its_last_death() {
+    let charges = one_death_charges();
+    for expired in [2, 6] {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        declare_converged(&mut ks, 0, 1, "$.v[*]");
+        put_expiring(&mut ks, 0, expired);
+        let live: Vec<Vec<u8>> = (0..4).map(|n| format!("l{n}").into_bytes()).collect();
+        for key in &live {
+            put_in(&mut ks, 0, key, r#"{"v":[1,2]}"#);
+        }
+        ks.death_run_for_test(2 * charges);
+        let policy = EvictionPolicy::AllKeysLfu;
+        ks.set_pressure(PressureConfig { limit_bytes: 1, policy, samples: 5 });
+        let before = ks.db_mut(0).len();
+        assert!(ks.free_for_write(LATER).is_err(), "a gate its run cut answers -OOM");
+        let deaths = before - ks.db_mut(0).len();
+        assert!(deaths <= 2, "{deaths} deaths under two deaths' charges, {expired} expired");
+        let held = live.iter().filter(|key| ks.db_mut(0).exists(key, LATER)).count();
+        assert_eq!(held, live.len(), "a victim died after a reap spent the run ({expired})");
+        assert_eq!(deaths, 2, "VACUOUS: the window's reaps spent the run ({expired})");
+    }
+}
+
 /// One run a tick across two databases, the wheel, the sweep and eviction
 /// (ADR-0223 D15): a wheel of four nodes leaves most deadlines to the sweep,
 /// and the tick's eviction gets what its expiry left, nothing.
