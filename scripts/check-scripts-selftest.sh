@@ -2758,6 +2758,18 @@ pub struct Indexed<T = [[u8; SIZES[0] << 1]; 2]> {
     pub planted: T,
 }
 EOF
+nf_case "rule 5: a const block nested in a const block is read whole" 2 \
+    "rule 5, a field of NestedCmp" <<'EOF'
+pub struct NestedCmp<const B: bool = { { 2 } > 1 }> {
+    pub planted: u8,
+}
+EOF
+nf_case "rule 5: struct or impl inside a longer name in a header is no item" 2 \
+    "rule 5, a field of Bound" <<'EOF'
+pub struct Bound<T: structured::Item + implied::Item> {
+    pub planted: T,
+}
+EOF
 cat >>"$NS_ROOT/$NSM" <<'EOF'
 macro_rules! make {
     (struct $name:ident) => {
