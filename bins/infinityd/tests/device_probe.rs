@@ -193,7 +193,7 @@ fn a_fresh_data_directory_is_probed_once_and_the_model_is_identity_bound() {
 
     // 3. The second boot reads the file — no probe. The file's bytes are
     //    the witness: a probe rewrites it whole, its `probed_at_unix_s`
-    //    stamp included (`render` in `crates/inf-probe/src/lib.rs:684`),
+    //    stamp included (`inf_probe`'s free `render` writes the stamp),
     //    and the probe runs before the cell listens, so the bytes are read
     //    once the boot is up. A boot's duration is none: it reads a device
     //    the test processes beside it share (ADR-0200 D7).
