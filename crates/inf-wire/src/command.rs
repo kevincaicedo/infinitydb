@@ -826,8 +826,10 @@ mod tests {
 
     /// Every spelling class a lossy verify confuses, judged against the
     /// oracle: the case spellings resolve; the length twins (space and NUL
-    /// fill), the bit-5 twins, the substitutions, the lengths one off and
-    /// the bounds resolve only where the oracle says. Each twin is checked
+    /// fill), the bit-5 twins, the substitutions, the lengths one off, the
+    /// bounds and the NUL extensions (each name and 1 to `MAX_NAME_LEN - len`
+    /// NUL bytes, which share the name's raw words) resolve only where the
+    /// oracle says, each judged through `lookup`. Each twin is checked
     /// to pack to its name's hash words first, so a drifted generator reads
     /// red instead of proving nothing.
     #[test]
