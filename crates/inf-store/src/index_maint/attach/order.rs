@@ -69,6 +69,11 @@ impl MeasurePlan {
     pub(crate) fn building(&self) -> Option<usize> {
         self.building
     }
+
+    /// The ordinals still planned, each one bit, in no order.
+    pub(crate) fn mask(&self) -> u64 {
+        self.holders | self.kept | self.building.map_or(0, |ord| 1 << ord)
+    }
 }
 
 /// What a half owes a planned index (ADR-0223 D15).
@@ -159,18 +164,6 @@ impl AttachedIndex {
         self.kept != Kept::No
     }
 
-    /// A kept index that neither holds nor builds, which an insert half
-    /// counts (ADR-0223 D18): queued, parked or vetoed. In the walk `walk`
-    /// one it struck is not; a strike of a dead walk reads as kept.
-    fn counted_kept(&self, walk: Option<WalkToken>) -> bool {
-        let waits = match self.state {
-            AttachState::Queued | AttachState::Parked(_) | AttachState::Vetoed => true,
-            AttachState::Building(_) | AttachState::Loaded | AttachState::Converged => false,
-        };
-        let struck = walk.is_some_and(|token| self.kept == Kept::Struck(token));
-        waits && self.kept != Kept::No && !struck
-    }
-
     /// A holder (a converged index, and in a replay a loaded one) or the
     /// store's one building index: what a plan measures.
     fn measured(&self) -> bool {
@@ -222,45 +215,37 @@ impl AttachTable {
                 (holders, Some(token), 0)
             }
         };
-        for (ord, entry) in self.entries.iter().enumerate() {
-            let bit = 1u64 << ord;
-            if absent & bit != 0 {
-                continue;
-            }
-            if reads_kept && entry.counted_kept(walking) {
-                plan.kept |= bit;
-                continue;
-            }
-            match entry.state {
-                AttachState::Building(token) if walking.is_none_or(|t| t == token) => {
-                    if walking.is_some() || unpruned & bit != 0 {
-                        plan.building = Some(ord);
-                        plan.building_kept = entry.builds_kept();
-                    }
-                }
-                // The plant: a queued index is measured as a holder.
-                AttachState::Queued if cfg!(inf_canary_queued_is_live) && unpruned & bit != 0 => {
-                    plan.holders |= bit;
-                }
-                AttachState::Loaded | AttachState::Converged if unpruned & bit != 0 => {
-                    plan.holders |= bit;
-                }
-                // The plant: a walk counts the neighbours that hold nothing.
-                AttachState::Queued | AttachState::Parked(_) | AttachState::Vetoed
-                    if walking.is_some()
-                        && cfg!(inf_canary_walk_counts_neighbours)
-                        && unpruned & bit != 0 =>
-                {
-                    plan.holders |= bit;
-                }
-                AttachState::Building(_)
-                | AttachState::Queued
-                | AttachState::Loaded
-                | AttachState::Converged
-                | AttachState::Parked(_)
-                | AttachState::Vetoed => {}
-            }
+        self.debug_assert_masks();
+        let masks = self.masks;
+        // A kept index that neither holds nor builds is counted (ADR-0223
+        // D18): queued, parked or vetoed. In a walk one it struck is not; a
+        // strike of a dead walk reads as kept.
+        if reads_kept {
+            let struck = walking.map_or(0, |token| self.struck_by(token));
+            plan.kept = masks.waiting & masks.kept & !struck & !absent;
         }
+        let rest = !absent & !plan.kept;
+        // The building one: in a walk the walking index, pruned or not; else
+        // a builder unpruned. Where two build (a defect), the higher stands.
+        let building = match walking {
+            Some(token) => self.walked_by(token),
+            None => masks.building & unpruned,
+        } & rest;
+        if building != 0 {
+            let ord = 63 - building.leading_zeros() as usize;
+            plan.building = Some(ord);
+            plan.building_kept = masks.kept & (1 << ord) != 0;
+        }
+        let mut holding = masks.holding;
+        // The plant: a queued index is measured as a holder.
+        if cfg!(inf_canary_queued_is_live) {
+            holding |= masks.queued;
+        }
+        // The plant: a walk counts the neighbours that hold nothing.
+        if walking.is_some() && cfg!(inf_canary_walk_counts_neighbours) {
+            holding |= masks.waiting;
+        }
+        plan.holders = holding & unpruned & rest;
         // A walk's walking index is evaluated; an insert's pruned builder
         // counted; the kept are counted in either.
         let evaluated = if walking.is_some() { plan.building } else { None };
@@ -268,6 +253,30 @@ impl AttachTable {
             & !evaluated.map_or(0, |ord| 1 << ord);
         plan.counted |= plan.kept;
         plan
+    }
+
+    /// The entries the walk `token` struck: a struck bit's walk is read on
+    /// its entry, and only a walk's own document plans by token.
+    fn struck_by(&self, token: WalkToken) -> u64 {
+        let mut struck = 0;
+        let mut each = self.masks.struck;
+        while each != 0 {
+            let ord = take_lowest(&mut each);
+            struck |= u64::from(self.entries[ord].kept == Kept::Struck(token)) << ord;
+        }
+        struck
+    }
+
+    /// The entries the walk `token` walks: one, or none where it ended.
+    fn walked_by(&self, token: WalkToken) -> u64 {
+        let mut walked = 0;
+        let mut each = self.masks.building;
+        while each != 0 {
+            let ord = take_lowest(&mut each);
+            let walks = self.entries[ord].state == AttachState::Building(token);
+            walked |= u64::from(walks) << ord;
+        }
+        walked
     }
 
     /// The next index `plan` yields, in its order: the holders, a kept
@@ -294,8 +303,11 @@ impl AttachTable {
     /// is the one a measure plan yields, so a builder is measured and cut
     /// by one reading.
     pub(crate) fn builder(&self) -> Option<(usize, Role)> {
-        let building = |e: &AttachedIndex| matches!(e.state, AttachState::Building(_));
-        let ord = self.entries.iter().position(building)?;
+        let building = self.masks.building;
+        if building == 0 {
+            return None;
+        }
+        let ord = building.trailing_zeros() as usize;
         Some((ord, builder_role(self.entries[ord].builds_kept())))
     }
 

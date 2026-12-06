@@ -1391,13 +1391,8 @@ impl CellIndexes {
     }
 
     /// The ordinals of `half`'s plan.
-    fn plan_mask(&mut self, half: Half) -> u64 {
-        let mut plan = self.table.plan(half);
-        let mut mask = 0u64;
-        while let Some(index) = self.table.next(&mut plan) {
-            mask |= 1 << index.ord();
-        }
-        mask
+    fn plan_mask(&self, half: Half) -> u64 {
+        self.table.plan(half).mask()
     }
 
     /// The commit-half tail: compact the forgotten entries out, sort
