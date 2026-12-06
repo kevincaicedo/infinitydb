@@ -3,13 +3,18 @@
 //! threads; caches never leave their cell.
 //!
 //! A host's setup checks that need no plane run before its build, so they
-//! refuse before the cell arrives. Two steps come after the arrival, each
+//! refuse before the cell arrives. Three steps come after the arrival, each
 //! needing what the build made; a refusal there exits the node, possibly
-//! after a peer served, and neither refuses on a correct boot:
+//! after a peer served, and the first two refuse no correct boot:
 //! - `ServerPlane::set_control` wires the built plane; its one refusal, the
 //!   checkpoint issuer's wiring, the host checks before the build.
 //! - `CellLoop::pinned` is asked of the cell's loop, which the build's
 //!   owners make; it refuses a durable boot whose ring holds no directory.
+//! - `ServerPlane::begin_recovery` re-checks that the path still names the
+//!   pinned directory (`data_dir_lock::still_owned`, ADR-0222 D1's second
+//!   check); it refuses one replaced since the lock, or an I/O error, on an
+//!   otherwise correct boot. Like every boot-recovery fail-stop, its refusal
+//!   surfaces after the loop's first iteration, through `take_boot_error`.
 
 use core::num::NonZeroU16;
 use std::sync::Arc;
