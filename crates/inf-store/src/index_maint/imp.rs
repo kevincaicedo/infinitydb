@@ -1685,6 +1685,11 @@ impl CellIndexes {
             self.table.plan(Half::Insert(self.scratch.prune_mask, self.scratch.noted_mask()));
         let counts = site != Site::Replay
             && count_owed(plan.len(), TapeBytes(tape_bytes), caps.count_threshold());
+        // T's skip, decided before the meter (ADR-0223 D15): a half that owes
+        // no count and pushes no evaluation measures nothing.
+        if !counts && (site == Site::InPlace || !plan.evaluates()) {
+            return Ok(InsertEnd::Fits);
+        }
         // A tail's states meet the ceiling, never the namespace's B (ADR-0223
         // D19). The plants: the in-place lane, or a tail, meets B.
         let at_b = site == Site::Prospect

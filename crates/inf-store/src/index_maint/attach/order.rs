@@ -74,6 +74,11 @@ impl MeasurePlan {
     pub(crate) fn mask(&self) -> u64 {
         self.holders | self.kept | self.building.map_or(0, |ord| 1 << ord)
     }
+
+    /// Whether a planned index is owed its evaluation, not a count.
+    pub(crate) fn evaluates(&self) -> bool {
+        self.mask() & !self.counted != 0
+    }
 }
 
 /// What a half owes a planned index (ADR-0223 D15).
