@@ -1847,7 +1847,8 @@ ordered_rows=(
   # planted, the EOF goes first and the chunk after it.
   "inf_canary_net_data_after_eof crate-test inf-sim lib a_shared_reap_posts_the_chunk_before_the_end_of_stream net-data-after-eof"
   # The bracket's end parks the index its admit noted where a key changed (ADR-0223 D17).
-  # Planted, the note never reaches the commit half, and the build converges.
+  # Planted, the note never reaches the commit half; the document then shrinks to one the
+  # walk holds, so no walk parks it in the note's place, and the build converges.
   "inf_canary_note_forgotten crate-test inf-store test:index_maint_meter a_published_write_parks_the_index_its_admit_noted the build converged: its stop was not parked"
   # The note at step 1 empties every key's building run before it cuts `old` back (ADR-0223
   # D17); the close of step 1 asserts no run names a row past it. Planted, the runs are kept.
