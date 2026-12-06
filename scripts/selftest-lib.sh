@@ -290,7 +290,9 @@ selftest_tenths() {
 # (`declare -f`, nested functions included) and states what creates a name: a
 # word inside quotes is never a call and quoted text never a creation, and a
 # helper creates a name its argument completes only for the word each call
-# passes there.
+# passes there. Its known limit: a standalone assignment (`r="$work/x"`) is
+# taken as a promise that the path is made through the variable, and a read
+# through the variable is not seen.
 selftest_lint() {
     local fn
     for fn in $(declare -F | sed -n 's/^declare -f[a-z]* //p'); do
