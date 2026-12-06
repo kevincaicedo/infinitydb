@@ -211,6 +211,7 @@ fn check_serving_contract(
     context: &str,
     report: &mut SidecarReport,
 ) {
+    crate::backfill::no_removal_degraded(node, cells, context, &mut report.violations);
     for cell in 0..usize::from(cells) {
         for &(id, path, key_type) in INDEXES {
             let idx = IndexId(id);
@@ -526,6 +527,7 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     );
 
     // ---- the final life: Strict live mutations over loaded trees -------
+    crate::backfill::plant_removal_lowered(&node, scenario.cells, ns);
     let mut op = MiniClient::connect(&mut node, 0);
     let _ = op.call(
         &mut node,

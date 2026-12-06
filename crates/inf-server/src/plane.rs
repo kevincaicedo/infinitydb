@@ -2696,6 +2696,21 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.pubsub.borrow().list(channel)
     }
 
+    /// Sim plants: lowers the maintenance limits of `ns`'s store on this
+    /// cell (the removal start, B, the caps) as a store test lowers them; a
+    /// limit never rises past the shipped one (ADR-0223 D15). `false` when
+    /// the namespace has no store here.
+    #[cfg(all(feature = "test-support", feature = "doc"))]
+    pub fn maint_limits_for_sim(&self, ns: NsId, limits: inf_store::MaintLimits) -> bool {
+        let mut ks = self.shared.store.borrow_mut();
+        let store = if ns.0 < inf_store::FIRST_NAMED_NS_ID {
+            Some(ks.db_mut(ns.0 as usize))
+        } else {
+            ks.ns_store_mut(ns)
+        };
+        store.map(|store| store.maint_limits_for_test(limits)).is_some()
+    }
+
     /// Drains active expiry at a frozen `now`, ignoring slice budgets,
     /// until the drain predicate holds (ADR-0008 A1 O3): every wheel has
     /// caught up and every sweep is idle or completed a pass that began at

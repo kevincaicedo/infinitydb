@@ -535,6 +535,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_settle_held_skipped)',
     'cfg(inf_canary_settle_on_dead)',
     'cfg(inf_canary_sidecar_rules_ignored)',
+    'cfg(inf_canary_sim_removal_lowered)',
     'cfg(inf_canary_slab_admits_at_cap)',
     'cfg(inf_canary_slab_instance_blind)',
     'cfg(inf_canary_spare_kept_past_suspend)',

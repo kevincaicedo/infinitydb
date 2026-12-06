@@ -32,7 +32,7 @@ use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_log::fs::sim::{SimDisk, StallConfig};
 use inf_store::{
     CheckpointImage, IndexId, IndexKeyBuf, IndexKeySink, IndexKeyType, IndexScalar, IndexSpec,
-    IndexState, Keyspace, NsId, OrderedCursor, SlotRouter, index_key_encode,
+    IndexState, Keyspace, MaintLimits, NsId, OrderedCursor, SlotRouter, index_key_encode,
 };
 
 use crate::durable::{
@@ -371,6 +371,7 @@ fn check_serving_contract(
         verify_cell_index(node, cell, ns, spec, now, context, report);
     }
     no_attach_defects(node, cells, context, report);
+    no_removal_degraded(node, cells, context, &mut report.violations);
 }
 
 /// Runs one seeded scenario. Structure: setup boot (DDL + corpus +
@@ -641,11 +642,13 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
                 verify_cell_index(&node, cell, ns, spec, now, "final", &mut report);
             }
         }
+        plant_removal_lowered(&node, scenario.cells, ns);
         alias_leg(scenario, &mut node, &mut rng, &clock, &disk, ns, &mut report);
         census_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
         trim_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
         admit_wire::admit_wire_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
         no_attach_defects(&node, scenario.cells, "final", &mut report);
+        no_removal_degraded(&node, scenario.cells, "final", &mut report.violations);
         for cell in 0..usize::from(scenario.cells) {
             let ks = node.plane(cell).keyspace();
             for &(id, ..) in INDEXES {
@@ -907,6 +910,35 @@ fn no_attach_defects(node: &Node, cells: u16, context: &str, report: &mut Backfi
                 "{context}: cell {cell} counted {defects} index state defects, \
                  attach-defects:{defects}"
             ));
+        }
+    }
+}
+
+/// A holder's removal never stops on its meter outside a lowered start
+/// (ADR-0223 D15, I-M): every cell's `idx_meter_removal_degraded` stays 0,
+/// read at each life's check, before a reboot resets it, and at the end.
+pub(crate) fn no_removal_degraded(node: &Node, cells: u16, context: &str, report: &mut Violations) {
+    for cell in 0..usize::from(cells) {
+        let degraded = node.plane(cell).keyspace().idx_counters_total().meter_removal_degraded;
+        if degraded != 0 {
+            report.push(format!(
+                "{context}: cell {cell} stopped {degraded} holder removals on their meter, \
+                 removal-degraded:{degraded}"
+            ));
+        }
+    }
+}
+
+/// The premise plant `inf_canary_sim_removal_lowered`: every cell's store of
+/// `ns` takes a removal start of 0, as a store test lowers it, so the next
+/// rewrite or delete of an indexed document stops its holder's removal and
+/// [`no_removal_degraded`] must read it.
+pub(crate) fn plant_removal_lowered(node: &Node, cells: u16, ns: NsId) {
+    if cfg!(inf_canary_sim_removal_lowered) {
+        let lowered = MaintLimits { removal_entries_max: 0, ..MaintLimits::SHIPPED };
+        for cell in 0..usize::from(cells) {
+            let planted = node.plane(cell).maint_limits_for_sim(ns, lowered);
+            assert!(planted, "the plant's namespace has a store on cell {cell}");
         }
     }
 }
