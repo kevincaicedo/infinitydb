@@ -185,7 +185,6 @@ impl CellIndexes {
         // The plant: the share leaves uncut, its rows, bit and tree share kept.
         if cfg!(inf_canary_hook_park_keeps_share) {
             self.scratch.build = None;
-            self.scratch.debug_assert_left(build);
             return;
         }
         self.build_leaves(cause);

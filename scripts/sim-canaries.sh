@@ -1658,7 +1658,7 @@ ordered_rows=(
   "inf_canary_hold_other_description crate-test infinityd test:owner_hold a_killed_nodes_directory_stays_locked_until_its_last_ring_is_gone the directory is free with"
   # The gate's hook that parks the bracket's builder cuts its share in the same call (ADR-0223
   # D17). Planted, the share leaves uncut, and a move asks the parked build's tree.
-  "inf_canary_hook_park_keeps_share crate-test inf-store test:index_maint_meter a_hook_parked_build_leaves_the_bracket a noted index holds a row of"
+  "inf_canary_hook_park_keeps_share crate-test inf-store test:index_maint_meter a_hook_parked_build_leaves_the_bracket refused for a parked build's tree"
   # ADR-0216 D2, D4, D8, D20: the writer's index book, a plant a rule, each
   # judged by the property it breaks.
   # A delta that names a value other than its counter's next is accepted (ADR-0216 D4).
