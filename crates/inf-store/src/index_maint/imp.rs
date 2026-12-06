@@ -1897,6 +1897,18 @@ impl CellIndexes {
     /// pre-image and one insert a participating `Fixed8` tree; every other
     /// key its pre-image, since it re-evaluates to `new ⊆ old`.
     fn hold_commit_bound(&mut self, site: Site) -> Result<(), IdxMaintRefusal> {
+        let scratch = &self.scratch;
+        // No participating index, no build share and no row: the bound is
+        // zero and its growth owned, so nothing can refuse (ADR-0223 D5, D10).
+        let empty = scratch.old.is_empty() && scratch.new.is_empty();
+        if scratch.participating == 0 && scratch.build.is_none() && empty {
+            return Ok(());
+        }
+        self.hold_rows_bound(site)
+    }
+
+    /// [`Self::hold_commit_bound`] over a bracket that holds rows or shares.
+    fn hold_rows_bound(&mut self, site: Site) -> Result<(), IdxMaintRefusal> {
         let gains = self.fixed8_gains();
         let scratch = &self.scratch;
         let (mut staged, mut pending) = (Spans::default(), Spans::default());
