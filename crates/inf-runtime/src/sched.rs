@@ -100,9 +100,8 @@ impl GroupScheduler {
 mod tests {
     use super::*;
 
-    /// Batch 61 (lane L11 `sched.rs:58-60`): the initial deficit is
-    /// `quantum × weight`; a product past `u32` is refused by name, not
-    /// wrapped in release.
+    /// `GroupScheduler::new`'s initial deficit is `quantum × weight`; a
+    /// product past `u32` is refused by name, not wrapped in release.
     #[test]
     #[should_panic(expected = "quantum × weight")]
     fn a_quantum_weight_product_past_u32_is_refused() {
