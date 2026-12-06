@@ -312,6 +312,16 @@ impl AliasCtx<'_> {
     }
 }
 
+/// An insert half's meter: a live prospect's is the namespace's B; a tail's
+/// states and the in-place lane's meet the ceiling, never B (ADR-0223 D15,
+/// D19). The plants: the in-place lane, or a tail, meets B.
+fn insert_meter(site: Site, caps: &MaintLimits) -> StateMeter {
+    let at_b = site == Site::Prospect
+        || (site == Site::InPlace && cfg!(inf_canary_patch_at_namespace))
+        || (site == Site::Replay && cfg!(inf_canary_replay_at_namespace));
+    if at_b { StateMeter::insert(caps.insert_entries_max) } else { StateMeter::insert_unchanged() }
+}
+
 /// Whether `buf` already owns room for `additional` more: growth within it
 /// allocates nothing, so nothing can refuse it.
 fn owns<T>(buf: &Vec<T>, additional: usize) -> bool {
@@ -1690,16 +1700,7 @@ impl CellIndexes {
         if !counts && (site == Site::InPlace || !plan.evaluates()) {
             return Ok(InsertEnd::Fits);
         }
-        // A tail's states meet the ceiling, never the namespace's B (ADR-0223
-        // D19). The plants: the in-place lane, or a tail, meets B.
-        let at_b = site == Site::Prospect
-            || (site == Site::InPlace && cfg!(inf_canary_patch_at_namespace))
-            || (site == Site::Replay && cfg!(inf_canary_replay_at_namespace));
-        let mut meter = if at_b {
-            StateMeter::insert(caps.insert_entries_max)
-        } else {
-            StateMeter::insert_unchanged()
-        };
+        let mut meter = insert_meter(site, &caps);
         let start = self.scratch.mark();
         let CellIndexes { table, scratch, store_counters, .. } = self;
         let mut end = Ok(InsertEnd::Fits);
