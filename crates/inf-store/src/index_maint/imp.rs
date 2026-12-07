@@ -1671,6 +1671,8 @@ impl CellIndexes {
         }
     }
 
+    /// Cold and out of line, the trade `idx_prospect` states: every indexed
+    /// document write takes this call.
     #[cold]
     #[inline(never)]
     fn publish_noted(&mut self, slot: u32, source: Option<u32>) {
@@ -2693,8 +2695,12 @@ impl CellStore {
     /// with a live index: the zero-index store's funnel takes `unindexed`, a
     /// constant, on its one branch before any `Result` is built.
     ///
-    /// Cold and out of line, so the zero-index funnel carries none of its
-    /// code; an indexed write pays one call.
+    /// Cold and out of line, a trade for the zero-index store while no wire
+    /// command declares an index: its funnel carries none of this code, and
+    /// every indexed `JSON.SET` pays the call and the inlining it loses,
+    /// ≈ 4 ns on `benches/index_maint.rs`'s one-entry pair, within a run's
+    /// placement spread (`#[cold]` is not timed apart from
+    /// `#[inline(never)]`). Re-judged once indexed writes are served.
     ///
     /// # Errors
     /// The live lane's refusal; nothing changed.
@@ -2745,8 +2751,8 @@ impl CellStore {
     /// live index: the zero-index store's rename takes `unindexed` on its one
     /// branch before any `Result` is built.
     ///
-    /// Cold and out of line, so the zero-index funnel carries none of its
-    /// code; an indexed write pays one call.
+    /// Cold and out of line, the trade `idx_prospect` states: every rename
+    /// on an indexed store takes this call, which no bench times.
     ///
     /// # Errors
     /// The refusal; nothing changed.

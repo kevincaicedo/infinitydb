@@ -250,10 +250,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// Runs one numbered-db command inside its index bracket (ADR-0139
     /// A1.1 row 3): the inline lane, the parse stage and the owned funnel
     /// each call this, so no write entry of a numbered database reaches an
-    /// indexed store unbracketed. A database with no index pays one branch
-    /// (`ns_indexed`). A pre-half refusal answers in `out` and the body
-    /// never runs (ADR-0072 D7.1: nothing changed). `meta` is the caller's
-    /// lookup of `argv[0]`.
+    /// indexed store unbracketed. A write to a database with no index pays
+    /// the guard's three tests (`indexed_write`) and, after its body, the
+    /// close's test of `Bare`. A pre-half refusal answers in `out` and the
+    /// body never runs (ADR-0072 D7.1: nothing changed). `meta` is the
+    /// caller's lookup of `argv[0]`.
     pub(super) fn with_index_bracket(
         &self,
         db: u16,
@@ -303,10 +304,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         }
     }
 
-    /// The guard's tests on the fast path, in order: a command with no
-    /// metadata or that writes nothing borrows no keyspace, and a write
-    /// opens a bracket only on an indexed database, one branch
-    /// (`ns_indexed`) where none is. Inlined; the rest is out of line.
+    /// The guard's tests on the fast path, in order: the metadata, the
+    /// `WRITE` flag, then `ns_indexed` (the keyspace's shared borrow and the
+    /// registry's scan of its indexed namespaces, empty where no index is).
+    /// A command with no metadata or that writes nothing borrows no
+    /// keyspace; a write opens a bracket only on an indexed database. With
+    /// the close's test after the body, a zero-index write pays four tests,
+    /// a read three. Inlined; the rest is out of line.
     #[cfg(feature = "doc")]
     #[inline]
     fn indexed_write(
@@ -322,9 +326,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     }
 
     /// An indexed database's write: its bracket armed and begun, or the
-    /// begin's refusal answered in `out`. Cold and out of line, so the
-    /// bracket's code stays off the entries' hot path where no index is; an
-    /// indexed write pays one call.
+    /// begin's refusal answered in `out`.
+    ///
+    /// Cold and out of line, a trade for the zero-index path while no wire
+    /// command declares an index: the entries carry none of the bracket's
+    /// code, and every indexed write pays this call and the inlining it
+    /// loses, which no bench times through the plane (nor `#[cold]` apart
+    /// from `#[inline(never)]`). Re-judged once indexed writes are served.
     #[cfg(feature = "doc")]
     #[cold]
     #[inline(never)]
