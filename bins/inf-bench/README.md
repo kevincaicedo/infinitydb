@@ -230,7 +230,9 @@ warm-up (untimed, so a `GET` hits whatever the arm's speed) and ends it, so
 one node runs at a time. Each replicate runs every row in six legs, the
 three arms in an order the replicate rotates and then mirrored (`BASE fixture
 plain plain fixture BASE`, then `fixture plain BASE BASE plain fixture`, …),
-so a linear drift falls on every arm alike.
+so a linear drift falls on every arm's median alike at an odd count of
+replicates; an even `--replicates` moves the medians apart and is refused
+(`NO VERDICT:`).
 
 The shipped build folds the empty table: with no row to find, the release
 build reduces the table lookup on the miss arm to a constant miss, and the
@@ -242,6 +244,8 @@ the base, reads the node as it ships. Either `REJECT` is a finding.
 A verdict needs `--pin-start`, and no cell CPU (`pin-start + i ×
 pin-stride`, stride 2 by default) may fall inside the generator's affinity
 mask: unpinned, the node inherits the generator's mask and shares its CPUs.
+Nor may a cell CPU share a physical core with the generator: its hyperthread
+siblings (`topology/thread_siblings_list` in sysfs) lie outside the mask too.
 Run the binary under `taskset -c <loadgen cpus>`; otherwise `NO VERDICT:`.
 
 Before any load leg a control leg boots the fixture candidate, sends one
