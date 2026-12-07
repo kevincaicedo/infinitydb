@@ -89,3 +89,9 @@ name = "sidecar_recovery"
 harness = false
 test = false
 required-features = ["doc"]
+
+[[bench]]
+name = "bracket_entry"
+harness = false
+test = false
+required-features = ["doc", "test-support"]
