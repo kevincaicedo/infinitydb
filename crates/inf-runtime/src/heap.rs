@@ -60,6 +60,12 @@ enum Root<E> {
 /// A fixed array of `capacity` elements, each set to a fill value when its
 /// chunk is built. Built by steps ([`FixedArrayBuilder`]); once built it
 /// allocates nothing. Its capacity is its owner's cap's entries.
+///
+/// Its drop is not stepped: it frees every chunk and directory at once, at
+/// most ⌈capacity ÷ e⌉ chunks of `e` elements and the directories above
+/// them (17 frees at 65,536 elements of 16 B, about 2²⁰ at `u32::MAX`),
+/// and no census row counts the release. Its owner drops it with the slab
+/// it parallels, once the cell has stopped serving.
 pub struct FixedArray<E> {
     root: Root<E>,
     capacity: u32,

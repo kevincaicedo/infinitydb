@@ -275,7 +275,9 @@ const _: () = assert!(size_of::<Option<SlotId<u64>>>() == 16, "a position's hand
 ///
 /// Nothing allocates once built: the heap and the handle array are fixed
 /// at the slab's cap and built with it, by steps of one allocation of at
-/// most 64 KiB.
+/// most 64 KiB. A set's drop frees the two arrays whole, unstepped and on
+/// no census row (`FixedArray`'s bound), beside its slab: a host drops its
+/// set when its cell stops, never while it serves.
 ///
 /// Delivery is one owner at a time: [`begin`](Self::begin) takes the due
 /// minimum and makes its notice, the callback runs, and
@@ -290,15 +292,19 @@ pub struct TimerSet {
 
 impl TimerSet {
     /// A set of `owners` positions on `census`, built whole before its
-    /// loop serves: the heap and the handle array, then the slab, one
-    /// allocation of at most 64 KiB per step. A refused step returns its
-    /// `CapError` with nothing served: the arrays drop whole and the slab's
-    /// prefix retires by steps. A shape no allocation holds is `Layout`,
-    /// refused before the census registers the row.
+    /// loop serves. Every layout is checked and the slab's census row
+    /// registered before anything is allocated: a shape no allocation holds
+    /// is `Layout`, refused before the census registers the row, and a
+    /// census refusal allocates nothing. Then the heap and the handle array,
+    /// then the slab, one allocation of at most 64 KiB per step. A refused
+    /// step returns its `CapError` with nothing served: the arrays drop
+    /// whole and the slab's prefix retires by steps.
     pub fn build(owners: Cap, census: &Rc<CapCensus>) -> Result<TimerSet, CapError> {
-        let heap = build_array(FixedArray::builder(owners, VACANT_ENTRY)?)?;
-        let handles = build_array(FixedArray::builder(owners, None)?)?;
+        let heap = FixedArray::builder(owners, VACANT_ENTRY)?;
+        let handles = FixedArray::builder(owners, None)?;
         let mut builder = CappedSlab::<OwnerSlot, u64, Retire>::builder(owners, census)?;
+        let heap = build_array(heap)?;
+        let handles = build_array(handles)?;
         // One chunk or directory allocated a step: at most the slab's chunks and directories
         // steps.
         let slots = loop {

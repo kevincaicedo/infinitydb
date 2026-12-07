@@ -288,3 +288,20 @@ fn a_set_of_64_positions_requests_its_bill_exactly() {
     assert_eq!(build.requested_bytes, 64 * 32 + 64 * 16 + 64 * 16, "the bill: {build:?}");
     assert_eq!(build.requests, 3, "a slab chunk and two array chunks: {build:?}");
 }
+
+/// A build its census refuses (ADR-0154 D1: validate before allocation):
+/// a second value under a registered name is `Census`, answered before
+/// any allocation. Red where the arrays build
+/// before the slab's row registers: their chunks are requested, then freed.
+#[test]
+fn a_set_its_census_refuses_requests_nothing() {
+    const REFUSED: Cap = Cap::entries::<32>("census-owners", CapFill::Serving);
+    let (census, _mark) = CapCensus::new(CellId(3));
+    let kept = TimerSet::build(OWNERS, &census).expect("the name's first value");
+    let before = Counters::read();
+    let refused = TimerSet::build(REFUSED, &census).map(drop);
+    let window = Counters::read().since(before);
+    assert_eq!(refused, Err(CapError::Census), "a second value under one name");
+    assert_eq!(window.requests, 0, "a census refusal allocated: {window:?}");
+    drop(kept);
+}
