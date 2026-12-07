@@ -3415,12 +3415,26 @@ expect red "shipping: a default reaches a bench-fixture forwarder" env INF_CHECK
 root=$(printf '%s' "${body/default = /no-default = }" | manifest ship-bench-fixture-forwarder)
 expect green "shipping: bench-fixture forwarded by a non-default feature (infinityd's shape)" env INF_CHECK_ROOT="$root" $SHIP
 
+# Every `bench-*` feature is fenced by its name: one no row names reads red.
+IFS= read -r -d '' body <<'EOF' || true
+[package]
+name = "fake"
+
+[dependencies]
+inf-server = { workspace = true, features = ["bench-diagnostics"] }
+EOF
+root=$(printf '%s' "$body" | manifest ship-bench-diagnostics)
+expect_red_because "shipping: a normal edge requests inf-server's bench-diagnostics" \
+    'violation: .*"bench-diagnostics"' \
+    env INF_CHECK_ROOT="$root" $SHIP
+
 # The resolver pass reads `cargo tree`, which no fixture root reaches: a stub
-# `cargo` on PATH answers each `-i <package>` with the package resolved and,
-# only when `-e` carries `features`, a planted feature enabled: on the
-# workspace's graph `<package>:<feature>` (SHIP_PLANT), on one shipping
-# package's own graph `<shipping package>/<package>:<feature>`
-# (SHIP_PLANT_ONE, read under `-p`). The manifests are the tree's own. One
+# `cargo` on PATH answers each `-i <package>`, or a shipping package's whole
+# graph without one, with the package resolved and, only when `-e` carries
+# `features`, a planted feature enabled: on the workspace's graph
+# `<package>:<feature>` (SHIP_PLANT), on one shipping package's own graph
+# `<shipping package>/<package>:<feature>` (SHIP_PLANT_ONE, read under `-p`,
+# by `-i <package>` and by the whole graph). The manifests are the tree's own. One
 # red per fenced feature on the workspace's graph, so a misspelled `FENCED`
 # row matches nothing and reads OK no more, and one per shipping package on
 # its own graph, so its arm's pattern and package list go red when broken.
@@ -3437,7 +3451,7 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
-echo "$package v0.0.0 (/fixture)"
+echo "${package:-$shipping} v0.0.0 (/fixture)"
 case ",$edges," in
     *,features,*) ;;
     *) exit 0 ;;
@@ -3447,8 +3461,8 @@ if [ "$workspace" -eq 1 ] && [ "${SHIP_PLANT%%:*}" = "$package" ]; then
 fi
 one=${SHIP_PLANT_ONE#*/}
 if [ -n "$shipping" ] && [ "${SHIP_PLANT_ONE%%/*}" = "$shipping" ] \
-    && [ "${one%%:*}" = "$package" ]; then
-    echo "├── $package feature \"${one#*:}\""
+    && { [ -z "$package" ] || [ "${one%%:*}" = "$package" ]; }; then
+    echo "├── ${one%%:*} feature \"${one#*:}\""
 fi
 STUB
 chmod +x "$work/ship-cargo/cargo"
@@ -3456,7 +3470,8 @@ expect green "shipping: the resolver pass reads a clean graph" \
     env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= SHIP_PLANT_ONE= $SHIP
 for plant in inf-foundation:collision-oracle inf-foundation:fault-points \
     inf-store:collision-oracle inf-store:test-support inf-runtime:fault-points \
-    inf-server:fault-points inf-server:bench-fixture inf-doc:test-support inf-wire:bench-fixture; do
+    inf-server:fault-points inf-server:bench-fixture inf-server:bench-diagnostics \
+    inf-doc:test-support inf-wire:bench-fixture; do
     expect_red_because "shipping: the resolver pass reads $plant enabled" \
         "enables a banned ${plant%%:*} feature" \
         env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT="$plant" \
@@ -3472,6 +3487,14 @@ expect_red_because "shipping: infinityd's own graph resolves inf-wire:bench-fixt
     "infinityd alone resolves a banned inf-wire feature" \
     env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= \
     SHIP_PLANT_ONE="infinityd/inf-wire:bench-fixture" $SHIP
+# The whole-graph pass reads a bench feature on each shipping package's own
+# graph, of a package no row names and of one a row names.
+for plant in infinityd/inf-log:bench-new inf/inf-server:bench-diagnostics; do
+    expect_red_because "shipping: ${plant%%/*}'s own graph enables ${plant#*/}" \
+        "${plant%%/*} alone resolves a bench feature" \
+        env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= \
+        SHIP_PLANT_ONE="$plant" $SHIP
+done
 
 # A build's output is a directory holding Cargo's CACHEDIR.TAG, never one named `target`
 # (scripts/source-files.sh): a violating manifest under an untagged `target` is read and red;
