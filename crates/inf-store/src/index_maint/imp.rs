@@ -1657,9 +1657,18 @@ impl CellIndexes {
 
     /// The publishing write ran (ADR-0223 D5, step 5): the record writer
     /// and the in-place lane's version bump, its two sites, mark the
-    /// admit's keys `Published`.
+    /// admit's keys `Published`. Only a noted admit has keys: a write
+    /// where no index is pays this one test, the marking cold and out of line.
+    #[inline]
     pub(crate) fn publish(&mut self, admit: IdxAdmit) {
-        let AdmitKind::Noted { slot, source } = admit.kind() else { return };
+        if let AdmitKind::Noted { slot, source } = admit.kind() {
+            self.publish_noted(slot, source);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn publish_noted(&mut self, slot: u32, source: Option<u32>) {
         debug_assert!(self.scratch.open, "a noted admit publishes inside its bracket");
         for slot in core::iter::once(slot).chain(source) {
             let wk = &mut self.scratch.write_keys[slot as usize];
@@ -2678,8 +2687,13 @@ impl CellStore {
     /// with a live index: the zero-index store's funnel takes `unindexed`, a
     /// constant, on its one branch before any `Result` is built.
     ///
+    /// Cold and out of line, so the zero-index funnel carries none of its
+    /// code; an indexed write pays one call.
+    ///
     /// # Errors
     /// The live lane's refusal; nothing changed.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn idx_prospect(
         &mut self,
         lane: AdmitLane,
@@ -2725,8 +2739,13 @@ impl CellStore {
     /// live index: the zero-index store's rename takes `unindexed` on its one
     /// branch before any `Result` is built.
     ///
+    /// Cold and out of line, so the zero-index funnel carries none of its
+    /// code; an indexed write pays one call.
+    ///
     /// # Errors
     /// The refusal; nothing changed.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn idx_admit_move(
         &mut self,
         source: &[u8],
