@@ -9,9 +9,9 @@ use inf_doc::{MatchValue, PathProgram, TapeDoc};
 use inf_foundation::{KeyHasher, fault};
 
 use super::{
-    BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, PathMutation,
-    RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX,
-    programs_disjoint,
+    BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, Ordinals,
+    PathMutation, RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,
+    WRITE_SET_LINEAR_MAX, programs_disjoint,
 };
 use crate::doc;
 use crate::index::Index;
@@ -204,13 +204,24 @@ enum Stage {
 /// version bump takes it: the two writes that mark its keys `Published`.
 /// No admit, no publication. Dropped unwritten, its key stays staged and
 /// the commit-half drops the stage: no funnel undoes anything.
+///
+/// One word, so the funnels move it whole, in a register or one store, never
+/// through the stack in parts. Its low half is the noted key's slot and its
+/// high half the move's source, [`NO_SLOT`] for none; a low half of `NO_SLOT`
+/// names no key, and the high half is then the code of the constant it is.
 #[must_use = "an admit is taken by the write that publishes it"]
-#[derive(Debug)]
-pub(crate) struct IdxAdmit {
-    kind: AdmitKind,
-}
+#[repr(transparent)]
+pub(crate) struct IdxAdmit(u64);
 
-#[derive(Debug)]
+const _: () = assert!(size_of::<IdxAdmit>() == size_of::<u64>(), "an admit is one word");
+const _: () = assert!(align_of::<IdxAdmit>() == align_of::<u64>(), "an admit aligns as a word");
+
+/// The slot no write-set key takes: a request carries at most `u32::MAX`
+/// argv entries, its command's name one of them, so every slot is below it.
+const NO_SLOT: u32 = u32::MAX;
+
+/// What an admit's word says.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum AdmitKind {
     /// No index this write maintains: none is live on the store, the
     /// replay dial leaves the record unmaintained (ADR-0223 D7), or a
@@ -228,10 +239,48 @@ enum AdmitKind {
 }
 
 impl IdxAdmit {
+    /// The word that says `kind`: the one place an admit is encoded.
+    const fn of(kind: AdmitKind) -> IdxAdmit {
+        let (slot, high) = match kind {
+            AdmitKind::Unindexed => (NO_SLOT, 0),
+            AdmitKind::Unchanged => (NO_SLOT, 1),
+            AdmitKind::Degraded => (NO_SLOT, 2),
+            AdmitKind::Noted { slot, source: Some(source) } => (slot, source),
+            // The plant: a moveless admit's high half written 0, a move's
+            // source at slot 0.
+            AdmitKind::Noted { slot, source: None } => {
+                (slot, if cfg!(inf_canary_admit_moveless_word) { 0 } else { NO_SLOT })
+            }
+        };
+        IdxAdmit(((high as u64) << 32) | slot as u64)
+    }
+
+    /// What the word says: the one place an admit is decoded.
+    fn kind(&self) -> AdmitKind {
+        // In range: each half is 32 bits wide.
+        let (slot, high) = (self.0 as u32, (self.0 >> 32) as u32);
+        match (slot, high) {
+            (NO_SLOT, 0) => AdmitKind::Unindexed,
+            (NO_SLOT, 1) => AdmitKind::Unchanged,
+            (NO_SLOT, code) => {
+                debug_assert_eq!(code, 2, "only `IdxAdmit::of` writes an admit's word");
+                AdmitKind::Degraded
+            }
+            (slot, NO_SLOT) => AdmitKind::Noted { slot, source: None },
+            (slot, source) => AdmitKind::Noted { slot, source: Some(source) },
+        }
+    }
+
     /// Whether the write carries the document's bytes verbatim: the
     /// writer checks that it does.
     pub(crate) fn is_unchanged(&self) -> bool {
-        matches!(self.kind, AdmitKind::Unchanged)
+        self.kind() == AdmitKind::Unchanged
+    }
+}
+
+impl core::fmt::Debug for IdxAdmit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("IdxAdmit").field(&self.kind()).finish()
     }
 }
 
@@ -477,10 +526,7 @@ impl Taking<'_> {
 
 impl Drop for Taking<'_> {
     fn drop(&mut self) {
-        let mut taken = self.taken;
-        while taken != 0 {
-            let ord = taken.trailing_zeros() as usize;
-            taken &= taken - 1;
+        for ord in Ordinals::of(self.taken) {
             self.table.tree_at(ord).undo();
         }
     }
@@ -506,8 +552,27 @@ fn reserve_stop(refused: OrderedMapError) -> EvalStop {
 
 /// The inserts a bracket's stages can make, per attach ordinal, when a
 /// participating tree gains at least one: only this asks a tree for
-/// capacity, so a diff with no insert is never refused for it (I6).
+/// capacity, so a diff with no insert is never refused for it (I6). The
+/// admit that reads it builds it in its own frame and lends it: it is 256
+/// bytes, and a move would copy them. A slot is read at an ordinal a walk
+/// over the participating set yields; it has no walk of its own.
 struct Inserts([u32; INDEXES_PER_NODE_MAX]);
+
+impl Inserts {
+    fn new() -> Inserts {
+        Inserts([0; INDEXES_PER_NODE_MAX])
+    }
+
+    /// One more insert the diff can make into the tree at `ord`.
+    fn add(&mut self, ord: usize) {
+        self.0[ord] += 1;
+    }
+
+    /// The inserts the diff can make into the tree at `ord`.
+    fn at(&self, ord: usize) -> u32 {
+        self.0[ord]
+    }
+}
 
 /// Step 1's two passes over the write set (ADR-0223 D15): the holders, then
 /// the building index on what they left of each key's meter.
@@ -552,19 +617,15 @@ pub(crate) enum InsertEnd {
 }
 
 /// Stops each index whose bit `mask` sets, with `cause`.
-fn stop_set(table: &mut AttachTable, mut mask: u64, cause: StopCause) {
-    while mask != 0 {
-        let ord = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
+fn stop_set(table: &mut AttachTable, mask: u64, cause: StopCause) {
+    for ord in Ordinals::of(mask) {
         table.stop(ord, cause);
     }
 }
 
 /// Closes the reservation of every tree whose bit `reserved` sets.
-fn close_trees(table: &mut AttachTable, mut reserved: u64, keep: Keep) {
-    while reserved != 0 {
-        let ord = reserved.trailing_zeros() as usize;
-        reserved &= reserved - 1;
+fn close_trees(table: &mut AttachTable, reserved: u64, keep: Keep) {
+    for ord in Ordinals::of(reserved) {
         table.tree_at(ord).close(keep);
     }
 }
@@ -761,12 +822,7 @@ impl CellIndexes {
 
     /// The marked trees.
     pub(crate) fn marked(&self) -> impl Iterator<Item = IndexId> {
-        let mut mask = self.mask();
-        core::iter::from_fn(move || {
-            let ord = (mask != 0).then(|| mask.trailing_zeros() as usize)?;
-            mask &= mask - 1;
-            self.table.entries().nth(ord).map(|e| e.id())
-        })
+        Ordinals::of(self.mask()).filter_map(|ord| self.table.entries().nth(ord).map(|e| e.id()))
     }
 
     /// One trim step of `id`'s tree; answers the allocations freed.
@@ -1040,10 +1096,7 @@ impl CellIndexes {
             return Ok(());
         }
         let mut refusal = None;
-        for (ord, state) in self.table.states().enumerate() {
-            if self.table.lost() & (1 << ord) == 0 {
-                continue;
-            }
+        for ord in Ordinals::of(self.table.lost()) {
             // The plant: the window refuses the whole store.
             let untouched = !cfg!(inf_canary_window_refuses_store)
                 && pruned.is_some_and(|path| self.table.disjoint(ord, path));
@@ -1051,7 +1104,7 @@ impl CellIndexes {
                 continue;
             }
             if refusal != Some(IdxMaintRefusal::RebuildWindowStopped) {
-                refusal = Some(window_refusal(state));
+                refusal = Some(window_refusal(self.table.state_at(ord)));
             }
         }
         match refusal {
@@ -1433,8 +1486,9 @@ impl CellIndexes {
             DiffEnd::Applied { touched } => {
                 // Cardinality reconciliation (ADR-0072 D5): tree len
                 // and its attribution agree after every bracket.
-                for (ord, (_, tree)) in self.table.trees().enumerate() {
-                    if touched & (1 << ord) != 0 {
+                if cfg!(debug_assertions) {
+                    for ord in Ordinals::of(touched) {
+                        let tree = self.table.tree_at(ord);
                         debug_assert_eq!(tree.len(), tree.memory().entries);
                     }
                 }
@@ -1453,15 +1507,16 @@ impl CellIndexes {
 
     /// A form change whose canonical bytes are equal (`json_morph`): no
     /// index effect, nothing staged.
+    #[inline]
     pub(crate) fn unindexed(&self) -> IdxAdmit {
-        IdxAdmit { kind: AdmitKind::Unindexed }
+        IdxAdmit::of(AdmitKind::Unindexed)
     }
 
     /// A record rewritten with its document carried verbatim (`EXPIRE`,
     /// `PERSIST`): no entry changes, so nothing is staged and nothing can
     /// refuse; the commit-half evaluates the key as it finds it.
     pub(crate) fn unchanged(&self) -> IdxAdmit {
-        IdxAdmit { kind: AdmitKind::Unchanged }
+        IdxAdmit::of(AdmitKind::Unchanged)
     }
 
     /// The slot the open bracket noted `key` in. A live document write
@@ -1604,7 +1659,7 @@ impl CellIndexes {
     /// and the in-place lane's version bump, its two sites, mark the
     /// admit's keys `Published`.
     pub(crate) fn publish(&mut self, admit: IdxAdmit) {
-        let AdmitKind::Noted { slot, source } = admit.kind else { return };
+        let AdmitKind::Noted { slot, source } = admit.kind() else { return };
         debug_assert!(self.scratch.open, "a noted admit publishes inside its bracket");
         for slot in core::iter::once(slot).chain(source) {
             let wk = &mut self.scratch.write_keys[slot as usize];
@@ -1631,12 +1686,13 @@ impl CellIndexes {
         mark: ScratchMark,
         staged: Result<Stage, IdxMaintRefusal>,
     ) -> Result<IdxAdmit, IdxMaintRefusal> {
-        let refusal = match staged.map(|stage| (stage, self.stage_inserts())) {
-            Ok((stage, None)) => {
+        let mut ins = Inserts::new();
+        let refusal = match staged.map(|stage| (stage, self.stage_inserts(&mut ins))) {
+            Ok((stage, false)) => {
                 self.relax_trees();
                 return Ok(self.staged(slot, source, stage));
             }
-            Ok((stage, Some(ins))) => match self.reserve_trees(ins, admit_site(lane, stage)) {
+            Ok((stage, true)) => match self.reserve_trees(&ins, admit_site(lane, stage)) {
                 Ok(()) => return Ok(self.staged(slot, source, stage)),
                 Err(refusal) => refusal,
             },
@@ -1658,7 +1714,7 @@ impl CellIndexes {
                     self.replay_backstop();
                 }
                 self.clear_scratch();
-                Ok(IdxAdmit { kind: AdmitKind::Degraded })
+                Ok(IdxAdmit::of(AdmitKind::Degraded))
             }
         }
     }
@@ -1670,9 +1726,11 @@ impl CellIndexes {
             self.scratch.write_keys[slot].admit = AdmitState::Staged(stage);
         }
         self.debug_assert_left_out();
-        // In range: a slot indexes the write set, a request's keys.
+        // In range: a slot indexes the write set, a request's keys, below
+        // `NO_SLOT`.
         let (slot, source) = (slot as u32, source.map(|s| s as u32));
-        IdxAdmit { kind: AdmitKind::Noted { slot, source } }
+        debug_assert!(slot != NO_SLOT && source != Some(NO_SLOT), "a slot is below `NO_SLOT`");
+        IdxAdmit::of(AdmitKind::Noted { slot, source })
     }
 
     /// Step 4's insert half over one state (ADR-0223 D15): the holders by
@@ -1958,10 +2016,10 @@ impl CellIndexes {
     /// under a `Utf8` index is a sparse skip either side of the patch), by
     /// share: a never-kept builder's apart.
     fn fixed8_gains(&self) -> Spans {
-        let (mask, apart) = (self.scratch.participating, self.scratch.apart_ord());
+        let apart = self.scratch.apart_ord();
         let mut gains = Spans::default();
-        for (ord, entry) in self.table.entries().enumerate() {
-            if mask & (1 << ord) == 0 || !entry.key_type().fixed8() {
+        for ord in Ordinals::of(self.scratch.participating) {
+            if !self.table.key_type_at(ord).fixed8() {
                 continue;
             }
             let share = if apart == Some(ord) { &mut gains.build } else { &mut gains.held };
@@ -1977,7 +2035,7 @@ impl CellIndexes {
     /// tree no insert reaches asks the allocator nothing and refuses
     /// nothing (I6): a share it holds, from a stage since discarded,
     /// relaxes. Refused, every tree is as this admit found it (I3).
-    fn reserve_trees(&mut self, Inserts(ins): Inserts, site: Site) -> Result<(), IdxMaintRefusal> {
+    fn reserve_trees(&mut self, ins: &Inserts, site: Site) -> Result<(), IdxMaintRefusal> {
         // The plant: an admit that reserves nothing, so the commit-half's
         // draws grow their pools after the publication.
         if cfg!(inf_canary_admit_reserves_nothing) {
@@ -1990,13 +2048,9 @@ impl CellIndexes {
         let keys = self.scratch.write_keys.len();
         let mut taking = Taking { table: &mut self.table, taken: 0, chunks: 0 };
         let (mut refused, mut short) = (None, None);
-        for (ord, &ins) in ins.iter().enumerate() {
-            let bit = 1 << ord;
-            if mask & bit == 0 {
-                continue;
-            }
-            let Some(ins) = NonZeroU32::new(ins) else {
-                if held & bit != 0 {
+        for ord in Ordinals::of(mask) {
+            let Some(ins) = NonZeroU32::new(ins.at(ord)) else {
+                if held & (1 << ord) != 0 {
                     taking.relax(ord);
                 }
                 continue;
@@ -2032,41 +2086,34 @@ impl CellIndexes {
         }
     }
 
-    /// The inserts the commit-half's diff can make, per attach ordinal, over
-    /// the write set: an image stage's entries its key's pre-image lacks,
-    /// one a participating `Fixed8` tree for an in-place stage, and none
-    /// for a key that re-evaluates to `new ⊆ old`. `None` when no
-    /// participating tree gains an entry: the `ins = 0` arm.
-    fn stage_inserts(&mut self) -> Option<Inserts> {
-        let mut ins = [0u32; INDEXES_PER_NODE_MAX];
+    /// Adds to `ins` the inserts the commit-half's diff can make, per attach
+    /// ordinal, over the write set: an image stage's entries its key's
+    /// pre-image lacks, one a participating `Fixed8` tree for an in-place
+    /// stage, and none for a key that re-evaluates to `new ⊆ old`. `false`
+    /// when no participating tree gains an entry: the `ins = 0` arm.
+    fn stage_inserts(&mut self, ins: &mut Inserts) -> bool {
         for slot in 0..self.scratch.write_keys.len() {
             match self.scratch.write_keys[slot].admit {
                 AdmitState::Staged(Stage::Image) | AdmitState::Published(Stage::Image) => {
-                    self.scratch.image_inserts(slot, &mut ins);
+                    self.scratch.image_inserts(slot, ins);
                 }
                 AdmitState::Staged(Stage::InPlace) | AdmitState::Published(Stage::InPlace) => {
-                    let mask = self.scratch.participating;
-                    for (ord, entry) in self.table.entries().enumerate() {
-                        if mask & (1 << ord) != 0 && entry.key_type().fixed8() {
-                            ins[ord] += 1;
+                    for ord in Ordinals::of(self.scratch.participating) {
+                        if self.table.key_type_at(ord).fixed8() {
+                            ins.add(ord);
                         }
                     }
                 }
                 AdmitState::Unadmitted => {}
             }
         }
-        let mask = self.scratch.participating;
-        let gains = ins.iter().enumerate().any(|(ord, &n)| n > 0 && mask & (1 << ord) != 0);
-        gains.then_some(Inserts(ins))
+        Ordinals::of(self.scratch.participating).any(|ord| ins.at(ord) > 0)
     }
 
     /// The `ins = 0` arm's trees (I6): every held share relaxes, and
     /// nothing is asked of the allocator.
     fn relax_trees(&mut self) {
-        let mut held = self.scratch.reserved;
-        while held != 0 {
-            let ord = held.trailing_zeros() as usize;
-            held &= held - 1;
+        for ord in Ordinals::of(self.scratch.reserved) {
             self.table.tree_at(ord).relax();
         }
     }
@@ -2303,10 +2350,10 @@ impl<'c> BracketDiff<'_, 'c> {
         for member in view.members() {
             let Some(root) = ctx.doc_root(member) else { continue };
             let mut own = StateMeter::removal(caps);
-            let mut ords = *participating;
-            while ords != 0 && !swept {
-                let ord = ords.trailing_zeros() as usize;
-                ords &= ords - 1;
+            for ord in Ordinals::of(*participating) {
+                if swept {
+                    break;
+                }
                 let Some(mut index) = table.measured_at(ord) else { continue };
                 let shares = cfg!(inf_canary_alias_members_share_walk);
                 let meter = if shares { &mut shared } else { &mut own };
@@ -2627,8 +2674,9 @@ impl CellStore {
         idx.apply(mode, &AliasCtx { arena, index, docs, hasher }, max_matches, keep);
     }
 
-    /// `prospect` for `key`'s publication of `idoc` (ADR-0223 D5): the
-    /// zero-index store pays one branch.
+    /// `prospect` for `key`'s publication of `idoc` (ADR-0223 D5), on a store
+    /// with a live index: the zero-index store's funnel takes `unindexed`, a
+    /// constant, on its one branch before any `Result` is built.
     ///
     /// # Errors
     /// The live lane's refusal; nothing changed.
@@ -2638,9 +2686,6 @@ impl CellStore {
         key: &[u8],
         idoc: &[u8],
     ) -> Result<IdxAdmit, IdxMaintRefusal> {
-        if !self.idx.is_active() {
-            return Ok(self.idx.unindexed());
-        }
         let (hash, max_matches) = (self.hash_key(key), self.cfg.doc_max_path_matches);
         self.idx.prospect(lane, hash, key, idoc, max_matches)
     }
@@ -2676,7 +2721,9 @@ impl CellStore {
         };
     }
 
-    /// `admit_move` for a rename of `source` onto `target`.
+    /// `admit_move` for a rename of `source` onto `target`, on a store with a
+    /// live index: the zero-index store's rename takes `unindexed` on its one
+    /// branch before any `Result` is built.
     ///
     /// # Errors
     /// The refusal; nothing changed.
@@ -2685,9 +2732,6 @@ impl CellStore {
         source: &[u8],
         target: &[u8],
     ) -> Result<IdxAdmit, IdxMaintRefusal> {
-        if !self.idx.is_active() {
-            return Ok(self.idx.unindexed());
-        }
         let (source_hash, target_hash) = (self.hash_key(source), self.hash_key(target));
         self.idx.admit_move((source_hash, source), (target_hash, target))
     }
@@ -2826,4 +2870,58 @@ fn peek_doc_root<'a>(
     let addr = index.find(hash, |addr| record_at(arena, addr).key() == key)?;
     let len = record_at(arena, addr).encoded_len();
     doc::doc_root_at(arena, docs, addr, len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AdmitKind, IdxAdmit, NO_SLOT};
+
+    /// A write set's slots at their edges: the first two, and the last below
+    /// `NO_SLOT`. As a move's source each also stands where the high half's
+    /// three constant codes stand (0, 1 and 2), there beside a key's slot.
+    const SLOTS: [u32; 4] = [0, 1, 2, NO_SLOT - 1];
+
+    /// Every kind an admit can say: each constant, and a noted key at every
+    /// slot edge with no source and with every source edge.
+    fn every_kind() -> Vec<AdmitKind> {
+        let mut kinds = vec![AdmitKind::Unindexed, AdmitKind::Unchanged, AdmitKind::Degraded];
+        for slot in SLOTS {
+            kinds.push(AdmitKind::Noted { slot, source: None });
+            kinds.extend(SLOTS.map(|source| AdmitKind::Noted { slot, source: Some(source) }));
+        }
+        kinds
+    }
+
+    /// An admit's word is encoded in `IdxAdmit::of` and decoded in `kind`
+    /// alone, so each kind must read back as itself: the oracle is the kind
+    /// the word was made from. A bad encode that folds two kinds into one
+    /// word (a moveless admit read back as a move from slot 0) is red here.
+    #[test]
+    fn every_admit_kind_reads_back_from_its_word() {
+        let mut made = [false; 4];
+        for kind in every_kind() {
+            // Names every variant: a new one stops this build until it joins
+            // `every_kind` and this table.
+            let variant = match kind {
+                AdmitKind::Unindexed => 0,
+                AdmitKind::Unchanged => 1,
+                AdmitKind::Degraded => 2,
+                AdmitKind::Noted { .. } => 3,
+            };
+            made[variant] = true;
+            let admit = IdxAdmit::of(kind);
+            assert_eq!(admit.kind(), kind, "an admit reads back as the kind it was made from");
+            assert_eq!(admit.is_unchanged(), kind == AdmitKind::Unchanged, "{kind:?}");
+        }
+        assert_eq!(made, [true; 4], "every variant of the kind is made");
+    }
+
+    /// A word whose low half names no key and whose high half is no constant's
+    /// code is one `IdxAdmit::of` never writes: the decode refuses it.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "only `IdxAdmit::of` writes an admit's word")]
+    fn a_constant_code_past_the_three_is_refused() {
+        let _ = IdxAdmit((3 << 32) | u64::from(NO_SLOT)).kind();
+    }
 }

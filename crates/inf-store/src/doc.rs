@@ -1299,7 +1299,12 @@ impl CellStore {
             return Err(OpError::TooLarge);
         }
         let idoc = idoc.as_bytes();
-        let admit = self.idx_prospect(lane, key, idoc).map_err(OpError::IndexMaintenance)?;
+        // The zero-index store's admit is a constant: no `Result` on its path.
+        let admit = if self.idx.is_active() {
+            self.idx_prospect(lane, key, idoc).map_err(OpError::IndexMaintenance)?
+        } else {
+            self.idx.unindexed()
+        };
         self.json_publish_value(key, existing, idoc, meta, admit)
     }
 

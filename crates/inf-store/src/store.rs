@@ -1408,6 +1408,11 @@ impl CellStore {
             RecordKind::StringExtent => WriteKind::StringExtent,
             // After every resolve and early return, before the write (ADR-0223
             // D5): the target's image is the source's, under the target's ref.
+            // The zero-index store's admit is a constant: no `Result` on its path.
+            #[cfg(all(feature = "doc", not(inf_canary_admit_before_resolve)))]
+            RecordKind::JsonDoc if !self.idx.is_active() => {
+                WriteKind::JsonDoc(self.idx.unindexed())
+            }
             #[cfg(all(feature = "doc", not(inf_canary_admit_before_resolve)))]
             RecordKind::JsonDoc => WriteKind::JsonDoc(
                 self.idx_admit_move(source, target).map_err(OpError::IndexMaintenance)?,

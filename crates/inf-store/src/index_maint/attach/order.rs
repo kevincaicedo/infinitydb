@@ -9,9 +9,9 @@ use inf_doc::PathProgram;
 
 use super::{AttachState, AttachTable, AttachedIndex, EntryStates, Kept, WalkToken};
 use crate::index_key::IndexKeyType;
-use crate::index_maint::IdxCounters;
 use crate::index_maint::meter::PlanLen;
 use crate::index_maint::verdict::Role;
+use crate::index_maint::{IdxCounters, Ordinals};
 use crate::index_maint::{PathMutation, programs_disjoint};
 use crate::index_registry::IndexId;
 use crate::index_trim::MarkedTree;
@@ -48,9 +48,9 @@ pub(crate) enum HookSet {
 /// builder, the other kept by ordinal, then a builder that is not kept.
 /// Five words on the stack; nothing allocated.
 pub(crate) struct MeasurePlan {
-    holders: u64,
+    holders: Ordinals,
     /// The kept that neither hold nor build: counted (ADR-0223 D18).
-    kept: u64,
+    kept: Ordinals,
     building: Option<usize>,
     /// The building one is kept (ADR-0223 D18): a held role.
     building_kept: bool,
@@ -61,7 +61,7 @@ pub(crate) struct MeasurePlan {
 impl MeasurePlan {
     /// The indexes still planned: T's `n` (ADR-0223 D15).
     pub(crate) fn len(&self) -> PlanLen {
-        let counted = (self.holders | self.kept).count_ones() as usize;
+        let counted = (self.holders.mask() | self.kept.mask()).count_ones() as usize;
         PlanLen(counted + usize::from(self.building.is_some()))
     }
 
@@ -73,7 +73,7 @@ impl MeasurePlan {
 
     /// The ordinals still planned, each one bit, in no order.
     pub(crate) fn mask(&self) -> u64 {
-        self.holders | self.kept | self.building.map_or(0, |ord| 1 << ord)
+        self.holders.mask() | self.kept.mask() | self.building.map_or(0, |ord| 1 << ord)
     }
 
     /// Whether a planned index is owed its evaluation, not a count.
@@ -182,13 +182,6 @@ fn measured(state: AttachState) -> bool {
     }
 }
 
-/// The lowest ordinal of `mask`, taken from it.
-fn take_lowest(mask: &mut u64) -> usize {
-    let ord = mask.trailing_zeros() as usize;
-    *mask &= *mask - 1;
-    ord
-}
-
 /// A builder's role in a plan: a kept one is held (ADR-0223 D15, D18).
 fn builder_role(kept: bool) -> Role {
     if kept { Role::KeptBuilding } else { Role::Building }
@@ -197,8 +190,13 @@ fn builder_role(kept: bool) -> Role {
 impl AttachTable {
     /// The plan of one half over this table's states.
     pub(crate) fn plan(&self, half: Half) -> MeasurePlan {
-        let mut plan =
-            MeasurePlan { holders: 0, kept: 0, building: None, building_kept: false, counted: 0 };
+        let mut plan = MeasurePlan {
+            holders: Ordinals::default(),
+            kept: Ordinals::default(),
+            building: None,
+            building_kept: false,
+            counted: 0,
+        };
         // Only the insert halves read *kept* (ADR-0223 D18). The plant: step
         // 4 counts no kept index.
         let reads_kept = match half {
@@ -227,11 +225,13 @@ impl AttachTable {
         // A kept index that neither holds nor builds is counted (ADR-0223
         // D18): queued, parked or vetoed. In a walk one it struck is not; a
         // strike of a dead walk reads as kept.
-        if reads_kept {
+        let kept = if reads_kept {
             let struck = walking.map_or(0, |token| self.struck_by(token));
-            plan.kept = masks.waiting & masks.kept & !struck & !absent;
-        }
-        let rest = !absent & !plan.kept;
+            masks.waiting & masks.kept & !struck & !absent
+        } else {
+            0
+        };
+        let rest = !absent & !kept;
         // The building one: in a walk the walking index, pruned or not; else
         // a builder unpruned. Where two build (a defect), the higher stands.
         let building = match walking {
@@ -252,13 +252,14 @@ impl AttachTable {
         if walking.is_some() && cfg!(inf_canary_walk_counts_neighbours) {
             holding |= masks.waiting;
         }
-        plan.holders = holding & unpruned & rest;
+        let holders = holding & unpruned & rest;
         // A walk's walking index is evaluated; an insert's pruned builder
         // counted; the kept are counted in either.
         let evaluated = if walking.is_some() { plan.building } else { None };
-        plan.counted &= (plan.holders | plan.building.map_or(0, |ord| 1 << ord))
+        plan.counted &= (holders | plan.building.map_or(0, |ord| 1 << ord))
             & !evaluated.map_or(0, |ord| 1 << ord);
-        plan.counted |= plan.kept;
+        plan.counted |= kept;
+        (plan.holders, plan.kept) = (Ordinals::of(holders), Ordinals::of(kept));
         plan
     }
 
@@ -266,9 +267,7 @@ impl AttachTable {
     /// its entry, and only a walk's own document plans by token.
     fn struck_by(&self, token: WalkToken) -> u64 {
         let mut struck = 0;
-        let mut each = self.states.masks().struck;
-        while each != 0 {
-            let ord = take_lowest(&mut each);
+        for ord in Ordinals::of(self.states.masks().struck) {
             struck |= u64::from(self.states.kept(ord) == Kept::Struck(token)) << ord;
         }
         struck
@@ -277,9 +276,7 @@ impl AttachTable {
     /// The entries the walk `token` walks: one, or none where it ended.
     fn walked_by(&self, token: WalkToken) -> u64 {
         let mut walked = 0;
-        let mut each = self.states.masks().building;
-        while each != 0 {
-            let ord = take_lowest(&mut each);
+        for ord in Ordinals::of(self.states.masks().building) {
             let walks = self.states.state(ord) == AttachState::Building(token);
             walked |= u64::from(walks) << ord;
         }
@@ -294,10 +291,13 @@ impl AttachTable {
         let building_first = cfg!(inf_canary_building_measured_first) && plan.building.is_some();
         // The plant: a kept builder is measured after the other kept.
         let kept_leads = plan.building_kept && !cfg!(inf_canary_kept_walker_last);
-        let (ord, role) = if plan.holders != 0 && !building_first {
-            (take_lowest(&mut plan.holders), Role::Holder)
-        } else if plan.kept != 0 && !(kept_leads && plan.building.is_some()) {
-            (take_lowest(&mut plan.kept), Role::KeptCounted)
+        let holder = if building_first { None } else { plan.holders.next() };
+        let (ord, role) = if let Some(ord) = holder {
+            (ord, Role::Holder)
+        } else if !(kept_leads && plan.building.is_some())
+            && let Some(ord) = plan.kept.next()
+        {
+            (ord, Role::KeptCounted)
         } else {
             (plan.building.take()?, builder_role(plan.building_kept))
         };

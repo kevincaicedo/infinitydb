@@ -245,6 +245,58 @@ pub(crate) use imp::{
     AdmitLane, AliasCtx, CellIndexes, DeathHook, IdxAdmit, InPlaceAdmit, InsertEnd,
 };
 
+/// A set of a store's attach ordinals, bit `ord` for the index at `ord` (an
+/// attach block holds at most 64): the one walk over a bracket's indexes.
+/// It yields the set's ordinals ascending and visits no other, so a loop over
+/// a bracket's indexes costs the indexes it names, never the block's slots.
+#[cfg(feature = "doc")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ordinals(u64);
+
+#[cfg(feature = "doc")]
+impl Ordinals {
+    /// The ordinals whose bit `mask` sets.
+    #[inline]
+    pub(crate) fn of(mask: u64) -> Ordinals {
+        // The plant: the walk visits every slot up to the set's highest.
+        if cfg!(inf_canary_ordinals_every_slot) && mask != 0 {
+            return Ordinals(u64::MAX >> mask.leading_zeros());
+        }
+        Ordinals(mask)
+    }
+
+    /// The ordinals not yet visited, one bit each.
+    pub(crate) fn mask(&self) -> u64 {
+        self.0
+    }
+}
+
+#[cfg(feature = "doc")]
+impl Iterator for Ordinals {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.0 == 0 {
+            return None;
+        }
+        let ord = self.0.trailing_zeros() as usize;
+        self.0 &= self.0 - 1;
+        Some(ord)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.0.count_ones() as usize;
+        (left, Some(left))
+    }
+}
+
+#[cfg(feature = "doc")]
+impl ExactSizeIterator for Ordinals {}
+
+#[cfg(feature = "doc")]
+impl core::iter::FusedIterator for Ordinals {}
+
 /// Slim-build stub: no `doc`, no documents, no maintainable projections
 /// (a slim build refuses index-bearing catalogs — ADR-0216 D11.5). The
 /// inlined `false` folds every call site away, so slim binaries carry
@@ -297,6 +349,32 @@ mod tests {
 
     fn program(text: &str) -> PathProgram {
         compile(text.as_bytes()).expect("valid path")
+    }
+
+    /// The walk over a bracket's indexes visits exactly its set's ordinals,
+    /// ascending: the oracle reads each of the 64 bits apart. The masks hold
+    /// a gap below a set bit, where a walk of every slot visits an index the
+    /// set does not name; the empty set, the edges and the full set besides.
+    #[test]
+    fn the_ordinals_walk_visits_exactly_the_sets_bits_in_ascending_order() {
+        use super::Ordinals;
+        let mut masks = vec![0, 1, 1 << 63, u64::MAX, 0b1010, 0b100_0000, 0x8000_0000_0000_0001];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..256 {
+            // A fixed xorshift sequence: sparse and dense sets alike.
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            masks.push(state & (state >> 3));
+        }
+        for mask in masks {
+            let named: Vec<usize> = (0..64).filter(|&ord| (mask >> ord) & 1 == 1).collect();
+            let walk = Ordinals::of(mask);
+            let len = walk.len();
+            let walked: Vec<usize> = walk.collect();
+            assert_eq!(walked, named, "the walk visits exactly the ordinals of its set, ascending");
+            assert_eq!(len, named.len(), "the length of the walk is the size of its set");
+        }
     }
 
     /// Coverage is by **full key** on both membership paths (ADR-0139
