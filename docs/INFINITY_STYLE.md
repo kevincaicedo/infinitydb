@@ -458,14 +458,16 @@ measured cost, the unsafe version is wrong. Target: under 2% of lines.
   on a function or block:
   - the audited leaves `inf-simd`, `inf-alloc`, `inf-fabric`, and
     `inf_runtime::{affinity, cold, driver, executor, fence, hold, net,
-    kqueue, uring, signal}` (`fence` under a canary cfg alone);
+    kqueue, uring, signal}` (fence under a canary cfg alone);
   - the module-scoped regions `inf_doc::emit`, `inf_server::log_bytes`,
     `inf_probe::evict` and `inf_sim::{net, steel}`.
 - **What the gate sees.** It refuses a root with no attribute, a `deny`
   root outside the audited leaf set, a listed leaf that went `forbid`,
   an allow written exactly `allow(unsafe_code)` that is not
   module-scoped, and, in a crate the list names by module, an allowed
-  module it omits or a listed one no allow names. In the crates those
+  module it omits or a listed one no allow names. Each backticked span in
+  the list is a leaf crate, `crate::path` or `crate::{path, …}`, outside
+  any parenthetical; it refuses any other. In the crates those
   roots build, a new unsafe block outside an allowed item is a compile
   error in every profile. It does not read an allow in another spelling
   (`#[allow(unsafe_code, reason = …)]`, `#[expect(unsafe_code)]`, a
