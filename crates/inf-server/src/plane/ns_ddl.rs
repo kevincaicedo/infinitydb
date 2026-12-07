@@ -144,10 +144,19 @@ impl Admission {
         shared: &Rc<Shared<O, F>>,
         control: &ControlHandle,
     ) -> bool {
-        let Some(Admission::First(unit)) = admission.take() else {
-            control.note_ddl_repaced();
-            *admission = Some(Admission::Paced);
-            return false;
+        let unit = match admission.take() {
+            Some(Admission::First(unit)) => unit,
+            Some(Admission::Paced) => {
+                control.note_ddl_repaced();
+                *admission = Some(Admission::Paced);
+                return false;
+            }
+            // A memory DDL holds no pacing unit, and the writer answers it
+            // `Paceable` never: no pace, and no repace counted.
+            None => {
+                debug_assert!(false, "a DDL with no tombstone admission paced");
+                return false;
+            }
         };
         *admission = Some(Admission::Paced);
         control.note_ddl_paced();
@@ -750,20 +759,20 @@ fn ddl_refusal_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
         DdlRefusal::NameExists => ns_error_reply(shared, proto, inf_store::NsError::Exists),
         DdlRefusal::PendingConflict => error_reply(shared, proto, DDL_PENDING_CONFLICT),
         DdlRefusal::IdNotNext => error_reply(shared, proto, DDL_ID_NOT_NEXT),
-        DdlRefusal::TombstoneCapacity(TombstoneHeld::Paceable | TombstoneHeld::Busy) => {
-            control.note_capacity_refused(true);
+        DdlRefusal::TombstoneCapacity(held @ (TombstoneHeld::Paceable | TombstoneHeld::Busy)) => {
+            control.note_capacity_refused(held);
             error_reply(shared, proto, Refusal::CapacityBusy(Domain::Catalog).render())
         }
-        DdlRefusal::TombstoneCapacity(TombstoneHeld::Limit) => {
-            control.note_capacity_refused(false);
+        DdlRefusal::TombstoneCapacity(held @ TombstoneHeld::Limit) => {
+            control.note_capacity_refused(held);
             error_reply(shared, proto, Refusal::LimitReached(Domain::Catalog).render())
         }
-        DdlRefusal::TieredCapacity(TieredHeld::Busy) => {
-            control.note_tiered_refused(true);
+        DdlRefusal::TieredCapacity(held @ TieredHeld::Busy) => {
+            control.note_tiered_refused(held);
             error_reply(shared, proto, Refusal::CapacityBusy(Domain::TieredNamespace).render())
         }
-        DdlRefusal::TieredCapacity(TieredHeld::Limit) => {
-            control.note_tiered_refused(false);
+        DdlRefusal::TieredCapacity(held @ TieredHeld::Limit) => {
+            control.note_tiered_refused(held);
             error_reply(shared, proto, Refusal::LimitReached(Domain::TieredNamespace).render())
         }
     }

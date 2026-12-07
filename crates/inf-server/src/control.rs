@@ -1992,18 +1992,25 @@ impl ControlHandle {
         self.gauges.repaced.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Counts a durable DDL refused at the cap as the client sees it.
-    pub(crate) fn note_capacity_refused(&self, busy: bool) {
+    /// Counts a durable DDL refused at the cap as the client sees it: a
+    /// paceable or busy book as busy, a full one as the limit.
+    pub(crate) fn note_capacity_refused(&self, held: TombstoneHeld) {
         let gauges = &self.gauges;
-        let counter = if busy { &gauges.refused_busy } else { &gauges.refused_limit };
+        let counter = match held {
+            TombstoneHeld::Paceable | TombstoneHeld::Busy => &gauges.refused_busy,
+            TombstoneHeld::Limit => &gauges.refused_limit,
+        };
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts a tiered `CREATE` refused with every lifetime held, as the
     /// client sees it.
-    pub(crate) fn note_tiered_refused(&self, busy: bool) {
+    pub(crate) fn note_tiered_refused(&self, held: TieredHeld) {
         let gauges = &self.gauges;
-        let counter = if busy { &gauges.tiered_refused_busy } else { &gauges.tiered_refused_limit };
+        let counter = match held {
+            TieredHeld::Busy => &gauges.tiered_refused_busy,
+            TieredHeld::Limit => &gauges.tiered_refused_limit,
+        };
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
