@@ -30,19 +30,22 @@
 # exports constructors that forge what only the engine may build (an
 # `AliasView` with no enumeration behind it), for bare-tree suites. So is
 # `inf-doc`'s (ADR-0217 D8): the reference model's decode and the located
-# walk, which read a document with no meter a caller must hold.
+# walk, which read a document with no meter a caller must hold. So is
+# `bench-fixture` on `inf-wire` and its forwarder on `inf-server`: a command
+# table row no client of a shipped node may reach.
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=source-files.sh
 . "$SCRIPT_DIR/source-files.sh"
 cd "${INF_CHECK_ROOT:-$SCRIPT_DIR/..}"
 
-BANNED='collision-oracle|fault-points|test-support'
+BANNED='collision-oracle|fault-points|test-support|bench-fixture'
 # Resolver rows: `<package>:<its banned features>`.
 # `inf-runtime` and `inf-server` forward `fault-points` (the fabric gate's
 # first-generation hook and wrap count): fenced the same way.
 FENCED=('inf-foundation:collision-oracle|fault-points' 'inf-store:collision-oracle|test-support'
-    'inf-runtime:fault-points' 'inf-server:fault-points|test-support' 'inf-doc:test-support')
+    'inf-runtime:fault-points' 'inf-server:fault-points|test-support|bench-fixture'
+    'inf-doc:test-support' 'inf-wire:bench-fixture')
 fail=0
 
 manifests=()

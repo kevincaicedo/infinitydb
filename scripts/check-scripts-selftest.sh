@@ -3389,6 +3389,32 @@ EOF
 root=$(printf '%s' "$body" | manifest ship-test-support-dev)
 expect green "shipping: test-support declared, and requested on a dev edge only" env INF_CHECK_ROOT="$root" $SHIP
 
+IFS= read -r -d '' body <<'EOF' || true
+[package]
+name = "fake"
+
+[dependencies]
+inf-server = { workspace = true, features = ["bench-fixture"] }
+EOF
+root=$(printf '%s' "$body" | manifest ship-bench-fixture)
+expect red "shipping: a normal edge requests inf-server's bench-fixture" env INF_CHECK_ROOT="$root" $SHIP
+
+IFS= read -r -d '' body <<'EOF' || true
+[package]
+name = "fake"
+
+[features]
+default = ["bench"]
+bench = ["inf-server/bench-fixture"]
+
+[dependencies]
+inf-server = { workspace = true }
+EOF
+root=$(printf '%s' "$body" | manifest ship-bench-fixture-default)
+expect red "shipping: a default reaches a bench-fixture forwarder" env INF_CHECK_ROOT="$root" $SHIP
+root=$(printf '%s' "${body/default = /no-default = }" | manifest ship-bench-fixture-forwarder)
+expect green "shipping: bench-fixture forwarded by a non-default feature (infinityd's shape)" env INF_CHECK_ROOT="$root" $SHIP
+
 # The resolver pass reads `cargo tree`, which no fixture root reaches: a stub
 # `cargo` on PATH answers each `-i <package>` with the package resolved and,
 # only when `-e` carries `features`, a planted feature enabled: on the
@@ -3430,7 +3456,7 @@ expect green "shipping: the resolver pass reads a clean graph" \
     env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= SHIP_PLANT_ONE= $SHIP
 for plant in inf-foundation:collision-oracle inf-foundation:fault-points \
     inf-store:collision-oracle inf-store:test-support inf-runtime:fault-points \
-    inf-server:fault-points inf-doc:test-support; do
+    inf-server:fault-points inf-server:bench-fixture inf-doc:test-support inf-wire:bench-fixture; do
     expect_red_because "shipping: the resolver pass reads $plant enabled" \
         "enables a banned ${plant%%:*} feature" \
         env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT="$plant" \
@@ -3442,6 +3468,10 @@ for shipping in infinityd inf; do
         env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= \
         SHIP_PLANT_ONE="$shipping/inf-server:fault-points" $SHIP
 done
+expect_red_because "shipping: infinityd's own graph resolves inf-wire:bench-fixture" \
+    "infinityd alone resolves a banned inf-wire feature" \
+    env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= \
+    SHIP_PLANT_ONE="infinityd/inf-wire:bench-fixture" $SHIP
 
 # A build's output is a directory holding Cargo's CACHEDIR.TAG, never one named `target`
 # (scripts/source-files.sh): a violating manifest under an untagged `target` is read and red;
