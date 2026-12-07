@@ -830,10 +830,19 @@ impl CellStore {
     /// the document and its entries, marks nothing, and the hook still
     /// reads the old one (an inline document lives in the record itself).
     #[cfg(feature = "doc")]
+    #[inline]
     fn overwrite_hook(&mut self, hash: u64, old: ArenaAddr, kind: RecordKind) {
-        if !self.idx.is_active() || kind == RecordKind::JsonDoc {
-            return;
+        if self.idx.is_active() && kind != RecordKind::JsonDoc {
+            self.overwrite_hook_indexed(hash, old);
         }
+    }
+
+    /// `overwrite_hook` on a store with a live index: cold and out of line,
+    /// so a write where no index is carries none of its code.
+    #[cfg(feature = "doc")]
+    #[cold]
+    #[inline(never)]
+    fn overwrite_hook_indexed(&mut self, hash: u64, old: ArenaAddr) {
         let CellStore { arena, idx, .. } = self;
         let view = record_at(arena, old);
         // A document overwritten outside a covering bracket runs its hook

@@ -55,6 +55,35 @@ impl Drop for BracketSpan<'_> {
 #[cfg(feature = "doc")]
 type Begun<'s> = (BracketSpan<'s>, inf_store::IndexBracket);
 
+/// What a numbered-db command's bracket leaves for after its body, so the
+/// body has one call site and inlines into its entry as a bare `execute`.
+#[cfg(feature = "doc")]
+enum DbBracket<'s> {
+    /// No bracket: a read, a database with no index, a keyspace-level
+    /// command, a write of no key, or the planted bare write.
+    Bare,
+    /// Begun on its namespace: the commit half follows the body.
+    Begun(NsId, Begun<'s>),
+    /// The planted lost token: the body runs, then the token is lost.
+    #[cfg(feature = "test-support")]
+    TokenLost(Begun<'s>),
+}
+
+/// A begin's refusal, its reply already written: the body never runs
+/// (ADR-0072 D7.1: nothing changed).
+#[cfg(feature = "doc")]
+struct Answered;
+
+/// The planted lost token after its body: neither committed nor dropped, so
+/// the span's exit finds the mark. Cold and out of line: test hosts only.
+#[cfg(all(feature = "doc", feature = "test-support"))]
+#[cold]
+#[inline(never)]
+fn lose_token((span, token): Begun<'_>) {
+    core::mem::forget(token);
+    drop(span);
+}
+
 /// A defect of the plane planted in a cell's next numbered-db index bracket:
 /// a test host's entries to the refusals only a defect reaches (ADR-0139
 /// A1.1, A1.4), so that a client's write meets them through the wire. The
@@ -222,34 +251,22 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         body: impl FnOnce(&mut ReplyBuf),
     ) {
         #[cfg(feature = "doc")]
-        if let Some((target, keys, path)) = self.db_bracket(db, meta, argv) {
-            #[cfg(feature = "test-support")]
-            if let Some(plant) = self.bracket_plant.take() {
-                self.planted_bracket(plant, (target, &keys, path.as_ref()), proto, out, body);
-                return;
-            }
-            let begun = match self.begin_bracket(target, &keys, path.as_ref()) {
-                Ok(begun) => begun,
-                Err(refusal) => {
-                    RespWriter::new(out, proto).error(refusal.render());
-                    return;
-                }
-            };
-            body(out);
-            // Numbered dbs never stage: the commit half attaches at the
-            // same boundary with the staging call absent (ADR-0072 D3).
-            #[cfg(not(inf_canary_commit_forgotten))]
-            self.end_bracket(target, Some(begun));
-            #[cfg(inf_canary_commit_forgotten)]
-            drop(begun);
-            return;
-        }
+        let bracket = match self.indexed_write(db, meta) {
+            None => DbBracket::Bare,
+            Some(meta) => match self.open_db_bracket(db, meta, argv, proto, out) {
+                Ok(bracket) => bracket,
+                Err(Answered) => return,
+            },
+        };
         #[cfg(not(feature = "doc"))]
         let _ = (db, meta, argv, proto);
         body(out);
+        #[cfg(feature = "doc")]
+        self.close_db_bracket(bracket);
     }
 
-    /// Runs a numbered-db command's `body` as the planted defect would.
+    /// The planted defect's bracket (test hosts only): `Unbracketed` runs the
+    /// body bare, `TokenLost` begins and then loses its token.
     #[cfg(all(feature = "doc", feature = "test-support"))]
     fn planted_bracket(
         &self,
@@ -257,20 +274,82 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         (ns, keys, path): (NsId, &[&[u8]], Option<&PathMutation>),
         proto: Protocol,
         out: &mut ReplyBuf,
-        body: impl FnOnce(&mut ReplyBuf),
-    ) {
+    ) -> Result<DbBracket<'_>, Answered> {
         match plant {
-            BracketPlant::Unbracketed => body(out),
+            BracketPlant::Unbracketed => Ok(DbBracket::Bare),
             BracketPlant::TokenLost => match self.begin_bracket(ns, keys, path) {
-                Ok((span, token)) => {
-                    body(out);
-                    // A token lost on some branch in a release build: neither
-                    // committed nor dropped, so the span's exit finds the mark.
-                    core::mem::forget(token);
-                    drop(span);
+                Ok(begun) => Ok(DbBracket::TokenLost(begun)),
+                Err(refusal) => {
+                    RespWriter::new(out, proto).error(refusal.render());
+                    Err(Answered)
                 }
-                Err(refusal) => RespWriter::new(out, proto).error(refusal.render()),
             },
+        }
+    }
+
+    /// The guard's tests on the fast path, in order: a command with no
+    /// metadata or that writes nothing borrows no keyspace, and a write
+    /// opens a bracket only on an indexed database, one branch
+    /// (`ns_indexed`) where none is. Inlined; the rest is out of line.
+    #[cfg(feature = "doc")]
+    #[inline]
+    fn indexed_write(
+        &self,
+        db: u16,
+        meta: Option<&'static inf_wire::CommandMeta>,
+    ) -> Option<&'static inf_wire::CommandMeta> {
+        let meta = meta?;
+        if !meta.flags.contains(CmdFlags::WRITE) {
+            return None;
+        }
+        self.store.borrow().ns_indexed(NsId(u32::from(db))).then_some(meta)
+    }
+
+    /// An indexed database's write: its bracket armed and begun, or the
+    /// begin's refusal answered in `out`. Cold and out of line, so the
+    /// bracket's code stays off the entries' hot path where no index is; an
+    /// indexed write pays one call.
+    #[cfg(feature = "doc")]
+    #[cold]
+    #[inline(never)]
+    fn open_db_bracket(
+        &self,
+        db: u16,
+        meta: &'static inf_wire::CommandMeta,
+        argv: &[&[u8]],
+        proto: Protocol,
+        out: &mut ReplyBuf,
+    ) -> Result<DbBracket<'_>, Answered> {
+        let Some((target, keys, path)) = self.db_bracket(db, meta, argv) else {
+            return Ok(DbBracket::Bare);
+        };
+        #[cfg(feature = "test-support")]
+        if let Some(plant) = self.bracket_plant.take() {
+            return self.planted_bracket(plant, (target, &keys, path.as_ref()), proto, out);
+        }
+        match self.begin_bracket(target, &keys, path.as_ref()) {
+            Ok(begun) => Ok(DbBracket::Begun(target, begun)),
+            Err(refusal) => {
+                RespWriter::new(out, proto).error(refusal.render());
+                Err(Answered)
+            }
+        }
+    }
+
+    /// The bracket's end after its body.
+    #[cfg(feature = "doc")]
+    #[inline]
+    fn close_db_bracket(&self, bracket: DbBracket<'_>) {
+        match bracket {
+            DbBracket::Bare => {}
+            // Numbered dbs never stage: the commit half attaches at the
+            // same boundary with the staging call absent (ADR-0072 D3).
+            #[cfg(not(inf_canary_commit_forgotten))]
+            DbBracket::Begun(target, begun) => self.end_bracket(target, Some(begun)),
+            #[cfg(inf_canary_commit_forgotten)]
+            DbBracket::Begun(_, begun) => drop(begun),
+            #[cfg(feature = "test-support")]
+            DbBracket::TokenLost(begun) => lose_token(begun),
         }
     }
 
@@ -310,27 +389,20 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         }
     }
 
-    /// The bracket a numbered-db command opens: none on a database with no
-    /// index, for a command that writes no key, and for a keyspace-level
-    /// command (`keyspace_level`), which `execute` runs over the whole
-    /// keyspace: `COPY` mini-brackets the store its destination lives in,
-    /// which may be another database's, and `FLUSH*` truncates whole trees
-    /// (ADR-0139 D3).
+    /// The bracket an indexed database's write opens: none for a command
+    /// that writes no key, and for a keyspace-level command
+    /// (`keyspace_level`), which `execute` runs over the whole keyspace:
+    /// `COPY` mini-brackets the store its destination lives in, which may be
+    /// another database's, and `FLUSH*` truncates whole trees (ADR-0139 D3).
     #[cfg(feature = "doc")]
     fn db_bracket<'a>(
         &self,
         db: u16,
-        meta: Option<&'static inf_wire::CommandMeta>,
+        meta: &'static inf_wire::CommandMeta,
         argv: &[&'a [u8]],
     ) -> Option<ArmedDbBracket<'a>> {
-        // The command's own flag first: a read decides here and borrows no
-        // keyspace.
-        let meta = meta?;
-        if !meta.flags.contains(CmdFlags::WRITE) {
-            return None;
-        }
         let target = NsId(u32::from(db));
-        if !self.store.borrow().ns_indexed(target) || keyspace_level(meta, argv) {
+        if keyspace_level(meta, argv) {
             return None;
         }
         let keys = extract_keys_slices(meta, argv);
