@@ -474,7 +474,7 @@ impl CkptBoard {
     }
 
     /// The lowest published epoch across cells: the catalog writer's retire
-    /// fold (ADR-0100 D3), one pass of `N <= 16,384` `Acquire` loads per
+    /// fold (ADR-0189 D6), one pass of `N <= 16,384` `Acquire` loads per
     /// persist on the control thread, never on a cell. Cells read their
     /// sweep's observation instead (ADR-0159 D4).
     fn min_published(&self) -> u64 {
@@ -2078,7 +2078,7 @@ impl ControlHandle {
     }
 
     /// Asks the writer for the `META` that drops namespace `id`, with its
-    /// tombstone when `tombstone` (a durable namespace, ADR-0100 D2).
+    /// tombstone when `tombstone` (a durable namespace, ADR-0189 D6).
     #[must_use]
     pub fn request_drop(
         &self,
@@ -2140,7 +2140,7 @@ impl ControlHandle {
 
     /// True once the writer has answered every request numbered at or
     /// below `epoch` (the word covers it): each accepted one is durable.
-    /// A teardown hold reads it for a drop's epoch (ADR-0100 D5).
+    /// A teardown hold reads it for a drop's epoch (ADR-0189 D9).
     pub fn persisted(&self, epoch: u64) -> bool {
         self.word.covers(epoch)
     }
@@ -2778,7 +2778,7 @@ impl ControlHandle {
     /// The handle, the writer's inbox, the writer with its tombstone set
     /// seeded from the boot catalog, the boot's checkpoint issuers, and the
     /// tier-file transport. Every surviving tombstone is re-stamped with one
-    /// fresh all-cell request (ADR-0100 D3: cells edge-detect it after
+    /// fresh all-cell request (ADR-0189 D7: cells edge-detect it after
     /// recovery, and the next persist retires what they cover), paid by the
     /// control writer's quota before any cell serves (ADR-0159 A1.2). A
     /// catalog over the node's tiered lifetimes is refused first, with
@@ -2835,7 +2835,7 @@ impl ControlHandle {
                 },
             })
             .collect();
-        // D7: the book holds every tombstone `META` carries (T ≤ 4,096, the
+        // ADR-0189 D7: the book holds every tombstone `META` carries (T ≤ 4,096, the
         // decoder's bound), its ceiling max(256, T); a boot over the cap
         // serves, and admissions that add a tombstone meet D6's rows until
         // the book drains.
@@ -3296,7 +3296,7 @@ mod drop_tombstone_tests {
         assert_eq!(fold, BookFold { live: 256, ready: 0, paceable: 0, blocked: 256 });
         assert_eq!(w.decide_as_answered(Some(&durable(&w, 40)), &export, fold), limit);
         assert_eq!(w.decide_as_answered(Some(&drop_of(16, true)), &export, fold), limit);
-        // Busy's row, on a fold no book of this slice makes.
+        // Busy's row, on a fold built by hand.
         let busy = BookFold { live: 300, ready: 0, paceable: 0, blocked: 255 };
         assert_eq!(busy.held(), Some(TombstoneHeld::Busy));
         // The rollback: a durable CREATE accepted at 255 blocked reserves

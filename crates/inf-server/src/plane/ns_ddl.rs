@@ -56,7 +56,7 @@ fn reserve_ckpt<const K: usize, O: PlaneObserver + 'static, F: SegmentFs + Clone
     quota.reserve::<K>().map_err(|inf_foundation::issue::IssueExhausted| CkptRefusal::Exhausted)
 }
 
-/// A namespace DDL's post-fan duty (ADR-0100 D3, ADR-0159 D2). One value
+/// A namespace DDL's post-fan duty (ADR-0189 D6, ADR-0159 D2). One value
 /// decides both whether the drop carries a tombstone and the credit that
 /// stamps it, so a durable drop without its stamp cannot be represented.
 enum NsCleanup {
@@ -630,7 +630,7 @@ fn drop_fan(name: &[u8], receipt: &DropPersisted, mode: NsMode) -> [Vec<u8>; 6] 
 
 /// Fans an accepted drop's leg to every peer, one at a time, every leg
 /// awaited (ADR-0189 D5, ADR-0108 D2), and returns once every leg applied
-/// (`Removed` and `Absent` alike). A leg read as refused is D4's fail-stop:
+/// (`Removed` and `Absent` alike). A leg read as refused is ADR-0189 D4's fail-stop:
 /// `META` already drops the namespace, and a peer left serving it would
 /// export it, so the node stops rather than answer.
 async fn fan_drop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -958,9 +958,7 @@ async fn program_ns_drop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         }
         return error_reply(shared, proto, "ERR fault: ns_drop_after_meta");
     }
-    if let Err(e) = apply_drop(shared, &receipt) {
-        drop_apply_fail_stop(shared, &receipt, &e);
-    }
+    apply_drop_or_stop(shared, &receipt);
     // Crash-matrix point: the on-disk state of a cut after the origin's
     // apply and before its first leg (`META` lacks the namespace, the
     // origin applied, every peer still serves it); the node runs on and
@@ -973,17 +971,24 @@ async fn program_ns_drop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     simple_reply(shared, proto, "OK")
 }
 
-/// D4's fail-stop for the origin's own apply of an accepted drop: `META`
-/// already drops the namespace, and this cell would keep serving it. The
-/// node's keyspace is cataloged at both boot sites, so no error reaches
-/// here but a defect.
-fn drop_apply_fail_stop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// The origin's own apply of an accepted drop, or ADR-0189 D4's fail-stop:
+/// `META` already drops the namespace, and this cell would keep serving it.
+/// The node's keyspace is cataloged at both boot sites, so no error reaches
+/// the stop but a defect, or the crash-matrix point in the apply's place.
+fn apply_drop_or_stop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     receipt: &DropPersisted,
-    error: &inf_store::NsError,
-) -> ! {
+) {
+    // Crash-matrix point (test builds only): the origin cannot apply the
+    // drop; in its place, the stop a refused apply takes.
+    let refused = if inf_foundation::fault::fire(crate::fault::NS_DROP_APPLY_REFUSED) {
+        Err("the injected refusal".to_owned())
+    } else {
+        apply_drop(shared, receipt).map_err(|error| format!("{error:?}"))
+    };
+    let Err(why) = refused else { return };
     let detail = format!(
-        "cell {} cannot apply the drop of namespace {} at epoch {}: {error:?}",
+        "cell {} cannot apply the drop of namespace {} at epoch {}: {why}",
         shared.cell.0,
         receipt.id().0,
         receipt.fan_epoch()
@@ -1029,9 +1034,7 @@ async fn rollback_create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         unreachable!("the writer accepts a rollback's drop of its own pending CREATE");
     };
     // `Absent` here is an origin whose own apply was refused.
-    if let Err(e) = apply_drop(shared, &receipt) {
-        drop_apply_fail_stop(shared, &receipt, &e);
-    }
+    apply_drop_or_stop(shared, &receipt);
     fan_drop(shared, units, proto, name, &receipt, mode).await;
     notice.post(cleanup.stamp_epoch());
 }
@@ -1152,7 +1155,8 @@ fn too_many_args_reply(proto: Protocol) -> OwnedReply {
 /// Why a send left no wait.
 #[derive(Debug)]
 pub(super) enum SendRefused {
-    /// The argv exceeds the codec's argument cap; carries the refusal.
+    /// The refusal the command answers: an argv past the codec's argument
+    /// cap, or a gate with no holders (derived never).
     Reply(OwnedReply),
     /// The task has every unit out (ADR-0177 D4): a fan settles its oldest
     /// leg and sends again. A command's first leg always finds one, since
@@ -1188,8 +1192,6 @@ enum Stage {
     /// (ADR-0212 D7): the permit drops and the send waits in the pair's
     /// FIFO.
     Paced,
-    /// The argv exceeds the codec's argument cap.
-    TooWide,
 }
 
 impl From<Result<(), Paced>> for Stage {
@@ -1241,7 +1243,7 @@ impl Staging<'_, '_, '_, '_> {
                 // credit read is a called body in `attempt` on every send,
                 // eight instructions more an attempt than read in line.
                 core::hint::cold_path();
-                let Some(op) = fan.op(token, *cmd) else { return Stage::TooWide };
+                let op = fan.op(token, *cmd);
                 let mut fabric = fabric.borrow_mut();
                 if core::mem::take(first) && fabric.stage_fan_leg(legs, turn.to(), &op).is_ok() {
                     return Stage::Sent;
@@ -1307,12 +1309,13 @@ enum Attempt<'u> {
     /// Paced by the pair's credits, FIFO or bytes: the permit dropped, and
     /// the send waits in the pair's FIFO.
     Paced,
-    /// The argv exceeds the codec's argument cap.
-    TooWide,
     /// The task has every unit out.
     NoUnit,
     /// Every holder is taken (derived never): the send parks on the room.
     Full,
+    /// The gate has no holders (derived never: a node of one cell sends no
+    /// request): refused, since no wake would end a park.
+    NoHolders,
 }
 
 /// One attempt at a send, the gate's whole admission in one synchronous
@@ -1354,11 +1357,14 @@ fn attempt<'u>(
             match staged {
                 Stage::Sent => Attempt::Sent(register_hop(permit, gate, hop, now)),
                 Stage::Paced => Attempt::Paced,
-                Stage::TooWide => Attempt::TooWide,
             }
         }
         FabricAdmission::NoUnit => Attempt::NoUnit,
         FabricAdmission::Full => Attempt::Full,
+        FabricAdmission::NoHolders => {
+            debug_assert!(false, "a node of one cell sends no request");
+            Attempt::NoHolders
+        }
     }
 }
 
@@ -1367,7 +1373,8 @@ fn attempt<'u>(
 /// the head retries on each settled charge of its pair, and a waiter
 /// behind it waits on the FIFO until the head's leaving promotes it, so the
 /// pair grants its oldest waiter alone. A waiting send holds nothing of the
-/// gate. A full gate (derived never) parks on its room.
+/// gate. A full gate (derived never) parks on its room; a gate with no holders
+/// refuses, since nothing would wake that park.
 async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
@@ -1391,8 +1398,11 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
         let now = shared.now.get();
         let full = match attempt(&shared.gate, &shared.fabric, units, turn, hop, now, &mut stage) {
             Attempt::Sent(waiter) => return Ok(waiter),
-            Attempt::TooWide => return Err(SendRefused::Reply(too_many_args_reply(proto))),
             Attempt::NoUnit => return Err(SendRefused::NoUnit),
+            Attempt::NoHolders => {
+                let refused = error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED);
+                return Err(SendRefused::Reply(refused));
+            }
             Attempt::Paced => false,
             Attempt::Full => true,
         };
@@ -1508,7 +1518,8 @@ pub(super) async fn send_apply_ns<
 pub(super) enum SendNow<'u> {
     /// Staged on the first attempt; the reply waiter is registered.
     Sent(GateWait<'u, OwnedOutcome>),
-    /// The argv exceeds the codec's argument cap; carries the refusal.
+    /// The refusal the command answers: an argv past the codec's argument
+    /// cap, or a gate with no holders (derived never).
     Refused(OwnedReply),
     /// No fabric credit on the first attempt, or no unit or holder free —
     /// the caller falls back to the async path, which waits for credits.
@@ -1540,7 +1551,9 @@ pub(super) fn try_send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Clon
     let (hop, now) = (apply_hop(argv), shared.now.get());
     match attempt(&shared.gate, &shared.fabric, units, Turn::Fresh(to), hop, now, &mut stage) {
         Attempt::Sent(waiter) => SendNow::Sent(waiter),
-        Attempt::TooWide => SendNow::Refused(too_many_args_reply(proto)),
+        Attempt::NoHolders => {
+            SendNow::Refused(error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED))
+        }
         Attempt::Paced | Attempt::NoUnit | Attempt::Full => SendNow::NoCredit,
     }
 }
@@ -1581,9 +1594,8 @@ pub(super) async fn send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Cl
 /// legs go to distinct peers. A refused leg (derived never) is staged as a
 /// general op, the path and wait of any other send; its waiter joins the
 /// fan's all the same. Retrying the leg path is never the fallback: a leg
-/// out of peer order can never stage there. `Err` is the argument cap's
-/// refusal, which a leg's five slices never reach, or `NoUnit`, which the
-/// owner pump's one unit per peer never reaches.
+/// out of peer order can never stage there. `Err` is `NoUnit`, which the
+/// owner pump's one unit per peer never reaches: a leg's op is always built.
 #[allow(clippy::too_many_arguments)] // the send funnel's one context
 pub(super) async fn send_fan_leg<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
@@ -1883,13 +1895,13 @@ mod tests {
     /// D3): no destructor of the attempt's frame runs, the permit's among
     /// them. The test runs its own binary on itself, the child making one
     /// attempt at a point op while the fabric is borrowed, so the stage's
-    /// own borrow panics. The child is not captured, since a captured test
-    /// prints no panic text: the parent reads that panic on the child's
-    /// stderr, that panic alone, and the child killed by `SIGABRT`. A
-    /// stage whose unwind passes `attempt` fails the child's test instead,
-    /// which exits 101; one whose unwind reaches a destructor that panics
-    /// also dies by `SIGABRT`, of its second panic, which is why the
-    /// panics are counted.
+    /// own borrow panics. The child's panic hook prints one marker line per
+    /// panic with the panic's file, and the parent reads that one marker,
+    /// at this file (the stage's borrow), and the child killed by
+    /// `SIGABRT`. A stage whose unwind passes `attempt` fails the child's
+    /// test instead, which exits 101; one whose unwind reaches a destructor
+    /// that panics also dies by `SIGABRT`, of its second panic, which is
+    /// why the markers are counted.
     #[test]
     #[allow(clippy::disallowed_methods, reason = "test-only: the child reads its role")]
     #[cfg(unix)]
@@ -1899,13 +1911,15 @@ mod tests {
 
         const CHILD: &str = "INF_STAGE_UNWIND_CHILD";
         const NAME: &str = "plane::ns_ddl::tests::a_stage_that_unwinds_stops_the_process";
-        /// What a `RefCell` prints of a borrow refused: the stage's panic.
-        const BORROWED: &str = "already borrowed";
-        /// What the default hook prints once a panic, before its message.
-        const PANIC_LINE: &str = "panicked at";
+        /// The child's hook prints it, then the panic's file, once a panic.
+        const MARK: &str = "INF-STAGE-UNWIND-PANIC at";
         /// `SIGABRT`'s number on every supported host.
         const SIGABRT: i32 = 6;
         if std::env::var(CHILD).is_ok() {
+            std::panic::set_hook(Box::new(|info| {
+                let file = info.location().map_or("<no location>", |at| at.file());
+                eprintln!("{MARK} {file}: {info}");
+            }));
             let gate = gate();
             let units = gate.borrow().units(1).expect("a task's unit");
             let (fabric, _reserve, _peer) = two_cells();
@@ -1921,11 +1935,15 @@ mod tests {
             .output()
             .expect("the child test runs");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(BORROWED), "the child's stage did not panic: {stderr}");
+        let panics: Vec<&str> = stderr.lines().filter_map(|line| line.strip_prefix(MARK)).collect();
         assert_eq!(
-            stderr.matches(PANIC_LINE).count(),
+            panics.len(),
             1,
             "the child panicked again after its stage, in a destructor its unwind ran: {stderr}"
+        );
+        assert!(
+            panics[0].trim_start().starts_with(file!()),
+            "the child's one panic is not its stage's borrow in this file: {stderr}"
         );
         assert_eq!(
             output.status.signal(),

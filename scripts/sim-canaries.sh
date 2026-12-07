@@ -841,9 +841,10 @@ rows=(
   "inf_canary_recover_del_unasked crate-test inf-server test:recover_replay_steps a_frame_of_deletes_of_demoted_keys_asks_after_each_priced_delete JUDGE"
   # Every record is applied once, in log order, at every budget: budget
   # independence against the run that never parks. Planted, a resumed walk
-  # passes a record that needs room (a key absent), or applies its last
-  # consumed record again (the counters differ).
-  "inf_canary_recover_skip_on_resume crate-test inf-server test:recover_replay_steps every_budget_recovers_the_state_of_the_unparked_boot BUDGET INDEPENDENCE"
+  # passes a record that needs room (the room it waits on outlives the log,
+  # and the boot refuses), or applies its last consumed record again (the
+  # counters differ).
+  "inf_canary_recover_skip_on_resume crate-test inf-server test:recover_replay_steps every_budget_recovers_the_state_of_the_unparked_boot a record waiting for room"
   "inf_canary_recover_twice_on_resume crate-test inf-server test:recover_replay_steps every_budget_recovers_the_state_of_the_unparked_boot BUDGET INDEPENDENCE"
   # The begin-LSN test runs on every walk. Planted, only on one that starts
   # at a frame's entry: a resumed walk applies records older than the
@@ -2223,6 +2224,9 @@ ordered_rows=(
   # the dropped namespace's tier files are still on the disk.
   "inf_canary_receipt_jobs_out_ignored crate-test inf-server lib a_drained_namespaces_receipt_waits_for_its_jobs_out RECEIPT_WITH_JOBS_OUT:"
   "inf_canary_receipt_jobs_out_ignored m4-ns-lifetimes HELD-WORKER"
+  # A resumed log walk passes no record unapplied. Planted, it passes a record it never applied,
+  # so no room waits on it and no refusal fires: the model sees the record's key absent.
+  "inf_canary_recover_skip_unapplied crate-test inf-server test:recover_replay_steps every_budget_recovers_the_state_of_the_unparked_boot BUDGET INDEPENDENCE at"
   # ADR-0202 D3: a listing may return a removed name beside a fresh one in one batch. Planted,
   # the dropped namespace's sweep steps over the name after a `Gone`, and that name stays.
   "inf_canary_recover_sweep_gone_steps_over crate-test inf-server test:recover_replay_steps the_sweep_removes_a_fresh_name_beside_a_repeat_in_one_batch MIXED: DROPPED"

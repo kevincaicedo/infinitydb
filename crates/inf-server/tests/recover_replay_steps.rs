@@ -1680,9 +1680,11 @@ fn ns_recovered<F: SegmentFs>(
 /// (the control, which never parks) and at 8 MiB, 256 KiB, 4 KiB, 1 and 0
 /// recovers the same table, tier files, served values, D6 counters and
 /// record counts. Red where a resumed walk passes a record that needs room
-/// (`inf_canary_recover_skip_on_resume`: a key absent) or applies its last
-/// consumed record again (`inf_canary_recover_twice_on_resume`: counters
-/// and tier files differ).
+/// (`inf_canary_recover_skip_on_resume`: the boot refuses, the room still
+/// waited on at the log's end), passes one it never applied
+/// (`inf_canary_recover_skip_unapplied`: the model sees a key absent), or
+/// applies its last consumed record again
+/// (`inf_canary_recover_twice_on_resume`: counters and tier files differ).
 // nextest-long: 34 s
 #[test]
 fn every_budget_recovers_the_state_of_the_unparked_boot() {

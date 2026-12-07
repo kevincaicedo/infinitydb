@@ -99,6 +99,21 @@ fn drop_fail_stop(child: &str, arm: &str, point: &str, verdict: &str) {
 }
 
 #[test]
+#[ignore = "child body of an_origin_that_cannot_apply_its_drop_stops_the_node"]
+fn a_drop_apply_refused_child() {
+    drop_child(vec![(inf_server::fault::NS_DROP_APPLY_REFUSED, FaultSpec::Always)]);
+}
+
+/// Crash-matrix row `ns_drop_apply_refused`: the origin cannot apply its
+/// own drop after the swap dropped the namespace, and stops the node
+/// before any leg.
+#[test]
+fn an_origin_that_cannot_apply_its_drop_stops_the_node() {
+    let child = "ns_fail_stop::a_drop_apply_refused_child";
+    drop_fail_stop(child, "DROP apply", "ns_drop_apply_refused", "drop-apply-fail-stop");
+}
+
+#[test]
 #[ignore = "child body of a_drop_leg_a_peer_cannot_apply_stops_the_node"]
 fn a_drop_leg_refused_child() {
     drop_child(vec![(inf_server::fault::NS_DROP_LEG_REFUSED, FaultSpec::Always)]);

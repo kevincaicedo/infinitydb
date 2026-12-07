@@ -517,7 +517,7 @@ enum Position<F: SegmentFs> {
     /// A dropped namespace's owner, held until every child owner has
     /// ended: no plan, group or cold plan from the drop on. `release` is
     /// the drop's catalog epoch, before which no file of it is unlinked
-    /// (ADR-0100 D5).
+    /// (ADR-0189 D9).
     Draining { ns: Box<TierNs<F>>, release: u64, phase: DrainPhase },
 }
 

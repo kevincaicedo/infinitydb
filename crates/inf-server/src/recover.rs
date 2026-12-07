@@ -430,46 +430,47 @@ impl StepBudget {
     }
 }
 
-/// Which recovery phase a step ran, as [`RECOVERY_UNITS`] rows it — finer
-/// than the five board codes, which cannot tell the end settle from the
-/// finish step.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum UnitPhase {
-    Start,
-    TierMap,
-    Ick,
-    CkptEnd,
-    Replay,
-    Audit,
-    Probe,
-    Finish,
-    Settle,
-    HandOver,
-    Resume,
-    Complete,
+/// Declares [`UnitPhase`] and [`UNIT_PHASES`] from one list of variants:
+/// a phase's row index is its position in the list, so no two phases share
+/// a row and the count is the list's length.
+macro_rules! unit_phases {
+    ($(#[$attr:meta])* $vis:vis enum $name:ident { $($phase:ident),+ $(,)? }) => {
+        $(#[$attr])*
+        $vis enum $name {
+            $($phase),+
+        }
+
+        /// The phases [`RECOVERY_UNITS`] rows: the length of the enum's list.
+        pub const UNIT_PHASES: usize = [$(stringify!($phase)),+].len();
+    };
 }
 
-/// The phases [`RECOVERY_UNITS`] rows.
-pub const UNIT_PHASES: usize = 12;
+unit_phases! {
+    /// Which recovery phase a step ran, as [`RECOVERY_UNITS`] rows it — finer
+    /// than the five board codes, which cannot tell the end settle from the
+    /// finish step.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum UnitPhase {
+        Start,
+        TierMap,
+        Ick,
+        CkptEnd,
+        Replay,
+        Audit,
+        Probe,
+        Finish,
+        Settle,
+        HandOver,
+        Resume,
+        Complete,
+    }
+}
 
 impl UnitPhase {
-    /// The phase's row in [`RECOVERY_UNITS`].
+    /// The phase's row in [`RECOVERY_UNITS`]: its position in the enum.
     #[must_use]
     pub const fn index(self) -> usize {
-        match self {
-            UnitPhase::Start => 0,
-            UnitPhase::TierMap => 1,
-            UnitPhase::Ick => 2,
-            UnitPhase::CkptEnd => 3,
-            UnitPhase::Replay => 4,
-            UnitPhase::Audit => 5,
-            UnitPhase::Probe => 6,
-            UnitPhase::Finish => 7,
-            UnitPhase::Settle => 8,
-            UnitPhase::HandOver => 9,
-            UnitPhase::Resume => 10,
-            UnitPhase::Complete => 11,
-        }
+        self as usize
     }
 }
 
@@ -497,8 +498,8 @@ pub struct RecoveryUnit {
 
 /// The recovery units (ADR-0174 A1), one row per [`UnitPhase`], in its
 /// order: the table the driver charges by and a step judge iterates. The
-/// array is sized by the phase count and each row is pinned to its phase's
-/// index, so a phase added without its row does not compile.
+/// array is sized by the enum's own count and each row is pinned to its
+/// phase's index, so a phase added without its row does not compile.
 pub const RECOVERY_UNITS: [RecoveryUnit; UNIT_PHASES] = [
     RecoveryUnit {
         phase: UnitPhase::Start,
@@ -1006,23 +1007,29 @@ impl<F: SegmentFs> RecoveringTiers<F> {
 }
 
 /// The recovery step budget's charge for a machine's drained boot I/O
-/// (ADR-0174 R10; D6's gauge): tier bytes written at
-/// [`REPLAY_TIER_BYTE_CHARGE`](crate::limits::REPLAY_TIER_BYTE_CHARGE),
-/// barriers at [`REPLAY_BARRIER_CHARGE_BYTES`](crate::limits::REPLAY_BARRIER_CHARGE_BYTES),
+/// (ADR-0174 R10; D6's gauge): its tier writes at [`tier_write_charge`],
 /// and the settle reads and walked bytes at the store's prices, which its
 /// end settle walk yields on
 /// ([`settle_charge_bytes`](inf_store::ReplayWork::settle_charge_bytes)).
 /// Saturating: a yield test and a gauge, never an account that balances.
 fn boot_io_charge(work: inf_store::ReplayWork) -> u64 {
-    use crate::limits::{REPLAY_BARRIER_CHARGE_BYTES, REPLAY_TIER_BYTE_CHARGE};
     if cfg!(inf_canary_replay_charge_dropped) {
         // The planted canary charges no boot I/O to the step budget.
         return 0;
     }
-    work.tier_bytes
+    tier_write_charge(work.tier_bytes, work.barriers).saturating_add(work.settle_charge_bytes())
+}
+
+/// A boot's tier writes at the step budget's prices (ADR-0174 A1.2): bytes
+/// at [`REPLAY_TIER_BYTE_CHARGE`](crate::limits::REPLAY_TIER_BYTE_CHARGE),
+/// barriers at [`REPLAY_BARRIER_CHARGE_BYTES`](crate::limits::REPLAY_BARRIER_CHARGE_BYTES).
+/// The one price of a boot barrier: the replay machines' drained work and
+/// the tier map's units both charge through it.
+fn tier_write_charge(tier_bytes: u64, barriers: u64) -> u64 {
+    use crate::limits::{REPLAY_BARRIER_CHARGE_BYTES, REPLAY_TIER_BYTE_CHARGE};
+    tier_bytes
         .saturating_mul(REPLAY_TIER_BYTE_CHARGE)
-        .saturating_add(work.barriers.saturating_mul(REPLAY_BARRIER_CHARGE_BYTES))
-        .saturating_add(work.settle_charge_bytes())
+        .saturating_add(barriers.saturating_mul(REPLAY_BARRIER_CHARGE_BYTES))
 }
 
 /// One recovered tiered namespace's plane-side pieces (M4-S26), as the

@@ -218,9 +218,9 @@ pub(super) mod cursor {
             self.pass()
         }
 
-        /// The planted canary of `skip_on_resume`: passes a record with no
-        /// token.
-        #[cfg(inf_canary_recover_skip_on_resume)]
+        /// The planted canaries of `skip_on_resume` and `skip_unapplied`:
+        /// passes a record with no token.
+        #[cfg(any(inf_canary_recover_skip_on_resume, inf_canary_recover_skip_unapplied))]
         pub(super) fn pass_planted(self) -> Result<Moved<'c, 'f>, FrameRecordError> {
             self.pass()
         }
@@ -411,6 +411,16 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             presented
         };
         let lsn = presented.lsn();
+        // The planted canary passes, on a resumed walk with no record
+        // waiting for room, a record it never applied: no refusal sees it,
+        // so only the oracles can.
+        #[cfg(inf_canary_recover_skip_unapplied)]
+        if walk.resumed
+            && !self.recovering_tiers.tiers.iter().any(|tier| tier.replay.waits_for_room())
+        {
+            let moved = presented.pass_planted().map_err(|e| record_failed(at, e))?;
+            return Ok(self.after_move(walk, budget, moved));
+        }
         let answer = ks
             .apply_record(&view, self.now, self.anchor, &mut self.recovering_tiers)
             .map_err(io_invalid)

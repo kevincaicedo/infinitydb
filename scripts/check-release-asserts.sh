@@ -5,7 +5,8 @@
 #
 # Every release-panicking construct in production code of the cell-resident
 # crate set — `assert!`/`assert_eq!`/`assert_ne!`, `.expect(`, `panic!`,
-# `unreachable!` (never `debug_*`) — is a site in
+# `unreachable!` (never `debug_*`), and a call of `process::abort()` — is a
+# site in
 # `docs/release-assert-inventory.tsv`, classified by the story that read it:
 #
 #   I   an invariant on the callee's own state (violation = corrupt code)
@@ -216,7 +217,7 @@ classes=$(awk -F'\t' '{ n[$1] += $2 } END { printf "I=%d C=%d F=%d U=%d", n["I"]
 scope="${#DIRS[@]} crates, $files files, $lines lines scanned, $stripped test-only lines stripped, $sites release-panic sites in $(wc -l < "$work/census" | tr -d ' ') identities; inventory $rows rows ($classes); $pointers proof pointers resolved"
 if [ "$fail" -ne 0 ]; then
     echo "release-assert inventory FAILED ($scope)"
-    echo "Every release assert!/expect()/panic!/unreachable! in cell code is a classified inventory row"
+    echo "Every release assert!/expect()/panic!/unreachable!/abort() in cell code is a classified inventory row"
     echo "(docs/release-assert-inventory.tsv — ADR-0107 D2): I invariant, C caller-claim with the enforcing"
     echo "check named, F sanctioned fail-stop. An operating condition is a typed error, never a row."
     exit 1
