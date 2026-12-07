@@ -67,7 +67,8 @@
 //!   step's arm loop, which visits every owner once a cohort;
 //! - engagement: after its loop each leg asserts the timers it left armed
 //!   and, for the hold and cohort legs, that it armed its episodes (a cohort
-//!   leg, its whole cohort at once).
+//!   leg, its whole cohort at once, and its cancels that removed an arm,
+//!   half of each cohort).
 //!
 //! One leg, then one leg counted: `perf` wraps the binary that `--no-run`
 //! prints, never `cargo`, whose own instructions would join the count; on a
@@ -296,11 +297,14 @@ fn step_hold(cell: &mut WheelCell) -> u64 {
 struct CohortCell {
     cell: WheelCell,
     ids: Vec<TimerId>,
+    /// Cancels that removed an armed timer, over every op.
+    cancels: u64,
 }
 
 impl CohortCell {
     fn new(owners: u32) -> CohortCell {
-        CohortCell { cell: WheelCell::new(), ids: Vec::with_capacity(owners as usize) }
+        let ids = Vec::with_capacity(owners as usize);
+        CohortCell { cell: WheelCell::new(), ids, cancels: 0 }
     }
 }
 
@@ -319,6 +323,7 @@ fn step_cohort<const NOPS: u8>(cohort: &mut CohortCell, owners: u32) -> u64 {
             cancelled += 1;
         }
     }
+    cohort.cancels += cancelled;
     cell.clock.advance(MILLI);
     let deadline = cell.clock.now();
     cancelled.wrapping_add(deliver(cell, deadline))
@@ -334,12 +339,14 @@ fn drive_cohort<const NOPS: u8>(ops: u64, owners: u32) -> u64 {
         accumulator = accumulator.wrapping_add(step_cohort::<NOPS>(cohort, owners));
     }
     // Engagement, after the counted loop: every cohort held every owner
-    // armed at once and left none armed.
+    // armed at once, cancelled half of them and left none armed.
     let wheel = &cohort.cell.wheel;
     assert_eq!(wheel.armed(), 0, "the leg's timers armed after its ops");
     if ops > 0 {
         assert_eq!(wheel.armed_max(), owners as usize, "the leg armed its whole cohort");
     }
+    let half = ops * u64::from(owners.div_ceil(2));
+    assert_eq!(cohort.cancels, half, "the leg cancelled half of each cohort");
     accumulator.wrapping_add(wheel.armed_max() as u64)
 }
 
@@ -508,6 +515,8 @@ struct SetCell {
     owners: Vec<TimerOwner>,
     arms: Vec<TimerArm>,
     clock: VirtualClock,
+    /// Cancels answered `Removed`, over every op.
+    cancels: u64,
     _census: Rc<CapCensus>,
 }
 
@@ -523,7 +532,8 @@ impl SetCell {
             })
             .collect();
         let arms = Vec::with_capacity(cap.entries_max() as usize);
-        SetCell { set, owners, arms, clock: VirtualClock::new(MILLI), _census: census }
+        let clock = VirtualClock::new(MILLI);
+        SetCell { set, owners, arms, clock, cancels: 0, _census: census }
     }
 }
 
@@ -535,12 +545,14 @@ fn step_set_cohort<const NOPS: u8>(cell: &mut SetCell) -> u64 {
         plant::<NOPS>();
         cell.arms.push(cell.set.arm(owner, now + MILLI, now).expect("armed"));
     }
-    let mut effect = 0u64;
+    let mut cancelled = 0u64;
     for arm in cell.arms.iter().step_by(2) {
         if cell.set.cancel(arm) == Cancelled::Removed {
-            effect += 1;
+            cancelled += 1;
         }
     }
+    cell.cancels += cancelled;
+    let mut effect = cancelled;
     cell.clock.advance(MILLI);
     let deadline = cell.clock.now();
     while let Some(notice) = cell.set.begin(deadline) {
@@ -561,12 +573,14 @@ fn drive_set<const NOPS: u8>(ops: u64, owners: u32) -> u64 {
     for _ in 0..ops {
         accumulator = accumulator.wrapping_add(step_set_cohort::<NOPS>(cell));
     }
-    // Engagement, after the counted loop: every cohort armed every owner
-    // and left none armed.
+    // Engagement, after the counted loop: every cohort armed every owner,
+    // cancelled half of them and left none armed.
     assert_eq!(cell.set.armed(), 0, "the leg's timers armed after its ops");
     if ops > 0 {
         assert_eq!(cell.set.armed_max(), owners, "the leg armed its whole cohort");
     }
+    let half = ops * u64::from(owners.div_ceil(2));
+    assert_eq!(cell.cancels, half, "the leg cancelled half of each cohort");
     accumulator.wrapping_add(u64::from(cell.set.armed_max()))
 }
 
