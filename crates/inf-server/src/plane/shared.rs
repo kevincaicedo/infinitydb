@@ -68,12 +68,14 @@ enum DbBracket<'s> {
     Begun(NsId, Begun<'s>),
 }
 
-// `Bare` takes a niche of the begun bracket, no tag of its own, in the shipped
-// build and the test host's alike: the zero-index close tests one layout.
+// A bracket is its begun payload's size and alignment, its tag in the bytes
+// the payload pads, in the shipped build and the test host's alike: one
+// definition, no variant behind a feature, so the zero-index close tests one
+// layout.
 #[cfg(feature = "doc")]
 const _: () = assert!(
     size_of::<DbBracket<'static>>() == size_of::<(NsId, Begun<'static>)>(),
-    "`Bare` is a niche of the begun bracket"
+    "a bracket's tag fits its begun payload's padding"
 );
 #[cfg(feature = "doc")]
 const _: () = assert!(
