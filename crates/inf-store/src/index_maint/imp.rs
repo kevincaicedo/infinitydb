@@ -204,13 +204,24 @@ enum Stage {
 /// version bump takes it: the two writes that mark its keys `Published`.
 /// No admit, no publication. Dropped unwritten, its key stays staged and
 /// the commit-half drops the stage: no funnel undoes anything.
+///
+/// One word, so the funnels move it whole, in a register or one store, never
+/// through the stack in parts. Its low half is the noted key's slot and its
+/// high half the move's source, [`NO_SLOT`] for none; a low half of `NO_SLOT`
+/// names no key, and the high half is then the code of the constant it is.
 #[must_use = "an admit is taken by the write that publishes it"]
-#[derive(Debug)]
-pub(crate) struct IdxAdmit {
-    kind: AdmitKind,
-}
+#[repr(transparent)]
+pub(crate) struct IdxAdmit(u64);
 
-#[derive(Debug)]
+const _: () = assert!(size_of::<IdxAdmit>() == size_of::<u64>(), "an admit is one word");
+const _: () = assert!(align_of::<IdxAdmit>() == align_of::<u64>(), "an admit aligns as a word");
+
+/// The slot no write-set key takes: a request carries at most `u32::MAX`
+/// argv entries, its command's name one of them, so every slot is below it.
+const NO_SLOT: u32 = u32::MAX;
+
+/// What an admit's word says.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum AdmitKind {
     /// No index this write maintains: none is live on the store, the
     /// replay dial leaves the record unmaintained (ADR-0223 D7), or a
@@ -228,10 +239,44 @@ enum AdmitKind {
 }
 
 impl IdxAdmit {
+    /// The word that says `kind`: the one place an admit is encoded.
+    const fn of(kind: AdmitKind) -> IdxAdmit {
+        let (slot, high) = match kind {
+            AdmitKind::Unindexed => (NO_SLOT, 0),
+            AdmitKind::Unchanged => (NO_SLOT, 1),
+            AdmitKind::Degraded => (NO_SLOT, 2),
+            AdmitKind::Noted { slot, source: Some(source) } => (slot, source),
+            AdmitKind::Noted { slot, source: None } => (slot, NO_SLOT),
+        };
+        IdxAdmit(((high as u64) << 32) | slot as u64)
+    }
+
+    /// What the word says: the one place an admit is decoded.
+    fn kind(&self) -> AdmitKind {
+        // In range: each half is 32 bits wide.
+        let (slot, high) = (self.0 as u32, (self.0 >> 32) as u32);
+        match (slot, high) {
+            (NO_SLOT, 0) => AdmitKind::Unindexed,
+            (NO_SLOT, 1) => AdmitKind::Unchanged,
+            (NO_SLOT, code) => {
+                debug_assert_eq!(code, 2, "only `IdxAdmit::of` writes an admit's word");
+                AdmitKind::Degraded
+            }
+            (slot, NO_SLOT) => AdmitKind::Noted { slot, source: None },
+            (slot, source) => AdmitKind::Noted { slot, source: Some(source) },
+        }
+    }
+
     /// Whether the write carries the document's bytes verbatim: the
     /// writer checks that it does.
     pub(crate) fn is_unchanged(&self) -> bool {
-        matches!(self.kind, AdmitKind::Unchanged)
+        self.kind() == AdmitKind::Unchanged
+    }
+}
+
+impl core::fmt::Debug for IdxAdmit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("IdxAdmit").field(&self.kind()).finish()
     }
 }
 
@@ -1458,15 +1503,16 @@ impl CellIndexes {
 
     /// A form change whose canonical bytes are equal (`json_morph`): no
     /// index effect, nothing staged.
+    #[inline]
     pub(crate) fn unindexed(&self) -> IdxAdmit {
-        IdxAdmit { kind: AdmitKind::Unindexed }
+        IdxAdmit::of(AdmitKind::Unindexed)
     }
 
     /// A record rewritten with its document carried verbatim (`EXPIRE`,
     /// `PERSIST`): no entry changes, so nothing is staged and nothing can
     /// refuse; the commit-half evaluates the key as it finds it.
     pub(crate) fn unchanged(&self) -> IdxAdmit {
-        IdxAdmit { kind: AdmitKind::Unchanged }
+        IdxAdmit::of(AdmitKind::Unchanged)
     }
 
     /// The slot the open bracket noted `key` in. A live document write
@@ -1609,7 +1655,7 @@ impl CellIndexes {
     /// and the in-place lane's version bump, its two sites, mark the
     /// admit's keys `Published`.
     pub(crate) fn publish(&mut self, admit: IdxAdmit) {
-        let AdmitKind::Noted { slot, source } = admit.kind else { return };
+        let AdmitKind::Noted { slot, source } = admit.kind() else { return };
         debug_assert!(self.scratch.open, "a noted admit publishes inside its bracket");
         for slot in core::iter::once(slot).chain(source) {
             let wk = &mut self.scratch.write_keys[slot as usize];
@@ -1664,7 +1710,7 @@ impl CellIndexes {
                     self.replay_backstop();
                 }
                 self.clear_scratch();
-                Ok(IdxAdmit { kind: AdmitKind::Degraded })
+                Ok(IdxAdmit::of(AdmitKind::Degraded))
             }
         }
     }
@@ -1676,9 +1722,11 @@ impl CellIndexes {
             self.scratch.write_keys[slot].admit = AdmitState::Staged(stage);
         }
         self.debug_assert_left_out();
-        // In range: a slot indexes the write set, a request's keys.
+        // In range: a slot indexes the write set, a request's keys, below
+        // `NO_SLOT`.
         let (slot, source) = (slot as u32, source.map(|s| s as u32));
-        IdxAdmit { kind: AdmitKind::Noted { slot, source } }
+        debug_assert!(slot != NO_SLOT && source != Some(NO_SLOT), "a slot is below `NO_SLOT`");
+        IdxAdmit::of(AdmitKind::Noted { slot, source })
     }
 
     /// Step 4's insert half over one state (ADR-0223 D15): the holders by
@@ -2622,8 +2670,9 @@ impl CellStore {
         idx.apply(mode, &AliasCtx { arena, index, docs, hasher }, max_matches, keep);
     }
 
-    /// `prospect` for `key`'s publication of `idoc` (ADR-0223 D5): the
-    /// zero-index store pays one branch.
+    /// `prospect` for `key`'s publication of `idoc` (ADR-0223 D5), on a store
+    /// with a live index: the zero-index store's funnel takes `unindexed`, a
+    /// constant, on its one branch before any `Result` is built.
     ///
     /// # Errors
     /// The live lane's refusal; nothing changed.
@@ -2633,9 +2682,6 @@ impl CellStore {
         key: &[u8],
         idoc: &[u8],
     ) -> Result<IdxAdmit, IdxMaintRefusal> {
-        if !self.idx.is_active() {
-            return Ok(self.idx.unindexed());
-        }
         let (hash, max_matches) = (self.hash_key(key), self.cfg.doc_max_path_matches);
         self.idx.prospect(lane, hash, key, idoc, max_matches)
     }
@@ -2671,7 +2717,9 @@ impl CellStore {
         };
     }
 
-    /// `admit_move` for a rename of `source` onto `target`.
+    /// `admit_move` for a rename of `source` onto `target`, on a store with a
+    /// live index: the zero-index store's rename takes `unindexed` on its one
+    /// branch before any `Result` is built.
     ///
     /// # Errors
     /// The refusal; nothing changed.
@@ -2680,9 +2728,6 @@ impl CellStore {
         source: &[u8],
         target: &[u8],
     ) -> Result<IdxAdmit, IdxMaintRefusal> {
-        if !self.idx.is_active() {
-            return Ok(self.idx.unindexed());
-        }
         let (source_hash, target_hash) = (self.hash_key(source), self.hash_key(target));
         self.idx.admit_move((source_hash, source), (target_hash, target))
     }
