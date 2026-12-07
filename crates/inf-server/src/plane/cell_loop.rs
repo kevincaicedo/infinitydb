@@ -328,7 +328,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 return Flow::Next;
             }
         };
-        // Named-namespace commands always ride the pump (M2-S08): durable
+        // Named-namespace commands always ride the pump: durable
         // acks suspend, staging admission may park, and emission lives
         // there — one `Option` load on the memory fast path.
         if conn_cx.ns.named().is_some() || conn_cx.ns.unavailable() || self.needs_fabric(argv) {
@@ -771,7 +771,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     self.peer_gone(cx, key);
                 }
             }
-            // Log + checkpoint file ops (M2-S05/S08/S10): routed by token
+            // Log + checkpoint file ops: routed by token
             // class into the durable cell — lease release on a write's
             // terminal completion; watermark advance + gated-ack wakes on
             // a log Synced; checkpoint progress on the ckpt classes.
@@ -1148,9 +1148,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             }
         }
         self.shared.store.borrow_mut().death_run_end(deaths);
-        // ---- durable plane (M2-S08): segment prealloc rides MAINTAIN
-        // (rotation stays a pointer swap — S02); durable counters flush
-        // into NodeInfo for INFO persistence (S21 vocabulary).
+        // ---- durable plane: segment prealloc rides MAINTAIN (rotation
+        // stays a pointer swap); durable counters flush into NodeInfo for
+        // INFO's persistence section.
         self.maintain_durable(cx);
         // ---- tiered plane half (M4-S26): namespace sync, the four
         // drivers, the cold-read drain (once per iteration — S10).
@@ -1402,9 +1402,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:
-    ///  durable plane (M2-S08): segment prealloc rides MAINTAIN
-    /// (rotation stays a pointer swap — S02); durable counters flush
-    /// into NodeInfo for INFO persistence (S21 vocabulary).
+    ///  durable plane: segment prealloc rides MAINTAIN (rotation stays a
+    /// pointer swap); durable counters flush into NodeInfo for INFO's
+    /// persistence section.
     fn maintain_durable(&mut self, cx: &mut LoopCx<'_>) {
         if let Some(cell) = self.shared.durable.borrow_mut().as_mut() {
             let write_through_wanted = self.shared.store.borrow().has_always_namespace();

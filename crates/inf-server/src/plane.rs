@@ -634,8 +634,8 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// `proto-max-bulk-len` as parser limits (ADR-0122): taken by every
     /// accept, pushed to every live parser by the same sweep.
     parser_limits: Cell<ParserLimits>,
-    /// The durable plane (M2-S08, ADR-0015): `None` = memory-only cell —
-    /// the zero-cost branch every memory-path check reduces to (M2-S09).
+    /// The durable plane (ADR-0015): `None` = memory-only cell — the
+    /// zero-cost branch every memory-path check reduces to.
     durable: RefCell<Option<DurableCell<F>>>,
     /// The cell's cap census (ADR-0163 D2): every capped container of the
     /// cell registers its row here. Built once, with the cell's id, by
@@ -1651,7 +1651,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         Ok(())
     }
 
-    /// Enables the durable plane for this cell (M2-S08/S10/S11): the
+    /// Enables the durable plane for this cell: the
     /// assembly runs recovery first (`recover::open_cell_log`) and hands
     /// the tail-opened rotor plus the recovered manifest here, before the
     /// loop starts. `cell_id` names the shard directory the checkpoint and
@@ -2791,7 +2791,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         if pubsub::is_plane_pubsub(meta.id) {
             return true;
         }
-        // INF.NS always dispatches on the pump (M2-S08): CREATE/DROP run
+        // INF.NS always dispatches on the pump: CREATE/DROP run
         // the DDL program (id allocation + catalog persist) even on a
         // 1-cell node; USE is a conn-state barrier there.
         if meta.id == CommandId::InfNs {

@@ -206,7 +206,7 @@ fn execute_ns_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     (reply.finish(), close)
 }
 
-/// One named-namespace command on the pump (M2-S08). Returns `false` when
+/// One named-namespace command on the pump. Returns `false` when
 /// the connection is gone.
 #[allow(clippy::too_many_arguments)] // the pump dispatch context
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column ns_program")]
