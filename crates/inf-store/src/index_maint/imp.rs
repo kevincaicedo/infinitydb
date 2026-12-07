@@ -2563,6 +2563,7 @@ impl CellStore {
             return;
         }
         debug_assert!(opened, "the store's open mark is its own token's");
+        self.idx.store_counters.bracket_commits += 1;
         let max_matches = self.cfg.doc_max_path_matches;
         self.idx.debug_assert_left_out();
         self.idx.debug_assert_participation();

@@ -135,6 +135,9 @@ pub struct IdxCounters {
     /// Chunks the admits' reservations allocated (ADR-0139 D5): ≈ 0 a
     /// bracket in steady state, since a close keeps the chunk a pool needs.
     pub reserve_chunks: u64,
+    /// Brackets whose commit-half ran on an open bracket: the denominator of
+    /// chunks a bracket (`reserve_chunks` over it), counted once a commit.
+    pub bracket_commits: u64,
     /// Admits refused `Reserve` at their trees' reservation.
     pub reserve_refused: u64,
     /// Kept bits a walk's end took from the indexes it struck (ADR-0223
@@ -180,6 +183,7 @@ impl IdxCounters {
         self.staged_at_close += other.staged_at_close;
         self.stages_discarded += other.stages_discarded;
         self.reserve_chunks += other.reserve_chunks;
+        self.bracket_commits += other.bracket_commits;
         self.reserve_refused += other.reserve_refused;
         self.kept_struck += other.kept_struck;
         self.attach_defects += other.attach_defects;
