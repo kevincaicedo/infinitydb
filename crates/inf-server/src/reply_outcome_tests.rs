@@ -88,7 +88,8 @@ impl Cells {
 
     /// Polls `program` to completion; between polls every cell drains its
     /// fabric through the plane's own drain, unless `answer` answers an op
-    /// itself (a peer completing a leg with a chosen outcome).
+    /// itself (a peer completing a leg with a chosen outcome), and wakes
+    /// the ns-apply pumps whose origins wait, as the cell loop does.
     fn drive<T>(
         &self,
         program: impl Future<Output = T>,
@@ -296,11 +297,12 @@ fn tiered_namespace(cells: &Cells) {
 }
 
 /// Makes `key`'s record cold in `shared`'s tiered table, then overwrites
-/// it through the shadow path, the store's own sequence: the flush moves
-/// the watermarks past the record (no tier file exists, and none is read:
-/// the fault point fires first), and the write opens one ticket whose
-/// twin is unread. Returns the ticket's hash and cold address with the
-/// twin's image, which verifies the ticket as a twin read would.
+/// it through the shadow path, the store's own sequence: the watermarks
+/// are advanced past the record as a flush would advance them (no flush
+/// runs and no tier file exists, and none is read: the fault point fires
+/// first), and the write opens one ticket whose twin is unread. Returns
+/// the ticket's hash and cold address with the twin's image, which
+/// verifies the ticket as a twin read would.
 fn open_unread_twin(
     shared: &Shared<NoopObserver, StdSegmentFs>,
     key: &[u8],
@@ -318,9 +320,10 @@ fn open_unread_twin(
     space.advance_head(tail);
     assert_eq!(table.space().resolve(cold), AddrClass::Cold);
     assert_eq!(table.shadow_probe(key, hash), ShadowProbe::One(cold));
-    let record_len = TieredTable::RECORD_HEADER_LEN + key.len() + 2;
+    let overwrite: &[u8] = b"v2";
+    let record_len = TieredTable::RECORD_HEADER_LEN + key.len() + overwrite.len();
     table.shadow_admit(hash, cold, record_len).expect("admitted");
-    let winner = table.insert(key, b"v2", hash).expect("fits");
+    let winner = table.insert(key, overwrite, hash).expect("fits");
     table.register_shadow(hash, cold, winner);
     assert_eq!(table.shadow_unverified(), 1);
     (hash, cold, image)
@@ -370,7 +373,7 @@ fn tiered_command(cells: &Cells, argv: &[&[u8]]) -> OwnedReply {
 /// pump sends the drain's error reply tagged from its outcome (ADR-0190
 /// D3). The client reads that error, `Error` by its outcome, where a
 /// reply tagged a success would earn the fold's fail-closed internal
-/// error. The connection's replies before and after it are exact counts.
+/// error. The namespace's `DBSIZE` before and after it are exact counts.
 #[test]
 fn reply_outcome_tiered_dbsize_drain_error_is_the_reply() {
     let cells = Cells::new();
@@ -395,7 +398,9 @@ fn reply_outcome_tiered_dbsize_drain_error_is_the_reply() {
     );
     assert_eq!(failed.outcome(), ReplyOutcome::Error);
     // Healed: the twin's image verifies the ticket, so the next drain
-    // reads nothing and counts the key once.
+    // reads nothing and counts the key once. The after-row proves the
+    // peer's pump and drain recover from the error: a pump left active
+    // would never run the next leg, and the drive's bound would panic.
     let verdict = {
         let mut store = peer.store.borrow_mut();
         let table = store.tiered_store_mut(TIERED).expect("materialized");
