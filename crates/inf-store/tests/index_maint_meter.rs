@@ -2234,6 +2234,39 @@ fn a_tick_of_64_stores_picks_once_a_slice() {
     assert_eq!(picks, TICKS, "the pick's count is the ticks");
 }
 
+/// A tick's `parked` and `active` are read after its slices (ADR-0223 D16):
+/// a park between ticks and one in the tick's slice each count in that tick's
+/// `parked`, a walk that ends in its slice leaves `active`, and the next tick
+/// counts neither again. A mark parks index 1's walk of database 0 between
+/// ticks; in the next tick index 2's walk of database 1 parks at a document
+/// past the match cap, and index 3's walk of database 2 ends.
+#[test]
+fn a_ticks_parks_and_owed_walks_are_counted_after_its_slices() {
+    let mut ks = Keyspace::new(StoreConfig { doc_max_path_matches: 4, ..StoreConfig::default() });
+    for n in 0..4 {
+        put_in(&mut ks, 0, format!("d{n}").as_bytes(), &format!(r#"{{"b":{n}}}"#));
+    }
+    put_in(&mut ks, 1, b"flood", r#"{"a":[1,2,3,4,5,6]}"#);
+    put_in(&mut ks, 2, b"d0", r#"{"b":0}"#);
+    declare_in(&mut ks, 0, 1, "$.b");
+    ks.idx_backfill_tick(NOW, SLICE);
+    assert!(matches!(phase(&ks, 1), AttachState::Building(_)), "VACUOUS: index 1 walks");
+    assert!(mark(&mut ks, 1, 3), "VACUOUS: the walking index 1 parks by a mark");
+    declare_in(&mut ks, 1, 2, "$.a[*]");
+    declare_in(&mut ks, 2, 3, "$.b");
+    let budget = BackfillBudget { max_docs: 1 << 20, max_steps: 1 << 20 };
+    let tick = ks.idx_backfill_tick(NOW, budget);
+    let flooded = ks.idx_phase(NsId(1), IndexId(2));
+    assert!(matches!(flooded, Some(AttachState::Parked(_))), "VACUOUS: index 2 parks: {flooded:?}");
+    let ended = ks.idx_phase(NsId(2), IndexId(3));
+    assert_eq!(ended, Some(AttachState::Converged), "VACUOUS: index 3's walk ends");
+    assert_eq!(tick.completed, 1, "VACUOUS: no walk ended in the tick");
+    assert_eq!(tick.parked, 2, "the park between ticks and the park in the slice, one tick");
+    assert_eq!(tick.active, 0, "a walk that parked or ended in its slice is counted owed");
+    let next = ks.idx_backfill_tick(NOW, budget);
+    assert_eq!((next.parked, next.active), (0, 0), "a park counted again in the next tick");
+}
+
 #[test]
 fn the_turn_takes_the_kept_before_a_lower_id() {
     let mut ks = in_turn(4, &[1, 2], 1024);
@@ -3030,9 +3063,8 @@ fn step_4_counts_an_over_parked_kept_builder() {
     assert_eq!(set_all(&mut ks, &[(b"k9", past_b())]), flood(), "{red}, after it");
 }
 
-/// Index `id` on `path` in database `db`, declared over its empty store and
-/// walked by one tick: converged before any write.
-fn declare_converged(ks: &mut Keyspace, db: u32, id: u32, path: &str) {
+/// Index `id` on `path` in database `db`, declared: queued until a tick.
+fn declare_in(ks: &mut Keyspace, db: u32, id: u32, path: &str) {
     ks.idx_create(IndexSpec {
         id: IndexId(id),
         generation: u64::from(id),
@@ -3043,6 +3075,12 @@ fn declare_converged(ks: &mut Keyspace, db: u32, id: u32, path: &str) {
         state: IndexState::Declared,
     })
     .expect("declare");
+}
+
+/// Index `id` on `path` in database `db`, declared over its empty store and
+/// walked by one tick: converged before any write.
+fn declare_converged(ks: &mut Keyspace, db: u32, id: u32, path: &str) {
+    declare_in(ks, db, id, path);
     ks.idx_backfill_tick(NOW, UNITS_ONLY);
     let phase = ks.idx_phase(NsId(db), IndexId(id)).expect("attached");
     assert_eq!(phase, AttachState::Converged, "VACUOUS: the index holds every write");
