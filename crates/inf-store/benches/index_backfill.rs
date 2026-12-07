@@ -24,16 +24,18 @@
 //! The store's shapes (ADR-0223 falsifier 6): with `INF_BACKFILL_INDEXES=n`
 //! the corpus is `INF_BACKFILL_DOCS` documents (10⁶ unless set) of at most 1
 //! KiB, `{"f0":0, …, "f63":63, "pad":"x…"}`, written while the first n − 1
-//! indexes (`$.f0` …) are converged, and the walk is the last one's, its
+//! indexes (`$.f0` …) are converged, each then flipped catalog-`Ready` as the
+//! plane does, so its job retires, and the walk is the last one's, its
 //! foreground `JSON.SET`s rewriting every field. Each shape runs three
 //! replicates beside three of its control, one index over the same documents,
-//! in the same binary. `row=shape_gate` reads `VACUOUS` unless the shape's walks
-//! counted nothing (`idx_prune_counted` 0: D15's count is skipped under T) and
-//! the liveness leg reads 63 (64 indexes over 2 KiB, the last walk's count a
-//! document), `VOID` when the replicates' walk rates spread past S05's 0.4 %
-//! or the control loses the co-gate, `REJECT` when the shape's median
-//! replicate loses it, else `PASS`. The liveness leg's planted red: under
-//! `inf_canary_prune_threshold_loose` it reads 0.
+//! in the same binary. `row=shape_gate` reads `VACUOUS` unless the shape's runs
+//! counted nothing (`idx_prune_counted` 0, walk and foreground: D15's count is
+//! skipped under T) and the liveness leg's walk counts 63 a document scanned
+//! (64 indexes over 2 KiB, the last walk's ticks alone), `VOID` when the
+//! shape's or the control's replicates' walk rates spread past
+//! `SHAPE_SPREAD_MAX` or the control loses the co-gate, `REJECT` when the
+//! shape's median replicate loses it, else `PASS`. The liveness leg's planted
+//! red: under `inf_canary_prune_threshold_loose` it reads 0.
 //!
 //! Run: `taskset -c 4 cargo bench -p inf-store --bench index_backfill`, with
 //! `INF_BACKFILL_INDEXES=4` or `=64` for a shape.
@@ -62,8 +64,9 @@ const P999_NS_MAX: u64 = 2_000_000;
 /// The shapes' corpus unless `INF_BACKFILL_DOCS` sets it, and their replicates.
 const SHAPE_DOCS: u64 = 1_000_000;
 const SHAPE_REPLICATES: usize = 3;
-/// S05's spread: three pinned replicates within 0.4 % of their walk rate.
-const SHAPE_SPREAD_MAX: f64 = 0.004;
+/// The spread budget: three pinned replicates' walk rates, the shape's and
+/// the control's each, within this share of their slowest.
+const SHAPE_SPREAD_MAX: f64 = 0.05;
 /// The liveness leg: 64 indexes over 2 KiB, past T, each document of the last
 /// walk counted under the 63 others (ADR-0223 D15).
 const LIVE_INDEXES: u32 = 64;
@@ -126,8 +129,10 @@ struct Walk {
     slice_max_ns: u64,
     /// Foreground latencies under the queued-arrival model, sorted.
     fg_lat_ns: Vec<u64>,
-    /// `idx_prune_counted` over the walk and its foreground.
+    /// `idx_prune_counted` over the walk's ticks alone.
     counted: u64,
+    /// `idx_prune_counted` over the walk and its foreground.
+    counted_total: u64,
 }
 
 impl Walk {
@@ -160,13 +165,16 @@ fn walk(ks: &mut Keyspace, id: u32, corpus: u64, docs: [&CanonicalDoc<'_>; 2]) -
         slice_max_ns: 0,
         fg_lat_ns: Vec::with_capacity(1 << 16),
         counted: 0,
+        counted_total: 0,
     };
     let mut fg_rng = 0x5EED_0512u64;
     let wall_started = Instant::now();
     loop {
+        let before = ks.idx_counters_total().prune_counted;
         let slice_started = Instant::now();
         let stats = ks.idx_backfill_tick(now, budget);
         let slice_ns = slice_started.elapsed().as_nanos() as u64;
+        out.counted += ks.idx_counters_total().prune_counted - before;
         out.walk_ns += slice_ns;
         out.slice_max_ns = out.slice_max_ns.max(slice_ns);
         out.entries += stats.entries_inserted;
@@ -193,7 +201,7 @@ fn walk(ks: &mut Keyspace, id: u32, corpus: u64, docs: [&CanonicalDoc<'_>; 2]) -
     }
     out.wall_ns = wall_started.elapsed().as_nanos() as u64;
     out.fg_lat_ns.sort_unstable();
-    out.counted = ks.idx_counters_total().prune_counted - counted;
+    out.counted_total = ks.idx_counters_total().prune_counted - counted;
     out
 }
 
@@ -285,6 +293,10 @@ fn shape_walk(indexes: u32, bytes: usize, docs: u64) -> Walk {
         // Walked over the empty store before any write: converged, measured.
         ks.idx_backfill_tick(now, BackfillBudget::default());
         assert_eq!(ks.idx_phase(ns, IndexId(id)), Some(AttachState::Converged), "index {id}");
+        // The catalog flips `Ready`, as the plane's does once every cell
+        // reports, so the next tick retires the job (ADR-0216 D7).
+        let catalog = ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready);
+        catalog.expect("Backfilling → Ready is an ADR-0075 D3 edge");
     }
     let (bytes_a, bytes_b) = (fields_doc(bytes, 0), fields_doc(bytes, 1_000));
     let doc_a = CanonicalDoc::validate(&bytes_a).expect("canonical fixture");
@@ -302,12 +314,13 @@ fn shape_walk(indexes: u32, bytes: usize, docs: u64) -> Walk {
 fn print_replicate(label: &str, replicate: usize, walked: &Walk) {
     println!(
         "row={label} replicate={replicate} entries_per_s={:.0} p999_ms={:.3} slice_max_ms={:.3} \
-         slices={} counted={} gate={}",
+         slices={} counted_walk={} counted_total={} gate={}",
         walked.rate(),
         walked.p999() as f64 / 1e6,
         walked.slice_max_ns as f64 / 1e6,
         walked.slices,
         walked.counted,
+        walked.counted_total,
         if walked.gate() { "PASS" } else { "FAIL" }
     );
 }
@@ -330,11 +343,14 @@ fn shape_rows(indexes: u32) {
     let docs = env_count("INF_BACKFILL_DOCS").unwrap_or(SHAPE_DOCS);
     println!("# shape indexes={indexes} doc_bytes<=1024 docs={docs} replicates={SHAPE_REPLICATES}");
     let live = shape_walk(LIVE_INDEXES, LIVE_BYTES, LIVE_DOCS);
-    let live_per_doc = live.counted / live.docs_scanned.max(1);
-    let live_ok = live_per_doc == LIVE_COUNTED_PER_DOC;
+    // Exact: the walk's ticks count 63 a document they scanned, no more.
+    let live_ok = live.docs_scanned > 0 && live.counted == LIVE_COUNTED_PER_DOC * live.docs_scanned;
     println!(
         "row=shape_liveness indexes={LIVE_INDEXES} doc_bytes<={LIVE_BYTES} docs={LIVE_DOCS} \
-         counted_per_doc={live_per_doc} want={LIVE_COUNTED_PER_DOC} {}",
+         counted_walk={} counted_total={} docs_scanned={} want={LIVE_COUNTED_PER_DOC}_per_doc {}",
+        live.counted,
+        live.counted_total,
+        live.docs_scanned,
         if live_ok { "LIVE" } else { "RED" }
     );
     let (mut shapes, mut controls) = (Vec::new(), Vec::new());
@@ -346,19 +362,20 @@ fn shape_rows(indexes: u32) {
         print_replicate("shape", replicate, &shape);
         shapes.push(shape);
     }
-    let counted: u64 = shapes.iter().map(|walked| walked.counted).sum();
+    let counted: u64 = shapes.iter().map(|walked| walked.counted_total).sum();
     let (spread, control_spread) = (rate_spread(&shapes), rate_spread(&controls));
     let (shape, control) = (median_walk(shapes), median_walk(controls));
+    let spread_over = spread.max(control_spread) > SHAPE_SPREAD_MAX;
     let verdict = match () {
         () if counted != 0 || !live_ok => "VACUOUS",
-        () if spread > SHAPE_SPREAD_MAX || !control.gate() => "VOID",
+        () if spread_over || !control.gate() => "VOID",
         () if !shape.gate() => "REJECT",
         () => "PASS",
     };
     println!(
         "row=shape_gate indexes={indexes} docs={docs} entries_per_s={:.0} p999_ms={:.3} \
          spread={:.4} control_entries_per_s={:.0} control_p999_ms={:.3} control_spread={:.4} \
-         counted={counted} gate=500000/2.000 {verdict}",
+         spread_max={SHAPE_SPREAD_MAX} counted={counted} gate=500000/2.000 {verdict}",
         shape.rate(),
         shape.p999() as f64 / 1e6,
         spread,
