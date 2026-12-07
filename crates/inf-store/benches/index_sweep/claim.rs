@@ -428,8 +428,9 @@ pub fn judged_entry(callee: &str) -> bool {
     CALLS_JUDGED.contains(&bare) || CALLS_JUDGED_PREFIXES.iter().any(|p| bare.starts_with(p))
 }
 
-/// A source file's name from the workspace's root (`crates/…`, `bins/…`) or std's (`library/…`),
-/// so two checkouts' files compare; any other file as callgrind names it.
+/// A source file's name from the workspace's root (`crates/…`, `bins/…`), so
+/// two checkouts' files compare; any other file (std's `library/…` included)
+/// whole, as callgrind names it.
 pub fn workspace_file(file: &str) -> &str {
     ["/crates/", "/bins/"]
         .iter()
@@ -660,13 +661,32 @@ pub struct SeededRow<'a> {
     pub plant_calls: f64,
 }
 
-/// A row read: what makes it `VOID`, `VACUOUS` or `REJECT`, its planted
-/// leg's reds, and the figures it prints.
+/// One clause's reasons for each word a row can read.
 #[derive(Default)]
-pub struct Judged {
+pub struct Reasons {
     pub void: Vec<String>,
     pub vacuous: Vec<String>,
     pub reject: Vec<String>,
+}
+
+impl Reasons {
+    /// Each word with its reasons, in the order a row reads them.
+    pub fn by_word(&self) -> [(&'static str, &[String]); 3] {
+        [("VOID", &self.void), ("VACUOUS", &self.vacuous), ("REJECT", &self.reject)]
+    }
+}
+
+/// A row read: what makes it `VOID`, `VACUOUS` or `REJECT`, by the timed
+/// runs and by the count apart, its planted leg's reds, and the figures it
+/// prints.
+#[derive(Default)]
+pub struct Judged {
+    /// The timed runs': their A/A and turbo reads (`VOID`), their liveness and
+    /// placement (`VACUOUS`), the shift's bound past δ (`REJECT`).
+    pub timed: Reasons,
+    /// The count's own: its A/A (`VOID`), its plant's calls (`VACUOUS`), the
+    /// count past B or a judged call past its line (`REJECT`).
+    pub counted: Reasons,
     /// The planted leg against the candidate by the time clause alone.
     pub plant_time_red: bool,
     /// The planted leg against the base by the count alone.
@@ -702,21 +722,22 @@ pub fn judge(row: &SeededRow, lines: &RowLines) -> Judged {
     let [base, candidate, plant] = row.figures;
     let aa = aa(row.aa[0], row.aa[1], lines.time_aa_max);
     if !aa.steady {
-        judged.void.push(format!("time A/A {:.4} of its mean", aa.share));
+        judged.timed.void.push(format!("time A/A {:.4} of its mean", aa.share));
     }
     if !row.turbo_off {
-        judged.void.push("a run read turbo on, or no read".to_string());
+        judged.timed.void.push("a run read turbo on, or no read".to_string());
     }
     let [base_count, candidate_count, again, plant_count] = row.counts;
     let count_aa = (candidate_count.instructions - again.instructions).abs();
     if count_aa > lines.count_aa_max {
-        judged.void.push(format!("count A/A {count_aa:.3} a command"));
+        judged.counted.void.push(format!("count A/A {count_aa:.3} a command"));
     }
     if let Err(why) = &row.live {
-        judged.vacuous.push(why.clone());
+        judged.timed.vacuous.push(why.clone());
     }
     if (row.plant_calls - 1.0).abs() > lines.calls_over {
         judged
+            .counted
             .vacuous
             .push(format!("the planted count holds its plant {:.4} a command", row.plant_calls));
     }
@@ -724,11 +745,12 @@ pub fn judge(row: &SeededRow, lines: &RowLines) -> Judged {
     let time = shift(candidate, base);
     if time.lower > judged.delta_ns {
         judged
+            .timed
             .reject
             .push(format!("time: lower bound {:.3} ns past δ {:.3}", time.lower, judged.delta_ns));
     }
     judged.count_difference = candidate_count.instructions - base_count.instructions;
-    judged.reject.extend(count_rejects(candidate_count, base_count, lines));
+    judged.counted.reject.extend(count_rejects(candidate_count, base_count, lines));
     let plant_time = shift(plant, candidate);
     judged.plant_time_red = plant_time.lower > judged.delta_ns;
     judged.plant_count_red = !count_rejects(plant_count, base_count, lines).is_empty();
@@ -736,16 +758,24 @@ pub fn judge(row: &SeededRow, lines: &RowLines) -> Judged {
     judged
 }
 
-/// Each row's word: `VOID` on every row when a planted leg fails to reject
-/// on any (the instrument could not see), else each row's own.
+/// Each row's word. The count's first: `REJECT` when the count rejects and
+/// its own clauses hold (its A/A, its plant's calls, the planted leg red by
+/// count on every row), whatever the time reads. Else `VOID` on every row when
+/// a planted leg fails to reject on any (the instrument could not see), else
+/// the row's `VOID`, `VACUOUS`, `REJECT` or `PASS`, either clause's.
 pub fn words(rows: &[Judged]) -> Vec<&'static str> {
-    let blind = rows.iter().any(|row| !row.plant_time_red || !row.plant_count_red);
+    let count_sees = rows.iter().all(|row| row.plant_count_red);
+    let blind = !count_sees || rows.iter().any(|row| !row.plant_time_red);
     let word = |row: &Judged| {
-        if blind || !row.void.is_empty() {
+        let (timed, counted) = (&row.timed, &row.counted);
+        let count_holds = count_sees && counted.void.is_empty() && counted.vacuous.is_empty();
+        if count_holds && !counted.reject.is_empty() {
+            "REJECT"
+        } else if blind || !timed.void.is_empty() || !counted.void.is_empty() {
             "VOID"
-        } else if !row.vacuous.is_empty() {
+        } else if !timed.vacuous.is_empty() || !counted.vacuous.is_empty() {
             "VACUOUS"
-        } else if !row.reject.is_empty() {
+        } else if !timed.reject.is_empty() {
             "REJECT"
         } else {
             "PASS"

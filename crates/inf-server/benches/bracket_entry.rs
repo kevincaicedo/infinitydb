@@ -37,11 +37,13 @@
 //!   control's writes are refused and its commits read 0: `VACUOUS`.
 //! - A run reads `intel_pstate/no_turbo` at its start and its end.
 //! - The verdict (`claim.rs`'s seeded reading) reads a claim's runs in
-//!   `claim_order`'s order and the count, and per row prints `VOID` (an A/A
-//!   past its bound, turbo on, or a planted leg that does not reject),
-//!   `VACUOUS` (a liveness or placement clause failed), `REJECT` (the count
-//!   past B, a judged call past its line, or the time's lower bound past δ),
-//!   else `PASS`.
+//!   `claim_order`'s order and the count, and per row prints `REJECT` when the
+//!   count is past B or a judged call past its line and the count's own
+//!   clauses hold (its A/A, its plant red on every row, its plant's calls),
+//!   whatever the time reads; else `VOID` (an A/A past its bound, turbo on, or
+//!   a planted leg that does not reject), `VACUOUS` (a liveness, placement or
+//!   plant-call clause failed), `REJECT` (the time's lower bound past δ), else
+//!   `PASS`.
 //!
 //! A base leg's run reads only what its tree raises: the leg module at the end
 //! of this file is the one part a base checkout adapts, and its rows read the
@@ -49,7 +51,9 @@
 //!
 //! Run: `taskset -c 4 cargo bench -p inf-server --features doc,test-support --bench
 //! bracket_entry`; `INF_ENTRY_COMMANDS` shortens a smoke (and sizes the
-//! count's runs), whose lines read `smoke`. The runner's commands, after `--`:
+//! count's runs), whose lines read `smoke`. The verdict and the sizing refuse
+//! a timed run at any other count than `COMMANDS_PER_ROUND`, and a count run
+//! at any other than its scale. The runner's commands, after `--`:
 //! `order claim|sizing`, `count <count-dir>`, `hot <count-dir> <leg> <nm>`, `link <nm> <hot>`,
 //! `verdict <count-dir> <run>…`, `sizing <run>…`.
 
@@ -405,6 +409,9 @@ fn read_link(fields: &[(&str, &str)]) -> Result<Link, String> {
     })
 }
 
+/// A run's head and the binary's lines under it: the leg the runner's `# link`
+/// and `# plain` heads name is the one the binary printed, or the run is
+/// refused (a head written over another leg's binary).
 fn seeded(path: &str) -> Seeded {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| refused(&format!("{path}: {e}")));
     let head = |tag| claim::head(&text, tag, path).unwrap_or_else(|why| refused(&why));
@@ -413,6 +420,12 @@ fn seeded(path: &str) -> Seeded {
         let value = claim::head_field(fields, key);
         value.unwrap_or_else(|why| refused(&format!("{path}: {why}"))).to_string()
     };
+    let binary = field(&bench, "leg");
+    for (tag, named) in [("link", field(&link, "leg")), ("plain", field(&plain, "leg"))] {
+        if named != binary {
+            refused(&format!("{path}: its `# {tag}` head names leg {named}, its binary {binary}"));
+        }
+    }
     let seed = field(&link, "seed").parse().unwrap_or_else(|_| refused(&format!("{path}: seed")));
     let facts = |fields| read_link(fields).unwrap_or_else(|why| refused(&format!("{path}: {why}")));
     let run = Run::parse(path, &text);
@@ -428,8 +441,10 @@ fn seeded(path: &str) -> Seeded {
 }
 
 /// A count run's rows, in `ROWS`' order: each row's commands a run and the
-/// dump its printed line closed (callgrind's part n follows line n).
-fn row_dumps(dir: &str) -> Vec<(f64, claim::Dump)> {
+/// dump its printed line closed (callgrind's part n follows line n). Refused
+/// where a row is not the binary's `leg` at `scale` commands a round, or
+/// reads `VACUOUS`: its dump is no count of the row's work.
+fn row_dumps(dir: &str, leg: &str, scale: usize) -> Vec<(f64, claim::Dump)> {
     let read = |file: &str| {
         std::fs::read_to_string(format!("{dir}/{file}"))
             .unwrap_or_else(|e| refused(&format!("{dir}/{file}: {e}")))
@@ -438,6 +453,15 @@ fn row_dumps(dir: &str) -> Vec<(f64, claim::Dump)> {
     let run = Run::parse(dir, &stdout);
     let rows = ROWS.iter().map(|at| {
         let name = row_name(*at);
+        let field = |key| run.get(&name, key).unwrap_or_else(|why| refused(&why));
+        let (read_leg, verdict) = (field("leg"), field("verdict"));
+        if read_leg != leg || verdict == "VACUOUS" || field("commands") != scale.to_string() {
+            refused(&format!(
+                "{dir}: row={name} reads leg={read_leg} commands={} verdict={verdict}, the count \
+                 wants a live {leg} run at {scale}",
+                field("commands")
+            ));
+        }
         let named =
             |line: &str| line.strip_prefix("row=").and_then(|r| r.split(' ').next()) == Some(&name);
         let line = stdout
@@ -451,9 +475,10 @@ fn row_dumps(dir: &str) -> Vec<(f64, claim::Dump)> {
 }
 
 /// A leg's count a command on each row, from its two run sizes
-/// (`<dir>/<leg>-<commands>/`).
+/// (`<dir>/<leg>-<commands>/`); `candidate_aa` is the candidate's binary.
 fn leg_counts(dir: &str, leg: &str) -> Vec<Count> {
-    let [small, large] = COUNT_SCALES.map(|n| row_dumps(&format!("{dir}/{leg}-{n}")));
+    let binary = if leg == "candidate_aa" { "candidate" } else { leg };
+    let [small, large] = COUNT_SCALES.map(|n| row_dumps(&format!("{dir}/{leg}-{n}"), binary, n));
     let pairs = small.iter().zip(&large);
     pairs
         .map(|((at_small, small), (at_large, large))| {
@@ -482,7 +507,13 @@ fn leg_placement(runs: &[Seeded], leg: &str) -> Result<(), String> {
     claim::placement(plain, &links).map_err(|why| format!("{leg}: {why}"))
 }
 
+/// Every run of a claim on one workload, the full count's: a smoke's figures
+/// are no claim's.
 fn same(runs: &[Seeded], row: &str) {
+    let commands = runs[0].run.get(row, "commands").unwrap_or_else(|why| refused(&why));
+    if commands != COMMANDS_PER_ROUND.to_string() {
+        refused(&format!("row={row} commands={commands}, not the full count {COMMANDS_PER_ROUND}"));
+    }
     for key in SAME {
         let want = runs[0].run.get(row, key).unwrap_or_else(|why| refused(&why));
         if let Some(run) = runs.iter().find(|run| run.run.get(row, key) != Ok(want)) {
@@ -608,11 +639,11 @@ fn print_row(row: &str, seeded: &SeededRow, judged: &Judged, budget: f64) {
         suspects.join(", "),
         calls.join(", ")
     );
-    for (word, reasons) in
-        [("VOID", &judged.void), ("VACUOUS", &judged.vacuous), ("REJECT", &judged.reject)]
-    {
-        for reason in reasons {
-            println!("# {row} {word}: {reason}");
+    for (clause, reasons) in [("time", &judged.timed), ("count", &judged.counted)] {
+        for (word, reasons) in reasons.by_word() {
+            for reason in reasons {
+                println!("# {row} {word} ({clause}): {reason}");
+            }
         }
     }
 }
@@ -632,7 +663,19 @@ fn sizing(paths: &[&str]) {
         let step =
             claim::head_field(&head, "steps").unwrap_or_else(|why| refused(&why)).to_string();
         let bench = claim::head(&text, "bracket_entry", path).unwrap_or_else(|why| refused(&why));
+        let leg = claim::head_field(&bench, "leg").unwrap_or_else(|why| refused(&why));
+        if leg != "plant" {
+            refused(&format!("{path}: a sizing run is the plant's, its binary reads leg {leg}"));
+        }
         let run = Run::parse(path, &text);
+        for row in &json_rows {
+            let commands = run.get(row, "commands").unwrap_or_else(|why| refused(&why));
+            if commands != COMMANDS_PER_ROUND.to_string() {
+                refused(&format!(
+                    "{path}: row={row} commands={commands}, not {COMMANDS_PER_ROUND}"
+                ));
+            }
+        }
         let start = claim::head_field(&bench, "no_turbo").unwrap_or("unknown");
         turbo_off &= claim::turbo_off(start, run.get("run_end", "no_turbo").unwrap_or("unknown"));
         by_step

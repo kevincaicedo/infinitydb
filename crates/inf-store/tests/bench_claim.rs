@@ -7,7 +7,8 @@
 //! offsets that do not move, a seed that is the plain link, an unrotated
 //! order, a planted leg that does not reject, a count past B, a judged call
 //! past its line, a turbo read, a count A/A past its bound, a sizing run where
-//! no step reaches its shift.
+//! no step reaches its shift; and each line's inside stays green. The count's
+//! own word is `REJECT` whatever the time reads.
 
 #[allow(dead_code, reason = "the readers the benches call and these tests do not")]
 #[path = "../benches/index_sweep/claim.rs"]
@@ -212,7 +213,7 @@ fn dump(ir: u64, file: &str, callee: &str, calls: u64) -> String {
 /// A row's count: `instructions` and `calls` to `malloc` a command, as
 /// read from two dumps 1,000 commands apart.
 fn count_of(instructions: f64, calls: f64) -> Count {
-    let ir = |n: f64| (n * 1_000.0) as u64;
+    let ir = |n: f64| (n * 1_000.0).round() as u64;
     let small = parse_dump(&dump(0, "/x/crates/inf-server/src/plane/shared.rs", "malloc", 0));
     let large = parse_dump(&dump(
         ir(instructions),
@@ -239,6 +240,7 @@ struct Row {
     counts: [Count; 4],
     aa: [f64; 2],
     turbo_off: bool,
+    live: Result<(), String>,
     plant_calls: f64,
 }
 
@@ -256,6 +258,7 @@ fn row(cost: f64, counted: f64) -> Row {
         ],
         aa: [101.0, 101.5],
         turbo_off: true,
+        live: Ok(()),
         plant_calls: 1.0,
     }
 }
@@ -266,7 +269,7 @@ fn judged(row: &Row) -> claim::Judged {
         figures: [&row.figures[0], &row.figures[1], &row.figures[2]],
         aa: row.aa,
         turbo_off: row.turbo_off,
-        live: Ok(()),
+        live: row.live.clone(),
         counts: [base, candidate, again, plant],
         plant_calls: row.plant_calls,
     };
@@ -287,7 +290,8 @@ fn each_judged_clause_reads_its_word() {
     let mut calls = row(0.0, 19.0);
     calls.counts[1] = count_of(119.0, 1.02);
     assert_eq!(word(&calls), "REJECT");
-    assert!(judged(&calls).reject[0].contains("calls to malloc"), "{:?}", judged(&calls).reject);
+    let reasons = judged(&calls).counted.reject;
+    assert!(reasons[0].contains("calls to malloc"), "{reasons:?}");
     let mut count_aa = row(0.0, 19.0);
     count_aa.counts[2] = count_of(119.3, 1.0);
     assert_eq!(word(&count_aa), "VOID");
@@ -302,6 +306,54 @@ fn each_judged_clause_reads_its_word() {
     let mut unplanted = row(0.0, 19.0);
     unplanted.plant_calls = 0.0;
     assert_eq!(word(&unplanted), "VACUOUS");
+}
+
+/// Each line's inside: the count at B + 0.4 passes and at B + 0.6 rejects
+/// (its resolution, 0.5), a judged call 0.005 a command over the base passes
+/// (its line, 0.01), a count A/A of 0.2 is no `VOID` (its bound, 0.25).
+#[test]
+fn each_line_holds_its_inside() {
+    assert_eq!(word(&row(0.0, 19.4)), "PASS", "B + 0.4 is inside the count's resolution");
+    assert_eq!(word(&row(0.0, 19.6)), "REJECT", "B + 0.6 is past it");
+    let mut calls = row(0.0, 19.0);
+    calls.counts[1] = count_of(119.0, 1.005);
+    assert_eq!(word(&calls), "PASS", "calls 0.005 a command over the base");
+    let mut count_aa = row(0.0, 19.0);
+    count_aa.counts[2] = count_of(119.2, 1.0);
+    assert_eq!(word(&count_aa), "PASS", "a count A/A of 0.2");
+}
+
+/// The count's own word: past B, or a judged call past its line, with its
+/// own clauses holding, is `REJECT` whatever the time reads (turbo on, a time
+/// A/A past its bound, a run's liveness failed). Its own A/A past its bound
+/// is `VOID`, its plant's calls off one `VACUOUS`, and a count plant that
+/// does not reject on another row `VOID`.
+#[test]
+fn the_count_rejects_whatever_the_time_reads() {
+    let mut turbo = row(0.0, 20.0);
+    turbo.turbo_off = false;
+    assert_eq!(word(&turbo), "REJECT", "turbo at 0, the count at B + 1");
+    let mut time_aa = row(0.0, 20.0);
+    time_aa.aa = [100.0, 110.0];
+    assert_eq!(word(&time_aa), "REJECT", "a time A/A past its bound");
+    let mut unlive = row(0.0, 20.0);
+    unlive.live = Err("a run read VACUOUS".to_string());
+    assert_eq!(word(&unlive), "REJECT", "a timed run's liveness failed");
+    let mut calls = row(0.0, 19.0);
+    calls.turbo_off = false;
+    calls.counts[1] = count_of(119.0, 1.02);
+    assert_eq!(word(&calls), "REJECT", "turbo at 0, a judged call past its line");
+    let mut count_aa = row(0.0, 20.0);
+    count_aa.turbo_off = false;
+    count_aa.counts[2] = count_of(120.3, 1.0);
+    assert_eq!(word(&count_aa), "VOID", "the count's own A/A past its bound");
+    let mut unplanted = row(0.0, 20.0);
+    unplanted.plant_calls = 0.0;
+    assert_eq!(word(&unplanted), "VACUOUS", "the count's plant not held once a command");
+    let mut uncounted = row(0.0, 19.0);
+    uncounted.counts[3] = count_of(119.0, 1.0);
+    let rows = [judged(&row(0.0, 20.0)), judged(&uncounted)];
+    assert_eq!(words(&rows), ["VOID", "VOID"], "the count's plant blind on another row");
 }
 
 /// A planted leg that does not reject, by time against the candidate or by
