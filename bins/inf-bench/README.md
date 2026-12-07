@@ -29,6 +29,7 @@ inf-bench zipfian [flags]
 inf-bench mixed-audit [flags]          # mixed-node coexistence audit
 inf-bench ycsb [flags]                 # YCSB rows, split latency reporting
 inf-bench idle-resident [flags]        # idle resident memory, one build against another
+inf-bench fork-cost [flags]            # the table fork's cost to registry hits, one build against another
 ```
 
 ### `ycsb`
@@ -215,6 +216,42 @@ exit 2 with `WITHHELD:` (the host or a boot outside the instrument's scope)
 or `NO VERDICT:`. Those three codes are its only ones. The planted-bug
 canaries run it on a planted node against the plain one; it reads `/proc`,
 so off Linux it withholds.
+
+### `fork-cost`
+
+What the command table's fork costs a command the registry holds: the
+throughput of the M0 `GET`/`SET` point rows (`pipelined`, 64 connections at
+depth 16 for 10 s; `unpipelined`, 512 at depth 1 for 5 s; the mix, keys and
+values `gate-run m0`'s), one build of `infinityd` (the candidate) against
+another (the base), interleaved in one session. Each replicate runs every
+row in four legs, base, candidate, candidate, base, then candidate first on
+the next; every leg boots a fresh node and ends it, so one node runs at a
+time. A row's reading is its candidate median over its base median, signed.
+
+```bash
+cargo build --release -p infinityd --features bench-fixture   # the candidate
+inf-bench fork-cost --preflight
+taskset -c 12,14,16-23 inf-bench fork-cost --base OLD --candidate NEW \
+  --cells 4 --pin-start 4 [--replicates 5] [--duration-s S] [--warmup-s 1]
+```
+
+Before any load leg a control leg boots the candidate, sends one table
+command (`--control-command`, by default `BENCH_FIXTURE`, the row the
+`bench-fixture` build's table holds and no shipped build does) and reads
+every cell's `table_commands_resolved_cell`; unless the sum rose, the run is
+`VACUOUS` and no load leg runs. Then, in order: every leg without an error
+reply; the generator under half of its CPUs on every leg; at least 200
+replies a leg (one in 200 is the 0.5 % resolution); each arm's A/A spread on
+each row (largest less smallest over the median) within 2 %, else `VOID`;
+and the readings, where a regression counts only outside both arms' spreads
+and the resolution.
+
+It prints the session, the liveness line, one line a leg, one line a row and
+one verdict line: `FORK-COST-PASS:` and exit 0, `FORK-COST-REJECT:` or
+`FORK-COST-VACUOUS:` and exit 1, or exit 2 with `FORK-COST-VOID:`,
+`NO VERDICT:` or `WITHHELD:` (off Linux, where the generator's CPU cannot be
+read). The planted-bug canaries build the candidate with its fixture dropped
+and must read `FORK-COST-VACUOUS:`.
 
 ## Tier honesty (L10)
 
