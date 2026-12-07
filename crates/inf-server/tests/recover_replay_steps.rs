@@ -824,11 +824,23 @@ impl Tally {
 struct CountingFs {
     inner: MemFs,
     tally: std::rc::Rc<std::cell::Cell<Tally>>,
+    mixed: Option<MixedListing>,
+}
+
+/// A listing of `listed` whose second batch is `mirror`'s first, after
+/// which it ends: a batch a stream may return within one open stream, a
+/// name it returned and that was removed since beside one it has not
+/// returned yet (ADR-0202 D3). `served` counts the batches it served.
+#[derive(Clone)]
+struct MixedListing {
+    listed: PathBuf,
+    mirror: PathBuf,
+    served: std::rc::Rc<std::cell::Cell<u64>>,
 }
 
 impl CountingFs {
     fn new() -> CountingFs {
-        CountingFs { inner: MemFs::new(), tally: std::rc::Rc::default() }
+        CountingFs { inner: MemFs::new(), tally: std::rc::Rc::default(), mixed: None }
     }
 
     fn tally(&self) -> Tally {
@@ -860,11 +872,23 @@ impl CountingFs {
 struct CountingDirStream {
     inner: <MemFs as SegmentFs>::DirStream,
     tally: std::rc::Rc<std::cell::Cell<Tally>>,
+    /// A [`MixedListing`]'s mirror stream and its count.
+    mixed: Option<(<MemFs as SegmentFs>::DirStream, std::rc::Rc<std::cell::Cell<u64>>)>,
+    batches: u64,
 }
 
 impl DirStream for CountingDirStream {
     fn next_batch(&mut self, batch: &mut NameBatch) -> std::io::Result<BatchEnd> {
-        let end = self.inner.next_batch(batch)?;
+        self.batches += 1;
+        let end = match self.mixed.as_mut() {
+            Some((mirror, served)) if self.batches == 2 => {
+                let whole = mirror.next_batch(batch)? == BatchEnd::End;
+                assert!(whole, "the mixed listing's mirror fits one batch");
+                served.set(served.get() + 1);
+                BatchEnd::End
+            }
+            _ => self.inner.next_batch(batch)?,
+        };
         let mut tally = self.tally.get();
         tally.listing_batches += 1;
         tally.listed_names += batch.len() as u64;
@@ -938,10 +962,18 @@ impl SegmentFs for CountingFs {
 
     fn open_listing(&self, dir: &std::path::Path) -> std::io::Result<OpenedDir<CountingDirStream>> {
         self.count(|t| t.listing_opens += 1);
+        let mixed = match &self.mixed {
+            Some(mixed) if mixed.listed == dir => match self.inner.open_listing(&mixed.mirror)? {
+                OpenedDir::Open(mirror) => Some((mirror, std::rc::Rc::clone(&mixed.served))),
+                OpenedDir::Absent => panic!("the mixed listing's mirror is absent"),
+            },
+            _ => None,
+        };
         Ok(match self.inner.open_listing(dir)? {
             OpenedDir::Absent => OpenedDir::Absent,
             OpenedDir::Open(inner) => {
-                OpenedDir::Open(CountingDirStream { inner, tally: self.tally.clone() })
+                let tally = self.tally.clone();
+                OpenedDir::Open(CountingDirStream { inner, tally, mixed, batches: 0 })
             }
         })
     }
@@ -3370,6 +3402,39 @@ fn the_start_of_a_boot_takes_a_repeated_name_as_its_earlier_removal() {
     let table = ks.tiered_store_mut(TIER_NS).expect("the tiered table");
     let ns = ns_recovered(&disk, &cold_dir(&cfg), table);
     check_start(&disk, &cfg, &ns, &unit, &stats).unwrap_or_else(|e| panic!("REPEAT: {e}"));
+}
+
+/// A tombstoned namespace's sweep meets a batch that holds a name it
+/// removed beside a fresh one, which a stream may return (ADR-0202 D3), and
+/// which the disk's repeat mode never makes for a sweep: every name of the
+/// last batch was removed, so its repeats fill the next batch whole. The
+/// directory holds a full batch of names and one more; the second batch is
+/// a [`MixedListing`]: the first batch's greatest name, removed, then the
+/// last name, and the listing ends. The sweep takes the first as `Gone` and
+/// removes the second: the directory ends empty, each name counted once.
+/// Red where the sweep steps over the name after a `Gone`
+/// (`inf_canary_recover_sweep_gone_steps_over`).
+#[test]
+fn the_sweep_removes_a_fresh_name_beside_a_repeat_in_one_batch() {
+    let cfg = step_cfg();
+    let full = inf_log::limits::LISTING_BATCH_NAMES as u64;
+    let sizes = StartSizes { extents: 100, dropped_names: full };
+    let mut fs = CountingFs::new();
+    let unit = write_start_unit(&fs, &cfg, sizes);
+    // In byte order the extents' names come first, the non-UTF-8 one last:
+    // the first batch is extents 1 to `full`, the second the last name.
+    let mirror = PathBuf::from("mixed-batch");
+    fs.create_dir_all(&mirror).expect("the mirror");
+    let repeat = inf_log::extent_file_name(inf_log::ExtentId(full));
+    fs.create_meta(&mirror.join(repeat)).expect("the repeated name");
+    let fresh = std::ffi::OsStr::from_bytes(b"blob-\xfe.iblob");
+    fs.create_meta(&mirror.join(fresh)).expect("the fresh name");
+    let served = std::rc::Rc::default();
+    let listed = cold_dir_of(&cfg, DROPPED_NS);
+    fs.mixed = Some(MixedListing { listed, mirror, served: std::rc::Rc::clone(&served) });
+    let (state, stats) = boot_recovered(&fs, &cfg, start_keyspace(), 256 << 10, &Model::new());
+    assert_eq!(served.get(), 1, "VACUOUS: the mixed batch was not served");
+    check_start(&fs, &cfg, state.tier(), &unit, &stats).unwrap_or_else(|e| panic!("MIXED: {e}"));
 }
 
 /// ADR-0202 D5: a listing fault point fired inside the tier map — at the

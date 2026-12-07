@@ -447,6 +447,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_recover_section_whole)',
     'cfg(inf_canary_recover_skip_on_resume)',
     'cfg(inf_canary_recover_sweep_gone_counted)',
+    'cfg(inf_canary_recover_sweep_gone_steps_over)',
     'cfg(inf_canary_recover_twice_on_resume)',
     'cfg(inf_canary_registration_ignored)',
     'cfg(inf_canary_registry_dropped_at_closed)',

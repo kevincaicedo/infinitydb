@@ -2223,6 +2223,9 @@ ordered_rows=(
   # the dropped namespace's tier files are still on the disk.
   "inf_canary_receipt_jobs_out_ignored crate-test inf-server lib a_drained_namespaces_receipt_waits_for_its_jobs_out RECEIPT_WITH_JOBS_OUT:"
   "inf_canary_receipt_jobs_out_ignored m4-ns-lifetimes HELD-WORKER"
+  # ADR-0202 D3: a listing may return a removed name beside a fresh one in one batch. Planted,
+  # the dropped namespace's sweep steps over the name after a `Gone`, and that name stays.
+  "inf_canary_recover_sweep_gone_steps_over crate-test inf-server test:recover_replay_steps the_sweep_removes_a_fresh_name_beside_a_repeat_in_one_batch MIXED: DROPPED"
   # A ring the kernel refuses the hold of is no driver (ADR-0222 D3). Planted, the refusal is
   # dropped and the driver is given a pin.
   "inf_canary_registration_ignored crate-test inf-runtime/uring test:owner_hold a_ring_the_kernel_refuses_the_hold_of_is_no_driver a refused registration is no driver"

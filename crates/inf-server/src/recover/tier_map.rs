@@ -248,7 +248,12 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                     if removal == Removal::Removed || cfg!(inf_canary_recover_sweep_gone_counted) {
                         removed += 1;
                     }
-                    let next = next + 1;
+                    // Both answers advance one name: a `Gone` may sit beside
+                    // a fresh name in one batch. The planted canary steps over
+                    // the name after a `Gone`.
+                    let step_over =
+                        removal == Removal::Gone && cfg!(inf_canary_recover_sweep_gone_steps_over);
+                    let next = next + 1 + usize::from(step_over);
                     let sweep = DropSweep::Listing { cold, stream, batch, next, end, removed };
                     MapStage::Dropped { at, sweep }
                 } else if end == BatchEnd::More {
