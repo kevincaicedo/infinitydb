@@ -68,10 +68,11 @@ enum DbBracket<'s> {
     Begun(NsId, Begun<'s>),
 }
 
-// A bracket is its begun payload's size and alignment, its tag in the bytes
-// the payload pads, in the shipped build and the test host's alike: one
-// definition, no variant behind a feature, so the zero-index close tests one
-// layout.
+// A bracket costs no word over its begun payload: its tag sits in bytes the
+// payload pads. These asserts hold that fact alone; a third variant would
+// pass them. One variant set in every build is `close_db_bracket`'s match:
+// exhaustive, no wildcard arm (denied), so a variant behind a feature needs
+// an arm behind the same feature there.
 #[cfg(feature = "doc")]
 const _: () = assert!(
     size_of::<DbBracket<'static>>() == size_of::<(NsId, Begun<'static>)>(),
