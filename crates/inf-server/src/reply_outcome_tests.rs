@@ -1177,14 +1177,23 @@ impl LegWindow for StubWindow {
     }
 }
 
-/// `send_windowed` over a stub window of `out` legs, its sends answering `script` in turn
-/// (`None` is `NoUnit`), polled once: nothing here suspends. Returns the answer, the sends
-/// run and the settles taken; a send past the script is a loop the window never ends.
+/// A stub send's answer, one per [`SendRefused`] variant and a sent leg.
+#[derive(Clone, Copy)]
+enum Scripted {
+    Sent(u32),
+    NoUnit,
+    /// The codec's refusal, `SendRefused::Reply`.
+    Refused,
+}
+
+/// `send_windowed` over a stub window of `out` legs, its sends answering `script` in turn,
+/// polled once: nothing here suspends. Returns the answer, the sends run and the settles
+/// taken; a send past the script is a loop the window never ends.
 fn windowed(
     shared: &Shared<NoopObserver, StdSegmentFs>,
     out: usize,
     stop: bool,
-    script: &[Option<u32>],
+    script: &[Scripted],
 ) -> (Result<Result<u32, SendRefused>, StubStop>, usize, usize) {
     let mut window = StubWindow { out, settles: 0, stop };
     let mut sends = 0;
@@ -1192,7 +1201,15 @@ fn windowed(
         let fan = send_windowed(&mut window, shared, async |_| {
             let answer = *script.get(sends).expect("a send past the script: the window looped");
             sends += 1;
-            answer.ok_or(SendRefused::NoUnit)
+            match answer {
+                Scripted::Sent(leg) => Ok(leg),
+                Scripted::NoUnit => Err(SendRefused::NoUnit),
+                Scripted::Refused => {
+                    let mut reply = OpenReply::new(Vec::new());
+                    RespWriter::new(reply.reply(), Protocol::Resp2).error("ERR refused");
+                    Err(SendRefused::Reply(reply.finish()))
+                }
+            }
         });
         let mut fan = pin!(fan);
         let mut cx = Context::from_waker(Waker::noop());
@@ -1206,24 +1223,29 @@ fn windowed(
 
 /// The windowed send's four exits (ADR-0177 D4), each with the sends it ran and the settles it
 /// took: a unit free sends at once; `NoUnit` with a leg out settles the oldest and sends again;
-/// `NoUnit` with no leg out is the refusal, answered after one send, never another turn of the
-/// loop; and a settle that ends the fan is the answer, with no send after it. A loop that
-/// re-sent with nothing out runs past its script and panics; one that dropped the refusal for
-/// a turn, or sent after a `Stop`, reads another shape.
+/// `NoUnit` with no leg out, or the codec's refusal with a leg out, is the refusal, answered
+/// after one send, never another turn of the loop; and a settle that ends the fan is the
+/// answer, with no send after it. A loop that re-sent with nothing out, or settled on the
+/// codec's refusal, runs past its script and panics; one that dropped the refusal for a turn,
+/// or sent after a `Stop`, reads another shape.
 #[test]
 fn windowed_send_answers_each_of_its_four_exits() {
     let cells = Cells::new();
     let shared = cells.origin();
-    let (answer, sends, settles) = windowed(shared, 0, false, &[Some(7)]);
+    let (answer, sends, settles) = windowed(shared, 0, false, &[Scripted::Sent(7)]);
     assert!(matches!(answer, Ok(Ok(7))), "sent at the first try");
     assert_eq!((sends, settles), (1, 0), "sent at the first try");
-    let (answer, sends, settles) = windowed(shared, 1, false, &[None, Some(8)]);
+    let script = [Scripted::NoUnit, Scripted::Sent(8)];
+    let (answer, sends, settles) = windowed(shared, 1, false, &script);
     assert!(matches!(answer, Ok(Ok(8))), "sent after one settle");
     assert_eq!((sends, settles), (2, 1), "sent after one settle");
-    let (answer, sends, settles) = windowed(shared, 0, false, &[None]);
+    let (answer, sends, settles) = windowed(shared, 0, false, &[Scripted::NoUnit]);
     assert!(matches!(answer, Ok(Err(SendRefused::NoUnit))), "no unit, nothing out");
     assert_eq!((sends, settles), (1, 0), "no unit, nothing out");
-    let (answer, sends, settles) = windowed(shared, 1, true, &[None]);
+    let (answer, sends, settles) = windowed(shared, 1, false, &[Scripted::Refused]);
+    assert!(matches!(answer, Ok(Err(SendRefused::Reply(_)))), "the codec's refusal, a leg out");
+    assert_eq!((sends, settles), (1, 0), "the codec's refusal, a leg out");
+    let (answer, sends, settles) = windowed(shared, 1, true, &[Scripted::NoUnit]);
     assert!(matches!(answer, Err(StubStop)), "a settle that stops the fan");
     assert_eq!((sends, settles), (1, 0), "a settle that stops the fan");
 }
