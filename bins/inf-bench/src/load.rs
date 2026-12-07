@@ -689,33 +689,35 @@ fn cell_split_flags(flags: &Flags) -> Result<Option<CellSplit>, String> {
     Ok(Some(CellSplit { cells, placement }))
 }
 
+/// `inf-bench load`'s flags: the ones that take no value, then every one.
+const LOAD_FLAGS: (&[&str], &[&str]) = (
+    &["no-balance"],
+    &[
+        "host",
+        "port",
+        "conns",
+        "pipeline",
+        "duration",
+        "mix",
+        "keys",
+        "key-prefix",
+        "key-size",
+        "value-size",
+        "seed",
+        "fill",
+        "out",
+        // M2-S22: one space-separated command every connection sends
+        // (error-checked, untimed) before the load — e.g.
+        // `--setup "INF.NS USE soak_es"` for durable-namespace legs.
+        "setup",
+        "cells",
+        "no-balance",
+    ],
+);
+
 /// `inf-bench load` CLI.
 pub fn cmd_load(args: &[String]) -> Result<(), String> {
-    let flags = Flags::parse(
-        args,
-        &["no-balance"],
-        &[
-            "host",
-            "port",
-            "conns",
-            "pipeline",
-            "duration",
-            "mix",
-            "keys",
-            "key-prefix",
-            "key-size",
-            "value-size",
-            "seed",
-            "fill",
-            "out",
-            // M2-S22: one space-separated command every connection sends
-            // (error-checked, untimed) before the load — e.g.
-            // `--setup "INF.NS USE soak_es"` for durable-namespace legs.
-            "setup",
-            "cells",
-            "no-balance",
-        ],
-    )?;
+    let flags = Flags::parse(args, LOAD_FLAGS.0, LOAD_FLAGS.1)?;
     let mut spec = LoadSpec { cell_split: cell_split_flags(&flags)?, ..LoadSpec::default() };
     spec.host = flags.str_or("host", &spec.host);
     if let Some(v) = flags.get("port") {
@@ -880,7 +882,7 @@ mod tests {
     fn the_cell_flags_parse_to_a_placement() {
         let parse = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-            let flags = Flags::parse(&args, &["no-balance"], &["cells", "no-balance"]).unwrap();
+            let flags = Flags::parse(&args, LOAD_FLAGS.0, LOAD_FLAGS.1).unwrap();
             cell_split_flags(&flags)
         };
         let two = NonZeroUsize::new(2).unwrap();
