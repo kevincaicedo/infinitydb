@@ -67,6 +67,9 @@ USAGE:
     inf-bench load --host H --port P [--threads N] [--conns-per-thread N] [--pipeline P]
                    [--duration SECS] [--mix SET:GET] [--keys N] [--key-prefix S]
                    [--value-size BYTES] [--seed N] [--out FILE.toml]
+                   [--cells N [--no-balance]]   (connections balanced over the node's
+                    N cells, each asking INFO server for its cell; --no-balance keeps
+                    the kernel's split; either prints `split =`)
     inf-bench gate-run m0|m1|m2|m4|m4.5 [--replicates N] [--gates FILE] [--artifacts-root DIR]
                    [--allow-dirty] [--unsafe-env] [--reference-box] [--skip-fill]
                    [--cells N] [--duration SECS] [--fill-keys N]
