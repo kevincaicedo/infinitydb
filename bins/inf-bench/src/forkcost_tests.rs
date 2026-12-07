@@ -21,11 +21,18 @@ fn legs(base: [f64; 4], fixture: [f64; 4], plain: [f64; 4]) -> Vec<Leg> {
                     nil_replies: 0,
                     generator_cores: 1.0,
                     generator_cpus: 8,
+                    split: even(row),
                 });
             }
         }
     }
     legs
+}
+
+/// A row's connections balanced over two cells.
+fn even(row: usize) -> Split {
+    let half = ROWS[row].connections / 2;
+    Split::new(vec![half, half]).expect("two cells")
 }
 
 fn verdict(legs: &[Leg]) -> Outcome {
@@ -166,6 +173,62 @@ fn a_saturated_generator_voids_first() {
     assert_eq!(regressions(&verdict(&legs)), [true, false]);
 }
 
+/// A leg whose cells hold other than their shares voids the run before
+/// the generator, its own bar or any reading: the split, not the build,
+/// decides it. Balanced again, the legs read.
+#[test]
+fn an_uneven_split_voids_before_the_generator() {
+    let mut legs = legs(FLAT, FLAT, FLAT);
+    legs[5].split = Split::new(vec![24, 40]).expect("two cells");
+    legs[0].generator_cores = 7.0;
+    let void = verdict(&legs);
+    let expected = "row pipelined fixture leg r0: its connections split 24/40 over the cells, \
+                    cell 0 holds 24 connections, its share is 32";
+    assert!(matches!(&void, Outcome::Void(why) if why.starts_with(expected)), "{void:?}");
+    let line = leg_line(&legs[5]);
+    assert!(line.ends_with("split 24/40 VOID: cell 0 holds 24 connections, its share is 32"));
+    legs[5].split = Split::new(vec![33, 31]).expect("two cells");
+    assert!(matches!(verdict(&legs), Outcome::Void(why) if why.contains("split 33/31")));
+    legs[5].split = even(legs[5].row);
+    assert!(leg_line(&legs[5]).ends_with("split 32/32 even"));
+    let void = verdict(&legs);
+    assert!(matches!(&void, Outcome::Void(why) if why.contains("generator")), "{void:?}");
+    legs[0].generator_cores = 1.0;
+    assert_eq!(regressions(&verdict(&legs)), [false, false]);
+}
+
+/// The placement's planted red: under `--no-balance` a node that skews the
+/// connections reads `VOID`; the same node balanced reads. The node is
+/// scripted, every fourth connect on cell 1, so the draw is the test's.
+#[test]
+fn no_balance_is_the_placements_planted_red() {
+    let generator = [0, 1, 2, 3];
+    let parsed = |extra: &[&str]| {
+        let options = parse(&flags(extra), &generator, &one_thread).expect("admitted");
+        options.load.expect("a verdict's arms").split
+    };
+    let balanced = parsed(&["--cells", "2", "--pin-start", "4"]);
+    let observed = parsed(&["--cells", "2", "--pin-start", "4", "--no-balance"]);
+    assert_eq!(balanced.placement, Placement::Balance);
+    assert_eq!(observed.placement, Placement::Observe);
+    let skewed = |index: usize| usize::from(index.is_multiple_of(4));
+    let leg_on = |split: CellSplit| {
+        let node = crate::load::split::scripted_node(2, skewed);
+        let connections = ROWS[0].connections;
+        let placed = crate::load::split::connect_split("127.0.0.1", node, connections, split)
+            .expect("the scripted node places");
+        let mut legs = legs(FLAT, FLAT, FLAT);
+        legs[0].split = placed.split;
+        verdict(&legs)
+    };
+    let void = leg_on(observed);
+    let expected = "its connections split 48/16 over the cells, cell 0 holds 48 connections";
+    assert!(matches!(&void, Outcome::Void(why) if why.contains(expected)), "{void:?}");
+    assert_eq!(regressions(&leg_on(balanced)), [false, false]);
+    let refused = parse(&flags(&["--liveness-only", "--no-balance"]), &generator, &one_thread);
+    assert!(refused.is_err_and(|why| why.contains("--no-balance places load legs")));
+}
+
 /// A leg under the 200-reply count floor cannot resolve 0.5 %.
 #[test]
 fn a_leg_under_the_count_floor_voids() {
@@ -232,6 +295,7 @@ fn drifting(replicates: usize) -> Vec<Leg> {
                     nil_replies: 0,
                     generator_cores: 1.0,
                     generator_cpus: 8,
+                    split: even(row),
                 });
             }
         }
@@ -354,8 +418,10 @@ fn a_cell_cpu_inside_the_generators_mask_is_refused() {
 
 /// A cell whose core holds a CPU of the generator's mask is refused, though
 /// no CPU is shared: cells 4, 6, 8, 10 against a generator on 5, 7, 9, 11.
-/// The README's claim placement keeps every core apart, and a topology the
-/// host cannot read refuses a verdict, never a liveness run.
+/// The README's claim placement (cells 4 and 6, the generator on 0–3 and
+/// 8–23) and its four-cell one (4–10 against 0–3 and 12–23) keep every core
+/// apart, and a topology the host cannot read refuses a verdict, never a
+/// liveness run.
 #[test]
 fn a_cell_sharing_a_core_with_the_generator_is_refused() {
     const ODD: [usize; 4] = [5, 7, 9, 11];
@@ -365,8 +431,11 @@ fn a_cell_sharing_a_core_with_the_generator_is_refused() {
     assert!(why.contains("affinity mask (5,7,9,11)"), "{why}");
     let refused = parse(&flags(&["--pin-start", "4"]), &ODD, &neighbour_pairs);
     assert!(refused.is_err_and(|why| why.contains("share a physical core")));
-    let claim = [12, 14, 16, 17, 18, 19, 20, 21, 22, 23];
-    assert!(placement(Some((4, 2)), 4, &claim, &neighbour_pairs).is_ok());
+    let claim: Vec<usize> = (0..4).chain(8..24).collect();
+    assert!(placement(Some((4, 2)), 2, &claim, &neighbour_pairs).is_ok());
+    assert!(placement(Some((4, 2)), 3, &claim, &neighbour_pairs).is_err(), "cell 2 on 8");
+    let four: Vec<usize> = (0..4).chain(12..24).collect();
+    assert!(placement(Some((4, 2)), 4, &four, &neighbour_pairs).is_ok());
     let why = placement(Some((0, 1)), 2, &[12, 13], &split_halves).expect_err("refused");
     assert!(why.contains("cell CPU 0's hyperthread sibling 12"), "{why}");
     let unread = |cpu: usize| Err(format!("cpu{cpu}: no topology"));
