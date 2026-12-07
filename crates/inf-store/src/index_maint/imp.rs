@@ -9,9 +9,9 @@ use inf_doc::{MatchValue, PathProgram, TapeDoc};
 use inf_foundation::{KeyHasher, fault};
 
 use super::{
-    BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, Ordinals,
-    PathMutation, RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,
-    WRITE_SET_LINEAR_MAX, programs_disjoint,
+    BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, PathMutation,
+    RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX,
+    programs_disjoint,
 };
 use crate::doc;
 use crate::index::Index;
@@ -530,7 +530,7 @@ impl Taking<'_> {
 
 impl Drop for Taking<'_> {
     fn drop(&mut self) {
-        for ord in Ordinals::of(self.taken) {
+        for ord in self.table.ordinals(self.taken) {
             self.table.tree_at(ord).undo();
         }
     }
@@ -622,14 +622,14 @@ pub(crate) enum InsertEnd {
 
 /// Stops each index whose bit `mask` sets, with `cause`.
 fn stop_set(table: &mut AttachTable, mask: u64, cause: StopCause) {
-    for ord in Ordinals::of(mask) {
+    for ord in table.ordinals(mask) {
         table.stop(ord, cause);
     }
 }
 
 /// Closes the reservation of every tree whose bit `reserved` sets.
 fn close_trees(table: &mut AttachTable, reserved: u64, keep: Keep) {
-    for ord in Ordinals::of(reserved) {
+    for ord in table.ordinals(reserved) {
         table.tree_at(ord).close(keep);
     }
 }
@@ -826,7 +826,8 @@ impl CellIndexes {
 
     /// The marked trees.
     pub(crate) fn marked(&self) -> impl Iterator<Item = IndexId> {
-        Ordinals::of(self.mask()).filter_map(|ord| self.table.entries().nth(ord).map(|e| e.id()))
+        let marked = self.table.ordinals(self.mask());
+        marked.filter_map(|ord| self.table.entries().nth(ord).map(|e| e.id()))
     }
 
     /// One trim step of `id`'s tree; answers the allocations freed.
@@ -1100,7 +1101,7 @@ impl CellIndexes {
             return Ok(());
         }
         let mut refusal = None;
-        for ord in Ordinals::of(self.table.lost()) {
+        for ord in self.table.ordinals(self.table.lost()) {
             // The plant: the window refuses the whole store.
             let untouched = !cfg!(inf_canary_window_refuses_store)
                 && pruned.is_some_and(|path| self.table.disjoint(ord, path));
@@ -1491,7 +1492,7 @@ impl CellIndexes {
                 // Cardinality reconciliation (ADR-0072 D5): tree len
                 // and its attribution agree after every bracket.
                 if cfg!(debug_assertions) {
-                    for ord in Ordinals::of(touched) {
+                    for ord in self.table.ordinals(touched) {
                         let tree = self.table.tree_at(ord);
                         debug_assert_eq!(tree.len(), tree.memory().entries);
                     }
@@ -2031,7 +2032,7 @@ impl CellIndexes {
     fn fixed8_gains(&self) -> Spans {
         let apart = self.scratch.apart_ord();
         let mut gains = Spans::default();
-        for ord in Ordinals::of(self.scratch.participating) {
+        for ord in self.table.ordinals(self.scratch.participating) {
             if !self.table.key_type_at(ord).fixed8() {
                 continue;
             }
@@ -2059,9 +2060,10 @@ impl CellIndexes {
         // one's tree is held, and a replay has none (ADR-0223 D17, D18).
         let building = self.scratch.apart_ord().filter(|_| site != Site::Replay);
         let keys = self.scratch.write_keys.len();
+        let walk = self.table.ordinals(mask);
         let mut taking = Taking { table: &mut self.table, taken: 0, chunks: 0 };
         let (mut refused, mut short) = (None, None);
-        for ord in Ordinals::of(mask) {
+        for ord in walk {
             let Some(ins) = NonZeroU32::new(ins.at(ord)) else {
                 if held & (1 << ord) != 0 {
                     taking.relax(ord);
@@ -2111,7 +2113,7 @@ impl CellIndexes {
                     self.scratch.image_inserts(slot, ins);
                 }
                 AdmitState::Staged(Stage::InPlace) | AdmitState::Published(Stage::InPlace) => {
-                    for ord in Ordinals::of(self.scratch.participating) {
+                    for ord in self.table.ordinals(self.scratch.participating) {
                         if self.table.key_type_at(ord).fixed8() {
                             ins.add(ord);
                         }
@@ -2120,13 +2122,13 @@ impl CellIndexes {
                 AdmitState::Unadmitted => {}
             }
         }
-        Ordinals::of(self.scratch.participating).any(|ord| ins.at(ord) > 0)
+        self.table.ordinals(self.scratch.participating).any(|ord| ins.at(ord) > 0)
     }
 
     /// The `ins = 0` arm's trees (I6): every held share relaxes, and
     /// nothing is asked of the allocator.
     fn relax_trees(&mut self) {
-        for ord in Ordinals::of(self.scratch.reserved) {
+        for ord in self.table.ordinals(self.scratch.reserved) {
             self.table.tree_at(ord).relax();
         }
     }
@@ -2363,7 +2365,7 @@ impl<'c> BracketDiff<'_, 'c> {
         for member in view.members() {
             let Some(root) = ctx.doc_root(member) else { continue };
             let mut own = StateMeter::removal(caps);
-            for ord in Ordinals::of(*participating) {
+            for ord in table.ordinals(*participating) {
                 if swept {
                     break;
                 }

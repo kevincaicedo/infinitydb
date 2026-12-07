@@ -634,6 +634,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_walk_parks_for_kept)',
     'cfg(inf_canary_walk_position_unmasked)',
     'cfg(inf_canary_walk_reap_ends_unit)',
+    'cfg(inf_canary_walk_takes_any_mask)',
     'cfg(inf_canary_walk_tick_uncharged)',
     'cfg(inf_canary_walk_unbounded)',
     'cfg(inf_canary_walk_unit_split)',
