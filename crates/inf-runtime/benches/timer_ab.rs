@@ -26,7 +26,10 @@
 //! The B legs, one op each, each the cell loop's own code for the path on
 //! a set of the server's four positions, every owner reserved before the
 //! loop (step 1 and the park decision as `reactor.rs` writes them, the hold
-//! as the durable cell opens and ends an episode):
+//! as the durable cell opens and ends an episode). Step 1 and the park
+//! decision are copies of the loop's private `deliver_due` and the timer
+//! half of its `idle_wait`: a change to either is copied here in the same
+//! change, or a B verdict reads the copy, not the loop:
 //!
 //! - `set-idle`: nothing armed; the clock steps 1 µs, then step 1: the
 //!   turn's allowance from the Maintenance budget and the empty heap's due

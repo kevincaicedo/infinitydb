@@ -53,7 +53,7 @@ name = "executor"
 harness = false
 test = false
 
-# The timers' A/B by instructions (ADR-0154 D5): the wheel's legs.
+# The timers' A/B by instructions (ADR-0154 D5): the wheel's legs and the set's.
 [[bench]]
 name = "timer_ab"
 harness = false
