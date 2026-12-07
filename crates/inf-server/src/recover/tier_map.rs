@@ -32,10 +32,9 @@ use inf_store::{Keyspace, MapStep, MapWork, NsTierMap, TierSpec};
 use super::hand_over::ResumeFrom;
 use super::{
     Phase, RecoveringTierNs, Recovery, RecoveryProgress, ReplayReader, StepBudget, io_msg,
+    tier_write_charge,
 };
-use crate::limits::{
-    BOOT_FILE_OP_CHARGE_BYTES, REPLAY_BARRIER_CHARGE_BYTES, REPLAY_TIER_BYTE_CHARGE,
-};
+use crate::limits::BOOT_FILE_OP_CHARGE_BYTES;
 
 /// What follows the tier map's last unit: the start step's branch.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -117,8 +116,7 @@ fn charge(budget: &mut StepBudget, work: MapWork) {
         .file_ops
         .saturating_mul(BOOT_FILE_OP_CHARGE_BYTES)
         .saturating_add(work.tier_reads.saturating_mul(SETTLE_READ_CHARGE_BYTES))
-        .saturating_add(work.tier_bytes.saturating_mul(REPLAY_TIER_BYTE_CHARGE))
-        .saturating_add(work.barriers.saturating_mul(REPLAY_BARRIER_CHARGE_BYTES))
+        .saturating_add(tier_write_charge(work.tier_bytes, work.barriers))
         .saturating_add(work.ram_units.saturating_mul(RECOVER_PROBE_CHARGE_BYTES));
     budget.charge(bytes);
 }
