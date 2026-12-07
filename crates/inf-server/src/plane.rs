@@ -1641,8 +1641,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 .expect("recovered namespace carries a tier block");
             let permit = tier.admit_install(rt.ns).map_err(|refused| {
                 std::io::Error::other(format!(
-                    "the recovered tiered namespace {} has no grant this cell can install \
-                     ({refused:?})",
+                    "the recovered tiered namespace {} has no grant this cell can install: \
+                     {refused}",
                     rt.ns.0
                 ))
             })?;
