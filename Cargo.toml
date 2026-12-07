@@ -654,6 +654,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_word_resolve_unmasked)',
     'cfg(inf_canary_write_set_split_cap)',
     'cfg(inf_canary_write_set_uncapped)',
+    'cfg(inf_canary_zero_index_tax)',
 ] }
 
 [workspace.lints.clippy]

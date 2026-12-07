@@ -105,6 +105,14 @@ alone is read; Linux's alone. `openat` takes a NUL-terminated `&CStr` and
 its variadic mode, and the descriptor it answers is owned once, by the
 `File` returned. Neither keeps a pointer past the call.
 
+## 1f. The planted zero-index tax's fence (`fence.rs`)
+
+Compiled only into the `inf_canary_zero_index_tax` build on x86_64: a
+planted cost for the zero-index guard's bench, never in any other build.
+One `_mm_lfence` call, an unsafe intrinsic whose one precondition is SSE2,
+part of the x86_64 baseline every build of the module targets. It takes no
+operand and touches no memory: it only orders instructions.
+
 ## 2. The waker vtable at a wake bridge (`executor.rs`, ADR-0003 A1)
 
 A standard `Waker` is `Send + Sync`, so the vtable's four functions must be

@@ -2622,6 +2622,10 @@ ordered_rows=(
   # A bracket's write set holds at most WRITE_SET_KEYS_MAX keys, so an admit's word names each
   # slot (ADR-0139 D4). Planted, the begin notes the key past the cap and admits the write.
   "inf_canary_write_set_uncapped crate-test inf-store test:index_prospect a_write_set_at_its_cap_admits_and_one_key_past_it_is_refused a key past the cap is refused"
+  # A database with no index pays the bracket's guard alone (ADR-0139 A1.1 row 3). Planted, its
+  # no-bracket arm runs a fenced chain and counts it: the tally reads the writes at both entries.
+  # This row is the plant's reachability; its timing red is the zero-index bench's planted leg.
+  "inf_canary_zero_index_tax crate-test inf-server lib a_zero_index_write_pays_the_guard_alone_at_both_entries a zero-index write taxed at the parse stage and inline"
 )
 if [ -n "${INF_CANARY_ROWS_FILE:-}" ]; then
   # A fixture's table is ordered whole.
