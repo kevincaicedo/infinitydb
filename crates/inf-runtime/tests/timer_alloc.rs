@@ -271,3 +271,20 @@ fn a_set_refused_at_any_build_step_leaves_nothing_behind() {
     }
     assert_eq!(requested_before, build.requested_bytes, "the chain closes on the whole build");
 }
+
+/// The per-position bill (ADR-0154 D1) as the allocator sees it: a set of
+/// 64 positions requests one chunk of the slab's 64 slots of 32 B, the
+/// owner's 24 B occupant and the store's generation and state beside it,
+/// and the heap's and the handles' arrays, 64 entries of 16 B each, three
+/// requests and nothing more. Red where the store's slot or either entry
+/// grows: the bill grows with it.
+#[test]
+fn a_set_of_64_positions_requests_its_bill_exactly() {
+    let (census, _mark) = CapCensus::new(CellId(2));
+    let before = Counters::read();
+    let set = TimerSet::build(OWNERS, &census).expect("built");
+    let build = Counters::read().since(before);
+    drop(set);
+    assert_eq!(build.requested_bytes, 64 * 32 + 64 * 16 + 64 * 16, "the bill: {build:?}");
+    assert_eq!(build.requests, 3, "a slab chunk and two array chunks: {build:?}");
+}
