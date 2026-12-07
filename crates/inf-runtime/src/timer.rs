@@ -345,7 +345,7 @@ impl TimerSet {
         slot.sequence = sequence;
         slot.phase = SlotPhase::Armed { heap_index: UNPLACED };
         if let Some(heap_index) = prior {
-            self.remove_entry(heap_index);
+            self.remove_entry(heap_index, owner.id.index());
         }
         self.push_entry(ArmEntry { deadline_ms, position: owner.id.index() });
         Ok(TimerArm { owner: owner.id, sequence })
@@ -368,7 +368,7 @@ impl TimerSet {
                 slot.phase = SlotPhase::Idle;
                 // Canary: the cancel leaves its entry in the heap.
                 #[cfg(not(inf_canary_timer_lazy_cancel))]
-                self.remove_entry(heap_index);
+                self.remove_entry(heap_index, arm.owner.index());
                 #[cfg(inf_canary_timer_lazy_cancel)]
                 let _ = heap_index;
                 Cancelled::Removed
@@ -406,7 +406,7 @@ impl TimerSet {
             SlotPhase::Armed { heap_index } => {
                 // Canary: the close takes the position and leaves its entry.
                 #[cfg(not(inf_canary_timer_close_keeps_entry))]
-                self.remove_entry(heap_index);
+                self.remove_entry(heap_index, owner.id.index());
                 #[cfg(inf_canary_timer_close_keeps_entry)]
                 let _ = heap_index;
                 self.release(owner.id);
@@ -551,13 +551,15 @@ impl TimerSet {
         self.armed_max = self.armed_max.max(self.heap.len());
     }
 
-    /// Removes the entry at `heap_index`, one sift.
-    fn remove_entry(&mut self, heap_index: u32) {
+    /// Removes the entry at `heap_index`, one sift: the entry of the Armed
+    /// owner at `position`, whose slot names that index.
+    fn remove_entry(&mut self, heap_index: u32, position: u32) {
         let Self { slots, heap, handles, .. } = self;
         let removed = heap.remove(heap_index, |moved, index| {
             place(slots, handles, moved.position, index);
         });
-        debug_assert!(removed.is_some(), "an Armed owner's index names its entry");
+        let removed = removed.map(|entry| entry.position);
+        debug_assert_eq!(removed, Some(position), "an Armed owner's index names its own entry");
     }
 
     /// Takes the occupant of `id` and clears its handle, in one step.

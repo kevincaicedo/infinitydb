@@ -621,7 +621,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         len
     }
 
-    // ---- durable-namespace execution (M2-S08, ADR-0015 D5/D6) ----
+    // ---- durable-namespace execution (ADR-0015 D5, D6) ----
 
     /// The wall anchor for `ExpireAt` record conversion (L7-injected).
     pub(super) fn wall_anchor(&self) -> WallAnchor {
@@ -1212,7 +1212,7 @@ pub(super) enum NsApplyOutcome {
     Park,
 }
 
-/// Applies the internal `INF.NSFAN` DDL fan on a peer cell (M2-S08):
+/// Applies the internal `INF.NSFAN` DDL fan on a peer cell:
 /// `CREATE name mode fsync policy maxmemory id tier` / `DROP name epoch id
 /// mode` / `SET name …`, fields as the origin serialized them (`-` =
 /// none). Returns false for non-NSFAN.

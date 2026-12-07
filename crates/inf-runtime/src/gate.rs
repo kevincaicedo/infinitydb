@@ -745,6 +745,9 @@ impl<V, C: Cleanup<V>> Future for GateWait<'_, V, C> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<V> {
         let this = Pin::into_inner(self);
         let mut gate = this.gate.borrow_mut();
+        // A wait registered on another gate's cell would read a slot of a
+        // slab its permit never reserved.
+        debug_assert!(Rc::ptr_eq(&this.units.book, &gate.units), "a wait polls its permit's gate");
         let FabricGate { holders, room, .. } = &mut *gate;
         let Some(fabric) = holders.as_mut() else { polled_after_completion() };
         let LookupMut::Live(holder) = fabric.slab.get_mut(this.slot) else {

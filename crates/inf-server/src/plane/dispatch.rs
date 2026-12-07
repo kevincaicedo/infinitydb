@@ -41,7 +41,7 @@ pub(super) enum PendingReply<'u> {
     /// dropped cell; already-sent legs still settle so nothing orphans in
     /// flight.
     AllOk(AllOkLegs<'u>),
-    /// `always` durable write (M2-S08): the reply bytes are staged but the
+    /// `always` durable write (ADR-0015 D6): the reply bytes are staged but the
     /// slot resolves only once the fsync watermark covers the record's
     /// durable seq (§8.2 — ack after fsync; FIFO per connection holds).
     /// The entry carries the seq, not a waiter (ADR-0177 D5): the pump
@@ -610,7 +610,7 @@ fn is_conn_state(owned: &OwnedCmd) -> bool {
         | CommandId::Unsubscribe
         | CommandId::Punsubscribe => true,
         // `INF.NS USE` switches the namespace every later command routes
-        // to — the SELECT barrier class (M2-S08).
+        // to — the SELECT barrier class (ADR-0015 D1).
         CommandId::InfNs => owned.argc() > 1 && owned.arg(1).eq_ignore_ascii_case(b"USE"),
         _ => false,
     })
@@ -1047,9 +1047,9 @@ fn scatter_fan_legs<'a>(id: CommandId, argv: &[&'a [u8]]) -> Vec<Vec<&'a [u8]>> 
     vec![argv.to_vec()]
 }
 
-/// `INF.NS` subcommands that ride the pump's DDL program: CREATE/DROP
-/// since M2-S08; SET since M4-S19 (hot-reload mutates registries on
-/// every cell and persists the catalog — DDL semantics exactly).
+/// `INF.NS` subcommands that ride the pump's DDL program: CREATE, DROP
+/// and SET (SET's hot-reload mutates registries on every cell and
+/// persists the catalog — DDL semantics exactly).
 fn is_ns_ddl_sub(sub: Option<&[u8]>) -> bool {
     sub.is_some_and(|s| {
         s.eq_ignore_ascii_case(b"CREATE")
@@ -1208,7 +1208,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
             }
             return dispatch_pubsub(shared, units, key, meta.id, argv, proto, pending).await;
         }
-        // Namespace DDL (M2-S08, ADR-0015 D2/D3): each subcommand in its
+        // Namespace DDL (ADR-0189 D2, D5): each subcommand in its
         // program's order (`program_ns_ddl`, `program_ns_drop`) — on every
         // node shape (1-cell included), which is why `needs_fabric` routes
         // all INF.NS here.
@@ -1231,7 +1231,7 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
             let reply = program_ckpt(shared, proto, meta.id, argv).await;
             pending.push_back(PendingReply::Done(reply));
         }
-        // Named-namespace commands (M2-S08): single-owner shape — local
+        // Named-namespace commands (ADR-0015 D1): single-owner shape — local
         // execution with durable admission/emission/gating, or a whole-argv
         // `ApplyNs` to the owning cell. Conn-state (SELECT/HELLO/USE) falls
         // through to the mirror arm below. `CONFIG SET`/`RESETSTAT` are

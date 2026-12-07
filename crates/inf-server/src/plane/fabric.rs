@@ -123,7 +123,7 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             staged.push((from, token, reply));
         }
         Op::ApplyNs { token, cmd, ns, args, program, .. } => {
-            // Named-namespace apply (M2-S08, ADR-0015 D1): the namespace
+            // Named-namespace apply (ADR-0015 D1): the namespace
             // travels as an explicit id; the owner resolves class and
             // semantics authoritatively (never trusting the origin).
             let argv = args.as_slice();
@@ -284,7 +284,7 @@ fn handle_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 if handle_pubsub_apply(shared, from, token, argv, scratch, staged) {
                     return;
                 }
-                // Internal namespace-DDL fan (M2-S08): peers apply the
+                // Internal namespace-DDL fan: peers apply the
                 // origin-assigned spec; invisible to clients (unknown
                 // command if typed) — the INF.PUBFAN discipline.
                 if handle_ns_apply(shared, from, token, argv, scratch, staged) {

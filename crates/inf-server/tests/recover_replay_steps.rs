@@ -52,7 +52,11 @@ fn step_cfg() -> DurableConfig {
 /// `fresh_keyspace` plus a materialized tiered namespace at the smallest
 /// window (no MANIFEST — the first-crash shape).
 fn tiered_keyspace() -> Keyspace {
-    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    tiered_keyspace_on(&inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0)
+}
+
+/// [`tiered_keyspace`], its table registered on `census`.
+fn tiered_keyspace_on(census: &std::rc::Rc<inf_foundation::bounded::CapCensus>) -> Keyspace {
     let mut ks = fresh_keyspace();
     ks.ns_create(
         NsSpec {
@@ -64,7 +68,7 @@ fn tiered_keyspace() -> Keyspace {
             maxmemory: None,
             tier: Some(TierSpec::for_budget(MEM_BUDGET)),
         },
-        &census,
+        census,
     )
     .expect("tiered ns");
     ks
@@ -1062,9 +1066,20 @@ fn write_hostile_unit<F: SegmentFs + Clone>(
 enum Late {
     /// Rewrites each: a record that needs room, sealed against its twin.
     Rewrite,
+    /// Rewrites each after [`NO_OP_MARKERS`]: the record that needs room
+    /// asks with its markers in the displacement register.
+    MarkedRewrite,
     /// Deletes each: a `DEL` that reads its demoted copy (a priced answer).
     Delete,
 }
+
+/// Two displacement markers that name no slot of this life (ADR-0057 D4):
+/// at the top of the 48-bit space, above any life's origin, so replay pairs
+/// each with its mutation and counts it skipped (ADR-0174 R4).
+const NO_OP_MARKERS: [MutationEffect<'static>; 2] = [
+    MutationEffect::ColdDisplace { ns: TIER_NS, old_addr: (1 << 48) - 1 },
+    MutationEffect::ColdDisplace { ns: TIER_NS, old_addr: (1 << 48) - 2 },
+];
 
 /// The distinct-key prefix of [`write_hostile_unit`], then one frame of
 /// `late` records of the oldest keys up to `frame_bytes`.
@@ -1096,13 +1111,25 @@ fn write_late_frame<F: SegmentFs + Clone>(
     for effect_key in 0..keys {
         let (key, value) = (key(effect_key), small_value(effect_key, 1));
         let effect = match late {
-            Late::Rewrite => MutationEffect::StringSet { ns: TIER_NS, key: &key, value: &value },
+            Late::Rewrite | Late::MarkedRewrite => {
+                MutationEffect::StringSet { ns: TIER_NS, key: &key, value: &value }
+            }
             Late::Delete => MutationEffect::Delete { ns: TIER_NS, key: &key },
         };
-        if log.ring.pending_frame_len() + 64 > frame_bytes || log.ring.stage(&effect).is_err() {
+        let markers: &[MutationEffect<'_>] =
+            if late == Late::MarkedRewrite { &NO_OP_MARKERS } else { &[] };
+        let marked: usize = markers.iter().map(MutationEffect::encoded_len).sum();
+        if log.ring.pending_frame_len() as usize + 64 + marked > frame_bytes as usize {
             break;
         }
-        model.insert(key, (late == Late::Rewrite).then_some(value));
+        for marker in markers {
+            log.ring.stage(marker).expect("a marker within the frame's bound stages");
+        }
+        if log.ring.stage(&effect).is_err() {
+            assert!(markers.is_empty(), "a marker staged without its mutation");
+            break;
+        }
+        model.insert(key, (late != Late::Delete).then_some(value));
     }
     let frame_len = u64::from(log.ring.pending_frame_len());
     log.seal_frame();
@@ -1594,9 +1621,22 @@ fn recovered(fs: &CountingFs, cfg: &DurableConfig, budget: u64, model: &Model) -
 fn boot_recovered<F: SegmentFs + Clone>(
     fs: &F,
     cfg: &DurableConfig,
+    ks: Keyspace,
+    budget: u64,
+    model: &Model,
+) -> (Recovered, inf_server::RecoverStats) {
+    boot_recovered_observed(fs, cfg, ks, budget, model, &mut |_| {})
+}
+
+/// [`boot_recovered`], with `parked` shown the keyspace after every step
+/// that leaves the boot working.
+fn boot_recovered_observed<F: SegmentFs + Clone>(
+    fs: &F,
+    cfg: &DurableConfig,
     mut ks: Keyspace,
     budget: u64,
     model: &Model,
+    parked: &mut dyn FnMut(&Keyspace),
 ) -> (Recovered, inf_server::RecoverStats) {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let mut recovery =
@@ -1607,6 +1647,7 @@ fn boot_recovered<F: SegmentFs + Clone>(
     let mut steps = 0u64;
     let refused = |err| panic!("BUDGET INDEPENDENCE: the boot at {budget} refused: {err}");
     while recovery.step(&mut ks, budget).unwrap_or_else(refused) == RecoveryProgress::Working {
+        parked(&ks);
         steps += 1;
         assert!(steps < 5_000_000, "BUDGET INDEPENDENCE: no progress at {budget}");
     }
@@ -1705,6 +1746,74 @@ fn every_budget_recovers_the_state_of_the_unparked_boot() {
         assert_model(&state.served, &model, &format!("BUDGET INDEPENDENCE at {budget}"));
         assert_same(&state, &control, budget);
     }
+}
+
+/// A displacement marker and its mutation split by a yield (ADR-0057 D4,
+/// ADR-0174 A1): a 1 MiB frame of rewrites of demoted keys, each after
+/// [`NO_OP_MARKERS`], recovered at `u64::MAX` (the control, which never
+/// parks) and at 1 and 0 recovers the same state. Those budgets park after
+/// every record, a marker's included, so a step ends with markers in the
+/// register, and the resumed walk re-validates them against its cursor
+/// before it pairs them; the yields that held a marker are counted,
+/// `VACUOUS` at none (a 4 KiB step ends only after a rewrite's priced
+/// settle read, never between a marker and its rewrite). Red where
+/// a park records no markers (the resumed walk's `CursorLost`) or a resumed
+/// walk applies a marker again (the register or the counters differ).
+#[test]
+fn a_marker_and_its_mutation_split_by_a_yield_recover_the_unparked_boot() {
+    let cfg = step_cfg();
+    let boot = |budget: u64| {
+        let fs = CountingFs::new();
+        let (model, _frame_len) = write_late_frame(&fs, &cfg, 2, 1 << 20, Late::MarkedRewrite);
+        let mut marked_yields = 0u64;
+        let mut count = |ks: &Keyspace| marked_yields += u64::from(ks.displace_register_len() > 0);
+        let (state, _) =
+            boot_recovered_observed(&fs, &cfg, tiered_keyspace(), budget, &model, &mut count);
+        (model, state, marked_yields)
+    };
+    let (model, control, control_marked) = boot(u64::MAX);
+    assert_model(&control.served, &model, "the control boot");
+    assert_eq!(control_marked, 0, "the control leg parks with no marker held");
+    let markers = control.counters.markers_skipped;
+    assert!(markers > 2000, "VACUOUS: {markers} markers replayed ({:?})", control.counters);
+    for budget in [1, 0] {
+        let (model, state, marked) = boot(budget);
+        assert!(marked > 0, "VACUOUS: no yield at budget {budget} held a marker");
+        assert_model(&state.served, &model, &format!("MARKER SPLIT at {budget}"));
+        assert_same(&state, &control, budget);
+    }
+}
+
+/// A recovered table registers on its host's census, the one its keyspace
+/// was seeded on (ADR-0163 D2): the hostile unit's boot seals tier files,
+/// so that census's seal-marks row reads a high water the seeded table
+/// alone never reached. Red where recovery registers the tables it builds
+/// on a census of its own: the host's row keeps the seeded table's zero.
+#[test]
+fn a_recovered_table_registers_on_the_census_its_keyspace_was_seeded_on() {
+    let fs = CountingFs::new();
+    let cfg = step_cfg();
+    let (_model, _frame_len) = write_hostile_unit(&fs, &cfg, 2, 1 << 20);
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let mut ks = tiered_keyspace_on(&census);
+    let seal_marks = || {
+        let row = census.row(inf_store::limits::SEAL_MARKS.name());
+        row.expect("the seeded table's seal-marks row").high_water
+    };
+    assert_eq!(seal_marks(), 0, "the seeded table holds no seal mark");
+    let mut recovery =
+        Recovery::unpinned(fs.clone(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
+    // Bound: an unbudgeted boot runs a step per phase.
+    for step in 0u64.. {
+        assert!(step < 1000, "no progress at an unbudgeted boot");
+        if recovery.step(&mut ks, u64::MAX).expect("the unit boots") == RecoveryProgress::Complete {
+            break;
+        }
+    }
+    let (_rotor, stats, _seed) = recovery.finish();
+    let sealed = stats.tier_replay.counters.files_sealed;
+    assert!(sealed > 0, "VACUOUS: the boot sealed no tier file ({stats:?})");
+    assert!(seal_marks() >= 1, "the recovered table's seal marks are not on the host's census");
 }
 
 /// Budget independence's comparison, naming the first field that differs.
