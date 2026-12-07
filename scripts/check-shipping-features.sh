@@ -178,6 +178,7 @@ if [ -z "${INF_CHECK_ROOT:-}" ] && command -v cargo >/dev/null 2>&1; then
         features=$(printf '%s\n' "$tree" | sed -n "s/^[^a-z]*$fenced_pkg feature \"\([^\"]*\)\".*/\1/p" | sort -u | paste -sd, -)
         resolver="${resolver}workspace normal-edge $fenced_pkg features = {${features:-none}}; "
     done
+    bench_found=0
     for pkg in infinityd inf; do
         graph=$(cargo tree -p "$pkg" -e features,normal 2>&1) || {
             echo "SHIPPING-FEATURE SCOPE ERROR: cargo tree -p $pkg failed:"
@@ -191,10 +192,15 @@ if [ -z "${INF_CHECK_ROOT:-}" ] && command -v cargo >/dev/null 2>&1; then
         if printf '%s\n' "$graph" | grep -E "feature \"$BENCH\"" >/dev/null; then
             echo "SHIPPING-FEATURE violation: $pkg alone resolves a bench feature:"
             printf '%s\n' "$graph" | grep -E "feature \"$BENCH\"" | sed 's/^/    /'
-            fail=1
+            fail=1 bench_found=1
         fi
     done
-    resolver="${resolver}infinityd, inf clean, no bench-* feature in their graphs"
+    # The scope line calls the graphs clean only when this pass found nothing.
+    if [ "$bench_found" -eq 0 ]; then
+        resolver="${resolver}no bench-* feature in infinityd's or inf's normal-edge graph"
+    else
+        resolver="${resolver}a bench-* feature resolved (above)"
+    fi
 fi
 
 scope="${#manifests[@]} manifests scanned, $forwarders forwarder feature(s) declared; resolver: $resolver"

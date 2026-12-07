@@ -3501,6 +3501,14 @@ for plant in infinityd/inf-log:bench-new inf/inf-server:bench-diagnostics \
         env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= \
         SHIP_PLANT_ONE="$plant" $SHIP
 done
+# The scope line calls the graphs clean only when the pass found nothing.
+expect_red_because "shipping: a bench feature's FAILED line names it, not a clean graph" \
+    'fence FAILED (.*a bench-\* feature resolved (above))$' \
+    env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= \
+    SHIP_PLANT_ONE=infinityd/inf-log:bench-new $SHIP
+expect_output "shipping: a clean graph's OK line says so" \
+    'fence OK (.*no bench-\* feature in .*graph)$' \
+    env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= SHIP_PLANT_ONE= $SHIP
 
 # A build's output is a directory holding Cargo's CACHEDIR.TAG, never one named `target`
 # (scripts/source-files.sh): a violating manifest under an untagged `target` is read and red;
