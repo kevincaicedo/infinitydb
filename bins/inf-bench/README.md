@@ -270,9 +270,9 @@ run it on the candidate with its fixture dropped, which must read `VACUOUS`,
 and on the same build unplanted, which must read `LIVE`. The unit tests:
 `cargo test -p inf-bench forkcost`.
 
-The claim run, ADR-0143 A1.5's: the base `44903b28` and the candidate
-`003f2ba9` with the fixture row `824b6745` cherry-picked, the candidate built
-plain and with `bench-fixture`. Both candidate builds write one path, so each
+The claim run, the rule that a registry hit pays at most one branch for the
+table: the base `44903b28` and the candidate `003f2ba9` with the fixture row
+`824b6745` cherry-picked, the candidate built plain and with `bench-fixture`. Both candidate builds write one path, so each
 build is copied out after it; the cherry-pick's SHA is not stable, so the
 ticket records its tree hash.
 
