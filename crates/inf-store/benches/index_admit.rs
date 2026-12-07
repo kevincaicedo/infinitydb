@@ -51,6 +51,13 @@
 //!   above; T_add the candidate's bracket less the base's, T_release the
 //!   close, T_apply the candidate's commit-half less T_release; `REJECT` when
 //!   T_add less the bracket's A/A difference exceeds T_apply; else `PASS`.
+//!   Each A/A prints its difference and its share of the mean, so a `VOID`
+//!   names the one that failed.
+//! - The common claim line also prints each leg's median `zero_ns`, the
+//!   store tier's `JSON.SET` on no index, not judged: beside `bracket_entry`'s
+//!   `JSON.SET` row, it says which tier a wire-level `REJECT` is in.
+//! - The verdict refuses runs that are not a claim: the eight in another
+//!   order, or a run whose counts or `cpus` differ from the first run's.
 //!
 //! A base leg's run reads only what its tree raises: the leg module at the
 //! end of this file is the one part a base checkout adapts (its bracket has no
@@ -78,7 +85,7 @@ use inf_store::{
 mod claim;
 #[path = "index_sweep/set.rs"]
 mod sweep;
-use claim::{Claim, Run, aa};
+use claim::{Claim, Run, aa, cpus};
 use sweep::{HOT_KEY, Shape, Swept, sweep_set};
 
 const ROUNDS: usize = 15;
@@ -96,6 +103,9 @@ const PAIR_AA_MAX: f64 = 0.02;
 const CAP_AA_MAX: f64 = 0.05;
 /// Ticks a walk of an empty store may take before the fixture is broken.
 const WALK_TICKS_MAX: usize = 64;
+/// The fields every run of a claim shares: the workload's counts and its CPUs.
+const COMMON_SAME: [&str; 4] = ["rounds", "ops", "fill", "cpus"];
+const CAP_SAME: [&str; 4] = ["entries", "key_bytes", "brackets", "cpus"];
 const NS: NsId = NsId(0);
 const NOW: Nanos = Nanos(1_000_000_000);
 
@@ -245,7 +255,7 @@ fn common_row(counts: &Counts, step_ns: f64) {
     println!(
         "row=admit_common leg={} pair_ns={:.3} zero_ns={:.3} one_index_10m_ns={:.3} \
          one_index_1_ns={:.3} ratio_10m={} ratio_1={} reservation_chunks={reserved} \
-         ratio_reject_at={RATIO_REJECT_AT} rounds={ROUNDS} ops={} fill={} \
+         ratio_reject_at={RATIO_REJECT_AT} rounds={ROUNDS} ops={} fill={} cpus={} \
          resolution_ns={:.6}{} verdict={verdict}",
         leg::LEG,
         tree.ns_op - zero.ns_op,
@@ -256,6 +266,7 @@ fn common_row(counts: &Counts, step_ns: f64) {
         show(ratio_one),
         counts.ops,
         counts.fill,
+        cpus(),
         step_ns / counts.ops as f64,
         counts.tag(),
     );
@@ -348,10 +359,11 @@ fn cap_row(scheme: Scheme, counts: &Counts, step_ns: f64) {
     println!(
         "row=admit_cap_{} leg={} entries={entries} key_bytes={key_bytes} \
          bracket_ns={bracket_ns:.1} commit_ns={commit_ns:.1} close_ns={close_ns} {shown} \
-         brackets={} resolution={:.2e}{} verdict={verdict}",
+         brackets={} cpus={} resolution={:.2e}{} verdict={verdict}",
         scheme.label(),
         leg::LEG,
         counts.brackets,
+        cpus(),
         step_ns / bracket_ns,
         counts.tag(),
     );
@@ -359,14 +371,17 @@ fn cap_row(scheme: Scheme, counts: &Counts, step_ns: f64) {
 
 fn common_verdict(runs: &[Run]) {
     let row = "admit_common";
-    let claim = Claim::of(runs, row);
-    let (difference, steady) =
+    let claim = Claim::of(runs, row, &COMMON_SAME);
+    let pair =
         aa(claim.aa[0].number(row, "pair_ns"), claim.aa[1].number(row, "pair_ns"), PAIR_AA_MAX);
+    let difference = pair.difference;
     let base = Claim::median(&claim.base, row, "pair_ns");
     let candidate = Claim::median(&claim.candidate, row, "pair_ns");
+    let base_zero = Claim::median(&claim.base, row, "zero_ns");
+    let candidate_zero = Claim::median(&claim.candidate, row, "zero_ns");
     let (vacuous, ratio_rejected) = claim.words(row);
     let slower = candidate - base - PAIR_REJECT_OVER * base > difference;
-    let verdict = match (steady, vacuous, ratio_rejected || slower) {
+    let verdict = match (pair.steady, vacuous, ratio_rejected || slower) {
         (false, _, _) => "VOID",
         (true, true, _) => "VACUOUS",
         (true, false, true) => "REJECT",
@@ -374,8 +389,10 @@ fn common_verdict(runs: &[Run]) {
     };
     println!(
         "row=admit_common_claim base_pair_ns={base:.3} candidate_pair_ns={candidate:.3} \
-         aa_difference_ns={difference:.3} aa_max={PAIR_AA_MAX} reject_over={PAIR_REJECT_OVER} \
-         ratio_rejected={ratio_rejected}{} verdict={verdict}",
+         aa_difference_ns={difference:.3} aa_share={:.4} aa_max={PAIR_AA_MAX} \
+         reject_over={PAIR_REJECT_OVER} ratio_rejected={ratio_rejected} \
+         base_zero_ns={base_zero:.3} candidate_zero_ns={candidate_zero:.3}{} verdict={verdict}",
+        pair.share,
         claim.tag(row),
     );
 }
@@ -383,18 +400,17 @@ fn common_verdict(runs: &[Run]) {
 fn cap_verdict(runs: &[Run], scheme: Scheme) {
     let row = format!("admit_cap_{}", scheme.label());
     let row = row.as_str();
-    let claim = Claim::of(runs, row);
+    let claim = Claim::of(runs, row, &CAP_SAME);
     let pair =
         |key: &str| aa(claim.aa[0].number(row, key), claim.aa[1].number(row, key), CAP_AA_MAX);
-    let (bracket_difference, bracket_steady) = pair("bracket_ns");
-    let (_, commit_steady) = pair("commit_ns");
-    let (_, close_steady) = pair("close_ns");
+    let (bracket, commit, close) = (pair("bracket_ns"), pair("commit_ns"), pair("close_ns"));
+    let bracket_difference = bracket.difference;
     let t_add = Claim::median(&claim.candidate, row, "bracket_ns")
         - Claim::median(&claim.base, row, "bracket_ns");
     let t_release = Claim::median(&claim.candidate, row, "close_ns");
     let t_apply = Claim::median(&claim.candidate, row, "commit_ns") - t_release;
     let (vacuous, _) = claim.words(row);
-    let verdict = if !(bracket_steady && commit_steady && close_steady) {
+    let verdict = if !(bracket.steady && commit.steady && close.steady) {
         "VOID"
     } else if vacuous {
         "VACUOUS"
@@ -405,8 +421,15 @@ fn cap_verdict(runs: &[Run], scheme: Scheme) {
     };
     println!(
         "row={row}_claim t_add_ns={t_add:.1} t_release_ns={t_release:.1} t_apply_ns={t_apply:.1} \
-         aa_bracket_difference_ns={bracket_difference:.1} aa_max={CAP_AA_MAX}{} \
+         aa_bracket_difference_ns={bracket_difference:.1} aa_bracket_share={:.4} \
+         aa_commit_difference_ns={:.1} aa_commit_share={:.4} \
+         aa_close_difference_ns={:.1} aa_close_share={:.4} aa_max={CAP_AA_MAX}{} \
          verdict={verdict}",
+        bracket.share,
+        commit.difference,
+        commit.share,
+        close.difference,
+        close.share,
         claim.tag(row),
     );
 }
