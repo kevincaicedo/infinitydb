@@ -257,7 +257,9 @@ premise-sweep cases="400000":
     set -euo pipefail
     sweep() {
         local out
-        out=$(INF_PREMISE_CASES={{cases}} cargo test --release "$@" --nocapture 2>&1 | tee /dev/stderr)
+        # `>(cat >&2)` writes to the inherited stderr: `/dev/stderr` would
+        # reopen a log file and truncate it.
+        out=$(INF_PREMISE_CASES={{cases}} cargo test --release "$@" --nocapture 2>&1 | tee >(cat >&2))
         grep -q '^premise: ' <<<"$out" || {
             echo "premise-sweep: no premise line, no property ran: cargo test $*" >&2
             exit 1
