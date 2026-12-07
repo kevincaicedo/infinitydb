@@ -81,6 +81,10 @@ use inf_store::{
     Keyspace, NsId, PkRef, StoreConfig,
 };
 
+#[allow(
+    dead_code,
+    reason = "the seeded reading, the zero-index bench's: one home for every claim reader"
+)]
 #[path = "index_sweep/claim.rs"]
 mod claim;
 #[path = "index_sweep/set.rs"]

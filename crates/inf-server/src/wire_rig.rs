@@ -506,6 +506,12 @@ impl BenchRig {
         written.map_or(0, |(_, bytes)| bytes.len())
     }
 
+    /// Commands the planted zero-index tax ran on the cell (its build alone).
+    #[cfg(inf_canary_zero_index_tax)]
+    pub fn zero_index_tax(&mut self) -> u64 {
+        self.plane().zero_index_tax()
+    }
+
     /// Takes every byte the plane sent on `fd` since the last take.
     pub fn take_written(&mut self, fd: RawFd) -> Vec<u8> {
         let mut script = self.rig.cells[0].reactor.driver().script.borrow_mut();

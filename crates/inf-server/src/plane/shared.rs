@@ -100,6 +100,33 @@ fn lose_token((span, token): Begun<'_>) {
     drop(span);
 }
 
+/// Steps of the planted zero-index tax's chain: a placeholder until the
+/// bench's sizing run reads the least whose shift reaches 2.5 times its line
+/// (2 % of a row's figure) on both `JSON.SET` rows; the sized value is set
+/// here in the same change as on the measured candidate's checkout.
+#[cfg(inf_canary_zero_index_tax)]
+const TAX_STEPS: u32 = 8;
+
+#[cfg(all(inf_canary_zero_index_tax, not(target_arch = "x86_64")))]
+compile_error!("the planted zero-index tax is fenced by x86_64's `lfence` alone");
+
+/// The planted zero-index tax (`inf_canary_zero_index_tax`), a cost the
+/// zero-index guard's bench must see: out of line, a dependent multiply chain
+/// between two fences, so it overlaps neither the command's work before it
+/// nor after it, then the cell's tally. Never in another build.
+#[cfg(inf_canary_zero_index_tax)]
+#[inline(never)]
+fn zero_index_tax(tally: &Cell<u64>) {
+    inf_runtime::fence::lfence();
+    let mut value = core::hint::black_box(0x9E37_79B9_7F4A_7C15_u64);
+    for _ in 0..TAX_STEPS {
+        value = value.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5BD1_E995;
+    }
+    core::hint::black_box(value);
+    inf_runtime::fence::lfence();
+    tally.set(tally.get() + 1);
+}
+
 /// A defect of the plane planted in a cell's next numbered-db index bracket:
 /// a test host's entries to the refusals only a defect reaches (ADR-0139
 /// A1.1, A1.4), so that a client's write meets them through the wire. The
@@ -269,7 +296,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     ) {
         #[cfg(feature = "doc")]
         let bracket = match self.indexed_write(db, meta) {
-            None => DbBracket::Bare,
+            None => {
+                #[cfg(inf_canary_zero_index_tax)]
+                zero_index_tax(&self.zero_index_tax);
+                DbBracket::Bare
+            }
             Some(meta) => match self.open_db_bracket(db, meta, argv, proto, out) {
                 Ok(bracket) => bracket,
                 Err(Answered) => return,
@@ -2193,3 +2224,7 @@ mod parked_tests {
 #[cfg(all(test, feature = "doc"))]
 #[path = "write_class_tests.rs"]
 mod write_class_tests;
+
+#[cfg(all(test, feature = "doc"))]
+#[path = "zero_index_tests.rs"]
+mod zero_index_tests;

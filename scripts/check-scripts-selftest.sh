@@ -6776,7 +6776,14 @@ unsafe_fixture() { # <name> <crate> <lib.rs body> [module file] [module body]
     printf '[package]\nname = "%s"\n' "$2" >"$root/crates/$2/Cargo.toml"
     printf '%s\n' "$3" >"$root/crates/$2/src/lib.rs"
     if [ -n "${4:-}" ]; then printf '%s\n' "$5" >"$root/crates/$2/src/$4"; fi
+    # The style's audited list, the crate named whole: no module of it is compared.
+    unsafe_style "$root" "\`$2\`"
     echo "$root"
+}
+unsafe_style() { # <root> <the sub-list's entries>: the Posture rule as the style writes it
+    mkdir -p "$1/docs"
+    printf -- '- **Posture** (the gate):\n  roots deny with module allows:\n  - the audited leaves %s;\n- **What the gate sees.**\n' \
+        "$2" >"$1/docs/INFINITY_STYLE.md"
 }
 group_unsafe_roots() {
 ROOTS=./scripts/check-unsafe-roots.sh
@@ -6858,6 +6865,35 @@ root=$(unsafe_fixture ur-locked-bin safe '#![forbid(unsafe_code)]')
 fx_walk_lock "unsafe-roots: a src/bin the walk cannot read fails the gate" \
     "UNSAFE ROOTS SCOPE ERROR: crates/safe/src/bin cannot be read" "$root" \
     crates/safe/src/bin tool.rs 'fn main() {}' env INF_UNSAFE_LEAVES="" $ROOTS
+
+# The style's audited list is read: in a crate it names by module, the allowed modules are the
+# listed ones, each way red (a root's mod item, a whole-file inner allow, an inline mod item).
+root=$(unsafe_fixture ur-listed leaf '#![deny(unsafe_code)]
+#[allow(unsafe_code)]
+pub mod m;
+pub mod w;' m.rs 'pub unsafe fn f() {}')
+printf '#![allow(unsafe_code)]\npub unsafe fn g() {}\n#[allow(unsafe_code)]\nmod imp {}\n' \
+    >"$root/crates/leaf/src/w.rs"
+unsafe_style "$root" '`leaf::{m, w, w::imp}`'
+expect green "unsafe-roots: every module allowed is listed and every listed one allowed" \
+    env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+expect_output "unsafe-roots: the scope line counts the listed modules" "3 listed modules matched" \
+    env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" '`leaf::{m, w}`'
+expect_red_because "unsafe-roots: an allowed module the list omits (the fence shape)" \
+    "UNSAFE MODULE NOT LISTED: leaf::w::imp" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" '`leaf::{m, w, w::imp, gone}`'
+expect_red_because "unsafe-roots: a listed module no allow names" \
+    "UNSAFE MODULE LIST STALE: leaf::gone" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" '`other`'
+expect_red_because "unsafe-roots: a leaf the list does not name" \
+    "UNSAFE LEAF NOT IN THE STYLE'S LIST: leaf" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+printf -- '- **Posture** names no sub-list here.\n' >"$root/docs/INFINITY_STYLE.md"
+expect_red_because "unsafe-roots: a style with no audited list is a scope error" \
+    "UNSAFE ROOTS SCOPE: no audited list read" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+mv "$root/docs/INFINITY_STYLE.md" "$root/docs/moved.md"
+expect_red_because "unsafe-roots: no style is a scope error" \
+    "UNSAFE ROOTS SCOPE: no audited list read" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
 }
 
 # ---------------------------------------------- safety inventory (batch 44)
