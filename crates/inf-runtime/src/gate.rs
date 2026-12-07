@@ -653,7 +653,10 @@ impl<V, C: Cleanup<V>> core::fmt::Debug for FabricGate<V, C> {
 /// a gate whose holder is already free.
 pub struct GatePermit<'g, 'u, V, C: Cleanup<V> = DropValue> {
     /// The holder's slot until the permit registers or drops. First: the
-    /// holder is free before the unit's drop wakes the room.
+    /// holder is free before the unit's drop wakes the room. Nothing can
+    /// observe this order, so no test holds it: the permit drops inside its
+    /// owner's borrow of the gate, and the sender it wakes polls only after
+    /// that borrow ends. The declaration alone keeps it.
     reservation: NamedReservation<'g, Holder<V>, u32>,
     unit: HeldUnit<'g, 'u>,
     key: u64,
