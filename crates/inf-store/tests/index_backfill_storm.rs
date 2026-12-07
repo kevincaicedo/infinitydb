@@ -613,6 +613,7 @@ fn planted_backfill_trip_parks_and_rebuild_recovers() {
     assert_eq!(ks.idx_degraded(ns, victim), Some(false));
     run_to_ready(&mut ks, now, BackfillBudget::default(), 64);
     assert_equivalence(&mut ks, ns, now, "after rebuild of the parked index");
+    ks.assert_no_removal_degraded();
     receipt::verified("idx_backfill_trip", "parks-and-rebuild-recovers");
 }
 

@@ -502,5 +502,6 @@ fn a_tail_trip_turns_the_load_into_a_rebuild() {
         assert_eq!(ks.idx_degraded(NS, IndexId(id)), Some(false));
         assert_tree_matches_store(&ks, id, path, key_type);
     }
+    ks.assert_no_removal_degraded();
     receipt::verified("idx_apply_trip", "degraded-tail-rebuilds");
 }

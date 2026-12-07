@@ -2360,6 +2360,9 @@ ordered_rows=(
   # reads before the reboot builds its trees anew: only the read before the cut can see the count.
   "inf_canary_sim_removal_lowered m45-backfill removal-degraded:"
   "inf_canary_sim_removal_lowered m45-sidecar removal-degraded:"
+  # The crash matrix's index carriers read the same count at their end, one keyspace each. Planted,
+  # one carrier's store takes a removal start of 0 and rewrites a held document before its read.
+  "inf_canary_sim_removal_lowered crate-test inf-store test:index_maint_storm reservation_refusal_is_typed_and_mutates_nothing removal-degraded:"
   # A slab admits below its capacity now (ADR-0171 A1). Planted, it admits at it: with a slot
   # left the free chain is empty and `reserve` answers `Full` as before, so only a slab whose
   # every slot retired reads it, `Full` where `Exhausted`.

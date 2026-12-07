@@ -1131,6 +1131,7 @@ fn a_building_index_s_refused_new_side_is_noted() {
         }
         if leg != Leg::Expire {
             assert_eq!(phase(&ks, 2), short, "{leg:?}: the build parks for its shortage");
+            ks.assert_no_removal_degraded();
             continue;
         }
         let parked = "EXPIRE parked the build for a share it never needed";
@@ -1138,6 +1139,7 @@ fn a_building_index_s_refused_new_side_is_noted() {
         settle(&mut ks, &[1, 2], 64);
         assert_eq!(phase(&ks, 2), AttachState::Converged, "the build went on");
         assert_eq!(entries(&ks, 2), expected(&[(KEY.to_vec(), 1)]), "equal to a fresh tree");
+        ks.assert_no_removal_degraded();
     }
     receipt::verified("idx_new_side_build_refuse", "build-shortage-noted");
 }
@@ -1421,6 +1423,7 @@ fn a_refused_build_share_is_noted_at_every_admit() {
         assert_eq!(answer, Ok(true), "{leg:?}: {red}");
         assert_eq!(phase(&ks, 2), short, "{leg:?}: the build parks for its shortage");
         assert!(degraded(&ks, 1).is_empty(), "{leg:?}: the holder degraded");
+        ks.assert_no_removal_degraded();
     }
     receipt::verified("idx_admit_build_refuse", "admit-build-shortage-noted");
 }

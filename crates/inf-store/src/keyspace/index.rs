@@ -321,6 +321,20 @@ impl Keyspace {
         total
     }
 
+    /// Tests: no holder's removal on any store stopped on its meter
+    /// (`idx_meter_removal_degraded` 0), as no stored state outgrows its
+    /// holders outside a lowered start (ADR-0223 D15, I-M). Each index
+    /// carrier of the crash matrix reads it at its end.
+    #[cfg(any(test, feature = "test-support"))]
+    #[track_caller]
+    pub fn assert_no_removal_degraded(&self) {
+        let degraded = self.idx_counters_total().meter_removal_degraded;
+        assert_eq!(
+            degraded, 0,
+            "removal-degraded:{degraded}: a holder's removal stopped on its meter"
+        );
+    }
+
     /// Tests and benches: this cell's copy of `(ns, id)` converges at once,
     /// its walk skipped (a fixture that writes before any tick).
     #[cfg(all(feature = "doc", any(test, feature = "test-support")))]

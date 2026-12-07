@@ -846,6 +846,7 @@ fn scratch_growth_failure_at_the_pre_half_is_a_typed_refusal() {
             let bracket = outcome.expect("past the last growth site the pre-half admits");
             ks.idx_bracket_commit(NS, bracket);
             ks.idx_bracket_exit(NS);
+            ks.assert_no_removal_degraded();
             break;
         }
         sites += 1;
@@ -858,6 +859,7 @@ fn scratch_growth_failure_at_the_pre_half_is_a_typed_refusal() {
             ks.idx_bracket_begin(NS, &[key], None).expect("the refused bracket left nothing");
         ks.idx_bracket_commit(NS, bracket);
         ks.idx_bracket_exit(NS);
+        ks.assert_no_removal_degraded();
     }
     assert!(sites >= 4, "write-set table, key bytes, `old`, encoded keys: {sites} sites reached");
     receipt::verified("idx_scratch_refuse", "scratch-refusal-leaves-no-trace");
@@ -939,6 +941,7 @@ fn a_key_that_reaches_no_funnel_needs_no_scratch_after_the_pre_half() {
     assert_eq!(refused.err(), Some(OpError::IndexMaintenance(IdxMaintRefusal::ReserveMemory)));
     assert_eq!(ks.idx_degraded(NS, IDX_TAGS), Some(false), "a refusal degrades nothing");
     assert_eq!(tree_entries(&ks, IDX_TAGS), expected_tags(&[(key, &[1, 2, 3, 4, 5, 6, 7, 8])]));
+    ks.assert_no_removal_degraded();
     receipt::verified("idx_scratch_refuse", "scratch-owned-before-publish");
 }
 
