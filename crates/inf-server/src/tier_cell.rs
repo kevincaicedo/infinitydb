@@ -640,6 +640,16 @@ pub(crate) enum InstallRefused {
     Occupied,
 }
 
+/// The reason in an operator's words, for the boot error that names it.
+impl core::fmt::Display for InstallRefused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            InstallRefused::NotDeclared => "the grant directory names no declared grant for it",
+            InstallRefused::Occupied => "its grant's position already holds an owner on this cell",
+        })
+    }
+}
+
 /// An admitted install: the position the directory names Declared for
 /// the namespace, Vacant on this cell, and the round sequence it carries.
 /// Consumed by the install in the same step (ADR-0148 D2: no admission is
