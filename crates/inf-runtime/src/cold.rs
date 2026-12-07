@@ -685,6 +685,14 @@ struct ColdState {
     /// call 0.
     #[cfg(any(inf_canary_cold_ready_left_seven_turns, inf_canary_cold_ready_left_fifteen_turns))]
     turns_since_receipt: u64,
+    /// Canary: the current delivery call leaves its last ready member
+    /// unvisited, decided at its first visit.
+    #[cfg(any(
+        inf_canary_cold_ready_left_to_receipt,
+        inf_canary_cold_ready_left_seven_turns,
+        inf_canary_cold_ready_left_fifteen_turns
+    ))]
+    leaves_last: bool,
     /// Per-file pin count over queued + in-flight + undropped `ColdDone`
     /// custody (§3.3). Entries exist only while nonzero.
     pins: HashMap<TierFileId, u32, BuildIntHasher>,
@@ -915,6 +923,12 @@ impl ColdReads {
                     inf_canary_cold_ready_left_fifteen_turns
                 ))]
                 turns_since_receipt: 0,
+                #[cfg(any(
+                    inf_canary_cold_ready_left_to_receipt,
+                    inf_canary_cold_ready_left_seven_turns,
+                    inf_canary_cold_ready_left_fifteen_turns
+                ))]
+                leaves_last: false,
                 pins: HashMap::default(),
                 counters: ColdReadCounters::default(),
                 qd_hist: LogHistogram::new(),
@@ -1382,41 +1396,17 @@ impl ColdReads {
         let spent_before = budget.spent();
         let mut progress =
             ColdDeliveryProgress { delivered: 0, unclaimed: 0, state: ColdDeliveryState::Idle };
-        // Canary: a turn that no new receipt precedes leaves the last ready
-        // member unvisited, until a later receipt's turn.
-        #[cfg(inf_canary_cold_ready_left_to_receipt)]
-        let fresh = core::mem::take(&mut self.state.borrow_mut().fresh_receipt);
-        // Canary: a call after a receipt's own, and before the
-        // `COLD_READY_LEFT_TURNS`-th, leaves the last ready member unvisited.
-        #[cfg(any(
-            inf_canary_cold_ready_left_seven_turns,
-            inf_canary_cold_ready_left_fifteen_turns
-        ))]
-        let turn_after_receipt = {
-            let mut state = self.state.borrow_mut();
-            let turn = state.turns_since_receipt;
-            state.turns_since_receipt = turn + 1;
-            turn
-        };
         loop {
+            // Canary: the ready-left plants leave the last ready member
+            // unvisited (`canary_leaves_last`).
             #[cfg(any(
+                inf_canary_cold_ready_left_to_receipt,
                 inf_canary_cold_ready_left_seven_turns,
                 inf_canary_cold_ready_left_fifteen_turns
             ))]
-            {
-                if (1..crate::limits::COLD_READY_LEFT_TURNS).contains(&turn_after_receipt)
-                    && self.state.borrow().pending_members == 1
-                {
-                    progress.state = ColdDeliveryState::Ready;
-                    break;
-                }
-            }
-            #[cfg(inf_canary_cold_ready_left_to_receipt)]
-            {
-                if !fresh && self.state.borrow().pending_members == 1 {
-                    progress.state = ColdDeliveryState::Ready;
-                    break;
-                }
+            if self.canary_leaves_last(progress.delivered + progress.unclaimed == 0) {
+                progress.state = ColdDeliveryState::Ready;
+                break;
             }
             let step = match self.delivery_step(budget) {
                 DeliveryVisit::Member(step) => step,
@@ -1446,6 +1436,40 @@ impl ColdReads {
         let turn_max = state.counters.delivery_work_turn_max.max(budget.spent());
         state.counters.delivery_work_turn_max = turn_max;
         progress
+    }
+
+    /// The ready-left plants' one predicate, read before each visit of a
+    /// delivery call, `first` before its first: whether the call stops with
+    /// its last ready member unvisited. Decided at the first visit, once a
+    /// call: `ready_left_to_receipt` leaves it in a call no receipt
+    /// preceded, until a later receipt's call; `ready_left_seven_turns` and
+    /// `ready_left_fifteen_turns` in a call after a receipt's own and before
+    /// the `COLD_READY_LEFT_TURNS`-th.
+    #[cfg(any(
+        inf_canary_cold_ready_left_to_receipt,
+        inf_canary_cold_ready_left_seven_turns,
+        inf_canary_cold_ready_left_fifteen_turns
+    ))]
+    fn canary_leaves_last(&self, first: bool) -> bool {
+        let mut state = self.state.borrow_mut();
+        if first {
+            let mut leaves = false;
+            #[cfg(inf_canary_cold_ready_left_to_receipt)]
+            {
+                leaves |= !core::mem::take(&mut state.fresh_receipt);
+            }
+            #[cfg(any(
+                inf_canary_cold_ready_left_seven_turns,
+                inf_canary_cold_ready_left_fifteen_turns
+            ))]
+            {
+                let turn = state.turns_since_receipt;
+                state.turns_since_receipt = turn + 1;
+                leaves |= (1..crate::limits::COLD_READY_LEFT_TURNS).contains(&turn);
+            }
+            state.leaves_last = leaves;
+        }
+        state.leaves_last && state.pending_members == 1
     }
 
     /// One delivery step under a short state borrow: a unit spent, the
