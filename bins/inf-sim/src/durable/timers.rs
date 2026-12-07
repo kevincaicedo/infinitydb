@@ -11,6 +11,12 @@
 //!   none before the durable plane exists. A hold's arm left behind by the
 //!   issue that ended its episode reads two until its window passes. The
 //!   steps read are counted, so a run that read none is visible.
+//! - **The everysec arm**, judged on every run. At the same steps the run
+//!   keeps the fewest armed too, which is never under one: the everysec
+//!   owner is armed where the cell's durable plane is built, and each
+//!   delivery arms its successor (ADR-0154 D4), so its arm is in place at
+//!   every step after. A tick that hands back no successor reads none from
+//!   its first delivery on, whatever else syncs the log.
 //! - **Engagement.** The fill episodes that begin inside one hold window:
 //!   each cell's `frame_waits_fill` (the product's episode count) read at
 //!   every step and differenced over tumbling windows of the scenario's
@@ -53,6 +59,9 @@ const SERVER_TIMER_ROLES: u32 = inf_server::TimerRole::COUNT;
 /// A durable cell's timers armed between hold episodes: its everysec
 /// owner's (no accept fails on these legs).
 const UNHELD_ARMED_MAX: u32 = 1;
+/// The fewest a durable cell holds armed between hold episodes, on any leg:
+/// the everysec owner's arm, never missing once its plane exists.
+const UNHELD_ARMED_MIN: u32 = 1;
 
 /// What the timers' rows read over a run's traffic phase.
 #[derive(Clone, Copy, Debug, Default)]
@@ -64,6 +73,8 @@ pub struct TimersReport {
     /// The most timers a cell held armed at a step where its durable plane
     /// held no open hold episode.
     pub armed_unheld_max: u32,
+    /// The fewest at those steps; read only when `unheld_reads` is not 0.
+    pub armed_unheld_min: u32,
     /// The steps and cells read with a durable plane and no open episode.
     pub unheld_reads: u64,
 }
@@ -110,15 +121,30 @@ impl TimersReport {
         violations
     }
 
+    /// Every run's verdict on the everysec arm: no read between hold
+    /// episodes found the cell's timers empty.
+    pub(super) fn everysec_violations(&self, seed: u64) -> Vec<String> {
+        if self.unheld_reads == 0 || self.armed_unheld_min >= UNHELD_ARMED_MIN {
+            return Vec::new();
+        }
+        vec![format!(
+            "TIMERS VIOLATION seed {seed:#x}: everysec-unarmed — {} timers armed on a cell with \
+             no hold episode open, below its everysec owner's {UNHELD_ARMED_MIN}: a delivery \
+             armed no successor",
+            self.armed_unheld_min
+        )]
+    }
+
     /// The readings, for the run's report line.
     #[must_use]
     pub fn describe(&self) -> String {
         format!(
             "timers: armed_timers_max {} fill_episodes_window_max {} armed_unheld_max {} \
-             unheld_reads {}",
+             armed_unheld_min {} unheld_reads {}",
             self.armed_timers_max,
             self.fill_episodes_window_max,
             self.armed_unheld_max,
+            self.armed_unheld_min,
             self.unheld_reads
         )
     }
@@ -141,6 +167,11 @@ impl TimersOracle {
             let Some(stats) = plane.durable_stats() else { continue };
             if stats.fill_hold_open == 0 && stats.group_hold_open == 0 {
                 report.armed_unheld_max = report.armed_unheld_max.max(armed);
+                report.armed_unheld_min = if report.unheld_reads == 0 {
+                    armed
+                } else {
+                    report.armed_unheld_min.min(armed)
+                };
                 report.unheld_reads += 1;
             }
             let episodes = stats.frame_waits_fill;
@@ -353,6 +384,11 @@ mod tests {
             "{} timers armed on a cell with no hold episode open: an issue left its arm",
             timers.armed_unheld_max
         );
+        assert!(
+            timers.armed_unheld_min >= UNHELD_ARMED_MIN,
+            "{} timers armed on a cell with no hold episode open: the everysec arm is missing",
+            timers.armed_unheld_min
+        );
     }
 
     /// The control: `m2-fill-tick` as it stands, one writer thinking up to
@@ -377,6 +413,11 @@ mod tests {
             timers.armed_unheld_max <= UNHELD_ARMED_MAX,
             "{} timers armed on a cell with no hold episode open: an issue left its arm",
             timers.armed_unheld_max
+        );
+        assert!(
+            timers.armed_unheld_min >= UNHELD_ARMED_MIN,
+            "{} timers armed on a cell with no hold episode open: the everysec arm is missing",
+            timers.armed_unheld_min
         );
     }
 }

@@ -37,6 +37,8 @@
 //!   fails; `REJECT` when the candidate's median less the base's exceeds
 //!   `ROW_REJECT_OVER` of the base's (the row's resolution) by more than the
 //!   A/A's difference; else `PASS`, which reads "no cost the row resolves".
+//!   The verdict refuses runs that are not a claim: the eight in another
+//!   order, or a run whose counts or `cpus` differ from the first run's.
 //!
 //! A base leg's run reads only what its tree raises: the leg module at the end
 //! of this file is the one part a base checkout adapts, and its rows read the
@@ -59,7 +61,7 @@ mod claim;
 #[allow(dead_code, reason = "the store sweep's documents alone: one home for the pair")]
 #[path = "../../inf-store/benches/index_sweep/set.rs"]
 mod sweep;
-use claim::{Claim, Run, aa};
+use claim::{Claim, Run, aa, cpus};
 
 const ROUNDS: usize = 15;
 const COMMANDS_PER_ROUND: usize = 200_000;
@@ -315,7 +317,7 @@ fn row(rig: &mut BenchRig, entry: Entry, command: Command, ctx: (&Counts, f64, O
     let control = control.map_or("-", |live| if live { "live" } else { "vacuous" });
     let verdict = if live { leg::LIVE } else { "VACUOUS" };
     println!(
-        "row=entry_{}_{} leg={} ns_per_command={:.3} commands={} rounds={ROUNDS} \
+        "row=entry_{}_{} leg={} ns_per_command={:.3} commands={} rounds={ROUNDS} cpus={} \
          answered={} exact={} parse_stage={} parse_stage_want={staged_want} commits={} \
          control={control} resolution_ns={:.6}{} verdict={verdict}",
         entry.label(),
@@ -323,6 +325,7 @@ fn row(rig: &mut BenchRig, entry: Entry, command: Command, ctx: (&Counts, f64, O
         leg::LEG,
         run.ns,
         counts.commands,
+        cpus(),
         run.answered,
         run.exact,
         show(staged),
@@ -345,14 +348,18 @@ fn row_name((entry, command): (Entry, Command)) -> String {
     format!("entry_{}_{}", entry.label(), command.label())
 }
 
+/// The fields every run of a claim shares: the workload's counts and its CPUs.
+const SAME: [&str; 3] = ["commands", "rounds", "cpus"];
+
 fn verdict(runs: &[Run]) {
     for at in ROWS {
         let name = row_name(at);
         let row = name.as_str();
-        let claim = Claim::of(runs, row);
+        let claim = Claim::of(runs, row, &SAME);
         let (first, second) =
             (claim.aa[0].number(row, "ns_per_command"), claim.aa[1].number(row, "ns_per_command"));
-        let (difference, steady) = aa(first, second, ROW_AA_MAX);
+        let pair = aa(first, second, ROW_AA_MAX);
+        let (difference, steady) = (pair.difference, pair.steady);
         let base = Claim::median(&claim.base, row, "ns_per_command");
         let candidate = Claim::median(&claim.candidate, row, "ns_per_command");
         let (vacuous, _) = claim.words(row);
@@ -367,8 +374,9 @@ fn verdict(runs: &[Run]) {
         };
         println!(
             "row={row}_claim base_ns={base:.3} candidate_ns={candidate:.3} \
-             aa_difference_ns={difference:.3} aa_max={ROW_AA_MAX} \
+             aa_difference_ns={difference:.3} aa_share={:.4} aa_max={ROW_AA_MAX} \
              reject_over={ROW_REJECT_OVER}{} verdict={verdict}",
+            pair.share,
             claim.tag(row),
         );
     }

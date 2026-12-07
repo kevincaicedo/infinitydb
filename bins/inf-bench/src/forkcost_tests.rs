@@ -215,6 +215,48 @@ fn each_replicate_runs_each_arm_twice_at_one_mean_position() {
     }
 }
 
+/// Legs of every row in the run's order over `replicates`, each leg's rate
+/// its position in the run: a drift linear in time.
+fn drifting(replicates: usize) -> Vec<Leg> {
+    let mut legs = Vec::new();
+    for replicate in 0..replicates {
+        for row in 0..ROWS.len() {
+            for arm in leg_order(replicate) {
+                let position = legs.len() as f64;
+                legs.push(Leg {
+                    row,
+                    arm,
+                    replicate,
+                    replies: 1_000_000,
+                    replies_per_s: 1000.0 + position,
+                    nil_replies: 0,
+                    generator_cores: 1.0,
+                    generator_cpus: 8,
+                });
+            }
+        }
+    }
+    legs
+}
+
+/// The reading is each arm's median, so a linear drift falls on every arm
+/// alike only where their median positions agree: at an odd count of
+/// replicates, which the arguments admit alone.
+#[test]
+fn a_linear_drift_falls_on_every_arms_median_at_an_odd_count_alone() {
+    for replicates in 1..=6 {
+        let summaries = summarize(&drifting(replicates));
+        let medians: Vec<[f64; 3]> =
+            summaries.iter().map(|summary| summary.arms.each_ref().map(|arm| arm.median)).collect();
+        let balanced = medians.iter().all(|row| row.iter().all(|&median| median == row[0]));
+        assert_eq!(balanced, replicates % 2 == 1, "{replicates} replicates: {medians:?}");
+        let count = replicates.to_string();
+        let parsed =
+            parse(&flags(&["--pin-start", "4", "--replicates", &count]), &GENERATOR, &one_thread);
+        assert_eq!(parsed.is_ok(), balanced, "{replicates} replicates: {:?}", parsed.err());
+    }
+}
+
 /// The base prints `BASE` on its leg and row lines.
 #[test]
 fn the_base_prints_base() {
@@ -267,14 +309,32 @@ fn flags(extra: &[&str]) -> Flags {
 
 const GENERATOR: [usize; 4] = [12, 13, 14, 15];
 
+/// A host without hyperthreads: each CPU its own core.
+#[expect(clippy::unnecessary_wraps, reason = "the topology reader's signature")]
+fn one_thread(cpu: usize) -> Result<Vec<usize>, String> {
+    Ok(vec![cpu])
+}
+
+/// Two hyperthreads a core numbered as neighbours, the dev box's: 4 and 5.
+#[expect(clippy::unnecessary_wraps, reason = "the topology reader's signature")]
+fn neighbour_pairs(cpu: usize) -> Result<Vec<usize>, String> {
+    Ok(vec![cpu & !1, cpu | 1])
+}
+
+/// Two hyperthreads a core numbered a half apart, of 24 CPUs: 0 and 12.
+#[expect(clippy::unnecessary_wraps, reason = "the topology reader's signature")]
+fn split_halves(cpu: usize) -> Result<Vec<usize>, String> {
+    Ok(vec![cpu % 12, cpu % 12 + 12])
+}
+
 /// An unpinned node inherits the generator's mask, so a verdict refuses
 /// it; `--liveness-only` reads no throughput and admits it.
 #[test]
 fn a_verdict_needs_pin_start() {
-    let why = parse(&flags(&[]), &GENERATOR).err().expect("refused");
+    let why = parse(&flags(&[]), &GENERATOR, &one_thread).err().expect("refused");
     assert!(why.contains("a verdict needs --pin-start"), "{why}");
-    assert!(parse(&flags(&["--liveness-only"]), &GENERATOR).is_ok());
-    let pinned = parse(&flags(&["--pin-start", "4"]), &GENERATOR).expect("apart");
+    assert!(parse(&flags(&["--liveness-only"]), &GENERATOR, &one_thread).is_ok());
+    let pinned = parse(&flags(&["--pin-start", "4"]), &GENERATOR, &one_thread).expect("apart");
     assert_eq!(pinned.load.as_ref().expect("a verdict's arms").cell_cpus, [4, 6, 8, 10]);
     assert_eq!(pinned.server_extra(), ["--pin-start", "4", "--pin-stride", "2"]);
 }
@@ -282,13 +342,36 @@ fn a_verdict_needs_pin_start() {
 /// A cell CPU inside the generator's mask is refused, at any cell.
 #[test]
 fn a_cell_cpu_inside_the_generators_mask_is_refused() {
-    let why = parse(&flags(&["--pin-start", "8"]), &GENERATOR).err().expect("refused");
+    let why = parse(&flags(&["--pin-start", "8"]), &GENERATOR, &one_thread).err().expect("refused");
     assert!(why.contains("cell CPU 12 (cells on 8,10,12,14)"), "{why}");
     assert!(why.contains("affinity mask (12-15)"), "{why}");
-    let stride = parse(&flags(&["--pin-start", "11", "--pin-stride", "4"]), &GENERATOR);
+    let stride =
+        parse(&flags(&["--pin-start", "11", "--pin-stride", "4"]), &GENERATOR, &one_thread);
     assert!(stride.is_err(), "the last cell, 23, is apart but 15 is not");
-    assert!(placement(Some((0, 1)), 12, &GENERATOR).is_ok());
-    assert!(placement(Some((0, 1)), 13, &GENERATOR).is_err());
+    assert!(placement(Some((0, 1)), 12, &GENERATOR, &one_thread).is_ok());
+    assert!(placement(Some((0, 1)), 13, &GENERATOR, &one_thread).is_err());
+}
+
+/// A cell whose core holds a CPU of the generator's mask is refused, though
+/// no CPU is shared: cells 4, 6, 8, 10 against a generator on 5, 7, 9, 11.
+/// The README's claim placement keeps every core apart, and a topology the
+/// host cannot read refuses a verdict, never a liveness run.
+#[test]
+fn a_cell_sharing_a_core_with_the_generator_is_refused() {
+    const ODD: [usize; 4] = [5, 7, 9, 11];
+    assert!(placement(Some((4, 2)), 4, &ODD, &one_thread).is_ok());
+    let why = placement(Some((4, 2)), 4, &ODD, &neighbour_pairs).expect_err("refused");
+    assert!(why.contains("cell CPU 4's hyperthread sibling 5 (its core: 4,5)"), "{why}");
+    assert!(why.contains("affinity mask (5,7,9,11)"), "{why}");
+    let refused = parse(&flags(&["--pin-start", "4"]), &ODD, &neighbour_pairs);
+    assert!(refused.is_err_and(|why| why.contains("share a physical core")));
+    let claim = [12, 14, 16, 17, 18, 19, 20, 21, 22, 23];
+    assert!(placement(Some((4, 2)), 4, &claim, &neighbour_pairs).is_ok());
+    let why = placement(Some((0, 1)), 2, &[12, 13], &split_halves).expect_err("refused");
+    assert!(why.contains("cell CPU 0's hyperthread sibling 12"), "{why}");
+    let unread = |cpu: usize| Err(format!("cpu{cpu}: no topology"));
+    assert!(placement(Some((4, 2)), 4, &ODD, &unread).is_err());
+    assert!(parse(&flags(&["--liveness-only"]), &ODD, &unread).is_ok());
 }
 
 #[test]

@@ -2,7 +2,10 @@
 //! legs: a run prints `row=<name>` lines of `key=value` fields (a bare word,
 //! `smoke`, a field with no value); a claim is the candidate's two runs, the
 //! same-binary A/A, then three runs of each leg in turn, told apart by their
-//! `leg=` field. A row's figure on a leg is the median of its three.
+//! `leg=` field. A row's figure on a leg is the median of its three. Any
+//! other set of runs is refused, and so is one whose runs differ in a field
+//! the row names as the workload's (its counts, `cpus`): no verdict is
+//! printed over it.
 
 /// One run's `row=` lines, each `row=<name>` and its `key=value` fields.
 pub struct Run {
@@ -13,6 +16,11 @@ pub struct Run {
 impl Run {
     pub fn read(path: &str) -> Run {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        Run::parse(path, &text)
+    }
+
+    /// A run's output, read from `text`; `path` names it in a refusal.
+    pub fn parse(path: &str, text: &str) -> Run {
         let rows = text
             .lines()
             .filter_map(|line| line.strip_prefix("row="))
@@ -31,10 +39,16 @@ impl Run {
     }
 
     pub fn field(&self, row: &str, key: &str) -> &str {
+        self.get(row, key).unwrap_or_else(|why| panic!("{why}"))
+    }
+
+    /// The last `row=<row>` line's `key`, or why there is none.
+    pub fn get(&self, row: &str, key: &str) -> Result<&str, String> {
         let fields = self.rows.iter().rev().find(|(name, _)| name == row);
-        let fields = fields.unwrap_or_else(|| panic!("{}: no row={row}", self.path));
+        let fields = fields.ok_or_else(|| format!("{}: no row={row}", self.path))?;
         let value = fields.1.iter().find(|(k, _)| k == key);
-        value.unwrap_or_else(|| panic!("{}: row={row} has no {key}", self.path)).1.as_str()
+        let value = value.ok_or_else(|| format!("{}: row={row} has no {key}", self.path))?;
+        Ok(value.1.as_str())
     }
 
     pub fn number(&self, row: &str, key: &str) -> f64 {
@@ -48,10 +62,25 @@ impl Run {
     }
 }
 
-/// The A/A's difference and whether it is within `max` of its mean.
-pub fn aa(first: f64, second: f64, max: f64) -> (f64, bool) {
-    let difference = (first - second).abs();
-    (difference, difference <= max * (first + second) / 2.0)
+/// The CPUs this process may run on, as the kernel lists them, printed on
+/// every row as `cpus=`: a claim's runs share one (`taskset -c 4`).
+pub fn cpus() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let list = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:"));
+    list.map_or_else(|| "unknown".to_string(), |list| list.trim().to_string())
+}
+
+/// Two runs of one binary: their difference, its share of their mean, and
+/// whether it is within `max` of that mean.
+pub struct Aa {
+    pub difference: f64,
+    pub share: f64,
+    pub steady: bool,
+}
+
+pub fn aa(first: f64, second: f64, max: f64) -> Aa {
+    let (difference, mean) = ((first - second).abs(), (first + second) / 2.0);
+    Aa { difference, share: difference / mean, steady: difference <= max * mean }
 }
 
 /// A claim's runs: the A/A's two, then each leg's three, by their `leg=`.
@@ -62,17 +91,50 @@ pub struct Claim<'a> {
 }
 
 impl<'a> Claim<'a> {
-    pub fn of(runs: &'a [Run], row: &str) -> Claim<'a> {
-        let [first, second, rest @ ..] = runs else { panic!("verdict: two A/A runs, then six") };
+    /// The claim on `row`; a set of runs that is not one is refused, and the
+    /// combiner prints no verdict.
+    pub fn of(runs: &'a [Run], row: &str, same: &[&str]) -> Claim<'a> {
+        Claim::try_of(runs, row, same).unwrap_or_else(|why| panic!("verdict refused: {why}"))
+    }
+
+    /// The claim on `row`, or why the runs are not one: in argument order the
+    /// candidate twice (the A/A), then six runs alternating base and
+    /// candidate, three each; and every run's `same` fields (the workload's
+    /// counts and `cpus`) equal to the first run's.
+    pub fn try_of(runs: &'a [Run], row: &str, same: &[&str]) -> Result<Claim<'a>, String> {
+        let [first, second, rest @ ..] = runs else {
+            return Err(format!("{} runs: two A/A runs, then six", runs.len()));
+        };
+        if rest.len() != 6 {
+            return Err(format!("{} runs: two A/A runs, then six", runs.len()));
+        }
+        let legs = runs.iter().map(|run| run.get(row, "leg")).collect::<Result<Vec<_>, _>>()?;
+        if legs[..2] != ["candidate", "candidate"] {
+            return Err(format!("row={row}: the A/A is the candidate's, read {:?}", &legs[..2]));
+        }
+        let alternate = legs[2..].windows(2).all(|pair| pair[0] != pair[1]);
+        if !alternate || legs[2..].iter().any(|leg| !["base", "candidate"].contains(leg)) {
+            return Err(format!(
+                "row={row}: the six runs alternate base and candidate, read {:?}",
+                &legs[2..]
+            ));
+        }
+        for key in same {
+            let want = first.get(row, key)?;
+            for run in runs {
+                let read = run.get(row, key)?;
+                if read != want {
+                    return Err(format!(
+                        "{}: row={row} {key}={read}, the first run's {key}={want}",
+                        run.path
+                    ));
+                }
+            }
+        }
         let on = |leg: &str| -> Vec<&Run> {
             rest.iter().filter(|run| run.field(row, "leg") == leg).collect()
         };
-        let claim = Claim { aa: [first, second], base: on("base"), candidate: on("candidate") };
-        assert_eq!(first.field(row, "leg"), "candidate", "the A/A is the candidate's");
-        assert_eq!(second.field(row, "leg"), "candidate", "the A/A is the candidate's");
-        assert_eq!(claim.base.len(), 3, "three base runs");
-        assert_eq!(claim.candidate.len(), 3, "three candidate runs");
-        claim
+        Ok(Claim { aa: [first, second], base: on("base"), candidate: on("candidate") })
     }
 
     pub fn all(&self) -> impl Iterator<Item = &&'a Run> {

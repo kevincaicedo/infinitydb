@@ -8,7 +8,8 @@
 //!   the same write on a namespace with no index (w); Δ is their difference.
 //! - Resolution: a round's clock over 200,000 ops, < 0.01 ns an op.
 //! - Spread, the same-binary control leg: `bracket_4idx_pruned_1k` run twice
-//!   (the A/A); its two Δ more than 5 % apart and the run prints `VOID`.
+//!   (the A/A); its two Δ more than `AA_MAX` apart (printed `spread_max`) and
+//!   the run prints `VOID`.
 //! - Liveness, with its planted red: `idx_prune_counted` reads 0 over the
 //!   1 KiB row and 4 × the ops over the same row at 2 × T / 4 a document,
 //!   else `VACUOUS`; under `inf_canary_prune_uncounted` the second reads 0.
@@ -175,6 +176,6 @@ fn main() {
     let verdict = if spread > AA_MAX * first.abs() { "VOID" } else { live };
     println!(
         "row=d15 w_ns={w:.3} delta_ns={first:.3} delta_aa_ns={second:.3} spread_ns={spread:.3} \
-         verdict={verdict}"
+         spread_max={AA_MAX} verdict={verdict}"
     );
 }

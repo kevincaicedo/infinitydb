@@ -31,12 +31,16 @@
 //!   the three arms in an order the replicate rotates, then the same three
 //!   mirrored (`BASE fixture plain plain fixture BASE`, then `fixture plain
 //!   BASE BASE plain fixture`, …). An arm's two legs sit at the same mean
-//!   position, so a drift linear in time falls on every arm alike. One node
-//!   runs at a time.
+//!   position, and at an odd count of replicates its median sits at the same
+//!   position as every other arm's, so a drift linear in time falls on every
+//!   arm's reading alike; an even `--replicates` moves the medians apart and
+//!   is refused. One node runs at a time.
 //! - **Placement.** A verdict needs `--pin-start`: the node pins cell `i` at
 //!   `pin-start + i × pin-stride`, and no cell CPU may fall inside the
 //!   generator's affinity mask (run the binary under `taskset -c <loadgen
-//!   cpus>`). Unpinned, the node inherits that mask and shares the
+//!   cpus>`), nor share a physical core with one: a cell CPU's hyperthread
+//!   siblings (its `topology/thread_siblings_list` in sysfs) lie outside the
+//!   mask too. Unpinned, the node inherits that mask and shares the
 //!   generator's CPUs, so the generator's bar below reads a shared machine.
 //! - **Resolution: 0.5 %.** A difference under it is read as none. A leg of
 //!   fewer than 200 replies (the count floor: one reply in 200 is 0.5 %)
@@ -398,7 +402,7 @@ fn run(args: &[String]) -> Outcome {
         Ok(generator) => generator,
         Err(why) => return Outcome::Withheld(why),
     };
-    let options = match parse(&flags, &generator) {
+    let options = match parse(&flags, &generator, &thread_siblings) {
         Ok(options) => options,
         Err(why) => return Outcome::NoVerdict(why),
     };
@@ -419,12 +423,18 @@ fn preflight() -> Result<(), String> {
     generator_affinity().map(|_| ())
 }
 
-fn parse(flags: &Flags, generator: &[usize]) -> Result<Options, String> {
+fn parse(flags: &Flags, generator: &[usize], siblings: Siblings<'_>) -> Result<Options, String> {
     let candidate = executable(flags, "candidate")?;
     let cells = flags.u16_or("cells", 4)?;
     let replicates = flags.usize_or("replicates", 5)?;
     if cells == 0 || replicates == 0 {
         return Err("--cells and --replicates are at least 1".into());
+    }
+    if replicates.is_multiple_of(2) {
+        return Err(format!(
+            "--replicates {replicates} is even: a reading is each arm's median, and at an even \
+             count a linear drift moves the arms' medians apart"
+        ));
     }
     let window = match flags.get("duration-s") {
         None => None,
@@ -456,7 +466,7 @@ fn parse(flags: &Flags, generator: &[usize]) -> Result<Options, String> {
         Some(LoadArms {
             base: executable(flags, "base")?,
             plain: executable(flags, "plain")?,
-            cell_cpus: placement(pin, cells, generator)?,
+            cell_cpus: placement(pin, cells, generator, siblings)?,
         })
     };
     Ok(Options { candidate, load, cells, pin, replicates, window, warmup, control })
@@ -471,12 +481,18 @@ fn executable(flags: &Flags, name: &str) -> Result<String, String> {
     if runs { Ok(path.to_string()) } else { Err(format!("--{name} {path} is not an executable")) }
 }
 
+/// A CPU's hyperthread siblings, itself among them: the host's topology, or a
+/// test's.
+type Siblings<'a> = &'a dyn Fn(usize) -> Result<Vec<usize>, String>;
+
 /// The cells' CPUs for a verdict: pinned, and each outside the generator's
-/// mask, so the generator's bar reads the generator alone.
+/// mask with every hyperthread sibling of its core, so the generator's bar
+/// reads the generator alone.
 fn placement(
     pin: Option<(usize, usize)>,
     cells: u16,
     generator: &[usize],
+    siblings: Siblings<'_>,
 ) -> Result<Vec<usize>, String> {
     let Some((start, stride)) = pin else {
         return Err("a verdict needs --pin-start: an unpinned node inherits the generator's \
@@ -498,7 +514,28 @@ fn placement(
             cpu_list(generator)
         ));
     }
+    for &cpu in &cpus {
+        let core = siblings(cpu)?;
+        if let Some(shared) = core.iter().find(|sibling| generator.contains(sibling)) {
+            return Err(format!(
+                "cell CPU {cpu}'s hyperthread sibling {shared} (its core: {}) is inside the \
+                 generator's affinity mask ({}): the node and the generator would share a \
+                 physical core",
+                cpu_list(&core),
+                cpu_list(generator)
+            ));
+        }
+    }
     Ok(cpus)
+}
+
+/// The CPUs sharing `cpu`'s physical core, itself among them, as the kernel
+/// lists them.
+fn thread_siblings(cpu: usize) -> Result<Vec<usize>, String> {
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+    let list = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cell CPU {cpu}'s core is unread: {path}: {e}"))?;
+    parse_cpu_list(list.trim())
 }
 
 /// The CPUs this process may run on, which its load threads inherit.
