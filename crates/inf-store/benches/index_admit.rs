@@ -63,7 +63,6 @@
 //! verdict: `cargo bench … --bench index_admit -- verdict <aa1> <aa2> <run>…`.
 
 use std::hint::black_box;
-use std::num::NonZeroU32;
 use std::time::Instant;
 
 use inf_doc::limits::DOC_BYTES_MAX;
@@ -95,9 +94,6 @@ const PAIR_REJECT_OVER: f64 = 0.05;
 /// `VOID`.
 const PAIR_AA_MAX: f64 = 0.02;
 const CAP_AA_MAX: f64 = 0.05;
-/// The reservation leg's array: past a leaf chunk, so a bracket into an
-/// empty tree takes one.
-const RESERVATION_ENTRIES: usize = 600;
 /// Ticks a walk of an empty store may take before the fixture is broken.
 const WALK_TICKS_MAX: usize = 64;
 const NS: NsId = NsId(0);
@@ -452,6 +448,11 @@ fn main() {
 mod leg {
     use super::*;
     use inf_store::{Fixed8, InstanceIssuer, Keep, KeyScheme, OrderedMap, VarKey};
+    use std::num::NonZeroU32;
+
+    /// The reservation leg's array: past a leaf chunk, so a bracket into an
+    /// empty tree takes one.
+    const RESERVATION_ENTRIES: usize = 600;
 
     pub const LEG: &str = "candidate";
     /// A run whose every clause holds: the candidate's figures await the base's.
