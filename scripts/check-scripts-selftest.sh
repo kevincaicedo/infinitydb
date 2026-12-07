@@ -3427,6 +3427,11 @@ root=$(printf '%s' "$body" | manifest ship-bench-diagnostics)
 expect_red_because "shipping: a normal edge requests inf-server's bench-diagnostics" \
     'violation: .*"bench-diagnostics"' \
     env INF_CHECK_ROOT="$root" $SHIP
+# A cargo feature name may hold `_`, `.`, `+` and capitals: the pattern reads them all.
+root=$(printf '%s' "${body/bench-diagnostics/bench-foo_bar.V2+x}" | manifest ship-bench-legal-name)
+expect_red_because "shipping: a normal edge requests a bench feature named with _ . + and capitals" \
+    'violation: .*"bench-foo_bar.V2+x"' \
+    env INF_CHECK_ROOT="$root" $SHIP
 
 # The resolver pass reads `cargo tree`, which no fixture root reaches: a stub
 # `cargo` on PATH answers each `-i <package>`, or a shipping package's whole
@@ -3489,7 +3494,8 @@ expect_red_because "shipping: infinityd's own graph resolves inf-wire:bench-fixt
     SHIP_PLANT_ONE="infinityd/inf-wire:bench-fixture" $SHIP
 # The whole-graph pass reads a bench feature on each shipping package's own
 # graph, of a package no row names and of one a row names.
-for plant in infinityd/inf-log:bench-new inf/inf-server:bench-diagnostics; do
+for plant in infinityd/inf-log:bench-new inf/inf-server:bench-diagnostics \
+    infinityd/inf-log:bench-foo_bar.V2+x; do
     expect_red_because "shipping: ${plant%%/*}'s own graph enables ${plant#*/}" \
         "${plant%%/*} alone resolves a bench feature" \
         env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= \

@@ -44,7 +44,9 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 . "$SCRIPT_DIR/source-files.sh"
 cd "${INF_CHECK_ROOT:-$SCRIPT_DIR/..}"
 
-BENCH='bench-[a-z0-9-]+'
+# A cargo feature name may hold `_`, `.`, `+` and capitals: a bench feature is
+# `bench-` and anything a quoted name holds.
+BENCH='bench-[^"]+'
 BANNED="collision-oracle|fault-points|test-support|$BENCH"
 # Resolver rows: `<package>:<its banned features>`.
 # `inf-runtime` and `inf-server` forward `fault-points` (the fabric gate's
@@ -80,7 +82,7 @@ for f in "${manifests[@]}"; do
         function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
         function is_banned_feature_list(s) {
             # `"fault-points"`, `"inf-foundation/fault-points"`, `"inf-foundation?/fault-points"`
-            return s ~ ("\"([a-z-]+\\??/)?(" banned ")\"")
+            return s ~ ("\"([A-Za-z0-9_.+-]+\\??/)?(" banned ")\"")
         }
         BEGIN { section = ""; feat = ""; collecting = 0 }
         /^[[:space:]]*#/ { next }
@@ -105,7 +107,7 @@ for f in "${manifests[@]}"; do
                 if ($0 ~ /\]/) { defs[feat] = acc; collecting = 0 }
                 next
             }
-            if (match($0, /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=/)) {
+            if (match($0, /^[[:space:]]*[A-Za-z0-9_.+-]+[[:space:]]*=/)) {
                 feat = substr($0, RSTART, RLENGTH); sub(/[[:space:]]*=$/, "", feat); feat = trim(feat)
                 acc = $0
                 if ($0 ~ /\]/) { defs[feat] = acc } else { collecting = 1 }
@@ -121,7 +123,7 @@ for f in "${manifests[@]}"; do
                     cur = queue[qi++]
                     if (cur in fwd) print "D default reaches forwarder " cur
                     def = defs[cur]
-                    while (match(def, /"[A-Za-z0-9_-]+"/)) {
+                    while (match(def, /"[A-Za-z0-9_.+-]+"/)) {
                         dep = substr(def, RSTART + 1, RLENGTH - 2)
                         def = substr(def, RSTART + RLENGTH)
                         if ((dep in defs) && !(dep in seen)) { seen[dep] = 1; queue[++qn] = dep }
@@ -173,7 +175,7 @@ if [ -z "${INF_CHECK_ROOT:-}" ] && command -v cargo >/dev/null 2>&1; then
                 fail=1
             fi
         done
-        features=$(printf '%s\n' "$tree" | sed -n "s/^[^a-z]*$fenced_pkg feature \"\([a-z-]*\)\".*/\1/p" | sort -u | paste -sd, -)
+        features=$(printf '%s\n' "$tree" | sed -n "s/^[^a-z]*$fenced_pkg feature \"\([^\"]*\)\".*/\1/p" | sort -u | paste -sd, -)
         resolver="${resolver}workspace normal-edge $fenced_pkg features = {${features:-none}}; "
     done
     for pkg in infinityd inf; do
