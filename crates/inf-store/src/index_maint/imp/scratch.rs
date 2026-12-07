@@ -392,7 +392,7 @@ impl MaintScratch {
     /// commit-half sorts the whole sets again, and nothing reads a range's
     /// order before it. A forgotten pre-image entry left the tree at its
     /// death, so its key counts as an insert.
-    pub(super) fn image_inserts(&mut self, slot: usize, ins: &mut [u32; INDEXES_PER_NODE_MAX]) {
+    pub(super) fn image_inserts(&mut self, slot: usize, ins: &mut Inserts) {
         let wk = self.write_keys[slot];
         let MaintScratch { bytes, old, new, .. } = self;
         let order = |e: &ScratchEntry| (e.ord & ORD_MASK, e.key_in(bytes));
@@ -418,7 +418,7 @@ impl MaintScratch {
                 is_held |= run.peek().is_some_and(|e| order(e) == at);
             }
             if !is_held {
-                ins[entry.ordinal()] += 1;
+                ins.add(entry.ordinal());
             }
         }
     }

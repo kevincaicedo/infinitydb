@@ -503,8 +503,27 @@ fn reserve_stop(refused: OrderedMapError) -> EvalStop {
 
 /// The inserts a bracket's stages can make, per attach ordinal, when a
 /// participating tree gains at least one: only this asks a tree for
-/// capacity, so a diff with no insert is never refused for it (I6).
+/// capacity, so a diff with no insert is never refused for it (I6). The
+/// admit that reads it builds it in its own frame and lends it: it is 256
+/// bytes, and a move would copy them. A slot is read at an ordinal a walk
+/// over the participating set yields; it has no walk of its own.
 struct Inserts([u32; INDEXES_PER_NODE_MAX]);
+
+impl Inserts {
+    fn new() -> Inserts {
+        Inserts([0; INDEXES_PER_NODE_MAX])
+    }
+
+    /// One more insert the diff can make into the tree at `ord`.
+    fn add(&mut self, ord: usize) {
+        self.0[ord] += 1;
+    }
+
+    /// The inserts the diff can make into the tree at `ord`.
+    fn at(&self, ord: usize) -> u32 {
+        self.0[ord]
+    }
+}
 
 /// Step 1's two passes over the write set (ADR-0223 D15): the holders, then
 /// the building index on what they left of each key's meter.
@@ -1617,12 +1636,13 @@ impl CellIndexes {
         mark: ScratchMark,
         staged: Result<Stage, IdxMaintRefusal>,
     ) -> Result<IdxAdmit, IdxMaintRefusal> {
-        let refusal = match staged.map(|stage| (stage, self.stage_inserts())) {
-            Ok((stage, None)) => {
+        let mut ins = Inserts::new();
+        let refusal = match staged.map(|stage| (stage, self.stage_inserts(&mut ins))) {
+            Ok((stage, false)) => {
                 self.relax_trees();
                 return Ok(self.staged(slot, source, stage));
             }
-            Ok((stage, Some(ins))) => match self.reserve_trees(ins, admit_site(lane, stage)) {
+            Ok((stage, true)) => match self.reserve_trees(&ins, admit_site(lane, stage)) {
                 Ok(()) => return Ok(self.staged(slot, source, stage)),
                 Err(refusal) => refusal,
             },
@@ -1963,7 +1983,7 @@ impl CellIndexes {
     /// tree no insert reaches asks the allocator nothing and refuses
     /// nothing (I6): a share it holds, from a stage since discarded,
     /// relaxes. Refused, every tree is as this admit found it (I3).
-    fn reserve_trees(&mut self, Inserts(ins): Inserts, site: Site) -> Result<(), IdxMaintRefusal> {
+    fn reserve_trees(&mut self, ins: &Inserts, site: Site) -> Result<(), IdxMaintRefusal> {
         // The plant: an admit that reserves nothing, so the commit-half's
         // draws grow their pools after the publication.
         if cfg!(inf_canary_admit_reserves_nothing) {
@@ -1977,7 +1997,7 @@ impl CellIndexes {
         let mut taking = Taking { table: &mut self.table, taken: 0, chunks: 0 };
         let (mut refused, mut short) = (None, None);
         for ord in Ordinals::of(mask) {
-            let Some(ins) = NonZeroU32::new(ins[ord]) else {
+            let Some(ins) = NonZeroU32::new(ins.at(ord)) else {
                 if held & (1 << ord) != 0 {
                     taking.relax(ord);
                 }
@@ -2014,30 +2034,28 @@ impl CellIndexes {
         }
     }
 
-    /// The inserts the commit-half's diff can make, per attach ordinal, over
-    /// the write set: an image stage's entries its key's pre-image lacks,
-    /// one a participating `Fixed8` tree for an in-place stage, and none
-    /// for a key that re-evaluates to `new ⊆ old`. `None` when no
-    /// participating tree gains an entry: the `ins = 0` arm.
-    fn stage_inserts(&mut self) -> Option<Inserts> {
-        let mut ins = [0u32; INDEXES_PER_NODE_MAX];
+    /// Adds to `ins` the inserts the commit-half's diff can make, per attach
+    /// ordinal, over the write set: an image stage's entries its key's
+    /// pre-image lacks, one a participating `Fixed8` tree for an in-place
+    /// stage, and none for a key that re-evaluates to `new ⊆ old`. `false`
+    /// when no participating tree gains an entry: the `ins = 0` arm.
+    fn stage_inserts(&mut self, ins: &mut Inserts) -> bool {
         for slot in 0..self.scratch.write_keys.len() {
             match self.scratch.write_keys[slot].admit {
                 AdmitState::Staged(Stage::Image) | AdmitState::Published(Stage::Image) => {
-                    self.scratch.image_inserts(slot, &mut ins);
+                    self.scratch.image_inserts(slot, ins);
                 }
                 AdmitState::Staged(Stage::InPlace) | AdmitState::Published(Stage::InPlace) => {
                     for ord in Ordinals::of(self.scratch.participating) {
                         if self.table.key_type_at(ord).fixed8() {
-                            ins[ord] += 1;
+                            ins.add(ord);
                         }
                     }
                 }
                 AdmitState::Unadmitted => {}
             }
         }
-        let gains = Ordinals::of(self.scratch.participating).any(|ord| ins[ord] > 0);
-        gains.then_some(Inserts(ins))
+        Ordinals::of(self.scratch.participating).any(|ord| ins.at(ord) > 0)
     }
 
     /// The `ins = 0` arm's trees (I6): every held share relaxes, and
