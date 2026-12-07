@@ -57,6 +57,8 @@ type Begun<'s> = (BracketSpan<'s>, inf_store::IndexBracket);
 
 /// What a numbered-db command's bracket leaves for after its body, so the
 /// body has one call site and inlines into its entry as a bare `execute`.
+/// The same two variants in every build: a test host's plants ride the
+/// indexed end, never a variant of their own.
 #[cfg(feature = "doc")]
 enum DbBracket<'s> {
     /// No bracket: a read, a database with no index, a keyspace-level
@@ -64,10 +66,20 @@ enum DbBracket<'s> {
     Bare,
     /// Begun on its namespace: the commit half follows the body.
     Begun(NsId, Begun<'s>),
-    /// The planted lost token: the body runs, then the token is lost.
-    #[cfg(feature = "test-support")]
-    TokenLost(Begun<'s>),
 }
+
+// `Bare` takes a niche of the begun bracket, no tag of its own, in the shipped
+// build and the test host's alike: the zero-index close tests one layout.
+#[cfg(feature = "doc")]
+const _: () = assert!(
+    size_of::<DbBracket<'static>>() == size_of::<(NsId, Begun<'static>)>(),
+    "`Bare` is a niche of the begun bracket"
+);
+#[cfg(feature = "doc")]
+const _: () = assert!(
+    align_of::<DbBracket<'static>>() == align_of::<(NsId, Begun<'static>)>(),
+    "a bracket aligns as its begun payload"
+);
 
 /// A begin's refusal, its reply already written: the body never runs
 /// (ADR-0072 D7.1: nothing changed).
@@ -75,7 +87,8 @@ enum DbBracket<'s> {
 struct Answered;
 
 /// The planted lost token after its body: neither committed nor dropped, so
-/// the span's exit finds the mark. Cold and out of line: test hosts only.
+/// the span's exit finds the mark. Cold and out of line: test hosts only, on
+/// the indexed end.
 #[cfg(all(feature = "doc", feature = "test-support"))]
 #[cold]
 #[inline(never)]
@@ -278,7 +291,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         match plant {
             BracketPlant::Unbracketed => Ok(DbBracket::Bare),
             BracketPlant::TokenLost => match self.begin_bracket(ns, keys, path) {
-                Ok(begun) => Ok(DbBracket::TokenLost(begun)),
+                Ok(begun) => {
+                    self.bracket_token_lost.set(true);
+                    Ok(DbBracket::Begun(ns, begun))
+                }
                 Err(refusal) => {
                     RespWriter::new(out, proto).error(refusal.render());
                     Err(Answered)
@@ -336,21 +352,34 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         }
     }
 
-    /// The bracket's end after its body.
+    /// The bracket's end after its body: one test where none began.
     #[cfg(feature = "doc")]
     #[inline]
     fn close_db_bracket(&self, bracket: DbBracket<'_>) {
         match bracket {
             DbBracket::Bare => {}
-            // Numbered dbs never stage: the commit half attaches at the
-            // same boundary with the staging call absent (ADR-0072 D3).
-            #[cfg(not(inf_canary_commit_forgotten))]
-            DbBracket::Begun(target, begun) => self.end_bracket(target, Some(begun)),
-            #[cfg(inf_canary_commit_forgotten)]
-            DbBracket::Begun(_, begun) => drop(begun),
-            #[cfg(feature = "test-support")]
-            DbBracket::TokenLost(begun) => lose_token(begun),
+            DbBracket::Begun(target, begun) => self.end_db_bracket(target, begun),
         }
+    }
+
+    /// An indexed database's bracket after its body: the commit half, then
+    /// the guard's exit. Numbered dbs never stage: the commit half attaches
+    /// at the same boundary with the staging call absent (ADR-0072 D3). A
+    /// test host's lost token is read here, on the indexed end, so the
+    /// zero-index path holds none of its code.
+    #[cfg(feature = "doc")]
+    fn end_db_bracket(&self, target: NsId, begun: Begun<'_>) {
+        #[cfg(feature = "test-support")]
+        if self.bracket_token_lost.replace(false) {
+            lose_token(begun);
+            return;
+        }
+        // The plant: the token dropped, its commit half never run.
+        if cfg!(inf_canary_commit_forgotten) {
+            drop(begun);
+            return;
+        }
+        self.end_bracket(target, Some(begun));
     }
 
     /// Takes the cell's guard and begins the bracket on `ns` over `keys`
