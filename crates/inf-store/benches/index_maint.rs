@@ -58,7 +58,7 @@
 //!   reads 64 jobs over 1 (none queued), the 2-job row its control: `VOID`
 //!   when an A/A differs by more than `TICK_AA_SPREAD_MAX`, the estimator
 //!   resolves coarser than `TICK_RESOLUTION_NS_MAX` or the control's
-//!   difference passes the A/A's, `REJECT` when the difference less the A/A's
+//!   difference passes `TICK_AA_SPREAD_MAX` of the 1-job tick, `REJECT` when the difference less the A/A's
 //!   is over `TICK_QUEUE_REJECT_NS`, else `PASS`. `row=tick_ends`: the same at
 //!   `TICK_ENDS_REJECT_NS` a tick, with no control. Both read `VACUOUS` unless
 //!   `row=tick_picks` is `LIVE`: the picks are one a slice, the ticks of the
@@ -391,14 +391,16 @@ fn ends_round(label: &str, ticks: usize) -> (f64, u64, u64, usize) {
 }
 
 /// A tick row's verdict: `VACUOUS` unless the picks are the ones owed, `VOID`
-/// past the A/A's spread budget, the resolution's, or, with a control, where
-/// the control's difference passes the A/A's own; `REJECT` when the cost less
+/// past the A/A's spread budget, the resolution's, or, with a control (its
+/// difference, the tick it is over), where that difference passes the same
+/// budget of the tick: the 2-job row is another workload, not a repeat, so
+/// its difference does not shrink with the A/A's; `REJECT` when the cost less
 /// the A/A's difference is over `reject_ns`, else `PASS`.
 fn tick_verdict(
     live: bool,
     cost: f64,
     aa: (f64, f64),
-    control: Option<f64>,
+    control: Option<(f64, f64)>,
     resolution: f64,
     reject_ns: f64,
 ) -> &'static str {
@@ -406,7 +408,7 @@ fn tick_verdict(
     if !live {
         return "VACUOUS";
     }
-    let control_over = control.is_some_and(|control| control.abs() > spread);
+    let control_over = control.is_some_and(|(diff, tick)| diff.abs() > TICK_AA_SPREAD_MAX * tick);
     if spread > TICK_AA_SPREAD_MAX * aa.0.min(aa.1)
         || resolution > TICK_RESOLUTION_NS_MAX
         || control_over
@@ -472,7 +474,8 @@ fn tick_rows() {
         (none, none_again)
     };
     let control = one - base;
-    let verdict = tick_verdict(live, over, aa, Some(control), resolution, TICK_QUEUE_REJECT_NS);
+    let verdict =
+        tick_verdict(live, over, aa, Some((control, base)), resolution, TICK_QUEUE_REJECT_NS);
     println!(
         "row=tick_queue ns_over_none={over:.1} spread_ns={:.1} control_ns_over_none={control:.1} \
          reject_over=5000 {verdict}",
