@@ -119,6 +119,9 @@ pub use key_hash::{
 };
 pub use loop_snapshot::LoopSnapshot;
 #[cfg(all(feature = "doc", feature = "test-support"))]
+#[doc(hidden)]
+pub use plane::BenchRig;
+#[cfg(all(feature = "doc", feature = "test-support"))]
 pub use plane::BracketPlant;
 pub use plane::{
     ConnOwners, ExecOrigin, ExecScope, NoopObserver, OwnedOutcome, PlaneBuildError, PlaneObserver,
