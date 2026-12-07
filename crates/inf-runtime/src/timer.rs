@@ -25,6 +25,7 @@ const NANOS_PER_MS: u64 = 1_000_000;
 /// another set's owner, or one whose position was taken, is `Stale`. Not
 /// `Clone`: a position has one holder, and [`TimerSet::close`] takes it.
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "a dropped owner holds its position for the set's life: close it"]
 pub struct TimerOwner {
     id: SlotId<u64>,
 }
@@ -63,6 +64,7 @@ impl TimerArm {
 /// by [`TimerSet::begin`], never cloned, so a callback holds the notice of
 /// the arm it answers and nothing else.
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "a notice never consumed leaves its owner Delivering, and it never fires again"]
 pub struct TimerNotice {
     arm: TimerArm,
     route: u64,
@@ -84,8 +86,12 @@ impl TimerNotice {
 
 /// A next deadline for the arm a notice delivered, checked when it was
 /// made: its range and its sequence. It borrows the notice it answers and
-/// is not `Clone`, so a callback can neither keep one past its delivery nor
-/// return one from another delivery:
+/// is not `Clone`, so a callback can neither keep one past its delivery
+/// nor, holding the one notice the loop hands it, return one from another
+/// delivery. At this API two notices can be live at once (`begin` twice)
+/// and the borrow unifies their lifetimes: there [`TimerSet::consume`]'s
+/// owner and sequence compare refuses another notice's successor, as
+/// `Stale`. A successor kept past its notice does not compile:
 ///
 /// ```compile_fail,E0597
 /// use inf_foundation::CellId;
@@ -141,6 +147,7 @@ pub enum TimerOutcome<'n> {
 
 /// The answer to [`TimerSet::reserve`].
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "a dropped `Owner` holds its position for the set's life, and nothing can close it"]
 pub enum Reserved {
     /// A position, Idle, at a generation no earlier owner held.
     Owner(TimerOwner),
@@ -166,6 +173,7 @@ pub enum ArmError {
 
 /// The answer to [`TimerSet::cancel`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "`InCallback` and `Stale` cancelled nothing: the arm may still fire"]
 pub enum Cancelled {
     /// The arm's entry is removed; the owner is Idle.
     Removed,
@@ -179,6 +187,7 @@ pub enum Cancelled {
 
 /// The answer to [`TimerSet::close`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "`Draining` frees the position at its notice's consume; `Stale` closed nothing"]
 pub enum Closed {
     /// The position is free; any arm was removed first.
     Released,
@@ -201,6 +210,7 @@ pub enum OwnerPhase {
 
 /// The answer to [`TimerSet::consume`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "an ignored `Stale` hides an owner left Delivering, which never fires again"]
 pub enum Consumed {
     /// The callback completed; the owner is Idle.
     Idle,
@@ -448,6 +458,7 @@ impl TimerSet {
     /// Begins the delivery of the due minimum at `now`: its entry popped,
     /// one sift, and its owner Delivering, its position kept until the
     /// notice is consumed. `None` when nothing is due.
+    #[must_use = "a begun notice never consumed leaves its owner Delivering"]
     pub fn begin(&mut self, now: Nanos) -> Option<TimerNotice> {
         let entry = self.heap.peek().filter(|entry| due_at(entry.deadline_ms, now))?;
         let Self { slots, heap, handles, .. } = self;
