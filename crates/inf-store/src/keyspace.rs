@@ -2269,8 +2269,8 @@ fn drive_room<S: ReplaySpill>(
     mut ns: NsId,
 ) -> Result<ReplayOutcome, ReplayError> {
     // Bound: a presentation that needs room makes one room ask more, and a
-    // record makes at most four (D2 rule 1); each demote step call walks a
-    // record at least, or completes.
+    // record makes at most four (ADR-0174 D2 rule 1); each demote step call
+    // walks a record at least, or completes.
     loop {
         let (Some(machine), Some(table)) = (spill.replay_mut(ns), ks.tiered_store_mut(ns)) else {
             let refusal =
