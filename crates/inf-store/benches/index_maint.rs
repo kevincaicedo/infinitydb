@@ -38,12 +38,13 @@
 //!   others converged: median ns a document and the counts a document
 //!   (ADR-0223 D15's skip: 0 at n × b ≤ T, 63 at 64 × 2 KiB; else `VACUOUS`).
 //! - `walk_utf8_250` — A1's weight (ADR-0223 A1 rule 1): a walk over documents of
-//!   4,096 strings of 250 B sharing a 234 B prefix, median ns a charge (a tick's
-//!   ns over its `charges`), run twice by the same binary, beside
+//!   `WEIGHT_STRINGS` strings of 250 B sharing a 234 B prefix, median ns a charge
+//!   (a tick's ns over its `charges`), run twice by the same binary, beside
 //!   `walk_s05_corpus`, S05's documents, its control. `row=walk_weight` prints
-//!   VOID when the two runs differ by more than 5 %, VACUOUS unless each
-//!   document offered its 4,096 entries (all fresh in this walk), REJECT when
-//!   the median less the two runs' difference is ≥ 31 ns, else PASS. Its planted
+//!   VOID when the two runs differ by more than `WEIGHT_AA_SPREAD_MAX`, VACUOUS
+//!   unless each document offered its `WEIGHT_STRINGS` entries (all fresh in
+//!   this walk), REJECT when the median less the two runs' difference is at
+//!   least `WEIGHT_REJECT_AT_NS`, else PASS; the line prints each bar. Its planted
 //!   red: under `inf_canary_walk_entry_unweighed` an entry weighs nothing, and
 //!   the row reads ≥ 5 × its ns a charge.
 //!
@@ -192,7 +193,7 @@ fn sweep_turn(label: &str, budget: BackfillBudget, ends: u32) -> f64 {
 fn turn_rows() {
     let ended = sweep_turn("turn_one_store_64_end", TURN_BUDGET, 64);
     let synced = sweep_turn("turn_one_store_64_sync", TURN_SYNC, 0);
-    println!("row=turn_64_walks_one_tick ns_over_sync={:.1} bound_ns=25000..45000", ended - synced);
+    println!("row=turn_64_walks_one_tick ns_over_sync={:.1}", ended - synced);
 }
 
 /// Rounds of a tick row (ADR-0223 D16), each of `INF_TICKS_PER_ROUND` ticks.
@@ -454,7 +455,9 @@ fn tick_rows() {
     let verdict = tick_claim(verdict, ticks);
     println!(
         "row=tick_queue ticks={ticks} ns_over_none={over:.1} spread_ns={:.1} \
-         control_ns_over_none={control:.1} reject_over={TICK_QUEUE_REJECT_NS} {verdict}",
+         spread_max={TICK_AA_SPREAD_MAX} resolution_ns={resolution:.4} \
+         resolution_max={TICK_RESOLUTION_NS_MAX} control_ns_over_none={control:.1} \
+         reject_over={TICK_QUEUE_REJECT_NS} {verdict}",
         (aa.0 - aa.1).abs(),
     );
     // A timing covers a batch: its resolution is the clock's step over the
@@ -465,7 +468,8 @@ fn tick_rows() {
     let verdict = tick_claim(verdict, ticks);
     println!(
         "row=tick_ends ticks={ticks} ns_per_tick={end:.1} repeat_ns_per_tick={end_again:.1} \
-         resolution_ns={ends_resolution:.4} reject_over={TICK_ENDS_REJECT_NS} {verdict}"
+         spread_max={TICK_AA_SPREAD_MAX} resolution_ns={ends_resolution:.4} \
+         resolution_max={TICK_RESOLUTION_NS_MAX} reject_over={TICK_ENDS_REJECT_NS} {verdict}"
     );
 }
 
@@ -580,6 +584,8 @@ fn sweep_walk_charges(
 /// F9's bar on A1's weight, ns a charge, and its A/A's spread budget.
 const WEIGHT_REJECT_AT_NS: f64 = 31.0;
 const WEIGHT_AA_SPREAD_MAX: f64 = 0.05;
+/// The weight row's strings a document, each a fresh entry its walk offers.
+const WEIGHT_STRINGS: u64 = 4_096;
 /// D15's skip: counted a document at 4 × 1 KiB, 64 × 1 KiB and 64 × 2 KiB.
 const WALK_SKIP_WANT: [u64; 3] = [0, 0, 63];
 
@@ -589,7 +595,7 @@ fn weight_verdict(utf8: f64, repeat: f64, inserted_per_doc: u64) -> &'static str
     if spread > WEIGHT_AA_SPREAD_MAX * utf8.min(repeat) {
         return "VOID";
     }
-    if inserted_per_doc != 4_096 {
+    if inserted_per_doc != WEIGHT_STRINGS {
         return "VACUOUS";
     }
     if utf8 - spread >= WEIGHT_REJECT_AT_NS { "REJECT" } else { "PASS" }
@@ -604,7 +610,8 @@ fn walk_rows() {
     let want = WALK_SKIP_WANT.map(|count| count.to_string()).join("/");
     println!("row=walk_skip counted={four}/{small}/{large} want={want} {}", verdict(live));
     let prefix = "p".repeat(234);
-    let strings: Vec<String> = (0..4_096).map(|n| format!(r#""{prefix}{n:016}""#)).collect();
+    let strings: Vec<String> =
+        (0..WEIGHT_STRINGS).map(|n| format!(r#""{prefix}{n:016}""#)).collect();
     let utf8_doc = format!(r#"{{"s":[{}]}}"#, strings.join(","));
     let utf8_row = |label| sweep_walk_charges(label, &utf8_doc, "$.s[*]", IndexKeyType::Utf8, 16);
     let (utf8, inserted) = utf8_row("walk_utf8_250");
@@ -619,8 +626,8 @@ fn walk_rows() {
     let verdict = weight_verdict(utf8, repeat, inserted);
     println!(
         "row=walk_weight utf8_ns_per_charge={utf8:.2} repeat_ns_per_charge={repeat:.2} \
-         inserted_per_doc={inserted} s05_ns_per_charge={control:.2} \
-         reject_at={WEIGHT_REJECT_AT_NS} {verdict}"
+         inserted_per_doc={inserted} want={WEIGHT_STRINGS} s05_ns_per_charge={control:.2} \
+         spread_max={WEIGHT_AA_SPREAD_MAX} reject_at={WEIGHT_REJECT_AT_NS} {verdict}"
     );
 }
 
@@ -685,7 +692,7 @@ fn main() {
         );
     }
     let indexed = sweep_set("json_set_one_index_10m", &mut ks, ns, true, SET_SHAPE).ns_op;
-    println!("row=maintenance_pair_at_10m ns_per_pair={:.1} budget=600", indexed - zero);
+    println!("row=maintenance_pair_at_10m ns_per_pair={:.1}", indexed - zero);
 
     // Prune A/B: four indexes on paths disjoint from `$.other`.
     let mut ks4 = Keyspace::new(StoreConfig::default());
