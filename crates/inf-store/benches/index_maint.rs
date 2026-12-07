@@ -58,7 +58,8 @@
 //!   reads 64 jobs over 1 (none queued), the 2-job row its control: `VOID`
 //!   when an A/A differs by more than `TICK_AA_SPREAD_MAX`, the estimator
 //!   resolves coarser than `TICK_RESOLUTION_NS_MAX` or the control's
-//!   difference passes `TICK_AA_SPREAD_MAX` of the 1-job tick, `REJECT` when the difference less the A/A's
+//!   difference passes `TICK_AA_SPREAD_MAX` of the 1-job tick, `REJECT`
+//!   when the difference less the A/A's
 //!   is over `TICK_QUEUE_REJECT_NS`, else `PASS`. `row=tick_ends`: the same at
 //!   `TICK_ENDS_REJECT_NS` a tick, with no control. Both read `VACUOUS` unless
 //!   `row=tick_picks` is `LIVE`: the picks are one a slice, the ticks of the
