@@ -66,17 +66,24 @@
 #     `--preflight` runs once a lane before any node builds. The row runs
 #     `inf-bench <instrument> --base <plain> --candidate <planted>
 #     <flags…>` and is caught when that exits 1 with a line beginning
-#     `<token>:`. The plain node is the run's own control, its same-binary
-#     boots within the row's control (the instrument's exit 1 needs them),
-#     so no plain leg runs apart, and none runs under
-#     INF_CANARY_CONTROLS_ONLY: the row is named there and not run. The
-#     flags are a plant's, as its instrument reads one (binary_flags_ok): an
-#     `idle-resident` row without `--plant-bytes-cell`, or with
-#     `--budget-bytes-cell`, is a scope error; a `fork-cost` plant is its
-#     liveness clause's, judged before any load leg, so no spread decides its
-#     catch. Another instrument is a scope error. Exit 0 is NOT CAUGHT;
-#     any exit but 1 with the token, or 2 withheld (below), is red for
-#     another reason.
+#     `<token>:`. An `idle-resident` row's plain node is the run's own
+#     control, its same-binary boots within the row's control (the
+#     instrument's exit 1 needs them), so no plain leg runs apart. A
+#     `fork-cost` row's plant is its liveness clause's, read before any
+#     load leg, so its control runs apart and first: the node built with
+#     the row's features and no cfg (once a lane a feature set, into
+#     `canary-plain-<features>`) read by the row's own command must exit 0
+#     with a line beginning `FORK-COST-LIVE:`, else the row is red and its
+#     plant not built; a row whose control is not LIVE catches nothing.
+#     None runs under INF_CANARY_CONTROLS_ONLY: the row is named there and
+#     not run. The flags are a plant's, as its instrument reads one
+#     (binary_flags_ok): an `idle-resident` row without
+#     `--plant-bytes-cell`, or with `--budget-bytes-cell`, is a scope
+#     error; a `fork-cost` row without `bench-fixture` among its features,
+#     without `--liveness-only`, or with `--control-command` is one too.
+#     Another instrument is a scope error. Exit 0 is NOT CAUGHT; any exit
+#     but 1 with the token, or 2 withheld (below), is red for another
+#     reason.
 # Every row of the other kinds runs its plain control first, and the
 # control's own output must not carry the row's substring or witness: a line every run prints —
 # a summary, a header, a report — carries it on any red as well, so a
@@ -1312,9 +1319,9 @@ ordered_rows=(
   "inf_canary_begin_wipes_open crate-test inf-store test:index_prospect a_begin_inside_an_open_bracket_is_refused_and_the_open_one_commits answers NoBracket"
   # The bench build's command table holds one fixture row, which `inf-bench fork-cost`'s
   # liveness leg sends from the wire (ADR-0143 A1.5). Planted, that table is empty again: no
-  # command reaches the table lane, and the instrument reads the candidate VACUOUS before any
-  # load leg. Its short counts bound a run that would not catch.
-  "inf_canary_bench_fixture_dropped binary fork-cost/bench-fixture FORK-COST-VACUOUS --unsafe-env --cells 2 --replicates 1 --duration-s 1 --warmup-s 0"
+  # command reaches the table lane, and the liveness leg reads the candidate VACUOUS; its
+  # control, the same build unplanted, reads LIVE.
+  "inf_canary_bench_fixture_dropped binary fork-cost/bench-fixture FORK-COST-VACUOUS --liveness-only --unsafe-env --cells 2"
   # ADR-0148 D4: every payload of the reservation is reserved fallibly.
   # Planted, the receipts are made by an infallible `collect`, and the child
   # whose receipts' allocation is refused dies by SIGABRT.
@@ -2615,18 +2622,32 @@ crate_package_ok() {
   [[ "$1" =~ ^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*)?$ ]]
 }
 
-# binary_flags_ok <instrument> <flag…>: a binary row's flags are a plant's.
-# An `idle-resident` row's name `--plant-bytes-cell` and never
+# binary_flags_ok <instrument[/features]> <flag…>: a binary row's flags are a
+# plant's. An `idle-resident` row's name `--plant-bytes-cell` and never
 # `--budget-bytes-cell`: a plant's bytes separate it from the plain node's
 # same-binary boots, so a caught row has its control green by construction; a
 # budget names no such separation. A `fork-cost` row's plant is a vacuity
-# plant, read on the candidate before any load leg: any flags. Another
-# instrument is no binary row's.
+# plant, read by the liveness leg alone: its features carry `bench-fixture`,
+# the row its control's node must hold, its flags `--liveness-only`, and
+# never `--control-command`, which would send a command the fixture's
+# plant does not touch. Another instrument is no binary row's.
 binary_flags_ok() {
-  local flag plant=0
-  case "$1" in
+  local flag plant=0 features=""
+  case "$1" in */*) features=${1#*/} ;; esac
+  case "${1%%/*}" in
     idle-resident) ;;
-    fork-cost) return 0 ;;
+    fork-cost)
+      case ",$features," in *,bench-fixture,*) ;; *) return 1 ;; esac
+      shift
+      for flag in "$@"; do
+        case "$flag" in
+          --liveness-only) plant=1 ;;
+          --control-command) return 1 ;;
+        esac
+      done
+      [ "$plant" -eq 1 ]
+      return
+      ;;
     *) return 1 ;;
   esac
   shift
@@ -2719,7 +2740,7 @@ row_ok() {
     loom) [ "${#parts[@]}" -eq 5 ] ;;
     binary)
       [ "${#parts[@]}" -ge 5 ] && [[ "${parts[2]}" =~ $binary_instrument ]] \
-        && [[ "${parts[3]}" =~ $binary_word ]] && binary_flags_ok "${parts[2]%%/*}" "${parts[@]:4}"
+        && [[ "${parts[3]}" =~ $binary_word ]] && binary_flags_ok "${parts[2]}" "${parts[@]:4}"
       ;;
     *) [ "${#parts[@]}" -ge 3 ] ;;
   esac
@@ -3541,6 +3562,10 @@ plain_node=$sim_target/canary-plain/release/infinityd
 # `preflight-<index>.log`.
 preflight_names=()
 preflight_state=()
+# A fork-cost row's control node, built once a lane a feature set: its
+# features, and `ok` or `red` once built.
+control_features=()
+control_state=()
 
 # binary_preflights: before the first row, `inf-bench` built once (when no
 # stub is named) and each binary row's instrument preflighted once, so a
@@ -3595,9 +3620,52 @@ token_line() {
     END { exit !found }'
 }
 
+# binary_control <label> <features> [flags…]: a fork-cost row's control, zero
+# when the node built with the features and no cfg reads LIVE under the row's
+# own command; else the row is red, named, and fail set.
+binary_control() {
+  local label=$1 features=$2 dir j index=-1 status line
+  shift 2
+  dir=canary-plain-${features//,/-}
+  for j in ${control_features[@]+"${!control_features[@]}"}; do
+    if [ "${control_features[$j]}" = "$features" ]; then index=$j; break; fi
+  done
+  if [ "$index" -lt 0 ]; then
+    index=${#control_features[@]}
+    control_features+=("$features")
+    control_state+=(ok)
+    echo "== binary rows: building infinityd with $features, no cfg, into $TARGET_ROOT/$dir"
+    build_bounded "the control infinityd" env RUSTFLAGS= "$CARGO" build --release -p infinityd \
+      --features "$features" --target-dir "$TARGET_ROOT/$dir" || control_state[index]=red
+  fi
+  if [ "${control_state[$index]}" != ok ]; then
+    echo "== canary $label: the control infinityd build"
+    echo "   red for another reason (the control build failed; its output is above)"
+    fail=1
+    return 1
+  fi
+  echo "== canary $label: its control, the node with $features and no cfg, must read LIVE"
+  run_deadline "$row_deadline_s" "$row_deadline_from" "$log" "$bench" fork-cost \
+    --base "$plain_node" --candidate "$sim_target/$dir/release/infinityd" "$@"
+  status=$run_status
+  if [ "$run_late" -eq 1 ]; then
+    hung_red plain "$run_late_s" "$run_late_whose" "$log"
+    return 1
+  fi
+  if [ "$status" -eq 0 ] && line=$(token_line FORK-COST-LIVE "$log"); then
+    echo "   control live: $line"
+    return 0
+  fi
+  echo "   red: the control did not read LIVE (exit $status), so a VACUOUS plant proves nothing:"
+  red_excerpt "$log"
+  fail=1
+  return 1
+}
+
 # binary_row <label> <cfg> <instrument[/features]> <token> [flags…]: the
 # instrument's run under the row's deadline (row_deadline_s), its node builds
-# unbounded; the planted node built with the features.
+# unbounded; the planted node built with the features, after a fork-cost
+# row's control (binary_control) read LIVE.
 binary_row() {
   local label=$1 cfg=$2 name=${3%%/*} token=$4 index=-1 j state status reason line built_at ran_at
   local -a flags features
@@ -3654,6 +3722,9 @@ binary_row() {
     echo "== canary $label: the plain infinityd build"
     echo "   red for another reason (the plain build failed; its output is above)"
     fail=1
+    return
+  fi
+  if [ "$name" = fork-cost ] && ! binary_control "$label" "${3#*/}" "${flags[@]}"; then
     return
   fi
   echo "== canary $label: building infinityd with --cfg $cfg into $TARGET_ROOT/canary-$cfg"

@@ -4845,12 +4845,14 @@ bin_root=$(pwd -P)/target
 bin_flags='--plant-bytes-cell 3145728 --control-bytes-cell 262144 --plant-row fixture_row'
 bin_caught='echo "boot 1/6 base: 25165824 B a cell"; echo "control: spreads 4096 (base), 8192 (candidate), within 262144 (bytes a cell)"; echo "T-OVER: reading 3200000 B a cell"; exit 1'
 # binary_fixture <name> [<instrument> <features> <flags>]: idle-resident, none and
-# bin_flags by default; the stub cargo admits the planted build with the features alone.
+# bin_flags by default; the stub cargo admits the planted build with the features, and
+# the control's (fork-cost's) with them and no cfg; the stub bench runs that control.
 binary_fixture() {
     local name=$1 instrument=${2:-idle-resident} features=${3:-} flags=${4:-$bin_flags} dir
-    local planted=""
+    local planted="" control=""
     [ -n "$name" ] && [ -n "$work" ] || { echo "binary_fixture: empty name or work dir" >&2; exit 2; }
     [ -z "$features" ] || planted=" --features $features"
+    [ -z "$features" ] || control="canary-plain-${features//,/-}"
     dir="$work/$name"
     mkdir -p "$dir/target/canary-plain/release"
     echo "inf_canary_fixture binary $instrument${features:+/$features} T-OVER $flags" >"$dir/rows"
@@ -4859,10 +4861,16 @@ binary_fixture() {
     printf '%s\n' "cp \"$dir/bench\" \"$dir/target/canary-plain/release/inf-bench\"; exit 0" >"$dir/on-bench"
     printf '%s\n' 'exit 0' >"$dir/on-plain"
     printf '%s\n' 'exit 0' >"$dir/on-planted"
+    printf '%s\n' 'exit 0' >"$dir/on-control-build"
+    printf '%s\n' 'echo "FORK-COST-LIVE: one BENCH_FIXTURE raised it by 1"; exit 0' >"$dir/on-control"
     {
         echo '#!/usr/bin/env bash'
         echo "here='$dir'"
         echo 'case "$*" in'
+        if [ -n "$control" ]; then
+            echo "  \"$instrument --base $dir/target/canary-plain/release/infinityd --candidate $dir/target/$control/release/infinityd $flags\")"
+            echo '    echo "bench control" >>"$here/calls"; . "$here/on-control" ;;'
+        fi
         echo "  \"$instrument --preflight\") echo \"bench preflight\" >>\"\$here/calls\"; . \"\$here/on-preflight\" ;;"
         echo "  \"$instrument --base $dir/target/canary-plain/release/infinityd --candidate $dir/target/canary-inf_canary_\"*\"/release/infinityd $flags\")"
         echo '    echo "bench run" >>"$here/calls"; . "$here/on-run" ;;'
@@ -4883,6 +4891,10 @@ binary_fixture() {
         echo '    echo "cargo inf-bench" >>"$here/calls"; . "$here/on-bench" ;;'
         echo "  \"|build --release -p infinityd --target-dir $bin_root/canary-plain\")"
         echo '    echo "cargo plain" >>"$here/calls"; . "$here/on-plain" ;;'
+        if [ -n "$control" ]; then
+            echo "  \"|build --release -p infinityd$planted --target-dir $bin_root/$control\")"
+            echo '    echo "cargo control" >>"$here/calls"; . "$here/on-control-build" ;;'
+        fi
         echo '  "--cfg inf_canary_"*)'
         echo '    cfg=${RUSTFLAGS#--cfg }'
         echo "    [ \"\$*\" = \"build --release -p infinityd$planted --target-dir $bin_root/canary-\$cfg\" ] \\"
@@ -4905,10 +4917,23 @@ expect green "canaries: a binary row's builds ignore CARGO_ENCODED_RUSTFLAGS, wh
 expect red "canaries: the node stub cargo refuses CARGO_ENCODED_RUSTFLAGS" env CARGO_ENCODED_RUSTFLAGS="--cfg=x" RUSTFLAGS= "$dir/cargo" build --release -p infinityd --target-dir "$bin_root/canary-plain"
 expect red "canaries: the node stub cargo refuses a node build without RUSTFLAGS" env -u RUSTFLAGS "$dir/cargo" build --release -p infinityd --target-dir "$bin_root/canary-plain"
 expect red "canaries: the node stub cargo refuses a node build with a feature" env RUSTFLAGS= "$dir/cargo" build --release -p infinityd --features uring --target-dir "$bin_root/canary-plain"
-dir=$(binary_fixture binary-featured fork-cost bench-fixture --unsafe-env)
-expect green "canaries: a binary row's features reach the planted node alone, its instrument named bare" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
-expect green "canaries: the featured row's builds and runs in order" test "$(cat "$dir/calls")" = "$(printf '%s\n' 'bench preflight' 'cargo plain' 'cargo planted inf_canary_fixture' 'bench run')"
+dir=$(binary_fixture binary-featured fork-cost bench-fixture "--liveness-only --unsafe-env")
+expect green "canaries: a binary row's features reach its planted and control nodes, its instrument named bare" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+cp "$work/log" "$dir/run.log"
+expect green "canaries: a fork-cost row's control reads LIVE before its plant" grep -q "control live: FORK-COST-LIVE: one BENCH_FIXTURE" "$dir/run.log"
+expect green "canaries: the featured row's builds and runs in order, the control first" test "$(cat "$dir/calls")" = "$(printf '%s\n' 'bench preflight' 'cargo plain' 'cargo control' 'bench control' 'cargo planted inf_canary_fixture' 'bench run')"
 expect red "canaries: the featured row's stub refuses a planted build without its features" env RUSTFLAGS="--cfg inf_canary_fixture" "$dir/cargo" build --release -p infinityd --target-dir "$bin_root/canary-inf_canary_fixture"
+# A control that is not LIVE catches nothing, whatever the plant reads: the row is red
+# and its plant is never built.
+for control in 'echo "FORK-COST-VACUOUS: no command reached the table lane"; exit 1' 'echo "FORK-COST-LIVE: x"; exit 2' 'echo "liveness: LIVE"; exit 0'; do
+    dir=$(binary_fixture binary-control-dead fork-cost bench-fixture "--liveness-only --unsafe-env")
+    printf '%s\n' "$control" >"$dir/on-control"
+    expect_red_because "canaries: a fork-cost row whose control reads '$control' is red" "red: the control did not read LIVE" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+    expect red "canaries: no plant builds behind a control that is not LIVE" grep -q "cargo planted" "$dir/calls"
+done
+dir=$(binary_fixture binary-control-unbuilt fork-cost bench-fixture "--liveness-only --unsafe-env")
+printf '%s\n' 'echo "error: could not compile infinityd"; exit 101' >"$dir/on-control-build"
+expect_red_because "canaries: a fork-cost row whose control build fails is red" "red for another reason (the control build failed" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 dir=$(binary_fixture binary-toothless)
 printf '%s\n' 'echo "T-WITHIN: reading 0 B a cell"; exit 0' >"$dir/on-run"
 expect_red_because "canaries: a binary row read within is NOT CAUGHT" "NOT CAUGHT: the instrument read the planted node within" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
@@ -4964,7 +4989,7 @@ dir=$(binary_fixture binary-planted-build-red)
 printf '%s\n' 'echo "error: could not compile infinityd"; exit 101' >"$dir/on-planted"
 expect_red_because "canaries: a binary row whose planted node build fails is red" "red for another reason (the planted build failed" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 expect red "canaries: no instrument runs without a planted node" grep -q "bench run" "$dir/calls"
-for row in "fork-cost/ T-OVER --unsafe-env" "fork-cost/bench-fixture, T-OVER --unsafe-env" "blob-set T-OVER --unsafe-env" "idle-resident" "idle-resident --plant-bytes-cell 3145728 --control-bytes-cell 262144" "idle-resident T-OVER --budget-bytes-cell 1 --control-bytes-cell 262144" "idle-resident T-OVER --control-bytes-cell 262144 --plant-row fixture_row" "idle-resident T-OVER --plant-bytes-cell 3145728 --budget-bytes-cell 1"; do
+for row in "fork-cost/ T-OVER --unsafe-env" "fork-cost/bench-fixture, T-OVER --unsafe-env" "fork-cost T-OVER --liveness-only" "fork-cost/uring T-OVER --liveness-only" "fork-cost/bench-fixture T-OVER --unsafe-env" "fork-cost/bench-fixture T-OVER --liveness-only --control-command PING" "blob-set T-OVER --unsafe-env" "idle-resident" "idle-resident --plant-bytes-cell 3145728 --control-bytes-cell 262144" "idle-resident T-OVER --budget-bytes-cell 1 --control-bytes-cell 262144" "idle-resident T-OVER --control-bytes-cell 262144 --plant-row fixture_row" "idle-resident T-OVER --plant-bytes-cell 3145728 --budget-bytes-cell 1"; do
     echo "inf_canary_fixture binary $row" >"$dir/rows"
         expect_red_because "canaries: a binary row '$row' is malformed" "malformed row: inf_canary_fixture binary $row" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 done
