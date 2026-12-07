@@ -64,11 +64,26 @@
 //!   reads no throughput and so needs no placement: the canaries' control
 //!   and plant. The base and the plain candidate hold no row and are not
 //!   read.
+//! - **Placement of the connections.** The cells share the port through a
+//!   `SO_REUSEPORT` group, and the kernel hands each connection to a cell by
+//!   a hash of its addresses and ports, drawn anew at every boot. On the
+//!   pipelined row, whose commands cross cells, the cell holding more
+//!   connections caps the node, so the draw would read as the build. Every
+//!   leg therefore balances its connections before its warm-up, untimed:
+//!   each asks `INFO server` for its `cell:`, and one whose cell already
+//!   holds its share (the row's connections over the cells, the remainder
+//!   one a cell from cell 0) is closed and made again, a bounded number of
+//!   times; a leg that cannot balance fails. Each leg line prints its split,
+//!   and a leg whose cells hold other than its row's connections, or on
+//!   which any cell holds other than its share, is `VOID`.
+//!   `--no-balance` keeps each connection where the kernel puts it: the
+//!   placement's planted red, under which a skewed leg reads `VOID`.
 //! - **Both sides of the load.** The generator's own CPU over each leg
-//!   (`utime + stime` of this process from `/proc`, warm-up included, the
-//!   fill not, in cores) is printed beside its throughput; a leg whose
-//!   generator used more than half of the CPUs of its mask is not server
-//!   capacity and voids the run.
+//!   (`utime + stime` of this process from `/proc`, in cores, read from the
+//!   end of the placement to the end of the window: the warm-up included,
+//!   the fill and the placement not) is printed beside its throughput; a leg
+//!   whose generator used more than half of the CPUs of its mask is not
+//!   server capacity and voids the run.
 //! - **Traceability.** The session lines name each build by path and by the
 //!   sha256 of its bytes: the plain and fixture builds of one tree print the
 //!   same `--version`.
@@ -76,20 +91,23 @@
 //! The first check that fails decides, in the order: the host (Linux, for
 //! `/proc`), the arguments (the placement among them), the environment
 //! (`env-check`, unless `--unsafe-env`, under which every verdict line says
-//! "not citable"), the liveness, every leg run without an error reply, the
-//! generator, the count floor, the spreads, then the readings. A reading
-//! ends in two lines, `fork`'s and `shipped`'s, each `FORK-COST-PASS:` or
-//! `FORK-COST-REJECT:`: exit 1 when either rejects, else 0. Any other end is
-//! one line: `FORK-COST-LIVE:` (exit 0, `--liveness-only`),
-//! `FORK-COST-VACUOUS:` (exit 1), or `FORK-COST-VOID:`, `NO VERDICT:` or
-//! `WITHHELD:` (exit 2). Those three codes are its only ones.
+//! "not citable"), the liveness, every leg run without an error reply, every
+//! leg's split, the generator, the count floor, the spreads, then the
+//! readings. A reading ends in two lines, `fork`'s and `shipped`'s, each
+//! `FORK-COST-PASS:` or `FORK-COST-REJECT:`: exit 1 when either rejects,
+//! else 0. Any other end is one line: `FORK-COST-LIVE:` (exit 0,
+//! `--liveness-only`), `FORK-COST-VACUOUS:` (exit 1), or `FORK-COST-VOID:`,
+//! `NO VERDICT:` or `WITHHELD:` (exit 2). Those three codes are its only
+//! ones.
 
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use crate::blobset::GENERATOR_CPU_BAR_PERCENT;
 use crate::cli::Flags;
 use crate::gaterun::{CLOCK_TICKS_PER_S, env_gate, read_proc, scrape_cells, spawn_infinityd};
-use crate::load::{LoadSpec, run_checked};
+use crate::load::split::{CellSplit, Placement, Split};
+use crate::load::{LoadSpec, run_checked, split_line};
 use crate::resp::{connect, request};
 
 /// The verdict lines' token: `FORK-COST-PASS:`, `FORK-COST-VACUOUS:`.
@@ -113,6 +131,9 @@ const QUOTE_BYTES_MAX: usize = 120;
 /// `infinityd`'s own default, passed explicitly: the placement checked is
 /// the one the node boots.
 const PIN_STRIDE_DEFAULT: usize = 2;
+/// The claim placement's cell count: cells on 4 and 6 leave the generator
+/// 0–3 and 8–23 on the dev box, where a third cell lands on 8, inside it.
+const CELLS_DEFAULT: u16 = 2;
 /// The fill's shape, `gate-run`'s RSS fill's, and its bound.
 const FILL_CONNECTIONS: usize = 32;
 const FILL_PIPELINE: usize = 64;
@@ -121,11 +142,12 @@ const FILL_BOUND: Duration = Duration::from_secs(120);
 const NOT_CITABLE: &str = "not citable (env-check failed, --unsafe-env)";
 
 const FLAGS: (&[&str], &[&str]) = (
-    &["allow-dirty", "unsafe-env", "liveness-only"],
+    &["allow-dirty", "unsafe-env", "liveness-only", "no-balance"],
     &[
         "allow-dirty",
         "unsafe-env",
         "liveness-only",
+        "no-balance",
         "base",
         "candidate",
         "plain",
@@ -239,12 +261,13 @@ struct Options {
     control: Vec<Vec<u8>>,
 }
 
-/// The base, the plain candidate and the cells' CPUs, apart from the
-/// generator's.
+/// The base, the plain candidate, the cells' CPUs, apart from the
+/// generator's, and how each leg places its connections over the cells.
 struct LoadArms {
     base: String,
     plain: String,
     cell_cpus: Vec<usize>,
+    split: CellSplit,
 }
 
 impl Options {
@@ -281,17 +304,42 @@ impl Options {
     }
 }
 
+/// Where a leg runs: its place in the run's order, from 0, its replicate, its
+/// row and its arm. An arm runs twice a row a replicate, so the place alone
+/// tells those two legs apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LegAt {
+    index: usize,
+    replicate: usize,
+    row: usize,
+    arm: Arm,
+}
+
+impl LegAt {
+    /// The leg's name on its line and in a verdict: `leg 7 r0 unpipelined
+    /// fixture`.
+    fn name(self) -> String {
+        format!(
+            "leg {} r{} {} {}",
+            self.index,
+            self.replicate,
+            ROWS[self.row].name,
+            self.arm.name()
+        )
+    }
+}
+
 /// One load leg's reading.
 #[derive(Clone, Debug, PartialEq)]
 struct Leg {
-    row: usize,
-    arm: Arm,
-    replicate: usize,
+    at: LegAt,
     replies: u64,
     replies_per_s: f64,
     nil_replies: u64,
     generator_cores: f64,
     generator_cpus: usize,
+    /// The leg's connections each cell held.
+    split: Split,
 }
 
 impl Leg {
@@ -425,7 +473,7 @@ fn preflight() -> Result<(), String> {
 
 fn parse(flags: &Flags, generator: &[usize], siblings: Siblings<'_>) -> Result<Options, String> {
     let candidate = executable(flags, "candidate")?;
-    let cells = flags.u16_or("cells", 4)?;
+    let cells = flags.u16_or("cells", CELLS_DEFAULT)?;
     let replicates = flags.usize_or("replicates", 5)?;
     if cells == 0 || replicates == 0 {
         return Err("--cells and --replicates are at least 1".into());
@@ -461,15 +509,27 @@ fn parse(flags: &Flags, generator: &[usize], siblings: Siblings<'_>) -> Result<O
         None => None,
     };
     let load = if flags.bool("liveness-only") {
+        if flags.bool("no-balance") {
+            return Err("--no-balance places load legs; --liveness-only runs none".into());
+        }
         None
     } else {
         Some(LoadArms {
             base: executable(flags, "base")?,
             plain: executable(flags, "plain")?,
             cell_cpus: placement(pin, cells, generator, siblings)?,
+            split: cell_split(flags, cells)?,
         })
     };
     Ok(Options { candidate, load, cells, pin, replicates, window, warmup, control })
+}
+
+/// Each leg balances its connections over the cells, unless `--no-balance`
+/// keeps the kernel's draw (the placement's planted red).
+fn cell_split(flags: &Flags, cells: u16) -> Result<CellSplit, String> {
+    let cells = NonZeroUsize::new(usize::from(cells)).ok_or("--cells is at least 1")?;
+    let placement = if flags.bool("no-balance") { Placement::Observe } else { Placement::Balance };
+    Ok(CellSplit { cells, placement })
 }
 
 /// A path that is a file with an execute bit.
@@ -610,7 +670,7 @@ fn session_lines(
         generator.len(),
         if env_ok { "passed" } else { "FAILED (--unsafe-env): not citable" }
     ));
-    if options.load.is_some() {
+    if let Some(load) = &options.load {
         let windows: Vec<String> = ROWS
             .iter()
             .map(|row| format!("{} {} s", row.name, options.window(row).as_secs()))
@@ -623,8 +683,23 @@ fn session_lines(
             options.warmup.as_secs(),
             windows.join(", ")
         ));
+        lines.push(placement_line(load.split.placement).into());
     }
     Ok(lines)
+}
+
+/// The session's line on how each leg places its connections.
+fn placement_line(placement: Placement) -> &'static str {
+    match placement {
+        Placement::Balance => {
+            "fork-cost: each leg's connections balanced over the cells, untimed; a leg on which a \
+             cell holds other than its share is VOID"
+        }
+        Placement::Observe => {
+            "fork-cost: each leg's connections where the kernel puts them (--no-balance, the \
+             placement's planted red): a leg on which a cell holds other than its share is VOID"
+        }
+    }
 }
 
 /// The sha256 of a build's bytes, by `sha256sum`.
@@ -757,7 +832,8 @@ fn run_legs(options: &Options, load: &LoadArms, generator_cpus: usize) -> Result
     for replicate in 0..options.replicates {
         for row in 0..ROWS.len() {
             for arm in leg_order(replicate) {
-                let leg = run_leg(options, load, (row, arm, replicate), generator_cpus)?;
+                let at = LegAt { index: legs.len(), replicate, row, arm };
+                let leg = run_leg(options, load, at, generator_cpus)?;
                 println!("{}", leg_line(&leg));
                 legs.push(leg);
             }
@@ -769,41 +845,52 @@ fn run_legs(options: &Options, load: &LoadArms, generator_cpus: usize) -> Result
 fn run_leg(
     options: &Options,
     load: &LoadArms,
-    (row, arm, replicate): (usize, Arm, usize),
+    at: LegAt,
     generator_cpus: usize,
 ) -> Result<Leg, String> {
-    let shape = &ROWS[row];
-    let label = format!("{} {} r{replicate}", shape.name, arm.name());
+    let label = at.name();
     let extra = options.server_extra();
     let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
-    let server = spawn_infinityd(options.binary(load, arm), options.cells, &extra)
+    let server = spawn_infinityd(options.binary(load, at.arm), options.cells, &extra)
         .map_err(|why| format!("{label}: {why}"))?;
     fill(server.port).map_err(|why| format!("{label}: {why}"))?;
-    let spec = LoadSpec {
-        port: server.port,
-        conns: shape.connections,
-        pipeline: shape.pipeline,
-        duration: options.window(shape),
-        warmup: options.warmup,
-        ..LoadSpec::default()
-    };
+    let spec = leg_spec(options, load, at.row, server.port);
+    // Placed before the generator's CPU and clock are read: its bar covers
+    // the warm-up and the window, not the connects the placement made.
+    let connections = spec.connections().map_err(|why| format!("{label}: {why}"))?;
     let ticks_before = generator_cpu_ticks().map_err(|why| format!("{label}: {why}"))?;
     let started = Instant::now();
-    let report = run_checked(&spec).map_err(|why| format!("{label}: {why}"))?;
+    let report = connections.run_checked().map_err(|why| format!("{label}: {why}"))?;
     let elapsed_s = started.elapsed().as_secs_f64();
     let ticks_after = generator_cpu_ticks().map_err(|why| format!("{label}: {why}"))?;
     drop(server);
     let ticks = ticks_after.saturating_sub(ticks_before);
+    let split = report.split.ok_or_else(|| format!("{label}: the load read no split"))?;
     Ok(Leg {
-        row,
-        arm,
-        replicate,
+        at,
         replies: report.ops,
         replies_per_s: report.ops_per_sec,
         nil_replies: report.nils,
         generator_cores: ticks as f64 / CLOCK_TICKS_PER_S as f64 / elapsed_s.max(f64::EPSILON),
         generator_cpus,
+        split,
     })
+}
+
+/// One leg's load: its row's shape on the node at `port`, its connections
+/// placed over the cells as the run's arguments say. Pure, so the placement
+/// each leg asks for is tested without a node.
+fn leg_spec(options: &Options, load: &LoadArms, row: usize, port: u16) -> LoadSpec {
+    let shape = &ROWS[row];
+    LoadSpec {
+        port,
+        conns: shape.connections,
+        pipeline: shape.pipeline,
+        duration: options.window(shape),
+        warmup: options.warmup,
+        cell_split: Some(load.split),
+        ..LoadSpec::default()
+    }
 }
 
 /// Every key the rows' mix reads, `SET` once before the leg's warm-up.
@@ -830,15 +917,14 @@ fn fill(port: u16) -> Result<(), String> {
 
 fn leg_line(leg: &Leg) -> String {
     format!(
-        "leg r{} {} {}: {:.0} replies/s ({} replies, {} nil), generator {:.2} of {} CPUs",
-        leg.replicate,
-        ROWS[leg.row].name,
-        leg.arm.name(),
+        "{}: {:.0} replies/s ({} replies, {} nil), generator {:.2} of {} CPUs, split {}",
+        leg.at.name(),
         leg.replies_per_s,
         leg.replies,
         leg.nil_replies,
         leg.generator_cores,
-        leg.generator_cpus
+        leg.generator_cpus,
+        split_line(&leg.split)
     )
 }
 
@@ -935,7 +1021,7 @@ fn summarize(legs: &[Leg]) -> Vec<RowSummary> {
 fn arm_summary(legs: &[Leg], row: usize, arm: Arm) -> Option<ArmSummary> {
     let mut rates: Vec<f64> = legs
         .iter()
-        .filter(|leg| leg.row == row && leg.arm == arm)
+        .filter(|leg| leg.at.row == row && leg.at.arm == arm)
         .map(|leg| leg.replies_per_s)
         .collect();
     rates.sort_by(f64::total_cmp);
@@ -952,11 +1038,15 @@ fn arm_summary(legs: &[Leg], row: usize, arm: Arm) -> Option<ArmSummary> {
     Some(ArmSummary { legs: rates.len(), median, spread_percent: (most - least) * 100.0 / median })
 }
 
-/// The verdict on the legs, in the order: the generator, the count floor,
-/// the spreads, the readings. A row missing an arm is no reading.
+/// The verdict on the legs, in the order: the splits, the generator, the
+/// count floor, the spreads, the readings. A row missing an arm is no
+/// reading.
 fn judge(legs: &[Leg], summaries: &[RowSummary]) -> Outcome {
     if summaries.len() != ROWS.len() {
         return Outcome::NoVerdict("a row has no leg on one of its arms".into());
+    }
+    if let Some(void) = legs.iter().find_map(split_void) {
+        return void;
     }
     if let Some(leg) =
         legs.iter().find(|leg| leg.generator_share_percent() > GENERATOR_CPU_BAR_PERCENT)
@@ -964,7 +1054,7 @@ fn judge(legs: &[Leg], summaries: &[RowSummary]) -> Outcome {
         return Outcome::Void(format!(
             "{}: the generator used {:.2} of its {} CPUs ({:.0} %), over the {:.0} % bar: not \
              server capacity",
-            leg_label(leg),
+            leg.at.name(),
             leg.generator_cores,
             leg.generator_cpus,
             leg.generator_share_percent(),
@@ -975,7 +1065,7 @@ fn judge(legs: &[Leg], summaries: &[RowSummary]) -> Outcome {
         return Outcome::Void(format!(
             "{}: {} replies, under the count floor of {COUNT_FLOOR_REPLIES} (one reply would \
              be over the {RESOLUTION_PERCENT} % resolution)",
-            leg_label(leg),
+            leg.at.name(),
             leg.replies
         ));
     }
@@ -985,8 +1075,26 @@ fn judge(legs: &[Leg], summaries: &[RowSummary]) -> Outcome {
     Outcome::Read(COMPARISONS.iter().map(|&comparison| reading(summaries, comparison)).collect())
 }
 
-fn leg_label(leg: &Leg) -> String {
-    format!("row {} {} leg r{}", ROWS[leg.row].name, leg.arm.name(), leg.replicate)
+/// A leg's split against its row: the cells hold the row's connections, and
+/// each cell its share of them. A leg that ran fewer or more connections ran
+/// another load than its row's, however evenly the cells hold them.
+fn split_void(leg: &Leg) -> Option<Outcome> {
+    let (held, asked) = (leg.split.conns(), ROWS[leg.at.row].connections);
+    let why = if held == asked {
+        let uneven = leg.split.uneven()?;
+        format!(
+            "its connections split {} over the cells, {uneven}: the placement, not the build, \
+             decides a leg whose commands cross cells",
+            leg.split
+        )
+    } else {
+        format!(
+            "its cells hold {held} connections ({}), its row asks {asked}: the leg ran another \
+             load than its row's",
+            leg.split
+        )
+    };
+    Some(Outcome::Void(format!("{}: {why}", leg.at.name())))
 }
 
 fn spread_void(summary: &RowSummary) -> Option<Outcome> {

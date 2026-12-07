@@ -7,7 +7,8 @@
 
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
-use std::num::NonZeroU64;
+use std::net::TcpStream;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use crate::finehist::FineHistogram;
@@ -19,6 +20,11 @@ use crate::resp::{connect, encode_command, reply_len};
 #[cfg(test)]
 #[path = "load/refusals.rs"]
 mod refusals;
+
+#[path = "load/split.rs"]
+pub mod split;
+
+use split::{CellSplit, Placement, Split, connect_split};
 
 #[derive(Clone, Debug)]
 pub struct LoadSpec {
@@ -68,6 +74,12 @@ pub struct LoadSpec {
     /// and the achieved rate against the target is its disclosure.
     /// `None`, zero targets and fill mode select closed-loop pacing.
     pub target_ops_per_sec: Option<u64>,
+    /// Connections placed over the node's cells ([`split`]), made one at a
+    /// time before the clock starts, so the connect phase is untimed, and
+    /// reported as [`LoadReport::split`]. `None` (every gate-run row)
+    /// connects each connection on its own thread as the load starts,
+    /// wherever the kernel puts it.
+    pub cell_split: Option<CellSplit>,
 }
 
 /// The command fill mode sends per key.
@@ -121,6 +133,7 @@ impl Default for LoadSpec {
             pxat_ms: None,
             setup: Vec::new(),
             target_ops_per_sec: None,
+            cell_split: None,
         }
     }
 }
@@ -183,6 +196,8 @@ pub struct LoadReport {
     pub offered: u64,
     pub sent: u64,
     pub skipped_pipeline_full: u64,
+    /// The connections each cell held, under [`LoadSpec::cell_split`].
+    pub split: Option<Split>,
 }
 
 /// One in-flight request's instants: the schedule slot it was sent for
@@ -237,10 +252,14 @@ pub(crate) fn make_key(spec: &LoadSpec, index: u64) -> Vec<u8> {
 fn run_conn(
     spec: &LoadSpec,
     conn_index: usize,
+    placed: Option<TcpStream>,
     warmup_end: Instant,
     deadline: Instant,
 ) -> Result<ConnResult, String> {
-    let mut stream = connect(&spec.host, spec.port)?;
+    let mut stream = match placed {
+        Some(stream) => stream,
+        None => connect(&spec.host, spec.port)?,
+    };
     for command in &spec.setup {
         let argv: Vec<&[u8]> = command.iter().map(Vec::as_slice).collect();
         let reply = crate::resp::request(&mut stream, &argv)?;
@@ -511,31 +530,91 @@ impl LoadReport {
 
 /// Gate legs, including fills, cannot consume refused work (ADR-0137).
 pub(crate) fn run_checked(spec: &LoadSpec) -> Result<LoadReport, String> {
-    let report = run(spec)?;
-    report.require_no_errors()?;
-    Ok(report)
+    spec.connections()?.run_checked()
 }
 
 /// Runs the load and merges per-connection results.
 pub fn run(spec: &LoadSpec) -> Result<LoadReport, String> {
+    spec.connections()?.run()
+}
+
+/// A load's connections before its clock starts: under
+/// [`LoadSpec::cell_split`] every one made and placed over the cells, else
+/// none yet, each connecting on its own thread as the load starts. A caller
+/// that times the load from outside reads its clock after these, so the
+/// placement falls outside its window as it falls outside the report's.
+pub(crate) struct Connections<'a> {
+    spec: &'a LoadSpec,
+    /// One entry a connection: its placed stream, or `None` to connect.
+    streams: Vec<Option<TcpStream>>,
+    split: Option<Split>,
+}
+
+impl LoadSpec {
+    /// This load's connections, placed when it asks; see [`Connections`].
+    pub(crate) fn connections(&self) -> Result<Connections<'_>, String> {
+        let Some(cell_split) = self.cell_split else {
+            let streams = (0..self.conns).map(|_| None).collect();
+            return Ok(Connections { spec: self, streams, split: None });
+        };
+        let placed = connect_split(&self.host, self.port, self.conns, cell_split)
+            .map_err(|e| format!("placing the connections over the cells: {e}"))?;
+        let streams = placed.streams.into_iter().map(Some).collect();
+        Ok(Connections { spec: self, streams, split: Some(placed.split) })
+    }
+}
+
+impl Connections<'_> {
+    /// [`Connections::run`], refusing a load that met an error reply.
+    pub(crate) fn run_checked(self) -> Result<LoadReport, String> {
+        let report = self.run()?;
+        report.require_no_errors()?;
+        Ok(report)
+    }
+
+    /// Runs the load on these connections and merges per-connection results.
+    pub(crate) fn run(self) -> Result<LoadReport, String> {
+        let Connections { spec, streams, split } = self;
+        Ok(merge(spec, split, run_streams(spec, streams)?))
+    }
+}
+
+/// Every connection's thread, from one clock: the warm-up, then the window.
+fn run_streams(
+    spec: &LoadSpec,
+    streams: Vec<Option<TcpStream>>,
+) -> Result<(Duration, Vec<ConnResult>), String> {
     let started = Instant::now();
     let warmup = if spec.fill.is_some() { Duration::ZERO } else { spec.warmup };
     let warmup_end = started + warmup;
     let deadline = warmup_end + spec.duration;
     let results: Vec<Result<ConnResult, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..spec.conns)
-            .map(|i| scope.spawn(move || run_conn(spec, i, warmup_end, deadline)))
+        let handles: Vec<_> = streams
+            .into_iter()
+            .enumerate()
+            .map(|(i, stream)| scope.spawn(move || run_conn(spec, i, stream, warmup_end, deadline)))
             .collect();
         handles.into_iter().map(|h| h.join().expect("load conn thread")).collect()
     });
     let elapsed = started.elapsed().saturating_sub(warmup);
+    Ok((elapsed, results.into_iter().collect::<Result<_, _>>()?))
+}
 
-    let mut report =
-        LoadReport { mode: spec.mode(), elapsed_s: elapsed.as_secs_f64(), ..Default::default() };
+/// The connections' results as one report over the window's `elapsed`.
+fn merge(
+    spec: &LoadSpec,
+    split: Option<Split>,
+    (elapsed, conns): (Duration, Vec<ConnResult>),
+) -> LoadReport {
+    let mut report = LoadReport {
+        mode: spec.mode(),
+        elapsed_s: elapsed.as_secs_f64(),
+        split,
+        ..Default::default()
+    };
     let mut hist = FineHistogram::new();
     let mut error_hist = FineHistogram::new();
-    for result in results {
-        let conn = result?;
+    for conn in conns {
         report.ops += conn.ops;
         report.errors += conn.errors;
         report.warmup_errors += conn.warmup_errors;
@@ -577,7 +656,7 @@ pub fn run(spec: &LoadSpec) -> Result<LoadReport, String> {
     report.p9999_us = hist.percentile(99.99);
     report.max_us = hist.max();
     report.mean_us = hist.mean();
-    Ok(report)
+    report
 }
 
 pub fn render(report: &LoadReport) -> String {
@@ -620,35 +699,66 @@ pub fn render(report: &LoadReport) -> String {
     for sample in &report.error_samples {
         out.push_str(&format!("error_sample = {sample}\n"));
     }
+    if let Some(split) = &report.split {
+        out.push_str(&format!("split = {}\n", split_line(split)));
+    }
     out
 }
 
+/// A split and the rule's word on it: `32/32 even`, or `24/40 VOID: …`
+/// naming the first cell off its share.
+pub fn split_line(split: &Split) -> String {
+    match split.uneven() {
+        None => format!("{split} even"),
+        Some(uneven) => format!("{split} VOID: {uneven}"),
+    }
+}
+
+/// `--cells N` places the connections over the node's `N` cells, balanced;
+/// `--no-balance` with it keeps each where the kernel puts it.
+fn cell_split_flags(flags: &Flags) -> Result<Option<CellSplit>, String> {
+    let placement = if flags.bool("no-balance") { Placement::Observe } else { Placement::Balance };
+    let Some(cells) = flags.get("cells") else {
+        if placement == Placement::Observe {
+            return Err("--no-balance needs --cells".into());
+        }
+        return Ok(None);
+    };
+    let cells: usize = cells.parse().map_err(|e| format!("--cells: {e}"))?;
+    let cells = NonZeroUsize::new(cells).ok_or("--cells is at least 1")?;
+    Ok(Some(CellSplit { cells, placement }))
+}
+
+/// `inf-bench load`'s flags: the ones that take no value, then every one.
+const LOAD_FLAGS: (&[&str], &[&str]) = (
+    &["no-balance"],
+    &[
+        "host",
+        "port",
+        "conns",
+        "pipeline",
+        "duration",
+        "mix",
+        "keys",
+        "key-prefix",
+        "key-size",
+        "value-size",
+        "seed",
+        "fill",
+        "out",
+        // M2-S22: one space-separated command every connection sends
+        // (error-checked, untimed) before the load — e.g.
+        // `--setup "INF.NS USE soak_es"` for durable-namespace legs.
+        "setup",
+        "cells",
+        "no-balance",
+    ],
+);
+
 /// `inf-bench load` CLI.
 pub fn cmd_load(args: &[String]) -> Result<(), String> {
-    let flags = Flags::parse(
-        args,
-        &[],
-        &[
-            "host",
-            "port",
-            "conns",
-            "pipeline",
-            "duration",
-            "mix",
-            "keys",
-            "key-prefix",
-            "key-size",
-            "value-size",
-            "seed",
-            "fill",
-            "out",
-            // M2-S22: one space-separated command every connection sends
-            // (error-checked, untimed) before the load — e.g.
-            // `--setup "INF.NS USE soak_es"` for durable-namespace legs.
-            "setup",
-        ],
-    )?;
-    let mut spec = LoadSpec::default();
+    let flags = Flags::parse(args, LOAD_FLAGS.0, LOAD_FLAGS.1)?;
+    let mut spec = LoadSpec { cell_split: cell_split_flags(&flags)?, ..LoadSpec::default() };
     spec.host = flags.str_or("host", &spec.host);
     if let Some(v) = flags.get("port") {
         spec.port = v.parse().map_err(|e| format!("--port: {e}"))?;
@@ -764,7 +874,65 @@ mod tests {
             assert_eq!(report.ops, 0);
             assert_eq!(report.offered, 0);
             assert_eq!(report.mode, expected);
+            assert_eq!(report.split, None, "an unplaced leg reads no split");
+            assert!(!render(&report).contains("split"));
         }
+    }
+
+    /// Every row that does not ask is unplaced: each connection connects
+    /// on its own thread as the load starts.
+    #[test]
+    fn the_default_leg_places_nothing() {
+        assert_eq!(LoadSpec::default().cell_split, None);
+    }
+
+    /// A placed leg carries its split into the report and the rendered
+    /// lines: even when balanced, `VOID` and the cell off its share when
+    /// the kernel's skewed draw is only observed.
+    #[test]
+    fn a_placed_leg_reports_its_split() {
+        let skewed = |index: usize| usize::from(index.is_multiple_of(4));
+        for (placement, held, line) in [
+            (Placement::Balance, [4, 4], "split = 4/4 even"),
+            (
+                Placement::Observe,
+                [6, 2],
+                "split = 6/2 VOID: cell 0 holds 6 connections, its share is 4",
+            ),
+        ] {
+            let spec = LoadSpec {
+                port: split::scripted_node(2, skewed),
+                conns: 8,
+                duration: Duration::ZERO,
+                warmup: Duration::ZERO,
+                cell_split: Some(CellSplit { cells: NonZeroUsize::new(2).unwrap(), placement }),
+                ..Default::default()
+            };
+            let report = run(&spec).unwrap();
+            assert_eq!(report.split, Split::new(held.to_vec()));
+            assert!(
+                render(&report).lines().any(|rendered| rendered == line),
+                "{}",
+                render(&report)
+            );
+        }
+    }
+
+    #[test]
+    fn the_cell_flags_parse_to_a_placement() {
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            let flags = Flags::parse(&args, LOAD_FLAGS.0, LOAD_FLAGS.1).unwrap();
+            cell_split_flags(&flags)
+        };
+        let two = NonZeroUsize::new(2).unwrap();
+        assert_eq!(parse(&[]), Ok(None));
+        let balanced = CellSplit { cells: two, placement: Placement::Balance };
+        assert_eq!(parse(&["--cells", "2"]), Ok(Some(balanced)));
+        let observed = CellSplit { cells: two, placement: Placement::Observe };
+        assert_eq!(parse(&["--cells", "2", "--no-balance"]), Ok(Some(observed)));
+        assert!(parse(&["--no-balance"]).is_err(), "no cells to observe");
+        assert!(parse(&["--cells", "0"]).is_err());
     }
 
     /// The skip rule's arithmetic: a pipeline freed `now` skips every
