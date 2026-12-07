@@ -570,9 +570,10 @@ fn print_row(row: &str, seeded: &SeededRow, judged: &Judged, budget: f64) {
     let [base_count, candidate_count, again, plant_count] = seeded.counts;
     let (guard, store, suspects) = claim::split(candidate_count, base_count);
     println!(
-        "row={row}_figures base_ns={:.3} candidate_ns={:.3} plant_ns={:.3} spread_base_ns={:.3} \
-         spread_candidate_ns={:.3} spread_plant_ns={:.3} delta_ns={:.3} shift_ns={:.3} lower_ns={:.3} \
-         plant_shift_delta={:.2} plant_lower_ns={:.3} aa_ns={:.3},{:.3} count={:.2} budget={budget} \
+        "row={row}_figures base_ns={:.3} candidate_ns={:.3} plant_ns={:.3} \
+         spread_base_ns={:.3} spread_candidate_ns={:.3} spread_plant_ns={:.3} delta_ns={:.3} \
+         shift_ns={:.3} lower_ns={:.3} plant_shift_delta={:.2} plant_lower_ns={:.3} \
+         aa_ns={:.3},{:.3} count={:.2} budget={budget} \
          count_aa={:.3} plant_count={:.2} guard={guard:.2} store={store:.2} taken_out={:.2} \
          plant_calls={:.4}",
         claim::median_of(base),
@@ -749,7 +750,8 @@ fn main() {
         ["verdict", dir, runs @ ..] => verdict(dir, runs),
         ["sizing", runs @ ..] => sizing(runs),
         _ => refused(
-            "usage: [order claim|sizing | count <count-dir> | hot <count-dir> <leg> <nm> | link <nm> <hot> | verdict <count-dir> <run>… | sizing <run>…]",
+            "usage: [order claim|sizing | count <count-dir> | hot <count-dir> <leg> <nm> \
+             | link <nm> <hot> | verdict <count-dir> <run>… | sizing <run>…]",
         ),
     }
 }
