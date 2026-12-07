@@ -233,6 +233,19 @@ tier = "node"
 platform = "linux"
 test = "inf-server::node_e2e::ns_fail_stop::a_drop_stopped_after_its_origin_applied_is_gone_after_a_restart"
 expect = "namespace-gone-after-restart"
+# ADR-0189 D4 (`ns_fail_stop::an_origin_that_cannot_apply_its_drop_stops_the_node`): the
+# origin's own apply of a drop `META` holds is refused.
+#   drop-apply-fail-stop — the node exits EXIT_DURABLE_FAILSTOP before any
+#                         leg, the stderr line names the arm, and the boot
+#                         serves META's state: the namespace absent on
+#                         every cell
+[[row]]
+point = "ns_drop_apply_refused"
+tier = "node"
+platform = "linux"
+test = "inf-server::node_e2e::ns_fail_stop::an_origin_that_cannot_apply_its_drop_stops_the_node"
+expect = "drop-apply-fail-stop"
+
 # ADR-0189 D4 (`ns_fail_stop::a_drop_leg_a_peer_cannot_apply_stops_the_node` /
 # `…_read_as_refused_stops_the_node`): a `DROP` leg the peer cannot apply,
 # or that the origin reads as refused, after `META` dropped the namespace.

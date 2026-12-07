@@ -958,9 +958,7 @@ async fn program_ns_drop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         }
         return error_reply(shared, proto, "ERR fault: ns_drop_after_meta");
     }
-    if let Err(e) = apply_drop(shared, &receipt) {
-        drop_apply_fail_stop(shared, &receipt, &e);
-    }
+    apply_drop_or_stop(shared, &receipt);
     // Crash-matrix point: the on-disk state of a cut after the origin's
     // apply and before its first leg (`META` lacks the namespace, the
     // origin applied, every peer still serves it); the node runs on and
@@ -973,17 +971,24 @@ async fn program_ns_drop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     simple_reply(shared, proto, "OK")
 }
 
-/// D4's fail-stop for the origin's own apply of an accepted drop: `META`
-/// already drops the namespace, and this cell would keep serving it. The
-/// node's keyspace is cataloged at both boot sites, so no error reaches
-/// here but a defect.
-fn drop_apply_fail_stop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// The origin's own apply of an accepted drop, or ADR-0189 D4's fail-stop:
+/// `META` already drops the namespace, and this cell would keep serving it.
+/// The node's keyspace is cataloged at both boot sites, so no error reaches
+/// the stop but a defect, or the crash-matrix point in the apply's place.
+fn apply_drop_or_stop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     receipt: &DropPersisted,
-    error: &inf_store::NsError,
-) -> ! {
+) {
+    // Crash-matrix point (test builds only): the origin cannot apply the
+    // drop; in its place, the stop a refused apply takes.
+    let refused = if inf_foundation::fault::fire(crate::fault::NS_DROP_APPLY_REFUSED) {
+        Err("the injected refusal".to_owned())
+    } else {
+        apply_drop(shared, receipt).map_err(|error| format!("{error:?}"))
+    };
+    let Err(why) = refused else { return };
     let detail = format!(
-        "cell {} cannot apply the drop of namespace {} at epoch {}: {error:?}",
+        "cell {} cannot apply the drop of namespace {} at epoch {}: {why}",
         shared.cell.0,
         receipt.id().0,
         receipt.fan_epoch()
@@ -1029,9 +1034,7 @@ async fn rollback_create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         unreachable!("the writer accepts a rollback's drop of its own pending CREATE");
     };
     // `Absent` here is an origin whose own apply was refused.
-    if let Err(e) = apply_drop(shared, &receipt) {
-        drop_apply_fail_stop(shared, &receipt, &e);
-    }
+    apply_drop_or_stop(shared, &receipt);
     fan_drop(shared, units, proto, name, &receipt, mode).await;
     notice.post(cleanup.stamp_epoch());
 }
