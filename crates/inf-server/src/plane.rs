@@ -1834,7 +1834,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             // oldest winner first, bounded per table, Foreground once
             // the pinned suffix crosses half its cap.
             shadow_reads = tier.shadow_pass(&mut ks, &mut shadow_room);
-            // ADR-0100 D5: a dropped namespace's files unlink only once
+            // ADR-0189 D9: a dropped namespace's files unlink only once
             // the catalog swap carrying the drop is durable.
             let control = self.shared.control.borrow().clone();
             let durable = self.shared.durable.borrow();

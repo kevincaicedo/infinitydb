@@ -56,7 +56,7 @@ fn reserve_ckpt<const K: usize, O: PlaneObserver + 'static, F: SegmentFs + Clone
     quota.reserve::<K>().map_err(|inf_foundation::issue::IssueExhausted| CkptRefusal::Exhausted)
 }
 
-/// A namespace DDL's post-fan duty (ADR-0100 D3, ADR-0159 D2). One value
+/// A namespace DDL's post-fan duty (ADR-0189 D6, ADR-0159 D2). One value
 /// decides both whether the drop carries a tombstone and the credit that
 /// stamps it, so a durable drop without its stamp cannot be represented.
 enum NsCleanup {
@@ -630,7 +630,7 @@ fn drop_fan(name: &[u8], receipt: &DropPersisted, mode: NsMode) -> [Vec<u8>; 6] 
 
 /// Fans an accepted drop's leg to every peer, one at a time, every leg
 /// awaited (ADR-0189 D5, ADR-0108 D2), and returns once every leg applied
-/// (`Removed` and `Absent` alike). A leg read as refused is D4's fail-stop:
+/// (`Removed` and `Absent` alike). A leg read as refused is ADR-0189 D4's fail-stop:
 /// `META` already drops the namespace, and a peer left serving it would
 /// export it, so the node stops rather than answer.
 async fn fan_drop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
