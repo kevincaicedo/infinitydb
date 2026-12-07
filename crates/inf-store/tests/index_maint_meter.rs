@@ -3077,7 +3077,7 @@ fn a_run_of_deaths_stops_at_its_budget() {
     let deaths = stats.reaped + stats.swept;
     assert!(deaths <= 2, "{deaths} deaths under a half budget in a tick");
     assert!(run.spent() < 2 * 2 * charges, "a run spends under twice its budget");
-    ks.death_run_end(run, LATER);
+    ks.death_run_end(run);
     assert_eq!(ks.death_runs_cut(), 2, "idx_death_runs_cut counts the tick's run");
     let mut run = ks.death_run();
     let next = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
@@ -3115,7 +3115,7 @@ fn a_run_spent_on_its_last_needed_death_is_not_cut() {
         let stats = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
         assert_eq!(stats.reaped, 2, "VACUOUS: two deaths, {expiring} expiring");
         assert!(run.is_spent(), "VACUOUS: the second death spends the tick's run");
-        ks.death_run_end(run, LATER);
+        ks.death_run_end(run);
         assert_eq!(ks.death_runs_cut(), cut, "a tick's run cut where {expiring} were expiring");
     }
 }
@@ -3124,7 +3124,7 @@ fn a_run_spent_on_its_last_needed_death_is_not_cut() {
 /// run spent on its last due death, expiry caught up, over the node's low
 /// watermark under `noeviction`, or a namespace's own under a `noeviction`
 /// namespace, stopped nothing early, so it is not counted cut. The evicting
-/// twin of each over the same pool counts one.
+/// twin of each over the same pool, a live key left, counts one.
 #[test]
 fn a_run_over_a_watermark_no_policy_evicts_toward_is_not_cut() {
     let charges = one_death_charges();
@@ -3150,6 +3150,7 @@ fn a_run_over_a_watermark_no_policy_evicts_toward_is_not_cut() {
         }
         declare_converged(&mut ks, db, 1, "$.v[*]");
         put_expiring(&mut ks, db, 2);
+        put_in(&mut ks, db, b"live", r#"{"v":[1]}"#);
         ks.death_run_for_test(2 * charges);
         let limit_bytes = if node { 1 } else { 0 };
         let node_policy = if node { policy } else { EvictionPolicy::NoEviction };
@@ -3158,10 +3159,73 @@ fn a_run_over_a_watermark_no_policy_evicts_toward_is_not_cut() {
         let stats = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
         assert_eq!(stats.reaped, 2, "VACUOUS: two deaths");
         assert!(run.is_spent(), "VACUOUS: the second death spends the tick's run");
-        ks.death_run_end(run, LATER);
+        ks.evict_tick(LATER, EvictBudget::default(), &mut TrimAllowance::tick(), &mut run);
+        ks.death_run_end(run);
         let at = if node { "the node" } else { "a namespace" };
         let red = format!("a run cut over {at}'s watermark, evicting {evicting}");
         assert_eq!(ks.death_runs_cut(), cut, "{red}");
+    }
+}
+
+/// A run is cut only where a loop it stopped had a candidate left (ADR-0223
+/// D15): over a watermark under `volatile-lru` with no volatile key left, the
+/// tick's run spent on its last due death and a gate's spent on its one
+/// volatile key's stopped nothing early, so neither is counted cut. Each
+/// `allkeys-lru` twin over the same keys, one key left, counts one.
+#[test]
+fn a_run_over_a_watermark_with_no_candidate_left_is_not_cut() {
+    let charges = one_death_charges();
+    let census = inf_foundation::bounded::CapCensus::new(CellId(0)).0;
+    let elements = (0..64).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    let live = format!(r#"{{"v":[{elements}]}}"#);
+    for (node, volatile) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        let db = if node { 0 } else { FIRST_NAMED_NS_ID };
+        let policy =
+            if volatile { EvictionPolicy::VolatileLru } else { EvictionPolicy::AllKeysLru };
+        if !node {
+            let spec = NsSpec {
+                id: NsId(db),
+                name: b"cache".to_vec(),
+                mode: NsMode::Memory,
+                fsync: None,
+                policy: Some(policy),
+                maxmemory: Some(1),
+                tier: None,
+            };
+            ks.ns_create(spec, &census).expect("a named store");
+        }
+        declare_converged(&mut ks, db, 1, "$.v[*]");
+        put_expiring(&mut ks, db, 2);
+        put_in(&mut ks, db, b"live", &live);
+        ks.death_run_for_test(2 * charges);
+        let limit_bytes = if node { 1 } else { 0 };
+        let node_policy = if node { policy } else { EvictionPolicy::NoEviction };
+        ks.set_pressure(PressureConfig { limit_bytes, policy: node_policy, samples: 5 });
+        let mut run = ks.death_run();
+        let stats = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
+        assert_eq!(stats.reaped, 2, "VACUOUS: two deaths");
+        assert!(run.is_spent(), "VACUOUS: the second death spends the tick's run");
+        let budget = EvictBudget::default();
+        ks.evict_tick(LATER, budget, &mut TrimAllowance::tick(), &mut run);
+        ks.death_run_end(run);
+        let at = if node { "the node" } else { "a namespace" };
+        let red = format!("a tick's run cut over {at}'s watermark under {policy:?}");
+        assert_eq!(ks.death_runs_cut(), u64::from(!volatile), "{red}");
+    }
+    for volatile in [true, false] {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        declare_converged(&mut ks, 0, 1, "$.v[*]");
+        put_expiring(&mut ks, 0, 1);
+        put_in(&mut ks, 0, b"live", &live);
+        ks.death_run_for_test(charges);
+        let policy =
+            if volatile { EvictionPolicy::VolatileLru } else { EvictionPolicy::AllKeysLru };
+        ks.set_pressure(PressureConfig { limit_bytes: 1, policy, samples: 5 });
+        assert!(ks.free_for_write(NOW).is_err(), "VACUOUS: the gate stays over its limit");
+        assert_eq!(ks.db_mut(0).len(), 1, "VACUOUS: one death spends the gate's run");
+        let red = format!("a gate's run cut with no victim left under {policy:?}");
+        assert_eq!(ks.death_runs_cut(), u64::from(!volatile), "{red}");
     }
 }
 
@@ -3182,7 +3246,7 @@ fn a_slot_whose_last_fire_spent_the_run_cuts_the_tick() {
     assert_eq!(stats.swept, 0, "VACUOUS: the wheel holds every deadline");
     assert!(stats.reaped <= 2, "{} deaths, one a slot, under two deaths' charges", stats.reaped);
     assert_eq!(stats.reaped, 2, "VACUOUS: the run is spent at its second death");
-    ks.death_run_end(run, LATER);
+    ks.death_run_end(run);
     let mut run = ks.death_run();
     let next = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
     assert_eq!(next.reaped, 2, "the next tick goes on");
@@ -3241,12 +3305,12 @@ fn a_run_of_deaths_is_one_budget_a_tick() {
         ks.evict_tick(LATER, EvictBudget::default(), &mut TrimAllowance::tick(), &mut run);
     assert!(run.spent() < 2 * 2 * charges, "a budget a loop: 2 × 2²² exceeded");
     assert_eq!(evicted.evicted, 0, "the eviction got what the expiry left");
-    ks.death_run_end(run, LATER);
+    ks.death_run_end(run);
     let mut swept = 0;
     for _ in 0..200 {
         let mut run = ks.death_run();
         swept += ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run).swept;
-        ks.death_run_end(run, LATER);
+        ks.death_run_end(run);
     }
     assert!(swept > 0, "VACUOUS: the sweep reaped under a run");
     assert_eq!(ks.db_mut(1).len() + ks.db_mut(0).len(), 0, "every run went on");

@@ -1175,7 +1175,7 @@ impl Judge {
                 let victims = self.victims();
                 let mut run = ks.death_run();
                 evict_pass(ks, self.now, &mut run);
-                ks.death_run_end(run, self.now);
+                ks.death_run_end(run);
                 let dead = self.probe(ks, &victims);
                 self.deaths(ks, &before, &dead, engaged)?;
             }
@@ -1627,7 +1627,7 @@ impl Judge {
         let walks_over = ks.idx_counters_total().alias_walk_over;
         let mut run = ks.death_run();
         evict_pass(ks, self.now, &mut run);
-        ks.death_run_end(run, self.now);
+        ks.death_run_end(run);
         let dead = self.probe(ks, &victims);
         prop_assert_eq!(&dead, &victims, "the family's member outlived its eviction");
         let walks_over = ks.idx_counters_total().alias_walk_over - walks_over;
@@ -1682,7 +1682,7 @@ impl Judge {
             dead.len()
         };
         let spent = run.is_spent();
-        ks.death_run_end(run, self.now);
+        ks.death_run_end(run);
         ks.death_run_for_test(DEATH_RUN_CHARGES_MAX);
         prop_assert!(died <= 1 + victims.len() - charging.len(), "a run of {} deaths", died);
         if per_store {
@@ -2326,7 +2326,7 @@ fn reap_all(ks: &mut Keyspace, now: Nanos) -> TestCaseResult {
         }
         let mut run = ks.death_run();
         ks.expire_tick(now, ExpiryBudget::UNBOUNDED, &mut run);
-        ks.death_run_end(run, now);
+        ks.death_run_end(run);
     }
     prop_assert!(ks.expiry_settled(now), "the wheels never caught up");
     Ok(())
