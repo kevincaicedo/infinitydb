@@ -1898,13 +1898,13 @@ mod tests {
     /// D3): no destructor of the attempt's frame runs, the permit's among
     /// them. The test runs its own binary on itself, the child making one
     /// attempt at a point op while the fabric is borrowed, so the stage's
-    /// own borrow panics. The child is not captured, since a captured test
-    /// prints no panic text: the parent reads that panic on the child's
-    /// stderr, that panic alone, and the child killed by `SIGABRT`. A
-    /// stage whose unwind passes `attempt` fails the child's test instead,
-    /// which exits 101; one whose unwind reaches a destructor that panics
-    /// also dies by `SIGABRT`, of its second panic, which is why the
-    /// panics are counted.
+    /// own borrow panics. The child's panic hook prints one marker line per
+    /// panic with the panic's file, and the parent reads that one marker,
+    /// at this file (the stage's borrow), and the child killed by
+    /// `SIGABRT`. A stage whose unwind passes `attempt` fails the child's
+    /// test instead, which exits 101; one whose unwind reaches a destructor
+    /// that panics also dies by `SIGABRT`, of its second panic, which is
+    /// why the markers are counted.
     #[test]
     #[allow(clippy::disallowed_methods, reason = "test-only: the child reads its role")]
     #[cfg(unix)]
@@ -1914,13 +1914,15 @@ mod tests {
 
         const CHILD: &str = "INF_STAGE_UNWIND_CHILD";
         const NAME: &str = "plane::ns_ddl::tests::a_stage_that_unwinds_stops_the_process";
-        /// What a `RefCell` prints of a borrow refused: the stage's panic.
-        const BORROWED: &str = "already borrowed";
-        /// What the default hook prints once a panic, before its message.
-        const PANIC_LINE: &str = "panicked at";
+        /// The child's hook prints it, then the panic's file, once a panic.
+        const MARK: &str = "INF-STAGE-UNWIND-PANIC at";
         /// `SIGABRT`'s number on every supported host.
         const SIGABRT: i32 = 6;
         if std::env::var(CHILD).is_ok() {
+            std::panic::set_hook(Box::new(|info| {
+                let file = info.location().map_or("<no location>", |at| at.file());
+                eprintln!("{MARK} {file}: {info}");
+            }));
             let gate = gate();
             let units = gate.borrow().units(1).expect("a task's unit");
             let (fabric, _reserve, _peer) = two_cells();
@@ -1936,11 +1938,15 @@ mod tests {
             .output()
             .expect("the child test runs");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(BORROWED), "the child's stage did not panic: {stderr}");
+        let panics: Vec<&str> = stderr.lines().filter_map(|line| line.strip_prefix(MARK)).collect();
         assert_eq!(
-            stderr.matches(PANIC_LINE).count(),
+            panics.len(),
             1,
             "the child panicked again after its stage, in a destructor its unwind ran: {stderr}"
+        );
+        assert!(
+            panics[0].trim_start().starts_with(file!()),
+            "the child's one panic is not its stage's borrow in this file: {stderr}"
         );
         assert_eq!(
             output.status.signal(),
