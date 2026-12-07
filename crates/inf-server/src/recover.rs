@@ -430,46 +430,47 @@ impl StepBudget {
     }
 }
 
-/// Which recovery phase a step ran, as [`RECOVERY_UNITS`] rows it — finer
-/// than the five board codes, which cannot tell the end settle from the
-/// finish step.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum UnitPhase {
-    Start,
-    TierMap,
-    Ick,
-    CkptEnd,
-    Replay,
-    Audit,
-    Probe,
-    Finish,
-    Settle,
-    HandOver,
-    Resume,
-    Complete,
+/// Declares [`UnitPhase`] and [`UNIT_PHASES`] from one list of variants:
+/// a phase's row index is its position in the list, so no two phases share
+/// a row and the count is the list's length.
+macro_rules! unit_phases {
+    ($(#[$attr:meta])* $vis:vis enum $name:ident { $($phase:ident),+ $(,)? }) => {
+        $(#[$attr])*
+        $vis enum $name {
+            $($phase),+
+        }
+
+        /// The phases [`RECOVERY_UNITS`] rows: the length of the enum's list.
+        pub const UNIT_PHASES: usize = [$($name::$phase),+].len();
+    };
 }
 
-/// The phases [`RECOVERY_UNITS`] rows.
-pub const UNIT_PHASES: usize = 12;
+unit_phases! {
+    /// Which recovery phase a step ran, as [`RECOVERY_UNITS`] rows it — finer
+    /// than the five board codes, which cannot tell the end settle from the
+    /// finish step.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum UnitPhase {
+        Start,
+        TierMap,
+        Ick,
+        CkptEnd,
+        Replay,
+        Audit,
+        Probe,
+        Finish,
+        Settle,
+        HandOver,
+        Resume,
+        Complete,
+    }
+}
 
 impl UnitPhase {
-    /// The phase's row in [`RECOVERY_UNITS`].
+    /// The phase's row in [`RECOVERY_UNITS`]: its position in the enum.
     #[must_use]
     pub const fn index(self) -> usize {
-        match self {
-            UnitPhase::Start => 0,
-            UnitPhase::TierMap => 1,
-            UnitPhase::Ick => 2,
-            UnitPhase::CkptEnd => 3,
-            UnitPhase::Replay => 4,
-            UnitPhase::Audit => 5,
-            UnitPhase::Probe => 6,
-            UnitPhase::Finish => 7,
-            UnitPhase::Settle => 8,
-            UnitPhase::HandOver => 9,
-            UnitPhase::Resume => 10,
-            UnitPhase::Complete => 11,
-        }
+        self as usize
     }
 }
 
@@ -497,8 +498,8 @@ pub struct RecoveryUnit {
 
 /// The recovery units (ADR-0174 A1), one row per [`UnitPhase`], in its
 /// order: the table the driver charges by and a step judge iterates. The
-/// array is sized by the phase count and each row is pinned to its phase's
-/// index, so a phase added without its row does not compile.
+/// array is sized by the enum's own count and each row is pinned to its
+/// phase's index, so a phase added without its row does not compile.
 pub const RECOVERY_UNITS: [RecoveryUnit; UNIT_PHASES] = [
     RecoveryUnit {
         phase: UnitPhase::Start,
