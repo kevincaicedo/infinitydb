@@ -745,6 +745,10 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// test host's entry ([`BracketPlant`]); its write takes it.
     #[cfg(all(feature = "doc", feature = "test-support"))]
     bracket_plant: Cell<Option<BracketPlant>>,
+    /// A planted `TokenLost`'s begun bracket owes its loss: set at its begin,
+    /// taken at its end after the body, in place of the commit half.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    bracket_token_lost: Cell<bool>,
     /// De-async dispatch (M2.5 Phase H, ADR-0030 D4): the pump tries a
     /// synchronous fast path per command (single-owner remote `Apply`,
     /// local mirror) before constructing the `dispatch_one` future.
@@ -1368,6 +1372,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 parse_stage_commands: Cell::new(0),
                 #[cfg(all(feature = "doc", feature = "test-support"))]
                 bracket_plant: Cell::new(None),
+                #[cfg(all(feature = "doc", feature = "test-support"))]
+                bracket_token_lost: Cell::new(false),
                 deasync_dispatch: Cell::new(false),
                 #[cfg(feature = "bench-diagnostics")]
                 blind_overwrite_ceiling: Cell::new(false),

@@ -218,7 +218,8 @@ Status column tracks arrival.
     both (`idx_cover_overwrite`).
 - **Failure contract:** typed refusals at the pre-half or at a funnel's
   admit (`IdxMaintRefusal::{ReserveMemory, ReserveIds, EntryFlood,
-  NoBracket, RebuildWindowWalking, RebuildWindowStopped}`; fault points
+  WriteSetKeys, NoBracket, RebuildWindowWalking, RebuildWindowStopped}`;
+  fault points
   `idx_reserve_refuse` at the admit's reservation, `idx_heap_full` for the
   heap's ceiling there, `idx_scratch_refuse`; `idx_new_side_build_refuse`
   and `idx_admit_build_refuse` at a building index's share of a key's new
@@ -230,7 +231,10 @@ Status column tracks arrival.
   `ERR index bracket limit reached`, the window's two as `TRYAGAIN index
   capacity in use` and `ERR index limit reached`. `EntryFlood` covers the
   entry cap, the match cap and `BRACKET_KEY_BYTES_MAX` (32 MiB of encoded
-  keys per phase). Every bracket and death-hook scratch growth is
+  keys per phase). `WriteSetKeys`, a write set past `WRITE_SET_KEYS_MAX`
+  (1024 keys), answers `ERR index limit reached` at the begin; no client's
+  argv reaches it, the parser's and the fabric's caps asserted within it.
+  Every bracket and death-hook scratch growth is
   `try_reserve`. A post-image over a cap, or a need the trees cannot
   reserve, is refused at its admit with nothing changed, so no live command
   degrades an index; replay never refuses, and a record that would be

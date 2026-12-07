@@ -2591,6 +2591,9 @@ ordered_rows=(
   # A unit passes once every member is measured or reaped (ADR-0223 A1 rule 2). Planted, a
   # reap ends its unit, and the live member of the hash after it is never walked.
   "inf_canary_walk_reap_ends_unit crate-test inf-store test:index_maint_meter a_unit_whose_member_is_reaped_walks_its_live_one the converged tree lacks a key"
+  # A walk over a bracket's indexes names the ordinals its table holds, the table making every
+  # walk. Planted, the walk takes any mask, and one past the block is not caught where it is made.
+  "inf_canary_walk_takes_any_mask crate-test inf-store lib a_walk_past_the_held_ordinals_is_caught_where_it_is_made a walk past the held ordinals is caught"
   # A tick of the walk spends 2²² units (ADR-0223 A1 rule 1). Planted, the units are never
   # read, and documents each past the budget pass in one tick.
   "inf_canary_walk_tick_uncharged crate-test inf-store test:index_maint_meter a_tick_spends_its_units_and_one_more a tick spent past its budget and one unit"
@@ -2616,6 +2619,9 @@ ordered_rows=(
   # The same plant at the shipped topology: every cell's fabric holders start two uses short of
   # the key's generation field, so a fan's word past it resolves stale and its reply is lost.
   "inf_canary_word_resolve_unmasked m0-capacity fan-reply-lost --close-leg holder-near-wrap"
+  # A bracket's write set holds at most WRITE_SET_KEYS_MAX keys, so an admit's word names each
+  # slot (ADR-0139 D4). Planted, the begin notes the key past the cap and admits the write.
+  "inf_canary_write_set_uncapped crate-test inf-store test:index_prospect a_write_set_at_its_cap_admits_and_one_key_past_it_is_refused a key past the cap is refused"
 )
 if [ -n "${INF_CANARY_ROWS_FILE:-}" ]; then
   # A fixture's table is ordered whole.

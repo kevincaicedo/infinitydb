@@ -9,9 +9,9 @@ use inf_doc::{MatchValue, PathProgram, TapeDoc};
 use inf_foundation::{KeyHasher, fault};
 
 use super::{
-    BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, Ordinals,
-    PathMutation, RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES,
-    WRITE_SET_LINEAR_MAX, programs_disjoint,
+    BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, PathMutation,
+    RebuildRequest, SCRATCH_RETAIN_BYTES, SCRATCH_RETAIN_ENTRIES, WRITE_SET_LINEAR_MAX,
+    programs_disjoint,
 };
 use crate::doc;
 use crate::index::Index;
@@ -30,7 +30,7 @@ use super::verdict::{Role, Site, Verdict, verdict};
 use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexMemory, IndexTree};
 use crate::index_trim::{CellTrees, MarkedTree};
 use crate::instance::InstanceIssuer;
-use crate::limits::BRACKET_KEY_BYTES_MAX;
+use crate::limits::{BRACKET_KEY_BYTES_MAX, WRITE_SET_KEYS_MAX};
 use crate::ordered::{Keep, OrderedMapError, PkRef};
 use crate::record::MAX_KEY_LEN;
 use crate::store::{CellStore, CopyResult, OpError, record_at};
@@ -216,9 +216,13 @@ pub(crate) struct IdxAdmit(u64);
 const _: () = assert!(size_of::<IdxAdmit>() == size_of::<u64>(), "an admit is one word");
 const _: () = assert!(align_of::<IdxAdmit>() == align_of::<u64>(), "an admit aligns as a word");
 
-/// The slot no write-set key takes: a request carries at most `u32::MAX`
-/// argv entries, its command's name one of them, so every slot is below it.
+/// The slot no write-set key takes: a write set holds at most
+/// `WRITE_SET_KEYS_MAX` keys, its begin refusing the next, so every slot is
+/// below it.
 const NO_SLOT: u32 = u32::MAX;
+
+const _: () =
+    assert!(WRITE_SET_KEYS_MAX <= NO_SLOT as usize, "every write-set slot is below `NO_SLOT`");
 
 /// What an admit's word says.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -526,7 +530,7 @@ impl Taking<'_> {
 
 impl Drop for Taking<'_> {
     fn drop(&mut self) {
-        for ord in Ordinals::of(self.taken) {
+        for ord in self.table.ordinals(self.taken) {
             self.table.tree_at(ord).undo();
         }
     }
@@ -618,14 +622,14 @@ pub(crate) enum InsertEnd {
 
 /// Stops each index whose bit `mask` sets, with `cause`.
 fn stop_set(table: &mut AttachTable, mask: u64, cause: StopCause) {
-    for ord in Ordinals::of(mask) {
+    for ord in table.ordinals(mask) {
         table.stop(ord, cause);
     }
 }
 
 /// Closes the reservation of every tree whose bit `reserved` sets.
 fn close_trees(table: &mut AttachTable, reserved: u64, keep: Keep) {
-    for ord in Ordinals::of(reserved) {
+    for ord in table.ordinals(reserved) {
         table.tree_at(ord).close(keep);
     }
 }
@@ -822,7 +826,8 @@ impl CellIndexes {
 
     /// The marked trees.
     pub(crate) fn marked(&self) -> impl Iterator<Item = IndexId> {
-        Ordinals::of(self.mask()).filter_map(|ord| self.table.entries().nth(ord).map(|e| e.id()))
+        let marked = self.table.ordinals(self.mask());
+        marked.filter_map(|ord| self.table.entries().nth(ord).map(|e| e.id()))
     }
 
     /// One trim step of `id`'s tree; answers the allocations freed.
@@ -1096,7 +1101,7 @@ impl CellIndexes {
             return Ok(());
         }
         let mut refusal = None;
-        for ord in Ordinals::of(self.table.lost()) {
+        for ord in self.table.ordinals(self.table.lost()) {
             // The plant: the window refuses the whole store.
             let untouched = !cfg!(inf_canary_window_refuses_store)
                 && pruned.is_some_and(|path| self.table.disjoint(ord, path));
@@ -1487,7 +1492,7 @@ impl CellIndexes {
                 // Cardinality reconciliation (ADR-0072 D5): tree len
                 // and its attribution agree after every bracket.
                 if cfg!(debug_assertions) {
-                    for ord in Ordinals::of(touched) {
+                    for ord in self.table.ordinals(touched) {
                         let tree = self.table.tree_at(ord);
                         debug_assert_eq!(tree.len(), tree.memory().entries);
                     }
@@ -1666,6 +1671,8 @@ impl CellIndexes {
         }
     }
 
+    /// Cold and out of line, the trade `idx_prospect` states: every indexed
+    /// document write takes this call.
     #[cold]
     #[inline(never)]
     fn publish_noted(&mut self, slot: u32, source: Option<u32>) {
@@ -1735,8 +1742,8 @@ impl CellIndexes {
             self.scratch.write_keys[slot].admit = AdmitState::Staged(stage);
         }
         self.debug_assert_left_out();
-        // In range: a slot indexes the write set, a request's keys, below
-        // `NO_SLOT`.
+        // In range: a slot indexes the write set, which `note_write_key` caps
+        // at `WRITE_SET_KEYS_MAX`, asserted at most `NO_SLOT`.
         let (slot, source) = (slot as u32, source.map(|s| s as u32));
         debug_assert!(slot != NO_SLOT && source != Some(NO_SLOT), "a slot is below `NO_SLOT`");
         IdxAdmit::of(AdmitKind::Noted { slot, source })
@@ -2027,7 +2034,7 @@ impl CellIndexes {
     fn fixed8_gains(&self) -> Spans {
         let apart = self.scratch.apart_ord();
         let mut gains = Spans::default();
-        for ord in Ordinals::of(self.scratch.participating) {
+        for ord in self.table.ordinals(self.scratch.participating) {
             if !self.table.key_type_at(ord).fixed8() {
                 continue;
             }
@@ -2055,9 +2062,10 @@ impl CellIndexes {
         // one's tree is held, and a replay has none (ADR-0223 D17, D18).
         let building = self.scratch.apart_ord().filter(|_| site != Site::Replay);
         let keys = self.scratch.write_keys.len();
+        let walk = self.table.ordinals(mask);
         let mut taking = Taking { table: &mut self.table, taken: 0, chunks: 0 };
         let (mut refused, mut short) = (None, None);
-        for ord in Ordinals::of(mask) {
+        for ord in walk {
             let Some(ins) = NonZeroU32::new(ins.at(ord)) else {
                 if held & (1 << ord) != 0 {
                     taking.relax(ord);
@@ -2107,7 +2115,7 @@ impl CellIndexes {
                     self.scratch.image_inserts(slot, ins);
                 }
                 AdmitState::Staged(Stage::InPlace) | AdmitState::Published(Stage::InPlace) => {
-                    for ord in Ordinals::of(self.scratch.participating) {
+                    for ord in self.table.ordinals(self.scratch.participating) {
                         if self.table.key_type_at(ord).fixed8() {
                             ins.add(ord);
                         }
@@ -2116,13 +2124,13 @@ impl CellIndexes {
                 AdmitState::Unadmitted => {}
             }
         }
-        Ordinals::of(self.scratch.participating).any(|ord| ins.at(ord) > 0)
+        self.table.ordinals(self.scratch.participating).any(|ord| ins.at(ord) > 0)
     }
 
     /// The `ins = 0` arm's trees (I6): every held share relaxes, and
     /// nothing is asked of the allocator.
     fn relax_trees(&mut self) {
-        for ord in Ordinals::of(self.scratch.reserved) {
+        for ord in self.table.ordinals(self.scratch.reserved) {
             self.table.tree_at(ord).relax();
         }
     }
@@ -2359,7 +2367,7 @@ impl<'c> BracketDiff<'_, 'c> {
         for member in view.members() {
             let Some(root) = ctx.doc_root(member) else { continue };
             let mut own = StateMeter::removal(caps);
-            for ord in Ordinals::of(*participating) {
+            for ord in table.ordinals(*participating) {
                 if swept {
                     break;
                 }
@@ -2687,8 +2695,12 @@ impl CellStore {
     /// with a live index: the zero-index store's funnel takes `unindexed`, a
     /// constant, on its one branch before any `Result` is built.
     ///
-    /// Cold and out of line, so the zero-index funnel carries none of its
-    /// code; an indexed write pays one call.
+    /// Cold and out of line, a trade for the zero-index store while no wire
+    /// command declares an index: its funnel carries none of this code, and
+    /// every indexed `JSON.SET` pays the call and the inlining it loses,
+    /// ≈ 4 ns on `benches/index_maint.rs`'s one-entry pair, within a run's
+    /// placement spread (`#[cold]` is not timed apart from
+    /// `#[inline(never)]`). Re-judged once indexed writes are served.
     ///
     /// # Errors
     /// The live lane's refusal; nothing changed.
@@ -2739,8 +2751,8 @@ impl CellStore {
     /// live index: the zero-index store's rename takes `unindexed` on its one
     /// branch before any `Result` is built.
     ///
-    /// Cold and out of line, so the zero-index funnel carries none of its
-    /// code; an indexed write pays one call.
+    /// Cold and out of line, the trade `idx_prospect` states: every rename
+    /// on an indexed store takes this call, which no bench times.
     ///
     /// # Errors
     /// The refusal; nothing changed.

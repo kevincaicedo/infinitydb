@@ -19,6 +19,9 @@ pub enum IdxMaintRefusal {
     /// The pre-image's evaluation, or at the admit the post-image's or its
     /// bound, overflowed the entry, match or key-bytes caps.
     EntryFlood,
+    /// The write set names more keys than `WRITE_SET_KEYS_MAX`: no retry
+    /// succeeds. A request's argv caps keep every client's write within it.
+    WriteSetKeys,
     /// A begin while the cell's guard is held: one bracket a cell at a
     /// time (ADR-0139 A1.1). A defect of the plane, never of the input.
     NoBracket,

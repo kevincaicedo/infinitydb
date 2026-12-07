@@ -179,6 +179,55 @@ impl AttachedIndex {
     }
 }
 
+/// A set of a store's attach ordinals, bit `ord` for the index at `ord` (an
+/// attach block holds at most 64): the one walk over a bracket's indexes.
+/// It yields the set's ordinals ascending and visits no other, so a loop over
+/// a bracket's indexes costs the indexes it names, never the block's slots.
+/// Outside this module only [`AttachTable::ordinals`] makes one, so no walk
+/// names an ordinal its table does not hold.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ordinals(u64);
+
+impl Ordinals {
+    /// The ordinals whose bit `mask` sets.
+    #[inline]
+    fn of(mask: u64) -> Ordinals {
+        // The plant: the walk visits every slot up to the set's highest.
+        if cfg!(inf_canary_ordinals_every_slot) && mask != 0 {
+            return Ordinals(u64::MAX >> mask.leading_zeros());
+        }
+        Ordinals(mask)
+    }
+
+    /// The ordinals not yet visited, one bit each.
+    pub(crate) fn mask(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Iterator for Ordinals {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.0 == 0 {
+            return None;
+        }
+        let ord = self.0.trailing_zeros() as usize;
+        self.0 &= self.0 - 1;
+        Some(ord)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.0.count_ones() as usize;
+        (left, Some(left))
+    }
+}
+
+impl ExactSizeIterator for Ordinals {}
+
+impl core::iter::FusedIterator for Ordinals {}
+
 /// This store's attach entries.
 #[derive(Default)]
 pub(crate) struct AttachTable {
@@ -201,6 +250,26 @@ pub(crate) struct AttachTable {
 impl AttachTable {
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// The walk over the indexes whose bit `mask` sets: every walk over a
+    /// bracket's indexes is made here. Each mask names held ordinals alone;
+    /// one past the block would read `entries[ord]` out of bounds, or be
+    /// skipped silently where the entry is fetched with `get_mut`.
+    #[inline]
+    pub(crate) fn ordinals(&self, mask: u64) -> Ordinals {
+        // The plant: the walk takes any mask.
+        let held = if cfg!(inf_canary_walk_takes_any_mask) { u64::MAX } else { self.held() };
+        debug_assert_eq!(mask & !held, 0, "a walk names held ordinals alone");
+        Ordinals::of(mask)
+    }
+
+    /// Bit `ord` set for each entry the table holds.
+    fn held(&self) -> u64 {
+        match self.entries.len() {
+            len @ 0..64 => (1 << len) - 1,
+            _ => u64::MAX,
+        }
     }
 
     /// The closed indexes' ordinals: bit `ord` ⇔ a lost bracket closed it.
@@ -647,5 +716,63 @@ impl AttachTable {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn tree_mut(&mut self, id: IndexId) -> Option<&mut MarkedTree> {
         self.entry_mut(id).map(|e| &mut e.tree)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AttachTable, Ordinals};
+    use crate::index_key::IndexKeyType;
+    use crate::index_registry::IndexId;
+    use crate::index_trim::CellTrees;
+    use crate::instance::InstanceIssuer;
+    use inf_doc::path::compile;
+
+    /// The walk over a bracket's indexes visits exactly its set's ordinals,
+    /// ascending: the oracle reads each of the 64 bits apart. The masks hold
+    /// a gap below a set bit, where a walk of every slot visits an index the
+    /// set does not name; the empty set, the edges and the full set besides.
+    #[test]
+    fn the_ordinals_walk_visits_exactly_the_sets_bits_in_ascending_order() {
+        let mut masks = vec![0, 1, 1 << 63, u64::MAX, 0b1010, 0b100_0000, 0x8000_0000_0000_0001];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..256 {
+            // A fixed xorshift sequence: sparse and dense sets alike.
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            masks.push(state & (state >> 3));
+        }
+        for mask in masks {
+            let named: Vec<usize> = (0..64).filter(|&ord| (mask >> ord) & 1 == 1).collect();
+            let walk = Ordinals::of(mask);
+            let len = walk.len();
+            let walked: Vec<usize> = walk.collect();
+            assert_eq!(walked, named, "the walk visits exactly the ordinals of its set, ascending");
+            assert_eq!(len, named.len(), "the length of the walk is the size of its set");
+        }
+    }
+
+    /// A walk names the ordinals its table holds, and no other: on a table of
+    /// two, the held masks walk as given; a mask past the block, the death
+    /// hook's every-index `u64::MAX` among them, is caught where the walk is
+    /// made, before any entry is read. The red: a walk that takes any mask.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_walk_past_the_held_ordinals_is_caught_where_it_is_made() {
+        let (mut table, mut issuer) = (AttachTable::default(), InstanceIssuer::new());
+        for id in [1, 2] {
+            let program = compile(b"$.n").expect("valid path");
+            let key = (IndexId(id), 1, IndexKeyType::I64);
+            table.install(key, program, false, &mut issuer, &CellTrees::default());
+        }
+        assert_eq!(table.ordinals(0b11).collect::<Vec<_>>(), [0, 1], "the held set walks");
+        assert_eq!(table.ordinals(0).count(), 0, "the empty set walks nothing");
+        for mask in [0b100, u64::MAX] {
+            let made = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                table.ordinals(mask);
+            }));
+            assert!(made.is_err(), "a walk past the held ordinals is caught ({mask:#x})");
+        }
     }
 }

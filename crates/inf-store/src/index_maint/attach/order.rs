@@ -7,11 +7,11 @@
 
 use inf_doc::PathProgram;
 
-use super::{AttachState, AttachTable, AttachedIndex, EntryStates, Kept, WalkToken};
+use super::{AttachState, AttachTable, AttachedIndex, EntryStates, Kept, Ordinals, WalkToken};
 use crate::index_key::IndexKeyType;
+use crate::index_maint::IdxCounters;
 use crate::index_maint::meter::PlanLen;
 use crate::index_maint::verdict::Role;
-use crate::index_maint::{IdxCounters, Ordinals};
 use crate::index_maint::{PathMutation, programs_disjoint};
 use crate::index_registry::IndexId;
 use crate::index_trim::MarkedTree;
@@ -259,7 +259,7 @@ impl AttachTable {
         plan.counted &= (holders | plan.building.map_or(0, |ord| 1 << ord))
             & !evaluated.map_or(0, |ord| 1 << ord);
         plan.counted |= kept;
-        (plan.holders, plan.kept) = (Ordinals::of(holders), Ordinals::of(kept));
+        (plan.holders, plan.kept) = (self.ordinals(holders), self.ordinals(kept));
         plan
     }
 
@@ -267,7 +267,7 @@ impl AttachTable {
     /// its entry, and only a walk's own document plans by token.
     fn struck_by(&self, token: WalkToken) -> u64 {
         let mut struck = 0;
-        for ord in Ordinals::of(self.states.masks().struck) {
+        for ord in self.ordinals(self.states.masks().struck) {
             struck |= u64::from(self.states.kept(ord) == Kept::Struck(token)) << ord;
         }
         struck
@@ -276,7 +276,7 @@ impl AttachTable {
     /// The entries the walk `token` walks: one, or none where it ended.
     fn walked_by(&self, token: WalkToken) -> u64 {
         let mut walked = 0;
-        for ord in Ordinals::of(self.states.masks().building) {
+        for ord in self.ordinals(self.states.masks().building) {
             let walks = self.states.state(ord) == AttachState::Building(token);
             walked |= u64::from(walks) << ord;
         }

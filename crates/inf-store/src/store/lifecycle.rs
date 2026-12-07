@@ -837,8 +837,10 @@ impl CellStore {
         }
     }
 
-    /// `overwrite_hook` on a store with a live index: cold and out of line,
-    /// so a write where no index is carries none of its code.
+    /// `overwrite_hook` on a store with a live index. Cold and out of line,
+    /// the trade `idx_prospect` states: a write where no index is carries
+    /// none of its code, and in an indexed store every overwrite by a value
+    /// that is not a document takes this call, which no bench times.
     #[cfg(feature = "doc")]
     #[cold]
     #[inline(never)]

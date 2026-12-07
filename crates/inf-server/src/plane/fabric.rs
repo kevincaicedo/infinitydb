@@ -489,7 +489,7 @@ pub(super) fn flush_parse_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
         // Canary: the parse stage writes an indexed database unbracketed.
         #[cfg(inf_canary_entry_skips_bracket)]
         {
-            let _ = (db, proto);
+            let _ = (db, e.meta, proto);
             execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);
         }
         shared.observer.borrow_mut().on_execute(
