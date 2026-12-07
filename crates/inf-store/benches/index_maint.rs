@@ -70,7 +70,8 @@
 //! Run: `taskset -c 4 cargo bench -p inf-store --bench index_maint`; the
 //! argument `turn` runs the turn rows alone, `walk` the walk rows, `tick` the
 //! tick rows, which the default run leaves out (`INF_TICKS_PER_ROUND` shortens
-//! a smoke).
+//! a smoke: at a count other than `TICKS_PER_ROUND` both tick verdicts print
+//! as `SMOKE(…)`, never F3's claim).
 //! Artifact: 3 replicates recorded under `.artifacts/m4.5/s04/`.
 
 use std::hint::black_box;
@@ -251,6 +252,12 @@ fn ticks_per_round() -> usize {
     std::env::var("INF_TICKS_PER_ROUND")
         .ok()
         .map_or(TICKS_PER_ROUND, |ticks| ticks.parse().expect("INF_TICKS_PER_ROUND is a count"))
+}
+
+/// A tick verdict as its line prints it: F3 is specified at `TICKS_PER_ROUND`
+/// ticks a round, so a run at any other count is a smoke and never its claim.
+fn tick_claim(verdict: &str, ticks: usize) -> String {
+    if ticks == TICKS_PER_ROUND { verdict.to_owned() } else { format!("SMOKE({verdict})") }
 }
 
 /// The smallest step the wall clock reads, in ns: what one timing can resolve.
@@ -477,9 +484,10 @@ fn tick_rows() {
     let control = one - base;
     let verdict =
         tick_verdict(live, over, aa, Some((control, base)), resolution, TICK_QUEUE_REJECT_NS);
+    let verdict = tick_claim(verdict, ticks);
     println!(
-        "row=tick_queue ns_over_none={over:.1} spread_ns={:.1} control_ns_over_none={control:.1} \
-         reject_over={TICK_QUEUE_REJECT_NS} {verdict}",
+        "row=tick_queue ticks={ticks} ns_over_none={over:.1} spread_ns={:.1} \
+         control_ns_over_none={control:.1} reject_over={TICK_QUEUE_REJECT_NS} {verdict}",
         (aa.0 - aa.1).abs(),
     );
     // A timing covers a batch: its resolution is the clock's step over the
@@ -487,8 +495,9 @@ fn tick_rows() {
     let ends_resolution = step * ends_timings as f64 / ticks as f64;
     let verdict =
         tick_verdict(live, end, (end, end_again), None, ends_resolution, TICK_ENDS_REJECT_NS);
+    let verdict = tick_claim(verdict, ticks);
     println!(
-        "row=tick_ends ns_per_tick={end:.1} repeat_ns_per_tick={end_again:.1} \
+        "row=tick_ends ticks={ticks} ns_per_tick={end:.1} repeat_ns_per_tick={end_again:.1} \
          resolution_ns={ends_resolution:.4} reject_over={TICK_ENDS_REJECT_NS} {verdict}"
     );
 }
