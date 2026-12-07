@@ -1192,8 +1192,6 @@ enum Stage {
     /// (ADR-0212 D7): the permit drops and the send waits in the pair's
     /// FIFO.
     Paced,
-    /// The argv exceeds the codec's argument cap.
-    TooWide,
 }
 
 impl From<Result<(), Paced>> for Stage {
@@ -1245,7 +1243,7 @@ impl Staging<'_, '_, '_, '_> {
                 // credit read is a called body in `attempt` on every send,
                 // eight instructions more an attempt than read in line.
                 core::hint::cold_path();
-                let Some(op) = fan.op(token, *cmd) else { return Stage::TooWide };
+                let op = fan.op(token, *cmd);
                 let mut fabric = fabric.borrow_mut();
                 if core::mem::take(first) && fabric.stage_fan_leg(legs, turn.to(), &op).is_ok() {
                     return Stage::Sent;
@@ -1311,8 +1309,6 @@ enum Attempt<'u> {
     /// Paced by the pair's credits, FIFO or bytes: the permit dropped, and
     /// the send waits in the pair's FIFO.
     Paced,
-    /// The argv exceeds the codec's argument cap.
-    TooWide,
     /// The task has every unit out.
     NoUnit,
     /// Every holder is taken (derived never): the send parks on the room.
@@ -1361,7 +1357,6 @@ fn attempt<'u>(
             match staged {
                 Stage::Sent => Attempt::Sent(register_hop(permit, gate, hop, now)),
                 Stage::Paced => Attempt::Paced,
-                Stage::TooWide => Attempt::TooWide,
             }
         }
         FabricAdmission::NoUnit => Attempt::NoUnit,
@@ -1403,7 +1398,6 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
         let now = shared.now.get();
         let full = match attempt(&shared.gate, &shared.fabric, units, turn, hop, now, &mut stage) {
             Attempt::Sent(waiter) => return Ok(waiter),
-            Attempt::TooWide => return Err(SendRefused::Reply(too_many_args_reply(proto))),
             Attempt::NoUnit => return Err(SendRefused::NoUnit),
             Attempt::NoHolders => {
                 let refused = error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED);
@@ -1557,7 +1551,6 @@ pub(super) fn try_send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Clon
     let (hop, now) = (apply_hop(argv), shared.now.get());
     match attempt(&shared.gate, &shared.fabric, units, Turn::Fresh(to), hop, now, &mut stage) {
         Attempt::Sent(waiter) => SendNow::Sent(waiter),
-        Attempt::TooWide => SendNow::Refused(too_many_args_reply(proto)),
         Attempt::NoHolders => {
             SendNow::Refused(error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED))
         }
@@ -1601,9 +1594,8 @@ pub(super) async fn send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Cl
 /// legs go to distinct peers. A refused leg (derived never) is staged as a
 /// general op, the path and wait of any other send; its waiter joins the
 /// fan's all the same. Retrying the leg path is never the fallback: a leg
-/// out of peer order can never stage there. `Err` is the argument cap's
-/// refusal, which a leg's five slices never reach, or `NoUnit`, which the
-/// owner pump's one unit per peer never reaches.
+/// out of peer order can never stage there. `Err` is `NoUnit`, which the
+/// owner pump's one unit per peer never reaches: a leg's op is always built.
 #[allow(clippy::too_many_arguments)] // the send funnel's one context
 pub(super) async fn send_fan_leg<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,

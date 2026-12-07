@@ -592,9 +592,15 @@ impl<'a> PointOp<'a> {
 /// (ADR-0101 D2): the one spelling, read by the owner pump's legs and the
 /// owner-local fan alike.
 pub(super) struct PubFanArgv<'a> {
-    argv: [&'a [u8]; 5],
+    argv: [&'a [u8]; PUBFAN_SLICES_MAX],
     len: usize,
 }
+
+/// A fan leg's slices at most: the verb, the channel, the payload and the
+/// publisher's tag. Within the codec's argument cap, so a leg's op is
+/// always built.
+const PUBFAN_SLICES_MAX: usize = 5;
+const _: () = assert!(PUBFAN_SLICES_MAX <= inf_fabric::MAX_APPLY_ARGS, "a fan leg fits the cap");
 
 impl<'a> PubFanArgv<'a> {
     pub(super) fn new(
@@ -617,14 +623,14 @@ impl<'a> PubFanArgv<'a> {
     /// The leg's op, which [`PlaneFabric::stage_fan_leg`] alone stages, as
     /// the general funnels build theirs: `cmd` packs the protocol and the
     /// database, the slot is the channel's, and the op is a program's.
-    /// `None` only past the codec's argument cap, which five slices never
-    /// reach.
-    pub(super) fn op(&self, token: FabricToken, cmd: u8) -> Option<FanLegOp<'a>> {
-        let args = ApplyArgs::new(self.argv())?;
+    pub(super) fn op(&self, token: FabricToken, cmd: u8) -> FanLegOp<'a> {
+        let Some(args) = ApplyArgs::new(self.argv()) else {
+            unreachable!("a fan leg's slices are within the codec's argument cap")
+        };
         let slot = SlotRouter::slot_of(self.argv[1]);
         let op = Op::Apply { token, slot, cmd, args, program: true };
         let charge = PairCharge::request(&op);
-        Some(FanLegOp { op, charge })
+        FanLegOp { op, charge }
     }
 }
 
@@ -901,7 +907,7 @@ mod tests {
 
     fn leg(plane: &mut PlaneFabric) -> super::FanLegOp<'static> {
         let token = plane.next_token();
-        PubFanArgv::new(b"chan", b"payload", None).op(token, 2).expect("five slices fit")
+        PubFanArgv::new(b"chan", b"payload", None).op(token, 2)
     }
 
     /// A fan with no leg left to await settles on its first poll.
@@ -1068,7 +1074,7 @@ mod tests {
         let refused = Cell::new(0);
         let mut legs = FanLegs::open(&mut reserve, &refused);
         let token = plane.next_token();
-        let leg = PubFanArgv::new(b"chan", &big[..16 << 20], None).op(token, 2).expect("fits");
+        let leg = PubFanArgv::new(b"chan", &big[..16 << 20], None).op(token, 2);
         assert_eq!(plane.stage_fan_leg(&mut legs, PEER, &leg), Ok(()), "the leg waited on bytes");
         assert_eq!(refused.get(), 0);
         settle(legs);
