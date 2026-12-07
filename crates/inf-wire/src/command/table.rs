@@ -460,7 +460,7 @@ fn load_raw(name: &[u8]) -> [u64; 2] {
 }
 
 /// The table. Empty until `INF.IDX` and `INF.QL` enter with their handlers.
-#[cfg(not(feature = "bench-fixture"))]
+#[cfg(any(not(feature = "bench-fixture"), inf_canary_bench_fixture_dropped))]
 static ROWS: [CommandRow; 0] = [];
 
 /// The table of a bench build (`bench-fixture`, never a shipping one): one
@@ -470,7 +470,8 @@ static ROWS: [CommandRow; 0] = [];
 /// `INF.QL`'s form, whose handler answers "not served" and changes nothing
 /// until that row enters; the build then refuses the two together (two forms
 /// share a `SubId`), so the fixture lives until a real row can stand in.
-#[cfg(feature = "bench-fixture")]
+/// Canary: `inf_canary_bench_fixture_dropped` builds the bench table empty.
+#[cfg(all(feature = "bench-fixture", not(inf_canary_bench_fixture_dropped)))]
 static ROWS: [CommandRow; 1] = [CommandRow {
     id: TableId::InfQl,
     name: "BENCH_FIXTURE",

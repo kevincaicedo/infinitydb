@@ -35,8 +35,10 @@
 //!   holds) and reads every cell's `table_commands_resolved_cell`. Unless
 //!   their sum rose above zero, no command reached the table lane, nothing
 //!   the legs read judges the fork, and the run is `VACUOUS` with no load
-//!   leg run. A candidate built without `bench-fixture` reads `VACUOUS`. The
-//!   base is not read: a base from before the table holds no lane.
+//!   leg run. A candidate built without `bench-fixture`, or with
+//!   `--cfg inf_canary_bench_fixture_dropped` (the planted-bug canaries' row),
+//!   reads `VACUOUS`. The base is not read: a base from before the table
+//!   holds no lane.
 //! - **Both sides of the load.** The generator's own CPU over each leg
 //!   (`utime + stime` of this process from `/proc`, warm-up included, in
 //!   cores) is printed beside its throughput; a leg whose generator used

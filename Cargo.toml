@@ -98,6 +98,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_base_other_refused)',
     'cfg(inf_canary_base_prefix_names)',
     'cfg(inf_canary_begin_wipes_open)',
+    'cfg(inf_canary_bench_fixture_dropped)',
     'cfg(inf_canary_boot_payload_infallible)',
     'cfg(inf_canary_boot_reservation_ignored)',
     'cfg(inf_canary_borrow_loops)',
