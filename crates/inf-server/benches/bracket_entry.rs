@@ -153,7 +153,7 @@ fn buffers(frames: &[Vec<u8>; 2], commands: usize) -> Vec<(Vec<u8>, usize)> {
     let mut next = (Vec::with_capacity(BenchRig::BUFFER_BYTES), 0);
     for command in 0..commands {
         if next.1 == per_buffer {
-            out.push(core::mem::replace(&mut next, (Vec::new(), 0)));
+            out.push(core::mem::take(&mut next));
         }
         next.0.extend_from_slice(&frames[command % 2]);
         next.1 += 1;
@@ -194,14 +194,6 @@ fn exchange(rig: &mut BenchRig, fd: i32, request: &[u8]) -> Vec<u8> {
         written.extend_from_slice(&more);
     }
     written
-}
-
-/// `INFO stats`' `field`, read through the connection.
-fn info_field(rig: &mut BenchRig, fd: i32, field: &str) -> Option<u64> {
-    let reply = exchange(rig, fd, &frame(&[b"INFO", b"stats"]));
-    let text = String::from_utf8_lossy(&reply);
-    let line = text.lines().find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))?;
-    line.trim().parse().ok()
 }
 
 /// A run's commands a round: the default, or a smoke's.
@@ -251,11 +243,9 @@ fn rounds(rig: &mut BenchRig, fd: i32, command: Command, counts: &Counts) -> Rou
     Rounds { ns: samples[samples.len() / 2], answered, exact }
 }
 
-/// The control's plane: one `F64` index on `$.price` in database 0,
-/// declared and walked until its job ends; whether the walk read as one.
-fn control_plane() -> (BenchRig, bool) {
-    let mut rig = BenchRig::new();
-    rig.accept(CONTROL_FD);
+/// One `F64` index on `$.price` in the control's database 0, declared and
+/// walked until its job ends: whether the walk read as one.
+fn control_index(rig: &BenchRig) -> bool {
     let mut ks = rig.keyspace_mut();
     ks.idx_create(IndexSpec {
         id: IndexId(1),
@@ -275,15 +265,18 @@ fn control_plane() -> (BenchRig, bool) {
             break;
         }
     }
-    drop(ks);
     println!("row=entry_control_walk completed={completed} active={active}");
-    (rig, completed == 1 && active == 0)
+    completed == 1 && active == 0
 }
 
 /// Both `JSON.SET` rows on the control's plane, untimed: whether its commits
 /// rose by its commands on each. `None` on a leg that counts no commit.
 fn control(counts: &Counts) -> Option<bool> {
-    let (mut rig, mut live) = control_plane();
+    let mut rig = BenchRig::new();
+    rig.accept(CONTROL_FD);
+    // A leg that counts no commit runs no control.
+    leg::bracket_commits(&mut rig, CONTROL_FD)?;
+    let mut live = control_index(&rig);
     let (frames, reply) = Command::JsonSet.wire();
     let buffers = buffers(&frames, counts.commands);
     for entry in [Entry::ParseStage, Entry::Inline] {
@@ -439,6 +432,10 @@ mod leg {
 
     /// `idx_bracket_commits`, read by `INFO` on `fd`.
     pub fn bracket_commits(rig: &mut BenchRig, fd: i32) -> Option<u64> {
-        Some(info_field(rig, fd, "idx_bracket_commits").expect("INFO renders the commits"))
+        let reply = exchange(rig, fd, &frame(&[b"INFO", b"stats"]));
+        let text = String::from_utf8_lossy(&reply);
+        let field = "idx_bracket_commits:";
+        let count = text.lines().find_map(|line| line.strip_prefix(field)?.trim().parse().ok());
+        Some(count.expect("INFO renders the commits"))
     }
 }
