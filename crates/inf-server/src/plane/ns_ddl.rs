@@ -1155,7 +1155,8 @@ fn too_many_args_reply(proto: Protocol) -> OwnedReply {
 /// Why a send left no wait.
 #[derive(Debug)]
 pub(super) enum SendRefused {
-    /// The argv exceeds the codec's argument cap; carries the refusal.
+    /// The refusal the command answers: an argv past the codec's argument
+    /// cap, or a gate with no holders (derived never).
     Reply(OwnedReply),
     /// The task has every unit out (ADR-0177 D4): a fan settles its oldest
     /// leg and sends again. A command's first leg always finds one, since
@@ -1523,7 +1524,8 @@ pub(super) async fn send_apply_ns<
 pub(super) enum SendNow<'u> {
     /// Staged on the first attempt; the reply waiter is registered.
     Sent(GateWait<'u, OwnedOutcome>),
-    /// The argv exceeds the codec's argument cap; carries the refusal.
+    /// The refusal the command answers: an argv past the codec's argument
+    /// cap, or a gate with no holders (derived never).
     Refused(OwnedReply),
     /// No fabric credit on the first attempt, or no unit or holder free —
     /// the caller falls back to the async path, which waits for credits.
