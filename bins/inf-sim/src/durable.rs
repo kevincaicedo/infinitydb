@@ -932,8 +932,12 @@ impl DurableScenario {
         // ~40–240 ops.
         scenario.esec_think_ns_max = 3_000_000_000;
         scenario.ops_per_writer = 60_000;
-        // A quiet cell checkpoints tiny images: the section-bound arm's
-        // engagement witness is not this scenario's subject.
+        // No automatic checkpoint: a footer's push syncs the log (ADR-0221
+        // D2), so the quiet cell's checkpoints would hide a lost tick from
+        // the survival audit. Inside a 256 KiB segment the tick is then the
+        // log's one sync: `inf_canary_everysec_no_successor` loses acked
+        // records there.
+        scenario.ckpt_interval_bytes = 0;
         scenario.ckpt_section_bound = None;
         scenario.io_mode = SegmentIoMode::Direct;
         scenario.frames_in_flight = 1 + ((seed / 2) % 4) as u8;
