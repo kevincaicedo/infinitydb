@@ -1980,7 +1980,6 @@ impl core::fmt::Debug for CellExecutor {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test-only: a child test reads its role")]
 mod tests {
     //! The owner lane's bound, which no public path reaches before 2⁶⁰ clones.
 
@@ -2065,6 +2064,7 @@ mod tests {
     /// runs its own binary on itself, the child cloning at the bound, and requires the child to
     /// die by `SIGABRT`.
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "test-only: the child reads its role")]
     #[cfg(unix)]
     #[cfg_attr(miri, ignore = "the test spawns a process, which Miri does not")]
     fn an_owner_lane_clone_at_the_bound_aborts() {

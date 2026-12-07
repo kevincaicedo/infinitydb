@@ -21,6 +21,7 @@
 //! refusal.
 
 use std::io;
+use std::path::PathBuf;
 
 use inf_log::fs::{BatchEnd, DirStream, NameBatch, OpenedDir, Removal, SegmentFs, remove_listed};
 use inf_log::manifest::TierNsManifest;
@@ -74,9 +75,11 @@ enum MapStage<F: SegmentFs> {
 enum DropSweep<F: SegmentFs> {
     /// The listing, not opened yet.
     Open,
-    /// The held listing, at `next` in its batch; `removed` counts the
-    /// sweep's `Removed`.
+    /// The held listing of `cold`, at `next` in its batch; `removed` counts
+    /// the sweep's `Removed`. The directory's path is built once, at the
+    /// open, not again for each name.
     Listing {
+        cold: PathBuf,
         stream: F::DirStream,
         batch: Box<NameBatch>,
         next: usize,
@@ -107,8 +110,7 @@ impl<F: SegmentFs> TierMapWalk<F> {
 }
 
 /// Charges one unit's work at the `limits` prices (ADR-0174 A1.2), the
-/// prices the step judge reads the filesystem at. The planted canary of the
-/// hand-over's prices charges nothing here either.
+/// prices the step judge reads the filesystem at.
 fn charge(budget: &mut StepBudget, work: MapWork) {
     let bytes = work
         .file_ops
@@ -220,23 +222,24 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         budget: &mut StepBudget,
     ) -> io::Result<MapStage<F>> {
         let ns = *walk.dropped.get(at).ok_or_else(|| io_msg("a sweep past its list".into()))?;
-        let cold = self.shard_dir.join(format!("ns-{}", ns.0)).join("cold");
         let fs = self.fs.as_ref().ok_or_else(|| io_msg("a sweep with no filesystem".into()))?;
         let mut work = MapWork::default();
         let next = match sweep {
             DropSweep::Open => {
                 work.file_ops += 1;
+                let cold = self.shard_dir.join(format!("ns-{}", ns.0)).join("cold");
                 match fs.open_listing(&cold)? {
                     OpenedDir::Absent => next_dropped(walk, at),
                     OpenedDir::Open(stream) => {
                         let batch = Box::new(NameBatch::new());
                         let end = BatchEnd::More;
-                        let sweep = DropSweep::Listing { stream, batch, next: 0, end, removed: 0 };
+                        let sweep =
+                            DropSweep::Listing { cold, stream, batch, next: 0, end, removed: 0 };
                         MapStage::Dropped { at, sweep }
                     }
                 }
             }
-            DropSweep::Listing { mut stream, mut batch, next, end, mut removed } => {
+            DropSweep::Listing { cold, mut stream, mut batch, next, end, mut removed } => {
                 if let Some(name) = batch.name(next) {
                     work.file_ops += 1;
                     work.ram_units += 1;
@@ -245,14 +248,15 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                     if removal == Removal::Removed || cfg!(inf_canary_recover_sweep_gone_counted) {
                         removed += 1;
                     }
-                    let sweep = DropSweep::Listing { stream, batch, next: next + 1, end, removed };
+                    let next = next + 1;
+                    let sweep = DropSweep::Listing { cold, stream, batch, next, end, removed };
                     MapStage::Dropped { at, sweep }
                 } else if end == BatchEnd::More {
                     work.file_ops += 1;
                     let end = stream.next_batch(&mut batch)?;
                     MapStage::Dropped {
                         at,
-                        sweep: DropSweep::Listing { stream, batch, next: 0, end, removed },
+                        sweep: DropSweep::Listing { cold, stream, batch, next: 0, end, removed },
                     }
                 } else {
                     drop(stream);

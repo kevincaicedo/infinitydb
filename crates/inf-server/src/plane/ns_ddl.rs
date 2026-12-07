@@ -1,6 +1,7 @@
 //! Namespace DDL and checkpoint programs: `INF.NS CREATE/DROP/SET`, the
 //! catalog fan to every cell (`CREATE` and `DROP` persist before they
-//! fan, ADR-0103 and ADR-0186 D1; `SET` fans first, ADR-0015 D3),
+//! fan, and every cell applies one only after the writer's answer,
+//! ADR-0103 and ADR-0189 D5; `SET` fans first, ADR-0015 D3),
 //! rollback, and the apply-send path with its credit wait. Each DDL reads
 //! the catalog writer's answer through its own token and owes the writer
 //! a notice once its fan is done (ADR-0189 D2, D5).
@@ -143,10 +144,19 @@ impl Admission {
         shared: &Rc<Shared<O, F>>,
         control: &ControlHandle,
     ) -> bool {
-        let Some(Admission::First(unit)) = admission.take() else {
-            control.note_ddl_repaced();
-            *admission = Some(Admission::Paced);
-            return false;
+        let unit = match admission.take() {
+            Some(Admission::First(unit)) => unit,
+            Some(Admission::Paced) => {
+                control.note_ddl_repaced();
+                *admission = Some(Admission::Paced);
+                return false;
+            }
+            // A memory DDL holds no pacing unit, and the writer answers it
+            // `Paceable` never: no pace, and no repace counted.
+            None => {
+                debug_assert!(false, "a DDL with no tombstone admission paced");
+                return false;
+            }
         };
         *admission = Some(Admission::Paced);
         control.note_ddl_paced();
@@ -165,12 +175,15 @@ impl Admission {
         shared: &Rc<Shared<O, F>>,
         control: &ControlHandle,
     ) {
+        // The canary's test first: a plain build never reads the gauge word,
+        // since the cap is the writer's verdict and the word has no decision
+        // reader (ADR-0189 D6, D11).
+        if !cfg!(inf_canary_ns_cap_from_gauges) || admission.is_none() {
+            return;
+        }
         let gauges = control.tombstone_gauges();
         let after_ready = usize::from(gauges.live - gauges.ready.min(gauges.live));
-        if cfg!(inf_canary_ns_cap_from_gauges)
-            && admission.is_some()
-            && after_ready >= crate::control::DROPPED_NS_MAX
-        {
+        if after_ready >= crate::control::DROPPED_NS_MAX {
             Admission::pace(admission, shared, control).await;
         }
     }
@@ -746,20 +759,20 @@ fn ddl_refusal_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
         DdlRefusal::NameExists => ns_error_reply(shared, proto, inf_store::NsError::Exists),
         DdlRefusal::PendingConflict => error_reply(shared, proto, DDL_PENDING_CONFLICT),
         DdlRefusal::IdNotNext => error_reply(shared, proto, DDL_ID_NOT_NEXT),
-        DdlRefusal::TombstoneCapacity(TombstoneHeld::Paceable | TombstoneHeld::Busy) => {
-            control.note_capacity_refused(true);
+        DdlRefusal::TombstoneCapacity(held @ (TombstoneHeld::Paceable | TombstoneHeld::Busy)) => {
+            control.note_capacity_refused(held);
             error_reply(shared, proto, Refusal::CapacityBusy(Domain::Catalog).render())
         }
-        DdlRefusal::TombstoneCapacity(TombstoneHeld::Limit) => {
-            control.note_capacity_refused(false);
+        DdlRefusal::TombstoneCapacity(held @ TombstoneHeld::Limit) => {
+            control.note_capacity_refused(held);
             error_reply(shared, proto, Refusal::LimitReached(Domain::Catalog).render())
         }
-        DdlRefusal::TieredCapacity(TieredHeld::Busy) => {
-            control.note_tiered_refused(true);
+        DdlRefusal::TieredCapacity(held @ TieredHeld::Busy) => {
+            control.note_tiered_refused(held);
             error_reply(shared, proto, Refusal::CapacityBusy(Domain::TieredNamespace).render())
         }
-        DdlRefusal::TieredCapacity(TieredHeld::Limit) => {
-            control.note_tiered_refused(false);
+        DdlRefusal::TieredCapacity(held @ TieredHeld::Limit) => {
+            control.note_tiered_refused(held);
             error_reply(shared, proto, Refusal::LimitReached(Domain::TieredNamespace).render())
         }
     }
@@ -1614,7 +1627,6 @@ fn db_nibble(db: u16) -> u8 {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test-only: a child test reads its role")]
 mod tests {
     use core::pin::pin;
     use core::task::{Context, Poll, Waker};
@@ -1880,6 +1892,7 @@ mod tests {
     /// also dies by `SIGABRT`, of its second panic, which is why the
     /// panics are counted.
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "test-only: the child reads its role")]
     #[cfg(unix)]
     #[cfg_attr(miri, ignore = "the test spawns a process, which Miri does not")]
     fn a_stage_that_unwinds_stops_the_process() {
