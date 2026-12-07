@@ -168,13 +168,16 @@ impl Admission {
     ) {
         let gauges = control.tombstone_gauges();
         let after_ready = usize::from(gauges.live - gauges.ready.min(gauges.live));
-        if cfg!(inf_canary_ns_cap_from_gauges)
-            && admission.is_some()
-            && after_ready >= crate::control::DROPPED_NS_MAX
-        {
+        if after_ready >= crate::control::DROPPED_NS_MAX {
             Admission::pace(admission, shared, control).await;
         }
     }
+        // The canary's test first: a plain build never reads the gauge word,
+        // since the cap is the writer's verdict and the word has no decision
+        // reader (ADR-0189 D6, D11).
+        if !cfg!(inf_canary_ns_cap_from_gauges) || admission.is_none() {
+            return;
+        }
 }
 
 /// One command on this cell's namespace `ns`, executed into a pool reply
