@@ -2539,6 +2539,11 @@ mod tests {
 
     /// A fabric gate of 8 holders on a census of its own, at cell 1.
     fn fabric_gate(units: u32) -> RefCell<FabricGate<u64>> {
+        fabric_gate_with(units)
+    }
+
+    /// [`fabric_gate`], its values orphaned to the cleanup `C`.
+    fn fabric_gate_with<C: Cleanup<u64>>(units: u32) -> RefCell<FabricGate<u64, C>> {
         let (census, _mark) = CapCensus::new(inf_foundation::CellId(1));
         let holders = Cap::entries::<8>("test-gate-holders", CapFill::Serving);
         let nodes = wait_nodes(&census);
@@ -2677,33 +2682,72 @@ mod tests {
         assert_eq!(one.free(), 1, "a refused reserve keeps no unit");
     }
 
-    /// A model fabric holder: what its key's request awaits.
+    /// A model fabric holder: what its key's request awaits, and a recorded
+    /// hop's send time.
     #[derive(Debug, PartialEq, Eq, Clone, Copy)]
     enum FabricModel {
-        Awaiting,
+        Awaiting(Option<u64>),
         Delivered(u64),
         Orphaned,
     }
 
+    thread_local! {
+        /// The values [`Counted`] took on this thread: their count and sum.
+        static ORPHANED: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    /// A cleanup that counts the values it takes, so a test reads what a
+    /// gate handed to its cleanup.
+    struct Counted;
+
+    impl Cleanup<u64> for Counted {
+        fn orphan(value: u64) {
+            ORPHANED.with(|taken| {
+                let (count, sum) = taken.get();
+                taken.set((count + 1, sum.wrapping_add(value)));
+            });
+        }
+    }
+
+    /// The model's cleanup and round trips: what the gate's must equal.
+    #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+    struct FabricTally {
+        orphaned: u64,
+        orphaned_sum: u64,
+        trips: u64,
+        trips_sum: u64,
+    }
+
+    impl FabricTally {
+        fn orphan(&mut self, value: u64) {
+            self.orphaned += 1;
+            self.orphaned_sum = self.orphaned_sum.wrapping_add(value);
+        }
+    }
+
     /// Seeded operations on a fabric gate of 8 holders and 8 units, against
     /// a `BTreeMap<key, state>` that shares no code with it (ADR-0177 D4's table):
-    /// reserves registered or dropped, completions of live, finished and
-    /// never-minted keys, polls and drops. Every answer, and after every step
-    /// the holders taken and the `stale` and `full` counts, equal the
-    /// model's.
+    /// reserves registered, with a send time or without, or dropped,
+    /// completions of live, finished and never-minted keys, polls and drops.
+    /// Every answer, and after every step the holders taken, the `stale` and
+    /// `full` counts, the values the gate's cleanup took (a counting one)
+    /// and the recorded hops' round trips, equal the model's.
     #[test]
     fn the_fabric_gate_holds_what_its_model_holds() {
         const CAP: usize = 8;
-        let gate = fabric_gate(CAP as u32);
+        let gate = fabric_gate_with::<Counted>(CAP as u32);
         let units = gate.borrow().units(CAP as u32).expect("every unit");
         let mut model: BTreeMap<u64, FabricModel> = BTreeMap::new();
         let mut finished: Vec<u64> = Vec::new();
         let (mut stale, mut full) = (0u64, 0u64);
-        let mut waits: Vec<(u64, GateWait<'_, u64>)> = Vec::new();
+        let mut tally = FabricTally::default();
+        let taken_before = ORPHANED.with(Cell::get);
+        let mut waits: Vec<(u64, GateWait<'_, u64, Counted>)> = Vec::new();
         let mut rng = inf_foundation::rng::SplitMix64::new(0x6761_7465_0000_00E6);
         let mut cx = Context::from_waker(Waker::noop());
-        let (mut orphan_frees, mut seconds) = (0u32, 0u32);
+        let (mut orphan_frees, mut seconds, mut unknown, mut parked_drops) = (0u32, 0, 0, 0);
         for step in 0..20_000u32 {
+            let now = u64::from(step) * 10;
             let roll = rng.next_u64();
             match roll % 5 {
                 0 => {
@@ -2718,8 +2762,9 @@ mod tests {
                                 drop(permit);
                                 finished.push(key);
                             } else {
-                                waits.push((key, permit.register(&gate, None)));
-                                model.insert(key, FabricModel::Awaiting);
+                                let sent = (roll & 16 != 0).then_some(now);
+                                waits.push((key, permit.register(&gate, sent.map(Nanos))));
+                                model.insert(key, FabricModel::Awaiting(sent));
                             }
                         }
                         FabricAdmission::NoUnit => {
@@ -2733,7 +2778,10 @@ mod tests {
                     }
                 }
                 1 => {
-                    let pool = model.len() + finished.len();
+                    // Half the completions name a live key, so a second
+                    // completion of a delivered holder is drawn too.
+                    let live = roll & 32 != 0 && !model.is_empty();
+                    let pool = if live { model.len() } else { model.len() + finished.len() };
                     if pool == 0 {
                         continue;
                     }
@@ -2744,23 +2792,35 @@ mod tests {
                     };
                     let value = rng.next_u64();
                     let expected = match model.get(&key).copied() {
-                        Some(FabricModel::Awaiting) => {
+                        Some(FabricModel::Awaiting(sent)) => {
                             model.insert(key, FabricModel::Delivered(value));
+                            if let Some(sent) = sent {
+                                tally.trips += 1;
+                                tally.trips_sum += now - sent;
+                            }
                             Delivery::Delivered
                         }
                         Some(FabricModel::Orphaned) => {
                             model.remove(&key);
                             finished.push(key);
                             orphan_frees += 1;
+                            tally.orphan(value);
                             Delivery::Orphan
                         }
-                        Some(FabricModel::Delivered(_)) | None => {
+                        Some(FabricModel::Delivered(_)) => {
                             seconds += 1;
                             stale += 1;
+                            tally.orphan(value);
+                            Delivery::Orphan
+                        }
+                        None => {
+                            unknown += 1;
+                            stale += 1;
+                            tally.orphan(value);
                             Delivery::Orphan
                         }
                     };
-                    let got = FabricGate::complete(&gate, key, value, Nanos(1));
+                    let got = FabricGate::complete(&gate, key, value, Nanos(now));
                     assert_eq!(got, expected, "step {step}: key {key:#x}");
                 }
                 2 if !waits.is_empty() => {
@@ -2782,10 +2842,16 @@ mod tests {
                     let (key, wait) = waits.swap_remove(at);
                     drop(wait);
                     match model[&key] {
-                        FabricModel::Awaiting => {
+                        FabricModel::Awaiting(_) => {
                             model.insert(key, FabricModel::Orphaned);
                         }
-                        FabricModel::Delivered(_) | FabricModel::Orphaned => {
+                        FabricModel::Delivered(value) => {
+                            model.remove(&key);
+                            finished.push(key);
+                            parked_drops += 1;
+                            tally.orphan(value);
+                        }
+                        FabricModel::Orphaned => {
                             model.remove(&key);
                             finished.push(key);
                         }
@@ -2797,10 +2863,22 @@ mod tests {
             assert_eq!(gate.borrow().stale(), stale, "fabric-stale: step {step}");
             assert_eq!(gate.borrow().full(), full, "fabric-full: step {step}");
             assert_eq!(units.free() as usize, CAP - waits.len(), "fabric-units: step {step}");
+            let (count, sum) = {
+                let gate = gate.borrow();
+                (gate.round_trips().count(), gate.round_trips().sum())
+            };
+            assert_eq!((count, sum), (tally.trips, tally.trips_sum), "fabric-trips: step {step}");
+            let (taken, taken_sum) = ORPHANED.with(Cell::get);
+            let cleaned = (taken - taken_before.0, taken_sum.wrapping_sub(taken_before.1));
+            let expected = (tally.orphaned, tally.orphaned_sum);
+            assert_eq!(cleaned, expected, "fabric-cleanup: step {step}");
         }
         assert!(orphan_frees > 0, "VACUOUS: no orphan met its late completion");
-        assert!(seconds > 0, "VACUOUS: no completion was stale");
+        assert!(seconds > 0, "VACUOUS: no delivered holder met a second completion");
+        assert!(unknown > 0, "VACUOUS: no completion named a finished key");
         assert!(full > 0, "VACUOUS: the gate never filled");
+        assert!(parked_drops > 0, "VACUOUS: no delivered value was dropped with its wait");
+        assert!(tally.trips > 0, "VACUOUS: no recorded hop was delivered");
     }
 
     /// A recorded hop's holder keeps its send time, and the gate records its
