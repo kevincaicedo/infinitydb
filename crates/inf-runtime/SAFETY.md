@@ -222,6 +222,21 @@ runs of its own; and `tests/waker_race.rs` on the pinned schedules above;
 Loom models the lane's protocol on `inf_foundation::wake`'s own types.
 Neither models the kernel, and none of this rests on one.
 
+The pinned races' canary is review-only: no lane runs Miri on a planted
+build, and the canary lane has no Miri row. Its plant adds to the stack's
+`waker_foreign_ops` after a foreign call's swap and push
+(`inf_canary_wake_count_after_push`, the plant the Loom row runs), and the
+race step's own command on the planted build must be red on most seeds:
+
+```sh
+RUSTFLAGS="--cfg inf_canary_wake_count_after_push" \
+MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-preemption-rate=0.002 -Zmiri-many-seeds=0..32" \
+  cargo +nightly miri test -p inf-runtime --test waker_race -- --test-threads=1
+```
+
+A Miri or toolchain change that moves the window out of the pinned seeds'
+reach leaves the step green; this run, by hand, is what shows it.
+
 `waker_ref` builds a borrowed view in `ManuallyDrop`, so the executor's own
 polls take no count; the future pays an owner-lane count only if it clones
 the waker.
