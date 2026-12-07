@@ -2144,6 +2144,30 @@ fn a_store_ends_its_64_walks_in_one_tick() {
     assert_eq!(entries(&ks, 64), expected(&in_turn_docs(4)));
 }
 
+/// A tick keeps a store's turn from one pick to the next only until a slice
+/// of that store, which resets it for every job of the store (ADR-0223 D16).
+/// Index 1 walks, and the rotation puts index 2's job first, so the tick's
+/// first pick reads the store's turn at index 2's job and then slices index
+/// 1's walk to its end. The next pick reads index 2's turn again: read afresh,
+/// index 2 begins and ends in that tick; read stale, it waits a tick.
+#[test]
+fn a_stores_next_walk_begins_in_the_tick_its_last_ends() {
+    let mut ks = in_turn(4, &[1, 2], 1024);
+    ks.idx_backfill_tick(NOW, SLICE);
+    assert!(matches!(phase(&ks, 1), AttachState::Building(_)), "VACUOUS: index 1 walks");
+    assert_eq!(phase(&ks, 2), AttachState::Queued, "VACUOUS: index 2 waits");
+    let order: Vec<IndexId> = ks.idx_backfill_progress().iter().map(|row| row.id).collect();
+    assert_eq!(order, [IndexId(2), IndexId(1)], "VACUOUS: index 2's job is not first");
+    let budget = BackfillBudget { max_docs: 1 << 20, max_steps: 1 << 20 };
+    let tick = ks.idx_backfill_tick(NOW, budget);
+    assert_eq!(
+        (phase(&ks, 1), phase(&ks, 2), tick.completed),
+        (AttachState::Converged, AttachState::Converged, 2),
+        "the store's next walk waited past the tick its last ended"
+    );
+    assert_eq!(entries(&ks, 2), expected(&in_turn_docs(4)));
+}
+
 /// 64 stores, the 16 numbered and 48 named, each of `docs` documents `{"b":n}`
 /// and one job: index `n + 1` on store `n`'s `$.b`, declared after the writes.
 fn one_job_a_store(docs: u64) -> Keyspace {
