@@ -100,10 +100,10 @@ fn lose_token((span, token): Begun<'_>) {
     drop(span);
 }
 
-/// Steps of the planted zero-index tax's chain: a placeholder until the
-/// bench's sizing run reads the least whose shift reaches 2.5 times its line
-/// (2 % of a row's figure) on both `JSON.SET` rows; the sized value is set
-/// here in the same change as on the measured candidate's checkout.
+/// Steps of the planted zero-index tax's chain, sized: the least the bench's
+/// sizing run reads whose shift reaches 2.5 times its line (2 % of a row's
+/// figure) on both `JSON.SET` rows. The claim's runner refuses unless this
+/// value, the measured candidate's and the sizing's agree.
 #[cfg(inf_canary_zero_index_tax)]
 const TAX_STEPS: u32 = 8;
 
