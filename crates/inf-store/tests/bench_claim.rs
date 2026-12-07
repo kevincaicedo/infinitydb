@@ -106,11 +106,15 @@ fn the_shift_reads_the_84th_difference() {
     let even: Vec<f64> = base.iter().map(|b| b + 10.0).collect();
     let at = shift(&even, &base);
     assert!((at.estimate - 10.0).abs() < 1e-9 && at.lower < 10.0, "{} {}", at.estimate, at.lower);
-    // Differences c − b over c, b in 0..16 shifted by 10: the 84th smallest.
+    // Figures with no tie among their differences: the bound is the 84th
+    // smallest, not its neighbour.
+    let base: Vec<f64> = (0..SEEDS).map(|n| (n as f64).powf(1.5)).collect();
+    let candidate: Vec<f64> = (0..SEEDS).map(|n| 10.0 + (n as f64).sqrt() * 3.1).collect();
     let mut all: Vec<f64> =
-        (0..16).flat_map(|c| (0..16).map(move |b| f64::from(c - b) + 10.0)).collect();
+        candidate.iter().flat_map(|c| base.iter().map(move |b| c - b)).collect();
     all.sort_by(f64::total_cmp);
-    assert_eq!(at.lower, all[83]);
+    assert!(all[82] < all[83] && all[83] < all[84], "the fixture has no tie at the rank");
+    assert_eq!(shift(&candidate, &base).lower, all[83]);
 }
 
 /// The claim's 50 runs: the A/A, then each seed's three legs rotated by
@@ -288,8 +292,12 @@ fn each_judged_clause_reads_its_word() {
     count_aa.counts[2] = count_of(119.3, 1.0);
     assert_eq!(word(&count_aa), "VOID");
     let mut turbo = row(0.0, 19.0);
-    turbo.turbo_off = false;
+    turbo.turbo_off = claim::turbo_off("1", "0");
     assert_eq!(word(&turbo), "VOID");
+    for (start, end) in [("0", "1"), ("unknown", "1"), ("1", "")] {
+        assert!(!claim::turbo_off(start, end), "{start} {end}");
+    }
+    assert!(claim::turbo_off("1", "1"));
     assert_eq!(word(&row(5.0, 19.0)), "REJECT", "5 ns past a δ of 2 ns");
     let mut unplanted = row(0.0, 19.0);
     unplanted.plant_calls = 0.0;
