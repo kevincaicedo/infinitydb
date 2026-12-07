@@ -414,7 +414,7 @@ enum Move {
     Patch { store: usize, key: u8 },
     Died { store: usize, key: u8, a: Arr, b: Arr, s: Strs },
     Void { store: usize, key: u8, field: Path, a: Arr, b: Arr, s: Strs },
-    Gate { store: usize, key: u8 },
+    Gate { store: usize, key: u8, volatile: bool },
     Evict { expiry: bool },
     Run { per_store: bool },
     GateTwo { store: usize, pick: u8, gap: u8, docs: [(Arr, Arr, Strs); 2] },
@@ -503,7 +503,8 @@ fn arb_move() -> impl Strategy<Value = Move> {
         1 => (store.clone(), key.clone(), arb_field(), arb_doc()).prop_map(
             |(store, key, field, (a, b, s))| Move::Void { store, key, field, a, b, s }
         ),
-        1 => (store.clone(), key.clone()).prop_map(|(store, key)| Move::Gate { store, key }),
+        1 => (store.clone(), key.clone(), any::<bool>())
+            .prop_map(|(store, key, volatile)| Move::Gate { store, key, volatile }),
         1 => any::<bool>().prop_map(|expiry| Move::Evict { expiry }),
         1 => any::<bool>().prop_map(|per_store| Move::Run { per_store }),
         1 => (store.clone(), key.clone(), 1..KEYS, arb_doc(), arb_doc()).prop_map(
@@ -597,6 +598,8 @@ struct Engaged {
     /// Deaths at a bracket's gate, outside one, and the builders they parked.
     gate_deaths: u64,
     gate_own_key: u64,
+    /// Gates over a held key that survives them: the commit re-reads it.
+    gate_own_survives: u64,
     deaths: u64,
     /// No floor: a hook parks a builder only for a dying document the builder
     /// alone cannot hold, which a write would have refused or noted, so only
@@ -1159,7 +1162,9 @@ impl Judge {
             Move::Void { store, key, field, a, b, s } => {
                 self.died(ks, (store, key), Lane::Pruned(field), (a, b, s), engaged)?
             }
-            Move::Gate { store, key } => self.gate(ks, &before, (store, key), engaged)?,
+            Move::Gate { store, key, volatile } => {
+                self.gate(ks, &before, (store, key, volatile), engaged)?;
+            }
             Move::Evict { expiry: true } => {
                 self.now = Nanos(self.now.0 + LATER_NS);
                 let victims = self.victims();
@@ -1170,7 +1175,7 @@ impl Judge {
                 let victims = self.victims();
                 let mut run = ks.death_run();
                 evict_pass(ks, self.now, &mut run);
-                ks.death_run_end(run, self.now);
+                ks.death_run_end(run);
                 let dead = self.probe(ks, &victims);
                 self.deaths(ks, &before, &dead, engaged)?;
             }
@@ -1480,16 +1485,18 @@ impl Judge {
     /// `JSON.SET k $` whose OOM gate, inside its bracket, evicts every
     /// volatile key it reaches, `k` too: the command answers `-OOM` and
     /// writes nothing, so only the hooks move a state (ADR-0223 D9, D17).
-    /// `k` is made volatile first, so its own death at its gate is drawn
-    /// wherever it holds a value.
+    /// Half the draws make `k` volatile first, so its own death at its gate is
+    /// drawn wherever it holds a value; in the others a held `k` survives the
+    /// gate, and the commit re-reads it from the store.
     fn gate(
         &mut self,
         ks: &mut Keyspace,
         before: &Phases,
-        (store, key): (usize, u8),
+        (store, key, volatile): (usize, u8, bool),
         engaged: &mut Engaged,
     ) -> TestCaseResult {
-        if self.docs[store].contains_key(&key) {
+        let held = self.docs[store].contains_key(&key);
+        if held && volatile {
             self.expire(ks, before, (store, key), false, engaged)?;
         }
         let key_b = key_bytes(key);
@@ -1510,6 +1517,8 @@ impl Judge {
         let dead = self.probe(ks, &victims);
         engaged.gate_deaths += u64::from(!dead.is_empty());
         engaged.gate_own_key += u64::from(dead.contains(&(store, key)));
+        let survives = held && !dead.contains(&(store, key));
+        engaged.gate_own_survives += u64::from(survives);
         self.deaths(ks, before, &dead, engaged)
     }
 
@@ -1618,7 +1627,7 @@ impl Judge {
         let walks_over = ks.idx_counters_total().alias_walk_over;
         let mut run = ks.death_run();
         evict_pass(ks, self.now, &mut run);
-        ks.death_run_end(run, self.now);
+        ks.death_run_end(run);
         let dead = self.probe(ks, &victims);
         prop_assert_eq!(&dead, &victims, "the family's member outlived its eviction");
         let walks_over = ks.idx_counters_total().alias_walk_over - walks_over;
@@ -1673,7 +1682,7 @@ impl Judge {
             dead.len()
         };
         let spent = run.is_spent();
-        ks.death_run_end(run, self.now);
+        ks.death_run_end(run);
         ks.death_run_for_test(DEATH_RUN_CHARGES_MAX);
         prop_assert!(died <= 1 + victims.len() - charging.len(), "a run of {} deaths", died);
         if per_store {
@@ -2317,7 +2326,7 @@ fn reap_all(ks: &mut Keyspace, now: Nanos) -> TestCaseResult {
         }
         let mut run = ks.death_run();
         ks.expire_tick(now, ExpiryBudget::UNBOUNDED, &mut run);
-        ks.death_run_end(run, now);
+        ks.death_run_end(run);
     }
     prop_assert!(ks.expiry_settled(now), "the wheels never caught up");
     Ok(())
@@ -2384,7 +2393,6 @@ fn a_schedule_keeps_every_index_state_judged() {
         ("two_keys", engaged.two_keys),
         ("shares_summed", engaged.shares_summed),
         ("move_under_build", engaged.move_under_build),
-        ("move_kept_rows", engaged.move_kept_rows),
         ("expires", engaged.expires),
         ("persists", engaged.persists),
         ("pruned", engaged.pruned),
@@ -2400,10 +2408,18 @@ fn a_schedule_keeps_every_index_state_judged() {
     for (name, count) in floors {
         assert!(count > 0, "VACUOUS: {name} never reached ({engaged:?})");
     }
-    // A run's cut and a gate's own key: each move makes its keys volatile, so each
-    // is drawn often, not once.
-    for (name, count) in [("gate_own_key", engaged.gate_own_key), ("runs_cut", engaged.runs_cut)] {
-        assert!(count >= 50, "VACUOUS: {name} reached {count} times, under 50 ({engaged:?})");
+    // A run's cut, a gate's own key and its survival: each drawn often, not
+    // once; a move that leaves a builder kept, under fewer draws.
+    let floors = [
+        ("gate_own_key", engaged.gate_own_key, 50),
+        ("gate_own_survives", engaged.gate_own_survives, 50),
+        ("runs_cut", engaged.runs_cut, 50),
+        ("move_kept_rows", engaged.move_kept_rows, 10),
+    ];
+    for (name, count, floor) in floors {
+        println!("floor {name}: {count} (at least {floor})");
+        let red = format!("VACUOUS: {name} reached {count} times, under {floor}");
+        assert!(count >= floor, "{red} ({engaged:?})");
     }
 }
 

@@ -268,8 +268,9 @@ Status column tracks arrival.
   stops, the wheel cuts after the fire, the sweep after the chunk's death
   without walking that chunk. A gate it cut answers `-OOM` where its limit
   is still passed; the next tick goes on. `idx_death_runs_cut` counts a run
-  spent with work left: the gate still over its limit, the tick's expiry
-  behind `now` or its eviction over its target.
+  a loop of which stopped on its spent budget with a candidate left (one
+  predicate, `DeathRun::stops`): the expiry still behind `now`, or an
+  eviction over its target with a victim its policy may take.
 
 ## Backfill surface (M4.5-S05, ADR-0216 D7, D14–D19 — the backfill machine as built)
 

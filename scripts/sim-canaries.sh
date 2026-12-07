@@ -2066,6 +2066,9 @@ ordered_rows=(
   # A cell asks the path again, its ring pinned, before its first read (ADR-0222 D1): the device
   # probe lies after the first check. Planted, the second passes whatever the path names.
   "inf_canary_path_recheck_skipped crate-test infinityd test:owner_hold a_directory_replaced_in_the_device_probe_is_refused_before_its_log_is_read the path is asked again"
+  # A tick works out each store's turn once a slice, so one pick a slice (ADR-0223 D16).
+  # Planted, the pick runs once a job a slice, and the picks of 64 stores' ticks are not the ticks.
+  "inf_canary_pick_per_job crate-test inf-store test:index_maint_meter a_tick_of_64_stores_picks_once_a_slice the pick's count is the ticks"
   # A ring holds the one open description that is locked (ADR-0222 D3). Planted, it registers
   # another open of the same directory, whose lock is free.
   "inf_canary_pin_other_descriptor crate-test inf-runtime/uring test:owner_hold the_lock_outlives_the_holds_descriptor_in_the_ring_and_ends_with_it the ring alone holds the directory"
@@ -2350,6 +2353,16 @@ ordered_rows=(
   "inf_canary_ser_yield_early crate-test inf-doc lib sliced_steps_equal_the_whole_run_at_every_budget_pair a yield wrote nothing"
   # A step that yields under a bounded entry is not the value's end. Planted, it is taken for it.
   "inf_canary_ser_yield_is_ok crate-test inf-doc lib the_bounded_mapping_agrees_with_the_frozen_walker_at_every_limit the bounded verdict differs"
+  # A holder's removal stops on its meter only under a lowered start (ADR-0223 D15), and every
+  # cell's count of it reads 0 before each power cut, after each recovery and at the end. Planted
+  # (a premise plant), each cell's store takes a removal start of 0 before the writes of a life
+  # that ends in a cut (m45-backfill's raced phase, m45-sidecar's last tail), which no other check
+  # reads before the reboot builds its trees anew: only the read before the cut can see the count.
+  "inf_canary_sim_removal_lowered m45-backfill removal-degraded:"
+  "inf_canary_sim_removal_lowered m45-sidecar removal-degraded:"
+  # The crash matrix's index carriers read the same count at their end, one keyspace each. Planted,
+  # one carrier's store takes a removal start of 0 and rewrites a held document before its read.
+  "inf_canary_sim_removal_lowered crate-test inf-store test:index_maint_storm reservation_refusal_is_typed_and_mutates_nothing removal-degraded:"
   # A slab admits below its capacity now (ADR-0171 A1). Planted, it admits at it: with a slot
   # left the free chain is empty and `reserve` answers `Full` as before, so only a slab whose
   # every slot retired reads it, `Full` where `Exhausted`.
@@ -2477,6 +2490,10 @@ ordered_rows=(
   "inf_canary_trim_unbounded crate-test inf-store lib a_trim_step_keeps_to_its_budget on a budget of 1"
   # And so does the cell's MAINTAIN tick, over every marked tree's pools.
   "inf_canary_trim_unbounded crate-test inf-store lib a_tick_keeps_to_its_budget a tick of 0 freed"
+  # A tick keeps a store's turn until that store's slice resets it for every job of the store
+  # (ADR-0223 D16). Planted, the turn is kept for the job the pick met alone, so the store's
+  # other job reads its turn from before the slice.
+  "inf_canary_turn_slot_per_job crate-test inf-store test:index_maint_meter a_stores_next_walk_begins_in_the_tick_its_last_ends a store's turn read stale"
   # One walk a store (ADR-0223 D16). Planted, the turn and the walk's begin let a second begin.
   "inf_canary_two_builds_a_store crate-test inf-store test:index_maint_meter a_store_builds_one_index_at_a_time two indexes of one store building"
   # The bracket's end parks a noted build only where a key changed (ADR-0223 D17). Planted,

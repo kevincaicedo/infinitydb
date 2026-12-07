@@ -685,6 +685,7 @@ I	1	crates/inf-store/src/keyspace.rs	assert	the write's trim row binds within th
 C	1	crates/inf-store/src/keyspace.rs	expect	catalog decode validated the record	`crates/inf-store/src/catalog.rs:decode_index_record` runs `validate_index_program` on every decoded index record
 I	1	crates/inf-store/src/keyspace.rs	expect	just created	same-function sequencing: the entry was materialized / checked in the preceding statement
 I	1	crates/inf-store/src/keyspace/index.rs	expect	just rebuilt	same-function sequencing: the entry was materialized / checked in the preceding statement
+F	1	crates/inf-store/src/keyspace/index.rs	assert_eq	removal-degraded:{degraded}: a holder's removal stopped on its meter	test hosts only (`test-support` or `cfg(test)`, fenced from every shipping build): a crash-matrix carrier whose holder removal stopped on its meter fails its test naming the count (ADR-0223 D15)
 I	1	crates/inf-store/src/keyspace.rs	expect	just updated	same-function sequencing: the entry was materialized / checked in the preceding statement
 I	2	crates/inf-store/src/keyspace.rs	expect	materialized above	same-function sequencing: the entry was materialized / checked in the preceding statement
 I	1	crates/inf-store/src/keyspace/tiering.rs	expect	materialized above	same-function sequencing: the entry was materialized / checked in the preceding statement

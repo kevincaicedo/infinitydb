@@ -31,7 +31,9 @@ const NS: NsId = NsId(0);
 const NOW: Nanos = Nanos(1_000_000_000);
 const KEY: &[u8] = b"doc";
 const INDEX: IndexId = IndexId(1);
-/// Generated cases a run: each one seed.
+/// Generated cases a run unless `INF_PREMISE_CASES` sets more (400,000 for
+/// the prune's evidence, the nightly 10⁶): case n is seed n, so a longer run
+/// is the default's cases and then more.
 const CASES: u64 = 50_000;
 /// The least count of each engagement a verb owes a run.
 const ENGAGED_MIN: u32 = 16;
@@ -406,12 +408,21 @@ fn case(seed: u64, rig: &Rig, writes: &[&CommandMeta], engaged: &mut [Engaged]) 
 /// decides the prune, which a removal read as a write in place would leave
 /// stale.
 #[test]
+#[allow(clippy::disallowed_methods, reason = "test-only: the case count is an environment knob")]
 fn a_pruned_index_equals_a_rebuild_over_the_planes_verbs() {
+    // The knob sets more cases, never fewer: the engagement floors below are
+    // calibrated at the default, and a shorter run can read VACUOUS.
+    let cases = std::env::var("INF_PREMISE_CASES").map_or(CASES, |count| {
+        let cases: u64 =
+            count.parse().unwrap_or_else(|_| panic!("INF_PREMISE_CASES is a count, not {count:?}"));
+        assert!(cases >= CASES, "INF_PREMISE_CASES={cases} is below the default {CASES}");
+        cases
+    });
     let rig = Rig::new(1);
     let writes = writes();
     assert!(!writes.is_empty(), "VACUOUS: the registry holds no JSON write");
     let mut engaged: Vec<Engaged> = writes.iter().map(|_| Engaged::default()).collect();
-    for seed in 0..CASES {
+    for seed in 0..cases {
         case(seed, &rig, &writes, &mut engaged);
     }
     for (meta, engaged) in writes.iter().zip(&engaged) {
@@ -424,6 +435,7 @@ fn a_pruned_index_equals_a_rebuild_over_the_planes_verbs() {
         }
     }
     let removals = engaged.iter().filter(|engaged| engaged.removes).count();
+    println!("premise: {cases} cases over {} JSON writes", writes.len());
     assert!(removals > 0, "VACUOUS: the table classes no removal");
 }
 

@@ -1,6 +1,7 @@
 #![allow(
     clippy::disallowed_methods,
-    reason = "bench target: the wall clock is the instrument, not cell code"
+    reason = "bench target: the wall clock is the instrument and the environment its knob, not \
+              cell code"
 )]
 //! M4.5-S04 budget bench (§4.1): maintenance ≤ 600 ns per (entry
 //! remove + insert) pair at 10M entries, plus the prune A/B (pruned
@@ -46,8 +47,30 @@
 //!   red: under `inf_canary_walk_entry_unweighed` an entry weighs nothing, and
 //!   the row reads ≥ 5 × its ns a charge.
 //!
+//! - `tick_1_job`, `tick_2_jobs`, `tick_64_jobs` — a tick that slices one
+//!   document or one group (`max_docs` = `max_steps` = 1) of one store's walk
+//!   among 64 stores, with 1, 2 or 64 jobs of one store each, median ns a tick
+//!   over 15 rounds of 20,000 ticks (ADR-0223 D16). Every job begins its walk
+//!   at its store's turn, so the 64 walks are open while a tick slices one.
+//!   `tick_64_ends` — a tick in which 64 empty stores' walks begin and end,
+//!   timed `TICK_ENDS_BATCH` ticks at once. The 1-job and 64-job rows and the
+//!   ending row run twice, an A/A, the rows' rounds in turn. `row=tick_queue`
+//!   reads 64 jobs over 1 (none queued), the 2-job row its control: `VOID`
+//!   when an A/A differs by more than `TICK_AA_SPREAD_MAX`, the estimator
+//!   resolves coarser than `TICK_RESOLUTION_NS_MAX` or the control's
+//!   difference passes `TICK_AA_SPREAD_MAX` of the 1-job tick, `REJECT`
+//!   when the difference less the A/A's
+//!   is over `TICK_QUEUE_REJECT_NS`, else `PASS`. `row=tick_ends`: the same at
+//!   `TICK_ENDS_REJECT_NS` a tick, with no control. Both read `VACUOUS` unless
+//!   `row=tick_picks` is `LIVE`: the picks are one a slice, the ticks of the
+//!   slice rows and the walks of the ending rows. Its planted red: under
+//!   `inf_canary_pick_per_job` the pick runs once a job a slice, and the row
+//!   reads `RED`.
+//!
 //! Run: `taskset -c 4 cargo bench -p inf-store --bench index_maint`; the
-//! argument `turn` runs the turn rows alone, `walk` the walk rows.
+//! argument `turn` runs the turn rows alone, `walk` the walk rows, `tick` the
+//! tick rows, which the default run leaves out (`INF_TICKS_PER_ROUND` shortens
+//! a smoke).
 //! Artifact: 3 replicates recorded under `.artifacts/m4.5/s04/`.
 
 use std::hint::black_box;
@@ -55,10 +78,11 @@ use std::time::Instant;
 
 use inf_doc::path::compile;
 use inf_doc::{CanonicalDoc, JsonParser};
+use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_store::{
-    AttachState, BackfillBudget, IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, NsId,
-    PathMutation, PkRef, StoreConfig, WriteClass,
+    AttachState, BackfillBudget, FIRST_NAMED_NS_ID, IndexId, IndexKeyType, IndexSpec, IndexState,
+    Keyspace, NsId, NsMode, NsSpec, PathMutation, PkRef, StoreConfig, WriteClass,
 };
 
 const ROUNDS: usize = 15;
@@ -134,7 +158,7 @@ fn sweep_set(label: &str, ks: &mut Keyspace, ns: NsId, indexed: bool) -> f64 {
         }
     }
     black_box(checksum);
-    report_samples(label, &rounds);
+    report_samples(label, (OPS_PER_ROUND, "op"), &rounds);
     let ns_op = median(rounds);
     println!("row={label} ops={OPS_PER_ROUND} ns_per_op={ns_op:.1}");
     ns_op
@@ -162,7 +186,7 @@ fn sweep_bracket(label: &str, ks: &mut Keyspace, ns: NsId, path: Option<&str>) -
             rounds.push(started.elapsed().as_nanos() as f64 / OPS_PER_ROUND as f64);
         }
     }
-    report_samples(label, &rounds);
+    report_samples(label, (OPS_PER_ROUND, "op"), &rounds);
     let ns_op = median(rounds);
     println!("row={label} ops={OPS_PER_ROUND} ns_per_op={ns_op:.1}");
     ns_op
@@ -191,7 +215,7 @@ fn sweep_turn(label: &str, budget: BackfillBudget, ends: u32) -> f64 {
             rounds.push(elapsed);
         }
     }
-    report_samples(label, &rounds);
+    report_samples(label, (1, "tick"), &rounds);
     let ns_tick = median(rounds);
     println!("row={label} ticks={TURN_ROUNDS} ns_per_tick={ns_tick:.1}");
     ns_tick
@@ -201,6 +225,272 @@ fn turn_rows() {
     let ended = sweep_turn("turn_one_store_64_end", TURN_BUDGET, 64);
     let synced = sweep_turn("turn_one_store_64_sync", TURN_SYNC, 0);
     println!("row=turn_64_walks_one_tick ns_over_sync={:.1} bound_ns=25000..45000", ended - synced);
+}
+
+/// Rounds of a tick row (ADR-0223 D16), each of `INF_TICKS_PER_ROUND` ticks.
+const TICK_ROUNDS: usize = 15;
+const TICKS_PER_ROUND: usize = 20_000;
+/// A tick that slices one document or one group of one store's walk.
+const TICK_SLICE: BackfillBudget = BackfillBudget { max_docs: 1, max_steps: 1 };
+/// The stores of a tick row: the 16 numbered and 48 named.
+const TICK_STORES: u32 = 64;
+/// A tick row's A/A: two runs of the same binary further apart than this
+/// share of the smaller are `VOID`; so is an estimator coarser than 5 ns.
+const TICK_AA_SPREAD_MAX: f64 = 0.05;
+const TICK_RESOLUTION_NS_MAX: f64 = 5.0;
+/// The verdicts: 64 jobs of 64 stores over none queued, and a tick in which
+/// 64 empty stores' walks end.
+const TICK_QUEUE_REJECT_NS: f64 = 5_000.0;
+const TICK_ENDS_REJECT_NS: f64 = 100_000.0;
+/// The ending ticks one timing covers: the row's resolution is the clock's
+/// step over the batch, judged against `TICK_RESOLUTION_NS_MAX`.
+const TICK_ENDS_BATCH: usize = 16;
+
+/// Ticks a round: the knob shortens a smoke, the claim runs the default.
+fn ticks_per_round() -> usize {
+    std::env::var("INF_TICKS_PER_ROUND")
+        .ok()
+        .map_or(TICKS_PER_ROUND, |ticks| ticks.parse().expect("INF_TICKS_PER_ROUND is a count"))
+}
+
+/// The smallest step the wall clock reads, in ns: what one timing can resolve.
+fn clock_step_ns() -> f64 {
+    let mut step = u128::MAX;
+    for _ in 0..1_000 {
+        let first = Instant::now();
+        let mut next = Instant::now();
+        while next == first {
+            next = Instant::now();
+        }
+        step = step.min((next - first).as_nanos());
+    }
+    step as f64
+}
+
+/// A keyspace of 64 stores, store `n` holding `docs(n)` documents
+/// `{"price":n}`, and `jobs` of them, from store 0, with one index on
+/// `$.price` declared after the writes: index `n + 1` on store `n`.
+fn tick_keyspace(docs: impl Fn(u32) -> usize, jobs: u32) -> Keyspace {
+    let census = inf_foundation::bounded::CapCensus::new(CellId(0)).0;
+    let mut ks = Keyspace::new(StoreConfig::default());
+    for n in 0..TICK_STORES {
+        if n >= FIRST_NAMED_NS_ID {
+            let spec = NsSpec {
+                id: NsId(n),
+                name: format!("s{n}").into_bytes(),
+                mode: NsMode::Memory,
+                fsync: None,
+                policy: None,
+                maxmemory: None,
+                tier: None,
+            };
+            ks.ns_create(spec, &census).expect("a named store");
+        }
+        let store = match n {
+            n if n < FIRST_NAMED_NS_ID => ks.db_mut(n as usize),
+            n => ks.ns_store_mut(NsId(n)).expect("created"),
+        };
+        for d in 0..docs(n) {
+            let bytes = parse(&format!(r#"{{"price":{d}}}"#));
+            let doc = CanonicalDoc::validate(&bytes).expect("canonical fixture");
+            let key = format!("t{d}").into_bytes();
+            store.json_set(&key, &doc, Default::default(), Nanos(1_000_000_000)).expect("set");
+        }
+    }
+    for n in 0..jobs {
+        declare_queued(&mut ks, NsId(n), n + 1, "$.price", IndexKeyType::F64);
+    }
+    ks
+}
+
+/// A tick row's rounds: ns a tick, the picks made and owed.
+#[derive(Default)]
+struct TickRow {
+    rounds: Vec<f64>,
+    picks: u64,
+    owed: u64,
+}
+
+impl TickRow {
+    fn push(&mut self, (ns_tick, picks, owed): (f64, u64, u64)) {
+        self.rounds.push(ns_tick);
+        self.picks += picks;
+        self.owed += owed;
+    }
+
+    /// Prints the row's sample lines and its line; its median ns a tick.
+    fn report(&self, label: &str, ticks: usize, shape: &str) -> f64 {
+        report_samples(label, (ticks, "tick"), &self.rounds);
+        let ns_tick = median(self.rounds.clone());
+        println!("row={label} {shape} ticks={ticks} ns_per_tick={ns_tick:.1}");
+        ns_tick
+    }
+}
+
+/// One round of a slice row: `ticks` ticks of one slice over `jobs` jobs of 64
+/// stores (ADR-0223 D16), on a fresh keyspace whose jobs all began their walks
+/// in untimed ticks, the store that walks alone or one of two holding the
+/// documents of a round, the others a 64th of it: no walk ends in a round.
+/// Its ns a tick, the picks made and the picks owed.
+fn tick_round(label: &str, jobs: u32, ticks: usize) -> (f64, u64, u64) {
+    let now = Nanos(1_000_000_000);
+    let docs = |n: u32| if n < 2 { ticks + ticks / 4 } else { ticks / 32 + 64 };
+    let mut ks = tick_keyspace(docs, jobs);
+    for _ in 0..jobs {
+        ks.idx_backfill_tick(now, TICK_SLICE);
+    }
+    let walking = (0..jobs)
+        .filter(|&n| {
+            matches!(ks.idx_phase(NsId(n), IndexId(n + 1)), Some(AttachState::Building(_)))
+        })
+        .count();
+    assert_eq!(walking, jobs as usize, "{label}: a job never began its walk");
+    let (mut picks, mut ended) = (0u64, 0u32);
+    let started = Instant::now();
+    for _ in 0..ticks {
+        let tick = ks.idx_backfill_tick(now, black_box(TICK_SLICE));
+        picks += u64::from(tick.picks);
+        ended += tick.completed;
+    }
+    let elapsed = started.elapsed().as_nanos() as f64;
+    assert_eq!(ended, 0, "{label}: a walk ended inside a round");
+    (elapsed / ticks as f64, picks, ticks as u64)
+}
+
+/// One round of an ending row: `ticks` ticks in which 64 empty stores' walks
+/// begin and end, each on a fresh keyspace whose 64 jobs one tick with no
+/// budget made. `TICK_ENDS_BATCH` keyspaces are built untimed, then their
+/// ticks are timed together, so a timing resolves the clock over the batch.
+/// Its ns a tick, the picks made and owed, and the timings it took.
+fn ends_round(label: &str, ticks: usize) -> (f64, u64, u64, usize) {
+    let now = Nanos(1_000_000_000);
+    let (mut elapsed, mut picks, mut done, mut timings) = (0u128, 0u64, 0, 0);
+    while done < ticks {
+        let batch = TICK_ENDS_BATCH.min(ticks - done);
+        let mut keyspaces: Vec<Keyspace> = (0..batch)
+            .map(|_| {
+                let mut ks = tick_keyspace(|_| 0, TICK_STORES);
+                let synced = ks.idx_backfill_tick(now, TURN_SYNC);
+                assert_eq!(synced.active, TICK_STORES, "{label}: jobs");
+                ks
+            })
+            .collect();
+        let mut ticked = Vec::with_capacity(batch);
+        let started = Instant::now();
+        for ks in &mut keyspaces {
+            ticked.push(ks.idx_backfill_tick(now, black_box(TURN_BUDGET)));
+        }
+        elapsed += started.elapsed().as_nanos();
+        for tick in &ticked {
+            assert_eq!(tick.completed, TICK_STORES, "{label}: a walk ended past the tick");
+            picks += u64::from(tick.picks);
+        }
+        (done, timings) = (done + batch, timings + 1);
+    }
+    let owed = ticks as u64 * u64::from(TICK_STORES);
+    (elapsed as f64 / ticks as f64, picks, owed, timings)
+}
+
+/// A tick row's verdict: `VACUOUS` unless the picks are the ones owed, `VOID`
+/// past the A/A's spread budget, the resolution's, or, with a control (its
+/// difference, the tick it is over), where that difference passes the same
+/// budget of the tick: the 2-job row is another workload, not a repeat, so
+/// its difference does not shrink with the A/A's; `REJECT` when the cost less
+/// the A/A's difference is over `reject_ns`, else `PASS`.
+fn tick_verdict(
+    live: bool,
+    cost: f64,
+    aa: (f64, f64),
+    control: Option<(f64, f64)>,
+    resolution: f64,
+    reject_ns: f64,
+) -> &'static str {
+    let spread = (aa.0 - aa.1).abs();
+    if !live {
+        return "VACUOUS";
+    }
+    let control_over = control.is_some_and(|(diff, tick)| diff.abs() > TICK_AA_SPREAD_MAX * tick);
+    if spread > TICK_AA_SPREAD_MAX * aa.0.min(aa.1)
+        || resolution > TICK_RESOLUTION_NS_MAX
+        || control_over
+    {
+        return "VOID";
+    }
+    if cost - spread > reject_ns { "REJECT" } else { "PASS" }
+}
+
+/// The tick rows (ADR-0223 D16): a tick at 64 jobs of 64 stores over one job
+/// (none queued), each a slice of one store's walk, with its two-job control;
+/// and a tick in which 64 empty stores' walks end. Each row runs twice, an
+/// A/A. A round of each slice row runs in turn (1 job, 64, 1, 64, 2), and of
+/// each ending row (64 ends, 64 ends), so a drift falls on every row alike.
+fn tick_rows() {
+    let ticks = ticks_per_round();
+    let step = clock_step_ns();
+    let resolution = step / ticks as f64;
+    println!("# tick rows rounds={TICK_ROUNDS} ticks={ticks} resolution_ns={resolution:.4}");
+    let slices = [1, TICK_STORES, 1, TICK_STORES, 2];
+    let labels =
+        ["tick_1_job", "tick_64_jobs", "tick_1_job_repeat", "tick_64_jobs_repeat", "tick_2_jobs"];
+    let mut rows: [TickRow; 5] = Default::default();
+    let mut ends: [TickRow; 2] = Default::default();
+    let mut ends_timings = 0;
+    for round in 0..=TICK_ROUNDS {
+        for ((&jobs, label), row) in slices.iter().zip(labels).zip(&mut rows) {
+            let read = tick_round(label, jobs, ticks);
+            if round != 0 {
+                row.push(read);
+            }
+        }
+        for (label, row) in ["tick_64_ends", "tick_64_ends_repeat"].into_iter().zip(&mut ends) {
+            let (ns_tick, picks, owed, timings) = ends_round(label, ticks);
+            if round != 0 {
+                row.push((ns_tick, picks, owed));
+                ends_timings = timings;
+            }
+        }
+    }
+    let ns: Vec<f64> = slices
+        .iter()
+        .zip(labels)
+        .zip(&rows)
+        .map(|((jobs, label), row)| {
+            row.report(label, ticks, &format!("jobs={jobs} stores={TICK_STORES}"))
+        })
+        .collect();
+    let [none, full, none_again, full_again, one] = ns[..] else { unreachable!("five rows") };
+    let shape = format!("stores={TICK_STORES} batch={TICK_ENDS_BATCH}");
+    let end = ends[0].report("tick_64_ends", ticks, &shape);
+    let end_again = ends[1].report("tick_64_ends_repeat", ticks, &shape);
+    let all = rows.iter().chain(&ends);
+    let (picks, owed) = all.fold((0, 0), |(p, o), row| (p + row.picks, o + row.owed));
+    let live = picks == owed;
+    println!("row=tick_picks picks={picks} owed={owed} {}", if live { "LIVE" } else { "RED" });
+    // The A/A of a difference: the larger of its two rows' run-to-run differences.
+    let base = (none + none_again) / 2.0;
+    let over = (full + full_again) / 2.0 - base;
+    let aa = if (full - full_again).abs() >= (none - none_again).abs() {
+        (full, full_again)
+    } else {
+        (none, none_again)
+    };
+    let control = one - base;
+    let verdict =
+        tick_verdict(live, over, aa, Some((control, base)), resolution, TICK_QUEUE_REJECT_NS);
+    println!(
+        "row=tick_queue ns_over_none={over:.1} spread_ns={:.1} control_ns_over_none={control:.1} \
+         reject_over=5000 {verdict}",
+        (aa.0 - aa.1).abs(),
+    );
+    // A timing covers a batch: its resolution is the clock's step over the
+    // batch's ticks, every timing's error summed over the round's ticks.
+    let ends_resolution = step * ends_timings as f64 / ticks as f64;
+    let verdict =
+        tick_verdict(live, end, (end, end_again), None, ends_resolution, TICK_ENDS_REJECT_NS);
+    println!(
+        "row=tick_ends ns_per_tick={end:.1} repeat_ns_per_tick={end_again:.1} \
+         resolution_ns={ends_resolution:.4} reject_over=100000 {verdict}"
+    );
 }
 
 /// Rounds of a walk row; documents of the D15 rows.
@@ -274,7 +564,7 @@ fn sweep_walk(label: &str, indexes: u32, bytes: usize) -> (f64, u64) {
             rounds.push(walked.elapsed_ns / WALK_DOCS as f64);
         }
     }
-    report_samples(label, &rounds);
+    report_samples(label, (WALK_DOCS, "doc"), &rounds);
     let ns_doc = median(rounds);
     let shape = format!("docs={WALK_DOCS} doc_bytes<={bytes}");
     println!("row={label} {shape} ns_per_doc={ns_doc:.1} counted_per_doc={counts}");
@@ -304,7 +594,7 @@ fn sweep_walk_charges(
             rounds.push(walked.elapsed_ns / walked.charges.max(1) as f64);
         }
     }
-    report_samples(label, &rounds);
+    report_samples(label, (charges as usize, "charge"), &rounds);
     let ns_charge = median(rounds);
     let shape = format!("docs={docs} charges={charges} inserted_per_doc={inserted}");
     println!("row={label} {shape} ns_per_charge={ns_charge:.2}");
@@ -356,9 +646,10 @@ fn verdict(live: bool) -> &'static str {
     if live { "LIVE" } else { "VACUOUS" }
 }
 
-fn report_samples(label: &str, samples: &[f64]) {
-    for (round, ns_per_op) in samples.iter().enumerate() {
-        println!("sample={label} round={round} ops={OPS_PER_ROUND} ns_per_op={ns_per_op:.6}");
+/// One line a round: its count of `unit`s and the median's estimator, ns a unit.
+fn report_samples(label: &str, (count, unit): (usize, &str), samples: &[f64]) {
+    for (round, ns) in samples.iter().enumerate() {
+        println!("sample={label} round={round} {unit}s={count} ns_per_{unit}={ns:.6}");
     }
 }
 
@@ -369,6 +660,10 @@ fn main() {
     }
     if std::env::args().any(|arg| arg == "walk") {
         walk_rows();
+        return;
+    }
+    if std::env::args().any(|arg| arg == "tick") {
+        tick_rows();
         return;
     }
     println!("# index_maint rounds={ROUNDS} ops={OPS_PER_ROUND} warmup_rounds=1");

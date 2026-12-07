@@ -1147,7 +1147,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                 cx.charge(GroupClass::Maintenance, units);
             }
         }
-        self.shared.store.borrow_mut().death_run_end(deaths, cx.now);
+        self.shared.store.borrow_mut().death_run_end(deaths);
         // ---- durable plane (M2-S08): segment prealloc rides MAINTAIN
         // (rotation stays a pointer swap — S02); durable counters flush
         // into NodeInfo for INFO persistence (S21 vocabulary).

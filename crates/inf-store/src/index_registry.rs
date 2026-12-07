@@ -706,6 +706,17 @@ impl IndexRegistry {
         self.entries.iter().map(|e| &e.spec)
     }
 
+    /// Every declaration with this cell's machine state, in the registry's
+    /// order: a position in it is the one [`spec_at`](Self::spec_at) reads.
+    pub(crate) fn iter_with_cell_state(&self) -> impl Iterator<Item = (&IndexSpec, IndexState)> {
+        self.entries.iter().map(|e| (&e.spec, e.cell_state))
+    }
+
+    /// The declaration at `position` in the registry's order.
+    pub(crate) fn spec_at(&self, position: usize) -> Option<&IndexSpec> {
+        self.entries.get(position).map(|e| &e.spec)
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

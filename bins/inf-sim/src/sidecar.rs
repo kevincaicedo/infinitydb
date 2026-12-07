@@ -211,6 +211,7 @@ fn check_serving_contract(
     context: &str,
     report: &mut SidecarReport,
 ) {
+    crate::backfill::no_removal_degraded(node, cells, context, &mut report.violations);
     for cell in 0..usize::from(cells) {
         for &(id, path, key_type) in INDEXES {
             let idx = IndexId(id);
@@ -371,6 +372,12 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     }
     // The declarations reach the live registries only through boot
     // seeding (the DDL fan is S10's) — restart once, then converge.
+    crate::backfill::no_removal_degraded(
+        &node,
+        scenario.cells,
+        "post-ddl (pre-cut)",
+        &mut report.violations,
+    );
     observer.power_cut(&disk, clock.now(), scenario.seed ^ 0x51DE_0001);
     node = reboot!("post-ddl");
     if !drive_until!(node, "post-ddl recovery", node.ready()) {
@@ -395,6 +402,12 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         report.scheduler_steps += 1;
     }
     let published_before = manifests_published(&node, scenario.cells);
+    crate::backfill::no_removal_degraded(
+        &node,
+        scenario.cells,
+        "mid-write (pre-cut)",
+        &mut report.violations,
+    );
     observer.power_cut(&disk, clock.now(), scenario.seed ^ 0x51DE_0002);
     report.cuts.push(format!("mid-write(extra={extra},published={published_before})"));
     trace.extend_from_slice(&[b'm', extra as u8, published_before as u8]);
@@ -486,6 +499,12 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
             break;
         }
     }
+    crate::backfill::no_removal_degraded(
+        &node,
+        scenario.cells,
+        "post-publish (pre-cut)",
+        &mut report.violations,
+    );
     observer.power_cut(&disk, clock.now(), scenario.seed ^ 0x51DE_0003);
     report.cuts.push(format!("post-publish(storm={})", report.storm_during_stream));
     trace.extend_from_slice(&report.storm_during_stream.to_le_bytes());
@@ -572,6 +591,9 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         "cut-3 publish",
         manifests_published(&node, scenario.cells) >= published_before + u64::from(scenario.cells)
     );
+    // The tail ends in a cut, and the boot rebuilds what the trip touches:
+    // only the read before the cut sees the plant's stopped removals.
+    crate::backfill::plant_removal_lowered(&node, scenario.cells, ns);
     for round in 0..60u64 {
         let i = rng.next_u64() % scenario.docs;
         let key = key_of(i);
@@ -591,6 +613,12 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         }
     }
     inf_foundation::fault::arm(inf_store::fault::IDX_APPLY_TRIP, FaultSpec::Nth(1));
+    crate::backfill::no_removal_degraded(
+        &node,
+        scenario.cells,
+        "degraded-tail (pre-cut)",
+        &mut report.violations,
+    );
     observer.power_cut(&disk, clock.now(), scenario.seed ^ 0x51DE_0004);
     report.cuts.push("degraded-tail".into());
     node = reboot!("degraded-tail");

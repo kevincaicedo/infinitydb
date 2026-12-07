@@ -36,10 +36,12 @@ bench-diagnostics = []
 fault-points = ["inf-runtime/fault-points"]
 # Test hosts' custody of the tier-file transport (ADR-0156 D3, ADR-0157 D3):
 # `DetachedTier`'s cutting `Drop`, `cut_for_sim`, `retire_with` and
-# `ServerPlane::retire_step`. Off in every shipping build
-# (scripts/check-shipping-features.sh); `inf-sim`'s `dst` requests it, and
-# this crate's own tests and benches reach it through the self dev-edge.
-test-support = []
+# `ServerPlane::retire_step`; and a sim plant's lowered maintenance limits
+# (`ServerPlane::maint_limits_for_sim`, the store's own test setter). Off in
+# every shipping build (scripts/check-shipping-features.sh); `inf-sim`'s `dst`
+# requests it, and this crate's own tests and benches reach it through the
+# self dev-edge.
+test-support = ["inf-store/test-support"]
 
 [lints]
 workspace = true

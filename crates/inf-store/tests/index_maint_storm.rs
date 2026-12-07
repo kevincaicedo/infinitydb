@@ -871,6 +871,18 @@ fn reservation_refusal_is_typed_and_mutates_nothing() {
         s.json_set(b"doc:new", &doc2, Default::default(), now).expect("set")
     });
     assert_equivalence(&mut ks, ns, now, "after disarm");
+    // The plant `inf_canary_sim_removal_lowered`: the store takes a removal
+    // start of 0 and a held document is rewritten, so the read must see it.
+    if cfg!(inf_canary_sim_removal_lowered) {
+        let lowered =
+            inf_store::MaintLimits { removal_entries_max: 0, ..inf_store::MaintLimits::SHIPPED };
+        ks.db_mut(0).maint_limits_for_test(lowered);
+        let pre = CanonicalDoc::validate(&doc).expect("canonical fixture");
+        bracketed(&mut ks, ns, &[b"doc:new".as_slice()], None, |s| {
+            s.json_set(b"doc:new", &pre, Default::default(), now).expect("set")
+        });
+    }
+    ks.assert_no_removal_degraded();
     receipt::verified("idx_reserve_refuse", "refusal-leaves-no-trace");
 }
 
@@ -930,6 +942,7 @@ fn a_full_heap_refuses_the_need_as_a_limit_and_mutates_nothing() {
     });
     assert_eq!(tree_entries(&ks, ns, IndexId(4)).len(), trees_before[3].len() + 2, "admitted");
     assert_equivalence(&mut ks, ns, now, "after disarm");
+    ks.assert_no_removal_degraded();
     receipt::verified("idx_heap_full", "ids-refusal-leaves-no-trace");
 }
 
@@ -1000,5 +1013,6 @@ fn planted_apply_trip_degrades_and_never_lies() {
         .expect("set")
     });
     assert_eq!(tree_entries(&ks, ns, IndexId(1)).len(), 3, "maintenance resumed post-rebuild");
+    ks.assert_no_removal_degraded();
     receipt::verified("idx_apply_trip", "degrades-never-lies");
 }

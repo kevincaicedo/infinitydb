@@ -16,7 +16,8 @@
 //! entries up to the key or all of them, an index's ordinal + 1.
 #![allow(
     clippy::disallowed_methods,
-    reason = "test target: each call starts its own entry meter, not cell code"
+    reason = "test target: each call starts its own entry meter, and a property's case count is \
+              an environment knob, not cell code"
 )]
 #![cfg(feature = "doc")]
 
@@ -33,11 +34,11 @@ use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_store::{
     AttachState, BackfillBudget, BackfillTickStats, COLLISION_KEY_PREFIX, CellStore, EvictBudget,
-    EvictionPolicy, ExpireCond, ExpiryBudget, IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType,
-    IndexScalar, IndexSpec, IndexState, InternalDeadline, JsonSetOptions, KeyHasher, Keyspace,
-    MaintLimits, NsId, OpError, OrderedCursor, ParkedBy, PathMutation, PkRef, PressureConfig,
-    SCRATCH_RETAIN_ENTRIES, SetExpire, SetOptions, StopCause, StoreConfig, TrimAllowance,
-    WheelNodesMax, WriteClass, index_key_encode,
+    EvictionPolicy, ExpireCond, ExpiryBudget, FIRST_NAMED_NS_ID, IdxMaintRefusal, IndexId,
+    IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, InternalDeadline,
+    JsonSetOptions, KeyHasher, Keyspace, MaintLimits, NsId, NsMode, NsSpec, OpError, OrderedCursor,
+    ParkedBy, PathMutation, PkRef, PressureConfig, SCRATCH_RETAIN_ENTRIES, SetExpire, SetOptions,
+    StopCause, StoreConfig, TrimAllowance, WheelNodesMax, WriteClass, index_key_encode,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -1130,6 +1131,7 @@ fn a_building_index_s_refused_new_side_is_noted() {
         }
         if leg != Leg::Expire {
             assert_eq!(phase(&ks, 2), short, "{leg:?}: the build parks for its shortage");
+            ks.assert_no_removal_degraded();
             continue;
         }
         let parked = "EXPIRE parked the build for a share it never needed";
@@ -1137,6 +1139,7 @@ fn a_building_index_s_refused_new_side_is_noted() {
         settle(&mut ks, &[1, 2], 64);
         assert_eq!(phase(&ks, 2), AttachState::Converged, "the build went on");
         assert_eq!(entries(&ks, 2), expected(&[(KEY.to_vec(), 1)]), "equal to a fresh tree");
+        ks.assert_no_removal_degraded();
     }
     receipt::verified("idx_new_side_build_refuse", "build-shortage-noted");
 }
@@ -1420,6 +1423,7 @@ fn a_refused_build_share_is_noted_at_every_admit() {
         assert_eq!(answer, Ok(true), "{leg:?}: {red}");
         assert_eq!(phase(&ks, 2), short, "{leg:?}: the build parks for its shortage");
         assert!(degraded(&ks, 1).is_empty(), "{leg:?}: the holder degraded");
+        ks.assert_no_removal_degraded();
     }
     receipt::verified("idx_admit_build_refuse", "admit-build-shortage-noted");
 }
@@ -1947,12 +1951,28 @@ fn run_verb(ks: &mut Keyspace, path: &str, verb: &Verb) -> bool {
     }
 }
 
+/// The premise property's cases: 8,192 unless `INF_PREMISE_CASES` sets more
+/// (400,000 for the prune's evidence, the nightly 10⁶); fewer is refused, as
+/// its engagement floor is calibrated at the default. The runner draws each
+/// case in turn from one fixed ChaCha stream, so a longer run is the default's
+/// cases and then more.
+fn premise_cases() -> u32 {
+    const CASES: u32 = 8192;
+    std::env::var("INF_PREMISE_CASES").map_or(CASES, |count| {
+        let cases: u32 =
+            count.parse().unwrap_or_else(|_| panic!("INF_PREMISE_CASES is a count, not {count:?}"));
+        assert!(cases >= CASES, "INF_PREMISE_CASES={cases} is below the default {CASES}");
+        cases
+    })
+}
+
 /// The premise: for a generated document, write and index, an index the prune
 /// skips holds the entries a rebuild derives from the post-image.
 #[test]
 fn a_pruned_index_equals_a_rebuild_over_generated_writes() {
     let pruned_writes = Cell::new(0u32);
-    let config = Config { cases: 8192, failure_persistence: None, ..Config::default() };
+    let cases = premise_cases();
+    let config = Config { cases, failure_persistence: None, ..Config::default() };
     let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
     let mut runner = TestRunner::new_with_rng(config, rng);
     let case = (arb_document(), arb_path(), arb_path(), arb_verb());
@@ -1979,6 +1999,7 @@ fn a_pruned_index_equals_a_rebuild_over_generated_writes() {
         })
         .expect("the prune's premise");
     let engaged = pruned_writes.get();
+    println!("premise: {cases} cases, {engaged} writes pruned the index");
     assert!(engaged >= 128, "VACUOUS: {engaged} generated writes pruned the index");
 }
 
@@ -2024,13 +2045,21 @@ fn put(ks: &mut Keyspace, key: &[u8], json: &str) {
     put_in(ks, 0, key, json);
 }
 
-/// `put` in database `db`.
+/// The store of `ns`: a numbered database, or a named store created first.
+fn store_mut(ks: &mut Keyspace, ns: u32) -> &mut CellStore {
+    match ns {
+        ns if ns < FIRST_NAMED_NS_ID => ks.db_mut(ns as usize),
+        ns => ks.ns_store_mut(NsId(ns)).expect("a named store created first"),
+    }
+}
+
+/// `put` in database `db`, or the named store `db`.
 fn put_in(ks: &mut Keyspace, db: u32, key: &[u8], json: &str) {
     let idoc = parse(json);
     let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
     ks.idx_bracket_enter(NsId(db)).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(NsId(db), &[key], None).expect("admitted");
-    ks.db_mut(db as usize).json_set(key, &document, Default::default(), NOW).expect("set");
+    store_mut(ks, db).json_set(key, &document, Default::default(), NOW).expect("set");
     ks.idx_bracket_commit(NsId(db), bracket);
     ks.idx_bracket_exit(NsId(db));
 }
@@ -2113,6 +2142,96 @@ fn a_store_ends_its_64_walks_in_one_tick() {
     }
     assert_eq!(entries(&ks, 63), expected(&in_turn_docs(4)));
     assert_eq!(entries(&ks, 64), expected(&in_turn_docs(4)));
+}
+
+/// A tick keeps a store's turn from one pick to the next only until a slice
+/// of that store, which resets it for every job of the store (ADR-0223 D16).
+/// Index 1 walks, and the rotation puts index 2's job first, so the tick's
+/// first pick reads the store's turn at index 2's job and then slices index
+/// 1's walk to its end. The next pick reads index 2's turn again: read afresh,
+/// index 2 begins and ends in that tick; read stale, it waits a tick.
+#[test]
+fn a_stores_next_walk_begins_in_the_tick_its_last_ends() {
+    let mut ks = in_turn(4, &[1, 2], 1024);
+    ks.idx_backfill_tick(NOW, SLICE);
+    assert!(matches!(phase(&ks, 1), AttachState::Building(_)), "VACUOUS: index 1 walks");
+    assert_eq!(phase(&ks, 2), AttachState::Queued, "VACUOUS: index 2 waits");
+    let order: Vec<IndexId> = ks.idx_backfill_progress().iter().map(|row| row.id).collect();
+    assert_eq!(order, [IndexId(2), IndexId(1)], "VACUOUS: index 2's job is not first");
+    let budget = BackfillBudget { max_docs: 1 << 20, max_steps: 1 << 20 };
+    let tick = ks.idx_backfill_tick(NOW, budget);
+    assert_eq!(
+        (phase(&ks, 1), phase(&ks, 2), tick.completed),
+        (AttachState::Converged, AttachState::Converged, 2),
+        "the store's next walk waited past the tick its last ended"
+    );
+    assert_eq!(entries(&ks, 2), expected(&in_turn_docs(4)));
+}
+
+/// 64 stores, the 16 numbered and 48 named, each of `docs` documents `{"b":n}`
+/// and one job: index `n + 1` on store `n`'s `$.b`, declared after the writes.
+fn one_job_a_store(docs: u64) -> Keyspace {
+    let census = inf_foundation::bounded::CapCensus::new(CellId(0)).0;
+    let mut ks = Keyspace::new(StoreConfig::default());
+    for n in 0..u32::try_from(INDEXES).expect("few") {
+        if n >= FIRST_NAMED_NS_ID {
+            let name = format!("s{n}").into_bytes();
+            let spec = NsSpec {
+                id: NsId(n),
+                name,
+                mode: NsMode::Memory,
+                fsync: None,
+                policy: None,
+                maxmemory: None,
+                tier: None,
+            };
+            ks.ns_create(spec, &census).expect("a named store");
+        }
+        let store = match n {
+            n if n < FIRST_NAMED_NS_ID => ks.db_mut(n as usize),
+            n => ks.ns_store_mut(NsId(n)).expect("created"),
+        };
+        for (key, b) in in_turn_docs(docs) {
+            let idoc = parse(&format!(r#"{{"b":{b}}}"#));
+            let document = CanonicalDoc::validate(&idoc).expect("canonical fixture");
+            store.json_set(&key, &document, Default::default(), NOW).expect("set");
+        }
+        ks.idx_create(IndexSpec {
+            id: IndexId(n + 1),
+            generation: u64::from(n + 1),
+            ns: NsId(n),
+            name: format!("idx-{n}").into_bytes(),
+            program: compile(b"$.b").expect("path compiles").as_bytes().to_vec(),
+            key_type: IndexKeyType::I64,
+            state: IndexState::Declared,
+        })
+        .expect("declare");
+    }
+    ks
+}
+
+/// A tick of a document or a group slices one store's walk, so it picks once
+/// (ADR-0223 D16): a store's turn is worked out once a slice, not once a job
+/// the pick passes. 64 stores' walks, each begun at its turn, stay open over
+/// the ticks; the picks of those ticks are the ticks.
+#[test]
+fn a_tick_of_64_stores_picks_once_a_slice() {
+    const TICKS: u32 = 256;
+    let mut ks = one_job_a_store(64);
+    let mut picks = 0;
+    for _ in 0..TICKS {
+        let tick = ks.idx_backfill_tick(NOW, SLICE);
+        assert_eq!(tick.completed, 0, "VACUOUS: a walk ended, so a tick found no slice");
+        assert_eq!(tick.active, u32::try_from(INDEXES).expect("few"), "a job left");
+        picks += tick.picks;
+    }
+    let walking = (0..u32::try_from(INDEXES).expect("few"))
+        .filter(|&n| {
+            matches!(ks.idx_phase(NsId(n), IndexId(n + 1)), Some(AttachState::Building(_)))
+        })
+        .count();
+    assert_eq!(walking, INDEXES, "VACUOUS: a store's walk never began");
+    assert_eq!(picks, TICKS, "the pick's count is the ticks");
 }
 
 #[test]
@@ -2946,7 +3065,7 @@ fn put_expiring_by(ks: &mut Keyspace, db: u32, count: usize, after_ms: impl Fn(u
         put_in(ks, db, &key, &format!(r#"{{"v":[{elements}]}}"#));
         ks.idx_bracket_enter(NsId(db)).expect("the guard is free");
         let bracket = ks.idx_bracket_begin(NsId(db), &[&key], None).expect("admitted");
-        let applied = ks.db_mut(db as usize).expire(&key, at, ExpireCond::Always, NOW);
+        let applied = store_mut(ks, db).expire(&key, at, ExpireCond::Always, NOW);
         assert!(applied, "a live key");
         ks.idx_bracket_commit(NsId(db), bracket);
         ks.idx_bracket_exit(NsId(db));
@@ -2990,7 +3109,7 @@ fn a_run_of_deaths_stops_at_its_budget() {
     let deaths = stats.reaped + stats.swept;
     assert!(deaths <= 2, "{deaths} deaths under a half budget in a tick");
     assert!(run.spent() < 2 * 2 * charges, "a run spends under twice its budget");
-    ks.death_run_end(run, LATER);
+    ks.death_run_end(run);
     assert_eq!(ks.death_runs_cut(), 2, "idx_death_runs_cut counts the tick's run");
     let mut run = ks.death_run();
     let next = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
@@ -3028,8 +3147,117 @@ fn a_run_spent_on_its_last_needed_death_is_not_cut() {
         let stats = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
         assert_eq!(stats.reaped, 2, "VACUOUS: two deaths, {expiring} expiring");
         assert!(run.is_spent(), "VACUOUS: the second death spends the tick's run");
-        ks.death_run_end(run, LATER);
+        ks.death_run_end(run);
         assert_eq!(ks.death_runs_cut(), cut, "a tick's run cut where {expiring} were expiring");
+    }
+}
+
+/// Eviction is work left only where a policy evicts (ADR-0223 D15): a tick's
+/// run spent on its last due death, expiry caught up, over the node's low
+/// watermark under `noeviction`, or a namespace's own under a `noeviction`
+/// namespace, stopped nothing early, so it is not counted cut. The evicting
+/// twin of each over the same pool, a live key left, counts one.
+#[test]
+fn a_run_over_a_watermark_no_policy_evicts_toward_is_not_cut() {
+    let charges = one_death_charges();
+    let census = inf_foundation::bounded::CapCensus::new(CellId(0)).0;
+    for (node, evicting, cut) in
+        [(true, false, 0), (true, true, 1), (false, false, 0), (false, true, 1)]
+    {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        let db = if node { 0 } else { FIRST_NAMED_NS_ID };
+        let policy =
+            if evicting { EvictionPolicy::AllKeysRandom } else { EvictionPolicy::NoEviction };
+        if !node {
+            let spec = NsSpec {
+                id: NsId(db),
+                name: b"cache".to_vec(),
+                mode: NsMode::Memory,
+                fsync: None,
+                policy: Some(policy),
+                maxmemory: Some(1),
+                tier: None,
+            };
+            ks.ns_create(spec, &census).expect("a named store");
+        }
+        declare_converged(&mut ks, db, 1, "$.v[*]");
+        put_expiring(&mut ks, db, 2);
+        put_in(&mut ks, db, b"live", r#"{"v":[1]}"#);
+        ks.death_run_for_test(2 * charges);
+        let limit_bytes = if node { 1 } else { 0 };
+        let node_policy = if node { policy } else { EvictionPolicy::NoEviction };
+        ks.set_pressure(PressureConfig { limit_bytes, policy: node_policy, samples: 5 });
+        let mut run = ks.death_run();
+        let stats = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
+        assert_eq!(stats.reaped, 2, "VACUOUS: two deaths");
+        assert!(run.is_spent(), "VACUOUS: the second death spends the tick's run");
+        ks.evict_tick(LATER, EvictBudget::default(), &mut TrimAllowance::tick(), &mut run);
+        ks.death_run_end(run);
+        let at = if node { "the node" } else { "a namespace" };
+        let red = format!("a run cut over {at}'s watermark, evicting {evicting}");
+        assert_eq!(ks.death_runs_cut(), cut, "{red}");
+    }
+}
+
+/// A run is cut only where a loop it stopped had a candidate left (ADR-0223
+/// D15): over a watermark under `volatile-lru` with no volatile key left, the
+/// tick's run spent on its last due death and a gate's spent on its one
+/// volatile key's stopped nothing early, so neither is counted cut. Each
+/// `allkeys-lru` twin over the same keys, one key left, counts one.
+#[test]
+fn a_run_over_a_watermark_with_no_candidate_left_is_not_cut() {
+    let charges = one_death_charges();
+    let census = inf_foundation::bounded::CapCensus::new(CellId(0)).0;
+    let elements = (0..64).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    let live = format!(r#"{{"v":[{elements}]}}"#);
+    for (node, volatile) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        let db = if node { 0 } else { FIRST_NAMED_NS_ID };
+        let policy =
+            if volatile { EvictionPolicy::VolatileLru } else { EvictionPolicy::AllKeysLru };
+        if !node {
+            let spec = NsSpec {
+                id: NsId(db),
+                name: b"cache".to_vec(),
+                mode: NsMode::Memory,
+                fsync: None,
+                policy: Some(policy),
+                maxmemory: Some(1),
+                tier: None,
+            };
+            ks.ns_create(spec, &census).expect("a named store");
+        }
+        declare_converged(&mut ks, db, 1, "$.v[*]");
+        put_expiring(&mut ks, db, 2);
+        put_in(&mut ks, db, b"live", &live);
+        ks.death_run_for_test(2 * charges);
+        let limit_bytes = if node { 1 } else { 0 };
+        let node_policy = if node { policy } else { EvictionPolicy::NoEviction };
+        ks.set_pressure(PressureConfig { limit_bytes, policy: node_policy, samples: 5 });
+        let mut run = ks.death_run();
+        let stats = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
+        assert_eq!(stats.reaped, 2, "VACUOUS: two deaths");
+        assert!(run.is_spent(), "VACUOUS: the second death spends the tick's run");
+        let budget = EvictBudget::default();
+        ks.evict_tick(LATER, budget, &mut TrimAllowance::tick(), &mut run);
+        ks.death_run_end(run);
+        let at = if node { "the node" } else { "a namespace" };
+        let red = format!("a tick's run cut over {at}'s watermark under {policy:?}");
+        assert_eq!(ks.death_runs_cut(), u64::from(!volatile), "{red}");
+    }
+    for volatile in [true, false] {
+        let mut ks = Keyspace::new(StoreConfig::default());
+        declare_converged(&mut ks, 0, 1, "$.v[*]");
+        put_expiring(&mut ks, 0, 1);
+        put_in(&mut ks, 0, b"live", &live);
+        ks.death_run_for_test(charges);
+        let policy =
+            if volatile { EvictionPolicy::VolatileLru } else { EvictionPolicy::AllKeysLru };
+        ks.set_pressure(PressureConfig { limit_bytes: 1, policy, samples: 5 });
+        assert!(ks.free_for_write(NOW).is_err(), "VACUOUS: the gate stays over its limit");
+        assert_eq!(ks.db_mut(0).len(), 1, "VACUOUS: one death spends the gate's run");
+        let red = format!("a gate's run cut with no victim left under {policy:?}");
+        assert_eq!(ks.death_runs_cut(), u64::from(!volatile), "{red}");
     }
 }
 
@@ -3050,7 +3278,7 @@ fn a_slot_whose_last_fire_spent_the_run_cuts_the_tick() {
     assert_eq!(stats.swept, 0, "VACUOUS: the wheel holds every deadline");
     assert!(stats.reaped <= 2, "{} deaths, one a slot, under two deaths' charges", stats.reaped);
     assert_eq!(stats.reaped, 2, "VACUOUS: the run is spent at its second death");
-    ks.death_run_end(run, LATER);
+    ks.death_run_end(run);
     let mut run = ks.death_run();
     let next = ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run);
     assert_eq!(next.reaped, 2, "the next tick goes on");
@@ -3109,12 +3337,12 @@ fn a_run_of_deaths_is_one_budget_a_tick() {
         ks.evict_tick(LATER, EvictBudget::default(), &mut TrimAllowance::tick(), &mut run);
     assert!(run.spent() < 2 * 2 * charges, "a budget a loop: 2 × 2²² exceeded");
     assert_eq!(evicted.evicted, 0, "the eviction got what the expiry left");
-    ks.death_run_end(run, LATER);
+    ks.death_run_end(run);
     let mut swept = 0;
     for _ in 0..200 {
         let mut run = ks.death_run();
         swept += ks.expire_tick(LATER, ExpiryBudget::UNBOUNDED, &mut run).swept;
-        ks.death_run_end(run, LATER);
+        ks.death_run_end(run);
     }
     assert!(swept > 0, "VACUOUS: the sweep reaped under a run");
     assert_eq!(ks.db_mut(1).len() + ks.db_mut(0).len(), 0, "every run went on");

@@ -81,13 +81,16 @@ pub struct DeathRun {
     /// What the run had spent where its current loop began: 0, but under the
     /// plant that gives each loop a budget of its own.
     loop_base: u64,
+    /// A loop of the run stopped on its budget with a candidate left
+    /// ([`stops`](Self::stops)): the run is counted cut at its end.
+    cut: bool,
 }
 
 impl DeathRun {
     /// A run at `limit` charges, the shipped `DEATH_RUN_CHARGES_MAX` or a
     /// test's lowered one (`Keyspace::death_run`).
     pub(crate) fn with_limit(limit: u64) -> DeathRun {
-        DeathRun { spent: 0, limit: limit.min(DEATH_RUN_CHARGES_MAX), loop_base: 0 }
+        DeathRun { spent: 0, limit: limit.min(DEATH_RUN_CHARGES_MAX), loop_base: 0, cut: false }
     }
 
     /// A run at the shipped budget.
@@ -121,6 +124,24 @@ impl DeathRun {
     #[must_use]
     pub fn spent(&self) -> u64 {
         self.spent
+    }
+
+    /// The one predicate of a run's cut (ADR-0223 D15), asked by each loop of
+    /// deaths where the budget may stop it: `true` when the run is spent, and
+    /// the run is then cut where `candidate_left` (read only then) holds. A
+    /// loop whose run was spent on its last candidate stopped nothing early.
+    pub(crate) fn stops(&mut self, candidate_left: impl FnOnce() -> bool) -> bool {
+        let spent = self.is_spent();
+        if spent && !self.cut {
+            self.cut = candidate_left();
+        }
+        spent
+    }
+
+    /// Whether a loop of the run stopped on its budget with a candidate left.
+    #[must_use]
+    pub(crate) fn is_cut(&self) -> bool {
+        self.cut
     }
 }
 

@@ -2696,6 +2696,21 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.pubsub.borrow().list(channel)
     }
 
+    /// Sim plants: lowers the maintenance limits of `ns`'s store on this
+    /// cell (the removal start, B, the caps) as a store test lowers them; a
+    /// limit never rises past the shipped one (ADR-0223 D15). `false` when
+    /// the namespace has no store here.
+    #[cfg(all(feature = "test-support", feature = "doc"))]
+    pub fn maint_limits_for_sim(&self, ns: NsId, limits: inf_store::MaintLimits) -> bool {
+        let mut ks = self.shared.store.borrow_mut();
+        let store = if ns.0 < inf_store::FIRST_NAMED_NS_ID {
+            Some(ks.db_mut(ns.0 as usize))
+        } else {
+            ks.ns_store_mut(ns)
+        };
+        store.map(|store| store.maint_limits_for_test(limits)).is_some()
+    }
+
     /// Drains active expiry at a frozen `now`, ignoring slice budgets,
     /// until the drain predicate holds (ADR-0008 A1 O3): every wheel has
     /// caught up and every sweep is idle or completed a pass that began at
@@ -2709,10 +2724,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let mut ks = self.shared.store.borrow_mut();
         let mut reaped = 0;
         for _ in 0..inf_store::limits::EXPIRY_DRAIN_SLICES_MAX {
-            // A slice is a tick's: its own run of deaths (ADR-0223 D15).
+            // A slice spends a run of deaths as a tick's does (ADR-0223 D15).
+            // A drain is no MAINTAIN tick and evicts nothing: its runs are
+            // never counted cut.
             let mut run = ks.death_run();
             let stats = ks.expire_tick(now, ExpiryBudget::UNBOUNDED, &mut run);
-            ks.death_run_end(run, now);
             reaped += stats.reaped + stats.swept;
             if ks.expiry_settled(now) {
                 break;
