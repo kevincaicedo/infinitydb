@@ -1584,6 +1584,10 @@ ordered_rows=(
   # An `always` write whose verdict is an error reply leaves at once, not gated (ADR-0177 D6).
   # Planted, the error waits as a verdict for the next record's `seq`, and so for the hold.
   "inf_canary_error_reply_gated m0-capacity error-held --close-leg gated-error"
+  # ADR-0154 D4, read by the timers whatever syncs the log: the everysec owner is armed at
+  # every step between hold episodes. Planted, the tick runs once and the cell holds none
+  # armed from its first delivery on; the DURABILITY row's audit reads the same plant.
+  "inf_canary_everysec_no_successor m2-fill-tick everysec-unarmed"
   # The guard halves held to the registry's lanes (ADR-0143 A1.3): P2, every registry form at
   # three arity points, every built state, every lane. Planted, the owner's half reads no
   # dropped namespace, and a form a registry lane refuses there runs.

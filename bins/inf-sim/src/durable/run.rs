@@ -1064,6 +1064,12 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             fail(&mut report, what);
         }
     }
+    // ADR-0154 D4: a durable cell's everysec owner is armed from its plane's
+    // build on, each delivery arming its successor: every run's reads between
+    // hold episodes hold that arm.
+    for what in report.timers.everysec_violations(scenario.seed) {
+        fail(&mut report, what);
+    }
     // TM3: a held frame's park asks no longer than its window, and a run
     // of the leg judges at least one.
     for what in wake_oracle.violations(scenario.seed, &report.wake) {
