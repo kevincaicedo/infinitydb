@@ -1627,7 +1627,6 @@ fn db_nibble(db: u16) -> u8 {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test-only: a child test reads its role")]
 mod tests {
     use core::pin::pin;
     use core::task::{Context, Poll, Waker};
@@ -1893,6 +1892,7 @@ mod tests {
     /// also dies by `SIGABRT`, of its second panic, which is why the
     /// panics are counted.
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "test-only: the child reads its role")]
     #[cfg(unix)]
     #[cfg_attr(miri, ignore = "the test spawns a process, which Miri does not")]
     fn a_stage_that_unwinds_stops_the_process() {
