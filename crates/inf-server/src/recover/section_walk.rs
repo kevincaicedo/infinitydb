@@ -119,7 +119,8 @@ struct IckWalker<'w, F: SegmentFs + Clone> {
     walk: Walk,
     /// Why the walk parked, when it did.
     stop: Option<Stop>,
-    /// Sections of a tombstoned namespace skipped (ADR-0100 D6).
+    /// Sections of a tombstoned namespace skipped: its drop tombstone
+    /// explains them.
     dropped_sections: u64,
 }
 
@@ -176,7 +177,7 @@ impl<F: SegmentFs + Clone> IckWalker<'_, F> {
     }
 
     /// A namespace whose drop tombstone explains its section: its entries
-    /// are skipped (ADR-0100 D6), the section counted once, at its entry.
+    /// are skipped, the section counted once, at its entry.
     fn tombstoned(&mut self, ns: u32, first_index: u32) -> bool {
         let skip = self.ks.ns_tombstoned(NsId(ns));
         if skip && first_index == 0 {

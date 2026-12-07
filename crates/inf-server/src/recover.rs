@@ -228,7 +228,7 @@ pub struct RecoverStats {
     /// renamed back before serving — a wrong orphan verdict healed.
     /// Nonzero is the upstream-accounting falsifier signal; logged.
     pub blob_revived: u64,
-    /// ADR-0100 D6: tombstoned namespaces whose residue this boot swept
+    /// Tombstoned namespaces whose residue this boot swept
     /// (a `MANIFEST` tier section, an `ns-N/cold` directory, or both),
     /// the files unlinked doing it, and the checkpoint's tiered sections
     /// (ref / live-set / blob-ref) skipped for them.

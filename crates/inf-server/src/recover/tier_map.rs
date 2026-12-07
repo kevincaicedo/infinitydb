@@ -1,6 +1,7 @@
 //! The start step's tier map (ADR-0174 D4, A1; ADR-0202): before the
 //! checkpoint loads, every tombstoned namespace's leftover `cold/` is swept
-//! (ADR-0100 D6) and every tiered namespace of the catalog is mapped — its
+//! (a tombstone outlives its residue, so a boot finishes the teardown an
+//! acked `DROP` owed) and every tiered namespace of the catalog is mapped — its
 //! manifested files probed, an unsealed one resealed, its handles held and
 //! its `cold/` listed — then built into the table and the boot pipeline
 //! replay demotes through.
@@ -69,9 +70,9 @@ enum MapStage<F: SegmentFs> {
     Live { at: usize, map: Box<NsTierMap<F>> },
 }
 
-/// A tombstoned namespace's sweep (ADR-0100 D6: the teardown an acked
-/// `DROP` owed): its `cold/` listed a batch at a time, every listed name
-/// removed, its directory synced once if a name was removed.
+/// A tombstoned namespace's sweep (the teardown an acked `DROP` owed): its
+/// `cold/` listed a batch at a time, every listed name removed, its
+/// directory synced once if a name was removed.
 enum DropSweep<F: SegmentFs> {
     /// The listing, not opened yet.
     Open,
@@ -123,7 +124,7 @@ fn charge(budget: &mut StepBudget, work: MapWork) {
 }
 
 impl<F: SegmentFs + Clone> Recovery<F> {
-    /// The tier map's walk over `ks`'s catalog (ADR-0174 D4; ADR-0100 D6):
+    /// The tier map's walk over `ks`'s catalog (ADR-0174 D4):
     /// over a MANIFEST's tier sections a tombstoned id's residue is swept
     /// and an unknown id's is corruption; then every tombstoned namespace no
     /// section names is swept too — with or without a MANIFEST, as D4
@@ -147,7 +148,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             if !ks.ns_tombstoned(ns) {
                 return Err(io_msg(format!(
                     "MANIFEST carries a tier section for ns {} the catalog does not know and no \
-                     drop tombstone explains (corruption or a foreign META — ADR-0100 D6)",
+                     drop tombstone explains (corruption or a foreign META)",
                     tier.ns
                 )));
             }
@@ -273,7 +274,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                     self.stats.dropped_files_swept += removed;
                     eprintln!(
                         "cell {}: swept dropped namespace {} residue \
-                         ({removed} files) — ADR-0100 D6",
+                         ({removed} files)",
                         self.cell, ns.0
                     );
                     next_dropped(walk, at)
