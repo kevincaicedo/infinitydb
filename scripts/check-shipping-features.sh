@@ -24,25 +24,34 @@
 #      is under test): for each fenced package, `cargo tree --workspace -e
 #      features,normal -i <package>` must list none of its banned
 #      features, and the two shipping packages resolved alone must not
-#      either.
+#      either. Then each shipping package's own graph, `cargo tree -p
+#      <package> -e features,normal`, must enable no `bench-*` feature of
+#      any package: a bench feature is never shipped, by its name, so a new
+#      crate's needs no row here.
 #
 # `inf-store`'s `test-support` (ADR-0139 D2) is fenced the same way: it
 # exports constructors that forge what only the engine may build (an
 # `AliasView` with no enumeration behind it), for bare-tree suites. So is
 # `inf-doc`'s (ADR-0217 D8): the reference model's decode and the located
-# walk, which read a document with no meter a caller must hold.
+# walk, which read a document with no meter a caller must hold. So is every
+# `bench-*` feature, by the pattern: `inf-wire`'s `bench-fixture` (a command
+# table row no client of a shipped node may reach) and its forwarder on
+# `inf-server`, and `inf-server`'s `bench-diagnostics` (never a shipping
+# build).
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=source-files.sh
 . "$SCRIPT_DIR/source-files.sh"
 cd "${INF_CHECK_ROOT:-$SCRIPT_DIR/..}"
 
-BANNED='collision-oracle|fault-points|test-support'
+BENCH='bench-[a-z0-9-]+'
+BANNED="collision-oracle|fault-points|test-support|$BENCH"
 # Resolver rows: `<package>:<its banned features>`.
 # `inf-runtime` and `inf-server` forward `fault-points` (the fabric gate's
 # first-generation hook and wrap count): fenced the same way.
 FENCED=('inf-foundation:collision-oracle|fault-points' 'inf-store:collision-oracle|test-support'
-    'inf-runtime:fault-points' 'inf-server:fault-points|test-support' 'inf-doc:test-support')
+    'inf-runtime:fault-points' "inf-server:fault-points|test-support|$BENCH"
+    'inf-doc:test-support' "inf-wire:$BENCH")
 fail=0
 
 manifests=()
@@ -167,7 +176,23 @@ if [ -z "${INF_CHECK_ROOT:-}" ] && command -v cargo >/dev/null 2>&1; then
         features=$(printf '%s\n' "$tree" | sed -n "s/^[^a-z]*$fenced_pkg feature \"\([a-z-]*\)\".*/\1/p" | sort -u | paste -sd, -)
         resolver="${resolver}workspace normal-edge $fenced_pkg features = {${features:-none}}; "
     done
-    resolver="${resolver}infinityd, inf clean"
+    for pkg in infinityd inf; do
+        graph=$(cargo tree -p "$pkg" -e features,normal 2>&1) || {
+            echo "SHIPPING-FEATURE SCOPE ERROR: cargo tree -p $pkg failed:"
+            echo "$graph" | sed 's/^/    /'
+            exit 1
+        }
+        if ! printf '%s\n' "$graph" | grep -q "^$pkg v"; then
+            echo "SHIPPING-FEATURE SCOPE ERROR: cargo tree did not resolve $pkg"
+            exit 1
+        fi
+        if printf '%s\n' "$graph" | grep -E "feature \"$BENCH\"" >/dev/null; then
+            echo "SHIPPING-FEATURE violation: $pkg alone resolves a bench feature:"
+            printf '%s\n' "$graph" | grep -E "feature \"$BENCH\"" | sed 's/^/    /'
+            fail=1
+        fi
+    done
+    resolver="${resolver}infinityd, inf clean, no bench-* feature in their graphs"
 fi
 
 scope="${#manifests[@]} manifests scanned, $forwarders forwarder feature(s) declared; resolver: $resolver"

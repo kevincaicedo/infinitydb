@@ -104,7 +104,7 @@ const SPREAD_P99_PERCENT: f64 = 10.0;
 /// The generator's CPU bar: a leg whose generator used more than this
 /// share of the CPUs it may run on (in cores over the window) is not
 /// server capacity.
-const GENERATOR_CPU_BAR_PERCENT: f64 = 50.0;
+pub(crate) const GENERATOR_CPU_BAR_PERCENT: f64 = 50.0;
 /// How a server field read beside the curve folds across the node's
 /// cells. The population is named by the fold: a sum is the node's, a
 /// loaded-cell read is that cell's.

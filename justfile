@@ -98,6 +98,10 @@ check:
     cargo clippy -p inf-server -p inf-store --no-default-features -- -D warnings
     cargo nextest run --no-fail-fast -p inf-server -p inf-store --no-default-features
     cargo test --doc -p inf-server -p inf-store --no-default-features
+    # The bench build's command table (inf-wire's `bench-fixture`, never shipped:
+    # check-shipping-features.sh): its fixture row is held by the table's const
+    # checks, a duplicate name or form a compile error, on every check.
+    cargo clippy -p inf-wire --features bench-fixture -- -D warnings
 
 build:
     cargo build --workspace --exclude inf-sim
