@@ -530,33 +530,66 @@ impl LoadReport {
 
 /// Gate legs, including fills, cannot consume refused work (ADR-0137).
 pub(crate) fn run_checked(spec: &LoadSpec) -> Result<LoadReport, String> {
-    let report = run(spec)?;
-    report.require_no_errors()?;
-    Ok(report)
-}
-
-/// Each connection's placed stream, and their split, under
-/// [`LoadSpec::cell_split`]; else `None` for each connection, which then
-/// connects on its own thread.
-fn placed_streams(spec: &LoadSpec) -> Result<(Vec<Option<TcpStream>>, Option<Split>), String> {
-    let Some(cell_split) = spec.cell_split else {
-        return Ok(((0..spec.conns).map(|_| None).collect(), None));
-    };
-    let placed = connect_split(&spec.host, spec.port, spec.conns, cell_split)
-        .map_err(|e| format!("placing the connections over the cells: {e}"))?;
-    Ok((placed.streams.into_iter().map(Some).collect(), Some(placed.split)))
+    spec.connections()?.run_checked()
 }
 
 /// Runs the load and merges per-connection results.
 pub fn run(spec: &LoadSpec) -> Result<LoadReport, String> {
-    // Placed connections are made before the clock starts.
-    let (placed, split) = placed_streams(spec)?;
+    spec.connections()?.run()
+}
+
+/// A load's connections before its clock starts: under
+/// [`LoadSpec::cell_split`] every one made and placed over the cells, else
+/// none yet, each connecting on its own thread as the load starts. A caller
+/// that times the load from outside reads its clock after these, so the
+/// placement falls outside its window as it falls outside the report's.
+pub(crate) struct Connections<'a> {
+    spec: &'a LoadSpec,
+    /// One entry a connection: its placed stream, or `None` to connect.
+    streams: Vec<Option<TcpStream>>,
+    split: Option<Split>,
+}
+
+impl LoadSpec {
+    /// This load's connections, placed when it asks; see [`Connections`].
+    pub(crate) fn connections(&self) -> Result<Connections<'_>, String> {
+        let Some(cell_split) = self.cell_split else {
+            let streams = (0..self.conns).map(|_| None).collect();
+            return Ok(Connections { spec: self, streams, split: None });
+        };
+        let placed = connect_split(&self.host, self.port, self.conns, cell_split)
+            .map_err(|e| format!("placing the connections over the cells: {e}"))?;
+        let streams = placed.streams.into_iter().map(Some).collect();
+        Ok(Connections { spec: self, streams, split: Some(placed.split) })
+    }
+}
+
+impl Connections<'_> {
+    /// [`Connections::run`], refusing a load that met an error reply.
+    pub(crate) fn run_checked(self) -> Result<LoadReport, String> {
+        let report = self.run()?;
+        report.require_no_errors()?;
+        Ok(report)
+    }
+
+    /// Runs the load on these connections and merges per-connection results.
+    pub(crate) fn run(self) -> Result<LoadReport, String> {
+        let Connections { spec, streams, split } = self;
+        Ok(merge(spec, split, run_streams(spec, streams)?))
+    }
+}
+
+/// Every connection's thread, from one clock: the warm-up, then the window.
+fn run_streams(
+    spec: &LoadSpec,
+    streams: Vec<Option<TcpStream>>,
+) -> Result<(Duration, Vec<ConnResult>), String> {
     let started = Instant::now();
     let warmup = if spec.fill.is_some() { Duration::ZERO } else { spec.warmup };
     let warmup_end = started + warmup;
     let deadline = warmup_end + spec.duration;
     let results: Vec<Result<ConnResult, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = placed
+        let handles: Vec<_> = streams
             .into_iter()
             .enumerate()
             .map(|(i, stream)| scope.spawn(move || run_conn(spec, i, stream, warmup_end, deadline)))
@@ -564,7 +597,15 @@ pub fn run(spec: &LoadSpec) -> Result<LoadReport, String> {
         handles.into_iter().map(|h| h.join().expect("load conn thread")).collect()
     });
     let elapsed = started.elapsed().saturating_sub(warmup);
+    Ok((elapsed, results.into_iter().collect::<Result<_, _>>()?))
+}
 
+/// The connections' results as one report over the window's `elapsed`.
+fn merge(
+    spec: &LoadSpec,
+    split: Option<Split>,
+    (elapsed, conns): (Duration, Vec<ConnResult>),
+) -> LoadReport {
     let mut report = LoadReport {
         mode: spec.mode(),
         elapsed_s: elapsed.as_secs_f64(),
@@ -573,8 +614,7 @@ pub fn run(spec: &LoadSpec) -> Result<LoadReport, String> {
     };
     let mut hist = FineHistogram::new();
     let mut error_hist = FineHistogram::new();
-    for result in results {
-        let conn = result?;
+    for conn in conns {
         report.ops += conn.ops;
         report.errors += conn.errors;
         report.warmup_errors += conn.warmup_errors;
@@ -616,7 +656,7 @@ pub fn run(spec: &LoadSpec) -> Result<LoadReport, String> {
     report.p9999_us = hist.percentile(99.99);
     report.max_us = hist.max();
     report.mean_us = hist.mean();
-    Ok(report)
+    report
 }
 
 pub fn render(report: &LoadReport) -> String {
