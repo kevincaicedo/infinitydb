@@ -248,13 +248,31 @@ Nor may a cell CPU share a physical core with the generator: its hyperthread
 siblings (`topology/thread_siblings_list` in sysfs) lie outside the mask too.
 Run the binary under `taskset -c <loadgen cpus>`; otherwise `NO VERDICT:`.
 
+Every leg balances its connections over the cells. The cells share the port
+through a `SO_REUSEPORT` group, and the kernel hands each new connection to a
+cell by a hash of its addresses and ports, drawn anew at every boot. On the
+pipelined row, whose commands cross cells, the cell holding more connections
+caps the node (on the dev box a leg split 24 and 40 read 9.7 % under one split
+31 and 33), so an unbalanced leg reads the draw, not the build. So before its
+warm-up, untimed, a leg connects one connection at a time and asks each
+`INFO server` for its `cell:`; a connection whose cell already holds its share
+(the row's connections over the cells, the remainder one a cell from cell 0)
+is closed and made again, up to 64 connects a connection per cell of the node,
+and a leg that cannot balance fails (`NO VERDICT:`). Each leg line prints its
+split (`split 32/32 even`), and a leg on which any cell holds other than its
+share is `VOID`. `--no-balance` keeps each connection where the kernel puts
+it: the placement's planted red, under which a skewed leg reads `VOID`
+(`split 24/40 VOID: cell 0 holds 24 connections, its share is 32`).
+`inf-bench load --cells N` balances the same way, `--no-balance` with it
+observes, and either prints the `split =` line.
+
 Before any load leg a control leg boots the fixture candidate, sends one
 table command (`--control-command`, by default `BENCH_FIXTURE`, the row the
 `bench-fixture` build's table holds and no shipped build does) and reads
 every cell's `table_commands_resolved_cell`; unless the sum rose, the run is
 `VACUOUS` and no load leg runs, else the liveness line reads `LIVE`. Then, in
-order: every leg without an error reply; the generator under half of its CPUs
-on every leg; every leg over the count floor of 200 replies (one reply in
+order: every leg without an error reply; every leg's split on its shares; the
+generator under half of its CPUs on every leg; every leg over the count floor of 200 replies (one reply in
 200 is the 0.5 % resolution); each arm's A/A spread on each row (largest
 less smallest over the median) within 2 %, else `VOID`; and the readings. A
 row's threshold is the larger of 0.5 % and the two compared arms' spreads: a
@@ -295,12 +313,16 @@ git -C "$FC/candidate-tree" rev-parse 'HEAD^{tree}'     # the candidate's tree h
 (cd "$FC/candidate-tree" && cargo build --release -p infinityd --features bench-fixture \
   --target-dir "$FC/target-cand") && cp "$FC/target-cand/release/infinityd" "$FC/fixture"
 "$FC/inf-bench" env-check && "$FC/inf-bench" fork-cost --preflight
-taskset -c 12,14,16-23 "$FC/inf-bench" fork-cost --base "$FC/base" \
-  --candidate "$FC/fixture" --plain "$FC/plain" --cells 4 --pin-start 4
+taskset -c 0-3,8-23 "$FC/inf-bench" fork-cost --base "$FC/base" \
+  --candidate "$FC/fixture" --plain "$FC/plain" --cells 2 --pin-start 4
 ```
 
-The cells run on CPUs 4, 6, 8 and 10 (distinct P-cores on the dev box) and
-the generator on 12, 14 and 16–23, apart; five replicates by default.
+The cells run on CPUs 4 and 6 (distinct P-cores on the dev box, their
+hyperthreads 5 and 7 idle) and the generator on 0–3 and 8–23, 20 CPUs apart
+from the cells' cores; five replicates by default. The read is per command,
+so the cell count is placement. Four cells on 4, 6, 8 and 10 leave the
+generator 0–3 and 12–23, 16 CPUs, of which the unpipelined row's 512
+connections used 54 %, over its bar.
 
 ## Tier honesty (L10)
 
