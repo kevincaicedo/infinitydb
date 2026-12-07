@@ -399,18 +399,19 @@ fn a_verdict_needs_pin_start() {
     assert!(why.contains("a verdict needs --pin-start"), "{why}");
     assert!(parse(&flags(&["--liveness-only"]), &GENERATOR, &one_thread).is_ok());
     let pinned = parse(&flags(&["--pin-start", "4"]), &GENERATOR, &one_thread).expect("apart");
-    assert_eq!(pinned.load.as_ref().expect("a verdict's arms").cell_cpus, [4, 6, 8, 10]);
+    assert_eq!(pinned.load.as_ref().expect("a verdict's arms").cell_cpus, [4, 6]);
     assert_eq!(pinned.server_extra(), ["--pin-start", "4", "--pin-stride", "2"]);
 }
 
 /// A cell CPU inside the generator's mask is refused, at any cell.
 #[test]
 fn a_cell_cpu_inside_the_generators_mask_is_refused() {
-    let why = parse(&flags(&["--pin-start", "8"]), &GENERATOR, &one_thread).err().expect("refused");
+    let four = ["--cells", "4", "--pin-start", "8"];
+    let why = parse(&flags(&four), &GENERATOR, &one_thread).err().expect("refused");
     assert!(why.contains("cell CPU 12 (cells on 8,10,12,14)"), "{why}");
     assert!(why.contains("affinity mask (12-15)"), "{why}");
-    let stride =
-        parse(&flags(&["--pin-start", "11", "--pin-stride", "4"]), &GENERATOR, &one_thread);
+    let stride = ["--cells", "4", "--pin-start", "11", "--pin-stride", "4"];
+    let stride = parse(&flags(&stride), &GENERATOR, &one_thread);
     assert!(stride.is_err(), "the last cell, 23, is apart but 15 is not");
     assert!(placement(Some((0, 1)), 12, &GENERATOR, &one_thread).is_ok());
     assert!(placement(Some((0, 1)), 13, &GENERATOR, &one_thread).is_err());
@@ -441,6 +442,59 @@ fn a_cell_sharing_a_core_with_the_generator_is_refused() {
     let unread = |cpu: usize| Err(format!("cpu{cpu}: no topology"));
     assert!(placement(Some((4, 2)), 4, &ODD, &unread).is_err());
     assert!(parse(&flags(&["--liveness-only"]), &ODD, &unread).is_ok());
+}
+
+/// The README's claim command as its reader runs it: the generator's mask
+/// from its one `taskset -c` line that runs `fork-cost`, and its flags
+/// besides the three builds, through the shell's line continuations.
+fn readme_claim() -> (Vec<usize>, Vec<String>) {
+    const README: &str = include_str!("../README.md");
+    let lines: Vec<&str> = README.lines().collect();
+    let starts: Vec<usize> = (0..lines.len())
+        .filter(|&at| lines[at].starts_with("taskset -c ") && lines[at].contains(" fork-cost "))
+        .collect();
+    assert_eq!(starts.len(), 1, "one claim command in the README");
+    let mut command = String::new();
+    for line in &lines[starts[0]..] {
+        command.push_str(line.trim_end_matches('\\'));
+        command.push(' ');
+        if !line.ends_with('\\') {
+            break;
+        }
+    }
+    let mut words = command.split_whitespace().skip(2);
+    let mask = parse_cpu_list(words.next().expect("the claim's mask")).expect("a CPU list");
+    let mut words = words.skip_while(|word| *word != "fork-cost").skip(1);
+    let mut claim = Vec::new();
+    while let Some(word) = words.next() {
+        if ["--base", "--candidate", "--plain"].contains(&word) {
+            words.next();
+        } else {
+            claim.push(word.to_string());
+        }
+    }
+    (mask, claim)
+}
+
+/// The README's claim command is admitted as written, two cells on 4 and 6
+/// apart from every core of its generator's mask on the dev box's topology,
+/// and the same command without `--cells` places alike: the default is the
+/// claim's.
+#[test]
+fn the_readmes_claim_placement_is_the_default() {
+    let (mask, claim) = readme_claim();
+    assert_eq!(cpu_list(&mask), "0-3,8-23");
+    let claim: Vec<&str> = claim.iter().map(String::as_str).collect();
+    let written = parse(&flags(&claim), &mask, &neighbour_pairs).expect("the claim admitted");
+    let cpus = written.load.as_ref().expect("a verdict's arms").cell_cpus.clone();
+    assert_eq!((written.cells, cpus.as_slice()), (2, &[4, 6][..]), "{claim:?}");
+    let mut bare = claim.clone();
+    if let Some(at) = bare.iter().position(|word| *word == "--cells") {
+        bare.drain(at..=at + 1);
+    }
+    let defaulted = parse(&flags(&bare), &mask, &neighbour_pairs).expect("the default admitted");
+    assert_eq!(defaulted.cells, written.cells, "{bare:?}");
+    assert_eq!(defaulted.load.expect("a verdict's arms").cell_cpus, cpus);
 }
 
 #[test]

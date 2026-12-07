@@ -129,6 +129,9 @@ const QUOTE_BYTES_MAX: usize = 120;
 /// `infinityd`'s own default, passed explicitly: the placement checked is
 /// the one the node boots.
 const PIN_STRIDE_DEFAULT: usize = 2;
+/// The claim placement's cell count: cells on 4 and 6 leave the generator
+/// 0–3 and 8–23 on the dev box, where a third cell lands on 8, inside it.
+const CELLS_DEFAULT: u16 = 2;
 /// The fill's shape, `gate-run`'s RSS fill's, and its bound.
 const FILL_CONNECTIONS: usize = 32;
 const FILL_PIPELINE: usize = 64;
@@ -445,7 +448,7 @@ fn preflight() -> Result<(), String> {
 
 fn parse(flags: &Flags, generator: &[usize], siblings: Siblings<'_>) -> Result<Options, String> {
     let candidate = executable(flags, "candidate")?;
-    let cells = flags.u16_or("cells", 4)?;
+    let cells = flags.u16_or("cells", CELLS_DEFAULT)?;
     let replicates = flags.usize_or("replicates", 5)?;
     if cells == 0 || replicates == 0 {
         return Err("--cells and --replicates are at least 1".into());

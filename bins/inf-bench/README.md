@@ -319,8 +319,9 @@ taskset -c 0-3,8-23 "$FC/inf-bench" fork-cost --base "$FC/base" \
 
 The cells run on CPUs 4 and 6 (distinct P-cores on the dev box, their
 hyperthreads 5 and 7 idle) and the generator on 0–3 and 8–23, 20 CPUs apart
-from the cells' cores; five replicates by default. The read is per command,
-so the cell count is placement. Four cells on 4, 6, 8 and 10 leave the
+from the cells' cores; two cells and five replicates by default, and the
+unit tests run this command's placement. The read is per command, so the
+cell count is placement. Four cells on 4, 6, 8 and 10 leave the
 generator 0–3 and 12–23, 16 CPUs, of which the unpipelined row's 512
 connections used 54 %, over its bar.
 
