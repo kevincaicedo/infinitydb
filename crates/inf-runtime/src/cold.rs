@@ -2589,9 +2589,8 @@ mod tests {
         let purged = cold.counters().cancelled_queued;
         assert!(
             ops.len() <= ISSUES_PER_CALL_MAX,
-            "one drain call issued {} reads over {QD} requests no seed can join, and a seed's \
-             scan reached the cancelled request at the tail ({purged} purged); a call spends at \
-             most 64 work units, 3 a seed",
+            "one drain call issued {} reads over {QD} requests no seed can join; a call spends \
+             at most 64 work units, 3 a seed",
             ops.len()
         );
         assert_eq!(purged, 0, "a seed's scan reached a request on another file");
