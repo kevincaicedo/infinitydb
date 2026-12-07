@@ -78,10 +78,11 @@
 //!   `--no-balance` keeps each connection where the kernel puts it: the
 //!   placement's planted red, under which a skewed leg reads `VOID`.
 //! - **Both sides of the load.** The generator's own CPU over each leg
-//!   (`utime + stime` of this process from `/proc`, warm-up included, the
-//!   fill not, in cores) is printed beside its throughput; a leg whose
-//!   generator used more than half of the CPUs of its mask is not server
-//!   capacity and voids the run.
+//!   (`utime + stime` of this process from `/proc`, in cores, read from the
+//!   end of the placement to the end of the window: the warm-up included,
+//!   the fill and the placement not) is printed beside its throughput; a leg
+//!   whose generator used more than half of the CPUs of its mask is not
+//!   server capacity and voids the run.
 //! - **Traceability.** The session lines name each build by path and by the
 //!   sha256 of its bytes: the plain and fixture builds of one tree print the
 //!   same `--version`.
@@ -829,18 +830,13 @@ fn run_leg(
     let server = spawn_infinityd(options.binary(load, arm), options.cells, &extra)
         .map_err(|why| format!("{label}: {why}"))?;
     fill(server.port).map_err(|why| format!("{label}: {why}"))?;
-    let spec = LoadSpec {
-        port: server.port,
-        conns: shape.connections,
-        pipeline: shape.pipeline,
-        duration: options.window(shape),
-        warmup: options.warmup,
-        cell_split: Some(load.split),
-        ..LoadSpec::default()
-    };
+    let spec = leg_spec(options, load, row, server.port);
+    // Placed before the generator's CPU and clock are read: its bar covers
+    // the warm-up and the window, not the connects the placement made.
+    let connections = spec.connections().map_err(|why| format!("{label}: {why}"))?;
     let ticks_before = generator_cpu_ticks().map_err(|why| format!("{label}: {why}"))?;
     let started = Instant::now();
-    let report = run_checked(&spec).map_err(|why| format!("{label}: {why}"))?;
+    let report = connections.run_checked().map_err(|why| format!("{label}: {why}"))?;
     let elapsed_s = started.elapsed().as_secs_f64();
     let ticks_after = generator_cpu_ticks().map_err(|why| format!("{label}: {why}"))?;
     drop(server);
@@ -857,6 +853,22 @@ fn run_leg(
         generator_cpus,
         split,
     })
+}
+
+/// One leg's load: its row's shape on the node at `port`, its connections
+/// placed over the cells as the run's arguments say. Pure, so the placement
+/// each leg asks for is tested without a node.
+fn leg_spec(options: &Options, load: &LoadArms, row: usize, port: u16) -> LoadSpec {
+    let shape = &ROWS[row];
+    LoadSpec {
+        port,
+        conns: shape.connections,
+        pipeline: shape.pipeline,
+        duration: options.window(shape),
+        warmup: options.warmup,
+        cell_split: Some(load.split),
+        ..LoadSpec::default()
+    }
 }
 
 /// Every key the rows' mix reads, `SET` once before the leg's warm-up.

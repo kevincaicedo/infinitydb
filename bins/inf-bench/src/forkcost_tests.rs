@@ -229,6 +229,46 @@ fn no_balance_is_the_placements_planted_red() {
     assert!(refused.is_err_and(|why| why.contains("--no-balance places load legs")));
 }
 
+/// Each leg's load is its row's shape on its own node, its connections
+/// placed as the run's arguments say: balanced by default, the kernel's
+/// draw kept under `--no-balance`, over the run's cells either way. A leg
+/// that dropped `--no-balance` would leave the planted red dead on the
+/// real path while the parse still read it.
+#[test]
+fn each_legs_load_carries_the_runs_placement() {
+    let cells = NonZeroUsize::new(usize::from(CELLS_DEFAULT)).expect("at least one cell");
+    let default = LoadSpec::default();
+    for (extra, placement) in [
+        (&["--pin-start", "4"][..], Placement::Balance),
+        (&["--pin-start", "4", "--no-balance"][..], Placement::Observe),
+    ] {
+        let options = parse(&flags(extra), &GENERATOR, &one_thread).expect("admitted");
+        let load = options.load.as_ref().expect("a verdict's arms");
+        for (row, shape) in ROWS.iter().enumerate() {
+            let port = 7000 + u16::try_from(row).expect("two rows");
+            let spec = leg_spec(&options, load, row, port);
+            let context = format!("{extra:?}, row {}", shape.name);
+            assert_eq!(spec.cell_split, Some(CellSplit { cells, placement }), "{context}");
+            assert_eq!((spec.host.as_str(), spec.port), (default.host.as_str(), port));
+            assert_eq!((spec.conns, spec.pipeline), (shape.connections, shape.pipeline));
+            assert_eq!(spec.duration, Duration::from_secs(shape.window_s), "{context}");
+            assert_eq!(spec.warmup, Duration::from_secs(1), "{context}");
+            assert_eq!(
+                (spec.set_weight, spec.get_weight),
+                (default.set_weight, default.get_weight)
+            );
+            assert_eq!((spec.keys, spec.fill), (default.keys, None), "{context}");
+        }
+    }
+    let timed = ["--pin-start", "4", "--duration-s", "2", "--warmup-s", "3"];
+    let options = parse(&flags(&timed), &GENERATOR, &one_thread).expect("admitted");
+    let load = options.load.as_ref().expect("a verdict's arms");
+    for row in 0..ROWS.len() {
+        let spec = leg_spec(&options, load, row, 7000);
+        assert_eq!((spec.duration, spec.warmup), (Duration::from_secs(2), Duration::from_secs(3)));
+    }
+}
+
 /// A leg under the 200-reply count floor cannot resolve 0.5 %.
 #[test]
 fn a_leg_under_the_count_floor_voids() {

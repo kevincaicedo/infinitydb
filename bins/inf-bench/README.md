@@ -272,12 +272,13 @@ table command (`--control-command`, by default `BENCH_FIXTURE`, the row the
 every cell's `table_commands_resolved_cell`; unless the sum rose, the run is
 `VACUOUS` and no load leg runs, else the liveness line reads `LIVE`. Then, in
 order: every leg without an error reply; every leg's split on its shares; the
-generator under half of its CPUs on every leg; every leg over the count floor of 200 replies (one reply in
-200 is the 0.5 % resolution); each arm's A/A spread on each row (largest
-less smallest over the median) within 2 %, else `VOID`; and the readings. A
-row's threshold is the larger of 0.5 % and the two compared arms' spreads: a
-`PASS` reads "no regression beyond" it, and a regression counts only beyond
-it.
+generator under half of its CPUs on every leg (its CPU over the warm-up and
+the window, the fill and the placement not); every leg over the count floor
+of 200 replies (one reply in 200 is the 0.5 % resolution); each arm's A/A
+spread on each row (largest less smallest over the median) within 2 %, else
+`VOID`; and the readings. A row's threshold is the larger of 0.5 % and the
+two compared arms' spreads: a `PASS` reads "no regression beyond" it, and a
+regression counts only beyond it.
 
 It prints the session (each build's path and sha256, the placement, the
 shapes), the liveness line, one line a leg, one line a row and two verdict
