@@ -5785,6 +5785,29 @@ I	1	crates/fake/src/lib.rs	assert	n is positive	own argument check
 EOF
 expect red "release-asserts: a second site behind one identity is a count mismatch" env INF_CHECK_ROOT="$root" $RELEASE
 
+# A `process::abort()` is a release fail-stop as a panic is: classified, it
+# is green and counted once (a method named `abort` and a function's
+# definition are no sites); unclassified, it is red.
+IFS= read -r -d '' body <<'EOF' || true
+pub fn stop(n: u64) -> u64 {
+    assert!(n < 100, "n is small");
+    if n == 0 { std::process::abort(); }
+    n
+}
+fn abort() {}
+pub fn cancel(job: &mut Job) { job.abort(); }
+EOF
+root=$(printf '%s' "$body" | fixture ra-abort)
+inventory "$root" <<'EOF'
+I	1	crates/fake/src/lib.rs	assert	n is small	own argument check
+F	1	crates/fake/src/lib.rs	abort	<no message> abort(); }	the fixture's fail-stop
+EOF
+expect green "release-asserts: a classified process::abort is one site" env INF_CHECK_ROOT="$root" $RELEASE
+inventory "$root" <<'EOF'
+I	1	crates/fake/src/lib.rs	assert	n is small	own argument check
+EOF
+expect red "release-asserts: an unclassified process::abort is red" env INF_CHECK_ROOT="$root" $RELEASE
+
 # ADR-0107 D2, first amendment (batch 12): a C row's proof pointer must
 # RESOLVE — a definition in the named file's production code, by
 # rust-symbol-defined.awk over the stripped file. The fixture defines a
