@@ -226,8 +226,9 @@ fn every_legs_split_is_judged() {
             legs[planted].split = Split::new(held.to_vec()).expect("two cells");
             let named = format!("{}: ", legs[planted].at.name());
             let void = verdict(&legs);
+            let names_it = |why: &str| why.starts_with(&named) && why.contains(fault);
             assert!(
-                matches!(&void, Outcome::Void(why) if why.starts_with(&named) && why.contains(fault)),
+                matches!(&void, Outcome::Void(why) if names_it(why)),
                 "planted on {named}{held:?}: {void:?}"
             );
         }
@@ -243,8 +244,8 @@ fn a_short_split_voids() {
     legs[0].split = Split::new(vec![16, 16]).expect("two cells");
     assert_eq!(legs[0].split.uneven(), None, "even of what the cells hold");
     let void = verdict(&legs);
-    let expected = "leg 0 r0 pipelined BASE: its cells hold 32 connections (16/16), its row asks 64: the leg \
-         ran another load than its row's";
+    let expected = "leg 0 r0 pipelined BASE: its cells hold 32 connections (16/16), its row asks \
+                    64: the leg ran another load than its row's";
     assert!(matches!(&void, Outcome::Void(why) if why == expected), "{void:?}");
 }
 
