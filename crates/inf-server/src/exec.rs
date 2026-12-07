@@ -2195,6 +2195,18 @@ pub(crate) fn op_error(e: OpError, w: &mut RespWriter<'_>) {
     }
 }
 
+// A write's keys are argv entries besides its name, and the parser and the
+// fabric each cap a request's argv: so no client's write set passes the
+// store's cap, and `WriteSetKeys` never answers a client.
+const _: () = assert!(
+    inf_wire::ParserLimits::for_bulk_cap(0).max_args <= inf_store::limits::WRITE_SET_KEYS_MAX,
+    "a client request's keys fit a bracket's write set"
+);
+const _: () = assert!(
+    inf_fabric::MAX_APPLY_ARGS <= inf_store::limits::WRITE_SET_KEYS_MAX,
+    "a remote leg's keys fit a bracket's write set"
+);
+
 /// An index bracket's refusal as its class (ADR-0139 A1.4, ADR-0172 D2):
 /// the store names the cause, and every site renders the reply from here.
 pub(crate) fn index_refusal(refusal: inf_store::IdxMaintRefusal) -> inf_wire::Refusal {
@@ -2202,6 +2214,7 @@ pub(crate) fn index_refusal(refusal: inf_store::IdxMaintRefusal) -> inf_wire::Re
     use inf_wire::{Domain, Refusal};
     match refusal {
         IdxMaintRefusal::EntryFlood => Refusal::LimitReached(Domain::Index),
+        IdxMaintRefusal::WriteSetKeys => Refusal::LimitReached(Domain::Index),
         IdxMaintRefusal::ReserveMemory => Refusal::ResourceRefused(Domain::Index),
         IdxMaintRefusal::ReserveIds => Refusal::LimitReached(Domain::Index),
         IdxMaintRefusal::NoBracket => Refusal::LimitReached(Domain::IndexBracket),

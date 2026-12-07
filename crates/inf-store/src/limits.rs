@@ -45,6 +45,15 @@ pub const IDX_ALIAS_GROUP_MAX: usize = 8;
 /// and the write succeeds; a walk parks its index.
 pub const BRACKET_ENTRY_CAP: usize = 65_536;
 
+/// Keys one bracket's write set may hold (ADR-0139 D4). Owner: the bracket's
+/// begin, which notes each key. Crossing: the begin refuses the write typed,
+/// `WriteSetKeys` (`ERR index limit reached`), before anything changes. No
+/// client reaches it: a request carries at most 1024 argv entries, its
+/// command's name one of them, and the server asserts its parser's and its
+/// fabric's argv caps within this one. It keeps every write-set slot below an
+/// admit's `u32` sentinel and every noted key's byte offset within a `u32`.
+pub const WRITE_SET_KEYS_MAX: usize = 1024;
+
 /// Documents one MAINTAIN tick of the index walk measures, at most
 /// (ADR-0216 D16): the plane scales a tick's dial by its deficit up to this.
 /// Owner: the plane's backfill slice. Crossing: the tick ends; a client

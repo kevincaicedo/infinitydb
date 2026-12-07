@@ -30,7 +30,7 @@ use super::verdict::{Role, Site, Verdict, verdict};
 use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexMemory, IndexTree};
 use crate::index_trim::{CellTrees, MarkedTree};
 use crate::instance::InstanceIssuer;
-use crate::limits::BRACKET_KEY_BYTES_MAX;
+use crate::limits::{BRACKET_KEY_BYTES_MAX, WRITE_SET_KEYS_MAX};
 use crate::ordered::{Keep, OrderedMapError, PkRef};
 use crate::record::MAX_KEY_LEN;
 use crate::store::{CellStore, CopyResult, OpError, record_at};
@@ -216,9 +216,13 @@ pub(crate) struct IdxAdmit(u64);
 const _: () = assert!(size_of::<IdxAdmit>() == size_of::<u64>(), "an admit is one word");
 const _: () = assert!(align_of::<IdxAdmit>() == align_of::<u64>(), "an admit aligns as a word");
 
-/// The slot no write-set key takes: a request carries at most `u32::MAX`
-/// argv entries, its command's name one of them, so every slot is below it.
+/// The slot no write-set key takes: a write set holds at most
+/// `WRITE_SET_KEYS_MAX` keys, its begin refusing the next, so every slot is
+/// below it.
 const NO_SLOT: u32 = u32::MAX;
+
+const _: () =
+    assert!(WRITE_SET_KEYS_MAX <= NO_SLOT as usize, "every write-set slot is below `NO_SLOT`");
 
 /// What an admit's word says.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1735,8 +1739,8 @@ impl CellIndexes {
             self.scratch.write_keys[slot].admit = AdmitState::Staged(stage);
         }
         self.debug_assert_left_out();
-        // In range: a slot indexes the write set, a request's keys, below
-        // `NO_SLOT`.
+        // In range: a slot indexes the write set, which `note_write_key` caps
+        // at `WRITE_SET_KEYS_MAX`, asserted at most `NO_SLOT`.
         let (slot, source) = (slot as u32, source.map(|s| s as u32));
         debug_assert!(slot != NO_SLOT && source != Some(NO_SLOT), "a slot is below `NO_SLOT`");
         IdxAdmit::of(AdmitKind::Noted { slot, source })

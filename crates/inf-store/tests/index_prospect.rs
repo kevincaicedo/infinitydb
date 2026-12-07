@@ -27,6 +27,7 @@ use inf_doc::{ApplyOp, CanonicalDoc, JsonParser, Number, ScalarPatch};
 use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::time::Nanos;
 use inf_store::fault::IDX_BACKING_REFUSE;
+use inf_store::limits::WRITE_SET_KEYS_MAX;
 use inf_store::{
     ArenaConfig, BRACKET_ENTRY_CAP, BackfillBudget, BackfillPhase, CellStore, CopyResult,
     IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState,
@@ -414,6 +415,33 @@ fn a_document_write_no_bracket_noted_is_refused_and_changes_nothing() {
     assert!(ks.db_mut(0).get(b"j", T0).is_none(), "the refused rename moved nothing");
     assert_eq!(tree(&ks, DB0, IDX_V), expected(&[(b"k", 1)]));
     assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
+}
+
+/// A bracket's write set holds at most `WRITE_SET_KEYS_MAX` keys, so an
+/// admit's word names each slot: a write over that many keys admits, and its
+/// document commits; one key more is refused `WriteSetKeys` at the begin,
+/// nothing changed, nothing degraded, the guard free after it. The red: a
+/// write set that notes the key past its cap admits the write.
+#[test]
+fn a_write_set_at_its_cap_admits_and_one_key_past_it_is_refused() {
+    let mut ks = fixture();
+    let names: Vec<Vec<u8>> =
+        (0..=WRITE_SET_KEYS_MAX).map(|n| format!("k{n}").into_bytes()).collect();
+    let keys: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+    let last = keys[WRITE_SET_KEYS_MAX - 1];
+    let at_cap = &keys[..WRITE_SET_KEYS_MAX];
+    let admitted = bracketed(&mut ks, DB0, at_cap, |s| json_set(s, last, r#"{"v":1,"w":1}"#));
+    assert_eq!(admitted, Ok(()), "a write set at its cap admits");
+    ks.idx_bracket_enter(DB0).expect("the guard is free");
+    let begun = ks.idx_bracket_begin(DB0, &keys, None);
+    let past = begun.map(|bracket| ks.idx_bracket_commit(DB0, bracket));
+    ks.idx_bracket_exit(DB0);
+    assert_eq!(past, Err(IdxMaintRefusal::WriteSetKeys), "a key past the cap is refused");
+    assert_eq!(tree(&ks, DB0, IDX_V), expected(&[(last, 1)]), "the refusal changed nothing");
+    assert_eq!(ks.idx_degraded(DB0, IDX_V), Some(false), "a refusal degrades nothing");
+    assert_eq!(ks.idx_counters_total().bracket_lost, 0, "a refused begin loses no bracket");
+    put(&mut ks, DB0, last, r#"{"v":2,"w":2}"#);
+    assert_eq!(tree(&ks, DB0, IDX_V), expected(&[(last, 2)]), "the next write admits");
 }
 
 /// A document overwritten by a value that is not a document, or deleted,

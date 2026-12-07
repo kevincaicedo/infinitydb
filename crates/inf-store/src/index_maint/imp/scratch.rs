@@ -53,6 +53,13 @@ const _: () = assert!(INDEXES_PER_NODE_MAX <= 64, "attach-block bitmasks are u64
 pub(crate) const SCRATCH_RETAINED_MAX: u64 =
     (3 * SCRATCH_RETAIN_BYTES + 3 * SCRATCH_RETAIN_ENTRIES * size_of::<ScratchEntry>()) as u64;
 
+// A write set's key bytes, at most `MAX_KEY_LEN` a key, are addressed by a
+// `u32` offset.
+const _: () = assert!(
+    WRITE_SET_KEYS_MAX * MAX_KEY_LEN <= u32::MAX as usize,
+    "a write set's key bytes fit a u32 offset"
+);
+
 /// Each half of the write-set table's one retention bound: past the
 /// whole, the descriptors and the copied keys shrink to a half each.
 const WRITE_SET_RETAIN_KEYS: usize = SCRATCH_RETAIN_BYTES / 2 / size_of::<WriteKey>();
@@ -298,15 +305,21 @@ impl MaintScratch {
     }
 
     /// Notes one write-set key: the hash and — for a key that can
-    /// name a record — its bytes (≤ 255 B, one `memcpy`).
+    /// name a record — its bytes (≤ 255 B, one `memcpy`). The key past
+    /// `WRITE_SET_KEYS_MAX` is refused `WriteSetKeys`, so every slot this
+    /// answers is below the cap: an admit's word narrows it to a `u32`.
     pub(super) fn note_write_key(
         &mut self,
         hash: u64,
         key: &[u8],
     ) -> Result<usize, IdxMaintRefusal> {
+        // The plant: the write set takes the key past its cap.
+        if self.write_keys.len() >= WRITE_SET_KEYS_MAX && !cfg!(inf_canary_write_set_uncapped) {
+            return Err(IdxMaintRefusal::WriteSetKeys);
+        }
         let named = key.len() <= MAX_KEY_LEN;
         grow(&mut self.write_keys, 1)?;
-        // In range: ≤ 1 × the request's own argv bytes.
+        // In range: fewer than `WRITE_SET_KEYS_MAX` named keys precede it.
         let key_off = self.write_key_bytes.len() as u32;
         if named {
             grow(&mut self.write_key_bytes, key.len())?;
