@@ -596,11 +596,11 @@ fn wake_room(room: &WaitList<()>) {
     }
 }
 
-/// Runs `step` as a call of its own, for a caller whose body must stay
-/// small.
+/// [`wake_room`] as a call of its own, for [`HeldUnit`]'s drop, whose body
+/// must stay small (the reason is at that drop).
 #[inline(never)]
-fn out_of_line(step: impl FnOnce()) {
-    step();
+fn wake_room_out_of_line(room: &WaitList<()>) {
+    wake_room(room);
 }
 
 /// A dropped wait's holder: orphaned until its request's one completion
@@ -691,8 +691,7 @@ impl Drop for HeldUnit<'_, '_> {
         // this body the compiler stops inlining the permit's drop at its
         // cold ends, calls it there with the permit's address, and the
         // permit lives in memory again.
-        let room = self.room;
-        out_of_line(move || wake_room(room));
+        wake_room_out_of_line(self.room);
     }
 }
 
