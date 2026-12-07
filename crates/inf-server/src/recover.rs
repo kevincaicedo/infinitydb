@@ -441,7 +441,7 @@ macro_rules! unit_phases {
         }
 
         /// The phases [`RECOVERY_UNITS`] rows: the length of the enum's list.
-        pub const UNIT_PHASES: usize = [$($name::$phase),+].len();
+        pub const UNIT_PHASES: usize = [$(stringify!($phase)),+].len();
     };
 }
 
