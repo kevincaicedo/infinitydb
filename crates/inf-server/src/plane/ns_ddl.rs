@@ -671,8 +671,10 @@ async fn fan_drop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// like every catalog request. Bound after the DDL ticket, it drops first,
 /// so the notice reaches the writer before the next DDL's request.
 #[must_use = "a dropped notice posts at once, with no stamp"]
-struct NoticeDue {
-    control: Arc<ControlHandle>,
+struct NoticeDue<'c> {
+    /// The program's own handle, borrowed: the notice is bound and dropped
+    /// inside the program that holds it.
+    control: &'c ControlHandle,
     id: NsId,
     /// `None` once posted or rolled back.
     kind: Option<NoticeKind>,
@@ -685,23 +687,21 @@ enum NoticeKind {
     DropFanned,
 }
 
-impl NoticeDue {
+impl<'c> NoticeDue<'c> {
     /// The notice an accepted `CREATE` owes.
-    fn created(control: &Arc<ControlHandle>, receipt: &CreatePersisted) -> NoticeDue {
-        let (control, id) = (Arc::clone(control), receipt.id());
-        NoticeDue { control, id, kind: Some(NoticeKind::CreateApplied) }
+    fn created(control: &'c ControlHandle, receipt: &CreatePersisted) -> NoticeDue<'c> {
+        NoticeDue { control, id: receipt.id(), kind: Some(NoticeKind::CreateApplied) }
     }
 
     /// The notice an accepted `DROP` owes.
-    fn dropped(control: &Arc<ControlHandle>, receipt: &DropPersisted) -> NoticeDue {
-        let (control, id) = (Arc::clone(control), receipt.id());
-        NoticeDue { control, id, kind: Some(NoticeKind::DropFanned) }
+    fn dropped(control: &'c ControlHandle, receipt: &DropPersisted) -> NoticeDue<'c> {
+        NoticeDue { control, id: receipt.id(), kind: Some(NoticeKind::DropFanned) }
     }
 
     /// The rollback's send consumes the `CREATE`'s notice, posting nothing
     /// (the rollback's `DROP` replaces its pending `CREATE`), and returns
     /// the notice the rollback owes.
-    fn roll_back(mut self) -> NoticeDue {
+    fn roll_back(mut self) -> NoticeDue<'c> {
         // Canaries `inf_canary_ns_notice_at_replacement` and
         // `inf_canary_ns_notice_posted_at_replacement`: the `CREATE`'s
         // notice posts as the rollback replaces it, instead of being
@@ -712,8 +712,7 @@ impl NoticeDue {
             self.send(None);
         }
         self.kind = None;
-        let (control, id) = (Arc::clone(&self.control), self.id);
-        NoticeDue { control, id, kind: Some(NoticeKind::DropFanned) }
+        NoticeDue { control: self.control, id: self.id, kind: Some(NoticeKind::DropFanned) }
     }
 
     /// Posts the notice; `stamp` is the epoch of the checkpoint that
@@ -733,7 +732,7 @@ impl NoticeDue {
     }
 }
 
-impl Drop for NoticeDue {
+impl Drop for NoticeDue<'_> {
     fn drop(&mut self) {
         self.send(None);
     }
@@ -1020,7 +1019,7 @@ async fn rollback_create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     control: &Arc<ControlHandle>,
     proto: Protocol,
     rollback: Rollback<'_>,
-    notice: NoticeDue,
+    notice: NoticeDue<'_>,
 ) {
     let Rollback { id, name, mode, cleanup } = rollback;
     let export = shared.store.borrow().export_catalog(control.next_ns_id());
