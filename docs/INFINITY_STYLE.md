@@ -370,8 +370,9 @@ DST and fuzzing find.
   `scripts/check-panic-policy.sh` enforces the letter; you enforce the
   spirit. `unwrap()`/`expect()` on an operational `Result` is a review
   reject; an invariant-justified `expect()` is judged as an assertion.
-- **Every release `assert!`/`expect()`/`panic!`/`unreachable!` in cell
-  code is a row of `docs/release-assert-inventory.tsv`** (ADR-0107 D2;
+- **Every release `assert!`/`expect()`/`panic!`/`unreachable!` and every
+  `process::abort()` call in cell code is a row of
+  `docs/release-assert-inventory.tsv`** (ADR-0107 D2;
   `scripts/check-release-asserts.sh`): `I` an invariant on the callee's
   own state; `C` a claim about a caller **with the enforcing check named
   as a symbol the gate resolves** (`path/from/root.rs:Type::method`; a
