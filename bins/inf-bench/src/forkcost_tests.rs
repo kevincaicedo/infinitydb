@@ -3,26 +3,33 @@
 //! placement refuses a node on the generator's CPUs, and the liveness
 //! clause reads a dead lane as `VACUOUS` whatever the reply.
 
+use std::collections::BTreeSet;
+
 use super::*;
 
+/// A leg at `at` reading `rate`, balanced, with replies and the generator
+/// well inside their bars.
+fn leg(at: LegAt, rate: f64) -> Leg {
+    Leg {
+        at,
+        replies: 1_000_000,
+        replies_per_s: rate,
+        nil_replies: 0,
+        generator_cores: 1.0,
+        generator_cpus: 8,
+        split: even(at.row),
+    }
+}
+
 /// Legs of every row: two replicates, so each arm's four rates in leg
-/// order, with replies and the generator well inside their bars.
+/// order.
 fn legs(base: [f64; 4], fixture: [f64; 4], plain: [f64; 4]) -> Vec<Leg> {
     let mut legs = Vec::new();
     for row in 0..ROWS.len() {
         for (arm, rates) in [(Arm::Base, base), (Arm::Fixture, fixture), (Arm::Plain, plain)] {
-            for (index, rate) in rates.into_iter().enumerate() {
-                legs.push(Leg {
-                    row,
-                    arm,
-                    replicate: index / 2,
-                    replies: 1_000_000,
-                    replies_per_s: rate,
-                    nil_replies: 0,
-                    generator_cores: 1.0,
-                    generator_cpus: 8,
-                    split: even(row),
-                });
+            for (at, rate) in rates.into_iter().enumerate() {
+                let at = LegAt { index: legs.len(), replicate: at / 2, row, arm };
+                legs.push(leg(at, rate));
             }
         }
     }
@@ -182,19 +189,63 @@ fn an_uneven_split_voids_before_the_generator() {
     legs[5].split = Split::new(vec![24, 40]).expect("two cells");
     legs[0].generator_cores = 7.0;
     let void = verdict(&legs);
-    let expected = "row pipelined fixture leg r0: its connections split 24/40 over the cells, \
+    let expected = "leg 5 r0 pipelined fixture: its connections split 24/40 over the cells, \
                     cell 0 holds 24 connections, its share is 32";
     assert!(matches!(&void, Outcome::Void(why) if why.starts_with(expected)), "{void:?}");
     let line = leg_line(&legs[5]);
     assert!(line.ends_with("split 24/40 VOID: cell 0 holds 24 connections, its share is 32"));
     legs[5].split = Split::new(vec![33, 31]).expect("two cells");
     assert!(matches!(verdict(&legs), Outcome::Void(why) if why.contains("split 33/31")));
-    legs[5].split = even(legs[5].row);
+    legs[5].split = even(legs[5].at.row);
     assert!(leg_line(&legs[5]).ends_with("split 32/32 even"));
     let void = verdict(&legs);
     assert!(matches!(&void, Outcome::Void(why) if why.contains("generator")), "{void:?}");
     legs[0].generator_cores = 1.0;
     assert_eq!(regressions(&verdict(&legs)), [false, false]);
+}
+
+/// Every leg's split is judged, whatever its row, arm or replicate: on a run
+/// of three replicates in the run's order, a split one connection off its
+/// shares, then one short of its row's connections, then one over, planted
+/// on each leg in turn, voids the run naming that leg, whose name no other
+/// leg carries.
+#[test]
+fn every_legs_split_is_judged() {
+    let run = in_run_order(3, |_| 1000.0);
+    assert_eq!(regressions(&verdict(&run)), [false, false]);
+    let names: BTreeSet<String> = run.iter().map(|leg| leg.at.name()).collect();
+    assert_eq!(names.len(), run.len(), "{names:?}");
+    for planted in 0..run.len() {
+        let half = ROWS[run[planted].at.row].connections / 2;
+        for (held, fault) in [
+            ([half + 1, half - 1], "its share is"),
+            ([half / 2, half / 2], "its row asks"),
+            ([half + 1, half + 1], "its row asks"),
+        ] {
+            let mut legs = run.clone();
+            legs[planted].split = Split::new(held.to_vec()).expect("two cells");
+            let named = format!("{}: ", legs[planted].at.name());
+            let void = verdict(&legs);
+            assert!(
+                matches!(&void, Outcome::Void(why) if why.starts_with(&named) && why.contains(fault)),
+                "planted on {named}{held:?}: {void:?}"
+            );
+        }
+    }
+}
+
+/// A leg whose cells hold fewer connections than its row asks voids the run
+/// though each cell holds its share of what they hold: 16/16 is even of 32,
+/// and short of the pipelined row's 64.
+#[test]
+fn a_short_split_voids() {
+    let mut legs = legs(FLAT, FLAT, FLAT);
+    legs[0].split = Split::new(vec![16, 16]).expect("two cells");
+    assert_eq!(legs[0].split.uneven(), None, "even of what the cells hold");
+    let void = verdict(&legs);
+    let expected = "leg 0 r0 pipelined BASE: its cells hold 32 connections (16/16), its row asks 64: the leg \
+         ran another load than its row's";
+    assert!(matches!(&void, Outcome::Void(why) if why == expected), "{void:?}");
 }
 
 /// The placement's planted red: under `--no-balance` a node that skews the
@@ -285,7 +336,7 @@ fn a_leg_under_the_count_floor_voids() {
 fn a_row_missing_an_arm_is_no_verdict() {
     let legs: Vec<Leg> = legs(FLAT, FLAT, FLAT)
         .into_iter()
-        .filter(|leg| !(leg.row == 1 && leg.arm == Arm::Plain))
+        .filter(|leg| !(leg.at.row == 1 && leg.at.arm == Arm::Plain))
         .collect();
     assert!(matches!(verdict(&legs), Outcome::NoVerdict(_)));
 }
@@ -295,7 +346,7 @@ fn a_row_missing_an_arm_is_no_verdict() {
 #[test]
 fn an_arms_median_and_spread() {
     let mut legs = legs([1000.0, 1010.0, 990.0, 1004.0], FLAT, FLAT);
-    legs.retain(|leg| leg.row == 0);
+    legs.retain(|leg| leg.at.row == 0);
     let base = arm_summary(&legs, 0, Arm::Base).expect("four legs");
     assert_eq!(base.legs, 4);
     assert_eq!(base.median, 1002.0);
@@ -318,29 +369,24 @@ fn each_replicate_runs_each_arm_twice_at_one_mean_position() {
     }
 }
 
-/// Legs of every row in the run's order over `replicates`, each leg's rate
-/// its position in the run: a drift linear in time.
-fn drifting(replicates: usize) -> Vec<Leg> {
+/// Legs of every row in the run's order over `replicates`, each at the rate
+/// `rate` gives its place in the run.
+fn in_run_order(replicates: usize, rate: fn(usize) -> f64) -> Vec<Leg> {
     let mut legs = Vec::new();
     for replicate in 0..replicates {
         for row in 0..ROWS.len() {
             for arm in leg_order(replicate) {
-                let position = legs.len() as f64;
-                legs.push(Leg {
-                    row,
-                    arm,
-                    replicate,
-                    replies: 1_000_000,
-                    replies_per_s: 1000.0 + position,
-                    nil_replies: 0,
-                    generator_cores: 1.0,
-                    generator_cpus: 8,
-                    split: even(row),
-                });
+                let at = LegAt { index: legs.len(), replicate, row, arm };
+                legs.push(leg(at, rate(at.index)));
             }
         }
     }
     legs
+}
+
+/// Each leg's rate its place in the run: a drift linear in time.
+fn drifting(replicates: usize) -> Vec<Leg> {
+    in_run_order(replicates, |index| 1000.0 + index as f64)
 }
 
 /// The reading is each arm's median, so a linear drift falls on every arm
@@ -366,7 +412,7 @@ fn a_linear_drift_falls_on_every_arms_median_at_an_odd_count_alone() {
 fn the_base_prints_base() {
     let legs = legs(FLAT, FLAT, FLAT);
     let line = leg_line(&legs[0]);
-    assert!(line.starts_with("leg r0 pipelined BASE: "), "{line}");
+    assert!(line.starts_with("leg 0 r0 pipelined BASE: "), "{line}");
     let row = summarize(&legs)[0].line();
     assert!(row.starts_with("row pipelined: BASE 1000 replies/s"), "{row}");
 }

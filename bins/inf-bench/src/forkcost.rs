@@ -74,7 +74,8 @@
 //!   holds its share (the row's connections over the cells, the remainder
 //!   one a cell from cell 0) is closed and made again, a bounded number of
 //!   times; a leg that cannot balance fails. Each leg line prints its split,
-//!   and a leg on which any cell holds other than its share is `VOID`.
+//!   and a leg whose cells hold other than its row's connections, or on
+//!   which any cell holds other than its share, is `VOID`.
 //!   `--no-balance` keeps each connection where the kernel puts it: the
 //!   placement's planted red, under which a skewed leg reads `VOID`.
 //! - **Both sides of the load.** The generator's own CPU over each leg
@@ -303,12 +304,35 @@ impl Options {
     }
 }
 
+/// Where a leg runs: its place in the run's order, from 0, its replicate, its
+/// row and its arm. An arm runs twice a row a replicate, so the place alone
+/// tells those two legs apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LegAt {
+    index: usize,
+    replicate: usize,
+    row: usize,
+    arm: Arm,
+}
+
+impl LegAt {
+    /// The leg's name on its line and in a verdict: `leg 7 r0 unpipelined
+    /// fixture`.
+    fn name(self) -> String {
+        format!(
+            "leg {} r{} {} {}",
+            self.index,
+            self.replicate,
+            ROWS[self.row].name,
+            self.arm.name()
+        )
+    }
+}
+
 /// One load leg's reading.
 #[derive(Clone, Debug, PartialEq)]
 struct Leg {
-    row: usize,
-    arm: Arm,
-    replicate: usize,
+    at: LegAt,
     replies: u64,
     replies_per_s: f64,
     nil_replies: u64,
@@ -808,7 +832,8 @@ fn run_legs(options: &Options, load: &LoadArms, generator_cpus: usize) -> Result
     for replicate in 0..options.replicates {
         for row in 0..ROWS.len() {
             for arm in leg_order(replicate) {
-                let leg = run_leg(options, load, (row, arm, replicate), generator_cpus)?;
+                let at = LegAt { index: legs.len(), replicate, row, arm };
+                let leg = run_leg(options, load, at, generator_cpus)?;
                 println!("{}", leg_line(&leg));
                 legs.push(leg);
             }
@@ -820,17 +845,16 @@ fn run_legs(options: &Options, load: &LoadArms, generator_cpus: usize) -> Result
 fn run_leg(
     options: &Options,
     load: &LoadArms,
-    (row, arm, replicate): (usize, Arm, usize),
+    at: LegAt,
     generator_cpus: usize,
 ) -> Result<Leg, String> {
-    let shape = &ROWS[row];
-    let label = format!("{} {} r{replicate}", shape.name, arm.name());
+    let label = at.name();
     let extra = options.server_extra();
     let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
-    let server = spawn_infinityd(options.binary(load, arm), options.cells, &extra)
+    let server = spawn_infinityd(options.binary(load, at.arm), options.cells, &extra)
         .map_err(|why| format!("{label}: {why}"))?;
     fill(server.port).map_err(|why| format!("{label}: {why}"))?;
-    let spec = leg_spec(options, load, row, server.port);
+    let spec = leg_spec(options, load, at.row, server.port);
     // Placed before the generator's CPU and clock are read: its bar covers
     // the warm-up and the window, not the connects the placement made.
     let connections = spec.connections().map_err(|why| format!("{label}: {why}"))?;
@@ -843,9 +867,7 @@ fn run_leg(
     let ticks = ticks_after.saturating_sub(ticks_before);
     let split = report.split.ok_or_else(|| format!("{label}: the load read no split"))?;
     Ok(Leg {
-        row,
-        arm,
-        replicate,
+        at,
         replies: report.ops,
         replies_per_s: report.ops_per_sec,
         nil_replies: report.nils,
@@ -895,11 +917,8 @@ fn fill(port: u16) -> Result<(), String> {
 
 fn leg_line(leg: &Leg) -> String {
     format!(
-        "leg r{} {} {}: {:.0} replies/s ({} replies, {} nil), generator {:.2} of {} CPUs, \
-         split {}",
-        leg.replicate,
-        ROWS[leg.row].name,
-        leg.arm.name(),
+        "{}: {:.0} replies/s ({} replies, {} nil), generator {:.2} of {} CPUs, split {}",
+        leg.at.name(),
         leg.replies_per_s,
         leg.replies,
         leg.nil_replies,
@@ -1002,7 +1021,7 @@ fn summarize(legs: &[Leg]) -> Vec<RowSummary> {
 fn arm_summary(legs: &[Leg], row: usize, arm: Arm) -> Option<ArmSummary> {
     let mut rates: Vec<f64> = legs
         .iter()
-        .filter(|leg| leg.row == row && leg.arm == arm)
+        .filter(|leg| leg.at.row == row && leg.at.arm == arm)
         .map(|leg| leg.replies_per_s)
         .collect();
     rates.sort_by(f64::total_cmp);
@@ -1026,13 +1045,8 @@ fn judge(legs: &[Leg], summaries: &[RowSummary]) -> Outcome {
     if summaries.len() != ROWS.len() {
         return Outcome::NoVerdict("a row has no leg on one of its arms".into());
     }
-    if let Some((leg, uneven)) = legs.iter().find_map(|leg| Some((leg, leg.split.uneven()?))) {
-        return Outcome::Void(format!(
-            "{}: its connections split {} over the cells, {uneven}: the placement, not the \
-             build, decides a leg whose commands cross cells",
-            leg_label(leg),
-            leg.split
-        ));
+    if let Some(void) = legs.iter().find_map(split_void) {
+        return void;
     }
     if let Some(leg) =
         legs.iter().find(|leg| leg.generator_share_percent() > GENERATOR_CPU_BAR_PERCENT)
@@ -1040,7 +1054,7 @@ fn judge(legs: &[Leg], summaries: &[RowSummary]) -> Outcome {
         return Outcome::Void(format!(
             "{}: the generator used {:.2} of its {} CPUs ({:.0} %), over the {:.0} % bar: not \
              server capacity",
-            leg_label(leg),
+            leg.at.name(),
             leg.generator_cores,
             leg.generator_cpus,
             leg.generator_share_percent(),
@@ -1051,7 +1065,7 @@ fn judge(legs: &[Leg], summaries: &[RowSummary]) -> Outcome {
         return Outcome::Void(format!(
             "{}: {} replies, under the count floor of {COUNT_FLOOR_REPLIES} (one reply would \
              be over the {RESOLUTION_PERCENT} % resolution)",
-            leg_label(leg),
+            leg.at.name(),
             leg.replies
         ));
     }
@@ -1061,8 +1075,26 @@ fn judge(legs: &[Leg], summaries: &[RowSummary]) -> Outcome {
     Outcome::Read(COMPARISONS.iter().map(|&comparison| reading(summaries, comparison)).collect())
 }
 
-fn leg_label(leg: &Leg) -> String {
-    format!("row {} {} leg r{}", ROWS[leg.row].name, leg.arm.name(), leg.replicate)
+/// A leg's split against its row: the cells hold the row's connections, and
+/// each cell its share of them. A leg that ran fewer or more connections ran
+/// another load than its row's, however evenly the cells hold them.
+fn split_void(leg: &Leg) -> Option<Outcome> {
+    let (held, asked) = (leg.split.conns(), ROWS[leg.at.row].connections);
+    let why = if held == asked {
+        let uneven = leg.split.uneven()?;
+        format!(
+            "its connections split {} over the cells, {uneven}: the placement, not the build, \
+             decides a leg whose commands cross cells",
+            leg.split
+        )
+    } else {
+        format!(
+            "its cells hold {held} connections ({}), its row asks {asked}: the leg ran another \
+             load than its row's",
+            leg.split
+        )
+    };
+    Some(Outcome::Void(format!("{}: {why}", leg.at.name())))
 }
 
 fn spread_void(summary: &RowSummary) -> Option<Outcome> {

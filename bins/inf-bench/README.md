@@ -259,12 +259,13 @@ warm-up, untimed, a leg connects one connection at a time and asks each
 (the row's connections over the cells, the remainder one a cell from cell 0)
 is closed and made again, up to 64 connects a connection per cell of the node,
 and a leg that cannot balance fails (`NO VERDICT:`). Each leg line prints its
-split (`split 32/32 even`), and a leg on which any cell holds other than its
-share is `VOID`. `--no-balance` keeps each connection where the kernel puts
-it: the placement's planted red, under which a skewed leg reads `VOID`
-(`split 24/40 VOID: cell 0 holds 24 connections, its share is 32`).
-`inf-bench load --cells N` balances the same way, `--no-balance` with it
-observes, and either prints the `split =` line.
+split (`split 32/32 even`), and a leg whose cells hold other than its row's
+connections, or on which any cell holds other than its share, is `VOID`.
+`--no-balance` keeps each connection where the kernel puts it: the
+placement's planted red, under which a skewed leg reads `VOID` (`split 24/40
+VOID: cell 0 holds 24 connections, its share is 32`). `inf-bench load
+--cells N` balances the same way, `--no-balance` with it observes, and
+either prints the `split =` line.
 
 Before any load leg a control leg boots the fixture candidate, sends one
 table command (`--control-command`, by default `BENCH_FIXTURE`, the row the
