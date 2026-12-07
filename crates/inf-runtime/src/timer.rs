@@ -878,6 +878,61 @@ mod set_tests {
         assert_eq!(notice.arm(), arm);
     }
 
+    /// D2's Stale row for an earlier delivery's notice: kept past its
+    /// consume, while the same owner's next delivery runs, it answers
+    /// `Stale` and changes nothing, and the current notice consumes. Red
+    /// where consume skips its sequence compare: the old notice settles the
+    /// running delivery.
+    #[test]
+    fn an_earlier_deliverys_notice_is_stale_during_the_next() {
+        let mut set = set(ONE);
+        let owner = owner(&mut set, 1);
+        set.arm(&owner, ms(1), ms(0)).expect("armed");
+        let first = set.begin(ms(1)).expect("due");
+        let next = set.successor(&first, ms(2), ms(1)).expect("a successor");
+        let Consumed::Armed(arm) = set.consume(&first, TimerOutcome::Successor(next)) else {
+            panic!("the successor arms");
+        };
+        let second = set.begin(ms(2)).expect("the successor is due");
+        assert_eq!(second.arm(), arm, "engagement: the owner's second delivery");
+        assert_eq!(set.consume(&first, TimerOutcome::Complete), Consumed::Stale);
+        assert_eq!(set.phase(&owner), OwnerPhase::Delivering, "the second delivery still runs");
+        assert_eq!(set.consume(&second, TimerOutcome::Complete), Consumed::Idle);
+    }
+
+    /// D2's Stale rows for a successor made from another notice: with two
+    /// notices live, one owner's notice consumed with the other's
+    /// successor, and an owner's notice consumed with the successor of its
+    /// own earlier notice, each answer `Stale` and change nothing: the
+    /// owners stay Delivering, nothing is armed, and each notice then
+    /// consumes. Red where consume skips its owner or sequence compare.
+    #[test]
+    fn a_successor_of_another_notice_is_stale() {
+        let mut set = set(FOUR);
+        let (left, right) = (owner(&mut set, 1), owner(&mut set, 2));
+        set.arm(&left, ms(1), ms(0)).expect("armed");
+        let earlier = set.begin(ms(1)).expect("due");
+        let stale_next = set.successor(&earlier, ms(9), ms(1)).expect("a successor");
+        assert_eq!(set.consume(&earlier, TimerOutcome::Complete), Consumed::Idle);
+        set.arm(&left, ms(2), ms(1)).expect("armed again");
+        set.arm(&right, ms(2), ms(1)).expect("armed");
+        let (first, second) = (set.begin(ms(2)).expect("due"), set.begin(ms(2)).expect("due"));
+        let (left_notice, right_notice) =
+            if first.route() == 1 { (first, second) } else { (second, first) };
+        assert_eq!(right_notice.route(), 2, "engagement: both owners deliver at once");
+        assert_eq!(stale_next.arm.sequence, left_notice.arm().sequence(), "the same sequence");
+        let foreign = set.successor(&right_notice, ms(9), ms(2)).expect("a successor");
+        let foreign = set.consume(&left_notice, TimerOutcome::Successor(foreign));
+        assert_eq!(foreign, Consumed::Stale, "another owner's successor");
+        let own_earlier = set.consume(&left_notice, TimerOutcome::Successor(stale_next));
+        assert_eq!(own_earlier, Consumed::Stale, "the owner's earlier notice's successor");
+        assert_eq!(set.armed(), 0, "a Stale consume arms nothing");
+        assert_eq!(set.phase(&left), OwnerPhase::Delivering);
+        assert_eq!(set.phase(&right), OwnerPhase::Delivering);
+        assert_eq!(set.consume(&left_notice, TimerOutcome::Complete), Consumed::Idle);
+        assert_eq!(set.consume(&right_notice, TimerOutcome::Complete), Consumed::Idle);
+    }
+
     /// Ties deliver by position, one notice at a time.
     #[test]
     fn equal_deadlines_deliver_in_position_order() {
