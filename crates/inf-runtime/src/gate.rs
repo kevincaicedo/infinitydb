@@ -327,6 +327,10 @@ pub enum FabricAdmission<'g, 'u, V, C: Cleanup<V> = DropValue> {
     /// Every holder is taken (derived never): the sender parks on
     /// [`FabricGate::room`].
     Full,
+    /// The gate has no holders (a node of one cell, which sends no request):
+    /// the request can never be granted, so it is refused, never parked, and
+    /// no wake of the room would ever come.
+    NoHolders,
 }
 
 impl<V, C: Cleanup<V>> FabricGate<V, C> {
@@ -433,8 +437,7 @@ impl<V, C: Cleanup<V>> FabricGate<V, C> {
         let FabricGate { holders, high, full, room, .. } = self;
         let Some(fabric) = holders.as_mut() else {
             units.give();
-            *full += 1;
-            return FabricAdmission::Full;
+            return FabricAdmission::NoHolders;
         };
         let reservation = match fabric.slab.reserve() {
             SlabReserved::Slot(slot) => slot.named(),
@@ -2650,6 +2653,23 @@ mod tests {
         assert_eq!(seven.free(), 7, "a refused reserve keeps no unit");
     }
 
+    /// A gate of one cell has no holders, so nothing ever wakes its room: a
+    /// reserve there is `NoHolders`, a refusal the sender cannot park on,
+    /// never `Full`, and it is not counted as a full gate.
+    #[test]
+    fn a_gate_with_no_holders_refuses_and_never_parks() {
+        let (census, _mark) = CapCensus::new(inf_foundation::CellId(0));
+        let nodes = wait_nodes(&census);
+        let gate: FabricGate<u64> =
+            FabricGate::build(0, 1, None, &census, &nodes).expect("a one-cell gate");
+        let gate = RefCell::new(gate);
+        let one = gate.borrow().units(1).expect("a unit");
+        let refused = matches!(gate.borrow_mut().reserve(&one), FabricAdmission::NoHolders);
+        assert!(refused, "a one-cell reserve parks");
+        assert_eq!(gate.borrow().full(), 0, "a gate with no holders is never full");
+        assert_eq!(one.free(), 1, "a refused reserve keeps no unit");
+    }
+
     /// A model fabric holder: what its key's request awaits.
     #[derive(Debug, PartialEq, Eq, Clone, Copy)]
     enum FabricModel {
@@ -2702,6 +2722,7 @@ mod tests {
                             assert_eq!(model.len(), CAP, "step {step}: Full");
                             full += 1;
                         }
+                        FabricAdmission::NoHolders => panic!("step {step}: the gate has holders"),
                     }
                 }
                 1 => {

@@ -1313,6 +1313,9 @@ enum Attempt<'u> {
     NoUnit,
     /// Every holder is taken (derived never): the send parks on the room.
     Full,
+    /// The gate has no holders (derived never: a node of one cell sends no
+    /// request): refused, since no wake would end a park.
+    NoHolders,
 }
 
 /// One attempt at a send, the gate's whole admission in one synchronous
@@ -1359,6 +1362,10 @@ fn attempt<'u>(
         }
         FabricAdmission::NoUnit => Attempt::NoUnit,
         FabricAdmission::Full => Attempt::Full,
+        FabricAdmission::NoHolders => {
+            debug_assert!(false, "a node of one cell sends no request");
+            Attempt::NoHolders
+        }
     }
 }
 
@@ -1367,7 +1374,8 @@ fn attempt<'u>(
 /// the head retries on each settled charge of its pair, and a waiter
 /// behind it waits on the FIFO until the head's leaving promotes it, so the
 /// pair grants its oldest waiter alone. A waiting send holds nothing of the
-/// gate. A full gate (derived never) parks on its room.
+/// gate. A full gate (derived never) parks on its room; a gate with no holders
+/// refuses, since nothing would wake that park.
 async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
@@ -1393,6 +1401,10 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             Attempt::Sent(waiter) => return Ok(waiter),
             Attempt::TooWide => return Err(SendRefused::Reply(too_many_args_reply(proto))),
             Attempt::NoUnit => return Err(SendRefused::NoUnit),
+            Attempt::NoHolders => {
+                let refused = error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED);
+                return Err(SendRefused::Reply(refused));
+            }
             Attempt::Paced => false,
             Attempt::Full => true,
         };
@@ -1541,6 +1553,9 @@ pub(super) fn try_send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Clon
     match attempt(&shared.gate, &shared.fabric, units, Turn::Fresh(to), hop, now, &mut stage) {
         Attempt::Sent(waiter) => SendNow::Sent(waiter),
         Attempt::TooWide => SendNow::Refused(too_many_args_reply(proto)),
+        Attempt::NoHolders => {
+            SendNow::Refused(error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED))
+        }
         Attempt::Paced | Attempt::NoUnit | Attempt::Full => SendNow::NoCredit,
     }
 }
