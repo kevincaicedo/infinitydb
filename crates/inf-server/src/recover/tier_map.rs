@@ -107,8 +107,7 @@ impl<F: SegmentFs> TierMapWalk<F> {
 }
 
 /// Charges one unit's work at the `limits` prices (ADR-0174 A1.2), the
-/// prices the step judge reads the filesystem at. The planted canary of the
-/// hand-over's prices charges nothing here either.
+/// prices the step judge reads the filesystem at.
 fn charge(budget: &mut StepBudget, work: MapWork) {
     let bytes = work
         .file_ops

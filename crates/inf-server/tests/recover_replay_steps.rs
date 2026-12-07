@@ -3247,17 +3247,19 @@ fn start_unit_of(phase: inf_server::UnitPhase) -> u64 {
 
 /// The start of a boot at the size the suite runs, at a 256 KiB budget under
 /// the step judge (`U` the tier map's largest unit), and at a budget of 1
-/// over [`START_AT_ONE`]: the tombstoned
-/// namespace's 100 001 names removed, 1 024 manifested files probed, the
-/// unsealed one's 1 024 frames verified and resealed, every handle held, and
-/// 1 005 2xx names of the tiered namespace's `cold/` listed a batch at a
-/// time, 4 096 dead-life files among them removed. Every judged step's work
-/// is within `B + U`, read before the engagement clause — the reseal and the
-/// listing each span steps — and the boot keeps every name but the dead
-/// ones, reseals the file, and queues each listed extent once. Red where the
-/// map runs a namespace's files and its whole listing in one step
-/// (`inf_canary_recover_map_whole`), and where a reseal verifies every frame
-/// in one unit (`inf_canary_recover_reseal_whole`).
+/// over [`START_AT_ONE`]: the tombstoned namespace's `dropped_names` + 1
+/// names removed (100 001, and 2 001 over [`START_AT_ONE`]), 1 024
+/// manifested files probed, the unsealed one's 1 024 frames verified and
+/// resealed, every handle held, and the tiered namespace's `cold/` listed a
+/// batch at a time: [`START_FILES`] + [`START_DEAD_FILES`] + `extents` +
+/// [`START_QUARANTINED`] + 3 names (1 005 187, and 25 187 over
+/// [`START_AT_ONE`]), the 4 096 dead-life files among them removed. Every
+/// judged step's work is within `B + U`, read before the engagement clause —
+/// the reseal and the listing each span steps — and the boot keeps every
+/// name but the dead ones, reseals the file, and queues each listed extent
+/// once. Red where the map runs a namespace's files and its whole listing
+/// in one step (`inf_canary_recover_map_whole`), and where a reseal verifies
+/// every frame in one unit (`inf_canary_recover_reseal_whole`).
 // nextest-long: 61 s
 #[test]
 fn the_start_of_a_boot_at_size_is_mapped_under_the_step_judge() {
