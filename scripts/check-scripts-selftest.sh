@@ -6776,8 +6776,9 @@ unsafe_fixture() { # <name> <crate> <lib.rs body> [module file] [module body]
     printf '[package]\nname = "%s"\n' "$2" >"$root/crates/$2/Cargo.toml"
     printf '%s\n' "$3" >"$root/crates/$2/src/lib.rs"
     if [ -n "${4:-}" ]; then printf '%s\n' "$5" >"$root/crates/$2/src/$4"; fi
-    # The style's audited list, the crate named whole: no module of it is compared.
-    unsafe_style "$root" "\`$2\`"
+    # The style's audited list: the fixtures' leaf crate `leaf` named whole (no module of it
+    # is compared); another crate is no leaf, and a list naming it is refused, so none is named.
+    if [ "$2" = leaf ]; then unsafe_style "$root" '`leaf`'; else unsafe_style "$root" 'none'; fi
     echo "$root"
 }
 unsafe_style() { # <root> <the sub-list's entries>: the Posture rule as the style writes it
@@ -6803,7 +6804,8 @@ root=$(unsafe_fixture ur-deny leaf '#![deny(unsafe_code)]
 pub mod m;' m.rs 'pub unsafe fn f() {}')
 expect green "unsafe-roots: deny root plus a module allow on a listed leaf" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
 expect_output "unsafe-roots: the scope line names the deny set" "1 deny crates (leaf), 1 module-scoped allows" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
-expect red "unsafe-roots: the same deny root outside the leaf list" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="" $ROOTS
+expect_red_because "unsafe-roots: the same deny root outside the leaf list" \
+    "UNSAFE DENY OUTSIDE THE LEAF LIST: leaf" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="" $ROOTS
 
 # List drift the other way: a listed leaf that is forbid has left the list.
 root=$(unsafe_fixture ur-stale leaf '#![forbid(unsafe_code)]
@@ -6840,8 +6842,8 @@ printf '#![forbid(unsafe_code)]\nfn main() {}\n' >"$root/crates/leaf/src/main.rs
 expect green "unsafe-roots: both roots governed" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
 
 # Scope: a manifest without a root, and an empty tree, are failures.
-root=$(unsafe_fixture ur-scope leaf '#![deny(unsafe_code)]')
-rm -f "$root/crates/leaf/src/lib.rs"
+root=$(unsafe_fixture ur-scope safe '#![deny(unsafe_code)]')
+rm -f "$root/crates/safe/src/lib.rs"
 expect red "unsafe-roots: a manifest with no crate root is a scope error" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="" $ROOTS
 mkdir -p "$work/ur-empty/crates" "$work/ur-empty/bins" "$work/ur-empty/tests"
 expect red "unsafe-roots: zero crate roots is a scope error" env INF_CHECK_ROOT="$work/ur-empty" INF_UNSAFE_LEAVES="" $ROOTS
@@ -6888,6 +6890,28 @@ expect_red_because "unsafe-roots: a listed module no allow names" \
 unsafe_style "$root" '`other`'
 expect_red_because "unsafe-roots: a leaf the list does not name" \
     "UNSAFE LEAF NOT IN THE STYLE'S LIST: leaf" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+# Every span is read or refused, never dropped: a path outside braces is a module path, a
+# span of no form the list writes is refused, and so is one in a parenthetical (prose).
+unsafe_style "$root" '`leaf::{m, w}`, `leaf::w::imp`'
+expect green "unsafe-roots: a module path outside braces is read" \
+    env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" '`leaf::{m, w, w::imp}`, `leaf::w::gone`'
+expect_red_because "unsafe-roots: a stale module path outside braces" \
+    "UNSAFE MODULE LIST STALE: leaf::w::gone" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" '`leaf::{m, w, w::imp}` and `fence`'
+expect_red_because "unsafe-roots: a span neither a leaf crate nor a module form (the fence word)" \
+    "UNSAFE LIST ENTRY UNREAD: \`fence\`" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" '`leaf::{m, w, w::imp, w:imp}`'
+expect_red_because "unsafe-roots: a braced entry that is no module path" \
+    "UNSAFE LIST ENTRY UNREAD: \`leaf::{m, w, w::imp, w:imp}\`" \
+    env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" 'none (`leaf` beside them)'
+expect_red_because "unsafe-roots: a leaf named only in a parenthetical" \
+    "UNSAFE LIST ENTRY IN A PARENTHETICAL: \`leaf\`" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" '`leaf::{m, w, w::imp}` and `leaf'
+expect_red_because "unsafe-roots: a span never closed" \
+    "UNSAFE LIST ENTRY UNREAD: \`leaf; in .*: a span never closed" \
+    env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
 printf -- '- **Posture** names no sub-list here.\n' >"$root/docs/INFINITY_STYLE.md"
 expect_red_because "unsafe-roots: a style with no audited list is a scope error" \
     "UNSAFE ROOTS SCOPE: no audited list read" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS

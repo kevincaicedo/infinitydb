@@ -16,8 +16,11 @@
 #
 # The audited list in docs/INFINITY_STYLE.md (the Posture rule's sub-list)
 # is read, not trusted: every leaf below is named there, and in a crate it
-# names by module (`inf_runtime::{affinity, …}`, `inf_doc::emit`) the
-# modules the tree allows are exactly the listed ones, each way red.
+# names by module (`inf_runtime::{affinity, …}`, `inf_doc::emit`,
+# `a::b::c`) the modules the tree allows are exactly the listed ones, each
+# way red. Every backticked span is read or refused, never dropped: a leaf
+# crate named whole, `crate::path` or `crate::{path, …}`; any other span,
+# or one inside a parenthetical (prose), is red.
 #
 # Scope is asserted (ADR-0106): missing directories, zero roots, a crate
 # directory without a root, or a directory the walk cannot read
@@ -72,8 +75,12 @@ def module_of(src, file):
     return "::".join(parts)
 
 
+MODULE_PATH = r"[a-z][a-z0-9_]*(?:::[a-z][a-z0-9_]*)*"
+
+
 def style_list(path):
-    """The Posture rule's sub-list: its crates named whole and its crates' modules."""
+    """The Posture rule's sub-list: its leaf crates named whole, its crates' modules, and each
+    span it refuses, as the gate's line (refused, never dropped)."""
     if not path.is_file():
         return None
     lines, inside, items = path.read_text().split("\n"), False, []
@@ -86,16 +93,32 @@ def style_list(path):
             break
     if not items:
         return None
-    spans = re.findall(r"`([^`]*)`", " ".join(items))
-    whole, modules = set(), {}
-    for span in spans:
-        scoped = re.fullmatch(r"([a-z][a-z0-9_]*)::(?:\{([^}]*)\}|([a-z][a-z0-9_]*))", span)
+    # Split on backticks: even pieces are prose (their parentheses counted), odd ones spans.
+    pieces = " ".join(items).split("`")
+    whole, modules, unread, depth = set(), {}, [], 0
+    if len(pieces) % 2 == 0:
+        unread.append(f"UNSAFE LIST ENTRY UNREAD: `{pieces.pop()} in {path}: a span never closed")
+    for at, piece in enumerate(pieces):
+        if at % 2 == 0:
+            depth = max(0, depth + piece.count("(") - piece.count(")"))
+            continue
+        if depth:
+            unread.append(f"UNSAFE LIST ENTRY IN A PARENTHETICAL: `{piece}` in {path}: prose, write it without backticks")
+            continue
+        scoped = re.fullmatch(rf"([a-z][a-z0-9_]*)::(?:\{{([^{{}}]*)\}}|({MODULE_PATH}))", piece)
         if scoped:
-            names = scoped.group(2).split(",") if scoped.group(2) else [scoped.group(3)]
-            modules.setdefault(scoped.group(1), set()).update(n.strip() for n in names if n.strip())
-        elif re.fullmatch(r"[a-z][a-z0-9-]*", span):
-            whole.add(crate_key(span))
-    return whole, modules
+            names = [n.strip() for n in scoped.group(2).split(",")] if scoped.group(3) is None else [scoped.group(3)]
+            bad = [n for n in names if not re.fullmatch(MODULE_PATH, n)]
+            if bad:
+                unread.append(f"UNSAFE LIST ENTRY UNREAD: `{piece}` in {path}: {bad} are no module paths")
+            else:
+                modules.setdefault(scoped.group(1), set()).update(names)
+        elif re.fullmatch(r"[a-z][a-z0-9_-]*", piece) and crate_key(piece) in {crate_key(n) for n in leaves}:
+            whole.add(crate_key(piece))
+        else:
+            unread.append(f"UNSAFE LIST ENTRY UNREAD: `{piece}` in {path}: neither a leaf crate nor "
+                          "`crate::path` / `crate::{path, …}`")
+    return whole, modules, unread
 for top in [Path("crates"), Path("bins"), Path("tests")]:
     if not top.is_dir():
         errors.append(f"UNSAFE ROOTS SCOPE: missing {top}")
@@ -186,7 +209,8 @@ listed_modules = 0
 if listed is None:
     errors.append(f"UNSAFE ROOTS SCOPE: no audited list read from {style} (the Posture rule's sub-list)")
 else:
-    whole, modules = listed
+    whole, modules, unread = listed
+    errors += unread
     for name in sorted(leaves):
         if crate_key(name) not in whole | set(modules):
             errors.append(f"UNSAFE LEAF NOT IN THE STYLE'S LIST: {name} is named by neither crate nor module in {style}")
