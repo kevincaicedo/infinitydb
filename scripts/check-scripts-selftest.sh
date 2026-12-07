@@ -3427,6 +3427,37 @@ root=$(printf '%s' "$body" | manifest ship-bench-diagnostics)
 expect_red_because "shipping: a normal edge requests inf-server's bench-diagnostics" \
     'violation: .*"bench-diagnostics"' \
     env INF_CHECK_ROOT="$root" $SHIP
+diagnostics=$body
+# A `features` array split over lines is read whole, on an inline edge and in a table.
+IFS= read -r -d '' body <<'EOF' || true
+[package]
+name = "fake"
+
+[dependencies]
+inf-log = { workspace = true, features = [
+    "bench-foo",
+] }
+EOF
+root=$(printf '%s' "$body" | manifest ship-bench-split-inline)
+expect_red_because "shipping: a normal edge's features array split over lines" \
+    'violation: .*"bench-foo"' env INF_CHECK_ROOT="$root" $SHIP
+IFS= read -r -d '' body <<'EOF' || true
+[package]
+name = "fake"
+
+[dependencies.inf-foundation]
+workspace = true
+features = [
+    # the fault registry
+    "fault-points",
+]
+EOF
+root=$(printf '%s' "$body" | manifest ship-split-table)
+expect_red_because "shipping: a [dependencies.NAME] table's features array split over lines" \
+    'violation: .*"fault-points"' env INF_CHECK_ROOT="$root" $SHIP
+root=$(printf '%s' "${body/fault-points/std}" | manifest ship-split-table-clean)
+expect green "shipping: a split array of no banned feature" env INF_CHECK_ROOT="$root" $SHIP
+body=$diagnostics
 # A cargo feature name may hold `_`, `.`, `+` and capitals: the pattern reads them all.
 root=$(printf '%s' "${body/bench-diagnostics/bench-foo_bar.V2+x}" | manifest ship-bench-legal-name)
 expect_red_because "shipping: a normal edge requests a bench feature named with _ . + and capitals" \
@@ -3439,7 +3470,10 @@ expect_red_because "shipping: a normal edge requests a bench feature named with 
 # `features`, a planted feature enabled: on the workspace's graph
 # `<package>:<feature>` (SHIP_PLANT), on one shipping package's own graph
 # `<shipping package>/<package>:<feature>` (SHIP_PLANT_ONE, read under `-p`,
-# by `-i <package>` and by the whole graph). The manifests are the tree's own. One
+# by `-i <package>` and by the whole graph). `--workspace` with neither `-i` nor
+# `-p` is the workspace's whole graph: both shipping packages resolved, and
+# SHIP_PLANT_WS's `<package>:<feature>` enabled, which no other query shows.
+# The manifests are the tree's own. One
 # red per fenced feature on the workspace's graph, so a misspelled `FENCED`
 # row matches nothing and reads OK no more, and one per shipping package on
 # its own graph, so its arm's pattern and package list go red when broken.
@@ -3456,6 +3490,13 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+if [ "$workspace" -eq 1 ] && [ -z "$package$shipping" ]; then
+    echo "infinityd v0.0.0 (/fixture)"
+    echo "inf v0.0.0 (/fixture)"
+    case ",$edges," in *,features,*) ;; *) exit 0 ;; esac
+    [ -z "${SHIP_PLANT_WS:-}" ] || echo "├── ${SHIP_PLANT_WS%%:*} feature \"${SHIP_PLANT_WS#*:}\""
+    exit 0
+fi
 echo "${package:-$shipping} v0.0.0 (/fixture)"
 case ",$edges," in
     *,features,*) ;;
@@ -3500,6 +3541,14 @@ for plant in infinityd/inf-log:bench-new inf/inf-server:bench-diagnostics \
         "${plant%%/*} alone resolves a bench feature" \
         env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= \
         SHIP_PLANT_ONE="$plant" $SHIP
+done
+# The workspace's whole graph is what `cargo build --workspace` builds: a bench feature
+# there ships though neither shipping package's own graph enables it, by any name.
+for plant in inf-log:bench-foo inf-log:bench-foo_bar.V2+x; do
+    expect_red_because "shipping: the workspace's whole graph enables $plant" \
+        "the workspace's normal-edge graph enables a bench feature" \
+        env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= SHIP_PLANT_ONE= \
+        SHIP_PLANT_WS="$plant" $SHIP
 done
 # The scope line calls the graphs clean only when the pass found nothing.
 expect_red_because "shipping: a bench feature's FAILED line names it, not a clean graph" \

@@ -14,7 +14,8 @@
 #
 # Two checks, both asserting their scope:
 #   1. Manifest grammar (no cargo; self-testable through INF_CHECK_ROOT):
-#      every Cargo.toml under crates/, bins/ and tests/ is scanned; a
+#      every Cargo.toml under crates/, bins/ and tests/ is scanned (a
+#      `features` array split over lines is read whole); a
 #      banned feature may appear only on a `[dev-dependencies]` edge or
 #      inside a `[features]` forwarder (`x = ["inf-foundation/fault-points"]`)
 #      that `default` does not reach. A normal edge, a `[target.*.dependencies]`
@@ -24,10 +25,11 @@
 #      is under test): for each fenced package, `cargo tree --workspace -e
 #      features,normal -i <package>` must list none of its banned
 #      features, and the two shipping packages resolved alone must not
-#      either. Then each shipping package's own graph, `cargo tree -p
-#      <package> -e features,normal`, must enable no `bench-*` feature of
-#      any package: a bench feature is never shipped, by its name, so a new
-#      crate's needs no row here.
+#      either. Then the workspace's whole graph, `cargo tree --workspace -e
+#      features,normal` (what `cargo build --workspace` builds), and each
+#      shipping package's own, `cargo tree -p <package> -e features,normal`,
+#      must enable no `bench-*` feature of any package: a bench feature is
+#      never shipped, by its name, so a new crate's needs no row here.
 #
 # `inf-store`'s `test-support` (ADR-0139 D2) is fenced the same way: it
 # exports constructors that forge what only the engine may build (an
@@ -84,7 +86,7 @@ for f in "${manifests[@]}"; do
             # `"fault-points"`, `"inf-foundation/fault-points"`, `"inf-foundation?/fault-points"`
             return s ~ ("\"([A-Za-z0-9_.+-]+\\??/)?(" banned ")\"")
         }
-        BEGIN { section = ""; feat = ""; collecting = 0 }
+        BEGIN { section = ""; feat = ""; collecting = 0; edge = 0 }
         /^[[:space:]]*#/ { next }
         /^[[:space:]]*\[/ {
             line = $0; sub(/^[[:space:]]*\[/, "", line); sub(/\].*$/, "", line)
@@ -92,10 +94,21 @@ for f in "${manifests[@]}"; do
             else if (line ~ /^(target\.[^.]+\.)?(dev|build)-dependencies(\.|$)/) section = "exempt"
             else if (line == "features") section = "features"
             else section = "other"
-            collecting = 0
+            collecting = 0; edge = 0
             next
         }
         section == "normal" {
+            # A `features = [` array split over lines is read whole, from its
+            # first line to the one that closes it.
+            if (edge) {
+                acc = acc " " trim($0)
+                if ($0 ~ /\]/) { edge = 0; if (is_banned_feature_list(acc)) print "V " at ": " acc }
+                next
+            }
+            if ($0 ~ /features[[:space:]]*=[[:space:]]*\[[^]]*$/) {
+                edge = 1; at = NR; acc = trim($0)
+                next
+            }
             if ($0 ~ /features[[:space:]]*=/ && is_banned_feature_list($0)) {
                 print "V " NR ": " trim($0)
             }
@@ -179,6 +192,24 @@ if [ -z "${INF_CHECK_ROOT:-}" ] && command -v cargo >/dev/null 2>&1; then
         resolver="${resolver}workspace normal-edge $fenced_pkg features = {${features:-none}}; "
     done
     bench_found=0
+    # The workspace's whole graph: what `cargo build --workspace` builds, so a
+    # bench feature there ships though neither package's own graph enables it.
+    graph=$(cargo tree --workspace -e features,normal 2>&1) || {
+        echo "SHIPPING-FEATURE SCOPE ERROR: cargo tree --workspace failed:"
+        echo "$graph" | sed 's/^/    /'
+        exit 1
+    }
+    for pkg in infinityd inf; do
+        if ! printf '%s\n' "$graph" | grep -q "^$pkg v"; then
+            echo "SHIPPING-FEATURE SCOPE ERROR: the workspace's graph does not resolve $pkg"
+            exit 1
+        fi
+    done
+    if printf '%s\n' "$graph" | grep -E "feature \"$BENCH\"" >/dev/null; then
+        echo "SHIPPING-FEATURE violation: the workspace's normal-edge graph enables a bench feature:"
+        printf '%s\n' "$graph" | grep -E "feature \"$BENCH\"" | sed 's/^/    /'
+        fail=1 bench_found=1
+    fi
     for pkg in infinityd inf; do
         graph=$(cargo tree -p "$pkg" -e features,normal 2>&1) || {
             echo "SHIPPING-FEATURE SCOPE ERROR: cargo tree -p $pkg failed:"
@@ -197,7 +228,7 @@ if [ -z "${INF_CHECK_ROOT:-}" ] && command -v cargo >/dev/null 2>&1; then
     done
     # The scope line calls the graphs clean only when this pass found nothing.
     if [ "$bench_found" -eq 0 ]; then
-        resolver="${resolver}no bench-* feature in infinityd's or inf's normal-edge graph"
+        resolver="${resolver}no bench-* feature in the workspace's, infinityd's or inf's normal-edge graph"
     else
         resolver="${resolver}a bench-* feature resolved (above)"
     fi
