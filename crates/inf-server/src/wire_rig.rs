@@ -90,7 +90,12 @@ impl BackendDriver for ScriptDriver {
             IoOp::RecvArm { fd, token } => script.armed.push((fd, token)),
             IoOp::Send { fd, buf, len, token } => script.sends.push((fd, buf, len, token)),
             IoOp::Close { fd, token } => script.closes.push((fd, token)),
-            _ => {}
+            // The script completes what the plane's connections push alone.
+            IoOp::AcceptArm { .. }
+            | IoOp::RecvDisarm { .. }
+            | IoOp::LogWrite { .. }
+            | IoOp::Fdatasync { .. }
+            | IoOp::TierRead { .. } => {}
         }
     }
 
@@ -332,12 +337,14 @@ impl Rig {
 
     /// While reversed, `cell` answers each fabric drain's operations newest
     /// first: its peers read their replies out of send order.
+    #[cfg(test)]
     pub(super) fn reverse_replies(&mut self, cell: usize, reversed: bool) {
         self.cells[cell].plane.reverse_replies = reversed;
     }
 
     /// The most replies one of `cell`'s drains answered newest first since
     /// the last read.
+    #[cfg(test)]
     pub(super) fn take_reversed_batch_max(&mut self, cell: usize) -> usize {
         core::mem::take(&mut self.cells[cell].plane.reversed_batch_max)
     }
@@ -442,6 +449,75 @@ impl Rig {
             .map(|n| format!("{stem}:{n}").into_bytes())
             .filter(|key| router.cell_of(SlotRouter::slot_of(key)) == CellId(owner));
         keys.take(count).collect()
+    }
+}
+
+/// A one-cell node on the scripted driver for a plane-level bench: the
+/// cell's own loop, no socket and no kernel. Each receive the bench queues is
+/// one buffer of the driver's pool; every send completes at the next reap
+/// with its bytes kept until [`take_written`](Self::take_written) takes them.
+#[cfg(all(feature = "doc", feature = "test-support"))]
+pub struct BenchRig {
+    rig: Rig,
+}
+
+#[cfg(all(feature = "doc", feature = "test-support"))]
+impl BenchRig {
+    /// The bytes one receive holds at most: a buffer of the driver's pool.
+    pub const BUFFER_BYTES: usize = BUFFER_BYTES;
+
+    /// One cell, run until its listener is armed.
+    #[must_use]
+    pub fn new() -> BenchRig {
+        BenchRig { rig: Rig::new(1) }
+    }
+
+    /// The cell's plane: its knobs and counters.
+    pub fn plane(&mut self) -> &mut ServerPlane {
+        &mut self.rig.cells[0].plane
+    }
+
+    /// The cell's keyspace, borrowed between iterations.
+    pub fn keyspace_mut(&self) -> core::cell::RefMut<'_, Keyspace> {
+        self.rig.cells[0].plane.shared.store.borrow_mut()
+    }
+
+    /// Delivers an accept of `fd` and runs the cell until its receive is
+    /// armed.
+    pub fn accept(&mut self, fd: RawFd) {
+        self.rig.accept(0, fd);
+    }
+
+    /// Queues `bytes` on `fd`'s receive, one buffer a completion, for the
+    /// cell's next reap; nothing runs.
+    pub fn send(&self, fd: RawFd, bytes: &[u8]) {
+        self.rig.send(0, fd, bytes);
+    }
+
+    /// One iteration of the cell, `rounds` times.
+    pub fn rounds(&mut self, rounds: usize) {
+        self.rig.rounds(rounds);
+    }
+
+    /// The bytes the plane sent on `fd` since the last take.
+    pub fn written_len(&self, fd: RawFd) -> usize {
+        let script = self.rig.cells[0].reactor.driver().script.borrow();
+        let written = script.written.iter().find(|(written, _)| *written == fd);
+        written.map_or(0, |(_, bytes)| bytes.len())
+    }
+
+    /// Takes every byte the plane sent on `fd` since the last take.
+    pub fn take_written(&mut self, fd: RawFd) -> Vec<u8> {
+        let mut script = self.rig.cells[0].reactor.driver().script.borrow_mut();
+        let written = script.written.iter_mut().find(|(written, _)| *written == fd);
+        written.map(|(_, bytes)| core::mem::take(bytes)).unwrap_or_default()
+    }
+}
+
+#[cfg(all(feature = "doc", feature = "test-support"))]
+impl Default for BenchRig {
+    fn default() -> BenchRig {
+        BenchRig::new()
     }
 }
 

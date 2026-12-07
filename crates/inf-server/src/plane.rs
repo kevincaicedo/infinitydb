@@ -2940,9 +2940,14 @@ mod close_tests;
 #[path = "stop_tests.rs"]
 mod stop_tests;
 
-#[cfg(test)]
+// A bench drives the rig through its handle (`BenchRig`), so the rig builds
+// with `test-support`; what only tests reach in it stays `cfg(test)`.
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, reason = "a bench reaches the rig through its handle"))]
 #[path = "wire_rig.rs"]
 mod wire_rig;
+#[cfg(all(feature = "doc", feature = "test-support"))]
+pub use wire_rig::BenchRig;
 
 #[cfg(test)]
 #[path = "capacity_tests.rs"]

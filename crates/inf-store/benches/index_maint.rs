@@ -86,8 +86,14 @@ use inf_store::{
     Keyspace, NsId, NsMode, NsSpec, PathMutation, PkRef, StoreConfig, WriteClass,
 };
 
+#[path = "index_sweep/set.rs"]
+mod sweep;
+use sweep::{Shape, sweep_set};
+
 const ROUNDS: usize = 15;
 const OPS_PER_ROUND: usize = 200_000;
+/// The pair rows' sweep: `ROUNDS` timed rounds of `OPS_PER_ROUND` writes.
+const SET_SHAPE: Shape = Shape { rounds: ROUNDS, ops: OPS_PER_ROUND };
 const TREE_FILL: u64 = 10_000_000;
 /// One tick a round: a round's walks end, so each round builds a keyspace.
 const TURN_ROUNDS: usize = 201;
@@ -124,45 +130,6 @@ fn declare(ks: &mut Keyspace, ns: NsId, id: u32, path: &str, key_type: IndexKeyT
     // no write, so a sweep over one would time the unindexed path.
     ks.idx_backfill_tick(Nanos(1_000_000_000), BackfillBudget::default());
     assert_eq!(ks.idx_phase(ns, IndexId(id)), Some(AttachState::Converged), "index {id}");
-}
-
-/// Median ns per bracketed `JSON.SET` alternating two documents.
-fn sweep_set(label: &str, ks: &mut Keyspace, ns: NsId, indexed: bool) -> f64 {
-    let key = b"bench:hot";
-    let bytes_a = parse(r#"{"price":1234.5,"pad":"xxxxxxxxxxxxxxxx"}"#);
-    let bytes_b = parse(r#"{"price":6789.5,"pad":"xxxxxxxxxxxxxxxx"}"#);
-    // Receipts built once, outside the timed rounds.
-    let doc_a = CanonicalDoc::validate(&bytes_a).expect("canonical fixture");
-    let doc_b = CanonicalDoc::validate(&bytes_b).expect("canonical fixture");
-    let now = Nanos(1_000_000_000);
-    let mut rounds = Vec::with_capacity(ROUNDS);
-    let mut checksum = 0u64;
-    for round in 0..=ROUNDS {
-        let started = (round != 0).then(Instant::now);
-        for i in 0..OPS_PER_ROUND {
-            let doc = if i % 2 == 0 { &doc_a } else { &doc_b };
-            let bracket = indexed.then(|| {
-                ks.idx_bracket_enter(ns).expect("the guard is free");
-                ks.idx_bracket_begin(ns, &[key], None).expect("headroom")
-            });
-            ks.db_mut(ns.0 as usize)
-                .json_set(key, black_box(doc), Default::default(), now)
-                .expect("set");
-            if let Some(bracket) = bracket {
-                ks.idx_bracket_commit(ns, bracket);
-                ks.idx_bracket_exit(ns);
-            }
-            checksum = checksum.wrapping_add(i as u64);
-        }
-        if let Some(started) = started {
-            rounds.push(started.elapsed().as_nanos() as f64 / OPS_PER_ROUND as f64);
-        }
-    }
-    black_box(checksum);
-    report_samples(label, (OPS_PER_ROUND, "op"), &rounds);
-    let ns_op = median(rounds);
-    println!("row={label} ops={OPS_PER_ROUND} ns_per_op={ns_op:.1}");
-    ns_op
 }
 
 /// Median ns per bracket around a no-op mutation (pure hook overhead).
@@ -687,7 +654,7 @@ fn main() {
 
     // Baseline: no indexes anywhere — the zero-index branch.
     let mut plain = Keyspace::new(StoreConfig::default());
-    let zero = sweep_set("json_set_zero_index", &mut plain, ns, false);
+    let zero = sweep_set("json_set_zero_index", &mut plain, ns, false, SET_SHAPE).ns_op;
 
     // One f64 index, tree pre-filled to 10M synthetic entries (§4.1:
     // the budget binds at 10M). The hot doc's own entry rides on top.
@@ -717,7 +684,7 @@ fn main() {
             ks.idx_tree(ns, IndexId(1)).expect("tree").len()
         );
     }
-    let indexed = sweep_set("json_set_one_index_10m", &mut ks, ns, true);
+    let indexed = sweep_set("json_set_one_index_10m", &mut ks, ns, true, SET_SHAPE).ns_op;
     println!("row=maintenance_pair_at_10m ns_per_pair={:.1} budget=600", indexed - zero);
 
     // Prune A/B: four indexes on paths disjoint from `$.other`.

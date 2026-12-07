@@ -109,6 +109,12 @@ test = false
 required-features = ["doc"]
 
 [[bench]]
+name = "index_admit"
+harness = false
+test = false
+required-features = ["doc"]
+
+[[bench]]
 name = "index_maint_d15"
 harness = false
 test = false

@@ -290,6 +290,13 @@ impl<T> Pool<T> {
     /// refusal returns every chunk and page this call took.
     pub(super) fn acquire(&mut self, need: u32) -> Result<u32, OrderedMapError> {
         let snapshot = self.chunks.chunks();
+        // The plant: a chunk taken before the owned-free check, a spare the
+        // close then returns, so every reservation takes and frees one.
+        if cfg!(inf_canary_acquire_takes_fresh)
+            && let Err(refused) = self.push_chunk()
+        {
+            return Err(refused);
+        }
         while self.owned_free() < need {
             if let Err(refused) = self.push_chunk() {
                 while self.chunks.chunks() > snapshot {

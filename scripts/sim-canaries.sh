@@ -1273,6 +1273,10 @@ ordered_rows=(
   # One row a witness, both in the bound row's one message.
   "inf_canary_ack_wakes_log_batch_skipped crate-test inf-sim lib acks_past_the_budget_follow_the_loops_schedule_and_an_owing_cell_never_parks wakes-schedule"
   "inf_canary_ack_wakes_log_batch_skipped crate-test inf-sim lib acks_past_the_budget_follow_the_loops_schedule_and_an_owing_cell_never_parks parked-owing"
+  # A reservation's chunks are the ones its pools lack, and a close keeps the one the next write
+  # needs (ADR-0139 D5's release): over one-entry writes every chunk taken is one the trees hold.
+  # Planted, each acquire takes a chunk before its owned-free check and the close returns it.
+  "inf_canary_acquire_takes_fresh crate-test inf-store test:index_prospect one_entry_writes_take_a_chunk_only_as_the_tree_grows a bracket freed what it took"
   # A rename's move admit sits after every resolve and early return (ADR-0223 D5, I8): a rename
   # that returns before its write makes none. Planted, the admit is made first, and the counter
   # of admits sees it.

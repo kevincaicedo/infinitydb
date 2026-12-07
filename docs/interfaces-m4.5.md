@@ -254,7 +254,8 @@ Status column tracks arrival.
   `alias_groups`, `cover_alias`, `cover_overwrite`, `alias_walk_over`,
   `alias_walk_groups_max` (a maximum), `gate_forget`, `prune_void`,
   `bracket_lost`, `window_refused`, `admit_calls`, `staged_at_close`,
-  `stages_discarded`, `reserve_chunks`, `reserve_refused`, and the
+  `stages_discarded`, `reserve_chunks`, `bracket_commits`,
+  `reserve_refused`, and the
   maintenance meter's `meter_refused`, `meter_removal_degraded`,
   `prune_counted`, `kept_struck` (ADR-0223 D8), via
   `Keyspace::idx_counters[_total]`; `INFO stats` renders the fold as

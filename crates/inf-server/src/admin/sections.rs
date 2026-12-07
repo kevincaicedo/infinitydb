@@ -947,6 +947,7 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_bracket_lost:{}", idx.bracket_lost));
         push(text, &format!("idx_window_refused:{}", idx.window_refused));
         push(text, &format!("idx_reserve_chunks:{}", idx.reserve_chunks));
+        push(text, &format!("idx_bracket_commits:{}", idx.bracket_commits));
         push(text, &format!("idx_reserve_refused:{}", idx.reserve_refused));
         // An index state's call its edge does not leave: a defect, read 0.
         push(text, &format!("idx_attach_defects:{}", idx.attach_defects));
