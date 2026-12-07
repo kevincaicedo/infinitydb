@@ -195,7 +195,12 @@ barriers, the files sealed, the settle reads and the largest step charge
 files sealed, settle reads, settles, verified deletes and blob releases stay
 zero on a boot whose replay fits every window; the largest step charge, the
 markers skipped and the dead-life files removed are outside that set and can
-move on any boot.
+move on any boot. So are the boot's step lines: its steps
+(`recover_node_steps`), the largest work of one step in budget bytes
+(`recover_node_step_work_bytes_max`, the largest over the cells), and the
+steps that yielded inside a log frame, a checkpoint section and a demote
+step (`recover_node_yields_in_frame`, `recover_node_yields_in_section`,
+`recover_node_yields_in_demote_step`).
 
 ### A start after a crash or a kill
 
