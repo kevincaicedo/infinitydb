@@ -83,6 +83,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ack_wait_no_sift)',
     'cfg(inf_canary_ack_wakes_allowance_ignored)',
     'cfg(inf_canary_ack_wakes_log_batch_skipped)',
+    'cfg(inf_canary_acquire_takes_fresh)',
     'cfg(inf_canary_admit_before_resolve)',
     'cfg(inf_canary_admit_reserves_nothing)',
     'cfg(inf_canary_alias_blind)',
