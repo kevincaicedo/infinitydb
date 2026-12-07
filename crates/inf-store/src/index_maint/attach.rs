@@ -168,10 +168,6 @@ impl AttachedIndex {
         &self.counters
     }
 
-    pub(crate) fn key_type(&self) -> IndexKeyType {
-        self.key_type
-    }
-
     /// The one way a site empties an index's tree: in place, and nothing is
     /// freed here. What it held is the trim's.
     fn empty(&mut self, issuer: &mut InstanceIssuer) {
@@ -230,9 +226,14 @@ impl AttachTable {
         self.find(id).map(|at| self.states.state(at))
     }
 
-    /// Every entry's state, by ordinal.
-    pub(crate) fn states(&self) -> impl Iterator<Item = AttachState> + '_ {
-        self.states.states()
+    /// The state of the entry at `ord`.
+    pub(crate) fn state_at(&self, ord: usize) -> AttachState {
+        self.states.state(ord)
+    }
+
+    /// The key type of the entry at `ord`.
+    pub(crate) fn key_type_at(&self, ord: usize) -> IndexKeyType {
+        self.entries[ord].key_type
     }
 
     pub(crate) fn entry(&self, id: IndexId) -> Option<&AttachedIndex> {

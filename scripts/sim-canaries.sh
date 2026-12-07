@@ -1956,6 +1956,9 @@ ordered_rows=(
   # Each cell of a durable node recovers over a ring that holds the data directory (ADR-0222
   # D3). Planted, the node's third ring registers nothing and is still given a pin.
   "inf_canary_one_cell_unpinned crate-test infinityd test:owner_hold every_ring_of_a_node_holds_its_data_directory every ring of the node holds its directory"
+  # A bracket's per-index loops walk the set's ordinals alone, so one indexed write costs the
+  # indexes it names. Planted, the walk visits every slot up to the set's highest ordinal.
+  "inf_canary_ordinals_every_slot crate-test inf-store lib the_ordinals_walk_visits_exactly_the_sets_bits_in_ascending_order visits exactly the ordinals of its set"
   # The same product. Planted, the origin's half checks the unavailable namespace before the
   # loading node: a loading node with an unavailable default answers -LOADING on the client lanes.
   "inf_canary_origin_guard_order crate-test inf-server lib the_guard_halves_answer_as_the_old_lanes P2 differs outside KNOWN:"
