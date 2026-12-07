@@ -111,11 +111,9 @@ enum Stop {
 /// parked) section: the recovery machine, the keyspace and the step's
 /// budget, lent for one call of the reader.
 struct IckWalker<'w, F: SegmentFs + Clone> {
-    rec: &'w mut Recovery<F>,
+    recovery: &'w mut Recovery<F>,
     ks: &'w mut Keyspace,
     budget: &'w mut StepBudget,
-    /// Each tiered namespace's manifested flushed watermark.
-    tier_flushed: &'w [(u32, u64)],
     walk: Walk,
     /// Why the walk parked, when it did.
     stop: Option<Stop>,
@@ -168,7 +166,7 @@ impl<F: SegmentFs + Clone> IckWalker<'_, F> {
     /// as units and passed; fewer than given parks the walk after them.
     fn applied(&mut self, applied: usize, len: usize) {
         let count = u64::try_from(applied).unwrap_or(u64::MAX);
-        let units = &mut self.rec.stats.units.ckpt_entries;
+        let units = &mut self.recovery.stats.units.ckpt_entries;
         *units = units.saturating_add(count);
         self.pass(count.saturating_mul(self.walk.entry_bytes), count);
         if applied < len {
@@ -200,7 +198,7 @@ impl<F: SegmentFs + Clone> IckWalker<'_, F> {
         self.meter();
         let left = self.budget.left();
         let (Some(machine), Some(table)) =
-            (self.rec.recovering_tiers.replay_mut(ns), self.ks.tiered_store_mut(ns))
+            (self.recovery.recovering_tiers.replay_mut(ns), self.ks.tiered_store_mut(ns))
         else {
             return Err(io_msg(format!(
                 "ns {}: a checkpoint record needs room with no machine",
@@ -217,7 +215,7 @@ impl<F: SegmentFs + Clone> IckWalker<'_, F> {
         } else {
             machine.demote_step(table, left).map_err(|refusal| refused(ns, &refusal))?
         };
-        self.rec.drain_into(self.budget);
+        self.recovery.drain_into(self.budget);
         Ok(progress)
     }
 }
@@ -261,20 +259,20 @@ impl<F: SegmentFs + Clone> IckWalk<io::Error> for IckWalker<'_, F> {
             return Ok(SectionFlow::Park);
         }
         self.walk.presented = true;
-        let (now, anchor) = (self.rec.now, self.rec.anchor);
+        let (now, anchor) = (self.recovery.now, self.recovery.anchor);
         // Bound: one presentation, plus one more per demote step that made
         // room (a record asks for room at most four times).
         loop {
             let answer = self
                 .ks
-                .apply_record(&view, now, anchor, &mut self.rec.recovering_tiers)
+                .apply_record(&view, now, anchor, &mut self.recovery.recovering_tiers)
                 .map_err(io_invalid)?;
             match answer {
                 Replayed::Consumed(token) => drop(token),
                 Replayed::ConsumedPriced(token) => {
                     drop(token);
                     // Its reads are charged, and the rest of the walk metered.
-                    self.rec.drain_into(self.budget);
+                    self.recovery.drain_into(self.budget);
                     self.meter();
                 }
                 Replayed::NeedsRoom(ns) => {
@@ -310,11 +308,12 @@ impl<F: SegmentFs + Clone> IckWalk<io::Error> for IckWalker<'_, F> {
         if self.tombstoned(section.ns, section.first_index) {
             return Ok(len);
         }
-        let flushed = self
-            .tier_flushed
-            .iter()
-            .find(|(id, _)| *id == section.ns)
-            .map(|&(_, flushed)| flushed)
+        // Tiered section routing (M4-S26; ADR-0057 D3/D6): the namespace's
+        // manifested flushed watermark cross-checks every ref section.
+        let manifest = self.recovery.manifest.as_ref();
+        let flushed = manifest
+            .and_then(|m| m.tiers.iter().find(|tier| tier.ns == section.ns))
+            .map(|tier| tier.flushed)
             .ok_or_else(|| {
                 io_msg(format!("ref section for unmanifested tier ns {}", section.ns))
             })?;
@@ -355,14 +354,14 @@ impl<F: SegmentFs + Clone> IckWalk<io::Error> for IckWalker<'_, F> {
     fn idx_sidecar(&mut self, step: IckIdxSidecarStep<'_>) -> io::Result<()> {
         #[cfg(feature = "doc")]
         {
-            let sidecar = self.rec.sidecar.as_mut().expect("loader present until the audit");
+            let sidecar = self.recovery.sidecar.as_mut().expect("loader present until the audit");
             match step {
                 IckIdxSidecarStep::Section(section) => sidecar.apply_section(self.ks, &section),
                 IckIdxSidecarStep::Damaged { at } => {
                     eprintln!(
                         "cell {}: damaged index-sidecar section at offset {at} — unattributed; \
                          affected streams resolve as incomplete (ADR-0078 D4)",
-                        self.rec.cell
+                        self.recovery.cell
                     );
                     sidecar.note_damaged();
                 }
@@ -395,19 +394,13 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         mut reader: Box<IckReader<BootFile<F>>>,
         budget: &mut StepBudget,
     ) -> io::Result<RecoveryProgress> {
-        let manifest = self.manifest.as_ref().expect("ick phase");
-        let ick_path = self.ckpt_dir.join(ick_file_name(manifest.ckpt_id));
-        // Tiered section routing (M4-S26; ADR-0057 D3/D6): the per-ns
-        // manifested flushed watermark cross-checks every ref section.
-        let tier_flushed: Vec<(u32, u64)> =
-            manifest.tiers.iter().map(|t| (t.ns, t.flushed)).collect();
+        let ckpt_id = self.manifest.as_ref().expect("ick phase").ckpt_id;
         // Bound: the checkpoint's sections; a step leaves at its budget.
         loop {
             let mut walker = IckWalker {
-                rec: self,
+                recovery: self,
                 ks: &mut *ks,
                 budget: &mut *budget,
-                tier_flushed: &tier_flushed,
                 walk: Walk::NONE,
                 stop: None,
                 dropped_sections: 0,
@@ -415,8 +408,10 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             let step = reader.next_step_walk(&mut walker);
             let (walk, stop, dropped) = (walker.walk, walker.stop, walker.dropped_sections);
             self.stats.dropped_sections_skipped += dropped;
-            let step =
-                step.map_err(|err| io_msg(format!("checkpoint {}: {err:?}", ick_path.display())))?;
+            let step = step.map_err(|err| {
+                let ick_path = self.ckpt_dir.join(ick_file_name(ckpt_id));
+                io_msg(format!("checkpoint {}: {err:?}", ick_path.display()))
+            })?;
             match step {
                 IckStep::Section { bytes } => {
                     self.ick_credited += bytes;
@@ -454,7 +449,9 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                     let facts = &mut self.stats.step;
                     match stop {
                         Some(Stop::DemoteStep) => facts.yields_in_demote_step += 1,
-                        Some(Stop::Section) | None => facts.yields_in_section += 1,
+                        Some(Stop::Section) => facts.yields_in_section += 1,
+                        // Every park path names its stop before it parks.
+                        None => debug_assert!(false, "a checkpoint walk parked with no stop"),
                     }
                     self.phase = Phase::Ick { reader };
                     return Ok(RecoveryProgress::Working);
