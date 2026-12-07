@@ -70,7 +70,8 @@
 //! Run: `taskset -c 4 cargo bench -p inf-store --bench index_maint`; the
 //! argument `turn` runs the turn rows alone, `walk` the walk rows, `tick` the
 //! tick rows, which the default run leaves out (`INF_TICKS_PER_ROUND` shortens
-//! a smoke).
+//! a smoke: at a count other than `TICKS_PER_ROUND` both tick verdicts print
+//! as `SMOKE(…)`, never F3's claim).
 //! Artifact: 3 replicates recorded under `.artifacts/m4.5/s04/`.
 
 use std::hint::black_box;
@@ -251,6 +252,12 @@ fn ticks_per_round() -> usize {
     std::env::var("INF_TICKS_PER_ROUND")
         .ok()
         .map_or(TICKS_PER_ROUND, |ticks| ticks.parse().expect("INF_TICKS_PER_ROUND is a count"))
+}
+
+/// A tick verdict as its line prints it: F3 is specified at `TICKS_PER_ROUND`
+/// ticks a round, so a run at any other count is a smoke and never its claim.
+fn tick_claim(verdict: &str, ticks: usize) -> String {
+    if ticks == TICKS_PER_ROUND { verdict.to_owned() } else { format!("SMOKE({verdict})") }
 }
 
 /// The smallest step the wall clock reads, in ns: what one timing can resolve.
@@ -477,9 +484,10 @@ fn tick_rows() {
     let control = one - base;
     let verdict =
         tick_verdict(live, over, aa, Some((control, base)), resolution, TICK_QUEUE_REJECT_NS);
+    let verdict = tick_claim(verdict, ticks);
     println!(
-        "row=tick_queue ns_over_none={over:.1} spread_ns={:.1} control_ns_over_none={control:.1} \
-         reject_over=5000 {verdict}",
+        "row=tick_queue ticks={ticks} ns_over_none={over:.1} spread_ns={:.1} \
+         control_ns_over_none={control:.1} reject_over={TICK_QUEUE_REJECT_NS} {verdict}",
         (aa.0 - aa.1).abs(),
     );
     // A timing covers a batch: its resolution is the clock's step over the
@@ -487,9 +495,10 @@ fn tick_rows() {
     let ends_resolution = step * ends_timings as f64 / ticks as f64;
     let verdict =
         tick_verdict(live, end, (end, end_again), None, ends_resolution, TICK_ENDS_REJECT_NS);
+    let verdict = tick_claim(verdict, ticks);
     println!(
-        "row=tick_ends ns_per_tick={end:.1} repeat_ns_per_tick={end_again:.1} \
-         resolution_ns={ends_resolution:.4} reject_over=100000 {verdict}"
+        "row=tick_ends ticks={ticks} ns_per_tick={end:.1} repeat_ns_per_tick={end_again:.1} \
+         resolution_ns={ends_resolution:.4} reject_over={TICK_ENDS_REJECT_NS} {verdict}"
     );
 }
 
@@ -601,18 +610,22 @@ fn sweep_walk_charges(
     (ns_charge, inserted)
 }
 
+/// F9's bar on A1's weight, ns a charge, and its A/A's spread budget.
+const WEIGHT_REJECT_AT_NS: f64 = 31.0;
+const WEIGHT_AA_SPREAD_MAX: f64 = 0.05;
+/// D15's skip: counted a document at 4 × 1 KiB, 64 × 1 KiB and 64 × 2 KiB.
+const WALK_SKIP_WANT: [u64; 3] = [0, 0, 63];
+
 /// F9's verdict on A1's weight: the utf8 row and its same-binary repeat.
 fn weight_verdict(utf8: f64, repeat: f64, inserted_per_doc: u64) -> &'static str {
-    const REJECT_AT_NS: f64 = 31.0;
-    const AA_SPREAD_MAX: f64 = 0.05;
     let spread = (utf8 - repeat).abs();
-    if spread > AA_SPREAD_MAX * utf8.min(repeat) {
+    if spread > WEIGHT_AA_SPREAD_MAX * utf8.min(repeat) {
         return "VOID";
     }
     if inserted_per_doc != 4_096 {
         return "VACUOUS";
     }
-    if utf8 - spread >= REJECT_AT_NS { "REJECT" } else { "PASS" }
+    if utf8 - spread >= WEIGHT_REJECT_AT_NS { "REJECT" } else { "PASS" }
 }
 
 fn walk_rows() {
@@ -620,8 +633,9 @@ fn walk_rows() {
     let (_, small) = sweep_walk("walk_64idx_1k", 64, 1_024);
     let (_, large) = sweep_walk("walk_64idx_2k", 64, 2_048);
     // D15's skip: nothing is counted at n × b ≤ T, every neighbour past it.
-    let live = four == 0 && small == 0 && large == 63;
-    println!("row=walk_skip counted={four}/{small}/{large} want=0/0/63 {}", verdict(live));
+    let live = [four, small, large] == WALK_SKIP_WANT;
+    let want = WALK_SKIP_WANT.map(|count| count.to_string()).join("/");
+    println!("row=walk_skip counted={four}/{small}/{large} want={want} {}", verdict(live));
     let prefix = "p".repeat(234);
     let strings: Vec<String> = (0..4_096).map(|n| format!(r#""{prefix}{n:016}""#)).collect();
     let utf8_doc = format!(r#"{{"s":[{}]}}"#, strings.join(","));
@@ -638,7 +652,8 @@ fn walk_rows() {
     let verdict = weight_verdict(utf8, repeat, inserted);
     println!(
         "row=walk_weight utf8_ns_per_charge={utf8:.2} repeat_ns_per_charge={repeat:.2} \
-         inserted_per_doc={inserted} s05_ns_per_charge={control:.2} reject_at=31 {verdict}"
+         inserted_per_doc={inserted} s05_ns_per_charge={control:.2} \
+         reject_at={WEIGHT_REJECT_AT_NS} {verdict}"
     );
 }
 
