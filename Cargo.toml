@@ -593,6 +593,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_timer_reuse_in_callback)',
     'cfg(inf_canary_tree_dropped_inline)',
     'cfg(inf_canary_trim_unbounded)',
+    'cfg(inf_canary_turn_slot_per_job)',
     'cfg(inf_canary_two_builds_a_store)',
     'cfg(inf_canary_unattainable_deferred)',
     'cfg(inf_canary_unchanged_parks)',

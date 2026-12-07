@@ -2485,6 +2485,10 @@ ordered_rows=(
   "inf_canary_trim_unbounded crate-test inf-store lib a_trim_step_keeps_to_its_budget on a budget of 1"
   # And so does the cell's MAINTAIN tick, over every marked tree's pools.
   "inf_canary_trim_unbounded crate-test inf-store lib a_tick_keeps_to_its_budget a tick of 0 freed"
+  # A tick keeps a store's turn until that store's slice resets it for every job of the store
+  # (ADR-0223 D16). Planted, the turn is kept for the job the pick met alone, so the store's
+  # other job reads its turn from before the slice.
+  "inf_canary_turn_slot_per_job crate-test inf-store test:index_maint_meter a_stores_next_walk_begins_in_the_tick_its_last_ends a store's turn read stale"
   # One walk a store (ADR-0223 D16). Planted, the turn and the walk's begin let a second begin.
   "inf_canary_two_builds_a_store crate-test inf-store test:index_maint_meter a_store_builds_one_index_at_a_time two indexes of one store building"
   # The bracket's end parks a noted build only where a key changed (ADR-0223 D17). Planted,
