@@ -1281,6 +1281,10 @@ ordered_rows=(
   # that returns before its write makes none. Planted, the admit is made first, and the counter
   # of admits sees it.
   "inf_canary_admit_before_resolve crate-test inf-store test:index_prospect a_rename_that_returns_before_its_write_makes_no_admit no admit before"
+  # An admit is one word, encoded in one place and decoded in another, so each kind reads back
+  # as itself. Planted, a moveless admit's high half is written 0: it reads back as a move whose
+  # source is slot 0.
+  "inf_canary_admit_moveless_word crate-test inf-store lib every_admit_kind_reads_back_from_its_word reads back as the kind it was made from"
   # After publication the commit-half's tree ops draw what the admit reserved and call no
   # allocator (ADR-0139 D5, I4). Planted, the admit reserves nothing: a fresh tree's draws grow
   # its pools inside the window, and the per-thread counter sees them.

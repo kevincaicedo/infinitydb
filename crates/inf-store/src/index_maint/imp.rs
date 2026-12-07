@@ -246,7 +246,11 @@ impl IdxAdmit {
             AdmitKind::Unchanged => (NO_SLOT, 1),
             AdmitKind::Degraded => (NO_SLOT, 2),
             AdmitKind::Noted { slot, source: Some(source) } => (slot, source),
-            AdmitKind::Noted { slot, source: None } => (slot, NO_SLOT),
+            // The plant: a moveless admit's high half written 0, a move's
+            // source at slot 0.
+            AdmitKind::Noted { slot, source: None } => {
+                (slot, if cfg!(inf_canary_admit_moveless_word) { 0 } else { NO_SLOT })
+            }
         };
         IdxAdmit(((high as u64) << 32) | slot as u64)
     }
@@ -2866,4 +2870,58 @@ fn peek_doc_root<'a>(
     let addr = index.find(hash, |addr| record_at(arena, addr).key() == key)?;
     let len = record_at(arena, addr).encoded_len();
     doc::doc_root_at(arena, docs, addr, len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AdmitKind, IdxAdmit, NO_SLOT};
+
+    /// A write set's slots at their edges: the first two, and the last below
+    /// `NO_SLOT`. As a move's source each also stands where the high half's
+    /// three constant codes stand (0, 1 and 2), there beside a key's slot.
+    const SLOTS: [u32; 4] = [0, 1, 2, NO_SLOT - 1];
+
+    /// Every kind an admit can say: each constant, and a noted key at every
+    /// slot edge with no source and with every source edge.
+    fn every_kind() -> Vec<AdmitKind> {
+        let mut kinds = vec![AdmitKind::Unindexed, AdmitKind::Unchanged, AdmitKind::Degraded];
+        for slot in SLOTS {
+            kinds.push(AdmitKind::Noted { slot, source: None });
+            kinds.extend(SLOTS.map(|source| AdmitKind::Noted { slot, source: Some(source) }));
+        }
+        kinds
+    }
+
+    /// An admit's word is encoded in `IdxAdmit::of` and decoded in `kind`
+    /// alone, so each kind must read back as itself: the oracle is the kind
+    /// the word was made from. A bad encode that folds two kinds into one
+    /// word (a moveless admit read back as a move from slot 0) is red here.
+    #[test]
+    fn every_admit_kind_reads_back_from_its_word() {
+        let mut made = [false; 4];
+        for kind in every_kind() {
+            // Names every variant: a new one stops this build until it joins
+            // `every_kind` and this table.
+            let variant = match kind {
+                AdmitKind::Unindexed => 0,
+                AdmitKind::Unchanged => 1,
+                AdmitKind::Degraded => 2,
+                AdmitKind::Noted { .. } => 3,
+            };
+            made[variant] = true;
+            let admit = IdxAdmit::of(kind);
+            assert_eq!(admit.kind(), kind, "an admit reads back as the kind it was made from");
+            assert_eq!(admit.is_unchanged(), kind == AdmitKind::Unchanged, "{kind:?}");
+        }
+        assert_eq!(made, [true; 4], "every variant of the kind is made");
+    }
+
+    /// A word whose low half names no key and whose high half is no constant's
+    /// code is one `IdxAdmit::of` never writes: the decode refuses it.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "only `IdxAdmit::of` writes an admit's word")]
+    fn a_constant_code_past_the_three_is_refused() {
+        let _ = IdxAdmit((3 << 32) | u64::from(NO_SLOT)).kind();
+    }
 }
