@@ -262,9 +262,10 @@ fn s05_row() {
     let rate_ok = walked.rate() >= RATE_MIN;
     let lat_ok = walked.p999() < P999_NS_MAX;
     println!(
-        "co-gate: entries/s {} (≥ 500k) · foreground p99.9 {} (< 2 ms) → {}",
+        "co-gate: entries/s {} (≥ {RATE_MIN:.0}) · foreground p99.9 {} (< {:.3} ms) → {}",
         if rate_ok { "PASS" } else { "FAIL" },
         if lat_ok { "PASS" } else { "FAIL" },
+        P999_NS_MAX as f64 / 1e6,
         if rate_ok && lat_ok { "PASS" } else { "FAIL" }
     );
     // Completeness: one entry per live document, whichever side (walk or
@@ -375,13 +376,14 @@ fn shape_rows(indexes: u32) {
     println!(
         "row=shape_gate indexes={indexes} docs={docs} entries_per_s={:.0} p999_ms={:.3} \
          spread={:.4} control_entries_per_s={:.0} control_p999_ms={:.3} control_spread={:.4} \
-         spread_max={SHAPE_SPREAD_MAX} counted={counted} gate=500000/2.000 {verdict}",
+         spread_max={SHAPE_SPREAD_MAX} counted={counted} gate={RATE_MIN:.0}/{:.3} {verdict}",
         shape.rate(),
         shape.p999() as f64 / 1e6,
         spread,
         control.rate(),
         control.p999() as f64 / 1e6,
         control_spread,
+        P999_NS_MAX as f64 / 1e6,
     );
 }
 

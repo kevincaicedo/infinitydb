@@ -479,7 +479,7 @@ fn tick_rows() {
         tick_verdict(live, over, aa, Some((control, base)), resolution, TICK_QUEUE_REJECT_NS);
     println!(
         "row=tick_queue ns_over_none={over:.1} spread_ns={:.1} control_ns_over_none={control:.1} \
-         reject_over=5000 {verdict}",
+         reject_over={TICK_QUEUE_REJECT_NS} {verdict}",
         (aa.0 - aa.1).abs(),
     );
     // A timing covers a batch: its resolution is the clock's step over the
@@ -489,7 +489,7 @@ fn tick_rows() {
         tick_verdict(live, end, (end, end_again), None, ends_resolution, TICK_ENDS_REJECT_NS);
     println!(
         "row=tick_ends ns_per_tick={end:.1} repeat_ns_per_tick={end_again:.1} \
-         resolution_ns={ends_resolution:.4} reject_over=100000 {verdict}"
+         resolution_ns={ends_resolution:.4} reject_over={TICK_ENDS_REJECT_NS} {verdict}"
     );
 }
 
@@ -601,18 +601,22 @@ fn sweep_walk_charges(
     (ns_charge, inserted)
 }
 
+/// F9's bar on A1's weight, ns a charge, and its A/A's spread budget.
+const WEIGHT_REJECT_AT_NS: f64 = 31.0;
+const WEIGHT_AA_SPREAD_MAX: f64 = 0.05;
+/// D15's skip: counted a document at 4 × 1 KiB, 64 × 1 KiB and 64 × 2 KiB.
+const WALK_SKIP_WANT: [u64; 3] = [0, 0, 63];
+
 /// F9's verdict on A1's weight: the utf8 row and its same-binary repeat.
 fn weight_verdict(utf8: f64, repeat: f64, inserted_per_doc: u64) -> &'static str {
-    const REJECT_AT_NS: f64 = 31.0;
-    const AA_SPREAD_MAX: f64 = 0.05;
     let spread = (utf8 - repeat).abs();
-    if spread > AA_SPREAD_MAX * utf8.min(repeat) {
+    if spread > WEIGHT_AA_SPREAD_MAX * utf8.min(repeat) {
         return "VOID";
     }
     if inserted_per_doc != 4_096 {
         return "VACUOUS";
     }
-    if utf8 - spread >= REJECT_AT_NS { "REJECT" } else { "PASS" }
+    if utf8 - spread >= WEIGHT_REJECT_AT_NS { "REJECT" } else { "PASS" }
 }
 
 fn walk_rows() {
@@ -620,8 +624,9 @@ fn walk_rows() {
     let (_, small) = sweep_walk("walk_64idx_1k", 64, 1_024);
     let (_, large) = sweep_walk("walk_64idx_2k", 64, 2_048);
     // D15's skip: nothing is counted at n × b ≤ T, every neighbour past it.
-    let live = four == 0 && small == 0 && large == 63;
-    println!("row=walk_skip counted={four}/{small}/{large} want=0/0/63 {}", verdict(live));
+    let live = [four, small, large] == WALK_SKIP_WANT;
+    let want = WALK_SKIP_WANT.map(|count| count.to_string()).join("/");
+    println!("row=walk_skip counted={four}/{small}/{large} want={want} {}", verdict(live));
     let prefix = "p".repeat(234);
     let strings: Vec<String> = (0..4_096).map(|n| format!(r#""{prefix}{n:016}""#)).collect();
     let utf8_doc = format!(r#"{{"s":[{}]}}"#, strings.join(","));
@@ -638,7 +643,8 @@ fn walk_rows() {
     let verdict = weight_verdict(utf8, repeat, inserted);
     println!(
         "row=walk_weight utf8_ns_per_charge={utf8:.2} repeat_ns_per_charge={repeat:.2} \
-         inserted_per_doc={inserted} s05_ns_per_charge={control:.2} reject_at=31 {verdict}"
+         inserted_per_doc={inserted} s05_ns_per_charge={control:.2} \
+         reject_at={WEIGHT_REJECT_AT_NS} {verdict}"
     );
 }
 
