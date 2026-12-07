@@ -429,7 +429,9 @@ impl<J> CellPart<J> {
     }
 
     /// The parking cell's final check: a result waits, or the stop can step
-    /// without waiting. Released, it joins once the worker's lane is
+    /// without waiting. Closing with no job out, the stop's next step
+    /// releases the endpoints: no result can come, so the cell does not
+    /// park a ceiling for one. Released, it joins once the worker's lane is
     /// released: the worker releases it, fences and reads the park flag,
     /// so either it wakes this cell or this load sees the release (the
     /// join's transition is the one the stop's next step makes). Joined,
@@ -442,7 +444,8 @@ impl<J> CellPart<J> {
                 !matches!(requests, RingPhase::Live) && !matches!(results, RingPhase::Live)
             }
             TransportPhase::Joined => true,
-            TransportPhase::Open | TransportPhase::Closing => self.results_ready(),
+            TransportPhase::Closing => self.jobs.out() == 0 || self.results_ready(),
+            TransportPhase::Open => self.results_ready(),
             TransportPhase::Retired => false,
         }
     }

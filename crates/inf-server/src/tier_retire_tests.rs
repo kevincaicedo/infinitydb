@@ -1083,6 +1083,31 @@ fn a_lane_released_between_the_check_and_the_park_wakes_the_cell() {
     panic!("the stop never retired after the lane's release");
 }
 
+/// A stopping cell's final check in Closing: with a job out and no result
+/// it waits for the result, as Open does; with no job out the stop's next
+/// step releases the endpoints, so the check answers that it can step,
+/// where a check that waited for a result would park the cell a ceiling.
+#[test]
+fn a_closing_cell_with_no_job_out_can_step() {
+    let mut rig = Rig::<MemFile>::new(1);
+    let board = Arc::clone(&rig.board);
+    assert!(rig.offer(0, 16, meta(0, mem_path(0)), None));
+    assert_eq!(rig.parts[0].stop_step(&board, &rig.wake), TransportPhase::Closing);
+    assert!(!rig.parts[0].wake_pending(), "a job out, no result: the cell waits for it");
+    rig.tier.iterate(&MemFs::new());
+    assert!(rig.parts[0].wake_pending(), "the result waits for the cell");
+    assert_eq!(rig.consume(0), 1);
+    assert!(rig.parts[0].wake_pending(), "CLOSING_PARKS: no job out, and the stop cannot step");
+    assert_eq!(rig.parts[0].stop_step(&board, &rig.wake), TransportPhase::Released);
+    rig.tier.iterate(&MemFs::new());
+    for _ in 0..8 {
+        if rig.parts[0].stop_step(&board, &rig.wake) == TransportPhase::Retired {
+            return;
+        }
+    }
+    panic!("the stop never retired after the lane's release");
+}
+
 /// The cut's custody: a part cut with two jobs queued for the worker and
 /// three results unconsumed drops each, counted, and retires both rings.
 #[test]
