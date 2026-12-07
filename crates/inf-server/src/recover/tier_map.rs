@@ -24,7 +24,7 @@
 use std::io;
 use std::path::PathBuf;
 
-use inf_log::fs::{BatchEnd, DirStream, NameBatch, OpenedDir, Removal, SegmentFs, remove_listed};
+use inf_log::fs::{ListingUnit, ListingWalk, OpenedDir, Removal, SegmentFs, remove_listed};
 use inf_log::manifest::TierNsManifest;
 use inf_store::limits::{RECOVER_PROBE_CHARGE_BYTES, SETTLE_READ_CHARGE_BYTES};
 use inf_store::{Keyspace, MapStep, MapWork, NsTierMap, TierSpec};
@@ -75,17 +75,10 @@ enum MapStage<F: SegmentFs> {
 enum DropSweep<F: SegmentFs> {
     /// The listing, not opened yet.
     Open,
-    /// The held listing of `cold`, at `next` in its batch; `removed` counts
-    /// the sweep's `Removed`. The directory's path is built once, at the
-    /// open, not again for each name.
-    Listing {
-        cold: PathBuf,
-        stream: F::DirStream,
-        batch: Box<NameBatch>,
-        next: usize,
-        end: BatchEnd,
-        removed: u64,
-    },
+    /// The held listing of `cold`, walked a unit at a time; `removed`
+    /// counts the sweep's `Removed`. The directory's path is built once, at
+    /// the open, not again for each name.
+    Listing { cold: PathBuf, listing: ListingWalk<F::DirStream>, removed: u64 },
 }
 
 impl<F: SegmentFs> TierMapWalk<F> {
@@ -230,16 +223,15 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                 match fs.open_listing(&cold)? {
                     OpenedDir::Absent => next_dropped(walk, at),
                     OpenedDir::Open(stream) => {
-                        let batch = Box::new(NameBatch::new());
-                        let end = BatchEnd::More;
-                        let sweep =
-                            DropSweep::Listing { cold, stream, batch, next: 0, end, removed: 0 };
+                        let listing = ListingWalk::new(stream);
+                        let sweep = DropSweep::Listing { cold, listing, removed: 0 };
                         MapStage::Dropped { at, sweep }
                     }
                 }
             }
-            DropSweep::Listing { cold, mut stream, mut batch, next, end, mut removed } => {
-                if let Some(name) = batch.name(next) {
+            DropSweep::Listing { cold, mut listing, mut removed } => {
+                let unit = listing.step()?;
+                if let ListingUnit::Name(name) = unit {
                     work.file_ops += 1;
                     work.ram_units += 1;
                     let removal = remove_listed(fs, &cold.join(name))?;
@@ -250,20 +242,15 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                     // Both answers advance one name: a `Gone` may sit beside
                     // a fresh name in one batch. The planted canary steps over
                     // the name after a `Gone`.
-                    let step_over =
-                        removal == Removal::Gone && cfg!(inf_canary_recover_sweep_gone_steps_over);
-                    let next = next + 1 + usize::from(step_over);
-                    let sweep = DropSweep::Listing { cold, stream, batch, next, end, removed };
-                    MapStage::Dropped { at, sweep }
-                } else if end == BatchEnd::More {
-                    work.file_ops += 1;
-                    let end = stream.next_batch(&mut batch)?;
-                    MapStage::Dropped {
-                        at,
-                        sweep: DropSweep::Listing { cold, stream, batch, next: 0, end, removed },
+                    if removal == Removal::Gone && cfg!(inf_canary_recover_sweep_gone_steps_over) {
+                        let _ = listing.step()?;
                     }
+                    MapStage::Dropped { at, sweep: DropSweep::Listing { cold, listing, removed } }
+                } else if unit == ListingUnit::Batch {
+                    work.file_ops += 1;
+                    MapStage::Dropped { at, sweep: DropSweep::Listing { cold, listing, removed } }
                 } else {
-                    drop(stream);
+                    drop(listing);
                     if removed > 0 {
                         work.barriers += 1;
                         fs.sync_dir(&cold)?;

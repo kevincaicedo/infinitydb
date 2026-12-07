@@ -41,7 +41,7 @@ use inf_foundation::{KeyHasher, LogicalAddr};
 use inf_log::blob::{parse_extent_file_name, parse_quarantined_file_name};
 use inf_log::ckpt::{IckBlobRefSection, IckLiveSetSection, IckRefSection};
 use inf_log::flush::{BootFlush, TierFileMeta, TierFlush, TierFlushConfig};
-use inf_log::fs::{BatchEnd, DirStream, NameBatch, OpenedDir, Removal, SegmentFs, remove_listed};
+use inf_log::fs::{ListingUnit, ListingWalk, OpenedDir, Removal, SegmentFs, remove_listed};
 use inf_log::manifest::{TierFileRange, TierNsManifest};
 use inf_log::tier::{
     SealReason, TIER_FOOTER_BYTES, TierIdentity, TierReseal, VerifiedTier, Verify,
@@ -239,9 +239,8 @@ enum MapStage<F: SegmentFs> {
     Handle { at: usize, reason: SealReason },
     /// The `cold/` listing, not opened yet.
     ListOpen,
-    /// The listing: the held stream, its batch and the next name in it;
-    /// `end` is how the batch's call ended.
-    Listing { stream: F::DirStream, batch: Box<NameBatch>, next: usize, end: BatchEnd },
+    /// The held listing, walked a unit at a time.
+    Listing { walk: ListingWalk<F::DirStream> },
     /// Every unit but the build has run.
     Mapped,
     /// A unit failed: the boot refuses, and the map is never stepped again.
@@ -418,17 +417,10 @@ impl<F: SegmentFs> NsTierMap<F> {
                 work.file_ops += 1;
                 Ok(match self.fs.open_listing(&self.cold_dir)? {
                     OpenedDir::Absent => MapStage::Mapped,
-                    OpenedDir::Open(stream) => MapStage::Listing {
-                        stream,
-                        batch: Box::new(NameBatch::new()),
-                        next: 0,
-                        end: BatchEnd::More,
-                    },
+                    OpenedDir::Open(stream) => MapStage::Listing { walk: ListingWalk::new(stream) },
                 })
             }
-            MapStage::Listing { stream, batch, next, end } => {
-                self.listing(tier, stream, batch, next, end, work)
-            }
+            MapStage::Listing { walk } => self.listing(tier, walk, work),
             MapStage::Mapped => Ok(MapStage::Mapped),
             MapStage::Refused => Err(io::Error::other("the tier map refused at an earlier unit")),
         }
@@ -468,25 +460,18 @@ impl<F: SegmentFs> NsTierMap<F> {
     fn listing(
         &mut self,
         tier: &TierNsManifest,
-        mut stream: F::DirStream,
-        mut batch: Box<NameBatch>,
-        next: usize,
-        end: BatchEnd,
+        mut walk: ListingWalk<F::DirStream>,
         work: &mut MapWork,
     ) -> io::Result<MapStage<F>> {
-        if let Some(name) = batch.name(next) {
-            work.ram_units += 1;
-            self.list_name(tier, name, work)?;
-            return Ok(MapStage::Listing { stream, batch, next: next + 1, end });
-        }
-        match end {
-            BatchEnd::More => {
-                work.file_ops += 1;
-                let end = stream.next_batch(&mut batch)?;
-                Ok(MapStage::Listing { stream, batch, next: 0, end })
+        match walk.step()? {
+            ListingUnit::Name(name) => {
+                work.ram_units += 1;
+                self.list_name(tier, name, work)?;
             }
-            BatchEnd::End => Ok(MapStage::Mapped),
+            ListingUnit::Batch => work.file_ops += 1,
+            ListingUnit::End => return Ok(MapStage::Mapped),
         }
+        Ok(MapStage::Listing { walk })
     }
 
     /// The probe unit of manifested file `at`: its header identity and its
