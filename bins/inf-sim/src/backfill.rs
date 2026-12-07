@@ -546,6 +546,9 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
                 // window; foreground mutations race the open walk here
                 // through the real plane bracket.
                 drive_until!(node, what, any_cell_machine_ready(&node, scenario.cells));
+                // A life that ends in a cut: only the read before it sees the
+                // plant's stopped removals, as the reboot builds every tree anew.
+                plant_removal_lowered(&node, scenario.cells, ns);
                 let mut writer = MiniClient::connect(&mut node, 0);
                 let _ = writer.call(
                     &mut node,
@@ -610,6 +613,8 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
         let scanned: u64 = (0..usize::from(scenario.cells))
             .map(|c| node.plane(c).keyspace().idx_backfill_info().docs_scanned_total)
             .sum();
+        let cut = format!("{what} (pre-cut)");
+        no_removal_degraded(&node, scenario.cells, &cut, &mut report.violations);
         observer.power_cut(&disk, clock.now(), scenario.seed ^ (0xC0DE_0500 + phase as u64));
         report.cuts.push(format!("{what}(scanned={scanned})"));
         trace.extend_from_slice(what.as_bytes());
@@ -642,7 +647,6 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
                 verify_cell_index(&node, cell, ns, spec, now, "final", &mut report);
             }
         }
-        plant_removal_lowered(&node, scenario.cells, ns);
         alias_leg(scenario, &mut node, &mut rng, &clock, &disk, ns, &mut report);
         census_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
         trim_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
@@ -915,8 +919,9 @@ fn no_attach_defects(node: &Node, cells: u16, context: &str, report: &mut Backfi
 }
 
 /// A holder's removal never stops on its meter outside a lowered start
-/// (ADR-0223 D15, I-M): every cell's `idx_meter_removal_degraded` stays 0,
-/// read at each life's check, before a reboot resets it, and at the end.
+/// (ADR-0223 D15, I-M): every cell's `idx_meter_removal_degraded` stays 0.
+/// A reboot builds a node with the counter at 0, so each life is read just
+/// before its power cut, after its reboot's recovery, and at the end.
 pub(crate) fn no_removal_degraded(node: &Node, cells: u16, context: &str, report: &mut Violations) {
     for cell in 0..usize::from(cells) {
         let degraded = node.plane(cell).keyspace().idx_counters_total().meter_removal_degraded;
@@ -932,7 +937,9 @@ pub(crate) fn no_removal_degraded(node: &Node, cells: u16, context: &str, report
 /// The premise plant `inf_canary_sim_removal_lowered`: every cell's store of
 /// `ns` takes a removal start of 0, as a store test lowers it, so the next
 /// rewrite or delete of an indexed document stops its holder's removal and
-/// [`no_removal_degraded`] must read it.
+/// [`no_removal_degraded`] must read it. Planted in a life that ends in a
+/// power cut, where no other check reads the life after the plant: the read
+/// before the cut is the one that can go red.
 pub(crate) fn plant_removal_lowered(node: &Node, cells: u16, ns: NsId) {
     if cfg!(inf_canary_sim_removal_lowered) {
         let lowered = MaintLimits { removal_entries_max: 0, ..MaintLimits::SHIPPED };

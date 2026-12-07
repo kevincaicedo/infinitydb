@@ -2354,8 +2354,10 @@ ordered_rows=(
   # A step that yields under a bounded entry is not the value's end. Planted, it is taken for it.
   "inf_canary_ser_yield_is_ok crate-test inf-doc lib the_bounded_mapping_agrees_with_the_frozen_walker_at_every_limit the bounded verdict differs"
   # A holder's removal stops on its meter only under a lowered start (ADR-0223 D15), and every
-  # cell's count of it reads 0 at each life's check. Planted (a premise plant), each cell's store
-  # takes a removal start of 0 before the last writes, and the final read must see the count.
+  # cell's count of it reads 0 before each power cut, after each recovery and at the end. Planted
+  # (a premise plant), each cell's store takes a removal start of 0 before the writes of a life
+  # that ends in a cut (m45-backfill's raced phase, m45-sidecar's last tail), which no other check
+  # reads before the reboot builds its trees anew: only the read before the cut can see the count.
   "inf_canary_sim_removal_lowered m45-backfill removal-degraded:"
   "inf_canary_sim_removal_lowered m45-sidecar removal-degraded:"
   # A slab admits below its capacity now (ADR-0171 A1). Planted, it admits at it: with a slot
