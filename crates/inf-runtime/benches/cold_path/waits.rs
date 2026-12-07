@@ -897,8 +897,7 @@ fn hook_rounds(order: Order, waits: Waits) -> (HookRounds, Rc<CapCensus>) {
         handles.push(slot.publish([0; 6]));
     }
     let fill = WaitEntry { lsn: 0, node: handles[0] };
-    let capacity = u32::try_from(count).expect("a round's waits fit a u32");
-    let mut array = FixedArray::builder(capacity, fill).expect("a heap's layout");
+    let mut array = FixedArray::builder(waits.node_cap(), fill).expect("a heap's layout");
     let entries = loop {
         match array.step() {
             ArrayBuilt::More(next) => array = next,

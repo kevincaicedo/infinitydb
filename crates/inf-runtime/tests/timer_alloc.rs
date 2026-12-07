@@ -214,7 +214,7 @@ struct Element([u64; 2]);
 /// allocation's bytes a step: a directory, then its chunks.
 #[test]
 fn an_array_builds_one_allocation_of_at_most_64_kib_a_step() {
-    let mut builder = FixedArray::builder(65_536, Element([7, 9])).expect("a layout that fits");
+    let mut builder = FixedArray::builder(BUILT, Element([7, 9])).expect("a layout that fits");
     let mut steps = 0u32;
     loop {
         let before = Counters::read();

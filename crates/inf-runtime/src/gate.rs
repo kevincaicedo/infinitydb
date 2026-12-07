@@ -1314,7 +1314,7 @@ impl WaitNodes {
     /// steps. Nothing is served.
     pub fn build(cap: Cap, census: &Rc<CapCensus>) -> Result<WaitPool, CapError> {
         let mut nodes = build_slab(NodeSlab::builder(cap, census)?)?;
-        let entries = match build_entries(&mut nodes, cap.entries_max()) {
+        let entries = match build_entries(&mut nodes, cap) {
             Ok(entries) => entries,
             Err(refused) => {
                 retire_slab(nodes);
@@ -1430,7 +1430,7 @@ const fn entry_steps_max(capacity: u32) -> u64 {
     2 * capacity as u64 + 1
 }
 
-/// The gate's entry array for a pool of `capacity` nodes, built by steps
+/// The gate's entry array for a pool of `cap`, built by steps
 /// after its slab, before the cell serves (ADR-0177 D5): the array is fixed
 /// at the pool's cap, in chunks of at most 64 KiB, and allocates nothing
 /// once built. Every element is filled with a handle the pool minted and
@@ -1443,12 +1443,12 @@ const fn entry_steps_max(capacity: u32) -> u64 {
 /// The array's `CapError`; a builder that asks for more steps than
 /// [`entry_steps_max`] has broken its own contract, and is refused as
 /// `Layout`. Nothing is served either way.
-fn build_entries(nodes: &mut NodeSlab, capacity: u32) -> Result<FixedArray<WaitEntry>, CapError> {
+fn build_entries(nodes: &mut NodeSlab, cap: Cap) -> Result<FixedArray<WaitEntry>, CapError> {
     let fill = WaitEntry { lsn: 0, node: unpublished_node(nodes)? };
     // A boot check: just minted, the fill names no node of the pool.
     debug_assert!(matches!(nodes.get(fill.node), Lookup::Stale), "the fill names no node");
-    let mut builder = FixedArray::builder(capacity, fill)?;
-    for _ in 0..entry_steps_max(capacity) {
+    let mut builder = FixedArray::builder(cap, fill)?;
+    for _ in 0..entry_steps_max(cap.entries_max()) {
         builder = match builder.step() {
             ArrayBuilt::More(next) => next,
             ArrayBuilt::Done(entries) => return Ok(entries),

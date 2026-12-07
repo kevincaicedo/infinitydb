@@ -296,9 +296,8 @@ impl TimerSet {
     /// prefix retires by steps. A shape no allocation holds is `Layout`,
     /// refused before the census registers the row.
     pub fn build(owners: Cap, census: &Rc<CapCensus>) -> Result<TimerSet, CapError> {
-        let positions = owners.entries_max();
-        let heap = build_array(FixedArray::builder(positions, VACANT_ENTRY)?)?;
-        let handles = build_array(FixedArray::builder(positions, None)?)?;
+        let heap = build_array(FixedArray::builder(owners, VACANT_ENTRY)?)?;
+        let handles = build_array(FixedArray::builder(owners, None)?)?;
         let mut builder = CappedSlab::<OwnerSlot, u64, Retire>::builder(owners, census)?;
         // One chunk or directory allocated a step: at most the slab's chunks and directories
         // steps.

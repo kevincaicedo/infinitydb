@@ -11,15 +11,15 @@
 //! two directory levels of the same bound, built one allocation per step, a
 //! directory before its children. An array holds exactly its capacity, so
 //! the heap never grows and a push past it is refused. The array is no
-//! capped container of its own: it is built beside its owner's slab at the
-//! slab's cap, and an element exists only with the occupant it is parallel
-//! to, so it has no cap, crossing or census row.
+//! capped container of its own: its builder takes its owner's cap, the one
+//! the owner's slab is built at, and an element exists only with the
+//! occupant it is parallel to, so it has no crossing or census row.
 //!
 //! Safe Rust; every index is checked by the slice it reaches.
 
 use core::mem::size_of;
 
-use inf_foundation::bounded::CapError;
+use inf_foundation::bounded::{Cap, CapError};
 use inf_foundation::limits::MAP_BACKING_ALLOCATION_BYTES_MAX;
 
 /// An entry of an [`IndexedHeap`]: a copy, ordered by its key.
@@ -59,7 +59,7 @@ enum Root<E> {
 
 /// A fixed array of `capacity` elements, each set to a fill value when its
 /// chunk is built. Built by steps ([`FixedArrayBuilder`]); once built it
-/// allocates nothing. Its capacity is a `u32`, an owner's slot count.
+/// allocates nothing. Its capacity is its owner's cap's entries.
 pub struct FixedArray<E> {
     root: Root<E>,
     capacity: u32,
@@ -90,11 +90,13 @@ const fn chunk_elements<E>() -> usize {
 }
 
 impl<E: Copy> FixedArray<E> {
-    /// A builder of an array of `capacity` elements, each `fill`; nothing is
+    /// A builder of an array parallel to the slab its owner builds at
+    /// `owner`, one element a slot of that cap, each `fill`; nothing is
     /// allocated until its first step. A zero-sized element, one wider than
     /// one allocation, or a capacity past two directory levels is `Layout`,
     /// with nothing allocated.
-    pub fn builder(capacity: u32, fill: E) -> Result<FixedArrayBuilder<E>, CapError> {
+    pub fn builder(owner: Cap, fill: E) -> Result<FixedArrayBuilder<E>, CapError> {
+        let capacity = owner.entries_max();
         let fits = size_of::<E>() > 0 && size_of::<E>() <= MAP_BACKING_ALLOCATION_BYTES_MAX;
         if !fits || levels::<E>(capacity).is_none() {
             return Err(CapError::Layout);
@@ -405,11 +407,20 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+    use inf_foundation::bounded::CapFill;
     use inf_foundation::rng::{Entropy, SplitMix64};
+
+    /// The tests' ceiling, under which each derives its owner's cap.
+    const CEILING: Cap = Cap::entries::<{ u32::MAX }>("heap-test", CapFill::Serving);
+
+    /// An owner's cap of `capacity` entries.
+    fn cap(capacity: u32) -> Cap {
+        Cap::derived(&CEILING, capacity).expect("a nonzero capacity")
+    }
 
     /// Builds an array by steps; the steps it took.
     fn built<E: Copy>(capacity: u32, fill: E) -> (FixedArray<E>, u32) {
-        let mut builder = FixedArray::builder(capacity, fill).expect("a layout that fits");
+        let mut builder = FixedArray::builder(cap(capacity), fill).expect("a layout that fits");
         let mut steps = 0;
         loop {
             steps += 1;
@@ -469,13 +480,14 @@ mod tests {
 
     #[test]
     fn a_shape_no_allocation_holds_is_refused_before_allocating() {
-        assert!(matches!(FixedArray::builder(1, [0u8; 65_537]), Err(CapError::Layout)));
-        assert!(matches!(FixedArray::builder(1, ()), Err(CapError::Layout)));
+        assert!(matches!(FixedArray::builder(cap(1), [0u8; 65_537]), Err(CapError::Layout)));
+        assert!(matches!(FixedArray::builder(cap(1), ()), Err(CapError::Layout)));
         // Chunks of one element: past 4,096 directories of 4,096 chunks the
         // top directory passes one allocation.
-        assert!(matches!(FixedArray::builder(4096 * 2731, [0u8; 65_536]), Err(CapError::Layout)));
-        assert!(FixedArray::builder(4096 * 2730, [0u8; 65_536]).is_ok());
-        assert!(FixedArray::builder(u32::MAX, Entry { key: 0, tag: 0 }).is_ok());
+        let past = FixedArray::builder(cap(4096 * 2731), [0u8; 65_536]);
+        assert!(matches!(past, Err(CapError::Layout)));
+        assert!(FixedArray::builder(cap(4096 * 2730), [0u8; 65_536]).is_ok());
+        assert!(FixedArray::builder(CEILING, Entry { key: 0, tag: 0 }).is_ok());
     }
 
     /// A heap of `capacity` with a reverse index the hook keeps, checked
