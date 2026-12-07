@@ -410,8 +410,13 @@ fn case(seed: u64, rig: &Rig, writes: &[&CommandMeta], engaged: &mut [Engaged]) 
 #[test]
 #[allow(clippy::disallowed_methods, reason = "test-only: the case count is an environment knob")]
 fn a_pruned_index_equals_a_rebuild_over_the_planes_verbs() {
+    // The knob sets more cases, never fewer: the engagement floors below are
+    // calibrated at the default, and a shorter run can read VACUOUS.
     let cases = std::env::var("INF_PREMISE_CASES").map_or(CASES, |count| {
-        count.parse().unwrap_or_else(|_| panic!("INF_PREMISE_CASES is a count, not {count:?}"))
+        let cases: u64 =
+            count.parse().unwrap_or_else(|_| panic!("INF_PREMISE_CASES is a count, not {count:?}"));
+        assert!(cases >= CASES, "INF_PREMISE_CASES={cases} is below the default {CASES}");
+        cases
     });
     let rig = Rig::new(1);
     let writes = writes();

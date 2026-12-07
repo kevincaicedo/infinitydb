@@ -1949,12 +1949,17 @@ fn run_verb(ks: &mut Keyspace, path: &str, verb: &Verb) -> bool {
 }
 
 /// The premise property's cases: 8,192 unless `INF_PREMISE_CASES` sets more
-/// (400,000 for the prune's evidence, the nightly 10⁶). The runner draws each
+/// (400,000 for the prune's evidence, the nightly 10⁶); fewer is refused, as
+/// its engagement floor is calibrated at the default. The runner draws each
 /// case in turn from one fixed ChaCha stream, so a longer run is the default's
 /// cases and then more.
 fn premise_cases() -> u32 {
-    std::env::var("INF_PREMISE_CASES").map_or(8192, |count| {
-        count.parse().unwrap_or_else(|_| panic!("INF_PREMISE_CASES is a count, not {count:?}"))
+    const CASES: u32 = 8192;
+    std::env::var("INF_PREMISE_CASES").map_or(CASES, |count| {
+        let cases: u32 =
+            count.parse().unwrap_or_else(|_| panic!("INF_PREMISE_CASES is a count, not {count:?}"));
+        assert!(cases >= CASES, "INF_PREMISE_CASES={cases} is below the default {CASES}");
+        cases
     })
 }
 
