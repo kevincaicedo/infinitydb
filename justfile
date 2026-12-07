@@ -247,16 +247,26 @@ doc-sweep seeds="10000" base="0xD0C24000":
 # The static prune's premise over many generated writes (ADR-0223 D6): the
 # store's property and the plane's twin, each in release over `cases` cases
 # (the prune's evidence runs 400,000, the nightly 10⁶). Each draws its cases
-# from one fixed stream, so a run is the default's cases and then more; under
-# a property's default (8,192 and 50,000) its engagement floors can read
-# VACUOUS. Usage:
+# from one fixed stream, so a run is the default's cases and then more; a
+# count under a property's default (8,192 and 50,000) is refused. A run that
+# prints no `premise:` line ran no property (an `--exact` filter on a renamed
+# or cfg'd-out test passes with 0 tests): the recipe fails. Usage:
 #   just premise-sweep [cases]
 premise-sweep cases="400000":
-    INF_PREMISE_CASES={{cases}} cargo test --release -p inf-store --test index_maint_meter -- \
-        --exact a_pruned_index_equals_a_rebuild_over_generated_writes --nocapture
-    INF_PREMISE_CASES={{cases}} cargo test --release -p inf-server --lib -- --exact \
-        plane::shared::write_class_tests::a_pruned_index_equals_a_rebuild_over_the_planes_verbs \
-        --nocapture
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sweep() {
+        local out
+        out=$(INF_PREMISE_CASES={{cases}} cargo test --release "$@" --nocapture 2>&1 | tee /dev/stderr)
+        grep -q '^premise: ' <<<"$out" || {
+            echo "premise-sweep: no premise line, no property ran: cargo test $*" >&2
+            exit 1
+        }
+    }
+    sweep -p inf-store --test index_maint_meter -- \
+        --exact a_pruned_index_equals_a_rebuild_over_generated_writes
+    sweep -p inf-server --lib -- --exact \
+        plane::shared::write_class_tests::a_pruned_index_equals_a_rebuild_over_the_planes_verbs
 
 # Competitive benchmark: drive memtier against redis + infinitydb (Phase-1 MVP),
 # render a markdown report under .artifacts/compare/. Pass extra flags through,
