@@ -2067,10 +2067,13 @@ fn named_in_hand(entry: &NamedStore) -> bool {
 /// under the others. A run spent with none left stopped nothing early
 /// (ADR-0223 D15).
 fn holds_victim(store: &CellStore) -> bool {
-    match store.eviction_policy() {
-        EvictionPolicy::NoEviction => false,
-        policy if policy.volatile_only() => store.stats().ttl_live > 0,
-        _ => !store.is_empty(),
+    let policy = store.eviction_policy();
+    if policy == EvictionPolicy::NoEviction {
+        false
+    } else if policy.volatile_only() {
+        store.stats().ttl_live > 0
+    } else {
+        !store.is_empty()
     }
 }
 
