@@ -2,13 +2,21 @@
 //! The falsifier benches' combiner (`benches/index_sweep/claim.rs`): a claim
 //! is the candidate's A/A, then base and candidate alternated, three each,
 //! every run on the first run's counts and CPUs. Any other set of runs is
-//! refused, so no verdict is printed over it.
+//! refused, so no verdict is printed over it. The seeded reading's every
+//! clause goes red on its plant: a link out of its plain link's order or code,
+//! offsets that do not move, a seed that is the plain link, an unrotated
+//! order, a planted leg that does not reject, a count past B, a judged call
+//! past its line, a turbo read, a count A/A past its bound, a sizing run where
+//! no step reaches its shift.
 
 #[allow(dead_code, reason = "the readers the benches call and these tests do not")]
 #[path = "../benches/index_sweep/claim.rs"]
 mod claim;
 
-use claim::{Claim, Run, aa};
+use claim::{
+    Claim, Count, Link, RowLines, Run, SEEDS, SeededRow, aa, claim_order, count, in_order, judge,
+    link, parse_dump, placement, shift, size, sizing_order, words,
+};
 
 const ROW: &str = "admit_common";
 const SAME: [&str; 3] = ["ops", "fill", "cpus"];
@@ -87,4 +95,253 @@ fn an_aa_reads_its_share_of_the_mean() {
     assert!((pair.share - 6.1 / 103.05).abs() < 1e-12);
     assert!(!pair.steady);
     assert!(aa(100.0, 104.0, 0.05).steady);
+}
+
+/// The shift's lower bound is the 84th smallest of the 256 differences: at
+/// a constant shift of 10 every difference is 10; with the candidate's
+/// figures spread by seed, the bound sits below the estimate.
+#[test]
+fn the_shift_reads_the_84th_difference() {
+    let base: Vec<f64> = (0..SEEDS).map(|n| 100.0 + n as f64).collect();
+    let even: Vec<f64> = base.iter().map(|b| b + 10.0).collect();
+    let at = shift(&even, &base);
+    assert!((at.estimate - 10.0).abs() < 1e-9 && at.lower < 10.0, "{} {}", at.estimate, at.lower);
+    // Differences c − b over c, b in 0..16 shifted by 10: the 84th smallest.
+    let mut all: Vec<f64> =
+        (0..16).flat_map(|c| (0..16).map(move |b| f64::from(c - b) + 10.0)).collect();
+    all.sort_by(f64::total_cmp);
+    assert_eq!(at.lower, all[83]);
+}
+
+/// The claim's 50 runs: the A/A, then each seed's three legs rotated by
+/// one; the same legs unrotated are refused.
+#[test]
+fn a_claim_runs_rotated_and_an_unrotated_order_is_refused() {
+    let order = claim_order();
+    assert_eq!(order.len(), 50);
+    assert_eq!(
+        &order[..5],
+        &[("candidate", 1), ("candidate", 1), ("base", 1), ("candidate", 1), ("plant", 1)]
+    );
+    assert_eq!(&order[5..8], &[("candidate", 2), ("plant", 2), ("base", 2)]);
+    let runs: Vec<(String, usize)> =
+        order.iter().map(|(leg, seed)| (leg.to_string(), *seed)).collect();
+    assert!(in_order(&runs, &order).is_ok());
+    let mut unrotated = runs[..2].to_vec();
+    for seed in 1..=SEEDS {
+        unrotated.extend(["base", "candidate", "plant"].map(|leg| (leg.to_string(), seed)));
+    }
+    let why = in_order(&unrotated, &order).expect_err("an unrotated order is refused");
+    assert!(why.contains("run 5 is base seed 2"), "{why}");
+    assert_eq!(sizing_order()[..7], ["off", "0", "4", "8", "16", "24", "0"]);
+}
+
+/// A link's `nm` listing (`address size kind name`), its symbols `names`
+/// with `sizes`, each placed after the last with `pad` bytes between.
+fn listing(names: &[&str], sizes: &[u64], pad: u64) -> String {
+    let mut address = 0x1000;
+    let mut out = String::new();
+    for (name, size) in names.iter().zip(sizes) {
+        out.push_str(&format!("{address:016x} {size:016x} t {name}\n"));
+        address += size + pad;
+    }
+    out
+}
+
+/// A plain link and 16 seeds: 20 hot symbols in 20 of 30, each seed's
+/// padding another.
+fn links() -> (Link, Vec<Link>) {
+    let names: Vec<String> = (0..30).map(|n| format!("f{n}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let sizes: Vec<u64> = (0..30).map(|n| 100 + 7 * n).collect();
+    let hot: Vec<&str> = names[5..25].to_vec();
+    let at = |pad| link(&listing(&names, &sizes, pad), &hot).expect("one address each");
+    (at(0), (1..=SEEDS as u64).map(|seed| at(seed * 3)).collect())
+}
+
+/// Seeds that hold the plain link's order and code and move every hot
+/// symbol are live; a changed order, a changed size, offsets that do not
+/// move, and a seed that is the plain link are each `VACUOUS`.
+#[test]
+fn placement_is_vacuous_on_each_plant() {
+    let (plain, seeds) = links();
+    assert_eq!(placement(&plain, &seeds), Ok(()));
+    let names = ["a", "b", "c"];
+    let base = link(&listing(&names, &[8, 8, 8], 0), &[]).expect("a link");
+    let reordered = link(&listing(&["b", "a", "c"], &[8, 8, 8], 0), &[]).expect("a link");
+    let resized = link(&listing(&names, &[8, 9, 8], 0), &[]).expect("a link");
+    assert_ne!(base.order, reordered.order);
+    assert_eq!(base.code, reordered.code);
+    assert_ne!(base.code, resized.code);
+    let mut changed = seeds.clone();
+    changed[3].order ^= 1;
+    assert!(placement(&plain, &changed).expect_err("order").contains("text order"));
+    let mut changed = seeds.clone();
+    changed[7].code ^= 1;
+    assert!(placement(&plain, &changed).expect_err("size").contains("code"));
+    let mut stale = seeds.clone();
+    stale[9] = plain.clone();
+    assert!(placement(&plain, &stale).expect_err("stale").contains("16 distinct vectors"));
+    let still: Vec<Link> = seeds
+        .iter()
+        .map(|seed| {
+            let mut seed = seed.clone();
+            seed.addresses[0] = plain.addresses[0] + 4096 * (seed.addresses[1] % 7 + 1);
+            seed
+        })
+        .collect();
+    assert!(placement(&plain, &still).expect_err("repeated").contains("hot symbol 0"));
+    let doubled = listing(&["a", "a"], &[8, 8], 0);
+    assert!(link(&doubled, &["a"]).is_err(), "a name of two addresses is no hot symbol");
+}
+
+/// A callgrind dump of `ir` instructions in `file` and `calls` calls to
+/// `callee` (whose own cost line follows the call and is not counted).
+fn dump(ir: u64, file: &str, callee: &str, calls: u64) -> String {
+    format!(
+        "events: Ir\nfl=(1) {file}\nfn=(1) f\n10 {ir}\ncfl=(2) malloc.c\ncfn=(2) {callee}\n\
+         calls={calls} 0\n11 999999\nfl=(2)\nfn=(2)\n1 {}\n",
+        calls * 3
+    )
+}
+
+/// A row's count: `instructions` and `calls` to `malloc` a command, as
+/// read from two dumps 1,000 commands apart.
+fn count_of(instructions: f64, calls: f64) -> Count {
+    let ir = |n: f64| (n * 1_000.0) as u64;
+    let small = parse_dump(&dump(0, "/x/crates/inf-server/src/plane/shared.rs", "malloc", 0));
+    let large = parse_dump(&dump(
+        ir(instructions),
+        "/x/crates/inf-server/src/plane/shared.rs",
+        "malloc",
+        ir(calls),
+    ));
+    count(&small, &large, 1_000.0)
+}
+
+const LINES: RowLines = RowLines {
+    budget: 19.0,
+    count_resolution: 0.5,
+    count_aa_max: 0.25,
+    calls_over: 0.01,
+    time_over: 0.02,
+    time_aa_max: 0.02,
+};
+
+/// One row's readings: the base at 100 ns a seed, the candidate `cost`
+/// slower, the plant 20 ns past the candidate.
+struct Row {
+    figures: [Vec<f64>; 3],
+    counts: [Count; 4],
+    aa: [f64; 2],
+    turbo_off: bool,
+    plant_calls: f64,
+}
+
+fn row(cost: f64, counted: f64) -> Row {
+    let base: Vec<f64> = (0..SEEDS).map(|n| 100.0 + (n % 4) as f64).collect();
+    let candidate: Vec<f64> = base.iter().map(|b| b + cost).collect();
+    let plant: Vec<f64> = candidate.iter().map(|c| c + 20.0).collect();
+    Row {
+        figures: [base, candidate, plant],
+        counts: [
+            count_of(100.0, 1.0),
+            count_of(100.0 + counted, 1.0),
+            count_of(100.0 + counted, 1.0),
+            count_of(150.0, 1.0),
+        ],
+        aa: [101.0, 101.5],
+        turbo_off: true,
+        plant_calls: 1.0,
+    }
+}
+
+fn judged(row: &Row) -> claim::Judged {
+    let [base, candidate, again, plant] = &row.counts;
+    let seeded = SeededRow {
+        figures: [&row.figures[0], &row.figures[1], &row.figures[2]],
+        aa: row.aa,
+        turbo_off: row.turbo_off,
+        live: Ok(()),
+        counts: [base, candidate, again, plant],
+        plant_calls: row.plant_calls,
+    };
+    judge(&seeded, &LINES)
+}
+
+fn word(row: &Row) -> &'static str {
+    words(&[judged(row)])[0]
+}
+
+/// The count's own clauses: B passes, B + 1 rejects, a judged call 0.02 a
+/// command over the base rejects; its A/A at 0.3 and a turbo read of 0 are
+/// `VOID`; the time past δ at its bound rejects.
+#[test]
+fn each_judged_clause_reads_its_word() {
+    assert_eq!(word(&row(0.0, 19.0)), "PASS");
+    assert_eq!(word(&row(0.0, 20.0)), "REJECT");
+    let mut calls = row(0.0, 19.0);
+    calls.counts[1] = count_of(119.0, 1.02);
+    assert_eq!(word(&calls), "REJECT");
+    assert!(judged(&calls).reject[0].contains("calls to malloc"), "{:?}", judged(&calls).reject);
+    let mut count_aa = row(0.0, 19.0);
+    count_aa.counts[2] = count_of(119.3, 1.0);
+    assert_eq!(word(&count_aa), "VOID");
+    let mut turbo = row(0.0, 19.0);
+    turbo.turbo_off = false;
+    assert_eq!(word(&turbo), "VOID");
+    assert_eq!(word(&row(5.0, 19.0)), "REJECT", "5 ns past a δ of 2 ns");
+    let mut unplanted = row(0.0, 19.0);
+    unplanted.plant_calls = 0.0;
+    assert_eq!(word(&unplanted), "VACUOUS");
+}
+
+/// A planted leg that does not reject, by time against the candidate or by
+/// count against the base, on any row, makes every row `VOID`.
+#[test]
+fn a_plant_that_does_not_trip_voids_the_claim() {
+    let live = row(0.0, 19.0);
+    let mut quiet = row(0.0, 19.0);
+    quiet.figures[2] = quiet.figures[1].clone();
+    assert_eq!(words(&[judged(&live), judged(&quiet)]), ["VOID", "VOID"]);
+    let mut uncounted = row(0.0, 19.0);
+    uncounted.counts[3] = count_of(119.0, 1.0);
+    assert_eq!(words(&[judged(&live), judged(&uncounted)]), ["VOID", "VOID"]);
+    assert_eq!(words(&[judged(&live), judged(&live)]), ["PASS", "PASS"]);
+}
+
+/// Sizing: the least step whose shift reaches 2.5δ on both rows; none is
+/// `VOID`.
+#[test]
+fn sizing_takes_the_least_step_that_reaches_and_voids_when_none_does() {
+    let off = [400.0, 380.0];
+    let steps =
+        vec![("0", vec![415.0, 400.0]), ("4", vec![421.0, 398.0]), ("8", vec![425.0, 400.0])];
+    assert_eq!(size(&off, &steps, 0.02), Some("8"));
+    let short = vec![("0", vec![405.0, 385.0]), ("24", vec![419.0, 418.0])];
+    assert_eq!(size(&off, &short, 0.02), None);
+}
+
+/// The take-out and the judged calls: `malloc.c`'s instructions are out of
+/// the count; an allocator entry and a `mem*` variant are judged, an
+/// allocator internal and a Rust function are not.
+#[test]
+fn the_count_takes_out_by_file_and_judges_entry_calls() {
+    let counted = count_of(10.0, 1.0);
+    assert!((counted.instructions - 10.0).abs() < 1e-9, "{}", counted.instructions);
+    assert!((counted.taken_out - 3.0).abs() < 1e-9, "{}", counted.taken_out);
+    for entry in [
+        "malloc",
+        "free",
+        "posix_memalign",
+        "__memcpy_avx_unaligned_erms",
+        "memcpy@@GLIBC_2.14",
+        "bcmp",
+        "__strlen_avx2",
+    ] {
+        assert!(claim::judged_entry(entry), "{entry}");
+    }
+    for other in ["_int_malloc", "__libc_malloc2", "core::mem::swap", "strchr"] {
+        assert!(!claim::judged_entry(other), "{other}");
+    }
 }
