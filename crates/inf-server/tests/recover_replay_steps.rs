@@ -52,7 +52,11 @@ fn step_cfg() -> DurableConfig {
 /// `fresh_keyspace` plus a materialized tiered namespace at the smallest
 /// window (no MANIFEST — the first-crash shape).
 fn tiered_keyspace() -> Keyspace {
-    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    tiered_keyspace_on(&inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0)
+}
+
+/// [`tiered_keyspace`], its table registered on `census`.
+fn tiered_keyspace_on(census: &std::rc::Rc<inf_foundation::bounded::CapCensus>) -> Keyspace {
     let mut ks = fresh_keyspace();
     ks.ns_create(
         NsSpec {
@@ -64,7 +68,7 @@ fn tiered_keyspace() -> Keyspace {
             maxmemory: None,
             tier: Some(TierSpec::for_budget(MEM_BUDGET)),
         },
-        &census,
+        census,
     )
     .expect("tiered ns");
     ks
@@ -1778,6 +1782,38 @@ fn a_marker_and_its_mutation_split_by_a_yield_recover_the_unparked_boot() {
         assert_model(&state.served, &model, &format!("MARKER SPLIT at {budget}"));
         assert_same(&state, &control, budget);
     }
+}
+
+/// A recovered table registers on its host's census, the one its keyspace
+/// was seeded on (ADR-0163 D2): the hostile unit's boot seals tier files,
+/// so that census's seal-marks row reads a high water the seeded table
+/// alone never reached. Red where recovery registers the tables it builds
+/// on a census of its own: the host's row keeps the seeded table's zero.
+#[test]
+fn a_recovered_table_registers_on_the_census_its_keyspace_was_seeded_on() {
+    let fs = CountingFs::new();
+    let cfg = step_cfg();
+    let (_model, _frame_len) = write_hostile_unit(&fs, &cfg, 2, 1 << 20);
+    let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+    let mut ks = tiered_keyspace_on(&census);
+    let seal_marks = || {
+        let row = census.row(inf_store::limits::SEAL_MARKS.name());
+        row.expect("the seeded table's seal-marks row").high_water
+    };
+    assert_eq!(seal_marks(), 0, "the seeded table holds no seal mark");
+    let mut recovery =
+        Recovery::unpinned(fs.clone(), CELL, &cfg, anchor(), now(), std::rc::Rc::clone(&census));
+    // Bound: an unbudgeted boot runs a step per phase.
+    for step in 0u64.. {
+        assert!(step < 1000, "no progress at an unbudgeted boot");
+        if recovery.step(&mut ks, u64::MAX).expect("the unit boots") == RecoveryProgress::Complete {
+            break;
+        }
+    }
+    let (_rotor, stats, _seed) = recovery.finish();
+    let sealed = stats.tier_replay.counters.files_sealed;
+    assert!(sealed > 0, "VACUOUS: the boot sealed no tier file ({stats:?})");
+    assert!(seal_marks() >= 1, "the recovered table's seal marks are not on the host's census");
 }
 
 /// Budget independence's comparison, naming the first field that differs.
