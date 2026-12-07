@@ -1,6 +1,7 @@
 //! Namespace DDL and checkpoint programs: `INF.NS CREATE/DROP/SET`, the
 //! catalog fan to every cell (`CREATE` and `DROP` persist before they
-//! fan, ADR-0103 and ADR-0186 D1; `SET` fans first, ADR-0015 D3),
+//! fan, and every cell applies one only after the writer's answer,
+//! ADR-0103 and ADR-0189 D5; `SET` fans first, ADR-0015 D3),
 //! rollback, and the apply-send path with its credit wait. Each DDL reads
 //! the catalog writer's answer through its own token and owes the writer
 //! a notice once its fan is done (ADR-0189 D2, D5).
