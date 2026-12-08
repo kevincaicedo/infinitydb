@@ -1549,6 +1549,7 @@ mod tests {
         // the cell's fold.
         for name in [
             "idx_meter_refused",
+            "idx_prospect_refused",
             "idx_meter_removal_degraded",
             "idx_prune_counted",
             "idx_kept_struck",

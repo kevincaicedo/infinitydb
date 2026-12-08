@@ -956,6 +956,8 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         // lowered its start), counts a pruned index walked, and kept bits a
         // walk's end took from the indexes it struck.
         push(text, &format!("idx_meter_refused:{}", idx.meter_refused));
+        // Every admit the live lane refused, the two above its parts by cause.
+        push(text, &format!("idx_prospect_refused:{}", idx.prospect_refused));
         push(text, &format!("idx_meter_removal_degraded:{}", idx.meter_removal_degraded));
         push(text, &format!("idx_prune_counted:{}", idx.prune_counted));
         push(text, &format!("idx_kept_struck:{}", idx.kept_struck));

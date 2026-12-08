@@ -1754,6 +1754,10 @@ impl CellIndexes {
             self.reset_slot(source);
         }
         self.debug_assert_left_out();
+        // Every admit's refusal leaves here, counted on the live lane alone
+        // (ADR-0227 D8, D19). The plant: the replay's arm counts instead.
+        let planted = cfg!(inf_canary_prospect_refused_on_replay);
+        self.store_counters.prospect_refused += u64::from((lane == AdmitLane::Live) != planted);
         match lane {
             AdmitLane::Live => Err(refusal),
             AdmitLane::Replay => {

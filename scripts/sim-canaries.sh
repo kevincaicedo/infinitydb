@@ -2170,6 +2170,9 @@ ordered_rows=(
   # Planted, it sends none, and a waiting worker sleeps with the message
   # queued.
   "inf_canary_post_rings_no_wake loom inf-foundation loom_the_worker_never_waits_with_a_job_published_or_a_message_queued LOST_WAKE:"
+  # Every admit's refusal is counted once on the live lane, none in a replay (ADR-0227 D8, D19).
+  # Planted, the add sits on the replay's arm: the live refusals read 0, the replay's 1.
+  "inf_canary_prospect_refused_on_replay crate-test inf-store test:index_prospect every_admit_refusal_is_counted_once unequal to the refused admits"
   # A document write's post-image is evaluated at its admit, and over a cap it is refused there
   # (ADR-0223 D5, I10). Planted, `prospect` stages nothing, the post-image is left to the
   # commit-half, and the write is admitted.
