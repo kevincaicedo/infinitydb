@@ -565,7 +565,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     let mut ledger_wedge = scenario.ledger_wedge.map(ledger_wedge::LedgerWedge::new);
     let cut_step = if ledger_wedge.is_some() { u64::MAX } else { cut_step };
     // The stop-tick shape requests its stop on its own reading
-    // (`StopTick::stop_due`), never at the seeded cut.
+    // (`StopTick::stop_requested`), never at the seeded cut.
     let mut stop_tick = scenario.stop_tick.then(|| stop_tick::StopTick::new(scenario, &mut rng));
     let cut_step = if stop_tick.is_some() { u64::MAX } else { cut_step };
     // M3-S23: two seeded mid-run equivalence instants. Each quiesces
@@ -623,7 +623,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         }
         if let Some(arm) = &stop_tick {
             let below_quota = writers.iter().any(|w| w.sent < w.quota);
-            if arm.stop_due(step, below_quota, &node, usize::from(scenario.cells)) {
+            if arm.stop_requested(step, below_quota, &node, usize::from(scenario.cells)) {
                 break;
             }
         }

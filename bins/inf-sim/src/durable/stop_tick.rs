@@ -84,7 +84,7 @@ pub(crate) struct StopTick {
     /// The first step at which the stop may be requested.
     request_from: u64,
     armed: Option<Armed>,
-    held_max: usize,
+    held_syncs_max: usize,
     /// When the driver first held a log fdatasync after the arming.
     engaged_at: Option<Nanos>,
     /// Injected time from the arming to the lift.
@@ -94,13 +94,17 @@ pub(crate) struct StopTick {
 /// What the arm read, for the run's report line.
 #[derive(Clone, Debug)]
 pub struct StopTickReport {
+    /// The first step at which the stop may be requested.
     pub request_from: u64,
+    /// The step the arm engaged at: the stop's `finish_stop`, if reached.
     pub armed_at: Option<u64>,
     /// The cells whose log was dirty at the arming.
     pub dirty_at_arming: Vec<usize>,
     /// Each cell's covered ticks since the arming (0 for a clean cell).
     pub covered_since: Vec<u64>,
-    pub held_max: usize,
+    /// The most log fdatasyncs the driver held at once while armed.
+    pub held_syncs_max: usize,
+    /// Injected milliseconds from the arming to the hold's lift.
     pub lifted_after_ms: Option<u64>,
 }
 
@@ -109,12 +113,24 @@ impl StopTick {
     /// `[200, 200 + ops_per_writer)`.
     pub(crate) fn new(scenario: &DurableScenario, rng: &mut SplitMix64) -> StopTick {
         let request_from = 200 + rng.next_below(scenario.ops_per_writer.max(1));
-        StopTick { request_from, armed: None, held_max: 0, engaged_at: None, lifted_after: None }
+        StopTick {
+            request_from,
+            armed: None,
+            held_syncs_max: 0,
+            engaged_at: None,
+            lifted_after: None,
+        }
     }
 
     /// Whether the stop is requested at `step`, given whether a writer is
     /// still below its quota.
-    pub(crate) fn stop_due(&self, step: u64, below_quota: bool, node: &Node, cells: usize) -> bool {
+    pub(crate) fn stop_requested(
+        &self,
+        step: u64,
+        below_quota: bool,
+        node: &Node,
+        cells: usize,
+    ) -> bool {
         if step < self.request_from {
             return false;
         }
@@ -152,7 +168,7 @@ impl StopTick {
             return;
         }
         let held: usize = (0..cells).map(|cell| node.cells[cell].0.driver().held_syncs()).sum();
-        self.held_max = self.held_max.max(held);
+        self.held_syncs_max = self.held_syncs_max.max(held);
         if held > 0 && self.engaged_at.is_none() {
             self.engaged_at = Some(now);
         }
@@ -194,7 +210,7 @@ impl StopTick {
                 (0..cells).filter(|&cell| armed.covered_at[cell].is_some()).collect()
             }),
             covered_since: self.covered_since(node, cells),
-            held_max: self.held_max,
+            held_syncs_max: self.held_syncs_max,
             lifted_after_ms: self.lifted_after.map(|after| after.as_millis()),
         }
     }
@@ -205,7 +221,7 @@ impl StopTick {
         report.stop_tick = Some(read.clone());
         let vacuous = if read.armed_at.is_none() {
             Some("stop-tick-unheld — the stop never reached finish_stop".to_owned())
-        } else if read.held_max == 0 {
+        } else if read.held_syncs_max == 0 {
             Some("stop-tick-unheld — the driver held no log fdatasync while armed".to_owned())
         } else if read.dirty_at_arming.is_empty() {
             Some("stop-tick-uncovered — no cell's log was dirty at the arming".to_owned())
@@ -234,7 +250,7 @@ impl StopTickReport {
             self.armed_at,
             self.dirty_at_arming,
             self.covered_since,
-            self.held_max,
+            self.held_syncs_max,
             self.lifted_after_ms
         )
     }
