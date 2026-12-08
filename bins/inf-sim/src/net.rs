@@ -738,8 +738,10 @@ impl SimDriver {
     }
 
     /// Whether the last `submit_and_reap` carried a write or a sync on a
-    /// file `named` accepts, from the loop's own ops; a held sync it
-    /// released was in flight already and is not counted.
+    /// file `named` accepts, from the loop's own ops; a held barrier it
+    /// released (a standalone fdatasync, a write with its linked fdatasync
+    /// or a write-through write, [`HeldBarriers`]) was in flight already and
+    /// is not counted.
     pub fn submitted_named(&self, named: fn(&std::path::Path) -> bool) -> bool {
         let Some(disk) = self.disk.as_ref() else { return false };
         self.submitted_io.iter().any(|&fd| disk.fd_named(fd, named))
