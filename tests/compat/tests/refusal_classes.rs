@@ -73,3 +73,18 @@ fn the_matrix_quotes_the_rendered_refusal_bytes() {
         quotes(name, Refusal::IdentityExhausted(Domain::Checkpoint));
     }
 }
+
+/// The `INF.NS` row's tiered namespace limit is the limits table's value:
+/// the boot's refusal of more live tiered definitions and the node's
+/// lifetimes both quote it, so a moved limit turns this red, not the row
+/// stale.
+#[test]
+fn the_matrix_quotes_the_tiered_lifetime_limit() {
+    let row = compat::matrixgen::DECLARED.iter().find(|d| d.name == "INF.NS").expect("a row");
+    let max = inf_foundation::limits::TIERED_NAMESPACE_LIFETIMES_PER_NODE_MAX;
+    let boot = format!("names more than {max} live tiered namespaces is refused at boot");
+    let lifetimes = format!("holds at most {max} tiered namespace lifetimes");
+    for quoted in [boot, lifetimes] {
+        assert!(row.note.contains(&quoted), "INF.NS's row does not say `{quoted}`");
+    }
+}
