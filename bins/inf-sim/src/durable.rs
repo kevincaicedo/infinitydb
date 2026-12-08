@@ -1826,6 +1826,24 @@ impl Writer {
         }
     }
 
+    /// A tiered class's next command, the one place its generator is picked:
+    /// a tier-budget namespace's writers send their load's value class, and
+    /// every other tiered class the lift regime's mix over the scenario's
+    /// keys.
+    fn next_tier_class_command(&mut self, scenario: &DurableScenario) -> (Vec<u8>, Pending) {
+        if let (NsClass::TierBudget(index), Some(shape)) = (self.class, scenario.tier_budget) {
+            return match shape.load(index).values {
+                TierBudgetValues::Mixed { keys_per_writer } => {
+                    self.next_tiered_command(keys_per_writer)
+                }
+                TierBudgetValues::SetOnlyUnique { value_bytes } => {
+                    self.next_unique_set(value_bytes)
+                }
+            };
+        }
+        self.next_tiered_command(scenario.keys_per_writer)
+    }
+
     /// The lift regime's tiered traffic (the `m4-tiered` value classes) over
     /// `keys_per_writer` keys: inline SETs that demote through the ring, blob
     /// SETs that ride extents, overwrites and deletes of cold keys that stage
@@ -2023,21 +2041,11 @@ impl Writer {
         if self.class == NsClass::EpochMarks(EpochMarksLeg::Wedge) {
             return self.next_inline_command(scenario);
         }
-        if let (NsClass::TierBudget(index), Some(shape)) = (self.class, scenario.tier_budget) {
-            return match shape.load(index).values {
-                TierBudgetValues::Mixed { keys_per_writer } => {
-                    self.next_tiered_command(keys_per_writer)
-                }
-                TierBudgetValues::SetOnlyUnique { value_bytes } => {
-                    self.next_unique_set(value_bytes)
-                }
-            };
-        }
         if matches!(
             self.class,
             NsClass::Tiered | NsClass::TierBudget(_) | NsClass::EpochMarks(EpochMarksLeg::Everysec)
         ) {
-            return self.next_tiered_command(scenario.keys_per_writer);
+            return self.next_tier_class_command(scenario);
         }
         let key = self.key(scenario.keys_per_writer);
         let roll = self.rng.next_below(100);
