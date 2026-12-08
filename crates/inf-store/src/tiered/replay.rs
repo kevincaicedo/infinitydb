@@ -33,7 +33,7 @@ use crate::tiered_recover::IdChunks;
 
 /// Where the machine stands. Handed over is the machine consumed by
 /// [`TierReplay::hand_over`]; refused, the error that dropped it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum ReplayState {
     /// Recovered through its manifest section (or the empty one): files
     /// mapped, pipeline built, `tail = origin`.
@@ -41,8 +41,10 @@ enum ReplayState {
     /// This-life records; `ro = origin`: nothing sealed, no boot file.
     Fitting,
     /// At least one demote step began (entered before the step's first
-    /// read or write).
-    Spilling,
+    /// read or write). `pending` is the record waiting for room, while a
+    /// demote step is under way or once it made the room and the record is
+    /// not placed yet: no other state holds one.
+    Spilling { pending: Option<PendingRoom> },
     /// Replay ended while `Spilling`; `cursor` is the end-of-replay
     /// settle's position in `[ro, tail]`.
     Settling { cursor: LogicalAddr },
@@ -377,7 +379,8 @@ enum WalkEnd {
     Tail,
     /// A seal walk at its stop, short of the tail.
     AtStop,
-    /// The charge reached the budget after a record, short of the tail.
+    /// The charge reached the budget after a record: short of the tail,
+    /// or a seal walk at it, whose seal and flush are the next call's.
     Spent,
 }
 
@@ -468,11 +471,6 @@ pub struct TierReplay<F: SegmentFs> {
     /// Scratch: the key of the record being settled (its RAM bytes may
     /// move under the settle).
     key: Vec<u8>,
-    /// The record waiting for room, while a demote step is under way. Set
-    /// only by [`begin_demote`](Self::begin_demote), which enters
-    /// `Spilling`, so a machine in any other state holds none and its
-    /// replay entries read it only in `Spilling`.
-    pending: Option<PendingRoom>,
 }
 
 impl<F: SegmentFs> TierReplay<F> {
@@ -495,7 +493,6 @@ impl<F: SegmentFs> TierReplay<F> {
             doomed: Vec::new(),
             releases: ReleaseList::Loading(IdChunks::new()),
             key: Vec::with_capacity(crate::record::MAX_KEY_LEN),
-            pending: None,
         }
     }
 
@@ -505,7 +502,23 @@ impl<F: SegmentFs> TierReplay<F> {
     /// moves on.
     #[must_use]
     pub fn waits_for_room(&self) -> bool {
-        self.pending.is_some()
+        self.pending().is_some()
+    }
+
+    /// The record waiting for room: only `Spilling` holds one.
+    fn pending(&self) -> Option<&PendingRoom> {
+        match &self.state {
+            ReplayState::Spilling { pending } => pending.as_ref(),
+            ReplayState::Seeded | ReplayState::Fitting | ReplayState::Settling { .. } => None,
+        }
+    }
+
+    /// As [`pending`](Self::pending), to resume its asks.
+    fn pending_mut(&mut self) -> Option<&mut PendingRoom> {
+        match &mut self.state {
+            ReplayState::Spilling { pending } => pending.as_mut(),
+            ReplayState::Seeded | ReplayState::Fitting | ReplayState::Settling { .. } => None,
+        }
     }
 
     /// The machine's phase.
@@ -514,7 +527,7 @@ impl<F: SegmentFs> TierReplay<F> {
         match self.state {
             ReplayState::Seeded => ReplayPhase::Seeded,
             ReplayState::Fitting => ReplayPhase::Fitting,
-            ReplayState::Spilling => ReplayPhase::Spilling,
+            ReplayState::Spilling { .. } => ReplayPhase::Spilling,
             ReplayState::Settling { .. } => ReplayPhase::Settling,
         }
     }
@@ -570,9 +583,9 @@ impl<F: SegmentFs> TierReplay<F> {
     /// has changed nothing; the machine enters `Spilling` and counts the
     /// step once, before its first read or write.
     fn begin_demote(&mut self, target: LogicalAddr, asks: u32, len: usize) {
-        self.state = ReplayState::Spilling;
+        let pending = Some(PendingRoom { target, asks, len, settled: None });
+        self.state = ReplayState::Spilling { pending };
         self.counters.demote_steps += 1;
-        self.pending = Some(PendingRoom { target, asks, len, settled: None });
     }
 
     /// Makes room for the record waiting for it, under `left` budget bytes
@@ -596,7 +609,11 @@ impl<F: SegmentFs> TierReplay<F> {
         table: &mut TieredTable,
         left: u64,
     ) -> Result<DemoteProgress, ReplayRefusal> {
-        let Some(mut pending) = self.pending.take() else {
+        let taken = match &mut self.state {
+            ReplayState::Spilling { pending } => pending.take(),
+            ReplayState::Seeded | ReplayState::Fitting | ReplayState::Settling { .. } => None,
+        };
+        let Some(mut pending) = taken else {
             return Err(ReplayRefusal::RoomMoved { why: "a demote step with no record waiting" });
         };
         let target = pending.target;
@@ -621,7 +638,7 @@ impl<F: SegmentFs> TierReplay<F> {
                 self.settle_walk(table, start, WalkTo::Seal { stop, budget_bytes })?;
             if end == WalkEnd::Spent {
                 pending.settled = Some(span);
-                self.pending = Some(pending);
+                self.state = ReplayState::Spilling { pending: Some(pending) };
                 return Ok(DemoteProgress::More);
             }
             table.seal_settled(span);
@@ -633,7 +650,7 @@ impl<F: SegmentFs> TierReplay<F> {
                 return Err(ReplayRefusal::DemoteStalled { head: table.space.head(), target });
             }
         }
-        self.pending = Some(pending);
+        self.state = ReplayState::Spilling { pending: Some(pending) };
         Ok(DemoteProgress::Room)
     }
 
@@ -690,7 +707,8 @@ impl<F: SegmentFs> TierReplay<F> {
     /// step's seal walk stops at the first record start at or above its
     /// target; either walk yields after the record whose charge — its
     /// walked bytes and settle reads at [`ReplayWork::settle_charge_bytes`]
-    /// — reaches its budget. Either ends at the tail. A hole is passed
+    /// — reaches its budget, a seal walk even at the tail. Either ends at
+    /// the tail. A hole is passed
     /// whole by its mark. Returns the span settled — from `start`'s address,
     /// or the span it extends — and how the walk ended; the only maker and
     /// the only extender of a [`SettledSpan`].
@@ -745,7 +763,13 @@ impl<F: SegmentFs> TierReplay<F> {
             let settle_reads = self.counters.settle_reads - reads_before;
             let walk = ReplayWork { walked_bytes: walked, settle_reads, ..ReplayWork::default() };
             if walk.settle_charge_bytes() >= budget_bytes {
-                break if at >= tail { WalkEnd::Tail } else { WalkEnd::Spent };
+                // A seal walk spent at the tail yields too: one call never
+                // both walks its budget and seals and flushes (ADR-0174
+                // A1.3). The next call walks nothing and ends at the tail.
+                break match to {
+                    WalkTo::Settle { .. } if at >= tail => WalkEnd::Tail,
+                    WalkTo::Settle { .. } | WalkTo::Seal { .. } => WalkEnd::Spent,
+                };
             }
         };
         // Both walks' bytes are charged: the seal walk's as the end
@@ -961,8 +985,8 @@ impl<F: SegmentFs> TierReplay<F> {
     /// enters `Settling` with its cursor at `ro`; one that did not is
     /// ready to hand over.
     pub fn end_of_replay(&mut self, table: &TieredTable) {
-        debug_assert!(self.pending.is_none(), "replay ends with no record waiting for room");
-        if self.state == ReplayState::Spilling {
+        debug_assert!(self.pending().is_none(), "replay ends with no record waiting for room");
+        if let ReplayState::Spilling { .. } = self.state {
             let cursor = if cfg!(inf_canary_replay_no_end_settle) {
                 // The planted canary breaks R10: no end settle, so the
                 // rebuild finds same-key pairs in a namespace that demoted.
@@ -988,7 +1012,7 @@ impl<F: SegmentFs> TierReplay<F> {
     ) -> Result<SettleProgress, ReplayRefusal> {
         let cursor = match self.state {
             ReplayState::Seeded | ReplayState::Fitting => return Ok(SettleProgress::Done),
-            ReplayState::Spilling => return Err(ReplayRefusal::ReplayNotEnded),
+            ReplayState::Spilling { .. } => return Err(ReplayRefusal::ReplayNotEnded),
             ReplayState::Settling { cursor } => cursor,
         };
         let budget_bytes = budget_bytes.max(1);
@@ -1020,7 +1044,7 @@ impl<F: SegmentFs> TierReplay<F> {
         match self.state {
             ReplayState::Seeded | ReplayState::Fitting => {}
             ReplayState::Settling { cursor } if cursor == tail => {}
-            ReplayState::Spilling => {
+            ReplayState::Spilling { .. } => {
                 return Err(ReplayRefusal::Unsettled { cursor: None, tail });
             }
             ReplayState::Settling { cursor } => {
@@ -1166,25 +1190,19 @@ impl TieredTable {
     ) -> Result<Placement, ReplayRefusal> {
         let entry = match replay.as_deref() {
             None => PlaceEntry::Plain,
-            Some(r) => {
-                debug_assert!(
-                    r.pending.is_none() || r.state == ReplayState::Spilling,
-                    "a record waits for room only while the machine spills"
-                );
-                match r.state {
-                    ReplayState::Settling { .. } => return Err(ReplayRefusal::ReplayEnded),
-                    ReplayState::Seeded => PlaceEntry::Seeded,
-                    ReplayState::Fitting => PlaceEntry::Plain,
-                    ReplayState::Spilling => match &r.pending {
-                        None => PlaceEntry::Plain,
-                        Some(pending) if pending.len == len => PlaceEntry::Waiting,
-                        Some(_) => {
-                            let why = "another record presented";
-                            return Err(ReplayRefusal::RoomMoved { why });
-                        }
-                    },
-                }
-            }
+            Some(r) => match &r.state {
+                ReplayState::Settling { .. } => return Err(ReplayRefusal::ReplayEnded),
+                ReplayState::Seeded => PlaceEntry::Seeded,
+                ReplayState::Fitting => PlaceEntry::Plain,
+                ReplayState::Spilling { pending } => match pending {
+                    None => PlaceEntry::Plain,
+                    Some(pending) if pending.len == len => PlaceEntry::Waiting,
+                    Some(_) => {
+                        let why = "another record presented";
+                        return Err(ReplayRefusal::RoomMoved { why });
+                    }
+                },
+            },
         };
         match self.make_room(replay.as_deref_mut(), len)? {
             RoomVerdict::Fits => {}
@@ -1196,14 +1214,13 @@ impl TieredTable {
             match entry {
                 PlaceEntry::Plain => {}
                 PlaceEntry::Seeded => {
-                    debug_assert_eq!(
-                        r.state,
-                        ReplayState::Seeded,
+                    debug_assert!(
+                        matches!(r.state, ReplayState::Seeded),
                         "a seeded table's first record fits"
                     );
                     r.state = ReplayState::Fitting;
                 }
-                PlaceEntry::Waiting => r.pending = None,
+                PlaceEntry::Waiting => r.state = ReplayState::Spilling { pending: None },
             }
         }
         Ok(Placement::Placed(placed))
@@ -1230,11 +1247,12 @@ impl TieredTable {
         if let Some(r) = replay.as_deref_mut() {
             match r.state {
                 ReplayState::Settling { .. } => return Err(ReplayRefusal::ReplayEnded),
-                // Only `Spilling` can hold a record waiting for room.
-                ReplayState::Spilling if r.pending.is_some() => {
+                ReplayState::Spilling { pending: Some(_) } => {
                     return Err(ReplayRefusal::RoomMoved { why: "a delete presented" });
                 }
-                ReplayState::Spilling => return self.replay_delete_spilling(r, markers, key, hash),
+                ReplayState::Spilling { pending: None } => {
+                    return self.replay_delete_spilling(r, markers, key, hash);
+                }
                 ReplayState::Seeded | ReplayState::Fitting => {}
             }
         }
@@ -1347,7 +1365,7 @@ impl TieredTable {
         first: Room,
     ) -> Result<RoomVerdict, ReplayRefusal> {
         let mut asks = 0u32;
-        if let Some(pending) = replay.as_deref_mut().and_then(|r| r.pending.as_mut()) {
+        if let Some(pending) = replay.as_deref_mut().and_then(TierReplay::pending_mut) {
             // The record presented again while its demote step is under
             // way: the step resumes, and its room question is the same ask
             // (D2 rule 1, ADR-0174 A1.3), so `room` must still answer the
@@ -1624,6 +1642,48 @@ mod tests {
         }
         assert!(replay.counters().settled_same_key >= 56, "every rewrite's twin settled");
         assert!(steps >= 28, "VACUOUS: the walk did not yield on its reads ({steps} steps)");
+    }
+
+    /// A demote step's seal walk yields after the record whose charge
+    /// reaches the budget left, at the tail too: the call that walked does
+    /// not also seal and flush. A record within one page of the 64 KiB
+    /// window asks for a target within one lead of the tail, so its seal
+    /// stop lies past the tail and the walk ends there; at a budget of 1
+    /// each call walks one record. Before the rule, the call that walked
+    /// the tail's record sealed and flushed too.
+    #[test]
+    fn a_seal_walk_spent_at_the_tail_yields_before_its_seal() {
+        let fs = MemFs::new();
+        let mut table = table();
+        let mut replay = machine(&fs, &table);
+        let (small, large) = (vec![0x5A; 900], vec![0x6B; 64000]);
+        let (mut steps, mut spent_at_tail) = (0u32, 0u32);
+        for i in 0..64u32 {
+            let key = format!("k:{i:04}").into_bytes();
+            let value = if i % 8 == 7 { &large } else { &small };
+            let hash = table.hash_key(&key);
+            // Bound: four room asks a record (D2 rule 1).
+            loop {
+                let placed = table.replay_upsert_lent(Some(&mut replay), &[], &key, value, hash);
+                if let Placement::Placed(_) = placed.expect("replays") {
+                    break;
+                }
+                let _ = replay.take_work();
+                while replay.demote_step(&mut table, 1).expect("demotes") == DemoteProgress::More {
+                    steps += 1;
+                    let work = replay.take_work();
+                    assert_eq!(work.barriers, 0, "step {steps}: a walk that yielded flushed");
+                    let settled = replay.pending().and_then(|p| p.settled.as_ref());
+                    if settled.is_some_and(|span| span.end == table.space().tail()) {
+                        spent_at_tail += 1;
+                    }
+                }
+                steps += 1;
+                let work = replay.take_work();
+                assert_eq!(work.walked_bytes, 0, "step {steps}: the sealing call walked");
+            }
+        }
+        assert!(spent_at_tail > 0, "VACUOUS: no seal walk spent at the tail ({steps} steps)");
     }
 
     /// A length refusal names the bound it crossed, the length and the

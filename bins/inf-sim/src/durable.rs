@@ -343,7 +343,7 @@ pub struct DurableScenario {
     /// fill the 64 KiB fill target in about two steps. `false` everywhere
     /// else: every other trace stays byte-identical.
     pub fill_dense: bool,
-    /// TM3, the wake oracle (`durable/timers.rs`): armed only on the leg
+    /// The wake oracle (`durable/timers.rs`): armed only on the leg
     /// `park_at_once` makes, whose loops run at spin 0. `OFF` everywhere
     /// else.
     pub wake: WakeLeg,
@@ -1513,7 +1513,7 @@ pub struct DurableReport {
     pub stop_tick: Option<StopTickReport>,
     /// The timers' readings over the traffic phase (`durable/timers.rs`).
     pub timers: TimersReport,
-    /// TM3's readings over the traffic phase (zeros off its leg).
+    /// The wake oracle's readings over the traffic phase (zeros off its leg).
     pub wake: WakeReport,
     /// The `JSON.MGET` audits' engagement (`durable/mget_audit.rs`).
     pub mget: MgetAuditReport,

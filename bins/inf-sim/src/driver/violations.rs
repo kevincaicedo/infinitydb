@@ -1,4 +1,5 @@
-//! A run's violations, each with the check that raised it.
+//! A run's violations, each with the check that raised it (ADR-0195
+//! A1.1).
 //!
 //! A violation is its text and its *check*: the source location of the
 //! `push` that recorded it, which `#[track_caller]` hands the one

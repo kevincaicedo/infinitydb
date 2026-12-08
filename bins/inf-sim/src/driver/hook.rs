@@ -1,4 +1,4 @@
-//! The panic hook that names the running seed.
+//! The panic hook that names the running seed (ADR-0195 D3).
 //!
 //! A panic is not caught: it leaves the fault registry and the simulated
 //! disk in an unknown state, and a later seed would run on it. Before each

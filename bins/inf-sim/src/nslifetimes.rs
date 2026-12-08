@@ -204,11 +204,10 @@ const TIERED: [&[u8]; 8] = [
     b"1",
 ];
 
-/// Which leg a run is.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+/// Which leg a run is; the registry's row names the default leg.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LifetimesLeg {
     /// Every phase, at the node's limit.
-    #[default]
     Full,
     /// 63 tiered namespaces flushed on one cell and no churn: no refusal,
     /// and no more directories with open files than namespaces live.

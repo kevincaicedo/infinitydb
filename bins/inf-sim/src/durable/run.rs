@@ -565,7 +565,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     let mut ledger_wedge = scenario.ledger_wedge.map(ledger_wedge::LedgerWedge::new);
     let cut_step = if ledger_wedge.is_some() { u64::MAX } else { cut_step };
     // The stop-tick shape requests its stop on its own reading
-    // (`StopTick::stop_due`), never at the seeded cut.
+    // (`StopTick::stop_requested`), never at the seeded cut.
     let mut stop_tick = scenario.stop_tick.then(|| stop_tick::StopTick::new(scenario, &mut rng));
     let cut_step = if stop_tick.is_some() { u64::MAX } else { cut_step };
     // M3-S23: two seeded mid-run equivalence instants. Each quiesces
@@ -623,7 +623,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         }
         if let Some(arm) = &stop_tick {
             let below_quota = writers.iter().any(|w| w.sent < w.quota);
-            if arm.stop_due(step, below_quota, &node, usize::from(scenario.cells)) {
+            if arm.stop_requested(step, below_quota, &node, usize::from(scenario.cells)) {
                 break;
             }
         }
@@ -1070,7 +1070,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     for what in report.timers.everysec_violations(scenario.seed) {
         fail(&mut report, what);
     }
-    // TM3: a held frame's park asks no longer than its window, and a run
+    // The wake oracle: a held frame's park asks no longer than its window, and a run
     // of the leg judges at least one.
     for what in wake_oracle.violations(scenario.seed, &report.wake) {
         fail(&mut report, what);
@@ -1660,8 +1660,8 @@ fn tier_budget_oracles(
             record.turn_waits, record.turn_contended
         ));
     }
-    // G4's count is judged per iteration by `TierTurnOracle`, its
-    // engagement in the recovered life.
+    // The plan count's rise of at most one a cell an iteration is judged by
+    // `TierTurnOracle`, its engagement in the recovered life.
     if leg.is_control() && (record.turn_contended != 0 || record.plan_waits != 0) {
         report.violations.push(format!(
             "TIER-CONTROL VIOLATION seed {seed:#x} cell {cell}: one namespace read \
@@ -1963,6 +1963,9 @@ impl ThiefPremise {
         ThiefPremise { cells: vec![PremiseCell::default(); cells], window_ns }
     }
 
+    /// Each window step: one `tier_budget_flushed` a cell, a `Vec` and one
+    /// namespace scan per tiered namespace, O(n²) in the cell's namespaces
+    /// (two on the thief leg).
     fn sample(&mut self, node: &Node, scenario: &DurableScenario, now: Nanos) {
         use inf_server::TierFlushGauge as G;
         let Some(shape) = scenario.tier_budget else { return };
