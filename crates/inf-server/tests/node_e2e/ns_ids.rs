@@ -67,25 +67,34 @@ fn a_catalog_counter_not_past_a_live_id_is_refused_at_load() {
         maxmemory: None,
         tier: None,
     };
-    let mut seed = inf_store::NsCatalog {
-        next_id: 18,
+    let seed = inf_store::NsCatalog {
+        next_id: 21,
         entries: vec![ahead],
         index: inf_store::IndexCatalog::default(),
         dropped: Vec::new(),
     };
     let fs = inf_log::fs::StdSegmentFs;
-    inf_log::meta::write_meta(&fs, &dir, &seed.encode()).expect("seed META");
+    let low = with_counter(seed.encode(), 18);
+    inf_log::meta::write_meta(&fs, &dir, &low).expect("seed META");
     let refused = inf_server::load_catalog(&dir).expect_err("the boot refuses the catalog");
     assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
     assert!(
         refused.to_string().contains("namespace id 20 is at or above the catalog's next id 18"),
         "the refusal names the id and the counter: {refused}"
     );
-    seed.next_id = 21;
     inf_log::meta::write_meta(&fs, &dir, &seed.encode()).expect("seed META");
     let loaded = inf_server::load_catalog(&dir).expect("a counter past the id loads");
     assert_eq!(loaded.map(|c| c.next_id), Some(21));
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A catalog payload with its counter set to `next_id`: the writer refuses
+/// to emit a live id at or above the counter, so a test of the reader's
+/// refusal writes the counter's bytes itself (the four little-endian bytes
+/// after the version byte).
+fn with_counter(mut payload: Vec<u8>, next_id: u32) -> Vec<u8> {
+    payload[1..5].copy_from_slice(&next_id.to_le_bytes());
+    payload
 }
 
 /// The ids oracle, from the wire alone: every `+OK` `CREATE`'s id (its

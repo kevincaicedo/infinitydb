@@ -433,12 +433,7 @@ impl NsCatalog {
         let mut entries = Vec::new();
         for _ in 0..count {
             let entry = decode_entry(&mut r, version)?;
-            if entries.iter().any(|e: &NsSpec| e.id == entry.id) {
-                return Err(CatalogError::DuplicateId(entry.id.0));
-            }
-            if entry.id.0 >= next_id {
-                return Err(CatalogError::IdNotIssued { id: entry.id.0, next_id });
-            }
+            validate_entry_id(entry.id.0, next_id, &entries)?;
             entries.push(entry);
         }
         let index = if version >= CATALOG_VERSION_V3 {
@@ -492,7 +487,11 @@ fn encode_parts(
     out.push(version);
     out.extend_from_slice(&next_id.to_le_bytes());
     out.extend_from_slice(&len_u32(entries.len()).to_le_bytes());
-    for entry in entries {
+    for (at, entry) in entries.iter().enumerate() {
+        debug_assert!(
+            validate_entry_id(entry.id.0, next_id, &entries[..at]).is_ok(),
+            "the writer emits each id once, below the counter that issued it"
+        );
         encode_entry(entry, &mut out);
     }
     if version >= CATALOG_VERSION_V3 {
@@ -528,6 +527,19 @@ fn encode_entry(e: &NsSpec, out: &mut Vec<u8>) {
     }
     out.extend_from_slice(&len_u16(e.name.len()).to_le_bytes());
     out.extend_from_slice(&e.name);
+}
+
+/// A live entry's id against the entries before it and the counter, the
+/// rule both sides check: each id once, and below `next_id` — an id at or
+/// above it is one the counter would issue again (ADR-0148 D4).
+fn validate_entry_id(id: u32, next_id: u32, before: &[NsSpec]) -> Result<(), CatalogError> {
+    if before.iter().any(|e| e.id.0 == id) {
+        return Err(CatalogError::DuplicateId(id));
+    }
+    if id >= next_id {
+        return Err(CatalogError::IdNotIssued { id, next_id });
+    }
+    Ok(())
 }
 
 /// The v4 tombstone rules (ADR-0100 D1): strictly ascending, each a named
@@ -954,6 +966,28 @@ mod tests {
         out
     }
 
+    /// A v2 payload past the writer's id rule: what a writer that broke it
+    /// would emit, for the decoder's refusals.
+    fn encode_ids_unchecked(cat: &NsCatalog) -> Vec<u8> {
+        let mut out = vec![CATALOG_VERSION];
+        out.extend_from_slice(&cat.next_id.to_le_bytes());
+        out.extend_from_slice(&len_u32(cat.entries.len()).to_le_bytes());
+        for e in &cat.entries {
+            encode_entry(e, &mut out);
+        }
+        out
+    }
+
+    /// The writer checks the id rule its decoder refuses by: an id the
+    /// counter did not issue fails at the write, not at the next boot.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the writer emits each id once, below the counter that issued it")]
+    fn the_writer_refuses_an_id_the_counter_did_not_issue() {
+        let ahead = vec![entry(17, b"ahead", NsMode::Memory)];
+        let _ = NsCatalog { next_id: 17, entries: ahead, ..NsCatalog::empty() }.encode();
+    }
+
     /// The section's size is what it encodes to, and a payload from its
     /// parts is the catalog's own.
     #[test]
@@ -1059,12 +1093,13 @@ mod tests {
         let mut e = entry(16, b"ledger", NsMode::Durable);
         e.fsync = Some(FsyncClass::Always);
         let cat = NsCatalog {
-            next_id: 17,
+            next_id: 18,
             entries: vec![e, entry(17, b"cache", NsMode::Memory)],
             index: IndexCatalog::default(),
             dropped: Vec::new(),
         };
         let buf = cat.encode();
+        assert_eq!(NsCatalog::decode(&buf).as_ref(), Ok(&cat), "the whole payload decodes");
         for cut in 0..buf.len() {
             assert!(NsCatalog::decode(&buf[..cut]).is_err(), "cut at {cut} must not decode");
         }
@@ -1208,7 +1243,8 @@ mod tests {
             index: IndexCatalog::default(),
             dropped: Vec::new(),
         };
-        assert_eq!(NsCatalog::decode(&cat.encode()), Err(CatalogError::DuplicateId(16)));
+        let refused = NsCatalog::decode(&encode_ids_unchecked(&cat));
+        assert_eq!(refused, Err(CatalogError::DuplicateId(16)));
     }
 
     /// Boot's counter check (ADR-0148 D4): a live id at or above `next_id`
@@ -1224,7 +1260,8 @@ mod tests {
                 dropped: Vec::new(),
             };
             let refused = CatalogError::IdNotIssued { id, next_id };
-            assert_eq!(NsCatalog::decode(&cat.encode()), Err(refused), "id {id}, next {next_id}");
+            let decoded = NsCatalog::decode(&encode_ids_unchecked(&cat));
+            assert_eq!(decoded, Err(refused), "id {id}, next {next_id}");
         }
         let last = NsCatalog {
             next_id: u32::MAX,
@@ -1428,7 +1465,7 @@ mod tests {
             let mut e = entry(16, b"ledger", NsMode::Durable);
             e.fsync = Some(FsyncClass::Always);
             let cat = NsCatalog {
-                next_id: 17,
+                next_id: 18,
                 entries: vec![e.clone(), entry(17, b"cache", NsMode::Memory)],
                 index: IndexCatalog::default(),
                 dropped: Vec::new(),
