@@ -636,7 +636,7 @@ impl Rig {
     /// The leg's report: every cell's cap census judged after its last
     /// iteration (the cap bound, the assembly rule, their liveness and the
     /// gates' derived counts), and the state hash over the readings and
-    /// every cell's keyspace.
+    /// every cell's connection slots, pub/sub gauges and keyspace.
     fn report(mut self, leg: CloseLeg) -> CapacityReport {
         self.violations.extend(self.owners.take_violations());
         // No op refused at a full per-origin deque (ADR-0177 D6; derived
@@ -674,6 +674,13 @@ impl Rig {
         state.number(b"steps", self.steps);
         for (index, (_, plane)) in self.cells.iter().enumerate() {
             state.number(b"cell", index as u64);
+            // What the close legs judge is state too: a leg that writes no
+            // key still ends with its slots and its pub/sub registry.
+            state.number(b"connections", plane.connections() as u64);
+            let (channels, patterns, state_bytes) = plane.pubsub_gauges();
+            state.number(b"pubsub_channels", channels);
+            state.number(b"pubsub_patterns", patterns);
+            state.number(b"pubsub_state_bytes", state_bytes as u64);
             state.keyspace(&plane.keyspace(), now);
         }
         CapacityReport {
