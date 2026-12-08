@@ -785,7 +785,8 @@ fn blob_reclaim_returns_disk_to_the_os() {
     // Space returns, not merely accounting (a counter alone could pass
     // while a held file keeps its blocks): what this process still holds
     // under the root is the flush's tier files, and nothing unlinked.
-    reclaim::assert_reclaimed(&root, &tier_custody::residual(&rig.flush));
+    let residual = tier_custody::residual(&rig.flush);
+    reclaim::assert_reclaimed(&root, &residual);
     println!(
         "real-filesystem leg: cycles={cycles} created={} reclaimed={} \
          peak_blob_bytes={peak_blob_bytes} tier_files={}",
