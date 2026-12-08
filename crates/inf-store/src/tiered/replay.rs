@@ -1190,21 +1190,19 @@ impl TieredTable {
     ) -> Result<Placement, ReplayRefusal> {
         let entry = match replay.as_deref() {
             None => PlaceEntry::Plain,
-            Some(r) => {
-                match &r.state {
-                    ReplayState::Settling { .. } => return Err(ReplayRefusal::ReplayEnded),
-                    ReplayState::Seeded => PlaceEntry::Seeded,
-                    ReplayState::Fitting => PlaceEntry::Plain,
-                    ReplayState::Spilling { pending } => match pending {
-                        None => PlaceEntry::Plain,
-                        Some(pending) if pending.len == len => PlaceEntry::Waiting,
-                        Some(_) => {
-                            let why = "another record presented";
-                            return Err(ReplayRefusal::RoomMoved { why });
-                        }
-                    },
-                }
-            }
+            Some(r) => match &r.state {
+                ReplayState::Settling { .. } => return Err(ReplayRefusal::ReplayEnded),
+                ReplayState::Seeded => PlaceEntry::Seeded,
+                ReplayState::Fitting => PlaceEntry::Plain,
+                ReplayState::Spilling { pending } => match pending {
+                    None => PlaceEntry::Plain,
+                    Some(pending) if pending.len == len => PlaceEntry::Waiting,
+                    Some(_) => {
+                        let why = "another record presented";
+                        return Err(ReplayRefusal::RoomMoved { why });
+                    }
+                },
+            },
         };
         match self.make_room(replay.as_deref_mut(), len)? {
             RoomVerdict::Fits => {}
