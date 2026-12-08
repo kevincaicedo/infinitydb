@@ -4,7 +4,9 @@
 )]
 #![allow(
     clippy::disallowed_types,
-    reason = "sim-harness: the simulator's models and harness, not cell code (ADR-0163 D2)"
+    reason = "sim-harness: the simulator's models and harness, not cell code (ADR-0163 D2), and \
+              the files its driver writes, a sweep shard's results and manifest and the panic \
+              hook's lent results handle (ADR-0144 D5)"
 )]
 //! `inf-sim` — the deterministic simulator skeleton (M0-S20, master plan
 //! §17.1): the whole node — N cells, fabric, wire, store, command plane —
