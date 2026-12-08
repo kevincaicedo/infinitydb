@@ -1826,21 +1826,12 @@ impl Writer {
         }
     }
 
-    /// The lift regime's tiered traffic (the `m4-tiered` value classes):
-    /// inline SETs that demote through the ring, blob SETs that ride
-    /// extents, overwrites and deletes of cold keys that stage
+    /// The lift regime's tiered traffic (the `m4-tiered` value classes) over
+    /// `keys_per_writer` keys: inline SETs that demote through the ring, blob
+    /// SETs that ride extents, overwrites and deletes of cold keys that stage
     /// displacement pairs — every reply exact.
-    fn next_tiered_command(&mut self, scenario: &DurableScenario) -> (Vec<u8>, Pending) {
-        if let (NsClass::TierBudget(index), Some(shape)) = (self.class, scenario.tier_budget)
-            && let TierBudgetValues::SetOnlyUnique { value_bytes } = shape.load(index).values
-        {
-            return self.next_unique_set(value_bytes);
-        }
-        let keys = match (self.class, scenario.tier_budget) {
-            (NsClass::TierBudget(index), Some(shape)) => shape.load(index).keys_per_writer,
-            _ => scenario.keys_per_writer,
-        };
-        let key = self.key(keys);
+    fn next_tiered_command(&mut self, keys_per_writer: u64) -> (Vec<u8>, Pending) {
+        let key = self.key(keys_per_writer);
         let roll = self.rng.next_below(100);
         if roll < 67 {
             let len = if roll < 55 {
@@ -2032,11 +2023,21 @@ impl Writer {
         if self.class == NsClass::EpochMarks(EpochMarksLeg::Wedge) {
             return self.next_inline_command(scenario);
         }
+        if let (NsClass::TierBudget(index), Some(shape)) = (self.class, scenario.tier_budget) {
+            return match shape.load(index).values {
+                TierBudgetValues::Mixed { keys_per_writer } => {
+                    self.next_tiered_command(keys_per_writer)
+                }
+                TierBudgetValues::SetOnlyUnique { value_bytes } => {
+                    self.next_unique_set(value_bytes)
+                }
+            };
+        }
         if matches!(
             self.class,
             NsClass::Tiered | NsClass::TierBudget(_) | NsClass::EpochMarks(EpochMarksLeg::Everysec)
         ) {
-            return self.next_tiered_command(scenario);
+            return self.next_tiered_command(scenario.keys_per_writer);
         }
         let key = self.key(scenario.keys_per_writer);
         let roll = self.rng.next_below(100);
