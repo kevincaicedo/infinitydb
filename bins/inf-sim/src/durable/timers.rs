@@ -23,7 +23,7 @@
 //!   fill window; the run keeps the largest rise. A dense row that rose by
 //!   fewer than 8 inside one window opened too few episodes to say
 //!   anything about their timers.
-//! - **TM3, the wake oracle**, on a leg of `m2-fill-tick` and of
+//! - **The wake oracle**, on a leg of `m2-fill-tick` and of
 //!   `m2-group-hold` (`--park-at-once`: the scenario at spin 0, so every
 //!   iteration after a hold decides with the hold in hand). A park is
 //!   judged when the cell's iteration before it left records staged with
@@ -186,16 +186,17 @@ impl TimersOracle {
     }
 }
 
-/// Where TM3 engages: off on every scenario but its leg, whose value only
-/// [`DurableScenario::park_at_once`] makes, and the loop reads its spin
-/// through it, so TM3 armed on a loop that spins cannot be built.
+/// Where the wake oracle engages: off on every scenario but its leg, whose
+/// value only [`DurableScenario::park_at_once`] makes, and the loop reads
+/// its spin through it, so the oracle armed on a loop that spins cannot be
+/// built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WakeLeg {
     armed: bool,
 }
 
 impl WakeLeg {
-    /// TM3 off, the scenario's own spin.
+    /// The wake oracle off, the scenario's own spin.
     pub const OFF: WakeLeg = WakeLeg { armed: false };
 
     /// The loop's spin: `spin_iters` off the leg, 0 on it.
@@ -205,7 +206,7 @@ impl WakeLeg {
     }
 }
 
-/// TM3's readings over one run, node sums.
+/// The wake oracle's readings over one run, node sums.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WakeReport {
     /// Every park the loops asked for over the traffic phase.
@@ -222,14 +223,14 @@ pub struct WakeReport {
     pub timeout_ns_max: u64,
 }
 
-/// The state a cell's last iteration left, as TM3 reads it.
+/// The state a cell's last iteration left, as the wake oracle reads it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Held {
     No,
     Staged,
 }
 
-/// TM3 over one run: armed on the leg alone.
+/// The wake oracle over one run: armed on the leg alone.
 pub(super) struct WakeOracle {
     /// The larger hold window + 1 ms; `None` off the leg.
     bound: Option<Nanos>,
@@ -307,8 +308,8 @@ fn duration_ns(timeout: Duration) -> u64 {
 }
 
 impl DurableScenario {
-    /// TM3's leg: the scenario as it stands, its loops at spin 0, the wake
-    /// oracle armed. The CLI accepts it on `m2-fill-tick` and
+    /// The wake oracle's leg: the scenario as it stands, its loops at spin
+    /// 0, the oracle armed. The CLI accepts it on `m2-fill-tick` and
     /// `m2-group-hold` only.
     #[must_use]
     pub fn park_at_once(mut self) -> DurableScenario {

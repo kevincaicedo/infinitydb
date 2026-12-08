@@ -1070,7 +1070,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     for what in report.timers.everysec_violations(scenario.seed) {
         fail(&mut report, what);
     }
-    // TM3: a held frame's park asks no longer than its window, and a run
+    // The wake oracle: a held frame's park asks no longer than its window, and a run
     // of the leg judges at least one.
     for what in wake_oracle.violations(scenario.seed, &report.wake) {
         fail(&mut report, what);
