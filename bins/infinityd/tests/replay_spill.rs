@@ -377,7 +377,8 @@ fn run_arm(fsync: &str, leg: Leg) {
     let kind = inf_probe::identity_of(&dir).fs_type;
     assert!(
         kind != "tmpfs",
-        "VACUOUS: the data root {} is on tmpfs; direct mode needs a disk filesystem",
+        "VACUOUS: the data root {} is on tmpfs; the arms read the tier's I/O on a disk \
+         filesystem, the workspace `target/` directory",
         dir.display()
     );
     let mut server = Server::spawn(&dir).expect("first boot");
