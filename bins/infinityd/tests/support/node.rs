@@ -1198,6 +1198,7 @@ const REAP_BOUND: Duration = Duration::from_secs(20);
 
 /// The processes `/proc/locks` names on the file `path` (Linux), each with
 /// its lock's mode and command line: for a red that names who holds a lock.
+#[allow(clippy::disallowed_methods, reason = "test-only: a /proc read for a red's text")]
 pub fn lock_takers(path: &Path) -> String {
     let Ok(ino) = std::fs::metadata(path).map(|metadata| metadata.ino()) else {
         return format!("{} is gone", path.display());
