@@ -867,6 +867,39 @@ mod tests {
         }
     }
 
+    /// The report counts each verdict once, where its run reads it: a
+    /// violating page is judged and violating, with one line that names the
+    /// page and carries the oracle's token; a batched page is judged alone;
+    /// a page beside another reader is set aside; under the floor, nothing.
+    #[test]
+    fn count_page_counts_each_verdict_where_the_run_reads_it() {
+        let reads = |outside, cell_reads, cell_read_steps| PageReads {
+            cell_reads_outside: outside,
+            cell_reads,
+            cell_read_steps,
+        };
+        let counts = |report: &TieredNodeReport| {
+            (
+                report.scan_pages_judged,
+                report.scan_pages_violating,
+                report.scan_pages_set_aside,
+                report.violations.len(),
+            )
+        };
+        let mut report = TieredNodeReport::default();
+        count_page(&mut report, 2, 7, 3, reads(0, 16, 16));
+        assert_eq!(counts(&report), (1, 1, 0, 1), "a violating page");
+        let line = report.violations.first().expect("the violation's line");
+        assert!(line.contains("scan-one-read-an-entry"), "the oracle's token: {line}");
+        assert!(line.contains("cell 2 page at cursor 7"), "the page named: {line}");
+        count_page(&mut report, 2, 8, 3, reads(0, 16, 15));
+        assert_eq!(counts(&report), (2, 1, 0, 1), "a batched page");
+        count_page(&mut report, 2, 9, 3, reads(1, 16, 16));
+        assert_eq!(counts(&report), (2, 1, 1, 1), "a page set aside");
+        count_page(&mut report, 2, 0, 0, reads(0, 15, 15));
+        assert_eq!(counts(&report), (2, 1, 1, 1), "a page under the floor");
+    }
+
     /// A read step takes one read or more, so readings with more read steps
     /// than reads are no page's: the verdict refuses them.
     #[test]
