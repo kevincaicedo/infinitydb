@@ -3,21 +3,21 @@
 use inf_foundation::bounded::{Cap, CapFill};
 
 /// Escaped bytes of one printed violation text, counted after control
-/// characters are escaped. Owner: the driver's one line writer
+/// characters are escaped (ADR-0195 A1.1). Owner: the driver's one line writer
 /// (`driver::write_text`), which every single-run violation line, every
 /// sweep results and stderr line and the panic hook's line go through.
 /// Crossing: the escaped text is cut between two characters and outside an
 /// escape, and ends ` … (<b> bytes not printed)`, `<b>` in escaped bytes.
 pub const VIOLATION_TEXT_BYTES_MAX: usize = 2_048;
 
-/// Violation entries a single run prints in raise order. Owner: the
+/// Violation entries a single run prints in raise order (ADR-0195 A1.1). Owner: the
 /// single-seed driver, through `Violations::printed_lines`. Crossing: a
 /// later entry is printed only as the first of its check, and one line
 /// counts the rest by check. The run's list keeps every entry.
 pub const VIOLATIONS_PRINTED_FIRST: usize = 5;
 
 /// Bytes of one report's readings, the values beyond its hashes and its
-/// verdict that a twin compares. Owner: the twin, whose const assertion
+/// verdict that a twin compares (ADR-0195 A1.2). Owner: the twin, whose const assertion
 /// holds every report's readings type to it, so a sweep holds one run, two
 /// hashes, a verdict and these bytes at a time. Crossing: none — a larger
 /// readings type does not build.
