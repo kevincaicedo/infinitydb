@@ -96,19 +96,26 @@ impl DataDir {
         let kernel = identity.kernel_release.as_str();
         let kind = if identity.fs_type.is_empty() { "unknown" } else { identity.fs_type.as_str() };
         assert!(kind == "tmpfs", "MEDIUM: {MEDIUM} is {kind}, not a tmpfs (kernel {kernel})");
-        sweep_killed_runs();
-        let dir = DataDir(medium.join(format!("{RUN_PREFIX}{}", std::process::id())));
+        sweep_killed_runs(kernel);
+        let path = medium.join(format!("{RUN_PREFIX}{}", std::process::id()));
         // A directory of this pid is a killed run's from an earlier boot.
-        let _ = std::fs::remove_dir_all(&dir.0);
-        std::fs::create_dir(&dir.0).expect("data dir");
+        let _ = std::fs::remove_dir_all(&path);
+        if let Err(e) = std::fs::create_dir(&path) {
+            panic!("MEDIUM: {MEDIUM} refuses the run's directory ({e}) (kernel {kernel})");
+        }
+        // Built once its directory exists, so its drop removes only that.
+        let dir = DataDir(path);
         // The engine's own open, `O_DIRECT` verified in the fd's flags; no
-        // bytes, since the open is the probe.
+        // bytes, since the open is the probe. Only `EINVAL` is a tmpfs
+        // older than Linux 6.6 refusing the flag.
         let probe = dir.0.join("o-direct-probe");
         if let Err(e) = StdSegmentFs.create_segment_direct(&probe, 0) {
-            panic!(
-                "MEDIUM: {MEDIUM} refuses O_DIRECT ({e}); tmpfs takes it from Linux 6.6, \
-                 this kernel is {kernel}"
-            );
+            let floor = if e.raw_os_error() == Some(libc::EINVAL) {
+                "; tmpfs takes O_DIRECT from Linux 6.6"
+            } else {
+                ""
+            };
+            panic!("MEDIUM: {MEDIUM} refuses O_DIRECT ({e}){floor} (kernel {kernel})");
         }
         std::fs::remove_file(&probe).expect("probe removed");
         dir
@@ -145,9 +152,13 @@ impl Drop for DataDir {
 /// run's): a name of `RUN_PREFIX` and a pid with no `/proc` entry, nothing
 /// else. A run's pid has its entry before its directory exists, so inside
 /// one PID namespace no run removes a live run's directory.
-fn sweep_killed_runs() {
-    for entry in std::fs::read_dir(MEDIUM).expect("the medium lists") {
-        let name = entry.expect("a medium entry").file_name();
+fn sweep_killed_runs(kernel: &str) {
+    let entries = std::fs::read_dir(MEDIUM)
+        .unwrap_or_else(|e| panic!("MEDIUM: {MEDIUM} cannot be listed ({e}) (kernel {kernel})"));
+    for entry in entries {
+        let name = entry
+            .unwrap_or_else(|e| panic!("MEDIUM: an entry of {MEDIUM} ({e}) (kernel {kernel})"))
+            .file_name();
         let Some(pid) = name.to_str().and_then(|n| n.strip_prefix(RUN_PREFIX)).and_then(run_pid)
         else {
             continue;
@@ -220,7 +231,8 @@ impl Server {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(status) = server.child.try_wait().expect("try_wait") {
-                panic!("infinityd exited during boot: {status} — {}", server.text());
+                // The drop prints the node's last lines.
+                panic!("infinityd exited during boot: {status}");
             }
             let text = server.text();
             if let Some(port) = text
@@ -233,7 +245,7 @@ impl Server {
                 server.port = port;
                 return server;
             }
-            assert!(Instant::now() < deadline, "infinityd never came up: {text}");
+            assert!(Instant::now() < deadline, "infinityd never came up within 60 s");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
