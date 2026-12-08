@@ -906,7 +906,7 @@ impl TieredTable {
 
     /// Whether a demotion round has work: the mutable region exceeds its
     /// fraction target, or flushed-confirmed bytes await release. A skip
-    /// hint, not a progress guarantee — seal marks are page-granular, so
+    /// hint, not a progress guarantee — seal marks are stride-granular, so
     /// a due table's seal step may legally advance nothing (drivers loop
     /// on [`seal_slice`](Self::seal_slice)/[`release_slice`](Self::release_slice)
     /// returns, never on this).
@@ -1297,7 +1297,8 @@ impl TieredTable {
     }
 
     /// Seal-mark bookkeeping (ADR-0053 D2): the first record starting
-    /// in each commit page is a legal ro-boundary landing point. One
+    /// in each stride bucket of commit pages is a legal ro-boundary
+    /// landing point. One
     /// compare per allocation; stale marks (behind the boundary) trim
     /// here so the deque stays bounded even when tests drive the
     /// watermarks directly. Every tail placement — user append and
