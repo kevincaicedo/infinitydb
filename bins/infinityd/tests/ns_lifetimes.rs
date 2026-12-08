@@ -276,7 +276,7 @@ fn ns_id(c: &mut TcpStream, name: &[u8]) -> u32 {
     lines[at + 2].parse().unwrap_or_else(|_| panic!("a numeric id in {text:?}"))
 }
 
-/// D5 at the binary (two cells): a `CREATE` of a taken name is refused and
+/// At the binary (two cells): a `CREATE` of a taken name is refused and
 /// spends no namespace id, so the next accepted `CREATE`'s id is the last
 /// accepted one's successor.
 #[test]
