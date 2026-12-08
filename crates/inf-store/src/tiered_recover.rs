@@ -55,6 +55,11 @@ use crate::limits::ID_CHUNK_IDS;
 use crate::tiered::TieredTable;
 use crate::tiered::replay::TierReplay;
 
+/// The first chunk's first capacity, in ids: 64 bytes. A doubling seed
+/// below the chunk, no bound of its own.
+const FIRST_CHUNK_IDS: usize = 8;
+const _: () = assert!(ID_CHUNK_IDS.is_multiple_of(FIRST_CHUNK_IDS), "the doublings reach a chunk");
+
 /// A boot list of `u64` ids in fixed chunks of [`ID_CHUNK_IDS`] (ADR-0174
 /// A1): a push fills the last chunk or starts a new one, so no push copies
 /// the list — an O(n) copy inside one unit, at a doubling, would be a unit
@@ -63,11 +68,6 @@ use crate::tiered::replay::TierReplay;
 /// not a chunk's 32 KiB, and a doubling copies less than one chunk. Read by
 /// index: an index into a list nothing appends to any more names one id
 /// across recovery steps.
-/// The first chunk's first capacity, in ids: 64 bytes. A doubling seed
-/// below the chunk, no bound of its own.
-const FIRST_CHUNK_IDS: usize = 8;
-const _: () = assert!(ID_CHUNK_IDS.is_multiple_of(FIRST_CHUNK_IDS), "the doublings reach a chunk");
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IdChunks {
     /// Every chunk but the last is full.
