@@ -37,7 +37,6 @@ use std::path::Path;
 use inf_log::blob::{
     ExtentId, ExtentWriter, extent_file_name, list_extent_ids, unlink_extent_file,
 };
-use inf_log::flush::unlink_tier_file;
 use inf_log::fs::SegmentFs;
 use inf_log::fs::mem::MemFs;
 use inf_log::{
@@ -51,6 +50,8 @@ use inf_store::{
 
 #[cfg(unix)]
 mod reclaim;
+#[path = "reclaim/tier.rs"]
+mod tier_custody;
 
 const NS: NsId = NsId(53);
 const SHARD: &str = "shard-0";
@@ -93,10 +94,8 @@ struct Rig<F: SegmentFs + Clone> {
     model: BTreeMap<u64, Entry>,
     value_len: u64,
     ckpt_id: u64,
-    /// The plane's custody of the sealed tier files' handles (its cold-read
-    /// file table): parked as the flush hands them out, each dropped before
-    /// its file is unlinked, so a retired file's blocks return at the unlink.
-    parked: Vec<(u32, F::File)>,
+    /// The plane's custody of the sealed tier files' handles.
+    parked: tier_custody::Parked<F>,
 }
 
 impl<F: SegmentFs + Clone> Rig<F> {
@@ -145,7 +144,7 @@ impl<F: SegmentFs + Clone> Rig<F> {
             model: BTreeMap::new(),
             value_len,
             ckpt_id: 0,
-            parked: Vec::new(),
+            parked: tier_custody::Parked::default(),
         }
     }
 
@@ -349,14 +348,7 @@ impl<F: SegmentFs + Clone> Rig<F> {
         self.table.end_ckpt_walk();
         self.table.retire_scan(self.ckpt_id, &self.flush);
         let _section = self.table.tier_manifest(NS.0, &self.flush);
-        self.parked.extend(self.flush.take_sealed_handles());
-        let ids = self.table.commit_retirement();
-        for &id in &ids {
-            let meta = self.flush.detach_sealed(id).expect("retired files are sealed");
-            self.parked.retain(|(parked_id, _)| *parked_id != id);
-            unlink_tier_file(&self.fs, &meta).expect("unlink");
-        }
-        ids.len()
+        self.parked.retire(&self.fs, &mut self.table, &mut self.flush).len()
     }
 
     /// The refcount oracle (the `tiered_blob.rs` shape): live extents
@@ -793,10 +785,7 @@ fn blob_reclaim_returns_disk_to_the_os() {
     // Space returns, not merely accounting (a counter alone could pass
     // while a held file keeps its blocks): what this process still holds
     // under the root is the flush's tier files, and nothing unlinked.
-    let mut residual: Vec<std::path::PathBuf> =
-        rig.flush.sealed().iter().map(|meta| meta.path.clone()).collect();
-    residual.extend(rig.flush.active().map(|(_, _, _, _, path)| path.to_path_buf()));
-    reclaim::assert_reclaimed(&root, &residual);
+    reclaim::assert_reclaimed(&root, &tier_custody::residual(&rig.flush));
     println!(
         "real-filesystem leg: cycles={cycles} created={} reclaimed={} \
          peak_blob_bytes={peak_blob_bytes} tier_files={}",
