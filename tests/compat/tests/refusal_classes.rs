@@ -80,11 +80,11 @@ fn the_matrix_quotes_the_rendered_refusal_bytes() {
 /// stale.
 #[test]
 fn the_matrix_quotes_the_tiered_lifetime_limit() {
-    let row = compat::matrixgen::DECLARED.iter().find(|d| d.name == "INF.NS").expect("a row");
+    let says = |name: &str, quoted: String| {
+        let row = compat::matrixgen::DECLARED.iter().find(|d| d.name == name).expect("a row");
+        assert!(row.note.contains(&quoted), "{name}'s row does not say `{quoted}`");
+    };
     let max = inf_foundation::limits::TIERED_NAMESPACE_LIFETIMES_PER_NODE_MAX;
-    let boot = format!("names more than {max} live tiered namespaces is refused at boot");
-    let lifetimes = format!("holds at most {max} tiered namespace lifetimes");
-    for quoted in [boot, lifetimes] {
-        assert!(row.note.contains(&quoted), "INF.NS's row does not say `{quoted}`");
-    }
+    says("INF.NS", format!("names more than {max} live tiered namespaces is refused at boot"));
+    says("INF.NS", format!("holds at most {max} tiered namespace lifetimes"));
 }
