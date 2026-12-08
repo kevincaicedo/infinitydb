@@ -186,7 +186,8 @@ pub static DECLARED: &[Declared] = &[
              are this cell's, cumulative per boot, fields Redis lacks, among them the index \
              states' `idx_backfill_queued`, `idx_walk_ticks_cut` and `idx_attach_defects` and \
              the maintenance meter's `idx_meter_refused`, `idx_meter_removal_degraded`, \
-             `idx_prune_counted`, `idx_kept_struck` and `idx_death_runs_cut` (ADR-0223); \
+             `idx_prune_counted`, `idx_kept_struck` and `idx_death_runs_cut`, and the admits' \
+             `idx_prospect_refused` (ADR-0227 D8); \
              client-smoke CI is the open M1-S14 AC",
     ),
     d(
@@ -268,14 +269,18 @@ pub static DECLARED: &[Declared] = &[
         "M1",
         "cross-owner string moves use snapshot/put/conditional-delete (ADR-0110); destination \
              refusal preserves source; changed-source cleanup returns -BUSY and may leave a copy; \
-             destination OOM remains possible because the SET leg is DENYOOM; full atomicity at M6",
+             destination OOM remains possible because the SET leg is DENYOOM; full atomicity at M6; an indexed document that an index's first build cannot hold beside the indexes \
+             that serve moves is moved, and that build parks until `INF.IDX REBUILD` \
+             (ADR-0227 D15)",
     ),
     d(
         "RENAMENX",
         Status::Partial,
         "M1",
         "same cross-owner window and -BUSY cleanup error as RENAME; retry after -BUSY can return 0 \
-             against the leftover destination copy without removing the source",
+             against the leftover destination copy without removing the source; an indexed document that an index's first build cannot hold beside the indexes \
+             that serve moves is moved, and that build parks until `INF.IDX REBUILD` \
+             (ADR-0227 D15)",
     ),
     d(
         "COPY",

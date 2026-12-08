@@ -147,7 +147,8 @@ Status column tracks arrival.
   `AliasWalk::Over(AliasLimit)`, which carries no view: nothing is
   decided, `idx_alias_walk_over` + 1, and the indexes the question
   touches degrade on that cell — the participating set from a bracket
-  commit, **every** non-degraded index from a death hook. `REBUILD`
+  commit, every holder and the building one from a death hook (ADR-0227
+  D12). `REBUILD`
   clears the veto.
 - **The bracket (ADR-0139 step table, A1.1):** `Keyspace::idx_bracket_enter
   / idx_bracket_begin / idx_bracket_commit / idx_bracket_exit`, a token, the
@@ -167,8 +168,12 @@ Status column tracks arrival.
   (`Reservation::need`; a write that inserts nothing reserves nothing);
   `admit_in_place` stages a one-location patch, or declines at the entry
   cap to the general lane; `admit_move` (`RENAME`) stages the source's
-  image under the target's ref; `unchanged` (`EXPIRE`, `PERSIST`) and
-  `unindexed` (a store with no live index) reserve nothing. The record
+  image under the target's ref, first counting it for a first build in the
+  bracket, after the holders and the kept that wait, on one meter at the
+  namespace's B: a holder's stop ends the count, a waiting kept one's is
+  left out, the build's is its note (ADR-0227 D15's move); `unchanged`
+  (`EXPIRE`, `PERSIST`) and `unindexed` (a store where no index holds,
+  builds or is kept) reserve nothing. The record
   write publishes its admit; a stage whose record was not written is
   dropped at the commit-half and its reservation returned. The
   commit-half takes the token, diffs each published stage, and each noted
@@ -238,7 +243,8 @@ Status column tracks arrival.
   `try_reserve`. A post-image over a cap, or a need the trees cannot
   reserve, is refused at its admit with nothing changed, so no live command
   degrades an index; replay never refuses, and a record that would be
-  refused applies and degrades every live index (D7). Commit-half failures
+  refused applies and every loaded tree of the store is discarded
+  (ADR-0227 D5, D7, D19). Commit-half failures
   — `AliasWalk::Over`, the planted `idx_apply_trip` — set the cell-local
   `degraded` serving veto on **every** participating index
   (`Keyspace::idx_degraded` — S09/S11 must consult it beside
@@ -246,11 +252,13 @@ Status column tracks arrival.
   the index. Rebuild clears the veto. A draw past its admit's reservation
   is counted (`idx_reserve_short`) and reads 0.
 - **Replay arm:** `Keyspace::idx_set_replay_maintenance(ns,
-  Option<MaintMode>)` — `None` at boot (the no-sidecar path rebuilds via
-  S05); S06's sidecar load arms `CatchUp`. Same code path as live,
+  Option<MaintMode>)` — `None` at boot (the no-sidecar path rebuilds by
+  its walk); a sidecar's load maintains the loaded trees alone, their
+  asserts unarmed (ADR-0227 D19). Same code path as live,
   assertion strictness only (`Strict` scoped to converged indexes via
   `idx_set_converged`).
-- **Counters (ADR-0139 D8; population: cell, fold: node):** per-index
+- **Counters (ADR-0227 D8; population: cell; `INFO stats` is the
+  answering cell's):** per-index
   `IdxCounters` (sparse/inexact/nan/toolong skips, inserts/removes/
   prunes, degraded trips, `alias_kept`, `alias_held_marks` — the held
   marking's work, ≤ the entries the removals evaluated) plus the
@@ -261,7 +269,8 @@ Status column tracks arrival.
   `stages_discarded`, `reserve_chunks`, `bracket_commits`,
   `reserve_refused`, and the
   maintenance meter's `meter_refused`, `meter_removal_degraded`,
-  `prune_counted`, `kept_struck` (ADR-0223 D8), via
+  `prune_counted`, `kept_struck`, and `prospect_refused`, every admit the
+  live lane refused (ADR-0227 D8), via
   `Keyspace::idx_counters[_total]`; `INFO stats` renders the fold as
   `idx_*`; `INF.IDX LIST` (S10) renders per-index detail.
 - **A run of deaths (ADR-0223 D15):** a death's hook returns its charges
@@ -281,7 +290,8 @@ Status column tracks arrival.
 
 - **The tick:** `Keyspace::idx_backfill_tick(now, BackfillBudget)` —
   registry sync (job create / rebuild-reset / drop / park) then budgeted
-  walk slices, tick-granularity round-robin across jobs. A tick spends
+  slices of the one job a store has building, the others queued in its
+  turn (ADR-0227 D16). A tick spends
   `WALK_TICK_CHARGES_MAX` units: a document's charges, 20 + ⌈key bytes /
   16⌉ an entry offered to a tree, and a record reaped 20 with its hook's
   charges and the entries it offered (ADR-0223 A1 rule 1). **Serving cells
@@ -305,12 +315,15 @@ Status column tracks arrival.
   makes it durable, by a readiness delta for each catalog-`ready` index
   whose hint differs (`idx_ready_unconfirmed`; the ADR-0216 D8
   `was_ready` hint for S06).
-- **Failure (D18):** eval overflow or tree-capacity exhaustion mid-walk
-  degrades the index and **parks** the build (`BackfillPhase::Parked`) —
+- **Failure (D18):** what stops the index mid-walk — its match cap, its
+  share of a document's meter or a cap's sum under the holders and the
+  kept, a live write's note, or its own shortage (ADR-0227 D17) —
+  **parks** the build (`BackfillPhase::Parked`) —
   no convergence, no publication; rebuild resets. Fault point
   `idx_backfill_trip`.
 - **Progress (D19):** `idx_backfill_progress()` (per-job rows) and
-  `idx_backfill_info()` (phase counts + cumulative totals); `INFO stats`
+  `idx_backfill_info()` (phase counts, `queued` among them, + cumulative
+  totals); `INFO stats`
   renders `idx_backfill_*`; per-index rendering rides S10's
   `INF.IDX LIST`. DST: `inf-sim --scenario m45-backfill`.
 
