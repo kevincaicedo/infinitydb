@@ -465,10 +465,12 @@ pub struct TieredNodeReport {
     pub scan_cold_pages: u64,
     pub scan_cold_reads: u64,
     /// The `SCAN` batching oracle's pages over every walk of the run
-    /// (ADR-0208 D2): judged (16 tier reads or more at the asked cell's
-    /// device and no other reader there), violating (every driver entry
-    /// that took a read took one), and set aside (16 reads or more beside
-    /// another reader).
+    /// (ADR-0208 D2): judged ([`SCAN_ORACLE_READS_MIN`] tier reads or more
+    /// at the asked cell's device and no other reader there), violating
+    /// (every driver entry that took a read took one), and set aside (that
+    /// many reads or more beside another reader).
+    ///
+    /// [`SCAN_ORACLE_READS_MIN`]: crate::limits::SCAN_ORACLE_READS_MIN
     pub scan_pages_judged: u64,
     pub scan_pages_violating: u64,
     pub scan_pages_set_aside: u64,

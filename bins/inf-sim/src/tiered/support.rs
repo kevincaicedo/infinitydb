@@ -3,6 +3,7 @@
 //! `SCAN` walk, and reboot-until-ready.
 
 use super::*;
+use crate::limits::{SCAN_ORACLE_READS_MIN, SCAN_PAGE_SLOTS};
 
 /// Deterministic value bytes: a `tag:id:sent:` stamp cycled to `len`
 /// (exact expectations need exact bytes, not lengths).
@@ -623,25 +624,6 @@ fn parse_scan_reply(reply: &[u8]) -> Option<(u64, Vec<Vec<u8>>)> {
     }
     Some((cursor, keys))
 }
-
-/// Slots a walk page asks for, its `SCAN … COUNT`. A page may hold more:
-/// the index ends a page only after a whole home group, so a page holds up
-/// to `SCAN_PAGE_SLOTS` − 1 slots and the slots one home group's walk emits.
-/// Owner: the walk. Crossing: the walk's entry asserts that
-/// [`SCAN_ORACLE_READS_MIN`] is at least twice the cold-read rounds of a page
-/// of this many slots at the namespace's QD cap, and fails the run if not.
-const SCAN_PAGE_SLOTS: u64 = 512;
-
-/// Tier reads a page's cell's device must take after the cell holds the
-/// whole command before the batching oracle judges the page (ADR-0208 D2).
-/// A batched page enqueues a QD cap of intents a round, and a round reaches
-/// the device at one driver entry, so a page whose every round merges into
-/// one read puts as many reads as rounds there, one an entry. The floor is
-/// twice the 8 rounds of a page of [`SCAN_PAGE_SLOTS`] at a QD of 64: the
-/// second half is the overshoot's, so such a page reaches it only at 16
-/// rounds, 961 slots. Owner: the walk. Crossing: a page under it is not
-/// judged; at it or above, a page no other reader met at the device is.
-const SCAN_ORACLE_READS_MIN: u64 = 16;
 
 /// The tier reads one walk page's cell took around and after the page. Each
 /// is the cell's: the sim driver's count carries no owner.
