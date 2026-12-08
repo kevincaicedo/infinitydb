@@ -1561,6 +1561,31 @@ fn stall_leg(seed: u64) -> Rig {
     rig
 }
 
+/// The two held half-close legs' front half: a reader and a client admitted
+/// on cell 0, cell 1's replies held, the client's held `DEL` and `SET`s of
+/// `count` keys the three cells own, then its FIN, run until the net posted
+/// the EOF. Cell 1 is still held when it returns.
+struct HeldFin {
+    rig: Rig,
+    reader: usize,
+    client: usize,
+    names: Vec<Vec<u8>>,
+}
+
+impl HeldFin {
+    fn sent(seed: u64, prefix: &str, count: usize) -> HeldFin {
+        let mut rig = Rig::new(seed, 0, 15_000);
+        let reader = rig.admitted(X);
+        let client = rig.admitted(X);
+        let names = names_anywhere(prefix, count);
+        rig.held = Some(Y);
+        rig.send(client, &Rig::held_pipeline(Y, &sets(&names)));
+        rig.fin(client);
+        rig.until("the client's EOF", |rig| rig.nets[X].borrow().eof_posted(rig.fd(client)));
+        HeldFin { rig, reader, client, names }
+    }
+}
+
 /// A held `DEL`, 1,000 `SET`s of keys the three cells own and a FIN, under
 /// the high water so no disarm withholds the EOF; cell 1's replies are
 /// released once the net posted the EOF, so the window holds every reply
@@ -1569,14 +1594,7 @@ fn stall_leg(seed: u64) -> Rig {
 /// its EOF, else `VACUOUS half-close-unengaged`.
 fn half_close_leg(seed: u64) -> Rig {
     const SETS: usize = 1_000;
-    let mut rig = Rig::new(seed, 0, 15_000);
-    let reader = rig.admitted(X);
-    let client = rig.admitted(X);
-    let names = names_anywhere("half", SETS);
-    rig.held = Some(Y);
-    rig.send(client, &Rig::held_pipeline(Y, &sets(&names)));
-    rig.fin(client);
-    rig.until("the client's EOF", |rig| rig.nets[X].borrow().eof_posted(rig.fd(client)));
+    let HeldFin { mut rig, reader, client, names } = HeldFin::sent(seed, "half", SETS);
     rig.held = None;
     rig.until("the half-closed client's close", |rig| rig.ended(client));
     rig.settle();
@@ -1637,14 +1655,7 @@ impl Rig {
 /// `ECONNRESET`, else `VACUOUS reset-drain-unengaged`.
 fn half_close_reset_leg(seed: u64) -> Rig {
     const SETS: usize = 1_000;
-    let mut rig = Rig::new(seed, 0, 15_000);
-    let reader = rig.admitted(X);
-    let client = rig.admitted(X);
-    let names = names_anywhere("reset-drain", SETS);
-    rig.held = Some(Y);
-    rig.send(client, &Rig::held_pipeline(Y, &sets(&names)));
-    rig.fin(client);
-    rig.until("the client's EOF", |rig| rig.nets[X].borrow().eof_posted(rig.fd(client)));
+    let HeldFin { mut rig, reader, client, names } = HeldFin::sent(seed, "reset-drain", SETS);
     rig.reset(client);
     rig.held = None;
     rig.until("the reset client's close", |rig| rig.server_closed(client));
