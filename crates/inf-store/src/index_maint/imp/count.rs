@@ -122,14 +122,14 @@ impl CellIndexes {
             return None;
         }
         let plan = self.table.plan(Half::Move(self.scratch.noted_mask()));
-        debug_assert!(planted || plan.building() == apart, "the plan's builder is the bracket's");
+        debug_assert!(planted || plan.building() == apart, "the count's builder is the bracket's");
         let threshold = self.limits.count_threshold();
         let owed = count_owed(plan.len(), TapeBytes(tape_bytes), threshold) || planted;
         owed.then_some((plan, apart))
     }
 }
 
-/// The note a count's stop takes: the plan's builder's, whichever index
+/// The note a count's stop takes: the measured builder's, whichever index
 /// stopped. A note with no never-kept builder is a defect: it stands.
 fn noted(apart: Option<usize>, cause: StopCause) -> MoveCount {
     let Some(ord) = apart else {
