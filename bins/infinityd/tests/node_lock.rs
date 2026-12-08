@@ -103,32 +103,10 @@ fn children() -> String {
 
 fn assert_clean<S: Scope>(lock: &NodeLock<S>) {
     for name in ["turnstile", "nodes"] {
-        assert!(free(lock.dir(), name), "{name} held: {}", takers(&lock.dir().join(name)));
+        assert!(free(lock.dir(), name), "held: {}", node::lock_takers(&lock.dir().join(name)));
     }
     assert_eq!(lock.live(), Live { process: 0, thread: 0, leased: false });
     assert_eq!(children().trim(), "", "this thread's children");
-}
-
-/// The processes `/proc/locks` names on one lock file (Linux), for a red.
-fn takers(path: &Path) -> String {
-    let Ok(ino) = std::fs::metadata(path).map(|metadata| metadata.ino()) else {
-        return format!("{} is gone", path.display());
-    };
-    let table = std::fs::read_to_string("/proc/locks").unwrap_or_default();
-    let mut found = Vec::new();
-    for line in table.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let Some(at) = fields.iter().position(|field| field.matches(':').count() == 2) else {
-            continue;
-        };
-        if at >= 2 && fields[at].ends_with(&format!(":{ino}")) {
-            let pid = fields[at - 1];
-            let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            let command = String::from_utf8_lossy(&command).replace('\0', " ");
-            found.push(format!("pid {pid} {} ({})", fields[at - 2], command.trim()));
-        }
-    }
-    format!("{}: {}", path.display(), found.join(", "))
 }
 
 fn unix_ms() -> u128 {

@@ -231,26 +231,7 @@ fn holders(lock: &NodeLock<BoxWide>) -> String {
 /// taker is a test, possibly gone, its pid dead or reused. `fd0_holders`
 /// names the nodes themselves.
 fn lock_takers(lock: &NodeLock<BoxWide>) -> String {
-    use std::os::unix::fs::MetadataExt;
-    let files: Vec<(&str, u64)> = ["turnstile", "nodes"]
-        .into_iter()
-        .filter_map(|name| Some((name, std::fs::metadata(lock.dir().join(name)).ok()?.ino())))
-        .collect();
-    let table = std::fs::read_to_string("/proc/locks").unwrap_or_default();
-    let mut takers = Vec::new();
-    for line in table.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let Some(at) = fields.iter().position(|field| field.matches(':').count() == 2) else {
-            continue;
-        };
-        let inode = fields[at].rsplit(':').next().and_then(|inode| inode.parse::<u64>().ok());
-        for (name, ino) in &files {
-            if inode == Some(*ino) && at >= 2 {
-                takers.push(format!("taker pid {} {} {name}", fields[at - 1], fields[at - 2]));
-            }
-        }
-    }
-    if takers.is_empty() { "none".to_owned() } else { takers.join(", ") }
+    ["turnstile", "nodes"].map(|name| node::lock_takers(&lock.dir().join(name))).join("; ")
 }
 
 /// This user's processes whose standard input is the lock's `nodes` file:

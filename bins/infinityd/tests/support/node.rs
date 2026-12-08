@@ -1196,6 +1196,32 @@ fn now() -> Instant {
 /// and its tracer has not reaped it, which no wait of the parent can end.
 const REAP_BOUND: Duration = Duration::from_secs(20);
 
+/// The processes `/proc/locks` names on the file `path` (Linux), each with
+/// its lock's mode and command line: for a red that names who holds a lock.
+pub fn lock_takers(path: &Path) -> String {
+    let Ok(ino) = std::fs::metadata(path).map(|metadata| metadata.ino()) else {
+        return format!("{} is gone", path.display());
+    };
+    let table = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+    let mut found = Vec::new();
+    for line in table.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // The `major:minor:inode` field, after the lock's mode and its pid.
+        let Some(at) = fields.iter().position(|field| field.matches(':').count() == 2) else {
+            continue;
+        };
+        let inode = fields[at].rsplit(':').next().and_then(|inode| inode.parse::<u64>().ok());
+        if at >= 2 && inode == Some(ino) {
+            let pid = fields[at - 1];
+            let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let command = String::from_utf8_lossy(&command).replace('\0', " ");
+            found.push(format!("pid {pid} {} ({})", fields[at - 2], command.trim()));
+        }
+    }
+    let found = if found.is_empty() { "none".to_owned() } else { found.join(", ") };
+    format!("{}: {found}", path.display())
+}
+
 /// Kills `child` and reaps it within [`REAP_BOUND`]; past it, says so and
 /// leaves the child unreaped, so no node's drop blocks without a bound.
 #[allow(clippy::disallowed_methods, reason = "test-only: a polled reap under a deadline")]
