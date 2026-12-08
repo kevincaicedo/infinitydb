@@ -143,8 +143,11 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// A child process of this binary, killed and reaped on drop.
-struct ChildRun(std::process::Child);
+/// A child process of this binary, killed and reaped on drop. A piped
+/// stderr is drained from the start: [`ChildRun::finish`] reads the child's
+/// stdout to its end first, which a child blocked on a full stderr pipe
+/// never reaches.
+struct ChildRun(std::process::Child, Option<node::StderrDrain>);
 
 impl Drop for ChildRun {
     fn drop(&mut self) {
@@ -162,7 +165,9 @@ impl ChildRun {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         setup(&mut command);
-        Self(command.spawn().expect("spawn this test binary"))
+        let mut child = command.spawn().expect("spawn this test binary");
+        let stderr = child.stderr.take().map(node::StderrDrain::start);
+        Self(child, stderr)
     }
 
     fn writer(dir: &Path, exclusive: Duration, settle: Duration) -> Self {
@@ -186,10 +191,7 @@ impl ChildRun {
             }
         }
         let status = self.0.wait().expect("child wait");
-        let mut stderr = String::new();
-        if let Some(mut pipe) = self.0.stderr.take() {
-            let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
-        }
+        let stderr = self.1.take().map(node::StderrDrain::text).unwrap_or_default();
         assert!(status.success(), "the child failed: {status}: {stderr}");
         report.unwrap_or_else(|| panic!("the child reported nothing: {stderr}"))
     }
@@ -212,7 +214,7 @@ fn field(report: &str, key: &str) -> String {
 fn the_lock_rides_the_child() {
     let dir = scratch("rides");
     let lock = NodeLock::at(&dir, WAITS);
-    let mut raw = ChildRun(Command::new("sleep").arg("60").spawn().expect("raw sleep"));
+    let mut raw = ChildRun(Command::new("sleep").arg("60").spawn().expect("raw sleep"), None);
     assert!(free(&dir, "nodes"), "a raw command's child holds no lock");
     let _ = raw.0.kill();
     let _ = raw.0.wait();

@@ -78,21 +78,13 @@ impl Started<'_> {
         status.expect("try_wait").is_some()
     }
 
-    fn end(&mut self) {
-        let _ = match self {
-            Started::Shared(node) => node.kill().and_then(|()| node.wait().map(drop)),
-            Started::Leased(node) => node.kill().and_then(|()| node.wait().map(drop)),
+    /// Kills and reaps the child; returns its stderr, drained from its start.
+    fn end(&mut self) -> String {
+        let stderr = match self {
+            Started::Shared(node) => node.end_with_stderr(),
+            Started::Leased(node) => node.end_with_stderr(),
         };
-    }
-
-    fn stderr(&mut self) -> String {
-        let pipe = match self {
-            Started::Shared(node) => node.take_stderr(),
-            Started::Leased(node) => node.take_stderr(),
-        };
-        let mut stderr = String::new();
-        pipe.expect("piped stderr").read_to_string(&mut stderr).expect("stderr");
-        stderr
+        stderr.expect("piped stderr")
     }
 }
 
@@ -136,8 +128,7 @@ fn boot(cells: &str, memlock_kib: u32, lease: Option<&ExclusiveLease<BoxWide>>) 
         // A reset can precede the failing cell's stderr line; let it exit.
         wait_for_exit(&mut node, deadline);
     }
-    node.end();
-    let stderr = node.stderr();
+    let stderr = node.end();
     if !served {
         return Boot::Exited(stderr);
     }

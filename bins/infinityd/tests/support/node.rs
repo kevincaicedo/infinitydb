@@ -807,14 +807,16 @@ impl<S: Scope> NodeCommand<S> {
     /// Starts the command holding the lock shared: the child's standard
     /// input is the locked `nodes` description, so the lock lives as long
     /// as the child, and the returned [`Node`] kills and reaps it on drop.
+    /// A piped stderr is drained from the start ([`StderrDrain`]).
     pub fn spawn(self) -> Result<Node, NodeError> {
         let program = self.program.clone();
         let (counted, mut command) = self.shared()?;
-        let child = command.spawn().map_err(|error| spawn_failed(&program, STARTED, error))?;
+        let mut child = command.spawn().map_err(|error| spawn_failed(&program, STARTED, error))?;
         // This process's copy of the description closes here: the child's
         // fd 0 is its only holder.
         drop(command);
-        Ok(Node { child, counted })
+        let stderr = child.stderr.take().map(StderrDrain::start);
+        Ok(Node { child, counted, stderr })
     }
 
     /// As [`NodeCommand::spawn`], for a child that exits by itself: waits
@@ -840,8 +842,9 @@ impl<S: Scope> NodeCommand<S> {
         let program = self.program.clone();
         let Unlocked(mut command) = self.into_command();
         command.stdin(Stdio::null());
-        let child = command.spawn().map_err(|error| spawn_failed(&program, STARTED, error))?;
-        Ok(LeasedNode { child, lease: PhantomData })
+        let mut child = command.spawn().map_err(|error| spawn_failed(&program, STARTED, error))?;
+        let stderr = child.stderr.take().map(StderrDrain::start);
+        Ok(LeasedNode { child, stderr, lease: PhantomData })
     }
 
     /// The shared hold: counted, then the flag read (a leased process
@@ -928,8 +931,11 @@ macro_rules! child_methods {
             self.child.stdout.take()
         }
 
-        pub fn take_stderr(&mut self) -> Option<ChildStderr> {
-            self.child.stderr.take()
+        /// Kills and reaps the child, then returns what it wrote to a piped
+        /// stderr, whole: `None` when its stderr was not piped.
+        pub fn end_with_stderr(&mut self) -> Option<String> {
+            kill_and_reap(&mut self.child);
+            self.stderr.take().map(StderrDrain::text)
         }
     };
 }
@@ -940,6 +946,7 @@ macro_rules! child_methods {
 pub struct Node {
     child: Child,
     counted: Counted,
+    stderr: Option<StderrDrain>,
 }
 
 impl Node {
@@ -962,6 +969,7 @@ impl Drop for Node {
 /// the child, unwinding included.
 pub struct LeasedNode<'lease> {
     child: Child,
+    stderr: Option<StderrDrain>,
     lease: PhantomData<&'lease ()>,
 }
 
@@ -1167,6 +1175,42 @@ fn kill_and_reap(child: &mut Child) {
         child.id(),
         REAP_BOUND.as_secs()
     );
+}
+
+/// A child's piped stderr, read to its end on a thread of its own from the
+/// child's start. A pipe read only after the child's exit holds what its
+/// buffer holds (64 KiB on Linux): a child that writes more blocks on the
+/// write, never reaches the state its test waits for, and the test's red
+/// names a stall where the output would have named the cause.
+pub struct StderrDrain {
+    reader: std::thread::JoinHandle<io::Result<Vec<u8>>>,
+}
+
+impl StderrDrain {
+    pub fn start(mut pipe: ChildStderr) -> Self {
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            io::Read::read_to_end(&mut pipe, &mut bytes).map(|_| bytes)
+        });
+        Self { reader }
+    }
+
+    /// Everything the child wrote, once every holder of the pipe's write
+    /// end has closed it: the child's end. Read after the child is reaped;
+    /// a pipe still open [`REAP_BOUND`] later is named in place of its text,
+    /// so no read blocks without a bound.
+    #[allow(clippy::disallowed_methods, reason = "test-only: a polled join under a deadline")]
+    pub fn text(self) -> String {
+        let deadline = now() + REAP_BOUND;
+        while !self.reader.is_finished() {
+            if now() >= deadline {
+                return format!("(stderr: its pipe open {} s after the end)", REAP_BOUND.as_secs());
+            }
+            std::thread::sleep(POLL);
+        }
+        let bytes = self.reader.join().expect("the stderr reader").expect("read stderr");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
 }
 
 /// One lock, polled every 10 ms until `wait` has passed since `began`: a
