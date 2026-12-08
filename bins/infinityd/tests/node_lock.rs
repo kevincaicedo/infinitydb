@@ -295,8 +295,10 @@ fn a_first_start_waits_behind_a_waiting_writer() {
         returned_at
     });
     // The starter's start is counted before it waits: it asked while the
-    // writer waited, before the holder ends and lets the writer in.
-    wait_until("the first start asks", || lock.live().process == 2);
+    // writer waited, before the holder ends and lets the writer in. A start
+    // that passed the writer has returned: the wait ends there too, so the
+    // red is the ordering's below, however briefly its node lived.
+    wait_until("the first start asks", || lock.live().process == 2 || starter.is_finished());
     holder.kill().expect("end the holder");
     holder.wait().expect("reap the holder");
     let returned_at = starter.join().expect("the starter");
