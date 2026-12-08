@@ -33,7 +33,7 @@ use crate::durable::{
 
 /// A mesh of 8 data credits a peer (the leg's `d`), on rings with the
 /// reply headroom the plane's mesh check reads.
-pub(super) const SMALL_CREDIT_MESH: inf_fabric::MeshConfig = crate::harness::scenario_mesh(1024, 8);
+const SMALL_CREDIT_MESH: inf_fabric::MeshConfig = crate::harness::scenario_mesh(1024, 8);
 /// The un-replied general ops an origin holds toward a peer at `d` = 8: one
 /// credit stays free for the publish fan (ADR-0192 D2).
 pub(super) const GENERAL_WINDOW: u64 = 7;
