@@ -1660,8 +1660,8 @@ fn tier_budget_oracles(
             record.turn_waits, record.turn_contended
         ));
     }
-    // G4's count is judged per iteration by `TierTurnOracle`, its
-    // engagement in the recovered life.
+    // The plan count's rise of at most one a cell an iteration is judged by
+    // `TierTurnOracle`, its engagement in the recovered life.
     if leg.is_control() && (record.turn_contended != 0 || record.plan_waits != 0) {
         report.violations.push(format!(
             "TIER-CONTROL VIOLATION seed {seed:#x} cell {cell}: one namespace read \
@@ -1963,6 +1963,9 @@ impl ThiefPremise {
         ThiefPremise { cells: vec![PremiseCell::default(); cells], window_ns }
     }
 
+    /// Each window step: one `tier_budget_flushed` a cell, a `Vec` and one
+    /// namespace scan per tiered namespace, O(n²) in the cell's namespaces
+    /// (two on the thief leg).
     fn sample(&mut self, node: &Node, scenario: &DurableScenario, now: Nanos) {
         use inf_server::TierFlushGauge as G;
         let Some(shape) = scenario.tier_budget else { return };
