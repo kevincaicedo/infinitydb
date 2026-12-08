@@ -71,8 +71,9 @@
 //! - `rename_4idx_1k`, `rename_4idx_1k_build` — a `RENAME` of a 1 KiB
 //!   document under four converged indexes, `a` to `b` then `b` to `a`, in its
 //!   bracket over both keys, median ns a `RENAME` over 15 rounds of 200,000;
-//!   the second with a fifth index building, its walk begun and not ticked
-//!   (ADR-0227 D15, falsifier 16 as its first amendment restates it). The
+//!   the second with a fifth index building, its walk begun one group into
+//!   64 documents no index holds (ADR-0227 D15, falsifier 16 as its first
+//!   amendment restates it; the count reads no walk's position). The
 //!   second row runs twice, an A/A: `row=rename_build_aa` prints each leg's
 //!   median and their difference, `row=rename_delta` the second row's first
 //!   leg less the first row. The judged figure is that delta at build 1's tip
@@ -648,38 +649,48 @@ fn walk_rows() {
     );
 }
 
-/// The move rows' document: every index's array of `0`s grown until its
-/// plain canonical image holds at least `bytes` bytes.
+/// The move rows' document: one `0` under each index's array and a pad
+/// string grown until its plain canonical image holds at least `bytes`.
 fn move_doc(bytes: usize) -> Vec<u8> {
-    let mut count = 1;
+    let image = |pad: usize| {
+        let indexed = r#""a":[0],"b":[0],"c":[0],"d":[0],"e":[0]"#;
+        parse(&format!(r#"{{{indexed},"pad":"{}"}}"#, "x".repeat(pad)))
+    };
+    let mut pad = bytes.saturating_sub(image(0).len());
     loop {
-        let field = |key: &str| format!(r#""{key}":[{}]"#, vec!["0"; count].join(","));
-        let fields: Vec<String> = ["a", "b", "c", "d", "e"].into_iter().map(field).collect();
-        let idoc = parse(&format!("{{{}}}", fields.join(",")));
+        let idoc = image(pad);
         if idoc.len() >= bytes {
             return idoc;
         }
-        count += 1;
+        pad += 1;
     }
 }
 
+/// Documents no index holds, beside the moved one: a walk of one group
+/// a tick passes one of them and goes on.
+const MOVE_FILLER_DOCS: usize = 64;
+
 /// Four converged indexes and the document at `bench:a`; with `build`, a
-/// fifth index whose walk has begun and passed nothing.
+/// fifth index whose walk has begun, one group in.
 fn move_keyspace(idoc: &[u8], build: bool) -> Keyspace {
     let (ns, now) = (NsId(0), Nanos(1_000_000_000));
     let mut ks = Keyspace::new(StoreConfig::default());
     for (id, path) in [(1, "$.a[*]"), (2, "$.b[*]"), (3, "$.c[*]"), (4, "$.d[*]")] {
         declare(&mut ks, ns, id, path, IndexKeyType::I64);
     }
-    let doc = CanonicalDoc::validate(idoc).expect("canonical fixture");
-    ks.idx_bracket_enter(ns).expect("the guard is free");
-    let bracket = ks.idx_bracket_begin(ns, &[b"bench:a"], None).expect("headroom");
-    ks.db_mut(0).json_set(b"bench:a", &doc, Default::default(), now).expect("seed");
-    ks.idx_bracket_commit(ns, bracket);
-    ks.idx_bracket_exit(ns);
+    let filler = parse(r#"{"pad":"x"}"#);
+    let docs = (0..MOVE_FILLER_DOCS).map(|n| (format!("bench:f{n}").into_bytes(), &filler[..]));
+    for (key, idoc) in docs.chain([(b"bench:a".to_vec(), idoc)]) {
+        let doc = CanonicalDoc::validate(idoc).expect("canonical fixture");
+        ks.idx_bracket_enter(ns).expect("the guard is free");
+        let bracket = ks.idx_bracket_begin(ns, &[&key], None).expect("headroom");
+        ks.db_mut(0).json_set(&key, &doc, Default::default(), now).expect("seed");
+        ks.idx_bracket_commit(ns, bracket);
+        ks.idx_bracket_exit(ns);
+    }
     if build {
         declare_queued(&mut ks, ns, 5, "$.e[*]", IndexKeyType::I64);
-        ks.idx_backfill_tick(now, TURN_SYNC);
+        ks.idx_backfill_tick(now, BackfillBudget { max_docs: 1, max_steps: 1 });
         let walks = matches!(ks.idx_phase(ns, IndexId(5)), Some(AttachState::Building(_)));
         assert!(walks, "the fifth index's walk begun");
     }
