@@ -739,6 +739,8 @@ fn missing_binary() {
     match command.output() {
         Err(NodeError::Spawn(error)) => {
             assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            // The call's own error is kept: its OS code, ENOENT.
+            assert_eq!(error.raw_os_error(), Some(2), "{error}");
             // The error's text names the path, for the red a test prints.
             let missing = std::env::var_os(MISSING_BINARY).expect("the case sets the variable");
             assert!(error.to_string().contains(&*missing.to_string_lossy()), "{error}");

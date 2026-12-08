@@ -809,9 +809,9 @@ impl<S: Scope> NodeCommand<S> {
     /// as the child, and the returned [`Node`] kills and reaps it on drop.
     /// A piped stderr is drained from the start ([`StderrDrain`]).
     pub fn spawn(self) -> Result<Node, NodeError> {
-        let program = self.program.clone();
+        let spawned = self.spawned();
         let (counted, mut command) = self.shared()?;
-        let mut child = command.spawn().map_err(|error| spawn_failed(&program, STARTED, error))?;
+        let mut child = command.spawn().map_err(|error| spawn_failed(&spawned, STARTED, error))?;
         // This process's copy of the description closes here: the child's
         // fd 0 is its only holder.
         drop(command);
@@ -825,12 +825,12 @@ impl<S: Scope> NodeCommand<S> {
     pub fn output(mut self) -> Result<Output, NodeError> {
         self.stdout.get_or_insert_with(Stdio::piped);
         self.stderr.get_or_insert_with(Stdio::piped);
-        let program = self.program.clone();
+        let spawned = self.spawned();
         let (counted, mut command) = self.shared()?;
-        let child = command.spawn().map_err(|error| spawn_failed(&program, STARTED, error))?;
+        let child = command.spawn().map_err(|error| spawn_failed(&spawned, STARTED, error))?;
         drop(command);
         let output =
-            child.wait_with_output().map_err(|error| spawn_failed(&program, REAPED, error));
+            child.wait_with_output().map_err(|error| spawn_failed(&spawned, REAPED, error));
         drop(counted);
         output
     }
@@ -839,10 +839,10 @@ impl<S: Scope> NodeCommand<S> {
     /// standard input is null. The returned [`LeasedNode`] borrows the lease.
     pub fn spawn_under(self, lease: &ExclusiveLease<S>) -> Result<LeasedNode<'_>, NodeError> {
         assert_eq!(lease.flag.0.id, self.lock.state.id, "a lease starts its own lock's commands");
-        let program = self.program.clone();
+        let spawned = self.spawned();
         let Unlocked(mut command) = self.into_command();
         command.stdin(Stdio::null());
-        let mut child = command.spawn().map_err(|error| spawn_failed(&program, STARTED, error))?;
+        let mut child = command.spawn().map_err(|error| spawn_failed(&spawned, STARTED, error))?;
         let stderr = child.stderr.take().map(StderrDrain::start);
         Ok(LeasedNode { child, stderr, lease: PhantomData })
     }
@@ -875,6 +875,15 @@ impl<S: Scope> NodeCommand<S> {
         let Unlocked(mut command) = self.into_command();
         command.stdin(Stdio::from(nodes));
         Ok((counted, command))
+    }
+
+    /// The program a start spawns, as its failure names it: the shell that
+    /// sets a limit, then the program it execs.
+    fn spawned(&self) -> String {
+        match self.ulimit {
+            None => self.program.display().to_string(),
+            Some(_) => format!("sh (to set a limit and exec {})", self.program.display()),
+        }
     }
 
     fn into_command(self) -> Unlocked {
@@ -1000,9 +1009,40 @@ pub enum NodeError {
     LeasedHere,
     /// An ask in a process with this many live shared nodes of its own.
     NodesHere(u32),
-    /// The child could not be started or waited for (`ENOENT`, `EACCES`):
-    /// the error keeps its kind, and its text names the program.
-    Spawn(io::Error),
+    /// The child could not be started or waited for (`ENOENT`, `EACCES`).
+    Spawn(SpawnError),
+}
+
+/// A failed start or wait: the call's own error, its kind and OS code kept,
+/// and a text that names the program spawned (the shell, under a limit) and
+/// what failed. Only the text names a binary's path (ADR-0203): no field or
+/// accessor returns it, so no test can read the path back and start it.
+#[derive(Debug)]
+pub struct SpawnError {
+    error: io::Error,
+    text: String,
+}
+
+impl SpawnError {
+    pub fn kind(&self) -> io::ErrorKind {
+        self.error.kind()
+    }
+
+    pub fn raw_os_error(&self) -> Option<i32> {
+        self.error.raw_os_error()
+    }
+}
+
+impl fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for SpawnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
 }
 
 /// A lock path and why it cannot be used.
@@ -1063,12 +1103,10 @@ impl std::error::Error for NodeError {}
 const STARTED: &str = "did not start";
 const REAPED: &str = "could not be waited for";
 
-/// A spawn's or a wait's failure, its kind kept. Only an error's text names a
-/// binary's path (ADR-0203), so the program rides in the text, never in a
-/// field a test could read back and start.
-fn spawn_failed(program: &Path, what: &str, error: io::Error) -> NodeError {
-    let text = format!("{} {what}: {error}", program.display());
-    NodeError::Spawn(io::Error::new(error.kind(), text))
+/// A spawn's or a wait's failure, the call's error kept whole.
+fn spawn_failed(spawned: &str, what: &str, error: io::Error) -> NodeError {
+    let text = format!("{spawned} {what}: {error}");
+    NodeError::Spawn(SpawnError { error, text })
 }
 
 #[derive(Clone, Copy)]
