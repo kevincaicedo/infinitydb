@@ -58,8 +58,16 @@ use crate::tiered::replay::TierReplay;
 /// A boot list of `u64` ids in fixed chunks of [`ID_CHUNK_IDS`] (ADR-0174
 /// A1): a push fills the last chunk or starts a new one, so no push copies
 /// the list — an O(n) copy inside one unit, at a doubling, would be a unit
-/// no budget bounds. Read by index: an index into a list nothing appends to
-/// any more names one id across recovery steps.
+/// no budget bounds. The first chunk alone grows by doubling, from
+/// [`FIRST_CHUNK_IDS`] to a full chunk: a short list holds its ids' bytes,
+/// not a chunk's 32 KiB, and a doubling copies less than one chunk. Read by
+/// index: an index into a list nothing appends to any more names one id
+/// across recovery steps.
+/// The first chunk's first capacity, in ids: 64 bytes. A doubling seed
+/// below the chunk, no bound of its own.
+const FIRST_CHUNK_IDS: usize = 8;
+const _: () = assert!(ID_CHUNK_IDS.is_multiple_of(FIRST_CHUNK_IDS), "the doublings reach a chunk");
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IdChunks {
     /// Every chunk but the last is full.
@@ -77,9 +85,17 @@ impl IdChunks {
     /// Appends `id`.
     pub fn push(&mut self, id: u64) {
         match self.chunks.last_mut() {
-            Some(chunk) if chunk.len() < ID_CHUNK_IDS => chunk.push(id),
+            Some(chunk) if chunk.len() < ID_CHUNK_IDS => {
+                // Only the first chunk is ever full to its capacity below a
+                // chunk: it doubles, at most to a whole one.
+                if chunk.len() == chunk.capacity() {
+                    chunk.reserve_exact(chunk.len().min(ID_CHUNK_IDS - chunk.len()));
+                }
+                chunk.push(id);
+            }
             Some(_) | None => {
-                let mut chunk = Vec::with_capacity(ID_CHUNK_IDS);
+                let ids = if self.chunks.is_empty() { FIRST_CHUNK_IDS } else { ID_CHUNK_IDS };
+                let mut chunk = Vec::with_capacity(ids);
                 chunk.push(id);
                 self.chunks.push(chunk);
             }
@@ -874,6 +890,28 @@ mod tests {
         assert_eq!(from, want, "a walk from an index crosses the chunk edge");
         assert!(list.contains(&(7 * 7)) && !list.contains(&1));
         assert!(IdChunks::new().is_empty() && IdChunks::new().run_from(0).is_empty());
+    }
+
+    /// The first chunk doubles from its seed to a whole chunk and never
+    /// past it; every later chunk is made whole. A list of one id holds 64
+    /// bytes, not a chunk.
+    #[test]
+    fn an_id_lists_first_chunk_doubles_to_a_whole_one() {
+        let mut list = IdChunks::new();
+        list.push(1);
+        assert_eq!(list.chunks[0].capacity(), FIRST_CHUNK_IDS, "one id holds the seed");
+        let mut capacities = vec![FIRST_CHUNK_IDS];
+        for id in 2..=ID_CHUNK_IDS as u64 + 1 {
+            list.push(id);
+            let first = list.chunks[0].capacity();
+            if capacities.last() != Some(&first) {
+                assert_eq!(first, 2 * capacities.last().expect("the seed"), "a doubling");
+                capacities.push(first);
+            }
+        }
+        assert_eq!(capacities.last(), Some(&ID_CHUNK_IDS), "the first chunk ends whole");
+        assert_eq!(list.chunks[1].capacity(), ID_CHUNK_IDS, "a later chunk is made whole");
+        assert_eq!(list.to_vec(), (1..=ID_CHUNK_IDS as u64 + 1).collect::<Vec<_>>());
     }
 
     /// A namespace's cold directory on `fs`: two sealed manifested files,
