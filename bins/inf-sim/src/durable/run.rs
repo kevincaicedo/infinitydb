@@ -602,6 +602,9 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
             return finish(report, &observer, &clock);
         }
         if marks_cut.as_mut().is_some_and(|cut| cut.due(&node)) {
+            // A break ahead of the samples takes the spend's own: the cut is
+            // the step check's last boundary.
+            tier_spend.sample(&node, step);
             break;
         }
         log_oracle.sample(&node, &mut report);
@@ -614,6 +617,8 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
         tier_oracle.sample(&node, &disk, scenario, &mut report);
         turn_shape.sample(&node);
         thief_premise.sample(&node, scenario, clock.now());
+        // The spend is judged at every boundary the traffic phase ends on:
+        // each break below follows this sample, and one above it takes it.
         tier_spend.sample(&node, step);
         if let Some(wedge) = ledger_wedge.as_mut() {
             wedge.observe(step, &node, &disk, clock.now());

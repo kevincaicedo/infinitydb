@@ -229,12 +229,11 @@ impl TierBudgetLeg {
             let load = TierBudgetLoad {
                 writers: 3,
                 ops_per_writer: ops,
-                keys_per_writer: keys,
                 think_ns_max: 0,
                 mem_budget: b"3mb",
                 mutable_permille: b"100",
                 maintain_slice,
-                values: TierBudgetValues::Mixed,
+                values: TierBudgetValues::Mixed { keys_per_writer: keys },
             };
             TierBudgetShape { leg: self, namespaces, first: load, rest: load }
         };
@@ -261,12 +260,11 @@ impl TierBudgetLeg {
                 let load = TierBudgetLoad {
                     writers: 6,
                     ops_per_writer: 14_000,
-                    keys_per_writer: 40,
                     think_ns_max: 0,
                     mem_budget: b"72mb",
                     mutable_permille: b"900",
                     maintain_slice: b"64mb",
-                    values: TierBudgetValues::Mixed,
+                    values: TierBudgetValues::Mixed { keys_per_writer: 40 },
                 };
                 TierBudgetShape { leg: self, namespaces: ONE, first: load, rest: load }
             }
@@ -283,11 +281,6 @@ pub struct TierBudgetLoad {
     /// Ops per writer (the other classes keep the scenario's
     /// `ops_per_writer`).
     pub ops_per_writer: u64,
-    /// Keys per writer: the namespace's live set is the writers' keys,
-    /// so a count whose live set is above the window is what a recovered
-    /// life seals at its first MAINTAIN (the other classes keep the
-    /// scenario's `keys_per_writer`).
-    pub keys_per_writer: u64,
     /// The longest think time between a writer's commands, drawn per
     /// command; 0 = none.
     pub think_ns_max: u64,
@@ -307,12 +300,11 @@ impl TierBudgetLoad {
     const HOSTILE_FIRST: TierBudgetLoad = TierBudgetLoad {
         writers: 12,
         ops_per_writer: 4_000,
-        keys_per_writer: 40,
         think_ns_max: 0,
         mem_budget: b"256mb",
         mutable_permille: b"10",
         maintain_slice: b"1mb",
-        values: TierBudgetValues::Mixed,
+        values: TierBudgetValues::Mixed { keys_per_writer: 40 },
     };
 
     /// The hostile leg's second namespace: one writer into an 8 MiB window
@@ -320,12 +312,11 @@ impl TierBudgetLoad {
     const HOSTILE_REST: TierBudgetLoad = TierBudgetLoad {
         writers: 1,
         ops_per_writer: 6_000,
-        keys_per_writer: 40,
         think_ns_max: 0,
         mem_budget: b"8mb",
         mutable_permille: b"100",
         maintain_slice: b"64kb",
-        values: TierBudgetValues::Mixed,
+        values: TierBudgetValues::Mixed { keys_per_writer: 40 },
     };
 
     /// The thief leg's first namespace: twelve writers of 3,000 `SET`s,
@@ -339,7 +330,6 @@ impl TierBudgetLoad {
     const THIEF: TierBudgetLoad = TierBudgetLoad {
         writers: 12,
         ops_per_writer: 3_000,
-        keys_per_writer: 3_000,
         think_ns_max: 0,
         mem_budget: b"128mb",
         mutable_permille: b"10",
@@ -356,7 +346,6 @@ impl TierBudgetLoad {
     const THIEF: TierBudgetLoad = TierBudgetLoad {
         writers: 2,
         ops_per_writer: 20_000,
-        keys_per_writer: 20_000,
         think_ns_max: 0,
         mem_budget: b"128mb",
         mutable_permille: b"100",
@@ -369,8 +358,11 @@ impl TierBudgetLoad {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TierBudgetValues {
     /// The lift regime's mix: `SET`s of 1–10 KiB, `GET`s and `DEL`s over
-    /// the writer's keys.
-    Mixed,
+    /// the writer's `keys_per_writer` keys. The namespace's live set is the
+    /// writers' keys, so a count whose live set is above the window is what
+    /// a recovered life seals at its first MAINTAIN (the other classes keep
+    /// the scenario's `keys_per_writer`).
+    Mixed { keys_per_writer: u64 },
     /// `SET`s alone, each of a new key (`k:<writer>:<sent>`), each value
     /// `value_bytes` long: every record lands once and stays live.
     SetOnlyUnique { value_bytes: usize },

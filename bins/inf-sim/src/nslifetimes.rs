@@ -49,10 +49,10 @@
 //! so no `CREATE` is refused and no more directories hold open files than
 //! namespaces live.
 //!
-//! The `pace` leg (O6's, steps of at most 201 µs): one namespace's one tier
+//! The `pace` leg (steps of at most 201 µs): one namespace's one tier
 //! file dropped with `tier_close_fail` and `tier_unlink_fail` armed once, so
 //! its close fails, then its retry's unlink, then the next unlink removes
-//! it. The `create-fault` leg (O7's): a tiered namespace's first create
+//! it. The `create-fault` leg: a tiered namespace's first create
 //! refused by `tier_create_fail` once, another's by `tier_create_post_fail`
 //! once, each residue's unlink held across a MAINTAIN; a third's failing on
 //! every attempt `CREATE_EVERY_ATTEMPTS` times; a fourth dropped while its
@@ -67,13 +67,13 @@
 //! `CREATE` answers `+OK`, the taken-name error, a tiered or a catalog
 //! capacity line, never an internal error; `HELD-WORKER`: the held-worker
 //! cycle's successor answers `+OK` only once no tier file of the dropped
-//! namespace is left on the disk; `RETIRE-STEP` (O3's per-step clause, every
+//! namespace is left on the disk; `RETIRE-STEP` (the retirement oracle's per-step clause, every
 //! leg, every step after recovery): every tier-file unlink is the worker's
-//! pass's and a step makes at most 8; `RETIRE-WINDOW` (O3's window, the
+//! pass's and a step makes at most 8; `RETIRE-WINDOW` (the retirement oracle's window, the
 //! full leg): once every dropped owner has drained, no tier file of a
-//! namespace dropped in the life is on the disk; `RETRY-PACE` (O6, every
+//! namespace dropped in the life is on the disk; `RETRY-PACE` (the retry-pace oracle, every
 //! leg): a failed close's or unlink's retry lies at least 1 ms after it;
-//! `FAILED-CREATE` (O7, the create-fault leg). Each engagement clause the
+//! `FAILED-CREATE` (the create-fault leg). Each engagement clause the
 //! run must meet is `VACUOUS` when missed (`engagement`).
 
 use std::collections::BTreeMap;
@@ -133,7 +133,7 @@ const SETTLE_ROUNDS: u32 = 64;
 const SETTLE_GAP_STEPS: u32 = 16;
 /// The full pass's namespaces: 8 a cell fill its 8 job positions.
 const FULL_PASS_VICTIMS: u32 = 8;
-/// The `pace` leg's largest step: O6's pace leg is judged at steps of at
+/// The `pace` leg's largest step: the retry-pace oracle's pace leg is judged at steps of at
 /// most 201 µs, so a retry the walk offers early lands within a step or two.
 const PACE_STEP_NS_MAX: u64 = 200_000;
 /// Failed creates the create-fault leg's every-attempt namespace meets
@@ -212,10 +212,10 @@ pub enum LifetimesLeg {
     /// 63 tiered namespaces flushed on one cell and no churn: no refusal,
     /// and no more directories with open files than namespaces live.
     Control,
-    /// O6's pace leg: one retiring file's close and its retry's unlink fail
+    /// The retry-pace oracle's pace leg: one retiring file's close and its retry's unlink fail
     /// once each, on steps of at most 201 µs.
     Pace,
-    /// O7's leg: failed creates, before and after their file exists, once,
+    /// The failed-create oracle's leg: failed creates, before and after their file exists, once,
     /// on every attempt and under a drop.
     CreateFault,
     /// The disk row: a live namespace's retired file failing its unlink
@@ -302,18 +302,18 @@ pub struct NsLifetimesReport {
     /// `ns_drop_tombstones` before the peer refusal and right after it.
     pub tombstones_settled: u64,
     pub tombstones_after_rollback: u64,
-    /// The most tier-file unlinks one judged step made (O3's per-step
+    /// The most tier-file unlinks one judged step made (the retirement oracle's per-step
     /// engagement reads 8).
     pub unlinks_step_max: u64,
-    /// Dropped namespaces O3's window read with no file left.
+    /// Dropped namespaces the retirement oracle's window read with no file left.
     pub window_dropped: u64,
-    /// Retries O6 judged: an attempt after a failure on its path.
+    /// Retries the retry-pace oracle judged: an attempt after a failure on its path.
     pub retries_judged: u64,
-    /// Failed creates O7 read.
+    /// Failed creates the failed-create oracle read.
     pub failed_creates: u64,
     /// The disk leg's `DISKFULL` refusals whose `used` was the sim disk's.
     pub disk_full_refusals: u64,
-    /// O3's windows: the files each opened with (life 1, the life after
+    /// The retirement oracle's windows: the files each opened with (life 1, the life after
     /// the cut) and the life after the cut's R0.
     pub window_files: u64,
     pub reboot_window_files: u64,
@@ -348,14 +348,14 @@ struct Run {
     /// The next key ordinal: every key of the run is a fresh name.
     next_key: u64,
     /// The drop clause (ADR-0156 D3): every dropped namespace's tier-file
-    /// unlink after its `+OK` is the worker's; with it, O3's per-step
+    /// unlink after its `+OK` is the worker's; with it, the retirement oracle's per-step
     /// clause.
     drops: crate::harness::drop_clause::DropClause,
-    /// O6: a failed close's or unlink's retry lies 1 ms after it.
+    /// The retry-pace oracle: a failed close's or unlink's retry lies 1 ms after it.
     pace: crate::harness::retry_pace::RetryPace,
-    /// O7: failed creates (the create-fault leg).
+    /// The failed-create oracle: failed creates (the create-fault leg).
     creates: crate::harness::create_clause::CreateClause,
-    /// O3's window: the life's MANIFEST names, R0 and the bill.
+    /// The retirement oracle's window: the life's MANIFEST names, R0 and the bill.
     window: crate::harness::retire_window::RetireWindow,
     /// The drops the harness read before this life's boot.
     life_drops: usize,
@@ -721,8 +721,8 @@ impl Run {
         Err(format!("the cells never held {held} positions"))
     }
 
-    /// Steps until every cell recovered (bounded); from then on O3's and
-    /// O7's clauses judge the life's unlinks and creates.
+    /// Steps until every cell recovered (bounded); from then on the retirement oracle's and
+    /// The failed-create oracle's clauses judge the life's unlinks and creates.
     fn recover(&mut self) -> Result<(), String> {
         self.step_until("recovery", |run| run.node.ready())?;
         self.drops.recovered(&self.disk);
@@ -748,7 +748,7 @@ impl Run {
         self.node.plane(cell).tier_retire_jobs_out_for_sim()
     }
 
-    /// Arms `point` once, as the leg's O6 point.
+    /// Arms `point` once, as the leg's retry-pace point.
     fn arm_retry_point(&mut self, point: &'static str) {
         self.pace.armed(point);
         inf_foundation::fault::arm(point, FaultSpec::Nth(1));
@@ -991,7 +991,7 @@ fn held_worker_accepted(run: &mut Run, id: u32, while_: &str) {
     }
 }
 
-/// Phase 4b, the full pass (O3's per-step engagement): `FULL_PASS_VICTIMS`
+/// Phase 4b, the full pass (the retirement oracle's per-step engagement): `FULL_PASS_VICTIMS`
 /// live namespaces, each flushed on cell 1 beside its file on cell 0, are
 /// dropped with the worker held, until cells 0 and 1 each hold their 8 job
 /// positions out; the worker then runs, and one pass may unlink only 8 of
@@ -1067,7 +1067,7 @@ fn retries_due(run: &Run) -> bool {
     last.is_none_or(|at| run.clock.now().0 >= at.0.saturating_add(1_000_000 + a))
 }
 
-/// Opens a retirement window (O3): the worker held, the node stepped until
+/// Opens a retirement window (the retirement oracle): the worker held, the node stepped until
 /// it is quiet with every retry due, then the worker released and, with no
 /// step between, the hold and the quiescence read again and the bill
 /// snapshot from the disk. Never quiet, or a hold at the instant of opening,
@@ -1155,7 +1155,7 @@ fn close_window(run: &mut Run, window: &Window) -> Result<(), String> {
     Ok(())
 }
 
-/// O3's window on the full leg: once every dropped owner on every cell has
+/// The retirement oracle's window on the full leg: once every dropped owner on every cell has
 /// drained (the caller's `wait_positions`), no tier file of a namespace
 /// dropped in this life is on the disk.
 fn retire_window(run: &mut Run) {
@@ -1563,7 +1563,8 @@ fn fold_report(run: Run) -> NsLifetimesReport {
     report
 }
 
-/// The pace and create-fault legs' engagement: O6's points, O7's points.
+/// The pace and create-fault legs' engagement: the retry-pace oracle's points,
+/// the failed-create oracle's points.
 fn leg_engagement(run: &mut Run) {
     let vacuous = match run.report.leg {
         LifetimesLeg::Pace | LifetimesLeg::Disk => run.pace.engagement(),
@@ -1602,10 +1603,10 @@ fn phases(run: &mut Run) -> Result<(), String> {
     peer_refusal(run, &mut admin)
 }
 
-/// O6's pace leg: one namespace flushed on cell 0, its one tier file
+/// The retry-pace oracle's pace leg: one namespace flushed on cell 0, its one tier file
 /// dropped with `tier_close_fail` and `tier_unlink_fail` armed once: the
 /// worker's close fails, then its retry's unlink, then the next unlink
-/// removes the file. O6 judges each retry's distance from its failure.
+/// removes the file. The retry-pace oracle judges each retry's distance from its failure.
 fn pace_leg(run: &mut Run, admin: &mut MiniClient) -> Result<(), String> {
     let ns = b"s00".to_vec();
     if run.create(admin, &ns)? != OK {
@@ -1668,7 +1669,7 @@ fn arm_residue_unlink_fail(run: &mut Run) {
     inf_foundation::fault::arm(inf_log::fault::TIER_UNLINK_FAIL, FaultSpec::Nth(1));
 }
 
-/// O7's create-fault leg: `f00`'s first create refused before its file
+/// The failed-create oracle's create-fault leg: `f00`'s first create refused before its file
 /// exists, `f01`'s after, each residue's unlink held across a MAINTAIN and
 /// `f01`'s residue's unlink failing once on its Live position; `f02`'s and
 /// `f03`'s creates failing on every attempt `CREATE_EVERY_ATTEMPTS` times,
@@ -1803,7 +1804,7 @@ fn disk_tier_bytes(run: &Run, cell: usize, id: u32) -> u64 {
         .sum()
 }
 
-/// The disk row (`RETIRE-CHARGE`), O6's points armed: a live namespace on
+/// The disk row (`RETIRE-CHARGE`), the retry-pace oracle's points armed: a live namespace on
 /// cell 0 fills until its first tier file seals, every key is deleted, and
 /// checkpoints retire the dead file while `tier_unlink_fail` fails each of
 /// its unlinks. With the budget clamped to the sim disk's bytes of the
@@ -2019,7 +2020,7 @@ fn flushed_live(run: &Run, count: usize) -> Vec<Vec<u8>> {
     names
 }
 
-/// The life after the cut's R0 (O3): a live namespace whose file the
+/// The life after the cut's R0 (the retirement oracle): a live namespace whose file the
 /// recovered MANIFEST names has every key deleted, and with the worker held
 /// checkpoints are taken until a landed swap retired the dead file, which
 /// the disk still holds and the latest MANIFEST no longer names.
@@ -2056,7 +2057,7 @@ fn reboot_r0(run: &mut Run) -> Result<(), String> {
     Ok(())
 }
 
-/// The life after the cut's window (O3, `REBOOT-BOUND`): `REBOOT_VICTIMS`
+/// The life after the cut's window (the retirement oracle, `REBOOT-BOUND`): `REBOOT_VICTIMS`
 /// flushed live namespaces dropped with the worker held beside R0's file,
 /// then the window opened and closed. Its R0 engagement: the window opened
 /// with R0 nonempty, else `VACUOUS RETIRE-R0`.
@@ -2126,7 +2127,7 @@ fn graceful_stop(run: &mut Run) -> Result<(), String> {
     Err(format!("the graceful stop never drained in {STOP_STEPS_MAX} steps"))
 }
 
-/// `RETIRE-STOP` (O3): after the graceful stop, no tier file of a namespace
+/// `RETIRE-STOP` (the retirement oracle): after the graceful stop, no tier file of a namespace
 /// dropped since the life's boot, and none of the window's R0, is on the
 /// disk. Engagement: the stop drained and a dropped namespace was read.
 fn retire_stop(run: &mut Run) {

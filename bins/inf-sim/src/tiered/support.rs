@@ -3,6 +3,7 @@
 //! `SCAN` walk, and reboot-until-ready.
 
 use super::*;
+use crate::durable::RoundTrip;
 use crate::limits::{SCAN_ORACLE_READS_MIN, SCAN_PAGE_SLOTS};
 
 /// Deterministic value bytes: a `tag:id:sent:` stamp cycled to `len`
@@ -576,12 +577,7 @@ fn walk_cell(
             report.scan_cold_pages += 1;
             report.scan_cold_reads += cold;
         }
-        let reads = PageReads {
-            cell_reads_outside: guard_before + page.cell_reads_before + guard_after,
-            cell_reads: page.cell_reads,
-            cell_read_steps: page.cell_read_steps,
-        };
-        count_page(report, cell, cursor, cold, reads);
+        count_page(report, cell, cursor, cold, PageReads::around(guard_before, &page, guard_after));
         let (next, named) = parse_scan_reply(&page.reply)
             .ok_or_else(|| format!("SCAN on cell {cell}: unparsable {}", preview(&page.reply)))?;
         keys.extend(named);
@@ -638,6 +634,19 @@ struct PageReads {
     cell_reads: u64,
     /// The steps among those in which the driver took a read or more.
     cell_read_steps: u64,
+}
+
+impl PageReads {
+    /// A page's readings from its round trip and the scrapes around it: the
+    /// reads in the scrape before it, the round trip's before the cell held
+    /// the whole command and the scrape's after it are each another reader's.
+    fn around(guard_before: u64, page: &RoundTrip, guard_after: u64) -> PageReads {
+        PageReads {
+            cell_reads_outside: guard_before + page.cell_reads_before + guard_after,
+            cell_reads: page.cell_reads,
+            cell_read_steps: page.cell_read_steps,
+        }
+    }
 }
 
 /// What the batching oracle makes of one page.
@@ -863,6 +872,63 @@ mod tests {
         ];
         for (outside, cell_reads, cell_read_steps, verdict) in rows {
             let reads = PageReads { cell_reads_outside: outside, cell_reads, cell_read_steps };
+            assert_eq!(judge(reads), verdict, "{reads:?}");
+        }
+    }
+
+    /// The report counts each verdict once, where its run reads it: a
+    /// violating page is judged and violating, with one line that names the
+    /// page and carries the oracle's token; a batched page is judged alone;
+    /// a page beside another reader is set aside; under the floor, nothing.
+    #[test]
+    fn count_page_counts_each_verdict_where_the_run_reads_it() {
+        let reads = |outside, cell_reads, cell_read_steps| PageReads {
+            cell_reads_outside: outside,
+            cell_reads,
+            cell_read_steps,
+        };
+        let counts = |report: &TieredNodeReport| {
+            (
+                report.scan_pages_judged,
+                report.scan_pages_violating,
+                report.scan_pages_set_aside,
+                report.violations.len(),
+            )
+        };
+        let mut report = TieredNodeReport::default();
+        count_page(&mut report, 2, 7, 3, reads(0, 16, 16));
+        assert_eq!(counts(&report), (1, 1, 0, 1), "a violating page");
+        let line = report.violations.first().expect("the violation's line");
+        assert!(line.contains("scan-one-read-an-entry"), "the oracle's token: {line}");
+        assert!(line.contains("cell 2 page at cursor 7"), "the page named: {line}");
+        count_page(&mut report, 2, 8, 3, reads(0, 16, 15));
+        assert_eq!(counts(&report), (2, 1, 0, 1), "a batched page");
+        count_page(&mut report, 2, 9, 3, reads(1, 16, 16));
+        assert_eq!(counts(&report), (2, 1, 1, 1), "a page set aside");
+        count_page(&mut report, 2, 0, 0, reads(0, 15, 15));
+        assert_eq!(counts(&report), (2, 1, 1, 1), "a page under the floor");
+    }
+
+    /// Each of a page's three outside terms alone sets a one-read-an-entry
+    /// page aside: a reading that dropped any of them would judge another
+    /// reader's reads as the page's.
+    #[test]
+    fn each_outside_term_alone_sets_the_page_aside() {
+        let page = |cell_reads_before| RoundTrip {
+            reply: Vec::new(),
+            cell_reads_before,
+            cell_reads: 16,
+            cell_read_steps: 16,
+        };
+        // (guard before, the round trip's before, guard after, verdict)
+        let rows = [
+            (0, 0, 0, PageVerdict::Violation),
+            (1, 0, 0, PageVerdict::SetAside),
+            (0, 1, 0, PageVerdict::SetAside),
+            (0, 0, 1, PageVerdict::SetAside),
+        ];
+        for (guard_before, before, guard_after, verdict) in rows {
+            let reads = PageReads::around(guard_before, &page(before), guard_after);
             assert_eq!(judge(reads), verdict, "{reads:?}");
         }
     }
