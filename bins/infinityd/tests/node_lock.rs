@@ -210,6 +210,26 @@ fn the_lock_rides_the_child() {
     assert_clean(&lock);
 }
 
+/// A node's piped stderr drains from its start: GNU `sleep` refuses one
+/// 96 KiB interval and writes it back whole in its error, more than a pipe
+/// holds (64 KiB on Linux), then exits. A pipe read only after the wait
+/// holds the stand-in at that write: it never exits, and its text stops at
+/// the pipe's capacity.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stand_ins_piped_stderr_drains_from_its_start() {
+    let dir = scratch("stderr-drain");
+    let lock = NodeLock::at(&dir, WAITS);
+    let interval = "x".repeat(96 << 10);
+    let mut node =
+        lock.stand_in().arg(&interval).stderr(Stdio::piped()).spawn().expect("a stand-in");
+    wait_until("the refused stand-in's exit", || node.try_wait().expect("try_wait").is_some());
+    let stderr = node.end_with_stderr().expect("a piped stderr");
+    assert!(stderr.contains(&interval), "the interval whole: {} bytes read", stderr.len());
+    drop(node);
+    assert_clean(&lock);
+}
+
 /// A served node's fd 0 is the box-wide `nodes` file, read-locked:
 /// the node binary keeps the lock it was handed until it exits.
 #[cfg(target_os = "linux")]
