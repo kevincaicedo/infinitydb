@@ -8,7 +8,7 @@ use inf_doc::MatchValue;
 use inf_doc::path::EvalLimits;
 
 use super::{CellIndexes, IdxMaintRefusal, Noted, insert_meter};
-use crate::index_maint::attach::Half;
+use crate::index_maint::attach::{Half, MeasurePlan, StopCause};
 use crate::index_maint::meter::{TapeBytes, count_keys, count_owed};
 use crate::index_maint::verdict::{Role, Site, Verdict, verdict};
 
@@ -38,27 +38,28 @@ impl CellIndexes {
         (root, TapeBytes(tape_bytes)): (MatchValue<'_>, TapeBytes),
         max_matches: u32,
     ) -> Result<MoveCount, IdxMaintRefusal> {
-        let Some(apart) = self.scratch.apart_ord() else { return Ok(MoveCount::Unowed) };
-        let mut plan = self.table.plan(Half::Move(self.scratch.noted_mask()));
-        debug_assert_eq!(plan.building(), Some(apart), "the plan's builder is the bracket's");
-        let (limits, caps) = (EvalLimits { max_matches }, self.limits);
-        if !count_owed(plan.len(), TapeBytes(tape_bytes), caps.count_threshold()) {
+        // The plant: the count returns at once, the tree as it stands.
+        if cfg!(inf_canary_move_unmeasured) {
             return Ok(MoveCount::Unowed);
         }
+        let Some((mut plan, apart)) = self.move_plan(tape_bytes) else {
+            return Ok(MoveCount::Unowed);
+        };
+        let (limits, caps) = (EvalLimits { max_matches }, self.limits);
         let mut meter = insert_meter(Site::Move, &caps);
-        let mut sums = self.scratch.new_sums;
-        let build_sum = self.scratch.apart_sum().unwrap_or_default();
-        let keys = self.scratch.write_keys.len();
+        let (begun, build_sum) = (self.scratch.new_sums, self.scratch.apart_sum());
+        let (mut sums, mut left_out) = (begun, self.scratch.noted_mask());
+        let (keys, mut start) = (self.scratch.write_keys.len(), meter.mark());
         let (mut holders, mut skips) = (None, 0u64);
         let CellIndexes { table, scratch, .. } = self;
         while let Some(mut index) = table.next(&mut plan) {
-            let role = index.role();
+            let (ord, role) = (index.ord(), index.role());
             if role != Role::Holder {
                 holders.get_or_insert(meter.charged());
             }
             // The build's rows go on its own sum, checked on the held ones.
             if role == Role::Building {
-                sums = sums.plus(build_sum.span());
+                sums = sums.plus(build_sum.unwrap_or_default().span());
             }
             let (mark, before) = (meter.mark(), sums);
             let key_buf = &mut scratch.key_buf;
@@ -67,16 +68,27 @@ impl CellIndexes {
             let Err(stop) = counted else { continue };
             match verdict(Site::Move, role, stop, keys) {
                 Verdict::Skip => {
-                    meter.skip(mark);
-                    sums = before;
                     skips += 1;
+                    // The plants: the skip leaves the meter as the stop left
+                    // it, or the sums with the stopped index's partial yield.
+                    if !cfg!(inf_canary_move_skip_spends) {
+                        meter.skip(mark);
+                    }
+                    if !cfg!(inf_canary_move_skip_keeps_sums) {
+                        sums = before;
+                    }
+                    // The plant: the skip takes the skipped index's bit.
+                    #[cfg(inf_canary_move_skip_strikes)]
+                    table.unkeep_for_canary(ord);
+                    // The plant: the count begins again without it.
+                    if cfg!(inf_canary_move_skip_recounts) {
+                        (left_out, sums) = (left_out | 1 << ord, begun);
+                        meter.skip(start);
+                        (start, plan) = (meter.mark(), table.plan(Half::Move(left_out)));
+                    }
                 }
                 Verdict::Stand => return Ok(MoveCount::Stands),
-                // The note is the plan's builder's, whichever index stopped.
-                // In range: an attach ordinal is below 64.
-                Verdict::Note(cause) => {
-                    return Ok(MoveCount::Noted(Noted { ord: apart as u8, cause }));
-                }
+                Verdict::Note(cause) => return Ok(noted(apart, cause)),
                 Verdict::Refuse(refusal) => return Err(refusal),
                 other @ (Verdict::Decline
                 | Verdict::Degrade(_)
@@ -98,4 +110,32 @@ impl CellIndexes {
         );
         Ok(MoveCount::Fits)
     }
+
+    /// A move's count's first steps: the bracket's never-kept builder, the
+    /// plan over the holders, the kept that wait and it, and T's test. `None`
+    /// where no count is owed.
+    fn move_plan(&self, tape_bytes: usize) -> Option<(MeasurePlan, Option<usize>)> {
+        let apart = self.scratch.apart_ord();
+        // The plant: the count owed whatever n × b, and over a kept builder.
+        let planted = cfg!(inf_canary_move_counts_under_t);
+        if apart.is_none() && !planted {
+            return None;
+        }
+        let plan = self.table.plan(Half::Move(self.scratch.noted_mask()));
+        debug_assert!(planted || plan.building() == apart, "the plan's builder is the bracket's");
+        let threshold = self.limits.count_threshold();
+        let owed = count_owed(plan.len(), TapeBytes(tape_bytes), threshold) || planted;
+        owed.then_some((plan, apart))
+    }
+}
+
+/// The note a count's stop takes: the plan's builder's, whichever index
+/// stopped. A note with no never-kept builder is a defect: it stands.
+fn noted(apart: Option<usize>, cause: StopCause) -> MoveCount {
+    let Some(ord) = apart else {
+        debug_assert!(false, "a move's count notes no builder");
+        return MoveCount::Stands;
+    };
+    // In range: an attach ordinal is below 64.
+    MoveCount::Noted(Noted { ord: ord as u8, cause })
 }

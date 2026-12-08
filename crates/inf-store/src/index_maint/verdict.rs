@@ -125,8 +125,17 @@ pub(crate) fn verdict(site: Site, role: Role, stop: EvalStop, keys: usize) -> Ve
         (Site::CommitHalf, Role::Holder) => Verdict::Degrade(StopCause::Sweep),
         (Site::Replay, Role::Holder) => Verdict::DiscardLoaded,
         // A move's count (ADR-0227 D15's move): a holder's stop ends it, a
-        // waiting kept one's is left out, the build's is its note.
+        // waiting kept one's is left out, the build's is its note. The plants:
+        // a held role's stop refuses the move, or notes the build; a kept
+        // one's ends the count.
+        (Site::Move, Role::Holder | Role::KeptCounted) if cfg!(inf_canary_move_refuses_held) => {
+            Verdict::Refuse(stop.refusal())
+        }
+        (Site::Move, Role::Holder | Role::KeptCounted) if cfg!(inf_canary_move_notes_past_held) => {
+            Verdict::Note(cause)
+        }
         (Site::Move, Role::Holder) => Verdict::Stand,
+        (Site::Move, Role::KeptCounted) if cfg!(inf_canary_move_kept_stop_ends) => Verdict::Stand,
         (Site::Move, Role::KeptCounted) => Verdict::Skip,
         (Site::Move, Role::Building) => Verdict::Note(cause),
         // A kept builder takes no count: its `old` run is staged with the

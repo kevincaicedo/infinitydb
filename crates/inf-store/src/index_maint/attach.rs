@@ -18,7 +18,7 @@ use crate::instance::InstanceIssuer;
 
 mod order;
 mod states;
-pub(crate) use order::{Half, HookSet, Measured, Owed, StoreTurn};
+pub(crate) use order::{Half, HookSet, MeasurePlan, Measured, Owed, StoreTurn};
 use states::{EntryStates, OrdinalMove};
 
 /// An index's state on this store (ADR-0223 table 2). `dropped` is absence
@@ -473,6 +473,13 @@ impl AttachTable {
         // The plant: the strike takes the bit at once.
         let kept = if cfg!(inf_canary_strike_at_once) { Kept::No } else { Kept::Struck(token) };
         self.states.set_kept(ord, kept);
+    }
+
+    /// The plant `inf_canary_move_skip_strikes`: a move's skip takes the
+    /// skipped index's *kept*, the strike ADR-0227 D15's move rejects.
+    #[cfg(inf_canary_move_skip_strikes)]
+    pub(crate) fn unkeep_for_canary(&mut self, ord: usize) {
+        self.states.set_kept(ord, Kept::No);
     }
 
     /// `finish_load`: a sidecar's complete stream is a holder of the tail.

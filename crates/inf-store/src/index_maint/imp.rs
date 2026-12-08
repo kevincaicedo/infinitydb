@@ -370,9 +370,10 @@ impl AliasCtx<'_> {
 /// An insert half's meter: a live prospect's and a move's count are the
 /// namespace's B; a tail's states and the in-place lane's meet the ceiling,
 /// never B (ADR-0223 D15, D19; ADR-0227 D15's move). The plants: the
-/// in-place lane, or a tail, meets B.
+/// in-place lane, or a tail, meets B; a move's count meets the ceiling.
 fn insert_meter(site: Site, caps: &MaintLimits) -> StateMeter {
-    let at_b = matches!(site, Site::Prospect | Site::Move)
+    let at_b = site == Site::Prospect
+        || (site == Site::Move && !cfg!(inf_canary_move_at_ceiling))
         || (site == Site::InPlace && cfg!(inf_canary_patch_at_namespace))
         || (site == Site::Replay && cfg!(inf_canary_replay_at_namespace));
     if at_b { StateMeter::insert(caps.insert_entries_max) } else { StateMeter::insert_unchanged() }
@@ -1689,7 +1690,8 @@ impl CellIndexes {
     /// the bracket, never kept, neither noted nor parked (ADR-0227 D15's move,
     /// rule 1). The store reads the source's state only where it does.
     pub(crate) fn move_owes_count(&self) -> bool {
-        self.scratch.apart_ord().is_some()
+        // The plant: a count owed over any bracket, a kept builder's too.
+        self.scratch.apart_ord().is_some() || cfg!(inf_canary_move_counts_under_t)
     }
 
     /// The publishing write ran (ADR-0223 D5, step 5): the record writer

@@ -1938,13 +1938,13 @@ fn a_kept_stop_in_a_move_leaves_the_build_walking() {
     ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
     let moved = renamed(&mut ks, (b"s", passed), NOW);
     assert!(moved.counted > 0, "VACUOUS: the move counted nothing");
-    assert_eq!(moved.counted, 2, "the count: the kept index and the build");
     assert_eq!(moved.answer, Ok(Ok(true)), "the move refused");
     settle(&mut ks, &[2], 64);
     let red = "the build parked for a document the held cannot hold";
     assert_eq!(phase(&ks, 2), AttachState::Converged, "{red}");
     assert_eq!(kept_struck(&ks, 1), 0, "the vetoed index lost its bit");
     assert_eq!(set_all(&mut ks, &[(b"u", past_b())]), flood(), "the vetoed index is not kept");
+    assert_eq!(moved.counted, 2, "the count: the kept index and the build");
 }
 
 /// W29 (ADR-0227 D15 rule 3), the model's `rvdeep2 (3, 1)`: a holder holds a
@@ -1961,12 +1961,12 @@ fn a_holder_past_b_ends_the_move_count() {
     ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
     let moved = renamed(&mut ks, (b"s", passed), NOW);
     assert!(moved.counted > 0, "VACUOUS: the move counted nothing");
-    assert_eq!(moved.counted, 1, "the holder's stop ended the count");
     assert_eq!(moved.answer, Ok(Ok(true)), "the move refused");
     settle(&mut ks, &[2], 64);
     let red = "the build parked for a document the held cannot hold";
     assert_eq!(phase(&ks, 2), AttachState::Converged, "{red}");
     assert_eq!(phase(&ks, 1), AttachState::Converged, "the holder stopped");
+    assert_eq!(moved.counted, 1, "the holder's stop ended the count");
 }
 
 /// W30 (ADR-0227 D15 rule 4), the model's `rv3 (2, 2, 3)`: two served indexes
@@ -2013,10 +2013,10 @@ fn a_skipped_kept_index_spends_nothing_and_keeps_its_bit() {
     ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
     let moved = renamed(&mut ks, (b"s", passed), NOW);
     assert!(moved.counted > 0, "VACUOUS: the move counted nothing");
-    assert_eq!(moved.counted, 4, "the count began again");
     assert_eq!(moved.answer, Ok(Ok(true)), "the move refused");
     let red = "the build parked for a document it holds beside the rest";
     assert!(matches!(phase(&ks, 4), AttachState::Building(_)), "{red}");
+    assert_eq!(moved.counted, 4, "the count began again");
     let u = zeros(&[("a", 599), ("c", 600)]);
     let red = "a write the skipped index cannot hold admitted";
     assert_eq!(set_all(&mut ks, &[(b"u", u)]), flood(), "{red}");
@@ -2052,10 +2052,10 @@ fn two_skips_spend_within_their_line() {
     ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
     let moved = renamed(&mut ks, (b"s", passed), NOW);
     assert!(moved.counted > 0, "VACUOUS: the move counted nothing");
-    assert_eq!(moved.counted, 5, "the count began again");
     assert_eq!(moved.answer, Ok(Ok(true)), "the move refused");
     let red = "the build parked for a document it holds beside the rest";
     assert!(matches!(phase(&ks, 5), AttachState::Building(_)), "{red}");
+    assert_eq!(moved.counted, 5, "the count began again");
 }
 
 /// W33 (ADR-0227 D15 rule 1), the model's `q5 (1, 2, 1) deep`: a served index

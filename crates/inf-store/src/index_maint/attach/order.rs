@@ -60,6 +60,9 @@ pub(crate) struct MeasurePlan {
     building_kept: bool,
     /// The planned indexes whose entries the half does not push.
     counted: u64,
+    /// The plant `inf_canary_move_count_ordinal`: a move's plan yields the
+    /// holders and the kept in plain ordinal order.
+    ordinal: bool,
 }
 
 impl MeasurePlan {
@@ -200,6 +203,7 @@ impl AttachTable {
             building: None,
             building_kept: false,
             counted: 0,
+            ordinal: matches!(half, Half::Move(_)) && cfg!(inf_canary_move_count_ordinal),
         };
         // Only the insert halves read *kept* (ADR-0223 D18). The plant: step
         // 4 counts no kept index.
@@ -301,7 +305,10 @@ impl AttachTable {
         let building_first = cfg!(inf_canary_building_measured_first) && plan.building.is_some();
         // The plant: a kept builder is measured after the other kept.
         let kept_leads = plan.building_kept && !cfg!(inf_canary_kept_walker_last);
-        let holder = if building_first { None } else { plan.holders.next() };
+        // The plant: a kept index of a lower ordinal before a holder.
+        let kept_first = plan.ordinal
+            && plan.kept.mask().trailing_zeros() < plan.holders.mask().trailing_zeros();
+        let holder = if building_first || kept_first { None } else { plan.holders.next() };
         let (ord, role) = if let Some(ord) = holder {
             (ord, Role::Holder)
         } else if !(kept_leads && plan.building.is_some())
