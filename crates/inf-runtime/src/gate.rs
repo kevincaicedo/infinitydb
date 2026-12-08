@@ -2691,20 +2691,42 @@ mod tests {
         Orphaned,
     }
 
-    thread_local! {
-        /// The values [`Counted`] took on this thread: their count and sum.
-        static ORPHANED: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// Values given to a cleanup: their count and sum.
+    #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+    struct Orphans {
+        count: u64,
+        sum: u64,
     }
 
-    /// A cleanup that counts the values it takes, so a test reads what a
-    /// gate handed to its cleanup.
+    impl Orphans {
+        fn take(&mut self, value: u64) {
+            self.count += 1;
+            self.sum = self.sum.wrapping_add(value);
+        }
+
+        /// What [`Counted`] took on this thread since `before`.
+        fn counted_since(before: Orphans) -> Orphans {
+            let now = ORPHANED.with(Cell::get);
+            Orphans { count: now.count - before.count, sum: now.sum.wrapping_sub(before.sum) }
+        }
+    }
+
+    thread_local! {
+        /// The values [`Counted`] took on this thread.
+        static ORPHANED: Cell<Orphans> = const { Cell::new(Orphans { count: 0, sum: 0 }) };
+    }
+
+    /// A cleanup that counts the values it takes, so a gate's model reads
+    /// what the gate handed to its cleanup. Each gate's model runs on it:
+    /// on [`DropValue`] a value its cleanup skipped or took twice is unseen.
     struct Counted;
 
     impl Cleanup<u64> for Counted {
         fn orphan(value: u64) {
             ORPHANED.with(|taken| {
-                let (count, sum) = taken.get();
-                taken.set((count + 1, sum.wrapping_add(value)));
+                let mut orphans = taken.get();
+                orphans.take(value);
+                taken.set(orphans);
             });
         }
     }
@@ -2712,17 +2734,9 @@ mod tests {
     /// The model's cleanup and round trips: what the gate's must equal.
     #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
     struct FabricTally {
-        orphaned: u64,
-        orphaned_sum: u64,
+        orphans: Orphans,
         trips: u64,
         trips_sum: u64,
-    }
-
-    impl FabricTally {
-        fn orphan(&mut self, value: u64) {
-            self.orphaned += 1;
-            self.orphaned_sum = self.orphaned_sum.wrapping_add(value);
-        }
     }
 
     /// Seeded operations on a fabric gate of 8 holders and 8 units, against
@@ -2741,7 +2755,7 @@ mod tests {
         let mut finished: Vec<u64> = Vec::new();
         let (mut stale, mut full) = (0u64, 0u64);
         let mut tally = FabricTally::default();
-        let taken_before = ORPHANED.with(Cell::get);
+        let before = ORPHANED.with(Cell::get);
         let mut waits: Vec<(u64, GateWait<'_, u64, Counted>)> = Vec::new();
         let mut rng = inf_foundation::rng::SplitMix64::new(0x6761_7465_0000_00E6);
         let mut cx = Context::from_waker(Waker::noop());
@@ -2804,19 +2818,19 @@ mod tests {
                             model.remove(&key);
                             finished.push(key);
                             orphan_frees += 1;
-                            tally.orphan(value);
+                            tally.orphans.take(value);
                             Delivery::Orphan
                         }
                         Some(FabricModel::Delivered(_)) => {
                             seconds += 1;
                             stale += 1;
-                            tally.orphan(value);
+                            tally.orphans.take(value);
                             Delivery::Orphan
                         }
                         None => {
                             unknown += 1;
                             stale += 1;
-                            tally.orphan(value);
+                            tally.orphans.take(value);
                             Delivery::Orphan
                         }
                     };
@@ -2849,7 +2863,7 @@ mod tests {
                             model.remove(&key);
                             finished.push(key);
                             parked_drops += 1;
-                            tally.orphan(value);
+                            tally.orphans.take(value);
                         }
                         FabricModel::Orphaned => {
                             model.remove(&key);
@@ -2868,10 +2882,8 @@ mod tests {
                 (gate.round_trips().count(), gate.round_trips().sum())
             };
             assert_eq!((count, sum), (tally.trips, tally.trips_sum), "fabric-trips: step {step}");
-            let (taken, taken_sum) = ORPHANED.with(Cell::get);
-            let cleaned = (taken - taken_before.0, taken_sum.wrapping_sub(taken_before.1));
-            let expected = (tally.orphaned, tally.orphaned_sum);
-            assert_eq!(cleaned, expected, "fabric-cleanup: step {step}");
+            let cleaned = Orphans::counted_since(before);
+            assert_eq!(cleaned, tally.orphans, "fabric-cleanup: step {step}");
         }
         assert!(orphan_frees > 0, "VACUOUS: no orphan met its late completion");
         assert!(seconds > 0, "VACUOUS: no delivered holder met a second completion");
@@ -3148,8 +3160,9 @@ mod tests {
         );
     }
 
-    /// A keyed gate of `cap` on a census of its own.
-    fn keyed_gate<V>(cap: Cap) -> KeyedGate<u64, V> {
+    /// A keyed gate of `cap` on a census of its own, its values orphaned
+    /// to the cleanup `C`.
+    fn keyed_gate<V, C: Cleanup<V>>(cap: Cap) -> KeyedGate<u64, V, C> {
         let (census, _mark) = CapCensus::new(inf_foundation::CellId(0));
         KeyedGate::build(cap, &census).expect("the test gate")
     }
@@ -3203,13 +3216,15 @@ mod tests {
     }
 
     /// The keyed gate's table (ADR-0149 D4 with ADR-0177 D4's hold) as a
-    /// model of its own: holders by id, routes by key, no code shared.
+    /// model of its own: holders by id, routes by key, the values its
+    /// cleanup takes, no code shared.
     #[derive(Default)]
     struct Model {
         holders: BTreeMap<u32, ModelHolder>,
         routes: BTreeMap<u64, u32>,
         next: u32,
         full: u64,
+        orphans: Orphans,
     }
 
     impl Model {
@@ -3217,13 +3232,17 @@ mod tests {
             self.holders.remove(&id);
         }
 
-        /// A wait leaves: its route if it awaits, its holder unless held.
+        /// A wait leaves: its route if it awaits, a value delivered to it
+        /// to the cleanup, its holder unless held.
         fn drop_wait(&mut self, id: u32, key: u64) {
             let Some(holder) = self.holders.get_mut(&id) else { return };
-            if holder.state == ModelState::Awaiting {
-                self.routes.remove(&key);
+            match core::mem::replace(&mut holder.state, ModelState::Orphaned) {
+                ModelState::Awaiting => {
+                    self.routes.remove(&key);
+                }
+                ModelState::Delivered(value) => self.orphans.take(value),
+                ModelState::Orphaned => {}
             }
-            holder.state = ModelState::Orphaned;
             if !holder.held {
                 self.free(id);
             }
@@ -3232,7 +3251,9 @@ mod tests {
 
     /// Seeded operations on a keyed gate of 8 over 12 keys, against
     /// [`Model`]: every answer, and after every step the holders and routes
-    /// held, equal the model's. A wait dropped under its hold keeps its
+    /// held and the values the gate's cleanup took (a counting one), equal
+    /// the model's: a completion no route takes and a delivered value
+    /// dropped with its wait, each once. A wait dropped under its hold keeps its
     /// slot until the release (ADR-0177 D4). Planted, that drop frees the
     /// slot, so the gate holds one slot fewer than the model, and the old
     /// hold could read the slot's next occupant. A granted permit
@@ -3242,15 +3263,15 @@ mod tests {
     fn the_keyed_gate_holds_what_its_model_holds() {
         const CAP: usize = 8;
         const KEYS: u64 = 12;
-        let gate: KeyedGate<u64, u64> =
+        let gate: KeyedGate<u64, u64, Counted> =
             keyed_gate(Cap::entries::<{ CAP as u32 }>("test-keyed-holders", CapFill::Serving));
         let mut model = Model::default();
-        let mut waits: Vec<(KeyedWait<u64, u64>, u32, u64)> = Vec::new();
+        let before = ORPHANED.with(Cell::get);
+        let mut waits: Vec<(KeyedWait<u64, u64, Counted>, u32, u64)> = Vec::new();
         let mut holds: Vec<(GateHold, u32)> = Vec::new();
         let mut rng = inf_foundation::rng::SplitMix64::new(0x6B65_7965_6400_0013);
         let mut cx = Context::from_waker(Waker::noop());
-        let mut held_drops = 0u32;
-        let mut permit_drops = 0u32;
+        let (mut held_drops, mut permit_drops, mut unrouted, mut delivered_drops) = (0u32, 0, 0, 0);
         for step in 0..20_000u32 {
             let pick = |rng: &mut inf_foundation::rng::SplitMix64, n: usize| {
                 usize::try_from(rng.next_u64() % n as u64).expect("a small index")
@@ -3307,7 +3328,11 @@ mod tests {
                             holder.state = ModelState::Delivered(value);
                             Delivery::Delivered
                         }
-                        None => Delivery::Orphan,
+                        None => {
+                            unrouted += 1;
+                            model.orphans.take(value);
+                            Delivery::Orphan
+                        }
                     };
                     assert_eq!(gate.complete(key, value), expected, "step {step}: key {key}");
                 }
@@ -3333,8 +3358,10 @@ mod tests {
                 3 if !waits.is_empty() => {
                     let at = pick(&mut rng, waits.len());
                     let (wait, id, key) = waits.swap_remove(at);
-                    if model.holders.get(&id).is_some_and(|holder| holder.held) {
-                        held_drops += 1;
+                    if let Some(holder) = model.holders.get(&id) {
+                        held_drops += u32::from(holder.held);
+                        delivered_drops +=
+                            u32::from(matches!(holder.state, ModelState::Delivered(_)));
                     }
                     drop(wait);
                     model.drop_wait(id, key);
@@ -3358,10 +3385,14 @@ mod tests {
             assert_eq!(gate.pending(), model.holders.len(), "slots-held: step {step}");
             assert_eq!(gate.routes(), model.routes.len(), "routes-held: step {step}");
             assert_eq!(gate.full(), model.full, "full-counted: step {step}");
+            let cleaned = Orphans::counted_since(before);
+            assert_eq!(cleaned, model.orphans, "keyed-cleanup: step {step}");
         }
         assert!(held_drops > 0, "VACUOUS: no wait was dropped under its hold");
         assert!(permit_drops > 0, "VACUOUS: no granted permit was dropped");
         assert!(model.full > 0, "VACUOUS: the gate never filled");
+        assert!(unrouted > 0, "VACUOUS: no completion found its key unrouted");
+        assert!(delivered_drops > 0, "VACUOUS: no delivered value was dropped with its wait");
     }
 
     /// 1,000 waits on one key, each polled once, so it is queued on its node

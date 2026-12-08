@@ -1037,7 +1037,21 @@ impl<F: SegmentFs> DurableCell<F> {
     /// in this state a still-pinned walk or a stamped-but-uncommitted
     /// retirement can only mean the transition aborted.
     pub fn ckpt_transition_idle(&self) -> bool {
-        matches!(self.ckpt.phase, CkptPhase::Idle) && self.manifest.idle()
+        self.ckpt_transition().is_ok()
+    }
+
+    /// `Ok` when no checkpoint or MANIFEST transition is open, else the
+    /// term that holds, the checkpoint first: the one definition the stop
+    /// drain and the reconciliation signal both read, so a term added
+    /// here reaches both.
+    fn ckpt_transition(&self) -> Result<(), DrainHold> {
+        if !matches!(self.ckpt.phase, CkptPhase::Idle) {
+            return Err(DrainHold::CheckpointOpen);
+        }
+        if !self.manifest.idle() {
+            return Err(DrainHold::ManifestOpen);
+        }
+        Ok(())
     }
 
     /// Registers one gated `always` ack (counter only; the reply's pending
@@ -1716,13 +1730,7 @@ impl<F: SegmentFs> DurableCell<F> {
         if let Some(due) = self.commit.due() {
             return Err(DrainHold::BarrierOwed(due));
         }
-        if !matches!(self.ckpt.phase, CkptPhase::Idle) {
-            return Err(DrainHold::CheckpointOpen);
-        }
-        if !self.manifest.idle() {
-            return Err(DrainHold::ManifestOpen);
-        }
-        Ok(())
+        self.ckpt_transition()
     }
 
     /// `barrier_class_degraded` (ADR-0086 D7): the window's mean

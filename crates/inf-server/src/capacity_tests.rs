@@ -110,9 +110,15 @@ fn the_gates_holders_stop_at_the_keys_index_field() {
 
 /// A node whose `H` passes the key's index field builds no plane: `PlaneBuildError::Gate`
 /// from the plane's build, before its executor allocates a slot. At two cells `C` = 2^19 + 1
-/// connection slots of 32 units pass 2^24 alone.
+/// connection slots of 32 units pass 2^24 alone. The refusal's bytes are read from this
+/// thread's allocation counters (the test binary's counting allocator): a check moved after
+/// the executor's build answers the same `Gate` having requested its slots, gigabytes.
 #[test]
 fn a_node_whose_holders_pass_the_field_builds_no_plane() {
+    /// A reader of this thread's counters, which the test binary's global allocator keeps.
+    static METER: inf_alloc::CountingAllocator = inf_alloc::CountingAllocator::new();
+    /// The refused build's requests, at most: a few census rows, no slot array.
+    const REFUSAL_BYTES_MAX: u64 = 1 << 20;
     let cells = inf_foundation::CellCount::new(2).expect("two cells");
     let capacity = crate::config::BootCapacity::new((1 << 20) + 2, cells).expect("C fits");
     let config = crate::config::ConfigStore::default().with_boot_capacity(capacity);
@@ -121,6 +127,11 @@ fn a_node_whose_holders_pass_the_field_builds_no_plane() {
     let fabric = fabric.into_iter().nth(1).expect("cell 1");
     let cfg = inf_store::StoreConfig::default();
     let seed = KeyspaceSeed::Uncataloged { cfg, specs: Vec::new() };
+    let probe_from = METER.thread_bytes();
+    drop(core::hint::black_box(vec![0u8; 4096]));
+    let probe = METER.thread_bytes() - probe_from;
+    assert!(probe >= 4096, "VACUOUS: this thread's requests are not counted ({probe} B)");
+    let from = METER.thread_bytes();
     let built: Result<(ServerPlane, _, _, _), _> = ServerPlane::new(
         CellId(1),
         2,
@@ -132,8 +143,10 @@ fn a_node_whose_holders_pass_the_field_builds_no_plane() {
         NoopObserver,
         false,
     );
+    let requested = METER.thread_bytes() - from;
     let refused = built.err().expect("H past the field refuses the plane");
     assert_eq!(refused, PlaneBuildError::Gate(CapError::Layout));
+    assert!(requested <= REFUSAL_BYTES_MAX, "the refused build requested {requested} B");
 }
 
 /// Runs `rig` a round at a time until `done` holds, at most `ROUNDS_MAX` rounds; a wait that
