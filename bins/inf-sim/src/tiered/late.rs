@@ -1200,9 +1200,9 @@ fn phase_8(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdic
 /// cell, each `SET` to a value at the blob threshold, so each is one extent
 /// file in the namespace's `cold/`, durable before its `+OK` (`always`).
 /// A key's cell is its slot's, so the keys are found, not chosen: one is
-/// written only while its cell has fewer, and the search stops at eight
-/// times the keys the cells need (each cell's share is about one in
-/// `cells`). A refused `SET`, or a cell left short, is a violation.
+/// written only while its cell has fewer, and the search stops at
+/// [`LISTING_RESIDUE_KEYS_PER_EXTENT`] keys an extent the cells need. A
+/// refused `SET`, or a cell left short, is a violation.
 fn listing_residue(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -> Verdict {
     // The planted canary writes no residue: every sweep then fits one batch,
     // and the draw's engagement check must read it unengaged.
@@ -1212,7 +1212,7 @@ fn listing_residue(cx: &mut Late<'_>, node: &mut Node, audit: &mut MiniClient) -
     let cells = cx.scenario.cells;
     let want = LISTING_RESIDUE_EXTENTS_PER_CELL;
     let mut owned = vec![0usize; usize::from(cells)];
-    let keys_max = 8 * want * usize::from(cells);
+    let keys_max = LISTING_RESIDUE_KEYS_PER_EXTENT * want * usize::from(cells);
     for key_index in 0..keys_max {
         if owned.iter().all(|&count| count >= want) {
             break;

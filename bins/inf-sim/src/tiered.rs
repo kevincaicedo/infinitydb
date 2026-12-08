@@ -236,6 +236,12 @@ pub struct TieredScenario {
 /// its repeats.
 const LISTING_RESIDUE_EXTENTS_PER_CELL: usize = 3 * inf_log::limits::LISTING_BATCH_NAMES;
 
+/// The residue writer's search, in keys tried per extent the cells need: a
+/// key's cell is its slot's, each cell's share about one in `cells`, so the
+/// search allows an uneven draw eight times over. Past it the writer stops,
+/// and the run's violation names each cell's count against its need.
+const LISTING_RESIDUE_KEYS_PER_EXTENT: usize = 8;
+
 impl TieredScenario {
     #[must_use]
     pub fn m4_tiered(seed: u64) -> TieredScenario {
