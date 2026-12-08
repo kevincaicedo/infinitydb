@@ -330,7 +330,7 @@ impl MaintScratch {
             key_off,
             new_start: 0,
             new_end: 0,
-            charged: 0,
+            charged: HoldersCharged::default(),
             old: [OldRun::EMPTY; 2],
             // In range: a named key is at most `MAX_KEY_LEN` bytes.
             key_len: if named { key.len() as u8 } else { 0 },

@@ -1743,7 +1743,6 @@ fn a_hook_shortage_leaves_a_holder_kept() {
 /// and the served index converges. Uncounted, the build would take the
 /// document by the diff and converge, and the served index's walk park at it.
 #[test]
-#[ignore = "red until the move's count is built (ADR-0227 D15)"]
 fn a_move_under_a_build_keeps_the_served_index() {
     let mut ks = keyspace(&["$.h[*]".to_string()]);
     for key in [&b"d0"[..], b"d1"] {
@@ -1926,7 +1925,6 @@ fn a_move_under_t_or_a_kept_build_counts_nothing() {
 /// kept one past B and leaves it out: admitted, the build goes on and
 /// converges, and the kept one keeps its bit.
 #[test]
-#[ignore = "red until the move's count is built (ADR-0227 D15)"]
 fn a_kept_stop_in_a_move_leaves_the_build_walking() {
     let mut ks = keyspace(&["$.x[*]".to_string()]);
     vetoed_by_an_over(&mut ks);
@@ -1954,7 +1952,6 @@ fn a_kept_stop_in_a_move_leaves_the_build_walking() {
 /// holder under the ceiling, so step 1 notes nothing. The holder's stop ends
 /// the move's count: nothing refused, nothing noted, and the build goes on.
 #[test]
-#[ignore = "red until the move's count is built (ADR-0227 D15)"]
 fn a_holder_past_b_ends_the_move_count() {
     let doc = format!(r#"{{"x":{},"y":[1,2,3]}}"#, array(1_100, "0"));
     let (mut ks, passed) = behind_a_build(&["$.x[*]", "$.y[*]"], &doc, &[]);
@@ -1978,7 +1975,6 @@ fn a_holder_past_b_ends_the_move_count() {
 /// and notes the build beside the first: it parks at the `RENAME`'s commit,
 /// and the first served index's walk converges.
 #[test]
-#[ignore = "red until the move's count is built (ADR-0227 D15)"]
 fn a_move_the_build_cannot_hold_beside_any_kept_parks_it() {
     let doc = zeros(&[("a", 600), ("b", 600), ("c", 600)]);
     let (mut ks, passed) = behind_a_build(&["$.a[*]", "$.b[*]", "$.c[*]"], &doc, &[1, 2]);
@@ -2005,7 +2001,6 @@ fn a_move_the_build_cannot_hold_beside_any_kept_parks_it() {
 /// entry cap lowered, the skipped one stops on the entries' sum after part of
 /// its yield, which the skip takes back.
 #[test]
-#[ignore = "red until the move's count is built (ADR-0227 D15)"]
 fn a_skipped_kept_index_spends_nothing_and_keeps_its_bit() {
     let paths = ["$.a[*]", "$.b[*]", "$.c[*]", "$.d[*]"];
     let doc = zeros(&[("a", 599), ("b", 228), ("c", 227), ("d", 96)]);
@@ -2045,7 +2040,6 @@ fn a_skipped_kept_index_spends_nothing_and_keeps_its_bit() {
 /// the third. Both skips spend within B + 2 × (B − h), and the count walks
 /// each index once.
 #[test]
-#[ignore = "red until the move's count is built (ADR-0227 D15)"]
 fn two_skips_spend_within_their_line() {
     let paths = ["$.a[*]", "$.b[*]", "$.c[*]", "$.d[*]", "$.e[*]"];
     let doc = zeros(&[("a", 100), ("b", 950), ("c", 950), ("d", 100), ("e", 100)]);
@@ -2070,7 +2064,6 @@ fn two_skips_spend_within_their_line() {
 /// come first, so the kept one is left out and the build, which the holder
 /// cannot hold the document beside, parks.
 #[test]
-#[ignore = "red until the move's count is built (ADR-0227 D15)"]
 fn a_move_counts_the_holders_before_the_kept() {
     let doc = zeros(&[("a", 100), ("b", 998), ("c", 100)]);
     let (mut ks, passed) = behind_a_build(&["$.a[*]", "$.b[*]", "$.c[*]"], &doc, &[1]);
@@ -2091,7 +2084,6 @@ fn a_move_counts_the_holders_before_the_kept() {
 /// namespace's B: the build parks at the `RENAME`'s commit, as its own walk
 /// would park at the document.
 #[test]
-#[ignore = "red until the move's count is built (ADR-0227 D15)"]
 fn a_move_counts_at_the_namespace_b() {
     let doc = zeros(&[("a", 100), ("b", 1_000)]);
     let (mut ks, passed) = behind_a_build(&["$.a[*]", "$.b[*]"], &doc, &[]);

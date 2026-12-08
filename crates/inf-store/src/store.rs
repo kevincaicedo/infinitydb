@@ -1378,7 +1378,10 @@ impl CellStore {
         // The plant: the admit placed before the resolves, so a rename that
         // returns before its write has made one (ADR-0223 D5's placement).
         #[cfg(all(feature = "doc", inf_canary_admit_before_resolve))]
-        let early = self.idx_admit_move(source, target);
+        let early = {
+            let peeked = self.idx_peek_record(source);
+            self.idx_admit_move(source, target, peeked)
+        };
         if source == target {
             return Ok(self.exists(source, now));
         }
@@ -1407,15 +1410,18 @@ impl CellStore {
             RecordKind::String { raw } => WriteKind::String { raw },
             RecordKind::StringExtent => WriteKind::StringExtent,
             // After every resolve and early return, before the write (ADR-0223
-            // D5): the target's image is the source's, under the target's ref.
-            // The zero-index store's admit is a constant: no `Result` on its path.
+            // D5): the target's image is the source's, under the target's ref,
+            // and the source's record, resolved here, is what a first build's
+            // count reads (ADR-0227 D15's move). The zero-index store's admit is
+            // a constant: no `Result` on its path.
             #[cfg(all(feature = "doc", not(inf_canary_admit_before_resolve)))]
             RecordKind::JsonDoc if !self.idx.is_active() => {
                 WriteKind::JsonDoc(self.idx.unindexed())
             }
             #[cfg(all(feature = "doc", not(inf_canary_admit_before_resolve)))]
             RecordKind::JsonDoc => WriteKind::JsonDoc(
-                self.idx_admit_move(source, target).map_err(OpError::IndexMaintenance)?,
+                self.idx_admit_move(source, target, Some((source_addr, source_len)))
+                    .map_err(OpError::IndexMaintenance)?,
             ),
             #[cfg(all(feature = "doc", inf_canary_admit_before_resolve))]
             RecordKind::JsonDoc => WriteKind::JsonDoc(early.map_err(OpError::IndexMaintenance)?),

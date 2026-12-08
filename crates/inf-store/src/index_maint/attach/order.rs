@@ -31,6 +31,10 @@ pub(crate) enum Half {
     /// walking index evaluated; a kept one this walk struck absent
     /// (ADR-0223 D15, D18).
     Walk(WalkToken),
+    /// A moved document, counted for the bracket's first build: the holders,
+    /// the kept that wait, then the building one, each owed a count; `.0` the
+    /// noted, absent (ADR-0227 D15's move, rule 1).
+    Move(u64),
 }
 
 /// Which indexes a death's hook measures (ADR-0223 D4).
@@ -201,7 +205,7 @@ impl AttachTable {
         // 4 counts no kept index.
         let reads_kept = match half {
             Half::Insert(..) => !cfg!(inf_canary_kept_uncounted),
-            Half::Walk(_) => true,
+            Half::Walk(_) | Half::Move(_) => true,
             Half::Removal(_) | Half::Hook(_) => false,
         };
         let (unpruned, walking, absent) = match half {
@@ -209,6 +213,12 @@ impl AttachTable {
             // The pruned are planned too, for their count.
             Half::Insert(pruned, noted) => {
                 plan.counted = pruned;
+                (u64::MAX, None, noted)
+            }
+            // Every planned index is counted, none pushed: the target's rows
+            // are the source's `old` ones.
+            Half::Move(noted) => {
+                plan.counted = u64::MAX;
                 (u64::MAX, None, noted)
             }
             Half::Hook(HookSet::All) => (u64::MAX, None, 0),

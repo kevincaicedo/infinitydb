@@ -23,8 +23,8 @@ use super::attach::{
     StoreTurn, WalkBegin, WalkEnd, WalkToken,
 };
 use super::meter::{
-    EvalStop, MaintLimits, PhaseSums, Skips, StateMeter, TapeBytes, count_keys, count_owed,
-    eval_keys,
+    EvalStop, HoldersCharged, MaintLimits, PhaseSums, Skips, StateMeter, TapeBytes, count_keys,
+    count_owed, eval_keys,
 };
 use super::verdict::{Role, Site, Verdict, verdict};
 use crate::index_registry::{INDEXES_PER_NODE_MAX, IndexId, IndexMemory, IndexTree};
@@ -35,9 +35,11 @@ use crate::ordered::{Keep, OrderedMapError, PkRef};
 use crate::record::MAX_KEY_LEN;
 use crate::store::{CellStore, CopyResult, OpError, record_at};
 
+mod count;
 mod scratch;
 mod walk;
 
+use count::MoveCount;
 pub(crate) use scratch::SCRATCH_RETAINED_MAX;
 use scratch::{BuildShare, BuildSum, MaintScratch, ScratchMark, Span, Spans};
 
@@ -123,7 +125,7 @@ struct WriteKey {
     new_end: u32,
     /// What the holders' pass charged the key's removal meter, at most the
     /// ceiling 2²², so the building index's pass goes on from it.
-    charged: u32,
+    charged: HoldersCharged,
     old: [OldRun; 2],
     key_len: u8,
     /// False for an argv key longer than `MAX_KEY_LEN`: it cannot
@@ -365,11 +367,12 @@ impl AliasCtx<'_> {
     }
 }
 
-/// An insert half's meter: a live prospect's is the namespace's B; a tail's
-/// states and the in-place lane's meet the ceiling, never B (ADR-0223 D15,
-/// D19). The plants: the in-place lane, or a tail, meets B.
+/// An insert half's meter: a live prospect's and a move's count are the
+/// namespace's B; a tail's states and the in-place lane's meet the ceiling,
+/// never B (ADR-0223 D15, D19; ADR-0227 D15's move). The plants: the
+/// in-place lane, or a tail, meets B.
 fn insert_meter(site: Site, caps: &MaintLimits) -> StateMeter {
-    let at_b = site == Site::Prospect
+    let at_b = matches!(site, Site::Prospect | Site::Move)
         || (site == Site::InPlace && cfg!(inf_canary_patch_at_namespace))
         || (site == Site::Replay && cfg!(inf_canary_replay_at_namespace));
     if at_b { StateMeter::insert(caps.insert_entries_max) } else { StateMeter::insert_unchanged() }
@@ -1202,7 +1205,7 @@ impl CellIndexes {
         let start = self.scratch.old.len();
         let mut meter = match pass {
             OldPass::Holders => StateMeter::removal(&self.limits),
-            OldPass::Building => StateMeter::removal_after(&self.limits, u64::from(wk.charged)),
+            OldPass::Building => StateMeter::removal_after(&self.limits, wk.charged),
         };
         let measured = match root {
             Some(root) => self.measure_old(pass, wk.hash, root, &mut meter, max_matches),
@@ -1213,8 +1216,7 @@ impl CellIndexes {
         match pass {
             OldPass::Holders => {
                 wk.old[0] = run;
-                // In range: a meter charges at most its start, the ceiling 2²².
-                wk.charged = meter.charged() as u32;
+                wk.charged = meter.holders_charged();
             }
             OldPass::Building => wk.old[1] = run,
         }
@@ -1308,7 +1310,12 @@ impl CellIndexes {
                     Err(stop.refusal())
                 }
                 Verdict::Degrade(_) => Ok(OldEnd::Swept),
-                Verdict::Decline | Verdict::Park(_) | Verdict::Strike | Verdict::DiscardLoaded => {
+                Verdict::Decline
+                | Verdict::Park(_)
+                | Verdict::Strike
+                | Verdict::DiscardLoaded
+                | Verdict::Stand
+                | Verdict::Skip => {
                     debug_assert!(false, "step 1 neither declines, parks, strikes nor discards");
                     Err(stop.refusal())
                 }
@@ -1357,7 +1364,9 @@ impl CellIndexes {
                 | Verdict::Decline
                 | Verdict::Note(_)
                 | Verdict::Strike
-                | Verdict::DiscardLoaded) => {
+                | Verdict::DiscardLoaded
+                | Verdict::Stand
+                | Verdict::Skip) => {
                     debug_assert!(false, "a commit half sweeps or parks: {other:?}");
                     return CommitEnd::Swept;
                 }
@@ -1398,7 +1407,9 @@ impl CellIndexes {
             | Verdict::Degrade(_)
             | Verdict::Park(_)
             | Verdict::Strike
-            | Verdict::DiscardLoaded) => {
+            | Verdict::DiscardLoaded
+            | Verdict::Stand
+            | Verdict::Skip) => {
                 debug_assert!(false, "a building index's shortage at step 1 is noted: {other:?}");
                 Err(EvalStop::Scratch.refusal())
             }
@@ -1630,8 +1641,11 @@ impl CellIndexes {
 
     /// `admit_move`: a rename moves the handle, not the image, so the
     /// target's post-image is the source's pre-image under the target's
-    /// ref, staged from `old` with nothing evaluated, and the source's is
-    /// no document. One write publishes both.
+    /// ref, staged from `old`, and the source's is no document. One write
+    /// publishes both. Where the bracket's first build is owed it, `moved`,
+    /// the source's root and plain tape bytes, is counted for the build
+    /// before the stage, and the build's stop is its note (ADR-0227 D15's
+    /// move).
     ///
     /// # Errors
     /// `NoBracket`, `EntryFlood`, `ReserveMemory`, `ReserveIds`.
@@ -1639,6 +1653,8 @@ impl CellIndexes {
         &mut self,
         (source_hash, source): (u64, &[u8]),
         (target_hash, target): (u64, &[u8]),
+        moved: Option<(MatchValue<'_>, TapeBytes)>,
+        max_matches: u32,
     ) -> Result<IdxAdmit, IdxMaintRefusal> {
         if !self.active {
             return Ok(self.unindexed());
@@ -1654,10 +1670,26 @@ impl CellIndexes {
         self.discard_stage(source_slot);
         self.discard_stage(target_slot);
         let mark = self.scratch.mark();
-        let staged = self.stage_move(source_slot, target_slot, target_hash);
+        let counted =
+            moved.map_or(Ok(MoveCount::Unowed), |state| self.count_move(state, max_matches));
+        // The note cuts the build's rows of every key before the stage takes any.
+        let staged = counted.and_then(|counted| {
+            if let MoveCount::Noted(noted) = counted {
+                debug_assert!(self.scratch.build.is_some_and(|b| b.ord == noted.ord));
+                self.build_leaves(noted.cause);
+            }
+            self.stage_move(source_slot, target_slot, target_hash)
+        });
         debug_assert!(admit_site(lane, Stage::Image) == Site::Prospect, "a move stages an image");
         let slots = (target_slot, Some(source_slot));
         self.settle(lane, slots, mark, staged.map(|()| Stage::Image))
+    }
+
+    /// Whether a move owes the bracket's first build its count: one is in
+    /// the bracket, never kept, neither noted nor parked (ADR-0227 D15's move,
+    /// rule 1). The store reads the source's state only where it does.
+    pub(crate) fn move_owes_count(&self) -> bool {
+        self.scratch.apart_ord().is_some()
     }
 
     /// The publishing write ran (ADR-0223 D5, step 5): the record writer
@@ -1824,8 +1856,12 @@ impl CellIndexes {
                     }
                     Err(stop.refusal())
                 }
-                Verdict::Degrade(_) | Verdict::Park(_) | Verdict::Strike => {
-                    debug_assert!(false, "step 4 neither degrades, parks nor strikes");
+                Verdict::Degrade(_)
+                | Verdict::Park(_)
+                | Verdict::Strike
+                | Verdict::Stand
+                | Verdict::Skip => {
+                    debug_assert!(false, "step 4 neither degrades, parks, strikes nor skips");
                     Err(stop.refusal())
                 }
             };
@@ -1959,7 +1995,9 @@ impl CellIndexes {
             other @ (Verdict::Degrade(_)
             | Verdict::Park(_)
             | Verdict::Strike
-            | Verdict::DiscardLoaded) => {
+            | Verdict::DiscardLoaded
+            | Verdict::Stand
+            | Verdict::Skip) => {
                 debug_assert!(false, "a building index's stop at step 4 is noted: {other:?}");
                 Err(stop.refusal())
             }
@@ -2358,11 +2396,11 @@ impl<'c> BracketDiff<'_, 'c> {
         // The plant: every member charges the key's own meter, on from what
         // its pre-image charged.
         let key_charged = if cfg!(inf_canary_alias_members_share_walk) {
-            write_keys.iter().filter(|wk| wk.hash == hash).map(|wk| u64::from(wk.charged)).max()
+            write_keys.iter().filter(|wk| wk.hash == hash).map(|wk| wk.charged).max()
         } else {
             None
         };
-        let mut shared = StateMeter::removal_after(caps, key_charged.unwrap_or(0));
+        let mut shared = StateMeter::removal_after(caps, key_charged.unwrap_or_default());
         let mut swept = false;
         for member in view.members() {
             let Some(root) = ctx.doc_root(member) else { continue };
@@ -2399,7 +2437,9 @@ impl<'c> BracketDiff<'_, 'c> {
                     | Verdict::Decline
                     | Verdict::Note(_)
                     | Verdict::Strike
-                    | Verdict::DiscardLoaded) => {
+                    | Verdict::DiscardLoaded
+                    | Verdict::Stand
+                    | Verdict::Skip) => {
                         debug_assert!(false, "an alias member sweeps or parks: {other:?}");
                         table.stop(ord, stop.cause());
                     }
@@ -2762,9 +2802,32 @@ impl CellStore {
         &mut self,
         source: &[u8],
         target: &[u8],
+        record: Option<(inf_alloc::ArenaAddr, usize)>,
     ) -> Result<IdxAdmit, IdxMaintRefusal> {
         let (source_hash, target_hash) = (self.hash_key(source), self.hash_key(target));
-        self.idx.admit_move((source_hash, source), (target_hash, target))
+        // The count's test first (ADR-0227 D15's move): the source's header
+        // and root are read only where a first build is owed its count.
+        let owed = record.filter(|_| self.idx.move_owes_count());
+        let tape_bytes =
+            owed.map(|(addr, _)| self.json_canonical_len(record_at(&self.arena, addr)));
+        let max_matches = self.cfg.doc_max_path_matches;
+        let CellStore { arena, docs, idx, .. } = self;
+        let moved = owed.zip(tape_bytes).and_then(|((addr, len), bytes)| {
+            let root = doc::doc_root_at(arena, docs, addr, len);
+            debug_assert!(root.is_some(), "a renamed document's record has a root");
+            // Widening: a document is under 2³² bytes.
+            root.map(|root| (root, TapeBytes(bytes as usize)))
+        });
+        idx.admit_move((source_hash, source), (target_hash, target), moved, max_matches)
+    }
+
+    /// The source's record, peeked with no read side effect: the plant
+    /// `inf_canary_admit_before_resolve` admits before the rename resolves.
+    #[cfg(inf_canary_admit_before_resolve)]
+    pub(crate) fn idx_peek_record(&self, key: &[u8]) -> Option<(inf_alloc::ArenaAddr, usize)> {
+        let hash = self.hash_key(key);
+        let addr = self.index.find(hash, |addr| record_at(&self.arena, addr).key() == key)?;
+        Some((addr, record_at(&self.arena, addr).encoded_len()))
     }
 
     /// `COPY`'s mini-bracket on its target's store (ADR-0139 A1.1 rows 4

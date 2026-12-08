@@ -23,6 +23,9 @@ pub(crate) enum Site {
     CommitHalf,
     /// A replayed record, any half.
     Replay,
+    /// A `RENAME`'s count of the moved state for the bracket's first build
+    /// (ADR-0227 D15's move): the holders, the kept that wait, the build.
+    Move,
 }
 
 /// An index's role in a plan, in the order an insert half measures them
@@ -58,6 +61,12 @@ pub(crate) enum Verdict {
     Strike,
     /// Every loaded tree is discarded and the record applies.
     DiscardLoaded,
+    /// A move's count ends: nothing is refused and nothing noted, since the
+    /// holders hold the moved state already (ADR-0227 D15's move, rule 3).
+    Stand,
+    /// A kept index that waits is left out of a move's count, the meter and
+    /// the sums back where they stood before it, no bit taken (rule 4).
+    Skip,
 }
 
 /// The consequence of `stop` at `site` for an index of `role`, in a write
@@ -115,10 +124,16 @@ pub(crate) fn verdict(site: Site, role: Role, stop: EvalStop, keys: usize) -> Ve
         (Site::Hook, Role::Holder) => Verdict::Degrade(cause),
         (Site::CommitHalf, Role::Holder) => Verdict::Degrade(StopCause::Sweep),
         (Site::Replay, Role::Holder) => Verdict::DiscardLoaded,
+        // A move's count (ADR-0227 D15's move): a holder's stop ends it, a
+        // waiting kept one's is left out, the build's is its note.
+        (Site::Move, Role::Holder) => Verdict::Stand,
+        (Site::Move, Role::KeptCounted) => Verdict::Skip,
+        (Site::Move, Role::Building) => Verdict::Note(cause),
+        // A kept builder takes no count: its `old` run is staged with the
+        // holders' (rule 5).
         (Site::Step1 | Site::Hook | Site::CommitHalf, Role::KeptCounted)
-        | (Site::Replay, Role::KeptBuilding | Role::KeptCounted | Role::Building) => {
-            unplanned(site, role, cause)
-        }
+        | (Site::Replay, Role::KeptBuilding | Role::KeptCounted | Role::Building)
+        | (Site::Move, Role::KeptBuilding) => unplanned(site, role, cause),
     }
 }
 
@@ -212,6 +227,9 @@ mod tests {
                     }
                 }
                 assert_eq!(at(Site::Replay, Role::Holder), Verdict::DiscardLoaded);
+                assert_eq!(at(Site::Move, Role::Holder), Verdict::Stand, "{stop:?}");
+                assert_eq!(at(Site::Move, Role::KeptCounted), Verdict::Skip, "{stop:?}");
+                assert_eq!(at(Site::Move, Role::Building), Verdict::Note(cause(stop)));
             }
         }
     }

@@ -115,7 +115,9 @@ impl CellIndexes {
             | Verdict::Decline
             | Verdict::Degrade(_)
             | Verdict::Note(_)
-            | Verdict::DiscardLoaded) => {
+            | Verdict::DiscardLoaded
+            | Verdict::Stand
+            | Verdict::Skip) => {
                 debug_assert!(false, "a walk's stop strikes or parks: {other:?}");
                 stop.cause()
             }
@@ -243,7 +245,9 @@ impl CellIndexes {
                 | Verdict::Decline
                 | Verdict::Note(_)
                 | Verdict::Strike
-                | Verdict::DiscardLoaded) => {
+                | Verdict::DiscardLoaded
+                | Verdict::Stand
+                | Verdict::Skip) => {
                     debug_assert!(false, "a hook's stop degrades or parks: {other:?}");
                     stop.cause()
                 }

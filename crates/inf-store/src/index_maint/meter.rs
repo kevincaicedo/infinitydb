@@ -184,13 +184,16 @@ impl StateMeter {
     /// A removal half's (step 1, a hook, an alias member, a commit-half
     /// evaluation): the ceiling, 2²², whatever B is (ADR-0223 D15).
     pub(crate) fn removal(limits: &MaintLimits) -> StateMeter {
-        StateMeter::removal_after(limits, 0)
+        StateMeter::removal_after(limits, HoldersCharged::default())
     }
 
     /// Step 1's building pass: the ceiling less what the holders' pass
     /// charged the same state, so the two passes spend one meter.
-    pub(crate) fn removal_after(limits: &MaintLimits, charged: u64) -> StateMeter {
-        let start = limits.removal_entries_max;
+    pub(crate) fn removal_after(
+        limits: &MaintLimits,
+        HoldersCharged(charged): HoldersCharged,
+    ) -> StateMeter {
+        let (start, charged) = (limits.removal_entries_max, u64::from(charged));
         debug_assert!(charged <= start, "a pass charges at most its meter");
         let left = start.saturating_sub(charged);
         #[allow(clippy::disallowed_methods, reason = "meter: one a state (ADR-0223 D15)")]
@@ -218,6 +221,31 @@ impl StateMeter {
         self.charged
     }
 
+    /// What a removal pass charged, for the same key's next pass alone.
+    pub(crate) fn holders_charged(&self) -> HoldersCharged {
+        // In range: a removal meter charges at most its start, the ceiling 2²².
+        HoldersCharged(self.charged as u32)
+    }
+
+    /// Where the meter stands before a kept index of a move's count, for its
+    /// skip (ADR-0227 D15's move, rule 4).
+    pub(crate) fn mark(&self) -> MeterMark {
+        MeterMark { left: self.meter.left(), spent: self.spent }
+    }
+
+    /// Puts the meter back where `mark` stood: what was charged since stays
+    /// in `charged`, the work done, so a count's charges stay bounded by B
+    /// and one rewind a skip (ADR-0227 D15's move, rule 4).
+    pub(crate) fn skip(&mut self, MeterMark { left, spent }: MeterMark) {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "meter: a skip's rewind to its mark, the work kept, under the count's line \
+                      (ADR-0227 D15)"
+        )]
+        let meter = EntryMeter::with_limit(left);
+        (self.meter, self.spent) = (meter, spent);
+    }
+
     /// The next index's evaluation of the same state. The plant: one meter
     /// an evaluation, so nothing bounds a state's walks together.
     fn begin_evaluation(&mut self) -> Result<(), EvalStop> {
@@ -241,6 +269,22 @@ impl StateMeter {
             *self = StateMeter::insert_unchanged();
         }
     }
+}
+
+/// What step 1's holders' pass charged one key's removal meter, at most the
+/// ceiling 2²²: taken whole by the same key's building pass, through
+/// [`StateMeter::removal_after`], and read by nothing else. It was charged on
+/// the ceiling, not at B, and a hook can end what it measured before step 4,
+/// so a move's count walks the holders again instead (ADR-0227 D15's move).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct HoldersCharged(u32);
+
+/// A meter's place before a kept index of a move's count: its entries left
+/// and whether it was spent. Neither `Copy` nor `Clone`: one skip takes it
+/// (ADR-0227 D15's move, rule 4).
+pub(crate) struct MeterMark {
+    left: u64,
+    spent: bool,
 }
 
 /// A phase's sums over every index its states are measured under, pushed or

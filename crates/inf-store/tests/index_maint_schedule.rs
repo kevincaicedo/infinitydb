@@ -39,9 +39,13 @@
 //!   the held rows staged before it and the later keys' old ones, the
 //!   build's rows apart on top, so a refusal or a note falls where the sums
 //!   pass a cap (ADR-0223 D5, D15, D17).
-//! - `move_unmeasured`: a `RENAME` is refused only at its step 1, since a
-//!   move measures nothing (ADR-0223 D15), so a walk may converge over the
-//!   moved document unmeasured: such a document is held to the caps alone.
+//! - `move_counted`: a `RENAME` is refused only at its step 1; past T it
+//!   counts the moved document for a never-kept build left in its bracket,
+//!   the holders, the kept that wait, then the build, at B. The build parks
+//!   where it holds the document beside no largest set of the waiting kept
+//!   that the holders hold it with, and walks on where it holds it beside
+//!   every one: which a count leaves out is the engine's order's (ADR-0227
+//!   D15's move).
 //! - `move_carries`: a builder a `RENAME` leaves walking holds the moved
 //!   entry at the target at once, a kept one's with the holders' rows
 //!   (ADR-0223 D15, D18).
@@ -584,6 +588,13 @@ struct Engaged {
     move_under_build: u64,
     /// `RENAME`s that left a kept builder walking with the moved entry.
     move_kept_rows: u64,
+    /// `RENAME`s past T counted for a never-kept build, those whose count
+    /// noted it, and those that left a waiting kept index out. No floor on
+    /// the last: B is fixed here, so the residues that reach it are the
+    /// meter rows'.
+    move_counted: u64,
+    move_noted: u64,
+    move_skipped: u64,
     /// `EXPIRE`s and `PERSIST`s applied, each beside a live index.
     expires: u64,
     persists: u64,
@@ -612,6 +623,18 @@ struct Engaged {
     gate_first_key: u64,
     /// Family members' `Over`s that stopped a holder or the builder.
     alias_overs: u64,
+}
+
+/// What a `RENAME`'s count owes a never-kept build (ADR-0227 D15's move).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MoveJudged {
+    /// n × b ≤ T: no count.
+    Uncounted,
+    /// A holder's stop ended the count.
+    Stands,
+    /// Counted: whether its note is required, forbidden, and whether a
+    /// waiting kept index was left out.
+    Counted { required: bool, forbidden: bool, skipped: bool },
 }
 
 /// Step 1 of a bracket over two keys.
@@ -1870,10 +1893,9 @@ impl Judge {
     }
 
     /// `RENAME source target` in one bracket over both keys: step 1 is two
-    /// keys' (`begin_two`), and the move measures nothing (ADR-0223 D15), so
-    /// it is refused only there. The target's document is the source's;
-    /// moved with a builder in the bracket, it is measured by no meter at B,
-    /// and a walk may converge over it: it is held to the caps alone.
+    /// keys' (`begin_two`), and it is refused only there. The target's
+    /// document is the source's; past T a never-kept build in the bracket is
+    /// owed its count, which parks it or leaves it walking (`move_judged`).
     fn rename(
         &mut self,
         ks: &mut Keyspace,
@@ -1910,17 +1932,18 @@ impl Judge {
         };
         let build = self.builder(before, store);
         let builder = build.map(|ix| ix.id);
-        // O1, ADR-0223 D15 as accepted: a move measures nothing, so under a
-        // never-kept build the moved document is held to the caps alone. A
-        // kept builder's moved state was admitted at B with the kept counted.
-        // ADR-0223's successor counts the move and deletes this rule; R45's red
-        // row, `a_move_under_a_build_keeps_the_served_index`, turns green then.
-        let never_kept = build.filter(|ix| !ix.kept).is_some();
-        let walks_on = never_kept && !noted && matches!(value, Value::Doc { .. });
+        // A never-kept build left in the bracket is owed the moved state's
+        // count (ADR-0227 D15's move); a kept builder's moved state was
+        // admitted at B with the kept counted, and takes none (rule 5).
+        let never_kept = build.filter(|ix| !ix.kept);
+        let walks_on = never_kept.is_some() && !noted && matches!(value, Value::Doc { .. });
         engaged.move_under_build += u64::from(walks_on);
+        let judged = never_kept
+            .filter(|_| walks_on)
+            .map(|ix| (ix.id, self.move_judged(before, store, ix.path, &value)));
         let walking =
             build.filter(|ix| is_building(after[&ix.id])).map(|ix| (ix.id, ix.path, ix.kept));
-        let unmeasured = self.unmeasured[store].contains(&source) || walks_on;
+        let unmeasured = self.unmeasured[store].contains(&source);
         let volatile = self.volatile[store].contains(&source);
         self.store_doc(store, source, None);
         self.store_doc(store, target, Some(value.clone()));
@@ -1932,6 +1955,14 @@ impl Judge {
         }
         if let Some(id) = builder.filter(|_| noted) {
             self.noted_parked((before, &mut after), id, StopCause::OwnMeasure)?;
+        }
+        if let Some((id, judged)) = judged {
+            let parked = matches!(after[&id], Some(AttachState::Parked(_)));
+            engaged.move_noted += u64::from(parked);
+            Judge::move_parks(judged, parked, engaged)?;
+            if parked {
+                self.noted_parked((before, &mut after), id, StopCause::OwnMeasure)?;
+            }
         }
         // `move_carries`: the builder the move leaves walking holds the moved
         // entry at the target at once, a kept one's staged with the holders'
@@ -1954,6 +1985,61 @@ impl Judge {
             prop_assert_eq!(held, moved, "a builder's entry missing at a `RENAME`'s target");
         }
         prop_assert!(unmoved(before, &after), "a `RENAME` moved an index's state: {:?}", after);
+        Ok(())
+    }
+
+    /// What a `RENAME`'s count owes the store's never-kept build `build` over
+    /// the moved `value` (ADR-0227 D15's move), by the judge's own count over
+    /// its own states: nothing under T, nothing where a holder's stop ends it;
+    /// else the build's note is required where it holds the state beside no
+    /// largest set of the waiting kept that the holders hold it with, and
+    /// forbidden where it holds it beside every one.
+    fn move_judged(&self, before: &Phases, store: usize, build: Path, value: &Value) -> MoveJudged {
+        let holders = self.paths(before, store, is_holder);
+        let kept = self.kept_paths(before, store);
+        let indexes = u64::try_from(holders.len() + kept.len() + 1).expect("few indexes");
+        if indexes * value.tape_bytes() <= T {
+            return MoveJudged::Uncounted;
+        }
+        if !value.fits(Half::Insert, holders.iter().copied()) {
+            return MoveJudged::Stands;
+        }
+        let with = |set: u32| {
+            let chosen = kept.iter().enumerate().filter(move |(at, _)| set >> at & 1 == 1);
+            holders.iter().copied().chain(chosen.map(|(_, path)| *path))
+        };
+        let all = (1u32 << kept.len()) - 1;
+        let fitting: Vec<u32> =
+            (0..=all).filter(|&set| value.fits(Half::Insert, with(set))).collect();
+        let largest = fitting
+            .iter()
+            .filter(|&&set| !fitting.iter().any(|&other| other != set && other & set == set));
+        let beside: Vec<bool> =
+            largest.map(|&set| value.fits(Half::Insert, with(set).chain([build]))).collect();
+        MoveJudged::Counted {
+            required: beside.iter().all(|fits| !fits),
+            forbidden: beside.iter().all(|fits| *fits),
+            skipped: !fitting.contains(&all),
+        }
+    }
+
+    /// The count's verdict against the build's phase after the `RENAME`.
+    fn move_parks(judged: MoveJudged, parked: bool, engaged: &mut Engaged) -> TestCaseResult {
+        match judged {
+            MoveJudged::Uncounted => {
+                prop_assert!(!parked, "a `RENAME` under T parked its build");
+            }
+            // A holder's stop: nothing noted, the stage as built.
+            MoveJudged::Stands => {}
+            MoveJudged::Counted { required, forbidden, skipped } => {
+                engaged.move_counted += 1;
+                engaged.move_skipped += u64::from(skipped);
+                let red = "a builder converged over a moved document it was not counted for";
+                prop_assert!(!required || parked, "{}", red);
+                let red = "a build parked for a moved document it holds beside the rest";
+                prop_assert!(!forbidden || !parked, "{}", red);
+            }
+        }
         Ok(())
     }
 
@@ -2393,6 +2479,8 @@ fn a_schedule_keeps_every_index_state_judged() {
         ("two_keys", engaged.two_keys),
         ("shares_summed", engaged.shares_summed),
         ("move_under_build", engaged.move_under_build),
+        ("move_counted", engaged.move_counted),
+        ("move_noted", engaged.move_noted),
         ("expires", engaged.expires),
         ("persists", engaged.persists),
         ("pruned", engaged.pruned),
@@ -2408,6 +2496,8 @@ fn a_schedule_keeps_every_index_state_judged() {
     for (name, count) in floors {
         assert!(count > 0, "VACUOUS: {name} never reached ({engaged:?})");
     }
+    let (counted, noted) = (engaged.move_counted, engaged.move_noted);
+    println!("move_counted: {counted} move_noted: {noted} move_skipped: {}", engaged.move_skipped);
     // A run's cut, a gate's own key and its survival: each drawn often, not
     // once; a move that leaves a builder kept, under fewer draws.
     let floors = [
