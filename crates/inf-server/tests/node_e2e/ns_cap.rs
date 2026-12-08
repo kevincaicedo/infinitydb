@@ -198,18 +198,18 @@ fn a_durable_drop_at_the_cap_paces_once_then_is_accepted() {
     assert_eq!(after.dropped, vec![first + cap], "the 256 retired; the victim's tombstone stays");
 }
 
-/// A boot over the cap (ADR-0189 D7): a `META` with 4,096 tombstones, the
-/// decoder's bound, boots and serves on two cells; a memory `CREATE`
-/// proceeds; once every cell publishes past the boot's stamp, a durable
-/// `CREATE` is accepted, every tombstone retires, and (I) never fires.
-#[test]
-fn a_boot_with_4096_tombstones_serves_and_drains() {
-    let dir = temp_data_dir("cap-over-boot");
-    let entries = seed_tombstoned_meta(&dir, 4096, &[]);
+/// A boot over the cap (ADR-0189 D7): a `META` with `tombstones` past the
+/// cap boots and serves on `cells` cells; a memory `CREATE` proceeds; once
+/// every cell publishes past the boot's stamp, a durable `CREATE` is
+/// accepted, every tombstone retires, and (I) never fires.
+fn a_boot_over_the_cap_serves_and_drains(cells: u16, tombstones: u32) {
+    let dir = temp_data_dir(&format!("cap-over-boot-{cells}-{tombstones}"));
+    let entries = seed_tombstoned_meta(&dir, tombstones, &[]);
     assert!(entries.is_empty());
-    let node = Node::start_durable(2, &dir);
+    let node = Node::start_durable(cells, &dir);
     let control = Arc::clone(node.control.as_ref().expect("a durable node"));
-    assert_eq!(control.drop_tombstones(), 4096, "the book holds every tombstone");
+    let booked = usize::try_from(tombstones).expect("a u32 count fits usize");
+    assert_eq!(control.drop_tombstones(), booked, "the book holds every tombstone");
     let mut c = conn_on_cell(&node, 0);
     c.write_all(&cmd(&[b"INF.NS", b"CREATE", b"scratch", b"MODE", b"memory"])).expect("write");
     read_exactly(&mut c, b"+OK\r\n");
@@ -222,4 +222,23 @@ fn a_boot_with_4096_tombstones_serves_and_drains() {
     node.stop();
     std::fs::remove_dir_all(&dir).ok();
     assert!(after.dropped.is_empty(), "{} tombstones left", after.dropped.len());
+}
+
+/// 4,096 tombstones, the decoder's bound, on two cells.
+#[test]
+fn a_boot_with_4096_tombstones_serves_and_drains() {
+    a_boot_over_the_cap_serves_and_drains(2, 4096);
+}
+
+/// The decoder's bound on eight cells: every cell's publication gates the
+/// retirement, so the cells past the second are read too.
+#[test]
+fn a_boot_with_4096_tombstones_on_eight_cells_serves_and_drains() {
+    a_boot_over_the_cap_serves_and_drains(8, 4096);
+}
+
+/// One past the cap of 256: the least book a boot holds over the cap.
+#[test]
+fn a_boot_with_257_tombstones_serves_and_drains() {
+    a_boot_over_the_cap_serves_and_drains(2, 257);
 }

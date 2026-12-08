@@ -46,13 +46,7 @@ impl Booted {
         while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let mut text = String::new();
-        if let Some(mut pipe) = self.child.take_stderr() {
-            let _ = pipe.read_to_string(&mut text);
-        }
-        text
+        self.child.end_with_stderr().unwrap_or_default()
     }
 }
 

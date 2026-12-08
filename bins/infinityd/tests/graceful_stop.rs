@@ -568,9 +568,10 @@ impl Drop for Watchdog {
 
 /// The held leg's stop deadline. Before its transport's rows the stop takes
 /// its checkpoint, whose begin marker waits for its frame's seal and an
-/// everysec sync (up to a second), then its swap's barriers; at 2 s the
-/// deadline sometimes fired inside that checkpoint, before the transport.
-/// 5 s leaves the checkpoint's bound and the box's load their margin.
+/// everysec sync, then its swap's barriers: a bound not measured. At 2 s the
+/// deadline fired inside that checkpoint, before the transport, in 2 of 50
+/// runs (one at 2.22 s); 5 s is margin over the unmeasured bound and the
+/// box's load.
 #[cfg(target_os = "linux")]
 const HELD_STOP_DEADLINE_MS: u64 = 5_000;
 
@@ -617,7 +618,11 @@ fn a_held_control_thread_ends_the_stop_at_its_deadline() {
     let text = server.text();
     assert_eq!(status.code(), Some(1), "HELD_NODE_EXIT: {status}, not 1 — {text}");
     assert!(text.contains("stop drain timed out"), "HELD_NODE_EXIT: no timeout line: {text}");
-    assert!(text.contains("Transport"), "the stop waited on its transport: {text}");
+    // The line names the wait that holds the stop, the transport's, and
+    // that no cell drained.
+    assert!(text.contains(", held by "), "the timeout line names no hold: {text}");
+    assert!(text.contains("Transport"), "the stop's hold is its transport: {text}");
+    assert!(text.contains("(0 of 2 cells drained)"), "the drained cells' count: {text}");
 }
 
 /// A durable node whose every cell fails its first step after its

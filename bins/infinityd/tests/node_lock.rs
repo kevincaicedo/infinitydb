@@ -103,32 +103,10 @@ fn children() -> String {
 
 fn assert_clean<S: Scope>(lock: &NodeLock<S>) {
     for name in ["turnstile", "nodes"] {
-        assert!(free(lock.dir(), name), "{name} held: {}", takers(&lock.dir().join(name)));
+        assert!(free(lock.dir(), name), "held: {}", node::lock_takers(&lock.dir().join(name)));
     }
     assert_eq!(lock.live(), Live { process: 0, thread: 0, leased: false });
     assert_eq!(children().trim(), "", "this thread's children");
-}
-
-/// The processes `/proc/locks` names on one lock file (Linux), for a red.
-fn takers(path: &Path) -> String {
-    let Ok(ino) = std::fs::metadata(path).map(|metadata| metadata.ino()) else {
-        return format!("{} is gone", path.display());
-    };
-    let table = std::fs::read_to_string("/proc/locks").unwrap_or_default();
-    let mut found = Vec::new();
-    for line in table.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let Some(at) = fields.iter().position(|field| field.matches(':').count() == 2) else {
-            continue;
-        };
-        if at >= 2 && fields[at].ends_with(&format!(":{ino}")) {
-            let pid = fields[at - 1];
-            let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            let command = String::from_utf8_lossy(&command).replace('\0', " ");
-            found.push(format!("pid {pid} {} ({})", fields[at - 2], command.trim()));
-        }
-    }
-    format!("{}: {}", path.display(), found.join(", "))
 }
 
 fn unix_ms() -> u128 {
@@ -143,8 +121,11 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// A child process of this binary, killed and reaped on drop.
-struct ChildRun(std::process::Child);
+/// A child process of this binary, killed and reaped on drop. A piped
+/// stderr is drained from the start: [`ChildRun::finish`] reads the child's
+/// stdout to its end first, which a child blocked on a full stderr pipe
+/// never reaches.
+struct ChildRun(std::process::Child, Option<node::StderrDrain>);
 
 impl Drop for ChildRun {
     fn drop(&mut self) {
@@ -162,7 +143,9 @@ impl ChildRun {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         setup(&mut command);
-        Self(command.spawn().expect("spawn this test binary"))
+        let mut child = command.spawn().expect("spawn this test binary");
+        let stderr = child.stderr.take().map(node::StderrDrain::start);
+        Self(child, stderr)
     }
 
     fn writer(dir: &Path, exclusive: Duration, settle: Duration) -> Self {
@@ -186,10 +169,7 @@ impl ChildRun {
             }
         }
         let status = self.0.wait().expect("child wait");
-        let mut stderr = String::new();
-        if let Some(mut pipe) = self.0.stderr.take() {
-            let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
-        }
+        let stderr = self.1.take().map(node::StderrDrain::text).unwrap_or_default();
         assert!(status.success(), "the child failed: {status}: {stderr}");
         report.unwrap_or_else(|| panic!("the child reported nothing: {stderr}"))
     }
@@ -212,7 +192,7 @@ fn field(report: &str, key: &str) -> String {
 fn the_lock_rides_the_child() {
     let dir = scratch("rides");
     let lock = NodeLock::at(&dir, WAITS);
-    let mut raw = ChildRun(Command::new("sleep").arg("60").spawn().expect("raw sleep"));
+    let mut raw = ChildRun(Command::new("sleep").arg("60").spawn().expect("raw sleep"), None);
     assert!(free(&dir, "nodes"), "a raw command's child holds no lock");
     let _ = raw.0.kill();
     let _ = raw.0.wait();
@@ -315,8 +295,10 @@ fn a_first_start_waits_behind_a_waiting_writer() {
         returned_at
     });
     // The starter's start is counted before it waits: it asked while the
-    // writer waited, before the holder ends and lets the writer in.
-    wait_until("the first start asks", || lock.live().process == 2);
+    // writer waited, before the holder ends and lets the writer in. A start
+    // that passed the writer has returned: the wait ends there too, so the
+    // red is the ordering's below, however briefly its node lived.
+    wait_until("the first start asks", || lock.live().process == 2 || starter.is_finished());
     holder.kill().expect("end the holder");
     holder.wait().expect("reap the holder");
     let returned_at = starter.join().expect("the starter");
@@ -737,6 +719,8 @@ fn missing_binary() {
     match command.output() {
         Err(NodeError::Spawn(error)) => {
             assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            // The call's own error is kept: its OS code, ENOENT.
+            assert_eq!(error.raw_os_error(), Some(2), "{error}");
             // The error's text names the path, for the red a test prints.
             let missing = std::env::var_os(MISSING_BINARY).expect("the case sets the variable");
             assert!(error.to_string().contains(&*missing.to_string_lossy()), "{error}");

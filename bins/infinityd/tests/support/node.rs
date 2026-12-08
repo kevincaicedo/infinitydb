@@ -807,14 +807,16 @@ impl<S: Scope> NodeCommand<S> {
     /// Starts the command holding the lock shared: the child's standard
     /// input is the locked `nodes` description, so the lock lives as long
     /// as the child, and the returned [`Node`] kills and reaps it on drop.
+    /// A piped stderr is drained from the start ([`StderrDrain`]).
     pub fn spawn(self) -> Result<Node, NodeError> {
-        let program = self.program.clone();
+        let spawned = self.spawned();
         let (counted, mut command) = self.shared()?;
-        let child = command.spawn().map_err(|error| spawn_failed(&program, STARTED, error))?;
+        let mut child = command.spawn().map_err(|error| spawn_failed(&spawned, STARTED, error))?;
         // This process's copy of the description closes here: the child's
         // fd 0 is its only holder.
         drop(command);
-        Ok(Node { child, counted })
+        let stderr = child.stderr.take().map(StderrDrain::start);
+        Ok(Node { child, counted, stderr })
     }
 
     /// As [`NodeCommand::spawn`], for a child that exits by itself: waits
@@ -823,12 +825,12 @@ impl<S: Scope> NodeCommand<S> {
     pub fn output(mut self) -> Result<Output, NodeError> {
         self.stdout.get_or_insert_with(Stdio::piped);
         self.stderr.get_or_insert_with(Stdio::piped);
-        let program = self.program.clone();
+        let spawned = self.spawned();
         let (counted, mut command) = self.shared()?;
-        let child = command.spawn().map_err(|error| spawn_failed(&program, STARTED, error))?;
+        let child = command.spawn().map_err(|error| spawn_failed(&spawned, STARTED, error))?;
         drop(command);
         let output =
-            child.wait_with_output().map_err(|error| spawn_failed(&program, REAPED, error));
+            child.wait_with_output().map_err(|error| spawn_failed(&spawned, REAPED, error));
         drop(counted);
         output
     }
@@ -837,11 +839,12 @@ impl<S: Scope> NodeCommand<S> {
     /// standard input is null. The returned [`LeasedNode`] borrows the lease.
     pub fn spawn_under(self, lease: &ExclusiveLease<S>) -> Result<LeasedNode<'_>, NodeError> {
         assert_eq!(lease.flag.0.id, self.lock.state.id, "a lease starts its own lock's commands");
-        let program = self.program.clone();
+        let spawned = self.spawned();
         let Unlocked(mut command) = self.into_command();
         command.stdin(Stdio::null());
-        let child = command.spawn().map_err(|error| spawn_failed(&program, STARTED, error))?;
-        Ok(LeasedNode { child, lease: PhantomData })
+        let mut child = command.spawn().map_err(|error| spawn_failed(&spawned, STARTED, error))?;
+        let stderr = child.stderr.take().map(StderrDrain::start);
+        Ok(LeasedNode { child, stderr, lease: PhantomData })
     }
 
     /// The shared hold: counted, then the flag read (a leased process
@@ -872,6 +875,15 @@ impl<S: Scope> NodeCommand<S> {
         let Unlocked(mut command) = self.into_command();
         command.stdin(Stdio::from(nodes));
         Ok((counted, command))
+    }
+
+    /// The program a start spawns, as its failure names it: the shell that
+    /// sets a limit, then the program it execs.
+    fn spawned(&self) -> String {
+        match self.ulimit {
+            None => self.program.display().to_string(),
+            Some(_) => format!("sh (to set a limit and exec {})", self.program.display()),
+        }
     }
 
     fn into_command(self) -> Unlocked {
@@ -928,8 +940,11 @@ macro_rules! child_methods {
             self.child.stdout.take()
         }
 
-        pub fn take_stderr(&mut self) -> Option<ChildStderr> {
-            self.child.stderr.take()
+        /// Kills and reaps the child, then returns what it wrote to a piped
+        /// stderr, whole: `None` when its stderr was not piped.
+        pub fn end_with_stderr(&mut self) -> Option<String> {
+            kill_and_reap(&mut self.child);
+            self.stderr.take().map(StderrDrain::text)
         }
     };
 }
@@ -940,6 +955,7 @@ macro_rules! child_methods {
 pub struct Node {
     child: Child,
     counted: Counted,
+    stderr: Option<StderrDrain>,
 }
 
 impl Node {
@@ -962,6 +978,7 @@ impl Drop for Node {
 /// the child, unwinding included.
 pub struct LeasedNode<'lease> {
     child: Child,
+    stderr: Option<StderrDrain>,
     lease: PhantomData<&'lease ()>,
 }
 
@@ -992,9 +1009,40 @@ pub enum NodeError {
     LeasedHere,
     /// An ask in a process with this many live shared nodes of its own.
     NodesHere(u32),
-    /// The child could not be started or waited for (`ENOENT`, `EACCES`):
-    /// the error keeps its kind, and its text names the program.
-    Spawn(io::Error),
+    /// The child could not be started or waited for (`ENOENT`, `EACCES`).
+    Spawn(SpawnError),
+}
+
+/// A failed start or wait: the call's own error, its kind and OS code kept,
+/// and a text that names the program spawned (the shell, under a limit) and
+/// what failed. Only the text names a binary's path (ADR-0203): no field or
+/// accessor returns it, so no test can read the path back and start it.
+#[derive(Debug)]
+pub struct SpawnError {
+    error: io::Error,
+    text: String,
+}
+
+impl SpawnError {
+    pub fn kind(&self) -> io::ErrorKind {
+        self.error.kind()
+    }
+
+    pub fn raw_os_error(&self) -> Option<i32> {
+        self.error.raw_os_error()
+    }
+}
+
+impl fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for SpawnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
 }
 
 /// A lock path and why it cannot be used.
@@ -1055,12 +1103,10 @@ impl std::error::Error for NodeError {}
 const STARTED: &str = "did not start";
 const REAPED: &str = "could not be waited for";
 
-/// A spawn's or a wait's failure, its kind kept. Only an error's text names a
-/// binary's path (ADR-0203), so the program rides in the text, never in a
-/// field a test could read back and start.
-fn spawn_failed(program: &Path, what: &str, error: io::Error) -> NodeError {
-    let text = format!("{} {what}: {error}", program.display());
-    NodeError::Spawn(io::Error::new(error.kind(), text))
+/// A spawn's or a wait's failure, the call's error kept whole.
+fn spawn_failed(spawned: &str, what: &str, error: io::Error) -> NodeError {
+    let text = format!("{spawned} {what}: {error}");
+    NodeError::Spawn(SpawnError { error, text })
 }
 
 #[derive(Clone, Copy)]
@@ -1150,6 +1196,33 @@ fn now() -> Instant {
 /// and its tracer has not reaped it, which no wait of the parent can end.
 const REAP_BOUND: Duration = Duration::from_secs(20);
 
+/// The processes `/proc/locks` names on the file `path` (Linux), each with
+/// its lock's mode and command line: for a red that names who holds a lock.
+#[allow(clippy::disallowed_methods, reason = "test-only: a /proc read for a red's text")]
+pub fn lock_takers(path: &Path) -> String {
+    let Ok(ino) = std::fs::metadata(path).map(|metadata| metadata.ino()) else {
+        return format!("{} is gone", path.display());
+    };
+    let table = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+    let mut found = Vec::new();
+    for line in table.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // The `major:minor:inode` field, after the lock's mode and its pid.
+        let Some(at) = fields.iter().position(|field| field.matches(':').count() == 2) else {
+            continue;
+        };
+        let inode = fields[at].rsplit(':').next().and_then(|inode| inode.parse::<u64>().ok());
+        if at >= 2 && inode == Some(ino) {
+            let pid = fields[at - 1];
+            let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let command = String::from_utf8_lossy(&command).replace('\0', " ");
+            found.push(format!("pid {pid} {} ({})", fields[at - 2], command.trim()));
+        }
+    }
+    let found = if found.is_empty() { "none".to_owned() } else { found.join(", ") };
+    format!("{}: {found}", path.display())
+}
+
 /// Kills `child` and reaps it within [`REAP_BOUND`]; past it, says so and
 /// leaves the child unreaped, so no node's drop blocks without a bound.
 #[allow(clippy::disallowed_methods, reason = "test-only: a polled reap under a deadline")]
@@ -1167,6 +1240,42 @@ fn kill_and_reap(child: &mut Child) {
         child.id(),
         REAP_BOUND.as_secs()
     );
+}
+
+/// A child's piped stderr, read to its end on a thread of its own from the
+/// child's start. A pipe read only after the child's exit holds what its
+/// buffer holds (64 KiB on Linux): a child that writes more blocks on the
+/// write, never reaches the state its test waits for, and the test's red
+/// names a stall where the output would have named the cause.
+pub struct StderrDrain {
+    reader: std::thread::JoinHandle<io::Result<Vec<u8>>>,
+}
+
+impl StderrDrain {
+    pub fn start(mut pipe: ChildStderr) -> Self {
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            io::Read::read_to_end(&mut pipe, &mut bytes).map(|_| bytes)
+        });
+        Self { reader }
+    }
+
+    /// Everything the child wrote, once every holder of the pipe's write
+    /// end has closed it: the child's end. Read after the child is reaped;
+    /// a pipe still open [`REAP_BOUND`] later is named in place of its text,
+    /// so no read blocks without a bound.
+    #[allow(clippy::disallowed_methods, reason = "test-only: a polled join under a deadline")]
+    pub fn text(self) -> String {
+        let deadline = now() + REAP_BOUND;
+        while !self.reader.is_finished() {
+            if now() >= deadline {
+                return format!("(stderr: its pipe open {} s after the end)", REAP_BOUND.as_secs());
+            }
+            std::thread::sleep(POLL);
+        }
+        let bytes = self.reader.join().expect("the stderr reader").expect("read stderr");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
 }
 
 /// One lock, polled every 10 ms until `wait` has passed since `began`: a
