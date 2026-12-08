@@ -2,7 +2,7 @@
     clippy::disallowed_types,
     reason = "test target: std containers in test code, outside cell code (ADR-0163 D2)"
 )]
-//! The pre-apply index contract's pairing (ADR-0139 A1.1): a bracket is a
+//! The pre-apply index contract's pairing (ADR-0227 D13): a bracket is a
 //! token, the store's open mark and the cell's guard. A begin inside an open
 //! bracket, at any site, is refused `NoBracket` and leaves that bracket as it
 //! was; a bracket whose commit never ran is found at its guard's exit, and the
@@ -10,7 +10,7 @@
 //! ends. No live command degrades an index on this path: it is refused.
 //!
 //! Each document funnel admits its key in the open bracket before it writes
-//! (ADR-0223 D5): a post-image over a cap is refused there, a stage whose
+//! (ADR-0227 D5): a post-image over a cap is refused there, a stage whose
 //! record is not written applies nothing, and replay degrades rather than
 //! refuse.
 //!
@@ -279,7 +279,7 @@ fn a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted() {
 }
 
 /// A bracket whose token is lost after its body wrote, on a store with two
-/// `Ready` indexes, its prune leaving `$.w` out (ADR-0139 A1.1's lost path):
+/// `Ready` indexes, its prune leaving `$.w` out (ADR-0227 D13's lost path):
 /// the guard's exit closes `$.v`, before any other begin, and asks for the
 /// node-wide rebuild. A bracket that meets `$.v` answers the stopped window
 /// before the rebuild's apply and the walking one while its walk runs; a path
@@ -392,7 +392,7 @@ fn a_loss_during_a_first_walk_parks_it_and_the_index_stays_closed() {
 /// A document write with no bracket open, or in a bracket that did not note
 /// its key, is a defect of the plane: each funnel answers `NoBracket` before
 /// anything is evaluated, and the document, its version and the trees are as
-/// before (ADR-0223 D13, I1). The red: an admit that does not read the
+/// before (ADR-0227 D13, I1). The red: an admit that does not read the
 /// store's mark, which writes and leaves the tree stale.
 #[test]
 fn a_document_write_no_bracket_noted_is_refused_and_changes_nothing() {
@@ -445,7 +445,7 @@ fn a_write_set_at_its_cap_admits_and_one_key_past_it_is_refused() {
 }
 
 /// A document overwritten by a value that is not a document, or deleted,
-/// with no bracket open leaves its entries through its hook (ADR-0139 A1,
+/// with no bracket open leaves its entries through its hook (ADR-0227
 /// D4's overwrite row): after a `SET` over one document and a `DEL` of
 /// another, both trees equal the model. A `SET` the arena refuses keeps the
 /// document and its entries; one a bracket covers leaves them through the
@@ -484,7 +484,7 @@ fn an_overwrite_or_a_death_with_no_bracket_runs_the_old_documents_hook() {
     assert_eq!(counters.degraded_trips, 0, "no index degraded");
 }
 
-/// The flood boundary (ADR-0223 D5, I10): a document at 65,536 matches is
+/// The flood boundary (ADR-0227 D5, I10): a document at 65,536 matches is
 /// admitted; a root `JSON.SET` to 65,537, and the general lane's publication
 /// of the same post-image (`json_replace`, the store's half of `ARRAPPEND`
 /// and `MERGE`), are refused `EntryFlood` at the admit. The document's bytes,
@@ -514,7 +514,7 @@ fn a_post_image_over_the_cap_is_refused_at_its_admit() {
     assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
 }
 
-/// The in-place lane at the cap (ADR-0223 D5): a same-width `NUMINCRBY` on
+/// The in-place lane at the cap (ADR-0227 D5): a same-width `NUMINCRBY` on
 /// a document at 65,536 entries could add one, so its admit declines and the
 /// probe answers `Unsupported` with no byte changed; the general lane's exact
 /// admit then publishes the post-image. Under the cap the lane patches in
@@ -547,7 +547,7 @@ fn the_in_place_lane_declines_at_the_cap_and_the_general_lane_decides() {
     assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
 }
 
-/// An admit whose record is not written (ADR-0223 D5, I8): a `JSON.SET`
+/// An admit whose record is not written (ADR-0227 D5, I8): a `JSON.SET`
 /// whose document arena refuses the image after its admit, and a `RENAME`
 /// whose record arena refuses the target's record after its move admit.
 /// Each stage is dropped at the commit-half, `staged_at_close` counts it, and
@@ -596,7 +596,7 @@ fn a_stage_whose_record_is_not_written_applies_nothing() {
     assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
 }
 
-/// The admit sits after every resolve (ADR-0223 D5, I8): a `RENAME` whose
+/// The admit sits after every resolve (ADR-0227 D5, I8): a `RENAME` whose
 /// source has expired, onto a live target, and a `RENAME` of a key onto
 /// itself return before their write and make no admit. The expired source's
 /// entry leaves through its death; none lands under the target's ref. The
@@ -627,7 +627,7 @@ fn a_rename_that_returns_before_its_write_makes_no_admit() {
     assert_eq!(tree(&ks, DB0, IDX_V), expected(&[(b"far", 2)]), "the move's stage applied");
 }
 
-/// Recovery never refuses (ADR-0223 D5's replay arm, I10): a replayed record
+/// Recovery never refuses (ADR-0227 D5's replay arm, I10): a replayed record
 /// whose post-image floods degrades every live index, and the record
 /// applies. With the replay dial off no bracket is open: the record applies
 /// and nothing is maintained or degraded.
@@ -769,7 +769,7 @@ fn backing(ks: &Keyspace, ids: &[IndexId]) -> Vec<OrderedMapMemory> {
     ids.iter().map(|&id| ks.idx_tree(DB0, id).expect("attached").memory()).collect()
 }
 
-/// An admit refused at any try of its reservation (ADR-0139 D5, I3): the
+/// An admit refused at any try of its reservation (ADR-0227 D5, I3): the
 /// allocator refuses the k-th chunk, page or head of a first write into an
 /// `I64` and a `Utf8` tree, swept over every k until the write is admitted.
 /// Each refusal answers `Reserve` with the document absent and every tree's
@@ -806,7 +806,7 @@ fn a_refused_admit_gives_back_what_it_took_at_every_try() {
     assert_eq!(ks.idx_backing().reserve_short, 0, "the admitted write drew what it owned");
 }
 
-/// A write that inserts nothing is never refused for capacity (ADR-0139 D5,
+/// A write that inserts nothing is never refused for capacity (ADR-0227 D5,
 /// I6): with every allocation refused, a `DEL` and a `JSON.SET` that shrinks
 /// a document are admitted and the tree equals the model. The control: under
 /// the same refusal, a write whose inserts need a chunk is refused.
@@ -830,7 +830,7 @@ fn a_write_that_inserts_nothing_is_never_refused_for_capacity() {
     assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no index degraded");
 }
 
-/// A close keeps the chunk the next write needs and nothing more (ADR-0139
+/// A close keeps the chunk the next write needs and nothing more (ADR-0227
 /// D5's release, I3, falsifier 1's first suspect): over one-entry writes of
 /// new keys, every chunk a reservation took is a chunk the trees still hold,
 /// so no bracket takes a chunk and frees it, and no owned draw found nothing.

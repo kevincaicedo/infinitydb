@@ -31,13 +31,13 @@
 //!   over an empty namespace each begin in turn and end, against
 //!   `turn_one_store_64_sync`, the same 64 jobs ticked with no budget (the
 //!   tick's sync alone). Their difference bounds what the picks cost (the
-//!   store's turn worked out a slice, ADR-0223 D16) with the 64 walks.
+//!   store's turn worked out a slice, ADR-0227 D16) with the 64 walks.
 //!
 //! - `walk_4idx_1k`, `walk_64idx_1k`, `walk_64idx_2k` — the walk of the last
 //!   of 4 or 64 indexes over 2,000 documents of at most 1 or 2 KiB, the
 //!   others converged: median ns a document and the counts a document
-//!   (ADR-0223 D15's skip: 0 at n × b ≤ T, 63 at 64 × 2 KiB; else `VACUOUS`).
-//! - `walk_utf8_250` — A1's weight (ADR-0223 A1 rule 1): a walk over documents of
+//!   (ADR-0227 D15's skip: 0 at n × b ≤ T, 63 at 64 × 2 KiB; else `VACUOUS`).
+//! - `walk_utf8_250` — A1's weight (ADR-0227 D20 rule 1): a walk over documents of
 //!   `WEIGHT_STRINGS` strings of 250 B sharing a 234 B prefix, median ns a charge
 //!   (a tick's ns over its `charges`), run twice by the same binary, beside
 //!   `walk_s05_corpus`, S05's documents, its control. `row=walk_weight` prints
@@ -51,7 +51,7 @@
 //! - `tick_1_job`, `tick_2_jobs`, `tick_64_jobs` — a tick that slices one
 //!   document or one group (`max_docs` = `max_steps` = 1) of one store's walk
 //!   among 64 stores, with 1, 2 or 64 jobs of one store each, median ns a tick
-//!   over 15 rounds of 20,000 ticks (ADR-0223 D16). Every job begins its walk
+//!   over 15 rounds of 20,000 ticks (ADR-0227 D16). Every job begins its walk
 //!   at its store's turn, so the 64 walks are open while a tick slices one.
 //!   `tick_64_ends` — a tick in which 64 empty stores' walks begin and end,
 //!   timed `TICK_ENDS_BATCH` ticks at once. The 1-job and 64-job rows and the
@@ -214,7 +214,7 @@ fn turn_rows() {
     println!("row=turn_64_walks_one_tick ns_over_sync={:.1}", ended - synced);
 }
 
-/// Rounds of a tick row (ADR-0223 D16), each of `INF_TICKS_PER_ROUND` ticks.
+/// Rounds of a tick row (ADR-0227 D16), each of `INF_TICKS_PER_ROUND` ticks.
 const TICK_ROUNDS: usize = 15;
 const TICKS_PER_ROUND: usize = 20_000;
 /// A tick that slices one document or one group of one store's walk.
@@ -321,7 +321,7 @@ impl TickRow {
 }
 
 /// One round of a slice row: `ticks` ticks of one slice over `jobs` jobs of 64
-/// stores (ADR-0223 D16), on a fresh keyspace whose jobs all began their walks
+/// stores (ADR-0227 D16), on a fresh keyspace whose jobs all began their walks
 /// in untimed ticks, the store that walks alone or one of two holding the
 /// documents of a round, the others a 64th of it: no walk ends in a round.
 /// Its ns a tick, the picks made and the picks owed.
@@ -412,7 +412,7 @@ fn tick_verdict(
     if cost - spread > reject_ns { "REJECT" } else { "PASS" }
 }
 
-/// The tick rows (ADR-0223 D16): a tick at 64 jobs of 64 stores over one job
+/// The tick rows (ADR-0227 D16): a tick at 64 jobs of 64 stores over one job
 /// (none queued), each a slice of one store's walk, with its two-job control;
 /// and a tick in which 64 empty stores' walks end. Each row runs twice, an
 /// A/A. A round of each slice row runs in turn (1 job, 64, 1, 64, 2), and of
@@ -570,7 +570,7 @@ fn sweep_walk(label: &str, indexes: u32, bytes: usize) -> (f64, u64) {
 }
 
 /// The walk of one index on `path` over `docs` copies of `json`: median ns a
-/// charge, a tick's ns over its `charges` (ADR-0223 A1 rule 1), and the
+/// charge, a tick's ns over its `charges` (ADR-0227 D20 rule 1), and the
 /// entries each document inserted.
 fn sweep_walk_charges(
     label: &str,

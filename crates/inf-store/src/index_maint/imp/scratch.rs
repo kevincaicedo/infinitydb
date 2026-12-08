@@ -1,4 +1,4 @@
-//! A bracket's scratch (ADR-0139 D10; ADR-0223 D10, D17): the pre- and
+//! A bracket's scratch (ADR-0227 D10; ADR-0227 D10, D17): the pre- and
 //! post-image entry sets, their sums, the write-set table and the death-side
 //! buffers, one per store, reused across brackets.
 
@@ -20,19 +20,19 @@ pub(super) struct MaintScratch {
     /// True once `write_keys` is sorted by hash (wide sets only).
     pub(super) write_keys_sorted: bool,
     /// Bit `ord` set ⇒ the prune skipped both evaluations for that
-    /// index this bracket (ADR-0139 D6).
+    /// index this bracket (ADR-0227 D6).
     pub(super) prune_mask: u64,
     /// Bit `ord` set ⇒ the bracket can touch the index: the blast
     /// radius of every degrade that names "the participating set".
-    /// Complete at open (ADR-0139 D12).
+    /// Complete at open (ADR-0227 D12).
     pub(super) participating: u64,
     /// Bit `ord` set ⇔ that index's tree holds the open bracket's
-    /// reservation (ADR-0139 D5), from its admit to the commit-half.
+    /// reservation (ADR-0227 D5), from its admit to the commit-half.
     pub(super) reserved: u64,
     /// The building index whose stop the bracket noted: out of the rest
-    /// of it, parked at its end if a key changed (ADR-0223 D17).
+    /// of it, parked at its end if a key changed (ADR-0227 D17).
     pub(super) noted: Option<Noted>,
-    /// The bracket's builder while it takes part in it (ADR-0223 D17,
+    /// The bracket's builder while it takes part in it (ADR-0227 D17,
     /// D18): set at step 1, `None` after it leaves, in a replay and where
     /// the store has none.
     pub(super) build: Option<BuildShare>,
@@ -47,7 +47,7 @@ pub(super) struct MaintScratch {
 // past 64 would wrap the shifts in release).
 const _: () = assert!(INDEXES_PER_NODE_MAX <= 64, "attach-block bitmasks are u64");
 
-/// The most scratch a store holds between commands (ADR-0139 D10):
+/// The most scratch a store holds between commands (ADR-0227 D10):
 /// every buffer at its retention bound — the two encoded-key
 /// buffers, the write-set table, the three entry sets.
 pub(crate) const SCRATCH_RETAINED_MAX: u64 =
@@ -73,7 +73,7 @@ impl MaintScratch {
 
     /// The sums after a state's measure: the live rows it pushed since
     /// `start`, each on its share's sum, its counted share gone with the
-    /// state (ADR-0223 D15). Never a length: rows a note killed lie inside
+    /// state (ADR-0227 D15). Never a length: rows a note killed lie inside
     /// live stages.
     pub(super) fn settle_sums(&mut self, start: ScratchMark) {
         let pushed = self.new_span(start.new..self.new.len());
@@ -97,7 +97,7 @@ impl MaintScratch {
         }
     }
 
-    /// A measured index's sum and growth at step 4 (ADR-0223 D10, D15): a
+    /// A measured index's sum and growth at step 4 (ADR-0227 D10, D15): a
     /// never-kept builder's rows on its own sum, checked on the held one's
     /// plus it, its growth its own; `settle_sums` counts the rows after.
     /// The plants: the held sum takes them; or they are checked alone.
@@ -128,7 +128,7 @@ impl MaintScratch {
         OldCut { old: self.old.len(), bytes: self.bytes.len(), old_sums: self.old_sums }
     }
 
-    /// The builder leaves the bracket (ADR-0223 D17), by its note or the
+    /// The builder leaves the bracket (ADR-0227 D17), by its note or the
     /// hook's park, its rows of every write key cut; the one writer of
     /// `noted`. Each run first, so no run names a row past `old` (D10); then
     /// `old` back to where the build's rows began, its tail; then its staged
@@ -182,7 +182,7 @@ impl MaintScratch {
                 self.new_sums.key_bytes -= usize::from(entry.len);
             }
         }
-        // At the cut no run names a row past `old` (ADR-0223 D10).
+        // At the cut no run names a row past `old` (ADR-0227 D10).
         self.debug_assert_runs_in_old();
         let bit = 1u64 << ord;
         let share = (self.reserved & bit != 0).then_some(ord);
@@ -197,7 +197,7 @@ impl MaintScratch {
     }
 
     /// A builder that left the bracket holds no live row of `old` or `new`
-    /// and no tree share (ADR-0223 D17); a kept one whose cause leaves
+    /// and no tree share (ADR-0227 D17); a kept one whose cause leaves
     /// *kept* keeps its bit alone (D12, D18).
     pub(super) fn debug_assert_left(&self, build: BuildShare) {
         let ord = usize::from(build.ord);
@@ -211,7 +211,7 @@ impl MaintScratch {
         debug_assert!(self.reserved & (1 << ord) == 0, "{who} holds a tree share");
     }
 
-    /// The held share's growth (ADR-0223 D10): `need` past what `new` and
+    /// The held share's growth (ADR-0227 D10): `need` past what `new` and
     /// `bytes` hold, its refusal the write's.
     pub(super) fn grow_held(&mut self, need: Span) -> Result<(), IdxMaintRefusal> {
         grow(&mut self.new, need.entries)?;
@@ -219,7 +219,7 @@ impl MaintScratch {
     }
 
     /// The build's share on top of the held one's: a stop, never the
-    /// write's refusal, so only `verdict` answers it (ADR-0223 D10, D17).
+    /// write's refusal, so only `verdict` answers it (ADR-0227 D10, D17).
     /// `growth`'s point stands in for the allocator's refusal, and fires
     /// only where the share needs capacity the bracket does not own.
     pub(super) fn grow_build(&mut self, spans: Spans, growth: Growth) -> Result<(), EvalStop> {
@@ -263,7 +263,7 @@ impl MaintScratch {
     }
 
     /// Capacity the write-set table holds — descriptors **and** the
-    /// copied keys: ADR-0139 D10 bounds their sum, not each.
+    /// copied keys: ADR-0227 D10 bounds their sum, not each.
     pub(super) fn write_set_retained(&self) -> usize {
         self.write_keys.capacity() * size_of::<WriteKey>() + self.write_key_bytes.capacity()
     }
@@ -284,7 +284,7 @@ impl MaintScratch {
     /// equality on the run — charged to the dying state's `meter`.
     /// `Err` = the document cannot be evaluated whole (the meter, the
     /// match cap, a cap's sum, scratch growth): it cannot leave the index
-    /// whole either, and the caller stops the index (ADR-0223 D15).
+    /// whole either, and the caller stops the index (ADR-0227 D15).
     pub(super) fn collect_death_keys(
         &mut self,
         index: &mut Measured<'_>,
@@ -357,7 +357,7 @@ impl MaintScratch {
     }
 
     /// The first slot that noted `key`, by full key; the hash is only
-    /// the prefilter (ADR-0139 D4).
+    /// the prefilter (ADR-0227 D4).
     pub(super) fn slot_of(&self, hash: u64, key: &[u8]) -> Option<usize> {
         let start = self.hash_run_start(hash);
         for (slot, wk) in self.write_keys.iter().enumerate().skip(start) {
@@ -374,7 +374,7 @@ impl MaintScratch {
         None
     }
 
-    /// The live rows of `range` in `list`, by share (ADR-0223 D10).
+    /// The live rows of `range` in `list`, by share (ADR-0227 D10).
     fn span(&self, list: &[ScratchEntry], range: core::ops::Range<usize>) -> Spans {
         let apart = self.apart_ord();
         let mut spans = Spans::default();
@@ -437,7 +437,7 @@ impl MaintScratch {
     }
 
     /// Write-set membership by **full key**; the hash is only the
-    /// prefilter (ADR-0139 D4).
+    /// prefilter (ADR-0227 D4).
     pub(super) fn write_set_hit(&self, hash: u64, key: &[u8]) -> WriteSetHit {
         let mut hit = WriteSetHit::Miss;
         for wk in &self.write_keys[self.hash_run_start(hash)..] {
@@ -458,7 +458,7 @@ impl MaintScratch {
         hit
     }
 
-    /// The gate-death forget (ADR-0139 D4): marks dead **every**
+    /// The gate-death forget (ADR-0227 D4): marks dead **every**
     /// `old` range whose key equals the dying key (`MSET k v k v`
     /// has two). O(the hash run + that key's entries).
     pub(super) fn forget_old_of(&mut self, hash: u64, key: &[u8]) {
@@ -505,7 +505,7 @@ impl MaintScratch {
     }
 
     /// Bracket close: shrinks any bracket buffer a pathological
-    /// document grew past the retention bound (ADR-0139 D10) — a
+    /// document grew past the retention bound (ADR-0227 D10) — a
     /// capacity compare per buffer on the common path, a
     /// reallocation only past it. The caller cleared them first: a
     /// buffer never shrinks below its length.
@@ -571,7 +571,7 @@ impl Span {
         Span { entries: self.entries + other.entries, key_bytes: self.key_bytes + other.key_bytes }
     }
 
-    /// Past either of the bracket's caps (ADR-0223 D5): the stop it is.
+    /// Past either of the bracket's caps (ADR-0227 D5): the stop it is.
     pub(super) fn past(self, caps: &MaintLimits) -> Option<EvalStop> {
         if self.entries > caps.entries_max {
             Some(EvalStop::EntrySum)
@@ -605,7 +605,7 @@ impl PhaseSums {
     }
 }
 
-/// Rows split by share (ADR-0223 D10): the held roles' and a never-kept
+/// Rows split by share (ADR-0227 D10): the held roles' and a never-kept
 /// builder's. No method sums the two: the held are checked alone.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Spans {
@@ -613,7 +613,7 @@ pub(super) struct Spans {
     pub(super) build: Span,
 }
 
-/// The bracket's builder (ADR-0223 D17, D18), in either role: what its
+/// The bracket's builder (ADR-0227 D17, D18), in either role: what its
 /// exits from the bracket cut, and whose sum its rows stand on.
 #[derive(Copy, Clone)]
 pub(super) struct BuildShare {

@@ -1,5 +1,5 @@
-//! A walked document's measure and a death's hook (ADR-0223 D15, A1;
-//! ADR-0139 D2): the two evaluations of a stored document outside a
+//! A walked document's measure and a death's hook (ADR-0227 D15, D20;
+//! ADR-0227 D2): the two evaluations of a stored document outside a
 //! bracket, sequential on the cell, sharing the death scratch.
 
 use core::num::NonZeroU32;
@@ -26,7 +26,7 @@ use crate::limits::IDX_ALIAS_GROUP_MAX;
 use crate::ordered::{Keep, PkRef};
 
 impl CellIndexes {
-    /// One walked document under the walk `token` (ADR-0223 D15, D18): on
+    /// One walked document under the walk `token` (ADR-0227 D15, D18): on
     /// one meter at the namespace's B, each holder counted past T, a kept
     /// walking index evaluated, the other kept counted, a walking index that
     /// is not kept evaluated last, the entries and key bytes of all of them
@@ -36,7 +36,7 @@ impl CellIndexes {
     /// cause. Whole, the walking index's keys go into its tree after every
     /// planned index is measured, so a strike inserts none: sorted and deduplicated,
     /// insert-if-absent (ADR-0216 D14); the tree is a set, so no alias group
-    /// is enumerated (ADR-0139 D2).
+    /// is enumerated (ADR-0227 D2).
     ///
     /// Runs only from MAINTAIN slices, never inside a bracket: the death
     /// scratch is shared with the death hook, sequential with the walk on
@@ -52,7 +52,7 @@ impl CellIndexes {
         let mut walked =
             WalkedDoc { charges: 0, entries: EntryCharges::default(), fresh: 0, struck: false };
         let mut end = self.walk_measure(token, hash, state, max_matches, &mut walked);
-        // A strike ends the slice, the document not passed (ADR-0223 D18).
+        // A strike ends the slice, the document not passed (ADR-0227 D18).
         // The plant: the slice goes on past it, measuring the document again.
         while end == WalkStep::Struck && cfg!(inf_canary_strike_goes_on) {
             end = self.walk_measure(token, hash, state, max_matches, &mut walked);
@@ -126,7 +126,7 @@ impl CellIndexes {
         WalkStep::Measured
     }
 
-    /// The record-death hook (ADR-0072 D6, ADR-0223 D4, D9, D15): evaluate
+    /// The record-death hook (ADR-0072 D6, ADR-0227 D4, D9, D15): evaluate
     /// the dying document's entries and remove each one no other member of
     /// its alias group holds. A removal half, the holders then the building
     /// index: the dying state on one meter at the ceiling, each member on one
@@ -168,7 +168,7 @@ impl CellIndexes {
         spent
     }
 
-    /// A hook's `Over` (ADR-0223 D9): nothing can be decided on it, so every
+    /// A hook's `Over` (ADR-0227 D9): nothing can be decided on it, so every
     /// holder and the building index stop, a pruned or noted one too.
     fn hook_over(&mut self) {
         let mut over = self.plan_mask(Half::Hook(HookSet::All));
@@ -181,7 +181,7 @@ impl CellIndexes {
     }
 
     /// Where a hook stopped the open bracket's builder, kept or not, it
-    /// leaves the bracket in the same call, its rows cut (ADR-0223 D17).
+    /// leaves the bracket in the same call, its rows cut (ADR-0227 D17).
     fn hook_parks_builder(&mut self, stopped: u64, cause: StopCause) {
         let Some(build) = self.scratch.build else { return };
         if stopped & (1 << build.ord) == 0 {
@@ -197,7 +197,7 @@ impl CellIndexes {
 
     /// The hook's plan over the dying state. A stop is [`verdict`]'s; a spent
     /// meter stops every index after the one it stopped too, swept, and a
-    /// cap's stop is that index's alone (ADR-0223 D15).
+    /// cap's stop is that index's alone (ADR-0227 D15).
     fn hook_measure(
         &mut self,
         ctx: &AliasCtx<'_>,
@@ -270,7 +270,7 @@ impl CellIndexes {
     }
 }
 
-/// A hook's meters (ADR-0223 D9, D15): the dying state's, and one for each
+/// A hook's meters (ADR-0227 D9, D15): the dying state's, and one for each
 /// member of its alias group, each across the hook's indexes.
 struct HookMeters {
     dying: StateMeter,
@@ -286,7 +286,7 @@ impl HookMeters {
     /// The `at`th member's meter. A view holds at most
     /// `IDX_ALIAS_GROUP_MAX` members, past which it is `Over`. The plant: a
     /// member's walk is charged to the dying state's meter.
-    /// The charges of the dying state's meter and its members' (ADR-0223 D15:
+    /// The charges of the dying state's meter and its members' (ADR-0227 D15:
     /// a run of deaths reads them together).
     fn charged(&self) -> u64 {
         self.members.iter().fold(self.dying.charged(), |sum, m| sum + m.charged())
@@ -302,7 +302,7 @@ impl HookMeters {
     }
 }
 
-/// What one walked document spent (ADR-0223 A1 rule 1): its evaluations'
+/// What one walked document spent (ADR-0227 D20 rule 1): its evaluations'
 /// charges, the counted ones' too, and the entries it offered the walking
 /// index's tree. Its end is the walking index's state: parked, or walking on.
 pub(crate) struct WalkedDoc {
@@ -311,7 +311,7 @@ pub(crate) struct WalkedDoc {
     /// Fresh inserts.
     pub(crate) fresh: u32,
     /// A kept index stopped at it and was struck: the document is not
-    /// passed (ADR-0223 D18).
+    /// passed (ADR-0227 D18).
     pub(crate) struck: bool,
 }
 
@@ -325,7 +325,7 @@ enum WalkStep {
 }
 
 /// A holder counted in a walk: its charges on the state's meter, its entries
-/// and key bytes into the sums (ADR-0223 D15's count).
+/// and key bytes into the sums (ADR-0227 D15's count).
 fn walk_count(
     index: &mut Measured<'_>,
     meter: &mut StateMeter,
@@ -346,7 +346,7 @@ fn walk_count(
 /// The walking index's evaluation, summed with what the plan counted before
 /// it, into the death scratch. A pre-declaration document past its caps
 /// cannot be indexed whole (or the planted trip): the walking index stops
-/// (ADR-0223 table 2).
+/// (ADR-0227 table 2).
 fn walk_eval(
     index: &mut Measured<'_>,
     meter: &mut StateMeter,
@@ -366,7 +366,7 @@ fn walk_eval(
 }
 
 /// Once every planned index is measured, the walking index's sorted keys into its tree,
-/// drawing a reservation as an admit does (ADR-0139 D5). A corpus past the
+/// drawing a reservation as an admit does (ADR-0227 D5). A corpus past the
 /// tree's limits cannot be indexed: the walking index stops.
 fn walk_commit(
     table: &mut AttachTable,
@@ -428,7 +428,7 @@ fn insert_walked(
 }
 
 /// Marks *held* every death entry some alias member also yields for
-/// `entry`'s program, each member on its own meter (ADR-0223 D9). Allocates
+/// `entry`'s program, each member on its own meter (ADR-0227 D9). Allocates
 /// nothing of its own: a member's keys stream through the one key buffer.
 fn mark_held_by_members(
     ctx: &AliasCtx<'_>,
@@ -456,7 +456,7 @@ fn mark_held_by_members(
 
 /// The dying entries no member holds out of the tree. Every entry the
 /// evaluation yielded is offered and weighed, found or not, held or a
-/// duplicate (ADR-0223 A1 rule 1).
+/// duplicate (ADR-0227 D20 rule 1).
 fn remove_unheld_death_entries(
     index: &mut Measured<'_>,
     scratch: &MaintScratch,

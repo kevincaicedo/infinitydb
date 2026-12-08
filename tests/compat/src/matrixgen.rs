@@ -530,7 +530,7 @@ pub static DECLARED: &[Declared] = &[
          JSON.SET cannot read back — a permanent product boundary (ADR-0042 A1); root sets \
          preserve TTL (as RedisJSON — S22 probe); durable writes use M3-S17 document records; on a \
          database with an index, a write the index cannot take is refused before it changes \
-         anything (ADR-0139 A1.4), where RedisJSON has no index and answers: `ERR index limit \
+         anything (ADR-0227 D14), where RedisJSON has no index and answers: `ERR index limit \
          reached` (a document past the index's entry or key-bytes cap for one write, an index past \
          its id or heap space, or an index a lost bracket closed whose rebuild cannot run by \
          itself), `OOM index reservation refused` (memory refused for the index's reservation), \

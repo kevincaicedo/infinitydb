@@ -1,10 +1,10 @@
 //! At-mutation index maintenance (M4.5-S04; contract ADR-0072 D3/D5/D6/D7,
-//! mechanics ADR-0139): the per-store **attach block** — every live index
+//! mechanics ADR-0227): the per-store **attach block** — every live index
 //! on this store's namespace with its decoded program and its tree — plus
 //! the bracket that makes index updates atomic with the mutation from
 //! every observer's view (single-threaded cell, L1).
 //!
-//! The bracket (ADR-0139 step table, ordering load-bearing): the write
+//! The bracket (ADR-0227's table 1, ordering load-bearing): the write
 //! set and the participating set are noted, the pre-image is evaluated
 //! into per-store scratch and the `new` side's scratch is reserved → a
 //! document funnel's admit stages its post-image and makes each tree its
@@ -13,7 +13,7 @@
 //! from what the trees own → the reservation closes. A bracket ends only in
 //! its commit-half; there is no abort.
 //!
-//! **Identity (ADR-0139 D2).** The pk ref is the store's keyed hash of
+//! **Identity (ADR-0227 D2).** The pk ref is the store's keyed hash of
 //! the full key, so two keys can share one, and two such documents with
 //! an equal indexed value share one tree entry. An entry is therefore a
 //! fact about the ref's whole *alias group*: it is removed only after a
@@ -21,7 +21,7 @@
 //! other member that holds the key. The tree's `remove` takes the
 //! enumeration's view as a witness.
 //!
-//! **Coverage (ADR-0139 D4).** Record deaths run the death hook at the
+//! **Coverage (ADR-0227 D4).** Record deaths run the death hook at the
 //! death site — the last moment the dying document's values are
 //! readable — unless the bracket's diff owns them. That is decided once,
 //! from the entry point and the **full key**: an eviction entry point is
@@ -34,7 +34,7 @@
 #[cfg(feature = "doc")]
 use crate::index_key::KeySkip;
 
-/// The maintenance rules this binary keeps its trees under (ADR-0139
+/// The maintenance rules this binary keeps its trees under (ADR-0227
 /// D11): `1` = group identity and coverage by entry point and full key.
 /// A sidecar written under any other value is discarded and rebuilt
 /// (ADR-0078 A2). Bump it whenever a rules change alters the set a
@@ -50,7 +50,7 @@ pub const IDX_MAINT_RULES: inf_log::IdxSidecarRules =
 
 pub use crate::limits::BRACKET_ENTRY_CAP;
 
-/// Retained bracket scratch per store (ADR-0139 D10): a
+/// Retained bracket scratch per store (ADR-0227 D10): a
 /// pathological wildcard document grows the scratch to its match set —
 /// up to [`BRACKET_ENTRY_CAP`] entries of up to `ORDERED_KEY_MAX` bytes
 /// per phase — and the store must not keep paying for it in RSS. Past
@@ -71,7 +71,7 @@ mod bracket;
 pub use bracket::IndexBracket;
 pub use bracket::{IdxMaintRefusal, MaintMode, RebuildRequest};
 
-/// Maintenance counters (ADR-0139 D8; skip vocabulary ADR-0074 D6).
+/// Maintenance counters (ADR-0227 D8; skip vocabulary ADR-0074 D6).
 /// Population: **cell** — one index on one store, or the store itself
 /// for the death- and bracket-scoped events; the fold is the node.
 /// Nothing skips, prunes, degrades or suppresses silently (L10).
@@ -90,7 +90,7 @@ pub struct IdxCounters {
     pub maint_prunes: u64,
     pub degraded_trips: u64,
     /// Removals suppressed because another member of the ref's alias
-    /// group holds the key (ADR-0139 D2 rule 2).
+    /// group holds the key (ADR-0227 D2 rule 2).
     pub alias_kept: u64,
     /// Enumerations that found at least one alias.
     pub alias_groups: u64,
@@ -102,7 +102,7 @@ pub struct IdxCounters {
     /// full key was not — the cases a hash-only coverage rule got wrong.
     pub cover_alias: u64,
     /// Documents overwritten by a value that is not a document whose hook
-    /// ran: no open bracket covered the key (ADR-0139 A1, D4's overwrite
+    /// ran: no open bracket covered the key (ADR-0227 D4's overwrite
     /// row).
     pub cover_overwrite: u64,
     /// Enumerations that crossed a walk budget (`AliasWalk::Over`).
@@ -111,28 +111,28 @@ pub struct IdxCounters {
     /// (a maximum, not a sum).
     pub alias_walk_groups_max: u64,
     /// Write-set keys that died at an eviction entry point inside their
-    /// own bracket (ADR-0139 D4's forget).
+    /// own bracket (ADR-0227 D4's forget).
     pub gate_forget: u64,
     /// Pruned brackets whose key died in the command body.
     pub prune_void: u64,
     /// Brackets whose scope ended with their mark still set: no commit ran,
-    /// and the indexes they took part in closed (ADR-0139 A1.1).
+    /// and the indexes they took part in closed (ADR-0227 D13).
     pub bracket_lost: u64,
     /// A gauge, not a count: indexes a lost bracket closed that no walk begun
-    /// after the loss has ended yet (ADR-0139 A1.1's window).
+    /// after the loss has ended yet (ADR-0227 D13's window).
     pub lost_rebuilding: u64,
     /// Brackets refused at `begin` because they met a closed index.
     pub window_refused: u64,
     /// Admits made on an indexed store (`prospect`, `admit_in_place`,
     /// `admit_move`): the placement's witness, since an exit before its
-    /// write makes none (ADR-0223 D5).
+    /// write makes none (ADR-0227 D5).
     pub admit_calls: u64,
     /// Keys a commit-half found staged and not published: the stage
     /// dropped, the key evaluated from the store.
     pub staged_at_close: u64,
     /// Stages a second admit of the same key discarded before its own.
     pub stages_discarded: u64,
-    /// Chunks the admits' reservations allocated (ADR-0139 D5): ≈ 0 a
+    /// Chunks the admits' reservations allocated (ADR-0227 D5): ≈ 0 a
     /// bracket in steady state, since a close keeps the chunk a pool needs.
     pub reserve_chunks: u64,
     /// Brackets whose commit-half ran on an open bracket: the denominator of
@@ -140,15 +140,15 @@ pub struct IdxCounters {
     pub bracket_commits: u64,
     /// Admits refused `Reserve` at their trees' reservation.
     pub reserve_refused: u64,
-    /// Kept bits a walk's end took from the indexes it struck (ADR-0223
+    /// Kept bits a walk's end took from the indexes it struck (ADR-0227
     /// D18).
     pub kept_struck: u64,
     /// Calls on an attach entry whose state their edge does not leave: a
     /// defect, counted in release builds, asserted in debug ones.
     pub attach_defects: u64,
-    /// Insert halves a pruned index's count walked (ADR-0223 D15).
+    /// Insert halves a pruned index's count walked (ADR-0227 D15).
     pub prune_counted: u64,
-    /// Admits step 4's measure refused (ADR-0223 D15, D14).
+    /// Admits step 4's measure refused (ADR-0227 D15, D14).
     pub meter_refused: u64,
     /// Admits refused on the live lane, whatever the cause: the meter, the
     /// bound's flood, the held scratch's growth or a tree's reservation
@@ -156,7 +156,7 @@ pub struct IdxCounters {
     /// `reserve_refused` are its parts by cause.
     pub prospect_refused: u64,
     /// Holders a spent removal meter stopped, at step 1, a hook, an alias
-    /// member or a commit-half evaluation (ADR-0223 D15): 0 on every cell
+    /// member or a commit-half evaluation (ADR-0227 D15): 0 on every cell
     /// unless a test lowered the removal start, since every stored state
     /// fits its holders (I-M).
     pub meter_removal_degraded: u64,
@@ -203,7 +203,7 @@ impl IdxCounters {
         self.alias_walk_groups_max = self.alias_walk_groups_max.max(u64::from(groups));
     }
 
-    /// A spent removal meter stopped a holder (ADR-0223 D15): counted on the
+    /// A spent removal meter stopped a holder (ADR-0227 D15): counted on the
     /// live lane alone, since no `idx_meter_*` counter moves in a replay
     /// (D19). The plant: a replay's counts as a live one.
     #[cfg(feature = "doc")]
@@ -305,7 +305,7 @@ mod tests {
         compile(text.as_bytes()).expect("valid path")
     }
 
-    /// Coverage is by **full key** on both membership paths (ADR-0139
+    /// Coverage is by **full key** on both membership paths (ADR-0227
     /// D4): a set past `WRITE_SET_LINEAR_MAX` is sorted by hash at open
     /// and binary-searched; a set within it is scanned. Every noted key
     /// is covered; a key whose hash is in the set while its bytes are not
@@ -354,7 +354,7 @@ mod tests {
         }
     }
 
-    /// ADR-0139 D10: a pathological wildcard
+    /// ADR-0227 D10: a pathological wildcard
     /// document grows the bracket scratch to its match set; the store
     /// shrinks it back at bracket close and attributes what it keeps in
     /// `doc_scratch_bytes` — never an unbounded, invisible retention.
@@ -403,7 +403,7 @@ mod tests {
         );
     }
 
-    /// ADR-0139 D10's write-set row bounds the table — descriptors plus
+    /// ADR-0227 D10's write-set row bounds the table — descriptors plus
     /// the copied keys — at 64 KiB together. 512 absent 255-byte keys
     /// fit under each half's old cap and kept 77,824 B between them.
     #[test]
@@ -511,7 +511,7 @@ mod tests {
         assert!(retained <= SCRATCH_RETAINED_MAX, "{what}: retained {retained} B of scratch");
     }
 
-    /// ADR-0139 D10 on the death side: the hook and the backfill insert
+    /// ADR-0227 D10 on the death side: the hook and the backfill insert
     /// release their buffers on **every** exit. Shrinking a buffer that
     /// still holds the document's keys is a no-op — a vector never
     /// shrinks below its length — so one large death pinned its whole
@@ -579,7 +579,7 @@ mod tests {
 
     /// A death hook inside an open bracket (the gate's eviction) closes
     /// the death side **only**: the bracket's `new`-side reservation is
-    /// capacity the commit-half owns (ADR-0139 D10). Shrinking it there
+    /// capacity the commit-half owns (ADR-0227 D10). Shrinking it there
     /// made a key that reaches no funnel grow scratch after the pre-half
     /// — here refused, so the index would degrade.
     #[test]
@@ -619,7 +619,7 @@ mod tests {
     }
 
     /// A tree whose heap can name no chunk more refuses an admit's need as a
-    /// limit, not as memory (ADR-0139 A1.4): `ReserveIds`, which no retry
+    /// limit, not as memory (ADR-0227 D14): `ReserveIds`, which no retry
     /// passes until the index shrinks or is rebuilt. The document and both
     /// trees' chunks are as before. The control: a write whose inserts reach
     /// only the other tree is admitted.

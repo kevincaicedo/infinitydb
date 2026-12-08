@@ -1,4 +1,4 @@
-//! What a stop does, one total function (ADR-0223 D15, D17, D18): the site
+//! What a stop does, one total function (ADR-0227 D15, D17, D18): the site
 //! the evaluation ran at, the stopping index's role in the measuring order, why it
 //! stopped and how many keys the write set holds decide the consequence.
 //! No caller decides one: every stop of a measured state is answered here.
@@ -29,7 +29,7 @@ pub(crate) enum Site {
 }
 
 /// An index's role in a plan, in the order an insert half measures them
-/// (ADR-0223 D15).
+/// (ADR-0227 D15).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     /// A converged index; in a replay a loaded one.
@@ -74,7 +74,7 @@ pub(crate) enum Verdict {
 pub(crate) fn verdict(site: Site, role: Role, stop: EvalStop, keys: usize) -> Verdict {
     let cause = stop.cause();
     match (site, role) {
-        // A holder's spent removal meter sweeps; its caps refuse (ADR-0223 D15). The
+        // A holder's spent removal meter sweeps; its caps refuse (ADR-0227 D15). The
         // plant: every holder stop at step 1 sweeps, a match cap's too.
         (Site::Step1, Role::Holder)
             if stop == EvalStop::Meter || cfg!(inf_canary_match_cap_sweeps) =>
@@ -119,7 +119,7 @@ pub(crate) fn verdict(site: Site, role: Role, stop: EvalStop, keys: usize) -> Ve
         }
         (Site::Walk, Role::KeptCounted) => Verdict::Strike,
         // A holder's own stop at the hook is its cause: a cap's its own measure,
-        // its death scratch's a shortage, which leaves *kept* (ADR-0223 D18).
+        // its death scratch's a shortage, which leaves *kept* (ADR-0227 D18).
         // The caller degrades each holder after a spent meter's with `Sweep`.
         (Site::Hook, Role::Holder) => Verdict::Degrade(cause),
         (Site::CommitHalf, Role::Holder) => Verdict::Degrade(StopCause::Sweep),
@@ -147,7 +147,7 @@ pub(crate) fn verdict(site: Site, role: Role, stop: EvalStop, keys: usize) -> Ve
 }
 
 /// A kept builder's stop that is the bracket's, not its own key's: a cap's
-/// sum over several keys, or the scratch's memory (ADR-0223 D18).
+/// sum over several keys, or the scratch's memory (ADR-0227 D18).
 fn bracket_stop(stop: EvalStop, keys: usize) -> bool {
     // The plants: a sum over several keys is the kept builder's own, or a
     // sum over one key is the bracket's.
@@ -200,7 +200,7 @@ mod tests {
         }
     }
 
-    /// Every planned cell of the stop table (ADR-0223 D15, D17, D18), each stop
+    /// Every planned cell of the stop table (ADR-0227 D15, D17, D18), each stop
     /// and both write-set sizes, against the table read independently here.
     #[test]
     fn every_planned_cell_answers_the_table() {

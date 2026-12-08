@@ -1,4 +1,4 @@
-//! The attach block's maintenance (ADR-0223, ADR-0139): the bracket's
+//! The attach block's maintenance (ADR-0227): the bracket's
 //! scratch and steps, its admits and diff, and the cell store's entry
 //! points. The walk's measure and the death hook are [`walk`]'s.
 
@@ -51,7 +51,7 @@ fn counters_now(entry: &AttachedIndex) -> IdxCounters {
 /// Whether a bracket that meets this closed index waits on a walk that
 /// runs by itself: the veto is down only once the rebuild's apply queued
 /// it. Up, the walk is parked, or the rebuild is asked with no program yet
-/// to run it (ADR-0223 D13).
+/// to run it (ADR-0227 D13).
 fn window_refusal(state: AttachState) -> IdxMaintRefusal {
     if state.is_vetoed() {
         IdxMaintRefusal::RebuildWindowStopped
@@ -63,14 +63,14 @@ fn window_refusal(state: AttachState) -> IdxMaintRefusal {
 /// The attach ordinal inside [`ScratchEntry::ord`]; the two bits
 /// above are marks. Every sort, dedup and merge key reads the masked
 /// ordinal, so a mark never changes what the diff compares
-/// (ADR-0139 D9).
+/// (ADR-0227 D9).
 const ORD_MASK: u16 = 0x00FF;
 /// The entry's write-set key died at an eviction entry point and its
-/// hook already removed what this entry claimed (ADR-0139 D4's
+/// hook already removed what this entry claimed (ADR-0227 D4's
 /// "forget"). Compacted out before the commit-half sorts.
 const ORD_DEAD: u16 = 0x4000;
 /// Another member of the ref's alias group holds this key: the
-/// removal is suppressed (ADR-0139 D2 rule 2). Set only after the
+/// removal is suppressed (ADR-0227 D2 rule 2). Set only after the
 /// sort, on every entry of an equal run.
 const ORD_HELD: u16 = 0x8000;
 
@@ -108,12 +108,12 @@ impl ScratchEntry {
 }
 
 /// One write-set key of the open bracket: its hash (the prefilter),
-/// its bytes (the identity — ADR-0139 D4), the two `old` runs its
+/// its bytes (the identity — ADR-0227 D4), the two `old` runs its
 /// pre-image evaluated into (the holders', then the building index's),
 /// and its admit with the `new` range an image stage holds.
 ///
 /// Each field is as narrow as its bound, so the key stays the 40 B
-/// ADR-0223 D10 budgets: `key_len` is at most `MAX_KEY_LEN` = 255; an
+/// ADR-0227 D10 budgets: `key_len` is at most `MAX_KEY_LEN` = 255; an
 /// `old` index is below `BRACKET_ENTRY_CAP` (an [`OldRun`]); `new` keeps
 /// `u32` ends because a discarded stage's dead entries stay in it, past
 /// the phase's cap.
@@ -133,7 +133,7 @@ struct WriteKey {
     named: bool,
     admit: AdmitState,
     /// The key's record died inside the bracket where D4 covers the
-    /// death: a change the bracket's end reads (ADR-0223 D17).
+    /// death: a change the bracket's end reads (ADR-0227 D17).
     died: bool,
 }
 
@@ -175,7 +175,7 @@ impl OldRun {
     }
 }
 
-/// One write-set key's admit (ADR-0223 D5): an admit is not a
+/// One write-set key's admit (ADR-0227 D5): an admit is not a
 /// publication. Only the publishing write moves a key to `Published`,
 /// and the commit-half applies a stage only there.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -200,7 +200,7 @@ enum Stage {
     InPlace,
 }
 
-/// The store's leave to publish one document (ADR-0223 D5, D13), made
+/// The store's leave to publish one document (ADR-0227 D5, D13), made
 /// only by the open bracket's admits in this module. The record writer
 /// takes it by value for a document record, and the in-place lane's
 /// version bump takes it: the two writes that mark its keys `Published`.
@@ -230,14 +230,14 @@ const _: () =
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum AdmitKind {
     /// No index this write maintains: none is live on the store, the
-    /// replay dial leaves the record unmaintained (ADR-0223 D7), or a
+    /// replay dial leaves the record unmaintained (ADR-0227 D7), or a
     /// form change keeps the canonical bytes.
     Unindexed,
     /// The record is rewritten with its document bytes carried verbatim
     /// (`EXPIRE`, `PERSIST`): no entry changes, nothing is staged.
     Unchanged,
     /// A replayed record an admit would refuse: every live index
-    /// degraded, and the record applies (ADR-0223 D5's replay arm).
+    /// degraded, and the record applies (ADR-0227 D5's replay arm).
     Degraded,
     /// The noted key's stage; a move's source is published by the same
     /// write.
@@ -299,7 +299,7 @@ pub(crate) enum InPlaceAdmit {
 }
 
 /// Who asks an admit: a live command, which a refusal answers, or a
-/// replayed record, which recovery cannot refuse (ADR-0223 D5, D7).
+/// replayed record, which recovery cannot refuse (ADR-0227 D5, D7).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AdmitLane {
     Live,
@@ -316,7 +316,7 @@ enum WriteSetHit {
     Miss,
 }
 
-/// Which indexes a record death must run its hook for (ADR-0139
+/// Which indexes a record death must run its hook for (ADR-0227
 /// D4's table, decided once from entry point, full key, prune mask).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DeathHook {
@@ -369,7 +369,7 @@ impl AliasCtx<'_> {
 
 /// An insert half's meter: a live prospect's and a move's count are the
 /// namespace's B; a tail's states and the in-place lane's meet the ceiling,
-/// never B (ADR-0223 D15, D19; ADR-0227 D15's move). The plants: the
+/// never B (ADR-0227 D15, D19; ADR-0227 D15's move). The plants: the
 /// in-place lane, or a tail, meets B; a move's count meets the ceiling.
 fn insert_meter(site: Site, caps: &MaintLimits) -> StateMeter {
     let at_b = site == Site::Prospect
@@ -385,7 +385,7 @@ fn owns<T>(buf: &Vec<T>, additional: usize) -> bool {
     buf.capacity() - buf.len() >= additional
 }
 
-/// Grows a scratch buffer fallibly (ADR-0139 D10): capacity the
+/// Grows a scratch buffer fallibly (ADR-0227 D10): capacity the
 /// bracket already owns is free; anything more is a `try_reserve`,
 /// and the `idx_scratch_refuse` fault point stands in for its failure.
 fn grow<T>(buf: &mut Vec<T>, additional: usize) -> Result<(), IdxMaintRefusal> {
@@ -485,7 +485,7 @@ fn mark_held(list: &mut [ScratchEntry], bytes: &[u8], ord: u16, key: &[u8]) -> u
     marked
 }
 
-/// One admit's reservation while its trees are taken (ADR-0139 D5, I3):
+/// One admit's reservation while its trees are taken (ADR-0227 D5, I3):
 /// dropped unkept, every tree it reserved gives back this admit's share,
 /// so a refusal returns what the admit took before its `Err` leaves.
 struct Taking<'a> {
@@ -582,7 +582,7 @@ impl Inserts {
     }
 }
 
-/// Step 1's two passes over the write set (ADR-0223 D15): the holders, then
+/// Step 1's two passes over the write set (ADR-0227 D15): the holders, then
 /// the building index on what they left of each key's meter.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum OldPass {
@@ -594,9 +594,9 @@ enum OldPass {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum OldEnd {
     Fits,
-    /// The building index stopped: noted, its rows cut (ADR-0223 D17).
+    /// The building index stopped: noted, its rows cut (ADR-0227 D17).
     Noted(Noted),
-    /// A holder's removal meter spent: the sweep (ADR-0223 D12).
+    /// A holder's removal meter spent: the sweep (ADR-0227 D12).
     Swept,
 }
 
@@ -608,7 +608,7 @@ pub(crate) struct Noted {
 }
 
 /// A commit-half evaluation's end: it fits (a building index's stop parked
-/// it), or a holder's stop swept the participating set (ADR-0223 D15).
+/// it), or a holder's stop swept the participating set (ADR-0227 D15).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum CommitEnd {
     Fits,
@@ -653,7 +653,7 @@ pub(crate) struct CellIndexes {
     table: AttachTable,
     /// Cached `!entries.is_empty()` — the write path's one branch.
     active: bool,
-    /// Replay-time maintenance dial (ADR-0139 D7): `None` (boot
+    /// Replay-time maintenance dial (ADR-0227 D7): `None` (boot
     /// default) — replay does not maintain; the no-sidecar path
     /// rebuilds via S05. S06's sidecar load arms `CatchUp`.
     replay: Option<MaintMode>,
@@ -667,7 +667,7 @@ pub(crate) struct CellIndexes {
     cell: CellTrees,
     /// This store entered the cell's guard and has not exited it.
     guard_entered: bool,
-    /// B, the bracket's caps (ADR-0223 D15) and a walk's units a tick (A1).
+    /// B, the bracket's caps (ADR-0227 D15) and a walk's units a tick (D20).
     limits: MaintLimits,
 }
 
@@ -690,13 +690,13 @@ impl CellIndexes {
     }
 
     /// Coverage for a record dying **anywhere but an eviction entry
-    /// point** (ADR-0139 D4): decided once, from the full key and the
+    /// point** (ADR-0227 D4): decided once, from the full key and the
     /// prune mask. A void prune clears the mask here, and the
     /// unmasked indexes join the participating set in the same step.
     pub(crate) fn death_hook_wanted(&mut self, hash: u64, key: &[u8]) -> DeathHook {
         let hook = self.covering_hook(hash, key);
         // A covered death is a change the bracket's end reads, the void
-        // prune's too (ADR-0223 D17). The record is freed whatever follows.
+        // prune's too (ADR-0227 D17). The record is freed whatever follows.
         if self.scratch.open && matches!(hook, DeathHook::Covered | DeathHook::Masked(_)) {
             self.scratch.mark_died(hash, key);
         }
@@ -704,7 +704,7 @@ impl CellIndexes {
     }
 
     /// The hook a death or an overwrite of `key` in a command body runs
-    /// (ADR-0223 D4): none where the open bracket covers its full key, the
+    /// (ADR-0227 D4): none where the open bracket covers its full key, the
     /// masked indexes alone where that voids the prune, else every index.
     fn covering_hook(&mut self, hash: u64, key: &[u8]) -> DeathHook {
         if !self.active {
@@ -726,7 +726,7 @@ impl CellIndexes {
                 DeathHook::All
             }
             WriteSetHit::Miss => {
-                // ADR-0139 D4's premise: no record outside the write
+                // ADR-0227 D4's premise: no record outside the write
                 // set dies in a command body. A release violation
                 // still takes the safe row — the hook runs.
                 debug_assert!(false, "a record outside the write set died inside a bracket");
@@ -736,11 +736,11 @@ impl CellIndexes {
     }
 
     /// Coverage for a document overwritten by a value that is not a
-    /// document (ADR-0139 A1, D4's overwrite row), asked once the write
+    /// document (ADR-0227 D4's overwrite row), asked once the write
     /// can no longer fail: the death's own decision, since the old
     /// document's entries leave exactly as a dying one's, and a covered
     /// overwrite is a change the bracket's end reads, since no admit
-    /// publishes a string (ADR-0223 D4, D17). A hook that runs is counted.
+    /// publishes a string (ADR-0227 D4, D17). A hook that runs is counted.
     pub(crate) fn overwrite_hook_wanted(&mut self, hash: u64, key: &[u8]) -> DeathHook {
         // The plant: an overwrite is not a death, and its change goes unmarked.
         let hook = if cfg!(inf_canary_overwrite_not_a_death) {
@@ -755,7 +755,7 @@ impl CellIndexes {
     }
 
     /// A record dying at an **eviction entry point** is never covered
-    /// (ADR-0139 D4): its hook runs. When its full key is in the open
+    /// (ADR-0227 D4): its hook runs. When its full key is in the open
     /// bracket's write set, the bracket forgets what `old` claimed
     /// for it — the hook is about to remove exactly that — and the
     /// prune is void.
@@ -780,7 +780,7 @@ impl CellIndexes {
     }
 
     /// Voids the prune: returns the mask that was set; the unmasked
-    /// measured indexes join `participating` (ADR-0223 D12 — the
+    /// measured indexes join `participating` (ADR-0227 D12 — the
     /// commit-half is about to evaluate them).
     fn clear_prune_mask(&mut self) -> u64 {
         let mask = core::mem::take(&mut self.scratch.prune_mask);
@@ -863,7 +863,7 @@ impl CellIndexes {
         self.table.state(id)
     }
 
-    /// The one way into `Building` (ADR-0223 D16).
+    /// The one way into `Building` (ADR-0227 D16).
     pub(crate) fn begin_walk(&mut self, id: IndexId) -> WalkBegin {
         self.table.begin_walk(id)
     }
@@ -883,7 +883,7 @@ impl CellIndexes {
         self.table.take_parked()
     }
 
-    /// This store's turn, its entries read once (ADR-0223 D16): `has_job`
+    /// This store's turn, its entries read once (ADR-0227 D16): `has_job`
     /// names the indexes that have a job.
     pub(crate) fn turn(&self, has_job: impl Fn(IndexId) -> bool) -> StoreTurn {
         self.table.turn(has_job)
@@ -899,7 +899,7 @@ impl CellIndexes {
         self.table.park_by_mark(id, generation, marker, issuer)
     }
 
-    /// `finish_load`, `commit_ready` (ADR-0223 D19).
+    /// `finish_load`, `commit_ready` (ADR-0227 D19).
     pub(crate) fn mark_loaded(&mut self, id: IndexId) {
         self.table.mark_loaded(id);
     }
@@ -924,7 +924,7 @@ impl CellIndexes {
     }
 
     /// Settles each request a loss left owed, by the catalog's state at
-    /// that loss (ADR-0139 A1.1 step 3): an index `Ready` there asks for
+    /// that loss (ADR-0227 D13): an index `Ready` there asks for
     /// the node-wide rebuild; any other asks nothing, since a walk in
     /// flight parks at the loss, and `rebuild` takes only `Ready`.
     pub(crate) fn settle_rebuild_requests(&mut self, catalog_ready: impl Fn(IndexId) -> bool) {
@@ -934,7 +934,7 @@ impl CellIndexes {
         self.table.settle_requests(catalog_ready);
     }
 
-    /// Arms or disarms replay-time maintenance (ADR-0139 D7).
+    /// Arms or disarms replay-time maintenance (ADR-0227 D7).
     pub(crate) fn set_replay_maintenance(&mut self, mode: Option<MaintMode>) {
         self.replay = mode;
     }
@@ -943,13 +943,13 @@ impl CellIndexes {
         self.replay
     }
 
-    /// What this store's maintenance measures under (ADR-0223 D15, A1).
+    /// What this store's maintenance measures under (ADR-0227 D15, D20).
     pub(crate) fn limits(&self) -> MaintLimits {
         self.limits
     }
 
     /// Stops every index of `plan`: the replay-refusal backstop
-    /// (recovery cannot refuse a record) and a hook's `Over` (ADR-0223
+    /// (recovery cannot refuse a record) and a hook's `Over` (ADR-0227
     /// D9), whose dying document may hold keys in any of them.
     fn stop_plan(&mut self, half: Half, cause: StopCause) {
         let mut plan = self.table.plan(half);
@@ -1032,7 +1032,7 @@ impl CellIndexes {
     }
 
     /// L5 fold of every attached tree (the S03 `idx_*` domains — the
-    /// source moved here by ADR-0139 D1, values unchanged).
+    /// source moved here by ADR-0227 D1, values unchanged).
     pub(crate) fn memory(&self) -> IndexMemory {
         let mut total = IndexMemory::default();
         for (_, tree) in self.trees() {
@@ -1041,9 +1041,9 @@ impl CellIndexes {
         total
     }
 
-    // ---- the bracket (ADR-0139 step table, per-store halves) ----
+    // ---- the bracket (ADR-0227's table 1, per-store halves) ----
 
-    /// Enters the cell's guard for one bracket's span (ADR-0139 A1.1).
+    /// Enters the cell's guard for one bracket's span (ADR-0227 D13).
     /// While a span is live a begin at any site is refused, and the open
     /// bracket and its scratch stay as they were.
     fn enter(&mut self) -> Result<(), IdxMaintRefusal> {
@@ -1069,7 +1069,7 @@ impl CellIndexes {
     }
 
     /// The begin after a mark no exit cleared is the backstop for an
-    /// exit that did not look (ADR-0139 A1.1): the open bracket is lost.
+    /// exit that did not look (ADR-0227 D13): the open bracket is lost.
     fn begin(&mut self) {
         debug_assert!(self.guard_entered, "every begin site holds the cell's guard");
         if self.scratch.open && !cfg!(inf_canary_begin_wipes_open) {
@@ -1078,7 +1078,7 @@ impl CellIndexes {
         self.clear_scratch();
     }
 
-    /// A bracket that ended without its commit (ADR-0139 A1.1's lost
+    /// A bracket that ended without its commit (ADR-0227 D13's lost
     /// path): the entries of the keys it noted may be stale in every index
     /// it took part in (D12's set, widened by a death of a noted key), so
     /// each closes here for reads and writes and its rebuild is owed; the
@@ -1094,7 +1094,7 @@ impl CellIndexes {
         self.clear_scratch();
     }
 
-    /// The window at `begin` (ADR-0139 A1.1 step 4): a bracket that meets
+    /// The window at `begin` (ADR-0227 D13): a bracket that meets
     /// an index a loss closed is refused before anything is evaluated. It
     /// meets every closed index but those its prune proves untouched
     /// (`pruned`: the single-key path mutation of a live document, D6);
@@ -1127,7 +1127,7 @@ impl CellIndexes {
 
     fn clear_scratch(&mut self) {
         // Every exit but a published commit's: what the reservation took
-        // goes back whole (ADR-0139 D5's release).
+        // goes back whole (ADR-0227 D5's release).
         self.close_reservation(Keep::Nothing);
         let scratch = &mut self.scratch;
         scratch.open = false;
@@ -1158,13 +1158,13 @@ impl CellIndexes {
     }
 
     /// Retained scratch capacity — folded into the store's
-    /// `doc_scratch_bytes` (ADR-0139 D10: bounded and attributed).
+    /// `doc_scratch_bytes` (ADR-0227 D10: bounded and attributed).
     pub(crate) fn scratch_bytes(&self) -> u64 {
         self.scratch.retained_bytes()
     }
 
     /// Computes and records the prune mask for a path-scoped
-    /// mutation on an existing document (ADR-0223 D6): bit set ⇒
+    /// mutation on an existing document (ADR-0227 D6): bit set ⇒
     /// provably disjoint ⇒ both evaluations skipped.
     fn set_prune_mask(&mut self, mutation: &PathMutation) {
         let mut mask = 0u64;
@@ -1181,7 +1181,7 @@ impl CellIndexes {
     }
 
     /// The participating set, whole, before anything is evaluated
-    /// (ADR-0139 D12): every live, non-degraded, non-pruned index —
+    /// (ADR-0227 D12): every live, non-degraded, non-pruned index —
     /// whatever the pre-image, so a create that floods index *i*
     /// degrades the indexes after *i* too.
     fn set_participating(&mut self) {
@@ -1191,7 +1191,7 @@ impl CellIndexes {
         self.scratch.participating = self.plan_mask(Half::Removal(self.scratch.prune_mask));
     }
 
-    /// One write key's pre-image in one of step 1's passes (ADR-0223 D15):
+    /// One write key's pre-image in one of step 1's passes (ADR-0227 D15):
     /// the holders on a removal meter, or the building index on what they
     /// left of it; its run of `old` and the holders' charge written. `root`
     /// is `None` for absent keys and non-document records.
@@ -1225,7 +1225,7 @@ impl CellIndexes {
     }
 
     /// One key's run of a step-1 pass, and its end's consequence: a note
-    /// is the builder's leaving, its rows of every key cut (ADR-0223 D17);
+    /// is the builder's leaving, its rows of every key cut (ADR-0227 D17);
     /// a holder's spent meter sweeps the participating set (D12). The end
     /// is returned: a note ends the pass.
     fn collect_step1(
@@ -1249,7 +1249,7 @@ impl CellIndexes {
             }
             OldEnd::Swept => {
                 // I-M: a stored state fits its holders, at most B, so only
-                // a test's lowered removal start reaches this (ADR-0223 D15),
+                // a test's lowered removal start reaches this (ADR-0227 D15),
                 // or a replay: a tail is outside I-M and can pass the ceiling
                 // (D15, D19), and the sweep discards the loaded trees.
                 debug_assert!(
@@ -1264,7 +1264,7 @@ impl CellIndexes {
     }
 
     /// The pass's indexes of the plan on one state, pushed into `old` under
-    /// the bracket's caps; a stop's consequence is the verdict's (ADR-0223
+    /// the bracket's caps; a stop's consequence is the verdict's (ADR-0227
     /// D15, D17): a holder's refuses, the building index's is noted.
     fn measure_old(
         &mut self,
@@ -1282,7 +1282,7 @@ impl CellIndexes {
         let mut plan = table.plan(Half::Removal(absent));
         while let Some(mut index) = table.next(&mut plan) {
             let (ord, role) = (index.ord(), index.role());
-            // A kept builder has no part in a removal (ADR-0223 D18). The
+            // A kept builder has no part in a removal (ADR-0227 D18). The
             // plant: it takes a holder's.
             let role = if cfg!(inf_canary_kept_holds_removals) && role == Role::KeptBuilding {
                 Role::Holder
@@ -1327,7 +1327,7 @@ impl CellIndexes {
 
     /// Evaluates one document state into the `new` entry set, the commit
     /// half's: the holders, then the building one, the pruned and the noted
-    /// left out (ADR-0223 D15, D17). A removal half: one meter the state at
+    /// left out (ADR-0227 D15, D17). A removal half: one meter the state at
     /// the ceiling, and a stop is [`verdict`]'s: a holder's sweeps, the
     /// building index's parks it and the commit goes on. `root` is `None`
     /// for absent keys and non-document records (sparse semantics: strings
@@ -1379,10 +1379,10 @@ impl CellIndexes {
     /// Owns, before the mutation, the scratch the commit-half needs
     /// for a key that reaches no publishing funnel (`EXPIRE`,
     /// `PERSIST`, an error reply): such a key re-evaluates to `new ⊆
-    /// old`, so `|old|` entries and bytes cover it (ADR-0139 D10). The held
+    /// old`, so `|old|` entries and bytes cover it (ADR-0227 D10). The held
     /// share first, its failure the write's refusal; then a never-kept
     /// builder's on top, its failure its own stop, answered by [`verdict`]
-    /// (ADR-0223 D10, D17).
+    /// (ADR-0227 D10, D17).
     fn reserve_new_side(&mut self) -> Result<(), IdxMaintRefusal> {
         let keys = self.scratch.write_keys.len();
         let scratch = &mut self.scratch;
@@ -1417,7 +1417,7 @@ impl CellIndexes {
         }
     }
 
-    /// The builder leaves its bracket (ADR-0223 D17): its rows cut, and its
+    /// The builder leaves its bracket (ADR-0227 D17): its rows cut, and its
     /// tree's share, where it holds one, closed: no reservation.
     fn build_leaves(&mut self, cause: StopCause) {
         let Some(build) = self.scratch.build else { return };
@@ -1441,7 +1441,7 @@ impl CellIndexes {
         self.scratch.open = true;
     }
 
-    /// Step 1's sweep (ADR-0223 D12): every participating index stops, the
+    /// Step 1's sweep (ADR-0227 D12): every participating index stops, the
     /// blast radius of a bracket-level trip. The document mutation stands;
     /// serving refuses until rebuild. The bracket goes on to its admits, so
     /// the builder among them leaves by the one cut, as at every exit (D17):
@@ -1455,7 +1455,7 @@ impl CellIndexes {
         }
     }
 
-    /// The commit half's sweep (ADR-0223 D12): every participating index
+    /// The commit half's sweep (ADR-0227 D12): every participating index
     /// stops, and the bracket ends in the same call, `clear_scratch` taking
     /// every share. No cut: nothing reads the share after, and once the
     /// diff has sorted `old` its rows lie at no length.
@@ -1465,7 +1465,7 @@ impl CellIndexes {
 
     /// The replay's backstop: recovery cannot refuse a record, so every
     /// index it measures stops (a loaded one discards every loaded tree,
-    /// ADR-0223 D19).
+    /// ADR-0227 D19).
     fn replay_backstop(&mut self) {
         self.stop_plan(Half::Removal(0), StopCause::Sweep);
     }
@@ -1488,11 +1488,11 @@ impl CellIndexes {
             return;
         }
         // Before the sort: the dedup keeps a run's last, so a dead
-        // twin left in place could shadow a live one (ADR-0139 D4).
+        // twin left in place could shadow a live one (ADR-0227 D4).
         if !cfg!(inf_canary_forget_in_place) {
             self.scratch.old.retain(|e| e.ord & ORD_DEAD == 0);
         }
-        // A dropped stage's entries (ADR-0223 D5): never applied.
+        // A dropped stage's entries (ADR-0227 D5): never applied.
         self.scratch.new.retain(|e| e.ord & ORD_DEAD == 0);
         let bytes = core::mem::take(&mut self.scratch.bytes);
         self.scratch.old.sort_unstable_by(|a, b| a.sort_key(&bytes).cmp(&b.sort_key(&bytes)));
@@ -1520,7 +1520,7 @@ impl CellIndexes {
         self.clear_scratch();
     }
 
-    // ---- the admits (ADR-0223 D5, step 4): the open bracket's methods ----
+    // ---- the admits (ADR-0227 D5, step 4): the open bracket's methods ----
 
     /// A form change whose canonical bytes are equal (`json_morph`): no
     /// index effect, nothing staged.
@@ -1539,7 +1539,7 @@ impl CellIndexes {
     /// The slot the open bracket noted `key` in. A live document write
     /// with no bracket of this store's own span open, or one that did not
     /// note its key, is a defect of the plane: refused `NoBracket` before
-    /// anything is evaluated (ADR-0223 D13). A replay with no bracket is
+    /// anything is evaluated (ADR-0227 D13). A replay with no bracket is
     /// one the dial leaves unmaintained: `None`.
     fn noted_slot(
         &self,
@@ -1694,7 +1694,7 @@ impl CellIndexes {
         self.scratch.apart_ord().is_some() || cfg!(inf_canary_move_counts_under_t)
     }
 
-    /// The publishing write ran (ADR-0223 D5, step 5): the record writer
+    /// The publishing write ran (ADR-0227 D5, step 5): the record writer
     /// and the in-place lane's version bump, its two sites, mark the
     /// admit's keys `Published`. Only a noted admit has keys: a write
     /// where no index is pays this one test, the marking cold and out of line.
@@ -1723,12 +1723,12 @@ impl CellIndexes {
     }
 
     /// An admit's end, after its stage and the flood rule: the trees'
-    /// capacity (ADR-0139 D5), then the key's leave to publish; refused,
+    /// capacity (ADR-0227 D5), then the key's leave to publish; refused,
     /// nothing changed. A stage set whose inserts reach no tree is the
     /// `ins = 0` arm (I6): it asks no tree for capacity and builds its
     /// admit with no `Result` on the way. A replayed record cannot be
     /// refused: every live index degrades, the bracket maintains nothing
-    /// more, and the record applies (ADR-0223 D5's replay arm).
+    /// more, and the record applies (ADR-0227 D5's replay arm).
     fn settle(
         &mut self,
         lane: AdmitLane,
@@ -1762,7 +1762,7 @@ impl CellIndexes {
             AdmitLane::Live => Err(refusal),
             AdmitLane::Replay => {
                 // The replay cannot refuse a record: every tree it measures
-                // stops, a loaded one discarding every loaded tree (ADR-0223
+                // stops, a loaded one discarding every loaded tree (ADR-0227
                 // D19). The plant: the refused record leaves them live.
                 if !cfg!(inf_canary_replay_refusal_keeps_live) {
                     self.replay_backstop();
@@ -1787,7 +1787,7 @@ impl CellIndexes {
         IdxAdmit::of(AdmitKind::Noted { slot, source })
     }
 
-    /// Step 4's insert half over one state (ADR-0223 D15): the holders by
+    /// Step 4's insert half over one state (ADR-0227 D15): the holders by
     /// ordinal on one meter, a pruned one counted past T, then the building
     /// one on what they left. A stop is [`verdict`]'s: a refusal, the
     /// in-place lane's decline, or the building index's note, its rows
@@ -1807,7 +1807,7 @@ impl CellIndexes {
             self.table.plan(Half::Insert(self.scratch.prune_mask, self.scratch.noted_mask()));
         let counts = site != Site::Replay
             && count_owed(plan.len(), TapeBytes(tape_bytes), caps.count_threshold());
-        // T's skip, decided before the meter (ADR-0223 D15): a half that owes
+        // T's skip, decided before the meter (ADR-0227 D15): a half that owes
         // no count and pushes no evaluation measures nothing.
         if !counts && (site == Site::InPlace || !plan.evaluates()) {
             return Ok(InsertEnd::Fits);
@@ -1854,7 +1854,7 @@ impl CellIndexes {
                     Err(refusal)
                 }
                 // A replay's: the admit's settle discards, and the record
-                // applies; no `idx_meter_*` counter moves in a replay (ADR-0223
+                // applies; no `idx_meter_*` counter moves in a replay (ADR-0227
                 // D19). The plant: the discard counts as a live refusal.
                 Verdict::DiscardLoaded => {
                     if cfg!(inf_canary_tail_counts_live) {
@@ -1923,7 +1923,7 @@ impl CellIndexes {
     /// source's empty one, then holds the commit-half's bound. The held
     /// share is staged first, its growth the write's refusal; a never-kept
     /// builder's run after it, its growth a stop that notes it, no row of
-    /// it staged (ADR-0223 D10, D17). On `Err` the admit's settle truncates
+    /// it staged (ADR-0227 D10, D17). On `Err` the admit's settle truncates
     /// `new` back.
     fn stage_move(
         &mut self,
@@ -1982,7 +1982,7 @@ impl CellIndexes {
         }
     }
 
-    /// A never-kept builder's stop at step 4 (ADR-0223 D17): `verdict`'s
+    /// A never-kept builder's stop at step 4 (ADR-0227 D17): `verdict`'s
     /// note, the builder leaving with its rows, and the admit goes on.
     fn build_stop(&mut self, site: Site, stop: EvalStop) -> Result<(), IdxMaintRefusal> {
         let keys = self.scratch.write_keys.len();
@@ -2010,7 +2010,7 @@ impl CellIndexes {
         }
     }
 
-    /// The flood rule on the bound (ADR-0223 D5: `|old| + ins` against
+    /// The flood rule on the bound (ADR-0227 D5: `|old| + ins` against
     /// both caps), and the scratch the commit-half will fill owned now
     /// (D10). An image stage holds its entries; an in-place stage its
     /// pre-image and one insert a participating `Fixed8` tree; every other
@@ -2018,7 +2018,7 @@ impl CellIndexes {
     fn hold_commit_bound(&mut self, site: Site) -> Result<(), IdxMaintRefusal> {
         let scratch = &self.scratch;
         // No participating index, no build share and no row: the bound is
-        // zero and its growth owned, so nothing can refuse (ADR-0223 D5, D10).
+        // zero and its growth owned, so nothing can refuse (ADR-0227 D5, D10).
         let empty = scratch.old.is_empty() && scratch.new.is_empty();
         if scratch.participating == 0 && scratch.build.is_none() && empty {
             return Ok(());
@@ -2089,7 +2089,7 @@ impl CellIndexes {
         gains
     }
 
-    /// The trees' share of the admit (ADR-0139 D5): each participating
+    /// The trees' share of the admit (ADR-0227 D5): each participating
     /// tree the bracket's inserts reach owns their need before the record
     /// changes, the stages of earlier admits counted with this one's. A
     /// tree no insert reaches asks the allocator nothing and refuses
@@ -2103,7 +2103,7 @@ impl CellIndexes {
         }
         let (mask, held) = (self.scratch.participating, self.scratch.reserved);
         // The builder is the bracket's share, never the live plan's: a kept
-        // one's tree is held, and a replay has none (ADR-0223 D17, D18).
+        // one's tree is held, and a replay has none (ADR-0227 D17, D18).
         let building = self.scratch.apart_ord().filter(|_| site != Site::Replay);
         let keys = self.scratch.write_keys.len();
         let walk = self.table.ordinals(mask);
@@ -2117,7 +2117,7 @@ impl CellIndexes {
                 continue;
             };
             let Err(stop) = taking.reserve(ord, ins) else { continue };
-            // The building index's shortage is its own stop (ADR-0223 D5,
+            // The building index's shortage is its own stop (ADR-0227 D5,
             // D17): noted, its share given back, and the admit goes on.
             if Some(ord) == building
                 && let Verdict::Note(cause) = verdict(site, Role::Building, stop, keys)
@@ -2192,7 +2192,7 @@ impl CellIndexes {
     }
 
     /// A second admit of a staged or published key discards the first
-    /// stage before it builds its own (ADR-0223 D5).
+    /// stage before it builds its own (ADR-0227 D5).
     fn discard_stage(&mut self, slot: usize) {
         if self.scratch.write_keys[slot].admit != AdmitState::Unadmitted {
             self.store_counters.stages_discarded += 1;
@@ -2228,7 +2228,7 @@ impl CellIndexes {
     }
 
     /// At an admit's close and the commit half's entry: the builder that
-    /// left holds no live row of `old` or `new` and no tree share (ADR-0223
+    /// left holds no live row of `old` or `new` and no tree share (ADR-0227
     /// D17); the two shares' sums are within both caps together, and no run
     /// names a row past `old` (D10).
     fn debug_assert_left_out(&self) {
@@ -2241,7 +2241,7 @@ impl CellIndexes {
         let caps = self.limits;
         debug_assert!(both.span().past(&caps).is_none(), "the two shares pass the entry cap");
         // The build's running sum is its live rows of `new`, recounted in one
-        // pass (ADR-0223 D10, D15); not under the plant that sums those rows
+        // pass (ADR-0227 D10, D15); not under the plant that sums those rows
         // with the holders' and leaves it stale.
         let apart = scratch.apart_sum().filter(|_| !cfg!(inf_canary_step4_sums_shared));
         if let Some(sum) = apart {
@@ -2276,7 +2276,7 @@ enum DiffEnd {
     },
     /// An alias enumeration crossed a budget: the removal question
     /// is unanswered, so the participating indexes degrade
-    /// (ADR-0139 D9). Tree ops already applied stay — those trees
+    /// (ADR-0227 D9). Tree ops already applied stay — those trees
     /// are the ones that degrade.
     WalkOver,
 }
@@ -2379,7 +2379,7 @@ impl<'c> BracketDiff<'_, 'c> {
     /// key — the diff already merged the write set as a group) and
     /// marks *held* every `old` entry of this ref a member yields.
     /// Each member's evaluation is a removal half of its own, one meter
-    /// the member across the participating indexes (ADR-0223 D9, D15); a
+    /// the member across the participating indexes (ADR-0227 D9, D15); a
     /// stop is [`verdict`]'s: a holder's sweeps, the building index's parks
     /// it. `None` ⇔ `Over`.
     fn enumerate(&mut self, hash: u64) -> Option<AliasView<'c>> {
@@ -2428,7 +2428,7 @@ impl<'c> BracketDiff<'_, 'c> {
                 index.counters().alias_held_marks += marks;
                 let role = index.role();
                 // A member that cannot be evaluated whole cannot have been
-                // inserted whole (ADR-0223 D15).
+                // inserted whole (ADR-0227 D15).
                 let Err(stop) = marked else { continue };
                 match verdict(Site::CommitHalf, role, stop, 1) {
                     Verdict::Park(cause) => table.stop(ord, cause),
@@ -2470,7 +2470,7 @@ impl<'c> BracketDiff<'_, 'c> {
                 index.counters().maint_inserts += 1;
                 let strict = index.strict() && self.mode == MaintMode::Strict;
                 // Finding the pair present is legal iff an alias
-                // holds the key (ADR-0139 D2 rule 3).
+                // holds the key (ADR-0227 D2 rule 3).
                 #[cfg(debug_assertions)]
                 if strict && !fresh {
                     debug_assert!(self.alias_holds(candidate), "Strict: an insert is fresh");
@@ -2520,7 +2520,7 @@ impl BracketDiff<'_, '_> {
 // ---- CellStore-level bracket wrappers (the split borrows live here) ----
 
 impl CellStore {
-    /// Enters the cell's guard for one bracket's span (ADR-0139 A1.1).
+    /// Enters the cell's guard for one bracket's span (ADR-0227 D13).
     /// Every begin site holds it: the plane by an RAII value it takes
     /// before `begin`, the store's own sites around their begin and
     /// commit.
@@ -2538,7 +2538,7 @@ impl CellStore {
         self.idx.exit();
     }
 
-    /// The bracket pre-half (ADR-0139 step 1): the write set (hash +
+    /// The bracket pre-half (ADR-0227's table 1, step 1): the write set (hash +
     /// key bytes), the participating set — whole, before anything is
     /// evaluated — the pre-image of every write-set key, the `new`
     /// side's scratch, then the reservation. `Err` ⇒ typed refusal,
@@ -2576,7 +2576,7 @@ impl CellStore {
         let max_matches = self.cfg.doc_max_path_matches;
         // The prune applies only to a single-key path mutation whose
         // document exists — creation, deletion, and multi-key
-        // commands evaluate in full (ADR-0223 D6). Either way the
+        // commands evaluate in full (ADR-0227 D6). Either way the
         // participating set is whole before the first evaluation
         // (D12).
         match (keys, mutation) {
@@ -2595,13 +2595,13 @@ impl CellStore {
         }
         // The holders of every key first, then the building index on what
         // each key's meter left, so the holders' sums never hold the
-        // builder's; the second lookup is a builder's price alone (ADR-0223
+        // builder's; the second lookup is a builder's price alone (ADR-0227
         // D15). The building pass runs in the noted order, before `open`
         // sorts the write set, which pairs each key with its run.
         let absent = self.idx.scratch.prune_mask;
         let building = self.idx.table.plan(Half::Removal(absent)).building();
         // The store's builder, pruned or not: its rows begin here, and its
-        // exits from the bracket cut back to here (ADR-0223 D17).
+        // exits from the bracket cut back to here (ADR-0227 D17).
         let cut = self.idx.scratch.old_cut();
         let builder = self.idx.table.builder();
         self.idx.scratch.build = builder.map(|(ord, role)| BuildShare::of(ord, role, cut));
@@ -2614,7 +2614,7 @@ impl CellStore {
     }
 
     /// Step 1 of the prunable shape, one key: its one lookup decides the
-    /// mask before any evaluation (ADR-0223 D6, D12), and the holders'
+    /// mask before any evaluation (ADR-0227 D6, D12), and the holders'
     /// pass measures the root it found, so a store with no building index
     /// looks the key up once.
     fn idx_collect_prunable(
@@ -2638,7 +2638,7 @@ impl CellStore {
     }
 
     /// One pass of step 1 over the write set. The building index's stop is
-    /// noted at once and the pass ends (ADR-0223 D17); a holder's spent
+    /// noted at once and the pass ends (ADR-0227 D17); a holder's spent
     /// meter sweeps the participating set and the bracket opens (D12).
     fn idx_collect_pass(
         &mut self,
@@ -2658,14 +2658,14 @@ impl CellStore {
         Ok(())
     }
 
-    /// The bracket commit-half (ADR-0223 step 6): a key whose admit was
+    /// The bracket commit-half (ADR-0227 step 6): a key whose admit was
     /// published applies its image stage as staged; a stage whose record
     /// was not written is dropped, and that key, like every key no image
     /// stage covers, is evaluated from the store, then the dedup diff and
     /// the tree ops. Runs after the mutation applied (and, on durable
     /// namespaces, staged); cannot refuse. The admits bound what it
     /// evaluates, so no input reaches the degraded backstop. **A bracket
-    /// ends only here** (ADR-0139 D3): there is no abort, so a death the
+    /// ends only here** (ADR-0227 D3): there is no abort, so a death the
     /// bracket covered can never be dropped with `old`.
     pub(crate) fn idx_bracket_commit(&mut self, bracket: IndexBracket, mode: MaintMode) {
         let opened = bracket.into_opened();
@@ -2679,7 +2679,7 @@ impl CellStore {
         self.idx.debug_assert_participation();
         self.idx.park_noted();
         // A published stage's reservation keeps the chunk the next write
-        // needs; any other gives back all it took (ADR-0139 D5's release).
+        // needs; any other gives back all it took (ADR-0227 D5's release).
         let published = self
             .idx
             .scratch
@@ -2714,7 +2714,7 @@ impl CellStore {
             let root = peek_doc_root(arena, index, docs, key, noted.hash);
             debug_assert!(
                 idx.scratch.prune_mask == 0 || root.is_some(),
-                "a death voids the prune, so a pruned document is alive (ADR-0139 D6)"
+                "a death voids the prune, so a pruned document is alive (ADR-0227 D6)"
             );
             evaluated = idx.collect(noted.hash, root, max_matches);
             if evaluated == CommitEnd::Swept {
@@ -2723,7 +2723,7 @@ impl CellStore {
         }
         self.idx.scratch.write_key_bytes = key_bytes;
         if evaluated == CommitEnd::Swept {
-            // A holder's stop (ADR-0223 D15, D12): what is evaluated here is
+            // A holder's stop (ADR-0227 D15, D12): what is evaluated here is
             // bounded by `|old|` and the in-place admits' charge, its scratch
             // owned, so only a lowered removal start, a defect or a plant
             // reaches this. The mutation stands and the participating
@@ -2737,7 +2737,7 @@ impl CellStore {
         idx.apply(mode, &AliasCtx { arena, index, docs, hasher }, max_matches, keep);
     }
 
-    /// `prospect` for `key`'s publication of `idoc` (ADR-0223 D5), on a store
+    /// `prospect` for `key`'s publication of `idoc` (ADR-0227 D5), on a store
     /// with a live index: the zero-index store's funnel takes `unindexed`, a
     /// constant, on its one branch before any `Result` is built.
     ///
@@ -2779,7 +2779,7 @@ impl CellStore {
     }
 
     /// Tests: B, the bracket's caps and a walk's units a tick lowered, the
-    /// rows a shipped store cannot reach at a test's size (ADR-0223 D15, A1).
+    /// rows a shipped store cannot reach at a test's size (ADR-0227 D15, D20).
     /// A limit lowers the shipped one and never raises it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn maint_limits_for_test(&mut self, limits: MaintLimits) {
@@ -2836,7 +2836,7 @@ impl CellStore {
         Some((addr, record_at(&self.arena, addr).encoded_len()))
     }
 
-    /// `COPY`'s mini-bracket on its target's store (ADR-0139 A1.1 rows 4
+    /// `COPY`'s mini-bracket on its target's store (ADR-0227 D3 rows 4
     /// and 5): the store enters and exits the cell's guard around its
     /// own begin and commit, so a `COPY` inside an open bracket is
     /// refused `NoBracket` before its body runs. The bracket commits on
@@ -2878,7 +2878,7 @@ impl CellStore {
         }
     }
 
-    /// The replay arm's pre-half (ADR-0072 D4 / ADR-0139 D7): a bracket
+    /// The replay arm's pre-half (ADR-0072 D4 / ADR-0227 D7): a bracket
     /// iff the replay dial is armed and the store has a live index,
     /// inside the cell's guard, which it holds around the one record it
     /// applies. Recovery can never refuse a record, so a pre-half
@@ -2920,7 +2920,7 @@ pub(crate) struct ReplayBracket {
 }
 
 impl CellIndexes {
-    /// The bracket's end reads the note (ADR-0223 D17): the noted index
+    /// The bracket's end reads the note (ADR-0227 D17): the noted index
     /// parks if a key of the write set changed, published under an admit
     /// or dead where the bracket covers it. A command that changed nothing
     /// leaves it as it was.
@@ -2937,7 +2937,7 @@ impl CellIndexes {
         }
     }
 
-    /// ADR-0139 D12 at the commit-half: every index the bracket can
+    /// ADR-0227 D12 at the commit-half: every index the bracket can
     /// touch is in the participating set.
     fn debug_assert_participation(&mut self) {
         // A release build pays no plan for a check it cannot make.
@@ -2959,7 +2959,7 @@ impl CellIndexes {
 /// Peek a key's document root **without** read side effects: no
 /// lazy-expiry reap, no access-tracking touch, and expired-but-
 /// unreaped records included — the bracket's pre-image must see the
-/// physical record whose entries are in the trees (ADR-0139 D4).
+/// physical record whose entries are in the trees (ADR-0227 D4).
 fn peek_doc_root<'a>(
     arena: &'a inf_alloc::Arena,
     index: &Index,

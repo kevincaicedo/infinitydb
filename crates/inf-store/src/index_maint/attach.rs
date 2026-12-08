@@ -1,8 +1,8 @@
 //! The attach table: one entry per index of this store, its state one value
-//! (ADR-0223 table 2, D1). The program and the tree are private here, the
+//! (ADR-0227 table 2, D1). The program and the tree are private here, the
 //! states and *kept* bits in [`states`]: a state moves only through the edges
 //! below, one function an event, and an evaluation needs a program, which
-//! only a [`Measured`] the plan yields gives out (ADR-0223 D15's order).
+//! only a [`Measured`] the plan yields gives out (ADR-0227 D15's order).
 
 use core::num::NonZeroU64;
 use std::rc::Rc;
@@ -21,15 +21,15 @@ mod states;
 pub(crate) use order::{Half, HookSet, MeasurePlan, Measured, Owed, StoreTurn};
 use states::{EntryStates, OrdinalMove};
 
-/// An index's state on this store (ADR-0223 table 2). `dropped` is absence
+/// An index's state on this store (ADR-0227 table 2). `dropped` is absence
 /// from the table; the serving veto is derived: [`AttachState::is_vetoed`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AttachState {
-    /// Declared here, its tree empty, waiting for its turn (ADR-0223 D16).
+    /// Declared here, its tree empty, waiting for its turn (ADR-0227 D16).
     Queued,
     /// Walked by the one walk of its store, that token's.
     Building(WalkToken),
-    /// A boot's sidecar tree, a holder of the replay's tail (ADR-0223 D19).
+    /// A boot's sidecar tree, a holder of the replay's tail (ADR-0227 D19).
     Loaded,
     /// Exact: a holder, its strict asserts armed.
     Converged,
@@ -54,7 +54,7 @@ impl AttachState {
 }
 
 /// What parked an index: written on its edge into `Parked` and kept until
-/// it leaves, but a stop mark replaces a loss (ADR-0223 A2 rule 1).
+/// it leaves, but a stop mark replaces a loss (ADR-0227 D21 rule 1).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ParkedBy {
     Stop(StopCause),
@@ -62,25 +62,25 @@ pub enum ParkedBy {
     Mark(CellId),
 }
 
-/// Why a stop stopped an index; none is a replay tail's (ADR-0223 D19).
+/// Why a stop stopped an index; none is a replay tail's (ADR-0227 D19).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StopCause {
     /// Its own meter, match cap or a cap's sum.
     OwnMeasure,
     /// Its own shortage of memory, ids or scratch.
     Shortage,
-    /// An alias enumeration past its bound (ADR-0223 D9).
+    /// An alias enumeration past its bound (ADR-0227 D9).
     Over,
-    /// The participating set's sweep (ADR-0223 D12).
+    /// The participating set's sweep (ADR-0227 D12).
     Sweep,
-    /// A lost bracket (ADR-0223 D13), which closes the index too.
+    /// A lost bracket (ADR-0227 D13), which closes the index too.
     Loss,
 }
 
 impl StopCause {
     /// Whether a stop for this cause leaves *kept*: only the index's own
     /// measure takes it; a shortage, an `Over`, the sweep and a loss leave
-    /// it (ADR-0223 D18). The one predicate: `stop` reads it for the bit,
+    /// it (ADR-0227 D18). The one predicate: `stop` reads it for the bit,
     /// and a kept builder that leaves its bracket keeps its participating
     /// bit by it, so step 4 still counts it (D17, D18).
     #[must_use]
@@ -93,7 +93,7 @@ impl StopCause {
 }
 
 /// How an index is queued again: only a `REBUILD` moves the generation
-/// (ADR-0216 D5; ADR-0223 A2 rule 9).
+/// (ADR-0216 D5; ADR-0227 D21 rule 9).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Requeue {
     Rebuild(u64),
@@ -106,7 +106,7 @@ pub enum Requeue {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct WalkToken(NonZeroU64);
 
-/// The *kept* bit (ADR-0223 D18) and the walk that struck it.
+/// The *kept* bit (ADR-0227 D18) and the walk that struck it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Kept {
     No,
@@ -133,7 +133,7 @@ pub(crate) enum WalkEnd {
 }
 
 /// One attached index: the maintenance-facing copy of its registry entry
-/// (ADR-0223 D1) and this store's tree for it. Its state and *kept* bit are
+/// (ADR-0227 D1) and this store's tree for it. Its state and *kept* bit are
 /// the table's [`EntryStates`], at its ordinal.
 pub(crate) struct AttachedIndex {
     id: IndexId,
@@ -142,7 +142,7 @@ pub(crate) struct AttachedIndex {
     key_type: IndexKeyType,
     program: PathProgram,
     tree: MarkedTree,
-    /// Closed by a lost bracket (ADR-0223 D13): cleared only where a walk
+    /// Closed by a lost bracket (ADR-0227 D13): cleared only where a walk
     /// begun after the loss ends, with the table's `lost` bit. Volatile.
     lost_rebuild: bool,
     /// The rebuild the loss asks for; the rebuild's apply clears it.
@@ -320,7 +320,7 @@ impl AttachTable {
     }
 
     /// A `CREATE`'s apply or a boot's seed: a queued entry, kept where the
-    /// catalog held it `Ready` (`was_ready`, ADR-0223 D18).
+    /// catalog held it `Ready` (`was_ready`, ADR-0227 D18).
     pub(crate) fn install(
         &mut self,
         (id, generation, key_type): (IndexId, u64, IndexKeyType),
@@ -329,7 +329,7 @@ impl AttachTable {
         issuer: &mut InstanceIssuer,
         trees: &CellTrees,
     ) {
-        debug_assert!(self.find(id).is_none(), "attach install is once per id (ADR-0223 D1)");
+        debug_assert!(self.find(id).is_none(), "attach install is once per id (ADR-0227 D1)");
         // The plant, read in a release build alone: the install of index 1,
         // the first id a catalog issues, makes one call its edge does not
         // leave, so its cell's count and `INFO` line read 1 where every edge
@@ -388,7 +388,7 @@ impl AttachTable {
                 if !entry.lost_rebuild || !cfg!(inf_canary_rebuild_keeps_tree) {
                     entry.empty(issuer);
                 }
-                // A `REBUILD` leaves *kept* (ADR-0223 D18). The plant: it
+                // A `REBUILD` leaves *kept* (ADR-0227 D18). The plant: it
                 // takes the bit.
                 if cfg!(inf_canary_rebuild_forgets_kept) {
                     self.states.set_kept(at, Kept::No);
@@ -413,7 +413,7 @@ impl AttachTable {
     }
 
     /// The store's turn begins this index's walk: the one way into
-    /// `Building`, at most one a store (ADR-0223 D16).
+    /// `Building`, at most one a store (ADR-0227 D16).
     pub(crate) fn begin_walk(&mut self, id: IndexId) -> WalkBegin {
         let building = self.states.masks().building != 0;
         let Some(at) = self.find(id).filter(|&at| self.states.state(at) == AttachState::Queued)
@@ -441,7 +441,7 @@ impl AttachTable {
 
     /// The walk `token` passed every unit: its index converges and is kept,
     /// the window its loss opened closes, and each index it struck loses its
-    /// bit (ADR-0223 D18).
+    /// bit (ADR-0227 D18).
     pub(crate) fn walk_ends(&mut self, id: IndexId, token: WalkToken) -> WalkEnd {
         let live =
             self.find(id).filter(|&at| self.states.state(at) == AttachState::Building(token));
@@ -463,7 +463,7 @@ impl AttachTable {
     }
 
     /// A kept index that stopped in the walk `token` is struck from it
-    /// (ADR-0223 D18): that walk measures it no more, and it keeps its bit
+    /// (ADR-0227 D18): that walk measures it no more, and it keeps its bit
     /// until that walk ends, and keeps it where that walk parks. Only a
     /// kept entry is struck.
     pub(crate) fn strike(&mut self, ord: usize, token: WalkToken) {
@@ -515,13 +515,13 @@ impl AttachTable {
         true
     }
 
-    /// A loaded tree's stop is every loaded tree's (ADR-0223 D19): the
+    /// A loaded tree's stop is every loaded tree's (ADR-0227 D19): the
     /// replay cannot refuse a record, so none of them is served.
     pub(crate) fn discard_loaded(&mut self) {
         for ord in 0..self.entries.len() {
             if self.states.state(ord) == AttachState::Loaded {
                 self.states.set_state(ord, AttachState::Vetoed);
-                // A discard leaves *kept* as the seed set it (ADR-0223 D18).
+                // A discard leaves *kept* as the seed set it (ADR-0227 D18).
                 // The plant: it takes the bit.
                 if cfg!(inf_canary_tail_forgets_kept) {
                     self.states.set_kept(ord, Kept::No);
@@ -530,7 +530,7 @@ impl AttachTable {
         }
     }
 
-    /// A stop (ADR-0223 table 2's "its stop"): a building index parks with
+    /// A stop (ADR-0227 table 2's "its stop"): a building index parks with
     /// its cause, a converged one is vetoed, a loaded one discards every
     /// loaded tree. A loss closes the index whatever its state.
     pub(crate) fn stop(&mut self, ord: usize, cause: StopCause) {
@@ -569,7 +569,7 @@ impl AttachTable {
         if cause != StopCause::Loss {
             self.entries[ord].counters.degraded_trips += 1;
         }
-        // Only its own measure takes *kept* (ADR-0223 D18). The plant: the
+        // Only its own measure takes *kept* (ADR-0227 D18). The plant: the
         // sweep and an `Over` take it too.
         let planted = cfg!(inf_canary_sweep_strikes_kept)
             && matches!(cause, StopCause::Sweep | StopCause::Over);
@@ -579,7 +579,7 @@ impl AttachTable {
     }
 
     /// The cell's tick reads a stop mark that names `(id, generation)`
-    /// (ADR-0223 A2 rule 1): this copy parks by the mark, its tree emptied,
+    /// (ADR-0227 D21 rule 1): this copy parks by the mark, its tree emptied,
     /// *kept* cleared, a walk's token dropped. A copy parked already keeps its
     /// cause, but a loss's, which the mark replaces. `false` where the
     /// generation is not the mark's: nothing moves.

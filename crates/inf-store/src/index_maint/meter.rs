@@ -1,4 +1,4 @@
-//! The maintenance meters (ADR-0223 D15): one meter a document state a half,
+//! The maintenance meters (ADR-0227 D15): one meter a document state a half,
 //! what stopped an evaluation, the half's sums held against the bracket's
 //! caps, and T's skip. The one place the crate's index maintenance starts an
 //! `EntryMeter`.
@@ -15,7 +15,7 @@ use crate::index_key::{
 use crate::limits::{BRACKET_KEY_BYTES_MAX, PRUNE_COUNT_BYTES_MAX, WALK_TICK_CHARGES_MAX};
 
 /// What one store's maintenance measures under: B, the insert half's meter,
-/// the bracket's two caps (ADR-0223 D15, D5) and a walk's units a tick (its
+/// the bracket's two caps (ADR-0227 D15, D5) and a walk's units a tick (its
 /// A1). Shipped, B is the ceiling, 2²², until a namespace sets its own; a test
 /// lowers each through `CellStore::maint_limits_for_test`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -29,7 +29,7 @@ pub struct MaintLimits {
     /// The walk units a tick spends walking this store.
     pub walk_tick_units: u64,
     /// A removal half's meter: the ceiling, 2²², whatever B is. Lowered by a
-    /// test alone, where a holder's removal can stop (ADR-0223 D15's I-M).
+    /// test alone, where a holder's removal can stop (ADR-0227 D15's I-M).
     pub removal_entries_max: u64,
 }
 
@@ -43,7 +43,7 @@ impl MaintLimits {
         removal_entries_max: PATH_WALK_ENTRIES_MAX,
     };
 
-    /// T (ADR-0223 D15): an evaluation of b tape bytes charges at most 2b,
+    /// T (ADR-0227 D15): an evaluation of b tape bytes charges at most 2b,
     /// yields at most b entries and encodes at most 8b key bytes, so n
     /// evaluations with n × b at most T can pass neither B nor a cap.
     pub(crate) const fn count_threshold(&self) -> CountThreshold {
@@ -55,7 +55,7 @@ impl MaintLimits {
     }
 
     /// Whether a removal half starts below the ceiling: only a test's, where
-    /// a holder's removal stop is reachable (ADR-0223 D15's I-M).
+    /// a holder's removal stop is reachable (ADR-0227 D15's I-M).
     pub(crate) fn removal_lowered(&self) -> bool {
         self.removal_entries_max < PATH_WALK_ENTRIES_MAX
     }
@@ -84,7 +84,7 @@ impl Default for MaintLimits {
     }
 }
 
-/// Whether a half owes its counts (ADR-0223 D15's skip): `indexes` rows over
+/// Whether a half owes its counts (ADR-0227 D15's skip): `indexes` rows over
 /// a state of `tape_bytes` plain canonical bytes pass T. Below it no row can
 /// stop, so every count is passed over. No overflow: ≤ 64 rows of < 2³² B.
 pub(crate) fn count_owed(
@@ -103,7 +103,7 @@ pub(crate) fn count_owed(
 }
 
 /// Why one state's evaluation under one index stopped (the stop table of
-/// ADR-0223 D15, D17, D18): its own measure, or a shortage.
+/// ADR-0227 D15, D17, D18): its own measure, or a shortage.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EvalStop {
     /// The state's meter is spent; it stays spent for every index after.
@@ -155,7 +155,7 @@ impl From<EvalError> for EvalStop {
 }
 
 /// One document state's meter in one half, across every index the half
-/// measures it under (ADR-0223 D15). Moved by `&mut`, never cloned, so an
+/// measures it under (ADR-0227 D15). Moved by `&mut`, never cloned, so an
 /// index after another goes on from what the earlier left; once refused it
 /// stays spent.
 pub(crate) struct StateMeter {
@@ -163,14 +163,14 @@ pub(crate) struct StateMeter {
     /// What it started at.
     start: u64,
     spent: bool,
-    /// The charges its evaluations took: a walk's units (ADR-0223 A1).
+    /// The charges its evaluations took: a walk's units (ADR-0227 D20).
     charged: u64,
 }
 
 impl StateMeter {
     /// An insert half's (`prospect`): the namespace's B.
     pub(crate) fn insert(entries_max: u64) -> StateMeter {
-        #[allow(clippy::disallowed_methods, reason = "meter: one a state (ADR-0223 D15)")]
+        #[allow(clippy::disallowed_methods, reason = "meter: one a state (ADR-0227 D15)")]
         let meter = EntryMeter::with_limit(entries_max);
         StateMeter { meter, start: entries_max, spent: false, charged: 0 }
     }
@@ -182,7 +182,7 @@ impl StateMeter {
     }
 
     /// A removal half's (step 1, a hook, an alias member, a commit-half
-    /// evaluation): the ceiling, 2²², whatever B is (ADR-0223 D15).
+    /// evaluation): the ceiling, 2²², whatever B is (ADR-0227 D15).
     pub(crate) fn removal(limits: &MaintLimits) -> StateMeter {
         StateMeter::removal_after(limits, HoldersCharged::default())
     }
@@ -196,7 +196,7 @@ impl StateMeter {
         let (start, charged) = (limits.removal_entries_max, u64::from(charged));
         debug_assert!(charged <= start, "a pass charges at most its meter");
         let left = start.saturating_sub(charged);
-        #[allow(clippy::disallowed_methods, reason = "meter: one a state (ADR-0223 D15)")]
+        #[allow(clippy::disallowed_methods, reason = "meter: one a state (ADR-0227 D15)")]
         let meter = EntryMeter::with_limit(left);
         StateMeter { meter, start: left, spent: false, charged: 0 }
     }
@@ -288,7 +288,7 @@ pub(crate) struct MeterMark {
 }
 
 /// A phase's sums over every index its states are measured under, pushed or
-/// counted: what the bracket's two caps hold (ADR-0223 D5, D15).
+/// counted: what the bracket's two caps hold (ADR-0227 D5, D15).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PhaseSums {
     pub(crate) entries: usize,
@@ -343,7 +343,7 @@ pub(crate) fn eval_keys(
     })
 }
 
-/// Walks a state under an index whose entries it does not push (ADR-0223
+/// Walks a state under an index whose entries it does not push (ADR-0227
 /// D15's count): its charges on the state's meter, its entries and key bytes
 /// into `sums`, nothing kept.
 pub(crate) fn count_keys(
