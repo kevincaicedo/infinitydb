@@ -269,18 +269,19 @@ pub static DECLARED: &[Declared] = &[
         "M1",
         "cross-owner string moves use snapshot/put/conditional-delete (ADR-0110); destination \
              refusal preserves source; changed-source cleanup returns -BUSY and may leave a copy; \
-             destination OOM remains possible because the SET leg is DENYOOM; full atomicity at M6; an indexed document that an index's first build cannot hold beside the indexes \
-             that serve moves is moved, and that build parks until `INF.IDX REBUILD` \
-             (ADR-0227 D15)",
+             destination OOM remains possible because the SET leg is DENYOOM; full atomicity at \
+             M6; an indexed document that an index's first build cannot hold beside the indexes \
+             that serve moves is moved, and that build parks until `INF.IDX REBUILD` (ADR-0227 \
+             D15)",
     ),
     d(
         "RENAMENX",
         Status::Partial,
         "M1",
         "same cross-owner window and -BUSY cleanup error as RENAME; retry after -BUSY can return 0 \
-             against the leftover destination copy without removing the source; an indexed document that an index's first build cannot hold beside the indexes \
-             that serve moves is moved, and that build parks until `INF.IDX REBUILD` \
-             (ADR-0227 D15)",
+             against the leftover destination copy without removing the source; an indexed \
+             document that an index's first build cannot hold beside the indexes that serve moves \
+             is moved, and that build parks until `INF.IDX REBUILD` (ADR-0227 D15)",
     ),
     d(
         "COPY",
