@@ -193,6 +193,9 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
                 under_mark(shared, token, MarkStore::Ns(NsId(ns)), program, || {
                     shared.execute_ns_owned(from, argv, read, gate, proto, NsId(ns), program, reply)
                 });
+            #[cfg(not(feature = "doc"))]
+            let _ = opened;
+            #[cfg(feature = "doc")]
             if let Some((stream, length)) = opened {
                 debug_assert!(matches!(outcome, NsApplyOutcome::Reply), "a read is never gated");
                 reply.clear();
@@ -341,11 +344,14 @@ fn handle_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                         reply,
                     );
                 });
+                #[cfg(feature = "doc")]
                 if let Some((stream, length)) = opened {
                     reply.clear();
                     staged.push((from, token, StagedReply::Stream(stream, length)));
                     return;
                 }
+                #[cfg(not(feature = "doc"))]
+                let _ = opened;
                 let outcome = reply.outcome();
                 staged.push((from, token, StagedReply::Bytes(start, scratch.len(), outcome)));
             }
@@ -959,6 +965,7 @@ mod fabric_batch_depth {
 /// The store a client's remote apply executes in, which a stream it opens
 /// reads.
 #[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "doc"), allow(dead_code, reason = "a slim build opens no stream"))]
 enum MarkStore {
     Db(u16),
     Ns(NsId),
