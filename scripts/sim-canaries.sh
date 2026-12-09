@@ -1546,6 +1546,8 @@ ordered_rows=(
   # read Ready is committed as loaded with no sidecar, empty and unwalked: a cut life's tree
   # is not its documents once Ready.
   "inf_canary_ddl_boot_trusts_ready m45-ddl-cut tree-truth: --sweep 96 --seed 0xD5EE0000"
+  # The same plant under m45-ddl's three cuts: each boot's copies are compared with the documents.
+  "inf_canary_ddl_boot_trusts_ready m45-ddl tree-truth:"
   # ADR-0227 D21 rule 1: a mark's park names the marking cell. Planted, the reading cell.
   "inf_canary_ddl_cause_names_reader m45-ddl park-cause:"
   # ADR-0216 D6: a degrade of a converged tree asks the node-wide rebuild.
