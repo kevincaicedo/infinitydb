@@ -117,6 +117,14 @@ fn a_remote_json_get_streams_to_a_slow_reader_byte_for_byte() {
     let (in_use, opened, diagnosed) = rig.cells[1].plane.reply_streams_for_sim();
     assert_eq!((in_use, opened, diagnosed), (0, 1, 0), "the stream ended at its last chunk");
     assert_eq!(rig.cells[1].plane.reply_eager_over_chunk(), 0, "no reply over a chunk went whole");
+    // The owner's observer heard the stream, not a whole reply: its begin
+    // with the frame's length, its chunks, which are the local reply, and
+    // its end.
+    let heard = rig.cells[1].plane.shared.observer.borrow();
+    assert_eq!((heard.begun, heard.ended, heard.aborted), (1, 1, 0), "one stream, ended");
+    assert_eq!(heard.length_bytes, local.len() as u64, "its begin carries the frame's length");
+    assert!(heard.chunks == local, "its chunks reassemble into the local reply");
+    drop(heard);
     // L5: the owner's chunk scratch, kept between rounds, is in a counted
     // domain once MAINTAIN flushes it.
     rig.clock.advance(inf_foundation::time::Nanos::from_secs(2));
@@ -246,6 +254,12 @@ fn a_close_mid_stream_cancels_its_stream() {
     let (in_use, opened, _) = rig.cells[1].plane.reply_streams_for_sim();
     assert_eq!((in_use, opened), (0, 1), "the close's Cancel freed the owner's slot");
     assert_eq!(rig.cells[0].plane.reply_stray_results(), 0, "no result of the close is a stray");
+    let heard = rig.cells[1].plane.shared.observer.borrow();
+    assert_eq!(
+        (heard.begun, heard.ended, heard.aborted),
+        (1, 0, 1),
+        "the Cancel aborts its stream"
+    );
 }
 
 /// A close frees no route with its step out (ADR-0229 D5, I25): a client

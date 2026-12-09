@@ -119,13 +119,14 @@ pub use key_hash::{
 };
 pub use loop_snapshot::LoopSnapshot;
 #[cfg(all(feature = "doc", feature = "test-support"))]
-#[doc(hidden)]
-pub use plane::BenchRig;
-#[cfg(all(feature = "doc", feature = "test-support"))]
 pub use plane::BracketPlant;
+#[cfg(all(feature = "doc", feature = "test-support"))]
+#[doc(hidden)]
+pub use plane::{BenchRig, RigObserver};
 pub use plane::{
     ConnOwners, ExecOrigin, ExecScope, NoopObserver, OwnedOutcome, PlaneBuildError, PlaneObserver,
-    ServerPlane, StopHold, StopPhase, TimerAssemblyError, TimerRole, fold_live_entries,
+    ServerPlane, StopHold, StopPhase, StreamEvent, TimerAssemblyError, TimerRole,
+    fold_live_entries,
 };
 pub use plane::{MeshConfigRefused, checked_mesh_config};
 pub use readahead::boot_prefetch_threads_spawned;

@@ -28,7 +28,7 @@ fn take(order: &mut StaleOrder) -> impl FnOnce(&mut dyn FnMut(Ended)) -> Result<
 }
 
 fn open(streams: &mut ProducerStreams<u32>, order: &mut StaleOrder) -> OwnerGeneration {
-    streams.open(take(order), 7).expect("a record is free")
+    streams.open(take(order), 7, &mut |_, _| {}).expect("a record is free")
 }
 
 fn end(streams: &mut ProducerStreams<u32>, order: &mut StaleOrder, generation: OwnerGeneration) {
@@ -114,7 +114,7 @@ fn an_open_refused_at_the_count_cap_moves_no_counter() {
         open(&mut streams, &mut order);
     }
     let before = streams.opened();
-    let refused = streams.open(take(&mut order), 7);
+    let refused = streams.open(take(&mut order), 7, &mut |_, _| {});
     assert_eq!(refused, Err(()), "engagement: the open at S is refused");
     assert_eq!(streams.opened(), before, "a refused open spends no identity");
     assert_eq!(streams.in_use(), (S, S));

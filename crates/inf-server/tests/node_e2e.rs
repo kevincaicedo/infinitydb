@@ -293,6 +293,14 @@ impl inf_server::PlaneObserver for Recorder {
             argv,
         });
     }
+
+    /// A streamed reply's command ran on its owner at its begin.
+    fn on_stream(&mut self, cell: CellId, event: inf_server::StreamEvent<'_>) {
+        let inf_server::StreamEvent::Begin { origin, scope, argv, now, .. } = event else {
+            return;
+        };
+        self.on_execute(cell, origin, scope, argv, &[], now);
+    }
 }
 
 /// The executions in `log` whose command is `name`, in log order.

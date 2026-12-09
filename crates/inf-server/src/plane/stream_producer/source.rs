@@ -23,7 +23,7 @@ use inf_foundation::bounded::CapError;
 use inf_foundation::time::Nanos;
 use inf_store::{Lent, OpenAsk, Pulled, StoreMut, StreamKind, VersionKey};
 
-use super::super::{CellId, PlaneFabric, PlaneObserver, SegmentFs, Shared};
+use super::super::{CellId, PlaneFabric, PlaneObserver, SegmentFs, Shared, StreamEvent};
 use super::{OwnerGeneration, ProducerStreams};
 
 /// The values a step may visit before it yields (ADR-0229 D3,
@@ -128,6 +128,11 @@ impl BulkHeader {
 }
 
 impl StreamSource {
+    /// The stream's id on the wire: its request's token over `generation`.
+    fn stream(&self, generation: OwnerGeneration) -> StreamId {
+        StreamId { request_token: self.request_token, owner_generation: generation.word() }
+    }
+
     /// One step's chunk into `chunks`: the header at sequence 0, the text
     /// under one step's budget, the trailer after the text's last byte.
     /// `None` when the held bytes are no longer the document the open
@@ -169,6 +174,9 @@ pub(crate) struct StreamMark {
     /// Armed for the next owned execution alone, which takes it.
     armed: Cell<bool>,
     opened: Cell<Option<(OwnerGeneration, u64)>>,
+    /// The streams a cap ended in the armed apply's open, for the apply's
+    /// observer: at most the cell's S, taken when the apply's events fire.
+    capped: RefCell<Vec<StreamId>>,
 }
 
 /// [`StreamMark::open_whole`]'s answer.
@@ -196,6 +204,7 @@ impl StreamMark {
             lent: Cell::new(Lent::Db(0)),
             armed: Cell::new(false),
             opened: Cell::new(None),
+            capped: RefCell::new(Vec::new()),
         }))
     }
 
@@ -236,11 +245,24 @@ impl StreamMark {
         self.opened.get().is_some()
     }
 
-    /// The stream the armed apply's open took and its frame's bytes, taken.
-    fn take_opened(&self) -> Option<(StreamId, u64)> {
-        let (generation, length) = self.opened.take()?;
+    /// The stream the armed apply's open took and its frame's bytes, not
+    /// taken: the apply's observer reads it before its answer takes it.
+    pub(in crate::plane) fn opened_stream(&self) -> Option<(StreamId, u64)> {
+        let (generation, length) = self.opened.get()?;
         let request_token = self.request_token.get();
         Some((StreamId { request_token, owner_generation: generation.word() }, length))
+    }
+
+    /// The streams a cap ended in the armed apply's open, taken.
+    pub(in crate::plane) fn take_capped(&self) -> Vec<StreamId> {
+        core::mem::take(&mut *self.capped.borrow_mut())
+    }
+
+    /// The stream the armed apply's open took and its frame's bytes, taken.
+    fn take_opened(&self) -> Option<(StreamId, u64)> {
+        let opened = self.opened_stream();
+        self.opened.set(None);
+        opened
     }
 
     /// The whole document of `key` as a stream, in the op's Prepared: its
@@ -277,7 +299,11 @@ impl StreamMark {
             header,
         };
         let mut producer = self.producer.borrow_mut();
-        match producer.open(|mut ended| store.open_stream(&ask, &mut ended), source) {
+        let mut capped = |generation: OwnerGeneration, source: StreamSource| {
+            let stream = source.stream(generation);
+            self.capped.borrow_mut().push(stream);
+        };
+        match producer.open(|mut ended| store.open_stream(&ask, &mut ended), source, &mut capped) {
             Ok(generation) => {
                 self.opened.set(Some((generation, frame)));
                 WholeOpen::Opened
@@ -437,11 +463,10 @@ fn step_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         match action {
             StreamAction::Cancel => {
                 end(shared, &mut producer, generation);
+                shared.observer.borrow_mut().on_stream(shared.cell, StreamEvent::Abort { stream });
                 Some(Answered::Cancelled)
             }
-            StreamAction::Next => {
-                serve(shared, &mut producer, generation, sequence, &mut out.chunks)
-            }
+            StreamAction::Next => serve(shared, &mut producer, stream, sequence, &mut out.chunks),
         }
     };
     if let Some(result) = result {
@@ -450,14 +475,16 @@ fn step_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 }
 
 /// A Next at its slot: one chunk when the sources are whole, else
-/// `Released`; `None` for another sequence, diagnosed.
+/// `Released`; `None` for another sequence, diagnosed. The chunk, and the
+/// stream's end or abort, are the observer's events.
 fn serve<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     producer: &mut ProducerStreams<StreamSource>,
-    generation: OwnerGeneration,
+    stream: StreamId,
     sequence: u64,
     chunks: &mut Vec<u8>,
 ) -> Option<Answered> {
+    let generation = OwnerGeneration::named(stream.owner_generation);
     let slot = producer.step(generation)?;
     if slot.sequence() != sequence {
         producer.note_diagnosed();
@@ -473,13 +500,17 @@ fn serve<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             Some(_) | None => None,
         }
     };
+    let mut observer = shared.observer.borrow_mut();
     let Some((begin, end_at, last)) = emitted else {
         end(shared, producer, generation);
+        observer.on_stream(shared.cell, StreamEvent::Abort { stream });
         return Some(Answered::Released(ReleaseCause::Capacity));
     };
     slot.advance();
+    observer.on_stream(shared.cell, StreamEvent::Chunk { stream, bytes: &chunks[begin..end_at] });
     if last {
         end(shared, producer, generation);
+        observer.on_stream(shared.cell, StreamEvent::End { stream });
     }
     Some(Answered::Chunk { begin, end: end_at, last })
 }

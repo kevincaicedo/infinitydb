@@ -63,7 +63,7 @@ use inf_foundation::{CellId, hash64};
 use inf_runtime::{CellLoop, LoopConfig};
 use inf_server::{
     ConnCx, ConnNamespace, ExecOrigin, ExecScope, NodeInfo, PlaneObserver, ServerPlane,
-    execute_slices, fold_live_entries, glob_match,
+    StreamEvent, execute_slices, fold_live_entries, glob_match,
 };
 use inf_store::{
     ExpireCond, ExpiryBudget, FIRST_NAMED_NS_ID, KeyHasher, Keyspace, KeyspaceSeed, NsId, NsMode,
@@ -85,6 +85,7 @@ mod pub_cross;
 pub(crate) mod retire_window;
 pub(crate) mod retry_pace;
 pub mod shadow;
+mod streamed;
 
 use audit::{
     AuditState, fold_model_entries, fold_node_entries, plant_canary, reconcile_entries, run_audit,
@@ -626,6 +627,8 @@ struct Oracle {
     violations: Violations,
     /// Scatter legs the replay oracle left to the audit oracle.
     replays_skipped: u64,
+    /// Replies answered as streams, reassembled until their end.
+    streams: streamed::Streams,
 }
 
 /// The named memory namespaces a surface scenario seeds into every cell's
@@ -721,6 +724,7 @@ impl Oracle {
             events: 0,
             violations: Violations::new(),
             replays_skipped: 0,
+            streams: streamed::Streams::default(),
         }
     }
 }
@@ -741,69 +745,141 @@ impl PlaneObserver for SharedOracle {
         let mut oracle = self.0.borrow_mut();
         oracle.events += 1;
         oracle.state.number(b"apply-time", now.0);
-        // Trace record: cell, origin tag, scope, argv, reply (length-prefixed).
-        oracle.trace.extend_from_slice(&cell.0.to_le_bytes());
-        match origin {
-            ExecOrigin::Conn(slot, generation) => {
-                oracle.trace.push(0);
-                oracle.trace.extend_from_slice(&slot.to_le_bytes());
-                oracle.trace.extend_from_slice(&generation.to_le_bytes());
-            }
-            ExecOrigin::Fabric(from) => {
-                oracle.trace.push(1);
-                oracle.trace.extend_from_slice(&from.0.to_le_bytes());
-                oracle.trace.extend_from_slice(&[0, 0]);
-            }
+        trace_head(&mut oracle.trace, cell, origin, scope, argv);
+        trace_reply(&mut oracle.trace, reply);
+        if let Some(expected) = oracle.replay(scope, argv, now) {
+            oracle.judge(cell, scope, argv, reply, &expected);
         }
-        trace_scope(&mut oracle.trace, scope);
-        oracle.trace.push(argv.len() as u8);
-        for arg in argv {
-            oracle.trace.extend_from_slice(&(arg.len() as u32).to_le_bytes());
-            oracle.trace.extend_from_slice(arg);
-        }
-        oracle.trace.extend_from_slice(&(reply.len() as u32).to_le_bytes());
-        oracle.trace.extend_from_slice(reply);
+    }
 
-        // Scatter legs belong to the audit oracle (see `is_scatter_class`),
-        // and `CONFIG` to the hot-raise probe: its replies read the node's
-        // configuration, which a replay on a fresh model connection does
-        // not hold.
+    fn on_stream(&mut self, cell: CellId, event: StreamEvent<'_>) {
+        let mut oracle = self.0.borrow_mut();
+        match event {
+            StreamEvent::Begin { stream, origin, scope, argv, length_bytes, now } => {
+                oracle.events += 1;
+                oracle.state.number(b"apply-time", now.0);
+                trace_head(&mut oracle.trace, cell, origin, scope, argv);
+                let expected = oracle.replay(scope, argv, now);
+                let begun = streamed::Begun { scope, argv, length_bytes, expected };
+                let Oracle { streams, violations, .. } = &mut *oracle;
+                streams.begin(cell, stream, begun, violations);
+            }
+            StreamEvent::Chunk { stream, bytes } => {
+                let Oracle { streams, violations, .. } = &mut *oracle;
+                streams.chunk(cell, stream, bytes, violations);
+            }
+            StreamEvent::End { stream } => {
+                let Oracle { streams, violations, .. } = &mut *oracle;
+                let Some(whole) = streams.end(cell, stream, violations) else { return };
+                trace_reply(&mut oracle.trace, &whole.reply);
+                if let Some(expected) = &whole.expected {
+                    let argv: Vec<&[u8]> = whole.argv.iter().map(Vec::as_slice).collect();
+                    oracle.judge(cell, whole.scope, &argv, &whole.reply, expected);
+                }
+            }
+            StreamEvent::Abort { stream } => {
+                let Oracle { streams, violations, .. } = &mut *oracle;
+                streams.abort(cell, stream, violations);
+            }
+        }
+    }
+}
+
+/// A trace record's head: cell, origin tag, scope and argv, length-prefixed.
+pub(crate) fn trace_head(
+    trace: &mut Vec<u8>,
+    cell: CellId,
+    origin: ExecOrigin,
+    scope: ExecScope,
+    argv: &[&[u8]],
+) {
+    trace.extend_from_slice(&cell.0.to_le_bytes());
+    match origin {
+        ExecOrigin::Conn(slot, generation) => {
+            trace.push(0);
+            trace.extend_from_slice(&slot.to_le_bytes());
+            trace.extend_from_slice(&generation.to_le_bytes());
+        }
+        ExecOrigin::Fabric(from) => {
+            trace.push(1);
+            trace.extend_from_slice(&from.0.to_le_bytes());
+            trace.extend_from_slice(&[0, 0]);
+        }
+    }
+    trace_scope(trace, scope);
+    trace.push(argv.len() as u8);
+    for arg in argv {
+        trace.extend_from_slice(&(arg.len() as u32).to_le_bytes());
+        trace.extend_from_slice(arg);
+    }
+}
+
+/// A trace record's reply, length-prefixed.
+pub(crate) fn trace_reply(trace: &mut Vec<u8>, reply: &[u8]) {
+    trace.extend_from_slice(&(reply.len() as u32).to_le_bytes());
+    trace.extend_from_slice(reply);
+}
+
+impl Oracle {
+    /// The model's and the shadow's replies to `argv` at `now`, applied to
+    /// both in the cell's execution order; `None` for a command the replay
+    /// leaves to another oracle. Scatter legs belong to the audit oracle
+    /// (see `is_scatter_class`), and `CONFIG` to the hot-raise probe: its
+    /// replies read the node's configuration, which a replay on a fresh
+    /// model connection does not hold.
+    fn replay(
+        &mut self,
+        scope: ExecScope,
+        argv: &[&[u8]],
+        now: Nanos,
+    ) -> Option<streamed::Expected> {
         if lookup(argv[0])
             .is_some_and(|meta| is_scatter_class(meta.id) || meta.id == CommandId::Config)
         {
-            oracle.replays_skipped += 1;
-            return;
+            self.replays_skipped += 1;
+            return None;
         }
         // Model replay: same argv, same store, same injected time, RESP2
         // (the scenario mixes never switch protocols).
-        let mut expected = inf_wire::OpenReply::new(Vec::new());
+        let mut model = inf_wire::OpenReply::new(Vec::new());
         let mut cx = model_cx(scope);
-        let Oracle { model, shadow, violations, .. } = &mut *oracle;
-        execute_slices(argv, model, &mut cx, now, expected.reply());
-        let expected = expected.finish().into_bytes();
-        if expected != reply {
-            let argv_text: Vec<String> =
-                argv.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-            violations.push(format!(
-                "apply divergence on cell {cell} scope {scope:?} {argv_text:?}: node {:?} vs \
-                 model {:?}",
-                String::from_utf8_lossy(reply),
-                String::from_utf8_lossy(&expected),
-            ));
-        }
+        execute_slices(argv, &mut self.model, &mut cx, now, model.reply());
+        let model = model.finish().into_bytes();
         // The independent model (F-L19-04): the same argv at the same
         // instant, computed from Redis's documented semantics, never from
         // the product. A command it does not know is counted, not passed.
-        if let Some(shadow_reply) = shadow.apply(scope, argv, now)
+        let shadow = self.shadow.apply(scope, argv, now);
+        Some(streamed::Expected { model, shadow })
+    }
+
+    /// The node's reply against the model's and the shadow's.
+    fn judge(
+        &mut self,
+        cell: CellId,
+        scope: ExecScope,
+        argv: &[&[u8]],
+        reply: &[u8],
+        expected: &streamed::Expected,
+    ) {
+        let argv_text = || -> Vec<String> {
+            argv.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect()
+        };
+        if expected.model != reply {
+            self.violations.push(format!(
+                "apply divergence on cell {cell} scope {scope:?} {:?}: node {:?} vs model {:?}",
+                argv_text(),
+                String::from_utf8_lossy(reply),
+                String::from_utf8_lossy(&expected.model),
+            ));
+        }
+        if let Some(shadow_reply) = &expected.shadow
             && shadow_reply != reply
         {
-            let argv_text: Vec<String> =
-                argv.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-            violations.push(format!(
-                "shadow divergence on cell {cell} scope {scope:?} {argv_text:?}: node {:?} vs \
-                 shadow {:?}",
+            self.violations.push(format!(
+                "shadow divergence on cell {cell} scope {scope:?} {:?}: node {:?} vs shadow {:?}",
+                argv_text(),
                 String::from_utf8_lossy(reply),
-                String::from_utf8_lossy(&shadow_reply),
+                String::from_utf8_lossy(shadow_reply),
             ));
         }
     }

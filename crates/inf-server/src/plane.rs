@@ -82,6 +82,8 @@ mod dispatch;
 mod fabric;
 mod guards;
 mod ns_ddl;
+mod observer;
+pub use observer::{NoopObserver, PlaneObserver, StreamEvent};
 mod publish;
 mod pumps;
 // The subscribe family's canaries that are another order of its steps.
@@ -835,21 +837,6 @@ const EXPIRY_WALK_PER_UNIT: u32 = 64;
 const SCAN_CELL_SHIFT: u32 = 48;
 const SCAN_LOCAL_MASK: u64 = (1 << SCAN_CELL_SHIFT) - 1;
 
-/// Apply-point hook (sim oracle seam).
-pub trait PlaneObserver {
-    /// One command applied on this cell: `argv` and the RESP reply bytes it
-    /// produced, against the store `scope` names, at injected time `now`.
-    fn on_execute(
-        &mut self,
-        cell: CellId,
-        origin: ExecOrigin,
-        scope: ExecScope,
-        argv: &[&[u8]],
-        reply: &[u8],
-        now: Nanos,
-    );
-}
-
 /// The store one applied command addressed (review of 2026-08-30,
 /// F-L19-05 / ADR-0105): a replay model must apply the same argv to the
 /// same store, so the apply seam names it. Mirrors `ConnCx::{db, ns}` as
@@ -896,24 +883,6 @@ pub enum ExecOrigin {
 enum ApplyOrigin {
     Client,
     Program,
-}
-
-/// Observer that observes nothing (the production default).
-#[derive(Default, Debug)]
-pub struct NoopObserver;
-
-impl PlaneObserver for NoopObserver {
-    #[inline]
-    fn on_execute(
-        &mut self,
-        _: CellId,
-        _: ExecOrigin,
-        _: ExecScope,
-        _: &[&[u8]],
-        _: &[u8],
-        _: Nanos,
-    ) {
-    }
 }
 
 /// One cell's data plane. Construct per cell, drive with
@@ -3021,7 +2990,7 @@ mod stop_tests;
 #[path = "wire_rig.rs"]
 mod wire_rig;
 #[cfg(all(feature = "doc", feature = "test-support"))]
-pub use wire_rig::BenchRig;
+pub use wire_rig::{BenchRig, RigObserver};
 
 #[cfg(test)]
 #[path = "capacity_tests.rs"]

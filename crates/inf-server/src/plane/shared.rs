@@ -280,8 +280,34 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         }
         #[cfg(feature = "doc")]
         self.node.doc_log_admission.set(None);
+        #[cfg(feature = "doc")]
+        if self.observe_stream(origin, scope, argv, now) {
+            return cx.close_requested.get();
+        }
         self.observer.borrow_mut().on_execute(self.cell, origin, scope, argv, out.bytes(), now);
         cx.close_requested.get()
+    }
+
+    /// The observer's events of an execution that opened a stream: the
+    /// aborts of the streams a cap ended for it, then its `Begin` in place
+    /// of `on_execute`, since its reply leaves a chunk a step. False when
+    /// the execution opened none.
+    #[cfg(feature = "doc")]
+    fn observe_stream(
+        &self,
+        origin: ExecOrigin,
+        scope: ExecScope,
+        argv: &[&[u8]],
+        now: Nanos,
+    ) -> bool {
+        let mut observer = self.observer.borrow_mut();
+        for stream in self.producer.take_capped() {
+            observer.on_stream(self.cell, StreamEvent::Abort { stream });
+        }
+        let Some((stream, length_bytes)) = self.producer.opened_stream() else { return false };
+        let begin = StreamEvent::Begin { stream, origin, scope, argv, length_bytes, now };
+        observer.on_stream(self.cell, begin);
+        true
     }
 
     /// Runs one numbered-db command inside its index bracket (ADR-0227

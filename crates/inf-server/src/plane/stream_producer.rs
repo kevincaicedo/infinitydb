@@ -132,7 +132,8 @@ impl<T> ProducerStreams<T> {
     /// An open in its Prepared: the counter read, then `capacity`, the hold
     /// table's capacity test and its acts, then the slot taken and the
     /// identity minted. `capacity` hears of each stream a cap ended through
-    /// the callback it is handed, which frees that stream's slot here.
+    /// the callback it is handed, which frees that stream's slot here and
+    /// hands its identity and source to `capped`.
     ///
     /// # Errors
     /// The capacity test's refusal: no slot taken, no identity spent.
@@ -144,6 +145,7 @@ impl<T> ProducerStreams<T> {
         &mut self,
         capacity: impl FnOnce(&mut dyn FnMut(Ended)) -> Result<StreamOwner, R>,
         source: T,
+        capped: &mut dyn FnMut(OwnerGeneration, T),
     ) -> Result<OwnerGeneration, R> {
         let late_stop = cfg!(inf_canary_reply_ident_exhaustion_after_effects);
         if !late_stop {
@@ -155,7 +157,11 @@ impl<T> ProducerStreams<T> {
         if early {
             self.opened += 1;
         }
-        let owner = capacity(&mut |ended| self.end_capped(&ended))?;
+        let owner = capacity(&mut |ended| {
+            if let Some(slot) = self.end_capped(&ended) {
+                capped(slot.generation, slot.source);
+            }
+        })?;
         if late_stop {
             self.stop_at_end();
         }
@@ -245,12 +251,13 @@ impl<T> ProducerStreams<T> {
     /// A cap ended a stream in another open's Prepared: its record is free,
     /// so its slot is, and nothing is sent; its consumer learns `Stale` at
     /// its next step (ADR-0229 D9).
-    fn end_capped(&mut self, ended: &Ended) {
+    fn end_capped(&mut self, ended: &Ended) -> Option<ProducerSlot<T>> {
         let slot = self.slots[ended.index() as usize].take();
         debug_assert!(
             slot.as_ref().is_some_and(|slot| ended.names(&slot.owner)),
             "a cap ends a stream in its slot",
         );
+        slot
     }
 
     /// Sets the counter, so a test reaches its end.
