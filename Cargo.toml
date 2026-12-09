@@ -523,6 +523,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_route_step_barges)',
     'cfg(inf_canary_reply_route_stray_takes_oldest)',
     'cfg(inf_canary_reply_route_token_per_conn)',
+    'cfg(inf_canary_reply_stream_answered_whole)',
     'cfg(inf_canary_reply_stream_asked_is_room)',
     'cfg(inf_canary_reply_stream_asked_stamps_at_mark)',
     'cfg(inf_canary_reply_stream_capped_keeps_slot)',

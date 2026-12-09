@@ -2402,6 +2402,10 @@ ordered_rows=(
   # One token counter a pair, so two connections' steps never share a key (I24). Planted, the
   # counter does not move, and the second insert finds `Occupied`, the class-I assert.
   "inf_canary_reply_route_token_per_conn crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order names one route at most"
+  # A remote `JSON.GET` of the whole document over one chunk is a stream (ADR-0229 D2). Planted,
+  # its owner answers it whole, so a paused reader holds the reply; the socket test at a two-cell
+  # node reads the same plant by hand (no row kind runs it against a planted node).
+  "inf_canary_reply_stream_answered_whole crate-test inf-server lib a_remote_json_get_streams_to_a_slow_reader_byte_for_byte the owner opened one stream"
   # A version an `Asked` stream holds is no room for a reader's step (ADR-0229 D9, *Demand*).
   # Planted, the count is read nowhere and the open revokes it.
   "inf_canary_reply_stream_asked_is_room crate-test inf-store lib the_retained_clause_takes_stalled_versions_alone an Asked holder keeps its version"

@@ -701,7 +701,11 @@ fn open_stream(
     // The plant: the open ignores the form, so a path's reply streams as
     // the whole document.
     let ignored = cfg!(inf_canary_reply_get_form_unread);
+    // The plant: the whole form answered whole, an eager producer, so a
+    // reader that pauses holds the reply in its connection's `out`.
+    let eager = cfg!(inf_canary_reply_stream_answered_whole);
     match args.form {
+        GetForm::Whole if eager => None,
         GetForm::Whole => Some(mark.open_whole(store, key, &args.opts, now)),
         GetForm::Paths(_) if ignored => Some(mark.open_whole(store, key, &args.opts, now)),
         GetForm::Paths(_) => None,
