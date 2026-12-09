@@ -1008,6 +1008,9 @@ impl CellHolds {
     /// joins the Held order at its stamp, which the retirement keeps
     /// (ADR-0229 D9, *Freshness*).
     fn retire_held(&mut self, mark: HeldMark, body: Body, bytes: u64) -> u64 {
+        // The plant: the source's bytes uncharged, the version charged the
+        // least charge whatever its free releases.
+        let bytes = if cfg!(inf_canary_reply_source_uncharged) { 0 } else { bytes };
         let charge = Self::charge(bytes);
         let seq = self.next_retire;
         self.next_retire += 1;
@@ -2419,6 +2422,31 @@ mod cap_tests {
             "the DEL passed its cap by more than the one version a key retires: {}",
             table.retained_high_water_bytes(),
         );
+    }
+
+    /// A held version is charged at its retirement what its free releases,
+    /// at least the least charge (ADR-0229 D9): a value held by a reader
+    /// and overwritten is charged, read against the arena's own count of
+    /// the bytes the version's free later releases; a small value the
+    /// least charge, one over it its record's bytes.
+    #[test]
+    fn a_held_version_is_charged_at_its_retirement_what_its_free_releases() {
+        let mut ks = cell(REPLY_RETAINED_BYTES_MAX);
+        let large = 4 * usize::try_from(MIN).expect("fits");
+        let live = |ks: &Keyspace| ks.db(0).expect("db 0").arena.report().live_bytes;
+        for len in [SMALL, large] {
+            set(&mut ks, Lent::Db(0), b"held", len);
+            let owner = capture(&mut ks, Lent::Db(0), b"held", 0);
+            set(&mut ks, Lent::Db(0), b"held", SMALL);
+            let charged = holds(&mut ks).retained_charge_bytes();
+            end(&mut ks, owner);
+            let before = live(&ks);
+            assert_eq!(ks.release_retained_turn().versions_freed, 1, "the version is freed");
+            let freed = before - live(&ks);
+            assert!(freed >= len as u64, "engagement: the free released the value");
+            assert_eq!(charged, freed.max(MIN), "a {len} B value charged what its free releases");
+            assert_eq!(holds(&mut ks).retained_charge_bytes(), 0);
+        }
     }
 
     /// A version a reader holds leaves its store's `maxmemory` comparable at
