@@ -176,6 +176,8 @@ pub(super) struct PlaneFabric {
     request_bytes_max: u64,
     /// The routes of this cell's steps out, and each peer's counts.
     steps: StepRoutes,
+    /// `reply_eager_over_chunk`, per cell.
+    eager_over_chunk: u64,
 }
 
 impl PlaneFabric {
@@ -216,6 +218,7 @@ impl PlaneFabric {
             request_bytes: 0,
             request_bytes_max: 0,
             steps,
+            eager_over_chunk: 0,
         };
         Ok((plane, FanReserve { _sealed: () }))
     }
@@ -508,8 +511,29 @@ impl PlaneFabric {
         self.fabric.next_token()
     }
 
+    /// The owner's one reply funnel toward a remote origin: a reply over one
+    /// chunk answered whole is counted (DRR REPLY-BYTES-thread §1.3).
     pub(super) fn reply(&mut self, to: CellId, token: FabricToken, outcome: &Outcome<'_>) {
+        let length = match outcome {
+            Outcome::Bytes(bytes) | Outcome::ErrorReply(bytes) => bytes.len(),
+            Outcome::Ok
+            | Outcome::Int(_)
+            | Outcome::Nil
+            | Outcome::Bool(_)
+            | Outcome::Err(_)
+            | Outcome::StreamReady { .. } => 0,
+        };
+        if length > inf_fabric::limits::REPLY_CHUNK_BYTES_MAX {
+            self.eager_over_chunk += 1;
+        }
         self.fabric.reply(to, token, outcome);
+    }
+
+    /// `reply_eager_over_chunk`, per cell: the replies over one chunk this
+    /// owner answered whole to a remote origin, K1's lane-only read (root
+    /// §9), until S4 deletes it at zero.
+    pub(super) fn eager_over_chunk(&self) -> u64 {
+        self.eager_over_chunk
     }
 
     pub(super) fn flush(&mut self) -> usize {

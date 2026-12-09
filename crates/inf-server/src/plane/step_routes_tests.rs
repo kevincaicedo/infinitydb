@@ -183,3 +183,21 @@ fn a_waiter_dropped_unclaimed_returns_its_offer() {
     assert_eq!(plane.steps_for_sim(peer), (1, 0, 0), "the offer returned");
     fresh(&mut plane, peer, 3).expect("the slot stages fresh");
 }
+
+/// `reply_eager_over_chunk` (FB12's instrument): the owner's replies to a
+/// remote origin over one chunk answered whole, and none at or below it.
+#[test]
+fn a_reply_over_one_chunk_answered_whole_is_counted() {
+    let (mut plane, _peers) = plane_of(2);
+    let chunk = inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
+    plane.reply(CellId(1), FabricToken(1), &inf_fabric::Outcome::Bytes(&vec![b'x'; chunk]));
+    plane.reply(CellId(1), FabricToken(2), &inf_fabric::Outcome::Int(7));
+    assert_eq!(plane.eager_over_chunk(), 0, "a reply of one chunk is no eager producer's");
+    plane.reply(CellId(1), FabricToken(3), &inf_fabric::Outcome::Bytes(&vec![b'x'; chunk + 1]));
+    plane.reply(
+        CellId(1),
+        FabricToken(4),
+        &inf_fabric::Outcome::ErrorReply(&vec![b'e'; chunk + 1]),
+    );
+    assert_eq!(plane.eager_over_chunk(), 2, "each reply over one chunk counted once");
+}

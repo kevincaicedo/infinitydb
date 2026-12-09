@@ -2646,6 +2646,18 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.fabric.borrow().pair_for_sim(peer)
     }
 
+    /// `reply_eager_over_chunk`: replies over one chunk this cell, an owner,
+    /// answered whole to a remote origin (DRR REPLY-BYTES-thread §1.3, FB12).
+    pub fn reply_eager_over_chunk(&self) -> u64 {
+        self.shared.fabric.borrow().eager_over_chunk()
+    }
+
+    /// `reply_stray_results`: results this cell, a consumer, read whose key
+    /// named no route (DRR REPLY-BYTES-thread §1.1, I25).
+    pub fn reply_stray_results(&self) -> u64 {
+        self.shared.fabric.borrow().stray_results()
+    }
+
     /// This cell's fabric counters (the DST's drain-fairness oracle,
     /// F-L12-02; tooling — never the data plane).
     pub fn fabric_stats(&self) -> inf_fabric::FabricStats {
