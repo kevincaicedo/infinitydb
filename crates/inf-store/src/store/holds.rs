@@ -2646,6 +2646,36 @@ mod tests {
         holds.open_record(StreamKind::Read).expect("a free record")
     }
 
+    /// A reference is charged at least what its hold occupies (ADR-0229 D9
+    /// rule 1, I3), read at run time beside the const assertion: each of
+    /// the table's three containers is a census row resident at its
+    /// capacity, so a hold's resident stride is its record's, its entry's
+    /// and its listing slot's bytes, each row's resident bytes over its
+    /// capacity.
+    #[test]
+    fn a_reference_is_charged_its_resident_stride() {
+        use crate::limits::REPLY_HOLD_REFERENCE_BYTES;
+        let census = CapCensus::new(CellId(0)).0;
+        let _ks = capturing_keyspace(StoreConfig::default(), &census);
+        let rows = [
+            ("reply-hold-records", super::HoldRecords::SLOT_BYTES),
+            ("reply-hold-entries", super::Entries::SLOT_BYTES),
+            ("reply-hold-listing", super::Listing::ENTRY_SLOT_BYTES),
+        ];
+        let mut stride = 0u64;
+        for (name, slot_bytes) in rows {
+            let row = census.row(name).expect("the hold table's census row");
+            assert_eq!(row.capacity_now, row.entries_max, "{name} is resident at its capacity");
+            let resident = u64::from(row.capacity_now) * slot_bytes as u64;
+            stride += resident / u64::from(row.capacity_now);
+        }
+        assert!(
+            REPLY_HOLD_REFERENCE_BYTES >= stride,
+            "a reference is charged at least its resident stride: {REPLY_HOLD_REFERENCE_BYTES} < \
+             {stride}",
+        );
+    }
+
     /// A keyspace no server assembled has no hold table at all (ADR-0229
     /// D9): no entry, listing slot, hold record or owner record is built,
     /// so L + S + R is zero, and the count clause refuses every open.

@@ -2341,6 +2341,10 @@ ordered_rows=(
   # D9 rule 3). Planted, the entry stays until the stream's next step, so stalled streams' revoked
   # own bytes overflow the table.
   "inf_canary_reply_own_bytes_entry_kept crate-test inf-store lib revoked_own_bytes_leave_no_entry the revoked own bytes' entry is free"
+  # A reference is charged at least what its hold occupies (ADR-0229 D9 rule 1, I3): a const
+  # assertion in plain builds, off in this plant's, beside its runtime twin. Planted, the charge is
+  # halved and the twin reads it under the census's resident stride.
+  "inf_canary_reply_reference_below_stride crate-test inf-store lib a_reference_is_charged_its_resident_stride charged at least its resident stride"
   # A held retirement lowers its store's `maxmemory` comparable as an inline free would, and the
   # retained free moves it no further (ADR-0229 OD-13). Planted, the arena's retained versions
   # stay in its report, and a hold flags its namespace.

@@ -380,7 +380,13 @@ pub const REPLY_HOLDER_BYTES_MAX: u64 = 2 << 20;
 /// entry slot and the listing's leaf and branch slots, a sum of `size_of`
 /// terms (ADR-0229 D9 rule 1). Owner: the cell's hold table. Crossing:
 /// none, a charge.
-pub const REPLY_HOLD_REFERENCE_BYTES: u64 = crate::store::hold_reference_bytes() as u64;
+pub const REPLY_HOLD_REFERENCE_BYTES: u64 = reference_charge_bytes();
+
+/// What a hold occupies, the charge: the plant's build charges half.
+const fn reference_charge_bytes() -> u64 {
+    let stride = crate::store::hold_reference_bytes() as u64;
+    if cfg!(inf_canary_reply_reference_below_stride) { stride / 2 } else { stride }
+}
 
 /// L: the read holds a cell's table holds at most, the holder cap over a
 /// hold's charge (ADR-0229 D9). Owner: the cell's hold table. Crossing: as
@@ -389,7 +395,10 @@ pub const REPLY_HOLD_REFERENCES_MAX: u32 =
     (REPLY_HOLDER_BYTES_MAX / REPLY_HOLD_REFERENCE_BYTES) as u32;
 
 // A reference is charged at least what its hold occupies (I3), and one
-// stream's references, one a key it names, fit the cap.
+// stream's references, one a key it names, fit the cap. The plant's build
+// leaves the first to its runtime twin, which reads the charge against the
+// census's resident stride (`a_reference_is_charged_its_resident_stride`).
+#[cfg(not(inf_canary_reply_reference_below_stride))]
 const _: () = assert!(REPLY_HOLD_REFERENCE_BYTES >= crate::store::hold_reference_bytes() as u64);
 const _: () = assert!(REPLY_HOLD_REFERENCES_MAX as usize >= REPLY_RELEASES_PER_TURN);
 const _: () = assert!(REPLY_HOLD_REFERENCES_MAX < u16::MAX as u32);

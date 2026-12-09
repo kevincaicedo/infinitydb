@@ -504,6 +504,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_lie)',
     'cfg(inf_canary_reply_outcome_untagged)',
     'cfg(inf_canary_reply_own_bytes_entry_kept)',
+    'cfg(inf_canary_reply_reference_below_stride)',
     'cfg(inf_canary_reply_retained_in_comparable)',
     'cfg(inf_canary_reply_stream_asked_is_room)',
     'cfg(inf_canary_reply_stream_asked_stamps_at_mark)',
