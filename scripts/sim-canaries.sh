@@ -2372,12 +2372,18 @@ ordered_rows=(
   # A close owes its open stream's Cancel (ADR-0229 D5, I33). Planted, the close stages none, so
   # the producer's slot stays in use after the close drains.
   "inf_canary_reply_route_close_drops_cancel crate-test inf-server lib a_close_mid_stream_cancels_its_stream freed the owner's slot"
+  # A close keeps its route until the step's result is read (ADR-0229 D5, I25). Planted, the close
+  # frees it with the step out, so the closed connection's result is a stray.
+  "inf_canary_reply_route_close_frees crate-test inf-server lib a_close_with_its_step_out_keeps_the_route_until_the_result no stray"
   # A route slot is freed when its result is read (I24). Planted, when its chunk is consumed, so a
   # woken waiter stages into a full table and I24's assert reads it.
   "inf_canary_reply_route_freed_at_consume crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order a grant holds a slot"
   # A claimed step grant dropped unstaged passes to the next waiter (ADR-0229 D3).
   # Planted, it passes to nobody and stays given, so a slot is lost at quiescence.
   "inf_canary_reply_route_grant_dropped_lost crate-test inf-server lib a_dropped_grant_passes_to_the_next_waiter passes to the next waiter"
+  # A freed route slot is granted to the pump that asked first (I26). Planted, the wait list
+  # wakes its newest wait, so the last to ask stages first.
+  "inf_canary_reply_route_grant_newest crate-test inf-server lib a_freed_route_slot_is_granted_to_the_pump_that_asked_first the pump that asked first"
   # No pump waits while the free route slots exceed the grants given (I32). Planted, a pump that
   # finds a grant held waits beside a free slot, and only a result grants it.
   "inf_canary_reply_route_grant_only_at_result crate-test inf-server lib a_fresh_step_stages_beside_a_grant_while_a_slot_is_free stages fresh"
@@ -2390,6 +2396,9 @@ ordered_rows=(
   # No fresh step passes a waiter (I26). Planted, the head is woken with no grant and a fresh step
   # takes the freed slot before it.
   "inf_canary_reply_route_step_barges crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order behind the list"
+  # A result whose key names no route is counted and moves nothing (I25). Planted, it takes the
+  # peer's oldest route, so a stray's bytes reach a connection whose step is out.
+  "inf_canary_reply_route_stray_takes_oldest crate-test inf-server lib a_stray_beside_a_step_out_reaches_no_connection reached no connection"
   # One token counter a pair, so two connections' steps never share a key (I24). Planted, the
   # counter does not move, and the second insert finds `Occupied`, the class-I assert.
   "inf_canary_reply_route_token_per_conn crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order names one route at most"

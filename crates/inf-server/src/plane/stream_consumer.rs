@@ -582,7 +582,15 @@ async fn landed<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     loop {
         match shared.with_conn(key, |conn| conn.streams.landed())? {
             Some(landed) => return Some(landed),
-            None => park().await,
+            None => {
+                // The plant: a close frees its connection's route with the
+                // step still out, so the step's result is a stray.
+                #[cfg(inf_canary_reply_route_close_frees)]
+                if shared.with_conn(key, |conn| conn.link_mut().is_none()) == Some(true) {
+                    shared.fabric.borrow_mut().close_frees_for_plant(key);
+                }
+                park().await;
+            }
         }
     }
 }

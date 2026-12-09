@@ -275,3 +275,72 @@ fn a_close_with_its_step_out_keeps_the_route_until_the_result() {
     let (in_use, opened, _) = rig.cells[1].plane.reply_streams_for_sim();
     assert_eq!((in_use, opened), (0, 1), "the close's Cancel freed the owner's slot");
 }
+
+/// A result whose key names no route moves nothing (ADR-0229 D4, I25): the
+/// owner sends a stray under a spent token, with the stream and sequence of
+/// the step out and other bytes, ahead of that step's own result in the
+/// same ring, so it is read beside the step's route. It is counted and
+/// reaches no connection: the client reads the local reply, byte for byte.
+#[test]
+fn a_stray_beside_a_step_out_reaches_no_connection() {
+    let mut rig = Rig::new(2);
+    rig.accept(0, REMOTE);
+    rig.accept(1, LOCAL);
+    let (key, local) = stored(&mut rig);
+    rig.hold_sends(0, REMOTE, true);
+    rig.send(0, REMOTE, &frame(&[b"JSON.GET", &key]));
+    rig.rounds(256);
+    rig.cells[1].plane.reply_stray_result_for_sim();
+    rig.hold_sends(0, REMOTE, false);
+    let remote = read_settled(&mut rig, 0, REMOTE, local.len());
+    let strays = rig.cells[0].plane.reply_stray_results();
+    assert_eq!(strays, 1, "engagement: one stray read beside a step out");
+    assert!(remote == local, "the stray reached no connection: the reply is the local reply");
+    let (in_use, opened, _) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!((in_use, opened), (0, 1), "the stream ended at its last chunk");
+}
+
+/// A freed route slot is granted to the pump that asked first (ADR-0229 D3,
+/// I26): with the owner frozen, one client's step holds the pair's one
+/// progress credit and two more clients ask in turn; thawed, the first to
+/// ask is the first whose next chunk reaches its socket, and every client
+/// reads the local reply, byte for byte.
+#[test]
+fn a_freed_route_slot_is_granted_to_the_pump_that_asked_first() {
+    const CLIENTS: [RawFd; 3] = [REMOTE, 102, 103];
+    let mut rig = Rig::new(2);
+    for fd in CLIENTS {
+        rig.accept(0, fd);
+    }
+    rig.accept(1, LOCAL);
+    let (key, local) = stored(&mut rig);
+    for fd in CLIENTS {
+        rig.hold_sends(0, fd, true);
+        rig.send(0, fd, &frame(&[b"JSON.GET", &key]));
+        rig.rounds(64);
+    }
+    rig.freeze(1, true);
+    for fd in CLIENTS {
+        rig.hold_sends(0, fd, false);
+        rig.rounds(16);
+    }
+    let steps = rig.cells[0].plane.shared.fabric.borrow().steps_for_sim(CellId(1));
+    assert_eq!(steps, (1, 2, 0), "engagement: one step out, two pumps waiting");
+    let before: Vec<usize> = CLIENTS.iter().map(|&fd| rig.written(0, fd).len()).collect();
+    rig.freeze(1, false);
+    let mut first = Vec::new();
+    for _ in 0..ROUNDS_MAX {
+        rig.rounds(1);
+        first = (1..CLIENTS.len())
+            .filter(|&at| rig.written(0, CLIENTS[at]).len() > before[at])
+            .collect();
+        if !first.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(first, [1], "granted to the head: the pump that asked first staged first");
+    for fd in CLIENTS {
+        let remote = read_reply(&mut rig, 0, fd, 0, local.len());
+        assert!(remote == local, "each reply is the local reply, byte for byte");
+    }
+}

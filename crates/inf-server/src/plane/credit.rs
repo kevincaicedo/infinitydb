@@ -178,6 +178,9 @@ pub(super) struct PlaneFabric {
     steps: StepRoutes,
     /// `reply_eager_over_chunk`, per cell.
     eager_over_chunk: u64,
+    /// The test build's stray, sent by this cell as a producer.
+    #[cfg(feature = "test-support")]
+    stray: StrayForSim,
 }
 
 impl PlaneFabric {
@@ -219,6 +222,8 @@ impl PlaneFabric {
             request_bytes_max: 0,
             steps,
             eager_over_chunk: 0,
+            #[cfg(feature = "test-support")]
+            stray: StrayForSim::default(),
         };
         Ok((plane, FanReserve { _sealed: () }))
     }
@@ -993,6 +998,15 @@ struct StepRoutes {
     last: Option<LastStep>,
 }
 
+/// The test build's stray: armed by the hook, and the last token this
+/// cell answered as a producer, toward whom.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, Default)]
+struct StrayForSim {
+    armed: bool,
+    answered: Option<(CellId, ProgressToken)>,
+}
+
 /// A staged step's fields, for its one duplicate.
 #[cfg(feature = "test-support")]
 #[derive(Clone, Copy, Debug)]
@@ -1074,6 +1088,9 @@ impl StepRoutes {
     fn take(&mut self, from: CellId, token: ProgressToken) -> Option<ConnKey> {
         let key = StepRoutes::key(from, token.0);
         let route = self.map.as_mut().and_then(|map| map.remove(key));
+        // The plant: a result whose key names no route takes the peer's
+        // oldest route out.
+        let route = route.or_else(|| self.oldest_for_plant(from));
         let peer = self.peer(from);
         let Some(route) = route else {
             peer.strays += 1;
@@ -1093,6 +1110,17 @@ impl StepRoutes {
             peer.out -= 1;
         }
         Some(route.conn)
+    }
+
+    /// The plant `stray_takes_oldest`'s route: the peer's oldest route out,
+    /// removed, its tokens scanned from the first; none plain.
+    fn oldest_for_plant(&mut self, from: CellId) -> Option<StepRoute> {
+        if !cfg!(inf_canary_reply_route_stray_takes_oldest) {
+            return None;
+        }
+        let minted = self.peers[usize::from(from.0)].minted;
+        let map = self.map.as_mut()?;
+        (1..=minted).find_map(|token| map.remove(StepRoutes::key(from, token)))
     }
 
     /// FABRIC-IN's read of a `StreamResult` from `from`, in the drain step
@@ -1213,7 +1241,13 @@ impl PlaneFabric {
         sequence: u64,
         result: inf_fabric::StreamResult<'_>,
     ) {
+        #[cfg(feature = "test-support")]
+        self.send_stray_for_sim(to, stream, sequence, &result);
         self.fabric.stream_result(to, progress, stream, sequence, result);
+        #[cfg(feature = "test-support")]
+        {
+            self.stray.answered = Some((to, progress));
+        }
     }
 
     /// A pump that did not stage joins `to`'s step list's tail.
@@ -1289,6 +1323,59 @@ impl PlaneFabric {
         let staged = self.stream_step(turn, last.conn, last.stream, last.sequence, last.action);
         self.steps.last = Some(LastStep { duplicated: true, ..last });
         staged.is_ok()
+    }
+
+    /// The test build's stray (`stray_result_for_sim`), a peer's fault no
+    /// shipped build makes: the next chunk this cell answers is sent first
+    /// under the last token it answered toward that consumer, a spent one,
+    /// with the step's stream and sequence and other bytes. Its key names
+    /// no route at the consumer, beside the step's own route out.
+    #[cfg(feature = "test-support")]
+    pub(super) fn stray_result_for_sim(&mut self) {
+        self.stray.armed = true;
+    }
+
+    /// Sends the armed stray ahead of `result`, once, if it is a chunk
+    /// toward the peer this cell last answered.
+    #[cfg(feature = "test-support")]
+    fn send_stray_for_sim(
+        &mut self,
+        to: CellId,
+        stream: StreamId,
+        sequence: u64,
+        result: &inf_fabric::StreamResult<'_>,
+    ) {
+        let inf_fabric::StreamResult::Chunk(chunk) = result else { return };
+        let Some((peer, spent)) = self.stray.answered.filter(|_| self.stray.armed) else {
+            return;
+        };
+        if peer != to {
+            return;
+        }
+        let other = vec![b'~'; chunk.bytes().len()];
+        let Ok(stray) = inf_fabric::Chunk::new(chunk.last(), &other) else { return };
+        self.stray.armed = false;
+        let stray = inf_fabric::StreamResult::Chunk(stray);
+        self.fabric.stream_result(to, spent, stream, sequence, stray);
+    }
+
+    /// The plant `close_frees`: a close frees its connection's routes with
+    /// their steps still out, each peer's tokens scanned from the first.
+    /// The peer's count is left, so I24's two ledgers still agree once the
+    /// step's result is counted a stray.
+    #[cfg(inf_canary_reply_route_close_frees)]
+    pub(super) fn close_frees_for_plant(&mut self, conn: ConnKey) {
+        let StepRoutes { map, peers, .. } = &mut self.steps;
+        let Some(map) = map.as_mut() else { return };
+        for (peer, at) in peers.iter().enumerate() {
+            let Ok(peer) = u16::try_from(peer) else { return };
+            for token in 1..=at.minted {
+                let key = StepRoutes::key(CellId(peer), token);
+                if map.get(key).is_some_and(|route| route.conn == conn) {
+                    map.remove(key);
+                }
+            }
+        }
     }
 
     fn give_grant(&mut self, grant: StepGrant) {

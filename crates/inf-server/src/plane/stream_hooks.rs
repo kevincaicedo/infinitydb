@@ -36,4 +36,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     pub fn reply_step_twice_for_sim(&mut self) -> bool {
         self.shared.fabric.borrow_mut().step_twice_for_sim()
     }
+
+    /// The test build's `stray_result_for_sim`: this cell, an owner, sends
+    /// the next chunk it answers first under the last token it answered
+    /// toward that consumer, with the step's stream and sequence and other
+    /// bytes, a peer's fault no shipped build makes (ADR-0229 D4). Its key
+    /// names no route at the consumer: one stray, beside the step's route.
+    #[cfg(feature = "test-support")]
+    pub fn reply_stray_result_for_sim(&mut self) {
+        self.shared.fabric.borrow_mut().stray_result_for_sim();
+    }
 }
