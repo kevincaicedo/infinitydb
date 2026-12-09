@@ -1040,15 +1040,6 @@ pub(super) enum Settled {
     Vacant,
 }
 
-#[cfg(test)]
-impl Settled {
-    /// The reply a test's slot settled into.
-    pub(super) fn reply(self) -> OwnedReply {
-        let Settled::Reply(reply) = self else { panic!("a reply slot settled into no reply") };
-        reply
-    }
-}
-
 /// Resolves one reply slot, in pipeline order, at its connection's head: a
 /// parked remote outcome is awaited here, so only a genuinely outstanding
 /// front suspends the pump, and a streamed op's stream is pulled into `out`

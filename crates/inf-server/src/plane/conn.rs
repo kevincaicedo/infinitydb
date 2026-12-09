@@ -672,9 +672,8 @@ impl Conn {
     pub(super) fn early_bulk_header_for_plant(&mut self, length: u64) {
         let text = (1..=20u64)
             .filter_map(|digits| length.checked_sub(digits + 5))
-            .find(|text| text.to_string().len() as u64 + 5 + text == length)
-            .expect("a frame's length is a bulk's");
-        let Some(link) = self.slot.parts().link() else { return };
+            .find(|text| text.to_string().len() as u64 + 5 + text == length);
+        let (Some(text), Some(link)) = (text, self.slot.parts().link()) else { return };
         let header = format!("${text}\r\n");
         RespWriter::new(link.out.open(), self.cx.proto).encoded(header.as_bytes());
     }

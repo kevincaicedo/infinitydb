@@ -18,7 +18,7 @@ use inf_store::{
 
 use crate::fault::SHADOW_TWIN_READ_FAIL;
 
-use super::dispatch::{dispatch_scatter, program_mset, settle_reply};
+use super::dispatch::{Settled, dispatch_scatter, program_mset, settle_reply};
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, json_gather, test_support};
 use super::publish::program_pubsub;
@@ -26,6 +26,18 @@ use super::scatter::{PROGRAM_REPLY_MALFORMED, read_scan_leg};
 #[cfg(feature = "doc")]
 use super::split::{OwnerSplit, split_by_owner};
 use super::*;
+
+/// The reply a test's slot settled into.
+trait SettledReply {
+    fn reply(self) -> OwnedReply;
+}
+
+impl SettledReply for Settled {
+    fn reply(self) -> OwnedReply {
+        let Settled::Reply(reply) = self else { panic!("a reply slot settled into no reply") };
+        reply
+    }
+}
 
 /// A connection task's gate units.
 const GATE_UNITS: u32 = crate::limits::GATE_UNITS_PER_CONN_TASK;
