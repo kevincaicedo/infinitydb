@@ -49,7 +49,7 @@ use inf_foundation::time::Nanos;
 use inf_runtime::Wait;
 
 use super::ledger_wedge::log_segment;
-use super::{DurableScenario, Node};
+use super::{DurableScenario, Node, StepStats};
 
 /// Episodes the dense leg must begin inside one window, else the row is
 /// vacuous.
@@ -159,12 +159,18 @@ impl TimersOracle {
     }
 
     /// Reads every cell after one scheduler step at injected time `now`.
-    pub(super) fn sample(&mut self, node: &Node, now: Nanos, report: &mut TimersReport) {
+    pub(super) fn sample(
+        &mut self,
+        node: &Node,
+        step: &StepStats,
+        now: Nanos,
+        report: &mut TimersReport,
+    ) {
         for (cell, window) in self.windows.iter_mut().enumerate() {
-            let (cell_loop, plane) = &node.cells[cell];
+            let (cell_loop, _) = &node.cells[cell];
             let armed = cell_loop.armed_timers();
             report.armed_timers_max = report.armed_timers_max.max(armed);
-            let Some(stats) = plane.durable_stats() else { continue };
+            let Some(stats) = step.cell(cell) else { continue };
             if stats.fill_hold_open == 0 && stats.group_hold_open == 0 {
                 report.armed_unheld_max = report.armed_unheld_max.max(armed);
                 report.armed_unheld_min = if report.unheld_reads == 0 {
@@ -247,10 +253,10 @@ impl WakeOracle {
     /// Reads every cell after one scheduler step: a park judged against
     /// the state the cell's iteration before it left, then that state
     /// again from what this step left. A frozen cell reads nothing.
-    pub(super) fn sample(&mut self, node: &Node, report: &mut WakeReport) {
+    pub(super) fn sample(&mut self, node: &Node, step: &StepStats, report: &mut WakeReport) {
         let Some(bound) = self.bound else { return };
         for (cell, held) in self.held.iter_mut().enumerate() {
-            let (cell_loop, plane) = &node.cells[cell];
+            let (cell_loop, _) = &node.cells[cell];
             let Some(stats) = node.iter_stats[cell] else { continue };
             let driver = cell_loop.driver();
             report.parks += u64::from(stats.parked);
@@ -267,7 +273,7 @@ impl WakeOracle {
                     report.timeout_ns_max = report.timeout_ns_max.max(timeout_ns);
                 }
             }
-            *held = match plane.durable_stats() {
+            *held = match step.cell(cell) {
                 None => Held::No,
                 Some(_) if driver.io_in_flight_named(log_segment) => Held::No,
                 Some(stats) if stats.records_staged > 0 => Held::Staged,

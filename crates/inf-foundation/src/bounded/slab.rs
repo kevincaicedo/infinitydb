@@ -283,13 +283,13 @@ pub struct NamedReservation<'a, T, G: Generation> {
 ///
 /// ```
 /// # use inf_foundation::CellId;
-/// # use inf_foundation::bounded::{Built, Cap, CapCensus, CapFill, CappedSlab, SlabReserved};
+/// # use inf_foundation::bounded::{SlabBuilt, Cap, CapCensus, CapFill, CappedSlab, SlabReserved};
 /// # use inf_foundation::bounded::{SlotWord, WordLookup, WrapWithProof};
 /// use inf_foundation::limits::{GATE_KEY_GENERATION_BITS, GATE_KEY_INDEX_BITS};
 /// # let (census, _serve_mark) = CapCensus::new(CellId(0));
 /// # let cap = Cap::entries::<4>("holders", CapFill::Serving);
 /// # let builder = CappedSlab::<u64, u32, WrapWithProof>::builder(cap, &census).expect("fits");
-/// # let Built::Live(mut slab) = builder.step() else { panic!("one chunk holds four") };
+/// # let SlabBuilt::Live(mut slab) = builder.step() else { panic!("one chunk holds four") };
 /// type Key = SlotWord<u32, WrapWithProof, GATE_KEY_INDEX_BITS, GATE_KEY_GENERATION_BITS>;
 /// let key = Key::for_slab(&slab).expect("four slots number in 24 bits");
 /// let SlabReserved::Slot(slot) = slab.reserve() else { panic!("a free slot") };
@@ -303,12 +303,12 @@ pub struct NamedReservation<'a, T, G: Generation> {
 ///
 /// ```compile_fail,E0080
 /// # use inf_foundation::CellId;
-/// # use inf_foundation::bounded::{Built, Cap, CapCensus, CapFill, CappedSlab};
+/// # use inf_foundation::bounded::{SlabBuilt, Cap, CapCensus, CapFill, CappedSlab};
 /// # use inf_foundation::bounded::{SlotWord, WrapWithProof};
 /// # let (census, _serve_mark) = CapCensus::new(CellId(0));
 /// # let cap = Cap::entries::<1>("word", CapFill::Serving);
 /// # let builder = CappedSlab::<u8, u32, WrapWithProof>::builder(cap, &census).expect("fits");
-/// # let Built::Live(slab) = builder.step() else { panic!("one chunk") };
+/// # let SlabBuilt::Live(slab) = builder.step() else { panic!("one chunk") };
 /// let _word = SlotWord::<u32, WrapWithProof, 33, 32>::for_slab(&slab);
 /// ```
 ///
@@ -316,12 +316,12 @@ pub struct NamedReservation<'a, T, G: Generation> {
 ///
 /// ```compile_fail,E0080
 /// # use inf_foundation::CellId;
-/// # use inf_foundation::bounded::{Built, Cap, CapCensus, CapFill, CappedSlab};
+/// # use inf_foundation::bounded::{SlabBuilt, Cap, CapCensus, CapFill, CappedSlab};
 /// # use inf_foundation::bounded::{SlotWord, WrapWithProof};
 /// # let (census, _serve_mark) = CapCensus::new(CellId(0));
 /// # let cap = Cap::entries::<1>("word", CapFill::Serving);
 /// # let builder = CappedSlab::<u8, u32, WrapWithProof>::builder(cap, &census).expect("fits");
-/// # let Built::Live(slab) = builder.step() else { panic!("one chunk") };
+/// # let SlabBuilt::Live(slab) = builder.step() else { panic!("one chunk") };
 /// let _word = SlotWord::<u32, WrapWithProof, 24, 33>::for_slab(&slab);
 /// ```
 ///
@@ -329,12 +329,12 @@ pub struct NamedReservation<'a, T, G: Generation> {
 ///
 /// ```compile_fail,E0080
 /// # use inf_foundation::CellId;
-/// # use inf_foundation::bounded::{Built, Cap, CapCensus, CapFill, CappedSlab};
+/// # use inf_foundation::bounded::{SlabBuilt, Cap, CapCensus, CapFill, CappedSlab};
 /// # use inf_foundation::bounded::{Retire, SlotWord};
 /// # let (census, _serve_mark) = CapCensus::new(CellId(0));
 /// # let cap = Cap::entries::<1>("word", CapFill::Serving);
 /// # let builder = CappedSlab::<u8, u32, Retire>::builder(cap, &census).expect("fits");
-/// # let Built::Live(slab) = builder.step() else { panic!("one chunk") };
+/// # let SlabBuilt::Live(slab) = builder.step() else { panic!("one chunk") };
 /// let _word = SlotWord::<u32, Retire, 24, 23>::for_slab(&slab);
 /// ```
 pub struct SlotWord<G, P, const INDEX_BITS: u32, const GENERATION_BITS: u32> {
@@ -387,7 +387,7 @@ pub struct SlabRetiring<T, G, P, const CHUNK_SLOTS: usize = MAP_CHUNK_SLOTS_MAX>
 }
 
 /// The answer of a build step.
-pub enum Built<T, G, P, const CHUNK_SLOTS: usize = MAP_CHUNK_SLOTS_MAX> {
+pub enum SlabBuilt<T, G, P, const CHUNK_SLOTS: usize = MAP_CHUNK_SLOTS_MAX> {
     More(SlabBuilder<T, G, P, CHUNK_SLOTS>),
     Live(CappedSlab<T, G, P, CHUNK_SLOTS>),
     /// A step's allocation was refused: nothing was served, and what was
@@ -396,7 +396,7 @@ pub enum Built<T, G, P, const CHUNK_SLOTS: usize = MAP_CHUNK_SLOTS_MAX> {
 }
 
 /// The answer of a retire step.
-pub enum Retiring<T, G, P, const CHUNK_SLOTS: usize = MAP_CHUNK_SLOTS_MAX> {
+pub enum SlabRetired<T, G, P, const CHUNK_SLOTS: usize = MAP_CHUNK_SLOTS_MAX> {
     More(SlabRetiring<T, G, P, CHUNK_SLOTS>),
     Done,
 }
@@ -1010,17 +1010,17 @@ impl<T, G: Generation, P: GenerationPolicy, const CHUNK_SLOTS: usize>
 
     /// One build step: one chunk or one directory allocated. `Live` once
     /// the last chunk is built; a refused allocation retires what was built.
-    pub fn step(mut self) -> Built<T, G, P, CHUNK_SLOTS> {
+    pub fn step(mut self) -> SlabBuilt<T, G, P, CHUNK_SLOTS> {
         let generation = self.built_generation();
         match self.store.build_step_from(generation) {
-            Ok(BuildStep::More) => Built::More(self),
-            Ok(BuildStep::Done) => Built::Live(CappedSlab {
+            Ok(BuildStep::More) => SlabBuilt::More(self),
+            Ok(BuildStep::Done) => SlabBuilt::Live(CappedSlab {
                 counts: SlabCounts { row: self.row, live: 0, high_water: 0 },
                 store: self.store,
                 policy: PhantomData,
             }),
             Err(refused) => {
-                Built::Refused(SlabRetiring { store: self.store, policy: PhantomData }, refused)
+                SlabBuilt::Refused(SlabRetiring { store: self.store, policy: PhantomData }, refused)
             }
         }
     }
@@ -1030,16 +1030,16 @@ impl<T, G: Generation, P, const CHUNK_SLOTS: usize> SlabRetiring<T, G, P, CHUNK_
     /// One retire step: the last chunk or directory freed, with the
     /// occupants of a chunk. One canary drops the rest whole at the first
     /// step instead, an unsliced drop.
-    pub fn step(mut self) -> Retiring<T, G, P, CHUNK_SLOTS> {
+    pub fn step(mut self) -> SlabRetired<T, G, P, CHUNK_SLOTS> {
         #[cfg(inf_canary_unsliced_drop)]
         {
             drop(self);
-            Retiring::Done
+            SlabRetired::Done
         }
         #[cfg(not(inf_canary_unsliced_drop))]
         match self.store.retire_step() {
-            StoreRetire::More => Retiring::More(self),
-            StoreRetire::Done => Retiring::Done,
+            StoreRetire::More => SlabRetired::More(self),
+            StoreRetire::Done => SlabRetired::Done,
         }
     }
 }
@@ -1256,9 +1256,9 @@ mod tests {
         loop {
             steps += 1;
             match builder.step() {
-                Built::More(next) => builder = next,
-                Built::Live(slab) => return (slab, steps),
-                Built::Refused(_, refused) => panic!("a build step refused: {refused}"),
+                SlabBuilt::More(next) => builder = next,
+                SlabBuilt::Live(slab) => return (slab, steps),
+                SlabBuilt::Refused(_, refused) => panic!("a build step refused: {refused}"),
             }
         }
     }
@@ -1269,8 +1269,8 @@ mod tests {
         loop {
             steps += 1;
             match retiring.step() {
-                Retiring::More(next) => retiring = next,
-                Retiring::Done => return steps,
+                SlabRetired::More(next) => retiring = next,
+                SlabRetired::Done => return steps,
             }
         }
     }
@@ -1448,9 +1448,11 @@ mod tests {
         let mut built = 1;
         let mut slab = loop {
             match builder.step() {
-                Built::More(next) => builder = next,
-                Built::Live(slab) => break slab,
-                Built::Refused(_, refused) => panic!("{slot} B: a build step refused: {refused}"),
+                SlabBuilt::More(next) => builder = next,
+                SlabBuilt::Live(slab) => break slab,
+                SlabBuilt::Refused(_, refused) => {
+                    panic!("{slot} B: a build step refused: {refused}")
+                }
             }
             built += 1;
         };
@@ -2799,7 +2801,7 @@ mod tests {
         census.mark_stopping();
     }
 
-    // The unsliced drops: a live slab, a builder at `Built::More` and a
+    // The unsliced drops: a live slab, a builder at `SlabBuilt::More` and a
     // retiring prefix, each dropped holding backing while the cell serves,
     // are counted and asserted; the same once stopping, or while
     // assembling, are not.
@@ -2829,7 +2831,7 @@ mod tests {
         mark.take();
         let cap = Cap::entries::<100>("abandoned", CapFill::Serving);
         let builder = CappedSlab::<u8, u32, Retire>::builder(cap, &census).expect("registered");
-        let Built::More(builder) = builder.step() else { panic!("a directory, then chunks") };
+        let SlabBuilt::More(builder) = builder.step() else { panic!("a directory, then chunks") };
         expect_unsliced(&census, || drop(builder));
     }
 
@@ -2839,7 +2841,7 @@ mod tests {
         let cap = Cap::entries::<100>("halfway", CapFill::Serving);
         let (slab, _) = built::<u8, u32, Retire>(cap, &census);
         mark.take();
-        let Retiring::More(retiring) = slab.retire().step() else { panic!("three items") };
+        let SlabRetired::More(retiring) = slab.retire().step() else { panic!("three items") };
         expect_unsliced(&census, || drop(retiring));
     }
 

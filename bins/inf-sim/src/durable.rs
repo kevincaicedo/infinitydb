@@ -492,14 +492,49 @@ struct LogOracle {
     prev: Vec<Option<(u64, u64, u64)>>,
 }
 
+/// Every cell's durable stats, read once after a scheduler step and shared
+/// by that step's oracles. One `durable_stats()` runs the cell's histogram
+/// percentile scans, so an oracle that took its own multiplied the step's
+/// cost by the number of oracles reading it. `None` for a cell with no
+/// durable plane.
+pub(crate) struct StepStats(Vec<Option<inf_server::DurableStats>>);
+
+impl StepStats {
+    /// Every cell of `node`, read now.
+    pub(crate) fn read(node: &Node) -> StepStats {
+        let mut stats = StepStats(Vec::with_capacity(node.cells.len()));
+        stats.refresh(node);
+        stats
+    }
+
+    /// Every cell read again, after the step that moved them.
+    pub(crate) fn refresh(&mut self, node: &Node) {
+        self.0.clear();
+        self.0.extend((0..node.cells.len()).map(|cell| node.plane(cell).durable_stats()));
+    }
+
+    /// The cell's stats, `None` without a durable plane.
+    pub(crate) fn cell(&self, cell: usize) -> Option<&inf_server::DurableStats> {
+        self.0.get(cell).and_then(Option::as_ref)
+    }
+}
+
+/// The mean advance of one [`Node::step`] at `step_ns_max`, floored:
+/// `STEP_NS_FLOOR` plus the mean of a uniform draw in `0..step_ns_max`. A
+/// count of virtual time in steps divides by it, so the step draw's shape
+/// is stated once, beside the draw.
+pub(crate) fn step_ns_mean(step_ns_max: u64) -> u64 {
+    STEP_NS_FLOOR + step_ns_max.saturating_sub(1) / 2
+}
+
 impl LogOracle {
     fn new(cells: u16) -> LogOracle {
         LogOracle { prev: vec![None; usize::from(cells)] }
     }
 
-    fn sample(&mut self, node: &Node, report: &mut DurableReport) {
+    fn sample(&mut self, step: &StepStats, report: &mut DurableReport) {
         for (cell, prev) in self.prev.iter_mut().enumerate() {
-            let Some(stats) = node.plane(cell).durable_stats() else { continue };
+            let Some(stats) = step.cell(cell) else { continue };
             let now = (stats.everysec_idle_ticks, stats.records_staged, stats.frames_queued);
             if let Some((idle, staged, queued)) = *prev
                 && now.0 > idle
@@ -2434,7 +2469,8 @@ impl Node {
     }
 
     /// One scheduler step: seeded cell order, one loop iteration each,
-    /// one control-inbox drain, one seeded clock advance.
+    /// one control-inbox drain, one seeded clock advance
+    /// ([`step_ns_mean`] is that advance's mean).
     pub(crate) fn step(
         &mut self,
         rng: &mut SplitMix64,
@@ -2493,6 +2529,7 @@ impl Node {
             disk.mark(inf_log::fs::sim::DiskPhase::Worker, clock.now());
             self.tier.iterate(disk);
         }
+        // The draw [`step_ns_mean`] averages: change the two together.
         clock.advance(Nanos(STEP_NS_FLOOR + rng.next_u64() % step_ns_max));
         if !self.observed_ready && self.ready() {
             self.observe_state(b"recovered");

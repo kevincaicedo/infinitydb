@@ -78,7 +78,7 @@ use std::task::{Context, Poll, Waker};
 
 use inf_foundation::CellId;
 use inf_foundation::bounded::{
-    Admission, Built, Cap, CapCensus, CapFill, CappedMap, CappedSlab, MapBuilt, ServeMark,
+    Admission, Cap, CapCensus, CapFill, CappedMap, CappedSlab, MapBuilt, ServeMark, SlabBuilt,
     SlabReserved, SlotId, WrapWithProof,
 };
 use inf_foundation::rng::{Entropy, SplitMix64};
@@ -630,9 +630,9 @@ fn planted_handle() -> Result<SlotId<u32>, String> {
         .map_err(|e| format!("the planted handle's slab: {e}"))?;
     let mut slab = loop {
         builder = match builder.step() {
-            Built::More(next) => next,
-            Built::Live(slab) => break slab,
-            Built::Refused(_, refused) => return Err(format!("the planted handle: {refused}")),
+            SlabBuilt::More(next) => next,
+            SlabBuilt::Live(slab) => break slab,
+            SlabBuilt::Refused(_, refused) => return Err(format!("the planted handle: {refused}")),
         };
     };
     match slab.reserve() {

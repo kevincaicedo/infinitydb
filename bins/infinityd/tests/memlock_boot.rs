@@ -180,9 +180,20 @@ fn lineage(pid: &str) -> String {
 }
 
 /// This user's other processes that hold an io_uring or perf ring, the
-/// counter's holders: each with its ancestors, cgroup, `VmPin` and fd 0. A
-/// holder whose fd 0 is not the lock's `nodes` file holds outside the lock.
+/// counter's holders, as one line: see [`holder_lines`].
 fn holders(lock: &NodeLock<BoxWide>) -> String {
+    list(&holder_lines(lock))
+}
+
+/// `lines` joined, or `none`.
+fn list(lines: &[String]) -> String {
+    if lines.is_empty() { "none".to_owned() } else { lines.join("; ") }
+}
+
+/// The counter's holders, one line each: its ancestors, cgroup, `VmPin` and
+/// fd 0. A holder whose fd 0 is not the lock's `nodes` file holds outside
+/// the lock.
+fn holder_lines(lock: &NodeLock<BoxWide>) -> Vec<String> {
     let nodes = lock.dir().join("nodes");
     let own = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let own_uid = status_field(&own, "Uid:").and_then(|uid| uid.split_whitespace().next());
@@ -222,7 +233,7 @@ fn holders(lock: &NodeLock<BoxWide>) -> String {
             cgroup.lines().last().unwrap_or("?"),
         ));
     }
-    if found.is_empty() { "none".to_owned() } else { found.join("; ") }
+    found
 }
 
 /// The takers of the lock's two files in `/proc/locks`. `/proc/locks`
@@ -302,6 +313,10 @@ fn a_node_boots_under_the_default_memlock_limit() {
             holders(&lock)
         );
     }
+    // The holders under the lease with no node of this test running, read
+    // once: a failure names only the holders it adds or changes, so a
+    // holder that stays through the boots is printed once, not each time.
+    let idle = holder_lines(&lock);
     let mut failed = Vec::new();
     for index in 0..BOOTS {
         match boot(CELLS, MEMLOCK_KIB, Some(&lease)) {
@@ -311,12 +326,23 @@ fn a_node_boots_under_the_default_memlock_limit() {
                  limit: {stderr}"
             ),
             // The holders now, while one that failed this boot may still live.
-            Boot::Exited(stderr) => failed.push(format!(
-                "boot {index}: {}; the budget's holders: {}",
-                reason(&stderr),
-                holders(&lock)
-            )),
+            Boot::Exited(stderr) => {
+                let now = holder_lines(&lock);
+                let added: Vec<String> =
+                    now.into_iter().filter(|line| !idle.contains(line)).collect();
+                failed.push(format!(
+                    "boot {index}: {}; holders beyond the idle list: {}",
+                    reason(&stderr),
+                    list(&added)
+                ));
+            }
         }
     }
-    assert!(failed.is_empty(), "{} of {BOOTS} boots failed: {failed:#?}", failed.len());
+    assert!(
+        failed.is_empty(),
+        "{} of {BOOTS} boots failed; the budget's holders under the lease, idle: {}; each \
+         failure: {failed:#?}",
+        failed.len(),
+        list(&idle)
+    );
 }

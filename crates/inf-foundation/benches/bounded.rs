@@ -83,8 +83,8 @@ use std::process::ExitCode;
 use std::rc::Rc;
 
 use inf_foundation::bounded::{
-    Admission, Built, Cap, CapCensus, CapFill, CappedDeque, CappedMap, CappedSlab, Coalesce,
-    Lookup, Lossy, MapBuilt, Merge, Reserve, Reserved, Retire, SlabReserved, SlotId, Taken,
+    Admission, Cap, CapCensus, CapFill, CappedDeque, CappedMap, CappedSlab, Coalesce, Lookup,
+    Lossy, MapBuilt, Merge, Reserve, Reserved, Retire, SlabBuilt, SlabReserved, SlotId, Taken,
 };
 use inf_foundation::{BuildIntHasher, CellId};
 
@@ -494,9 +494,9 @@ fn slab(cap: Cap, census: &Rc<CapCensus>) -> CappedSlab<Entry, u32, Retire> {
     let mut builder = CappedSlab::builder(cap, census).expect("the bench cap fits");
     loop {
         builder = match builder.step() {
-            Built::More(next) => next,
-            Built::Live(slab) => return slab,
-            Built::Refused(_, refused) => panic!("the bench slab: {refused}"),
+            SlabBuilt::More(next) => next,
+            SlabBuilt::Live(slab) => return slab,
+            SlabBuilt::Refused(_, refused) => panic!("the bench slab: {refused}"),
         };
     }
 }
