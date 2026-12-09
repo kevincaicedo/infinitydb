@@ -1112,9 +1112,9 @@ impl StepRoutes {
 /// waiter; a grant is built only by [`PlaneFabric::claim_step`], so a pump
 /// that holds none cannot stage past one.
 #[derive(Debug)]
+#[allow(dead_code, reason = "the consumer pump of REPLY-BYTES S0's thread is its builder")]
 pub(super) enum StepTurn {
     Fresh(CellId),
-    #[allow(dead_code, reason = "the consumer pump of REPLY-BYTES S0's thread is its builder")]
     Granted(StepGrant),
 }
 
