@@ -490,12 +490,31 @@ const INF_IDX: CommandRow = CommandRow {
     forms: Forms::Subs { subs: &IDX_SUBS },
 };
 
-/// The shipped table's rows, in their order: `matrixgen` declares each, as
-/// it does the registry's commands, and `COMMAND` prints them (ADR-0143
-/// A2.5's `rows()`).
-#[must_use]
-pub fn rows() -> &'static [CommandRow] {
-    &ROWS
+/// One table row as `COMMAND` lists it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ListedRow {
+    pub name: &'static str,
+    /// A plain form's or a base's own; a row of sub-rows alone at least its
+    /// name and one word, −2 (ADR-0143 A2.1's `Listed`).
+    pub arity: i8,
+}
+
+/// What [`rows`] lists the table's rows through.
+pub type ListedRows =
+    core::iter::Map<core::slice::Iter<'static, CommandRow>, fn(&'static CommandRow) -> ListedRow>;
+
+/// The shipped table's rows, in their order, as `COMMAND` lists them
+/// (ADR-0143 A2.5's `rows()`): `matrixgen` declares each, as it does the
+/// registry's commands.
+pub fn rows() -> ListedRows {
+    let listed: fn(&'static CommandRow) -> ListedRow = |row| {
+        let arity = match &row.forms {
+            Forms::Plain(form) | Forms::SubsOrOther { base: form, .. } => form.arity,
+            Forms::Subs { .. } => -2,
+        };
+        ListedRow { name: row.name, arity }
+    };
+    ROWS.iter().map(listed)
 }
 
 /// The table. `INF.QL` enters with its handler.

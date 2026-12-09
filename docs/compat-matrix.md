@@ -129,7 +129,7 @@ live keys.
 | `JSON.OBJLEN` | partial | M3 | readonly fast | -2 | 6 | 6 | S21 RESP2/RESP3 corpus exact; past the family's entry limit it is refused, where RedisJSON answers |
 | `JSON.MERGE` | partial | M3 | write denyoom | 4 | 12 | 12 | RFC 7386 at the selected value; null members inside object patches delete keys, while a path-targeted null is literal (ADR-0042 D6); retaining overlaps use one immutable snapshot rather than RedisJSON cascade semantics; missing keys create at the root only; on a database with an index it can be refused as JSON.SET's note lists, before it changes anything |
 | `JSON.DEBUG` | partial | M3 | readonly fast | 3 | 4 | 4 | MEMORY reports InfinityDB-attributed record + external document bytes; missing-key and allocator-specific RedisJSON parity are intentionally not claimed |
-| `INF.IDX` | extension | M4.5 |  | -2 | 0 | 0 | secondary-index declaration and catalog (ADR-0216): `CREATE <name> ON <ns> PATH <path> TYPE <type>`, `DROP <name> ON <ns>`, `LIST`, `REBUILD <name> ON <ns>`; a command-table row of sub-rows (ADR-0143 A2.1); an index is declared on a named namespace only |
+| `INF.IDX` | extension | M4.5 |  | -2 | 0 | 0 | a command-table row (ADR-0143 A2.1): an InfinityDB extension, its forms' deviations below |
 
 ## Documented deviations (the allowlist, verbatim)
 
