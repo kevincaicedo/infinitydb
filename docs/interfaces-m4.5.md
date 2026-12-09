@@ -168,10 +168,11 @@ Status column tracks arrival.
   (`Reservation::need`; a write that inserts nothing reserves nothing);
   `admit_in_place` stages a one-location patch, or declines at the entry
   cap to the general lane; `admit_move` (`RENAME`) stages the source's
-  image under the target's ref, first counting it for a first build in the
-  bracket, after the holders and the kept that wait, on one meter at the
-  namespace's B: a holder's stop ends the count, a waiting kept one's is
-  left out, the build's is its note (ADR-0227 D15's move); `unchanged`
+  image under the target's ref, first counting it, past T (n × b > T), for
+  a first build in the bracket, after the holders and the kept that wait,
+  on one meter at the namespace's B: a holder's stop ends the count, a
+  waiting kept one's is left out, the build's is its note (ADR-0227 D15's
+  move); `unchanged`
   (`EXPIRE`, `PERSIST`) and `unindexed` (a store where no index holds,
   builds or is kept) reserve nothing. The record
   write publishes its admit; a stage whose record was not written is
