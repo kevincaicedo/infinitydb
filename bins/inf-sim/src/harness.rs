@@ -747,9 +747,18 @@ impl PlaneObserver for SharedOracle {
         oracle.state.number(b"apply-time", now.0);
         trace_head(&mut oracle.trace, cell, origin, scope, argv);
         trace_reply(&mut oracle.trace, reply);
-        if let Some(expected) = oracle.replay(scope, argv, now) {
-            oracle.judge(cell, scope, argv, reply, &expected);
+        // Scatter legs belong to the audit oracle (see `is_scatter_class`),
+        // and `CONFIG` to the hot-raise probe: its replies read the node's
+        // configuration, which a replay on a fresh model connection does
+        // not hold.
+        if lookup(argv[0])
+            .is_some_and(|meta| is_scatter_class(meta.id) || meta.id == CommandId::Config)
+        {
+            oracle.replays_skipped += 1;
+            return;
         }
+        let expected = oracle.replay(scope, argv, now);
+        oracle.judge(cell, scope, argv, reply, &expected);
     }
 
     fn on_stream(&mut self, cell: CellId, event: StreamEvent<'_>) {
@@ -759,6 +768,8 @@ impl PlaneObserver for SharedOracle {
                 oracle.events += 1;
                 oracle.state.number(b"apply-time", now.0);
                 trace_head(&mut oracle.trace, cell, origin, scope, argv);
+                // A streamed reply is a stream-producing row's, a document
+                // read: never a scatter leg or `CONFIG`, so it is replayed.
                 let expected = oracle.replay(scope, argv, now);
                 let begun = streamed::Begun { scope, argv, length_bytes, expected };
                 let Oracle { streams, violations, .. } = &mut *oracle;
@@ -772,10 +783,8 @@ impl PlaneObserver for SharedOracle {
                 let Oracle { streams, violations, .. } = &mut *oracle;
                 let Some(whole) = streams.end(cell, stream, violations) else { return };
                 trace_reply(&mut oracle.trace, &whole.reply);
-                if let Some(expected) = &whole.expected {
-                    let argv: Vec<&[u8]> = whole.argv.iter().map(Vec::as_slice).collect();
-                    oracle.judge(cell, whole.scope, &argv, &whole.reply, expected);
-                }
+                let argv: Vec<&[u8]> = whole.argv.iter().map(Vec::as_slice).collect();
+                oracle.judge(cell, whole.scope, &argv, &whole.reply, &whole.expected);
             }
             StreamEvent::Abort { stream } => {
                 let Oracle { streams, violations, .. } = &mut *oracle;
@@ -822,23 +831,8 @@ pub(crate) fn trace_reply(trace: &mut Vec<u8>, reply: &[u8]) {
 
 impl Oracle {
     /// The model's and the shadow's replies to `argv` at `now`, applied to
-    /// both in the cell's execution order; `None` for a command the replay
-    /// leaves to another oracle. Scatter legs belong to the audit oracle
-    /// (see `is_scatter_class`), and `CONFIG` to the hot-raise probe: its
-    /// replies read the node's configuration, which a replay on a fresh
-    /// model connection does not hold.
-    fn replay(
-        &mut self,
-        scope: ExecScope,
-        argv: &[&[u8]],
-        now: Nanos,
-    ) -> Option<streamed::Expected> {
-        if lookup(argv[0])
-            .is_some_and(|meta| is_scatter_class(meta.id) || meta.id == CommandId::Config)
-        {
-            self.replays_skipped += 1;
-            return None;
-        }
+    /// both in the cell's execution order.
+    fn replay(&mut self, scope: ExecScope, argv: &[&[u8]], now: Nanos) -> streamed::Expected {
         // Model replay: same argv, same store, same injected time, RESP2
         // (the scenario mixes never switch protocols).
         let mut model = inf_wire::OpenReply::new(Vec::new());
@@ -849,7 +843,7 @@ impl Oracle {
         // instant, computed from Redis's documented semantics, never from
         // the product. A command it does not know is counted, not passed.
         let shadow = self.shadow.apply(scope, argv, now);
-        Some(streamed::Expected { model, shadow })
+        streamed::Expected { model, shadow }
     }
 
     /// The node's reply against the model's and the shadow's.

@@ -50,7 +50,7 @@ pub(super) struct Begun<'a> {
     pub(super) scope: ExecScope,
     pub(super) argv: &'a [&'a [u8]],
     pub(super) length_bytes: u64,
-    pub(super) expected: Option<Expected>,
+    pub(super) expected: Expected,
 }
 
 /// A stream between its begin and its end.
@@ -58,7 +58,7 @@ struct Pending {
     scope: ExecScope,
     argv: Vec<Vec<u8>>,
     length_bytes: u64,
-    expected: Option<Expected>,
+    expected: Expected,
     received: Vec<u8>,
 }
 
@@ -67,7 +67,7 @@ pub(super) struct Whole {
     pub(super) scope: ExecScope,
     pub(super) argv: Vec<Vec<u8>>,
     pub(super) reply: Vec<u8>,
-    pub(super) expected: Option<Expected>,
+    pub(super) expected: Expected,
 }
 
 impl Streams {
@@ -163,7 +163,7 @@ mod tests {
 
     fn begun<'a>(argv: &'a [&'a [u8]], length_bytes: u64) -> Begun<'a> {
         let expected = Expected { model: b"$3\r\nabc\r\n".to_vec(), shadow: None };
-        Begun { scope: ExecScope::Db(0), argv, length_bytes, expected: Some(expected) }
+        Begun { scope: ExecScope::Db(0), argv, length_bytes, expected }
     }
 
     /// A stream's chunks reassemble into its frame, in order, and its end
@@ -180,7 +180,7 @@ mod tests {
         streams.chunk(cell, stream(1 << 16), b"bc\r\n", &mut violations);
         let whole = streams.end(cell, stream(1 << 16), &mut violations).expect("begun");
         assert_eq!(whole.reply, b"$3\r\nabc\r\n");
-        assert_eq!(whole.expected.expect("replayed").model, whole.reply);
+        assert_eq!(whole.expected.model, whole.reply);
         streams.abort(cell, stream(2 << 16), &mut violations);
         assert_eq!((streams.ended, streams.aborted), (1, 1));
         assert!(violations.is_empty(), "{}", violations.join("; "));
