@@ -473,9 +473,9 @@ fn apply_store(
 
 /// This cell's apply by `receipt`: a reservation missing or a refused
 /// apply is a defect under the ticket, and the node stops (ADR-0189 D4).
-/// A `DROP` or a `REBUILD` takes its generation's word off this cell's
-/// row of the board, which the next tick publishes again for every index
-/// it still reports (ADR-0216 D7).
+/// A `DROP` or a `REBUILD` takes its generation's word and stop mark off this
+/// cell's row (ADR-0227 D21 rule 1); every other word stands, and the next
+/// tick writes the whole row again (ADR-0216 D7).
 fn apply_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     receipt: Receipt<'_>,
@@ -491,10 +491,15 @@ fn apply_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     if !matches!(receipt, Receipt::Declared(_))
         && let Some(control) = shared.control.borrow().as_ref()
     {
-        let board = control.index_board();
-        for slot in 0..crate::control::INDEX_SLOTS {
-            board.clear(shared.cell.0, slot);
+        let store = shared.store.borrow();
+        let ranks = store.idx_slot_ranks();
+        let mut live = [0u64; crate::control::INDEX_SLOTS];
+        for spec in store.idx_registry().iter() {
+            if let Some(slot) = ranks.slot(spec.id) {
+                live[slot] = spec.generation;
+            }
         }
+        control.index_board().retire_stale(shared.cell.0, |slot| live[slot]);
     }
 }
 

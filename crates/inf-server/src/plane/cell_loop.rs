@@ -1295,6 +1295,19 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         if self.boot.is_none() {
             let mut store = self.shared.store.borrow_mut();
             if !store.idx_registry().is_empty() {
+                // The cell's log for this tick: a walk that ends now ends at
+                // its last staged seq, and a word waits for the watermark to
+                // reach it (ADR-0227 D21 rule 5).
+                store.idx_note_log(self.idx_log());
+                // Step (1): the board's stop marks, before the restarts and
+                // the pick (ADR-0227 D21 rule 1).
+                if let Some(control) = self.shared.control.borrow().as_ref() {
+                    let board = control.index_board();
+                    let ranks = store.idx_slot_ranks();
+                    store.idx_marks_read(&ranks, |slot, generation| {
+                        board.marked_by(slot, generation).map(inf_foundation::CellId)
+                    });
+                }
                 let budget = cx.budget(GroupClass::Maintenance);
                 if budget > 0 {
                     let slice = inf_store::BackfillBudget {
@@ -1315,13 +1328,20 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 if let Some(control) = self.shared.control.borrow().as_ref() {
                     let board = control.index_board();
                     let cell = self.shared.cell.0;
-                    // Republish every tick (ADR-0216 D7): ≤ 64 relaxed
-                    // stores, and it makes the D17 rank rule self-healing.
-                    // The ranks are derived once for the tick's three reads.
+                    // Step (4): the whole row every tick (ADR-0216 D7; ADR-0227
+                    // D21 rule 1), its words and its stop marks, 0 where none
+                    // is reported: it makes the D17 rank rule self-healing.
+                    // The ranks are derived once for the tick's reads.
                     let ranks = store.idx_slot_ranks();
+                    let mut words = [0u64; crate::control::INDEX_SLOTS];
+                    let mut marks = [0u64; crate::control::INDEX_SLOTS];
                     for (slot, generation) in store.idx_ready_reports(&ranks) {
-                        board.publish_ready(cell, slot, generation);
+                        words[slot] = generation;
                     }
+                    for (slot, generation) in store.idx_stop_reports(&ranks) {
+                        marks[slot] = generation;
+                    }
+                    board.publish_row(cell, &words, &marks);
                     for (id, slot, generation) in store.idx_fleet_candidates(&ranks) {
                         if board.fleet_ready(slot, generation) {
                             // The ADR-0216 D7 flip: monotone, per cell,
@@ -1346,6 +1366,16 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 }
             }
         }
+    }
+
+    /// The cell's durable log as this tick reads it: the last staged seq and
+    /// the watermark, 0 and 0 on a cell without a durable plane.
+    #[cfg(feature = "doc")]
+    fn idx_log(&self) -> inf_store::IdxLog {
+        use crate::durable::ack_class::AckClasses;
+        self.shared.durable.borrow().as_ref().map_or(inf_store::IdxLog::default(), |durable| {
+            inf_store::IdxLog { staged: durable.staged_seq(), durable: durable.durable_seq() }
+        })
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:

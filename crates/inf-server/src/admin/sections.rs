@@ -946,6 +946,19 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_prune_void:{}", idx.prune_void));
         push(text, &format!("idx_bracket_lost:{}", idx.bracket_lost));
         push(text, &format!("idx_window_refused:{}", idx.window_refused));
+        // A loss's parked walks this cell queued again (ADR-0216 D5).
+        push(text, &format!("idx_cell_restarts:{}", idx.cell_restarts));
+        // Stop marks (ADR-0227 D21): copies a mark parked, copies it spared
+        // (their bit set), and two gauges: this cell's marks standing, and
+        // converged copies whose word waits for the log.
+        push(text, &format!("idx_stop_parked:{}", idx.stop_parked));
+        push(text, &format!("idx_stop_spared:{}", idx.stop_spared));
+        #[cfg(feature = "doc")]
+        {
+            let marks = ks.idx_stop_reports(&ks.idx_slot_ranks()).count();
+            push(text, &format!("idx_stop_marks:{marks}"));
+            push(text, &format!("idx_words_waiting_log:{}", ks.idx_words_waiting_log()));
+        }
         push(text, &format!("idx_reserve_chunks:{}", idx.reserve_chunks));
         push(text, &format!("idx_bracket_commits:{}", idx.bracket_commits));
         push(text, &format!("idx_reserve_refused:{}", idx.reserve_refused));

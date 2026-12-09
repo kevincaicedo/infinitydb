@@ -293,6 +293,24 @@ fn idx_tree_bytes(c: &mut Conn) -> u64 {
         .expect("used_memory_idx_tree")
 }
 
+/// Each cell's `bytes` for its one row of `LIST`, by cell: what that cell's
+/// copy of the index holds, attributed where it lives.
+fn row_bytes(reply: &Reply) -> Vec<(i64, i64)> {
+    let Reply::Array(cells) = reply else { panic!("LIST is an array: {reply:?}") };
+    cells
+        .iter()
+        .map(|cell| {
+            let Reply::Array(parts) = cell else { panic!("a cell's element: {cell:?}") };
+            let [Reply::Int(id), Reply::Array(rows), _] = parts.as_slice() else {
+                panic!("a cell is [id, rows, reclaim]: {parts:?}")
+            };
+            let Some(Reply::Array(fields)) = rows.first() else { panic!("one row: {rows:?}") };
+            let Reply::Int(bytes) = field(fields, "bytes") else { panic!("bytes: {fields:?}") };
+            (*id, *bytes)
+        })
+        .collect()
+}
+
 fn ready_everywhere(folded: &[(i64, Vec<Row>, (i64, i64))]) -> bool {
     folded.iter().all(|(_, r, _)| r.len() == 1 && r[0].1 == "ready" && r[0].2 == "ready")
 }
@@ -307,10 +325,11 @@ fn docs(c: &mut Conn, n: usize) {
 }
 
 /// The lifecycle on the wire: `CREATE` walks to `ready` on every cell, its
-/// trees attributed in `INFO`; `REBUILD` moves the generation and walks to
-/// `ready` again; `DROP` answers `+OK` once no cell holds the declaration,
-/// and the retired trees' bytes go back to the baseline as MAINTAIN frees
-/// them, every reclaim queue empty. The name is free at the retirement.
+/// trees attributed in `INFO` and each cell's copy on that cell's `LIST` row;
+/// `REBUILD` moves the generation and walks to `ready` again; `DROP` answers
+/// `+OK` once no cell holds the declaration. While a retired tree reclaims
+/// its bytes stay attributed, and they go back to the baseline as MAINTAIN
+/// frees them, every reclaim queue empty. The name is free at the retirement.
 #[test]
 fn the_lifecycle_returns_memory_to_its_baseline() {
     let dir = data_root("lifecycle");
@@ -321,6 +340,9 @@ fn the_lifecycle_returns_memory_to_its_baseline() {
     ok(&c.call(&["INF.IDX", "CREATE", "by_price", "ON", "docs", "PATH", "$.price", "TYPE", "f64"]));
     until(server.port, "not ready on every cell", ready_everywhere);
     assert!(idx_tree_bytes(&mut c) > baseline, "the trees are attributed");
+    let held = row_bytes(&c.call(&["INF.IDX", "LIST"]));
+    assert_eq!(held.len(), 4, "one element a cell: {held:?}");
+    assert!(held.iter().all(|&(_, b)| b > 0), "each cell attributes its own copy: {held:?}");
     let generation = |port: u16| {
         let mut c = Conn::open(port).expect("connect");
         let folded = cells(&c.call(&["INF.IDX", "LIST"]));
@@ -336,9 +358,19 @@ fn the_lifecycle_returns_memory_to_its_baseline() {
     let mut poll = Conn::open(server.port).expect("connect");
     let folded = cells(&poll.call(&["INF.IDX", "LIST"]));
     assert!(folded.iter().all(|(_, r, _)| r.is_empty()), "no cell holds it: {folded:?}");
-    until(server.port, "a reclaim queue never emptied", |folded| {
-        folded.iter().all(|(_, _, reclaim)| *reclaim == (0, 0))
-    });
+    // `INFO` first, then the fold: the queues only drain after the `DROP`, so
+    // chunks still queued at the fold were queued at the `INFO` read too.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let bytes = idx_tree_bytes(&mut c);
+        let folded = cells(&poll.call(&["INF.IDX", "LIST"]));
+        if folded.iter().all(|(_, _, reclaim)| *reclaim == (0, 0)) {
+            break;
+        }
+        assert!(bytes > baseline, "a reclaiming tree's bytes left the attribution: {folded:?}");
+        assert!(Instant::now() < deadline, "a reclaim queue never emptied");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let deadline = Instant::now() + Duration::from_secs(60);
     while idx_tree_bytes(&mut c) != baseline {
         assert!(Instant::now() < deadline, "the trees' bytes never came back to the baseline");
