@@ -135,6 +135,48 @@ fn a_remote_json_get_streams_to_a_slow_reader_byte_for_byte() {
     assert!(wire <= 2 * chunk, "the scratch keeps about one chunk: {wire} B");
 }
 
+/// A stream keeps its pipeline's order (ADR-0229 D5, one entry a
+/// connection): `PING`, a streamed `JSON.GET`, a `SET` its owner executes,
+/// `SELECT 1`, the same `JSON.GET` in database 1 and `PING` arrive in one
+/// read. While the stream's entry is out the connection dispatches nothing
+/// more, so the `SET` is not sent and `SELECT` waits behind it; the client
+/// then reads each reply in command order, the frame whole between them.
+#[test]
+fn a_stream_keeps_its_pipelines_order() {
+    let mut rig = Rig::new(2);
+    rig.accept(0, REMOTE);
+    rig.accept(1, LOCAL);
+    let (key, local) = stored(&mut rig);
+    let other = rig.key_on(1, "other");
+    let keys = |rig: &Rig| rig.cells[1].plane.shared.store.borrow().db(0).map_or(0, |db| db.len());
+    let get = frame(&[b"JSON.GET", &key]);
+    let pipeline = [
+        frame(&[b"PING"]),
+        get.clone(),
+        frame(&[b"SET", &other, b"v"]),
+        frame(&[b"SELECT", b"1"]),
+        get,
+        frame(&[b"PING"]),
+    ]
+    .concat();
+    rig.hold_sends(0, REMOTE, true);
+    rig.send(0, REMOTE, &pipeline);
+    rig.rounds(256);
+    let (in_use, opened, _) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!((in_use, opened), (1, 1), "engagement: the stream is open, its reader held");
+    assert_eq!(keys(&rig), 1, "the SET behind the stream's entry is not sent");
+    let mut dbs = Vec::new();
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| dbs.push(conn.cx.db));
+    assert_eq!(dbs, [0], "SELECT waits behind the stream's entry");
+    rig.hold_sends(0, REMOTE, false);
+    let mut want = b"+PONG\r\n".to_vec();
+    want.extend_from_slice(&local);
+    want.extend_from_slice(b"+OK\r\n+OK\r\n$-1\r\n+PONG\r\n");
+    let wire = read_reply(&mut rig, 0, REMOTE, 0, want.len());
+    assert!(wire == want, "the replies in command order, the stream's frame whole");
+    assert_eq!(keys(&rig), 2, "the SET ran once the stream ended");
+}
+
 /// A stream's open asks own bytes for what its emitter keeps (ADR-0229 D9,
 /// I23), read before its first step: the stream of a document two containers
 /// deep is charged the least charge. The control, a document one container
