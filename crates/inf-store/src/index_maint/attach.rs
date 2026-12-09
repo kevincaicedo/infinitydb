@@ -10,7 +10,7 @@ use std::rc::Rc;
 use inf_doc::PathProgram;
 use inf_foundation::CellId;
 
-use super::{IdxCounters, RebuildRequest};
+use super::{IdxCounters, IdxMaintRefusal, RebuildRequest};
 use crate::index_key::IndexKeyType;
 use crate::index_registry::{IndexId, IndexTree};
 use crate::index_trim::{CellTrees, MarkedTree, StoreMarks};
@@ -169,10 +169,6 @@ impl AttachedIndex {
         self.rebuild
     }
 
-    pub(crate) fn walk_end(&self) -> u64 {
-        self.walk_end
-    }
-
     pub(crate) fn counters(&self) -> &IdxCounters {
         &self.counters
     }
@@ -311,14 +307,20 @@ impl AttachTable {
         self.find(id).map(|at| self.states.state(at))
     }
 
-    /// The state of the entry at `ord`.
-    pub(crate) fn state_at(&self, ord: usize) -> AttachState {
-        self.states.state(ord)
-    }
-
-    /// The rebuild request of the entry at `ord`.
-    pub(crate) fn request_at(&self, ord: usize) -> RebuildRequest {
-        self.entries[ord].rebuild
+    /// Whether a bracket that meets the closed index at `ord` waits on a walk
+    /// that runs by itself (ADR-0227 D14's fifth and sixth rows): queued or
+    /// walking, or parked by its loss with the cell's restart owed. Stopped
+    /// otherwise: parked by a degrade or a mark, or its rebuild asked, which
+    /// no cell's own program runs yet (the round's deviation, owner M4.5-S10).
+    pub(crate) fn window_refusal(&self, ord: usize) -> IdxMaintRefusal {
+        // The plant: a restart owed answers as a stopped walk.
+        let restart = self.entries[ord].rebuild == RebuildRequest::Restart
+            && !cfg!(inf_canary_ddl_restart_answers_limit);
+        if self.states.state(ord).is_vetoed() && !restart {
+            IdxMaintRefusal::RebuildWindowStopped
+        } else {
+            IdxMaintRefusal::RebuildWindowWalking
+        }
     }
 
     /// The key type of the entry at `ord`.
@@ -672,23 +674,42 @@ impl AttachTable {
         true
     }
 
-    /// A mark of `generation` found this copy's bit set: it is spared, counted
-    /// once a generation (ADR-0227 D21 rule 2).
-    pub(crate) fn note_spared(&mut self, id: IndexId, generation: u64) {
-        if let Some(entry) = self.entry_mut(id)
-            && entry.generation == generation
-            && entry.spared_at != generation
-        {
+    /// The tick's read of a mark naming `(id, generation)` (ADR-0227 D21 rules
+    /// 1, 2): a copy whose bit is `served` is spared, counted once a
+    /// generation; another is parked by `by`, but a boot's loaded tree, which
+    /// waits for its commit, and a copy parked already, but by a loss.
+    pub(crate) fn read_mark(
+        &mut self,
+        (id, generation, served): (IndexId, u64, bool),
+        by: CellId,
+        issuer: &mut InstanceIssuer,
+    ) {
+        let Some(at) = self.find(id).filter(|&at| self.entries[at].generation == generation) else {
+            return;
+        };
+        if served {
+            let entry = &mut self.entries[at];
+            entry.counters.stop_spared += u64::from(entry.spared_at != generation);
             entry.spared_at = generation;
-            entry.counters.stop_spared += 1;
+            return;
+        }
+        let parked = match self.states.state(at) {
+            AttachState::Loaded | AttachState::Parked(ParkedBy::Mark(_)) => true,
+            AttachState::Parked(ParkedBy::Stop(cause)) => cause != StopCause::Loss,
+            _ => false,
+        };
+        if !parked && self.park_by_mark(id, generation, by, issuer) {
+            self.entries[at].counters.stop_parked += 1;
         }
     }
 
-    /// A mark parked this copy: counted on its entry.
-    pub(crate) fn note_mark_parked(&mut self, id: IndexId) {
-        if let Some(entry) = self.entry_mut(id) {
-            entry.counters.stop_parked += 1;
-        }
+    /// The word's facts for `id` (ADR-0227 D21 rule 5): converged with its
+    /// window open, and the walk's end its log must reach.
+    pub(crate) fn word(&self, id: IndexId) -> Option<(bool, u64)> {
+        let at = self.find(id)?;
+        let open =
+            self.states.state(at) == AttachState::Converged && !self.entries[at].lost_rebuild;
+        Some((open, self.entries[at].walk_end))
     }
 
     /// `FLUSH*`: every tree emptied, every state as it was.

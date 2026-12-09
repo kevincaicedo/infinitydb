@@ -452,7 +452,6 @@ impl Keyspace {
         ranks: &crate::IdxSlotRanks,
         marker: impl Fn(usize, u64) -> Option<inf_foundation::CellId>,
     ) {
-        use crate::index_maint::{AttachState, ParkedBy, StopCause};
         let mut named = [(NsId(0), IndexId(0), 0u64, false, inf_foundation::CellId(0)); 64];
         let mut count = 0;
         for spec in self.indexes.iter() {
@@ -465,18 +464,8 @@ impl Keyspace {
             }
         }
         for &(ns, id, generation, served, by) in &named[..count] {
-            let Some((store, issuer)) = self.existing_store_and_issuer(ns) else { continue };
-            if served {
-                store.idx.note_spared(id, generation);
-                continue;
-            }
-            let parked = match store.idx.state(id) {
-                None | Some(AttachState::Loaded | AttachState::Parked(ParkedBy::Mark(_))) => true,
-                Some(AttachState::Parked(ParkedBy::Stop(cause))) => cause != StopCause::Loss,
-                Some(_) => false,
-            };
-            if !parked && store.idx.park_by_mark((id, generation), by, issuer) {
-                store.idx.note_mark_parked(id);
+            if let Some((store, issuer)) = self.existing_store_and_issuer(ns) {
+                store.idx.read_mark((id, generation, served), by, issuer);
             }
         }
     }
@@ -513,27 +502,18 @@ impl Keyspace {
     /// not materialized: no copy, no tree, nothing to wait for.
     #[cfg(feature = "doc")]
     pub(crate) fn idx_word_stands(&self, ns: NsId, id: IndexId) -> Option<bool> {
-        use crate::index_maint::AttachState;
-        let store = self.existing_store(ns)?;
-        let entry = store.idx.attached(id)?;
-        let converged = store.idx.state(id) == Some(AttachState::Converged);
+        let (open, walk_end) = self.existing_store(ns)?.idx.word(id)?;
         // The plant: the word is reported before the log's sync.
-        let synced =
-            cfg!(inf_canary_ddl_word_before_sync) || entry.walk_end() <= self.idx_log.durable;
-        Some(converged && !entry.lost_rebuild() && synced)
+        let synced = cfg!(inf_canary_ddl_word_before_sync) || walk_end <= self.idx_log.durable;
+        Some(open && synced)
     }
 
     /// Converged copies whose word waits for the log (`idx_words_waiting_log`).
     #[cfg(feature = "doc")]
     pub fn idx_words_waiting_log(&self) -> u64 {
-        use crate::index_maint::AttachState;
         let waiting = |spec: &crate::IndexSpec| {
-            self.existing_store(spec.ns).and_then(|store| store.idx.attached(spec.id)).is_some_and(
-                |entry| {
-                    self.idx_phase(spec.ns, spec.id) == Some(AttachState::Converged)
-                        && entry.walk_end() > self.idx_log.durable
-                },
-            )
+            let word = self.existing_store(spec.ns).and_then(|store| store.idx.word(spec.id));
+            word.is_some_and(|(open, walk_end)| open && walk_end > self.idx_log.durable)
         };
         self.indexes.iter().filter(|spec| waiting(spec)).count() as u64
     }

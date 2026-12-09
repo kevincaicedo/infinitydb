@@ -1171,50 +1171,6 @@ impl IndexBoard {
         self.stop_at(cell, slot).store(0, Ordering::Release);
     }
 
-    fn stop_at(&self, cell: u16, slot: usize) -> &AtomicU64 {
-        let _ = self.at(cell, slot);
-        &self.stops[usize::from(cell) * INDEX_SLOTS + slot]
-    }
-
-    /// The tick's step (4) on `cell`'s row (ADR-0216 D7, ADR-0227 D21): each
-    /// slot's word and mark as this tick reports them, 0 where it reports
-    /// none, so a word or a mark no longer reported is cleared.
-    pub fn publish_row(&self, cell: u16, words: &[u64; INDEX_SLOTS], marks: &[u64; INDEX_SLOTS]) {
-        for slot in 0..INDEX_SLOTS {
-            self.at(cell, slot).store(words[slot], Ordering::Release);
-            self.stop_at(cell, slot).store(marks[slot], Ordering::Release);
-        }
-    }
-
-    /// The stop mark `cell` holds at `slot` (0 = none).
-    #[must_use]
-    pub fn stop_generation(&self, cell: u16, slot: usize) -> u64 {
-        self.stop_at(cell, slot).load(Ordering::Acquire)
-    }
-
-    /// The lowest cell whose stop mark at `slot` names `generation`: a
-    /// generation is never reused (ADR-0216 D4), so a mark names one
-    /// generation of one index on any slot.
-    #[must_use]
-    pub fn marked_by(&self, slot: usize, generation: u64) -> Option<u16> {
-        (0..self.cells).find(|&cell| self.stop_generation(cell, slot) == generation)
-    }
-
-    /// A `DROP`'s or a `REBUILD`'s apply on `cell` (ADR-0227 D21 rule 1):
-    /// a word or a mark goes with its generation, every slot whose
-    /// generation is not `live(slot)`'s; the rest stand until the next tick.
-    pub fn retire_stale(&self, cell: u16, live: impl Fn(usize) -> u64) {
-        for slot in 0..INDEX_SLOTS {
-            let generation = live(slot);
-            if self.cell_ready_generation(cell, slot) != generation {
-                self.at(cell, slot).store(0, Ordering::Release);
-            }
-            if self.stop_generation(cell, slot) != generation {
-                self.stop_at(cell, slot).store(0, Ordering::Release);
-            }
-        }
-    }
-
     /// The generation `cell` last reported ready for `slot` (0 = none).
     #[must_use]
     pub fn cell_ready_generation(&self, cell: u16, slot: usize) -> u64 {

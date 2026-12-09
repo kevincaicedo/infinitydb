@@ -6,7 +6,7 @@ use core::num::NonZeroU32;
 
 use inf_doc::path::EvalLimits;
 use inf_doc::{MatchValue, PathProgram, TapeDoc};
-use inf_foundation::{KeyHasher, fault};
+use inf_foundation::{CellId, KeyHasher, fault};
 
 use super::{
     BRACKET_ENTRY_CAP, IdxCounters, IdxMaintRefusal, IndexBracket, MaintMode, PathMutation,
@@ -46,21 +46,6 @@ use scratch::{BuildShare, BuildSum, MaintScratch, ScratchMark, Span, Spans};
 /// The counters with the window's gauge read now.
 fn counters_now(entry: &AttachedIndex) -> IdxCounters {
     IdxCounters { lost_rebuilding: u64::from(entry.lost_rebuild()), ..*entry.counters() }
-}
-
-/// Whether a bracket that meets this closed index waits on a walk that
-/// runs by itself (ADR-0227 D14's fifth and sixth rows): queued or walking,
-/// or parked by its loss with the cell's restart owed. Stopped otherwise:
-/// parked by a degrade or a mark, or its rebuild asked, which no cell's
-/// own program runs yet (the round's deviation, owner M4.5-S10).
-fn window_refusal(state: AttachState, request: RebuildRequest) -> IdxMaintRefusal {
-    // The plant: a restart owed answers as a stopped walk.
-    let restart = request == RebuildRequest::Restart && !cfg!(inf_canary_ddl_restart_answers_limit);
-    if state.is_vetoed() && !restart {
-        IdxMaintRefusal::RebuildWindowStopped
-    } else {
-        IdxMaintRefusal::RebuildWindowWalking
-    }
 }
 
 /// The attach ordinal inside [`ScratchEntry::ord`]; the two bits
@@ -825,8 +810,7 @@ impl CellIndexes {
         self.active = true;
     }
 
-    /// Removes one index and its tree inline: tests alone (a `DROP`
-    /// detaches into a reclaim slot, ADR-0216 D9).
+    /// Tests' inline drop (a `DROP` detaches into a reclaim slot, ADR-0216 D9).
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn remove(&mut self, id: IndexId) {
         debug_assert!(!self.scratch.open, "no bracket mark stands at a DDL apply");
@@ -913,7 +897,7 @@ impl CellIndexes {
     pub(crate) fn park_by_mark(
         &mut self,
         (id, generation): (IndexId, u64),
-        marker: inf_foundation::CellId,
+        marker: CellId,
         issuer: &mut InstanceIssuer,
     ) -> bool {
         self.table.park_by_mark(id, generation, marker, issuer)
@@ -953,18 +937,18 @@ impl CellIndexes {
         self.table.settle_requests(replica_ready);
     }
 
-    /// A mark's read of this store's copy (ADR-0227 D21 rules 1, 2).
-    pub(crate) fn note_spared(&mut self, id: IndexId, generation: u64) {
-        self.table.note_spared(id, generation);
+    pub(crate) fn read_mark(
+        &mut self,
+        m: (IndexId, u64, bool),
+        by: CellId,
+        i: &mut InstanceIssuer,
+    ) {
+        self.table.read_mark(m, by, i);
     }
 
-    pub(crate) fn note_mark_parked(&mut self, id: IndexId) {
-        self.table.note_mark_parked(id);
-    }
-
-    /// `id`'s attach entry, for what reads no program or tree.
-    pub(crate) fn attached(&self, id: IndexId) -> Option<&AttachedIndex> {
-        self.table.entry(id)
+    /// [`AttachTable::word`]; a mark's read, [`AttachTable::read_mark`].
+    pub(crate) fn word(&self, id: IndexId) -> Option<(bool, u64)> {
+        self.table.word(id)
     }
 
     /// The tick's restarts (ADR-0216 D5): answers how many it queued.
@@ -1151,8 +1135,7 @@ impl CellIndexes {
                 continue;
             }
             if refusal != Some(IdxMaintRefusal::RebuildWindowStopped) {
-                let request = self.table.request_at(ord);
-                refusal = Some(window_refusal(self.table.state_at(ord), request));
+                refusal = Some(self.table.window_refusal(ord));
             }
         }
         match refusal {
