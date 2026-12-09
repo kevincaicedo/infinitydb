@@ -25,7 +25,11 @@ Lifecycle errors fail loudly in every pool: `Arena::free` panics
 on a classed double free at the free-list head in every profile, and on one
 deeper in the list under `debug_assertions` (a per-slot tag in bytes 8..16
 of the freed slot, cleared on reuse); a huge double free panics on the
-zeroed entry (`unmap_chunk`).
+zeroed entry (`unmap_chunk`). `BufferPool::release` panics on a send's
+buffer between its op's submission and its completion (`InFlight`), so a
+buffer the kernel may still read is never leased again; the drivers' unsafe
+reads of pool buffers rely on that custody, which `buffer_pool`'s
+state-machine tests check under Miri.
 
 Rules:
 - New `unsafe` requires: an entry here, a `// SAFETY:` comment at the block

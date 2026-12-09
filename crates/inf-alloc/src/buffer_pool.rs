@@ -6,6 +6,19 @@
 //! never recoverable), and `reconcile()` is the leak-test hook used by the
 //! 1M-cycle lifecycle test (M0-S04 AC).
 //!
+//! | State | Event | Next |
+//! |---|---|---|
+//! | `Free` | `try_lease(kind)` | `Leased(kind)` |
+//! | `Free` | `try_stage` | `Staged` |
+//! | `Staged` | `promote_staged` · `unstage` | `Leased(Recv)` · `Free` |
+//! | `Leased(Send)` | `submit_send` (its op handed to the driver) | `InFlight` |
+//! | `InFlight` | `complete_send` (its op's completion) | `Leased(Send)` |
+//! | `Leased(_)` | `release` | `Free` |
+//!
+//! Every other pair panics: a release in flight frees a buffer the kernel
+//! may still be reading, and its next lease would overwrite bytes on the
+//! wire (cancellation requested is not terminal completion).
+//!
 //! Invariants the backend drivers rely on:
 //! - Buffer addresses are **stable** for the pool's lifetime (boxed slices,
 //!   never reallocated) — io_uring fixed-buffer registration requires this.
@@ -46,6 +59,10 @@ enum SlotState {
     /// `reconcile()` keeps meaning "no consumer-visible leak".
     Staged,
     Leased(LeaseKind),
+    /// A send's buffer from its op's submission to its completion: the
+    /// kernel may read it until then, so it is not the consumer's to free.
+    /// Counted in `leased()`, as the send lease it was and becomes again.
+    InFlight,
 }
 
 /// Lease accounting did not return to zero — a buffer leaked.
@@ -109,11 +126,17 @@ impl BufferPool {
     /// Return a leased buffer.
     ///
     /// # Panics
-    /// Panics on double-release or on an id that was never leased — both are
-    /// lifecycle bugs that must fail loudly (Vortex terminal-completion proof).
+    /// Panics on a send in flight, on double-release, or on an id that was
+    /// never leased — lifecycle bugs that must fail loudly (Vortex
+    /// terminal-completion proof).
     #[inline]
     pub fn release(&mut self, id: BufferId) {
         let slot = &mut self.state[id.index()];
+        assert!(
+            !matches!(slot, SlotState::InFlight),
+            "buffer {} released while its send is in flight",
+            id.0
+        );
         assert!(
             matches!(slot, SlotState::Leased(_)),
             "buffer {} released while not leased (double release?)",
@@ -122,6 +145,40 @@ impl BufferPool {
         *slot = SlotState::Free;
         self.free.push(id.0);
         self.leased -= 1;
+    }
+
+    /// A send lease handed to the driver in its op: the kernel's to read
+    /// until [`complete_send`](Self::complete_send), and a `release`
+    /// meanwhile panics.
+    ///
+    /// # Panics
+    /// Panics if the buffer is not a send lease (a second submission, a
+    /// receive buffer, a free one).
+    #[inline]
+    pub fn submit_send(&mut self, id: BufferId) {
+        let slot = &mut self.state[id.index()];
+        assert!(
+            matches!(slot, SlotState::Leased(LeaseKind::Send)),
+            "buffer {} submitted while not a send lease",
+            id.0
+        );
+        *slot = SlotState::InFlight;
+    }
+
+    /// The send's op completed, its bytes sent or its failure reported: the
+    /// buffer is the consumer's send lease again, to release.
+    ///
+    /// # Panics
+    /// Panics if the buffer is not in flight (a second completion included).
+    #[inline]
+    pub fn complete_send(&mut self, id: BufferId) {
+        let slot = &mut self.state[id.index()];
+        assert!(
+            matches!(slot, SlotState::InFlight),
+            "buffer {} completed while not in flight",
+            id.0
+        );
+        *slot = SlotState::Leased(LeaseKind::Send);
     }
 
     /// Stage a free buffer into driver→kernel custody (provided-buffer
@@ -185,7 +242,8 @@ impl BufferPool {
         self.storage.len()
     }
 
-    /// Consumer-owned leases (excludes staged buffers).
+    /// Consumer-owned leases, sends in flight included (excludes staged
+    /// buffers).
     #[inline]
     pub fn leased(&self) -> usize {
         self.leased
@@ -324,6 +382,121 @@ mod tests {
         let id = pool.try_lease(LeaseKind::Recv).expect("lease");
         pool.release(id);
         pool.release(id);
+    }
+
+    /// A send's lifecycle: leased, submitted, completed, released. In flight
+    /// it is still a lease, so a cell stopped with a send out does not
+    /// reconcile.
+    #[test]
+    fn a_send_in_flight_returns_at_its_completion() {
+        let mut pool = BufferPool::new(2, 16);
+        let id = pool.try_lease(LeaseKind::Send).expect("lease");
+        pool.submit_send(id);
+        assert_eq!((pool.leased(), pool.available()), (1, 1), "in flight is leased");
+        assert_eq!(pool.reconcile(), Err(LeaseLeak { leaked: 1 }));
+        pool.complete_send(id);
+        pool.release(id);
+        assert_eq!((pool.leased(), pool.available()), (0, 2));
+        assert_eq!(pool.reconcile(), Ok(()));
+    }
+
+    #[test]
+    #[should_panic(expected = "released while its send is in flight")]
+    fn a_release_in_flight_panics() {
+        let mut pool = BufferPool::new(1, 16);
+        let id = pool.try_lease(LeaseKind::Send).expect("lease");
+        pool.submit_send(id);
+        pool.release(id);
+    }
+
+    #[derive(Copy, Clone, Debug)]
+    enum Event {
+        Release,
+        SubmitSend,
+        CompleteSend,
+        Promote,
+        Unstage,
+    }
+
+    /// The module's table, written apart from the code it judges: the next
+    /// state of a pair the table allows, `None` for a pair that panics.
+    fn table(state: SlotState, event: Event) -> Option<SlotState> {
+        use LeaseKind::{Recv, Send};
+        use SlotState::{Free, InFlight, Leased, Staged};
+        match (state, event) {
+            (Leased(_), Event::Release) | (Staged, Event::Unstage) => Some(Free),
+            (Leased(Send), Event::SubmitSend) => Some(InFlight),
+            (InFlight, Event::CompleteSend) => Some(Leased(Send)),
+            (Staged, Event::Promote) => Some(Leased(Recv)),
+            _ => None,
+        }
+    }
+
+    /// A one-buffer pool whose buffer is in `state`.
+    fn pool_in(state: SlotState) -> BufferPool {
+        let mut pool = BufferPool::new(1, 16);
+        match state {
+            SlotState::Free => {}
+            SlotState::Staged => {
+                pool.try_stage().expect("stage");
+            }
+            SlotState::Leased(kind) => {
+                pool.try_lease(kind).expect("lease");
+            }
+            SlotState::InFlight => {
+                let id = pool.try_lease(LeaseKind::Send).expect("lease");
+                pool.submit_send(id);
+            }
+        }
+        pool
+    }
+
+    /// Every state against every event that returns a buffer or moves a
+    /// send: an allowed pair reaches the table's next state; every other
+    /// pair panics before it changes the slot.
+    #[test]
+    fn every_state_meets_every_event_as_the_table_says() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let states = [
+            SlotState::Free,
+            SlotState::Staged,
+            SlotState::Leased(LeaseKind::Recv),
+            SlotState::Leased(LeaseKind::Send),
+            SlotState::InFlight,
+        ];
+        let events = [
+            Event::Release,
+            Event::SubmitSend,
+            Event::CompleteSend,
+            Event::Promote,
+            Event::Unstage,
+        ];
+        let mut refused = 0;
+        for state in states {
+            for event in events {
+                let mut pool = pool_in(state);
+                let id = BufferId(0);
+                let outcome = catch_unwind(AssertUnwindSafe(|| match event {
+                    Event::Release => pool.release(id),
+                    Event::SubmitSend => pool.submit_send(id),
+                    Event::CompleteSend => pool.complete_send(id),
+                    Event::Promote => pool.promote_staged(id),
+                    Event::Unstage => pool.unstage(id),
+                }));
+                match table(state, event) {
+                    Some(next) => {
+                        assert!(outcome.is_ok(), "{state:?} × {event:?} is allowed");
+                        assert_eq!(pool.state[0], next, "{state:?} × {event:?}");
+                    }
+                    None => {
+                        assert!(outcome.is_err(), "{state:?} × {event:?} panics");
+                        assert_eq!(pool.state[0], state, "{state:?} × {event:?} left as it was");
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(refused, 19, "six pairs allowed of twenty-five");
     }
 
     #[test]

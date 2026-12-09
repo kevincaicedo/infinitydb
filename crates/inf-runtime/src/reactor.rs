@@ -40,7 +40,7 @@ use inf_foundation::bounded::{CapCensus, ServeMark};
 use inf_foundation::time::{Clock, Nanos};
 
 use crate::cold::{ColdDeliveryBudget, ColdPreparationBudget};
-use crate::driver::{BackendDriver, Completion, IoOp, Wait};
+use crate::driver::{BackendDriver, Completion, CompletionResult, IoOp, Wait};
 use crate::executor::{CellExecutor, ExecutorProgress};
 use crate::hold::{CellMemory, HoldsRing, Pinned};
 use crate::limits::{PARK_CEILING_MAX, TIMER_DELIVERIES_PER_TURN};
@@ -163,8 +163,13 @@ pub struct LoopCx<'a> {
 }
 
 impl LoopCx<'_> {
-    /// Queue an op for the next submit (step 9). No syscall.
+    /// Queue an op for the next submit (step 9). No syscall. A `Send`'s
+    /// buffer is in flight from here to its completion: the plane handed it
+    /// to the driver, and the pool panics on its release meanwhile.
     pub fn push(&mut self, op: IoOp) {
+        if let IoOp::Send { buf, .. } = op {
+            self.pool.submit_send(buf);
+        }
         self.ops.push(op);
     }
 
@@ -429,6 +434,13 @@ impl<D: BackendDriver, C: Clock> CellLoop<D, C> {
 
             // ---- step 1: dispatch completions, then due timers.
             for c in self.completions.drain(..) {
+                // A buffer a completion carries is a `Send`'s (the driver
+                // contract): it leaves flight before the plane sees it.
+                if let CompletionResult::Sent { buf }
+                | CompletionResult::Error { buf: Some(buf), .. } = c.result
+                {
+                    cx.pool.complete_send(buf);
+                }
                 plane.on_completion(&mut cx, c);
             }
             deliver_due(plane, &mut cx, start);
