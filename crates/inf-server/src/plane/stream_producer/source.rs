@@ -396,16 +396,12 @@ impl ProducerOut {
         for answer in answers.drain(..) {
             chunk.clear();
             let result = match answer.result {
-                Answered::Next => match serve(shared, answer.stream, answer.sequence, chunk) {
-                    Some(Served::Chunk { last }) => {
-                        let built = Chunk::new(last, chunk);
-                        debug_assert!(built.is_ok(), "a step's chunk is one the codec carries");
-                        let Ok(built) = built else { continue };
-                        StreamResult::Chunk(built)
-                    }
-                    Some(Served::Ended(result)) => result,
-                    None => continue,
-                },
+                Answered::Next => {
+                    let Some(result) = serve(shared, answer.stream, answer.sequence, chunk) else {
+                        continue;
+                    };
+                    result
+                }
                 Answered::Cancelled => StreamResult::Cancelled,
                 Answered::Stale => StreamResult::Stale,
             };
@@ -494,29 +490,25 @@ fn step_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     out.answers.push(StepAnswer { to: from, progress, stream, sequence, result });
 }
 
-/// A served `Next`'s outcome: its chunk in the buffer, or the stream's end.
-enum Served {
-    Chunk { last: bool },
-    Ended(StreamResult<'static>),
-}
-
 /// A `Next` FABRIC-IN marked, served at the send (ADR-0229 D4): one chunk
-/// into `chunk` when the sources are whole, else `Released`; `Stale` when a
-/// step served since ended its stream, and `None`, diagnosed, when one
-/// advanced its sequence: a duplicate read in the same drain. The chunk,
-/// and the stream's end or abort, are the observer's events.
-fn serve<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// emitted into `chunk` when the sources are whole; `Stale` when a step
+/// served since ended its stream, and `None`, diagnosed, when one advanced
+/// its sequence: a duplicate read in the same drain. Every step that makes
+/// no chunk, its sources lost or its chunk one the codec refuses, ends the
+/// stream `Released` in this step, so no consumer waits on an answer never
+/// sent. The chunk, and the stream's end or abort, are the observer's events.
+fn serve<'c, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     stream: StreamId,
     sequence: u64,
-    chunk: &mut Vec<u8>,
-) -> Option<Served> {
+    chunk: &'c mut Vec<u8>,
+) -> Option<StreamResult<'c>> {
     let generation = OwnerGeneration::named(stream.owner_generation);
     let mut producer = shared.producer.streams();
     let Some(slot) =
         producer.step(generation).filter(|slot| slot.source.request_token == stream.request_token)
     else {
-        return Some(Served::Ended(StreamResult::Stale));
+        return Some(StreamResult::Stale);
     };
     if slot.sequence() != sequence {
         producer.note_diagnosed();
@@ -532,19 +524,25 @@ fn serve<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             Some(_) | None => None,
         }
     };
+    let bytes: &'c [u8] = chunk;
+    let built = emitted.and_then(|last| {
+        let built = Chunk::new(last, bytes);
+        debug_assert!(built.is_ok(), "a step's chunk is one the codec carries");
+        built.ok()
+    });
     let mut observer = shared.observer.borrow_mut();
-    let Some(last) = emitted else {
+    let Some(built) = built else {
         end(shared, &mut producer, generation);
         observer.on_stream(shared.cell, StreamEvent::Abort { stream });
-        return Some(Served::Ended(StreamResult::Released(ReleaseCause::Capacity)));
+        return Some(StreamResult::Released(ReleaseCause::Capacity));
     };
     slot.advance();
-    observer.on_stream(shared.cell, StreamEvent::Chunk { stream, bytes: chunk.as_slice() });
-    if last {
+    observer.on_stream(shared.cell, StreamEvent::Chunk { stream, bytes });
+    if built.last() {
         end(shared, &mut producer, generation);
         observer.on_stream(shared.cell, StreamEvent::End { stream });
     }
-    Some(Served::Chunk { last })
+    Some(StreamResult::Chunk(built))
 }
 
 /// The stream's terminal step: its slot freed and its owner record ended,
