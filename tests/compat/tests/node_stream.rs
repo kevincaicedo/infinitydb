@@ -46,6 +46,8 @@ fn a_remote_json_get_to_a_paused_reader_holds_a_few_chunks_and_reads_whole() {
     write_command(&mut reader, &[b"JSON.GET", &key]);
     let mut paused_max = 0u64;
     for _ in 0..POLLS {
+        // The test's thread waits on another process's cadence (its MAINTAIN): no cell code.
+        #[allow(clippy::disallowed_methods, reason = "a test thread spacing its polls")]
         std::thread::sleep(Duration::from_millis(100));
         paused_max = paused_max.max(conn_state_bytes(&mut watcher));
     }
