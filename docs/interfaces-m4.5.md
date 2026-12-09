@@ -12,7 +12,7 @@ Status column tracks arrival.
 | Typed index-key encoding v1 (order-preserving; version bound out-of-band) | `inf-store` | implemented (M4.5-S02, ADR-0074 — `index_key`; `INDEX_KEY_ENCODING_VERSION = 1` binds in the registry + sidecar header, never in key bytes) |
 | Index registry entry `{id, generation, ns, path program bytes, key type, state}` | `inf-store` | implemented (M4.5-S03, ADR-0216 D10 — `IndexSpec`/`IndexRegistry`, per cell; `INDEXES_PER_NODE_MAX = 64`) |
 | Index catalog persistence (namespace-catalog payload **v3**; v2 byte-identical while pristine) | `inf-store` (encoding) / `inf-server` (swap) | implemented (M4.5-S03, ADR-0216 D11 — index records + never-regressing id/generation counters ride the `META` swap; `fuzz_catalog` in the same PR) |
-| Declaration lifecycle {declared → backfilling → ready → dropping} + fleet-readiness aggregation | `inf-store` / `inf-server::control` | implemented (M4.5-S03, ADR-0075 D3–D5 — explicit invalid-transition rejection; `IndexBoard` per-cell × per-slot ready generations; catalog `ready` ⟺ every cell reports the exact generation) |
+| Declaration lifecycle {declared → backfilling → ready}, retirement and reclamation + fleet-readiness aggregation | `inf-store` / `inf-server::control` | implemented (M4.5-S03, ADR-0075 D3–D5 — explicit invalid-transition rejection; `IndexBoard` per-cell × per-slot ready generations; catalog `ready` ⟺ every cell reports the exact generation) |
 | Cursor/compile binding gate `{ns, index id, generation}` | `inf-store` | implemented (M4.5-S03, ADR-0216 D13 — `IndexRegistry::validate_binding`, typed `{UnknownIndex, StaleGeneration, NotReady}`; S09/S11 consult it) |
 | At-mutation maintenance hook (a bracket around each indexed write — pre-image evaluation at its begin, each document funnel's admit of its post-image with the trees' reservation before the record changes, the diff applied from that capacity at its commit, ADR-0072 D3, ADR-0227 D5 — plus the record-death and overwrite removal sites) | `inf-store`/`inf-server` | implemented (M4.5-S04; mechanics ADR-0227 — alias-group identity, coverage by entry point and full key, bounded enumeration; attach-block custody, the keyed-hash pk ref (`KeyHasher`, ADR-0232 — `hash64(key)` before 2026-08-28), the numbered-db funnel bracket, death hook + truncate + replay arm, the funnels' admit) |
 | Backfill state machine (MAINTAIN slices, resumable watermark) | `inf-store` | implemented (M4.5-S05, ADR-0216 D7, D14–D17 — store-resident walk, volatile resume-only watermark (crash ⇒ restart), per-index jobs, slot = id-rank, MAINTAIN-edge catalog flip) |
@@ -30,19 +30,19 @@ Status column tracks arrival.
   idx_registry[_mut] / ns_has_indexes` in `inf-store`. DDL-rate only; the
   mutation path consults a cached per-namespace flag (S04 wires it) —
   never the registry.
-- **Lifecycle:** `IndexRegistry::set_catalog_state / set_cell_state /
-  rebuild` admit declared → backfilling → ready, ready → backfilling
-  (`rebuild` takes the new generation from its caller and checks that it is
-  greater under `debug_assert!` only; `set_catalog_state` admits the edge
-  without reading the generation), and declared, backfilling or ready →
-  dropping; every other edge is a typed `InvalidTransition` (ADR-0075 D3).
-  `Keyspace::idx_rebuild` bumps the generation and resets the owning store's
-  tree in one transition. Catalog state is the planning authority; per-cell
-  state is backfill progress. An accepted change replaces the `dropping`
-  edge with retirement, a durable catalog write that removes the
-  declaration, followed by per-cell reclamation of the retired
-  `{id, generation}`'s tree in maintenance slices, and admits a rebuild from
-  `backfilling` as well as from `ready` (ADR-0216 D2, D9); it is not built.
+- **Lifecycle (ADR-0216 D2, D3, D9):** `IndexRegistry::set_catalog_state /
+  set_cell_state` admit declared → backfilling → ready; no edge leaves
+  `ready` inside a generation. `rebuild` is legal from every state and
+  answers `StaleGeneration` at or below the current generation. `INF.IDX`'s
+  programs (M4.5-S10) run under the DDL ticket: a validate fan that
+  reserves, the writer's delta, an apply fan by its receipt (`idx_*_validate`
+  / `idx_*_apply` in `inf-store`, `plane/idx_ddl.rs`). `DROP` is
+  retirement, a durable catalog write that removes the declaration, then on
+  each cell the tree's detach into the cell's reclaim queue (64 slots,
+  `CapacityBusy(Index)` when full), freed by the MAINTAIN trim a budget at a
+  time and attributed to the cell until then. `REBUILD` truncates the tree in
+  place at the new generation. No path sets `dropping`, which a legacy
+  record alone carries (Restart, below).
 - **Persistence (ADR-0215 D3, ADR-0216 D2, D4):** declarations ride the
   namespace catalog (payload v3) through the control thread's `META`
   swap, and the catalog writer owns them: its `IndexBook` (at most 64
