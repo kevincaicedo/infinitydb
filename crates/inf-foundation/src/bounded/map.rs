@@ -271,8 +271,13 @@ impl<K: ExactKey, V> CappedMap<K, V> {
     /// the branch slot published with it (`n` entries hold `n − 1`
     /// branches), so a site that charges an entry what it occupies reads
     /// this without naming the slots.
-    pub const ENTRY_SLOT_BYTES: usize =
-        mem::size_of::<Slot<Leaf<K, V>, ()>>() + mem::size_of::<Slot<Branch, ()>>();
+    pub const ENTRY_SLOT_BYTES: usize = Self::LEAF_SLOT_BYTES + Self::BRANCH_SLOT_BYTES;
+
+    /// One leaf slot's bytes: a map of `n` entries builds `n` of them.
+    pub const LEAF_SLOT_BYTES: usize = mem::size_of::<Slot<Leaf<K, V>, ()>>();
+
+    /// One branch slot's bytes: a map of `n` entries builds `n − 1`.
+    pub const BRANCH_SLOT_BYTES: usize = mem::size_of::<Slot<Branch, ()>>();
 
     /// A map of `cap` on `census`, to build by steps: both stores' layouts
     /// are checked (a chunk or a directory past one backing allocation, or a

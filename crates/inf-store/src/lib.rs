@@ -135,6 +135,7 @@ pub use store::{
     Refused, ReplyCounts, SetCond, SetExpire, SetOptions, SetOutcome, StaleOrder, StallClock,
     StepWork, StoreConfig, StoreMut, StoreStats, StreamKind, StreamLimits, StreamOwner, SweepState,
     SweepStop, Ttl, TtlUpdate, TurnWork, Unheld, VersionKey, WheelNodesMax, WheelNodesMaxError,
+    reply_hold_table_slots,
 };
 pub use tiered::compact::{CompactionApplied, CompactionConfig, CompactionWork};
 pub use tiered::promote::PromotionCounters;

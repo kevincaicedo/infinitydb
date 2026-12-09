@@ -393,16 +393,30 @@ mod tests {
         let holder_chunk =
             inf_foundation::limits::chunk_slots_for(holder_bytes).expect("a holder's chunk");
         let gate = slab_bill(holders, holder_bytes, holder_chunk);
+        // The reply hold table, resident from each cell's boot at the server's stream limits:
+        // its entries, its listing's leaves and branches, its hold records and its owner
+        // records, every slot and directory written at the build (ADR-0229 D9; F13).
+        let streams = crate::limits::reply_stream_limits(CELLS).expect("the default limits");
+        let config = inf_store::StoreConfig::default();
+        let holds: u64 = inf_store::reply_hold_table_slots(&config, streams)
+            .expect("the default hold table")
+            .iter()
+            .map(|&(slots, stride)| {
+                let chunk =
+                    inf_foundation::limits::chunk_slots_for(stride).expect("a hold slot's chunk");
+                slab_bill(slots, stride, chunk)
+            })
+            .sum();
         let fixed = (RECEIVE_POOLS_BYTES
             + MESH_RINGS_BYTES
             + SQ_CQ_BYTES
             + u64::from(CELLS) * REMAINDER_BYTES_CELL
             + REMAINDER_BYTES_NODE) as f64;
-        let bill = (fixed + (u64::from(CELLS) * (tasks + gate)) as f64) / MIB;
+        let bill = (fixed + (u64::from(CELLS) * (tasks + gate + holds)) as f64) / MIB;
         let threshold = (bill * 100.0).ceil() / 100.0;
         println!(
-            "the_idle_bill_and_its_plants_follow_the_strides: tasks {tasks} B, gate {gate} B a \
-             cell, bill {bill:.3} MiB, threshold {threshold:.2}"
+            "the_idle_bill_and_its_plants_follow_the_strides: tasks {tasks} B, gate {gate} B, \
+             hold table {holds} B a cell, bill {bill:.3} MiB, threshold {threshold:.2}"
         );
         let gates = include_str!("../../../../docs/milestones/m1-gates.toml");
         let row = gates.split("[[gate]]").find(|row| row.contains("id = \"empty_idle_rss\""));

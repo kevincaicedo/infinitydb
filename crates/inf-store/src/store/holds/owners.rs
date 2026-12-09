@@ -175,6 +175,9 @@ pub(super) type OwnerId = SlotId<u32>;
 /// generation wraps with no holder of an old handle (`WrapWithProof`).
 type Owners = CappedSlab<OwnerRecord, u32, WrapWithProof>;
 
+/// One owner record's slot bytes, for the idle bill.
+pub(super) const OWNER_SLOT_BYTES: usize = Owners::SLOT_BYTES;
+
 #[derive(Debug)]
 struct OwnerRecord {
     /// A read stream joins the stale order; an own result never does.

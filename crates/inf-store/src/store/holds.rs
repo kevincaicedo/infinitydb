@@ -628,6 +628,37 @@ impl core::fmt::Debug for CellHolds {
     }
 }
 
+/// A cell's retained cap: one maximum reply of `cfg`, at least
+/// `REPLY_RETAINED_BYTES_MAX` (ADR-0229 D9).
+fn retained_cap_bytes(cfg: &StoreConfig) -> u64 {
+    let reply = u64::try_from(cfg.doc_max_reply_bytes).unwrap_or(u64::MAX);
+    REPLY_RETAINED_BYTES_MAX.max(reply)
+}
+
+/// The hold table's containers for a cell of `cfg` and the server's
+/// `limits`, each one's slots and slot stride, in its build's order: the
+/// entries, the listing's leaves and branches, the hold records and the
+/// owner records. Every slot is resident from the cell's boot, so the idle
+/// bill reads them (ADR-0229 D9; F13).
+///
+/// # Errors
+/// `CapError::Layout` as [`CellHolds`]'s build refuses the same limits.
+pub fn reply_hold_table_slots(
+    cfg: &StoreConfig,
+    limits: StreamLimits,
+) -> Result<[(u32, usize); 5], CapError> {
+    let [entries, listing, records] = reply_hold_caps(retained_cap_bytes(cfg), limits.streams_max)?;
+    let owners = crate::limits::reply_stream_owners_cap(limits.streams_max)?;
+    let listed = listing.entries_max();
+    Ok([
+        (entries.entries_max(), Entries::SLOT_BYTES),
+        (listed, Listing::LEAF_SLOT_BYTES),
+        (listed.saturating_sub(1), Listing::BRANCH_SLOT_BYTES),
+        (records.entries_max(), HoldRecords::SLOT_BYTES),
+        (owners.entries_max(), owners::OWNER_SLOT_BYTES),
+    ])
+}
+
 /// The table a handle names: an entry's, a hold record's or an owner
 /// record's handle is built only by the table, so it exists only where the
 /// table does.
@@ -651,8 +682,7 @@ impl CellHolds {
         streams: Option<StreamLimits>,
         census: &Rc<CapCensus>,
     ) -> Result<CellHolds, CapError> {
-        let reply = u64::try_from(cfg.doc_max_reply_bytes).unwrap_or(u64::MAX);
-        let retained_cap_bytes = REPLY_RETAINED_BYTES_MAX.max(reply);
+        let retained_cap_bytes = retained_cap_bytes(cfg);
         let table = match streams {
             Some(limits) => Some(HoldTable::new(retained_cap_bytes, limits, census)?),
             None => None,
