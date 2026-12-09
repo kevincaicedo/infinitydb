@@ -35,7 +35,8 @@ pub(super) fn handle_fabric_op<O: PlaneObserver + 'static, F: SegmentFs + Clone 
         | Op::Apply { .. }
         | Op::ApplyNs { .. }
         | Op::Reply { .. }
-        | Op::AdoptConn { .. }) => {
+        | Op::AdoptConn { .. }
+        | Op::IdxLeg { .. }) => {
             handle_fabric_leaf(shared, now, from, leaf, scratch, staged, orphans)
         }
     }
@@ -60,7 +61,8 @@ fn drop_nested_batch<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             | Op::Apply { .. }
             | Op::ApplyNs { .. }
             | Op::Reply { .. }
-            | Op::AdoptConn { .. } => dropped += 1,
+            | Op::AdoptConn { .. }
+            | Op::IdxLeg { .. } => dropped += 1,
         }
     }
     shared.nested_batch_ops_dropped.set(shared.nested_batch_ops_dropped.get() + dropped);
@@ -210,6 +212,10 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         // The M0 plane speaks Apply; a typed Write from a future peer gets
         // a typed refusal rather than silence.
         Op::Write { token, .. } => staged.push((from, token, StagedReply::Refused)),
+        // A leg of an index DDL program (DRR M4.5-S10-ddl §1).
+        Op::IdxLeg { token, leg } => {
+            super::idx_ddl::handle_leg(shared, from, token, leg, scratch, staged);
+        }
         Op::AdoptConn { token, fd } => {
             // ADR-0128: a peer's accepted socket becomes this cell's once
             // the drain ends (admission needs the loop context); the ack
@@ -546,7 +552,8 @@ pub(super) fn stage_or_handle<O: PlaneObserver + 'static, F: SegmentFs + Clone +
         | Op::Apply { .. }
         | Op::ApplyNs { .. }
         | Op::Reply { .. }
-        | Op::AdoptConn { .. }) => stage_or_handle_leaf(
+        | Op::AdoptConn { .. }
+        | Op::IdxLeg { .. }) => stage_or_handle_leaf(
             shared,
             now,
             from,
@@ -603,7 +610,8 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
         | Op::Apply { .. }
         | Op::ApplyNs { .. }
         | Op::Reply { .. }
-        | Op::AdoptConn { .. }) => {
+        | Op::AdoptConn { .. }
+        | Op::IdxLeg { .. }) => {
             flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
             handle_fabric_leaf(shared, now, from, other, scratch, staged, orphans);
         }

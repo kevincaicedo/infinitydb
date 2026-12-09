@@ -459,9 +459,39 @@ fn load_raw(name: &[u8]) -> [u64; 2] {
     ]
 }
 
-/// The table. Empty until `INF.IDX` and `INF.QL` enter with their handlers.
+/// One `INF.IDX` form, run on the connection's cell, the program's origin
+/// (DRR M4.5-S10-ddl §7): no flags, whatever the connection's namespace,
+/// and not in RESP2's subscriber mode.
+const fn idx_form(sub: SubId, arity: i8) -> Form {
+    Form {
+        sub,
+        arity,
+        flags: CmdFlags::NONE,
+        unavailable: WhenUnavailable::Allowed,
+        subscriber: InSubscriberMode::Refused,
+        fan: Fan::Local,
+    }
+}
+
+/// `INF.IDX`'s forms (ADR-0143 A2.1; DRR M4.5-S10-ddl §7): `CREATE <name>
+/// ON <ns> PATH <path> TYPE <type>` and `LIST`. `DROP` and `REBUILD` enter
+/// with their handlers.
+const IDX_SUBS: [SubRow; 2] = [
+    SubRow { name: "CREATE", form: idx_form(SubId::IdxCreate, 9) },
+    SubRow { name: "LIST", form: idx_form(SubId::IdxList, 2) },
+];
+
+/// `INF.IDX`: index declaration and catalog, a row of sub-rows alone.
+const INF_IDX: CommandRow = CommandRow {
+    id: TableId::InfIdx,
+    name: "INF.IDX",
+    row_flags: CmdFlags::NONE,
+    forms: Forms::Subs { subs: &IDX_SUBS },
+};
+
+/// The table. `INF.QL` enters with its handler.
 #[cfg(any(not(feature = "bench-fixture"), inf_canary_bench_fixture_dropped))]
-static ROWS: [CommandRow; 0] = [];
+static ROWS: [CommandRow; 1] = [INF_IDX];
 
 /// The table of a bench build (`bench-fixture`, never a shipping one): one
 /// inert row a bench's liveness leg sends, so that leg reaches the table lane
@@ -472,19 +502,22 @@ static ROWS: [CommandRow; 0] = [];
 /// share a `SubId`), so the fixture lives until a real row can stand in.
 /// Canary: `inf_canary_bench_fixture_dropped` builds the bench table empty.
 #[cfg(all(feature = "bench-fixture", not(inf_canary_bench_fixture_dropped)))]
-static ROWS: [CommandRow; 1] = [CommandRow {
-    id: TableId::InfQl,
-    name: "BENCH_FIXTURE",
-    row_flags: CmdFlags::NONE,
-    forms: Forms::Plain(Form {
-        sub: SubId::Ql,
-        arity: -1,
-        flags: CmdFlags::NONE,
-        unavailable: WhenUnavailable::Allowed,
-        subscriber: InSubscriberMode::Allowed,
-        fan: Fan::Local,
-    }),
-}];
+static ROWS: [CommandRow; 2] = [
+    INF_IDX,
+    CommandRow {
+        id: TableId::InfQl,
+        name: "BENCH_FIXTURE",
+        row_flags: CmdFlags::NONE,
+        forms: Forms::Plain(Form {
+            sub: SubId::Ql,
+            arity: -1,
+            flags: CmdFlags::NONE,
+            unavailable: WhenUnavailable::Allowed,
+            subscriber: InSubscriberMode::Allowed,
+            fan: Fan::Local,
+        }),
+    },
+];
 
 /// Buckets of the table's index: raised, like the legacy table's, when a
 /// new name collides.

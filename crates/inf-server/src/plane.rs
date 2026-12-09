@@ -81,6 +81,7 @@ mod credit;
 mod dispatch;
 mod fabric;
 mod guards;
+mod idx_ddl;
 mod ns_ddl;
 mod publish;
 mod pumps;
@@ -700,6 +701,10 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     control: RefCell<Option<Arc<ControlHandle>>>,
     /// DDL pumps parked on catalog persistence (ADR-0015 D3).
     ddl_waiters: WaitList<u8>,
+    /// What this cell's validate leg of the index DDL program under the
+    /// ticket reserved, until its apply or release leg (DRR M4.5-S10-ddl
+    /// §1): one program holds the ticket, so one slot.
+    idx_reserved: RefCell<Option<inf_store::IdxCreateReserved>>,
     /// `INF.CKPT WAIT` pumps parked on checkpoint-board publications
     /// (M2-S20 — the persist-epoch waitlist class).
     ckpt_waiters: WaitList<u8>,
@@ -1360,6 +1365,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 mark_rearms: RefCell::new(Vec::new()),
                 control: RefCell::new(None),
                 ddl_waiters,
+                idx_reserved: RefCell::new(None),
                 ckpt_waiters,
                 ddl_epoch_seen: Cell::new(0),
                 ddl_gen_seen: Cell::new(0),

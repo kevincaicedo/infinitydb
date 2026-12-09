@@ -75,6 +75,14 @@ const OP_APPLY_NS: u8 = 6;
 /// An accepted socket handed to another cell of the same process
 /// (ADR-0128, lane L11 N19): the additive opcode reserved by ADR-0009 §4.
 const OP_ADOPT_CONN: u8 = 7;
+/// A leg of an index DDL program (DRR M4.5-S10-ddl §1, §7): the additive
+/// opcode reserved by ADR-0009 §4.
+const OP_IDX_LEG: u8 = 8;
+
+const IDX_LEG_VALIDATE_CREATE: u8 = 1;
+const IDX_LEG_APPLY: u8 = 2;
+const IDX_LEG_RELEASE: u8 = 3;
+const IDX_LEG_LIST: u8 = 4;
 
 /// Smallest namespace id an [`Op::ApplyNs`] may carry: ids `0..16` are the
 /// default namespaces (`db0..db15`) and ride [`Op::Apply`]'s packed `cmd`
@@ -330,6 +338,36 @@ pub enum Op<'a> {
     /// credit purposes; never nested in a `Batch` (a control op, one
     /// canonical shape).
     AdoptConn { token: FabricToken, fd: u32 },
+    /// A leg of an index DDL program to one peer (DRR M4.5-S10-ddl §1):
+    /// answered by `Reply` (`Ok`, or the peer's refusal or rows as bytes).
+    /// A data op for credit purposes; never nested in a `Batch`.
+    IdxLeg { token: FabricToken, leg: IdxLeg<'a> },
+}
+
+/// The legs of an index DDL program (DRR M4.5-S10-ddl §1, §7): the
+/// validate leg that checks and reserves, the apply leg that takes the
+/// reservation by the delta's receipt, the release leg that returns it, and
+/// `LIST`'s fold leg. The peer reads the fields; the codec checks their
+/// framing alone.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum IdxLeg<'a> {
+    /// A `CREATE`'s validate leg: the declaration the peer checks and
+    /// reserves the room for. `key_type` is the catalog's byte.
+    ValidateCreate {
+        id: u32,
+        generation: u64,
+        ns: u32,
+        key_type: u8,
+        name: &'a [u8],
+        program: &'a [u8],
+    },
+    /// The apply leg of the delta the writer accepted for `(id,
+    /// generation)` at `epoch`: the peer mints its receipt from it.
+    Apply { id: u32, generation: u64, epoch: u64 },
+    /// The release leg: the peer returns what its validate leg reserved.
+    Release,
+    /// `LIST`'s leg: the peer answers its rows.
+    List,
 }
 
 impl Op<'_> {
@@ -342,7 +380,8 @@ impl Op<'_> {
             | Op::ApplyNs { .. }
             | Op::Batch { .. }
             | Op::Reply { .. }
-            | Op::AdoptConn { .. } => 0,
+            | Op::AdoptConn { .. }
+            | Op::IdxLeg { .. } => 0,
         }
     }
 
@@ -355,6 +394,7 @@ impl Op<'_> {
             Op::Batch { .. } => OP_BATCH,
             Op::Reply { .. } => OP_REPLY,
             Op::AdoptConn { .. } => OP_ADOPT_CONN,
+            Op::IdxLeg { .. } => OP_IDX_LEG,
         }
     }
 }
@@ -396,6 +436,8 @@ pub enum CodecError {
     ReplyInBatch,
     /// `AdoptConn` nested inside `Batch` (ADR-0128: one canonical shape).
     AdoptConnInBatch,
+    /// `IdxLeg` nested inside `Batch` (one canonical shape).
+    IdxLegInBatch,
 }
 
 impl fmt::Display for CodecError {
@@ -419,6 +461,7 @@ impl fmt::Display for CodecError {
             CodecError::NestedBatch => write!(f, "batch nested inside batch"),
             CodecError::ReplyInBatch => write!(f, "reply nested inside batch"),
             CodecError::AdoptConnInBatch => write!(f, "adopt-conn nested inside batch"),
+            CodecError::IdxLegInBatch => write!(f, "index leg nested inside batch"),
         }
     }
 }
@@ -443,6 +486,7 @@ pub fn encode(op: &Op<'_>, out: &mut Vec<u8>) {
                 Op::Batch { .. } => panic!("Batch must not nest Batch (codec v0)"),
                 Op::Reply { .. } => panic!("Batch must not nest Reply (codec v0)"),
                 Op::AdoptConn { .. } => panic!("Batch must not nest AdoptConn (ADR-0128)"),
+                Op::IdxLeg { .. } => panic!("Batch must not nest IdxLeg"),
                 Op::Read { .. } | Op::Write { .. } | Op::Apply { .. } | Op::ApplyNs { .. } => {}
             }
         }
@@ -490,6 +534,17 @@ fn leaf_payload_len(op: &Op<'_>) -> usize {
         Op::Batch { .. } => 0,
         Op::Reply { outcome, .. } => 8usize.saturating_add(outcome_len(outcome)),
         Op::AdoptConn { .. } => 8 + 4,
+        Op::IdxLeg { leg, .. } => (8usize + 1).saturating_add(idx_leg_len(leg)),
+    }
+}
+
+fn idx_leg_len(leg: &IdxLeg<'_>) -> usize {
+    match leg {
+        IdxLeg::ValidateCreate { name, program, .. } => {
+            (4usize + 8 + 4 + 1).saturating_add(bytes_len(name)).saturating_add(bytes_len(program))
+        }
+        IdxLeg::Apply { .. } => 4 + 8 + 8,
+        IdxLeg::Release | IdxLeg::List => 0,
     }
 }
 
@@ -601,6 +656,32 @@ fn encode_leaf_payload(op: &Op<'_>, out: &mut Vec<u8>) {
             out.extend_from_slice(&token.0.to_le_bytes());
             out.extend_from_slice(&fd.to_le_bytes());
         }
+        Op::IdxLeg { token, leg } => {
+            out.extend_from_slice(&token.0.to_le_bytes());
+            encode_idx_leg(leg, out);
+        }
+    }
+}
+
+fn encode_idx_leg(leg: &IdxLeg<'_>, out: &mut Vec<u8>) {
+    match *leg {
+        IdxLeg::ValidateCreate { id, generation, ns, key_type, name, program } => {
+            out.push(IDX_LEG_VALIDATE_CREATE);
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&generation.to_le_bytes());
+            out.extend_from_slice(&ns.to_le_bytes());
+            out.push(key_type);
+            encode_bytes(name, out);
+            encode_bytes(program, out);
+        }
+        IdxLeg::Apply { id, generation, epoch } => {
+            out.push(IDX_LEG_APPLY);
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&generation.to_le_bytes());
+            out.extend_from_slice(&epoch.to_le_bytes());
+        }
+        IdxLeg::Release => out.push(IDX_LEG_RELEASE),
+        IdxLeg::List => out.push(IDX_LEG_LIST),
     }
 }
 
@@ -696,6 +777,9 @@ fn decode_frame(buf: &[u8]) -> Result<(Op<'_>, usize), CodecError> {
         }
         if matches!(nested_op, Op::AdoptConn { .. }) {
             return Err(CodecError::AdoptConnInBatch);
+        }
+        if matches!(nested_op, Op::IdxLeg { .. }) {
+            return Err(CodecError::IdxLegInBatch);
         }
         reader.buf = &reader.buf[inner.end..];
         ops.push(nested_op);
@@ -793,6 +877,28 @@ fn decode_leaf(header: FrameHeader<'_>) -> Result<Op<'_>, CodecError> {
             let token = reader.token()?;
             let fd = reader.u32_le()?;
             Op::AdoptConn { token, fd }
+        }
+        OP_IDX_LEG => {
+            let token = reader.token()?;
+            let leg = match reader.u8()? {
+                IDX_LEG_VALIDATE_CREATE => IdxLeg::ValidateCreate {
+                    id: reader.u32_le()?,
+                    generation: reader.u64_le()?,
+                    ns: reader.u32_le()?,
+                    key_type: reader.u8()?,
+                    name: reader.bytes()?,
+                    program: reader.bytes()?,
+                },
+                IDX_LEG_APPLY => IdxLeg::Apply {
+                    id: reader.u32_le()?,
+                    generation: reader.u64_le()?,
+                    epoch: reader.u64_le()?,
+                },
+                IDX_LEG_RELEASE => IdxLeg::Release,
+                IDX_LEG_LIST => IdxLeg::List,
+                other => return Err(CodecError::InvalidTag(other)),
+            };
+            Op::IdxLeg { token, leg }
         }
         other => return Err(CodecError::UnknownOp(other)),
     };
@@ -1114,8 +1220,8 @@ mod tests {
         let mut bad_op = good.clone();
         bad_op[1] = 0;
         assert_eq!(decode(&bad_op), Err(CodecError::UnknownOp(0)));
-        bad_op[1] = 8; // 6 is OP_APPLY_NS (M2-S08), 7 OP_ADOPT_CONN (ADR-0128)
-        assert_eq!(decode(&bad_op), Err(CodecError::UnknownOp(8)));
+        bad_op[1] = 9; // 6 OP_APPLY_NS (M2-S08), 7 OP_ADOPT_CONN (ADR-0128), 8 OP_IDX_LEG
+        assert_eq!(decode(&bad_op), Err(CodecError::UnknownOp(9)));
 
         // Bit 0 is the Apply-only program mark (ADR-0115); on a Read it is
         // not applicable, and every higher bit stays reserved.
@@ -1429,6 +1535,42 @@ mod tests {
         let mut flagged = out.clone();
         flagged[2] = FLAG_PROGRAM as u8;
         assert_eq!(decode(&flagged), Err(CodecError::FlagNotApplicable(OP_ADOPT_CONN)));
+    }
+
+    /// DRR M4.5-S10-ddl §7: each index leg round-trips, an unknown leg tag
+    /// is refused, and the op never rides a batch or carries the mark.
+    #[test]
+    fn idx_legs_round_trip_and_are_refused_in_a_batch() {
+        let legs = [
+            IdxLeg::ValidateCreate {
+                id: 7,
+                generation: u64::MAX - 1,
+                ns: 16,
+                key_type: 3,
+                name: b"by_price",
+                program: &[1, 2, 3],
+            },
+            IdxLeg::Apply { id: 1, generation: 2, epoch: 3 },
+            IdxLeg::Release,
+            IdxLeg::List,
+        ];
+        for leg in legs {
+            round_trip(&Op::IdxLeg { token: token(3, 9), leg });
+        }
+        let mut out = Vec::new();
+        encode(&Op::IdxLeg { token: token(0, 1), leg: IdxLeg::List }, &mut out);
+        assert_eq!((out[1], out.len()), (OP_IDX_LEG, HEADER_LEN + 8 + 1), "token + tag");
+        let mut bad = out.clone();
+        bad[HEADER_LEN + 8] = 9;
+        assert_eq!(decode(&bad), Err(CodecError::InvalidTag(9)));
+        let mut spliced = vec![CODEC_VERSION, OP_BATCH, 0, 0, 0, 0, 0, 0, 1];
+        spliced.extend_from_slice(&out);
+        let len = (spliced.len() - HEADER_LEN) as u32;
+        spliced[4..8].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(decode(&spliced), Err(CodecError::IdxLegInBatch));
+        let mut flagged = out.clone();
+        flagged[2] = FLAG_PROGRAM as u8;
+        assert_eq!(decode(&flagged), Err(CodecError::FlagNotApplicable(OP_IDX_LEG)));
     }
 
     #[test]

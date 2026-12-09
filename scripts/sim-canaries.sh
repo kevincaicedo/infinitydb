@@ -1533,6 +1533,9 @@ ordered_rows=(
   # any tree at the hint's mutation count.
   "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_across_each_site_that_empties_a_tree the first past the resume"
   "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_in_a_tree_that_did_not_issue_it the first pair past the resume pair"
+  # DRR M4.5-S10-ddl K8: `INF.IDX LIST` is a node fold. The fold answers
+  # from its own cell alone, so a peer's declaration is missing from it.
+  "inf_canary_ddl_list_one_cell crate-test infinityd test:index_ddl create_reaches_ready_on_every_cell_and_list_folds_them every cell holds the declaration"
   # The DDL wait list holds its one key from its build, as the checkpoint list does. Planted,
   # the build holds a second key, and the plane's assembly refuses it.
   "inf_canary_ddl_waiter_key_extra m0-smoke ddl-waiter-keys-full-at-assembly"

@@ -13,12 +13,12 @@
 use std::rc::Rc;
 
 use inf_log::fs::SegmentFs;
-use inf_wire::{CommandRow, Fan, OpenReply, OwnedReply, RespWriter, SubId};
+use inf_wire::{CommandRow, Fan, OpenReply, OwnedReply, Protocol, RespWriter, SubId};
 
 use super::guards::{
-    Admission, ConnState, ExecGuards, ExecPass, GuardOutcome, NodeFacts, OwnerNs, Routed, admit,
+    Admission, ConnState, ExecGuards, ExecPass, GuardOutcome, NodeFacts, OwnerNs, admit,
 };
-use super::{ConnKey, PlaneObserver, Shared};
+use super::{ConnKey, GateUnits, PlaneObserver, Shared};
 
 #[cfg(test)]
 #[path = "table_lane_tests.rs"]
@@ -26,8 +26,9 @@ mod table_lane_tests;
 
 /// One table command of a connection's queue, answered in full: the reply
 /// to stage in its pipeline position, or `None` when the connection is gone.
-pub(super) fn dispatch_table<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+pub(super) async fn dispatch_table<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
     key: ConnKey,
     row: &'static CommandRow,
     argv: &[&[u8]],
@@ -44,8 +45,21 @@ pub(super) fn dispatch_table<O: PlaneObserver + 'static, F: SegmentFs + Clone + 
         }
         Admission::Routed(routed) => {
             note_resolved(shared);
-            let mut w = RespWriter::new(reply.reply(), proto);
-            route(shared, routed, conn.ns, &mut w);
+            let checked = match routed.fan() {
+                Fan::Local => {
+                    let owner = OwnerNs::at(&shared.store.borrow(), conn.ns);
+                    ExecGuards::check(routed.resolved(), &owner)
+                }
+            };
+            match checked {
+                GuardOutcome::Run(pass) => {
+                    shared.recycle_reply_buf(reply.finish().into_bytes());
+                    return Some(run(shared, units, pass, proto, argv).await);
+                }
+                GuardOutcome::Refuse(refusal) => {
+                    refusal.write(&mut RespWriter::new(reply.reply(), proto));
+                }
+            }
         }
     }
     Some(reply.finish())
@@ -58,42 +72,34 @@ fn note_resolved<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     resolved.set(resolved.get() + 1);
 }
 
-/// The form's placement. A table command's owners receive it as a typed op
-/// and run their own half; a `Local` form runs on the connection's cell.
-fn route<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-    shared: &Shared<O, F>,
-    routed: Routed,
-    ns: crate::exec::ConnNamespace,
-    w: &mut RespWriter<'_>,
-) {
-    match routed.fan() {
-        Fan::Local => {
-            let owner = OwnerNs::at(&shared.store.borrow(), ns);
-            match ExecGuards::check(routed.resolved(), &owner) {
-                GuardOutcome::Run(pass) => run(shared, pass, w),
-                GuardOutcome::Refuse(refusal) => refusal.write(w),
-            }
-        }
-    }
-}
-
-/// The handlers, one arm a form (ADR-0143 D4, A2.3).
-fn run<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-    shared: &Shared<O, F>,
+/// The handlers, one arm a form (ADR-0143 D4, A2.3). A table command's
+/// owners receive it as a typed op and run their own half; a `Local` form
+/// runs on the connection's cell, the origin of an `INF.IDX` program.
+async fn run<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
     pass: ExecPass,
-    w: &mut RespWriter<'_>,
-) {
+    proto: Protocol,
+    argv: &[&[u8]],
+) -> OwnedReply {
     let run = &shared.node.table_handlers_run_cell;
     run.set(run.get() + 1);
     match pass.sub() {
+        SubId::IdxCreate => super::idx_ddl::create(shared, units, proto, argv).await,
+        SubId::IdxList => super::idx_ddl::list(shared, units, proto).await,
         // Not served here: no shipped row names these forms until their
         // handlers take the arms with the rows (ADR-0143 A1.1 step 4).
-        SubId::IdxCreate | SubId::IdxDrop | SubId::IdxList | SubId::IdxRebuild | SubId::Ql => {
-            not_served(&pass, w)
-        }
+        SubId::IdxDrop | SubId::IdxRebuild | SubId::Ql => not_served(shared, &pass, proto),
     }
 }
 
-fn not_served(pass: &ExecPass, w: &mut RespWriter<'_>) {
-    w.error(&format!("ERR '{}' is not served by this build", pass.resolved().name()));
+fn not_served<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    pass: &ExecPass,
+    proto: Protocol,
+) -> OwnedReply {
+    let text = format!("ERR '{}' is not served by this build", pass.resolved().name());
+    let mut reply = OpenReply::new(shared.take_reply_buf());
+    RespWriter::new(reply.reply(), proto).error(&text);
+    reply.finish()
 }

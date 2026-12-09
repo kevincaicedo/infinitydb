@@ -27,7 +27,7 @@ mod msg;
 mod ring;
 
 pub use codec::{
-    ApplyArgs, CODEC_VERSION, CodecError, ErrCode, MAX_APPLY_ARGS, MAX_BATCH_OPS,
+    ApplyArgs, CODEC_VERSION, CodecError, ErrCode, IdxLeg, MAX_APPLY_ARGS, MAX_BATCH_OPS,
     MAX_INLINE_APPLY_ARGS, Op, Outcome, WriteFlags, decode, encode, encoded_len,
 };
 #[cfg(not(loom))]

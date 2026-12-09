@@ -360,7 +360,8 @@ impl CellFabric {
             | Op::Write { .. }
             | Op::Apply { .. }
             | Op::ApplyNs { .. }
-            | Op::AdoptConn { .. } => 1,
+            | Op::AdoptConn { .. }
+            | Op::IdxLeg { .. } => 1,
         }
     }
 
