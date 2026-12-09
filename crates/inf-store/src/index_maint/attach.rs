@@ -703,8 +703,9 @@ impl AttachTable {
         let struck = matches!(self.states.kept(at), Kept::Struck(_));
         // The plant: the park leaves *kept*, so the parked copy's holders
         // refuse what it can no longer measure (ADR-0227 D18).
-        if !(cfg!(inf_canary_mark_counts_strike) && struck) && !cfg!(inf_canary_ddl_fan_keeps_kept)
-        {
+        let keeps =
+            cfg!(inf_canary_ddl_fan_keeps_kept) || (cfg!(inf_canary_mark_counts_strike) && struck);
+        if !keeps {
             self.states.set_kept(at, Kept::No);
         }
         self.states.set_state(at, AttachState::Parked(by));
