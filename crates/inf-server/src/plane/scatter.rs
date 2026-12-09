@@ -2,6 +2,7 @@
 //! `KEYS`, `SCAN`, `RANDOMKEY`, `MSETNX`, the cross-cell `MOVE` (ADR-0110)
 //! — and the typed reply parsers the folds and `exec` share.
 
+use super::stream_consumer::{EntryTaken, give_back_entry};
 use super::*;
 
 // ---- fabric-program helpers (M1-S02) -------------------------------------------
@@ -46,7 +47,9 @@ impl CountedFold {
             // A typed error reply from a leg (a tiered `DBSIZE` drain
             // that could not read a twin, ADR-0093 A3).
             OwnedOutcome::Reply(reply) if reply.is_error() => reply,
-            OwnedOutcome::Err(_) => owned_error(Vec::new(), proto, CROSS_CELL_EXECUTION_FAILED),
+            OwnedOutcome::Err(_) | OwnedOutcome::Stream { .. } => {
+                owned_error(Vec::new(), proto, CROSS_CELL_EXECUTION_FAILED)
+            }
             other @ (OwnedOutcome::Ok
             | OwnedOutcome::Reply(_)
             | OwnedOutcome::Nil
@@ -58,7 +61,9 @@ impl CountedFold {
                         OwnedOutcome::Nil => "nil",
                         OwnedOutcome::Bool(_) => "a boolean",
                         OwnedOutcome::Reply(_) => "a non-error reply",
-                        OwnedOutcome::Int(_) | OwnedOutcome::Err(_) => {
+                        OwnedOutcome::Int(_)
+                        | OwnedOutcome::Err(_)
+                        | OwnedOutcome::Stream { .. } => {
                             unreachable!("the outer match took Int and Err")
                         }
                     }
@@ -356,6 +361,33 @@ pub(super) async fn send_whole<'u, O: PlaneObserver + 'static, F: SegmentFs + Cl
     }
 }
 
+/// A `STREAMED` row's single-owner send in a numbered database, with the
+/// connection's stream entry it took before the send (ADR-0229 D5): a send
+/// refused gives the entry back.
+#[allow(clippy::too_many_arguments, reason = "the send funnel's one context")]
+pub(super) async fn send_streamed<
+    'u,
+    O: PlaneObserver + 'static,
+    F: SegmentFs + Clone + 'static,
+>(
+    shared: &'u Rc<Shared<O, F>>,
+    units: &'u GateUnits,
+    key: ConnKey,
+    owner: CellId,
+    proto: Protocol,
+    db: u16,
+    argv: &[&[u8]],
+    entry: EntryTaken,
+) -> PendingReply<'u> {
+    match scatter_send(shared, units, owner, proto, db, ScatterScope::Db, argv).await {
+        Ok(waiter) => PendingReply::Streamed { waiter, proto, to: owner, entry },
+        Err(refused) => {
+            give_back_entry(shared, key, Some(entry));
+            PendingReply::Done(refused.into_reply(shared, proto))
+        }
+    }
+}
+
 /// One scope-aware program step on `cell` (the [`run_on`] shape).
 #[allow(clippy::too_many_arguments)] // internal dispatch funnel
 async fn scatter_run_on<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -407,7 +439,11 @@ async fn count_on<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                 shared.recycle_reply_buf(reply.into_bytes());
                 Err(error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED))
             }
-            OwnedOutcome::Ok | OwnedOutcome::Nil | OwnedOutcome::Bool(_) | OwnedOutcome::Err(_) => {
+            OwnedOutcome::Ok
+            | OwnedOutcome::Nil
+            | OwnedOutcome::Bool(_)
+            | OwnedOutcome::Err(_)
+            | OwnedOutcome::Stream { .. } => {
                 Err(error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED))
             }
         },
@@ -711,7 +747,8 @@ pub(super) async fn program_keys<O: PlaneObserver + 'static, F: SegmentFs + Clon
             | OwnedOutcome::Int(_)
             | OwnedOutcome::Nil
             | OwnedOutcome::Bool(_)
-            | OwnedOutcome::Err(_) => {
+            | OwnedOutcome::Err(_)
+            | OwnedOutcome::Stream { .. } => {
                 return error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED);
             }
         }

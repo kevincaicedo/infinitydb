@@ -8,7 +8,8 @@ use core::convert::Infallible;
 
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, JsonGather, json_gather};
-use super::scatter::send_whole;
+use super::scatter::{send_streamed, send_whole};
+use super::stream_consumer::{EntryTaken, StreamFront, give_back_entry, stream_front, take_entry};
 use super::*;
 
 /// A reply slot awaiting its in-order turn on the wire. Each remote leg it
@@ -19,6 +20,10 @@ pub(super) enum PendingReply<'u> {
     /// One remote `Apply` in flight; the owner's raw RESP reply parks in
     /// the gate if it lands before its turn.
     Remote { waiter: GateWait<'u, OwnedOutcome>, proto: Protocol },
+    /// A `STREAMED` row's remote op, which took its connection's stream
+    /// entry before its send (ADR-0229 D5): its first outcome may be a
+    /// stream its owner `to` holds, pulled at the connection's head.
+    Streamed { waiter: GateWait<'u, OwnedOutcome>, proto: Protocol, to: CellId, entry: EntryTaken },
     /// A tagged remote `PUBLISH` (ADR-0101 D4): the count reply, then the
     /// publisher's own frames stashed under `seq` by the tagged fan leg
     /// — Redis's reply-then-push order across a remote owner.
@@ -385,7 +390,9 @@ impl LegWindow for AllOkLegs<'_> {
                 shared.recycle_reply_buf(reply.into_bytes());
                 None
             }
-            refused @ OwnedOutcome::Err(_) => Some(render_outcome(shared, refused, self.proto)),
+            refused @ (OwnedOutcome::Err(_) | OwnedOutcome::Stream { .. }) => {
+                Some(render_outcome(shared, refused, self.proto))
+            }
             OwnedOutcome::Ok | OwnedOutcome::Int(_) | OwnedOutcome::Nil | OwnedOutcome::Bool(_) => {
                 None
             }
@@ -470,7 +477,8 @@ impl LegWindow for GatherLegs<'_> {
                 | OwnedOutcome::Int(_)
                 | OwnedOutcome::Nil
                 | OwnedOutcome::Bool(_)
-                | OwnedOutcome::Err(_) => None,
+                | OwnedOutcome::Err(_)
+                | OwnedOutcome::Stream { .. } => None,
             };
             *part = GatherPart::Settled(element);
             return Ok(true);
@@ -651,6 +659,20 @@ fn note_barrier_hold(node: &NodeInfo, held: &OwnedCmd) {
     }
 }
 
+/// A remote op's reply slot: a `STREAMED` op with its entry, any other
+/// awaiting its owner's reply.
+fn remote_reply<'u>(
+    waiter: GateWait<'u, OwnedOutcome>,
+    proto: Protocol,
+    to: CellId,
+    entry: Option<EntryTaken>,
+) -> PendingReply<'u> {
+    match entry {
+        Some(entry) => PendingReply::Streamed { waiter, proto, to, entry },
+        None => PendingReply::Remote { waiter, proto },
+    }
+}
+
 /// Outcome of the de-async dispatch fast path (ADR-0030 D4).
 enum FastDispatch {
     /// Handled synchronously; `pending` updated.
@@ -784,7 +806,10 @@ fn dispatch_one_fast<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
             if split || two_owner {
                 return FastDispatch::Fallback;
             }
-            // Single-owner remote command: the hot arm.
+            // Single-owner remote command: the hot arm. A `STREAMED` row
+            // takes its connection's stream entry before its send.
+            let entry =
+                if m.flags.contains(CmdFlags::STREAMED) { take_entry(shared, key) } else { None };
             return match try_send_apply(
                 shared,
                 units,
@@ -795,14 +820,18 @@ fn dispatch_one_fast<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
                 argv,
             ) {
                 SendNow::Sent(waiter) => {
-                    pending.push_back(PendingReply::Remote { waiter, proto });
+                    pending.push_back(remote_reply(waiter, proto, first_owner, entry));
                     FastDispatch::Handled
                 }
                 SendNow::Refused(refusal) => {
+                    give_back_entry(shared, key, entry);
                     pending.push_back(PendingReply::Done(refusal));
                     FastDispatch::Handled
                 }
-                SendNow::NoCredit => FastDispatch::Fallback,
+                SendNow::NoCredit => {
+                    give_back_entry(shared, key, entry);
+                    FastDispatch::Fallback
+                }
             };
         }
     }
@@ -869,9 +898,14 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     // one before it, so one slot keeps the task's stride.
     let mut kept: Option<HeldCmd> = None;
     let mut barrier = false;
+    // The connection's stream entry is out: a `STREAMED` op holds it from
+    // its send to its stream's end, and the window dispatches nothing more
+    // meanwhile (ADR-0229 D5, one entry a connection). The pump alone takes
+    // and gives it back, so this mirrors the entry exactly.
+    let mut entry_out = false;
     loop {
         // ---- dispatch: fill the window in pipeline order.
-        while pending.len() < PENDING_REPLIES_MAX && units.free() > 0 {
+        while pending.len() < PENDING_REPLIES_MAX && units.free() > 0 && !entry_out {
             let fresh = !barrier;
             let cmd = match kept.take() {
                 Some(cmd) if barrier => {
@@ -922,6 +956,12 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             if !handled && !dispatch_one(&shared, units, key, &cmd, &mut pending).await {
                 return None; // the slot is vacant
             }
+            entry_out = matches!(pending.back(), Some(PendingReply::Streamed { .. }));
+            debug_assert_eq!(
+                Some(entry_out),
+                shared.with_conn(key, |conn| conn.streams.out()),
+                "the window's mirror is the entry's state",
+            );
             // Executed, or its last op staged: its bytes leave the queue's
             // account (ADR-0212 D7) at the next pop, before any await, and a
             // receive at both low waters re-arms. Its flat buffer then
@@ -941,7 +981,20 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         };
         // A closing or draining slot drops the reply and the pump goes on;
         // only a vacant slot ends it.
-        let reply = settle_reply(&shared, key, front).await;
+        let reply = if let PendingReply::Streamed { waiter, proto, to, entry } = front {
+            entry_out = false;
+            match stream_front(&shared, key, waiter, proto, to, entry).await {
+                StreamFront::Reply(reply) => reply,
+                StreamFront::Done => continue,
+                StreamFront::Close => {
+                    close_after_reply(&shared, key);
+                    continue;
+                }
+                StreamFront::Vacant => return None,
+            }
+        } else {
+            settle_reply(&shared, key, front).await
+        };
         let emitted = shared.with_conn(key, |conn| conn.emit(&reply)).unwrap_or(Emitted::Vacant);
         shared.recycle_reply_buf(reply.into_bytes());
         match emitted {
@@ -962,6 +1015,13 @@ pub(super) async fn settle_reply<O: PlaneObserver + 'static, F: SegmentFs + Clon
     match front {
         PendingReply::Done(reply) => reply,
         PendingReply::Remote { waiter, proto } => render_outcome(shared, waiter.await, proto),
+        // The pump settles a streamed op at its head itself, with its entry;
+        // one settled here answers its first outcome, a stream refused.
+        PendingReply::Streamed { waiter, proto, entry, .. } => {
+            let reply = render_outcome(shared, waiter.await, proto);
+            give_back_entry(shared, key, Some(entry));
+            reply
+        }
         PendingReply::Publish { waiter, proto, seq } => {
             let reply = render_outcome(shared, waiter.await, proto);
             // The owner replied only after this cell acked its fan
@@ -1321,10 +1381,19 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
         }
         Some(meta) if well_formed && has_remote_key(meta) => {
             // Single-owner remote command: ship the whole argv; the owner
-            // executes and returns its raw RESP reply. The destination is
-            // the first key's owner, computed in the routing pass above.
+            // executes and returns its raw RESP reply, or a `STREAMED`
+            // row's stream. The destination is the first key's owner,
+            // computed in the routing pass above.
             let scope = ScatterScope::Db;
-            pending.push_back(send_whole(shared, units, first_owner, proto, db, scope, argv).await);
+            let streamed = meta.flags.contains(CmdFlags::STREAMED);
+            let entry = if streamed { take_entry(shared, key) } else { None };
+            let reply = match entry {
+                Some(entry) => {
+                    send_streamed(shared, units, key, first_owner, proto, db, argv, entry).await
+                }
+                None => send_whole(shared, units, first_owner, proto, db, scope, argv).await,
+            };
+            pending.push_back(reply);
         }
         // The fork at the pump: a name the registry missed runs in the table
         // lane when the table holds it (ADR-0143 A1.5).
@@ -1601,6 +1670,7 @@ fn dispatch_mirror<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             node: Rc::clone(&shared.node),
             close_requested: Cell::new(false),
             program: false,
+            stream: crate::exec::StreamOrigin::default(),
         }) else {
             return false;
         };
@@ -1670,7 +1740,9 @@ pub(super) fn render_outcome<O: PlaneObserver + 'static, F: SegmentFs + Clone + 
 ) -> OwnedReply {
     match outcome {
         OwnedOutcome::Reply(reply) => reply,
-        OwnedOutcome::Err(_) => error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED),
+        OwnedOutcome::Err(_) | OwnedOutcome::Stream { .. } => {
+            error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED)
+        }
         other @ (OwnedOutcome::Ok
         | OwnedOutcome::Int(_)
         | OwnedOutcome::Nil
@@ -1683,7 +1755,7 @@ pub(super) fn render_outcome<O: PlaneObserver + 'static, F: SegmentFs + Clone + 
                 OwnedOutcome::Int(i) => w.int(i),
                 OwnedOutcome::Nil => w.null(),
                 OwnedOutcome::Bool(b) => w.bool(b),
-                OwnedOutcome::Reply(_) | OwnedOutcome::Err(_) => {
+                OwnedOutcome::Reply(_) | OwnedOutcome::Err(_) | OwnedOutcome::Stream { .. } => {
                     unreachable!("the outer match took Reply and Err")
                 }
             }

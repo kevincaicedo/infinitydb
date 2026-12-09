@@ -43,10 +43,11 @@ use inf_store::{
     CellStore, JsonRead, JsonScalarPatch, JsonSetOptions, JsonSetOutcome, OpError, SetCond,
     SetExpire, StoreMut,
 };
-use inf_wire::{CommandId, Protocol, RespWriter};
+use inf_wire::{CommandId, Domain, Protocol, Refusal, RespWriter};
 
 use crate::exec::{Argv, ConnCx, NodeInfo, parse_i64};
 use crate::limits::FixedShape;
+use crate::plane::WholeOpen;
 pub(crate) use reply::REPLY_TOO_LARGE;
 use reply::{
     FixedReservation, FixedValue, JsonReply, ReplyBuild, ReplyError, ReplyStop, ReplyVerdict,
@@ -660,6 +661,13 @@ fn get_build<'a>(
     for path in paths {
         programs.push(compile(store, cx, path)?);
     }
+    match open_stream(&args, store, argv.arg(1), cx, now) {
+        Some(WholeOpen::Opened) => return Ok(()),
+        Some(WholeOpen::Refused) => {
+            return Err(ReplyError::Line(Refusal::CapacityBusy(Domain::Reply).render()).into());
+        }
+        Some(WholeOpen::Inline) | None => {}
+    }
     let limits = eval_limits(store);
     let Some(read) = read_doc(store, argv.arg(1), now)? else {
         return Ok(reply.null()?);
@@ -677,6 +685,27 @@ fn get_build<'a>(
         _ => Reply::Object(members),
     };
     reply.reply_tree(&tree, &args.opts)
+}
+
+/// The stream a remote `JSON.GET` opens on its owner (ADR-0229 D2, D5):
+/// only the whole form, the document's own serialization, and only under
+/// the fabric-origin mark; `None` answers whole, as today.
+fn open_stream(
+    args: &GetArgs<'_>,
+    store: &mut StoreMut<'_>,
+    key: &[u8],
+    cx: &ConnCx,
+    now: Nanos,
+) -> Option<WholeOpen> {
+    let mark = cx.stream.mark.as_ref()?;
+    // The plant: the open ignores the form, so a path's reply streams as
+    // the whole document.
+    let ignored = cfg!(inf_canary_reply_get_form_unread);
+    match args.form {
+        GetForm::Whole => Some(mark.open_whole(store, key, &args.opts, now)),
+        GetForm::Paths(_) if ignored => Some(mark.open_whole(store, key, &args.opts, now)),
+        GetForm::Paths(_) => None,
+    }
 }
 
 /// One path's reply subtree: `$` mode wraps every match in an array;

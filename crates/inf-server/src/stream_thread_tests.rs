@@ -1,0 +1,115 @@
+//! S0's steel thread at the wire (ADR-0229 D2 to D5, D8): a remote `JSON.GET` of a document whose
+//! reply is over one chunk streams from its owner to a client that reads slowly. Cell 1 owns the
+//! key; a client of cell 0 asks for it. While that client's sends are held, its connection holds
+//! at most the one chunk its receiver copied into `out`, and the stream stays open at the owner;
+//! once released, the bytes it reads are the owner's local reply's, byte for byte.
+
+use super::wire_rig::{Rig, frame};
+use super::*;
+
+/// The client on cell 0, whose `JSON.GET` crosses to the key's owner.
+const REMOTE: RawFd = 100;
+
+/// A client on cell 1, the key's owner, which writes the document and reads
+/// it locally.
+const LOCAL: RawFd = 101;
+
+/// Rounds a reply may take before the test calls it stalled: the remote
+/// reply leaves one 4 KiB send buffer a round.
+const ROUNDS_MAX: usize = 4_096;
+
+/// The rig's receive buffer: a request past it arrives in pieces.
+const PIECE_BYTES: usize = 4_096;
+
+/// A document whose compact text is about 180 KiB: three chunks.
+fn document() -> Vec<u8> {
+    let items: Vec<String> =
+        (0..4_000).map(|i| format!("{{\"id\":{i},\"name\":\"item-{i:08}-abcdefghij\"}}")).collect();
+    format!("[{}]", items.join(",")).into_bytes()
+}
+
+/// `request` sent on `fd` of `cell` in receive-buffer pieces.
+fn send_pieces(rig: &mut Rig, cell: usize, fd: RawFd, request: &[u8]) {
+    for piece in request.chunks(PIECE_BYTES) {
+        rig.send(cell, fd, piece);
+        rig.rounds(1);
+    }
+}
+
+/// Runs the node until `fd` of `cell` has written `len` bytes past
+/// `before`, and returns them.
+fn read_reply(rig: &mut Rig, cell: usize, fd: RawFd, before: usize, len: usize) -> Vec<u8> {
+    let mut rounds = 0;
+    while rig.written(cell, fd).len() < before + len {
+        assert!(rounds < ROUNDS_MAX, "cell {cell} wrote no whole reply in {ROUNDS_MAX} rounds");
+        rig.rounds(1);
+        rounds += 1;
+    }
+    rig.rounds(4);
+    let written = rig.written(cell, fd);
+    assert_eq!(written.len(), before + len, "nothing follows the reply");
+    written[before..].to_vec()
+}
+
+/// The bytes the client of cell 0 holds staged in `out`.
+fn remote_out_bytes(rig: &Rig) -> usize {
+    let mut staged = 0;
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+        staged += conn.link_mut().map_or(0, |link| link.out_len());
+    });
+    staged
+}
+
+/// The document's key on cell 1, set through cell 1's own client, and its
+/// local reply.
+fn stored(rig: &mut Rig) -> (Vec<u8>, Vec<u8>) {
+    let key = rig.key_on(1, "doc");
+    let doc = document();
+    send_pieces(rig, 1, LOCAL, &frame(&[b"JSON.SET", &key, b"$", &doc]));
+    let set = read_reply(rig, 1, LOCAL, 0, 5);
+    assert_eq!(set, b"+OK\r\n");
+    let before = rig.written(1, LOCAL).len();
+    rig.send(1, LOCAL, &frame(&[b"JSON.GET", &key]));
+    let mut rounds = 0;
+    while !rig.written(1, LOCAL).ends_with(b"]\r\n") {
+        assert!(rounds < ROUNDS_MAX, "the local reply never ended");
+        rig.rounds(1);
+        rounds += 1;
+    }
+    let local = rig.written(1, LOCAL)[before..].to_vec();
+    (key, local)
+}
+
+/// A remote `JSON.GET` over one chunk is a stream, and a reader that does
+/// not read holds the producer's stream open with one chunk in `out`, not
+/// the whole reply; read, its bytes are the local reply's.
+#[test]
+fn a_remote_json_get_streams_to_a_slow_reader_byte_for_byte() {
+    let mut rig = Rig::new(2);
+    rig.accept(0, REMOTE);
+    rig.accept(1, LOCAL);
+    let (key, local) = stored(&mut rig);
+    assert!(
+        local.len() > 2 * inf_fabric::limits::REPLY_CHUNK_BYTES_MAX,
+        "the reply is chunks: {:?}",
+        String::from_utf8_lossy(&local[..local.len().min(120)]),
+    );
+    rig.hold_sends(0, REMOTE, true);
+    rig.send(0, REMOTE, &frame(&[b"JSON.GET", &key]));
+    rig.rounds(256);
+    let (in_use, opened, _) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!(opened, 1, "the owner opened one stream");
+    assert_eq!(in_use, 1, "a reader that does not read keeps its stream open");
+    let staged = remote_out_bytes(&rig);
+    assert!(staged > 0, "the first chunk reached `out`");
+    assert!(
+        staged <= inf_fabric::limits::REPLY_CHUNK_BYTES_MAX,
+        "a slow reader's connection holds one chunk, not the reply: {staged} B",
+    );
+    rig.hold_sends(0, REMOTE, false);
+    let remote = read_reply(&mut rig, 0, REMOTE, 0, local.len());
+    assert!(remote == local, "the streamed reply is the local reply, byte for byte");
+    let (in_use, opened, diagnosed) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!((in_use, opened, diagnosed), (0, 1, 0), "the stream ended at its last chunk");
+    assert_eq!(rig.cells[1].plane.reply_eager_over_chunk(), 0, "no reply over a chunk went whole");
+}

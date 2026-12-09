@@ -107,6 +107,9 @@ pub(super) struct ProducerStreams<T> {
     slots: Box<[Option<ProducerSlot<T>>]>,
     /// Opens that took a slot in this process's life.
     opened: u64,
+    /// `reply_steps_diagnosed`, per cell: Nexts of a sequence other than
+    /// their slot's, answered nothing (ADR-0229 D4).
+    diagnosed: u64,
 }
 
 impl<T> ProducerStreams<T> {
@@ -123,7 +126,7 @@ impl<T> ProducerStreams<T> {
         let mut slots = Vec::new();
         slots.try_reserve_exact(count).map_err(|_| CapError::Alloc)?;
         slots.resize_with(count, || None);
-        Ok(ProducerStreams { slots: slots.into_boxed_slice(), opened: 0 })
+        Ok(ProducerStreams { slots: slots.into_boxed_slice(), opened: 0, diagnosed: 0 })
     }
 
     /// An open in its Prepared: the counter read, then `capacity`, the hold
@@ -179,14 +182,27 @@ impl<T> ProducerStreams<T> {
     }
 
     /// Slots in use, and S, each at most S, a `u32`.
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn in_use(&self) -> (u32, u32) {
         let used = self.slots.iter().filter(|slot| slot.is_some()).count();
         (used as u32, self.slots.len() as u32)
     }
 
     /// Opens that took a slot in this process's life.
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn opened(&self) -> u64 {
         self.opened
+    }
+
+    /// A Next of another sequence than its slot's, diagnosed.
+    pub(super) fn note_diagnosed(&mut self) {
+        self.diagnosed += 1;
+    }
+
+    /// `reply_steps_diagnosed`, per cell.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn diagnosed(&self) -> u64 {
+        self.diagnosed
     }
 
     /// The slot an index names: read against S before it indexes (I30).
@@ -243,6 +259,14 @@ impl<T> ProducerStreams<T> {
         self.opened = opened;
     }
 }
+
+#[cfg(feature = "doc")]
+#[path = "stream_producer/source.rs"]
+mod source;
+#[cfg(feature = "doc")]
+pub(super) use source::{ProducerOut, route_stream_step};
+#[cfg(feature = "doc")]
+pub(crate) use source::{StreamMark, WholeOpen};
 
 #[cfg(test)]
 #[path = "stream_producer_tests.rs"]

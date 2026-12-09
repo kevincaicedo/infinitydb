@@ -243,7 +243,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             node: Rc::clone(&self.node),
             close_requested: Cell::new(false),
             program,
+            stream: crate::exec::StreamOrigin::default(),
         };
+        // A client's fabric apply armed the cell's mark for this execution
+        // alone: `JSON.GET`'s whole form may open a stream (ADR-0229 D5).
+        #[cfg(feature = "doc")]
+        if self.producer.take_armed() {
+            cx.stream.mark = Some(Rc::clone(&self.producer));
+        }
         let now = self.now.get();
         // One lookup for the doc-log capture and the bracket; a slim build
         // has neither.

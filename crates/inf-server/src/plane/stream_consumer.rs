@@ -20,6 +20,10 @@
 
 use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
 use inf_fabric::{ReleaseCause, StreamAction, StreamId, StreamResult};
+use inf_runtime::park;
+use inf_wire::{Domain, Refusal};
+
+use super::dispatch::render_outcome;
 
 use super::credit::{Routed, StepTurn};
 use super::*;
@@ -54,6 +58,10 @@ enum EntryState {
     /// The step's result was read: a chunk's bytes are in the receiver, or
     /// the producer ended the stream.
     Landed { stream: StreamId, sequence: u64, result: Landed },
+    /// A chunk's bytes were copied into `out`: the receiver stays the
+    /// stream's until those bytes left `out` for a send buffer (ADR-0229
+    /// D8), which the connection's link reads.
+    Sending { stream: StreamId, sequence: u64 },
 }
 
 /// A step's result as the entry keeps it: a chunk's bytes are in the
@@ -74,7 +82,6 @@ pub(super) struct EntryTaken {
     _sealed: (),
 }
 
-#[allow(dead_code, reason = "the consumer pump of REPLY-BYTES S0's thread is its caller")]
 impl ConsumerStreams {
     /// The entry Free, its receiver unallocated: made with the connection.
     pub(super) fn new() -> ConsumerStreams {
@@ -116,13 +123,6 @@ impl ConsumerStreams {
         };
         self.entry.state = EntryState::Pulling { stream, sequence };
         Some((stream, sequence))
-    }
-
-    /// A step that did not stage: the entry is Idle again.
-    pub(super) fn unpull(&mut self) {
-        if let EntryState::Pulling { stream, sequence } = self.entry.state {
-            self.entry.state = EntryState::Idle { stream, sequence };
-        }
     }
 
     /// FABRIC-IN's delivery of a routed result: the entry's own test, the
@@ -168,8 +168,34 @@ impl ConsumerStreams {
             EntryState::Free
             | EntryState::Reserved
             | EntryState::Idle { .. }
-            | EntryState::Pulling { .. } => None,
+            | EntryState::Pulling { .. }
+            | EntryState::Sending { .. } => None,
         }
+    }
+
+    /// A nonterminal chunk's bytes were copied into `out`: the receiver's
+    /// bytes are cleared, its capacity kept, and the next step waits until
+    /// those bytes left `out`.
+    pub(super) fn copied(&mut self) {
+        let EntryState::Landed { stream, sequence, result: Landed::Chunk { last: false } } =
+            self.entry.state
+        else {
+            debug_assert!(false, "only a nonterminal chunk waits for its bytes to leave");
+            return;
+        };
+        self.entry.receiver.clear();
+        self.entry.state = EntryState::Sending { stream, sequence };
+    }
+
+    /// The copied chunk's bytes left `out`, or the slot stopped sending:
+    /// the receiver is free, and the next step carries the next sequence.
+    pub(super) fn sent(&mut self) {
+        let EntryState::Sending { stream, sequence } = self.entry.state else {
+            debug_assert!(false, "only a sending entry's bytes leave `out`");
+            return;
+        };
+        let next = next_sequence(sequence);
+        self.entry.state = EntryState::Idle { stream, sequence: next };
     }
 
     /// The chunk in the receiver.
@@ -188,7 +214,7 @@ impl ConsumerStreams {
             return;
         };
         self.entry.receiver.clear();
-        let next = sequence.checked_add(1).expect("a stream's sequences end past u64");
+        let next = next_sequence(sequence);
         self.entry.state = EntryState::Idle { stream, sequence: next };
     }
 
@@ -210,6 +236,12 @@ impl ConsumerStreams {
     pub(super) fn bytes(&self) -> usize {
         size_of::<ConsumerEntry>() + self.entry.receiver.capacity()
     }
+}
+
+/// The sequence after `sequence`, one a consumed chunk from 0: sequences
+/// are unreachable at `u64` (ADR-0229 D4, sequences never wrap).
+fn next_sequence(sequence: u64) -> u64 {
+    sequence.checked_add(1).expect("a stream's sequences end past u64")
 }
 
 /// The wakes FABRIC-IN's step results owe, made after the drain: each
@@ -383,6 +415,184 @@ pub(super) async fn stage_step<O: PlaneObserver + 'static, F: SegmentFs + Clone 
     };
     let granted = shared.fabric.borrow_mut().stream_step(turn, conn, stream, sequence, action);
     debug_assert!(granted.is_ok(), "a grant never refuses");
+}
+
+/// The entry, taken for a `STREAMED` row's remote send before the send
+/// (ADR-0229 D5): `None` for a vacant slot. The dispatch window sends no
+/// command while the entry is out, so a send never finds it taken.
+pub(super) fn take_entry<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    key: ConnKey,
+) -> Option<EntryTaken> {
+    let taken = shared.with_conn(key, |conn| conn.streams.take());
+    debug_assert!(!matches!(taken, Some(None)), "the window sends nothing while the entry is out");
+    taken.flatten()
+}
+
+/// A send that did not leave gives its entry back.
+pub(super) fn give_back_entry<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    key: ConnKey,
+    entry: Option<EntryTaken>,
+) {
+    if let Some(entry) = entry {
+        let _ = shared.with_conn(key, |conn| conn.streams.give_back(entry));
+    }
+}
+
+/// How the op that took the entry ended at its connection's head.
+pub(super) enum StreamFront {
+    /// The first outcome was no stream, or the stream was lost before a
+    /// byte of it entered `out`: this reply answers the command.
+    Reply(OwnedReply),
+    /// The reply's bytes are in `out`, or the connection closed and its
+    /// stream ended.
+    Done,
+    /// A byte of the reply entered `out` and its stream was lost: the
+    /// connection closes after those bytes (ADR-0229 D4).
+    Close,
+    /// The slot is vacant: the pump ends.
+    Vacant,
+}
+
+/// How a stream's pulls ended.
+enum StreamEnd {
+    Delivered,
+    Cancelled,
+    /// `served`: a byte of the reply ever entered `out`.
+    Lost {
+        served: bool,
+        cause: ReleaseCause,
+    },
+    Vacant,
+}
+
+/// The op that took the entry, at its connection's head (ADR-0229 D4, D5,
+/// D8): its first outcome awaited; a stream pulled one chunk at a time into
+/// `out`, its next step staged only once the last chunk's bytes left `out`
+/// for a send buffer. The entry returns at the stream's terminal custody,
+/// or at a first outcome that is no stream.
+pub(super) async fn stream_front<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    key: ConnKey,
+    waiter: GateWait<'_, OwnedOutcome>,
+    proto: Protocol,
+    to: CellId,
+    entry: EntryTaken,
+) -> StreamFront {
+    let outcome = waiter.await;
+    let OwnedOutcome::Stream { stream, .. } = outcome else {
+        if shared.with_conn(key, |conn| conn.streams.give_back(entry)).is_none() {
+            return StreamFront::Vacant;
+        }
+        return StreamFront::Reply(render_outcome(shared, outcome, proto));
+    };
+    if shared.with_conn(key, |conn| conn.streams.open(&entry, stream)).is_none() {
+        return StreamFront::Vacant;
+    }
+    let end = pull_stream(shared, key, to).await;
+    let Some(sends) = shared.with_conn(key, |conn| {
+        conn.streams.give_back(entry);
+        conn.link_mut().is_some()
+    }) else {
+        return StreamFront::Vacant;
+    };
+    match end {
+        StreamEnd::Vacant => StreamFront::Vacant,
+        StreamEnd::Delivered | StreamEnd::Cancelled => StreamFront::Done,
+        StreamEnd::Lost { .. } if !sends => StreamFront::Done,
+        StreamEnd::Lost { served: true, .. } => StreamFront::Close,
+        StreamEnd::Lost { served: false, cause } => {
+            StreamFront::Reply(error_reply(shared, proto, lost_line(cause)))
+        }
+    }
+}
+
+/// The line a stream lost before its first byte answers (ADR-0229 D4,
+/// D11): a cap or a flush took its source back, or its set kept changing.
+fn lost_line(cause: ReleaseCause) -> &'static str {
+    match cause {
+        ReleaseCause::Capacity => Refusal::CapacityBusy(Domain::Reply).render(),
+        ReleaseCause::Changed => Refusal::LimitReached(Domain::Reply).render(),
+    }
+}
+
+/// The stream's steps, one out at a time (I12): a Next while the
+/// connection can send, else the Cancel its close owes (ADR-0229 D5); a
+/// chunk is copied into `out`, or dropped at a closed connection, and the
+/// next step waits for its bytes to leave `out`.
+async fn pull_stream<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    key: ConnKey,
+    to: CellId,
+) -> StreamEnd {
+    let mut served = false;
+    loop {
+        let Some(step) = shared.with_conn(key, |conn| {
+            let action =
+                if conn.link_mut().is_some() { StreamAction::Next } else { StreamAction::Cancel };
+            conn.streams.pull().map(|(stream, sequence)| (stream, sequence, action))
+        }) else {
+            return StreamEnd::Vacant;
+        };
+        let Some((stream, sequence, action)) = step else {
+            debug_assert!(false, "a stream between its steps is Idle");
+            return StreamEnd::Vacant;
+        };
+        stage_step(shared, to, key, stream, sequence, action).await;
+        let Some(landed) = landed(shared, key).await else { return StreamEnd::Vacant };
+        let cause = match landed {
+            Landed::Chunk { last } => {
+                let Some(copied) = shared.with_conn(key, |conn| conn.copy_chunk(last)) else {
+                    return StreamEnd::Vacant;
+                };
+                served |= copied;
+                if last {
+                    return StreamEnd::Delivered;
+                }
+                if !sent(shared, key).await {
+                    return StreamEnd::Vacant;
+                }
+                continue;
+            }
+            Landed::Cancelled => return StreamEnd::Cancelled,
+            // A cap ended the stream at its producer: read as `Released`,
+            // cause Capacity (ADR-0229 D4).
+            Landed::Stale => ReleaseCause::Capacity,
+            Landed::Released(cause) => cause,
+        };
+        return StreamEnd::Lost { served, cause };
+    }
+}
+
+/// Waits for the step's result: FABRIC-IN wakes the pump by id when it
+/// lands. `None` for a vacant slot.
+async fn landed<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    key: ConnKey,
+) -> Option<Landed> {
+    loop {
+        match shared.with_conn(key, |conn| conn.streams.landed())? {
+            Some(landed) => return Some(landed),
+            None => park().await,
+        }
+    }
+}
+
+/// Waits for the copied chunk's bytes to leave `out`, or for the slot to
+/// stop sending: RESPOND wakes the pump by id when they left, and a close
+/// wakes it too. False for a vacant slot.
+async fn sent<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    key: ConnKey,
+) -> bool {
+    loop {
+        match shared.with_conn(key, Conn::stream_sent) {
+            None => return false,
+            Some(true) => return true,
+            Some(false) => park().await,
+        }
+    }
 }
 
 #[cfg(test)]

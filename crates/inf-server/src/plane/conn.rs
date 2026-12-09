@@ -2,6 +2,8 @@
 //! token model, so a stale completion never touches a reused slot), the
 //! deferred-command carrier a pump owns, and the accept-refusal shapes.
 
+use core::num::NonZeroU64;
+
 use super::*;
 
 mod slot;
@@ -20,6 +22,14 @@ pub enum OwnedOutcome {
     Nil,
     Bool(bool),
     Err(ErrCode),
+    /// The owner's reply is a stream it holds (ADR-0229 D4): its identity
+    /// and its frame's measured bytes. Only a send that took its
+    /// connection's stream entry pulls it; any other holder answers the
+    /// fabric refusal.
+    Stream {
+        stream: inf_fabric::StreamId,
+        length: u64,
+    },
 }
 
 // ---- deferred commands --------------------------------------------------------
@@ -180,6 +190,11 @@ pub(super) struct Link {
     /// [`Conn::confirm`], [`Conn::push`], the stream [`Conn::parse_sink`] lends PARSE, and a
     /// test's [`Link::test_reply`] (ADR-0218 D1).
     out: ReplyStream,
+    /// The bytes of `out` still to leave before a stream's copied chunk
+    /// has left whole, the chunk's own last among them: the stream's
+    /// receiver is free when they have (ADR-0229 D8), and RESPOND then
+    /// wakes the pump. `None` with no chunk in `out`.
+    chunk_left: Option<NonZeroU64>,
     /// One in-flight Send max: two outstanding sends on one socket have no
     /// kernel ordering guarantee. Written only by [`Link::send_issued`] and
     /// [`Link::send_completed`], which store `timeout`'s clock with it.
@@ -211,6 +226,7 @@ impl Link {
         Link {
             fd,
             out: ReplyStream::new(Vec::new()),
+            chunk_left: None,
             send_inflight: false,
             cob_soft_since_ms: 0,
             cob_kill_sent: false,
@@ -231,8 +247,13 @@ impl Link {
     }
 
     /// The first `n` staged bytes were offered to a send.
-    pub(super) fn sent(&mut self, n: usize) {
+    /// Whether a stream's copied chunk left `out` whole with them: its
+    /// pump is owed a wake.
+    pub(super) fn sent(&mut self, n: usize) -> bool {
         self.out.consume(n);
+        let Some(left) = self.chunk_left else { return false };
+        self.chunk_left = NonZeroU64::new(left.get().saturating_sub(n as u64));
+        self.chunk_left.is_none()
     }
 
     /// The staged bytes' count, which the output cap judges.
@@ -606,6 +627,36 @@ impl Conn {
     /// The descriptor and staged output of a slot that can still send.
     pub(super) fn link_mut(&mut self) -> Option<&mut Link> {
         self.slot_parts().link()
+    }
+
+    /// The landed chunk, out of the stream's receiver (ADR-0229 D8): copied
+    /// into `out` where `out` lives, and then a nonterminal chunk's receiver
+    /// waits for those bytes to leave `out`; dropped at a slot that cannot
+    /// send, its receiver free at once. Whether the bytes entered `out`.
+    pub(super) fn copy_chunk(&mut self, last: bool) -> bool {
+        let Some(link) = self.slot.parts().link() else {
+            if !last {
+                self.streams.consume();
+            }
+            return false;
+        };
+        RespWriter::new(link.out.open(), self.cx.proto).encoded(self.streams.receiver());
+        if !last {
+            debug_assert!(link.chunk_left.is_none(), "one chunk a stream is in `out`");
+            link.chunk_left = NonZeroU64::new(link.out.len() as u64);
+            self.streams.copied();
+        }
+        true
+    }
+
+    /// Whether the copied chunk's bytes left `out`, or the slot stopped
+    /// sending: the receiver is then free and the stream Idle.
+    pub(super) fn stream_sent(&mut self) -> bool {
+        if self.slot.parts().link().is_some_and(|link| link.chunk_left.is_some()) {
+            return false;
+        }
+        self.streams.sent();
+        true
     }
 
     /// The pump's emit: `Written` where `out` lives, else `Dropped`.
@@ -1052,6 +1103,7 @@ impl Conn {
             node: _,
             close_requested: _,
             program: _,
+            stream: _,
         } = cx;
         if !sub_channels.is_empty() || !sub_patterns.is_empty() {
             return Idleness::Subscribed;
@@ -1061,6 +1113,7 @@ impl Conn {
         let Link {
             fd: _,
             out,
+            chunk_left: _,
             send_inflight,
             cob_soft_since_ms: _,
             cob_kill_sent: _,

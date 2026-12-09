@@ -473,15 +473,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
 
     /// One `Send` from a slot's staged output, when a send buffer is free
     /// and no send is in flight. The offer stores `timeout`'s clock.
-    fn send_out(cx: &mut LoopCx<'_>, key: ConnKey, link: &mut Link) {
+    fn send_out(cx: &mut LoopCx<'_>, key: ConnKey, link: &mut Link) -> bool {
         if link.out_is_empty() || link.send_inflight() {
-            return;
+            return false;
         }
-        let Some(buf) = cx.pool.try_lease(LeaseKind::Send) else { return };
+        let Some(buf) = cx.pool.try_lease(LeaseKind::Send) else { return false };
         let unsent = link.unsent();
         let n = unsent.len().min(cx.pool.buf_size());
         cx.pool.bytes_mut(buf)[..n].copy_from_slice(&unsent[..n]);
-        link.sent(n);
+        let chunk_sent = link.sent(n);
         link.send_issued(cx.now);
         cx.push(IoOp::Send {
             fd: link.fd,
@@ -489,6 +489,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             len: n as u32,
             token: Self::token(TokenClass::Send, key),
         });
+        chunk_sent
     }
 
     /// The marks' owed `RecvArm`s (ADR-0196 A1.3): one for each marked
@@ -963,8 +964,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         let mut orphans: u64 = 0;
         let now = cx.now;
         let wakes = &mut self.stream_wakes;
+        #[cfg(feature = "doc")]
+        let produced = &mut self.producer_out;
         let drained = shared.fabric.borrow_mut().drain(FABRIC_DRAIN_MAX, |from, op, routed| {
             let Some(op) = route_stream_result(shared, from, op, routed, wakes) else { return };
+            #[cfg(feature = "doc")]
+            let Some(op) = stream_producer::route_stream_step(shared, from, op, produced) else {
+                return;
+            };
             if apply_prefetch {
                 stage_or_handle(
                     shared,
@@ -1014,6 +1021,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             self.staged_replies.reverse();
             self.reversed_batch_max = self.reversed_batch_max.max(self.staged_replies.len());
         }
+        #[cfg(feature = "doc")]
+        let mut had_replies = self.producer_out.send(&mut fabric);
+        #[cfg(not(feature = "doc"))]
         let mut had_replies = false;
         for (to, token, reply) in self.staged_replies.drain(..) {
             had_replies = true;
@@ -1208,11 +1218,16 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     }
                     DueArm::NotDue => {}
                 }
+                let pump = conn.pump;
                 match conn.slot_parts() {
                     SlotMut::Active { link, .. }
                     | SlotMut::Open { link }
                     | SlotMut::Ended { link, .. } => {
-                        Self::send_out(cx, key, link);
+                        // A stream's copied chunk left `out`: its pump stages
+                        // the stream's next step (ADR-0229 D8).
+                        if Self::send_out(cx, key, link) {
+                            let _ = cx.executor.wake(pump);
+                        }
                     }
                     SlotMut::Closing { .. } | SlotMut::Draining { .. } => {
                         // Canary: a closing slot is sent bytes from a copy of
@@ -1222,7 +1237,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                         {
                             let mut link = Link::new(fd, 0);
                             link.test_reply(Protocol::Resp2).simple("OK");
-                            Self::send_out(cx, key, &mut link);
+                            let _ = Self::send_out(cx, key, &mut link);
                         }
                         return None;
                     }

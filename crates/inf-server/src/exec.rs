@@ -796,6 +796,18 @@ pub struct ConnCx {
     /// fabric `Apply` carrying the program mark) — never a client
     /// connection. `INTERNAL` rows execute only under it (ADR-0115).
     pub program: bool,
+    /// The fabric-origin mark a client's remote apply executes under on
+    /// its owner: `JSON.GET`'s whole form opens a stream through it
+    /// (ADR-0229 D5). Unmarked for every connection and every program.
+    pub stream: StreamOrigin,
+}
+
+/// [`ConnCx::stream`]: unmarked, its default, but on an owner executing a
+/// client's remote apply.
+#[derive(Debug, Default)]
+pub struct StreamOrigin {
+    #[cfg(feature = "doc")]
+    pub(crate) mark: Option<Rc<crate::plane::StreamMark>>,
 }
 
 impl ConnCx {
@@ -833,6 +845,7 @@ impl ConnCx {
             node,
             close_requested: Cell::new(false),
             program: false,
+            stream: StreamOrigin::default(),
         })
     }
 }

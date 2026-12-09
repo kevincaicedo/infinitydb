@@ -1186,6 +1186,20 @@ impl PlaneFabric {
         Ok(())
     }
 
+    /// A producer's answer to a step toward its consumer `to`: infallible,
+    /// on the ring headroom the relation reserves for the peer's progress
+    /// requests (ADR-0229 D3).
+    pub(super) fn stream_result(
+        &mut self,
+        to: CellId,
+        progress: ProgressToken,
+        stream: StreamId,
+        sequence: u64,
+        result: inf_fabric::StreamResult<'_>,
+    ) {
+        self.fabric.stream_result(to, progress, stream, sequence, result);
+    }
+
     /// A pump that did not stage joins `to`'s step list's tail.
     pub(super) fn join_step(&mut self, to: CellId) {
         self.steps.peer(to).waiting += 1;

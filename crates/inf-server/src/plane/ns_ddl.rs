@@ -1139,7 +1139,11 @@ async fn fan_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             shared.recycle_reply_buf(reply.into_bytes());
             LegOutcome::Refused(error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED))
         }
-        OwnedOutcome::Int(_) | OwnedOutcome::Nil | OwnedOutcome::Bool(_) | OwnedOutcome::Err(_) => {
+        OwnedOutcome::Int(_)
+        | OwnedOutcome::Nil
+        | OwnedOutcome::Bool(_)
+        | OwnedOutcome::Err(_)
+        | OwnedOutcome::Stream { .. } => {
             LegOutcome::Refused(error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED))
         }
     }

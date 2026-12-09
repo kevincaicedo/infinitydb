@@ -346,7 +346,8 @@ impl<'u> Open<'u> {
             | OwnedOutcome::Int(_)
             | OwnedOutcome::Nil
             | OwnedOutcome::Bool(_)
-            | OwnedOutcome::Err(_) => return Err(End::Failed),
+            | OwnedOutcome::Err(_)
+            | OwnedOutcome::Stream { .. } => return Err(End::Failed),
         };
         let ends = &mut self.ends[leg.span.clone()];
         let kept = read_json_mget_leg(shared, proto, reply, ends).map_err(End::Leg)?;

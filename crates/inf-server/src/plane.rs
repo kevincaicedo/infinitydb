@@ -106,8 +106,12 @@ mod json_gather;
 mod split;
 mod stream_consumer;
 use stream_consumer::{ConsumerStreams, route_stream_result};
-#[allow(dead_code, reason = "the producer arm of REPLY-BYTES S0's thread is its caller")]
+mod stream_hooks;
+// A producer streams only `JSON.GET`'s whole form, so it carries its feature.
+#[cfg(feature = "doc")]
 mod stream_producer;
+#[cfg(feature = "doc")]
+pub(crate) use stream_producer::{StreamMark, WholeOpen};
 mod table_lane;
 
 pub use conn::OwnedOutcome;
@@ -618,6 +622,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// cells run one binary, so a peer that sends one is a protocol
     /// violation, diagnosed here and never answered (ADR-0229 D4).
     stream_ops_unowned: Cell<u64>,
+    /// The producer's S stream slots and its fabric-origin mark (ADR-0229 D9).
+    #[cfg(feature = "doc")]
+    producer: Rc<StreamMark>,
     /// Accept hand-off (ADR-0128, lane L11 N19): where the kernel does
     /// not spread a listener group, the accepting cell rotates accepted
     /// sockets across the node. `handoff_next` is this cell's own cursor;
@@ -939,6 +946,9 @@ pub struct ServerPlane<
     staged_replies: Vec<(CellId, FabricToken, StagedReply)>,
     /// The wakes one FABRIC-IN pass's step results owe.
     stream_wakes: stream_consumer::StreamWakes,
+    /// The producer's step answers of one FABRIC-IN and their chunks.
+    #[cfg(feature = "doc")]
+    producer_out: stream_producer::ProducerOut,
     /// A test node's reply order: each drain's replies newest first, so an
     /// origin's fan reads its legs' replies out of send order; and the
     /// largest drain so reversed, the hook's engagement.
@@ -1038,6 +1048,9 @@ enum StagedReply {
     Ok,
     /// Typed refusal for an op the M0 plane does not speak.
     Refused,
+    /// An opened stream and its frame's bytes: its `StreamReady` (ADR-0229 D4).
+    #[cfg(feature = "doc")]
+    Stream(inf_fabric::StreamId, u64),
 }
 
 /// Where a cell is in its graceful stop (ADR-0124 D2): `Serving` until
@@ -1289,6 +1302,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let streams =
             crate::limits::reply_stream_limits(cells).map_err(PlaneBuildError::ReplyStreams)?;
         let store = seed.build(&census, Some(streams)).map_err(PlaneBuildError::Seed)?;
+        #[cfg(feature = "doc")]
+        let producer =
+            StreamMark::build(streams.streams_max).map_err(PlaneBuildError::ReplyStreams)?;
         let (timer_set, timers) = ServerTimers::build(&census).map_err(PlaneBuildError::Timers)?;
         let parked = ParkedDeques::build(cell, cells, fabric.data_credits(), &census)
             .map_err(PlaneBuildError::Parked)?;
@@ -1366,6 +1382,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 accept_errors: Cell::new(0),
                 nested_batch_ops_dropped: Cell::new(0),
                 stream_ops_unowned: Cell::new(0),
+                #[cfg(feature = "doc")]
+                producer,
                 accept_handoff: Cell::new(false),
                 handoff_next: Cell::new(0),
                 adopted: RefCell::new(Vec::new()),
@@ -1427,6 +1445,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             parse_stage_bytes: Vec::new(),
             staged_replies: Vec::new(),
             stream_wakes: stream_consumer::StreamWakes::with_capacity(FABRIC_DRAIN_MAX),
+            #[cfg(feature = "doc")]
+            producer_out: stream_producer::ProducerOut::with_capacity(FABRIC_DRAIN_MAX),
             #[cfg(test)]
             reverse_replies: false,
             #[cfg(test)]
@@ -2268,6 +2288,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 id: 0,
                 db: 0,
                 program: false,
+                stream: crate::exec::StreamOrigin::default(),
                 ns,
                 sub_channels: Vec::new(),
                 sub_patterns: Vec::new(),
@@ -2661,18 +2682,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.fabric.borrow().pair_for_sim(peer)
     }
 
-    /// `reply_eager_over_chunk`: replies over one chunk this cell, an owner,
-    /// answered whole to a remote origin (ADR-0229 D2).
-    pub fn reply_eager_over_chunk(&self) -> u64 {
-        self.shared.fabric.borrow().eager_over_chunk()
-    }
-
-    /// `reply_stray_results`: results this cell, a consumer, read whose key
-    /// named no route (ADR-0229 D4).
-    pub fn reply_stray_results(&self) -> u64 {
-        self.shared.fabric.borrow().stray_results()
-    }
-
     /// This cell's fabric counters (the DST's drain-fairness oracle,
     /// F-L12-02; tooling — never the data plane).
     pub fn fabric_stats(&self) -> inf_fabric::FabricStats {
@@ -3033,3 +3042,7 @@ mod push_order_tests;
 #[cfg(test)]
 #[path = "numsub_tests.rs"]
 mod numsub_tests;
+
+#[cfg(all(test, feature = "doc"))]
+#[path = "stream_thread_tests.rs"]
+mod stream_thread_tests;

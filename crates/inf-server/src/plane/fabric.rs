@@ -319,6 +319,14 @@ fn handle_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             } else {
                 let start = scratch.len();
                 let reply = scratch.open();
+                // A client's apply executes under the fabric-origin mark, so
+                // `JSON.GET`'s whole form may open a stream: its origin took
+                // the connection's entry by the row's `STREAMED` flag before
+                // the send (ADR-0229 D5). A program's apply never streams.
+                #[cfg(feature = "doc")]
+                if !program {
+                    shared.producer.arm(token, usize::from(db));
+                }
                 shared.execute_owned_into(
                     ExecOrigin::Fabric(from),
                     argv,
@@ -329,6 +337,12 @@ fn handle_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
                     program,
                     reply,
                 );
+                #[cfg(feature = "doc")]
+                if let Some((stream, length)) = shared.producer.take_opened() {
+                    reply.clear();
+                    staged.push((from, token, StagedReply::Stream(stream, length)));
+                    return;
+                }
                 let outcome = reply.outcome();
                 staged.push((from, token, StagedReply::Bytes(start, scratch.len(), outcome)));
             }
@@ -697,6 +711,10 @@ pub(super) fn staged_outcome<'a>(scratch: &'a [u8], reply: &StagedReply) -> Outc
         StagedReply::Nil => Outcome::Nil,
         StagedReply::Ok => Outcome::Ok,
         StagedReply::Refused => Outcome::Err(ErrCode::Unknown(0)),
+        #[cfg(feature = "doc")]
+        StagedReply::Stream(stream, length) => {
+            Outcome::StreamReady { stream, length: inf_fabric::StreamLength::Measured(length) }
+        }
     }
 }
 
@@ -715,9 +733,12 @@ fn owned_outcome<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         Outcome::Nil => OwnedOutcome::Nil,
         Outcome::Bool(b) => OwnedOutcome::Bool(b),
         Outcome::Err(code) => OwnedOutcome::Err(code),
-        // No consumer table exists in this build to pull the stream: the
-        // gate completes with the fabric refusal (ADR-0212 D4).
-        Outcome::StreamReady { .. } => {
+        Outcome::StreamReady { stream, length: inf_fabric::StreamLength::Measured(length) } => {
+            OwnedOutcome::Stream { stream, length }
+        }
+        // Every `JSON.*` producer measures its stream (ADR-0229 D4): an
+        // unmeasured one is a peer's fault, refused.
+        Outcome::StreamReady { length: inf_fabric::StreamLength::Unmeasured, .. } => {
             note_stream_unowned(shared);
             OwnedOutcome::Err(ErrCode::Unknown(0))
         }

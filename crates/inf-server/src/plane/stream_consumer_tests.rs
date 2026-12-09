@@ -76,19 +76,6 @@ fn a_result_of_no_step_out_moves_nothing() {
     streams.give_back(taken);
 }
 
-/// A step that did not stage leaves the stream Idle at the same sequence.
-#[test]
-fn an_unstaged_step_keeps_its_sequence() {
-    let mut streams = ConsumerStreams::new();
-    let taken = streams.take().expect("free");
-    streams.open(&taken, stream(1 << 16));
-    let first = streams.pull();
-    streams.unpull();
-    assert_eq!(streams.pull(), first);
-    assert!(streams.deliver(stream(1 << 16), 0, StreamResult::Cancelled));
-    streams.give_back(taken);
-}
-
 /// A close owes a Cancel from every open state but the stream's end
 /// (ADR-0229 D5, *Disconnect*): Idle, Full and a step's result not yet read.
 #[test]
