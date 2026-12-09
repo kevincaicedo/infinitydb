@@ -203,6 +203,12 @@ impl Run<'_> {
         }
     }
 
+    /// A row's red ends the life: each later row stands on the earlier ones,
+    /// and a planted defect may stop the node at the next program.
+    fn red(&self) -> bool {
+        !self.report.violations.is_empty()
+    }
+
     fn reboot(&mut self, what: &str) -> Option<Node> {
         self.report.boots += 1;
         let base = base(&BackfillScenario {
@@ -393,7 +399,16 @@ fn compare_cell(model: &Model, node: &Node, cell: u16, found: &mut Vec<String>) 
             Want::Closed { cell: closed } if closed == cell => (Some(AttachState::Vetoed), 0, 0),
             Want::Closed { .. } => (Some(AttachState::Converged), expect.generation, 0),
         };
-        if (spec.generation, phase, word, mark) != (expect.generation, want.0, want.1, want.2) {
+        // A mark's park names the marking cell (ADR-0227 D21 rule 1).
+        if let (Some(AttachState::Parked(ParkedBy::Mark(by))), Want::Parked { by: marker }) =
+            (phase, expect.want)
+            && by.0 != marker
+        {
+            found
+                .push(format!("park-cause: cell {cell} {label} names cell {}, not {marker}", by.0));
+        } else if (spec.generation, phase, word, mark)
+            != (expect.generation, want.0, want.1, want.2)
+        {
             found.push(format!(
                 "cell {cell} {label}: generation, state, word, mark {:?}, the model's {:?}",
                 (spec.generation, phase, word, mark),
@@ -482,6 +497,9 @@ fn rows(run: &mut Run<'_>, mut node: Node) {
     run.model.create(b"price", ns);
     quiet(run, &mut node, "create");
     run.report.rows.push("create");
+    if run.red() {
+        return;
+    }
     // A peer's validate leg refuses: the release fan, nothing moved.
     fault::arm(inf_store::fault::IDX_VALIDATE_REFUSE, FaultSpec::Nth(2));
     let reply = run.call(&mut node, &mut c0, &create_argv(b"tag", b"dd", b"$.tag"));
@@ -489,14 +507,26 @@ fn rows(run: &mut Run<'_>, mut node: Node) {
     run.expect_reply("refused-create", &reply, RESERVE);
     quiet(run, &mut node, "refused-create");
     run.report.rows.push("refused-create");
+    if run.red() {
+        return;
+    }
     // A REBUILD moves one generation.
     let reply = run.call(&mut node, &mut c0, &[b"INF.IDX", b"REBUILD", b"price", b"ON", b"dd"]);
     run.expect_reply("rebuild", &reply, b"+OK\r\n");
     run.model.rebuild(b"price");
     quiet(run, &mut node, "rebuild");
     run.report.rows.push("rebuild");
+    if run.red() {
+        return;
+    }
     loss_on_ready(run, &mut node, &mut c1, ns);
+    if run.red() {
+        return;
+    }
     stop_parks_every_copy(run, &mut node, &mut c0, ns);
+    if run.red() {
+        return;
+    }
     // A DROP retires the record and reclaims every cell's tree.
     let reply = run.call(&mut node, &mut c0, &[b"INF.IDX", b"DROP", b"tag", b"ON", b"dd"]);
     run.expect_reply("drop", &reply, b"+OK\r\n");
@@ -506,11 +536,20 @@ fn rows(run: &mut Run<'_>, mut node: Node) {
     run.until(&mut node, "drop: reclaim", done);
     quiet(run, &mut node, "drop");
     run.report.rows.push("drop");
+    if run.red() {
+        return;
+    }
     // Last before a cut: the test host's index is in no catalog, and the
     // boot that follows seeds every registry from `META`.
     fan_once(run, &mut node, ns);
+    if run.red() {
+        return;
+    }
     drop((c0, c1));
     let Some(node) = log_behind_catalog(run, node) else { return };
+    if run.red() {
+        return;
+    }
     restart_cut(run, node, ns);
 }
 
@@ -610,10 +649,10 @@ fn fan_once(run: &mut Run<'_>, node: &mut Node, ns: NsId) {
     let phase = node.plane(0).keyspace().idx_phase(ns, HOST_INDEX);
     match phase {
         Some(AttachState::Parked(ParkedBy::Mark(CellId(1)))) => {}
-        Some(AttachState::Parked(ParkedBy::Mark(by))) => run.report.violations.push(format!(
-            "fan-once-cause: cell 0's copy parked by cell 1's mark names cell {}",
-            by.0
-        )),
+        Some(AttachState::Parked(ParkedBy::Mark(by))) => run
+            .report
+            .violations
+            .push(format!("park-cause: cell 0's copy parked by cell 1's mark names cell {}", by.0)),
         _ => run.report.violations.push(format!(
             "fan-once: cell 0's copy, installed after its read of cell 1's mark, reads {phase:?}, \
              not parked by it"

@@ -1543,7 +1543,7 @@ ordered_rows=(
   # both, and the request stands at the new generation, never walked.
   "inf_canary_ddl_apply_keeps_asked_with_veto crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the apply clears the request"
   # ADR-0227 D21 rule 1: a mark's park names the marking cell. Planted, the reading cell.
-  "inf_canary_ddl_cause_names_reader m45-ddl fan-once-cause:"
+  "inf_canary_ddl_cause_names_reader m45-ddl park-cause:"
   # ADR-0216 D6: a degrade of a converged tree asks the node-wide rebuild.
   # Planted, it asks nothing, and the vetoed copy waits for an operator.
   "inf_canary_ddl_degrade_asks_nothing crate-test inf-store test:index_maint_meter a_degrade_of_a_converged_copy_asks_the_rebuild_and_withdraws_its_word a degrade of a converged tree asks the rebuild"
