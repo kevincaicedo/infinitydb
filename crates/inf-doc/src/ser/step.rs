@@ -394,14 +394,17 @@ impl Emitter {
     /// The heap bytes this walk keeps: its frames' capacity and its key
     /// table's. Every field is named, so a new one does not compile here
     /// until it is counted or shown to own nothing (ADR-0229 D9).
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "bound: two allocations' sizes, each within isize, and so their sum within u64"
+    )]
     pub(crate) fn owned_bytes(&self) -> u64 {
         #[cfg(any(test, fuzzing))]
         let Emitter { parents, top: _, base_depth: _, pending: _, keys, examined: _ } = self;
         #[cfg(not(any(test, fuzzing)))]
         let Emitter { parents, top: _, base_depth: _, pending: _, keys } = self;
-        // An allocation's size fits `isize`: nothing here saturates.
-        let frames = parents.capacity().saturating_mul(core::mem::size_of::<WalkFrame>());
-        u64::try_from(frames).unwrap_or(u64::MAX).saturating_add(keys.owned_bytes())
+        let frames = parents.capacity() * core::mem::size_of::<WalkFrame>();
+        u64::try_from(frames).unwrap_or(u64::MAX) + keys.owned_bytes()
     }
 
     /// One step over `source`, the bytes this walk was rooted at. A step

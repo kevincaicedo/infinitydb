@@ -268,12 +268,15 @@ impl KeyTable {
     /// The heap bytes the table keeps: its places' capacity. Every field is
     /// named, so a new one does not compile here until it is counted or
     /// shown to own nothing (ADR-0229 D9, a stream's own bytes).
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "bound: an allocation's size fits isize, so its capacity by its element's size does"
+    )]
     pub(crate) fn owned_bytes(&self) -> u64 {
         #[cfg(feature = "doc-intern-keys")]
         {
             let KeyTable { begins, of: _, passed: _ } = self;
-            // An allocation's size fits `isize`: nothing here saturates.
-            let bytes = begins.capacity().saturating_mul(core::mem::size_of::<u32>());
+            let bytes = begins.capacity() * core::mem::size_of::<u32>();
             u64::try_from(bytes).unwrap_or(u64::MAX)
         }
         #[cfg(not(feature = "doc-intern-keys"))]
