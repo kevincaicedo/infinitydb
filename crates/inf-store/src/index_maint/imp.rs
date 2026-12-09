@@ -947,13 +947,8 @@ impl CellIndexes {
     }
 
     /// [`AttachTable::word`]; a mark's read, [`AttachTable::read_mark`].
-    pub(crate) fn word(&self, id: IndexId) -> Option<(bool, u64)> {
+    pub(crate) fn word(&self, id: IndexId) -> Option<(bool, u64, bool)> {
         self.table.word(id)
-    }
-
-    /// [`AttachTable::kept`].
-    pub(crate) fn kept(&self, id: IndexId) -> Option<bool> {
-        self.table.kept(id)
     }
 
     /// The tick's restarts (ADR-0216 D5): answers how many it queued.

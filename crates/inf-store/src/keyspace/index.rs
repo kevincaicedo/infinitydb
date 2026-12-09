@@ -511,7 +511,7 @@ impl Keyspace {
     #[cfg(feature = "doc")]
     #[must_use]
     pub fn idx_kept(&self, ns: NsId, id: IndexId) -> Option<bool> {
-        self.existing_store(ns).and_then(|s| s.idx.kept(id))
+        self.existing_store(ns).and_then(|s| s.idx.word(id)).map(|(_, _, kept)| kept)
     }
 
     /// Whether `(ns, id)`'s copy here may report its word (ADR-0216 D7 as
@@ -520,7 +520,7 @@ impl Keyspace {
     /// not materialized: no copy, no tree, nothing to wait for.
     #[cfg(feature = "doc")]
     pub(crate) fn idx_word_stands(&self, ns: NsId, id: IndexId) -> Option<bool> {
-        let (open, walk_end) = self.existing_store(ns)?.idx.word(id)?;
+        let (open, walk_end, _) = self.existing_store(ns)?.idx.word(id)?;
         // The plant: the word is reported before the log's sync.
         let synced = cfg!(inf_canary_ddl_word_before_sync) || walk_end <= self.idx_log.durable;
         Some(open && synced)
@@ -539,7 +539,7 @@ impl Keyspace {
     #[must_use]
     pub fn idx_word_waits_log(&self, ns: NsId, id: IndexId) -> bool {
         let word = self.existing_store(ns).and_then(|store| store.idx.word(id));
-        word.is_some_and(|(open, walk_end)| open && walk_end > self.idx_log.durable)
+        word.is_some_and(|(open, walk_end, _)| open && walk_end > self.idx_log.durable)
     }
 
     /// The cell's restart of a loss (ADR-0216 D5; ADR-0223 A2 rule 9): the

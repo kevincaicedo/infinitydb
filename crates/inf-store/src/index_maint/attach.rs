@@ -758,21 +758,17 @@ impl AttachTable {
     }
 
     /// The word's facts for `id` (ADR-0227 D21 rule 5): converged with its
-    /// window open, and the walk's end its log must reach.
-    pub(crate) fn word(&self, id: IndexId) -> Option<(bool, u64)> {
+    /// window open, and the walk's end its log must reach; and whether the
+    /// copy is *kept* (D18), a struck copy keeping its bit until the
+    /// striking walk ends: `LIST`'s cell.
+    pub(crate) fn word(&self, id: IndexId) -> Option<(bool, u64, bool)> {
         let at = self.find(id)?;
         // The plant: a vetoed tree keeps its word.
         let state = self.states.state(at);
         let converged = state == AttachState::Converged
             || (cfg!(inf_canary_ddl_word_kept_on_veto) && state == AttachState::Vetoed);
         let open = converged && !self.entries[at].lost_rebuild;
-        Some((open, self.entries[at].walk_end))
-    }
-
-    /// Whether `id`'s copy is *kept* (ADR-0227 D18): a struck copy keeps
-    /// its bit until the striking walk ends. `LIST`'s cell.
-    pub(crate) fn kept(&self, id: IndexId) -> Option<bool> {
-        self.find(id).map(|at| self.states.kept(at) != Kept::No)
+        Some((open, self.entries[at].walk_end, self.states.kept(at) != Kept::No))
     }
 
     /// `FLUSH*`: every tree emptied, every state as it was.

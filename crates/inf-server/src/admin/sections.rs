@@ -918,6 +918,28 @@ fn ckpt_gauge_lines(text: &mut String, node: &NodeInfo) {
     push(text, &format!("log_segments_live:{}", node.log_segments_live.get()));
 }
 
+/// `INFO` — the index lifecycle's lines: restarts, rebuilds asked and stop
+/// marks (ADR-0216 D5, D6; ADR-0227 D21).
+fn index_lifecycle_lines(text: &mut String, ks: &Keyspace, idx: &inf_store::IdxCounters) {
+    // A loss's parked walks this cell queued again (ADR-0216 D5).
+    push(text, &format!("idx_cell_restarts:{}", idx.cell_restarts));
+    // Rebuilds a loss or a degrade asked of the node (ADR-0216 D6).
+    push(text, &format!("idx_rebuild_requests:{}", idx.rebuild_requests));
+    // Stop marks (ADR-0227 D21): copies a mark parked, copies it spared
+    // (their bit set), and two gauges: this cell's marks standing, and
+    // converged copies whose word waits for the log.
+    push(text, &format!("idx_stop_parked:{}", idx.stop_parked));
+    push(text, &format!("idx_stop_spared:{}", idx.stop_spared));
+    #[cfg(feature = "doc")]
+    {
+        let marks = ks.idx_stop_reports(&ks.idx_slot_ranks()).count();
+        push(text, &format!("idx_stop_marks:{marks}"));
+        push(text, &format!("idx_words_waiting_log:{}", ks.idx_words_waiting_log()));
+    }
+    #[cfg(not(feature = "doc"))]
+    let _ = ks;
+}
+
 /// `INFO` — the index stat lines.
 fn index_stat_lines(text: &mut String, ks: &Keyspace) {
     // ADR-0227 D8: index-maintenance counters, cell-scope fold
@@ -946,21 +968,7 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_prune_void:{}", idx.prune_void));
         push(text, &format!("idx_bracket_lost:{}", idx.bracket_lost));
         push(text, &format!("idx_window_refused:{}", idx.window_refused));
-        // A loss's parked walks this cell queued again (ADR-0216 D5).
-        push(text, &format!("idx_cell_restarts:{}", idx.cell_restarts));
-        // Rebuilds a loss or a degrade asked of the node (ADR-0216 D6).
-        push(text, &format!("idx_rebuild_requests:{}", idx.rebuild_requests));
-        // Stop marks (ADR-0227 D21): copies a mark parked, copies it spared
-        // (their bit set), and two gauges: this cell's marks standing, and
-        // converged copies whose word waits for the log.
-        push(text, &format!("idx_stop_parked:{}", idx.stop_parked));
-        push(text, &format!("idx_stop_spared:{}", idx.stop_spared));
-        #[cfg(feature = "doc")]
-        {
-            let marks = ks.idx_stop_reports(&ks.idx_slot_ranks()).count();
-            push(text, &format!("idx_stop_marks:{marks}"));
-            push(text, &format!("idx_words_waiting_log:{}", ks.idx_words_waiting_log()));
-        }
+        index_lifecycle_lines(text, ks, &idx);
         push(text, &format!("idx_reserve_chunks:{}", idx.reserve_chunks));
         push(text, &format!("idx_bracket_commits:{}", idx.bracket_commits));
         push(text, &format!("idx_reserve_refused:{}", idx.reserve_refused));
