@@ -2333,6 +2333,10 @@ ordered_rows=(
   # A revocation visits no holder: a writer's step returns no hold (ADR-0229 D9). Planted, it
   # returns the revoked version's holds in the writer's step.
   "inf_canary_reply_eager_revoke crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap returns no hold"
+  # No byte of a streamed frame enters `out` at its open: the bulk header leads the first chunk,
+  # so a stream lost before it answers one whole error (ADR-0229 D4). Planted, the header is
+  # written at the open, and a lost stream's client reads a header and then the refusal.
+  "inf_canary_reply_early_bulk_header crate-test inf-server lib a_stream_lost_before_its_first_byte_answers_one_whole_tryagain one whole refusal"
   # A stream's open asks own bytes for what its emitter keeps, the least charge for a nested
   # document, before any step (ADR-0229 D9, I23). Planted, the open asks nothing for the
   # emitter, so the stream of a document two containers deep is charged nothing.

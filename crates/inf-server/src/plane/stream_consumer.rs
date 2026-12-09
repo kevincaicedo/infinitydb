@@ -148,13 +148,23 @@ impl ConsumerStreams {
         }
         let landed = match result {
             StreamResult::Chunk(chunk) => {
+                let bytes = chunk.bytes();
+                // The plant: the header went at the open, so the first
+                // chunk's own is skipped.
+                #[cfg(inf_canary_reply_early_bulk_header)]
+                let bytes = if sequence == 0 {
+                    let header = bytes.windows(2).position(|pair| pair == b"\r\n");
+                    &bytes[header.map_or(0, |at| at + 2)..]
+                } else {
+                    bytes
+                };
                 let receiver = &mut self.entry.receiver;
                 debug_assert!(receiver.is_empty(), "a step is staged only with the receiver free");
                 debug_assert!(
-                    receiver.capacity() >= chunk.bytes().len(),
+                    receiver.capacity() >= bytes.len(),
                     "the receiver holds a chunk without growing",
                 );
-                receiver.extend_from_slice(chunk.bytes());
+                receiver.extend_from_slice(bytes);
                 Landed::Chunk { last: chunk.last() }
             }
             StreamResult::Cancelled => Landed::Cancelled,
@@ -463,7 +473,7 @@ pub(super) async fn stream_front<O: PlaneObserver + 'static, F: SegmentFs + Clon
     entry: EntryTaken,
 ) -> Settled {
     let outcome = waiter.await;
-    let OwnedOutcome::Stream { stream, .. } = outcome else {
+    let OwnedOutcome::Stream { stream, length } = outcome else {
         if shared.with_conn(key, |conn| conn.streams.give_back(entry)).is_none() {
             return Settled::Vacant;
         }
@@ -472,6 +482,14 @@ pub(super) async fn stream_front<O: PlaneObserver + 'static, F: SegmentFs + Clon
     if shared.with_conn(key, |conn| conn.streams.open(&entry, stream)).is_none() {
         return Settled::Vacant;
     }
+    // No byte of the frame enters `out` at the open: its bulk header leads
+    // the first chunk, so a stream lost before it answers one whole error
+    // (ADR-0229 D4). The plant: the header written here, from the frame's
+    // length.
+    #[cfg(inf_canary_reply_early_bulk_header)]
+    let _ = shared.with_conn(key, |conn| conn.early_bulk_header_for_plant(length));
+    #[cfg(not(inf_canary_reply_early_bulk_header))]
+    let _ = length;
     let end = pull_stream(shared, key, to).await;
     let Some(sends) = shared.with_conn(key, |conn| {
         conn.streams.give_back(entry);

@@ -135,6 +135,42 @@ fn a_remote_json_get_streams_to_a_slow_reader_byte_for_byte() {
     assert!(wire <= 2 * chunk, "the scratch keeps about one chunk: {wire} B");
 }
 
+/// A stream lost before its first byte answers one whole `-TRYAGAIN`
+/// (ADR-0229 D4): no byte of the frame enters `out` at the open, its bulk
+/// header leading the first chunk. The owner opens the stream, its database
+/// is flushed before the first step, and that `Next` answers `Released`: the
+/// client reads the refusal alone, then its next command's reply.
+#[test]
+fn a_stream_lost_before_its_first_byte_answers_one_whole_tryagain() {
+    let mut rig = Rig::new(2);
+    rig.accept(0, REMOTE);
+    rig.accept(1, LOCAL);
+    let (key, _) = stored(&mut rig);
+    rig.send(0, REMOTE, &frame(&[b"JSON.GET", &key]));
+    let mut rounds = 0;
+    while rig.cells[1].plane.reply_streams_for_sim().1 == 0 {
+        assert!(rounds < ROUNDS_MAX, "the owner opened no stream");
+        rig.rounds(1);
+        rounds += 1;
+    }
+    let heard = rig.cells[1].plane.shared.observer.borrow().chunks.len();
+    assert_eq!(heard, 0, "engagement: the source is lost before the first step");
+    rig.cells[1].plane.shared.store.borrow_mut().flush_all(inf_foundation::time::Nanos(1));
+    let refusal = inf_wire::Refusal::CapacityBusy(inf_wire::Domain::Reply).render();
+    let want = format!("-{refusal}\r\n").into_bytes();
+    let wire = read_settled(&mut rig, 0, REMOTE, want.len());
+    assert!(
+        wire == want,
+        "one whole refusal, no byte of the frame: {:?}",
+        String::from_utf8_lossy(&wire)
+    );
+    rig.send(0, REMOTE, &frame(&[b"PING"]));
+    let pong = read_reply(&mut rig, 0, REMOTE, want.len(), 7);
+    assert_eq!(pong, b"+PONG\r\n", "the connection stays");
+    let heard = rig.cells[1].plane.shared.observer.borrow();
+    assert_eq!((heard.begun, heard.ended, heard.aborted), (1, 0, 1), "the stream ended lost");
+}
+
 /// A stream keeps its pipeline's order (ADR-0229 D5, one entry a
 /// connection): `PING`, a streamed `JSON.GET`, a `SET` its owner executes,
 /// `SELECT 1`, the same `JSON.GET` in database 1 and `PING` arrive in one

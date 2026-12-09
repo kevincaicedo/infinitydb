@@ -665,6 +665,20 @@ impl Conn {
         true
     }
 
+    /// The plant `reply_early_bulk_header`: a streamed frame's bulk header
+    /// `$<text>\r\n` written into `out` at the open, its text's length
+    /// read back from the frame's `length`: header, text and trailer.
+    #[cfg(inf_canary_reply_early_bulk_header)]
+    pub(super) fn early_bulk_header_for_plant(&mut self, length: u64) {
+        let text = (1..=20u64)
+            .filter_map(|digits| length.checked_sub(digits + 5))
+            .find(|text| text.to_string().len() as u64 + 5 + text == length)
+            .expect("a frame's length is a bulk's");
+        let Some(link) = self.slot.parts().link() else { return };
+        let header = format!("${text}\r\n");
+        RespWriter::new(link.out.open(), self.cx.proto).encoded(header.as_bytes());
+    }
+
     /// Whether the copied chunk's bytes left `out`, or the slot stopped
     /// sending: the receiver is then free and the stream Idle.
     pub(super) fn stream_sent(&mut self) -> bool {
