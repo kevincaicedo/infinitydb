@@ -1,11 +1,11 @@
 //! A store's mutators borrow their cell (ADR-0224 D1, D2), and a stored
 //! body is freed, moved or edited only with the hold table's answer
-//! (ADR-0212 D9 with A1).
+//! (ADR-0229 D9).
 //!
 //! A cell holds up to sixteen databases and its named namespaces, each a
 //! [`CellStore`] with its own arenas. A step that retires a version a reader
 //! still holds may have to free a version that lies in another store of the
-//! cell (ADR-0212 D9: one retained account and one order a cell), so a step
+//! cell (ADR-0229 D9: one retained account and one order a cell), so a step
 //! that can free, move or edit a stored body borrows every arena of its
 //! cell. [`StoreMut`] is that borrow: the store a command or a loop lends,
 //! the cell's [`CellHolds`] and [`OtherArenas`], the cell's other stores
@@ -23,7 +23,7 @@
 //! that frees or edits a body without asking does not compile. A version a
 //! reader holds is retired Held: its bytes stay at their address, its
 //! charge enters the retained account, and its store's report no longer
-//! counts it (ADR-0212 OD-13).
+//! counts it (ADR-0229 OD-13).
 
 use core::ops::Deref;
 use std::rc::Rc;
@@ -71,7 +71,7 @@ pub enum ArenaKind {
     Doc,
 }
 
-/// A stored version's identity in its cell (ADR-0212 A1.3): its store, the
+/// A stored version's identity in its cell (ADR-0229 D9): its store, the
 /// store's instance, the arena and the address (a tree's root reference).
 /// A freed address is recycled and a flush re-mints the instance, so a
 /// listed key is never a later version's: a live version a flush took stays
@@ -112,7 +112,7 @@ impl VersionKey {
 }
 
 /// The hold table's answer for a step about to free, move or edit a
-/// version's body (ADR-0212 D9). Not `Copy`, and built only by
+/// version's body (ADR-0229 D9). Not `Copy`, and built only by
 /// [`CellHolds::answer`].
 #[derive(Debug)]
 #[must_use = "a free, move or edit of a stored body takes the hold table's answer"]
@@ -149,7 +149,7 @@ pub struct HeldMark {
 /// Bytes a [`HeldArena`] keeps for retired versions, in its store
 /// report's units: `report()` subtracts each from
 /// its field, so a held retirement lowers `used_bytes` as an inline free
-/// would and the retained free moves it no further (ADR-0212 OD-13).
+/// would and the retained free moves it no further (ADR-0229 OD-13).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Retained {
     /// Requested bytes and allocations of record extents
@@ -311,7 +311,7 @@ enum Body {
     Doc(DocPayload),
 }
 
-/// A version's place in the retained account (ADR-0212 D9 with A1).
+/// A version's place in the retained account (ADR-0229 D9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EntryState {
     /// Still its key's version; a reader holds it.
@@ -346,7 +346,7 @@ struct Entry {
     body: Option<Body>,
     charge_bytes: u64,
     /// Held: the injected clock of the latest pull by a stream that holds
-    /// it; a tie is broken by `retire_seq` (ADR-0212 A1.2).
+    /// it; a tie is broken by `retire_seq` (ADR-0229 D9).
     fresh_ms: u64,
     retire_seq: u64,
     /// The stream that captured it last, its holds on it, and its latest
@@ -465,7 +465,7 @@ impl Thread {
 }
 
 /// A read stream's key in its cell's hold table, the plane's: the store
-/// sees no stream (ADR-0212 D9).
+/// sees no stream (ADR-0229 D9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HoldOwner(pub u64);
 
@@ -478,7 +478,7 @@ pub struct HoldId {
     owner: HoldOwner,
 }
 
-/// What a stream's own step reads of its holds (ADR-0212 A1.4).
+/// What a stream's own step reads of its holds (ADR-0229 D9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pulled {
     /// Every source is its own: each Held one is stamped with this pull.
@@ -488,7 +488,7 @@ pub enum Pulled {
     Released,
 }
 
-/// One retiring step's work (ADR-0212 A1.4): the versions its cap rule
+/// One retiring step's work (ADR-0229 D9): the versions its cap rule
 /// freed, at most ⌈its charge ÷ the least charge⌉, and the holds it
 /// returned, none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -498,7 +498,7 @@ pub struct StepWork {
     pub holds_returned: u32,
 }
 
-/// One MAINTAIN turn's release (ADR-0212 D9): at least one Queued version,
+/// One MAINTAIN turn's release (ADR-0229 D9): at least one Queued version,
 /// then until `REPLY_RELEASES_PER_TURN` versions or one maximum value's
 /// bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -507,7 +507,7 @@ pub struct TurnWork {
     pub bytes_freed: u64,
 }
 
-/// The cell's hold table (ADR-0212 D9 with A1), owned by the keyspace and
+/// The cell's hold table (ADR-0229 D9), owned by the keyspace and
 /// lent with every store; its entry slab and listing are capped containers
 /// of the cell's census (ADR-0163 D2).
 ///
@@ -524,12 +524,12 @@ pub struct CellHolds {
     live: Thread,
     held: Thread,
     queue: Thread,
-    /// The retained account, bytes charged (ADR-0212 A1.1), and its cap,
+    /// The retained account, bytes charged (ADR-0229 D9), and its cap,
     /// `REPLY_RETAINED_BYTES_MAX`: one maximum reply, at least 128 MiB.
     retained_charge_bytes: u64,
     retained_cap_bytes: u64,
     /// The account's high water, the cell's: at most the cap plus the one
-    /// version a step is retiring (ADR-0212 D9's bound).
+    /// version a step is retiring (ADR-0229 D9's bound).
     retained_high_water_bytes: u64,
     /// The plant's switch: a multi-key DEL's cap rule deferred to its end.
     #[cfg(inf_canary_reply_del_cap_once)]
@@ -558,7 +558,7 @@ impl core::fmt::Debug for CellHolds {
 
 impl CellHolds {
     /// An empty table whose cap is one maximum reply of `cfg`, and at least
-    /// 128 MiB (ADR-0212 D9), its entry slab and listing on `census`, each
+    /// 128 MiB (ADR-0229 D9), its entry slab and listing on `census`, each
     /// of the cap over the least charge, plus one, entries, built whole by
     /// steps before it serves.
     ///
@@ -659,7 +659,7 @@ impl CellHolds {
         self.last_retirement
     }
 
-    /// The most versions one retiring step may free (ADR-0212 A1.4).
+    /// The most versions one retiring step may free (ADR-0229 D9).
     #[must_use]
     pub fn step_frees_max(charge_bytes: u64) -> u64 {
         charge_bytes.div_ceil(REPLY_RETAINED_CHARGE_BYTES_MIN)
@@ -687,7 +687,7 @@ impl CellHolds {
         HoldId { entry: at, owner }
     }
 
-    /// A stream's own step (ADR-0212 A1.4) in `store`, the store its step
+    /// A stream's own step (ADR-0229 D9) in `store`, the store its step
     /// lends: it reads every hold's entry, ends `Released` on a lost source,
     /// and otherwise stamps each Held version it holds with this pull. A
     /// source is lost when its bytes are freed (Gone) or when its entry
@@ -814,7 +814,7 @@ impl CellHolds {
     }
 
     /// A version's charge: the bytes its free releases, at least the least
-    /// charge (ADR-0212 A1.1).
+    /// charge (ADR-0229 D9).
     fn charge(bytes: u64) -> u64 {
         // The plant: a version charged its bytes alone, so the queue holds
         // more versions than the cap over the least charge, and one
@@ -827,7 +827,7 @@ impl CellHolds {
 
     /// A held retirement: the entry leaves the listing, is charged, and
     /// joins the Held order at its capturer's latest pull while that stream
-    /// still holds it, else at the retirement (ADR-0212 A1.2).
+    /// still holds it, else at the retirement (ADR-0229 D9).
     fn retire_held(&mut self, mark: HeldMark, body: Body, bytes: u64) -> u64 {
         let charge = Self::charge(bytes);
         let (seq, now) = (self.next_retire, self.now_ms);
@@ -857,7 +857,7 @@ impl CellHolds {
         charge
     }
 
-    /// The cap rule's next victim (ADR-0212 A1.2): the cell's oldest Queued
+    /// The cap rule's next victim (ADR-0229 D9): the cell's oldest Queued
     /// version, else its least fresh Held one, whichever store holds it.
     fn cap_victim(&self, lent: Lent) -> Option<EntryId> {
         // The plant: the order read over the lent store's versions alone.
@@ -875,7 +875,7 @@ impl CellHolds {
 
     /// Takes a retained version's bytes back: a Queued entry leaves; a Held
     /// one is revoked, Gone until its last hold returns, its holders
-    /// visited by no one (ADR-0212 A1.2). Returns the key, the body to free
+    /// visited by no one (ADR-0229 D9). Returns the key, the body to free
     /// where it lies, its bytes and the holds returned.
     fn take_retained(&mut self, at: EntryId) -> (VersionKey, Body, u32) {
         let state = entry(&self.entries, at).state;
@@ -1043,7 +1043,7 @@ impl CellLend<'_> {
         dbs + self.others.named.iter().map(|side| side.len()).sum::<usize>()
     }
 
-    /// Retires a record extent (ADR-0212 D9): unheld, freed inline; held,
+    /// Retires a record extent (ADR-0229 D9): unheld, freed inline; held,
     /// kept at its address, charged, out of its store's report, and the cap
     /// rule runs.
     pub(crate) fn retire_record(
@@ -1088,7 +1088,7 @@ impl CellLend<'_> {
         }
     }
 
-    /// A held retirement's cap rule, in its step (ADR-0212 D9, A1.2): while
+    /// A held retirement's cap rule, in its step (ADR-0229 D9): while
     /// the account is over its cap, the cell's oldest Queued version is
     /// freed, else its least fresh Held one revoked, each where it lies. So
     /// a multi-key step passes the cap by at most the version it retires,
@@ -1124,7 +1124,7 @@ impl CellLend<'_> {
         self.holds.last_retirement = work;
     }
 
-    /// A MAINTAIN turn (ADR-0212 D9): Queued versions freed oldest first,
+    /// A MAINTAIN turn (ADR-0229 D9): Queued versions freed oldest first,
     /// each where it lies, at least one, then until
     /// `REPLY_RELEASES_PER_TURN` versions or one maximum value's bytes.
     pub(crate) fn release_turn(&mut self) -> TurnWork {
@@ -1149,7 +1149,7 @@ impl CellLend<'_> {
     /// The retained free of `body` where it lies: in the lent store, or in
     /// the other store its key names, found by id. Its instance is asserted
     /// there (a free in another instance frees another version's bytes),
-    /// and it moves no store's report (ADR-0212 OD-13).
+    /// and it moves no store's report (ADR-0229 OD-13).
     fn free_where_it_lies(&mut self, own: Option<&mut Own<'_>>, key: VersionKey, body: Body) {
         if let Some(own) = own.filter(|own| own.key.store == key.store) {
             assert_eq!(own.key.instance, key.instance, "a retained free in another store instance");
@@ -1166,7 +1166,7 @@ impl CellLend<'_> {
     }
 
     /// Unlinks and uncharges the lent store's retained entries before its
-    /// arenas are reset or dropped (ADR-0224 D2, ADR-0212 A1.3): a Held
+    /// arenas are reset or dropped (ADR-0224 D2, ADR-0229 D9): a Held
     /// version leaves with the arena, Gone while a hold names it, and a
     /// Queued one is free. A live version is not visited: it stays listed
     /// under the instance it was captured in, which no later key of the
@@ -1212,7 +1212,7 @@ impl CellLend<'_> {
     }
 
     /// A flush: the store's retained entries unlinked and uncharged, then
-    /// its arenas replaced whole under a new instance (ADR-0212 A1.3).
+    /// its arenas replaced whole under a new instance (ADR-0229 D9).
     pub(crate) fn reset_store(&mut self, store: &mut CellStore) {
         self.unlink_store(store);
         store.arena = HeldArena::new(store.cfg.arena, ArenaKind::Record);
@@ -1637,7 +1637,7 @@ impl CellStores {
     }
 
     /// Drops every store, each after unlinking its retained entries: the
-    /// cell's teardown, which no hold outlives (ADR-0212 D9).
+    /// cell's teardown, which no hold outlives (ADR-0229 D9).
     pub(crate) fn drop_all(&mut self, holds: &mut CellHolds) {
         self.drop_all_named(holds);
         for db in 0..self.dbs.len() {
@@ -1662,7 +1662,7 @@ impl CellStores {
 #[cfg(test)]
 mod cap_tests {
     // The retained account's cap rule, its Held order and MAINTAIN's turn
-    // (ADR-0212 D9 with A1.1, A1.2, A1.4), each read against a value worked
+    // (ADR-0229 D9), each read against a value worked
     // out by hand from the rule, with no model.
 
     use inf_foundation::CellId;
@@ -1765,7 +1765,7 @@ mod cap_tests {
     }
 
     /// A flush unlinks its store's Held and Queued versions in its step
-    /// (ADR-0212 A1.3): they leave the account with its arena, a Held one
+    /// (ADR-0229 D9): they leave the account with its arena, a Held one
     /// Gone while its hold remains, a Queued one free. It visits no live
     /// version: that entry stays listed under the store's old instance, and
     /// its holder learns `Released` at its own pull, by the instance, as a
@@ -1814,7 +1814,7 @@ mod cap_tests {
     }
 
     /// A dropped namespace has no lend, so a stream holding its versions
-    /// reads `Released` at its own step (ADR-0212 A1.3): its live version's
+    /// reads `Released` at its own step (ADR-0229 D9): its live version's
     /// entry stays until the hold returns.
     #[test]
     fn a_dropped_stores_holder_reads_released() {
@@ -1832,7 +1832,7 @@ mod cap_tests {
         assert_eq!(holds(&mut ks).entries().0, 0);
     }
 
-    /// A multi-key DEL applies the cap rule after each key (ADR-0212 D9's
+    /// A multi-key DEL applies the cap rule after each key (ADR-0229 D9's
     /// bound): two Queued versions fill the cap, then a DEL of two held keys
     /// of the same charge frees one Queued version after each, and the
     /// account passes its cap by at most the one version a key retires. A
@@ -1869,7 +1869,7 @@ mod cap_tests {
     }
 
     /// A version a reader holds leaves its store's `maxmemory` comparable at
-    /// its retirement, as an inline free would (ADR-0212 OD-13): a namespace
+    /// its retirement, as an inline free would (ADR-0229 OD-13): a namespace
     /// near its `MAXMEMORY` whose stalled reader holds an overwritten value
     /// is not flagged and refuses no write; the cap then frees that version
     /// from another store's step, and the namespace's report does not move.
@@ -1995,7 +1995,7 @@ mod cap_tests {
         assert_eq!(pull(&mut ks, Lent::Db(0), 3, &third, 21), Pulled::Sources);
     }
 
-    /// FM2 (ADR-0212 A1.4): a retiring step frees at most ⌈its charge ÷ the
+    /// FM2 (ADR-0229 D9): a retiring step frees at most ⌈its charge ÷ the
     /// least charge⌉ versions. Eight one-byte versions Queued, then one of
     /// twice the least charge retired Held: charged at least the least charge
     /// each, the queue holds two of them and the step frees three; charged
@@ -2027,7 +2027,7 @@ mod cap_tests {
     }
 
     /// A MAINTAIN turn frees Queued versions oldest first, at least one, then
-    /// until its count or one maximum value's bytes (ADR-0212 D9).
+    /// until its count or one maximum value's bytes (ADR-0229 D9).
     #[test]
     fn a_maintain_turn_stops_at_its_count_or_one_maximum_value() {
         let mut ks = Keyspace::new(
@@ -2115,7 +2115,7 @@ mod tests {
         assert_eq!(ks.ns_store(NsId(17)).map(|s| s.len()), Some(0));
     }
 
-    /// ADR-0212 D9: while the cell holds no read hold, the answer is one
+    /// ADR-0229 D9: while the cell holds no read hold, the answer is one
     /// load and one branch and never reads the listing. The test lists a
     /// version under a hold count of zero, a state no capture leaves, so an
     /// answer that probes anyway (the canary's build) reads it and answers
@@ -2253,7 +2253,7 @@ mod tests {
     }
 
     /// A held retirement lowers its store's report as an inline free would,
-    /// and the retained free moves it no further (ADR-0212 OD-13). Two cells
+    /// and the retained free moves it no further (ADR-0229 OD-13). Two cells
     /// take the same writes; in one a reader holds the string's, the tape's
     /// and the tree's versions before each is overwritten. After the
     /// overwrites both reports agree on every field the comparable reads,

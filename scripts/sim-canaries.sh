@@ -2032,29 +2032,29 @@ ordered_rows=(
   # A boot's wait for a data directory's last owner is refused at its bound (ADR-0222 D2).
   # Planted, it has none.
   "inf_canary_owner_wait_unbounded crate-test infinityd bin a_lock_held_past_the_bound_is_refused_and_changes_nothing no refusal at the bound"
-  # ADR-0212 D7 (K16): a fan leg draws on the general bytes and waits there.
+  # ADR-0229 D7 (K16): a fan leg draws on the general bytes and waits there.
   "inf_canary_pair_fan_leg_general crate-test inf-server lib a_fan_leg_never_waits_on_general_bytes the leg waited on bytes"
-  # In DST (ADR-0212 F11): two cells publish maximum messages to each other's channels and the
+  # In DST (ADR-0229 F11): two cells publish maximum messages to each other's channels and the
   # key is lowered while they are parked; a leg on the general bytes finds the pair full of the
   # INF.PUBs and is refused, which the reserve's count, summed over the cells, reads.
   "inf_canary_pair_fan_leg_general m45-request-bytes fan.reserve"
-  # ADR-0212 D7 (K19): a fresh frame that fits passes an older waiter.
+  # ADR-0229 D7 (K19): a fresh frame that fits passes an older waiter.
   "inf_canary_pair_fifo_bypassed crate-test inf-server lib a_frame_that_does_not_fit_waits_and_no_later_frame_passes_it passed an older waiter"
-  # In DST (ADR-0212 F10), the grant schedule with the owner held: a 1 B SET fits the room two
+  # In DST (ADR-0229 F10), the grant schedule with the owner held: a 1 B SET fits the room two
   # maximum frames leave, stages past the waiting third, and its reply is read first.
   "inf_canary_pair_fifo_bypassed m45-request-bytes pair.grant"
-  # In DST (ADR-0212 F1): a general op stages whatever the room, its bytes charged. The flood's
+  # In DST (ADR-0229 F1): a general op stages whatever the room, its bytes charged. The flood's
   # maximum frames, 10 to 12 an origin toward one owner, stage at once, past 3 x Fmax.
   "inf_canary_pair_fit_ignored m45-request-bytes pair.bound"
-  # ADR-0212 D7 (K18): `Fmax` is the configured frame bound alone, below
+  # ADR-0229 D7 (K18): `Fmax` is the configured frame bound alone, below
   # two program frames under a lowered key.
   "inf_canary_pair_fmax_configured crate-test inf-server lib a_lowered_key_keeps_two_program_frames_a_pair a program frame passes Fmax"
-  # In DST (ADR-0212 F9), the rename schedule under 1mb with the owner held: the second put
+  # In DST (ADR-0229 F9), the rename schedule under 1mb with the owner held: the second put
   # waits behind the first, one maximum value on the pair.
   "inf_canary_pair_fmax_configured m45-request-bytes pair.floor"
-  # ADR-0212 D7 (K9): a data op stages with no charge to its pair's bytes.
+  # ADR-0229 D7 (K9): a data op stages with no charge to its pair's bytes.
   "inf_canary_pair_uncharged crate-test inf-server lib a_staged_op_holds_its_frame_until_its_reply_drains the pair charge is the frame"
-  # ADR-0212 D7: a pair whose charge settles wakes its FIFO's head. Planted, it wakes none: the
+  # ADR-0229 D7: a pair whose charge settles wakes its FIFO's head. Planted, it wakes none: the
   # flood's head waits for ever, its connection never read again, and the flood's parse wait
   # reads F4's quiescence.
   "inf_canary_pair_wake_dropped m45-request-bytes quiescence.flood-parse"
@@ -2229,14 +2229,14 @@ ordered_rows=(
   "inf_canary_push_unsub_at_dispatch m45-push-order order.unsub_point --sweep 32"
   "inf_canary_push_unsub_drops_cell crate-test inf-server lib an_unsubscribe_leaves_the_connections_other_name_reached order.reach_after_confirm: a publish run after the confirmation"
   "inf_canary_push_unsub_drops_cell m45-push-order order.reach_after_confirm"
-  # In DST (ADR-0212 F1): the queue's byte mark is never read, so only the count disarms the
+  # In DST (ADR-0229 F1): the queue's byte mark is never read, so only the count disarms the
   # receive, and the queue client's maximum SETs queue past the mark, one frame and one receive
   # buffer (F1's bound under the deviation from D7). At the lane seed three maximum SETs queue
   # (45 % over the bound); planted, 11 of 13 seeds read red, the other two queue two frames.
   "inf_canary_queue_bytes_unmarked m45-request-bytes queue.bound"
-  # ADR-0212 D7 (K29): a command the pump holds leaves its queue's charge.
+  # ADR-0229 D7 (K29): a command the pump holds leaves its queue's charge.
   "inf_canary_queue_held_uncharged crate-test inf-server lib a_held_command_stays_charged_until_its_release the held command left"
-  # ADR-0212 D7: RESPOND arms a due receive only below both of its queue's high waters. Planted,
+  # ADR-0229 D7: RESPOND arms a due receive only below both of its queue's high waters. Planted,
   # it arms without reading the queue, so a buffer parsed after the pop that made the receive
   # due arms it over the mark: by the remote-first pass, and by a stall's end.
   "inf_canary_queue_rearm_due_over_mark crate-test inf-server lib a_tail_parsed_after_a_remote_first_pop_withdraws_the_rearm armed with its queue at a high water"
@@ -2308,37 +2308,37 @@ ordered_rows=(
   # Planted, the loaded trees stay live over the record they did not take.
   "inf_canary_replay_refusal_keeps_live crate-test inf-store test:index_sidecar one_refused_tail_record_discards_every_loaded_tree a loaded tree kept after a refused record"
   # The hold table's answer while its cell holds no read hold is one load and one branch: it
-  # never reads the listing (ADR-0212 D9). Planted, the branch is gone and every free or rewrite
+  # never reads the listing (ADR-0229 D9). Planted, the branch is gone and every free or rewrite
   # probes the listing; the store-tier test sees a listing it must not read. Its cost is read
   # on the shipped node apart, on a quiet box.
   "inf_canary_reply_answer_probes_always crate-test inf-store lib an_answer_with_no_hold_in_the_cell_reads_no_listing"
-  # The retained cap's order is the cell's, over every store (ADR-0212 D9, A1.2; ADR-0224 D1).
+  # The retained cap's order is the cell's, over every store (ADR-0229 D9; ADR-0224 D1).
   # Planted, a victim in another store is left for that store's next step, and the step ends
   # with the account over its cap.
   "inf_canary_reply_cap_other_store_later crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap at most its cap"
   # Planted, the cap reads the lent store's versions alone: a Queued version in another store
   # waits while the step revokes its own Held one.
   "inf_canary_reply_cap_own_store_only crate-test inf-store lib the_cap_frees_the_oldest_queued_version_in_another_store_first the Queued version freed"
-  # The cap frees the oldest Queued version before it revokes a Held one (ADR-0212 A1.2).
+  # The cap frees the oldest Queued version before it revokes a Held one (ADR-0229 D9).
   # Planted, it skips the queue and revokes a Held version while a Queued one waits.
   "inf_canary_reply_cap_skips_queued crate-test inf-store lib the_cap_frees_the_oldest_queued_version_in_another_store_first the Queued version freed"
-  # A version is charged at least the least charge (ADR-0212 A1.1), so a retiring step frees at
+  # A version is charged at least the least charge (ADR-0229 D9), so a retiring step frees at
   # most its charge over it in versions. Planted, a version is charged its bytes, and one step
   # keeps more versions than the cap over the least charge, and frees past its bound.
   "inf_canary_reply_charge_below_floor crate-test inf-store lib a_retiring_step_frees_at_most_its_charge_over_the_least_charge over the least charge"
   # A multi-key DEL applies the cap rule after each key, so the step passes the retained cap by
-  # at most the one version it is retiring (ADR-0212 D9). Planted, the rule runs once after the
+  # at most the one version it is retiring (ADR-0229 D9). Planted, the rule runs once after the
   # last key, and the account's high water passes the cap by every key's version.
   "inf_canary_reply_del_cap_once crate-test inf-store lib a_multi_key_del_applies_the_cap_rule_after_each_key more than the one version"
-  # A revocation visits no holder: a writer's step returns no hold (ADR-0212 A1.4). Planted, it
+  # A revocation visits no holder: a writer's step returns no hold (ADR-0229 D9). Planted, it
   # returns the revoked version's holds in the writer's step.
   "inf_canary_reply_eager_revoke crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap returns no hold"
-  # A flush's holders learn at their own pull, a live version's by the store's instance (ADR-0212
+  # A flush's holders learn at their own pull, a live version's by the store's instance (ADR-0229
   # A1.3). Planted, the pull reads the entry's state alone, and a flushed live version's holder
   # reads on in the new arena.
   "inf_canary_reply_flush_keeps_holds crate-test inf-store lib a_flushed_source_is_lost_at_its_holders_pull flushed live source"
   # A held retirement lowers its store's `maxmemory` comparable as an inline free would, and the
-  # retained free moves it no further (ADR-0212 OD-13). Planted, the arena's retained versions
+  # retained free moves it no further (ADR-0229 OD-13). Planted, the arena's retained versions
   # stay in its report, and a hold flags its namespace.
   "inf_canary_reply_retained_in_comparable crate-test inf-store lib a_held_version_leaves_its_namespace_budget_at_its_retirement flagged its namespace"
   # The count clause reads the stale order's head (ADR-0229 D9): the read stream longest without a
@@ -2364,7 +2364,7 @@ ordered_rows=(
   # An ended stream leaves the stale order in the step that ends it. Planted, the unlink is gone, and
   # the end's debug assert fires.
   "inf_canary_reply_stream_victim_stays_on_order crate-test inf-store lib an_ended_stream_leaves_the_stale_order an ended stream leaves the stale order"
-  # A victim's named store is found by its id (ADR-0212 D9). Planted, it is taken by its
+  # A victim's named store is found by its id (ADR-0229 D9). Planted, it is taken by its
   # position, the free lands in another store, and the instance assert fires.
   "inf_canary_reply_victim_store_by_position crate-test inf-store lib a_victim_in_a_named_store_is_found_by_its_id another store instance"
   # ADR-0139 D5: a refused admit gives back every chunk its trees took.

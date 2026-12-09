@@ -355,7 +355,7 @@ pub const FAN_RESERVE_PER_PEER: u32 = 1;
 pub const FABRIC_CREDITS_PER_PEER: u32 = 1024;
 
 /// Progress credits per directed cell pair of the shipped binary's mesh
-/// (ADR-0212 D3, OD-2): 16, at most 16 chunks of a pair's streams in
+/// (ADR-0229 D3, OD-2): 16, at most 16 chunks of a pair's streams in
 /// flight at once. Unit: progress requests in flight. Owner: `infinityd`'s
 /// mesh constant, built through `checked_mesh_config`. Crossing: a stream's
 /// Next or Cancel waits for a credit in the fair cursor's turn; a data op
@@ -373,7 +373,7 @@ pub const FABRIC_PROGRESS_CREDITS_PER_PEER: u32 = 16;
 pub const FABRIC_CREDITS_PER_PEER_MAX: u32 = 1_536;
 
 /// Frames of `Fmax` one origin's general data ops toward one peer hold in
-/// bytes at most, `k` (ADR-0212 D7): a pair's account admits a general op
+/// bytes at most, `k` (ADR-0229 D7): a pair's account admits a general op
 /// while its general bytes in flight and the op's encoded frame fit
 /// `k × Fmax`, or while its general lane holds none. Unit: frames of
 /// [`frame_bytes_max`] per directed cell pair. Owner: the plane's
@@ -383,7 +383,7 @@ pub const FABRIC_CREDITS_PER_PEER_MAX: u32 = 1_536;
 pub const PAIR_BYTES_FRAMES: u64 = 2;
 
 /// Argument bytes of the largest frame a plane program builds from a stored
-/// value (ADR-0212 D7), whatever `proto-max-bulk-len` says: a move's put or
+/// value (ADR-0229 D7), whatever `proto-max-bulk-len` says: a move's put or
 /// conditional delete carries a value of `MAX_VAL_LEN` and a key of
 /// `MAX_KEY_LEN`, beside fixed arguments (`INF.PUT`, a deadline, `NX`) and
 /// each argument's length varint, 128 B at most. Unit: encoded argument
@@ -397,7 +397,7 @@ pub const PROGRAM_FRAME_BYTES_MAX: usize =
 /// verb, a 20-digit deadline, `NX` and five varints fit in it.
 const PROGRAM_FRAME_FIXED_BYTES_MAX: usize = 128;
 
-/// `Fmax` (ADR-0212 D7): the encoded bytes of the largest data op this cell
+/// `Fmax` (ADR-0229 D7): the encoded bytes of the largest data op this cell
 /// sends, the larger of the parser's frame bound `max_frame_bytes` and
 /// [`PROGRAM_FRAME_BYTES_MAX`], plus the codec's per-op overhead. A client
 /// frame's arguments encode in no more bytes than its RESP frame (a length
@@ -414,7 +414,7 @@ pub const fn frame_bytes_max(max_frame_bytes: usize) -> u64 {
 }
 
 /// Data ops one cell has in flight toward its peers with their pair
-/// charges (ADR-0212 D7): each holds one data credit from its stage to its
+/// charges (ADR-0229 D7): each holds one data credit from its stage to its
 /// reply's drain, so a node of `cells` cells holds at most `(cells − 1) ×
 /// d`. The ceiling, census name `pair-charges`, filled while serving. Unit:
 /// in-flight ops per cell. Owner: the plane's `PlaneFabric`, which releases
@@ -446,7 +446,7 @@ pub(crate) const fn pair_charges(cells: u16, data_credits: u32) -> Result<Option
 }
 
 /// Command bytes a connection's queue holds before its receive disarms
-/// (ADR-0212 D7), beside the count's high water: the bytes of the commands
+/// (ADR-0229 D7), beside the count's high water: the bytes of the commands
 /// PARSE queued and of the one its pump holds until it executes or stages
 /// its last op. Unit: flat command bytes per connection. Owner: the
 /// connection's `QueueBytes`. Crossing: the receive disarms, TCP pushes
@@ -454,12 +454,12 @@ pub(crate) const fn pair_charges(cells: u16, data_credits: u32) -> Result<Option
 /// queued every command the buffer completed, and lands as a cancel: every
 /// buffer completed before it lands is parsed too (one on a oneshot recv,
 /// at most the cell's provided group on a multishot one). So the queue
-/// holds at most this, one frame and those buffers: a deviation from ADR-0212
+/// holds at most this, one frame and those buffers: a deviation from ADR-0229
 /// D7's mark and one frame.
 pub const CONN_QUEUE_BYTES_HIGH_WATER: u64 = 1 << 20;
 
 /// The queue's bytes at or under which a disarmed receive re-arms, the
-/// count being at or under its own low water too (ADR-0212 D7). Unit, owner
+/// count being at or under its own low water too (ADR-0229 D7). Unit, owner
 /// and crossing: as [`CONN_QUEUE_BYTES_HIGH_WATER`].
 pub const CONN_QUEUE_BYTES_LOW_WATER: u64 = 64 << 10;
 
@@ -719,7 +719,7 @@ pub(crate) const WAIT_NODES_PLANT_FLOOR_BYTES: u64 = 10 * 262_144;
 pub const CREDIT_WAITER_KEYS: Cap =
     Cap::entries::<{ CELLS_MAX - 1 }>("credit-waiter-keys", CapFill::Assembly);
 
-/// Keys one cell's pair-head wait list holds (ADR-0212 D7): one per peer, `cells − 1`, the
+/// Keys one cell's pair-head wait list holds (ADR-0229 D7): one per peer, `cells − 1`, the
 /// head of each pair's FIFO waiting there for its pair's next settled charge. The ceiling of
 /// `cells − 1`, census name `pair-head-keys`, filled whole at assembly. Unit, owner and
 /// crossing: as [`CREDIT_WAITER_KEYS`], the plane's pair-head list.

@@ -714,7 +714,7 @@ impl CellStore {
     /// A version retired while a reader held it stays in its arena until
     /// the retained free and is counted by the cell's retained account, not
     /// here: `records_live_bytes`, `live_records` and the document fields
-    /// subtract what the arenas keep (ADR-0212 OD-13).
+    /// subtract what the arenas keep (ADR-0229 OD-13).
     pub fn report(&self) -> MemoryReport {
         let arena = self.arena.report();
         let kept = self.arena.retained();
@@ -1149,7 +1149,7 @@ impl StoreMut<'_> {
 
     /// `DEL` and `UNLINK` of `keys` in one step, each retired in turn: a
     /// held one's cap rule runs after its key, so the step passes the
-    /// retained cap by at most the one version it is retiring (ADR-0212 D9).
+    /// retained cap by at most the one version it is retiring (ADR-0229 D9).
     /// The keys removed.
     pub fn del_keys<'k>(&mut self, keys: impl IntoIterator<Item = &'k [u8]>, now: Nanos) -> i64 {
         // The plant: the cap rule deferred over the keys, run once after

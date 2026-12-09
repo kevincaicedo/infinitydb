@@ -337,12 +337,12 @@ pub const HEAP_CHUNKS_A_SIZE: u32 = 8;
 pub const HEAP_CHUNKS_MAX: u32 = 1 << 12;
 
 /// Versions one MAINTAIN turn frees at most from the retained account, the
-/// most keys one stream can name (ADR-0212 D9). Owner: the cell's hold
+/// most keys one stream can name (ADR-0229 D9). Owner: the cell's hold
 /// table. Crossing: the turn stops and the next turn frees the rest.
 pub const REPLY_RELEASES_PER_TURN: usize = 1_024;
 
 /// The retained account's cap a cell, at least: versions retired while a
-/// read hold named them, Held or Queued (ADR-0212 D9). The cell's cap is
+/// read hold named them, Held or Queued (ADR-0229 D9). The cell's cap is
 /// the larger of this and one maximum document reply. Owner: the cell's
 /// hold table. Crossing: the step that passes it frees the oldest Queued
 /// version, else revokes the least fresh Held one, until it fits; no
@@ -350,7 +350,7 @@ pub const REPLY_RELEASES_PER_TURN: usize = 1_024;
 pub const REPLY_RETAINED_BYTES_MAX: u64 = 128 * 1024 * 1024;
 
 /// The least charge of a version in the retained account,
-/// ⌈`MAX_VAL_LEN` ÷ `REPLY_RELEASES_PER_TURN`⌉ (ADR-0212 A1.1): a version is
+/// ⌈`MAX_VAL_LEN` ÷ `REPLY_RELEASES_PER_TURN`⌉ (ADR-0229 D9): a version is
 /// charged the bytes its free would release and at least this, so a
 /// retiring step frees at most ⌈its charge ÷ this⌉ versions. Owner: the
 /// cell's hold table. Crossing: none, a floor.
@@ -369,7 +369,7 @@ const _: () = assert!(REPLY_RETAINED_BYTES_MAX < 4 << 30);
 const _: () = assert!(REPLY_HOLD_ENTRIES_MAX as u64 == (4 << 30) / 16_384 + 1);
 
 /// A cell's hold table's version entries, each named by its holds' handles
-/// (ADR-0212 D9 with A1): the cell's retained cap over the least charge,
+/// (ADR-0229 D9): the cell's retained cap over the least charge,
 /// plus one, derived at assembly from the cap. Owner: the cell's hold
 /// table. Crossing: a held retirement takes no entry, so the cap rule
 /// keeps the Held and Queued ones within it; a capture past it is a
