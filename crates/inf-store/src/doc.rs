@@ -28,7 +28,7 @@
 use crate::store::StoreMut;
 use crate::store::Unheld;
 #[cfg(feature = "doc")]
-use crate::store::{Answer, ArenaKind, HeldArena};
+use crate::store::{Answer, ArenaKind, HeldArena, VersionKey};
 #[cfg(feature = "doc")]
 use inf_alloc::{Arena, ArenaAddr};
 #[cfg(feature = "doc")]
@@ -792,6 +792,39 @@ impl CellStore {
             return inf_doc::intern::unintern(stored);
         }
         stored.to_vec()
+    }
+}
+
+#[cfg(feature = "doc")]
+impl StoreMut<'_> {
+    /// The stored bytes of the document `version` names, lent for one step
+    /// of a stream's emitter (ADR-0229 D9): a version a read hold names
+    /// keeps its bytes at one address until its last hold returns, so each
+    /// step is lent them again and the emitter keeps positions, never a
+    /// borrow. Inline bytes are the record's; a tape's are the document
+    /// arena's. `None` for a version of another store or instance, or one
+    /// that is not a document record (a tree form is unreachable: its
+    /// threshold has no config key).
+    #[must_use]
+    pub fn doc_bytes(&self, version: VersionKey) -> Option<&[u8]> {
+        let own = self.store_key().version(version.arena, version.addr);
+        if own != version || version.arena != ArenaKind::Record {
+            return None;
+        }
+        let addr = ArenaAddr::from_raw(version.addr)?;
+        let view = record_at(&self.store.arena, addr);
+        if view.type_tag() != TypeTag::JsonDoc {
+            return None;
+        }
+        let value = view.value();
+        match value[0] {
+            FORM_INLINE => Some(&value[VALUE_PREFIX_LEN..]),
+            FORM_TAPE => {
+                let (blob, len) = decode_tape_handle(value);
+                Some(self.store.docs.arena.bytes(blob, len as usize))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1622,6 +1655,38 @@ fn op_from_apply(e: ApplyError) -> OpError {
 #[cfg(all(test, feature = "doc"))]
 mod tests {
     use super::*;
+
+    /// A stream's emitter is lent the stored bytes of the version it holds,
+    /// inline or in the document arena, and only by the store whose
+    /// instance the version names.
+    #[test]
+    fn a_documents_stored_bytes_are_lent_by_its_version() {
+        let now = Nanos::from_millis(1);
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        let mut ks = crate::Keyspace::new(StoreConfig::default(), &census);
+        let mut parser = inf_doc::JsonParser::new();
+        let small = parser.parse(br#"{"a":1}"#).expect("doc");
+        let pad = format!(r#"{{"pad":"{}"}}"#, "x".repeat(20_000));
+        let large = parser.parse(pad.as_bytes()).expect("doc");
+        let mut store = ks.lend(crate::Lent::Db(0)).expect("db 0");
+        for (key, idoc) in [(b"inline".as_slice(), &small), (b"tape", &large)] {
+            let receipt = CanonicalDoc::validate(idoc).expect("canonical");
+            store.json_set(key, &receipt, JsonSetOptions::default(), now).expect("set");
+        }
+        let resolved = store.resolve(b"tape", now).expect("stored");
+        let tape = payload_of(&store.store.arena, resolved.0, resolved.1);
+        assert!(matches!(tape, DocPayload::Blob { .. }), "past the inline bound: a tape");
+        for (key, idoc) in [(b"inline".as_slice(), &small), (b"tape", &large)] {
+            let version = store.live_version(key, now).expect("stored");
+            let lent = store.doc_bytes(version).expect("a document of this store");
+            assert_eq!(lent, idoc.as_slice(), "the stored bytes, whole");
+            assert!(inf_doc::LentEmit::new(lent).is_ok(), "the emitter begins at their root");
+        }
+        let version = store.live_version(b"inline", now).expect("stored");
+        drop(store);
+        let other = ks.lend(crate::Lent::Db(1)).expect("db 1");
+        assert!(other.doc_bytes(version).is_none(), "another store lends none");
+    }
 
     const NOW: Nanos = Nanos::from_millis(1);
 
