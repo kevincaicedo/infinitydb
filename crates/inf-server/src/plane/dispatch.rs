@@ -956,12 +956,7 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             if !handled && !dispatch_one(&shared, units, key, &cmd, &mut pending).await {
                 return None; // the slot is vacant
             }
-            entry_out = matches!(pending.back(), Some(PendingReply::Streamed { .. }));
-            debug_assert_eq!(
-                Some(entry_out),
-                shared.with_conn(key, |conn| conn.streams.out()),
-                "the window's mirror is the entry's state",
-            );
+            entry_out = entry_taken(&shared, key, pending.back());
             // Executed, or its last op staged: its bytes leave the queue's
             // account (ADR-0212 D7) at the next pop, before any await, and a
             // receive at both low waters re-arms. Its flat buffer then
@@ -979,28 +974,57 @@ async fn serve_conn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         let Some(front) = pending.pop_front() else {
             continue; // barrier held with pending drained: dispatch it now
         };
-        // A closing or draining slot drops the reply and the pump goes on;
-        // only a vacant slot ends it.
-        let reply = if let PendingReply::Streamed { waiter, proto, to, entry } = front {
-            entry_out = false;
-            match stream_front(&shared, key, waiter, proto, to, entry).await {
-                StreamFront::Reply(reply) => reply,
-                StreamFront::Done => continue,
-                StreamFront::Close => {
-                    close_after_reply(&shared, key);
-                    continue;
-                }
-                StreamFront::Vacant => return None,
-            }
-        } else {
-            settle_reply(&shared, key, front).await
-        };
-        let emitted = shared.with_conn(key, |conn| conn.emit(&reply)).unwrap_or(Emitted::Vacant);
-        shared.recycle_reply_buf(reply.into_bytes());
-        match emitted {
-            Emitted::Written | Emitted::Dropped => {}
-            Emitted::Vacant => return None,
+        // A streamed op's front returns its entry; a closing or draining
+        // slot drops the reply and the pump goes on; only a vacant slot ends it.
+        entry_out &= !matches!(front, PendingReply::Streamed { .. });
+        if !emit_front(&shared, key, front).await {
+            return None;
         }
+    }
+}
+
+/// Whether the window's newest op holds the connection's stream entry: the
+/// pump alone takes and gives it back, so this mirrors the entry's state.
+fn entry_taken<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    key: ConnKey,
+    newest: Option<&PendingReply<'_>>,
+) -> bool {
+    let taken = matches!(newest, Some(PendingReply::Streamed { .. }));
+    debug_assert_eq!(
+        Some(taken),
+        shared.with_conn(key, |conn| conn.streams.out()),
+        "the window's mirror is the entry's state",
+    );
+    taken
+}
+
+/// Emits the window's front, in pipeline order: a streamed op's stream at
+/// its connection's head (ADR-0229 D4, D5), any other reply once settled.
+/// False when the slot is vacant.
+async fn emit_front<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    key: ConnKey,
+    front: PendingReply<'_>,
+) -> bool {
+    let reply = if let PendingReply::Streamed { waiter, proto, to, entry } = front {
+        match stream_front(shared, key, waiter, proto, to, entry).await {
+            StreamFront::Reply(reply) => reply,
+            StreamFront::Done => return true,
+            StreamFront::Close => {
+                close_after_reply(shared, key);
+                return true;
+            }
+            StreamFront::Vacant => return false,
+        }
+    } else {
+        settle_reply(shared, key, front).await
+    };
+    let emitted = shared.with_conn(key, |conn| conn.emit(&reply)).unwrap_or(Emitted::Vacant);
+    shared.recycle_reply_buf(reply.into_bytes());
+    match emitted {
+        Emitted::Written | Emitted::Dropped => true,
+        Emitted::Vacant => false,
     }
 }
 

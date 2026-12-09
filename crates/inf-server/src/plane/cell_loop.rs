@@ -471,6 +471,39 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         Flow::Next
     }
 
+    /// FABRIC-IN's answers once its drain gave the fabric back: each
+    /// orphan reply counted, the producer's step results and the staged
+    /// replies sent, and all published now.
+    fn ship_answers(&mut self, cx: &mut LoopCx<'_>, orphans: u64) {
+        let mut fabric = self.shared.fabric.borrow_mut();
+        for _ in 0..orphans {
+            fabric.note_orphan_reply();
+        }
+        #[cfg(test)]
+        if self.reverse_replies {
+            self.staged_replies.reverse();
+            self.reversed_batch_max = self.reversed_batch_max.max(self.staged_replies.len());
+        }
+        #[cfg(feature = "doc")]
+        let mut had_replies = self.producer_out.send(&mut fabric);
+        #[cfg(not(feature = "doc"))]
+        let mut had_replies = false;
+        for (to, token, reply) in self.staged_replies.drain(..) {
+            had_replies = true;
+            fabric.reply(to, token, &staged_outcome(self.reply_scratch.as_bytes(), &reply));
+        }
+        // Publish replies NOW instead of at FABRIC-OUT: the origin is
+        // blocked on them, and waiting for step 8 adds most of an iteration
+        // to every hop RTT (M0-R1 latency finding — hops were
+        // window-latency-bound, not just CPU-bound).
+        if had_replies {
+            let published = fabric.flush();
+            if published > 0 {
+                cx.note_fabric(published as u64);
+            }
+        }
+    }
+
     /// One `Send` from a slot's staged output, when a send buffer is free
     /// and no send is in flight. The offer stores `timeout`'s clock.
     fn send_out(cx: &mut LoopCx<'_>, key: ConnKey, link: &mut Link) -> bool {
@@ -1012,34 +1045,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             cx.note_fabric(drained as u64);
         }
 
-        let mut fabric = self.shared.fabric.borrow_mut();
-        for _ in 0..orphans {
-            fabric.note_orphan_reply();
-        }
-        #[cfg(test)]
-        if self.reverse_replies {
-            self.staged_replies.reverse();
-            self.reversed_batch_max = self.reversed_batch_max.max(self.staged_replies.len());
-        }
-        #[cfg(feature = "doc")]
-        let mut had_replies = self.producer_out.send(&mut fabric);
-        #[cfg(not(feature = "doc"))]
-        let mut had_replies = false;
-        for (to, token, reply) in self.staged_replies.drain(..) {
-            had_replies = true;
-            fabric.reply(to, token, &staged_outcome(self.reply_scratch.as_bytes(), &reply));
-        }
-        // Publish replies NOW instead of at FABRIC-OUT: the origin is
-        // blocked on them, and waiting for step 8 adds most of an iteration
-        // to every hop RTT (M0-R1 latency finding — hops were
-        // window-latency-bound, not just CPU-bound).
-        if had_replies {
-            let published = fabric.flush();
-            if published > 0 {
-                cx.note_fabric(published as u64);
-            }
-        }
-        drop(fabric);
+        self.ship_answers(cx, orphans);
         self.admit_adopted(cx);
         self.wake_peer_pumps(cx);
     }
