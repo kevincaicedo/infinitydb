@@ -714,9 +714,7 @@ fn validate_index_count(count: usize) -> Result<(), CatalogError> {
 
 /// One record's own rules, the ones both sides check: its id and generation
 /// past the reserved zero, its path program within its length bound and
-/// through the gauntlet the DDL path runs (valid bytecode inside the
-/// indexable-path fence; doc builds only, as a slim build has refused every
-/// record at the count), and a valid name.
+/// through the gauntlet the DDL path runs, and a valid name.
 fn validate_index_record(record: &IndexSpec) -> Result<(), CatalogError> {
     if record.id.0 < FIRST_INDEX_ID {
         return Err(CatalogError::InvalidIndexRecord("reserved index id 0"));
@@ -727,6 +725,9 @@ fn validate_index_record(record: &IndexSpec) -> Result<(), CatalogError> {
     if record.program.is_empty() || record.program.len() > INDEX_PROGRAM_MAX {
         return Err(CatalogError::InvalidIndexRecord("path program length out of range"));
     }
+    // The one gauntlet (shared with the DDL path): valid M3 bytecode v1,
+    // inside the §3.1 indexable-path fence. Doc builds only — count > 0
+    // already refused at the count without the feature.
     #[cfg(feature = "doc")]
     crate::index_registry::validate_index_program(&record.program)
         .map_err(CatalogError::InvalidIndexRecord)?;
