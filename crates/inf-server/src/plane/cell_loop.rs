@@ -1612,6 +1612,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         // scratch and its answers (L5: every allocation in a counted domain).
         #[cfg(feature = "doc")]
         node.wire_buffers_bytes.set(self.producer_out.bytes() as u64);
+        #[cfg(feature = "doc")]
+        node.reply_streams_in_use.set(u64::from(self.shared.producer.streams().streams_in_use()));
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:

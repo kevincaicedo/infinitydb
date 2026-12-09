@@ -153,6 +153,9 @@ pub struct NodeState {
     /// scratch and its answers' room, flushed by MAINTAIN.
     pub wire_buffers_bytes: Cell<u64>,
     pub conn_state_bytes: Cell<u64>,
+    /// The cell's producer streams in use (ADR-0229 D3), flushed by
+    /// MAINTAIN.
+    pub reply_streams_in_use: Cell<u64>,
     /// Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges,
     /// flushed by MAINTAIN): running capacity sums of the per-cell
     /// reply/command pools, and the cold-read aligned pool's whole

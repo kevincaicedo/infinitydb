@@ -105,6 +105,9 @@ impl<T> ProducerSlot<T> {
 #[derive(Debug)]
 pub(super) struct ProducerStreams<T> {
     slots: Box<[Option<ProducerSlot<T>>]>,
+    /// Slots in use, at most S: moved where a slot is taken or freed, so
+    /// MAINTAIN reads it without a walk of the slots.
+    in_use: u32,
     /// Opens that took a slot in this process's life.
     opened: u64,
     /// `reply_steps_diagnosed`, per cell: Nexts of a sequence other than
@@ -126,7 +129,7 @@ impl<T> ProducerStreams<T> {
         let mut slots = Vec::new();
         slots.try_reserve_exact(count).map_err(|_| CapError::Alloc)?;
         slots.resize_with(count, || None);
-        Ok(ProducerStreams { slots: slots.into_boxed_slice(), opened: 0, diagnosed: 0 })
+        Ok(ProducerStreams { slots: slots.into_boxed_slice(), in_use: 0, opened: 0, diagnosed: 0 })
     }
 
     /// An open in its Prepared: the counter read, then `capacity`, the hold
@@ -184,14 +187,23 @@ impl<T> ProducerStreams<T> {
         if named.as_ref().is_none_or(|slot| slot.generation != generation) {
             return None;
         }
-        named.take().map(|slot| (slot.owner, slot.source))
+        let slot = named.take()?;
+        self.in_use -= 1;
+        Some((slot.owner, slot.source))
     }
 
-    /// Slots in use, and S, each at most S, a `u32`.
+    /// `reply_streams_in_use`, per cell: the slots in use.
+    pub(super) fn streams_in_use(&self) -> u32 {
+        self.in_use
+    }
+
+    /// Slots in use, and S, each at most S, a `u32`: the count, checked
+    /// against a walk of the slots.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn in_use(&self) -> (u32, u32) {
         let used = self.slots.iter().filter(|slot| slot.is_some()).count();
-        (used as u32, self.slots.len() as u32)
+        debug_assert_eq!(used, self.in_use as usize, "the count is the slots in use");
+        (self.in_use, self.slots.len() as u32)
     }
 
     /// Opens that took a slot in this process's life.
@@ -249,6 +261,7 @@ impl<T> ProducerStreams<T> {
         let slot = &mut self.slots[generation.index()];
         debug_assert!(slot.is_none(), "an owner record's slot is free when the record is");
         *slot = Some(ProducerSlot { generation, sequence: 0, owner, source });
+        self.in_use += 1;
         generation
     }
 
@@ -261,6 +274,7 @@ impl<T> ProducerStreams<T> {
             slot.as_ref().is_some_and(|slot| ended.names(&slot.owner)),
             "a cap ends a stream in its slot",
         );
+        self.in_use -= u32::from(slot.is_some());
         slot
     }
 

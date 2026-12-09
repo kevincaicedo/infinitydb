@@ -561,6 +561,8 @@ fn tripwires_section(
     push(text, &format!("pubsub_state_bytes:{}", node.pubsub_state_bytes.get()));
     push(text, &format!("{}:{}", tw::WIRE_BUFFERS_BYTES, node.wire_buffers_bytes.get()));
     push(text, &format!("{}:{}", tw::CONN_STATE_BYTES, node.conn_state_bytes.get()));
+    // The producer's streams in use (ADR-0229 D3; cell scope).
+    push(text, &format!("reply_streams_in_use:{}", node.reply_streams_in_use.get()));
     // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):
     // the reply/command pools were the last unattributed malloc
     // consumers — the warm-up-grower hypothesis instrument, read
