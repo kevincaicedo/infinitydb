@@ -45,10 +45,13 @@ use crate::limits::{
     reply_hold_caps,
 };
 
+mod capacity;
 mod owners;
+pub use capacity::{EndCause, Ended, OpenAsk, Refused};
 pub use owners::{
     CountClause, FabricIn, StaleOrder, StallClock, StreamKind, StreamLimits, StreamOwner,
 };
+use owners::{OwnerId, OwnerMark};
 
 /// The store a lend borrows (ADR-0224 D1), and a version's store in its
 /// cell's hold table.
@@ -310,6 +313,10 @@ enum Body {
     Record { addr: ArenaAddr, len: usize },
     /// A tape's blob or a tree in the document arena.
     Doc(DocPayload),
+    /// A read stream's own bytes (ADR-0229 D9 rule 3): its buffer, not the
+    /// store's, so a revocation frees the charge and marks the record, and
+    /// the stream drops its buffer at its own next step.
+    Own(OwnerId),
 }
 
 /// A version's place in the retained account (ADR-0229 D9).
@@ -342,6 +349,10 @@ type Listing = CappedMap<(u64, u64), EntryId>;
 struct Entry {
     key: VersionKey,
     holds: u32,
+    /// The `Asked` count: one a hold of each stream whose `Next` was read
+    /// and is not yet served, and one for own bytes; at most L + S, which
+    /// a const assertion keeps in a `u16`.
+    asked: u16,
     state: EntryState,
     /// Set at a held retirement.
     body: Option<Body>,
@@ -521,6 +532,28 @@ pub struct StepWork {
     pub holds_returned: u32,
 }
 
+/// The counters of the caps an open meets (ADR-0229 D9; FB7 to FB9) and
+/// of a writer's step at the retained cap, the cell's, each over the
+/// cell's life.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplyCounts {
+    /// Streams the count clause ended: `reply_stream_count_releases`.
+    pub count_releases: u64,
+    /// Opens the count clause refused: `reply_stream_opens_refused`.
+    pub opens_refused: u64,
+    /// Streams the reference clause ended: `reply_reference_releases`.
+    pub reference_releases: u64,
+    /// Captures the reference clause refused: `reply_captures_refused`.
+    pub captures_refused: u64,
+    /// Reads the retained clause refused: `reply_own_bytes_refused`.
+    pub own_bytes_refused: u64,
+    /// Streams either cap ended: `reply_streams_capped`.
+    pub streams_capped: u64,
+    /// A writer's revocations of a version or own bytes that were not
+    /// stalled: `reply_retained_live_revokes`.
+    pub retained_live_revokes: u64,
+}
+
 /// One MAINTAIN turn's release (ADR-0229 D9): at least one Queued version,
 /// then until `REPLY_RELEASES_PER_TURN` versions or one maximum value's
 /// bytes.
@@ -572,8 +605,11 @@ pub struct CellHolds {
     /// The plant's switch: a multi-key DEL's cap rule deferred to its end.
     #[cfg(inf_canary_reply_del_cap_once)]
     cap_deferred: bool,
-    /// The injected clock, the latest a capture or a pull passed in.
-    now_ms: u64,
+    /// References open in the cell, the holds less the reserve ones:
+    /// `reply_holder_bytes` over `REPLY_HOLD_REFERENCE_BYTES`, at most L.
+    references: u32,
+    /// The counters of the caps an open meets and of a writer's step.
+    counts: ReplyCounts,
     next_retire: u64,
     /// The last retiring step's work (FM2's counter).
     last_retirement: StepWork,
@@ -629,7 +665,8 @@ impl CellHolds {
             retained_high_water_bytes: 0,
             #[cfg(inf_canary_reply_del_cap_once)]
             cap_deferred: false,
-            now_ms: 0,
+            references: 0,
+            counts: ReplyCounts::default(),
             next_retire: 0,
             last_retirement: StepWork::default(),
         })
@@ -666,30 +703,101 @@ impl CellHolds {
         self.table.as_ref().map_or(CountClause::Refused, |table| table.order.count_clause())
     }
 
-    /// Takes a free owner record for an open the capacity test admitted;
-    /// `None` where none is free or no table exists.
-    pub fn open_stream(&mut self, kind: StreamKind) -> Option<StreamOwner> {
-        self.table.as_mut()?.order.open(kind)
-    }
-
-    /// A served `Next`: its stream moves to the stale order's tail, stamped.
-    pub fn stream_served(&mut self, owner: &StreamOwner) {
-        table_mut(&mut self.table).order.served(owner);
-    }
-
-    /// A `Next` read and not yet served: its stream leaves the order.
+    /// FABRIC-IN's mark of a `Next` read and not yet served (ADR-0229 D9,
+    /// *Demand*): the stream leaves the order, and each entry it holds
+    /// gains one a hold, its own bytes' one, the `Asked` count, so what it
+    /// holds is no room for any open's clause however long the serve. A
+    /// second mark before the serve marks nothing.
     pub fn stream_asked(&mut self, owner: &StreamOwner) {
-        table_mut(&mut self.table).order.asked(owner);
+        let table = table_mut(&mut self.table);
+        if table.order.is_asked(owner) {
+            return;
+        }
+        // The plant: the mark stamps each entry and counts nothing, so a
+        // serve that waits the threshold makes the version room again.
+        if cfg!(inf_canary_reply_stream_asked_stamps_at_mark) {
+            let now = table.order.stall_ms();
+            table.order.asked(owner);
+            table.for_each_entry(owner.id(), |table, at| table.stamp(at, now));
+            return;
+        }
+        table.order.asked(owner);
+        table.count_asked(owner.id(), true);
     }
 
     /// A stream's end, whichever end it is (ADR-0229 D9's one `end`): its
-    /// holds return, its list walked once, then its record leaves the
-    /// order and is free.
+    /// `Asked` count comes off, its holds return, its list walked once, its
+    /// own bytes are freed, then its record leaves the order and is free.
     pub fn end_stream(&mut self, owner: StreamOwner) {
+        let at = owner.id();
         let table = table_mut(&mut self.table);
+        if table.order.is_asked(&owner) {
+            table.count_asked(at, false);
+        }
+        let reserve = u32::from(table.order.reserve(at));
+        let references = table.order.hold_list_at(at).count - reserve;
         let settled = table.return_holds(&owner);
         self.holds_live -= settled;
-        table.order.end(owner);
+        self.references -= references;
+        self.free_own(at);
+        table_mut(&mut self.table).order.end(owner);
+    }
+
+    /// A stream's own bytes leave with it: the entry is free and its
+    /// charge returns; the stream drops its buffer.
+    fn free_own(&mut self, at: OwnerId) {
+        let table = table_mut(&mut self.table);
+        let Some(own) = table.order.own(at) else {
+            return;
+        };
+        table.order.set_own(at, None);
+        // A revoked one (the plant's kept entry) left the account already.
+        if entry(&table.entries, own).state == EntryState::Held {
+            table.held.unlink(&mut table.entries, own);
+            self.retained_charge_bytes -= entry(&table.entries, own).charge_bytes;
+        }
+        table.vacate(own);
+    }
+
+    /// Moves the stall clock to `ms` in one drained pass: a test's clock.
+    #[cfg(test)]
+    pub(crate) fn run_to_ms(&mut self, ms: u64) {
+        table_mut(&mut self.table).order.run_to_ms(ms);
+    }
+
+    /// The `Asked` count of `key`'s live entry: a test's read.
+    #[cfg(test)]
+    pub(crate) fn asked_of(&self, key: VersionKey) -> Option<u16> {
+        let table = self.table.as_ref()?;
+        let at = *table.listed.get(key.listing_key())?;
+        Some(entry(&table.entries, at).asked)
+    }
+
+    /// A record taken with no capacity test: a test's stream, which then
+    /// captures through the act alone.
+    #[cfg(test)]
+    pub(crate) fn open_record(&mut self, kind: StreamKind) -> Option<StreamOwner> {
+        self.table.as_mut()?.order.open(kind)
+    }
+
+    /// The act of a capture with no capacity test: a test's hold.
+    #[cfg(test)]
+    pub(crate) fn capture_act(&mut self, owner: &StreamOwner, key: VersionKey) {
+        self.capture(owner, key, false);
+    }
+
+    /// The counters of the caps an open meets and of a writer's step, the
+    /// cell's.
+    #[must_use]
+    pub fn counts(&self) -> ReplyCounts {
+        self.counts
+    }
+
+    /// References open in the cell, at most L: `reply_holder_bytes` is
+    /// this times `REPLY_HOLD_REFERENCE_BYTES`.
+    #[must_use]
+    pub fn references(&self) -> u32 {
+        self.references
     }
 
     /// The answer for a step about to free, move or edit `key`'s body:
@@ -774,12 +882,13 @@ impl CellHolds {
     }
 
     /// Takes a read hold on `key`, the live version of its key, for the
-    /// stream `owner`, in its capture step at `now_ms`: a hold record on
-    /// the owner's list, and a served step, which stamps the version,
-    /// shared or not (ADR-0229 D9, *Freshness*).
-    pub fn capture(&mut self, owner: &StreamOwner, key: VersionKey, now_ms: u64) {
-        self.now_ms = self.now_ms.max(now_ms);
+    /// stream `owner`, in the open's capture act, after the capacity test
+    /// found room: a hold record on the owner's list, and a served step,
+    /// which stamps the version with the stall clock, shared or not
+    /// (ADR-0229 D9, *Freshness*). A reserve hold is no reference.
+    fn capture(&mut self, owner: &StreamOwner, key: VersionKey, reserve: bool) {
         let table = table_mut(&mut self.table);
+        let now_ms = table.order.stall_ms();
         let at = match table.listed.get(key.listing_key()) {
             Some(&found) => found,
             None => table.occupy(key),
@@ -797,6 +906,11 @@ impl CellHolds {
         list.head = Some(taken.expect("a capture finds a free hold record"));
         list.count += 1;
         table.order.set_hold_list(owner, list);
+        if reserve {
+            table.order.set_reserve(owner.id());
+        } else {
+            self.references += 1;
+        }
         self.holds_live += 1;
     }
 
@@ -808,9 +922,11 @@ impl CellHolds {
     /// than the store's: a flush re-mints the instance and leaves a live
     /// version's entry listed under the old one (every read hold on the
     /// store is dead from that step), one compare a hold.
-    pub(crate) fn pull(&mut self, owner: &StreamOwner, store: StoreKey, now_ms: u64) -> Pulled {
-        self.now_ms = self.now_ms.max(now_ms);
+    pub(crate) fn pull(&mut self, owner: &StreamOwner, store: StoreKey) -> Pulled {
         let table = table_mut(&mut self.table);
+        if table.order.mark(owner) != OwnerMark::None {
+            return Pulled::Released;
+        }
         let head = table.order.hold_list(owner).head;
         // The plant: the entry's state read alone, so a hold on a flushed
         // store's live version reads on in the new arena and never learns
@@ -832,11 +948,16 @@ impl CellHolds {
                 return Pulled::Released;
             }
         }
-        let mut at = head;
-        while let Some(here) = at {
-            let HoldRecord { entry: named, next } = hold_record(&table.records, here);
-            at = next;
-            table.stamp(named, now_ms);
+        // A served `Next`: the `Asked` count comes off, each entry is
+        // stamped, and a read relinks at the order's tail, stamped.
+        let at = owner.id();
+        if table.order.is_asked(owner) {
+            table.count_asked(at, false);
+        }
+        let now_ms = table.order.stall_ms();
+        table.for_each_entry(at, |table, entry| table.stamp(entry, now_ms));
+        if table.order.is_read(owner) {
+            table.order.served(owner);
         }
         Pulled::Sources
     }
@@ -858,9 +979,10 @@ impl CellHolds {
     /// (ADR-0229 D9, *Freshness*).
     fn retire_held(&mut self, mark: HeldMark, body: Body, bytes: u64) -> u64 {
         let charge = Self::charge(bytes);
-        let (seq, now) = (self.next_retire, self.now_ms);
+        let seq = self.next_retire;
         self.next_retire += 1;
         let table = table_mut(&mut self.table);
+        let now = table.order.stall_ms();
         table.live.unlink(&mut table.entries, mark.entry);
         let key = {
             let it = entry_mut(&mut table.entries, mark.entry);
@@ -936,7 +1058,19 @@ impl CellHolds {
             (it.key, body, it.charge_bytes, it.holds)
         };
         let mut returned = 0;
-        if holds == 0 {
+        if let Body::Own(owner) = body {
+            // Own bytes are no hold: the entry is free in this step and the
+            // stream reads the mark at its own next step (ADR-0229 D9 rule
+            // 3). The plant keeps the entry until that step.
+            debug_assert_eq!(holds, 0, "own bytes are no hold");
+            table.order.set_mark(owner, OwnerMark::OwnLost);
+            if cfg!(inf_canary_reply_own_bytes_entry_kept) {
+                entry_mut(&mut table.entries, at).body = Some(body);
+            } else {
+                table.order.set_own(owner, None);
+                table.vacate(at);
+            }
+        } else if holds == 0 {
             table.vacate(at);
         } else if cfg!(inf_canary_reply_eager_revoke) {
             // The plant: a revocation that returns its holders' holds in
@@ -1014,6 +1148,7 @@ impl HoldTable {
         let fresh = Entry {
             key,
             holds: 0,
+            asked: 0,
             state: EntryState::Live,
             body: None,
             charge_bytes: 0,
@@ -1055,6 +1190,43 @@ impl HoldTable {
             EntryState::Live => it.fresh_ms = now_ms,
             EntryState::Queued | EntryState::Gone => {}
         }
+    }
+
+    /// Calls `visit` on each entry the record at `owner` names: its holds'
+    /// and its own bytes', at most 1,025.
+    fn for_each_entry(&mut self, owner: OwnerId, mut visit: impl FnMut(&mut Self, EntryId)) {
+        let mut at = self.order.hold_list_at(owner).head;
+        while let Some(here) = at {
+            let HoldRecord { entry: named, next } = hold_record(&self.records, here);
+            at = next;
+            visit(self, named);
+        }
+        if let Some(own) = self.order.own(owner) {
+            visit(self, own);
+        }
+    }
+
+    /// The `Asked` count of each entry the record at `owner` names, up by
+    /// one a hold at FABRIC-IN's mark, down at the serve or the end: a key
+    /// named twice is held twice, so counted twice (ADR-0229 D9).
+    fn count_asked(&mut self, owner: OwnerId, up: bool) {
+        // The plant: the mark and the serve count an entry once however
+        // many holds name it, so a key named twice drifts.
+        let by_entry = cfg!(inf_canary_reply_stream_mark_by_entry);
+        let mut seen: Option<EntryId> = None;
+        self.for_each_entry(owner, |table, at| {
+            if by_entry && seen == Some(at) {
+                return;
+            }
+            seen = Some(at);
+            let it = entry_mut(&mut table.entries, at);
+            if up {
+                it.asked += 1;
+            } else {
+                debug_assert!(it.asked > 0, "a serve or an end uncounts a mark it made");
+                it.asked = it.asked.saturating_sub(1);
+            }
+        });
     }
 
     /// Returns every hold on `owner`'s list, each record freed in this step,
@@ -1332,6 +1504,9 @@ impl CellLend<'_> {
             if cfg!(inf_canary_reply_cap_other_store_later) && store != self.lent {
                 break;
             }
+            if !self.holds.retained_stalled(at) {
+                self.holds.counts.retained_live_revokes += 1;
+            }
             let (key, body, returned) = self.holds.take_retained(at);
             self.free_where_it_lies(Some(&mut *own), key, body);
             work.versions_freed += 1;
@@ -1370,6 +1545,10 @@ impl CellLend<'_> {
     /// there (a free in another instance frees another version's bytes),
     /// and it moves no store's report (ADR-0229 OD-13).
     fn free_where_it_lies(&mut self, own: Option<&mut Own<'_>>, key: VersionKey, body: Body) {
+        // Own bytes are the stream's buffer: no arena holds them.
+        if let Body::Own(_) = body {
+            return;
+        }
         if let Some(own) = own.filter(|own| own.key.store == key.store) {
             assert_eq!(own.key.instance, key.instance, "a retained free in another store instance");
             free_body(own.records, own.docs, body);
@@ -1424,7 +1603,14 @@ impl CellLend<'_> {
                 let it = entry_mut(&mut table.entries, here);
                 it.state = EntryState::Gone;
                 let (body, charge, left) = (it.body.take(), it.charge_bytes, it.holds);
-                unretain(store, body.expect("a retained version keeps its body"));
+                let body = body.expect("a retained version keeps its body");
+                // An own-bytes entry is free in the flush's step and its
+                // record marked, as the cap's revocation does (ADR-0229 D9).
+                if let Body::Own(owner) = body {
+                    table.order.set_own(owner, None);
+                    table.order.set_mark(owner, OwnerMark::OwnLost);
+                }
+                unretain(store, body);
                 *retained_charge_bytes -= charge;
                 if left == 0 {
                     table.vacate(here);
@@ -1454,7 +1640,7 @@ fn body_bytes(it: &Entry) -> u64 {
     match it.body {
         Some(Body::Record { len, .. }) => len as u64,
         Some(Body::Doc(payload)) => payload_bytes(payload),
-        None => 0,
+        Some(Body::Own(_)) | None => 0,
     }
 }
 
@@ -1509,6 +1695,7 @@ fn free_body(records: &mut HeldArena, docs: &mut DocStore, body: Body) {
     match body {
         Body::Record { addr, len } => records.free_retained(addr, len),
         Body::Doc(payload) => docs.free_retained(payload),
+        Body::Own(_) => {}
     }
 }
 
@@ -1534,6 +1721,7 @@ fn unretain(store: &mut CellStore, body: Body) {
             store.arena.retained.allocs -= 1;
         }
         Body::Doc(payload) => store.docs.unretain(payload),
+        Body::Own(_) => {}
     }
 }
 
@@ -1656,9 +1844,34 @@ impl<'a> StoreMut<'a> {
 
     /// A stream's step in this store: [`CellHolds::pull`] with the store's
     /// key, so a hold on a version of an earlier instance is lost.
-    pub(crate) fn pull(&mut self, owner: &StreamOwner, now_ms: u64) -> Pulled {
+    pub(crate) fn pull(&mut self, owner: &StreamOwner) -> Pulled {
         let store = self.store_key();
-        self.lend.holds.pull(owner, store, now_ms)
+        self.lend.holds.pull(owner, store)
+    }
+
+    /// An open of a stream that reads this store, in its producer's
+    /// Prepared: the capacity test, then its acts (ADR-0229 D9). `ended`
+    /// hears of each stream a cap ended, its record free, so its producer
+    /// frees the slot.
+    ///
+    /// # Errors
+    /// The clause that refused it; nothing was taken, returned or ended.
+    pub fn open_stream(
+        &mut self,
+        ask: &OpenAsk<'_>,
+        ended: &mut impl FnMut(Ended),
+    ) -> Result<StreamOwner, Refused> {
+        let key = self.store_key();
+        let mut own = Own { records: &mut self.store.arena, docs: &mut self.store.docs, key };
+        self.lend.open(&mut own, ask, ended)
+    }
+
+    /// The live version of `key`'s value in this store at `now`, for an
+    /// open's capture: `None` for a key absent or expired, which a read
+    /// answers absent and captures nothing for.
+    pub fn live_version(&mut self, key: &[u8], now: Nanos) -> Option<VersionKey> {
+        let (addr, _) = self.resolve(key, now)?;
+        Some(self.store_key().version(ArenaKind::Record, addr.to_raw()))
     }
 
     /// The hold table's answer for the record at `addr`.
@@ -1944,15 +2157,16 @@ mod cap_tests {
 
     /// A read stream's owner record.
     fn open(ks: &mut Keyspace) -> StreamOwner {
-        holds(ks).open_stream(StreamKind::Read).expect("a free record")
+        holds(ks).open_record(StreamKind::Read).expect("a free record")
     }
 
     /// `owner`, last pulled at `pull_ms`, captures `key`'s value in `lent`.
     fn capture_into(ks: &mut Keyspace, lent: Lent, key: &[u8], owner: &StreamOwner, pull_ms: u64) {
+        holds(ks).run_to_ms(pull_ms);
         let mut store = ks.lend(lent).expect("materialized");
         let (addr, _) = store.resolve(key, NOW).expect("stored");
         let version = store.store_key().version(ArenaKind::Record, addr.to_raw());
-        store.lend.holds.capture(owner, version, pull_ms);
+        store.lend.holds.capture_act(owner, version);
     }
 
     /// A stream of its own, last pulled at `pull_ms`, captures `key`'s
@@ -1983,7 +2197,8 @@ mod cap_tests {
 
     /// `owner`'s step over its holds in `lent`, its store.
     fn pull(ks: &mut Keyspace, lent: Lent, owner: &StreamOwner, now_ms: u64) -> Pulled {
-        ks.pull(lent, owner, now_ms)
+        holds(ks).run_to_ms(now_ms);
+        ks.pull(lent, owner)
     }
 
     fn named(ks: &mut Keyspace, census: &std::rc::Rc<CapCensus>, id: u32) {
@@ -2335,12 +2550,12 @@ mod cap_tests {
         let mut ks = cell(2 * MIN);
         set(&mut ks, Lent::Db(0), b"v", SMALL);
         let _stalled = capture(&mut ks, Lent::Db(0), b"v", 0);
-        let live = capture(&mut ks, Lent::Db(0), b"v", 50);
         set(&mut ks, Lent::Db(0), b"u", SMALL);
         let pulled = capture(&mut ks, Lent::Db(0), b"u", 0);
         let _last = capture(&mut ks, Lent::Db(0), b"u", 0);
-        assert_eq!(pull(&mut ks, Lent::Db(0), &pulled, 50), Pulled::Sources);
         let w = retire_held(&mut ks, Lent::Db(0), b"w", 40);
+        let live = capture(&mut ks, Lent::Db(0), b"v", 50);
+        assert_eq!(pull(&mut ks, Lent::Db(0), &pulled, 50), Pulled::Sources);
         set(&mut ks, Lent::Db(0), b"v", SMALL + 1);
         set(&mut ks, Lent::Db(0), b"u", SMALL + 1);
         assert_eq!(pull(&mut ks, Lent::Db(0), &w, 60), Pulled::Released, "the stalest revoked");
@@ -2428,7 +2643,7 @@ mod tests {
 
     /// A read stream's owner record in `holds`.
     fn open(holds: &mut CellHolds) -> StreamOwner {
-        holds.open_stream(StreamKind::Read).expect("a free record")
+        holds.open_record(StreamKind::Read).expect("a free record")
     }
 
     /// A keyspace no server assembled has no hold table at all (ADR-0229
@@ -2444,7 +2659,7 @@ mod tests {
         holds.pass(Nanos(60_000_000_000), FabricIn::Drained);
         assert_eq!(holds.stall_ms(), 0, "no stall clock where no stream exists");
         assert_eq!(holds.count_clause(), CountClause::Refused, "S is zero");
-        assert!(holds.open_stream(StreamKind::Read).is_none(), "no record to take");
+        assert!(holds.open_record(StreamKind::Read).is_none(), "no record to take");
         assert_eq!((holds.entries(), holds.hold_records()), ((0, 0), (0, 0)), "no table");
         for name in [
             "reply-hold-entries",
@@ -2474,8 +2689,8 @@ mod tests {
         let first = {
             let mut lend = ks.lend(Lent::Db(0)).expect("db0");
             let holds = lend.cell_mut().holds_mut();
-            let first = holds.open_stream(StreamKind::Read).expect("a free record");
-            let _second = holds.open_stream(StreamKind::Read).expect("a free record");
+            let first = holds.open_record(StreamKind::Read).expect("a free record");
+            let _second = holds.open_record(StreamKind::Read).expect("a free record");
             assert_eq!(holds.stream_records(), (2, 2));
             first
         };
@@ -2492,7 +2707,7 @@ mod tests {
         };
         assert!(victim.same(&first), "the stalest stream");
         holds.end_stream(victim);
-        assert!(holds.open_stream(StreamKind::Read).is_some(), "the victim's record");
+        assert!(holds.open_record(StreamKind::Read).is_some(), "the victim's record");
     }
 
     fn memory_spec(id: u32, name: &[u8]) -> NsSpec {
@@ -2548,7 +2763,7 @@ mod tests {
         let store = ks.db_mut(0);
         let key = store.store_key().version(ArenaKind::Record, 64);
         let owner = open(store.lend.holds);
-        store.lend.holds.capture(&owner, key, 0);
+        store.lend.holds.capture_act(&owner, key);
         assert!(matches!(store.lend.holds.answer(key), Answer::Held(_)), "a held version");
         store.lend.holds.holds_live = 0;
         let answer = store.lend.holds.answer(key);
@@ -2648,7 +2863,7 @@ mod tests {
             let key = store.store_key().version(ArenaKind::Record, addr.to_raw());
             if held {
                 let owner = open(store.lend.holds);
-                store.lend.holds.capture(&owner, key, 0);
+                store.lend.holds.capture_act(&owner, key);
             }
             assert!(store.del(b"k", Nanos(1)), "deleted");
             store.store_key()
@@ -2721,7 +2936,7 @@ mod tests {
             let mut charge = 0;
             let floor = crate::limits::REPLY_RETAINED_CHARGE_BYTES_MIN;
             let (addr, len) = store.resolve(b"string", NOW).expect("string");
-            store.lend.holds.capture(&reader, at.version(ArenaKind::Record, addr.to_raw()), 0);
+            store.lend.holds.capture_act(&reader, at.version(ArenaKind::Record, addr.to_raw()));
             charge += (len as u64).max(floor);
             for key in [b"tape".as_slice(), b"tree"] {
                 let (addr, len) = store.resolve(key, NOW).expect("document");
@@ -2732,7 +2947,7 @@ mod tests {
                     }
                     DocPayload::None | DocPayload::Inline { .. } => panic!("{key:?}: a shell"),
                 };
-                store.lend.holds.capture(&reader, at.version(ArenaKind::Doc, body), 0);
+                store.lend.holds.capture_act(&reader, at.version(ArenaKind::Doc, body));
                 charge += bytes.max(floor);
             }
             (reader, charge)

@@ -20,7 +20,7 @@ use inf_foundation::bounded::{
 };
 use inf_foundation::time::Nanos;
 
-use super::{HoldList, build_slab};
+use super::{EntryId, HoldList, build_slab};
 use crate::limits::reply_stream_owners_cap;
 
 const NANOS_PER_MS: u64 = 1_000_000;
@@ -126,6 +126,30 @@ impl StreamOwner {
     pub fn same(&self, other: &StreamOwner) -> bool {
         self.0 == other.0
     }
+
+    /// The record's slot, below S: one producer slot a record, so the
+    /// producer's slot table is indexed by it.
+    #[must_use]
+    pub fn index(&self) -> u32 {
+        self.0.index()
+    }
+
+    pub(super) fn id(&self) -> OwnerId {
+        self.0
+    }
+}
+
+/// What a writer's or a cap's step left on a stream's record, read at the
+/// stream's own next step (ADR-0229 D9 rule 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OwnerMark {
+    None,
+    /// The reference clause took its holds: it ends in the capture's
+    /// Prepared.
+    Revoked,
+    /// Its own bytes were revoked (a writer's cap rule, a flush, a drop):
+    /// their entry is free and the stream answers `Released`.
+    OwnLost,
 }
 
 /// What the count clause of an open's capacity test decides (ADR-0229
@@ -144,7 +168,7 @@ pub enum CountClause {
     Refused,
 }
 
-type OwnerId = SlotId<u32>;
+pub(super) type OwnerId = SlotId<u32>;
 
 /// Owner records: a slot is taken back only at its stream's end, in the
 /// step that frees its producer slot, which keeps the one handle: a
@@ -162,6 +186,12 @@ struct OwnerRecord {
     /// Its hold list (ADR-0229 D9): every hold the stream has, returned at
     /// its end.
     holds: HoldList,
+    /// One of its holds is from the reserve outside L (a write row's
+    /// snapshot, one a stream): no reference, and no room for a capture.
+    reserve: bool,
+    /// Its own-bytes entry: no hold and no reference, freed at its end.
+    own: Option<EntryId>,
+    mark: OwnerMark,
     prev: Option<OwnerId>,
     next: Option<OwnerId>,
 }
@@ -291,6 +321,9 @@ impl StaleOrder {
             asked: false,
             stamp_ms: self.clock.stall_ms(),
             holds: HoldList::default(),
+            reserve: false,
+            own: None,
+            mark: OwnerMark::None,
             prev: None,
             next: None,
         };
@@ -363,6 +396,7 @@ impl StaleOrder {
             self.asked -= u32::from(it.asked);
         }
         debug_assert_eq!(it.holds, HoldList::default(), "an ended stream returned its holds");
+        debug_assert!(it.own.is_none(), "an ended stream's own bytes are freed");
         debug_assert!(it.prev.is_none(), "an ended stream leaves the stale order");
         debug_assert!(it.next.is_none(), "an ended stream leaves the stale order");
         debug_assert!(self.head != Some(at), "an ended stream leaves the stale order");
@@ -384,6 +418,101 @@ impl StaleOrder {
     /// Sets the stream's hold list, in the step that changed it.
     pub(super) fn set_hold_list(&mut self, owner: &StreamOwner, holds: HoldList) {
         record_mut(&mut self.records, owner.0).holds = holds;
+    }
+
+    /// The order's head, the stalest read stream not `Asked`.
+    pub(super) fn head(&self) -> Option<OwnerId> {
+        self.head
+    }
+
+    /// The record after `at` on the order.
+    pub(super) fn next(&self, at: OwnerId) -> Option<OwnerId> {
+        record(&self.records, at).next
+    }
+
+    /// Whether the record at `at`, on the order, is stalled in a pass whose
+    /// FABRIC-IN drained: the reference clause's walk of the stalled
+    /// prefix. `threshold` false is the plant that removes the compare.
+    pub(super) fn stalled_at(&self, at: OwnerId, threshold: bool) -> bool {
+        if self.clock.fabric_in == FabricIn::Budgeted {
+            return false;
+        }
+        let it = record(&self.records, at);
+        !threshold || self.stalled(it)
+    }
+
+    /// Whether a version or own-bytes entry stamped at `stamp_ms` and held
+    /// by `asked` streams whose `Next` waits is stalled: no `Asked` holder,
+    /// the stamp the threshold old on the stall clock, in a drained pass.
+    /// `asked_read` false is the plant that reads the count nowhere.
+    pub(super) fn entry_stalled(&self, stamp_ms: u64, asked: u16, asked_read: bool) -> bool {
+        if self.clock.fabric_in == FabricIn::Budgeted || (asked_read && asked > 0) {
+            return false;
+        }
+        self.clock.stall_ms().saturating_sub(stamp_ms) >= self.stalled_ms
+    }
+
+    /// The references the stream holds: its holds less a reserve one.
+    pub(super) fn references_at(&self, at: OwnerId) -> u32 {
+        let it = record(&self.records, at);
+        it.holds.count - u32::from(it.reserve)
+    }
+
+    /// Whether the stream's `Next` was read and not yet served.
+    pub(super) fn is_asked(&self, owner: &StreamOwner) -> bool {
+        record(&self.records, owner.0).asked
+    }
+
+    /// Whether the stream is a read, on the order unless `Asked`.
+    pub(super) fn is_read(&self, owner: &StreamOwner) -> bool {
+        record(&self.records, owner.0).read
+    }
+
+    pub(super) fn mark(&self, owner: &StreamOwner) -> OwnerMark {
+        record(&self.records, owner.0).mark
+    }
+
+    pub(super) fn set_mark(&mut self, at: OwnerId, mark: OwnerMark) {
+        record_mut(&mut self.records, at).mark = mark;
+    }
+
+    pub(super) fn own(&self, at: OwnerId) -> Option<EntryId> {
+        record(&self.records, at).own
+    }
+
+    pub(super) fn set_own(&mut self, at: OwnerId, own: Option<EntryId>) {
+        record_mut(&mut self.records, at).own = own;
+    }
+
+    pub(super) fn reserve(&self, at: OwnerId) -> bool {
+        record(&self.records, at).reserve
+    }
+
+    pub(super) fn set_reserve(&mut self, at: OwnerId) {
+        let it = record_mut(&mut self.records, at);
+        debug_assert!(!it.reserve, "one reserve hold a stream");
+        it.reserve = true;
+    }
+
+    /// The hold list of the record at `at`.
+    pub(super) fn hold_list_at(&self, at: OwnerId) -> HoldList {
+        record(&self.records, at).holds
+    }
+
+    /// Takes the record's slot back from a stream a cap ended in another
+    /// stream's Prepared: the producer's slot keeps a handle no later step
+    /// uses (ADR-0229 D9, a cap's end).
+    pub(super) fn handle(at: OwnerId) -> StreamOwner {
+        StreamOwner(at)
+    }
+
+    /// Moves the stall clock to `ms` in one drained pass: a test's clock.
+    #[cfg(test)]
+    pub(super) fn run_to_ms(&mut self, ms: u64) {
+        let now = self.clock.stall_ms();
+        debug_assert!(ms >= now, "a test's stall clock never runs back");
+        self.clock.stall_ns += (ms - now) * NANOS_PER_MS;
+        self.clock.fabric_in = FabricIn::Drained;
     }
 
     /// Threads `at` after `after` (`None`: at the head).

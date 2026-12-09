@@ -980,9 +980,9 @@ impl Keyspace {
     /// A stream's own step (ADR-0229 D9) over its owner's holds in
     /// `lent`, the store it reads, lent for the pull. A store with no lend,
     /// its namespace dropped, has lost every source: `Released`.
-    pub fn pull(&mut self, lent: Lent, owner: &StreamOwner, now_ms: u64) -> Pulled {
+    pub fn pull(&mut self, lent: Lent, owner: &StreamOwner) -> Pulled {
         match self.lend(lent) {
-            Some(mut store) => store.pull(owner, now_ms),
+            Some(mut store) => store.pull(owner),
             None => Pulled::Released,
         }
     }
