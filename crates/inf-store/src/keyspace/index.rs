@@ -21,6 +21,30 @@ impl IdxCreateReserved {
     }
 }
 
+/// A `DROP`'s reservation on one cell (ADR-0216 D3): the exact pair its
+/// validate leg found declared, with a reclaim slot free under the ticket.
+#[must_use]
+#[derive(Debug)]
+pub struct IdxDropReserved {
+    pair: IndexPair,
+}
+
+/// A `REBUILD`'s reservation on one cell (ADR-0216 D3): the index its
+/// validate leg found at the old generation, and the new one.
+#[must_use]
+#[derive(Debug)]
+pub struct IdxRebuildReserved {
+    rebuild: crate::catalog::IndexRebuild,
+}
+
+impl IdxRebuildReserved {
+    /// The rebuild the reservation applies.
+    #[must_use]
+    pub fn rebuild(&self) -> crate::catalog::IndexRebuild {
+        self.rebuild
+    }
+}
+
 impl Keyspace {
     // ---- index declarations (M4.5-S03, ADR-0216 D2, D10) ----
 
@@ -95,6 +119,144 @@ impl Keyspace {
             return Err(IndexError::Unknown);
         }
         self.idx_create(spec)
+    }
+
+    /// A `DROP`'s validate leg on this cell (ADR-0216 D3 step 2): the exact
+    /// pair is declared here, and the reclaim queue has the slot its apply
+    /// will move the tree into. It changes nothing.
+    ///
+    /// # Errors
+    /// `Unknown` where the cell holds no index of that pair; `ReclaimFull`
+    /// where every slot holds a tree still being freed.
+    pub fn idx_drop_validate(&mut self, pair: IndexPair) -> Result<IdxDropReserved, IndexError> {
+        let spec = self.indexes.get_by_id(pair.id).ok_or(IndexError::Unknown)?;
+        if spec.generation != pair.generation {
+            return Err(IndexError::Unknown);
+        }
+        #[cfg(feature = "doc")]
+        if !self.idx_reclaim.has_room() {
+            return Err(IndexError::ReclaimFull);
+        }
+        Ok(IdxDropReserved { pair })
+    }
+
+    /// A `DROP`'s apply leg (ADR-0216 D3 step 4, D9), by the receipt of the
+    /// catalog's swap: the declaration goes, and the tree, its walk
+    /// cancelled with its entry, is emptied in place and moved into the
+    /// reclaim slot; the MAINTAIN trim frees its chunks a budget at a time.
+    ///
+    /// # Errors
+    /// None under the DDL ticket; `Unknown` where the receipt names another
+    /// pair, or the queue has no slot: a defect the plane stops on.
+    pub fn idx_drop_apply(
+        &mut self,
+        reserved: IdxDropReserved,
+        receipt: &crate::ns::ddl::IndexRetired,
+    ) -> Result<(), IndexError> {
+        let IdxDropReserved { pair } = reserved;
+        if receipt.pair() != pair {
+            return Err(IndexError::Unknown);
+        }
+        #[cfg(feature = "doc")]
+        if !self.idx_reclaim.has_room() {
+            return Err(IndexError::ReclaimFull);
+        }
+        let spec = self.indexes.remove(pair.id)?;
+        #[cfg(feature = "doc")]
+        {
+            let detached = self
+                .existing_store_and_issuer(spec.ns)
+                .and_then(|(store, issuer)| store.idx.detach(pair.id, issuer));
+            // The slot was checked above, under the same ticket.
+            if let Some(tree) = detached
+                && !self.idx_reclaim.push(tree)
+            {
+                return Err(IndexError::ReclaimFull);
+            }
+        }
+        #[cfg(not(feature = "doc"))]
+        let _ = spec;
+        self.refresh_pressure();
+        Ok(())
+    }
+
+    /// A `REBUILD`'s validate leg on this cell (ADR-0216 D3 step 2): the
+    /// index is declared here at the old generation. It changes nothing.
+    ///
+    /// # Errors
+    /// `Unknown` where the cell holds no index of that pair;
+    /// `StaleGeneration` where the new generation is not above it.
+    pub fn idx_rebuild_validate(
+        &mut self,
+        rebuild: crate::catalog::IndexRebuild,
+    ) -> Result<IdxRebuildReserved, IndexError> {
+        let spec = self.indexes.get_by_id(rebuild.id).ok_or(IndexError::Unknown)?;
+        if spec.generation != rebuild.old {
+            return Err(IndexError::Unknown);
+        }
+        if rebuild.new <= rebuild.old {
+            return Err(IndexError::StaleGeneration);
+        }
+        Ok(IdxRebuildReserved { rebuild })
+    }
+
+    /// A `REBUILD`'s apply leg (ADR-0216 D3 step 4), by the receipt of the
+    /// catalog's swap: the new generation `Backfilling`, the tree truncated
+    /// in place and queued for its walk.
+    ///
+    /// # Errors
+    /// None under the DDL ticket; `Unknown` where the receipt names another
+    /// rebuild: a defect the plane stops on.
+    pub fn idx_rebuild_apply(
+        &mut self,
+        reserved: IdxRebuildReserved,
+        receipt: &crate::ns::ddl::IndexRebuilt,
+    ) -> Result<(), IndexError> {
+        let IdxRebuildReserved { rebuild } = reserved;
+        if receipt.rebuild() != rebuild {
+            return Err(IndexError::Unknown);
+        }
+        self.idx_rebuild(rebuild.id, rebuild.new)
+    }
+
+    /// The retired trees still being freed on this cell and the chunks
+    /// they hold (`LIST`'s reclaim cell).
+    #[must_use]
+    pub fn idx_reclaim_backlog(&self) -> (u64, u64) {
+        #[cfg(feature = "doc")]
+        {
+            self.idx_reclaim.backlog()
+        }
+        #[cfg(not(feature = "doc"))]
+        {
+            (0, 0)
+        }
+    }
+
+    /// The retired trees' bytes, attributed to the cell until freed.
+    pub(crate) fn idx_reclaim_memory(&self) -> crate::index_registry::IndexMemory {
+        #[cfg(feature = "doc")]
+        {
+            self.idx_reclaim.memory()
+        }
+        #[cfg(not(feature = "doc"))]
+        {
+            crate::index_registry::IndexMemory::default()
+        }
+    }
+
+    /// Whether the MAINTAIN trim has work: an index declared, or a retired
+    /// tree not yet freed.
+    #[must_use]
+    pub fn idx_trim_due(&self) -> bool {
+        #[cfg(feature = "doc")]
+        {
+            !self.indexes.is_empty() || !self.idx_reclaim.is_empty()
+        }
+        #[cfg(not(feature = "doc"))]
+        {
+            !self.indexes.is_empty()
+        }
     }
 
     /// The namespace half of a `CREATE`'s checks: a named namespace is

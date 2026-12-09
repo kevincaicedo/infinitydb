@@ -974,6 +974,8 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         let backing = ks.idx_backing();
         push(text, &format!("idx_trim_allocations:{}", backing.trim_allocations));
         push(text, &format!("idx_tree_unsliced_drops:{}", backing.tree_unsliced_drops));
+        push(text, &format!("idx_reclaim_entries:{}", backing.reclaim_entries));
+        push(text, &format!("idx_reclaim_chunks_freed:{}", backing.reclaim_chunks_freed));
         push(text, &format!("idx_reserve_short:{}", backing.reserve_short));
         push(text, &format!("idx_heap_free_bytes:{}", backing.heap_free_bytes));
         push(text, &format!("idx_heap_pinned_bytes:{}", backing.heap_pinned_bytes));

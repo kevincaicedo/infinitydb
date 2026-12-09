@@ -68,7 +68,7 @@ use crate::wheel::ExpiryBudget;
 use crate::write_accounting::{WriteAccountingTotals, WriteAmpSummary};
 
 mod index;
-pub use index::IdxCreateReserved;
+pub use index::{IdxCreateReserved, IdxDropReserved, IdxRebuildReserved};
 mod tiering;
 mod trim;
 
@@ -287,6 +287,9 @@ pub struct Keyspace {
     /// Allocations trims freed this boot.
     #[cfg(feature = "doc")]
     trim_allocations: u64,
+    /// The trees `DROP` retired, until their chunks are freed (ADR-0216 D9).
+    #[cfg(feature = "doc")]
+    idx_reclaim: crate::index_trim::ReclaimQueue,
     /// The debug walk: the last tree read, the entries earned since, and the
     /// walks so far.
     #[cfg(all(feature = "doc", debug_assertions))]
@@ -415,6 +418,8 @@ impl Keyspace {
             trim_at: None,
             #[cfg(feature = "doc")]
             trim_allocations: 0,
+            #[cfg(feature = "doc")]
+            idx_reclaim: crate::index_trim::ReclaimQueue::default(),
             #[cfg(all(feature = "doc", debug_assertions))]
             walk_at: None,
             #[cfg(all(feature = "doc", debug_assertions))]
@@ -538,6 +543,9 @@ impl Keyspace {
             total.live_records += r.live_records;
             total.docs_live += r.docs_live;
         }
+        let retired = self.idx_reclaim_memory();
+        total.idx_tree_bytes += retired.idx_tree_bytes;
+        total.idx_slack_bytes += retired.idx_slack_bytes;
         total
     }
 
@@ -770,7 +778,8 @@ impl Keyspace {
     /// through the S04 removal hook, never directly.
     pub fn used_bytes(&self) -> u64 {
         let named: u64 = self.named_stores.iter().map(|e| e.store.used_bytes()).sum();
-        let idx: u64 = self.all_stores().map(|s| s.idx_memory().idx_tree_bytes).sum();
+        let idx: u64 = self.all_stores().map(|s| s.idx_memory().idx_tree_bytes).sum::<u64>()
+            + self.idx_reclaim_memory().idx_tree_bytes;
         self.dbs().map(|(_, s)| s.used_bytes()).sum::<u64>() + named + idx
     }
 

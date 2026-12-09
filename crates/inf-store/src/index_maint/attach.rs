@@ -370,6 +370,21 @@ impl AttachTable {
         self.refresh_lost();
     }
 
+    /// `DROP`'s detach (ADR-0216 D9): the entry goes, its walk with it, and
+    /// its tree, emptied in place, is the caller's. The tree leaves its mark
+    /// before the others move down, so no moved tree's bit is cleared.
+    pub(crate) fn detach(&mut self, id: IndexId, issuer: &mut InstanceIssuer) -> Option<IndexTree> {
+        let at = self.find(id)?;
+        let entry = self.entries.remove(at);
+        let tree = entry.tree.detach(issuer);
+        self.states.recount(OrdinalMove::Remove(at));
+        for (ord, entry) in self.entries.iter_mut().enumerate() {
+            entry.tree.move_to(ord);
+        }
+        self.refresh_lost();
+        Some(tree)
+    }
+
     /// Recomputes the window's mask from the entries' own facts.
     pub(crate) fn refresh_lost(&mut self) {
         let mut mask = 0u64;

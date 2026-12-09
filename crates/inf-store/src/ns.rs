@@ -369,7 +369,9 @@ pub fn valid_ns_name(name: &[u8]) -> bool {
         && name.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-pub(crate) fn is_default_name(name: &[u8]) -> bool {
+/// Whether `name` is a numbered database's, `db0` to `db15`: never a
+/// named namespace's.
+pub fn is_default_name(name: &[u8]) -> bool {
     let Some(rest) = name.strip_prefix(b"db") else { return false };
     !rest.is_empty()
         && rest.len() <= 2

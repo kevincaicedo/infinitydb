@@ -1536,6 +1536,9 @@ ordered_rows=(
   # M4.5-S10 K8: `INF.IDX LIST` is a node fold. The fold answers
   # from its own cell alone, so a peer's declaration is missing from it.
   "inf_canary_ddl_list_one_cell crate-test infinityd test:index_ddl create_reaches_ready_on_every_cell_and_list_folds_them every cell holds the declaration"
+  # ADR-0216 D9: a retired tree leaves the reclaim queue a budget at a time.
+  # Planted, the queue's step frees nothing and keeps its entry.
+  "inf_canary_ddl_reclaim_never_steps crate-test inf-store lib a_retired_tree_is_freed_a_budget_at_a_time a step that keeps its entry frees something"
   # The DDL wait list holds its one key from its build, as the checkpoint list does. Planted,
   # the build holds a second key, and the plane's assembly refuses it.
   "inf_canary_ddl_waiter_key_extra m0-smoke ddl-waiter-keys-full-at-assembly"

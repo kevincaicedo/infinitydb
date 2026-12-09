@@ -829,6 +829,15 @@ impl CellIndexes {
         self.active = self.table.len() > 0;
     }
 
+    /// `DROP`'s detach: the entry goes and its tree, emptied in place, is
+    /// the caller's, for the cell's reclaim queue (ADR-0216 D9).
+    pub(crate) fn detach(&mut self, id: IndexId, issuer: &mut InstanceIssuer) -> Option<IndexTree> {
+        debug_assert!(!self.scratch.open, "no bracket mark stands at a DDL apply");
+        let tree = self.table.detach(id, issuer);
+        self.active = self.table.len() > 0;
+        tree
+    }
+
     /// The marked trees' ordinals.
     fn mask(&self) -> u64 {
         self.table.marks_mask()

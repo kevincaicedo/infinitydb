@@ -72,16 +72,15 @@ impl IndexState {
         }
     }
 
-    /// The ADR-0075 D3 edge set. `Ready → Backfilling` is legal only as a rebuild
-    /// (the caller bumps the generation first — asserted in
-    /// [`IndexRegistry::set_catalog_state`]).
+    /// The edge set at both scopes (ADR-0216 D2): no edge leaves `Ready`
+    /// inside a generation; a rebuild is its own function and moves the
+    /// generation ([`IndexRegistry::rebuild`]).
     fn can_transition(self, to: IndexState) -> bool {
         use IndexState::{Backfilling, Declared, Dropping, Ready};
         matches!(
             (self, to),
             (Declared, Backfilling)
                 | (Backfilling, Ready)
-                | (Ready, Backfilling)
                 | (Declared | Backfilling | Ready, Dropping)
         )
     }
@@ -143,6 +142,12 @@ pub enum IndexError {
     /// attach block's room for one entry (ADR-0160:
     /// `ResourceRefused(Index)`).
     Reserve,
+    /// A `DROP`'s validate leg found every reclaim slot holding a tree still
+    /// being freed (`CapacityBusy(Index)`: the queue drains by itself).
+    ReclaimFull,
+    /// A rebuild named a generation at or below the current one (ADR-0216
+    /// D2): a generation is never reused.
+    StaleGeneration,
 }
 
 /// Why a cursor/compile binding failed (ADR-0216 D13) — S09's compile
@@ -626,20 +631,18 @@ impl IndexRegistry {
         Ok(())
     }
 
-    /// Rebuild (S05/S10 consume; the surface is ADR-0075 D3's): `Ready →
-    /// Backfilling` with the fresh generation from the catalog allocator.
-    /// The keyspace resets the owning store's attach tree in the same
-    /// transition (ADR-0139 D1 — custody lives with the store).
+    /// Rebuild: `Backfilling` at the fresh generation from the catalog
+    /// allocator, from every state (ADR-0216 D2). The keyspace resets the
+    /// owning store's attach tree in the same transition (ADR-0139 D1 —
+    /// custody lives with the store).
     ///
     /// # Errors
-    /// `Unknown` / `InvalidTransition` (only `Ready` rebuilds).
+    /// `Unknown`; `StaleGeneration` at or below the current generation.
     pub fn rebuild(&mut self, id: IndexId, new_generation: u64) -> Result<(), IndexError> {
         let entry = self.entry_mut(id).ok_or(IndexError::Unknown)?;
-        let from = entry.spec.state;
-        if from != IndexState::Ready {
-            return Err(IndexError::InvalidTransition { from, to: IndexState::Backfilling });
+        if new_generation <= entry.spec.generation {
+            return Err(IndexError::StaleGeneration);
         }
-        debug_assert!(new_generation > entry.spec.generation, "rebuild bumps the generation");
         entry.spec.generation = new_generation;
         entry.spec.state = IndexState::Backfilling;
         entry.cell_state = IndexState::Backfilling;
@@ -875,8 +878,9 @@ mod tests {
         assert_eq!(reg.epoch(), 7);
     }
 
-    /// Every ADR-0075 D3-legal edge transitions; every illegal edge is the
-    /// explicit typed rejection — at both state scopes.
+    /// Every legal edge transitions; every illegal edge is the explicit typed
+    /// rejection — at both state scopes. No edge leaves `Ready` inside a
+    /// generation (ADR-0216 D2).
     #[test]
     fn lifecycle_edges_are_exactly_the_d3_set() {
         use IndexState::{Backfilling, Declared, Dropping, Ready};
@@ -884,7 +888,6 @@ mod tests {
         let legal = [
             (Declared, Backfilling),
             (Backfilling, Ready),
-            (Ready, Backfilling),
             (Declared, Dropping),
             (Backfilling, Dropping),
             (Ready, Dropping),
@@ -996,8 +999,11 @@ mod tests {
             reg.validate_binding(NsId(16), IndexId(1), 1),
             Err(IndexBindError::StaleGeneration { bound: 1, current: 9 })
         );
-        // Only Ready rebuilds.
-        assert!(matches!(reg.rebuild(IndexId(1), 10), Err(IndexError::InvalidTransition { .. })));
+        // From every state (ADR-0216 D2), at a generation above the current.
+        assert_eq!(reg.rebuild(IndexId(1), 9), Err(IndexError::StaleGeneration));
+        assert_eq!(reg.rebuild(IndexId(1), 8), Err(IndexError::StaleGeneration));
+        reg.rebuild(IndexId(1), 10).expect("rebuild from backfilling");
+        assert_eq!(reg.get_by_id(IndexId(1)).map(|s| s.generation), Some(10));
     }
 
     #[test]

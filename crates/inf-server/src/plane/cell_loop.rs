@@ -1276,7 +1276,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         if self.boot.is_none() {
             let budget = cx.budget(GroupClass::Maintenance);
             let mut store = self.shared.store.borrow_mut();
-            if budget > 0 && !store.idx_registry().is_empty() {
+            if budget > 0 && store.idx_trim_due() {
                 let freed = store.idx_trim_tick(budget, spares);
                 if freed > 0 {
                     cx.charge(GroupClass::Maintenance, freed);

@@ -175,6 +175,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_credit_waiter_key_extra)',
     'cfg(inf_canary_cursor_epoch_only)',
     'cfg(inf_canary_ddl_list_one_cell)',
+    'cfg(inf_canary_ddl_reclaim_never_steps)',
     'cfg(inf_canary_ddl_waiter_key_extra)',
     'cfg(inf_canary_death_run_a_loop)',
     'cfg(inf_canary_death_run_unbounded)',

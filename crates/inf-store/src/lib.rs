@@ -111,11 +111,14 @@ pub use inf_log::{FsyncClass, NsId};
 pub use instance::{InstanceIssuer, InstanceStamp};
 pub use keyspace::{
     ConsumedRecord, DEFAULT_DBS, DISPLACE_REGISTER_CAP, EvictBudget, IdxBacking, IdxCreateReserved,
-    Keyspace, KeyspaceSeed, PressureConfig, ReplayError, ReplayOutcome, Replayed, StateDigest,
-    TIERED_VA_LIMIT_DEFAULT, TieredCreateError, TieredUsage, TrimAllowance, drive_record,
+    IdxDropReserved, IdxRebuildReserved, Keyspace, KeyspaceSeed, PressureConfig, ReplayError,
+    ReplayOutcome, Replayed, StateDigest, TIERED_VA_LIMIT_DEFAULT, TieredCreateError, TieredUsage,
+    TrimAllowance, drive_record,
 };
 pub use live_set::{FileLiveSet, LiveSet};
-pub use ns::{FIRST_NAMED_NS_ID, NsError, NsMode, NsSpec, TierSpec, ddl, valid_ns_name};
+pub use ns::{
+    FIRST_NAMED_NS_ID, NsError, NsMode, NsSpec, TierSpec, ddl, is_default_name, valid_ns_name,
+};
 pub use ordered::{
     AppendError, Fixed8, Keep, KeyScheme, Need, ORDERED_KEY_MAX, OrderedCursor, OrderedMap,
     OrderedMapBacking, OrderedMapError, OrderedMapInvalid, OrderedMapMemory, PkRef, VarKey,
