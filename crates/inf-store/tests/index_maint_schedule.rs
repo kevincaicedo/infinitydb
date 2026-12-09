@@ -1721,7 +1721,7 @@ impl Judge {
     /// index on its own caps, so a builder that alone cannot hold one parks
     /// by its own measure and no holder stops (I-M; ADR-0227 D9, D15). A
     /// family member's hook is `Over` where its walk meets more members than
-    /// a view holds: nothing is measured (ADR-0227 D9, ADR-0227 D9).
+    /// a view holds: nothing is measured (ADR-0227 D9).
     fn deaths(
         &mut self,
         ks: &Keyspace,

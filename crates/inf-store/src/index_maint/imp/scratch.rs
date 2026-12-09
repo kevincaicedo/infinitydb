@@ -1,6 +1,6 @@
-//! A bracket's scratch (ADR-0227 D10; ADR-0227 D10, D17): the pre- and
-//! post-image entry sets, their sums, the write-set table and the death-side
-//! buffers, one per store, reused across brackets.
+//! A bracket's scratch (ADR-0227 D10, D17): the pre- and post-image entry
+//! sets, their sums, the write-set table and the death-side buffers, one per
+//! store, reused across brackets.
 
 use super::*;
 

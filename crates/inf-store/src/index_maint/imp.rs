@@ -369,8 +369,8 @@ impl AliasCtx<'_> {
 
 /// An insert half's meter: a live prospect's and a move's count are the
 /// namespace's B; a tail's states and the in-place lane's meet the ceiling,
-/// never B (ADR-0227 D15, D19; ADR-0227 D15's move). The plants: the
-/// in-place lane, or a tail, meets B; a move's count meets the ceiling.
+/// never B (ADR-0227 D15 and its move, D19). The plants: the in-place lane,
+/// or a tail, meets B; a move's count meets the ceiling.
 fn insert_meter(site: Site, caps: &MaintLimits) -> StateMeter {
     let at_b = site == Site::Prospect
         || (site == Site::Move && !cfg!(inf_canary_move_at_ceiling))
