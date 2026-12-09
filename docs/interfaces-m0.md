@@ -296,6 +296,16 @@ impl Arena {
 > `TokenClass` gains `TierRead = 10`, and `StableBytesMut` joins
 > `StableBytes` as the writable stable-range handoff. Layouts unchanged.
 >
+> **Accepted 2026-12-09, implementation open — ADR-0226:** `IoOp` gains
+> `TierOpen` (a sealed tier file's open: a name that stays put until the
+> completion, the file's mode, a token); `CompletionResult` gains
+> `TierOpened { fd }`; `TokenClass` gains two routing classes, a tier open's
+> and a tier handle's close's. Layouts unchanged. A failure is
+> `Error { errno }`, classified by its consumer. ADR-0179 D2 gains two class
+> terms: the handle window's opens in the TierRead share, and its closes in
+> the Close share. Not built: the engine commit that builds the op takes
+> this note back to the built form, with the fields S1's record fixes.
+>
 > **Amended at M4.5-S34 under the same discipline (ADR-0086 D1):**
 > `IoOp::LogWrite`'s `fsync_token: Option<CompletionToken>` became
 > `barrier: WriteBarrier { None | WriteThrough | LinkedFsync { fsync_token } }`
