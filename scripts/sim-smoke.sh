@@ -163,6 +163,9 @@ rows=(
   # ADR-0216 D3 to D7: INF.IDX's programs against a naive lifecycle model at
   # each quiet point, and the log-behind-the-catalog and restart cuts.
   "m45-ddl --verify-determinism"
+  # The same programs cut at a drawn stage, ADR-0216 D3 to D8; `just
+  # durable-sweep` runs the row's 10,000 seeds.
+  "m45-ddl-cut --verify-determinism"
   "m45-push-order --verify-determinism"
   # ADR-0212 D7: a maximum-frame flood from every origin to one owner, a pipeline past the
   # queue's byte mark, and the three lowering schedules: parked frames, a 16 MiB RENAME under

@@ -18,6 +18,13 @@
 //! durable `Ready` before it, and none kept over a document after the boot),
 //! and a loss during a first walk cut while its restart is owed. Every row
 //! asserts its own engagement.
+//!
+//! `m45-ddl-cut` ([`cut`]) is the sweep's half: one life a seed, its power cut
+//! drawn from the programs' stages.
+
+mod cut;
+
+pub use cut::{CUT_POINTS, Landing, run_ddl_cut_scenario};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -61,6 +68,13 @@ impl DdlScenario {
     pub fn m45_ddl(seed: u64) -> DdlScenario {
         DdlScenario { seed, cells: 2, docs: 6_000, step_ns_max: 2_000_000 }
     }
+
+    /// The sweep's life: a corpus whose trees take a few ticks to walk and
+    /// to free, so a cut lands inside a walk and inside a reclamation.
+    #[must_use]
+    pub fn m45_ddl_cut(seed: u64) -> DdlScenario {
+        DdlScenario { seed, cells: 2, docs: 2_400, step_ns_max: 2_000_000 }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -71,6 +85,8 @@ pub struct DdlReport {
     /// Quiet points the model was compared at.
     pub quiet_checks: u64,
     pub cuts: Vec<String>,
+    /// `m45-ddl-cut`'s drawn cut point and where it landed.
+    pub landing: Option<(&'static str, Landing)>,
     pub boots: u64,
     pub scheduler_steps: u64,
     pub trace_hash: u64,
@@ -451,7 +467,11 @@ fn corpus(
     ns_id(node, ns)
 }
 
-fn run_observed(scenario: &DdlScenario, observer: TraceObserver) -> DdlReport {
+fn run_observed(
+    scenario: &DdlScenario,
+    observer: TraceObserver,
+    life: fn(&mut Run<'_>, Node),
+) -> DdlReport {
     let mut run = Run {
         scenario,
         rng: SplitMix64::new(scenario.seed ^ 0x1D_D1),
@@ -474,7 +494,7 @@ fn run_observed(scenario: &DdlScenario, observer: TraceObserver) -> DdlReport {
         trace: scenario.seed.to_le_bytes().to_vec(),
     };
     if let Some(node) = run.reboot("setup") {
-        rows(&mut run, node);
+        life(&mut run, node);
     }
     fault::disarm_all();
     run.report.trace_hash = inf_foundation::hash64(&run.trace, 0x1DD1_0000);
@@ -821,7 +841,7 @@ fn restart_cut(run: &mut Run<'_>, mut node: Node, ns: NsId) {
 #[must_use]
 pub fn run_ddl_scenario(scenario: &DdlScenario) -> DdlReport {
     let observer = TraceObserver::default();
-    let mut report = run_observed(scenario, observer.clone());
+    let mut report = run_observed(scenario, observer.clone(), rows);
     report.state_hash = observer.seal().state_hash;
     report
 }
