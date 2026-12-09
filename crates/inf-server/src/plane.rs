@@ -105,7 +105,7 @@ mod json_gather;
 #[cfg(feature = "doc")]
 mod split;
 mod stream_consumer;
-use stream_consumer::{ConsumerStreams, stream_result_arm};
+use stream_consumer::{ConsumerStreams, route_stream_result};
 #[allow(dead_code, reason = "the producer arm of REPLY-BYTES S0's thread is its caller")]
 mod stream_producer;
 mod table_lane;

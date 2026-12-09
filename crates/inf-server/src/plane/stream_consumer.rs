@@ -228,11 +228,44 @@ impl StreamWakes {
         StreamWakes { pumps: Vec::with_capacity(frames), grants: Vec::with_capacity(frames) }
     }
 
-    /// The pumps to wake by id, and the peers whose list heads to wake, in
-    /// the order the results were read; both left empty.
-    pub(super) fn take(&mut self, mut pump: impl FnMut(TaskId), mut grant: impl FnMut(CellId)) {
-        self.grants.drain(..).for_each(&mut grant);
-        self.pumps.drain(..).for_each(&mut pump);
+    /// Wakes each pump by id and each granted peer's list head, in the
+    /// order the results were read; both lists left empty.
+    pub(super) fn wake(&mut self, executor: &mut CellExecutor, waiters: &WaitList<CellId>) {
+        for peer in self.grants.drain(..) {
+            let _ = waiters.wake_one(peer);
+        }
+        for pump in self.pumps.drain(..) {
+            let _ = executor.wake(pump);
+        }
+    }
+}
+
+/// FABRIC-IN's split of a drained op: a `StreamResult` goes to its arm,
+/// and every other op is handed back to be handled.
+pub(super) fn route_stream_result<
+    'o,
+    O: PlaneObserver + 'static,
+    F: SegmentFs + Clone + 'static,
+>(
+    shared: &Shared<O, F>,
+    from: CellId,
+    op: Op<'o>,
+    routed: Option<Routed>,
+    wakes: &mut StreamWakes,
+) -> Option<Op<'o>> {
+    match op {
+        Op::StreamResult { stream, sequence, result, .. } => {
+            stream_result_arm(shared, from, routed, stream, sequence, result, wakes);
+            None
+        }
+        other @ (Op::Read { .. }
+        | Op::Write { .. }
+        | Op::Apply { .. }
+        | Op::ApplyNs { .. }
+        | Op::Batch { .. }
+        | Op::Reply { .. }
+        | Op::AdoptConn { .. }
+        | Op::StreamStep { .. }) => Some(other),
     }
 }
 
@@ -241,7 +274,7 @@ impl StreamWakes {
 /// more (it was counted); a routed result reaches its connection's entry,
 /// whose own test reads its stream and sequence, and its pump is woken by
 /// id. A granted slot wakes its peer's list head.
-pub(super) fn stream_result_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+fn stream_result_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     from: CellId,
     routed: Option<Routed>,
