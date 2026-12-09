@@ -2357,6 +2357,9 @@ ordered_rows=(
   # An open refused at the count cap spends no identity (I34). Planted, the counter rises before
   # the capacity test.
   "inf_canary_reply_ident_refused_spends crate-test inf-server lib an_open_refused_at_the_count_cap_moves_no_counter spends no identity"
+  # A stream's receiver is reserved to one chunk before its first Next, so no chunk's arrival
+  # allocates (ADR-0229 D4, D8). Planted, the open reserves nothing and the first chunk grows it.
+  "inf_canary_reply_next_before_reservation crate-test inf-server lib the_receiver_is_one_chunk_reserved_at_the_open_and_freed_at_the_return the receiver is counted from the open"
   # A stream's own bytes revoked by a writer's cap rule leave their entry in that step (ADR-0229
   # D9 rule 3). Planted, the entry stays until the stream's next step, so stalled streams' revoked
   # own bytes overflow the table.

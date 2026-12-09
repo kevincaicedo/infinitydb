@@ -111,7 +111,11 @@ impl ConsumerStreams {
         let _ = taken;
         debug_assert_eq!(self.entry.state, EntryState::Reserved, "a stream opens a reserved entry");
         debug_assert!(self.entry.receiver.is_empty(), "a free entry's receiver holds nothing");
-        self.entry.receiver.reserve_exact(REPLY_CHUNK_BYTES_MAX);
+        // The plant: a Next staged before its receiver's reservation, the
+        // receiver grown by the first chunk's arrival.
+        if !cfg!(inf_canary_reply_next_before_reservation) {
+            self.entry.receiver.reserve_exact(REPLY_CHUNK_BYTES_MAX);
+        }
         self.entry.state = EntryState::Idle { stream, sequence: 0 };
     }
 

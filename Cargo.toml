@@ -508,6 +508,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_ident_index_unchecked)',
     'cfg(inf_canary_reply_ident_refused_spends)',
     'cfg(inf_canary_reply_lie)',
+    'cfg(inf_canary_reply_next_before_reservation)',
     'cfg(inf_canary_reply_outcome_untagged)',
     'cfg(inf_canary_reply_own_bytes_entry_kept)',
     'cfg(inf_canary_reply_push_splits_frame)',
