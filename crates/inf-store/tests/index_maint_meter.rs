@@ -3717,9 +3717,9 @@ fn a_run_of_deaths_is_one_budget_a_tick() {
 /// (4) reports the stop mark `(slot, generation)`. Cell B, whose walk would
 /// converge, reads the mark at step (1) before its pick: its copy parks by
 /// the mark, never walks, unkept, and stays parked (ADR-0227 D21 rules 1 to
-/// 3, DRR M4.5-S10-ddl falsifier 8). A third copy that has read `Ready` is
+/// 3, and its falsifier 14). A third copy that has read `Ready` is
 /// spared, counted once. Planted, the stop reports nothing and B converges
-/// (`inf_canary_ddl_stop_reports_nothing`, falsifier 8's control).
+/// (`inf_canary_ddl_stop_reports_nothing`, falsifier 14's control).
 #[test]
 fn a_stop_mark_parks_every_copy_of_its_generation_that_never_read_ready() {
     let json = format!(r#"{{"a":{},"b":{}}}"#, array(60, "0"), array(60, "1"));
@@ -3771,7 +3771,7 @@ fn a_stop_mark_parks_every_copy_of_its_generation_that_never_read_ready() {
 /// while the cell's last staged seq is past its watermark reports no word
 /// until the watermark reaches the walk's end, and the gauge counts it. A
 /// cell that has staged nothing waits nothing. Planted, the word is reported
-/// before the sync (`inf_canary_ddl_word_before_sync`, falsifier 9's control).
+/// before the sync (`inf_canary_ddl_word_before_sync`; D18's residue 2, rule 6).
 #[test]
 fn a_converged_copys_word_waits_for_its_log_through_the_walks_end() {
     let mut ks = keyspace(&["$.a[*]".to_string()]);

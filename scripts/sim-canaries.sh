@@ -1542,16 +1542,16 @@ ordered_rows=(
   # ADR-0227 D14: a restart owed is a rebuild that walks by itself, so its window
   # answers `CapacityBusy`. Planted, it answers the stopped window.
   "inf_canary_ddl_restart_answers_limit crate-test inf-store test:index_prospect a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it its restart will walk"
-  # ADR-0216 D5 (falsifier 3's control): a loss during a first walk restarts
+  # ADR-0216 D5 (its falsifier 5's control): a loss during a first walk restarts
   # that cell's walk at its next tick. Planted, the restart never runs.
   "inf_canary_ddl_restart_never_starts crate-test inf-store test:index_prospect a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it a walk begun after the loss ended and reopened it"
-  # ADR-0227 D21 rules 1-2 (falsifier 8's control): a copy that stops on its own, its bit
+  # ADR-0227 D21 rules 1-2 (its falsifier 14's control): a copy that stops on its own, its bit
   # clear, marks its generation, and every such copy elsewhere parks. Planted, no mark.
   "inf_canary_ddl_stop_reports_nothing crate-test inf-store test:index_maint_meter a_stop_mark_parks_every_copy_of_its_generation_that_never_read_ready every copy that never read Ready is parked by the mark"
   # The DDL wait list holds its one key from its build, as the checkpoint list does. Planted,
   # the build holds a second key, and the plane's assembly refuses it.
   "inf_canary_ddl_waiter_key_extra m0-smoke ddl-waiter-keys-full-at-assembly"
-  # ADR-0227 D21 rule 5 (falsifier 9's control): a word waits for the cell's log to be
+  # ADR-0227 D21 rule 5 (its rule 6 closes D18's residue 2): a word waits for the cell's log to be
   # durable through its walk's end. Planted, the word is reported before the sync.
   "inf_canary_ddl_word_before_sync crate-test inf-store test:index_maint_meter a_converged_copys_word_waits_for_its_log_through_the_walks_end no word before the log is durable through the walk's end"
   # A MAINTAIN tick's wheel, sweep and eviction share its one run of deaths (ADR-0223 D15).

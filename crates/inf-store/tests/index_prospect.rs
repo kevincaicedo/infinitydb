@@ -356,8 +356,8 @@ fn a_begin_over_a_mark_no_exit_cleared_loses_that_bracket_first() {
     assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
 }
 
-/// A loss while the index's first walk is half done (DRR M4.5-S10-ddl §6's
-/// first-backfill row; ADR-0216 D5): the guard's exit parks the walk, which
+/// A loss while the index's first walk is half done (ADR-0227 D14's restated
+/// rows; ADR-0216 D5): the guard's exit parks the walk, which
 /// reports nothing, and owes this cell's restart, its replica not `Ready`.
 /// Until the next tick a write that meets the index answers the walking
 /// window (`CapacityBusy`), the store unchanged; the tick queues it at its
