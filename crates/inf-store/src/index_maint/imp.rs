@@ -2827,13 +2827,17 @@ impl CellStore {
         idx.admit_move((source_hash, source), (target_hash, target), moved, max_matches)
     }
 
-    /// The source's record, peeked with no read side effect: the plant
-    /// `inf_canary_admit_before_resolve` admits before the rename resolves.
+    /// The source's document record, peeked with no read side effect: the
+    /// plant `inf_canary_admit_before_resolve` admits before the rename
+    /// resolves. A record of another type is `None`, as `rename` passes only
+    /// a document's, so the count never measures a string.
     #[cfg(inf_canary_admit_before_resolve)]
     pub(crate) fn idx_peek_record(&self, key: &[u8]) -> Option<(inf_alloc::ArenaAddr, usize)> {
         let hash = self.hash_key(key);
         let addr = self.index.find(hash, |addr| record_at(&self.arena, addr).key() == key)?;
-        Some((addr, record_at(&self.arena, addr).encoded_len()))
+        let view = record_at(&self.arena, addr);
+        let doc = view.type_tag() == crate::record::TypeTag::JsonDoc;
+        doc.then(|| (addr, view.encoded_len()))
     }
 
     /// `COPY`'s mini-bracket on its target's store (ADR-0227 D3 rows 4
