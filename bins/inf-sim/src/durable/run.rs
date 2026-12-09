@@ -360,7 +360,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 fail(&mut report, format!("prelude phase: {err}"));
                 return finish(report, &observer, &clock);
             }
-            commits.sample(&node, &disk, &mut report);
+            commits.sample(&StepStats::read(&node), &disk, &mut report);
             for writer in &mut writers {
                 let mut net = node.nets[writer.cell].borrow_mut();
                 let bytes = net.client_recv(writer.fd);
@@ -595,31 +595,33 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     let mut epilogue_sent = false;
     let mut marks_cut =
         (scenario.epoch_marks == Some(EpochMarksLeg::Wedge)).then(MarksCut::default);
+    let mut step_stats = StepStats::read(&node);
     for step in 0..cut_step {
         report.scheduler_steps += 1;
         if let Err(err) = node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
             fail(&mut report, format!("traffic phase: {err}"));
             return finish(report, &observer, &clock);
         }
+        step_stats.refresh(&node);
         if marks_cut.as_mut().is_some_and(|cut| cut.due(&node)) {
             // A break ahead of the samples takes the spend's own: the cut is
             // the step check's last boundary.
-            tier_spend.sample(&node, step);
+            tier_spend.sample(&node, &step_stats, step);
             break;
         }
-        log_oracle.sample(&node, &mut report);
+        log_oracle.sample(&step_stats, &mut report);
         if scenario.reorder_oracle {
             footer_holds.sample(&node, clock.now());
         }
-        commits.sample(&node, &disk, &mut report);
-        timers_oracle.sample(&node, clock.now(), &mut report.timers);
-        wake_oracle.sample(&node, &mut report.wake);
+        commits.sample(&step_stats, &disk, &mut report);
+        timers_oracle.sample(&node, &step_stats, clock.now(), &mut report.timers);
+        wake_oracle.sample(&node, &step_stats, &mut report.wake);
         tier_oracle.sample(&node, &disk, scenario, &mut report);
         turn_shape.sample(&node);
         thief_premise.sample(&node, scenario, clock.now());
         // The spend is judged at every boundary the traffic phase ends on:
         // each break below follows this sample, and one above it takes it.
-        tier_spend.sample(&node, step);
+        tier_spend.sample(&node, &step_stats, step);
         if let Some(wedge) = ledger_wedge.as_mut() {
             wedge.observe(step, &node, &disk, clock.now());
             if wedge.cut_due(step, seeded_cut) {
@@ -805,7 +807,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 fail(&mut report, format!("clean stop: {err}"));
                 return finish(report, &observer, &clock);
             }
-            commits.sample(&node, &disk, &mut report);
+            commits.sample(&StepStats::read(&node), &disk, &mut report);
             if let Some(arm) = stop_tick.as_mut() {
                 arm.observe(&node, &disk, clock.now(), cells);
             }
@@ -1184,7 +1186,7 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
                 failed = Some(err);
                 break;
             }
-            commits.sample(&node, &disk, &mut report);
+            commits.sample(&StepStats::read(&node), &disk, &mut report);
             if steps > STALL_STEPS {
                 report.stalled = true;
                 fail(&mut report, format!("recovery stalled on boot {boots}"));
@@ -1890,10 +1892,10 @@ impl TierSpendSteps {
     }
 
     /// One pass a cell over the ops its last iteration pushed.
-    fn sample(&mut self, node: &Node, step: u64) {
+    fn sample(&mut self, node: &Node, stats: &StepStats, step: u64) {
         for (cell, read) in self.cells.iter_mut().enumerate() {
-            let Some(stats) = node.plane(cell).durable_stats() else { continue };
-            let terms = tier_spend_terms(node, cell, &stats);
+            let Some(stats) = stats.cell(cell) else { continue };
+            let terms = tier_spend_terms(node, cell, stats);
             read.spent_ops = terms.spent_ops;
             if terms.queued_ops > 0 {
                 read.queued_steps += 1;
@@ -2242,7 +2244,7 @@ fn tier_recovered_turns(
         report.scheduler_steps += 1;
         node.step(rng, clock, disk, scenario.step_ns_max)?;
         oracle.sample(node, disk, scenario, report);
-        commits.sample(node, disk, report);
+        commits.sample(&StepStats::read(node), disk, report);
     }
     if shape.leg.expects_plan_waits() {
         for cell in 0..usize::from(scenario.cells) {
