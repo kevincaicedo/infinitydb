@@ -231,7 +231,11 @@ impl<T> ProducerStreams<T> {
     /// The open takes its slot: the counter rises by one (unless the plant
     /// raised it already) and the identity is minted.
     fn occupy(&mut self, owner: StreamOwner, source: T, raised: bool) -> OwnerGeneration {
-        if !raised {
+        // The plant: a generation reused early, the counter raised by the
+        // cell's first open alone, so a reused slot mints its last
+        // occupant's word again.
+        let reused = cfg!(inf_canary_reply_generation_reused_early) && self.opened > 0;
+        if !raised && !reused {
             self.opened += 1;
         }
         // The plant: the counter masked at its width, so it wraps to 1 and

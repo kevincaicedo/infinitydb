@@ -2337,6 +2337,10 @@ ordered_rows=(
   # A1.3). Planted, the pull reads the entry's state alone, and a flushed live version's holder
   # reads on in the new arena.
   "inf_canary_reply_flush_keeps_holds crate-test inf-store lib a_flushed_source_is_lost_at_its_holders_pull flushed live source"
+  # A stream's generation is never reused while its counter can rise (ADR-0229 D4 as A1 reads
+  # it). Planted, only the cell's first open raises the counter, so a reused slot mints its last
+  # occupant's word again and a spent step names the new stream.
+  "inf_canary_reply_generation_reused_early crate-test inf-server lib a_spent_identity_never_names_its_slots_next_occupant a spent word answers Stale"
   # Only `JSON.GET`'s whole form opens a stream (ADR-0229 D2, I31). Planted, the open ignores the
   # form, so a remote `JSON.GET k $` streams the whole document where its owner answers the array.
   "inf_canary_reply_get_form_unread crate-test inf-server lib a_remote_json_get_of_a_path_is_the_local_reply a path's reply is the local reply"

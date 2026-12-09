@@ -501,6 +501,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_del_cap_once)',
     'cfg(inf_canary_reply_eager_revoke)',
     'cfg(inf_canary_reply_flush_keeps_holds)',
+    'cfg(inf_canary_reply_generation_reused_early)',
     'cfg(inf_canary_reply_get_form_unread)',
     'cfg(inf_canary_reply_ident_exhaustion_after_effects)',
     'cfg(inf_canary_reply_ident_generation_wraps)',
