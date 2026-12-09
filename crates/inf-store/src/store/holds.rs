@@ -462,18 +462,43 @@ impl Thread {
     }
 }
 
-/// A read stream's key in its cell's hold table, the plane's: the store
-/// sees no stream (ADR-0229 D9).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HoldOwner(pub u64);
+/// A hold record's handle: its slot in the table's hold records.
+pub(super) type HoldRecordId = SlotId<u32>;
 
-/// A read hold on one version: the entry's handle and its owner's key, the
-/// one thing a reader keeps across steps, never an address. Not `Copy`: a
-/// hold returns once.
-#[derive(Debug, PartialEq, Eq)]
-pub struct HoldId {
+/// The hold records: a slot is taken back only when its owner's list lets
+/// go of it, in the step that returns the hold, so a generation wraps with
+/// no holder of an old handle (`WrapWithProof`).
+type HoldRecords = CappedSlab<HoldRecord, u32, WrapWithProof>;
+
+/// One read hold (ADR-0229 D9): the entry it names and the next hold of its
+/// owner's list. A stream keeps its owner record's handle alone; a pull, a
+/// return and the reference cap walk the list.
+#[derive(Clone, Copy, Debug)]
+struct HoldRecord {
     entry: EntryId,
-    owner: HoldOwner,
+    next: Option<HoldRecordId>,
+}
+
+/// An owner record's hold list: its head and the holds on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct HoldList {
+    pub(super) head: Option<HoldRecordId>,
+    pub(super) count: u32,
+}
+
+fn hold_record(records: &HoldRecords, at: HoldRecordId) -> HoldRecord {
+    let found = match records.get(at) {
+        Lookup::Live(it) => Some(*it),
+        Lookup::Stale | Lookup::Vacant => None,
+    };
+    found.expect("an owner's list names a live hold record")
+}
+
+/// What one read hold occupies: its hold record, its entry slot and the
+/// listing's leaf and branch slots (ADR-0229 D9 rule 1), the bytes
+/// `REPLY_HOLD_REFERENCE_BYTES` charges it.
+pub(crate) const fn hold_reference_bytes() -> usize {
+    HoldRecords::SLOT_BYTES + Entries::SLOT_BYTES + Listing::ENTRY_SLOT_BYTES
 }
 
 /// What a stream's own step reads of its holds (ADR-0229 D9).
@@ -505,23 +530,38 @@ pub struct TurnWork {
     pub bytes_freed: u64,
 }
 
-/// The cell's hold table (ADR-0229 D9), owned by the keyspace and
-/// lent with every store; its entry slab and listing are capped containers
-/// of the cell's census (ADR-0163 D2).
-///
-/// A retained version is charged at least the least charge and the cap
-/// rule holds the account to its cap at every step's end, so the Held and
-/// Queued entries are at most the cap over the least charge, plus the one
-/// a step is retiring: the table's entries. A retirement takes no entry (a
-/// Live one becomes Held in its slot); only a capture takes one.
-pub struct CellHolds {
-    /// Read holds open in the cell: zero is `answer`'s fast path.
-    holds_live: u32,
+/// The hold table proper (ADR-0229 D9), built whole at the cell's boot and
+/// resident: L + S + R entries and as many listing slots, L + S hold
+/// records, S owner records in their stale order. Its containers are
+/// capped, on the cell's census (ADR-0163 D2).
+struct HoldTable {
     entries: Entries,
     listed: Listing,
+    records: HoldRecords,
     live: Thread,
     held: Thread,
     queue: Thread,
+    /// The producer's owner records in their stale order, and the cell's
+    /// stall clock.
+    order: StaleOrder,
+}
+
+/// The cell's hold table (ADR-0229 D9), owned by the keyspace and lent with
+/// every store, and its retained account.
+///
+/// A retained version is charged at least the least charge and the cap
+/// rule holds the account to its cap at every step's end, so the Held and
+/// Queued entries are at most R, the cap over the least charge, plus the
+/// one a step is retiring. A retirement takes no entry (a Live one becomes
+/// Held in its slot); a capture takes one.
+pub struct CellHolds {
+    /// Read holds open in the cell: zero is `answer`'s fast path.
+    holds_live: u32,
+    /// The table, sized by the server's stream limits at assembly. `None`
+    /// for a store the server did not assemble: no remote stream exists
+    /// there, so L + S + R is zero, no entry or record is built, and the
+    /// count clause refuses every open.
+    table: Option<HoldTable>,
     /// The retained account, bytes charged (ADR-0229 D9), and its cap,
     /// `REPLY_RETAINED_BYTES_MAX`: one maximum reply, at least 128 MiB.
     retained_charge_bytes: u64,
@@ -537,42 +577,39 @@ pub struct CellHolds {
     next_retire: u64,
     /// The last retiring step's work (FM2's counter).
     last_retirement: StepWork,
-    /// The producer's owner records in their stale order, and the cell's
-    /// stall clock (ADR-0229 D9), sized by the server's stream limits at
-    /// assembly. `None` for a store the server did not assemble: S is zero,
-    /// no remote stream exists there, and the count clause refuses every
-    /// open.
-    streams: Option<StaleOrder>,
 }
 
 impl core::fmt::Debug for CellHolds {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CellHolds")
             .field("holds_live", &self.holds_live)
-            .field("entries", &self.entries.len())
-            .field("listed", &self.listed.len())
-            .field("live", &self.live.len)
-            .field("held", &self.held.len)
-            .field("queued", &self.queue.len)
+            .field("entries", &self.entries())
+            .field("records", &self.hold_records())
+            .field("retained", &self.retained_versions())
             .field("retained_charge_bytes", &self.retained_charge_bytes)
             .field("retained_cap_bytes", &self.retained_cap_bytes)
             .finish_non_exhaustive()
     }
 }
 
+/// The table a handle names: an entry's, a hold record's or an owner
+/// record's handle is built only by the table, so it exists only where the
+/// table does.
+fn table_mut(table: &mut Option<HoldTable>) -> &mut HoldTable {
+    table.as_mut().expect("a handle names a record of the hold table")
+}
+
 impl CellHolds {
-    /// An empty table whose cap is one maximum reply of `cfg`, and at least
-    /// 128 MiB (ADR-0229 D9), its entry slab and listing on `census`, each
-    /// of the cap over the least charge, plus one, entries, and the owner
-    /// records of `streams`, the server's limits, passed at assembly (none
-    /// for a store the server did not assemble), each built whole by steps
-    /// before it serves.
+    /// A cell's hold table: its retained cap one maximum reply of `cfg`, at
+    /// least 128 MiB (ADR-0229 D9); with the server's `streams`, passed at
+    /// assembly, its L + S + R entries and listing slots, L + S hold records
+    /// and S owner records on `census`, each built whole by steps before it
+    /// serves; with none, no table at all.
     ///
     /// # Errors
-    /// `CapError::Layout` for a cap whose entries pass
-    /// `REPLY_HOLD_ENTRIES`'s ceiling or an S past the owner records'
-    /// ceiling, `Alloc` for a refused step; what was built retires by steps
-    /// first.
+    /// `CapError::Layout` for an R past `REPLY_HOLD_ENTRIES_MAX` or an S
+    /// past the owner records' ceiling, `Alloc` for a refused step; what
+    /// was built retires by steps first.
     pub(crate) fn new(
         cfg: &StoreConfig,
         streams: Option<StreamLimits>,
@@ -580,30 +617,13 @@ impl CellHolds {
     ) -> Result<CellHolds, CapError> {
         let reply = u64::try_from(cfg.doc_max_reply_bytes).unwrap_or(u64::MAX);
         let retained_cap_bytes = REPLY_RETAINED_BYTES_MAX.max(reply);
-        let [entries_cap, listing_cap] = reply_hold_caps(retained_cap_bytes)?;
-        let entries = build_entries(entries_cap, census)?;
-        let listed = match build_listing(listing_cap, census) {
-            Ok(listed) => listed,
-            Err(refused) => {
-                retire_entries(entries);
-                return Err(refused);
-            }
-        };
-        let streams = match streams.map(|limits| StaleOrder::new(limits, census)).transpose() {
-            Ok(streams) => streams,
-            Err(refused) => {
-                retire_listing(listed);
-                retire_entries(entries);
-                return Err(refused);
-            }
+        let table = match streams {
+            Some(limits) => Some(HoldTable::new(retained_cap_bytes, limits, census)?),
+            None => None,
         };
         Ok(CellHolds {
             holds_live: 0,
-            entries,
-            listed,
-            live: Thread::default(),
-            held: Thread::default(),
-            queue: Thread::default(),
+            table,
             retained_charge_bytes: 0,
             retained_cap_bytes,
             retained_high_water_bytes: 0,
@@ -612,7 +632,6 @@ impl CellHolds {
             now_ms: 0,
             next_retire: 0,
             last_retirement: StepWork::default(),
-            streams,
         })
     }
 
@@ -620,8 +639,8 @@ impl CellHolds {
     /// ended, for the stall clock (ADR-0229 D9): the plane's, once a pass,
     /// before any Prepared of the pass.
     pub fn pass(&mut self, now: Nanos, fabric_in: FabricIn) {
-        if let Some(order) = &mut self.streams {
-            order.pass(now, fabric_in);
+        if let Some(table) = &mut self.table {
+            table.order.pass(now, fabric_in);
         }
     }
 
@@ -629,14 +648,14 @@ impl CellHolds {
     /// read. Zero where no stream exists.
     #[must_use]
     pub fn stall_ms(&self) -> u64 {
-        self.streams.as_ref().map_or(0, StaleOrder::stall_ms)
+        self.table.as_ref().map_or(0, |table| table.order.stall_ms())
     }
 
     /// Owner records in use, and S: `(0, 0)` where the server assembled no
-    /// streams.
+    /// table.
     #[must_use]
     pub fn stream_records(&self) -> (u32, u32) {
-        self.streams.as_ref().map_or((0, 0), StaleOrder::records)
+        self.table.as_ref().map_or((0, 0), |table| table.order.records())
     }
 
     /// The count clause of an open's capacity test (ADR-0229 D9): a free
@@ -644,35 +663,33 @@ impl CellHolds {
     /// S is zero.
     #[must_use]
     pub fn count_clause(&self) -> CountClause {
-        self.streams.as_ref().map_or(CountClause::Refused, StaleOrder::count_clause)
+        self.table.as_ref().map_or(CountClause::Refused, |table| table.order.count_clause())
     }
 
     /// Takes a free owner record for an open the capacity test admitted;
-    /// `None` where none is free or S is zero.
+    /// `None` where none is free or no table exists.
     pub fn open_stream(&mut self, kind: StreamKind) -> Option<StreamOwner> {
-        self.streams.as_mut()?.open(kind)
+        self.table.as_mut()?.order.open(kind)
     }
 
     /// A served `Next`: its stream moves to the stale order's tail, stamped.
     pub fn stream_served(&mut self, owner: &StreamOwner) {
-        self.order_mut().served(owner);
+        table_mut(&mut self.table).order.served(owner);
     }
 
     /// A `Next` read and not yet served: its stream leaves the order.
     pub fn stream_asked(&mut self, owner: &StreamOwner) {
-        self.order_mut().asked(owner);
+        table_mut(&mut self.table).order.asked(owner);
     }
 
-    /// A stream's end, whichever end it is: its record leaves the order and
-    /// is free.
+    /// A stream's end, whichever end it is (ADR-0229 D9's one `end`): its
+    /// holds return, its list walked once, then its record leaves the
+    /// order and is free.
     pub fn end_stream(&mut self, owner: StreamOwner) {
-        self.order_mut().end(owner);
-    }
-
-    /// The order an owner's handle names: a handle exists only from
-    /// `open_stream`, which takes none where S is zero.
-    fn order_mut(&mut self) -> &mut StaleOrder {
-        self.streams.as_mut().expect("an owner's handle names a record of the order")
+        let table = table_mut(&mut self.table);
+        let settled = table.return_holds(&owner);
+        self.holds_live -= settled;
+        table.order.end(owner);
     }
 
     /// The answer for a step about to free, move or edit `key`'s body:
@@ -688,7 +705,8 @@ impl CellHolds {
     }
 
     fn probe(&self, key: VersionKey) -> Answer {
-        match self.listed.get(key.listing_key()) {
+        let listed = self.table.as_ref().and_then(|table| table.listed.get(key.listing_key()));
+        match listed {
             Some(&entry) => Answer::Held(HeldMark { entry }),
             None => Answer::Unheld(Unheld { key }),
         }
@@ -722,14 +740,25 @@ impl CellHolds {
     /// Versions Held and Queued.
     #[must_use]
     pub fn retained_versions(&self) -> (u32, u32) {
-        (self.held.len, self.queue.len)
+        self.table.as_ref().map_or((0, 0), |table| (table.held.len, table.queue.len))
     }
 
-    /// The entries the table holds, and the most it may: its census row's
-    /// live count and cap.
+    /// The entries the table holds, and the most it may, L + S + R: its
+    /// census row's live count and cap. `(0, 0)` with no table.
     #[must_use]
     pub fn entries(&self) -> (u32, u32) {
-        (self.entries.len(), self.listed.entries_max())
+        self.table
+            .as_ref()
+            .map_or((0, 0), |table| (table.entries.len(), table.listed.entries_max()))
+    }
+
+    /// The hold records in use, and the most, L + S. `(0, 0)` with no
+    /// table.
+    #[must_use]
+    pub fn hold_records(&self) -> (u32, u32) {
+        self.table
+            .as_ref()
+            .map_or((0, 0), |table| (table.records.len(), table.records.capacity_now()))
     }
 
     /// The last retiring step's work.
@@ -744,47 +773,54 @@ impl CellHolds {
         charge_bytes.div_ceil(REPLY_RETAINED_CHARGE_BYTES_MIN)
     }
 
-    /// Takes a read hold on `key`, the live version of its key, for
-    /// `owner`, in its capture step at `now_ms`: a served step, which
-    /// stamps the version, shared or not (ADR-0229 D9, *Freshness*).
-    pub fn capture(&mut self, owner: HoldOwner, key: VersionKey, now_ms: u64) -> HoldId {
+    /// Takes a read hold on `key`, the live version of its key, for the
+    /// stream `owner`, in its capture step at `now_ms`: a hold record on
+    /// the owner's list, and a served step, which stamps the version,
+    /// shared or not (ADR-0229 D9, *Freshness*).
+    pub fn capture(&mut self, owner: &StreamOwner, key: VersionKey, now_ms: u64) {
         self.now_ms = self.now_ms.max(now_ms);
-        let at = match self.listed.get(key.listing_key()) {
+        let table = table_mut(&mut self.table);
+        let at = match table.listed.get(key.listing_key()) {
             Some(&found) => found,
-            None => self.occupy(key),
+            None => table.occupy(key),
         };
-        let it = entry_mut(&mut self.entries, at);
+        let it = entry_mut(&mut table.entries, at);
         debug_assert_eq!(it.state, EntryState::Live, "a capture names a live version");
         it.fresh_ms = now_ms;
         it.holds += 1;
+        let mut list = table.order.hold_list(owner);
+        let record = HoldRecord { entry: at, next: list.head };
+        let taken = match table.records.reserve() {
+            SlabReserved::Slot(slot) => Some(slot.publish(record)),
+            SlabReserved::Full | SlabReserved::Exhausted => None,
+        };
+        list.head = Some(taken.expect("a capture finds a free hold record"));
+        list.count += 1;
+        table.order.set_hold_list(owner, list);
         self.holds_live += 1;
-        HoldId { entry: at, owner }
     }
 
     /// A stream's own step (ADR-0229 D9) in `store`, the store its step
-    /// lends: it reads every hold's entry, ends `Released` on a lost source,
-    /// and otherwise stamps each version it holds, Live or Held, with this
-    /// pull. A
-    /// source is lost when its bytes are freed (Gone) or when its entry
-    /// carries another instance than the store's: a flush re-mints the
-    /// instance and leaves a live version's entry listed under the old one
-    /// (A1.3: every read hold on the store is dead from that step), one
-    /// compare a hold.
-    pub(crate) fn pull(
-        &mut self,
-        owner: HoldOwner,
-        store: StoreKey,
-        holds: &[HoldId],
-        now_ms: u64,
-    ) -> Pulled {
+    /// lends: it walks its owner's list and reads every hold's entry, ends
+    /// `Released` on a lost source, and otherwise stamps each version it
+    /// holds, Live or Held, with this pull. A source is lost when its
+    /// bytes are freed (Gone) or when its entry carries another instance
+    /// than the store's: a flush re-mints the instance and leaves a live
+    /// version's entry listed under the old one (every read hold on the
+    /// store is dead from that step), one compare a hold.
+    pub(crate) fn pull(&mut self, owner: &StreamOwner, store: StoreKey, now_ms: u64) -> Pulled {
         self.now_ms = self.now_ms.max(now_ms);
+        let table = table_mut(&mut self.table);
+        let head = table.order.hold_list(owner).head;
         // The plant: the entry's state read alone, so a hold on a flushed
         // store's live version reads on in the new arena and never learns
         // `Released`.
         let instance_read = !cfg!(inf_canary_reply_flush_keeps_holds);
-        for hold in holds {
-            debug_assert_eq!(hold.owner, owner, "a stream reads its own holds");
-            let lost = match self.entries.get(hold.entry) {
+        let mut at = head;
+        while let Some(here) = at {
+            let HoldRecord { entry: named, next } = hold_record(&table.records, here);
+            at = next;
+            let lost = match table.entries.get(named) {
                 Lookup::Live(it) => {
                     debug_assert_eq!(it.key.store, store.store, "a stream holds its store's");
                     it.state == EntryState::Gone
@@ -796,60 +832,181 @@ impl CellHolds {
                 return Pulled::Released;
             }
         }
-        for hold in holds {
-            let at = hold.entry;
-            let it = entry_mut(&mut self.entries, at);
-            match it.state {
-                EntryState::Held => {
-                    it.fresh_ms = now_ms;
-                    self.held.unlink(&mut self.entries, at);
-                    self.held.insert_ordered(&mut self.entries, at);
-                }
-                // The plant: a pull stamps a live version it holds alone, so
-                // a shared one stays at its last capture, however recently
-                // another holder pulled it.
-                EntryState::Live
-                    if it.holds > 1 && cfg!(inf_canary_reply_stream_shared_starts_stale) => {}
-                EntryState::Live => it.fresh_ms = now_ms,
-                EntryState::Queued | EntryState::Gone => {}
-            }
+        let mut at = head;
+        while let Some(here) = at {
+            let HoldRecord { entry: named, next } = hold_record(&table.records, here);
+            at = next;
+            table.stamp(named, now_ms);
         }
         Pulled::Sources
     }
 
-    /// Returns a read hold: a Held version left with none becomes Queued, a
-    /// gone one's entry leaves, a live one leaves the listing.
-    pub fn return_hold(&mut self, hold: HoldId) {
-        let HoldId { entry: at, owner: _ } = hold;
-        let (left, state) = match self.entries.get_mut(at) {
-            LookupMut::Live(it) => {
-                it.holds -= 1;
-                (it.holds, it.state)
+    /// A version's charge: the bytes its free releases, at least the least
+    /// charge (ADR-0229 D9).
+    fn charge(bytes: u64) -> u64 {
+        // The plant: a version charged its bytes alone, so the queue holds
+        // more versions than the cap over the least charge, and one
+        // retiring step frees past its bound.
+        if cfg!(inf_canary_reply_charge_below_floor) {
+            return bytes;
+        }
+        bytes.max(REPLY_RETAINED_CHARGE_BYTES_MIN)
+    }
+
+    /// A held retirement: the entry leaves the listing, is charged, and
+    /// joins the Held order at its stamp, which the retirement keeps
+    /// (ADR-0229 D9, *Freshness*).
+    fn retire_held(&mut self, mark: HeldMark, body: Body, bytes: u64) -> u64 {
+        let charge = Self::charge(bytes);
+        let (seq, now) = (self.next_retire, self.now_ms);
+        self.next_retire += 1;
+        let table = table_mut(&mut self.table);
+        table.live.unlink(&mut table.entries, mark.entry);
+        let key = {
+            let it = entry_mut(&mut table.entries, mark.entry);
+            debug_assert_eq!(it.state, EntryState::Live);
+            it.state = EntryState::Held;
+            it.body = Some(body);
+            it.charge_bytes = charge;
+            it.retire_seq = seq;
+            // The plant: a retirement stamps a shared version, so a version
+            // its stalled holders share reads as fresh as the writer's step.
+            if it.holds > 1 && cfg!(inf_canary_reply_stream_fresh_from_retirement) {
+                it.fresh_ms = now;
             }
-            // A hold the table already returned (a revocation that returned
-            // its holds): nothing settles twice.
-            LookupMut::Stale | LookupMut::Vacant => return,
+            it.key
         };
-        self.holds_live -= 1;
-        if left > 0 {
-            return;
-        }
+        let listed = table.listed.remove(key.listing_key());
+        debug_assert_eq!(listed, Some(mark.entry), "a Live entry is listed under its key");
+        table.held.insert_ordered(&mut table.entries, mark.entry);
+        let versions = u64::from(table.held.len) + u64::from(table.queue.len);
+        self.retained_charge_bytes += charge;
+        self.retained_high_water_bytes =
+            self.retained_high_water_bytes.max(self.retained_charge_bytes);
+        debug_assert!(
+            versions <= self.retained_cap_bytes / REPLY_RETAINED_CHARGE_BYTES_MIN + 1,
+            "retained versions past the cap over the least charge",
+        );
+        charge
+    }
+
+    /// The cap rule's next victim (ADR-0229 D9): the cell's oldest Queued
+    /// version, else its least fresh Held one, whichever store holds it,
+    /// with that store.
+    fn cap_victim(&self, lent: Lent) -> Option<(EntryId, Lent)> {
+        let table = self.table.as_ref()?;
+        // The plant: the order read over the lent store's versions alone.
+        let own_only = cfg!(inf_canary_reply_cap_own_store_only);
+        let in_order = |it: &Entry| !own_only || it.key.store == lent;
+        // The plant: the queue skipped, so a Held version is revoked while
+        // a Queued one waits.
+        let queued = if cfg!(inf_canary_reply_cap_skips_queued) {
+            None
+        } else {
+            table.queue.first(&table.entries, in_order)
+        };
+        let at = queued.or_else(|| table.held.first(&table.entries, in_order))?;
+        Some((at, entry(&table.entries, at).key.store))
+    }
+
+    /// The oldest Queued version and its bytes, as its free releases them:
+    /// a MAINTAIN turn's next.
+    fn queue_head(&self) -> Option<(EntryId, u64)> {
+        let table = self.table.as_ref()?;
+        let at = table.queue.head?;
+        Some((at, body_bytes(entry(&table.entries, at))))
+    }
+
+    /// Takes a retained version's bytes back: a Queued entry leaves; a Held
+    /// one is revoked, Gone until its last hold returns, its holders
+    /// visited by no one (ADR-0229 D9). Returns the key, the body to free
+    /// where it lies, and the holds returned.
+    fn take_retained(&mut self, at: EntryId) -> (VersionKey, Body, u32) {
+        let table = table_mut(&mut self.table);
+        let state = entry(&table.entries, at).state;
         match state {
-            EntryState::Live => {
-                self.live.unlink(&mut self.entries, at);
-                let key = entry(&self.entries, at).key;
-                let listed = self.listed.remove(key.listing_key());
-                debug_assert_eq!(listed, Some(at), "a Live entry is listed under its key");
-                self.vacate(at);
-            }
-            EntryState::Held => {
-                self.held.unlink(&mut self.entries, at);
-                entry_mut(&mut self.entries, at).state = EntryState::Queued;
-                self.queue.push_back(&mut self.entries, at);
-            }
-            EntryState::Gone => self.vacate(at),
-            EntryState::Queued => debug_assert!(false, "a Queued version has no hold"),
+            EntryState::Queued => table.queue.unlink(&mut table.entries, at),
+            EntryState::Held => table.held.unlink(&mut table.entries, at),
+            EntryState::Live | EntryState::Gone => debug_assert!(false, "only a retained one"),
         }
+        let (key, body, charge, holds) = {
+            let it = entry_mut(&mut table.entries, at);
+            it.state = EntryState::Gone;
+            let body = it.body.take().expect("a retained version keeps its body");
+            (it.key, body, it.charge_bytes, it.holds)
+        };
+        let mut returned = 0;
+        if holds == 0 {
+            table.vacate(at);
+        } else if cfg!(inf_canary_reply_eager_revoke) {
+            // The plant: a revocation that returns its holders' holds in
+            // the writer's step.
+            returned = holds;
+            table.vacate(at);
+        }
+        self.retained_charge_bytes -= charge;
+        self.holds_live -= returned;
+        (key, body, returned)
+    }
+
+    /// Whether a live, Held or Queued entry is of `store`'s instance: the
+    /// versions whose bytes the store's arenas still hold. A live entry a
+    /// flush left under the old instance names none of them.
+    fn names_store(&self, store: StoreKey) -> bool {
+        let Some(table) = &self.table else {
+            return false;
+        };
+        let of_store = |it: &Entry| it.key.instance == store.instance;
+        [table.live, table.held, table.queue]
+            .iter()
+            .any(|thread| thread.first(&table.entries, of_store).is_some())
+    }
+}
+
+impl HoldTable {
+    /// The table for a retained cap of `retained_cap_bytes` and the
+    /// server's `limits`, each container built whole by steps.
+    fn new(
+        retained_cap_bytes: u64,
+        limits: StreamLimits,
+        census: &Rc<CapCensus>,
+    ) -> Result<HoldTable, CapError> {
+        let [entries_cap, listing_cap, records_cap] =
+            reply_hold_caps(retained_cap_bytes, limits.streams_max)?;
+        let entries = build_slab(entries_cap, census)?;
+        let listed = match build_listing(listing_cap, census) {
+            Ok(listed) => listed,
+            Err(refused) => {
+                retire_slab(entries);
+                return Err(refused);
+            }
+        };
+        let built = build_slab(records_cap, census).and_then(|records| {
+            match StaleOrder::new(limits, census) {
+                Ok(order) => Ok((records, order)),
+                Err(refused) => {
+                    retire_slab(records);
+                    Err(refused)
+                }
+            }
+        });
+        let (records, order) = match built {
+            Ok(built) => built,
+            Err(refused) => {
+                retire_listing(listed);
+                retire_slab(entries);
+                return Err(refused);
+            }
+        };
+        Ok(HoldTable {
+            entries,
+            listed,
+            records,
+            live: Thread::default(),
+            held: Thread::default(),
+            queue: Thread::default(),
+            order,
+        })
     }
 
     /// A Live entry for `key`, listed and on the live thread.
@@ -880,106 +1037,87 @@ impl CellHolds {
         at
     }
 
+    /// A served step's stamp on a version it holds: a Held one moves in the
+    /// Held order; a Live one is stamped in place.
+    fn stamp(&mut self, at: EntryId, now_ms: u64) {
+        let it = entry_mut(&mut self.entries, at);
+        match it.state {
+            EntryState::Held => {
+                it.fresh_ms = now_ms;
+                self.held.unlink(&mut self.entries, at);
+                self.held.insert_ordered(&mut self.entries, at);
+            }
+            // The plant: a pull stamps a live version it holds alone, so a
+            // shared one stays at its last capture, however recently another
+            // holder pulled it.
+            EntryState::Live
+                if it.holds > 1 && cfg!(inf_canary_reply_stream_shared_starts_stale) => {}
+            EntryState::Live => it.fresh_ms = now_ms,
+            EntryState::Queued | EntryState::Gone => {}
+        }
+    }
+
+    /// Returns every hold on `owner`'s list, each record freed in this step,
+    /// and empties the list: the holds settled, for the cell's live count.
+    fn return_holds(&mut self, owner: &StreamOwner) -> u32 {
+        let list = self.order.hold_list(owner);
+        let mut at = list.head;
+        let (mut walked, mut settled) = (0, 0);
+        while let Some(here) = at {
+            let taken = match self.records.take(here) {
+                Taken::Value(record) => Some(record),
+                Taken::Stale | Taken::Vacant => None,
+            };
+            let HoldRecord { entry: named, next } =
+                taken.expect("an owner's list names a live hold record");
+            at = next;
+            walked += 1;
+            settled += u32::from(self.return_entry(named));
+        }
+        debug_assert_eq!(walked, list.count, "an owner's list holds its count");
+        self.order.set_hold_list(owner, HoldList::default());
+        settled
+    }
+
+    /// One hold of `at` returns: a Held version left with none becomes
+    /// Queued, a gone one's entry leaves, a live one leaves the listing.
+    /// `false` for an entry the table already took back (a revocation that
+    /// returned its holds): nothing settles twice.
+    fn return_entry(&mut self, at: EntryId) -> bool {
+        let (left, state) = match self.entries.get_mut(at) {
+            LookupMut::Live(it) => {
+                it.holds -= 1;
+                (it.holds, it.state)
+            }
+            LookupMut::Stale | LookupMut::Vacant => return false,
+        };
+        if left > 0 {
+            return true;
+        }
+        match state {
+            EntryState::Live => {
+                self.live.unlink(&mut self.entries, at);
+                let key = entry(&self.entries, at).key;
+                let listed = self.listed.remove(key.listing_key());
+                debug_assert_eq!(listed, Some(at), "a Live entry is listed under its key");
+                self.vacate(at);
+            }
+            EntryState::Held => {
+                self.held.unlink(&mut self.entries, at);
+                entry_mut(&mut self.entries, at).state = EntryState::Queued;
+                self.queue.push_back(&mut self.entries, at);
+            }
+            EntryState::Gone => self.vacate(at),
+            EntryState::Queued => debug_assert!(false, "a Queued version has no hold"),
+        }
+        true
+    }
+
     /// Frees a slot no hold names and no thread holds: its generation
     /// moves, so a handle to it is stale.
     fn vacate(&mut self, at: EntryId) {
         let taken = self.entries.take(at);
         debug_assert!(matches!(taken, Taken::Value(_)), "a vacated entry is live");
-    }
-
-    /// A version's charge: the bytes its free releases, at least the least
-    /// charge (ADR-0229 D9).
-    fn charge(bytes: u64) -> u64 {
-        // The plant: a version charged its bytes alone, so the queue holds
-        // more versions than the cap over the least charge, and one
-        // retiring step frees past its bound.
-        if cfg!(inf_canary_reply_charge_below_floor) {
-            return bytes;
-        }
-        bytes.max(REPLY_RETAINED_CHARGE_BYTES_MIN)
-    }
-
-    /// A held retirement: the entry leaves the listing, is charged, and
-    /// joins the Held order at its stamp, which the retirement keeps
-    /// (ADR-0229 D9, *Freshness*).
-    fn retire_held(&mut self, mark: HeldMark, body: Body, bytes: u64) -> u64 {
-        let charge = Self::charge(bytes);
-        let (seq, now) = (self.next_retire, self.now_ms);
-        self.next_retire += 1;
-        self.live.unlink(&mut self.entries, mark.entry);
-        let key = {
-            let it = entry_mut(&mut self.entries, mark.entry);
-            debug_assert_eq!(it.state, EntryState::Live);
-            it.state = EntryState::Held;
-            it.body = Some(body);
-            it.charge_bytes = charge;
-            it.retire_seq = seq;
-            // The plant: a retirement stamps a shared version, so a version
-            // its stalled holders share reads as fresh as the writer's step.
-            if it.holds > 1 && cfg!(inf_canary_reply_stream_fresh_from_retirement) {
-                it.fresh_ms = now;
-            }
-            it.key
-        };
-        let listed = self.listed.remove(key.listing_key());
-        debug_assert_eq!(listed, Some(mark.entry), "a Live entry is listed under its key");
-        self.held.insert_ordered(&mut self.entries, mark.entry);
-        self.retained_charge_bytes += charge;
-        self.retained_high_water_bytes =
-            self.retained_high_water_bytes.max(self.retained_charge_bytes);
-        let versions = u64::from(self.held.len) + u64::from(self.queue.len);
-        debug_assert!(
-            versions <= self.retained_cap_bytes / REPLY_RETAINED_CHARGE_BYTES_MIN + 1,
-            "retained versions past the cap over the least charge",
-        );
-        charge
-    }
-
-    /// The cap rule's next victim (ADR-0229 D9): the cell's oldest Queued
-    /// version, else its least fresh Held one, whichever store holds it.
-    fn cap_victim(&self, lent: Lent) -> Option<EntryId> {
-        // The plant: the order read over the lent store's versions alone.
-        let own_only = cfg!(inf_canary_reply_cap_own_store_only);
-        let in_order = |it: &Entry| !own_only || it.key.store == lent;
-        // The plant: the queue skipped, so a Held version is revoked while
-        // a Queued one waits.
-        if !cfg!(inf_canary_reply_cap_skips_queued)
-            && let Some(at) = self.queue.first(&self.entries, in_order)
-        {
-            return Some(at);
-        }
-        self.held.first(&self.entries, in_order)
-    }
-
-    /// Takes a retained version's bytes back: a Queued entry leaves; a Held
-    /// one is revoked, Gone until its last hold returns, its holders
-    /// visited by no one (ADR-0229 D9). Returns the key, the body to free
-    /// where it lies, its bytes and the holds returned.
-    fn take_retained(&mut self, at: EntryId) -> (VersionKey, Body, u32) {
-        let state = entry(&self.entries, at).state;
-        match state {
-            EntryState::Queued => self.queue.unlink(&mut self.entries, at),
-            EntryState::Held => self.held.unlink(&mut self.entries, at),
-            EntryState::Live | EntryState::Gone => debug_assert!(false, "only a retained one"),
-        }
-        let (key, body, charge, holds) = {
-            let it = entry_mut(&mut self.entries, at);
-            it.state = EntryState::Gone;
-            let body = it.body.take().expect("a retained version keeps its body");
-            (it.key, body, it.charge_bytes, it.holds)
-        };
-        self.retained_charge_bytes -= charge;
-        let mut returned = 0;
-        if holds == 0 {
-            self.vacate(at);
-        } else if cfg!(inf_canary_reply_eager_revoke) {
-            // The plant: a revocation that returns its holders' holds in
-            // the writer's step.
-            self.holds_live -= holds;
-            returned = holds;
-            self.vacate(at);
-        }
-        (key, body, returned)
     }
 
     /// The thread an entry in `state` is on; a Gone entry is on none.
@@ -991,25 +1129,19 @@ impl CellHolds {
             EntryState::Gone => Thread::default(),
         }
     }
-
-    /// Whether a live, Held or Queued entry is of `store`'s instance: the
-    /// versions whose bytes the store's arenas still hold. A live entry a
-    /// flush left under the old instance names none of them.
-    fn names_store(&self, store: StoreKey) -> bool {
-        let of_store = |it: &Entry| it.key.instance == store.instance;
-        [self.live, self.held, self.queue]
-            .iter()
-            .any(|thread| thread.first(&self.entries, of_store).is_some())
-    }
 }
 
-/// The entry slab, built whole by steps: one chunk or directory a step.
-fn build_entries(cap: Cap, census: &Rc<CapCensus>) -> Result<Entries, CapError> {
-    let mut builder = Entries::builder(cap, census)?;
+/// A capped slab of the table, built whole by steps: one chunk or directory
+/// a step.
+fn build_slab<T>(
+    cap: Cap,
+    census: &Rc<CapCensus>,
+) -> Result<CappedSlab<T, u32, WrapWithProof>, CapError> {
+    let mut builder = CappedSlab::builder(cap, census)?;
     loop {
         builder = match builder.step() {
             Built::More(next) => next,
-            Built::Live(entries) => return Ok(entries),
+            Built::Live(slab) => return Ok(slab),
             Built::Refused(mut retiring, refused) => loop {
                 retiring = match retiring.step() {
                     Retiring::More(next) => next,
@@ -1048,9 +1180,10 @@ fn retire_listing(listed: Listing) {
     }
 }
 
-/// A built entry slab retired by steps, when a later build is refused.
-fn retire_entries(entries: Entries) {
-    let mut retiring = entries.retire();
+/// A built slab of the table retired by steps, when a later build is
+/// refused.
+fn retire_slab<T>(slab: CappedSlab<T, u32, WrapWithProof>) {
+    let mut retiring = slab.retire();
     loop {
         retiring = match retiring.step() {
             Retiring::More(next) => next,
@@ -1190,11 +1323,10 @@ impl CellLend<'_> {
         }
         let mut work = StepWork { charge_bytes, ..StepWork::default() };
         while self.holds.retained_charge_bytes > self.holds.retained_cap_bytes {
-            let Some(at) = self.holds.cap_victim(self.lent) else {
+            let Some((at, store)) = self.holds.cap_victim(self.lent) else {
                 debug_assert!(false, "an account over its cap has a victim");
                 break;
             };
-            let store = entry(&self.holds.entries, at).key.store;
             // The plant: a victim in another store left for that store's
             // next step, so the account ends this step over its cap.
             if cfg!(inf_canary_reply_cap_other_store_later) && store != self.lent {
@@ -1217,7 +1349,7 @@ impl CellLend<'_> {
     /// `REPLY_RELEASES_PER_TURN` versions or one maximum value's bytes.
     pub(crate) fn release_turn(&mut self) -> TurnWork {
         let mut work = TurnWork::default();
-        while let Some(at) = self.holds.queue.head {
+        while let Some((at, bytes)) = self.holds.queue_head() {
             let versions = u64::from(work.versions_freed);
             if versions > 0
                 && (versions >= REPLY_RELEASES_PER_TURN as u64
@@ -1225,7 +1357,6 @@ impl CellLend<'_> {
             {
                 break;
             }
-            let bytes = body_bytes(entry(&self.holds.entries, at));
             let (key, body, _) = self.holds.take_retained(at);
             self.free_where_it_lies(None, key, body);
             work.versions_freed += 1;
@@ -1264,22 +1395,25 @@ impl CellLend<'_> {
     fn unlink_store(&mut self, store: &mut CellStore) {
         let instance = store.instance();
         let lent = self.lent;
-        let holds = &mut *self.holds;
+        let CellHolds { table, retained_charge_bytes, .. } = &mut *self.holds;
+        let Some(table) = table else {
+            return;
+        };
         for state in [EntryState::Held, EntryState::Queued] {
             // One pass from the head: the next link is read before an entry
             // of the store leaves its thread.
-            let mut at = holds.thread(state).head;
+            let mut at = table.thread(state).head;
             while let Some(here) = at {
                 let (next, of_store) = {
-                    let it = entry(&holds.entries, here);
+                    let it = entry(&table.entries, here);
                     (it.next, it.key.store == lent)
                 };
                 at = next;
                 if !of_store {
                     continue;
                 }
-                debug_assert_eq!(entry(&holds.entries, here).key.instance, instance);
-                let CellHolds { entries, held, queue, .. } = &mut *holds;
+                debug_assert_eq!(entry(&table.entries, here).key.instance, instance);
+                let HoldTable { entries, held, queue, .. } = &mut *table;
                 match state {
                     EntryState::Held => held.unlink(entries, here),
                     EntryState::Queued => queue.unlink(entries, here),
@@ -1287,13 +1421,13 @@ impl CellLend<'_> {
                         debug_assert!(false, "the walk reads the retained threads alone");
                     }
                 }
-                let it = entry_mut(&mut holds.entries, here);
+                let it = entry_mut(&mut table.entries, here);
                 it.state = EntryState::Gone;
                 let (body, charge, left) = (it.body.take(), it.charge_bytes, it.holds);
                 unretain(store, body.expect("a retained version keeps its body"));
-                holds.retained_charge_bytes -= charge;
+                *retained_charge_bytes -= charge;
                 if left == 0 {
-                    holds.vacate(here);
+                    table.vacate(here);
                 }
             }
         }
@@ -1522,9 +1656,9 @@ impl<'a> StoreMut<'a> {
 
     /// A stream's step in this store: [`CellHolds::pull`] with the store's
     /// key, so a hold on a version of an earlier instance is lost.
-    pub(crate) fn pull(&mut self, owner: HoldOwner, holds: &[HoldId], now_ms: u64) -> Pulled {
+    pub(crate) fn pull(&mut self, owner: &StreamOwner, now_ms: u64) -> Pulled {
         let store = self.store_key();
-        self.lend.holds.pull(owner, store, holds, now_ms)
+        self.lend.holds.pull(owner, store, now_ms)
     }
 
     /// The hold table's answer for the record at `addr`.
@@ -1747,6 +1881,31 @@ impl CellStores {
     }
 }
 
+/// The one way a store-tier test that captures builds its cell (ADR-0229
+/// D9): the server passes its own stream limits at assembly, and a store
+/// it did not assemble has no hold table.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::rc::Rc;
+
+    use inf_foundation::bounded::CapCensus;
+
+    use super::StreamLimits;
+    use crate::store::StoreConfig;
+
+    /// The limits a capturing test's cell takes: a small S; the stall
+    /// rule's two are the server's values, which the store cannot name.
+    pub(crate) const TEST_STREAM_LIMITS: StreamLimits =
+        StreamLimits { streams_max: 64, stalled_ms: 10_000, pause_ms: 1_000 };
+
+    /// A keyspace of `cfg`, every store on `census`, its hold table sized
+    /// by [`TEST_STREAM_LIMITS`].
+    pub(crate) fn capturing_keyspace(cfg: StoreConfig, census: &Rc<CapCensus>) -> crate::Keyspace {
+        let seed = crate::KeyspaceSeed::Uncataloged { cfg, specs: Vec::new() };
+        seed.build(census, Some(TEST_STREAM_LIMITS)).expect("a keyspace with its hold table")
+    }
+}
+
 #[cfg(test)]
 mod cap_tests {
     // The retained account's cap rule, its Held order and MAINTAIN's turn
@@ -1758,9 +1917,13 @@ mod cap_tests {
     use inf_foundation::time::Nanos;
     use inf_log::NsId;
 
-    use super::{ArenaKind, CellHolds, HoldId, HoldOwner, Pulled};
+    use super::test_support::{TEST_STREAM_LIMITS, capturing_keyspace};
+    use super::{ArenaKind, CellHolds, Pulled, StreamKind, StreamOwner};
     use crate::Keyspace;
-    use crate::limits::{REPLY_RETAINED_BYTES_MAX, REPLY_RETAINED_CHARGE_BYTES_MIN as MIN};
+    use crate::limits::{
+        REPLY_HOLD_REFERENCES_MAX as L, REPLY_RETAINED_BYTES_MAX,
+        REPLY_RETAINED_CHARGE_BYTES_MIN as MIN,
+    };
     use crate::ns::{NsMode, NsSpec};
     use crate::store::{Lent, SetOptions, StoreConfig};
 
@@ -1769,7 +1932,7 @@ mod cap_tests {
     const SMALL: usize = 1_000;
 
     fn cell(cap_bytes: u64) -> Keyspace {
-        let mut ks = Keyspace::new(StoreConfig::default(), &CapCensus::new(CellId(0)).0);
+        let mut ks = capturing_keyspace(StoreConfig::default(), &CapCensus::new(CellId(0)).0);
         ks.db_mut(0).lend.holds.retained_cap_bytes = cap_bytes;
         ks
     }
@@ -1779,30 +1942,48 @@ mod cap_tests {
         store.set(key, &vec![b'v'; len], SetOptions::default(), NOW).expect("set");
     }
 
+    /// A read stream's owner record.
+    fn open(ks: &mut Keyspace) -> StreamOwner {
+        holds(ks).open_stream(StreamKind::Read).expect("a free record")
+    }
+
     /// `owner`, last pulled at `pull_ms`, captures `key`'s value in `lent`.
-    fn capture(ks: &mut Keyspace, lent: Lent, key: &[u8], owner: u64, pull_ms: u64) -> HoldId {
+    fn capture_into(ks: &mut Keyspace, lent: Lent, key: &[u8], owner: &StreamOwner, pull_ms: u64) {
         let mut store = ks.lend(lent).expect("materialized");
         let (addr, _) = store.resolve(key, NOW).expect("stored");
         let version = store.store_key().version(ArenaKind::Record, addr.to_raw());
-        store.lend.holds.capture(HoldOwner(owner), version, pull_ms)
+        store.lend.holds.capture(owner, version, pull_ms);
     }
 
-    /// `key`'s value, written in `lent` and held by `owner`, then overwritten:
-    /// retired Held.
-    fn retire_held(ks: &mut Keyspace, lent: Lent, key: &[u8], owner: u64, pull_ms: u64) -> HoldId {
+    /// A stream of its own, last pulled at `pull_ms`, captures `key`'s
+    /// value in `lent`.
+    fn capture(ks: &mut Keyspace, lent: Lent, key: &[u8], pull_ms: u64) -> StreamOwner {
+        let owner = open(ks);
+        capture_into(ks, lent, key, &owner, pull_ms);
+        owner
+    }
+
+    /// `key`'s value, written in `lent` and held by a stream of its own,
+    /// then overwritten: retired Held.
+    fn retire_held(ks: &mut Keyspace, lent: Lent, key: &[u8], pull_ms: u64) -> StreamOwner {
         set(ks, lent, key, SMALL);
-        let hold = capture(ks, lent, key, owner, pull_ms);
+        let owner = capture(ks, lent, key, pull_ms);
         set(ks, lent, key, SMALL + 1);
-        hold
+        owner
+    }
+
+    /// The stream ends: its holds return.
+    fn end(ks: &mut Keyspace, owner: StreamOwner) {
+        holds(ks).end_stream(owner);
     }
 
     fn holds(ks: &mut Keyspace) -> &mut CellHolds {
         &mut *ks.db_mut(0).lend.holds
     }
 
-    /// `owner`'s step over `hold` in `lent`, its store.
-    fn pull(ks: &mut Keyspace, lent: Lent, owner: u64, hold: &HoldId, now_ms: u64) -> Pulled {
-        ks.pull(lent, HoldOwner(owner), core::slice::from_ref(hold), now_ms)
+    /// `owner`'s step over its holds in `lent`, its store.
+    fn pull(ks: &mut Keyspace, lent: Lent, owner: &StreamOwner, now_ms: u64) -> Pulled {
+        ks.pull(lent, owner, now_ms)
     }
 
     fn named(ks: &mut Keyspace, census: &std::rc::Rc<CapCensus>, id: u32) {
@@ -1819,37 +2000,76 @@ mod cap_tests {
         let _ = ks.ns_store_mut(NsId(id)).expect("registered");
     }
 
-    /// The hold table's entry slab and listing are rows of the cell's census,
-    /// each of the retained cap over the least charge, plus one, entries
-    /// (ADR-0163 D2): a capture takes an entry, a held retirement keeps it,
-    /// a flush leaves a Held one Gone and a live one listed under its old
-    /// instance while their holds remain, and the returns free both, the
-    /// live count back to zero.
+    /// The hold table's entry slab and listing are rows of the cell's census
+    /// of L + S + R entries each, R the retained cap over the least charge
+    /// plus one, and its hold records a row of L + S (ADR-0229 D9 rule 2,
+    /// ADR-0163 D2): a capture takes an entry and a hold record, a held
+    /// retirement keeps the entry, a flush leaves a Held one Gone and a live
+    /// one listed under its old instance while their holds remain, and the
+    /// streams' ends free both, the live count back to zero.
     #[test]
     fn the_hold_table_is_capped_on_the_cell_census() {
         let census = CapCensus::new(CellId(0)).0;
-        let mut ks = Keyspace::new(StoreConfig::default(), &census);
-        let versions = u32::try_from(REPLY_RETAINED_BYTES_MAX / MIN + 1).expect("fits");
-        for name in ["reply-hold-entries", "reply-hold-listing"] {
+        let mut ks = capturing_keyspace(StoreConfig::default(), &census);
+        let s = TEST_STREAM_LIMITS.streams_max;
+        let r = u32::try_from(REPLY_RETAINED_BYTES_MAX / MIN + 1).expect("fits");
+        for (name, entries) in [
+            ("reply-hold-entries", L + s + r),
+            ("reply-hold-listing", L + s + r),
+            ("reply-hold-records", L + s),
+            ("reply-stream-owners", s),
+        ] {
             let row = census.row(name).expect("the table's rows are on the cell's census");
-            assert_eq!(row.entries_max, versions, "{name}");
+            assert_eq!(row.entries_max, entries, "{name}");
             assert_eq!(row.high_water, 0, "{name}");
         }
-        assert_eq!(holds(&mut ks).entries(), (0, versions));
-        let held = retire_held(&mut ks, Lent::Db(0), b"held", 1, 0);
+        assert_eq!(holds(&mut ks).entries(), (0, L + s + r));
+        assert_eq!(holds(&mut ks).hold_records(), (0, L + s));
+        let held = retire_held(&mut ks, Lent::Db(0), b"held", 0);
         set(&mut ks, Lent::Db(0), b"live", SMALL);
-        let live = capture(&mut ks, Lent::Db(0), b"live", 2, 0);
+        let live = capture(&mut ks, Lent::Db(0), b"live", 0);
         assert_eq!(holds(&mut ks).entries().0, 2, "a retirement takes no entry");
+        assert_eq!(holds(&mut ks).hold_records().0, 2, "a hold record a capture");
         assert_eq!(census.row("reply-hold-entries").expect("row").high_water, 2);
         ks.flush_all(NOW);
         assert_eq!(holds(&mut ks).retained_versions(), (0, 0), "the flush unlinked the Held one");
         assert_eq!(holds(&mut ks).entries().0, 2, "each entry stays while its hold does");
-        let pulled = pull(&mut ks, Lent::Db(0), 2, &live, 1);
+        let pulled = pull(&mut ks, Lent::Db(0), &live, 1);
         assert_eq!(pulled, Pulled::Released, "a flushed source is lost");
-        holds(&mut ks).return_hold(held);
-        holds(&mut ks).return_hold(live);
+        end(&mut ks, held);
+        end(&mut ks, live);
         assert_eq!(holds(&mut ks).entries().0, 0, "the last returns free both entries");
+        assert_eq!(holds(&mut ks).hold_records().0, 0, "and both hold records");
         assert_eq!(holds(&mut ks).holds_live(), 0);
+    }
+
+    /// A stream's holds are on its owner record's list (ADR-0229 D9): one
+    /// stream holds three versions, two of one key's (a key named twice
+    /// takes two references) and a third shared with another stream; its
+    /// pull walks the list, and its end returns all three in that step,
+    /// the shared version still listed for the other stream, which then
+    /// ends alone. An end that returned no hold leaves the live count up.
+    #[test]
+    fn a_streams_end_returns_every_hold_on_its_list() {
+        let mut ks = cell(REPLY_RETAINED_BYTES_MAX);
+        for key in [b"a", b"b"] {
+            set(&mut ks, Lent::Db(0), key, SMALL);
+        }
+        let reader = open(&mut ks);
+        for key in [b"a", b"a", b"b"] {
+            capture_into(&mut ks, Lent::Db(0), key, &reader, 0);
+        }
+        let other = capture(&mut ks, Lent::Db(0), b"b", 0);
+        let table = holds(&mut ks);
+        assert_eq!((table.holds_live(), table.hold_records().0, table.entries().0), (4, 4, 2));
+        assert_eq!(pull(&mut ks, Lent::Db(0), &reader, 1), Pulled::Sources, "its list walked");
+        end(&mut ks, reader);
+        let table = holds(&mut ks);
+        assert_eq!(table.holds_live(), 1, "the stream's end returned its three holds");
+        assert_eq!((table.hold_records().0, table.entries().0), (1, 1), "b listed for the other");
+        assert_eq!(pull(&mut ks, Lent::Db(0), &other, 2), Pulled::Sources);
+        end(&mut ks, other);
+        assert_eq!((holds(&mut ks).holds_live(), holds(&mut ks).entries().0), (0, 0));
     }
 
     /// A flush unlinks its store's Held and Queued versions in its step
@@ -1865,11 +2085,11 @@ mod cap_tests {
     fn a_flushed_source_is_lost_at_its_holders_pull() {
         let mut ks = cell(4 * MIN);
         set(&mut ks, Lent::Db(0), b"live", SMALL);
-        let live = capture(&mut ks, Lent::Db(0), b"live", 1, 0);
-        let held = retire_held(&mut ks, Lent::Db(0), b"held", 2, 0);
-        let queued = retire_held(&mut ks, Lent::Db(0), b"queued", 3, 0);
-        holds(&mut ks).return_hold(queued);
-        let other = retire_held(&mut ks, Lent::Db(1), b"other", 4, 0);
+        let live = capture(&mut ks, Lent::Db(0), b"live", 0);
+        let held = retire_held(&mut ks, Lent::Db(0), b"held", 0);
+        let queued = retire_held(&mut ks, Lent::Db(0), b"queued", 0);
+        end(&mut ks, queued);
+        let other = retire_held(&mut ks, Lent::Db(1), b"other", 0);
         assert_eq!(holds(&mut ks).retained_versions(), (2, 1));
         assert_eq!(holds(&mut ks).entries().0, 4);
         ks.flush_ns(NsId(0), NOW);
@@ -1878,11 +2098,11 @@ mod cap_tests {
         assert_eq!(table.retained_charge_bytes(), MIN, "db 1's version alone charged");
         assert_eq!(table.entries().0, 3, "the Queued one free, the live one listed still");
         assert_eq!(table.holds_live(), 3, "the flush visits no holder");
-        let pulled = pull(&mut ks, Lent::Db(0), 1, &live, 1);
+        let pulled = pull(&mut ks, Lent::Db(0), &live, 1);
         assert_eq!(pulled, Pulled::Released, "a flushed live source is lost");
-        let pulled = pull(&mut ks, Lent::Db(0), 2, &held, 1);
+        let pulled = pull(&mut ks, Lent::Db(0), &held, 1);
         assert_eq!(pulled, Pulled::Released, "a flushed Held source is lost");
-        let pulled = pull(&mut ks, Lent::Db(1), 4, &other, 1);
+        let pulled = pull(&mut ks, Lent::Db(1), &other, 1);
         assert_eq!(pulled, Pulled::Sources, "another store's source kept");
         set(&mut ks, Lent::Db(0), b"live", SMALL);
         {
@@ -1891,11 +2111,11 @@ mod cap_tests {
             let answer = store.answer_record(addr);
             assert!(matches!(answer, super::Answer::Unheld(_)), "the new arena's");
         }
-        let fresh = capture(&mut ks, Lent::Db(0), b"live", 5, 1);
+        let fresh = capture(&mut ks, Lent::Db(0), b"live", 1);
         assert_eq!(holds(&mut ks).entries().0, 4, "the new instance's capture takes its own");
-        assert_eq!(pull(&mut ks, Lent::Db(0), 5, &fresh, 2), Pulled::Sources);
+        assert_eq!(pull(&mut ks, Lent::Db(0), &fresh, 2), Pulled::Sources);
         for hold in [live, held, other, fresh] {
-            holds(&mut ks).return_hold(hold);
+            end(&mut ks, hold);
         }
         assert_eq!(holds(&mut ks).entries().0, 1, "db 1's Queued version keeps its entry");
         assert_eq!(holds(&mut ks).holds_live(), 0);
@@ -1911,12 +2131,12 @@ mod cap_tests {
         named(&mut ks, &census, 17);
         let ns = Lent::Named(NsId(17));
         set(&mut ks, ns, b"live", SMALL);
-        let live = capture(&mut ks, ns, b"live", 1, 0);
-        assert_eq!(pull(&mut ks, ns, 1, &live, 1), Pulled::Sources);
+        let live = capture(&mut ks, ns, b"live", 0);
+        assert_eq!(pull(&mut ks, ns, &live, 1), Pulled::Sources);
         ks.ns_drop_uncataloged(b"ns17").expect("dropped");
-        assert_eq!(pull(&mut ks, ns, 1, &live, 2), Pulled::Released, "a dropped source is lost");
+        assert_eq!(pull(&mut ks, ns, &live, 2), Pulled::Released, "a dropped source is lost");
         assert_eq!(holds(&mut ks).entries().0, 1, "its entry stays while its hold does");
-        holds(&mut ks).return_hold(live);
+        end(&mut ks, live);
         assert_eq!(holds(&mut ks).entries().0, 0);
     }
 
@@ -1932,17 +2152,17 @@ mod cap_tests {
         let mut charge = 0;
         for key in [b"q1", b"q2"] {
             set(&mut ks, Lent::Db(0), key, two);
-            let hold = capture(&mut ks, Lent::Db(0), key, 1, 0);
+            let hold = capture(&mut ks, Lent::Db(0), key, 0);
             set(&mut ks, Lent::Db(0), key, 1);
             charge = holds(&mut ks).last_retirement().charge_bytes;
-            holds(&mut ks).return_hold(hold);
+            end(&mut ks, hold);
         }
         assert!(charge > 2 * MIN, "one version over two least charges");
         holds(&mut ks).retained_cap_bytes = 2 * charge;
         holds(&mut ks).retained_high_water_bytes = 0;
         for key in [b"d1", b"d2"] {
             set(&mut ks, Lent::Db(0), key, two);
-            let _held = capture(&mut ks, Lent::Db(0), key, 2, 0);
+            let _held = capture(&mut ks, Lent::Db(0), key, 0);
         }
         let removed = ks.lend(Lent::Db(0)).expect("db 0").del_keys([b"d1".as_slice(), b"d2"], NOW);
         assert_eq!(removed, 2);
@@ -1981,7 +2201,7 @@ mod cap_tests {
             |ks: &mut Keyspace| ks.ns_store_mut(NsId(16)).expect("materialized").used_bytes();
         let big = 600 << 10;
         set(&mut ks, ns, b"v", big);
-        let hold = capture(&mut ks, ns, b"v", 1, 0);
+        let hold = capture(&mut ks, ns, b"v", 0);
         set(&mut ks, ns, b"v", big + 1);
         ks.refresh_pressure();
         assert!(!ks.ns_over_limit(NsId(16)), "a held version flagged its namespace");
@@ -1990,10 +2210,10 @@ mod cap_tests {
         assert!(before < 1 << 20, "the new value alone: {before}");
         let charge = holds(&mut ks).retained_charge_bytes();
         holds(&mut ks).retained_cap_bytes = charge;
-        let _fresher = retire_held(&mut ks, Lent::Db(0), b"x", 2, 5);
+        let _fresher = retire_held(&mut ks, Lent::Db(0), b"x", 5);
         assert_eq!(holds(&mut ks).retained_charge_bytes(), MIN, "the namespace's version freed");
         assert_eq!(used(&mut ks), before, "the retained free moved its namespace's report");
-        assert_eq!(pull(&mut ks, ns, 1, &hold, 6), Pulled::Released);
+        assert_eq!(pull(&mut ks, ns, &hold, 6), Pulled::Released);
     }
 
     /// The cap frees the cell's oldest Queued version first, though it lies in
@@ -2003,17 +2223,17 @@ mod cap_tests {
     #[test]
     fn the_cap_frees_the_oldest_queued_version_in_another_store_first() {
         let mut ks = cell(2 * MIN);
-        let queued = retire_held(&mut ks, Lent::Db(1), b"q", 1, 0);
-        holds(&mut ks).return_hold(queued);
-        let a = retire_held(&mut ks, Lent::Db(0), b"a", 2, 0);
+        let queued = retire_held(&mut ks, Lent::Db(1), b"q", 0);
+        end(&mut ks, queued);
+        let a = retire_held(&mut ks, Lent::Db(0), b"a", 0);
         assert_eq!(holds(&mut ks).retained_versions(), (1, 1));
-        let b = retire_held(&mut ks, Lent::Db(0), b"b", 3, 0);
+        let b = retire_held(&mut ks, Lent::Db(0), b"b", 0);
         let table = holds(&mut ks);
         assert_eq!(table.retained_versions(), (2, 0), "the Queued version freed");
         assert_eq!(table.retained_charge_bytes(), 2 * MIN);
         assert_eq!(table.last_retirement().versions_freed, 1);
-        assert_eq!(pull(&mut ks, Lent::Db(0), 2, &a, 1), Pulled::Sources, "a's source kept");
-        assert_eq!(pull(&mut ks, Lent::Db(0), 3, &b, 1), Pulled::Sources, "b's source kept");
+        assert_eq!(pull(&mut ks, Lent::Db(0), &a, 1), Pulled::Sources, "a's source kept");
+        assert_eq!(pull(&mut ks, Lent::Db(0), &b, 1), Pulled::Sources, "b's source kept");
     }
 
     /// A victim in another store than the step's is freed in that step, where
@@ -2022,9 +2242,9 @@ mod cap_tests {
     #[test]
     fn a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap() {
         let mut ks = cell(MIN);
-        let x = retire_held(&mut ks, Lent::Db(1), b"x", 1, 0);
+        let x = retire_held(&mut ks, Lent::Db(1), b"x", 0);
         let used = ks.db(1).expect("db 1").used_bytes();
-        let y = retire_held(&mut ks, Lent::Db(0), b"y", 2, 5);
+        let y = retire_held(&mut ks, Lent::Db(0), b"y", 5);
         let table = holds(&mut ks);
         assert_eq!(table.retained_charge_bytes(), MIN, "at the cap at the step's end");
         let work = table.last_retirement();
@@ -2033,13 +2253,13 @@ mod cap_tests {
         assert_eq!(table.holds_live(), 2, "both holds still the readers'");
         assert_eq!(ks.db(1).expect("db 1").used_bytes(), used, "the retained free moves no report");
         assert_eq!(
-            pull(&mut ks, Lent::Db(1), 1, &x, 6),
+            pull(&mut ks, Lent::Db(1), &x, 6),
             Pulled::Released,
             "x's reader learns at its own step"
         );
-        assert_eq!(pull(&mut ks, Lent::Db(0), 2, &y, 6), Pulled::Sources);
-        holds(&mut ks).return_hold(x);
-        holds(&mut ks).return_hold(y);
+        assert_eq!(pull(&mut ks, Lent::Db(0), &y, 6), Pulled::Sources);
+        end(&mut ks, x);
+        end(&mut ks, y);
         assert_eq!(holds(&mut ks).retained_versions(), (0, 1));
     }
 
@@ -2053,11 +2273,11 @@ mod cap_tests {
         let census = CapCensus::new(CellId(0)).0;
         named(&mut ks, &census, 17);
         named(&mut ks, &census, 16);
-        let x = retire_held(&mut ks, Lent::Named(NsId(17)), b"x", 1, 0);
-        let _other = retire_held(&mut ks, Lent::Db(0), b"y", 2, 5);
+        let x = retire_held(&mut ks, Lent::Named(NsId(17)), b"x", 0);
+        let _other = retire_held(&mut ks, Lent::Db(0), b"y", 5);
         assert_eq!(holds(&mut ks).retained_charge_bytes(), MIN);
         assert_eq!(
-            pull(&mut ks, Lent::Named(NsId(17)), 1, &x, 6),
+            pull(&mut ks, Lent::Named(NsId(17)), &x, 6),
             Pulled::Released,
             "freed in its own store"
         );
@@ -2070,17 +2290,17 @@ mod cap_tests {
     #[test]
     fn the_least_fresh_held_version_is_revoked_and_a_pull_freshens_its_own() {
         let mut ks = cell(2 * MIN);
-        let first = retire_held(&mut ks, Lent::Db(0), b"first", 1, 0);
-        let second = retire_held(&mut ks, Lent::Db(0), b"second", 2, 0);
-        assert_eq!(pull(&mut ks, Lent::Db(0), 1, &first, 10), Pulled::Sources);
-        let third = retire_held(&mut ks, Lent::Db(0), b"third", 3, 20);
+        let first = retire_held(&mut ks, Lent::Db(0), b"first", 0);
+        let second = retire_held(&mut ks, Lent::Db(0), b"second", 0);
+        assert_eq!(pull(&mut ks, Lent::Db(0), &first, 10), Pulled::Sources);
+        let third = retire_held(&mut ks, Lent::Db(0), b"third", 20);
         assert_eq!(
-            pull(&mut ks, Lent::Db(0), 2, &second, 21),
+            pull(&mut ks, Lent::Db(0), &second, 21),
             Pulled::Released,
             "the least fresh revoked"
         );
-        assert_eq!(pull(&mut ks, Lent::Db(0), 1, &first, 21), Pulled::Sources);
-        assert_eq!(pull(&mut ks, Lent::Db(0), 3, &third, 21), Pulled::Sources);
+        assert_eq!(pull(&mut ks, Lent::Db(0), &first, 21), Pulled::Sources);
+        assert_eq!(pull(&mut ks, Lent::Db(0), &third, 21), Pulled::Sources);
     }
 
     /// V1 and V2 (ADR-0229 D9, *Freshness*): V1 held by a live reader
@@ -2091,19 +2311,19 @@ mod cap_tests {
     fn a_writer_revokes_a_stalled_shared_version_before_a_live_readers_own() {
         let mut ks = cell(2 * MIN);
         set(&mut ks, Lent::Db(0), b"v2", SMALL);
-        let stalled = capture(&mut ks, Lent::Db(0), b"v2", 2, 0);
-        let _other = capture(&mut ks, Lent::Db(0), b"v2", 3, 0);
-        let ended = capture(&mut ks, Lent::Db(0), b"v2", 7, 0);
-        let v1 = retire_held(&mut ks, Lent::Db(0), b"v1", 1, 0);
-        assert_eq!(pull(&mut ks, Lent::Db(0), 1, &v1, 57), Pulled::Sources);
-        holds(&mut ks).return_hold(ended);
+        let stalled = capture(&mut ks, Lent::Db(0), b"v2", 0);
+        let _other = capture(&mut ks, Lent::Db(0), b"v2", 0);
+        let ended = capture(&mut ks, Lent::Db(0), b"v2", 0);
+        let v1 = retire_held(&mut ks, Lent::Db(0), b"v1", 0);
+        assert_eq!(pull(&mut ks, Lent::Db(0), &v1, 57), Pulled::Sources);
+        end(&mut ks, ended);
         set(&mut ks, Lent::Db(0), b"w", SMALL);
-        let w = capture(&mut ks, Lent::Db(0), b"w", 4, 59);
+        let w = capture(&mut ks, Lent::Db(0), b"w", 59);
         set(&mut ks, Lent::Db(0), b"v2", SMALL + 1);
         set(&mut ks, Lent::Db(0), b"w", SMALL + 1);
-        assert_eq!(pull(&mut ks, Lent::Db(0), 1, &v1, 60), Pulled::Sources, "V1's reader is live");
-        assert_eq!(pull(&mut ks, Lent::Db(0), 2, &stalled, 60), Pulled::Released, "V2 revoked");
-        assert_eq!(pull(&mut ks, Lent::Db(0), 4, &w, 60), Pulled::Sources);
+        assert_eq!(pull(&mut ks, Lent::Db(0), &v1, 60), Pulled::Sources, "V1's reader is live");
+        assert_eq!(pull(&mut ks, Lent::Db(0), &stalled, 60), Pulled::Released, "V2 revoked");
+        assert_eq!(pull(&mut ks, Lent::Db(0), &w, 60), Pulled::Sources);
     }
 
     /// A version a live reader shares with a stalled holder is as fresh as
@@ -2114,18 +2334,18 @@ mod cap_tests {
     fn a_shared_version_is_as_fresh_as_its_live_reader() {
         let mut ks = cell(2 * MIN);
         set(&mut ks, Lent::Db(0), b"v", SMALL);
-        let _stalled = capture(&mut ks, Lent::Db(0), b"v", 2, 0);
-        let live = capture(&mut ks, Lent::Db(0), b"v", 1, 50);
+        let _stalled = capture(&mut ks, Lent::Db(0), b"v", 0);
+        let live = capture(&mut ks, Lent::Db(0), b"v", 50);
         set(&mut ks, Lent::Db(0), b"u", SMALL);
-        let pulled = capture(&mut ks, Lent::Db(0), b"u", 5, 0);
-        let _last = capture(&mut ks, Lent::Db(0), b"u", 6, 0);
-        assert_eq!(pull(&mut ks, Lent::Db(0), 5, &pulled, 50), Pulled::Sources);
-        let w = retire_held(&mut ks, Lent::Db(0), b"w", 3, 40);
+        let pulled = capture(&mut ks, Lent::Db(0), b"u", 0);
+        let _last = capture(&mut ks, Lent::Db(0), b"u", 0);
+        assert_eq!(pull(&mut ks, Lent::Db(0), &pulled, 50), Pulled::Sources);
+        let w = retire_held(&mut ks, Lent::Db(0), b"w", 40);
         set(&mut ks, Lent::Db(0), b"v", SMALL + 1);
         set(&mut ks, Lent::Db(0), b"u", SMALL + 1);
-        assert_eq!(pull(&mut ks, Lent::Db(0), 3, &w, 60), Pulled::Released, "the stalest revoked");
-        assert_eq!(pull(&mut ks, Lent::Db(0), 1, &live, 60), Pulled::Sources, "captured at 50");
-        assert_eq!(pull(&mut ks, Lent::Db(0), 5, &pulled, 60), Pulled::Sources, "pulled at 50");
+        assert_eq!(pull(&mut ks, Lent::Db(0), &w, 60), Pulled::Released, "the stalest revoked");
+        assert_eq!(pull(&mut ks, Lent::Db(0), &live, 60), Pulled::Sources, "captured at 50");
+        assert_eq!(pull(&mut ks, Lent::Db(0), &pulled, 60), Pulled::Sources, "pulled at 50");
     }
 
     /// FM2 (ADR-0229 D9): a retiring step frees at most ⌈its charge ÷ the
@@ -2140,15 +2360,15 @@ mod cap_tests {
         for round in 0..8u8 {
             let key = [b'k', round];
             set(&mut ks, Lent::Db(0), &key, 1);
-            let hold = capture(&mut ks, Lent::Db(0), &key, 1, 0);
+            let hold = capture(&mut ks, Lent::Db(0), &key, 0);
             set(&mut ks, Lent::Db(0), &key, 2);
             let work = holds(&mut ks).last_retirement();
             assert!(u64::from(work.versions_freed) <= CellHolds::step_frees_max(work.charge_bytes));
-            holds(&mut ks).return_hold(hold);
+            end(&mut ks, hold);
         }
         let big = usize::try_from(2 * MIN).expect("fits");
         set(&mut ks, Lent::Db(0), b"big", big);
-        let _hold = capture(&mut ks, Lent::Db(0), b"big", 2, 0);
+        let _hold = capture(&mut ks, Lent::Db(0), b"big", 0);
         set(&mut ks, Lent::Db(0), b"big", 1);
         let work = holds(&mut ks).last_retirement();
         assert!(work.charge_bytes > 2 * MIN);
@@ -2163,15 +2383,12 @@ mod cap_tests {
     /// until its count or one maximum value's bytes (ADR-0229 D9).
     #[test]
     fn a_maintain_turn_stops_at_its_count_or_one_maximum_value() {
-        let mut ks = Keyspace::new(
-            StoreConfig::default(),
-            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
-        );
+        let mut ks = cell(REPLY_RETAINED_BYTES_MAX);
         let count = crate::limits::REPLY_RELEASES_PER_TURN + 1;
         for round in 0..count {
             let key = format!("k{round}").into_bytes();
-            let hold = retire_held(&mut ks, Lent::Db(0), &key, 1, 0);
-            holds(&mut ks).return_hold(hold);
+            let hold = retire_held(&mut ks, Lent::Db(0), &key, 0);
+            end(&mut ks, hold);
         }
         let turn = ks.release_retained_turn();
         assert_eq!(turn.versions_freed as usize, count - 1, "the count's limit");
@@ -2181,9 +2398,9 @@ mod cap_tests {
         let six = 6 << 20;
         for key in [b"a", b"b", b"c", b"d"] {
             set(&mut ks, Lent::Db(0), key, six);
-            let hold = capture(&mut ks, Lent::Db(0), key, 2, 0);
+            let hold = capture(&mut ks, Lent::Db(0), key, 0);
             set(&mut ks, Lent::Db(0), key, 1);
-            holds(&mut ks).return_hold(hold);
+            end(&mut ks, hold);
         }
         let turn = ks.release_retained_turn();
         assert_eq!(turn.versions_freed, 3, "past one maximum value's bytes after the third");
@@ -2205,12 +2422,18 @@ mod tests {
     use crate::store::{Lent, StoreConfig};
     use crate::{Keyspace, KeyspaceSeed};
 
-    use super::{Answer, ArenaKind, CountClause, FabricIn, HoldOwner, StreamKind, StreamLimits};
+    use super::test_support::capturing_keyspace;
+    use super::{Answer, ArenaKind, CountClause, FabricIn, StreamKind, StreamLimits};
+    use super::{CellHolds, StreamOwner};
 
-    const OWNER: HoldOwner = HoldOwner(1);
+    /// A read stream's owner record in `holds`.
+    fn open(holds: &mut CellHolds) -> StreamOwner {
+        holds.open_stream(StreamKind::Read).expect("a free record")
+    }
 
-    /// A keyspace no server assembled has no owner records: S is zero, its
-    /// census has no row of them, and the count clause refuses every open.
+    /// A keyspace no server assembled has no hold table at all (ADR-0229
+    /// D9): no entry, listing slot, hold record or owner record is built,
+    /// so L + S + R is zero, and the count clause refuses every open.
     #[test]
     fn a_store_the_server_did_not_assemble_refuses_every_open() {
         let census = CapCensus::new(CellId(0)).0;
@@ -2222,7 +2445,15 @@ mod tests {
         assert_eq!(holds.stall_ms(), 0, "no stall clock where no stream exists");
         assert_eq!(holds.count_clause(), CountClause::Refused, "S is zero");
         assert!(holds.open_stream(StreamKind::Read).is_none(), "no record to take");
-        assert!(census.row("reply-stream-owners").is_none(), "no records built");
+        assert_eq!((holds.entries(), holds.hold_records()), ((0, 0), (0, 0)), "no table");
+        for name in [
+            "reply-hold-entries",
+            "reply-hold-listing",
+            "reply-hold-records",
+            "reply-stream-owners",
+        ] {
+            assert!(census.row(name).is_none(), "{name}: no table built");
+        }
     }
 
     /// A keyspace built with the server's limits takes S owner records on
@@ -2312,19 +2543,18 @@ mod tests {
     /// Held.
     #[test]
     fn an_answer_with_no_hold_in_the_cell_reads_no_listing() {
-        let mut ks = Keyspace::new(
-            StoreConfig::default(),
-            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
-        );
+        let census = CapCensus::new(CellId(0)).0;
+        let mut ks = capturing_keyspace(StoreConfig::default(), &census);
         let store = ks.db_mut(0);
         let key = store.store_key().version(ArenaKind::Record, 64);
-        let hold = store.lend.holds.capture(OWNER, key, 0);
+        let owner = open(store.lend.holds);
+        store.lend.holds.capture(&owner, key, 0);
         assert!(matches!(store.lend.holds.answer(key), Answer::Held(_)), "a held version");
         store.lend.holds.holds_live = 0;
         let answer = store.lend.holds.answer(key);
         assert!(matches!(answer, Answer::Unheld(_)), "the no-hold branch read the listing");
         store.lend.holds.holds_live = 1;
-        store.lend.holds.return_hold(hold);
+        store.lend.holds.end_stream(owner);
         assert_eq!(store.lend.holds.holds_live(), 0);
     }
 
@@ -2408,10 +2638,7 @@ mod tests {
         use crate::store::SetOptions;
         use inf_foundation::time::Nanos;
 
-        let mut ks = Keyspace::new(
-            StoreConfig::default(),
-            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
-        );
+        let mut ks = capturing_keyspace(StoreConfig::default(), &CapCensus::new(CellId(0)).0);
         let census = CapCensus::new(CellId(0)).0;
         ks.ns_create(memory_spec(17, b"reserved"), &census).expect("create");
         let before = {
@@ -2420,7 +2647,8 @@ mod tests {
             let (addr, _) = store.resolve(b"k", Nanos(1)).expect("k");
             let key = store.store_key().version(ArenaKind::Record, addr.to_raw());
             if held {
-                let _ = store.lend.holds.capture(OWNER, key, 0);
+                let owner = open(store.lend.holds);
+                store.lend.holds.capture(&owner, key, 0);
             }
             assert!(store.del(b"k", Nanos(1)), "deleted");
             store.store_key()
@@ -2478,10 +2706,7 @@ mod tests {
                 store.json_set(key, &receipt, JsonSetOptions::default(), NOW).expect("json set");
             }
         };
-        let mut held = Keyspace::new(
-            cfg,
-            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
-        );
+        let mut held = capturing_keyspace(cfg, &CapCensus::new(CellId(0)).0);
         let mut plain = Keyspace::new(
             cfg,
             &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
@@ -2489,18 +2714,14 @@ mod tests {
         write(&mut held, &mut parser, 1);
         write(&mut plain, &mut parser, 1);
 
-        let (holds, charge) = {
+        let (reader, charge) = {
             let mut store = held.db_mut(0);
             let at = store.store_key();
-            let mut holds = Vec::new();
+            let reader = open(store.lend.holds);
             let mut charge = 0;
             let floor = crate::limits::REPLY_RETAINED_CHARGE_BYTES_MIN;
             let (addr, len) = store.resolve(b"string", NOW).expect("string");
-            holds.push(store.lend.holds.capture(
-                OWNER,
-                at.version(ArenaKind::Record, addr.to_raw()),
-                0,
-            ));
+            store.lend.holds.capture(&reader, at.version(ArenaKind::Record, addr.to_raw()), 0);
             charge += (len as u64).max(floor);
             for key in [b"tape".as_slice(), b"tree"] {
                 let (addr, len) = store.resolve(key, NOW).expect("document");
@@ -2511,10 +2732,10 @@ mod tests {
                     }
                     DocPayload::None | DocPayload::Inline { .. } => panic!("{key:?}: a shell"),
                 };
-                holds.push(store.lend.holds.capture(OWNER, at.version(ArenaKind::Doc, body), 0));
+                store.lend.holds.capture(&reader, at.version(ArenaKind::Doc, body), 0);
                 charge += bytes.max(floor);
             }
-            (holds, charge)
+            (reader, charge)
         };
         assert!(charge > 3 * crate::limits::REPLY_RETAINED_CHARGE_BYTES_MIN, "one body over");
         write(&mut held, &mut parser, 2);
@@ -2531,12 +2752,7 @@ mod tests {
         assert_eq!(held.db_mut(0).cell().holds().retained_charge_bytes(), charge);
 
         let before = report(&held);
-        {
-            let store = held.db_mut(0);
-            for hold in holds {
-                store.lend.holds.return_hold(hold);
-            }
-        }
+        held.db_mut(0).lend.holds.end_stream(reader);
         assert_eq!(held.release_retained_turn().versions_freed, 3);
         assert_eq!(held.db_mut(0).cell().holds().retained_charge_bytes(), 0);
         assert_eq!(comparable(report(&held)), comparable(before), "the retained free");

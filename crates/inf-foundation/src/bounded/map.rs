@@ -267,6 +267,13 @@ enum Link<'a> {
 }
 
 impl<K: ExactKey, V> CappedMap<K, V> {
+    /// The bytes one entry occupies in a map built whole: its leaf slot and
+    /// the branch slot published with it (`n` entries hold `n − 1`
+    /// branches), so a site that charges an entry what it occupies reads
+    /// this without naming the slots.
+    pub const ENTRY_SLOT_BYTES: usize =
+        mem::size_of::<Slot<Leaf<K, V>, ()>>() + mem::size_of::<Slot<Branch, ()>>();
+
     /// A map of `cap` on `census`, to build by steps: both stores' layouts
     /// are checked (a chunk or a directory past one backing allocation, or a
     /// build of more items than a `u32` counts, is `Layout`, and no row is
@@ -1462,6 +1469,7 @@ mod tests {
         assert_eq!(size_of::<Slot<Leaf<Key, EnumChain>, ()>>(), 72, "the tag in a spare length");
         assert_eq!(size_of::<Slot<Leaf<Key, ByteChain>, ()>>(), 80, "the tag beside a byte length");
         assert_eq!(size_of::<Slot<Branch, ()>>(), 20);
+        assert_eq!(CappedMap::<Key, EnumChain>::ENTRY_SLOT_BYTES, 72 + 20, "a leaf and a branch");
     }
 
     // The unsliced drops: a live map (two stores), a builder at its `More`

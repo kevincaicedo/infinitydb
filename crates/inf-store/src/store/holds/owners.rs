@@ -16,11 +16,11 @@
 use std::rc::Rc;
 
 use inf_foundation::bounded::{
-    Built, Cap, CapCensus, CapError, CappedSlab, Lookup, LookupMut, Retiring, SlabReserved, SlotId,
-    Taken, WrapWithProof,
+    CapCensus, CapError, CappedSlab, Lookup, LookupMut, SlabReserved, SlotId, Taken, WrapWithProof,
 };
 use inf_foundation::time::Nanos;
 
+use super::{HoldList, build_slab};
 use crate::limits::reply_stream_owners_cap;
 
 const NANOS_PER_MS: u64 = 1_000_000;
@@ -159,6 +159,9 @@ struct OwnerRecord {
     asked: bool,
     /// The stall clock at its open or its latest served `Next`.
     stamp_ms: u64,
+    /// Its hold list (ADR-0229 D9): every hold the stream has, returned at
+    /// its end.
+    holds: HoldList,
     prev: Option<OwnerId>,
     next: Option<OwnerId>,
 }
@@ -216,7 +219,7 @@ impl StaleOrder {
     pub fn new(limits: StreamLimits, census: &Rc<CapCensus>) -> Result<StaleOrder, CapError> {
         let cap = reply_stream_owners_cap(limits.streams_max)?;
         Ok(StaleOrder {
-            records: build_owners(cap, census)?,
+            records: build_slab(cap, census)?,
             head: None,
             tail: None,
             ordered: 0,
@@ -287,6 +290,7 @@ impl StaleOrder {
             read,
             asked: false,
             stamp_ms: self.clock.stall_ms(),
+            holds: HoldList::default(),
             prev: None,
             next: None,
         };
@@ -358,6 +362,7 @@ impl StaleOrder {
             self.reads -= 1;
             self.asked -= u32::from(it.asked);
         }
+        debug_assert_eq!(it.holds, HoldList::default(), "an ended stream returned its holds");
         debug_assert!(it.prev.is_none(), "an ended stream leaves the stale order");
         debug_assert!(it.next.is_none(), "an ended stream leaves the stale order");
         debug_assert!(self.head != Some(at), "an ended stream leaves the stale order");
@@ -369,6 +374,16 @@ impl StaleOrder {
         );
         let taken = self.records.take(at);
         debug_assert!(matches!(taken, Taken::Value(_)), "a stream's record ends once");
+    }
+
+    /// The stream's hold list.
+    pub(super) fn hold_list(&self, owner: &StreamOwner) -> HoldList {
+        record(&self.records, owner.0).holds
+    }
+
+    /// Sets the stream's hold list, in the step that changed it.
+    pub(super) fn set_hold_list(&mut self, owner: &StreamOwner, holds: HoldList) {
+        record_mut(&mut self.records, owner.0).holds = holds;
     }
 
     /// Threads `at` after `after` (`None`: at the head).
@@ -409,23 +424,6 @@ impl StaleOrder {
             Some(next) => record_mut(&mut self.records, next).prev = prev,
         }
         self.ordered -= 1;
-    }
-}
-
-/// The owner records, built whole by steps: one chunk or directory a step.
-fn build_owners(cap: Cap, census: &Rc<CapCensus>) -> Result<Owners, CapError> {
-    let mut builder = Owners::builder(cap, census)?;
-    loop {
-        builder = match builder.step() {
-            Built::More(next) => next,
-            Built::Live(records) => return Ok(records),
-            Built::Refused(mut retiring, refused) => loop {
-                retiring = match retiring.step() {
-                    Retiring::More(next) => next,
-                    Retiring::Done => return Err(refused),
-                };
-            },
-        };
     }
 }
 

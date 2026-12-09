@@ -56,9 +56,9 @@ use crate::ns::ddl::{DropApplied, DropPersisted};
 use crate::ns::{FIRST_NAMED_NS_ID, NsError, NsMode, NsRegistry, NsSpec};
 use crate::record::{ExtentRef, InternalDeadline};
 use crate::store::{
-    CellHolds, CellStore, CellStores, CheckpointImage, ExpiryStats, FabricIn, HoldId, HoldOwner,
-    Lent, MemoryReport, NamedStore, OpError, Pulled, StoreConfig, StoreMut, StoreStats,
-    StreamLimits, SweepStop,
+    CellHolds, CellStore, CellStores, CheckpointImage, ExpiryStats, FabricIn, Lent, MemoryReport,
+    NamedStore, OpError, Pulled, StoreConfig, StoreMut, StoreStats, StreamLimits, StreamOwner,
+    SweepStop,
 };
 use crate::tiered::TieredTable;
 use crate::tiered::promote::PromotionCounters;
@@ -977,12 +977,12 @@ impl Keyspace {
         self.stores.lend_cell(&mut self.holds).release_turn()
     }
 
-    /// A stream's own step (ADR-0229 D9) over its `holds` in `lent`, the
-    /// store it reads, lent for the pull. A store with no lend, its
-    /// namespace dropped, has lost every source: `Released`.
-    pub fn pull(&mut self, lent: Lent, owner: HoldOwner, holds: &[HoldId], now_ms: u64) -> Pulled {
+    /// A stream's own step (ADR-0229 D9) over its owner's holds in
+    /// `lent`, the store it reads, lent for the pull. A store with no lend,
+    /// its namespace dropped, has lost every source: `Released`.
+    pub fn pull(&mut self, lent: Lent, owner: &StreamOwner, now_ms: u64) -> Pulled {
         match self.lend(lent) {
-            Some(mut store) => store.pull(owner, holds, now_ms),
+            Some(mut store) => store.pull(owner, now_ms),
             None => Pulled::Released,
         }
     }

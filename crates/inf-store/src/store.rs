@@ -40,11 +40,11 @@ mod lifecycle;
 mod scan;
 
 pub use holds::{
-    Answer, ArenaKind, CellHolds, CellLend, CountClause, FabricIn, HeldMark, HoldId, HoldOwner,
-    Lent, OtherArenas, Pulled, StaleOrder, StallClock, StepWork, StoreMut, StreamKind,
-    StreamLimits, StreamOwner, TurnWork, Unheld, VersionKey,
+    Answer, ArenaKind, CellHolds, CellLend, CountClause, FabricIn, HeldMark, Lent, OtherArenas,
+    Pulled, StaleOrder, StallClock, StepWork, StoreMut, StreamKind, StreamLimits, StreamOwner,
+    TurnWork, Unheld, VersionKey,
 };
-pub(crate) use holds::{CellStores, HeldArena, NamedStore, Own, StoreKey};
+pub(crate) use holds::{CellStores, HeldArena, NamedStore, Own, StoreKey, hold_reference_bytes};
 
 // ---- shared data definitions (behaviour lives in the child modules) ----------
 
