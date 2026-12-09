@@ -526,6 +526,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_stream_refused_capture_returns)',
     'cfg(inf_canary_reply_stream_served_keeps_place)',
     'cfg(inf_canary_reply_stream_shared_starts_stale)',
+    'cfg(inf_canary_reply_stream_snapshot_off_order)',
     'cfg(inf_canary_reply_stream_snapshot_takes_reference)',
     'cfg(inf_canary_reply_stream_victim_fresh)',
     'cfg(inf_canary_reply_stream_victim_not_stalest)',

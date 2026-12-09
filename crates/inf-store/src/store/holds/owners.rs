@@ -44,6 +44,12 @@ pub struct StreamLimits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamKind {
     Read,
+    /// A write row's snapshot read: a read stream on the stale order like
+    /// any other, so once stalled the count clause may end it (a writer
+    /// never waits on a reader). Its one hold is from the reserve outside
+    /// L, so the reference clause neither refuses it nor counts it as room
+    /// (ADR-0229 D9).
+    Snapshot,
     OwnResult,
 }
 
@@ -318,7 +324,12 @@ impl StaleOrder {
     /// joins. `None` when no record is free, which the count clause
     /// answered `Free` for: the caller's defect, never the client's.
     pub fn open(&mut self, kind: StreamKind) -> Option<StreamOwner> {
-        let read = kind == StreamKind::Read;
+        let read = match kind {
+            StreamKind::Read => true,
+            // The plant: a snapshot kept off the order, so no cap ends it.
+            StreamKind::Snapshot => !cfg!(inf_canary_reply_stream_snapshot_off_order),
+            StreamKind::OwnResult => false,
+        };
         let fresh = OwnerRecord {
             read,
             asked: false,

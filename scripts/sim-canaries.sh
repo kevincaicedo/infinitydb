@@ -2413,6 +2413,9 @@ ordered_rows=(
   # *Freshness*). Planted, a pull stamps a live version only where it holds it alone, so a shared
   # version stays at its last capture and a live reader's is revoked first.
   "inf_canary_reply_stream_shared_starts_stale crate-test inf-store lib a_shared_version_is_as_fresh_as_its_live_reader the stalest revoked"
+  # A write row's snapshot is a read stream on the stale order: stalled, it is the count clause's
+  # victim, and its reserve hold is no room for a capture. Planted, it never joins the order.
+  "inf_canary_reply_stream_snapshot_off_order crate-test inf-store lib a_stalled_snapshot_is_the_count_clauses_victim_and_frees_no_reference its reserve hold is no room"
   # A write row's snapshot takes its hold from the reserve outside L. Planted, it is a reference
   # and is refused at L.
   "inf_canary_reply_stream_snapshot_takes_reference crate-test inf-store lib a_snapshot_takes_its_hold_from_the_reserve a snapshot's hold is from the reserve"

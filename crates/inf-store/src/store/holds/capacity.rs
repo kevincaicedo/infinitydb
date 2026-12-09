@@ -27,13 +27,12 @@ use inf_foundation::bounded::SlabReserved;
 /// What an open asks of its producer cell's table.
 #[derive(Clone, Copy, Debug)]
 pub struct OpenAsk<'k> {
+    /// A [`StreamKind::Snapshot`] takes its one hold from the reserve
+    /// outside L, so the reference clause never refuses it.
     pub kind: StreamKind,
     /// The live versions its capture takes, one a naming of a key: n, at
     /// most 1,024, each from [`crate::StoreMut::live_version`] in this Prepared.
     pub versions: &'k [VersionKey],
-    /// A write row's snapshot read: its one hold is from the reserve
-    /// outside L, so the reference clause never refuses it.
-    pub snapshot: bool,
     /// The bytes the read will own (a cold value, a copy), zero for none.
     pub own_bytes: u64,
 }
@@ -106,7 +105,9 @@ impl CellHolds {
     /// The references an open takes: n, or none for a snapshot's reserve
     /// hold.
     fn references_asked(ask: &OpenAsk<'_>) -> u32 {
-        if ask.snapshot && !cfg!(inf_canary_reply_stream_snapshot_takes_reference) {
+        if ask.kind == StreamKind::Snapshot
+            && !cfg!(inf_canary_reply_stream_snapshot_takes_reference)
+        {
             return 0;
         }
         u32::try_from(ask.versions.len()).unwrap_or(u32::MAX)
@@ -261,12 +262,14 @@ impl CellLend<'_> {
             .order
             .open(ask.kind)
             .expect("the count clause found a record free or ended its head");
-        if !ask.snapshot {
+        let snapshot = ask.kind == StreamKind::Snapshot;
+        debug_assert!(!snapshot || ask.versions.len() == 1, "a snapshot holds one version");
+        if !snapshot {
             let n = CellHolds::references_asked(ask);
             self.end_reference_owners(n, Some(owner.id()), ended);
         }
         for version in ask.versions {
-            self.holds.capture(&owner, *version, ask.snapshot);
+            self.holds.capture(&owner, *version, snapshot);
         }
         if ask.own_bytes > 0 {
             self.charge_own(own, &owner, ask.own_bytes);
@@ -472,10 +475,9 @@ mod tests {
         ks: &mut Keyspace,
         kind: StreamKind,
         versions: &[VersionKey],
-        snapshot: bool,
         own_bytes: u64,
     ) -> (Result<StreamOwner, Refused>, Vec<Ended>) {
-        let ask = OpenAsk { kind, versions, snapshot, own_bytes };
+        let ask = OpenAsk { kind, versions, own_bytes };
         let mut ended = Vec::new();
         let opened = ks.lend(DB).expect("db 0").open_stream(&ask, &mut |end| ended.push(end));
         (opened, ended)
@@ -488,7 +490,7 @@ mod tests {
         own_bytes: u64,
     ) -> (Result<StreamOwner, Refused>, Vec<Ended>) {
         let versions = versions(ks, keys);
-        open_ask(ks, StreamKind::Read, &versions, false, own_bytes)
+        open_ask(ks, StreamKind::Read, &versions, own_bytes)
     }
 
     fn admitted(ks: &mut Keyspace, keys: &[Vec<u8>], own_bytes: u64) -> StreamOwner {
@@ -634,7 +636,7 @@ mod tests {
         let mut ks = cell(16, REPLY_RETAINED_BYTES_MAX);
         let keys = stored(&mut ks, "k", 1);
         let twice = versions(&mut ks, &[keys[0].clone(), keys[0].clone()]);
-        let (opened, _) = open_ask(&mut ks, StreamKind::Read, &twice, false, 0);
+        let (opened, _) = open_ask(&mut ks, StreamKind::Read, &twice, 0);
         let owner = opened.expect("room");
         holds(&mut ks).stream_asked(&owner);
         assert_eq!(
@@ -653,10 +655,40 @@ mod tests {
         let mut ks = cell(16, REPLY_RETAINED_BYTES_MAX);
         let (_holders, free) = hold_l(&mut ks, 1);
         let version = versions(&mut ks, &free);
-        let (opened, _) = open_ask(&mut ks, StreamKind::OwnResult, &version, true, 0);
+        let (opened, _) = open_ask(&mut ks, StreamKind::Snapshot, &version, 0);
         let _snapshot = opened.expect("a snapshot's hold is from the reserve");
         assert_eq!(holds(&mut ks).references(), L, "a reserve hold is no reference");
         assert_eq!(holds(&mut ks).hold_records().0, L + 1);
+    }
+
+    /// A write row's snapshot read is a read stream on the stale order: once
+    /// stalled it is the count clause's victim like any read. Its one hold is
+    /// from the reserve, so ending it frees no reference: a capture past L
+    /// with the snapshot the only stalled stream is refused and ends nothing.
+    #[test]
+    fn a_stalled_snapshot_is_the_count_clauses_victim_and_frees_no_reference() {
+        let mut ks = cell(10, REPLY_RETAINED_BYTES_MAX);
+        let source = stored(&mut ks, "s", 1);
+        let version = versions(&mut ks, &source);
+        let (opened, _) = open_ask(&mut ks, StreamKind::Snapshot, &version, 0);
+        let snapshot = opened.expect("a snapshot at an empty table");
+        at(&mut ks, 5_000);
+        let (holders, free) = hold_l(&mut ks, 1);
+        assert_eq!(holds(&mut ks).stream_records(), (10, 10), "S records in use");
+        at(&mut ks, 10_000);
+        let (refused, ended) = open(&mut ks, &free, 0);
+        assert!(ended.is_empty(), "a refused capture ends no stream");
+        let reason = "the stalled snapshot passes the count clause; its reserve hold is no room";
+        assert_eq!(refused, Err(Refused::Reference), "{reason}");
+        let (opened, ended) = open(&mut ks, &[], 0);
+        let _opener = opened.expect("admitted over the stalled snapshot");
+        assert_eq!(ended.len(), 1, "the stalled snapshot alone ends");
+        assert!(ended[0].names(&snapshot), "the stalled snapshot is the count clause's victim");
+        assert_eq!(ended[0].cause, EndCause::Count);
+        assert_eq!(holds(&mut ks).hold_records().0, L, "its reserve hold returned");
+        for holder in &holders {
+            assert_eq!(ks.pull(DB, holder), Pulled::Sources, "every live holder keeps its holds");
+        }
     }
 
     /// A writer's cap rule revokes own bytes as any version, live or not:
