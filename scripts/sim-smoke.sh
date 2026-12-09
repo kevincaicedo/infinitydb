@@ -160,7 +160,7 @@ rows=(
   "m4-extent-window --window-leg cap --verify-determinism"
   "m4-extent-window --window-leg cold --verify-determinism"
   "m45-backfill"
-  # DRR M4.5-S10-ddl §6: INF.IDX's programs against a naive lifecycle model at
+  # ADR-0216 D3 to D7: INF.IDX's programs against a naive lifecycle model at
   # each quiet point, and the log-behind-the-catalog and restart cuts.
   "m45-ddl --verify-determinism"
   "m45-push-order --verify-determinism"

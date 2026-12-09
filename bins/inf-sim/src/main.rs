@@ -348,7 +348,7 @@ fn main() {
         std::process::exit(exit.code());
     }
     // The M4.5-S10 DDL scenario: `INF.IDX`'s programs judged by a naive
-    // lifecycle model at each quiet point, and three cuts (DRR M4.5-S10-ddl §6).
+    // lifecycle model at each quiet point, and three cuts (ADR-0216 D3 to D7).
     if scenario_name == "m45-ddl" {
         let run_one = |seed| inf_sim::run_ddl_scenario(&inf_sim::DdlScenario::m45_ddl(seed));
         let exit = driver::run_single(seed, determinism, run_one, |report| {

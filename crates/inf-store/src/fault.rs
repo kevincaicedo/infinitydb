@@ -39,7 +39,7 @@
 //! - `idx_validate_refuse` — `Keyspace::idx_create_validate` (a `CREATE`'s validate leg, after
 //!   its checks) — the cell refuses the leg `Reserve`, reserving nothing: the program's release
 //!   fan, every cell and the catalog as before, and no cell holding a reservation once the
-//!   ticket is dropped (ADR-0216 D3 step 2; DRR M4.5-S10-ddl §6's refusal row)
+//!   ticket is dropped (ADR-0216 D3 step 2)
 //! - `idx_backing_refuse` — `ordered::directory::reserve` (every chunk and directory page of an
 //!   ordered map's node pools and suffix heap, and the heap's list heads) — the allocator's
 //!   refusal: a growing insert or append is the typed `NoMemory` with the tree unchanged, and a

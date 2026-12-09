@@ -1,4 +1,4 @@
-//! `m45-ddl` (M4.5-S10, DRR M4.5-S10-ddl §6, ADR-0216 D3 to D7): `INF.IDX`'s
+//! `m45-ddl` (M4.5-S10, ADR-0216 D3 to D7, ADR-0227 D21): `INF.IDX`'s
 //! programs on a two-cell node, judged by a naive model of the index
 //! lifecycle that shares no code with the plane. Each row drives clients and
 //! test hosts' faults into the node and the same act into the model; at the
@@ -604,7 +604,7 @@ fn stop_parks_every_copy(run: &mut Run<'_>, node: &mut Node, c0: &mut MiniClient
     run.report.rows.push("stop");
 }
 
-/// The stop races the apply fan (the model's `stop_before_apply`): cell 1's
+/// The stop races the apply fan (ADR-0227 D21 rule 1): cell 1's
 /// copy walks and stops, its mark stands, and cell 0 reads the board while it
 /// holds no copy; cell 0's copy, installed after, is parked by cell 1's mark
 /// at its next read, never walked. The test host applies on each cell alone.
@@ -662,8 +662,7 @@ fn fan_once(run: &mut Run<'_>, node: &mut Node, ns: NsId) {
     run.report.rows.push("fan-once");
 }
 
-/// The log behind the catalog (ADR-0227 D21 rule 5; the record's falsifier
-/// 9): under `everysec`, documents deleted while a first walk runs, and the
+/// The log behind the catalog (ADR-0227 D21 rules 5, 6): under `everysec`, documents deleted while a first walk runs, and the
 /// walk's end before its log's sync. While the word waits there is no word,
 /// no flip and no durable `Ready`; a cut there boots with the index not kept
 /// (`was_ready`), walked again over the documents the cut restored. A cut
