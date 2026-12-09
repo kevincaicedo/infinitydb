@@ -36,6 +36,10 @@
 //!   commit-half bound, and `measure_insert`'s push of its rows (`Growth::BuildStep4`, from
 //!   `measure_sums`) — the growth refuses: the building index's stop is noted (`Shortage`),
 //!   its rows of every write key cut, and the write goes on (ADR-0223 D10, D17).
+//! - `idx_validate_refuse` — `Keyspace::idx_create_validate` (a `CREATE`'s validate leg, after
+//!   its checks) — the cell refuses the leg `Reserve`, reserving nothing: the program's release
+//!   fan, every cell and the catalog as before, and no cell holding a reservation once the
+//!   ticket is dropped (ADR-0216 D3 step 2; DRR M4.5-S10-ddl §6's refusal row)
 //! - `idx_backing_refuse` — `ordered::directory::reserve` (every chunk and directory page of an
 //!   ordered map's node pools and suffix heap, and the heap's list heads) — the allocator's
 //!   refusal: a growing insert or append is the typed `NoMemory` with the tree unchanged, and a
@@ -54,6 +58,7 @@ pub const IDX_BACKING_REFUSE: &str = "idx_backing_refuse";
 pub const IDX_HEAP_FULL: &str = "idx_heap_full";
 pub const IDX_NEW_SIDE_BUILD_REFUSE: &str = "idx_new_side_build_refuse";
 pub const IDX_ADMIT_BUILD_REFUSE: &str = "idx_admit_build_refuse";
+pub const IDX_VALIDATE_REFUSE: &str = "idx_validate_refuse";
 
 /// Inventory for the CI coverage check.
 pub const ALL: &[&str] = &[
@@ -65,4 +70,5 @@ pub const ALL: &[&str] = &[
     IDX_HEAP_FULL,
     IDX_NEW_SIDE_BUILD_REFUSE,
     IDX_ADMIT_BUILD_REFUSE,
+    IDX_VALIDATE_REFUSE,
 ];

@@ -428,8 +428,18 @@ impl AttachTable {
                 // (ADR-0216 D6); the window stays until the walk ends. The
                 // plants: the apply keeps an asked request, so one loss runs
                 // a second rebuild; the apply opens the window.
-                if !cfg!(inf_canary_ddl_apply_keeps_asked) {
+                if !cfg!(inf_canary_ddl_apply_keeps_asked)
+                    && !cfg!(inf_canary_ddl_apply_keeps_asked_with_veto)
+                {
                     entry.rebuild = RebuildRequest::None;
+                }
+                // The plant: the apply keeps the request and its veto, so the
+                // request stands at the new generation, never walked.
+                if cfg!(inf_canary_ddl_apply_keeps_asked_with_veto)
+                    && entry.rebuild == RebuildRequest::Asked
+                {
+                    entry.empty(issuer);
+                    return;
                 }
                 if cfg!(inf_canary_ddl_apply_clears_window) {
                     entry.lost_rebuild = false;
@@ -613,6 +623,13 @@ impl AttachTable {
                 }
                 self.states.set_state(ord, AttachState::Parked(ParkedBy::Stop(cause)));
                 self.parked += 1;
+            }
+            // The plant: a loss marks the window and leaves the converged
+            // tree served, though a write it noted never reached it.
+            AttachState::Converged
+                if cause == StopCause::Loss && cfg!(inf_canary_ddl_loss_keeps_serving) =>
+            {
+                return;
             }
             AttachState::Converged => {
                 self.states.set_state(ord, AttachState::Vetoed);

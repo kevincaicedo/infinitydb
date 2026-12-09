@@ -92,10 +92,20 @@ impl Keyspace {
         self.idx_namespace_check(spec.ns)?;
         validate_program_gate(&spec.program)?;
         self.indexes.check_create(&spec)?;
+        // Fault point: the allocator refuses this cell's room, the stand-in
+        // for any one cell's refusal of the leg (the release fan's row).
+        if inf_foundation::fault::fire(crate::fault::IDX_VALIDATE_REFUSE) {
+            return Err(IndexError::Reserve);
+        }
         self.indexes.try_reserve_one().map_err(|_| IndexError::Reserve)?;
         #[cfg(feature = "doc")]
         if let Some((store, _)) = self.existing_store_and_issuer(spec.ns) {
             store.idx.try_reserve_one().map_err(|_| IndexError::Reserve)?;
+        }
+        // The plant: the validate leg applies its verb, so a program another
+        // cell refuses leaves the declaration here (ADR-0216 D3 step 2).
+        if cfg!(inf_canary_ddl_refused_applies) {
+            let _ = self.idx_create(spec.clone());
         }
         Ok(IdxCreateReserved { spec })
     }
@@ -630,9 +640,12 @@ impl Keyspace {
     /// queries must refuse with the rebuild-path error (S11 consults it
     /// beside the registry's binding gate).
     pub fn idx_degraded(&self, ns: NsId, id: IndexId) -> Option<bool> {
+        // The plant: the gate does not read the veto, so a parked or vetoed
+        // tree is served.
         #[cfg(feature = "doc")]
         {
-            self.existing_store(ns).and_then(|s| s.idx.is_vetoed(id))
+            let vetoed = self.existing_store(ns).and_then(|s| s.idx.is_vetoed(id));
+            vetoed.map(|vetoed| vetoed && !cfg!(inf_canary_ddl_serve_ignores_veto))
         }
         #[cfg(not(feature = "doc"))]
         {
@@ -897,6 +910,35 @@ mod tests {
         let refused = ks.idx_drop_validate(pair).map(|_| ());
         assert_eq!(refused, Err(IndexError::ReclaimFull), "a full queue refuses the validate leg");
         assert!(ks.indexes.get_by_id(ID).is_some(), "the refused leg changed nothing");
+    }
+
+    /// A `CREATE`'s validate leg changes nothing but its reservation, so a
+    /// program another cell refuses leaves this cell as it was once the
+    /// release leg drops it (ADR-0216 D3 step 2); a refused leg reserves
+    /// nothing (`idx_validate_refuse`). Planted, the leg applies
+    /// (`inf_canary_ddl_refused_applies`).
+    #[test]
+    fn a_released_create_leaves_the_cell_as_it_was() {
+        use inf_foundation::fault::{self, FaultSpec};
+        let mut ks = Keyspace::new(crate::StoreConfig::default());
+        let spec = IndexSpec {
+            id: ID,
+            generation: 1,
+            ns: DB,
+            name: b"by-n".to_vec(),
+            program: inf_doc::path::compile(b"$.n").expect("a path").as_bytes().to_vec(),
+            key_type: IndexKeyType::I64,
+            state: IndexState::Declared,
+        };
+        let reserved = ks.idx_create_validate(spec.clone()).expect("the leg validates");
+        drop(reserved);
+        assert!(ks.indexes.get_by_id(ID).is_none(), "a released validate leg declared nothing");
+        assert!(ks.idx_degraded(DB, ID).is_none(), "a released validate leg attached nothing");
+        fault::arm(crate::fault::IDX_VALIDATE_REFUSE, FaultSpec::Nth(1));
+        let refused = ks.idx_create_validate(spec).map(|_| ());
+        fault::disarm_all();
+        assert_eq!(refused, Err(IndexError::Reserve), "the fault point refuses the leg");
+        assert!(ks.indexes.get_by_id(ID).is_none(), "a refused leg changed nothing");
     }
 
     fn ns_spec(id: u32, name: &[u8], mode: NsMode) -> NsSpec {
