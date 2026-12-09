@@ -3796,7 +3796,8 @@ fn a_converged_copys_word_waits_for_its_log_through_the_walks_end() {
 /// A degrade of a converged copy (ADR-0216 D6): its word leaves the board at
 /// the veto, and it asks the node-wide rebuild a loss on a `Ready` replica
 /// asks, counted once. Planted, it asks nothing and the vetoed copy waits for
-/// an operator (`inf_canary_ddl_degrade_asks_nothing`), or it keeps its word (`inf_canary_ddl_word_kept_on_veto`).
+/// an operator (`inf_canary_ddl_degrade_asks_nothing`), or it keeps its word
+/// (`inf_canary_ddl_word_kept_on_veto`).
 #[test]
 fn a_degrade_of_a_converged_copy_asks_the_rebuild_and_withdraws_its_word() {
     let mut ks = in_turn(4, &[1], 1024);
