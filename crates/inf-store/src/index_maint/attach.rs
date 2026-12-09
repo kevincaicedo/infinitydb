@@ -696,7 +696,10 @@ impl AttachTable {
         let parked = match self.states.state(at) {
             AttachState::Loaded | AttachState::Parked(ParkedBy::Mark(_)) => true,
             AttachState::Parked(ParkedBy::Stop(cause)) => cause != StopCause::Loss,
-            _ => false,
+            AttachState::Queued
+            | AttachState::Building(_)
+            | AttachState::Converged
+            | AttachState::Vetoed => false,
         };
         if !parked && self.park_by_mark(id, generation, by, issuer) {
             self.entries[at].counters.stop_parked += 1;
