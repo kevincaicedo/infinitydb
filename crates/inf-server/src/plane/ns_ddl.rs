@@ -393,7 +393,7 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         None
     };
     #[cfg(feature = "doc")]
-    let begun = match bracket.map(|path| shared.begin_bracket(ns, &keys, path.as_ref())) {
+    let begun = match bracket.map(|path| shared.begin_local_ns_bracket(ns, &keys, path.as_ref())) {
         Some(Err(refusal)) => {
             pending.push_back(PendingReply::Done(error_reply(shared, proto, refusal.render())));
             return true;

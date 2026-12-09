@@ -651,6 +651,8 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
         census_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
         trim_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
         admit_wire::admit_wire_leg(scenario, &mut node, &mut rng, &clock, &disk, &mut report);
+        let sim = (&mut rng, &clock, &disk);
+        admit_wire::first_backfill_leg(scenario, &mut node, sim, ns, &mut report);
         no_attach_defects(&node, scenario.cells, "final", &mut report);
         no_removal_degraded(&node, scenario.cells, "final", &mut report.violations);
         for cell in 0..usize::from(scenario.cells) {
