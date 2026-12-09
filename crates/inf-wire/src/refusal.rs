@@ -114,6 +114,9 @@ refusal_table! {
         Store => "store";
         /// A cell's cold-read host: its request identities.
         ColdRead => "cold-read";
+        /// A producer cell's reply streams: its stream slots, version
+        /// references, retained bytes and own results (ADR-0229 D9, D11).
+        Reply => "reply";
     ]
 }
 
@@ -140,6 +143,18 @@ mod tests {
         assert_eq!(cold.render(), "ERR cold-read identity space exhausted");
         let bracket = Refusal::LimitReached(Domain::IndexBracket);
         assert_eq!(bracket.render(), "ERR index bracket limit reached");
+    }
+
+    /// A producer cell's reply caps answer their approved lines (ADR-0229
+    /// D11): an open refused at its stream, reference, retained or result
+    /// cap, a stream ended before its first chunk was served, and an
+    /// enumeration whose set kept changing under its membership hold.
+    #[test]
+    fn the_reply_caps_render_their_approved_lines() {
+        let lines: Vec<&str> = Refusal::every().map(Refusal::render).collect();
+        for approved in ["TRYAGAIN reply capacity in use", "ERR reply limit reached"] {
+            assert!(lines.contains(&approved), "no refusal renders {approved:?}");
+        }
     }
 
     /// Every line is one RESP error line: a Redis error prefix, the domain's
