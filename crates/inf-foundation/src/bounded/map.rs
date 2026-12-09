@@ -362,6 +362,7 @@ impl<K: ExactKey, V> CappedMap<K, V> {
     /// slots return to their chains. An `Assembly` map reports the removal
     /// (its fill byte, tested once). An absent key changes nothing.
     #[inline]
+    #[must_use = "the removed value returns to its owner"]
     pub fn remove(&mut self, key: K) -> Option<V> {
         let root = self.root?;
         let (leaf, parent, grandparent) = match root {

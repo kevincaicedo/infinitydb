@@ -646,7 +646,7 @@ pub struct GroupScheduler;  // deficit-weighted, burst-capped; refill/budget/cha
 > implemented shape: these additions are not built, and they bound no
 > retained reply's bytes.
 
-> **ADR-0212 (2026-11-26), implementation open:** ADR-0212 supersedes
+> **ADR-0229 (2026-12-08) supersedes ADR-0212 whole; implementation open:** ADR-0212 supersedes
 > ADR-0150 whole and restates the note above, with these additions.
 > `StreamReady` also carries `measured:u8` and `length:u64`: the stream's
 > whole encoded length, when its producer measured it before the first
@@ -1086,7 +1086,7 @@ impl SlotRouter {
 > replacements are not built; the sketches below are the implemented
 > execution and observer interfaces.
 
-> **ADR-0212 (2026-11-26), implementation open:** ADR-0212 supersedes
+> **ADR-0229 (2026-12-08) supersedes ADR-0212 whole; implementation open:** ADR-0212 supersedes
 > ADR-0150 whole and restates the note above. A command reserves its
 > reply's room in its connection's reply account before its first effect,
 > one receiver of one chunk for each reply that is not a fixed shape, and

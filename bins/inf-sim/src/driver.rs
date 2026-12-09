@@ -1,4 +1,5 @@
-//! The simulator's two drivers and the determinism twin they share.
+//! The simulator's two drivers and the determinism twin they share
+//! (ADR-0195 D1, D2; the twin's readings, A1.2).
 //!
 //! A single run goes through [`run_single`]: the scenario's path supplies
 //! its run and the lines it prints, and the driver prints the run's

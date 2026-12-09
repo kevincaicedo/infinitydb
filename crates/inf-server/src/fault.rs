@@ -50,6 +50,10 @@
 //!   applied and every peer still serving it, and the node runs on: the drop's notice posts with
 //!   no stamp, so its tombstone stays unstamped until the next boot re-stamps it, and a restart
 //!   serves the namespace on no cell (crash-matrix row `namespace-gone-after-restart`)
+//! - `ns_drop_apply_refused` — `plane::ns_ddl::apply_drop_or_stop` (the origin's own apply of
+//!   an accepted drop, in place of the apply) — the origin cannot apply a drop `META` holds, so
+//!   it stops the node the same way before any leg (ADR-0189 D4); the restart serves `META`'s
+//!   state (crash-matrix row `drop-apply-fail-stop`)
 //! - `ns_drop_leg_refused` — `plane::handle_ns_apply` (a peer's `INF.NSFAN DROP` leg, in place
 //!   of its apply) — the peer cannot apply a drop `META` holds, so it stops the node with
 //!   [`EXIT_DURABLE_FAILSTOP`](crate::EXIT_DURABLE_FAILSTOP) and a stderr line naming the arm
@@ -119,6 +123,7 @@ pub const MSET_MIDWAY_OOM: &str = "mset_midway_oom";
 pub const NS_DROP_BEFORE_META: &str = "ns_drop_before_meta";
 pub const NS_DROP_AFTER_META: &str = "ns_drop_after_meta";
 pub const NS_DROP_AFTER_APPLY: &str = "ns_drop_after_apply";
+pub const NS_DROP_APPLY_REFUSED: &str = "ns_drop_apply_refused";
 pub const NS_DROP_LEG_REFUSED: &str = "ns_drop_leg_refused";
 pub const NS_LEG_READ_REFUSED: &str = "ns_leg_read_refused";
 pub const NS_CREATE_AFTER_META: &str = "ns_create_after_meta";
@@ -141,6 +146,7 @@ pub const ALL: &[&str] = &[
     NS_DROP_BEFORE_META,
     NS_DROP_AFTER_META,
     NS_DROP_AFTER_APPLY,
+    NS_DROP_APPLY_REFUSED,
     NS_DROP_LEG_REFUSED,
     NS_LEG_READ_REFUSED,
     NS_CREATE_AFTER_META,

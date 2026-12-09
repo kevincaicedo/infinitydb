@@ -53,9 +53,10 @@ pub const COLD_DELIVERIES_PER_TURN: u32 = 64;
 /// the queued requests not yet inspected waiting for the next turn.
 pub const COLD_PREPARATION_WORK_PER_TURN: u32 = 64;
 
-/// Canary: the delivery turns after a receipt's own that a planted host lets pass before it
-/// visits its last ready member, 7: phase 7e's first wait step at its 256 readers, one past
-/// its round's bound of ⌈256 / 64⌉ + 2 steps. The plant in `cold` and the scenario's assertion
+/// Canary: the delivery turn after a receipt's own on which a planted host first visits
+/// its last ready member, the exclusive end of the turns it skips (1 to 6), 7: phase 7e's
+/// first wait step at its 256 readers, one past its round's bound of ⌈256 / 64⌉ + 2
+/// steps. The plant in `cold` and the scenario's assertion
 /// read this one const, so a moved delay fails the planted build.
 #[cfg(inf_canary_cold_ready_left_seven_turns)]
 pub const COLD_READY_LEFT_TURNS: u64 = 7;

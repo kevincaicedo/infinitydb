@@ -1,6 +1,7 @@
 //! Namespace DDL and checkpoint programs: `INF.NS CREATE/DROP/SET`, the
 //! catalog fan to every cell (`CREATE` and `DROP` persist before they
-//! fan, ADR-0103 and ADR-0186 D1; `SET` fans first, ADR-0015 D3),
+//! fan, and every cell applies one only after the writer's answer,
+//! ADR-0103 and ADR-0189 D5; `SET` fans first, ADR-0015 D3),
 //! rollback, and the apply-send path with its credit wait. Each DDL reads
 //! the catalog writer's answer through its own token and owes the writer
 //! a notice once its fan is done (ADR-0189 D2, D5).
@@ -55,7 +56,7 @@ fn reserve_ckpt<const K: usize, O: PlaneObserver + 'static, F: SegmentFs + Clone
     quota.reserve::<K>().map_err(|inf_foundation::issue::IssueExhausted| CkptRefusal::Exhausted)
 }
 
-/// A namespace DDL's post-fan duty (ADR-0100 D3, ADR-0159 D2). One value
+/// A namespace DDL's post-fan duty (ADR-0189 D6, ADR-0159 D2). One value
 /// decides both whether the drop carries a tombstone and the credit that
 /// stamps it, so a durable drop without its stamp cannot be represented.
 enum NsCleanup {
@@ -143,10 +144,19 @@ impl Admission {
         shared: &Rc<Shared<O, F>>,
         control: &ControlHandle,
     ) -> bool {
-        let Some(Admission::First(unit)) = admission.take() else {
-            control.note_ddl_repaced();
-            *admission = Some(Admission::Paced);
-            return false;
+        let unit = match admission.take() {
+            Some(Admission::First(unit)) => unit,
+            Some(Admission::Paced) => {
+                control.note_ddl_repaced();
+                *admission = Some(Admission::Paced);
+                return false;
+            }
+            // A memory DDL holds no pacing unit, and the writer answers it
+            // `Paceable` never: no pace, and no repace counted.
+            None => {
+                debug_assert!(false, "a DDL with no tombstone admission paced");
+                return false;
+            }
         };
         *admission = Some(Admission::Paced);
         control.note_ddl_paced();
@@ -165,12 +175,15 @@ impl Admission {
         shared: &Rc<Shared<O, F>>,
         control: &ControlHandle,
     ) {
+        // The canary's test first: a plain build never reads the gauge word,
+        // since the cap is the writer's verdict and the word has no decision
+        // reader (ADR-0189 D6, D11).
+        if !cfg!(inf_canary_ns_cap_from_gauges) || admission.is_none() {
+            return;
+        }
         let gauges = control.tombstone_gauges();
         let after_ready = usize::from(gauges.live - gauges.ready.min(gauges.live));
-        if cfg!(inf_canary_ns_cap_from_gauges)
-            && admission.is_some()
-            && after_ready >= crate::control::DROPPED_NS_MAX
-        {
+        if after_ready >= crate::control::DROPPED_NS_MAX {
             Admission::pace(admission, shared, control).await;
         }
     }
@@ -193,7 +206,7 @@ fn execute_ns_local<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     (reply.finish(), close)
 }
 
-/// One named-namespace command on the pump (M2-S08). Returns `false` when
+/// One named-namespace command on the pump. Returns `false` when
 /// the connection is gone.
 #[allow(clippy::too_many_arguments)] // the pump dispatch context
 #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column ns_program")]
@@ -366,11 +379,11 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
         }
     }
     // Maintenance bracket, local pump named-ns row (ADR-0072 D3 /
-    // ADR-0076 D3 row 2): pre-half after the admission loop, before
+    // ADR-0139 D3 row 2): pre-half after the admission loop, before
     // execute; commit-half after the staging window. A keyspace-level
     // command brackets itself, as `db_bracket` says.
     #[cfg(feature = "doc")]
-    let bracket: Option<Option<inf_doc::PathProgram>> = if is_write
+    let bracket: Option<Option<inf_store::PathMutation>> = if is_write
         && !keyspace_level
         && !keys.is_empty()
         && shared.store.borrow().ns_indexed(ns)
@@ -617,7 +630,7 @@ fn drop_fan(name: &[u8], receipt: &DropPersisted, mode: NsMode) -> [Vec<u8>; 6] 
 
 /// Fans an accepted drop's leg to every peer, one at a time, every leg
 /// awaited (ADR-0189 D5, ADR-0108 D2), and returns once every leg applied
-/// (`Removed` and `Absent` alike). A leg read as refused is D4's fail-stop:
+/// (`Removed` and `Absent` alike). A leg read as refused is ADR-0189 D4's fail-stop:
 /// `META` already drops the namespace, and a peer left serving it would
 /// export it, so the node stops rather than answer.
 async fn fan_drop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
@@ -658,8 +671,10 @@ async fn fan_drop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// like every catalog request. Bound after the DDL ticket, it drops first,
 /// so the notice reaches the writer before the next DDL's request.
 #[must_use = "a dropped notice posts at once, with no stamp"]
-struct NoticeDue {
-    control: Arc<ControlHandle>,
+struct NoticeDue<'c> {
+    /// The program's own handle, borrowed: the notice is bound and dropped
+    /// inside the program that holds it.
+    control: &'c ControlHandle,
     id: NsId,
     /// `None` once posted or rolled back.
     kind: Option<NoticeKind>,
@@ -672,23 +687,21 @@ enum NoticeKind {
     DropFanned,
 }
 
-impl NoticeDue {
+impl<'c> NoticeDue<'c> {
     /// The notice an accepted `CREATE` owes.
-    fn created(control: &Arc<ControlHandle>, receipt: &CreatePersisted) -> NoticeDue {
-        let (control, id) = (Arc::clone(control), receipt.id());
-        NoticeDue { control, id, kind: Some(NoticeKind::CreateApplied) }
+    fn created(control: &'c ControlHandle, receipt: &CreatePersisted) -> NoticeDue<'c> {
+        NoticeDue { control, id: receipt.id(), kind: Some(NoticeKind::CreateApplied) }
     }
 
     /// The notice an accepted `DROP` owes.
-    fn dropped(control: &Arc<ControlHandle>, receipt: &DropPersisted) -> NoticeDue {
-        let (control, id) = (Arc::clone(control), receipt.id());
-        NoticeDue { control, id, kind: Some(NoticeKind::DropFanned) }
+    fn dropped(control: &'c ControlHandle, receipt: &DropPersisted) -> NoticeDue<'c> {
+        NoticeDue { control, id: receipt.id(), kind: Some(NoticeKind::DropFanned) }
     }
 
     /// The rollback's send consumes the `CREATE`'s notice, posting nothing
     /// (the rollback's `DROP` replaces its pending `CREATE`), and returns
     /// the notice the rollback owes.
-    fn roll_back(mut self) -> NoticeDue {
+    fn roll_back(mut self) -> NoticeDue<'c> {
         // Canaries `inf_canary_ns_notice_at_replacement` and
         // `inf_canary_ns_notice_posted_at_replacement`: the `CREATE`'s
         // notice posts as the rollback replaces it, instead of being
@@ -699,8 +712,7 @@ impl NoticeDue {
             self.send(None);
         }
         self.kind = None;
-        let (control, id) = (Arc::clone(&self.control), self.id);
-        NoticeDue { control, id, kind: Some(NoticeKind::DropFanned) }
+        NoticeDue { control: self.control, id: self.id, kind: Some(NoticeKind::DropFanned) }
     }
 
     /// Posts the notice; `stamp` is the epoch of the checkpoint that
@@ -720,7 +732,7 @@ impl NoticeDue {
     }
 }
 
-impl Drop for NoticeDue {
+impl Drop for NoticeDue<'_> {
     fn drop(&mut self) {
         self.send(None);
     }
@@ -746,20 +758,20 @@ fn ddl_refusal_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
         DdlRefusal::NameExists => ns_error_reply(shared, proto, inf_store::NsError::Exists),
         DdlRefusal::PendingConflict => error_reply(shared, proto, DDL_PENDING_CONFLICT),
         DdlRefusal::IdNotNext => error_reply(shared, proto, DDL_ID_NOT_NEXT),
-        DdlRefusal::TombstoneCapacity(TombstoneHeld::Paceable | TombstoneHeld::Busy) => {
-            control.note_capacity_refused(true);
+        DdlRefusal::TombstoneCapacity(held @ (TombstoneHeld::Paceable | TombstoneHeld::Busy)) => {
+            control.note_capacity_refused(held);
             error_reply(shared, proto, Refusal::CapacityBusy(Domain::Catalog).render())
         }
-        DdlRefusal::TombstoneCapacity(TombstoneHeld::Limit) => {
-            control.note_capacity_refused(false);
+        DdlRefusal::TombstoneCapacity(held @ TombstoneHeld::Limit) => {
+            control.note_capacity_refused(held);
             error_reply(shared, proto, Refusal::LimitReached(Domain::Catalog).render())
         }
-        DdlRefusal::TieredCapacity(TieredHeld::Busy) => {
-            control.note_tiered_refused(true);
+        DdlRefusal::TieredCapacity(held @ TieredHeld::Busy) => {
+            control.note_tiered_refused(held);
             error_reply(shared, proto, Refusal::CapacityBusy(Domain::TieredNamespace).render())
         }
-        DdlRefusal::TieredCapacity(TieredHeld::Limit) => {
-            control.note_tiered_refused(false);
+        DdlRefusal::TieredCapacity(held @ TieredHeld::Limit) => {
+            control.note_tiered_refused(held);
             error_reply(shared, proto, Refusal::LimitReached(Domain::TieredNamespace).render())
         }
     }
@@ -946,9 +958,7 @@ async fn program_ns_drop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         }
         return error_reply(shared, proto, "ERR fault: ns_drop_after_meta");
     }
-    if let Err(e) = apply_drop(shared, &receipt) {
-        drop_apply_fail_stop(shared, &receipt, &e);
-    }
+    apply_drop_or_stop(shared, &receipt);
     // Crash-matrix point: the on-disk state of a cut after the origin's
     // apply and before its first leg (`META` lacks the namespace, the
     // origin applied, every peer still serves it); the node runs on and
@@ -961,17 +971,24 @@ async fn program_ns_drop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     simple_reply(shared, proto, "OK")
 }
 
-/// D4's fail-stop for the origin's own apply of an accepted drop: `META`
-/// already drops the namespace, and this cell would keep serving it. The
-/// node's keyspace is cataloged at both boot sites, so no error reaches
-/// here but a defect.
-fn drop_apply_fail_stop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// The origin's own apply of an accepted drop, or ADR-0189 D4's fail-stop:
+/// `META` already drops the namespace, and this cell would keep serving it.
+/// The node's keyspace is cataloged at both boot sites, so no error reaches
+/// the stop but a defect, or the crash-matrix point in the apply's place.
+fn apply_drop_or_stop<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     receipt: &DropPersisted,
-    error: &inf_store::NsError,
-) -> ! {
+) {
+    // Crash-matrix point (test builds only): the origin cannot apply the
+    // drop; in its place, the stop a refused apply takes.
+    let refused = if inf_foundation::fault::fire(crate::fault::NS_DROP_APPLY_REFUSED) {
+        Err("the injected refusal".to_owned())
+    } else {
+        apply_drop(shared, receipt).map_err(|error| format!("{error:?}"))
+    };
+    let Err(why) = refused else { return };
     let detail = format!(
-        "cell {} cannot apply the drop of namespace {} at epoch {}: {error:?}",
+        "cell {} cannot apply the drop of namespace {} at epoch {}: {why}",
         shared.cell.0,
         receipt.id().0,
         receipt.fan_epoch()
@@ -1007,7 +1024,7 @@ async fn rollback_create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     control: &Arc<ControlHandle>,
     proto: Protocol,
     rollback: Rollback<'_>,
-    notice: NoticeDue,
+    notice: NoticeDue<'_>,
 ) {
     let Rollback { id, name, mode, cleanup } = rollback;
     let export = shared.store.borrow().export_catalog(control.next_ns_id());
@@ -1017,9 +1034,7 @@ async fn rollback_create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
         unreachable!("the writer accepts a rollback's drop of its own pending CREATE");
     };
     // `Absent` here is an origin whose own apply was refused.
-    if let Err(e) = apply_drop(shared, &receipt) {
-        drop_apply_fail_stop(shared, &receipt, &e);
-    }
+    apply_drop_or_stop(shared, &receipt);
     fan_drop(shared, units, proto, name, &receipt, mode).await;
     notice.post(cleanup.stamp_epoch());
 }
@@ -1140,7 +1155,8 @@ fn too_many_args_reply(proto: Protocol) -> OwnedReply {
 /// Why a send left no wait.
 #[derive(Debug)]
 pub(super) enum SendRefused {
-    /// The argv exceeds the codec's argument cap; carries the refusal.
+    /// The refusal the command answers: an argv past the codec's argument
+    /// cap, or a gate with no holders (derived never).
     Reply(OwnedReply),
     /// The task has every unit out (ADR-0177 D4): a fan settles its oldest
     /// leg and sends again. A command's first leg always finds one, since
@@ -1176,8 +1192,6 @@ enum Stage {
     /// (ADR-0212 D7): the permit drops and the send waits in the pair's
     /// FIFO.
     Paced,
-    /// The argv exceeds the codec's argument cap.
-    TooWide,
 }
 
 impl From<Result<(), Paced>> for Stage {
@@ -1229,7 +1243,7 @@ impl Staging<'_, '_, '_, '_> {
                 // credit read is a called body in `attempt` on every send,
                 // eight instructions more an attempt than read in line.
                 core::hint::cold_path();
-                let Some(op) = fan.op(token, *cmd) else { return Stage::TooWide };
+                let op = fan.op(token, *cmd);
                 let mut fabric = fabric.borrow_mut();
                 if core::mem::take(first) && fabric.stage_fan_leg(legs, turn.to(), &op).is_ok() {
                     return Stage::Sent;
@@ -1295,12 +1309,13 @@ enum Attempt<'u> {
     /// Paced by the pair's credits, FIFO or bytes: the permit dropped, and
     /// the send waits in the pair's FIFO.
     Paced,
-    /// The argv exceeds the codec's argument cap.
-    TooWide,
     /// The task has every unit out.
     NoUnit,
     /// Every holder is taken (derived never): the send parks on the room.
     Full,
+    /// The gate has no holders (derived never: a node of one cell sends no
+    /// request): refused, since no wake would end a park.
+    NoHolders,
 }
 
 /// One attempt at a send, the gate's whole admission in one synchronous
@@ -1342,11 +1357,14 @@ fn attempt<'u>(
             match staged {
                 Stage::Sent => Attempt::Sent(register_hop(permit, gate, hop, now)),
                 Stage::Paced => Attempt::Paced,
-                Stage::TooWide => Attempt::TooWide,
             }
         }
         FabricAdmission::NoUnit => Attempt::NoUnit,
         FabricAdmission::Full => Attempt::Full,
+        FabricAdmission::NoHolders => {
+            debug_assert!(false, "a node of one cell sends no request");
+            Attempt::NoHolders
+        }
     }
 }
 
@@ -1355,7 +1373,8 @@ fn attempt<'u>(
 /// the head retries on each settled charge of its pair, and a waiter
 /// behind it waits on the FIFO until the head's leaving promotes it, so the
 /// pair grants its oldest waiter alone. A waiting send holds nothing of the
-/// gate. A full gate (derived never) parks on its room.
+/// gate. A full gate (derived never) parks on its room; a gate with no holders
+/// refuses, since nothing would wake that park.
 async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
     units: &'u GateUnits,
@@ -1379,8 +1398,11 @@ async fn send_op<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
         let now = shared.now.get();
         let full = match attempt(&shared.gate, &shared.fabric, units, turn, hop, now, &mut stage) {
             Attempt::Sent(waiter) => return Ok(waiter),
-            Attempt::TooWide => return Err(SendRefused::Reply(too_many_args_reply(proto))),
             Attempt::NoUnit => return Err(SendRefused::NoUnit),
+            Attempt::NoHolders => {
+                let refused = error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED);
+                return Err(SendRefused::Reply(refused));
+            }
             Attempt::Paced => false,
             Attempt::Full => true,
         };
@@ -1496,7 +1518,8 @@ pub(super) async fn send_apply_ns<
 pub(super) enum SendNow<'u> {
     /// Staged on the first attempt; the reply waiter is registered.
     Sent(GateWait<'u, OwnedOutcome>),
-    /// The argv exceeds the codec's argument cap; carries the refusal.
+    /// The refusal the command answers: an argv past the codec's argument
+    /// cap, or a gate with no holders (derived never).
     Refused(OwnedReply),
     /// No fabric credit on the first attempt, or no unit or holder free —
     /// the caller falls back to the async path, which waits for credits.
@@ -1528,7 +1551,9 @@ pub(super) fn try_send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Clon
     let (hop, now) = (apply_hop(argv), shared.now.get());
     match attempt(&shared.gate, &shared.fabric, units, Turn::Fresh(to), hop, now, &mut stage) {
         Attempt::Sent(waiter) => SendNow::Sent(waiter),
-        Attempt::TooWide => SendNow::Refused(too_many_args_reply(proto)),
+        Attempt::NoHolders => {
+            SendNow::Refused(error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED))
+        }
         Attempt::Paced | Attempt::NoUnit | Attempt::Full => SendNow::NoCredit,
     }
 }
@@ -1569,9 +1594,8 @@ pub(super) async fn send_apply<'u, O: PlaneObserver + 'static, F: SegmentFs + Cl
 /// legs go to distinct peers. A refused leg (derived never) is staged as a
 /// general op, the path and wait of any other send; its waiter joins the
 /// fan's all the same. Retrying the leg path is never the fallback: a leg
-/// out of peer order can never stage there. `Err` is the argument cap's
-/// refusal, which a leg's five slices never reach, or `NoUnit`, which the
-/// owner pump's one unit per peer never reaches.
+/// out of peer order can never stage there. `Err` is `NoUnit`, which the
+/// owner pump's one unit per peer never reaches: a leg's op is always built.
 #[allow(clippy::too_many_arguments)] // the send funnel's one context
 pub(super) async fn send_fan_leg<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,
@@ -1614,7 +1638,6 @@ fn db_nibble(db: u16) -> u8 {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, reason = "test-only: a child test reads its role")]
 mod tests {
     use core::pin::pin;
     use core::task::{Context, Poll, Waker};
@@ -1876,14 +1899,15 @@ mod tests {
     /// D3): no destructor of the attempt's frame runs, the permit's among
     /// them. The test runs its own binary on itself, the child making one
     /// attempt at a point op while the fabric is borrowed, so the stage's
-    /// own borrow panics. The child is not captured, since a captured test
-    /// prints no panic text: the parent reads that panic on the child's
-    /// stderr, that panic alone, and the child killed by `SIGABRT`. A
-    /// stage whose unwind passes `attempt` fails the child's test instead,
-    /// which exits 101; one whose unwind reaches a destructor that panics
-    /// also dies by `SIGABRT`, of its second panic, which is why the
-    /// panics are counted.
+    /// own borrow panics. The child's panic hook prints one marker line per
+    /// panic with the panic's file, and the parent reads that one marker,
+    /// at this file (the stage's borrow), and the child killed by
+    /// `SIGABRT`. A stage whose unwind passes `attempt` fails the child's
+    /// test instead, which exits 101; one whose unwind reaches a destructor
+    /// that panics also dies by `SIGABRT`, of its second panic, which is
+    /// why the markers are counted.
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "test-only: the child reads its role")]
     #[cfg(unix)]
     #[cfg_attr(miri, ignore = "the test spawns a process, which Miri does not")]
     fn a_stage_that_unwinds_stops_the_process() {
@@ -1891,13 +1915,15 @@ mod tests {
 
         const CHILD: &str = "INF_STAGE_UNWIND_CHILD";
         const NAME: &str = "plane::ns_ddl::tests::a_stage_that_unwinds_stops_the_process";
-        /// What a `RefCell` prints of a borrow refused: the stage's panic.
-        const BORROWED: &str = "already borrowed";
-        /// What the default hook prints once a panic, before its message.
-        const PANIC_LINE: &str = "panicked at";
+        /// The child's hook prints it, then the panic's file, once a panic.
+        const MARK: &str = "INF-STAGE-UNWIND-PANIC at";
         /// `SIGABRT`'s number on every supported host.
         const SIGABRT: i32 = 6;
         if std::env::var(CHILD).is_ok() {
+            std::panic::set_hook(Box::new(|info| {
+                let file = info.location().map_or("<no location>", |at| at.file());
+                eprintln!("{MARK} {file}: {info}");
+            }));
             let gate = gate();
             let units = gate.borrow().units(1).expect("a task's unit");
             let (fabric, _reserve, _peer) = two_cells();
@@ -1913,11 +1939,15 @@ mod tests {
             .output()
             .expect("the child test runs");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(BORROWED), "the child's stage did not panic: {stderr}");
+        let panics: Vec<&str> = stderr.lines().filter_map(|line| line.strip_prefix(MARK)).collect();
         assert_eq!(
-            stderr.matches(PANIC_LINE).count(),
+            panics.len(),
             1,
             "the child panicked again after its stage, in a destructor its unwind ran: {stderr}"
+        );
+        assert!(
+            panics[0].trim_start().starts_with(file!()),
+            "the child's one panic is not its stage's borrow in this file: {stderr}"
         );
         assert_eq!(
             output.status.signal(),

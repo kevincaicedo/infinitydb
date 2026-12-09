@@ -756,7 +756,8 @@ impl CellHolds {
             EntryState::Live => {
                 self.live.unlink(&mut self.entries, at);
                 let key = entry(&self.entries, at).key;
-                self.listed.remove(key.listing_key());
+                let listed = self.listed.remove(key.listing_key());
+                debug_assert_eq!(listed, Some(at), "a Live entry is listed under its key");
                 self.vacate(at);
             }
             EntryState::Held => {
@@ -837,7 +838,8 @@ impl CellHolds {
             it.fresh_ms = if it.capturer_holds > 0 { it.capturer_pull_ms } else { now };
             it.key
         };
-        self.listed.remove(key.listing_key());
+        let listed = self.listed.remove(key.listing_key());
+        debug_assert_eq!(listed, Some(mark.entry), "a Live entry is listed under its key");
         self.held.insert_ordered(&mut self.entries, mark.entry);
         self.retained_charge_bytes += charge;
         self.retained_high_water_bytes =

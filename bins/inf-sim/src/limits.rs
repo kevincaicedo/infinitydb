@@ -3,21 +3,21 @@
 use inf_foundation::bounded::{Cap, CapFill};
 
 /// Escaped bytes of one printed violation text, counted after control
-/// characters are escaped. Owner: the driver's one line writer
+/// characters are escaped (ADR-0195 A1.1). Owner: the driver's one line writer
 /// (`driver::write_text`), which every single-run violation line, every
 /// sweep results and stderr line and the panic hook's line go through.
 /// Crossing: the escaped text is cut between two characters and outside an
 /// escape, and ends ` … (<b> bytes not printed)`, `<b>` in escaped bytes.
 pub const VIOLATION_TEXT_BYTES_MAX: usize = 2_048;
 
-/// Violation entries a single run prints in raise order. Owner: the
+/// Violation entries a single run prints in raise order (ADR-0195 A1.1). Owner: the
 /// single-seed driver, through `Violations::printed_lines`. Crossing: a
 /// later entry is printed only as the first of its check, and one line
 /// counts the rest by check. The run's list keeps every entry.
 pub const VIOLATIONS_PRINTED_FIRST: usize = 5;
 
 /// Bytes of one report's readings, the values beyond its hashes and its
-/// verdict that a twin compares. Owner: the twin, whose const assertion
+/// verdict that a twin compares (ADR-0195 A1.2). Owner: the twin, whose const assertion
 /// holds every report's readings type to it, so a sweep holds one run, two
 /// hashes, a verdict and these bytes at a time. Crossing: none — a larger
 /// readings type does not build.
@@ -53,3 +53,24 @@ pub const PRESSURE_WAIT_NODES: Cap =
 /// Owner: `coldstorm::run`, whose rounds keep at most this many in
 /// flight. Crossing: as [`STEEL_GETS`].
 pub const COLDSTORM_GETS: Cap = Cap::entries::<256>("coldstorm-gets", CapFill::Serving);
+
+/// Slots a walk page asks for, its `SCAN … COUNT`. A page may hold more:
+/// the index ends a page only after a whole home group, so a page holds up
+/// to `SCAN_PAGE_SLOTS` − 1 slots and the slots one home group's walk emits.
+/// Owner: the tiered scenario's `SCAN` walk. Crossing: the walk's entry
+/// asserts that [`SCAN_ORACLE_READS_MIN`] is at least twice the cold-read
+/// rounds of a page of this many slots at the namespace's QD cap, and fails
+/// the run if not.
+pub const SCAN_PAGE_SLOTS: u64 = 512;
+
+/// Tier reads a page's cell's device must take after the cell holds the
+/// whole command before the batching oracle judges the page (ADR-0208 D2).
+/// A batched page enqueues a QD cap of intents a round, and a round reaches
+/// the device at one driver entry, so a page whose every round merges into
+/// one read puts as many reads as rounds there, one an entry. The floor is
+/// twice the 8 rounds of a page of [`SCAN_PAGE_SLOTS`] at a QD of 64: the
+/// second half is the overshoot's, so such a page reaches it only at 16
+/// rounds, 961 slots. Owner: the tiered scenario's `SCAN` walk. Crossing:
+/// a page under it is not judged; at it or above, a page no other reader
+/// met at the device is.
+pub const SCAN_ORACLE_READS_MIN: u64 = 16;

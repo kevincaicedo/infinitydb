@@ -367,20 +367,25 @@ struct Folded<'a, L, G> {
     fold: &'a mut G,
 }
 
-impl<G: FnMut(OwnedOutcome)> LegWindow for Folded<'_, Legs<'_>, G> {
-    type Stop = Infallible;
+/// A fan's legs as a [`Folded`] window reads them: the oldest leg's
+/// outcome, awaited, `None` when no leg is out.
+trait OldestLeg {
+    async fn oldest(&mut self) -> Option<OwnedOutcome>;
+}
 
-    async fn settle_oldest<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
-        &mut self,
-        _shared: &Shared<O, F>,
-    ) -> Result<bool, Infallible> {
-        let Some(outcome) = self.legs.oldest().await else { return Ok(false) };
-        (self.fold)(outcome);
-        Ok(true)
+impl OldestLeg for Legs<'_> {
+    async fn oldest(&mut self) -> Option<OwnedOutcome> {
+        Legs::oldest(self).await
     }
 }
 
-impl<G: FnMut(OwnedOutcome)> LegWindow for Folded<'_, FanLegs<'_, '_>, G> {
+impl OldestLeg for FanLegs<'_, '_> {
+    async fn oldest(&mut self) -> Option<OwnedOutcome> {
+        FanLegs::oldest(self).await
+    }
+}
+
+impl<L: OldestLeg, G: FnMut(OwnedOutcome)> LegWindow for Folded<'_, L, G> {
     type Stop = Infallible;
 
     async fn settle_oldest<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(

@@ -25,6 +25,7 @@ const NANOS_PER_MS: u64 = 1_000_000;
 /// another set's owner, or one whose position was taken, is `Stale`. Not
 /// `Clone`: a position has one holder, and [`TimerSet::close`] takes it.
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "a dropped owner holds its position for the set's life: close it"]
 pub struct TimerOwner {
     id: SlotId<u64>,
 }
@@ -63,6 +64,7 @@ impl TimerArm {
 /// by [`TimerSet::begin`], never cloned, so a callback holds the notice of
 /// the arm it answers and nothing else.
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "a notice never consumed leaves its owner Delivering, and it never fires again"]
 pub struct TimerNotice {
     arm: TimerArm,
     route: u64,
@@ -84,8 +86,12 @@ impl TimerNotice {
 
 /// A next deadline for the arm a notice delivered, checked when it was
 /// made: its range and its sequence. It borrows the notice it answers and
-/// is not `Clone`, so a callback can neither keep one past its delivery nor
-/// return one from another delivery:
+/// is not `Clone`, so a callback can neither keep one past its delivery
+/// nor, holding the one notice the loop hands it, return one from another
+/// delivery. At this API two notices can be live at once (`begin` twice)
+/// and the borrow unifies their lifetimes: there [`TimerSet::consume`]'s
+/// owner and sequence compare refuses another notice's successor, as
+/// `Stale`. A successor kept past its notice does not compile:
 ///
 /// ```compile_fail,E0597
 /// use inf_foundation::CellId;
@@ -141,6 +147,7 @@ pub enum TimerOutcome<'n> {
 
 /// The answer to [`TimerSet::reserve`].
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "a dropped `Owner` holds its position for the set's life, and nothing can close it"]
 pub enum Reserved {
     /// A position, Idle, at a generation no earlier owner held.
     Owner(TimerOwner),
@@ -166,6 +173,7 @@ pub enum ArmError {
 
 /// The answer to [`TimerSet::cancel`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "`InCallback` and `Stale` cancelled nothing: the arm may still fire"]
 pub enum Cancelled {
     /// The arm's entry is removed; the owner is Idle.
     Removed,
@@ -179,6 +187,7 @@ pub enum Cancelled {
 
 /// The answer to [`TimerSet::close`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "`Draining` frees the position at its notice's consume; `Stale` closed nothing"]
 pub enum Closed {
     /// The position is free; any arm was removed first.
     Released,
@@ -201,6 +210,7 @@ pub enum OwnerPhase {
 
 /// The answer to [`TimerSet::consume`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "an ignored `Stale` hides an owner left Delivering, which never fires again"]
 pub enum Consumed {
     /// The callback completed; the owner is Idle.
     Idle,
@@ -265,7 +275,9 @@ const _: () = assert!(size_of::<Option<SlotId<u64>>>() == 16, "a position's hand
 ///
 /// Nothing allocates once built: the heap and the handle array are fixed
 /// at the slab's cap and built with it, by steps of one allocation of at
-/// most 64 KiB.
+/// most 64 KiB. A set's drop frees the two arrays whole, unstepped and on
+/// no census row (`FixedArray`'s bound), beside its slab: a host drops its
+/// set when its cell stops, never while it serves.
 ///
 /// Delivery is one owner at a time: [`begin`](Self::begin) takes the due
 /// minimum and makes its notice, the callback runs, and
@@ -280,16 +292,19 @@ pub struct TimerSet {
 
 impl TimerSet {
     /// A set of `owners` positions on `census`, built whole before its
-    /// loop serves: the heap and the handle array, then the slab, one
-    /// allocation of at most 64 KiB per step. A refused step returns its
-    /// `CapError` with nothing served: the arrays drop whole and the slab's
-    /// prefix retires by steps. A shape no allocation holds is `Layout`,
-    /// refused before the census registers the row.
+    /// loop serves. Every layout is checked and the slab's census row
+    /// registered before anything is allocated: a shape no allocation holds
+    /// is `Layout`, refused before the census registers the row, and a
+    /// census refusal allocates nothing. Then the heap and the handle array,
+    /// then the slab, one allocation of at most 64 KiB per step. A refused
+    /// step returns its `CapError` with nothing served: the arrays drop
+    /// whole and the slab's prefix retires by steps.
     pub fn build(owners: Cap, census: &Rc<CapCensus>) -> Result<TimerSet, CapError> {
-        let positions = owners.entries_max();
-        let heap = build_array(FixedArray::builder(positions, VACANT_ENTRY)?)?;
-        let handles = build_array(FixedArray::builder(positions, None)?)?;
+        let heap = FixedArray::builder(owners, VACANT_ENTRY)?;
+        let handles = FixedArray::builder(owners, None)?;
         let mut builder = CappedSlab::<OwnerSlot, u64, Retire>::builder(owners, census)?;
+        let heap = build_array(heap)?;
+        let handles = build_array(handles)?;
         // One chunk or directory allocated a step: at most the slab's chunks and directories
         // steps.
         let slots = loop {
@@ -345,7 +360,7 @@ impl TimerSet {
         slot.sequence = sequence;
         slot.phase = SlotPhase::Armed { heap_index: UNPLACED };
         if let Some(heap_index) = prior {
-            self.remove_entry(heap_index);
+            self.remove_entry(heap_index, owner.id.index());
         }
         self.push_entry(ArmEntry { deadline_ms, position: owner.id.index() });
         Ok(TimerArm { owner: owner.id, sequence })
@@ -368,7 +383,7 @@ impl TimerSet {
                 slot.phase = SlotPhase::Idle;
                 // Canary: the cancel leaves its entry in the heap.
                 #[cfg(not(inf_canary_timer_lazy_cancel))]
-                self.remove_entry(heap_index);
+                self.remove_entry(heap_index, arm.owner.index());
                 #[cfg(inf_canary_timer_lazy_cancel)]
                 let _ = heap_index;
                 Cancelled::Removed
@@ -406,7 +421,7 @@ impl TimerSet {
             SlotPhase::Armed { heap_index } => {
                 // Canary: the close takes the position and leaves its entry.
                 #[cfg(not(inf_canary_timer_close_keeps_entry))]
-                self.remove_entry(heap_index);
+                self.remove_entry(heap_index, owner.id.index());
                 #[cfg(inf_canary_timer_close_keeps_entry)]
                 let _ = heap_index;
                 self.release(owner.id);
@@ -448,6 +463,7 @@ impl TimerSet {
     /// Begins the delivery of the due minimum at `now`: its entry popped,
     /// one sift, and its owner Delivering, its position kept until the
     /// notice is consumed. `None` when nothing is due.
+    #[must_use = "a begun notice never consumed leaves its owner Delivering"]
     pub fn begin(&mut self, now: Nanos) -> Option<TimerNotice> {
         let entry = self.heap.peek().filter(|entry| due_at(entry.deadline_ms, now))?;
         let Self { slots, heap, handles, .. } = self;
@@ -551,13 +567,15 @@ impl TimerSet {
         self.armed_max = self.armed_max.max(self.heap.len());
     }
 
-    /// Removes the entry at `heap_index`, one sift.
-    fn remove_entry(&mut self, heap_index: u32) {
+    /// Removes the entry at `heap_index`, one sift: the entry of the Armed
+    /// owner at `position`, whose slot names that index.
+    fn remove_entry(&mut self, heap_index: u32, position: u32) {
         let Self { slots, heap, handles, .. } = self;
         let removed = heap.remove(heap_index, |moved, index| {
             place(slots, handles, moved.position, index);
         });
-        debug_assert!(removed.is_some(), "an Armed owner's index names its entry");
+        let removed = removed.map(|entry| entry.position);
+        debug_assert_eq!(removed, Some(position), "an Armed owner's index names its own entry");
     }
 
     /// Takes the occupant of `id` and clears its handle, in one step.
@@ -874,6 +892,61 @@ mod set_tests {
         assert!(set.begin(ms(1_000)).is_none());
         let notice = set.begin(ms(1_001)).expect("the successor is delivered");
         assert_eq!(notice.arm(), arm);
+    }
+
+    /// D2's Stale row for an earlier delivery's notice: kept past its
+    /// consume, while the same owner's next delivery runs, it answers
+    /// `Stale` and changes nothing, and the current notice consumes. Red
+    /// where consume skips its sequence compare: the old notice settles the
+    /// running delivery.
+    #[test]
+    fn an_earlier_deliverys_notice_is_stale_during_the_next() {
+        let mut set = set(ONE);
+        let owner = owner(&mut set, 1);
+        set.arm(&owner, ms(1), ms(0)).expect("armed");
+        let first = set.begin(ms(1)).expect("due");
+        let next = set.successor(&first, ms(2), ms(1)).expect("a successor");
+        let Consumed::Armed(arm) = set.consume(&first, TimerOutcome::Successor(next)) else {
+            panic!("the successor arms");
+        };
+        let second = set.begin(ms(2)).expect("the successor is due");
+        assert_eq!(second.arm(), arm, "engagement: the owner's second delivery");
+        assert_eq!(set.consume(&first, TimerOutcome::Complete), Consumed::Stale);
+        assert_eq!(set.phase(&owner), OwnerPhase::Delivering, "the second delivery still runs");
+        assert_eq!(set.consume(&second, TimerOutcome::Complete), Consumed::Idle);
+    }
+
+    /// D2's Stale rows for a successor made from another notice: with two
+    /// notices live, one owner's notice consumed with the other's
+    /// successor, and an owner's notice consumed with the successor of its
+    /// own earlier notice, each answer `Stale` and change nothing: the
+    /// owners stay Delivering, nothing is armed, and each notice then
+    /// consumes. Red where consume skips its owner or sequence compare.
+    #[test]
+    fn a_successor_of_another_notice_is_stale() {
+        let mut set = set(FOUR);
+        let (left, right) = (owner(&mut set, 1), owner(&mut set, 2));
+        set.arm(&left, ms(1), ms(0)).expect("armed");
+        let earlier = set.begin(ms(1)).expect("due");
+        let stale_next = set.successor(&earlier, ms(9), ms(1)).expect("a successor");
+        assert_eq!(set.consume(&earlier, TimerOutcome::Complete), Consumed::Idle);
+        set.arm(&left, ms(2), ms(1)).expect("armed again");
+        set.arm(&right, ms(2), ms(1)).expect("armed");
+        let (first, second) = (set.begin(ms(2)).expect("due"), set.begin(ms(2)).expect("due"));
+        let (left_notice, right_notice) =
+            if first.route() == 1 { (first, second) } else { (second, first) };
+        assert_eq!(right_notice.route(), 2, "engagement: both owners deliver at once");
+        assert_eq!(stale_next.arm.sequence, left_notice.arm().sequence(), "the same sequence");
+        let foreign = set.successor(&right_notice, ms(9), ms(2)).expect("a successor");
+        let foreign = set.consume(&left_notice, TimerOutcome::Successor(foreign));
+        assert_eq!(foreign, Consumed::Stale, "another owner's successor");
+        let own_earlier = set.consume(&left_notice, TimerOutcome::Successor(stale_next));
+        assert_eq!(own_earlier, Consumed::Stale, "the owner's earlier notice's successor");
+        assert_eq!(set.armed(), 0, "a Stale consume arms nothing");
+        assert_eq!(set.phase(&left), OwnerPhase::Delivering);
+        assert_eq!(set.phase(&right), OwnerPhase::Delivering);
+        assert_eq!(set.consume(&left_notice, TimerOutcome::Complete), Consumed::Idle);
+        assert_eq!(set.consume(&right_notice, TimerOutcome::Complete), Consumed::Idle);
     }
 
     /// Ties deliver by position, one notice at a time.

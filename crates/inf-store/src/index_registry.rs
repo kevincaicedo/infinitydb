@@ -186,7 +186,7 @@ pub enum SidecarRebuildReason {
     AfterFinal,
     /// The FINAL total disagreed with what loaded.
     TotalMismatch,
-    /// The cell-local veto rose during the `CatchUp` tail (ADR-0076
+    /// The cell-local veto rose during the `CatchUp` tail (ADR-0139
     /// D5/D7): the loaded tree stopped tracking the tail at the trip,
     /// so it commits as a rebuild, never as converged + `Ready`
     /// (ADR-0078 A1; review F-L07-04).
@@ -601,7 +601,7 @@ impl IndexRegistry {
     /// Rebuild (S05/S10 consume; the surface is ADR-0075 D3's): `Ready →
     /// Backfilling` with the fresh generation from the catalog allocator.
     /// The keyspace resets the owning store's attach tree in the same
-    /// transition (ADR-0076 D1 — custody lives with the store).
+    /// transition (ADR-0139 D1 — custody lives with the store).
     ///
     /// # Errors
     /// `Unknown` / `InvalidTransition` (only `Ready` rebuilds).
@@ -704,6 +704,17 @@ impl IndexRegistry {
 
     pub fn iter(&self) -> impl Iterator<Item = &IndexSpec> {
         self.entries.iter().map(|e| &e.spec)
+    }
+
+    /// Every declaration with this cell's machine state, in the registry's
+    /// order: a position in it is the one [`spec_at`](Self::spec_at) reads.
+    pub(crate) fn iter_with_cell_state(&self) -> impl Iterator<Item = (&IndexSpec, IndexState)> {
+        self.entries.iter().map(|e| (&e.spec, e.cell_state))
+    }
+
+    /// The declaration at `position` in the registry's order.
+    pub(crate) fn spec_at(&self, position: usize) -> Option<&IndexSpec> {
+        self.entries.get(position).map(|e| &e.spec)
     }
 
     pub fn len(&self) -> usize {
@@ -942,7 +953,7 @@ mod tests {
 
     /// Rebuild bumps the generation and regresses the states: a cursor
     /// bound to the old generation fails typed. (Tree contents live in
-    /// the owning store's attach block since ADR-0076 D1 — the reset leg
+    /// the owning store's attach block since ADR-0139 D1 — the reset leg
     /// is covered by the keyspace rebuild test.)
     #[test]
     fn rebuild_bumps_generation_and_state() {
@@ -979,7 +990,7 @@ mod tests {
     }
 
     // The L5 memory-fold reconciliation moved with tree custody
-    // (ADR-0076 D1): per-store attach folds are covered beside the
+    // (ADR-0139 D1): per-store attach folds are covered beside the
     // maintenance hook and the keyspace accounting tests.
 
     /// The fence gauntlet splits accepted and rejected programs (the

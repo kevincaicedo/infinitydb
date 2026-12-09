@@ -179,6 +179,7 @@ impl<T, X> CappedDeque<T, X> {
     }
 
     /// The front entry returns to its owner; capacity is restored.
+    #[must_use = "the popped entry returns to its owner"]
     #[inline]
     pub fn pop_front(&mut self) -> Option<T> {
         self.backing.pop_front()
@@ -188,6 +189,7 @@ impl<T, X> CappedDeque<T, X> {
     /// holder takes back an entry it published for work that then did not
     /// go ahead (a placeholder, ADR-0177 D6), leaving the deque as it was
     /// before that publish.
+    #[must_use = "the popped entry returns to its owner"]
     #[inline]
     pub fn pop_back(&mut self) -> Option<T> {
         self.backing.pop_back()

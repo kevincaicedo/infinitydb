@@ -38,6 +38,9 @@ use support::*;
 
 #[cfg(unix)]
 mod reclaim;
+#[cfg(unix)]
+#[path = "reclaim/tier.rs"]
+mod tier_custody;
 
 const NS: NsId = NsId(47);
 const FILE_CAPACITY: u64 = 48 << 10;
@@ -877,11 +880,7 @@ fn endurance_slice_disk_oscillates_and_reclaims() {
     let mut ckpt_id = 0u64;
     let mut peak = 0u64;
     let mut unlinked_paths: Vec<std::path::PathBuf> = Vec::new();
-    // The plane's custody of the sealed files' handles, its cold-read file
-    // table: parked here as the flush hands them out, each dropped before
-    // its file is unlinked, so a retired file's blocks return at the
-    // unlink, not when the pipeline drops.
-    let mut parked = Vec::new();
+    let mut parked = tier_custody::Parked::default();
     // Exact encoded lengths per key (values are fixed-size, so the
     // length is stable after the first insert — the cold-overwrite
     // death must carry the exact length, ADR-0058).
@@ -965,13 +964,7 @@ fn endurance_slice_disk_oscillates_and_reclaims() {
         table.end_ckpt_walk();
         table.retire_scan(ckpt_id, &flush);
         let _section = table.tier_manifest(NS.0, &flush);
-        parked.extend(flush.take_sealed_handles());
-        for id in table.commit_retirement() {
-            let meta = flush.detach_sealed(id).expect("retired files are sealed");
-            parked.retain(|(parked_id, _)| *parked_id != id);
-            unlink_tier_file(&StdSegmentFs, &meta).expect("unlink");
-            unlinked_paths.push(meta.path);
-        }
+        unlinked_paths.extend(parked.retire(&StdSegmentFs, &mut table, &mut flush));
         maintain(&mut table, &mut flush);
 
         let used = dir_bytes(&root);
@@ -1002,8 +995,5 @@ fn endurance_slice_disk_oscillates_and_reclaims() {
     assert!(used_end < peak, "final usage sits below the peak (disk oscillates)");
     // Space returns, not merely accounting: what this process still holds
     // under the root is the flush's tier files, and nothing unlinked.
-    let mut residual: Vec<std::path::PathBuf> =
-        flush.sealed().iter().map(|meta| meta.path.clone()).collect();
-    residual.extend(flush.active().map(|(_, _, _, _, path)| path.to_path_buf()));
-    reclaim::assert_reclaimed(&root, &residual);
+    reclaim::assert_reclaimed(&root, &tier_custody::residual(&flush));
 }

@@ -7,18 +7,26 @@ the read runs: earlier in the same function, or by a call it makes earlier.
 Input, on stdin: bash's own text of each function (`declare -f`, which prints
 nested functions and drops comments), each preceded by a \\036 byte and its
 name on a line of its own. The text is split into words and operators as bash
-splits it. Single-quoted text and heredoc bodies are fixture bytes, never a
-read or a creation, and a word inside quotes is never a call.
+splits it. Single-quoted text and a quoted heredoc's body (`<<'H'`, `<<\\H`)
+are fixture bytes, never a read or a creation, and a word inside quotes is
+never a call. `$work` is read as written, `${work}` or the guard `${work:?…}`
+(its value is `$work` whenever the run goes on). Three forms it does not read
+are refused, each red: an unquoted heredoc body that names `$work` or runs a
+command (`$( )` or a backquote), a backquote anywhere, and any other
+`${work<op>…}`.
 
 A `$work/<name>` is created where it is:
   - the target of `>`, `>>`, `>|`, `&>` or `<>`;
   - an argument of mkdir, touch, mktemp or `git init`;
   - the last argument of cp, mv, ln, tree_copy, fx_copy or source_copy;
   - the whole value of a variable assignment that stands alone or follows
-    local, export, declare, readonly or typeset (`root="$work/x"`): the path is
-    then created through the variable.
-Anywhere else it is read; an assignment that prefixes a command hands that
-command a path, so it reads.
+    local, declare, readonly or typeset without `-x` (`root="$work/x"`). This
+    is the lint's known limit: the assignment is taken on trust as a promise
+    that the path is made through the variable, and a read through the
+    variable (`"$root/x"`) is not seen; the driver group plants it green.
+Anywhere else it is read: an assignment that prefixes a command hands that
+command a path, and an exported one (`export`, `declare -x`) hands it to every
+command after it. An `rm` neither creates nor reads: it makes no case pass.
 
 A call creates and reads, at its own place, what the function it calls does:
 a name that function writes whole, and a name one of its positional arguments
@@ -32,7 +40,8 @@ Order: a group's own lines run in order and a nested function runs at its first
 call, so a read that precedes every creation of its name is red. Within one
 call of a nested function the lint does not order. A function no call reaches
 is checked against every creation of its block. Every read the lint cannot
-follow to a name is red, as is a text it cannot split.
+follow to a name is red, as is a text it cannot split, past the known limit
+above.
 """
 
 import re
@@ -48,12 +57,18 @@ SEPARATORS = ("&&", "||", ";;", ";&", "|&", "|", "&", ";", "\n", "(", ")")
 KEEP_COMMAND = ("then", "do", "else", "elif", "if", "while", "until", "!", "{", "time")
 LEADING = KEEP_COMMAND + ("}", "fi", "done", "esac")
 DECLARE = ("local", "export", "declare", "readonly", "typeset")
-REF = re.compile(r"\$\{?work\}?\"?/([A-Za-z0-9._-]*)")
+# `$work`, `${work}`, or the guard `${work:?…}`, whose value is `$work` when the run goes on.
+WORK = r"\$(?:work|\{work(?::?\?[^}]*)?\})"
+REF = re.compile(WORK + r"\"?/([A-Za-z0-9._-]*)")
 VARIABLE = re.compile(r"\$\{?([1-9]|[A-Za-z_][A-Za-z0-9_]*)\}?([A-Za-z0-9._-]*)")
 PLAIN = re.compile(r"[A-Za-z0-9._-]+")
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\+?=")
 INF = float("inf")
+# What an unquoted heredoc body expands that the lint would have to read.
+LIVE_BODY = re.compile(r"\$\{?work\b|\$\(|`")
+# A declare option word that exports (`-x`, `-rx`).
+EXPORTS = re.compile(r"-[A-Za-z]*x[A-Za-z]*")
 
 
 class Token:
@@ -75,6 +90,7 @@ class Lexer:
     def __init__(self, text):
         self.text, self.at, self.line = text, 0, 1
         self.tokens, self.error, self.word, self.heredocs = [], None, None, []
+        self.refused = []  # (line, form): a text the lint does not read, red
         # A context: [mode "c" (code) or "d" (double quotes), open parentheses,
         # open case statements, the word a `$(` interrupted, command position].
         self.contexts = [["c", 0, 0, None, True]]
@@ -82,6 +98,9 @@ class Lexer:
 
     def level(self):
         return sum(1 for c in self.contexts if c[0] == "c") - 1
+
+    def refuse(self, form):
+        self.refused.append((self.line, form))
 
     def begin_word(self):
         if self.word is None:
@@ -134,6 +153,10 @@ class Lexer:
             self.error = "an open " + ("backquote" if close == "`" else "${")
             return
         part = self.text[self.at:end + 1]
+        if close == "`":
+            self.refuse("a backquote, which the lint does not lex (write `$( )`)")
+        elif re.match(r"\$\{work(?![A-Za-z0-9_}]|:?\?)", part):
+            self.refuse("a `${work<op>…}` expansion, which the lint does not read")
         self.add(part, None, part if live else "\x00")
         self.line += part.count("\n")
         self.at = end + 1
@@ -173,7 +196,8 @@ class Lexer:
         self.line += 1
         self.at += 1
         text = self.text
-        for delimiter, tabs in self.heredocs:
+        for delimiter, tabs, expands in self.heredocs:
+            seen = False
             while True:
                 if self.at >= len(text):
                     self.error = "a heredoc with no " + delimiter + " line"
@@ -181,9 +205,15 @@ class Lexer:
                 end = text.find("\n", self.at)
                 end = len(text) if end < 0 else end
                 body = text[self.at:end]
-                self.at, self.line = end + 1, self.line + 1
                 if (body.lstrip("\t") if tabs else body) == delimiter:
+                    self.at, self.line = end + 1, self.line + 1
                     break
+                if expands and not seen and LIVE_BODY.search(body):
+                    seen = True
+                    self.refuse("an unquoted heredoc body that names `$work` or runs a command,"
+                                " which the lint does not read (quote its delimiter, or build"
+                                " the text before it)")
+                self.at, self.line = end + 1, self.line + 1
         self.heredocs = []
 
     def operator(self):
@@ -210,11 +240,11 @@ class Lexer:
         elif op == "(":
             top[1] += 1
         elif op in HEREDOCS:
-            m = re.match(r"[ \t]*\\?([\x27\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", text[self.at:])
+            m = re.match(r"[ \t]*(\\?)([\x27\"]?)([A-Za-z_][A-Za-z0-9_]*)\2", text[self.at:])
             if not m:
                 self.error = "a heredoc with no delimiter"
                 return
-            self.heredocs.append((m.group(2), op == "<<-"))
+            self.heredocs.append((m.group(3), op == "<<-", not (m.group(1) or m.group(2))))
             self.at += m.end()
         self.tokens.append(Token("o", self.line, self.level(), op, None, "", begin, self.at))
         top[4] = op in SEPARATORS
@@ -315,7 +345,7 @@ class Block:
     def __init__(self, name, body):
         self.name, self.lines = name, body.split("\n")
         lexer = Lexer(body)
-        self.tokens, self.error = lexer.tokens, lexer.error
+        self.tokens, self.error, self.refused = lexer.tokens, lexer.error, lexer.refused
         self.refs, self.calls, self.nested = [], [], set()
         self.holder = [name] * len(self.tokens)
         if self.error is not None:
@@ -364,6 +394,8 @@ class Block:
         args = plain[at + 1:]
         if verb in DECLARE:
             assigns = [w for w in args if ASSIGN.match(tokens[w].raw)]
+            if verb == "export" or any(EXPORTS.fullmatch(tokens[w].raw) for w in args):
+                assigns = []  # an exported value is handed to every command after it: a read
         elif at < len(plain):
             assigns = []  # it hands the command a path: a read
         created = []
@@ -375,13 +407,15 @@ class Block:
         elif verb in ("cp", "mv", "ln", "tree_copy", "fx_copy", "source_copy"):
             created = args[-1:]
         for w, redirect in words:
+            if verb == "rm" and redirect is None:
+                continue  # a removal makes nothing and reads nothing a case judges
             live = tokens[w].live
             for m in REF.finditer(live):
                 if redirect is not None:
                     make = redirect in MAKE_REDIRECTS
                 elif w in assigns:
                     value = live[ASSIGN.match(live).end():]
-                    make = re.fullmatch(r"\"?\$\{?work\}?\"?/[^\s\"]*\"?", value) is not None
+                    make = re.fullmatch(r"\"?" + WORK + r"\"?/[^\s\"]*\"?", value) is not None
                 else:
                     make = w in created
                 self.refs.append((w, "c" if make else "r", m.group(1), live[m.end():]))
@@ -433,6 +467,8 @@ def main():
         if b.error is not None:
             errors.append(b.name + ": the lint cannot split its text (" + b.error + ")")
             continue
+        errors.extend(b.name + ": " + form + ": " + b.lines[line - 1].strip()
+                      for line, form in b.refused)
         runs = {}  # where each nested function first runs: a token of the block's own
         for _ in range(len(b.nested) + 1):
             for w, callee, _args in b.calls:

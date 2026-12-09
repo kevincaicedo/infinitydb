@@ -177,6 +177,10 @@ async fn apply_flat_one<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
                     cell.note_parked();
                     cell.drained.wait(())
                 };
+                // `read` crosses this wait and serves the retry: a
+                // namespace's id is never reused (ADR-0015 D2) and its class
+                // is fixed at its creation, so on resume the reading is
+                // still this namespace's, never a successor's under its id.
                 wait.await;
             }
             NsApplyOutcome::Reply => {

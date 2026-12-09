@@ -370,8 +370,9 @@ DST and fuzzing find.
   `scripts/check-panic-policy.sh` enforces the letter; you enforce the
   spirit. `unwrap()`/`expect()` on an operational `Result` is a review
   reject; an invariant-justified `expect()` is judged as an assertion.
-- **Every release `assert!`/`expect()`/`panic!`/`unreachable!` in cell
-  code is a row of `docs/release-assert-inventory.tsv`** (ADR-0107 D2;
+- **Every release `assert!`/`expect()`/`panic!`/`unreachable!` and every
+  `process::abort()` call in cell code is a row of
+  `docs/release-assert-inventory.tsv`** (ADR-0107 D2;
   `scripts/check-release-asserts.sh`): `I` an invariant on the callee's
   own state; `C` a claim about a caller **with the enforcing check named
   as a symbol the gate resolves** (`path/from/root.rs:Type::method`; a
@@ -456,21 +457,23 @@ measured cost, the unsafe version is wrong. Target: under 2% of lines.
   `deny(unsafe_code)` at its root with `#[allow(unsafe_code)]` on
   exactly the audited `mod` items, or one whole-file inner allow, never
   on a function or block:
-  - the audited leaves: `inf-simd`, `inf-alloc`, `inf-fabric`, and
-    `inf-runtime`'s `affinity`, `cold`, `driver`, `executor`, `hold`,
-    `net`, `kqueue`, `uring` and `signal` modules;
+  - the audited leaves `inf-simd`, `inf-alloc`, `inf-fabric`, and
+    `inf_runtime::{affinity, cold, driver, executor, fence, hold, net,
+    kqueue, uring, signal}` (fence under a canary cfg alone);
   - the module-scoped regions `inf_doc::emit`, `inf_server::log_bytes`,
     `inf_probe::evict` and `inf_sim::{net, steel}`.
 - **What the gate sees.** It refuses a root with no attribute, a `deny`
   root outside the audited leaf set, a listed leaf that went `forbid`,
-  and any allow written exactly `allow(unsafe_code)` that is not
-  module-scoped; in the crates those roots build, a new unsafe block
-  outside an allowed item is a compile error in every profile. It does
-  not read an allow in another spelling (a reasoned
-  `#[allow(unsafe_code, reason = …)]`, `#[expect(unsafe_code)]`, a
+  an allow written exactly `allow(unsafe_code)` that is not
+  module-scoped, and, in a crate the list names by module, an allowed
+  module it omits or a listed one no allow names. Each backticked span in
+  the list is a leaf crate, `crate::path` or `crate::{path, …}`, outside
+  any parenthetical; it refuses any other. In the crates those
+  roots build, a new unsafe block outside an allowed item is a compile
+  error in every profile. It does not read an allow in another spelling
+  (`#[allow(unsafe_code, reason = …)]`, `#[expect(unsafe_code)]`, a
   grouped allow), nor build scripts, fuzz targets, integration tests and
-  benchmarks, which are crate roots of their own and some of which use
-  `unsafe`.
+  benchmarks, crate roots of their own, some of which use `unsafe`.
 - **Every unsafe block** has a concrete `// SAFETY:` argument, Miri or
   Loom coverage where applicable, and a reviewer who read the argument,
   not just the code. Under `crates/*/src` and `bins/*/src` it also has

@@ -32,6 +32,11 @@ mod cold;
 mod driver;
 #[allow(unsafe_code)]
 mod executor;
+// The planted zero-index tax's fence (`inf_canary_zero_index_tax`): `inf-server`
+// keeps its one opt-out module, so the plant's one unsafe call lives here.
+#[allow(unsafe_code)]
+#[cfg(all(inf_canary_zero_index_tax, target_arch = "x86_64"))]
+pub mod fence;
 pub mod gate;
 pub mod heap;
 #[allow(unsafe_code)]

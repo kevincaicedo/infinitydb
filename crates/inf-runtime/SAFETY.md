@@ -105,6 +105,14 @@ alone is read; Linux's alone. `openat` takes a NUL-terminated `&CStr` and
 its variadic mode, and the descriptor it answers is owned once, by the
 `File` returned. Neither keeps a pointer past the call.
 
+## 1f. The planted zero-index tax's fence (`fence.rs`)
+
+Compiled only into the `inf_canary_zero_index_tax` build on x86_64: a
+planted cost for the zero-index guard's bench, never in any other build.
+One `_mm_lfence` call, an unsafe intrinsic whose one precondition is SSE2,
+part of the x86_64 baseline every build of the module targets. It takes no
+operand and touches no memory: it only orders instructions.
+
 ## 2. The waker vtable at a wake bridge (`executor.rs`, ADR-0003 A1)
 
 A standard `Waker` is `Send + Sync`, so the vtable's four functions must be
@@ -213,6 +221,21 @@ Borrows (`-Zmiri-tree-borrows`); the unit test
 runs of its own; and `tests/waker_race.rs` on the pinned schedules above;
 Loom models the lane's protocol on `inf_foundation::wake`'s own types.
 Neither models the kernel, and none of this rests on one.
+
+The pinned races' canary is review-only: no lane runs Miri on a planted
+build, and the canary lane has no Miri row. Its plant adds to the stack's
+`waker_foreign_ops` after a foreign call's swap and push
+(`inf_canary_wake_count_after_push`, the plant the Loom row runs), and the
+race step's own command on the planted build must be red on most seeds:
+
+```sh
+RUSTFLAGS="--cfg inf_canary_wake_count_after_push" \
+MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-preemption-rate=0.002 -Zmiri-many-seeds=0..32" \
+  cargo +nightly miri test -p inf-runtime --test waker_race -- --test-threads=1
+```
+
+A Miri or toolchain change that moves the window out of the pinned seeds'
+reach leaves the step green; this run, by hand, is what shows it.
 
 `waker_ref` builds a borrowed view in `ManuallyDrop`, so the executor's own
 polls take no count; the future pays an owner-lane count only if it clones

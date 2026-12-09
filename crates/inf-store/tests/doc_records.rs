@@ -437,7 +437,11 @@ fn every_free_site_releases_the_payload() {
     // Wheel slice reap.
     set(&mut s, b"wheel", &doc_of_size(1024));
     assert!(s.expire(b"wheel", Some(At(Nanos::from_millis(10))), ExpireCond::Always, now()));
-    let stats = s.expire_tick(Nanos::from_millis(50), ExpiryBudget::default());
+    let stats = s.expire_tick(
+        Nanos::from_millis(50),
+        ExpiryBudget::default(),
+        &mut inf_store::DeathRun::new(),
+    );
     assert_eq!(stats.reaped, 1);
     assert_eq!(s.doc_domain(), inf_store::DocDomain::default(), "wheel releases");
 
@@ -468,7 +472,7 @@ fn every_free_site_releases_the_payload() {
     set(&mut s, b"victim", &doc_of_size(1024));
     let mut evicted = 0;
     for _ in 0..64 {
-        evicted += s.evict_step(5, now()).evicted;
+        evicted += s.evict_step(5, now(), &mut inf_store::DeathRun::new()).evicted;
         if evicted > 0 {
             break;
         }

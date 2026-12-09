@@ -17,10 +17,14 @@
 # The cases live in group functions, `group_<name>() {`, one a gate's
 # section or a part of one, each building every fixture it reads: the driver
 # in scripts/selftest-lib.sh runs every group in a process and a work
-# directory of its own, several at once, and folds their counts (`--group
-# <name>` runs one). A group's body is not indented: its heredocs and
-# multi-line strings are fixture bytes. INF_SELFTEST_CASE_LOG=<an empty
-# directory> writes one record a case (the lib's header says what it holds).
+# directory of its own, at most CARGO_BUILD_JOBS (default 4) at once, and
+# folds their counts. `--group <name>` runs one group, `--list-groups` prints
+# the groups' names and `--lint` runs the fixture lint alone. CARGO_BUILD_JOBS
+# is a positive integer with no leading zero: the self-test exits 2 on cargo's
+# `default` and on a negative count, which cargo accepts for build.jobs. A
+# group's body is not indented: its heredocs and multi-line strings are
+# fixture bytes. INF_SELFTEST_CASE_LOG=<an empty directory> writes one record
+# a case (the lib's header says what it holds).
 # A group the driver runs for more than 20 s is cut, each part building its
 # own fixtures: the longest group is the line's floor. The OK line names the
 # longest group with its seconds on every run, which is where a cut shows.
@@ -376,6 +380,14 @@ expect_output "driver: --group runs one group and prints its count line" "group 
     drv_run "$f" --group two
 expect_red_because "driver: --group refuses a name no definition line holds" "no group 'three'" \
     drv_run "$f" --group three
+# Each form takes its own arguments and no more: a trailing one is refused.
+expect_red_because "driver: --list-groups refuses a trailing argument" "usage: $f" \
+    drv_run "$f" --list-groups two
+expect_red_because "driver: --lint refuses a trailing argument" "usage: $f" drv_run "$f" --lint two
+expect_red_because "driver: --group refuses a trailing argument" "usage: $f" \
+    drv_run "$f" --group two three
+expect_red_because "driver: an empty argument is refused, not read as none" "usage: $f" \
+    drv_run "$f" ''
 f=$(drv_fixture keyword 'group_one() {' 'expect green "one passes" true' '}' \
     'function group_two {' 'expect green "two passes" true' '}')
 expect_red_because "driver: a group defined as \`function group_x {\` is red, named" \
@@ -408,6 +420,8 @@ f=$(drv_fixture failing 'group_one() {' 'expect green "one passes" true' '}' \
     'group_two() {' 'expect green "a planted failing case" false' '}')
 expect_red_because "driver: one failing case is red, naming it" \
     "expected green, got exit 1 — a planted failing case" drv_run "$f"
+expect_red_because "driver: a group with a failing case is named, with its re-run command" \
+    "SELFTEST DRIVER: group two red: 1 failed case(s); re-run: $f --group two\$" drv_run "$f"
 f=$(drv_fixture unbuilt 'fx_build_empty() { mkdir -p "$work/empty/crates"; }' \
     'group_one() {' 'fx_build_empty' 'expect red "one reads its own" test -e "$work/empty/nothing"' '}' \
     'group_two() {' 'expect red "two reads another'"'"'s" test -e "$work/empty/nothing"' '}')
@@ -431,7 +445,10 @@ expect_red_because "driver: a helper making \"\$work/\$name\" makes only what it
 # Every way the lint counts a name as made: each r_ group reads a name its form
 # does not make and is refused, each g_ group reads what its form made and runs
 # green. Quoted text and heredoc bodies make nothing; a read before the making
-# is red; a helper hands a name it was passed on to the helper it calls.
+# is red; a helper hands a name it was passed on to the helper it calls. A form
+# the lint does not read is refused: an unquoted heredoc body naming `$work`, a
+# backquote, a `${work<op>…}` other than the guard `${work:?}`; an exported
+# assignment is a read, and an `rm` reads nothing.
 f=$(drv_fixture forms 'mk_whole() { local name=$1; mkdir -p "$work/$name"; }' \
     'mk_pre() { mkdir -p "$work/p-$1"; }' 'mk_suf() { : >"$work/$1.s"; }' \
     'mk_via() { mk_pre "$1"; }' 'rd_pre() { test -e "$work/p-$1"; }' \
@@ -462,6 +479,12 @@ f=$(drv_fixture forms 'mk_whole() { local name=$1; mkdir -p "$work/$name"; }' \
     'expect red "x" test -e "$work/x"' '}' \
     'group_r_heredoc() {' 'cat >/dev/null <<'"'"'H'"'"'' 'mkdir -p "$work/x"' 'H' \
     'expect red "x" test -e "$work/x"' '}' \
+    'group_r_heredoc_live() {' 'expect red "x" sh <<H' 'cd "$work/x"' 'H' '}' \
+    'group_r_backquote() {' 'x=`ls "$work/x"`' '}' \
+    'group_r_export() {' 'export INF_X="$work/x"' '}' \
+    'group_r_declare_x() {' 'declare -x INF_X="$work/x"' '}' \
+    'group_r_braced_guard() {' 'expect red "x" test -e "${work:?}/x"' '}' \
+    'group_r_braced_op() {' 'mkdir -p "$work/x"' 'expect green "x" test -d "${work%/}/x"' '}' \
     'group_g_whole() {' 'mk_whole x' 'expect green "mk_whole x made x" test -d "$work/x"' '}' \
     'group_g_prefix() {' 'mk_pre x' 'expect green "mk_pre x made p-x" test -d "$work/p-x"' '}' \
     'group_g_suffix() {' 'mk_suf x' 'expect green "mk_suf x made x.s" test -f "$work/x.s"' '}' \
@@ -488,6 +511,16 @@ f=$(drv_fixture forms 'mk_whole() { local name=$1; mkdir -p "$work/$name"; }' \
     'expect green "o1, o2" ls "$work"/o[12]' '}' \
     'group_g_loop() {' \
     'for v in a b; do : >"$work/d-$v"; expect green "d-$v" test -f "$work/d-$v"; done' '}' \
+    'group_g_heredoc_live() {' 'cat >"$work/h" <<H' 'a $SELFTEST_LIB_DIR b' 'H' \
+    'expect green "h" test -f "$work/h"' '}' \
+    'group_g_dollar_paren() {' 'mkdir -p "$work/x"' 'x=$(ls -d "$work/x")' \
+    'expect green "x" test -d "$x"' '}' \
+    'group_g_export() {' 'mkdir -p "$work/x"' 'export INF_X="$work/x"' \
+    'expect green "x" test -d "$INF_X"' '}' \
+    'group_g_declare_x() {' 'mkdir -p "$work/x"' 'declare -x INF_X="$work/x"' \
+    'expect green "x" test -d "$INF_X"' '}' \
+    'group_g_braced() {' 'mkdir -p "${work}/x"' 'expect green "x" test -d "${work:?}/x"' '}' \
+    'group_g_rm() {' 'rm -rf "${work:?}/gone"' 'expect green "a removal reads nothing" true' '}' \
     'group_g_log() {' 'expect green "a case" true' 'expect green "its log" test -f "$work/log"' '}')
 drv_forms_red() { # the lint is red, naming each r_ group once and no g_ group
     local out g n=0
@@ -500,10 +533,10 @@ drv_forms_red() { # the lint is red, naming each r_ group once and no g_ group
             return 1
         }
     done
-    [ "$n" -eq 20 ] && ! grep -q '^SELFTEST LINT: group_g_' <<<"$out" &&
+    [ "$n" -eq 26 ] && ! grep -q '^SELFTEST LINT: group_g_' <<<"$out" &&
         grep -qx "selftest lint: .* calls followed, $n unbuilt fixture(s)" <<<"$out"
 }
-expect green "driver: the lint refuses the unbuilt read of each of 20 forms, naming its group" \
+expect green "driver: the lint refuses the unbuilt read of each of 26 forms, naming its group" \
     drv_forms_red "$f"
 drv_forms_green() { # each g_ group runs green: what the lint counts as made exists
     local g n=0
@@ -515,10 +548,16 @@ drv_forms_green() { # each g_ group runs green: what the lint counts as made exi
             return 1
         }
     done
-    [ "$n" -eq 19 ]
+    [ "$n" -eq 25 ]
 }
-expect green "driver: each of 19 forms the lint counts as making makes what it reads (controls)" \
+expect green "driver: each of 25 forms the lint counts as making makes what it reads (controls)" \
     drv_forms_green "$f"
+# The lint's known limit (its docstring): an assignment is taken as making its
+# path, and a read through the variable is not seen, so this vacuous read is
+# green. A lint that closes the limit turns the case red, and it changes then.
+f=$(drv_fixture limit 'group_one() {' 'local r="$work/empty"' 'expect red "b" test -e "$r/x"' '}')
+expect green "driver: the lint's known limit: an assignment is a promise, a read through it unseen" \
+    drv_run "$f" --lint
 # Two groups at once: each waits until the other has started (so they overlap),
 # then finds its own fixture and not the other's, and its own case log only.
 f=$(drv_fixture overlap \
@@ -2197,8 +2236,11 @@ while IFS="$(printf '\t')" read -r class path rings regs; do
         n=0
         while [ "$n" -lt "$rings" ]; do
             printf '    let _ = UringDriver::new(config);\n'
-            # ADR-0209 D5: an inf-runtime test file checks each ring engaged.
+            # ADR-0209 D5: an inf-runtime test target's file, tests/*.rs or
+            # tests/<name>/main.rs, checks each ring engaged.
             case $path in
+            crates/inf-runtime/tests/*/*/*) ;;
+            crates/inf-runtime/tests/*/main.rs) printf '    uring_env::assert_engaged(&caps);\n' ;;
             crates/inf-runtime/tests/*/*) ;;
             crates/inf-runtime/tests/*.rs) printf '    uring_env::assert_engaged(&caps);\n' ;;
             esac
@@ -2389,6 +2431,13 @@ expect green "node-spawn: a marker on its line or the line above sanctions its h
 expect_output "node-spawn: a marked site is listed with its reason" \
     "allowed: $P:2: a fixture stand-in named for the engine" ns "$NS_ROOT"
 ns_reset
+# awk reads an operand `name=value` as an assignment and never opens it: the
+# markers pass reads each path as `./path`, so this marker is read and listed.
+ns_put 'a=b.rs' \
+    <<<'pub const B: &str = env!("CARGO_BIN_EXE_infinityd"); // node-spawn-allow: an awk operand'
+expect_output "node-spawn: a marker in a file named name=value is read and listed" \
+    "allowed: a=b.rs:1: an awk operand" ns "$NS_ROOT"
+ns_reset
 ns_put bins/infinityd/tests/support/other.rs <"$NS_ROOT/bins/infinityd/tests/support/node.rs"
 expect_red_because "node-spawn: the module's own tokens in another file are red" \
     "other.rs:3: rule 1," ns "$NS_ROOT"
@@ -2514,6 +2563,27 @@ printf 'fn census(config: u32) {\n    let _ = UringDriver::new(config);\n}\n' >"
 expect_red_because "node-spawn: an inf-runtime test ring with no engagement call is red" \
     "ring census: $NSE builds 1 ring(s) and checks 0 engaged; call uring_env::assert_engaged(" \
     ns "$NS_ROOT"
+ns_reset
+# Cargo's other test-target form, tests/<name>/main.rs, is checked the same.
+printf 'fn census(config: u32) {\n    let _ = UringDriver::new(config);\n}\n' |
+    ns_put crates/inf-runtime/tests/multi/main.rs
+expect_red_because "node-spawn: an inf-runtime tests/<name>/main.rs ring with no engagement call is red" \
+    "ring census: crates/inf-runtime/tests/multi/main.rs builds 1 ring(s) and checks 0 engaged" \
+    ns "$NS_ROOT"
+ns_reset
+# A support module of that target (tests/<name>/<file>.rs, not main.rs) is no
+# test target: its ring, counted by its census row, needs no engagement call.
+# It runs a copy of the gate whose table holds the module's row.
+NSH=crates/inf-runtime/tests/multi/helper.rs
+fx_scripts_copy ns-gate-helper
+awk -v row="$NSH|test|1|0" '{ print } $0 == "tests/crash-matrix/tests/fsyncgate.rs|test|1|0" { print row }' \
+    "$SCRIPT_DIR/check-node-spawn.sh" >"$work/ns-gate-helper/check-node-spawn.sh"
+grep -qx "$NSH|test|1|0" "$work/ns-gate-helper/check-node-spawn.sh" ||
+    { echo "selftest: the node-spawn gate copy holds no row for $NSH" >&2; exit 2; }
+printf 'mod helper;\n' | ns_put crates/inf-runtime/tests/multi/main.rs
+printf 'pub fn census(config: u32) {\n    let _ = UringDriver::new(config);\n}\n' | ns_put "$NSH"
+expect green "node-spawn: a ring in a tests/<name>/ support module needs no engagement call" \
+    env INF_CHECK_ROOT="$NS_ROOT" bash "$work/ns-gate-helper/check-node-spawn.sh"
 ns_reset
 printf 'fn census(config: u32) {\n    let _ = UringDriver::new(config);\n    // uring_env::assert_engaged(&caps);\n}\n' \
     >"$NS_ROOT/$NSE"
@@ -2737,6 +2807,38 @@ pub struct CharBrace {
 EOF
 nf_case "rule 5: a '\"' char literal opens no string" 1 "rule 5, a field of OddQuote" <<'EOF'
 pub struct OddQuote(Wrap<{ b'"' }>, pub u8, Wrap<{ "x".len() as u8 }>);
+EOF
+# An array length is read opaque from its `;` to its `]`: a shift or a compare there is no
+# generics. Unread, Shl's << left the header open (a scope error), and Shr's >> closed it early
+# with the later compare rebalancing the count (green, its field unread).
+nf_case "rule 5: an array length's << opens no generics" 2 "rule 5, a field of Shl" <<'EOF'
+pub struct Shl<T = [u8; 1 << 2]> {
+    pub planted: T,
+}
+EOF
+nf_case "rule 5: an array length's >> closes no generics" 2 "rule 5, a field of Shr" <<'EOF'
+pub struct Shr<T = [u8; 8 >> 1]> {
+    pub planted: T,
+}
+const LESS: bool = 1 < 2 && 3 < 4;
+EOF
+nf_case "rule 5: an array length's own brackets are counted to its ]" 2 \
+    "rule 5, a field of Indexed" <<'EOF'
+pub struct Indexed<T = [[u8; SIZES[0] << 1]; 2]> {
+    pub planted: T,
+}
+EOF
+nf_case "rule 5: a const block nested in a const block is read whole" 2 \
+    "rule 5, a field of NestedCmp" <<'EOF'
+pub struct NestedCmp<const B: bool = { { 2 } > 1 }> {
+    pub planted: u8,
+}
+EOF
+nf_case "rule 5: struct or impl inside a longer name in a header is no item" 2 \
+    "rule 5, a field of Bound" <<'EOF'
+pub struct Bound<T: structured::Item + implied::Item> {
+    pub planted: T,
+}
 EOF
 cat >>"$NS_ROOT/$NSM" <<'EOF'
 macro_rules! make {
@@ -3287,12 +3389,91 @@ EOF
 root=$(printf '%s' "$body" | manifest ship-test-support-dev)
 expect green "shipping: test-support declared, and requested on a dev edge only" env INF_CHECK_ROOT="$root" $SHIP
 
+IFS= read -r -d '' body <<'EOF' || true
+[package]
+name = "fake"
+
+[dependencies]
+inf-server = { workspace = true, features = ["bench-fixture"] }
+EOF
+root=$(printf '%s' "$body" | manifest ship-bench-fixture)
+expect red "shipping: a normal edge requests inf-server's bench-fixture" env INF_CHECK_ROOT="$root" $SHIP
+
+IFS= read -r -d '' body <<'EOF' || true
+[package]
+name = "fake"
+
+[features]
+default = ["bench"]
+bench = ["inf-server/bench-fixture"]
+
+[dependencies]
+inf-server = { workspace = true }
+EOF
+root=$(printf '%s' "$body" | manifest ship-bench-fixture-default)
+expect red "shipping: a default reaches a bench-fixture forwarder" env INF_CHECK_ROOT="$root" $SHIP
+root=$(printf '%s' "${body/default = /no-default = }" | manifest ship-bench-fixture-forwarder)
+expect green "shipping: bench-fixture forwarded by a non-default feature (infinityd's shape)" env INF_CHECK_ROOT="$root" $SHIP
+
+# Every `bench-*` feature is fenced by its name: one no row names reads red.
+IFS= read -r -d '' body <<'EOF' || true
+[package]
+name = "fake"
+
+[dependencies]
+inf-server = { workspace = true, features = ["bench-diagnostics"] }
+EOF
+root=$(printf '%s' "$body" | manifest ship-bench-diagnostics)
+expect_red_because "shipping: a normal edge requests inf-server's bench-diagnostics" \
+    'violation: .*"bench-diagnostics"' \
+    env INF_CHECK_ROOT="$root" $SHIP
+diagnostics=$body
+# A `features` array split over lines is read whole, on an inline edge and in a table.
+IFS= read -r -d '' body <<'EOF' || true
+[package]
+name = "fake"
+
+[dependencies]
+inf-log = { workspace = true, features = [
+    "bench-foo",
+] }
+EOF
+root=$(printf '%s' "$body" | manifest ship-bench-split-inline)
+expect_red_because "shipping: a normal edge's features array split over lines" \
+    'violation: .*"bench-foo"' env INF_CHECK_ROOT="$root" $SHIP
+IFS= read -r -d '' body <<'EOF' || true
+[package]
+name = "fake"
+
+[dependencies.inf-foundation]
+workspace = true
+features = [
+    # the fault registry
+    "fault-points",
+]
+EOF
+root=$(printf '%s' "$body" | manifest ship-split-table)
+expect_red_because "shipping: a [dependencies.NAME] table's features array split over lines" \
+    'violation: .*"fault-points"' env INF_CHECK_ROOT="$root" $SHIP
+root=$(printf '%s' "${body/fault-points/std}" | manifest ship-split-table-clean)
+expect green "shipping: a split array of no banned feature" env INF_CHECK_ROOT="$root" $SHIP
+body=$diagnostics
+# A cargo feature name may hold `_`, `.`, `+` and capitals: the pattern reads them all.
+root=$(printf '%s' "${body/bench-diagnostics/bench-foo_bar.V2+x}" | manifest ship-bench-legal-name)
+expect_red_because "shipping: a normal edge requests a bench feature named with _ . + and capitals" \
+    'violation: .*"bench-foo_bar.V2+x"' \
+    env INF_CHECK_ROOT="$root" $SHIP
+
 # The resolver pass reads `cargo tree`, which no fixture root reaches: a stub
-# `cargo` on PATH answers each `-i <package>` with the package resolved and,
-# only when `-e` carries `features`, a planted feature enabled: on the
-# workspace's graph `<package>:<feature>` (SHIP_PLANT), on one shipping
-# package's own graph `<shipping package>/<package>:<feature>`
-# (SHIP_PLANT_ONE, read under `-p`). The manifests are the tree's own. One
+# `cargo` on PATH answers each `-i <package>`, or a shipping package's whole
+# graph without one, with the package resolved and, only when `-e` carries
+# `features`, a planted feature enabled: on the workspace's graph
+# `<package>:<feature>` (SHIP_PLANT), on one shipping package's own graph
+# `<shipping package>/<package>:<feature>` (SHIP_PLANT_ONE, read under `-p`,
+# by `-i <package>` and by the whole graph). `--workspace` with neither `-i` nor
+# `-p` is the workspace's whole graph: both shipping packages resolved, and
+# SHIP_PLANT_WS's `<package>:<feature>` enabled, which no other query shows.
+# The manifests are the tree's own. One
 # red per fenced feature on the workspace's graph, so a misspelled `FENCED`
 # row matches nothing and reads OK no more, and one per shipping package on
 # its own graph, so its arm's pattern and package list go red when broken.
@@ -3309,7 +3490,14 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
-echo "$package v0.0.0 (/fixture)"
+if [ "$workspace" -eq 1 ] && [ -z "$package$shipping" ]; then
+    echo "infinityd v0.0.0 (/fixture)"
+    echo "inf v0.0.0 (/fixture)"
+    case ",$edges," in *,features,*) ;; *) exit 0 ;; esac
+    [ -z "${SHIP_PLANT_WS:-}" ] || echo "├── ${SHIP_PLANT_WS%%:*} feature \"${SHIP_PLANT_WS#*:}\""
+    exit 0
+fi
+echo "${package:-$shipping} v0.0.0 (/fixture)"
 case ",$edges," in
     *,features,*) ;;
     *) exit 0 ;;
@@ -3319,8 +3507,8 @@ if [ "$workspace" -eq 1 ] && [ "${SHIP_PLANT%%:*}" = "$package" ]; then
 fi
 one=${SHIP_PLANT_ONE#*/}
 if [ -n "$shipping" ] && [ "${SHIP_PLANT_ONE%%/*}" = "$shipping" ] \
-    && [ "${one%%:*}" = "$package" ]; then
-    echo "├── $package feature \"${one#*:}\""
+    && { [ -z "$package" ] || [ "${one%%:*}" = "$package" ]; }; then
+    echo "├── ${one%%:*} feature \"${one#*:}\""
 fi
 STUB
 chmod +x "$work/ship-cargo/cargo"
@@ -3328,7 +3516,8 @@ expect green "shipping: the resolver pass reads a clean graph" \
     env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= SHIP_PLANT_ONE= $SHIP
 for plant in inf-foundation:collision-oracle inf-foundation:fault-points \
     inf-store:collision-oracle inf-store:test-support inf-runtime:fault-points \
-    inf-server:fault-points inf-doc:test-support; do
+    inf-server:fault-points inf-server:bench-fixture inf-server:bench-diagnostics \
+    inf-doc:test-support inf-wire:bench-fixture; do
     expect_red_because "shipping: the resolver pass reads $plant enabled" \
         "enables a banned ${plant%%:*} feature" \
         env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT="$plant" \
@@ -3340,6 +3529,35 @@ for shipping in infinityd inf; do
         env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= \
         SHIP_PLANT_ONE="$shipping/inf-server:fault-points" $SHIP
 done
+expect_red_because "shipping: infinityd's own graph resolves inf-wire:bench-fixture" \
+    "infinityd alone resolves a banned inf-wire feature" \
+    env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= \
+    SHIP_PLANT_ONE="infinityd/inf-wire:bench-fixture" $SHIP
+# The whole-graph pass reads a bench feature on each shipping package's own
+# graph, of a package no row names and of one a row names.
+for plant in infinityd/inf-log:bench-new inf/inf-server:bench-diagnostics \
+    infinityd/inf-log:bench-foo_bar.V2+x; do
+    expect_red_because "shipping: ${plant%%/*}'s own graph enables ${plant#*/}" \
+        "${plant%%/*} alone resolves a bench feature" \
+        env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= \
+        SHIP_PLANT_ONE="$plant" $SHIP
+done
+# The workspace's whole graph is what `cargo build --workspace` builds: a bench feature
+# there ships though neither shipping package's own graph enables it, by any name.
+for plant in inf-log:bench-foo inf-log:bench-foo_bar.V2+x; do
+    expect_red_because "shipping: the workspace's whole graph enables $plant" \
+        "the workspace's normal-edge graph enables a bench feature" \
+        env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= SHIP_PLANT_ONE= \
+        SHIP_PLANT_WS="$plant" $SHIP
+done
+# The scope line calls the graphs clean only when the pass found nothing.
+expect_red_because "shipping: a bench feature's FAILED line names it, not a clean graph" \
+    'fence FAILED (.*a bench-\* feature resolved (above))$' \
+    env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= \
+    SHIP_PLANT_ONE=infinityd/inf-log:bench-new $SHIP
+expect_output "shipping: a clean graph's OK line says so" \
+    'fence OK (.*no bench-\* feature in .*graph)$' \
+    env -u INF_CHECK_ROOT PATH="$work/ship-cargo:$PATH" SHIP_PLANT= SHIP_PLANT_ONE= $SHIP
 
 # A build's output is a directory holding Cargo's CACHEDIR.TAG, never one named `target`
 # (scripts/source-files.sh): a violating manifest under an untagged `target` is read and red;
@@ -4689,23 +4907,35 @@ export INF_CANARY_BUILDS=1
 bin_root=$(pwd -P)/target
 bin_flags='--plant-bytes-cell 3145728 --control-bytes-cell 262144 --plant-row fixture_row'
 bin_caught='echo "boot 1/6 base: 25165824 B a cell"; echo "control: spreads 4096 (base), 8192 (candidate), within 262144 (bytes a cell)"; echo "T-OVER: reading 3200000 B a cell"; exit 1'
+# binary_fixture <name> [<instrument> <features> <flags>]: idle-resident, none and
+# bin_flags by default; the stub cargo admits the planted build with the features, and
+# the control's (fork-cost's) with them and no cfg; the stub bench runs that control.
 binary_fixture() {
-    local name=$1 dir
+    local name=$1 instrument=${2:-idle-resident} features=${3:-} flags=${4:-$bin_flags} dir
+    local planted="" control=""
     [ -n "$name" ] && [ -n "$work" ] || { echo "binary_fixture: empty name or work dir" >&2; exit 2; }
+    [ -z "$features" ] || planted=" --features $features"
+    [ -z "$features" ] || control="canary-plain-${features//,/-}"
     dir="$work/$name"
     mkdir -p "$dir/target/canary-plain/release"
-    echo "inf_canary_fixture binary idle-resident T-OVER $bin_flags" >"$dir/rows"
+    echo "inf_canary_fixture binary $instrument${features:+/$features} T-OVER $flags" >"$dir/rows"
     printf '%s\n' 'echo "host: Linux stub"; exit 0' >"$dir/on-preflight"
     printf '%s\n' "$bin_caught" >"$dir/on-run"
     printf '%s\n' "cp \"$dir/bench\" \"$dir/target/canary-plain/release/inf-bench\"; exit 0" >"$dir/on-bench"
     printf '%s\n' 'exit 0' >"$dir/on-plain"
     printf '%s\n' 'exit 0' >"$dir/on-planted"
+    printf '%s\n' 'exit 0' >"$dir/on-control-build"
+    printf '%s\n' 'echo "FORK-COST-LIVE: one BENCH_FIXTURE raised it by 1"; exit 0' >"$dir/on-control"
     {
         echo '#!/usr/bin/env bash'
         echo "here='$dir'"
         echo 'case "$*" in'
-        echo '  "idle-resident --preflight") echo "bench preflight" >>"$here/calls"; . "$here/on-preflight" ;;'
-        echo "  \"idle-resident --base $dir/target/canary-plain/release/infinityd --candidate $dir/target/canary-inf_canary_\"*\"/release/infinityd $bin_flags\")"
+        if [ -n "$control" ]; then
+            echo "  \"$instrument --base $dir/target/canary-plain/release/infinityd --candidate $dir/target/$control/release/infinityd $flags\")"
+            echo '    echo "bench control" >>"$here/calls"; . "$here/on-control" ;;'
+        fi
+        echo "  \"$instrument --preflight\") echo \"bench preflight\" >>\"\$here/calls\"; . \"\$here/on-preflight\" ;;"
+        echo "  \"$instrument --base $dir/target/canary-plain/release/infinityd --candidate $dir/target/canary-inf_canary_\"*\"/release/infinityd $flags\")"
         echo '    echo "bench run" >>"$here/calls"; . "$here/on-run" ;;'
         echo '  *) echo "stub inf-bench: unexpected arguments: $*"; exit 3 ;;'
         echo 'esac'
@@ -4724,9 +4954,13 @@ binary_fixture() {
         echo '    echo "cargo inf-bench" >>"$here/calls"; . "$here/on-bench" ;;'
         echo "  \"|build --release -p infinityd --target-dir $bin_root/canary-plain\")"
         echo '    echo "cargo plain" >>"$here/calls"; . "$here/on-plain" ;;'
+        if [ -n "$control" ]; then
+            echo "  \"|build --release -p infinityd$planted --target-dir $bin_root/$control\")"
+            echo '    echo "cargo control" >>"$here/calls"; . "$here/on-control-build" ;;'
+        fi
         echo '  "--cfg inf_canary_"*)'
         echo '    cfg=${RUSTFLAGS#--cfg }'
-        echo "    [ \"\$*\" = \"build --release -p infinityd --target-dir $bin_root/canary-\$cfg\" ] \\"
+        echo "    [ \"\$*\" = \"build --release -p infinityd$planted --target-dir $bin_root/canary-\$cfg\" ] \\"
         echo '      || { echo "stub cargo: unexpected planted build: $*"; exit 99; }'
         echo '    echo "cargo planted $cfg" >>"$here/calls"; . "$here/on-planted" ;;'
         echo '  *) echo "stub cargo: unexpected build: RUSTFLAGS=$RUSTFLAGS $*"; exit 99 ;;'
@@ -4746,6 +4980,23 @@ expect green "canaries: a binary row's builds ignore CARGO_ENCODED_RUSTFLAGS, wh
 expect red "canaries: the node stub cargo refuses CARGO_ENCODED_RUSTFLAGS" env CARGO_ENCODED_RUSTFLAGS="--cfg=x" RUSTFLAGS= "$dir/cargo" build --release -p infinityd --target-dir "$bin_root/canary-plain"
 expect red "canaries: the node stub cargo refuses a node build without RUSTFLAGS" env -u RUSTFLAGS "$dir/cargo" build --release -p infinityd --target-dir "$bin_root/canary-plain"
 expect red "canaries: the node stub cargo refuses a node build with a feature" env RUSTFLAGS= "$dir/cargo" build --release -p infinityd --features uring --target-dir "$bin_root/canary-plain"
+dir=$(binary_fixture binary-featured fork-cost bench-fixture "--liveness-only --unsafe-env")
+expect green "canaries: a binary row's features reach its planted and control nodes, its instrument named bare" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+cp "$work/log" "$dir/run.log"
+expect green "canaries: a fork-cost row's control reads LIVE before its plant" grep -q "control live: FORK-COST-LIVE: one BENCH_FIXTURE" "$dir/run.log"
+expect green "canaries: the featured row's builds and runs in order, the control first" test "$(cat "$dir/calls")" = "$(printf '%s\n' 'bench preflight' 'cargo plain' 'cargo control' 'bench control' 'cargo planted inf_canary_fixture' 'bench run')"
+expect red "canaries: the featured row's stub refuses a planted build without its features" env RUSTFLAGS="--cfg inf_canary_fixture" "$dir/cargo" build --release -p infinityd --target-dir "$bin_root/canary-inf_canary_fixture"
+# A control that is not LIVE catches nothing, whatever the plant reads: the row is red
+# and its plant is never built.
+for control in 'echo "FORK-COST-VACUOUS: no command reached the table lane"; exit 1' 'echo "FORK-COST-LIVE: x"; exit 2' 'echo "liveness: LIVE"; exit 0'; do
+    dir=$(binary_fixture binary-control-dead fork-cost bench-fixture "--liveness-only --unsafe-env")
+    printf '%s\n' "$control" >"$dir/on-control"
+    expect_red_because "canaries: a fork-cost row whose control reads '$control' is red" "red: the control did not read LIVE" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
+    expect red "canaries: no plant builds behind a control that is not LIVE" grep -q "cargo planted" "$dir/calls"
+done
+dir=$(binary_fixture binary-control-unbuilt fork-cost bench-fixture "--liveness-only --unsafe-env")
+printf '%s\n' 'echo "error: could not compile infinityd"; exit 101' >"$dir/on-control-build"
+expect_red_because "canaries: a fork-cost row whose control build fails is red" "red for another reason (the control build failed" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 dir=$(binary_fixture binary-toothless)
 printf '%s\n' 'echo "T-WITHIN: reading 0 B a cell"; exit 0' >"$dir/on-run"
 expect_red_because "canaries: a binary row read within is NOT CAUGHT" "NOT CAUGHT: the instrument read the planted node within" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
@@ -4801,7 +5052,7 @@ dir=$(binary_fixture binary-planted-build-red)
 printf '%s\n' 'echo "error: could not compile infinityd"; exit 101' >"$dir/on-planted"
 expect_red_because "canaries: a binary row whose planted node build fails is red" "red for another reason (the planted build failed" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 expect red "canaries: no instrument runs without a planted node" grep -q "bench run" "$dir/calls"
-for row in "idle-resident" "idle-resident --plant-bytes-cell 3145728 --control-bytes-cell 262144" "idle-resident T-OVER --budget-bytes-cell 1 --control-bytes-cell 262144" "idle-resident T-OVER --control-bytes-cell 262144 --plant-row fixture_row" "idle-resident T-OVER --plant-bytes-cell 3145728 --budget-bytes-cell 1"; do
+for row in "fork-cost/ T-OVER --unsafe-env" "fork-cost/bench-fixture, T-OVER --unsafe-env" "fork-cost T-OVER --liveness-only" "fork-cost/uring T-OVER --liveness-only" "fork-cost/bench-fixture T-OVER --unsafe-env" "fork-cost/bench-fixture T-OVER --liveness-only --control-command PING" "blob-set T-OVER --unsafe-env" "idle-resident" "idle-resident --plant-bytes-cell 3145728 --control-bytes-cell 262144" "idle-resident T-OVER --budget-bytes-cell 1 --control-bytes-cell 262144" "idle-resident T-OVER --control-bytes-cell 262144 --plant-row fixture_row" "idle-resident T-OVER --plant-bytes-cell 3145728 --budget-bytes-cell 1"; do
     echo "inf_canary_fixture binary $row" >"$dir/rows"
         expect_red_because "canaries: a binary row '$row' is malformed" "malformed row: inf_canary_fixture binary $row" env INF_CANARY_BENCH="$dir/bench" INF_CANARY_ROWS_FILE="$dir/rows" INF_CANARY_CARGO="$dir/cargo" INF_CANARY_SIM_TARGET="$dir/target" $CANARY
 done
@@ -5534,6 +5785,29 @@ I	1	crates/fake/src/lib.rs	assert	n is positive	own argument check
 EOF
 expect red "release-asserts: a second site behind one identity is a count mismatch" env INF_CHECK_ROOT="$root" $RELEASE
 
+# A `process::abort()` is a release fail-stop as a panic is: classified, it
+# is green and counted once (a method named `abort` and a function's
+# definition are no sites); unclassified, it is red.
+IFS= read -r -d '' body <<'EOF' || true
+pub fn stop(n: u64) -> u64 {
+    assert!(n < 100, "n is small");
+    if n == 0 { std::process::abort(); }
+    n
+}
+fn abort() {}
+pub fn cancel(job: &mut Job) { job.abort(); }
+EOF
+root=$(printf '%s' "$body" | fixture ra-abort)
+inventory "$root" <<'EOF'
+I	1	crates/fake/src/lib.rs	assert	n is small	own argument check
+F	1	crates/fake/src/lib.rs	abort	<no message> abort(); }	the fixture's fail-stop
+EOF
+expect green "release-asserts: a classified process::abort is one site" env INF_CHECK_ROOT="$root" $RELEASE
+inventory "$root" <<'EOF'
+I	1	crates/fake/src/lib.rs	assert	n is small	own argument check
+EOF
+expect red "release-asserts: an unclassified process::abort is red" env INF_CHECK_ROOT="$root" $RELEASE
+
 # ADR-0107 D2, first amendment (batch 12): a C row's proof pointer must
 # RESOLVE — a definition in the named file's production code, by
 # rust-symbol-defined.awk over the stripped file. The fixture defines a
@@ -5576,10 +5850,11 @@ expect_output "release-asserts: resolved pointers are counted" "1 proof pointers
 # piped stripper took SIGPIPE under pipefail once the file outgrew the
 # pipe buffer (plane.rs at 320 KiB went red on an unrelated edit). The
 # fixture defines the symbol first and then outgrows any pipe buffer.
+ra_filler=$(awk 'BEGIN { for (i = 0; i < 12000; i++) printf "pub fn filler_%d(n: usize) -> usize { n + %d }\n", i, i }')
 root_big=$(fixture ra-early-def-large-file <<EOF
 pub fn write(len: usize) { assert!(len <= 255, "caller validated the length"); }
 pub fn check_bounds(len: usize) -> bool { len <= 255 }
-$(awk 'BEGIN { for (i = 0; i < 12000; i++) printf "pub fn filler_%d(n: usize) -> usize { n + %d }\n", i, i }')
+$ra_filler
 EOF
 )
 inventory "$root_big" <<'EOF'
@@ -6524,7 +6799,15 @@ unsafe_fixture() { # <name> <crate> <lib.rs body> [module file] [module body]
     printf '[package]\nname = "%s"\n' "$2" >"$root/crates/$2/Cargo.toml"
     printf '%s\n' "$3" >"$root/crates/$2/src/lib.rs"
     if [ -n "${4:-}" ]; then printf '%s\n' "$5" >"$root/crates/$2/src/$4"; fi
+    # The style's audited list: the fixtures' leaf crate `leaf` named whole (no module of it
+    # is compared); another crate is no leaf, and a list naming it is refused, so none is named.
+    if [ "$2" = leaf ]; then unsafe_style "$root" '`leaf`'; else unsafe_style "$root" 'none'; fi
     echo "$root"
+}
+unsafe_style() { # <root> <the sub-list's entries>: the Posture rule as the style writes it
+    mkdir -p "$1/docs"
+    printf -- '- **Posture** (the gate):\n  roots deny with module allows:\n  - the audited leaves %s;\n- **What the gate sees.**\n' \
+        "$2" >"$1/docs/INFINITY_STYLE.md"
 }
 group_unsafe_roots() {
 ROOTS=./scripts/check-unsafe-roots.sh
@@ -6544,7 +6827,8 @@ root=$(unsafe_fixture ur-deny leaf '#![deny(unsafe_code)]
 pub mod m;' m.rs 'pub unsafe fn f() {}')
 expect green "unsafe-roots: deny root plus a module allow on a listed leaf" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
 expect_output "unsafe-roots: the scope line names the deny set" "1 deny crates (leaf), 1 module-scoped allows" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
-expect red "unsafe-roots: the same deny root outside the leaf list" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="" $ROOTS
+expect_red_because "unsafe-roots: the same deny root outside the leaf list" \
+    "UNSAFE DENY OUTSIDE THE LEAF LIST: leaf" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="" $ROOTS
 
 # List drift the other way: a listed leaf that is forbid has left the list.
 root=$(unsafe_fixture ur-stale leaf '#![forbid(unsafe_code)]
@@ -6581,8 +6865,8 @@ printf '#![forbid(unsafe_code)]\nfn main() {}\n' >"$root/crates/leaf/src/main.rs
 expect green "unsafe-roots: both roots governed" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
 
 # Scope: a manifest without a root, and an empty tree, are failures.
-root=$(unsafe_fixture ur-scope leaf '#![deny(unsafe_code)]')
-rm -f "$root/crates/leaf/src/lib.rs"
+root=$(unsafe_fixture ur-scope safe '#![deny(unsafe_code)]')
+rm -f "$root/crates/safe/src/lib.rs"
 expect red "unsafe-roots: a manifest with no crate root is a scope error" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="" $ROOTS
 mkdir -p "$work/ur-empty/crates" "$work/ur-empty/bins" "$work/ur-empty/tests"
 expect red "unsafe-roots: zero crate roots is a scope error" env INF_CHECK_ROOT="$work/ur-empty" INF_UNSAFE_LEAVES="" $ROOTS
@@ -6606,6 +6890,57 @@ root=$(unsafe_fixture ur-locked-bin safe '#![forbid(unsafe_code)]')
 fx_walk_lock "unsafe-roots: a src/bin the walk cannot read fails the gate" \
     "UNSAFE ROOTS SCOPE ERROR: crates/safe/src/bin cannot be read" "$root" \
     crates/safe/src/bin tool.rs 'fn main() {}' env INF_UNSAFE_LEAVES="" $ROOTS
+
+# The style's audited list is read: in a crate it names by module, the allowed modules are the
+# listed ones, each way red (a root's mod item, a whole-file inner allow, an inline mod item).
+root=$(unsafe_fixture ur-listed leaf '#![deny(unsafe_code)]
+#[allow(unsafe_code)]
+pub mod m;
+pub mod w;' m.rs 'pub unsafe fn f() {}')
+printf '#![allow(unsafe_code)]\npub unsafe fn g() {}\n#[allow(unsafe_code)]\nmod imp {}\n' \
+    >"$root/crates/leaf/src/w.rs"
+unsafe_style "$root" '`leaf::{m, w, w::imp}`'
+expect green "unsafe-roots: every module allowed is listed and every listed one allowed" \
+    env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+expect_output "unsafe-roots: the scope line counts the listed modules" "3 listed modules matched" \
+    env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" '`leaf::{m, w}`'
+expect_red_because "unsafe-roots: an allowed module the list omits (the fence shape)" \
+    "UNSAFE MODULE NOT LISTED: leaf::w::imp" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" '`leaf::{m, w, w::imp, gone}`'
+expect_red_because "unsafe-roots: a listed module no allow names" \
+    "UNSAFE MODULE LIST STALE: leaf::gone" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" '`other`'
+expect_red_because "unsafe-roots: a leaf the list does not name" \
+    "UNSAFE LEAF NOT IN THE STYLE'S LIST: leaf" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+# Every span is read or refused, never dropped: a path outside braces is a module path, a
+# span of no form the list writes is refused, and so is one in a parenthetical (prose).
+unsafe_style "$root" '`leaf::{m, w}`, `leaf::w::imp`'
+expect green "unsafe-roots: a module path outside braces is read" \
+    env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" '`leaf::{m, w, w::imp}`, `leaf::w::gone`'
+expect_red_because "unsafe-roots: a stale module path outside braces" \
+    "UNSAFE MODULE LIST STALE: leaf::w::gone" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" '`leaf::{m, w, w::imp}` and `fence`'
+expect_red_because "unsafe-roots: a span neither a leaf crate nor a module form (the fence word)" \
+    "UNSAFE LIST ENTRY UNREAD: \`fence\`" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" '`leaf::{m, w, w::imp, w:imp}`'
+expect_red_because "unsafe-roots: a braced entry that is no module path" \
+    "UNSAFE LIST ENTRY UNREAD: \`leaf::{m, w, w::imp, w:imp}\`" \
+    env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" 'none (`leaf` beside them)'
+expect_red_because "unsafe-roots: a leaf named only in a parenthetical" \
+    "UNSAFE LIST ENTRY IN A PARENTHETICAL: \`leaf\`" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+unsafe_style "$root" '`leaf::{m, w, w::imp}` and `leaf'
+expect_red_because "unsafe-roots: a span never closed" \
+    "UNSAFE LIST ENTRY UNREAD: \`leaf; in .*: a span never closed" \
+    env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+printf -- '- **Posture** names no sub-list here.\n' >"$root/docs/INFINITY_STYLE.md"
+expect_red_because "unsafe-roots: a style with no audited list is a scope error" \
+    "UNSAFE ROOTS SCOPE: no audited list read" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
+mv "$root/docs/INFINITY_STYLE.md" "$root/docs/moved.md"
+expect_red_because "unsafe-roots: no style is a scope error" \
+    "UNSAFE ROOTS SCOPE: no audited list read" env INF_CHECK_ROOT="$root" INF_UNSAFE_LEAVES="leaf" $ROOTS
 }
 
 # ---------------------------------------------- safety inventory (batch 44)
@@ -10200,25 +10535,32 @@ FUZZ=./scripts/check-fuzz-targets.sh
 # prints that matrix with `check-fuzz-targets.sh --matrix <mode>` in the
 # assignment shape (an inline `$(…)` in the echo drops its status) at the
 # commit the matrix job checks out, each fuzz call names the row's target and
-# its step the row's seeds and directory, each cargo-deny call the row's
-# manifest; the nightly, the full smoke and PR CI's cargo-deny each read their
-# mode; PR CI's one-target smoke, `resp_parse`, is the one literal (D3), and
-# its step runs no cargo-deny; and the justfile runs cargo-deny only in
-# `deny`, each call over `--matrix deny`'s row. A list kept by hand beside the
-# census would pass every other gate. Stdlib python, a line-and-indent reader
-# of these files' layout that fails closed, as legs_cover: it judges a call
-# written unquoted on one line of a step (jobs at two columns, steps at
+# seeds in its own command, its step the row's directory, each cargo-deny call
+# the row's manifest; the nightly, the full smoke and PR CI's cargo-deny each
+# read their mode; PR CI's one-target smoke, `resp_parse`, is the one literal
+# (D3), and its step runs no cargo-deny; and the justfile runs cargo-deny only
+# in `deny`, each call over `--matrix deny`'s row. A list kept by hand beside
+# the census would pass every other gate. Stdlib python, a line-and-indent
+# reader of these files' layout that fails closed, as legs_cover: it judges a
+# call written unquoted on one line of a step (jobs at two columns, steps at
 # `      - `) or of a recipe, and any other spelling of a fuzz run or of
 # cargo-deny (the reader's first comment lists them), in any case or quoting,
 # folded or continued across lines, is red: a call it cannot place. It
 # strips a comment only where YAML or just does: a block scalar's
 # content and a recipe's body are read whole, because a quote the line does
 # not show (open across lines, nested in `$(…)`) decides where a shell's
-# comment starts, so a call spelled in a script's comment is red too. A line
-# it cannot read is red as well: a YAML anchor, alias or tag (an alias moves a
-# call to a line judged as something else), an escape in a double-quoted
-# scalar, a quote left open at the line's end outside a block or a recipe
-# body, a block indentation indicator. A job id or a `name:` runs nothing.
+# comment starts, so a call spelled in a script's comment is red too. The
+# subset it reads: YAML keys implicit, each on the line of its value or of its
+# value's block header (`key: |`, `- |`); a justfile recipe header at column
+# 0, its name, its parameters, then the first `:` outside quotes and
+# parentheses that is not `:=` (a default may hold either). A line outside it
+# is refused, exit 2, naming its form: a YAML anchor, alias or tag (an alias
+# moves a call to a line judged as something else), an escape in a
+# double-quoted scalar, a quote left open at the line's end outside a block or
+# a recipe body, a block indentation indicator, an explicit or empty key (`? `,
+# a leading `: `), a block header on a line of its own (its content's indent
+# is its key line's, which no one line shows); each could hide a call behind a
+# `#` the reader strips. A job id or a `name:` runs nothing.
 # Review holds what text cannot read: a call in another file a step or a
 # recipe runs or loads (a script, an action, an imported justfile, a cargo
 # alias), and one a shell or an expression assembles at run time (a variable,
@@ -10249,6 +10591,7 @@ ROW_CALL = re.compile(FUZZ + r"\s+\$\{\{ matrix\.target \}\}(?=\s|$)")
 ROW_DENY = re.compile(DENY + r"\s+--manifest-path\s+\$\{\{ matrix\.manifest \}\}(?=\s|$)")
 RECIPE_DENY = re.compile(DENY + r'\s+--manifest-path\s+"\$manifest"(?=\s|$)')
 DENY_USES, ROW_MANIFEST = "EmbarkStudios/cargo-deny-action", "${{ matrix.manifest }}"
+SEEDS = "${{ matrix.seeds }}"
 SPELLED = (("a fuzz run", FUZZ_RUN), ("a cargo-deny call", DENY_RUN))
 NAME = {what: float("inf") for what, _ in SPELLED}  # a job id or a name runs nothing
 BLOCK = re.compile(r"(\s*)((?:-\s+)*)(?:(\S.*?):\s+)?[|>]([-+0-9]*)")
@@ -10258,7 +10601,7 @@ WRITE = 'echo "matrix=$matrix" >> "$GITHUB_OUTPUT"'
 PR_SMOKE = ("infinity-ci.yml", "fuzz-smoke", "resp_parse")
 EXPECTED = {("infinity-fuzz-nightly.yml", "nightly"), ("infinity-ci-full.yml", "smoke"),
             ("infinity-ci.yml", "deny")}
-errors, read, found, pr_smoke = [], [], set(), 0
+errors, refused, read, found, pr_smoke = [], [], [], set(), 0
 
 
 def command(line):
@@ -10267,14 +10610,35 @@ def command(line):
     return re.sub(r"(^|\s)#.*", "", line)
 
 
+def unseeded(step):
+    """The fuzz runs of a step whose own command names no row's seeds. The
+    step's run text is read as a shell runs it after YAML removed its
+    comments: a line continued at a trailing backslash joined, comments and
+    quoted strings blanked, cut into commands at `;`, `&`, `|` and line ends.
+    Seeds in a comment or in another command are not the call's."""
+    logical, joined = [], ""
+    for line in step["run"]:
+        text = command(line).rstrip()
+        if text.endswith("\\"):
+            joined += text[:-1] + " "
+            continue
+        logical.append(joined + text)
+        joined = ""
+    logical.append(joined)
+    return sum(len(FUZZ_RUN.findall(part)) for line in logical
+               for part in re.split(r"[;&|]", line) if SEEDS not in part)
+
+
 def yaml_text(line):
     """A workflow line outside a block scalar: its text without its YAML
     comment, and what in it the reader cannot place. YAML opens a quoted
     scalar only where a node starts (a line's start, after `- `, `? `, `: `,
     `[`, `{` or `,`), so an apostrophe inside a plain scalar is text; a node
     property (`&anchor`, `*alias`, `!tag`) can move a call where the reader
-    does not judge it; an escape can spell one the text does not show; and a
-    quoted scalar open at the line's end spans lines."""
+    does not judge it; an escape can spell one the text does not show; a
+    quoted scalar open at the line's end spans lines; and an explicit key
+    (`? `) or a value indicator with no key before it (`: `) puts a value on
+    a line no key names, whose block the reader would not see."""
     quote, start, why, i = None, True, None, 0
     while i < len(line):
         c, after = line[i], line[i + 1:i + 2]
@@ -10293,8 +10657,10 @@ def yaml_text(line):
             quote, start = c, False
         elif start and c in "&*!":
             why, start = why or "a YAML anchor, alias or tag", False
-        elif c in "-?" and start and after in ("", " ", "\t"):
+        elif c == "-" and start and after in ("", " ", "\t"):
             pass
+        elif c in "?:" and start and after in ("", " ", "\t"):
+            why = why or "an explicit or empty YAML key"
         elif c in ":[{," and (c != ":" or after in ("", " ", "\t")):
             start = True
         elif not c.isspace():
@@ -10322,17 +10688,47 @@ def just_text(line):
     return line, "a quote left open at the line's end" if quote else None
 
 
+def recipe_name(line):
+    """The recipe a justfile line heads, or None: a name at column 0 (after
+    `@`), its parameters, then the first `:` outside quotes and parentheses,
+    not `:=` (an assignment, `set` or `alias`). A default may hold `:` or
+    `:=` in a string or an expression, so a header is read through them."""
+    m = re.match(r"@?([A-Za-z_][\w-]*)(?=[ \t:])", line)
+    quote, depth, i = None, 0, m.end() if m else len(line)
+    while i < len(line):
+        c = line[i]
+        if quote == '"' and c == "\\":
+            i += 1
+        elif quote:
+            quote = None if c == quote else quote
+        elif c in "\"'`":
+            quote = c
+        elif c in "()":
+            depth += 1 if c == "(" else -1
+        elif c == "#":
+            return None
+        elif c == ":" and depth == 0:
+            return None if line[i + 1:i + 2] == "=" else m.group(1)
+        i += 1
+    return None
+
+
 def workflow_texts(lines):
     """Per line, the text the counter reads and why the reader cannot place
     it. A block scalar's content (`|` or `>`) is read whole: YAML strips no
     comment there, and a shell's comment is not this reader's to find, since
-    a quote open across lines or nested in `$(…)` decides where it starts."""
+    a quote open across lines or nested in `$(…)` decides where it starts.
+    A header with neither a key nor a `- ` on its line is its key line's
+    value: its content may sit at that line's indent plus one, which this
+    line does not show, so it is refused."""
     out, i = [], 0
     while i < len(lines):
         text, why = yaml_text(lines[i])
         m = BLOCK.fullmatch(text.rstrip())
         if m and m.group(4).strip("-+"):
             why = why or "a block indentation indicator"
+        if m and m.group(3) is None and not m.group(2):
+            why = why or "a block header on a line of its own"
         out.append((text, why))
         i += 1
         if not m:
@@ -10357,13 +10753,13 @@ def unplaced(name, lines, judged, texts):
     or just strips one), read as one stream so a call folded or continued
     across lines is seen, counted on the line it starts on: a line may hold
     no more than the calls the reader judged there. One it cannot place is
-    red, so a layout it does not read fails closed; so is a line it cannot
-    read."""
+    red, so a layout it does not read fails closed; a line it cannot read is
+    refused (`refused`, exit 2)."""
     stream, starts, offset, out = [], [], 0, []
     for number, (text, why) in enumerate(texts, 1):
         if why:
-            out.append(f"{name}:{number}: {why} this reader cannot place: "
-                       f"{lines[number - 1].strip()}")
+            refused.append(f"{name}:{number}: {why} this reader cannot place: "
+                           f"{lines[number - 1].strip()}")
         text = text.rstrip()
         stream.append(text[:-1] if text.endswith("\\") else text)
         starts.append(offset)
@@ -10531,7 +10927,6 @@ for wf in files:
         judged.update({number: NAME for number in names})
         for step in steps:
             judge_lines(judged, step)
-            raw = " ".join(step["run"])
             text = " ".join(command(l) for l in step["run"])
             fuzz, deny = len(FUZZ_RUN.findall(text)), len(DENY_RUN.findall(text))
             action, where = step.get("uses", "").startswith(DENY_USES), f"{wf} {job}"
@@ -10547,8 +10942,7 @@ for wf in files:
                                       f"{PR_SMOKE[2]}, its one named target (ADR-0198 D3)")
             elif fuzz:
                 mode = under_census(where, "a fuzz run", ("nightly", "smoke"), job, shapes)
-                if mode and not (len(ROW_CALL.findall(text)) == fuzz
-                                 and "${{ matrix.seeds }}" in raw
+                if mode and not (len(ROW_CALL.findall(text)) == fuzz and unseeded(step) == 0
                                  and step.get("working-directory") == "${{ matrix.dir }}"):
                     errors.append(f"{where}: a fuzz run that does not name its row's "
                                   "`${{ matrix.target }}`, `${{ matrix.seeds }}` and "
@@ -10572,9 +10966,9 @@ if pr_smoke != 1:
 just = open(os.path.join(root, "justfile"), encoding="utf-8").read().split("\n")
 recipes, body = {}, None
 for number, line in enumerate(just, 1):
-    m = re.match(r"@?([A-Za-z_][\w-]*)(?:[ \t]+[^:\n]*)?:(?!=)", line)
-    if m:
-        body = recipes.setdefault(m.group(1), [])
+    name = recipe_name(line)
+    if name:
+        body = recipes.setdefault(name, [])
     elif line[:1] in (" ", "\t") and body is not None:
         body.append((number, line))
     elif line.strip() and not line.startswith("#"):
@@ -10603,8 +10997,10 @@ for n, l in calls:  # per call: each one on the line names the row
 body_lines = {n for lines in recipes.values() for n, _ in lines}
 texts = [(l, None) if n in body_lines else just_text(l) for n, l in enumerate(just, 1)]
 errors.extend(unplaced("justfile", just, judged, texts))
-for e in errors:
+for e in refused + errors:
     print(f"{TOKEN}: {e}")
+if refused:  # a line outside the subset: refused, whatever the rest holds
+    sys.exit(2)
 if errors:
     sys.exit(1)
 print(f"{TOKEN} OK: {'; '.join(read)}; {PR_SMOKE[0]} {PR_SMOKE[1]} {PR_SMOKE[2]}, the PR "
@@ -10650,6 +11046,15 @@ CM_PR=.github/workflows/infinity-ci.yml
 cm_red() { # <label> <pattern>: the last plant is red, naming its rule
     expect_red_because "census-matrices: $1" "$2" census_matrices "$CM_ROOT"
 }
+cm_exits() { # <status> <root>: the reader exits <status>
+    local rc=0
+    census_matrices "$2" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq "$1" ]
+}
+cm_refused() { # <label> <pattern>: the last plant is a line outside the subset, refused
+    cm_red "$1" "$2"
+    expect green "census-matrices: $1, refused (exit 2)" cm_exits 2 "$CM_ROOT"
+}
 cm_plant literal "$CM_NIGHTLY" '      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}' \
     $'      matrix:\n        include:\n          - { dir: crates/inf-wire, target: resp_parse, seeds: "" }'
 cm_red "a literal nightly matrix" \
@@ -10661,6 +11066,32 @@ cm_plant target "$CM_FULL" 'fuzz run ${{ matrix.target }} fuzz/corpus' 'fuzz run
 cm_red "a matrix job fuzzing a literal target" "fuzz-smoke: a fuzz run that does not name its row's"
 cm_plant seeds "$CM_NIGHTLY" ' ${{ matrix.seeds }} -- ' ' -- '
 cm_red "a fuzz run without its row's seeds" "fuzz-hour: a fuzz run that does not name its row's"
+# The seeds are the call's own: read in its command as a shell runs it, after YAML
+# removed its comments, never in a comment or in another command of the step.
+cm_plant seeds-comment "$CM_NIGHTLY" ' ${{ matrix.seeds }} -- -max_total_time=19800' \
+    ' -- -max_total_time=19800 # ${{ matrix.seeds }}'
+cm_red "a nightly fuzz run whose seeds sit in a comment" \
+    "infinity-fuzz-nightly.yml fuzz-hour: a fuzz run that does not name its row's"
+cm_plant seeds-comment-full "$CM_FULL" ' ${{ matrix.seeds }} -- -max_total_time=300' \
+    ' -- -max_total_time=300 # ${{ matrix.seeds }}'
+cm_red "a full-smoke fuzz run whose seeds sit in a comment" \
+    "infinity-ci-full.yml fuzz-smoke: a fuzz run that does not name its row's"
+cm_plant seeds-echo "$CM_NIGHTLY" ' ${{ matrix.seeds }} -- -max_total_time=19800' \
+    ' -- -max_total_time=19800; echo ${{ matrix.seeds }}'
+cm_red "a fuzz run whose seeds sit in another command" \
+    "infinity-fuzz-nightly.yml fuzz-hour: a fuzz run that does not name its row's"
+# A block's lines are cut at line ends, but a line continued at a trailing
+# backslash is joined to the next, as a shell runs them.
+CM_CALL='cargo +nightly fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }}'
+CM_REST='${{ matrix.seeds }} -- -max_total_time=19800'
+cm_plant seeds-next-line "$CM_NIGHTLY" "        run: $CM_CALL $CM_REST" \
+    $'        run: |\n'"          $CM_CALL"$'\n'"          $CM_REST"
+cm_red "a fuzz run whose seeds sit on the next line of its block" \
+    "infinity-fuzz-nightly.yml fuzz-hour: a fuzz run that does not name its row's"
+cm_plant seeds-continued "$CM_NIGHTLY" "        run: $CM_CALL $CM_REST" \
+    $'        run: |\n'"          $CM_CALL \\"$'\n'"            $CM_REST"
+expect green "census-matrices: a fuzz run continued at a backslash names its next line's seeds" \
+    census_matrices "$CM_ROOT"
 cm_plant inline "$CM_NIGHTLY" $'          matrix=$(./scripts/check-fuzz-targets.sh --matrix nightly)\n          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"' \
     '          echo "matrix=$(./scripts/check-fuzz-targets.sh --matrix nightly)" >> "$GITHUB_OUTPUT"'
 cm_red "the census step's inline form" "\`targets\`'s census step is not one"
@@ -10730,22 +11161,31 @@ cm_red "a fuzz run folded across lines" "plant.yml:8: a fuzz run this reader can
 # anchored text, a call on a name line or on a judged run line, into a step
 # the reader judges as something else.
 cm_add alias-name "$CM_JOB      - name: &fz $CM_FUZZ"$'\n        run: *fz'"$CM_WD"
-cm_red "a call aliased out of a step's name" \
+cm_refused "a call aliased out of a step's name" \
     "plant.yml:8: a YAML anchor, alias or tag this reader cannot place"
 CM_HOUR='cargo +nightly fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} ${{ matrix.seeds }} -- -max_total_time=19800'
 cm_plant alias-run "$CM_NIGHTLY" "        run: $CM_HOUR" "        run: &hour $CM_HOUR"
 printf '%s\n' '' '  plant:' '    runs-on: ubuntu-24.04' '    steps:' '      - uses: actions/checkout@v5' \
     '      - run: *hour' >>"$CM_ROOT/$CM_NIGHTLY"
-cm_red "a matrix call aliased into another job" \
+cm_refused "a matrix call aliased into another job" \
     "infinity-fuzz-nightly.yml:[0-9]*: a YAML anchor, alias or tag this reader cannot place"
 cm_add tag "$CM_JOB      - run: !!str cargo deny --manifest-path Cargo.toml check$CM_WD"
-cm_red "a tagged run" "plant.yml:8: a YAML anchor, alias or tag this reader cannot place"
+cm_refused "a tagged run" "plant.yml:8: a YAML anchor, alias or tag this reader cannot place"
 cm_add escape "$CM_JOB"'      - run: "cargo\x20deny --manifest-path Cargo.toml check"'
-cm_red "an escape that spells a call" "plant.yml:8: an escape in a double-quoted YAML scalar"
+cm_refused "an escape that spells a call" "plant.yml:8: an escape in a double-quoted YAML scalar"
 cm_add quote-lines "$CM_JOB"$'      - run: \'echo "\n          # "; cargo deny --manifest-path Cargo.toml check\''
-cm_red "a quoted scalar across lines" "plant.yml:8: a quote left open at the line's end"
+cm_refused "a quoted scalar across lines" "plant.yml:8: a quote left open at the line's end"
 cm_add indicator "$CM_JOB"$'      - run: |2\n            echo a\n          cargo deny --manifest-path Cargo.toml check'
-cm_red "a block indentation indicator" "plant.yml:8: a block indentation indicator"
+cm_refused "a block indentation indicator" "plant.yml:8: a block indentation indicator"
+# An explicit or empty key, or a block header on a line of its own, puts a
+# step's run where no key line names it (PyYAML reads each plant's run as the
+# call): the call's line, read as plain text, would hide it behind a `#`.
+CM_HIDDEN='x="$(echo "a # b")"; cargo deny --manifest-path Cargo.toml check'
+cm_add explicit-key "$CM_JOB"$'      - name: x\n        ? run\n        : |\n'"          $CM_HIDDEN"
+cm_refused "an explicit key" "plant.yml:9: an explicit or empty YAML key this reader cannot place"
+cm_red "an explicit key's value line" "plant.yml:10: an explicit or empty YAML key this reader cannot place"
+cm_add header-line "$CM_JOB"$'      - name: x\n        run:\n          |\n'"         $CM_HIDDEN"
+cm_refused "a block header on a line of its own" "plant.yml:10: a block header on a line of its own"
 # A block's content is read whole: a quote open across its lines, or nested
 # in `$(…)`, puts a call the shell runs after a `#`.
 cm_add open-quote "$CM_JOB"$'      - run: |\n          echo "\n          # "; '"$CM_FUZZ$CM_WD"
@@ -10804,7 +11244,18 @@ cm_red "a literal cargo-deny call beside the deny recipe's" \
 cm_plant recipe-quoted justfile $'\ntest:\n' $'\ndeny-root:\n    bash -c "cargo deny check"\n\ntest:\n'
 cm_red "a quoted cargo-deny call in a second recipe" "justfile:[0-9]*: a cargo-deny call this reader cannot place"
 cm_plant just-string justfile $'\ntest:\n' $'\nnote := """\n# """ + `cargo deny check`\n\ntest:\n'
-cm_red "a justfile string across lines" "justfile:[0-9]*: a quote left open at the line's end"
+cm_refused "a justfile string across lines" "justfile:[0-9]*: a quote left open at the line's end"
+# A recipe header is read through its quotes: a default holding `:=` is a
+# parameter's, so the recipe is found and its body read whole.
+cm_plant just-default justfile $'\ntest:\n' \
+    $'\nlint-deny flag=":=":\n    cargo deny --manifest-path Cargo.toml check\n\ntest:\n'
+cm_red "a recipe whose default holds :=" "recipe .lint-deny. runs cargo-deny outside .deny."
+cm_plant just-default-hidden justfile $'\ntest:\n' $'\nlint-deny flag=":=":\n    '"$CM_HIDDEN"$'\n\ntest:\n'
+cm_red "a call behind a # in a recipe whose default holds :=" \
+    "justfile:[0-9]*: a cargo-deny call this reader cannot place"
+cm_plant just-default-deny justfile $'\ndeny:\n' $'\ndeny flag=":=":\n'
+expect green "census-matrices: the deny recipe with a default holding := is read" \
+    census_matrices "$CM_ROOT"
 
 # The deny recipe, run as just runs it (its body a bash script in the
 # justfile's directory) against a stub census and a stub cargo that reads its

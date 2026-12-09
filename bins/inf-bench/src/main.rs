@@ -40,6 +40,7 @@ mod cli;
 mod doc_corpus;
 mod envcheck;
 mod finehist;
+mod forkcost;
 mod gaterun;
 mod gates;
 mod idle_resident;
@@ -66,6 +67,9 @@ USAGE:
     inf-bench load --host H --port P [--threads N] [--conns-per-thread N] [--pipeline P]
                    [--duration SECS] [--mix SET:GET] [--keys N] [--key-prefix S]
                    [--value-size BYTES] [--seed N] [--out FILE.toml]
+                   [--cells N [--no-balance]]   (connections balanced over the node's
+                    N cells, each asking INFO server for its cell; --no-balance keeps
+                    the kernel's split; either prints `split =`)
     inf-bench gate-run m0|m1|m2|m4|m4.5 [--replicates N] [--gates FILE] [--artifacts-root DIR]
                    [--allow-dirty] [--unsafe-env] [--reference-box] [--skip-fill]
                    [--cells N] [--duration SECS] [--fill-keys N]
@@ -109,6 +113,23 @@ USAGE:
                     A B, each arm's three within the control; a plant must
                     rise over 9/10 of its bytes and move its census rows.
                     Exit 0 within, 1 over, 2 no verdict; Linux only)
+    inf-bench fork-cost --preflight
+    inf-bench fork-cost --base PATH --candidate PATH --plain PATH --pin-start N
+                   [--pin-stride 2] [--cells 2] [--replicates 5] [--duration-s SECS]
+                   [--warmup-s 1] [--control-command BENCH_FIXTURE] [--no-balance]
+                   [--allow-dirty] [--unsafe-env]
+    inf-bench fork-cost --liveness-only --candidate PATH [--cells 2] [--unsafe-env]
+                   (the M0 GET/SET point rows' throughput on a filled keyspace: the
+                    bench-fixture candidate and the same tree built plain, each over
+                    the BASE, legs rotated and mirrored each replicate, one fresh node
+                    a leg; cells pinned apart from the generator's mask; each arm's
+                    A/A within 2 % or VOID; a regression counts beyond both spreads
+                    and 0.5 %; two lines, `fork` and `shipped`; each leg's connections
+                    balanced over the cells (--no-balance keeps the kernel's split, the
+                    placement's planted red), VOID off their shares; a control leg on the
+                    candidate must raise table_commands_resolved_cell, else VACUOUS.
+                    Exit 0 within or LIVE, 1 a regression or VACUOUS, 2 no verdict.
+                    Run under `taskset -c <loadgen cpus>`)
     inf-bench zipfian [--keyspace N] [--ops N] [--warmup N] [--theta F] [--seed N]
                    [--maxmemory-mb N] [--value-size BYTES] [--cells N] [--window N]
                    [--threshold-pp F] [--infinityd-bin PATH] [--redis-bin PATH]
@@ -150,6 +171,10 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let rest = &args[1..];
+    if cmd == "fork-cost" {
+        // A verdict's codes, never the generic failure's: 1 means red.
+        return ExitCode::from(forkcost::cmd_fork_cost(rest));
+    }
     if cmd == "idle-resident" {
         // A verdict's codes, never the generic failure's: 1 means over.
         let ended = idle_resident::cmd_idle_resident(rest);

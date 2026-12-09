@@ -610,6 +610,10 @@ pub struct NodeState {
 pub struct NodeInfo {
     state: NodeState,
     pub(crate) cache_boot: crate::cache_boot::CacheBootReadiness,
+    /// The arrival this node owes its boot group: held from
+    /// [`into_boot_group`](Self::into_boot_group) until its plane's build
+    /// takes it; `None` when none is owed (a standalone node, or taken).
+    boot_arrival: RefCell<Option<crate::CacheBootPermit>>,
     /// One compiled-path cache shared by this cell's connections and namespaces.
     #[cfg(feature = "doc")]
     pub path_cache: RefCell<inf_doc::ProgramCache>,
@@ -685,6 +689,7 @@ impl NodeInfo {
         let node = Self {
             state: NodeState { config: RefCell::new(config), clients, ..NodeState::default() },
             cache_boot: crate::cache_boot::CacheBootReadiness::Standalone,
+            boot_arrival: RefCell::new(None),
             #[cfg(feature = "doc")]
             path_cache: RefCell::new(path_cache),
         };
@@ -695,13 +700,23 @@ impl NodeInfo {
         Self::try_new(ConfigStore::default())
     }
 
-    /// Install the boot reader before publishing this cell's arrival. The
-    /// non-cloneable permit makes the cache reservation precede readiness.
+    /// Installs the boot reader and holds this cell's arrival, which only
+    /// the build of the node's plane completes, once every owner of the
+    /// cell exists; a refused build drops it, failing the group, so no peer
+    /// arms its listener (ADR-0149 D1). The non-cloneable permit makes the
+    /// cache reservation precede readiness (ADR-0146).
     pub fn into_boot_group(mut self, permit: crate::CacheBootPermit) -> Rc<Self> {
         self.cache_boot = permit.reader();
-        let node = Rc::new(self);
-        permit.complete();
-        node
+        self.boot_arrival = RefCell::new(Some(permit));
+        Rc::new(self)
+    }
+
+    /// The arrival this node owes its boot group, taken once, by
+    /// `ServerPlane::new` before its build. Completing it takes plane
+    /// start's witness, so a take anywhere else can only drop it, failing
+    /// the group (ADR-0149 D1).
+    pub(crate) fn take_boot_arrival(&self) -> Option<crate::CacheBootPermit> {
+        self.boot_arrival.take()
     }
 
     /// Publish this cell's memory gauges to the node board and return the
@@ -2187,6 +2202,18 @@ pub(crate) fn op_error(e: OpError, w: &mut RespWriter<'_>) {
     }
 }
 
+// A write's keys are argv entries besides its name, and the parser and the
+// fabric each cap a request's argv: so no client's write set passes the
+// store's cap, and `WriteSetKeys` never answers a client.
+const _: () = assert!(
+    inf_wire::ParserLimits::for_bulk_cap(0).max_args <= inf_store::limits::WRITE_SET_KEYS_MAX,
+    "a client request's keys fit a bracket's write set"
+);
+const _: () = assert!(
+    inf_fabric::MAX_APPLY_ARGS <= inf_store::limits::WRITE_SET_KEYS_MAX,
+    "a remote leg's keys fit a bracket's write set"
+);
+
 /// An index bracket's refusal as its class (ADR-0139 A1.4, ADR-0172 D2):
 /// the store names the cause, and every site renders the reply from here.
 pub(crate) fn index_refusal(refusal: inf_store::IdxMaintRefusal) -> inf_wire::Refusal {
@@ -2194,6 +2221,7 @@ pub(crate) fn index_refusal(refusal: inf_store::IdxMaintRefusal) -> inf_wire::Re
     use inf_wire::{Domain, Refusal};
     match refusal {
         IdxMaintRefusal::EntryFlood => Refusal::LimitReached(Domain::Index),
+        IdxMaintRefusal::WriteSetKeys => Refusal::LimitReached(Domain::Index),
         IdxMaintRefusal::ReserveMemory => Refusal::ResourceRefused(Domain::Index),
         IdxMaintRefusal::ReserveIds => Refusal::LimitReached(Domain::Index),
         IdxMaintRefusal::NoBracket => Refusal::LimitReached(Domain::IndexBracket),
@@ -3900,7 +3928,12 @@ mod tests {
         let mut rounds = 0;
         while ks.over_limit() && rounds < 10_000 {
             let spares = &mut inf_store::TrimAllowance::tick();
-            ks.evict_tick(Nanos(1), inf_store::EvictBudget::default(), spares);
+            ks.evict_tick(
+                Nanos(1),
+                inf_store::EvictBudget::default(),
+                spares,
+                &mut inf_store::DeathRun::new(),
+            );
             rounds += 1;
         }
         assert!(ks.used_bytes() <= limit, "MAINTAIN slices must reach the new budget");

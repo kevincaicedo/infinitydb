@@ -95,6 +95,10 @@ pub struct ReplyStream {
     reply: ReplyBuf,
 }
 
+// The buffer's three words, the reply's start and its outcome: a field added
+// to `ReplyBuf` grows every connection's output and every owner's scratch.
+const _: () = assert!(size_of::<ReplyStream>() == 40, "a reply stream is five words");
+
 impl ReplyStream {
     /// A stream over `buf`, which is cleared first.
     pub fn new(mut buf: Vec<u8>) -> ReplyStream {
@@ -160,6 +164,8 @@ impl ReplyStream {
 pub struct OpenReply {
     reply: ReplyBuf,
 }
+
+const _: () = assert!(size_of::<OpenReply>() == 40, "an open reply is five words");
 
 impl OpenReply {
     /// Opens a reply over `buf`, which is cleared first: the owned form

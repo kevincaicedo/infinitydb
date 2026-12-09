@@ -90,6 +90,11 @@ use inf_runtime::{
     TaskFactory, TaskId, WaitList, WaitNodes, WaitPool, WatermarkGate, WatermarkWait, Woken, park,
 };
 
+#[path = "support/route_draw.rs"]
+mod route_draw;
+
+use route_draw::{ROUTE_SEED, ROUTE_WARM_UP};
+
 /// The pad that puts a row's slot in the `conn` class's chunk: a future of about 2,900 B.
 const PAD_BYTES: usize = 2_900;
 
@@ -457,14 +462,6 @@ fn drive_suspend(holders: Cap, ops: u64, step: fn(&mut SuspendCell) -> bool) -> 
 /// before it completes a drawn route. 2,496 is the cold gate's default, 159,744 its ceiling.
 const ROUTES_2496: Cap = Cap::entries::<2_497>("executor-ab-routes-2496", CapFill::Serving);
 const ROUTES_159744: Cap = Cap::entries::<159_745>("executor-ab-routes-159744", CapFill::Serving);
-
-/// The draw's fixed seed, `cold_path`'s counter legs' own: a row and its legs complete their
-/// routes in one order.
-const ROUTE_SEED: u64 = 11;
-
-/// The ops run before the counted loop, in live counts: a live key outlives them with
-/// probability e⁻⁸, so the live set is the draw's steady one.
-const ROUTE_WARM_UP: u64 = 8;
 
 /// The class queue's probes for one issued read: an admit's 255 and a drain pass's two heads.
 const QUEUE_PROBES: usize = 257;

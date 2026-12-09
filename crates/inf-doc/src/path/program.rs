@@ -178,7 +178,7 @@ impl PathProgram {
 
     /// Zero-allocation step walk over the validated bytes for
     /// structural path comparison (the M4.5-S04 static path-overlap
-    /// prune, ADR-0076 D6): the index-fence vocabulary plus [`PathStep::Other`]
+    /// prune, ADR-0139 D6): the index-fence vocabulary plus [`PathStep::Other`]
     /// for everything outside it. Consumers must treat `Other` as "may
     /// match anything" — the conservative overlap verdict.
     pub fn steps(&self) -> PathSteps<'_> {

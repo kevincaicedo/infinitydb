@@ -30,8 +30,8 @@ use inf_store::limits::{BRACKET_KEY_BYTES_MAX, IDX_ALIAS_GROUP_MAX, IDX_ALIAS_RE
 use inf_store::{
     ArenaConfig, COLLISION_KEY_PREFIX, EvictionPolicy, IdxMaintRefusal, IndexId, IndexKeyBuf,
     IndexKeyType, IndexScalar, IndexSpec, IndexState, JsonSetOptions, KeyHasher, Keyspace, NsId,
-    OpError, OrderedCursor, PkRef, PressureConfig, SetCond, SetExpire, SetOptions, StoreConfig,
-    index_key_encode,
+    OpError, OrderedCursor, PathMutation, PkRef, PressureConfig, SetCond, SetExpire, SetOptions,
+    StoreConfig, WriteClass, index_key_encode,
 };
 
 const NS: NsId = NsId(0);
@@ -80,7 +80,7 @@ fn fixture_with(config: StoreConfig) -> Keyspace {
     );
     declare(&mut ks, IDX_V, "$.v", IndexKeyType::I64);
     ks.db_mut(0);
-    ks.idx_set_converged(NS, IDX_V, true);
+    ks.idx_set_converged(NS, IDX_V);
     ks
 }
 
@@ -101,7 +101,7 @@ fn fixture_seeded(key: &[u8], json: &str) -> Keyspace {
     let seeded = ks.db_mut(0).json_set(key, &doc, JsonSetOptions::default(), T0);
     seeded.expect("a store with no index takes any write");
     declare(&mut ks, IDX_V, "$.v", IndexKeyType::I64);
-    ks.idx_set_converged(NS, IDX_V, true);
+    ks.idx_set_converged(NS, IDX_V);
     ks
 }
 
@@ -114,7 +114,11 @@ fn bracketed<R>(
     gate: impl FnOnce(&mut Keyspace),
     body: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
 ) -> R {
-    let program = path.map(|p| compile(p.as_bytes()).expect("valid path"));
+    // Every path these rows write changes what it names in place.
+    let program = path.map(|p| PathMutation {
+        program: compile(p.as_bytes()).expect("valid path"),
+        class: WriteClass::Keeps,
+    });
     ks.idx_bracket_enter(NS).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(NS, keys, program.as_ref()).expect("pre-half admits");
     gate(ks);
@@ -228,7 +232,9 @@ fn alias_pair_equal_value_survives_every_death_shape() {
     put_v_ttl(&mut ks, &a, 7, 2_000);
     put_v(&mut ks, &b, 7);
     let later = Nanos(10_000 * 1_000_000);
-    let reaped = ks.expire_tick(later, inf_store::ExpiryBudget::default()).reaped;
+    let reaped = ks
+        .expire_tick(later, inf_store::ExpiryBudget::default(), &mut inf_store::DeathRun::new())
+        .reaped;
     assert_eq!(reaped, 1, "the wheel reaped the expired alias");
     assert_eq!(tree_entries(&ks, IDX_V), expected_i64(&model_of(&[(&b, 7)])));
 
@@ -422,7 +428,7 @@ fn cross_db_copy_refused_after_reaping_its_expired_target_removes_the_targets_en
     })
     .expect("declare on db 1");
     ks.db_mut(1);
-    ks.idx_set_converged(DB1, IDX_DB1, true);
+    ks.idx_set_converged(DB1, IDX_DB1);
     let put_db1 = |ks: &mut Keyspace, key: &[u8], json: &str, expire: SetExpire| {
         let idoc = parse(json);
         ks.idx_bracket_enter(DB1).expect("the guard is free");
@@ -473,6 +479,9 @@ fn a_flooding_create_is_refused_and_a_trip_degrades_every_participating_index() 
     declare(&mut ks, ids[1], "$.b[*]", IndexKeyType::I64);
     declare(&mut ks, ids[2], "$.c[*]", IndexKeyType::I64);
     ks.db_mut(0);
+    for id in ids {
+        ks.idx_set_converged(NS, id);
+    }
     let key = b"doc:flood";
     let idoc = parse(r#"{"a":[1],"b":[1,2,3,4,5,6,7,8,9,10],"c":[1]}"#);
     let create = |store: &mut inf_store::StoreMut<'_>| {
@@ -524,7 +533,7 @@ fn tags_fixture() -> Keyspace {
     );
     declare(&mut ks, IDX_TAGS, "$.tags[*]", IndexKeyType::I64);
     ks.db_mut(0);
-    ks.idx_set_converged(NS, IDX_TAGS, true);
+    ks.idx_set_converged(NS, IDX_TAGS);
     ks
 }
 
@@ -816,6 +825,7 @@ fn an_unfinished_walk_in_a_death_hook_degrades_every_index() {
         (0..IDX_ALIAS_GROUP_MAX + 2).map(|m| alias_key(11, b'a' + m as u8)).collect();
     let mut ks = fixture();
     declare(&mut ks, IDX_TAGS, "$.w", IndexKeyType::I64);
+    ks.idx_set_converged(NS, IDX_TAGS);
     put_v_ttl(&mut ks, &keys[0], 7, 900_000);
     for key in &keys[1..] {
         put_v(&mut ks, key, 7);
@@ -848,6 +858,7 @@ fn scratch_growth_failure_at_the_pre_half_is_a_typed_refusal() {
             let bracket = outcome.expect("past the last growth site the pre-half admits");
             ks.idx_bracket_commit(NS, bracket);
             ks.idx_bracket_exit(NS);
+            ks.assert_no_removal_degraded();
             break;
         }
         sites += 1;
@@ -860,6 +871,7 @@ fn scratch_growth_failure_at_the_pre_half_is_a_typed_refusal() {
             ks.idx_bracket_begin(NS, &[key], None).expect("the refused bracket left nothing");
         ks.idx_bracket_commit(NS, bracket);
         ks.idx_bracket_exit(NS);
+        ks.assert_no_removal_degraded();
     }
     assert!(sites >= 4, "write-set table, key bytes, `old`, encoded keys: {sites} sites reached");
     receipt::verified("idx_scratch_refuse", "scratch-refusal-leaves-no-trace");
@@ -941,6 +953,7 @@ fn a_key_that_reaches_no_funnel_needs_no_scratch_after_the_pre_half() {
     assert_eq!(refused.err(), Some(OpError::IndexMaintenance(IdxMaintRefusal::ReserveMemory)));
     assert_eq!(ks.idx_degraded(NS, IDX_TAGS), Some(false), "a refusal degrades nothing");
     assert_eq!(tree_entries(&ks, IDX_TAGS), expected_tags(&[(key, &[1, 2, 3, 4, 5, 6, 7, 8])]));
+    ks.assert_no_removal_degraded();
     receipt::verified("idx_scratch_refuse", "scratch-owned-before-publish");
 }
 
@@ -993,6 +1006,9 @@ fn the_key_bytes_cap_bounds_a_phase() {
             declare(&mut ks, IndexId(id), "$.tags[*]", IndexKeyType::Utf8);
         }
         ks.db_mut(0);
+        for id in 1..=INDEXES as u32 {
+            ks.idx_set_converged(NS, IndexId(id));
+        }
         ks
     };
     let mut ks = build(None);

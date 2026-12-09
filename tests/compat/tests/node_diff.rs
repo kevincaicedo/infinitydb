@@ -45,8 +45,8 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 
 use compat::harness::{
-    CaseOverride, Expect, OracleGuard, candidate, infinityd, infinityd_at, oracle, parse_int_reply,
-    read_frames, run_matrix, spawn_infinityd_at,
+    CaseOverride, Expect, HANG_BOUND, OracleGuard, candidate, infinityd, infinityd_at, oracle,
+    parse_int_reply, read_frames, run_matrix, spawn_infinityd_at,
 };
 use compat::matrix::MATRIX;
 use compat::resp::encode_command;
@@ -569,7 +569,7 @@ fn quit_closes_a_namespace_bound_connection_like_redis() {
     let n = cmd(&mut node, &mut nb, &["QUIT"]);
     assert_eq!(o, n, "QUIT reply differs from Redis");
     for (who, stream) in [("redis", &mut oracle), ("node", &mut node)] {
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("timeout");
+        stream.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
         let mut rest = Vec::new();
         match stream.read_to_end(&mut rest) {
             Ok(_) => assert!(rest.is_empty(), "{who}: bytes after QUIT's +OK: {rest:?}"),
@@ -717,7 +717,7 @@ fn info_keyspace_counts_the_whole_node_like_dbsize() {
 fn sibling(stream: &TcpStream) -> TcpStream {
     let peer = stream.peer_addr().expect("peer addr");
     let s = TcpStream::connect(peer).expect("connect");
-    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("timeout");
+    s.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
     s
 }
 
@@ -1234,7 +1234,8 @@ fn slow_reader(server: &mut TcpStream, key: &str) -> (usize, bool) {
     timeout_setup(server, key);
     let mut reader = sibling(server);
     receive_buffer(&reader, 256 * 1024);
-    reader.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+    // `in_time` judges the close; the bound, past its 3 s, only ends a hang.
+    reader.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
     let wire = encode_command(&["GET".to_string(), key.to_string()]);
     reader.write_all(&wire).expect("write");
     let mut read = 0usize;
@@ -1511,7 +1512,7 @@ fn sibling_with_receive_buffer(server: &TcpStream, bytes: libc::c_int) -> TcpStr
         unsafe { libc::connect(socket.as_raw_fd(), std::ptr::from_ref(&address).cast(), len) };
     assert_eq!(status, 0, "connect: {}", std::io::Error::last_os_error());
     let stream = TcpStream::from(socket);
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("timeout");
+    stream.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
     stream
 }
 

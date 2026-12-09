@@ -5,18 +5,20 @@
 use core::convert::Infallible;
 
 use super::*;
+#[cfg(feature = "doc")]
+use inf_store::{PathMutation, WriteClass};
 
 // ---- shared cell state (futures hold an Rc) -----------------------------------
 
-/// One armed maintenance bracket (ADR-0139 D3): the write-set keys plus
-/// the optional mutation path the prune consumes. The `NsId` variant
+/// One armed maintenance bracket (ADR-0227 D3): the write-set keys plus
+/// the optional path mutation the prune consumes. The `NsId` variant
 /// carries the resolved numbered-db namespace.
 #[cfg(feature = "doc")]
-type ArmedDbBracket<'a> = (NsId, Vec<&'a [u8]>, Option<inf_doc::PathProgram>);
+type ArmedDbBracket<'a> = (NsId, Vec<&'a [u8]>, Option<PathMutation>);
 #[cfg(feature = "doc")]
-type ArmedNsBracket<'a> = (Vec<&'a [u8]>, Option<inf_doc::PathProgram>);
+type ArmedNsBracket<'a> = (Vec<&'a [u8]>, Option<PathMutation>);
 
-/// The cell's bracket guard, held for one bracket's span (ADR-0139 A1.1):
+/// The cell's bracket guard, held for one bracket's span (ADR-0227 D13):
 /// taken before `begin`, and its drop is the guard's exit on every path out
 /// of the span, so a token lost on some branch is found there, before the
 /// cell runs another command. Never held across a suspension: a span opens
@@ -53,9 +55,81 @@ impl Drop for BracketSpan<'_> {
 #[cfg(feature = "doc")]
 type Begun<'s> = (BracketSpan<'s>, inf_store::IndexBracket);
 
+/// What a numbered-db command's bracket leaves for after its body, so the
+/// body has one call site and inlines into its entry as a bare `execute`.
+/// The same two variants in every build: a test host's plants ride the
+/// indexed end, never a variant of their own.
+#[cfg(feature = "doc")]
+enum DbBracket<'s> {
+    /// No bracket: a read, a database with no index, a keyspace-level
+    /// command, a write of no key, or the planted bare write.
+    Bare,
+    /// Begun on its namespace: the commit half follows the body.
+    Begun(NsId, Begun<'s>),
+}
+
+// A bracket costs no word over its begun payload: its tag sits in bytes the
+// payload pads. These asserts hold that fact alone; a third variant would
+// pass them. One variant set in every build is `close_db_bracket`'s match:
+// exhaustive, no wildcard arm (denied), so a variant behind a feature needs
+// an arm behind the same feature there.
+#[cfg(feature = "doc")]
+const _: () = assert!(
+    size_of::<DbBracket<'static>>() == size_of::<(NsId, Begun<'static>)>(),
+    "a bracket's tag fits its begun payload's padding"
+);
+#[cfg(feature = "doc")]
+const _: () = assert!(
+    align_of::<DbBracket<'static>>() == align_of::<(NsId, Begun<'static>)>(),
+    "a bracket aligns as its begun payload"
+);
+
+/// A begin's refusal, its reply already written: the body never runs
+/// (ADR-0072 D7.1: nothing changed).
+#[cfg(feature = "doc")]
+struct Answered;
+
+/// The planted lost token after its body: neither committed nor dropped, so
+/// the span's exit finds the mark. Cold and out of line: test hosts only, on
+/// the indexed end.
+#[cfg(all(feature = "doc", feature = "test-support"))]
+#[cold]
+#[inline(never)]
+fn lose_token((span, token): Begun<'_>) {
+    core::mem::forget(token);
+    drop(span);
+}
+
+/// Steps of the planted zero-index tax's chain, sized: the least the bench's
+/// sizing run reads whose shift reaches 2.5 times its line (2 % of a row's
+/// figure) on both `JSON.SET` rows. The claim's runner refuses unless this
+/// value, the measured candidate's and the sizing's agree.
+#[cfg(inf_canary_zero_index_tax)]
+const TAX_STEPS: u32 = 8;
+
+#[cfg(all(inf_canary_zero_index_tax, not(target_arch = "x86_64")))]
+compile_error!("the planted zero-index tax is fenced by x86_64's `lfence` alone");
+
+/// The planted zero-index tax (`inf_canary_zero_index_tax`), a cost the
+/// zero-index guard's bench must see: out of line, a dependent multiply chain
+/// between two fences, so it overlaps neither the command's work before it
+/// nor after it, then the cell's tally. Never in another build.
+#[cfg(inf_canary_zero_index_tax)]
+#[inline(never)]
+fn zero_index_tax(tally: &Cell<u64>) {
+    inf_runtime::fence::lfence();
+    let mut value = core::hint::black_box(0x9E37_79B9_7F4A_7C15_u64);
+    for _ in 0..TAX_STEPS {
+        value = value.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5BD1_E995;
+    }
+    core::hint::black_box(value);
+    inf_runtime::fence::lfence();
+    tally.set(tally.get() + 1);
+}
+
 /// A defect of the plane planted in a cell's next numbered-db index bracket:
-/// a test host's entries to the refusals only a defect reaches (ADR-0139
-/// A1.1, A1.4), so that a client's write meets them through the wire. The
+/// a test host's entries to the refusals only a defect reaches (ADR-0227
+/// D13, D14), so that a client's write meets them through the wire. The
 /// next write of an indexed database takes the plant, whichever entry runs it.
 #[cfg(all(feature = "doc", feature = "test-support"))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -203,13 +277,14 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         cx.close_requested.get()
     }
 
-    /// Runs one numbered-db command inside its index bracket (ADR-0139
-    /// A1.1 row 3): the inline lane, the parse stage and the owned funnel
+    /// Runs one numbered-db command inside its index bracket (ADR-0227
+    /// D3 row 3): the inline lane, the parse stage and the owned funnel
     /// each call this, so no write entry of a numbered database reaches an
-    /// indexed store unbracketed. A database with no index pays one branch
-    /// (`ns_indexed`). A pre-half refusal answers in `out` and the body
-    /// never runs (ADR-0072 D7.1: nothing changed). `meta` is the caller's
-    /// lookup of `argv[0]`.
+    /// indexed store unbracketed. A write to a database with no index pays
+    /// the guard's three tests (`indexed_write`) and, after its body, the
+    /// close's test of `Bare`. A pre-half refusal answers in `out` and the
+    /// body never runs (ADR-0072 D7.1: nothing changed). `meta` is the
+    /// caller's lookup of `argv[0]`.
     pub(super) fn with_index_bracket(
         &self,
         db: u16,
@@ -220,67 +295,144 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         body: impl FnOnce(&mut ReplyBuf),
     ) {
         #[cfg(feature = "doc")]
-        if let Some((target, keys, path)) = self.db_bracket(db, meta, argv) {
-            #[cfg(feature = "test-support")]
-            if let Some(plant) = self.bracket_plant.take() {
-                self.planted_bracket(plant, (target, &keys, path.as_ref()), proto, out, body);
-                return;
+        let bracket = match self.indexed_write(db, meta) {
+            None => {
+                #[cfg(inf_canary_zero_index_tax)]
+                zero_index_tax(&self.zero_index_tax);
+                DbBracket::Bare
             }
-            let begun = match self.begin_bracket(target, &keys, path.as_ref()) {
-                Ok(begun) => begun,
-                Err(refusal) => {
-                    RespWriter::new(out, proto).error(refusal.render());
-                    return;
-                }
-            };
-            body(out);
-            // Numbered dbs never stage: the commit half attaches at the
-            // same boundary with the staging call absent (ADR-0072 D3).
-            #[cfg(not(inf_canary_commit_forgotten))]
-            self.end_bracket(target, Some(begun));
-            #[cfg(inf_canary_commit_forgotten)]
-            drop(begun);
-            return;
-        }
+            Some(meta) => match self.open_db_bracket(db, meta, argv, proto, out) {
+                Ok(bracket) => bracket,
+                Err(Answered) => return,
+            },
+        };
         #[cfg(not(feature = "doc"))]
         let _ = (db, meta, argv, proto);
         body(out);
+        #[cfg(feature = "doc")]
+        self.close_db_bracket(bracket);
     }
 
-    /// Runs a numbered-db command's `body` as the planted defect would.
+    /// The planted defect's bracket (test hosts only): `Unbracketed` runs the
+    /// body bare, `TokenLost` begins and then loses its token.
     #[cfg(all(feature = "doc", feature = "test-support"))]
     fn planted_bracket(
         &self,
         plant: BracketPlant,
-        (ns, keys, path): (NsId, &[&[u8]], Option<&inf_doc::PathProgram>),
+        (ns, keys, path): (NsId, &[&[u8]], Option<&PathMutation>),
         proto: Protocol,
         out: &mut ReplyBuf,
-        body: impl FnOnce(&mut ReplyBuf),
-    ) {
+    ) -> Result<DbBracket<'_>, Answered> {
         match plant {
-            BracketPlant::Unbracketed => body(out),
+            BracketPlant::Unbracketed => Ok(DbBracket::Bare),
             BracketPlant::TokenLost => match self.begin_bracket(ns, keys, path) {
-                Ok((span, token)) => {
-                    body(out);
-                    // A token lost on some branch in a release build: neither
-                    // committed nor dropped, so the span's exit finds the mark.
-                    core::mem::forget(token);
-                    drop(span);
+                Ok(begun) => {
+                    self.bracket_token_lost.set(true);
+                    Ok(DbBracket::Begun(ns, begun))
                 }
-                Err(refusal) => RespWriter::new(out, proto).error(refusal.render()),
+                Err(refusal) => {
+                    RespWriter::new(out, proto).error(refusal.render());
+                    Err(Answered)
+                }
             },
         }
     }
 
+    /// The guard's tests on the fast path, in order: the metadata, the
+    /// `WRITE` flag, then `ns_indexed` (the keyspace's shared borrow and the
+    /// registry's scan of its indexed namespaces, empty where no index is).
+    /// A command with no metadata or that writes nothing borrows no
+    /// keyspace; a write opens a bracket only on an indexed database. With
+    /// the close's test after the body, a zero-index write pays four tests,
+    /// a read three. Inlined; the rest is out of line.
+    #[cfg(feature = "doc")]
+    #[inline]
+    fn indexed_write(
+        &self,
+        db: u16,
+        meta: Option<&'static inf_wire::CommandMeta>,
+    ) -> Option<&'static inf_wire::CommandMeta> {
+        let meta = meta?;
+        if !meta.flags.contains(CmdFlags::WRITE) {
+            return None;
+        }
+        self.store.borrow().ns_indexed(NsId(u32::from(db))).then_some(meta)
+    }
+
+    /// An indexed database's write: its bracket armed and begun, or the
+    /// begin's refusal answered in `out`.
+    ///
+    /// Cold and out of line, a trade for the zero-index path while no wire
+    /// command declares an index: the entries carry none of the bracket's
+    /// code, and every indexed write pays this call and the inlining it
+    /// loses, which no bench times through the plane (nor `#[cold]` apart
+    /// from `#[inline(never)]`). Re-judged once indexed writes are served.
+    #[cfg(feature = "doc")]
+    #[cold]
+    #[inline(never)]
+    fn open_db_bracket(
+        &self,
+        db: u16,
+        meta: &'static inf_wire::CommandMeta,
+        argv: &[&[u8]],
+        proto: Protocol,
+        out: &mut ReplyBuf,
+    ) -> Result<DbBracket<'_>, Answered> {
+        let Some((target, keys, path)) = self.db_bracket(db, meta, argv) else {
+            return Ok(DbBracket::Bare);
+        };
+        #[cfg(feature = "test-support")]
+        if let Some(plant) = self.bracket_plant.take() {
+            return self.planted_bracket(plant, (target, &keys, path.as_ref()), proto, out);
+        }
+        match self.begin_bracket(target, &keys, path.as_ref()) {
+            Ok(begun) => Ok(DbBracket::Begun(target, begun)),
+            Err(refusal) => {
+                RespWriter::new(out, proto).error(refusal.render());
+                Err(Answered)
+            }
+        }
+    }
+
+    /// The bracket's end after its body: one test where none began.
+    #[cfg(feature = "doc")]
+    #[inline]
+    fn close_db_bracket(&self, bracket: DbBracket<'_>) {
+        match bracket {
+            DbBracket::Bare => {}
+            DbBracket::Begun(target, begun) => self.end_db_bracket(target, begun),
+        }
+    }
+
+    /// An indexed database's bracket after its body: the commit half, then
+    /// the guard's exit. Numbered dbs never stage: the commit half attaches
+    /// at the same boundary with the staging call absent (ADR-0072 D3). A
+    /// test host's lost token is read here, on the indexed end, so the
+    /// zero-index path holds none of its code.
+    #[cfg(feature = "doc")]
+    fn end_db_bracket(&self, target: NsId, begun: Begun<'_>) {
+        #[cfg(feature = "test-support")]
+        if self.bracket_token_lost.replace(false) {
+            lose_token(begun);
+            return;
+        }
+        // The plant: the token dropped, its commit half never run.
+        if cfg!(inf_canary_commit_forgotten) {
+            drop(begun);
+            return;
+        }
+        self.end_bracket(target, Some(begun));
+    }
+
     /// Takes the cell's guard and begins the bracket on `ns` over `keys`
-    /// (ADR-0139 A1.1): its span and its token, or the refusal's class. A
+    /// (ADR-0227 D13): its span and its token, or the refusal's class. A
     /// refused begin has left the guard as it found it.
     #[cfg(feature = "doc")]
     pub(super) fn begin_bracket(
         &self,
         ns: NsId,
         keys: &[&[u8]],
-        path: Option<&inf_doc::PathProgram>,
+        path: Option<&PathMutation>,
     ) -> Result<Begun<'_>, inf_wire::Refusal> {
         let span = BracketSpan::enter(&self.store, ns).map_err(crate::exec::index_refusal)?;
         let begun = self.store.borrow_mut().idx_bracket_begin(ns, keys, path);
@@ -308,27 +460,20 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         }
     }
 
-    /// The bracket a numbered-db command opens: none on a database with no
-    /// index, for a command that writes no key, and for a keyspace-level
-    /// command (`keyspace_level`), which `execute` runs over the whole
-    /// keyspace: `COPY` mini-brackets the store its destination lives in,
-    /// which may be another database's, and `FLUSH*` truncates whole trees
-    /// (ADR-0139 D3).
+    /// The bracket an indexed database's write opens: none for a command
+    /// that writes no key, and for a keyspace-level command
+    /// (`keyspace_level`), which `execute` runs over the whole keyspace:
+    /// `COPY` mini-brackets the store its destination lives in, which may be
+    /// another database's, and `FLUSH*` truncates whole trees (ADR-0227 D3).
     #[cfg(feature = "doc")]
     fn db_bracket<'a>(
         &self,
         db: u16,
-        meta: Option<&'static inf_wire::CommandMeta>,
+        meta: &'static inf_wire::CommandMeta,
         argv: &[&'a [u8]],
     ) -> Option<ArmedDbBracket<'a>> {
-        // The command's own flag first: a read decides here and borrows no
-        // keyspace.
-        let meta = meta?;
-        if !meta.flags.contains(CmdFlags::WRITE) {
-            return None;
-        }
         let target = NsId(u32::from(db));
-        if !self.store.borrow().ns_indexed(target) || keyspace_level(meta, argv) {
+        if keyspace_level(meta, argv) {
             return None;
         }
         let keys = extract_keys_slices(meta, argv);
@@ -338,40 +483,52 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         Some((target, keys, self.json_mutation_path(meta.id, argv)))
     }
 
-    /// The mutation's path program for the S04 static path-overlap prune
-    /// (ADR-0076 D6): only unambiguous path-carrying JSON writes yield
-    /// one — everything else evaluates in full. A path that fails to
-    /// compile never prunes (the command will fail with its own error).
+    /// The path a JSON write gives the static path-overlap prune, and its
+    /// class (ADR-0227 D6): the verb's class is a column of this one table,
+    /// so no begin site decides one. `JSON.DEL` and `JSON.FORGET` remove
+    /// what their path names, moving an array's later elements down one;
+    /// every other write changes what it names in place. An array verb that
+    /// shifts elements (`ARRPOP`, `ARRTRIM`, `ARRINSERT`) names the array, a
+    /// prefix of every index under it, so it overlaps whatever its class.
+    /// Only an unambiguous path position yields one; everything else
+    /// evaluates in full. A path that fails to compile never prunes (the
+    /// command fails with its own error).
     #[cfg(feature = "doc")]
     #[allow(clippy::wildcard_enum_match_arm, reason = "ADR-0143: column json_path")]
-    pub(super) fn json_mutation_path(
-        &self,
-        id: CommandId,
-        argv: &[&[u8]],
-    ) -> Option<inf_doc::PathProgram> {
-        let text: &[u8] = match id {
-            CommandId::JsonSet if argv.len() >= 4 => argv[2],
-            CommandId::JsonNumIncrBy | CommandId::JsonNumMultBy if argv.len() >= 4 => argv[2],
-            CommandId::JsonDel | CommandId::JsonForget if argv.len() >= 3 => argv[2],
+    pub(super) fn json_mutation_path(&self, id: CommandId, argv: &[&[u8]]) -> Option<PathMutation> {
+        // The plant: a removal read as a write in place.
+        let removes = if cfg!(inf_canary_verb_class_in_place) {
+            WriteClass::Keeps
+        } else {
+            WriteClass::Removes
+        };
+        let (text, class): (&[u8], WriteClass) = match id {
+            CommandId::JsonDel | CommandId::JsonForget if argv.len() >= 3 => (argv[2], removes),
+            CommandId::JsonSet
+            | CommandId::JsonNumIncrBy
+            | CommandId::JsonNumMultBy
+            | CommandId::JsonArrAppend
+            | CommandId::JsonArrInsert
+            | CommandId::JsonArrTrim
+            | CommandId::JsonMerge
+                if argv.len() >= 4 =>
+            {
+                (argv[2], WriteClass::Keeps)
+            }
             CommandId::JsonToggle | CommandId::JsonClear | CommandId::JsonArrPop
                 if argv.len() >= 3 =>
             {
-                argv[2]
+                (argv[2], WriteClass::Keeps)
             }
-            CommandId::JsonArrAppend | CommandId::JsonArrInsert | CommandId::JsonArrTrim
-                if argv.len() >= 4 =>
-            {
-                argv[2]
-            }
-            CommandId::JsonMerge if argv.len() >= 4 => argv[2],
             // With three args the trailing one is the value (legacy root
             // path) — ambiguous positions never prune.
-            CommandId::JsonStrAppend if argv.len() == 4 => argv[2],
+            CommandId::JsonStrAppend if argv.len() == 4 => (argv[2], WriteClass::Keeps),
             _ => return None,
         };
         let max_path_bytes = self.store.borrow().db(0)?.doc_max_path_bytes();
         let mut cache = self.node.path_cache.borrow_mut();
-        cache.get_or_compile(text, max_path_bytes).ok().cloned()
+        let program = cache.get_or_compile(text, max_path_bytes).ok()?.clone();
+        Some(PathMutation { program, class })
     }
 
     /// An empty reply buffer, recycled when possible.
@@ -464,7 +621,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         len
     }
 
-    // ---- durable-namespace execution (M2-S08, ADR-0015 D5/D6) ----
+    // ---- durable-namespace execution (ADR-0015 D5, D6) ----
 
     /// The wall anchor for `ExpireAt` record conversion (L7-injected).
     pub(super) fn wall_anchor(&self) -> WallAnchor {
@@ -755,7 +912,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             }
         }
         // Maintenance bracket, fabric named-ns row (ADR-0072 D3 /
-        // ADR-0076 D3 row 1): pre-half after admission, before execute;
+        // ADR-0227 D3 row 1): pre-half after admission, before execute;
         // commit-half after effect staging, before the reply queues. A
         // keyspace-level command brackets itself, as `db_bracket` says.
         #[cfg(feature = "doc")]
@@ -1055,7 +1212,7 @@ pub(super) enum NsApplyOutcome {
     Park,
 }
 
-/// Applies the internal `INF.NSFAN` DDL fan on a peer cell (M2-S08):
+/// Applies the internal `INF.NSFAN` DDL fan on a peer cell:
 /// `CREATE name mode fsync policy maxmemory id tier` / `DROP name epoch id
 /// mode` / `SET name …`, fields as the origin serialized them (`-` =
 /// none). Returns false for non-NSFAN.
@@ -2063,3 +2220,11 @@ mod parked_tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "doc"))]
+#[path = "write_class_tests.rs"]
+mod write_class_tests;
+
+#[cfg(all(test, feature = "doc"))]
+#[path = "zero_index_tests.rs"]
+mod zero_index_tests;

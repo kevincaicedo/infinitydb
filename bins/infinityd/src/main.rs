@@ -1330,6 +1330,7 @@ type Boot = Option<(
 )>;
 
 /// Cache refusal crosses the same boot Result before a listener can be created.
+/// The node holds the cell's boot arrival until its plane is built (ADR-0149 D1).
 fn boot_node_info(
     config: inf_server::ConfigStore,
     permit: inf_server::CacheBootPermit,
@@ -1545,11 +1546,31 @@ fn cell_main(
             },
             ack_wakes_per_turn: inf_server::limits::ACK_WAKES_PER_TURN,
         };
-        durable = Some((cfg, std::sync::Arc::clone(control)));
+        // The issuer's checks need no plane, so they refuse before the cell's
+        // boot arrival completes (ADR-0149 D1); `set_control` re-runs the
+        // wiring check on the built plane's same cell and cell count.
+        let issuer = or_exit!(
+            cell,
+            ckpt_issuer.ok_or("a durable boot minted no checkpoint issuer for this cell")
+        );
+        let issuer = or_exit!(cell, issuer.check_wiring(control, CellId(cell), args.cells.get()));
+        durable = Some((cfg, std::sync::Arc::clone(control), issuer));
     }
+    // Multi-cell dev-tier (kqueue, no wakeups) still parks briefly so a
+    // parked peer notices doorbells within the ceiling.
+    // These defaults are this binary's settings, not bounds: the bound is PARK_CEILING_MAX,
+    // which the flag's check and the ceiling's one constructor hold. Checked before the
+    // plane's build, so a refusal precedes the cell's boot arrival (ADR-0149 D1).
+    let park_us = if args.cells.get() > 1 { 500 } else { 5_000 };
+    let park = match args.park {
+        Some(ceiling) => ceiling,
+        None => or_exit!(cell, ParkCeiling::new(std::time::Duration::from_micros(park_us))),
+    };
     mark(15); // setup:plane
-    // A refused seed or timer assembly ends the cell's setup before its
-    // loop exists, and the cell's thread ends the process with its text.
+    // A refused build (its seed, executor, timers or plane start) ends the
+    // cell's setup before its loop exists and before its boot arrival
+    // completes, so no peer arms its listener (ADR-0149 D1); the cell's
+    // thread ends the process with its text.
     let built = ServerPlane::new(
         CellId(cell),
         args.cells.get(),
@@ -1568,11 +1589,7 @@ fn cell_main(
         plane.hold_tier_part(part);
     }
     let mut recovers = None;
-    if let Some((cfg, control)) = durable {
-        let issuer = or_exit!(
-            cell,
-            ckpt_issuer.ok_or("a durable boot minted no checkpoint issuer for this cell")
-        );
+    if let Some((cfg, control, issuer)) = durable {
         or_exit!(cell, plane.set_control(control, issuer));
         recovers = Some(cfg);
     }
@@ -1596,15 +1613,6 @@ fn cell_main(
     }
     #[cfg(target_os = "linux")]
     plane.set_park_flags(std::sync::Arc::clone(&wiring.park_flags));
-    // Multi-cell dev-tier (kqueue, no wakeups) still parks briefly so a
-    // parked peer notices doorbells within the ceiling.
-    // These defaults are this binary's settings, not bounds: the bound is PARK_CEILING_MAX,
-    // which the flag's check and the ceiling's one constructor hold.
-    let park_us = if args.cells.get() > 1 { 500 } else { 5_000 };
-    let park = match args.park {
-        Some(ceiling) => ceiling,
-        None => or_exit!(cell, ParkCeiling::new(std::time::Duration::from_micros(park_us))),
-    };
     let config = LoopConfig {
         park_default: park,
         remote_first_execute: args.remote_first_execute,

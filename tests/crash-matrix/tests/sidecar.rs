@@ -445,7 +445,7 @@ fn damaged_sidecar_body_rebuilds_one_index_and_boots() {
 
 /// F-L07-04 (full-codebase review, lane L07; ADR-0078 A1) at the
 /// recovery-driver tier: a trip during the `CatchUp` tail — planted
-/// through `idx_apply_trip`, the ADR-0076 D5 post-half backstop, in the
+/// through `idx_apply_trip`, the ADR-0139 D5 post-half backstop, in the
 /// first replayed bracket — turns the load into a rebuild. The cell
 /// never reports `Ready` over a tree the veto says stopped tracking the
 /// tail; the S05 machine rebuilds from zero. Row `degraded-tail-rebuilds`
@@ -463,7 +463,10 @@ fn a_tail_trip_turns_the_load_into_a_rebuild() {
     fault::disarm(inf_store::fault::IDX_APPLY_TRIP);
     boot.expect("a vetoed tree never refuses a boot (L2)");
     assert_eq!(fired, 1, "the planted trip fired once, in the replayed tail");
-    assert!(ks.idx_counters_total().degraded_trips >= 1, "the trip is counted (L10)");
+    // A loaded tree's stop discards every loaded tree: the trip is counted
+    // at the commit, each index rebuilt for `Degraded` (below), and no
+    // degrade counter moves in a replay (ADR-0223 D19).
+    assert_eq!(ks.idx_counters_total().degraded_trips, 0, "a replay's trip is no degrade");
 
     // The commit gate: pre-fix the loaded indexes committed cell-Ready
     // with the veto set — the shape a query would answer from.
@@ -505,5 +508,6 @@ fn a_tail_trip_turns_the_load_into_a_rebuild() {
         assert_eq!(ks.idx_degraded(NS, IndexId(id)), Some(false));
         assert_tree_matches_store(&ks, id, path, key_type);
     }
+    ks.assert_no_removal_degraded();
     receipt::verified("idx_apply_trip", "degraded-tail-rebuilds");
 }

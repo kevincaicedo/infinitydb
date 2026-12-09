@@ -14,7 +14,8 @@
 #
 # Two checks, both asserting their scope:
 #   1. Manifest grammar (no cargo; self-testable through INF_CHECK_ROOT):
-#      every Cargo.toml under crates/, bins/ and tests/ is scanned; a
+#      every Cargo.toml under crates/, bins/ and tests/ is scanned (a
+#      `features` array split over lines is read whole); a
 #      banned feature may appear only on a `[dev-dependencies]` edge or
 #      inside a `[features]` forwarder (`x = ["inf-foundation/fault-points"]`)
 #      that `default` does not reach. A normal edge, a `[target.*.dependencies]`
@@ -24,25 +25,37 @@
 #      is under test): for each fenced package, `cargo tree --workspace -e
 #      features,normal -i <package>` must list none of its banned
 #      features, and the two shipping packages resolved alone must not
-#      either.
+#      either. Then the workspace's whole graph, `cargo tree --workspace -e
+#      features,normal` (what `cargo build --workspace` builds), and each
+#      shipping package's own, `cargo tree -p <package> -e features,normal`,
+#      must enable no `bench-*` feature of any package: a bench feature is
+#      never shipped, by its name, so a new crate's needs no row here.
 #
 # `inf-store`'s `test-support` (ADR-0139 D2) is fenced the same way: it
 # exports constructors that forge what only the engine may build (an
 # `AliasView` with no enumeration behind it), for bare-tree suites. So is
 # `inf-doc`'s (ADR-0217 D8): the reference model's decode and the located
-# walk, which read a document with no meter a caller must hold.
+# walk, which read a document with no meter a caller must hold. So is every
+# `bench-*` feature, by the pattern: `inf-wire`'s `bench-fixture` (a command
+# table row no client of a shipped node may reach) and its forwarder on
+# `inf-server`, and `inf-server`'s `bench-diagnostics` (never a shipping
+# build).
 set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=source-files.sh
 . "$SCRIPT_DIR/source-files.sh"
 cd "${INF_CHECK_ROOT:-$SCRIPT_DIR/..}"
 
-BANNED='collision-oracle|fault-points|test-support'
+# A cargo feature name may hold `_`, `.`, `+` and capitals: a bench feature is
+# `bench-` and anything a quoted name holds.
+BENCH='bench-[^"]+'
+BANNED="collision-oracle|fault-points|test-support|$BENCH"
 # Resolver rows: `<package>:<its banned features>`.
 # `inf-runtime` and `inf-server` forward `fault-points` (the fabric gate's
 # first-generation hook and wrap count): fenced the same way.
 FENCED=('inf-foundation:collision-oracle|fault-points' 'inf-store:collision-oracle|test-support'
-    'inf-runtime:fault-points' 'inf-server:fault-points|test-support' 'inf-doc:test-support')
+    'inf-runtime:fault-points' "inf-server:fault-points|test-support|$BENCH"
+    'inf-doc:test-support' "inf-wire:$BENCH")
 fail=0
 
 manifests=()
@@ -71,9 +84,9 @@ for f in "${manifests[@]}"; do
         function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
         function is_banned_feature_list(s) {
             # `"fault-points"`, `"inf-foundation/fault-points"`, `"inf-foundation?/fault-points"`
-            return s ~ ("\"([a-z-]+\\??/)?(" banned ")\"")
+            return s ~ ("\"([A-Za-z0-9_.+-]+\\??/)?(" banned ")\"")
         }
-        BEGIN { section = ""; feat = ""; collecting = 0 }
+        BEGIN { section = ""; feat = ""; collecting = 0; edge = 0 }
         /^[[:space:]]*#/ { next }
         /^[[:space:]]*\[/ {
             line = $0; sub(/^[[:space:]]*\[/, "", line); sub(/\].*$/, "", line)
@@ -81,10 +94,21 @@ for f in "${manifests[@]}"; do
             else if (line ~ /^(target\.[^.]+\.)?(dev|build)-dependencies(\.|$)/) section = "exempt"
             else if (line == "features") section = "features"
             else section = "other"
-            collecting = 0
+            collecting = 0; edge = 0
             next
         }
         section == "normal" {
+            # A `features = [` array split over lines is read whole, from its
+            # first line to the one that closes it.
+            if (edge) {
+                acc = acc " " trim($0)
+                if ($0 ~ /\]/) { edge = 0; if (is_banned_feature_list(acc)) print "V " at ": " acc }
+                next
+            }
+            if ($0 ~ /features[[:space:]]*=[[:space:]]*\[[^]]*$/) {
+                edge = 1; at = NR; acc = trim($0)
+                next
+            }
             if ($0 ~ /features[[:space:]]*=/ && is_banned_feature_list($0)) {
                 print "V " NR ": " trim($0)
             }
@@ -96,7 +120,7 @@ for f in "${manifests[@]}"; do
                 if ($0 ~ /\]/) { defs[feat] = acc; collecting = 0 }
                 next
             }
-            if (match($0, /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=/)) {
+            if (match($0, /^[[:space:]]*[A-Za-z0-9_.+-]+[[:space:]]*=/)) {
                 feat = substr($0, RSTART, RLENGTH); sub(/[[:space:]]*=$/, "", feat); feat = trim(feat)
                 acc = $0
                 if ($0 ~ /\]/) { defs[feat] = acc } else { collecting = 1 }
@@ -112,7 +136,7 @@ for f in "${manifests[@]}"; do
                     cur = queue[qi++]
                     if (cur in fwd) print "D default reaches forwarder " cur
                     def = defs[cur]
-                    while (match(def, /"[A-Za-z0-9_-]+"/)) {
+                    while (match(def, /"[A-Za-z0-9_.+-]+"/)) {
                         dep = substr(def, RSTART + 1, RLENGTH - 2)
                         def = substr(def, RSTART + RLENGTH)
                         if ((dep in defs) && !(dep in seen)) { seen[dep] = 1; queue[++qn] = dep }
@@ -164,10 +188,50 @@ if [ -z "${INF_CHECK_ROOT:-}" ] && command -v cargo >/dev/null 2>&1; then
                 fail=1
             fi
         done
-        features=$(printf '%s\n' "$tree" | sed -n "s/^[^a-z]*$fenced_pkg feature \"\([a-z-]*\)\".*/\1/p" | sort -u | paste -sd, -)
+        features=$(printf '%s\n' "$tree" | sed -n "s/^[^a-z]*$fenced_pkg feature \"\([^\"]*\)\".*/\1/p" | sort -u | paste -sd, -)
         resolver="${resolver}workspace normal-edge $fenced_pkg features = {${features:-none}}; "
     done
-    resolver="${resolver}infinityd, inf clean"
+    bench_found=0
+    # The workspace's whole graph: what `cargo build --workspace` builds, so a
+    # bench feature there ships though neither package's own graph enables it.
+    graph=$(cargo tree --workspace -e features,normal 2>&1) || {
+        echo "SHIPPING-FEATURE SCOPE ERROR: cargo tree --workspace failed:"
+        echo "$graph" | sed 's/^/    /'
+        exit 1
+    }
+    for pkg in infinityd inf; do
+        if ! printf '%s\n' "$graph" | grep -q "^$pkg v"; then
+            echo "SHIPPING-FEATURE SCOPE ERROR: the workspace's graph does not resolve $pkg"
+            exit 1
+        fi
+    done
+    if printf '%s\n' "$graph" | grep -E "feature \"$BENCH\"" >/dev/null; then
+        echo "SHIPPING-FEATURE violation: the workspace's normal-edge graph enables a bench feature:"
+        printf '%s\n' "$graph" | grep -E "feature \"$BENCH\"" | sed 's/^/    /'
+        fail=1 bench_found=1
+    fi
+    for pkg in infinityd inf; do
+        graph=$(cargo tree -p "$pkg" -e features,normal 2>&1) || {
+            echo "SHIPPING-FEATURE SCOPE ERROR: cargo tree -p $pkg failed:"
+            echo "$graph" | sed 's/^/    /'
+            exit 1
+        }
+        if ! printf '%s\n' "$graph" | grep -q "^$pkg v"; then
+            echo "SHIPPING-FEATURE SCOPE ERROR: cargo tree did not resolve $pkg"
+            exit 1
+        fi
+        if printf '%s\n' "$graph" | grep -E "feature \"$BENCH\"" >/dev/null; then
+            echo "SHIPPING-FEATURE violation: $pkg alone resolves a bench feature:"
+            printf '%s\n' "$graph" | grep -E "feature \"$BENCH\"" | sed 's/^/    /'
+            fail=1 bench_found=1
+        fi
+    done
+    # The scope line calls the graphs clean only when this pass found nothing.
+    if [ "$bench_found" -eq 0 ]; then
+        resolver="${resolver}no bench-* feature in the workspace's, infinityd's or inf's normal-edge graph"
+    else
+        resolver="${resolver}a bench-* feature resolved (above)"
+    fi
 fi
 
 scope="${#manifests[@]} manifests scanned, $forwarders forwarder feature(s) declared; resolver: $resolver"

@@ -124,7 +124,7 @@ impl SealMarks {
     /// or at the cap merged into the back.
     fn push(&mut self, addr: LogicalAddr, ro: LogicalAddr) {
         while self.marks.front().is_some_and(|mark| mark.0 <= ro) {
-            self.marks.pop_front();
+            let _stale = self.marks.pop_front(); // an address copy the boundary passed
         }
         debug_assert!(
             self.marks.back().is_none_or(|back| back.0 < addr),
@@ -140,7 +140,7 @@ impl SealMarks {
 
     /// Pops the oldest mark: a seal step passed or took it.
     pub(crate) fn pop_front(&mut self) {
-        self.marks.pop_front();
+        let _passed = self.marks.pop_front(); // the caller read it through `front`
     }
 
     /// Marks held, at most `SEAL_MARKS_MAX`.

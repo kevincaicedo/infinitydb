@@ -9,7 +9,7 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::path::Path;
 
-use compat::harness::{infinityd, oracle, read_frames};
+use compat::harness::{HANG_BOUND, infinityd, oracle, read_frames};
 use inf_foundation::CellId;
 use inf_store::SlotRouter;
 
@@ -54,7 +54,7 @@ fn other_cell_connection(node: &mut TcpStream) -> TcpStream {
     for _ in 0..64 {
         let mut peer =
             TcpStream::connect(node.peer_addr().expect("node address")).expect("connect");
-        peer.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("timeout");
+        peer.set_read_timeout(Some(HANG_BOUND)).expect("timeout");
         if connection_cell(&mut peer) != first {
             return peer;
         }

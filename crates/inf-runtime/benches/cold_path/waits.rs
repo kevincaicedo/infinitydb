@@ -124,6 +124,7 @@ use inf_runtime::heap::{ArrayBuilt, FixedArray, HeapEntry, IndexedHeap};
 
 use super::plant;
 use super::rates::{MASK_14, ONE_LEVEL_SLOTS, SlabLevels, rate_loop};
+use super::route_draw::{ROUTE_SEED, ROUTE_WARM_UP};
 
 /// A wait leg: the store and operation its step drives.
 #[derive(Clone, Copy)]
@@ -500,13 +501,6 @@ const _: () =
     assert!(directory_levels(ROUTES_159744.entries_max() as u64, MAP_CHUNK_SLOTS_MAX) == 2);
 const _: () =
     assert!(directory_levels(ROUTES_159744.entries_max() as u64 - 1, MAP_CHUNK_SLOTS_MAX) == 2);
-
-/// The draw's fixed seed: every counter leg, its twin and its walk depth
-/// replay one stream.
-const ROUTE_SEED: u64 = 11;
-/// The ops run before the counted loop, in live counts: a live key outlives
-/// them with probability e⁻⁸, so the live set is the draw's steady one.
-const ROUTE_WARM_UP: u64 = 8;
 
 impl Routes {
     fn cap(self) -> Cap {
@@ -897,8 +891,7 @@ fn hook_rounds(order: Order, waits: Waits) -> (HookRounds, Rc<CapCensus>) {
         handles.push(slot.publish([0; 6]));
     }
     let fill = WaitEntry { lsn: 0, node: handles[0] };
-    let capacity = u32::try_from(count).expect("a round's waits fit a u32");
-    let mut array = FixedArray::builder(capacity, fill).expect("a heap's layout");
+    let mut array = FixedArray::builder(waits.node_cap(), fill).expect("a heap's layout");
     let entries = loop {
         match array.step() {
             ArrayBuilt::More(next) => array = next,

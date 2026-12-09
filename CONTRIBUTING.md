@@ -240,12 +240,13 @@ just deny
 `scripts/` (dependency DAG, cell deny-list, fault points, fsync fail-stop,
 panic policy, release-assert inventory, unsafe inventory and crate roots,
 shipping features, file length and line width, lint ratchet and scopes,
-documentation links); the gates' own self-test, which runs each gate on
-planted cases and requires each to exit non-zero (a case written with
-`expect_red_because` also requires its cause in the gate's output); clippy
-with `-D warnings`; and the tests of the workspace and of two feature sets,
-each test a process of its own under `cargo nextest run`, which runs every
-test binary even after a red, and their doctests under `cargo test --doc`.
+documentation links); clippy with `-D warnings`; the gates' own self-test,
+after clippy so a compile or lint red stops the run first, which runs each
+gate on planted cases and requires each to exit non-zero (a case written
+with `expect_red_because` also requires its cause in the gate's output);
+and the tests of the workspace and of two feature sets, each test a process
+of its own under `cargo nextest run`, which runs every test binary even
+after a red, and their doctests under `cargo test --doc`.
 The `check` recipe in the [`justfile`](justfile) is the exact list. While
 you edit one crate, its clippy and `cargo nextest run -p <crate>` are the
 quick loop.
@@ -321,15 +322,13 @@ mechanically; the rest is enforced in review via the
 ## Unsafe code
 
 In the crates built from the workspace's `src/lib.rs`, `src/main.rs` and
-`src/bin/*.rs` roots, `unsafe` is allowed only in the four audited leaf
-crates (`inf-simd`, `inf-alloc`, `inf-fabric`, `inf-runtime`'s
-`affinity`, `cold`, `driver`, `executor`, `net`, `kqueue`, `uring` and
-`signal` modules) and in a few named, module-scoped regions listed in
-[InfinityStyle § Unsafe Rust](docs/INFINITY_STYLE.md#unsafe-rust); every
-other such root forbids it, and `scripts/check-unsafe-roots.sh` enforces
-the list. Build scripts, fuzz targets, integration tests and benchmarks
-are crate roots of their own, which the gate does not read, and some
-tests and benchmarks use `unsafe`. If you add or change unsafe code:
+`src/bin/*.rs` roots, `unsafe` is allowed only in the audited crates and
+modules that [InfinityStyle § Unsafe Rust](docs/INFINITY_STYLE.md#unsafe-rust)
+lists; every other such root forbids it, and
+`scripts/check-unsafe-roots.sh` reads that list against the tree. Build
+scripts, fuzz targets, integration tests and benchmarks are crate roots of
+their own, which the gate does not read, and some tests and benchmarks use
+`unsafe`. If you add or change unsafe code:
 
 - Add a `// SAFETY:` comment on every `unsafe` block explaining the invariant
   (the `undocumented_unsafe_blocks` clippy lint is denied).

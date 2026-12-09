@@ -109,6 +109,13 @@ impl Server {
         stream
     }
 
+    /// A connection the node has answered one `PING` on, so it holds it.
+    fn connect_held(&self) -> Held {
+        let mut stream = self.connect();
+        assert_eq!(call(&mut stream, &[b"PING"]), b"+PONG\r\n", "the node holds the connection");
+        Held(stream)
+    }
+
     /// Stops the process: it reads nothing until [`Server::resume`].
     fn stop(&self) {
         assert!(signal(self.child.id(), "-STOP"), "SIGSTOP");
@@ -256,8 +263,14 @@ fn set_option<T>(stream: &TcpStream, option: libc::c_int, value: &T) {
     assert_eq!(status, 0, "setsockopt {option}: {}", std::io::Error::last_os_error());
 }
 
+/// A connection the node holds ([`Server::connect_held`]): only one may be
+/// reset, since a reset of one still in the listen backlog can drop it,
+/// bytes and all, before the node accepts it, and its bytes never run.
+struct Held(TcpStream);
+
 /// Closes `stream` with a reset: `SO_LINGER` 0, then the close.
-fn reset(stream: TcpStream) {
+fn reset(stream: Held) {
+    let Held(stream) = stream;
     set_option(&stream, libc::SO_LINGER, &libc::linger { l_onoff: 1, l_linger: 0 });
     drop(stream);
 }
@@ -453,8 +466,8 @@ fn a_slow_reader_that_quits_before_its_fin_reads_every_reply() {
 fn a_reset_pipeline_is_run_unanswered() {
     let server = Server::spawn(2, "hc9");
     let names = names("hc9", 100);
-    let client = server.connect();
-    let mut writer = client.try_clone().expect("clone");
+    let client = server.connect_held();
+    let mut writer = client.0.try_clone().expect("clone");
     server.stop();
     writer.write_all(&sets(&names)).expect("write");
     drop(writer);
@@ -477,10 +490,10 @@ fn a_namespace_bound_reset_runs_its_queue() {
     // One hash tag, so every name has one owner and a batch `EXISTS` is one
     // cell's.
     let names = names("{queue}", 1_000);
-    let mut client = server.connect();
-    assert_eq!(call(&mut client, &[b"INF.NS", b"USE", b"queued"]), b"+OK\r\n");
+    let mut client = server.connect_held();
+    assert_eq!(call(&mut client.0, &[b"INF.NS", b"USE", b"queued"]), b"+OK\r\n");
     server.stop();
-    client.write_all(&sets(&names)).expect("write");
+    client.0.write_all(&sets(&names)).expect("write");
     reset(client);
     server.resume();
     assert_all_land(&server, Some(b"queued"), &names, "the bound client's SETs");
@@ -496,7 +509,7 @@ fn a_stall_runs_the_bytes_of_connections_closed_during_it() {
     let server = Server::spawn(1, "stall");
     let mut sleeper = server.connect();
     let mut fin = server.connect();
-    let reset_client = server.connect();
+    let reset_client = server.connect_held();
     let fin_names = names("stall-fin", 100);
     let reset_names = names("stall-reset", 100);
     sleeper.write_all(&wire(&[b"DEBUG", b"SLEEP", b"1"])).expect("write");
@@ -507,7 +520,7 @@ fn a_stall_runs_the_bytes_of_connections_closed_during_it() {
     fin.shutdown(Shutdown::Write).expect("FIN");
     let mut bytes = wire(&[b"CLIENT", b"SETNAME", b"ghost2"]);
     bytes.extend(sets(&reset_names));
-    let mut writer = reset_client.try_clone().expect("clone");
+    let mut writer = reset_client.0.try_clone().expect("clone");
     writer.write_all(&bytes).expect("write");
     drop(writer);
     reset(reset_client);

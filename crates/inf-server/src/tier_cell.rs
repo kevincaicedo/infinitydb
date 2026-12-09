@@ -475,8 +475,9 @@ pub(crate) struct TierCell<F: SegmentFs> {
     #[cfg(inf_canary_grant_return_at_drop)]
     parked: Vec<Box<TierNs<F>>>,
     /// Installs and drops that met a position its grant says cannot be
-    /// there (F2, F3): zero while a position is granted again only after
-    /// every cell's receipt.
+    /// there: zero while a position is granted again only after every
+    /// cell's receipt, and a cell's store holds a tiered table iff its
+    /// position is Live with that id.
     position_conflicts: u64,
     /// The custody engine (ADR-0055): one per cell, built at the first
     /// tiered materialization, sized from that namespace's
@@ -517,7 +518,7 @@ enum Position<F: SegmentFs> {
     /// A dropped namespace's owner, held until every child owner has
     /// ended: no plan, group or cold plan from the drop on. `release` is
     /// the drop's catalog epoch, before which no file of it is unlinked
-    /// (ADR-0100 D5).
+    /// (ADR-0189 D9).
     Draining { ns: Box<TierNs<F>>, release: u64, phase: DrainPhase },
 }
 
@@ -638,6 +639,16 @@ pub(crate) enum InstallRefused {
     /// The grant's position holds an owner on this cell: unreachable while
     /// a position is granted again only after every cell's receipt.
     Occupied,
+}
+
+/// The reason in an operator's words, for the boot error that names it.
+impl core::fmt::Display for InstallRefused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            InstallRefused::NotDeclared => "the grant directory names no declared grant for it",
+            InstallRefused::Occupied => "its grant's position already holds an owner on this cell",
+        })
+    }
 }
 
 /// An admitted install: the position the directory names Declared for
@@ -940,7 +951,8 @@ impl<F: SegmentFs> TierCell<F> {
     /// owner ends. Its stalled writers are woken, to find no Live
     /// namespace; a dropped holder releases the turn, so the next pass
     /// starts after the namespace served last. `false`, counted, when no
-    /// Live owner names `ns` (the store and the table disagree, F3).
+    /// Live owner names `ns` (the store and the table disagree: a store
+    /// holds a tiered table iff its position is Live with that id).
     pub fn drain(&mut self, ns: NsId, release: u64) -> bool {
         let positions = &self.positions;
         let Some(at) = self.live.iter().position(|&pos| live_id(positions, pos) == ns.0) else {
@@ -1232,7 +1244,7 @@ impl<F: SegmentFs + Clone> TierCell<F> {
         let Some(&pos) = self.live.get(at) else { return Ok((0, None)) };
         let Some(t) = live_at_mut(&mut self.positions, pos) else { return Ok((0, None)) };
         let Some(table) = ks.tiered_store_mut(t.ns) else {
-            // A Live owner always has its table (F3, checked in MAINTAIN).
+            // A Live owner always has its table (checked in MAINTAIN).
             return Ok((0, None));
         };
         let mut units = 0u32;

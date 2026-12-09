@@ -445,7 +445,9 @@ impl<'u> JsonGather<'u> {
 
     /// The reply at its turn: the legs still in flight settled in leg order
     /// (or, after a verdict, drained), then the served array or the verdict.
-    /// Every leg sent is awaited once, so each gives its unit back.
+    /// Every leg sent is awaited once: both loops pop `flight` until it is
+    /// empty, so no check follows them. A leg's unit comes back at its
+    /// wait's end either way, as a dropped wait gives its unit back.
     pub(super) async fn finish<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         self,
         shared: &Shared<O, F>,
@@ -468,7 +470,6 @@ impl<'u> JsonGather<'u> {
                 shared.recycle_reply_buf(dropped.into_bytes());
             }
         }
-        debug_assert!(flight.is_empty(), "every leg sent was awaited");
         reply
     }
 }

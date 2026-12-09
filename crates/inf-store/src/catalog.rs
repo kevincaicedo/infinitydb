@@ -433,12 +433,7 @@ impl NsCatalog {
         let mut entries = Vec::new();
         for _ in 0..count {
             let entry = decode_entry(&mut r, version)?;
-            if entries.iter().any(|e: &NsSpec| e.id == entry.id) {
-                return Err(CatalogError::DuplicateId(entry.id.0));
-            }
-            if entry.id.0 >= next_id {
-                return Err(CatalogError::IdNotIssued { id: entry.id.0, next_id });
-            }
+            validate_entry_id(entry.id.0, next_id, &entries)?;
             entries.push(entry);
         }
         let index = if version >= CATALOG_VERSION_V3 {
@@ -492,7 +487,11 @@ fn encode_parts(
     out.push(version);
     out.extend_from_slice(&next_id.to_le_bytes());
     out.extend_from_slice(&len_u32(entries.len()).to_le_bytes());
-    for entry in entries {
+    for (at, entry) in entries.iter().enumerate() {
+        debug_assert!(
+            validate_entry_id(entry.id.0, next_id, &entries[..at]).is_ok(),
+            "the writer emits each id once, below the counter that issued it"
+        );
         encode_entry(entry, &mut out);
     }
     if version >= CATALOG_VERSION_V3 {
@@ -528,6 +527,19 @@ fn encode_entry(e: &NsSpec, out: &mut Vec<u8>) {
     }
     out.extend_from_slice(&len_u16(e.name.len()).to_le_bytes());
     out.extend_from_slice(&e.name);
+}
+
+/// A live entry's id against the entries before it and the counter, the
+/// rule both sides check: each id once, and below `next_id` — an id at or
+/// above it is one the counter would issue again (ADR-0148 D4).
+fn validate_entry_id(id: u32, next_id: u32, before: &[NsSpec]) -> Result<(), CatalogError> {
+    if before.iter().any(|e| e.id.0 == id) {
+        return Err(CatalogError::DuplicateId(id));
+    }
+    if id >= next_id {
+        return Err(CatalogError::IdNotIssued { id, next_id });
+    }
+    Ok(())
 }
 
 /// The v4 tombstone rules (ADR-0100 D1): strictly ascending, each a named
@@ -616,7 +628,25 @@ fn len_u32(len: usize) -> u32 {
     u32::try_from(len).expect("catalog count exceeds its u32 width")
 }
 
+/// The index section, its counters and records checked against the rules its
+/// decoder refuses by: a writer never emits what the next boot refuses.
 fn encode_index_section(index: &IndexCatalog, out: &mut Vec<u8>) {
+    debug_assert!(
+        validate_index_counters(index.next_id, index.next_generation).is_ok(),
+        "the writer's index counters sit at or above their floors"
+    );
+    for (at, record) in index.entries.iter().enumerate() {
+        debug_assert!(
+            validate_index_identity(record, index, &index.entries[..at]).is_ok(),
+            "the writer emits each index once, below the counters that issued it"
+        );
+    }
+    encode_index_section_unchecked(index, out);
+}
+
+/// The index section's bytes, its rules unchecked: the writer's own body,
+/// and the decoder tests' way to emit what a writer past the rules would.
+fn encode_index_section_unchecked(index: &IndexCatalog, out: &mut Vec<u8>) {
     out.extend_from_slice(&index.next_id.to_le_bytes());
     out.extend_from_slice(&index.next_generation.to_le_bytes());
     out.extend_from_slice(&len_u32(index.entries.len()).to_le_bytes());
@@ -645,9 +675,7 @@ fn decode_index_section(
 ) -> Result<IndexCatalog, CatalogError> {
     let next_id = r.u32_le()?;
     let next_generation = r.u64_le()?;
-    if next_id < FIRST_INDEX_ID || next_generation < FIRST_INDEX_GENERATION {
-        return Err(CatalogError::InvalidIndexRecord("counter below its floor"));
-    }
+    validate_index_counters(next_id, next_generation)?;
     let count = r.u32_le()?;
     if count as usize > INDEXES_PER_NODE_MAX {
         return Err(CatalogError::InvalidIndexRecord("index count above the node cap"));
@@ -655,21 +683,43 @@ fn decode_index_section(
     if count > 0 && !cfg!(feature = "doc") {
         return Err(CatalogError::IndexesRequireDocBuild);
     }
-    let mut entries: Vec<IndexSpec> = Vec::new();
+    let mut index = IndexCatalog { next_id, next_generation, entries: Vec::new() };
     for _ in 0..count {
         let entry = decode_index_record(r, ns_entries)?;
-        if entry.id.0 >= next_id || entry.generation >= next_generation {
-            return Err(CatalogError::InvalidIndexRecord("counter regressed below a record"));
-        }
-        if entries.iter().any(|e| e.id == entry.id) {
-            return Err(CatalogError::DuplicateIndexId(entry.id.0));
-        }
-        if entries.iter().any(|e| e.ns == entry.ns && e.name == entry.name) {
-            return Err(CatalogError::InvalidIndexRecord("duplicate index name in namespace"));
-        }
-        entries.push(entry);
+        validate_index_identity(&entry, &index, &index.entries)?;
+        index.entries.push(entry);
     }
-    Ok(IndexCatalog { next_id, next_generation, entries })
+    Ok(index)
+}
+
+/// The index counters against their floors, the rule both sides check: ids
+/// and generations are issued from one, so a counter below it is corrupt.
+fn validate_index_counters(next_id: u32, next_generation: u64) -> Result<(), CatalogError> {
+    if next_id < FIRST_INDEX_ID || next_generation < FIRST_INDEX_GENERATION {
+        return Err(CatalogError::InvalidIndexRecord("counter below its floor"));
+    }
+    Ok(())
+}
+
+/// A record against the counters of `index` and the records before it, the
+/// rule both sides check: its id and generation below their counters (one at
+/// or above is one the allocator would issue again; ADR-0015 D2), its id
+/// once, and its name once in its namespace.
+fn validate_index_identity(
+    record: &IndexSpec,
+    index: &IndexCatalog,
+    before: &[IndexSpec],
+) -> Result<(), CatalogError> {
+    if record.id.0 >= index.next_id || record.generation >= index.next_generation {
+        return Err(CatalogError::InvalidIndexRecord("counter regressed below a record"));
+    }
+    if before.iter().any(|e| e.id == record.id) {
+        return Err(CatalogError::DuplicateIndexId(record.id.0));
+    }
+    if before.iter().any(|e| e.ns == record.ns && e.name == record.name) {
+        return Err(CatalogError::InvalidIndexRecord("duplicate index name in namespace"));
+    }
+    Ok(())
 }
 
 fn decode_index_record(
@@ -954,6 +1004,28 @@ mod tests {
         out
     }
 
+    /// A v2 payload past the writer's id rule: what a writer that broke it
+    /// would emit, for the decoder's refusals.
+    fn encode_ids_unchecked(cat: &NsCatalog) -> Vec<u8> {
+        let mut out = vec![CATALOG_VERSION];
+        out.extend_from_slice(&cat.next_id.to_le_bytes());
+        out.extend_from_slice(&len_u32(cat.entries.len()).to_le_bytes());
+        for e in &cat.entries {
+            encode_entry(e, &mut out);
+        }
+        out
+    }
+
+    /// The writer checks the id rule its decoder refuses by: an id the
+    /// counter did not issue fails at the write, not at the next boot.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the writer emits each id once, below the counter that issued it")]
+    fn the_writer_refuses_an_id_the_counter_did_not_issue() {
+        let ahead = vec![entry(17, b"ahead", NsMode::Memory)];
+        let _ = NsCatalog { next_id: 17, entries: ahead, ..NsCatalog::empty() }.encode();
+    }
+
     /// The section's size is what it encodes to, and a payload from its
     /// parts is the catalog's own.
     #[test]
@@ -1059,12 +1131,13 @@ mod tests {
         let mut e = entry(16, b"ledger", NsMode::Durable);
         e.fsync = Some(FsyncClass::Always);
         let cat = NsCatalog {
-            next_id: 17,
+            next_id: 18,
             entries: vec![e, entry(17, b"cache", NsMode::Memory)],
             index: IndexCatalog::default(),
             dropped: Vec::new(),
         };
         let buf = cat.encode();
+        assert_eq!(NsCatalog::decode(&buf).as_ref(), Ok(&cat), "the whole payload decodes");
         for cut in 0..buf.len() {
             assert!(NsCatalog::decode(&buf[..cut]).is_err(), "cut at {cut} must not decode");
         }
@@ -1208,7 +1281,8 @@ mod tests {
             index: IndexCatalog::default(),
             dropped: Vec::new(),
         };
-        assert_eq!(NsCatalog::decode(&cat.encode()), Err(CatalogError::DuplicateId(16)));
+        let refused = NsCatalog::decode(&encode_ids_unchecked(&cat));
+        assert_eq!(refused, Err(CatalogError::DuplicateId(16)));
     }
 
     /// Boot's counter check (ADR-0148 D4): a live id at or above `next_id`
@@ -1224,7 +1298,8 @@ mod tests {
                 dropped: Vec::new(),
             };
             let refused = CatalogError::IdNotIssued { id, next_id };
-            assert_eq!(NsCatalog::decode(&cat.encode()), Err(refused), "id {id}, next {next_id}");
+            let decoded = NsCatalog::decode(&encode_ids_unchecked(&cat));
+            assert_eq!(decoded, Err(refused), "id {id}, next {next_id}");
         }
         let last = NsCatalog {
             next_id: u32::MAX,
@@ -1370,6 +1445,60 @@ mod tests {
             }
         }
 
+        /// A v3 payload past the writer's index rules: what a writer that
+        /// broke them would emit, for the decoder's refusals.
+        fn encode_index_unchecked(cat: &NsCatalog) -> Vec<u8> {
+            let mut out = vec![CATALOG_VERSION_V3];
+            out.extend_from_slice(&cat.next_id.to_le_bytes());
+            out.extend_from_slice(&len_u32(cat.entries.len()).to_le_bytes());
+            for e in &cat.entries {
+                encode_entry(e, &mut out);
+            }
+            encode_index_section_unchecked(&cat.index, &mut out);
+            out
+        }
+
+        /// The writer checks each index rule its decoder refuses by: a
+        /// counter below its floor, a record at or above a counter, a twin
+        /// id and a twin name each fail at the write, not at the next boot.
+        /// Each row's payload is the decoder's refusal, so the two sides
+        /// read one rule.
+        #[test]
+        #[cfg(debug_assertions)]
+        fn the_writer_refuses_index_sections_its_decoder_refuses() {
+            const COUNTERS: &str = "the writer's index counters sit at or above their floors";
+            const IDENTITY: &str =
+                "the writer emits each index once, below the counters that issued it";
+            let ok = idx(1, 16, b"by-price", IndexState::Ready, IndexKeyType::F64);
+            let section = |next_id: u32, next_generation: u64, entries: Vec<IndexSpec>| NsCatalog {
+                next_id: 17,
+                entries: vec![entry(16, b"docs", NsMode::Memory)],
+                index: IndexCatalog { next_id, next_generation, entries },
+                dropped: Vec::new(),
+            };
+            let twin_id = IndexSpec { name: b"other".to_vec(), ..ok.clone() };
+            let twin_name = IndexSpec { id: IndexId(2), generation: 6, ..ok.clone() };
+            let rows = [
+                ("id counter at zero", section(0, 9, Vec::new()), COUNTERS),
+                ("generation counter at zero", section(9, 0, Vec::new()), COUNTERS),
+                ("id at its counter", section(1, 9, vec![ok.clone()]), IDENTITY),
+                ("generation at its counter", section(9, 3, vec![ok.clone()]), IDENTITY),
+                ("twin id", section(9, 9, vec![ok.clone(), twin_id]), IDENTITY),
+                ("twin name", section(9, 9, vec![ok.clone(), twin_name]), IDENTITY),
+            ];
+            for (row, cat, expected) in rows {
+                assert!(NsCatalog::decode(&encode_index_unchecked(&cat)).is_err(), "{row}");
+                let panic = std::panic::catch_unwind(|| cat.encode()).expect_err(row);
+                let text = panic
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                assert_eq!(text, expected, "{row}");
+            }
+            let _ = section(9, 9, vec![ok]).encode();
+        }
+
         #[test]
         fn index_program_limit_round_trips_at_equality_and_refuses_above() {
             let mut spec = idx(1, 0, &[b'n'; 128], IndexState::Ready, IndexKeyType::Utf8);
@@ -1428,7 +1557,7 @@ mod tests {
             let mut e = entry(16, b"ledger", NsMode::Durable);
             e.fsync = Some(FsyncClass::Always);
             let cat = NsCatalog {
-                next_id: 17,
+                next_id: 18,
                 entries: vec![e.clone(), entry(17, b"cache", NsMode::Memory)],
                 index: IndexCatalog::default(),
                 dropped: Vec::new(),
@@ -1541,19 +1670,20 @@ mod tests {
             // Duplicate id / duplicate (ns, name).
             let twin_id = IndexSpec { name: b"other".to_vec(), ..ok.clone() };
             assert_eq!(
-                NsCatalog::decode(&base(with(vec![ok.clone(), twin_id])).encode()),
+                NsCatalog::decode(&encode_index_unchecked(&base(with(vec![ok.clone(), twin_id])))),
                 Err(CatalogError::DuplicateIndexId(1))
             );
             let twin_name = IndexSpec { id: IndexId(2), ..ok.clone() };
+            let twins = base(with(vec![ok.clone(), twin_name]));
             assert_eq!(
-                NsCatalog::decode(&base(with(vec![ok.clone(), twin_name])).encode()),
+                NsCatalog::decode(&encode_index_unchecked(&twins)),
                 Err(CatalogError::InvalidIndexRecord("duplicate index name in namespace"))
             );
             // Counter regression: a record at/above its allocator.
             let regressed =
                 IndexCatalog { next_id: 1, next_generation: 100, entries: vec![ok.clone()] };
             assert_eq!(
-                NsCatalog::decode(&base(regressed).encode()),
+                NsCatalog::decode(&encode_index_unchecked(&base(regressed))),
                 Err(CatalogError::InvalidIndexRecord("counter regressed below a record"))
             );
             // A fenced-out program (the shared gauntlet at the trust
@@ -1643,7 +1773,7 @@ mod tests {
                 entries: Vec::new(),
             });
             assert_eq!(
-                NsCatalog::decode(&floor.encode()),
+                NsCatalog::decode(&encode_index_unchecked(&floor)),
                 Err(CatalogError::InvalidIndexRecord("counter below its floor"))
             );
             let _ = FIRST_INDEX_ID; // floor constant referenced by the rule above

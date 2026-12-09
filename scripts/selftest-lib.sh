@@ -9,12 +9,14 @@
 # lints the groups' fixtures, runs every group in a process of its own, at most
 # CARGO_BUILD_JOBS (default 4) at once and each at CARGO_BUILD_JOBS=1, prints
 # their output in file order, folds their counts and names the longest group
-# with its seconds on the OK line. Under a job pool CARGO_MAKEFLAGS names
-# (`--jobserver-auth=fifo:<path>`, scripts/check-stage.sh's), a group beyond
-# the first running holds one of its tokens: each group waits on the line's own
-# token and the pool's at once (job_token.py) and gives the token back when it
-# ends, so the self-test computes on no more than its pool, and at one token
-# its groups run one at a time and end. A pool it cannot open exits 2.
+# with its seconds on the OK line; a group with a failing case is named on a
+# line of its own with the `--group` command that re-runs it. Under a job pool
+# CARGO_MAKEFLAGS names (`--jobserver-auth=fifo:<path>`,
+# scripts/check-stage.sh's), a group beyond the first running holds one of its
+# tokens: each group waits on the line's own token and the pool's at once
+# (job_token.py) and gives the token back when it ends, so the self-test
+# computes on no more than its pool, and at one token its groups run one at a
+# time and end. A pool it cannot open exits 2.
 # `--group <name>` runs one group in a work directory of its own and prints
 # `group <name>: <pass> <fail>`, then `group <name> clock: <began> <ended>`,
 # the monotonic clock in tenths of a second around the group; `--list-groups`
@@ -288,7 +290,9 @@ selftest_tenths() {
 # (`declare -f`, nested functions included) and states what creates a name: a
 # word inside quotes is never a call and quoted text never a creation, and a
 # helper creates a name its argument completes only for the word each call
-# passes there.
+# passes there. Its known limit: a standalone assignment (`r="$work/x"`) is
+# taken as a promise that the path is made through the variable, and a read
+# through the variable is not seen.
 selftest_lint() {
     local fn
     for fn in $(declare -F | sed -n 's/^declare -f[a-z]* //p'); do
@@ -459,6 +463,8 @@ selftest_drive() {
             echo "SELFTEST DRIVER: group $g counted $gf failed case(s) but exited $status"
             groups_red=$((groups_red + 1))
         elif [ "$gf" -ne 0 ]; then
+            # A case's label need not name its group: the driver names it.
+            echo "SELFTEST DRIVER: group $g red: $gf failed case(s); re-run: $self --group $g"
             groups_red=$((groups_red + 1))
         elif ! tenths=$(selftest_tenths "$g" "$root/$g.log"); then
             echo "SELFTEST DRIVER: group $g's clock line is not one line of two stamps" \
@@ -479,16 +485,16 @@ selftest_drive() {
         "planted case: $names)"
 }
 
-# selftest_main <self> [--group <name> | --list-groups | --lint]
+# selftest_main <self> [--group <name> | --list-groups | --lint]: each form
+# matches with its own argument count, so a trailing argument is refused.
 selftest_main() {
     local self=$1
     shift
-    case ${1:-} in
-    '') selftest_drive "$self" ;;
-    --group) [ "$#" -eq 2 ] || { echo "usage: $self [--group <name> | --list-groups | --lint]" >&2; exit 2; }
-        selftest_run_group "$self" "$2" ;;
-    --list-groups) selftest_declared ;;
-    --lint) selftest_lint ;;
+    case $#:${1:-} in
+    0:) selftest_drive "$self" ;;
+    2:--group) selftest_run_group "$self" "$2" ;;
+    1:--list-groups) selftest_declared ;;
+    1:--lint) selftest_lint ;;
     *) echo "usage: $self [--group <name> | --list-groups | --lint]" >&2; exit 2 ;;
     esac
 }

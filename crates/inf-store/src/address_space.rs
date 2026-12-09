@@ -635,7 +635,8 @@ impl AddressSpace {
     /// below the tail (the hole is shorter than the record, which is at
     /// most the window); in case (b) to the next commit-page boundary,
     /// which commits nothing.
-    // Each of its three callers takes the answer whole; inlined, a placement pays no call.
+    // Each of its three callers takes the answer whole; inlined, a placement pays no
+    // call, within the `placement` bench's per-shape instruction bounds.
     #[inline(always)]
     fn classify(&mut self, prospect: Prospect) -> Room {
         if prospect.start.is_none() {
@@ -840,10 +841,12 @@ impl AddressSpace {
     /// on it as built, and the pad of ADR-0174 D2 rule 6 is boot replay's
     /// answer to that case, which asks [`room`](Self::room) instead), and
     /// `None` where the window holds the record and only the 48-bit end
-    /// refuses it. The terms are page multiples, so once `flushed` reaches
-    /// the target and the release slice runs, the retried allocation fits
-    /// by construction (no spurious wakes). Counts a full marks' answer on
-    /// their census row, as `room` does.
+    /// refuses it. The terms are page multiples. A target that is the
+    /// window's need is the last: once `flushed` reaches it and the release
+    /// slice runs, the retried allocation fits. The front hole's end and a
+    /// pad's need are steps: the retry asks again and may answer a further
+    /// target, so its waiter can wake to park again. Counts a full marks'
+    /// answer on their census row, as `room` does.
     pub fn stall_target(&mut self, len: usize) -> Option<LogicalAddr> {
         let prospect = self.prospect(len as u64);
         match self.classify(prospect) {
@@ -1078,7 +1081,7 @@ impl AddressSpace {
         // a hole (zero-content ranges advance whole — ADR-0056 D3).
         while let Some(&hole) = self.hole_marks.front() {
             if hole.end() <= t {
-                self.hole_marks.pop_front();
+                let _passed = self.hole_marks.pop_front(); // `hole` is its copy
                 continue;
             }
             debug_assert!(t <= hole.start, "flushed lands inside a sealed-dead hole");

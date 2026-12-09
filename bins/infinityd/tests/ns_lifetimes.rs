@@ -276,7 +276,7 @@ fn ns_id(c: &mut TcpStream, name: &[u8]) -> u32 {
     lines[at + 2].parse().unwrap_or_else(|_| panic!("a numeric id in {text:?}"))
 }
 
-/// D5 at the binary (two cells): a `CREATE` of a taken name is refused and
+/// At the binary (two cells): a `CREATE` of a taken name is refused and
 /// spends no namespace id, so the next accepted `CREATE`'s id is the last
 /// accepted one's successor.
 #[test]
@@ -405,13 +405,17 @@ fn a_boot_serves_at_most_sixty_four_live_tiered_definitions() {
         stderr.contains("the catalog names 65 live tiered namespaces, more than the 64 tiered"),
         "the refusal names the count and the limit: {stderr}"
     );
-    let low = inf_store::NsCatalog {
-        next_id: 18,
+    let ahead = inf_store::NsCatalog {
+        next_id: 21,
         entries: vec![tiered_definition(20)],
         index: inf_store::IndexCatalog::default(),
         dropped: Vec::new(),
     };
-    inf_log::meta::write_meta(&inf_log::fs::StdSegmentFs, &dir, &low.encode()).expect("META");
+    // The writer refuses a live id at or above its counter, so the counter's
+    // bytes (the four little-endian bytes after the version byte) are set here.
+    let mut low = ahead.encode();
+    low[1..5].copy_from_slice(&18u32.to_le_bytes());
+    inf_log::meta::write_meta(&inf_log::fs::StdSegmentFs, &dir, &low).expect("META");
     let (status, stderr) = boot_refused(&dir);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(status.code(), Some(1), "a counter not past a live id is refused: {stderr}");

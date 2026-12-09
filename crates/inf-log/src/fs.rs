@@ -264,6 +264,69 @@ pub fn remove_listed<F: SegmentFs>(fs: &F, path: &Path) -> io::Result<Removal> {
     }
 }
 
+/// One unit of a [`ListingWalk`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum ListingUnit<'w> {
+    /// The next name of the batch in hand; the walk has moved past it.
+    Name(&'w OsStr),
+    /// The batch in hand was spent, and the stream's next batch read: one
+    /// `next_batch` call.
+    Batch,
+    /// The stream ended and the walk handed out every name it returned;
+    /// every later step answers `End` again.
+    End,
+}
+
+/// A held listing walked one unit at a time, the one home of its cursor
+/// rule (ADR-0202 D1): the next name of the batch in hand, else the
+/// stream's next batch while its last call answered `More`, else the end.
+/// A boot walk that yields between units holds it across the yield: it
+/// owns its stream and its batch and holds no borrow, and dropping it
+/// closes the directory.
+pub struct ListingWalk<S> {
+    stream: S,
+    batch: Box<NameBatch>,
+    /// The next name's index in `batch`.
+    next: usize,
+    /// How the stream's last `next_batch` call ended; `More` before the first.
+    end: BatchEnd,
+}
+
+impl<S: DirStream> ListingWalk<S> {
+    /// The walk of a stream just opened: its first step reads a batch.
+    #[must_use]
+    pub fn new(stream: S) -> Self {
+        ListingWalk { stream, batch: Box::new(NameBatch::new()), next: 0, end: BatchEnd::More }
+    }
+
+    /// The walk's next unit: a name, a batch read, or the end.
+    ///
+    /// # Errors
+    /// The stream's `next_batch` errors; the batch then holds no name, and
+    /// a later step reads again.
+    pub fn step(&mut self) -> io::Result<ListingUnit<'_>> {
+        let index = self.next;
+        if index >= self.batch.len() {
+            return match self.end {
+                BatchEnd::More => {
+                    self.next = 0;
+                    self.end = self.stream.next_batch(&mut self.batch)?;
+                    Ok(ListingUnit::Batch)
+                }
+                BatchEnd::End => Ok(ListingUnit::End),
+            };
+        }
+        self.next = index + 1;
+        // Below the batch's length every index names a name; the batch is
+        // read last, so the name it lends is the step's answer.
+        let name = self.batch.name(index).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "a listing batch lost a name it holds")
+        })?;
+        Ok(ListingUnit::Name(name))
+    }
+}
+
 /// The one refusal of a name over the listing's bound, naming the
 /// directory (ADR-0202 D2).
 fn check_name_len(dir: &Path, name: &[u8]) -> io::Result<()> {
@@ -1215,9 +1278,16 @@ pub mod mem {
             if inf_foundation::fault::fire(crate::fault::DIR_LISTING_OPEN_FAIL) {
                 return Err(crate::fault::injected(crate::fault::DIR_LISTING_OPEN_FAIL));
             }
-            if !self.state.borrow().dirs.contains(dir) {
+            let state = self.state.borrow();
+            if !state.dirs.contains(dir) {
+                // `Absent` is the directory's own ENOENT; a file at the path
+                // is ENOTDIR, an `Err`, as the std tier answers.
+                if state.files.contains_key(dir) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
                 return Ok(OpenedDir::Absent);
             }
+            drop(state);
             Ok(OpenedDir::Open(MemDirStream {
                 state: Rc::clone(&self.state),
                 dir: dir.to_path_buf(),

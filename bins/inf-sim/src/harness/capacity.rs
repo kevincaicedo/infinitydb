@@ -636,7 +636,7 @@ impl Rig {
     /// The leg's report: every cell's cap census judged after its last
     /// iteration (the cap bound, the assembly rule, their liveness and the
     /// gates' derived counts), and the state hash over the readings and
-    /// every cell's keyspace.
+    /// every cell's connection slots, pub/sub gauges and keyspace.
     fn report(mut self, leg: CloseLeg) -> CapacityReport {
         self.violations.extend(self.owners.take_violations());
         // No op refused at a full per-origin deque (ADR-0177 D6; derived
@@ -674,6 +674,13 @@ impl Rig {
         state.number(b"steps", self.steps);
         for (index, (_, plane)) in self.cells.iter().enumerate() {
             state.number(b"cell", index as u64);
+            // What the close legs judge is state too: a leg that writes no
+            // key still ends with its slots and its pub/sub registry.
+            state.number(b"connections", plane.connections() as u64);
+            let (channels, patterns, state_bytes) = plane.pubsub_gauges();
+            state.number(b"pubsub_channels", channels);
+            state.number(b"pubsub_patterns", patterns);
+            state.number(b"pubsub_state_bytes", state_bytes as u64);
             state.keyspace(&plane.keyspace(), now);
         }
         CapacityReport {
@@ -1561,6 +1568,31 @@ fn stall_leg(seed: u64) -> Rig {
     rig
 }
 
+/// The two held half-close legs' front half: a reader and a client admitted
+/// on cell 0, cell 1's replies held, the client's held `DEL` and `SET`s of
+/// `count` keys the three cells own, then its FIN, run until the net posted
+/// the EOF. Cell 1 is still held when it returns.
+struct HeldFin {
+    rig: Rig,
+    reader: usize,
+    client: usize,
+    names: Vec<Vec<u8>>,
+}
+
+impl HeldFin {
+    fn sent(seed: u64, prefix: &str, count: usize) -> HeldFin {
+        let mut rig = Rig::new(seed, 0, 15_000);
+        let reader = rig.admitted(X);
+        let client = rig.admitted(X);
+        let names = names_anywhere(prefix, count);
+        rig.held = Some(Y);
+        rig.send(client, &Rig::held_pipeline(Y, &sets(&names)));
+        rig.fin(client);
+        rig.until("the client's EOF", |rig| rig.nets[X].borrow().eof_posted(rig.fd(client)));
+        HeldFin { rig, reader, client, names }
+    }
+}
+
 /// A held `DEL`, 1,000 `SET`s of keys the three cells own and a FIN, under
 /// the high water so no disarm withholds the EOF; cell 1's replies are
 /// released once the net posted the EOF, so the window holds every reply
@@ -1569,14 +1601,7 @@ fn stall_leg(seed: u64) -> Rig {
 /// its EOF, else `VACUOUS half-close-unengaged`.
 fn half_close_leg(seed: u64) -> Rig {
     const SETS: usize = 1_000;
-    let mut rig = Rig::new(seed, 0, 15_000);
-    let reader = rig.admitted(X);
-    let client = rig.admitted(X);
-    let names = names_anywhere("half", SETS);
-    rig.held = Some(Y);
-    rig.send(client, &Rig::held_pipeline(Y, &sets(&names)));
-    rig.fin(client);
-    rig.until("the client's EOF", |rig| rig.nets[X].borrow().eof_posted(rig.fd(client)));
+    let HeldFin { mut rig, reader, client, names } = HeldFin::sent(seed, "half", SETS);
     rig.held = None;
     rig.until("the half-closed client's close", |rig| rig.ended(client));
     rig.settle();
@@ -1637,14 +1662,7 @@ impl Rig {
 /// `ECONNRESET`, else `VACUOUS reset-drain-unengaged`.
 fn half_close_reset_leg(seed: u64) -> Rig {
     const SETS: usize = 1_000;
-    let mut rig = Rig::new(seed, 0, 15_000);
-    let reader = rig.admitted(X);
-    let client = rig.admitted(X);
-    let names = names_anywhere("reset-drain", SETS);
-    rig.held = Some(Y);
-    rig.send(client, &Rig::held_pipeline(Y, &sets(&names)));
-    rig.fin(client);
-    rig.until("the client's EOF", |rig| rig.nets[X].borrow().eof_posted(rig.fd(client)));
+    let HeldFin { mut rig, reader, client, names } = HeldFin::sent(seed, "reset-drain", SETS);
     rig.reset(client);
     rig.held = None;
     rig.until("the reset client's close", |rig| rig.server_closed(client));

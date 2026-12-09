@@ -37,6 +37,14 @@ fn run_child(child: &str, dir: &std::path::Path) -> (Option<i32>, String) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn the child");
+    // Drained while the child runs: a child whose output passed the pipe's
+    // buffer would block on its write, never reach its fail-stop, and read
+    // here as a node that did not stop.
+    let mut pipe = process.stderr.take().expect("piped");
+    let reader = std::thread::spawn(move || {
+        let mut stderr = String::new();
+        pipe.read_to_string(&mut stderr).map(|_| stderr)
+    });
     let deadline = Instant::now() + Duration::from_secs(120);
     let status = loop {
         if let Some(status) = process.try_wait().expect("the child's status") {
@@ -48,8 +56,7 @@ fn run_child(child: &str, dir: &std::path::Path) -> (Option<i32>, String) {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let mut stderr = String::new();
-    process.stderr.take().expect("piped").read_to_string(&mut stderr).expect("stderr");
+    let stderr = reader.join().expect("the stderr reader").expect("stderr");
     (status.code(), stderr)
 }
 
@@ -96,6 +103,21 @@ fn drop_fail_stop(child: &str, arm: &str, point: &str, verdict: &str) {
     node.stop();
     std::fs::remove_dir_all(&dir).ok();
     receipt::verified(point, verdict);
+}
+
+#[test]
+#[ignore = "child body of an_origin_that_cannot_apply_its_drop_stops_the_node"]
+fn a_drop_apply_refused_child() {
+    drop_child(vec![(inf_server::fault::NS_DROP_APPLY_REFUSED, FaultSpec::Always)]);
+}
+
+/// Crash-matrix row `ns_drop_apply_refused`: the origin cannot apply its
+/// own drop after the swap dropped the namespace, and stops the node
+/// before any leg.
+#[test]
+fn an_origin_that_cannot_apply_its_drop_stops_the_node() {
+    let child = "ns_fail_stop::a_drop_apply_refused_child";
+    drop_fail_stop(child, "DROP apply", "ns_drop_apply_refused", "drop-apply-fail-stop");
 }
 
 #[test]

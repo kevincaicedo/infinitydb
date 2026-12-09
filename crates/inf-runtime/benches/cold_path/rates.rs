@@ -40,7 +40,7 @@ use inf_foundation::bounded::{
     Admission, Built, Cap, CapCensus, CapFill, CappedMap, CappedSlab, ExactKey, Lookup, LookupMut,
     MapBuilt, Retire, SlabReserved, SlotId, Taken, WrapWithProof,
 };
-use inf_foundation::limits::{MAP_CHUNK_SLOTS_MAX, MAP_DIRECTORY_CHILDREN_MAX};
+use inf_foundation::limits::{MAP_CHUNK_SLOTS_MAX, MAP_DIRECTORY_CHILDREN_MAX, directory_levels};
 use inf_foundation::{BuildIntHasher, CellId, FileOffset};
 use inf_runtime::{CompletionToken, TokenClass};
 
@@ -310,13 +310,12 @@ const RETIRE_16448: Cap = Cap::entries::<16_448>("bench-retire-16448", CapFill::
 /// The slots one directory level covers: its children's chunks.
 pub(super) const ONE_LEVEL_SLOTS: usize = MAP_CHUNK_SLOTS_MAX * MAP_DIRECTORY_CHILDREN_MAX;
 // The one-level legs' slab is one directory over its chunks and the `-2`
-// legs' slab two, so each op of a `-2` leg walks one link more than its
-// twin's: a smaller cap does not compile.
-const _: () = assert!(RETIRE_256.entries_max() as usize > MAP_CHUNK_SLOTS_MAX);
-const _: () = assert!(RETIRE_256.entries_max() as usize <= ONE_LEVEL_SLOTS);
-const _: () = assert!(RETIRE_16448.entries_max() as usize > ONE_LEVEL_SLOTS);
+// legs' slab two, as the store's root counts its levels, so each op of a
+// `-2` leg walks one link more than its twin's: a smaller cap does not
+// compile.
+const _: () = assert!(directory_levels(RETIRE_256.entries_max() as u64, MAP_CHUNK_SLOTS_MAX) == 1);
 const _: () =
-    assert!(RETIRE_16448.entries_max() as usize <= ONE_LEVEL_SLOTS * MAP_DIRECTORY_CHILDREN_MAX);
+    assert!(directory_levels(RETIRE_16448.entries_max() as u64, MAP_CHUNK_SLOTS_MAX) == 2);
 
 /// A retiring slab of `cap` holding all but one slot, built by steps before
 /// the loop, and the handle of its first occupant.

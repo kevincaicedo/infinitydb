@@ -236,6 +236,12 @@ pub struct TieredScenario {
 /// its repeats.
 const LISTING_RESIDUE_EXTENTS_PER_CELL: usize = 3 * inf_log::limits::LISTING_BATCH_NAMES;
 
+/// The residue writer's search, in keys tried per extent the cells need: a
+/// key's cell is its slot's, each cell's share about one in `cells`, so the
+/// search allows an uneven draw eight times over. Past it the writer stops,
+/// and the run's violation names each cell's count against its need.
+const LISTING_RESIDUE_KEYS_PER_EXTENT: usize = 8;
+
 impl TieredScenario {
     #[must_use]
     pub fn m4_tiered(seed: u64) -> TieredScenario {
@@ -459,10 +465,12 @@ pub struct TieredNodeReport {
     pub scan_cold_pages: u64,
     pub scan_cold_reads: u64,
     /// The `SCAN` batching oracle's pages over every walk of the run
-    /// (ADR-0208 D2): judged (16 tier reads or more at the asked cell's
-    /// device and no other reader there), violating (every driver entry
-    /// that took a read took one), and set aside (16 reads or more beside
-    /// another reader).
+    /// (ADR-0208 D2): judged ([`SCAN_ORACLE_READS_MIN`] tier reads or more
+    /// at the asked cell's device and no other reader there), violating
+    /// (every driver entry that took a read took one), and set aside (that
+    /// many reads or more beside another reader).
+    ///
+    /// [`SCAN_ORACLE_READS_MIN`]: crate::limits::SCAN_ORACLE_READS_MIN
     pub scan_pages_judged: u64,
     pub scan_pages_violating: u64,
     pub scan_pages_set_aside: u64,

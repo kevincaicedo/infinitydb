@@ -71,6 +71,7 @@ fn drain(store: &mut inf_store::StoreMut<'_>, now: Nanos) -> u64 {
         let stats = store.expire_tick(
             now,
             ExpiryBudget { max_fires: 1024, max_steps: 1 << 20, max_sweep_slots: 1 << 20 },
+            &mut inf_store::DeathRun::new(),
         );
         reaped += stats.reaped + stats.swept;
         if stats.lag_ms == 0 && store.expiry_settled(now) {
@@ -85,7 +86,8 @@ fn drain(store: &mut inf_store::StoreMut<'_>, now: Nanos) -> u64 {
 fn drain_settled(store: &mut inf_store::StoreMut<'_>, now: Nanos) -> u64 {
     let mut reaped = 0;
     for _ in 0..EXPIRY_DRAIN_SLICES_MAX {
-        let stats = store.expire_tick(now, ExpiryBudget::UNBOUNDED);
+        let stats =
+            store.expire_tick(now, ExpiryBudget::UNBOUNDED, &mut inf_store::DeathRun::new());
         reaped += stats.reaped + stats.swept;
         if store.expiry_settled(now) {
             return reaped;
@@ -247,7 +249,7 @@ fn churn_op(
         _ => {
             // A budget-bounded slice at a random moment.
             let budget = ExpiryBudget { max_fires: 32, max_steps: 512, max_sweep_slots: 64 };
-            store.expire_tick(now, budget);
+            store.expire_tick(now, budget, &mut inf_store::DeathRun::new());
         }
     }
 }
@@ -328,7 +330,7 @@ fn same_second_storm_drains_in_bounded_slices() {
     let mut slices = 0u64;
     let mut total = 0u64;
     loop {
-        let stats = store.expire_tick(after, budget);
+        let stats = store.expire_tick(after, budget, &mut inf_store::DeathRun::new());
         assert!(
             stats.fired + stats.swept <= u64::from(budget.max_fires),
             "slice exceeded its fire budget"
@@ -507,7 +509,7 @@ fn a_busy_db0_does_not_starve_the_other_namespaces_wheels() {
     set_ttl_in(&mut ks.db_mut(0), "hot:", 2_000, 50);
     set_ttl_in(&mut ks.db_mut(1), "cold:", 10, 50);
     for _ in 0..20 {
-        ks.expire_tick(ms(1_000), SLICE);
+        ks.expire_tick(ms(1_000), SLICE, &mut inf_store::DeathRun::new());
     }
     assert_eq!(ks.db_mut(1).len(), 0, "db1's expired keys were never actively reaped");
     // The rotation is fair both ways: the storm keeps draining.
@@ -530,7 +532,7 @@ fn a_named_namespace_last_in_the_chain_still_gets_its_wheel_ticks() {
     set_ttl_in(&mut ks.ns_store_mut(NsId(16)).expect("registered"), "s:", 10, 10);
     set_ttl_in(&mut ks.db_mut(0), "hot:", 2_000, 50);
     for _ in 0..20 {
-        ks.expire_tick(ms(1_000), SLICE);
+        ks.expire_tick(ms(1_000), SLICE, &mut inf_store::DeathRun::new());
     }
     let left = ks.ns_store(NsId(16)).expect("materialized").len();
     assert_eq!(left, 0, "the sessions namespace's expired keys were never reaped");
@@ -549,7 +551,7 @@ fn the_debt_metric_sees_a_store_the_slice_never_reached() {
     set_ttl_in(&mut ks.db_mut(0), "hot:", 2_000, 50);
     set_ttl_in(&mut ks.db_mut(1), "cold:", 10, 10);
     let now = ms(1_000);
-    let first = ks.expire_tick(now, SLICE);
+    let first = ks.expire_tick(now, SLICE, &mut inf_store::DeathRun::new());
     assert!(first.reaped == 64, "db0 alone spends the slice: {first:?}");
     let db0_only = 1_000 - 50;
     let db1 = ks.db(1).expect("materialized").expiry_lag_ms(now);
@@ -598,11 +600,11 @@ fn active_expiry_fires_at_the_first_expired_millisecond() {
     let mut store = keyspace_store.db_mut(0);
     set_with_ttl(&mut store, b"k", 100, ms(1));
     let budget = ExpiryBudget { max_fires: 1024, max_steps: 1 << 20, max_sweep_slots: 1 << 20 };
-    let at_deadline = store.expire_tick(ms(100), budget);
+    let at_deadline = store.expire_tick(ms(100), budget, &mut inf_store::DeathRun::new());
     assert_eq!(at_deadline.reaped, 0, "not reaped at the deadline ms");
     assert_eq!(at_deadline.stale, 0, "and not dropped as stale either");
     assert_eq!(store.len(), 1);
-    let after = store.expire_tick(ms(101), budget);
+    let after = store.expire_tick(ms(101), budget, &mut inf_store::DeathRun::new());
     assert_eq!(after.reaped, 1, "reaped by the wheel one millisecond later");
     assert_eq!(after.stale, 0);
     assert_eq!(store.len(), 0);
@@ -880,7 +882,7 @@ fn flush_resets_the_schedule_with_the_table() {
     // The first key filed is its list's tail: clearing it leaves a tombstone.
     persist(&mut store, b"old:0", ms(0));
     let slice = ExpiryBudget { max_fires: u32::MAX, max_steps: u32::MAX, max_sweep_slots: 16 };
-    store.expire_tick(ms(1), slice);
+    store.expire_tick(ms(1), slice, &mut inf_store::DeathRun::new());
     let before = store.expiry_audit();
     assert!(before.armed > 0 && before.tombstones > 0, "engagement: {before:?}");
     assert_eq!(before.ttl_live, 47, "engagement: the census holds every deadline");
@@ -1041,7 +1043,7 @@ fn a_write_refused_behind_the_sweep_cursor_is_reaped() {
     let slice = ExpiryBudget { max_fires: u32::MAX, max_steps: u32::MAX, max_sweep_slots: 16 };
     let (begin, cursor) = (0..capacity)
         .find_map(|_| {
-            store.expire_tick(ms(2), slice);
+            store.expire_tick(ms(2), slice, &mut inf_store::DeathRun::new());
             let (begin, cursor) = store.sweep_pass_slots()?;
             let walked = cursor.wrapping_sub(begin) % capacity;
             (walked >= capacity / 2).then_some((begin, cursor))
@@ -1086,7 +1088,7 @@ fn a_pass_dirtied_by_a_refused_write_does_not_settle_the_drain() {
     let slice = ExpiryBudget { max_fires: u32::MAX, max_steps: u32::MAX, max_sweep_slots: 16 };
     let (begin, cursor) = (0..capacity)
         .find_map(|_| {
-            store.expire_tick(now, slice);
+            store.expire_tick(now, slice, &mut inf_store::DeathRun::new());
             let (begin, cursor) = store.sweep_pass_slots()?;
             let walked = cursor.wrapping_sub(begin) % capacity;
             (walked >= capacity / 2).then_some((begin, cursor))
@@ -1122,7 +1124,7 @@ fn a_voided_sweep_pass_does_not_settle_the_drain() {
     set_with_ttl(&mut store, b"swept", 1_000_000, now);
     let capacity = store.index_capacity();
     let slice = ExpiryBudget { max_fires: u32::MAX, max_steps: u32::MAX, max_sweep_slots: 16 };
-    store.expire_tick(now, slice);
+    store.expire_tick(now, slice, &mut inf_store::DeathRun::new());
     assert!(store.sweep_pass_slots().is_some(), "a pass began at the frozen instant");
     for i in 0..capacity {
         if store.index_capacity() != capacity {
@@ -1135,7 +1137,7 @@ fn a_voided_sweep_pass_does_not_settle_the_drain() {
         if store.sweep_pass_slots().is_none() {
             break;
         }
-        store.expire_tick(now, slice);
+        store.expire_tick(now, slice, &mut inf_store::DeathRun::new());
     }
     assert_eq!(store.stats().sweep_passes_voided, 1, "engagement: the rebuild voided the pass");
     assert!(!store.expiry_settled(now), "a voided pass settled the drain at the instant it began");
@@ -1162,7 +1164,7 @@ fn over_fires_spend_the_shared_keyspace_fire_budget() {
         }
     }
     let budget = ExpiryBudget { max_fires: 2, max_steps: 4096, max_sweep_slots: 0 };
-    ks.expire_tick(ms(1_000), budget);
+    ks.expire_tick(ms(1_000), budget, &mut inf_store::DeathRun::new());
     let fires: u64 =
         (0..2).map(|db| ks.db(db).expect("materialized").stats().expiry_alias_over).sum();
     assert!(fires > 0, "engagement: no fire crossed the group bound");
@@ -1186,7 +1188,8 @@ fn a_deadline_behind_the_wheel_cursor_is_reaped_by_the_next_slice() {
     }
     let audit = store.expiry_audit();
     assert!(assert_scheduled_when_idle(&audit, "behind the cursor"), "placed, not swept");
-    let next = store.expire_tick(ms(5_001), ExpiryBudget::UNBOUNDED);
+    let next =
+        store.expire_tick(ms(5_001), ExpiryBudget::UNBOUNDED, &mut inf_store::DeathRun::new());
     assert_eq!(next.reaped, 3, "reaped by the next slice");
     assert_eq!(store.len(), 1);
     assert_eq!(store.stats().expired_lazy, 0);

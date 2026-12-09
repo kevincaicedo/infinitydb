@@ -98,6 +98,11 @@ const TIER_KEYS: u64 = 1_310_720;
 const TIER_MEM_BUDGET: &str = "64mb";
 /// Dataset + write-amplification headroom + the S21 compaction reserve.
 const TIER_DISK_BUDGET: &str = "4gb";
+/// The two gates' bars, in percent, each judged and printed from here: the
+/// cache tenant's p99 under the mix against alone, and the domains' sum
+/// against RSS growth at their worst divergence.
+const CACHE_ISOLATION_P99_MAX_PERCENT: f64 = 10.0;
+const MIXED_ATTRIBUTION_MAX_PERCENT: f64 = 10.0;
 
 struct DataDirGuard(PathBuf);
 
@@ -682,9 +687,9 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
     ));
     push("");
     push(&format!(
-        "Gate `cache_isolation_p99` (≤ 10%, reference-box): measured {cache_p99_delta:+.1}% — \
-         {}{}",
-        if cache_p99_delta.abs() <= 10.0 { "PASS" } else { "FAIL" },
+        "Gate `cache_isolation_p99` (≤ {CACHE_ISOLATION_P99_MAX_PERCENT}%, reference-box): \
+         measured {cache_p99_delta:+.1}% — {}{}",
+        if cache_p99_delta.abs() <= CACHE_ISOLATION_P99_MAX_PERCENT { "PASS" } else { "FAIL" },
         if reference_box { "" } else { " (DEV-TIER, non-binding)" },
     ));
     push("");
@@ -701,8 +706,8 @@ pub fn cmd_mixed_audit(args: &[String]) -> Result<(), String> {
         "- baselines: RSS {rss_baseline} B, domains {domains_baseline} B (post-boot, pre-load)"
     ));
     push(&format!(
-        "- Gate `mixed_attribution` (≤ 10%, any tier): {}",
-        if worst_div <= 10.0 { "PASS" } else { "FAIL" }
+        "- Gate `mixed_attribution` (≤ {MIXED_ATTRIBUTION_MAX_PERCENT}%, any tier): {}",
+        if worst_div <= MIXED_ATTRIBUTION_MAX_PERCENT { "PASS" } else { "FAIL" }
     ));
     push(&format!(
         "- peak RSS {} B · final RSS {} B · standing tiered reservation {tier_reserved} B VA, \

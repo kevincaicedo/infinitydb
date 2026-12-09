@@ -343,7 +343,7 @@ pub struct DurableScenario {
     /// fill the 64 KiB fill target in about two steps. `false` everywhere
     /// else: every other trace stays byte-identical.
     pub fill_dense: bool,
-    /// TM3, the wake oracle (`durable/timers.rs`): armed only on the leg
+    /// The wake oracle (`durable/timers.rs`): armed only on the leg
     /// `park_at_once` makes, whose loops run at spin 0. `OFF` everywhere
     /// else.
     pub wake: WakeLeg,
@@ -932,8 +932,12 @@ impl DurableScenario {
         // ~40–240 ops.
         scenario.esec_think_ns_max = 3_000_000_000;
         scenario.ops_per_writer = 60_000;
-        // A quiet cell checkpoints tiny images: the section-bound arm's
-        // engagement witness is not this scenario's subject.
+        // No automatic checkpoint: a footer's push syncs the log (ADR-0221
+        // D2), so the quiet cell's checkpoints would hide a lost tick from
+        // the survival audit. Inside a 256 KiB segment the tick is then the
+        // log's one sync: `inf_canary_everysec_no_successor` loses acked
+        // records there.
+        scenario.ckpt_interval_bytes = 0;
         scenario.ckpt_section_bound = None;
         scenario.io_mode = SegmentIoMode::Direct;
         scenario.frames_in_flight = 1 + ((seed / 2) % 4) as u8;
@@ -1509,7 +1513,7 @@ pub struct DurableReport {
     pub stop_tick: Option<StopTickReport>,
     /// The timers' readings over the traffic phase (`durable/timers.rs`).
     pub timers: TimersReport,
-    /// TM3's readings over the traffic phase (zeros off its leg).
+    /// The wake oracle's readings over the traffic phase (zeros off its leg).
     pub wake: WakeReport,
     /// The `JSON.MGET` audits' engagement (`durable/mget_audit.rs`).
     pub mget: MgetAuditReport,
@@ -1822,21 +1826,30 @@ impl Writer {
         }
     }
 
-    /// The lift regime's tiered traffic (the `m4-tiered` value classes):
-    /// inline SETs that demote through the ring, blob SETs that ride
-    /// extents, overwrites and deletes of cold keys that stage
-    /// displacement pairs — every reply exact.
-    fn next_tiered_command(&mut self, scenario: &DurableScenario) -> (Vec<u8>, Pending) {
-        if let (NsClass::TierBudget(index), Some(shape)) = (self.class, scenario.tier_budget)
-            && let TierBudgetValues::SetOnlyUnique { value_bytes } = shape.load(index).values
-        {
-            return self.next_unique_set(value_bytes);
+    /// A tiered class's next command, the one place its generator is picked:
+    /// a tier-budget namespace's writers send their load's value class, and
+    /// every other tiered class the lift regime's mix over the scenario's
+    /// keys.
+    fn next_tier_class_command(&mut self, scenario: &DurableScenario) -> (Vec<u8>, Pending) {
+        if let (NsClass::TierBudget(index), Some(shape)) = (self.class, scenario.tier_budget) {
+            return match shape.load(index).values {
+                TierBudgetValues::Mixed { keys_per_writer } => {
+                    self.next_tiered_command(keys_per_writer)
+                }
+                TierBudgetValues::SetOnlyUnique { value_bytes } => {
+                    self.next_unique_set(value_bytes)
+                }
+            };
         }
-        let keys = match (self.class, scenario.tier_budget) {
-            (NsClass::TierBudget(index), Some(shape)) => shape.load(index).keys_per_writer,
-            _ => scenario.keys_per_writer,
-        };
-        let key = self.key(keys);
+        self.next_tiered_command(scenario.keys_per_writer)
+    }
+
+    /// The lift regime's tiered traffic (the `m4-tiered` value classes) over
+    /// `keys_per_writer` keys: inline SETs that demote through the ring, blob
+    /// SETs that ride extents, overwrites and deletes of cold keys that stage
+    /// displacement pairs — every reply exact.
+    fn next_tiered_command(&mut self, keys_per_writer: u64) -> (Vec<u8>, Pending) {
+        let key = self.key(keys_per_writer);
         let roll = self.rng.next_below(100);
         if roll < 67 {
             let len = if roll < 55 {
@@ -2032,7 +2045,7 @@ impl Writer {
             self.class,
             NsClass::Tiered | NsClass::TierBudget(_) | NsClass::EpochMarks(EpochMarksLeg::Everysec)
         ) {
-            return self.next_tiered_command(scenario);
+            return self.next_tier_class_command(scenario);
         }
         let key = self.key(scenario.keys_per_writer);
         let roll = self.rng.next_below(100);
@@ -2594,12 +2607,45 @@ pub(crate) struct RoundTrip {
 }
 
 /// Where a pumped command stands at its cell, read after each step.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Arrival {
     /// Bytes of the command are still in the client's queue to the cell.
     Sent,
     /// The cell has taken every byte of it.
     Whole,
+}
+
+/// A round trip's tier-read terms ([`RoundTrip`]'s), as its steps fold them.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct StepReads {
+    cell_reads_before: u64,
+    cell_reads: u64,
+    cell_read_steps: u64,
+}
+
+impl Arrival {
+    /// One step folded into a round trip's terms, by where the command stood
+    /// when the step began: `took` is the step's tier reads at the cell and
+    /// `whole` whether the cell held every byte of the command at its end.
+    /// A step begun with bytes unsent ran its driver entry before the cell
+    /// parsed the command, so its reads are before the command's, the step
+    /// that delivered the last byte's included; from the next step on, the
+    /// reads are the command's and a step with any is one read step.
+    fn fold(self, terms: &mut StepReads, took: u64, whole: bool) -> Arrival {
+        match self {
+            Arrival::Sent => {
+                terms.cell_reads_before += took;
+                if whole { Arrival::Whole } else { Arrival::Sent }
+            }
+            Arrival::Whole => {
+                if took > 0 {
+                    terms.cell_reads += took;
+                    terms.cell_read_steps += 1;
+                }
+                Arrival::Whole
+            }
+        }
+    }
 }
 
 impl MiniClient {
@@ -2650,26 +2696,14 @@ impl MiniClient {
         node.nets[self.cell].borrow_mut().client_send(self.fd, &encode(argv));
         let mut arrival = Arrival::Sent;
         let mut taken = node.cell_tier_reads(self.cell);
-        let (mut cell_reads_before, mut cell_reads, mut cell_read_steps) = (0u64, 0u64, 0u64);
+        let mut terms = StepReads::default();
         for _ in 0..STALL_STEPS {
             node.step(rng, clock, disk, step_ns_max)?;
             let now = node.cell_tier_reads(self.cell);
             let took = now - taken;
             taken = now;
-            match arrival {
-                Arrival::Sent => {
-                    cell_reads_before += took;
-                    if node.nets[self.cell].borrow().unread(self.fd) == Some(0) {
-                        arrival = Arrival::Whole;
-                    }
-                }
-                Arrival::Whole => {
-                    if took > 0 {
-                        cell_reads += took;
-                        cell_read_steps += 1;
-                    }
-                }
-            }
+            let whole = node.nets[self.cell].borrow().unread(self.fd) == Some(0);
+            arrival = arrival.fold(&mut terms, took, whole);
             let bytes = node.nets[self.cell].borrow_mut().client_recv(self.fd);
             self.rx.extend_from_slice(&bytes);
             if let Some(n) = reply_len(&self.rx) {
@@ -2679,6 +2713,7 @@ impl MiniClient {
                      only bytes it has taken"
                 );
                 let reply: Vec<u8> = self.rx.drain(..n).collect();
+                let StepReads { cell_reads_before, cell_reads, cell_read_steps } = terms;
                 return Ok(Some(RoundTrip {
                     reply,
                     cell_reads_before,
@@ -2767,5 +2802,40 @@ impl AuditTally {
         self.audited_keys += 1;
         self.required_ops += required.map_or(0, |i| i as u64 + 1);
         self.allowed_lost_ops += ops.len() as u64 - required.map_or(0, |i| i as u64 + 1);
+    }
+}
+
+#[cfg(test)]
+mod round_trip_tests {
+    use super::{Arrival, StepReads};
+
+    /// The pump's step fold, its table: where the command stood at a step's
+    /// start places the step's reads. Reads of a step begun with bytes unsent
+    /// are before the command's, the delivering step's too; after it each
+    /// read is the command's and a step with any counts one read step.
+    #[test]
+    fn a_steps_reads_land_by_where_the_command_stood() {
+        use Arrival::{Sent, Whole};
+        // (stood, took, whole at the end, then stood, before, reads, read steps)
+        let rows = [
+            (Sent, 0, false, Sent, 0, 0, 0),
+            (Sent, 3, false, Sent, 3, 0, 0),
+            (Sent, 0, true, Whole, 0, 0, 0),
+            (Sent, 3, true, Whole, 3, 0, 0),
+            (Whole, 0, true, Whole, 0, 0, 0),
+            (Whole, 1, true, Whole, 0, 1, 1),
+            (Whole, 5, true, Whole, 0, 5, 1),
+        ];
+        for (stood, took, whole, then, before, reads, read_steps) in rows {
+            let mut terms = StepReads::default();
+            let row = format!("{stood:?} took {took} whole {whole}");
+            assert_eq!(stood.fold(&mut terms, took, whole), then, "{row}");
+            let expected = StepReads {
+                cell_reads_before: before,
+                cell_reads: reads,
+                cell_read_steps: read_steps,
+            };
+            assert_eq!(terms, expected, "{row}");
+        }
     }
 }

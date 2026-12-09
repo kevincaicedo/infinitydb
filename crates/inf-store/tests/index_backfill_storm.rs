@@ -27,7 +27,7 @@
 //! - 7 — K deleted before W scanned it — — — removal misses (legal); W never emits a dead key
 //! - 8 — K deleted then re-created mid-walk — composition of 6/7 then 2/3 — composition
 //! - 9 — K expired-but-unreaped when W arrives — — — W reaps on encounter; the death hook removes
-//!   write-time entries — keeps the ADR-0076 D4 physical-view invariant
+//!   write-time entries — keeps the ADR-0139 D2 physical-view invariant
 //! - 10 — K expires after W scanned it — W inserted — the later reap's death hook removes them —
 //!   post-convergence this is the `Strict` found assert
 //! - 11 — rehash (doubling) mid-walk — W may emit K twice — — — at-least-once emission; duplicates
@@ -229,7 +229,7 @@ fn storm_step(ks: &mut Keyspace, ns: NsId, rng: &mut Rng, now: &mut Nanos) {
             let _ = ks.db_mut(db).get(&key, *now);
         }
         8 => {
-            ks.expire_tick(*now, ExpiryBudget::default());
+            ks.expire_tick(*now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
         }
         _ => {
             let target = key_of(rng.below(256));
@@ -463,7 +463,7 @@ fn expiry_across_the_walk_converges() {
     let mut ticks = 0u32;
     while !all_cell_ready(&ks) {
         now.0 += 1_000_000;
-        ks.expire_tick(now, ExpiryBudget::default());
+        ks.expire_tick(now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
         ks.idx_backfill_tick(now, slice);
         ticks += 1;
         assert!(ticks < 100_000, "walk starved");
@@ -472,7 +472,7 @@ fn expiry_across_the_walk_converges() {
     // Drain every remaining deadline: the trees empty with the corpus.
     now.0 += 60_000_000;
     for _ in 0..30 {
-        ks.expire_tick(now, ExpiryBudget::default());
+        ks.expire_tick(now, ExpiryBudget::default(), &mut inf_store::DeathRun::new());
     }
     for &(id, ..) in INDEXES {
         assert!(
@@ -498,7 +498,12 @@ fn eviction_during_backfill_converges() {
     let slice = BackfillBudget { max_docs: 16, max_steps: 32 };
     let mut ticks = 0u32;
     while !all_cell_ready(&ks) {
-        ks.evict_tick(now, EvictBudget { max_evictions: 8 }, &mut TrimAllowance::tick());
+        ks.evict_tick(
+            now,
+            EvictBudget { max_evictions: 8 },
+            &mut TrimAllowance::tick(),
+            &mut inf_store::DeathRun::new(),
+        );
         ks.idx_backfill_tick(now, slice);
         now.0 += 1_000_000;
         ticks += 1;
@@ -506,7 +511,12 @@ fn eviction_during_backfill_converges() {
     }
     // Continue evicting after convergence (case 12 under Strict).
     for _ in 0..20 {
-        ks.evict_tick(now, EvictBudget { max_evictions: 8 }, &mut TrimAllowance::tick());
+        ks.evict_tick(
+            now,
+            EvictBudget { max_evictions: 8 },
+            &mut TrimAllowance::tick(),
+            &mut inf_store::DeathRun::new(),
+        );
         now.0 += 1_000_000;
     }
     assert_equivalence(&mut ks, ns, now, "under eviction");
@@ -609,6 +619,7 @@ fn planted_backfill_trip_parks_and_rebuild_recovers() {
     assert_eq!(ks.idx_degraded(ns, victim), Some(false));
     run_to_ready(&mut ks, now, BackfillBudget::default(), 64);
     assert_equivalence(&mut ks, ns, now, "after rebuild of the parked index");
+    ks.assert_no_removal_degraded();
     receipt::verified("idx_backfill_trip", "parks-and-rebuild-recovers");
 }
 
@@ -799,10 +810,13 @@ fn progress_and_info_track_the_walk() {
     ks.idx_backfill_tick(now, BackfillBudget { max_docs: 10, max_steps: 16 });
     let progress = ks.idx_backfill_progress();
     assert_eq!(progress.len(), INDEXES.len(), "one job per declaration");
-    assert!(progress.iter().all(|p| p.phase == BackfillPhase::Walking));
+    // One walk a store: the front job walks, the rest wait for their turn.
+    let walking = progress.iter().filter(|p| p.phase == BackfillPhase::Walking).count();
+    let queued = progress.iter().filter(|p| p.phase == BackfillPhase::Queued).count();
+    assert_eq!((walking, queued), (1, INDEXES.len() - 1), "{progress:?}");
     assert!(progress.iter().any(|p| p.docs_scanned > 0), "the front job advanced");
     let info = ks.idx_backfill_info();
-    assert_eq!(info.walking, INDEXES.len() as u32);
+    assert_eq!((info.walking, info.queued), (1, INDEXES.len() as u32 - 1));
     assert!(info.docs_scanned_total > 0);
     run_to_ready(&mut ks, now, BackfillBudget::default(), 128);
     let info = ks.idx_backfill_info();

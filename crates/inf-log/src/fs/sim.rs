@@ -1673,14 +1673,13 @@ fn file_fd_index(fd: i32) -> io::Result<u64> {
     }
 }
 
-/// The OS names of the inode the driver file fd `fd` is open on, in name
-/// order: none for a directory fd, a closed one, or one never issued, and
-/// then no name is read.
+/// [`SimDisk::file_fd_names`] over a borrowed state, by reference; no name
+/// is read when no file is open on `fd`.
 fn file_fd_names_in(state: &DiskState, fd: i32) -> impl Iterator<Item = &PathBuf> {
-    let ino = file_fd_index(fd).ok().and_then(|index| state.open_files.get(&index));
-    let ino = ino.map(|open| open.ino);
+    let open = file_fd_index(fd).ok().and_then(|index| state.open_files.get(&index));
+    let ino = open.map(|open| open.ino);
     ino.into_iter().flat_map(move |ino| {
-        state.os_names.iter().filter(move |&(_, &named)| named == ino).map(|(name, _)| name)
+        state.os_names.iter().filter(move |&(_, &name_ino)| name_ino == ino).map(|(name, _)| name)
     })
 }
 
@@ -1739,7 +1738,7 @@ impl SimFile {
         drop(self);
         let (result, logged) = if inf_foundation::fault::fire(crate::fault::TIER_CLOSE_FAIL) {
             let point = crate::fault::TIER_CLOSE_FAIL;
-            (Err(io::Error::from_raw_os_error(libc::EIO)), CallResult::Injected(point))
+            (Err(eio()), CallResult::Injected(point))
         } else {
             (Ok(()), CallResult::Ok)
         };
@@ -1974,6 +1973,11 @@ impl SegmentFs for SimDisk {
             return Err(crate::fault::injected(crate::fault::DIR_LISTING_OPEN_FAIL));
         }
         if !state.dirs.contains(dir) {
+            // `Absent` is the directory's own ENOENT; a file at the path is
+            // ENOTDIR, an `Err`, as the std tier answers.
+            if state.os_names.contains_key(dir) {
+                return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
             return Ok(OpenedDir::Absent);
         }
         state.listings_opened += 1;

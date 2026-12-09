@@ -316,7 +316,7 @@ mod tests {
 
     /// A cell that holds nothing beside its census: no server plane, no
     /// tiered namespace, no durable plane and every count 0.
-    fn bare() -> CellFacts {
+    fn bare_facts() -> CellFacts {
         CellFacts {
             server_plane: false,
             peers: 0,
@@ -337,7 +337,11 @@ mod tests {
         let (census, serve_mark) = CapCensus::new(CellId(0));
         serve_mark.take();
         let mut verdict = CensusVerdict::default();
-        verdict.judge(0, &census, CellFacts { tiered_tables: 1, turn_refused: None, ..bare() });
+        verdict.judge(
+            0,
+            &census,
+            CellFacts { tiered_tables: 1, turn_refused: None, ..bare_facts() },
+        );
         assert_eq!(verdict.rows_checked, 0);
         assert_eq!(verdict.violations.len(), 3, "{:?}", verdict.violations);
         for (violation, row) in
@@ -347,11 +351,15 @@ mod tests {
             assert!(violation.contains(row), "{violation}");
         }
         let mut durable = CensusVerdict::default();
-        durable.judge(0, &census, CellFacts { tiered_tables: 0, turn_refused: Some(0), ..bare() });
+        durable.judge(
+            0,
+            &census,
+            CellFacts { tiered_tables: 0, turn_refused: Some(0), ..bare_facts() },
+        );
         assert_eq!(durable.violations.len(), 1, "{:?}", durable.violations);
         assert!(durable.violations[0].contains("extent-window"), "{:?}", durable.violations);
         let mut control = CensusVerdict::default();
-        control.judge(0, &census, bare());
+        control.judge(0, &census, bare_facts());
         assert!(control.violations.is_empty(), "no tiered namespace, no row owed");
     }
 
@@ -361,7 +369,7 @@ mod tests {
     #[test]
     fn a_server_cell_with_peers_without_its_parked_rows_is_red() {
         const TIMERS: Cap = Cap::entries::<1>("timer-owners", CapFill::Serving);
-        let facts = CellFacts { server_plane: true, peers: 2, ..bare() };
+        let facts = CellFacts { server_plane: true, peers: 2, ..bare_facts() };
         let (bare, serve_mark) = CapCensus::new(CellId(1));
         let _owners = CappedSlab::<u8, u64, Retire>::builder(TIMERS, &bare).expect("built");
         serve_mark.take();
@@ -401,7 +409,7 @@ mod tests {
     /// `timer-owners` row is red; with the row its assembly builds, green.
     #[test]
     fn a_server_cell_without_its_timer_owners_row_is_red() {
-        let facts = CellFacts { server_plane: true, ..bare() };
+        let facts = CellFacts { server_plane: true, ..bare_facts() };
         let (bare, serve_mark) = CapCensus::new(CellId(1));
         serve_mark.take();
         let mut red = CensusVerdict::default();
@@ -427,11 +435,19 @@ mod tests {
         serve_mark.take();
         let _window = CappedDeque::<u64, Reserve>::new(WINDOW, &census).expect("built");
         let mut red = CensusVerdict::default();
-        red.judge(3, &census, CellFacts { tiered_tables: 0, turn_refused: Some(1), ..bare() });
+        red.judge(
+            3,
+            &census,
+            CellFacts { tiered_tables: 0, turn_refused: Some(1), ..bare_facts() },
+        );
         assert_eq!(red.violations.len(), 1, "{:?}", red.violations);
         assert!(red.violations[0].contains("turn-refused"), "{:?}", red.violations);
         let mut green = CensusVerdict::default();
-        green.judge(3, &census, CellFacts { tiered_tables: 0, turn_refused: Some(0), ..bare() });
+        green.judge(
+            3,
+            &census,
+            CellFacts { tiered_tables: 0, turn_refused: Some(0), ..bare_facts() },
+        );
         assert!(green.violations.is_empty(), "{:?}", green.violations);
     }
 
@@ -442,11 +458,11 @@ mod tests {
         let (census, serve_mark) = CapCensus::new(CellId(2));
         serve_mark.take();
         let mut red = CensusVerdict::default();
-        red.judge(2, &census, CellFacts { maint_paced: 1, ..bare() });
+        red.judge(2, &census, CellFacts { maint_paced: 1, ..bare_facts() });
         assert_eq!(red.violations.len(), 1, "{:?}", red.violations);
         assert!(red.violations[0].contains("maint-paced"), "{:?}", red.violations);
         let mut green = CensusVerdict::default();
-        green.judge(2, &census, CellFacts { maint_paced: 0, ..bare() });
+        green.judge(2, &census, CellFacts { maint_paced: 0, ..bare_facts() });
         assert!(green.violations.is_empty(), "{:?}", green.violations);
     }
 
@@ -458,10 +474,10 @@ mod tests {
         let (census, serve_mark) = CapCensus::new(CellId(2));
         serve_mark.take();
         let planted = [
-            (CellFacts { gate_full: 1, ..bare() }, "gate-full"),
-            (CellFacts { gate_stale: 1, ..bare() }, "gate-stale"),
-            (CellFacts { cold_gate_full: 1, ..bare() }, "cold-gate-full"),
-            (CellFacts { wait_nodes_full: 1, ..bare() }, "wait-nodes-full"),
+            (CellFacts { gate_full: 1, ..bare_facts() }, "gate-full"),
+            (CellFacts { gate_stale: 1, ..bare_facts() }, "gate-stale"),
+            (CellFacts { cold_gate_full: 1, ..bare_facts() }, "cold-gate-full"),
+            (CellFacts { wait_nodes_full: 1, ..bare_facts() }, "wait-nodes-full"),
         ];
         for (facts, token) in planted {
             let mut red = CensusVerdict::default();
@@ -471,7 +487,7 @@ mod tests {
             assert!(red.violations[0].contains(&named), "{token}: {:?}", red.violations);
         }
         let mut green = CensusVerdict::default();
-        green.judge(2, &census, bare());
+        green.judge(2, &census, bare_facts());
         assert!(green.violations.is_empty(), "{:?}", green.violations);
     }
 
@@ -488,7 +504,7 @@ mod tests {
                 *back = new;
             }
         }
-        let facts = CellFacts { tiered_tables: 1, ..bare() };
+        let facts = CellFacts { tiered_tables: 1, ..bare_facts() };
         let (census, serve_mark) = CapCensus::new(CellId(5));
         serve_mark.take();
         let epoch = Cap::entries::<16>("epoch-marks", CapFill::Serving);
@@ -521,7 +537,7 @@ mod tests {
     fn a_census_never_marked_is_red() {
         let (census, _serve_mark) = CapCensus::new(CellId(2));
         let mut verdict = CensusVerdict::default();
-        verdict.judge(2, &census, bare());
+        verdict.judge(2, &census, bare_facts());
         assert_eq!(verdict.violations.len(), 1);
         assert!(verdict.violations[0].contains("census-never-marked"));
         assert!(!verdict.violations[0].contains("cap-assembly-violated"));
@@ -556,7 +572,11 @@ mod tests {
             }
         }
         let mut verdict = CensusVerdict::default();
-        verdict.judge(1, &census, CellFacts { tiered_tables: 1, turn_refused: None, ..bare() });
+        verdict.judge(
+            1,
+            &census,
+            CellFacts { tiered_tables: 1, turn_refused: None, ..bare_facts() },
+        );
         assert_eq!(verdict.rows_checked, 4);
         assert!(verdict.violations.is_empty(), "full rows are within their caps: {verdict:?}");
         // A row past its cap: no correct container writes one, so a row
@@ -610,7 +630,7 @@ mod tests {
             slot.publish(9);
         }
         let mut verdict = CensusVerdict::default();
-        verdict.judge(4, &census, bare());
+        verdict.judge(4, &census, bare_facts());
         assert!(verdict.violations.is_empty(), "{:?}", verdict.violations);
         let row = census.row("retire-slab").expect("row");
         let shape = (row.entries_max, row.capacity_now, row.high_water, row.crossings);
@@ -646,7 +666,7 @@ mod tests {
             key += 1 << 40;
         }
         let mut verdict = CensusVerdict::default();
-        verdict.judge(6, &census, bare());
+        verdict.judge(6, &census, bare_facts());
         assert!(verdict.violations.is_empty(), "{:?}", verdict.violations);
         let row = census.row("crossing-map").expect("row");
         let shape = (row.entries_max, row.capacity_now, row.high_water, row.crossings);

@@ -126,7 +126,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             CacheBootStatus::Pending => return false,
             CacheBootStatus::Failed => {
                 self.boot_error.get_or_insert_with(|| {
-                    std::io::Error::other("a peer failed cache construction before admission")
+                    std::io::Error::other("a peer failed its cache or plane build before admission")
                 });
                 return false;
             }
@@ -329,7 +329,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 return Flow::Next;
             }
         };
-        // Named-namespace commands always ride the pump (M2-S08): durable
+        // Named-namespace commands always ride the pump: durable
         // acks suspend, staging admission may park, and emission lives
         // there — one `Option` load on the memory fast path.
         if conn_cx.ns.named().is_some() || conn_cx.ns.unavailable() || self.needs_fabric(argv) {
@@ -772,7 +772,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     self.peer_gone(cx, key);
                 }
             }
-            // Log + checkpoint file ops (M2-S05/S08/S10): routed by token
+            // Log + checkpoint file ops: routed by token
             // class into the durable cell — lease release on a write's
             // terminal completion; watermark advance + gated-ack wakes on
             // a log Synced; checkpoint progress on the ckpt classes.
@@ -1090,6 +1090,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         // deficit budget; the `expiry_debt` lag escalates the slice (×1..16,
         // hard-capped) so storms drain on idle headroom while foreground
         // latency stays protected by the deficit scheduler.
+        // One run of deaths a tick (ADR-0223 D15): the expiry slice spends it,
+        // the eviction slice what is left.
+        let mut deaths = self.shared.store.borrow().death_run();
         let budget = cx.budget(GroupClass::Maintenance);
         if budget > 0 {
             let escalation = (self.expiry_lag / 1024).min(15) as u32 + 1;
@@ -1101,6 +1104,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                     max_steps: max_fires.saturating_mul(8).max(4096),
                     max_sweep_slots: inf_store::limits::EXPIRY_SWEEP_SLOTS_PER_SLICE,
                 },
+                &mut deaths,
             );
             self.expiry_lag = stats.lag_ms;
             // Fires (each one bounded group walk, whatever it reaped — the
@@ -1123,7 +1127,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         // on the Maintenance class, then readiness publication and the D7
         // catalog flip. Guarded on registry emptiness (one Vec-len load
         // when the feature is unused) and on recovery completion — replay
-        // maintains nothing by default (ADR-0076 D7), so a walk over a
+        // maintains nothing by default (ADR-0139 D7), so a walk over a
         // half-replayed store would go stale silently.
         self.maintain_backfill(cx);
         // ---- CLIENT KILL sweep: the registry carries each id's slab key
@@ -1135,22 +1139,25 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         let evict_budget = cx.budget(GroupClass::Maintenance);
         if evict_budget > 0 {
             let budget = EvictBudget { max_evictions: evict_budget };
-            let stats = self.shared.store.borrow_mut().evict_tick(cx.now, budget, &mut spares);
+            let mut store = self.shared.store.borrow_mut();
+            let stats = store.evict_tick(cx.now, budget, &mut spares, &mut deaths);
+            drop(store);
             let spent = u64::from(stats.spent());
             let units = (spent + stats.scanned_slots / 64).min(u64::from(u32::MAX)) as u32;
             if units > 0 {
                 cx.charge(GroupClass::Maintenance, units);
             }
         }
+        self.shared.store.borrow_mut().death_run_end(deaths);
         // ---- the retained account (ADR-0212 D9): Queued versions freed,
         // one version to the turn's two limits, charged to Maintenance.
         let released = self.shared.store.borrow_mut().release_retained_turn();
         if released.versions_freed > 0 {
             cx.charge(GroupClass::Maintenance, released.versions_freed);
         }
-        // ---- durable plane (M2-S08): segment prealloc rides MAINTAIN
-        // (rotation stays a pointer swap — S02); durable counters flush
-        // into NodeInfo for INFO persistence (S21 vocabulary).
+        // ---- durable plane: segment prealloc rides MAINTAIN (rotation
+        // stays a pointer swap); durable counters flush into NodeInfo for
+        // INFO's persistence section.
         self.maintain_durable(cx);
         // ---- tiered plane half (M4-S26): namespace sync, the four
         // drivers, the cold-read drain (once per iteration — S10).
@@ -1300,8 +1307,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 let budget = cx.budget(GroupClass::Maintenance);
                 if budget > 0 {
                     let slice = inf_store::BackfillBudget {
-                        max_docs: budget.saturating_mul(4).min(MAX_BACKFILL_DOCS_PER_TICK),
-                        max_steps: budget.saturating_mul(32).min(MAX_BACKFILL_STEPS_PER_TICK),
+                        max_docs: budget
+                            .saturating_mul(4)
+                            .min(inf_store::limits::BACKFILL_TICK_DOCS_MAX),
+                        max_steps: budget
+                            .saturating_mul(32)
+                            .min(inf_store::limits::BACKFILL_TICK_STEPS_MAX),
                     };
                     let stats = store.idx_backfill_tick(cx.now, slice);
                     let units = (stats.docs_scanned + stats.reaped).min(u64::from(u32::MAX)) as u32
@@ -1400,9 +1411,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:
-    ///  durable plane (M2-S08): segment prealloc rides MAINTAIN
-    /// (rotation stays a pointer swap — S02); durable counters flush
-    /// into NodeInfo for INFO persistence (S21 vocabulary).
+    ///  durable plane: segment prealloc rides MAINTAIN (rotation stays a
+    /// pointer swap); durable counters flush into NodeInfo for INFO's
+    /// persistence section.
     fn maintain_durable(&mut self, cx: &mut LoopCx<'_>) {
         if let Some(cell) = self.shared.durable.borrow_mut().as_mut() {
             let write_through_wanted = self.shared.store.borrow().has_always_namespace();

@@ -1,14 +1,11 @@
-//! Review harness: the `INCR` family reaches the record writer without the
-//! key-length validation every other write command performs.
+//! The `INCR` family reaches the record writer only through the key-length
+//! check every other write command performs.
 //!
-//! Goal and method: `RecordSpec::write` documents "Panics on key/value/expiry
-//! bounds violations — the command layer validates inputs before reaching the
-//! record writer" (`inf-store/src/record.rs:181-184`). `StoreMut::set` honors
-//! that contract and returns `OpError`; `StoreMut::incr_by` and
-//! `incr_by_float` do not. These tests drive both with a 256-byte key — one
-//! byte past the u8 key-length field — and assert the store returns a typed
-//! error rather than panicking. Today the `incr` cases panic, and in the
-//! server that panic is a whole-node fail-stop.
+//! `RecordSpec::write` panics on a key, value or expiry past its bounds, by
+//! contract: the command layer validates first (its `# Panics` section), and
+//! in the server that panic is a whole-node fail-stop. These tests drive
+//! `StoreMut::set`, `incr_by` and `incr_by_float` with a 256-byte key, one
+//! byte past the u8 key-length field, and require a typed error, not a panic.
 
 use inf_foundation::time::Nanos;
 use inf_store::{SetOptions, StoreConfig};

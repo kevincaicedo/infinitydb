@@ -1,6 +1,7 @@
 //! The start step's tier map (ADR-0174 D4, A1; ADR-0202): before the
 //! checkpoint loads, every tombstoned namespace's leftover `cold/` is swept
-//! (ADR-0100 D6) and every tiered namespace of the catalog is mapped — its
+//! (a tombstone outlives its residue, so a boot finishes the teardown an
+//! acked `DROP` owed) and every tiered namespace of the catalog is mapped — its
 //! manifested files probed, an unsealed one resealed, its handles held and
 //! its `cold/` listed — then built into the table and the boot pipeline
 //! replay demotes through.
@@ -21,8 +22,9 @@
 //! refusal.
 
 use std::io;
+use std::path::PathBuf;
 
-use inf_log::fs::{BatchEnd, DirStream, NameBatch, OpenedDir, Removal, SegmentFs, remove_listed};
+use inf_log::fs::{ListingUnit, ListingWalk, OpenedDir, Removal, SegmentFs, remove_listed};
 use inf_log::manifest::TierNsManifest;
 use inf_store::limits::{RECOVER_PROBE_CHARGE_BYTES, SETTLE_READ_CHARGE_BYTES};
 use inf_store::{Keyspace, MapStep, MapWork, NsTierMap, TierSpec};
@@ -30,10 +32,9 @@ use inf_store::{Keyspace, MapStep, MapWork, NsTierMap, TierSpec};
 use super::hand_over::ResumeFrom;
 use super::{
     Phase, RecoveringTierNs, Recovery, RecoveryProgress, ReplayReader, StepBudget, io_msg,
+    tier_write_charge,
 };
-use crate::limits::{
-    BOOT_FILE_OP_CHARGE_BYTES, REPLAY_BARRIER_CHARGE_BYTES, REPLAY_TIER_BYTE_CHARGE,
-};
+use crate::limits::BOOT_FILE_OP_CHARGE_BYTES;
 
 /// What follows the tier map's last unit: the start step's branch.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -68,21 +69,16 @@ enum MapStage<F: SegmentFs> {
     Live { at: usize, map: Box<NsTierMap<F>> },
 }
 
-/// A tombstoned namespace's sweep (ADR-0100 D6: the teardown an acked
-/// `DROP` owed): its `cold/` listed a batch at a time, every listed name
-/// removed, its directory synced once if a name was removed.
+/// A tombstoned namespace's sweep (the teardown an acked `DROP` owed): its
+/// `cold/` listed a batch at a time, every listed name removed, its
+/// directory synced once if a name was removed.
 enum DropSweep<F: SegmentFs> {
     /// The listing, not opened yet.
     Open,
-    /// The held listing, at `next` in its batch; `removed` counts the
-    /// sweep's `Removed`.
-    Listing {
-        stream: F::DirStream,
-        batch: Box<NameBatch>,
-        next: usize,
-        end: BatchEnd,
-        removed: u64,
-    },
+    /// The held listing of `cold`, walked a unit at a time; `removed`
+    /// counts the sweep's `Removed`. The directory's path is built once, at
+    /// the open, not again for each name.
+    Listing { cold: PathBuf, listing: ListingWalk<F::DirStream>, removed: u64 },
 }
 
 impl<F: SegmentFs> TierMapWalk<F> {
@@ -107,21 +103,19 @@ impl<F: SegmentFs> TierMapWalk<F> {
 }
 
 /// Charges one unit's work at the `limits` prices (ADR-0174 A1.2), the
-/// prices the step judge reads the filesystem at. The planted canary of the
-/// hand-over's prices charges nothing here either.
+/// prices the step judge reads the filesystem at.
 fn charge(budget: &mut StepBudget, work: MapWork) {
     let bytes = work
         .file_ops
         .saturating_mul(BOOT_FILE_OP_CHARGE_BYTES)
         .saturating_add(work.tier_reads.saturating_mul(SETTLE_READ_CHARGE_BYTES))
-        .saturating_add(work.tier_bytes.saturating_mul(REPLAY_TIER_BYTE_CHARGE))
-        .saturating_add(work.barriers.saturating_mul(REPLAY_BARRIER_CHARGE_BYTES))
+        .saturating_add(tier_write_charge(work.tier_bytes, work.barriers))
         .saturating_add(work.ram_units.saturating_mul(RECOVER_PROBE_CHARGE_BYTES));
     budget.charge(bytes);
 }
 
 impl<F: SegmentFs + Clone> Recovery<F> {
-    /// The tier map's walk over `ks`'s catalog (ADR-0174 D4; ADR-0100 D6):
+    /// The tier map's walk over `ks`'s catalog (ADR-0174 D4):
     /// over a MANIFEST's tier sections a tombstoned id's residue is swept
     /// and an unknown id's is corruption; then every tombstoned namespace no
     /// section names is swept too — with or without a MANIFEST, as D4
@@ -145,7 +139,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
             if !ks.ns_tombstoned(ns) {
                 return Err(io_msg(format!(
                     "MANIFEST carries a tier section for ns {} the catalog does not know and no \
-                     drop tombstone explains (corruption or a foreign META — ADR-0100 D6)",
+                     drop tombstone explains (corruption or a foreign META)",
                     tier.ns
                 )));
             }
@@ -220,24 +214,24 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         budget: &mut StepBudget,
     ) -> io::Result<MapStage<F>> {
         let ns = *walk.dropped.get(at).ok_or_else(|| io_msg("a sweep past its list".into()))?;
-        let cold = self.shard_dir.join(format!("ns-{}", ns.0)).join("cold");
         let fs = self.fs.as_ref().ok_or_else(|| io_msg("a sweep with no filesystem".into()))?;
         let mut work = MapWork::default();
         let next = match sweep {
             DropSweep::Open => {
                 work.file_ops += 1;
+                let cold = self.shard_dir.join(format!("ns-{}", ns.0)).join("cold");
                 match fs.open_listing(&cold)? {
                     OpenedDir::Absent => next_dropped(walk, at),
                     OpenedDir::Open(stream) => {
-                        let batch = Box::new(NameBatch::new());
-                        let end = BatchEnd::More;
-                        let sweep = DropSweep::Listing { stream, batch, next: 0, end, removed: 0 };
+                        let listing = ListingWalk::new(stream);
+                        let sweep = DropSweep::Listing { cold, listing, removed: 0 };
                         MapStage::Dropped { at, sweep }
                     }
                 }
             }
-            DropSweep::Listing { mut stream, mut batch, next, end, mut removed } => {
-                if let Some(name) = batch.name(next) {
+            DropSweep::Listing { cold, mut listing, mut removed } => {
+                let unit = listing.step()?;
+                if let ListingUnit::Name(name) = unit {
                     work.file_ops += 1;
                     work.ram_units += 1;
                     let removal = remove_listed(fs, &cold.join(name))?;
@@ -245,17 +239,18 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                     if removal == Removal::Removed || cfg!(inf_canary_recover_sweep_gone_counted) {
                         removed += 1;
                     }
-                    let sweep = DropSweep::Listing { stream, batch, next: next + 1, end, removed };
-                    MapStage::Dropped { at, sweep }
-                } else if end == BatchEnd::More {
-                    work.file_ops += 1;
-                    let end = stream.next_batch(&mut batch)?;
-                    MapStage::Dropped {
-                        at,
-                        sweep: DropSweep::Listing { stream, batch, next: 0, end, removed },
+                    // Both answers advance one name: a `Gone` may sit beside
+                    // a fresh name in one batch. The planted canary steps over
+                    // the name after a `Gone`.
+                    if removal == Removal::Gone && cfg!(inf_canary_recover_sweep_gone_steps_over) {
+                        let _ = listing.step()?;
                     }
+                    MapStage::Dropped { at, sweep: DropSweep::Listing { cold, listing, removed } }
+                } else if unit == ListingUnit::Batch {
+                    work.file_ops += 1;
+                    MapStage::Dropped { at, sweep: DropSweep::Listing { cold, listing, removed } }
                 } else {
-                    drop(stream);
+                    drop(listing);
                     if removed > 0 {
                         work.barriers += 1;
                         fs.sync_dir(&cold)?;
@@ -264,7 +259,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                     self.stats.dropped_files_swept += removed;
                     eprintln!(
                         "cell {}: swept dropped namespace {} residue \
-                         ({removed} files) — ADR-0100 D6",
+                         ({removed} files)",
                         self.cell, ns.0
                     );
                     next_dropped(walk, at)

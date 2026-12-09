@@ -31,6 +31,7 @@
 
 use inf_foundation::time::Nanos;
 
+use crate::death::DeathRun;
 use crate::record::RecordView;
 
 /// The eight Redis `maxmemory-policy` values (M1-S06).
@@ -274,10 +275,13 @@ const MAX_SLOTS_PER_STEP: usize = 256;
 ///
 /// Expired records met during the sweep are reaped as *expirations* (cheaper
 /// than evicting live data and already-correct memory to reclaim first).
+/// Each death spends `run`, read before the next (ADR-0223 D15): spent, the
+/// rest of the expired list stays and the victim is not evicted.
 pub(crate) fn evict_one(
     store: &mut crate::store::StoreMut<'_>,
     samples: u32,
     now: Nanos,
+    run: &mut DeathRun,
 ) -> EvictStats {
     let mut stats = EvictStats::default();
     let policy = store.store.evict.policy;
@@ -365,13 +369,19 @@ pub(crate) fn evict_one(
         store.age_record(addr);
     }
     for (hash, addr, len) in expired {
-        store.reap_expired_at(hash, addr, len);
+        if run.is_spent() {
+            return stats;
+        }
+        run.spend(store.reap_expired_at(hash, addr, len));
         stats.freed_bytes += len as u64;
+    }
+    if run.is_spent() {
+        return stats;
     }
     if let Some((_, addr, hash, len)) = best {
         let hash = hash
             .unwrap_or_else(|| store.hash_key(crate::store::record_at(&store.arena, addr).key()));
-        store.evict_record(hash, addr, len);
+        run.spend(store.evict_record(hash, addr, len));
         stats.evicted = 1;
         stats.freed_bytes += len as u64;
     }

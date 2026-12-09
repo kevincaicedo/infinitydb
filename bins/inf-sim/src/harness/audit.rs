@@ -162,7 +162,7 @@ fn equalize_expiry(cells: &Cells, model: &mut Keyspace, now: Nanos) {
 /// is idle or completed a pass that began at `now`.
 pub(super) fn drain_model_expiry(model: &mut Keyspace, now: Nanos) {
     for _ in 0..inf_store::limits::EXPIRY_DRAIN_SLICES_MAX {
-        model.expire_tick(now, ExpiryBudget::UNBOUNDED);
+        model.expire_tick(now, ExpiryBudget::UNBOUNDED, &mut inf_store::DeathRun::new());
         if model.expiry_settled(now) {
             return;
         }

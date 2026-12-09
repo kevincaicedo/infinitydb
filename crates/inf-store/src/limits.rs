@@ -17,7 +17,7 @@ pub const INDEX_IDS_EXHAUSTED: u32 = u32::MAX;
 pub const INDEX_GENERATIONS_EXHAUSTED: u64 = u64::MAX;
 
 /// Control groups (16 slots each) one alias enumeration may **load**
-/// (ADR-0139 D9). Charged by the traversal when it reads a group's
+/// (ADR-0227 D9). Charged by the traversal when it reads a group's
 /// control bytes, fragment match or not: a chain that ends in its 32nd
 /// group is complete, one that needs a 33rd is over. Crossing ⇒
 /// `AliasWalk::Over`: the question is unanswered, the indexes it touches
@@ -26,25 +26,85 @@ pub const INDEX_GENERATIONS_EXHAUSTED: u64 = u64::MAX;
 pub const IDX_ALIAS_WALK_GROUPS_MAX: usize = 32;
 
 /// Fragment matches one alias enumeration may **fetch** — one record
-/// read and at most one keyed hash of ≤ 255 B each (ADR-0139 D9). Every
+/// read and at most one keyed hash of ≤ 255 B each (ADR-0227 D9). Every
 /// record the walk reads is charged before it is read, a write-set key
 /// the bracket excludes by full key included; the walk stops **before**
 /// the 17th. Crossing ⇒ `AliasWalk::Over`.
 pub const IDX_ALIAS_REHASH_MAX: usize = 16;
 
 /// Confirmed members of one alias group `G(h)` a **view** may hold —
-/// the group minus whoever the caller excluded (ADR-0139 D9); the view
+/// the group minus whoever the caller excluded (ADR-0227 D9); the view
 /// is a fixed array of this many addresses, so the common `|G| = 1` path
 /// allocates nothing. Crossing (a 9th view member) ⇒ `AliasWalk::Over`.
 pub const IDX_ALIAS_GROUP_MAX: usize = 8;
 
-/// Encoded index-key bytes one bracket phase may hold (ADR-0139 D10;
+/// Entries one bracket phase may hold, the holders', the kept and the
+/// building index's summed (ADR-0227 D5, D15). Owner: the bracket's sums.
+/// Crossing: step 4 refuses the write typed, `ERR index limit reached`,
+/// before anything changes; a building index that is not kept stops alone
+/// and the write succeeds; a walk parks its index.
+pub const BRACKET_ENTRY_CAP: usize = 65_536;
+
+/// Keys one bracket's write set may hold (ADR-0227 D10). Owner: the bracket's
+/// begin, which notes each key. Crossing: the begin refuses the write typed,
+/// `WriteSetKeys` (`ERR index limit reached`), before anything changes. No
+/// client reaches it: a request carries at most 1024 argv entries, its
+/// command's name one of them, and the server asserts its parser's and its
+/// fabric's argv caps within this one. It keeps every write-set slot below an
+/// admit's `u32` sentinel and every noted key's byte offset within a `u32`.
+pub const WRITE_SET_KEYS_MAX: usize = 1024;
+
+/// Documents one MAINTAIN tick of the index walk measures, at most
+/// (ADR-0216 D16): the plane scales a tick's dial by its deficit up to this.
+/// Owner: the plane's backfill slice. Crossing: the tick ends; a client
+/// observes pacing.
+pub const BACKFILL_TICK_DOCS_MAX: u32 = 1024;
+
+/// Home groups one MAINTAIN tick of the index walk visits, at most
+/// (ADR-0216 D16), so a large sparse table is walked in bounded slices.
+/// Owner and crossing as [`BACKFILL_TICK_DOCS_MAX`]'s.
+pub const BACKFILL_TICK_STEPS_MAX: u32 = 8192;
+
+/// Encoded index-key bytes one bracket phase may hold (ADR-0227 D10;
 /// **Proposed** value). Without it a ≈ 1 MiB document under 64 indexes
 /// reaches 65,536 × 1,024 B = 64 MiB per phase. Crossing: a pre-image ⇒
 /// the typed `EntryFlood` refusal, nothing changed; a post-image ⇒ the
 /// participating indexes degrade (until the pre-apply admit refuses
 /// it); a death hook ⇒ the index degrades (a death cannot refuse).
 pub const BRACKET_KEY_BYTES_MAX: usize = 32 << 20;
+
+/// T at the shipped limits (ADR-0227 D15): tape bytes × indexes an insert
+/// half may measure before it owes a count of its pruned indexes. An
+/// evaluation of b bytes charges ≤ 2b, yields ≤ b entries and ≤ 8b key
+/// bytes, so under this product no total can pass the meter or a cap.
+/// Crossing: the state is walked under every pruned index for its count;
+/// a client observes nothing.
+pub const PRUNE_COUNT_BYTES_MAX: u64 = 65_536;
+
+/// Walk units one MAINTAIN tick of the index walk spends (ADR-0227 D20 rule
+/// 1): a charge of a document its walk measures, an entry offered to a tree
+/// and a record reaped. Read after each unit the walk passes and before the
+/// tick picks another job: crossing it ends the tick, so a tick is under
+/// this and one unit's (`idx_walk_ticks_cut`); a client observes pacing.
+pub const WALK_TICK_CHARGES_MAX: u64 = 1 << 22;
+
+/// The units an entry offered to a tree weighs, and a record reaped
+/// (ADR-0227 D20 rule 1; INF: S05's walked document, 578 ns, over a charge's
+/// 29 ns).
+pub const WALK_ENTRY_CHARGES: u64 = 20;
+
+/// The key bytes each further unit of an offered entry covers (ADR-0227 D20
+/// rule 1; INF, rejected by the utf8 walk row past 31 ns a unit).
+pub const WALK_KEY_BYTES_PER_CHARGE: u64 = 16;
+
+/// Charges of death hooks one run of deaths spends (ADR-0227 D15): one run a
+/// command's OOM gate, one a MAINTAIN tick, whose wheel fires, expiry sweep and
+/// eviction passes share it. Read after each death, so a run spends under
+/// twice this, an alias group's members apart. Crossing: the gate stops and
+/// answers `-OOM` where the limit it frees for is still passed, the dead gone
+/// and nothing else changed; a tick's expiry and eviction stop, and the next
+/// tick goes on (`idx_death_runs_cut`).
+pub const DEATH_RUN_CHARGES_MAX: u64 = 1 << 22;
 
 /// Asks of `AddressSpace::room` one replayed record may make (ADR-0174 D2
 /// rule 1: `Demote`, `Pad`, `Demote`, `Fits`). Owner: boot replay's room

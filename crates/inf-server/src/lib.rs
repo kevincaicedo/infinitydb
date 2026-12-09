@@ -119,6 +119,9 @@ pub use key_hash::{
 };
 pub use loop_snapshot::LoopSnapshot;
 #[cfg(all(feature = "doc", feature = "test-support"))]
+#[doc(hidden)]
+pub use plane::BenchRig;
+#[cfg(all(feature = "doc", feature = "test-support"))]
 pub use plane::BracketPlant;
 pub use plane::{
     ConnOwners, ExecOrigin, ExecScope, NoopObserver, OwnedOutcome, PlaneBuildError, PlaneObserver,
@@ -134,8 +137,7 @@ pub use inf_runtime::net::probe_addr_unowned;
 pub use recover::open_cell_log;
 pub use recover::{
     RECOVERY_UNITS, RecoverPhase, RecoverPhases, RecoverStats, RecoverUnits, RecoveredManifest,
-    Recovery, RecoveryProgress, RecoveryUnit, STEP_FACT_FIELDS, StepBudget, StepFacts, UnitEntry,
-    UnitPhase,
+    Recovery, RecoveryProgress, RecoveryUnit, STEP_FACT_FIELDS, StepFacts, UnitEntry, UnitPhase,
 };
 pub use tier_cell::TierQuiescence;
 pub use tier_retire::{

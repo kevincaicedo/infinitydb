@@ -11,13 +11,19 @@
 //!   none before the durable plane exists. A hold's arm left behind by the
 //!   issue that ended its episode reads two until its window passes. The
 //!   steps read are counted, so a run that read none is visible.
+//! - **The everysec arm**, judged on every run. At the same steps the run
+//!   keeps the fewest armed too, which is never under one: the everysec
+//!   owner is armed where the cell's durable plane is built, and each
+//!   delivery arms its successor (ADR-0154 D4), so its arm is in place at
+//!   every step after. A tick that hands back no successor reads none from
+//!   its first delivery on, whatever else syncs the log.
 //! - **Engagement.** The fill episodes that begin inside one hold window:
 //!   each cell's `frame_waits_fill` (the product's episode count) read at
 //!   every step and differenced over tumbling windows of the scenario's
 //!   fill window; the run keeps the largest rise. A dense row that rose by
 //!   fewer than 8 inside one window opened too few episodes to say
 //!   anything about their timers.
-//! - **TM3, the wake oracle**, on a leg of `m2-fill-tick` and of
+//! - **The wake oracle**, on a leg of `m2-fill-tick` and of
 //!   `m2-group-hold` (`--park-at-once`: the scenario at spin 0, so every
 //!   iteration after a hold decides with the hold in hand). A park is
 //!   judged when the cell's iteration before it left records staged with
@@ -53,6 +59,9 @@ const SERVER_TIMER_ROLES: u32 = inf_server::TimerRole::COUNT;
 /// A durable cell's timers armed between hold episodes: its everysec
 /// owner's (no accept fails on these legs).
 const UNHELD_ARMED_MAX: u32 = 1;
+/// The fewest a durable cell holds armed between hold episodes, on any leg:
+/// the everysec owner's arm, never missing once its plane exists.
+const UNHELD_ARMED_MIN: u32 = 1;
 
 /// What the timers' rows read over a run's traffic phase.
 #[derive(Clone, Copy, Debug, Default)]
@@ -64,6 +73,8 @@ pub struct TimersReport {
     /// The most timers a cell held armed at a step where its durable plane
     /// held no open hold episode.
     pub armed_unheld_max: u32,
+    /// The fewest at those steps; read only when `unheld_reads` is not 0.
+    pub armed_unheld_min: u32,
     /// The steps and cells read with a durable plane and no open episode.
     pub unheld_reads: u64,
 }
@@ -110,15 +121,30 @@ impl TimersReport {
         violations
     }
 
+    /// Every run's verdict on the everysec arm: no read between hold
+    /// episodes found the cell's timers empty.
+    pub(super) fn everysec_violations(&self, seed: u64) -> Vec<String> {
+        if self.unheld_reads == 0 || self.armed_unheld_min >= UNHELD_ARMED_MIN {
+            return Vec::new();
+        }
+        vec![format!(
+            "TIMERS VIOLATION seed {seed:#x}: everysec-unarmed — {} timers armed on a cell with \
+             no hold episode open, below its everysec owner's {UNHELD_ARMED_MIN}: a delivery \
+             armed no successor",
+            self.armed_unheld_min
+        )]
+    }
+
     /// The readings, for the run's report line.
     #[must_use]
     pub fn describe(&self) -> String {
         format!(
             "timers: armed_timers_max {} fill_episodes_window_max {} armed_unheld_max {} \
-             unheld_reads {}",
+             armed_unheld_min {} unheld_reads {}",
             self.armed_timers_max,
             self.fill_episodes_window_max,
             self.armed_unheld_max,
+            self.armed_unheld_min,
             self.unheld_reads
         )
     }
@@ -141,6 +167,11 @@ impl TimersOracle {
             let Some(stats) = plane.durable_stats() else { continue };
             if stats.fill_hold_open == 0 && stats.group_hold_open == 0 {
                 report.armed_unheld_max = report.armed_unheld_max.max(armed);
+                report.armed_unheld_min = if report.unheld_reads == 0 {
+                    armed
+                } else {
+                    report.armed_unheld_min.min(armed)
+                };
                 report.unheld_reads += 1;
             }
             let episodes = stats.frame_waits_fill;
@@ -155,16 +186,17 @@ impl TimersOracle {
     }
 }
 
-/// Where TM3 engages: off on every scenario but its leg, whose value only
-/// [`DurableScenario::park_at_once`] makes, and the loop reads its spin
-/// through it, so TM3 armed on a loop that spins cannot be built.
+/// Where the wake oracle engages: off on every scenario but its leg, whose
+/// value only [`DurableScenario::park_at_once`] makes, and the loop reads
+/// its spin through it, so the oracle armed on a loop that spins cannot be
+/// built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WakeLeg {
     armed: bool,
 }
 
 impl WakeLeg {
-    /// TM3 off, the scenario's own spin.
+    /// The wake oracle off, the scenario's own spin.
     pub const OFF: WakeLeg = WakeLeg { armed: false };
 
     /// The loop's spin: `spin_iters` off the leg, 0 on it.
@@ -174,7 +206,7 @@ impl WakeLeg {
     }
 }
 
-/// TM3's readings over one run, node sums.
+/// The wake oracle's readings over one run, node sums.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WakeReport {
     /// Every park the loops asked for over the traffic phase.
@@ -191,14 +223,14 @@ pub struct WakeReport {
     pub timeout_ns_max: u64,
 }
 
-/// The state a cell's last iteration left, as TM3 reads it.
+/// The state a cell's last iteration left, as the wake oracle reads it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Held {
     No,
     Staged,
 }
 
-/// TM3 over one run: armed on the leg alone.
+/// The wake oracle over one run: armed on the leg alone.
 pub(super) struct WakeOracle {
     /// The larger hold window + 1 ms; `None` off the leg.
     bound: Option<Nanos>,
@@ -276,8 +308,8 @@ fn duration_ns(timeout: Duration) -> u64 {
 }
 
 impl DurableScenario {
-    /// TM3's leg: the scenario as it stands, its loops at spin 0, the wake
-    /// oracle armed. The CLI accepts it on `m2-fill-tick` and
+    /// The wake oracle's leg: the scenario as it stands, its loops at spin
+    /// 0, the oracle armed. The CLI accepts it on `m2-fill-tick` and
     /// `m2-group-hold` only.
     #[must_use]
     pub fn park_at_once(mut self) -> DurableScenario {
@@ -353,6 +385,11 @@ mod tests {
             "{} timers armed on a cell with no hold episode open: an issue left its arm",
             timers.armed_unheld_max
         );
+        assert!(
+            timers.armed_unheld_min >= UNHELD_ARMED_MIN,
+            "{} timers armed on a cell with no hold episode open: the everysec arm is missing",
+            timers.armed_unheld_min
+        );
     }
 
     /// The control: `m2-fill-tick` as it stands, one writer thinking up to
@@ -377,6 +414,11 @@ mod tests {
             timers.armed_unheld_max <= UNHELD_ARMED_MAX,
             "{} timers armed on a cell with no hold episode open: an issue left its arm",
             timers.armed_unheld_max
+        );
+        assert!(
+            timers.armed_unheld_min >= UNHELD_ARMED_MIN,
+            "{} timers armed on a cell with no hold episode open: the everysec arm is missing",
+            timers.armed_unheld_min
         );
     }
 }
