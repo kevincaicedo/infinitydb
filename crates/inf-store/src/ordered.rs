@@ -90,7 +90,7 @@ const NONE: u32 = u32::MAX;
 /// two keys can share one, so no record, removal or resume position is
 /// derived from a ref except through the alias enumeration
 /// (`index_alias`), and no client-visible token carries one (a keyed-hash
-/// output, ADR-0094). The raw value crosses only the sidecar's
+/// output, ADR-0232). The raw value crosses only the sidecar's
 /// serialization boundary.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PkRef(u64);
@@ -109,7 +109,7 @@ impl PkRef {
     }
 
     /// The inverse of [`to_raw`](Self::to_raw): a sidecar entry read
-    /// back under the same data directory's hash key (ADR-0094).
+    /// back under the same data directory's hash key (ADR-0232).
     #[must_use]
     pub const fn from_raw(raw: u64) -> PkRef {
         PkRef(raw)

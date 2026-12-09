@@ -383,7 +383,7 @@ impl std::error::Error for ColdKeyError {}
 
 impl<'a> ColdKey<'a> {
     /// The one constructor (the checks in the type's documentation, in
-    /// that order). `hash_of` is the namespace's keyed hash (ADR-0094).
+    /// that order). `hash_of` is the namespace's keyed hash (ADR-0232).
     /// Total over arbitrary bytes: every refusal is a [`ColdKeyError`].
     // ADR-0144 D2/D3: a decoder scope; docs/lint-scopes.tsv names its tier per lint family.
     #[cfg_attr(

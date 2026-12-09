@@ -1,4 +1,4 @@
-//! The data directory's key-hash secret (ADR-0094 D2): `key-hash.toml`.
+//! The data directory's key-hash secret (ADR-0232 D2): `key-hash.toml`.
 //!
 //! Every index a data directory persists — the checkpoint's `(hash,
 //! addr)` refs, the tiered sidecar's 64-bit hashes, the ADR-0139
@@ -11,7 +11,7 @@
 //! is pre-1.0). Boot code: blocking file I/O is fine here; no cell runs
 //! yet.
 //!
-//! The first amendment (ADR-0094 D6–D9) adds what D2 lacked: the secret's
+//! The secret is bound, private and published once (ADR-0232 D6–D9): its
 //! **identity** (`KeyHasher::identity`) is named by every `MANIFEST`
 //! (epoch 3), and [`verify_key_hash_binding`] refuses a directory whose
 //! checkpoints were placed under another secret — before any cell
@@ -68,21 +68,21 @@ pub enum KeyHashError {
     /// The file names a schema or function this binary does not carry.
     Unsupported(String),
     /// The directory holds a catalog or cell data but no secret: it
-    /// predates ADR-0094.
+    /// predates keyed key hashing (ADR-0232 D2).
     Predates,
     /// The OS gave no entropy for a first boot.
     Entropy(io::Error),
-    /// The file is readable by its group or others (ADR-0094 D9): a
+    /// The file is readable by its group or others (ADR-0232 D9): a
     /// world-readable secret reopens the hash-flooding threat.
     Permissions {
         mode: u32,
     },
-    /// Publication found a secret already in place (ADR-0094 D8): the
+    /// Publication found a secret already in place (ADR-0232 D8): the
     /// directory's owner lock was not held — fail-stop, never "use
     /// whichever won".
     Contended,
     /// A shard's `MANIFEST` names a secret other than the one this
-    /// directory holds (ADR-0094 D6): the secret was replaced after that
+    /// directory holds (ADR-0232 D6): the secret was replaced after that
     /// checkpoint was placed.
     Mismatch {
         shard: String,
@@ -112,7 +112,7 @@ impl fmt::Display for KeyHashError {
             KeyHashError::Predates => write!(
                 f,
                 "the data directory holds a catalog or cell data but no {KEY_HASH_FILE}: it \
-                 predates keyed key hashing (ADR-0094) and cannot be opened by this binary — \
+                 predates keyed key hashing (ADR-0232) and cannot be opened by this binary — \
                  its checkpoint refs were placed under the old fixed hash. Reload from a dump \
                  into a new directory (fail-stop)"
             ),
@@ -122,17 +122,17 @@ impl fmt::Display for KeyHashError {
             KeyHashError::Permissions { mode } => write!(
                 f,
                 "{KEY_HASH_FILE} is mode {mode:04o}: the secret must be readable by its owner \
-                 only (ADR-0094 D9) — `chmod 600` it (fail-stop)"
+                 only (ADR-0232 D9) — `chmod 600` it (fail-stop)"
             ),
             KeyHashError::Contended => write!(
                 f,
                 "{KEY_HASH_FILE} appeared while this first boot was publishing its own: the data \
-                 directory has a second writer (ADR-0094 D7/D8) — fail-stop"
+                 directory has a second writer (ADR-0232 D7/D8) — fail-stop"
             ),
             KeyHashError::Mismatch { shard, manifest, secret } => write!(
                 f,
                 "{shard}/MANIFEST names key-hash id {manifest} but {KEY_HASH_FILE} holds \
-                 {secret}: the secret was replaced after that checkpoint was placed (ADR-0094 \
+                 {secret}: the secret was replaced after that checkpoint was placed (ADR-0232 \
                  D6) — every cold ref would be silently unreachable; restore the directory's \
                  original {KEY_HASH_FILE} (fail-stop)"
             ),
@@ -159,7 +159,7 @@ pub enum KeyHashSource {
 }
 
 /// Read `<data_dir>/key-hash.toml`; `Ok(None)` when absent. The mode is
-/// checked on the handle the text is then read from (ADR-0094 D9): no
+/// checked on the handle the text is then read from (ADR-0232 D9): no
 /// stat-then-read window.
 ///
 /// # Errors
@@ -178,7 +178,7 @@ pub fn load_key_hash(data_dir: &Path) -> Result<Option<KeyHasher>, KeyHashError>
     parse_key_hash(&text).map(Some)
 }
 
-/// ADR-0094 D9: no group/other permission bit on the secret. Unix only —
+/// ADR-0232 D9: no group/other permission bit on the secret. Unix only —
 /// the product's targets (Linux, the macOS dev tier); elsewhere the mode
 /// model does not exist and the check is vacuous.
 #[allow(clippy::disallowed_types, reason = "boot: persisted key hash before serving")]
@@ -262,7 +262,7 @@ fn parse_u64(key: &'static str, value: &str) -> Result<u64, KeyHashError> {
 pub fn render_key_hash(hasher: KeyHasher) -> String {
     let (k0, k1) = hasher.keys();
     format!(
-        "# InfinityDB key-hash secret (ADR-0094). Written once at this data\n\
+        "# InfinityDB key-hash secret (ADR-0232). Written once at this data\n\
          # directory's first boot; every checkpoint ref and index sidecar under\n\
          # it is placed by this secret. Never edit, never copy between\n\
          # directories.\n\
@@ -299,7 +299,7 @@ pub fn directory_has_data(data_dir: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Write `<data_dir>/key-hash.toml` durably and exclusively (ADR-0094
+/// Write `<data_dir>/key-hash.toml` durably and exclusively (ADR-0232
 /// D8/D9): a `create_new` temp file at mode `0600` (a stale temp from a
 /// crashed earlier first boot is removed first — under the owner lock
 /// nobody else can be writing it), `fsync`, then `link(2)` onto the
@@ -366,7 +366,7 @@ pub struct KeyHashBinding {
     pub shards_unpublished: u32,
 }
 
-/// ADR-0094 D6, node level: every `shard-*/MANIFEST` must name the
+/// ADR-0232 D6, node level: every `shard-*/MANIFEST` must name the
 /// identity of `hasher` — run after the secret resolves and **before**
 /// the catalog, the device profile, or any cell thread, so a mismatched
 /// directory is left byte-identical (no cell can publish a manifest
@@ -467,7 +467,7 @@ mod tests {
         Ok([0x5A; 16])
     }
 
-    /// ADR-0094 K2: the first boot creates the file from entropy; the
+    /// ADR-0232 K2: the first boot creates the file from entropy; the
     /// second boot reads the same secret back.
     #[test]
     fn first_boot_creates_and_the_next_boot_reads_the_same_secret() {
@@ -483,7 +483,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// ADR-0094 D2: a directory that holds data without the file is
+    /// ADR-0232 D2: a directory that holds data without the file is
     /// refused, whether the mark is the catalog or a shard directory.
     #[test]
     fn a_pre_adr_directory_is_refused() {
@@ -498,7 +498,7 @@ mod tests {
             let err = resolve_key_hash(&dir, || panic!("no entropy for a refused boot"))
                 .expect_err("refused");
             assert!(matches!(err, KeyHashError::Predates), "{mark}: {err}");
-            assert!(err.to_string().contains("ADR-0094"));
+            assert!(err.to_string().contains("ADR-0232"));
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -526,7 +526,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// ADR-0094 D9: the first boot's file is `0600`; a file readable
+    /// ADR-0232 D9: the first boot's file is `0600`; a file readable
     /// beyond its owner is refused naming the mode and the `chmod`, and
     /// boots again once private.
     #[cfg(unix)]
@@ -551,7 +551,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// ADR-0094 D8: publication never replaces a secret already in
+    /// ADR-0232 D8: publication never replaces a secret already in
     /// place — the typed `Contended`, the original bytes untouched, no
     /// temp residue; and a stale temp from a crashed first boot is
     /// cleared, not read.
@@ -573,7 +573,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// ADR-0094 D6, the node-level pre-scan: a shard whose MANIFEST names
+    /// ADR-0232 D6, the node-level pre-scan: a shard whose MANIFEST names
     /// another secret is the typed `Mismatch` (shard and both ids named);
     /// a shard without a manifest is merely unpublished; a legacy-epoch
     /// manifest is refused through the decoder's own reason.
@@ -610,7 +610,7 @@ mod tests {
             }
             other => panic!("{other}"),
         }
-        assert!(err.to_string().contains("ADR-0094") && err.to_string().contains("fail-stop"));
+        assert!(err.to_string().contains("ADR-0232") && err.to_string().contains("fail-stop"));
         // A legacy (epoch-1) manifest cannot name its secret: refused by
         // the decoder's reason, relayed with the shard named.
         let mut legacy = Manifest::tierless(

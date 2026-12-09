@@ -37,8 +37,8 @@ pub mod rng {
     pub trait Entropy { fn next_u64(&mut self) -> u64; }
     pub struct SplitMix64;                 // seeded, deterministic
 }
-pub fn hash64(data: &[u8], seed: u64) -> u64;      // wyhash-style digest, stable — NOT the key hash (ADR-0094)
-pub struct KeyHasher;                              // SipHash-1-3 under a per-data-directory secret: `hash(&self, key)` — the index hash (ADR-0094)
+pub fn hash64(data: &[u8], seed: u64) -> u64;      // wyhash-style digest, stable — NOT the key hash (ADR-0232)
+pub struct KeyHasher;                              // SipHash-1-3 under a per-data-directory secret: `hash(&self, key)` — the index hash (ADR-0232)
 pub fn siphash13(k0: u64, k1: u64, data: &[u8]) -> u64;
 pub fn crc16(data: &[u8]) -> u16;                  // XMODEM, Redis Cluster vectors
 pub fn hashtag(key: &[u8]) -> &[u8];               // Redis Cluster {tag} rule
@@ -48,6 +48,12 @@ pub struct CachePadded<T>(pub T);          // #[repr(align(128))]
 pub struct LocalCounter;                   // Cell<u64>: no atomics (L1)
 pub mod tripwire { /* frozen counter names */ }
 ```
+
+> **ADR-0232 (2026-12-09):** keyed key hashing, restating ADR-0094 whole.
+> `KeyHasher` is the key hash, SipHash-1-3 under the data directory's
+> 128-bit secret, and every table a client can fill is placed by it;
+> `hash64` is the digest and places nothing. No signature of this block
+> changes; its two comments name ADR-0232.
 
 ## 2. `inf-alloc` (implemented — the code is the spec)
 
@@ -1001,6 +1007,9 @@ pub fn scalar_scan_crlf(buf: &[u8]) -> CrlfPositions;       // the proptest orac
 > (ADR-0161 D3–D5, ADR-0172 D3). SELECT publishes its binding only after
 > preparation succeeds. The signatures below are the implemented shape;
 > the replacement above is not built.
+
+> **Accepted 2026-12-09, implementation open — ADR-0225:** the MANIFEST named
+> here is read as the root from N1.1's first story.
 
 > Deviations from the original sketch: the "8 B fixed" header is honored
 > by narrowing `version` to **u24** (the sketch's field list summed to 72

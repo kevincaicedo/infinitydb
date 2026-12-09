@@ -882,7 +882,7 @@ pub(crate) struct ManifestCell<F: SegmentFs> {
     ckpt_dir: PathBuf,
     cell: u16,
     fs: F,
-    /// The node's key-hash identity (ADR-0094 D6): every manifest this
+    /// The node's key-hash identity (ADR-0232 D6): every manifest this
     /// cell publishes names the secret that placed its checkpoint's refs.
     key_hash_id: KeyHashId,
     /// Truncation floor from the durable manifest (`None` until the first

@@ -556,7 +556,7 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     cell: CellId,
     cells: u16,
     router: SlotRouter,
-    /// The node's key hasher (ADR-0094) — the keyspace's own value,
+    /// The node's key hasher (ADR-0232) — the keyspace's own value,
     /// copied so the stage-time prefetch hashes exactly as the store
     /// probes (no ambient constant, no second source of truth).
     hasher: inf_foundation::KeyHasher,

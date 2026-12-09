@@ -1971,7 +1971,7 @@ impl Keyspace {
         self.tiered_stores.iter().any(|(id, _)| *id == ns)
     }
 
-    /// The node's key hasher (ADR-0094): every store of this keyspace
+    /// The node's key hasher (ADR-0232): every store of this keyspace
     /// hashes with it, and the plane copies it for its stage-time
     /// prefetch so the hash it computes is the one the store probes.
     #[inline]

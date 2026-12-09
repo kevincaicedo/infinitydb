@@ -6,7 +6,7 @@
     clippy::disallowed_methods,
     reason = "test target: harness deadlines and stamps, not cell code"
 )]
-//! ADR-0094 at the binary level — the key-hash secret's lifecycle on a
+//! ADR-0232 at the binary level — the key-hash secret's lifecycle on a
 //! data directory:
 //!
 //! - D2: the first boot creates `key-hash.toml`, the second reads the
@@ -219,7 +219,7 @@ fn the_first_boot_creates_the_secret_and_later_boots_read_it() {
     assert!(first.contains("function = \"siphash13\"\n"), "{first}");
     assert!(first.contains("k0 = 0x") && first.contains("k1 = 0x"), "{first}");
     assert!(!dir.join("key-hash.toml.tmp").exists(), "no temp residue");
-    assert!(dir.join("LOCK").exists(), "the owner lock file (ADR-0094 D7)");
+    assert!(dir.join("LOCK").exists(), "the owner lock file (ADR-0232 D7)");
     {
         let (_server, stderr) = spawn(&dir).expect("second boot");
         assert!(stderr.contains("key-hash secret: key-hash.toml (read"), "{stderr}");
@@ -228,7 +228,7 @@ fn the_first_boot_creates_the_secret_and_later_boots_read_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A directory that holds data without the secret predates ADR-0094:
+/// A directory that holds data without the secret (ADR-0232 D2) is
 /// refused with the typed message, exit 1, and no file written over it.
 #[test]
 fn a_directory_that_predates_the_secret_is_refused() {
@@ -243,7 +243,7 @@ fn a_directory_that_predates_the_secret_is_refused() {
     std::fs::remove_file(dir.join("key-hash.toml")).expect("remove the secret");
     let (code, stderr) = spawn(&dir).expect_err("a pre-ADR directory is refused");
     assert_eq!(code, 1, "{stderr}");
-    assert!(stderr.contains("predates keyed key hashing (ADR-0094)"), "{stderr}");
+    assert!(stderr.contains("predates keyed key hashing (ADR-0232)"), "{stderr}");
     assert!(!dir.join("key-hash.toml").exists(), "no secret written over existing data");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -274,7 +274,7 @@ fn write_private(path: &Path, text: &str) {
     file.write_all(text.as_bytes()).expect("write");
 }
 
-/// ADR-0094 D6: a valid `key-hash.toml` holding another secret, placed
+/// ADR-0232 D6: a valid `key-hash.toml` holding another secret, placed
 /// after a tiered checkpoint, is refused before any cell starts — the
 /// typed message names both identities, the MANIFEST is left untouched,
 /// and restoring the original secret boots and serves the key.
@@ -317,7 +317,7 @@ fn a_replaced_secret_is_refused_before_any_cell_starts() {
     let (code, stderr) = spawn(&dir).expect_err("a replaced secret is refused");
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("shard-0/MANIFEST names key-hash id 0x"), "{stderr}");
-    assert!(stderr.contains("ADR-0094") && stderr.contains("fail-stop"), "{stderr}");
+    assert!(stderr.contains("ADR-0232") && stderr.contains("fail-stop"), "{stderr}");
     assert!(!stderr.contains("cells, port"), "no cell started: {stderr}");
     assert_eq!(std::fs::read(&manifest).expect("manifest bytes"), placed, "MANIFEST untouched");
     // The original secret restored: the checkpoint's refs are the ones
@@ -333,7 +333,7 @@ fn a_replaced_secret_is_refused_before_any_cell_starts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// ADR-0094 D7: two simultaneous first boots on one directory — exactly
+/// ADR-0232 D7: two simultaneous first boots on one directory — exactly
 /// one owns it and serves; the other exits 1 naming the lock. Which one
 /// wins is the kernel's choice, so the row asserts the pair.
 #[test]
@@ -369,7 +369,7 @@ fn two_simultaneous_first_boots_yield_exactly_one_owner() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// ADR-0094 D9: the first boot's file is `0600`; a lax mode is refused
+/// ADR-0232 D9: the first boot's file is `0600`; a lax mode is refused
 /// naming the `chmod`; private again, it boots.
 #[test]
 fn the_secret_is_private_and_a_lax_mode_is_refused() {

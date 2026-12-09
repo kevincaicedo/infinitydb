@@ -2380,7 +2380,7 @@ fn seeded_op(rng: &mut SplitMix64, threshold: u32) -> Op {
 #[must_use]
 pub fn run_recovery_scenario(scenario: &RecoveryScenario) -> RecoveryReport {
     let mut rng = SplitMix64::new(scenario.seed ^ 0x4EC0_7E4Fu64);
-    // The table's key hasher (ADR-0094 D2): seed-derived, one value for
+    // The table's key hasher (ADR-0232 D2): seed-derived, one value for
     // every life of the run (the checkpoint's refs are its outputs).
     let hasher = KeyHasher::from_seed(scenario.seed ^ 0x4B45_5948);
     let disk = SimDisk::new();
