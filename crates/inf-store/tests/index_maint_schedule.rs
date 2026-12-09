@@ -709,9 +709,6 @@ struct Judge {
     /// Each store's keys with a deadline.
     volatile: [BTreeSet<u8>; STORES],
     docs: [BTreeMap<u8, Value>; STORES],
-    /// Each store's keys whose document a `RENAME` moved past every meter
-    /// with a builder in its bracket: held to the caps alone.
-    unmeasured: [BTreeSet<u8>; STORES],
     indexes: Vec<Index>,
     next_id: u32,
     next_generation: u64,
@@ -839,27 +836,15 @@ impl Judge {
             lane: Lane::Root,
             volatile: Default::default(),
             docs: Default::default(),
-            unmeasured: Default::default(),
             indexes: Vec::new(),
             next_id: 1,
             next_generation: 1,
         }
     }
 
-    /// The half a stored document is held to: the insert half's B, but a
-    /// document moved unmeasured, the caps alone.
-    fn held_in(&self, store: usize, key: u8) -> Half {
-        if self.unmeasured[store].contains(&key) { Half::Removal } else { Half::Insert }
-    }
-
-    /// `key`'s new state, or its end: a moved document's mark goes with it,
-    /// and its deadline, but a path write's.
+    /// `key`'s new state, or its end: its deadline goes with it, but a path
+    /// write's.
     fn store_doc(&mut self, store: usize, key: u8, value: Option<Value>) {
-        // A patch in place is measured on the ceiling: its document is held
-        // as it was.
-        if self.lane != Lane::InPlace {
-            self.unmeasured[store].remove(&key);
-        }
         if self.lane == Lane::Root || value.is_none() {
             self.volatile[store].remove(&key);
         }
@@ -884,7 +869,7 @@ impl Judge {
         let hasher = KeyHasher::default();
         let mut out = BTreeSet::new();
         for (&key, value) in &self.docs[store] {
-            if let Some(entry) = value.entry_key(path, self.held_in(store, key))? {
+            if let Some(entry) = value.entry_key(path, Half::Insert)? {
                 let pk = PkRef::from_key_hash(hasher.hash(&key_bytes(key))).to_raw();
                 out.insert((entry, pk));
             }
@@ -1233,9 +1218,6 @@ impl Judge {
                 ks.flush_all(self.now);
                 for docs in &mut self.docs {
                     docs.clear();
-                }
-                for unmeasured in &mut self.unmeasured {
-                    unmeasured.clear();
                 }
                 for volatile in &mut self.volatile {
                     volatile.clear();
@@ -1910,7 +1892,6 @@ impl Judge {
         // the commit diffs the old rows against the new.
         let held_before = self.builder(before, store).map(|ix| held_at(ks, store, ix.id, target));
         let old_target = self.docs[store].get(&target).cloned();
-        let old_half = self.held_in(store, target);
         let (from, to) = (key_bytes(source), key_bytes(target));
         let now = self.now;
         let answer = in_bracket(ks, (store, None), &[&from, &to], |db| db.rename(&from, &to, now));
@@ -1943,15 +1924,11 @@ impl Judge {
             .map(|ix| (ix.id, self.move_judged(before, store, ix.path, &value)));
         let walking =
             build.filter(|ix| is_building(after[&ix.id])).map(|ix| (ix.id, ix.path, ix.kept));
-        let unmeasured = self.unmeasured[store].contains(&source);
         let volatile = self.volatile[store].contains(&source);
         self.store_doc(store, source, None);
         self.store_doc(store, target, Some(value.clone()));
         if volatile {
             self.volatile[store].insert(target);
-        }
-        if unmeasured {
-            self.unmeasured[store].insert(target);
         }
         if let Some(id) = builder.filter(|_| noted) {
             self.noted_parked((before, &mut after), id, StopCause::OwnMeasure)?;
@@ -1970,9 +1947,9 @@ impl Judge {
         // target's old entry equal to it, the diff leaves the tree as it was. A
         // state it alone cannot hold is its walk's to park.
         if let Some((id, path, kept)) = walking
-            && let Some(entry) = value.entry_key(path, self.held_in(store, target))
+            && let Some(entry) = value.entry_key(path, Half::Insert)
             && let Some(old_entry) =
-                old_target.map_or(Some(None), |old| old.entry_key(path, old_half))
+                old_target.map_or(Some(None), |old| old.entry_key(path, Half::Insert))
         {
             let pk = PkRef::from_key_hash(KeyHasher::default().hash(&key_bytes(target))).to_raw();
             let moved: BTreeSet<_> = if old_entry == entry {
@@ -2340,7 +2317,7 @@ impl Judge {
             let phases = self.phases(ks);
             let holders = self.paths(&phases, store, is_holder);
             for (key, value) in &self.docs[store] {
-                let fits = value.fits(self.held_in(store, *key), holders.iter().copied());
+                let fits = value.fits(Half::Insert, holders.iter().copied());
                 prop_assert!(
                     fits,
                     "store {}'s key {} passes its converged indexes together",
