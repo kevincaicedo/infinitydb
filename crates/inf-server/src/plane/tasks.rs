@@ -407,16 +407,34 @@ mod tests {
                 slab_bill(slots, stride, chunk)
             })
             .sum();
+        // The producer's S stream slots, one exact allocation at the cell's boot (ADR-0229 D3,
+        // D9), and the consumer's step routes, (cells − 1) × the shipped progress credits
+        // leaves and their branches (ADR-0229 D3, D4).
+        let producer = u64::from(streams.streams_max)
+            * super::super::stream_producer::PRODUCER_SLOT_BYTES as u64;
+        let routes = crate::limits::step_routes(CELLS, crate::limits::FABRIC_PROGRESS_CREDITS_PER_PEER)
+            .expect("the shipped credits")
+            .expect("routes at 4 cells")
+            .entries_max();
+        let (leaf, branch) = super::super::credit::STEP_ROUTE_SLOT_BYTES;
+        let chunk_of = |stride| inf_foundation::limits::chunk_slots_for(stride).expect("a chunk");
+        let steps = slab_bill(routes, leaf, chunk_of(leaf))
+            + slab_bill(routes - 1, branch, chunk_of(branch));
+        let streams_bytes = producer + steps;
         let fixed = (RECEIVE_POOLS_BYTES
             + MESH_RINGS_BYTES
             + SQ_CQ_BYTES
             + u64::from(CELLS) * REMAINDER_BYTES_CELL
             + REMAINDER_BYTES_NODE) as f64;
-        let bill = (fixed + (u64::from(CELLS) * (tasks + gate + holds)) as f64) / MIB;
+        let cell = tasks + gate + holds + streams_bytes;
+        let bill = (fixed + (u64::from(CELLS) * cell) as f64) / MIB;
         let threshold = (bill * 100.0).ceil() / 100.0;
         println!(
             "the_idle_bill_and_its_plants_follow_the_strides: tasks {tasks} B, gate {gate} B, \
-             hold table {holds} B a cell, bill {bill:.3} MiB, threshold {threshold:.2}"
+             hold table {holds} B, producer slots {producer} B ({} B a slot), step routes \
+             {steps} B ({routes} x {leaf} + {branch} B) a cell, bill {bill:.3} MiB, \
+             threshold {threshold:.2}",
+            super::super::stream_producer::PRODUCER_SLOT_BYTES,
         );
         let gates = include_str!("../../../../docs/milestones/m1-gates.toml");
         let row = gates.split("[[gate]]").find(|row| row.contains("id = \"empty_idle_rss\""));

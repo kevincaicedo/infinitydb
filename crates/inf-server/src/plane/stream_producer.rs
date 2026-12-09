@@ -260,6 +260,11 @@ impl<T> ProducerStreams<T> {
     }
 }
 
+/// A producer slot's stride, the slot type's size: `empty_idle_rss`'s bill
+/// reads it, S of them a cell, one exact allocation at the cell's boot.
+#[cfg(all(feature = "doc", test))]
+pub(super) const PRODUCER_SLOT_BYTES: usize = size_of::<Option<ProducerSlot<source::StreamSource>>>();
+
 #[cfg(feature = "doc")]
 #[path = "stream_producer/source.rs"]
 mod source;

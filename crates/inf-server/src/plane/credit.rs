@@ -936,6 +936,14 @@ struct StepRoute {
     conn: ConnKey,
 }
 
+/// The route map's leaf and branch strides: `empty_idle_rss`'s bill reads
+/// them, `reply-step-routes` of each a cell.
+#[cfg(test)]
+pub(super) const STEP_ROUTE_SLOT_BYTES: (usize, usize) = (
+    CappedMap::<(u64, u64), StepRoute>::LEAF_SLOT_BYTES,
+    CappedMap::<(u64, u64), StepRoute>::BRANCH_SLOT_BYTES,
+);
+
 /// One peer's steps as a consumer: routes out, the pumps waiting for a
 /// route slot and the grants they were given, and D4's token counter.
 #[derive(Clone, Copy, Debug, Default)]
