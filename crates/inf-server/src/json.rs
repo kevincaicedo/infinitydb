@@ -566,11 +566,29 @@ fn set_apply(
 
 // ---- JSON.GET / JSON.MGET ---------------------------------------------------
 
-/// Parsed `JSON.GET` argument tail: formatting options + path list.
+/// Parsed `JSON.GET` argument tail: formatting options and the reply's
+/// form.
 struct GetArgs<'a> {
     opts: SerializeOpts<'a>,
-    paths: Vec<&'a [u8]>,
+    form: GetForm<'a>,
 }
+
+/// Which reply a `JSON.GET` asks for, a value of its parse (ADR-0229 D2):
+/// `Whole`, no path or exactly the one path `.`, is the document's own
+/// serialization, the one form a stream's emitter walks; `Paths` is a `$`
+/// path, a path below the root or several paths, each answered whole.
+enum GetForm<'a> {
+    Whole,
+    Paths(Vec<&'a [u8]>),
+}
+
+/// The root's one legacy path: a `Whole` reply is its first match.
+const WHOLE_PATH: &[u8] = b".";
+
+/// The format options' bytes past which a `JSON.GET` is refused: a stream
+/// keeps them for its life as its own bytes, which stay one maximum value
+/// (ADR-0229 D9). Crossing: `ERR reply too large` before the store is read.
+const GET_FORMAT_OPTIONS_BYTES_MAX: usize = inf_store::MAX_VAL_LEN;
 
 fn parse_get_args<'a>(argv: &'a (impl Argv + ?Sized)) -> Result<GetArgs<'a>, ReplyError<'a>> {
     let mut opts = SerializeOpts::default();
@@ -600,10 +618,17 @@ fn parse_get_args<'a>(argv: &'a (impl Argv + ?Sized)) -> Result<GetArgs<'a>, Rep
             i += 1;
         }
     }
-    if paths.is_empty() {
-        paths.push(b".");
+    // Each option is one argument, so the sum cannot overflow.
+    let options_bytes = opts.indent.len() + opts.newline.len() + opts.space.len();
+    if options_bytes > GET_FORMAT_OPTIONS_BYTES_MAX {
+        return Err(ReplyError::Line(REPLY_TOO_LARGE));
     }
-    Ok(GetArgs { opts, paths })
+    let form = match paths.as_slice() {
+        [] => GetForm::Whole,
+        [path] if *path == WHOLE_PATH => GetForm::Whole,
+        _ => GetForm::Paths(paths),
+    };
+    Ok(GetArgs { opts, form })
 }
 
 fn get(
@@ -625,10 +650,14 @@ fn get_build<'a>(
     reply: &mut JsonReply<'_, '_>,
 ) -> ReplyBuild<'a> {
     let args = parse_get_args(argv)?;
+    let paths: &[&[u8]] = match &args.form {
+        GetForm::Whole => &[WHOLE_PATH],
+        GetForm::Paths(paths) => paths,
+    };
     // Compile every path before touching the store (cheap misses beat a
     // half-evaluated command), collecting owned programs.
-    let mut programs = Vec::with_capacity(args.paths.len());
-    for path in &args.paths {
+    let mut programs = Vec::with_capacity(paths.len());
+    for path in paths {
         programs.push(compile(store, cx, path)?);
     }
     let limits = eval_limits(store);
@@ -636,7 +665,7 @@ fn get_build<'a>(
         return Ok(reply.null()?);
     };
     let mut members: Vec<(&[u8], Reply<'_>)> = Vec::with_capacity(programs.len());
-    for (program, path) in programs.iter().zip(&args.paths) {
+    for (program, path) in programs.iter().zip(paths) {
         let evaluation = eval(program, read.root, &limits, reply.meter())?;
         let Some(tree) = path_reply(program, evaluation) else {
             return Err(ReplyError::PathMissing(path).into());
@@ -2084,6 +2113,41 @@ pub static JSON_REPLY_SHAPES: &[ReplyShape] = &[
 mod tests {
     use super::*;
     use inf_wire::Protocol;
+
+    /// The form is a value of the parse: no path or exactly the one path
+    /// `.` is `Whole`; a `$` path, a path below the root and several paths,
+    /// the root's twice included, are `Paths`.
+    #[test]
+    fn get_form_is_whole_for_no_path_or_the_one_root_path() {
+        let form = |argv: &[&[u8]]| match parse_get_args(argv) {
+            Ok(GetArgs { form: GetForm::Whole, .. }) => "whole",
+            Ok(GetArgs { form: GetForm::Paths(_), .. }) => "paths",
+            Err(_) => "refused",
+        };
+        assert_eq!(form(&[b"JSON.GET", b"k"]), "whole");
+        assert_eq!(form(&[b"JSON.GET", b"k", b"."]), "whole");
+        assert_eq!(form(&[b"JSON.GET", b"k", b"INDENT", b"  ", b"NOESCAPE", b"."]), "whole");
+        assert_eq!(form(&[b"JSON.GET", b"k", b"$"]), "paths");
+        assert_eq!(form(&[b"JSON.GET", b"k", b".a"]), "paths");
+        assert_eq!(form(&[b"JSON.GET", b"k", b".", b"."]), "paths");
+        assert_eq!(form(&[b"JSON.GET", b"k", b"INDENT"]), "refused");
+    }
+
+    /// Format options a stream would keep past one maximum value are
+    /// refused before the store is read; at the bound they are not.
+    #[test]
+    fn get_format_options_past_one_value_are_refused() {
+        let at = vec![b' '; GET_FORMAT_OPTIONS_BYTES_MAX - 2];
+        let argv: [&[u8]; 8] =
+            [b"JSON.GET", b"k", b"INDENT", &at, b"NEWLINE", b"\n", b"SPACE", b" "];
+        assert!(parse_get_args(&argv[..]).is_ok(), "at the bound");
+        let argv: [&[u8]; 8] =
+            [b"JSON.GET", b"k", b"INDENT", &at, b"NEWLINE", b"\n", b"SPACE", b"  "];
+        match parse_get_args(&argv[..]) {
+            Err(ReplyError::Line(line)) => assert_eq!(line, REPLY_TOO_LARGE),
+            Ok(_) | Err(_) => panic!("one byte past the bound is refused"),
+        }
+    }
 
     fn durable_cx(budget: usize, record_max: usize) -> ConnCx {
         let cx = ConnCx {
