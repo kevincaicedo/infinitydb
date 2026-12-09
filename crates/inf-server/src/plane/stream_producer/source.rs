@@ -49,9 +49,10 @@ const STEP_BUDGET: StepBudget = StepBudget {
 };
 
 /// What a stream reads and owns: its held version, the store its version
-/// is of (a numbered database or a named namespace), its measured emitter and its format options, which it
-/// keeps for its life as its own bytes (ADR-0229 D9), and its frame's
-/// header. The request's token is the first half of its `StreamId`.
+/// is of (a numbered database or a named namespace), its measured emitter
+/// and its format options, which it keeps for its life as its own bytes
+/// (ADR-0229 D9), and its frame's header. The request's token is the first
+/// half of its `StreamId`.
 #[derive(Debug)]
 pub(crate) struct StreamSource {
     request_token: FabricToken,

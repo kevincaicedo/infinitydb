@@ -965,7 +965,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         let streamed = self.producer.opened_pending();
         #[cfg(not(feature = "doc"))]
         let streamed = false;
-        debug_assert!(streamed || !out.bytes().is_empty(), "every command writes at least one frame");
+        debug_assert!(
+            streamed || !out.bytes().is_empty(),
+            "every command writes at least one frame"
+        );
         let outcome = self.settle_ns_apply(read, gate, ns, argv, out);
         #[cfg(feature = "doc")]
         self.end_bracket(ns, begun);

@@ -412,10 +412,11 @@ mod tests {
         // leaves and their branches (ADR-0229 D3, D4).
         let producer = u64::from(streams.streams_max)
             * super::super::stream_producer::PRODUCER_SLOT_BYTES as u64;
-        let routes = crate::limits::step_routes(CELLS, crate::limits::FABRIC_PROGRESS_CREDITS_PER_PEER)
-            .expect("the shipped credits")
-            .expect("routes at 4 cells")
-            .entries_max();
+        let routes =
+            crate::limits::step_routes(CELLS, crate::limits::FABRIC_PROGRESS_CREDITS_PER_PEER)
+                .expect("the shipped credits")
+                .expect("routes at 4 cells")
+                .entries_max();
         let (leaf, branch) = super::super::credit::STEP_ROUTE_SLOT_BYTES;
         let chunk_of = |stride| inf_foundation::limits::chunk_slots_for(stride).expect("a chunk");
         let steps = slab_bill(routes, leaf, chunk_of(leaf))

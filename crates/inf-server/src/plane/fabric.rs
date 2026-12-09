@@ -189,9 +189,10 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             };
             let start = scratch.len();
             let reply = scratch.open();
-            let (outcome, opened) = under_mark(shared, token, MarkStore::Ns(NsId(ns)), program, || {
-                shared.execute_ns_owned(from, argv, read, gate, proto, NsId(ns), program, reply)
-            });
+            let (outcome, opened) =
+                under_mark(shared, token, MarkStore::Ns(NsId(ns)), program, || {
+                    shared.execute_ns_owned(from, argv, read, gate, proto, NsId(ns), program, reply)
+                });
             if let Some((stream, length)) = opened {
                 debug_assert!(matches!(outcome, NsApplyOutcome::Reply), "a read is never gated");
                 reply.clear();
