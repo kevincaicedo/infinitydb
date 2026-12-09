@@ -104,6 +104,8 @@ mod timers;
 mod json_gather;
 #[cfg(feature = "doc")]
 mod split;
+#[allow(dead_code, reason = "the producer arm of REPLY-BYTES S0's thread is its caller")]
+mod stream_producer;
 mod table_lane;
 
 pub use conn::OwnedOutcome;

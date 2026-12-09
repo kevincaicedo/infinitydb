@@ -2337,6 +2337,19 @@ ordered_rows=(
   # A1.3). Planted, the pull reads the entry's state alone, and a flushed live version's holder
   # reads on in the new arena.
   "inf_canary_reply_flush_keeps_holds crate-test inf-store lib a_flushed_source_is_lost_at_its_holders_pull flushed live source"
+  # A stream's identity is its cell's counter over its slot, never wrapping (ADR-0229 D4 as A1
+  # reads it; DRR REPLY-BYTES-thread I28). Planted, the counter wraps to 1 at its end, so the open
+  # there mints a spent word again where the plain cell stops.
+  "inf_canary_reply_ident_generation_wraps crate-test inf-server lib a_spent_identity_never_names_its_slots_next_occupant never mints"
+  # The open at the counter's end stops before its capacity test (I29). Planted, the capacity test
+  # runs first, so an owner record is in use at the stop.
+  "inf_canary_reply_ident_exhaustion_after_effects crate-test inf-server lib the_open_at_the_counters_end_stops_before_its_capacity_test in use at the stop"
+  # A step's index is read against S before it indexes (I30). Planted, it indexes unchecked, so a
+  # step of index S panics where the plain table answers `Stale`.
+  "inf_canary_reply_ident_index_unchecked crate-test inf-server lib a_step_of_index_s_or_past_answers_stale answers Stale"
+  # An open refused at the count cap spends no identity (I34). Planted, the counter rises before
+  # the capacity test.
+  "inf_canary_reply_ident_refused_spends crate-test inf-server lib an_open_refused_at_the_count_cap_moves_no_counter spends no identity"
   # A stream's own bytes revoked by a writer's cap rule leave their entry in that step (ADR-0229
   # D9 rule 3). Planted, the entry stays until the stream's next step, so stalled streams' revoked
   # own bytes overflow the table.
