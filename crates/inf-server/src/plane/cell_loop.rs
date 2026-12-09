@@ -1285,6 +1285,30 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         }
     }
 
+    /// Step (1) of the tick (ADR-0227 D21 rule 1): each copy whose generation
+    /// a stop mark on the board names is parked by the lowest marking cell.
+    #[cfg(feature = "doc")]
+    fn read_stop_marks(&self, store: &mut inf_store::Keyspace) {
+        let control = self.shared.control.borrow();
+        let Some(board) = control.as_ref().map(|control| control.index_board()) else { return };
+        let ranks = store.idx_slot_ranks();
+        // The plants: a mark is read once, as a message is delivered once;
+        // the park names the reading cell.
+        #[cfg(inf_canary_ddl_fan_once)]
+        let seen = self.shared.idx_marks_seen.take();
+        store.idx_marks_read(&ranks, |slot, generation| {
+            #[cfg(inf_canary_ddl_fan_once)]
+            if seen.contains(&(slot, generation)) {
+                return None;
+            }
+            let by = board.marked_by(slot, generation)?;
+            let by = if cfg!(inf_canary_ddl_cause_names_reader) { self.shared.cell.0 } else { by };
+            Some(inf_foundation::CellId(by))
+        });
+        #[cfg(inf_canary_ddl_fan_once)]
+        self.shared.idx_marks_seen.set(board.marks_standing(seen));
+    }
+
     /// One MAINTAIN concern of `maintain`, in phase order:
     ///  index backfill (M4.5-S05, ADR-0216 D16): budgeted walk slices
     /// on the Maintenance class, then readiness publication and the D7
@@ -1301,29 +1325,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 store.idx_note_log(self.idx_log());
                 // Step (1): the board's stop marks, before the restarts and
                 // the pick (ADR-0227 D21 rule 1).
-                if let Some(control) = self.shared.control.borrow().as_ref() {
-                    let board = control.index_board();
-                    let ranks = store.idx_slot_ranks();
-                    // The plants: a mark is read once, as a message is
-                    // delivered once; the park names the reading cell.
-                    #[cfg(inf_canary_ddl_fan_once)]
-                    let seen = self.shared.idx_marks_seen.take();
-                    store.idx_marks_read(&ranks, |slot, generation| {
-                        #[cfg(inf_canary_ddl_fan_once)]
-                        if seen.contains(&(slot, generation)) {
-                            return None;
-                        }
-                        let by = board.marked_by(slot, generation)?;
-                        let by = if cfg!(inf_canary_ddl_cause_names_reader) {
-                            self.shared.cell.0
-                        } else {
-                            by
-                        };
-                        Some(inf_foundation::CellId(by))
-                    });
-                    #[cfg(inf_canary_ddl_fan_once)]
-                    self.shared.idx_marks_seen.set(board.marks_standing(seen));
-                }
+                self.read_stop_marks(&mut store);
                 let budget = cx.budget(GroupClass::Maintenance);
                 if budget > 0 {
                     let slice = inf_store::BackfillBudget {
