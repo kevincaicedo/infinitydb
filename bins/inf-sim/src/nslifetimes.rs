@@ -721,8 +721,9 @@ impl Run {
         Err(format!("the cells never held {held} positions"))
     }
 
-    /// Steps until every cell recovered (bounded); from then on the retirement oracle's and
-    /// The failed-create oracle's clauses judge the life's unlinks and creates.
+    /// Steps until every cell recovered (bounded); from then on the retirement
+    /// oracle's and the failed-create oracle's clauses judge the life's unlinks
+    /// and creates.
     fn recover(&mut self) -> Result<(), String> {
         self.step_until("recovery", |run| run.node.ready())?;
         self.drops.recovered(&self.disk);
