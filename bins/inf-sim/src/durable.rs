@@ -519,6 +519,14 @@ impl StepStats {
     }
 }
 
+/// The mean advance of one [`Node::step`] at `step_ns_max`, floored:
+/// `STEP_NS_FLOOR` plus the mean of a uniform draw in `0..step_ns_max`. A
+/// count of virtual time in steps divides by it, so the step draw's shape
+/// is stated once, beside the draw.
+pub(crate) fn step_ns_mean(step_ns_max: u64) -> u64 {
+    STEP_NS_FLOOR + step_ns_max.saturating_sub(1) / 2
+}
+
 impl LogOracle {
     fn new(cells: u16) -> LogOracle {
         LogOracle { prev: vec![None; usize::from(cells)] }
@@ -2461,7 +2469,8 @@ impl Node {
     }
 
     /// One scheduler step: seeded cell order, one loop iteration each,
-    /// one control-inbox drain, one seeded clock advance.
+    /// one control-inbox drain, one seeded clock advance
+    /// ([`step_ns_mean`] is that advance's mean).
     pub(crate) fn step(
         &mut self,
         rng: &mut SplitMix64,
@@ -2520,6 +2529,7 @@ impl Node {
             disk.mark(inf_log::fs::sim::DiskPhase::Worker, clock.now());
             self.tier.iterate(disk);
         }
+        // The draw [`step_ns_mean`] averages: change the two together.
         clock.advance(Nanos(STEP_NS_FLOOR + rng.next_u64() % step_ns_max));
         if !self.observed_ready && self.ready() {
             self.observe_state(b"recovered");

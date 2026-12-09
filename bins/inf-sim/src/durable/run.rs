@@ -557,7 +557,8 @@ fn run_observed(scenario: &DurableScenario, observer: TraceObserver) -> DurableR
     let cut_step = 200 + rng.next_below(total_ops * 6);
     let cut_step = scenario.epoch_marks.map_or(cut_step, |leg| leg.cut_step(cut_step));
     let cut_step = scenario.tier_budget.map_or(cut_step, |shape| {
-        shape.leg.cut_step(cut_step, tier_turn_bound_ns(scenario, shape))
+        let step_ns_mean = super::step_ns_mean(scenario.step_ns_max);
+        shape.leg.cut_step(cut_step, tier_turn_bound_ns(scenario, shape), step_ns_mean)
     });
     // The ledger-wedge leg cuts on its own reading (`LedgerWedge::cut_due`),
     // at the seeded step or after the held seal's fold.
@@ -1960,6 +1961,9 @@ struct PremiseCell {
     slice_bytes: Option<u64>,
     /// The least sealed backlog read inside the window.
     least_bytes: Option<u64>,
+    /// A sample read past the window's end: the least is the whole
+    /// window's, not a prefix's the cut stopped.
+    window_ended: bool,
 }
 
 impl ThiefPremise {
@@ -1984,6 +1988,7 @@ impl ThiefPremise {
             }
             let Some(from) = read.from_ns else { continue };
             if now.0 > from.saturating_add(self.window_ns) {
+                read.window_ended = true;
                 continue;
             }
             let keyspace = node.plane(cell).keyspace();
@@ -1999,8 +2004,9 @@ impl ThiefPremise {
         }
     }
 
-    /// One line a contended cell whose premise is unread or short; a cell
-    /// the turn never contended on is the contention clause's.
+    /// One line a contended cell whose premise is unread or short, or read
+    /// over a window the cut ended early; a cell the turn never contended
+    /// on is the contention clause's.
     fn judge(&self, seed: u64, report: &mut DurableReport) {
         for (cell, read) in self.cells.iter().enumerate() {
             if read.from_ns.is_none() {
@@ -2015,6 +2021,9 @@ impl ThiefPremise {
                     "the first namespace's backlog read {least} B, below its slice of {slice} B, \
                      within n × T_c of the first contended pass"
                 ),
+                (Some(_), Some(_)) if !read.window_ended => "no sample reached n × T_c past \
+                     the first contended pass before the cut"
+                    .to_string(),
                 (Some(_), Some(_)) => continue,
             };
             report

@@ -97,11 +97,6 @@ impl TierBudgetLeg {
     /// by then, and the cut reads its wait.
     const THIEF_CUT_BOUNDS: u64 = 4;
 
-    /// A scheduler step's mean advance on the tier-budget shape, about
-    /// 1 ms (1 µs plus a draw below its 2 ms bound): the unit the thief
-    /// leg's cut counts its bounds in.
-    const STEP_NS_MEAN: u64 = 1_000_000;
-
     /// The leg's name on the command line.
     pub fn name(self) -> &'static str {
         match self {
@@ -114,15 +109,16 @@ impl TierBudgetLeg {
         }
     }
 
-    /// The scheduler step of the leg's cut, given the seeded one and the
-    /// fair turn's bound `n × T_c` in nanoseconds: every leg cuts at the
-    /// seeded step but the thief leg, which cuts no earlier than
-    /// [`Self::THIEF_CUT_BOUNDS`] bounds of mean steps, so a group its
-    /// planted turn holds waits past the bound before the cut reads it.
-    pub(crate) fn cut_step(self, seeded: u64, turn_bound_ns: u64) -> u64 {
+    /// The scheduler step of the leg's cut, given the seeded one, the fair
+    /// turn's bound `n × T_c` and the scenario's mean step, both in
+    /// nanoseconds: every leg cuts at the seeded step but the thief leg,
+    /// which cuts no earlier than [`Self::THIEF_CUT_BOUNDS`] bounds of mean
+    /// steps, so a group its planted turn holds waits past the bound before
+    /// the cut reads it.
+    pub(crate) fn cut_step(self, seeded: u64, turn_bound_ns: u64, step_ns_mean: u64) -> u64 {
         match self {
             TierBudgetLeg::TwoAt1mbThief => {
-                let bound_steps = turn_bound_ns.div_ceil(Self::STEP_NS_MEAN);
+                let bound_steps = turn_bound_ns.div_ceil(step_ns_mean);
                 seeded.max(Self::THIEF_CUT_BOUNDS.saturating_mul(bound_steps))
             }
             TierBudgetLeg::TwoAt8mb
