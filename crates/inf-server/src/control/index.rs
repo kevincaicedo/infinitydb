@@ -229,7 +229,27 @@ impl IndexBoard {
     /// generation of one index on any slot.
     #[must_use]
     pub fn marked_by(&self, slot: usize, generation: u64) -> Option<u16> {
-        (0..self.cells).find(|&cell| self.stop_generation(cell, slot) == generation)
+        // The plant: any mark at the slot answers, of whatever generation, so
+        // a copy of another generation parks (ADR-0227 D21 rule 1).
+        let named = |mark: u64| {
+            if cfg!(inf_canary_ddl_fan_ignores_generation) { mark != 0 } else { mark == generation }
+        };
+        (0..self.cells).find(|&cell| named(self.stop_generation(cell, slot)))
+    }
+
+    /// The `inf_canary_ddl_fan_once` plant's memory: `seen` with every
+    /// `(slot, generation)` a mark stands for now.
+    #[cfg(inf_canary_ddl_fan_once)]
+    pub fn marks_standing(&self, mut seen: Vec<(usize, u64)>) -> Vec<(usize, u64)> {
+        for cell in 0..self.cells {
+            for slot in 0..INDEX_SLOTS {
+                let mark = (slot, self.stop_generation(cell, slot));
+                if mark.1 != 0 && !seen.contains(&mark) {
+                    seen.push(mark);
+                }
+            }
+        }
+        seen
     }
 
     /// A `DROP`'s or a `REBUILD`'s apply on `cell` (ADR-0227 D21 rule 1):
@@ -452,5 +472,27 @@ impl CatalogWriter {
     /// The hint of the book as `META` now holds it.
     pub(super) fn publish_hints(&self) {
         self.handle.index_board.publish_hints(&self.book);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IndexBoard;
+
+    /// A mark names its generation alone (ADR-0227 D21 rule 1): a copy of
+    /// another generation of the index reads no mark, the lowest marking cell
+    /// answers for its own. Planted, any mark answers
+    /// (`inf_canary_ddl_fan_ignores_generation`).
+    #[test]
+    fn a_stop_mark_names_its_generation_alone() {
+        let board = IndexBoard::new(3);
+        let (slot, stopped) = (5, 7);
+        let mut marks = [0u64; super::INDEX_SLOTS];
+        marks[slot] = stopped;
+        board.publish_row(2, &[0; super::INDEX_SLOTS], &marks);
+        board.publish_row(1, &[0; super::INDEX_SLOTS], &marks);
+        assert_eq!(board.marked_by(slot, stopped), Some(1), "the lowest marking cell answers");
+        assert_eq!(board.marked_by(slot, stopped + 1), None, "a mark parks no other generation");
+        assert_eq!(board.marked_by(slot + 1, stopped), None, "nor another slot");
     }
 }

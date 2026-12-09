@@ -1304,9 +1304,25 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 if let Some(control) = self.shared.control.borrow().as_ref() {
                     let board = control.index_board();
                     let ranks = store.idx_slot_ranks();
+                    // The plants: a mark is read once, as a message is
+                    // delivered once; the park names the reading cell.
+                    #[cfg(inf_canary_ddl_fan_once)]
+                    let seen = self.shared.idx_marks_seen.take();
                     store.idx_marks_read(&ranks, |slot, generation| {
-                        board.marked_by(slot, generation).map(inf_foundation::CellId)
+                        #[cfg(inf_canary_ddl_fan_once)]
+                        if seen.contains(&(slot, generation)) {
+                            return None;
+                        }
+                        let by = board.marked_by(slot, generation)?;
+                        let by = if cfg!(inf_canary_ddl_cause_names_reader) {
+                            self.shared.cell.0
+                        } else {
+                            by
+                        };
+                        Some(inf_foundation::CellId(by))
                     });
+                    #[cfg(inf_canary_ddl_fan_once)]
+                    self.shared.idx_marks_seen.set(board.marks_standing(seen));
                 }
                 let budget = cx.budget(GroupClass::Maintenance);
                 if budget > 0 {

@@ -705,6 +705,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// ticket reserved, until its apply or release leg (ADR-0216 D3):
     /// one program holds the ticket, so one slot.
     idx_reserved: RefCell<Option<idx_ddl::IdxReserved>>,
+    /// The `inf_canary_ddl_fan_once` plant's marks read already.
+    #[cfg(inf_canary_ddl_fan_once)]
+    idx_marks_seen: Cell<Vec<(usize, u64)>>,
     /// `INF.CKPT WAIT` pumps parked on checkpoint-board publications
     /// (M2-S20 — the persist-epoch waitlist class).
     ckpt_waiters: WaitList<u8>,
@@ -1366,6 +1369,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 control: RefCell::new(None),
                 ddl_waiters,
                 idx_reserved: RefCell::new(None),
+                #[cfg(inf_canary_ddl_fan_once)]
+                idx_marks_seen: Cell::new(Vec::new()),
                 ckpt_waiters,
                 ddl_epoch_seen: Cell::new(0),
                 ddl_gen_seen: Cell::new(0),
@@ -2327,6 +2332,27 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     #[cfg(all(feature = "doc", feature = "test-support"))]
     pub fn index_bracket_planted(&self) -> bool {
         self.shared.bracket_plant.get().is_some()
+    }
+
+    /// Whether this cell holds a validate leg's reservation (ADR-0216 D3):
+    /// none once no program holds the ticket.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_reservation_held(&self) -> bool {
+        self.shared.idx_reserved.borrow().is_some()
+    }
+
+    /// A `CREATE`'s apply on this cell alone, as its fan reaches the cell at
+    /// any delay after a peer's: the declaration, its empty tree queued. A
+    /// test host's entry: the catalog is not told.
+    ///
+    /// # Errors
+    /// As [`Keyspace::idx_create`](inf_store::Keyspace::idx_create).
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_declare_here(
+        &mut self,
+        spec: inf_store::IndexSpec,
+    ) -> Result<(), inf_store::IndexError> {
+        self.shared.store.borrow_mut().idx_create(spec)
     }
 
     /// The rebuild's apply on this cell alone, as the node-wide rebuild's fan

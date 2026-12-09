@@ -406,7 +406,10 @@ async fn release_fan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     units: &GateUnits,
     proto: Protocol,
 ) {
-    drop(shared.idx_reserved.take());
+    // The plant: the fan leaves the origin's own reservation (ADR-0216 D3).
+    if !cfg!(inf_canary_ddl_release_skips_cell) {
+        drop(shared.idx_reserved.take());
+    }
     for cell in super::scatter::peer_cells(shared) {
         if let LegReply::Refused(reply) | LegReply::Rows(reply) =
             leg(shared, units, proto, cell, IdxLeg::Release).await
