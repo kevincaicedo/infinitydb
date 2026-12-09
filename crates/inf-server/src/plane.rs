@@ -381,7 +381,7 @@ pub(super) struct ConnQueue {
     bytes: QueueBytes,
 }
 
-/// A connection's queue account (ADR-0212 D7): the flat bytes of the
+/// A connection's queue account (ADR-0229 D7): the flat bytes of the
 /// commands PARSE queued, and of the one its pump took and holds until it
 /// executes it or stages its last op. Its two marks arm the receive beside
 /// the count's: at `CONN_QUEUE_BYTES_HIGH_WATER` it disarms, and it re-arms
@@ -393,7 +393,7 @@ struct QueueBytes {
 }
 
 impl QueueBytes {
-    /// Whether an account of `bytes` is at its high water (ADR-0212 D7):
+    /// Whether an account of `bytes` is at its high water (ADR-0229 D7):
     /// the one reading of the mark, by the receive's disarm once a received
     /// buffer is queued; the bound that leaves the queue is
     /// [`crate::limits::CONN_QUEUE_BYTES_HIGH_WATER`]'s crossing.
@@ -508,7 +508,7 @@ impl ConnQueue {
     }
 }
 
-/// The queue's account (ADR-0212 D7): F1's queue oracle at its owner.
+/// The queue's account (ADR-0229 D7): F1's queue oracle at its owner.
 #[cfg(test)]
 mod queue_bytes_tests {
     use super::{ConnQueue, OwnedCmd, Queued};
@@ -573,7 +573,7 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The cell's wait nodes (ADR-0177 D5): every wait list of the cell
     /// takes them, its durable and tiered cells' among them.
     wait_nodes: WaitNodes,
-    /// Each pair's FIFO of sends waiting behind its head (ADR-0212 D7): a
+    /// Each pair's FIFO of sends waiting behind its head (ADR-0229 D7): a
     /// waiter is woken only when the head's leaving promotes it.
     credit_waiters: WaitList<CellId>,
     /// Each pair's FIFO head, woken at each settled charge of its pair to
@@ -609,7 +609,7 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// Progress-lane frames (`StreamStep`, `StreamResult`, and a reply's
     /// `StreamReady`) that reached a cell holding no stream table: the
     /// cells run one binary, so a peer that sends one is a protocol
-    /// violation, diagnosed here and never answered (ADR-0212 D4).
+    /// violation, diagnosed here and never answered (ADR-0229 D4).
     stream_ops_unowned: Cell<u64>,
     /// Accept hand-off (ADR-0128, lane L11 N19): where the kernel does
     /// not spread a listener group, the accepting cell rotates accepted
@@ -1134,7 +1134,7 @@ pub enum PlaneBuildError {
     /// The fabric gate's holders were refused (ADR-0177 D4): `H` past its
     /// ceiling, or the allocator.
     Gate(inf_foundation::bounded::CapError),
-    /// The pair-charge map's cap or build (ADR-0212 D7).
+    /// The pair-charge map's cap or build (ADR-0229 D7).
     PairCharges(inf_foundation::bounded::CapError),
     /// The cell's wait nodes were refused (ADR-0177 D5).
     WaitNodes(inf_foundation::bounded::CapError),
@@ -2637,7 +2637,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// The request bytes this cell, as an origin, holds in flight toward
-    /// `peer`, both lanes, and the waiters in that pair's FIFO (ADR-0212
+    /// `peer`, both lanes, and the waiters in that pair's FIFO (ADR-0229
     /// D7): the DST's pair oracle and its engagement read them between
     /// iterations (tooling, never the data plane).
     pub fn pair_bytes_for_sim(&self, peer: CellId) -> (u64, u32) {

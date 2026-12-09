@@ -175,7 +175,7 @@ fn trim_budget(max_evictions: u32, spent: &EvictStats) -> u32 {
 pub struct Keyspace {
     /// The numbered databases and the named stores (ADR-0224 D1).
     stores: CellStores,
-    /// The cell's hold table, lent with every store (ADR-0212 D9).
+    /// The cell's hold table, lent with every store (ADR-0229 D9).
     holds: CellHolds,
     cfg: StoreConfig,
     named: NsRegistry,
@@ -969,7 +969,7 @@ impl Keyspace {
         self.stores.named().iter().any(|e| e.id == ns && e.over_limit)
     }
 
-    /// A MAINTAIN turn's release of the retained account (ADR-0212 D9):
+    /// A MAINTAIN turn's release of the retained account (ADR-0229 D9):
     /// Queued versions freed oldest first, each where it lies, at least one,
     /// then until `REPLY_RELEASES_PER_TURN` versions or one maximum value's
     /// bytes. Nothing Queued, it frees nothing.
@@ -977,7 +977,7 @@ impl Keyspace {
         self.stores.lend_cell(&mut self.holds).release_turn()
     }
 
-    /// A stream's own step (ADR-0212 A1.4) over its `holds` in `lent`, the
+    /// A stream's own step (ADR-0229 D9) over its `holds` in `lent`, the
     /// store it reads, lent for the pull. A store with no lend, its
     /// namespace dropped, has lost every source: `Released`.
     pub fn pull(&mut self, lent: Lent, owner: HoldOwner, holds: &[HoldId], now_ms: u64) -> Pulled {

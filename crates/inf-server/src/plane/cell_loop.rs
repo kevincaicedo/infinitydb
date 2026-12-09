@@ -1156,7 +1156,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             }
         }
         self.shared.store.borrow_mut().death_run_end(deaths);
-        // ---- the retained account (ADR-0212 D9): Queued versions freed,
+        // ---- the retained account (ADR-0229 D9): Queued versions freed,
         // one version to the turn's two limits, charged to Maintenance.
         let released = self.shared.store.borrow_mut().release_retained_turn();
         if released.versions_freed > 0 {
@@ -1396,7 +1396,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             let limits = crate::config::parser_limits(&self.shared.node.config.borrow());
             if limits != self.shared.parser_limits.get() {
                 self.shared.parser_limits.set(limits);
-                // ADR-0212 D7: the pairs' `Fmax` is read where the parser
+                // ADR-0229 D7: the pairs' `Fmax` is read where the parser
                 // limits are pushed, so a pair and this cell's parsers move
                 // together; frames parsed under the old bound keep their
                 // size and still go out.
