@@ -354,9 +354,10 @@ fn main() {
         let exit = driver::run_single(seed, determinism, run_one, |report| {
             println!(
                 "inf-sim: scenario m45-ddl seed {seed:#x}: rows {:?}, {} quiet checks, \
-                 {} boots, cuts {:?}, {} steps, hash {:#018x}",
+                 {} trees compared, {} boots, cuts {:?}, {} steps, hash {:#018x}",
                 report.rows,
                 report.quiet_checks,
+                report.trees_compared,
                 report.boots,
                 report.cuts,
                 report.scheduler_steps,
@@ -378,9 +379,10 @@ fn main() {
         let exit = driver::run_single(seed, determinism, run_one, |report| {
             println!(
                 "inf-sim: scenario m45-ddl-cut seed {seed:#x}: cut {:?}, {} quiet checks, {} \
-                 boots, {} steps, hash {:#018x}",
+                 trees compared, {} boots, {} steps, hash {:#018x}",
                 report.landing,
                 report.quiet_checks,
+                report.trees_compared,
                 report.boots,
                 report.scheduler_steps,
                 report.trace_hash

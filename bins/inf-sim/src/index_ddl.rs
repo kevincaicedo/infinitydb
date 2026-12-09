@@ -5,7 +5,9 @@
 //! row's quiet point (no ticket held, the fleet settled) the model's
 //! expectation is compared with the catalog (`META`, decoded as a boot
 //! decodes it), each cell's rows (registry, attach state) and the readiness
-//! board (words and stop marks), and no cell holds a reservation.
+//! board (words and stop marks), no cell holds a reservation, and each copy
+//! the model reads serving holds its cell's documents. Every index declares
+//! [`PATH`], a string each document carries, so no tree compared is empty.
 //!
 //! The rows: a `CREATE`; one refused by a peer's validate leg
 //! (`idx_validate_refuse`); a `REBUILD`; a lost bracket on a `Ready` index,
@@ -53,6 +55,10 @@ const STEPS_MAX: u64 = 400_000;
 /// hands out in this life, so no program meets it.
 const HOST_INDEX: IndexId = IndexId(63);
 const RESERVE: &[u8] = b"-OOM index reservation refused\r\n";
+/// The path every index of both scenarios declares: a string in every
+/// document (the corpus's `price` is a number, which a `string` index never
+/// holds), so each tree holds an entry a document.
+const PATH: &[u8] = b"$.tag";
 
 #[derive(Debug)]
 pub struct DdlScenario {
@@ -84,6 +90,8 @@ pub struct DdlReport {
     pub rows: Vec<&'static str>,
     /// Quiet points the model was compared at.
     pub quiet_checks: u64,
+    /// Served copies compared with their cell's documents, each non-empty.
+    pub trees_compared: u64,
     pub cuts: Vec<String>,
     /// `m45-ddl-cut`'s drawn cut point and where it landed.
     pub landing: Option<(&'static str, Landing)>,
@@ -329,6 +337,41 @@ fn quiet(run: &mut Run<'_>, node: &mut Node, row: &str) {
     for line in found {
         run.report.violations.push(format!("{row}: {line}"));
     }
+    trees_hold(run, node, row);
+}
+
+/// Each copy the model reads serving (`Ready`, and not the closed cell's)
+/// is the derivation off its cell's documents (ADR-0216 D8: a boot walks
+/// every copy again). A copy whose documents derive nothing compares empty
+/// sets: the row's `VACUOUS`, never its green.
+fn trees_hold(run: &mut Run<'_>, node: &Node, row: &str) {
+    let program = compile(PATH).expect("a path");
+    let now = run.clock.now();
+    for (name, expect) in &run.model.live {
+        let label = String::from_utf8_lossy(name);
+        for cell in 0..run.scenario.cells {
+            let serving = match expect.want {
+                Want::Ready => true,
+                Want::Parked { .. } => false,
+                Want::Closed { cell: closed } => closed != cell,
+            };
+            if !serving {
+                continue;
+            }
+            let ks = node.plane(usize::from(cell)).keyspace();
+            let truth = cell_truth(&ks, expect.ns, &program, IndexKeyType::Utf8, now);
+            run.report.trees_compared += 1;
+            if truth.is_empty() {
+                run.report.violations.push(format!(
+                    "tree-truth VACUOUS: {row}: cell {cell}'s {label} has no entry to compare"
+                ));
+            } else if cell_tree(&ks, expect.ns, expect.id) != truth {
+                run.report.violations.push(format!(
+                    "tree-truth: {row}: cell {cell}'s {label} is not its documents'"
+                ));
+            }
+        }
+    }
 }
 
 fn compare_catalog(model: &Model, disk: &SimDisk, found: &mut Vec<String>) {
@@ -512,9 +555,9 @@ fn rows(run: &mut Run<'_>, mut node: Node) {
         run.model.next_generation = catalog.index.next_generation;
     }
     // A CREATE settles Ready on every cell.
-    let reply = run.call(&mut node, &mut c0, &create_argv(b"price", b"dd", b"$.price"));
+    let reply = run.call(&mut node, &mut c0, &create_argv(b"first", b"dd", PATH));
     run.expect_reply("create", &reply, b"+OK\r\n");
-    run.model.create(b"price", ns);
+    run.model.create(b"first", ns);
     quiet(run, &mut node, "create");
     run.report.rows.push("create");
     if run.red() {
@@ -522,7 +565,7 @@ fn rows(run: &mut Run<'_>, mut node: Node) {
     }
     // A peer's validate leg refuses: the release fan, nothing moved.
     fault::arm(inf_store::fault::IDX_VALIDATE_REFUSE, FaultSpec::Nth(2));
-    let reply = run.call(&mut node, &mut c0, &create_argv(b"tag", b"dd", b"$.tag"));
+    let reply = run.call(&mut node, &mut c0, &create_argv(b"tag", b"dd", PATH));
     fault::disarm(inf_store::fault::IDX_VALIDATE_REFUSE);
     run.expect_reply("refused-create", &reply, RESERVE);
     quiet(run, &mut node, "refused-create");
@@ -531,9 +574,9 @@ fn rows(run: &mut Run<'_>, mut node: Node) {
         return;
     }
     // A REBUILD moves one generation.
-    let reply = run.call(&mut node, &mut c0, &[b"INF.IDX", b"REBUILD", b"price", b"ON", b"dd"]);
+    let reply = run.call(&mut node, &mut c0, &[b"INF.IDX", b"REBUILD", b"first", b"ON", b"dd"]);
     run.expect_reply("rebuild", &reply, b"+OK\r\n");
-    run.model.rebuild(b"price");
+    run.model.rebuild(b"first");
     quiet(run, &mut node, "rebuild");
     run.report.rows.push("rebuild");
     if run.red() {
@@ -579,19 +622,21 @@ fn loss_on_ready(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: Ns
     let key = run.key_on(1);
     let lost = node.plane(1).keyspace().idx_counters_total().bracket_lost;
     node.plane_mut(1).plant_index_bracket(BracketPlant::TokenLost);
-    let reply = run.call(node, c1, &[b"JSON.SET", &key, b"$.price", b"3"]);
+    // The lost write moves the document's entry: the closed copy is stale
+    // until the rebuild walks it.
+    let reply = run.call(node, c1, &[b"JSON.SET", &key, b"$.tag", b"\"lost\""]);
     run.expect_reply("loss-on-ready: the lost write", &reply, b"+OK\r\n");
     if node.plane(1).keyspace().idx_counters_total().bracket_lost != lost + 1 {
         return run.report.violations.push("loss-on-ready VACUOUS: no bracket was lost".into());
     }
-    if let Some(expect) = run.model.live.get_mut(b"price".as_slice()) {
+    if let Some(expect) = run.model.live.get_mut(b"first".as_slice()) {
         expect.want = Want::Closed { cell: 1 };
     }
     let _ = ns;
     quiet(run, node, "loss-on-ready");
-    let reply = run.call(node, c1, &[b"INF.IDX", b"REBUILD", b"price", b"ON", b"dd"]);
+    let reply = run.call(node, c1, &[b"INF.IDX", b"REBUILD", b"first", b"ON", b"dd"]);
     run.expect_reply("loss-on-ready: rebuild", &reply, b"+OK\r\n");
-    run.model.rebuild(b"price");
+    run.model.rebuild(b"first");
     quiet(run, node, "loss-on-ready: rebuilt");
     run.report.rows.push("loss-on-ready");
 }
@@ -601,7 +646,7 @@ fn loss_on_ready(run: &mut Run<'_>, node: &mut Node, c1: &mut MiniClient, ns: Ns
 /// each naming the marking cell; a `REBUILD` then settles the fleet.
 fn stop_parks_every_copy(run: &mut Run<'_>, node: &mut Node, c0: &mut MiniClient, ns: NsId) {
     fault::arm(inf_store::fault::IDX_BACKFILL_TRIP, FaultSpec::Nth(1));
-    let reply = run.call(node, c0, &create_argv(b"tag", b"dd", b"$.tag"));
+    let reply = run.call(node, c0, &create_argv(b"tag", b"dd", PATH));
     run.expect_reply("stop", &reply, b"+OK\r\n");
     let expect = run.model.create(b"tag", ns);
     let own = |node: &Node, cell: u16| {
@@ -629,7 +674,7 @@ fn stop_parks_every_copy(run: &mut Run<'_>, node: &mut Node, c0: &mut MiniClient
 /// holds no copy; cell 0's copy, installed after, is parked by cell 1's mark
 /// at its next read, never walked. The test host applies on each cell alone.
 fn fan_once(run: &mut Run<'_>, node: &mut Node, ns: NsId) {
-    let program = compile(b"$.price").expect("a path").as_bytes().to_vec();
+    let program = compile(PATH).expect("a path").as_bytes().to_vec();
     let generation = run.model.next_generation + 1_000;
     let spec = IndexSpec {
         id: HOST_INDEX,
@@ -694,9 +739,9 @@ fn log_behind_catalog(run: &mut Run<'_>, mut node: Node) -> Option<Node> {
     let mut c1 = MiniClient::connect(&mut node, 1);
     let used = run.call(&mut node, &mut c1, &[b"INF.NS", b"USE", b"lb"]);
     run.expect_reply("log: ns use", &used, b"+OK\r\n");
-    let reply = run.call(&mut node, &mut c0, &create_argv(b"lprice", b"lb", b"$.price"));
+    let reply = run.call(&mut node, &mut c0, &create_argv(b"ltag", b"lb", PATH));
     run.expect_reply("log: create", &reply, b"+OK\r\n");
-    let expect = run.model.create(b"lprice", ns);
+    let expect = run.model.create(b"ltag", ns);
     let mut waited = None;
     for round in 0..STEPS_MAX {
         let waiting = (0..2u16)
@@ -742,13 +787,11 @@ fn log_behind_catalog(run: &mut Run<'_>, mut node: Node) -> Option<Node> {
     let mut node = run.cut(node, "walk-end-before-sync")?;
     after_boot(run, &mut node, "walk-end-before-sync", expect, false);
     quiet(run, &mut node, "walk-end-before-sync");
-    truth_holds(run, &node, "walk-end-before-sync", expect);
     // The sync made the `Ready` durable: the next boot reads it.
     let node = run.cut(node, "after-sync")?;
     let mut node = node;
     after_boot(run, &mut node, "after-sync", expect, true);
     quiet(run, &mut node, "after-sync");
-    truth_holds(run, &node, "after-sync", expect);
     run.report.rows.push("log-behind-catalog");
     Some(node)
 }
@@ -769,18 +812,6 @@ fn after_boot(run: &mut Run<'_>, node: &mut Node, what: &str, expect: Expect, du
     }
 }
 
-/// Each cell's tree is the derivation off its own documents.
-fn truth_holds(run: &mut Run<'_>, node: &Node, what: &str, expect: Expect) {
-    let program = compile(b"$.price").expect("a path");
-    for cell in 0..2usize {
-        let ks = node.plane(cell).keyspace();
-        let truth = cell_truth(&ks, expect.ns, &program, IndexKeyType::Utf8, run.clock.now());
-        if cell_tree(&ks, expect.ns, expect.id) != truth {
-            run.report.violations.push(format!("{what}: cell {cell}'s tree is not its documents'"));
-        }
-    }
-}
-
 /// A loss during a first walk on cell 0, cut while its restart is owed or
 /// walking: the boot walks every index again, and the fleet agrees with the
 /// model.
@@ -795,7 +826,7 @@ fn restart_cut(run: &mut Run<'_>, mut node: Node, ns: NsId) {
     run.expect_reply("restart: ns use on cell 1", &used, b"+OK\r\n");
     // Sent, not awaited: the reply follows the apply fan, by which a walk
     // of a few slices may have ended.
-    c1.send(&mut node, &create_argv(b"rtag", b"dd", b"$.tag"));
+    c1.send(&mut node, &create_argv(b"rtag", b"dd", PATH));
     let expect = run.model.create(b"rtag", ns);
     let building = |node: &Node| {
         matches!(node.plane(0).keyspace().idx_phase(ns, expect.id), Some(AttachState::Building(_)))

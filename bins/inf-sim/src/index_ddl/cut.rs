@@ -33,17 +33,14 @@
 
 use std::collections::BTreeSet;
 
-use inf_doc::path::compile;
 use inf_foundation::CellId;
 use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::rng::Entropy;
-use inf_foundation::time::Clock;
-use inf_store::{IndexCatalog, IndexKeyType, IndexState, NsId};
+use inf_store::{IndexCatalog, IndexState, NsId};
 
 use inf_server::fault::{CATALOG_CUT_AFTER_SWAP, CATALOG_CUT_BEFORE_SWAP};
 
-use super::{DdlReport, DdlScenario, Node, Run, STEPS_MAX, create_argv, meta, quiet};
-use crate::backfill::{cell_tree, cell_truth};
+use super::{DdlReport, DdlScenario, Node, PATH, Run, STEPS_MAX, create_argv, meta, quiet};
 use crate::durable::{MiniClient, TraceObserver};
 use crate::resp::{Reply, parse_reply};
 
@@ -150,16 +147,9 @@ pub const CUT_POINTS: [&str; 15] = {
     labels
 };
 
-/// The path every index of a life declares: a string in every document
-/// (the corpus's `price` is a number, which a `string` index never holds), so
-/// each tree holds an entry a document.
-fn path_of(_name: &[u8]) -> &'static [u8] {
-    b"$.tag"
-}
-
 fn verb_argv(verb: Verb) -> Vec<&'static [u8]> {
     match verb {
-        Verb::Create => create_argv(b"c", NS, path_of(b"c")).to_vec(),
+        Verb::Create => create_argv(b"c", NS, PATH).to_vec(),
         Verb::Drop => vec![b"INF.IDX", b"DROP", b"a", b"ON", NS],
         Verb::Rebuild => vec![b"INF.IDX", b"REBUILD", b"a", b"ON", NS],
     }
@@ -265,7 +255,7 @@ fn prehistory(
         run.model.next_generation = book.next_generation;
     }
     for name in [b"a".as_slice(), b"b"] {
-        let reply = run.call(node, &mut c0, &create_argv(name, NS, path_of(name)));
+        let reply = run.call(node, &mut c0, &create_argv(name, NS, PATH));
         run.expect_reply("prehistory: create", &reply, b"+OK\r\n");
         run.model.create(name, ns);
     }
@@ -514,12 +504,11 @@ fn after_the_boot(
     rewalk_writes(run, &mut node, &mut c0, &mut c1);
     quiet(run, &mut node, "boot");
     list_agrees(run, &mut node, &mut c0, "boot");
-    trees_hold(run, &node, "boot");
     if run.red() {
         return;
     }
     // A CREATE of another name: a pair META never named (ADR-0216 D4).
-    let reply = run.call(&mut node, &mut c0, &create_argv(b"z", NS, path_of(b"z")));
+    let reply = run.call(&mut node, &mut c0, &create_argv(b"z", NS, PATH));
     run.expect_reply("create-after-cut", &reply, b"+OK\r\n");
     run.model.create(b"z", ns);
     // The pair the writer issued, as `META` holds it once the reply came.
@@ -540,7 +529,6 @@ fn after_the_boot(
     }
     quiet(run, &mut node, "create-after-cut");
     list_agrees(run, &mut node, &mut c0, "create-after-cut");
-    trees_hold(run, &node, "create-after-cut");
 }
 
 /// At the boot each copy is kept (`was_ready`) exactly where the `META` the
@@ -587,34 +575,6 @@ fn write_one(
     };
     if reply.first() == Some(&b'-') {
         run.report.violations.push(format!("{row}: a write answered {reply:?}"));
-    }
-}
-
-/// Each live index's tree on each cell, once `Ready`, is the derivation
-/// off that cell's documents.
-fn trees_hold(run: &mut Run<'_>, node: &Node, row: &str) {
-    let now = run.clock.now();
-    let mut entries = 0;
-    for (name, expect) in &run.model.live {
-        let program = compile(path_of(name)).expect("a path");
-        for cell in 0..usize::from(run.scenario.cells) {
-            let ks = node.plane(cell).keyspace();
-            let truth = cell_truth(&ks, expect.ns, &program, IndexKeyType::Utf8, now);
-            entries += truth.len();
-            if cell_tree(&ks, expect.ns, expect.id) != truth {
-                run.report.violations.push(format!(
-                    "tree-truth: {row}: cell {cell}'s {:?} is not its documents'",
-                    String::from_utf8_lossy(name)
-                ));
-            }
-        }
-    }
-    // A comparison of empty trees proves nothing; a life whose `DROP` left
-    // no index has none to compare until its next `CREATE`.
-    if entries == 0 && !run.model.live.is_empty() {
-        run.report
-            .violations
-            .push(format!("tree-truth VACUOUS: {row}: every tree compared is empty"));
     }
 }
 
