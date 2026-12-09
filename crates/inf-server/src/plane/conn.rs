@@ -909,6 +909,13 @@ impl Conn {
         core::mem::replace(&mut self.pump_parked, false).then_some(self.pump)
     }
 
+    /// The pump `Closed` wakes: a parked one, or one whose stream entry is
+    /// out, which waits on its stream and owes its Cancel (ADR-0229 D5).
+    pub(super) fn take_close_wake(&mut self) -> Option<TaskId> {
+        let parked = self.take_parked_pump();
+        parked.or_else(|| self.streams.out().then_some(self.pump))
+    }
+
     /// The peer's end of stream (ADR-0196 A1.1): an active slot becomes
     /// `Flushing` `Peer`, keeping its parser for the entries reaped before
     /// it and its `out` for their replies; nothing is pushed, and the

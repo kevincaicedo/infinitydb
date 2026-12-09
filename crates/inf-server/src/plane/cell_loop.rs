@@ -598,7 +598,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             {
                 conn.closed_notes = Some(unsubscribe_closed_conn(&self.shared, key, conn));
             }
-            (conn.cx.id, conn.take_parked_pump())
+            (conn.cx.id, conn.take_close_wake())
         });
         let Some((id, pump)) = moved else { return };
         // Canary: the slot is vacated at `Closed`, before its pump returns.

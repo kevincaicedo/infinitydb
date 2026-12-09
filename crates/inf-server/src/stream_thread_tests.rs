@@ -225,3 +225,25 @@ fn a_named_namespaces_remote_json_get_streams() {
     let held = owner.ns_store(NsId(inf_store::FIRST_NAMED_NS_ID)).map_or(0, |store| store.len());
     assert_eq!(held, 1, "the document is the namespace's");
 }
+
+/// A close owes its open stream's Cancel (ADR-0229 D5, I33): a client
+/// reset with its stream open leaves no producer slot in use once the
+/// close drains, and its results reach its entry, none a stray.
+#[test]
+fn a_close_mid_stream_cancels_its_stream() {
+    let mut rig = Rig::new(2);
+    rig.accept(0, REMOTE);
+    rig.accept(1, LOCAL);
+    let (key, _) = stored(&mut rig);
+    rig.hold_sends(0, REMOTE, true);
+    rig.send(0, REMOTE, &frame(&[b"JSON.GET", &key]));
+    rig.rounds(256);
+    let (in_use, _, _) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!(in_use, 1, "engagement: a close with its stream open");
+    rig.reset(0, REMOTE);
+    rig.hold_sends(0, REMOTE, false);
+    rig.rounds(256);
+    let (in_use, opened, _) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!((in_use, opened), (0, 1), "the close's Cancel freed the owner's slot");
+    assert_eq!(rig.cells[0].plane.reply_stray_results(), 0, "no result of the close is a stray");
+}

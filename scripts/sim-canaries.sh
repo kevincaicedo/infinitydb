@@ -2369,6 +2369,9 @@ ordered_rows=(
   # retained free moves it no further (ADR-0229 OD-13). Planted, the arena's retained versions
   # stay in its report, and a hold flags its namespace.
   "inf_canary_reply_retained_in_comparable crate-test inf-store lib a_held_version_leaves_its_namespace_budget_at_its_retirement flagged its namespace"
+  # A close owes its open stream's Cancel (ADR-0229 D5, I33). Planted, the close stages none, so
+  # the producer's slot stays in use after the close drains.
+  "inf_canary_reply_route_close_drops_cancel crate-test inf-server lib a_close_mid_stream_cancels_its_stream freed the owner's slot"
   # A claimed step grant dropped unstaged passes to the next waiter (ADR-0229 D3).
   # Planted, it passes to nobody and stays given, so a slot is lost at quiescence.
   "inf_canary_reply_route_grant_dropped_lost crate-test inf-server lib a_dropped_grant_passes_to_the_next_waiter passes to the next waiter"
