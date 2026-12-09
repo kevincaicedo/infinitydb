@@ -215,19 +215,19 @@ CARGO=${INF_CANARY_CARGO:-cargo}
 sim_target=${INF_CANARY_SIM_TARGET:-target}
 controls_only=${INF_CANARY_CONTROLS_ONLY:-0}
 case "$controls_only" in
-  0 | 1) ;;
+  0 | 1);
   *)
     echo "sim-canaries: SCOPE ERROR — INF_CANARY_CONTROLS_ONLY wants 0 or 1, got '$controls_only'"
     exit 1
-    ;;
+   ;
 esac
 table_only=${INF_CANARY_TABLE_ONLY:-0}
 case "$table_only" in
-  0 | 1) ;;
+  0 | 1);
   *)
     echo "sim-canaries: SCOPE ERROR — INF_CANARY_TABLE_ONLY wants 0 or 1, got '$table_only'"
     exit 1
-    ;;
+   ;
 esac
 # K, the cfgs' planted builds at once, is bounded by anonymous memory. The
 # lane runs on the dev box in a scope whose memory.max is 12 GiB, with no
@@ -245,8 +245,8 @@ esac
 readonly builds_max=4
 builds=${INF_CANARY_BUILDS:-4}
 case "$builds" in
-  [1-9]) [ "$builds" -le "$builds_max" ] ;;
-  *) false ;;
+  [1-9]) [ "$builds" -le "$builds_max" ];
+  *) false;
 esac || {
   echo "sim-canaries: SCOPE ERROR — INF_CANARY_BUILDS wants 1 to $builds_max, got '$builds'"
   exit 1
@@ -261,17 +261,17 @@ if [ "$builds" -gt 1 ]; then
   processors=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
   build_jobs=${CARGO_BUILD_JOBS:-default}
   case "$build_jobs" in
-    default) build_jobs=$processors ;;
-    [1-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;;
+    default) build_jobs=$processors;
+    [1-9] | [1-9][0-9] | [1-9][0-9][0-9]);
     -[1-9] | -[1-9][0-9] | -[1-9][0-9][0-9])
       build_jobs=$((processors + build_jobs))
       if [ "$build_jobs" -lt 1 ]; then build_jobs=1; fi
-      ;;
+     ;
     *)
       echo "sim-canaries: SCOPE ERROR — at INF_CANARY_BUILDS $builds, CARGO_BUILD_JOBS wants a" \
         "count of 1 to 999, a negative one or 'default', got '$build_jobs'"
       exit 1
-      ;;
+     ;
   esac
   if [ "$builds" -gt "$build_jobs" ]; then builds=$build_jobs; fi
 fi
@@ -282,7 +282,7 @@ if [ "$builds" -gt 1 ]; then
         echo "sim-canaries: SCOPE ERROR — at INF_CANARY_BUILDS $builds a job pool is inherited" \
           "('$inherited'): set INF_CANARY_BUILDS=1, or run the lane outside that pool"
         exit 1
-        ;;
+       ;
     esac
   done
 fi
@@ -1533,7 +1533,7 @@ ordered_rows=(
   # any tree at the hint's mutation count.
   "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_across_each_site_that_empties_a_tree the first past the resume"
   "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_in_a_tree_that_did_not_issue_it the first pair past the resume pair"
-  # DRR M4.5-S10-ddl K8: `INF.IDX LIST` is a node fold. The fold answers
+  # M4.5-S10 K8: `INF.IDX LIST` is a node fold. The fold answers
   # from its own cell alone, so a peer's declaration is missing from it.
   "inf_canary_ddl_list_one_cell crate-test infinityd test:index_ddl create_reaches_ready_on_every_cell_and_list_folds_them every cell holds the declaration"
   # The DDL wait list holds its one key from its build, as the checkpoint list does. Planted,
@@ -2714,28 +2714,28 @@ crate_package_ok() {
 # plant does not touch. Another instrument is no binary row's.
 binary_flags_ok() {
   local flag plant=0 features=""
-  case "$1" in */*) features=${1#*/} ;; esac
+  case "$1" in */*) features=${1#*/}; esac
   case "${1%%/*}" in
-    idle-resident) ;;
+    idle-resident);
     fork-cost)
-      case ",$features," in *,bench-fixture,*) ;; *) return 1 ;; esac
+      case ",$features," in *,bench-fixture,*); *) return 1; esac
       shift
       for flag in "$@"; do
         case "$flag" in
-          --liveness-only) plant=1 ;;
-          --control-command) return 1 ;;
+          --liveness-only) plant=1;
+          --control-command) return 1;
         esac
       done
       [ "$plant" -eq 1 ]
       return
-      ;;
-    *) return 1 ;;
+     ;
+    *) return 1;
   esac
   shift
   for flag in "$@"; do
     case "$flag" in
-      --plant-bytes-cell) plant=1 ;;
-      --budget-bytes-cell) return 1 ;;
+      --plant-bytes-cell) plant=1;
+      --budget-bytes-cell) return 1;
     esac
   done
   [ "$plant" -eq 1 ]
@@ -2765,11 +2765,11 @@ binary_flags_ok() {
 # with the reason in its comment.
 kind_deadline_s() {
   case "$1" in
-    crate-test) echo 600 ;;
-    loom) echo 360 ;;
-    binary) echo 600 ;;
-    build) echo 3600 ;;
-    *) echo 540 ;;
+    crate-test) echo 600;
+    loom) echo 360;
+    binary) echo 600;
+    build) echo 3600;
+    *) echo 540;
   esac
 }
 
@@ -2785,14 +2785,14 @@ row_words() {
   # shellcheck disable=SC2206
   words=($1)
   row_deadline_s=''
-  case "$1" in *deadline=*) ;; *) return 0 ;; esac
+  case "$1" in *deadline=*); *) return 0; esac
   count=${#words[@]}
   if [ "$count" -gt 0 ] && [[ "${words[$((count - 1))]}" =~ ^deadline=([1-9][0-9]{0,4})s$ ]]; then
     row_deadline_s=${BASH_REMATCH[1]}
     words=("${words[@]:0:$((count - 1))}")
   fi
   for word in ${words[@]+"${words[@]}"}; do
-    case "$word" in deadline=*) return 1 ;; esac
+    case "$word" in deadline=*) return 1; esac
   done
 }
 
@@ -2817,13 +2817,13 @@ row_ok() {
     crate-test)
       [ "${#parts[@]}" -ge 5 ] && crate_package_ok "${parts[2]}" \
         && [[ "${parts[3]}" =~ ^(lib|bin|test:[A-Za-z0-9_-]+)$ ]]
-      ;;
-    loom) [ "${#parts[@]}" -eq 5 ] ;;
+     ;
+    loom) [ "${#parts[@]}" -eq 5 ];
     binary)
       [ "${#parts[@]}" -ge 5 ] && [[ "${parts[2]}" =~ $binary_instrument ]] \
         && [[ "${parts[3]}" =~ $binary_word ]] && binary_flags_ok "${parts[2]}" "${parts[@]:4}"
-      ;;
-    *) [ "${#parts[@]}" -ge 3 ] ;;
+     ;
+    *) [ "${#parts[@]}" -ge 3 ];
   esac
 }
 
@@ -2832,10 +2832,10 @@ row_ok() {
 # its flags.
 row_label() {
   case "$2" in
-    crate-test) echo "$1 crate-test $5" ;;
-    loom) echo "$1 loom $4" ;;
-    binary) echo "$1 binary $3" ;;
-    *) echo "$1 scenario $2${4:+ ${*:4}}" ;;
+    crate-test) echo "$1 crate-test $5";
+    loom) echo "$1 loom $4";
+    binary) echo "$1 binary $3";
+    *) echo "$1 scenario $2${4:+ ${*:4}}";
   esac
 }
 
@@ -2935,7 +2935,7 @@ cargo_is_real() {
   local answer=
   if [ -n "${INF_CANARY_CARGO:-}" ]; then answer=$("$CARGO" --version 2>/dev/null || true); fi
   case "${INF_CANARY_CARGO:+named}:$answer" in
-    : | named:"cargo "[0-9]*) return 0 ;;
+    : | named:"cargo "[0-9]*) return 0;
   esac
   return 1
 }
@@ -2961,8 +2961,8 @@ fail=0 caught=0 controls_green=0
 not_run=()
 work=$(mktemp -d "${TMPDIR:-/tmp}/sim-canaries.XXXXXX")
 case "$work" in
-  */sim-canaries.??????) [ -d "$work" ] || { echo "sim-canaries: mktemp failed"; exit 2; } ;;
-  *) echo "sim-canaries: mktemp failed"; exit 2 ;;
+  */sim-canaries.??????) [ -d "$work" ] || { echo "sim-canaries: mktemp failed"; exit 2; };
+  *) echo "sim-canaries: mktemp failed"; exit 2;
 esac
 # The builds ahead, by the cfg's index in cfg_order (below): the job's
 # process id, its start, and once it is waited for its exit status and the
@@ -3028,7 +3028,7 @@ jobs_stop() {
     groups="$groups${ahead_pid[$j]} "
   done
   for pid in $(jobs -p 2>/dev/null); do
-    case "$groups" in *" $pid "*) ;; *) groups="$groups$pid " ;; esac
+    case "$groups" in *" $pid "*); *) groups="$groups$pid "; esac
   done
   [ -n "${groups// /}" ] || return 0
   # shellcheck disable=SC2086 # the groups' ids, one word each
@@ -3046,7 +3046,7 @@ jobs_stop() {
 # SIGKILL runs no trap and leaves the jobs.
 planted_cfg=
 trap 'jobs_stop
-  case "$work" in */sim-canaries.??????) rm -rf -- "$work" ;; esac
+  case "$work" in */sim-canaries.??????) rm -rf -- "$work"; esac
   [ -z "$planted_cfg" ] || remove_planted "$planted_cfg"
   for j in ${ahead_began[@]+"${!ahead_began[@]}"}; do remove_planted "${cfg_order[$j]}"; done' EXIT
 trap 'exit 129' HUP
@@ -3107,14 +3107,14 @@ judged_nothing() {
     crate-test:0 | loom:0)
       if grep -Eq -- "^test ([A-Za-z0-9_]+::)*$4 \\.\\.\\. " "$3"; then return 1; fi
       echo "no test $4 ran"
-      ;;
+     ;
     scenario:0 | binary:2)
       line=$(tr -d '\000-\010\013-\037\177' <"$3" | LC_ALL=C awk '
         !found && /^WITHHELD:/ { print substr($0, 1, 160); found = 1 }
         END { exit !found }') || return 1
       echo "$line"
-      ;;
-    *) return 1 ;;
+     ;
+    *) return 1;
   esac
 }
 
@@ -3136,8 +3136,8 @@ nothing_judged() {
 # row names no such feature or the log holds no such panic.
 uring_unavailable() {
   case ",${1#*/}," in
-    *,uring,*) [ "$1" != "${1%%/*}" ] || return 1 ;;
-    *) return 1 ;;
+    *,uring,*) [ "$1" != "${1%%/*}" ] || return 1;
+    *) return 1;
   esac
   tr -d '\000-\010\013-\037\177' <"$2" | LC_ALL=C awk '
     !found && after_panic && /^io_uring/ { print substr($0, 1, 160); found = 1 }
@@ -3181,14 +3181,14 @@ hung_red() {
     plain)
       echo "   HUNG after $2 s ($3 deadline) on the plain build: its process group is ended," \
         "and a canary needs a green control:"
-      ;;
+     ;
     planted)
       echo "   HUNG after $2 s ($3 deadline) on the planted build: its process group is ended," \
         "and a hang is never a catch:"
-      ;;
+     ;
     preflight)
       echo "   HUNG after $2 s ($3 deadline) in the preflight: its process group is ended:"
-      ;;
+     ;
   esac
   red_excerpt "$4"
   fail=1
@@ -3329,9 +3329,9 @@ tenths() {
 crate_target_args() {
   local package=${1%%/*}
   case "$2" in
-    lib) target_args=(--lib) ;;
-    bin) target_args=(--bin "$package") ;;
-    *) target_args=(--test "${2#test:}") ;;
+    lib) target_args=(--lib);
+    bin) target_args=(--bin "$package");
+    *) target_args=(--test "${2#test:}");
   esac
   if [ "$package" = inf-sim ]; then target_args+=(--features dst); fi
   if [ "$1" != "$package" ]; then target_args+=(--features "${1#*/}"); fi
@@ -3571,22 +3571,22 @@ scenario_row() {
     nothing\ *)
       nothing_judged "$label" "${control_state[$index]#nothing }"
       return
-      ;;
+     ;
     hung\ *)
       hung=${control_state[$index]#hung }
       hung_red plain "${hung%% *}" "${hung#* }" "$work/leg-$index.log"
       return
-      ;;
+     ;
     red)
       plain_red "'${leg% }'" "$work/leg-$index.log"
       return
-      ;;
-    green) ;;
+     ;
+    green);
     *)
       echo "   red: the plain leg's state '${control_state[$index]}' is none the lane writes"
       fail=1
       return
-      ;;
+     ;
   esac
   if printed=$(control_names "$expect" "$work/leg-$index.log"); then
     refuse_printed substring "$expect"
@@ -3752,7 +3752,7 @@ binary_row() {
   local -a flags features
   flags=("${@:5}")
   features=()
-  case "$3" in */*) features=(--features "${3#*/}") ;; esac
+  case "$3" in */*) features=(--features "${3#*/}"); esac
   if [ "$controls_only" -eq 1 ]; then
     echo "== canary $label: its control is the plain node inside its planted run: not run here"
     return
@@ -3768,30 +3768,30 @@ binary_row() {
       echo "   red for another reason (the inf-bench build failed; its output is above)"
       fail=1
       return
-      ;;
+     ;
     nothing\ *)
       nothing_judged "$label" "${state#nothing }"
       return
-      ;;
+     ;
     red\ *)
       echo "== canary $label: $name --preflight"
       echo "   red for another reason (the preflight exited ${state#red }):"
       red_excerpt "$work/preflight-$index.log"
       fail=1
       return
-      ;;
+     ;
     hung\ *)
       echo "== canary $label: $name --preflight"
       hung_red preflight "${state#hung }" "the binary" "$work/preflight-$index.log"
       return
-      ;;
-    ok) ;;
+     ;
+    ok);
     *)
       echo "== canary $label: $name --preflight"
       echo "   red: the preflight's state '$state' is none the lane writes"
       fail=1
       return
-      ;;
+     ;
   esac
   if [ "$node_built" -eq 0 ]; then
     node_built=1
@@ -3859,11 +3859,11 @@ seen_cfgs=" "
 cfg_order=() grouped=()
 for row in "${rows[@]}"; do
   case "$seen_cfgs" in
-    *" ${row%% *} "*) ;;
+    *" ${row%% *} "*);
     *)
       cfg_order+=("${row%% *}")
       seen_cfgs="$seen_cfgs${row%% *} "
-      ;;
+     ;
   esac
 done
 for row_cfg in "${cfg_order[@]}"; do
@@ -3909,14 +3909,14 @@ runs_alone() {
   case "$2" in
     crate-test)
       package=${3%%/*} name=$5 binary=$package
-      case "$4" in test:*) binary="$package::${4#test:}" ;; esac
-      ;;
-    loom) package=$3 name=$4 binary=$package ;;
-    *) return 1 ;;
+      case "$4" in test:*) binary="$package::${4#test:}"; esac
+     ;
+    loom) package=$3 name=$4 binary=$package;
+    *) return 1;
   esac
   for j in ${alone_binary[@]+"${!alone_binary[@]}"}; do
-    case "${alone_binary[$j]}" in "$binary" | "*$package") ;; *) continue ;; esac
-    case "${alone_test[$j]}" in "" | "$name" | *"::$name") return 0 ;; esac
+    case "${alone_binary[$j]}" in "$binary" | "*$package"); *) continue; esac
+    case "${alone_test[$j]}" in "" | "$name" | *"::$name") return 0; esac
   done
   return 1
 }
@@ -3935,16 +3935,16 @@ for row in "${rows[@]}"; do
     row_cfg=${parts[0]} kinds=
   fi
   case "$kinds:${parts[1]}" in
-    " binary":* | *:binary) kinds=" binary" ;;
-    " alone":*) ;;
+    " binary":* | *:binary) kinds=" binary";
+    " alone":*);
     *:crate-test | *:loom)
       if runs_alone "${parts[@]}"; then
         kinds=" alone"
       else
-        case "$kinds" in *tests*) ;; *) kinds="$kinds tests" ;; esac
+        case "$kinds" in *tests*); *) kinds="$kinds tests"; esac
       fi
-      ;;
-    *) case "$kinds" in *sim*) ;; *) kinds="$kinds sim" ;; esac ;;
+     ;
+    *) case "$kinds" in *sim*); *) kinds="$kinds sim"; esac;
   esac
 done
 [ -z "$row_cfg" ] || cfg_kinds+=("$kinds")
@@ -3965,15 +3965,15 @@ ahead_build() {
     parts=($row)
     package=${parts[2]%%/*}
     case "${parts[1]}" in
-      crate-test) key="test:${parts[2]}:${parts[3]}" ;;
-      loom) key="loom:$package" ;;
-      binary) continue ;;
+      crate-test) key="test:${parts[2]}:${parts[3]}";
+      loom) key="loom:$package";
+      binary) continue;
       *)
         [ "$sim_built" -eq 1 ] || continue
         key=sim
-        ;;
+       ;
     esac
-    case "$made" in *" $key "*) continue ;; esac
+    case "$made" in *" $key "*) continue; esac
     made="$made$key "
     built=0
     case "$key" in
@@ -3981,15 +3981,15 @@ ahead_build() {
         crate_target_args "${parts[2]}" "${parts[3]}"
         planted_crate_test "$cfg" "$package"
         3>&- "${leg[@]}" --no-run
-        ;;
+       ;
       loom:*)
         planted_loom "$cfg" "$package"
         3>&- "${leg[@]}" --no-run
-        ;;
+       ;
       sim)
         planted_sim "$cfg"
         3>&- "${leg[@]}"
-        ;;
+       ;
     esac </dev/null >>"$work/ahead-$cfg.log" 2>&1 || built=$?
     if [ "$status" -eq 0 ]; then status=$built; fi
   done
@@ -4016,7 +4016,7 @@ ahead_fill() {
   while [ "$j" -lt $(($1 + builds)) ] && [ "$j" -lt "${#cfg_order[@]}" ]; do
     if [ -z "${ahead_pid[$j]:-}" ]; then
       case "${cfg_kinds[$j]}:$sim_built" in
-        *tests*:* | *sim*:1) ahead_start "$j" ;;
+        *tests*:* | *sim*:1) ahead_start "$j";
       esac
     fi
     j=$((j + 1))
@@ -4060,17 +4060,17 @@ ahead_join() {
     0)
       echo "== canary $cfg: built ahead in $(tenths "$built") s, $(tenths "${ahead_waited[$1]}")" \
         "s waited for"
-      ;;
+     ;
     hung)
       echo "== canary $cfg: its build ahead passed the build deadline ($(kind_deadline_s build) s" \
         "from its start) and is ended; each row's leg builds again, in order:"
       red_excerpt "$work/ahead-$cfg.log"
-      ;;
+     ;
     *)
       echo "== canary $cfg: its build ahead failed (exit ${ahead_status[$1]} after" \
         "$(tenths "$built") s); each row's leg builds again, in order:"
       tail -5 "$work/ahead-$cfg.log"
-      ;;
+     ;
   esac
 }
 
@@ -4105,9 +4105,9 @@ for index in "${!rows[@]}"; do
     planted_cfg=${parts[0]}
     if [ "$builds" -gt 1 ]; then
       case "${cfg_kinds[$cfg_index]}" in
-        " binary") alone="a binary row" ;;
-        " alone") alone="a test .config/nextest.toml runs alone" ;;
-        *) alone= ;;
+        " binary") alone="a binary row";
+        " alone") alone="a test .config/nextest.toml runs alone";
+        *) alone=;
       esac
       if [ -n "$alone" ]; then
         echo "== canary $planted_cfg: its rows run alone ($alone): every build ahead ends, and" \
@@ -4126,8 +4126,8 @@ for index in "${!rows[@]}"; do
   row_deadline_from="the row's"
   if [ -z "$row_deadline_s" ]; then
     case "${parts[1]}" in
-      crate-test | loom | binary) row_deadline_from="the ${parts[1]}" ;;
-      *) row_deadline_from="the scenario" ;;
+      crate-test | loom | binary) row_deadline_from="the ${parts[1]}";
+      *) row_deadline_from="the scenario";
     esac
     row_deadline_s=$(kind_deadline_s "${parts[1]}")
   fi
@@ -4136,10 +4136,10 @@ for index in "${!rows[@]}"; do
   case "${parts[1]}" in
     crate-test)
       crate_test "$label" "${parts[0]}" "${parts[2]}" "${parts[3]}" "${parts[4]}" "${parts[*]:5}"
-      ;;
-    loom) loom_test "$label" "${parts[0]}" "${parts[2]}" "${parts[3]}" "${parts[4]}" ;;
-    binary) binary_row "$label" "${parts[0]}" "${parts[@]:2}" ;;
-    *) scenario_row "$label" "${parts[0]}" "${parts[@]:1}" ;;
+     ;
+    loom) loom_test "$label" "${parts[0]}" "${parts[2]}" "${parts[3]}" "${parts[4]}";
+    binary) binary_row "$label" "${parts[0]}" "${parts[@]:2}";
+    *) scenario_row "$label" "${parts[0]}" "${parts[@]:1}";
   esac
   echo "== canary $label: elapsed $(tenths $(($(now_ds) - began))) s"
   next=${rows[$((index + 1))]:-}

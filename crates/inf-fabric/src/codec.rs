@@ -75,7 +75,7 @@ const OP_APPLY_NS: u8 = 6;
 /// An accepted socket handed to another cell of the same process
 /// (ADR-0128, lane L11 N19): the additive opcode reserved by ADR-0009 §4.
 const OP_ADOPT_CONN: u8 = 7;
-/// A leg of an index DDL program (DRR M4.5-S10-ddl §1, §7): the additive
+/// A leg of an index DDL program (ADR-0216 D3): the additive
 /// opcode reserved by ADR-0009 §4.
 const OP_IDX_LEG: u8 = 8;
 
@@ -338,13 +338,13 @@ pub enum Op<'a> {
     /// credit purposes; never nested in a `Batch` (a control op, one
     /// canonical shape).
     AdoptConn { token: FabricToken, fd: u32 },
-    /// A leg of an index DDL program to one peer (DRR M4.5-S10-ddl §1):
+    /// A leg of an index DDL program to one peer (ADR-0216 D3):
     /// answered by `Reply` (`Ok`, or the peer's refusal or rows as bytes).
     /// A data op for credit purposes; never nested in a `Batch`.
     IdxLeg { token: FabricToken, leg: IdxLeg<'a> },
 }
 
-/// The legs of an index DDL program (DRR M4.5-S10-ddl §1, §7): the
+/// The legs of an index DDL program (ADR-0216 D3): the
 /// validate leg that checks and reserves, the apply leg that takes the
 /// reservation by the delta's receipt, the release leg that returns it, and
 /// `LIST`'s fold leg. The peer reads the fields; the codec checks their
@@ -1541,7 +1541,7 @@ mod tests {
         assert_eq!(decode(&flagged), Err(CodecError::FlagNotApplicable(OP_ADOPT_CONN)));
     }
 
-    /// DRR M4.5-S10-ddl §7: each index leg round-trips, an unknown leg tag
+    /// Each index leg round-trips, an unknown leg tag
     /// is refused, and the op never rides a batch or carries the mark.
     #[test]
     fn idx_legs_round_trip_and_are_refused_in_a_batch() {

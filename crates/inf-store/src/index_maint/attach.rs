@@ -254,7 +254,7 @@ impl AttachTable {
 
     /// Room for one more entry, fallibly (ADR-0160): a `CREATE`'s validate
     /// leg reserves it, so its apply's install cannot fail
-    /// (DRR M4.5-S10-ddl §1).
+    /// (ADR-0216 D3).
     pub(crate) fn try_reserve_one(&mut self) -> Result<(), std::collections::TryReserveError> {
         self.entries.try_reserve(1)
     }

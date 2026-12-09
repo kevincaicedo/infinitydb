@@ -466,7 +466,7 @@ impl DropPersisted {
 
 impl IndexDeclared {
     /// A peer's receipt for the apply leg of the `Create` of `pair` the
-    /// origin fanned at `epoch` (ADR-0216 D3; DRR M4.5-S10-ddl §1): as
+    /// origin fanned at `epoch` (ADR-0216 D3): as
     /// [`DropPersisted::from_leg`], the word covers the epoch.
     ///
     /// # Errors

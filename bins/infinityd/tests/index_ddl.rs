@@ -6,7 +6,7 @@
     clippy::disallowed_methods,
     reason = "test target: harness deadlines and stamps, not cell code"
 )]
-//! `INF.IDX` at the binary, four cells (DRR M4.5-S10-ddl §6; the declare
+//! `INF.IDX` at the binary, four cells (ADR-0216 D3; the declare
 //! half of E4's steel thread): `CREATE` from a client answers `+OK` after
 //! the catalog holds the declaration, every cell's `LIST` row reaches
 //! `ready` by the cells' own walks and flips, and the command's refusals

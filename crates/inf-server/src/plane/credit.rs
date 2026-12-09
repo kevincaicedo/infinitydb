@@ -571,7 +571,7 @@ impl<'a> PointOp<'a> {
         PointOp::new(Op::AdoptConn { token, fd })
     }
 
-    /// A leg of an index DDL program (DRR M4.5-S10-ddl §1).
+    /// A leg of an index DDL program (ADR-0216 D3).
     pub(super) fn idx_leg(token: FabricToken, leg: inf_fabric::IdxLeg<'a>) -> PointOp<'a> {
         PointOp::new(Op::IdxLeg { token, leg })
     }

@@ -459,9 +459,9 @@ fn load_raw(name: &[u8]) -> [u64; 2] {
     ]
 }
 
-/// One `INF.IDX` form, run on the connection's cell, the program's origin
-/// (DRR M4.5-S10-ddl §7): no flags, whatever the connection's namespace,
-/// and not in RESP2's subscriber mode.
+/// One `INF.IDX` form, run on the connection's cell, the program's origin:
+/// no flags, whatever the connection's namespace, and not in RESP2's
+/// subscriber mode.
 const fn idx_form(sub: SubId, arity: i8) -> Form {
     Form {
         sub,
@@ -473,7 +473,7 @@ const fn idx_form(sub: SubId, arity: i8) -> Form {
     }
 }
 
-/// `INF.IDX`'s forms (ADR-0143 A2.1; DRR M4.5-S10-ddl §7): `CREATE <name>
+/// `INF.IDX`'s forms (ADR-0143 A2.1): `CREATE <name>
 /// ON <ns> PATH <path> TYPE <type>` and `LIST`. `DROP` and `REBUILD` enter
 /// with their handlers.
 const IDX_SUBS: [SubRow; 2] = [

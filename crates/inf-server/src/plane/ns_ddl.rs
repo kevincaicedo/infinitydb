@@ -1618,7 +1618,7 @@ pub(super) async fn send_fan_leg<'u, O: PlaneObserver + 'static, F: SegmentFs + 
     Ok(())
 }
 
-/// Sends one leg of an index DDL program to `to` (DRR M4.5-S10-ddl §1)
+/// Sends one leg of an index DDL program to `to` (ADR-0216 D3)
 /// through the one send, and hands back its reply's wait.
 pub(super) async fn send_idx_leg<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &'u Rc<Shared<O, F>>,

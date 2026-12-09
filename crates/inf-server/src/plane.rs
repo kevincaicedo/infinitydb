@@ -702,8 +702,8 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// DDL pumps parked on catalog persistence (ADR-0015 D3).
     ddl_waiters: WaitList<u8>,
     /// What this cell's validate leg of the index DDL program under the
-    /// ticket reserved, until its apply or release leg (DRR M4.5-S10-ddl
-    /// §1): one program holds the ticket, so one slot.
+    /// ticket reserved, until its apply or release leg (ADR-0216 D3):
+    /// one program holds the ticket, so one slot.
     idx_reserved: RefCell<Option<inf_store::IdxCreateReserved>>,
     /// `INF.CKPT WAIT` pumps parked on checkpoint-board publications
     /// (M2-S20 — the persist-epoch waitlist class).

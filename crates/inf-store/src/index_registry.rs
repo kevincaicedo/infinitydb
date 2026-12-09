@@ -109,7 +109,7 @@ pub struct IndexSpec {
 }
 
 /// An index name: the namespace-name charset, and not the word `.SCAN`
-/// reads (DRR M4.5-S10-ddl §5: reserved in any case).
+/// reads (reserved in any case).
 #[must_use]
 pub fn valid_index_name(name: &[u8]) -> bool {
     const SCAN_WORD: &[u8] = b"SCAN";
@@ -140,7 +140,7 @@ pub enum IndexError {
     /// the doc-tiering deferral; checked by the keyspace layer).
     TierRefusesIndexes,
     /// The allocator refused a `CREATE`'s validate leg the registry's or the
-    /// attach block's room for one entry (ADR-0160; DRR M4.5-S10-ddl §2:
+    /// attach block's room for one entry (ADR-0160:
     /// `ResourceRefused(Index)`).
     Reserve,
 }

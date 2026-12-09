@@ -1,4 +1,4 @@
-//! `INF.IDX`'s programs (DRR M4.5-S10-ddl §1, §7; ADR-0216 D3): one order
+//! `INF.IDX`'s programs (ADR-0216 D3): one order
 //! under the node's DDL ticket. The origin reserves the counters, sends the
 //! validate leg to every cell, itself included, asks the writer for the
 //! delta and waits for its answer; then every cell applies by the receipt
@@ -14,8 +14,8 @@ use inf_wire::{Domain, Refusal};
 use super::ns_ddl::{await_answer, send_idx_leg};
 use super::*;
 
-/// The command's own errors (DRR M4.5-S10-ddl §7): one table, which the
-/// contract test iterates. A class of ADR-0172 renders from its row.
+/// The command's own errors: one table, which the contract test
+/// iterates. A class of ADR-0172 renders from its row.
 const ERR_SYNTAX: &str = "ERR syntax error";
 const ERR_TYPE: &str = "ERR unknown index type (expected string, i64, f64 or bool)";
 const ERR_NAME: &str = "ERR invalid index name";
@@ -43,7 +43,7 @@ fn index_error_text(e: &IndexError) -> &'static str {
 }
 
 /// The text of the writer's refusal: `NotNext` is unreachable under the
-/// ticket and answers as an internal error (DRR M4.5-S10-ddl §2).
+/// ticket and answers as an internal error (ADR-0216 D4).
 fn writer_refusal_text(refusal: IndexRefusal) -> &'static str {
     match refusal {
         IndexRefusal::NotNext => ERR_INTERNAL,
@@ -148,7 +148,7 @@ async fn leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
 }
 
-/// `INF.IDX CREATE` (ADR-0216 D3; DRR M4.5-S10-ddl §1's program).
+/// `INF.IDX CREATE` (ADR-0216 D3's program).
 pub(super) async fn create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
@@ -458,7 +458,7 @@ mod tests {
     use super::*;
 
     /// Every registry error and every writer refusal renders a RESP error
-    /// line of its own table (DRR M4.5-S10-ddl §7).
+    /// line of its own table .
     #[test]
     fn every_refusal_renders_an_error_line() {
         let errors = [

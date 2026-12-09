@@ -4,7 +4,7 @@
 use super::*;
 use crate::catalog::IndexPair;
 
-/// A `CREATE`'s reservation on one cell (DRR M4.5-S10-ddl §1): the
+/// A `CREATE`'s reservation on one cell (ADR-0216 D3): the
 /// declaration its validate leg checked, with the room for it. Its apply
 /// takes it with the receipt; dropped, it is released.
 #[must_use]
@@ -52,8 +52,8 @@ impl Keyspace {
         Ok(())
     }
 
-    /// A `CREATE`'s validate leg on this cell (ADR-0216 D3 step 2; DRR
-    /// M4.5-S10-ddl §1): the namespace live and not tiered, the program
+    /// A `CREATE`'s validate leg on this cell (ADR-0216 D3
+    /// step 2): the namespace live and not tiered, the program
     /// through the gauntlet, the name free, under the cap; then the
     /// registry's and the attach block's room for the entry, reserved. It
     /// changes nothing else, so a refused program leaves the cell as it was.
@@ -78,7 +78,7 @@ impl Keyspace {
 
     /// A `CREATE`'s apply leg (ADR-0216 D3 step 4): registers the
     /// declaration `Declared` and attaches its empty tree, by the receipt
-    /// of the catalog's swap, so never before it (DRR M4.5-S10-ddl I2).
+    /// of the catalog's swap, so never before it (ADR-0216 D3).
     ///
     /// # Errors
     /// None under the DDL ticket, which holds every check of the validate

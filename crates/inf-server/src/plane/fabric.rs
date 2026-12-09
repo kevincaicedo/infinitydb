@@ -212,7 +212,7 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         // The M0 plane speaks Apply; a typed Write from a future peer gets
         // a typed refusal rather than silence.
         Op::Write { token, .. } => staged.push((from, token, StagedReply::Refused)),
-        // A leg of an index DDL program (DRR M4.5-S10-ddl §1).
+        // A leg of an index DDL program (ADR-0216 D3).
         Op::IdxLeg { token, leg } => {
             super::idx_ddl::handle_leg(shared, from, token, leg, scratch, staged);
         }
