@@ -1683,7 +1683,6 @@ mod tests {
             assert!(inf_doc::LentEmit::new(lent).is_ok(), "the emitter begins at their root");
         }
         let version = store.live_version(b"inline", now).expect("stored");
-        drop(store);
         let other = ks.lend(crate::Lent::Db(1)).expect("db 1");
         assert!(other.doc_bytes(version).is_none(), "another store lends none");
     }
