@@ -39,6 +39,13 @@ Formats defined by ADR-0011 unless noted.
 | `INF.CKPT`/`BGSAVE`/`LASTSAVE` | `inf-wire`/`inf-server` | implemented (M2-S20 — registry grew to 68 (hash multipliers re-searched); pump-routed `program_ckpt`; compat entries + deviations declared) |
 | Persistence counter set | `inf-log`/`inf-server`/`inf-bench` | implemented (M2-S21, ADR-0021 D7 — `INFO persistence` gains rates/percentiles/ages; the acks-per-fsync grouping tripwire is report-enforced in `gate-run m2` with a canary mode) |
 
+> **Accepted 2026-12-09, implementation open — ADR-0225:** when N1.1's first
+> story lands, the MANIFEST leaves this table and the root joins it:
+> `shard-k/ROOT`, an append-only log of edits in frames (ADR-0225 D2), frozen
+> with all sixteen kinds from that slice. `ManifestSync` stays the `.ick`'s
+> name barrier until N1.1's index story, and from the first story it is the
+> class of a root frame's chain too (D5).
+
 ## Record format v1 (`inf-log::record`)
 
 ```text
@@ -315,6 +322,9 @@ ignores its unaddressable suffix.
   — zero acks for the affected batch, proven by the child-process
   fsyncgate test).
 
+  > **Accepted 2026-12-09, implementation open — ADR-0225:** the MANIFEST
+  > named here is read as the root from N1.1's first story.
+
   > After the exhaustion nothing is staged but a begin marker whose frame has a
   > segment, and every staged frame has one (ADR-0221 D3). `NoSpace` on a
   > frame's write is claimed for `MemFs` alone (ADR-0168 D11).
@@ -344,6 +354,9 @@ those driver ops against the same `SimDisk`.
   dir-fsync, CRC32C-enveloped, payload-opaque). First consumer: the
   namespace catalog, single-written by `inf-server::control`; S11's
   MANIFEST reuses the protocol.
+
+  > **Accepted 2026-12-09, implementation open — ADR-0225:** the MANIFEST
+  > named here is read as the root from N1.1's first story.
 
 ### M4.5-S34 additions (ADR-0086 D4) — `Direct` log segments
 
@@ -428,6 +441,9 @@ those driver ops against the same `SimDisk`.
   (un-manifested tier bytes are dead-life garbage). Durable only after
   a following `sync_data`; the sim tier models the un-synced window
   honestly (a power cut may resurrect the old tail).
+
+  > **Accepted 2026-12-09, implementation open — ADR-0225:** the MANIFEST
+  > named here is read as the root from N1.1's first story.
 
 ### Tier-file retirement additions (ADR-0156 D3, D5)
 
@@ -666,6 +682,9 @@ pointer moves back; no byte is rewritten); behind it, residue is
 tolerated and counted. A log that ends below the MANIFEST's begin-LSN
 refuses to start (ADR-0018 D2/D5, ADR-0031 D4/D5, ADR-0090 D2).
 
+> **Accepted 2026-12-09, implementation open — ADR-0225:** the MANIFEST named
+> here is read as the root from N1.1's first story.
+
 ## Driver file ops (`inf-runtime`, M2-S05, ADR-0013 D1)
 
 Extension of the frozen M0 `BackendDriver` contract (recorded per the
@@ -817,6 +836,9 @@ discipline:
   observable); `gate-run m2` emits `tripwire:group_formation_x` and
   `tripwire:spawn_retries` (whether the latest spawn needed its retry, 0
   or 1; no gate row reads it).
+
+  > **Accepted 2026-12-09, implementation open — ADR-0225:** the MANIFEST
+  > named here is read as the root from N1.1's first story.
 
 ## Group commit + durability watermark (`inf-log::commit`, M2-S05/S06)
 
@@ -1142,6 +1164,13 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
   cross-key after recovery — the S14 sweep found the S12-era
   never-none violation and ADR-0058 D6 records the fix; memory-mode
   codegen unchanged). Fuzz: `ick_decode` extended over the 0x04 arm.
+
+  > **Accepted 2026-12-09, implementation open — ADR-0225:** container v4 is
+  > v3 with the 0x04 entry `name u64 · data_len u64 · dead_bytes u64 · flags
+  > u8` (25 B), the restore matched by name. The reactor tier writes v4 from
+  > N1.1's first story. v4's reader reads v1 to v3: below v4 an entry keeps
+  > its 21 B and its `u32` id is read as the name (0, id) (D2).
+
 - **M4-S15 amendment (ADR-0059 D9) — displace replay is a bounded
   list.** Compaction relocations are unlogged, so a relocated record's
   WAL image can replay against a checkpoint that still refs the *old*
@@ -1265,6 +1294,9 @@ the cap, which bounds recovery); `derive_interval` release-asserts
 `ckpt_padding_bytes`, `manifest_bytes_total`, `log_frame_bytes`, and the figure
 `write_amp_milli_log_checkpoint` (+ `_undefined`, ADR-0060 D3 rule).
 
+> **Accepted 2026-12-09, implementation open — ADR-0225:** the MANIFEST named
+> here is read as the root from N1.1's first story.
+
 > **Accepted 2026-10-19, implementation open — ADR-0180:** ADR-0180 restates
 > this section's rule and the ADR-0145 note above it in one place. Before
 > the first checkpoint the interval is the floor alone, not a live-bytes
@@ -1354,6 +1386,12 @@ the unused window; foreground reads are charged). Charges: `queue_frame`
 offer `Now`, every counter counts, the checkpoint keeps its 64 MiB/s pace
 (ADR-0221 D11) — reported as `io_budget_model:absent`. No client reply is
 ever derived from `NotThisSlice` or an overrun.
+
+> **Accepted 2026-12-09, implementation open — ADR-0225:** the MANIFEST named
+> here is read as the root from N1.1's first story (ADR-0225 D5, D7); the root
+> lane joins the checkpoint's charges and `C_c`, each of its pushes adds a
+> term to the progress bound, and the limit gains one root frame (ADR-0225
+> D5); no other rule of this section moves.
 
 **Progress (ADR-0178 D4).** A class with one producer on the cell —
 zero-fill, the checkpoint, the cold-read drain — has every offer issued
@@ -1576,6 +1614,10 @@ count the arrivals that found it full.
   > each `MANIFEST`'s `key_hash_id` and a cell compares it before its
   > checkpoint loads (ADR-0232 D6). Not built.
 
+  > **Accepted 2026-12-09, implementation open — ADR-0225:** the MANIFEST
+  > named here is read as the root from N1.1's first story (ADR-0225 D5, D7);
+  > the key-hash scan reads each root's head (ADR-0232 D6).
+
 - **`-LOADING` gate (wire layer):** `CmdFlags::LOADING` in the command
   registry — membership pinned to *observed* Redis 8.0.5 behavior
   (captured 2026-07-03; notably **PING is gated** there). While `RecoveryBoard::all_ready()`
@@ -1638,7 +1680,22 @@ count the arrivals that found it full.
   failures are injected by the ScriptedDriver, the sim disk's dead switch,
   and `durable_fsync_eio`.
 
+  > **Accepted 2026-12-09, implementation open — ADR-0225:** the MANIFEST
+  > named here is read as the root from N1.1's first story (ADR-0225 D5, D7);
+  > `manifest_rename_fail` stays the envelope's, fired by `META`'s swap.
+
 ## MANIFEST schema v1 (`inf-log::manifest`, M2-S11 — ADR-0221 D14)
+
+> **Accepted 2026-12-09, implementation open — ADR-0225:** ADR-0221 and
+> ADR-0057 are superseded by ADR-0225. When N1.1's first story lands this
+> section is history: no build writes a MANIFEST but the constant file of a
+> birth, which states format epoch 4 so that an older build refuses the
+> directory (D9). Each field has a home in the root: `own` states the format
+> epoch and the key-hash identity, a `ckpt` edit names a section's image, its
+> start and its sealed tier files, and `segment` edits name the log's segments
+> (D2, D5, D6). A checkpoint commits by one frame of `ckpt` edits, a section
+> each, appended to the root and made durable (D5); the frame lands whole or
+> not at all. Until then the swap and the guard below are what the tree does.
 
 - `shard-k/MANIFEST` names the recovery unit atomically:
   `{format epoch, ckpt id, begin-LSN, live segment set}` inside the
@@ -2330,6 +2387,9 @@ Every durable ack (`WatermarkGate`) and every MANIFEST publication gates on
 this value, so a coverage inversion or a premature advance is **silent
 durable-state corruption** (an ack for a byte that was never fsync-covered).
 
+> **Accepted 2026-12-09, implementation open — ADR-0225:** the MANIFEST named
+> here is read as the root from N1.1's first story.
+
 | # | Invariant (identifiers) | Why it must hold | Current enforcement | Disposition |
 |---|---|---|---|---|
 | 1.1 | `push_pending`: `pending.back().covers_up_to <= covers_up_to` — ledger coverage monotone in submission order | A non-monotone entry lets the done-prefix advance the watermark past an earlier, less-covered (or unfsynced) entry → ack before durable | `debug_assert!` commit.rs:498 | **promote** — this is *the* watermark-honesty invariant; per-batch, free |
@@ -2465,6 +2525,10 @@ The dangerous invariant is publication: naming (in the durable MANIFEST) a
 checkpoint whose data is not fsync-durable → recovery loads a
 short/torn checkpoint = **silent durable-state corruption**.
 
+> **Accepted 2026-12-09, implementation open — ADR-0225:** rows 4.x read the
+> commit's frame for the swap, and the add gate's `TailDurable` for the
+> `CoveredImage` (D5).
+
 | # | Invariant | Why it must hold | Current enforcement | Disposition |
 |---|---|---|---|---|
 | 4.1 | `publish`: the phase's `Finish::Synced` (its completion fdatasync landed) and `st.in_flight.is_none()` — the `.ick` is renamed only after that barrier and with no section write outstanding | Renaming a not-yet-durable `.ick` into place lets a crash-after-MANIFEST recovery load a checkpoint missing its tail sections | **type** for the barrier: `publish` takes the `ImageEnd` out of `Finish::Synced`, which one site makes (the fdatasync's completion); a release `assert!` for the section write | keep |
@@ -2503,6 +2567,10 @@ on the first transition out of `Replay`. Taxonomy pins: `recover_torn.rs`
 `unattested_hole_at_a_sealed_segments_first_frame_resumes_in_the_previous_segment`,
 `attested_hole_in_a_sealed_segment_refuses_to_start`), crash row
 `seal-flush-x-fua-plain-tail`.
+
+> **Accepted 2026-12-09, implementation open — ADR-0225:** recovery opens the
+> root first: its fold names each section's image, tier files and start, and a
+> directory with no root is refused or a birth by ADR-0225 D9's table.
 
 Resumable boot machine (`Phase`: Start→Ick→Replay→Audit→Finish→Complete).
 Recovery is where a wrong decision **is** durable corruption made visible;

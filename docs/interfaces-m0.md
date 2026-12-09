@@ -992,6 +992,9 @@ pub fn scalar_scan_crlf(buf: &[u8]) -> CrlfPositions;       // the proptest orac
 > preparation succeeds. The signatures below are the implemented shape;
 > the replacement above is not built.
 
+> **Accepted 2026-12-09, implementation open — ADR-0225:** the MANIFEST named
+> here is read as the root from N1.1's first story.
+
 > Deviations from the original sketch: the "8 B fixed" header is honored
 > by narrowing `version` to **u24** (the sketch's field list summed to 72
 > bits — it never fit u64; the 8 B header is load-bearing: the (16 B, 64
