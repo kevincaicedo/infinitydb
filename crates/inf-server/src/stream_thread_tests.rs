@@ -1,4 +1,4 @@
-//! S0's steel thread at the wire (ADR-0229 D2 to D5, D8): a remote `JSON.GET` of a document whose
+//! A streamed reply at the wire (ADR-0229 D2 to D5, D8): a remote `JSON.GET` of a document whose
 //! reply is over one chunk streams from its owner to a client that reads slowly. Cell 1 owns the
 //! key; a client of cell 0 asks for it. While that client's sends are held, its connection holds
 //! at most the one chunk its receiver copied into `out`, and the stream stays open at the owner;

@@ -797,8 +797,8 @@ impl Conn {
                     return Some(link);
                 }
                 // A streamed frame is open in `out`: the push waits behind
-                // it and follows its last chunk (S5's push writer lifts
-                // this). Canary: the push splits the frame.
+                // it and follows its last chunk, so no push splits a frame
+                // (ADR-0229 D2, D8). Canary: the push splits the frame.
                 if let Some(behind) = link.behind_frame.as_mut()
                     && !cfg!(inf_canary_reply_push_splits_frame)
                 {
