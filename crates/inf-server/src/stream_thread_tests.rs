@@ -375,6 +375,52 @@ fn a_close_with_its_step_out_keeps_the_route_until_the_result() {
     assert_eq!((in_use, opened), (0, 1), "the close's Cancel freed the owner's slot");
 }
 
+/// A close while its pump waits for a route slot stages the Cancel in the
+/// Next's place (ADR-0229 D5, I33): with the owner frozen, one client's step
+/// holds the pair's one progress credit and a second client's pump waits on
+/// the list; the second resets. Thawed, the grant stages its Cancel, so the
+/// owner serves that stream no chunk past its first, ends it by the Cancel,
+/// and frees its slot. A step chosen before the wait stages a Next, and the
+/// owner serves one more chunk that the closed connection drops.
+#[test]
+fn a_close_at_a_waiting_pump_stages_its_cancel() {
+    const WAITER: RawFd = 102;
+    let mut rig = Rig::new(2);
+    rig.accept(0, REMOTE);
+    rig.accept(0, WAITER);
+    rig.accept(1, LOCAL);
+    let (key, local) = stored(&mut rig);
+    for fd in [REMOTE, WAITER] {
+        rig.hold_sends(0, fd, true);
+        rig.send(0, fd, &frame(&[b"JSON.GET", &key]));
+        rig.rounds(64);
+    }
+    // Each stream served its first chunk, which waits in its client's `out`.
+    let first = rig.cells[1].plane.shared.observer.borrow().chunks.len() / 2;
+    rig.freeze(1, true);
+    for fd in [REMOTE, WAITER] {
+        rig.hold_sends(0, fd, false);
+        rig.rounds(16);
+    }
+    let steps = rig.cells[0].plane.shared.fabric.borrow().steps_for_sim(CellId(1));
+    assert_eq!(steps, (1, 1, 0), "engagement: one step out, the second pump waiting");
+    rig.reset(0, WAITER);
+    rig.rounds(16);
+    rig.freeze(1, false);
+    let remote = read_reply(&mut rig, 0, REMOTE, 0, local.len());
+    assert!(remote == local, "the first client reads the local reply, byte for byte");
+    rig.rounds(64);
+    let (in_use, opened, _) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!((in_use, opened), (0, 2), "the Cancel freed the closed client's slot");
+    let heard = rig.cells[1].plane.shared.observer.borrow();
+    assert_eq!((heard.ended, heard.aborted), (1, 1), "one stream ended, one cancelled");
+    assert_eq!(
+        heard.chunks.len(),
+        local.len() + first,
+        "the waiting pump staged the Cancel: its stream served its first chunk alone",
+    );
+}
+
 /// A result whose key names no route moves nothing (ADR-0229 D4, I25): the
 /// owner sends a stray under a spent token, with the stream and sequence of
 /// the step out and other bytes, ahead of that step's own result in the

@@ -392,10 +392,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Drop for StepWa
     }
 }
 
-/// Stages a stream's Next or Cancel toward its producer `to` for the
-/// connection `conn`: fresh when no pump waits and a slot beyond the grants
-/// is free, else from the step list's place once a result grants it. The
-/// one staging path of a pump, so no step passes a waiter (I26).
+/// Stages a stream's next step toward its producer `to` for the connection
+/// `conn`: fresh when no pump waits and a slot beyond the grants is free,
+/// else from the step list's place once a result grants it. The one staging
+/// path of a pump, so no step passes a waiter (I26). The step is chosen as
+/// it stages, after the claim: a Next while the connection can send, else
+/// the Cancel its close owes (ADR-0229 D5), so a close while the pump waits
+/// stages the Cancel in its place.
 #[allow(dead_code, reason = "the consumer pump of REPLY-BYTES S0's thread is its caller")]
 pub(super) async fn stage_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
@@ -403,8 +406,8 @@ pub(super) async fn stage_step<O: PlaneObserver + 'static, F: SegmentFs + Clone 
     conn: ConnKey,
     stream: StreamId,
     sequence: u64,
-    action: StreamAction,
 ) {
+    let action = step_action(shared, conn);
     let fresh =
         shared.fabric.borrow_mut().stream_step(StepTurn::Fresh(to), conn, stream, sequence, action);
     if fresh.is_ok() {
@@ -417,8 +420,21 @@ pub(super) async fn stage_step<O: PlaneObserver + 'static, F: SegmentFs + Clone 
             break turn;
         }
     };
+    let action = step_action(shared, conn);
     let granted = shared.fabric.borrow_mut().stream_step(turn, conn, stream, sequence, action);
     debug_assert!(granted.is_ok(), "a grant never refuses");
+}
+
+/// The step a stream's pump stages now: a Next while its connection can
+/// send, else the Cancel its close owes (ADR-0229 D5).
+fn step_action<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    conn: ConnKey,
+) -> StreamAction {
+    match shared.with_conn(conn, |conn| conn.link_mut().is_some()) {
+        Some(true) => StreamAction::Next,
+        Some(false) | None => StreamAction::Cancel,
+    }
 }
 
 /// The entry, taken for a `STREAMED` row's remote send before the send
@@ -521,9 +537,8 @@ fn lost_line(cause: ReleaseCause) -> &'static str {
     }
 }
 
-/// The stream's steps, one out at a time (I12): a Next while the
-/// connection can send, else the Cancel its close owes (ADR-0229 D5); a
-/// chunk is copied into `out`, or dropped at a closed connection, and the
+/// The stream's steps, one out at a time (I12), each chosen as it stages
+/// ([`stage_step`]); a chunk is copied into `out`, or dropped at a closed connection, and the
 /// next step waits for its bytes to leave `out`.
 async fn pull_stream<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
@@ -538,18 +553,14 @@ async fn pull_stream<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
         if shared.with_conn(key, |conn| conn.link_mut().is_none()) != Some(false) {
             return StreamEnd::Cancelled;
         }
-        let Some(step) = shared.with_conn(key, |conn| {
-            let action =
-                if conn.link_mut().is_some() { StreamAction::Next } else { StreamAction::Cancel };
-            conn.streams.pull().map(|(stream, sequence)| (stream, sequence, action))
-        }) else {
+        let Some(step) = shared.with_conn(key, |conn| conn.streams.pull()) else {
             return StreamEnd::Vacant;
         };
-        let Some((stream, sequence, action)) = step else {
+        let Some((stream, sequence)) = step else {
             debug_assert!(false, "a stream between its steps is Idle");
             return StreamEnd::Vacant;
         };
-        stage_step(shared, to, key, stream, sequence, action).await;
+        stage_step(shared, to, key, stream, sequence).await;
         let Some(landed) = landed(shared, key).await else { return StreamEnd::Vacant };
         let cause = match landed {
             Landed::Chunk { last } => {
