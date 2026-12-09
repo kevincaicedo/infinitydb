@@ -33,6 +33,7 @@ use inf_foundation::bounded::{
     Admission, Built, Cap, CapCensus, CapError, CappedMap, CappedSlab, Lookup, LookupMut, MapBuilt,
     MapRetired, Retiring, SlabReserved, SlotId, Taken, WrapWithProof,
 };
+use inf_foundation::time::Nanos;
 use inf_log::NsId;
 
 use super::{CellStore, RecordIndex, StoreConfig, StoreStats};
@@ -539,6 +540,12 @@ pub struct CellHolds {
     next_retire: u64,
     /// The last retiring step's work (FM2's counter).
     last_retirement: StepWork,
+    /// The producer's owner records in their stale order, and the cell's
+    /// stall clock (ADR-0229 D9), sized by the server's stream limits at
+    /// assembly. `None` for a store the server did not assemble: S is zero,
+    /// no remote stream exists there, and the count clause refuses every
+    /// open.
+    streams: Option<StaleOrder>,
 }
 
 impl core::fmt::Debug for CellHolds {
@@ -559,14 +566,21 @@ impl core::fmt::Debug for CellHolds {
 impl CellHolds {
     /// An empty table whose cap is one maximum reply of `cfg`, and at least
     /// 128 MiB (ADR-0229 D9), its entry slab and listing on `census`, each
-    /// of the cap over the least charge, plus one, entries, built whole by
-    /// steps before it serves.
+    /// of the cap over the least charge, plus one, entries, and the owner
+    /// records of `streams`, the server's limits, passed at assembly (none
+    /// for a store the server did not assemble), each built whole by steps
+    /// before it serves.
     ///
     /// # Errors
     /// `CapError::Layout` for a cap whose entries pass
-    /// `REPLY_HOLD_ENTRIES`'s ceiling, `Alloc` for a refused step; what was
-    /// built retires by steps first.
-    pub(crate) fn new(cfg: &StoreConfig, census: &Rc<CapCensus>) -> Result<CellHolds, CapError> {
+    /// `REPLY_HOLD_ENTRIES`'s ceiling or an S past the owner records'
+    /// ceiling, `Alloc` for a refused step; what was built retires by steps
+    /// first.
+    pub(crate) fn new(
+        cfg: &StoreConfig,
+        streams: Option<StreamLimits>,
+        census: &Rc<CapCensus>,
+    ) -> Result<CellHolds, CapError> {
         let reply = u64::try_from(cfg.doc_max_reply_bytes).unwrap_or(u64::MAX);
         let retained_cap_bytes = REPLY_RETAINED_BYTES_MAX.max(reply);
         let [entries_cap, listing_cap] = reply_hold_caps(retained_cap_bytes)?;
@@ -574,6 +588,14 @@ impl CellHolds {
         let listed = match build_listing(listing_cap, census) {
             Ok(listed) => listed,
             Err(refused) => {
+                retire_entries(entries);
+                return Err(refused);
+            }
+        };
+        let streams = match streams.map(|limits| StaleOrder::new(limits, census)).transpose() {
+            Ok(streams) => streams,
+            Err(refused) => {
+                retire_listing(listed);
                 retire_entries(entries);
                 return Err(refused);
             }
@@ -593,7 +615,67 @@ impl CellHolds {
             now_ms: 0,
             next_retire: 0,
             last_retirement: StepWork::default(),
+            streams,
         })
+    }
+
+    /// A pass's one reading of the cell's clock and how its FABRIC-IN
+    /// ended, for the stall clock (ADR-0229 D9): the plane's, once a pass,
+    /// before any Prepared of the pass.
+    pub fn pass(&mut self, now: Nanos, fabric_in: FabricIn) {
+        if let Some(order) = &mut self.streams {
+            order.pass(now, fabric_in);
+        }
+    }
+
+    /// The stall clock in milliseconds: what stamps and the stalled test
+    /// read. Zero where no stream exists.
+    #[must_use]
+    pub fn stall_ms(&self) -> u64 {
+        self.streams.as_ref().map_or(0, StaleOrder::stall_ms)
+    }
+
+    /// Owner records in use, and S: `(0, 0)` where the server assembled no
+    /// streams.
+    #[must_use]
+    pub fn stream_records(&self) -> (u32, u32) {
+        self.streams.as_ref().map_or((0, 0), StaleOrder::records)
+    }
+
+    /// The count clause of an open's capacity test (ADR-0229 D9): a free
+    /// record, the stalled head, or a refusal, which is every open's where
+    /// S is zero.
+    #[must_use]
+    pub fn count_clause(&self) -> CountClause {
+        self.streams.as_ref().map_or(CountClause::Refused, StaleOrder::count_clause)
+    }
+
+    /// Takes a free owner record for an open the capacity test admitted;
+    /// `None` where none is free or S is zero.
+    pub fn open_stream(&mut self, kind: StreamKind) -> Option<StreamOwner> {
+        self.streams.as_mut()?.open(kind)
+    }
+
+    /// A served `Next`: its stream moves to the stale order's tail, stamped.
+    pub fn stream_served(&mut self, owner: &StreamOwner) {
+        self.order_mut().served(owner);
+    }
+
+    /// A `Next` read and not yet served: its stream leaves the order.
+    pub fn stream_asked(&mut self, owner: &StreamOwner) {
+        self.order_mut().asked(owner);
+    }
+
+    /// A stream's end, whichever end it is: its record leaves the order and
+    /// is free.
+    pub fn end_stream(&mut self, owner: StreamOwner) {
+        self.order_mut().end(owner);
+    }
+
+    /// The order an owner's handle names: a handle exists only from
+    /// `open_stream`, which takes none where S is zero.
+    fn order_mut(&mut self) -> &mut StaleOrder {
+        self.streams.as_mut().expect("an owner's handle names a record of the order")
     }
 
     /// The answer for a step about to free, move or edit `key`'s body:
@@ -959,8 +1041,18 @@ fn build_listing(cap: Cap, census: &Rc<CapCensus>) -> Result<Listing, CapError> 
     }
 }
 
-/// A built entry slab retired by steps, when the listing's build is
-/// refused.
+/// A built listing retired by steps, when a later build is refused.
+fn retire_listing(listed: Listing) {
+    let mut retiring = listed.retire();
+    loop {
+        retiring = match retiring.step() {
+            MapRetired::More(next) => next,
+            MapRetired::Done => return,
+        };
+    }
+}
+
+/// A built entry slab retired by steps, when a later build is refused.
 fn retire_entries(entries: Entries) {
     let mut retiring = entries.retire();
     loop {
@@ -2066,13 +2158,70 @@ mod tests {
     use inf_foundation::bounded::CapCensus;
     use inf_log::NsId;
 
-    use crate::Keyspace;
+    use inf_foundation::time::Nanos;
+
     use crate::ns::{NsMode, NsSpec};
     use crate::store::{Lent, StoreConfig};
+    use crate::{Keyspace, KeyspaceSeed};
 
-    use super::{Answer, ArenaKind, HoldOwner};
+    use super::{Answer, ArenaKind, CountClause, FabricIn, HoldOwner, StreamKind, StreamLimits};
 
     const OWNER: HoldOwner = HoldOwner(1);
+
+    /// A keyspace no server assembled has no owner records: S is zero, its
+    /// census has no row of them, and the count clause refuses every open.
+    #[test]
+    fn a_store_the_server_did_not_assemble_refuses_every_open() {
+        let census = CapCensus::new(CellId(0)).0;
+        let mut ks = Keyspace::new(StoreConfig::default(), &census);
+        let mut lend = ks.lend(Lent::Db(0)).expect("db0");
+        let holds = lend.cell_mut().holds_mut();
+        assert_eq!(holds.stream_records(), (0, 0));
+        holds.pass(Nanos(60_000_000_000), FabricIn::Drained);
+        assert_eq!(holds.stall_ms(), 0, "no stall clock where no stream exists");
+        assert_eq!(holds.count_clause(), CountClause::Refused, "S is zero");
+        assert!(holds.open_stream(StreamKind::Read).is_none(), "no record to take");
+        assert!(census.row("reply-stream-owners").is_none(), "no records built");
+    }
+
+    /// A keyspace built with the server's limits takes S owner records on
+    /// its census at assembly, and its stall clock reads the passes: at S
+    /// streams the head stalls once its consumer owed a `Next` for the
+    /// threshold, and an open takes its record when it ends.
+    #[test]
+    fn a_seed_built_with_stream_limits_takes_s_records_at_assembly() {
+        const MS: u64 = 1_000_000;
+        let census = CapCensus::new(CellId(0)).0;
+        let limits = StreamLimits { streams_max: 2, stalled_ms: 10_000, pause_ms: 1_000 };
+        let seed = KeyspaceSeed::Uncataloged { cfg: StoreConfig::default(), specs: Vec::new() };
+        let mut ks = seed.build(&census, Some(limits)).expect("the keyspace");
+        let row = census.row("reply-stream-owners").expect("the records' census row");
+        assert_eq!(row.entries_max, 2, "S records, resident from assembly");
+        let mut now = 0;
+        ks.reply_pass(Nanos(now), FabricIn::Drained);
+        let first = {
+            let mut lend = ks.lend(Lent::Db(0)).expect("db0");
+            let holds = lend.cell_mut().holds_mut();
+            let first = holds.open_stream(StreamKind::Read).expect("a free record");
+            let _second = holds.open_stream(StreamKind::Read).expect("a free record");
+            assert_eq!(holds.stream_records(), (2, 2));
+            first
+        };
+        while now < 10_000 * MS {
+            now += 1_000 * MS;
+            ks.reply_pass(Nanos(now), FabricIn::Drained);
+        }
+        let mut lend = ks.lend(Lent::Db(0)).expect("db0");
+        let holds = lend.cell_mut().holds_mut();
+        assert_eq!(holds.stall_ms(), 10_000);
+        let victim = match holds.count_clause() {
+            CountClause::Victim(victim) => victim,
+            other => panic!("the head is stalled at 10,000 ms: {other:?}"),
+        };
+        assert!(victim.same(&first), "the stalest stream");
+        holds.end_stream(victim);
+        assert!(holds.open_stream(StreamKind::Read).is_some(), "the victim's record");
+    }
 
     fn memory_spec(id: u32, name: &[u8]) -> NsSpec {
         NsSpec {

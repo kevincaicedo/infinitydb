@@ -980,6 +980,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             }
         });
         flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
+        // The stall clock reads this pass's one clock reading before any
+        // Prepared of the pass; a drain that spent its budget may have left
+        // a `Next` in the ring, so the pass takes no stalled stream
+        // (ADR-0229 D9).
+        let fabric_in =
+            if drained < FABRIC_DRAIN_MAX { FabricIn::Drained } else { FabricIn::Budgeted };
+        shared.store.borrow_mut().reply_pass(now, fabric_in);
         wake_pairs(shared);
         // ADR-0177 D3: a verdict waiting with the `gated` task parked wakes
         // the task, even on a fabric-quiet iteration: an apply pump fills

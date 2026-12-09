@@ -80,3 +80,16 @@ fn a_seeded_tiered_table_registers_on_the_planes_census() {
         assert!(attached.row(cap.name()).is_some(), "the table's `{}` row", cap.name());
     }
 }
+
+/// The plane's keyspace takes the server's stream limits at assembly: S
+/// owner records on the plane's census, resident before the cell serves
+/// (ADR-0229 D9).
+#[test]
+fn the_planes_keyspace_takes_the_servers_stream_slots() {
+    let (node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
+    let seed = KeyspaceSeed::Uncataloged { cfg: StoreConfig::default(), specs: Vec::new() };
+    let (plane, _serve_mark, _timer_set, _executor) =
+        plane_of(seed, &Rc::new(node), admission).expect("the plane");
+    let row = plane.cap_census().row("reply-stream-owners").expect("the records' row");
+    assert_eq!(row.entries_max, crate::limits::REPLY_STREAMS_PER_CELL_MAX);
+}

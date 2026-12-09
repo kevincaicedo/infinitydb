@@ -63,8 +63,8 @@ use inf_runtime::{
 #[cfg(feature = "doc")]
 use inf_store::JsonLogDecision;
 use inf_store::{
-    EvictBudget, ExpiryBudget, Keyspace, KeyspaceSeed, LogFullImage, NsId, NsMode, SlotRouter,
-    TrimAllowance, WallAnchor,
+    EvictBudget, ExpiryBudget, FabricIn, Keyspace, KeyspaceSeed, LogFullImage, NsId, NsMode,
+    SlotRouter, TrimAllowance, WallAnchor,
 };
 use inf_wire::{
     ArgvRef, CmdFlags, CommandId, ConnParser, ErrorPassthrough, OpenReply, OwnedReply, Parsed,
@@ -1141,6 +1141,9 @@ pub enum PlaneBuildError {
     /// A keyed wait list's keys were refused (ADR-0177 D5): the cells past
     /// their ceiling, the map's build, or a key past its cap.
     Waiters(inf_runtime::KeysRefused),
+    /// The producer's stream limits were refused (ADR-0229 D9): a node of
+    /// more cells than a cell's stream slots.
+    ReplyStreams(inf_foundation::bounded::CapError),
 }
 
 /// The plane's fabric gate (ADR-0177 D4); under `fault-points` with its
@@ -1177,6 +1180,7 @@ impl core::fmt::Display for PlaneBuildError {
             PlaneBuildError::PairCharges(refused) => write!(f, "the pair charges: {refused}"),
             PlaneBuildError::WaitNodes(refused) => write!(f, "the wait nodes: {refused}"),
             PlaneBuildError::Waiters(refused) => write!(f, "{refused}"),
+            PlaneBuildError::ReplyStreams(refused) => write!(f, "the reply streams: {refused}"),
         }
     }
 }
@@ -1273,7 +1277,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let node_cap = crate::limits::wait_nodes(&caps).map_err(PlaneBuildError::WaitNodes)?;
         let WaitPool { nodes: wait_nodes, seat: ack_seat } =
             WaitNodes::build(node_cap, &census).map_err(PlaneBuildError::WaitNodes)?;
-        let store = seed.build(&census).map_err(PlaneBuildError::Seed)?;
+        let streams =
+            crate::limits::reply_stream_limits(cells).map_err(PlaneBuildError::ReplyStreams)?;
+        let store = seed.build(&census, Some(streams)).map_err(PlaneBuildError::Seed)?;
         let (timer_set, timers) = ServerTimers::build(&census).map_err(PlaneBuildError::Timers)?;
         let parked = ParkedDeques::build(cell, cells, fabric.data_credits(), &census)
             .map_err(PlaneBuildError::Parked)?;

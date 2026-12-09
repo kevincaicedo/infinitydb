@@ -547,6 +547,8 @@ pub(crate) fn conn_slots_doubled(cap: Cap, stride: usize) -> Result<Cap, CapErro
 
 /// Cells one node runs at most: the key slots one cell owns at least one
 /// of. Unit: cells per node. Owner: `CellCount::new`, which refuses more.
+/// A node of more cells than a producer's stream slots does not assemble
+/// a plane ([`reply_stream_limits`]).
 pub const CELLS_MAX: u32 = inf_foundation::SLOT_COUNT as u32;
 
 /// `ns-apply` tasks one cell holds (ADR-0177 D2): one long-lived pump per
@@ -912,11 +914,26 @@ pub const REPLY_STREAM_STALLED_MS: u64 = 10_000;
 pub const REPLY_STREAM_PAUSE_MS: u64 = 1_000;
 
 /// The three, as the store's hold table takes them at assembly.
-pub const REPLY_STREAM_LIMITS: inf_store::StreamLimits = inf_store::StreamLimits {
+const REPLY_STREAM_LIMITS: inf_store::StreamLimits = inf_store::StreamLimits {
     streams_max: REPLY_STREAMS_PER_CELL_MAX,
     stalled_ms: REPLY_STREAM_STALLED_MS,
     pause_ms: REPLY_STREAM_PAUSE_MS,
 };
+
+/// The stream limits a cell of a node of `cells` cells takes at assembly:
+/// the one place the plane, and every test or sim that builds a producer
+/// cell without one, takes the server's values from (ADR-0229 D9).
+///
+/// # Errors
+/// `CapError::Layout` for a node of more cells than S: one connection's
+/// stream budget is the cell count past 32 cells, and it must fit an empty
+/// table at one cell.
+pub fn reply_stream_limits(cells: u16) -> Result<inf_store::StreamLimits, CapError> {
+    if u32::from(cells) > REPLY_STREAMS_PER_CELL_MAX {
+        return Err(CapError::Layout);
+    }
+    Ok(REPLY_STREAM_LIMITS)
+}
 
 const _: () = assert!(REPLY_STREAMS_PER_CELL_MAX <= inf_store::REPLY_STREAM_OWNERS_MAX);
 const PAUSE_NS: u128 = core::time::Duration::from_millis(REPLY_STREAM_PAUSE_MS).as_nanos();
@@ -1144,5 +1161,19 @@ mod tests {
             return Err("declared twice");
         }
         value.parse().map_err(|_| "not a number")
+    }
+
+    /// The plane takes the server's stream limits through one helper, which
+    /// refuses a node of more cells than S: one connection's stream budget
+    /// at one cell must fit an empty table.
+    #[test]
+    fn a_node_of_more_cells_than_stream_slots_takes_no_stream_limits() {
+        let cells = u16::try_from(super::REPLY_STREAMS_PER_CELL_MAX).expect("S fits a cell count");
+        let at = super::reply_stream_limits(cells).expect("S cells assemble");
+        assert_eq!(at.streams_max, super::REPLY_STREAMS_PER_CELL_MAX);
+        assert_eq!(at.stalled_ms, super::REPLY_STREAM_STALLED_MS);
+        assert_eq!(at.pause_ms, super::REPLY_STREAM_PAUSE_MS);
+        let past = super::reply_stream_limits(cells + 1);
+        assert_eq!(past, Err(inf_foundation::bounded::CapError::Layout), "S + 1 cells");
     }
 }

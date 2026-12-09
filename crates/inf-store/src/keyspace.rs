@@ -56,8 +56,9 @@ use crate::ns::ddl::{DropApplied, DropPersisted};
 use crate::ns::{FIRST_NAMED_NS_ID, NsError, NsMode, NsRegistry, NsSpec};
 use crate::record::{ExtentRef, InternalDeadline};
 use crate::store::{
-    CellHolds, CellStore, CellStores, CheckpointImage, ExpiryStats, HoldId, HoldOwner, Lent,
-    MemoryReport, NamedStore, OpError, Pulled, StoreConfig, StoreMut, StoreStats, SweepStop,
+    CellHolds, CellStore, CellStores, CheckpointImage, ExpiryStats, FabricIn, HoldId, HoldOwner,
+    Lent, MemoryReport, NamedStore, OpError, Pulled, StoreConfig, StoreMut, StoreStats,
+    StreamLimits, SweepStop,
 };
 use crate::tiered::TieredTable;
 use crate::tiered::promote::PromotionCounters;
@@ -298,16 +299,25 @@ pub enum KeyspaceSeed {
 }
 
 impl KeyspaceSeed {
-    /// Builds the keyspace, every capped store of it on `census`.
+    /// Builds the keyspace, every capped store of it on `census`, its hold
+    /// table's owner records sized by `streams`: the server's stream limits
+    /// for a cell it serves, `None` for a keyspace no server hosts, where
+    /// no remote stream exists (ADR-0229 D9).
     ///
     /// # Errors
     /// The first refusal: the catalog's, as [`Keyspace::cataloged`]'s, or a
     /// spec's, as [`Keyspace::ns_create`]'s. Nothing built is returned.
-    pub fn build(self, census: &Rc<CapCensus>) -> Result<Keyspace, NsError> {
+    pub fn build(
+        self,
+        census: &Rc<CapCensus>,
+        streams: Option<StreamLimits>,
+    ) -> Result<Keyspace, NsError> {
         match self {
-            KeyspaceSeed::Cataloged { cfg, catalog } => Keyspace::cataloged(cfg, &catalog, census),
+            KeyspaceSeed::Cataloged { cfg, catalog } => {
+                Keyspace::cataloged(cfg, &catalog, streams, census)
+            }
             KeyspaceSeed::Uncataloged { cfg, specs } => {
-                let mut ks = Keyspace::new(cfg, census);
+                let mut ks = Keyspace::assemble(cfg, streams, census);
                 for spec in specs {
                     ks.ns_create(spec, census)?;
                 }
@@ -374,14 +384,32 @@ impl Keyspace {
     /// hold table's capped containers register on `census`, the cell's
     /// (ADR-0163 D2).
     ///
+    /// No server hosts it, so its hold table has no owner records and no
+    /// remote stream exists (ADR-0229 D9).
+    ///
     /// # Panics
     /// When the hold table's build is refused, at the cell's assembly: an
     /// allocation the process cannot make, or a `doc_max_reply_bytes` past
     /// the table's 4 GiB ceiling.
     pub fn new(cfg: StoreConfig, census: &Rc<CapCensus>) -> Keyspace {
+        Keyspace::assemble(cfg, None, census)
+    }
+
+    /// [`new`](Self::new), with the server's stream limits where a server
+    /// hosts the cell.
+    ///
+    /// # Panics
+    /// As [`new`](Self::new), and for an S past the owner records' ceiling,
+    /// which the server's limits hold by a const assertion.
+    fn assemble(
+        cfg: StoreConfig,
+        streams: Option<StreamLimits>,
+        census: &Rc<CapCensus>,
+    ) -> Keyspace {
+        let holds = CellHolds::new(&cfg, streams, census).expect("the cell's hold table is built");
         let mut ks = Keyspace {
             stores: CellStores::new(),
-            holds: CellHolds::new(&cfg, census).expect("the cell's hold table is built"),
+            holds,
             cfg,
             named: NsRegistry::default(),
             tiered_stores: Vec::new(),
@@ -444,12 +472,19 @@ impl Keyspace {
     pub fn cataloged(
         cfg: StoreConfig,
         catalog: &NsCatalog,
+        streams: Option<StreamLimits>,
         census: &Rc<CapCensus>,
     ) -> Result<Keyspace, NsError> {
-        let mut ks = Keyspace::new(cfg, census);
+        let mut ks = Keyspace::assemble(cfg, streams, census);
         ks.seed_from_catalog(catalog, census)?;
         ks.cataloging = Cataloging::Cataloged;
         Ok(ks)
+    }
+
+    /// A pass's one reading of the cell's clock and how its FABRIC-IN
+    /// ended: the hold table's stall clock (ADR-0229 D9).
+    pub fn reply_pass(&mut self, now: inf_foundation::time::Nanos, fabric_in: FabricIn) {
+        self.holds.pass(now, fabric_in);
     }
 
     /// Lend a store with its cell (ADR-0224 D1): the store, the cell's hold
@@ -2652,8 +2687,8 @@ mod tests {
         );
         model.ns_create(durable_spec(16, b"ledger"), &census).expect("create");
         let cat = model.export_catalog(17).with_index(IndexCatalog::default());
-        let mut node =
-            Keyspace::cataloged(StoreConfig::default(), &cat, &census).expect("the boot seed");
+        let mut node = Keyspace::cataloged(StoreConfig::default(), &cat, None, &census)
+            .expect("the boot seed");
         assert_eq!(node.export_catalog(17).entries, cat.entries, "seeded from the boot catalog");
         assert_eq!(node.seed_catalog(&cat, &census), Err(NsError::Cataloged));
         assert_eq!(node.ns_drop_uncataloged(b"ledger"), Err(NsError::Cataloged));

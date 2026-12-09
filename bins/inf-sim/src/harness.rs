@@ -711,7 +711,8 @@ impl Oracle {
         // The model's keyspace is no plane's: its host builds its census.
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let seed = KeyspaceSeed::Uncataloged { cfg, specs: namespace_specs(namespaces) };
-        let model = seed.build(&census).expect("seeded namespace names are valid and unique");
+        // A model of the store: no server hosts it, so no remote stream exists.
+        let model = seed.build(&census, None).expect("seeded namespace names are valid and unique");
         Oracle {
             model,
             shadow: shadow::Shadow::default(),
