@@ -1,9 +1,10 @@
 //! A remote `JSON.GET` streams from its owner to a client that pauses reading, at the shipped
 //! topology (ADR-0229 D2 to D5, D8): a two-cell `infinityd`, the document on the cell the
 //! connection is not on. The client reads nothing while a second client on its cell polls `INFO
-//! tripwires`: the cell's connection state stays within a few chunks, not the reply, past what the loopback
-//! socket buffers take. Then the client reads the reply, byte for byte the document's own
-//! compact text as a bulk string, which the test built and the server never shaped.
+//! tripwires`: the cell's connection state stays within a few chunks, not the reply, past what
+//! the loopback socket buffers take. Then the client reads the reply, byte for byte the
+//! document's own compact text as a bulk string, which the test built and the server never
+//! shaped.
 
 use std::io::Write;
 use std::net::TcpStream;
