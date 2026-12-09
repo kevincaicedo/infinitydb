@@ -399,7 +399,9 @@ impl Emitter {
         let Emitter { parents, top: _, base_depth: _, pending: _, keys, examined: _ } = self;
         #[cfg(not(any(test, fuzzing)))]
         let Emitter { parents, top: _, base_depth: _, pending: _, keys } = self;
-        crate::tape::capacity_bytes(parents).saturating_add(keys.owned_bytes())
+        // An allocation's size fits `isize`: nothing here saturates.
+        let frames = parents.capacity().saturating_mul(core::mem::size_of::<WalkFrame>());
+        u64::try_from(frames).unwrap_or(u64::MAX).saturating_add(keys.owned_bytes())
     }
 
     /// One step over `source`, the bytes this walk was rooted at. A step

@@ -264,14 +264,6 @@ pub(crate) struct KeyTable {
     passed: u64,
 }
 
-/// The heap bytes a vector keeps: its capacity by its element's size. An
-/// allocation's size fits `isize`, so neither the product nor the widening
-/// saturates; the spelling only keeps the expression total.
-pub(crate) fn capacity_bytes<T>(vector: &Vec<T>) -> u64 {
-    let bytes = vector.capacity().saturating_mul(core::mem::size_of::<T>());
-    u64::try_from(bytes).unwrap_or(u64::MAX)
-}
-
 impl KeyTable {
     /// The heap bytes the table keeps: its places' capacity. Every field is
     /// named, so a new one does not compile here until it is counted or
@@ -280,7 +272,9 @@ impl KeyTable {
         #[cfg(feature = "doc-intern-keys")]
         {
             let KeyTable { begins, of: _, passed: _ } = self;
-            capacity_bytes(begins)
+            // An allocation's size fits `isize`: nothing here saturates.
+            let bytes = begins.capacity().saturating_mul(core::mem::size_of::<u32>());
+            u64::try_from(bytes).unwrap_or(u64::MAX)
         }
         #[cfg(not(feature = "doc-intern-keys"))]
         {

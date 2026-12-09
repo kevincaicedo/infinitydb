@@ -166,6 +166,7 @@ disallowed-methods = [
     { path = "inf_doc::tape::DocStr::same_bytes", reason = "the raw tier reads a document uncharged (ADR-0217 D8)" },
     { path = "inf_doc::tape::DocStr::to_str", reason = "the raw tier reads a document uncharged (ADR-0217 D8)" },
     { path = "inf_doc::tape::KeyTable::open", reason = "the raw tier reads a document uncharged (ADR-0217 D8)" },
+    { path = "inf_doc::tape::KeyTable::owned_bytes", reason = "the raw tier reads a document uncharged (ADR-0217 D8)" },
     { path = "inf_doc::tape::KeyTable::span", reason = "the raw tier reads a document uncharged (ADR-0217 D8)" },
     { path = "inf_doc::tape::KeyTable::take_passed", reason = "the raw tier reads a document uncharged (ADR-0217 D8)" },
     { path = "inf_doc::tape::ObjIter::next_located", reason = "the raw tier reads a document uncharged (ADR-0217 D8)" },
