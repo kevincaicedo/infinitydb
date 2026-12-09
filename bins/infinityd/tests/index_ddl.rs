@@ -195,6 +195,27 @@ fn field<'r>(fields: &'r [Reply], name: &str) -> &'r Reply {
     &fields[at + 1]
 }
 
+/// The stop-mark cells of each cell's first row of `LIST`: `served`,
+/// `kept`, `parked`, `parked_by`, `mark` and `waiting_log`, as text.
+fn first_row_facts(reply: &Reply) -> Vec<String> {
+    let Reply::Array(cells) = reply else { panic!("LIST is an array: {reply:?}") };
+    cells
+        .iter()
+        .map(|cell| {
+            let Reply::Array(parts) = cell else { panic!("a cell's element: {cell:?}") };
+            let Some(Reply::Array(rows)) = parts.get(1) else { panic!("rows: {parts:?}") };
+            let Some(Reply::Array(fields)) = rows.first() else { panic!("a row: {rows:?}") };
+            let names = ["served", "kept", "parked", "parked_by", "mark", "waiting_log"];
+            let text = |name: &str| match field(fields, name) {
+                Reply::Bulk(Some(v)) => String::from_utf8_lossy(v).into_owned(),
+                Reply::Int(n) => n.to_string(),
+                other => format!("{other:?}"),
+            };
+            names.iter().map(|name| format!("{name}={}", text(name))).collect::<Vec<_>>().join(" ")
+        })
+        .collect()
+}
+
 /// Each cell's rows of `LIST`: `(cell, rows)`.
 fn rows(reply: &Reply) -> Vec<(i64, Vec<Row>)> {
     cells(reply).into_iter().map(|(id, rows, _)| (id, rows)).collect()
@@ -234,6 +255,11 @@ fn create_reaches_ready_on_every_cell_and_list_folds_them() {
         assert!(Instant::now() < deadline, "not ready on every cell: {folded:?}");
         std::thread::sleep(Duration::from_millis(20));
     }
+    // A served copy on every cell: its bit set, kept, parked by nothing, no
+    // stop mark of its own, its word over a durable log.
+    let facts = first_row_facts(&c.call(&["INF.IDX", "LIST"]));
+    let served = "served=1 kept=1 parked=- parked_by=-1 mark=0 waiting_log=0";
+    assert_eq!(facts, vec![served.to_string(); CELLS], "LIST's stop-mark cells");
 }
 
 /// The refusals of `CREATE`, each before any effect: its exact line, and

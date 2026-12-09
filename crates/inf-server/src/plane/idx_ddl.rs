@@ -652,7 +652,8 @@ fn write_cell(cell: CellId, ks: &Keyspace, w: &mut RespWriter<'_>) {
         let cell_state = registry.cell_state(spec.id).map_or("-", IndexState::name);
         let memory = ks.idx_tree(spec.ns, spec.id).map(|tree| tree.memory());
         let (entries, bytes) = memory.map_or((0, 0), |m| (m.entries, m.total_bytes()));
-        w.array_header(16);
+        let facts = CellFacts::read(ks, spec);
+        w.array_header(28);
         w.bulk(b"name");
         w.bulk(&spec.name);
         w.bulk(b"ns");
@@ -669,6 +670,7 @@ fn write_cell(cell: CellId, ks: &Keyspace, w: &mut RespWriter<'_>) {
         w.int(saturating(entries));
         w.bulk(b"bytes");
         w.int(saturating(bytes));
+        facts.write(registry.served(spec.id).unwrap_or(false), w);
     }
     let (retired, chunks) = ks.idx_reclaim_backlog();
     w.array_header(4);
@@ -676,6 +678,64 @@ fn write_cell(cell: CellId, ks: &Keyspace, w: &mut RespWriter<'_>) {
     w.int(saturating(retired));
     w.bulk(b"chunks");
     w.int(saturating(chunks));
+}
+
+/// A row's stop-mark cells (DRR M4.5-S10-ddl §1's `LIST`): *kept*, what
+/// parked the copy and the cell whose mark did, the generation of this
+/// cell's own stop mark standing (0 for none), and whether its word waits for
+/// the log. A build without documents attaches no tree: none of them.
+#[derive(Default)]
+struct CellFacts {
+    kept: bool,
+    parked: &'static str,
+    parked_by: Option<CellId>,
+    mark: u64,
+    waiting_log: bool,
+}
+
+impl CellFacts {
+    #[cfg(feature = "doc")]
+    fn read(ks: &Keyspace, spec: &inf_store::IndexSpec) -> CellFacts {
+        use inf_store::{AttachState, ParkedBy, StopCause};
+        let (parked, parked_by) = match ks.idx_phase(spec.ns, spec.id) {
+            Some(AttachState::Parked(ParkedBy::Mark(cell))) => ("stop_mark", Some(cell)),
+            Some(AttachState::Parked(ParkedBy::Stop(cause))) => match cause {
+                StopCause::OwnMeasure => ("measure", None),
+                StopCause::Shortage => ("shortage", None),
+                StopCause::Over | StopCause::Sweep | StopCause::Loss => ("degrade", None),
+            },
+            _ => ("-", None),
+        };
+        CellFacts {
+            kept: ks.idx_kept(spec.ns, spec.id).unwrap_or(false),
+            parked,
+            parked_by,
+            mark: ks.idx_stop_mark(spec.ns, spec.id).unwrap_or(0),
+            waiting_log: ks.idx_word_waits_log(spec.ns, spec.id),
+        }
+    }
+
+    #[cfg(not(feature = "doc"))]
+    fn read(_ks: &Keyspace, _spec: &inf_store::IndexSpec) -> CellFacts {
+        CellFacts { parked: "-", ..CellFacts::default() }
+    }
+
+    /// Six pairs: `served` (the bit), `kept`, `parked`, `parked_by` (-1 but
+    /// for a mark), `mark`, `waiting_log`.
+    fn write(&self, served: bool, w: &mut RespWriter<'_>) {
+        w.bulk(b"served");
+        w.int(i64::from(served));
+        w.bulk(b"kept");
+        w.int(i64::from(self.kept));
+        w.bulk(b"parked");
+        w.bulk(self.parked.as_bytes());
+        w.bulk(b"parked_by");
+        w.int(self.parked_by.map_or(-1, |cell| i64::from(cell.0)));
+        w.bulk(b"mark");
+        w.int(saturating(self.mark));
+        w.bulk(b"waiting_log");
+        w.int(i64::from(self.waiting_log));
+    }
 }
 
 /// The canary's element: the cell, and nothing of it.
