@@ -271,11 +271,13 @@ impl Keyspace {
         Ok(())
     }
 
-    /// Completes a drop (teardown finished on this cell): the entry and
-    /// its tree go; the id stays retired forever.
+    /// Tests alone: the entry and its tree go in the call, freed inline. A
+    /// served `DROP` detaches the tree into a reclaim slot instead
+    /// (ADR-0216 D9), so no shipped path frees a tree here.
     ///
     /// # Errors
     /// `Unknown` for an unregistered id.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn idx_drop_finish(&mut self, id: IndexId) -> Result<(), IndexError> {
         let spec = self.indexes.remove(id)?;
         #[cfg(feature = "doc")]

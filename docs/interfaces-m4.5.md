@@ -26,8 +26,9 @@ Status column tracks arrival.
 
 ## Registration surface (M4.5-S03; ADR-0216 D10, ADR-0072 D2)
 
-- **Per-cell registry:** `Keyspace::idx_create / idx_drop_finish /
-  idx_registry[_mut] / ns_has_indexes` in `inf-store`. DDL-rate only; the
+- **Per-cell registry:** `Keyspace::idx_create / idx_registry[_mut] /
+  ns_has_indexes` in `inf-store` (`idx_drop_finish`, an inline free, is
+  test-support alone: a `DROP` detaches into a reclaim slot). DDL-rate only; the
   mutation path consults a cached per-namespace flag (S04 wires it) —
   never the registry.
 - **Lifecycle (ADR-0216 D2, D3, D9):** `IndexRegistry::set_catalog_state /
