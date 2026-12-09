@@ -160,6 +160,9 @@ rows=(
   "m4-extent-window --window-leg cap --verify-determinism"
   "m4-extent-window --window-leg cold --verify-determinism"
   "m45-backfill"
+  # DRR M4.5-S10-ddl §6: INF.IDX's programs against a naive lifecycle model at
+  # each quiet point, and the log-behind-the-catalog and restart cuts.
+  "m45-ddl --verify-determinism"
   "m45-push-order --verify-determinism"
   # ADR-0212 D7: a maximum-frame flood from every origin to one owner, a pipeline past the
   # queue's byte mark, and the three lowering schedules: parked frames, a 16 MiB RENAME under

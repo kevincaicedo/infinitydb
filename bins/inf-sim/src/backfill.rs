@@ -115,7 +115,7 @@ impl BackfillReport {
 /// fsyncs instant so the phase windows stay tight), checkpoints effectively off (index sidecars are
 /// S06 — this
 /// scenario must exercise the rebuild-from-log path).
-fn base(scenario: &BackfillScenario) -> DurableScenario {
+pub(crate) fn base(scenario: &BackfillScenario) -> DurableScenario {
     DurableScenario {
         seed: scenario.seed,
         workload: DurableWorkload::KeyValue,

@@ -347,6 +347,25 @@ fn main() {
         });
         std::process::exit(exit.code());
     }
+    // The M4.5-S10 DDL scenario: `INF.IDX`'s programs judged by a naive
+    // lifecycle model at each quiet point, and three cuts (DRR M4.5-S10-ddl §6).
+    if scenario_name == "m45-ddl" {
+        let run_one = |seed| inf_sim::run_ddl_scenario(&inf_sim::DdlScenario::m45_ddl(seed));
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            println!(
+                "inf-sim: scenario m45-ddl seed {seed:#x}: rows {:?}, {} quiet checks, \
+                 {} boots, cuts {:?}, {} steps, hash {:#018x}",
+                report.rows,
+                report.quiet_checks,
+                report.boots,
+                report.cuts,
+                report.scheduler_steps,
+                report.trace_hash
+            );
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
     // The M4.5-S06 sidecar scenario (checkpoint under mutation storm,
     // cut, boot with sidecar load + tail catch-up ⇒ oracle green;
     // mid-write cut ⇒ rebuild — ADR-0078).

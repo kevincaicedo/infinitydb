@@ -1539,12 +1539,20 @@ ordered_rows=(
   # ADR-0216 D6: a REBUILD's apply clears the request with the old generation, so
   # one loss runs one rebuild. Planted, the apply keeps an asked request.
   "inf_canary_ddl_apply_keeps_asked crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the apply clears the request"
+  # ADR-0216 D6: a REBUILD's apply clears the request with the veto. Planted, it keeps
+  # both, and the request stands at the new generation, never walked.
+  "inf_canary_ddl_apply_keeps_asked_with_veto crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the apply clears the request"
+  # ADR-0227 D21 rule 1: a mark's park names the marking cell. Planted, the reading cell.
+  "inf_canary_ddl_cause_names_reader m45-ddl fan-once-cause:"
   # ADR-0216 D6: a degrade of a converged tree asks the node-wide rebuild.
   # Planted, it asks nothing, and the vetoed copy waits for an operator.
   "inf_canary_ddl_degrade_asks_nothing crate-test inf-store test:index_maint_meter a_degrade_of_a_converged_copy_asks_the_rebuild_and_withdraws_its_word a degrade of a converged tree asks the rebuild"
   # ADR-0216 D9: a DROP's validate leg reserves its reclaim slot. Planted, a
   # full queue passes the leg and meets the apply after the catalog's swap.
   "inf_canary_ddl_drop_ignores_full_queue crate-test inf-store lib a_drop_finds_the_reclaim_queue_full_in_its_validate_leg a full queue refuses the validate leg"
+  # ADR-0227 D21 rule 1: a mark names its generation alone. Planted, the board's
+  # `marked_by` answers any mark at the slot, and a copy of another generation parks.
+  "inf_canary_ddl_fan_ignores_generation crate-test inf-server lib a_stop_mark_names_its_generation_alone a mark parks no other generation"
   # ADR-0227 D21 rule 3: a stop mark's park drops an asked rebuild, which would
   # walk into the same stop. Planted, the park keeps it.
   "inf_canary_ddl_fan_keeps_asked crate-test inf-store test:index_maint_meter a_mark_takes_kept_and_every_request_of_the_copy_it_parks the mark drops the asked rebuild"
@@ -1554,6 +1562,10 @@ ordered_rows=(
   # ADR-0227 D21 rule 3: a stop mark's park drops a restart owed. Planted, the
   # park keeps it, and the parked copy would walk again.
   "inf_canary_ddl_fan_keeps_restart crate-test inf-store test:index_maint_meter a_mark_takes_kept_and_every_request_of_the_copy_it_parks the mark drops the restart owed"
+  # ADR-0227 D21 rule 1: each tick reads the board's marks, so a copy a CREATE's apply
+  # installs after its cell read a peer's mark parks at the next read. Planted, a mark is
+  # read once, and the copy walks.
+  "inf_canary_ddl_fan_once m45-ddl fan-once:"
   # ADR-0227 D21 rule 2 (OD-A1-4 (c)): a mark spares a copy whose bit is set.
   # Planted, the reader ignores its bit and parks a served copy.
   "inf_canary_ddl_fan_parks_served crate-test inf-store test:index_maint_meter a_stop_mark_parks_every_copy_of_its_generation_that_never_read_ready a copy that read Ready is spared"
@@ -1563,6 +1575,8 @@ ordered_rows=(
   # ADR-0227 D13 step 3: a loss on a Ready replica asks the node-wide rebuild.
   # Planted, it asks nothing.
   "inf_canary_ddl_loss_asks_nothing crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks Ready: asked"
+  # ADR-0216 D6: a loss vetoes the converged tree it noted. Planted, the tree stays served.
+  "inf_canary_ddl_loss_keeps_serving crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the guard's exit closed the noted index"
   # ADR-0227 D21 rule 1: a stop mark replaces a loss's cause on the copy it
   # parks. Planted, the loss's cause stands.
   "inf_canary_ddl_mark_keeps_loss crate-test inf-store test:index_maint_meter a_mark_replaces_a_loss_alone a loss's park the mark replaces"
@@ -1572,6 +1586,12 @@ ordered_rows=(
   # ADR-0216 D9: a retired tree leaves the reclaim queue a budget at a time.
   # Planted, the queue's step frees nothing and keeps its entry.
   "inf_canary_ddl_reclaim_never_steps crate-test inf-store lib a_retired_tree_is_freed_a_budget_at_a_time a step that keeps its entry frees something"
+  # ADR-0216 D3 step 2: a validate leg changes nothing but its reservation. Planted, it
+  # applies its verb, and a program another cell refuses leaves it declared.
+  "inf_canary_ddl_refused_applies crate-test inf-store lib a_released_create_leaves_the_cell_as_it_was a released validate leg declared nothing"
+  # ADR-0216 D3: a refused program's release fan ends every cell's reservation.
+  # Planted, it leaves the origin's.
+  "inf_canary_ddl_release_skips_cell m45-ddl reservation-ends:"
   # ADR-0227 D21 rule 2: a copy that has read Ready stops alone and marks
   # nothing. Planted, the reporter ignores its bit.
   "inf_canary_ddl_reporter_ignores_bit crate-test inf-store test:index_maint_meter a_copy_that_read_ready_stops_alone_and_marks_nothing a copy that has read Ready marks nothing"
@@ -1588,6 +1608,8 @@ ordered_rows=(
   "inf_canary_ddl_restart_never_starts crate-test inf-store test:index_prospect a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it a walk begun after the loss ended and reopened it"
   # The same at the wire: a first walk's loss through the plane's bracket.
   "inf_canary_ddl_restart_never_starts m45-backfill first-backfill-reopen:"
+  # ADR-0216 D6: the serving gate reads the veto. Planted, a parked tree is served.
+  "inf_canary_ddl_serve_ignores_veto crate-test inf-store test:index_prospect a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it a read is refused"
   # ADR-0227 D21 rules 1-2 (its falsifier 14's control): a copy that stops on its own, its bit
   # clear, marks its generation, and every such copy elsewhere parks. Planted, no mark.
   "inf_canary_ddl_stop_reports_nothing crate-test inf-store test:index_maint_meter a_stop_mark_parks_every_copy_of_its_generation_that_never_read_ready every copy that never read Ready is parked by the mark"
