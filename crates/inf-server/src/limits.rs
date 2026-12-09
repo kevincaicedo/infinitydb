@@ -919,10 +919,8 @@ pub const REPLY_STREAM_LIMITS: inf_store::StreamLimits = inf_store::StreamLimits
 };
 
 const _: () = assert!(REPLY_STREAMS_PER_CELL_MAX <= inf_store::REPLY_STREAM_OWNERS_MAX);
-const _: () = assert!(
-    core::time::Duration::from_millis(REPLY_STREAM_PAUSE_MS).as_nanos()
-        == 10 * inf_runtime::limits::PARK_CEILING_MAX.as_nanos()
-);
+const PAUSE_NS: u128 = core::time::Duration::from_millis(REPLY_STREAM_PAUSE_MS).as_nanos();
+const _: () = assert!(PAUSE_NS == 10 * inf_runtime::limits::PARK_CEILING_MAX.as_nanos());
 
 #[cfg(test)]
 mod tests {

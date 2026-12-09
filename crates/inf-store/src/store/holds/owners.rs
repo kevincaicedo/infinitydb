@@ -21,7 +21,7 @@ use inf_foundation::bounded::{
 };
 use inf_foundation::time::Nanos;
 
-use crate::limits::REPLY_STREAM_OWNERS;
+use crate::limits::reply_stream_owners_cap;
 
 const NANOS_PER_MS: u64 = 1_000_000;
 
@@ -214,7 +214,7 @@ impl StaleOrder {
     /// ceiling, `Alloc` for a refused step; what was built retires by
     /// steps first.
     pub fn new(limits: StreamLimits, census: &Rc<CapCensus>) -> Result<StaleOrder, CapError> {
-        let cap = Cap::derived(&REPLY_STREAM_OWNERS, limits.streams_max)?;
+        let cap = reply_stream_owners_cap(limits.streams_max)?;
         Ok(StaleOrder {
             records: build_owners(cap, census)?,
             head: None,

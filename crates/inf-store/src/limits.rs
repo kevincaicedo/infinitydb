@@ -390,6 +390,14 @@ pub const REPLY_STREAM_OWNERS_MAX: u32 = 1 << 16;
 pub const REPLY_STREAM_OWNERS: Cap =
     Cap::entries::<REPLY_STREAM_OWNERS_MAX>("reply-stream-owners", CapFill::Serving);
 
+/// The owner records' cap for `streams_max`, S, passed at assembly.
+///
+/// # Errors
+/// `CapError::Layout` for an S of zero or past `REPLY_STREAM_OWNERS_MAX`.
+pub(crate) const fn reply_stream_owners_cap(streams_max: u32) -> Result<Cap, CapError> {
+    Cap::derived(&REPLY_STREAM_OWNERS, streams_max)
+}
+
 /// The hold table's listing, the versions a hold names that are still
 /// their key's, by exact key: as many as its entries. Owner and crossing:
 /// as `REPLY_HOLD_ENTRIES`.
