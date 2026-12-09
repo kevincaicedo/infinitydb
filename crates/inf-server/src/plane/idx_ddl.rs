@@ -458,7 +458,7 @@ mod tests {
     use super::*;
 
     /// Every registry error and every writer refusal renders a RESP error
-    /// line of its own table .
+    /// line of its own table.
     #[test]
     fn every_refusal_renders_an_error_line() {
         let errors = [
