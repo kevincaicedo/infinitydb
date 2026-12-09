@@ -822,7 +822,9 @@ impl CellIndexes {
         self.active = true;
     }
 
-    /// Removes one index and its tree (drop completion).
+    /// Removes one index and its tree inline: tests alone (a `DROP`
+    /// detaches into a reclaim slot, ADR-0216 D9).
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn remove(&mut self, id: IndexId) {
         debug_assert!(!self.scratch.open, "no bracket mark stands at a DDL apply");
         self.table.remove(id);

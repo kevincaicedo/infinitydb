@@ -359,7 +359,9 @@ impl AttachTable {
         self.states.recount(OrdinalMove::Install(if kept { Kept::Yes } else { Kept::No }));
     }
 
-    /// `DROP`: the entry goes; no token, mask or strike is keyed by ordinal.
+    /// Tests' inline drop: the entry goes; no token, mask or strike is keyed
+    /// by ordinal.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn remove(&mut self, id: IndexId) {
         let Some(at) = self.find(id) else { return };
         self.entries.remove(at);
