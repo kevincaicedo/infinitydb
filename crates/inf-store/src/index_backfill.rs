@@ -38,9 +38,7 @@ use crate::ns::FIRST_NAMED_NS_ID;
 #[cfg(feature = "doc")]
 use crate::record::TypeTag;
 #[cfg(feature = "doc")]
-#[cfg(feature = "doc")]
-use crate::store::StoreMut;
-use crate::store::{CellStore, record_at};
+use crate::store::{CellStore, StoreMut, record_at};
 #[cfg(feature = "doc")]
 use position::{MemberEnd, SliceEnd, UnitEnd, WalkPosition, walk_unit};
 
