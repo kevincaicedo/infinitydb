@@ -342,6 +342,13 @@ impl ProducerOut {
         ProducerOut { chunks: Vec::new(), answers: Vec::with_capacity(frames) }
     }
 
+    /// The bytes it keeps between rounds, the cell's `wire_buffers_bytes`
+    /// domain: the chunks' scratch, about one chunk once a stream stepped,
+    /// and the answers' room.
+    pub(in crate::plane) fn bytes(&self) -> usize {
+        self.chunks.capacity() + self.answers.capacity() * size_of::<StepAnswer>()
+    }
+
     /// Stages every answer toward its consumer, in the order the steps
     /// were read; whether any was staged.
     pub(in crate::plane) fn send(&mut self, fabric: &mut PlaneFabric) -> bool {

@@ -1608,6 +1608,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         node.pubsub_channels.set(ps.live_owned_channel_count());
         node.pubsub_patterns.set(ps.live_pattern_count());
         node.pubsub_state_bytes.set(ps.state_bytes() as u64);
+        // The cell's wire buffers held across rounds: the producer's chunk
+        // scratch and its answers (L5: every allocation in a counted domain).
+        #[cfg(feature = "doc")]
+        node.wire_buffers_bytes.set(self.producer_out.bytes() as u64);
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:

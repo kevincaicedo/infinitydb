@@ -117,6 +117,14 @@ fn a_remote_json_get_streams_to_a_slow_reader_byte_for_byte() {
     let (in_use, opened, diagnosed) = rig.cells[1].plane.reply_streams_for_sim();
     assert_eq!((in_use, opened, diagnosed), (0, 1, 0), "the stream ended at its last chunk");
     assert_eq!(rig.cells[1].plane.reply_eager_over_chunk(), 0, "no reply over a chunk went whole");
+    // L5: the owner's chunk scratch, kept between rounds, is in a counted
+    // domain once MAINTAIN flushes it.
+    rig.clock.advance(inf_foundation::time::Nanos::from_secs(2));
+    rig.rounds(4);
+    let wire = rig.cells[1].plane.shared.node.wire_buffers_bytes.get();
+    let chunk = inf_fabric::limits::REPLY_CHUNK_BYTES_MAX as u64;
+    assert!(wire >= chunk / 2, "the owner's chunk scratch is in its wire buffers: {wire} B");
+    assert!(wire <= 2 * chunk, "the scratch keeps about one chunk: {wire} B");
 }
 
 /// Runs the node until `fd` of `cell` has written `want` bytes, or wrote
