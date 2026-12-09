@@ -111,9 +111,9 @@ pub use inf_log::{FsyncClass, NsId};
 pub use instance::{InstanceIssuer, InstanceStamp};
 pub use keyspace::{
     ConsumedRecord, DEFAULT_DBS, DISPLACE_REGISTER_CAP, EvictBudget, IdxBacking, IdxCreateReserved,
-    IdxDropReserved, IdxRebuildReserved, Keyspace, KeyspaceSeed, PressureConfig, ReplayError,
-    ReplayOutcome, Replayed, StateDigest, TIERED_VA_LIMIT_DEFAULT, TieredCreateError, TieredUsage,
-    TrimAllowance, drive_record,
+    IdxDropReserved, IdxLog, IdxRebuildReserved, Keyspace, KeyspaceSeed, PressureConfig,
+    ReplayError, ReplayOutcome, Replayed, StateDigest, TIERED_VA_LIMIT_DEFAULT, TieredCreateError,
+    TieredUsage, TrimAllowance, drive_record,
 };
 pub use live_set::{FileLiveSet, LiveSet};
 pub use ns::{

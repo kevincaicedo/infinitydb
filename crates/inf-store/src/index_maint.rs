@@ -161,6 +161,14 @@ pub struct IdxCounters {
     /// unless a test lowered the removal start, since every stored state
     /// fits its holders (I-M).
     pub meter_removal_degraded: u64,
+    /// Walks a loss parked that this cell's tick queued again at their
+    /// generation (ADR-0216 D5).
+    pub cell_restarts: u64,
+    /// Copies a stop mark of their generation parked (ADR-0227 D21 rule 1).
+    pub stop_parked: u64,
+    /// Copies a mark of their generation found with their bit set, and left
+    /// as they were (rule 2).
+    pub stop_spared: u64,
 }
 
 impl IdxCounters {
@@ -197,6 +205,9 @@ impl IdxCounters {
         self.meter_refused += other.meter_refused;
         self.prospect_refused += other.prospect_refused;
         self.meter_removal_degraded += other.meter_removal_degraded;
+        self.cell_restarts += other.cell_restarts;
+        self.stop_parked += other.stop_parked;
+        self.stop_spared += other.stop_spared;
     }
 
     #[cfg(feature = "doc")]

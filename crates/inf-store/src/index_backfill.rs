@@ -104,6 +104,8 @@ pub struct BackfillTickStats {
     /// Picks that found a job to slice: one a slice, since a tick works out
     /// each store's turn once a slice (ADR-0223 D16).
     pub picks: u32,
+    /// Walks a loss parked that the tick queued again (ADR-0216 D5).
+    pub restarts: u32,
 }
 
 /// One build's observable phase (ADR-0216 D19), derived from its attach
@@ -524,12 +526,22 @@ impl Keyspace {
     /// `IndexBoard` is the plane's half (it owns the cell id and the board).
     pub fn idx_backfill_tick(&mut self, now: Nanos, budget: BackfillBudget) -> BackfillTickStats {
         let mut stats = BackfillTickStats::default();
+        // Step (1)'s restarts, before the sync and the pick (ADR-0227 D16
+        // relies on it): a requeued copy is the closed first in its turn.
+        #[cfg(feature = "doc")]
+        for at in 0..self.backfill.len() {
+            let ns = self.backfill[at].ns;
+            if let Some((store, issuer)) = self.existing_store_and_issuer(ns) {
+                stats.restarts += store.idx.restart_owed(issuer);
+            }
+        }
         let declarations = self.idx_backfill_sync();
         #[cfg(feature = "doc")]
         {
             let mut left = TickLeft::new(budget);
             let mut last = None;
             let mut turns = TurnMemo::new(&self.backfill);
+            let staged = self.idx_log.staged;
             // Each slice passes a unit or a group, parks its walk or ends it,
             // or spends a budget: this is what terminates the loop.
             while !left.spent() {
@@ -548,7 +560,7 @@ impl Keyspace {
                 // A walk that ends `Ready` is one whose slice wrapped under its
                 // token; a stopped one is parked (ADR-0223 A1 rule 3).
                 let ended = end == SliceEnd::Wrapped
-                    && store.idx.walk_ends(id, token) == WalkEnd::Converged;
+                    && store.idx.walk_ends(id, token, staged) == WalkEnd::Converged;
                 // The slice moved its own store's turn alone.
                 turns.set(pos, None);
                 stats.docs_scanned += u64::from(out.docs);
@@ -873,7 +885,22 @@ impl Keyspace {
             .iter()
             .filter(|spec| spec.state != IndexState::Dropping)
             .filter(|spec| self.idx_registry().cell_state(spec.id) == Some(IndexState::Ready))
+            .filter(|spec| self.idx_word_reported(spec.ns, spec.id))
             .filter_map(|spec| ranks.slot(spec.id).map(|slot| (slot, spec.generation)))
+    }
+
+    /// The word's filter beyond the cell machine (ADR-0227 D21 rule 5): a
+    /// copy that exists reports only converged, open and synced.
+    fn idx_word_reported(&self, ns: NsId, id: IndexId) -> bool {
+        #[cfg(feature = "doc")]
+        {
+            self.idx_word_stands(ns, id).unwrap_or(true)
+        }
+        #[cfg(not(feature = "doc"))]
+        {
+            let _ = (ns, id);
+            true
+        }
     }
 
     /// Every index catalog-`Ready` on this cell whose `hint` — the

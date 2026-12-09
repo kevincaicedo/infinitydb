@@ -147,6 +147,11 @@ pub(crate) struct AttachedIndex {
     lost_rebuild: bool,
     /// The rebuild the loss asks for; the rebuild's apply clears it.
     rebuild: RebuildRequest,
+    /// The cell's last staged durable seq when its walk ended; its word
+    /// waits for the log's watermark to reach it (ADR-0227 D21 rule 5).
+    walk_end: u64,
+    /// The generation of the last mark found sparing this copy, counted once.
+    spared_at: u64,
     counters: IdxCounters,
 }
 
@@ -162,6 +167,10 @@ impl AttachedIndex {
 
     pub(crate) fn rebuild(&self) -> RebuildRequest {
         self.rebuild
+    }
+
+    pub(crate) fn walk_end(&self) -> u64 {
+        self.walk_end
     }
 
     pub(crate) fn counters(&self) -> &IdxCounters {
@@ -307,6 +316,11 @@ impl AttachTable {
         self.states.state(ord)
     }
 
+    /// The rebuild request of the entry at `ord`.
+    pub(crate) fn request_at(&self, ord: usize) -> RebuildRequest {
+        self.entries[ord].rebuild
+    }
+
     /// The key type of the entry at `ord`.
     pub(crate) fn key_type_at(&self, ord: usize) -> IndexKeyType {
         self.entries[ord].key_type
@@ -354,6 +368,8 @@ impl AttachTable {
             tree: MarkedTree::new(tree, self.entries.len(), marks),
             lost_rebuild: false,
             rebuild: RebuildRequest::None,
+            walk_end: 0,
+            spared_at: 0,
             counters: IdxCounters::default(),
         });
         self.states.recount(OrdinalMove::Install(if kept { Kept::Yes } else { Kept::No }));
@@ -430,6 +446,7 @@ impl AttachTable {
                 if cfg!(inf_canary_restart_raises_generation) {
                     entry.generation += 1;
                 }
+                entry.rebuild = RebuildRequest::None;
                 entry.empty(issuer);
             }
         }
@@ -466,7 +483,7 @@ impl AttachTable {
     /// The walk `token` passed every unit: its index converges and is kept,
     /// the window its loss opened closes, and each index it struck loses its
     /// bit (ADR-0227 D18).
-    pub(crate) fn walk_ends(&mut self, id: IndexId, token: WalkToken) -> WalkEnd {
+    pub(crate) fn walk_ends(&mut self, id: IndexId, token: WalkToken, staged: u64) -> WalkEnd {
         let live =
             self.find(id).filter(|&at| self.states.state(at) == AttachState::Building(token));
         let Some(at) = live else {
@@ -482,6 +499,7 @@ impl AttachTable {
         self.states.set_state(at, AttachState::Converged);
         self.states.set_kept(at, Kept::Yes);
         self.entries[at].lost_rebuild = false;
+        self.entries[at].walk_end = staged;
         self.refresh_lost();
         WalkEnd::Converged
     }
@@ -648,7 +666,29 @@ impl AttachTable {
             self.states.set_kept(at, Kept::No);
         }
         self.states.set_state(at, AttachState::Parked(by));
+        // Every request is dropped: a restart owed or an asked rebuild would
+        // walk into the same stop (ADR-0227 D21 rule 3). The window stays.
+        self.entries[at].rebuild = RebuildRequest::None;
         true
+    }
+
+    /// A mark of `generation` found this copy's bit set: it is spared, counted
+    /// once a generation (ADR-0227 D21 rule 2).
+    pub(crate) fn note_spared(&mut self, id: IndexId, generation: u64) {
+        if let Some(entry) = self.entry_mut(id)
+            && entry.generation == generation
+            && entry.spared_at != generation
+        {
+            entry.spared_at = generation;
+            entry.counters.stop_spared += 1;
+        }
+    }
+
+    /// A mark parked this copy: counted on its entry.
+    pub(crate) fn note_mark_parked(&mut self, id: IndexId) {
+        if let Some(entry) = self.entry_mut(id) {
+            entry.counters.stop_parked += 1;
+        }
     }
 
     /// `FLUSH*`: every tree emptied, every state as it was.
@@ -688,17 +728,48 @@ impl AttachTable {
         }
     }
 
-    /// Each request a loss left owed, settled by the catalog's state.
-    pub(crate) fn settle_requests(&mut self, catalog_ready: impl Fn(IndexId) -> bool) {
-        for entry in &mut self.entries {
-            if entry.rebuild == RebuildRequest::Owed {
-                entry.rebuild = if catalog_ready(entry.id) {
-                    RebuildRequest::Asked
-                } else {
-                    RebuildRequest::None
-                };
+    /// Each request a loss left owed, settled by the replica's state: a
+    /// replica that read `Ready` asks the node-wide rebuild; a walk the loss
+    /// parked is restarted by this cell (ADR-0216 D5); a copy a stop had
+    /// parked or vetoed already waits for a `REBUILD` (ADR-0227 D13 step 3).
+    pub(crate) fn settle_requests(&mut self, replica_ready: impl Fn(IndexId) -> bool) {
+        for at in 0..self.entries.len() {
+            if self.entries[at].rebuild != RebuildRequest::Owed {
+                continue;
             }
+            let loss_parked =
+                self.states.state(at) == AttachState::Parked(ParkedBy::Stop(StopCause::Loss));
+            let entry = &mut self.entries[at];
+            entry.rebuild = if replica_ready(entry.id) {
+                RebuildRequest::Asked
+            } else if loss_parked {
+                RebuildRequest::Restart
+            } else {
+                RebuildRequest::None
+            };
         }
+    }
+
+    /// The tick's restart (ADR-0216 D5; ADR-0227 D21 rule 9): each index
+    /// whose request reads `Restart` is queued at its generation, its tree
+    /// emptied in place, the loss's veto lowered; the window stays until a
+    /// walk begun now ends. Answers the restarts.
+    pub(crate) fn restart_owed(&mut self, issuer: &mut InstanceIssuer) -> u32 {
+        // The plant: the restart never runs, so the parked copy stays closed.
+        if self.lost == 0 || cfg!(inf_canary_ddl_restart_never_starts) {
+            return 0;
+        }
+        let mut restarts = 0;
+        for at in 0..self.entries.len() {
+            if self.entries[at].rebuild != RebuildRequest::Restart {
+                continue;
+            }
+            let id = self.entries[at].id;
+            self.requeue(id, Requeue::Restart, issuer);
+            self.entries[at].counters.cell_restarts += 1;
+            restarts += 1;
+        }
+        restarts
     }
 
     /// Whether the walk `token` still walks its index.

@@ -49,11 +49,14 @@ fn counters_now(entry: &AttachedIndex) -> IdxCounters {
 }
 
 /// Whether a bracket that meets this closed index waits on a walk that
-/// runs by itself: the veto is down only once the rebuild's apply queued
-/// it. Up, the walk is parked, or the rebuild is asked with no program yet
-/// to run it (ADR-0227 D13).
-fn window_refusal(state: AttachState) -> IdxMaintRefusal {
-    if state.is_vetoed() {
+/// runs by itself (ADR-0227 D14's fifth and sixth rows): queued or walking,
+/// or parked by its loss with the cell's restart owed. Stopped otherwise:
+/// parked by a degrade or a mark, or its rebuild asked, which no cell's
+/// own program runs yet (the round's deviation, owner M4.5-S10).
+fn window_refusal(state: AttachState, request: RebuildRequest) -> IdxMaintRefusal {
+    // The plant: a restart owed answers as a stopped walk.
+    let restart = request == RebuildRequest::Restart && !cfg!(inf_canary_ddl_restart_answers_limit);
+    if state.is_vetoed() && !restart {
         IdxMaintRefusal::RebuildWindowStopped
     } else {
         IdxMaintRefusal::RebuildWindowWalking
@@ -886,8 +889,8 @@ impl CellIndexes {
     }
 
     /// The walk `token` of `id` ended: converged (ADR-0216 D7).
-    pub(crate) fn walk_ends(&mut self, id: IndexId, token: WalkToken) -> WalkEnd {
-        self.table.walk_ends(id, token)
+    pub(crate) fn walk_ends(&mut self, id: IndexId, token: WalkToken, staged: u64) -> WalkEnd {
+        self.table.walk_ends(id, token, staged)
     }
 
     /// Whether the walk `token` still walks its index here.
@@ -940,15 +943,33 @@ impl CellIndexes {
         self.table.entry(id).map(|e| e.rebuild())
     }
 
-    /// Settles each request a loss left owed, by the catalog's state at
-    /// that loss (ADR-0227 D13): an index `Ready` there asks for
-    /// the node-wide rebuild; any other asks nothing, since a walk in
-    /// flight parks at the loss, and `rebuild` takes only `Ready`.
-    pub(crate) fn settle_rebuild_requests(&mut self, catalog_ready: impl Fn(IndexId) -> bool) {
+    /// Settles each request a loss left owed, by the replica's state at that
+    /// loss (ADR-0227 D13 step 3): a replica `Ready` asks for the node-wide
+    /// rebuild; a walk the loss parked is the cell's to restart.
+    pub(crate) fn settle_rebuild_requests(&mut self, replica_ready: impl Fn(IndexId) -> bool) {
         if self.table.lost() == 0 {
             return;
         }
-        self.table.settle_requests(catalog_ready);
+        self.table.settle_requests(replica_ready);
+    }
+
+    /// A mark's read of this store's copy (ADR-0227 D21 rules 1, 2).
+    pub(crate) fn note_spared(&mut self, id: IndexId, generation: u64) {
+        self.table.note_spared(id, generation);
+    }
+
+    pub(crate) fn note_mark_parked(&mut self, id: IndexId) {
+        self.table.note_mark_parked(id);
+    }
+
+    /// `id`'s attach entry, for what reads no program or tree.
+    pub(crate) fn attached(&self, id: IndexId) -> Option<&AttachedIndex> {
+        self.table.entry(id)
+    }
+
+    /// The tick's restarts (ADR-0216 D5): answers how many it queued.
+    pub(crate) fn restart_owed(&mut self, issuer: &mut InstanceIssuer) -> u32 {
+        self.table.restart_owed(issuer)
     }
 
     /// Arms or disarms replay-time maintenance (ADR-0227 D7).
@@ -1130,7 +1151,8 @@ impl CellIndexes {
                 continue;
             }
             if refusal != Some(IdxMaintRefusal::RebuildWindowStopped) {
-                refusal = Some(window_refusal(self.table.state_at(ord)));
+                let request = self.table.request_at(ord);
+                refusal = Some(window_refusal(self.table.state_at(ord), request));
             }
         }
         match refusal {

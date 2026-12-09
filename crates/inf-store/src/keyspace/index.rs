@@ -388,8 +388,9 @@ impl Keyspace {
 
     /// The guard's exit for `ns`'s span: a bracket whose commit did not run
     /// is lost here, before any other command runs on the cell. Each index it
-    /// closed asks for the node-wide rebuild if the catalog reads `Ready`
-    /// (ADR-0139 A1.1 step 3), the catalog being the keyspace's to read.
+    /// closed asks for the node-wide rebuild if its replica reads `Ready`, and
+    /// a walk it parked owes this cell's restart (ADR-0227 D13 step 3; ADR-0216
+    /// D5), the registry being the keyspace's to read.
     #[cfg(feature = "doc")]
     pub fn idx_bracket_exit(&mut self, ns: NsId) {
         let Keyspace { dbs, named_stores, indexes, .. } = self;
@@ -400,7 +401,7 @@ impl Keyspace {
         };
         let Some(store) = store else { return };
         store.idx_bracket_exit();
-        let ready = |id| indexes.get_by_id(id).is_some_and(|spec| spec.state == IndexState::Ready);
+        let ready = |id| indexes.cell_state(id) == Some(IndexState::Ready);
         store.idx.settle_rebuild_requests(ready);
     }
 
@@ -430,6 +431,111 @@ impl Keyspace {
     ) -> bool {
         self.existing_store_and_issuer(ns)
             .is_some_and(|(store, issuer)| store.idx.park_by_mark((id, generation), marker, issuer))
+    }
+
+    /// The plane's read of the cell's log for this MAINTAIN tick (ADR-0227
+    /// D21 rule 5): a walk that ends in it ends at `log.staged`, and a word
+    /// is reported once `log.durable` reaches its walk's end.
+    #[cfg(feature = "doc")]
+    pub fn idx_note_log(&mut self, log: crate::IdxLog) {
+        self.idx_log = log;
+    }
+
+    /// Step (1) of the tick (ADR-0227 D21 rules 1, 2): each copy whose
+    /// generation a stop mark names is parked by the lowest marking cell,
+    /// its bit clear; a copy whose bit is set is spared. `marker(slot,
+    /// generation)` reads the board. A copy parked already keeps its cause,
+    /// but a loss's, and a boot's loaded tree waits for its commit.
+    #[cfg(feature = "doc")]
+    pub fn idx_marks_read(
+        &mut self,
+        ranks: &crate::IdxSlotRanks,
+        marker: impl Fn(usize, u64) -> Option<inf_foundation::CellId>,
+    ) {
+        use crate::index_maint::{AttachState, ParkedBy, StopCause};
+        let mut named = [(NsId(0), IndexId(0), 0u64, false, inf_foundation::CellId(0)); 64];
+        let mut count = 0;
+        for spec in self.indexes.iter() {
+            let Some(slot) = ranks.slot(spec.id) else { continue };
+            let Some(by) = marker(slot, spec.generation) else { continue };
+            let served = self.indexes.served(spec.id).unwrap_or(false);
+            if let Some(row) = named.get_mut(count) {
+                *row = (spec.ns, spec.id, spec.generation, served, by);
+                count += 1;
+            }
+        }
+        for &(ns, id, generation, served, by) in &named[..count] {
+            let Some((store, issuer)) = self.existing_store_and_issuer(ns) else { continue };
+            if served {
+                store.idx.note_spared(id, generation);
+                continue;
+            }
+            let parked = match store.idx.state(id) {
+                None | Some(AttachState::Loaded | AttachState::Parked(ParkedBy::Mark(_))) => true,
+                Some(AttachState::Parked(ParkedBy::Stop(cause))) => cause != StopCause::Loss,
+                Some(_) => false,
+            };
+            if !parked && store.idx.park_by_mark((id, generation), by, issuer) {
+                store.idx.note_mark_parked(id);
+            }
+        }
+    }
+
+    /// Step (4)'s marks (ADR-0227 D21 rule 1): `(slot, generation)` for each
+    /// copy parked by its own measure or shortage whose bit is clear. A loss's,
+    /// an `Over`'s, a sweep's park and a mark's own park mark nothing.
+    #[cfg(feature = "doc")]
+    pub fn idx_stop_reports<'a>(
+        &'a self,
+        ranks: &'a crate::IdxSlotRanks,
+    ) -> impl Iterator<Item = (usize, u64)> + 'a {
+        use crate::index_maint::{AttachState, ParkedBy, StopCause};
+        self.indexes.iter().filter_map(move |spec| {
+            // The plant: a stop reports no mark.
+            if cfg!(inf_canary_ddl_stop_reports_nothing)
+                || self.indexes.served(spec.id).unwrap_or(true)
+            {
+                return None;
+            }
+            let own = matches!(
+                self.idx_phase(spec.ns, spec.id),
+                Some(AttachState::Parked(ParkedBy::Stop(
+                    StopCause::OwnMeasure | StopCause::Shortage
+                )))
+            );
+            own.then(|| ranks.slot(spec.id).map(|slot| (slot, spec.generation))).flatten()
+        })
+    }
+
+    /// Whether `(ns, id)`'s copy here may report its word (ADR-0216 D7 as
+    /// ADR-0227 D21 rule 5 reads it): converged, not vetoed, its window open,
+    /// and the log durable through its walk's end. `None` where the store is
+    /// not materialized: no copy, no tree, nothing to wait for.
+    #[cfg(feature = "doc")]
+    pub(crate) fn idx_word_stands(&self, ns: NsId, id: IndexId) -> Option<bool> {
+        use crate::index_maint::AttachState;
+        let store = self.existing_store(ns)?;
+        let entry = store.idx.attached(id)?;
+        let converged = store.idx.state(id) == Some(AttachState::Converged);
+        // The plant: the word is reported before the log's sync.
+        let synced =
+            cfg!(inf_canary_ddl_word_before_sync) || entry.walk_end() <= self.idx_log.durable;
+        Some(converged && !entry.lost_rebuild() && synced)
+    }
+
+    /// Converged copies whose word waits for the log (`idx_words_waiting_log`).
+    #[cfg(feature = "doc")]
+    pub fn idx_words_waiting_log(&self) -> u64 {
+        use crate::index_maint::AttachState;
+        let waiting = |spec: &crate::IndexSpec| {
+            self.existing_store(spec.ns).and_then(|store| store.idx.attached(spec.id)).is_some_and(
+                |entry| {
+                    self.idx_phase(spec.ns, spec.id) == Some(AttachState::Converged)
+                        && entry.walk_end() > self.idx_log.durable
+                },
+            )
+        };
+        self.indexes.iter().filter(|spec| waiting(spec)).count() as u64
     }
 
     /// The cell's restart of a loss (ADR-0216 D5; ADR-0223 A2 rule 9): the

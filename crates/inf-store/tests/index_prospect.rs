@@ -356,13 +356,17 @@ fn a_begin_over_a_mark_no_exit_cleared_loses_that_bracket_first() {
     assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
 }
 
-/// A loss while the index's first walk is half done: the loss's
-/// veto parks the walk at its next tick, so the walk reports nothing; the
-/// index stays closed, asks for no rebuild (it is not `Ready`), refuses a
-/// read, and a write that meets it answers the stopped window. The red: a
-/// walk the loss found keeps walking, and its end reopens the index.
+/// A loss while the index's first walk is half done (DRR M4.5-S10-ddl §6's
+/// first-backfill row; ADR-0216 D5): the guard's exit parks the walk, which
+/// reports nothing, and owes this cell's restart, its replica not `Ready`.
+/// Until the next tick a write that meets the index answers the walking
+/// window (`CapacityBusy`), the store unchanged; the tick queues it at its
+/// generation, a walk begun after the loss converges and reopens it, its tree
+/// the model, and the write is admitted. Planted, the restart never runs and
+/// the index stays closed (`inf_canary_ddl_restart_never_starts`), or a
+/// restart owed answers the stopped window (`..._restart_answers_limit`).
 #[test]
-fn a_loss_during_a_first_walk_parks_it_and_the_index_stays_closed() {
+fn a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it() {
     let mut ks = Keyspace::new(StoreConfig::default());
     for n in 0..400i64 {
         set_doc(&mut ks, DB0, format!("d{n}").as_bytes(), &format!(r#"{{"v":{n}}}"#));
@@ -377,15 +381,26 @@ fn a_loss_during_a_first_walk_parks_it_and_the_index_stays_closed() {
     set_doc(&mut ks, DB0, b"d3", r#"{"v":1000}"#);
     std::mem::forget(bracket);
     ks.idx_bracket_exit(DB0);
-    assert_eq!(ks.idx_rebuild_request(DB0, IDX_V), Some(RebuildRequest::None), "not Ready");
-    walk(&mut ks, slice);
     let phases: Vec<BackfillPhase> = ks.idx_backfill_progress().iter().map(|p| p.phase).collect();
     assert_eq!(phases, [BackfillPhase::Parked], "the veto parked the walk the loss found");
-    assert_eq!(ks.idx_registry().cell_state(IDX_V), Some(IndexState::Backfilling), "no report");
+    let owed = ks.idx_rebuild_request(DB0, IDX_V);
+    assert_eq!(owed, Some(RebuildRequest::Restart), "a walk the loss parked owes the restart");
     assert_eq!(ks.idx_degraded(DB0, IDX_V), Some(true), "a read is refused");
     assert_eq!(closed(&ks, IDX_V), 1);
-    let refused = attempt(&mut ks, DB0, b"d5", None, r#"{"v":5}"#);
-    assert_eq!(refused, Err(IdxMaintRefusal::RebuildWindowStopped), "the walk is parked");
+    let busy = attempt(&mut ks, DB0, b"d5", None, r#"{"v":5}"#);
+    assert_eq!(busy, Err(IdxMaintRefusal::RebuildWindowWalking), "its restart will walk");
+    assert_eq!(ks.idx_registry().cell_state(IDX_V), Some(IndexState::Backfilling), "no report");
+    walk(&mut ks, slice);
+    assert_eq!(closed(&ks, IDX_V), 0, "a walk begun after the loss ended and reopened it");
+    let restarts = ks.idx_counters_total().cell_restarts;
+    assert_eq!(restarts, 1, "the tick restarted the cell's walk once");
+    assert_eq!(ks.idx_registry().cell_state(IDX_V), Some(IndexState::Ready), "it converged");
+    let mut rows: Vec<(Vec<u8>, i64)> =
+        (0..400i64).map(|n| (format!("d{n}").into_bytes(), n)).collect();
+    rows[3].1 = 1000;
+    let rows: Vec<(&[u8], i64)> = rows.iter().map(|(k, v)| (k.as_slice(), *v)).collect();
+    assert_eq!(tree(&ks, DB0, IDX_V), expected(&rows), "the restarted walk left the model");
+    assert_eq!(attempt(&mut ks, DB0, b"d5", None, r#"{"v":5}"#), Ok(()), "the write is admitted");
     assert_eq!(ks.idx_counters_total().degraded_trips, 0, "no live command degraded an index");
 }
 

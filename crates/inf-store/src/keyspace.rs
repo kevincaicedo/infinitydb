@@ -187,6 +187,15 @@ fn trim_budget(max_evictions: u32, spent: &EvictStats) -> u32 {
 }
 
 /// One cell's keyspace: default dbs + named-namespace registry + pressure.
+/// The cell's durable log at a MAINTAIN tick, as the plane passes it in.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdxLog {
+    /// The last durable seq staged on the cell.
+    pub staged: u64,
+    /// Every seq at or below it is durable.
+    pub durable: u64,
+}
+
 pub struct Keyspace {
     dbs: [Option<Box<CellStore>>; DEFAULT_DBS],
     cfg: StoreConfig,
@@ -250,6 +259,11 @@ pub struct Keyspace {
     /// (ADR-0139 D1). Consulted at DDL/MAINTAIN rate only — the mutation
     /// path reads a cached flag (S04).
     indexes: IndexRegistry,
+    /// The cell's log as the plane read it for this MAINTAIN tick: the last
+    /// staged durable seq and the watermark (ADR-0227 D21 rule 5). 0 and 0
+    /// on a cell that has staged nothing, so its words wait for nothing.
+    #[cfg(feature = "doc")]
+    pub(crate) idx_log: IdxLog,
     /// Per-cell backfill jobs (M4.5-S05, ADR-0216 D16): volatile by design —
     /// nothing here is durable or recovery-load-bearing; boot re-derives
     /// jobs from the seeded registry (D15: crash ⇒ restart the walk).
@@ -405,6 +419,8 @@ impl Keyspace {
             pending_displace: Vec::new(),
             displace_scratch: Vec::with_capacity(DISPLACE_REGISTER_CAP),
             indexes: IndexRegistry::default(),
+            #[cfg(feature = "doc")]
+            idx_log: IdxLog::default(),
             backfill: Vec::new(),
             backfill_docs_total: 0,
             backfill_inserted_total: 0,
@@ -628,7 +644,7 @@ impl Keyspace {
 
     /// [`store_and_issuer`](Self::store_and_issuer) **iff already
     /// materialized**.
-    fn existing_store_and_issuer(
+    pub(crate) fn existing_store_and_issuer(
         &mut self,
         ns: NsId,
     ) -> Option<(&mut CellStore, &mut InstanceIssuer)> {

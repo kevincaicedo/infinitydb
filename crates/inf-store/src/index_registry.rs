@@ -516,6 +516,10 @@ struct RegEntry {
     /// a was-ready index that ends rebuilt was serving before the crash
     /// and now is not — that downgrade is named loudly in the boot log.
     was_ready: bool,
+    /// "`Ready` at no generation" cleared (ADR-0227 D17, D21 rule 2): set by
+    /// this cell's flip and a boot's `was_ready`, left by a `REBUILD`, gone
+    /// with the entry. Volatile: a boot reads `was_ready` alone.
+    served: bool,
     /// This boot's rebuild-vs-load decision (M4.5-S06, ADR-0078 D6).
     /// `None` until recovery decides (and forever on a fresh cell).
     sidecar_boot: Option<SidecarBootDecision>,
@@ -553,7 +557,8 @@ impl IndexRegistry {
         debug_assert!(spec.id.0 >= FIRST_INDEX_ID, "id 0 is reserved");
         debug_assert!(spec.generation >= FIRST_INDEX_GENERATION, "generation 0 is reserved");
         let cell_state = spec.state;
-        self.entries.push(RegEntry { spec, cell_state, was_ready, sidecar_boot: None });
+        let served = was_ready;
+        self.entries.push(RegEntry { spec, cell_state, was_ready, served, sidecar_boot: None });
         self.recompute_flags();
         self.epoch += 1;
         Ok(())
@@ -627,6 +632,8 @@ impl IndexRegistry {
             return Err(IndexError::InvalidTransition { from, to });
         }
         entry.spec.state = to;
+        // The flip sets the bit; nothing but the entry's end clears it.
+        entry.served |= to == IndexState::Ready;
         self.epoch += 1;
         Ok(())
     }
@@ -704,6 +711,12 @@ impl IndexRegistry {
     /// This cell's machine state for `id`.
     pub fn cell_state(&self, id: IndexId) -> Option<IndexState> {
         self.entries.iter().find(|e| e.spec.id == id).map(|e| e.cell_state)
+    }
+
+    /// Whether this copy has read `Ready` since the boot, or the boot seeded
+    /// it so (ADR-0227 D21 rule 2): a set bit neither marks nor is parked.
+    pub fn served(&self, id: IndexId) -> Option<bool> {
+        self.entries.iter().find(|e| e.spec.id == id).map(|e| e.served)
     }
 
     /// The ADR-0216 D8 sidecar-eligibility hint (S06 reads it at boot).
