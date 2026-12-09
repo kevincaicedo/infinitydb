@@ -306,7 +306,8 @@ impl AttachTable {
         // The plant: a kept builder is measured after the other kept.
         let kept_leads = plan.building_kept && !cfg!(inf_canary_kept_walker_last);
         // The plant: a kept index of a lower ordinal before a holder.
-        let kept_first = plan.ordinal
+        let kept_first = cfg!(inf_canary_move_count_ordinal)
+            && plan.ordinal
             && plan.kept.mask().trailing_zeros() < plan.holders.mask().trailing_zeros();
         let holder = if building_first || kept_first { None } else { plan.holders.next() };
         let (ord, role) = if let Some(ord) = holder {
