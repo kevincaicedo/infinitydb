@@ -2025,7 +2025,13 @@ fn a_skipped_kept_index_spends_nothing_and_keeps_its_bit() {
     let (mut ks, passed) = behind_a_build(&paths, &doc, &[2, 3]);
     let capped = MaintLimits { entries_max: 1_024, ..MaintLimits::SHIPPED };
     assert!(400 + 300 + 400 > capped.entries_max, "VACUOUS: the served indexes' entries");
+    assert!(400 + 300 < capped.entries_max, "VACUOUS: the skipped index yields a part");
     assert!(400 + 300 + 200 <= capped.entries_max, "VACUOUS: the build's entries beside one");
+    // Step 1 measures the old states under the holder and the build, `s`'s
+    // and the target's (one row each); the stage holds `s`'s rows at the
+    // target. Neither may stop the build: only the skip is judged.
+    assert!(400 + 200 + 2 <= capped.entries_max, "VACUOUS: step 1's sums under the cap");
+    assert!(400 + 200 <= capped.entries_max, "VACUOUS: the stage's bound under the cap");
     assert!(4 * parse(&doc).len() > capped.entries_max, "VACUOUS: n × b past T");
     ks.db_mut(0).maint_limits_for_test(capped);
     let moved = renamed(&mut ks, (b"s", passed), NOW);
