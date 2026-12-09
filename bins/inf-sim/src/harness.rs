@@ -686,7 +686,7 @@ fn is_scatter_class(id: CommandId) -> bool {
     )
 }
 
-/// The node's key hasher for a scenario (ADR-0094 D2, injected — L7):
+/// The node's key hasher for a scenario (ADR-0232 D2, injected — L7):
 /// every cell of the simulated node, and every model keyspace that
 /// replays the node's checkpoints, derives the same secret from the
 /// scenario seed, so placement is reproducible and never a constant.

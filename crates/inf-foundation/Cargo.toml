@@ -13,7 +13,7 @@ publish.workspace = true
 # the capped slab's test hook `place_generation_last`, which another
 # crate's tests (the simulator's, through `dst`) call.
 fault-points = []
-# ADR-0094 D3: the S37 collision oracle as a hasher mode — a 48-byte key
+# ADR-0232 D3: the S37 collision oracle as a hasher mode — a 48-byte key
 # under the `{shadow-collide}` hashtag hashes its first 32 bytes only, so
 # the store suite and the simulators can build two real keys with one
 # hash through the real paths. OFF in every shipping build (SipHash-1-3

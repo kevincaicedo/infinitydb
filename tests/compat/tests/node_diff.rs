@@ -369,7 +369,7 @@ fn node_fanout_and_tier_match_redis_under_namespace() {
     for (argv, expected) in [
         (&["FLUSHDB"][..], &b"-ERR FLUSHDB on a named namespace is not supported\r\n"[..]),
         (
-            // 16 distinct keys: the key hash is secret-seeded (ADR-0094),
+            // 16 distinct keys: the key hash is secret-seeded (ADR-0232),
             // so no fixed pair provably spans cells — but P(16 keys all
             // on one of 4 cells) ≈ 4⁻¹⁵ per boot, negligible.
             &[

@@ -159,7 +159,7 @@ fn key_of(i: u64) -> Vec<u8> {
 }
 
 /// The same universe as forced 64-bit aliases (`collision-oracle`,
-/// ADR-0094 D3): groups of four keys share one `PkRef`, and `random_doc`
+/// ADR-0232 D3): groups of four keys share one `PkRef`, and `random_doc`
 /// draws from few values, so most groups share tree entries.
 fn alias_key_of(i: u64) -> Vec<u8> {
     let (group, member) = (i / 4, i % 4);
@@ -1410,7 +1410,7 @@ fn a_tail_pre_image_past_the_ceiling_sweeps_the_loaded_trees() {
     assert!(rows.iter().all(|row| row.decision == degraded), "each rebuilt: {rows:?}");
 }
 
-/// Twelve keys of one forced 64-bit alias (`collision-oracle`, ADR-0094 D3):
+/// Twelve keys of one forced 64-bit alias (`collision-oracle`, ADR-0232 D3):
 /// one group, past the eight members an enumeration confirms.
 fn family_key_of(i: u64) -> Vec<u8> {
     let group: u64 = 0x5107;

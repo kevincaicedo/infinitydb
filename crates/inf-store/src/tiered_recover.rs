@@ -297,7 +297,7 @@ impl<F: SegmentFs> NsTierMap<F> {
     /// `life_origin` is overridden with the manifested watermark at the
     /// build; `boot_ckpt_id` is the manifested checkpoint's id (the
     /// recovered files' initial unref stamp — M4-S15, ADR-0059 D3).
-    // the recovery entry's seven inputs, the key hasher (ADR-0094) and the
+    // the recovery entry's seven inputs, the key hasher (ADR-0232) and the
     // cell's cap census, which the recovered pipeline's holders register on
     #[allow(clippy::too_many_arguments)]
     #[must_use]
@@ -650,7 +650,7 @@ fn file_at(tier: &TierNsManifest, at: usize) -> io::Result<&TierFileRange> {
 ///
 /// # Errors
 /// As [`NsTierMap::step`] and [`NsTierMap::build`].
-// the recovery entry's seven inputs, the key hasher (ADR-0094), the cell's
+// the recovery entry's seven inputs, the key hasher (ADR-0232), the cell's
 // cap census, which the recovered pipeline's holders register on, and the
 // cell's issuer, for the recovered table's stamp (ADR-0213 D1)
 #[allow(clippy::too_many_arguments)]

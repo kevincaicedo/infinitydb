@@ -1144,7 +1144,7 @@ fn a_rebuild_stepped_a_few_groups_a_call_ends_where_the_whole_rebuild_does() {
 
 /// Keys whose home group under the default hasher is `home` at `mask`
 /// (brute force — the keyed hash gives no shortcut, which is the point
-/// of ADR-0094; a test may spend the trials).
+/// of ADR-0232; a test may spend the trials).
 fn keys_in_home_group(mask: usize, home: usize, count: usize, salt: &str) -> Vec<Vec<u8>> {
     let mut out = Vec::with_capacity(count);
     let mut i = 0u64;

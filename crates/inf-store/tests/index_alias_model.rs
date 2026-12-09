@@ -3,7 +3,7 @@
 //!
 //! A `BTreeMap<pk, record>` shadow over a **collision-dense** key
 //! universe — every key belongs to a real alias group (`collision-oracle`,
-//! ADR-0094 D3) and values come from a four-value pool, so shared entries
+//! ADR-0232 D3) and values come from a four-value pool, so shared entries
 //! are the norm, not the corner. After every op, and after a forced
 //! expiry drain (so "physically present" and "live" coincide), the
 //! expected tree is `{(enc(v), hash(pk))}` over the shadow and is

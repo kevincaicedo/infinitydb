@@ -1562,6 +1562,20 @@ count the arrivals that found it full.
   `CellLoop::release` consumes the loop and gives the hold back once no file
   write or sync is in its ring.
 
+  > **Accepted 2026-12-09, implementation open — ADR-0232:** when the root
+  > takes the MANIFEST's place (ADR-0225), a root states the identity of the
+  > key-hash secret in every `own`, one identity for the root's life, and
+  > its snapshot's head keeps it. The key-hash scan then reads each root's
+  > head, one read of one block a root, and refuses, before any cell starts,
+  > a secret whose identity a head does not state and a `ROOT` whose head it
+  > cannot read; a torn birth alone is left to the open. A cell's open
+  > compares every `own` it folds with the node's secret before its first
+  > write. A replaced secret is refused whether or not the root names an
+  > image. A boot that reads the secret into a directory with no shard syncs
+  > the data directory before a shard is made. Until then the scan reads
+  > each `MANIFEST`'s `key_hash_id` and a cell compares it before its
+  > checkpoint loads (ADR-0232 D6). Not built.
+
 - **`-LOADING` gate (wire layer):** `CmdFlags::LOADING` in the command
   registry — membership pinned to *observed* Redis 8.0.5 behavior
   (captured 2026-07-03; notably **PING is gated** there). While `RecoveryBoard::all_ready()`
@@ -1648,7 +1662,7 @@ count the arrivals that found it full.
   > 2026-12-31, or the first public tag if that comes earlier), after which
   > it is a documented format boundary. Not built.
 
-  Payload: magic `INFMAN1\0`, `epoch: u32 = 3` (ADR-0094 D6, the one the writer emits),
+  Payload: magic `INFMAN1\0`, `epoch: u32 = 3` (ADR-0232 D6, the one the writer emits),
   `ckpt_id: u64`, packed `begin: u64`, `key_hash_id: u64`, count + u32
   segment ids (strictly ascending; `segments[0] == begin.segment` = the
   truncation floor), the tier sections (ADR-0057 D5). Canonical decode: trailing

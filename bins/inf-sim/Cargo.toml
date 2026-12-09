@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [features]
 # ADR-0107 (review of 2026-08-30, F-L16-01 / P4): the DST's fault registry
-# and the ADR-0094 D3 collision oracle are requested through THIS feature
+# and the ADR-0232 D3 collision oracle are requested through THIS feature
 # and never on the normal edge below. Cargo unifies normal-edge features
 # across every package in one invocation, so the old
 # `inf-foundation = { features = [...] }` line made `cargo build

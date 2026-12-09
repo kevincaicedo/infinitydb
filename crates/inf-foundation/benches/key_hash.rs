@@ -2,7 +2,7 @@
     clippy::disallowed_methods,
     reason = "bench target: the wall clock is the instrument, not cell code"
 )]
-//! ADR-0094 D4 — the key hash's per-key cost, both functions in one run:
+//! ADR-0232 D4 — the key hash's per-key cost, both functions in one run:
 //! `hash64` (the M0 digest fold the index used to place keys with) and
 //! `KeyHasher::hash` (SipHash-1-3 under a secret, the key hash now), at
 //! the key lengths the compat corpus and the gate rows use. Same box,
@@ -39,7 +39,7 @@ fn leg(name: &str, len: usize, f: impl Fn(&[u8]) -> u64) -> f64 {
 
 fn main() {
     let hasher = KeyHasher::from_seed(0xC0FFEE);
-    println!("key_hash A/B (ADR-0094 D4): {ITERS} iterations per leg, legs interleaved");
+    println!("key_hash A/B (ADR-0232 D4): {ITERS} iterations per leg, legs interleaved");
     for &len in &LENGTHS {
         // Interleaved: A, B, A, B — the median of two per arm is what
         // the ledger quotes; the raw lines are the artifact.

@@ -43,7 +43,7 @@ mod scan;
 /// Configuration for [`CellStore::new`].
 #[derive(Copy, Clone, Debug)]
 pub struct StoreConfig {
-    /// The key hash's secret (ADR-0094): injected — a data directory's
+    /// The key hash's secret (ADR-0232): injected — a data directory's
     /// `key-hash.toml`, a simulator's seed, a test's fixed default — and
     /// the same value on every store of one node. Never a constant.
     pub hasher: KeyHasher,
@@ -626,7 +626,7 @@ pub struct CellStore {
 }
 
 impl CellStore {
-    /// The key hash under this store's secret (ADR-0094) — also what the
+    /// The key hash under this store's secret (ADR-0232) — also what the
     /// batch pipeline computes up front, from the same [`KeyHasher`] the
     /// plane carries. An instance method: a hash is meaningful only to
     /// the store whose hasher computed it.

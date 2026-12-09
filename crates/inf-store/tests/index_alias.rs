@@ -7,7 +7,7 @@
 //!
 //! Every collision here is **real**: distinct 48-byte keys under the
 //! `{shadow-collide}` hashtag hash their first 32 bytes only
-//! (`collision-oracle`, ADR-0094 D3), so they share one `PkRef` and —
+//! (`collision-oracle`, ADR-0232 D3), so they share one `PkRef` and —
 //! when their indexed values are equal — one tree entry.
 //!
 //! The oracle is a hand-kept model `pk → value`: the expected tree is
