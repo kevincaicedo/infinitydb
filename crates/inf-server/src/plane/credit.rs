@@ -1230,7 +1230,9 @@ impl PlaneFabric {
 
     /// A producer's answer to a step toward its consumer `to`: infallible,
     /// on the ring headroom the relation reserves for the peer's progress
-    /// requests (ADR-0229 D3).
+    /// requests (ADR-0229 D3). Only a document's stream answers one, so a
+    /// slim build has no caller.
+    #[cfg(feature = "doc")]
     pub(super) fn stream_result(
         &mut self,
         to: CellId,
