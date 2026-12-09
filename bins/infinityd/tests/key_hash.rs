@@ -6,7 +6,7 @@
     clippy::disallowed_methods,
     reason = "test target: harness deadlines and stamps, not cell code"
 )]
-//! ADR-0094 at the binary level — the key-hash secret's lifecycle on a
+//! ADR-0232 at the binary level — the key-hash secret's lifecycle on a
 //! data directory:
 //!
 //! - D2: the first boot creates `key-hash.toml`, the second reads the
@@ -228,7 +228,7 @@ fn the_first_boot_creates_the_secret_and_later_boots_read_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A directory that holds data without the secret predates ADR-0094:
+/// A directory that holds data without the secret (ADR-0232 D2) is
 /// refused with the typed message, exit 1, and no file written over it.
 #[test]
 fn a_directory_that_predates_the_secret_is_refused() {
@@ -274,7 +274,7 @@ fn write_private(path: &Path, text: &str) {
     file.write_all(text.as_bytes()).expect("write");
 }
 
-/// ADR-0094 D6: a valid `key-hash.toml` holding another secret, placed
+/// ADR-0232 D6: a valid `key-hash.toml` holding another secret, placed
 /// after a tiered checkpoint, is refused before any cell starts — the
 /// typed message names both identities, the MANIFEST is left untouched,
 /// and restoring the original secret boots and serves the key.
@@ -333,7 +333,7 @@ fn a_replaced_secret_is_refused_before_any_cell_starts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// ADR-0094 D7: two simultaneous first boots on one directory — exactly
+/// ADR-0232 D7: two simultaneous first boots on one directory — exactly
 /// one owns it and serves; the other exits 1 naming the lock. Which one
 /// wins is the kernel's choice, so the row asserts the pair.
 #[test]
@@ -369,7 +369,7 @@ fn two_simultaneous_first_boots_yield_exactly_one_owner() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// ADR-0094 D9: the first boot's file is `0600`; a lax mode is refused
+/// ADR-0232 D9: the first boot's file is `0600`; a lax mode is refused
 /// naming the `chmod`; private again, it boots.
 #[test]
 fn the_secret_is_private_and_a_lax_mode_is_refused() {

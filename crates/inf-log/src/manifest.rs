@@ -27,12 +27,12 @@
 //!   physical files — a sealed file's physical extent may exceed its
 //!   manifested range in the disclosed capacity-seal edge; recovery
 //!   truncates only unsealed files (seal is terminal, ADR-0056 D5).
-//! - **Epoch 3 (ADR-0094 D6):** the manifest names the **key-hash
+//! - **Epoch 3 (ADR-0232 D6):** the manifest names the **key-hash
 //!   identity** of the secret that placed its checkpoint's refs, so a
 //!   boot holding another secret refuses before applying any of them.
 //!   Epoch 3 is the only epoch the writer emits (a tierless cell writes
 //!   `tier_ns_count = 0`); epochs 1 and 2 cannot name their secret and
-//!   decode to the typed `PredatesKeyHashBinding` — no migration (ADR-0094
+//!   decode to the typed `PredatesKeyHashBinding` — no migration (ADR-0232
 //!   D2), never a guess.
 //!
 //! ```text
@@ -40,7 +40,7 @@
 //!            epoch:   u32 LE  — format epoch (3; 1 and 2 are refused, typed)
 //!            ckpt_id: u64 LE  — the named checkpoint (`ckpt-{id}.ick`)
 //!            begin:   u64 LE  — packed begin-LSN (Lsn::to_u64)
-//!            key_hash_id: u64 LE — the placing secret's identity (ADR-0094 D6)
+//!            key_hash_id: u64 LE — the placing secret's identity (ADR-0232 D6)
 //!            count:   u32 LE
 //!            count × u32 LE   — segment ids, strictly ascending,
 //!                               segments[0] == begin.segment (the floor)
@@ -89,12 +89,12 @@ pub const MANIFEST_STAGING_FILE: &str = "MANIFEST.new";
 /// `epoch` (epoch, not magic, is the version — ADR-0057 D5).
 pub const MANIFEST_MAGIC: [u8; 8] = *b"INFMAN1\0";
 /// The M2 format epoch (no tier sections, no key-hash identity) —
-/// **refused** at decode (ADR-0094 D6: it cannot name its secret).
+/// **refused** at decode (ADR-0232 D6: it cannot name its secret).
 pub const MANIFEST_EPOCH: u32 = 1;
 /// The M4-S12 epoch (tier sections, no key-hash identity) — refused
 /// likewise.
 pub const MANIFEST_EPOCH_V2: u32 = 2;
-/// The current epoch (ADR-0094 D6): the key-hash identity after the
+/// The current epoch (ADR-0232 D6): the key-hash identity after the
 /// begin-LSN, the tier-section count always present. The only epoch the
 /// writer emits.
 pub const MANIFEST_EPOCH_V3: u32 = 3;
@@ -174,7 +174,7 @@ pub struct Manifest {
     /// Empty for cells without tiered namespaces.
     pub tiers: Vec<TierNsManifest>,
     /// The identity of the key-hash secret that placed the named
-    /// checkpoint's refs (ADR-0094 D6). Recovery compares it with the
+    /// checkpoint's refs (ADR-0232 D6). Recovery compares it with the
     /// secret it holds before the checkpoint loads; a mismatch is a
     /// typed fail-stop, never a boot with invisible keys.
     pub key_hash_id: KeyHashId,
@@ -270,7 +270,7 @@ impl Manifest {
     /// overlapping or past-`flushed` ranges, zero-length ranges,
     /// non-48-bit addresses) are all named errors — recovery never
     /// guesses (§8.4). An epoch-1/2 payload is the typed
-    /// [`ManifestDecodeError::PredatesKeyHashBinding`] (ADR-0094 D6).
+    /// [`ManifestDecodeError::PredatesKeyHashBinding`] (ADR-0232 D6).
     ///
     /// # Errors
     /// [`ManifestDecodeError`] naming the exact violation.
@@ -414,7 +414,7 @@ pub enum ManifestDecodeError {
         epoch: u32,
     },
     /// An epoch-1/2 manifest: it cannot name the secret that placed its
-    /// checkpoint's refs (ADR-0094 D6), and there is no migration (D2).
+    /// checkpoint's refs (ADR-0232 D6), and there is no migration (D2).
     PredatesKeyHashBinding {
         epoch: u32,
     },
@@ -611,7 +611,7 @@ mod tests {
         let _ = m.encode();
     }
 
-    /// Epoch 3 (ADR-0094 D6): the key-hash identity sits after the
+    /// Epoch 3 (ADR-0232 D6): the key-hash identity sits after the
     /// begin-LSN, a tierless cell writes a zero tier count, and both
     /// shapes round-trip byte-exact.
     #[test]
@@ -649,7 +649,7 @@ mod tests {
         }
     }
 
-    /// ADR-0094 D6: an epoch-1 or epoch-2 payload is the typed refusal,
+    /// ADR-0232 D6: an epoch-1 or epoch-2 payload is the typed refusal,
     /// named before anything else is asked of the bytes; an unknown
     /// epoch stays `UnsupportedEpoch`.
     #[test]

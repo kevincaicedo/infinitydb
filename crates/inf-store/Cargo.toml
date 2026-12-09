@@ -21,7 +21,7 @@ default = ["doc"]
 doc = ["dep:inf-doc"]
 # Repeated-key interning experiment (M3-S04, ADR-0038) - default-off.
 doc-intern-keys = ["doc", "inf-doc/doc-intern-keys"]
-# ADR-0094 D3: the collision oracle as a hasher mode (tests and the
+# ADR-0232 D3: the collision oracle as a hasher mode (tests and the
 # simulators only — never a shipping build; see inf-foundation).
 collision-oracle = ["inf-foundation/collision-oracle"]
 # Constructors that stand in for engine state a bare-tree suite does not

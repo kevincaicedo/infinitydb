@@ -28,7 +28,7 @@ inf-doc.workspace = true
 # `m4-tiered` scenario in-process (the `shadow_twin_read_fail` point is
 # thread-local — a real node cannot be armed from a test); test-only.
 # `dst` is required, not incidental: the row's `Ticketed` refusals need
-# ADR-0094 D3's forced 64-bit collisions. Without it the scenario ran with
+# ADR-0232 D3's forced 64-bit collisions. Without it the scenario ran with
 # `collision-oracle` off and the row reported "0 Ticketed refusals" —
 # green only under `cargo test --workspace`, where `inf-server`'s dev-edge
 # unified the feature in, and red under `cargo test -p crash-matrix`

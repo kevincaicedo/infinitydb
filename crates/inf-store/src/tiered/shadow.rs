@@ -72,7 +72,7 @@ pub const SHADOW_PIN_CAP_DIVISOR: u64 = 8;
 /// entry plus a `HashMap<u64, ColdEntry>` entry with their overheads.
 const SHADOW_TICKET_BYTES: u64 = 104;
 
-/// The hashtag every forced-collision key starts with (ADR-0094 D3):
+/// The hashtag every forced-collision key starts with (ADR-0232 D3):
 /// both keys of a pair route to one cell (the collision must meet inside
 /// one table), and under the `collision-oracle` feature the hasher
 /// hashes only the first 32 bytes of a 48-byte key with this prefix.
@@ -81,7 +81,7 @@ pub use inf_foundation::COLLISION_KEY_PREFIX;
 /// Three distinct 48-byte keys — the [`COLLISION_KEY_PREFIX`] hashtag,
 /// 16 tag-derived bytes, and a distinct 16-byte suffix each — with one
 /// [`TieredTable::hash_key`] **under the `collision-oracle` feature**
-/// (ADR-0093 A7 as amended by ADR-0094 D3): the collision oracle for the
+/// (ADR-0232 D3; ADR-0093 A7's proof set): the collision oracle for the
 /// store suite and the simulators; `tag` selects the triple. Ordinary
 /// distinct keys in a shipping build, where no collision is
 /// constructible. Never an engine capability — the builders are gated
@@ -1314,7 +1314,7 @@ impl TieredTable {
     /// scanned are counted in its answer, a slot returned or not.
     ///
     /// Time is O(cold slots × the probe chain's length) — under the keyed
-    /// hash (ADR-0094) the chain is the ordinary open-addressing bound at
+    /// hash (ADR-0232) the chain is the ordinary open-addressing bound at
     /// the table's load, not a value a client can grow.
     pub fn shadow_rebuild_step(
         &mut self,

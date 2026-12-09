@@ -1,4 +1,4 @@
-//! The data directory's two locks (ADR-0094 D7, ADR-0222): a boot owns the
+//! The data directory's two locks (ADR-0232 D7, ADR-0222): a boot owns the
 //! directory when it holds both and the path still names the directory, and
 //! until then it reads, writes, unlinks and creates nothing there but `LOCK`.
 //!
@@ -39,7 +39,7 @@ use inf_runtime::{
 use crate::limits::PROC_LOCKS_READ_BYTES_MAX;
 
 /// The lock file's name under the data directory. Not data for the
-/// ADR-0094 D2 predates rule (that looks at `META` and `shard-*`).
+/// ADR-0232 D2 predates rule (that looks at `META` and `shard-*`).
 pub const LOCK_FILE: &str = "LOCK";
 const LOCK_FILE_C: &std::ffi::CStr = c"LOCK";
 
@@ -457,7 +457,7 @@ mod tests {
         );
     }
 
-    /// ADR-0094 D7 within one process: a second `acquire` on a held
+    /// ADR-0232 D7 within one process: a second `acquire` on a held
     /// directory is the typed refusal (the lock is per open file, so a
     /// second handle contends exactly as a second process would); the
     /// release on drop lets the next owner in.

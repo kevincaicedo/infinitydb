@@ -810,7 +810,7 @@ impl<F: SegmentFs> TierReplay<F> {
         hash: u64,
     ) -> Result<(), ReplayRefusal> {
         // Bound: one read per cold slot of the exact-hash group — under the
-        // keyed hash no client grows the group (ADR-0094).
+        // keyed hash no client grows the group (ADR-0232).
         for i in 0..self.twins.len() {
             let cold = self.twins[i];
             let window = self

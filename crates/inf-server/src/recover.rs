@@ -1393,7 +1393,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
         };
         debug_assert_eq!(dirs.log, self.log_dir);
         let manifest = read_manifest(&self.boot_reads, &self.shard_dir)?;
-        // ADR-0094 D6: the manifest names the secret that placed its
+        // ADR-0232 D6: the manifest names the secret that placed its
         // checkpoint's refs; a boot holding another one refuses here,
         // before the checkpoint loads. `infinityd` pre-scans every shard
         // before any cell starts; this is the guard every boot passes —

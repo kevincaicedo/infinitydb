@@ -109,7 +109,7 @@ impl<'a> RecordParts<'a> {
 /// One durable-tiered namespace's record table on one cell (L1).
 #[allow(clippy::disallowed_types, reason = "container: R")]
 pub struct TieredTable {
-    /// The key hash's secret (ADR-0094) — the node's one value, injected.
+    /// The key hash's secret (ADR-0232) — the node's one value, injected.
     hasher: KeyHasher,
     index: Index<TieredMode>,
     space: AddressSpace,
@@ -398,7 +398,7 @@ impl TieredTable {
         })
     }
 
-    /// The key hash under this table's secret (ADR-0094) — the same
+    /// The key hash under this table's secret (ADR-0232) — the same
     /// value as the node's memory-mode stores, so batch pipelines hash
     /// once regardless of table mode. An instance method: a hash is
     /// meaningful only to the table whose hasher computed it.

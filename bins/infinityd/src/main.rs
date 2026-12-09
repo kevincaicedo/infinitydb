@@ -929,7 +929,7 @@ fn main() {
         std::process::exit(1);
     }
 
-    // The key-hash secret (ADR-0094 D2): a data directory's persisted
+    // The key-hash secret (ADR-0232 D2): a data directory's persisted
     // secret — created from OS entropy at its first boot, read on every
     // later one, refused when the directory holds data that predates the
     // ADR — or a fresh secret per memory-only boot. Every store of this
@@ -1811,7 +1811,7 @@ mod never {
     }
 }
 
-/// Sixteen bytes of OS randomness for a key-hash secret (ADR-0094 D2):
+/// Sixteen bytes of OS randomness for a key-hash secret (ADR-0232 D2):
 /// boot code, blocking, never a fixed fallback.
 #[allow(clippy::disallowed_types, reason = "boot: key-hash entropy before cells start")]
 fn os_entropy() -> std::io::Result<[u8; 16]> {
