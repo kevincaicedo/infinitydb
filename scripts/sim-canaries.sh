@@ -2341,6 +2341,10 @@ ordered_rows=(
   # retained free moves it no further (ADR-0229 OD-13). Planted, the arena's retained versions
   # stay in its report, and a hold flags its namespace.
   "inf_canary_reply_retained_in_comparable crate-test inf-store lib a_held_version_leaves_its_namespace_budget_at_its_retirement flagged its namespace"
+  # A retirement keeps its version's stamp: a version that stalled holders share is as stale as
+  # their last served step (ADR-0229 D9, *Freshness*). Planted, a retirement stamps a shared
+  # version, so a writer's step revokes a live reader's lone version first.
+  "inf_canary_reply_stream_fresh_from_retirement crate-test inf-store lib a_writer_revokes_a_stalled_shared_version_before_a_live_readers_own V1's reader is live"
   # The count clause reads the stale order's head (ADR-0229 D9): the read stream longest without a
   # served `Next`. Planted, an opened stream joins at the head, or the release reads the tail, and a
   # fresh stream is named or none is.
@@ -2358,6 +2362,10 @@ ordered_rows=(
   # A served `Next` relinks its stream at the tail and stamps it, in one function. Planted, the relink
   # and stamp are gone, and a stream opened first and served since is the victim.
   "inf_canary_reply_stream_served_keeps_place crate-test inf-store lib a_served_stream_moves_to_the_tail_with_its_stamp a served stream moved to the tail"
+  # Every served step of any holder stamps each version it holds, Live or Held (ADR-0229 D9,
+  # *Freshness*). Planted, a pull stamps a live version only where it holds it alone, so a shared
+  # version stays at its last capture and a live reader's is revoked first.
+  "inf_canary_reply_stream_shared_starts_stale crate-test inf-store lib a_shared_version_is_as_fresh_as_its_live_reader the stalest revoked"
   # A head pulled 9,999 ms ago is live: the open is refused. Planted, the threshold's compare is gone.
   "inf_canary_reply_stream_victim_fresh crate-test inf-store lib a_head_unpulled_for_less_than_the_threshold_refuses_the_open pulled 9,999 ms ago is live"
   "inf_canary_reply_stream_victim_not_stalest crate-test inf-store lib the_count_clause_names_the_stalest_stream_at_s the stalest stream is the victim"

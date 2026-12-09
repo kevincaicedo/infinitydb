@@ -346,15 +346,12 @@ struct Entry {
     /// Set at a held retirement.
     body: Option<Body>,
     charge_bytes: u64,
-    /// Held: the injected clock of the latest pull by a stream that holds
-    /// it; a tie is broken by `retire_seq` (ADR-0229 D9).
+    /// Its freshness, the stamp: the clock at the last served step (a
+    /// capture or a pull) of any stream that held it, Live or Held. A
+    /// retirement keeps it and an ended holder's last stamp stays; a tie is
+    /// broken by `retire_seq` (ADR-0229 D9, *Freshness*).
     fresh_ms: u64,
     retire_seq: u64,
-    /// The stream that captured it last, its holds on it, and its latest
-    /// pull: a held retirement's freshness while it still holds it.
-    capturer: HoldOwner,
-    capturer_holds: u32,
-    capturer_pull_ms: u64,
     /// Neighbours in the thread its state names: the live versions, the
     /// Held order or the queue. A Gone entry is in none.
     prev: Option<EntryId>,
@@ -748,22 +745,17 @@ impl CellHolds {
     }
 
     /// Takes a read hold on `key`, the live version of its key, for
-    /// `owner`, whose latest pull (its `StreamReady` if none) is
-    /// `last_pull_ms`.
-    pub fn capture(&mut self, owner: HoldOwner, key: VersionKey, last_pull_ms: u64) -> HoldId {
-        self.now_ms = self.now_ms.max(last_pull_ms);
+    /// `owner`, in its capture step at `now_ms`: a served step, which
+    /// stamps the version, shared or not (ADR-0229 D9, *Freshness*).
+    pub fn capture(&mut self, owner: HoldOwner, key: VersionKey, now_ms: u64) -> HoldId {
+        self.now_ms = self.now_ms.max(now_ms);
         let at = match self.listed.get(key.listing_key()) {
             Some(&found) => found,
-            None => self.occupy(key, owner),
+            None => self.occupy(key),
         };
         let it = entry_mut(&mut self.entries, at);
         debug_assert_eq!(it.state, EntryState::Live, "a capture names a live version");
-        if it.capturer != owner {
-            it.capturer = owner;
-            it.capturer_holds = 0;
-        }
-        it.capturer_holds += 1;
-        it.capturer_pull_ms = last_pull_ms;
+        it.fresh_ms = now_ms;
         it.holds += 1;
         self.holds_live += 1;
         HoldId { entry: at, owner }
@@ -771,7 +763,8 @@ impl CellHolds {
 
     /// A stream's own step (ADR-0229 D9) in `store`, the store its step
     /// lends: it reads every hold's entry, ends `Released` on a lost source,
-    /// and otherwise stamps each Held version it holds with this pull. A
+    /// and otherwise stamps each version it holds, Live or Held, with this
+    /// pull. A
     /// source is lost when its bytes are freed (Gone) or when its entry
     /// carries another instance than the store's: a flush re-mints the
     /// instance and leaves a live version's entry listed under the old one
@@ -812,8 +805,13 @@ impl CellHolds {
                     self.held.unlink(&mut self.entries, at);
                     self.held.insert_ordered(&mut self.entries, at);
                 }
-                EntryState::Live if it.capturer == owner => it.capturer_pull_ms = now_ms,
-                EntryState::Live | EntryState::Queued | EntryState::Gone => {}
+                // The plant: a pull stamps a live version it holds alone, so
+                // a shared one stays at its last capture, however recently
+                // another holder pulled it.
+                EntryState::Live
+                    if it.holds > 1 && cfg!(inf_canary_reply_stream_shared_starts_stale) => {}
+                EntryState::Live => it.fresh_ms = now_ms,
+                EntryState::Queued | EntryState::Gone => {}
             }
         }
         Pulled::Sources
@@ -822,13 +820,10 @@ impl CellHolds {
     /// Returns a read hold: a Held version left with none becomes Queued, a
     /// gone one's entry leaves, a live one leaves the listing.
     pub fn return_hold(&mut self, hold: HoldId) {
-        let HoldId { entry: at, owner } = hold;
+        let HoldId { entry: at, owner: _ } = hold;
         let (left, state) = match self.entries.get_mut(at) {
             LookupMut::Live(it) => {
                 it.holds -= 1;
-                if it.capturer == owner {
-                    it.capturer_holds = it.capturer_holds.saturating_sub(1);
-                }
                 (it.holds, it.state)
             }
             // A hold the table already returned (a revocation that returned
@@ -858,7 +853,7 @@ impl CellHolds {
     }
 
     /// A Live entry for `key`, listed and on the live thread.
-    fn occupy(&mut self, key: VersionKey, capturer: HoldOwner) -> EntryId {
+    fn occupy(&mut self, key: VersionKey) -> EntryId {
         let fresh = Entry {
             key,
             holds: 0,
@@ -867,9 +862,6 @@ impl CellHolds {
             charge_bytes: 0,
             fresh_ms: 0,
             retire_seq: 0,
-            capturer,
-            capturer_holds: 0,
-            capturer_pull_ms: 0,
             prev: None,
             next: None,
         };
@@ -908,8 +900,8 @@ impl CellHolds {
     }
 
     /// A held retirement: the entry leaves the listing, is charged, and
-    /// joins the Held order at its capturer's latest pull while that stream
-    /// still holds it, else at the retirement (ADR-0229 D9).
+    /// joins the Held order at its stamp, which the retirement keeps
+    /// (ADR-0229 D9, *Freshness*).
     fn retire_held(&mut self, mark: HeldMark, body: Body, bytes: u64) -> u64 {
         let charge = Self::charge(bytes);
         let (seq, now) = (self.next_retire, self.now_ms);
@@ -922,7 +914,11 @@ impl CellHolds {
             it.body = Some(body);
             it.charge_bytes = charge;
             it.retire_seq = seq;
-            it.fresh_ms = if it.capturer_holds > 0 { it.capturer_pull_ms } else { now };
+            // The plant: a retirement stamps a shared version, so a version
+            // its stalled holders share reads as fresh as the writer's step.
+            if it.holds > 1 && cfg!(inf_canary_reply_stream_fresh_from_retirement) {
+                it.fresh_ms = now;
+            }
             it.key
         };
         let listed = self.listed.remove(key.listing_key());
@@ -2085,6 +2081,51 @@ mod cap_tests {
         );
         assert_eq!(pull(&mut ks, Lent::Db(0), 1, &first, 21), Pulled::Sources);
         assert_eq!(pull(&mut ks, Lent::Db(0), 3, &third, 21), Pulled::Sources);
+    }
+
+    /// V1 and V2 (ADR-0229 D9, *Freshness*): V1 held by a live reader
+    /// alone, pulled at 57; V2 shared by stalled holders, its stamp 0, its
+    /// last capturer ended, retired at 59. A writer's step over the cap
+    /// revokes V2: a retirement keeps the stamp and an ended holder's stays.
+    #[test]
+    fn a_writer_revokes_a_stalled_shared_version_before_a_live_readers_own() {
+        let mut ks = cell(2 * MIN);
+        set(&mut ks, Lent::Db(0), b"v2", SMALL);
+        let stalled = capture(&mut ks, Lent::Db(0), b"v2", 2, 0);
+        let _other = capture(&mut ks, Lent::Db(0), b"v2", 3, 0);
+        let ended = capture(&mut ks, Lent::Db(0), b"v2", 7, 0);
+        let v1 = retire_held(&mut ks, Lent::Db(0), b"v1", 1, 0);
+        assert_eq!(pull(&mut ks, Lent::Db(0), 1, &v1, 57), Pulled::Sources);
+        holds(&mut ks).return_hold(ended);
+        set(&mut ks, Lent::Db(0), b"w", SMALL);
+        let w = capture(&mut ks, Lent::Db(0), b"w", 4, 59);
+        set(&mut ks, Lent::Db(0), b"v2", SMALL + 1);
+        set(&mut ks, Lent::Db(0), b"w", SMALL + 1);
+        assert_eq!(pull(&mut ks, Lent::Db(0), 1, &v1, 60), Pulled::Sources, "V1's reader is live");
+        assert_eq!(pull(&mut ks, Lent::Db(0), 2, &stalled, 60), Pulled::Released, "V2 revoked");
+        assert_eq!(pull(&mut ks, Lent::Db(0), 4, &w, 60), Pulled::Sources);
+    }
+
+    /// A version a live reader shares with a stalled holder is as fresh as
+    /// the live reader: its capture and its pulls stamp the version, whoever
+    /// captured it last. The writer's step over the cap revokes the version
+    /// no live reader holds.
+    #[test]
+    fn a_shared_version_is_as_fresh_as_its_live_reader() {
+        let mut ks = cell(2 * MIN);
+        set(&mut ks, Lent::Db(0), b"v", SMALL);
+        let _stalled = capture(&mut ks, Lent::Db(0), b"v", 2, 0);
+        let live = capture(&mut ks, Lent::Db(0), b"v", 1, 50);
+        set(&mut ks, Lent::Db(0), b"u", SMALL);
+        let pulled = capture(&mut ks, Lent::Db(0), b"u", 5, 0);
+        let _last = capture(&mut ks, Lent::Db(0), b"u", 6, 0);
+        assert_eq!(pull(&mut ks, Lent::Db(0), 5, &pulled, 50), Pulled::Sources);
+        let w = retire_held(&mut ks, Lent::Db(0), b"w", 3, 40);
+        set(&mut ks, Lent::Db(0), b"v", SMALL + 1);
+        set(&mut ks, Lent::Db(0), b"u", SMALL + 1);
+        assert_eq!(pull(&mut ks, Lent::Db(0), 3, &w, 60), Pulled::Released, "the stalest revoked");
+        assert_eq!(pull(&mut ks, Lent::Db(0), 1, &live, 60), Pulled::Sources, "captured at 50");
+        assert_eq!(pull(&mut ks, Lent::Db(0), 5, &pulled, 60), Pulled::Sources, "pulled at 50");
     }
 
     /// FM2 (ADR-0229 D9): a retiring step frees at most ⌈its charge ÷ the
