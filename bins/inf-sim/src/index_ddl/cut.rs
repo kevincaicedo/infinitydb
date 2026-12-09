@@ -521,14 +521,24 @@ fn after_the_boot(
     // A CREATE of another name: a pair META never named (ADR-0216 D4).
     let reply = run.call(&mut node, &mut c0, &create_argv(b"z", NS, path_of(b"z")));
     run.expect_reply("create-after-cut", &reply, b"+OK\r\n");
-    let expect = run.model.create(b"z", ns);
-    quiet(run, &mut node, "create-after-cut");
-    if named.contains(&(expect.id.0, expect.generation)) {
-        run.report.violations.push(format!(
-            "pair-reused: {label}: z takes {:?} at generation {}, a pair META named before",
-            expect.id, expect.generation
-        ));
+    run.model.create(b"z", ns);
+    // The pair the writer issued, as `META` holds it once the reply came.
+    let issued = book(run).and_then(|book| {
+        let z = book.entries.iter().find(|spec| spec.name == b"z");
+        z.map(|spec| (spec.id.0, spec.generation))
+    });
+    match issued {
+        Some(pair) if named.contains(&pair) => run.report.violations.push(format!(
+            "pair-reused: {label}: z takes id {} at generation {}, a pair META named before",
+            pair.0, pair.1
+        )),
+        Some(_) => {}
+        None => run.report.violations.push(format!("create-after-cut: {label}: META lacks z")),
     }
+    if run.red() {
+        return;
+    }
+    quiet(run, &mut node, "create-after-cut");
     list_agrees(run, &mut node, &mut c0, "create-after-cut");
     trees_hold(run, &node, "create-after-cut");
 }
@@ -599,8 +609,9 @@ fn trees_hold(run: &mut Run<'_>, node: &Node, row: &str) {
             }
         }
     }
-    // A comparison of empty trees proves nothing.
-    if entries == 0 {
+    // A comparison of empty trees proves nothing; a life whose `DROP` left
+    // no index has none to compare until its next `CREATE`.
+    if entries == 0 && !run.model.live.is_empty() {
         run.report
             .violations
             .push(format!("tree-truth VACUOUS: {row}: every tree compared is empty"));
