@@ -245,19 +245,23 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             program,
             stream: crate::exec::StreamOrigin::default(),
         };
-        // A client's fabric apply armed the cell's mark for this execution
-        // alone: `JSON.GET`'s whole form may open a stream (ADR-0229 D5).
-        #[cfg(feature = "doc")]
-        if self.producer.take_armed() {
-            cx.stream.mark = Some(Rc::clone(&self.producer));
-        }
         let now = self.now.get();
-        // One lookup for the doc-log capture and the bracket; a slim build
-        // has neither.
+        // One lookup for the stream mark, the doc-log capture and the
+        // bracket; a slim build has none of them.
         #[cfg(feature = "doc")]
         let meta = lookup(argv[0]);
         #[cfg(not(feature = "doc"))]
         let meta = None;
+        // A client's fabric apply armed the cell's mark for this execution
+        // alone, and only a `STREAMED` row takes it: the column its origin
+        // read to take the connection's stream entry, so no other row opens
+        // a stream its origin cannot pull (ADR-0229 D5).
+        #[cfg(feature = "doc")]
+        if self.producer.take_armed()
+            && meta.is_some_and(|meta| meta.flags.contains(CmdFlags::STREAMED))
+        {
+            cx.stream.mark = Some(Rc::clone(&self.producer));
+        }
         #[cfg(feature = "doc")]
         let capture_doc_log = meta.is_some_and(|meta| crate::json::is_json_write(meta.id))
             && self.node.doc_log_admission.get().is_some();

@@ -972,10 +972,11 @@ enum MarkStore {
 }
 
 /// A client's remote apply, `Apply` or `ApplyNs`, executed under the
-/// fabric-origin mark, so `JSON.GET`'s whole form may open a stream: its
-/// origin took the connection's entry by the row's `STREAMED` flag before
-/// the send (ADR-0229 D5). A program's apply never streams. The one arm both
-/// ops take; the stream it opened, if any, with its frame's bytes.
+/// fabric-origin mark, so `JSON.GET`'s whole form may open a stream: the
+/// execution takes the mark for a row flagged `STREAMED` alone, the column
+/// by which its origin took the connection's entry before the send
+/// (ADR-0229 D5). A program's apply never streams. The one arm both ops
+/// take; the stream it opened, if any, with its frame's bytes.
 fn under_mark<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, R>(
     shared: &Shared<O, F>,
     token: FabricToken,
