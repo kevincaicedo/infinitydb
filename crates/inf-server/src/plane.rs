@@ -2647,13 +2647,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     }
 
     /// `reply_eager_over_chunk`: replies over one chunk this cell, an owner,
-    /// answered whole to a remote origin (DRR REPLY-BYTES-thread §1.3, FB12).
+    /// answered whole to a remote origin (ADR-0229 D2).
     pub fn reply_eager_over_chunk(&self) -> u64 {
         self.shared.fabric.borrow().eager_over_chunk()
     }
 
     /// `reply_stray_results`: results this cell, a consumer, read whose key
-    /// named no route (DRR REPLY-BYTES-thread §1.1, I25).
+    /// named no route (ADR-0229 D4).
     pub fn reply_stray_results(&self) -> u64 {
         self.shared.fabric.borrow().stray_results()
     }

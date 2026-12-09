@@ -1,6 +1,5 @@
-//! The producer's identities against DRR REPLY-BYTES-thread §1.2 and §6:
-//! each test drives the table through the hold table's real owner records
-//! and reads the state before against after, the `ident` machine's
+//! The producer's identities (ADR-0229 D4 as A1 reads it): each test drives the table through the
+//! hold table's real owner records and reads the state before against after, the `ident` machine's
 //! judgement of a move.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};

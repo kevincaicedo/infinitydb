@@ -2341,7 +2341,7 @@ ordered_rows=(
   # runs first, so an owner record is in use at the stop.
   "inf_canary_reply_ident_exhaustion_after_effects crate-test inf-server lib the_open_at_the_counters_end_stops_before_its_capacity_test in use at the stop"
   # A stream's identity is its cell's counter over its slot, never wrapping (ADR-0229 D4 as A1
-  # reads it; DRR REPLY-BYTES-thread I28). Planted, the counter wraps to 1 at its end, so the open
+  # reads it). Planted, the counter wraps to 1 at its end, so the open
   # there mints a spent word again where the plain cell stops.
   "inf_canary_reply_ident_generation_wraps crate-test inf-server lib a_spent_identity_never_names_its_slots_next_occupant never mints"
   # A step's index is read against S before it indexes (I30). Planted, it indexes unchecked, so a
@@ -2362,7 +2362,7 @@ ordered_rows=(
   # retained free moves it no further (ADR-0229 OD-13). Planted, the arena's retained versions
   # stay in its report, and a hold flags its namespace.
   "inf_canary_reply_retained_in_comparable crate-test inf-store lib a_held_version_leaves_its_namespace_budget_at_its_retirement flagged its namespace"
-  # A claimed step grant dropped unstaged passes to the next waiter (DRR REPLY-BYTES-thread I27).
+  # A claimed step grant dropped unstaged passes to the next waiter (ADR-0229 D3).
   # Planted, it passes to nobody and stays given, so a slot is lost at quiescence.
   "inf_canary_reply_route_grant_dropped_lost crate-test inf-server lib a_dropped_grant_passes_to_the_next_waiter passes to the next waiter"
   # A step's route is keyed by its peer and token (I24). Planted, by the token alone, so another

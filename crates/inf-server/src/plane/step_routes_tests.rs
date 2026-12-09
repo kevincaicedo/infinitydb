@@ -1,7 +1,6 @@
-//! A consumer cell's step routes against DRR REPLY-BYTES-thread §1.1 and
-//! §6, through a real mesh: each result is the peer's answer, drained, so
-//! the fabric's credits and the table's routes are read as the plane reads
-//! them (I24's ledgers).
+//! A consumer cell's step routes (ADR-0229 D3, D4), through a real mesh: each result is the peer's
+//! answer, drained, so the fabric's credits and the table's routes are read as the plane reads them
+//! (I24's ledgers).
 
 use core::num::NonZeroU64;
 

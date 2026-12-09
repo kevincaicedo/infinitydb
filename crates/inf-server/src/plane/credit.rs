@@ -512,7 +512,7 @@ impl PlaneFabric {
     }
 
     /// The owner's one reply funnel toward a remote origin: a reply over one
-    /// chunk answered whole is counted (DRR REPLY-BYTES-thread §1.3).
+    /// chunk answered whole is counted: an eager producer no stream carries.
     pub(super) fn reply(&mut self, to: CellId, token: FabricToken, outcome: &Outcome<'_>) {
         if outcome.reply_len() > inf_fabric::limits::REPLY_CHUNK_BYTES_MAX {
             self.eager_over_chunk += 1;
@@ -521,8 +521,8 @@ impl PlaneFabric {
     }
 
     /// `reply_eager_over_chunk`, per cell: the replies over one chunk this
-    /// owner answered whole to a remote origin, K1's lane-only read (root
-    /// §9), until S4 deletes it at zero.
+    /// owner answered whole to a remote origin: zero once every producer
+    /// over one chunk streams (ADR-0229 D2).
     pub(super) fn eager_over_chunk(&self) -> u64 {
         self.eager_over_chunk
     }
@@ -535,8 +535,8 @@ impl PlaneFabric {
     /// pair charge first, so an op's charge returns as its first outcome
     /// drains (ADR-0212 D7); [`PlaneFabric::wakes`] then names the pairs
     /// whose FIFO moves. A `StreamResult`'s route is taken in the step that
-    /// returned its progress credit and handed to `f` beside it (DRR
-    /// REPLY-BYTES-thread §1.1); `None` for every other op and for a stray.
+    /// returned its progress credit and handed to `f` beside it (ADR-0229
+    /// D4); `None` for every other op and for a stray.
     pub(super) fn drain(
         &mut self,
         max: usize,
@@ -968,7 +968,7 @@ impl PeerSteps {
     }
 }
 
-/// The routes of a consumer cell's steps out (DRR REPLY-BYTES-thread §1.1):
+/// The routes of a consumer cell's steps out (ADR-0229 D3, D4):
 /// one capped map built whole before the cell serves, each peer's counts,
 /// and the stray results counted.
 struct StepRoutes {
@@ -980,7 +980,7 @@ struct StepRoutes {
     /// `reply_stray_results`, per cell: results whose key named no route.
     strays: u64,
     /// The last step staged and whether its duplicate was staged, for the
-    /// test build's `reply_step_twice` (bounds §7 *3*).
+    /// test build's `reply_step_twice`.
     #[cfg(feature = "test-support")]
     last: Option<LastStep>,
 }
@@ -1150,9 +1150,9 @@ pub(super) struct Routed {
 
 #[allow(dead_code, reason = "the consumer pump of REPLY-BYTES S0's thread is its caller")]
 impl PlaneFabric {
-    /// Stages a stream's Next or Cancel toward its producer (DRR
-    /// REPLY-BYTES-thread §1.1): decided read-only, then acted with no
-    /// refusal: the token minted, the route inserted, the frame staged.
+    /// Stages a stream's Next or Cancel toward its producer (ADR-0229 D3,
+    /// D4): decided read-only, then acted with no refusal: the token minted, the route inserted,
+    /// the frame staged.
     ///
     /// # Errors
     /// [`StepPaced`] for a fresh step behind a waiter or with no slot
@@ -1246,8 +1246,8 @@ impl PlaneFabric {
         (at.out, at.waiting - at.offered, at.granted())
     }
 
-    /// The test build's duplicate of the last step staged (bounds §7 *3*;
-    /// DRR REPLY-BYTES-thread §2): its stream, sequence and action under a
+    /// The test build's duplicate of the last step staged, a peer's fault
+    /// no shipped build makes: its stream, sequence and action under a
     /// token and route of its own, staged once. False, and nothing staged,
     /// with no step staged, its duplicate staged already, or no slot free.
     #[cfg(feature = "test-support")]
