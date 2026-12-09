@@ -796,6 +796,12 @@ impl CellIndexes {
         self.scratch.open
     }
 
+    /// Room for one more attach entry, fallibly: a `CREATE`'s validate leg
+    /// (DRR M4.5-S10-ddl §1).
+    pub(crate) fn try_reserve_one(&mut self) -> Result<(), std::collections::TryReserveError> {
+        self.table.try_reserve_one()
+    }
+
     /// Installs one index queued (a `CREATE`'s apply, a boot's seed or a
     /// store's materialization), kept where the catalog held it `Ready`.
     /// `program_bytes` passed the ADR-0216 D11.4 gauntlet upstream —

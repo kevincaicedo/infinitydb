@@ -68,6 +68,7 @@ use crate::wheel::ExpiryBudget;
 use crate::write_accounting::{WriteAccountingTotals, WriteAmpSummary};
 
 mod index;
+pub use index::IdxCreateReserved;
 mod tiering;
 mod trim;
 

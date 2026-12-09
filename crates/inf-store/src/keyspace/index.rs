@@ -2,6 +2,24 @@
 //! brackets, backfill custody, sidecar emission, and replay maintenance.
 
 use super::*;
+use crate::catalog::IndexPair;
+
+/// A `CREATE`'s reservation on one cell (DRR M4.5-S10-ddl §1): the
+/// declaration its validate leg checked, with the room for it. Its apply
+/// takes it with the receipt; dropped, it is released.
+#[must_use]
+#[derive(Debug)]
+pub struct IdxCreateReserved {
+    spec: IndexSpec,
+}
+
+impl IdxCreateReserved {
+    /// The pair the reservation declares.
+    #[must_use]
+    pub fn pair(&self) -> IndexPair {
+        IndexPair { id: self.spec.id, generation: self.spec.generation }
+    }
+}
 
 impl Keyspace {
     // ---- index declarations (M4.5-S03, ADR-0216 D2, D10) ----
@@ -15,13 +33,7 @@ impl Keyspace {
     /// `TierRefusesIndexes` (ADR-0072 D8a); `InvalidProgram` from the
     /// gauntlet; the registry's own typed refusals.
     pub fn idx_create(&mut self, spec: IndexSpec) -> Result<(), IndexError> {
-        if spec.ns.0 >= FIRST_NAMED_NS_ID {
-            let ns_spec =
-                self.named.get_by_id(spec.ns).ok_or(IndexError::UnknownNamespace(spec.ns.0))?;
-            if ns_spec.tier.is_some() {
-                return Err(IndexError::TierRefusesIndexes);
-            }
-        }
+        self.idx_namespace_check(spec.ns)?;
         validate_program_gate(&spec.program)?;
         #[cfg(feature = "doc")]
         let attach = (spec.id, spec.generation, spec.key_type, spec.ns);
@@ -37,6 +49,63 @@ impl Keyspace {
             store.idx.install((attach.0, attach.1, attach.2), &program, false, issuer, &trees);
         }
         self.refresh_pressure();
+        Ok(())
+    }
+
+    /// A `CREATE`'s validate leg on this cell (ADR-0216 D3 step 2; DRR
+    /// M4.5-S10-ddl §1): the namespace live and not tiered, the program
+    /// through the gauntlet, the name free, under the cap; then the
+    /// registry's and the attach block's room for the entry, reserved. It
+    /// changes nothing else, so a refused program leaves the cell as it was.
+    ///
+    /// # Errors
+    /// As [`idx_create`](Self::idx_create), and `Reserve` where the
+    /// allocator refuses the room.
+    pub fn idx_create_validate(
+        &mut self,
+        spec: IndexSpec,
+    ) -> Result<IdxCreateReserved, IndexError> {
+        self.idx_namespace_check(spec.ns)?;
+        validate_program_gate(&spec.program)?;
+        self.indexes.check_create(&spec)?;
+        self.indexes.try_reserve_one().map_err(|_| IndexError::Reserve)?;
+        #[cfg(feature = "doc")]
+        if let Some((store, _)) = self.existing_store_and_issuer(spec.ns) {
+            store.idx.try_reserve_one().map_err(|_| IndexError::Reserve)?;
+        }
+        Ok(IdxCreateReserved { spec })
+    }
+
+    /// A `CREATE`'s apply leg (ADR-0216 D3 step 4): registers the
+    /// declaration `Declared` and attaches its empty tree, by the receipt
+    /// of the catalog's swap, so never before it (DRR M4.5-S10-ddl I2).
+    ///
+    /// # Errors
+    /// None under the DDL ticket, which holds every check of the validate
+    /// leg; a refusal is a defect the plane stops on, as a namespace
+    /// `DROP`'s refused apply (ADR-0189 D4). `Unknown` where the receipt
+    /// names another pair.
+    pub fn idx_create_apply(
+        &mut self,
+        reserved: IdxCreateReserved,
+        receipt: &crate::ns::ddl::IndexDeclared,
+    ) -> Result<(), IndexError> {
+        let IdxCreateReserved { spec } = reserved;
+        if receipt.pair() != (IndexPair { id: spec.id, generation: spec.generation }) {
+            return Err(IndexError::Unknown);
+        }
+        self.idx_create(spec)
+    }
+
+    /// The namespace half of a `CREATE`'s checks: a named namespace is
+    /// registered and not tiered (ADR-0072 D8a).
+    fn idx_namespace_check(&self, ns: NsId) -> Result<(), IndexError> {
+        if ns.0 >= FIRST_NAMED_NS_ID {
+            let ns_spec = self.named.get_by_id(ns).ok_or(IndexError::UnknownNamespace(ns.0))?;
+            if ns_spec.tier.is_some() {
+                return Err(IndexError::TierRefusesIndexes);
+            }
+        }
         Ok(())
     }
 

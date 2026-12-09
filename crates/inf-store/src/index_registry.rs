@@ -131,6 +131,10 @@ pub enum IndexError {
     /// `INF.IDX` on a tiered namespace (ADR-0072 D8a: string-only —
     /// the doc-tiering deferral; checked by the keyspace layer).
     TierRefusesIndexes,
+    /// The allocator refused a `CREATE`'s validate leg the registry's or the
+    /// attach block's room for one entry (ADR-0160; DRR M4.5-S10-ddl §2:
+    /// `ResourceRefused(Index)`).
+    Reserve,
 }
 
 /// Why a cursor/compile binding failed (ADR-0216 D13) — S09's compile
@@ -532,6 +536,22 @@ impl IndexRegistry {
     /// `InvalidName` / `InvalidProgram` / `TooManyIndexes` / `Exists` —
     /// nothing registers on any refusal.
     pub fn create(&mut self, spec: IndexSpec, was_ready: bool) -> Result<(), IndexError> {
+        self.check_create(&spec)?;
+        debug_assert!(spec.id.0 >= FIRST_INDEX_ID, "id 0 is reserved");
+        debug_assert!(spec.generation >= FIRST_INDEX_GENERATION, "generation 0 is reserved");
+        let cell_state = spec.state;
+        self.entries.push(RegEntry { spec, cell_state, was_ready, sidecar_boot: None });
+        self.recompute_flags();
+        self.epoch += 1;
+        Ok(())
+    }
+
+    /// What [`create`](Self::create) refuses, read without registering: a
+    /// `CREATE`'s validate leg and its apply check the one table.
+    ///
+    /// # Errors
+    /// As [`create`](Self::create).
+    pub fn check_create(&self, spec: &IndexSpec) -> Result<(), IndexError> {
         if !valid_ns_name(&spec.name) {
             return Err(IndexError::InvalidName);
         }
@@ -548,13 +568,13 @@ impl IndexRegistry {
             debug_assert!(false, "index ids are allocated once and never reused");
             return Err(IndexError::Exists);
         }
-        debug_assert!(spec.id.0 >= FIRST_INDEX_ID, "id 0 is reserved");
-        debug_assert!(spec.generation >= FIRST_INDEX_GENERATION, "generation 0 is reserved");
-        let cell_state = spec.state;
-        self.entries.push(RegEntry { spec, cell_state, was_ready, sidecar_boot: None });
-        self.recompute_flags();
-        self.epoch += 1;
         Ok(())
+    }
+
+    /// Room for one more entry, fallibly (ADR-0160): a `CREATE`'s validate
+    /// leg reserves it, so its apply's `create` cannot fail for memory.
+    pub fn try_reserve_one(&mut self) -> Result<(), std::collections::TryReserveError> {
+        self.entries.try_reserve(1)
     }
 
     /// Removes the entry and its tree (drop completion / `dropping`

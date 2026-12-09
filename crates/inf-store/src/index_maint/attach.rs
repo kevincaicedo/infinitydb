@@ -252,6 +252,13 @@ impl AttachTable {
         self.entries.len()
     }
 
+    /// Room for one more entry, fallibly (ADR-0160): a `CREATE`'s validate
+    /// leg reserves it, so its apply's install cannot fail
+    /// (DRR M4.5-S10-ddl §1).
+    pub(crate) fn try_reserve_one(&mut self) -> Result<(), std::collections::TryReserveError> {
+        self.entries.try_reserve(1)
+    }
+
     /// The walk over the indexes whose bit `mask` sets: every walk over a
     /// bracket's indexes is made here. Each mask names held ordinals alone;
     /// one past the block would read `entries[ord]` out of bounds, or be

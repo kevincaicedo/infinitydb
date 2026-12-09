@@ -464,6 +464,25 @@ impl DropPersisted {
     }
 }
 
+impl IndexDeclared {
+    /// A peer's receipt for the apply leg of the `Create` of `pair` the
+    /// origin fanned at `epoch` (ADR-0216 D3; DRR M4.5-S10-ddl §1): as
+    /// [`DropPersisted::from_leg`], the word covers the epoch.
+    ///
+    /// # Errors
+    /// [`NotDurable`] when the word is below `epoch`, or `epoch` is 0.
+    pub fn from_leg(
+        pair: IndexPair,
+        epoch: u64,
+        word: &CatalogWord,
+    ) -> Result<IndexDeclared, NotDurable> {
+        if epoch == 0 || !word.covers(epoch) {
+            return Err(NotDurable { epoch, word: word.load() });
+        }
+        Ok(IndexDeclared { pair, epoch })
+    }
+}
+
 /// What a cell's keyspace held when it applied a `DROP` (ADR-0189 D4,
 /// D5): the namespace it removed, or nothing, which is a peer that never
 /// applied its `CREATE` leg or a rollback whose origin never applied its
