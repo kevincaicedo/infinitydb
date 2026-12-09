@@ -152,8 +152,9 @@ pub struct IdxCounters {
     pub meter_refused: u64,
     /// Admits refused on the live lane, whatever the cause: the meter, the
     /// bound's flood, the held scratch's growth or a tree's reservation
-    /// (ADR-0227 D8). A replay refuses none; `meter_refused` and
-    /// `reserve_refused` are its parts by cause.
+    /// (ADR-0227 D8). A replay refuses none, though its reservation's stops
+    /// count in `reserve_refused`: on the live lane, `meter_refused` and the
+    /// live share of `reserve_refused` are its parts by cause.
     pub prospect_refused: u64,
     /// Holders a spent removal meter stopped, at step 1, a hook, an alias
     /// member or a commit-half evaluation (ADR-0227 D15): 0 on every cell
