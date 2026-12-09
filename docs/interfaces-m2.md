@@ -2455,6 +2455,10 @@ so promotion is free.
 > covered wait may be left. The group-commit section states the same
 > order and budget. The rows below are as built.
 
+> **Accepted 2026-12-09 — ADR-0233:** ADR-0177, whose two notes above state this gate, is
+> superseded whole by ADR-0233. Its D5 with A2 folded in is ADR-0233 D5, unchanged in rule:
+> the heap, `advance`, `wake_covered(budget)` and `ACK_WAKES_PER_TURN`. No row below moves.
+
 Wakes `always` response futures when the durability watermark reaches their
 record LSN. It *trusts* the LSN fed by `GroupCommit` (machine 1); its own
 job is monotonicity and a wake of exactly the covered waits, in LSN order,
