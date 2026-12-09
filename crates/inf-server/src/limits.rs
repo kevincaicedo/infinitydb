@@ -448,13 +448,13 @@ pub(crate) const fn pair_charges(cells: u16, data_credits: u32) -> Result<Option
 /// Routes one consumer cell keeps for its streams' steps out (ADR-0229 D3, D4): one a step staged,
 /// keyed by its peer and progress token and naming the connection its result reaches, so a node of
 /// `cells` cells holds at most `(cells − 1) × progress_credits` a cell. The ceiling, census name
-/// `reply-step-routes`, built whole before the cell serves. Unit: routes per consumer cell. Owner:
+/// `reply-step-routes`, filled while serving. Unit: routes per consumer cell. Owner:
 /// the plane's `PlaneFabric`. Crossing: a peer's count, tested before a step stages: the pump waits
 /// for a slot; the map's `Full` is derived never, and a mesh past
 /// [`FABRIC_PROGRESS_CREDITS_PER_PEER`] is refused at the build.
 pub const REPLY_STEP_ROUTES: Cap = Cap::entries::<
     { (CELLS_MAX - 1) * FABRIC_PROGRESS_CREDITS_PER_PEER },
->("reply-step-routes", CapFill::Assembly);
+>("reply-step-routes", CapFill::Serving);
 
 /// The step-route map's cap on a node of `cells` cells and `progress_credits` a peer: `(cells −
 /// 1) × progress_credits`, `None` at one cell, which stages no step.
