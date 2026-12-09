@@ -51,8 +51,8 @@ const STEP_BUDGET: StepBudget = StepBudget {
 /// What a stream reads and owns: its held version, the store its version
 /// is of (a numbered database or a named namespace), its measured emitter
 /// and its format options, which it keeps for its life as its own bytes
-/// (ADR-0229 D9), and its frame's header. The request's token is the first
-/// half of its `StreamId`.
+/// (ADR-0229 D9), the own bytes its open asked for them, and its frame's
+/// header. The request's token is the first half of its `StreamId`.
 #[derive(Debug)]
 pub(crate) struct StreamSource {
     request_token: FabricToken,
@@ -60,6 +60,7 @@ pub(crate) struct StreamSource {
     version: VersionKey,
     emit: LentEmit<Emit>,
     options: OwnedOptions,
+    own_bytes: u64,
     header: BulkHeader,
 }
 
@@ -128,6 +129,13 @@ impl BulkHeader {
 }
 
 impl StreamSource {
+    /// The heap bytes the stream keeps for its life, its own bytes: what
+    /// its emitter's walk keeps and its options (ADR-0229 D9, I23). The one
+    /// sum, which the open asks and each step's end reads.
+    fn heap_bytes(emit: &LentEmit<Emit>, options: &OwnedOptions) -> u64 {
+        emit.owned_bytes() + options.bytes.len() as u64
+    }
+
     /// The stream's id on the wire: its request's token over `generation`.
     fn stream(&self, generation: OwnerGeneration) -> StreamId {
         StreamId { request_token: self.request_token, owner_generation: generation.word() }
@@ -156,6 +164,11 @@ impl StreamSource {
         if last {
             chunks.extend_from_slice(TRAILER);
         }
+        // I23: no emit step grows what the open asked for.
+        debug_assert!(
+            Self::heap_bytes(&self.emit, &self.options) <= self.own_bytes,
+            "a stream's heap passed the own bytes its open asked",
+        );
         debug_assert!(chunks.len() <= REPLY_CHUNK_BYTES_MAX, "a step fits one chunk");
         Some(last)
     }
@@ -287,7 +300,13 @@ impl StreamMark {
             return WholeOpen::Inline;
         }
         let options = OwnedOptions::of(opts);
-        let own_bytes = emit.owned_bytes() + options.bytes.len() as u64;
+        // The plant: the open asks nothing for what its emitter keeps, so a
+        // nested document's stream holds frames no account charged.
+        let own_bytes = if cfg!(inf_canary_reply_emitter_uncharged) {
+            options.bytes.len() as u64
+        } else {
+            StreamSource::heap_bytes(&emit, &options)
+        };
         let versions = [version];
         let ask = OpenAsk { kind: StreamKind::Read, versions: &versions, own_bytes };
         let source = StreamSource {
@@ -296,6 +315,7 @@ impl StreamMark {
             version,
             emit,
             options,
+            own_bytes,
             header,
         };
         let mut producer = self.producer.borrow_mut();

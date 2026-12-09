@@ -135,6 +135,46 @@ fn a_remote_json_get_streams_to_a_slow_reader_byte_for_byte() {
     assert!(wire <= 2 * chunk, "the scratch keeps about one chunk: {wire} B");
 }
 
+/// A stream's open asks own bytes for what its emitter keeps (ADR-0229 D9,
+/// I23), read before its first step: the stream of a document two containers
+/// deep is charged the least charge. The control, a document one container
+/// deep, keeps no frames and is charged nothing.
+#[test]
+fn a_nested_documents_stream_is_charged_its_emitter_at_the_open() {
+    let flat: Vec<String> = (0..8_000).map(|i| format!("\"item-{i:08}-abcdefghij\"")).collect();
+    let flat = format!("[{}]", flat.join(",")).into_bytes();
+    let least = inf_store::limits::REPLY_RETAINED_CHARGE_BYTES_MIN;
+    for (doc, charge) in [(document(), least), (flat, 0)] {
+        let mut rig = Rig::new(2);
+        rig.accept(0, REMOTE);
+        rig.accept(1, LOCAL);
+        let key = rig.key_on(1, "doc");
+        send_pieces(&mut rig, 1, LOCAL, &frame(&[b"JSON.SET", &key, b"$", &doc]));
+        assert_eq!(read_reply(&mut rig, 1, LOCAL, 0, 5), b"+OK\r\n");
+        rig.send(0, REMOTE, &frame(&[b"JSON.GET", &key]));
+        let mut rounds = 0;
+        while rig.cells[1].plane.reply_streams_for_sim().1 == 0 {
+            assert!(rounds < ROUNDS_MAX, "the owner opened no stream");
+            rig.rounds(1);
+            rounds += 1;
+        }
+        let heard = rig.cells[1].plane.shared.observer.borrow().chunks.len();
+        assert_eq!(heard, 0, "engagement: the charge is read before any step");
+        let mut owner = rig.cells[1].plane.shared.store.borrow_mut();
+        let charged = owner.db_mut(0).cell_mut().holds().retained_charge_bytes();
+        drop(owner);
+        assert_eq!(
+            charged, charge,
+            "a nested document's stream charged the least charge at its open"
+        );
+        let mut want = format!("${}\r\n", doc.len()).into_bytes();
+        want.extend_from_slice(&doc);
+        want.extend_from_slice(b"\r\n");
+        let remote = read_reply(&mut rig, 0, REMOTE, 0, want.len());
+        assert!(remote == want, "the streamed reply is the document's text, byte for byte");
+    }
+}
+
 /// One FABRIC-IN that reads two consumers' `Next`s holds one chunk's bytes,
 /// not one a `Next` (L5): two cells' clients each hold a stream of the
 /// owner's document, the owner frozen while both stage their next step, so
