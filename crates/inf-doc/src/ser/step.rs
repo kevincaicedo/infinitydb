@@ -391,6 +391,17 @@ impl Emitter {
         self.examined
     }
 
+    /// The heap bytes this walk keeps: its frames' capacity and its key
+    /// table's. Every field is named, so a new one does not compile here
+    /// until it is counted or shown to own nothing (ADR-0229 D9).
+    pub(crate) fn owned_bytes(&self) -> u64 {
+        #[cfg(any(test, fuzzing))]
+        let Emitter { parents, top: _, base_depth: _, pending: _, keys, examined: _ } = self;
+        #[cfg(not(any(test, fuzzing)))]
+        let Emitter { parents, top: _, base_depth: _, pending: _, keys } = self;
+        crate::tape::capacity_bytes(parents).saturating_add(keys.owned_bytes())
+    }
+
     /// One step over `source`, the bytes this walk was rooted at. A step
     /// first finishes what the last one left in flight; each turn of its
     /// loop then runs at most one string and one value, checks the budgets
@@ -1314,10 +1325,32 @@ impl LentEmit<Measure> {
     }
 }
 
+/// The fields `owned_bytes` passes over own no heap: each is `Copy`, which
+/// no type that owns an allocation can be.
+const _: () = {
+    const fn copy<T: Copy>() {}
+    copy::<WalkFrame>();
+    copy::<Pending>();
+    copy::<DocRoot>();
+    copy::<OptsLen>();
+};
+
 impl LentEmit<Emit> {
     /// The length the emit pass writes: a RESP bulk's length.
     pub fn length(&self) -> u64 {
         self.phase.length
+    }
+
+    /// The heap bytes the emit keeps for its stream's life, a stream's own
+    /// bytes (ADR-0229 D9): its walk's frames and, interned, its key
+    /// table's places, each vector's capacity by its element's size. The
+    /// measure that ended in this emit sized them and the emit re-roots
+    /// the same walk, whose `begin` keeps its allocation, so no emit step
+    /// grows them: the sum read here at the measure's end holds to the end.
+    pub fn owned_bytes(&self) -> u64 {
+        let LentEmit { doc_len: _, phase } = self;
+        let Emit { emitter, root: _, opts_len: _, length: _, emitted: _ } = phase;
+        emitter.owned_bytes()
     }
 
     /// One step of the emit over `doc`, lent for this step, into `sink`:
