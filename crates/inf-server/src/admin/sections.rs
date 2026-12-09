@@ -948,6 +948,8 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_window_refused:{}", idx.window_refused));
         // A loss's parked walks this cell queued again (ADR-0216 D5).
         push(text, &format!("idx_cell_restarts:{}", idx.cell_restarts));
+        // Rebuilds a loss or a degrade asked of the node (ADR-0216 D6).
+        push(text, &format!("idx_rebuild_requests:{}", idx.rebuild_requests));
         // Stop marks (ADR-0227 D21): copies a mark parked, copies it spared
         // (their bit set), and two gauges: this cell's marks standing, and
         // converged copies whose word waits for the log.

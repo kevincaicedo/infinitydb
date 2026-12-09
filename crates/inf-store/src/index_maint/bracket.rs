@@ -45,8 +45,9 @@ pub enum RebuildRequest {
     /// A loss closed the index here; whether it asks is the catalog's to
     /// say, which the keyspace reads at the same guard's exit.
     Owed,
-    /// The replica read `Ready` at the loss: the node-wide `Rebuild` delta
-    /// (a new generation) is asked for, every cell re-walking.
+    /// The replica read `Ready` at the loss, or a degrade vetoed the
+    /// converged tree (ADR-0216 D6): the node-wide `Rebuild` delta (a new
+    /// generation) is asked for, every cell re-walking.
     Asked,
     /// The loss parked this cell's walk of an index whose replica is not
     /// `Ready`: the cell's next tick requeues it at its generation, its walk

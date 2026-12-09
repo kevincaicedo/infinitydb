@@ -164,6 +164,9 @@ pub struct IdxCounters {
     /// Walks a loss parked that this cell's tick queued again at their
     /// generation (ADR-0216 D5).
     pub cell_restarts: u64,
+    /// Rebuilds asked of the node: a loss on a `Ready` replica, a degrade of
+    /// a converged tree (ADR-0216 D6).
+    pub rebuild_requests: u64,
     /// Copies a stop mark of their generation parked (ADR-0227 D21 rule 1).
     pub stop_parked: u64,
     /// Copies a mark of their generation found with their bit set, and left
@@ -206,6 +209,7 @@ impl IdxCounters {
         self.prospect_refused += other.prospect_refused;
         self.meter_removal_degraded += other.meter_removal_degraded;
         self.cell_restarts += other.cell_restarts;
+        self.rebuild_requests += other.rebuild_requests;
         self.stop_parked += other.stop_parked;
         self.stop_spared += other.stop_spared;
     }

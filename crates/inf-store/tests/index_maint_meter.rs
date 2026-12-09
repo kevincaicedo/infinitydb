@@ -2649,7 +2649,8 @@ fn a_mark_replaces_a_loss_alone() {
     let loss = AttachState::Parked(ParkedBy::Stop(StopCause::Loss));
     assert_eq!(phase(&ks, 1), loss, "VACUOUS: the loss parks the walk");
     assert!(mark(&mut ks, 1, 2));
-    assert_eq!(phase(&ks, 1), AttachState::Parked(ParkedBy::Mark(CellId(2))));
+    let by_mark = AttachState::Parked(ParkedBy::Mark(CellId(2)));
+    assert_eq!(phase(&ks, 1), by_mark, "a loss's park the mark replaces");
     // Two marks of one generation: the first stands.
     assert!(mark(&mut ks, 1, 1));
     assert_eq!(phase(&ks, 1), AttachState::Parked(ParkedBy::Mark(CellId(2))));
@@ -3790,4 +3791,84 @@ fn a_converged_copys_word_waits_for_its_log_through_the_walks_end() {
     ks.idx_note_log(IdxLog { staged: 44, durable: 40 });
     assert!(reported(&ks), "the word once the log covers the walk's end");
     assert_eq!(ks.idx_words_waiting_log(), 0);
+}
+
+/// A degrade of a converged copy (ADR-0216 D6): its word leaves the board at
+/// the veto, and it asks the node-wide rebuild a loss on a `Ready` replica
+/// asks, counted once. Planted, it asks nothing and the vetoed copy waits for
+/// an operator (`inf_canary_ddl_degrade_asks_nothing`, falsifier 7's
+/// control), or it keeps its word (`inf_canary_ddl_word_kept_on_veto`).
+#[test]
+fn a_degrade_of_a_converged_copy_asks_the_rebuild_and_withdraws_its_word() {
+    let mut ks = in_turn(4, &[1], 1024);
+    settle(&mut ks, &[1], 64);
+    assert_eq!(phase(&ks, 1), AttachState::Converged, "VACUOUS: the walk converges");
+    let ranks = ks.idx_slot_ranks();
+    let slot = ranks.slot(IndexId(1)).expect("a slot");
+    let word = |ks: &Keyspace| ks.idx_ready_reports(&ranks).any(|(s, _)| s == slot);
+    assert!(word(&ks), "VACUOUS: the converged copy's word stands");
+    put_tripped(&mut ks, b"t", r#"{"a":[9],"b":9}"#);
+    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the trip vetoes the converged copy");
+    assert!(!word(&ks), "the word leaves the board at the veto");
+    let asked = ks.idx_rebuild_request(NS, IndexId(1));
+    let red = "a degrade of a converged tree asks the rebuild";
+    assert_eq!(asked, Some(inf_store::RebuildRequest::Asked), "{red}");
+    assert_eq!(ks.idx_counters_total().rebuild_requests, 1, "asked once");
+}
+
+/// A stop mark's park (ADR-0227 D21 rules 1, 3; D18): it takes the copy's
+/// *kept* and drops its request, an asked rebuild (a degrade's) and a
+/// restart owed (a loss's) alike, so no parked copy walks again before a
+/// `REBUILD`. Planted, the park keeps *kept*
+/// (`inf_canary_ddl_fan_keeps_kept`), the asked rebuild
+/// (`inf_canary_ddl_fan_keeps_asked`) or the restart
+/// (`inf_canary_ddl_fan_keeps_restart`).
+#[test]
+fn a_mark_takes_kept_and_every_request_of_the_copy_it_parks() {
+    use inf_store::RebuildRequest;
+    let request = |ks: &Keyspace| ks.idx_rebuild_request(NS, IndexId(1));
+    let mut ks = in_turn(4, &[1], 1024);
+    settle(&mut ks, &[1], 64);
+    put_tripped(&mut ks, b"t", r#"{"a":[9],"b":9}"#);
+    assert_eq!(request(&ks), Some(RebuildRequest::Asked), "VACUOUS: the degrade asks");
+    assert_eq!(ks.idx_kept(NS, IndexId(1)), Some(true), "VACUOUS: the swept copy is kept");
+    assert!(mark(&mut ks, 1, 2));
+    assert_eq!(phase(&ks, 1), AttachState::Parked(ParkedBy::Mark(CellId(2))));
+    assert_eq!(ks.idx_kept(NS, IndexId(1)), Some(false), "the mark's park takes kept");
+    assert_eq!(request(&ks), Some(RebuildRequest::None), "the mark drops the asked rebuild");
+    let mut ks = in_turn(4, &[1], 1024);
+    ks.idx_backfill_tick(NOW, SLICE);
+    lose(&mut ks, b"d0");
+    assert_eq!(request(&ks), Some(RebuildRequest::Restart), "VACUOUS: the loss owes the restart");
+    assert!(mark(&mut ks, 1, 2));
+    assert_eq!(request(&ks), Some(RebuildRequest::None), "the mark drops the restart owed");
+    ks.idx_backfill_tick(NOW, SLICE);
+    let by_mark = AttachState::Parked(ParkedBy::Mark(CellId(2)));
+    assert_eq!(phase(&ks, 1), by_mark, "a copy the mark parked walks again");
+}
+
+/// A copy that has read `Ready` stops alone (ADR-0227 D21 rule 2; OD-A1-4
+/// (c)): a `REBUILD`'s apply leaves its bit, and the rebuilt walk's stop on its
+/// own measure reports no mark. Planted, the apply clears the bit
+/// (`inf_canary_ddl_rebuild_clears_served`), or the reporter ignores it
+/// (`inf_canary_ddl_reporter_ignores_bit`).
+#[test]
+fn a_copy_that_read_ready_stops_alone_and_marks_nothing() {
+    let json = format!(r#"{{"a":{},"b":{}}}"#, array(60, "0"), array(60, "1"));
+    let mut ks = keyspace(&["$.a[*]".to_string()]);
+    set_root(&mut ks, &parse(&json));
+    declare(&mut ks, 2, "$.b[*]");
+    settle(&mut ks, &[1, 2], 16);
+    assert_eq!(phase(&ks, 2), AttachState::Converged, "VACUOUS: the first walk converges");
+    ks.idx_registry_mut().set_catalog_state(IndexId(2), IndexState::Ready).expect("the flip");
+    ks.idx_rebuild(IndexId(2), 3).expect("a ready index rebuilds");
+    let served = ks.idx_registry().served(IndexId(2));
+    assert_eq!(served, Some(true), "a REBUILD's apply leaves the bit");
+    let limits = MaintLimits { key_bytes_max: 800, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(limits);
+    settle(&mut ks, &[1, 2], 16);
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "VACUOUS: the rebuilt walk stops");
+    let marks = ks.idx_stop_reports(&ks.idx_slot_ranks()).count();
+    assert_eq!(marks, 0, "a copy that has read Ready marks nothing");
+    assert_eq!(ks.idx_stop_mark(NS, IndexId(2)), None, "LIST reads no mark");
 }

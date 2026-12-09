@@ -133,8 +133,10 @@ impl Keyspace {
         if spec.generation != pair.generation {
             return Err(IndexError::Unknown);
         }
+        // The plant: the leg reserves no slot, so a full queue meets the
+        // apply after the catalog's swap.
         #[cfg(feature = "doc")]
-        if !self.idx_reclaim.has_room() {
+        if !self.idx_reclaim.has_room() && !cfg!(inf_canary_ddl_drop_ignores_full_queue) {
             return Err(IndexError::ReclaimFull);
         }
         Ok(IdxDropReserved { pair })
@@ -478,22 +480,38 @@ impl Keyspace {
         &'a self,
         ranks: &'a crate::IdxSlotRanks,
     ) -> impl Iterator<Item = (usize, u64)> + 'a {
-        use crate::index_maint::{AttachState, ParkedBy, StopCause};
         self.indexes.iter().filter_map(move |spec| {
-            // The plant: a stop reports no mark.
-            if cfg!(inf_canary_ddl_stop_reports_nothing)
-                || self.indexes.served(spec.id).unwrap_or(true)
-            {
-                return None;
-            }
-            let own = matches!(
-                self.idx_phase(spec.ns, spec.id),
-                Some(AttachState::Parked(ParkedBy::Stop(
-                    StopCause::OwnMeasure | StopCause::Shortage
-                )))
-            );
-            own.then(|| ranks.slot(spec.id).map(|slot| (slot, spec.generation))).flatten()
+            let generation = self.idx_stop_mark(spec.ns, spec.id)?;
+            ranks.slot(spec.id).map(|slot| (slot, generation))
         })
+    }
+
+    /// The generation of the stop mark `(ns, id)`'s copy here stands for
+    /// (ADR-0227 D21 rules 1, 2): parked by its own measure or shortage, its
+    /// bit clear. `LIST`'s cell and step (4)'s row read it.
+    #[cfg(feature = "doc")]
+    #[must_use]
+    pub fn idx_stop_mark(&self, ns: NsId, id: IndexId) -> Option<u64> {
+        use crate::index_maint::{AttachState, ParkedBy, StopCause};
+        // The plants: a stop reports no mark; the reporter ignores its bit,
+        // and a copy that has served marks the others.
+        let served =
+            self.indexes.served(id).unwrap_or(true) && !cfg!(inf_canary_ddl_reporter_ignores_bit);
+        if cfg!(inf_canary_ddl_stop_reports_nothing) || served {
+            return None;
+        }
+        let own = matches!(
+            self.idx_phase(ns, id),
+            Some(AttachState::Parked(ParkedBy::Stop(StopCause::OwnMeasure | StopCause::Shortage)))
+        );
+        own.then(|| self.indexes.get_by_id(id).map(|spec| spec.generation)).flatten()
+    }
+
+    /// Whether `(ns, id)`'s copy here is *kept* (ADR-0227 D18): `LIST`'s cell.
+    #[cfg(feature = "doc")]
+    #[must_use]
+    pub fn idx_kept(&self, ns: NsId, id: IndexId) -> Option<bool> {
+        self.existing_store(ns).and_then(|s| s.idx.kept(id))
     }
 
     /// Whether `(ns, id)`'s copy here may report its word (ADR-0216 D7 as
@@ -511,11 +529,17 @@ impl Keyspace {
     /// Converged copies whose word waits for the log (`idx_words_waiting_log`).
     #[cfg(feature = "doc")]
     pub fn idx_words_waiting_log(&self) -> u64 {
-        let waiting = |spec: &crate::IndexSpec| {
-            let word = self.existing_store(spec.ns).and_then(|store| store.idx.word(spec.id));
-            word.is_some_and(|(open, walk_end)| open && walk_end > self.idx_log.durable)
-        };
-        self.indexes.iter().filter(|spec| waiting(spec)).count() as u64
+        self.indexes.iter().filter(|spec| self.idx_word_waits_log(spec.ns, spec.id)).count() as u64
+    }
+
+    /// Whether `(ns, id)`'s copy here is converged and open, its word
+    /// waiting for the log to be durable through its walk's end (ADR-0227
+    /// D21 rule 5): `LIST`'s `waiting_log` cell.
+    #[cfg(feature = "doc")]
+    #[must_use]
+    pub fn idx_word_waits_log(&self, ns: NsId, id: IndexId) -> bool {
+        let word = self.existing_store(ns).and_then(|store| store.idx.word(id));
+        word.is_some_and(|(open, walk_end)| open && walk_end > self.idx_log.durable)
     }
 
     /// The cell's restart of a loss (ADR-0216 D5; ADR-0223 A2 rule 9): the
@@ -852,6 +876,27 @@ mod tests {
         for state in [IndexState::Backfilling, IndexState::Ready] {
             ks.indexes.set_catalog_state(id, state).expect("an admitted edge");
         }
+    }
+
+    /// A `DROP`'s validate leg reserves the slot its apply moves the tree
+    /// into (ADR-0216 D9): with every slot holding a retired tree it refuses
+    /// `ReclaimFull` and changes nothing, so no swap is sent that the apply
+    /// could not finish. Planted, the leg passes and the apply meets the
+    /// full queue after the catalog's swap
+    /// (`inf_canary_ddl_drop_ignores_full_queue`).
+    #[test]
+    fn a_drop_finds_the_reclaim_queue_full_in_its_validate_leg() {
+        let mut ks = Keyspace::new(crate::StoreConfig::default());
+        declare(&mut ks, DB, ID);
+        let mut issuer = crate::instance::InstanceIssuer::new();
+        while ks.idx_reclaim.has_room() {
+            let tree = crate::index_registry::IndexTree::new(IndexKeyType::I64, issuer.mint());
+            assert!(ks.idx_reclaim.push(tree), "VACUOUS: a slot takes a tree");
+        }
+        let pair = IndexPair { id: ID, generation: 1 };
+        let refused = ks.idx_drop_validate(pair).map(|_| ());
+        assert_eq!(refused, Err(IndexError::ReclaimFull), "a full queue refuses the validate leg");
+        assert!(ks.indexes.get_by_id(ID).is_some(), "the refused leg changed nothing");
     }
 
     fn ns_spec(id: u32, name: &[u8], mode: NsMode) -> NsSpec {

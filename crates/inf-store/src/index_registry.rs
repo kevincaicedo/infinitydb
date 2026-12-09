@@ -653,6 +653,11 @@ impl IndexRegistry {
         entry.spec.generation = new_generation;
         entry.spec.state = IndexState::Backfilling;
         entry.cell_state = IndexState::Backfilling;
+        // A `REBUILD` leaves the bit (ADR-0227 D21 rule 2's reverse case).
+        // The plant: it clears it, and the new generation's stop marks.
+        if cfg!(inf_canary_ddl_rebuild_clears_served) {
+            entry.served = false;
+        }
         self.epoch += 1;
         Ok(())
     }

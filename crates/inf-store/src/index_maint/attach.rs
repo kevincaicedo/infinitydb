@@ -424,7 +424,16 @@ impl AttachTable {
             Requeue::Rebuild(generation) => {
                 debug_assert!(generation > entry.generation, "a rebuild raises the generation");
                 entry.generation = generation;
-                entry.rebuild = RebuildRequest::None;
+                // The request goes with the old generation, on every cell
+                // (ADR-0216 D6); the window stays until the walk ends. The
+                // plants: the apply keeps an asked request, so one loss runs
+                // a second rebuild; the apply opens the window.
+                if !cfg!(inf_canary_ddl_apply_keeps_asked) {
+                    entry.rebuild = RebuildRequest::None;
+                }
+                if cfg!(inf_canary_ddl_apply_clears_window) {
+                    entry.lost_rebuild = false;
+                }
                 // The plant: a closed index's rebuild keeps the tree the loss
                 // left stale, so the walk's inserts land beside its entries.
                 if !entry.lost_rebuild || !cfg!(inf_canary_rebuild_keeps_tree) {
@@ -450,8 +459,14 @@ impl AttachTable {
                 }
                 entry.rebuild = RebuildRequest::None;
                 entry.empty(issuer);
+                // The plant: the restart keeps the loss's veto, so no walk
+                // begins and the copy stays closed.
+                if cfg!(inf_canary_ddl_restart_keeps_veto) {
+                    return;
+                }
             }
         }
+        self.refresh_lost();
         self.states.set_state(at, AttachState::Queued);
     }
 
@@ -582,7 +597,11 @@ impl AttachTable {
         let state = self.states.state(ord);
         if cause == StopCause::Loss {
             entry.lost_rebuild = true;
-            entry.rebuild = RebuildRequest::Owed;
+            // One request an index: a request standing (a degrade's, a
+            // restart owed) answers this loss too.
+            if entry.rebuild == RebuildRequest::None {
+                entry.rebuild = RebuildRequest::Owed;
+            }
             self.lost |= 1 << ord;
         }
         let entry = &mut self.entries[ord];
@@ -595,7 +614,19 @@ impl AttachTable {
                 self.states.set_state(ord, AttachState::Parked(ParkedBy::Stop(cause)));
                 self.parked += 1;
             }
-            AttachState::Converged => self.states.set_state(ord, AttachState::Vetoed),
+            AttachState::Converged => {
+                self.states.set_state(ord, AttachState::Vetoed);
+                // A degrade after the walk ended asks the rebuild a loss on a
+                // `Ready` replica asks (ADR-0216 D6). The plant: it asks
+                // nothing, and the vetoed copy waits for an operator.
+                let asks = cause != StopCause::Loss
+                    && entry.rebuild == RebuildRequest::None
+                    && !cfg!(inf_canary_ddl_degrade_asks_nothing);
+                if asks {
+                    entry.rebuild = RebuildRequest::Asked;
+                    entry.counters.rebuild_requests += 1;
+                }
+            }
             // The plant: a loaded tree's stop leaves the loaded trees served.
             AttachState::Loaded if cfg!(inf_canary_loaded_stop_kept) => return,
             AttachState::Loaded => return self.discard_loaded(),
@@ -644,8 +675,14 @@ impl AttachTable {
                 self.defect("a boot's loaded tree is parked at its commit, not before");
                 return false;
             }
+            // The plant: a loss's park keeps its cause, so `LIST` reads a
+            // degrade where an operator's `REBUILD` is owed to a mark.
+            AttachState::Parked(ParkedBy::Stop(StopCause::Loss))
+                if !cfg!(inf_canary_ddl_mark_keeps_loss) =>
+            {
+                ParkedBy::Mark(marker)
+            }
             // The plant: a mark overwrites any cause.
-            AttachState::Parked(ParkedBy::Stop(StopCause::Loss)) => ParkedBy::Mark(marker),
             AttachState::Parked(cause) if !cfg!(inf_canary_mark_overwrites_cause) => cause,
             AttachState::Building(_) => {
                 self.parked += 1;
@@ -664,13 +701,25 @@ impl AttachTable {
         // The plant: a strike outlives the mark's park, and its walk's end
         // counts a bit the mark took.
         let struck = matches!(self.states.kept(at), Kept::Struck(_));
-        if !(cfg!(inf_canary_mark_counts_strike) && struck) {
+        // The plant: the park leaves *kept*, so the parked copy's holders
+        // refuse what it can no longer measure (ADR-0227 D18).
+        if !(cfg!(inf_canary_mark_counts_strike) && struck) && !cfg!(inf_canary_ddl_fan_keeps_kept)
+        {
             self.states.set_kept(at, Kept::No);
         }
         self.states.set_state(at, AttachState::Parked(by));
         // Every request is dropped: a restart owed or an asked rebuild would
         // walk into the same stop (ADR-0227 D21 rule 3). The window stays.
-        self.entries[at].rebuild = RebuildRequest::None;
+        // The plants: the park keeps an asked rebuild, or a restart owed.
+        let entry = &mut self.entries[at];
+        let kept = match entry.rebuild {
+            RebuildRequest::Asked => cfg!(inf_canary_ddl_fan_keeps_asked),
+            RebuildRequest::Restart => cfg!(inf_canary_ddl_fan_keeps_restart),
+            RebuildRequest::None | RebuildRequest::Owed => false,
+        };
+        if !kept {
+            entry.rebuild = RebuildRequest::None;
+        }
         true
     }
 
@@ -687,7 +736,9 @@ impl AttachTable {
         let Some(at) = self.find(id).filter(|&at| self.entries[at].generation == generation) else {
             return;
         };
-        if served {
+        // The plant: the reader ignores its own bit, and parks a copy that has
+        // served (OD-A1-4 (c)).
+        if served && !cfg!(inf_canary_ddl_fan_parks_served) {
             let entry = &mut self.entries[at];
             entry.counters.stop_spared += u64::from(entry.spared_at != generation);
             entry.spared_at = generation;
@@ -710,9 +761,18 @@ impl AttachTable {
     /// window open, and the walk's end its log must reach.
     pub(crate) fn word(&self, id: IndexId) -> Option<(bool, u64)> {
         let at = self.find(id)?;
-        let open =
-            self.states.state(at) == AttachState::Converged && !self.entries[at].lost_rebuild;
+        // The plant: a vetoed tree keeps its word.
+        let state = self.states.state(at);
+        let converged = state == AttachState::Converged
+            || (cfg!(inf_canary_ddl_word_kept_on_veto) && state == AttachState::Vetoed);
+        let open = converged && !self.entries[at].lost_rebuild;
         Some((open, self.entries[at].walk_end))
+    }
+
+    /// Whether `id`'s copy is *kept* (ADR-0227 D18): a struck copy keeps
+    /// its bit until the striking walk ends. `LIST`'s cell.
+    pub(crate) fn kept(&self, id: IndexId) -> Option<bool> {
+        self.find(id).map(|at| self.states.kept(at) != Kept::No)
     }
 
     /// `FLUSH*`: every tree emptied, every state as it was.
@@ -764,9 +824,12 @@ impl AttachTable {
             let loss_parked =
                 self.states.state(at) == AttachState::Parked(ParkedBy::Stop(StopCause::Loss));
             let entry = &mut self.entries[at];
-            entry.rebuild = if replica_ready(entry.id) {
+            let ready = replica_ready(entry.id);
+            // The plant: a loss on a `Ready` replica asks nothing.
+            entry.rebuild = if ready && !cfg!(inf_canary_ddl_loss_asks_nothing) {
+                entry.counters.rebuild_requests += 1;
                 RebuildRequest::Asked
-            } else if loss_parked {
+            } else if loss_parked && !ready {
                 RebuildRequest::Restart
             } else {
                 RebuildRequest::None

@@ -951,6 +951,11 @@ impl CellIndexes {
         self.table.word(id)
     }
 
+    /// [`AttachTable::kept`].
+    pub(crate) fn kept(&self, id: IndexId) -> Option<bool> {
+        self.table.kept(id)
+    }
+
     /// The tick's restarts (ADR-0216 D5): answers how many it queued.
     pub(crate) fn restart_owed(&mut self, issuer: &mut InstanceIssuer) -> u32 {
         self.table.restart_owed(issuer)

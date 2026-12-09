@@ -318,8 +318,10 @@ fn a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks() {
     // The rebuild's apply, as the fan will run it: the veto and the request
     // go, the window stays until the walk it starts ends.
     ks.idx_rebuild(IDX_V, 10).expect("Ready rebuilds");
-    assert_eq!(ks.idx_rebuild_request(DB0, IDX_V), Some(RebuildRequest::None), "the apply");
-    assert_eq!((ks.idx_degraded(DB0, IDX_V), closed(&ks, IDX_V)), (Some(false), 1));
+    let request = ks.idx_rebuild_request(DB0, IDX_V);
+    assert_eq!(request, Some(RebuildRequest::None), "the apply clears the request");
+    let window = (ks.idx_degraded(DB0, IDX_V), closed(&ks, IDX_V));
+    assert_eq!(window, (Some(false), 1), "the apply lowers the veto and leaves the window");
     let walking = attempt(&mut ks, DB0, b"j", None, r#"{"v":5,"w":5}"#);
     assert_eq!(walking, Err(IdxMaintRefusal::RebuildWindowWalking), "its rebuild will walk");
     walk(&mut ks, BackfillBudget::default());
