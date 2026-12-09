@@ -1191,7 +1191,9 @@ footer  := tag 0x02 · section_count u32 · records_total u64 · ns_count u32 ·
     two `Acquire` loads. An effect that happens before the issue of `e`
     happens before every checkpoint begun after a load of
     `requested(cell) ≥ e`. Loom checks it on the same types.
-  - Cells never fold the whole board. Each cell sweeps it, at most 64 slots
+  - (ADR-0228, not built: a slot gains a refused epoch and a `held` word, the
+    sweep's fold a pair, and the park guard reads both answers.)
+    Cells never fold the whole board. Each cell sweeps it, at most 64 slots
     per MAINTAIN turn (`limits::CKPT_BOARD_VISITS_PER_TURN`, one Maintenance
     unit, MAINTAIN's first budgeted step), folding the minimum, a `u128`
     sum and the newest publication time; a completed sweep publishes its
