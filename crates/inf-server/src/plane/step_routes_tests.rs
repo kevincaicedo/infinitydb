@@ -200,3 +200,26 @@ fn a_reply_over_one_chunk_answered_whole_is_counted() {
     );
     assert_eq!(plane.eager_over_chunk(), 2, "each reply over one chunk counted once");
 }
+
+/// I32 (plant `grant_only_at_result`): a fresh step stages while the free
+/// slots exceed the grants given, a grant offered and unclaimed beside it;
+/// no pump waits beside a slot free beyond the grants.
+#[test]
+fn a_fresh_step_stages_beside_a_grant_while_a_slot_is_free() {
+    let (mut plane, mut peers) = plane_of(2);
+    let peer = CellId(1);
+    fresh(&mut plane, peer, 1).expect("first slot");
+    fresh(&mut plane, peer, 2).expect("second slot");
+    plane.join_step(peer);
+    answer(&mut plane, &mut peers[0], 1);
+    answer(&mut plane, &mut peers[0], 1);
+    assert_eq!(plane.steps_for_sim(peer), (0, 0, 1), "engagement: a grant given, two slots free");
+    let staged = fresh(&mut plane, peer, 3);
+    assert_eq!(staged, Ok(()), "a slot free beyond the grants stages fresh");
+    let grant = plane.claim_step(peer).expect("the waiter claims its grant");
+    plane
+        .stream_step(StepTurn::Granted(grant), conn(4), stream(), 0, StreamAction::Next)
+        .expect("a grant stages");
+    answer(&mut plane, &mut peers[0], 2);
+    assert_eq!(plane.steps_for_sim(peer), (0, 0, 0), "quiescent: no route, waiter or grant");
+}

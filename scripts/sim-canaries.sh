@@ -2372,9 +2372,15 @@ ordered_rows=(
   # A close owes its open stream's Cancel (ADR-0229 D5, I33). Planted, the close stages none, so
   # the producer's slot stays in use after the close drains.
   "inf_canary_reply_route_close_drops_cancel crate-test inf-server lib a_close_mid_stream_cancels_its_stream freed the owner's slot"
+  # A route slot is freed when its result is read (I24). Planted, when its chunk is consumed, so a
+  # woken waiter stages into a full table and I24's assert reads it.
+  "inf_canary_reply_route_freed_at_consume crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order a grant holds a slot"
   # A claimed step grant dropped unstaged passes to the next waiter (ADR-0229 D3).
   # Planted, it passes to nobody and stays given, so a slot is lost at quiescence.
   "inf_canary_reply_route_grant_dropped_lost crate-test inf-server lib a_dropped_grant_passes_to_the_next_waiter passes to the next waiter"
+  # No pump waits while the free route slots exceed the grants given (I32). Planted, a pump that
+  # finds a grant held waits beside a free slot, and only a result grants it.
+  "inf_canary_reply_route_grant_only_at_result crate-test inf-server lib a_fresh_step_stages_beside_a_grant_while_a_slot_is_free stages fresh"
   # A step's route is keyed by its peer and token (I24). Planted, by the token alone, so another
   # pair's live token takes this pair's route.
   "inf_canary_reply_route_key_drops_peer crate-test inf-server lib step_routes_keyed_by_peer another pair's live token is a stray"

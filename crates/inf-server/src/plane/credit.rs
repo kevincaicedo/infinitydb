@@ -1038,7 +1038,10 @@ impl StepRoutes {
                 // The plant: a fresh step barges a waiter for a free slot.
                 let barges = cfg!(inf_canary_reply_route_step_barges);
                 let behind = peer.waiting > peer.offered && !barges;
-                !behind && peer.free(self.credits) > peer.granted()
+                // The plant: a pump that finds a grant held waits beside a
+                // free slot, and only a result grants it.
+                let held = cfg!(inf_canary_reply_route_grant_only_at_result) && peer.granted() > 0;
+                !behind && !held && peer.free(self.credits) > peer.granted()
             }
         }
     }
@@ -1075,7 +1078,12 @@ impl StepRoutes {
             return Some(route.conn);
         }
         debug_assert!(peer.out > 0, "a route out is counted at its peer");
-        peer.out -= 1;
+        // The plant: the slot is freed when the entry consumes its chunk,
+        // not at the result's read, so a woken waiter stages into a full
+        // table.
+        if !cfg!(inf_canary_reply_route_freed_at_consume) {
+            peer.out -= 1;
+        }
         Some(route.conn)
     }
 
