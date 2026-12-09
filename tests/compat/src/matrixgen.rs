@@ -24,7 +24,7 @@
 // nextest-stall-default: this file creates and writes no namespace; it names the
 // tiering keys only in the text of the compatibility matrix it renders.
 
-use inf_wire::{COMMANDS, CmdFlags};
+use inf_wire::{COMMANDS, CmdFlags, Forms};
 
 use crate::candidate::Candidate;
 use crate::json_oracle::{
@@ -73,8 +73,9 @@ const fn d(
     Declared { name, status, since, note }
 }
 
-/// The compatibility declaration, one row per registry command (enforced
-/// 1:1 against `inf_wire::COMMANDS` by [`rows`]).
+/// The compatibility declaration, one row per registry command and per
+/// command-table row (enforced 1:1 against `inf_wire::COMMANDS` and
+/// `inf_wire::rows()` by [`rows`]).
 pub static DECLARED: &[Declared] = &[
     d("PING", Status::Full, "M0", ""),
     d("ECHO", Status::Full, "M0", ""),
@@ -415,6 +416,15 @@ pub static DECLARED: &[Declared] = &[
          while its cell's first subscription waits for its owner (M4.5-S57, before the first \
          public tag); SHARDCHANNELS / SHARDNUMSUB \
          arrive with sharded pub/sub (M3 cut line)",
+    ),
+    d(
+        "INF.IDX",
+        Status::Extension,
+        "M4.5",
+        "secondary-index declaration and catalog (ADR-0216): `CREATE <name> ON <ns> PATH \
+         <path> TYPE <type>`, `DROP <name> ON <ns>`, `LIST`, `REBUILD <name> ON <ns>`; a \
+         command-table row of sub-rows (ADR-0143 A2.1); an index is declared on a named \
+         namespace only",
     ),
     d(
         "INF.NS",
@@ -764,15 +774,26 @@ pub fn classify_corpus(mut candidate: Candidate) -> Vec<bool> {
 /// command without a declaration, or a `full` claim without byte-compared
 /// evidence, fails the build's test run).
 pub fn rows() -> Vec<CommandRow> {
+    let table = inf_wire::rows();
     assert_eq!(
-        COMMANDS.len(),
+        COMMANDS.len() + table.len(),
         DECLARED.len(),
-        "every registry command needs a compat declaration (and vice versa)"
+        "every registry command and table row needs a compat declaration (and vice versa)"
     );
     let evidence = classify_corpus(Candidate::new());
     let mut no_evidence: Vec<String> = Vec::new();
-    let mut rows = Vec::with_capacity(COMMANDS.len());
-    for meta in &COMMANDS {
+    let mut rows = Vec::with_capacity(DECLARED.len());
+    let commands = COMMANDS.iter().map(|meta| Listed {
+        name: meta.name,
+        arity: meta.arity,
+        flags: meta.flags,
+    });
+    let table = table.iter().map(|row| Listed {
+        name: row.name,
+        arity: table_arity(&row.forms),
+        flags: CmdFlags::NONE,
+    });
+    for meta in commands.chain(table) {
         let declared = DECLARED
             .iter()
             .find(|d| d.name == meta.name)
@@ -862,6 +883,24 @@ pub fn rows() -> Vec<CommandRow> {
         no_evidence.join(", ")
     );
     rows
+}
+
+/// A command as the matrix lists it: a registry command's columns, or a
+/// table row's.
+struct Listed {
+    name: &'static str,
+    arity: i8,
+    flags: CmdFlags,
+}
+
+/// A table row's arity as `COMMAND` lists it (ADR-0143 A2.1): a plain
+/// form's or a base's own; a row of sub-rows alone at least its name and
+/// one word, −2.
+fn table_arity(forms: &Forms) -> i8 {
+    match forms {
+        Forms::Plain(form) | Forms::SubsOrOther { base: form, .. } => form.arity,
+        Forms::Subs { .. } => -2,
+    }
 }
 
 /// Command families not yet implemented, with their owning milestone (the

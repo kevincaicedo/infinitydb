@@ -833,6 +833,22 @@ pub static MATRIX: &[Case] = &[
         &["INF.IDX", "LIST"],
         "InfinityDB extension (M4.5-S10): the node's fold of every cell's rows",
     ),
+    skip(
+        &["INF.IDX", "DROP", "by_price", "ON", "docs"],
+        "InfinityDB extension (M4.5-S10, ADR-0216 D3, D9): the record retired, every cell's \
+         tree detached into its reclaim queue and freed by MAINTAIN after the reply",
+    ),
+    skip(
+        &["INF.IDX", "REBUILD", "by_price", "ON", "docs"],
+        "InfinityDB extension (M4.5-S10, ADR-0216 D3): a new generation, every cell's tree \
+         truncated in place and walked again",
+    ),
+    skip(
+        &["INF.IDX", "CREATE", "by_price", "ON", "db0", "PATH", "$.price", "TYPE", "f64"],
+        "InfinityDB deviation (M4.5-S10, owner M4.5-S10, expiry its Done): an index on a \
+         numbered database (`db0` to `db15`) is refused `ERR indexes on numbered databases \
+         are not supported`; no record designs one",
+    ),
     // --- INF.NS tiering keys (M4-S19, ADR-0062 — extension) ---
     skip(
         &["INF.NS", "CREATE", "hot", "MODE", "durable", "MEM-BUDGET", "64mb"],
