@@ -225,6 +225,10 @@ pub(super) struct Link {
     /// Canary: the pushes held behind the replies the pump owes.
     #[cfg(inf_canary_push_hold_behind_pending)]
     held_push: Vec<OwnedReply>,
+    /// The plant's copy of the buffer its last send took, which a
+    /// cancellation frees while that send is in flight.
+    #[cfg(inf_canary_reply_send_freed_on_cancel)]
+    pub(super) planted_send: Option<BufferId>,
 }
 
 impl Link {
@@ -241,6 +245,8 @@ impl Link {
             self_push: Vec::new(),
             #[cfg(inf_canary_push_hold_behind_pending)]
             held_push: Vec::new(),
+            #[cfg(inf_canary_reply_send_freed_on_cancel)]
+            planted_send: None,
         }
     }
 
@@ -1169,6 +1175,8 @@ impl Conn {
             self_push: _,
             #[cfg(inf_canary_push_hold_behind_pending)]
                 held_push: _,
+            #[cfg(inf_canary_reply_send_freed_on_cancel)]
+                planted_send: _,
         } = link;
         let stalled = clock.now < clock.stall_end;
         let unoffered = !out.is_empty() && !*send_inflight;

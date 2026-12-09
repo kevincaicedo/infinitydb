@@ -2417,6 +2417,10 @@ ordered_rows=(
   # One token counter a pair, so two connections' steps never share a key (I24). Planted, the
   # counter does not move, and the second insert finds `Occupied`, the class-I assert.
   "inf_canary_reply_route_token_per_conn crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order names one route at most"
+  # A send's buffer is the kernel's from its op's submission to its completion, so a
+  # cancellation frees no buffer a send holds. Planted, the close that cancels a stream frees
+  # its connection's send in flight, and the pool's release panics.
+  "inf_canary_reply_send_freed_on_cancel crate-test inf-server lib a_close_mid_stream_cancels_its_stream released while its send is in flight"
   # A held version is charged at its retirement what its free releases, at least the least
   # charge (ADR-0229 D9). Planted, the source's bytes go uncharged, and a value over the least
   # charge is charged the least charge alone.

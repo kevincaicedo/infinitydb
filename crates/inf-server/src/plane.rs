@@ -2850,6 +2850,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// `Close` goes out, its `Peer` parser kept for the entries reaped
     /// before the error.
     fn peer_gone(&mut self, cx: &mut LoopCx<'_>, key: ConnKey) {
+        // The plant: the close that cancels a connection's stream frees the
+        // send buffer its connection has in flight, which the kernel may
+        // still be reading; the pool's release in flight panics.
+        #[cfg(inf_canary_reply_send_freed_on_cancel)]
+        if let Some(Some(buf)) = self.shared.with_conn(key, |conn| {
+            conn.link_mut().filter(|link| link.send_inflight()).and_then(|link| link.planted_send)
+        }) {
+            cx.pool.release(buf);
+        }
         let takes = self.shared.inbox_takes.get();
         let fd = self
             .shared

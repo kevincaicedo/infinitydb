@@ -399,7 +399,9 @@ fn a_named_namespaces_remote_json_get_streams() {
 
 /// A close owes its open stream's Cancel (ADR-0229 D5, I33): a client
 /// reset with its stream open leaves no producer slot in use once the
-/// close drains, and its results reach its entry, none a stray.
+/// close drains, and its results reach its entry, none a stray. The close
+/// finds a send in flight, whose buffer only its completion returns: the
+/// pool panics on a release before it.
 #[test]
 fn a_close_mid_stream_cancels_its_stream() {
     let mut rig = Rig::new(2);
@@ -411,7 +413,15 @@ fn a_close_mid_stream_cancels_its_stream() {
     rig.rounds(256);
     let (in_use, _, _) = rig.cells[1].plane.reply_streams_for_sim();
     assert_eq!(in_use, 1, "engagement: a close with its stream open");
+    let mut in_flight = 0;
+    rig.cells[0].plane.shared.conns.borrow_mut().for_each_mut(|conn| {
+        in_flight += usize::from(conn.link_mut().is_some_and(|link| link.send_inflight()));
+    });
+    assert_eq!(in_flight, 1, "engagement: a close with its send in flight");
+    // The reset lands while the send is still held, so the close meets it
+    // in flight; released, the send completes after the close.
     rig.reset(0, REMOTE);
+    rig.rounds(1);
     rig.hold_sends(0, REMOTE, false);
     rig.rounds(256);
     let (in_use, opened, _) = rig.cells[1].plane.reply_streams_for_sim();

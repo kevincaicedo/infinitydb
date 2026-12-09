@@ -516,6 +516,10 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         cx.pool.bytes_mut(buf)[..n].copy_from_slice(&unsent[..n]);
         let chunk_sent = link.sent(n);
         link.send_issued(cx.now);
+        #[cfg(inf_canary_reply_send_freed_on_cancel)]
+        {
+            link.planted_send = Some(buf);
+        }
         cx.push(IoOp::Send {
             fd: link.fd,
             buf,
