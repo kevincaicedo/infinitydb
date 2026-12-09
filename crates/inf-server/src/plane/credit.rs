@@ -514,16 +514,7 @@ impl PlaneFabric {
     /// The owner's one reply funnel toward a remote origin: a reply over one
     /// chunk answered whole is counted (DRR REPLY-BYTES-thread §1.3).
     pub(super) fn reply(&mut self, to: CellId, token: FabricToken, outcome: &Outcome<'_>) {
-        let length = match outcome {
-            Outcome::Bytes(bytes) | Outcome::ErrorReply(bytes) => bytes.len(),
-            Outcome::Ok
-            | Outcome::Int(_)
-            | Outcome::Nil
-            | Outcome::Bool(_)
-            | Outcome::Err(_)
-            | Outcome::StreamReady { .. } => 0,
-        };
-        if length > inf_fabric::limits::REPLY_CHUNK_BYTES_MAX {
+        if outcome.reply_len() > inf_fabric::limits::REPLY_CHUNK_BYTES_MAX {
             self.eager_over_chunk += 1;
         }
         self.fabric.reply(to, token, outcome);

@@ -219,6 +219,23 @@ pub enum Outcome<'a> {
     StreamReady { stream: StreamId, length: StreamLength },
 }
 
+impl Outcome<'_> {
+    /// The reply bytes a success or error reply carries, and 0 for every
+    /// other outcome: a reply's size, read with no tag (ADR-0190 D3).
+    #[must_use]
+    pub fn reply_len(&self) -> usize {
+        match self {
+            Outcome::Bytes(bytes) | Outcome::ErrorReply(bytes) => bytes.len(),
+            Outcome::Ok
+            | Outcome::Int(_)
+            | Outcome::Nil
+            | Outcome::Bool(_)
+            | Outcome::Err(_)
+            | Outcome::StreamReady { .. } => 0,
+        }
+    }
+}
+
 /// A stream's identity (ADR-0212 D4): the opening request's token and the
 /// owner slot's generation, never zero, so a stale generation cannot name
 /// the slot's next occupant.
