@@ -912,35 +912,6 @@ mod tests {
         assert!(ks.indexes.get_by_id(ID).is_some(), "the refused leg changed nothing");
     }
 
-    /// A `CREATE`'s validate leg changes nothing but its reservation, so a
-    /// program another cell refuses leaves this cell as it was once the
-    /// release leg drops it (ADR-0216 D3 step 2); a refused leg reserves
-    /// nothing (`idx_validate_refuse`). Planted, the leg applies
-    /// (`inf_canary_ddl_refused_applies`).
-    #[test]
-    fn a_released_create_leaves_the_cell_as_it_was() {
-        use inf_foundation::fault::{self, FaultSpec};
-        let mut ks = Keyspace::new(crate::StoreConfig::default());
-        let spec = IndexSpec {
-            id: ID,
-            generation: 1,
-            ns: DB,
-            name: b"by-n".to_vec(),
-            program: inf_doc::path::compile(b"$.n").expect("a path").as_bytes().to_vec(),
-            key_type: IndexKeyType::I64,
-            state: IndexState::Declared,
-        };
-        let reserved = ks.idx_create_validate(spec.clone()).expect("the leg validates");
-        drop(reserved);
-        assert!(ks.indexes.get_by_id(ID).is_none(), "a released validate leg declared nothing");
-        assert!(ks.idx_degraded(DB, ID).is_none(), "a released validate leg attached nothing");
-        fault::arm(crate::fault::IDX_VALIDATE_REFUSE, FaultSpec::Nth(1));
-        let refused = ks.idx_create_validate(spec).map(|_| ());
-        fault::disarm_all();
-        assert_eq!(refused, Err(IndexError::Reserve), "the fault point refuses the leg");
-        assert!(ks.indexes.get_by_id(ID).is_none(), "a refused leg changed nothing");
-    }
-
     fn ns_spec(id: u32, name: &[u8], mode: NsMode) -> NsSpec {
         NsSpec {
             id: NsId(id),

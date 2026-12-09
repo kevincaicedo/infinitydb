@@ -104,6 +104,14 @@ tier = "node"
 test = "inf-store::index_maint_meter::a_building_index_s_refused_new_side_is_noted"
 expect = "build-shortage-noted"
 
+# A CREATE's validate leg refused on one cell (ADR-0216 D3 step 2): the
+# refused leg reserves nothing, and a released one declared nothing.
+[[row]]
+point = "idx_validate_refuse"
+tier = "node"
+test = "inf-store::index_prospect::a_released_create_leaves_the_cell_as_it_was"
+expect = "validate-refusal-leaves-no-trace"
+
 # The sidecar boot's commit gate (ADR-0078 A1; review F-L07-04): a trip
 # in the CatchUp tail turns a loaded index into a rebuild — never a
 # cell-Ready over a vetoed tree.

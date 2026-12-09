@@ -44,6 +44,9 @@ const IDX_FAR: IndexId = IndexId(3);
 const IDX_A: IndexId = IndexId(4);
 const T0: Nanos = Nanos(1_000_000_000);
 
+#[path = "../../../tests/crash-matrix/receipt.rs"]
+mod receipt;
+
 fn declare(ks: &mut Keyspace, ns: NsId, id: IndexId, path: &str) {
     declare_typed(ks, ns, id, path, IndexKeyType::I64);
 }
@@ -863,4 +866,34 @@ fn one_entry_writes_take_a_chunk_only_as_the_tree_grows() {
     assert!(taken > 0, "VACUOUS: no reservation took a chunk");
     assert!(taken <= held, "{taken} chunks taken, {held} held: a bracket freed what it took");
     assert_eq!(ks.idx_backing().reserve_short, 0, "an owned draw found nothing");
+}
+
+/// A `CREATE`'s validate leg changes nothing but its reservation, so a
+/// program another cell refuses leaves this cell as it was once the release
+/// leg drops it (ADR-0216 D3 step 2); a refused leg reserves nothing
+/// (`idx_validate_refuse`). Planted, the leg applies
+/// (`inf_canary_ddl_refused_applies`).
+#[test]
+fn a_released_create_leaves_the_cell_as_it_was() {
+    let mut ks = Keyspace::new(StoreConfig::default());
+    let spec = IndexSpec {
+        id: IDX_V,
+        generation: 1,
+        ns: DB0,
+        name: b"by-v".to_vec(),
+        program: compile(b"$.v").expect("a path").as_bytes().to_vec(),
+        key_type: IndexKeyType::I64,
+        state: IndexState::Declared,
+    };
+    let reserved = ks.idx_create_validate(spec.clone()).expect("the leg validates");
+    drop(reserved);
+    let declared = ks.idx_registry().get_by_id(IDX_V).is_some();
+    assert!(!declared, "a released validate leg declared nothing");
+    assert!(ks.idx_degraded(DB0, IDX_V).is_none(), "a released validate leg attached nothing");
+    fault::arm(inf_store::fault::IDX_VALIDATE_REFUSE, FaultSpec::Nth(1));
+    let refused = ks.idx_create_validate(spec).map(|_| ());
+    fault::disarm_all();
+    assert_eq!(refused, Err(inf_store::IndexError::Reserve), "the fault point refuses the leg");
+    assert!(ks.idx_registry().get_by_id(IDX_V).is_none(), "a refused leg changed nothing");
+    receipt::verified("idx_validate_refuse", "validate-refusal-leaves-no-trace");
 }

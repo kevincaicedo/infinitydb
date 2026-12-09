@@ -1588,7 +1588,7 @@ ordered_rows=(
   "inf_canary_ddl_reclaim_never_steps crate-test inf-store lib a_retired_tree_is_freed_a_budget_at_a_time a step that keeps its entry frees something"
   # ADR-0216 D3 step 2: a validate leg changes nothing but its reservation. Planted, it
   # applies its verb, and a program another cell refuses leaves it declared.
-  "inf_canary_ddl_refused_applies crate-test inf-store lib a_released_create_leaves_the_cell_as_it_was a released validate leg declared nothing"
+  "inf_canary_ddl_refused_applies crate-test inf-store test:index_prospect a_released_create_leaves_the_cell_as_it_was a released validate leg declared nothing"
   # ADR-0216 D3: a refused program's release fan ends every cell's reservation.
   # Planted, it leaves the origin's.
   "inf_canary_ddl_release_skips_cell m45-ddl reservation-ends:"
