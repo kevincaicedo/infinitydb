@@ -27,9 +27,9 @@ use std::rc::Rc;
 
 use inf_foundation::CellId;
 use inf_foundation::bounded::{
-    Admission, AssemblyFull, Built, Cap, CapCensus, CapError, CappedMap, CappedSlab, ExactKey,
-    Lookup, LookupMut, MapBuilder, MapBuilt, MapRetired, NamedReservation, Released, Retiring,
-    SlabBuilder, SlabReserved, SlotId, SlotWord, Taken, WordLookup, WrapWithProof,
+    Admission, AssemblyFull, Cap, CapCensus, CapError, CappedMap, CappedSlab, ExactKey, Lookup,
+    LookupMut, MapBuilder, MapBuilt, MapRetired, NamedReservation, Released, SlabBuilder,
+    SlabBuilt, SlabReserved, SlabRetired, SlotId, SlotWord, Taken, WordLookup, WrapWithProof,
 };
 use inf_foundation::limits::{GATE_KEY_GENERATION_BITS, GATE_KEY_INDEX_BITS};
 
@@ -569,12 +569,12 @@ fn build_slab<T>(
 ) -> Result<CappedSlab<T, u32, WrapWithProof>, CapError> {
     loop {
         builder = match builder.step() {
-            Built::More(next) => next,
-            Built::Live(slab) => return Ok(slab),
-            Built::Refused(mut retiring, refused) => loop {
+            SlabBuilt::More(next) => next,
+            SlabBuilt::Live(slab) => return Ok(slab),
+            SlabBuilt::Refused(mut retiring, refused) => loop {
                 retiring = match retiring.step() {
-                    Retiring::More(next) => next,
-                    Retiring::Done => return Err(refused),
+                    SlabRetired::More(next) => next,
+                    SlabRetired::Done => return Err(refused),
                 };
             },
         };
@@ -1056,8 +1056,8 @@ fn retire_slab<T>(slab: CappedSlab<T, u32, WrapWithProof>) {
     let mut retiring = slab.retire();
     loop {
         retiring = match retiring.step() {
-            Retiring::More(next) => next,
-            Retiring::Done => return,
+            SlabRetired::More(next) => next,
+            SlabRetired::Done => return,
         };
     }
 }

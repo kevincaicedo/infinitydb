@@ -37,9 +37,9 @@ pub use map::{
     VacantSlot,
 };
 pub use slab::{
-    Built, CappedSlab, Generation, GenerationPolicy, Lookup, LookupMut, NamedReservation, Released,
-    Retire, Retiring, SlabBuilder, SlabReserved, SlabRetiring, SlotId, SlotReservation, SlotWord,
-    Taken, WordLookup, WrapWithProof,
+    CappedSlab, Generation, GenerationPolicy, Lookup, LookupMut, NamedReservation, Released,
+    Retire, SlabBuilder, SlabBuilt, SlabReserved, SlabRetired, SlabRetiring, SlotId,
+    SlotReservation, SlotWord, Taken, WordLookup, WrapWithProof,
 };
 
 /// When a container's host fills it: while the cell serves, or whole before
