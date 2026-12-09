@@ -893,6 +893,37 @@ pub const OWNER_WRITES_POLL_MS: u64 = 2;
 /// (ADR-0222 D2). Owner: the wait's lines. A holder past them is not named.
 pub const PROC_LOCKS_READ_BYTES_MAX: u64 = 1 << 20;
 
+/// S: a producer cell's stream slots and its hold table's owner records,
+/// one of each a stream over one chunk, over every connection of the node,
+/// resident from boot (ADR-0229 D9). Owner: the producer cell. Crossing: an
+/// open at S ends the stalest read stream if it is stalled, else it is
+/// refused `-TRYAGAIN reply capacity in use` before any effect.
+pub const REPLY_STREAMS_PER_CELL_MAX: u32 = 1_024;
+
+/// A read stream whose consumer has owed its `Next` this long on its
+/// producer's stall clock is stalled: a cap an open meets may end it
+/// (ADR-0229 D9). Owner: the producer cell.
+pub const REPLY_STREAM_STALLED_MS: u64 = 10_000;
+
+/// The most one pass adds to a producer's stall clock, ten park ceilings:
+/// a running cell's passes are its park and its work apart, so its stall
+/// clock is its clock, and a whole-process pause adds this alone
+/// (ADR-0229 D9). Owner: the producer cell.
+pub const REPLY_STREAM_PAUSE_MS: u64 = 1_000;
+
+/// The three, as the store's hold table takes them at assembly.
+pub const REPLY_STREAM_LIMITS: inf_store::StreamLimits = inf_store::StreamLimits {
+    streams_max: REPLY_STREAMS_PER_CELL_MAX,
+    stalled_ms: REPLY_STREAM_STALLED_MS,
+    pause_ms: REPLY_STREAM_PAUSE_MS,
+};
+
+const _: () = assert!(REPLY_STREAMS_PER_CELL_MAX <= inf_store::REPLY_STREAM_OWNERS_MAX);
+const _: () = assert!(
+    core::time::Duration::from_millis(REPLY_STREAM_PAUSE_MS).as_nanos()
+        == 10 * inf_runtime::limits::PARK_CEILING_MAX.as_nanos()
+);
+
 #[cfg(test)]
 mod tests {
     use super::ACK_WAKES_PER_TURN;

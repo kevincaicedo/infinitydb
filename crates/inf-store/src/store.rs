@@ -40,8 +40,9 @@ mod lifecycle;
 mod scan;
 
 pub use holds::{
-    Answer, ArenaKind, CellHolds, CellLend, HeldMark, HoldId, HoldOwner, Lent, OtherArenas, Pulled,
-    StepWork, StoreMut, TurnWork, Unheld, VersionKey,
+    Answer, ArenaKind, CellHolds, CellLend, CountClause, FabricIn, HeldMark, HoldId, HoldOwner,
+    Lent, OtherArenas, Pulled, StaleOrder, StallClock, StepWork, StoreMut, StreamKind,
+    StreamLimits, StreamOwner, TurnWork, Unheld, VersionKey,
 };
 pub(crate) use holds::{CellStores, HeldArena, NamedStore, Own, StoreKey};
 

@@ -114,6 +114,7 @@ pub use keyspace::{
     KeyspaceSeed, PressureConfig, ReplayError, ReplayOutcome, Replayed, StateDigest,
     TIERED_VA_LIMIT_DEFAULT, TieredCreateError, TieredUsage, TrimAllowance, drive_record,
 };
+pub use limits::REPLY_STREAM_OWNERS_MAX;
 pub use live_set::{FileLiveSet, LiveSet};
 pub use ns::{FIRST_NAMED_NS_ID, NsError, NsMode, NsSpec, TierSpec, ddl, valid_ns_name};
 pub use ordered::{
@@ -128,11 +129,12 @@ pub use router::SlotRouter;
 #[cfg(feature = "test-support")]
 pub use store::ExpiryAudit;
 pub use store::{
-    Answer, ArenaKind, CellHolds, CellLend, CellStore, CheckpointImage, CopyResult, DiskFullCause,
-    Encoding, ExpireCond, ExpiryBudget, ExpiryStats, HeldMark, HoldId, HoldOwner, Lent,
-    LogFullImage, MemoryReport, OpError, OtherArenas, PostImage, Pulled, SetCond, SetExpire,
-    SetOptions, SetOutcome, StepWork, StoreConfig, StoreMut, StoreStats, SweepState, SweepStop,
-    Ttl, TtlUpdate, TurnWork, Unheld, VersionKey, WheelNodesMax, WheelNodesMaxError,
+    Answer, ArenaKind, CellHolds, CellLend, CellStore, CheckpointImage, CopyResult, CountClause,
+    DiskFullCause, Encoding, ExpireCond, ExpiryBudget, ExpiryStats, FabricIn, HeldMark, HoldId,
+    HoldOwner, Lent, LogFullImage, MemoryReport, OpError, OtherArenas, PostImage, Pulled, SetCond,
+    SetExpire, SetOptions, SetOutcome, StaleOrder, StallClock, StepWork, StoreConfig, StoreMut,
+    StoreStats, StreamKind, StreamLimits, StreamOwner, SweepState, SweepStop, Ttl, TtlUpdate,
+    TurnWork, Unheld, VersionKey, WheelNodesMax, WheelNodesMaxError,
 };
 pub use tiered::compact::{CompactionApplied, CompactionConfig, CompactionWork};
 pub use tiered::promote::PromotionCounters;

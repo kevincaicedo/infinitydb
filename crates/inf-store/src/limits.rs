@@ -377,6 +377,19 @@ const _: () = assert!(REPLY_HOLD_ENTRIES_MAX as u64 == (4 << 30) / 16_384 + 1);
 pub const REPLY_HOLD_ENTRIES: Cap =
     Cap::entries::<REPLY_HOLD_ENTRIES_MAX>("reply-hold-entries", CapFill::Serving);
 
+/// The ceiling a producer cell's S may be derived to: its stream slots and
+/// owner records (ADR-0229 D9). S itself is the server's, passed at
+/// assembly; it stays below 2^16 so that a version's `Asked` count, a
+/// `u16`, counts every stream of the cell.
+pub const REPLY_STREAM_OWNERS_MAX: u32 = 1 << 16;
+
+/// A producer cell's owner records, one a stream, built whole before the
+/// cell serves (ADR-0229 D9, D3). Owner: the cell's hold table. Crossing:
+/// an open at S ends the stalest read stream when it is stalled, else it
+/// is refused before any effect; a record is never taken past S.
+pub const REPLY_STREAM_OWNERS: Cap =
+    Cap::entries::<REPLY_STREAM_OWNERS_MAX>("reply-stream-owners", CapFill::Serving);
+
 /// The hold table's listing, the versions a hold names that are still
 /// their key's, by exact key: as many as its entries. Owner and crossing:
 /// as `REPLY_HOLD_ENTRIES`.

@@ -44,6 +44,11 @@ use crate::limits::{
     reply_hold_caps,
 };
 
+mod owners;
+pub use owners::{
+    CountClause, FabricIn, StaleOrder, StallClock, StreamKind, StreamLimits, StreamOwner,
+};
+
 /// The store a lend borrows (ADR-0224 D1), and a version's store in its
 /// cell's hold table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

@@ -2341,6 +2341,29 @@ ordered_rows=(
   # retained free moves it no further (ADR-0212 OD-13). Planted, the arena's retained versions
   # stay in its report, and a hold flags its namespace.
   "inf_canary_reply_retained_in_comparable crate-test inf-store lib a_held_version_leaves_its_namespace_budget_at_its_retirement flagged its namespace"
+  # The count clause reads the stale order's head (ADR-0229 D9): the read stream longest without a
+  # served `Next`. Planted, an opened stream joins at the head, or the release reads the tail, and a
+  # fresh stream is named or none is.
+  "inf_canary_reply_stream_open_joins_head crate-test inf-store lib the_count_clause_names_the_stalest_stream_at_s the stalest stream is the victim"
+  # A stream is stalled once its consumer has owed its `Next` 10,000 ms of the stall clock, which adds
+  # each pass's gap in the clock's unit. Planted, each gap is floored to ms, and 10,000 ms of 50 us
+  # passes add nothing.
+  "inf_canary_reply_stream_pass_gap_floored crate-test inf-store lib short_passes_add_their_whole_gaps 50 us passes stall the head"
+  # A pass adds at most 1,000 ms to the stall clock, so a whole-process pause stalls no stream.
+  # Planted, stamps read the cell's clock, and a 60,000 ms pause counts whole.
+  "inf_canary_reply_stream_pause_takes_stalled crate-test inf-store lib a_pause_adds_at_most_one_passes_bound one pass's bound"
+  # A `Next` read and not served takes its stream off the stale order until its serve. Planted, the
+  # mark is gone, and a stream whose serve waits is the victim.
+  "inf_canary_reply_stream_pending_next_stalled crate-test inf-store lib a_stream_whose_next_waits_is_never_stalled is never stalled"
+  # A served `Next` relinks its stream at the tail and stamps it, in one function. Planted, the relink
+  # and stamp are gone, and a stream opened first and served since is the victim.
+  "inf_canary_reply_stream_served_keeps_place crate-test inf-store lib a_served_stream_moves_to_the_tail_with_its_stamp a served stream moved to the tail"
+  # A head pulled 9,999 ms ago is live: the open is refused. Planted, the threshold's compare is gone.
+  "inf_canary_reply_stream_victim_fresh crate-test inf-store lib a_head_unpulled_for_less_than_the_threshold_refuses_the_open pulled 9,999 ms ago is live"
+  "inf_canary_reply_stream_victim_not_stalest crate-test inf-store lib the_count_clause_names_the_stalest_stream_at_s the stalest stream is the victim"
+  # An ended stream leaves the stale order in the step that ends it. Planted, the unlink is gone, and
+  # the end's debug assert fires.
+  "inf_canary_reply_stream_victim_stays_on_order crate-test inf-store lib an_ended_stream_leaves_the_stale_order an ended stream leaves the stale order"
   # A victim's named store is found by its id (ADR-0212 D9). Planted, it is taken by its
   # position, the free lands in another store, and the instance assert fires.
   "inf_canary_reply_victim_store_by_position crate-test inf-store lib a_victim_in_a_named_store_is_found_by_its_id another store instance"
