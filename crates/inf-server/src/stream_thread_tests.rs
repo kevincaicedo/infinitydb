@@ -247,3 +247,31 @@ fn a_close_mid_stream_cancels_its_stream() {
     assert_eq!((in_use, opened), (0, 1), "the close's Cancel freed the owner's slot");
     assert_eq!(rig.cells[0].plane.reply_stray_results(), 0, "no result of the close is a stray");
 }
+
+/// A close frees no route with its step out (ADR-0229 D5, I25): a client
+/// reset while its step is out, its owner frozen so the result cannot have
+/// landed, keeps the route until the result is read; the result reaches the
+/// closed connection's entry, no stray, and its Cancel frees the owner's slot.
+#[test]
+fn a_close_with_its_step_out_keeps_the_route_until_the_result() {
+    let mut rig = Rig::new(2);
+    rig.accept(0, REMOTE);
+    rig.accept(1, LOCAL);
+    let (key, _) = stored(&mut rig);
+    rig.hold_sends(0, REMOTE, true);
+    rig.send(0, REMOTE, &frame(&[b"JSON.GET", &key]));
+    rig.rounds(256);
+    rig.freeze(1, true);
+    rig.hold_sends(0, REMOTE, false);
+    rig.rounds(16);
+    let (out, _, _) = rig.cells[0].plane.shared.fabric.borrow().steps_for_sim(CellId(1));
+    assert_eq!(out, 1, "engagement: a step out at the close");
+    rig.reset(0, REMOTE);
+    rig.rounds(16);
+    rig.freeze(1, false);
+    rig.rounds(256);
+    let strays = rig.cells[0].plane.reply_stray_results();
+    assert_eq!(strays, 0, "the closed connection's result reached its entry, no stray");
+    let (in_use, opened, _) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!((in_use, opened), (0, 1), "the close's Cancel freed the owner's slot");
+}

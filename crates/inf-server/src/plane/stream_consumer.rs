@@ -556,7 +556,9 @@ async fn pull_stream<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
                 if last {
                     return StreamEnd::Delivered;
                 }
-                if !sent(shared, key).await {
+                // A chunk dropped at a slot that cannot send left its entry
+                // Idle at once: no bytes of it wait in `out`.
+                if copied && !sent(shared, key).await {
                     return StreamEnd::Vacant;
                 }
                 continue;
