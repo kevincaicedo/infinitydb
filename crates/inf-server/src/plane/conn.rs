@@ -131,6 +131,9 @@ pub(super) struct Conn {
     /// back to this cell can pair the publisher's own frames with its
     /// own reply. Never advances for unsubscribed publishers.
     pub(super) publish_seq: u64,
+    /// The connection's one stream entry and its receiver (ADR-0229 D5),
+    /// made with its task and freed with it: FABRIC-IN reaches it by key.
+    pub(super) streams: ConsumerStreams,
     /// Its open reservation's names: the kind, and how many of its context's
     /// names of that kind are theirs, the last ones. Set in the borrow that
     /// adds them and cleared by [`Conn::confirm`], so the step that ends its
@@ -513,6 +516,7 @@ impl Conn {
             pump,
             pump_parked: false,
             publish_seq: 0,
+            streams: ConsumerStreams::new(),
             reserving: None,
             slot: Slot::admitted(link, parser),
             #[cfg(inf_canary_closing_slot_sends)]
@@ -593,6 +597,7 @@ impl Conn {
         };
         size_of::<Conn>()
             + slot
+            + self.streams.bytes()
             + self.queue.iter().map(Queued::mem).sum::<usize>()
             + self.cx.sub_channels.iter().map(|c| c.len() + 24).sum::<usize>()
             + self.cx.sub_patterns.iter().map(|p| p.len() + 24).sum::<usize>()
@@ -1009,6 +1014,9 @@ impl Conn {
             pump: _,
             pump_parked,
             publish_seq: _,
+            // Out only while its pump runs the stream, which `pump_parked`
+            // reads.
+            streams: _,
             // Open only while its pump runs the command, which `pump_parked`
             // reads.
             reserving: _,

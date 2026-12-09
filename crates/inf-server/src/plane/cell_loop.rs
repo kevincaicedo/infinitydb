@@ -962,7 +962,22 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         let stage_bytes = &mut self.apply_stage_bytes;
         let mut orphans: u64 = 0;
         let now = cx.now;
-        let drained = shared.fabric.borrow_mut().drain(FABRIC_DRAIN_MAX, |from, op, _routed| {
+        let wakes = &mut self.stream_wakes;
+        let drained = shared.fabric.borrow_mut().drain(FABRIC_DRAIN_MAX, |from, op, routed| {
+            let op = match op {
+                Op::StreamResult { stream, sequence, result, .. } => {
+                    stream_result_arm(shared, from, routed, stream, sequence, result, wakes);
+                    return;
+                }
+                other @ (Op::Read { .. }
+                | Op::Write { .. }
+                | Op::Apply { .. }
+                | Op::ApplyNs { .. }
+                | Op::Batch { .. }
+                | Op::Reply { .. }
+                | Op::AdoptConn { .. }
+                | Op::StreamStep { .. }) => other,
+            };
             if apply_prefetch {
                 stage_or_handle(
                     shared,
@@ -980,6 +995,16 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             }
         });
         flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
+        // A landed result's pump, and a granted slot's list head, wake once
+        // the drain has given the fabric back.
+        self.stream_wakes.take(
+            |pump| {
+                let _ = cx.executor.wake(pump);
+            },
+            |peer| {
+                let _ = shared.step_waiters.wake_one(peer);
+            },
+        );
         // The stall clock reads this pass's one clock reading before any
         // Prepared of the pass; a drain that spent its budget may have left
         // a `Next` in the ring, so the pass takes no stalled stream

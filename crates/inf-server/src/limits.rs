@@ -777,6 +777,29 @@ pub(crate) const fn pair_head_keys(cells: u16) -> Result<Option<Cap>, CapError> 
     }
 }
 
+/// Keys one cell's step wait list holds (ADR-0229 D3, the step's wait until the fair
+/// cursor): one per peer, `cells − 1`, the pumps waiting for a route slot toward that peer.
+/// Census name `step-waiter-keys`, filled whole at assembly. Unit, owner and crossing: as
+/// [`CREDIT_WAITER_KEYS`], the plane's step list; a task waits in one list at a time, so the
+/// wait nodes' cap does not move.
+pub const STEP_WAITER_KEYS: Cap =
+    Cap::entries::<{ CELLS_MAX - 1 }>("step-waiter-keys", CapFill::Assembly);
+
+/// The step list's keys of a node of `cells` cells: as [`credit_waiter_keys`].
+///
+/// # Errors
+/// `CapError::Layout` when the cells are 0 or above `CELLS_MAX`.
+pub(crate) const fn step_waiter_keys(cells: u16) -> Result<Option<Cap>, CapError> {
+    match cells {
+        0 => Err(CapError::Layout),
+        1 => Ok(None),
+        cells => match Cap::derived(&STEP_WAITER_KEYS, cells as u32 - 1) {
+            Ok(cap) => Ok(Some(cap)),
+            Err(refused) => Err(refused),
+        },
+    }
+}
+
 /// Keys the DDL wait list holds (ADR-0177 D5): the one key its pumps wait on, held from the
 /// list's build. Census name `ddl-waiter-keys`, filled whole at assembly. Unit, owner and
 /// crossing: as [`CREDIT_WAITER_KEYS`], the plane's DDL list.

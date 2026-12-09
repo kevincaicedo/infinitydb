@@ -104,6 +104,8 @@ mod timers;
 mod json_gather;
 #[cfg(feature = "doc")]
 mod split;
+mod stream_consumer;
+use stream_consumer::{ConsumerStreams, stream_result_arm};
 #[allow(dead_code, reason = "the producer arm of REPLY-BYTES S0's thread is its caller")]
 mod stream_producer;
 mod table_lane;
@@ -581,6 +583,9 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// Each pair's FIFO head, woken at each settled charge of its pair to
     /// retry: at most one waiter a peer.
     pair_heads: WaitList<CellId>,
+    /// Each peer's pumps waiting for a route slot to stage a stream's step
+    /// (ADR-0229 D3 until the fair cursor): a read result grants the head.
+    step_waiters: WaitList<CellId>,
     observer: RefCell<O>,
     node: Rc<NodeInfo>,
     /// Loop-granularity clock for futures (set each step from `cx.now`).
@@ -932,6 +937,8 @@ pub struct ServerPlane<
     /// Reusable FABRIC-IN scratch: replies staged while the fabric is
     /// borrowed by `drain`, sent the moment it ends.
     staged_replies: Vec<(CellId, FabricToken, StagedReply)>,
+    /// The wakes one FABRIC-IN pass's step results owe.
+    stream_wakes: stream_consumer::StreamWakes,
     /// A test node's reply order: each drain's replies newest first, so an
     /// origin's fan reads its legs' replies out of send order; and the
     /// largest drain so reversed, the hook's engagement.
@@ -1303,6 +1310,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let heads = (0..cells).filter(|&peer| peer != cell.0).map(CellId);
         let pair_heads = WaitList::keyed(&wait_nodes, head_keys, &census, heads)
             .map_err(PlaneBuildError::Waiters)?;
+        let step_keys = crate::limits::step_waiter_keys(cells)
+            .map_err(|refused| PlaneBuildError::Waiters(inf_runtime::KeysRefused::Cap(refused)))?;
+        let step_peers = (0..cells).filter(|&peer| peer != cell.0).map(CellId);
+        let step_waiters = WaitList::keyed(&wait_nodes, step_keys, &census, step_peers)
+            .map_err(PlaneBuildError::Waiters)?;
         // Canary: the DDL list's build holds a second key.
         #[cfg(inf_canary_ddl_waiter_key_extra)]
         let ddl_keys_held = [0u8, 1];
@@ -1342,6 +1354,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 wait_nodes,
                 credit_waiters,
                 pair_heads,
+                step_waiters,
                 observer: RefCell::new(observer),
                 node,
                 now: Cell::new(Nanos(0)),
@@ -1413,6 +1426,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             parse_stage: Vec::new(),
             parse_stage_bytes: Vec::new(),
             staged_replies: Vec::new(),
+            stream_wakes: stream_consumer::StreamWakes::with_capacity(FABRIC_DRAIN_MAX),
             #[cfg(test)]
             reverse_replies: false,
             #[cfg(test)]
@@ -2636,6 +2650,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.gate.borrow().holders()
             + self.shared.credit_waiters.waiting()
             + self.shared.pair_heads.waiting()
+            + self.shared.step_waiters.waiting()
     }
 
     /// The request bytes this cell, as an origin, holds in flight toward
