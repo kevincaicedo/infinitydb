@@ -113,3 +113,40 @@ fn a_remote_json_get_streams_to_a_slow_reader_byte_for_byte() {
     assert_eq!((in_use, opened, diagnosed), (0, 1, 0), "the stream ended at its last chunk");
     assert_eq!(rig.cells[1].plane.reply_eager_over_chunk(), 0, "no reply over a chunk went whole");
 }
+
+/// Runs the node until `fd` of `cell` has written `want` bytes, or wrote
+/// nothing new for a while, and returns what it wrote.
+fn read_settled(rig: &mut Rig, cell: usize, fd: RawFd, want: usize) -> Vec<u8> {
+    let (mut idle, mut seen) = (0, 0);
+    for _ in 0..ROUNDS_MAX {
+        let len = rig.written(cell, fd).len();
+        if len >= want || idle > 64 {
+            break;
+        }
+        (idle, seen) = if len == seen { (idle + 1, seen) } else { (0, len) };
+        rig.rounds(1);
+    }
+    rig.written(cell, fd)
+}
+
+/// Only the whole form streams (ADR-0229 D2, I31): a remote `JSON.GET` of
+/// the path `$` over one chunk is answered whole, byte for byte as its
+/// owner answers it locally, and the owner counts it an eager reply.
+#[test]
+fn a_remote_json_get_of_a_path_is_the_local_reply() {
+    let mut rig = Rig::new(2);
+    rig.accept(0, REMOTE);
+    rig.accept(1, LOCAL);
+    let (key, whole) = stored(&mut rig);
+    let request = frame(&[b"JSON.GET", &key, b"$"]);
+    let before = rig.written(1, LOCAL).len();
+    rig.send(1, LOCAL, &request);
+    let local = read_settled(&mut rig, 1, LOCAL, before + whole.len() + 2)[before..].to_vec();
+    assert!(local.ends_with(b"]]\r\n"), "the local reply is the match array");
+    rig.send(0, REMOTE, &request);
+    let remote = read_settled(&mut rig, 0, REMOTE, local.len());
+    assert!(remote == local, "a path's reply is the local reply, byte for byte");
+    let (_, opened, _) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!(opened, 0, "a path's reply opens no stream");
+    assert_eq!(rig.cells[1].plane.reply_eager_over_chunk(), 1, "counted an eager reply");
+}
