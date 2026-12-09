@@ -276,6 +276,15 @@ impl SidecarLoader {
                 Some(LoadRec { state: LoadState::Accepting { .. }, .. }) => {
                     unreachable!("finish_load discarded every open stream")
                 }
+                // Canary `inf_canary_ddl_boot_trusts_ready`: a copy `META` read
+                // `Ready` is committed as loaded with no sidecar, its tree
+                // empty and unwalked; every boot walks it again (ADR-0216 D8).
+                None if cfg!(inf_canary_ddl_boot_trusts_ready)
+                    && ks.idx_registry().was_ready(id) == Some(true) =>
+                {
+                    ks.idx_mark_loaded(ns, id);
+                    SidecarBootDecision::Loaded { entries: 0 }
+                }
                 None => SidecarBootDecision::Rebuilt { reason: SidecarRebuildReason::NoSidecar },
             };
             // The commit gate (ADR-0078 A1): a veto raised by the tail

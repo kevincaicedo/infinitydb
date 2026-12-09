@@ -177,6 +177,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_ddl_apply_clears_window)',
     'cfg(inf_canary_ddl_apply_keeps_asked)',
     'cfg(inf_canary_ddl_apply_keeps_asked_with_veto)',
+    'cfg(inf_canary_ddl_boot_trusts_ready)',
     'cfg(inf_canary_ddl_cause_names_reader)',
     'cfg(inf_canary_ddl_degrade_asks_nothing)',
     'cfg(inf_canary_ddl_drop_ignores_full_queue)',

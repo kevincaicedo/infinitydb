@@ -1542,6 +1542,10 @@ ordered_rows=(
   # ADR-0216 D6: a REBUILD's apply clears the request with the veto. Planted, it keeps
   # both, and the request stands at the new generation, never walked.
   "inf_canary_ddl_apply_keeps_asked_with_veto crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the apply clears the request"
+  # ADR-0216 D8: a boot walks every copy again from zero. Planted, a copy whose record META
+  # read Ready is committed as loaded with no sidecar, empty and unwalked: a cut life's tree
+  # is not its documents once Ready.
+  "inf_canary_ddl_boot_trusts_ready m45-ddl-cut tree-truth: --sweep 96 --seed 0xD5EE0000"
   # ADR-0227 D21 rule 1: a mark's park names the marking cell. Planted, the reading cell.
   "inf_canary_ddl_cause_names_reader m45-ddl park-cause:"
   # ADR-0216 D6: a degrade of a converged tree asks the node-wide rebuild.
@@ -1619,6 +1623,8 @@ ordered_rows=(
   # ADR-0227 D21 rule 5 (its rule 6 closes D18's residue 2): a word waits for the cell's log to be
   # durable through its walk's end. Planted, the word is reported before the sync.
   "inf_canary_ddl_word_before_sync crate-test inf-store test:index_maint_meter a_converged_copys_word_waits_for_its_log_through_the_walks_end no word before the log is durable through the walk's end"
+  # The same plant across a power cut: META reads Ready while a copy's walk end is not durable.
+  "inf_canary_ddl_word_before_sync m45-ddl-cut was-ready-unsynced: --sweep 96 --seed 0xD5EE0000"
   # ADR-0216 D7: a word stands only for a converged, unvetoed, open tree.
   # Planted, a vetoed tree keeps its word.
   "inf_canary_ddl_word_kept_on_veto crate-test inf-store test:index_maint_meter a_degrade_of_a_converged_copy_asks_the_rebuild_and_withdraws_its_word the word leaves the board at the veto"
@@ -1800,6 +1806,8 @@ ordered_rows=(
   "inf_canary_idx_backfilling_only crate-test inf-store test:index_book readiness_is_applied_from_declared_and_from_backfilling writer.readiness_outcome"
   # A boot reads the index counters back from the records: a retired pair is issued again.
   "inf_canary_idx_boot_counters_from_book crate-test inf-store test:index_book a_boot_keeps_the_payloads_counters writer.pair_never_reused"
+  # The same plant across a power cut: the CREATE after the boot takes a pair META named before.
+  "inf_canary_idx_boot_counters_from_book m45-ddl-cut pair-reused: --sweep 96 --seed 0xD5EE0000"
   # A Create is admitted past 64 records, over a name in use, and on no live namespace (D2).
   "inf_canary_idx_cap_unchecked crate-test inf-store test:index_book the_book_holds_sixty_four_records writer.cap_holds"
   # A confirmed readiness delta counts stale (ADR-0216 D20).
