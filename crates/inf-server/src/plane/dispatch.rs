@@ -1413,7 +1413,8 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
             let entry = if streamed { take_entry(shared, key) } else { None };
             let reply = match entry {
                 Some(entry) => {
-                    send_streamed(shared, units, key, first_owner, proto, db, argv, entry).await
+                    let to = first_owner;
+                    send_streamed(shared, units, key, to, proto, db, scope, argv, entry).await
                 }
                 None => send_whole(shared, units, first_owner, proto, db, scope, argv).await,
             };

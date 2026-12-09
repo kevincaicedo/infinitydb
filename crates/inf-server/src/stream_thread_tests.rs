@@ -63,10 +63,15 @@ fn remote_out_bytes(rig: &Rig) -> usize {
 /// The document's key on cell 1, set through cell 1's own client, and its
 /// local reply.
 fn stored(rig: &mut Rig) -> (Vec<u8>, Vec<u8>) {
+    stored_after(rig, 0)
+}
+
+/// [`stored`], on a local client that has read `read` bytes already.
+fn stored_after(rig: &mut Rig, read: usize) -> (Vec<u8>, Vec<u8>) {
     let key = rig.key_on(1, "doc");
     let doc = document();
     send_pieces(rig, 1, LOCAL, &frame(&[b"JSON.SET", &key, b"$", &doc]));
-    let set = read_reply(rig, 1, LOCAL, 0, 5);
+    let set = read_reply(rig, 1, LOCAL, read, 5);
     assert_eq!(set, b"+OK\r\n");
     let before = rig.written(1, LOCAL).len();
     rig.send(1, LOCAL, &frame(&[b"JSON.GET", &key]));
@@ -178,4 +183,37 @@ fn a_push_mid_stream_follows_the_frame() {
     let wire = read_reply(&mut rig, 0, REMOTE, before, local.len() + push.len());
     assert!(wire[..local.len()] == local[..], "the frame is whole: the local reply, byte for byte");
     assert_eq!(&wire[local.len()..], push, "the push follows the frame");
+}
+
+/// A named namespace's remote `JSON.GET` takes the same mark by the same
+/// arm (ADR-0229 D5): through `ApplyNs` its owner opens the stream, and the
+/// client reads the owner's local reply, byte for byte.
+#[test]
+fn a_named_namespaces_remote_json_get_streams() {
+    let namespace = inf_store::NsSpec {
+        id: NsId(inf_store::FIRST_NAMED_NS_ID),
+        name: b"docs".to_vec(),
+        mode: NsMode::Memory,
+        fsync: None,
+        policy: None,
+        maxmemory: None,
+        tier: None,
+    };
+    let mut rig = Rig::with_namespaces(2, &[namespace]);
+    rig.accept(0, REMOTE);
+    rig.accept(1, LOCAL);
+    for (cell, fd) in [(0, REMOTE), (1, LOCAL)] {
+        rig.send(cell, fd, &frame(&[b"INF.NS", b"USE", b"docs"]));
+        assert_eq!(read_reply(&mut rig, cell, fd, 0, 5), b"+OK\r\n");
+    }
+    let (key, local) = stored_after(&mut rig, 5);
+    rig.send(0, REMOTE, &frame(&[b"JSON.GET", &key]));
+    let remote = read_reply(&mut rig, 0, REMOTE, 5, local.len());
+    assert!(remote == local, "the streamed reply is the local reply, byte for byte");
+    let (in_use, opened, _) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!((in_use, opened), (0, 1), "the owner opened one stream through `ApplyNs`");
+    assert_eq!(rig.cells[1].plane.reply_eager_over_chunk(), 0, "no reply over a chunk went whole");
+    let owner = rig.cells[1].plane.shared.store.borrow();
+    let held = owner.ns_store(NsId(inf_store::FIRST_NAMED_NS_ID)).map_or(0, |store| store.len());
+    assert_eq!(held, 1, "the document is the namespace's");
 }

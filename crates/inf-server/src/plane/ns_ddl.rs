@@ -14,7 +14,8 @@ use inf_wire::{Domain, Refusal};
 
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, json_gather};
-use super::scatter::send_whole;
+use super::scatter::{send_streamed, send_whole};
+use super::stream_consumer::take_entry;
 use super::*;
 use crate::control::{CkptCredit, CkptTarget, DdlNotice, DdlTicket};
 
@@ -261,8 +262,17 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
             return true;
         }
         if owner.0 != shared.cell.0 {
+            // A `STREAMED` row takes its connection's stream entry before
+            // its send, as in a numbered database (ADR-0229 D5).
             let scope = ScatterScope::Ns(ns);
-            pending.push_back(send_whole(shared, units, owner, proto, db, scope, argv).await);
+            let streamed = meta.flags.contains(CmdFlags::STREAMED);
+            let reply = match if streamed { take_entry(shared, key) } else { None } {
+                Some(entry) => {
+                    send_streamed(shared, units, key, owner, proto, db, scope, argv, entry).await
+                }
+                None => send_whole(shared, units, owner, proto, db, scope, argv).await,
+            };
+            pending.push_back(reply);
             return true;
         }
     }

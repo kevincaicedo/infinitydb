@@ -48,14 +48,14 @@ const STEP_BUDGET: StepBudget = StepBudget {
     nodes_max: NonZeroU32::new(STEP_NODES_MAX).expect("a step's work is positive"),
 };
 
-/// What a stream reads and owns: its held version, the database its
-/// version is of, its measured emitter and its format options, which it
+/// What a stream reads and owns: its held version, the store its version
+/// is of (a numbered database or a named namespace), its measured emitter and its format options, which it
 /// keeps for its life as its own bytes (ADR-0229 D9), and its frame's
 /// header. The request's token is the first half of its `StreamId`.
 #[derive(Debug)]
 pub(crate) struct StreamSource {
     request_token: FabricToken,
-    db: usize,
+    lent: Lent,
     version: VersionKey,
     emit: LentEmit<Emit>,
     options: OwnedOptions,
@@ -164,7 +164,7 @@ impl StreamSource {
 pub(crate) struct StreamMark {
     producer: RefCell<ProducerStreams<StreamSource>>,
     request_token: Cell<FabricToken>,
-    db: Cell<usize>,
+    lent: Cell<Lent>,
     /// Armed for the next owned execution alone, which takes it.
     armed: Cell<bool>,
     opened: Cell<Option<(OwnerGeneration, u64)>>,
@@ -192,7 +192,7 @@ impl StreamMark {
         Ok(Rc::new(StreamMark {
             producer: RefCell::new(producer),
             request_token: Cell::new(FabricToken(0)),
-            db: Cell::new(0),
+            lent: Cell::new(Lent::Db(0)),
             armed: Cell::new(false),
             opened: Cell::new(None),
         }))
@@ -203,12 +203,24 @@ impl StreamMark {
         self.producer.borrow_mut()
     }
 
-    /// Armed for one apply: its request's token and its database.
-    pub(in crate::plane) fn arm(&self, request_token: FabricToken, db: usize) {
+    /// A client's remote apply, `Apply` or `ApplyNs`, executed under the
+    /// mark: armed with its request's token and its store for `execute`
+    /// alone, disarmed after it whether or not it ran, and the stream its
+    /// open took handed back with its frame's bytes. The one arm both ops
+    /// take, so a named namespace's `JSON.GET` opens no second way.
+    pub(in crate::plane) fn under_mark<R>(
+        &self,
+        request_token: FabricToken,
+        lent: Lent,
+        execute: impl FnOnce() -> R,
+    ) -> (R, Option<(StreamId, u64)>) {
         debug_assert!(self.opened.get().is_none(), "an apply's stream was taken by its answer");
         self.request_token.set(request_token);
-        self.db.set(db);
+        self.lent.set(lent);
         self.armed.set(true);
+        let executed = execute();
+        self.armed.set(false);
+        (executed, self.take_opened())
     }
 
     /// Whether the execution about to run is the armed apply's: the arm
@@ -217,8 +229,14 @@ impl StreamMark {
         self.armed.take()
     }
 
+    /// Whether the armed apply opened a stream not yet taken: its reply is
+    /// that stream's `StreamReady`, not a frame.
+    pub(in crate::plane) fn opened_pending(&self) -> bool {
+        self.opened.get().is_some()
+    }
+
     /// The stream the armed apply's open took and its frame's bytes, taken.
-    pub(in crate::plane) fn take_opened(&self) -> Option<(StreamId, u64)> {
+    fn take_opened(&self) -> Option<(StreamId, u64)> {
         let (generation, length) = self.opened.take()?;
         let request_token = self.request_token.get();
         Some((StreamId { request_token, owner_generation: generation.word() }, length))
@@ -251,7 +269,7 @@ impl StreamMark {
         let ask = OpenAsk { kind: StreamKind::Read, versions: &versions, own_bytes };
         let source = StreamSource {
             request_token: self.request_token.get(),
-            db: self.db.get(),
+            lent: self.lent.get(),
             version,
             emit,
             options,
@@ -439,11 +457,13 @@ fn serve<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
     let emitted = {
         let mut keyspace = shared.store.borrow_mut();
-        let db = slot.source.db;
-        let whole = keyspace.pull(Lent::Db(db), slot.owner()) == Pulled::Sources;
+        let lent = slot.source.lent;
+        let whole = keyspace.pull(lent, slot.owner()) == Pulled::Sources;
         let first = sequence == 0;
-        let store = keyspace.db_mut(db);
-        if whole { slot.source.emit_chunk(&store, first, chunks) } else { None }
+        match lent_store(&mut keyspace, lent) {
+            Some(store) if whole => slot.source.emit_chunk(&store, first, chunks),
+            Some(_) | None => None,
+        }
     };
     let Some((begin, end_at, last)) = emitted else {
         end(shared, producer, generation);
@@ -468,5 +488,25 @@ fn end<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         return;
     };
     let mut keyspace = shared.store.borrow_mut();
-    keyspace.db_mut(source.db).cell_mut().holds_mut().end_stream(owner);
+    // The hold table is the cell's: any store's lend reaches it, so a
+    // named namespace dropped under the stream ends it through database 0.
+    let lent = match source.lent {
+        Lent::Named(ns) if keyspace.ns_store(ns).is_none() => Lent::Db(0),
+        lent @ (Lent::Db(_) | Lent::Named(_) | Lent::Cell) => lent,
+    };
+    let Some(mut store) = lent_store(&mut keyspace, lent) else {
+        debug_assert!(false, "a stream's store is a database or a standing namespace");
+        return;
+    };
+    store.cell_mut().holds_mut().end_stream(owner);
+}
+
+/// The store a stream reads: its database, or its named namespace while
+/// that namespace stands; `None` for a dropped one, or the cell's lend.
+fn lent_store<'k>(keyspace: &'k mut inf_store::Keyspace, lent: Lent) -> Option<StoreMut<'k>> {
+    match lent {
+        Lent::Db(db) => Some(keyspace.db_mut(db)),
+        Lent::Named(ns) => keyspace.ns_store_mut(ns),
+        Lent::Cell => None,
+    }
 }

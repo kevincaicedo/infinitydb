@@ -361,9 +361,9 @@ pub(super) async fn send_whole<'u, O: PlaneObserver + 'static, F: SegmentFs + Cl
     }
 }
 
-/// A `STREAMED` row's single-owner send in a numbered database, with the
-/// connection's stream entry it took before the send (ADR-0229 D5): a send
-/// refused gives the entry back.
+/// A `STREAMED` row's single-owner send, in a numbered database or a named
+/// namespace, with the connection's stream entry it took before the send
+/// (ADR-0229 D5): a send refused gives the entry back.
 #[allow(clippy::too_many_arguments, reason = "the send funnel's one context")]
 pub(super) async fn send_streamed<
     'u,
@@ -376,10 +376,11 @@ pub(super) async fn send_streamed<
     owner: CellId,
     proto: Protocol,
     db: u16,
+    scope: ScatterScope,
     argv: &[&[u8]],
     entry: EntryTaken,
 ) -> PendingReply<'u> {
-    match scatter_send(shared, units, owner, proto, db, ScatterScope::Db, argv).await {
+    match scatter_send(shared, units, owner, proto, db, scope, argv).await {
         Ok(waiter) => PendingReply::Streamed { waiter, proto, to: owner, entry },
         Err(refused) => {
             give_back_entry(shared, key, Some(entry));

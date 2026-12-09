@@ -957,10 +957,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             program,
             out,
         );
-        // Every command writes at least one frame; its outcome is the frame
-        // at the reply's start (ADR-0190 D2) — a byte count, never a read
-        // of the encoding.
-        debug_assert!(!out.bytes().is_empty(), "every command writes at least one frame");
+        // Every command writes at least one frame, or opens its stream,
+        // whose `StreamReady` is its reply; its outcome is the frame at the
+        // reply's start (ADR-0190 D2) — a byte count, never a read of the
+        // encoding.
+        #[cfg(feature = "doc")]
+        let streamed = self.producer.opened_pending();
+        #[cfg(not(feature = "doc"))]
+        let streamed = false;
+        debug_assert!(streamed || !out.bytes().is_empty(), "every command writes at least one frame");
         let outcome = self.settle_ns_apply(read, gate, ns, argv, out);
         #[cfg(feature = "doc")]
         self.end_bracket(ns, begun);

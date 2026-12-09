@@ -189,7 +189,16 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             };
             let start = scratch.len();
             let reply = scratch.open();
-            match shared.execute_ns_owned(from, argv, read, gate, proto, NsId(ns), program, reply) {
+            let (outcome, opened) = under_mark(shared, token, MarkStore::Ns(NsId(ns)), program, || {
+                shared.execute_ns_owned(from, argv, read, gate, proto, NsId(ns), program, reply)
+            });
+            if let Some((stream, length)) = opened {
+                debug_assert!(matches!(outcome, NsApplyOutcome::Reply), "a read is never gated");
+                reply.clear();
+                staged.push((from, token, StagedReply::Stream(stream, length)));
+                return;
+            }
+            match outcome {
                 NsApplyOutcome::Gated(seq, ticket) => {
                     let verdict = GatedVerdict::new(shared, token, seq, reply.detach());
                     ticket.fill(verdict);
@@ -319,26 +328,19 @@ fn handle_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             } else {
                 let start = scratch.len();
                 let reply = scratch.open();
-                // A client's apply executes under the fabric-origin mark, so
-                // `JSON.GET`'s whole form may open a stream: its origin took
-                // the connection's entry by the row's `STREAMED` flag before
-                // the send (ADR-0229 D5). A program's apply never streams.
-                #[cfg(feature = "doc")]
-                if !program {
-                    shared.producer.arm(token, usize::from(db));
-                }
-                shared.execute_owned_into(
-                    ExecOrigin::Fabric(from),
-                    argv,
-                    proto,
-                    0,
-                    db,
-                    None,
-                    program,
-                    reply,
-                );
-                #[cfg(feature = "doc")]
-                if let Some((stream, length)) = shared.producer.take_opened() {
+                let ((), opened) = under_mark(shared, token, MarkStore::Db(db), program, || {
+                    shared.execute_owned_into(
+                        ExecOrigin::Fabric(from),
+                        argv,
+                        proto,
+                        0,
+                        db,
+                        None,
+                        program,
+                        reply,
+                    );
+                });
+                if let Some((stream, length)) = opened {
                     reply.clear();
                     staged.push((from, token, StagedReply::Stream(stream, length)));
                     return;
@@ -951,4 +953,36 @@ mod fabric_batch_depth {
         assert!(matches!(owned, super::OwnedOutcome::Err(super::ErrCode::Unknown(0))), "{owned:?}");
         assert_eq!(shared.stream_ops_unowned.get(), 3);
     }
+}
+
+/// The store a client's remote apply executes in, which a stream it opens
+/// reads.
+#[derive(Clone, Copy)]
+enum MarkStore {
+    Db(u16),
+    Ns(NsId),
+}
+
+/// A client's remote apply, `Apply` or `ApplyNs`, executed under the
+/// fabric-origin mark, so `JSON.GET`'s whole form may open a stream: its
+/// origin took the connection's entry by the row's `STREAMED` flag before
+/// the send (ADR-0229 D5). A program's apply never streams. The one arm both
+/// ops take; the stream it opened, if any, with its frame's bytes.
+fn under_mark<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, R>(
+    shared: &Shared<O, F>,
+    token: FabricToken,
+    store: MarkStore,
+    program: bool,
+    execute: impl FnOnce() -> R,
+) -> (R, Option<(inf_fabric::StreamId, u64)>) {
+    #[cfg(feature = "doc")]
+    if !program {
+        let lent = match store {
+            MarkStore::Db(db) => inf_store::Lent::Db(usize::from(db)),
+            MarkStore::Ns(ns) => inf_store::Lent::Named(ns),
+        };
+        return shared.producer.under_mark(token, lent, execute);
+    }
+    let _ = (shared, token, store, program);
+    (execute(), None)
 }
