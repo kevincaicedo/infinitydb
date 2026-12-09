@@ -3,7 +3,7 @@ use core::num::NonZeroU64;
 use inf_fabric::limits::REPLY_CHUNK_BYTES_MAX;
 use inf_fabric::{Chunk, FabricToken, ReleaseCause, StreamId, StreamResult};
 
-use super::{CloseOwes, ConsumerStreams, Landed, close_action};
+use super::{ConsumerStreams, Landed};
 
 fn stream(generation: u64) -> StreamId {
     StreamId {
@@ -74,20 +74,4 @@ fn a_result_of_no_step_out_moves_nothing() {
     assert!(!streams.deliver(id, 0, StreamResult::Stale), "a duplicate finds no step out");
     assert_eq!(streams.landed(), Some(Landed::Released(ReleaseCause::Capacity)));
     streams.give_back(taken);
-}
-
-/// A close owes a Cancel from every open state but the stream's end
-/// (ADR-0229 D5, *Disconnect*): Idle, Full and a step's result not yet read.
-#[test]
-fn a_close_owes_the_cancel_until_the_stream_ends() {
-    assert_eq!(close_action(None), CloseOwes::Cancel, "idle, or pulling once its result is read");
-    assert_eq!(close_action(Some(Landed::Chunk { last: false })), CloseOwes::Cancel, "full");
-    for ended in [
-        Landed::Chunk { last: true },
-        Landed::Cancelled,
-        Landed::Stale,
-        Landed::Released(ReleaseCause::Changed),
-    ] {
-        assert_eq!(close_action(Some(ended)), CloseOwes::Nothing, "{ended:?}");
-    }
 }

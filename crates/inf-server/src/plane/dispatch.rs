@@ -9,7 +9,7 @@ use core::convert::Infallible;
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, JsonGather, json_gather};
 use super::scatter::{send_streamed, send_whole};
-use super::stream_consumer::{EntryTaken, StreamFront, give_back_entry, stream_front, take_entry};
+use super::stream_consumer::{EntryTaken, give_back_entry, stream_front, take_entry};
 use super::*;
 
 /// A reply slot awaiting its in-order turn on the wire. Each remote leg it
@@ -1007,18 +1007,14 @@ async fn emit_front<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     key: ConnKey,
     front: PendingReply<'_>,
 ) -> bool {
-    let reply = if let PendingReply::Streamed { waiter, proto, to, entry } = front {
-        match stream_front(shared, key, waiter, proto, to, entry).await {
-            StreamFront::Reply(reply) => reply,
-            StreamFront::Done => return true,
-            StreamFront::Close => {
-                close_after_reply(shared, key);
-                return true;
-            }
-            StreamFront::Vacant => return false,
+    let reply = match settle_reply(shared, key, front).await {
+        Settled::Reply(reply) => reply,
+        Settled::Done => return true,
+        Settled::Close => {
+            close_after_reply(shared, key);
+            return true;
         }
-    } else {
-        settle_reply(shared, key, front).await
+        Settled::Vacant => return false,
     };
     let emitted = shared.with_conn(key, |conn| conn.emit(&reply)).unwrap_or(Emitted::Vacant);
     shared.recycle_reply_buf(reply.into_bytes());
@@ -1028,23 +1024,45 @@ async fn emit_front<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
 }
 
-/// Resolves one reply slot, in pipeline order, into the bytes the
-/// connection writes next: a parked remote outcome is awaited here, so
-/// only a genuinely outstanding front suspends the pump.
+/// How a reply slot settled at its connection's head.
+pub(super) enum Settled {
+    /// The bytes the connection writes next: a reply, or a streamed op's
+    /// first outcome that is no stream, or its stream lost before a byte of
+    /// it entered `out`.
+    Reply(OwnedReply),
+    /// A streamed reply's bytes are in `out`, or the connection closed and
+    /// its stream ended.
+    Done,
+    /// A byte of a streamed reply entered `out` and its stream was lost:
+    /// the connection closes after those bytes (ADR-0229 D4).
+    Close,
+    /// The slot is vacant: the pump ends.
+    Vacant,
+}
+
+#[cfg(test)]
+impl Settled {
+    /// The reply a test's slot settled into.
+    pub(super) fn reply(self) -> OwnedReply {
+        let Settled::Reply(reply) = self else { panic!("a reply slot settled into no reply") };
+        reply
+    }
+}
+
+/// Resolves one reply slot, in pipeline order, at its connection's head: a
+/// parked remote outcome is awaited here, so only a genuinely outstanding
+/// front suspends the pump, and a streamed op's stream is pulled into `out`
+/// (ADR-0229 D4, D5).
 pub(super) async fn settle_reply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     key: ConnKey,
     front: PendingReply<'_>,
-) -> OwnedReply {
-    match front {
+) -> Settled {
+    let reply = match front {
         PendingReply::Done(reply) => reply,
         PendingReply::Remote { waiter, proto } => render_outcome(shared, waiter.await, proto),
-        // The pump settles a streamed op at its head itself, with its entry;
-        // one settled here answers its first outcome, a stream refused.
-        PendingReply::Streamed { waiter, proto, entry, .. } => {
-            let reply = render_outcome(shared, waiter.await, proto);
-            give_back_entry(shared, key, Some(entry));
-            reply
+        PendingReply::Streamed { waiter, proto, to, entry } => {
+            return stream_front(shared, key, waiter, proto, to, entry).await;
         }
         PendingReply::Publish { waiter, proto, seq } => {
             let reply = render_outcome(shared, waiter.await, proto);
@@ -1075,7 +1093,8 @@ pub(super) async fn settle_reply<O: PlaneObserver + 'static, F: SegmentFs + Clon
             reply
         }
         PendingReply::AllOk(legs) => legs.finish(shared).await,
-    }
+    };
+    Settled::Reply(reply)
 }
 
 /// Keyspace-wide commands that must scatter across all cells on a

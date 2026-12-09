@@ -146,27 +146,6 @@ fn a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order() {
     assert_eq!(plane.steps_for_sim(peer), (0, 0, 0), "quiescent: no route, waiter or grant");
 }
 
-/// I27 (plant `grant_dropped_lost`): a grant claimed and dropped unstaged
-/// passes to the next waiter; with none, its slot is free again.
-#[test]
-fn a_dropped_grant_passes_to_the_next_waiter() {
-    let (mut plane, mut peers) = plane_of(2);
-    let peer = CellId(1);
-    fresh(&mut plane, peer, 1).expect("first slot");
-    fresh(&mut plane, peer, 2).expect("second slot");
-    plane.join_step(peer);
-    plane.join_step(peer);
-    answer(&mut plane, &mut peers[0], 1);
-    let grant = plane.claim_step(peer).expect("the head claims");
-    assert!(plane.leave_grant(grant), "a dropped grant passes to the next waiter");
-    let grant = plane.claim_step(peer).expect("the next waiter claims it");
-    assert!(!plane.leave_grant(grant), "with none waiting the grant passes to nobody");
-    assert_eq!(plane.steps_for_sim(peer), (1, 0, 0), "the dropped grants hold nothing");
-    fresh(&mut plane, peer, 3).expect("the freed slot stages fresh");
-    answer(&mut plane, &mut peers[0], 2);
-    assert_eq!(plane.steps_for_sim(peer), (0, 0, 0));
-}
-
 /// A waiter dropped after its wake, before its claim, gives its offer back
 /// when no waiter is left to take the list's baton.
 #[test]

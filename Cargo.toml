@@ -518,7 +518,6 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_route_close_drops_cancel)',
     'cfg(inf_canary_reply_route_close_frees)',
     'cfg(inf_canary_reply_route_freed_at_consume)',
-    'cfg(inf_canary_reply_route_grant_dropped_lost)',
     'cfg(inf_canary_reply_route_grant_newest)',
     'cfg(inf_canary_reply_route_grant_only_at_result)',
     'cfg(inf_canary_reply_route_key_drops_peer)',

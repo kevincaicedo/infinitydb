@@ -217,7 +217,7 @@ fn reply_outcome_mset_refused_leg_is_not_ok() {
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
             let pending = program_mset(shared, &units, ORIGIN, Protocol::Resp2, 0, 0, argv).await;
-            settle_reply(shared, KEY, pending).await.into_bytes()
+            settle_reply(shared, KEY, pending).await.reply().into_bytes()
         },
         |args| (args[0] == b"SET").then_some(Outcome::Err(ErrCode::OutOfMemory)),
     );
@@ -236,7 +236,7 @@ fn reply_outcome_mset_remote_error_leg_is_the_reply() {
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
             let pending = program_mset(shared, &units, ORIGIN, Protocol::Resp2, 0, 0, argv).await;
-            settle_reply(shared, KEY, pending).await.into_bytes()
+            settle_reply(shared, KEY, pending).await.reply().into_bytes()
         },
         no_answer,
     );
@@ -269,7 +269,7 @@ fn reply_outcome_dbsize_drain_error_is_the_reply() {
             let mut legs = CountedLegs::new(0, Protocol::Resp2);
             legs.push(waiter);
             let counted = PendingReply::Counted(legs);
-            settle_reply(shared, KEY, counted).await.into_bytes()
+            settle_reply(shared, KEY, counted).await.reply().into_bytes()
         },
         no_answer,
     );
@@ -362,7 +362,7 @@ fn tiered_command(cells: &Cells, argv: &[&[u8]]) -> OwnedReply {
             assert!(live, "the connection stays");
             let front = pending.pop_front().expect("one reply slot");
             assert!(pending.is_empty(), "one command, one reply slot");
-            settle_reply(shared, KEY, front).await
+            settle_reply(shared, KEY, front).await.reply()
         },
         no_answer,
     )
@@ -478,7 +478,7 @@ fn reply_outcome_config_set_invalid_is_the_reply() {
                 argv,
             )
             .await;
-            settle_reply(shared, KEY, pending).await.into_bytes()
+            settle_reply(shared, KEY, pending).await.reply().into_bytes()
         },
         |args| {
             fanned += usize::from(args[0] == b"CONFIG");
@@ -700,7 +700,7 @@ fn reply_outcome_blob_error_leg_is_the_reply() {
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
             let pending = program_mset(shared, &units, ORIGIN, Protocol::Resp2, 0, 0, argv).await;
-            settle_reply(shared, KEY, pending).await.into_bytes()
+            settle_reply(shared, KEY, pending).await.reply().into_bytes()
         },
         |args| (args[0] == b"SET").then_some(Outcome::ErrorReply(BLOB)),
     );
@@ -719,7 +719,7 @@ fn reply_outcome_dash_reply_tagged_success_is_a_success_leg() {
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
             let pending = program_mset(shared, &units, ORIGIN, Protocol::Resp2, 0, 0, argv).await;
-            settle_reply(shared, KEY, pending).await.into_bytes()
+            settle_reply(shared, KEY, pending).await.reply().into_bytes()
         },
         |args| (args[0] == b"SET").then_some(Outcome::Bytes(b"-ERR x\r\n")),
     );
@@ -749,7 +749,7 @@ fn reply_outcome_empty_leg_is_refused() {
             .await
             .expect("the leg is sent");
             let remote = PendingReply::Remote { waiter, proto: Protocol::Resp2 };
-            settle_reply(shared, KEY, remote).await.into_bytes()
+            settle_reply(shared, KEY, remote).await.reply().into_bytes()
         },
         |args| (args[0] == b"GET").then_some(Outcome::Bytes(b"")),
     );
@@ -858,7 +858,7 @@ fn json_mget(
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
             let pending = json_gather(shared, &units, target, meta, argv).await;
-            let reply = settle_reply(shared, KEY, pending).await;
+            let reply = settle_reply(shared, KEY, pending).await.reply();
             assert_eq!(units.free(), units.count(), "every leg sent was awaited");
             reply
         },

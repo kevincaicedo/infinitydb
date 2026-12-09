@@ -1156,7 +1156,6 @@ impl StepRoutes {
 /// waiter; a grant is built only by [`PlaneFabric::claim_step`], so a pump
 /// that holds none cannot stage past one.
 #[derive(Debug)]
-#[allow(dead_code, reason = "the consumer pump of REPLY-BYTES S0's thread is its builder")]
 pub(super) enum StepTurn {
     Fresh(CellId),
     Granted(StepGrant),
@@ -1172,8 +1171,8 @@ impl StepTurn {
 }
 
 /// A route slot toward `to` granted to the pump that asked first: neither
-/// `Clone` nor `Copy`, given back by its stage or by
-/// [`PlaneFabric::leave_grant`].
+/// `Clone` nor `Copy`, given back by its stage, which follows its claim with
+/// no await between.
 #[derive(Debug)]
 pub(super) struct StepGrant {
     to: CellId,
@@ -1192,7 +1191,6 @@ pub(super) struct Routed {
     pub(super) grant: bool,
 }
 
-#[allow(dead_code, reason = "the consumer pump of REPLY-BYTES S0's thread is its caller")]
 impl PlaneFabric {
     /// Stages a stream's Next or Cancel toward its producer (ADR-0229 D3,
     /// D4): decided read-only, then acted with no refusal: the token minted, the route inserted,
@@ -1281,30 +1279,13 @@ impl PlaneFabric {
         }
     }
 
-    /// A claimed grant dropped unstaged passes to the next waiter: whether
-    /// that pump is to be woken. With none waiting, its slot is free.
-    pub(super) fn leave_grant(&mut self, grant: StepGrant) -> bool {
-        // The plant: a dropped grant passes on to nobody and stays given.
-        if cfg!(inf_canary_reply_route_grant_dropped_lost) {
-            return false;
-        }
-        let to = grant.to;
-        self.give_grant(grant);
-        let peer = self.steps.peer(to);
-        let pass = peer.waiting > peer.offered;
-        if pass {
-            peer.offered += 1;
-        }
-        pass
-    }
-
     /// `reply_stray_results`, per cell.
     pub(super) fn stray_results(&self) -> u64 {
         self.steps.strays
     }
 
     /// Routes out toward `peer`, pumps waiting and grants given.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(super) fn steps_for_sim(&self, peer: CellId) -> (u32, u32, u32) {
         let at = self.steps.peers[usize::from(peer.0)];
         (at.out, at.waiting - at.offered, at.granted())

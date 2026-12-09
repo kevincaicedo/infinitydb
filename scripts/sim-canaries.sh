@@ -2392,9 +2392,6 @@ ordered_rows=(
   # A route slot is freed when its result is read (I24). Planted, when its chunk is consumed, so a
   # woken waiter stages into a full table and I24's assert reads it.
   "inf_canary_reply_route_freed_at_consume crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order a grant holds a slot"
-  # A claimed step grant dropped unstaged passes to the next waiter (ADR-0229 D3).
-  # Planted, it passes to nobody and stays given, so a slot is lost at quiescence.
-  "inf_canary_reply_route_grant_dropped_lost crate-test inf-server lib a_dropped_grant_passes_to_the_next_waiter passes to the next waiter"
   # A freed route slot is granted to the pump that asked first (I26). Planted, the wait list
   # wakes its newest wait, so the last to ask stages first.
   "inf_canary_reply_route_grant_newest crate-test inf-server lib a_freed_route_slot_is_granted_to_the_pump_that_asked_first the pump that asked first"

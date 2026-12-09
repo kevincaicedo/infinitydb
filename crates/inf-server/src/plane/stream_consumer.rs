@@ -23,7 +23,7 @@ use inf_fabric::{ReleaseCause, StreamAction, StreamId, StreamResult};
 use inf_runtime::park;
 use inf_wire::{Domain, Refusal};
 
-use super::dispatch::render_outcome;
+use super::dispatch::{Settled, render_outcome};
 
 use super::credit::{Routed, StepTurn};
 use super::*;
@@ -334,28 +334,6 @@ fn stream_result_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     }
 }
 
-/// What a connection's close owes its open stream: a Cancel from every open
-/// state (ADR-0229 D5, *Disconnect*), staged when no step is out. A Pulling
-/// entry keeps its route until its result is read, then owes the Cancel.
-#[allow(dead_code, reason = "the consumer pump of REPLY-BYTES S0's thread is its caller")]
-pub(super) fn close_action(landed: Option<Landed>) -> CloseOwes {
-    match landed {
-        // The stream ended at the producer: nothing is owed.
-        Some(
-            Landed::Chunk { last: true } | Landed::Cancelled | Landed::Stale | Landed::Released(_),
-        ) => CloseOwes::Nothing,
-        // A Full entry's chunk is dropped; then the Cancel.
-        Some(Landed::Chunk { last: false }) | None => CloseOwes::Cancel,
-    }
-}
-
-/// [`close_action`]'s answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CloseOwes {
-    Nothing,
-    Cancel,
-}
-
 /// A pump's place on its peer's step list, from its first paced stage to
 /// its claim or its drop (ADR-0229 D3 until the fair cursor). Its drop
 /// leaves the list, and an offer no waiter is left to claim returns its
@@ -399,7 +377,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Drop for StepWa
 /// it stages, after the claim: a Next while the connection can send, else
 /// the Cancel its close owes (ADR-0229 D5), so a close while the pump waits
 /// stages the Cancel in its place.
-#[allow(dead_code, reason = "the consumer pump of REPLY-BYTES S0's thread is its caller")]
 pub(super) async fn stage_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     to: CellId,
@@ -460,21 +437,6 @@ pub(super) fn give_back_entry<O: PlaneObserver + 'static, F: SegmentFs + Clone +
     }
 }
 
-/// How the op that took the entry ended at its connection's head.
-pub(super) enum StreamFront {
-    /// The first outcome was no stream, or the stream was lost before a
-    /// byte of it entered `out`: this reply answers the command.
-    Reply(OwnedReply),
-    /// The reply's bytes are in `out`, or the connection closed and its
-    /// stream ended.
-    Done,
-    /// A byte of the reply entered `out` and its stream was lost: the
-    /// connection closes after those bytes (ADR-0229 D4).
-    Close,
-    /// The slot is vacant: the pump ends.
-    Vacant,
-}
-
 /// How a stream's pulls ended.
 enum StreamEnd {
     Delivered,
@@ -499,31 +461,31 @@ pub(super) async fn stream_front<O: PlaneObserver + 'static, F: SegmentFs + Clon
     proto: Protocol,
     to: CellId,
     entry: EntryTaken,
-) -> StreamFront {
+) -> Settled {
     let outcome = waiter.await;
     let OwnedOutcome::Stream { stream, .. } = outcome else {
         if shared.with_conn(key, |conn| conn.streams.give_back(entry)).is_none() {
-            return StreamFront::Vacant;
+            return Settled::Vacant;
         }
-        return StreamFront::Reply(render_outcome(shared, outcome, proto));
+        return Settled::Reply(render_outcome(shared, outcome, proto));
     };
     if shared.with_conn(key, |conn| conn.streams.open(&entry, stream)).is_none() {
-        return StreamFront::Vacant;
+        return Settled::Vacant;
     }
     let end = pull_stream(shared, key, to).await;
     let Some(sends) = shared.with_conn(key, |conn| {
         conn.streams.give_back(entry);
         conn.link_mut().is_some()
     }) else {
-        return StreamFront::Vacant;
+        return Settled::Vacant;
     };
     match end {
-        StreamEnd::Vacant => StreamFront::Vacant,
-        StreamEnd::Delivered | StreamEnd::Cancelled => StreamFront::Done,
-        StreamEnd::Lost { .. } if !sends => StreamFront::Done,
-        StreamEnd::Lost { served: true, .. } => StreamFront::Close,
+        StreamEnd::Vacant => Settled::Vacant,
+        StreamEnd::Delivered | StreamEnd::Cancelled => Settled::Done,
+        StreamEnd::Lost { .. } if !sends => Settled::Done,
+        StreamEnd::Lost { served: true, .. } => Settled::Close,
         StreamEnd::Lost { served: false, cause } => {
-            StreamFront::Reply(error_reply(shared, proto, lost_line(cause)))
+            Settled::Reply(error_reply(shared, proto, lost_line(cause)))
         }
     }
 }
