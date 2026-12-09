@@ -39,7 +39,7 @@ fn leg(name: &str, len: usize, f: impl Fn(&[u8]) -> u64) -> f64 {
 
 fn main() {
     let hasher = KeyHasher::from_seed(0xC0FFEE);
-    println!("key_hash A/B (ADR-0094 D4): {ITERS} iterations per leg, legs interleaved");
+    println!("key_hash A/B (ADR-0232 D4): {ITERS} iterations per leg, legs interleaved");
     for &len in &LENGTHS {
         // Interleaved: A, B, A, B — the median of two per arm is what
         // the ledger quotes; the raw lines are the artifact.

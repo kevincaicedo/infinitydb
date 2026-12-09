@@ -117,7 +117,7 @@ impl fmt::Display for TopologyError {
             TopologyError::Contended => write!(
                 f,
                 "{TOPOLOGY_FILE} appeared while this first boot was publishing its own: the \
-                 data directory has a second writer (ADR-0094 D7/D8) — fail-stop"
+                 data directory has a second writer (ADR-0232 D7/D8) — fail-stop"
             ),
         }
     }

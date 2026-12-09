@@ -950,9 +950,9 @@ fn main() {
                      unpublished)",
                     inf_server::KEY_HASH_FILE,
                     match source {
-                        inf_server::KeyHashSource::File => "read — siphash13, ADR-0094",
+                        inf_server::KeyHashSource::File => "read — siphash13, ADR-0232",
                         inf_server::KeyHashSource::Created =>
-                            "created at this first boot — siphash13, ADR-0094",
+                            "created at this first boot — siphash13, ADR-0232",
                     },
                     hasher.identity(),
                     binding.manifests_bound,

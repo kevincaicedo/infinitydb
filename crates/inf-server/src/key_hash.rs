@@ -112,7 +112,7 @@ impl fmt::Display for KeyHashError {
             KeyHashError::Predates => write!(
                 f,
                 "the data directory holds a catalog or cell data but no {KEY_HASH_FILE}: it \
-                 predates keyed key hashing (ADR-0094) and cannot be opened by this binary — \
+                 predates keyed key hashing (ADR-0232) and cannot be opened by this binary — \
                  its checkpoint refs were placed under the old fixed hash. Reload from a dump \
                  into a new directory (fail-stop)"
             ),
@@ -122,17 +122,17 @@ impl fmt::Display for KeyHashError {
             KeyHashError::Permissions { mode } => write!(
                 f,
                 "{KEY_HASH_FILE} is mode {mode:04o}: the secret must be readable by its owner \
-                 only (ADR-0094 D9) — `chmod 600` it (fail-stop)"
+                 only (ADR-0232 D9) — `chmod 600` it (fail-stop)"
             ),
             KeyHashError::Contended => write!(
                 f,
                 "{KEY_HASH_FILE} appeared while this first boot was publishing its own: the data \
-                 directory has a second writer (ADR-0094 D7/D8) — fail-stop"
+                 directory has a second writer (ADR-0232 D7/D8) — fail-stop"
             ),
             KeyHashError::Mismatch { shard, manifest, secret } => write!(
                 f,
                 "{shard}/MANIFEST names key-hash id {manifest} but {KEY_HASH_FILE} holds \
-                 {secret}: the secret was replaced after that checkpoint was placed (ADR-0094 \
+                 {secret}: the secret was replaced after that checkpoint was placed (ADR-0232 \
                  D6) — every cold ref would be silently unreachable; restore the directory's \
                  original {KEY_HASH_FILE} (fail-stop)"
             ),
@@ -262,7 +262,7 @@ fn parse_u64(key: &'static str, value: &str) -> Result<u64, KeyHashError> {
 pub fn render_key_hash(hasher: KeyHasher) -> String {
     let (k0, k1) = hasher.keys();
     format!(
-        "# InfinityDB key-hash secret (ADR-0094). Written once at this data\n\
+        "# InfinityDB key-hash secret (ADR-0232). Written once at this data\n\
          # directory's first boot; every checkpoint ref and index sidecar under\n\
          # it is placed by this secret. Never edit, never copy between\n\
          # directories.\n\
@@ -498,7 +498,7 @@ mod tests {
             let err = resolve_key_hash(&dir, || panic!("no entropy for a refused boot"))
                 .expect_err("refused");
             assert!(matches!(err, KeyHashError::Predates), "{mark}: {err}");
-            assert!(err.to_string().contains("ADR-0094"));
+            assert!(err.to_string().contains("ADR-0232"));
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -610,7 +610,7 @@ mod tests {
             }
             other => panic!("{other}"),
         }
-        assert!(err.to_string().contains("ADR-0094") && err.to_string().contains("fail-stop"));
+        assert!(err.to_string().contains("ADR-0232") && err.to_string().contains("fail-stop"));
         // A legacy (epoch-1) manifest cannot name its secret: refused by
         // the decoder's reason, relayed with the shard named.
         let mut legacy = Manifest::tierless(

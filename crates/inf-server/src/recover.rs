@@ -1405,7 +1405,7 @@ impl<F: SegmentFs + Clone> Recovery<F> {
                     io::ErrorKind::InvalidData,
                     format!(
                         "cell {}: MANIFEST names key-hash id {} but the node's secret is {}: the \
-                         secret was replaced after that checkpoint was placed (ADR-0094 D6) — \
+                         secret was replaced after that checkpoint was placed (ADR-0232 D6) — \
                          every cold ref would be silently unreachable; restore the directory's \
                          original key-hash.toml (fail-stop)",
                         self.cell, m.key_hash_id, secret

@@ -476,7 +476,7 @@ impl fmt::Display for ManifestDecodeError {
             }
             ManifestDecodeError::PredatesKeyHashBinding { epoch } => write!(
                 f,
-                "MANIFEST epoch {epoch} predates the key-hash binding (ADR-0094 D6): it cannot \
+                "MANIFEST epoch {epoch} predates the key-hash binding (ADR-0232 D6): it cannot \
                  name the secret that placed its checkpoint's refs, and there is no migration — \
                  reload from a dump into a new data directory (fail-stop)"
             ),
@@ -667,7 +667,7 @@ mod tests {
                 Err(ManifestDecodeError::PredatesKeyHashBinding { epoch })
             );
             let text = ManifestDecodeError::PredatesKeyHashBinding { epoch }.to_string();
-            assert!(text.contains("ADR-0094") && text.contains("fail-stop"), "{text}");
+            assert!(text.contains("ADR-0232") && text.contains("fail-stop"), "{text}");
         }
         let mut raw = sample().encode();
         raw[8..12].copy_from_slice(&0u32.to_le_bytes());

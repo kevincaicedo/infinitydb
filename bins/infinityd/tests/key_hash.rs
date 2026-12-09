@@ -219,7 +219,7 @@ fn the_first_boot_creates_the_secret_and_later_boots_read_it() {
     assert!(first.contains("function = \"siphash13\"\n"), "{first}");
     assert!(first.contains("k0 = 0x") && first.contains("k1 = 0x"), "{first}");
     assert!(!dir.join("key-hash.toml.tmp").exists(), "no temp residue");
-    assert!(dir.join("LOCK").exists(), "the owner lock file (ADR-0094 D7)");
+    assert!(dir.join("LOCK").exists(), "the owner lock file (ADR-0232 D7)");
     {
         let (_server, stderr) = spawn(&dir).expect("second boot");
         assert!(stderr.contains("key-hash secret: key-hash.toml (read"), "{stderr}");
@@ -243,7 +243,7 @@ fn a_directory_that_predates_the_secret_is_refused() {
     std::fs::remove_file(dir.join("key-hash.toml")).expect("remove the secret");
     let (code, stderr) = spawn(&dir).expect_err("a pre-ADR directory is refused");
     assert_eq!(code, 1, "{stderr}");
-    assert!(stderr.contains("predates keyed key hashing (ADR-0094)"), "{stderr}");
+    assert!(stderr.contains("predates keyed key hashing (ADR-0232)"), "{stderr}");
     assert!(!dir.join("key-hash.toml").exists(), "no secret written over existing data");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -317,7 +317,7 @@ fn a_replaced_secret_is_refused_before_any_cell_starts() {
     let (code, stderr) = spawn(&dir).expect_err("a replaced secret is refused");
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("shard-0/MANIFEST names key-hash id 0x"), "{stderr}");
-    assert!(stderr.contains("ADR-0094") && stderr.contains("fail-stop"), "{stderr}");
+    assert!(stderr.contains("ADR-0232") && stderr.contains("fail-stop"), "{stderr}");
     assert!(!stderr.contains("cells, port"), "no cell started: {stderr}");
     assert_eq!(std::fs::read(&manifest).expect("manifest bytes"), placed, "MANIFEST untouched");
     // The original secret restored: the checkpoint's refs are the ones

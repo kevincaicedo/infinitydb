@@ -116,7 +116,7 @@ impl fmt::Display for DataDirLockError {
         match self {
             DataDirLockError::Held { path } => write!(
                 f,
-                "{}: held by another process — one process owns a data directory (ADR-0094 D7); \
+                "{}: held by another process — one process owns a data directory (ADR-0232 D7); \
                  stop it, or point this boot at another directory (fail-stop)",
                 path.display()
             ),

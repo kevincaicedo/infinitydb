@@ -448,7 +448,7 @@ mod tests {
             digest_seen.insert(hash64(&key, 0x1AF1_D8A5_0DB5_EED1));
             keyed_seen.insert(a.hash(&key));
         }
-        assert_eq!(digest_seen.len(), 1, "the digest's zero-multiplier family (ADR-0094)");
+        assert_eq!(digest_seen.len(), 1, "the digest's zero-multiplier family (ADR-0232)");
         assert_eq!(keyed_seen.len(), 256, "the key hash spreads it");
     }
 
