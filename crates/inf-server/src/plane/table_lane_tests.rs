@@ -2,7 +2,9 @@
 //! at each entry: deferred to the pump in pipeline order, behind a blocked
 //! command, inside a staged batch; refused in the guards' order; unknown on
 //! an `Apply`; a queue run to its end after a disconnect. Every fixture is
-//! `Local`.
+//! `Local`. A fixture names a shipped form, so one whose form has a handler
+//! answers from it: `T.IDX LIST` is `INF.IDX LIST`'s node fold, `T.CALM`
+//! `INF.IDX CREATE`'s syntax error (ADR-0143 A1.1 step 4).
 
 #![allow(clippy::disallowed_types, reason = "test-only: std containers in test code (ADR-0163 D2)")]
 
@@ -65,6 +67,13 @@ const _: () = check_rows(&FIXTURES);
 static FIXTURE_INDEX: TableIndex = RowIndex::build(&FIXTURES);
 
 const NOT_SERVED: &str = "' is not served by this build\r\n";
+
+/// `T.IDX LIST`'s reply on the two-cell node with no index: one element a
+/// cell, each its cell id and its empty rows.
+const LIST_FOLD: &str = "*2\r\n*2\r\n:0\r\n*0\r\n*2\r\n:1\r\n*0\r\n";
+
+/// `T.CALM`'s reply: `INF.IDX CREATE`'s handler reads its argv as too short.
+const CALM: &str = "-ERR syntax error\r\n";
 
 fn spec() -> NsSpec {
     NsSpec {
@@ -132,11 +141,7 @@ fn a_table_command_runs_on_the_pump_in_pipeline_order() {
             &[b"T.LANE"],
             &[b"PING"],
         ]);
-        let want = format!(
-            "+OK\r\n{}$1\r\nv\r\n{}+PONG\r\n",
-            not_served("t.idx|list"),
-            not_served("t.lane")
-        );
+        let want = format!("+OK\r\n{LIST_FOLD}$1\r\nv\r\n{}+PONG\r\n", not_served("t.lane"));
         assert_eq!(exchange(&mut rig, 7, &bytes), want, "staged {staged} fast {fast}");
         assert_eq!(counters(&rig), (3, 3));
     }
@@ -158,7 +163,7 @@ fn a_table_command_waits_behind_a_blocked_command() {
     assert_eq!(counters(&rig), (2, 2), "dispatched behind the GET");
     rig.freeze(1, false);
     rig.rounds(32);
-    let want = format!("$-1\r\n{}{}", not_served("t.lane"), not_served("t.calm"));
+    let want = format!("$-1\r\n{}{CALM}", not_served("t.lane"));
     assert_eq!(String::from_utf8_lossy(&rig.written(0, 7)), want);
 }
 
@@ -186,8 +191,7 @@ fn table_refusals_come_resolve_then_origin_then_owner() {
         exchange(&mut rig, 7, &frames(&[&[b"T.IDX", b"DROP"], &[b"T.LANE"], &[b"T.CALM"]]));
     let want = format!(
         "-ERR wrong number of arguments for 't.idx|drop' command\r\n\
-         -LOADING Redis is loading the dataset in memory\r\n{}",
-        not_served("t.calm")
+         -LOADING Redis is loading the dataset in memory\r\n{CALM}"
     );
     assert_eq!(loading, want, "arity before the loading node; LOADING forms run");
     for cell in &rig.cells {
@@ -200,8 +204,7 @@ fn table_refusals_come_resolve_then_origin_then_owner() {
     let subscriber = exchange(&mut rig, 8, &frames(&[&[b"T.IDX", b"LIST"], &[b"T.CALM"]]));
     let want = format!(
         "-ERR Can't execute 't.idx|list': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT \
-         / RESET are allowed in this context\r\n{}",
-        not_served("t.calm")
+         / RESET are allowed in this context\r\n{CALM}"
     );
     assert_eq!(subscriber, want, "the form's name, never argv's bytes");
     rig.accept(0, 9);
@@ -215,8 +218,7 @@ fn table_refusals_come_resolve_then_origin_then_owner() {
     rig.rounds(2);
     let unavailable = exchange(&mut rig, 7, &frames(&[&[b"T.LANE"], &[b"T.CALM"]]));
     let want = format!(
-        "-ERR configured default namespace is unavailable; use SELECT or INF.NS USE\r\n{}",
-        not_served("t.calm")
+        "-ERR configured default namespace is unavailable; use SELECT or INF.NS USE\r\n{CALM}"
     );
     assert_eq!(unavailable, want);
 
