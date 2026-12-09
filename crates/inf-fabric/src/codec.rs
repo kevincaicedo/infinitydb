@@ -880,25 +880,7 @@ fn decode_leaf(header: FrameHeader<'_>) -> Result<Op<'_>, CodecError> {
         }
         OP_IDX_LEG => {
             let token = reader.token()?;
-            let leg = match reader.u8()? {
-                IDX_LEG_VALIDATE_CREATE => IdxLeg::ValidateCreate {
-                    id: reader.u32_le()?,
-                    generation: reader.u64_le()?,
-                    ns: reader.u32_le()?,
-                    key_type: reader.u8()?,
-                    name: reader.bytes()?,
-                    program: reader.bytes()?,
-                },
-                IDX_LEG_APPLY => IdxLeg::Apply {
-                    id: reader.u32_le()?,
-                    generation: reader.u64_le()?,
-                    epoch: reader.u64_le()?,
-                },
-                IDX_LEG_RELEASE => IdxLeg::Release,
-                IDX_LEG_LIST => IdxLeg::List,
-                other => return Err(CodecError::InvalidTag(other)),
-            };
-            Op::IdxLeg { token, leg }
+            Op::IdxLeg { token, leg: reader.idx_leg()? }
         }
         other => return Err(CodecError::UnknownOp(other)),
     };
@@ -987,6 +969,28 @@ impl<'a> Reader<'a> {
             spill
         };
         Ok(ApplyArgs { inline, len, spill })
+    }
+
+    /// An [`IdxLeg`]: its tag, then the fields its tag has.
+    fn idx_leg(&mut self) -> Result<IdxLeg<'a>, CodecError> {
+        Ok(match self.u8()? {
+            IDX_LEG_VALIDATE_CREATE => IdxLeg::ValidateCreate {
+                id: self.u32_le()?,
+                generation: self.u64_le()?,
+                ns: self.u32_le()?,
+                key_type: self.u8()?,
+                name: self.bytes()?,
+                program: self.bytes()?,
+            },
+            IDX_LEG_APPLY => IdxLeg::Apply {
+                id: self.u32_le()?,
+                generation: self.u64_le()?,
+                epoch: self.u64_le()?,
+            },
+            IDX_LEG_RELEASE => IdxLeg::Release,
+            IDX_LEG_LIST => IdxLeg::List,
+            other => return Err(CodecError::InvalidTag(other)),
+        })
     }
 
     fn token(&mut self) -> Result<FabricToken, CodecError> {

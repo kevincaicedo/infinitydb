@@ -822,6 +822,17 @@ pub static MATRIX: &[Case] = &[
     skip(&["INF.NS", "LIST"], "InfinityDB extension"),
     skip(&["INF.NS", "INFO", "cache"], "InfinityDB extension"),
     skip(&["INF.NS", "DROP", "cache"], "InfinityDB extension"),
+    // --- INF.IDX (M4.5-S10, InfinityDB extension — unknown to the oracle) ---
+    skip(
+        &["INF.IDX", "CREATE", "by_price", "ON", "docs", "PATH", "$.price", "TYPE", "f64"],
+        "InfinityDB extension (M4.5-S10, ADR-0216 D3): a table command, no Redis equivalent; \
+         the program needs the node control plane, which the planeless compat candidate lacks \
+         (infinityd's index_ddl test pins the live replies)",
+    ),
+    skip(
+        &["INF.IDX", "LIST"],
+        "InfinityDB extension (M4.5-S10): the node's fold of every cell's rows",
+    ),
     // --- INF.NS tiering keys (M4-S19, ADR-0062 — extension) ---
     skip(
         &["INF.NS", "CREATE", "hot", "MODE", "durable", "MEM-BUDGET", "64mb"],
