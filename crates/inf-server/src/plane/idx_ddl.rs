@@ -680,7 +680,7 @@ fn write_cell(cell: CellId, ks: &Keyspace, w: &mut RespWriter<'_>) {
     w.int(saturating(chunks));
 }
 
-/// A row's stop-mark cells (DRR M4.5-S10-ddl §1's `LIST`): *kept*, what
+/// A row's stop-mark cells (ADR-0227 D18, D21): *kept*, what
 /// parked the copy and the cell whose mark did, the generation of this
 /// cell's own stop mark standing (0 for none), and whether its word waits for
 /// the log. A build without documents attaches no tree: none of them.

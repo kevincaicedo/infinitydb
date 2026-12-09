@@ -392,8 +392,8 @@ fn step(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillReport) -> Op
     Some(())
 }
 
-/// §6's first-backfill row at the wire (DRR M4.5-S10-ddl; ADR-0227 D13 step
-/// 3, D14's restated rows): cell 0's walk of `$.price` is rebuilt there and,
+/// A first walk's loss at the wire (ADR-0216 D5; ADR-0227 D13 step 3, D14's
+/// restated rows): cell 0's walk of `$.price` is rebuilt there and,
 /// half done, a bracket on it is lost. The lost write answers `+OK`; a write
 /// that meets the index in the same iteration answers the walking window, the
 /// document unchanged. The cell's next tick restarts the walk at its

@@ -1539,8 +1539,8 @@ ordered_rows=(
   # ADR-0216 D6: a REBUILD's apply clears the request with the old generation, so
   # one loss runs one rebuild. Planted, the apply keeps an asked request.
   "inf_canary_ddl_apply_keeps_asked crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the apply clears the request"
-  # ADR-0216 D6 (DRR M4.5-S10-ddl falsifier 7's control): a degrade of a converged
-  # tree asks the node-wide rebuild. Planted, it asks nothing.
+  # ADR-0216 D6: a degrade of a converged tree asks the node-wide rebuild.
+  # Planted, it asks nothing, and the vetoed copy waits for an operator.
   "inf_canary_ddl_degrade_asks_nothing crate-test inf-store test:index_maint_meter a_degrade_of_a_converged_copy_asks_the_rebuild_and_withdraws_its_word a degrade of a converged tree asks the rebuild"
   # ADR-0216 D9: a DROP's validate leg reserves its reclaim slot. Planted, a
   # full queue passes the leg and meets the apply after the catalog's swap.
@@ -1563,8 +1563,8 @@ ordered_rows=(
   # ADR-0227 D13 step 3: a loss on a Ready replica asks the node-wide rebuild.
   # Planted, it asks nothing.
   "inf_canary_ddl_loss_asks_nothing crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks Ready: asked"
-  # DRR M4.5-S55-park §1.1 (ADR-0227 D21 rule 1): a stop mark replaces a loss's
-  # cause on the copy it parks. Planted, the loss's cause stands.
+  # ADR-0227 D21 rule 1: a stop mark replaces a loss's cause on the copy it
+  # parks. Planted, the loss's cause stands.
   "inf_canary_ddl_mark_keeps_loss crate-test inf-store test:index_maint_meter a_mark_replaces_a_loss_alone a loss's park the mark replaces"
   # ADR-0227 D21 rule 2's reverse case: a REBUILD's apply leaves the bit.
   # Planted, the apply clears it.
@@ -1578,7 +1578,7 @@ ordered_rows=(
   # ADR-0227 D14: a restart owed is a rebuild that walks by itself, so its window
   # answers `CapacityBusy`. Planted, it answers the stopped window.
   "inf_canary_ddl_restart_answers_limit crate-test inf-store test:index_prospect a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it its restart will walk"
-  # The same at the wire: DRR M4.5-S10-ddl §6's first-backfill row.
+  # The same at the wire: a first walk's loss through the plane's bracket.
   "inf_canary_ddl_restart_answers_limit m45-backfill first-backfill-window:"
   # ADR-0216 D5: the restart lowers the loss's veto and queues the walk.
   # Planted, the veto stays, and no walk begins.
@@ -1586,7 +1586,7 @@ ordered_rows=(
   # ADR-0216 D5 (its falsifier 5's control): a loss during a first walk restarts
   # that cell's walk at its next tick. Planted, the restart never runs.
   "inf_canary_ddl_restart_never_starts crate-test inf-store test:index_prospect a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it a walk begun after the loss ended and reopened it"
-  # The same at the wire: DRR M4.5-S10-ddl §6's first-backfill row.
+  # The same at the wire: a first walk's loss through the plane's bracket.
   "inf_canary_ddl_restart_never_starts m45-backfill first-backfill-reopen:"
   # ADR-0227 D21 rules 1-2 (its falsifier 14's control): a copy that stops on its own, its bit
   # clear, marks its generation, and every such copy elsewhere parks. Planted, no mark.
