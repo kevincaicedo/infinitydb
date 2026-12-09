@@ -662,8 +662,9 @@ fn fan_once(run: &mut Run<'_>, node: &mut Node, ns: NsId) {
     run.report.rows.push("fan-once");
 }
 
-/// The log behind the catalog (ADR-0227 D21 rules 5, 6): under `everysec`, documents deleted while a first walk runs, and the
-/// walk's end before its log's sync. While the word waits there is no word,
+/// The log behind the catalog (ADR-0227 D21 rules 5, 6): under `everysec`,
+/// documents deleted while a first walk runs, and the walk's end before its
+/// log's sync. While the word waits there is no word,
 /// no flip and no durable `Ready`; a cut there boots with the index not kept
 /// (`was_ready`), walked again over the documents the cut restored. A cut
 /// after the sync boots with its `Ready` durable.
