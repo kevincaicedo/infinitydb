@@ -463,6 +463,10 @@ those driver ops against the same `SimDisk`.
 > **ADR-0202 (2026-11-07):** the residue round lists through `open_listing` and reads
 > one batch, of the 256 names and 8 KiB above; `list_dir_bounded` and `Listing` are not added.
 
+ADR-0230 D8 restates this seam: a round reports a directory gone only
+after a `shard-k` barrier of the same boot, its own after a removal or the
+lane's first at an absence.
+
 ### Directory listing additions (ADR-0202)
 
 > **ADR-0202 (2026-11-07), built 2026-11-08 by FCR-STTIER-N12's S3:** the seam lists a
@@ -2213,6 +2217,25 @@ count the arrivals that found it full.
 > slot after its `META` write, and a refusal writes nothing. So are the
 > second, for `CREATE`, `DROP` and the `CREATE` rollback, and the last.
 > The rest is not built.
+
+> **ADR-0230 (2026-12-09):** the namespace DDL contract over the partition
+> root, once accepted, restating ADR-0189 whole. A durable namespace's
+> `CREATE` and `DROP` reach a cell as before, after the catalog swap; the
+> cell then commands its root's `create` or `drop` edit. A `CREATE`
+> answers once every cell's `create` is durable. A `DROP` waits for no
+> `drop`'s barrier, and an open appends the `drop` a crash left owed. A
+> cell's published checkpoint epoch means its root is durable through
+> every edit the cell commanded before that checkpoint's commit, and
+> through the commit's frame where it sends one, so a tombstone that
+> retires has every cell's `drop` durable. The teardown and the residue
+> sweep delete a dropped namespace's files only once the cell's root reads
+> its section gone and names nothing of it by a pin or a held window, and
+> a residue round reports an absence it did not make only after a
+> `shard-k` barrier of the same boot. At the tombstone cap a pacing DDL
+> reads the checkpoint board's held word first and is refused before any
+> effect while a cell holds its begin; a pace whose wait ends refused
+> answers `-TRYAGAIN catalog pacing checkpoint held`, and its checkpoint
+> request stands. Not built.
 
 - **M4-S19 amendment (ADR-0062) — namespace catalog v2 + the `INF.NS`
   tiering surface.**
