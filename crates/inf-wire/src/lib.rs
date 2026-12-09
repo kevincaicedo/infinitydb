@@ -25,7 +25,7 @@ pub use command::table::model as table_model;
 pub use command::table::{
     CommandRow, Echo, Fan, Form, FormName, Forms, InSubscriberMode, Origin, ResolveError, Resolved,
     RowIndex, SubId, SubRow, TABLE, TableId, TableIndex, TypedError, WhenUnavailable, check_rows,
-    resolve, resolve_name,
+    resolve, resolve_name, rows,
 };
 pub use command::{
     COMMANDS, CmdFlags, CommandId, CommandMeta, KeyIter, KeySpec, KeyspaceScope, arity_ok,

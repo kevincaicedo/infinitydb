@@ -83,6 +83,8 @@ const IDX_LEG_VALIDATE_CREATE: u8 = 1;
 const IDX_LEG_APPLY: u8 = 2;
 const IDX_LEG_RELEASE: u8 = 3;
 const IDX_LEG_LIST: u8 = 4;
+const IDX_LEG_VALIDATE_DROP: u8 = 5;
+const IDX_LEG_VALIDATE_REBUILD: u8 = 6;
 
 /// Smallest namespace id an [`Op::ApplyNs`] may carry: ids `0..16` are the
 /// default namespaces (`db0..db15`) and ride [`Op::Apply`]'s packed `cmd`
@@ -361,8 +363,14 @@ pub enum IdxLeg<'a> {
         name: &'a [u8],
         program: &'a [u8],
     },
+    /// A `DROP`'s validate leg: the exact pair the peer checks is declared,
+    /// and for which it finds a reclaim slot.
+    ValidateDrop { id: u32, generation: u64 },
+    /// A `REBUILD`'s validate leg: the peer checks the index is at `old`.
+    ValidateRebuild { id: u32, old: u64, new: u64 },
     /// The apply leg of the delta the writer accepted for `(id,
-    /// generation)` at `epoch`: the peer mints its receipt from it.
+    /// generation)` at `epoch`, a rebuild's new generation: the peer mints
+    /// its receipt from it, for the verb its validate leg reserved.
     Apply { id: u32, generation: u64, epoch: u64 },
     /// The release leg: the peer returns what its validate leg reserved.
     Release,
@@ -543,7 +551,8 @@ fn idx_leg_len(leg: &IdxLeg<'_>) -> usize {
         IdxLeg::ValidateCreate { name, program, .. } => {
             (4usize + 8 + 4 + 1).saturating_add(bytes_len(name)).saturating_add(bytes_len(program))
         }
-        IdxLeg::Apply { .. } => 4 + 8 + 8,
+        IdxLeg::ValidateDrop { .. } => 4 + 8,
+        IdxLeg::ValidateRebuild { .. } | IdxLeg::Apply { .. } => 4 + 8 + 8,
         IdxLeg::Release | IdxLeg::List => 0,
     }
 }
@@ -673,6 +682,17 @@ fn encode_idx_leg(leg: &IdxLeg<'_>, out: &mut Vec<u8>) {
             out.push(key_type);
             encode_bytes(name, out);
             encode_bytes(program, out);
+        }
+        IdxLeg::ValidateDrop { id, generation } => {
+            out.push(IDX_LEG_VALIDATE_DROP);
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&generation.to_le_bytes());
+        }
+        IdxLeg::ValidateRebuild { id, old, new } => {
+            out.push(IDX_LEG_VALIDATE_REBUILD);
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&old.to_le_bytes());
+            out.extend_from_slice(&new.to_le_bytes());
         }
         IdxLeg::Apply { id, generation, epoch } => {
             out.push(IDX_LEG_APPLY);
@@ -989,6 +1009,14 @@ impl<'a> Reader<'a> {
             },
             IDX_LEG_RELEASE => IdxLeg::Release,
             IDX_LEG_LIST => IdxLeg::List,
+            IDX_LEG_VALIDATE_DROP => {
+                IdxLeg::ValidateDrop { id: self.u32_le()?, generation: self.u64_le()? }
+            }
+            IDX_LEG_VALIDATE_REBUILD => IdxLeg::ValidateRebuild {
+                id: self.u32_le()?,
+                old: self.u64_le()?,
+                new: self.u64_le()?,
+            },
             other => return Err(CodecError::InvalidTag(other)),
         })
     }
@@ -1554,6 +1582,8 @@ mod tests {
                 name: b"by_price",
                 program: &[1, 2, 3],
             },
+            IdxLeg::ValidateDrop { id: 4, generation: u64::MAX },
+            IdxLeg::ValidateRebuild { id: u32::MAX, old: 5, new: 6 },
             IdxLeg::Apply { id: 1, generation: 2, epoch: 3 },
             IdxLeg::Release,
             IdxLeg::List,

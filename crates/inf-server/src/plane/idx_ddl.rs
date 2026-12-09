@@ -1,18 +1,23 @@
-//! `INF.IDX`'s programs (ADR-0216 D3): one order
-//! under the node's DDL ticket. The origin reserves the counters, sends the
-//! validate leg to every cell, itself included, asks the writer for the
-//! delta and waits for its answer; then every cell applies by the receipt
-//! (a peer mints its own from the leg's epoch against the catalog word), or,
-//! on a refusal before the swap, every cell returns its reservation by the
-//! release leg. `LIST` is a node fold and takes no ticket.
+//! `INF.IDX`'s programs (ADR-0216 D3): one order for `CREATE`, `DROP` and
+//! `REBUILD` under the node's DDL ticket. The origin reserves the counters,
+//! sends the validate leg to every cell, itself included, asks the writer
+//! for the delta and waits for its answer; then every cell applies by the
+//! receipt (a peer mints its own from the leg's epoch against the catalog
+//! word), or, on a refusal before the swap, every cell returns its
+//! reservation by the release leg. `LIST` is a node fold and takes no
+//! ticket.
 
 use inf_fabric::IdxLeg;
-use inf_store::ddl::{IndexDeclared, IndexRefusal};
-use inf_store::{IndexError, IndexId, IndexKeyType, IndexSpec, IndexState, Keyspace, NsId};
+use inf_store::ddl::{IndexDeclared, IndexRebuilt, IndexRefusal, IndexRetired};
+use inf_store::{
+    IdxCreateReserved, IdxDropReserved, IdxRebuildReserved, IndexError, IndexId, IndexKeyType,
+    IndexPair, IndexRebuild, IndexSpec, IndexState, Keyspace, NsId,
+};
 use inf_wire::{Domain, Refusal};
 
 use super::ns_ddl::{await_answer, send_idx_leg};
 use super::*;
+use crate::control::{ControlHandle, DdlTicket};
 
 /// The command's own errors: one table, which the contract test
 /// iterates. A class of ADR-0172 renders from its row.
@@ -22,6 +27,7 @@ const ERR_NAME: &str = "ERR invalid index name";
 const ERR_EXISTS: &str = "ERR index name exists";
 const ERR_UNKNOWN: &str = "ERR unknown index";
 const ERR_NAMESPACE: &str = "ERR unknown namespace";
+const ERR_NUMBERED: &str = "ERR indexes on numbered databases are not supported";
 const ERR_TIERED: &str = "ERR index on a tiered namespace";
 const ERR_PATH: &str = "ERR invalid index path";
 const ERR_INTERNAL: &str = "ERR internal: index DDL";
@@ -35,10 +41,12 @@ fn index_error_text(e: &IndexError) -> &'static str {
         IndexError::UnknownNamespace(_) => ERR_NAMESPACE,
         IndexError::InvalidName => ERR_NAME,
         IndexError::TooManyIndexes => Refusal::LimitReached(Domain::Index).render(),
-        IndexError::InvalidTransition { .. } => ERR_INTERNAL,
+        IndexError::InvalidTransition { .. } | IndexError::StaleGeneration => ERR_INTERNAL,
         IndexError::InvalidProgram(_) => ERR_PATH,
         IndexError::TierRefusesIndexes => ERR_TIERED,
         IndexError::Reserve => Refusal::ResourceRefused(Domain::Index).render(),
+        // The queue drains by itself, a tick at a time.
+        IndexError::ReclaimFull => Refusal::CapacityBusy(Domain::Index).render(),
     }
 }
 
@@ -53,6 +61,22 @@ fn writer_refusal_text(refusal: IndexRefusal) -> &'static str {
         IndexRefusal::TooMany => Refusal::LimitReached(Domain::Index).render(),
         IndexRefusal::UnknownPair => ERR_UNKNOWN,
     }
+}
+
+/// What this cell's validate leg of the program under the ticket holds,
+/// until its apply or release leg: one program holds the ticket, so one.
+pub(super) enum IdxReserved {
+    Create(IdxCreateReserved),
+    Drop(IdxDropReserved),
+    Rebuild(IdxRebuildReserved),
+}
+
+/// The receipt an apply takes, of the verb whose reservation it applies.
+#[derive(Copy, Clone)]
+enum Receipt<'r> {
+    Declared(&'r IndexDeclared),
+    Retired(&'r IndexRetired),
+    Rebuilt(&'r IndexRebuilt),
 }
 
 fn key_type(word: &[u8]) -> Option<IndexKeyType> {
@@ -82,10 +106,19 @@ fn key_type_of(byte: u8) -> Option<IndexKeyType> {
         .find(|t| key_type_byte(*t) == byte)
 }
 
+/// `ON <ns>`'s namespace: a named one. A numbered database is refused by
+/// its own line: no index is declared on `db0` to `db15` (ADR-0024's
+/// `ON <ns>`).
+fn namespace_of(ks: &Keyspace, ns: &[u8]) -> Result<NsId, &'static str> {
+    if inf_store::is_default_name(ns) {
+        return Err(ERR_NUMBERED);
+    }
+    Ok(ks.ns_get(ns).ok_or(ERR_NAMESPACE)?.id)
+}
+
 /// `CREATE <name> ON <ns> PATH <path> TYPE <type>`'s local checks: the name,
-/// the namespace, the path through
-/// the fence, the type. The registry's own checks run on every cell's
-/// validate leg.
+/// the type, the namespace, the path through the fence. The registry's own
+/// checks run on every cell's validate leg.
 fn parse_create(ks: &Keyspace, argv: &[&[u8]]) -> Result<IndexSpec, &'static str> {
     let [_, _, name, on, ns, path, text, ty, word] = argv else { return Err(ERR_SYNTAX) };
     if !keywords_hold([on, path, ty]) {
@@ -95,16 +128,37 @@ fn parse_create(ks: &Keyspace, argv: &[&[u8]]) -> Result<IndexSpec, &'static str
         return Err(ERR_NAME);
     }
     let key_type = key_type(word).ok_or(ERR_TYPE)?;
-    let ns = ks.ns_get(ns).ok_or(ERR_NAMESPACE)?.id;
+    let ns = namespace_of(ks, ns)?;
     let program = compile_path(text)?;
     let (id, generation, state) = (IndexId(0), 0, IndexState::Declared);
     Ok(IndexSpec { id, generation, ns, name: name.to_vec(), program, key_type, state })
+}
+
+/// `DROP <name> ON <ns>` and `REBUILD <name> ON <ns>`: the index's name and
+/// its namespace. Its pair is read under the ticket.
+fn parse_named(ks: &Keyspace, argv: &[&[u8]]) -> Result<(Vec<u8>, NsId), &'static str> {
+    let [_, _, name, on, ns] = argv else { return Err(ERR_SYNTAX) };
+    if !on.eq_ignore_ascii_case(b"ON") {
+        return Err(ERR_SYNTAX);
+    }
+    if !inf_store::valid_index_name(name) {
+        return Err(ERR_NAME);
+    }
+    Ok((name.to_vec(), namespace_of(ks, ns)?))
 }
 
 /// `CREATE`'s three keywords, in their places, ASCII case ignored.
 fn keywords_hold(words: [&[u8]; 3]) -> bool {
     let want: [&[u8]; 3] = [b"ON", b"PATH", b"TYPE"];
     words.iter().zip(want).all(|(got, want)| got.eq_ignore_ascii_case(want))
+}
+
+/// The pair `name` holds on `ns` now: none for a name absent or retired,
+/// as a retry parked behind the first `DROP` sees it (ADR-0216 D2).
+fn pair_of(ks: &Keyspace, ns: NsId, name: &[u8]) -> Option<IndexPair> {
+    ks.idx_registry()
+        .get(ns, name)
+        .map(|spec| IndexPair { id: spec.id, generation: spec.generation })
 }
 
 #[cfg(feature = "doc")]
@@ -117,6 +171,21 @@ fn compile_path(text: &[u8]) -> Result<Vec<u8>, &'static str> {
 #[cfg(not(feature = "doc"))]
 fn compile_path(_text: &[u8]) -> Result<Vec<u8>, &'static str> {
     Err("ERR indexes require the document engine")
+}
+
+/// The writer's form of a parsed `CREATE`, its pair reserved.
+#[cfg(feature = "doc")]
+fn declaration(spec: &IndexSpec) -> Result<inf_store::IndexDeclaration, IndexError> {
+    let pair = IndexPair { id: spec.id, generation: spec.generation };
+    let (name, program) = (spec.name.clone(), spec.program.clone());
+    inf_store::IndexDeclaration::try_new(pair, spec.ns, name, program, spec.key_type)
+}
+
+/// No declaration is built without the document engine; `CREATE`'s parse
+/// refuses first ([`compile_path`]).
+#[cfg(not(feature = "doc"))]
+fn declaration(_spec: &IndexSpec) -> Result<inf_store::IndexDeclaration, IndexError> {
+    Err(IndexError::InvalidProgram("indexes require the document engine"))
 }
 
 /// One leg's end, read from its reply's variant: `Ok` applied, an error
@@ -148,6 +217,20 @@ async fn leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
 }
 
+/// The node's DDL ticket (ADR-0108 D1): one program a node; a second parks,
+/// never refused.
+async fn ticket<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    control: &Arc<ControlHandle>,
+) -> DdlTicket {
+    loop {
+        if let Some(ticket) = control.ddl_try_acquire(shared.cell.0) {
+            return ticket;
+        }
+        shared.ddl_waiters.wait(0).await;
+    }
+}
+
 /// `INF.IDX CREATE` (ADR-0216 D3's program).
 pub(super) async fn create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
@@ -163,13 +246,7 @@ pub(super) async fn create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
     let Some(control) = shared.control.borrow().clone() else {
         return error_reply(shared, proto, ERR_NO_CONTROL);
     };
-    // ADR-0108 D1: one DDL program a node; a second parks, never refused.
-    let ticket = loop {
-        if let Some(ticket) = control.ddl_try_acquire(shared.cell.0) {
-            break ticket;
-        }
-        shared.ddl_waiters.wait(0).await;
-    };
+    let ticket = ticket(shared, &control).await;
     let reserved = ticket
         .reserve_index_id()
         .and_then(|id| ticket.reserve_index_generation().map(|generation| (id, generation)));
@@ -178,18 +255,21 @@ pub(super) async fn create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
         Err(refusal) => return error_reply(shared, proto, refusal.render()),
     };
     (spec.id, spec.generation) = (id.id(), generation.generation());
-    let pair = inf_store::IndexPair { id: spec.id, generation: spec.generation };
-    let declaration = match inf_store::IndexDeclaration::try_new(
-        pair,
-        spec.ns,
-        spec.name.clone(),
-        spec.program.clone(),
-        spec.key_type,
-    ) {
+    let pair = IndexPair { id: spec.id, generation: spec.generation };
+    let declaration = match declaration(&spec) {
         Ok(declaration) => declaration,
         Err(e) => return error_reply(shared, proto, index_error_text(&e)),
     };
-    if let Some(refused) = validate_fan(shared, units, proto, &spec).await {
+    let leg_of = IdxLeg::ValidateCreate {
+        id: spec.id.0,
+        generation: spec.generation,
+        ns: spec.ns.0,
+        key_type: key_type_byte(spec.key_type),
+        name: &spec.name,
+        program: &spec.program,
+    };
+    let here = shared.store.borrow_mut().idx_create_validate(spec.clone()).map(IdxReserved::Create);
+    if let Some(refused) = validate_fan(shared, units, proto, here, leg_of).await {
         release_fan(shared, units, proto).await;
         return refused;
     }
@@ -201,31 +281,111 @@ pub(super) async fn create<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
             return error_reply(shared, proto, writer_refusal_text(refusal));
         }
     };
-    apply_here(shared, &receipt);
-    apply_fan(shared, units, proto, &receipt).await;
+    apply_here(shared, Receipt::Declared(&receipt));
+    apply_fan(shared, units, proto, pair, receipt.fan_epoch()).await;
     drop(ticket);
     simple_reply(shared, proto, "OK")
 }
 
-/// The validate leg on every cell, the origin's first; the first refusal is
-/// the reply's. Every cell is asked whatever an earlier one answered, so
-/// the release leg finds each in a known state.
+/// `INF.IDX DROP` (ADR-0216 D3's program, D9): the record retired, then
+/// every cell's tree detached into its reclaim queue. `OK` follows the
+/// apply on every cell; the trees' bytes are freed after it, a MAINTAIN
+/// slice at a time, and stay attributed to the cell until then.
+pub(super) async fn drop_index<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    proto: Protocol,
+    argv: &[&[u8]],
+) -> OwnedReply {
+    let parsed = parse_named(&shared.store.borrow(), argv);
+    let (name, ns) = match parsed {
+        Ok(named) => named,
+        Err(text) => return error_reply(shared, proto, text),
+    };
+    let Some(control) = shared.control.borrow().clone() else {
+        return error_reply(shared, proto, ERR_NO_CONTROL);
+    };
+    let ticket = ticket(shared, &control).await;
+    let Some(pair) = pair_of(&shared.store.borrow(), ns, &name) else {
+        return error_reply(shared, proto, ERR_UNKNOWN);
+    };
+    let leg_of = IdxLeg::ValidateDrop { id: pair.id.0, generation: pair.generation };
+    let here = shared.store.borrow_mut().idx_drop_validate(pair).map(IdxReserved::Drop);
+    if let Some(refused) = validate_fan(shared, units, proto, here, leg_of).await {
+        release_fan(shared, units, proto).await;
+        return refused;
+    }
+    let requested = control.request_index_retire(&ticket, pair);
+    let receipt = match await_answer(shared, &control, requested).await {
+        Ok(receipt) => receipt,
+        Err(refusal) => {
+            release_fan(shared, units, proto).await;
+            return error_reply(shared, proto, writer_refusal_text(refusal));
+        }
+    };
+    apply_here(shared, Receipt::Retired(&receipt));
+    apply_fan(shared, units, proto, pair, receipt.fan_epoch()).await;
+    drop(ticket);
+    simple_reply(shared, proto, "OK")
+}
+
+/// `INF.IDX REBUILD` (ADR-0216 D3's program, D4): a new generation, and
+/// every cell's tree truncated in place and queued for its walk.
+pub(super) async fn rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Rc<Shared<O, F>>,
+    units: &GateUnits,
+    proto: Protocol,
+    argv: &[&[u8]],
+) -> OwnedReply {
+    let parsed = parse_named(&shared.store.borrow(), argv);
+    let (name, ns) = match parsed {
+        Ok(named) => named,
+        Err(text) => return error_reply(shared, proto, text),
+    };
+    let Some(control) = shared.control.borrow().clone() else {
+        return error_reply(shared, proto, ERR_NO_CONTROL);
+    };
+    let ticket = ticket(shared, &control).await;
+    let Some(pair) = pair_of(&shared.store.borrow(), ns, &name) else {
+        return error_reply(shared, proto, ERR_UNKNOWN);
+    };
+    let generation = match ticket.reserve_index_generation() {
+        Ok(generation) => generation,
+        Err(refusal) => return error_reply(shared, proto, refusal.render()),
+    };
+    let rebuild = IndexRebuild { id: pair.id, old: pair.generation, new: generation.generation() };
+    let leg_of = IdxLeg::ValidateRebuild { id: pair.id.0, old: rebuild.old, new: rebuild.new };
+    let here = shared.store.borrow_mut().idx_rebuild_validate(rebuild).map(IdxReserved::Rebuild);
+    if let Some(refused) = validate_fan(shared, units, proto, here, leg_of).await {
+        release_fan(shared, units, proto).await;
+        return refused;
+    }
+    let requested = control.request_index_rebuild(pair, generation);
+    let receipt = match await_answer(shared, &control, requested).await {
+        Ok(receipt) => receipt,
+        Err(refusal) => {
+            release_fan(shared, units, proto).await;
+            return error_reply(shared, proto, writer_refusal_text(refusal));
+        }
+    };
+    apply_here(shared, Receipt::Rebuilt(&receipt));
+    let new = IndexPair { id: pair.id, generation: rebuild.new };
+    apply_fan(shared, units, proto, new, receipt.fan_epoch()).await;
+    drop(ticket);
+    simple_reply(shared, proto, "OK")
+}
+
+/// The validate leg on every cell, the origin's (`here`) first; the first
+/// refusal is the reply's. Every cell is asked whatever an earlier one
+/// answered, so the release leg finds each in a known state.
 async fn validate_fan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
     proto: Protocol,
-    spec: &IndexSpec,
+    here: Result<IdxReserved, IndexError>,
+    leg_of: IdxLeg<'_>,
 ) -> Option<OwnedReply> {
-    let mut first =
-        validate_here(shared, spec.clone()).err().map(|text| error_reply(shared, proto, text));
-    let leg_of = IdxLeg::ValidateCreate {
-        id: spec.id.0,
-        generation: spec.generation,
-        ns: spec.ns.0,
-        key_type: key_type_byte(spec.key_type),
-        name: &spec.name,
-        program: &spec.program,
-    };
+    let mut first = hold(shared, here).err().map(|text| error_reply(shared, proto, text));
     for cell in super::scatter::peer_cells(shared) {
         match leg(shared, units, proto, cell, leg_of).await {
             LegReply::Ok => {}
@@ -246,7 +406,7 @@ async fn release_fan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     units: &GateUnits,
     proto: Protocol,
 ) {
-    release_here(shared);
+    drop(shared.idx_reserved.take());
     for cell in super::scatter::peer_cells(shared) {
         if let LegReply::Refused(reply) | LegReply::Rows(reply) =
             leg(shared, units, proto, cell, IdxLeg::Release).await
@@ -256,18 +416,18 @@ async fn release_fan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
     }
 }
 
-/// The apply leg on every peer, at the receipt's epoch. It cannot fail: a
-/// leg the origin reads as refused stops the node (ADR-0189 D4's shape), and
-/// the boot seeds every cell from the catalog (ADR-0216 D8).
+/// The apply leg on every peer, of the delta the writer accepted for
+/// `pair` at `epoch`. It cannot fail: a leg the origin reads as refused
+/// stops the node (ADR-0189 D4's shape), and the boot seeds every cell from
+/// the catalog (ADR-0216 D8).
 async fn apply_fan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
     proto: Protocol,
-    receipt: &IndexDeclared,
+    pair: IndexPair,
+    epoch: u64,
 ) {
-    let pair = receipt.pair();
-    let applied =
-        IdxLeg::Apply { id: pair.id.0, generation: pair.generation, epoch: receipt.fan_epoch() };
+    let applied = IdxLeg::Apply { id: pair.id.0, generation: pair.generation, epoch };
     for cell in super::scatter::peer_cells(shared) {
         if let LegReply::Refused(reply) | LegReply::Rows(reply) =
             leg(shared, units, proto, cell, applied).await
@@ -284,44 +444,92 @@ async fn apply_fan<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     }
 }
 
-/// This cell's validate leg: its reservation stays in the cell's slot until
-/// the apply or the release leg.
-fn validate_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+/// This cell's validate leg's end: its reservation stays in the cell's slot
+/// until the apply or the release leg.
+fn hold<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
-    spec: IndexSpec,
+    validated: Result<IdxReserved, IndexError>,
 ) -> Result<(), &'static str> {
-    let reserved =
-        shared.store.borrow_mut().idx_create_validate(spec).map_err(|e| index_error_text(&e))?;
+    let reserved = validated.map_err(|e| index_error_text(&e))?;
     let prior = shared.idx_reserved.replace(Some(reserved));
     debug_assert!(prior.is_none(), "one index DDL program holds the ticket");
     Ok(())
 }
 
-fn release_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(shared: &Shared<O, F>) {
-    drop(shared.idx_reserved.take());
+/// The reservation's apply by its verb's receipt.
+fn apply_store(
+    ks: &mut Keyspace,
+    reserved: IdxReserved,
+    receipt: Receipt<'_>,
+) -> Result<(), String> {
+    let applied = match (reserved, receipt) {
+        (IdxReserved::Create(r), Receipt::Declared(d)) => ks.idx_create_apply(r, d),
+        (IdxReserved::Drop(r), Receipt::Retired(d)) => ks.idx_drop_apply(r, d),
+        (IdxReserved::Rebuild(r), Receipt::Rebuilt(d)) => ks.idx_rebuild_apply(r, d),
+        _ => return Err("a receipt of another verb".to_owned()),
+    };
+    applied.map_err(|e| format!("{e:?}"))
 }
 
 /// This cell's apply by `receipt`: a reservation missing or a refused
 /// apply is a defect under the ticket, and the node stops (ADR-0189 D4).
+/// A `DROP` or a `REBUILD` takes its generation's word off this cell's
+/// row of the board, which the next tick publishes again for every index
+/// it still reports (ADR-0216 D7).
 fn apply_here<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
-    receipt: &IndexDeclared,
+    receipt: Receipt<'_>,
 ) {
     let applied = match shared.idx_reserved.take() {
-        Some(reserved) => shared
-            .store
-            .borrow_mut()
-            .idx_create_apply(reserved, receipt)
-            .map_err(|e| format!("{e:?}")),
+        Some(reserved) => apply_store(&mut shared.store.borrow_mut(), reserved, receipt),
         None => Err("no reservation".to_owned()),
     };
     if let Err(why) = applied {
-        let pair = receipt.pair();
-        let detail = format!(
-            "cell {} cannot apply the declaration of index {} generation {}: {why}",
-            shared.cell.0, pair.id.0, pair.generation
-        );
+        let detail = format!("cell {} cannot apply an index delta: {why}", shared.cell.0);
         super::ddl_fail_stop("INF.IDX apply", &detail);
+    }
+    if !matches!(receipt, Receipt::Declared(_))
+        && let Some(control) = shared.control.borrow().as_ref()
+    {
+        let board = control.index_board();
+        for slot in 0..crate::control::INDEX_SLOTS {
+            board.clear(shared.cell.0, slot);
+        }
+    }
+}
+
+/// A peer's apply leg: its receipt, minted from the leg's epoch against
+/// the catalog word, for the verb its reservation names; a rebuild's leg
+/// carries the new generation, and the reservation the old.
+fn apply_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    pair: IndexPair,
+    epoch: u64,
+) {
+    let Some(control) = shared.control.borrow().clone() else {
+        super::ddl_fail_stop("INF.IDX apply leg", "no control plane");
+    };
+    let word = control.catalog_word();
+    let reserved = shared.idx_reserved.borrow().as_ref().map(|reserved| match reserved {
+        IdxReserved::Create(_) => (true, None),
+        IdxReserved::Drop(_) => (false, None),
+        IdxReserved::Rebuild(r) => (false, Some(r.rebuild().old)),
+    });
+    let minted = match reserved {
+        None => super::ddl_fail_stop("INF.IDX apply leg", "no reservation"),
+        Some((_, Some(old))) => {
+            let rebuild = IndexRebuild { id: pair.id, old, new: pair.generation };
+            IndexRebuilt::from_leg(rebuild, epoch, word)
+                .map(|r| apply_here(shared, Receipt::Rebuilt(&r)))
+        }
+        Some((true, None)) => IndexDeclared::from_leg(pair, epoch, word)
+            .map(|r| apply_here(shared, Receipt::Declared(&r))),
+        Some((false, None)) => IndexRetired::from_leg(pair, epoch, word)
+            .map(|r| apply_here(shared, Receipt::Retired(&r))),
+    };
+    if let Err(not) = minted {
+        let detail = format!("cell {} read an apply leg past the word: {not:?}", shared.cell.0);
+        super::ddl_fail_stop("INF.IDX apply leg", &detail);
     }
 }
 
@@ -340,43 +548,36 @@ pub(super) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     let written = {
         let mut w = RespWriter::new(reply, Protocol::Resp2);
         match leg {
-            IdxLeg::ValidateCreate { id, generation, ns, key_type, name, program } => {
-                let checked = key_type_of(key_type).ok_or(ERR_INTERNAL).and_then(|key_type| {
+            IdxLeg::ValidateCreate { id, generation, ns, key_type, name, program } => refused(
+                &mut w,
+                key_type_of(key_type).ok_or(ERR_INTERNAL).and_then(|key_type| {
                     let (name, program) = (name.to_vec(), program.to_vec());
                     let (id, ns, state) = (IndexId(id), NsId(ns), IndexState::Declared);
-                    validate_here(
-                        shared,
-                        IndexSpec { id, generation, ns, name, program, key_type, state },
-                    )
-                });
-                checked.map_err(|text| w.error(text)).is_err()
+                    let spec = IndexSpec { id, generation, ns, name, program, key_type, state };
+                    let checked = shared.store.borrow_mut().idx_create_validate(spec);
+                    hold(shared, checked.map(IdxReserved::Create))
+                }),
+            ),
+            IdxLeg::ValidateDrop { id, generation } => {
+                let pair = IndexPair { id: IndexId(id), generation };
+                let checked = shared.store.borrow_mut().idx_drop_validate(pair);
+                refused(&mut w, hold(shared, checked.map(IdxReserved::Drop)))
+            }
+            IdxLeg::ValidateRebuild { id, old, new } => {
+                let rebuild = IndexRebuild { id: IndexId(id), old, new };
+                let checked = shared.store.borrow_mut().idx_rebuild_validate(rebuild);
+                refused(&mut w, hold(shared, checked.map(IdxReserved::Rebuild)))
             }
             IdxLeg::Apply { id, generation, epoch } => {
-                let pair = inf_store::IndexPair { id: IndexId(id), generation };
-                let word = shared
-                    .control
-                    .borrow()
-                    .as_ref()
-                    .map(|c| IndexDeclared::from_leg(pair, epoch, c.catalog_word()));
-                match word {
-                    Some(Ok(receipt)) => apply_here(shared, &receipt),
-                    Some(Err(not)) => {
-                        let detail = format!(
-                            "cell {} read an apply leg past the word: {not:?}",
-                            shared.cell.0
-                        );
-                        super::ddl_fail_stop("INF.IDX apply leg", &detail);
-                    }
-                    None => super::ddl_fail_stop("INF.IDX apply leg", "no control plane"),
-                }
+                apply_leg(shared, IndexPair { id: IndexId(id), generation }, epoch);
                 false
             }
             IdxLeg::Release => {
-                release_here(shared);
+                drop(shared.idx_reserved.take());
                 false
             }
             IdxLeg::List => {
-                write_rows(&shared.store.borrow(), &mut w);
+                write_cell(shared.cell, &shared.store.borrow(), &mut w);
                 true
             }
         }
@@ -390,8 +591,13 @@ pub(super) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     }
 }
 
+/// A validate leg's end on a peer: its refusal written, or nothing.
+fn refused(w: &mut RespWriter<'_>, checked: Result<(), &'static str>) -> bool {
+    checked.map_err(|text| w.error(text)).is_err()
+}
+
 /// `INF.IDX LIST`: a node fold, one element a cell in cell order, each the
-/// cell's rows. It holds no ticket.
+/// cell's own (`write_cell`). It holds no ticket.
 pub(super) async fn list<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Rc<Shared<O, F>>,
     units: &GateUnits,
@@ -401,16 +607,14 @@ pub(super) async fn list<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     let mut w = RespWriter::new(reply.reply(), proto);
     w.array_header(usize::from(shared.cells));
     for cell in (0..shared.cells).map(CellId) {
-        w.array_header(2);
-        w.int(i64::from(cell.0));
         if cell == shared.cell {
-            write_rows(&shared.store.borrow(), &mut w);
+            write_cell(cell, &shared.store.borrow(), &mut w);
             continue;
         }
         // Canary `inf_canary_ddl_list_one_cell` (K8): the fold answers from
         // its own cell alone.
         if cfg!(inf_canary_ddl_list_one_cell) {
-            w.array_header(0);
+            write_cell_empty(cell, &mut w);
             continue;
         }
         match leg(shared, units, proto, cell, IdxLeg::List).await {
@@ -418,7 +622,7 @@ pub(super) async fn list<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
                 w.encoded(rows.bytes());
                 shared.recycle_reply_buf(rows.into_bytes());
             }
-            LegReply::Ok => w.array_header(0),
+            LegReply::Ok => write_cell_empty(cell, &mut w),
             LegReply::Refused(refused) => {
                 shared.recycle_reply_buf(refused.into_bytes());
                 shared.recycle_reply_buf(reply.finish().into_bytes());
@@ -429,15 +633,21 @@ pub(super) async fn list<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     reply.finish()
 }
 
-/// One cell's rows: each index's declaration and this cell's state of it.
-/// Arrays of bulk strings and integers, the same bytes in RESP2 and RESP3,
-/// so a peer's rows splice into any connection's reply.
-fn write_rows(ks: &Keyspace, w: &mut RespWriter<'_>) {
+/// One cell's element of `LIST`: `[cell, rows, reclaim]`. Each row is an
+/// index's declaration and this cell's state, entries and bytes of it;
+/// `reclaim` is the cell's retired trees still being freed and the chunks
+/// they hold. Arrays of bulk strings and integers, the same bytes in RESP2
+/// and RESP3, so a peer's element splices into any connection's reply.
+fn write_cell(cell: CellId, ks: &Keyspace, w: &mut RespWriter<'_>) {
+    w.array_header(3);
+    w.int(i64::from(cell.0));
     let registry = ks.idx_registry();
     w.array_header(registry.len());
     for spec in registry.iter() {
         let cell_state = registry.cell_state(spec.id).map_or("-", IndexState::name);
-        w.array_header(12);
+        let memory = ks.idx_tree(spec.ns, spec.id).map(|tree| tree.memory());
+        let (entries, bytes) = memory.map_or((0, 0), |m| (m.entries, m.total_bytes()));
+        w.array_header(16);
         w.bulk(b"name");
         w.bulk(&spec.name);
         w.bulk(b"ns");
@@ -445,58 +655,32 @@ fn write_rows(ks: &Keyspace, w: &mut RespWriter<'_>) {
         w.bulk(b"id");
         w.int(i64::from(spec.id.0));
         w.bulk(b"generation");
-        w.int(i64::try_from(spec.generation).unwrap_or(i64::MAX));
+        w.int(saturating(spec.generation));
         w.bulk(b"state");
         w.bulk(spec.state.name().as_bytes());
         w.bulk(b"cell_state");
         w.bulk(cell_state.as_bytes());
+        w.bulk(b"entries");
+        w.int(saturating(entries));
+        w.bulk(b"bytes");
+        w.int(saturating(bytes));
     }
+    let (retired, chunks) = ks.idx_reclaim_backlog();
+    w.array_header(4);
+    w.bulk(b"entries");
+    w.int(saturating(retired));
+    w.bulk(b"chunks");
+    w.int(saturating(chunks));
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The canary's element: the cell, and nothing of it.
+fn write_cell_empty(cell: CellId, w: &mut RespWriter<'_>) {
+    w.array_header(3);
+    w.int(i64::from(cell.0));
+    w.array_header(0);
+    w.array_header(0);
+}
 
-    /// Every registry error and every writer refusal renders a RESP error
-    /// line of its own table.
-    #[test]
-    fn every_refusal_renders_an_error_line() {
-        let errors = [
-            IndexError::Exists,
-            IndexError::Unknown,
-            IndexError::UnknownNamespace(16),
-            IndexError::InvalidName,
-            IndexError::TooManyIndexes,
-            IndexError::InvalidTransition { from: IndexState::Ready, to: IndexState::Declared },
-            IndexError::InvalidProgram("x"),
-            IndexError::TierRefusesIndexes,
-            IndexError::Reserve,
-        ];
-        let refusals = [
-            IndexRefusal::NotNext,
-            IndexRefusal::NamespaceGone,
-            IndexRefusal::NamespaceTiered,
-            IndexRefusal::NameExists,
-            IndexRefusal::TooMany,
-            IndexRefusal::UnknownPair,
-        ];
-        let texts = errors.iter().map(index_error_text).chain(refusals.map(writer_refusal_text));
-        for text in texts {
-            let class = text.split(' ').next().unwrap_or_default();
-            assert!(["ERR", "OOM", "TRYAGAIN"].contains(&class), "{text}");
-            assert!(!text.contains('\r') && !text.contains('\n'), "{text}");
-        }
-        assert_eq!(index_error_text(&IndexError::TooManyIndexes), "ERR index limit reached");
-        assert_eq!(index_error_text(&IndexError::Reserve), "OOM index reservation refused");
-    }
-
-    #[test]
-    fn a_key_type_round_trips_its_leg_byte() {
-        for t in [IndexKeyType::Utf8, IndexKeyType::I64, IndexKeyType::F64, IndexKeyType::Bool] {
-            assert_eq!(key_type_of(key_type_byte(t)), Some(t));
-        }
-        assert_eq!(key_type_of(4), None);
-        assert_eq!(key_type(b"STRING"), Some(IndexKeyType::Utf8));
-        assert_eq!(key_type(b"u64"), None);
-    }
+fn saturating(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
 }

@@ -69,8 +69,10 @@ static FIXTURE_INDEX: TableIndex = RowIndex::build(&FIXTURES);
 const NOT_SERVED: &str = "' is not served by this build\r\n";
 
 /// `T.IDX LIST`'s reply on the two-cell node with no index: one element a
-/// cell, each its cell id and its empty rows.
-const LIST_FOLD: &str = "*2\r\n*2\r\n:0\r\n*0\r\n*2\r\n:1\r\n*0\r\n";
+/// cell, each its cell id, its empty rows and its empty reclaim queue.
+const LIST_FOLD: &str = "*2\r\n\
+    *3\r\n:0\r\n*0\r\n*4\r\n$7\r\nentries\r\n:0\r\n$6\r\nchunks\r\n:0\r\n\
+    *3\r\n:1\r\n*0\r\n*4\r\n$7\r\nentries\r\n:0\r\n$6\r\nchunks\r\n:0\r\n";
 
 /// `T.CALM`'s reply: `INF.IDX CREATE`'s handler reads its argv as too short.
 const CALM: &str = "-ERR syntax error\r\n";

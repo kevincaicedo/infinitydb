@@ -704,7 +704,7 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// What this cell's validate leg of the index DDL program under the
     /// ticket reserved, until its apply or release leg (ADR-0216 D3):
     /// one program holds the ticket, so one slot.
-    idx_reserved: RefCell<Option<inf_store::IdxCreateReserved>>,
+    idx_reserved: RefCell<Option<idx_ddl::IdxReserved>>,
     /// `INF.CKPT WAIT` pumps parked on checkpoint-board publications
     /// (M2-S20 — the persist-epoch waitlist class).
     ckpt_waiters: WaitList<u8>,

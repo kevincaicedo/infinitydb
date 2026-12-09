@@ -473,12 +473,13 @@ const fn idx_form(sub: SubId, arity: i8) -> Form {
     }
 }
 
-/// `INF.IDX`'s forms (ADR-0143 A2.1): `CREATE <name>
-/// ON <ns> PATH <path> TYPE <type>` and `LIST`. `DROP` and `REBUILD` enter
-/// with their handlers.
-const IDX_SUBS: [SubRow; 2] = [
+/// `INF.IDX`'s forms (ADR-0143 A2.1): `CREATE <name> ON <ns> PATH <path>
+/// TYPE <type>`, `DROP <name> ON <ns>`, `LIST` and `REBUILD <name> ON <ns>`.
+const IDX_SUBS: [SubRow; 4] = [
     SubRow { name: "CREATE", form: idx_form(SubId::IdxCreate, 9) },
+    SubRow { name: "DROP", form: idx_form(SubId::IdxDrop, 5) },
     SubRow { name: "LIST", form: idx_form(SubId::IdxList, 2) },
+    SubRow { name: "REBUILD", form: idx_form(SubId::IdxRebuild, 5) },
 ];
 
 /// `INF.IDX`: index declaration and catalog, a row of sub-rows alone.
@@ -488,6 +489,14 @@ const INF_IDX: CommandRow = CommandRow {
     row_flags: CmdFlags::NONE,
     forms: Forms::Subs { subs: &IDX_SUBS },
 };
+
+/// The shipped table's rows, in their order: `matrixgen` declares each, as
+/// it does the registry's commands, and `COMMAND` prints them (ADR-0143
+/// A2.5's `rows()`).
+#[must_use]
+pub fn rows() -> &'static [CommandRow] {
+    &ROWS
+}
 
 /// The table. `INF.QL` enters with its handler.
 #[cfg(any(not(feature = "bench-fixture"), inf_canary_bench_fixture_dropped))]

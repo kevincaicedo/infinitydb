@@ -86,10 +86,12 @@ async fn run<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     run.set(run.get() + 1);
     match pass.sub() {
         SubId::IdxCreate => super::idx_ddl::create(shared, units, proto, argv).await,
+        SubId::IdxDrop => super::idx_ddl::drop_index(shared, units, proto, argv).await,
         SubId::IdxList => super::idx_ddl::list(shared, units, proto).await,
-        // Not served here: no shipped row names these forms until their
-        // handlers take the arms with the rows (ADR-0143 A1.1 step 4).
-        SubId::IdxDrop | SubId::IdxRebuild | SubId::Ql => not_served(shared, &pass, proto),
+        SubId::IdxRebuild => super::idx_ddl::rebuild(shared, units, proto, argv).await,
+        // Not served here: no shipped row names this form until its handler
+        // takes the arm with the row (ADR-0143 A1.1 step 4).
+        SubId::Ql => not_served(shared, &pass, proto),
     }
 }
 
