@@ -135,6 +135,51 @@ fn a_remote_json_get_streams_to_a_slow_reader_byte_for_byte() {
     assert!(wire <= 2 * chunk, "the scratch keeps about one chunk: {wire} B");
 }
 
+/// One FABRIC-IN that reads two consumers' `Next`s holds one chunk's bytes,
+/// not one a `Next` (L5): two cells' clients each hold a stream of the
+/// owner's document, the owner frozen while both stage their next step, so
+/// its first drain after the thaw reads both. Each chunk is emitted into the
+/// owner's one buffer and staged before the next, so its wire buffers, read
+/// before any stream and after both, do not move; a buffer that grew a chunk
+/// a `Next` would.
+#[test]
+fn a_drain_that_reads_two_nexts_holds_one_chunk() {
+    const OTHER: RawFd = 104;
+    let mut rig = Rig::new(3);
+    rig.accept(0, REMOTE);
+    rig.accept(2, OTHER);
+    rig.accept(1, LOCAL);
+    let (key, local) = stored(&mut rig);
+    let wire = |rig: &mut Rig| {
+        rig.clock.advance(inf_foundation::time::Nanos::from_secs(2));
+        rig.rounds(4);
+        rig.cells[1].plane.shared.node.wire_buffers_bytes.get()
+    };
+    let before = wire(&mut rig);
+    for (cell, fd) in [(0, REMOTE), (2, OTHER)] {
+        rig.hold_sends(cell, fd, true);
+        rig.send(cell, fd, &frame(&[b"JSON.GET", &key]));
+    }
+    rig.rounds(256);
+    let (in_use, _, _) = rig.cells[1].plane.reply_streams_for_sim();
+    assert_eq!(in_use, 2, "engagement: two streams open, each first chunk in `out`");
+    rig.freeze(1, true);
+    for (cell, fd) in [(0, REMOTE), (2, OTHER)] {
+        rig.hold_sends(cell, fd, false);
+    }
+    rig.rounds(16);
+    for cell in [0, 2] {
+        let (out, _, _) = rig.cells[cell].plane.shared.fabric.borrow().steps_for_sim(CellId(1));
+        assert_eq!(out, 1, "engagement: cell {cell}'s Next waits in the frozen owner's ring");
+    }
+    rig.freeze(1, false);
+    for (cell, fd) in [(0, REMOTE), (2, OTHER)] {
+        let remote = read_reply(&mut rig, cell, fd, 0, local.len());
+        assert!(remote == local, "each reply is the local reply, byte for byte");
+    }
+    assert_eq!(wire(&mut rig), before, "the owner's wire buffers held one chunk throughout");
+}
+
 /// Runs the node until `fd` of `cell` has written `want` bytes, or wrote
 /// nothing new for a while, and returns what it wrote.
 fn read_settled(rig: &mut Rig, cell: usize, fd: RawFd, want: usize) -> Vec<u8> {

@@ -485,7 +485,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             self.reversed_batch_max = self.reversed_batch_max.max(self.staged_replies.len());
         }
         #[cfg(feature = "doc")]
-        let mut had_replies = self.producer_out.send(&mut fabric);
+        let mut had_replies = self.producer_out.send(&self.shared, &mut fabric);
         #[cfg(not(feature = "doc"))]
         let mut had_replies = false;
         for (to, token, reply) in self.staged_replies.drain(..) {

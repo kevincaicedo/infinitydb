@@ -133,9 +133,9 @@ impl StreamSource {
         StreamId { request_token: self.request_token, owner_generation: generation.word() }
     }
 
-    /// One step's chunk into `chunks`: the header at sequence 0, the text
-    /// under one step's budget, the trailer after the text's last byte.
-    /// `None` when the held bytes are no longer the document the open
+    /// One step's chunk into the empty `chunks`: the header at sequence 0,
+    /// the text under one step's budget, the trailer after the text's last
+    /// byte; whether it is the last. `None` when the held bytes are no longer the document the open
     /// measured, which a hold makes impossible; the step then answers
     /// `Released`.
     fn emit_chunk(
@@ -143,9 +143,9 @@ impl StreamSource {
         store: &StoreMut<'_>,
         first: bool,
         chunks: &mut Vec<u8>,
-    ) -> Option<(usize, usize, bool)> {
+    ) -> Option<bool> {
         let doc = store.doc_bytes(self.version)?;
-        let begin = chunks.len();
+        debug_assert!(chunks.is_empty(), "a step emits into an empty buffer");
         if first {
             chunks.extend_from_slice(self.header.get());
         }
@@ -156,8 +156,8 @@ impl StreamSource {
         if last {
             chunks.extend_from_slice(TRAILER);
         }
-        debug_assert!(chunks.len() - begin <= REPLY_CHUNK_BYTES_MAX, "a step fits one chunk");
-        Some((begin, chunks.len(), last))
+        debug_assert!(chunks.len() <= REPLY_CHUNK_BYTES_MAX, "a step fits one chunk");
+        Some(last)
     }
 }
 
@@ -334,8 +334,12 @@ fn measure(
     }
 }
 
-/// One step's answer as FABRIC-IN stages it, sent once the drain gives the
-/// fabric back: a chunk's bytes are in [`ProducerOut`]'s scratch.
+/// One step's answer as FABRIC-IN reads it, sent once the drain gives the
+/// fabric back. A `Next` of its slot's sequence is served then: its chunk is
+/// emitted into the one chunk buffer and staged before the next answer's, so
+/// a drain keeps identities, never chunks. FABRIC-IN marked its stream
+/// `Asked`, so no open's cap takes it between the read and the serve
+/// (ADR-0229 D9).
 #[derive(Debug)]
 struct StepAnswer {
     to: CellId,
@@ -347,50 +351,63 @@ struct StepAnswer {
 
 #[derive(Clone, Copy, Debug)]
 enum Answered {
-    Chunk { begin: usize, end: usize, last: bool },
+    /// A `Next` of its slot's sequence, served at the send.
+    Next,
     Cancelled,
     Stale,
-    Released(ReleaseCause),
 }
 
-/// The producer's answers of one FABRIC-IN, and their chunks' bytes: at
-/// most one chunk a step out toward this cell, which the pairs' progress
-/// credits bound (ADR-0229 D3).
-#[derive(Debug, Default)]
+/// The producer's answers of one FABRIC-IN and the one buffer their chunks
+/// are emitted into: at most one answer a drained frame, and one chunk's
+/// bytes, both reserved before the cell serves, so neither grows and the
+/// cell's bill is the same at every step (L5).
+#[derive(Debug)]
 pub(in crate::plane) struct ProducerOut {
-    chunks: Vec<u8>,
+    chunk: Vec<u8>,
     answers: Vec<StepAnswer>,
 }
 
 impl ProducerOut {
-    /// Room for one pass's answers, before the cell serves; the chunks'
-    /// scratch grows by the first steps and keeps one chunk.
+    /// Room for one drain's `frames` answers and one chunk, before the cell
+    /// serves.
     pub(in crate::plane) fn with_capacity(frames: usize) -> ProducerOut {
-        ProducerOut { chunks: Vec::new(), answers: Vec::with_capacity(frames) }
+        ProducerOut {
+            chunk: Vec::with_capacity(REPLY_CHUNK_BYTES_MAX),
+            answers: Vec::with_capacity(frames),
+        }
     }
 
-    /// The bytes it keeps between rounds, the cell's `wire_buffers_bytes`
-    /// domain: the chunks' scratch, about one chunk once a stream stepped,
-    /// and the answers' room.
+    /// The bytes it keeps, the cell's `wire_buffers_bytes` domain: one
+    /// chunk and the answers' room.
     pub(in crate::plane) fn bytes(&self) -> usize {
-        self.chunks.capacity() + self.answers.capacity() * size_of::<StepAnswer>()
+        self.chunk.capacity() + self.answers.capacity() * size_of::<StepAnswer>()
     }
 
-    /// Stages every answer toward its consumer, in the order the steps
-    /// were read; whether any was staged.
-    pub(in crate::plane) fn send(&mut self, fabric: &mut PlaneFabric) -> bool {
-        let any = !self.answers.is_empty();
-        for answer in self.answers.drain(..) {
+    /// Serves and stages every answer toward its consumer, in the order the
+    /// steps were read, each chunk staged before the next is emitted;
+    /// whether any was staged.
+    pub(in crate::plane) fn send<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+        &mut self,
+        shared: &Shared<O, F>,
+        fabric: &mut PlaneFabric,
+    ) -> bool {
+        let ProducerOut { chunk, answers } = self;
+        let any = !answers.is_empty();
+        for answer in answers.drain(..) {
+            chunk.clear();
             let result = match answer.result {
-                Answered::Chunk { begin, end, last } => {
-                    let chunk = Chunk::new(last, &self.chunks[begin..end]);
-                    debug_assert!(chunk.is_ok(), "a step's chunk is one the codec carries");
-                    let Ok(chunk) = chunk else { continue };
-                    StreamResult::Chunk(chunk)
-                }
+                Answered::Next => match serve(shared, answer.stream, answer.sequence, chunk) {
+                    Some(Served::Chunk { last }) => {
+                        let built = Chunk::new(last, chunk);
+                        debug_assert!(built.is_ok(), "a step's chunk is one the codec carries");
+                        let Ok(built) = built else { continue };
+                        StreamResult::Chunk(built)
+                    }
+                    Some(Served::Ended(result)) => result,
+                    None => continue,
+                },
                 Answered::Cancelled => StreamResult::Cancelled,
                 Answered::Stale => StreamResult::Stale,
-                Answered::Released(cause) => StreamResult::Released(cause),
             };
             fabric.stream_result(
                 answer.to,
@@ -400,8 +417,8 @@ impl ProducerOut {
                 result,
             );
         }
-        self.chunks.clear();
-        self.chunks.shrink_to(REPLY_CHUNK_BYTES_MAX);
+        chunk.clear();
+        debug_assert_eq!(chunk.capacity(), REPLY_CHUNK_BYTES_MAX, "the chunk buffer never grows");
         any
     }
 }
@@ -436,9 +453,9 @@ pub(in crate::plane) fn route_stream_step<
 
 /// FABRIC-IN's arm for a `StreamStep` from `from` (ADR-0229 D4): the
 /// identity read against its slot, both halves of the `StreamId`, before
-/// the source; a Cancel ends the stream; a Next of the slot's sequence
-/// serves one chunk, and the step that sends the last ends it; a Next of
-/// another sequence is diagnosed and answered nothing (I10).
+/// the source; a Cancel ends the stream; a Next of the slot's sequence marks
+/// its stream `Asked` and is served at the send; a Next of another sequence
+/// is diagnosed and answered nothing (I10), no demand.
 #[allow(
     clippy::too_many_arguments,
     reason = "one drained step's fields, as the codec decodes them"
@@ -454,38 +471,53 @@ fn step_arm<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 ) {
     let generation = OwnerGeneration::named(stream.owner_generation);
     let mut producer = shared.producer.streams();
-    let named = producer
-        .step(generation)
-        .is_some_and(|slot| slot.source.request_token == stream.request_token);
-    let result = if !named {
-        Some(Answered::Stale)
-    } else {
-        match action {
-            StreamAction::Cancel => {
-                end(shared, &mut producer, generation);
-                shared.observer.borrow_mut().on_stream(shared.cell, StreamEvent::Abort { stream });
-                Some(Answered::Cancelled)
-            }
-            StreamAction::Next => serve(shared, &mut producer, stream, sequence, &mut out.chunks),
+    let named =
+        producer.step(generation).filter(|slot| slot.source.request_token == stream.request_token);
+    let result = match (named, action) {
+        (None, StreamAction::Cancel | StreamAction::Next) => Answered::Stale,
+        (Some(_), StreamAction::Cancel) => {
+            end(shared, &mut producer, generation);
+            shared.observer.borrow_mut().on_stream(shared.cell, StreamEvent::Abort { stream });
+            Answered::Cancelled
+        }
+        (Some(slot), StreamAction::Next) if slot.sequence() != sequence => {
+            producer.note_diagnosed();
+            return;
+        }
+        (Some(slot), StreamAction::Next) => {
+            let lent = slot.source.lent;
+            with_holds(shared, lent, |holds| holds.stream_asked(slot.owner()));
+            Answered::Next
         }
     };
-    if let Some(result) = result {
-        out.answers.push(StepAnswer { to: from, progress, stream, sequence, result });
-    }
+    debug_assert!(out.answers.len() < out.answers.capacity(), "one answer a drained frame");
+    out.answers.push(StepAnswer { to: from, progress, stream, sequence, result });
 }
 
-/// A Next at its slot: one chunk when the sources are whole, else
-/// `Released`; `None` for another sequence, diagnosed. The chunk, and the
-/// stream's end or abort, are the observer's events.
+/// A served `Next`'s outcome: its chunk in the buffer, or the stream's end.
+enum Served {
+    Chunk { last: bool },
+    Ended(StreamResult<'static>),
+}
+
+/// A `Next` FABRIC-IN marked, served at the send (ADR-0229 D4): one chunk
+/// into `chunk` when the sources are whole, else `Released`; `Stale` when a
+/// step served since ended its stream, and `None`, diagnosed, when one
+/// advanced its sequence: a duplicate read in the same drain. The chunk,
+/// and the stream's end or abort, are the observer's events.
 fn serve<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
-    producer: &mut ProducerStreams<StreamSource>,
     stream: StreamId,
     sequence: u64,
-    chunks: &mut Vec<u8>,
-) -> Option<Answered> {
+    chunk: &mut Vec<u8>,
+) -> Option<Served> {
     let generation = OwnerGeneration::named(stream.owner_generation);
-    let slot = producer.step(generation)?;
+    let mut producer = shared.producer.streams();
+    let Some(slot) =
+        producer.step(generation).filter(|slot| slot.source.request_token == stream.request_token)
+    else {
+        return Some(Served::Ended(StreamResult::Stale));
+    };
     if slot.sequence() != sequence {
         producer.note_diagnosed();
         return None;
@@ -496,23 +528,23 @@ fn serve<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         let whole = keyspace.pull(lent, slot.owner()) == Pulled::Sources;
         let first = sequence == 0;
         match lent_store(&mut keyspace, lent) {
-            Some(store) if whole => slot.source.emit_chunk(&store, first, chunks),
+            Some(store) if whole => slot.source.emit_chunk(&store, first, chunk),
             Some(_) | None => None,
         }
     };
     let mut observer = shared.observer.borrow_mut();
-    let Some((begin, end_at, last)) = emitted else {
-        end(shared, producer, generation);
+    let Some(last) = emitted else {
+        end(shared, &mut producer, generation);
         observer.on_stream(shared.cell, StreamEvent::Abort { stream });
-        return Some(Answered::Released(ReleaseCause::Capacity));
+        return Some(Served::Ended(StreamResult::Released(ReleaseCause::Capacity)));
     };
     slot.advance();
-    observer.on_stream(shared.cell, StreamEvent::Chunk { stream, bytes: &chunks[begin..end_at] });
+    observer.on_stream(shared.cell, StreamEvent::Chunk { stream, bytes: chunk.as_slice() });
     if last {
-        end(shared, producer, generation);
+        end(shared, &mut producer, generation);
         observer.on_stream(shared.cell, StreamEvent::End { stream });
     }
-    Some(Answered::Chunk { begin, end: end_at, last })
+    Some(Served::Chunk { last })
 }
 
 /// The stream's terminal step: its slot freed and its owner record ended,
@@ -526,10 +558,19 @@ fn end<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         debug_assert!(false, "a step ends the stream its word named");
         return;
     };
+    with_holds(shared, source.lent, |holds| holds.end_stream(owner));
+}
+
+/// The cell's hold table, reached through `lent`'s store: any store's lend
+/// reaches it, so a named namespace dropped under its stream reaches it
+/// through database 0.
+fn with_holds<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    lent: Lent,
+    act: impl FnOnce(&mut inf_store::CellHolds),
+) {
     let mut keyspace = shared.store.borrow_mut();
-    // The hold table is the cell's: any store's lend reaches it, so a
-    // named namespace dropped under the stream ends it through database 0.
-    let lent = match source.lent {
+    let lent = match lent {
         Lent::Named(ns) if keyspace.ns_store(ns).is_none() => Lent::Db(0),
         lent @ (Lent::Db(_) | Lent::Named(_) | Lent::Cell) => lent,
     };
@@ -537,7 +578,7 @@ fn end<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         debug_assert!(false, "a stream's store is a database or a standing namespace");
         return;
     };
-    store.cell_mut().holds_mut().end_stream(owner);
+    act(store.cell_mut().holds_mut());
 }
 
 /// The store a stream reads: its database, or its named namespace while
