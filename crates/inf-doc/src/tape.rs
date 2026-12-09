@@ -270,7 +270,7 @@ impl KeyTable {
     /// shown to own nothing (ADR-0229 D9, a stream's own bytes).
     #[allow(
         clippy::arithmetic_side_effects,
-        reason = "bound: an allocation's size fits isize, so its capacity by its element's size does"
+        reason = "bound: an allocation's size, its capacity by its element's size, fits isize"
     )]
     pub(crate) fn owned_bytes(&self) -> u64 {
         #[cfg(feature = "doc-intern-keys")]
