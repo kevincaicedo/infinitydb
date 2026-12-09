@@ -82,17 +82,16 @@ fn key_type_of(byte: u8) -> Option<IndexKeyType> {
         .find(|t| key_type_byte(*t) == byte)
 }
 
-/// `CREATE <name> ON <ns> PATH <path> TYPE <type>`'s local checks: the name
-/// (`SCAN` in any case is reserved, DRR §5), the namespace, the path through
+/// `CREATE <name> ON <ns> PATH <path> TYPE <type>`'s local checks: the name,
+/// the namespace, the path through
 /// the fence, the type. The registry's own checks run on every cell's
 /// validate leg.
 fn parse_create(ks: &Keyspace, argv: &[&[u8]]) -> Result<IndexSpec, &'static str> {
     let [_, _, name, on, ns, path, text, ty, word] = argv else { return Err(ERR_SYNTAX) };
-    let keywords: [(&[u8], &[u8]); 3] = [(on, b"ON"), (path, b"PATH"), (ty, b"TYPE")];
-    if !keywords.iter().all(|(got, want)| got.eq_ignore_ascii_case(want)) {
+    if !keywords_hold([on, path, ty]) {
         return Err(ERR_SYNTAX);
     }
-    if !inf_store::valid_ns_name(name) || name.eq_ignore_ascii_case(b"SCAN") {
+    if !inf_store::valid_index_name(name) {
         return Err(ERR_NAME);
     }
     let key_type = key_type(word).ok_or(ERR_TYPE)?;
@@ -100,6 +99,12 @@ fn parse_create(ks: &Keyspace, argv: &[&[u8]]) -> Result<IndexSpec, &'static str
     let program = compile_path(text)?;
     let (id, generation, state) = (IndexId(0), 0, IndexState::Declared);
     Ok(IndexSpec { id, generation, ns, name: name.to_vec(), program, key_type, state })
+}
+
+/// `CREATE`'s three keywords, in their places, ASCII case ignored.
+fn keywords_hold(words: [&[u8]; 3]) -> bool {
+    let want: [&[u8]; 3] = [b"ON", b"PATH", b"TYPE"];
+    words.iter().zip(want).all(|(got, want)| got.eq_ignore_ascii_case(want))
 }
 
 #[cfg(feature = "doc")]

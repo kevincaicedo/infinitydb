@@ -108,6 +108,14 @@ pub struct IndexSpec {
     pub state: IndexState,
 }
 
+/// An index name: the namespace-name charset, and not the word `.SCAN`
+/// reads (DRR M4.5-S10-ddl §5: reserved in any case).
+#[must_use]
+pub fn valid_index_name(name: &[u8]) -> bool {
+    const SCAN_WORD: &[u8] = b"SCAN";
+    valid_ns_name(name) && !name.eq_ignore_ascii_case(SCAN_WORD)
+}
+
 /// Typed registry failures (the command layer maps them to replies).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum IndexError {
@@ -552,7 +560,7 @@ impl IndexRegistry {
     /// # Errors
     /// As [`create`](Self::create).
     pub fn check_create(&self, spec: &IndexSpec) -> Result<(), IndexError> {
-        if !valid_ns_name(&spec.name) {
+        if !valid_index_name(&spec.name) {
             return Err(IndexError::InvalidName);
         }
         if spec.program.is_empty() || spec.program.len() > INDEX_PROGRAM_MAX {

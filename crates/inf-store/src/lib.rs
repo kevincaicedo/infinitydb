@@ -96,7 +96,7 @@ pub use index_registry::validate_index_program;
 pub use index_registry::{
     FIRST_INDEX_GENERATION, FIRST_INDEX_ID, INDEX_PROGRAM_MAX, INDEXES_PER_NODE_MAX,
     IndexBindError, IndexError, IndexId, IndexMemory, IndexRegistry, IndexSpec, IndexState,
-    IndexTree, SidecarBootDecision, SidecarRebuildReason,
+    IndexTree, SidecarBootDecision, SidecarRebuildReason, valid_index_name,
 };
 #[cfg(feature = "doc")]
 pub use index_sidecar::SidecarLoader;
