@@ -509,6 +509,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_reply_lie)',
     'cfg(inf_canary_reply_outcome_untagged)',
     'cfg(inf_canary_reply_own_bytes_entry_kept)',
+    'cfg(inf_canary_reply_push_splits_frame)',
     'cfg(inf_canary_reply_reference_below_stride)',
     'cfg(inf_canary_reply_retained_in_comparable)',
     'cfg(inf_canary_reply_route_grant_dropped_lost)',

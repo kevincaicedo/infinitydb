@@ -2357,6 +2357,10 @@ ordered_rows=(
   # D9 rule 3). Planted, the entry stays until the stream's next step, so stalled streams' revoked
   # own bytes overflow the table.
   "inf_canary_reply_own_bytes_entry_kept crate-test inf-store lib revoked_own_bytes_leave_no_entry the revoked own bytes' entry is free"
+  # A frame is never split (ADR-0229 D2, D8): a push that reaches a subscriber while its streamed
+  # reply's frame is open in `out` follows the frame. Planted, it is written into `out` at once,
+  # inside the frame.
+  "inf_canary_reply_push_splits_frame crate-test inf-server lib a_push_mid_stream_follows_the_frame the frame is whole"
   # A reference is charged at least what its hold occupies (ADR-0229 D9 rule 1, I3): a const
   # assertion in plain builds, off in this plant's, beside its runtime twin. Planted, the charge is
   # halved and the twin reads it under the census's resident stride.

@@ -150,3 +150,32 @@ fn a_remote_json_get_of_a_path_is_the_local_reply() {
     assert_eq!(opened, 0, "a path's reply opens no stream");
     assert_eq!(rig.cells[1].plane.reply_eager_over_chunk(), 1, "counted an eager reply");
 }
+
+/// A frame is never split (ADR-0229 D2, D8): a RESP3 push that reaches a
+/// subscriber while its streamed reply's frame is open in `out` waits
+/// behind the frame and follows its last chunk. The client reads the
+/// local reply whole, then the push.
+#[test]
+fn a_push_mid_stream_follows_the_frame() {
+    let mut rig = Rig::new(2);
+    rig.accept(0, REMOTE);
+    rig.accept(1, LOCAL);
+    let (key, local) = stored(&mut rig);
+    rig.send(0, REMOTE, &frame(&[b"HELLO", b"3"]));
+    rig.send(0, REMOTE, &frame(&[b"SUBSCRIBE", b"news"]));
+    rig.rounds(16);
+    let before = rig.written(0, REMOTE).len();
+    rig.hold_sends(0, REMOTE, true);
+    rig.send(0, REMOTE, &frame(&[b"JSON.GET", &key]));
+    rig.rounds(256);
+    let open = remote_out_bytes(&rig);
+    assert!(open > 0, "engagement: the frame is open in `out`");
+    rig.send(1, LOCAL, &frame(&[b"PUBLISH", b"news", b"mid"]));
+    rig.rounds(64);
+    let push = b">3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$3\r\nmid\r\n";
+    assert_eq!(remote_out_bytes(&rig), open + push.len(), "engagement: the push reached the link");
+    rig.hold_sends(0, REMOTE, false);
+    let wire = read_reply(&mut rig, 0, REMOTE, before, local.len() + push.len());
+    assert!(wire[..local.len()] == local[..], "the frame is whole: the local reply, byte for byte");
+    assert_eq!(&wire[local.len()..], push, "the push follows the frame");
+}

@@ -195,6 +195,12 @@ pub(super) struct Link {
     /// receiver is free when they have (ADR-0229 D8), and RESPOND then
     /// wakes the pump. `None` with no chunk in `out`.
     chunk_left: Option<NonZeroU64>,
+    /// A streamed reply's bulk frame open in `out`, from its first chunk's
+    /// copy to its last: `Some` holds the pushes written meanwhile, which
+    /// follow the frame, so a push never lands inside it (a frame is never
+    /// split). Counted by the output cap with `out`. `None` with no frame
+    /// open.
+    behind_frame: Option<Vec<u8>>,
     /// One in-flight Send max: two outstanding sends on one socket have no
     /// kernel ordering guarantee. Written only by [`Link::send_issued`] and
     /// [`Link::send_completed`], which store `timeout`'s clock with it.
@@ -227,6 +233,7 @@ impl Link {
             fd,
             out: ReplyStream::new(Vec::new()),
             chunk_left: None,
+            behind_frame: None,
             send_inflight: false,
             cob_soft_since_ms: 0,
             cob_kill_sent: false,
@@ -238,7 +245,9 @@ impl Link {
     }
 
     fn bytes(&self) -> usize {
-        self.out.capacity() + self.self_push.iter().map(|(_, f)| f.capacity() + 32).sum::<usize>()
+        self.out.capacity()
+            + self.behind_frame.as_ref().map_or(0, Vec::capacity)
+            + self.self_push.iter().map(|(_, f)| f.capacity() + 32).sum::<usize>()
     }
 
     /// The staged bytes, the ones RESPOND offers next first.
@@ -256,9 +265,10 @@ impl Link {
         self.chunk_left.is_none()
     }
 
-    /// The staged bytes' count, which the output cap judges.
+    /// The staged bytes' count, which the output cap judges: `out` and the
+    /// pushes waiting behind an open frame.
     pub(super) fn out_len(&self) -> usize {
-        self.out.len()
+        self.out.len() + self.behind_frame.as_ref().map_or(0, Vec::len)
     }
 
     /// Whether nothing is staged.
@@ -641,7 +651,13 @@ impl Conn {
             return false;
         };
         RespWriter::new(link.out.open(), self.cx.proto).encoded(self.streams.receiver());
-        if !last {
+        if last {
+            // The frame is whole: the pushes written meanwhile follow it.
+            if let Some(behind) = link.behind_frame.take() {
+                RespWriter::new(link.out.open(), self.cx.proto).encoded(&behind);
+            }
+        } else {
+            link.behind_frame.get_or_insert_with(Vec::new);
             debug_assert!(link.chunk_left.is_none(), "one chunk a stream is in `out`");
             link.chunk_left = NonZeroU64::new(link.out.len() as u64);
             self.streams.copied();
@@ -778,6 +794,17 @@ impl Conn {
                     let mut held = OpenReply::new(Vec::new());
                     write(MessageFrame { out: held.reply(), proto });
                     link.held_push.push(held.finish());
+                    return Some(link);
+                }
+                // A streamed frame is open in `out`: the push waits behind
+                // it and follows its last chunk (S5's push writer lifts
+                // this). Canary: the push splits the frame.
+                if let Some(behind) = link.behind_frame.as_mut()
+                    && !cfg!(inf_canary_reply_push_splits_frame)
+                {
+                    let mut frame = OpenReply::new(Vec::new());
+                    write(MessageFrame { out: frame.reply(), proto });
+                    behind.extend_from_slice(frame.bytes());
                     return Some(link);
                 }
                 write(MessageFrame { out: link.out.open(), proto });
@@ -1114,6 +1141,7 @@ impl Conn {
             fd: _,
             out,
             chunk_left: _,
+            behind_frame: _,
             send_inflight,
             cob_soft_since_ms: _,
             cob_kill_sent: _,
