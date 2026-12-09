@@ -38,18 +38,18 @@ use core::fmt;
 use std::rc::Rc;
 
 use inf_fabric::{
-    ApplyArgs, CellFabric, FabricStats, FabricToken, MeshConfig, Op, Outcome, SendError,
-    encoded_len,
+    ApplyArgs, CellFabric, FabricStats, FabricToken, MeshConfig, Op, Outcome, ProgressToken,
+    SendError, StreamAction, StreamId, encoded_len,
 };
 use inf_foundation::bounded::{Admission, CapCensus, CapError, CappedMap, MapBuilt, MapRetired};
 use inf_foundation::{CellId, KeySlot};
 use inf_runtime::GateWait;
 use inf_store::SlotRouter;
 
-use super::OwnedOutcome;
+use super::{ConnKey, OwnedOutcome};
 use crate::limits::{
     FABRIC_CREDITS_PER_PEER_MAX, FAN_RESERVE_PER_PEER, PAIR_BYTES_FRAMES, frame_bytes_max,
-    pair_charges,
+    pair_charges, step_routes,
 };
 
 /// Why a mesh the plane would run on was refused; each variant names the
@@ -174,6 +174,8 @@ pub(super) struct PlaneFabric {
     /// origin, and its high water.
     request_bytes: u64,
     request_bytes_max: u64,
+    /// The routes of this cell's steps out, and each peer's counts.
+    steps: StepRoutes,
 }
 
 impl PlaneFabric {
@@ -204,6 +206,7 @@ impl PlaneFabric {
         let cells = fabric.cells();
         let pairs = (0..cells).map(|_| PairBytes::EMPTY).collect();
         let default_frame = inf_wire::ParserLimits::default().max_frame_bytes;
+        let steps = StepRoutes::new(&fabric, census)?;
         let plane = PlaneFabric {
             fabric,
             pairs,
@@ -212,6 +215,7 @@ impl PlaneFabric {
             due: Vec::with_capacity(usize::from(cells)),
             request_bytes: 0,
             request_bytes_max: 0,
+            steps,
         };
         Ok((plane, FanReserve { _sealed: () }))
     }
@@ -515,14 +519,31 @@ impl PlaneFabric {
     /// FABRIC-IN: drains up to `max` ops into `f`, settling each reply's
     /// pair charge first, so an op's charge returns as its first outcome
     /// drains (ADR-0212 D7); [`PlaneFabric::wakes`] then names the pairs
-    /// whose FIFO moves.
-    pub(super) fn drain(&mut self, max: usize, mut f: impl FnMut(CellId, Op<'_>)) -> usize {
-        let PlaneFabric { fabric, pairs, charges, request_bytes, due, .. } = self;
+    /// whose FIFO moves. A `StreamResult`'s route is taken in the step that
+    /// returned its progress credit and handed to `f` beside it (DRR
+    /// REPLY-BYTES-thread §1.1); `None` for every other op and for a stray.
+    pub(super) fn drain(
+        &mut self,
+        max: usize,
+        mut f: impl FnMut(CellId, Op<'_>, Option<Routed>),
+    ) -> usize {
+        let PlaneFabric { fabric, pairs, charges, request_bytes, due, steps, .. } = self;
         fabric.drain(max, |from, op| {
-            if let Op::Reply { token, .. } = op {
-                PlaneFabric::settle(pairs, charges, request_bytes, due, from, token);
+            let mut routed = None;
+            match op {
+                Op::Reply { token, .. } => {
+                    PlaneFabric::settle(pairs, charges, request_bytes, due, from, token);
+                }
+                Op::StreamResult { progress, .. } => routed = steps.route(from, progress),
+                Op::Read { .. }
+                | Op::Write { .. }
+                | Op::Apply { .. }
+                | Op::ApplyNs { .. }
+                | Op::Batch { .. }
+                | Op::AdoptConn { .. }
+                | Op::StreamStep { .. } => {}
             }
-            f(from, op);
+            f(from, op, routed);
         })
     }
 
@@ -801,13 +822,13 @@ fn op_token(op: &Op<'_>) -> FabricToken {
     }
 }
 
-/// Steps the charge map's build to its end; a refused build retires its
-/// prefix by steps before it answers. Each step allocates or frees one
-/// chunk or directory, so each loop runs at most the map's chunks and
-/// directories times.
-fn build_charges(
-    mut builder: inf_foundation::bounded::MapBuilder<u64, InFlight>,
-) -> Result<CappedMap<u64, InFlight>, CapError> {
+/// Steps a map's build to its end; a refused build retires its prefix by
+/// steps before it answers. Each step allocates or frees one chunk or
+/// directory, so each loop runs at most the map's chunks and directories
+/// times.
+fn build_charges<K: inf_foundation::bounded::ExactKey, V>(
+    mut builder: inf_foundation::bounded::MapBuilder<K, V>,
+) -> Result<CappedMap<K, V>, CapError> {
     loop {
         builder = match builder.step() {
             MapBuilt::More(next) => next,
@@ -883,6 +904,384 @@ pub(super) enum FanLegRefused {
     /// No credit toward the peer is free.
     NoCredit,
 }
+
+/// A step's progress token at its consumer (ADR-0229 D4): one `u64` counter
+/// a directed pair, from 1, never reused. Built only by
+/// [`StepRoutes::mint`], inside [`PlaneFabric::stream_step`], and taken by
+/// the route map's insert: the codec's `ProgressToken` is public by its
+/// field, so it is made from this at the stage alone, and a result's word is
+/// looked up as the wire carries it, never made into one.
+#[derive(Debug, PartialEq, Eq)]
+struct StepToken(u64);
+
+/// A step out toward a peer, keyed by `(peer, token)`: the connection its
+/// result reaches. The peer is the key's, so the route holds no copy of it.
+#[derive(Debug)]
+struct StepRoute {
+    conn: ConnKey,
+}
+
+/// One peer's steps as a consumer: routes out, the pumps waiting for a
+/// route slot and the grants they were given, and D4's token counter.
+#[derive(Clone, Copy, Debug, Default)]
+struct PeerSteps {
+    /// Routes out toward the peer: at most its progress credits (I24).
+    out: u32,
+    /// Pumps on the peer's step list that hold no grant they claimed.
+    waiting: u32,
+    /// Grants given and not yet claimed: the list's baton, at most
+    /// `waiting`.
+    offered: u32,
+    /// Grants claimed, each a [`StepGrant`], not yet staged.
+    held: u32,
+    /// Results from the peer that named no route: each raised the fabric's
+    /// free credits alone (I24's assert reads them).
+    strays: u32,
+    /// The last token minted toward the peer; the next is one more.
+    minted: u64,
+}
+
+impl PeerSteps {
+    /// Route slots not taken by a step out.
+    fn free(self, credits: u32) -> u32 {
+        credits - self.out
+    }
+
+    /// The record's `granted`: grants given, claimed or not.
+    fn granted(self) -> u32 {
+        self.offered + self.held
+    }
+}
+
+/// The routes of a consumer cell's steps out (DRR REPLY-BYTES-thread §1.1):
+/// one capped map built whole before the cell serves, each peer's counts,
+/// and the stray results counted.
+struct StepRoutes {
+    /// `None` on a node of one cell, which stages no step.
+    map: Option<CappedMap<(u64, u64), StepRoute>>,
+    peers: Box<[PeerSteps]>,
+    /// The mesh's progress credits a pair.
+    credits: u32,
+    /// `reply_stray_results`, per cell: results whose key named no route.
+    strays: u64,
+    /// The last step staged and whether its duplicate was staged, for the
+    /// test build's `reply_step_twice` (bounds §7 *3*).
+    #[cfg(feature = "test-support")]
+    last: Option<LastStep>,
+}
+
+/// A staged step's fields, for its one duplicate.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug)]
+struct LastStep {
+    to: CellId,
+    conn: ConnKey,
+    stream: StreamId,
+    sequence: u64,
+    action: StreamAction,
+    duplicated: bool,
+}
+
+impl StepRoutes {
+    /// The map at `(cells − 1) × progress_credits` on `census`, read from
+    /// the fabric before any step: every peer's credits are free.
+    fn new(fabric: &CellFabric, census: &Rc<CapCensus>) -> Result<StepRoutes, CapError> {
+        let cells = fabric.cells();
+        let first_peer = CellId(u16::from(fabric.cell().0 == 0));
+        let credits = if cells > 1 { fabric.progress_available(first_peer) } else { 0 };
+        let map = match step_routes(cells, credits)? {
+            Some(cap) => Some(build_charges(CappedMap::builder(cap, census)?)?),
+            None => None,
+        };
+        let peers = (0..cells).map(|_| PeerSteps::default()).collect();
+        Ok(StepRoutes {
+            map,
+            peers,
+            credits,
+            strays: 0,
+            #[cfg(feature = "test-support")]
+            last: None,
+        })
+    }
+
+    fn peer(&mut self, peer: CellId) -> &mut PeerSteps {
+        &mut self.peers[usize::from(peer.0)]
+    }
+
+    /// Whether a step toward `to` stages at `turn` (read-only): a grant's
+    /// slot is its own; a fresh step only while no pump waits unoffered and
+    /// the free slots exceed the grants given (I26, I32).
+    fn admits(&self, turn: &StepTurn) -> bool {
+        match turn {
+            StepTurn::Granted(grant) => {
+                let peer = self.peers[usize::from(grant.to.0)];
+                debug_assert!(peer.free(self.credits) >= peer.granted(), "a grant holds a slot");
+                true
+            }
+            StepTurn::Fresh(to) => {
+                let peer = self.peers[usize::from(to.0)];
+                // The plant: a fresh step barges a waiter for a free slot.
+                let barges = cfg!(inf_canary_reply_route_step_barges);
+                let behind = peer.waiting > peer.offered && !barges;
+                !behind && peer.free(self.credits) > peer.granted()
+            }
+        }
+    }
+
+    /// The next token toward `to`: D4's counter, checked; its end stops
+    /// the cell (ADR-0229 D4; ADR-0177 D7's form).
+    fn mint(&mut self, to: CellId) -> StepToken {
+        let peer = self.peer(to);
+        let Some(next) = peer.minted.checked_add(1) else {
+            panic!("a directed pair's progress tokens are spent: 2^64 - 1 steps");
+        };
+        // The plant: the counter kept a connection, so two connections'
+        // steps toward one peer share a word.
+        if !cfg!(inf_canary_reply_route_token_per_conn) {
+            peer.minted = next;
+        }
+        StepToken(next)
+    }
+
+    /// Takes the route `(from, token)` names; a key with no route is a
+    /// stray, counted.
+    fn take(&mut self, from: CellId, token: ProgressToken) -> Option<ConnKey> {
+        let key = StepRoutes::key(from, token.0);
+        let route = self.map.as_mut().and_then(|map| map.remove(key));
+        let peer = self.peer(from);
+        let Some(route) = route else {
+            peer.strays += 1;
+            self.strays += 1;
+            return None;
+        };
+        // The plant reaches another pair's route, which this peer's count
+        // never held: the test's oracle reads the route it hands back.
+        if peer.out == 0 && cfg!(inf_canary_reply_route_key_drops_peer) {
+            return Some(route.conn);
+        }
+        debug_assert!(peer.out > 0, "a route out is counted at its peer");
+        peer.out -= 1;
+        Some(route.conn)
+    }
+
+    /// FABRIC-IN's read of a `StreamResult` from `from`, in the drain step
+    /// that returned its credit: the route its key names, removed, and
+    /// whether its freed slot is granted to the head of the peer's step
+    /// list; `None` for a stray, counted, and nothing else moves (I13).
+    fn route(&mut self, from: CellId, token: ProgressToken) -> Option<Routed> {
+        let conn = self.take(from, token)?;
+        let peer = self.peer(from);
+        // The plant: a freed slot grants no waiter, so one is left with a
+        // slot free at quiescence.
+        let grant = peer.waiting > peer.offered && !cfg!(inf_canary_reply_route_result_grants_none);
+        // The plant: the head is woken with no grant, and a fresh step may
+        // take the slot before it.
+        if grant && !cfg!(inf_canary_reply_route_step_barges) {
+            peer.offered += 1;
+        }
+        Some(Routed { conn, grant })
+    }
+
+    /// A route's key: its peer and its token, so two pairs' tokens never
+    /// meet (I24).
+    fn key(peer: CellId, token: u64) -> (u64, u64) {
+        // The plant: the map keyed by the token alone.
+        if cfg!(inf_canary_reply_route_key_drops_peer) {
+            return (0, token);
+        }
+        (u64::from(peer.0), token)
+    }
+}
+
+/// A step's standing toward its peer: a pump stages fresh only behind no
+/// waiter; a grant is built only by [`PlaneFabric::claim_step`], so a pump
+/// that holds none cannot stage past one.
+#[derive(Debug)]
+pub(super) enum StepTurn {
+    Fresh(CellId),
+    #[allow(dead_code, reason = "the consumer pump of REPLY-BYTES S0's thread is its builder")]
+    Granted(StepGrant),
+}
+
+impl StepTurn {
+    fn to(&self) -> CellId {
+        match self {
+            StepTurn::Fresh(to) => *to,
+            StepTurn::Granted(grant) => grant.to,
+        }
+    }
+}
+
+/// A route slot toward `to` granted to the pump that asked first: neither
+/// `Clone` nor `Copy`, given back by its stage or by
+/// [`PlaneFabric::leave_grant`].
+#[derive(Debug)]
+pub(super) struct StepGrant {
+    to: CellId,
+}
+
+/// A fresh step that did not stage: a pump waits, or no route slot beyond
+/// the grants given is free. Nothing was minted, inserted or staged.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct StepPaced;
+
+/// A result's route: the connection it reaches, and whether the pump at the
+/// peer's step list's head is to be woken to its grant.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Routed {
+    pub(super) conn: ConnKey,
+    pub(super) grant: bool,
+}
+
+#[allow(dead_code, reason = "the consumer pump of REPLY-BYTES S0's thread is its caller")]
+impl PlaneFabric {
+    /// Stages a stream's Next or Cancel toward its producer (DRR
+    /// REPLY-BYTES-thread §1.1): decided read-only, then acted with no
+    /// refusal: the token minted, the route inserted, the frame staged.
+    ///
+    /// # Errors
+    /// [`StepPaced`] for a fresh step behind a waiter or with no slot
+    /// beyond the grants given; a grant never refuses.
+    pub(super) fn stream_step(
+        &mut self,
+        turn: StepTurn,
+        conn: ConnKey,
+        stream: StreamId,
+        sequence: u64,
+        action: StreamAction,
+    ) -> Result<(), StepPaced> {
+        if !self.steps.admits(&turn) {
+            return Err(StepPaced);
+        }
+        let to = turn.to();
+        if let StepTurn::Granted(grant) = turn {
+            self.give_grant(grant);
+        }
+        let token = self.steps.mint(to);
+        let progress = ProgressToken(token.0);
+        self.insert_route(to, token, conn);
+        let staged = self.fabric.stream_step(to, progress, stream, sequence, action);
+        debug_assert!(staged.is_ok(), "the fabric's free credits cover the table's free slots");
+        self.assert_ledgers(to);
+        #[cfg(feature = "test-support")]
+        {
+            self.steps.last =
+                Some(LastStep { to, conn, stream, sequence, action, duplicated: false });
+        }
+        Ok(())
+    }
+
+    /// A pump that did not stage joins `to`'s step list's tail.
+    pub(super) fn join_step(&mut self, to: CellId) {
+        self.steps.peer(to).waiting += 1;
+    }
+
+    /// A pump woken on `to`'s step list claims the grant offered there; a
+    /// wake with none claims nothing and waits again.
+    pub(super) fn claim_step(&mut self, to: CellId) -> Option<StepGrant> {
+        let peer = self.steps.peer(to);
+        if peer.offered == 0 {
+            return None;
+        }
+        debug_assert!(peer.waiting >= peer.offered, "an offer has a waiter to claim it");
+        peer.offered -= 1;
+        peer.waiting -= 1;
+        peer.held += 1;
+        Some(StepGrant { to })
+    }
+
+    /// A waiting pump leaves `to`'s step list, dropped: an offer no waiter
+    /// is left to claim returns its slot (the list's baton passes the wake
+    /// to the next waiter, who claims it).
+    pub(super) fn leave_step_wait(&mut self, to: CellId) {
+        let peer = self.steps.peer(to);
+        debug_assert!(peer.waiting > 0, "a pump leaves a list it joined");
+        peer.waiting -= 1;
+        if peer.offered > peer.waiting {
+            peer.offered -= 1;
+        }
+    }
+
+    /// A claimed grant dropped unstaged passes to the next waiter: whether
+    /// that pump is to be woken. With none waiting, its slot is free.
+    pub(super) fn leave_grant(&mut self, grant: StepGrant) -> bool {
+        // The plant: a dropped grant passes on to nobody and stays given.
+        if cfg!(inf_canary_reply_route_grant_dropped_lost) {
+            return false;
+        }
+        let to = grant.to;
+        self.give_grant(grant);
+        let peer = self.steps.peer(to);
+        let pass = peer.waiting > peer.offered;
+        if pass {
+            peer.offered += 1;
+        }
+        pass
+    }
+
+    /// `reply_stray_results`, per cell.
+    pub(super) fn stray_results(&self) -> u64 {
+        self.steps.strays
+    }
+
+    /// Routes out toward `peer`, pumps waiting and grants given.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn steps_for_sim(&self, peer: CellId) -> (u32, u32, u32) {
+        let at = self.steps.peers[usize::from(peer.0)];
+        (at.out, at.waiting - at.offered, at.granted())
+    }
+
+    /// The test build's duplicate of the last step staged (bounds §7 *3*;
+    /// DRR REPLY-BYTES-thread §2): its stream, sequence and action under a
+    /// token and route of its own, staged once. False, and nothing staged,
+    /// with no step staged, its duplicate staged already, or no slot free.
+    #[cfg(feature = "test-support")]
+    pub(super) fn step_twice_for_sim(&mut self) -> bool {
+        let Some(last) = self.steps.last.filter(|last| !last.duplicated) else {
+            return false;
+        };
+        let turn = StepTurn::Fresh(last.to);
+        let staged = self.stream_step(turn, last.conn, last.stream, last.sequence, last.action);
+        self.steps.last = Some(LastStep { duplicated: true, ..last });
+        staged.is_ok()
+    }
+
+    fn give_grant(&mut self, grant: StepGrant) {
+        let peer = self.steps.peer(grant.to);
+        debug_assert!(peer.held > 0, "a grant claimed is held");
+        peer.held -= 1;
+    }
+
+    /// The insert under a key no route holds: `Occupied` is a defect, never
+    /// a replace (I24, class `I`); `Full` is derived never, the peer's
+    /// count having been tested.
+    fn insert_route(&mut self, to: CellId, token: StepToken, conn: ConnKey) {
+        let map = self.steps.map.as_mut().expect("a node of one cell has no credit to stage");
+        let slot = match map.admit(StepRoutes::key(to, token.0)) {
+            Admission::Vacant(slot) => slot,
+            Admission::Occupied(_) => panic!("a step's key names one route at most"),
+            Admission::Full => unreachable!("a peer's routes are at most its credits"),
+        };
+        slot.publish(StepRoute { conn });
+        self.steps.peer(to).out += 1;
+    }
+
+    /// I24's assert: a peer's routes and the fabric's free credits toward it
+    /// sum to the pair's count and the strays it raised.
+    fn assert_ledgers(&self, peer: CellId) {
+        let at = self.steps.peers[usize::from(peer.0)];
+        debug_assert!(at.out <= self.steps.credits, "a peer's routes are at most its credits");
+        debug_assert_eq!(
+            u64::from(at.out) + u64::from(self.fabric.progress_available(peer)),
+            u64::from(self.steps.credits) + u64::from(at.strays),
+            "the table's routes and the fabric's free credits are one ledger's two halves",
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "step_routes_tests.rs"]
+mod step_routes_tests;
 
 #[cfg(test)]
 mod tests {
@@ -968,7 +1367,7 @@ mod tests {
             peer.reply(CellId(0), token, &Outcome::Ok);
         }
         peer.flush();
-        plane.drain(64, |_, _| {});
+        plane.drain(64, |_, _, _| {});
         let mut wakes = Vec::new();
         plane.wakes(|at, wake| {
             assert_eq!(at, PEER);
@@ -1217,7 +1616,7 @@ mod tests {
         let token = leg_token.expect("the leg reached the peer");
         peer.reply(CellId(0), token, &Outcome::Int(1));
         peer.flush();
-        plane.drain(16, |_, _| {});
+        plane.drain(16, |_, _, _| {});
         assert_eq!(plane.fabric.credits(PEER), 1, "the leg's credit is back");
         let mut legs = FanLegs::open(&mut reserve, &refused);
         let op = leg(&mut plane);

@@ -962,7 +962,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         let stage_bytes = &mut self.apply_stage_bytes;
         let mut orphans: u64 = 0;
         let now = cx.now;
-        let drained = shared.fabric.borrow_mut().drain(FABRIC_DRAIN_MAX, |from, op| {
+        let drained = shared.fabric.borrow_mut().drain(FABRIC_DRAIN_MAX, |from, op, _routed| {
             if apply_prefetch {
                 stage_or_handle(
                     shared,

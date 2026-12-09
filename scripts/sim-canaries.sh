@@ -2362,6 +2362,21 @@ ordered_rows=(
   # retained free moves it no further (ADR-0229 OD-13). Planted, the arena's retained versions
   # stay in its report, and a hold flags its namespace.
   "inf_canary_reply_retained_in_comparable crate-test inf-store lib a_held_version_leaves_its_namespace_budget_at_its_retirement flagged its namespace"
+  # A claimed step grant dropped unstaged passes to the next waiter (DRR REPLY-BYTES-thread I27).
+  # Planted, it passes to nobody and stays given, so a slot is lost at quiescence.
+  "inf_canary_reply_route_grant_dropped_lost crate-test inf-server lib a_dropped_grant_passes_to_the_next_waiter passes to the next waiter"
+  # A step's route is keyed by its peer and token (I24). Planted, by the token alone, so another
+  # pair's live token takes this pair's route.
+  "inf_canary_reply_route_key_drops_peer crate-test inf-server lib step_routes_keyed_by_peer another pair's live token is a stray"
+  # A result frees its route slot to the head of its peer's step list (I27, I32). Planted, it grants
+  # no waiter.
+  "inf_canary_reply_route_result_grants_none crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order granted to the head"
+  # No fresh step passes a waiter (I26). Planted, the head is woken with no grant and a fresh step
+  # takes the freed slot before it.
+  "inf_canary_reply_route_step_barges crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order behind the list"
+  # One token counter a pair, so two connections' steps never share a key (I24). Planted, the
+  # counter does not move, and the second insert finds `Occupied`, the class-I assert.
+  "inf_canary_reply_route_token_per_conn crate-test inf-server lib a_peers_routes_stop_at_its_credits_and_its_waiters_stage_in_order names one route at most"
   # A version an `Asked` stream holds is no room for a reader's step (ADR-0229 D9, *Demand*).
   # Planted, the count is read nowhere and the open revokes it.
   "inf_canary_reply_stream_asked_is_room crate-test inf-store lib the_retained_clause_takes_stalled_versions_alone an Asked holder keeps its version"

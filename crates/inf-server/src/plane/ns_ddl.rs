@@ -1875,7 +1875,7 @@ mod tests {
         assert_eq!(legs_refused.get(), 0, "the leg was refused the fan's credit");
         shared.fabric.borrow_mut().flush();
         let (mut keys, mut read) = (Vec::new(), Vec::new());
-        peer.shared.fabric.borrow_mut().drain(16, |_, op| match op {
+        peer.shared.fabric.borrow_mut().drain(16, |_, op, _| match op {
             Op::Apply { token, args, .. } => {
                 let leg = args.as_slice().first() == Some(&&b"INF.PUBFAN"[..]);
                 read.push(if leg { "leg" } else { "apply" });

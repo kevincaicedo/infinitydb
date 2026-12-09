@@ -348,7 +348,7 @@ impl Rig {
             }
             for (owner, plane) in self.planes.iter().enumerate() {
                 let mut requests = Vec::new();
-                plane.shared.fabric.borrow_mut().drain(16, |from, op| {
+                plane.shared.fabric.borrow_mut().drain(16, |from, op, _| {
                     if let Op::Apply { token, args, .. } = op {
                         requests.push((
                             from,

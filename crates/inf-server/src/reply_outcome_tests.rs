@@ -146,7 +146,7 @@ fn drain(
     let (mut scratch, mut staged, mut orphans) = (ReplyStream::new(Vec::new()), Vec::new(), 0u64);
     let mut answered = Vec::new();
     let now = shared.now.get();
-    shared.fabric.borrow_mut().drain(64, |from, op| {
+    shared.fabric.borrow_mut().drain(64, |from, op, _| {
         if let Op::Apply { token, args, .. } = &op
             && let Some(outcome) = answer(args.as_slice())
         {
