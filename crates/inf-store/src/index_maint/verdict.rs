@@ -1,4 +1,4 @@
-//! What a stop does, one total function (ADR-0223 D15, D17, D18): the site
+//! What a stop does, one total function (ADR-0227 D15, D17, D18): the site
 //! the evaluation ran at, the stopping index's role in the measuring order, why it
 //! stopped and how many keys the write set holds decide the consequence.
 //! No caller decides one: every stop of a measured state is answered here.
@@ -23,10 +23,13 @@ pub(crate) enum Site {
     CommitHalf,
     /// A replayed record, any half.
     Replay,
+    /// A `RENAME`'s count of the moved state for the bracket's first build
+    /// (ADR-0227 D15's move): the holders, the kept that wait, the build.
+    Move,
 }
 
 /// An index's role in a plan, in the order an insert half measures them
-/// (ADR-0223 D15).
+/// (ADR-0227 D15).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     /// A converged index; in a replay a loaded one.
@@ -58,6 +61,12 @@ pub(crate) enum Verdict {
     Strike,
     /// Every loaded tree is discarded and the record applies.
     DiscardLoaded,
+    /// A move's count ends: nothing is refused and nothing noted, since the
+    /// holders hold the moved state already (ADR-0227 D15's move, rule 3).
+    Stand,
+    /// A kept index that waits is left out of a move's count, the meter and
+    /// the sums back where they stood before it, no bit taken (rule 4).
+    Skip,
 }
 
 /// The consequence of `stop` at `site` for an index of `role`, in a write
@@ -65,7 +74,7 @@ pub(crate) enum Verdict {
 pub(crate) fn verdict(site: Site, role: Role, stop: EvalStop, keys: usize) -> Verdict {
     let cause = stop.cause();
     match (site, role) {
-        // A holder's spent removal meter sweeps; its caps refuse (ADR-0223 D15). The
+        // A holder's spent removal meter sweeps; its caps refuse (ADR-0227 D15). The
         // plant: every holder stop at step 1 sweeps, a match cap's too.
         (Site::Step1, Role::Holder)
             if stop == EvalStop::Meter || cfg!(inf_canary_match_cap_sweeps) =>
@@ -110,20 +119,35 @@ pub(crate) fn verdict(site: Site, role: Role, stop: EvalStop, keys: usize) -> Ve
         }
         (Site::Walk, Role::KeptCounted) => Verdict::Strike,
         // A holder's own stop at the hook is its cause: a cap's its own measure,
-        // its death scratch's a shortage, which leaves *kept* (ADR-0223 D18).
+        // its death scratch's a shortage, which leaves *kept* (ADR-0227 D18).
         // The caller degrades each holder after a spent meter's with `Sweep`.
         (Site::Hook, Role::Holder) => Verdict::Degrade(cause),
         (Site::CommitHalf, Role::Holder) => Verdict::Degrade(StopCause::Sweep),
         (Site::Replay, Role::Holder) => Verdict::DiscardLoaded,
-        (Site::Step1 | Site::Hook | Site::CommitHalf, Role::KeptCounted)
-        | (Site::Replay, Role::KeptBuilding | Role::KeptCounted | Role::Building) => {
-            unplanned(site, role, cause)
+        // A move's count (ADR-0227 D15's move): a holder's stop ends it, a
+        // waiting kept one's is left out, the build's is its note. The plants:
+        // a held role's stop refuses the move, or notes the build; a kept
+        // one's ends the count.
+        (Site::Move, Role::Holder | Role::KeptCounted) if cfg!(inf_canary_move_refuses_held) => {
+            Verdict::Refuse(stop.refusal())
         }
+        (Site::Move, Role::Holder | Role::KeptCounted) if cfg!(inf_canary_move_notes_past_held) => {
+            Verdict::Note(cause)
+        }
+        (Site::Move, Role::Holder) => Verdict::Stand,
+        (Site::Move, Role::KeptCounted) if cfg!(inf_canary_move_kept_stop_ends) => Verdict::Stand,
+        (Site::Move, Role::KeptCounted) => Verdict::Skip,
+        (Site::Move, Role::Building) => Verdict::Note(cause),
+        // A kept builder takes no count: its `old` run is staged with the
+        // holders' (rule 5).
+        (Site::Step1 | Site::Hook | Site::CommitHalf, Role::KeptCounted)
+        | (Site::Replay, Role::KeptBuilding | Role::KeptCounted | Role::Building)
+        | (Site::Move, Role::KeptBuilding) => unplanned(site, role, cause),
     }
 }
 
 /// A kept builder's stop that is the bracket's, not its own key's: a cap's
-/// sum over several keys, or the scratch's memory (ADR-0223 D18).
+/// sum over several keys, or the scratch's memory (ADR-0227 D18).
 fn bracket_stop(stop: EvalStop, keys: usize) -> bool {
     // The plants: a sum over several keys is the kept builder's own, or a
     // sum over one key is the bracket's.
@@ -176,7 +200,7 @@ mod tests {
         }
     }
 
-    /// Every planned cell of the stop table (ADR-0223 D15, D17, D18), each stop
+    /// Every planned cell of the stop table (ADR-0227 D15, D17, D18), each stop
     /// and both write-set sizes, against the table read independently here.
     #[test]
     fn every_planned_cell_answers_the_table() {
@@ -212,6 +236,9 @@ mod tests {
                     }
                 }
                 assert_eq!(at(Site::Replay, Role::Holder), Verdict::DiscardLoaded);
+                assert_eq!(at(Site::Move, Role::Holder), Verdict::Stand, "{stop:?}");
+                assert_eq!(at(Site::Move, Role::KeptCounted), Verdict::Skip, "{stop:?}");
+                assert_eq!(at(Site::Move, Role::Building), Verdict::Note(cause(stop)));
             }
         }
     }

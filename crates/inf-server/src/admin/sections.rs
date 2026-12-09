@@ -920,7 +920,7 @@ fn ckpt_gauge_lines(text: &mut String, node: &NodeInfo) {
 
 /// `INFO` — the index stat lines.
 fn index_stat_lines(text: &mut String, ks: &Keyspace) {
-    // ADR-0139 D8: index-maintenance counters, cell-scope fold
+    // ADR-0227 D8: index-maintenance counters, cell-scope fold
     // (per-index detail rides `INF.IDX LIST` at S10). Nothing skips,
     // prunes, degrades or suppresses a removal silently (L10).
     // Cumulative per boot — CONFIG RESETSTAT does not reset them
@@ -951,17 +951,21 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
         push(text, &format!("idx_reserve_refused:{}", idx.reserve_refused));
         // An index state's call its edge does not leave: a defect, read 0.
         push(text, &format!("idx_attach_defects:{}", idx.attach_defects));
-        // The maintenance meter (ADR-0223 D8, D15, D18): insert halves step 4
+        // The maintenance meter (ADR-0227 D8, D15, D18): insert halves step 4
         // refused, holders a spent removal meter stopped (0 unless a test
         // lowered its start), counts a pruned index walked, and kept bits a
         // walk's end took from the indexes it struck.
         push(text, &format!("idx_meter_refused:{}", idx.meter_refused));
+        // Every admit the live lane refused: on the live lane,
+        // `idx_meter_refused` and the live share of `idx_reserve_refused` are
+        // its parts by cause.
+        push(text, &format!("idx_prospect_refused:{}", idx.prospect_refused));
         push(text, &format!("idx_meter_removal_degraded:{}", idx.meter_removal_degraded));
         push(text, &format!("idx_prune_counted:{}", idx.prune_counted));
         push(text, &format!("idx_kept_struck:{}", idx.kept_struck));
     }
     // Runs of deaths, a command's gate's and a MAINTAIN tick's, their budget
-    // stopped with work left (ADR-0223 D15).
+    // stopped with work left (ADR-0227 D15).
     push(text, &format!("idx_death_runs_cut:{}", ks.death_runs_cut()));
     // The index trees' backing on this cell: counters of this boot, then two
     // gauges. A draw past its reservation and a tree freed in one step are
@@ -980,17 +984,17 @@ fn index_stat_lines(text: &mut String, ks: &Keyspace) {
     {
         let backfill = ks.idx_backfill_info();
         // Indexes a lost bracket closed until a walk begun after the loss
-        // ends, a gauge (ADR-0139 A1.1).
+        // ends, a gauge (ADR-0227 D13).
         let lost = ks.idx_counters_total().lost_rebuilding;
         push(text, &format!("idx_lost_bracket_rebuilding:{lost}"));
-        // A build waiting for its store's turn (ADR-0223 D16).
+        // A build waiting for its store's turn (ADR-0227 D16).
         push(text, &format!("idx_backfill_queued:{}", backfill.queued));
         push(text, &format!("idx_backfill_walking:{}", backfill.walking));
         push(text, &format!("idx_backfill_parked:{}", backfill.parked));
         push(text, &format!("idx_backfill_published:{}", backfill.published));
         push(text, &format!("idx_backfill_scanned:{}", backfill.docs_scanned_total));
         push(text, &format!("idx_backfill_inserted:{}", backfill.entries_inserted_total));
-        // Ticks a walk's units ended (ADR-0223 A1 rule 1).
+        // Ticks a walk's units ended (ADR-0227 D20 rule 1).
         push(text, &format!("idx_walk_ticks_cut:{}", backfill.walk_ticks_cut));
     }
     // M4.5-S06 (ADR-0078 D6): this boot's sidecar rebuild-vs-load

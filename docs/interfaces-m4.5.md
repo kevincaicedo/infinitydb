@@ -14,7 +14,7 @@ Status column tracks arrival.
 | Index catalog persistence (namespace-catalog payload **v3**; v2 byte-identical while pristine) | `inf-store` (encoding) / `inf-server` (swap) | implemented (M4.5-S03, ADR-0216 D11 — index records + never-regressing id/generation counters ride the `META` swap; `fuzz_catalog` in the same PR) |
 | Declaration lifecycle {declared → backfilling → ready → dropping} + fleet-readiness aggregation | `inf-store` / `inf-server::control` | implemented (M4.5-S03, ADR-0075 D3–D5 — explicit invalid-transition rejection; `IndexBoard` per-cell × per-slot ready generations; catalog `ready` ⟺ every cell reports the exact generation) |
 | Cursor/compile binding gate `{ns, index id, generation}` | `inf-store` | implemented (M4.5-S03, ADR-0216 D13 — `IndexRegistry::validate_binding`, typed `{UnknownIndex, StaleGeneration, NotReady}`; S09/S11 consult it) |
-| At-mutation maintenance hook (a bracket around each indexed write — pre-image evaluation at its begin, each document funnel's admit of its post-image with the trees' reservation before the record changes, the diff applied from that capacity at its commit, ADR-0072 D3, ADR-0139 D5 — plus the record-death and overwrite removal sites) | `inf-store`/`inf-server` | implemented (M4.5-S04; mechanics ADR-0139 — alias-group identity, coverage by entry point and full key, bounded enumeration; attach-block custody, the keyed-hash pk ref (`KeyHasher`, ADR-0094 — `hash64(key)` before 2026-08-28), the numbered-db funnel bracket, death hook + truncate + replay arm, the funnels' admit) |
+| At-mutation maintenance hook (a bracket around each indexed write — pre-image evaluation at its begin, each document funnel's admit of its post-image with the trees' reservation before the record changes, the diff applied from that capacity at its commit, ADR-0072 D3, ADR-0227 D5 — plus the record-death and overwrite removal sites) | `inf-store`/`inf-server` | implemented (M4.5-S04; mechanics ADR-0227 — alias-group identity, coverage by entry point and full key, bounded enumeration; attach-block custody, the keyed-hash pk ref (`KeyHasher`, ADR-0094 — `hash64(key)` before 2026-08-28), the numbered-db funnel bracket, death hook + truncate + replay arm, the funnels' admit) |
 | Backfill state machine (MAINTAIN slices, resumable watermark) | `inf-store` | implemented (M4.5-S05, ADR-0216 D7, D14–D17 — store-resident walk, volatile resume-only watermark (crash ⇒ restart), per-index jobs, slot = id-rank, MAINTAIN-edge catalog flip) |
 | Index checkpoint sidecar v1 (`.ick` v2 tag 0x06) | `inf-log` | implemented (M4.5-S06, ADR-0078; tag 0x06 on `.ick` v2, framed `{tag, body_len, entry_count}` before the footer like every section, CRCs in the footer's digest chain, outside the per-namespace entry counts, one namespace per section, each body bound to `{index id, generation}` and the key-encoding version, ADR-0073 — 36-byte self-describing body meta `{ns, index id, generation, key-encoding version, key scheme, flags, entries_before, total_entries}` + strictly-ascending `(typed key bytes, entry_ref)` pairs, FINAL-closed streams; the only *soft* body class: damage rebuilds one projection, never refuses a boot) |
 | Access-program form v1 | `inf-query` | implemented (M4.5-S09, ADR-0080 — `access::AccessProgram`: one access step + residual + page spec, serialized/versioned, `from_bytes` trust boundary; EXPLAIN rendering golden-pinned) |
@@ -100,11 +100,11 @@ Status column tracks arrival.
 - **Construction extension, not built:** ADR-0160 specifies borrowed
   program views, fallible attachment ownership and preparation before
   local registry/attachment publication.
-- **Tree custody (ADR-0139 D1):** each `CellStore` owns its namespace's
+- **Tree custody (ADR-0227 D1):** each `CellStore` owns its namespace's
   trees in an attach block (`index_maint::CellIndexes`) — the
   maintenance-facing cache of the registry, resynced at DDL transitions,
   seed, and lazy materialization. `IndexTree`'s key scheme is private.
-- **The ref is hash evidence; identity is the full key (ADR-0139 D2).**
+- **The ref is hash evidence; identity is the full key (ADR-0227 D2).**
   An entry is `(typed key bytes, PkRef)`, `PkRef` = the keyed hash of the
   document's key (`KeyHasher`, ADR-0094). Two keys can share a ref, and
   two such documents with an equal indexed value share **one** entry, so
@@ -131,7 +131,7 @@ Status column tracks arrival.
     cursor format (ADR-0142) replaces it.
   - `PkRef::to_raw` / `from_raw` exist for the sidecar's serialization
     boundary only.
-- **The enumeration and its bounds (ADR-0139 D9):**
+- **The enumeration and its bounds (ADR-0227 D9):**
   `Index::probe_exact_bounded(hash, groups_max, visit) → ProbeEnd` is the
   one probe-chain walk over fragment matches (`each_exact` is a call of
   it); a group is charged when its control bytes are loaded, match or
@@ -147,9 +147,10 @@ Status column tracks arrival.
   `AliasWalk::Over(AliasLimit)`, which carries no view: nothing is
   decided, `idx_alias_walk_over` + 1, and the indexes the question
   touches degrade on that cell — the participating set from a bracket
-  commit, **every** non-degraded index from a death hook. `REBUILD`
+  commit, every holder and the building one from a death hook (ADR-0227
+  D12). `REBUILD`
   clears the veto.
-- **The bracket (ADR-0139 step table, A1.1):** `Keyspace::idx_bracket_enter
+- **The bracket (ADR-0227's table 1, D13):** `Keyspace::idx_bracket_enter
   / idx_bracket_begin / idx_bracket_commit / idx_bracket_exit`, a token, the
   store's open mark and the cell's guard. `enter` takes the cell's guard:
   one bracket a cell at a time, so a begin at any site while it is held is
@@ -159,7 +160,7 @@ Status column tracks arrival.
   anything (D12), evaluates each key's physical pre-image, reserves the
   `new` side of scratch at `|old|` and returns an `IndexBracket` token
   (`#[must_use]`, neither `Copy` nor `Clone`). **Each document funnel
-  admits its key before it writes** (ADR-0139 D5): the record write takes
+  admits its key before it writes** (ADR-0227 D5): the record write takes
   an `IdxAdmit` by value, built only by the open bracket, so a document
   write that no open bracket noted is refused `NoBracket` before anything
   is evaluated. `prospect` (`json_write_value`) evaluates the post-image,
@@ -167,8 +168,13 @@ Status column tracks arrival.
   (`Reservation::need`; a write that inserts nothing reserves nothing);
   `admit_in_place` stages a one-location patch, or declines at the entry
   cap to the general lane; `admit_move` (`RENAME`) stages the source's
-  image under the target's ref; `unchanged` (`EXPIRE`, `PERSIST`) and
-  `unindexed` (a store with no live index) reserve nothing. The record
+  image under the target's ref, first counting it, past T (n × b > T), for
+  a first build in the bracket, after the holders and the kept that wait,
+  on one meter at the namespace's B: a holder's stop ends the count, a
+  waiting kept one's is left out, the build's is its note (ADR-0227 D15's
+  move); `unchanged`
+  (`EXPIRE`, `PERSIST`) and `unindexed` (a store where no index holds,
+  builds or is kept) reserve nothing. The record
   write publishes its admit; a stage whose record was not written is
   dropped at the commit-half and its reservation returned. The
   commit-half takes the token, diffs each published stage, and each noted
@@ -199,7 +205,7 @@ Status column tracks arrival.
   `begin`; the `COPY` mini-brackets and the replay arm enter and exit
   around their own begin and commit. `FLUSH*` truncates whole trees;
   fabric `DEL`/`UNLINK` (`apply_counted`) is death-hook-covered.
-- **Coverage of a record death (ADR-0139 D4)** is decided once, from the
+- **Coverage of a record death (ADR-0227 D4)** is decided once, from the
   entry point and the full key:
   - the eviction entry points (`evict_record`, `reap_expired_at` →
     `free_record_uncovered`) are **never covered** — the hook runs; if
@@ -224,7 +230,7 @@ Status column tracks arrival.
   heap's ceiling there, `idx_scratch_refuse`; `idx_new_side_build_refuse`
   and `idx_admit_build_refuse` at a building index's share of a key's new
   side and of step 4's entry set, whose refusal stops that index alone and
-  the write goes on (ADR-0223 D10, D17)), each answered before any
+  the write goes on (ADR-0227 D10, D17)), each answered before any
   effect in its class (ADR-0172): `EntryFlood` and `ReserveIds` (a tree's
   node ids or heap chunks cannot hold the need) as `ERR index limit
   reached`, `ReserveMemory` as `OOM index reservation refused`, `NoBracket` as
@@ -238,7 +244,8 @@ Status column tracks arrival.
   `try_reserve`. A post-image over a cap, or a need the trees cannot
   reserve, is refused at its admit with nothing changed, so no live command
   degrades an index; replay never refuses, and a record that would be
-  refused applies and degrades every live index (D7). Commit-half failures
+  refused applies and every loaded tree of the store is discarded
+  (ADR-0227 D5, D7, D19). Commit-half failures
   — `AliasWalk::Over`, the planted `idx_apply_trip` — set the cell-local
   `degraded` serving veto on **every** participating index
   (`Keyspace::idx_degraded` — S09/S11 must consult it beside
@@ -246,11 +253,13 @@ Status column tracks arrival.
   the index. Rebuild clears the veto. A draw past its admit's reservation
   is counted (`idx_reserve_short`) and reads 0.
 - **Replay arm:** `Keyspace::idx_set_replay_maintenance(ns,
-  Option<MaintMode>)` — `None` at boot (the no-sidecar path rebuilds via
-  S05); S06's sidecar load arms `CatchUp`. Same code path as live,
+  Option<MaintMode>)` — `None` at boot (the no-sidecar path rebuilds by
+  its walk); a sidecar's load maintains the loaded trees alone, their
+  asserts unarmed (ADR-0227 D19). Same code path as live,
   assertion strictness only (`Strict` scoped to converged indexes via
   `idx_set_converged`).
-- **Counters (ADR-0139 D8; population: cell, fold: node):** per-index
+- **Counters (ADR-0227 D8; population: cell; `INFO stats` is the
+  answering cell's):** per-index
   `IdxCounters` (sparse/inexact/nan/toolong skips, inserts/removes/
   prunes, degraded trips, `alias_kept`, `alias_held_marks` — the held
   marking's work, ≤ the entries the removals evaluated) plus the
@@ -261,10 +270,11 @@ Status column tracks arrival.
   `stages_discarded`, `reserve_chunks`, `bracket_commits`,
   `reserve_refused`, and the
   maintenance meter's `meter_refused`, `meter_removal_degraded`,
-  `prune_counted`, `kept_struck` (ADR-0223 D8), via
+  `prune_counted`, `kept_struck`, and `prospect_refused`, every admit the
+  live lane refused (ADR-0227 D8), via
   `Keyspace::idx_counters[_total]`; `INFO stats` renders the fold as
   `idx_*`; `INF.IDX LIST` (S10) renders per-index detail.
-- **A run of deaths (ADR-0223 D15):** a death's hook returns its charges
+- **A run of deaths (ADR-0227 D15):** a death's hook returns its charges
   and the entries it offered (`DeathCharges`). `DeathRun` spends
   `limits::DEATH_RUN_CHARGES_MAX` (2²²) of charges: one run a command's OOM
   gate (`free_for_write`, `ns_free_for_write`), one a MAINTAIN tick
@@ -281,12 +291,13 @@ Status column tracks arrival.
 
 - **The tick:** `Keyspace::idx_backfill_tick(now, BackfillBudget)` —
   registry sync (job create / rebuild-reset / drop / park) then budgeted
-  walk slices, tick-granularity round-robin across jobs. A tick spends
+  slices of the one job a store has building, the others queued in its
+  turn (ADR-0227 D16). A tick spends
   `WALK_TICK_CHARGES_MAX` units: a document's charges, 20 + ⌈key bytes /
   16⌉ an entry offered to a tree, and a record reaped 20 with its hook's
-  charges and the entries it offered (ADR-0223 A1 rule 1). **Serving cells
+  charges and the entries it offered (ADR-0227 D20 rule 1). **Serving cells
   only**: the plane gates on recovery completion (replay maintains
-  nothing by default, ADR-0139 D7). The walk is `CellStore`-resident on
+  nothing by default, ADR-0227 D7). The walk is `CellStore`-resident on
   the reverse-binary home-group enumeration (the SCAN guarantee), reaps
   expired records on encounter, and inserts via the attach block's
   idempotent `backfill_insert_doc`.
@@ -305,12 +316,15 @@ Status column tracks arrival.
   makes it durable, by a readiness delta for each catalog-`ready` index
   whose hint differs (`idx_ready_unconfirmed`; the ADR-0216 D8
   `was_ready` hint for S06).
-- **Failure (D18):** eval overflow or tree-capacity exhaustion mid-walk
-  degrades the index and **parks** the build (`BackfillPhase::Parked`) —
+- **Failure (D18):** what stops the index mid-walk — its match cap, its
+  share of a document's meter or a cap's sum under the holders and the
+  kept, a live write's note, or its own shortage (ADR-0227 D17) —
+  **parks** the build (`BackfillPhase::Parked`) —
   no convergence, no publication; rebuild resets. Fault point
   `idx_backfill_trip`.
 - **Progress (D19):** `idx_backfill_progress()` (per-job rows) and
-  `idx_backfill_info()` (phase counts + cumulative totals); `INFO stats`
+  `idx_backfill_info()` (phase counts, `queued` among them, + cumulative
+  totals); `INFO stats`
   renders `idx_backfill_*`; per-index rendering rides S10's
   `INF.IDX LIST`. DST: `inf-sim --scenario m45-backfill`.
 

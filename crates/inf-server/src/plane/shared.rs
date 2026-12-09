@@ -10,7 +10,7 @@ use inf_store::{PathMutation, WriteClass};
 
 // ---- shared cell state (futures hold an Rc) -----------------------------------
 
-/// One armed maintenance bracket (ADR-0139 D3): the write-set keys plus
+/// One armed maintenance bracket (ADR-0227 D3): the write-set keys plus
 /// the optional path mutation the prune consumes. The `NsId` variant
 /// carries the resolved numbered-db namespace.
 #[cfg(feature = "doc")]
@@ -18,7 +18,7 @@ type ArmedDbBracket<'a> = (NsId, Vec<&'a [u8]>, Option<PathMutation>);
 #[cfg(feature = "doc")]
 type ArmedNsBracket<'a> = (Vec<&'a [u8]>, Option<PathMutation>);
 
-/// The cell's bracket guard, held for one bracket's span (ADR-0139 A1.1):
+/// The cell's bracket guard, held for one bracket's span (ADR-0227 D13):
 /// taken before `begin`, and its drop is the guard's exit on every path out
 /// of the span, so a token lost on some branch is found there, before the
 /// cell runs another command. Never held across a suspension: a span opens
@@ -128,8 +128,8 @@ fn zero_index_tax(tally: &Cell<u64>) {
 }
 
 /// A defect of the plane planted in a cell's next numbered-db index bracket:
-/// a test host's entries to the refusals only a defect reaches (ADR-0139
-/// A1.1, A1.4), so that a client's write meets them through the wire. The
+/// a test host's entries to the refusals only a defect reaches (ADR-0227
+/// D13, D14), so that a client's write meets them through the wire. The
 /// next write of an indexed database takes the plant, whichever entry runs it.
 #[cfg(all(feature = "doc", feature = "test-support"))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -277,8 +277,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         cx.close_requested.get()
     }
 
-    /// Runs one numbered-db command inside its index bracket (ADR-0139
-    /// A1.1 row 3): the inline lane, the parse stage and the owned funnel
+    /// Runs one numbered-db command inside its index bracket (ADR-0227
+    /// D3 row 3): the inline lane, the parse stage and the owned funnel
     /// each call this, so no write entry of a numbered database reaches an
     /// indexed store unbracketed. A write to a database with no index pays
     /// the guard's three tests (`indexed_write`) and, after its body, the
@@ -425,7 +425,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     }
 
     /// Takes the cell's guard and begins the bracket on `ns` over `keys`
-    /// (ADR-0139 A1.1): its span and its token, or the refusal's class. A
+    /// (ADR-0227 D13): its span and its token, or the refusal's class. A
     /// refused begin has left the guard as it found it.
     #[cfg(feature = "doc")]
     pub(super) fn begin_bracket(
@@ -464,7 +464,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// that writes no key, and for a keyspace-level command
     /// (`keyspace_level`), which `execute` runs over the whole keyspace:
     /// `COPY` mini-brackets the store its destination lives in, which may be
-    /// another database's, and `FLUSH*` truncates whole trees (ADR-0139 D3).
+    /// another database's, and `FLUSH*` truncates whole trees (ADR-0227 D3).
     #[cfg(feature = "doc")]
     fn db_bracket<'a>(
         &self,
@@ -484,7 +484,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     }
 
     /// The path a JSON write gives the static path-overlap prune, and its
-    /// class (ADR-0223 D6): the verb's class is a column of this one table,
+    /// class (ADR-0227 D6): the verb's class is a column of this one table,
     /// so no begin site decides one. `JSON.DEL` and `JSON.FORGET` remove
     /// what their path names, moving an array's later elements down one;
     /// every other write changes what it names in place. An array verb that
@@ -912,7 +912,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             }
         }
         // Maintenance bracket, fabric named-ns row (ADR-0072 D3 /
-        // ADR-0139 D3 row 1): pre-half after admission, before execute;
+        // ADR-0227 D3 row 1): pre-half after admission, before execute;
         // commit-half after effect staging, before the reply queues. A
         // keyspace-level command brackets itself, as `db_bracket` says.
         #[cfg(feature = "doc")]

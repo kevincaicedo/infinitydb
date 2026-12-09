@@ -375,7 +375,7 @@ pub enum CopyResult {
 #[derive(Copy, Clone, Default, Debug)]
 pub struct ExpiryStats {
     /// Nodes the wheel fired this slice — the unit of `max_fires`. A fire
-    /// is one group walk (ADR-0139 D9's bounds) and at most
+    /// is one group walk (ADR-0227 D9's bounds) and at most
     /// `IDX_ALIAS_GROUP_MAX` reaps, whatever its answer (ADR-0008 A1 rule
     /// 5). [`fires_charged`](Self::fires_charged) is what a slice spends.
     pub fired: u64,
@@ -522,7 +522,7 @@ pub struct StoreStats {
     pub wheel_refiled: u64,
     /// Sweep passes an index rebuild voided (ADR-0008 A1 rule 6).
     pub sweep_passes_voided: u64,
-    /// Alias enumerations the schedule could not finish (ADR-0139 D9
+    /// Alias enumerations the schedule could not finish (ADR-0227 D9
     /// `Over`): the node was released and the sweep owed.
     pub expiry_alias_over: u64,
     /// Tombstone wheel nodes currently linked (a gauge, like `ttl_live`).
@@ -573,7 +573,7 @@ pub struct MemoryReport {
     pub doc_slack_bytes: u64,
     /// Retained parser/ingest/freeze/effect scratch owned by this report's
     /// store or cell, plus the index-maintenance bracket scratch (bounded
-    /// in retention — ADR-0139 D10). `CellStore::report` contributes
+    /// in retention — ADR-0227 D10). `CellStore::report` contributes
     /// store-local scratch; the command plane adds its one-per-cell
     /// buffers.
     pub doc_scratch_bytes: u64,
@@ -617,7 +617,7 @@ pub struct CellStore {
     pub(crate) evict: EvictState,
     /// Document arena + domain counters (ADR-0037; no-op without `doc`).
     pub(crate) docs: DocStore,
-    /// Index attach block (M4.5-S04, ADR-0139 D1): this namespace's live
+    /// Index attach block (M4.5-S04, ADR-0227 D1): this namespace's live
     /// indexes and their trees, synced from the registry at DDL
     /// transitions. A zero-index store pays one cached branch; slim
     /// builds get the folded-away stub.
@@ -725,7 +725,7 @@ impl CellStore {
             doc_intern_bytes: docs.domain.intern_bytes,
             doc_slack_bytes: docs.domain.slack_bytes,
             // The index-maintenance bracket scratch rides the same
-            // retained-scratch domain (ADR-0139 D10: bounded, attributed).
+            // retained-scratch domain (ADR-0227 D10: bounded, attributed).
             doc_scratch_bytes: docs.scratch_bytes + self.idx.scratch_bytes(),
             doc_path_cache_bytes: 0,
             idx_tree_bytes: idx.idx_tree_bytes,
@@ -735,7 +735,7 @@ impl CellStore {
         }
     }
 
-    /// L5 fold of this store's attached index trees (M4.5-S04, ADR-0139
+    /// L5 fold of this store's attached index trees (M4.5-S04, ADR-0227
     /// D1 — the S03 `idx_*` domains, source moved with tree custody).
     pub fn idx_memory(&self) -> crate::index_registry::IndexMemory {
         self.idx.memory()
@@ -1376,9 +1376,12 @@ impl CellStore {
     /// bypass in the store.
     pub fn rename(&mut self, source: &[u8], target: &[u8], now: Nanos) -> Result<bool, OpError> {
         // The plant: the admit placed before the resolves, so a rename that
-        // returns before its write has made one (ADR-0223 D5's placement).
+        // returns before its write has made one (ADR-0227 D5's placement).
         #[cfg(all(feature = "doc", inf_canary_admit_before_resolve))]
-        let early = self.idx_admit_move(source, target);
+        let early = {
+            let peeked = self.idx_peek_record(source);
+            self.idx_admit_move(source, target, peeked)
+        };
         if source == target {
             return Ok(self.exists(source, now));
         }
@@ -1406,16 +1409,19 @@ impl CellStore {
         let kind = match kind {
             RecordKind::String { raw } => WriteKind::String { raw },
             RecordKind::StringExtent => WriteKind::StringExtent,
-            // After every resolve and early return, before the write (ADR-0223
-            // D5): the target's image is the source's, under the target's ref.
-            // The zero-index store's admit is a constant: no `Result` on its path.
+            // After every resolve and early return, before the write (ADR-0227
+            // D5): the target's image is the source's, under the target's ref,
+            // and the source's record, resolved here, is what a first build's
+            // count reads (ADR-0227 D15's move). The zero-index store's admit is
+            // a constant: no `Result` on its path.
             #[cfg(all(feature = "doc", not(inf_canary_admit_before_resolve)))]
             RecordKind::JsonDoc if !self.idx.is_active() => {
                 WriteKind::JsonDoc(self.idx.unindexed())
             }
             #[cfg(all(feature = "doc", not(inf_canary_admit_before_resolve)))]
             RecordKind::JsonDoc => WriteKind::JsonDoc(
-                self.idx_admit_move(source, target).map_err(OpError::IndexMaintenance)?,
+                self.idx_admit_move(source, target, Some((source_addr, source_len)))
+                    .map_err(OpError::IndexMaintenance)?,
             ),
             #[cfg(all(feature = "doc", inf_canary_admit_before_resolve))]
             RecordKind::JsonDoc => WriteKind::JsonDoc(early.map_err(OpError::IndexMaintenance)?),
@@ -1448,7 +1454,7 @@ impl CellStore {
         let Some((source_addr, source_len)) = self.resolve(source, now) else {
             return Ok(CopyResult::SourceMissing);
         };
-        // COPY is excluded from the plane brackets (ADR-0139 D3): the
+        // COPY is excluded from the plane brackets (ADR-0227 D3): the
         // destination may live in another database, so the mini-bracket
         // runs here, where the owning store is unambiguous. The peek
         // mutates nothing — `source_addr` stays valid across it.
@@ -1656,7 +1662,7 @@ impl CellStore {
         let kind = match view.kind() {
             RecordKind::String { raw } => WriteKind::String { raw },
             RecordKind::StringExtent => WriteKind::StringExtent,
-            // The document's bytes are carried: no entry changes (ADR-0223 D5).
+            // The document's bytes are carried: no entry changes (ADR-0227 D5).
             #[cfg(feature = "doc")]
             RecordKind::JsonDoc => {
                 // The plant: the carried document measured at the namespace's B.

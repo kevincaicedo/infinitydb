@@ -1,4 +1,4 @@
-//! Index maintenance's work and its prune's premise (ADR-0223 D6, D15, D17).
+//! Index maintenance's work and its prune's premise (ADR-0227 D6, D15, D17).
 //!
 //! A written key's post-image is measured at its admit under every converged
 //! index of its store on one meter of B entries, a pruned one walked for its
@@ -349,7 +349,7 @@ fn disjoint_appends_past_the_entry_cap_together_are_refused() {
 /// A key whose states the indexes measured together is deleted, never
 /// refused and degrading nothing, in the meter's form (B and the removal
 /// start at 1,024) and the caps' (an entry cap of 1,024): its holders' removal
-/// meter and caps hold what their insert halves held (ADR-0223 D15). Two ways
+/// meter and caps hold what their insert halves held (ADR-0227 D15). Two ways
 /// a state would pass them unmeasured: disjoint updates of two arrays, the
 /// first's index pruned from the second's and counted; and a later index's
 /// walk beside a converged one. The `DEL` comes first, the rows after.
@@ -492,7 +492,7 @@ fn mset_keys(ks: &mut Keyspace, keys: &[&[u8]]) -> Result<(), IdxMaintRefusal> {
 /// `MSET` of strings.
 type Removal = fn(&mut Keyspace, &[&[u8]]) -> Result<(), IdxMaintRefusal>;
 
-/// Step 1's two passes (ADR-0223 D15, D17): every key's holders first, then
+/// Step 1's two passes (ADR-0227 D15, D17): every key's holders first, then
 /// the building index on what each key's meter left. Each key holds `h` `0`s
 /// for the holder and `x` `1`s for the build, admitted under the shipped
 /// caps; the entry cap is lowered to `cap` for the `remove`. The holders hold
@@ -607,7 +607,7 @@ fn a_noted_build_parks_only_where_a_key_changed() {
     }
 }
 
-/// A bracket lost after its admit noted the build closes it too (ADR-0223
+/// A bracket lost after its admit noted the build closes it too (ADR-0227
 /// D13's lost set): its entries for the key may be stale.
 #[test]
 fn a_lost_bracket_closes_the_index_its_admit_noted() {
@@ -702,7 +702,7 @@ fn gate_in_noted_bracket(ks: &mut Keyspace, dying: &[u8], body: impl FnOnce(&mut
 }
 
 /// The gate's hook measures and removes a dying document's entries under a
-/// noted build too (ADR-0223 D17): the command then ends `-OOM`, nothing
+/// noted build too (ADR-0227 D17): the command then ends `-OOM`, nothing
 /// changed, the note is dropped and the build converges without them. Where
 /// the hook's alias walk is `Over`, the noted build stops with the holder,
 /// and a commit that stops it again keeps the first cause and one trip.
@@ -734,7 +734,7 @@ fn the_gate_s_hook_reaches_a_noted_build() {
 
 /// `JSON.SET KEY $.x` over an expired document the body reaps, `$.y`'s
 /// index pruned: the void prune's hook removes the pruned index's entries
-/// alone, and the diff the other's, each found once (ADR-0223 D4).
+/// alone, and the diff the other's, each found once (ADR-0227 D4).
 #[test]
 fn a_void_prune_hooks_the_pruned_index_alone() {
     let mut ks = keyspace(&["$.x".to_string(), "$.y".to_string()]);
@@ -753,7 +753,7 @@ fn a_void_prune_hooks_the_pruned_index_alone() {
 /// its alias `b` each charge about 602, so one fits and the two together
 /// do not. Each member's evaluation is its own removal half: deleting `a`,
 /// in a bracket or at the gate, marks `b`'s entries held and degrades
-/// nothing (ADR-0223 D9, D15).
+/// nothing (ADR-0227 D9, D15).
 #[test]
 fn an_alias_member_measures_on_its_own_meter() {
     let doc = format!(r#"{{"h":{}}}"#, array(600, "0"));
@@ -782,7 +782,7 @@ fn an_alias_member_measures_on_its_own_meter() {
 
 /// A removal start lowered below a stored document's charge, the one row
 /// where a holder's removal can stop: a rewrite's step 1 sweeps, the
-/// bracket opens and the write applies, counted (ADR-0223 D15, D12).
+/// bracket opens and the write applies, counted (ADR-0227 D15, D12).
 #[test]
 fn a_spent_removal_meter_sweeps_and_the_write_applies() {
     let mut ks = keyspace(&["$.h[*]".to_string()]);
@@ -805,7 +805,7 @@ fn a_spent_removal_meter_sweeps_and_the_write_applies() {
 /// The same pre-image past a match cap lowered under it (a test-support
 /// setter; a shipped store has none): the holder's step 1 meets the cap, not
 /// its meter, and the rewrite is refused `EntryFlood`, nothing changed
-/// (ADR-0223 D14, D15). Only the meter's spend sweeps.
+/// (ADR-0227 D14, D15). Only the meter's spend sweeps.
 #[test]
 fn a_pre_image_past_a_lowered_match_cap_is_refused() {
     let mut ks = keyspace(&["$.h[*]".to_string()]);
@@ -850,7 +850,7 @@ fn later_index(stored: &str, walking: bool, limits: MaintLimits) -> Keyspace {
     ks
 }
 
-/// A later index's stop is its own (ADR-0223 D15, D17): the holder is
+/// A later index's stop is its own (ADR-0227 D15, D17): the holder is
 /// measured first, keeps the key and degrades for nothing; the building
 /// index parks, a queued one is not measured. The legs: a state the two
 /// cannot hold together written over one they can, a same-state rewrite of
@@ -892,7 +892,7 @@ fn a_later_index_is_measured_last_and_stops_alone() {
 /// the command's `SET` writes the same value after: the hook takes the dead
 /// document's entries from both trees, and the forget marks both of the key's
 /// runs, so the build's tree takes the key's entries anew and its walk ends
-/// equal to a fresh tree (ADR-0223 D4).
+/// equal to a fresh tree (ADR-0227 D4).
 #[test]
 fn the_gate_s_eviction_of_a_written_key_forgets_both_runs() {
     let json = r#"{"h":[0],"x":[1]}"#;
@@ -948,7 +948,7 @@ fn two_past_the_build() -> Keyspace {
 /// a `RENAMENX` answering 0, a gate's `-OOM` and a refused admit: their
 /// commit halves evaluate the noted index nowhere, so the build goes on and
 /// converges. A `RENAME` of the same keys publishes, and the build parks
-/// (ADR-0223 D17).
+/// (ADR-0227 D17).
 #[test]
 fn a_command_that_changes_nothing_leaves_its_noted_build() {
     let pressure = |limit_bytes| PressureConfig {
@@ -1008,7 +1008,7 @@ fn a_command_that_changes_nothing_leaves_its_noted_build() {
 /// `EXPIRE` and `PERSIST` of a document the building index cannot hold beside
 /// the holder change no document: noted at step 1, the build goes on, and
 /// walked to its end equals a fresh tree; the `DEL` after parks it. A key the
-/// holder took before B was lowered takes both (ADR-0223 D15, D17).
+/// holder took before B was lowered takes both (ADR-0227 D15, D17).
 #[test]
 fn expire_and_persist_leave_every_index() {
     let deadline = Some(InternalDeadline::At(LATER));
@@ -1051,7 +1051,7 @@ fn expire_and_persist_leave_every_index() {
     assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.h[*]"), "the holder keeps the key");
 }
 
-/// The building index's shortage is its own stop (ADR-0223 D5, D17): its tree
+/// The building index's shortage is its own stop (ADR-0227 D5, D17): its tree
 /// refused at a `SET`'s admit, or its scratch at a `DEL`'s step 1, the write
 /// is admitted and the build parks for it. In each the fault can reach no
 /// other index: the holder's tree gains nothing, and holds nothing of the key.
@@ -1088,7 +1088,7 @@ fn a_building_index_s_shortage_refuses_no_write() {
 }
 
 /// The building index's share of the commit half's scratch, reserved at step 1
-/// apart from the holders' (ADR-0223 D10, D17): refused, its stop is noted. A
+/// apart from the holders' (ADR-0227 D10, D17): refused, its stop is noted. A
 /// `SET` and a `DEL` of a key it holds entries of are admitted and park the
 /// build for its shortage; an `EXPIRE` changes no document, and the build goes
 /// on to a fresh tree. In each the holder's tree is exact and nothing degrades.
@@ -1145,7 +1145,7 @@ fn a_building_index_s_refused_new_side_is_noted() {
 }
 
 /// A share the bracket's retained entry set already covers allocates nothing,
-/// so nothing refuses it (ADR-0223 D10): armed, the point never fires, and a
+/// so nothing refuses it (ADR-0227 D10): armed, the point never fires, and a
 /// `DEL` of a key the build holds an entry of leaves the build going.
 #[test]
 fn a_building_index_s_owned_new_side_is_never_refused() {
@@ -1265,7 +1265,7 @@ fn incremented_at(ks: &mut Keyspace, at: &str) -> Result<bool, OpError> {
     answer.expect("the patch's pre-half admits it")
 }
 
-/// W17: the in-place bound holds the build's rows apart (ADR-0223 D10, D17).
+/// W17: the in-place bound holds the build's rows apart (ADR-0227 D10, D17).
 /// The holder's rows and its gain fit the entry cap; the build's on top pass
 /// it, so the build is noted and the patch stays in place: one admit, never
 /// the general lane's, where the lowered B refuses the holder.
@@ -1325,7 +1325,7 @@ fn capped_beside_holder(entries_max: usize) -> Keyspace {
     ks
 }
 
-/// W20 (ADR-0223 D10, D15): two documents in one bracket, the build's rows of
+/// W20 (ADR-0227 D10, D15): two documents in one bracket, the build's rows of
 /// the first at the cap less the holder's one. The second key's holder is
 /// measured on the holders' sum alone, so it is not refused; the build, on
 /// both sums, stops there, and its note kills the first key's staged rows.
@@ -1356,7 +1356,7 @@ fn two_shares_stay_inside_the_cap() {
     assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.h[*]"), "the holder holds the key");
 }
 
-/// I23 (ADR-0223 D10, D15): three keys whose build rows fit the cap with the
+/// I23 (ADR-0227 D10, D15): three keys whose build rows fit the cap with the
 /// holders': each admit's build sum stands on every earlier key's rows, so
 /// all three are admitted and the build walks on. The left-out assert
 /// recounts that sum from `new` at each admit's close.
@@ -1372,7 +1372,7 @@ fn three_keys_stage_the_build_on_one_running_sum() {
     assert!(degraded(&ks, 1).is_empty(), "the holder degraded");
 }
 
-/// R40 (ADR-0223 D17; I7, I20): a key the build holds rewritten past its B
+/// R40 (ADR-0227 D17; I7, I20): a key the build holds rewritten past its B
 /// alone, beside a first key it staged rows for: the note at step 4 cuts the
 /// build's `old` rows, its runs and its staged rows of both keys.
 #[test]
@@ -1388,7 +1388,7 @@ fn a_step4_note_cuts_every_key() {
     assert_eq!(key_entries(&ks, 1), rebuilt(&mut ks, "$.h[*]"), "the holder holds the key");
 }
 
-/// R39 (ADR-0223 D10, D17): the build's share of the scratch refused at step
+/// R39 (ADR-0227 D10, D17): the build's share of the scratch refused at step
 /// 4, in `prospect` and in place: each write admitted, the build parked for
 /// its shortage, the holder whole. Armed past the capacity the bracket owns,
 /// the point fires in each. A lone move's build rows are the capacity step 1
@@ -1430,7 +1430,7 @@ fn a_refused_build_share_is_noted_at_every_admit() {
 
 /// Index 2 on `$.x[*]` installed first, so at ordinal 0, walking, never kept;
 /// index 1 on `$.h[*]` at ordinal 1, converged: the lower id walks first
-/// (ADR-0223 D16), so the builder's ordinal is below the holder's.
+/// (ADR-0227 D16), so the builder's ordinal is below the holder's.
 fn building_below_holder() -> Keyspace {
     let mut ks = Keyspace::new(StoreConfig::default());
     for key in [&b"d0"[..], b"d1", b"d2"] {
@@ -1449,7 +1449,7 @@ fn building_below_holder() -> Keyspace {
     ks
 }
 
-/// W23 (ADR-0223 D17; I22): one key written under a builder whose ordinal is
+/// W23 (ADR-0227 D17; I22): one key written under a builder whose ordinal is
 /// below the holder's, the builder's tree refused at the admit's trees. The
 /// key's stage is sorted by ordinal there, so the builder's rows come first;
 /// the note kills them by ordinal, and the holder's rows after them live: the
@@ -1473,7 +1473,7 @@ fn a_note_spares_a_holder_of_a_higher_ordinal() {
     assert!(!key_entries(&ks, 1).is_empty(), "{red}: the holder holds nothing of the key");
 }
 
-/// W19 (ADR-0223 D17; I7): `RENAME a KEY` where the build cannot hold `a`'s
+/// W19 (ADR-0227 D17; I7): `RENAME a KEY` where the build cannot hold `a`'s
 /// pre-image, past the lowered entry cap with the holder's row: step 1 notes
 /// it and cuts its run of `a`, so the move stages the holder's rows alone and
 /// reads no range past `old`. The build parks, as a key changed; the holder
@@ -1509,7 +1509,7 @@ fn hook_over_beside_a_move(kept: bool) -> Keyspace {
     ks
 }
 
-/// W21 (ADR-0223 D9, D17): a `RENAME s t` whose gate evicts a third key and
+/// W21 (ADR-0227 D9, D17): a `RENAME s t` whose gate evicts a third key and
 /// whose hook is `Over` parks the bracket's builder, which leaves the bracket
 /// in the same call: its rows of `s` are cut, so the move stages none and
 /// asks its tree for nothing, and the tree's refusal, armed, never fires. The
@@ -1540,7 +1540,7 @@ fn a_hook_parked_build_leaves_the_bracket() {
 
 /// Index 1 on `$.h[*]` and index 2 on `$.x[*]` converged, then index 2
 /// rebuilt (ADR-0216 D5) and one document into its walk of two: a kept
-/// builder beside a holder (ADR-0223 D18).
+/// builder beside a holder (ADR-0227 D18).
 fn kept_building_beside_holder() -> Keyspace {
     let mut ks = keyspace(&["$.h[*]".to_string(), "$.x[*]".to_string()]);
     for key in [&b"d0"[..], b"d1"] {
@@ -1553,7 +1553,7 @@ fn kept_building_beside_holder() -> Keyspace {
     ks
 }
 
-/// The kept builder's stop at `prospect` refuses the write (ADR-0223 D18):
+/// The kept builder's stop at `prospect` refuses the write (ADR-0227 D18):
 /// a state it cannot hold under a lowered B. A never-kept one is noted.
 fn assert_builder_kept(ks: &mut Keyspace) {
     let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
@@ -1565,7 +1565,7 @@ fn assert_builder_kept(ks: &mut Keyspace) {
     ks.db_mut(0).maint_limits_for_test(MaintLimits::SHIPPED);
 }
 
-/// W24 (ADR-0223 D15, D18; I21): a `RENAME s KEY` under a kept builder stages
+/// W24 (ADR-0227 D15, D18; I21): a `RENAME s KEY` under a kept builder stages
 /// its rows of `s` with the holders', so the commit moves its entries to the
 /// target at once; its walk then ends with a tree equal to a rebuild's.
 #[test]
@@ -1582,7 +1582,7 @@ fn a_kept_builder_is_staged_with_the_holders() {
     assert_eq!(key_entries(&ks, 2), rebuilt(&mut ks, "$.x[*]"), "{red}: at the walk's end");
 }
 
-/// W24 (ADR-0223 D17, D18; I21): `DEL a KEY` where the kept builder cannot
+/// W24 (ADR-0227 D17, D18; I21): `DEL a KEY` where the kept builder cannot
 /// hold `KEY`'s stored state, its own key's stop under a lowered removal
 /// start: noted at step 1, its rows and runs of both keys cut, the `DEL`
 /// admitted and the build parked by its own measure.
@@ -1602,7 +1602,7 @@ fn a_kept_builders_note_cuts_its_runs() {
     assert!(key_entries(&ks, 1).is_empty(), "the holder keeps the deleted key");
 }
 
-/// W24 (ADR-0223 D9, D17; I21, I24): the gate's hook `Over` parks a kept
+/// W24 (ADR-0227 D9, D17; I21, I24): the gate's hook `Over` parks a kept
 /// builder inside a `RENAME`'s bracket: its rows are cut in the same call,
 /// so the move stages none of them, and the `RENAME` is admitted.
 #[test]
@@ -1620,7 +1620,7 @@ fn a_hook_parked_kept_builder_leaves_the_bracket() {
     assert_eq!(phase(&ks, 2), over, "the hook's park");
 }
 
-/// I24 (ADR-0223 D12, D13, D18): a kept builder an `Over` parked keeps its
+/// I24 (ADR-0227 D12, D13, D18): a kept builder an `Over` parked keeps its
 /// participating bit and is never noted, so a bracket lost after the hook
 /// closes it: the loss stops it again, `Over` standing, and owes its rebuild.
 #[test]
@@ -1639,7 +1639,7 @@ fn an_over_parked_kept_builder_is_lost_with_its_bracket() {
     assert_eq!(lost, 1, "the kept builder left the lost set: its `lost_rebuild` unset");
 }
 
-/// I24 (ADR-0223 D17, D18): the gate's hook parks a kept builder for its
+/// I24 (ADR-0227 D17, D18): the gate's hook parks a kept builder for its
 /// death scratch's shortage. A shortage leaves *kept*, so the builder keeps
 /// its participating bit, unnoted, and the bracket's own write of a state it
 /// cannot hold, under a lowered B, is refused (`KeptCounted`).
@@ -1674,7 +1674,7 @@ fn a_hook_shortage_keeps_the_kept_builder_counted() {
     assert_builder_kept(&mut ks);
 }
 
-/// ADR-0223 D12, D17, D18: the gate's hook sweeps a kept builder, the holder
+/// ADR-0227 D12, D17, D18: the gate's hook sweeps a kept builder, the holder
 /// before it having spent the hook's meter under a lowered removal start. The
 /// sweep is no measure of the builder's own, so it keeps *kept* and its
 /// participating bit, unnoted, and the bracket's own write of a state it
@@ -1707,7 +1707,7 @@ fn a_hook_sweep_keeps_the_kept_builder_counted() {
     assert_builder_kept(&mut ks);
 }
 
-/// ADR-0223 D18: the gate's hook vetoes a holder for its death scratch's
+/// ADR-0227 D18: the gate's hook vetoes a holder for its death scratch's
 /// shortage, no measure of its own, so the holder stays kept: a later write
 /// of a state it cannot hold, under a lowered B, is refused (`KeptCounted`).
 #[test]
@@ -1735,15 +1735,14 @@ fn a_hook_shortage_leaves_a_holder_kept() {
     assert_eq!(set_all(&mut ks, &[(b"k9", past)]), flood, "{red}");
 }
 
-/// W22 (ADR-0223 D15, D18), a move under a build: a served index rebuilt
+/// W22 (ADR-0227 D15, D18), a move under a build: a served index rebuilt
 /// waits kept and queued behind a walking build, and a document the two
 /// cannot hold together under a lowered B is renamed to a key the walk has
-/// passed. The move measures nothing, so the build takes the document's
-/// entries by the diff and converges, and the served index's own walk then
-/// parks at it. ADR-0223's successor counts the moved state for the build at
-/// the move: the build parks, and the served index converges.
+/// passed. The move counts the moved state for the build, the kept one
+/// first: the build's stop is its note, so it parks at the `RENAME`'s commit,
+/// and the served index converges. Uncounted, the build would take the
+/// document by the diff and converge, and the served index's walk park at it.
 #[test]
-#[ignore = "O1: ADR-0223's successor"]
 fn a_move_under_a_build_keeps_the_served_index() {
     let mut ks = keyspace(&["$.h[*]".to_string()]);
     for key in [&b"d0"[..], b"d1"] {
@@ -1769,14 +1768,340 @@ fn a_move_under_a_build_keeps_the_served_index() {
     ks.idx_registry_mut().set_catalog_state(IndexId(1), IndexState::Ready).expect("edge");
     ks.idx_rebuild(IndexId(1), 3).expect("a ready index rebuilds");
     assert_eq!(phase(&ks, 1), AttachState::Queued, "VACUOUS: the served index waits");
-    let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
-    ks.db_mut(0).maint_limits_for_test(lowered);
-    let answer = bracketed_keys(&mut ks, &[b"s", passed], |store| store.rename(b"s", passed, NOW));
-    assert_eq!(answer, Ok(Ok(true)), "the move refused");
+    ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
+    let moved = renamed(&mut ks, (b"s", passed), NOW);
+    assert_eq!(moved.answer, Ok(Ok(true)), "the move refused");
     settle(&mut ks, &[1, 2], 64);
     let red = "a `RENAME` parked a served index";
     assert_eq!(phase(&ks, 1), AttachState::Converged, "{red}");
     assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{red}: the build converged");
+    assert_eq!(moved.counted, 2, "the move's count: the kept index and the build");
+}
+
+/// B in the move rows, lowered under a document a served index holds.
+const MOVE_B: u64 = 1_024;
+
+/// The shipped limits with B lowered to `b`: T is ⌊b / 2⌋ (ADR-0227 D15).
+fn at_b(b: u64) -> MaintLimits {
+    MaintLimits { insert_entries_max: b, ..MaintLimits::SHIPPED }
+}
+
+/// What `$.<k>[*]` charges a document whose `rank`th key (from 1, in the
+/// canonical order) is `k`, an array of `elements`: the key search passes
+/// `rank` entries, `[*]` one an element (ADR-0217 D6).
+fn searched(rank: u64, elements: u64) -> u64 {
+    rank + elements
+}
+
+/// A document of `count` zeros under each of `keys`, in order.
+fn zeros(keys: &[(&str, usize)]) -> String {
+    let fields: Vec<String> =
+        keys.iter().map(|(key, count)| format!(r#""{key}":{}"#, array(*count, "0"))).collect();
+    format!("{{{}}}", fields.join(","))
+}
+
+/// Every path the move rows index, one `0` each: `d0` and `d1` give a build
+/// a row to pass and hold under every B.
+const PASSED_DOC: &str = r#"{"a":[0],"b":[0],"c":[0],"d":[0],"e":[0],"x":[0],"y":[0]}"#;
+
+/// The build `id` ticked a group at a time until it holds `d0` or `d1`,
+/// walking still: the key behind its walk.
+fn walked_past(ks: &mut Keyspace, id: u32) -> &'static [u8] {
+    let hasher = KeyHasher::default();
+    let held = |ks: &Keyspace, key: &[u8]| {
+        let at = PkRef::from_key_hash(hasher.hash(key)).to_raw();
+        entries(ks, id).iter().any(|(_, entry)| *entry == at)
+    };
+    for _ in 0..64 {
+        ks.idx_backfill_tick(NOW, SLICE);
+        if let Some(key) = [&b"d0"[..], b"d1"].into_iter().find(|key| held(ks, key)) {
+            let walks = matches!(phase(ks, id), AttachState::Building(_));
+            assert!(walks, "VACUOUS: index {id}'s walk ended before the move");
+            return key;
+        }
+    }
+    panic!("VACUOUS: index {id}'s walk passed neither `d0` nor `d1`");
+}
+
+/// Indexes 1 to n − 1 on `paths` but the last converged over an empty store;
+/// `d0`, `d1` and `s` (`moved`) put; index n on the last path declared, a
+/// first build, and walked past `d0` or `d1`; then each of `waits` served
+/// and rebuilt, queued and kept (ADR-0227 D18). The key the walk passed.
+fn behind_a_build(paths: &[&str], moved: &str, waits: &[u32]) -> (Keyspace, &'static [u8]) {
+    let (served, build) = paths.split_at(paths.len() - 1);
+    let mut ks = keyspace(&served.iter().map(|path| path.to_string()).collect::<Vec<_>>());
+    put(&mut ks, b"d0", PASSED_DOC);
+    put(&mut ks, b"d1", PASSED_DOC);
+    put(&mut ks, b"s", moved);
+    let id = u32::try_from(paths.len()).expect("few indexes");
+    declare(&mut ks, id, build[0]);
+    let passed = walked_past(&mut ks, id);
+    for &id in waits {
+        ks.idx_registry_mut().set_catalog_state(IndexId(id), IndexState::Ready).expect("edge");
+        ks.idx_rebuild(IndexId(id), 100 + u64::from(id)).expect("a ready index rebuilds");
+        assert_eq!(phase(&ks, id), AttachState::Queued, "VACUOUS: index {id} waits");
+    }
+    (ks, passed)
+}
+
+/// What one `RENAME` took: its answer, the indexes its count walked
+/// (`idx_prune_counted`) and the admits it made.
+struct Moved {
+    answer: Result<Result<bool, OpError>, IdxMaintRefusal>,
+    counted: u64,
+    admits: u64,
+}
+
+/// `RENAME source target` at `now` in a bracket over both keys.
+fn renamed(ks: &mut Keyspace, (source, target): (&[u8], &[u8]), now: Nanos) -> Moved {
+    let before = ks.idx_counters_total();
+    let answer = bracketed_keys(ks, &[source, target], |store| store.rename(source, target, now));
+    let after = ks.idx_counters_total();
+    let counted = after.prune_counted - before.prune_counted;
+    Moved { answer, counted, admits: after.admit_calls - before.admit_calls }
+}
+
+/// W27, W35, W36 (ADR-0227 D15, the move's rule 5 and T): no count where n × b
+/// is at most T, where the bracket's builder is kept, where the gate's hook
+/// parked it, or where the `RENAME` reaches no admit. Past T in the second
+/// and third legs, so only the builder's test leaves them uncounted.
+#[test]
+fn a_move_under_t_or_a_kept_build_counts_nothing() {
+    let red = "a move counted under T";
+    // Four holders and a build over 1 KiB: n × b = 5 KiB, under T at 64 KiB.
+    let doc = zeros(&[("a", 200), ("b", 200), ("c", 200), ("d", 200), ("e", 200)]);
+    let b = parse(&doc).len();
+    assert!((1_000..1_100).contains(&b), "VACUOUS: a 1 KiB document: {b} B");
+    let (mut ks, passed) =
+        behind_a_build(&["$.a[*]", "$.b[*]", "$.c[*]", "$.d[*]", "$.e[*]"], &doc, &[]);
+    let moved = renamed(&mut ks, (b"s", passed), NOW);
+    assert_eq!((moved.answer, moved.admits), (Ok(Ok(true)), 1), "VACUOUS: the move admitted");
+    assert_eq!(moved.counted, 0, "{red}");
+    // A kept builder takes no count (rule 5): past T at B lowered.
+    let mut ks = kept_building_beside_holder();
+    let doc = zeros(&[("h", 300), ("x", 300)]);
+    put(&mut ks, b"s", &doc);
+    ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
+    assert!(2 * parse(&doc).len() as u64 > MOVE_B / 2, "VACUOUS: n × b past T");
+    let moved = renamed(&mut ks, (b"s", KEY), NOW);
+    assert_eq!((moved.answer, moved.admits), (Ok(Ok(true)), 1), "VACUOUS: the move admitted");
+    assert_eq!(moved.counted, 0, "{red}: over a kept builder");
+    // W35: the gate's hook parked the builder before the admit.
+    let mut ks = hook_over_beside_a_move(false);
+    let doc = format!(r#"{{"x":{}}}"#, array(400, "1"));
+    put(&mut ks, b"s", &doc);
+    ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
+    assert!(2 * parse(&doc).len() as u64 > MOVE_B / 2, "VACUOUS: n × b past T");
+    let before = ks.idx_counters_total();
+    ks.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks.idx_bracket_begin(NS, &[b"s", b"t"], None).expect("admitted");
+    gate_evicts_volatile(&mut ks);
+    let answer = ks.db_mut(0).rename(b"s", b"t", NOW);
+    ks.idx_bracket_commit(NS, bracket);
+    ks.idx_bracket_exit(NS);
+    let after = ks.idx_counters_total();
+    assert_eq!(after.alias_walk_over, 1, "VACUOUS: the hook's walk is Over");
+    let admits = after.admit_calls - before.admit_calls;
+    assert_eq!((answer, admits), (Ok(true), 1), "VACUOUS: the move admitted");
+    assert_eq!(after.prune_counted, before.prune_counted, "{red}: the hook parked the build");
+    // W36: `RENAME a a`, an expired source and a string source reach no admit.
+    let mut ks = building_beside_holder();
+    put(&mut ks, b"s", r#"{"h":[0],"x":[1]}"#);
+    put(&mut ks, b"e", r#"{"h":[0],"x":[1]}"#);
+    expire_soon(&mut ks, b"e");
+    put_string(&mut ks, b"str");
+    let legs: [(&[u8], &[u8], Nanos, bool); 3] =
+        [(b"s", b"s", NOW, true), (b"e", b"t", LATER, false), (b"str", b"t", NOW, true)];
+    for (source, target, now, answer) in legs {
+        let moved = renamed(&mut ks, (source, target), now);
+        assert_eq!(moved.answer, Ok(Ok(answer)), "VACUOUS: {source:?}'s `RENAME`");
+        assert_eq!((moved.admits, moved.counted), (0, 0), "{red}: {source:?} reached an admit");
+    }
+}
+
+/// W28 (ADR-0227 D15 rules 3 and 4, D18), the model's `sharelow2 (4, 1)`: a
+/// served index an `Over` vetoed waits kept, B lowered below a document it
+/// holds, a first build walking. The `RENAME` of it behind the walk counts the
+/// kept one past B and leaves it out: admitted, the build goes on and
+/// converges, and the kept one keeps its bit.
+#[test]
+fn a_kept_stop_in_a_move_leaves_the_build_walking() {
+    let mut ks = keyspace(&["$.x[*]".to_string()]);
+    vetoed_by_an_over(&mut ks);
+    put(&mut ks, b"d0", PASSED_DOC);
+    put(&mut ks, b"d1", PASSED_DOC);
+    put(&mut ks, b"s", &format!(r#"{{"x":{},"y":[1,2,3]}}"#, array(1_100, "0")));
+    declare(&mut ks, 2, "$.y[*]");
+    let passed = walked_past(&mut ks, 2);
+    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the served index waits vetoed");
+    assert!(searched(1, 1_100) > MOVE_B, "VACUOUS: the kept index holds `s` past B");
+    ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
+    let moved = renamed(&mut ks, (b"s", passed), NOW);
+    assert!(moved.counted > 0, "VACUOUS: the move counted nothing");
+    assert_eq!(moved.answer, Ok(Ok(true)), "the move refused");
+    settle(&mut ks, &[2], 64);
+    let red = "the build parked for a document the held cannot hold";
+    assert_eq!(phase(&ks, 2), AttachState::Converged, "{red}");
+    assert_eq!(kept_struck(&ks, 1), 0, "the vetoed index lost its bit");
+    assert_eq!(set_all(&mut ks, &[(b"u", past_b())]), flood(), "the vetoed index is not kept");
+    assert_eq!(moved.counted, 2, "the count: the kept index and the build");
+}
+
+/// W29 (ADR-0227 D15 rule 3), the model's `rvdeep2 (3, 1)`: a holder holds a
+/// document past B lowered after its write, and the build holds it beside the
+/// holder under the ceiling, so step 1 notes nothing. The holder's stop ends
+/// the move's count: nothing refused, nothing noted, and the build goes on.
+#[test]
+fn a_holder_past_b_ends_the_move_count() {
+    let doc = format!(r#"{{"x":{},"y":[1,2,3]}}"#, array(1_100, "0"));
+    let (mut ks, passed) = behind_a_build(&["$.x[*]", "$.y[*]"], &doc, &[]);
+    let (holder, build) = (searched(1, 1_100), searched(2, 3));
+    assert!(holder > MOVE_B, "VACUOUS: the holder's charges pass B");
+    assert!(holder + build <= ENTRIES_MAX as u64, "VACUOUS: step 1 notes the build");
+    ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
+    let moved = renamed(&mut ks, (b"s", passed), NOW);
+    assert!(moved.counted > 0, "VACUOUS: the move counted nothing");
+    assert_eq!(moved.answer, Ok(Ok(true)), "the move refused");
+    settle(&mut ks, &[2], 64);
+    let red = "the build parked for a document the held cannot hold";
+    assert_eq!(phase(&ks, 2), AttachState::Converged, "{red}");
+    assert_eq!(phase(&ks, 1), AttachState::Converged, "the holder stopped");
+    assert_eq!(moved.counted, 1, "the holder's stop ended the count");
+}
+
+/// W30 (ADR-0227 D15 rule 4), the model's `rv3 (2, 2, 3)`: two served indexes
+/// rebuilt wait, each holds the document alone and not together under B, and
+/// the first build holds it beside neither. The count leaves out the second
+/// and notes the build beside the first: it parks at the `RENAME`'s commit,
+/// and the first served index's walk converges.
+#[test]
+fn a_move_the_build_cannot_hold_beside_any_kept_parks_it() {
+    let doc = zeros(&[("a", 600), ("b", 600), ("c", 600)]);
+    let (mut ks, passed) = behind_a_build(&["$.a[*]", "$.b[*]", "$.c[*]"], &doc, &[1, 2]);
+    let (first, second, build) = (searched(1, 600), searched(2, 600), searched(3, 600));
+    assert!(first.max(second).max(build) <= MOVE_B, "VACUOUS: each holds it alone");
+    assert!(first + second > MOVE_B, "VACUOUS: the two served indexes hold it together");
+    assert!(first.min(second) + build > MOVE_B, "VACUOUS: the build holds it beside one");
+    ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
+    let moved = renamed(&mut ks, (b"s", passed), NOW);
+    assert_eq!(moved.answer, Ok(Ok(true)), "the move refused");
+    let red = "the build converged over a document no served index holds beside it";
+    assert_eq!(phase(&ks, 3), parked_by_own_measure(), "{red}");
+    assert_eq!(moved.counted, 3, "the count: each served index and the build");
+    settle(&mut ks, &[1, 2], 64);
+    assert_eq!(phase(&ks, 1), AttachState::Converged, "the first served walk parked");
+}
+
+/// W31, W37 (ADR-0227 D15 rule 4; I26, I27), the model's `rv3 (2, 2, 1)` behind
+/// a holder: a holder of h ≥ B / 2, two served indexes waiting that cannot hold
+/// the document beside it together, a build that holds it beside the holder
+/// and either. The count skips the second: the meter and the sums go back, no
+/// bit is taken, and the build goes on; a write the holder and the skipped
+/// one cannot hold is still refused. The sum leg: B at the ceiling and the
+/// entry cap lowered, the skipped one stops on the entries' sum after part of
+/// its yield, which the skip takes back.
+#[test]
+fn a_skipped_kept_index_spends_nothing_and_keeps_its_bit() {
+    let paths = ["$.a[*]", "$.b[*]", "$.c[*]", "$.d[*]"];
+    let doc = zeros(&[("a", 599), ("b", 228), ("c", 227), ("d", 96)]);
+    let (mut ks, passed) = behind_a_build(&paths, &doc, &[2, 3]);
+    let (h, first, second) = (searched(1, 599), searched(2, 228), searched(3, 227));
+    let build = searched(4, 96);
+    assert!(2 * h >= MOVE_B, "VACUOUS: h ≥ B / 2");
+    assert!(h + first + second > MOVE_B, "VACUOUS: the served indexes hold it together");
+    assert!(h + first.max(second) + build <= MOVE_B, "VACUOUS: the build holds it beside one");
+    ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
+    let moved = renamed(&mut ks, (b"s", passed), NOW);
+    assert!(moved.counted > 0, "VACUOUS: the move counted nothing");
+    assert_eq!(moved.answer, Ok(Ok(true)), "the move refused");
+    let red = "the build parked for a document it holds beside the rest";
+    assert!(matches!(phase(&ks, 4), AttachState::Building(_)), "{red}");
+    assert_eq!(moved.counted, 4, "the count began again");
+    let u = zeros(&[("a", 599), ("c", 600)]);
+    let red = "a write the skipped index cannot hold admitted";
+    assert_eq!(set_all(&mut ks, &[(b"u", u)]), flood(), "{red}");
+    // The sum leg: entries 400 + 300 + 400 past the cap, 400 + 300 + 200 under it.
+    let doc = zeros(&[("a", 400), ("b", 300), ("c", 400), ("d", 200)]);
+    let (mut ks, passed) = behind_a_build(&paths, &doc, &[2, 3]);
+    let capped = MaintLimits { entries_max: 1_024, ..MaintLimits::SHIPPED };
+    assert!(400 + 300 + 400 > capped.entries_max, "VACUOUS: the served indexes' entries");
+    assert!(400 + 300 < capped.entries_max, "VACUOUS: the skipped index yields a part");
+    assert!(400 + 300 + 200 <= capped.entries_max, "VACUOUS: the build's entries beside one");
+    // Step 1 measures the old states under the holder and the build, `s`'s
+    // and the target's (one row each); the stage holds `s`'s rows at the
+    // target. Neither may stop the build: only the skip is judged.
+    assert!(400 + 200 + 2 <= capped.entries_max, "VACUOUS: step 1's sums under the cap");
+    assert!(400 + 200 <= capped.entries_max, "VACUOUS: the stage's bound under the cap");
+    assert!(4 * parse(&doc).len() > capped.entries_max, "VACUOUS: n × b past T");
+    ks.db_mut(0).maint_limits_for_test(capped);
+    let moved = renamed(&mut ks, (b"s", passed), NOW);
+    assert!(moved.counted > 0, "VACUOUS: the sum leg counted nothing");
+    assert_eq!(moved.answer, Ok(Ok(true)), "the sum leg's move refused");
+    let red = "a skipped index's partial entries noted the build";
+    assert!(matches!(phase(&ks, 4), AttachState::Building(_)), "{red}");
+}
+
+/// W32 (ADR-0227 D15 rule 4; I27), s = 2: a holder, three served indexes
+/// waiting of which two stop beside it, a build that holds the document beside
+/// the third. Both skips spend within B + 2 × (B − h), and the count walks
+/// each index once.
+#[test]
+fn two_skips_spend_within_their_line() {
+    let paths = ["$.a[*]", "$.b[*]", "$.c[*]", "$.d[*]", "$.e[*]"];
+    let doc = zeros(&[("a", 100), ("b", 950), ("c", 950), ("d", 100), ("e", 100)]);
+    let (mut ks, passed) = behind_a_build(&paths, &doc, &[2, 3, 4]);
+    let (h, first, second) = (searched(1, 100), searched(2, 950), searched(3, 950));
+    let (third, build) = (searched(4, 100), searched(5, 100));
+    assert!(h + first.min(second) > MOVE_B, "VACUOUS: two stop beside the holder");
+    // A recount pays the holder three times: under B, so I27's assert is quiet.
+    assert!(3 * h + third + build <= MOVE_B, "VACUOUS: the recount's line");
+    ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
+    let moved = renamed(&mut ks, (b"s", passed), NOW);
+    assert!(moved.counted > 0, "VACUOUS: the move counted nothing");
+    assert_eq!(moved.answer, Ok(Ok(true)), "the move refused");
+    let red = "the build parked for a document it holds beside the rest";
+    assert!(matches!(phase(&ks, 5), AttachState::Building(_)), "{red}");
+    assert_eq!(moved.counted, 5, "the count began again");
+}
+
+/// W33 (ADR-0227 D15 rule 1), the model's `q5 (1, 2, 1) deep`: a served index
+/// rebuilt waits at an ordinal below a holder's. Counted first, it would spend
+/// the holder's share and the holder's stop would end the count; the holders
+/// come first, so the kept one is left out and the build, which the holder
+/// cannot hold the document beside, parks.
+#[test]
+fn a_move_counts_the_holders_before_the_kept() {
+    let doc = zeros(&[("a", 100), ("b", 998), ("c", 100)]);
+    let (mut ks, passed) = behind_a_build(&["$.a[*]", "$.b[*]", "$.c[*]"], &doc, &[1]);
+    let (kept, holder, build) = (searched(1, 100), searched(2, 998), searched(3, 100));
+    assert!(holder <= MOVE_B, "VACUOUS: the holder holds it at B");
+    assert!(kept + holder > MOVE_B, "VACUOUS: the kept one spends the holder's share");
+    assert!(holder + build > MOVE_B, "VACUOUS: the build beside the holder");
+    ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
+    let moved = renamed(&mut ks, (b"s", passed), NOW);
+    assert_eq!(moved.answer, Ok(Ok(true)), "the move refused");
+    let red = "a kept index spent the holder's share";
+    assert_eq!(phase(&ks, 3), parked_by_own_measure(), "{red}");
+    assert_eq!(moved.counted, 3, "the count: the holder, the kept index and the build");
+}
+
+/// W34 (ADR-0227 D15 rule 1): the holder and the build hold the document
+/// together under the ceiling and not under B. The count's meter is the
+/// namespace's B: the build parks at the `RENAME`'s commit, as its own walk
+/// would park at the document.
+#[test]
+fn a_move_counts_at_the_namespace_b() {
+    let doc = zeros(&[("a", 100), ("b", 1_000)]);
+    let (mut ks, passed) = behind_a_build(&["$.a[*]", "$.b[*]"], &doc, &[]);
+    let (holder, build) = (searched(1, 100), searched(2, 1_000));
+    assert!(holder + build > MOVE_B, "VACUOUS: past B together");
+    assert!(holder + build <= ENTRIES_MAX as u64, "VACUOUS: under the ceiling together");
+    ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
+    let moved = renamed(&mut ks, (b"s", passed), NOW);
+    assert_eq!(moved.answer, Ok(Ok(true)), "the move refused");
+    let red = "the build converged over a document it and the holder hold past B";
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "{red}");
+    assert_eq!(moved.counted, 2, "the count: the holder and the build");
 }
 
 // ---- backfill ---------------------------------------------------------------
@@ -2003,7 +2328,7 @@ fn a_pruned_index_equals_a_rebuild_over_generated_writes() {
     assert!(engaged >= 128, "VACUOUS: {engaged} generated writes pruned the index");
 }
 
-// ---- a store's indexes as one state each, built in turn (ADR-0223 table 2, D16) ----
+// ---- a store's indexes as one state each, built in turn (ADR-0227 table 2, D16) ----
 
 /// One document a slice: the walk spans ticks.
 const SLICE: BackfillBudget = BackfillBudget { max_docs: 1, max_steps: 1 };
@@ -2127,7 +2452,7 @@ fn a_store_builds_one_index_at_a_time() {
     assert_eq!(entries(&ks, 2), expected(&in_turn_docs(4)));
 }
 
-/// One store's 64 walks each begin in turn and end in one tick (ADR-0223
+/// One store's 64 walks each begin in turn and end in one tick (ADR-0227
 /// D16): the tick's pick works out the store's turn once a slice, so 64 ends
 /// cost 64 passes of the store's entries (`benches/index_maint.rs` times it).
 #[test]
@@ -2145,7 +2470,7 @@ fn a_store_ends_its_64_walks_in_one_tick() {
 }
 
 /// A tick keeps a store's turn from one pick to the next only until a slice
-/// of that store, which resets it for every job of the store (ADR-0223 D16).
+/// of that store, which resets it for every job of the store (ADR-0227 D16).
 /// Index 1 walks, and the rotation puts index 2's job first, so the tick's
 /// first pick reads the store's turn at index 2's job and then slices index
 /// 1's walk to its end. The next pick reads index 2's turn again: read afresh,
@@ -2211,7 +2536,7 @@ fn one_job_a_store(docs: u64) -> Keyspace {
 }
 
 /// A tick of a document or a group slices one store's walk, so it picks once
-/// (ADR-0223 D16): a store's turn is worked out once a slice, not once a job
+/// (ADR-0227 D16): a store's turn is worked out once a slice, not once a job
 /// the pick passes. 64 stores' walks, each begun at its turn, stay open over
 /// the ticks; the picks of those ticks are the ticks.
 #[test]
@@ -2234,7 +2559,7 @@ fn a_tick_of_64_stores_picks_once_a_slice() {
     assert_eq!(picks, TICKS, "the pick's count is the ticks");
 }
 
-/// A tick's `parked` and `active` are read after its slices (ADR-0223 D16):
+/// A tick's `parked` and `active` are read after its slices (ADR-0227 D16):
 /// a park between ticks and one in the tick's slice each count in that tick's
 /// `parked`, a walk that ends in its slice leaves `active`, and the next tick
 /// counts neither again. A mark parks index 1's walk of database 0 between
@@ -2379,7 +2704,7 @@ fn a_store_materialized_after_its_index_is_ready_walks_it() {
     assert_eq!(ks.idx_registry().cell_state(id), Some(IndexState::Ready));
 }
 
-// ---- the walk: D15's order, the budget and the position (ADR-0223 D15, A1) ----
+// ---- the walk: D15's order, the budget and the position (ADR-0227 D15, D20) ----
 
 /// The indexes' limits the walk rows lower: B, the caps and T at 512.
 const LOWERED: MaintLimits = MaintLimits {
@@ -2456,7 +2781,7 @@ fn walk_out(ks: &mut Keyspace, budget: BackfillBudget, now: Nanos, ticks: usize)
 /// `rv4`: one document under two indexes, one of which cannot hold it by
 /// the meter or by its match cap, built in either order. The hopeless index
 /// parks alone: a neighbour that holds nothing is not counted, and the one
-/// that fits converges (ADR-0223 D15, D16).
+/// that fits converges (ADR-0227 D15, D16).
 #[test]
 fn the_hopeless_index_parks_alone() {
     // The meter's form passes B with no entry; the match form passes its cap.
@@ -2537,7 +2862,7 @@ fn a_lost_bracket_s_noted_build_walks_again_and_parks_at_its_document() {
 
 /// The last document a walk meets is expired, and past the building index's
 /// match cap, or past the hook's removal meter under a lowered start: its
-/// reap's hook parks the walk, and the walk never ends `Ready` (ADR-0223 A1
+/// reap's hook parks the walk, and the walk never ends `Ready` (ADR-0227 D20
 /// rule 3, D15).
 #[test]
 fn a_walk_its_reap_parked_is_never_published() {
@@ -2570,7 +2895,7 @@ fn put_docs(ks: &mut Keyspace, prefix: &str, count: usize, elements: &str) {
 /// Three documents each past a tick's units (200 entries of 21 units, a
 /// budget of 4,096), and a fourth expired: a tick walks one or reaps one,
 /// whose hook offers the building index its 200 entries, and spends under its
-/// budget and one unit's (ADR-0223 A1 rule 1).
+/// budget and one unit's (ADR-0227 D20 rule 1).
 #[test]
 fn a_tick_spends_its_units_and_one_more() {
     let mut ks = Keyspace::new(StoreConfig::default());
@@ -2597,7 +2922,7 @@ fn a_tick_spends_its_units_and_one_more() {
 /// 64 documents of 4,096 numbers, index 2 converged over them, every one
 /// expired before index 1's walk: each reap's hook removes index 2's entries
 /// and offers index 1 its own, none in its tree. Every entry offered weighs,
-/// found or not (ADR-0223 A1 rule 1), so a tick of 2²² reaps at most 24
+/// found or not (ADR-0227 D20 rule 1), so a tick of 2²² reaps at most 24
 /// (2²² / (4,096 × 2 × 22)); weighing the found alone, 45.
 #[test]
 fn a_reap_weighs_the_entries_it_offers() {
@@ -2655,7 +2980,7 @@ fn a_tick_weighs_an_entry_its_tree_holds() {
 
 /// A group of three documents each past a tick's units, the table doubled
 /// between ticks: the position is a hash, so the walk goes on where it was
-/// and ends in at most four ticks (ADR-0223 A1 rule 2).
+/// and ends in at most four ticks (ADR-0227 D20 rule 2).
 #[test]
 fn a_group_past_the_budget_ends() {
     let mut ks = Keyspace::new(StoreConfig::default());
@@ -2714,7 +3039,7 @@ fn a_tick_ended_inside_a_group_resumes_by_hash() {
 
 /// Two keys of one hash (`collision-oracle`), a tick of one document, then a
 /// `RENAME` of the first onto a third of the hash: the two are one unit,
-/// passed whole, and the walk converges with both (ADR-0223 A1 rule 2).
+/// passed whole, and the walk converges with both (ADR-0227 D20 rule 2).
 #[test]
 fn two_keys_of_a_hash_pass_as_one_unit() {
     let mut ks = Keyspace::new(StoreConfig::default());
@@ -2776,7 +3101,7 @@ fn a_flush_under_a_walk_masks_its_position() {
     assert_eq!(entries(&ks, 1), expected(&docs), "the walk's tree is the writes'");
 }
 
-// ---- the kept: counted at step 4 and in a walk, struck (ADR-0223 D18) ------
+// ---- the kept: counted at step 4 and in a walk, struck (ADR-0227 D18) ------
 
 /// B and the caps lowered, the tick's units at B: 1,100 numbers pass what
 /// one index can hold.
@@ -2794,7 +3119,7 @@ enum Waits {
 }
 
 /// `JSON.SET key $ json` under the commit's trip: the sweep vetoes every
-/// participating index (ADR-0223 D12), and the write stands.
+/// participating index (ADR-0227 D12), and the write stands.
 fn put_tripped(ks: &mut Keyspace, key: &[u8], json: &str) {
     use inf_foundation::fault::{self, FaultSpec};
     use inf_store::fault::IDX_APPLY_TRIP;
@@ -2822,7 +3147,7 @@ fn kept_waiting(how: Waits) -> Keyspace {
 
 /// Nine members of a colliding family hold index 1's rows; the gate evicts
 /// the tenth, volatile, in a bracket over `t`: its hook walks the group past
-/// its bound, `Over`, and vetoes the converged index (ADR-0223 D9).
+/// its bound, `Over`, and vetoes the converged index (ADR-0227 D9).
 fn vetoed_by_an_over(ks: &mut Keyspace) {
     for member in b'b'..=b'j' {
         put(ks, &alias_key(25, member), r#"{"x":[0]}"#);
@@ -2845,7 +3170,7 @@ fn past_b() -> String {
     format!(r#"{{"x":{}}}"#, array(1_100, "1"))
 }
 
-/// Rows 13 and 15 (ADR-0223 D18): a served index left waiting, rebuilt or
+/// Rows 13 and 15 (ADR-0227 D18): a served index left waiting, rebuilt or
 /// swept by its commit's trip, keeps its bit, so step 4 counts it: a write it
 /// cannot hold is refused though no holder stands. Admitted, its walk would
 /// park at it.
@@ -2865,7 +3190,7 @@ fn a_write_the_waiting_kept_cannot_hold_is_refused() {
     }
 }
 
-/// Row 15 (ADR-0223 D12, D18): an `Over` is no measure of a served index's
+/// Row 15 (ADR-0227 D12, D18): an `Over` is no measure of a served index's
 /// own, so the hook's `Over` leaves it vetoed and kept: step 4 counts it, and
 /// a write it cannot hold is refused though no holder stands.
 #[test]
@@ -2881,7 +3206,7 @@ fn an_over_vetoed_served_index_keeps_its_bit() {
 /// Index 1 swept, waiting and kept over `d`'s 1,100 numbers in the walk's
 /// first group, B lowered; index 2 on `$.y[*]` declared and ticked one
 /// document: its walk meets `d` first, which index 1 cannot hold under B,
-/// and strikes index 1 (ADR-0223 D18). With `parks`, a document `p` index 2
+/// and strikes index 1 (ADR-0227 D18). With `parks`, a document `p` index 2
 /// cannot hold waits in a later group. The key `d` and the first tick's
 /// charges.
 fn struck_by_a_walk(parks: bool) -> (Keyspace, Vec<u8>, u64) {
@@ -2910,7 +3235,7 @@ fn kept_struck(ks: &Keyspace, id: u32) -> u64 {
     ks.idx_counters(NS, IndexId(id)).expect("attached").kept_struck
 }
 
-/// Rows 16 and 17 (ADR-0223 D18): a walk that meets a document a kept index
+/// Rows 16 and 17 (ADR-0227 D18): a walk that meets a document a kept index
 /// cannot hold strikes it, its slice ending with the document unpassed and
 /// charged once; the next slice walks it again without the struck one. Until
 /// the walk ends the struck one is counted at step 4; at its end it loses its
@@ -2933,7 +3258,7 @@ fn a_walk_strikes_the_kept_it_cannot_hold_and_walks_the_document_again() {
     assert_eq!(set_all(&mut ks, &[(b"u", past_b())]), Ok(()), "the bit outlived its walk");
 }
 
-/// Rows 17 and 17b (ADR-0223 D18): a walk that strikes and then parks takes
+/// Rows 17 and 17b (ADR-0227 D18): a walk that strikes and then parks takes
 /// no bit, so the struck one is still counted; a later walk of the same
 /// index, over documents both hold, ends and takes none either.
 #[test]
@@ -2953,7 +3278,7 @@ fn a_parked_walk_leaves_its_strike_and_a_later_walk_takes_none() {
     assert_eq!(kept_struck(&ks, 1), 0, "a struck bit taken by a later walk");
 }
 
-/// Row 17b (ADR-0223 D18): where a walk parks its mask goes and no bit does,
+/// Row 17b (ADR-0227 D18): where a walk parks its mask goes and no bit does,
 /// so a later walk of the same index, over the document the struck one
 /// cannot hold, strikes it again and at its end takes the bit.
 #[test]
@@ -2974,7 +3299,7 @@ fn a_later_walk_strikes_again_where_a_parked_walk_struck() {
     assert_eq!(set_all(&mut ks, &[(b"u", past_b())]), Ok(()), "{red}: the bit kept");
 }
 
-/// Row 35 (ADR-0223 A2 rule 1, D18): a mark parks the struck copy and takes
+/// Row 35 (ADR-0227 D21 rule 1, D18): a mark parks the struck copy and takes
 /// its bit; the walk that struck it then ends and counts no bit.
 #[test]
 fn a_mark_takes_a_struck_bit_and_the_walk_counts_none() {
@@ -2985,7 +3310,7 @@ fn a_mark_takes_a_struck_bit_and_the_walk_counts_none() {
     assert_eq!(kept_struck(&ks, 1), 0, "`idx_kept_struck` 1 for a bit a mark cleared");
 }
 
-/// Row 16 (ADR-0223 D18): two kept indexes that one document cannot hold
+/// Row 16 (ADR-0227 D18): two kept indexes that one document cannot hold
 /// together, each rebuilt. The walking one is measured before the other
 /// kept, so it converges and strikes the other: of two, the one whose walk
 /// ends first stays, and the other's own walk parks at the document.
@@ -3005,7 +3330,7 @@ fn a_kept_walker_is_measured_before_the_kept_it_strikes() {
     assert_eq!(kept_struck(&ks, 2), 1, "VACUOUS: the walk struck the other kept one");
 }
 
-/// Row 14 (ADR-0223 D18): a kept builder has no part in a removal. Its own
+/// Row 14 (ADR-0227 D18): a kept builder has no part in a removal. Its own
 /// key's stop at step 1, a spent removal meter or a cap's sum over one key,
 /// notes it: one key's `DEL` stands, the holder whole, and the build parks.
 #[test]
@@ -3024,7 +3349,7 @@ fn a_kept_builders_own_key_stop_refuses_no_del() {
     }
 }
 
-/// Row 14 (ADR-0223 D18): a kept builder's stop on a cap's sum over two keys
+/// Row 14 (ADR-0227 D18): a kept builder's stop on a cap's sum over two keys
 /// is the bracket's, as a holder's would be: their `DEL` is refused, and the
 /// build walks on.
 #[test]
@@ -3040,7 +3365,7 @@ fn a_kept_builders_sum_over_two_keys_refuses_their_del() {
     assert!(matches!(phase(&ks, 2), AttachState::Building(_)), "the refused `DEL` parked it");
 }
 
-/// I24 (ADR-0223 D12, D18): a kept builder an `Over` parked is never noted
+/// I24 (ADR-0227 D12, D18): a kept builder an `Over` parked is never noted
 /// and keeps its bit, so step 4 counts it: in its bracket and after, a write
 /// it cannot hold is refused.
 #[test]
@@ -3123,7 +3448,7 @@ fn one_death_charges() -> u64 {
     run.spent()
 }
 
-/// Deaths each half a run's budget (ADR-0223 D15): the gate's run stops at
+/// Deaths each half a run's budget (ADR-0227 D15): the gate's run stops at
 /// its second, and answers `-OOM`; a MAINTAIN tick's run reaps two, and the
 /// next tick goes on. Both cuts are counted.
 #[test]
@@ -3155,7 +3480,7 @@ fn a_run_of_deaths_stops_at_its_budget() {
 }
 
 /// A run spent on its last needed death stopped nothing early, so it is not
-/// counted cut (ADR-0223 D15's gate that stops early): a gate one death takes
+/// counted cut (ADR-0227 D15's gate that stops early): a gate one death takes
 /// under its limit, at one death's charges, counts none, and one still over
 /// its limit counts one; a tick at two deaths' charges over two expired
 /// documents counts none, and over three, one left, counts one.
@@ -3190,7 +3515,7 @@ fn a_run_spent_on_its_last_needed_death_is_not_cut() {
     }
 }
 
-/// Eviction is work left only where a policy evicts (ADR-0223 D15): a tick's
+/// Eviction is work left only where a policy evicts (ADR-0227 D15): a tick's
 /// run spent on its last due death, expiry caught up, over the node's low
 /// watermark under `noeviction`, or a namespace's own under a `noeviction`
 /// namespace, stopped nothing early, so it is not counted cut. The evicting
@@ -3237,7 +3562,7 @@ fn a_run_over_a_watermark_no_policy_evicts_toward_is_not_cut() {
     }
 }
 
-/// A run is cut only where a loop it stopped had a candidate left (ADR-0223
+/// A run is cut only where a loop it stopped had a candidate left (ADR-0227
 /// D15): over a watermark under `volatile-lru` with no volatile key left, the
 /// tick's run spent on its last due death and a gate's spent on its one
 /// volatile key's stopped nothing early, so neither is counted cut. Each
@@ -3299,7 +3624,7 @@ fn a_run_over_a_watermark_with_no_candidate_left_is_not_cut() {
     }
 }
 
-/// The wheel reads the run at a slot's end too (ADR-0223 D15): one document a
+/// The wheel reads the run at a slot's end too (ADR-0227 D15): one document a
 /// millisecond, each slot's one fire is its last, and the slot whose fire
 /// spent the run cuts the tick, so a tick at two deaths' charges reaps two and
 /// the next goes on. A slot answered drained would let the tick fire every due
@@ -3323,7 +3648,7 @@ fn a_slot_whose_last_fire_spent_the_run_cuts_the_tick() {
 }
 
 /// An eviction window reaps the expired records it meets, then evicts its
-/// victim, and the run is read before each (ADR-0223 D15): a gate at two
+/// victim, and the run is read before each (ADR-0227 D15): a gate at two
 /// deaths' charges makes two deaths, both reaps, and no victim dies after the
 /// reap that spent its run. Two expired documents in the window spend it at
 /// the list's end, before the victim; six spend it inside the list. A sampled
@@ -3354,7 +3679,7 @@ fn a_reap_in_the_eviction_window_that_spends_the_run_is_its_last_death() {
 }
 
 /// One run a tick across two databases, the wheel, the sweep and eviction
-/// (ADR-0223 D15): a wheel of four nodes leaves most deadlines to the sweep,
+/// (ADR-0227 D15): a wheel of four nodes leaves most deadlines to the sweep,
 /// and the tick's eviction gets what its expiry left, nothing.
 #[test]
 fn a_run_of_deaths_is_one_budget_a_tick() {

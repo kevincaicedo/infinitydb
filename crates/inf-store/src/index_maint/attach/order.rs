@@ -1,5 +1,5 @@
 //! The two orders a store's attach entries are read in: the plan, one pass
-//! in ADR-0223 D15's order over the indexes a half measures, and the turn,
+//! in ADR-0227 D15's order over the indexes a half measures, and the turn,
 //! the order its queued indexes begin their walks (D16). A child of the
 //! table's module, it reads the entries' private fields and their states,
 //! which only the states' own setters write; a program leaves only through a
@@ -16,24 +16,28 @@ use crate::index_maint::{PathMutation, programs_disjoint};
 use crate::index_registry::IndexId;
 use crate::index_trim::MarkedTree;
 
-/// Which state a plan measures, and in which half (ADR-0223 D15).
+/// Which state a plan measures, and in which half (ADR-0227 D15).
 #[derive(Copy, Clone)]
 pub(crate) enum Half {
     /// A pre-image, unpruned: the holders, then the building one.
     Removal(u64),
     /// A post-image: the holders, the kept, then the building one, each
-    /// pruned one owed a count; `.1` the noted, absent (ADR-0223 D15, D17).
+    /// pruned one owed a count; `.1` the noted, absent (ADR-0227 D15, D17).
     Insert(u64, u64),
     /// A death's hook over the holders and the building one: a noted one
     /// too, since the hook alone removes a dying document's entries.
     Hook(HookSet),
     /// A walked document: the holders and the kept, each owed a count, the
     /// walking index evaluated; a kept one this walk struck absent
-    /// (ADR-0223 D15, D18).
+    /// (ADR-0227 D15, D18).
     Walk(WalkToken),
+    /// A moved document, counted for the bracket's first build: the holders,
+    /// the kept that wait, then the building one, each owed a count; `.0` the
+    /// noted, absent (ADR-0227 D15's move, rule 1).
+    Move(u64),
 }
 
-/// Which indexes a death's hook measures (ADR-0223 D4).
+/// Which indexes a death's hook measures (ADR-0227 D4).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HookSet {
     /// Every holder and the building index, the pruned and a noted one too:
@@ -49,17 +53,20 @@ pub(crate) enum HookSet {
 /// Five words on the stack; nothing allocated.
 pub(crate) struct MeasurePlan {
     holders: Ordinals,
-    /// The kept that neither hold nor build: counted (ADR-0223 D18).
+    /// The kept that neither hold nor build: counted (ADR-0227 D18).
     kept: Ordinals,
     building: Option<usize>,
-    /// The building one is kept (ADR-0223 D18): a held role.
+    /// The building one is kept (ADR-0227 D18): a held role.
     building_kept: bool,
     /// The planned indexes whose entries the half does not push.
     counted: u64,
+    /// The plant `inf_canary_move_count_ordinal`: a move's plan yields the
+    /// holders and the kept in plain ordinal order.
+    ordinal: bool,
 }
 
 impl MeasurePlan {
-    /// The indexes still planned: T's `n` (ADR-0223 D15).
+    /// The indexes still planned: T's `n` (ADR-0227 D15).
     pub(crate) fn len(&self) -> PlanLen {
         let counted = (self.holders.mask() | self.kept.mask()).count_ones() as usize;
         PlanLen(counted + usize::from(self.building.is_some()))
@@ -82,7 +89,7 @@ impl MeasurePlan {
     }
 }
 
-/// What a half owes a planned index (ADR-0223 D15).
+/// What a half owes a planned index (ADR-0227 D15).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Owed {
     /// Its entries: evaluated and pushed.
@@ -123,7 +130,7 @@ impl Measured<'_> {
     }
     /// The strict found/fresh asserts read a converged index alone: a loaded
     /// tree is cut after the images, so its tail may remove an entry it no
-    /// longer holds or insert one it holds already (ADR-0223 D19).
+    /// longer holds or insert one it holds already (ADR-0227 D19).
     pub(crate) fn strict(&self) -> bool {
         // The plant: a loaded tree is read as converged.
         let state = self.states.state(self.ord);
@@ -132,12 +139,12 @@ impl Measured<'_> {
     }
 }
 
-/// An index's place in its store's turn (ADR-0223 D16): the closed first,
+/// An index's place in its store's turn (ADR-0227 D16): the closed first,
 /// then the kept, then the lowest id. Opaque: only the order is read.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct TurnKey(bool, bool, u32);
 
-/// A store's turn (ADR-0223 D16), its entries read once: its one walk, and
+/// A store's turn (ADR-0227 D16), its entries read once: its one walk, and
 /// while none walks, the queued index whose walk begins next.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StoreTurn {
@@ -167,7 +174,7 @@ impl AttachedIndex {
 }
 
 /// A building index that is kept: a served one rebuilt, or a boot's seed of
-/// a `Ready` one (ADR-0223 D18). A builder is never struck, and a strike of a
+/// a `Ready` one (ADR-0227 D18). A builder is never struck, and a strike of a
 /// dead walk reads as kept.
 fn builds_kept(kept: Kept) -> bool {
     kept != Kept::No
@@ -182,7 +189,7 @@ fn measured(state: AttachState) -> bool {
     }
 }
 
-/// A builder's role in a plan: a kept one is held (ADR-0223 D15, D18).
+/// A builder's role in a plan: a kept one is held (ADR-0227 D15, D18).
 fn builder_role(kept: bool) -> Role {
     if kept { Role::KeptBuilding } else { Role::Building }
 }
@@ -196,12 +203,13 @@ impl AttachTable {
             building: None,
             building_kept: false,
             counted: 0,
+            ordinal: matches!(half, Half::Move(_)) && cfg!(inf_canary_move_count_ordinal),
         };
-        // Only the insert halves read *kept* (ADR-0223 D18). The plant: step
+        // Only the insert halves read *kept* (ADR-0227 D18). The plant: step
         // 4 counts no kept index.
         let reads_kept = match half {
             Half::Insert(..) => !cfg!(inf_canary_kept_uncounted),
-            Half::Walk(_) => true,
+            Half::Walk(_) | Half::Move(_) => true,
             Half::Removal(_) | Half::Hook(_) => false,
         };
         let (unpruned, walking, absent) = match half {
@@ -209,6 +217,12 @@ impl AttachTable {
             // The pruned are planned too, for their count.
             Half::Insert(pruned, noted) => {
                 plan.counted = pruned;
+                (u64::MAX, None, noted)
+            }
+            // Every planned index is counted, none pushed: the target's rows
+            // are the source's `old` ones.
+            Half::Move(noted) => {
+                plan.counted = u64::MAX;
                 (u64::MAX, None, noted)
             }
             Half::Hook(HookSet::All) => (u64::MAX, None, 0),
@@ -222,7 +236,7 @@ impl AttachTable {
             }
         };
         let masks = self.states.masks();
-        // A kept index that neither holds nor builds is counted (ADR-0223
+        // A kept index that neither holds nor builds is counted (ADR-0227
         // D18): queued, parked or vetoed. In a walk one it struck is not; a
         // strike of a dead walk reads as kept.
         let kept = if reads_kept {
@@ -285,13 +299,17 @@ impl AttachTable {
 
     /// The next index `plan` yields, in its order: the holders, a kept
     /// builder before the other kept, a builder that is not kept after them
-    /// (ADR-0223 D15, D18).
+    /// (ADR-0227 D15, D18).
     pub(crate) fn next<'a>(&'a mut self, plan: &mut MeasurePlan) -> Option<Measured<'a>> {
         // The plant: the building index is measured before the holders.
         let building_first = cfg!(inf_canary_building_measured_first) && plan.building.is_some();
         // The plant: a kept builder is measured after the other kept.
         let kept_leads = plan.building_kept && !cfg!(inf_canary_kept_walker_last);
-        let holder = if building_first { None } else { plan.holders.next() };
+        // The plant: a kept index of a lower ordinal before a holder.
+        let kept_first = cfg!(inf_canary_move_count_ordinal)
+            && plan.ordinal
+            && plan.kept.mask().trailing_zeros() < plan.holders.mask().trailing_zeros();
+        let holder = if building_first || kept_first { None } else { plan.holders.next() };
         let (ord, role) = if let Some(ord) = holder {
             (ord, Role::Holder)
         } else if !(kept_leads && plan.building.is_some())
@@ -307,7 +325,7 @@ impl AttachTable {
     }
 
     /// The store's builder, pruned or not, and its role in a plan: what a
-    /// bracket's share for it is taken from (ADR-0223 D17, D18). Its role
+    /// bracket's share for it is taken from (ADR-0227 D17, D18). Its role
     /// is the one a measure plan yields, so a builder is measured and cut
     /// by one reading.
     pub(crate) fn builder(&self) -> Option<(usize, Role)> {
@@ -342,12 +360,12 @@ impl AttachTable {
     }
 
     /// Whether the path a mutation writes is disjoint from `ord`'s program
-    /// (ADR-0223 D6); no program leaves the table.
+    /// (ADR-0227 D6); no program leaves the table.
     pub(crate) fn disjoint(&self, ord: usize, mutation: &PathMutation) -> bool {
         programs_disjoint(mutation, &self.entries[ord].program)
     }
 
-    /// This store's turn, its entries read once (ADR-0223 D16): the walking
+    /// This store's turn, its entries read once (ADR-0227 D16): the walking
     /// index, and while none walks, the least (not closed, not kept, id) of
     /// the queued ones with a job (`has_job`).
     pub(crate) fn turn(&self, has_job: impl Fn(IndexId) -> bool) -> StoreTurn {

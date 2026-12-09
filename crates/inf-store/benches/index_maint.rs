@@ -31,13 +31,13 @@
 //!   over an empty namespace each begin in turn and end, against
 //!   `turn_one_store_64_sync`, the same 64 jobs ticked with no budget (the
 //!   tick's sync alone). Their difference bounds what the picks cost (the
-//!   store's turn worked out a slice, ADR-0223 D16) with the 64 walks.
+//!   store's turn worked out a slice, ADR-0227 D16) with the 64 walks.
 //!
 //! - `walk_4idx_1k`, `walk_64idx_1k`, `walk_64idx_2k` — the walk of the last
 //!   of 4 or 64 indexes over 2,000 documents of at most 1 or 2 KiB, the
 //!   others converged: median ns a document and the counts a document
-//!   (ADR-0223 D15's skip: 0 at n × b ≤ T, 63 at 64 × 2 KiB; else `VACUOUS`).
-//! - `walk_utf8_250` — A1's weight (ADR-0223 A1 rule 1): a walk over documents of
+//!   (ADR-0227 D15's skip: 0 at n × b ≤ T, 63 at 64 × 2 KiB; else `VACUOUS`).
+//! - `walk_utf8_250` — A1's weight (ADR-0227 D20 rule 1): a walk over documents of
 //!   `WEIGHT_STRINGS` strings of 250 B sharing a 234 B prefix, median ns a charge
 //!   (a tick's ns over its `charges`), run twice by the same binary, beside
 //!   `walk_s05_corpus`, S05's documents, its control. `row=walk_weight` prints
@@ -51,7 +51,7 @@
 //! - `tick_1_job`, `tick_2_jobs`, `tick_64_jobs` — a tick that slices one
 //!   document or one group (`max_docs` = `max_steps` = 1) of one store's walk
 //!   among 64 stores, with 1, 2 or 64 jobs of one store each, median ns a tick
-//!   over 15 rounds of 20,000 ticks (ADR-0223 D16). Every job begins its walk
+//!   over 15 rounds of 20,000 ticks (ADR-0227 D16). Every job begins its walk
 //!   at its store's turn, so the 64 walks are open while a tick slices one.
 //!   `tick_64_ends` — a tick in which 64 empty stores' walks begin and end,
 //!   timed `TICK_ENDS_BATCH` ticks at once. The 1-job and 64-job rows and the
@@ -68,11 +68,29 @@
 //!   `inf_canary_pick_per_job` the pick runs once a job a slice, and the row
 //!   reads `RED`.
 //!
+//! - `rename_4idx_1k`, `rename_4idx_1k_build` — a `RENAME` of a 1 KiB
+//!   document under four converged indexes, `a` to `b` then `b` to `a`, in its
+//!   bracket over both keys, median ns a `RENAME` over 15 rounds of 200,000;
+//!   the second with a fifth index building, its walk begun one group into
+//!   64 documents no index holds (ADR-0227 D15, falsifier 16 as its first
+//!   amendment restates it; the count reads no walk's position). The
+//!   second row runs twice, an A/A: `row=rename_build_aa` prints each leg's
+//!   median and their difference, `row=rename_delta` the second row's first
+//!   leg less the first row. The judged figure is that delta at build 1's tip
+//!   less the same delta at its base, two builds the bench cannot compare
+//!   itself. `idx_prune_counted` is read on each timed row and must stay 0
+//!   (a count paid under T); `row=rename_count_live` moves a document of
+//!   2 × T / 5 bytes, untimed, and reads `LIVE` where it counts the five
+//!   indexes a `RENAME`, else `VACUOUS` (the base counts none). Its planted
+//!   red: under `inf_canary_move_counts_under_t` the second row counts at
+//!   1 KiB.
+//!
 //! Run: `taskset -c 4 cargo bench -p inf-store --bench index_maint`; the
 //! argument `turn` runs the turn rows alone, `walk` the walk rows, `tick` the
-//! tick rows, which the default run leaves out (`INF_TICKS_PER_ROUND` shortens
-//! a smoke: at a count other than `TICKS_PER_ROUND` both tick verdicts print
-//! as `SMOKE(…)`, never F3's claim).
+//! tick rows and `move` the `RENAME` rows, which the default run leaves out
+//! (`INF_TICKS_PER_ROUND` shortens a smoke: at a count other than
+//! `TICKS_PER_ROUND` both tick verdicts print as `SMOKE(…)`, never F3's
+//! claim).
 //! Artifact: 3 replicates recorded under `.artifacts/m4.5/s04/`.
 
 use std::hint::black_box;
@@ -196,7 +214,7 @@ fn turn_rows() {
     println!("row=turn_64_walks_one_tick ns_over_sync={:.1}", ended - synced);
 }
 
-/// Rounds of a tick row (ADR-0223 D16), each of `INF_TICKS_PER_ROUND` ticks.
+/// Rounds of a tick row (ADR-0227 D16), each of `INF_TICKS_PER_ROUND` ticks.
 const TICK_ROUNDS: usize = 15;
 const TICKS_PER_ROUND: usize = 20_000;
 /// A tick that slices one document or one group of one store's walk.
@@ -303,7 +321,7 @@ impl TickRow {
 }
 
 /// One round of a slice row: `ticks` ticks of one slice over `jobs` jobs of 64
-/// stores (ADR-0223 D16), on a fresh keyspace whose jobs all began their walks
+/// stores (ADR-0227 D16), on a fresh keyspace whose jobs all began their walks
 /// in untimed ticks, the store that walks alone or one of two holding the
 /// documents of a round, the others a 64th of it: no walk ends in a round.
 /// Its ns a tick, the picks made and the picks owed.
@@ -394,7 +412,7 @@ fn tick_verdict(
     if cost - spread > reject_ns { "REJECT" } else { "PASS" }
 }
 
-/// The tick rows (ADR-0223 D16): a tick at 64 jobs of 64 stores over one job
+/// The tick rows (ADR-0227 D16): a tick at 64 jobs of 64 stores over one job
 /// (none queued), each a slice of one store's walk, with its two-job control;
 /// and a tick in which 64 empty stores' walks end. Each row runs twice, an
 /// A/A. A round of each slice row runs in turn (1 job, 64, 1, 64, 2), and of
@@ -552,7 +570,7 @@ fn sweep_walk(label: &str, indexes: u32, bytes: usize) -> (f64, u64) {
 }
 
 /// The walk of one index on `path` over `docs` copies of `json`: median ns a
-/// charge, a tick's ns over its `charges` (ADR-0223 A1 rule 1), and the
+/// charge, a tick's ns over its `charges` (ADR-0227 D20 rule 1), and the
 /// entries each document inserted.
 fn sweep_walk_charges(
     label: &str,
@@ -631,6 +649,121 @@ fn walk_rows() {
     );
 }
 
+/// The move rows' document: one `0` under each index's array and a pad
+/// string grown until its plain canonical image holds at least `bytes`.
+fn move_doc(bytes: usize) -> Vec<u8> {
+    let image = |pad: usize| {
+        let indexed = r#""a":[0],"b":[0],"c":[0],"d":[0],"e":[0]"#;
+        parse(&format!(r#"{{{indexed},"pad":"{}"}}"#, "x".repeat(pad)))
+    };
+    let mut pad = bytes.saturating_sub(image(0).len());
+    loop {
+        let idoc = image(pad);
+        if idoc.len() >= bytes {
+            return idoc;
+        }
+        pad += 1;
+    }
+}
+
+/// Documents no index holds, beside the moved one: a walk of one group
+/// a tick passes one of them and goes on.
+const MOVE_FILLER_DOCS: usize = 64;
+
+/// Four converged indexes and the document at `bench:a`; with `build`, a
+/// fifth index whose walk has begun, one group in.
+fn move_keyspace(idoc: &[u8], build: bool) -> Keyspace {
+    let (ns, now) = (NsId(0), Nanos(1_000_000_000));
+    let mut ks = Keyspace::new(StoreConfig::default());
+    for (id, path) in [(1, "$.a[*]"), (2, "$.b[*]"), (3, "$.c[*]"), (4, "$.d[*]")] {
+        declare(&mut ks, ns, id, path, IndexKeyType::I64);
+    }
+    let filler = parse(r#"{"pad":"x"}"#);
+    let docs = (0..MOVE_FILLER_DOCS).map(|n| (format!("bench:f{n}").into_bytes(), &filler[..]));
+    for (key, idoc) in docs.chain([(b"bench:a".to_vec(), idoc)]) {
+        let doc = CanonicalDoc::validate(idoc).expect("canonical fixture");
+        ks.idx_bracket_enter(ns).expect("the guard is free");
+        let bracket = ks.idx_bracket_begin(ns, &[&key], None).expect("headroom");
+        ks.db_mut(0).json_set(&key, &doc, Default::default(), now).expect("seed");
+        ks.idx_bracket_commit(ns, bracket);
+        ks.idx_bracket_exit(ns);
+    }
+    if build {
+        declare_queued(&mut ks, ns, 5, "$.e[*]", IndexKeyType::I64);
+        ks.idx_backfill_tick(now, BackfillBudget { max_docs: 1, max_steps: 1 });
+        let walks = matches!(ks.idx_phase(ns, IndexId(5)), Some(AttachState::Building(_)));
+        assert!(walks, "the fifth index's walk begun");
+    }
+    ks
+}
+
+/// `ops` `RENAME`s of the document, `a` to `b` then back, each in its
+/// bracket over both keys; the `idx_prune_counted` they moved.
+fn renames(ks: &mut Keyspace, ops: usize) -> u64 {
+    let (ns, now) = (NsId(0), Nanos(1_000_000_000));
+    let counted = ks.idx_counters_total().prune_counted;
+    for op in 0..ops {
+        let keys: [&[u8]; 2] =
+            if op % 2 == 0 { [b"bench:a", b"bench:b"] } else { [b"bench:b", b"bench:a"] };
+        ks.idx_bracket_enter(ns).expect("the guard is free");
+        let bracket = ks.idx_bracket_begin(ns, &keys, None).expect("headroom");
+        let moved = ks.db_mut(0).rename(black_box(keys[0]), keys[1], now);
+        assert_eq!(moved, Ok(true), "the document moves");
+        ks.idx_bracket_commit(ns, bracket);
+        ks.idx_bracket_exit(ns);
+    }
+    ks.idx_counters_total().prune_counted - counted
+}
+
+/// Median ns a `RENAME` over `ROUNDS` of `OPS_PER_ROUND`, after one untimed;
+/// `idx_prune_counted` over the timed rounds beside it.
+fn sweep_renames(label: &str, ks: &mut Keyspace) -> (f64, u64) {
+    let mut rounds = Vec::with_capacity(ROUNDS);
+    let mut counted = 0;
+    for round in 0..=ROUNDS {
+        let started = Instant::now();
+        let moved = renames(ks, OPS_PER_ROUND);
+        if round != 0 {
+            rounds.push(started.elapsed().as_nanos() as f64 / OPS_PER_ROUND as f64);
+            counted += moved;
+        }
+    }
+    report_samples(label, (OPS_PER_ROUND, "op"), &rounds);
+    let ns_op = median(rounds);
+    println!("row={label} ops={OPS_PER_ROUND} ns_per_op={ns_op:.1} prune_counted={counted}");
+    (ns_op, counted)
+}
+
+/// The `RENAME` rows (ADR-0227 falsifier 16 as its first amendment restates
+/// it): the two rows, the second's A/A, its delta and the liveness leg.
+fn move_rows() {
+    let kib = move_doc(1_024);
+    println!("# move rows rounds={ROUNDS} ops={OPS_PER_ROUND} tape_bytes={}", kib.len());
+    let (plain, plain_counted) = sweep_renames("rename_4idx_1k", &mut move_keyspace(&kib, false));
+    let mut built = move_keyspace(&kib, true);
+    let (first, first_counted) = sweep_renames("rename_4idx_1k_build", &mut built);
+    let (second, second_counted) = sweep_renames("rename_4idx_1k_build", &mut built);
+    let spread = (first - second).abs();
+    println!(
+        "row=rename_build_aa first_ns={first:.1} second_ns={second:.1} diff_ns={spread:.1} \
+         diff_pct={:.2}",
+        100.0 * spread / first.min(second).max(0.1)
+    );
+    let counted = plain_counted + first_counted + second_counted;
+    let paid = if counted == 0 { "UNCOUNTED" } else { "COUNTED_UNDER_T" };
+    println!("row=rename_delta ns={:.1} prune_counted={counted} {paid}", first - plain);
+    // 2 × T / 5 bytes: five indexes over it pass T at the shipped limits.
+    let past_t = move_doc(26_214);
+    let mut live = move_keyspace(&past_t, true);
+    let ops = 2_000;
+    let live_counted = renames(&mut live, ops);
+    let tape = past_t.len();
+    println!(
+        "row=rename_count_live tape_bytes={tape} ops={ops} prune_counted={live_counted} {}",
+        verdict(live_counted == 5 * ops as u64)
+    );
+}
+
 fn verdict(live: bool) -> &'static str {
     if live { "LIVE" } else { "VACUOUS" }
 }
@@ -653,6 +786,10 @@ fn main() {
     }
     if std::env::args().any(|arg| arg == "tick") {
         tick_rows();
+        return;
+    }
+    if std::env::args().any(|arg| arg == "move") {
+        move_rows();
         return;
     }
     println!("# index_maint rounds={ROUNDS} ops={OPS_PER_ROUND} warmup_rounds=1");

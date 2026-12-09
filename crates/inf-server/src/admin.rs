@@ -1545,10 +1545,11 @@ mod tests {
         let mut store = Keyspace::new(StoreConfig::default());
         let stats =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"stats"])).expect("ascii");
-        // ADR-0223 D8: every counter the maintenance meter adds is rendered,
+        // ADR-0227 D8: every counter the maintenance meter adds is rendered,
         // the cell's fold.
         for name in [
             "idx_meter_refused",
+            "idx_prospect_refused",
             "idx_meter_removal_degraded",
             "idx_prune_counted",
             "idx_kept_struck",

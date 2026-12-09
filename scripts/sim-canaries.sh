@@ -1871,6 +1871,47 @@ ordered_rows=(
   # COPY's mini-bracket holds the cell's guard around its own begin and commit (ADR-0139 A1.1).
   # Planted, it begins with no guard, and the begin site's check finds it.
   "inf_canary_mini_skips_guard crate-test inf-store test:index_prospect a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted holds the cell's guard"
+  # A `RENAME` under a first build counts the moved state on the namespace's B (ADR-0227 D15's
+  # move, rule 1). Planted, the count meets the ceiling: the build converges over a document it
+  # and the holder hold past B, and the count's work bound sees the charges past B.
+  "inf_canary_move_at_ceiling crate-test inf-store test:index_maint_meter a_move_counts_at_the_namespace_b a move's count charged"
+  # The count takes the holders before the kept that wait (rule 1). Planted, in plain ordinal
+  # order: a kept index of a lower ordinal spends the holder's share, the holder's stop ends the
+  # count, and the build converges over a document it and the holder cannot hold.
+  "inf_canary_move_count_ordinal crate-test inf-store test:index_maint_meter a_move_counts_the_holders_before_the_kept a kept index spent the holder's share"
+  # No count where n × b is at most T or where the bracket's builder is kept (rules 1, 5).
+  # Planted, the count is owed over any bracket.
+  "inf_canary_move_counts_under_t crate-test inf-store test:index_maint_meter a_move_under_t_or_a_kept_build_counts_nothing a move counted under T"
+  # A waiting kept index's stop is left out of the count (rule 4). Planted, it ends the count,
+  # and the build converges over a document no served index holds beside it.
+  "inf_canary_move_kept_stop_ends crate-test inf-store test:index_maint_meter a_move_the_build_cannot_hold_beside_any_kept_parks_it the build converged over a document no served index holds beside it"
+  # A held role's stop notes nothing (rule 3). Planted, it notes the build, which parks for a
+  # document the held cannot hold.
+  "inf_canary_move_notes_past_held crate-test inf-store test:index_maint_meter a_kept_stop_in_a_move_leaves_the_build_walking the build parked for a document the held cannot hold"
+  "inf_canary_move_notes_past_held crate-test inf-store test:index_maint_meter a_holder_past_b_ends_the_move_count the build parked for a document the held cannot hold"
+  # A held role's stop refuses nothing (rule 3). Planted, it refuses the `RENAME`.
+  "inf_canary_move_refuses_held crate-test inf-store test:index_maint_meter a_kept_stop_in_a_move_leaves_the_build_walking the move refused"
+  "inf_canary_move_refuses_held crate-test inf-store test:index_maint_meter a_holder_past_b_ends_the_move_count the move refused"
+  # A skip puts the sums back where they stood (rule 4). Planted, the skipped index's partial
+  # entries stay on the sums and note the build at the entry cap.
+  "inf_canary_move_skip_keeps_sums crate-test inf-store test:index_maint_meter a_skipped_kept_index_spends_nothing_and_keeps_its_bit a skipped index's partial entries noted the build"
+  # A skip goes on from where the count stood (rule 4). Planted, the count begins again without
+  # the skipped index: the holders are paid again, past the count's work bound on one row and
+  # past one walk an index on the other.
+  "inf_canary_move_skip_recounts crate-test inf-store test:index_maint_meter a_skipped_kept_index_spends_nothing_and_keeps_its_bit a move's count charged"
+  "inf_canary_move_skip_recounts crate-test inf-store test:index_maint_meter two_skips_spend_within_their_line the count began again"
+  # A skip puts the meter back where it stood (rule 4). Planted, the meter stays spent, and the
+  # build is noted for a document it holds beside the rest.
+  "inf_canary_move_skip_spends crate-test inf-store test:index_maint_meter a_skipped_kept_index_spends_nothing_and_keeps_its_bit the build parked for a document it holds beside the rest"
+  "inf_canary_move_skip_spends crate-test inf-store test:index_maint_meter two_skips_spend_within_their_line the build parked for a document it holds beside the rest"
+  # A skip takes no bit (rule 4). Planted, it clears the skipped index's *kept*, and a write the
+  # holders and it cannot hold is admitted.
+  "inf_canary_move_skip_strikes crate-test inf-store test:index_maint_meter a_skipped_kept_index_spends_nothing_and_keeps_its_bit a write the skipped index cannot hold admitted"
+  # A `RENAME` under a first build counts the moved state for it (rule 1). Planted, the count
+  # returns at once: the build converges over the moved document, and a served index parks at
+  # its own walk; the schedule's judge sees the build converge where its count was owed.
+  "inf_canary_move_unmeasured crate-test inf-store test:index_maint_meter a_move_under_a_build_keeps_the_served_index parked a served index"
+  "inf_canary_move_unmeasured crate-test inf-store test:index_maint_schedule a_schedule_keeps_every_index_state_judged a builder converged over a moved document it was not counted for"
   # A named reservation dropped unpublished advances its slot's generation (ADR-0194 D1 with
   # A2), so the handle it named names no later occupant. Planted, the drop keeps the
   # generation, and the next named reservation of the slot names the same handle.
@@ -2129,6 +2170,9 @@ ordered_rows=(
   # Planted, it sends none, and a waiting worker sleeps with the message
   # queued.
   "inf_canary_post_rings_no_wake loom inf-foundation loom_the_worker_never_waits_with_a_job_published_or_a_message_queued LOST_WAKE:"
+  # Every admit's refusal is counted once on the live lane, none in a replay (ADR-0227 D8, D19).
+  # Planted, the add sits on the replay's arm: the live refusals read 0, the replay's 1.
+  "inf_canary_prospect_refused_on_replay crate-test inf-store test:index_prospect every_admit_refusal_is_counted_once unequal to the refused admits"
   # A document write's post-image is evaluated at its admit, and over a cap it is refused there
   # (ADR-0223 D5, I10). Planted, `prospect` stages nothing, the post-image is left to the
   # commit-half, and the write is admitted.
