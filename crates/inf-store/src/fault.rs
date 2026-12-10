@@ -50,6 +50,11 @@
 //!   holds, so the write fails with a typed `ReserveIds` (a limit, not memory: no retry passes
 //!   until the index shrinks or is rebuilt), and document, index and accounting are unchanged
 //!   (ADR-0139 A1.4)
+//! - `idx_leg_freeze_fail` — `DocStore::write_frozen` (a tree-form record's stored bytes frozen
+//!   into an index leg's reply frame, after the freeze wrote them) — the freeze fails after part
+//!   of the frame is written: `out` is cut back to its length before the call and the store's
+//!   error returned, so the leg answers the statement's error line with its frame cleared,
+//!   nothing of it pasted
 
 pub const IDX_RESERVE_REFUSE: &str = "idx_reserve_refuse";
 pub const IDX_APPLY_TRIP: &str = "idx_apply_trip";
@@ -60,6 +65,7 @@ pub const IDX_HEAP_FULL: &str = "idx_heap_full";
 pub const IDX_NEW_SIDE_BUILD_REFUSE: &str = "idx_new_side_build_refuse";
 pub const IDX_ADMIT_BUILD_REFUSE: &str = "idx_admit_build_refuse";
 pub const IDX_VALIDATE_REFUSE: &str = "idx_validate_refuse";
+pub const IDX_LEG_FREEZE_FAIL: &str = "idx_leg_freeze_fail";
 
 /// Inventory for the CI coverage check.
 pub const ALL: &[&str] = &[
@@ -72,4 +78,5 @@ pub const ALL: &[&str] = &[
     IDX_NEW_SIDE_BUILD_REFUSE,
     IDX_ADMIT_BUILD_REFUSE,
     IDX_VALIDATE_REFUSE,
+    IDX_LEG_FREEZE_FAIL,
 ];

@@ -153,6 +153,9 @@ pub struct NodeState {
     /// scratch and its answers' room, flushed by MAINTAIN.
     pub wire_buffers_bytes: Cell<u64>,
     pub conn_state_bytes: Cell<u64>,
+    /// The cell's `INF.QL` leg frame: its bytes' capacity and its freeze
+    /// stacks, reserved with the plane and flushed by MAINTAIN.
+    pub query_leg_frame_bytes: Cell<u64>,
     /// The cell's producer streams in use (ADR-0229 D3), flushed by
     /// MAINTAIN.
     pub reply_streams_in_use: Cell<u64>,
@@ -664,7 +667,8 @@ pub(crate) fn memory_gauges_of(
     crate::control::MemoryGauges {
         used_bytes: report.attributed_bytes()
             + node.wire_buffers_bytes.get()
-            + node.conn_state_bytes.get(),
+            + node.conn_state_bytes.get()
+            + node.query_leg_frame_bytes.get(),
         pool_used_bytes: ks.pool_used_bytes(),
         docs_live: report.docs_live,
         doc_tape_bytes: report.doc_tape_bytes,
@@ -676,6 +680,7 @@ pub(crate) fn memory_gauges_of(
         doc_path_cache_bytes: report.doc_path_cache_bytes,
         idx_tree_bytes: report.idx_tree_bytes,
         idx_slack_bytes: report.idx_slack_bytes,
+        query_leg_frame_bytes: node.query_leg_frame_bytes.get(),
         pubsub_barrier_holds: node.pubsub_barrier_holds_cell.get(),
         pubsub_reserved_skips: node.pubsub_reserved_skips_cell.get(),
         db_keys,

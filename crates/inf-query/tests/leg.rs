@@ -17,7 +17,7 @@ use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_query::access::RangeEdge;
-use inf_query::leg::{LegError, LegRequest, LegResume, LegSink, run_leg};
+use inf_query::leg::{LegError, LegRequest, LegResume, LegSink, Unfit, run_leg};
 use inf_query::merge::{OrderKey, seek_for};
 use inf_query::page::PageEnd;
 use inf_store::{
@@ -80,6 +80,9 @@ fn fixture(docs: &[(&[u8], i64, Option<Nanos>)]) -> Keyspace {
     ks
 }
 
+/// The test sink's allowance, as wide as the server's leg reply.
+const ROOM: usize = 64 << 10;
+
 /// A reply's charge for an item: its three lengths and a byte of framing
 /// each, which the codec's measure exceeds; a stub's body is 8 bytes.
 fn item_bytes(key: usize, pk: usize, stored: Option<usize>) -> usize {
@@ -92,10 +95,8 @@ fn request<'r>(lo: &'r RangeEdge, hi: &'r RangeEdge) -> LegRequest<'r> {
         hi,
         residual: None,
         resume: None,
-        items: 100,
+        items: core::num::NonZeroU32::new(100).expect("a hundred"),
         limit_remaining: None,
-        bytes_max: 64 << 10,
-        item_bytes,
         now_ms: T0.0 / 1_000_000,
     }
 }
@@ -123,14 +124,17 @@ struct LegPage {
 
 /// The test's sink: one frame the store writes every inline match into, as
 /// the server's does; each match's bytes are read back from the frame at
-/// the next call. `closed` counts closes, which the leg makes exactly once.
+/// the next call. It holds the allowance as the server's step writer does,
+/// charging `item_bytes` before an item opens and refusing a stub beside
+/// an item. `closed` is set by `close`, which takes the sink.
 #[derive(Default)]
 struct Collect {
     frame: Vec<u8>,
     freeze: FreezeScratch,
+    room: usize,
     open: Option<(Vec<u8>, Vec<u8>, usize)>,
     items: Vec<LegItem>,
-    closed: Vec<(PageEnd, Frontier)>,
+    closed: Option<(PageEnd, Frontier)>,
 }
 
 type Frontier = Option<(Vec<u8>, Vec<u8>)>;
@@ -144,35 +148,64 @@ impl Collect {
     }
 }
 
-impl LegSink for Collect {
-    fn inline(&mut self, key: &[u8], pk: &[u8], _: usize) -> (&mut Vec<u8>, &mut FreezeScratch) {
-        self.settle();
-        self.open = Some((key.to_vec(), pk.to_vec(), self.frame.len()));
-        (&mut self.frame, &mut self.freeze)
+impl Collect {
+    fn with_room(room: usize) -> Collect {
+        Collect { room, ..Collect::default() }
     }
 
-    fn stub(&mut self, key: &[u8], pk: &[u8], stored_len: u64) {
+    fn charge(&mut self, cost: usize, crowded: bool) -> Result<(), Unfit> {
+        if crowded {
+            return Err(Unfit);
+        }
+        self.room = self.room.checked_sub(cost).ok_or(Unfit)?;
+        Ok(())
+    }
+}
+
+impl LegSink for Collect {
+    type Closed = Collect;
+
+    fn inline(
+        &mut self,
+        key: &[u8],
+        pk: &[u8],
+        stored_len: usize,
+    ) -> Result<(&mut Vec<u8>, &mut FreezeScratch), Unfit> {
         self.settle();
+        let stubbed = self.items.iter().any(|item| matches!(item.body, LegBody::Stub { .. }));
+        self.charge(item_bytes(key.len(), pk.len(), Some(stored_len)), stubbed)?;
+        self.open = Some((key.to_vec(), pk.to_vec(), self.frame.len()));
+        Ok((&mut self.frame, &mut self.freeze))
+    }
+
+    fn stub(&mut self, key: &[u8], pk: &[u8], stored_len: u64) -> Result<(), Unfit> {
+        self.settle();
+        self.charge(item_bytes(key.len(), pk.len(), None), !self.items.is_empty())?;
         let body = LegBody::Stub { stored_len };
         self.items.push(LegItem { key: key.to_vec(), pk: pk.to_vec(), body });
+        Ok(())
     }
 
-    fn close(&mut self, end: PageEnd, frontier: Option<(&[u8], &[u8])>) {
+    fn close(mut self, end: PageEnd, frontier: Option<(&[u8], &[u8])>) -> Collect {
         self.settle();
-        self.closed.push((end, frontier.map(|(k, p)| (k.to_vec(), p.to_vec()))));
+        self.closed = Some((end, frontier.map(|(k, p)| (k.to_vec(), p.to_vec()))));
+        self
     }
 }
 
 fn leg(ks: &mut Keyspace, request: &LegRequest<'_>) -> Result<LegPage, LegError> {
+    leg_in(ks, request, ROOM)
+}
+
+/// The leg into a sink whose allowance is `room`.
+fn leg_in(ks: &mut Keyspace, request: &LegRequest<'_>, room: usize) -> Result<LegPage, LegError> {
     #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
     let mut meter = EntryMeter::new();
-    let mut sink = Collect::default();
     let read = ks.with_index(NS, BINDING, request.now_ms, |view| {
-        run_leg(view, request, &mut meter, &mut sink)
+        run_leg(view, request, &mut meter, Collect::with_room(room))
     });
-    read.expect("the binding holds and the copy serves").expect("the store and its copy exist")?;
-    assert_eq!(sink.closed.len(), 1, "a leg that answers closes its page once");
-    let (end, frontier) = sink.closed.pop().expect("closed once");
+    let sink = read.expect("the binding holds").expect("the store and its copy exist")?;
+    let (end, frontier) = sink.closed.expect("a leg that answers closes its page");
     Ok(LegPage { end, frontier, items: sink.items })
 }
 
@@ -208,12 +241,11 @@ fn a_leg_writes_its_matches_once_into_one_frame() {
     let (lo, hi) = (RangeEdge::Unbounded, RangeEdge::Unbounded);
     #[allow(clippy::disallowed_methods, reason = "meter: one a leg, as a command's")]
     let mut meter = EntryMeter::new();
-    let mut sink = Collect::default();
     let request = request(&lo, &hi);
     let read = ks.with_index(NS, BINDING, request.now_ms, |view| {
-        run_leg(view, &request, &mut meter, &mut sink)
+        run_leg(view, &request, &mut meter, Collect::with_room(ROOM))
     });
-    read.expect("serves").expect("exists").expect("a page");
+    let sink = read.expect("serves").expect("exists").expect("a page");
     let expected: Vec<u8> = [stored(1), stored(2), stored(3)].concat();
     assert_eq!(sink.frame, expected, "each match written once, in T, into the one frame");
 }
@@ -225,11 +257,11 @@ fn a_leg_ends_at_its_chunk_or_its_limit() {
     let mut ks = fixture(&docs);
     let all = RangeEdge::Unbounded;
     let mut chunk = request(&all, &all);
-    chunk.items = 2;
+    chunk.items = core::num::NonZeroU32::new(2).expect("two");
     let page = leg(&mut ks, &chunk).expect("a page");
     assert_eq!((page.end, page.items.len()), (PageEnd::Budget, 2));
     assert_eq!(page.frontier, Some((enc(2), b"b".to_vec())));
-    chunk.limit_remaining = Some(1);
+    chunk.limit_remaining = Some(core::num::NonZeroU32::MIN);
     let page = leg(&mut ks, &chunk).expect("a page");
     assert_eq!((page.end, pks(&page)), (PageEnd::Limit, vec![b"a".to_vec()]));
 }
@@ -242,9 +274,8 @@ fn a_match_over_the_allowance_ends_the_leg_before_it() {
     let docs: [(&[u8], i64, Option<Nanos>); 2] = [(b"a", 1, None), (b"b", 2, None)];
     let mut ks = fixture(&docs);
     let all = RangeEdge::Unbounded;
-    let mut tight = request(&all, &all);
-    tight.bytes_max = item_bytes(enc(1).len(), 1, Some(stored(1).len()));
-    let page = leg(&mut ks, &tight).expect("a page");
+    let tight = item_bytes(enc(1).len(), 1, Some(stored(1).len()));
+    let page = leg_in(&mut ks, &request(&all, &all), tight).expect("a page");
     assert_eq!((page.end, pks(&page)), (PageEnd::Budget, vec![b"a".to_vec()]));
     assert_eq!(page.frontier, Some((enc(1), b"a".to_vec())), "F stays before the unfit match");
 }
@@ -256,14 +287,24 @@ fn a_first_match_over_the_allowance_is_a_stub() {
     let docs: [(&[u8], i64, Option<Nanos>); 2] = [(b"a", 1, None), (b"b", 2, None)];
     let mut ks = fixture(&docs);
     let all = RangeEdge::Unbounded;
-    let mut none = request(&all, &all);
-    none.bytes_max = 0;
-    let page = leg(&mut ks, &none).expect("a page");
+    let stub = item_bytes(enc(1).len(), 1, None);
+    let page = leg_in(&mut ks, &request(&all, &all), stub).expect("a page");
     let stored_len = u64::try_from(stored(1).len()).expect("small");
     assert_eq!(page.end, PageEnd::Budget);
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].body, LegBody::Stub { stored_len });
     assert_eq!(page.frontier, Some((enc(1), b"a".to_vec())));
+}
+
+/// A first match the sink refuses even as a stub has no page that can
+/// carry it: the leg answers `Unfit`, never a page that consumed nothing.
+#[test]
+fn a_first_match_no_stub_fits_is_unfit() {
+    let docs: [(&[u8], i64, Option<Nanos>); 1] = [(b"a", 1, None)];
+    let mut ks = fixture(&docs);
+    let all = RangeEdge::Unbounded;
+    let under = item_bytes(enc(1).len(), 1, None) - 1;
+    assert_eq!(leg_in(&mut ks, &request(&all, &all), under), Err(LegError::Unfit));
 }
 
 /// TTL truth beats index staleness: an expired record under its entry is
@@ -292,7 +333,8 @@ fn ws_own_cell_resumes_within_its_group_after_its_record() {
     let docs: [(&[u8], i64, Option<Nanos>); 3] = [(&x, 5, None), (&y, 5, None), (b"z", 6, None)];
     let mut ks = fixture(&docs);
     let all = RangeEdge::Unbounded;
-    let first = leg(&mut ks, &LegRequest { items: 1, ..request(&all, &all) }).expect("a page");
+    let one = LegRequest { items: core::num::NonZeroU32::MIN, ..request(&all, &all) };
+    let first = leg(&mut ks, &one).expect("a page");
     assert_eq!(pks(&first), vec![x.clone()], "the group in full-key order");
     let entry_ref = PkRef::from_key_hash(KeyHasher::default().hash(&x));
     let (key, cell) = (first.items[0].key.clone(), CellId(0));

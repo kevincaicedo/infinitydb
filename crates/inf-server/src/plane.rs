@@ -633,7 +633,7 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     #[cfg(feature = "doc")]
     producer: Rc<StreamMark>,
     /// The one frame an `INF.QL` leg on this cell writes its reply into,
-    /// reused leg after leg: at most one chunk retained.
+    /// reused leg after leg: `QL_LEG_FRAME_BYTES_MAX`, reserved here.
     #[cfg(feature = "query")]
     query_leg_frame: RefCell<query::query_leg::LegFrame>,
     /// Accept hand-off (ADR-0128, lane L11 N19): where the kernel does
@@ -1396,7 +1396,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 #[cfg(feature = "doc")]
                 producer,
                 #[cfg(feature = "query")]
-                query_leg_frame: RefCell::new(query::query_leg::LegFrame::default()),
+                query_leg_frame: RefCell::new(query::query_leg::LegFrame::reserved()),
                 accept_handoff: Cell::new(false),
                 handoff_next: Cell::new(0),
                 adopted: RefCell::new(Vec::new()),

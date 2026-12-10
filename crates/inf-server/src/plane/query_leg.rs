@@ -21,25 +21,45 @@ use inf_doc::FreezeScratch;
 use inf_doc::path::EntryMeter;
 use inf_fabric::{
     HeadOverGap, LegEnd, LegPosition, LegRefusal, PageReply, PageReplyWriter, QueryLeg,
-    QueryResume, QuerySeek, encode_page_reply, page_item_len,
+    QueryResume, QuerySeek, encode_page_reply,
 };
 use inf_query::access::{AccessProgram, AccessStep, Projection};
-use inf_query::leg::{LegError, LegRequest, LegResume, LegSink, run_leg};
+use inf_query::leg::{LegError, LegRequest, LegResume, LegSink, Unfit, run_leg};
 use inf_query::page::{PageEnd, Seek};
 use inf_query::predicate::PredicateVm;
 use inf_store::{IndexBinding, IndexReadRefusal};
 use inf_wire::Refusal;
 
 use super::*;
-use crate::limits::{QL_LEG_BYTES_MAX, QL_LEG_HEADER_BYTES_MAX};
+use crate::limits::{QL_LEG_BYTES_MAX, QL_LEG_FRAME_BYTES_MAX, QL_LEG_HEADER_BYTES_MAX};
 
 /// The plane's one leg frame, reused leg after leg on its cell: the reply's
-/// bytes and the freeze frames a tree-form match borrows. Its capacity is
-/// at most one chunk, `QL_LEG_HEADER_BYTES_MAX` + `QL_LEG_BYTES_MAX`.
-#[derive(Default)]
+/// bytes and the freeze frames a tree-form match borrows. Both are reserved
+/// when the plane is built and never grow: the bytes at
+/// `QL_LEG_FRAME_BYTES_MAX`, which no leg passes since the step writer
+/// refuses an item past the allowance; the stacks at a stored document's
+/// depth.
 pub(in crate::plane) struct LegFrame {
     bytes: Vec<u8>,
     freeze: FreezeScratch,
+}
+
+impl LegFrame {
+    pub(in crate::plane) fn reserved() -> LegFrame {
+        // The plant: the frame grows lazily, by its legs' paths.
+        let bytes = if cfg!(inf_canary_leg_frame_unreserved) {
+            Vec::new()
+        } else {
+            Vec::with_capacity(QL_LEG_FRAME_BYTES_MAX)
+        };
+        LegFrame { bytes, freeze: FreezeScratch::with_stacks_reserved() }
+    }
+
+    /// The bytes the frame retains between legs, the cell's
+    /// `query_leg_frame_bytes` (L5): its capacity and the freeze stacks'.
+    pub(in crate::plane) fn retained_bytes(&self) -> usize {
+        self.bytes.capacity() + self.freeze.bytes()
+    }
 }
 
 /// What a leg answers its coordinator.
@@ -50,37 +70,38 @@ enum Answer {
     Error(&'static str),
 }
 
-/// A leg's sink: the codec's step writer over the plane's leg frame.
+/// A leg's sink: the codec's step writer over the plane's leg frame, which
+/// holds the reply's allowance.
 struct FrameSink<'f> {
     writer: PageReplyWriter<'f>,
     freeze: &'f mut FreezeScratch,
-    /// The reply's first byte, once the leg closed its page.
-    start: Option<Result<usize, HeadOverGap>>,
 }
 
 impl LegSink for FrameSink<'_> {
+    /// The reply's first byte in the frame.
+    type Closed = Result<usize, HeadOverGap>;
+
     fn inline(
         &mut self,
         key: &[u8],
         pk: &[u8],
         stored_len: usize,
-    ) -> (&mut Vec<u8>, &mut FreezeScratch) {
-        (self.writer.inline_item(LegPosition { key, pk }, stored_len), &mut *self.freeze)
+    ) -> Result<(&mut Vec<u8>, &mut FreezeScratch), Unfit> {
+        let frame = self.writer.inline_item(LegPosition { key, pk }, stored_len);
+        Ok((frame.map_err(|_| Unfit)?, &mut *self.freeze))
     }
 
-    fn stub(&mut self, key: &[u8], pk: &[u8], stored_len: u64) {
-        self.writer.stub_item(LegPosition { key, pk }, stored_len);
+    fn stub(&mut self, key: &[u8], pk: &[u8], stored_len: u64) -> Result<(), Unfit> {
+        self.writer.stub_item(LegPosition { key, pk }, stored_len).map_err(|_| Unfit)
     }
 
-    fn close(&mut self, end: PageEnd, frontier: Option<(&[u8], &[u8])>) {
+    fn close(self, end: PageEnd, frontier: Option<(&[u8], &[u8])>) -> Self::Closed {
         let end = match end {
             PageEnd::Exhausted => LegEnd::Exhausted,
             PageEnd::Limit => LegEnd::Limit,
             PageEnd::Budget => LegEnd::Budget,
         };
-        let frontier = frontier.map(|(key, pk)| LegPosition { key, pk });
-        debug_assert!(self.start.is_none(), "a leg closes its page once");
-        self.start = Some(self.writer.finish(end, frontier));
+        self.writer.finish(end, frontier.map(|(key, pk)| LegPosition { key, pk }))
     }
 }
 
@@ -104,14 +125,8 @@ pub(in crate::plane) fn handle_leg<O: PlaneObserver + 'static, F: SegmentFs + Cl
     let mut w = RespWriter::new(reply, Protocol::Resp2);
     match answer {
         Answer::Error(text) => w.error(text),
-        Answer::Frame(at) => {
-            let bytes = &frame.bytes[at..];
-            debug_assert!(
-                bytes.len() <= inf_fabric::limits::REPLY_CHUNK_BYTES_MAX,
-                "a leg's reply travels inline, one chunk"
-            );
-            w.encoded(bytes);
-        }
+        // The writer's allowance and gap are one chunk's (`QL_LEG_BYTES_MAX`).
+        Answer::Frame(at) => w.encoded(&frame.bytes[at..]),
     }
     let outcome = reply.outcome();
     staged.push((from, token, StagedReply::Bytes(start, scratch.len(), outcome)));
@@ -142,7 +157,7 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     shared: &Shared<O, F>,
     program: &[u8],
     resume: Option<QueryResume<'_>>,
-    items: u32,
+    items: NonZeroU32,
     limit: Option<NonZeroU32>,
     frame: &mut LegFrame,
 ) -> Option<Answer> {
@@ -157,9 +172,6 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         Projection::Documents => {}
         Projection::Count => return None,
     }
-    if items == 0 {
-        return None;
-    }
     let residual = access.residual.as_ref().map(PredicateVm::new);
     let request = LegRequest {
         lo: &lo,
@@ -167,9 +179,7 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         residual: residual.as_ref(),
         resume: resume.map(|r| LegResume { seek: seek_of(r.seek), key: r.key, pk: r.pk }),
         items,
-        limit_remaining: limit.map(NonZeroU32::get),
-        bytes_max: QL_LEG_BYTES_MAX,
-        item_bytes: page_item_len,
+        limit_remaining: limit,
         now_ms: shared.now.get().0 / 1_000_000,
     };
     #[allow(clippy::disallowed_methods, reason = "meter: one a command on its cell (ADR-0217 D6)")]
@@ -177,16 +187,15 @@ fn answer<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let LegFrame { bytes, freeze } = frame;
     bytes.clear();
     let read = shared.store.borrow_mut().with_index(access.ns, binding, request.now_ms, |view| {
-        let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX);
-        let mut sink = FrameSink { writer, freeze, start: None };
-        run_leg(view, &request, &mut meter, &mut sink).map(|()| sink.start)
+        let writer = PageReplyWriter::begin(bytes, QL_LEG_HEADER_BYTES_MAX, QL_LEG_BYTES_MAX);
+        run_leg(view, &request, &mut meter, FrameSink { writer, freeze })
     });
     Some(match read {
         // No store of the namespace or no copy of the index here: no entry.
         Ok(None) => whole(bytes, LegEnd::Exhausted),
-        Ok(Some(Ok(Some(Ok(start))))) => Answer::Frame(start),
-        Ok(Some(Ok(Some(Err(HeadOverGap)) | None))) => {
-            debug_assert!(false, "a leg's head fits its bound, and a page it ran is closed");
+        Ok(Some(Ok(Ok(start)))) => Answer::Frame(start),
+        Ok(Some(Ok(Err(HeadOverGap)))) => {
+            debug_assert!(false, "a leg's head fits its bound");
             dropped(bytes, ERR_LEG_INTERNAL)
         }
         Ok(Some(Err(error))) => dropped(bytes, error_text(error)),
@@ -252,6 +261,9 @@ fn error_text(error: LegError) -> &'static str {
         // The gate answers a finding's refusal whatever the read returned;
         // only a planted resolver that records none reaches here.
         LegError::Found => ERR_LEG_INTERNAL,
+        // The longest stub fits the allowance (`QL_LEG_BYTES_MAX`'s const
+        // assertion), so no leg here reaches it.
+        LegError::Unfit => ERR_LEG_INTERNAL,
     }
 }
 

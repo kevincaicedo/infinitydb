@@ -1,5 +1,7 @@
 //! Cell-owned query resource limits and their refusal boundaries (ADR-0146).
 
+use core::num::NonZeroU32;
+
 /// Statement cache entries per cell. Larger requests are refused before
 /// allocation; zero disables caching (ADR-0146 D1).
 pub const STATEMENT_CACHE_ENTRIES_MAX: u16 = 4096;
@@ -23,11 +25,11 @@ pub const QL_PREDICATE_FUEL: u64 = 1 << 20;
 /// Owner: an `INF.QL` leg's page step. Crossing: the leg ends `Budget` and
 /// the page carries a cursor. The value is `.SCAN`'s work bound per leg
 /// (ADR-0142 D7, `QL_SCAN_WORK_MAX`), so both legs of a cell cost alike.
-pub const QL_SCAN_QUOTA: u32 = 2_048;
+pub const QL_SCAN_QUOTA: NonZeroU32 = NonZeroU32::MIN.saturating_add(2_048 - 1);
 // A page resumed `Within` its frontier's entry re-reads that entry, so it
 // needs one more to consume one: a quota of 1 would end every such page
 // `Budget` with no position.
-const _: () = assert!(QL_SCAN_QUOTA >= 2, "a resumed page reads its entry and one more");
+const _: () = assert!(QL_SCAN_QUOTA.get() >= 2, "a resumed page reads its entry and one more");
 
 /// Bytes of an `INF.QL` cursor token before base64 (ADR-0142 D4, D7, A2.3)
 /// at its longest, a count drain's: the 24-byte header, `index_id` 4,
@@ -51,11 +53,11 @@ const _: () = assert!(QL_CURSOR_TEXT_MAX == 1_768, "the cursor's text is 1,768 c
 /// Items one `INF.QL` page emits (ADR-0142 D7's page items), the default
 /// and the bound a configured value may not pass. Owner: the coordinator's
 /// merge. Crossing: the page ends with a cursor.
-pub const QL_PAGE_ITEMS: u32 = 100;
+pub const QL_PAGE_ITEMS: NonZeroU32 = NonZeroU32::MIN.saturating_add(100 - 1);
 /// The most a page's items may be configured to: the frame's body header
 /// is sized by it.
 pub const QL_PAGE_ITEMS_MAX: u32 = 1_000;
-const _: () = assert!(QL_PAGE_ITEMS >= 1 && QL_PAGE_ITEMS <= QL_PAGE_ITEMS_MAX, "a page's items");
+const _: () = assert!(QL_PAGE_ITEMS.get() <= QL_PAGE_ITEMS_MAX, "a page's items");
 
 /// `B`, the encoded bytes items add to a page that holds one (ADR-0142 D1,
 /// D7): each pair's key and document bulks, measured before the pair is

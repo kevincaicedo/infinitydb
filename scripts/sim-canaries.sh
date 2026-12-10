@@ -1947,6 +1947,9 @@ ordered_rows=(
   # Planted, the drop leaves both: the hold reads it waiting, the routes fill, and a gate of 8
   # answers full.
   "inf_canary_keyed_route_kept_on_drop crate-test inf-runtime lib a_dropped_keyed_wait_leaves_no_route route-kept-on-drop"
+  # A cell's leg frame is reserved at its bound when the plane is built and never grows: its
+  # gauge reads the reserve before any leg and after the widest. Planted, the frame grows lazily.
+  "inf_canary_leg_frame_unreserved crate-test inf-server lib the_leg_frame_retains_its_reserve_leg_after_leg a node that ran no leg"
   # A leg's match that does not fit while the leg holds an item is not consumed: the frontier
   # stays before it and the next page meets it (ADR-0141 D4). Planted, the frontier passes it.
   "inf_canary_leg_passes_unfit crate-test inf-query test:leg a_match_over_the_allowance_ends_the_leg_before_it F stays before the unfit match"
@@ -2037,6 +2040,7 @@ ordered_rows=(
   # A merge whose progress invariant breaks answers its typed `Stuck`, the statement's
   # error, never `Done`. Planted, the stuck arms close the page `Done`.
   "inf_canary_merge_stuck_closes_done crate-test inf-query test:merge_model an_open_bound_with_nothing_consumed_is_stuck_not_done assertion"
+  "inf_canary_merge_stuck_closes_done crate-test inf-query test:merge_model a_step_before_the_stubs_answer_is_stuck assertion"
   # COPY's mini-bracket holds the cell's guard around its own begin and commit (ADR-0139 A1.1).
   # Planted, it begins with no guard, and the begin site's check finds it.
   "inf_canary_mini_skips_guard crate-test inf-store test:index_prospect a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted holds the cell's guard"
@@ -2204,12 +2208,18 @@ ordered_rows=(
   # A read's alias walk past a limit refuses LimitReached and nothing rebuilds (ADR-0215 D5).
   # Planted, the walk takes the stale entry's lost path, and the read answers the window.
   "inf_canary_page_alias_over_rebuilds crate-test inf-store test:index_read an_alias_walk_past_a_limit_refuses_and_closes_nothing the first read logs"
+  # The step writer holds a leg's allowance: an item past it is refused before it writes
+  # (ADR-0142 A1.3). Planted, the allowance is not charged and the item is written.
+  "inf_canary_page_allowance_uncharged crate-test inf-fabric lib an_item_past_the_allowance_is_refused_before_it_writes one byte past the allowance"
   # The read gate refuses a copy that does not serve before its tree is read (ADR-0215 D5).
   # Planted, the gate reads no state, and a walking copy serves.
   "inf_canary_page_closed_serves crate-test inf-store test:index_read a_copy_that_does_not_serve_is_refused_before_its_tree_is_read a walking copy refuses"
   # A leg's reply is written in steps into one frame, its head right-aligned in its gap
   # (ADR-0024 A1.2). Planted, the head at the gap's start, the spare bytes before the items.
   "inf_canary_page_head_left_aligned crate-test inf-fabric lib page_replies_round_trip_at_their_measured_length the step writer's reply is the whole form's bytes"
+  # An open leg names its frontier (ADR-0141 D4): the decoder refuses one that does not.
+  # Planted, the shape rule admits it, and the next page has no place to resume.
+  "inf_canary_page_open_without_frontier crate-test inf-fabric lib page_replies_refuse_a_shape_no_leg_sends an open end names its frontier"
   # ADR-0141 D3 step 4: a leg checks its range's upper edge before its scan quota. Planted, the
   # quota first: a quota spent at the range's last entry ends the page `Budget`.
   "inf_canary_page_quota_before_edge crate-test inf-query test:count_paging a_quota_spent_at_the_ranges_last_entry_ends_exhausted the range's end, not the quota's"
@@ -2223,6 +2233,9 @@ ordered_rows=(
   # A read that meets an entry with no member refuses and closes the index (ADR-0215 D5).
   # Planted, the empty group is stepped over and the page is served.
   "inf_canary_page_stale_stepped_over crate-test inf-store test:index_read an_entry_with_no_member_refuses_and_closes_the_index the stale entry refuses the read"
+  # A stub is its page's one item (ADR-0141 D4): the step writer refuses one beside an item.
+  # Planted, the stub follows the item.
+  "inf_canary_page_stub_crowded crate-test inf-fabric lib a_stub_stands_alone_in_its_page a stub after an item"
   # ADR-0229 D7 (K16): a fan leg draws on the general bytes and waits there.
   "inf_canary_pair_fan_leg_general crate-test inf-server lib a_fan_leg_never_waits_on_general_bytes the leg waited on bytes"
   # In DST (ADR-0229 F11): two cells publish maximum messages to each other's channels and the

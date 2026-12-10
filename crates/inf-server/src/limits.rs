@@ -299,6 +299,40 @@ pub const QL_LEG_BYTES_MAX: usize =
 
 #[cfg(feature = "query")]
 const _: () = assert!(QL_LEG_HEADER_BYTES_MAX == 1_295, "the longest frontier, two tags, a count");
+#[cfg(feature = "query")]
+const _: () = assert!(
+    QL_LEG_HEADER_BYTES_MAX <= inf_fabric::limits::PAGE_HEAD_BYTES_MAX,
+    "a leg's head is inside one chunk"
+);
+// Each length of a position is a two-byte varint (under 2^14) in the
+// header's and the stub's terms.
+#[cfg(feature = "query")]
+const _: () = assert!(
+    inf_store::ORDERED_KEY_MAX < 1 << 14 && inf_store::MAX_KEY_LEN < 1 << 14,
+    "a key's length is a two-byte varint"
+);
+
+/// Bytes of the longest stub a leg's reply carries: its position at its
+/// longest, its tag and its 8-byte stored length. A leg's first match over
+/// its allowance is a stub, so the allowance holds it: a leg never meets a
+/// match no reply can carry.
+#[cfg(feature = "query")]
+const QL_LEG_STUB_BYTES_MAX: usize =
+    (2 + inf_store::ORDERED_KEY_MAX) + (2 + inf_store::MAX_KEY_LEN) + 1 + 8;
+#[cfg(feature = "query")]
+const _: () = assert!(QL_LEG_STUB_BYTES_MAX <= QL_LEG_BYTES_MAX, "a leg's first match fits a stub");
+
+/// Bytes of a cell's `INF.QL` leg frame: the head's gap, the items under
+/// [`QL_LEG_BYTES_MAX`], and one head written at the tail before it is
+/// copied into the gap, the frame's peak. Owner: the plane, one frame a
+/// cell, reserved at this when the plane is built and reused leg after
+/// leg. Crossing: none; the step writer refuses an item past the
+/// allowance, so no leg grows the frame.
+#[cfg(feature = "query")]
+pub const QL_LEG_FRAME_BYTES_MAX: usize =
+    inf_fabric::limits::REPLY_CHUNK_BYTES_MAX + QL_LEG_HEADER_BYTES_MAX;
+#[cfg(feature = "query")]
+const _: () = assert!(QL_LEG_FRAME_BYTES_MAX == 66_831, "one chunk and one head");
 
 /// Bytes of an `INF.QL` page's frame: `*2`, the cursor's bulk at its
 /// longest (`QL_CURSOR_TEXT_MAX` characters) and the body's array header

@@ -40,6 +40,11 @@ struct Doc {
     encoded_len: u64,
 }
 
+/// A count the merge takes nonzero: a zero here is the test's own bug.
+fn nonzero(n: u32) -> core::num::NonZeroU32 {
+    core::num::NonZeroU32::new(n).expect("a nonzero count")
+}
+
 struct World {
     cells: Vec<Vec<Doc>>,
     chunk: usize,
@@ -128,7 +133,7 @@ fn run(world: &World, tally: &mut Tally) -> Vec<OrderKey> {
         if left == Some(0) {
             return out;
         }
-        let room = PageRoom { limit_remaining: left, ..world.room };
+        let room = PageRoom { limit_remaining: left.map(nonzero), ..world.room };
         let legs =
             (0..world.cells.len()).map(|c| leg(world, c, w.as_ref().map(|w| sent(w, c)), left));
         let mut merge = Merge::new(legs.collect(), room, world.refill_rounds);
@@ -193,7 +198,7 @@ fn world(seed: u64) -> World {
         cell.sort_by(|a, b| a.at.cmp(&b.at));
     }
     let room = PageRoom {
-        items: 1 + u32::try_from(rng.below(6)).expect("small"),
+        items: nonzero(1 + u32::try_from(rng.below(6)).expect("small")),
         limit_remaining: None,
         bytes: 1 + rng.below(80),
     };
@@ -256,7 +261,7 @@ fn an_item_over_b_on_an_empty_page_is_emitted_alone() {
     ];
     let legs =
         vec![LegPage { cell: CellId(0), end: PageEnd::Exhausted, items, frontier: Some(at(2)) }];
-    let room = PageRoom { items: 10, limit_remaining: None, bytes: 10 };
+    let room = PageRoom { items: nonzero(10), limit_remaining: None, bytes: 10 };
     let mut merge = Merge::new(legs, room, 0);
     assert!(matches!(merge.step(), Step::Emit(LegItem { at: a, .. }) if a == at(1)));
     assert_eq!(merge.step(), Step::Close(PageClose::Resume(at(1))), "alone, then W");
@@ -269,7 +274,28 @@ fn an_item_over_b_on_an_empty_page_is_emitted_alone() {
 fn an_open_bound_with_nothing_consumed_is_stuck_not_done() {
     let legs =
         vec![LegPage { cell: CellId(0), end: PageEnd::Budget, items: vec![], frontier: None }];
-    let room = PageRoom { items: 10, limit_remaining: None, bytes: 10 };
+    let room = PageRoom { items: nonzero(10), limit_remaining: None, bytes: 10 };
     let mut merge = Merge::new(legs, room, 0);
     assert_eq!(merge.step(), Step::Stuck);
+}
+
+/// A `step` before a fetched stub's answer meets the stub again with
+/// nothing consumed: the merge answers `Stuck`, whatever the bound, never
+/// `Done` (with every leg `Exhausted`, no bound) or a resume at nothing.
+#[test]
+fn a_step_before_the_stubs_answer_is_stuck() {
+    let at = |pk: u8| OrderKey {
+        key: vec![1],
+        entry_ref: PkRef::from_key_hash(0),
+        cell: CellId(0),
+        pk: vec![pk],
+    };
+    for end in [PageEnd::Budget, PageEnd::Exhausted] {
+        let stub = LegItem { at: at(1), shipped: Shipped::Stub { stored_len: 100 } };
+        let leg = LegPage { cell: CellId(0), end, items: vec![stub], frontier: Some(at(1)) };
+        let room = PageRoom { items: nonzero(10), limit_remaining: None, bytes: 10 };
+        let mut merge = Merge::new(vec![leg], room, 0);
+        assert_eq!(merge.step(), Step::FetchStub(at(1)), "the stub, first in T");
+        assert_eq!(merge.step(), Step::Stuck, "a step before its answer, {end:?}");
+    }
 }

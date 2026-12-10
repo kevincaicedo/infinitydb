@@ -21,6 +21,8 @@
     )
 )]
 
+use core::num::NonZeroU32;
+
 use inf_store::{IndexKeyType, IndexTree, OrderedCursor, PkRef};
 
 use crate::access::{RangeEdge, edge_len_ok};
@@ -79,21 +81,16 @@ pub enum Verdict {
     Rejected,
 }
 
-/// The candidate [`RangePager::peek`] returned, owned. [`RangePager::consume`]
-/// takes it by value, so `F` passes only a candidate the caller was shown
-/// (ADR-0141 D3 step 5).
+/// The candidate [`RangePager::peek`] showed: a token, not a copy, since
+/// its key is the pager's, read by [`RangePager::key_of`] for the call.
+/// [`RangePager::consume`] takes it by value, so `F` passes only a candidate
+/// the caller was shown (ADR-0141 D3 step 5).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Peeked {
-    key: Vec<u8>,
     entry_ref: PkRef,
 }
 
 impl Peeked {
-    #[must_use]
-    pub fn key(&self) -> &[u8] {
-        &self.key
-    }
-
     #[must_use]
     pub fn entry_ref(&self) -> PkRef {
         self.entry_ref
@@ -102,17 +99,20 @@ impl Peeked {
 
 /// Drives one leg's page over an [`IndexTree`] range. The cursor owns its
 /// pair and never borrows the tree between calls: mutation between pages,
-/// and between candidates, is the operating condition, not a hazard.
+/// and between candidates, is the operating condition, not a hazard. The
+/// shown candidate's key and `F`'s are two buffers a leg, rewritten in place
+/// and swapped, so a candidate allocates nothing once they have grown.
 pub struct RangePager {
     cursor: OrderedCursor,
     hi: RangeEdge,
-    scan_quota: u32,
+    scan_quota: NonZeroU32,
     examined: u32,
     matched: u32,
-    limit_remaining: Option<u32>,
+    limit_remaining: Option<NonZeroU32>,
     /// The candidate shown and not yet consumed: a second `peek` shows it
-    /// again, and the cursor does not move past it.
-    shown: Option<(Vec<u8>, PkRef)>,
+    /// again, and the cursor does not move past it. Its key is `shown_key`.
+    shown: Option<PkRef>,
+    shown_key: Vec<u8>,
     /// The page's end once the range ended (`Exhausted`) or the quota was
     /// spent (`Budget`): the cursor is not read again.
     ended: Option<PageEnd>,
@@ -127,8 +127,8 @@ impl RangePager {
     /// from `lo`: one clamp at the seek is a lower-edge check on every
     /// candidate (ADR-0141 D3 step 2). `limit_remaining` is the statement's
     /// `LIMIT` less the items earlier pages emitted (`None` = no `LIMIT`);
-    /// `scan_quota` bounds this page's work in entries examined (at least
-    /// one: a zero-work page is a caller bug).
+    /// `scan_quota` bounds this page's work in entries examined; both are
+    /// nonzero by type, so a zero-work page and a spent `LIMIT` page nothing.
     ///
     /// # Errors
     /// [`PageError::BadResumeKey`] for a resume key the key type refuses.
@@ -137,11 +137,9 @@ impl RangePager {
         hi: &RangeEdge,
         resume: Option<(&PagePosition, Seek)>,
         key_type: IndexKeyType,
-        scan_quota: u32,
-        limit_remaining: Option<u32>,
+        scan_quota: NonZeroU32,
+        limit_remaining: Option<NonZeroU32>,
     ) -> Result<RangePager, PageError> {
-        debug_assert!(scan_quota >= 1, "a page examines at least one entry");
-        debug_assert!(limit_remaining != Some(0), "a spent LIMIT pages nothing");
         if let Some((r, _)) = resume
             && !edge_len_ok(r.key.len(), key_type)
         {
@@ -174,6 +172,7 @@ impl RangePager {
             matched: 0,
             limit_remaining,
             shown: None,
+            shown_key: Vec::new(),
             ended: None,
             frontier: None,
         })
@@ -192,20 +191,20 @@ impl RangePager {
         reason = "bound: the quota check above returned unless `examined < scan_quota`"
     )]
     pub fn peek(&mut self, tree: &IndexTree) -> Result<Peeked, PageEnd> {
-        if let Some((key, entry_ref)) = &self.shown {
-            return Ok(Peeked { key: key.clone(), entry_ref: *entry_ref });
+        if let Some(entry_ref) = self.shown {
+            return Ok(Peeked { entry_ref });
         }
         if let Some(end) = self.ended {
             return Err(end);
         }
-        if self.limit_remaining.is_some_and(|left| self.matched >= left) {
+        if self.limit_remaining.is_some_and(|left| self.matched >= left.get()) {
             return Err(PageEnd::Limit);
         }
         // ADR-0141 D3 step 4: the upper edge before the scan quota, so a
         // quota spent at the range's last entry ends the range, not the
         // page. The entry read past the quota is not examined.
         // The plant: the quota first, so the range's end costs one more page.
-        if cfg!(inf_canary_page_quota_before_edge) && self.examined >= self.scan_quota {
+        if cfg!(inf_canary_page_quota_before_edge) && self.examined >= self.scan_quota.get() {
             self.ended = Some(PageEnd::Budget);
             return Err(PageEnd::Budget);
         }
@@ -217,14 +216,23 @@ impl RangePager {
             self.ended = Some(PageEnd::Exhausted);
             return Err(PageEnd::Exhausted);
         }
-        if self.examined >= self.scan_quota {
+        if self.examined >= self.scan_quota.get() {
             self.ended = Some(PageEnd::Budget);
             return Err(PageEnd::Budget);
         }
         self.examined += 1;
-        let key = key.to_vec();
-        self.shown = Some((key.clone(), entry_ref));
-        Ok(Peeked { key, entry_ref })
+        self.shown_key.clear();
+        self.shown_key.extend_from_slice(key);
+        self.shown = Some(entry_ref);
+        Ok(Peeked { entry_ref })
+    }
+
+    /// The key of the candidate `peeked`, the one shown: borrowed until the
+    /// next call that moves the pager.
+    #[must_use]
+    pub fn key_of(&self, peeked: &Peeked) -> &[u8] {
+        debug_assert_eq!(self.shown, Some(peeked.entry_ref), "the candidate shown");
+        &self.shown_key
     }
 
     /// Passes the candidate `peeked`: `F` moves to it, and a match counts
@@ -235,16 +243,23 @@ impl RangePager {
     )]
     pub fn consume(&mut self, peeked: Peeked, verdict: Verdict) {
         let shown = self.shown.take();
-        debug_assert_eq!(
-            shown.as_ref().map(|(k, r)| (k.as_slice(), *r)),
-            Some((peeked.key.as_slice(), peeked.entry_ref)),
-            "consume takes the candidate peek showed"
-        );
+        debug_assert_eq!(shown, Some(peeked.entry_ref), "consume takes the candidate peek showed");
         if verdict == Verdict::Matched {
             debug_assert!(self.matched < self.examined, "one match a candidate");
             self.matched += 1;
         }
-        self.frontier = Some(PagePosition { key: peeked.key, entry_ref: peeked.entry_ref });
+        // `F` takes the shown key's buffer, and the next candidate's key is
+        // written into `F`'s old one.
+        match &mut self.frontier {
+            Some(frontier) => {
+                core::mem::swap(&mut frontier.key, &mut self.shown_key);
+                frontier.entry_ref = peeked.entry_ref;
+            }
+            None => {
+                let key = core::mem::take(&mut self.shown_key);
+                self.frontier = Some(PagePosition { key, entry_ref: peeked.entry_ref });
+            }
+        }
     }
 
     /// `F`, the last consumed pair, or `None` while nothing is consumed.

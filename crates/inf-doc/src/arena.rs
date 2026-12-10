@@ -162,7 +162,23 @@ pub struct FreezeScratch {
     walk_stack: Vec<FreezeFrame>,
 }
 
+/// Frames each freeze stack holds when reserved: a stored document is at
+/// most `DEPTH_MAX` deep, and the builder refuses one level past it.
+const FREEZE_STACK_FRAMES: usize = crate::limits::DEPTH_MAX + 1;
+
 impl FreezeScratch {
+    /// A scratch whose walk and builder stacks are reserved at
+    /// `DEPTH_MAX` + 1 frames each, so freezing a stored document never
+    /// grows them: for an owner that reserves its memory once, up front.
+    #[must_use]
+    pub fn with_stacks_reserved() -> FreezeScratch {
+        FreezeScratch {
+            out: Vec::new(),
+            builder_stack: Vec::with_capacity(FREEZE_STACK_FRAMES),
+            walk_stack: Vec::with_capacity(FREEZE_STACK_FRAMES),
+        }
+    }
+
     /// Retained heap bytes owned by this reusable checkpoint/freeze scratch.
     /// The buffers are per store and therefore part of the document memory
     /// domain even while they are empty (L5).

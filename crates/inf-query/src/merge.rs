@@ -10,6 +10,8 @@
 //! fetch, a refill's leg) before the next. It holds no store borrow and no
 //! socket, so a step may cross a suspension.
 
+use core::num::NonZeroU32;
+
 use inf_foundation::CellId;
 use inf_store::PkRef;
 
@@ -59,8 +61,8 @@ pub struct LegPage {
 /// and `B`, the encoded bytes added to a page that holds an item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageRoom {
-    pub items: u32,
-    pub limit_remaining: Option<u32>,
+    pub items: NonZeroU32,
+    pub limit_remaining: Option<NonZeroU32>,
     pub bytes: u64,
 }
 
@@ -87,9 +89,11 @@ pub enum Step {
     Refill { cell: CellId, from: Option<(OrderKey, Seek)> },
     /// The page is complete.
     Close(PageClose),
-    /// The page's progress invariant broke: an open bound with nothing
-    /// consumed. The statement's error (`-ERR internal: query page`), never
-    /// its end: a page that held a candidate does not close as `Done`.
+    /// The page's progress invariant broke, nothing consumed: an open bound
+    /// with no frontier, or an item left under `S` (a `step` before a
+    /// fetched stub's answer meets the stub again). The statement's error
+    /// (`-ERR internal: query page`), never its end: a page that held a
+    /// candidate does not close as `Done`.
     Stuck,
 }
 
@@ -119,8 +123,6 @@ impl Merge {
     /// assembly's (ADR-0142 A1.3).
     #[must_use]
     pub fn new(legs: Vec<LegPage>, room: PageRoom, refill_rounds: u32) -> Merge {
-        debug_assert!(room.items >= 1, "a page holds an item");
-        debug_assert!(room.limit_remaining != Some(0), "a spent LIMIT pages nothing");
         debug_assert!(legs.iter().all(|l| l.items.is_sorted_by(|a, b| a.at < b.at)), "legs in T");
         let legs = legs.into_iter().map(|page| Leg { page, next: 0 }).collect();
         Merge {
@@ -167,8 +169,8 @@ impl Merge {
     }
 
     fn room_left(&self) -> bool {
-        let items = self.emitted < self.room.items;
-        let limit = self.room.limit_remaining.is_none_or(|left| self.emitted < left);
+        let items = self.emitted < self.room.items.get();
+        let limit = self.room.limit_remaining.is_none_or(|left| self.emitted < left.get());
         !self.alone && items && limit
     }
 
@@ -234,14 +236,15 @@ impl Merge {
     /// `S` is left unemitted; else `S`. With every leg `Exhausted` and
     /// nothing left, or `LIMIT` spent, no cursor.
     fn close(&mut self) -> Step {
-        let limit_spent = self.room.limit_remaining.is_some_and(|left| self.emitted >= left);
+        let limit_spent = self.room.limit_remaining.is_some_and(|left| self.emitted >= left.get());
         let bound = self.safe_bound().map(|(s, _)| s.cloned());
         let left_under = self.head().is_some_and(|(item, _)| {
             bound.as_ref().is_none_or(|s| s.as_ref().is_some_and(|s| item.at <= *s))
         });
-        // The two arms with nothing consumed under an open bound cannot be
-        // reached from legs the codec admits (an open leg names its
-        // frontier); they answer the statement's error, never its end.
+        // Two arms consume nothing and answer the statement's error, never
+        // its end. An open bound with no frontier is no leg the codec admits
+        // (an open leg names its frontier); an item left under `S` is met by
+        // a `step` before a fetched stub's answer, whatever the bound.
         // The plant: the stuck arms end the statement, as `Done`.
         let stuck = if cfg!(inf_canary_merge_stuck_closes_done) {
             Step::Close(PageClose::Done)

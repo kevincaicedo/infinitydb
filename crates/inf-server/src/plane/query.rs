@@ -289,16 +289,13 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let w = resumed.as_ref().map(|c| c.resume()).map(|r| Derive::of(shared).order_key(r.key, r.pk));
     let ask = Ask {
         program: compiled.program.as_bytes(),
-        chunk: (2 * QL_PAGE_ITEMS).div_ceil(u32::from(cells.get())),
+        chunk: NonZeroU32::new((2 * QL_PAGE_ITEMS.get()).div_ceil(u32::from(cells.get())))
+            .ok_or(QlFailure::Stuck)?,
         limit,
     };
     let mut gather = Gather::new(cells);
     let legs = gather.first_round(shared, units, proto, &ask, w.as_ref()).await?;
-    let room = PageRoom {
-        items: QL_PAGE_ITEMS,
-        limit_remaining: limit.map(NonZeroU32::get),
-        bytes: QL_PAGE_BYTES_MAX,
-    };
+    let room = PageRoom { items: QL_PAGE_ITEMS, limit_remaining: limit, bytes: QL_PAGE_BYTES_MAX };
     let rounds = QL_REFILL_ROUNDS_MAX.min(QL_RECEIVERS.saturating_sub(u32::from(cells.get())));
     let mut merge = Merge::new(legs, room, rounds);
     let (close, emitted) = gather.merge(shared, units, proto, &ask, &mut merge).await?;
@@ -310,7 +307,7 @@ async fn statement<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
 /// the statement's `LIMIT` left.
 struct Ask<'p> {
     program: &'p [u8],
-    chunk: u32,
+    chunk: NonZeroU32,
     limit: Option<NonZeroU32>,
 }
 

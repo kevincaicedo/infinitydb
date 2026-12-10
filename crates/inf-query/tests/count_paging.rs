@@ -20,6 +20,20 @@ use inf_doc::path::EntryMeter;
 use inf_doc::{JsonParser, TapeDoc, path};
 use inf_query::access::{AccessStep, RangeEdge};
 use inf_query::page::{PageEnd, PageError, PagePosition, RangePager, Seek, Verdict};
+
+/// The production pager, its quota and `LIMIT` left nonzero by type: a
+/// zero here is the test's own bug, so it panics as the pager's asserts did.
+fn new_pager(
+    lo: &RangeEdge,
+    hi: &RangeEdge,
+    resume: Option<(&PagePosition, Seek)>,
+    key_type: IndexKeyType,
+    scan_quota: u32,
+    limit_remaining: Option<u32>,
+) -> Result<RangePager, PageError> {
+    let nonzero = |n: u32| core::num::NonZeroU32::new(n).expect("a test asks for work");
+    RangePager::new(lo, hi, resume, key_type, nonzero(scan_quota), limit_remaining.map(nonzero))
+}
 use inf_query::partiql::{CatalogView, CompiledStatement, compile};
 use proptest::prelude::*;
 
@@ -125,7 +139,7 @@ fn drain(pager: &mut RangePager, tree: &IndexTree) -> (Vec<(Vec<u8>, u64)>, Page
     loop {
         match pager.peek(tree) {
             Ok(peeked) => {
-                served.push((peeked.key().to_vec(), peeked.entry_ref().to_raw()));
+                served.push((pager.key_of(&peeked).to_vec(), peeked.entry_ref().to_raw()));
                 pager.consume(peeked, Verdict::Matched);
             }
             Err(end) => return (served, end),
@@ -148,7 +162,7 @@ fn run_page(
         panic!("count statements over a range compile to index ranges");
     };
     let mut pager =
-        RangePager::new(lo, hi, after(resume), IndexKeyType::I64, scan_budget, limit_remaining)
+        new_pager(lo, hi, after(resume), IndexKeyType::I64, scan_budget, limit_remaining)
             .expect("well-formed resume");
     let end = loop {
         let peeked = match pager.peek(tree) {
@@ -322,7 +336,7 @@ fn suspension_resumes_without_loss() {
     let compiled = compile(b"SELECT * FROM ns WHERE price >= 0", &catalog).expect("compiles");
     let AccessStep::IndexRange { lo, hi, .. } = &compiled.access.step else { unreachable!() };
     // Take two candidates, then suspend mid-page.
-    let mut pager = RangePager::new(lo, hi, None, IndexKeyType::I64, 100, None).expect("no resume");
+    let mut pager = new_pager(lo, hi, None, IndexKeyType::I64, 100, None).expect("no resume");
     let mut emitted: Vec<u64> = Vec::new();
     for _ in 0..2 {
         let peeked = pager.peek(&tree).expect("candidates remain");
@@ -352,15 +366,16 @@ fn peek_shows_one_candidate_until_it_is_consumed() {
     let compiled = compile(b"SELECT * FROM ns WHERE price >= 0", &catalog).expect("compiles");
     let AccessStep::IndexRange { lo, hi, .. } = &compiled.access.step else { unreachable!() };
 
-    let mut pager =
-        RangePager::new(lo, hi, None, IndexKeyType::I64, 100, Some(2)).expect("no resume");
+    let mut pager = new_pager(lo, hi, None, IndexKeyType::I64, 100, Some(2)).expect("no resume");
     let first = pager.peek(&tree).expect("a candidate");
     let again = pager.peek(&tree).expect("the same candidate");
     assert_eq!(first, again, "peek does not move the frontier");
+    let shown = pager.key_of(&again).to_vec();
     assert_eq!(pager.examined(), 1, "a candidate shown twice is examined once");
     assert!(pager.frontier().is_none(), "nothing consumed");
-    drop(again);
     pager.consume(first, Verdict::Rejected);
+    let frontier = pager.frontier().map(|f| f.key.as_slice());
+    assert_eq!(frontier, Some(shown.as_slice()), "F takes the shown key's buffer");
     let second = pager.peek(&tree).expect("a second candidate");
     assert_eq!(second.entry_ref().to_raw(), 1);
     pager.consume(second, Verdict::Matched);
@@ -371,14 +386,14 @@ fn peek_shows_one_candidate_until_it_is_consumed() {
 
     // A page that stops before a match leaves F before it: the next page,
     // sought after F, meets it again.
-    let mut pager = RangePager::new(lo, hi, None, IndexKeyType::I64, 100, None).expect("no resume");
+    let mut pager = new_pager(lo, hi, None, IndexKeyType::I64, 100, None).expect("no resume");
     let shown = pager.peek(&tree).expect("a candidate");
     pager.consume(shown, Verdict::Matched);
     let unfit = pager.peek(&tree).expect("a second candidate");
     assert_eq!(unfit.entry_ref().to_raw(), 1);
     let frontier = pager.frontier().cloned().expect("one consumed");
     let resume = Some((&frontier, Seek::After));
-    let mut next = RangePager::new(lo, hi, resume, IndexKeyType::I64, 100, None).expect("a resume");
+    let mut next = new_pager(lo, hi, resume, IndexKeyType::I64, 100, None).expect("a resume");
     assert_eq!(next.peek(&tree).map(|p| p.entry_ref().to_raw()), Ok(1), "the unfit match again");
 }
 
@@ -394,14 +409,14 @@ fn a_seek_at_a_pair_meets_it_and_after_passes_it() {
     let (lo, hi) = (RangeEdge::Unbounded, RangeEdge::Unbounded);
     let at = PagePosition { key: i64_key(7), entry_ref: pk_ref(5) };
     for (seek, first) in [(Seek::At, 5u64), (Seek::After, 9)] {
-        let mut pager = RangePager::new(&lo, &hi, Some((&at, seek)), IndexKeyType::I64, 8, None)
+        let mut pager = new_pager(&lo, &hi, Some((&at, seek)), IndexKeyType::I64, 8, None)
             .expect("8 bytes on I64");
         let shown = pager.peek(&tree).map(|p| p.entry_ref().to_raw());
         assert_eq!(shown, Ok(first), "{seek:?} at (7, 5)");
     }
     // A pair no entry holds: `At` starts at the next one, as `After` does.
     let gap = PagePosition { key: i64_key(7), entry_ref: pk_ref(4) };
-    let mut pager = RangePager::new(&lo, &hi, Some((&gap, Seek::At)), IndexKeyType::I64, 8, None)
+    let mut pager = new_pager(&lo, &hi, Some((&gap, Seek::At)), IndexKeyType::I64, 8, None)
         .expect("8 bytes on I64");
     assert_eq!(pager.peek(&tree).map(|p| p.entry_ref().to_raw()), Ok(5));
 }
@@ -438,9 +453,8 @@ fn a_quota_spent_at_the_ranges_last_entry_ends_exhausted() {
         docs.insert(&mut tree, pk, pk as i64, true);
     }
     for (hi, quota) in [(RangeEdge::Included(i64_key(2)), 3u32), (RangeEdge::Unbounded, 5)] {
-        let mut pager =
-            RangePager::new(&RangeEdge::Unbounded, &hi, None, IndexKeyType::I64, quota, None)
-                .expect("a pager over the range");
+        let mut pager = new_pager(&RangeEdge::Unbounded, &hi, None, IndexKeyType::I64, quota, None)
+            .expect("a pager over the range");
         let (served, end) = drain(&mut pager, &tree);
         assert_eq!(served.len(), quota as usize, "every entry in range is served");
         assert_eq!(end, PageEnd::Exhausted, "the range's end, not the quota's, at {quota}");
@@ -470,8 +484,8 @@ fn resume_below_the_lower_edge_serves_nothing_out_of_range() {
     assert!(compiled.access.residual.is_none(), "the conjunct folds into the range");
     let forged = PagePosition { key: i64_key(5), entry_ref: pk_ref(5) };
     let resume = Some((&forged, Seek::After));
-    let mut pager = RangePager::new(lo, hi, resume, IndexKeyType::I64, 10_000, None)
-        .expect("an 8-byte resume key");
+    let mut pager =
+        new_pager(lo, hi, resume, IndexKeyType::I64, 10_000, None).expect("an 8-byte resume key");
     let mut served: Vec<u64> = Vec::new();
     for (key, pk) in drain(&mut pager, &tree).0 {
         assert!(lo.admits_from_below(&key), "served pk {pk} below the lower edge (price > 1000)");
@@ -515,7 +529,7 @@ proptest! {
             })
             .collect();
         let mut pager =
-            RangePager::new(&lo, &hi, after(resume.as_ref()), IndexKeyType::I64, 10_000, None)
+            new_pager(&lo, &hi, after(resume.as_ref()), IndexKeyType::I64, 10_000, None)
                 .expect("8-byte resume keys");
         let (served, _) = drain(&mut pager, &tree);
         prop_assert_eq!(served, expected, "lo={:?} hi={:?} resume={:?}", lo, hi, resume);
@@ -537,7 +551,7 @@ fn a_mis_sized_resume_key_is_a_typed_error_not_a_panic() {
     let hi = RangeEdge::Unbounded;
     for bad in [0usize, 7, 9, 1025] {
         let forged = PagePosition { key: vec![0u8; bad], entry_ref: pk_ref(0) };
-        let refused = RangePager::new(&lo, &hi, after(Some(&forged)), IndexKeyType::I64, 8, None);
+        let refused = new_pager(&lo, &hi, after(Some(&forged)), IndexKeyType::I64, 8, None);
         assert!(matches!(refused, Err(PageError::BadResumeKey)), "{bad}-byte key on I64");
     }
     // The Utf8 rule is the edge rule: empty and over-cap refused, the
@@ -545,7 +559,7 @@ fn a_mis_sized_resume_key_is_a_typed_error_not_a_panic() {
     let utf8 = IndexTree::for_tests(IndexKeyType::Utf8, InstanceIssuer::new().mint());
     for (len, ok) in [(0usize, false), (1, true), (1024, true), (1025, false)] {
         let forged = PagePosition { key: vec![b'x'; len], entry_ref: pk_ref(0) };
-        let built = RangePager::new(&lo, &hi, after(Some(&forged)), IndexKeyType::Utf8, 8, None);
+        let built = new_pager(&lo, &hi, after(Some(&forged)), IndexKeyType::Utf8, 8, None);
         assert_eq!(built.is_ok(), ok, "{len}-byte key on Utf8");
         if let Ok(mut pager) = built {
             assert_eq!(pager.peek(&utf8), Err(PageEnd::Exhausted), "empty tree serves nothing");
@@ -554,7 +568,7 @@ fn a_mis_sized_resume_key_is_a_typed_error_not_a_panic() {
     let well_formed = PagePosition { key: i64_key(3), entry_ref: pk_ref(3) };
     let resume = after(Some(&well_formed));
     let mut pager =
-        RangePager::new(&lo, &hi, resume, IndexKeyType::I64, 8, None).expect("8 bytes on I64");
+        new_pager(&lo, &hi, resume, IndexKeyType::I64, 8, None).expect("8 bytes on I64");
     let next = pager.peek(&tree).map(|p| p.entry_ref().to_raw());
     assert_eq!(next, Ok(4), "resumes strictly after the pair");
 }

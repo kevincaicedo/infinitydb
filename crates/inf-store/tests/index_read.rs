@@ -206,3 +206,42 @@ fn an_alias_walk_past_a_limit_refuses_and_closes_nothing() {
     let open = ks.with_index(NS, BINDING, 0, |_| ());
     assert_eq!(open, Ok(Some(())), "the index stays open");
 }
+
+/// A tree-form record whose freeze into a leg's frame fails once its bytes
+/// are written is cut back to the frame's length before the call, and the
+/// store's error answered: the bytes before it stay, none of it does
+/// (fault point `idx_leg_freeze_fail`).
+#[test]
+fn a_freeze_that_fails_into_a_frame_cuts_the_frame_back() {
+    use inf_foundation::fault::{self, FaultSpec};
+    let mut ks = fixture(&[(b"a", 1)]);
+    assert!(ks.db_mut(0).json_morph(b"a", T0).expect("morph"), "tree form");
+    entry(&mut ks, 1, b"a");
+    #[allow(clippy::disallowed_methods, reason = "test: one meter a read, as a command's")]
+    let mut meter = inf_doc::path::EntryMeter::with_limit(1 << 22);
+    let mut write = |armed: bool| {
+        if armed {
+            fault::arm(inf_store::fault::IDX_LEG_FREEZE_FAIL, FaultSpec::Nth(1));
+        }
+        let read = ks.with_index(NS, BINDING, 0, |view| {
+            let key = enc(1);
+            let members = match view.resolve(&key, pk_ref(b"a"), &mut meter).expect("fuel") {
+                Resolved::Members(members) => members,
+                Resolved::Empty | Resolved::Over(_) => panic!("the entry holds its record"),
+            };
+            let member = members.iter().next().expect("one record");
+            let mut frame = b"earlier".to_vec();
+            let mut scratch = inf_doc::FreezeScratch::default();
+            let written = view.write_stored(&member, &mut frame, &mut scratch);
+            (written, frame)
+        });
+        fault::disarm(inf_store::fault::IDX_LEG_FREEZE_FAIL);
+        read.expect("serves").expect("the store and its copy exist")
+    };
+    let (written, frame) = write(false);
+    assert_eq!(written, Ok(()));
+    assert!(frame.len() > b"earlier".len(), "the freeze wrote the record");
+    let (failed, frame) = write(true);
+    assert!(failed.is_err(), "the freeze failed");
+    assert_eq!(frame, b"earlier", "the frame is cut back to its bytes before the call");
+}

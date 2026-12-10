@@ -3,7 +3,7 @@
 //! program that is no documents range refused, never read.
 
 use inf_doc::path::compile;
-use inf_doc::{CanonicalDoc, JsonParser};
+use inf_doc::{CanonicalDoc, FreezeScratch, JsonParser};
 use inf_fabric::{ItemBody, LegEnd, LegRefusal, decode_page_reply};
 use inf_foundation::time::Clock;
 use inf_query::access::{Access, AccessStep, Projection, RangeEdge, encode};
@@ -67,7 +67,8 @@ fn program(projection: Projection, generation: u64) -> Vec<u8> {
 
 /// The leg's staged reply: its bytes, or `None` for a protocol refusal.
 fn leg(rig: &Rig, program: &[u8]) -> Option<Vec<u8>> {
-    let leg = inf_fabric::QueryLeg::Range { program, resume: None, items: 10, limit: None };
+    let items = core::num::NonZeroU32::new(10).expect("ten");
+    let leg = inf_fabric::QueryLeg::Range { program, resume: None, items, limit: None };
     let op = Op::QueryOp { token: FabricToken(1), leg };
     let mut scratch = ReplyStream::new(Vec::new());
     let (mut staged, mut orphans) = (Vec::new(), 0u64);
@@ -119,4 +120,147 @@ fn a_leg_that_is_no_documents_range_is_refused() {
     let rig = rig_with(&[(b"a", 1)]);
     assert_eq!(leg(&rig, &program(Projection::Count, 1)), None);
     assert_eq!(leg(&rig, b"\x01\x00"), None, "bytes that are no program");
+}
+
+/// The leg through the fabric arm asking for `items`, from the range's
+/// lower edge: its staged reply's bytes.
+fn leg_of(rig: &Rig, program: &[u8], items: u32) -> Vec<u8> {
+    let items = core::num::NonZeroU32::new(items).expect("a leg asks for an item");
+    let leg = inf_fabric::QueryLeg::Range { program, resume: None, items, limit: None };
+    let op = Op::QueryOp { token: FabricToken(1), leg };
+    let mut scratch = ReplyStream::new(Vec::new());
+    let (mut staged, mut orphans) = (Vec::new(), 0u64);
+    let (owner, now) = (&rig.cells[1].plane.shared, rig.clock.now());
+    super::fabric::handle_fabric_op(
+        owner,
+        now,
+        CellId(0),
+        op,
+        &mut scratch,
+        &mut staged,
+        &mut orphans,
+    );
+    match staged.as_slice() {
+        [(_, _, StagedReply::Bytes(start, end, _))] => scratch.as_bytes()[*start..*end].to_vec(),
+        other => panic!("one staged reply of bytes: {}", other.len()),
+    }
+}
+
+const WIDE: IndexId = IndexId(2);
+
+/// Cell 1 of a two-cell rig holding 16 documents whose `$.v` index keys
+/// are `ORDERED_KEY_MAX` bytes long under primary keys of `MAX_KEY_LEN`,
+/// each about 4 KiB stored, behind a `Utf8` index `Ready` over them: a leg
+/// that fills its allowance ends with the longest frontier.
+fn wide_rig() -> (Rig, Vec<u8>) {
+    let rig = Rig::new(2);
+    let now = rig.clock.now();
+    let mut ks = rig.cells[1].plane.shared.store.borrow_mut();
+    let mut docs = Vec::new();
+    for i in 0..16 {
+        // A `Utf8` key is the text and its terminator byte.
+        let mut v = "v".repeat(inf_store::ORDERED_KEY_MAX - 4);
+        v.push_str(&format!("{i:03}"));
+        let mut key = IndexKeyBuf::new();
+        index_key_encode(IndexKeyType::Utf8, IndexScalar::Utf8(&v), &mut key).expect("utf8");
+        assert_eq!(key.as_bytes().len(), inf_store::ORDERED_KEY_MAX, "the longest index key");
+        let mut pk = "k".repeat(inf_store::MAX_KEY_LEN - 3).into_bytes();
+        pk.extend_from_slice(format!("{i:03}").as_bytes());
+        let text = format!(r#"{{"p":"{}","v":"{v}"}}"#, "p".repeat(3_000));
+        let doc = JsonParser::new().parse(text.as_bytes()).expect("json");
+        let doc = CanonicalDoc::validate(&doc).expect("canonical");
+        ks.db_mut(0).json_set(&pk, &doc, JsonSetOptions::default(), now).expect("set");
+        docs.push((pk, key.as_bytes().to_vec()));
+    }
+    let program = compile(b"$.v").expect("path").as_bytes().to_vec();
+    let name = b"by-wide-v".to_vec();
+    let (key_type, state) = (IndexKeyType::Utf8, IndexState::Declared);
+    let spec = IndexSpec { id: WIDE, generation: 1, ns: NsId(0), name, program, key_type, state };
+    ks.idx_create(spec).expect("declare");
+    ks.idx_registry_mut().set_catalog_state(WIDE, IndexState::Backfilling).expect("edge");
+    ks.idx_registry_mut().set_catalog_state(WIDE, IndexState::Ready).expect("edge");
+    ks.idx_set_converged(NsId(0), WIDE);
+    let binding = IndexBinding { id: WIDE, generation: 1 };
+    for (pk, key) in &docs {
+        let entry_ref = ks.with_index(NsId(0), binding, 0, |view| view.entry_ref_of(pk));
+        let entry_ref = entry_ref.expect("serving").expect("the copy exists");
+        ks.idx_tree_insert(NsId(0), WIDE, key, entry_ref).expect("attached").expect("put");
+    }
+    drop(ks);
+    let step = AccessStep::IndexRange {
+        index: WIDE,
+        generation: 1,
+        key_type: IndexKeyType::Utf8,
+        lo: RangeEdge::Unbounded,
+        hi: RangeEdge::Unbounded,
+    };
+    let access = Access {
+        ns: NsId(0),
+        projection: Projection::Documents,
+        limit: None,
+        step,
+        residual: None,
+    };
+    (rig, encode(&access).expect("a valid program").as_bytes().to_vec())
+}
+
+/// The cell's leg-frame gauge once MAINTAIN flushed it.
+fn frame_gauge(rig: &mut Rig) -> u64 {
+    rig.clock.advance(inf_foundation::time::Nanos::from_secs(2));
+    rig.rounds(4);
+    rig.cells[1].plane.shared.node.query_leg_frame_bytes.get()
+}
+
+/// The leg frame retains what its bound states, leg after leg: reserved
+/// at `QL_LEG_FRAME_BYTES_MAX` with the plane, it reads the same after a
+/// leg at the full allowance with the longest frontier, and a later short
+/// leg's reply is a fresh frame's. Control: a node that ran no leg reads
+/// the same gauge. Planted (`leg_frame_unreserved`), the frame grows by its
+/// legs' paths and the control reads less.
+#[test]
+fn the_leg_frame_retains_its_reserve_leg_after_leg() {
+    let reserve =
+        crate::limits::QL_LEG_FRAME_BYTES_MAX + FreezeScratch::with_stacks_reserved().bytes();
+    let (mut control, program) = wide_rig();
+    assert_eq!(frame_gauge(&mut control), reserve as u64, "a node that ran no leg");
+    let (mut rig, _) = wide_rig();
+    let full = leg_of(&rig, &program, 1_000);
+    let page = decode_page_reply(&full).expect("the codec reads the leg's reply");
+    assert_eq!(page.end, LegEnd::Budget, "the allowance ended the leg");
+    let frontier = page.frontier.expect("an open leg names its frontier");
+    assert_eq!(frontier.key.len(), inf_store::ORDERED_KEY_MAX);
+    assert_eq!(frontier.pk.len(), inf_store::MAX_KEY_LEN);
+    // Every document is the same length, so the next would cost the first's.
+    let items: usize = page.items.iter().map(|item| item.encoded_len()).sum();
+    let next = page.items.first().map(|item| item.encoded_len()).expect("an item");
+    assert!(items + next > crate::limits::QL_LEG_BYTES_MAX, "the next item did not fit");
+    let short = leg_of(&rig, &program, 1);
+    assert_eq!(short, leg_of(&control, &program, 1), "the short leg's reply is a fresh frame's");
+    assert_eq!(frame_gauge(&mut rig), reserve as u64, "the gauge after the legs");
+    let frame = rig.cells[1].plane.shared.query_leg_frame.borrow();
+    assert_eq!(frame.bytes.capacity(), crate::limits::QL_LEG_FRAME_BYTES_MAX, "never grown");
+}
+
+/// A tree-form match whose freeze fails after the frame holds an earlier
+/// match: the leg answers the statement's error line, and its frame is
+/// cleared whole, nothing of it pasted (fault point `idx_leg_freeze_fail`).
+#[test]
+fn a_freeze_that_fails_partway_clears_the_frame_before_the_error_line() {
+    use inf_foundation::fault::{self, FaultSpec};
+    let rig = rig_with(&[(b"a", 1), (b"b", 2)]);
+    {
+        let mut ks = rig.cells[1].plane.shared.store.borrow_mut();
+        for key in [b"a", b"b"] {
+            assert!(ks.db_mut(0).json_morph(key, rig.clock.now()).expect("morph"), "tree form");
+        }
+    }
+    fault::arm(inf_store::fault::IDX_LEG_FREEZE_FAIL, FaultSpec::Nth(2));
+    let reply = leg(&rig, &program(Projection::Documents, 1)).expect("an answer");
+    let fired = fault::fired(inf_store::fault::IDX_LEG_FREEZE_FAIL);
+    fault::disarm(inf_store::fault::IDX_LEG_FREEZE_FAIL);
+    assert_eq!(fired, 1, "the second match's freeze failed");
+    assert_eq!(reply, b"-ERR document could not be read\r\n", "the error line alone");
+    let frame = rig.cells[1].plane.shared.query_leg_frame.borrow();
+    assert!(frame.bytes.is_empty(), "the frame is cleared");
+    assert_eq!(frame.bytes.capacity(), crate::limits::QL_LEG_FRAME_BYTES_MAX, "and kept");
 }

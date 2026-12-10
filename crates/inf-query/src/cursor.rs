@@ -810,6 +810,29 @@ mod tests {
         }
     }
 
+    /// Two faults at once (ADR-0142 A2.3): the frame's check answers before
+    /// the live values', so another statement's token, a count token on a
+    /// merge or a `LIMIT` left that pairs with no statement is `BadCursor`
+    /// with a stale generation as well, never `StaleCursor`.
+    #[test]
+    fn a_frame_fault_beside_a_stale_value_is_a_bad_cursor() {
+        let merge = scope(CursorKind::IndexMerge, None);
+        let stale = 5u64 + (1 << 32);
+        let base = Raw { generation: stale, ..raw_merge() };
+        let cases: Vec<(Raw, Cause)> = vec![
+            (Raw { statement_fp: 1, ..base.clone() }, Cause::Statement),
+            (Raw { generation: stale, ..raw_count(0) }, Cause::Kind),
+            (Raw { limit_remaining: 1, ..base.clone() }, Cause::Limit),
+            (Raw { statement_fp: 1, ns: 8, index: 4, ..base.clone() }, Cause::Statement),
+        ];
+        for (raw, cause) in cases {
+            let text = sealed(&frame(&raw));
+            assert_eq!(cause_of(&text, &merge), (CursorRefusal::BadCursor, cause), "{cause:?}");
+        }
+        let text = sealed(&frame(&base));
+        assert_eq!(cause_of(&text, &merge), (CursorRefusal::StaleCursor, Cause::Generation));
+    }
+
     #[test]
     fn the_encoder_refuses_what_the_decoder_would() {
         let merge = scope(CursorKind::IndexMerge, Some(10));

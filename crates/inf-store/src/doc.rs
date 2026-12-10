@@ -792,7 +792,15 @@ impl DocStore {
             FORM_TREE => {
                 let (root, mem, _) = decode_tree_handle(value);
                 let doc = ArenaDoc::from_parts(root, mem);
-                return doc.freeze_append(&self.arena, out, scratch).map_err(op_from_doc);
+                let base = out.len();
+                doc.freeze_append(&self.arena, out, scratch).map_err(op_from_doc)?;
+                // A freeze that fails once its bytes are written, past its
+                // body bound: the error path's cut, as `freeze_append`'s own.
+                if inf_foundation::fault::fire(crate::fault::IDX_LEG_FREEZE_FAIL) {
+                    out.truncate(base);
+                    return Err(OpError::TooLarge);
+                }
+                return Ok(());
             }
             form => unreachable!("store-written form byte is 0..=2, got {form}"),
         };
