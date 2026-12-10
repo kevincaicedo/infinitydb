@@ -1,4 +1,4 @@
-//! The model's trace, read back (DRR REPLY-BYTES-oracle §1.7; the model's
+//! The model's trace, read back (the model's
 //! README, *The trace*, format 1): the checked-in fixtures alone, so it
 //! decodes no untrusted bytes and L9's fuzz target does not bind it. It is
 //! total all the same: a bad line is a typed error naming its line.
@@ -42,7 +42,7 @@ type Parsed<T> = Result<T, String>;
 
 /// A name's snake_case spelling: the trace's words are the model's names
 /// of its effect kinds and line records, and the reader spells them from
-/// its own enums, one place (L13).
+/// its own enums, one place.
 fn spelled(name: &str) -> String {
     let mut out = String::new();
     for (i, c) in name.chars().enumerate() {

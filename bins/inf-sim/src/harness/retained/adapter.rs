@@ -1,8 +1,8 @@
-//! The engine's side of the port (DRR REPLY-BYTES-oracle §1.3, §1.4): a
+//! The engine's side of the port (ADR-0229 A2): a
 //! drained batch, one engine step, read as the model's steps. The step's
 //! kind comes from the call site's `RetainedStep`; a cap's victim and a
 //! reap inside an engine step are cut out as steps of their own and compare
-//! no counts (§1.3 (2), (3)). Versions are a `VersionKey` and an epoch, the
+//! no counts. Versions are a `VersionKey` and an epoch, the
 //! epoch ended by the effect that frees the bytes; streams are minted at
 //! `Opened`, never reused. Every effect a step's kind does not carry is red
 //! (`retained.counters`) by the one table `carried`, a `match` with no
@@ -55,7 +55,7 @@ struct CellPort {
 pub(crate) struct Port {
     cells: BTreeMap<u16, CellPort>,
     /// The cause a command's retirement of a key carries, by its key hash:
-    /// the scenario's ledger (§1.7), `overwrite`, `delete` or `edit`.
+    /// the scenario's ledger, `overwrite`, `delete` or `edit`.
     pub(crate) ledger: BTreeMap<u64, &'static str>,
     pub(crate) violations: Vec<String>,
 }
@@ -71,7 +71,7 @@ enum Kind {
     Maintain,
 }
 
-/// Which effects a step's kind carries (§1.3's table): no wildcard arm, so
+/// Which effects a step's kind carries: no wildcard arm, so
 /// a variant a later slice adds does not compile without its row.
 fn carried(kind: Kind, effect: &RetainedEffect, ended_here: bool) -> bool {
     match effect {
@@ -133,7 +133,7 @@ impl CellPort {
     }
 
     /// A version's port id: its key's current epoch, or minted at its first
-    /// sighting with `bytes` (§1.4).
+    /// sighting with `bytes`.
     fn version(&mut self, key: EffectKey, bytes: u64) -> Vid {
         self.instances.insert(key.instance, key.store);
         if let Some(&vid) = self.versions.get(&key) {
@@ -147,7 +147,7 @@ impl CellPort {
     }
 
     /// The version a stream's hold names: within the versions its owner
-    /// holds, never by the key's epoch alone (RV-RBO-12).
+    /// holds, never by the key's epoch alone.
     fn held_by(&mut self, sid: Sid, key: EffectKey) -> Vid {
         let named = self.oracle.named_of(sid);
         named
@@ -203,8 +203,8 @@ impl Port {
         let mut bad = Vec::new();
         check_causes(port, batch, read, &mut bad);
         if step == RetainedStep::Iteration && !batch.is_empty() {
-            // FB16: a batch no step drained, judged as a writer's and red,
-            // as only `m45-reply-retained` arms the log (OQ-5).
+            // A batch no step drained, judged as a writer's and red,
+            // as only `m45-reply-retained` arms the log.
             bad.push("retained_steps_unattributed: a batch no step drained".to_owned());
         }
         let pulled = batch.iter().any(|e| matches!(e, RetainedEffect::Pulled { .. }));
@@ -237,7 +237,7 @@ impl Port {
             );
         }
         if open.is_none() {
-            // An empty turn: the model's turn that freed nothing (RV-RBO-10).
+            // An empty turn: the model's turn that freed nothing.
             if step != RetainedStep::ReleaseTurn {
                 return;
             }
@@ -277,7 +277,7 @@ impl CellPort {
     }
 }
 
-/// RV-RBO2-04: the distinct keys retired for eviction and for expiry equal
+/// The distinct keys retired for eviction and for expiry equal
 /// the cell's counters' deltas.
 fn check_causes(
     port: &mut CellPort,
@@ -382,7 +382,7 @@ fn boundary(
 }
 
 /// The read's command: its stream minted, its captures sighted and linked
-/// under their own keys, its own bytes asked (§1.4). A refused open's
+/// under their own keys, its own bytes asked. A refused open's
 /// command is begun here, its references set after: none is returned.
 fn read_open(
     port: &mut CellPort,

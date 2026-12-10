@@ -5,7 +5,7 @@ use super::replay;
 use super::trace::Trace;
 
 /// The letters `PLANT_PROPERTY` plants: each must be red in at least one
-/// fixture (FB14's liveness).
+/// fixture (the replay's liveness).
 const PLANTED: [Letter; 10] = [
     Letter::B,
     Letter::R,
@@ -20,7 +20,7 @@ const PLANTED: [Letter; 10] = [
 ];
 
 fn fixtures() -> Vec<(String, Trace)> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/retained");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/retained");
     let mut names: Vec<_> = std::fs::read_dir(&dir)
         .expect("the retained fixtures' directory")
         .map(|entry| {
@@ -40,7 +40,7 @@ fn fixtures() -> Vec<(String, Trace)> {
         .collect()
 }
 
-/// FB14: on every fixture the port's verdict is the model's, step by step;
+/// On every fixture the port's verdict is the model's, step by step;
 /// a plain trace is green, a planted one red on its plant's letter, and
 /// every planted letter is red somewhere.
 #[test]

@@ -1,9 +1,9 @@
-//! The retained account's DST oracle (DRR REPLY-BYTES-oracle §1.7): the
+//! The retained account's DST oracle (ADR-0229 A2): the
 //! port of the model's `Oracle` (`oracle`), its trace reader (`trace`), and
 //! the replay that holds the port to the model on the checked-in fixtures.
 //!
-//! The fixtures (`bins/inf-sim/fixtures/retained/`) are the model's
-//! `sweep.py trace` at `b7298255`: `plain-<config>` is each configuration at
+//! The fixtures (`bins/inf-sim/tests/golden/retained/`) are the model's
+//! trace writer (`sweep.py trace`): `plain-<config>` is each configuration at
 //! seed 0 and the model's step count; `<letter>-<plant>` is each plant of
 //! `PLANT_PROPERTY` at its least seed red on its letter, in that plant's
 //! configuration, cut to the fewest steps still red on it.
@@ -22,7 +22,7 @@ use trace::Trace;
 /// The first place the port disagrees with a trace, or `None` (the model's
 /// `sweep.replay`): each step's violations by letter and step, the drain's,
 /// the engagement counts and the verdict. A violation's text is the
-/// oracle's prose, not compared: FB14's resolution is one step, one letter.
+/// oracle's prose, not compared: the resolution is one step, one letter.
 pub(crate) fn replay(trace: &Trace) -> Option<String> {
     let mut oracle = Oracle::new(trace.config);
     let mut seen = Seen { counts: [Some(0); 5], queue: Vec::new() };

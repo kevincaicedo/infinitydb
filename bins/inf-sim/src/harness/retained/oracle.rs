@@ -1,9 +1,9 @@
-//! The port of the model's `Oracle` (`proofs/reply-retained-account/oracle.py`;
-//! DRR REPLY-BYTES-oracle §1.7): ground truth kept apart from the store. It
+//! The port of the retained account model's `Oracle` (ADR-0229 A2):
+//! ground truth kept apart from the store. It
 //! reads the command a step was given and the effects the cell reported, keeps
 //! its own books, and of the cell reads five counts and the queue's ids to
 //! compare them. Its letters and names are the model's; every violation is
-//! kept, as the model's oracle keeps them (RV-RBO-03). A method here is the
+//! kept, as the model's oracle keeps them. A method here is the
 //! model method of the same name, so a reader holds the two side by side.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -149,7 +149,7 @@ enum SKind {
 
 /// One effect the cell reported, its kind and the fields the oracle reads.
 /// S3's and S4's kinds come from the model's traces alone until their
-/// slices push them (§1.2).
+/// slices push them.
 #[cfg_attr(
     not(test),
     expect(
@@ -196,7 +196,7 @@ pub(crate) struct Config {
 }
 
 impl Default for Config {
-    /// The model's `Config()`, the "ratio" configuration.
+    /// The model's `Config`, the "ratio" configuration.
     fn default() -> Config {
         Config {
             max_value: 16,
@@ -214,7 +214,7 @@ impl Default for Config {
 
 /// What the oracle reads of the cell at a step's end: the five counts
 /// (retained, kept, holder, result, reserve), `None` where the cell keeps no
-/// such counter (§1.5), and the Queued ids, oldest first.
+/// such counter, and the Queued ids, oldest first.
 #[derive(Clone, Debug)]
 pub(crate) struct Seen {
     pub(crate) counts: [Option<i64>; 5],
@@ -792,7 +792,7 @@ impl Oracle {
         }
     }
 
-    /// A version the adapter sights in the engine (DRR §1.4): its `alloc`
+    /// A version the adapter sights in the engine: its `alloc`
     /// and its `link` under its own key, outside any step.
     pub(crate) fn sight(&mut self, vid: Vid, store: &Atom, bytes: i64) {
         self.bytes.insert(vid, bytes);
@@ -825,7 +825,7 @@ impl Oracle {
     }
 
     /// The step's end: the work and the turn judged, and the counts compared;
-    /// a step cut from an engine step (`cell` none) compares none (DRR §1.3 (3)).
+    /// a step cut from an engine step (`cell` none) compares none.
     pub(crate) fn end(&mut self, cell: Option<&Seen>) {
         self.close_substep();
         for (vid, sid) in std::mem::take(&mut self.own_due) {
