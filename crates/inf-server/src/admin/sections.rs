@@ -229,8 +229,6 @@ fn memory_section(
     // used_memory and the namespace budgets — never a second ledger.
     push(text, &format!("used_memory_idx_tree:{}", g.idx_tree_bytes));
     push(text, &format!("used_memory_idx_slack:{}", g.idx_slack_bytes));
-    // The cells' `INF.QL` leg frames, one a cell, reserved with the plane.
-    push(text, &format!("used_memory_query_leg_frame:{}", g.query_leg_frame_bytes));
     // The namespace section the catalog writer retains (ADR-0215 D3): node
     // population whatever `memory_scope` says, one copy on the control
     // thread, outside `used_memory` and every cell's fold.
@@ -583,6 +581,8 @@ fn buffer_lines(text: &mut String, node: &NodeInfo) {
     use inf_foundation::tripwire as tw;
     push(text, &format!("{}:{}", tw::WIRE_BUFFERS_BYTES, node.wire_buffers_bytes.get()));
     push(text, &format!("{}:{}", tw::CONN_STATE_BYTES, node.conn_state_bytes.get()));
+    // The cell's `INF.QL` leg frame, reserved with the plane; in `used_memory`.
+    push(text, &format!("query_leg_frame_bytes:{}", node.query_leg_frame_bytes.get()));
     // The producer's streams in use (ADR-0229 D3).
     push(text, &format!("reply_streams_in_use:{}", node.reply_streams_in_use.get()));
     // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):

@@ -680,7 +680,6 @@ pub(crate) fn memory_gauges_of(
         doc_path_cache_bytes: report.doc_path_cache_bytes,
         idx_tree_bytes: report.idx_tree_bytes,
         idx_slack_bytes: report.idx_slack_bytes,
-        query_leg_frame_bytes: node.query_leg_frame_bytes.get(),
         pubsub_barrier_holds: node.pubsub_barrier_holds_cell.get(),
         pubsub_reserved_skips: node.pubsub_reserved_skips_cell.get(),
         db_keys,

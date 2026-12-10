@@ -973,8 +973,6 @@ pub struct MemoryGauges {
     /// Index-tree domains (M4.5-S03, ADR-0216 D12 — L5).
     pub idx_tree_bytes: u64,
     pub idx_slack_bytes: u64,
-    /// A cell's `INF.QL` leg frame, reserved with its plane (L5).
-    pub query_leg_frame_bytes: u64,
     /// ADR-0218 D12's counters, which `INFO stats` reports for the node: they
     /// ride the publication each cell already makes.
     pub pubsub_barrier_holds: u64,
@@ -1004,7 +1002,6 @@ pub struct MemorySlot {
     doc_path_cache_bytes: AtomicU64,
     idx_tree_bytes: AtomicU64,
     idx_slack_bytes: AtomicU64,
-    query_leg_frame_bytes: AtomicU64,
     pubsub_barrier_holds: AtomicU64,
     pubsub_reserved_skips: AtomicU64,
     db_keys: [AtomicU64; inf_store::DEFAULT_DBS],
@@ -1025,7 +1022,6 @@ impl MemorySlot {
         self.doc_path_cache_bytes.store(g.doc_path_cache_bytes, Ordering::Relaxed);
         self.idx_tree_bytes.store(g.idx_tree_bytes, Ordering::Relaxed);
         self.idx_slack_bytes.store(g.idx_slack_bytes, Ordering::Relaxed);
-        self.query_leg_frame_bytes.store(g.query_leg_frame_bytes, Ordering::Relaxed);
         self.pubsub_barrier_holds.store(g.pubsub_barrier_holds, Ordering::Relaxed);
         self.pubsub_reserved_skips.store(g.pubsub_reserved_skips, Ordering::Relaxed);
         for (slot, v) in self.db_keys.iter().zip(g.db_keys) {
@@ -1050,7 +1046,6 @@ impl MemorySlot {
             doc_path_cache_bytes: self.doc_path_cache_bytes.load(Ordering::Relaxed),
             idx_tree_bytes: self.idx_tree_bytes.load(Ordering::Relaxed),
             idx_slack_bytes: self.idx_slack_bytes.load(Ordering::Relaxed),
-            query_leg_frame_bytes: self.query_leg_frame_bytes.load(Ordering::Relaxed),
             pubsub_barrier_holds: self.pubsub_barrier_holds.load(Ordering::Relaxed),
             pubsub_reserved_skips: self.pubsub_reserved_skips.load(Ordering::Relaxed),
             db_keys: core::array::from_fn(|i| self.db_keys[i].load(Ordering::Relaxed)),
@@ -1102,7 +1097,6 @@ impl MemoryBoard {
             t.doc_path_cache_bytes += g.doc_path_cache_bytes;
             t.idx_tree_bytes += g.idx_tree_bytes;
             t.idx_slack_bytes += g.idx_slack_bytes;
-            t.query_leg_frame_bytes += g.query_leg_frame_bytes;
             t.pubsub_barrier_holds += g.pubsub_barrier_holds;
             t.pubsub_reserved_skips += g.pubsub_reserved_skips;
             for (sum, v) in t.db_keys.iter_mut().zip(g.db_keys) {
@@ -3607,7 +3601,6 @@ mod tests {
             doc_path_cache_bytes: base + 10,
             idx_tree_bytes: base + 11,
             idx_slack_bytes: base + 12,
-            query_leg_frame_bytes: base + 99,
             pubsub_barrier_holds: base + 13,
             pubsub_reserved_skips: base + 14,
             db_keys: core::array::from_fn(|i| base + 15 + i as u64),
@@ -3636,7 +3629,6 @@ mod tests {
             doc_path_cache_bytes: a.doc_path_cache_bytes + b.doc_path_cache_bytes,
             idx_tree_bytes: a.idx_tree_bytes + b.idx_tree_bytes,
             idx_slack_bytes: a.idx_slack_bytes + b.idx_slack_bytes,
-            query_leg_frame_bytes: a.query_leg_frame_bytes + b.query_leg_frame_bytes,
             pubsub_barrier_holds: a.pubsub_barrier_holds + b.pubsub_barrier_holds,
             pubsub_reserved_skips: a.pubsub_reserved_skips + b.pubsub_reserved_skips,
             db_keys: core::array::from_fn(|i| a.db_keys[i] + b.db_keys[i]),
