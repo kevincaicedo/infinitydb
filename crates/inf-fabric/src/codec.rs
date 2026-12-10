@@ -94,8 +94,8 @@ const IDX_LEG_LIST: u8 = 4;
 const IDX_LEG_VALIDATE_DROP: u8 = 5;
 const IDX_LEG_VALIDATE_REBUILD: u8 = 6;
 
-/// A leg of an `INF.QL` page (ADR-0141 D3, D4): the additive opcode
-/// reserved by ADR-0009 §4.
+/// A leg of an `INF.QL` page (ADR-0141 D3, D4): opcode 11 at codec v0
+/// (ADR-0024 A1.1).
 const OP_QUERY_OP: u8 = 11;
 
 const QUERY_LEG_RANGE: u8 = 1;
@@ -751,6 +751,14 @@ pub enum CodecError {
     QueryOpInBatch,
     /// A page reply refused by its leg carries a frontier or items.
     RefusedLegCarries,
+    /// A leg that ended `Budget` or `Limit` names no frontier: the next
+    /// page would have no place to resume.
+    OpenLegWithoutFrontier,
+    /// A leg's items with no frontier: a buffered match is consumed.
+    ItemsWithoutFrontier,
+    /// A stub beside another item, or on a leg not ended `Budget`: a stub
+    /// is a leg's first match over its allowance, and the leg ends on it.
+    StubNotAlone,
 }
 
 impl fmt::Display for CodecError {
@@ -784,6 +792,9 @@ impl fmt::Display for CodecError {
             CodecError::IdxLegInBatch => write!(f, "index leg nested inside batch"),
             CodecError::QueryOpInBatch => write!(f, "query leg nested inside batch"),
             CodecError::RefusedLegCarries => write!(f, "refused query leg carries a position"),
+            CodecError::OpenLegWithoutFrontier => write!(f, "open query leg has no frontier"),
+            CodecError::ItemsWithoutFrontier => write!(f, "query leg items have no frontier"),
+            CodecError::StubNotAlone => write!(f, "query leg stub is not its leg's last item"),
         }
     }
 }
@@ -1056,6 +1067,7 @@ pub fn encode_page_reply(page: &PageReply<'_>, out: &mut Vec<u8>) {
             || (page.frontier.is_none() && page.items.is_empty()),
         "a refused leg carries no position"
     );
+    debug_assert_eq!(page_shape(page), Ok(()), "a leg's page has its shape");
     out.push(match page.end {
         LegEnd::Exhausted => LEG_END_EXHAUSTED,
         LegEnd::Limit => LEG_END_LIMIT,
@@ -1454,7 +1466,31 @@ pub fn decode_page_reply(bytes: &[u8]) -> Result<PageReply<'_>, CodecError> {
     if !reader.buf.is_empty() {
         return Err(CodecError::TrailingBytes);
     }
-    Ok(PageReply { end, frontier, items })
+    let page = PageReply { end, frontier, items };
+    page_shape(&page)?;
+    Ok(page)
+}
+
+/// The shape a leg's page holds (ADR-0141 D4): an open end names its
+/// frontier, items imply one, and a stub is the leg's one item, on which it
+/// ended `Budget`. The decoder refuses another shape; the encoder asserts it.
+fn page_shape(page: &PageReply<'_>) -> Result<(), CodecError> {
+    let open = match page.end {
+        LegEnd::Budget | LegEnd::Limit => true,
+        LegEnd::Exhausted | LegEnd::Refused(_) => false,
+    };
+    if open && page.frontier.is_none() {
+        return Err(CodecError::OpenLegWithoutFrontier);
+    }
+    if !page.items.is_empty() && page.frontier.is_none() {
+        return Err(CodecError::ItemsWithoutFrontier);
+    }
+    let stubs = page.items.iter().filter(|item| matches!(item.body, ItemBody::Stub { .. }));
+    let alone = page.items.len() == 1 && page.end == LegEnd::Budget;
+    if stubs.count() > 0 && !alone {
+        return Err(CodecError::StubNotAlone);
+    }
+    Ok(())
 }
 
 /// Cursor over a frame payload; every read is bounds-checked and returns a
@@ -2313,21 +2349,25 @@ mod tests {
         out
     }
 
-    /// Every end, a frontier or none, inline items and a stub round-trip,
-    /// each at its measured length; a refused leg carries no position.
+    /// Every end with its frontier and inline items, an exhausted leg that
+    /// consumed nothing, and a stub alone round-trip, each at its measured
+    /// length; a refused leg carries no position.
     #[test]
     fn page_replies_round_trip_at_their_measured_length() {
         let at = |key: &'static [u8], pk: &'static [u8]| LegPosition { key, pk };
         let items = vec![
             PageItem { at: at(b"a", b"doc:1"), body: ItemBody::Inline(b"\x01\x02") },
             PageItem { at: at(b"a", b"doc:2"), body: ItemBody::Inline(&[]) },
-            PageItem { at: at(&[], &[]), body: ItemBody::Stub { stored_len: u64::MAX } },
         ];
         for end in [LegEnd::Exhausted, LegEnd::Limit, LegEnd::Budget] {
-            page_round_trip(&PageReply { end, frontier: None, items: Vec::new() });
             let frontier = Some(at(b"b", b"doc:9"));
+            page_round_trip(&PageReply { end, frontier, items: Vec::new() });
             page_round_trip(&PageReply { end, frontier, items: items.clone() });
         }
+        page_round_trip(&PageReply { end: LegEnd::Exhausted, frontier: None, items: vec![] });
+        let stub = PageItem { at: at(&[], &[]), body: ItemBody::Stub { stored_len: u64::MAX } };
+        let frontier = Some(stub.at);
+        page_round_trip(&PageReply { end: LegEnd::Budget, frontier, items: vec![stub] });
         for refusal in [LegRefusal::Unbound, LegRefusal::CapacityBusy, LegRefusal::LimitReached] {
             let refused =
                 PageReply { end: LegEnd::Refused(refusal), frontier: None, items: vec![] };
@@ -2354,6 +2394,70 @@ mod tests {
         assert_eq!(decode_page_reply(&[0, 0, 1, 0, 0, 1, 0]), Err(CodecError::Truncated));
         assert_eq!(decode_page_reply(&[0, 0, 0, 0]), Err(CodecError::TrailingBytes));
         assert_eq!(decode_page_reply(&[]), Err(CodecError::Truncated));
+    }
+
+    /// The two guards before the item list: a count its bytes cannot carry
+    /// is `Truncated` before any allocation, and a refused leg's item is
+    /// refused before it is read.
+    #[test]
+    fn page_replies_refuse_a_huge_count_and_a_refused_legs_item() {
+        // A count of 2^60 - 1 in a nine-byte varint: more items than bytes.
+        let huge = [0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0f];
+        assert_eq!(decode_page_reply(&huge), Err(CodecError::Truncated));
+        let refused_item = [LEG_END_UNBOUND, 0, 1, 0, 0, 0, 0];
+        assert_eq!(decode_page_reply(&refused_item), Err(CodecError::RefusedLegCarries));
+    }
+
+    /// A page's shape (ADR-0141 D4): an open end without a frontier, items
+    /// without one, and a stub beside an item or on a leg not ended
+    /// `Budget` are each a typed error.
+    #[test]
+    fn page_replies_refuse_a_shape_no_leg_sends() {
+        let at = LegPosition { key: b"k", pk: b"p" };
+        let inline = PageItem { at, body: ItemBody::Inline(b"x") };
+        let stub = PageItem { at, body: ItemBody::Stub { stored_len: 7 } };
+        let shape = |end, frontier, items: Vec<PageItem<'static>>| {
+            let page = PageReply { end, frontier, items };
+            let mut out = Vec::new();
+            // The encoder asserts the shape; write the bytes field by field.
+            out.push(match end {
+                LegEnd::Budget => LEG_END_BUDGET,
+                LegEnd::Limit => LEG_END_LIMIT,
+                LegEnd::Exhausted | LegEnd::Refused(_) => LEG_END_EXHAUSTED,
+            });
+            match page.frontier {
+                None => out.push(FRONTIER_NONE),
+                Some(at) => {
+                    out.push(FRONTIER_SOME);
+                    encode_position(at, &mut out);
+                }
+            }
+            varint::encode_u64(page.items.len() as u64, &mut out);
+            for item in &page.items {
+                encode_position(item.at, &mut out);
+                match item.body {
+                    ItemBody::Inline(bytes) => {
+                        out.push(ITEM_INLINE);
+                        encode_bytes(bytes, &mut out);
+                    }
+                    ItemBody::Stub { stored_len } => {
+                        out.push(ITEM_STUB);
+                        out.extend_from_slice(&stored_len.to_le_bytes());
+                    }
+                }
+            }
+            decode_page_reply(&out).map(|_| ())
+        };
+        let open = Err(CodecError::OpenLegWithoutFrontier);
+        assert_eq!(shape(LegEnd::Budget, None, vec![]), open);
+        assert_eq!(shape(LegEnd::Limit, None, vec![]), open);
+        let bare = Err(CodecError::ItemsWithoutFrontier);
+        assert_eq!(shape(LegEnd::Exhausted, None, vec![inline]), bare);
+        let lone = Err(CodecError::StubNotAlone);
+        assert_eq!(shape(LegEnd::Budget, Some(at), vec![inline, stub]), lone);
+        assert_eq!(shape(LegEnd::Exhausted, Some(at), vec![stub]), lone);
+        assert_eq!(shape(LegEnd::Limit, Some(at), vec![stub]), lone);
+        assert_eq!(shape(LegEnd::Budget, Some(at), vec![stub]), Ok(()));
     }
 
     #[test]
