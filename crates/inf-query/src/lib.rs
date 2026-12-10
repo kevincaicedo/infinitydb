@@ -22,6 +22,7 @@
 
 pub mod access;
 pub mod limits;
+pub mod merge;
 pub mod page;
 pub mod partiql;
 pub mod predicate;

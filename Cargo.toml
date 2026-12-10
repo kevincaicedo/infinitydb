@@ -92,6 +92,7 @@ unexpected_cfgs = { level = "deny", check-cfg = [
     'cfg(inf_canary_page_closed_serves)',
     'cfg(inf_canary_page_resolver_first_match)',
     'cfg(inf_canary_page_stale_stepped_over)',
+    'cfg(inf_canary_merge_past_safe_bound)',
     'cfg(inf_canary_page_alias_over_rebuilds)',
     'cfg(inf_canary_alias_members_share_walk)',
     'cfg(inf_canary_alias_no_rehash)',

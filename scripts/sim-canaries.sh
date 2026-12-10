@@ -2010,6 +2010,9 @@ ordered_rows=(
   # asserts that only a lowered removal start stops a holder, and a release build would apply
   # the rewrite, which the test's own assertion refuses.
   "inf_canary_match_cap_sweeps crate-test inf-store test:index_maint_meter a_pre_image_past_a_lowered_match_cap_is_refused a holder's removal stopped"
+  # The merge emits nothing past the safe bound, the least frontier of the legs that ended on a
+  # budget (ADR-0141 D4). Planted, every buffered item is under it, and the pages lose and repeat.
+  "inf_canary_merge_past_safe_bound crate-test inf-query test:merge_model pages_concatenated_are_the_naive_answer the pages are the answer"
   # COPY's mini-bracket holds the cell's guard around its own begin and commit (ADR-0139 A1.1).
   # Planted, it begins with no guard, and the begin site's check finds it.
   "inf_canary_mini_skips_guard crate-test inf-store test:index_prospect a_copy_inside_an_open_bracket_is_refused_and_one_outside_is_admitted holds the cell's guard"
