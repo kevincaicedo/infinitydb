@@ -137,7 +137,7 @@ fn holding(references: u32, expired_keys: u64) -> RetainedRead {
     }
 }
 
-/// §1.4's link (gap 1, ruled (a)): a capture of a key the port books to
+/// A key's link (ADR-0229 A2): a capture of a key the port books to
 /// another version not yet unlinked is red, a retirement the log missed;
 /// the same version captured twice is not.
 #[test]
@@ -154,7 +154,7 @@ fn a_capture_of_a_key_booked_to_a_live_version_is_red() {
     assert!(!missed(100), "the booked version captured again is green");
 }
 
-/// Gap 3, ruled: a reap inside an open's engine step is a writer's
+/// A reap inside an open's engine step is a writer's
 /// sub-step by its cause register, and the open's later effects keep the
 /// open's kind.
 #[test]

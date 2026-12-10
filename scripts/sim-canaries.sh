@@ -2312,6 +2312,9 @@ ordered_rows=(
   # probes the listing; the store-tier test sees a listing it must not read. Its cost is read
   # on the shipped node apart, on a quiet box.
   "inf_canary_reply_answer_probes_always crate-test inf-store lib an_answer_with_no_hold_in_the_cell_reads_no_listing"
+  # ADR-0229 A2, in m45-reply-retained (the port fed by the armed effect log): step_arm's
+  # drain removed, its Asked lands in the serve's or a command's batch, the step-kind table.
+  "inf_canary_reply_ask_merged m45-reply-retained retained.counters"
   # The retained cap's order is the cell's, over every store (ADR-0229 D9; ADR-0224 D1).
   # Planted, a victim in another store is left for that store's next step, and the step ends
   # with the account over its cap.
@@ -2330,25 +2333,19 @@ ordered_rows=(
   # at most the one version it is retiring (ADR-0229 D9). Planted, the rule runs once after the
   # last key, and the account's high water passes the cap by every key's version.
   "inf_canary_reply_del_cap_once crate-test inf-store lib a_multi_key_del_applies_the_cap_rule_after_each_key more than the one version"
+  # In m45-reply-retained (K39): one DEL of six held 256 KiB documents over a 1 MiB cap;
+  # planted, the high water passes the cap and one charge.
+  "inf_canary_reply_del_cap_once m45-reply-retained retained.bound"
   # A revocation visits no holder: a writer's step returns no hold (ADR-0229 D9). Planted, it
   # returns the revoked version's holds in the writer's step.
   "inf_canary_reply_eager_revoke crate-test inf-store lib a_victim_in_another_store_is_freed_in_the_step_that_passes_the_cap returns no hold"
-  # ADR-0229 A2 (DRR REPLY-BYTES-oracle §6): the retained account's port fed by the armed
-  # effect log in m45-reply-retained, each plant red on its property there. K39: one DEL of six
-  # held 256 KiB documents over a 1 MiB cap; planted, the high water passes the cap and one charge.
-  "inf_canary_reply_del_cap_once m45-reply-retained retained.bound"
-  # I35: the held payload's Retired left out of the log; the store's charge above the port's.
-  "inf_canary_reply_effect_log_drops m45-reply-retained retained.counters"
-  # I36: a serve's drains skipped; its Pulled lands in another step's batch, the step-kind table.
-  "inf_canary_reply_step_merged m45-reply-retained retained.counters"
-  # I36: step_arm's drain removed; its Asked lands in the serve's or a command's batch.
-  "inf_canary_reply_ask_merged m45-reply-retained retained.counters"
-  # I36: the release turn's drain removed; its frees reach the iteration's drain.
-  "inf_canary_reply_turn_merged m45-reply-retained retained_steps_unattributed"
   # No byte of a streamed frame enters `out` at its open: the bulk header leads the first chunk,
   # so a stream lost before it answers one whole error (ADR-0229 D4). Planted, the header is
   # written at the open, and a lost stream's client reads a header and then the refusal.
   "inf_canary_reply_early_bulk_header crate-test inf-server lib a_stream_lost_before_its_first_byte_answers_one_whole_tryagain one whole refusal"
+  # ADR-0229 A2: the held payload's Retired left out of the effect log; in m45-reply-retained
+  # the store's charge reads above the port's books.
+  "inf_canary_reply_effect_log_drops m45-reply-retained retained.counters"
   # A stream's open asks own bytes for what its emitter keeps, the least charge for a nested
   # document, before any step (ADR-0229 D9, I23). Planted, the open asks nothing for the
   # emitter, so the stream of a document two containers deep is charged nothing.
@@ -2437,6 +2434,9 @@ ordered_rows=(
   # charge (ADR-0229 D9). Planted, the source's bytes go uncharged, and a value over the least
   # charge is charged the least charge alone.
   "inf_canary_reply_source_uncharged crate-test inf-store lib a_held_version_is_charged_at_its_retirement_what_its_free_releases charged what its free releases"
+  # ADR-0229 A2: a serve's drains skipped; its Pulled lands in another step's batch, red on
+  # the step-kind table in m45-reply-retained.
+  "inf_canary_reply_step_merged m45-reply-retained retained.counters"
   # A remote `JSON.GET` of the whole document over one chunk is a stream (ADR-0229 D2). Planted,
   # its owner answers it whole, so a paused reader holds the reply; the socket test at a two-cell
   # node reads the same plant by hand (no row kind runs it against a planted node).
@@ -2517,6 +2517,9 @@ ordered_rows=(
   # An ended stream leaves the stale order in the step that ends it. Planted, the unlink is gone, and
   # the end's debug assert fires.
   "inf_canary_reply_stream_victim_stays_on_order crate-test inf-store lib an_ended_stream_leaves_the_stale_order an ended stream leaves the stale order"
+  # ADR-0229 A2: the release turn's drain removed; its frees reach the iteration's drain, an
+  # unattributed batch in m45-reply-retained.
+  "inf_canary_reply_turn_merged m45-reply-retained retained_steps_unattributed"
   # A victim's named store is found by its id (ADR-0229 D9). Planted, it is taken by its
   # position, the free lands in another store, and the instance assert fires.
   "inf_canary_reply_victim_store_by_position crate-test inf-store lib a_victim_in_a_named_store_is_found_by_its_id another store instance"

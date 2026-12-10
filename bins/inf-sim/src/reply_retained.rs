@@ -1,5 +1,5 @@
 //! `m45-reply-retained`: the retained account's DST oracle fed by the store
-//! (ADR-0229 A2; DRR `REPLY-BYTES-oracle` §1.6, §6). Two cells, every
+//! (ADR-0229 A2). Two cells, every
 //! cell's effect log armed at its build; each drained batch goes through the
 //! port (`harness::retained`), whose violations are the run's.
 //!
@@ -52,9 +52,9 @@ const CELLS: u16 = 2;
 const STEP_NS: u64 = 50_000;
 const RECV_BUFFER_BYTES: usize = 64 << 10;
 const RECV_BUFFERS: usize = 64;
-/// §5's bound: effects one step may push, passed at arming.
+/// The log's bound: effects one step may push, passed at arming.
 const RETAINED_EFFECTS_PER_STEP_MAX: usize = 16_384;
-/// §5: the scenario holds at most this many keys a cell, so no step
+/// The scenario holds at most this many keys a cell, so no step
 /// retires more than the bound's arithmetic allows.
 const KEYS_PER_CELL_MAX: usize = 1_024;
 /// K39's cap and documents.
@@ -366,7 +366,7 @@ impl Run {
     /// One command to its reply.
     fn command(&mut self, client: usize, argv: &[&[u8]], keys: &[&[u8]], op: &'static str) {
         self.keys += keys.len();
-        assert!(self.keys <= KEYS_PER_CELL_MAX, "§5: at most 1,024 keys a cell");
+        assert!(self.keys <= KEYS_PER_CELL_MAX, "at most 1,024 keys a cell, the log's bound");
         self.send(client, argv, keys, op);
         self.drive("command", None, |run| run.replied(client));
     }
@@ -406,7 +406,7 @@ impl Run {
     }
 }
 
-/// K39 (§6): one `DEL` of six held documents over a 1 MiB cap.
+/// K39: one `DEL` of six held documents over a 1 MiB cap.
 fn k39(run: &mut Run, writer: usize, tag: &str) {
     let keys: Vec<Vec<u8>> = (0..K39_DOCS).map(|i| format!("{tag}:k39:{i}").into_bytes()).collect();
     let body = doc(K39_DOC_BYTES, false);

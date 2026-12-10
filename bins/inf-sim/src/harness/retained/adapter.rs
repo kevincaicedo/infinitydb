@@ -266,7 +266,7 @@ impl Port {
 }
 
 impl Port {
-    /// The run's end (§1.6): the cell's account drained, by the read and
+    /// The run's end: the cell's account drained, by the read and
     /// the books.
     pub(crate) fn drained(&mut self, cell: CellId, read: &RetainedRead) {
         let Some(port) = self.cells.get_mut(&cell.0) else { return };
@@ -721,7 +721,7 @@ fn translate(
 }
 
 impl CellPort {
-    /// A capture's key booked to its version (§1.4): a key booked to
+    /// A capture's key booked to its version: a key booked to
     /// another version not yet unlinked is a retirement the log missed.
     fn book(&mut self, version: EffectKey, key_hash: u64) {
         let vid = self.version(version, 0);
