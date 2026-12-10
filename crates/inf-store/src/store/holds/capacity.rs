@@ -464,7 +464,7 @@ mod tests {
     };
     use crate::store::{
         CellHolds, Lent, LiveBody, Pulled, SetOptions, StoreConfig, StreamKind, StreamLimits,
-        StreamOwner, VersionKey,
+        StreamOwner,
     };
     use crate::{Keyspace, KeyspaceSeed};
 
