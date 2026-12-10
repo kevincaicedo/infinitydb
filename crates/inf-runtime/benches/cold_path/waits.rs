@@ -112,8 +112,8 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use inf_foundation::bounded::{
-    Admission, Built, Cap, CapCensus, CapFill, CappedMap, CappedSlab, Lookup, LookupMut, MapBuilt,
-    Released, SlabReserved, SlotId, SlotWord, Taken, WordLookup, WrapWithProof,
+    Admission, Cap, CapCensus, CapFill, CappedMap, CappedSlab, Lookup, LookupMut, MapBuilt,
+    Released, SlabBuilt, SlabReserved, SlotId, SlotWord, Taken, WordLookup, WrapWithProof,
 };
 use inf_foundation::limits::{
     GATE_KEY_GENERATION_BITS, GATE_KEY_INDEX_BITS, MAP_CHUNK_SLOTS_MAX, directory_levels,
@@ -336,9 +336,9 @@ fn occupied<T>(
         CappedSlab::<T, u32, WrapWithProof>::builder(cap, &census).expect("registered");
     let mut slab = loop {
         match builder.step() {
-            Built::More(next) => builder = next,
-            Built::Live(slab) => break slab,
-            Built::Refused(_, refused) => panic!("{refused}"),
+            SlabBuilt::More(next) => builder = next,
+            SlabBuilt::Live(slab) => break slab,
+            SlabBuilt::Refused(_, refused) => panic!("{refused}"),
         }
     };
     let mut first = None;
@@ -879,9 +879,9 @@ fn hook_rounds(order: Order, waits: Waits) -> (HookRounds, Rc<CapCensus>) {
     let mut builder = NodeSlab::builder(waits.node_cap(), &census).expect("registered");
     let mut nodes = loop {
         match builder.step() {
-            Built::More(next) => builder = next,
-            Built::Live(slab) => break slab,
-            Built::Refused(_, refused) => panic!("{refused}"),
+            SlabBuilt::More(next) => builder = next,
+            SlabBuilt::Live(slab) => break slab,
+            SlabBuilt::Refused(_, refused) => panic!("{refused}"),
         }
     };
     let count = waits.count();

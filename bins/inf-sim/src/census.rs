@@ -308,8 +308,8 @@ fn crossed_short(cell: usize, row: &CapRow, violations: &mut Violations) {
 mod tests {
     use inf_foundation::CellId;
     use inf_foundation::bounded::{
-        Admission, Built, Cap, CapFill, CappedDeque, CappedMap, CappedSlab, Coalesce, LookupMut,
-        Lossy, MapBuilt, Merge, Reserve, Reserved, Retire, SlabReserved, Taken,
+        Admission, Cap, CapFill, CappedDeque, CappedMap, CappedSlab, Coalesce, LookupMut, Lossy,
+        MapBuilt, Merge, Reserve, Reserved, Retire, SlabBuilt, SlabReserved, Taken,
     };
 
     use super::*;
@@ -614,9 +614,9 @@ mod tests {
         let mut builder = CappedSlab::<u8, u32, Retire>::builder(SLAB, &census).expect("row");
         let mut slab = loop {
             match builder.step() {
-                Built::More(next) => builder = next,
-                Built::Live(slab) => break slab,
-                Built::Refused(_, refused) => panic!("{refused}"),
+                SlabBuilt::More(next) => builder = next,
+                SlabBuilt::Live(slab) => break slab,
+                SlabBuilt::Refused(_, refused) => panic!("{refused}"),
             }
         };
         serve_mark.take();

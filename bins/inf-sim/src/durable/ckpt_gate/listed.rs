@@ -201,12 +201,12 @@ fn a_sweeps_reading_of_a_staged_list_is_red() {
     let mut report = super::super::run_durable_scenario(&DurableScenario::m2_durable(0));
     assert!(report.violations.is_empty());
     let mut oracle = commit::CommitOracle::new(0, 1);
-    oracle.sample(&life.node, &life.disk, &mut report);
+    oracle.sample(&crate::durable::StepStats::read(&life.node), &life.disk, &mut report);
     let footers = life.footers();
     client.send(&mut life.node, &[b"INF.CKPT"]);
     while life.footers() == footers {
         life.step();
-        oracle.sample(&life.node, &life.disk, &mut report);
+        oracle.sample(&crate::durable::StepStats::read(&life.node), &life.disk, &mut report);
     }
     assert!(report.violations.is_empty(), "nothing is staged yet");
     let shard = PathBuf::from("node").join("shard-0");
@@ -215,7 +215,7 @@ fn a_sweeps_reading_of_a_staged_list_is_red() {
     inf_log::meta::write_meta(&life.disk, &shard, &named.encode()).expect("an envelope");
     let staged = shard.join(inf_log::manifest::MANIFEST_STAGING_FILE);
     life.disk.rename(&shard.join("META"), &staged).expect("staged");
-    oracle.sample(&life.node, &life.disk, &mut report);
+    oracle.sample(&crate::durable::StepStats::read(&life.node), &life.disk, &mut report);
     let red = report.violations.iter().filter(|what| what.contains("ckpt-staged-owed")).count();
     assert_eq!(red, 1, "VACUOUS staged-reading: {:?}", report.violations);
 }

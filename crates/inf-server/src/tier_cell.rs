@@ -1137,7 +1137,8 @@ impl<F: SegmentFs + Clone> TierCell<F> {
 
     /// Builds the pipeline of the owner `permit` admitted: the cold-read
     /// engine at the cell's first install, then the namespace's flush
-    /// pipeline on its position's lane (T's pool, its one allocation).
+    /// pipeline in its position's slot of the cell's fixed table, boxed once
+    /// here (its one allocation).
     fn build(&mut self, permit: &InstallPermit, spec: &TierSpec) -> Box<TierNs<F>> {
         let ns = permit.ns;
         if self.cold.is_none() {

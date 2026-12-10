@@ -17,7 +17,7 @@ use std::task::{Context, Poll, Waker};
 use inf_alloc::{AlignedPool, CountingAllocator};
 use inf_foundation::CellId;
 use inf_foundation::bounded::{
-    Built, Cap, CapCensus, CapFill, CappedSlab, Retiring, WrapWithProof,
+    Cap, CapCensus, CapFill, CappedSlab, SlabBuilt, SlabRetired, WrapWithProof,
 };
 use inf_runtime::{
     ColdDone, ColdReadConfig, ColdReads, ColdReceipt, ColdRefused, ColdTurn, ColdWait, IoOp, Issue,
@@ -251,14 +251,14 @@ fn store_stride<T>() -> usize {
     let before = ALLOC.thread_bytes();
     let slab = loop {
         match builder.step() {
-            Built::More(next) => builder = next,
-            Built::Live(slab) => break slab,
-            Built::Refused(_, refused) => panic!("{refused}"),
+            SlabBuilt::More(next) => builder = next,
+            SlabBuilt::Live(slab) => break slab,
+            SlabBuilt::Refused(_, refused) => panic!("{refused}"),
         }
     };
     let bytes = ALLOC.thread_bytes() - before;
     let mut retiring = slab.retire();
-    while let Retiring::More(next) = retiring.step() {
+    while let SlabRetired::More(next) = retiring.step() {
         retiring = next;
     }
     usize::try_from(bytes).expect("one chunk") / 64

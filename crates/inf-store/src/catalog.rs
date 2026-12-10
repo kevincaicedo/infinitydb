@@ -628,14 +628,25 @@ fn len_u32(len: usize) -> u32 {
     u32::try_from(len).expect("catalog count exceeds its u32 width")
 }
 
-/// The index section, its counters and records checked against the rules its
-/// decoder refuses by: a writer never emits what the next boot refuses.
+/// The index section, its counters, count and records checked against the
+/// rules its decoder refuses by: a writer never emits what the next boot
+/// refuses. The namespace rule is the one exception: the catalog writer holds
+/// it before its swap, a release check with its own canary, and a copy here
+/// would stop that canary's payload before the check it plants.
 fn encode_index_section(index: &IndexCatalog, out: &mut Vec<u8>) {
     debug_assert!(
         validate_index_counters(index.next_id, index.next_generation).is_ok(),
         "the writer's index counters sit at or above their floors"
     );
+    debug_assert!(
+        validate_index_count(index.entries.len()).is_ok(),
+        "the writer's index count sits within the node cap, in a doc build"
+    );
     for (at, record) in index.entries.iter().enumerate() {
+        debug_assert!(
+            validate_index_record(record).is_ok(),
+            "the writer emits index records its decoder accepts"
+        );
         debug_assert!(
             validate_index_identity(record, index, &index.entries[..at]).is_ok(),
             "the writer emits each index once, below the counters that issued it"
@@ -651,8 +662,6 @@ fn encode_index_section_unchecked(index: &IndexCatalog, out: &mut Vec<u8>) {
     out.extend_from_slice(&index.next_generation.to_le_bytes());
     out.extend_from_slice(&len_u32(index.entries.len()).to_le_bytes());
     for e in &index.entries {
-        debug_assert!(valid_ns_name(&e.name), "registered index names are validated");
-        debug_assert!(!e.program.is_empty(), "registered programs are non-empty");
         out.extend_from_slice(&e.id.0.to_le_bytes());
         out.extend_from_slice(&e.generation.to_le_bytes());
         out.extend_from_slice(&e.ns.0.to_le_bytes());
@@ -677,19 +686,55 @@ fn decode_index_section(
     let next_generation = r.u64_le()?;
     validate_index_counters(next_id, next_generation)?;
     let count = r.u32_le()?;
-    if count as usize > INDEXES_PER_NODE_MAX {
+    validate_index_count(count as usize)?;
+    let mut index = IndexCatalog { next_id, next_generation, entries: Vec::new() };
+    for _ in 0..count {
+        let entry = decode_index_record(r)?;
+        validate_index_record(&entry)?;
+        // Bytes that break the namespace rule are corrupt.
+        index_namespace_rule(entry.ns, ns_entries)?;
+        validate_index_identity(&entry, &index, &index.entries)?;
+        index.entries.push(entry);
+    }
+    Ok(index)
+}
+
+/// The index count, the rule both sides check: at most the node cap, and
+/// none in a build without the document engine, which cannot maintain them
+/// (the catalog refuses typed rather than drop them; ADR-0073 D7).
+fn validate_index_count(count: usize) -> Result<(), CatalogError> {
+    if count > INDEXES_PER_NODE_MAX {
         return Err(CatalogError::InvalidIndexRecord("index count above the node cap"));
     }
     if count > 0 && !cfg!(feature = "doc") {
         return Err(CatalogError::IndexesRequireDocBuild);
     }
-    let mut index = IndexCatalog { next_id, next_generation, entries: Vec::new() };
-    for _ in 0..count {
-        let entry = decode_index_record(r, ns_entries)?;
-        validate_index_identity(&entry, &index, &index.entries)?;
-        index.entries.push(entry);
+    Ok(())
+}
+
+/// One record's own rules, the ones both sides check: its id and generation
+/// past the reserved zero, its path program within its length bound and
+/// through the gauntlet the DDL path runs, and a valid name.
+fn validate_index_record(record: &IndexSpec) -> Result<(), CatalogError> {
+    if record.id.0 < FIRST_INDEX_ID {
+        return Err(CatalogError::InvalidIndexRecord("reserved index id 0"));
     }
-    Ok(index)
+    if record.generation < FIRST_INDEX_GENERATION {
+        return Err(CatalogError::InvalidIndexRecord("reserved generation 0"));
+    }
+    if record.program.is_empty() || record.program.len() > INDEX_PROGRAM_MAX {
+        return Err(CatalogError::InvalidIndexRecord("path program length out of range"));
+    }
+    // The one gauntlet (shared with the DDL path): valid M3 bytecode v1,
+    // inside the §3.1 indexable-path fence. Doc builds only — count > 0
+    // already refused at the count without the feature.
+    #[cfg(feature = "doc")]
+    crate::index_registry::validate_index_program(&record.program)
+        .map_err(CatalogError::InvalidIndexRecord)?;
+    if !valid_ns_name(&record.name) {
+        return Err(CatalogError::InvalidIndexRecord("invalid index name"));
+    }
+    Ok(())
 }
 
 /// The index counters against their floors, the rule both sides check: ids
@@ -722,21 +767,14 @@ fn validate_index_identity(
     Ok(())
 }
 
-fn decode_index_record(
-    r: &mut Cursor<'_>,
-    ns_entries: &[NsSpec],
-) -> Result<IndexSpec, CatalogError> {
-    let id = r.u32_le()?;
-    if id < FIRST_INDEX_ID {
-        return Err(CatalogError::InvalidIndexRecord("reserved index id 0"));
-    }
+/// One index record's bytes, refused only for what no field can carry (a
+/// truncation, an enum byte outside its vocabulary, an encoding this binary
+/// does not write): every rule on the values is the section's, which the
+/// writer checks too.
+fn decode_index_record(r: &mut Cursor<'_>) -> Result<IndexSpec, CatalogError> {
+    let id = IndexId(r.u32_le()?);
     let generation = r.u64_le()?;
-    if generation < FIRST_INDEX_GENERATION {
-        return Err(CatalogError::InvalidIndexRecord("reserved generation 0"));
-    }
     let ns = NsId(r.u32_le()?);
-    // Bytes that break the namespace rule are corrupt.
-    index_namespace_rule(ns, ns_entries)?;
     let state = index_state_from_byte(r.u8()?)?;
     let key_type = index_key_type_from_byte(r.u8()?)?;
     let encoding_version = r.u16_le()?;
@@ -744,22 +782,10 @@ fn decode_index_record(
         return Err(CatalogError::UnknownIndexEncodingVersion(encoding_version));
     }
     let program_len = usize::from(r.u16_le()?);
-    if program_len == 0 || program_len > INDEX_PROGRAM_MAX {
-        return Err(CatalogError::InvalidIndexRecord("path program length out of range"));
-    }
     let program = r.bytes(program_len)?.to_vec();
-    // The one gauntlet (shared with the DDL path): valid M3 bytecode v1,
-    // inside the §3.1 indexable-path fence. Doc builds only — count > 0
-    // already refused above without the feature.
-    #[cfg(feature = "doc")]
-    crate::index_registry::validate_index_program(&program)
-        .map_err(CatalogError::InvalidIndexRecord)?;
     let name_len = usize::from(r.u16_le()?);
     let name = r.bytes(name_len)?.to_vec();
-    if !valid_ns_name(&name) {
-        return Err(CatalogError::InvalidIndexRecord("invalid index name"));
-    }
-    Ok(IndexSpec { id: IndexId(id), generation, ns, name, program, key_type, state })
+    Ok(IndexSpec { id, generation, ns, name, program, key_type, state })
 }
 
 fn index_state_to_byte(state: IndexState) -> u8 {
@@ -1458,18 +1484,34 @@ mod tests {
             out
         }
 
-        /// The writer checks each index rule its decoder refuses by: a
-        /// counter below its floor, a record at or above a counter, a twin
-        /// id and a twin name each fail at the write, not at the next boot.
-        /// Each row's payload is the decoder's refusal, so the two sides
-        /// read one rule.
+        /// The writer checks each index rule its decoder refuses by but the
+        /// namespace rule (the catalog writer's, before its swap): a counter
+        /// below its floor, a count above the node cap, a reserved id or
+        /// generation, an empty, oversized or fenced-out program, a bad name,
+        /// a record at or above a counter, a twin id and a twin name each fail
+        /// at the write, not at the next boot. Each row's payload is the
+        /// decoder's refusal, so the two sides read one rule.
         #[test]
         #[cfg(debug_assertions)]
         fn the_writer_refuses_index_sections_its_decoder_refuses() {
             const COUNTERS: &str = "the writer's index counters sit at or above their floors";
+            const COUNT: &str = "the writer's index count sits within the node cap, in a doc build";
+            const RECORD: &str = "the writer emits index records its decoder accepts";
             const IDENTITY: &str =
                 "the writer emits each index once, below the counters that issued it";
             let ok = idx(1, 16, b"by-price", IndexState::Ready, IndexKeyType::F64);
+            let with = |edit: fn(&mut IndexSpec)| {
+                let mut record = ok.clone();
+                edit(&mut record);
+                vec![record]
+            };
+            let over_cap = (1..=INDEXES_PER_NODE_MAX + 1)
+                .map(|n| {
+                    let id = u32::try_from(n).expect("an id below the cap's width");
+                    let name = format!("by-{n}");
+                    idx(id, 16, name.as_bytes(), IndexState::Ready, IndexKeyType::F64)
+                })
+                .collect();
             let section = |next_id: u32, next_generation: u64, entries: Vec<IndexSpec>| NsCatalog {
                 next_id: 17,
                 entries: vec![entry(16, b"docs", NsMode::Memory)],
@@ -1478,9 +1520,19 @@ mod tests {
             };
             let twin_id = IndexSpec { name: b"other".to_vec(), ..ok.clone() };
             let twin_name = IndexSpec { id: IndexId(2), generation: 6, ..ok.clone() };
+            let oversized = |r: &mut IndexSpec| {
+                r.program = program(&format!("$.{}", "a".repeat(INDEX_PROGRAM_MAX - 5)));
+            };
             let rows = [
                 ("id counter at zero", section(0, 9, Vec::new()), COUNTERS),
                 ("generation counter at zero", section(9, 0, Vec::new()), COUNTERS),
+                ("count above the cap", section(100, 1_000, over_cap), COUNT),
+                ("reserved id", section(9, 9, with(|r| r.id = IndexId(0))), RECORD),
+                ("reserved generation", section(9, 9, with(|r| r.generation = 0)), RECORD),
+                ("empty program", section(9, 9, with(|r| r.program.clear())), RECORD),
+                ("program above its bound", section(9, 9, with(oversized)), RECORD),
+                ("fenced program", section(9, 9, with(|r| r.program = program("$..a"))), RECORD),
+                ("invalid name", section(9, 9, with(|r| r.name = b"a b".to_vec())), RECORD),
                 ("id at its counter", section(1, 9, vec![ok.clone()]), IDENTITY),
                 ("generation at its counter", section(9, 3, vec![ok.clone()]), IDENTITY),
                 ("twin id", section(9, 9, vec![ok.clone(), twin_id]), IDENTITY),
@@ -1515,7 +1567,7 @@ mod tests {
                 program(&format!("$.{}", "a".repeat(INDEX_PROGRAM_MAX - 5)));
             assert_eq!(cat.index.entries[0].program.len(), INDEX_PROGRAM_MAX + 1);
             assert_eq!(
-                NsCatalog::decode(&cat.encode()),
+                NsCatalog::decode(&encode_index_unchecked(&cat)),
                 Err(CatalogError::InvalidIndexRecord("path program length out of range"))
             );
         }
@@ -1690,7 +1742,7 @@ mod tests {
             // boundary): recursive descent can never have registered.
             let fenced = IndexSpec { program: program("$..a"), ..ok };
             assert!(matches!(
-                NsCatalog::decode(&base(with(vec![fenced])).encode()),
+                NsCatalog::decode(&encode_index_unchecked(&base(with(vec![fenced])))),
                 Err(CatalogError::InvalidIndexRecord(_))
             ));
         }
@@ -1736,7 +1788,8 @@ mod tests {
             assert_eq!(NsCatalog::decode(&bad), Err(CatalogError::UnknownIndexEncodingVersion(2)));
         }
 
-        /// Reserved id/generation zero and the node cap refuse typed.
+        /// Reserved id/generation zero, the counter floors and the node cap
+        /// refuse typed.
         #[test]
         fn reserved_values_and_cap_refuse_typed() {
             let ok = idx(1, 16, b"by-price", IndexState::Ready, IndexKeyType::F64);
@@ -1746,25 +1799,34 @@ mod tests {
                 index,
                 dropped: Vec::new(),
             };
+            let section = |entries| IndexCatalog { next_id: 100, next_generation: 1_000, entries };
             let zero_id = IndexSpec { id: IndexId(0), ..ok.clone() };
             assert_eq!(
-                NsCatalog::decode(
-                    &base(IndexCatalog { next_id: 9, next_generation: 9, entries: vec![zero_id] })
-                        .encode()
-                ),
+                NsCatalog::decode(&encode_index_unchecked(&base(section(vec![zero_id])))),
                 Err(CatalogError::InvalidIndexRecord("reserved index id 0"))
             );
             let zero_generation = IndexSpec { generation: 0, ..ok };
             assert_eq!(
-                NsCatalog::decode(
-                    &base(IndexCatalog {
-                        next_id: 9,
-                        next_generation: 9,
-                        entries: vec![zero_generation]
-                    })
-                    .encode()
-                ),
+                NsCatalog::decode(&encode_index_unchecked(&base(section(vec![zero_generation])))),
                 Err(CatalogError::InvalidIndexRecord("reserved generation 0"))
+            );
+            // The node cap, at equality and one above it.
+            let records = |count: usize| {
+                (1..=count)
+                    .map(|n| {
+                        let id = u32::try_from(n).expect("an id below the cap's width");
+                        let name = format!("by-{n}");
+                        idx(id, 16, name.as_bytes(), IndexState::Ready, IndexKeyType::F64)
+                    })
+                    .collect()
+            };
+            let at_cap = base(section(records(INDEXES_PER_NODE_MAX)));
+            assert_eq!(NsCatalog::decode(&at_cap.encode()), Ok(at_cap));
+            assert_eq!(
+                NsCatalog::decode(&encode_index_unchecked(&base(section(records(
+                    INDEXES_PER_NODE_MAX + 1
+                ))))),
+                Err(CatalogError::InvalidIndexRecord("index count above the node cap"))
             );
             // Counter floors.
             let floor = base(IndexCatalog {

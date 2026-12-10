@@ -10,8 +10,8 @@ use core::mem::size_of;
 use std::rc::Rc;
 
 use inf_foundation::bounded::{
-    Built, Cap, CapCensus, CapError, CappedSlab, Lookup, LookupMut, Retire, Retiring, SlabReserved,
-    SlabRetiring, SlotId, Taken,
+    Cap, CapCensus, CapError, CappedSlab, Lookup, LookupMut, Retire, SlabBuilt, SlabReserved,
+    SlabRetired, SlabRetiring, SlotId, Taken,
 };
 use inf_foundation::time::Nanos;
 
@@ -309,9 +309,9 @@ impl TimerSet {
         // steps.
         let slots = loop {
             builder = match builder.step() {
-                Built::More(next) => next,
-                Built::Live(slots) => break slots,
-                Built::Refused(prefix, refused) => {
+                SlabBuilt::More(next) => next,
+                SlabBuilt::Live(slots) => break slots,
+                SlabBuilt::Refused(prefix, refused) => {
                     retire_prefix(prefix);
                     return Err(refused);
                 }
@@ -725,8 +725,8 @@ fn build_array<E: Copy>(mut builder: FixedArrayBuilder<E>) -> Result<FixedArray<
 fn retire_prefix(mut prefix: SlabRetiring<OwnerSlot, u64, Retire>) {
     loop {
         prefix = match prefix.step() {
-            Retiring::More(next) => next,
-            Retiring::Done => return,
+            SlabRetired::More(next) => next,
+            SlabRetired::Done => return,
         };
     }
 }

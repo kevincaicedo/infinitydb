@@ -219,6 +219,12 @@ impl Arena {
 > calls it at a sync's completion and at the head of each LOG step, at
 > most `ACK_WAKES_PER_TURN` (1,024) between two LOG steps of a cell.
 
+> **Accepted 2026-12-09, implementation open — ADR-0233:** ADR-0177 is superseded whole by
+> ADR-0233, which restates its D1 to D8 with both amendments; the two ADR-0177 notes above
+> read ADR-0233's decisions of the same numbers. ADR-0233 adds one task class, `idx-rebuild`:
+> a cell's own index rebuild program, one slot a cell with one fabric gate unit, made by
+> MAINTAIN under a permit and ending with its program. No line of the sketch below moves.
+
 > **Accepted 2026-10-19, built — ADR-0003 A1:** a standard
 > `Waker` is thread-safe. Its data names a `Sync` wake bridge whose only
 > atomics are its foreign lane's; on its own cell's thread a waker
@@ -1203,6 +1209,22 @@ sentence as "typed error on every command").
 > receiver until the server reads its end of stream. Redis frees a client
 > when it reads its end of stream; the compatibility matrix's `QUIT` and
 > `CLIENT` rows state the differences (ADR-0196 D6, A1.6).
+
+> **Accepted 2026-12-09, implementation open — ADR-0229 A2:** under
+> `inf-server`'s `test-support` feature alone, `PlaneObserver` gains
+> `on_retained(&mut self, cell: CellId, step: RetainedStep, batch:
+> &[RetainedEffect], read: &RetainedRead)`, its default body empty, and
+> `RetainedEffect` and `RetainedRead` exist only there. In every build
+> `RetainedStep` names the engine step a batch belongs to: a command on
+> its owner cell, a stream's FABRIC-IN step (a `Next` or a `Cancel`), the
+> serve at the send, MAINTAIN's expiry slice, eviction slice and release
+> turn, and the rest of a loop iteration; a namespace drop, a tiered
+> staged apply and a boot replay arm no log until their step is added.
+> The plane holds its observer as `Observed<O>`, whose `execute`, `stream`
+> and `retained` take the step their call site names and are the only way
+> to the observer. Under the feature each drains the cell's effect log
+> before the event it forwards; without it each forwards with no drain
+> (ADR-0229 A2 rules 1, 3). Not built.
 
 ```rust
 /// One cell's complete data plane over any BackendDriver (uring in

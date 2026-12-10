@@ -11,7 +11,7 @@ use inf_log::meta::read_envelope;
 use inf_log::{Lsn, Manifest, SegmentId, read_manifest, segment_file_name};
 use inf_server::{DurableStats, SimDisk};
 
-use super::{DurableReport, Node};
+use super::{DurableReport, StepStats};
 
 /// A footer's push, as its step was read.
 #[derive(Clone, Copy)]
@@ -57,19 +57,19 @@ impl CommitOracle {
         CommitOracle { seed, cells: vec![None; usize::from(cells)] }
     }
 
-    pub(super) fn sample(&mut self, node: &Node, disk: &SimDisk, report: &mut DurableReport) {
+    pub(super) fn sample(&mut self, step: &StepStats, disk: &SimDisk, report: &mut DurableReport) {
         for (cell, slot) in self.cells.iter_mut().enumerate() {
-            let Some(stats) = node.plane(cell).durable_stats() else { continue };
+            let Some(stats) = step.cell(cell) else { continue };
             let queued = stats.last_durable_lsn + stats.watermark_lag_lsn;
             let commits = slot.get_or_insert(CellCommits {
-                footers: footers(&stats),
+                footers: footers(stats),
                 published: stats.manifests_published,
                 durable: stats.last_durable_lsn,
                 footer: None,
                 open: false,
                 staged: false,
             });
-            if footers(&stats) > commits.footers {
+            if footers(stats) > commits.footers {
                 commits.footer = Some(Footer { frames_queued: stats.frames_queued, end: None });
                 commits.open = true;
                 report.ckpt_footers_past_durable +=
@@ -104,7 +104,7 @@ impl CommitOracle {
                 }
             }
             commits.open &= stats.manifests_published == commits.published;
-            commits.footers = footers(&stats);
+            commits.footers = footers(stats);
             commits.published = stats.manifests_published;
             commits.durable = stats.last_durable_lsn;
         }

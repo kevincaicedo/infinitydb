@@ -37,8 +37,8 @@ use std::hint::black_box;
 use std::rc::Rc;
 
 use inf_foundation::bounded::{
-    Admission, Built, Cap, CapCensus, CapFill, CappedMap, CappedSlab, ExactKey, Lookup, LookupMut,
-    MapBuilt, Retire, SlabReserved, SlotId, Taken, WrapWithProof,
+    Admission, Cap, CapCensus, CapFill, CappedMap, CappedSlab, ExactKey, Lookup, LookupMut,
+    MapBuilt, Retire, SlabBuilt, SlabReserved, SlotId, Taken, WrapWithProof,
 };
 use inf_foundation::limits::{MAP_CHUNK_SLOTS_MAX, MAP_DIRECTORY_CHILDREN_MAX, directory_levels};
 use inf_foundation::{BuildIntHasher, CellId, FileOffset};
@@ -250,9 +250,9 @@ fn intent_slab() -> (IntentSlab, SlotId<u32>, Rc<CapCensus>) {
     let mut builder = IntentSlab::builder(SLAB_256, &census).expect("registered");
     let mut slab = loop {
         match builder.step() {
-            Built::More(next) => builder = next,
-            Built::Live(slab) => break slab,
-            Built::Refused(_, refused) => panic!("{refused}"),
+            SlabBuilt::More(next) => builder = next,
+            SlabBuilt::Live(slab) => break slab,
+            SlabBuilt::Refused(_, refused) => panic!("{refused}"),
         }
     };
     let mut first = None;
@@ -324,9 +324,9 @@ fn retire_slab(cap: Cap) -> (RetireSlab, SlotId<u64>, Rc<CapCensus>) {
     let mut builder = RetireSlab::builder(cap, &census).expect("registered");
     let mut slab = loop {
         match builder.step() {
-            Built::More(next) => builder = next,
-            Built::Live(slab) => break slab,
-            Built::Refused(_, refused) => panic!("{refused}"),
+            SlabBuilt::More(next) => builder = next,
+            SlabBuilt::Live(slab) => break slab,
+            SlabBuilt::Refused(_, refused) => panic!("{refused}"),
         }
     };
     let mut first = None;
