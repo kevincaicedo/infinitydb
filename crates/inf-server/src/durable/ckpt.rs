@@ -695,7 +695,7 @@ impl<F: SegmentFs> DurableCell<F> {
                     None => {
                         next_namespace(ns_idx, cursor, resume, tier_pass, walk_done, ns_ids);
                     }
-                    Some(store) => {
+                    Some(mut store) => {
                         let bytes = &mut emitted;
                         let mut at = inf_store::WalkCursor { group: *cursor, chain: resume.take() };
                         let done = store.scan_checkpoint_images_bounded(

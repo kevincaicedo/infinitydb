@@ -19,9 +19,9 @@ use crate::limits::{
 use crate::model::{self, Value};
 use crate::path::EntryMeter;
 use crate::ser::{
-    CheckStep, EmitError, EmitStep, Measure, MeasureStep, OwnedEmit, Reply, SerializeOpts,
-    SerializeStop, SlicedStep, StepBudget, measure_sliced, serialize_into, serialize_into_bounded,
-    serialize_reply_into_bounded, serialize_sliced,
+    CheckStep, Emit, EmitError, EmitStep, LentEmit, LentMeasureStep, Measure, MeasureStep,
+    OwnedEmit, Reply, SerializeOpts, SerializeStop, SlicedStep, StepBudget, measure_sliced,
+    serialize_into, serialize_into_bounded, serialize_reply_into_bounded, serialize_sliced,
 };
 use crate::ser_frozen as frozen;
 use crate::tape::{self, TAG_ARR, TAG_NULL, TAG_OBJ, TAG_STR24, TapeDoc};
@@ -856,6 +856,149 @@ fn owned_emit_measures_then_emits_the_frozen_bytes() {
             }
         }
     }
+}
+
+/// A stored document measured and emitted in steps, its bytes lent to each
+/// step from a fresh copy, so no position may outlive its step's borrow:
+/// its bytes and its measured length, every step held to its budgets.
+fn lent(
+    idoc: &[u8],
+    opts: &SerializeOpts<'_>,
+    budgets: (u32, u32),
+    whole_len: usize,
+) -> (Vec<u8>, u64) {
+    let mut measure = LentEmit::new(idoc).expect("a stored document");
+    let mut steps = 0;
+    let mut emit = loop {
+        steps += 1;
+        assert!(steps <= whole_len + 1, "the lent measure runs past the whole run's length");
+        let copy = idoc.to_vec();
+        match measure.step(&copy, opts, budget(budgets)) {
+            LentMeasureStep::Yield(next) => measure = next,
+            LentMeasureStep::Measured(emit) => break emit,
+            LentMeasureStep::Refused(_, error) => panic!("the lent measure was refused: {error}"),
+        }
+    };
+    let mut out = Vec::new();
+    loop {
+        let before = out.len();
+        let copy = idoc.to_vec();
+        let end = emit.step(&copy, opts, &mut out, budget(budgets)).expect("a step");
+        let step = SlicedStep { bytes: &out[before..], examined: emit.examined(), end };
+        hold_step(&step, budgets.0);
+        assert!(out.len() <= whole_len, "the lent bytes run past the whole run's length");
+        if end == EmitStep::Done {
+            return (out, emit.length());
+        }
+    }
+}
+
+/// `LentEmit` row: a stored document, plain or interned, measured and
+/// emitted with its bytes lent to each step. The bytes are the frozen
+/// walker's and the measured length is theirs, at every budget pair.
+#[test]
+fn lent_emit_measures_then_emits_the_frozen_bytes() {
+    let mut interned = 0;
+    for idoc in corpus() {
+        interned += usize::from(idoc[3] != 0);
+        for opts in [COMPACT, FORMATTED] {
+            let want = whole(root(&idoc), &opts);
+            for bytes_max in BUDGETS {
+                for nodes_max in [1, 2, 4_096, u32::MAX] {
+                    let (emitted, length) = lent(&idoc, &opts, (bytes_max, nodes_max), want.len());
+                    assert!(emitted == want, "the lent bytes differ at ({bytes_max}, {nodes_max})");
+                    assert_eq!(length, len_u64(&want), "the lent measure differs");
+                }
+            }
+        }
+    }
+    let feature = cfg!(feature = "doc-intern-keys");
+    assert_eq!(interned > 0, feature, "VACUOUS: interned documents in the corpus with the feature");
+}
+
+/// `LentEmit` row: option lengths other than the measure's are refused at
+/// the emit, and nothing is written.
+#[test]
+fn a_lent_emit_refuses_other_option_lengths() {
+    let idoc = encode(&Value::Arr(vec![Value::I64(1), Value::I64(2)]));
+    let LentMeasureStep::Measured(mut emit) =
+        LentEmit::new(&idoc).expect("stored").step(&idoc, &FORMATTED, budget((u32::MAX, u32::MAX)))
+    else {
+        panic!("a measure with no bound ends in one step");
+    };
+    let mut out = Vec::new();
+    let other = SerializeOpts { space: b"", ..FORMATTED };
+    let refused = emit.step(&idoc, &other, &mut out, budget((u32::MAX, u32::MAX)));
+    let taken = "a lent step with other option lengths was taken";
+    assert_eq!(refused, Err(EmitError::OptionsChanged), "{taken}");
+    assert!(out.is_empty(), "a refused step wrote");
+    let done = emit.step(&idoc, &FORMATTED, &mut out, budget((u32::MAX, u32::MAX)));
+    assert_eq!(done, Ok(EmitStep::Done));
+    assert_eq!(out, whole(root(&idoc), &FORMATTED));
+}
+
+/// A stored document's lent measure, ended in one step with no bound.
+fn lent_measured(idoc: &[u8], opts: &SerializeOpts<'_>) -> LentEmit<Emit> {
+    let step = LentEmit::new(idoc).expect("stored").step(idoc, opts, budget((u32::MAX, u32::MAX)));
+    let LentMeasureStep::Measured(emit) = step else {
+        panic!("a measure with no bound ends in one step");
+    };
+    emit
+}
+
+/// Emits `emit` to its end at one-byte steps; its owned bytes after each.
+fn owned_after_each_step(emit: &mut LentEmit<Emit>, idoc: &[u8], opts: &SerializeOpts<'_>) {
+    let owned = emit.owned_bytes();
+    let mut out = Vec::new();
+    while emit.step(idoc, opts, &mut out, budget((1, 1))).expect("a step") != EmitStep::Done {
+        assert_eq!(emit.owned_bytes(), owned, "an emit step allocated");
+    }
+    assert_eq!(emit.owned_bytes(), owned, "the last emit step allocated");
+}
+
+/// I23's parts, the heap a lent emit keeps for its stream's life: none for
+/// a document one container deep, its frames' capacity past one, at most
+/// `DEPTH_MAX` frames of 16 B at the depth ceiling, and no emit step grows
+/// it, so the sum an open asks at the measure's end holds to the end.
+#[test]
+fn a_lent_emit_owns_its_frames_and_its_emit_allocates_nothing() {
+    let flat = encode(&Value::Arr(vec![Value::I64(1), Value::I64(2)]));
+    assert_eq!(
+        lent_measured(&flat, &COMPACT).owned_bytes(),
+        0,
+        "one container deep opened a frame"
+    );
+    let deep = encode(&Value::Arr(vec![Value::Arr(vec![Value::I64(1)]), Value::I64(2)]));
+    let mut emit = lent_measured(&deep, &FORMATTED);
+    assert!(emit.owned_bytes() > 0, "two containers deep keeps no frame");
+    owned_after_each_step(&mut emit, &deep, &FORMATTED);
+    let mut ceiling = Value::I64(0);
+    for _ in 0..DEPTH_MAX {
+        ceiling = Value::Arr(vec![ceiling]);
+    }
+    let ceiling = encode(&ceiling);
+    let mut emit = lent_measured(&ceiling, &COMPACT);
+    let frames_max = u64::try_from(DEPTH_MAX * 16).expect("a small product");
+    assert!(emit.owned_bytes() > 0, "the depth ceiling keeps no frame");
+    assert!(emit.owned_bytes() <= frames_max, "past DEPTH_MAX frames: {}", emit.owned_bytes());
+    owned_after_each_step(&mut emit, &ceiling, &COMPACT);
+}
+
+/// I23's parts: an interned document's emit keeps its key table's places,
+/// and every corpus document's emit allocates nothing.
+#[test]
+fn a_lent_emit_owns_its_key_table_when_interned() {
+    let mut interned = 0;
+    for idoc in corpus() {
+        let mut emit = lent_measured(&idoc, &FORMATTED);
+        if idoc[3] != 0 {
+            interned += 1;
+            assert!(emit.owned_bytes() > 0, "an interned document's emit keeps no key table");
+        }
+        owned_after_each_step(&mut emit, &idoc, &FORMATTED);
+    }
+    let feature = cfg!(feature = "doc-intern-keys");
+    assert_eq!(interned > 0, feature, "VACUOUS: interned documents in the corpus with the feature");
 }
 
 fn checked(idoc: &[u8]) -> OwnedEmit<Measure> {

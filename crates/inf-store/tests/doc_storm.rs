@@ -107,7 +107,9 @@ proptest! {
     #[test]
     fn storms_reconcile_to_zero_drift(ops in vec(op_strategy(), OPS_PER_CASE)) {
         let mut issuer = InstanceIssuer::new();
-        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default(), &census);
+        let mut store = keyspace_store.db_mut(0);
         let mut expect = [Expect::default(); KEYS];
         let mut now_ms: u64 = 1;
         let key_name = |k: usize| format!("key:{k:02}");
@@ -234,7 +236,9 @@ proptest! {
         ops in vec((0..KEYS, 0u8..4), OPS_PER_CASE / 2)
     ) {
         let mut issuer = InstanceIssuer::new();
-        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
+        let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
+        let mut keyspace_store = inf_store::Keyspace::new(StoreConfig::default(), &census);
+        let mut store = keyspace_store.db_mut(0);
         let now = Nanos::from_millis(1);
         for (key, kind) in ops {
             let name = format!("key:{key:02}");

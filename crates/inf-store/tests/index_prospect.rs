@@ -29,11 +29,11 @@ use inf_foundation::time::Nanos;
 use inf_store::fault::IDX_BACKING_REFUSE;
 use inf_store::limits::WRITE_SET_KEYS_MAX;
 use inf_store::{
-    ArenaConfig, BRACKET_ENTRY_CAP, BackfillBudget, BackfillPhase, CellStore, CopyResult,
-    IdxMaintRefusal, IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState,
-    JsonSetOptions, KeyHasher, Keyspace, MaintMode, NoSpill, NsId, OpError, OrderedCursor,
-    OrderedMapMemory, PathMutation, PkRef, RebuildRecheck, RebuildRequest, RebuildUnapplied,
-    SetExpire, SetOptions, StoreConfig, WallAnchor, WriteClass, index_key_encode,
+    ArenaConfig, BRACKET_ENTRY_CAP, BackfillBudget, BackfillPhase, CopyResult, IdxMaintRefusal,
+    IndexId, IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, JsonSetOptions,
+    KeyHasher, Keyspace, MaintMode, NoSpill, NsId, OpError, OrderedCursor, OrderedMapMemory,
+    PathMutation, PkRef, RebuildRecheck, RebuildRequest, RebuildUnapplied, SetExpire, SetOptions,
+    StoreConfig, WallAnchor, WriteClass, index_key_encode,
 };
 
 const DB0: NsId = NsId(0);
@@ -80,7 +80,10 @@ fn walk(ks: &mut Keyspace, budget: BackfillBudget) {
 /// index walked and `Ready` in the catalog, as the plane flips it once the
 /// fleet reports.
 fn fixture() -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, DB0, IDX_V, "$.v");
     declare(&mut ks, DB0, IDX_W, "$.w");
     declare(&mut ks, DB1, IDX_FAR, "$.v");
@@ -100,18 +103,18 @@ fn bracketed<R>(
     ks: &mut Keyspace,
     ns: NsId,
     keys: &[&[u8]],
-    body: impl FnOnce(&mut CellStore) -> R,
+    body: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
 ) -> R {
     ks.idx_bracket_enter(ns).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(ns, keys, None).expect("the pre-half admits");
-    let out = body(ks.db_mut(ns.0 as usize));
+    let out = body(&mut ks.db_mut(ns.0 as usize));
     ks.idx_bracket_commit(ns, bracket);
     ks.idx_bracket_exit(ns);
     out
 }
 
 /// A root `JSON.SET` of `json` on `store`.
-fn json_set(store: &mut CellStore, key: &[u8], json: &str) -> Result<(), OpError> {
+fn json_set(store: &mut inf_store::StoreMut<'_>, key: &[u8], json: &str) -> Result<(), OpError> {
     let idoc = canonical(json);
     let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
     store.json_set(key, &doc, JsonSetOptions::default(), T0).map(drop)
@@ -119,14 +122,17 @@ fn json_set(store: &mut CellStore, key: &[u8], json: &str) -> Result<(), OpError
 
 /// The document at `key` on db 0: its canonical bytes and its version.
 fn image(ks: &mut Keyspace, key: &[u8]) -> (Vec<u8>, u32) {
-    let store = ks.db_mut(0);
+    let mut store = ks.db_mut(0);
     let version = store.json_get(key, T0).expect("a document").expect("present").version;
     (store.json_freeze(key, T0).expect("a document").expect("present"), version)
 }
 
 /// `$.a[*]` on db 0, walked and `Ready`.
 fn wide_fixture() -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, DB0, IDX_A, "$.a[*]");
     walk(&mut ks, BackfillBudget::default());
     ks.idx_registry_mut().set_catalog_state(IDX_A, IndexState::Ready).expect("walked");
@@ -461,7 +467,10 @@ fn a_begin_over_a_mark_no_exit_cleared_loses_that_bracket_first() {
 /// restart owed answers the stopped window (`..._restart_answers_limit`).
 #[test]
 fn a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for n in 0..400i64 {
         set_doc(&mut ks, DB0, format!("d{n}").as_bytes(), &format!(r#"{{"v":{n}}}"#));
     }
@@ -507,7 +516,10 @@ fn a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it() {
 /// (`inf_canary_ddl_loss_reads_cell_scope`).
 #[test]
 fn a_loss_on_a_copy_converged_before_the_flip_restarts_its_own_walk() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for n in 0..8i64 {
         set_doc(&mut ks, DB0, format!("d{n}").as_bytes(), &format!(r#"{{"v":{n}}}"#));
     }
@@ -561,9 +573,9 @@ fn a_document_write_no_bracket_noted_is_refused_and_changes_nothing() {
     let before = image(&mut ks, b"k");
     let v = compile(b"$.v").expect("a path");
     let incr = ApplyOp::NumIncrBy(Number::I64(1));
-    let store = ks.db_mut(0);
+    let mut store = ks.db_mut(0);
     let refused = [
-        json_set(store, b"k", r#"{"v":2,"w":2}"#),
+        json_set(&mut store, b"k", r#"{"v":2,"w":2}"#),
         store.json_patch_scalar(b"k", &v, &incr, T0).map(drop),
         store.rename(b"k", b"j", T0).map(drop),
     ];
@@ -614,7 +626,10 @@ fn a_write_set_at_its_cap_admits_and_one_key_past_it_is_refused() {
 #[test]
 fn an_overwrite_or_a_death_with_no_bracket_runs_the_old_documents_hook() {
     let arena = ArenaConfig { chunk_size: 64 << 10, max_resident: Some(256 << 10) };
-    let mut ks = Keyspace::new(StoreConfig { arena, ..Default::default() });
+    let mut ks = Keyspace::new(
+        StoreConfig { arena, ..Default::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, DB0, IDX_V, "$.v");
     declare(&mut ks, DB0, IDX_W, "$.w");
     walk(&mut ks, BackfillBudget::default());
@@ -622,14 +637,14 @@ fn an_overwrite_or_a_death_with_no_bracket_runs_the_old_documents_hook() {
         put(&mut ks, DB0, key, &format!(r#"{{"v":{v},"w":{v}}}"#));
     }
     let kept = image(&mut ks, b"kept");
-    let store = ks.db_mut(0);
-    let set = |s: &mut CellStore, key: &[u8], value: &[u8]| {
+    let mut store = ks.db_mut(0);
+    let set = |s: &mut inf_store::StoreMut<'_>, key: &[u8], value: &[u8]| {
         s.set(key, value, SetOptions::default(), T0).map(drop)
     };
-    assert_eq!(set(store, b"over", b"plain"), Ok(()));
+    assert_eq!(set(&mut store, b"over", b"plain"), Ok(()));
     assert!(store.del(b"gone", T0), "the DEL ran");
     let past_the_arena = vec![b'x'; 512 << 10];
-    assert_eq!(set(store, b"kept", &past_the_arena), Err(OpError::OutOfMemory));
+    assert_eq!(set(&mut store, b"kept", &past_the_arena), Err(OpError::OutOfMemory));
     let hooked = ks.idx_counters_total().cover_overwrite;
     let covered = bracketed(&mut ks, DB0, &[b"covered"], |s| set(s, b"covered", b"plain"));
     assert_eq!(covered, Ok(()));
@@ -718,7 +733,10 @@ fn the_in_place_lane_declines_at_the_cap_and_the_general_lane_decides() {
 fn a_stage_whose_record_is_not_written_applies_nothing() {
     let arena = ArenaConfig { chunk_size: 64 << 10, max_resident: Some(256 << 10) };
     let doc_arena = ArenaConfig { chunk_size: 64 << 10, max_resident: Some(64 << 10) };
-    let mut ks = Keyspace::new(StoreConfig { arena, doc_arena, ..Default::default() });
+    let mut ks = Keyspace::new(
+        StoreConfig { arena, doc_arena, ..Default::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, DB0, IDX_V, "$.v");
     walk(&mut ks, BackfillBudget::default());
     put(&mut ks, DB0, b"k", r#"{"v":1}"#);
@@ -796,7 +814,7 @@ fn a_replayed_flood_degrades_every_live_index_and_the_record_applies() {
     let idoc = canonical(r#"{"v":1,"a":[1,2,3,4,5]}"#);
     for dial in [Some(MaintMode::Strict), None] {
         let mut ks = replayed_flood(dial);
-        let store = ks.ns_store_mut(NsId(16)).expect("created");
+        let mut store = ks.ns_store_mut(NsId(16)).expect("created");
         assert_eq!(store.json_freeze(b"k", T0), Ok(Some(idoc.clone())), "the record applies");
         for id in [IDX_V, IDX_A] {
             let degraded = ks.idx_degraded(NsId(16), id);
@@ -817,7 +835,7 @@ fn replayed_flood(dial: Option<MaintMode>) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let idoc = canonical(r#"{"v":1,"a":[1,2,3,4,5]}"#);
     let config = StoreConfig { doc_max_path_matches: 4, ..StoreConfig::default() };
-    let mut ks = Keyspace::new(config);
+    let mut ks = Keyspace::new(config, &census);
     let spec = inf_store::NsSpec {
         id: ns,
         name: b"ledger".to_vec(),
@@ -855,12 +873,12 @@ fn armed<R>(
     ks: &mut Keyspace,
     keys: &[&[u8]],
     (point, spec): (&'static str, FaultSpec),
-    body: impl FnOnce(&mut CellStore) -> R,
+    body: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
 ) -> (R, u64) {
     ks.idx_bracket_enter(DB0).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(DB0, keys, None).expect("the pre-half admits");
     fault::arm(point, spec);
-    let out = body(ks.db_mut(0));
+    let out = body(&mut ks.db_mut(0));
     let fired = fault::fired(point);
     fault::disarm(point);
     ks.idx_bracket_commit(DB0, bracket);
@@ -937,7 +955,10 @@ fn backing(ks: &Keyspace, ids: &[IndexId]) -> Vec<OrderedMapMemory> {
 /// model. The red: a refusal that keeps what an earlier tree or pool took.
 #[test]
 fn a_refused_admit_gives_back_what_it_took_at_every_try() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, DB0, IDX_V, "$.v");
     declare_typed(&mut ks, DB0, IDX_W, "$.s", IndexKeyType::Utf8);
     walk(&mut ks, BackfillBudget::default());
@@ -1015,7 +1036,10 @@ fn one_entry_writes_take_a_chunk_only_as_the_tree_grows() {
 /// (`inf_canary_ddl_refused_applies`).
 #[test]
 fn a_released_create_leaves_the_cell_as_it_was() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let spec = IndexSpec {
         id: IDX_V,
         generation: 1,

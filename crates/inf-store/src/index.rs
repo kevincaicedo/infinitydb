@@ -292,6 +292,12 @@ impl HomeGroupCursor {
 }
 
 impl<M: SlotMode> Index<M> {
+    /// What tells this table from the one whose place it took (ADR-0213
+    /// D3): a retained version's key carries it.
+    pub(crate) fn instance(&self) -> InstanceId {
+        self.instance
+    }
+
     /// The bytes one probe group occupies: its control bytes, its 8-byte
     /// slots and their sidecar — what a walk of the group reads.
     pub const GROUP_BYTES: usize = GROUP * (1 + size_of::<Slot>() + M::EXT_BYTES_PER_SLOT);
@@ -947,13 +953,6 @@ mod tests {
     use crate::instance::tests::stamp;
     use inf_foundation::hash64;
     use std::collections::HashMap;
-
-    #[cfg(feature = "doc")]
-    impl<M: SlotMode> Index<M> {
-        pub(crate) fn instance(&self) -> InstanceId {
-            self.instance
-        }
-    }
 
     /// Test rig: "records" are entries in a Vec; ArenaAddr = index into it.
     struct Rig {

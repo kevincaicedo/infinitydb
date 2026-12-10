@@ -13,11 +13,11 @@
 use std::collections::HashSet;
 
 use inf_foundation::time::Nanos;
-use inf_store::{CellStore, InstanceIssuer, SetExpire, SetOptions, StoreConfig};
+use inf_store::{SetExpire, SetOptions, StoreConfig};
 
 const NOW: Nanos = Nanos(1_000_000);
 
-fn scan_step(store: &mut CellStore, cursor: u64, seen: &mut HashSet<Vec<u8>>) -> u64 {
+fn scan_step(store: &mut inf_store::StoreMut<'_>, cursor: u64, seen: &mut HashSet<Vec<u8>>) -> u64 {
     store.scan(cursor, 8, NOW, |key| {
         seen.insert(key.to_vec());
     })
@@ -34,7 +34,11 @@ fn persistent_keys_always_emitted_under_interleaved_churn() {
         x
     };
     for round in 0..rounds {
-        let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace_store.db_mut(0);
         // The persistent set: present before the scan starts, never touched.
         let persistent: Vec<Vec<u8>> =
             (0..200 + rand() % 300).map(|i| format!("p:{round}:{i}").into_bytes()).collect();
@@ -100,7 +104,11 @@ fn persistent_keys_always_emitted_under_interleaved_churn() {
 #[test]
 fn scan_terminates_and_covers_on_static_tables_of_all_sizes() {
     for size in [0usize, 1, 15, 16, 17, 100, 1_000, if cfg!(miri) { 1_001 } else { 50_000 }] {
-        let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace_store.db_mut(0);
         for i in 0..size {
             let key = format!("k:{i}");
             store.set(key.as_bytes(), b"v", SetOptions::default(), NOW).expect("set");

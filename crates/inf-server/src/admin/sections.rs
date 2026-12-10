@@ -546,6 +546,10 @@ fn tripwires_section(
     // The most command bytes any connection's queue held (ADR-0212 D7; cell
     // scope).
     push(text, &format!("conn_queue_bytes_max:{}", node.conn_queue_bytes_max.get()));
+    // Receives disarmed at a queue's high water, and due re-arms withdrawn
+    // over it (ADR-0212 D7; cell scope).
+    push(text, &format!("conn_recv_disarms:{}", node.conn_recv_disarms.get()));
+    push(text, &format!("conn_rearms_withdrawn:{}", node.conn_rearms_withdrawn.get()));
     // The fabric gate's reserves on a full gate and completions for no
     // waiting holder, each derived never (ADR-0177 D4; cell scope).
     push(text, &format!("gate_full:{}", node.gate_full.get()));
@@ -555,15 +559,7 @@ fn tripwires_section(
     push(text, &format!("wait_nodes_full:{}", node.wait_nodes_full.get()));
     push(text, &format!("pubsub_delivered:{}", node.pubsub_delivered.get()));
     push(text, &format!("pubsub_state_bytes:{}", node.pubsub_state_bytes.get()));
-    push(text, &format!("{}:{}", tw::WIRE_BUFFERS_BYTES, node.wire_buffers_bytes.get()));
-    push(text, &format!("{}:{}", tw::CONN_STATE_BYTES, node.conn_state_bytes.get()));
-    // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):
-    // the reply/command pools were the last unattributed malloc
-    // consumers — the warm-up-grower hypothesis instrument, read
-    // against `process_rss` over a soak.
-    push(text, &format!("reply_pool_bytes:{}", node.reply_pool_bytes.get()));
-    push(text, &format!("cmd_pool_bytes:{}", node.cmd_pool_bytes.get()));
-    push(text, &format!("cold_pool_bytes:{}", node.cold_pool_bytes.get()));
+    buffer_lines(text, node);
     // The tier window pools (cell scope): reserved at each pipeline's
     // build, written only as rounds take windows.
     push(text, &format!("tier_window_capacity_bytes:{}", node.tier_window_capacity_bytes.get()));
@@ -577,6 +573,23 @@ fn tripwires_section(
     push(text, &format!("tier_maint_task_waits:{}", node.tier_maint_task_waits.get()));
     push(text, &format!("loop_snapshot_bytes:{}", node.loop_snapshot.reserved_bytes()));
     text.push_str("\r\n");
+}
+
+/// The cell's wire buffers and connection state, its producer streams in
+/// use, and its recycle pools' residency (cell scope).
+fn buffer_lines(text: &mut String, node: &NodeInfo) {
+    use inf_foundation::tripwire as tw;
+    push(text, &format!("{}:{}", tw::WIRE_BUFFERS_BYTES, node.wire_buffers_bytes.get()));
+    push(text, &format!("{}:{}", tw::CONN_STATE_BYTES, node.conn_state_bytes.get()));
+    // The producer's streams in use (ADR-0229 D3).
+    push(text, &format!("reply_streams_in_use:{}", node.reply_streams_in_use.get()));
+    // Recycle-pool residency (v0.4.0-alpha RSS-attribution gauges):
+    // the reply/command pools were the last unattributed malloc
+    // consumers — the warm-up-grower hypothesis instrument, read
+    // against `process_rss` over a soak.
+    push(text, &format!("reply_pool_bytes:{}", node.reply_pool_bytes.get()));
+    push(text, &format!("cmd_pool_bytes:{}", node.cmd_pool_bytes.get()));
+    push(text, &format!("cold_pool_bytes:{}", node.cold_pool_bytes.get()));
 }
 
 /// `INFO` — the keyspace lines.

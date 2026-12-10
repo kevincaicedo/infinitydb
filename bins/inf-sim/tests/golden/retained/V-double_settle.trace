@@ -1,0 +1,1222 @@
+trace 1 seed 3 config floor plant double_settle steps 141
+config max_value 16 retained_cap 64 result_cap 64 holder_cap 12 ref_bytes 1 keys_per_stream_max 4 releases_per_turn 4 charge_floor 4 stall 2 reserve 2 retained_spares_live 0
+step 1 write 0 set 0 3
+result ok
+effect alloc 1 value 0 0 3 -
+effect link 1 0 0
+counts 0 0 0 0 0
+queue
+step 2 write 0 set 1 2
+result ok
+effect alloc 2 value 0 1 2 -
+effect link 2 0 1
+counts 0 0 0 0 0
+queue
+step 3 write 0 set 2 8
+result ok
+effect alloc 3 value 0 2 8 -
+effect link 3 0 2
+counts 0 0 0 0 0
+queue
+step 4 write 0 set 3 16
+result ok
+effect alloc 4 value 0 3 16 -
+effect link 4 0 3
+counts 0 0 0 0 0
+queue
+step 5 write 0 set 4 1
+result ok
+effect alloc 5 value 0 4 1 -
+effect link 5 0 4
+counts 0 0 0 0 0
+queue
+step 6 write 0 set 5 1
+result ok
+effect alloc 6 value 0 5 1 -
+effect link 6 0 5
+counts 0 0 0 0 0
+queue
+step 7 write 1 set 0 16
+result ok
+effect alloc 7 value 1 0 16 -
+effect link 7 1 0
+counts 0 0 0 0 0
+queue
+step 8 write 1 set 1 5
+result ok
+effect alloc 8 value 1 1 5 -
+effect link 8 1 1
+counts 0 0 0 0 0
+queue
+step 9 write 1 set 2 3
+result ok
+effect alloc 9 value 1 2 3 -
+effect link 9 1 2
+counts 0 0 0 0 0
+queue
+step 10 write 1 set 3 3
+result ok
+effect alloc 10 value 1 3 3 -
+effect link 10 1 3
+counts 0 0 0 0 0
+queue
+step 11 write 1 set 4 16
+result ok
+effect alloc 11 value 1 4 16 -
+effect link 11 1 4
+counts 0 0 0 0 0
+queue
+step 12 write 1 set 5 16
+result ok
+effect alloc 12 value 1 5 16 -
+effect link 12 1 5
+counts 0 0 0 0 0
+queue
+step 13 write [ns,17] set 0 13
+result ok
+effect alloc 13 value [ns,17] 0 13 -
+effect link 13 [ns,17] 0
+counts 0 0 0 0 0
+queue
+step 14 write [ns,17] set 1 2
+result ok
+effect alloc 14 value [ns,17] 1 2 -
+effect link 14 [ns,17] 1
+counts 0 0 0 0 0
+queue
+step 15 write [ns,17] set 2 3
+result ok
+effect alloc 15 value [ns,17] 2 3 -
+effect link 15 [ns,17] 2
+counts 0 0 0 0 0
+queue
+step 16 write [ns,17] set 3 2
+result ok
+effect alloc 16 value [ns,17] 3 2 -
+effect link 16 [ns,17] 3
+counts 0 0 0 0 0
+queue
+step 17 write [ns,17] set 4 13
+result ok
+effect alloc 17 value [ns,17] 4 13 -
+effect link 17 [ns,17] 4
+counts 0 0 0 0 0
+queue
+step 18 write [ns,17] set 5 1
+result ok
+effect alloc 18 value [ns,17] 5 1 -
+effect link 18 [ns,17] 5
+counts 0 0 0 0 0
+queue
+step 19 write [ns,16] set 0 1
+result ok
+effect alloc 19 value [ns,16] 0 1 -
+effect link 19 [ns,16] 0
+counts 0 0 0 0 0
+queue
+step 20 write [ns,16] set 1 2
+result ok
+effect alloc 20 value [ns,16] 1 2 -
+effect link 20 [ns,16] 1
+counts 0 0 0 0 0
+queue
+step 21 write [ns,16] set 2 1
+result ok
+effect alloc 21 value [ns,16] 2 1 -
+effect link 21 [ns,16] 2
+counts 0 0 0 0 0
+queue
+step 22 write [ns,16] set 3 5
+result ok
+effect alloc 22 value [ns,16] 3 5 -
+effect link 22 [ns,16] 3
+counts 0 0 0 0 0
+queue
+step 23 write [ns,16] set 4 1
+result ok
+effect alloc 23 value [ns,16] 4 1 -
+effect link 23 [ns,16] 4
+counts 0 0 0 0 0
+queue
+step 24 write [ns,16] set 5 5
+result ok
+effect alloc 24 value [ns,16] 5 5 -
+effect link 24 [ns,16] 5
+counts 0 0 0 0 0
+queue
+step 25 maintain
+result ok
+counts 0 0 0 0 0
+queue
+step 26 write [ns,16] eviction 1 0
+result ok
+effect unlink 20 eviction unheld
+effect free 20 inline [ns,16]
+counts 0 0 0 0 0
+queue
+step 27 write [ns,16] relocation 4 0
+result ok
+effect alloc 25 value [ns,16] 4 1 -
+effect unlink 23 relocation unheld
+effect free 23 inline [ns,16]
+effect link 25 [ns,16] 4
+counts 0 0 0 0 0
+queue
+step 28 write 1 set 2 1
+result ok
+effect alloc 26 value 1 2 1 -
+effect unlink 9 overwrite unheld
+effect free 9 inline 1
+effect link 26 1 2
+counts 0 0 0 0 0
+queue
+step 29 write 1 edit 5 8
+result ok
+effect edit 12 8
+counts 0 0 0 0 0
+queue
+step 30 write 1 set 5 5
+result ok
+effect alloc 27 value 1 5 5 -
+effect unlink 12 overwrite unheld
+effect free 12 inline 1
+effect link 27 1 5
+counts 0 0 0 0 0
+queue
+step 31 read_open 1 2 [ns,17] [0] 0 13
+result ok
+effect admit 1 read
+counts 0 0 1 0 0
+queue
+step 32 flush [ns,16]
+result ok
+effect arena_drop [ns,16] [19,21,22,24,25]
+counts 0 0 1 0 0
+queue
+step 33 ask 1 15
+result ok
+effect ask 1
+counts 0 0 1 0 0
+queue
+step 34 delete [ns,17] [4,2,5]
+result ok
+effect unlink 17 delete unheld
+effect free 17 inline [ns,17]
+effect unlink 15 delete unheld
+effect free 15 inline [ns,17]
+effect unlink 18 delete unheld
+effect free 18 inline [ns,17]
+counts 0 0 1 0 0
+queue
+step 35 read_open 2 2 [ns,17] [0,4,5] 0 18
+result ok
+effect admit 2 read
+counts 0 0 2 0 0
+queue
+step 36 write [ns,17] set 1 8
+result ok
+effect alloc 28 value [ns,17] 1 8 -
+effect unlink 14 overwrite unheld
+effect free 14 inline [ns,17]
+effect link 28 [ns,17] 1
+counts 0 0 2 0 0
+queue
+step 37 read_open 3 1 1 [0,5,2,1] 0 26
+result ok
+effect admit 3 read
+counts 0 0 6 0 0
+queue
+step 38 delete 1 [0,5]
+result ok
+effect unlink 7 delete held
+effect unlink 27 delete held
+counts 21 21 6 0 0
+queue
+step 39 conn_close 3
+result ok
+counts 21 21 6 0 0
+queue
+step 40 write [ns,17] edit 3 13
+result ok
+effect edit 16 13
+counts 21 21 6 0 0
+queue
+step 41 read_open 4 3 0 [5,4] 16 29
+result ok
+effect admit 4 read
+effect alloc 29 private 0 - 16 4
+counts 37 37 8 0 0
+queue
+step 42 flush 0
+result ok
+effect arena_drop 0 [1,2,3,4,5,6,29]
+counts 21 21 8 0 0
+queue
+step 43 write 1 expiry 3 0
+result ok
+effect unlink 10 expiry unheld
+effect free 10 inline 1
+counts 21 21 8 0 0
+queue
+step 44 read_open 5 0 [ns,17] [2,1,5,3] 1 29
+result ok
+effect admit 5 read
+effect alloc 30 private [ns,17] - 1 5
+counts 25 22 10 0 0
+queue
+step 45 maintain
+result ok
+counts 25 22 10 0 0
+queue
+step 46 maintain
+result ok
+counts 25 22 10 0 0
+queue
+step 47 write 0 demotion 2 0
+result absent
+counts 25 22 10 0 0
+queue
+step 48 read_open 6 0 0 [0] 0 32
+result ok
+effect admit 6 read
+counts 25 22 10 0 0
+queue
+step 49 read_open 7 3 0 [5,3,2] 13 32
+result ok
+effect admit 7 read
+effect alloc 31 private 0 - 13 7
+counts 38 35 10 0 0
+queue
+step 50 read_open 8 1 [ns,16] [] 3 32 0 1
+result ok
+effect admit 8 read
+effect alloc 32 private [ns,16] - 3 8
+counts 42 38 10 0 0
+queue
+step 51 read_open 9 2 [ns,16] [5,3,5] 0 33
+result ok
+effect admit 9 read
+counts 42 38 10 0 0
+queue
+step 52 write_open 10 2 1 setget 0 1 16 33
+result absent
+counts 42 38 10 0 0
+queue
+step 53 write [ns,16] demotion 5 0
+result absent
+counts 42 38 10 0 0
+queue
+step 54 write 0 set 3 2
+result ok
+effect alloc 33 value 0 3 2 -
+effect link 33 0 3
+counts 42 38 10 0 0
+queue
+step 55 read_open 11 0 0 [2,0,4,3] 1 43
+result ok
+effect admit 11 read
+effect alloc 34 private 0 - 1 11
+counts 46 39 11 0 0
+queue
+step 56 read_open 12 0 1 [4] 0 45
+result ok
+effect admit 12 read
+counts 46 39 12 0 0
+queue
+step 57 read_open 13 1 1 [3,2,4,5] 0 45
+result ok
+effect doom 2
+effect return 2 13
+effect doom 3
+effect return 3 7
+effect admit 13 read
+counts 46 39 12 0 0
+queue 7
+step 58 write_open 14 1 [ns,16] jsonmut 5 2 13 45
+result absent
+counts 46 39 12 0 0
+queue 7
+step 59 copy_grow 8 2 45
+result ok
+effect grow 8 32 5
+counts 47 41 12 0 0
+queue 7
+step 60 write_open 15 2 [ns,17] jsonmut 1 5 3 45
+result ok
+effect charge_result 15 5
+effect alloc 35 result [ns,17] - 5 15
+effect admit 15 own
+effect alloc 36 value [ns,17] 1 3 -
+effect unlink 28 edit held
+effect link 36 [ns,17] 1
+counts 55 49 12 5 0
+queue 7
+step 61 ask 6 46
+result ok
+effect ask 6
+counts 55 49 12 5 0
+queue 7
+step 62 write 1 eviction 3 0
+result absent
+counts 55 49 12 5 0
+queue 7
+step 63 private_next 13 1
+result none
+counts 55 49 12 5 0
+queue 7
+step 64 maintain
+result ok
+effect free 7 maintain 1
+counts 39 33 12 5 0
+queue
+step 65 write 0 edit 1 5
+result absent
+counts 39 33 12 5 0
+queue
+step 66 write 1 expiry 1 0
+result ok
+effect unlink 8 expiry held
+counts 44 38 12 5 0
+queue
+step 67 read_open 16 0 1 [2] 5 53
+result ok
+effect return 3 27
+effect admit 16 read
+effect alloc 37 private 1 - 5 16
+counts 49 43 12 5 0
+queue 27
+step 68 read_open 17 3 [ns,17] [3] 16 58
+result ok
+effect return 3 26
+effect admit 17 read
+effect alloc 38 private [ns,17] - 16 17
+effect free 27 cap 1
+counts 60 54 12 5 0
+queue
+step 69 cancel 17
+result Cancelled
+effect end 17 cancelled
+effect return 17 16
+effect free 38 stream [ns,17]
+counts 44 38 11 5 0
+queue
+step 70 maintain
+result ok
+counts 44 38 11 5 0
+queue
+step 71 pull 6 61 0
+result chunk
+counts 44 38 11 5 0
+queue
+step 72 write [ns,17] edit 0 5
+result ok
+effect alloc 39 value [ns,17] 0 5 -
+effect unlink 13 edit held
+effect link 39 [ns,17] 0
+counts 57 51 11 5 0
+queue
+step 73 delete 1 [5,3,0]
+result ok
+counts 57 51 11 5 0
+queue
+step 74 read_open 18 3 [ns,17] [2,1] 0 68
+result ok
+effect admit 18 read
+counts 57 51 12 5 0
+queue
+step 75 read_open 19 3 [ns,17] [1,0,3] 1 68
+result ok
+effect return 3 8
+effect doom 4
+effect return 4 6
+effect return 4 5
+effect admit 19 read
+effect alloc 40 private [ns,17] - 1 19
+counts 61 52 12 5 0
+queue 8
+step 76 maintain
+result ok
+effect free 8 maintain 1
+counts 56 47 12 5 0
+queue
+step 77 write 0 relocation 1 0
+result absent
+counts 56 47 12 5 0
+queue
+step 78 read_open 20 1 0 [5,1,4,3] 0 71
+result ok
+effect doom 5
+effect return 5 28
+effect admit 20 read
+counts 56 47 12 5 0
+queue 28
+step 79 read_open 21 1 0 [2,0,3] 0 71
+result ok
+effect return 5 16
+effect admit 21 read
+counts 56 47 12 5 0
+queue 28
+step 80 pull 9 73 0
+result chunk
+counts 56 47 12 5 0
+queue 28
+step 81 write 0 set 0 3
+result ok
+effect alloc 41 value 0 0 3 -
+effect link 41 0 0
+counts 56 47 12 5 0
+queue 28
+step 82 write 1 edit 1 3
+result absent
+counts 56 47 12 5 0
+queue 28
+step 83 maintain
+result ok
+effect free 28 maintain [ns,17]
+counts 48 39 12 5 0
+queue
+step 84 write 1 edit 1 16
+result absent
+counts 48 39 12 5 0
+queue
+step 85 read_open 22 1 [ns,17] [2,5,4,1] 0 81
+result ok
+effect doom 11
+effect return 11 33
+effect admit 22 read
+counts 48 39 12 5 0
+queue
+step 86 read_open 23 2 0 [1,3] 0 83
+result ok
+effect doom 12
+effect return 12 11
+effect admit 23 read
+counts 48 39 12 5 0
+queue
+step 87 write 1 relocation 3 0
+result absent
+counts 48 39 12 5 0
+queue
+step 88 write [ns,16] set 1 16
+result ok
+effect alloc 42 value [ns,16] 1 16 -
+effect link 42 [ns,16] 1
+counts 48 39 12 5 0
+queue
+step 89 read_open 24 3 [ns,16] [] 16 85
+result ok
+effect admit 24 read
+effect alloc 43 private [ns,16] - 16 24
+counts 64 55 12 5 0
+queue
+step 90 pull 24 85 0
+result chunk
+effect read 24 43
+counts 64 55 12 5 0
+queue
+step 91 read_open 25 3 [ns,16] [] 16 85
+result ok
+effect admit 25 read
+effect alloc 44 private [ns,16] - 16 25
+effect free 30 revoke [ns,17]
+effect free 31 revoke 0
+counts 63 57 12 5 0
+queue
+step 92 pull 25 85 0
+result chunk
+effect read 25 44
+counts 63 57 12 5 0
+queue
+step 93 read_open 26 1 [ns,16] [] 16 85
+result ok
+effect admit 26 read
+effect alloc 45 private [ns,16] - 16 26
+effect free 34 revoke 0
+effect free 32 revoke [ns,16]
+effect free 37 revoke 1
+effect free 40 revoke [ns,17]
+counts 61 61 12 5 0
+queue
+step 94 pull 26 85 0
+result chunk
+effect read 26 45
+counts 61 61 12 5 0
+queue
+step 95 read_open 27 3 [ns,16] [] 16 85
+result refused
+effect refuse 27
+counts 61 61 12 5 0
+queue
+step 96 copy_grow 8 5 85
+result Released
+effect end 8 released
+effect answer 8 Released released
+counts 61 61 12 5 0
+queue
+step 97 ask 22 85
+result ok
+effect ask 22
+counts 61 61 12 5 0
+queue
+step 98 write_open 28 2 0 getex 1 16 3 86
+result absent
+counts 61 61 12 5 0
+queue
+step 99 write_open 29 1 [ns,16] getex 4 1 2 86
+result absent
+counts 61 61 12 5 0
+queue
+step 100 read_open 30 3 0 [0] 0 87
+result ok
+effect doom 13
+effect return 13 26
+effect admit 30 read
+counts 61 61 12 5 0
+queue
+step 101 read_open 31 3 0 [] 1 87 0 1
+result ok
+effect admit 31 read
+effect alloc 46 private 0 - 1 31
+effect free 43 revoke [ns,16]
+counts 49 46 12 5 0
+queue
+step 102 write [ns,17] edit 0 1
+result ok
+effect alloc 47 value [ns,17] 0 1 -
+effect unlink 39 edit held
+effect link 47 [ns,17] 0
+counts 54 51 12 5 0
+queue
+step 103 read_open 32 2 [ns,17] [] 3 92 0 1
+result ok
+effect admit 32 read
+effect alloc 48 private [ns,17] - 3 32
+counts 58 54 12 5 0
+queue
+step 104 delete 0 [0,1,2,5]
+result ok
+effect unlink 41 delete held
+counts 62 57 12 5 0
+queue
+step 105 conn_close 3
+result ok
+effect end 4 conn_close
+effect end 7 conn_close
+effect end 18 conn_close
+effect return 18 36
+effect end 19 conn_close
+effect return 19 36
+effect return 19 39
+effect return 19 16
+effect end 24 conn_close
+effect end 25 conn_close
+effect free 44 stream [ns,16]
+effect end 30 conn_close
+effect return 30 41
+effect end 31 conn_close
+effect free 46 stream 0
+counts 42 40 7 5 0
+queue 39 41
+step 106 write [ns,16] edit 0 5
+result absent
+counts 42 40 7 5 0
+queue 39 41
+step 107 read_open 33 2 [ns,16] [4,2,1,3] 13 94
+result ok
+effect admit 33 read
+effect alloc 49 private [ns,16] - 13 33
+counts 55 53 8 5 0
+queue 39 41
+step 108 pull 26 99 0
+result chunk
+effect read 26 45
+counts 55 53 8 5 0
+queue 39 41
+step 109 delete 0 [5]
+result ok
+counts 55 53 8 5 0
+queue 39 41
+step 110 pull 32 104 0
+result chunk
+effect read 32 48
+counts 55 53 8 5 0
+queue 39 41
+step 111 maintain
+result ok
+effect free 39 maintain [ns,17]
+effect free 41 maintain 0
+counts 46 45 8 5 0
+queue
+step 112 conn_close 1
+result ok
+effect end 3 conn_close
+effect end 13 conn_close
+effect return 13 11
+effect end 20 conn_close
+effect return 20 33
+effect end 21 conn_close
+effect return 21 33
+effect end 22 conn_close
+effect return 22 36
+effect end 26 conn_close
+effect free 45 stream [ns,16]
+counts 30 29 4 5 0
+queue
+step 113 read_open 34 1 0 [4,5] 13 111
+result ok
+effect admit 34 read
+effect alloc 50 private 0 - 13 34
+counts 43 42 4 5 0
+queue
+step 114 read_open 35 0 0 [0] 5 112
+result ok
+effect admit 35 read
+effect alloc 51 private 0 - 5 35
+counts 48 47 4 5 0
+queue
+step 115 write [ns,17] edit 3 16
+result ok
+effect edit 16 16
+counts 48 47 4 5 0
+queue
+step 116 maintain
+result ok
+counts 48 47 4 5 0
+queue
+step 117 read_open 36 0 [ns,17] [0,4] 0 117
+result ok
+effect admit 36 read
+counts 48 47 5 5 0
+queue
+step 118 snapshot_open 37 2 [ns,17] 0 117
+result ok
+effect admit 37 snap
+counts 48 47 5 5 1
+queue
+step 119 write_open 38 1 1 jsonmut 5 13 8 118
+result absent
+counts 48 47 5 5 1
+queue
+step 120 maintain
+result ok
+counts 48 47 5 5 1
+queue
+step 121 maintain
+result ok
+counts 48 47 5 5 1
+queue
+step 122 read_open 39 0 1 [2] 3 119
+result ok
+effect admit 39 read
+effect alloc 52 private 1 - 3 39
+counts 52 50 6 5 1
+queue
+step 123 read_open 40 3 1 [2,3,2] 16 119
+result ok
+effect admit 40 read
+effect alloc 53 private 1 - 16 40
+effect free 49 revoke [ns,16]
+counts 55 53 8 5 1
+queue
+step 124 private_next 32 5
+result ok
+effect refill 32 48
+counts 55 53 8 5 1
+queue
+step 125 conn_close 3
+result ok
+effect end 40 conn_close
+effect return 40 26
+effect return 40 26
+effect free 53 stream 1
+counts 39 37 6 5 1
+queue
+step 126 read_open 41 1 1 [] 16 123
+result ok
+effect admit 41 read
+effect alloc 54 private 1 - 16 41
+counts 55 53 6 5 1
+queue
+step 127 pull 41 123 0
+result chunk
+effect read 41 54
+counts 55 53 6 5 1
+queue
+step 128 read_open 42 0 1 [] 16 123
+result ok
+effect admit 42 read
+effect alloc 55 private 1 - 16 42
+effect free 48 revoke [ns,17]
+effect free 50 revoke 0
+counts 54 53 6 5 1
+queue
+step 129 pull 42 123 0
+result chunk
+effect read 42 55
+counts 54 53 6 5 1
+queue
+step 130 read_open 43 1 1 [] 16 123
+result ok
+effect admit 43 read
+effect alloc 56 private 1 - 16 43
+effect free 51 revoke 0
+effect free 52 revoke 1
+counts 61 61 6 5 1
+queue
+step 131 pull 43 123 0
+result chunk
+effect read 43 56
+counts 61 61 6 5 1
+queue
+step 132 read_open 44 0 1 [] 16 123
+result refused
+effect refuse 44
+counts 61 61 6 5 1
+queue
+step 133 copy_grow 32 3 123
+result Released-after-first-byte
+effect end 32 released
+effect answer 32 Released released
+counts 61 61 6 5 1
+queue
+step 134 write_open 45 2 0 getdel 2 16 5 125
+result absent
+counts 61 61 6 5 1
+queue
+step 135 conn_close 2
+result ok
+effect end 1 conn_close
+effect return 1 13
+effect end 2 conn_close
+effect end 9 conn_close
+effect end 15 conn_close
+effect free 35 stream [ns,17]
+effect end 23 conn_close
+effect return 23 33
+effect end 33 conn_close
+effect return 33 42
+effect end 37 conn_close
+effect return 37 47
+counts 61 61 3 0 0
+queue 13
+step 136 read_open 46 1 0 [] 16 126
+result ok
+effect admit 46 read
+effect alloc 57 private 0 - 16 46
+effect free 13 cap [ns,17]
+counts 64 64 3 0 0
+queue
+step 137 pull 46 126 0
+result chunk
+effect read 46 57
+counts 64 64 3 0 0
+queue
+step 138 read_open 47 1 0 [] 16 126
+result ok
+effect admit 47 read
+effect alloc 58 private 0 - 16 47
+effect free 54 revoke 1
+counts 64 64 3 0 0
+queue
+step 139 pull 47 126 0
+result chunk
+effect read 47 58
+counts 64 64 3 0 0
+queue
+step 140 read_open 48 1 0 [] 16 126
+result ok
+effect admit 48 read
+effect alloc 59 private 0 - 16 48
+effect free 55 revoke 1
+counts 64 64 3 0 0
+queue
+step 141 pull 48 126 0
+result chunk
+effect read 48 59
+counts 64 64 3 0 0
+queue
+step 142 read_open 49 3 0 [] 16 126
+result ok
+effect admit 49 read
+effect alloc 60 private 0 - 16 49
+effect free 56 revoke 1
+counts 64 64 3 0 0
+queue
+step 143 pull 49 126 0
+result chunk
+effect read 49 60
+counts 64 64 3 0 0
+queue
+step 144 read_open 50 2 0 [] 16 126
+result refused
+effect refuse 50
+counts 64 64 3 0 0
+queue
+step 145 conn_close 2
+result ok
+counts 64 64 3 0 0
+queue
+step 146 read_open 51 3 [ns,16] [5,1] 1 126
+result refused
+effect refuse 51
+counts 64 64 3 0 0
+queue
+step 147 cancel 16
+result Cancelled
+effect end 16 cancelled
+effect return 16 26
+counts 64 64 2 0 0
+queue
+step 148 write [ns,16] set 3 3
+result ok
+effect alloc 61 value [ns,16] 3 3 -
+effect link 61 [ns,16] 3
+counts 64 64 2 0 0
+queue
+step 149 write 0 set 2 1
+result ok
+effect alloc 62 value 0 2 1 -
+effect link 62 0 2
+counts 64 64 2 0 0
+queue
+step 150 write [ns,17] eviction 0 0
+result ok
+effect unlink 47 eviction held
+effect free 47 revoke [ns,17]
+counts 64 64 2 0 0
+queue
+step 151 read_open 52 3 [ns,16] [3,2,0] 13 136
+result ok
+effect admit 52 read
+effect alloc 63 private [ns,16] - 13 52
+effect free 57 revoke 0
+counts 61 61 3 0 0
+queue
+step 152 write 0 set 1 13
+result ok
+effect alloc 64 value 0 1 13 -
+effect link 64 0 1
+counts 61 61 3 0 0
+queue
+step 153 maintain
+result ok
+counts 61 61 3 0 0
+queue
+step 154 delete 0 [5]
+result ok
+counts 61 61 3 0 0
+queue
+step 155 flush 0
+result ok
+effect arena_drop 0 [33,62,64,58,59,60]
+counts 13 13 3 0 0
+queue
+step 156 private_next 6 2
+result none
+counts 13 13 3 0 0
+queue
+step 157 write_open 53 1 1 jsonmut 5 13 1 139
+result absent
+counts 13 13 3 0 0
+queue
+step 158 write_open 54 1 1 getex 2 2 1 139
+result ok
+effect charge_result 54 1
+effect alloc 65 result 1 - 1 54
+effect admit 54 own
+counts 13 13 3 1 0
+queue
+step 159 ask 47 139
+result ok
+effect ask 47
+counts 13 13 3 1 0
+queue
+step 160 pull 11 139 0
+result Released
+effect end 11 released
+effect answer 11 Released released
+counts 13 13 3 1 0
+queue
+step 161 snapshot_open 55 3 [ns,17] 1 141
+result ok
+effect admit 55 snap
+counts 13 13 3 1 1
+queue
+step 162 write [ns,16] promotion 0 0
+result absent
+counts 13 13 3 1 1
+queue
+step 163 write [ns,16] relocation 4 0
+result absent
+counts 13 13 3 1 1
+queue
+step 164 pull 43 144 0
+result Released-after-first-byte
+effect end 43 released
+effect answer 43 Released released
+counts 13 13 3 1 1
+queue
+step 165 delete 1 [2,5]
+result ok
+effect unlink 26 delete held
+counts 17 14 3 1 1
+queue
+step 166 write 0 set 3 2
+result ok
+effect alloc 66 value 0 3 2 -
+effect link 66 0 3
+counts 17 14 3 1 1
+queue
+step 167 read_open 56 2 0 [2,1,4] 16 146
+result ok
+effect admit 56 read
+effect alloc 67 private 0 - 16 56
+counts 33 30 3 1 1
+queue
+step 168 delete [ns,17] [2,5,1]
+result ok
+effect unlink 36 delete held
+counts 37 33 3 1 1
+queue
+step 169 write_open 57 2 [ns,17] setget 5 16 2 147
+result absent
+counts 37 33 3 1 1
+queue
+step 170 write 1 eviction 4 0
+result ok
+effect unlink 11 eviction unheld
+effect free 11 inline 1
+counts 37 33 3 1 1
+queue
+step 171 conn_close 1
+result ok
+effect end 34 conn_close
+effect end 41 conn_close
+effect end 46 conn_close
+effect end 47 conn_close
+effect end 48 conn_close
+effect end 54 conn_close
+effect free 65 stream 1
+counts 37 33 3 0 1
+queue
+step 172 maintain
+result ok
+counts 37 33 3 0 1
+queue
+step 173 read_open 58 3 [ns,17] [1] 0 156
+result ok
+effect admit 58 read
+counts 37 33 3 0 1
+queue
+step 174 read_open 59 0 [ns,17] [1,2] 0 156
+result ok
+effect admit 59 read
+counts 37 33 3 0 1
+queue
+step 175 read_open 60 2 [ns,17] [1,3,2] 0 156
+result ok
+effect admit 60 read
+counts 37 33 4 0 1
+queue
+step 176 read_open 61 0 [ns,17] [2] 0 157
+result ok
+effect admit 61 read
+counts 37 33 4 0 1
+queue
+step 177 read_open 62 2 1 [5] 0 157
+result ok
+effect admit 62 read
+counts 37 33 4 0 1
+queue
+step 178 read_open 63 3 1 [2,3,4] 1 157
+result ok
+effect admit 63 read
+effect alloc 68 private 1 - 1 63
+counts 41 34 4 0 1
+queue
+step 179 write [ns,17] set 1 1
+result ok
+effect alloc 69 value [ns,17] 1 1 -
+effect link 69 [ns,17] 1
+counts 41 34 4 0 1
+queue
+step 180 read_open 64 1 1 [4,3,2,1] 0 162
+result ok
+effect admit 64 read
+counts 41 34 4 0 1
+queue
+step 181 pull 52 162 0
+result chunk
+effect read 52 61
+effect read 52 63
+counts 41 34 4 0 1
+queue
+step 182 conn_close 1
+result ok
+effect end 64 conn_close
+counts 41 34 4 0 1
+queue
+step 183 write [ns,16] edit 1 2
+result ok
+effect edit 42 2
+counts 41 34 4 0 1
+queue
+step 184 read_open 65 2 [ns,16] [1] 0 165
+result ok
+effect admit 65 read
+counts 41 34 5 0 1
+queue
+step 185 cancel 40
+result Stale
+effect answer 40 Stale -
+counts 41 34 5 0 1
+queue 26
+violation V 185 the cell's queue names version 26, which a stream holds
+step 186 cancel 5
+result Cancelled
+effect end 5 cancelled
+counts 41 34 5 0 1
+queue 26
+violation V 186 the cell's queue names version 26, which a stream holds
+step 187 cancel 6
+result Cancelled
+effect end 6 cancelled
+counts 41 34 5 0 1
+queue 26
+violation V 187 the cell's queue names version 26, which a stream holds
+step 188 cancel 12
+result Cancelled
+effect end 12 cancelled
+counts 41 34 5 0 1
+queue 26
+violation V 188 the cell's queue names version 26, which a stream holds
+step 189 cancel 35
+result Cancelled
+effect end 35 cancelled
+counts 41 34 5 0 1
+queue 26
+violation V 189 the cell's queue names version 26, which a stream holds
+step 190 cancel 36
+result Cancelled
+effect end 36 cancelled
+effect return 36 47
+counts 41 34 4 0 1
+queue 26
+violation V 190 the cell's queue names version 26, which a stream holds
+step 191 cancel 39
+result Cancelled
+effect end 39 cancelled
+effect return 39 26
+counts 41 34 3 0 1
+queue 26
+step 192 cancel 42
+result Cancelled
+effect end 42 cancelled
+counts 41 34 3 0 1
+queue 26
+step 193 cancel 49
+result Cancelled
+effect end 49 cancelled
+counts 41 34 3 0 1
+queue 26
+step 194 cancel 52
+result Cancelled
+effect end 52 cancelled
+effect return 52 61
+effect free 63 stream [ns,16]
+counts 28 21 2 0 1
+queue 26
+step 195 cancel 55
+result Cancelled
+effect end 55 cancelled
+effect return 55 36
+counts 28 21 2 0 0
+queue 26 36
+step 196 cancel 56
+result Cancelled
+effect end 56 cancelled
+effect free 67 stream 0
+counts 12 5 2 0 0
+queue 26 36
+step 197 cancel 58
+result Cancelled
+effect end 58 cancelled
+counts 12 5 2 0 0
+queue 26 36
+step 198 cancel 59
+result Cancelled
+effect end 59 cancelled
+counts 12 5 2 0 0
+queue 26 36
+step 199 cancel 60
+result Cancelled
+effect end 60 cancelled
+effect return 60 16
+counts 12 5 1 0 0
+queue 26 36
+step 200 cancel 61
+result Cancelled
+effect end 61 cancelled
+counts 12 5 1 0 0
+queue 26 36
+step 201 cancel 62
+result Cancelled
+effect end 62 cancelled
+counts 12 5 1 0 0
+queue 26 36
+step 202 cancel 63
+result Cancelled
+effect end 63 cancelled
+effect free 68 stream 1
+counts 8 4 1 0 0
+queue 26 36
+step 203 cancel 65
+result Cancelled
+effect end 65 cancelled
+effect return 65 42
+counts 8 4 0 0 0
+queue 26 36
+step 204 maintain
+result ok
+effect free 26 maintain 1
+effect free 36 maintain [ns,17]
+counts 0 0 0 0 0
+queue
+drained
+engaged answer_Released 4
+engaged answer_Stale 1
+engaged cancelled 20
+engaged cap_frees 19
+engaged conn_close 29
+engaged copy_grows 1
+engaged cross_store_queued_frees 2
+engaged cross_store_revokes 14
+engaged flush_frees_own 4
+engaged flushes 3
+engaged holds_twice 1
+engaged inline_frees 10
+engaged learned 4
+engaged maintain_bytes_bound 1
+engaged own_end_frees 8
+engaged own_refusals 4
+engaged own_refused_over_asked 2
+engaged private_charged 28
+engaged reader_step_revokes 16
+engaged reads 14
+engaged ref_returns 12
+engaged refills 1
+engaged released_after_first_byte 2
+engaged revokes 17
+engaged snapshots 2
+engaged w_at_bound 1
+engaged [held,delete] 5
+engaged [held,edit] 3
+engaged [held,eviction] 1
+engaged [held,expiry] 1
+engaged [unheld,delete] 3
+engaged [unheld,edit] 4
+engaged [unheld,eviction] 2
+engaged [unheld,expiry] 1
+engaged [unheld,overwrite] 3
+engaged [unheld,relocation] 1
+verdict red V

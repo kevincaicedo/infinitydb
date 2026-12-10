@@ -77,8 +77,17 @@ fn plane(permit: crate::CacheBootPermit) -> (TestLoop, ServerPlane) {
 fn plane_on(permit: crate::CacheBootPermit, clock: Rc<VirtualClock>) -> (TestLoop, ServerPlane) {
     let (node, admission) = NodeInfo::try_default().unwrap();
     let node = node.into_boot_group(permit);
-    let fabric =
-        Mesh::new(2, MeshConfig { ring_capacity: 8, data_credits: 4 }).into_iter().next().unwrap();
+    let fabric = Mesh::new(
+        2,
+        MeshConfig {
+            ring_capacity: 8,
+            data_credits: 3,
+            progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+        },
+    )
+    .into_iter()
+    .next()
+    .unwrap();
     let (plane, serve_mark, timer_set, executor) = ServerPlane::new(
         CellId(0),
         2,
@@ -112,8 +121,17 @@ fn peer_plane(
     admission: crate::ClientAdmission,
     seed: KeyspaceSeed,
 ) -> Result<PeerBuilt, PlaneBuildError> {
-    let fabric =
-        Mesh::new(2, MeshConfig { ring_capacity: 8, data_credits: 4 }).into_iter().nth(1).unwrap();
+    let fabric = Mesh::new(
+        2,
+        MeshConfig {
+            ring_capacity: 8,
+            data_credits: 3,
+            progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+        },
+    )
+    .into_iter()
+    .nth(1)
+    .unwrap();
     ServerPlane::new(CellId(1), 2, -1, seed, fabric, node, admission, NoopObserver, false)
 }
 

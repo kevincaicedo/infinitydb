@@ -542,8 +542,10 @@ pub(crate) fn survival_audit(
             return;
         }
     };
-    let mut ks =
-        Keyspace::new(StoreConfig { hasher: node_hasher(scenario.seed), ..Default::default() });
+    let mut ks = Keyspace::new(
+        StoreConfig { hasher: node_hasher(scenario.seed), ..Default::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     if let Err(err) = ks.seed_catalog(&catalog, &census) {
         tally.violations.push(format!("survival audit: seed_catalog failed: {err:?}"));
         return;
@@ -644,7 +646,7 @@ pub(crate) fn survival_audit(
             ));
             continue;
         };
-        let Some(store) = ks.ns_store_mut(ns) else {
+        let Some(mut store) = ks.ns_store_mut(ns) else {
             tally.violations.push(format!("survival audit: ns {ns:?} has no store"));
             continue;
         };

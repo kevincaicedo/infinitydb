@@ -355,18 +355,22 @@ mod tests {
         use super::imp::DeathHook;
         use crate::index_key::IndexKeyType;
         use crate::index_registry::IndexId;
-        use crate::store::{CellStore, StoreConfig};
+        use crate::store::StoreConfig;
         use crate::tiered::shadow::forced_collision_pair;
         let mut issuer = InstanceIssuer::new();
-        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
-        store.idx.install(
+        let mut keyspace_store = crate::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace_store.db_mut(0);
+        store.idx_mut().install(
             (IndexId(1), 1, IndexKeyType::I64),
             program("$.n").as_bytes(),
             false,
             &mut issuer,
             &Default::default(),
         );
-        store.idx.set_converged(IndexId(1));
+        store.idx_mut().set_converged(IndexId(1));
         let (member, alias) = forced_collision_pair(7);
         assert_eq!(store.hash_key(&member), store.hash_key(&alias));
         for n in [1usize, WRITE_SET_LINEAR_MAX, WRITE_SET_LINEAR_MAX + 1, 4 * WRITE_SET_LINEAR_MAX]
@@ -379,11 +383,12 @@ mod tests {
             assert!(store.idx.bracket_open());
             for key in &keys {
                 let hash = store.hash_key(key);
-                let hook = store.idx.death_hook_wanted(hash, key);
+                let hook = store.idx_mut().death_hook_wanted(hash, key);
                 assert_eq!(hook, DeathHook::Covered, "noted key covered (n = {n})");
             }
             let before = store.idx.counters_fold().cover_alias;
-            let hook = store.idx.death_hook_wanted(store.hash_key(&alias), &alias);
+            let hash = store.hash_key(&alias);
+            let hook = store.idx_mut().death_hook_wanted(hash, &alias);
             assert_eq!(hook, DeathHook::All, "an alias of a noted key is hooked (n = {n})");
             assert_eq!(store.idx.counters_fold().cover_alias, before + 1);
             store.idx_bracket_commit(bracket, super::MaintMode::Strict);
@@ -402,18 +407,22 @@ mod tests {
         use super::imp::SCRATCH_RETAINED_MAX;
         use crate::index_key::IndexKeyType;
         use crate::index_registry::IndexId;
-        use crate::store::{CellStore, StoreConfig};
+        use crate::store::StoreConfig;
         use inf_foundation::time::Nanos;
         let mut issuer = InstanceIssuer::new();
-        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
-        store.idx.install(
+        let mut keyspace_store = crate::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace_store.db_mut(0);
+        store.idx_mut().install(
             (IndexId(1), 1, IndexKeyType::Utf8),
             program("$.tags[*]").as_bytes(),
             false,
             &mut issuer,
             &Default::default(),
         );
-        store.idx.set_converged(IndexId(1));
+        store.idx_mut().set_converged(IndexId(1));
         let now = Nanos(1_000_000_000);
         let tags: Vec<String> = (0..20_000).map(|i| format!("\"t{i:05}\"")).collect();
         let json = format!(r#"{{"tags":[{}]}}"#, tags.join(","));
@@ -448,15 +457,19 @@ mod tests {
     fn write_set_table_retention_is_one_combined_bound() {
         use super::SCRATCH_RETAIN_BYTES;
         let mut issuer = InstanceIssuer::new();
-        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
-        store.idx.install(
+        let mut keyspace_store = crate::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace_store.db_mut(0);
+        store.idx_mut().install(
             (IndexId(1), 1, IndexKeyType::I64),
             program("$.n").as_bytes(),
             false,
             &mut issuer,
             &Default::default(),
         );
-        store.idx.set_converged(IndexId(1));
+        store.idx_mut().set_converged(IndexId(1));
         let names: Vec<Vec<u8>> = (0..512u32).map(|i| format!("{i:0>255}").into_bytes()).collect();
         let keys: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
         store.idx_bracket_enter().expect("the guard is free");
@@ -493,13 +506,17 @@ mod tests {
     /// — ≈ 0.5 MiB of scratch for whoever evaluates it, eight times the
     /// retention bound. `indexed`: through a bracket (the tree holds it)
     /// or seeded bare (a pre-declaration document, backfill's input).
-    fn big_doc_store(indexed: bool) -> CellStore {
+    fn big_doc_store(indexed: bool) -> crate::Keyspace {
         let mut issuer = InstanceIssuer::new();
-        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
-        let install = |store: &mut CellStore, issuer: &mut InstanceIssuer| {
+        let mut keyspace_store = crate::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace_store.db_mut(0);
+        let install = |store: &mut crate::StoreMut<'_>, issuer: &mut InstanceIssuer| {
             let tags = program("$.tags[*]");
             let trees = Default::default();
-            store.idx.install(
+            store.idx_mut().install(
                 (TAGS, 1, IndexKeyType::Utf8),
                 tags.as_bytes(),
                 false,
@@ -511,7 +528,7 @@ mod tests {
         // seed is a document written before the declaration.
         if indexed {
             install(&mut store, &mut issuer);
-            store.idx.set_converged(TAGS);
+            store.idx_mut().set_converged(TAGS);
         }
         let tags: Vec<String> = (0..20_000).map(|i| format!("\"t{i:05}\"")).collect();
         let json = format!(r#"{{"tags":[{}]}}"#, tags.join(","));
@@ -534,11 +551,11 @@ mod tests {
         } else {
             install(&mut store, &mut issuer);
         }
-        store
+        keyspace_store
     }
 
     /// One slice of the walk `token` with no budget but the units'.
-    fn walk_whole(store: &mut CellStore, token: crate::index_maint::WalkToken) {
+    fn walk_whole(store: &mut crate::StoreMut<'_>, token: crate::index_maint::WalkToken) {
         let unbounded = crate::BackfillBudget { max_docs: u32::MAX, max_steps: u32::MAX };
         let mut left = crate::index_backfill::TickLeft::new(unbounded);
         store.idx_backfill_slice(token, &mut Default::default(), &mut left, NOW);
@@ -556,13 +573,15 @@ mod tests {
     /// scratch until the next one.
     #[test]
     fn death_scratch_is_released_after_a_large_death_and_a_large_backfill() {
-        let mut store = big_doc_store(true);
+        let mut keyspace = big_doc_store(true);
+        let mut store = keyspace.db_mut(0);
         assert!(store.del(BIG, NOW), "an unbracketed death runs the hook");
         assert_eq!(store.idx.tree(TAGS).map(|t| t.len()), Some(0));
         assert_retained_within_bound(&store, "death hook");
 
-        let mut store = big_doc_store(false);
-        let crate::index_maint::WalkBegin::Began(token) = store.idx.begin_walk(TAGS) else {
+        let mut keyspace = big_doc_store(false);
+        let mut store = keyspace.db_mut(0);
+        let crate::index_maint::WalkBegin::Began(token) = store.idx_mut().begin_walk(TAGS) else {
             panic!("queued")
         };
         walk_whole(&mut store, token);
@@ -578,9 +597,10 @@ mod tests {
     #[test]
     fn death_scratch_is_released_when_the_evaluation_is_refused() {
         use inf_foundation::fault::{self, FaultSpec};
-        let evaluate = |store: &mut CellStore, backfill: bool| {
+        let evaluate = |store: &mut crate::StoreMut<'_>, backfill: bool| {
             if backfill {
-                let crate::index_maint::WalkBegin::Began(token) = store.idx.begin_walk(TAGS) else {
+                let crate::index_maint::WalkBegin::Began(token) = store.idx_mut().begin_walk(TAGS)
+                else {
                     panic!("queued")
                 };
                 walk_whole(store, token);
@@ -590,14 +610,16 @@ mod tests {
         };
         for backfill in [false, true] {
             // Count the growth sites with a plant that never fires.
-            let mut store = big_doc_store(!backfill);
+            let mut keyspace = big_doc_store(!backfill);
+            let mut store = keyspace.db_mut(0);
             fault::arm(crate::fault::IDX_SCRATCH_REFUSE, FaultSpec::Nth(u64::MAX));
             evaluate(&mut store, backfill);
             let sites = fault::occurrences(crate::fault::IDX_SCRATCH_REFUSE);
             fault::disarm_all();
             assert!(sites >= 20, "≈ 0.5 MiB grown by doubling: {sites} sites");
             for nth in [1, sites / 2, sites] {
-                let mut store = big_doc_store(!backfill);
+                let mut keyspace = big_doc_store(!backfill);
+                let mut store = keyspace.db_mut(0);
                 fault::arm(crate::fault::IDX_SCRATCH_REFUSE, FaultSpec::Nth(nth));
                 evaluate(&mut store, backfill);
                 let fired = fault::fired(crate::fault::IDX_SCRATCH_REFUSE);
@@ -607,7 +629,8 @@ mod tests {
                 assert_retained_within_bound(&store, "refused evaluation");
             }
         }
-        let mut store = big_doc_store(false);
+        let mut keyspace = big_doc_store(false);
+        let mut store = keyspace.db_mut(0);
         fault::arm(crate::fault::IDX_BACKFILL_TRIP, FaultSpec::Always);
         evaluate(&mut store, true);
         fault::disarm_all();
@@ -623,7 +646,8 @@ mod tests {
     #[test]
     fn a_death_inside_an_open_bracket_leaves_the_brackets_reservation() {
         use inf_foundation::fault::{self, FaultSpec};
-        let mut store = big_doc_store(true);
+        let mut keyspace = big_doc_store(true);
+        let mut store = keyspace.db_mut(0);
         let victim: &[u8] = b"doc:victim";
         let idoc = inf_doc::JsonParser::new().parse(br#"{"tags":["v"]}"#).expect("valid doc");
         store.idx_bracket_enter().expect("the guard is free");
@@ -667,18 +691,34 @@ mod tests {
         use crate::store::OpError;
         let (number, text) = (IndexId(1), IndexId(2));
         let mut issuer = InstanceIssuer::new();
-        let mut store = CellStore::new(StoreConfig::default(), &mut issuer);
+        let mut keyspace_store = crate::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace_store.db_mut(0);
         let trees = Default::default();
         let (v, s) = (program("$.v"), program("$.s"));
-        store.idx.install((number, 1, IndexKeyType::I64), v.as_bytes(), false, &mut issuer, &trees);
-        store.idx.set_converged(number);
-        store.idx.install((text, 2, IndexKeyType::Utf8), s.as_bytes(), false, &mut issuer, &trees);
-        store.idx.set_converged(text);
-        store.idx.tree_mut(text).expect("attached").plant_heap_full();
+        store.idx_mut().install(
+            (number, 1, IndexKeyType::I64),
+            v.as_bytes(),
+            false,
+            &mut issuer,
+            &trees,
+        );
+        store.idx_mut().set_converged(number);
+        store.idx_mut().install(
+            (text, 2, IndexKeyType::Utf8),
+            s.as_bytes(),
+            false,
+            &mut issuer,
+            &trees,
+        );
+        store.idx_mut().set_converged(text);
+        store.idx_mut().tree_mut(text).expect("attached").plant_heap_full();
         let memory =
             |store: &CellStore| [number, text].map(|id| store.idx.tree(id).map(|t| t.memory()));
         let before = memory(&store);
-        let set = |store: &mut CellStore, key: &[u8], json: &[u8]| {
+        let set = |store: &mut crate::StoreMut<'_>, key: &[u8], json: &[u8]| {
             let idoc = inf_doc::JsonParser::new().parse(json).expect("valid doc");
             let doc = inf_doc::CanonicalDoc::validate(&idoc).expect("canonical fixture");
             store.idx_bracket_enter().expect("the guard is free");

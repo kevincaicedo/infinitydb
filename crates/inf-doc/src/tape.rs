@@ -152,6 +152,18 @@ impl<'a> Dict<'a> {
         Dict { table }
     }
 
+    /// The table a validated document holds at `table` (empty on a plain
+    /// document): a step lent the document re-slices it from positions.
+    #[inline]
+    pub(crate) fn of_table(table: &'a [u8]) -> Dict<'a> {
+        #[cfg(feature = "doc-intern-keys")]
+        if !table.is_empty() {
+            return Dict::new(table);
+        }
+        debug_assert!(table.is_empty(), "an interned table without the feature");
+        Dict::empty()
+    }
+
     #[inline]
     fn is_empty(&self) -> bool {
         #[cfg(feature = "doc-intern-keys")]
@@ -253,6 +265,27 @@ pub(crate) struct KeyTable {
 }
 
 impl KeyTable {
+    /// The heap bytes the table keeps: its places' capacity. Every field is
+    /// named, so a new one does not compile here until it is counted or
+    /// shown to own nothing (ADR-0229 D9, a stream's own bytes).
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "bound: an allocation's size, its capacity by its element's size, fits isize"
+    )]
+    pub(crate) fn owned_bytes(&self) -> u64 {
+        #[cfg(feature = "doc-intern-keys")]
+        {
+            let KeyTable { begins, of: _, passed: _ } = self;
+            let bytes = begins.capacity() * core::mem::size_of::<u32>();
+            u64::try_from(bytes).unwrap_or(u64::MAX)
+        }
+        #[cfg(not(feature = "doc-intern-keys"))]
+        {
+            let KeyTable {} = self;
+            0
+        }
+    }
+
     /// Reads `dict`'s places, unless they are the ones held.
     #[inline(always)]
     pub(crate) fn open(&mut self, dict: Dict<'_>) {
@@ -401,6 +434,12 @@ impl<'a> TapeDoc<'a> {
     #[inline]
     pub fn dict_len(&self) -> usize {
         self.dict.bytes().len()
+    }
+
+    /// The interned-key table (empty on plain tapes).
+    #[inline]
+    pub(crate) fn dict(&self) -> Dict<'a> {
+        self.dict
     }
 
     /// The root value, as a command reads it.

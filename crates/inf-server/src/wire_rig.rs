@@ -189,8 +189,49 @@ impl BackendDriver for ScriptDriver {
 
 pub(super) struct RigCell {
     pub(super) reactor: CellLoop<ScriptDriver, Rc<VirtualClock>>,
-    pub(super) plane: ServerPlane,
+    pub(super) plane: ServerPlane<RigObserver>,
     frozen: bool,
+}
+
+/// The rig's observer: a whole reply observed by no one, as in production,
+/// and a streamed reply's events (ADR-0229 D2) recorded, so a test reads
+/// what a replay oracle would hear. Only a stream records, so a bench pays
+/// nothing.
+#[derive(Debug, Default)]
+#[doc(hidden)]
+pub struct RigObserver {
+    /// Streams begun, and their frames' measured bytes, summed.
+    pub(super) begun: u64,
+    pub(super) length_bytes: u64,
+    /// Every chunk's bytes, in the order they were served.
+    pub(super) chunks: Vec<u8>,
+    pub(super) ended: u64,
+    pub(super) aborted: u64,
+}
+
+impl PlaneObserver for RigObserver {
+    fn on_execute(
+        &mut self,
+        _: CellId,
+        _: ExecOrigin,
+        _: ExecScope,
+        _: &[&[u8]],
+        _: &[u8],
+        _: Nanos,
+    ) {
+    }
+
+    fn on_stream(&mut self, _: CellId, event: StreamEvent<'_>) {
+        match event {
+            StreamEvent::Begin { length_bytes, .. } => {
+                self.begun += 1;
+                self.length_bytes += length_bytes;
+            }
+            StreamEvent::Chunk { bytes, .. } => self.chunks.extend_from_slice(bytes),
+            StreamEvent::End { .. } => self.ended += 1,
+            StreamEvent::Abort { .. } => self.aborted += 1,
+        }
+    }
 }
 
 /// A node of `cells` cells on one fabric and one virtual clock.
@@ -297,7 +338,7 @@ impl Rig {
                 fabric,
                 node,
                 admission,
-                NoopObserver,
+                RigObserver::default(),
                 false,
             )
             .expect("the server's timer owners fit their cap");
@@ -473,7 +514,7 @@ impl BenchRig {
     }
 
     /// The cell's plane: its knobs and counters.
-    pub fn plane(&mut self) -> &mut ServerPlane {
+    pub fn plane(&mut self) -> &mut ServerPlane<RigObserver> {
         &mut self.rig.cells[0].plane
     }
 

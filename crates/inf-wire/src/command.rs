@@ -171,6 +171,11 @@ impl CmdFlags {
     /// `COMMAND`, executed only by a plane program — locally, or on a
     /// fabric `Apply` carrying the program mark.
     pub const INTERNAL: CmdFlags = CmdFlags(1 << 6);
+    /// A reply that may stream (ADR-0229 D5): a remote send of the row
+    /// takes its connection's stream entry before the send, and the pump
+    /// dispatches nothing more while the entry is out. The row's reply is
+    /// its own to decide; the flag says only that a stream may answer it.
+    pub const STREAMED: CmdFlags = CmdFlags(1 << 7);
 
     #[inline]
     pub fn contains(self, other: CmdFlags) -> bool {
@@ -246,6 +251,7 @@ const W_FAST_OOM: CmdFlags = W_FAST.union(CmdFlags::DENYOOM);
 const W_FAST_INTERNAL: CmdFlags = W_FAST.union(CmdFlags::INTERNAL);
 const RO_FAST_INTERNAL: CmdFlags = RO_FAST.union(CmdFlags::INTERNAL);
 const W_INTERNAL: CmdFlags = CmdFlags::WRITE.union(CmdFlags::INTERNAL);
+const RO_STREAMED: CmdFlags = CmdFlags::READONLY.union(CmdFlags::STREAMED);
 
 /// One registry row (the array below stays readable at 91 entries).
 const fn cmd(
@@ -355,7 +361,7 @@ pub static COMMANDS: [CommandMeta; LEGACY_ROWS] = [
     // DENYOOM membership mirrors the RedisJSON module declarations:
     // memory-growing writes deny under OOM; DEL/FORGET/CLEAR free.
     cmd(CommandId::JsonSet, "JSON.SET", -4, W_OOM, KeySpec::ONE),
-    cmd(CommandId::JsonGet, "JSON.GET", -2, CmdFlags::READONLY, KeySpec::ONE),
+    cmd(CommandId::JsonGet, "JSON.GET", -2, RO_STREAMED, KeySpec::ONE),
     cmd(CommandId::JsonMget, "JSON.MGET", -3, CmdFlags::READONLY, KeySpec::ALL_BUT_LAST),
     cmd(CommandId::JsonDel, "JSON.DEL", -2, CmdFlags::WRITE, KeySpec::ONE),
     cmd(CommandId::JsonForget, "JSON.FORGET", -2, CmdFlags::WRITE, KeySpec::ONE),

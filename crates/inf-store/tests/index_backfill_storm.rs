@@ -57,8 +57,8 @@ use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::KeyHasher;
 use inf_store::{
-    BackfillBudget, BackfillPhase, CellStore, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId,
-    IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor,
+    BackfillBudget, BackfillPhase, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf,
+    IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor,
     PressureConfig, SetOptions, StoreConfig, TrimAllowance, index_key_encode,
 };
 
@@ -145,7 +145,10 @@ fn key_of(i: u64) -> Vec<u8> {
 /// The pre-declaration corpus: `count` random documents in `ns`, written
 /// while no index exists — the population the walk exists to cover.
 fn populated_fixture(ns: NsId, count: u64, seed: u64) -> (Keyspace, Rng, Nanos) {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut rng = Rng(seed);
     let now = Nanos(1_000_000_000);
     for i in 0..count {
@@ -168,12 +171,12 @@ fn bracketed<R>(
     ks: &mut Keyspace,
     ns: NsId,
     keys: &[&[u8]],
-    mutate: impl FnOnce(&mut CellStore) -> R,
+    mutate: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
 ) -> R {
     ks.idx_bracket_enter(ns).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(ns, keys, None).expect("reservation headroom");
-    let store = ks.db_mut(ns.0 as usize);
-    let result = mutate(store);
+    let mut store = ks.db_mut(ns.0 as usize);
+    let result = mutate(&mut store);
     ks.idx_bracket_commit(ns, bracket);
     ks.idx_bracket_exit(ns);
     result
@@ -243,7 +246,7 @@ fn storm_step(ks: &mut Keyspace, ns: NsId, rng: &mut Rng, now: &mut Nanos) {
 // ---- the from-scratch oracle (S04's, unchanged on purpose) ------------------
 
 fn doc_entries(
-    store: &mut CellStore,
+    store: &mut inf_store::StoreMut<'_>,
     key: &[u8],
     path: &str,
     key_type: IndexKeyType,
@@ -284,7 +287,7 @@ fn oracle_entries(
     key_type: IndexKeyType,
     now: Nanos,
 ) -> BTreeSet<(Vec<u8>, u64)> {
-    let store = ks.db_mut(ns.0 as usize);
+    let mut store = ks.db_mut(ns.0 as usize);
     let mut keys: Vec<Vec<u8>> = Vec::new();
     let mut cursor = 0u64;
     loop {
@@ -295,7 +298,7 @@ fn oracle_entries(
     }
     let mut expected = BTreeSet::new();
     for key in &keys {
-        doc_entries(store, key, path, key_type, now, &mut expected);
+        doc_entries(&mut store, key, path, key_type, now, &mut expected);
     }
     expected
 }
@@ -433,7 +436,10 @@ fn rehash_mid_walk_converges() {
 #[test]
 fn expiry_across_the_walk_converges() {
     let ns = NsId(0);
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let mut rng = Rng(0x77EE_0506);
     let mut now = Nanos(1_000_000_000);
     for i in 0..200u64 {
@@ -624,7 +630,8 @@ fn planted_backfill_trip_parks_and_rebuild_recovers() {
 fn eval_overflow_doc_degrades_the_build() {
     let ns = NsId(0);
     let cfg = StoreConfig { doc_max_path_matches: 4, ..StoreConfig::default() };
-    let mut ks = Keyspace::new(cfg);
+    let mut ks =
+        Keyspace::new(cfg, &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0);
     let now = Nanos(1_000_000_000);
     // Six tags > the 4-match cap; written before any index exists.
     let flood = parse(r#"{"price":1.5,"name":"f","qty":1,"tags":["a","b","c","d","e","f"]}"#);
@@ -702,7 +709,10 @@ fn slots_reports_and_candidates_track_the_registry() {
 #[test]
 fn empty_and_flushed_namespaces_converge() {
     let ns = NsId(3);
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let now = Nanos(1_000_000_000);
     declare_indexes(&mut ks, ns);
     run_to_ready(&mut ks, now, BackfillBudget::default(), 16);

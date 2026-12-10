@@ -23,7 +23,10 @@ fn fresh_cfg() -> StoreConfig {
 }
 
 fn fresh() -> Keyspace {
-    Keyspace::new(fresh_cfg())
+    Keyspace::new(
+        fresh_cfg(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    )
 }
 
 /// A limit that budgets the RECORD bytes to `num/den` of their current
@@ -759,10 +762,11 @@ fn evict_step_timing_witness() {
         (EvictionPolicy::VolatileTtl, 100),
         (EvictionPolicy::VolatileLru, 100),
     ] {
-        let mut store = CellStore::new(
+        let mut keyspace_store = inf_store::Keyspace::new(
             StoreConfig { initial_keys: KEYS as usize, ..StoreConfig::default() },
-            &mut InstanceIssuer::new(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
         );
+        let mut store = keyspace_store.db_mut(0);
         for i in 0..KEYS {
             let key = format!("k:{i:08}");
             let expire = if i % ttl_every == 0 {

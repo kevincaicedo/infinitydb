@@ -10,7 +10,7 @@
 
 use inf_foundation::time::Nanos;
 use inf_store::{
-    CellStore, EvictionPolicy, Keyspace, NsError, NsMode, NsSpec, PressureConfig, TierSpec,
+    EvictionPolicy, Keyspace, NsError, NsMode, NsSpec, PressureConfig, StoreMut, TierSpec,
 };
 use inf_wire::{CmdFlags, Protocol, ReplyBuf, RespWriter};
 
@@ -1009,7 +1009,7 @@ fn render_client_lines(cx: &ConnCx, now: Nanos, ids: Option<&[u64]>) -> String {
 
 pub(crate) fn debug(
     argv: &(impl Argv + ?Sized),
-    store: &mut CellStore,
+    store: &mut StoreMut<'_>,
     now: Nanos,
     w: &mut RespWriter<'_>,
 ) {
@@ -1092,7 +1092,10 @@ mod tests {
     fn nonzero_maxmemory_never_fans_to_the_unlimited_sentinel() {
         let (node, _) = NodeInfo::try_default().expect("fixture cache allocation");
         node.cells.set(4);
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for (configured, per_cell) in [(1u64, 1u64), (2, 1), (5, 1), (100, 25), (0, 0)] {
             node.config
                 .borrow_mut()
@@ -1106,7 +1109,10 @@ mod tests {
     #[test]
     fn config_get_set_roundtrip() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(
             run(&mut cx, &mut store, &[b"CONFIG", b"GET", b"maxmemory"]),
             b"*2\r\n$9\r\nmaxmemory\r\n$1\r\n0\r\n"
@@ -1131,7 +1137,10 @@ mod tests {
     #[test]
     fn config_set_maxclients_above_the_boot_capacity_is_refused_whole() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let reply = run(
             &mut cx,
             &mut store,
@@ -1163,7 +1172,10 @@ mod tests {
     #[test]
     fn config_set_error_applies_nothing() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         // Valid pair, then an immutable pair.
         let reply = run(
             &mut cx,
@@ -1230,7 +1242,10 @@ mod tests {
     #[test]
     fn info_all_names_every_field_once() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(run(&mut cx, &mut store, &[b"SET", b"k", b"v"]), b"+OK\r\n");
         let all = String::from_utf8(run(&mut cx, &mut store, &[b"INFO"])).expect("ascii");
         let mut seen = std::collections::BTreeMap::<&str, usize>::new();
@@ -1251,7 +1266,10 @@ mod tests {
     #[test]
     fn info_loop_histogram_is_explicit_and_does_not_duplicate_tripwire_fields() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let ordinary = run(&mut cx, &mut store, &[b"INFO"]);
         assert!(!String::from_utf8_lossy(&ordinary).contains("loop_histogram_"));
         let pending = run(&mut cx, &mut store, &[b"INFO", b"loophist"]);
@@ -1279,7 +1297,10 @@ mod tests {
     #[test]
     fn info_unknown_section_renders_an_empty_body() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let raw = run(&mut cx, &mut store, &[b"INFO", b"nosuchsection"]);
         assert_eq!(raw, b"$0\r\n\r\n", "{:?}", String::from_utf8_lossy(&raw));
         let raw = run(&mut cx, &mut store, &[b"INFO", b"commandstats", b"latencystats"]);
@@ -1303,7 +1324,10 @@ mod tests {
     #[test]
     fn info_keyspace_discloses_its_scope() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(run(&mut cx, &mut store, &[b"SET", b"k", b"v"]), b"+OK\r\n");
         let keyspace =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"keyspace"])).expect("ascii");
@@ -1317,7 +1341,10 @@ mod tests {
     #[test]
     fn info_keyspace_folds_the_board() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(run(&mut cx, &mut store, &[b"SET", b"k", b"v"]), b"+OK\r\n");
         assert_eq!(run(&mut cx, &mut store, &[b"SETEX", b"t", b"100", b"v"]), b"+OK\r\n");
         let board = std::sync::Arc::new(crate::control::MemoryBoard::new(2));
@@ -1349,7 +1376,10 @@ mod tests {
             rss_bytes: 123_456,
             ..crate::ProcessSample::default()
         })));
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let tripwires =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"tripwires"])).expect("ascii");
         assert!(tripwires.contains("tripwire_scope:cell\r\n"), "{tripwires}");
@@ -1395,7 +1425,10 @@ mod tests {
         const PAIRS: Cap = Cap::entries::<2>("pairs", CapFill::Serving);
         const MARKS: Cap = Cap::entries::<3>("marks", CapFill::Serving);
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let bare = String::from_utf8(run(&mut cx, &mut store, &[b"INFO"])).expect("ascii");
         assert!(!bare.contains("# Caps"), "no census attached: {bare}");
         let (census, serve_mark) = CapCensus::new(CellId(3));
@@ -1438,7 +1471,10 @@ mod tests {
     #[test]
     fn info_process_gauges_are_zero_before_the_board_and_render_its_values() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let startup =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"cpu", b"memory"])).unwrap();
         for field in [
@@ -1472,7 +1508,10 @@ mod tests {
     #[test]
     fn client_info_reports_the_selected_db_and_subscription_counts() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let info = |cx: &mut ConnCx, store: &mut Keyspace| -> String {
             let reply = run(cx, store, &[b"CLIENT", b"INFO"]);
             let text = String::from_utf8(reply).expect("ascii");
@@ -1501,7 +1540,10 @@ mod tests {
     #[test]
     fn client_name_and_kill_flow() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(run(&mut cx, &mut store, &[b"CLIENT", b"ID"]), b":1\r\n");
         // No name yet: null (Redis 8, oracle-pinned), not an empty bulk.
         assert_eq!(run(&mut cx, &mut store, &[b"CLIENT", b"GETNAME"]), b"$-1\r\n");
@@ -1523,7 +1565,10 @@ mod tests {
     #[test]
     fn info_sections_filter() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         run(&mut cx, &mut store, &[b"SET", b"k", b"v"]);
         let all = String::from_utf8(run(&mut cx, &mut store, &[b"INFO"])).expect("ascii");
         for section in
@@ -1542,7 +1587,10 @@ mod tests {
     #[test]
     fn info_stats_renders_the_maintenance_meters_counters() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let stats =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"stats"])).expect("ascii");
         // ADR-0227 D8: every counter the maintenance meter adds is rendered,
@@ -1563,7 +1611,10 @@ mod tests {
     #[test]
     fn info_exposes_every_document_and_tripwire_domain() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(
             run(&mut cx, &mut store, &[b"JSON.SET", b"doc", b"$", br#"{"pad":"xxxxxxxx"}"#],),
             b"+OK\r\n"
@@ -1601,7 +1652,10 @@ mod tests {
     #[test]
     fn info_memory_aggregates_across_cells_via_the_board() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         assert_eq!(run(&mut cx, &mut store, &[b"SET", b"k", b"v"]), b"+OK\r\n");
         let bare =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"memory"])).expect("ascii");
@@ -1633,7 +1687,10 @@ mod tests {
     fn info_memory_renders_the_maxmemory_comparable() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for i in 0..8u32 {
             let key = format!("db0:{i}");
             assert_eq!(
@@ -1655,7 +1712,7 @@ mod tests {
                 &census,
             )
             .expect("create");
-        let cache = store.ns_store_mut(inf_store::NsId(16)).expect("registered");
+        let mut cache = store.ns_store_mut(inf_store::NsId(16)).expect("registered");
         for i in 0..64u32 {
             let key = format!("c:{i}");
             cache.set(key.as_bytes(), &[b'v'; 4096], SetOptions::default(), Nanos(1)).expect("set");
@@ -1694,7 +1751,10 @@ mod tests {
     #[test]
     fn info_stats_renders_the_expiry_debt() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let idle =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"stats"])).expect("ascii");
         assert!(idle.contains("expiry_debt_ms:0\r\n"), "{idle}");
@@ -1719,7 +1779,10 @@ mod tests {
     #[test]
     fn info_tiering_is_all_zero_without_a_tiered_namespace() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         run(&mut cx, &mut store, &[b"SET", b"k", b"v"]);
         let text =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"tiering"])).expect("ascii");
@@ -1805,7 +1868,10 @@ mod tests {
         use inf_store::{AddressSpaceConfig, DemotionConfig, KeyHasher, LogicalAddr, NsId};
 
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let ns = NsId(17);
         let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
         assert!(
@@ -1857,7 +1923,10 @@ mod tests {
         use inf_store::{AddressSpaceConfig, DemotionConfig, LogicalAddr, NsId};
 
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let ns = NsId(23);
         let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
         assert!(
@@ -1914,7 +1983,10 @@ mod tests {
     #[test]
     fn info_persistence_renders_admission_busy_refusals() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         cx.node.log_admission_busy.set(31_260_000);
         let text =
             String::from_utf8(run(&mut cx, &mut store, &[b"INFO", b"persistence"])).expect("ascii");
@@ -1927,7 +1999,10 @@ mod tests {
     #[test]
     fn info_tripwires_renders_recycle_pool_bytes() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         cx.node.reply_pool_bytes.set(4096 * 100);
         cx.node.cmd_pool_bytes.set(4096 * 7);
         cx.node.cold_pool_bytes.set(1 << 24);
@@ -1950,7 +2025,10 @@ mod tests {
         use inf_store::{AddressSpaceConfig, DemotionConfig, KeyHasher, LogicalAddr, NsId};
 
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let mut ring = StagingRing::new(LogGeometry::default());
         for id in [7u32, 9u32] {
             let ns = NsId(id);
@@ -2093,7 +2171,10 @@ mod tests {
     fn inf_ns_tiering_surface() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         // Tier keys without MEM-BUDGET refuse typed (the discriminator).
         let r = run(
             &mut cx,
@@ -2185,7 +2266,10 @@ mod tests {
     fn inf_ns_memory_pressure_surface() {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let r = run(
             &mut cx,
             &mut store,
@@ -2255,7 +2339,10 @@ mod tests {
         use inf_store::{AddressSpaceConfig, DemotionConfig, KeyHasher, LogicalAddr, NsId};
 
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let ns = NsId(21);
         let demote = DemotionConfig::for_budget(1 << 20, 4 << 10);
         assert!(
@@ -2317,7 +2404,10 @@ mod tests {
     #[test]
     fn command_introspection_shapes() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let count = run(&mut cx, &mut store, &[b"COMMAND", b"COUNT"]);
         // ADR-0115: the three INTERNAL rows are not a client surface.
         let visible = inf_wire::COMMANDS.iter().filter(|m| !m.flags.contains(CmdFlags::INTERNAL));
@@ -2353,7 +2443,10 @@ mod tests {
     #[test]
     fn process_id_renders_the_assembled_pid() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         cx.node.process_id.set(424_242);
         let reply = run(&mut cx, &mut store, &[b"INFO", b"server"]);
         let text = String::from_utf8(reply).expect("ascii");
@@ -2364,7 +2457,10 @@ mod tests {
     #[test]
     fn run_id_survives_randomkey() {
         let mut cx = ConnCx::try_default().expect("fixture cache allocation");
-        let mut store = Keyspace::new(StoreConfig::default());
+        let mut store = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let field = |cx: &mut ConnCx, store: &mut Keyspace, section: &[u8], name: &str| {
             let reply = run(cx, store, &[b"INFO", section]);
             let text = String::from_utf8(reply).expect("ascii");

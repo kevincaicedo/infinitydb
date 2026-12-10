@@ -214,10 +214,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 self.shared.mark_rearms.borrow_mut().push(key);
             }
             let queued = !deferred.is_empty();
+            let node = &self.shared.node;
             if let Some(fd) = conn.enqueue(deferred) {
                 cx.push(IoOp::RecvDisarm { fd });
+                node.conn_recv_disarms.set(node.conn_recv_disarms.get() + 1);
             }
-            let node = &self.shared.node;
             node.conn_queue_bytes_max.set(node.conn_queue_bytes_max.get().max(conn.queue.bytes()));
             // A command queued for a parked pump wakes it; the flag
             // clears in this step, and the pump reads its queue in the
@@ -452,12 +453,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             let _ = (db, meta, proto);
             execute(argv, &mut self.shared.store.borrow_mut(), conn_cx, now, reply);
         }
-        self.shared.observer.borrow_mut().on_execute(
+        self.shared.observer.execute(
+            &self.shared.store,
+            crate::plane::RetainedStep::Command,
             self.shared.cell,
-            origin,
-            scope,
-            &argv_slices,
-            reply.bytes(),
+            (origin, scope),
+            (&argv_slices, reply.bytes()),
             now,
         );
         if let Some(dur) = stall_request(&argv_slices) {
@@ -470,24 +471,62 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         Flow::Next
     }
 
+    /// FABRIC-IN's answers once its drain gave the fabric back: each
+    /// orphan reply counted, the producer's step results and the staged
+    /// replies sent, and all published now.
+    fn ship_answers(&mut self, cx: &mut LoopCx<'_>, orphans: u64) {
+        let mut fabric = self.shared.fabric.borrow_mut();
+        for _ in 0..orphans {
+            fabric.note_orphan_reply();
+        }
+        #[cfg(test)]
+        if self.reverse_replies {
+            self.staged_replies.reverse();
+            self.reversed_batch_max = self.reversed_batch_max.max(self.staged_replies.len());
+        }
+        #[cfg(feature = "doc")]
+        let mut had_replies = self.producer_out.send(&self.shared, &mut fabric);
+        #[cfg(not(feature = "doc"))]
+        let mut had_replies = false;
+        for (to, token, reply) in self.staged_replies.drain(..) {
+            had_replies = true;
+            fabric.reply(to, token, &staged_outcome(self.reply_scratch.as_bytes(), &reply));
+        }
+        // Publish replies NOW instead of at FABRIC-OUT: the origin is
+        // blocked on them, and waiting for step 8 adds most of an iteration
+        // to every hop RTT (M0-R1 latency finding — hops were
+        // window-latency-bound, not just CPU-bound).
+        if had_replies {
+            let published = fabric.flush();
+            if published > 0 {
+                cx.note_fabric(published as u64);
+            }
+        }
+    }
+
     /// One `Send` from a slot's staged output, when a send buffer is free
     /// and no send is in flight. The offer stores `timeout`'s clock.
-    fn send_out(cx: &mut LoopCx<'_>, key: ConnKey, link: &mut Link) {
+    fn send_out(cx: &mut LoopCx<'_>, key: ConnKey, link: &mut Link) -> bool {
         if link.out_is_empty() || link.send_inflight() {
-            return;
+            return false;
         }
-        let Some(buf) = cx.pool.try_lease(LeaseKind::Send) else { return };
+        let Some(buf) = cx.pool.try_lease(LeaseKind::Send) else { return false };
         let unsent = link.unsent();
         let n = unsent.len().min(cx.pool.buf_size());
         cx.pool.bytes_mut(buf)[..n].copy_from_slice(&unsent[..n]);
-        link.sent(n);
+        let chunk_sent = link.sent(n);
         link.send_issued(cx.now);
+        #[cfg(inf_canary_reply_send_freed_on_cancel)]
+        {
+            link.planted_send = Some(buf);
+        }
         cx.push(IoOp::Send {
             fd: link.fd,
             buf,
             len: n as u32,
             token: Self::token(TokenClass::Send, key),
         });
+        chunk_sent
     }
 
     /// The marks' owed `RecvArm`s (ADR-0196 A1.3): one for each marked
@@ -563,7 +602,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             {
                 conn.closed_notes = Some(unsubscribe_closed_conn(&self.shared, key, conn));
             }
-            (conn.cx.id, conn.take_parked_pump())
+            (conn.cx.id, conn.take_close_wake())
         });
         let Some((id, pump)) = moved else { return };
         // Canary: the slot is vacated at `Closed`, before its pump returns.
@@ -961,7 +1000,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
         let stage_bytes = &mut self.apply_stage_bytes;
         let mut orphans: u64 = 0;
         let now = cx.now;
-        let drained = shared.fabric.borrow_mut().drain(FABRIC_DRAIN_MAX, |from, op| {
+        let wakes = &mut self.stream_wakes;
+        #[cfg(feature = "doc")]
+        let produced = &mut self.producer_out;
+        let drained = shared.fabric.borrow_mut().drain(FABRIC_DRAIN_MAX, |from, op, routed| {
+            let Some(op) = route_stream_result(shared, from, op, routed, wakes) else { return };
+            #[cfg(feature = "doc")]
+            let Some(op) = stream_producer::route_stream_step(shared, from, op, produced) else {
+                return;
+            };
             if apply_prefetch {
                 stage_or_handle(
                     shared,
@@ -979,6 +1026,16 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             }
         });
         flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
+        // A landed result's pump, and a granted slot's list head, wake once
+        // the drain has given the fabric back.
+        self.stream_wakes.wake(cx.executor, &shared.step_waiters);
+        // The stall clock reads this pass's one clock reading before any
+        // Prepared of the pass; a drain that spent its budget may have left
+        // a `Next` in the ring, so the pass takes no stalled stream
+        // (ADR-0229 D9).
+        let fabric_in =
+            if drained < FABRIC_DRAIN_MAX { FabricIn::Drained } else { FabricIn::Budgeted };
+        shared.store.borrow_mut().reply_pass(now, fabric_in);
         wake_pairs(shared);
         // ADR-0177 D3: a verdict waiting with the `gated` task parked wakes
         // the task, even on a fabric-quiet iteration: an apply pump fills
@@ -992,31 +1049,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             cx.note_fabric(drained as u64);
         }
 
-        let mut fabric = self.shared.fabric.borrow_mut();
-        for _ in 0..orphans {
-            fabric.note_orphan_reply();
-        }
-        #[cfg(test)]
-        if self.reverse_replies {
-            self.staged_replies.reverse();
-            self.reversed_batch_max = self.reversed_batch_max.max(self.staged_replies.len());
-        }
-        let mut had_replies = false;
-        for (to, token, reply) in self.staged_replies.drain(..) {
-            had_replies = true;
-            fabric.reply(to, token, &staged_outcome(self.reply_scratch.as_bytes(), &reply));
-        }
-        // Publish replies NOW instead of at FABRIC-OUT: the origin is
-        // blocked on them, and waiting for step 8 adds most of an iteration
-        // to every hop RTT (M0-R1 latency finding — hops were
-        // window-latency-bound, not just CPU-bound).
-        if had_replies {
-            let published = fabric.flush();
-            if published > 0 {
-                cx.note_fabric(published as u64);
-            }
-        }
-        drop(fabric);
+        self.ship_answers(cx, orphans);
         self.admit_adopted(cx);
         self.wake_peer_pumps(cx);
     }
@@ -1106,6 +1139,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                 &mut deaths,
             );
             self.expiry_lag = stats.lag_ms;
+            // The slice's batch: writer sub-steps.
+            drain_step(&self.shared, RetainedStep::ExpirySlice, cx.now, false);
             // Fires (each one bounded group walk, whatever it reaped — the
             // unit `max_fires` budgets) and sweep reaps are foreground-
             // visible work; cursor steps and sweep slots are cheap walking
@@ -1146,8 +1181,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             if units > 0 {
                 cx.charge(GroupClass::Maintenance, units);
             }
+            drain_step(&self.shared, RetainedStep::EvictionSlice, cx.now, false);
         }
         self.shared.store.borrow_mut().death_run_end(deaths);
+        // ---- the retained account (ADR-0229 D9): Queued versions freed,
+        // one version to the turn's two limits, charged to Maintenance.
+        release_turn(&self.shared, cx);
         // ---- durable plane: segment prealloc rides MAINTAIN (rotation
         // stays a pointer swap); durable counters flush into NodeInfo for
         // INFO's persistence section.
@@ -1173,25 +1212,33 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
     fn respond(&mut self, cx: &mut LoopCx<'_>) {
         // Replies (including DEBUG SLEEP's own +OK) hold until a stall ends.
         if cx.now < self.shared.stall_until.get() {
+            drain_step(&self.shared, RetainedStep::Iteration, cx.now, false);
             return;
         }
         self.push_mark_rearms(cx);
         let keys = self.shared.conns.borrow().keys();
         for key in keys {
             let close = self.shared.with_conn(key, |conn| {
-                match conn.slot_parts() {
-                    SlotMut::Active { link, recv, .. } => {
-                        if *recv == RecvArm::RearmDue {
-                            *recv = RecvArm::Armed;
-                            cx.push(IoOp::RecvArm {
-                                fd: link.fd,
-                                token: Self::token(TokenClass::Recv, key),
-                            });
-                        }
-                        Self::send_out(cx, key, link);
+                match conn.arm_due_receive() {
+                    DueArm::Arm(fd) => {
+                        cx.push(IoOp::RecvArm { fd, token: Self::token(TokenClass::Recv, key) });
                     }
-                    SlotMut::Open { link } | SlotMut::Ended { link, .. } => {
-                        Self::send_out(cx, key, link);
+                    DueArm::Withdrawn => {
+                        let node = &self.shared.node;
+                        node.conn_rearms_withdrawn.set(node.conn_rearms_withdrawn.get() + 1);
+                    }
+                    DueArm::NotDue => {}
+                }
+                let pump = conn.pump;
+                match conn.slot_parts() {
+                    SlotMut::Active { link, .. }
+                    | SlotMut::Open { link }
+                    | SlotMut::Ended { link, .. } => {
+                        // A stream's copied chunk left `out`: its pump stages
+                        // the stream's next step (ADR-0229 D8).
+                        if Self::send_out(cx, key, link) {
+                            let _ = cx.executor.wake(pump);
+                        }
                     }
                     SlotMut::Closing { .. } | SlotMut::Draining { .. } => {
                         // Canary: a closing slot is sent bytes from a copy of
@@ -1201,7 +1248,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
                         {
                             let mut link = Link::new(fd, 0);
                             link.test_reply(Protocol::Resp2).simple("OK");
-                            Self::send_out(cx, key, &mut link);
+                            let _ = Self::send_out(cx, key, &mut link);
                         }
                         return None;
                     }
@@ -1211,6 +1258,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> CellPlane for S
             });
             self.push_close(cx, key, close.flatten());
         }
+        // What no step drained, counted unattributed.
+        drain_step(&self.shared, RetainedStep::Iteration, cx.now, false);
     }
 
     fn fabric_out(&mut self, cx: &mut LoopCx<'_>) -> bool {
@@ -1494,7 +1543,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             let limits = crate::config::parser_limits(&self.shared.node.config.borrow());
             if limits != self.shared.parser_limits.get() {
                 self.shared.parser_limits.set(limits);
-                // ADR-0212 D7: the pairs' `Fmax` is read where the parser
+                // ADR-0229 D7: the pairs' `Fmax` is read where the parser
                 // limits are pushed, so a pair and this cell's parsers move
                 // together; frames parsed under the old bound keep their
                 // size and still go out.
@@ -1680,6 +1729,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         node.pubsub_channels.set(ps.live_owned_channel_count());
         node.pubsub_patterns.set(ps.live_pattern_count());
         node.pubsub_state_bytes.set(ps.state_bytes() as u64);
+        // The cell's wire buffers held across rounds: the producer's chunk
+        // scratch and its answers (L5: every allocation in a counted domain).
+        #[cfg(feature = "doc")]
+        node.wire_buffers_bytes.set(self.producer_out.bytes() as u64);
+        #[cfg(feature = "doc")]
+        node.reply_streams_in_use.set(u64::from(self.shared.producer.streams().streams_in_use()));
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:
@@ -1891,6 +1946,38 @@ fn record_cold_receipt(
 ) {
     match cold.record_completion(token, result, now_us) {
         inf_runtime::ColdReceipt::Recorded | inf_runtime::ColdReceipt::Foreign => {}
+    }
+}
+
+/// A drain with no event: a MAINTAIN slice's, a turn's, the iteration's
+/// (ADR-0229 A2 rule 4); nothing without `test-support`.
+#[inline]
+fn drain_step<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    step: RetainedStep,
+    now: Nanos,
+    always: bool,
+) {
+    shared.observer.retained(&shared.store, step, shared.cell, now, always);
+}
+
+/// MAINTAIN's release turn (ADR-0229 D9), charged to Maintenance, and its
+/// batch, handed even empty when the queue was not (ADR-0229 A2 rule 4).
+fn release_turn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+    cx: &mut LoopCx<'_>,
+) {
+    #[cfg(feature = "test-support")]
+    let queued = shared.store.borrow().retained_queued();
+    #[cfg(not(feature = "test-support"))]
+    let queued = false;
+    let released = shared.store.borrow_mut().release_retained_turn();
+    if released.versions_freed > 0 {
+        cx.charge(GroupClass::Maintenance, released.versions_freed);
+    }
+    // The plant (I36): the turn's frees reach the iteration's drain.
+    if !cfg!(inf_canary_reply_turn_merged) {
+        drain_step(shared, RetainedStep::ReleaseTurn, cx.now, queued);
     }
 }
 

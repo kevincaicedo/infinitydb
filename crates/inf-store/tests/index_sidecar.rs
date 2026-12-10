@@ -55,10 +55,10 @@ use inf_log::{
 use inf_store::KeyHasher;
 use inf_store::NoSpill;
 use inf_store::{
-    AttachState, BackfillBudget, CellStore, FsyncClass, INDEX_KEY_ENCODING_VERSION, IndexId,
-    IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, MaintLimits, NsId,
-    NsMode, NsSpec, OrderedCursor, SetOptions, SidecarBootDecision, SidecarLoader,
-    SidecarRebuildReason, StoreConfig, WallAnchor, index_key_encode,
+    AttachState, BackfillBudget, FsyncClass, INDEX_KEY_ENCODING_VERSION, IndexId, IndexKeyBuf,
+    IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, MaintLimits, NsId, NsMode, NsSpec,
+    OrderedCursor, SetOptions, SidecarBootDecision, SidecarLoader, SidecarRebuildReason,
+    StoreConfig, WallAnchor, index_key_encode,
 };
 
 const NS: NsId = NsId(16);
@@ -99,7 +99,8 @@ fn durable_keyspace() -> Keyspace {
 
 fn durable_keyspace_with(cfg: StoreConfig) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(cfg);
+    let mut ks =
+        Keyspace::new(cfg, &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0);
     ks.ns_create(
         NsSpec {
             id: NS,
@@ -225,11 +226,15 @@ fn live_op_over(
     }
 }
 
-fn bracketed<R>(ks: &mut Keyspace, keys: &[&[u8]], mutate: impl FnOnce(&mut CellStore) -> R) -> R {
+fn bracketed<R>(
+    ks: &mut Keyspace,
+    keys: &[&[u8]],
+    mutate: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
+) -> R {
     ks.idx_bracket_enter(NS).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(NS, keys, None).expect("reservation headroom");
-    let store = ks.ns_store_mut(NS).expect("registered");
-    let result = mutate(store);
+    let mut store = ks.ns_store_mut(NS).expect("registered");
+    let result = mutate(&mut store);
     ks.idx_bracket_commit(NS, bracket);
     ks.idx_bracket_exit(NS);
     result
@@ -253,7 +258,7 @@ fn oracle_entries(
     key_type: IndexKeyType,
     now: Nanos,
 ) -> BTreeSet<(Vec<u8>, u64)> {
-    let store = ks.ns_store_mut(NS).expect("registered");
+    let mut store = ks.ns_store_mut(NS).expect("registered");
     let mut keys: Vec<Vec<u8>> = Vec::new();
     let mut cursor = 0u64;
     loop {
@@ -395,7 +400,8 @@ fn rebooted_with(
     now: Nanos,
 ) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(cfg);
+    let mut ks =
+        Keyspace::new(cfg, &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0);
     let entries = source.idx_registry().iter().cloned().collect();
     let index = inf_store::IndexCatalog { next_id: 100, next_generation: 100, entries };
     ks.seed_catalog(&source.export_catalog(100).with_index(index), &census).expect("seed");
@@ -698,7 +704,7 @@ fn a_loss_on_a_sidecar_seeded_copy_before_the_flip_restarts_its_walk() {
     let doc = parse(r#"{"price":1.5,"name":"a","qty":1,"tags":["x"]}"#);
     ks2.idx_bracket_enter(NS).expect("the guard is free");
     let bracket = ks2.idx_bracket_begin(NS, &[b"k"], None).expect("the pre-half admits");
-    let store = ks2.ns_store_mut(NS).expect("registered");
+    let mut store = ks2.ns_store_mut(NS).expect("registered");
     let canonical = CanonicalDoc::validate(&doc).expect("canonical fixture");
     store.json_set(b"k", &canonical, Default::default(), now).expect("set");
     std::mem::forget(bracket);
@@ -1256,7 +1262,7 @@ fn a_loaded_tree_takes_a_tail_it_already_holds() {
     let reap = RecordView::ExpireAt { ns: NS, at_unix_ms: 1, key: &gone };
     inf_store::drive_record(&mut ks2, &reap, now, ANCHOR, &mut NoSpill, u64::MAX)
         .expect("tail replay");
-    let store = ks2.ns_store_mut(NS).expect("registered");
+    let mut store = ks2.ns_store_mut(NS).expect("registered");
     assert!(store.json_get(&gone, now).expect("read").is_none(), "VACUOUS: the tail reaped it");
     let rows = loader.commit_ready(&mut ks2);
     for row in &rows {
@@ -1327,7 +1333,7 @@ fn one_refused_tail_record_discards_every_loaded_tree() {
     let key = key_of(1_000);
     let flood = parse(r#"{"price":1,"name":"flood","qty":1,"tags":["a","b","c","d","e"]}"#);
     replay_tail(&mut ks2, &[TailOp::Doc(key.clone(), flood)], now);
-    let store = ks2.ns_store_mut(NS).expect("registered");
+    let mut store = ks2.ns_store_mut(NS).expect("registered");
     assert!(store.json_get(&key, now).expect("read").is_some(), "the refused record applied");
     for &(id, ..) in INDEXES {
         let vetoed = ks2.idx_degraded(NS, IndexId(id)) == Some(true);
@@ -1354,7 +1360,7 @@ fn a_replay_s_spent_hook_counts_no_meter() {
     let counters = ks2.idx_counters_total();
     let meters = (counters.meter_refused, counters.meter_removal_degraded);
     assert_eq!(meters, (0, 0), "an idx_meter counter moved in a replay's hook");
-    let store = ks2.ns_store_mut(NS).expect("registered");
+    let mut store = ks2.ns_store_mut(NS).expect("registered");
     assert!(store.json_get(&key, now).expect("read").is_none(), "VACUOUS: the tail reaped it");
     for &(id, ..) in INDEXES {
         let stopped = ks2.idx_degraded(NS, IndexId(id)) == Some(true);
@@ -1378,7 +1384,7 @@ fn zeros_doc(count: u64) -> Vec<u8> {
 
 /// What `path` charges on the removal meter for `zeros_doc(count)`.
 fn zeros_charge(ks: &mut Keyspace, path: &str, count: u64, now: Nanos) -> u64 {
-    let store = ks.ns_store_mut(NS).expect("registered");
+    let mut store = ks.ns_store_mut(NS).expect("registered");
     let idoc = zeros_doc(count);
     let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
     store.json_set(b"probe", &doc, Default::default(), now).expect("set");
@@ -1448,7 +1454,7 @@ fn a_tail_pre_image_past_the_ceiling_sweeps_the_loaded_trees() {
     load_sections(&mut loader, &mut ks2, &fs, &path);
     loader.finish_load(&mut ks2);
     replay_tail(&mut ks2, &[TailOp::Del(wide.clone())], now);
-    let store = ks2.ns_store_mut(NS).expect("registered");
+    let mut store = ks2.ns_store_mut(NS).expect("registered");
     assert!(store.json_get(&wide, now).expect("read").is_none(), "the tail's `DEL` applied");
     for id in [1, 2] {
         let stopped = ks2.idx_degraded(NS, IndexId(id)) == Some(true);

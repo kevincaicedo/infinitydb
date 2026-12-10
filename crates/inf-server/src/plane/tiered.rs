@@ -293,12 +293,12 @@ fn note_served<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     let reply_bytes = match outcome {
         TierWrite::Done(r) | TierWrite::Staged { reply: r, .. } => r.bytes(),
     };
-    shared.observer.borrow_mut().on_execute(
+    shared.observer.execute(
+        &shared.store,
+        crate::plane::RetainedStep::Command,
         shared.cell,
-        origin,
-        super::ExecScope::Ns(ns),
-        argv,
-        reply_bytes,
+        (origin, super::ExecScope::Ns(ns)),
+        (argv, reply_bytes),
         shared.now.get(),
     );
 }

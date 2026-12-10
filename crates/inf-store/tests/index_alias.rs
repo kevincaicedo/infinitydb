@@ -28,10 +28,10 @@ use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::time::Nanos;
 use inf_store::limits::{BRACKET_KEY_BYTES_MAX, IDX_ALIAS_GROUP_MAX, IDX_ALIAS_REHASH_MAX};
 use inf_store::{
-    ArenaConfig, COLLISION_KEY_PREFIX, CellStore, EvictionPolicy, IdxMaintRefusal, IndexId,
-    IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, JsonSetOptions, KeyHasher,
-    Keyspace, NsId, OpError, OrderedCursor, PathMutation, PkRef, PressureConfig, SetCond,
-    SetExpire, SetOptions, StoreConfig, WriteClass, index_key_encode,
+    ArenaConfig, COLLISION_KEY_PREFIX, EvictionPolicy, IdxMaintRefusal, IndexId, IndexKeyBuf,
+    IndexKeyType, IndexScalar, IndexSpec, IndexState, JsonSetOptions, KeyHasher, Keyspace, NsId,
+    OpError, OrderedCursor, PathMutation, PkRef, PressureConfig, SetCond, SetExpire, SetOptions,
+    StoreConfig, WriteClass, index_key_encode,
 };
 
 const NS: NsId = NsId(0);
@@ -74,7 +74,10 @@ fn declare(ks: &mut Keyspace, id: IndexId, path: &str, key_type: IndexKeyType) {
 /// One `i64` index on `$.v`, converged so the `Strict` found/fresh
 /// asserts are live ("`Strict` silent" is part of every row's verdict).
 fn fixture_with(config: StoreConfig) -> Keyspace {
-    let mut ks = Keyspace::new(config);
+    let mut ks = Keyspace::new(
+        config,
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, IDX_V, "$.v", IndexKeyType::I64);
     ks.db_mut(0);
     ks.idx_set_converged(NS, IDX_V);
@@ -89,7 +92,10 @@ fn fixture() -> Keyspace {
 /// indexed store takes a document write only in a bracket (ADR-0223 D13),
 /// and this one's scratch no bracket has grown.
 fn fixture_seeded(key: &[u8], json: &str) -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let idoc = parse(json);
     let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
     let seeded = ks.db_mut(0).json_set(key, &doc, JsonSetOptions::default(), T0);
@@ -106,7 +112,7 @@ fn bracketed<R>(
     keys: &[&[u8]],
     path: Option<&str>,
     gate: impl FnOnce(&mut Keyspace),
-    body: impl FnOnce(&mut CellStore) -> R,
+    body: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
 ) -> R {
     // Every path these rows write changes what it names in place.
     let program = path.map(|p| PathMutation {
@@ -116,7 +122,7 @@ fn bracketed<R>(
     ks.idx_bracket_enter(NS).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(NS, keys, program.as_ref()).expect("pre-half admits");
     gate(ks);
-    let result = body(ks.db_mut(0));
+    let result = body(&mut ks.db_mut(0));
     ks.idx_bracket_commit(NS, bracket);
     ks.idx_bracket_exit(NS);
     result
@@ -311,7 +317,7 @@ fn gate_deaths_inside_a_bracket_converge_in_both_orders() {
 
 // ---- ADR-0139 proof 4: the prune siblings (no alias needed) ----------------
 
-type PrunedBody = fn(&mut CellStore, &[u8], Nanos) -> bool;
+type PrunedBody = fn(&mut inf_store::StoreMut<'_>, &[u8], Nanos) -> bool;
 
 /// Every prunable verb (`JSON.SET` at a path, `NUMINCRBY`, `NUMMULTBY`,
 /// `DEL`/`FORGET` at a path, `TOGGLE`, `CLEAR`, `ARRPOP`, `ARRAPPEND`,
@@ -464,7 +470,10 @@ fn cross_db_copy_refused_after_reaping_its_expired_target_removes_the_targets_en
 #[test]
 fn a_flooding_create_is_refused_and_a_trip_degrades_every_participating_index() {
     let config = StoreConfig { doc_max_path_matches: 8, ..StoreConfig::default() };
-    let mut ks = Keyspace::new(config);
+    let mut ks = Keyspace::new(
+        config,
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let ids = [IndexId(1), IndexId(2), IndexId(3)];
     declare(&mut ks, ids[0], "$.a[*]", IndexKeyType::I64);
     declare(&mut ks, ids[1], "$.b[*]", IndexKeyType::I64);
@@ -475,7 +484,7 @@ fn a_flooding_create_is_refused_and_a_trip_degrades_every_participating_index() 
     }
     let key = b"doc:flood";
     let idoc = parse(r#"{"a":[1],"b":[1,2,3,4,5,6,7,8,9,10],"c":[1]}"#);
-    let create = |store: &mut CellStore| {
+    let create = |store: &mut inf_store::StoreMut<'_>| {
         let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");
         store.json_set(key, &doc, JsonSetOptions::default(), T0)
     };
@@ -518,7 +527,10 @@ fn held_mark_covers_a_duplicated_write_set_key() {
 const IDX_TAGS: IndexId = IndexId(2);
 
 fn tags_fixture() -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, IDX_TAGS, "$.tags[*]", IndexKeyType::I64);
     ks.db_mut(0);
     ks.idx_set_converged(NS, IDX_TAGS);
@@ -597,7 +609,7 @@ fn a_repeated_value_is_marked_held_once_by_the_death_hook() {
 
 // ---- ADR-0139 D4: the forget against the diff's dedup ----------------------
 
-fn set_string(store: &mut CellStore, key: &[u8]) {
+fn set_string(store: &mut inf_store::StoreMut<'_>, key: &[u8]) {
     store.set(key, b"now a string", SetOptions::default(), T0).expect("set");
 }
 
@@ -981,7 +993,10 @@ fn the_key_bytes_cap_bounds_a_phase() {
     let key = b"doc:wide";
     // `seed`: a document written before the declarations.
     let build = |seed: Option<&str>| {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         if let Some(json) = seed {
             let idoc = parse(json);
             let doc = CanonicalDoc::validate(&idoc).expect("canonical fixture");

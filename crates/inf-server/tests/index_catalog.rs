@@ -67,7 +67,10 @@ fn fleet() -> (Vec<Keyspace>, std::sync::Arc<ControlHandle>, inf_server::Control
             .expect("the catalog boots");
     let mut cells = Vec::new();
     for _ in 0..CELLS {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(ledger_spec(), &census).expect("ns create");
         cells.push(ks);
     }
@@ -181,7 +184,10 @@ fn declarations_survive_restart_through_the_meta_swap() {
     let (control, mut inbox, _issuers, _tier) =
         ControlHandle::detached_with_catalog::<StdSegmentFs>(Some(&seed), cell_count(), 0)
             .expect("the catalog boots");
-    let mut origin = Keyspace::new(StoreConfig::default());
+    let mut origin = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     origin.ns_create(ledger_spec(), &census).expect("ns create");
     drop(control.request_set(origin.export_catalog(control.next_ns_id()), NsId(16)));
     inbox.drain(&StdSegmentFs, &dir).expect("META swap");
@@ -191,7 +197,10 @@ fn declarations_survive_restart_through_the_meta_swap() {
     let loaded = load_catalog(&dir).expect("readable").expect("present");
     let counters = (loaded.index.next_id, loaded.index.next_generation);
     assert_eq!(counters, (3, 3), "ids and generations never regress");
-    let mut fresh = Keyspace::new(StoreConfig::default());
+    let mut fresh = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     fresh.seed_catalog(&loaded, &census).expect("seed");
     let reg = fresh.idx_registry();
     assert!(reg.get_by_id(dropping_id).is_none(), "dropping resumed its drop");

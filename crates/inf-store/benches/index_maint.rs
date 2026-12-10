@@ -186,7 +186,10 @@ fn sweep_turn(label: &str, budget: BackfillBudget, ends: u32) -> f64 {
     let now = Nanos(1_000_000_000);
     let mut rounds = Vec::with_capacity(TURN_ROUNDS);
     for round in 0..=TURN_ROUNDS {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         // The store exists before the tick: none is made inside the timing.
         ks.db_mut(0);
         for id in 1..=64 {
@@ -265,7 +268,10 @@ fn clock_step_ns() -> f64 {
 /// `$.price` declared after the writes: index `n + 1` on store `n`.
 fn tick_keyspace(docs: impl Fn(u32) -> usize, jobs: u32) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for n in 0..TICK_STORES {
         if n >= FIRST_NAMED_NS_ID {
             let spec = NsSpec {
@@ -279,7 +285,7 @@ fn tick_keyspace(docs: impl Fn(u32) -> usize, jobs: u32) -> Keyspace {
             };
             ks.ns_create(spec, &census).expect("a named store");
         }
-        let store = match n {
+        let mut store = match n {
             n if n < FIRST_NAMED_NS_ID => ks.db_mut(n as usize),
             n => ks.ns_store_mut(NsId(n)).expect("created"),
         };
@@ -550,7 +556,10 @@ fn sweep_walk(label: &str, indexes: u32, bytes: usize) -> (f64, u64) {
     let (ns, doc) = (NsId(0), fields_doc(bytes));
     let (mut rounds, mut counts) = (Vec::with_capacity(WALK_ROUNDS), 0);
     for round in 0..=WALK_ROUNDS {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         for id in 1..indexes {
             declare(&mut ks, ns, id, &format!("$.f{}", id - 1), IndexKeyType::I64);
         }
@@ -583,7 +592,10 @@ fn sweep_walk_charges(
     let mut rounds = Vec::with_capacity(WALK_ROUNDS);
     let (mut charges, mut inserted) = (0, 0);
     for round in 0..=WALK_ROUNDS {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         write_docs(&mut ks, ns, &doc, docs);
         declare_queued(&mut ks, ns, 1, path, key_type);
         let walked = timed_walk(&mut ks, ns, 1);
@@ -674,7 +686,10 @@ const MOVE_FILLER_DOCS: usize = 64;
 /// fifth index whose walk has begun, one group in.
 fn move_keyspace(idoc: &[u8], build: bool) -> Keyspace {
     let (ns, now) = (NsId(0), Nanos(1_000_000_000));
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for (id, path) in [(1, "$.a[*]"), (2, "$.b[*]"), (3, "$.c[*]"), (4, "$.d[*]")] {
         declare(&mut ks, ns, id, path, IndexKeyType::I64);
     }
@@ -797,12 +812,18 @@ fn main() {
     let now = Nanos(1_000_000_000);
 
     // Baseline: no indexes anywhere — the zero-index branch.
-    let mut plain = Keyspace::new(StoreConfig::default());
+    let mut plain = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let zero = sweep_set("json_set_zero_index", &mut plain, ns, false, SET_SHAPE).ns_op;
 
     // One f64 index, tree pre-filled to 10M synthetic entries (§4.1:
     // the budget binds at 10M). The hot doc's own entry rides on top.
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, ns, 1, "$.price", IndexKeyType::F64);
     {
         let seed = parse(r#"{"price":0.5,"pad":"xxxxxxxxxxxxxxxx"}"#);
@@ -832,7 +853,10 @@ fn main() {
     println!("row=maintenance_pair_at_10m ns_per_pair={:.1}", indexed - zero);
 
     // Prune A/B: four indexes on paths disjoint from `$.other`.
-    let mut ks4 = Keyspace::new(StoreConfig::default());
+    let mut ks4 = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks4, ns, 1, "$.price", IndexKeyType::F64);
     declare(&mut ks4, ns, 2, "$.name", IndexKeyType::Utf8);
     declare(&mut ks4, ns, 3, "$.qty", IndexKeyType::I64);

@@ -17,7 +17,7 @@
 use std::time::Instant;
 
 use inf_foundation::time::Nanos;
-use inf_store::{CellStore, InstanceIssuer, SetOptions, StoreConfig};
+use inf_store::{SetOptions, StoreConfig};
 
 const BATCH: usize = 32;
 
@@ -54,10 +54,11 @@ fn main() {
     let value = [0xABu8; 64];
 
     println!("--- inf-store gate bench: {n} keys x (16 B key, 64 B value) ---");
-    let mut store = CellStore::new(
+    let mut keyspace_store = inf_store::Keyspace::new(
         StoreConfig { initial_keys: n as usize, ..Default::default() },
-        &mut InstanceIssuer::new(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
     );
+    let mut store = keyspace_store.db_mut(0);
 
     let t = Instant::now();
     for i in 0..n {
@@ -112,7 +113,7 @@ fn main() {
     // The LCG walk keeps the access pattern identical between variants
     // while defeating the hardware's sequential prefetch.
     let sweeps: u64 = 3;
-    let run = |store: &mut CellStore, pipelined: bool| -> f64 {
+    let run = |store: &mut inf_store::StoreMut<'_>, pipelined: bool| -> f64 {
         let t = Instant::now();
         let mut hits = 0u64;
         for sweep in 0..sweeps {

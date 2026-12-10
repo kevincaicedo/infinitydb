@@ -36,6 +36,8 @@ pub(super) fn handle_fabric_op<O: PlaneObserver + 'static, F: SegmentFs + Clone 
         | Op::ApplyNs { .. }
         | Op::Reply { .. }
         | Op::AdoptConn { .. }
+        | Op::StreamStep { .. }
+        | Op::StreamResult { .. }
         | Op::IdxLeg { .. }) => {
             handle_fabric_leaf(shared, now, from, leaf, scratch, staged, orphans)
         }
@@ -62,6 +64,8 @@ fn drop_nested_batch<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             | Op::ApplyNs { .. }
             | Op::Reply { .. }
             | Op::AdoptConn { .. }
+            | Op::StreamStep { .. }
+            | Op::StreamResult { .. }
             | Op::IdxLeg { .. } => dropped += 1,
         }
     }
@@ -163,12 +167,12 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
                 let now = shared.now.get();
                 let mut reply = OpenReply::new(Vec::new());
                 RespWriter::new(reply.reply(), Protocol::Resp2).int(n);
-                shared.observer.borrow_mut().on_execute(
+                shared.observer.execute(
+                    &shared.store,
+                    crate::plane::RetainedStep::Command,
                     shared.cell,
-                    ExecOrigin::Fabric(from),
-                    ExecScope::Ns(NsId(ns)),
-                    &[b"DBSIZE"],
-                    reply.bytes(),
+                    (ExecOrigin::Fabric(from), ExecScope::Ns(NsId(ns))),
+                    (&[b"DBSIZE"], reply.bytes()),
                     now,
                 );
                 staged.push((from, token, StagedReply::Int(n)));
@@ -187,7 +191,20 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
             };
             let start = scratch.len();
             let reply = scratch.open();
-            match shared.execute_ns_owned(from, argv, read, gate, proto, NsId(ns), program, reply) {
+            let (outcome, opened) =
+                under_mark(shared, token, MarkStore::Ns(NsId(ns)), program, || {
+                    shared.execute_ns_owned(from, argv, read, gate, proto, NsId(ns), program, reply)
+                });
+            #[cfg(not(feature = "doc"))]
+            let _ = opened;
+            #[cfg(feature = "doc")]
+            if let Some((stream, length)) = opened {
+                debug_assert!(matches!(outcome, NsApplyOutcome::Reply), "a read is never gated");
+                reply.clear();
+                staged.push((from, token, StagedReply::Stream(stream, length)));
+                return;
+            }
+            match outcome {
                 NsApplyOutcome::Gated(seq, ticket) => {
                     let verdict = GatedVerdict::new(shared, token, seq, reply.detach());
                     ticket.fill(verdict);
@@ -212,6 +229,9 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         // The M0 plane speaks Apply; a typed Write from a future peer gets
         // a typed refusal rather than silence.
         Op::Write { token, .. } => staged.push((from, token, StagedReply::Refused)),
+        // No stream table exists in this build: a progress frame from a peer
+        // is a protocol violation, counted and dropped (ADR-0212 D4).
+        Op::StreamStep { .. } | Op::StreamResult { .. } => note_stream_unowned(shared),
         // A leg of an index DDL program (ADR-0216 D3).
         Op::IdxLeg { token, leg } => {
             super::idx_ddl::handle_leg(shared, from, token, leg, scratch, staged);
@@ -318,16 +338,26 @@ fn handle_apply<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             } else {
                 let start = scratch.len();
                 let reply = scratch.open();
-                shared.execute_owned_into(
-                    ExecOrigin::Fabric(from),
-                    argv,
-                    proto,
-                    0,
-                    db,
-                    None,
-                    program,
-                    reply,
-                );
+                let ((), opened) = under_mark(shared, token, MarkStore::Db(db), program, || {
+                    shared.execute_owned_into(
+                        ExecOrigin::Fabric(from),
+                        argv,
+                        proto,
+                        0,
+                        db,
+                        None,
+                        program,
+                        reply,
+                    );
+                });
+                #[cfg(feature = "doc")]
+                if let Some((stream, length)) = opened {
+                    reply.clear();
+                    staged.push((from, token, StagedReply::Stream(stream, length)));
+                    return;
+                }
+                #[cfg(not(feature = "doc"))]
+                let _ = opened;
                 let outcome = reply.outcome();
                 staged.push((from, token, StagedReply::Bytes(start, scratch.len(), outcome)));
             }
@@ -498,12 +528,12 @@ pub(super) fn flush_parse_stage<O: PlaneObserver + 'static, F: SegmentFs + Clone
             let _ = (db, e.meta, proto);
             execute(argv, &mut shared.store.borrow_mut(), conn_cx, now, reply);
         }
-        shared.observer.borrow_mut().on_execute(
+        shared.observer.execute(
+            &shared.store,
+            crate::plane::RetainedStep::Command,
             shared.cell,
-            origin,
-            scope,
-            argv,
-            reply.bytes(),
+            (origin, scope),
+            (argv, reply.bytes()),
             now,
         );
         // QUIT and DEBUG are stage barriers; a staged command can neither
@@ -553,6 +583,8 @@ pub(super) fn stage_or_handle<O: PlaneObserver + 'static, F: SegmentFs + Clone +
         | Op::ApplyNs { .. }
         | Op::Reply { .. }
         | Op::AdoptConn { .. }
+        | Op::StreamStep { .. }
+        | Op::StreamResult { .. }
         | Op::IdxLeg { .. }) => stage_or_handle_leaf(
             shared,
             now,
@@ -611,6 +643,8 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
         | Op::ApplyNs { .. }
         | Op::Reply { .. }
         | Op::AdoptConn { .. }
+        | Op::StreamStep { .. }
+        | Op::StreamResult { .. }
         | Op::IdxLeg { .. }) => {
             flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
             handle_fabric_leaf(shared, now, from, other, scratch, staged, orphans);
@@ -694,6 +728,10 @@ pub(super) fn staged_outcome<'a>(scratch: &'a [u8], reply: &StagedReply) -> Outc
         StagedReply::Nil => Outcome::Nil,
         StagedReply::Ok => Outcome::Ok,
         StagedReply::Refused => Outcome::Err(ErrCode::Unknown(0)),
+        #[cfg(feature = "doc")]
+        StagedReply::Stream(stream, length) => {
+            Outcome::StreamReady { stream, length: inf_fabric::StreamLength::Measured(length) }
+        }
     }
 }
 
@@ -712,7 +750,23 @@ fn owned_outcome<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         Outcome::Nil => OwnedOutcome::Nil,
         Outcome::Bool(b) => OwnedOutcome::Bool(b),
         Outcome::Err(code) => OwnedOutcome::Err(code),
+        Outcome::StreamReady { stream, length: inf_fabric::StreamLength::Measured(length) } => {
+            OwnedOutcome::Stream { stream, length }
+        }
+        // Every `JSON.*` producer measures its stream (ADR-0229 D4): an
+        // unmeasured one is a peer's fault, refused.
+        Outcome::StreamReady { length: inf_fabric::StreamLength::Unmeasured, .. } => {
+            note_stream_unowned(shared);
+            OwnedOutcome::Err(ErrCode::Unknown(0))
+        }
     }
+}
+
+/// Counts a progress-lane frame that reached a cell with no stream table.
+fn note_stream_unowned<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    shared: &Shared<O, F>,
+) {
+    shared.stream_ops_unowned.set(shared.stream_ops_unowned.get().saturating_add(1));
 }
 
 /// The origin's copy of a leg's reply, its outcome from the wire's variant
@@ -851,4 +905,101 @@ mod fabric_batch_depth {
             assert_eq!(staged.len(), 1, "prefetch={prefetch}");
         }
     }
+
+    /// A progress frame or a `StreamReady` reaching a cell with no stream
+    /// table is counted, answers nothing, and a `StreamReady` completes its
+    /// gate with the fabric refusal (ADR-0212 D4).
+    #[test]
+    fn a_progress_frame_without_a_stream_table_is_counted_and_dropped() {
+        let mut fabrics = Mesh::new(2, MeshConfig::default());
+        let fabric = fabrics.remove(0);
+        let (fixture_node, admission) = NodeInfo::try_default().expect("fixture cache allocation");
+        let (plane, _serve_mark, _timer_set, _executor) =
+            ServerPlane::<_, crate::StdSegmentFs>::new(
+                CellId(0),
+                2,
+                -1,
+                KeyspaceSeed::Uncataloged { cfg: StoreConfig::default(), specs: Vec::new() },
+                fabric,
+                Rc::new(fixture_node),
+                admission,
+                NoopObserver,
+                false,
+            )
+            .expect("the server's timer owners fit their cap");
+        let shared = &plane.shared;
+        let stream = inf_fabric::StreamId {
+            request_token: FabricToken(7),
+            owner_generation: std::num::NonZeroU64::MIN,
+        };
+        let progress = inf_fabric::ProgressToken(1);
+        let step = Op::StreamStep {
+            progress,
+            stream,
+            sequence: 0,
+            action: inf_fabric::StreamAction::Next,
+        };
+        let result = Op::StreamResult {
+            progress,
+            stream,
+            sequence: 0,
+            result: inf_fabric::StreamResult::Stale,
+        };
+        let (mut scratch, mut staged, mut orphans) =
+            (ReplyStream::new(Vec::new()), Vec::new(), 0u64);
+        for op in [step, result] {
+            handle_fabric_op(
+                shared,
+                Nanos(0),
+                CellId(1),
+                op,
+                &mut scratch,
+                &mut staged,
+                &mut orphans,
+            );
+        }
+        assert!(staged.is_empty(), "nothing answered");
+        assert_eq!(shared.stream_ops_unowned.get(), 2);
+        let ready = inf_fabric::Outcome::StreamReady {
+            stream,
+            length: inf_fabric::StreamLength::Unmeasured,
+        };
+        let owned = super::owned_outcome(shared, ready);
+        assert!(matches!(owned, super::OwnedOutcome::Err(super::ErrCode::Unknown(0))), "{owned:?}");
+        assert_eq!(shared.stream_ops_unowned.get(), 3);
+    }
+}
+
+/// The store a client's remote apply executes in, which a stream it opens
+/// reads.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "doc"), allow(dead_code, reason = "a slim build opens no stream"))]
+enum MarkStore {
+    Db(u16),
+    Ns(NsId),
+}
+
+/// A client's remote apply, `Apply` or `ApplyNs`, executed under the
+/// fabric-origin mark, so `JSON.GET`'s whole form may open a stream: the
+/// execution takes the mark for a row flagged `STREAMED` alone, the column
+/// by which its origin took the connection's entry before the send
+/// (ADR-0229 D5). A program's apply never streams. The one arm both ops
+/// take; the stream it opened, if any, with its frame's bytes.
+fn under_mark<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static, R>(
+    shared: &Shared<O, F>,
+    token: FabricToken,
+    store: MarkStore,
+    program: bool,
+    execute: impl FnOnce() -> R,
+) -> (R, Option<(inf_fabric::StreamId, u64)>) {
+    #[cfg(feature = "doc")]
+    if !program {
+        let lent = match store {
+            MarkStore::Db(db) => inf_store::Lent::Db(usize::from(db)),
+            MarkStore::Ns(ns) => inf_store::Lent::Named(ns),
+        };
+        return shared.producer.under_mark(token, lent, execute);
+    }
+    let _ = (shared, token, store, program);
+    (execute(), None)
 }

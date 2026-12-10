@@ -20,7 +20,10 @@ const ANCHOR: WallAnchor = WallAnchor { internal_ms: 0, unix_ms: 0 };
 
 fn tiered_keyspace() -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(
         NsSpec {
             id: NS,
@@ -58,7 +61,7 @@ fn tiered_records_route_to_the_table_not_the_shell() {
     let addr = ram_addr(&mut ks, b"k");
     let table = ks.tiered_store_mut(NS).expect("materialized");
     assert_eq!(table.record(addr).value, b"v1");
-    let shell = ks.ns_store_mut(NS).expect("shell exists");
+    let mut shell = ks.ns_store_mut(NS).expect("shell exists");
     assert_eq!(shell.get(b"k", NOW), None, "the shell must never see tiered records");
 }
 

@@ -33,10 +33,9 @@ use inf_foundation::time::Nanos;
 use inf_store::KeyHasher;
 use inf_store::NoSpill;
 use inf_store::{
-    AttachState, BackfillBudget, CellStore, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId,
-    IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor,
-    PathMutation, PressureConfig, SetOptions, StoreConfig, TrimAllowance, WriteClass,
-    index_key_encode,
+    AttachState, BackfillBudget, EvictBudget, EvictionPolicy, ExpiryBudget, IndexId, IndexKeyBuf,
+    IndexKeyType, IndexScalar, IndexSpec, IndexState, Keyspace, NsId, OrderedCursor, PathMutation,
+    PressureConfig, SetOptions, StoreConfig, TrimAllowance, WriteClass, index_key_encode,
 };
 
 // ---- deterministic driver ---------------------------------------------------
@@ -72,7 +71,10 @@ const INDEXES: &[(u32, &str, IndexKeyType)] = &[
 ];
 
 fn fixture(ns: NsId) -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for &(id, path, key_type) in INDEXES {
         let program = compile(path.as_bytes()).expect("valid path").as_bytes().to_vec();
         ks.idx_create(IndexSpec {
@@ -104,7 +106,10 @@ fn walk_empty(ks: &mut Keyspace, ns: NsId, ids: impl IntoIterator<Item = u32>) {
 /// arm's host — defaults never log, L2).
 fn durable_fixture(ns: NsId) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(
         inf_store::NsSpec {
             id: ns,
@@ -144,7 +149,7 @@ fn bracketed<R>(
     ns: NsId,
     keys: &[&[u8]],
     path: Option<&str>,
-    mutate: impl FnOnce(&mut CellStore) -> R,
+    mutate: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
 ) -> R {
     // Every path these rows write changes what it names in place.
     let program = path.map(|p| PathMutation {
@@ -153,12 +158,12 @@ fn bracketed<R>(
     });
     ks.idx_bracket_enter(ns).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(ns, keys, program.as_ref()).expect("reservation headroom");
-    let store = if ns.0 < inf_store::FIRST_NAMED_NS_ID {
+    let mut store = if ns.0 < inf_store::FIRST_NAMED_NS_ID {
         ks.db_mut(ns.0 as usize)
     } else {
         ks.ns_store_mut(ns).expect("named store exists")
     };
-    let result = mutate(store);
+    let result = mutate(&mut store);
     ks.idx_bracket_commit(ns, bracket);
     ks.idx_bracket_exit(ns);
     result
@@ -169,7 +174,7 @@ fn bracketed<R>(
 /// Entries one live document contributes to one index — derived from
 /// public APIs only (independent of the hook's implementation).
 fn doc_entries(
-    store: &mut CellStore,
+    store: &mut inf_store::StoreMut<'_>,
     key: &[u8],
     path: &str,
     key_type: IndexKeyType,
@@ -212,7 +217,7 @@ fn oracle_entries(
     key_type: IndexKeyType,
     now: Nanos,
 ) -> BTreeSet<(Vec<u8>, u64)> {
-    let store = ks.db_mut(ns.0 as usize);
+    let mut store = ks.db_mut(ns.0 as usize);
     let mut keys: Vec<Vec<u8>> = Vec::new();
     let mut cursor = 0u64;
     loop {
@@ -223,7 +228,7 @@ fn oracle_entries(
     }
     let mut expected = BTreeSet::new();
     for key in &keys {
-        doc_entries(store, key, path, key_type, now, &mut expected);
+        doc_entries(&mut store, key, path, key_type, now, &mut expected);
     }
     expected
 }
@@ -673,7 +678,10 @@ fn static_prune_skips_disjoint_path_mutations() {
 #[test]
 fn attach_blocks_sync_at_materialization_and_seed() {
     let ns = NsId(5);
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let program = compile(b"$.price").expect("valid path").as_bytes().to_vec();
     ks.idx_create(IndexSpec {
         id: IndexId(1),

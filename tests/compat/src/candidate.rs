@@ -72,7 +72,10 @@ impl Candidate {
         cx.node.wall_anchor.set((0, unix_ms));
         cx.node.rng_state.set(0x1AF1_D8A5_0DB5_EED1);
         Candidate {
-            store: Keyspace::new(StoreConfig::default()),
+            store: Keyspace::new(
+                StoreConfig::default(),
+                &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            ),
             parser: ConnParser::new(ParserLimits::default()),
             cx,
             clock,

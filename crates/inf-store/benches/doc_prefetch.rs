@@ -22,7 +22,7 @@ use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_store::InternalDeadline::At;
 use inf_store::KeyHasher;
-use inf_store::{CellStore, ExpireCond, InstanceIssuer, JsonSetOptions, StoreConfig};
+use inf_store::{ExpireCond, JsonSetOptions, StoreConfig};
 
 #[allow(dead_code, unused_imports)] // shared generator also contains its CLI and witness tests
 #[path = "../../../bins/inf-bench/src/doc_corpus.rs"]
@@ -76,7 +76,7 @@ fn trace(documents: usize, operations: usize, seed: u64) -> Vec<[u8; 12]> {
     keys
 }
 
-fn run(store: &mut CellStore, keys: &[[u8; 12]], arm: Arm) -> f64 {
+fn run(store: &mut inf_store::StoreMut<'_>, keys: &[[u8; 12]], arm: Arm) -> f64 {
     let started = Instant::now();
     let mut observed = 0u64;
     let mut hashes = [0u64; BATCH];
@@ -105,7 +105,7 @@ fn run(store: &mut CellStore, keys: &[[u8; 12]], arm: Arm) -> f64 {
     keys.len() as f64 / started.elapsed().as_secs_f64()
 }
 
-fn run_ttl(store: &mut CellStore, keys: &[[u8; 12]]) -> f64 {
+fn run_ttl(store: &mut inf_store::StoreMut<'_>, keys: &[[u8; 12]]) -> f64 {
     let started = Instant::now();
     for key in keys {
         assert!(store.expire(key, Some(At(Nanos::from_millis(10_000))), ExpireCond::Always, NOW));
@@ -121,7 +121,7 @@ fn median(values: &mut [f64]) -> f64 {
 
 /// Three ABBA blocks are three drift-balanced replicates; each replicate
 /// averages its two A and two B legs before joining the median.
-fn abba(store: &mut CellStore, keys: &[[u8; 12]], a: Arm, b: Arm, replicates: usize) {
+fn abba(store: &mut inf_store::StoreMut<'_>, keys: &[[u8; 12]], a: Arm, b: Arm, replicates: usize) {
     let mut a_reps = Vec::with_capacity(replicates);
     let mut b_reps = Vec::with_capacity(replicates);
     println!("pair a={} b={} schedule=ABBA replicates={replicates}", a.name(), b.name());
@@ -171,14 +171,15 @@ fn threshold_rows(corpus: &[(String, Vec<u8>)]) {
              operations={operations} reps={reps}"
     );
     for threshold in thresholds {
-        let mut store = CellStore::new(
+        let mut keyspace_store = inf_store::Keyspace::new(
             StoreConfig {
                 initial_keys: documents,
                 doc_inline_bytes_max: threshold,
                 ..StoreConfig::default()
             },
-            &mut InstanceIssuer::new(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
         );
+        let mut store = keyspace_store.db_mut(0);
         let receipts: Vec<CanonicalDoc<'_>> = corpus
             .iter()
             .map(|(_, idoc)| CanonicalDoc::validate(idoc).expect("corpus is canonical"))
@@ -220,7 +221,7 @@ fn prefetch_rows(gate: &[u8]) {
     let operations = env_usize("INF_DOC_PREFETCH_OPS", 1_000_000);
     let replicates = env_usize("INF_DOC_PREFETCH_REPS", 3);
     assert!((3..=5).contains(&replicates), "gate evidence requires 3..=5 replicates");
-    let mut store = CellStore::new(
+    let mut keyspace_store = inf_store::Keyspace::new(
         StoreConfig {
             initial_keys: documents,
             // Hold the 953-byte gate idoc externally even if the threshold
@@ -228,8 +229,9 @@ fn prefetch_rows(gate: &[u8]) {
             doc_inline_bytes_max: 512,
             ..StoreConfig::default()
         },
-        &mut InstanceIssuer::new(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
     );
+    let mut store = keyspace_store.db_mut(0);
     println!(
         "prefetch corpus=gate-1KiB idoc_bytes={} documents={documents} operations={operations} \
              batch={BATCH} seed=0x{:08X}",

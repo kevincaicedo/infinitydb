@@ -11,10 +11,7 @@
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
 use inf_log::FsyncClass;
-use inf_store::{
-    CellStore, InstanceIssuer, JsonSetOptions, Keyspace, MemoryReport, NsId, NsMode, NsSpec,
-    StoreConfig,
-};
+use inf_store::{JsonSetOptions, Keyspace, MemoryReport, NsId, NsMode, NsSpec, StoreConfig};
 
 const NOW: Nanos = Nanos(1);
 const NS: NsId = NsId(16);
@@ -48,7 +45,10 @@ fn constructed_report_sums_only_disjoint_resident_domains() {
 #[test]
 fn keyspace_report_is_the_per_namespace_field_sum() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(
         NsSpec {
             id: NS,
@@ -80,7 +80,7 @@ fn keyspace_report_is_the_per_namespace_field_sum() {
             NOW,
         )
         .unwrap();
-    let named = ks.ns_store_mut(NS).expect("namespace store");
+    let mut named = ks.ns_store_mut(NS).expect("namespace store");
     named
         .json_set(
             b"tape",
@@ -164,10 +164,11 @@ fn corpus_shape_bytes_per_document_table() {
         let name = doc.name;
         let idoc = parser.parse(doc.json.as_bytes()).expect("reference corpus parses");
         let documents = (TARGET_LIVE_BYTES / idoc.len()).clamp(16, 65_536);
-        let mut store = CellStore::new(
+        let mut keyspace_store = inf_store::Keyspace::new(
             StoreConfig { initial_keys: documents, ..StoreConfig::default() },
-            &mut InstanceIssuer::new(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
         );
+        let mut store = keyspace_store.db_mut(0);
         for index in 0..documents {
             store
                 .json_set(

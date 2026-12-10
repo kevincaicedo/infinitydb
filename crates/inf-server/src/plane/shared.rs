@@ -244,14 +244,25 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             node: Rc::clone(&self.node),
             close_requested: Cell::new(false),
             program,
+            stream: crate::exec::StreamOrigin::default(),
         };
         let now = self.now.get();
-        // One lookup for the doc-log capture and the bracket; a slim build
-        // has neither.
+        // One lookup for the stream mark, the doc-log capture and the
+        // bracket; a slim build has none of them.
         #[cfg(feature = "doc")]
         let meta = lookup(argv[0]);
         #[cfg(not(feature = "doc"))]
         let meta = None;
+        // A client's fabric apply armed the cell's mark for this execution
+        // alone, and only a `STREAMED` row takes it: the column its origin
+        // read to take the connection's stream entry, so no other row opens
+        // a stream its origin cannot pull (ADR-0229 D5).
+        #[cfg(feature = "doc")]
+        if self.producer.take_armed()
+            && meta.is_some_and(|meta| meta.flags.contains(CmdFlags::STREAMED))
+        {
+            cx.stream.mark = Some(Rc::clone(&self.producer));
+        }
         #[cfg(feature = "doc")]
         let capture_doc_log = meta.is_some_and(|meta| crate::json::is_json_write(meta.id))
             && self.node.doc_log_admission.get().is_some();
@@ -274,8 +285,44 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         }
         #[cfg(feature = "doc")]
         self.node.doc_log_admission.set(None);
-        self.observer.borrow_mut().on_execute(self.cell, origin, scope, argv, out.bytes(), now);
+        #[cfg(feature = "doc")]
+        if self.observe_stream(origin, scope, argv, now) {
+            return cx.close_requested.get();
+        }
+        self.observer.execute(
+            &self.store,
+            RetainedStep::Command,
+            self.cell,
+            (origin, scope),
+            (argv, out.bytes()),
+            now,
+        );
         cx.close_requested.get()
+    }
+
+    /// The observer's events of an execution that opened a stream: the
+    /// aborts of the streams a cap ended for it, then its `Begin` in place
+    /// of `on_execute`, since its reply leaves a chunk a step. False when
+    /// the execution opened none.
+    #[cfg(feature = "doc")]
+    fn observe_stream(
+        &self,
+        origin: ExecOrigin,
+        scope: ExecScope,
+        argv: &[&[u8]],
+        now: Nanos,
+    ) -> bool {
+        // The command's batch, its Prepared's cap ends among it, leaves at
+        // its first event.
+        let observer = &self.observer;
+        let step = RetainedStep::Command;
+        self.producer.drain_capped(|stream| {
+            observer.stream(&self.store, step, self.cell, now, StreamEvent::Abort { stream });
+        });
+        let Some((stream, length_bytes)) = self.producer.opened_stream() else { return false };
+        let begin = StreamEvent::Begin { stream, origin, scope, argv, length_bytes, now };
+        observer.stream(&self.store, step, self.cell, now, begin);
+        true
     }
 
     /// Runs one numbered-db command inside its index bracket (ADR-0227
@@ -616,17 +663,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         let del = name.eq_ignore_ascii_case(b"DEL") || name.eq_ignore_ascii_case(b"UNLINK");
         let hit = {
             let mut ks = self.store.borrow_mut();
-            let store = ks.db_mut(usize::from(db));
+            let mut store = ks.db_mut(usize::from(db));
             if del { store.del(key, now) } else { store.exists(key, now) }
         };
         let mut reply = OpenReply::new(Vec::new());
         RespWriter::new(reply.reply(), Protocol::Resp2).int(i64::from(hit));
-        self.observer.borrow_mut().on_execute(
+        self.observer.execute(
+            &self.store,
+            crate::plane::RetainedStep::Command,
             self.cell,
-            origin,
-            ExecScope::Db(db),
-            &[name, key],
-            reply.bytes(),
+            (origin, ExecScope::Db(db)),
+            (&[name, key], reply.bytes()),
             now,
         );
         i64::from(hit)
@@ -638,12 +685,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         let len = self.store.borrow_mut().db_mut(usize::from(db)).len() as i64;
         let mut reply = OpenReply::new(Vec::new());
         RespWriter::new(reply.reply(), Protocol::Resp2).int(len);
-        self.observer.borrow_mut().on_execute(
+        self.observer.execute(
+            &self.store,
+            crate::plane::RetainedStep::Command,
             self.cell,
-            origin,
-            ExecScope::Db(db),
-            &[b"DBSIZE"],
-            reply.bytes(),
+            (origin, ExecScope::Db(db)),
+            (&[b"DBSIZE"], reply.bytes()),
             now,
         );
         len
@@ -768,7 +815,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         let mut ks = self.store.borrow_mut();
         let mut durable = self.durable.borrow_mut();
         let cell = durable.as_mut().expect("emission requires the durable plane");
-        let store = ks.ns_store_mut(ns)?;
+        let mut store = ks.ns_store_mut(ns)?;
         let now = self.now.get();
         let anchor = self.wall_anchor();
         let mut last = None;
@@ -978,10 +1025,18 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
             program,
             out,
         );
-        // Every command writes at least one frame; its outcome is the frame
-        // at the reply's start (ADR-0190 D2) — a byte count, never a read
-        // of the encoding.
-        debug_assert!(!out.bytes().is_empty(), "every command writes at least one frame");
+        // Every command writes at least one frame, or opens its stream,
+        // whose `StreamReady` is its reply; its outcome is the frame at the
+        // reply's start (ADR-0190 D2) — a byte count, never a read of the
+        // encoding.
+        #[cfg(feature = "doc")]
+        let streamed = self.producer.opened_pending();
+        #[cfg(not(feature = "doc"))]
+        let streamed = false;
+        debug_assert!(
+            streamed || !out.bytes().is_empty(),
+            "every command writes at least one frame"
+        );
         let outcome = self.settle_ns_apply(read, gate, ns, argv, out);
         #[cfg(feature = "doc")]
         self.end_bracket(ns, begun);

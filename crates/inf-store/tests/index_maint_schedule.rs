@@ -770,21 +770,26 @@ fn in_bracket<R>(
     ks: &mut Keyspace,
     (store, mutation): (usize, Option<&PathMutation>),
     keys: &[&[u8]],
-    body: impl FnOnce(&mut CellStore) -> R,
+    body: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
 ) -> Option<R> {
     ks.idx_bracket_enter(ns(store)).expect("the guard is free");
     let Ok(bracket) = ks.idx_bracket_begin(ns(store), keys, mutation) else {
         ks.idx_bracket_exit(ns(store));
         return None;
     };
-    let answer = body(ks.db_mut(store));
+    let answer = body(&mut ks.db_mut(store));
     ks.idx_bracket_commit(ns(store), bracket);
     ks.idx_bracket_exit(ns(store));
     Some(answer)
 }
 
 /// The `JSON.SET`, `DEL` or `SET` of `key`: `false` where it was refused.
-fn applied(target: &mut CellStore, key: &[u8], value: Option<&Value>, now: Nanos) -> bool {
+fn applied(
+    target: &mut inf_store::StoreMut<'_>,
+    key: &[u8],
+    value: Option<&Value>,
+    now: Nanos,
+) -> bool {
     match value {
         Some(Value::Doc { a, b, s }) => {
             let idoc = JsonParser::new().parse(json(*a, *b, *s).as_bytes()).expect("a document");
@@ -801,7 +806,7 @@ fn applied(target: &mut CellStore, key: &[u8], value: Option<&Value>, now: Nanos
 
 /// A path write's image of a stored document, as the plane commits it:
 /// `false` where it was refused, or the key held none.
-fn replaced(target: &mut CellStore, key: &[u8], value: &Value, now: Nanos) -> bool {
+fn replaced(target: &mut inf_store::StoreMut<'_>, key: &[u8], value: &Value, now: Nanos) -> bool {
     let Value::Doc { a, b, s } = value else { panic!("a path write of a string") };
     let idoc = JsonParser::new().parse(json(*a, *b, *s).as_bytes()).expect("a document");
     let doc = CanonicalDoc::validate(&idoc).expect("canonical");
@@ -811,7 +816,7 @@ fn replaced(target: &mut CellStore, key: &[u8], value: &Value, now: Nanos) -> bo
 /// The write of `key` on `lane`. The patch is the plane's: in place, or,
 /// its probe declined, the general lane's image in the same bracket.
 fn lane_applied(
-    target: &mut CellStore,
+    target: &mut inf_store::StoreMut<'_>,
     key: &[u8],
     value: Option<&Value>,
     (lane, now): (Lane, Nanos),
@@ -1569,7 +1574,7 @@ impl Judge {
         let noted = matches!(begin, Begin::Open { noted: true }) || hooked;
         let owed = self.admit_two(before, store, &writes, noted);
         let now = self.now;
-        let target = ks.db_mut(store);
+        let target = &mut ks.db_mut(store);
         let written = writes.iter().zip(&keys);
         let count =
             written.take_while(|((_, value), key)| applied(target, key, Some(value), now)).count();
@@ -2453,7 +2458,10 @@ fn a_schedule_keeps_every_index_state_judged() {
                 doc_max_path_matches: u32::try_from(MATCHES_MAX).expect("small"),
                 ..StoreConfig::default()
             };
-            let mut ks = Keyspace::new(cfg);
+            let mut ks = Keyspace::new(
+                cfg,
+                &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            );
             for store in 0..STORES {
                 ks.db_mut(store).maint_limits_for_test(LIMITS);
             }

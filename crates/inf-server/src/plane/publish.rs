@@ -808,7 +808,8 @@ impl<'a> CountsWindow<'a, '_> {
             | OwnedOutcome::Int(_)
             | OwnedOutcome::Nil
             | OwnedOutcome::Bool(_)
-            | OwnedOutcome::Err(_) => {
+            | OwnedOutcome::Err(_)
+            | OwnedOutcome::Stream { .. } => {
                 Err(error_reply(shared, self.proto, CROSS_CELL_EXECUTION_FAILED))
             }
         };
@@ -901,7 +902,8 @@ async fn merge_channels<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
             | OwnedOutcome::Int(_)
             | OwnedOutcome::Nil
             | OwnedOutcome::Bool(_)
-            | OwnedOutcome::Err(_) => {
+            | OwnedOutcome::Err(_)
+            | OwnedOutcome::Stream { .. } => {
                 return error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED);
             }
         }

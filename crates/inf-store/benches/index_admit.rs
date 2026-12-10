@@ -192,7 +192,10 @@ fn canonical(json: &str) -> Vec<u8> {
 
 /// A keyspace with one `F64` index on `$.price`, the hot key written once.
 fn priced_keyspace() -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, 1, "$.price", IndexKeyType::F64);
     let seed = canonical(r#"{"price":0.5,"pad":"xxxxxxxxxxxxxxxx"}"#);
     let seed = CanonicalDoc::validate(&seed).expect("canonical fixture");
@@ -232,7 +235,10 @@ fn ratio(swept: &Swept) -> Option<f64> {
 fn common_row(counts: &Counts, step_ns: f64) {
     let shape = Shape { rounds: ROUNDS, ops: counts.ops };
     let writes = (ROUNDS as u64 + 1) * counts.ops as u64;
-    let mut plain = Keyspace::new(StoreConfig::default());
+    let mut plain = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let zero = sweep_set("json_set_zero_index", &mut plain, NS, false, shape);
     let mut big = priced_keyspace();
     fill(&mut big, counts.fill);
@@ -342,7 +348,10 @@ fn cap_row(scheme: Scheme, counts: &Counts, step_ns: f64) {
     let mut live = true;
     let mut shown = String::new();
     for bracket in 0..=counts.brackets {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         declare(&mut ks, 1, path, key_type);
         let before = (ks.idx_counters_total(), ks.idx_backing().reserve_short);
         let (bracket_ns, commit_ns) = leg::timed_bracket(&mut ks, HOT_KEY, &doc);
@@ -528,7 +537,10 @@ mod leg {
     /// The reservation leg: chunks one bracket of a `RESERVATION_ENTRIES`
     /// array took on an empty `I64` index.
     pub fn reservation_chunks() -> Option<u64> {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         declare(&mut ks, 1, "$.n[*]", IndexKeyType::I64);
         let values: Vec<String> = (0..RESERVATION_ENTRIES).map(|n| n.to_string()).collect();
         let doc = canonical(&format!(r#"{{"n":[{}]}}"#, values.join(",")));

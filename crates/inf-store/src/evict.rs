@@ -33,7 +33,6 @@ use inf_foundation::time::Nanos;
 
 use crate::death::DeathRun;
 use crate::record::RecordView;
-use crate::store::CellStore;
 
 /// The eight Redis `maxmemory-policy` values (M1-S06).
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -279,13 +278,13 @@ const MAX_SLOTS_PER_STEP: usize = 256;
 /// Each death spends `run`, read before the next (ADR-0223 D15): spent, the
 /// rest of the expired list stays and the victim is not evicted.
 pub(crate) fn evict_one(
-    store: &mut CellStore,
+    store: &mut crate::store::StoreMut<'_>,
     samples: u32,
     now: Nanos,
     run: &mut DeathRun,
 ) -> EvictStats {
     let mut stats = EvictStats::default();
-    let policy = store.evict.policy;
+    let policy = store.store.evict.policy;
     if policy == EvictionPolicy::NoEviction || store.index.is_empty() {
         return stats;
     }
@@ -294,9 +293,9 @@ pub(crate) fn evict_one(
     // Random policies roll a fresh slot per step; clock policies resume the
     // hand (aging persists across steps — that IS the clock).
     let mut hand = if random {
-        (store.evict.next_roll() as usize) & (store.index.capacity() - 1)
+        (store.store.evict.next_roll() as usize) & (store.index.capacity() - 1)
     } else {
-        store.evict.hand
+        store.store.evict.hand
     };
 
     let clock = matches!(policy, EvictionPolicy::AllKeysLru | EvictionPolicy::VolatileLru);
@@ -319,7 +318,7 @@ pub(crate) fn evict_one(
         {
             let arena = &store.arena;
             let index = &store.index;
-            let cms = store.evict.cms.as_ref();
+            let cms = store.store.evict.cms.as_ref();
             hand = index.live_walk(hand, span, |addr| {
                 if seen >= sample_cap || found_zero {
                     return;
@@ -363,7 +362,7 @@ pub(crate) fn evict_one(
         }
     }
     if !random {
-        store.evict.hand = hand;
+        store.store.evict.hand = hand;
     }
     // Decrement happens after the walk (the walk borrows the arena shared).
     for addr in aged {

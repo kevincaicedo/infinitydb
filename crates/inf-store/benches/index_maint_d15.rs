@@ -61,7 +61,10 @@ fn images(pad: usize) -> [Vec<u8>; 2] {
 /// A keyspace with `indexes` of the four, walked over the empty store, then
 /// the key written once.
 fn keyspace(indexes: usize, seed: &[u8]) -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let paths = [
         ("$.price", IndexKeyType::F64),
         ("$.name", IndexKeyType::Utf8),
@@ -160,7 +163,10 @@ fn main() {
     println!("# index_maint_d15 rounds={ROUNDS} ops={OPS} warmup_rounds=1");
     let small = images(PAD_1K);
     println!("# document tape bytes {}", small[0].len());
-    let mut plain = Keyspace::new(StoreConfig::default());
+    let mut plain = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     {
         let doc = CanonicalDoc::validate(&small[0]).expect("canonical");
         plain.db_mut(0).json_set(KEY, &doc, Default::default(), NOW).expect("seed");

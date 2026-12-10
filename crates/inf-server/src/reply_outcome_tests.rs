@@ -18,7 +18,7 @@ use inf_store::{
 
 use crate::fault::SHADOW_TWIN_READ_FAIL;
 
-use super::dispatch::{dispatch_scatter, program_mset, settle_reply};
+use super::dispatch::{Settled, dispatch_scatter, program_mset, settle_reply};
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, json_gather, test_support};
 use super::publish::program_pubsub;
@@ -26,6 +26,18 @@ use super::scatter::{PROGRAM_REPLY_MALFORMED, read_scan_leg};
 #[cfg(feature = "doc")]
 use super::split::{OwnerSplit, split_by_owner};
 use super::*;
+
+/// The reply a test's slot settled into.
+trait SettledReply {
+    fn reply(self) -> OwnedReply;
+}
+
+impl SettledReply for Settled {
+    fn reply(self) -> OwnedReply {
+        let Settled::Reply(reply) = self else { panic!("a reply slot settled into no reply") };
+        reply
+    }
+}
 
 /// A connection task's gate units.
 const GATE_UNITS: u32 = crate::limits::GATE_UNITS_PER_CONN_TASK;
@@ -146,7 +158,7 @@ fn drain(
     let (mut scratch, mut staged, mut orphans) = (ReplyStream::new(Vec::new()), Vec::new(), 0u64);
     let mut answered = Vec::new();
     let now = shared.now.get();
-    shared.fabric.borrow_mut().drain(64, |from, op| {
+    shared.fabric.borrow_mut().drain(64, |from, op, _| {
         if let Op::Apply { token, args, .. } = &op
             && let Some(outcome) = answer(args.as_slice())
         {
@@ -217,7 +229,7 @@ fn reply_outcome_mset_refused_leg_is_not_ok() {
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
             let pending = program_mset(shared, &units, ORIGIN, Protocol::Resp2, 0, 0, argv).await;
-            settle_reply(shared, KEY, pending).await.into_bytes()
+            settle_reply(shared, KEY, pending).await.reply().into_bytes()
         },
         |args| (args[0] == b"SET").then_some(Outcome::Err(ErrCode::OutOfMemory)),
     );
@@ -236,7 +248,7 @@ fn reply_outcome_mset_remote_error_leg_is_the_reply() {
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
             let pending = program_mset(shared, &units, ORIGIN, Protocol::Resp2, 0, 0, argv).await;
-            settle_reply(shared, KEY, pending).await.into_bytes()
+            settle_reply(shared, KEY, pending).await.reply().into_bytes()
         },
         no_answer,
     );
@@ -269,7 +281,7 @@ fn reply_outcome_dbsize_drain_error_is_the_reply() {
             let mut legs = CountedLegs::new(0, Protocol::Resp2);
             legs.push(waiter);
             let counted = PendingReply::Counted(legs);
-            settle_reply(shared, KEY, counted).await.into_bytes()
+            settle_reply(shared, KEY, counted).await.reply().into_bytes()
         },
         no_answer,
     );
@@ -362,7 +374,7 @@ fn tiered_command(cells: &Cells, argv: &[&[u8]]) -> OwnedReply {
             assert!(live, "the connection stays");
             let front = pending.pop_front().expect("one reply slot");
             assert!(pending.is_empty(), "one command, one reply slot");
-            settle_reply(shared, KEY, front).await
+            settle_reply(shared, KEY, front).await.reply()
         },
         no_answer,
     )
@@ -478,7 +490,7 @@ fn reply_outcome_config_set_invalid_is_the_reply() {
                 argv,
             )
             .await;
-            settle_reply(shared, KEY, pending).await.into_bytes()
+            settle_reply(shared, KEY, pending).await.reply().into_bytes()
         },
         |args| {
             fanned += usize::from(args[0] == b"CONFIG");
@@ -700,7 +712,7 @@ fn reply_outcome_blob_error_leg_is_the_reply() {
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
             let pending = program_mset(shared, &units, ORIGIN, Protocol::Resp2, 0, 0, argv).await;
-            settle_reply(shared, KEY, pending).await.into_bytes()
+            settle_reply(shared, KEY, pending).await.reply().into_bytes()
         },
         |args| (args[0] == b"SET").then_some(Outcome::ErrorReply(BLOB)),
     );
@@ -719,7 +731,7 @@ fn reply_outcome_dash_reply_tagged_success_is_a_success_leg() {
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
             let pending = program_mset(shared, &units, ORIGIN, Protocol::Resp2, 0, 0, argv).await;
-            settle_reply(shared, KEY, pending).await.into_bytes()
+            settle_reply(shared, KEY, pending).await.reply().into_bytes()
         },
         |args| (args[0] == b"SET").then_some(Outcome::Bytes(b"-ERR x\r\n")),
     );
@@ -749,7 +761,7 @@ fn reply_outcome_empty_leg_is_refused() {
             .await
             .expect("the leg is sent");
             let remote = PendingReply::Remote { waiter, proto: Protocol::Resp2 };
-            settle_reply(shared, KEY, remote).await.into_bytes()
+            settle_reply(shared, KEY, remote).await.reply().into_bytes()
         },
         |args| (args[0] == b"GET").then_some(Outcome::Bytes(b"")),
     );
@@ -858,7 +870,7 @@ fn json_mget(
         async {
             let units = shared.gate.borrow().units(GATE_UNITS).expect("a task's units");
             let pending = json_gather(shared, &units, target, meta, argv).await;
-            let reply = settle_reply(shared, KEY, pending).await;
+            let reply = settle_reply(shared, KEY, pending).await.reply();
             assert_eq!(units.free(), units.count(), "every leg sent was awaited");
             reply
         },

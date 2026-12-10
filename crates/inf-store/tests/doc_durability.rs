@@ -16,8 +16,8 @@ use inf_foundation::time::Nanos;
 use inf_log::{DOC_VERSION_MASK, DocLineage, FsyncClass, NsId, RecordView};
 use inf_store::NoSpill;
 use inf_store::{
-    CellStore, CheckpointImage, InstanceIssuer, JsonLogDecision, JsonScalarPatch, JsonSetOptions,
-    Keyspace, NsMode, NsSpec, ReplayError, ReplayOutcome, StoreConfig, WallAnchor,
+    CheckpointImage, JsonLogDecision, JsonScalarPatch, JsonSetOptions, Keyspace, NsMode, NsSpec,
+    ReplayError, ReplayOutcome, StoreConfig, WallAnchor,
 };
 
 const NOW: Nanos = Nanos::from_millis(1);
@@ -33,7 +33,7 @@ const LINEAGE_3: DocLineage = match DocLineage::new(3) {
     None => unreachable!(),
 };
 
-fn set_doc(store: &mut CellStore, key: &[u8], idoc: &[u8]) {
+fn set_doc(store: &mut inf_store::StoreMut<'_>, key: &[u8], idoc: &[u8]) {
     store
         .json_set(
             key,
@@ -46,7 +46,10 @@ fn set_doc(store: &mut CellStore, key: &[u8], idoc: &[u8]) {
 
 fn durable_keyspace() -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(
         NsSpec {
             id: NS,
@@ -70,7 +73,11 @@ fn cadence_substitutes_one_full_at_count_and_byte_boundaries() {
         ("pad".into(), Value::Str("x".repeat(5_000))),
     ]))
     .expect("fixture");
-    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     set_doc(&mut store, b"doc", &idoc);
     let program = compile(b"$.n").expect("path");
     let op = ApplyOp::NumIncrBy(Number::F64(0.25));
@@ -101,7 +108,11 @@ fn cadence_substitutes_one_full_at_count_and_byte_boundaries() {
     ));
 
     // The byte-ratio arm independently substitutes a full image.
-    let mut second = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+    let mut keyspace_second = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut second = keyspace_second.db_mut(0);
     set_doc(&mut second, b"doc", &idoc);
     second.json_patch_scalar(b"doc", &program, &op, NOW).unwrap();
     let bytes = second.json_log_image_bytes(b"doc", NOW).expect("canonical size");
@@ -112,7 +123,11 @@ fn cadence_substitutes_one_full_at_count_and_byte_boundaries() {
 
     // A single operand at least as large as the document is never called
     // a delta even when accumulated bytes are still below the threshold.
-    let mut third = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+    let mut keyspace_third = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut third = keyspace_third.db_mut(0);
     set_doc(&mut third, b"doc", &idoc);
     third.json_patch_scalar(b"doc", &program, &op, NOW).unwrap();
     assert!(matches!(
@@ -124,7 +139,11 @@ fn cadence_substitutes_one_full_at_count_and_byte_boundaries() {
 #[test]
 fn delete_recreate_allocates_a_fresh_monotonic_lineage() {
     let idoc = JsonParser::new().parse(br#"{"n":1}"#).expect("fixture");
-    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     set_doc(&mut store, b"doc", &idoc);
     let Some(JsonLogDecision::Full { lineage: first, .. }) = store.json_log_full(b"doc", NOW)
     else {
@@ -297,11 +316,10 @@ fn replay_uses_recorded_bounds_not_lowered_boot_config() {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let initial = JsonParser::new().parse(br#"{"a":[1,2],"pad":"xxxxxxxx"}"#).expect("fixture");
     let expected = JsonParser::new().parse(br#"{"a":[2,3],"pad":"xxxxxxxx"}"#).expect("fixture");
-    let mut ks = Keyspace::new(StoreConfig {
-        doc_max_bytes: 8,
-        doc_max_path_matches: 1,
-        ..StoreConfig::default()
-    });
+    let mut ks = Keyspace::new(
+        StoreConfig { doc_max_bytes: 8, doc_max_path_matches: 1, ..StoreConfig::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(
         NsSpec {
             id: NS,
@@ -397,8 +415,8 @@ fn replay_rejects_root_delete_atomically() {
 fn checkpoint_walk_and_digest_use_canonical_bytes_and_version() {
     let idoc = JsonParser::new().parse(br#"{"n":40}"#).expect("fixture");
     let mut ks = durable_keyspace();
-    let store = ks.ns_store_mut(NS).expect("store");
-    set_doc(store, b"doc", &idoc);
+    let mut store = ks.ns_store_mut(NS).expect("store");
+    set_doc(&mut store, b"doc", &idoc);
     let path = compile(b"$.n").expect("path");
     store.json_patch_scalar(b"doc", &path, &ApplyOp::NumIncrBy(Number::I64(2)), NOW).unwrap();
     let frozen = store.json_freeze(b"doc", NOW).unwrap().unwrap();
@@ -465,7 +483,7 @@ struct SizeRow {
     delta: Option<Leg>,
 }
 
-fn stored(store: &mut CellStore) -> (Vec<u8>, u32) {
+fn stored(store: &mut inf_store::StoreMut<'_>) -> (Vec<u8>, u32) {
     let version = store.json_get(b"doc", NOW).unwrap().expect("document").version;
     (store.json_freeze(b"doc", NOW).unwrap().expect("document"), version)
 }
@@ -588,7 +606,11 @@ fn size_row(body: usize) -> SizeRow {
     let payload = vec![b'y'; SIZE_ROW_PAYLOAD];
     let op = ApplyOp::StrAppend(&payload);
     let program = compile(b"$.s").expect("path");
-    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     set_doc(&mut store, b"doc", &pre);
     let before = stored(&mut store);
     let doc = inf_doc::TapeDoc::from_validated_bytes(&before.0);
@@ -672,9 +694,9 @@ fn replay_planted(pre: &[u8], path: &[u8], op: &ApplyOp<'_>, post_len: u32) -> P
     let mut ks = keyspace_holding(pre);
     let wire = delta_wire(&compile(path).expect("path"), op, post_len);
     let (decoded, _) = inf_log::decode_record(&wire).expect("a planted delta decodes");
-    let before = (stored(ks.ns_store_mut(NS).expect("store")), ks.state_digest(NOW));
+    let before = (stored(&mut ks.ns_store_mut(NS).expect("store")), ks.state_digest(NOW));
     let verdict = inf_store::drive_record(&mut ks, &decoded, NOW, ANCHOR, &mut NoSpill, u64::MAX);
-    let after = (stored(ks.ns_store_mut(NS).expect("store")), ks.state_digest(NOW));
+    let after = (stored(&mut ks.ns_store_mut(NS).expect("store")), ks.state_digest(NOW));
     let unchanged = after == before;
     Planted { verdict, after: after.0.0, unchanged }
 }
@@ -701,7 +723,7 @@ fn replay_of_a_member_append_inside_a_replaced_member_is_typed() {
         let (decoded, _) = inf_log::decode_record(&wire).expect("the planted delta decodes");
         let verdict =
             inf_store::drive_record(&mut ks, &decoded, NOW, ANCHOR, &mut NoSpill, u64::MAX);
-        (verdict, stored(ks.ns_store_mut(NS).expect("store")).0)
+        (verdict, stored(&mut ks.ns_store_mut(NS).expect("store")).0)
     };
     let (verdict, after) = replay(post.len());
     assert!(matches!(verdict, Ok(ReplayOutcome::Applied)), "{verdict:?}");
@@ -724,14 +746,14 @@ fn replay_refuses_a_delta_whose_array_operand_is_empty() {
     let mut ks = keyspace_holding(&pre);
     let wire = delta_wire(&compile(b"$.a").expect("path"), &op, post_len);
     let (decoded, _) = inf_log::decode_record(&wire).expect("the record codec carries it");
-    let before = (stored(ks.ns_store_mut(NS).expect("store")), ks.state_digest(NOW));
+    let before = (stored(&mut ks.ns_store_mut(NS).expect("store")), ks.state_digest(NOW));
     let verdict = inf_store::drive_record(&mut ks, &decoded, NOW, ANCHOR, &mut NoSpill, u64::MAX);
     let refused = matches!(
         verdict,
         Err(ReplayError::InvalidDelta(inf_doc::DeltaDecodeError::EmptyArrayOperand))
     );
     assert!(refused, "{verdict:?}");
-    let after = (stored(ks.ns_store_mut(NS).expect("store")), ks.state_digest(NOW));
+    let after = (stored(&mut ks.ns_store_mut(NS).expect("store")), ks.state_digest(NOW));
     assert!(after == before, "a refused replay changes nothing");
 }
 

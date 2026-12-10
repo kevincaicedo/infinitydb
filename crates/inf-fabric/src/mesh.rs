@@ -16,11 +16,12 @@
 //! - Every data op is answered by exactly one `Reply`; draining the reply at
 //!   the origin returns its credit.
 //! - **Replies are always sendable**: each directed ring is sized
-//!   `≥ 2 × data_credits` ([`MeshConfig::has_reply_headroom`], the relation's
-//!   one statement, which [`Mesh::new`] asserts), so even with both
-//!   directions saturated (D data frames from us + D replies owed to the
-//!   peer's D outstanding ops) the ring cannot be full of unsendable traffic,
-//!   and [`CellFabric::drain`] never has to block to make room.
+//!   `≥ 2 × (data_credits + progress_credits)`
+//!   ([`MeshConfig::has_reply_headroom`], the relation's one statement, which
+//!   [`Mesh::new`] asserts), so even with both directions saturated (D data
+//!   frames and P progress requests from us, and the D + P replies owed to
+//!   the peer's outstanding ops) the ring cannot be full of unsendable
+//!   traffic, and [`CellFabric::drain`] never has to block to make room.
 //!
 //! So a reply sent in the drain pass that read its op never waits. A reply
 //! the user defers past that drain closes no wait-for cycle only under one
@@ -57,7 +58,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use inf_foundation::CellId;
 use inf_foundation::limits::{GATE_KEY_GENERATION_BITS, GATE_KEY_INDEX_BITS};
 
-use crate::codec::{Op, Outcome, encode};
+use crate::codec::{Op, Outcome, ProgressToken, StreamAction, StreamId, StreamResult, encode};
+use crate::limits::{DEFAULT_RING_CAPACITY, PROGRESS_CREDITS_PER_RING};
 use crate::msg::{FabricMsg, FabricToken};
 use crate::ring::{Consumer, Producer, ring};
 
@@ -72,32 +74,54 @@ const _: () = assert!(
 );
 
 /// Mesh tuning. `ring_capacity` is per directed pair and must be a power of
-/// two with reply headroom over `data_credits`: the relation is
-/// [`MeshConfig::has_reply_headroom`], its one statement.
+/// two with reply headroom over `data_credits` and `progress_credits`: the
+/// relation is [`MeshConfig::has_reply_headroom`], its one statement.
 #[derive(Copy, Clone, Debug)]
 pub struct MeshConfig {
     pub ring_capacity: usize,
     pub data_credits: u32,
+    /// Progress requests (a stream's Next or Cancel) in flight per directed
+    /// pair, apart from the data credits: a data op never spends one
+    /// (ADR-0212 D3). At least [`PROGRESS_CREDITS_PER_RING`].
+    pub progress_credits: u32,
 }
 
+/// The default mesh's data credits: half its ring less its progress
+/// credits, derived from the two `limits` rows (ADR-0212 D3; 511).
+const DEFAULT_DATA_CREDITS: u32 = {
+    let half = DEFAULT_RING_CAPACITY / 2;
+    assert!(half <= u32::MAX as usize, "the default ring's half fits a credit count");
+    half as u32 - PROGRESS_CREDITS_PER_RING
+};
+
 impl MeshConfig {
-    /// The ring relation that makes [`CellFabric::reply`] infallible: each
-    /// directed ring holds at least `2 × data_credits` slots, so the peer's
-    /// replies to every outstanding op fit beside this side's data frames.
-    /// Written as a floor division, equal to `ring_capacity ≥ 2 ×
-    /// data_credits` for every integer pair and with no product to
-    /// overflow. [`Mesh::new`] asserts it; a checker of a mesh reads this
-    /// function and keeps no copy, so a change to the relation is one edit
-    /// here (ADR-0192 D5).
+    /// The ring relation that makes [`CellFabric::reply`] infallible: at
+    /// least [`PROGRESS_CREDITS_PER_RING`] progress credits, and each
+    /// directed ring holds at least `2 × (data_credits + progress_credits)`
+    /// slots, so the peer's replies to every outstanding op and progress
+    /// request fit beside this side's own frames. Written as a floor
+    /// division over a sum widened to `u64`, equal to the doubled rule for
+    /// every integer triple, with no product and no sum to overflow
+    /// (`u32::MAX` credits included). [`Mesh::new`] asserts it; a checker of
+    /// a mesh reads this function and keeps no copy, so a change to the
+    /// relation is one edit here (ADR-0192 D5, ADR-0212 D3).
     #[must_use]
     pub const fn has_reply_headroom(self) -> bool {
-        self.ring_capacity / 2 >= self.data_credits as usize
+        if self.progress_credits < PROGRESS_CREDITS_PER_RING {
+            return false;
+        }
+        let owed = self.data_credits as u64 + self.progress_credits as u64;
+        (self.ring_capacity / 2) as u64 >= owed
     }
 }
 
 impl Default for MeshConfig {
     fn default() -> MeshConfig {
-        MeshConfig { ring_capacity: 1024, data_credits: 512 }
+        MeshConfig {
+            ring_capacity: DEFAULT_RING_CAPACITY,
+            data_credits: DEFAULT_DATA_CREDITS,
+            progress_credits: PROGRESS_CREDITS_PER_RING,
+        }
     }
 }
 
@@ -109,6 +133,12 @@ pub enum SendError {
     /// drain. Never queue unboundedly around this.
     NoCredit { needed: u32, available: u32 },
 }
+
+/// Every progress credit toward a stream's producer is out (ADR-0212 D3):
+/// the step's intent stays in its stream's entry until a `StreamResult`
+/// returns one. Its own type, so a data send cannot be refused for it.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct NoProgressCredit;
 
 impl core::fmt::Display for SendError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -156,6 +186,14 @@ const PACK_SEAL_FRAMES: u32 = 64;
 /// Slots consumed per `consume_batch` call inside `drain` — small, so the
 /// frame budget is re-checked between chunks.
 const DRAIN_SLOT_CHUNK: usize = 8;
+/// Frames one [`CellFabric::drain`] can return past its budget (504). The
+/// budget is read between chunks; a chunk begun `r` frames under it takes
+/// at most `min(r, DRAIN_SLOT_CHUNK)` slots of at most [`PACK_SEAL_FRAMES`]
+/// frames each, so it passes the budget by at most `min(r, 8) × 64 − r`,
+/// largest at `r = 8`: eight slots of 64, 8 × 63. A room kept one entry a
+/// drained frame holds the budget plus this, or it grows under legal load.
+pub const DRAIN_FRAMES_PAST_BUDGET_MAX: usize = DRAIN_SLOT_CHUNK * (PACK_SEAL_FRAMES as usize - 1);
+const _: () = assert!(DRAIN_SLOT_CHUNK > 0 && PACK_SEAL_FRAMES > 0, "a chunk drains a frame");
 
 /// Per-destination outbound state.
 struct Outbound {
@@ -165,6 +203,8 @@ struct Outbound {
     staged: Vec<FabricMsg>,
     /// Remaining data credits toward this destination.
     credits: u32,
+    /// Remaining progress credits toward this destination (ADR-0212 D3).
+    progress: u32,
     /// Open pack: concatenated encoded frames (each self-delimiting via the
     /// codec header) that will seal into ONE ring slot. This is the M0-R1
     /// frame-packing remediation: per-op slots and per-op spill allocations
@@ -175,6 +215,24 @@ struct Outbound {
 }
 
 impl Outbound {
+    /// The credit a drained answer returns to this side's budget toward its
+    /// sender: a `Reply` its data credit, a `StreamResult` its progress
+    /// credit, exactly one each (ADR-0212 D4); every other op none.
+    fn return_credit(&mut self, op: &Op<'_>) {
+        match op {
+            Op::Reply { .. } => self.credits += 1,
+            Op::StreamResult { .. } => self.progress += 1,
+            Op::Read { .. }
+            | Op::Write { .. }
+            | Op::Apply { .. }
+            | Op::ApplyNs { .. }
+            | Op::Batch { .. }
+            | Op::AdoptConn { .. }
+            | Op::StreamStep { .. }
+            | Op::IdxLeg { .. } => {}
+        }
+    }
+
     /// Seals the open pack into one staged ring slot. Returns whether the
     /// sealed slot heap-spilled (one allocation for the whole pack).
     fn seal(&mut self) -> bool {
@@ -276,9 +334,10 @@ impl Mesh {
         assert!(config.data_credits > 0, "data_credits must be non-zero");
         assert!(
             config.has_reply_headroom(),
-            "ring_capacity {} < 2 × data_credits {} — replies must always have headroom",
+            "ring {} < 2 × (data {} + progress {} credits) — replies must always have headroom",
             config.ring_capacity,
             config.data_credits,
+            config.progress_credits,
         );
         let n = usize::from(cells);
         let mut fabrics: Vec<CellFabric> = (0..cells)
@@ -307,6 +366,7 @@ impl Mesh {
                     doorbell: Arc::clone(&doorbell),
                     staged: Vec::new(),
                     credits: config.data_credits,
+                    progress: config.progress_credits,
                     pack: Vec::with_capacity(PACK_SEAL_BYTES),
                     pack_frames: 0,
                 });
@@ -355,7 +415,7 @@ impl CellFabric {
     fn credit_cost(op: &Op<'_>) -> u32 {
         match op {
             Op::Batch { ops } => ops.len() as u32,
-            Op::Reply { .. } => 0,
+            Op::Reply { .. } | Op::StreamStep { .. } | Op::StreamResult { .. } => 0,
             Op::Read { .. }
             | Op::Write { .. }
             | Op::Apply { .. }
@@ -379,12 +439,18 @@ impl CellFabric {
     /// op. Nothing is staged; the caller backpressures and retries later.
     ///
     /// # Panics
-    /// Panics on `Op::Reply` (use [`Self::reply`] — replies are credit-free)
-    /// and on `to == self.cell()` (local ops never ride the fabric).
+    /// Panics on `Op::Reply` (use [`Self::reply`] — replies are credit-free),
+    /// on `Op::StreamStep` and `Op::StreamResult` (the progress lane's,
+    /// [`Self::stream_step`] and [`Self::stream_result`]) and on `to ==
+    /// self.cell()` (local ops never ride the fabric).
     pub fn send(&mut self, to: CellId, op: &Op<'_>) -> Result<(), SendError> {
         assert!(
             !matches!(op, Op::Reply { .. }),
             "Op::Reply goes through CellFabric::reply (reserved headroom)"
+        );
+        assert!(
+            !matches!(op, Op::StreamStep { .. } | Op::StreamResult { .. }),
+            "a progress op goes through the progress lane, never a data credit"
         );
         let cost = Self::credit_cost(op);
         let sealed_spill = {
@@ -401,6 +467,68 @@ impl CellFabric {
             self.stats.spilled_frames += 1;
         }
         Ok(())
+    }
+
+    /// Stages a stream's Next or Cancel toward its producer `to`, spending
+    /// one progress credit, never a data credit (ADR-0212 D3, D4); its
+    /// `StreamResult` returns the credit when this side drains it.
+    ///
+    /// # Errors
+    /// [`NoProgressCredit`] when every progress credit toward
+    /// `to` is out; nothing is staged, and the intent waits in its stream's
+    /// entry for the fair cursor's next turn.
+    pub fn stream_step(
+        &mut self,
+        to: CellId,
+        progress: ProgressToken,
+        stream: StreamId,
+        sequence: u64,
+        action: StreamAction,
+    ) -> Result<(), NoProgressCredit> {
+        let sealed_spill = {
+            let outbound = self.outbound_mut(to);
+            if outbound.progress == 0 {
+                return Err(NoProgressCredit);
+            }
+            outbound.progress -= 1;
+            let op = Op::StreamStep { progress, stream, sequence, action };
+            encode(&op, &mut outbound.pack);
+            outbound.pack_frames += 1;
+            outbound.seal_if_full()
+        };
+        if sealed_spill {
+            self.stats.spilled_frames += 1;
+        }
+        Ok(())
+    }
+
+    /// Stages a producer's answer to a step toward its consumer `to`.
+    /// Infallible, as [`Self::reply`] is: it rides the ring headroom the
+    /// relation reserves for the peer's progress requests, never a credit.
+    pub fn stream_result(
+        &mut self,
+        to: CellId,
+        progress: ProgressToken,
+        stream: StreamId,
+        sequence: u64,
+        result: StreamResult<'_>,
+    ) {
+        let sealed_spill = {
+            let outbound = self.outbound_mut(to);
+            let op = Op::StreamResult { progress, stream, sequence, result };
+            encode(&op, &mut outbound.pack);
+            outbound.pack_frames += 1;
+            outbound.seal_if_full()
+        };
+        if sealed_spill {
+            self.stats.spilled_frames += 1;
+        }
+    }
+
+    /// Progress credits free toward `to` (ADR-0212 D3).
+    #[must_use]
+    pub fn progress_available(&self, to: CellId) -> u32 {
+        self.outbound(to).progress
     }
 
     /// Stages a reply toward `to`. Infallible by design: replies consume the
@@ -513,7 +641,7 @@ impl CellFabric {
             inbound.skip_streak = 0;
             // Split borrows: credits live in `out[source]`, frames in
             // `inn[source]` — disjoint fields.
-            let mut credits = self.out[source].as_mut().map(|o| &mut o.credits);
+            let mut outbound = self.out[source].as_mut();
             let stats = &mut self.stats;
             while drained_total < max {
                 let chunk = DRAIN_SLOT_CHUNK.min(max - drained_total);
@@ -523,10 +651,8 @@ impl CellFabric {
                     while !bytes.is_empty() {
                         match crate::codec::decode_prefix(bytes) {
                             Ok((op, used)) => {
-                                if matches!(op, Op::Reply { .. })
-                                    && let Some(credits) = credits.as_deref_mut()
-                                {
-                                    *credits += 1;
+                                if let Some(outbound) = outbound.as_deref_mut() {
+                                    outbound.return_credit(&op);
                                 }
                                 f(CellId(source as u16), op);
                                 frames += 1;
@@ -546,6 +672,12 @@ impl CellFabric {
                 }
             }
         }
+        // A caller may drain without a budget (`usize::MAX`): the bound
+        // saturates there.
+        debug_assert!(
+            drained_total <= max.saturating_add(DRAIN_FRAMES_PAST_BUDGET_MAX),
+            "a drain returns at most one chunk past its budget"
+        );
         if drained_total >= max && visited < peers {
             // Budget-exhausted before every peer was reached: resume one
             // past the last visited peer next call, and score the skipped
@@ -633,7 +765,14 @@ mod token_tests {
     /// running into `FabricToken::new`'s assert, or into a gate's keys.
     #[test]
     fn next_token_wraps_below_the_gate_tag() {
-        let mut cells = Mesh::new(2, MeshConfig { ring_capacity: 64, data_credits: 8 });
+        let mut cells = Mesh::new(
+            2,
+            MeshConfig {
+                ring_capacity: 64,
+                data_credits: 8,
+                progress_credits: PROGRESS_CREDITS_PER_RING,
+            },
+        );
         let a = &mut cells[0];
         a.next_seq = HANDOFF_SEQ_MAX - 1;
         let t1 = a.next_token();
@@ -646,19 +785,44 @@ mod token_tests {
         assert_ne!(t2, t3);
     }
 
-    /// The relation's one statement is the doubled-credit rule it replaced,
-    /// at every pair around the boundary: the floor division neither admits
-    /// an odd ring one slot short nor refuses the exact double.
+    /// The relation's one statement is the doubled rule over both credit
+    /// kinds, at every triple around the boundary: the floor division
+    /// neither admits an odd ring one slot short nor refuses the exact
+    /// double, and a mesh with no progress credit fails whatever its ring.
     #[test]
-    fn reply_headroom_is_twice_the_credits() {
+    fn reply_headroom_is_twice_both_credits() {
         for ring_capacity in 0..=520usize {
             for data_credits in 0..=300u32 {
-                let config = MeshConfig { ring_capacity, data_credits };
-                let doubled = ring_capacity >= 2 * data_credits as usize;
-                assert_eq!(config.has_reply_headroom(), doubled, "{config:?}");
+                for progress_credits in 0..=3u32 {
+                    let config = MeshConfig { ring_capacity, data_credits, progress_credits };
+                    let owed = data_credits as usize + progress_credits as usize;
+                    let doubled = progress_credits >= 1 && ring_capacity >= 2 * owed;
+                    assert_eq!(config.has_reply_headroom(), doubled, "{config:?}");
+                }
             }
         }
-        let widest = MeshConfig { ring_capacity: usize::MAX, data_credits: u32::MAX };
-        assert!(widest.has_reply_headroom(), "no product to overflow");
+        let widest = MeshConfig {
+            ring_capacity: usize::MAX,
+            data_credits: u32::MAX,
+            progress_credits: u32::MAX,
+        };
+        assert!(widest.has_reply_headroom(), "no sum or product to overflow");
+    }
+
+    /// ADR-0150 A1's three checks (K23): the default's credits are derived,
+    /// and a literal 512 at its 1,024 slots fails the relation; the
+    /// boundary at 16 slots holds with 7 data credits and fails with 8.
+    #[test]
+    fn the_default_is_derived_and_the_boundary_moves_with_the_progress_term() {
+        let default = MeshConfig::default();
+        assert_eq!(default.ring_capacity, DEFAULT_RING_CAPACITY);
+        assert_eq!(default.progress_credits, PROGRESS_CREDITS_PER_RING);
+        assert_eq!(default.data_credits, 511, "OD-9's 511, from the two rows");
+        assert!(default.has_reply_headroom());
+        let literal = MeshConfig { data_credits: 512, ..default };
+        assert!(!literal.has_reply_headroom(), "512 credits leave no progress headroom");
+        let boundary = MeshConfig { ring_capacity: 16, data_credits: 7, progress_credits: 1 };
+        assert!(boundary.has_reply_headroom(), "16 = 2 × (7 + 1), exactly");
+        assert!(!MeshConfig { data_credits: 8, ..boundary }.has_reply_headroom());
     }
 }

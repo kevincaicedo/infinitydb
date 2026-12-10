@@ -348,7 +348,7 @@ impl Rig {
             }
             for (owner, plane) in self.planes.iter().enumerate() {
                 let mut requests = Vec::new();
-                plane.shared.fabric.borrow_mut().drain(16, |from, op| {
+                plane.shared.fabric.borrow_mut().drain(16, |from, op, _| {
                     if let Op::Apply { token, args, .. } = op {
                         requests.push((
                             from,
@@ -654,10 +654,13 @@ fn arena_exhaustion_preserves_source_and_existing_destination() {
     for owner in [0, 1] {
         for existing in [false, true] {
             let rig = Rig::new(owner);
-            rig.planes[1 - owner].shared.store.replace(Keyspace::new(StoreConfig {
-                arena: inf_alloc::ArenaConfig { chunk_size: 65536, max_resident: Some(65536) },
-                ..StoreConfig::default()
-            }));
+            rig.planes[1 - owner].shared.store.replace(Keyspace::new(
+                StoreConfig {
+                    arena: inf_alloc::ArenaConfig { chunk_size: 65536, max_resident: Some(65536) },
+                    ..StoreConfig::default()
+                },
+                &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            ));
             let value = vec![b'v'; 65536];
             assert_eq!(rig.source(&[b"SET", &rig.source, &value]), b"+OK\r\n");
             if existing {

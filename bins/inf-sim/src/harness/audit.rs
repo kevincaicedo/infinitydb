@@ -451,7 +451,7 @@ pub(super) fn plant_canary(
         .find(|(_, (_, deadline))| canary != Canary::DropDeadline || deadline.is_some())
         .map(|((scope, key), _)| (*scope, key.clone()))?;
     let (scope, key) = &target;
-    let store = match scope {
+    let mut store = match scope {
         ExecScope::Db(db) => model.db_mut(usize::from(*db)),
         ExecScope::Ns(ns) => model.ns_store_mut(*ns).expect("folded entry's namespace exists"),
         ExecScope::Unavailable => unreachable!("no entries fold under an unavailable scope"),

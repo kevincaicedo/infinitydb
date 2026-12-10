@@ -19,7 +19,10 @@ const ANCHOR: WallAnchor = WallAnchor { internal_ms: 0, unix_ms: 0 };
 
 fn keyspace() -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.ns_create(NsSpec {
         id: NS,
         name: b"fuzz".to_vec(),
@@ -94,7 +97,7 @@ fuzz_target!(|data: &[u8]| {
         ANCHOR,
         &mut inf_store::NoSpill, u64::MAX);
     let (domain, applied_is_canonical) = {
-        let store = ks.ns_store_mut(NS).expect("materialized");
+        let mut store = ks.ns_store_mut(NS).expect("materialized");
         let domain = store.doc_domain();
         assert_eq!(store.doc_live_bytes(), domain.tape_bytes + domain.arena_bytes);
         assert!(domain.slack_bytes <= domain.arena_bytes);

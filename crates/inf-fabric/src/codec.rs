@@ -38,6 +38,9 @@ use core::fmt;
 use inf_foundation::time::Nanos;
 use inf_foundation::{KeySlot, varint};
 
+use core::num::NonZeroU64;
+
+use crate::limits::REPLY_CHUNK_BYTES_MAX;
 use crate::msg::FabricToken;
 
 /// Wire version emitted and accepted by this codec.
@@ -75,9 +78,14 @@ const OP_APPLY_NS: u8 = 6;
 /// An accepted socket handed to another cell of the same process
 /// (ADR-0128, lane L11 N19): the additive opcode reserved by ADR-0009 §4.
 const OP_ADOPT_CONN: u8 = 7;
+/// A stream's Next or Cancel on the progress lane (ADR-0212 D4).
+const OP_STREAM_STEP: u8 = 8;
+/// A producer's answer to a [`Op::StreamStep`] (ADR-0212 D4).
+const OP_STREAM_RESULT: u8 = 9;
+
 /// A leg of an index DDL program (ADR-0216 D3): the additive
 /// opcode reserved by ADR-0009 §4.
-const OP_IDX_LEG: u8 = 8;
+const OP_IDX_LEG: u8 = 10;
 
 const IDX_LEG_VALIDATE_CREATE: u8 = 1;
 const IDX_LEG_APPLY: u8 = 2;
@@ -97,7 +105,8 @@ const OUTCOME_INT: u8 = 2;
 const OUTCOME_NIL: u8 = 3;
 const OUTCOME_BOOL: u8 = 4;
 const OUTCOME_ERR: u8 = 5;
-// Tag 6 is reserved for ADR-0150's `StreamReady`.
+/// A reply over one chunk opened as a stream (ADR-0212 D4).
+const OUTCOME_STREAM_READY: u8 = 6;
 /// A leg's reply whose outcome is `Error` (ADR-0190 D3), encoded as
 /// [`OUTCOME_BYTES`] is: one `const` for the encoder and the decoder.
 const OUTCOME_ERROR_REPLY: u8 = 7;
@@ -216,6 +225,122 @@ pub enum Outcome<'a> {
     Bool(bool),
     /// Typed failure.
     Err(ErrCode),
+    /// The reply is a stream the owner holds (ADR-0212 D4); its bytes are
+    /// pulled by [`Op::StreamStep`]. The opening data credit returns with it.
+    StreamReady { stream: StreamId, length: StreamLength },
+}
+
+impl Outcome<'_> {
+    /// The reply bytes a success or error reply carries, and 0 for every
+    /// other outcome: a reply's size, read with no tag (ADR-0190 D3).
+    #[must_use]
+    pub fn reply_len(&self) -> usize {
+        match self {
+            Outcome::Bytes(bytes) | Outcome::ErrorReply(bytes) => bytes.len(),
+            Outcome::Ok
+            | Outcome::Int(_)
+            | Outcome::Nil
+            | Outcome::Bool(_)
+            | Outcome::Err(_)
+            | Outcome::StreamReady { .. } => 0,
+        }
+    }
+}
+
+/// A stream's identity (ADR-0212 D4): the opening request's token and the
+/// owner slot's generation, never zero, so a stale generation cannot name
+/// the slot's next occupant.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct StreamId {
+    pub request_token: FabricToken,
+    pub owner_generation: NonZeroU64,
+}
+
+/// A progress request's token (ADR-0212 D4): minted by the consumer's side
+/// of a directed pair, one a [`Op::StreamStep`], never reused; its
+/// [`Op::StreamResult`] carries it back.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct ProgressToken(pub u64);
+
+/// The stream's whole encoded length when its producer measured it before
+/// the first byte, as every `JSON.*` producer does (ADR-0212 D4).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum StreamLength {
+    Unmeasured,
+    Measured(u64),
+}
+
+/// What a [`Op::StreamStep`] asks of its producer.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum StreamAction {
+    /// The chunk at the step's sequence, into the consumer's free receiver.
+    Next,
+    /// End the stream; its holds return (ADR-0212 D5).
+    Cancel,
+}
+
+/// Why a read stream's producer ended it `Released` (ADR-0212 D4, A1.5).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ReleaseCause {
+    /// A cap or a flush took the source back.
+    Capacity,
+    /// The key set moved under a membership hold.
+    Changed,
+}
+
+/// One chunk of a stream: at most [`REPLY_CHUNK_BYTES_MAX`] bytes, and
+/// nonempty unless it is the last (ADR-0212 D4). [`Chunk::new`] is the one
+/// constructor, so the encoder cannot write a chunk the decoder refuses.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct Chunk<'a> {
+    last: bool,
+    bytes: &'a [u8],
+}
+
+impl<'a> Chunk<'a> {
+    /// The chunk, or the decode error its shape is.
+    ///
+    /// # Errors
+    /// [`CodecError::OversizedChunk`] past the chunk bound;
+    /// [`CodecError::EmptyChunk`] for an empty chunk that is not the last.
+    pub fn new(last: bool, bytes: &'a [u8]) -> Result<Chunk<'a>, CodecError> {
+        if bytes.len() > REPLY_CHUNK_BYTES_MAX {
+            return Err(CodecError::OversizedChunk(bytes.len() as u64));
+        }
+        if bytes.is_empty() && !last {
+            return Err(CodecError::EmptyChunk);
+        }
+        Ok(Chunk { last, bytes })
+    }
+
+    /// Whether the stream ends with this chunk.
+    #[must_use]
+    pub fn last(&self) -> bool {
+        self.last
+    }
+
+    /// The chunk's bytes, borrowed from the frame on decode.
+    #[must_use]
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// The bytes' length as the wire's `u32`; [`Chunk::new`] bounded it.
+    fn wire_len(&self) -> u32 {
+        u32::try_from(self.bytes.len()).unwrap_or(u32::MAX)
+    }
+}
+
+/// A producer's answer to one step (ADR-0212 D4).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum StreamResult<'a> {
+    Chunk(Chunk<'a>),
+    /// The Cancel's terminal acknowledgement: the source is cleaned up.
+    Cancelled,
+    /// No live or retiring owner matches the step's stream.
+    Stale,
+    /// A read stream whose source was taken back, with its cause.
+    Released(ReleaseCause),
 }
 
 /// Argument slices for [`Op::Apply`] / [`Op::ApplyNs`] — at most
@@ -340,6 +465,17 @@ pub enum Op<'a> {
     /// credit purposes; never nested in a `Batch` (a control op, one
     /// canonical shape).
     AdoptConn { token: FabricToken, fd: u32 },
+    /// A stream's Next or Cancel (ADR-0212 D4): spends a progress credit,
+    /// never a data credit; never nested in a `Batch`.
+    StreamStep { progress: ProgressToken, stream: StreamId, sequence: u64, action: StreamAction },
+    /// The producer's answer to a step: returns exactly its progress
+    /// credit; never nested in a `Batch`.
+    StreamResult {
+        progress: ProgressToken,
+        stream: StreamId,
+        sequence: u64,
+        result: StreamResult<'a>,
+    },
     /// A leg of an index DDL program to one peer (ADR-0216 D3):
     /// answered by `Reply` (`Ok`, or the peer's refusal or rows as bytes).
     /// A data op for credit purposes; never nested in a `Batch`.
@@ -389,6 +525,8 @@ impl Op<'_> {
             | Op::Batch { .. }
             | Op::Reply { .. }
             | Op::AdoptConn { .. }
+            | Op::StreamStep { .. }
+            | Op::StreamResult { .. }
             | Op::IdxLeg { .. } => 0,
         }
     }
@@ -402,6 +540,8 @@ impl Op<'_> {
             Op::Batch { .. } => OP_BATCH,
             Op::Reply { .. } => OP_REPLY,
             Op::AdoptConn { .. } => OP_ADOPT_CONN,
+            Op::StreamStep { .. } => OP_STREAM_STEP,
+            Op::StreamResult { .. } => OP_STREAM_RESULT,
             Op::IdxLeg { .. } => OP_IDX_LEG,
         }
     }
@@ -444,6 +584,16 @@ pub enum CodecError {
     ReplyInBatch,
     /// `AdoptConn` nested inside `Batch` (ADR-0128: one canonical shape).
     AdoptConnInBatch,
+    /// A `StreamStep` or `StreamResult` nested inside `Batch` (ADR-0212 D4).
+    ProgressInBatch,
+    /// A stream's owner generation of zero (ADR-0212 D4).
+    ZeroGeneration,
+    /// `StreamReady` unmeasured with a nonzero length (ADR-0212 D4).
+    UnmeasuredLength(u64),
+    /// A chunk longer than `REPLY_CHUNK_BYTES_MAX`.
+    OversizedChunk(u64),
+    /// An empty chunk that is not the stream's last.
+    EmptyChunk,
     /// `IdxLeg` nested inside `Batch` (one canonical shape).
     IdxLegInBatch,
 }
@@ -469,6 +619,13 @@ impl fmt::Display for CodecError {
             CodecError::NestedBatch => write!(f, "batch nested inside batch"),
             CodecError::ReplyInBatch => write!(f, "reply nested inside batch"),
             CodecError::AdoptConnInBatch => write!(f, "adopt-conn nested inside batch"),
+            CodecError::ProgressInBatch => write!(f, "stream step or result nested inside batch"),
+            CodecError::ZeroGeneration => write!(f, "stream owner generation zero"),
+            CodecError::UnmeasuredLength(n) => write!(f, "unmeasured stream with length {n}"),
+            CodecError::OversizedChunk(n) => {
+                write!(f, "stream chunk {n} bytes > {REPLY_CHUNK_BYTES_MAX}")
+            }
+            CodecError::EmptyChunk => write!(f, "empty stream chunk before the last"),
             CodecError::IdxLegInBatch => write!(f, "index leg nested inside batch"),
         }
     }
@@ -494,6 +651,9 @@ pub fn encode(op: &Op<'_>, out: &mut Vec<u8>) {
                 Op::Batch { .. } => panic!("Batch must not nest Batch (codec v0)"),
                 Op::Reply { .. } => panic!("Batch must not nest Reply (codec v0)"),
                 Op::AdoptConn { .. } => panic!("Batch must not nest AdoptConn (ADR-0128)"),
+                Op::StreamStep { .. } | Op::StreamResult { .. } => {
+                    panic!("Batch must not nest a progress op (ADR-0212 D4)")
+                }
                 Op::IdxLeg { .. } => panic!("Batch must not nest IdxLeg"),
                 Op::Read { .. } | Op::Write { .. } | Op::Apply { .. } | Op::ApplyNs { .. } => {}
             }
@@ -542,6 +702,14 @@ fn leaf_payload_len(op: &Op<'_>) -> usize {
         Op::Batch { .. } => 0,
         Op::Reply { outcome, .. } => 8usize.saturating_add(outcome_len(outcome)),
         Op::AdoptConn { .. } => 8 + 4,
+        Op::StreamStep { .. } => STREAM_FIXED + 1,
+        Op::StreamResult { result, .. } => match result {
+            StreamResult::Chunk(chunk) => {
+                crate::limits::STREAM_RESULT_HEADER_BYTES.saturating_add(chunk.bytes.len())
+            }
+            StreamResult::Cancelled | StreamResult::Stale => STREAM_FIXED + 1,
+            StreamResult::Released(_) => STREAM_FIXED + 1 + 1,
+        },
         Op::IdxLeg { leg, .. } => (8usize + 1).saturating_add(idx_leg_len(leg)),
     }
 }
@@ -556,6 +724,10 @@ fn idx_leg_len(leg: &IdxLeg<'_>) -> usize {
         IdxLeg::Release | IdxLeg::List => 0,
     }
 }
+
+/// A progress op's fixed fields: the progress token, the stream (request
+/// token and generation) and the sequence, each a little-endian `u64`.
+const STREAM_FIXED: usize = 8 + 8 + 8 + 8;
 
 fn args_len(args: &ApplyArgs<'_>) -> usize {
     let mut len = varint_len(args.len() as u64);
@@ -578,6 +750,7 @@ fn outcome_len(outcome: &Outcome<'_>) -> usize {
         Outcome::Int(_) => 1 + 8,
         Outcome::Bool(_) => 1 + 1,
         Outcome::Err(_) => 1 + 2,
+        Outcome::StreamReady { .. } => 1 + 8 + 8 + 1 + 8,
     }
 }
 
@@ -665,6 +838,17 @@ fn encode_leaf_payload(op: &Op<'_>, out: &mut Vec<u8>) {
             out.extend_from_slice(&token.0.to_le_bytes());
             out.extend_from_slice(&fd.to_le_bytes());
         }
+        Op::StreamStep { progress, stream, sequence, action } => {
+            encode_stream_fixed(*progress, *stream, *sequence, out);
+            out.push(match action {
+                StreamAction::Next => STEP_NEXT,
+                StreamAction::Cancel => STEP_CANCEL,
+            });
+        }
+        Op::StreamResult { progress, stream, sequence, result } => {
+            encode_stream_fixed(*progress, *stream, *sequence, out);
+            encode_stream_result(result, out);
+        }
         Op::IdxLeg { token, leg } => {
             out.extend_from_slice(&token.0.to_le_bytes());
             encode_idx_leg(leg, out);
@@ -705,6 +889,51 @@ fn encode_idx_leg(leg: &IdxLeg<'_>, out: &mut Vec<u8>) {
     }
 }
 
+fn encode_stream_result(result: &StreamResult<'_>, out: &mut Vec<u8>) {
+    match result {
+        StreamResult::Chunk(chunk) => {
+            out.push(RESULT_CHUNK);
+            out.push(u8::from(chunk.last));
+            out.extend_from_slice(&chunk.wire_len().to_le_bytes());
+            out.extend_from_slice(chunk.bytes);
+        }
+        StreamResult::Cancelled => out.push(RESULT_CANCELLED),
+        StreamResult::Stale => out.push(RESULT_STALE),
+        StreamResult::Released(cause) => {
+            out.push(RESULT_RELEASED);
+            out.push(match cause {
+                ReleaseCause::Capacity => CAUSE_CAPACITY,
+                ReleaseCause::Changed => CAUSE_CHANGED,
+            });
+        }
+    }
+}
+
+const STEP_NEXT: u8 = 0;
+const STEP_CANCEL: u8 = 1;
+const RESULT_CHUNK: u8 = 0;
+const RESULT_CANCELLED: u8 = 1;
+const RESULT_STALE: u8 = 2;
+const RESULT_RELEASED: u8 = 3;
+const CAUSE_CAPACITY: u8 = 0;
+const CAUSE_CHANGED: u8 = 1;
+
+fn encode_stream_id(stream: StreamId, out: &mut Vec<u8>) {
+    out.extend_from_slice(&stream.request_token.0.to_le_bytes());
+    out.extend_from_slice(&stream.owner_generation.get().to_le_bytes());
+}
+
+fn encode_stream_fixed(
+    progress: ProgressToken,
+    stream: StreamId,
+    sequence: u64,
+    out: &mut Vec<u8>,
+) {
+    out.extend_from_slice(&progress.0.to_le_bytes());
+    encode_stream_id(stream, out);
+    out.extend_from_slice(&sequence.to_le_bytes());
+}
+
 fn encode_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     varint::encode_u64(bytes.len() as u64, out);
     out.extend_from_slice(bytes);
@@ -733,6 +962,16 @@ fn encode_outcome(outcome: &Outcome<'_>, out: &mut Vec<u8>) {
         Outcome::Err(code) => {
             out.push(OUTCOME_ERR);
             out.extend_from_slice(&code.to_u16().to_le_bytes());
+        }
+        Outcome::StreamReady { stream, length } => {
+            out.push(OUTCOME_STREAM_READY);
+            encode_stream_id(*stream, out);
+            let (measured, length) = match length {
+                StreamLength::Unmeasured => (0u8, 0u64),
+                StreamLength::Measured(length) => (1, *length),
+            };
+            out.push(measured);
+            out.extend_from_slice(&length.to_le_bytes());
         }
     }
 }
@@ -797,6 +1036,9 @@ fn decode_frame(buf: &[u8]) -> Result<(Op<'_>, usize), CodecError> {
         }
         if matches!(nested_op, Op::AdoptConn { .. }) {
             return Err(CodecError::AdoptConnInBatch);
+        }
+        if matches!(nested_op, Op::StreamStep { .. } | Op::StreamResult { .. }) {
+            return Err(CodecError::ProgressInBatch);
         }
         if matches!(nested_op, Op::IdxLeg { .. }) {
             return Err(CodecError::IdxLegInBatch);
@@ -897,6 +1139,12 @@ fn decode_leaf(header: FrameHeader<'_>) -> Result<Op<'_>, CodecError> {
             let token = reader.token()?;
             let fd = reader.u32_le()?;
             Op::AdoptConn { token, fd }
+        }
+        OP_STREAM_STEP => reader.stream_step()?,
+        OP_STREAM_RESULT => {
+            let (progress, stream, sequence) = reader.stream_fixed()?;
+            let result = reader.stream_result()?;
+            Op::StreamResult { progress, stream, sequence, result }
         }
         OP_IDX_LEG => {
             let token = reader.token()?;
@@ -1043,6 +1291,67 @@ impl<'a> Reader<'a> {
                 tag => Err(CodecError::InvalidTag(tag)),
             },
             OUTCOME_ERR => Ok(Outcome::Err(ErrCode::from_u16(self.u16_le()?))),
+            OUTCOME_STREAM_READY => {
+                let stream = self.stream_id()?;
+                let measured = self.u8()?;
+                let length = self.u64_le()?;
+                let length = match (measured, length) {
+                    (0, 0) => StreamLength::Unmeasured,
+                    (0, length) => return Err(CodecError::UnmeasuredLength(length)),
+                    (1, length) => StreamLength::Measured(length),
+                    (tag, _) => return Err(CodecError::InvalidTag(tag)),
+                };
+                Ok(Outcome::StreamReady { stream, length })
+            }
+            tag => Err(CodecError::InvalidTag(tag)),
+        }
+    }
+
+    fn stream_id(&mut self) -> Result<StreamId, CodecError> {
+        let request_token = self.token()?;
+        let generation = NonZeroU64::new(self.u64_le()?).ok_or(CodecError::ZeroGeneration)?;
+        Ok(StreamId { request_token, owner_generation: generation })
+    }
+
+    fn stream_fixed(&mut self) -> Result<(ProgressToken, StreamId, u64), CodecError> {
+        let progress = ProgressToken(self.u64_le()?);
+        let stream = self.stream_id()?;
+        let sequence = self.u64_le()?;
+        Ok((progress, stream, sequence))
+    }
+
+    fn stream_step(&mut self) -> Result<Op<'a>, CodecError> {
+        let (progress, stream, sequence) = self.stream_fixed()?;
+        let action = match self.u8()? {
+            STEP_NEXT => StreamAction::Next,
+            STEP_CANCEL => StreamAction::Cancel,
+            tag => return Err(CodecError::InvalidTag(tag)),
+        };
+        Ok(Op::StreamStep { progress, stream, sequence, action })
+    }
+
+    fn stream_result(&mut self) -> Result<StreamResult<'a>, CodecError> {
+        match self.u8()? {
+            RESULT_CHUNK => {
+                let last = match self.u8()? {
+                    0 => false,
+                    1 => true,
+                    tag => return Err(CodecError::InvalidTag(tag)),
+                };
+                let length = self.u32_le()?;
+                if u64::from(length) > REPLY_CHUNK_BYTES_MAX as u64 {
+                    return Err(CodecError::OversizedChunk(u64::from(length)));
+                }
+                let length = usize::try_from(length).map_err(|_| CodecError::Truncated)?;
+                Ok(StreamResult::Chunk(Chunk::new(last, self.take(length)?)?))
+            }
+            RESULT_CANCELLED => Ok(StreamResult::Cancelled),
+            RESULT_STALE => Ok(StreamResult::Stale),
+            RESULT_RELEASED => match self.u8()? {
+                CAUSE_CAPACITY => Ok(StreamResult::Released(ReleaseCause::Capacity)),
+                CAUSE_CHANGED => Ok(StreamResult::Released(ReleaseCause::Changed)),
+                tag => Err(CodecError::InvalidTag(tag)),
+            },
             tag => Err(CodecError::InvalidTag(tag)),
         }
     }
@@ -1252,8 +1561,10 @@ mod tests {
         let mut bad_op = good.clone();
         bad_op[1] = 0;
         assert_eq!(decode(&bad_op), Err(CodecError::UnknownOp(0)));
-        bad_op[1] = 9; // 6 OP_APPLY_NS (M2-S08), 7 OP_ADOPT_CONN (ADR-0128), 8 OP_IDX_LEG
-        assert_eq!(decode(&bad_op), Err(CodecError::UnknownOp(9)));
+        // 6 is OP_APPLY_NS (M2-S08), 7 OP_ADOPT_CONN (ADR-0128), 8 and 9 the
+        // progress lane's (ADR-0212 D4), 10 OP_IDX_LEG (ADR-0216 D3).
+        bad_op[1] = 11;
+        assert_eq!(decode(&bad_op), Err(CodecError::UnknownOp(11)));
 
         // Bit 0 is the Apply-only program mark (ADR-0115); on a Read it is
         // not applicable, and every higher bit stays reserved.
@@ -1859,5 +2170,196 @@ mod tests {
         fn decode_is_total(bytes in prop::collection::vec(any::<u8>(), 0..256)) {
             let _ = decode(&bytes);
         }
+    }
+}
+
+/// The progress lane's three payloads (ADR-0212 D4): round trips, the
+/// header's width, the chunk's bounds and every decode error the decision
+/// names, at its boundary.
+#[cfg(all(test, not(loom)))]
+mod stream_tests {
+    use inf_foundation::CellId;
+
+    use super::*;
+    use crate::limits::STREAM_RESULT_HEADER_BYTES;
+
+    fn stream() -> StreamId {
+        let owner_generation = NonZeroU64::new(3).expect("nonzero");
+        StreamId { request_token: FabricToken::new(CellId(2), 9), owner_generation }
+    }
+
+    fn round_trip(op: &Op<'_>) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode(op, &mut out);
+        assert_eq!(decode(&out).as_ref(), Ok(op));
+        assert_eq!(encoded_len(op), out.len(), "the measure is the encoder's length");
+        out
+    }
+
+    fn result(result: StreamResult<'_>) -> Op<'_> {
+        Op::StreamResult { progress: ProgressToken(11), stream: stream(), sequence: 1, result }
+    }
+
+    fn frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![CODEC_VERSION, opcode, 0, 0];
+        out.extend_from_slice(&u32::try_from(payload.len()).expect("small").to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn refusal(opcode: u8, payload: &[u8]) -> Option<CodecError> {
+        decode(&frame(opcode, payload)).err()
+    }
+
+    #[test]
+    fn every_payload_round_trips() {
+        for length in
+            [StreamLength::Unmeasured, StreamLength::Measured(0), StreamLength::Measured(u64::MAX)]
+        {
+            let outcome = Outcome::StreamReady { stream: stream(), length };
+            round_trip(&Op::Reply { token: FabricToken::new(CellId(1), 4), outcome });
+        }
+        for action in [StreamAction::Next, StreamAction::Cancel] {
+            let progress = ProgressToken(u64::MAX);
+            round_trip(&Op::StreamStep { progress, stream: stream(), sequence: 0, action });
+        }
+        let max = vec![7u8; REPLY_CHUNK_BYTES_MAX];
+        let chunks = [(false, &b"x"[..]), (true, &b""[..]), (true, &max[..]), (false, &max[..])];
+        for (last, bytes) in chunks {
+            round_trip(&result(StreamResult::Chunk(Chunk::new(last, bytes).expect("in bounds"))));
+        }
+        round_trip(&result(StreamResult::Cancelled));
+        round_trip(&result(StreamResult::Stale));
+        round_trip(&result(StreamResult::Released(ReleaseCause::Capacity)));
+        round_trip(&result(StreamResult::Released(ReleaseCause::Changed)));
+    }
+
+    /// The header before a chunk's bytes is the 38 bytes the limit states,
+    /// and a maximum chunk's frame is that plus the chunk.
+    #[test]
+    fn a_chunk_frame_is_its_header_and_its_bytes() {
+        let empty = round_trip(&result(StreamResult::Chunk(Chunk::new(true, b"").unwrap())));
+        assert_eq!(empty.len() - HEADER_LEN, STREAM_RESULT_HEADER_BYTES);
+        let max = vec![0u8; REPLY_CHUNK_BYTES_MAX];
+        let full = round_trip(&result(StreamResult::Chunk(Chunk::new(true, &max).unwrap())));
+        assert_eq!(full.len() - HEADER_LEN, STREAM_RESULT_HEADER_BYTES + REPLY_CHUNK_BYTES_MAX);
+    }
+
+    /// 0, 1, limit − 1, limit and limit + 1 bytes; empty only as the last.
+    #[test]
+    fn the_chunk_bounds_are_its_constructor() {
+        let bytes = vec![1u8; REPLY_CHUNK_BYTES_MAX + 1];
+        assert_eq!(Chunk::new(false, &bytes[..0]), Err(CodecError::EmptyChunk));
+        assert!(Chunk::new(true, &bytes[..0]).is_ok());
+        for len in [1, REPLY_CHUNK_BYTES_MAX - 1, REPLY_CHUNK_BYTES_MAX] {
+            assert!(Chunk::new(false, &bytes[..len]).is_ok(), "{len}");
+        }
+        let over = REPLY_CHUNK_BYTES_MAX as u64 + 1;
+        assert_eq!(Chunk::new(true, &bytes), Err(CodecError::OversizedChunk(over)));
+    }
+
+    /// Each refusal D4 names, written by hand at the byte that carries it.
+    #[test]
+    fn every_named_decode_error() {
+        let step = round_trip(&Op::StreamStep {
+            progress: ProgressToken(1),
+            stream: stream(),
+            sequence: 2,
+            action: StreamAction::Next,
+        });
+        let payload = &step[HEADER_LEN..];
+        let patched = |at: usize, value: &[u8]| {
+            let mut bytes = payload.to_vec();
+            bytes[at..at + value.len()].copy_from_slice(value);
+            refusal(OP_STREAM_STEP, &bytes)
+        };
+        assert_eq!(patched(16, &0u64.to_le_bytes()), Some(CodecError::ZeroGeneration));
+        assert_eq!(patched(32, &[2]), Some(CodecError::InvalidTag(2)));
+        let mut trailing = payload.to_vec();
+        trailing.push(0);
+        assert_eq!(refusal(OP_STREAM_STEP, &trailing), Some(CodecError::TrailingBytes));
+        assert_eq!(refusal(OP_STREAM_STEP, &payload[..32]), Some(CodecError::Truncated));
+        let mut flagged = step.clone();
+        flagged[2] = 1;
+        assert_eq!(decode(&flagged).err(), Some(CodecError::FlagNotApplicable(OP_STREAM_STEP)));
+
+        let ready = round_trip(&Op::Reply {
+            token: FabricToken(5),
+            outcome: Outcome::StreamReady { stream: stream(), length: StreamLength::Unmeasured },
+        });
+        let ready = &ready[HEADER_LEN..];
+        let patched = |at: usize, value: &[u8]| {
+            let mut bytes = ready.to_vec();
+            bytes[at..at + value.len()].copy_from_slice(value);
+            refusal(OP_REPLY, &bytes)
+        };
+        assert_eq!(patched(17, &0u64.to_le_bytes()), Some(CodecError::ZeroGeneration));
+        assert_eq!(patched(25, &[2]), Some(CodecError::InvalidTag(2)));
+        assert_eq!(patched(26, &5u64.to_le_bytes()), Some(CodecError::UnmeasuredLength(5)));
+
+        let chunk = round_trip(&result(StreamResult::Chunk(Chunk::new(false, b"ab").unwrap())));
+        let chunk = &chunk[HEADER_LEN..];
+        let patched = |at: usize, value: &[u8]| {
+            let mut bytes = chunk.to_vec();
+            bytes[at..at + value.len()].copy_from_slice(value);
+            refusal(OP_STREAM_RESULT, &bytes)
+        };
+        assert_eq!(patched(32, &[4]), Some(CodecError::InvalidTag(4)));
+        assert_eq!(patched(33, &[2]), Some(CodecError::InvalidTag(2)));
+        let mut empty = chunk[..34].to_vec();
+        empty.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(refusal(OP_STREAM_RESULT, &empty), Some(CodecError::EmptyChunk));
+        let mut over = chunk[..34].to_vec();
+        let wide = u32::try_from(REPLY_CHUNK_BYTES_MAX + 1).unwrap();
+        over.extend_from_slice(&wide.to_le_bytes());
+        over.resize(over.len() + REPLY_CHUNK_BYTES_MAX + 1, 0);
+        let refused = refusal(OP_STREAM_RESULT, &over);
+        assert_eq!(refused, Some(CodecError::OversizedChunk(u64::from(wide))));
+        let released = round_trip(&result(StreamResult::Released(ReleaseCause::Changed)));
+        let mut cause = released[HEADER_LEN..].to_vec();
+        cause[33] = 2;
+        assert_eq!(refusal(OP_STREAM_RESULT, &cause), Some(CodecError::InvalidTag(2)));
+    }
+
+    /// The new ops never nest in a batch: the decoder refuses the shape.
+    #[test]
+    fn a_progress_op_in_a_batch_is_refused() {
+        for op in [
+            Op::StreamStep {
+                progress: ProgressToken(1),
+                stream: stream(),
+                sequence: 0,
+                action: StreamAction::Cancel,
+            },
+            result(StreamResult::Stale),
+        ] {
+            let leaf = round_trip(&op);
+            let mut payload = Vec::new();
+            varint::encode_u64(1, &mut payload);
+            payload.extend_from_slice(&leaf);
+            assert_eq!(refusal(OP_BATCH, &payload), Some(CodecError::ProgressInBatch));
+        }
+    }
+
+    /// The fuzz target's seeds for the three payloads decode, and to the
+    /// shapes they were written for.
+    #[test]
+    fn the_fuzz_seeds_decode() {
+        let ready = decode(include_bytes!("../fuzz/seeds/fabric_codec/stream_ready"));
+        assert!(matches!(
+            ready,
+            Ok(Op::Reply {
+                outcome: Outcome::StreamReady { length: StreamLength::Measured(70_000), .. },
+                ..
+            })
+        ));
+        let step = decode(include_bytes!("../fuzz/seeds/fabric_codec/stream_step"));
+        assert!(matches!(step, Ok(Op::StreamStep { action: StreamAction::Next, sequence: 1, .. })));
+        let chunk = decode(include_bytes!("../fuzz/seeds/fabric_codec/stream_result"));
+        let Ok(Op::StreamResult { result: StreamResult::Chunk(chunk), .. }) = chunk else {
+            panic!("a chunk: {chunk:?}");
+        };
+        assert!(chunk.last());
+        assert_eq!(chunk.bytes(), b"$5\r\nhello\r\n");
     }
 }

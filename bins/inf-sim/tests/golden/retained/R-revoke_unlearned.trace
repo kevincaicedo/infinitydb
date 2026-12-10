@@ -1,0 +1,1125 @@
+trace 1 seed 0 config floor plant revoke_unlearned steps 62
+config max_value 16 retained_cap 64 result_cap 64 holder_cap 12 ref_bytes 1 keys_per_stream_max 4 releases_per_turn 4 charge_floor 4 stall 2 reserve 2 retained_spares_live 0
+step 1 write 0 set 0 13
+result ok
+effect alloc 1 value 0 0 13 -
+effect link 1 0 0
+counts 0 0 0 0 0
+queue
+step 2 write 0 set 1 13
+result ok
+effect alloc 2 value 0 1 13 -
+effect link 2 0 1
+counts 0 0 0 0 0
+queue
+step 3 write 0 set 2 1
+result ok
+effect alloc 3 value 0 2 1 -
+effect link 3 0 2
+counts 0 0 0 0 0
+queue
+step 4 write 0 set 3 5
+result ok
+effect alloc 4 value 0 3 5 -
+effect link 4 0 3
+counts 0 0 0 0 0
+queue
+step 5 write 0 set 4 16
+result ok
+effect alloc 5 value 0 4 16 -
+effect link 5 0 4
+counts 0 0 0 0 0
+queue
+step 6 write 0 set 5 13
+result ok
+effect alloc 6 value 0 5 13 -
+effect link 6 0 5
+counts 0 0 0 0 0
+queue
+step 7 write 1 set 0 5
+result ok
+effect alloc 7 value 1 0 5 -
+effect link 7 1 0
+counts 0 0 0 0 0
+queue
+step 8 write 1 set 1 16
+result ok
+effect alloc 8 value 1 1 16 -
+effect link 8 1 1
+counts 0 0 0 0 0
+queue
+step 9 write 1 set 2 8
+result ok
+effect alloc 9 value 1 2 8 -
+effect link 9 1 2
+counts 0 0 0 0 0
+queue
+step 10 write 1 set 3 3
+result ok
+effect alloc 10 value 1 3 3 -
+effect link 10 1 3
+counts 0 0 0 0 0
+queue
+step 11 write 1 set 4 2
+result ok
+effect alloc 11 value 1 4 2 -
+effect link 11 1 4
+counts 0 0 0 0 0
+queue
+step 12 write 1 set 5 5
+result ok
+effect alloc 12 value 1 5 5 -
+effect link 12 1 5
+counts 0 0 0 0 0
+queue
+step 13 write [ns,17] set 0 2
+result ok
+effect alloc 13 value [ns,17] 0 2 -
+effect link 13 [ns,17] 0
+counts 0 0 0 0 0
+queue
+step 14 write [ns,17] set 1 1
+result ok
+effect alloc 14 value [ns,17] 1 1 -
+effect link 14 [ns,17] 1
+counts 0 0 0 0 0
+queue
+step 15 write [ns,17] set 2 5
+result ok
+effect alloc 15 value [ns,17] 2 5 -
+effect link 15 [ns,17] 2
+counts 0 0 0 0 0
+queue
+step 16 write [ns,17] set 3 2
+result ok
+effect alloc 16 value [ns,17] 3 2 -
+effect link 16 [ns,17] 3
+counts 0 0 0 0 0
+queue
+step 17 write [ns,17] set 4 5
+result ok
+effect alloc 17 value [ns,17] 4 5 -
+effect link 17 [ns,17] 4
+counts 0 0 0 0 0
+queue
+step 18 write [ns,17] set 5 1
+result ok
+effect alloc 18 value [ns,17] 5 1 -
+effect link 18 [ns,17] 5
+counts 0 0 0 0 0
+queue
+step 19 write [ns,16] set 0 1
+result ok
+effect alloc 19 value [ns,16] 0 1 -
+effect link 19 [ns,16] 0
+counts 0 0 0 0 0
+queue
+step 20 write [ns,16] set 1 8
+result ok
+effect alloc 20 value [ns,16] 1 8 -
+effect link 20 [ns,16] 1
+counts 0 0 0 0 0
+queue
+step 21 write [ns,16] set 2 16
+result ok
+effect alloc 21 value [ns,16] 2 16 -
+effect link 21 [ns,16] 2
+counts 0 0 0 0 0
+queue
+step 22 write [ns,16] set 3 1
+result ok
+effect alloc 22 value [ns,16] 3 1 -
+effect link 22 [ns,16] 3
+counts 0 0 0 0 0
+queue
+step 23 write [ns,16] set 4 8
+result ok
+effect alloc 23 value [ns,16] 4 8 -
+effect link 23 [ns,16] 4
+counts 0 0 0 0 0
+queue
+step 24 write [ns,16] set 5 13
+result ok
+effect alloc 24 value [ns,16] 5 13 -
+effect link 24 [ns,16] 5
+counts 0 0 0 0 0
+queue
+step 25 maintain
+result ok
+counts 0 0 0 0 0
+queue
+step 26 write 0 eviction 0 0
+result ok
+effect unlink 1 eviction unheld
+effect free 1 inline 0
+counts 0 0 0 0 0
+queue
+step 27 write 0 edit 4 16
+result ok
+effect edit 5 16
+counts 0 0 0 0 0
+queue
+step 28 flush [ns,16]
+result ok
+effect arena_drop [ns,16] [19,20,21,22,23,24]
+counts 0 0 0 0 0
+queue
+step 29 write [ns,16] relocation 0 0
+result absent
+counts 0 0 0 0 0
+queue
+step 30 read_open 1 1 [ns,17] [4,3,2] 0 11
+result ok
+effect admit 1 read
+counts 0 0 3 0 0
+queue
+step 31 read_open 2 1 [ns,17] [] 2 11 0 1
+result ok
+effect admit 2 read
+effect alloc 25 private [ns,17] - 2 2
+counts 4 2 3 0 0
+queue
+step 32 read_open 3 1 [ns,17] [5] 0 11
+result ok
+effect admit 3 read
+counts 4 2 4 0 0
+queue
+step 33 write 1 set 1 13
+result ok
+effect alloc 26 value 1 1 13 -
+effect unlink 8 overwrite unheld
+effect free 8 inline 1
+effect link 26 1 1
+counts 4 2 4 0 0
+queue
+step 34 copy_grow 2 1 14
+result ok
+effect grow 2 25 3
+counts 4 3 4 0 0
+queue
+step 35 pull 3 15 1
+result last
+effect read 3 18
+effect end 3 consumed
+effect return 3 18
+counts 4 3 3 0 0
+queue
+step 36 write_open 4 0 [ns,16] getex 0 1 1 15
+result absent
+counts 4 3 3 0 0
+queue
+step 37 write_open 5 0 0 getdel 3 1 1 15
+result ok
+effect charge_result 5 5
+effect alloc 27 result 0 - 5 5
+effect admit 5 own
+effect unlink 4 delete unheld
+effect free 4 inline 0
+counts 4 3 3 5 0
+queue
+step 38 private_next 1 13
+result none
+counts 4 3 3 5 0
+queue
+step 39 pull 2 17 0
+result chunk
+effect read 2 25
+counts 4 3 3 5 0
+queue
+step 40 read_open 6 3 0 [3,4,1] 0 17
+result ok
+effect admit 6 read
+counts 4 3 5 5 0
+queue
+step 41 write_open 7 3 [ns,17] getdel 0 16 13 22
+result ok
+effect charge_result 7 2
+effect alloc 28 result [ns,17] - 2 7
+effect admit 7 own
+effect unlink 13 delete unheld
+effect free 13 inline [ns,17]
+counts 4 3 5 7 0
+queue
+step 42 write [ns,16] edit 5 5
+result absent
+counts 4 3 5 7 0
+queue
+step 43 read_open 8 0 0 [2,4] 16 24
+result ok
+effect admit 8 read
+effect alloc 29 private 0 - 16 8
+counts 20 19 7 7 0
+queue
+step 44 read_open 9 3 [ns,17] [5] 3 29
+result ok
+effect admit 9 read
+effect alloc 30 private [ns,17] - 3 9
+counts 24 22 8 7 0
+queue
+step 45 read_open 10 3 [ns,17] [5,0,1,1] 13 29
+result ok
+effect admit 10 read
+effect alloc 31 private [ns,17] - 13 10
+counts 37 35 11 7 0
+queue
+step 46 write 0 set 0 16
+result ok
+effect alloc 32 value 0 0 16 -
+effect link 32 0 0
+counts 37 35 11 7 0
+queue
+step 47 private_next 9 1
+result ok
+effect refill 9 30
+counts 37 35 11 7 0
+queue
+step 48 read_open 11 0 [ns,16] [5] 0 36
+result ok
+effect admit 11 read
+counts 37 35 11 7 0
+queue
+step 49 read_open 12 0 [ns,16] [2,2] 0 36
+result ok
+effect admit 12 read
+counts 37 35 11 7 0
+queue
+step 50 read_open 13 3 [ns,16] [1] 0 36
+result ok
+effect admit 13 read
+counts 37 35 11 7 0
+queue
+step 51 write [ns,17] demotion 0 0
+result absent
+counts 37 35 11 7 0
+queue
+step 52 pull 1 41 0
+result chunk
+effect read 1 17
+effect read 1 16
+effect read 1 15
+counts 37 35 11 7 0
+queue
+step 53 copy_grow 2 8 46
+result ok
+effect grow 2 25 11
+counts 44 43 11 7 0
+queue
+step 54 ask 6 48
+result ok
+effect ask 6
+counts 44 43 11 7 0
+queue
+step 55 pull 13 48 1
+result last
+effect end 13 consumed
+counts 44 43 11 7 0
+queue
+step 56 read_open 14 0 1 [0,4,3] 1 51
+result ok
+effect doom 8
+effect return 8 3
+effect return 8 5
+effect admit 14 read
+effect alloc 33 private 1 - 1 14
+counts 48 44 12 7 0
+queue
+step 57 conn_close 3
+result ok
+effect end 6 conn_close
+effect return 6 5
+effect return 6 2
+effect end 7 conn_close
+effect free 28 stream [ns,17]
+effect end 9 conn_close
+effect return 9 18
+effect free 30 stream [ns,17]
+effect end 10 conn_close
+effect return 10 18
+effect return 10 14
+effect return 10 14
+effect free 31 stream [ns,17]
+counts 31 28 6 5 0
+queue
+step 58 maintain
+result ok
+counts 31 28 6 5 0
+queue
+step 59 flush 0
+result ok
+effect arena_drop 0 [2,3,5,6,32,29]
+counts 15 12 6 5 0
+queue
+step 60 write_open 15 0 [ns,16] setget 0 16 16 55
+result absent
+counts 15 12 6 5 0
+queue
+step 61 write_open 16 1 0 setget 2 2 13 57
+result absent
+counts 15 12 6 5 0
+queue
+step 62 read_open 17 3 0 [2,1] 13 57
+result ok
+effect admit 17 read
+effect alloc 34 private 0 - 13 17
+counts 28 25 6 5 0
+queue
+step 63 snapshot_open 18 1 [ns,16] 2 59
+result absent
+counts 28 25 6 5 0
+queue
+step 64 read_open 19 3 [ns,16] [2,3,4,5] 0 61
+result ok
+effect admit 19 read
+counts 28 25 6 5 0
+queue
+step 65 read_open 20 0 [ns,17] [] 16 61
+result ok
+effect admit 20 read
+effect alloc 35 private [ns,17] - 16 20
+counts 44 41 6 5 0
+queue
+step 66 pull 20 61 0
+result chunk
+effect read 20 35
+counts 44 41 6 5 0
+queue
+step 67 read_open 21 1 [ns,17] [] 16 61
+result ok
+effect admit 21 read
+effect alloc 36 private [ns,17] - 16 21
+counts 60 57 6 5 0
+queue
+step 68 pull 21 61 0
+result chunk
+effect read 21 36
+counts 60 57 6 5 0
+queue
+step 69 read_open 22 2 [ns,17] [] 16 61
+result ok
+effect admit 22 read
+effect alloc 37 private [ns,17] - 16 22
+effect free 25 revoke [ns,17]
+effect free 33 revoke 1
+counts 61 61 6 5 0
+queue
+step 70 pull 22 61 0
+result chunk
+effect read 22 37
+counts 61 61 6 5 0
+queue
+step 71 read_open 23 1 [ns,17] [] 16 61
+result ok
+effect admit 23 read
+effect alloc 38 private [ns,17] - 16 23
+effect free 34 revoke 0
+counts 64 64 6 5 0
+queue
+step 72 pull 23 61 0
+result chunk
+effect read 23 38
+counts 64 64 6 5 0
+queue
+step 73 read_open 24 3 [ns,17] [] 16 61
+result refused
+effect refuse 24
+counts 64 64 6 5 0
+queue
+step 74 copy_grow 2 16 61
+result overflowed
+effect drop_copy 2 25
+counts 53 53 6 5 0
+queue
+violation V 74 stream 2 dropped copy 25, which was not due
+violation X 74 cell counts (53, 53, 6, 5, 0), bytes that exist (64, 64, 6, 5, 0)
+step 75 read_open 25 0 0 [] 1 61 0 1
+result ok
+effect admit 25 read
+effect alloc 39 private 0 - 1 25
+counts 57 54 6 5 0
+queue
+violation B 75 retained 68 over cap 64 + 0
+violation X 75 cell counts (57, 54, 6, 5, 0), bytes that exist (68, 65, 6, 5, 0)
+step 76 read_open 26 3 0 [5,3] 0 61
+result ok
+effect admit 26 read
+counts 57 54 6 5 0
+queue
+violation B 76 retained 68 over cap 64 + 0
+violation B 76 retained 68 over cap 64 + 0
+violation X 76 cell counts (57, 54, 6, 5, 0), bytes that exist (68, 65, 6, 5, 0)
+step 77 read_open 27 3 0 [3,5] 13 63
+result ok
+effect admit 27 read
+effect alloc 40 private 0 - 13 27
+effect free 35 revoke [ns,17]
+counts 54 51 6 5 0
+queue
+violation B 77 retained 68 over cap 64 + 0
+violation B 77 retained 81 over cap 64 + 13
+violation B 77 retained 65 over cap 64 + 0
+violation X 77 cell counts (54, 51, 6, 5, 0), bytes that exist (65, 62, 6, 5, 0)
+step 78 read_open 28 2 1 [2,3,4,4] 0 63
+result ok
+effect admit 28 read
+counts 54 51 10 5 0
+queue
+violation B 78 retained 65 over cap 64 + 0
+violation B 78 retained 65 over cap 64 + 0
+violation X 78 cell counts (54, 51, 10, 5, 0), bytes that exist (65, 62, 10, 5, 0)
+step 79 read_open 29 2 1 [] 1 63 0 1
+result ok
+effect admit 29 read
+effect alloc 41 private 1 - 1 29
+counts 58 52 10 5 0
+queue
+violation B 79 retained 65 over cap 64 + 0
+violation B 79 retained 69 over cap 64 + 4
+violation B 79 retained 69 over cap 64 + 0
+violation X 79 cell counts (58, 52, 10, 5, 0), bytes that exist (69, 63, 10, 5, 0)
+step 80 read_open 30 0 1 [2,2] 0 63
+result ok
+effect admit 30 read
+counts 58 52 12 5 0
+queue
+violation B 80 retained 69 over cap 64 + 0
+violation B 80 retained 69 over cap 64 + 0
+violation X 80 cell counts (58, 52, 12, 5, 0), bytes that exist (69, 63, 12, 5, 0)
+step 81 read_open 31 3 1 [5] 2 63
+result ok
+effect doom 1
+effect return 1 17
+effect admit 31 read
+effect alloc 42 private 1 - 2 31
+counts 62 54 12 5 0
+queue
+violation B 81 retained 69 over cap 64 + 0
+violation B 81 retained 69 over cap 64 + 0
+violation B 81 retained 69 over cap 64 + 0
+violation B 81 retained 73 over cap 64 + 4
+violation B 81 retained 73 over cap 64 + 0
+violation X 81 cell counts (62, 54, 12, 5, 0), bytes that exist (73, 65, 12, 5, 0)
+step 82 ask 2 68
+result ok
+effect ask 2
+counts 62 54 12 5 0
+queue
+violation B 82 retained 73 over cap 64 + 0
+violation B 82 retained 73 over cap 64 + 0
+violation X 82 cell counts (62, 54, 12, 5, 0), bytes that exist (73, 65, 12, 5, 0)
+step 83 write [ns,17] set 5 1
+result ok
+effect alloc 43 value [ns,17] 5 1 -
+effect unlink 18 overwrite unheld
+effect free 18 inline [ns,17]
+effect link 43 [ns,17] 5
+counts 62 54 12 5 0
+queue
+violation B 83 retained 73 over cap 64 + 0
+violation B 83 retained 77 over cap 64 + 4
+violation B 83 retained 73 over cap 64 + 4
+violation B 83 retained 73 over cap 64 + 4
+violation B 83 retained 73 over cap 64 + 0
+violation X 83 cell counts (62, 54, 12, 5, 0), bytes that exist (73, 65, 12, 5, 0)
+step 84 pull 29 75 0
+result chunk
+effect read 29 41
+counts 62 54 12 5 0
+queue
+violation B 84 retained 73 over cap 64 + 0
+violation B 84 retained 73 over cap 64 + 0
+violation X 84 cell counts (62, 54, 12, 5, 0), bytes that exist (73, 65, 12, 5, 0)
+step 85 read_open 32 3 1 [5,0] 0 80
+result ok
+effect return 1 16
+effect return 1 15
+effect admit 32 read
+counts 62 54 12 5 0
+queue
+violation B 85 retained 73 over cap 64 + 0
+violation B 85 retained 73 over cap 64 + 0
+violation B 85 retained 73 over cap 64 + 0
+violation B 85 retained 73 over cap 64 + 0
+violation X 85 cell counts (62, 54, 12, 5, 0), bytes that exist (73, 65, 12, 5, 0)
+step 86 read_open 33 2 1 [4,2] 13 80
+result ok
+effect doom 14
+effect return 14 7
+effect return 14 11
+effect admit 33 read
+effect alloc 44 private 1 - 13 33
+effect free 36 revoke [ns,17]
+counts 59 51 12 5 0
+queue
+violation B 86 retained 73 over cap 64 + 0
+violation B 86 retained 73 over cap 64 + 0
+violation B 86 retained 73 over cap 64 + 0
+violation B 86 retained 73 over cap 64 + 0
+violation B 86 retained 86 over cap 64 + 13
+violation B 86 retained 70 over cap 64 + 0
+violation X 86 cell counts (59, 51, 12, 5, 0), bytes that exist (70, 62, 12, 5, 0)
+step 87 maintain
+result ok
+counts 59 51 12 5 0
+queue
+violation B 87 retained 70 over cap 64 + 0
+violation X 87 cell counts (59, 51, 12, 5, 0), bytes that exist (70, 62, 12, 5, 0)
+step 88 read_open 34 3 0 [2] 0 81
+result ok
+effect admit 34 read
+counts 59 51 12 5 0
+queue
+violation B 88 retained 70 over cap 64 + 0
+violation B 88 retained 70 over cap 64 + 0
+violation X 88 cell counts (59, 51, 12, 5, 0), bytes that exist (70, 62, 12, 5, 0)
+step 89 read_open 35 0 0 [1] 0 81
+result ok
+effect admit 35 read
+counts 59 51 12 5 0
+queue
+violation B 89 retained 70 over cap 64 + 0
+violation B 89 retained 70 over cap 64 + 0
+violation X 89 cell counts (59, 51, 12, 5, 0), bytes that exist (70, 62, 12, 5, 0)
+step 90 maintain
+result ok
+counts 59 51 12 5 0
+queue
+violation B 90 retained 70 over cap 64 + 0
+violation X 90 cell counts (59, 51, 12, 5, 0), bytes that exist (70, 62, 12, 5, 0)
+step 91 delete 0 [2]
+result ok
+counts 59 51 12 5 0
+queue
+violation B 91 retained 70 over cap 64 + 0
+violation X 91 cell counts (59, 51, 12, 5, 0), bytes that exist (70, 62, 12, 5, 0)
+step 92 maintain
+result ok
+counts 59 51 12 5 0
+queue
+violation B 92 retained 70 over cap 64 + 0
+violation X 92 cell counts (59, 51, 12, 5, 0), bytes that exist (70, 62, 12, 5, 0)
+step 93 private_next 1 3
+result none
+counts 59 51 12 5 0
+queue
+violation B 93 retained 70 over cap 64 + 0
+violation X 93 cell counts (59, 51, 12, 5, 0), bytes that exist (70, 62, 12, 5, 0)
+step 94 flush [ns,17]
+result ok
+effect arena_drop [ns,17] [14,15,16,17,43,37,38]
+counts 27 19 12 5 0
+queue
+violation X 94 cell counts (27, 19, 12, 5, 0), bytes that exist (38, 30, 12, 5, 0)
+step 95 write 0 set 0 5
+result ok
+effect alloc 45 value 0 0 5 -
+effect link 45 0 0
+counts 27 19 12 5 0
+queue
+violation X 95 cell counts (27, 19, 12, 5, 0), bytes that exist (38, 30, 12, 5, 0)
+step 96 read_open 36 2 1 [2,5] 0 89
+result ok
+effect return 14 10
+effect doom 28
+effect return 28 9
+effect admit 36 read
+counts 27 19 12 5 0
+queue
+violation X 96 cell counts (27, 19, 12, 5, 0), bytes that exist (38, 30, 12, 5, 0)
+step 97 read_open 37 0 1 [4] 5 89
+result ok
+effect return 28 10
+effect admit 37 read
+effect alloc 46 private 1 - 5 37
+counts 32 24 12 5 0
+queue
+violation X 97 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 98 write 0 edit 1 16
+result absent
+counts 32 24 12 5 0
+queue
+violation X 98 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 99 maintain
+result ok
+counts 32 24 12 5 0
+queue
+violation X 99 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 100 ask 1 97
+result ok
+effect ask 1
+counts 32 24 12 5 0
+queue
+violation X 100 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 101 ask 2 97
+result none
+counts 32 24 12 5 0
+queue
+violation X 101 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 102 ask 8 97
+result ok
+effect ask 8
+counts 32 24 12 5 0
+queue
+violation X 102 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 103 ask 11 97
+result ok
+effect ask 11
+counts 32 24 12 5 0
+queue
+violation X 103 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 104 ask 12 97
+result ok
+effect ask 12
+counts 32 24 12 5 0
+queue
+violation X 104 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 105 ask 14 97
+result ok
+effect ask 14
+counts 32 24 12 5 0
+queue
+violation X 105 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 106 ask 17 97
+result ok
+effect ask 17
+counts 32 24 12 5 0
+queue
+violation X 106 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 107 ask 19 97
+result ok
+effect ask 19
+counts 32 24 12 5 0
+queue
+violation X 107 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 108 ask 20 97
+result ok
+effect ask 20
+counts 32 24 12 5 0
+queue
+violation X 108 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 109 ask 21 97
+result ok
+effect ask 21
+counts 32 24 12 5 0
+queue
+violation X 109 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 110 ask 22 97
+result ok
+effect ask 22
+counts 32 24 12 5 0
+queue
+violation X 110 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 111 ask 23 97
+result ok
+effect ask 23
+counts 32 24 12 5 0
+queue
+violation X 111 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 112 ask 25 97
+result ok
+effect ask 25
+counts 32 24 12 5 0
+queue
+violation X 112 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 113 ask 26 97
+result ok
+effect ask 26
+counts 32 24 12 5 0
+queue
+violation X 113 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 114 ask 27 97
+result ok
+effect ask 27
+counts 32 24 12 5 0
+queue
+violation X 114 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 115 ask 28 97
+result ok
+effect ask 28
+counts 32 24 12 5 0
+queue
+violation X 115 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 116 ask 29 97
+result ok
+effect ask 29
+counts 32 24 12 5 0
+queue
+violation X 116 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 117 ask 30 97
+result ok
+effect ask 30
+counts 32 24 12 5 0
+queue
+violation X 117 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 118 ask 31 97
+result ok
+effect ask 31
+counts 32 24 12 5 0
+queue
+violation X 118 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 119 ask 32 97
+result ok
+effect ask 32
+counts 32 24 12 5 0
+queue
+violation X 119 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 120 ask 33 97
+result ok
+effect ask 33
+counts 32 24 12 5 0
+queue
+violation X 120 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 121 ask 34 97
+result ok
+effect ask 34
+counts 32 24 12 5 0
+queue
+violation X 121 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 122 ask 35 97
+result ok
+effect ask 35
+counts 32 24 12 5 0
+queue
+violation X 122 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 123 ask 36 97
+result ok
+effect ask 36
+counts 32 24 12 5 0
+queue
+violation X 123 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 124 ask 37 97
+result ok
+effect ask 37
+counts 32 24 12 5 0
+queue
+violation X 124 cell counts (32, 24, 12, 5, 0), bytes that exist (43, 35, 12, 5, 0)
+step 125 read_open 38 2 [ns,17] [] 16 97
+result ok
+effect admit 38 read
+effect alloc 47 private [ns,17] - 16 38
+counts 48 40 12 5 0
+queue
+violation X 125 cell counts (48, 40, 12, 5, 0), bytes that exist (59, 51, 12, 5, 0)
+step 126 pull 38 97 0
+result chunk
+effect read 38 47
+counts 48 40 12 5 0
+queue
+violation X 126 cell counts (48, 40, 12, 5, 0), bytes that exist (59, 51, 12, 5, 0)
+step 127 read_open 39 2 [ns,17] [] 16 97
+result ok
+effect admit 39 read
+effect alloc 48 private [ns,17] - 16 39
+counts 64 56 12 5 0
+queue
+violation B 127 retained 75 over cap 64 + 0
+violation X 127 cell counts (64, 56, 12, 5, 0), bytes that exist (75, 67, 12, 5, 0)
+step 128 pull 39 97 0
+result chunk
+effect read 39 48
+counts 64 56 12 5 0
+queue
+violation B 128 retained 75 over cap 64 + 0
+violation B 128 retained 75 over cap 64 + 0
+violation X 128 cell counts (64, 56, 12, 5, 0), bytes that exist (75, 67, 12, 5, 0)
+step 129 read_open 40 3 [ns,17] [] 16 97
+result refused
+effect refuse 40
+counts 64 56 12 5 0
+queue
+violation B 129 retained 75 over cap 64 + 0
+violation B 129 retained 75 over cap 64 + 0
+violation X 129 cell counts (64, 56, 12, 5, 0), bytes that exist (75, 67, 12, 5, 0)
+step 130 copy_grow 25 2 97
+result ok
+effect grow 25 39 3
+counts 64 58 12 5 0
+queue
+violation P 130 stream 25 grew a copy that is lost, not its own, or due to be dropped or to end its stream
+violation B 130 retained 75 over cap 64 + 0
+violation B 130 retained 75 over cap 64 + 0
+violation X 130 cell counts (64, 58, 12, 5, 0), bytes that exist (75, 67, 12, 5, 0)
+violation P 130 the visit of stream 25 did not fit after Queued and stalled versions, and its stream goes on
+step 131 write [ns,17] expiry 0 0
+result absent
+counts 64 58 12 5 0
+queue
+violation B 131 retained 75 over cap 64 + 0
+violation X 131 cell counts (64, 58, 12, 5, 0), bytes that exist (75, 67, 12, 5, 0)
+step 132 ask 14 102
+result none
+counts 64 58 12 5 0
+queue
+violation B 132 retained 75 over cap 64 + 0
+violation X 132 cell counts (64, 58, 12, 5, 0), bytes that exist (75, 67, 12, 5, 0)
+step 133 pull 12 102 0
+result chunk
+counts 64 58 12 5 0
+queue
+violation B 133 retained 75 over cap 64 + 0
+violation X 133 cell counts (64, 58, 12, 5, 0), bytes that exist (75, 67, 12, 5, 0)
+step 134 write [ns,16] relocation 4 0
+result absent
+counts 64 58 12 5 0
+queue
+violation B 134 retained 75 over cap 64 + 0
+violation X 134 cell counts (64, 58, 12, 5, 0), bytes that exist (75, 67, 12, 5, 0)
+step 135 read_open 41 1 [ns,17] [1,4,3,5] 16 102
+result ok
+effect admit 41 read
+effect alloc 49 private [ns,17] - 16 41
+effect free 47 revoke [ns,17]
+counts 64 58 12 5 0
+queue
+violation B 135 retained 75 over cap 64 + 0
+violation B 135 retained 91 over cap 64 + 16
+violation B 135 retained 75 over cap 64 + 0
+violation X 135 cell counts (64, 58, 12, 5, 0), bytes that exist (75, 67, 12, 5, 0)
+step 136 read_open 42 0 [ns,17] [] 3 102 0 1
+result ok
+effect admit 42 read
+effect alloc 50 private [ns,17] - 3 42
+effect free 48 revoke [ns,17]
+counts 52 45 12 5 0
+queue
+violation B 136 retained 75 over cap 64 + 0
+violation B 136 retained 79 over cap 64 + 4
+violation X 136 cell counts (52, 45, 12, 5, 0), bytes that exist (63, 54, 12, 5, 0)
+step 137 delete [ns,17] [4,0]
+result ok
+counts 52 45 12 5 0
+queue
+violation X 137 cell counts (52, 45, 12, 5, 0), bytes that exist (63, 54, 12, 5, 0)
+step 138 pull 22 103 0
+result chunk
+effect read 22 37
+counts 52 45 12 5 0
+queue
+violation R 138 stream 22 read version 37, whose bytes are freed
+violation X 138 cell counts (52, 45, 12, 5, 0), bytes that exist (63, 54, 12, 5, 0)
+step 139 cancel 1
+result Cancelled
+effect end 1 cancelled
+counts 52 45 12 5 0
+queue
+violation X 139 cell counts (52, 45, 12, 5, 0), bytes that exist (63, 54, 12, 5, 0)
+step 140 cancel 2
+result Cancelled
+effect end 2 cancelled
+counts 52 45 12 5 0
+queue
+violation X 140 cell counts (52, 45, 12, 5, 0), bytes that exist (63, 54, 12, 5, 0)
+step 141 cancel 5
+result Cancelled
+effect end 5 cancelled
+effect free 27 stream 0
+counts 52 45 12 0 0
+queue
+violation X 141 cell counts (52, 45, 12, 0, 0), bytes that exist (63, 54, 12, 0, 0)
+step 142 cancel 8
+result Cancelled
+effect end 8 cancelled
+counts 52 45 12 0 0
+queue
+violation X 142 cell counts (52, 45, 12, 0, 0), bytes that exist (63, 54, 12, 0, 0)
+step 143 cancel 11
+result Cancelled
+effect end 11 cancelled
+counts 52 45 12 0 0
+queue
+violation X 143 cell counts (52, 45, 12, 0, 0), bytes that exist (63, 54, 12, 0, 0)
+step 144 cancel 12
+result Cancelled
+effect end 12 cancelled
+counts 52 45 12 0 0
+queue
+violation X 144 cell counts (52, 45, 12, 0, 0), bytes that exist (63, 54, 12, 0, 0)
+step 145 cancel 14
+result Cancelled
+effect end 14 cancelled
+counts 52 45 12 0 0
+queue
+violation X 145 cell counts (52, 45, 12, 0, 0), bytes that exist (63, 54, 12, 0, 0)
+step 146 cancel 17
+result Cancelled
+effect end 17 cancelled
+counts 52 45 12 0 0
+queue
+violation X 146 cell counts (52, 45, 12, 0, 0), bytes that exist (63, 54, 12, 0, 0)
+step 147 cancel 19
+result Cancelled
+effect end 19 cancelled
+counts 52 45 12 0 0
+queue
+violation X 147 cell counts (52, 45, 12, 0, 0), bytes that exist (63, 54, 12, 0, 0)
+step 148 cancel 20
+result Cancelled
+effect end 20 cancelled
+counts 52 45 12 0 0
+queue
+violation X 148 cell counts (52, 45, 12, 0, 0), bytes that exist (63, 54, 12, 0, 0)
+step 149 cancel 21
+result Cancelled
+effect end 21 cancelled
+counts 52 45 12 0 0
+queue
+violation X 149 cell counts (52, 45, 12, 0, 0), bytes that exist (63, 54, 12, 0, 0)
+step 150 cancel 22
+result Cancelled
+effect end 22 cancelled
+counts 52 45 12 0 0
+queue
+violation X 150 cell counts (52, 45, 12, 0, 0), bytes that exist (63, 54, 12, 0, 0)
+step 151 cancel 23
+result Cancelled
+effect end 23 cancelled
+counts 52 45 12 0 0
+queue
+violation X 151 cell counts (52, 45, 12, 0, 0), bytes that exist (63, 54, 12, 0, 0)
+step 152 cancel 25
+result Cancelled
+effect end 25 cancelled
+effect free 39 stream 0
+counts 48 42 12 0 0
+queue
+violation X 152 cell counts (48, 42, 12, 0, 0), bytes that exist (59, 53, 12, 0, 0)
+step 153 cancel 26
+result Cancelled
+effect end 26 cancelled
+counts 48 42 12 0 0
+queue
+violation X 153 cell counts (48, 42, 12, 0, 0), bytes that exist (59, 53, 12, 0, 0)
+step 154 cancel 27
+result Cancelled
+effect end 27 cancelled
+effect free 40 stream 0
+counts 35 29 12 0 0
+queue
+violation X 154 cell counts (35, 29, 12, 0, 0), bytes that exist (46, 40, 12, 0, 0)
+step 155 cancel 28
+result Cancelled
+effect end 28 cancelled
+effect return 28 11
+effect return 28 11
+counts 35 29 10 0 0
+queue
+violation X 155 cell counts (35, 29, 10, 0, 0), bytes that exist (46, 40, 10, 0, 0)
+step 156 cancel 29
+result Cancelled
+effect end 29 cancelled
+effect free 41 stream 1
+counts 31 28 10 0 0
+queue
+violation X 156 cell counts (31, 28, 10, 0, 0), bytes that exist (42, 39, 10, 0, 0)
+step 157 cancel 30
+result Cancelled
+effect end 30 cancelled
+effect return 30 9
+effect return 30 9
+counts 31 28 8 0 0
+queue
+violation X 157 cell counts (31, 28, 8, 0, 0), bytes that exist (42, 39, 8, 0, 0)
+step 158 cancel 31
+result Cancelled
+effect end 31 cancelled
+effect return 31 12
+effect free 42 stream 1
+counts 27 26 7 0 0
+queue
+violation X 158 cell counts (27, 26, 7, 0, 0), bytes that exist (38, 37, 7, 0, 0)
+step 159 cancel 32
+result Cancelled
+effect end 32 cancelled
+effect return 32 12
+effect return 32 7
+counts 27 26 5 0 0
+queue
+violation X 159 cell counts (27, 26, 5, 0, 0), bytes that exist (38, 37, 5, 0, 0)
+step 160 cancel 33
+result Cancelled
+effect end 33 cancelled
+effect return 33 11
+effect return 33 9
+effect free 44 stream 1
+counts 14 13 3 0 0
+queue
+violation X 160 cell counts (14, 13, 3, 0, 0), bytes that exist (25, 24, 3, 0, 0)
+step 161 cancel 34
+result Cancelled
+effect end 34 cancelled
+counts 14 13 3 0 0
+queue
+violation X 161 cell counts (14, 13, 3, 0, 0), bytes that exist (25, 24, 3, 0, 0)
+step 162 cancel 35
+result Cancelled
+effect end 35 cancelled
+counts 14 13 3 0 0
+queue
+violation X 162 cell counts (14, 13, 3, 0, 0), bytes that exist (25, 24, 3, 0, 0)
+step 163 cancel 36
+result Cancelled
+effect end 36 cancelled
+effect return 36 9
+effect return 36 12
+counts 14 13 1 0 0
+queue
+violation X 163 cell counts (14, 13, 1, 0, 0), bytes that exist (25, 24, 1, 0, 0)
+step 164 cancel 37
+result Cancelled
+effect end 37 cancelled
+effect return 37 11
+effect free 46 stream 1
+counts 9 8 0 0 0
+queue
+violation X 164 cell counts (9, 8, 0, 0, 0), bytes that exist (20, 19, 0, 0, 0)
+step 165 cancel 38
+result Cancelled
+effect end 38 cancelled
+counts 9 8 0 0 0
+queue
+violation X 165 cell counts (9, 8, 0, 0, 0), bytes that exist (20, 19, 0, 0, 0)
+step 166 cancel 39
+result Cancelled
+effect end 39 cancelled
+counts 9 8 0 0 0
+queue
+violation X 166 cell counts (9, 8, 0, 0, 0), bytes that exist (20, 19, 0, 0, 0)
+step 167 cancel 41
+result Cancelled
+effect end 41 cancelled
+effect free 49 stream [ns,17]
+counts -7 -8 0 0 0
+queue
+violation X 167 cell counts (-7, -8, 0, 0, 0), bytes that exist (4, 3, 0, 0, 0)
+step 168 cancel 42
+result Cancelled
+effect end 42 cancelled
+effect free 50 stream [ns,17]
+counts -11 -11 0 0 0
+queue
+violation X 168 cell counts (-11, -11, 0, 0, 0), bytes that exist (0, 0, 0, 0, 0)
+drained
+violation F 168 bytes left after the drain: (-11, -11, 0, 0, 0, 0, 0, 0, 0, 0), 0 versions
+engaged cancelled 30
+engaged cap_frees 7
+engaged conn_close 4
+engaged consumed 2
+engaged copy_grows 2
+engaged cross_store_revokes 4
+engaged flush_frees_own 3
+engaged flushes 3
+engaged holds_twice 3
+engaged inline_frees 5
+engaged own_end_frees 10
+engaged own_refusals 2
+engaged own_refused_over_asked 1
+engaged private_charged 20
+engaged reader_step_revokes 7
+engaged reads 13
+engaged ref_returns 10
+engaged refills 1
+engaged revokes 7
+engaged [unheld,delete] 2
+engaged [unheld,edit] 1
+engaged [unheld,eviction] 1
+engaged [unheld,overwrite] 2
+verdict red BFPRVX

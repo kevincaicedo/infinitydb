@@ -276,18 +276,23 @@ fn audit_oracle_catches_a_planted_canary_on_the_served_surface() {
 #[test]
 fn mesh_flags_are_refused_at_the_flag() {
     let ring = Scenario::m0_smoke(0).fabric;
-    let past = MeshConfig { data_credits: 513, ..ring };
-    assert!(!past.has_reply_headroom(), "513 credits fit the scenario's ring: {ring:?}");
-    let headroom = format!(
-        "inf-sim: --fabric-credits 513: ring_capacity {} has no reply headroom for data_credits \
-         513: the fabric's ring relation (MeshConfig::has_reply_headroom) refuses the pair",
-        ring.ring_capacity
-    );
+    // 512 on the 1,024 ring passed before the progress term; 513 never did.
+    let headroom = [512u32, 513].map(|credits| {
+        let past = MeshConfig { data_credits: credits, ..ring };
+        assert!(!past.has_reply_headroom(), "{credits} credits fit the scenario's ring: {ring:?}");
+        format!(
+            "inf-sim: --fabric-credits {credits}: ring_capacity {} has no reply headroom for \
+             data_credits {credits} and progress_credits {}: the fabric's ring relation \
+             (MeshConfig::has_reply_headroom) refuses the triple",
+            ring.ring_capacity, ring.progress_credits
+        )
+    });
     // (flag, value, the refusal's text, whether that text is its whole line)
-    let cases: [(&str, &str, &str, bool); 6] = [
+    let cases: [(&str, &str, &str, bool); 7] = [
         ("--fabric-credits", "0", "leaves no general window", false),
         ("--fabric-credits", "1", "leaves no general window", false),
-        ("--fabric-credits", "513", &headroom, true),
+        ("--fabric-credits", "512", &headroom[0], true),
+        ("--fabric-credits", "513", &headroom[1], true),
         ("--fabric-credits", "4294967296", "is past 4294967295", false),
         ("--cells", "0", "must be >= 1", false),
         ("--cells", "65537", "must be <= 65535", false),

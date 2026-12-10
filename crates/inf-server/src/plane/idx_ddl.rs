@@ -212,7 +212,11 @@ async fn leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         OwnedOutcome::Ok => LegReply::Ok,
         OwnedOutcome::Reply(reply) if reply.is_error() => LegReply::Refused(reply),
         OwnedOutcome::Reply(reply) => LegReply::Rows(reply),
-        OwnedOutcome::Int(_) | OwnedOutcome::Nil | OwnedOutcome::Bool(_) | OwnedOutcome::Err(_) => {
+        OwnedOutcome::Int(_)
+        | OwnedOutcome::Nil
+        | OwnedOutcome::Bool(_)
+        | OwnedOutcome::Err(_)
+        | OwnedOutcome::Stream { .. } => {
             LegReply::Refused(error_reply(shared, proto, ERR_INTERNAL))
         }
     }
@@ -494,6 +498,59 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     pub fn durable_seq(&self) -> Option<u64> {
         use crate::durable::ack_class::AckClasses;
         self.shared.durable.borrow().as_ref().map(AckClasses::durable_seq)
+    }
+
+    /// Plants a defect in this cell's next numbered-db index bracket (see
+    /// [`BracketPlant`]): a test host's entry to the refusals a client meets
+    /// only through a defect of the plane.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn plant_index_bracket(&mut self, plant: BracketPlant) {
+        self.shared.bracket_plant.set(Some(plant));
+    }
+
+    /// Whether a planted bracket defect still waits for its write: `false`
+    /// once a write took it, the plant's engagement.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn index_bracket_planted(&self) -> bool {
+        self.shared.bracket_plant.get().is_some()
+    }
+
+    /// Whether this cell holds a validate leg's reservation (ADR-0216 D3):
+    /// none once no program holds the ticket.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_reservation_held(&self) -> bool {
+        self.shared.idx_reserved.borrow().is_some()
+    }
+
+    /// A `CREATE`'s apply on this cell alone, as its fan reaches the cell at
+    /// any delay after a peer's: the declaration, its empty tree queued. A
+    /// test host's entry: the catalog is not told.
+    ///
+    /// # Errors
+    /// As [`Keyspace::idx_create`](inf_store::Keyspace::idx_create).
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_declare_here(
+        &mut self,
+        spec: inf_store::IndexSpec,
+    ) -> Result<(), inf_store::IndexError> {
+        self.shared.store.borrow_mut().idx_create(spec)
+    }
+
+    /// The rebuild's apply on this cell alone, as the node-wide rebuild's fan
+    /// runs it on each cell (ADR-0216 D2; ADR-0139 A1.1 step 3): the index's
+    /// next generation, a fresh tree, and the walk whose end closes a window
+    /// a lost bracket opened. A test host's entry: the catalog is not told.
+    /// Answers the new generation.
+    ///
+    /// # Errors
+    /// `Unknown` for an undeclared index, `InvalidTransition` unless `Ready`.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_rebuild(&mut self, id: inf_store::IndexId) -> Result<u64, inf_store::IndexError> {
+        let mut store = self.shared.store.borrow_mut();
+        let spec = store.idx_registry().get_by_id(id).ok_or(inf_store::IndexError::Unknown)?;
+        let generation = spec.generation + 1;
+        store.idx_rebuild(id, generation)?;
+        Ok(generation)
     }
 }
 

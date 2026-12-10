@@ -76,8 +76,8 @@ use crate::header::{self, FLAG_INTERNED, HEADER_LEN};
 use crate::limits::ESCAPE_BYTES_MAX;
 use crate::limits::{DEPTH_MAX, EMIT_OVERSHOOT_BYTES_MAX};
 use crate::tape::{
-    CheckBudget, CheckEnd, CheckWalk, Dict, KeyTable, KeyToken, ValueAt, key_token, read_value,
-    value_at,
+    CheckBudget, CheckEnd, CheckWalk, Dict, KeyTable, KeyToken, TapeDoc, ValueAt, key_token,
+    read_value, value_at,
 };
 
 /// How one step ended.
@@ -389,6 +389,22 @@ impl Emitter {
     #[cfg(any(test, fuzzing))]
     pub(crate) fn examined(&self) -> usize {
         self.examined
+    }
+
+    /// The heap bytes this walk keeps: its frames' capacity and its key
+    /// table's. Every field is named, so a new one does not compile here
+    /// until it is counted or shown to own nothing (ADR-0229 D9).
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "bound: two allocations' sizes, each within isize, and so their sum within u64"
+    )]
+    pub(crate) fn owned_bytes(&self) -> u64 {
+        #[cfg(any(test, fuzzing))]
+        let Emitter { parents, top: _, base_depth: _, pending: _, keys, examined: _ } = self;
+        #[cfg(not(any(test, fuzzing)))]
+        let Emitter { parents, top: _, base_depth: _, pending: _, keys } = self;
+        let frames = parents.capacity() * core::mem::size_of::<WalkFrame>();
+        u64::try_from(frames).unwrap_or(u64::MAX) + keys.owned_bytes()
     }
 
     /// One step over `source`, the bytes this walk was rooted at. A step
@@ -910,39 +926,60 @@ impl OptsLen {
     }
 }
 
-/// A checked document's root: what its walk begins at, and where the
-/// root's region begins in the document's bytes. A plain document has no
-/// dictionary, and its root's region ends where the document does.
+/// A document's root: what its walk begins at, where the root's region
+/// begins in the document's bytes, and where its interned-key table ends
+/// (at the header for a plain document). The table follows the header and
+/// the body follows the table, so the root's region ends where the
+/// document does.
 #[derive(Copy, Clone, Debug)]
 struct DocRoot {
     origin: Origin,
     region_at: u32,
+    dict_end: u32,
 }
 
 impl DocRoot {
-    /// The root of a checked document, read from its first token in O(1).
+    /// The root of a checked plain document, read from its first token in
+    /// O(1).
     fn of(doc: &[u8]) -> Result<DocRoot, DocError> {
-        let wide_doc = DocError::TooLarge { bytes: doc.len() };
         let (value, _) = read_value(&doc[HEADER_LEN..], Dict::empty(), 0);
-        match Root::of(DocValue::of_tape(value)) {
+        DocRoot::rooted(doc, DocValue::of_tape(value), HEADER_LEN)
+    }
+
+    /// The root of a stored document, plain or interned, its bytes validated
+    /// where they entered the store: read from its table's end and its first
+    /// token, in O(1) past that validation.
+    fn of_stored(doc: &[u8]) -> Result<DocRoot, DocError> {
+        let wide_doc = DocError::TooLarge { bytes: doc.len() };
+        let tape = TapeDoc::from_validated_bytes(doc);
+        let dict_end = HEADER_LEN.checked_add(tape.dict().bytes().len()).ok_or(wide_doc)?;
+        debug_assert_eq!(doc.get(HEADER_LEN..dict_end), Some(tape.dict().bytes()));
+        DocRoot::rooted(doc, DocValue::of_tape(tape.root_ref()), dict_end)
+    }
+
+    fn rooted(doc: &[u8], value: DocValue<'_>, dict_end: usize) -> Result<DocRoot, DocError> {
+        let wide_doc = DocError::TooLarge { bytes: doc.len() };
+        let dict_end = u32::try_from(dict_end).map_err(|_| wide_doc)?;
+        match Root::of(value) {
             Root::Atom(atom) => {
                 let region_at = u32::try_from(doc.len()).map_err(|_| wide_doc)?;
-                Ok(DocRoot { origin: Origin::Atom(atom), region_at })
+                Ok(DocRoot { origin: Origin::Atom(atom), region_at, dict_end })
             }
             Root::Tape { source, opener } => {
                 let body_end = u32::try_from(source.region.len()).map_err(|_| wide_doc)?;
                 let region_at = doc.len().checked_sub(source.region.len()).ok_or(wide_doc)?;
                 let region_at = u32::try_from(region_at).map_err(|_| wide_doc)?;
-                Ok(DocRoot { origin: Origin::Tape { opener, body_end }, region_at })
+                Ok(DocRoot { origin: Origin::Tape { opener, body_end }, region_at, dict_end })
             }
             // A document's bytes are tape form; a tree is refused, typed.
             Root::Tree(_) => Err(DocError::NonCanonical("tree form")),
         }
     }
 
-    /// The root's region, re-sliced from the document in O(1).
+    /// The root's region and the document's table, re-sliced in O(1).
     fn source(self, doc: &[u8]) -> TapeSource<'_> {
-        TapeSource { region: &doc[wide(self.region_at)..], dict: Dict::empty() }
+        let dict = Dict::of_table(&doc[HEADER_LEN..wide(self.dict_end)]);
+        TapeSource { region: &doc[wide(self.region_at)..], dict }
     }
 }
 
@@ -1081,30 +1118,14 @@ impl OwnedEmit<Measure> {
     /// step records the three option lengths; a later step with others is
     /// refused.
     pub fn step(mut self, opts: &SerializeOpts<'_>, budget: StepBudget) -> MeasureStep {
-        let lengths = OptsLen::of(opts);
-        // Planted: a changed option length is accepted.
-        let unchecked = cfg!(inf_canary_ser_options_unchecked);
-        if !unchecked && self.phase.opts_len.is_some_and(|recorded| recorded != lengths) {
-            return MeasureStep::Refused(self, EmitError::OptionsChanged);
+        match self.phase.advance(&self.doc, opts, budget) {
+            Err(error) => MeasureStep::Refused(self, error),
+            Ok(None) => MeasureStep::Yield(self),
+            Ok(Some(length)) => MeasureStep::Measured(OwnedEmit {
+                phase: self.phase.into_emit(OptsLen::of(opts), length),
+                doc: self.doc,
+            }),
         }
-        if self.phase.counted.total().is_none() {
-            return MeasureStep::Refused(self, EmitError::LengthOverflow);
-        }
-        self.phase.opts_len = Some(lengths);
-        let Measure { emitter, root, counted, .. } = &mut self.phase;
-        let end = measure_step(emitter, root.source(&self.doc), opts, counted, budget);
-        let Some(length) = self.phase.counted.total() else {
-            return MeasureStep::Refused(self, EmitError::LengthOverflow);
-        };
-        if end == EmitStep::Yield {
-            return MeasureStep::Yield(self);
-        }
-        let Measure { mut emitter, root, .. } = self.phase;
-        emitter.begin(root.origin, 0);
-        MeasureStep::Measured(OwnedEmit {
-            phase: Emit { emitter, root, opts_len: lengths, length, emitted: 0 },
-            doc: self.doc,
-        })
     }
 
     /// What the check's last step examined.
@@ -1145,25 +1166,213 @@ impl OwnedEmit<Emit> {
         sink: &mut impl EmitSink,
         budget: StepBudget,
     ) -> Result<EmitStep, EmitError> {
+        self.phase.advance(&self.doc, opts, sink, budget)
+    }
+
+    /// String source bytes the last emit step examined.
+    #[cfg(any(test, fuzzing))]
+    #[doc(hidden)]
+    pub fn examined(&self) -> usize {
+        self.phase.emitter.examined()
+    }
+}
+
+impl Measure {
+    /// One measure step over `doc`, the bytes the root was read from: the
+    /// measured length once the walk ends. The first step records the three
+    /// option lengths; a later step with others is refused before it walks.
+    fn advance(
+        &mut self,
+        doc: &[u8],
+        opts: &SerializeOpts<'_>,
+        budget: StepBudget,
+    ) -> Result<Option<u64>, EmitError> {
+        let lengths = OptsLen::of(opts);
         // Planted: a changed option length is accepted.
         let unchecked = cfg!(inf_canary_ser_options_unchecked);
-        if !unchecked && self.phase.opts_len != OptsLen::of(opts) {
+        if !unchecked && self.opts_len.is_some_and(|recorded| recorded != lengths) {
             return Err(EmitError::OptionsChanged);
         }
-        let source = self.phase.root.source(&self.doc);
-        let mut counted = Counted { sink, bytes: CountingSink::starting_at(self.phase.emitted) };
+        if self.counted.total().is_none() {
+            return Err(EmitError::LengthOverflow);
+        }
+        self.opts_len = Some(lengths);
+        let source = self.root.source(doc);
+        let end = measure_step(&mut self.emitter, source, opts, &mut self.counted, budget);
+        let length = self.counted.total().ok_or(EmitError::LengthOverflow)?;
+        Ok((end == EmitStep::Done).then_some(length))
+    }
+
+    /// The ended measure's walk, at the root again for its emit.
+    fn into_emit(self, opts_len: OptsLen, length: u64) -> Emit {
+        let Measure { mut emitter, root, .. } = self;
+        emitter.begin(root.origin, 0);
+        Emit { emitter, root, opts_len, length, emitted: 0 }
+    }
+}
+
+impl Emit {
+    /// One emit step over `doc` into `sink`, counted against the measured
+    /// length. Option lengths other than the measure's are refused, and
+    /// nothing is written.
+    fn advance(
+        &mut self,
+        doc: &[u8],
+        opts: &SerializeOpts<'_>,
+        sink: &mut impl EmitSink,
+        budget: StepBudget,
+    ) -> Result<EmitStep, EmitError> {
+        // Planted: a changed option length is accepted.
+        let unchecked = cfg!(inf_canary_ser_options_unchecked);
+        if !unchecked && self.opts_len != OptsLen::of(opts) {
+            return Err(EmitError::OptionsChanged);
+        }
+        let source = self.root.source(doc);
+        let mut counted = Counted { sink, bytes: CountingSink::starting_at(self.emitted) };
         let end = if opts.is_compact() {
-            self.phase.emitter.step::<_, false>(source, opts, &mut counted, budget)
+            self.emitter.step::<_, false>(source, opts, &mut counted, budget)
         } else {
-            self.phase.emitter.step::<_, true>(source, opts, &mut counted, budget)
+            self.emitter.step::<_, true>(source, opts, &mut counted, budget)
         };
         let emitted = counted.bytes.total().ok_or(EmitError::LengthMismatch)?;
-        self.phase.emitted = emitted;
-        let length = self.phase.length;
-        if emitted > length || (end == EmitStep::Done && emitted != length) {
+        self.emitted = emitted;
+        if emitted > self.length || (end == EmitStep::Done && emitted != self.length) {
             return Err(EmitError::LengthMismatch);
         }
         Ok(end)
+    }
+}
+
+/// A stored document's serialization in steps, its bytes lent to each step
+/// (ADR-0212 D2, D9): a read hold keeps the version's bytes unchanged at one
+/// address between steps, so a step borrows them, measures or emits, and
+/// gives them back, and the walk keeps positions, never a borrow. The same
+/// measure and emit phases and walk as [`OwnedEmit`]; no check phase, since
+/// a stored document was validated where it entered the store. Plain and
+/// interned documents both.
+pub struct LentEmit<P> {
+    /// The lent document's length: each step is lent the same document.
+    doc_len: usize,
+    phase: P,
+}
+
+impl<P: core::fmt::Debug> core::fmt::Debug for LentEmit<P> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LentEmit")
+            .field("doc_bytes", &self.doc_len)
+            .field("phase", &self.phase)
+            .finish()
+    }
+}
+
+/// One lent measure step's outcome.
+#[derive(Debug)]
+pub enum LentMeasureStep {
+    /// A budget is spent; step again.
+    Yield(LentEmit<Measure>),
+    /// The length is known: the emit may begin, at the root again.
+    Measured(LentEmit<Emit>),
+    /// Nothing was counted; the measure is handed back as it was.
+    Refused(LentEmit<Measure>, EmitError),
+}
+
+impl<P> LentEmit<P> {
+    fn lent(&self, doc: &[u8]) {
+        debug_assert_eq!(doc.len(), self.doc_len, "a step is lent another document");
+    }
+}
+
+impl LentEmit<Measure> {
+    /// Begins at a stored document's root: `doc` is its bytes (header,
+    /// interned-key table, body), validated where they entered the store.
+    /// Nothing is walked.
+    ///
+    /// # Errors
+    /// `NonCanonical` for a tree-form root, `TooLarge` past `u32` positions.
+    pub fn new(doc: &[u8]) -> Result<LentEmit<Measure>, DocError> {
+        let root = DocRoot::of_stored(doc)?;
+        let mut emitter = Emitter::new();
+        // A tape root opens the document's key table, whose entries the walk
+        // keeps as positions.
+        match root.origin {
+            Origin::Tape { opener, .. } => emitter
+                .root(opener, root.source(doc), 0)
+                .map_err(|_| DocError::TooLarge { bytes: doc.len() })?,
+            Origin::Atom(_) => emitter.begin(root.origin, 0),
+        }
+        let phase = Measure {
+            emitter,
+            root,
+            counted: CountingSink::default(),
+            opts_len: None,
+            #[cfg(any(test, fuzzing))]
+            checked: crate::tape::CheckTally::default(),
+        };
+        Ok(LentEmit { doc_len: doc.len(), phase })
+    }
+
+    /// One step of the measure over `doc`, lent for this step.
+    pub fn step(
+        mut self,
+        doc: &[u8],
+        opts: &SerializeOpts<'_>,
+        budget: StepBudget,
+    ) -> LentMeasureStep {
+        self.lent(doc);
+        match self.phase.advance(doc, opts, budget) {
+            Err(error) => LentMeasureStep::Refused(self, error),
+            Ok(None) => LentMeasureStep::Yield(self),
+            Ok(Some(length)) => LentMeasureStep::Measured(LentEmit {
+                doc_len: self.doc_len,
+                phase: self.phase.into_emit(OptsLen::of(opts), length),
+            }),
+        }
+    }
+}
+
+/// The fields `owned_bytes` passes over own no heap: each is `Copy`, which
+/// no type that owns an allocation can be.
+const _: () = {
+    const fn copy<T: Copy>() {}
+    copy::<WalkFrame>();
+    copy::<Pending>();
+    copy::<DocRoot>();
+    copy::<OptsLen>();
+};
+
+impl LentEmit<Emit> {
+    /// The length the emit pass writes: a RESP bulk's length.
+    pub fn length(&self) -> u64 {
+        self.phase.length
+    }
+
+    /// The heap bytes the emit keeps for its stream's life, a stream's own
+    /// bytes (ADR-0229 D9): its walk's frames and, interned, its key
+    /// table's places, each vector's capacity by its element's size. The
+    /// measure that ended in this emit sized them and the emit re-roots
+    /// the same walk, whose `begin` keeps its allocation, so no emit step
+    /// grows them: the sum read here at the measure's end holds to the end.
+    pub fn owned_bytes(&self) -> u64 {
+        let LentEmit { doc_len: _, phase } = self;
+        let Emit { emitter, root: _, opts_len: _, length: _, emitted: _ } = phase;
+        emitter.owned_bytes()
+    }
+
+    /// One step of the emit over `doc`, lent for this step, into `sink`:
+    /// [`OwnedEmit`]'s step and its bounds.
+    ///
+    /// # Errors
+    /// `OptionsChanged` for option lengths other than the measure's;
+    /// `LengthMismatch` past the measured length.
+    pub fn step(
+        &mut self,
+        doc: &[u8],
+        opts: &SerializeOpts<'_>,
+        sink: &mut impl EmitSink,
+        budget: StepBudget,
+    ) -> Result<EmitStep, EmitError> {
+        self.lent(doc);
+        self.phase.advance(doc, opts, sink, budget)
     }
 
     /// String source bytes the last emit step examined.

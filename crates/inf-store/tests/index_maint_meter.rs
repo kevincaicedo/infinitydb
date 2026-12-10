@@ -33,7 +33,7 @@ use inf_doc::{CanonicalDoc, DocLimits, HEADER_LEN, JsonParser, Number, ScalarPat
 use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_store::{
-    AttachState, BackfillBudget, BackfillTickStats, COLLISION_KEY_PREFIX, CellStore, EvictBudget,
+    AttachState, BackfillBudget, BackfillTickStats, COLLISION_KEY_PREFIX, EvictBudget,
     EvictionPolicy, ExpireCond, ExpiryBudget, FIRST_NAMED_NS_ID, IdxLog, IdxMaintRefusal, IndexId,
     IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, InternalDeadline,
     JsonSetOptions, KeyHasher, Keyspace, MaintLimits, NsId, NsMode, NsSpec, OpError, OrderedCursor,
@@ -87,7 +87,10 @@ fn declare(ks: &mut Keyspace, id: u32, path: &str) {
 /// empty store and walked by one tick before any write: a queued index
 /// measures no write, so a row green only because its index waits is red here.
 fn keyspace(paths: &[String]) -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let ids = 1..=u32::try_from(paths.len()).expect("few indexes");
     for (id, path) in ids.clone().zip(paths) {
         declare(&mut ks, id, path);
@@ -112,7 +115,7 @@ fn degraded(ks: &Keyspace, indexes: usize) -> Vec<u32> {
 fn bracketed<R>(
     ks: &mut Keyspace,
     path: Option<(&str, WriteClass)>,
-    mutate: impl FnOnce(&mut CellStore) -> R,
+    mutate: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
 ) -> Result<R, IdxMaintRefusal> {
     let mutation = path.map(|(path, class)| PathMutation {
         program: compile(path.as_bytes()).expect("path compiles"),
@@ -126,7 +129,7 @@ fn bracketed<R>(
             return Err(refusal);
         }
     };
-    let result = mutate(ks.db_mut(0));
+    let result = mutate(&mut ks.db_mut(0));
     ks.idx_bracket_commit(NS, bracket);
     ks.idx_bracket_exit(NS);
     Ok(result)
@@ -249,7 +252,8 @@ fn a_key_past_the_ceiling_is_refused_and_nothing_degrades() {
         let mut ks = star_indexes(indexes);
         let answer = set_root_answer(&mut ks, &parse(&array(zeros, "0")));
         assert_refused(&mut ks, answer, indexes, 1);
-        let read = ks.db_mut(0).json_get(KEY, NOW).expect("a read");
+        let mut store = ks.db_mut(0);
+        let read = store.json_get(KEY, NOW).expect("a read");
         assert!(read.is_none(), "the key stays absent");
         assert_eq!(del(&mut ks), Ok(false), "a removal is never refused");
     }
@@ -692,11 +696,15 @@ fn noted_beside(dying: &[u8], aliases: &[Vec<u8>]) -> Keyspace {
 
 /// A bracket over `dying` and `k1` noting the build, the gate evicting
 /// `dying`, then `body`.
-fn gate_in_noted_bracket(ks: &mut Keyspace, dying: &[u8], body: impl FnOnce(&mut CellStore)) {
+fn gate_in_noted_bracket(
+    ks: &mut Keyspace,
+    dying: &[u8],
+    body: impl FnOnce(&mut inf_store::StoreMut<'_>),
+) {
     ks.idx_bracket_enter(NS).expect("the guard is free");
     let bracket = ks.idx_bracket_begin(NS, &[dying, b"k1"], None).expect("admitted");
     gate_evicts_volatile(ks);
-    body(ks.db_mut(0));
+    body(&mut ks.db_mut(0));
     ks.idx_bracket_commit(NS, bracket);
     ks.idx_bracket_exit(NS);
 }
@@ -1287,7 +1295,7 @@ fn a_patch_is_not_declined_for_the_build() {
 fn bracketed_keys<R>(
     ks: &mut Keyspace,
     keys: &[&[u8]],
-    body: impl FnOnce(&mut CellStore) -> R,
+    body: impl FnOnce(&mut inf_store::StoreMut<'_>) -> R,
 ) -> Result<R, IdxMaintRefusal> {
     ks.idx_bracket_enter(NS).expect("the guard is free");
     let bracket = match ks.idx_bracket_begin(NS, keys, None) {
@@ -1297,7 +1305,7 @@ fn bracketed_keys<R>(
             return Err(refusal);
         }
     };
-    let result = body(ks.db_mut(0));
+    let result = body(&mut ks.db_mut(0));
     ks.idx_bracket_commit(NS, bracket);
     ks.idx_bracket_exit(NS);
     Ok(result)
@@ -1432,7 +1440,10 @@ fn a_refused_build_share_is_noted_at_every_admit() {
 /// index 1 on `$.h[*]` at ordinal 1, converged: the lower id walks first
 /// (ADR-0227 D16), so the builder's ordinal is below the holder's.
 fn building_below_holder() -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for key in [&b"d0"[..], b"d1", b"d2"] {
         put(&mut ks, key, r#"{"h":[0]}"#);
     }
@@ -2115,7 +2126,10 @@ fn a_move_counts_at_the_namespace_b() {
 /// A store holding `json`, then index 1 on `first` built to `Ready`, then
 /// index 2 on `second` ticked until its build can only have ended.
 fn built_in_turn(json: &str, first: &str, second: &str) -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     set_root(&mut ks, &parse(json));
     for (id, path) in [(1, first), (2, second)] {
         declare(&mut ks, id, path);
@@ -2343,7 +2357,8 @@ const SLICE: BackfillBudget = BackfillBudget { max_docs: 1, max_steps: 1 };
 /// declared over `$.a[*]` and `$.b`, alternately.
 fn in_turn(docs: u64, ids: &[u32], max_matches: u32) -> Keyspace {
     let cfg = StoreConfig { doc_max_path_matches: max_matches, ..StoreConfig::default() };
-    let mut ks = Keyspace::new(cfg);
+    let mut ks =
+        Keyspace::new(cfg, &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0);
     for (key, n) in in_turn_docs(docs) {
         put(&mut ks, &key, &format!(r#"{{"a":[{n}],"b":{n}}}"#));
     }
@@ -2377,7 +2392,7 @@ fn put(ks: &mut Keyspace, key: &[u8], json: &str) {
 }
 
 /// The store of `ns`: a numbered database, or a named store created first.
-fn store_mut(ks: &mut Keyspace, ns: u32) -> &mut CellStore {
+fn store_mut(ks: &mut Keyspace, ns: u32) -> inf_store::StoreMut<'_> {
     match ns {
         ns if ns < FIRST_NAMED_NS_ID => ks.db_mut(ns as usize),
         ns => ks.ns_store_mut(NsId(ns)).expect("a named store created first"),
@@ -2503,7 +2518,10 @@ fn a_stores_next_walk_begins_in_the_tick_its_last_ends() {
 /// and one job: index `n + 1` on store `n`'s `$.b`, declared after the writes.
 fn one_job_a_store(docs: u64) -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for n in 0..u32::try_from(INDEXES).expect("few") {
         if n >= FIRST_NAMED_NS_ID {
             let name = format!("s{n}").into_bytes();
@@ -2518,7 +2536,7 @@ fn one_job_a_store(docs: u64) -> Keyspace {
             };
             ks.ns_create(spec, &census).expect("a named store");
         }
-        let store = match n {
+        let mut store = match n {
             n if n < FIRST_NAMED_NS_ID => ks.db_mut(n as usize),
             n => ks.ns_store_mut(NsId(n)).expect("created"),
         };
@@ -2573,7 +2591,10 @@ fn a_tick_of_64_stores_picks_once_a_slice() {
 /// past the match cap, and index 3's walk of database 2 ends.
 #[test]
 fn a_ticks_parks_and_owed_walks_are_counted_after_its_slices() {
-    let mut ks = Keyspace::new(StoreConfig { doc_max_path_matches: 4, ..StoreConfig::default() });
+    let mut ks = Keyspace::new(
+        StoreConfig { doc_max_path_matches: 4, ..StoreConfig::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for n in 0..4 {
         put_in(&mut ks, 0, format!("d{n}").as_bytes(), &format!(r#"{{"b":{n}}}"#));
     }
@@ -2685,7 +2706,10 @@ fn a_restart_queues_a_loss_at_its_generation() {
 #[test]
 fn a_store_materialized_after_its_index_is_ready_walks_it() {
     let (db, id) = (NsId(3), IndexId(1));
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.idx_create(IndexSpec {
         id,
         generation: 1,
@@ -2795,7 +2819,10 @@ fn the_hopeless_index_parks_alone() {
     for (hopeless, max_matches) in [("$.x[*].zz", 4_096), ("$.m[*]", 512)] {
         for hopeless_id in [1, 2] {
             let cfg = StoreConfig { doc_max_path_matches: max_matches, ..StoreConfig::default() };
-            let mut ks = Keyspace::new(cfg);
+            let mut ks = Keyspace::new(
+                cfg,
+                &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            );
             let json = format!(r#"{{"x":{},"m":{},"y":7}}"#, array(1_100, "0"), array(600, "1"));
             set_root(&mut ks, &parse(&json));
             ks.db_mut(0).maint_limits_for_test(LOWERED);
@@ -2875,7 +2902,10 @@ fn a_lost_bracket_s_noted_build_walks_again_and_parks_at_its_document() {
 fn a_walk_its_reap_parked_is_never_published() {
     for by_meter in [true, false] {
         let doc_max_path_matches = if by_meter { 1_024 } else { 4 };
-        let mut ks = Keyspace::new(StoreConfig { doc_max_path_matches, ..StoreConfig::default() });
+        let mut ks = Keyspace::new(
+            StoreConfig { doc_max_path_matches, ..StoreConfig::default() },
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         set_root(&mut ks, &parse(r#"{"a":[0,1,2,3,4,5,6,7]}"#));
         expire_soon(&mut ks, KEY);
         if by_meter {
@@ -2905,7 +2935,10 @@ fn put_docs(ks: &mut Keyspace, prefix: &str, count: usize, elements: &str) {
 /// budget and one unit's (ADR-0227 D20 rule 1).
 #[test]
 fn a_tick_spends_its_units_and_one_more() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let elements = (0..200).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
     put_docs(&mut ks, "d", 4, &elements);
     expire_soon(&mut ks, b"d3");
@@ -2933,7 +2966,10 @@ fn a_tick_spends_its_units_and_one_more() {
 /// (2²² / (4,096 × 2 × 22)); weighing the found alone, 45.
 #[test]
 fn a_reap_weighs_the_entries_it_offers() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let elements = (0..4_096).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
     put_docs(&mut ks, "d", 64, &elements);
     declare(&mut ks, 2, "$.v[*]");
@@ -2959,7 +2995,10 @@ fn a_reap_weighs_the_entries_it_offers() {
 /// 21 units, so a tick of 2²² walks at most 47 (2²² / (4,096 × 22)).
 #[test]
 fn a_tick_weighs_the_entries_it_offers() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let elements = (0..4_096).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
     put_docs(&mut ks, "d", 64, &elements);
     declare(&mut ks, 1, "$.v[*]");
@@ -2974,7 +3013,10 @@ fn a_tick_weighs_the_entries_it_offers() {
 /// tree. Each is weighed, found and inserts nothing: ≤ 47 a tick.
 #[test]
 fn a_tick_weighs_an_entry_its_tree_holds() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     put_docs(&mut ks, "d", 64, "");
     declare(&mut ks, 1, "$.v[*]");
     assert_eq!(ks.idx_backfill_tick(NOW, ONE_DOC).docs_scanned, 1, "VACUOUS: a tick of one");
@@ -2990,7 +3032,10 @@ fn a_tick_weighs_an_entry_its_tree_holds() {
 /// and ends in at most four ticks (ADR-0227 D20 rule 2).
 #[test]
 fn a_group_past_the_budget_ends() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let groups = group_count(&mut ks);
     // The cursor's last group: the walk ends in the tick of its last unit.
     let elements = (0..200).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
@@ -3026,7 +3071,10 @@ fn put_numbered(ks: &mut Keyspace, keys: &[Vec<u8>]) -> Vec<(Vec<u8>, i64)> {
 #[test]
 fn a_tick_ended_inside_a_group_resumes_by_hash() {
     for reversed in [false, true] {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let groups = group_count(&mut ks);
         let mut keys = keys_in_group("u", 2, groups, 3);
         if reversed {
@@ -3049,7 +3097,10 @@ fn a_tick_ended_inside_a_group_resumes_by_hash() {
 /// passed whole, and the walk converges with both (ADR-0227 D20 rule 2).
 #[test]
 fn two_keys_of_a_hash_pass_as_one_unit() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let (a, b, c) = (alias_key(7, 1), alias_key(7, 2), alias_key(7, 3));
     let docs = put_numbered(&mut ks, &[a.clone(), b.clone()]);
     declare(&mut ks, 1, "$.a[*]");
@@ -3070,7 +3121,10 @@ fn two_keys_of_a_hash_pass_as_one_unit() {
 #[test]
 fn a_unit_whose_member_is_reaped_walks_its_live_one() {
     for expired in [1, 2] {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let (a, b) = (alias_key(9, 1), alias_key(9, 2));
         let docs = put_numbered(&mut ks, &[a.clone(), b.clone()]);
         let (dead, live) = if expired == 1 { (&a, &docs[1]) } else { (&b, &docs[0]) };
@@ -3088,7 +3142,10 @@ fn a_unit_whose_member_is_reaped_walks_its_live_one() {
 /// read masked, and the walk converges over what the writes made.
 #[test]
 fn a_flush_under_a_walk_masks_its_position() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for n in 0..2_000 {
         put_string(&mut ks, format!("s{n}").as_bytes());
     }
@@ -3448,7 +3505,10 @@ fn put_expiring_by(ks: &mut Keyspace, db: u32, count: usize, after_ms: impl Fn(u
 /// One death's charges under `$.v[*]`: a tick's run over one expired
 /// document of [`put_expiring`]'s shape, in a store of its own.
 fn one_death_charges() -> u64 {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare_converged(&mut ks, 0, 1, "$.v[*]");
     put_expiring(&mut ks, 0, 1);
     let mut run = ks.death_run();
@@ -3464,7 +3524,10 @@ fn one_death_charges() -> u64 {
 #[test]
 fn a_run_of_deaths_stops_at_its_budget() {
     let charges = one_death_charges();
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare_converged(&mut ks, 0, 1, "$.v[*]");
     put_expiring(&mut ks, 0, 600);
     ks.death_run_for_test(2 * charges);
@@ -3498,7 +3561,10 @@ fn a_run_of_deaths_stops_at_its_budget() {
 fn a_run_spent_on_its_last_needed_death_is_not_cut() {
     let charges = one_death_charges();
     for (exact, cut) in [(true, 0), (false, 1)] {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         declare_converged(&mut ks, 0, 1, "$.v[*]");
         put_expiring(&mut ks, 0, 4);
         ks.death_run_for_test(charges);
@@ -3512,7 +3578,10 @@ fn a_run_spent_on_its_last_needed_death_is_not_cut() {
         assert_eq!(ks.death_runs_cut(), cut, "a gate's run cut where its limit is passed");
     }
     for (expiring, cut) in [(2, 0), (3, 1)] {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         declare_converged(&mut ks, 0, 1, "$.v[*]");
         put_expiring(&mut ks, 0, expiring);
         ks.death_run_for_test(2 * charges);
@@ -3537,7 +3606,10 @@ fn a_run_over_a_watermark_no_policy_evicts_toward_is_not_cut() {
     for (node, evicting, cut) in
         [(true, false, 0), (true, true, 1), (false, false, 0), (false, true, 1)]
     {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let db = if node { 0 } else { FIRST_NAMED_NS_ID };
         let policy =
             if evicting { EvictionPolicy::AllKeysRandom } else { EvictionPolicy::NoEviction };
@@ -3584,7 +3656,10 @@ fn a_run_over_a_watermark_with_no_candidate_left_is_not_cut() {
     let elements = (0..64).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
     let live = format!(r#"{{"v":[{elements}]}}"#);
     for (node, volatile) in [(true, true), (true, false), (false, true), (false, false)] {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let db = if node { 0 } else { FIRST_NAMED_NS_ID };
         let policy =
             if volatile { EvictionPolicy::VolatileLru } else { EvictionPolicy::AllKeysLru };
@@ -3619,7 +3694,10 @@ fn a_run_over_a_watermark_with_no_candidate_left_is_not_cut() {
         assert_eq!(ks.death_runs_cut(), u64::from(!volatile), "{red}");
     }
     for volatile in [true, false] {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         declare_converged(&mut ks, 0, 1, "$.v[*]");
         put_expiring(&mut ks, 0, 1);
         put_in(&mut ks, 0, b"live", &live);
@@ -3642,7 +3720,10 @@ fn a_run_over_a_watermark_with_no_candidate_left_is_not_cut() {
 #[test]
 fn a_slot_whose_last_fire_spent_the_run_cuts_the_tick() {
     let charges = one_death_charges();
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare_converged(&mut ks, 0, 1, "$.v[*]");
     put_expiring_by(&mut ks, 0, 6, |n| n + 1);
     ks.death_run_for_test(2 * charges);
@@ -3668,7 +3749,10 @@ fn a_slot_whose_last_fire_spent_the_run_cuts_the_tick() {
 fn a_reap_in_the_eviction_window_that_spends_the_run_is_its_last_death() {
     let charges = one_death_charges();
     for expired in [2, 6] {
-        let mut ks = Keyspace::new(StoreConfig::default());
+        let mut ks = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         declare_converged(&mut ks, 0, 1, "$.v[*]");
         put_expiring(&mut ks, 0, expired);
         let live: Vec<Vec<u8>> = (0..4).map(|n| format!("l{n}").into_bytes()).collect();
@@ -3695,7 +3779,10 @@ fn a_reap_in_the_eviction_window_that_spends_the_run_is_its_last_death() {
 fn a_run_of_deaths_is_one_budget_a_tick() {
     let charges = one_death_charges();
     let wheel_nodes_max = WheelNodesMax::new(4).expect("under the width bound");
-    let mut ks = Keyspace::new(StoreConfig { wheel_nodes_max, ..StoreConfig::default() });
+    let mut ks = Keyspace::new(
+        StoreConfig { wheel_nodes_max, ..StoreConfig::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for db in 0..2 {
         declare_converged(&mut ks, db, db + 1, "$.v[*]");
         put_expiring(&mut ks, db, 40);

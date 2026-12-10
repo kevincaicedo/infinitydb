@@ -1,4 +1,4 @@
-//! Review harness: Redis semantic conformance of `CellStore::get_range`.
+//! Review harness: Redis semantic conformance of `StoreMut::get_range`.
 //!
 //! Goal and method: `GETRANGE` is declared `full` in the CI-enforced compat
 //! matrix, so its behavior must be contract-equivalent to Redis. This test
@@ -8,16 +8,20 @@
 //! The oracle was established by byte-diffing a live `redis-server 8.0.5`.
 
 use inf_foundation::time::Nanos;
-use inf_store::{CellStore, InstanceIssuer, SetOptions, StoreConfig};
+use inf_store::{SetOptions, StoreConfig};
 
 fn now() -> Nanos {
     Nanos(1_000_000)
 }
 
-fn store_with(value: &[u8]) -> CellStore {
-    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
-    store.set(b"s", value, SetOptions::default(), now()).expect("set");
-    store
+/// Database 0 of the returned keyspace holds `s` = `value` (ADR-0224 D3).
+fn store_with(value: &[u8]) -> inf_store::Keyspace {
+    let mut keyspace = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    keyspace.db_mut(0).set(b"s", value, SetOptions::default(), now()).expect("set");
+    keyspace
 }
 
 /// Redis `getrangeCommand` (t_string.c), transcribed. The first clause is the
@@ -39,7 +43,8 @@ fn redis_get_range(value: &[u8], start: i64, end: i64) -> &[u8] {
 #[test]
 fn rv_f_l00_06_getrange_wholly_negative_inverted_range_returns_data() {
     // The minimal witness: an 11-byte value with both indices below -len.
-    let mut store = store_with(b"Hello World");
+    let mut keyspace = store_with(b"Hello World");
+    let mut store = keyspace.db_mut(0);
     let got = store.get_range(b"s", -100, -200, now()).expect("string");
     assert_eq!(
         got,
@@ -55,10 +60,11 @@ fn rv_f_l00_06_getrange_matches_redis_over_the_whole_index_grid() {
     // several value lengths, so the report can state the exact divergent set.
     let mut divergences = Vec::new();
     for value in [b"".as_slice(), b"a", b"ab", b"Hello World"] {
-        let mut store = store_with(value);
+        let mut keyspace = store_with(value);
         for start in -14i64..=14 {
             for end in -14i64..=14 {
-                let got = store.get_range(b"s", start, end, now()).expect("string").to_vec();
+                let got =
+                    keyspace.db_mut(0).get_range(b"s", start, end, now()).expect("string").to_vec();
                 let want = redis_get_range(value, start, end);
                 if got != want {
                     divergences.push(format!(

@@ -14,7 +14,8 @@ use inf_wire::{Domain, Refusal};
 
 #[cfg(feature = "doc")]
 use super::json_gather::{GatherTarget, json_gather};
-use super::scatter::send_whole;
+use super::scatter::{send_streamed, send_whole};
+use super::stream_consumer::take_entry;
 use super::*;
 use crate::control::{CkptCredit, CkptTarget, DdlNotice, DdlTicket};
 
@@ -261,8 +262,17 @@ pub(super) async fn dispatch_ns<'u, O: PlaneObserver + 'static, F: SegmentFs + C
             return true;
         }
         if owner.0 != shared.cell.0 {
+            // A `STREAMED` row takes its connection's stream entry before
+            // its send, as in a numbered database (ADR-0229 D5).
             let scope = ScatterScope::Ns(ns);
-            pending.push_back(send_whole(shared, units, owner, proto, db, scope, argv).await);
+            let streamed = meta.flags.contains(CmdFlags::STREAMED);
+            let reply = match if streamed { take_entry(shared, key) } else { None } {
+                Some(entry) => {
+                    send_streamed(shared, units, key, owner, proto, db, scope, argv, entry).await
+                }
+                None => send_whole(shared, units, owner, proto, db, scope, argv).await,
+            };
+            pending.push_back(reply);
             return true;
         }
     }
@@ -1143,7 +1153,11 @@ async fn fan_leg<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
             shared.recycle_reply_buf(reply.into_bytes());
             LegOutcome::Refused(error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED))
         }
-        OwnedOutcome::Int(_) | OwnedOutcome::Nil | OwnedOutcome::Bool(_) | OwnedOutcome::Err(_) => {
+        OwnedOutcome::Int(_)
+        | OwnedOutcome::Nil
+        | OwnedOutcome::Bool(_)
+        | OwnedOutcome::Err(_)
+        | OwnedOutcome::Stream { .. } => {
             LegOutcome::Refused(error_reply(shared, proto, CROSS_CELL_EXECUTION_FAILED))
         }
     }
@@ -1668,7 +1682,11 @@ mod tests {
     const PEER: CellId = CellId(1);
     /// Four credits a peer: three a general send may take, and the publish
     /// fan's one (ADR-0192 D2).
-    const MESH: MeshConfig = MeshConfig { ring_capacity: 16, data_credits: 4 };
+    const MESH: MeshConfig = MeshConfig {
+        ring_capacity: 16,
+        data_credits: 4,
+        progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+    };
 
     /// A gate of cell 0 with eight units.
     fn gate() -> RefCell<FabricGate<OwnedOutcome>> {
@@ -1887,7 +1905,7 @@ mod tests {
         assert_eq!(legs_refused.get(), 0, "the leg was refused the fan's credit");
         shared.fabric.borrow_mut().flush();
         let (mut keys, mut read) = (Vec::new(), Vec::new());
-        peer.shared.fabric.borrow_mut().drain(16, |_, op| match op {
+        peer.shared.fabric.borrow_mut().drain(16, |_, op, _| match op {
             Op::Apply { token, args, .. } => {
                 let leg = args.as_slice().first() == Some(&&b"INF.PUBFAN"[..]);
                 read.push(if leg { "leg" } else { "apply" });

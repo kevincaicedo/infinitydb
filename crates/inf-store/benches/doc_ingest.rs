@@ -15,7 +15,7 @@ use std::hint::black_box;
 
 use inf_doc::{CanonicalDoc, JsonParser};
 use inf_foundation::time::Nanos;
-use inf_store::{CellStore, InstanceIssuer, JsonSetOptions, SetOptions, StoreConfig};
+use inf_store::{JsonSetOptions, SetOptions, StoreConfig};
 
 #[allow(dead_code, unused_imports)] // shared generator also contains its CLI and witness tests
 #[path = "../../../bins/inf-bench/src/doc_corpus.rs"]
@@ -36,7 +36,11 @@ fn bench_doc_ingest(c: &mut Criterion) {
         b.iter(|| black_box(parser.parse(black_box(text.as_bytes()))).expect("parses"))
     });
     group.bench_function("store_set", |b| {
-        let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace_store.db_mut(0);
         let mut i = 0u64;
         b.iter(|| {
             // Rotate a small key set so the row measures steady-state
@@ -47,7 +51,11 @@ fn bench_doc_ingest(c: &mut Criterion) {
         })
     });
     group.bench_function("json_set_prebuilt", |b| {
-        let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace_store.db_mut(0);
         let mut i = 0u64;
         b.iter(|| {
             let key = [b'j', (i % 251) as u8];
@@ -56,7 +64,11 @@ fn bench_doc_ingest(c: &mut Criterion) {
         })
     });
     group.bench_function("parse_plus_json_set", |b| {
-        let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace_store.db_mut(0);
         let mut i = 0u64;
         b.iter(|| {
             // A fresh output buffer per parse, as `parse` allocates one.
@@ -70,7 +82,11 @@ fn bench_doc_ingest(c: &mut Criterion) {
     // The S05-slice-2 reuse arm: one recycled parse buffer per cell — the
     // shape S11's command path will actually run.
     group.bench_function("parse_into_plus_json_set", |b| {
-        let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+        let mut keyspace_store = inf_store::Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
+        let mut store = keyspace_store.db_mut(0);
         let mut buf = Vec::new();
         let mut i = 0u64;
         b.iter(|| {

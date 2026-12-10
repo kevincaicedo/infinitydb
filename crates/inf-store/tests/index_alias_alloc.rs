@@ -42,7 +42,10 @@ fn alias_key(member: u8) -> [u8; 48] {
 }
 
 fn fixture() -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for (at, path) in PATHS.iter().enumerate() {
         let id = at as u32 + 1;
         ks.idx_create(IndexSpec {
@@ -88,7 +91,8 @@ fn reevaluation_allocations(ks: &mut Keyspace, key: &[u8]) -> u64 {
     let programs: Vec<_> = PATHS.iter().map(|p| compile(p.as_bytes()).expect("path")).collect();
     let limits = EvalLimits::default();
     let before = ALLOC.thread_allocations();
-    let read = ks.db_mut(0).json_get(key, T0).expect("read").expect("present");
+    let mut store = ks.db_mut(0);
+    let read = store.json_get(key, T0).expect("read").expect("present");
     let root_read = ALLOC.thread_allocations() - before;
     for program in &programs {
         let evaluation =

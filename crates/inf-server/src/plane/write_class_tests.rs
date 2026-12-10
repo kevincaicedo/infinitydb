@@ -278,7 +278,10 @@ fn words(argv: &[String]) -> Vec<&[u8]> {
 /// A keyspace whose index 1 on `path` was declared over an empty store and
 /// walked, so every write after it is maintained.
 fn indexed(path: &str, key_type: IndexKeyType) -> Keyspace {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     declare(&mut ks, path, key_type);
     ks
 }
@@ -328,7 +331,10 @@ fn entries(ks: &Keyspace) -> BTreeSet<(Vec<u8>, u64)> {
 
 /// What a fresh walk of `ks`'s live document derives for the index.
 fn walked(ks: &mut Keyspace, path: &str, key_type: IndexKeyType) -> BTreeSet<(Vec<u8>, u64)> {
-    let mut fresh = Keyspace::new(StoreConfig::default());
+    let mut fresh = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     if let Some(frozen) = ks.db_mut(0).json_freeze(KEY, NOW).expect("a document or none") {
         let document = CanonicalDoc::validate(&frozen).expect("a stored document");
         let set = fresh.db_mut(0).json_set(KEY, &document, Default::default(), NOW);

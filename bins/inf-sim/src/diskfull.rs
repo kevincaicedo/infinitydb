@@ -107,8 +107,10 @@ struct World {
 impl World {
     fn new(seed: u64) -> World {
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-        let mut ks =
-            Keyspace::new(StoreConfig { hasher: KeyHasher::from_seed(seed), ..Default::default() });
+        let mut ks = Keyspace::new(
+            StoreConfig { hasher: KeyHasher::from_seed(seed), ..Default::default() },
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let demote = DemotionConfig {
             mem_budget_bytes: MEM_BUDGET,
             mutable_permille: 250,

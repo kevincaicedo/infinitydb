@@ -467,6 +467,43 @@ fn main() {
         });
         std::process::exit(exit.code());
     }
+    // ADR-0229 A2: the retained account's port over the armed effect log, K39's row, the
+    // flush, expiry and write phases, the drain check and FB15/FB16's liveness counters.
+    if scenario_name == "m45-reply-retained" {
+        let run_one = inf_sim::run_reply_retained_scenario;
+        let exit = driver::run_single(seed, determinism, run_one, |report| {
+            let reached = &report.reached;
+            println!(
+                "inf-sim: scenario m45-reply-retained seed {seed:#x}: K39 frees {}, high water \
+                 {} B of bound {} B; floor frees {} of bound {}; cross-store frees {}; queue \
+                 cap frees {} with {} Queued; flush held reads {}; held retirements {}, served \
+                 {}, marked {}, turns freeing {}, held replies whole {} and refused {}, log \
+                 high water {}; engaged {:?}; counters unread: kept, result, reserve; {} steps, \
+                 hash {:#018x}",
+                reached.k39_frees,
+                reached.k39_high_water,
+                reached.k39_bound,
+                reached.floor_frees,
+                reached.floor_bound,
+                reached.cross_store_frees,
+                reached.queue_cap_frees,
+                reached.queue_waiting,
+                reached.flush_held_reads,
+                reached.held_retirements,
+                reached.served,
+                reached.asked,
+                reached.turns_freeing,
+                reached.replies_whole,
+                reached.replies_refused,
+                reached.log_high_water,
+                reached.engaged,
+                report.scheduler_steps,
+                report.trace_hash
+            );
+            Ok(())
+        });
+        std::process::exit(exit.code());
+    }
     // The M4-S21 disk-budget admission scenario (typed DISKFULL, refusal
     // purity, the compaction reserve, automatic recovery — ADR-0063).
     if scenario_name == "m4-diskfull" {
@@ -1104,7 +1141,7 @@ fn checked_cells(value: u64) -> u16 {
 fn checked_credits(fabric: inf_fabric::MeshConfig, value: u64) -> inf_fabric::MeshConfig {
     let checked =
         u32::try_from(value).map_err(|_| format!("is past {}", u32::MAX)).and_then(|credits| {
-            inf_server::checked_mesh_config(fabric.ring_capacity, credits)
+            inf_server::checked_mesh_config(fabric.ring_capacity, credits, fabric.progress_credits)
                 .map_err(|refused| refused.to_string())
         });
     match checked {

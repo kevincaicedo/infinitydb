@@ -1887,6 +1887,10 @@ impl<K: ListKey> List<K> {
     // Folded always into its key's `wake_head_at`, its one body (ADR-0211 D1).
     #[inline(always)]
     fn wake_head_in(&self, key: K) -> bool {
+        // The plant: a wake takes the key's newest wait, not its oldest.
+        if cfg!(inf_canary_reply_route_grant_newest) {
+            return self.wake_tail_in(key);
+        }
         let waker = {
             let mut nodes = self.pool.nodes.borrow_mut();
             let Some(ends) = self.queues.ends(key) else { return false };
@@ -1899,6 +1903,31 @@ impl<K: ListKey> List<K> {
             match next {
                 Some(next) => live_mut(&mut nodes, next).prev = None,
                 None => ends.tail.set(None),
+            }
+            self.queues.left(ends);
+            waker
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        true
+    }
+
+    /// The plant `grant_newest`'s wake: `key`'s tail unlinked and woken.
+    #[cold]
+    fn wake_tail_in(&self, key: K) -> bool {
+        let waker = {
+            let mut nodes = self.pool.nodes.borrow_mut();
+            let Some(ends) = self.queues.ends(key) else { return false };
+            let Some(tail) = ends.tail.get() else { return false };
+            let node = live_mut(&mut nodes, tail);
+            let waker = node.waker.take();
+            node.state = NodeState::Woken;
+            let prev = node.prev;
+            ends.tail.set(prev);
+            match prev {
+                Some(prev) => live_mut(&mut nodes, prev).next = None,
+                None => ends.head.set(None),
             }
             self.queues.left(ends);
             waker

@@ -354,6 +354,15 @@ pub const FAN_RESERVE_PER_PEER: u32 = 1;
 /// returned credit.
 pub const FABRIC_CREDITS_PER_PEER: u32 = 1024;
 
+/// Progress credits per directed cell pair of the shipped binary's mesh
+/// (ADR-0229 D3, OD-2): 16, at most 16 chunks of a pair's streams in
+/// flight at once. Unit: progress requests in flight. Owner: `infinityd`'s
+/// mesh constant, built through `checked_mesh_config`. Crossing: a stream's
+/// Next or Cancel waits for a credit in the fair cursor's turn; a data op
+/// never spends one. The shipped ring holds it beside its data credits
+/// (4,096 ≥ 2 × (1,024 + 16)).
+pub const FABRIC_PROGRESS_CREDITS_PER_PEER: u32 = 16;
+
 /// Data credits per directed cell pair at most (ADR-0177 D6): the ceiling
 /// of `d`, the credits a mesh gives each peer, which bounds the work one
 /// cell parks for one peer. Unit: data credits per directed cell pair.
@@ -364,7 +373,7 @@ pub const FABRIC_CREDITS_PER_PEER: u32 = 1024;
 pub const FABRIC_CREDITS_PER_PEER_MAX: u32 = 1_536;
 
 /// Frames of `Fmax` one origin's general data ops toward one peer hold in
-/// bytes at most, `k` (ADR-0212 D7): a pair's account admits a general op
+/// bytes at most, `k` (ADR-0229 D7): a pair's account admits a general op
 /// while its general bytes in flight and the op's encoded frame fit
 /// `k × Fmax`, or while its general lane holds none. Unit: frames of
 /// [`frame_bytes_max`] per directed cell pair. Owner: the plane's
@@ -374,7 +383,7 @@ pub const FABRIC_CREDITS_PER_PEER_MAX: u32 = 1_536;
 pub const PAIR_BYTES_FRAMES: u64 = 2;
 
 /// Argument bytes of the largest frame a plane program builds from a stored
-/// value (ADR-0212 D7), whatever `proto-max-bulk-len` says: a move's put or
+/// value (ADR-0229 D7), whatever `proto-max-bulk-len` says: a move's put or
 /// conditional delete carries a value of `MAX_VAL_LEN` and a key of
 /// `MAX_KEY_LEN`, beside fixed arguments (`INF.PUT`, a deadline, `NX`) and
 /// each argument's length varint, 128 B at most. Unit: encoded argument
@@ -388,7 +397,7 @@ pub const PROGRAM_FRAME_BYTES_MAX: usize =
 /// verb, a 20-digit deadline, `NX` and five varints fit in it.
 const PROGRAM_FRAME_FIXED_BYTES_MAX: usize = 128;
 
-/// `Fmax` (ADR-0212 D7): the encoded bytes of the largest data op this cell
+/// `Fmax` (ADR-0229 D7): the encoded bytes of the largest data op this cell
 /// sends, the larger of the parser's frame bound `max_frame_bytes` and
 /// [`PROGRAM_FRAME_BYTES_MAX`], plus the codec's per-op overhead. A client
 /// frame's arguments encode in no more bytes than its RESP frame (a length
@@ -405,7 +414,7 @@ pub const fn frame_bytes_max(max_frame_bytes: usize) -> u64 {
 }
 
 /// Data ops one cell has in flight toward its peers with their pair
-/// charges (ADR-0212 D7): each holds one data credit from its stage to its
+/// charges (ADR-0229 D7): each holds one data credit from its stage to its
 /// reply's drain, so a node of `cells` cells holds at most `(cells − 1) ×
 /// d`. The ceiling, census name `pair-charges`, filled while serving. Unit:
 /// in-flight ops per cell. Owner: the plane's `PlaneFabric`, which releases
@@ -436,8 +445,42 @@ pub(crate) const fn pair_charges(cells: u16, data_credits: u32) -> Result<Option
     }
 }
 
+/// Routes one consumer cell keeps for its streams' steps out (ADR-0229 D3, D4): one a step staged,
+/// keyed by its peer and progress token and naming the connection its result reaches, so a node of
+/// `cells` cells holds at most `(cells − 1) × progress_credits` a cell. The ceiling, census name
+/// `reply-step-routes`, filled while serving. Unit: routes per consumer cell. Owner:
+/// the plane's `PlaneFabric`. Crossing: a peer's count, tested before a step stages: the pump waits
+/// for a slot; the map's `Full` is derived never, and a mesh past
+/// [`FABRIC_PROGRESS_CREDITS_PER_PEER`] is refused at the build.
+pub const REPLY_STEP_ROUTES: Cap = Cap::entries::<
+    { (CELLS_MAX - 1) * FABRIC_PROGRESS_CREDITS_PER_PEER },
+>("reply-step-routes", CapFill::Serving);
+
+/// The step-route map's cap on a node of `cells` cells and `progress_credits` a peer: `(cells −
+/// 1) × progress_credits`, `None` at one cell, which stages no step.
+///
+/// # Errors
+/// `CapError::Layout` when the cells are 0, the credits pass
+/// [`FABRIC_PROGRESS_CREDITS_PER_PEER`] or the product passes [`REPLY_STEP_ROUTES`].
+pub(crate) const fn step_routes(
+    cells: u16,
+    progress_credits: u32,
+) -> Result<Option<Cap>, CapError> {
+    if progress_credits > FABRIC_PROGRESS_CREDITS_PER_PEER {
+        return Err(CapError::Layout);
+    }
+    match cells {
+        0 => Err(CapError::Layout),
+        1 => Ok(None),
+        cells => match Cap::derived(&REPLY_STEP_ROUTES, (cells as u32 - 1) * progress_credits) {
+            Ok(cap) => Ok(Some(cap)),
+            Err(refused) => Err(refused),
+        },
+    }
+}
+
 /// Command bytes a connection's queue holds before its receive disarms
-/// (ADR-0212 D7), beside the count's high water: the bytes of the commands
+/// (ADR-0229 D7), beside the count's high water: the bytes of the commands
 /// PARSE queued and of the one its pump holds until it executes or stages
 /// its last op. Unit: flat command bytes per connection. Owner: the
 /// connection's `QueueBytes`. Crossing: the receive disarms, TCP pushes
@@ -445,12 +488,12 @@ pub(crate) const fn pair_charges(cells: u16, data_credits: u32) -> Result<Option
 /// queued every command the buffer completed, and lands as a cancel: every
 /// buffer completed before it lands is parsed too (one on a oneshot recv,
 /// at most the cell's provided group on a multishot one). So the queue
-/// holds at most this, one frame and those buffers: a deviation from ADR-0212
+/// holds at most this, one frame and those buffers: a deviation from ADR-0229
 /// D7's mark and one frame.
 pub const CONN_QUEUE_BYTES_HIGH_WATER: u64 = 1 << 20;
 
 /// The queue's bytes at or under which a disarmed receive re-arms, the
-/// count being at or under its own low water too (ADR-0212 D7). Unit, owner
+/// count being at or under its own low water too (ADR-0229 D7). Unit, owner
 /// and crossing: as [`CONN_QUEUE_BYTES_HIGH_WATER`].
 pub const CONN_QUEUE_BYTES_LOW_WATER: u64 = 64 << 10;
 
@@ -538,6 +581,8 @@ pub(crate) fn conn_slots_doubled(cap: Cap, stride: usize) -> Result<Cap, CapErro
 
 /// Cells one node runs at most: the key slots one cell owns at least one
 /// of. Unit: cells per node. Owner: `CellCount::new`, which refuses more.
+/// A node of more cells than a producer's stream slots does not assemble
+/// a plane ([`reply_stream_limits`]).
 pub const CELLS_MAX: u32 = inf_foundation::SLOT_COUNT as u32;
 
 /// `ns-apply` tasks one cell holds (ADR-0177 D2): one long-lived pump per
@@ -756,7 +801,7 @@ pub(crate) const WAIT_NODES_PLANT_FLOOR_BYTES: u64 = 10 * 262_144;
 pub const CREDIT_WAITER_KEYS: Cap =
     Cap::entries::<{ CELLS_MAX - 1 }>("credit-waiter-keys", CapFill::Assembly);
 
-/// Keys one cell's pair-head wait list holds (ADR-0212 D7): one per peer, `cells − 1`, the
+/// Keys one cell's pair-head wait list holds (ADR-0229 D7): one per peer, `cells − 1`, the
 /// head of each pair's FIFO waiting there for its pair's next settled charge. The ceiling of
 /// `cells − 1`, census name `pair-head-keys`, filled whole at assembly. Unit, owner and
 /// crossing: as [`CREDIT_WAITER_KEYS`], the plane's pair-head list.
@@ -772,6 +817,29 @@ pub(crate) const fn pair_head_keys(cells: u16) -> Result<Option<Cap>, CapError> 
         0 => Err(CapError::Layout),
         1 => Ok(None),
         cells => match Cap::derived(&PAIR_HEAD_KEYS, cells as u32 - 1) {
+            Ok(cap) => Ok(Some(cap)),
+            Err(refused) => Err(refused),
+        },
+    }
+}
+
+/// Keys one cell's step wait list holds (ADR-0229 D3, the step's wait until the fair
+/// cursor): one per peer, `cells − 1`, the pumps waiting for a route slot toward that peer.
+/// Census name `step-waiter-keys`, filled whole at assembly. Unit, owner and crossing: as
+/// [`CREDIT_WAITER_KEYS`], the plane's step list; a task waits in one list at a time, so the
+/// wait nodes' cap does not move.
+pub const STEP_WAITER_KEYS: Cap =
+    Cap::entries::<{ CELLS_MAX - 1 }>("step-waiter-keys", CapFill::Assembly);
+
+/// The step list's keys of a node of `cells` cells: as [`credit_waiter_keys`].
+///
+/// # Errors
+/// `CapError::Layout` when the cells are 0 or above `CELLS_MAX`.
+pub(crate) const fn step_waiter_keys(cells: u16) -> Result<Option<Cap>, CapError> {
+    match cells {
+        0 => Err(CapError::Layout),
+        1 => Ok(None),
+        cells => match Cap::derived(&STEP_WAITER_KEYS, cells as u32 - 1) {
             Ok(cap) => Ok(Some(cap)),
             Err(refused) => Err(refused),
         },
@@ -932,6 +1000,50 @@ pub const OWNER_WRITES_POLL_MS: u64 = 2;
 /// Bytes read of `/proc/locks` to name who holds the data directory's lock
 /// (ADR-0222 D2). Owner: the wait's lines. A holder past them is not named.
 pub const PROC_LOCKS_READ_BYTES_MAX: u64 = 1 << 20;
+
+/// S: a producer cell's stream slots and its hold table's owner records,
+/// one of each a stream over one chunk, over every connection of the node,
+/// resident from boot (ADR-0229 D9). Owner: the producer cell. Crossing: an
+/// open at S ends the stalest read stream if it is stalled, else it is
+/// refused `-TRYAGAIN reply capacity in use` before any effect.
+pub const REPLY_STREAMS_PER_CELL_MAX: u32 = 1_024;
+
+/// A read stream whose consumer has owed its `Next` this long on its
+/// producer's stall clock is stalled: a cap an open meets may end it
+/// (ADR-0229 D9). Owner: the producer cell.
+pub const REPLY_STREAM_STALLED_MS: u64 = 10_000;
+
+/// The most one pass adds to a producer's stall clock, ten park ceilings:
+/// a running cell's passes are its park and its work apart, so its stall
+/// clock is its clock, and a whole-process pause adds this alone
+/// (ADR-0229 D9). Owner: the producer cell.
+pub const REPLY_STREAM_PAUSE_MS: u64 = 1_000;
+
+/// The three, as the store's hold table takes them at assembly.
+const REPLY_STREAM_LIMITS: inf_store::StreamLimits = inf_store::StreamLimits {
+    streams_max: REPLY_STREAMS_PER_CELL_MAX,
+    stalled_ms: REPLY_STREAM_STALLED_MS,
+    pause_ms: REPLY_STREAM_PAUSE_MS,
+};
+
+/// The stream limits a cell of a node of `cells` cells takes at assembly:
+/// the one place the plane, and every test or sim that builds a producer
+/// cell without one, takes the server's values from (ADR-0229 D9).
+///
+/// # Errors
+/// `CapError::Layout` for a node of more cells than S: one connection's
+/// stream budget is the cell count past 32 cells, and it must fit an empty
+/// table at one cell.
+pub fn reply_stream_limits(cells: u16) -> Result<inf_store::StreamLimits, CapError> {
+    if u32::from(cells) > REPLY_STREAMS_PER_CELL_MAX {
+        return Err(CapError::Layout);
+    }
+    Ok(REPLY_STREAM_LIMITS)
+}
+
+const _: () = assert!(REPLY_STREAMS_PER_CELL_MAX <= inf_store::REPLY_STREAM_OWNERS_MAX);
+const PAUSE_NS: u128 = core::time::Duration::from_millis(REPLY_STREAM_PAUSE_MS).as_nanos();
+const _: () = assert!(PAUSE_NS == 10 * inf_runtime::limits::PARK_CEILING_MAX.as_nanos());
 
 #[cfg(test)]
 mod tests {
@@ -1155,5 +1267,19 @@ mod tests {
             return Err("declared twice");
         }
         value.parse().map_err(|_| "not a number")
+    }
+
+    /// The plane takes the server's stream limits through one helper, which
+    /// refuses a node of more cells than S: one connection's stream budget
+    /// at one cell must fit an empty table.
+    #[test]
+    fn a_node_of_more_cells_than_stream_slots_takes_no_stream_limits() {
+        let cells = u16::try_from(super::REPLY_STREAMS_PER_CELL_MAX).expect("S fits a cell count");
+        let at = super::reply_stream_limits(cells).expect("S cells assemble");
+        assert_eq!(at.streams_max, super::REPLY_STREAMS_PER_CELL_MAX);
+        assert_eq!(at.stalled_ms, super::REPLY_STREAM_STALLED_MS);
+        assert_eq!(at.pause_ms, super::REPLY_STREAM_PAUSE_MS);
+        let past = super::reply_stream_limits(cells + 1);
+        assert_eq!(past, Err(inf_foundation::bounded::CapError::Layout), "S + 1 cells");
     }
 }

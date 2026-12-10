@@ -55,7 +55,8 @@ fn document_heavy_domains_track_incremental_rss_within_ten_percent() {
     let arena = ArenaConfig { chunk_size: 64 << 10, max_resident: None };
     let cfg =
         StoreConfig { arena, doc_arena: arena, initial_keys: DOCUMENTS, ..StoreConfig::default() };
-    let mut ks = Keyspace::new(cfg);
+    let mut ks =
+        Keyspace::new(cfg, &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0);
     let mut cx = ConnCx::try_default().expect("fixture cache allocation");
     let mut sampler = ProcessSampler::default();
     cx.node.process_board.replace(Some(sampler.board()));

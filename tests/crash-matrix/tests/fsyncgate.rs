@@ -78,10 +78,17 @@ fn start_node(
     let part = parts.into_iter().next().expect("one cell's transport part");
     let dir = data_dir.to_path_buf();
     let hold = inf_server::hold_for_test(data_dir).expect("hold");
-    let fabric = Mesh::new(1, MeshConfig { ring_capacity: 1024, data_credits: 256 })
-        .into_iter()
-        .next()
-        .expect("one cell");
+    let fabric = Mesh::new(
+        1,
+        MeshConfig {
+            ring_capacity: 1024,
+            data_credits: 256,
+            progress_credits: inf_fabric::limits::PROGRESS_CREDITS_PER_RING,
+        },
+    )
+    .into_iter()
+    .next()
+    .expect("one cell");
     let board = Arc::clone(&control);
     let handle = std::thread::spawn(move || {
         for &(point, spec) in &faults {

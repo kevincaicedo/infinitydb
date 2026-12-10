@@ -84,7 +84,10 @@ const INDEXES: &[(u32, &str, IndexKeyType)] =
 /// (`seed_catalog` regresses them and keeps the `was_ready` hint).
 fn catalog() -> NsCatalog {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut template = Keyspace::new(StoreConfig::default());
+    let mut template = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     template
         .ns_create(
             NsSpec {
@@ -119,7 +122,10 @@ fn catalog() -> NsCatalog {
 
 fn booted_keyspace() -> Keyspace {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     ks.seed_catalog(&catalog(), &census).expect("seed");
     ks
 }

@@ -68,6 +68,7 @@ impl BufferPool {
     pub fn new(count: usize, buf_size: usize) -> Self;
     pub fn try_lease(&mut self, kind: LeaseKind) -> Option<BufferId>;
     pub fn release(&mut self, id: BufferId);          // panics on double-release
+                                                      // and on a send in flight
     pub fn bytes(&self, id: BufferId) -> &[u8];
     pub fn bytes_mut(&mut self, id: BufferId) -> &mut [u8];
     pub fn buf_size(&self) -> usize;  pub fn leased(&self) -> usize;
@@ -84,6 +85,13 @@ impl BufferPool {
     pub fn promote_staged(&mut self, id: BufferId);    // Staged → Leased(Recv)
     pub fn unstage(&mut self, id: BufferId);           // Staged → Free
     pub fn staged(&self) -> usize;  pub fn available(&self) -> usize;
+
+    // Send custody (ADR-0229 D4): a send buffer handed to the driver is
+    // InFlight until its op completes, so no release frees bytes the
+    // kernel may still read. Leased(Send) → InFlight → Leased(Send);
+    // every other pair panics.
+    pub fn submit_send(&mut self, id: BufferId);       // Leased(Send) → InFlight
+    pub fn complete_send(&mut self, id: BufferId);     // InFlight → Leased(Send)
 }
 
 // ADR-0161 replaces allocating Arena::new with checked, fallible
@@ -621,7 +629,9 @@ pub struct LoopCx<'a> {            // ops pushed here ride the NEXT single submi
     pub now: Nanos,
     pub pool: &'a mut BufferPool, pub executor: &'a mut CellExecutor,
     // timers(&mut self) -> Timers<'_>: arm, cancel, close, phase, successor, armed_max
-    // push(IoOp) · budget(GroupClass) · charge(GroupClass, units) · note_fabric(msgs)
+    // push(IoOp): a Send's buffer goes InFlight (submit_send) until its
+    //   completion, which the reactor answers with complete_send
+    // budget(GroupClass) · charge(GroupClass, units) · note_fabric(msgs)
     // A private cold turn, both budgets, built at an iteration's first lend.
 }
 pub struct ColdDeliveryBudget { remaining: u32, spent: u32 } // private, non-Copy; no public reset/constructor
@@ -678,7 +688,12 @@ pub struct GroupScheduler;  // deficit-weighted, burst-capped; refill/budget/cha
 > `progress_credits`, at least 1, and a ring needs `ring_capacity ≥ 2 ×
 > (data_credits + progress_credits)`: 16 in the shipped mesh, 1 at the
 > default. A reply of at most one chunk travels inline and a larger one
-> streams (ADR-0212 D3, D4). Not built.
+> streams (ADR-0212 D3, D4). Built: the three payloads in the codec, with
+> `Released`'s cause byte (`0` Capacity, `1` Changed); `MeshConfig`'s
+> progress term; the mesh's progress lane (`stream_step` spends a progress
+> credit, `stream_result` rides the reserved headroom, a drained
+> `StreamResult` returns its credit). Not built: the producers and
+> consumers that open, pull and end a stream.
 
 > **ADR-0190 (2026-10-29):** `Outcome` has
 > `ErrorReply(&'a [u8])`, outcome tag 7, encoded as `Bytes` is: a leg's
@@ -718,9 +733,17 @@ pub enum Op<'a> {
     /// publication point to connection admission or terminal refusal close;
     /// incoming credit backs custody until then. This lifetime is unbuilt.
     AdoptConn { token: FabricToken, fd: u32 },
+    /// ADR-0212 D4 (opcodes 8, 9): the progress lane, never in a Batch, no flags.
+    StreamStep { progress: ProgressToken, stream: StreamId, sequence: u64,
+                 action: StreamAction },            // Next | Cancel
+    StreamResult { progress: ProgressToken, stream: StreamId, sequence: u64,
+                   result: StreamResult<'a> },      // Chunk | Cancelled | Stale | Released(cause)
 }
 pub enum Outcome<'a> { Ok, Bytes(&'a [u8]), ErrorReply(&'a [u8]), Int(i64), Nil, Bool(bool),
-                       Err(ErrCode) }   // ErrorReply: tag 7; ErrCode::EmptyReply: 5
+                       Err(ErrCode), StreamReady { stream: StreamId, length: StreamLength } }
+    // ErrorReply: tag 7; ErrCode::EmptyReply: 5; StreamReady: tag 6
+pub struct StreamId { pub request_token: FabricToken, pub owner_generation: NonZeroU64 }
+pub struct Chunk<'a>;   // Chunk::new(last, bytes): ≤ REPLY_CHUNK_BYTES_MAX, nonempty unless last
 pub fn encode(op: &Op<'_>, out: &mut Vec<u8>);
 pub fn decode(frame: &[u8]) -> Result<Op<'_>, CodecError>;
 
@@ -752,11 +775,14 @@ impl RetainedConsumer<T> { pub fn consume_batch(&mut self, max: usize, f: impl F
 
 // Mesh: N×(N−1) ring pairs + single-writer doorbells + credit flow control.
 // (implemented — the code is the spec)
-pub struct MeshConfig { pub ring_capacity: usize, pub data_credits: u32 }
+pub struct MeshConfig { pub ring_capacity: usize, pub data_credits: u32, pub progress_credits: u32 }
 impl MeshConfig { pub const fn has_reply_headroom(self) -> bool; }
-   // has_reply_headroom: ring_capacity ≥ 2 × data_credits, the relation's
-   // one statement, which construction asserts: the reserved reply headroom
-   // that makes `reply` infallible (deadlock freedom).
+   // has_reply_headroom: progress_credits ≥ PROGRESS_CREDITS_PER_RING and
+   // ring_capacity ≥ 2 × (data_credits + progress_credits), the relation's
+   // one statement, which construction asserts: the reserved reply and
+   // progress headroom that makes `reply` infallible (deadlock freedom).
+   // The default's data credits are DEFAULT_RING_CAPACITY / 2 −
+   // PROGRESS_CREDITS_PER_RING (ADR-0212 D3).
 pub enum SendError { NoCredit { needed: u32, available: u32 } }
 pub struct Mesh;
 pub struct CellFabric;                      // one per cell; moved to its thread
@@ -1065,14 +1091,15 @@ impl SlotRouter {
 }
 ```
 
-> **ADR-0224 (2026-12-04), implementation open:** the methods above that
-> free, move or edit a stored body, and the reads that reap (`get`,
-> `exists`, `strlen`, `ttl`, `type_of`, `get_with_hash`, `get_many`),
-> are `StoreMut<'_>`'s, names and arguments unchanged; `Keyspace::lend`
-> alone builds one (`db_mut(n)` and `ns_store_mut(id)` call it). A bare
-> `CellStore` is built and reports as before. A version a reader holds
-> leaves its store's `report` at its retirement (ADR-0212 OD-13). Not
-> built.
+> **ADR-0224:** the methods above that free, move or edit a stored
+> body, the reads that reap (`get`, `exists`, `strlen`, `ttl`, `type_of`,
+> `get_with_hash`, `get_many`) and every other `&mut self` method are
+> `StoreMut<'_>`'s, names and arguments unchanged. `Keyspace::lend(Lent)`
+> lends a store with its cell's hold table and its cell's other stores
+> (`db_mut(n)` and `ns_store_mut(id)` are its two arms); `StoreMut`
+> dereferences to `&CellStore` and has no `DerefMut`. A bare `CellStore`
+> is built and reports as before. Open: a version a reader holds leaves
+> its store's `report` at its retirement (ADR-0212 OD-13).
 
 ## 6b. `inf-server` — command execution (M0-S15; implemented core; pending changes marked)
 
@@ -1193,7 +1220,7 @@ sentence as "typed error on every command").
 > when it reads its end of stream; the compatibility matrix's `QUIT` and
 > `CLIENT` rows state the differences (ADR-0196 D6, A1.6).
 
-> **Accepted 2026-12-09, implementation open — ADR-0229 A2:** under
+> **ADR-0229 A2:** under
 > `inf-server`'s `test-support` feature alone, `PlaneObserver` gains
 > `on_retained(&mut self, cell: CellId, step: RetainedStep, batch:
 > &[RetainedEffect], read: &RetainedRead)`, its default body empty, and
@@ -1207,7 +1234,7 @@ sentence as "typed error on every command").
 > and `retained` take the step their call site names and are the only way
 > to the observer. Under the feature each drains the cell's effect log
 > before the event it forwards; without it each forwards with no drain
-> (ADR-0229 A2 rules 1, 3). Not built.
+> (ADR-0229 A2 rules 1, 3).
 
 ```rust
 /// One cell's complete data plane over any BackendDriver (uring in
@@ -1235,6 +1262,19 @@ impl ServerPlane<O> {
 pub trait PlaneObserver {
     fn on_execute(&mut self, cell: CellId, origin: ExecOrigin, scope: ExecScope,
                   argv: &[&[u8]], reply: &[u8], now: Nanos);
+    // A reply answered as a stream (ADR-0229 D2, D4): its Begin in place of
+    // on_execute, its chunks in order, then its End or Abort. Required.
+    fn on_stream(&mut self, cell: CellId, event: StreamEvent<'_>);
+    #[cfg(feature = "test-support")]                      // ADR-0229 A2
+    fn on_retained(&mut self, cell: CellId, step: RetainedStep,
+                   batch: &[RetainedEffect], read: &RetainedRead) {}
+}
+pub enum StreamEvent<'a> {
+    Begin { stream: StreamId, origin: ExecOrigin, scope: ExecScope,
+            argv: &'a [&'a [u8]], length_bytes: u64, now: Nanos },
+    Chunk { stream: StreamId, bytes: &'a [u8] },  // one step's chunk
+    End { stream: StreamId },                     // the frame is whole
+    Abort { stream: StreamId },  // Cancel, source lost, or a cap took its slot
 }
 /// Quiescence content fold (ADR-0105): every live `(scope, key, value,
 /// expiry deadline)` over the numbered dbs and the memory / flat-durable
@@ -1455,7 +1495,7 @@ state and no change to ordinary GET/SET paths (Correctness-only).
 ADR-0110 first amendment (2026-09-07): snapshots require exact framing,
 checked length arithmetic and no trailing bytes. `INF.PEEK key ABS NOSTATS`
 and conditional TAKE omit client hit/miss counters; COPY retains counted ABS.
-`CellStore::peek_str` keeps string type checks and expiry/access resolution
+`StoreMut::peek_str` keeps string type checks and expiry/access resolution
 without those counters. The SET builder represents optional expiry with an
 `Option`, and accepts zero from injected anchors. Changed-source cleanup
 returns `-BUSY source changed during cross-cell move; destination may contain
@@ -1465,7 +1505,7 @@ a copy`; RENAMENX retry may return `:0` against that copy. The hidden
 ADR-0110 third amendment (2026-09-08): a third registered internal
 command, `INF.PUT key value unix_expiry_ms [NX]` — the RENAME/RENAMENX
 destination leg. Registry flags are RENAME's (`write`, no `denyoom`); the put
-is `CellStore::set` (store bounds typed, arena exhaustion answers OOM, any
+is `StoreMut::set` (store bounds typed, arena exhaustion answers OOM, any
 type at the destination is overwritten as RENAME does); the deadline is `-1`
 or a positive Unix-ms timestamp (otherwise `ERR invalid move snapshot
 deadline`, before any mutation); replies are SET's (`+OK`, null on a refused
@@ -1482,7 +1522,7 @@ it converts to `inf_store::InternalDeadline::BeforeOrigin`, expired at every
 reading of the clock, and each store write that receives it leaves no key —
 `SET`'s overwrite is a delete, `GETEX` answers and then deletes, the `EXPIRE`
 family deletes, replay deletes. Two frozen shapes of §6 changed with it:
-`CellStore::expire` takes `Option<InternalDeadline>` where it took
+`StoreMut::expire` takes `Option<InternalDeadline>` where it took
 `Option<Nanos>`, and `SetExpire` gains `BeforeOrigin`, as does `TtlUpdate`.
 A declared counter deviation follows: Redis stores such a key from
 `SET … EXAT`/`PXAT`, unreadable, and counts it in `INFO` `expired_keys`

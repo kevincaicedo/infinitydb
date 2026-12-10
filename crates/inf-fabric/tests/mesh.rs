@@ -12,11 +12,18 @@
 
 use std::collections::HashMap;
 
-use inf_fabric::{CellFabric, FabricToken, Mesh, MeshConfig, Op, Outcome, SendError};
+use inf_fabric::limits::PROGRESS_CREDITS_PER_RING;
+use inf_fabric::{
+    CellFabric, Chunk, FabricToken, Mesh, MeshConfig, NoProgressCredit, Op, Outcome, ProgressToken,
+    SendError, StreamAction, StreamId, StreamResult,
+};
 use inf_foundation::{CellId, KeySlot};
 
 fn small_mesh(cells: u16, ring_capacity: usize, data_credits: u32) -> Vec<CellFabric> {
-    Mesh::new(cells, MeshConfig { ring_capacity, data_credits })
+    Mesh::new(
+        cells,
+        MeshConfig { ring_capacity, data_credits, progress_credits: PROGRESS_CREDITS_PER_RING },
+    )
 }
 
 fn read_op(token: FabricToken, key: &[u8]) -> Op<'_> {
@@ -25,7 +32,7 @@ fn read_op(token: FabricToken, key: &[u8]) -> Op<'_> {
 
 #[test]
 fn send_flush_drain_reply_returns_credit() {
-    let mut cells = small_mesh(2, 8, 4);
+    let mut cells = small_mesh(2, 8, 3);
     let mut b = cells.pop().expect("cell 1");
     let mut a = cells.pop().expect("cell 0");
     let to_b = CellId(1);
@@ -164,10 +171,11 @@ fn slow_consumer_growth_is_bounded_by_credits_exactly() {
 #[test]
 fn replies_always_fit_reserved_headroom_under_full_duplex_saturation() {
     // Both directions saturate their data credits, then both reply to
-    // everything. With ring_capacity == 2 × data_credits the replies must
-    // flush completely without a single retry stall — the deadlock-freedom
-    // sizing invariant, exercised at the boundary.
-    let credits = 8u32;
+    // everything. With ring_capacity == 2 × (data_credits + the progress
+    // term) the replies must flush completely without a single retry stall —
+    // the deadlock-freedom sizing invariant, exercised at the boundary.
+    let credits = 7u32;
+    assert_eq!(16, 2 * (credits + PROGRESS_CREDITS_PER_RING), "the boundary, exactly");
     let mut cells = small_mesh(2, 16, credits);
     let mut b = cells.pop().expect("cell 1");
     let mut a = cells.pop().expect("cell 0");
@@ -222,7 +230,7 @@ fn spill_tripwire_counts_oversize_frames() {
     // Packed transport (M0-R1): spills are counted per sealed SLOT — one
     // heap allocation amortized over the whole pack, surfaced at seal time
     // (flush or pack-cap), not per send.
-    let mut cells = small_mesh(2, 8, 4);
+    let mut cells = small_mesh(2, 8, 3);
     let _b = cells.pop();
     let mut a = cells.pop().expect("cell 0");
     let token = a.next_token();
@@ -335,13 +343,20 @@ fn threaded_all_to_all_saturation_quiesces() {
 #[test]
 #[should_panic(expected = "replies must always have headroom")]
 fn mesh_rejects_undersized_rings() {
-    let _ = Mesh::new(2, MeshConfig { ring_capacity: 16, data_credits: 9 });
+    let _ = Mesh::new(
+        2,
+        MeshConfig {
+            ring_capacity: 16,
+            data_credits: 9,
+            progress_credits: PROGRESS_CREDITS_PER_RING,
+        },
+    );
 }
 
 #[test]
 #[should_panic(expected = "Op::Reply goes through CellFabric::reply")]
 fn send_rejects_reply_ops() {
-    let mut cells = small_mesh(2, 8, 4);
+    let mut cells = small_mesh(2, 8, 3);
     let _b = cells.pop();
     let mut a = cells.pop().expect("cell 0");
     let token = a.next_token();
@@ -433,4 +448,63 @@ fn a_saturating_peer_cannot_starve_its_neighbour() {
     );
     assert!(counts[0] > 0);
     assert!(c2.stats().drain_skip_streak_max <= 1, "{:?}", c2.stats());
+}
+
+fn stream_of(token: FabricToken) -> StreamId {
+    StreamId { request_token: token, owner_generation: std::num::NonZeroU64::MIN }
+}
+
+/// The progress lane (ADR-0212 D3, D4): a step spends a progress credit and
+/// no data credit, is refused with every one out, and its drained
+/// `StreamResult` returns exactly that credit, never a data credit.
+#[test]
+fn a_step_spends_a_progress_credit_and_its_result_returns_it() {
+    let mesh = MeshConfig { ring_capacity: 16, data_credits: 4, progress_credits: 2 };
+    let mut cells = Mesh::new(2, mesh);
+    let mut b = cells.pop().expect("cell 1");
+    let mut a = cells.pop().expect("cell 0");
+    let (to_a, to_b) = (CellId(0), CellId(1));
+    let stream = stream_of(a.next_token());
+    for sequence in 0..2 {
+        let progress = ProgressToken(sequence);
+        a.stream_step(to_b, progress, stream, sequence, StreamAction::Next).expect("a credit");
+    }
+    assert_eq!(a.progress_available(to_b), 0);
+    assert_eq!(a.outstanding(to_b), 0, "no data credit spent");
+    let refused = a.stream_step(to_b, ProgressToken(2), stream, 2, StreamAction::Cancel);
+    assert_eq!(refused, Err(NoProgressCredit));
+    a.flush();
+    let mut steps = Vec::new();
+    b.drain(64, |_, op| {
+        if let Op::StreamStep { progress, sequence, .. } = op {
+            steps.push((progress, sequence));
+        }
+    });
+    assert_eq!(steps.len(), 2);
+    for (progress, sequence) in steps {
+        let chunk = Chunk::new(sequence == 1, b"bytes").expect("in bounds");
+        b.stream_result(to_a, progress, stream, sequence, StreamResult::Chunk(chunk));
+    }
+    b.flush();
+    let mut results = 0;
+    a.drain(64, |_, op| results += u32::from(matches!(op, Op::StreamResult { .. })));
+    assert_eq!(results, 2);
+    assert_eq!(a.progress_available(to_b), 2, "each result returned its progress credit");
+    assert_eq!(a.outstanding(to_b), 0, "and no data credit");
+}
+
+#[test]
+#[should_panic(expected = "a progress op goes through the progress lane")]
+fn send_rejects_progress_ops() {
+    let mut cells = small_mesh(2, 8, 3);
+    let _b = cells.pop();
+    let mut a = cells.pop().expect("cell 0");
+    let stream = stream_of(a.next_token());
+    let step = Op::StreamStep {
+        progress: ProgressToken(0),
+        stream,
+        sequence: 0,
+        action: StreamAction::Next,
+    };
+    let _ = a.send(CellId(1), &step);
 }

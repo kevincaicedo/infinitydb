@@ -80,7 +80,8 @@ mod step;
 
 use step::{Bytes, Emitter, Opener, Unbounded};
 pub use step::{
-    Check, CheckStep, Emit, EmitError, EmitStep, Measure, MeasureStep, OwnedEmit, StepBudget,
+    Check, CheckStep, Emit, EmitError, EmitStep, LentEmit, LentMeasureStep, Measure, MeasureStep,
+    OwnedEmit, StepBudget,
 };
 #[cfg(any(test, fuzzing))]
 pub use step::{SlicedStep, measure_sliced, serialize_sliced};

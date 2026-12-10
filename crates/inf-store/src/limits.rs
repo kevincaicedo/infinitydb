@@ -3,7 +3,7 @@
 //! limit on everything"). Bounds older than this module still live
 //! beside their code; a new one lands here.
 
-use inf_foundation::bounded::{Cap, CapFill};
+use inf_foundation::bounded::{Cap, CapError, CapFill};
 
 /// The index-id counter's value once the last id, `u32::MAX - 1`, is
 /// declared (ADR-0216 D4): no id follows it for the data directory's life.
@@ -343,3 +343,151 @@ pub const HEAP_CHUNKS_A_SIZE: u32 = 8;
 /// so about 3.94 GiB in all. Owner: the heap. Crossing: `HeapFull`, typed
 /// and the tree unchanged, when every chunk is owned and none has room.
 pub const HEAP_CHUNKS_MAX: u32 = 1 << 12;
+
+/// Versions one MAINTAIN turn frees at most from the retained account, the
+/// most keys one stream can name (ADR-0229 D9). Owner: the cell's hold
+/// table. Crossing: the turn stops and the next turn frees the rest.
+pub const REPLY_RELEASES_PER_TURN: usize = 1_024;
+
+/// The retained account's cap a cell, at least: versions retired while a
+/// read hold named them, Held or Queued (ADR-0229 D9). The cell's cap is
+/// the larger of this and one maximum document reply. Owner: the cell's
+/// hold table. Crossing: the step that passes it frees the oldest Queued
+/// version, else revokes the least fresh Held one, until it fits; no
+/// writer waits and nothing is refused.
+pub const REPLY_RETAINED_BYTES_MAX: u64 = 128 * 1024 * 1024;
+
+/// The least charge of a version in the retained account,
+/// ⌈`MAX_VAL_LEN` ÷ `REPLY_RELEASES_PER_TURN`⌉ (ADR-0229 D9): a version is
+/// charged the bytes its free would release and at least this, so a
+/// retiring step frees at most ⌈its charge ÷ this⌉ versions. Owner: the
+/// cell's hold table. Crossing: none, a floor.
+pub const REPLY_RETAINED_CHARGE_BYTES_MIN: u64 =
+    (crate::record::MAX_VAL_LEN as u64).div_ceil(REPLY_RELEASES_PER_TURN as u64);
+
+const _: () = assert!(REPLY_RETAINED_CHARGE_BYTES_MIN == 16 * 1024);
+
+/// R's most: a cell's retained cap over the least charge, plus the one
+/// version a step is retiring, for a cap of at most 4 GiB (a
+/// `doc-max-reply-bytes` past it is refused when the cell is assembled).
+/// Owner: the cell's hold table.
+pub const REPLY_HOLD_ENTRIES_MAX: u32 = (1 << 18) + 1;
+
+const _: () = assert!(REPLY_RETAINED_BYTES_MAX < 4 << 30);
+const _: () = assert!(REPLY_HOLD_ENTRIES_MAX as u64 == (4 << 30) / 16_384 + 1);
+
+/// The bytes a cell's read holds are charged at most, `reply_holder_bytes`'s
+/// cap (ADR-0229 D9, OD-5 (i)): each hold is charged
+/// `REPLY_HOLD_REFERENCE_BYTES`. Owner: the cell's hold table. Crossing: a
+/// capture past it returns the holds of stalled read streams, the stalest
+/// first, until its own fit, else it is refused before effects,
+/// `-TRYAGAIN reply capacity in use`.
+pub const REPLY_HOLDER_BYTES_MAX: u64 = 2 << 20;
+
+/// What one read hold is charged: what it occupies, one hold record, one
+/// entry slot and the listing's leaf and branch slots, a sum of `size_of`
+/// terms (ADR-0229 D9 rule 1). Owner: the cell's hold table. Crossing:
+/// none, a charge.
+pub const REPLY_HOLD_REFERENCE_BYTES: u64 = reference_charge_bytes();
+
+/// What a hold occupies, the charge: the plant's build charges half.
+const fn reference_charge_bytes() -> u64 {
+    let stride = crate::store::hold_reference_bytes() as u64;
+    if cfg!(inf_canary_reply_reference_below_stride) { stride / 2 } else { stride }
+}
+
+/// L: the read holds a cell's table holds at most, the holder cap over a
+/// hold's charge (ADR-0229 D9). Owner: the cell's hold table. Crossing: as
+/// `REPLY_HOLDER_BYTES_MAX`.
+pub const REPLY_HOLD_REFERENCES_MAX: u32 =
+    (REPLY_HOLDER_BYTES_MAX / REPLY_HOLD_REFERENCE_BYTES) as u32;
+
+// A reference is charged at least what its hold occupies (I3), and one
+// stream's references, one a key it names, fit the cap. The plant's build
+// leaves the first to its runtime twin, which reads the charge against the
+// census's resident stride (`a_reference_is_charged_its_resident_stride`).
+#[cfg(not(inf_canary_reply_reference_below_stride))]
+const _: () = assert!(REPLY_HOLD_REFERENCE_BYTES >= crate::store::hold_reference_bytes() as u64);
+const _: () = assert!(REPLY_HOLD_REFERENCES_MAX as usize >= REPLY_RELEASES_PER_TURN);
+const _: () = assert!(REPLY_HOLD_REFERENCES_MAX < u16::MAX as u32);
+
+/// The ceiling a producer cell's S may be derived to: its stream slots and
+/// owner records (ADR-0229 D9). S itself is the server's, passed at
+/// assembly; it is at most `u16::MAX − L`, so that L + S hold records fit
+/// a version's `Asked` count, a `u16`.
+pub const REPLY_STREAM_OWNERS_MAX: u32 = u16::MAX as u32 - REPLY_HOLD_REFERENCES_MAX;
+
+/// A producer cell's owner records, one a stream, built whole before the
+/// cell serves (ADR-0229 D9, D3). Owner: the cell's hold table. Crossing:
+/// an open at S ends the stalest read stream when it is stalled, else it
+/// is refused before any effect; a record is never taken past S.
+pub const REPLY_STREAM_OWNERS: Cap =
+    Cap::entries::<REPLY_STREAM_OWNERS_MAX>("reply-stream-owners", CapFill::Serving);
+
+/// The owner records' cap for `streams_max`, S, passed at assembly.
+///
+/// # Errors
+/// `CapError::Layout` for an S of zero or past `REPLY_STREAM_OWNERS_MAX`.
+pub(crate) const fn reply_stream_owners_cap(streams_max: u32) -> Result<Cap, CapError> {
+    Cap::derived(&REPLY_STREAM_OWNERS, streams_max)
+}
+
+/// The most entries a cell's hold table is built with: L + S + R at S's
+/// and R's ceilings (ADR-0229 D9 rule 2). Owner: the cell's hold table.
+/// Crossing: a larger table is refused at assembly, `CapError::Layout`.
+pub const REPLY_HOLD_TABLE_ENTRIES_MAX: u32 =
+    REPLY_HOLD_REFERENCES_MAX + REPLY_STREAM_OWNERS_MAX + REPLY_HOLD_ENTRIES_MAX;
+
+/// A cell's hold table's version entries, each named by its holds or its
+/// own-bytes charge (ADR-0229 D9): L + S + R, derived at assembly. Owner:
+/// the cell's hold table. Crossing: a capture and a charge take an entry,
+/// a retirement none, so a step ends with at most L + S + R − 1; a capture
+/// into a full table is a fail-stop of the cell.
+pub const REPLY_HOLD_ENTRIES: Cap =
+    Cap::entries::<REPLY_HOLD_TABLE_ENTRIES_MAX>("reply-hold-entries", CapFill::Serving);
+
+/// The hold table's listing, the versions a hold names that are still
+/// their key's, by exact key: as many as its entries. Owner and crossing:
+/// as `REPLY_HOLD_ENTRIES`.
+pub const REPLY_HOLD_LISTING: Cap =
+    Cap::entries::<REPLY_HOLD_TABLE_ENTRIES_MAX>("reply-hold-listing", CapFill::Serving);
+
+/// The hold table's hold records, one a read hold, each on its owner's
+/// list (ADR-0229 D9): L + S, S of them a reserve outside L for write
+/// rows' snapshots, one a stream. Owner: the cell's hold table. Crossing:
+/// a capture into a full set is a fail-stop of the cell.
+pub const REPLY_HOLD_RECORDS: Cap =
+    Cap::entries::<{ u16::MAX as u32 }>("reply-hold-records", CapFill::Serving);
+
+/// The hold table's caps for a cell whose retained cap is
+/// `retained_cap_bytes` and whose S is `streams_max`: entries and listing
+/// of L + S + R, R the cap over the least charge plus one, and hold
+/// records of L + S.
+///
+/// # Errors
+/// `CapError::Layout` for an R past `REPLY_HOLD_ENTRIES_MAX`, or an S of
+/// zero or past `REPLY_STREAM_OWNERS_MAX`.
+pub(crate) const fn reply_hold_caps(
+    retained_cap_bytes: u64,
+    streams_max: u32,
+) -> Result<[Cap; 3], CapError> {
+    let versions = retained_cap_bytes / REPLY_RETAINED_CHARGE_BYTES_MIN + 1;
+    if versions > REPLY_HOLD_ENTRIES_MAX as u64
+        || streams_max == 0
+        || streams_max > REPLY_STREAM_OWNERS_MAX
+    {
+        return Err(CapError::Layout);
+    }
+    // R at most `REPLY_HOLD_ENTRIES_MAX` and S at most its ceiling, by the
+    // checks above: each sum is at most its cap's ceiling, and exact.
+    let records = REPLY_HOLD_REFERENCES_MAX + streams_max;
+    let entries = records + versions as u32;
+    match (
+        Cap::derived(&REPLY_HOLD_ENTRIES, entries),
+        Cap::derived(&REPLY_HOLD_LISTING, entries),
+        Cap::derived(&REPLY_HOLD_RECORDS, records),
+    ) {
+        (Ok(entries), Ok(listing), Ok(records)) => Ok([entries, listing, records]),
+        (Err(refused), _, _) | (_, Err(refused), _) | (_, _, Err(refused)) => Err(refused),
+    }
+}

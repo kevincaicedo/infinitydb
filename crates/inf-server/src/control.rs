@@ -3985,7 +3985,10 @@ mod tests {
 
     /// `rdb_last_save_time` of the product's `INFO persistence` for `node`.
     fn info_rdb_last_save_time(node: &NodeInfo) -> u64 {
-        let keyspace = Keyspace::new(StoreConfig::default());
+        let keyspace = Keyspace::new(
+            StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         let argv: [&[u8]; 2] = [b"INFO", b"persistence"];
         let mut reply = ReplyStream::new(Vec::new());
         let mut writer = RespWriter::new(reply.open(), Protocol::Resp2);

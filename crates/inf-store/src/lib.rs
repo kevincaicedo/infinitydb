@@ -118,6 +118,7 @@ pub use keyspace::{
     ReplayError, ReplayOutcome, Replayed, StateDigest, TIERED_VA_LIMIT_DEFAULT, TieredCreateError,
     TieredUsage, TrimAllowance, drive_record,
 };
+pub use limits::REPLY_STREAM_OWNERS_MAX;
 pub use live_set::{FileLiveSet, LiveSet};
 pub use ns::{
     FIRST_NAMED_NS_ID, NsError, NsMode, NsSpec, TierSpec, ddl, is_default_name, valid_ns_name,
@@ -134,11 +135,16 @@ pub use router::SlotRouter;
 #[cfg(feature = "test-support")]
 pub use store::ExpiryAudit;
 pub use store::{
-    CellStore, CheckpointImage, CopyResult, DiskFullCause, Encoding, ExpireCond, ExpiryBudget,
-    ExpiryStats, LogFullImage, MemoryReport, OpError, PostImage, SetCond, SetExpire, SetOptions,
-    SetOutcome, StoreConfig, StoreStats, SweepState, SweepStop, Ttl, TtlUpdate, WheelNodesMax,
-    WheelNodesMaxError,
+    Answer, ArenaKind, CellHolds, CellLend, CellStore, CheckpointImage, CopyResult, CountClause,
+    DiskFullCause, Encoding, EndCause, Ended, ExpireCond, ExpiryBudget, ExpiryStats, FabricIn,
+    HeldMark, Lent, LiveBody, LogFullImage, MemoryReport, OpError, OpenAsk, OpenBody, OtherArenas,
+    PostImage, Pulled, Refused, ReplyCounts, SetCond, SetExpire, SetOptions, SetOutcome,
+    StaleOrder, StallClock, StepWork, StoreConfig, StoreMut, StoreStats, StreamKind, StreamLimits,
+    StreamOwner, SweepState, SweepStop, Ttl, TtlUpdate, TurnWork, Unheld, VersionKey,
+    WheelNodesMax, WheelNodesMaxError, reply_hold_table_slots,
 };
+#[cfg(feature = "test-support")]
+pub use store::{EffectKey, EffectOwner, FreedBody, RetainedEffect, RetainedRead, RetiredCause};
 pub use tiered::compact::{CompactionApplied, CompactionConfig, CompactionWork};
 pub use tiered::promote::PromotionCounters;
 pub use tiered::replay::{

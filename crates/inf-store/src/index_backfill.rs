@@ -38,7 +38,7 @@ use crate::ns::FIRST_NAMED_NS_ID;
 #[cfg(feature = "doc")]
 use crate::record::TypeTag;
 #[cfg(feature = "doc")]
-use crate::store::{CellStore, record_at};
+use crate::store::{CellStore, StoreMut, record_at, retained_cause};
 #[cfg(feature = "doc")]
 use position::{MemberEnd, SliceEnd, UnitEnd, WalkPosition, walk_unit};
 
@@ -375,7 +375,7 @@ impl TurnMemo {
 }
 
 #[cfg(feature = "doc")]
-impl CellStore {
+impl StoreMut<'_> {
     /// One budgeted walk slice for the walk `token` (ADR-0216 D14; ADR-0223
     /// A1): from `position`, a home group at a time, its documents in hash
     /// order, ahead of the last hash passed, one unit a hash. Each live
@@ -481,7 +481,7 @@ impl CellStore {
         let view = record_at(&self.arena, addr);
         let (hash, len) = (self.hash_key(view.key()), view.encoded_len());
         if view.is_expired(now) {
-            let death = self.free_record(hash, addr, len);
+            let death = retained_cause!(self.lend, Expiry, self.free_record(hash, addr, len));
             self.note_reap_lazy();
             out.reaped += 1;
             // A record reaped weighs its 20 units, its hook's charges and the
@@ -494,7 +494,7 @@ impl CellStore {
         }
         let tape_bytes = self.json_canonical_len(view) as usize;
         let max_matches = self.cfg.doc_max_path_matches;
-        let CellStore { arena, docs, idx, .. } = self;
+        let CellStore { arena, docs, idx, .. } = &mut *self.store;
         let Some(root) = crate::doc::doc_root_at(arena, docs, addr, len) else {
             debug_assert!(false, "a JsonDoc record always has a root");
             return MemberEnd::Skipped;
@@ -534,10 +534,10 @@ impl Keyspace {
         #[cfg(feature = "doc")]
         for at in 0..self.idx_registry().len() {
             let Some(ns) = self.idx_registry().spec_at(at).map(|spec| spec.ns) else { break };
-            if let Some((store, issuer, registry)) = self.store_issuer_registry(ns) {
+            if let Some((mut store, issuer, registry)) = self.store_issuer_registry(ns) {
                 // Each copy requeued takes its cell machine back to
                 // `Backfilling` in the same step (ADR-0216 D5).
-                stats.restarts += store.idx.restart_owed(issuer, &mut |id| {
+                stats.restarts += store.idx_mut().restart_owed(issuer, &mut |id| {
                     let restarted = registry.restart_cell(id);
                     debug_assert!(restarted.is_ok(), "an attached index is registered");
                 });
@@ -560,7 +560,7 @@ impl Keyspace {
                 last = Some(pos);
                 let (ns, id) = (self.backfill[pos].ns, self.backfill[pos].id);
                 let mut position = core::mem::take(&mut self.backfill[pos].position);
-                let Some(store) = self.backfill_store(ns) else {
+                let Some(mut store) = self.backfill_store(ns) else {
                     debug_assert!(false, "the pick materialized the job's store");
                     break;
                 };
@@ -568,7 +568,7 @@ impl Keyspace {
                 // A walk that ends `Ready` is one whose slice wrapped under its
                 // token; a stopped one is parked (ADR-0223 A1 rule 3).
                 let ended = end == SliceEnd::Wrapped
-                    && store.idx.walk_ends(id, token, staged) == WalkEnd::Converged;
+                    && store.idx_mut().walk_ends(id, token, staged) == WalkEnd::Converged;
                 // The slice moved its own store's turn alone.
                 turns.set(pos, None);
                 stats.docs_scanned += u64::from(out.docs);
@@ -613,7 +613,7 @@ impl Keyspace {
     /// namespace still converges (the bracket's own precedent). `None` once
     /// the namespace vanished.
     #[cfg(feature = "doc")]
-    fn backfill_store(&mut self, ns: NsId) -> Option<&mut CellStore> {
+    fn backfill_store(&mut self, ns: NsId) -> Option<StoreMut<'_>> {
         if ns.0 < FIRST_NAMED_NS_ID {
             Some(self.db_mut(ns.0 as usize))
         } else {
@@ -662,8 +662,8 @@ impl Keyspace {
                 return Some((pos, token));
             }
             if turn.begins(id) {
-                let store = self.backfill_store(ns)?;
-                let WalkBegin::Began(token) = store.idx.begin_walk(id) else { return None };
+                let mut store = self.backfill_store(ns)?;
+                let WalkBegin::Began(token) = store.idx_mut().begin_walk(id) else { return None };
                 self.backfill[pos].position = WalkPosition::default();
                 return Some((pos, token));
             }
@@ -698,8 +698,8 @@ impl Keyspace {
             let (mut parked, mut active) = (0, 0);
             for at in 0..self.backfill.len() {
                 let (ns, id) = (self.backfill[at].ns, self.backfill[at].id);
-                let state = self.existing_store_mut(ns).and_then(|store| {
-                    parked += store.idx.take_parked();
+                let state = self.existing_store_mut(ns).and_then(|mut store| {
+                    parked += store.idx_mut().take_parked();
                     store.idx.state(id)
                 });
                 let phase = phase_of(state);

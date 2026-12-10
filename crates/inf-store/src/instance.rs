@@ -34,8 +34,22 @@ impl InstanceStamp {
 
 /// Which instance a position is of. Zero is none, so an `Option` of one costs
 /// nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct InstanceId(NonZeroU64);
+
+impl InstanceId {
+    /// The stamp's value, below `INSTANCE_STAMPS_MAX`.
+    pub(crate) fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// The bound every stamp of a cell stays below: under 2^63, so a stamp
+/// shifted by one bit is exact (the hold table keys a version by its
+/// instance beside its arena's bit). Owner: the cell's issuer. Crossing:
+/// `mint` stops the cell after 2^63 − 2 stamps, centuries at a stamp a
+/// nanosecond.
+const INSTANCE_STAMPS_MAX: u64 = (1 << 63) - 1;
 
 /// Mints a cell's stamps. The cell's `Keyspace` owns the one issuer and lends
 /// it to whatever builds or empties an instance; nothing resets it (a test or
@@ -57,12 +71,16 @@ impl InstanceIssuer {
     /// A stamp no other instance of this cell has or will have.
     ///
     /// # Panics
-    /// Once 2⁶⁴ − 2 stamps are out: a wrapped stamp would honour a stale
-    /// position.
+    /// Once 2^63 − 2 stamps are out, the next reaching
+    /// `INSTANCE_STAMPS_MAX`: a wrapped stamp would honour a stale position.
     #[must_use]
     pub fn mint(&mut self) -> InstanceStamp {
         let stamp = InstanceStamp(self.next);
-        self.next = self.next.checked_add(1).expect("the instance stamps are exhausted");
+        self.next = self
+            .next
+            .checked_add(1)
+            .filter(|next| next.get() <= INSTANCE_STAMPS_MAX)
+            .expect("the instance stamps are exhausted");
         stamp
     }
 }
@@ -88,8 +106,9 @@ pub(crate) mod tests {
     /// again: no stamp comes back.
     #[test]
     fn a_spent_issuer_fails_stop() {
-        let mut issuer = InstanceIssuer { next: NonZeroU64::new(u64::MAX - 1).expect("not zero") };
-        assert_eq!(issuer.mint().0.get(), u64::MAX - 1);
+        let last = INSTANCE_STAMPS_MAX - 1;
+        let mut issuer = InstanceIssuer { next: NonZeroU64::new(last).expect("not zero") };
+        assert_eq!(issuer.mint().0.get(), last);
         for _ in 0..2 {
             let minted = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| issuer.mint()));
             assert!(minted.is_err(), "a spent issuer minted {minted:?}");

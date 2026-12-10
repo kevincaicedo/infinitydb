@@ -63,7 +63,7 @@ use inf_runtime::{
 #[cfg(feature = "doc")]
 use inf_store::JsonLogDecision;
 use inf_store::{
-    CellStore, EvictBudget, ExpiryBudget, Keyspace, KeyspaceSeed, LogFullImage, NsId, NsMode,
+    EvictBudget, ExpiryBudget, FabricIn, Keyspace, KeyspaceSeed, LogFullImage, NsId, NsMode,
     SlotRouter, TrimAllowance, WallAnchor,
 };
 use inf_wire::{
@@ -83,6 +83,10 @@ mod fabric;
 mod guards;
 mod idx_ddl;
 mod ns_ddl;
+mod observer;
+#[cfg(feature = "test-support")]
+mod retained_sim;
+pub use observer::{NoopObserver, Observed, PlaneObserver, RetainedStep, StreamEvent};
 mod publish;
 mod pumps;
 // The subscribe family's canaries that are another order of its steps.
@@ -105,15 +109,27 @@ mod timers;
 mod json_gather;
 #[cfg(feature = "doc")]
 mod split;
+mod stream_consumer;
+use stream_consumer::{ConsumerStreams, route_stream_result};
+mod stream_hooks;
+// A producer streams only `JSON.GET`'s whole form, so it carries its feature.
+#[cfg(feature = "doc")]
+mod stream_producer;
+#[cfg(feature = "doc")]
+pub(crate) use stream_producer::{StreamMark, WholeOpen};
 mod table_lane;
 
 pub use conn::OwnedOutcome;
 use conn::{
-    CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnSlab, ConnSlot, Emitted,
-    Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, RecvArm, RunOut,
-    SelfFrames, Sink, SlotMut, SweepClock,
+    CONN_SLOT_CAP, ClosedBy, ConfirmStep, Conn, ConnAdmission, ConnSlab, ConnSlot, DueArm, Emitted,
+    Idleness, Link, MAXCLIENTS_REFUSAL, OwnedCmd, ParseTarget, PeerStream, RunOut, SelfFrames,
+    Sink, SlotMut, SweepClock,
 };
 pub(crate) use conn::{Confirming, MessageFrame};
+// The receive arm's states, read by the plane's tests; RESPOND reads them
+// through `Conn::arm_due_receive`.
+#[cfg(test)]
+use conn::RecvArm;
 use credit::{
     FanLegs, FanReserve, Paced, PairHead, PairWake, PlaneFabric, PointOp, PubFanArgv, Turn,
 };
@@ -378,7 +394,7 @@ pub(super) struct ConnQueue {
     bytes: QueueBytes,
 }
 
-/// A connection's queue account (ADR-0212 D7): the flat bytes of the
+/// A connection's queue account (ADR-0229 D7): the flat bytes of the
 /// commands PARSE queued, and of the one its pump took and holds until it
 /// executes it or stages its last op. Its two marks arm the receive beside
 /// the count's: at `CONN_QUEUE_BYTES_HIGH_WATER` it disarms, and it re-arms
@@ -390,7 +406,7 @@ struct QueueBytes {
 }
 
 impl QueueBytes {
-    /// Whether an account of `bytes` is at its high water (ADR-0212 D7):
+    /// Whether an account of `bytes` is at its high water (ADR-0229 D7):
     /// the one reading of the mark, by the receive's disarm once a received
     /// buffer is queued; the bound that leaves the queue is
     /// [`crate::limits::CONN_QUEUE_BYTES_HIGH_WATER`]'s crossing.
@@ -505,7 +521,7 @@ impl ConnQueue {
     }
 }
 
-/// The queue's account (ADR-0212 D7): F1's queue oracle at its owner.
+/// The queue's account (ADR-0229 D7): F1's queue oracle at its owner.
 #[cfg(test)]
 mod queue_bytes_tests {
     use super::{ConnQueue, OwnedCmd, Queued};
@@ -570,13 +586,16 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The cell's wait nodes (ADR-0177 D5): every wait list of the cell
     /// takes them, its durable and tiered cells' among them.
     wait_nodes: WaitNodes,
-    /// Each pair's FIFO of sends waiting behind its head (ADR-0212 D7): a
+    /// Each pair's FIFO of sends waiting behind its head (ADR-0229 D7): a
     /// waiter is woken only when the head's leaving promotes it.
     credit_waiters: WaitList<CellId>,
     /// Each pair's FIFO head, woken at each settled charge of its pair to
     /// retry: at most one waiter a peer.
     pair_heads: WaitList<CellId>,
-    observer: RefCell<O>,
+    /// Each peer's pumps waiting for a route slot to stage a stream's step
+    /// (ADR-0229 D3 until the fair cursor): a read result grants the head.
+    step_waiters: WaitList<CellId>,
+    observer: Observed<O>,
     node: Rc<NodeInfo>,
     /// Loop-granularity clock for futures (set each step from `cx.now`).
     now: Cell<Nanos>,
@@ -603,6 +622,14 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     /// The codec refuses that shape on the wire, so this counts only an
     /// in-process producer that bypassed it — a tripwire, not a stat.
     nested_batch_ops_dropped: Cell<u64>,
+    /// Progress-lane frames (`StreamStep`, `StreamResult`, and a reply's
+    /// `StreamReady`) that reached a cell holding no stream table: the
+    /// cells run one binary, so a peer that sends one is a protocol
+    /// violation, diagnosed here and never answered (ADR-0229 D4).
+    stream_ops_unowned: Cell<u64>,
+    /// The producer's S stream slots and its fabric-origin mark (ADR-0229 D9).
+    #[cfg(feature = "doc")]
+    producer: Rc<StreamMark>,
     /// Accept hand-off (ADR-0128, lane L11 N19): where the kernel does
     /// not spread a listener group, the accepting cell rotates accepted
     /// sockets across the node. `handoff_next` is this cell's own cursor;
@@ -806,6 +833,11 @@ const PENDING_HIGH_WATER: usize = 1024;
 const PENDING_LOW_WATER: usize = 64;
 /// Max fabric ops drained per FABRIC-IN step (bounded drain).
 const FABRIC_DRAIN_MAX: usize = 1024;
+/// The frames one FABRIC-IN drain at [`FABRIC_DRAIN_MAX`] can return, the
+/// fabric's packed overshoot past its budget included: the room each
+/// buffer kept one entry a drained frame reserves at the build, so none
+/// grows under legal load (L5).
+const FABRIC_DRAIN_FRAMES_MAX: usize = FABRIC_DRAIN_MAX + inf_fabric::DRAIN_FRAMES_PAST_BUDGET_MAX;
 /// Replies (of any kind) awaiting in-order emission per connection; locals
 /// executed eagerly behind a slow remote stage their bytes here.
 const PENDING_REPLIES_MAX: usize = 256;
@@ -840,21 +872,6 @@ const EXPIRY_WALK_PER_UNIT: u32 = 64;
 /// SCAN cursor layout (M1-S02): `{cell:16 | per-cell cursor:48}`.
 const SCAN_CELL_SHIFT: u32 = 48;
 const SCAN_LOCAL_MASK: u64 = (1 << SCAN_CELL_SHIFT) - 1;
-
-/// Apply-point hook (sim oracle seam).
-pub trait PlaneObserver {
-    /// One command applied on this cell: `argv` and the RESP reply bytes it
-    /// produced, against the store `scope` names, at injected time `now`.
-    fn on_execute(
-        &mut self,
-        cell: CellId,
-        origin: ExecOrigin,
-        scope: ExecScope,
-        argv: &[&[u8]],
-        reply: &[u8],
-        now: Nanos,
-    );
-}
 
 /// The store one applied command addressed (review of 2026-08-30,
 /// F-L19-05 / ADR-0105): a replay model must apply the same argv to the
@@ -904,24 +921,6 @@ enum ApplyOrigin {
     Program,
 }
 
-/// Observer that observes nothing (the production default).
-#[derive(Default, Debug)]
-pub struct NoopObserver;
-
-impl PlaneObserver for NoopObserver {
-    #[inline]
-    fn on_execute(
-        &mut self,
-        _: CellId,
-        _: ExecOrigin,
-        _: ExecScope,
-        _: &[&[u8]],
-        _: &[u8],
-        _: Nanos,
-    ) {
-    }
-}
-
 /// One cell's data plane. Construct per cell, drive with
 /// [`CellLoop::run_iteration`](inf_runtime::CellLoop::run_iteration).
 pub struct ServerPlane<
@@ -950,6 +949,11 @@ pub struct ServerPlane<
     /// Reusable FABRIC-IN scratch: replies staged while the fabric is
     /// borrowed by `drain`, sent the moment it ends.
     staged_replies: Vec<(CellId, FabricToken, StagedReply)>,
+    /// The wakes one FABRIC-IN pass's step results owe.
+    stream_wakes: stream_consumer::StreamWakes,
+    /// The producer's step answers of one FABRIC-IN and their chunks.
+    #[cfg(feature = "doc")]
+    producer_out: stream_producer::ProducerOut,
     /// A test node's reply order: each drain's replies newest first, so an
     /// origin's fan reads its legs' replies out of send order; and the
     /// largest drain so reversed, the hook's engagement.
@@ -1049,6 +1053,9 @@ enum StagedReply {
     Ok,
     /// Typed refusal for an op the M0 plane does not speak.
     Refused,
+    /// An opened stream and its frame's bytes: its `StreamReady` (ADR-0229 D4).
+    #[cfg(feature = "doc")]
+    Stream(inf_fabric::StreamId, u64),
 }
 
 /// Where a cell is in its graceful stop (ADR-0124 D2): `Serving` until
@@ -1154,13 +1161,16 @@ pub enum PlaneBuildError {
     /// The fabric gate's holders were refused (ADR-0177 D4): `H` past its
     /// ceiling, or the allocator.
     Gate(inf_foundation::bounded::CapError),
-    /// The pair-charge map's cap or build (ADR-0212 D7).
+    /// The pair-charge map's cap or build (ADR-0229 D7).
     PairCharges(inf_foundation::bounded::CapError),
     /// The cell's wait nodes were refused (ADR-0177 D5).
     WaitNodes(inf_foundation::bounded::CapError),
     /// A keyed wait list's keys were refused (ADR-0177 D5): the cells past
     /// their ceiling, the map's build, or a key past its cap.
     Waiters(inf_runtime::KeysRefused),
+    /// The producer's stream limits were refused (ADR-0229 D9): a node of
+    /// more cells than a cell's stream slots.
+    ReplyStreams(inf_foundation::bounded::CapError),
 }
 
 /// The plane's fabric gate (ADR-0177 D4); under `fault-points` with its
@@ -1197,6 +1207,7 @@ impl core::fmt::Display for PlaneBuildError {
             PlaneBuildError::PairCharges(refused) => write!(f, "the pair charges: {refused}"),
             PlaneBuildError::WaitNodes(refused) => write!(f, "the wait nodes: {refused}"),
             PlaneBuildError::Waiters(refused) => write!(f, "{refused}"),
+            PlaneBuildError::ReplyStreams(refused) => write!(f, "the reply streams: {refused}"),
         }
     }
 }
@@ -1293,7 +1304,12 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         let node_cap = crate::limits::wait_nodes(&caps).map_err(PlaneBuildError::WaitNodes)?;
         let WaitPool { nodes: wait_nodes, seat: ack_seat } =
             WaitNodes::build(node_cap, &census).map_err(PlaneBuildError::WaitNodes)?;
-        let store = seed.build(&census).map_err(PlaneBuildError::Seed)?;
+        let streams =
+            crate::limits::reply_stream_limits(cells).map_err(PlaneBuildError::ReplyStreams)?;
+        let store = seed.build(&census, Some(streams)).map_err(PlaneBuildError::Seed)?;
+        #[cfg(feature = "doc")]
+        let producer =
+            StreamMark::build(streams.streams_max).map_err(PlaneBuildError::ReplyStreams)?;
         let (timer_set, timers) = ServerTimers::build(&census).map_err(PlaneBuildError::Timers)?;
         let parked = ParkedDeques::build(cell, cells, fabric.data_credits(), &census)
             .map_err(PlaneBuildError::Parked)?;
@@ -1314,6 +1330,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             .map_err(|refused| PlaneBuildError::Waiters(inf_runtime::KeysRefused::Cap(refused)))?;
         let heads = (0..cells).filter(|&peer| peer != cell.0).map(CellId);
         let pair_heads = WaitList::keyed(&wait_nodes, head_keys, &census, heads)
+            .map_err(PlaneBuildError::Waiters)?;
+        let step_keys = crate::limits::step_waiter_keys(cells)
+            .map_err(|refused| PlaneBuildError::Waiters(inf_runtime::KeysRefused::Cap(refused)))?;
+        let step_peers = (0..cells).filter(|&peer| peer != cell.0).map(CellId);
+        let step_waiters = WaitList::keyed(&wait_nodes, step_keys, &census, step_peers)
             .map_err(PlaneBuildError::Waiters)?;
         // Canary: the DDL list's build holds a second key.
         #[cfg(inf_canary_ddl_waiter_key_extra)]
@@ -1354,7 +1375,8 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 wait_nodes,
                 credit_waiters,
                 pair_heads,
-                observer: RefCell::new(observer),
+                step_waiters,
+                observer: Observed::new(observer),
                 node,
                 now: Cell::new(Nanos(0)),
                 reply_pool: RefCell::new(Vec::new()),
@@ -1364,6 +1386,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 recv_dropped: Cell::new(0),
                 accept_errors: Cell::new(0),
                 nested_batch_ops_dropped: Cell::new(0),
+                stream_ops_unowned: Cell::new(0),
+                #[cfg(feature = "doc")]
+                producer,
                 accept_handoff: Cell::new(false),
                 handoff_next: Cell::new(0),
                 adopted: RefCell::new(Vec::new()),
@@ -1435,6 +1460,9 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             parse_stage: Vec::new(),
             parse_stage_bytes: Vec::new(),
             staged_replies: Vec::new(),
+            stream_wakes: stream_consumer::StreamWakes::for_drain(),
+            #[cfg(feature = "doc")]
+            producer_out: stream_producer::ProducerOut::for_drain(),
             #[cfg(test)]
             reverse_replies: false,
             #[cfg(test)]
@@ -2277,6 +2305,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 id: 0,
                 db: 0,
                 program: false,
+                stream: crate::exec::StreamOrigin::default(),
                 ns,
                 sub_channels: Vec::new(),
                 sub_patterns: Vec::new(),
@@ -2347,59 +2376,6 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     #[cfg(inf_canary_zero_index_tax)]
     pub fn zero_index_tax(&self) -> u64 {
         self.shared.zero_index_tax.get()
-    }
-
-    /// Plants a defect in this cell's next numbered-db index bracket (see
-    /// [`BracketPlant`]): a test host's entry to the refusals a client meets
-    /// only through a defect of the plane.
-    #[cfg(all(feature = "doc", feature = "test-support"))]
-    pub fn plant_index_bracket(&mut self, plant: BracketPlant) {
-        self.shared.bracket_plant.set(Some(plant));
-    }
-
-    /// Whether a planted bracket defect still waits for its write: `false`
-    /// once a write took it, the plant's engagement.
-    #[cfg(all(feature = "doc", feature = "test-support"))]
-    pub fn index_bracket_planted(&self) -> bool {
-        self.shared.bracket_plant.get().is_some()
-    }
-
-    /// Whether this cell holds a validate leg's reservation (ADR-0216 D3):
-    /// none once no program holds the ticket.
-    #[cfg(all(feature = "doc", feature = "test-support"))]
-    pub fn idx_reservation_held(&self) -> bool {
-        self.shared.idx_reserved.borrow().is_some()
-    }
-
-    /// A `CREATE`'s apply on this cell alone, as its fan reaches the cell at
-    /// any delay after a peer's: the declaration, its empty tree queued. A
-    /// test host's entry: the catalog is not told.
-    ///
-    /// # Errors
-    /// As [`Keyspace::idx_create`](inf_store::Keyspace::idx_create).
-    #[cfg(all(feature = "doc", feature = "test-support"))]
-    pub fn idx_declare_here(
-        &mut self,
-        spec: inf_store::IndexSpec,
-    ) -> Result<(), inf_store::IndexError> {
-        self.shared.store.borrow_mut().idx_create(spec)
-    }
-
-    /// The rebuild's apply on this cell alone, as the node-wide rebuild's fan
-    /// runs it on each cell (ADR-0216 D2; ADR-0139 A1.1 step 3): the index's
-    /// next generation, a fresh tree, and the walk whose end closes a window
-    /// a lost bracket opened. A test host's entry: the catalog is not told.
-    /// Answers the new generation.
-    ///
-    /// # Errors
-    /// `Unknown` for an undeclared index, `InvalidTransition` unless `Ready`.
-    #[cfg(all(feature = "doc", feature = "test-support"))]
-    pub fn idx_rebuild(&mut self, id: inf_store::IndexId) -> Result<u64, inf_store::IndexError> {
-        let mut store = self.shared.store.borrow_mut();
-        let spec = store.idx_registry().get_by_id(id).ok_or(inf_store::IndexError::Unknown)?;
-        let generation = spec.generation + 1;
-        store.idx_rebuild(id, generation)?;
-        Ok(generation)
     }
 
     /// De-async dispatch (M2.5 Phase H, ADR-0030 D4 lever): the pump
@@ -2680,10 +2656,11 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         self.shared.gate.borrow().holders()
             + self.shared.credit_waiters.waiting()
             + self.shared.pair_heads.waiting()
+            + self.shared.step_waiters.waiting()
     }
 
     /// The request bytes this cell, as an origin, holds in flight toward
-    /// `peer`, both lanes, and the waiters in that pair's FIFO (ADR-0212
+    /// `peer`, both lanes, and the waiters in that pair's FIFO (ADR-0229
     /// D7): the DST's pair oracle and its engagement read them between
     /// iterations (tooling, never the data plane).
     pub fn pair_bytes_for_sim(&self, peer: CellId) -> (u64, u32) {
@@ -2790,7 +2767,7 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         } else {
             ks.ns_store_mut(ns)
         };
-        store.map(|store| store.maint_limits_for_test(limits)).is_some()
+        store.map(|mut store| store.maint_limits_for_test(limits)).is_some()
     }
 
     /// Drains active expiry at a frozen `now`, ignoring slice budgets,
@@ -2889,6 +2866,15 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     /// `Close` goes out, its `Peer` parser kept for the entries reaped
     /// before the error.
     fn peer_gone(&mut self, cx: &mut LoopCx<'_>, key: ConnKey) {
+        // The plant: the close that cancels a connection's stream frees the
+        // send buffer its connection has in flight, which the kernel may
+        // still be reading; the pool's release in flight panics.
+        #[cfg(inf_canary_reply_send_freed_on_cancel)]
+        if let Some(Some(buf)) = self.shared.with_conn(key, |conn| {
+            conn.link_mut().filter(|link| link.send_inflight()).and_then(|link| link.planted_send)
+        }) {
+            cx.pool.release(buf);
+        }
         let takes = self.shared.inbox_takes.get();
         let fd = self
             .shared
@@ -3029,11 +3015,15 @@ mod stop_tests;
 #[path = "wire_rig.rs"]
 mod wire_rig;
 #[cfg(all(feature = "doc", feature = "test-support"))]
-pub use wire_rig::BenchRig;
+pub use wire_rig::{BenchRig, RigObserver};
 
 #[cfg(test)]
 #[path = "capacity_tests.rs"]
 mod capacity_tests;
+
+#[cfg(test)]
+#[path = "recv_arm_tests.rs"]
+mod recv_arm_tests;
 
 #[cfg(test)]
 #[path = "window_tests.rs"]
@@ -3046,3 +3036,7 @@ mod push_order_tests;
 #[cfg(test)]
 #[path = "numsub_tests.rs"]
 mod numsub_tests;
+
+#[cfg(all(test, feature = "doc"))]
+#[path = "stream_thread_tests.rs"]
+mod stream_thread_tests;

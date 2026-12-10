@@ -37,8 +37,8 @@ use std::time::{Duration, Instant};
 
 use inf_foundation::time::Nanos;
 use inf_store::{
-    AliasView, AttachedTree, CellStore, IndexKeyType, IndexTree, InstanceIssuer, InstanceStamp,
-    Keyspace, PkRef, SetOptions, StoreConfig,
+    AliasView, AttachedTree, IndexKeyType, IndexTree, InstanceIssuer, InstanceStamp, Keyspace,
+    PkRef, SetOptions, StoreConfig,
 };
 
 const KEY_TYPE: IndexKeyType = IndexKeyType::Utf8;
@@ -322,8 +322,11 @@ fn record_key(i: u64) -> [u8; 24] {
 fn read_cell(cpu: usize, ready: &Barrier, stop: &AtomicBool) -> Histogram {
     pin(cpu);
     let now = Nanos(1_000_000_000);
-    let mut keyspace = Keyspace::new(StoreConfig::default());
-    let store: &mut CellStore = keyspace.db_mut(0);
+    let mut keyspace = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let store: &mut inf_store::StoreMut<'_> = &mut keyspace.db_mut(0);
     for i in 0..RECORDS {
         let set = store.set(&record_key(i), &[7u8; 64], SetOptions::default(), now);
         set.expect("the record is admitted");

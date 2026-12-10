@@ -204,7 +204,26 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 # N × (W(H) × stride + D(H) × 2 KiB), every slot of each 64-slot chunk and
 # each directory written at the build (ADR-0233 D8): H 83,076
 # (2,500 × 32 + 3 + 1 units and 3 × 1,024 orphans), 48 B, W 83,136, D 7:
-# 4,004,864 B a cell, 15.278 MiB. Σ 146.353 MiB, rounded up to 0.01 MiB.
+# 4,004,864 B a cell, 15.278 MiB; the reply hold table, built whole at
+# each cell's boot at the server's stream limits, N × Σ slab bills of its
+# five containers, each in 64-slot chunks with its directories (ADR-0229
+# D9): S 1,024, L 9,198 references, R 8,193 retained versions; entries
+# L + S + R 18,415 × 136 B: 2,512,896 B; the listing's leaves 18,415 ×
+# 40 B: 743,424 B and branches 18,414 × 20 B: 374,784 B; hold records
+# L + S 10,222 × 32 B: 329,728 B; owner records S 1,024 × 72 B: 75,776 B;
+# 4,036,608 B a cell, 15.398 MiB; the reply streams' tables, built whole
+# at each cell's boot (ADR-0229 D3, D4): the producer's S 1,024 stream
+# slots, one exact allocation of 344 B slots: 352,256 B; the consumer's
+# step routes, (N−1) × 16 credits: 48 leaves × 32 B and 47 branches × 20 B,
+# one 64-slot chunk each: 3,328 B; 355,584 B a cell, 1.356 MiB.
+# Σ 163.107 MiB, rounded up to 0.01 MiB.
+# In the per-cell remainder, reserved at each cell's boot: the fabric
+# drain's three rooms, one entry a drained frame, 1,528 each (the 1,024-frame
+# budget and 8 × 63 past it): the producer's answers 1,528 × 40 B =
+# 61,120 B with their one 64 KiB chunk, the consumer's pump wakes 1,528 ×
+# 24 B = 36,672 B and grants 1,528 × 2 B = 3,056 B; the streams a cap ends
+# in one open, S 1,024 × 16 B = 16,384 B; 182,768 B a cell (sizes as the
+# build reads them, the_drains_rooms_hold_entries_of_the_builds_sizes).
 # The task headers stay in the per-cell remainder. Each stride is the class slot's size as the build reads it;
 # a term is recomputed when a stride moves, never raised to a reading.
 # Scope: memory-only node; every cell's registration proven by VmPin over
@@ -213,7 +232,7 @@ measured_by = "CI client-smoke job: redis-py, node-redis, go-redis, lettuce"
 [[gate]]
 id = "empty_idle_rss"
 name = "Empty node: idle RSS"
-threshold = 146.36
+threshold = 163.11
 comparator = "<="
 unit = "MiB (VmRSS, node)"
 tier = "linux-reference-box"

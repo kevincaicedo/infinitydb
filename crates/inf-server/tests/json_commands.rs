@@ -25,7 +25,10 @@ impl Db {
 
     fn with_config(cfg: StoreConfig) -> Db {
         Db {
-            ks: Keyspace::new(cfg),
+            ks: Keyspace::new(
+                cfg,
+                &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+            ),
             cx: ConnCx::try_default().expect("fixture cache allocation"),
             clock: 0,
         }
@@ -1862,7 +1865,7 @@ fn watched(f: &Fixture) -> Vec<&'static str> {
 
 fn state(db: &mut Db, f: &Fixture) -> Vec<Option<Vec<u8>>> {
     let now = Nanos(db.clock);
-    let store = db.ks.db_mut(0);
+    let mut store = db.ks.db_mut(0);
     watched(f)
         .iter()
         .map(|key| store.json_freeze(key.as_bytes(), now).expect("watched keys hold documents"))

@@ -4,11 +4,11 @@
 //! `RecordSpec::write` panics on a key, value or expiry past its bounds, by
 //! contract: the command layer validates first (its `# Panics` section), and
 //! in the server that panic is a whole-node fail-stop. These tests drive
-//! `CellStore::set`, `incr_by` and `incr_by_float` with a 256-byte key, one
+//! `StoreMut::set`, `incr_by` and `incr_by_float` with a 256-byte key, one
 //! byte past the u8 key-length field, and require a typed error, not a panic.
 
 use inf_foundation::time::Nanos;
-use inf_store::{CellStore, InstanceIssuer, SetOptions, StoreConfig};
+use inf_store::{SetOptions, StoreConfig};
 
 fn now() -> Nanos {
     Nanos(1_000_000)
@@ -22,14 +22,22 @@ fn over_long_key() -> Vec<u8> {
 #[test]
 fn rv_f_l05_01_set_rejects_an_over_long_key_without_panicking() {
     // The control: `SET` honors the record writer's contract today.
-    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     let result = store.set(&over_long_key(), b"v", SetOptions::default(), now());
     assert!(result.is_err(), "SET must reject a 256-byte key with a typed error");
 }
 
 #[test]
 fn rv_f_l05_01_incr_rejects_an_over_long_key_without_panicking() {
-    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     let result = store.incr_by(&over_long_key(), 1, now());
     assert!(
         result.is_err(),
@@ -39,7 +47,11 @@ fn rv_f_l05_01_incr_rejects_an_over_long_key_without_panicking() {
 
 #[test]
 fn rv_f_l05_01_incrbyfloat_rejects_an_over_long_key_without_panicking() {
-    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     let result = store.incr_by_float(&over_long_key(), 1.5, now());
     assert!(
         result.is_err(),
@@ -50,7 +62,11 @@ fn rv_f_l05_01_incrbyfloat_rejects_an_over_long_key_without_panicking() {
 #[test]
 fn rv_f_l05_01_the_boundary_is_exactly_255_bytes() {
     // 255 bytes must work, so the fix is a bound check and not a smaller cap.
-    let mut store = CellStore::new(StoreConfig::default(), &mut InstanceIssuer::new());
+    let mut keyspace_store = inf_store::Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
+    let mut store = keyspace_store.db_mut(0);
     let key = vec![b'k'; 255];
     assert_eq!(store.incr_by(&key, 1, now()).expect("255-byte key is legal"), 1);
 }

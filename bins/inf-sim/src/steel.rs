@@ -315,7 +315,10 @@ fn run_life(
 ) -> (LogicalAddr, u32) {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     // Replay the ledger into a fresh life (the harness plays the WAL).
-    let mut ks = Keyspace::new(StoreConfig { hasher, ..Default::default() });
+    let mut ks = Keyspace::new(
+        StoreConfig { hasher, ..Default::default() },
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     assert!(
         ks.materialize_tiered(
             NS,

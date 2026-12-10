@@ -62,12 +62,12 @@ use inf_foundation::time::{Clock, Nanos, VirtualClock};
 use inf_foundation::{CellId, hash64};
 use inf_runtime::{CellLoop, LoopConfig};
 use inf_server::{
-    ConnCx, ConnNamespace, ExecOrigin, ExecScope, NodeInfo, PlaneObserver, ServerPlane,
-    execute_slices, fold_live_entries, glob_match,
+    ConnCx, ConnNamespace, ExecOrigin, ExecScope, NodeInfo, PlaneObserver, RetainedStep,
+    ServerPlane, StreamEvent, execute_slices, fold_live_entries, glob_match,
 };
 use inf_store::{
     ExpireCond, ExpiryBudget, FIRST_NAMED_NS_ID, KeyHasher, Keyspace, KeyspaceSeed, NsId, NsMode,
-    NsSpec, SetOptions, StoreConfig, WheelNodesMax,
+    NsSpec, RetainedEffect, RetainedRead, SetOptions, StoreConfig, WheelNodesMax,
 };
 use inf_wire::{CommandId, Protocol, lookup};
 
@@ -82,9 +82,11 @@ pub(crate) mod drop_clause;
 mod idle;
 pub(crate) mod owners;
 mod pub_cross;
+pub(crate) mod retained;
 pub(crate) mod retire_window;
 pub(crate) mod retry_pace;
 pub mod shadow;
+mod streamed;
 
 use audit::{
     AuditState, fold_model_entries, fold_node_entries, plant_canary, reconcile_entries, run_audit,
@@ -245,7 +247,17 @@ pub struct Scenario {
 /// simulator is built: every scenario's mesh is a `const` through it, so a
 /// refused pair fails the build (ADR-0192 D5).
 pub(crate) const fn scenario_mesh(ring_capacity: usize, data_credits: u32) -> MeshConfig {
-    match inf_server::checked_mesh_config(ring_capacity, data_credits) {
+    progress_mesh(ring_capacity, data_credits, inf_fabric::limits::PROGRESS_CREDITS_PER_RING)
+}
+
+/// A simulator mesh with its progress credits named: the binary's mirror
+/// takes the shipped count, every other scenario the ring's least.
+const fn progress_mesh(
+    ring_capacity: usize,
+    data_credits: u32,
+    progress_credits: u32,
+) -> MeshConfig {
+    match inf_server::checked_mesh_config(ring_capacity, data_credits, progress_credits) {
         Ok(mesh) => mesh,
         Err(_) => panic!("a simulator mesh fails the plane's mesh check"),
     }
@@ -256,9 +268,10 @@ pub(crate) const fn scenario_mesh(ring_capacity: usize, data_credits: u32) -> Me
 pub(crate) const FROZEN_MESH: MeshConfig = scenario_mesh(1024, 256);
 
 /// The shipped binary's mesh, from the rows the binary reads.
-const BINARY_MESH: MeshConfig = scenario_mesh(
+pub(crate) const BINARY_MESH: MeshConfig = progress_mesh(
     inf_server::limits::FABRIC_RING_SLOTS_PER_PEER,
     inf_server::limits::FABRIC_CREDITS_PER_PEER,
+    inf_server::limits::FABRIC_PROGRESS_CREDITS_PER_PEER,
 );
 
 /// `m1-pub-cross`'s mesh: eight credits per directed pair, a window its
@@ -615,6 +628,11 @@ struct Oracle {
     violations: Violations,
     /// Scatter legs the replay oracle left to the audit oracle.
     replays_skipped: u64,
+    /// Replies answered as streams, reassembled until their end.
+    streams: streamed::Streams,
+    /// The retained account's port (ADR-0229 A2), fed only
+    /// where a scenario armed the cells' effect logs.
+    retained: retained::adapter::Port,
 }
 
 /// The named memory namespaces a surface scenario seeds into every cell's
@@ -700,7 +718,8 @@ impl Oracle {
         // The model's keyspace is no plane's: its host builds its census.
         let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
         let seed = KeyspaceSeed::Uncataloged { cfg, specs: namespace_specs(namespaces) };
-        let model = seed.build(&census).expect("seeded namespace names are valid and unique");
+        // A model of the store: no server hosts it, so no remote stream exists.
+        let model = seed.build(&census, None).expect("seeded namespace names are valid and unique");
         Oracle {
             model,
             shadow: shadow::Shadow::default(),
@@ -709,6 +728,8 @@ impl Oracle {
             events: 0,
             violations: Violations::new(),
             replays_skipped: 0,
+            streams: streamed::Streams::default(),
+            retained: retained::adapter::Port::default(),
         }
     }
 }
@@ -729,29 +750,8 @@ impl PlaneObserver for SharedOracle {
         let mut oracle = self.0.borrow_mut();
         oracle.events += 1;
         oracle.state.number(b"apply-time", now.0);
-        // Trace record: cell, origin tag, scope, argv, reply (length-prefixed).
-        oracle.trace.extend_from_slice(&cell.0.to_le_bytes());
-        match origin {
-            ExecOrigin::Conn(slot, generation) => {
-                oracle.trace.push(0);
-                oracle.trace.extend_from_slice(&slot.to_le_bytes());
-                oracle.trace.extend_from_slice(&generation.to_le_bytes());
-            }
-            ExecOrigin::Fabric(from) => {
-                oracle.trace.push(1);
-                oracle.trace.extend_from_slice(&from.0.to_le_bytes());
-                oracle.trace.extend_from_slice(&[0, 0]);
-            }
-        }
-        trace_scope(&mut oracle.trace, scope);
-        oracle.trace.push(argv.len() as u8);
-        for arg in argv {
-            oracle.trace.extend_from_slice(&(arg.len() as u32).to_le_bytes());
-            oracle.trace.extend_from_slice(arg);
-        }
-        oracle.trace.extend_from_slice(&(reply.len() as u32).to_le_bytes());
-        oracle.trace.extend_from_slice(reply);
-
+        trace_head(&mut oracle.trace, cell, origin, scope, argv);
+        trace_reply(&mut oracle.trace, reply);
         // Scatter legs belong to the audit oracle (see `is_scatter_class`),
         // and `CONFIG` to the hot-raise probe: its replies read the node's
         // configuration, which a replay on a fresh model connection does
@@ -762,36 +762,138 @@ impl PlaneObserver for SharedOracle {
             oracle.replays_skipped += 1;
             return;
         }
+        let expected = oracle.replay(scope, argv, now);
+        oracle.judge(cell, scope, argv, reply, &expected);
+    }
+
+    fn on_retained(
+        &mut self,
+        cell: CellId,
+        step: RetainedStep,
+        batch: &[RetainedEffect],
+        read: &RetainedRead,
+    ) {
+        let mut oracle = self.0.borrow_mut();
+        let Oracle { retained, violations, .. } = &mut *oracle;
+        retained.on_retained(cell, step, batch, read);
+        for (_, text) in retained.violations.drain(..) {
+            violations.push(text);
+        }
+    }
+
+    fn on_stream(&mut self, cell: CellId, event: StreamEvent<'_>) {
+        let mut oracle = self.0.borrow_mut();
+        match event {
+            StreamEvent::Begin { stream, origin, scope, argv, length_bytes, now } => {
+                oracle.events += 1;
+                oracle.state.number(b"apply-time", now.0);
+                trace_head(&mut oracle.trace, cell, origin, scope, argv);
+                // A streamed reply is a stream-producing row's, a document
+                // read: never a scatter leg or `CONFIG`, so it is replayed.
+                let expected = oracle.replay(scope, argv, now);
+                let begun = streamed::Begun { scope, argv, length_bytes, expected };
+                let Oracle { streams, violations, .. } = &mut *oracle;
+                streams.begin(cell, stream, begun, violations);
+            }
+            StreamEvent::Chunk { stream, bytes } => {
+                let Oracle { streams, violations, .. } = &mut *oracle;
+                streams.chunk(cell, stream, bytes, violations);
+            }
+            StreamEvent::End { stream } => {
+                let Oracle { streams, violations, .. } = &mut *oracle;
+                let Some(whole) = streams.end(cell, stream, violations) else { return };
+                trace_reply(&mut oracle.trace, &whole.reply);
+                let argv: Vec<&[u8]> = whole.argv.iter().map(Vec::as_slice).collect();
+                oracle.judge(cell, whole.scope, &argv, &whole.reply, &whole.expected);
+            }
+            StreamEvent::Abort { stream } => {
+                let Oracle { streams, violations, .. } = &mut *oracle;
+                streams.abort(cell, stream, violations);
+            }
+        }
+    }
+}
+
+/// A trace record's head: cell, origin tag, scope and argv, length-prefixed.
+pub(crate) fn trace_head(
+    trace: &mut Vec<u8>,
+    cell: CellId,
+    origin: ExecOrigin,
+    scope: ExecScope,
+    argv: &[&[u8]],
+) {
+    trace.extend_from_slice(&cell.0.to_le_bytes());
+    match origin {
+        ExecOrigin::Conn(slot, generation) => {
+            trace.push(0);
+            trace.extend_from_slice(&slot.to_le_bytes());
+            trace.extend_from_slice(&generation.to_le_bytes());
+        }
+        ExecOrigin::Fabric(from) => {
+            trace.push(1);
+            trace.extend_from_slice(&from.0.to_le_bytes());
+            trace.extend_from_slice(&[0, 0]);
+        }
+    }
+    trace_scope(trace, scope);
+    trace.push(argv.len() as u8);
+    for arg in argv {
+        trace.extend_from_slice(&(arg.len() as u32).to_le_bytes());
+        trace.extend_from_slice(arg);
+    }
+}
+
+/// A trace record's reply, length-prefixed.
+pub(crate) fn trace_reply(trace: &mut Vec<u8>, reply: &[u8]) {
+    trace.extend_from_slice(&(reply.len() as u32).to_le_bytes());
+    trace.extend_from_slice(reply);
+}
+
+impl Oracle {
+    /// The model's and the shadow's replies to `argv` at `now`, applied to
+    /// both in the cell's execution order.
+    fn replay(&mut self, scope: ExecScope, argv: &[&[u8]], now: Nanos) -> streamed::Expected {
         // Model replay: same argv, same store, same injected time, RESP2
         // (the scenario mixes never switch protocols).
-        let mut expected = inf_wire::OpenReply::new(Vec::new());
+        let mut model = inf_wire::OpenReply::new(Vec::new());
         let mut cx = model_cx(scope);
-        let Oracle { model, shadow, violations, .. } = &mut *oracle;
-        execute_slices(argv, model, &mut cx, now, expected.reply());
-        let expected = expected.finish().into_bytes();
-        if expected != reply {
-            let argv_text: Vec<String> =
-                argv.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-            violations.push(format!(
-                "apply divergence on cell {cell} scope {scope:?} {argv_text:?}: node {:?} vs \
-                 model {:?}",
-                String::from_utf8_lossy(reply),
-                String::from_utf8_lossy(&expected),
-            ));
-        }
+        execute_slices(argv, &mut self.model, &mut cx, now, model.reply());
+        let model = model.finish().into_bytes();
         // The independent model (F-L19-04): the same argv at the same
         // instant, computed from Redis's documented semantics, never from
         // the product. A command it does not know is counted, not passed.
-        if let Some(shadow_reply) = shadow.apply(scope, argv, now)
+        let shadow = self.shadow.apply(scope, argv, now);
+        streamed::Expected { model, shadow }
+    }
+
+    /// The node's reply against the model's and the shadow's.
+    fn judge(
+        &mut self,
+        cell: CellId,
+        scope: ExecScope,
+        argv: &[&[u8]],
+        reply: &[u8],
+        expected: &streamed::Expected,
+    ) {
+        let argv_text = || -> Vec<String> {
+            argv.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect()
+        };
+        if expected.model != reply {
+            self.violations.push(format!(
+                "apply divergence on cell {cell} scope {scope:?} {:?}: node {:?} vs model {:?}",
+                argv_text(),
+                String::from_utf8_lossy(reply),
+                String::from_utf8_lossy(&expected.model),
+            ));
+        }
+        if let Some(shadow_reply) = &expected.shadow
             && shadow_reply != reply
         {
-            let argv_text: Vec<String> =
-                argv.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-            violations.push(format!(
-                "shadow divergence on cell {cell} scope {scope:?} {argv_text:?}: node {:?} vs \
-                 shadow {:?}",
+            self.violations.push(format!(
+                "shadow divergence on cell {cell} scope {scope:?} {:?}: node {:?} vs shadow {:?}",
+                argv_text(),
                 String::from_utf8_lossy(reply),
-                String::from_utf8_lossy(&shadow_reply),
+                String::from_utf8_lossy(shadow_reply),
             ));
         }
     }

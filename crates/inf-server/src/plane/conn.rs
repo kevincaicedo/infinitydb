@@ -2,6 +2,8 @@
 //! token model, so a stale completion never touches a reused slot), the
 //! deferred-command carrier a pump owns, and the accept-refusal shapes.
 
+use core::num::NonZeroU64;
+
 use super::*;
 
 mod slot;
@@ -20,6 +22,14 @@ pub enum OwnedOutcome {
     Nil,
     Bool(bool),
     Err(ErrCode),
+    /// The owner's reply is a stream it holds (ADR-0229 D4): its identity
+    /// and its frame's measured bytes. Only a send that took its
+    /// connection's stream entry pulls it; any other holder answers the
+    /// fabric refusal.
+    Stream {
+        stream: inf_fabric::StreamId,
+        length: u64,
+    },
 }
 
 // ---- deferred commands --------------------------------------------------------
@@ -100,6 +110,17 @@ impl OwnedCmd {
 
 // ---- connection entry --------------------------------------------------------
 
+/// RESPOND's reading of a connection's receive (ADR-0212 D7).
+pub(super) enum DueArm {
+    /// Due, its queue below both high waters: the descriptor whose
+    /// `RecvArm` goes out.
+    Arm(RawFd),
+    /// Due, its queue at a high water again: left disarmed, nothing pushed.
+    Withdrawn,
+    /// Armed, disarmed and not yet due, or no receive.
+    NotDue,
+}
+
 /// A connection's slab entry: its context, its queue and its pump, which
 /// every occupied state holds, and its state (ADR-0123 A2, ADR-0196 A1).
 pub(super) struct Conn {
@@ -120,6 +141,9 @@ pub(super) struct Conn {
     /// back to this cell can pair the publisher's own frames with its
     /// own reply. Never advances for unsubscribed publishers.
     pub(super) publish_seq: u64,
+    /// The connection's one stream entry and its receiver (ADR-0229 D5),
+    /// made with its task and freed with it: FABRIC-IN reaches it by key.
+    pub(super) streams: ConsumerStreams,
     /// Its open reservation's names: the kind, and how many of its context's
     /// names of that kind are theirs, the last ones. Set in the borrow that
     /// adds them and cleared by [`Conn::confirm`], so the step that ends its
@@ -166,6 +190,17 @@ pub(super) struct Link {
     /// [`Conn::confirm`], [`Conn::push`], the stream [`Conn::parse_sink`] lends PARSE, and a
     /// test's [`Link::test_reply`] (ADR-0218 D1).
     out: ReplyStream,
+    /// The bytes of `out` still to leave before a stream's copied chunk
+    /// has left whole, the chunk's own last among them: the stream's
+    /// receiver is free when they have (ADR-0229 D8), and RESPOND then
+    /// wakes the pump. `None` with no chunk in `out`.
+    chunk_left: Option<NonZeroU64>,
+    /// A streamed reply's bulk frame open in `out`, from its first chunk's
+    /// copy to its last: `Some` holds the pushes written meanwhile, which
+    /// follow the frame, so a push never lands inside it (a frame is never
+    /// split). Counted by the output cap with `out`. `None` with no frame
+    /// open.
+    behind_frame: Option<Vec<u8>>,
     /// One in-flight Send max: two outstanding sends on one socket have no
     /// kernel ordering guarantee. Written only by [`Link::send_issued`] and
     /// [`Link::send_completed`], which store `timeout`'s clock with it.
@@ -190,6 +225,10 @@ pub(super) struct Link {
     /// Canary: the pushes held behind the replies the pump owes.
     #[cfg(inf_canary_push_hold_behind_pending)]
     held_push: Vec<OwnedReply>,
+    /// The plant's copy of the buffer its last send took, which a
+    /// cancellation frees while that send is in flight.
+    #[cfg(inf_canary_reply_send_freed_on_cancel)]
+    pub(super) planted_send: Option<BufferId>,
 }
 
 impl Link {
@@ -197,6 +236,8 @@ impl Link {
         Link {
             fd,
             out: ReplyStream::new(Vec::new()),
+            chunk_left: None,
+            behind_frame: None,
             send_inflight: false,
             cob_soft_since_ms: 0,
             cob_kill_sent: false,
@@ -204,11 +245,15 @@ impl Link {
             self_push: Vec::new(),
             #[cfg(inf_canary_push_hold_behind_pending)]
             held_push: Vec::new(),
+            #[cfg(inf_canary_reply_send_freed_on_cancel)]
+            planted_send: None,
         }
     }
 
     fn bytes(&self) -> usize {
-        self.out.capacity() + self.self_push.iter().map(|(_, f)| f.capacity() + 32).sum::<usize>()
+        self.out.capacity()
+            + self.behind_frame.as_ref().map_or(0, Vec::capacity)
+            + self.self_push.iter().map(|(_, f)| f.capacity() + 32).sum::<usize>()
     }
 
     /// The staged bytes, the ones RESPOND offers next first.
@@ -217,13 +262,19 @@ impl Link {
     }
 
     /// The first `n` staged bytes were offered to a send.
-    pub(super) fn sent(&mut self, n: usize) {
+    /// Whether a stream's copied chunk left `out` whole with them: its
+    /// pump is owed a wake.
+    pub(super) fn sent(&mut self, n: usize) -> bool {
         self.out.consume(n);
+        let Some(left) = self.chunk_left else { return false };
+        self.chunk_left = NonZeroU64::new(left.get().saturating_sub(n as u64));
+        self.chunk_left.is_none()
     }
 
-    /// The staged bytes' count, which the output cap judges.
+    /// The staged bytes' count, which the output cap judges: `out` and the
+    /// pushes waiting behind an open frame.
     pub(super) fn out_len(&self) -> usize {
-        self.out.len()
+        self.out.len() + self.behind_frame.as_ref().map_or(0, Vec::len)
     }
 
     /// Whether nothing is staged.
@@ -502,6 +553,7 @@ impl Conn {
             pump,
             pump_parked: false,
             publish_seq: 0,
+            streams: ConsumerStreams::new(),
             reserving: None,
             slot: Slot::admitted(link, parser),
             #[cfg(inf_canary_closing_slot_sends)]
@@ -582,6 +634,7 @@ impl Conn {
         };
         size_of::<Conn>()
             + slot
+            + self.streams.bytes()
             + self.queue.iter().map(Queued::mem).sum::<usize>()
             + self.cx.sub_channels.iter().map(|c| c.len() + 24).sum::<usize>()
             + self.cx.sub_patterns.iter().map(|p| p.len() + 24).sum::<usize>()
@@ -590,6 +643,55 @@ impl Conn {
     /// The descriptor and staged output of a slot that can still send.
     pub(super) fn link_mut(&mut self) -> Option<&mut Link> {
         self.slot_parts().link()
+    }
+
+    /// The landed chunk, out of the stream's receiver (ADR-0229 D8): copied
+    /// into `out` where `out` lives, and then a nonterminal chunk's receiver
+    /// waits for those bytes to leave `out`; dropped at a slot that cannot
+    /// send, its receiver free at once. Whether the bytes entered `out`.
+    pub(super) fn copy_chunk(&mut self, last: bool) -> bool {
+        let Some(link) = self.slot.parts().link() else {
+            if !last {
+                self.streams.consume();
+            }
+            return false;
+        };
+        RespWriter::new(link.out.open(), self.cx.proto).encoded(self.streams.receiver());
+        if last {
+            // The frame is whole: the pushes written meanwhile follow it.
+            if let Some(behind) = link.behind_frame.take() {
+                RespWriter::new(link.out.open(), self.cx.proto).encoded(&behind);
+            }
+        } else {
+            link.behind_frame.get_or_insert_with(Vec::new);
+            debug_assert!(link.chunk_left.is_none(), "one chunk a stream is in `out`");
+            link.chunk_left = NonZeroU64::new(link.out.len() as u64);
+            self.streams.copied();
+        }
+        true
+    }
+
+    /// The plant `reply_early_bulk_header`: a streamed frame's bulk header
+    /// `$<text>\r\n` written into `out` at the open, its text's length
+    /// read back from the frame's `length`: header, text and trailer.
+    #[cfg(inf_canary_reply_early_bulk_header)]
+    pub(super) fn early_bulk_header_for_plant(&mut self, length: u64) {
+        let text = (1..=20u64)
+            .filter_map(|digits| length.checked_sub(digits + 5))
+            .find(|text| text.to_string().len() as u64 + 5 + text == length);
+        let (Some(text), Some(link)) = (text, self.slot.parts().link()) else { return };
+        let header = format!("${text}\r\n");
+        RespWriter::new(link.out.open(), self.cx.proto).encoded(header.as_bytes());
+    }
+
+    /// Whether the copied chunk's bytes left `out`, or the slot stopped
+    /// sending: the receiver is then free and the stream Idle.
+    pub(super) fn stream_sent(&mut self) -> bool {
+        if self.slot.parts().link().is_some_and(|link| link.chunk_left.is_some()) {
+            return false;
+        }
+        self.streams.sent();
+        true
     }
 
     /// The pump's emit: `Written` where `out` lives, else `Dropped`.
@@ -713,6 +815,17 @@ impl Conn {
                     link.held_push.push(held.finish());
                     return Some(link);
                 }
+                // A streamed frame is open in `out`: the push waits behind
+                // it and follows its last chunk, so no push splits a frame
+                // (ADR-0229 D2, D8). Canary: the push splits the frame.
+                if let Some(behind) = link.behind_frame.as_mut()
+                    && !cfg!(inf_canary_reply_push_splits_frame)
+                {
+                    let mut frame = OpenReply::new(Vec::new());
+                    write(MessageFrame { out: frame.reply(), proto });
+                    behind.extend_from_slice(frame.bytes());
+                    return Some(link);
+                }
                 write(MessageFrame { out: link.out.open(), proto });
                 Some(link)
             }
@@ -780,9 +893,46 @@ impl Conn {
         }
     }
 
+    /// RESPOND's arm of a due receive (ADR-0212 D7): a receive is armed only
+    /// below both high waters. A buffer completed before the disarm landed
+    /// may be parsed between the pop that made the receive due and RESPOND,
+    /// and refill the queue; the receive then stays disarmed, nothing is
+    /// pushed, and the next pop at both low waters makes it due again.
+    pub(super) fn arm_due_receive(&mut self) -> DueArm {
+        // Canary: RESPOND arms a due receive without reading its queue, so
+        // a buffer parsed after the pop arms it over the mark.
+        let over = self.queue.at_high_water() && !cfg!(inf_canary_queue_rearm_due_over_mark);
+        match self.slot.parts() {
+            SlotMut::Active { link, recv, .. } if *recv == RecvArm::RearmDue => {
+                if over {
+                    *recv = RecvArm::Disarmed;
+                    return DueArm::Withdrawn;
+                }
+                debug_assert!(
+                    !self.queue.at_high_water(),
+                    "a receive armed with its queue at a high water",
+                );
+                *recv = RecvArm::Armed;
+                DueArm::Arm(link.fd)
+            }
+            SlotMut::Active { .. }
+            | SlotMut::Open { .. }
+            | SlotMut::Ended { .. }
+            | SlotMut::Closing { .. }
+            | SlotMut::Draining { .. } => DueArm::NotDue,
+        }
+    }
+
     /// The pump to wake, clearing its park flag in the same step.
     pub(super) fn take_parked_pump(&mut self) -> Option<TaskId> {
         core::mem::replace(&mut self.pump_parked, false).then_some(self.pump)
+    }
+
+    /// The pump `Closed` wakes: a parked one, or one whose stream entry is
+    /// out, which waits on its stream and owes its Cancel (ADR-0229 D5).
+    pub(super) fn take_close_wake(&mut self) -> Option<TaskId> {
+        let parked = self.take_parked_pump();
+        parked.or_else(|| self.streams.out().then_some(self.pump))
     }
 
     /// The peer's end of stream (ADR-0196 A1.1): an active slot becomes
@@ -968,6 +1118,9 @@ impl Conn {
             pump: _,
             pump_parked,
             publish_seq: _,
+            // Out only while its pump runs the stream, which `pump_parked`
+            // reads.
+            streams: _,
             // Open only while its pump runs the command, which `pump_parked`
             // reads.
             reserving: _,
@@ -1003,6 +1156,7 @@ impl Conn {
             node: _,
             close_requested: _,
             program: _,
+            stream: _,
         } = cx;
         if !sub_channels.is_empty() || !sub_patterns.is_empty() {
             return Idleness::Subscribed;
@@ -1012,6 +1166,8 @@ impl Conn {
         let Link {
             fd: _,
             out,
+            chunk_left: _,
+            behind_frame: _,
             send_inflight,
             cob_soft_since_ms: _,
             cob_kill_sent: _,
@@ -1019,6 +1175,8 @@ impl Conn {
             self_push: _,
             #[cfg(inf_canary_push_hold_behind_pending)]
                 held_push: _,
+            #[cfg(inf_canary_reply_send_freed_on_cancel)]
+                planted_send: _,
         } = link;
         let stalled = clock.now < clock.stall_end;
         let unoffered = !out.is_empty() && !*send_inflight;

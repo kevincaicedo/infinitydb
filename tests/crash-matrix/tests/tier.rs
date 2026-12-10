@@ -47,7 +47,10 @@ fn table_and_flush(fs: &MemFs) -> (Keyspace, TierFlush<MemFs>) {
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     let demote = DemotionConfig::for_budget(4 << 20, PAGE);
     let ring = demote.ring_reserve_bytes().expect("valid budget");
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     assert!(
         ks.materialize_tiered(
             NS,

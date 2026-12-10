@@ -503,7 +503,10 @@ impl Booting {
         // The spec's threshold holds during replay, as the catalog's does
         // at a server's boot: a value at or above it is a typed refusal.
         table.set_blob_config(spec.blob());
-        let mut ks = Keyspace::new(StoreConfig { hasher, ..StoreConfig::default() });
+        let mut ks = Keyspace::new(
+            StoreConfig { hasher, ..StoreConfig::default() },
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         ks.ns_create(
             NsSpec {
                 id: NS,

@@ -52,11 +52,12 @@ const DEFAULT_BOOT_CAPACITY: inf_server::BootCapacity =
         Err(_) => panic!("the default maxclients fits the default cells"),
     };
 
-/// The shipped fabric mesh: the two `limits` rows, checked when the binary
+/// The shipped fabric mesh: the three `limits` rows, checked when the binary
 /// is built, so a pair the plane's check refuses fails the build.
 const FABRIC_MESH: MeshConfig = match inf_server::checked_mesh_config(
     inf_server::limits::FABRIC_RING_SLOTS_PER_PEER,
     inf_server::limits::FABRIC_CREDITS_PER_PEER,
+    inf_server::limits::FABRIC_PROGRESS_CREDITS_PER_PEER,
 ) {
     Ok(mesh) => mesh,
     Err(_) => panic!("the shipped fabric mesh fails the plane's mesh check"),

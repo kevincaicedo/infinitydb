@@ -1630,27 +1630,27 @@ impl PlaneObserver for TraceObserver {
     ) {
         self.1.update(|state| state.number(b"apply-time", now.0));
         let mut trace = self.0.borrow_mut();
-        trace.extend_from_slice(&cell.0.to_le_bytes());
-        match origin {
-            ExecOrigin::Conn(slot, generation) => {
-                trace.push(0);
-                trace.extend_from_slice(&slot.to_le_bytes());
-                trace.extend_from_slice(&generation.to_le_bytes());
+        crate::harness::trace_head(&mut trace, cell, origin, scope, argv);
+        crate::harness::trace_reply(&mut trace, reply);
+    }
+
+    /// A streamed reply's events, each in the trace as it fires: the
+    /// command at its begin, then each chunk, then a tag for its end (1) or
+    /// abort (2).
+    fn on_stream(&mut self, cell: CellId, event: inf_server::StreamEvent<'_>) {
+        let mut trace = self.0.borrow_mut();
+        match event {
+            inf_server::StreamEvent::Begin { origin, scope, argv, length_bytes, now, .. } => {
+                self.1.update(|state| state.number(b"apply-time", now.0));
+                crate::harness::trace_head(&mut trace, cell, origin, scope, argv);
+                trace.extend_from_slice(&length_bytes.to_le_bytes());
             }
-            ExecOrigin::Fabric(from) => {
-                trace.push(1);
-                trace.extend_from_slice(&from.0.to_le_bytes());
-                trace.extend_from_slice(&[0, 0]);
+            inf_server::StreamEvent::Chunk { bytes, .. } => {
+                crate::harness::trace_reply(&mut trace, bytes);
             }
+            inf_server::StreamEvent::End { .. } => trace.push(1),
+            inf_server::StreamEvent::Abort { .. } => trace.push(2),
         }
-        crate::harness::trace_scope(&mut trace, scope);
-        trace.push(argv.len() as u8);
-        for arg in argv {
-            trace.extend_from_slice(&(arg.len() as u32).to_le_bytes());
-            trace.extend_from_slice(arg);
-        }
-        trace.extend_from_slice(&(reply.len() as u32).to_le_bytes());
-        trace.extend_from_slice(reply);
     }
 }
 

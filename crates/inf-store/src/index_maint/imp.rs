@@ -32,7 +32,7 @@ use crate::instance::InstanceIssuer;
 use crate::limits::{BRACKET_KEY_BYTES_MAX, WRITE_SET_KEYS_MAX};
 use crate::ordered::{Keep, OrderedMapError, PkRef};
 use crate::record::MAX_KEY_LEN;
-use crate::store::{CellStore, CopyResult, OpError, record_at};
+use crate::store::{CellStore, CopyResult, OpError, StoreMut, record_at};
 
 mod count;
 mod requests;
@@ -2521,7 +2521,7 @@ impl BracketDiff<'_, '_> {
 
 // ---- CellStore-level bracket wrappers (the split borrows live here) ----
 
-impl CellStore {
+impl StoreMut<'_> {
     /// Enters the cell's guard for one bracket's span (ADR-0227 D13).
     /// Every begin site holds it: the plane by an RAII value it takes
     /// before `begin`, the store's own sites around their begin and
@@ -2531,13 +2531,13 @@ impl CellStore {
     /// [`IdxMaintRefusal::NoBracket`] while another span is live on the
     /// cell; the open bracket is untouched.
     pub(crate) fn idx_bracket_enter(&mut self) -> Result<(), IdxMaintRefusal> {
-        self.idx.enter()
+        self.store.idx.enter()
     }
 
     /// The guard's exit, on every path out of the span. A mark still set
     /// is a lost bracket, closed here.
     pub(crate) fn idx_bracket_exit(&mut self) {
-        self.idx.exit();
+        self.store.idx.exit();
     }
 
     /// The bracket pre-half (ADR-0227's table 1, step 1): the write set (hash +
@@ -2553,18 +2553,18 @@ impl CellStore {
         keys: &[&[u8]],
         mutation: Option<&PathMutation>,
     ) -> Result<IndexBracket, IdxMaintRefusal> {
-        if !self.idx.is_active() {
+        if !self.store.idx.is_active() {
             return Ok(IndexBracket::unopened());
         }
-        self.idx.begin();
+        self.store.idx.begin();
         let outcome = self.idx_collect_pre_images(keys, mutation);
         match outcome {
             Ok(()) => {
-                self.idx.open();
+                self.store.idx.open();
                 Ok(IndexBracket::opened())
             }
             Err(refusal) => {
-                self.idx.clear_scratch();
+                self.store.idx.clear_scratch();
                 Err(refusal)
             }
         }
@@ -2575,7 +2575,7 @@ impl CellStore {
         keys: &[&[u8]],
         mutation: Option<&PathMutation>,
     ) -> Result<(), IdxMaintRefusal> {
-        let max_matches = self.cfg.doc_max_path_matches;
+        let max_matches = self.store.cfg.doc_max_path_matches;
         // The prune applies only to a single-key path mutation whose
         // document exists — creation, deletion, and multi-key
         // commands evaluate in full (ADR-0227 D6). Either way the
@@ -2586,11 +2586,11 @@ impl CellStore {
                 self.idx_collect_prunable(key, mutation, max_matches)?;
             }
             _ => {
-                self.idx.window(None)?;
-                self.idx.set_participating();
+                self.store.idx.window(None)?;
+                self.store.idx.set_participating();
                 for key in keys {
                     let hash = self.hash_key(key);
-                    self.idx.scratch.note_write_key(hash, key)?;
+                    self.store.idx.scratch.note_write_key(hash, key)?;
                 }
                 self.idx_collect_pass(keys, OldPass::Holders, max_matches)?;
             }
@@ -2600,19 +2600,19 @@ impl CellStore {
         // builder's; the second lookup is a builder's price alone (ADR-0227
         // D15). The building pass runs in the noted order, before `open`
         // sorts the write set, which pairs each key with its run.
-        let absent = self.idx.scratch.prune_mask;
-        let building = self.idx.table.plan(Half::Removal(absent)).building();
+        let absent = self.store.idx.scratch.prune_mask;
+        let building = self.store.idx.table.plan(Half::Removal(absent)).building();
         // The store's builder, pruned or not: its rows begin here, and its
         // exits from the bracket cut back to here (ADR-0227 D17).
-        let cut = self.idx.scratch.old_cut();
-        let builder = self.idx.table.builder();
-        self.idx.scratch.build = builder.map(|(ord, role)| BuildShare::of(ord, role, cut));
+        let cut = self.store.idx.scratch.old_cut();
+        let builder = self.store.idx.table.builder();
+        self.store.idx.scratch.build = builder.map(|(ord, role)| BuildShare::of(ord, role, cut));
         // The plant: one pass measured the building index with the holders.
         if building.is_some() && !cfg!(inf_canary_building_one_pass) {
             self.idx_collect_pass(keys, OldPass::Building, max_matches)?;
         }
-        self.idx.scratch.debug_assert_runs_in_old();
-        self.idx.reserve_new_side()
+        self.store.idx.scratch.debug_assert_runs_in_old();
+        self.store.idx.reserve_new_side()
     }
 
     /// Step 1 of the prunable shape, one key: its one lookup decides the
@@ -2626,7 +2626,7 @@ impl CellStore {
         max_matches: u32,
     ) -> Result<(), IdxMaintRefusal> {
         let hash = self.hash_key(key);
-        let CellStore { arena, index, docs, idx, .. } = self;
+        let CellStore { arena, index, docs, idx, .. } = &mut *self.store;
         let slot = idx.scratch.note_write_key(hash, key)?;
         let root = peek_doc_root(arena, index, docs, key, hash);
         let pruned = root.is_some().then_some(mutation);
@@ -2649,8 +2649,8 @@ impl CellStore {
         max_matches: u32,
     ) -> Result<(), IdxMaintRefusal> {
         for (slot, key) in keys.iter().enumerate() {
-            let hash = self.idx.scratch.write_keys[slot].hash;
-            let CellStore { arena, index, docs, idx, .. } = self;
+            let hash = self.store.idx.scratch.write_keys[slot].hash;
+            let CellStore { arena, index, docs, idx, .. } = &mut *self.store;
             let root = peek_doc_root(arena, index, docs, key, hash);
             let end = idx.collect_step1(pass, slot, root, max_matches)?;
             if matches!(end, OldEnd::Noted(_)) {
@@ -2671,15 +2671,15 @@ impl CellStore {
     /// bracket covered can never be dropped with `old`.
     pub(crate) fn idx_bracket_commit(&mut self, bracket: IndexBracket, mode: MaintMode) {
         let opened = bracket.into_opened();
-        if !self.idx.bracket_open() {
+        if !self.store.idx.bracket_open() {
             return;
         }
         debug_assert!(opened, "the store's open mark is its own token's");
-        self.idx.store_counters.bracket_commits += 1;
-        let max_matches = self.cfg.doc_max_path_matches;
-        self.idx.debug_assert_left_out();
-        self.idx.debug_assert_participation();
-        self.idx.park_noted();
+        self.store.idx.store_counters.bracket_commits += 1;
+        let max_matches = self.store.cfg.doc_max_path_matches;
+        self.store.idx.debug_assert_left_out();
+        self.store.idx.debug_assert_participation();
+        self.store.idx.park_noted();
         // A published stage's reservation keeps the chunk the next write
         // needs; any other gives back all it took (ADR-0227 D5's release).
         let published = self
@@ -2691,10 +2691,10 @@ impl CellStore {
         let keep = if published { Keep::Spare } else { Keep::Nothing };
         // The noted keys' bytes, lent out of the scratch for the walk: the
         // evaluation writes the scratch's entry sets and reads no key.
-        let key_bytes = core::mem::take(&mut self.idx.scratch.write_key_bytes);
+        let key_bytes = core::mem::take(&mut self.store.idx.scratch.write_key_bytes);
         let mut evaluated = CommitEnd::Fits;
-        for slot in 0..self.idx.scratch.write_keys.len() {
-            let noted = self.idx.scratch.write_keys[slot];
+        for slot in 0..self.store.idx.scratch.write_keys.len() {
+            let noted = self.store.idx.scratch.write_keys[slot];
             if !noted.named {
                 continue;
             }
@@ -2705,14 +2705,14 @@ impl CellStore {
                     continue;
                 }
                 AdmitState::Staged(Stage::Image | Stage::InPlace) => {
-                    self.idx.store_counters.staged_at_close += 1;
-                    self.idx.drop_stage(slot);
+                    self.store.idx.store_counters.staged_at_close += 1;
+                    self.store.idx.drop_stage(slot);
                 }
                 AdmitState::Unadmitted | AdmitState::Published(Stage::InPlace) => {}
             }
             let start = noted.key_off as usize;
             let key = &key_bytes[start..start + usize::from(noted.key_len)];
-            let CellStore { arena, index, docs, idx, .. } = self;
+            let CellStore { arena, index, docs, idx, .. } = &mut *self.store;
             let root = peek_doc_root(arena, index, docs, key, noted.hash);
             debug_assert!(
                 idx.scratch.prune_mask == 0 || root.is_some(),
@@ -2723,19 +2723,19 @@ impl CellStore {
                 break;
             }
         }
-        self.idx.scratch.write_key_bytes = key_bytes;
+        self.store.idx.scratch.write_key_bytes = key_bytes;
         if evaluated == CommitEnd::Swept {
             // A holder's stop (ADR-0227 D15, D12): what is evaluated here is
             // bounded by `|old|` and the in-place admits' charge, its scratch
             // owned, so only a lowered removal start, a defect or a plant
             // reaches this. The mutation stands and the participating
             // indexes stop, counted.
-            self.idx.sweep_closing();
-            self.idx.clear_scratch();
+            self.store.idx.sweep_closing();
+            self.store.idx.clear_scratch();
             return;
         }
-        let hasher = self.cfg.hasher;
-        let CellStore { arena, index, docs, idx, .. } = self;
+        let hasher = self.store.cfg.hasher;
+        let CellStore { arena, index, docs, idx, .. } = &mut *self.store;
         idx.apply(mode, &AliasCtx { arena, index, docs, hasher }, max_matches, keep);
     }
 
@@ -2760,19 +2760,19 @@ impl CellStore {
         key: &[u8],
         idoc: &[u8],
     ) -> Result<IdxAdmit, IdxMaintRefusal> {
-        let (hash, max_matches) = (self.hash_key(key), self.cfg.doc_max_path_matches);
-        self.idx.prospect(lane, hash, key, idoc, max_matches)
+        let (hash, max_matches) = (self.hash_key(key), self.store.cfg.doc_max_path_matches);
+        self.store.idx.prospect(lane, hash, key, idoc, max_matches)
     }
 
     /// The plant: a carried document (`EXPIRE`, `PERSIST`) measured as a
     /// write at the namespace's B; `false` where a holder's stop refuses it.
     #[cfg(inf_canary_expire_measured)]
     pub(crate) fn idx_canary_measure_carried(&mut self, key: &[u8]) -> bool {
-        if !self.idx.bracket_open() {
+        if !self.store.idx.bracket_open() {
             return true;
         }
-        let (hash, max_matches) = (self.hash_key(key), self.cfg.doc_max_path_matches);
-        let CellStore { arena, index, docs, idx, .. } = self;
+        let (hash, max_matches) = (self.hash_key(key), self.store.cfg.doc_max_path_matches);
+        let CellStore { arena, index, docs, idx, .. } = &mut *self.store;
         let Some(root) = peek_doc_root(arena, index, docs, key, hash) else { return true };
         let mark = idx.scratch.mark();
         let measured = idx.measure_insert(Site::Prospect, hash, (root, 0), max_matches);
@@ -2786,7 +2786,7 @@ impl CellStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn maint_limits_for_test(&mut self, limits: MaintLimits) {
         let shipped = MaintLimits::SHIPPED;
-        self.idx.limits = MaintLimits {
+        self.store.idx.limits = MaintLimits {
             insert_entries_max: limits.insert_entries_max.min(shipped.insert_entries_max),
             entries_max: limits.entries_max.min(shipped.entries_max),
             key_bytes_max: limits.key_bytes_max.min(shipped.key_bytes_max),
@@ -2815,11 +2815,11 @@ impl CellStore {
         let (source_hash, target_hash) = (self.hash_key(source), self.hash_key(target));
         // The count's test first (ADR-0227 D15's move): the source's header
         // and root are read only where a first build is owed its count.
-        let owed = record.filter(|_| self.idx.move_owes_count());
+        let owed = record.filter(|_| self.store.idx.move_owes_count());
         let tape_bytes =
-            owed.map(|(addr, _)| self.json_canonical_len(record_at(&self.arena, addr)));
-        let max_matches = self.cfg.doc_max_path_matches;
-        let CellStore { arena, docs, idx, .. } = self;
+            owed.map(|(addr, _)| self.json_canonical_len(record_at(&self.store.arena, addr)));
+        let max_matches = self.store.cfg.doc_max_path_matches;
+        let CellStore { arena, docs, idx, .. } = &mut *self.store;
         let moved = owed.zip(tape_bytes).and_then(|((addr, len), bytes)| {
             let root = doc::doc_root_at(arena, docs, addr, len);
             debug_assert!(root.is_some(), "a renamed document's record has a root");
@@ -2836,8 +2836,9 @@ impl CellStore {
     #[cfg(inf_canary_admit_before_resolve)]
     pub(crate) fn idx_peek_record(&self, key: &[u8]) -> Option<(inf_alloc::ArenaAddr, usize)> {
         let hash = self.hash_key(key);
-        let addr = self.index.find(hash, |addr| record_at(&self.arena, addr).key() == key)?;
-        let view = record_at(&self.arena, addr);
+        let addr =
+            self.store.index.find(hash, |addr| record_at(&self.store.arena, addr).key() == key)?;
+        let view = record_at(&self.store.arena, addr);
         let doc = view.type_tag() == crate::record::TypeTag::JsonDoc;
         doc.then(|| (addr, view.encoded_len()))
     }
@@ -2852,7 +2853,7 @@ impl CellStore {
     pub(crate) fn idx_copy_bracket(
         &mut self,
         target: &[u8],
-        body: impl FnOnce(&mut CellStore) -> Result<CopyResult, OpError>,
+        body: impl FnOnce(&mut StoreMut<'_>) -> Result<CopyResult, OpError>,
     ) -> Result<CopyResult, OpError> {
         #[cfg(not(inf_canary_mini_skips_guard))]
         self.idx_bracket_enter().map_err(OpError::IndexMaintenance)?;
@@ -2879,8 +2880,8 @@ impl CellStore {
     /// `COPY` row has teeth: it drops `old` after a covered death.
     #[cfg(inf_canary_copy_abort_after_death)]
     fn idx_bracket_abort_canary(&mut self) {
-        if self.idx.bracket_open() {
-            self.idx.clear_scratch();
+        if self.store.idx.bracket_open() {
+            self.store.idx.clear_scratch();
         }
     }
 
@@ -2891,20 +2892,20 @@ impl CellStore {
     /// refusal degrades every live index instead (the trees cannot be
     /// maintained truthfully) and replay proceeds unmaintained.
     pub(crate) fn idx_replay_begin(&mut self, key: &[u8]) -> Option<ReplayBracket> {
-        let mode = self.idx.replay_mode()?;
-        if !self.idx.is_active() {
+        let mode = self.store.idx.replay_mode()?;
+        if !self.store.idx.is_active() {
             return None;
         }
         if self.idx_bracket_enter().is_err() {
             debug_assert!(false, "replay runs no command, so no span holds the guard");
-            self.idx.replay_backstop();
+            self.store.idx.replay_backstop();
             return None;
         }
         match self.idx_bracket_begin(&[key], None) {
             Ok(bracket) => Some(ReplayBracket { bracket, mode }),
             Err(_) => {
                 self.idx_bracket_exit();
-                self.idx.replay_backstop();
+                self.store.idx.replay_backstop();
                 None
             }
         }

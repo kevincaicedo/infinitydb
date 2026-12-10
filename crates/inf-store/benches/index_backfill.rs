@@ -209,7 +209,10 @@ fn walk(ks: &mut Keyspace, id: u32, corpus: u64, docs: [&CanonicalDoc<'_>; 2]) -
 /// S05's corpus and its one f64 index, the lines its artifact records.
 fn s05_row() {
     let ns = NsId(0);
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let now = Nanos(1_000_000_000);
 
     // ---- corpus (no index exists yet — the population the walk covers)
@@ -289,7 +292,10 @@ fn fields_doc(bytes: usize, v: u64) -> Vec<u8> {
 /// `bytes`, written while the others were converged.
 fn shape_walk(indexes: u32, bytes: usize, docs: u64) -> Walk {
     let (ns, now) = (NsId(0), Nanos(1_000_000_000));
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for id in 1..indexes {
         declare(&mut ks, ns, id, &format!("$.f{}", id - 1), IndexKeyType::I64);
         // Walked over the empty store before any write: converged, measured.
