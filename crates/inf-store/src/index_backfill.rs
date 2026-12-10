@@ -534,10 +534,10 @@ impl Keyspace {
         #[cfg(feature = "doc")]
         for at in 0..self.idx_registry().len() {
             let Some(ns) = self.idx_registry().spec_at(at).map(|spec| spec.ns) else { break };
-            if let Some((store, issuer, registry)) = self.store_issuer_registry(ns) {
+            if let Some((mut store, issuer, registry)) = self.store_issuer_registry(ns) {
                 // Each copy requeued takes its cell machine back to
                 // `Backfilling` in the same step (ADR-0216 D5).
-                stats.restarts += store.idx.restart_owed(issuer, &mut |id| {
+                stats.restarts += store.idx_mut().restart_owed(issuer, &mut |id| {
                     let restarted = registry.restart_cell(id);
                     debug_assert!(restarted.is_ok(), "an attached index is registered");
                 });

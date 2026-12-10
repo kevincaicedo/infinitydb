@@ -704,7 +704,7 @@ fn a_loss_on_a_sidecar_seeded_copy_before_the_flip_restarts_its_walk() {
     let doc = parse(r#"{"price":1.5,"name":"a","qty":1,"tags":["x"]}"#);
     ks2.idx_bracket_enter(NS).expect("the guard is free");
     let bracket = ks2.idx_bracket_begin(NS, &[b"k"], None).expect("the pre-half admits");
-    let store = ks2.ns_store_mut(NS).expect("registered");
+    let mut store = ks2.ns_store_mut(NS).expect("registered");
     let canonical = CanonicalDoc::validate(&doc).expect("canonical fixture");
     store.json_set(b"k", &canonical, Default::default(), now).expect("set");
     std::mem::forget(bracket);

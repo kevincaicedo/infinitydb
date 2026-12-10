@@ -516,7 +516,10 @@ fn a_loss_during_a_first_walk_restarts_the_cells_walk_which_reopens_it() {
 /// (`inf_canary_ddl_loss_reads_cell_scope`).
 #[test]
 fn a_loss_on_a_copy_converged_before_the_flip_restarts_its_own_walk() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     for n in 0..8i64 {
         set_doc(&mut ks, DB0, format!("d{n}").as_bytes(), &format!(r#"{{"v":{n}}}"#));
     }
@@ -1033,7 +1036,10 @@ fn one_entry_writes_take_a_chunk_only_as_the_tree_grows() {
 /// (`inf_canary_ddl_refused_applies`).
 #[test]
 fn a_released_create_leaves_the_cell_as_it_was() {
-    let mut ks = Keyspace::new(StoreConfig::default());
+    let mut ks = Keyspace::new(
+        StoreConfig::default(),
+        &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+    );
     let spec = IndexSpec {
         id: IDX_V,
         generation: 1,

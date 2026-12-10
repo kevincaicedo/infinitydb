@@ -712,13 +712,9 @@ impl Keyspace {
     pub(crate) fn store_issuer_registry(
         &mut self,
         ns: NsId,
-    ) -> Option<(&mut CellStore, &mut InstanceIssuer, &mut IndexRegistry)> {
-        let store = if ns.0 < FIRST_NAMED_NS_ID {
-            self.dbs[ns.0 as usize].as_deref_mut()
-        } else {
-            self.named_stores.iter_mut().find(|e| e.id == ns).map(|e| e.store.as_mut())
-        };
-        store.map(|store| (store, &mut self.issuer, &mut self.indexes))
+    ) -> Option<(StoreMut<'_>, &mut InstanceIssuer, &mut IndexRegistry)> {
+        let store = self.stores.lend(&mut self.holds, lent_of(ns))?;
+        Some((store, &mut self.issuer, &mut self.indexes))
     }
 
     /// One budgeted expiry MAINTAIN slice across every materialized store

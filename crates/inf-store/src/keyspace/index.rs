@@ -105,8 +105,8 @@ impl Keyspace {
         }
         self.indexes.try_reserve_one().map_err(|_| IndexError::Reserve)?;
         #[cfg(feature = "doc")]
-        if let Some((store, _)) = self.existing_store_and_issuer(spec.ns) {
-            store.idx.try_reserve_one().map_err(|_| IndexError::Reserve)?;
+        if let Some((mut store, _)) = self.existing_store_and_issuer(spec.ns) {
+            store.idx_mut().try_reserve_one().map_err(|_| IndexError::Reserve)?;
         }
         // The plant: the validate leg applies its verb, so a program another
         // cell refuses leaves the declaration here (ADR-0216 D3 step 2).
@@ -184,7 +184,7 @@ impl Keyspace {
         {
             let detached = self
                 .existing_store_and_issuer(spec.ns)
-                .and_then(|(store, issuer)| store.idx.detach(pair.id, issuer));
+                .and_then(|(mut store, issuer)| store.idx_mut().detach(pair.id, issuer));
             // The slot was checked above, under the same ticket.
             if let Some(tree) = detached
                 && !self.idx_reclaim.push(tree)
@@ -460,7 +460,7 @@ impl Keyspace {
             }
         }
         let (id, _, ns) = pick?;
-        let generation = self.existing_store_mut(ns)?.idx.rebuild_begin(id)?;
+        let generation = self.existing_store_mut(ns)?.idx_mut().rebuild_begin(id)?;
         Some(crate::RebuildStart { ns, id, generation })
     }
 
@@ -491,8 +491,8 @@ impl Keyspace {
     /// overtaken. An `Applied` end writes nothing: the apply cleared it.
     #[cfg(feature = "doc")]
     pub fn idx_rebuild_end(&mut self, start: crate::RebuildStart, end: crate::RebuildUnapplied) {
-        if let Some(store) = self.existing_store_mut(start.ns) {
-            store.idx.rebuild_end(start.id, start.generation, end);
+        if let Some(mut store) = self.existing_store_mut(start.ns) {
+            store.idx_mut().rebuild_end(start.id, start.generation, end);
         }
     }
 
@@ -585,8 +585,8 @@ impl Keyspace {
             }
         }
         for &(ns, id, generation, by) in &named[..count] {
-            if let Some((store, issuer)) = self.existing_store_and_issuer(ns) {
-                store.idx.read_mark((id, generation), by, issuer);
+            if let Some((mut store, issuer)) = self.existing_store_and_issuer(ns) {
+                store.idx_mut().read_mark((id, generation), by, issuer);
             }
         }
     }
@@ -1024,7 +1024,10 @@ mod tests {
     /// (`inf_canary_ddl_drop_ignores_full_queue`).
     #[test]
     fn a_drop_finds_the_reclaim_queue_full_in_its_validate_leg() {
-        let mut ks = Keyspace::new(crate::StoreConfig::default());
+        let mut ks = Keyspace::new(
+            crate::StoreConfig::default(),
+            &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
+        );
         declare(&mut ks, DB, ID);
         let mut issuer = crate::instance::InstanceIssuer::new();
         while ks.idx_reclaim.has_room() {
