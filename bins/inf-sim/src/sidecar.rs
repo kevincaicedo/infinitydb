@@ -29,7 +29,7 @@
 //! `--verify-determinism` runs the scenario twice and requires
 //! `trace_hash` identity (L7).
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -208,7 +208,7 @@ fn check_serving_contract(
     cells: u16,
     ns: NsId,
     now: Nanos,
-    context: &str,
+    context: &'static str,
     report: &mut SidecarReport,
 ) {
     crate::backfill::no_removal_degraded(node, cells, context, &mut report.violations);
@@ -218,7 +218,10 @@ fn check_serving_contract(
             let (servable, generation, degraded) = {
                 let ks = node.plane(cell).keyspace();
                 let Some(spec) = ks.idx_registry().get_by_id(idx) else {
-                    report.violations.push(format!("{context}: cell {cell} lost declaration {id}"));
+                    report.violations.push(
+                        Clause::named(context),
+                        format!("{context}: cell {cell} lost declaration {id}"),
+                    );
                     continue;
                 };
                 (
@@ -229,7 +232,10 @@ fn check_serving_contract(
             };
             let _ = generation;
             if degraded {
-                report.violations.push(format!("{context}: cell {cell} index {id} degraded"));
+                report.violations.push(
+                    Clause::named(context),
+                    format!("{context}: cell {cell} index {id} degraded"),
+                );
             }
             if !servable {
                 report.refused_bindings += 1;
@@ -242,12 +248,15 @@ fn check_serving_contract(
             report.ready_checks += 1;
             report.tree_walks += walk_tree(&ks, cell, ns, idx, context, &mut report.violations);
             if tree != truth {
-                report.violations.push(format!(
-                    "{context}: cell {cell} index {id} tree ≠ digest-walk truth \
+                report.violations.push(
+                    Clause::named(context),
+                    format!(
+                        "{context}: cell {cell} index {id} tree ≠ digest-walk truth \
                      ({} tree entries vs {} derived)",
-                    tree.len(),
-                    truth.len()
-                ));
+                        tree.len(),
+                        truth.len()
+                    ),
+                );
             }
         }
     }
@@ -272,13 +281,17 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
                     break;
                 }
                 if let Err(err) = $node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
-                    report.violations.push(format!("{}: step failed: {err}", $what));
+                    report
+                        .violations
+                        .push(Clause::here(), format!("{}: step failed: {err}", $what));
                     break;
                 }
                 report.scheduler_steps += 1;
             }
             if !done {
-                report.violations.push(format!("{}: stalled before the predicate", $what));
+                report
+                    .violations
+                    .push(Clause::here(), format!("{}: stalled before the predicate", $what));
             }
             done
         }};
@@ -290,7 +303,9 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
             match boot(&base, dir.clone(), &disk, &clock, &observer) {
                 Ok(node) => node,
                 Err(err) => {
-                    report.violations.push(format!("{}: boot failed: {err}", $what));
+                    report
+                        .violations
+                        .push(Clause::here(), format!("{}: boot failed: {err}", $what));
                     report.trace_hash = inf_foundation::hash64(&trace, 0x4501_51DE);
                     return report;
                 }
@@ -309,16 +324,16 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
                     rng: &mut SplitMix64,
                     report: &mut SidecarReport,
                     argv: &[&[u8]],
-                    what: &str|
+                    what: &'static str|
      -> bool {
         match client.call(node, rng, &clock, &disk, scenario.step_ns_max, argv) {
             Ok(Some(reply)) if reply.first() != Some(&b'-') => true,
             Ok(reply) => {
-                report.violations.push(format!("{what}: answered {reply:?}"));
+                report.violations.push(Clause::named(what), format!("{what}: answered {reply:?}"));
                 false
             }
             Err(err) => {
-                report.violations.push(format!("{what}: {err}"));
+                report.violations.push(Clause::named(what), format!("{what}: {err}"));
                 false
             }
         }
@@ -342,7 +357,7 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     }
     let Some(ns) = node.plane(0).keyspace().ns_iter().find(|s| s.name == b"sc").map(|s| s.id)
     else {
-        report.violations.push("setup: namespace sc missing after DDL".into());
+        report.violations.push(Clause::here(), "setup: namespace sc missing after DDL".into());
         report.trace_hash = inf_foundation::hash64(&trace, 0x4501_51DE);
         return report;
     };
@@ -362,11 +377,11 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     if let Err(error) =
         crate::harness::declare_indexes(&disk, std::path::Path::new("node"), declared)
     {
-        report.violations.push(format!("setup: the declarations' META: {error}"));
+        report.violations.push(Clause::here(), format!("setup: the declarations' META: {error}"));
     }
     for _ in 0..64 {
         if node.step(&mut rng, &clock, &disk, scenario.step_ns_max).is_err() {
-            report.violations.push("setup: persist drain failed".into());
+            report.violations.push(Clause::here(), "setup: persist drain failed".into());
         }
         report.scheduler_steps += 1;
     }
@@ -422,10 +437,13 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     for cell in 0..usize::from(scenario.cells) {
         let info = node.plane(cell).keyspace().idx_sidecar_info();
         if published_before == 0 && info.loaded != 0 {
-            report.violations.push(format!(
-                "mid-write: cell {cell} loaded {} sidecars with nothing published",
-                info.loaded
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "mid-write: cell {cell} loaded {} sidecars with nothing published",
+                    info.loaded
+                ),
+            );
         }
     }
     check_serving_contract(&node, scenario.cells, ns, clock.now(), "mid-write", &mut report);
@@ -519,18 +537,22 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         let info = ks.idx_sidecar_info();
         report.loaded += u64::from(info.loaded);
         if info.loaded != INDEXES.len() as u32 {
-            report.violations.push(format!(
-                "post-publish: cell {cell} loaded {}/{} sidecars (rebuilt {})",
-                info.loaded,
-                INDEXES.len(),
-                info.rebuilt
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "post-publish: cell {cell} loaded {}/{} sidecars (rebuilt {})",
+                    info.loaded,
+                    INDEXES.len(),
+                    info.rebuilt
+                ),
+            );
         }
         let walked = ks.idx_backfill_info().docs_scanned_total;
         if walked != 0 {
-            report
-                .violations
-                .push(format!("post-publish: cell {cell} re-walked {walked} docs after a load"));
+            report.violations.push(
+                Clause::here(),
+                format!("post-publish: cell {cell} re-walked {walked} docs after a load"),
+            );
         }
     }
     check_serving_contract(&node, scenario.cells, ns, clock.now(), "post-publish", &mut report);
@@ -630,10 +652,13 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
         return report;
     }
     if fired != 1 {
-        report.violations.push(format!(
-            "degraded-tail: the planted trip fired {fired} times, wanted exactly one in the \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "degraded-tail: the planted trip fired {fired} times, wanted exactly one in the \
              replayed tail"
-        ));
+            ),
+        );
     }
     for cell in 0..usize::from(scenario.cells) {
         let ks = node.plane(cell).keyspace();
@@ -647,15 +672,19 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
             }
             let ready = ks.idx_registry().cell_state(idx) == Some(IndexState::Ready);
             if ready && ks.idx_degraded(ns, idx) == Some(true) {
-                report.violations.push(format!(
-                    "degraded-tail: cell {cell} index {id} committed cell-Ready over a vetoed \
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "degraded-tail: cell {cell} index {id} committed cell-Ready over a vetoed \
                      tree ({decision:?}) — F-L07-04"
-                ));
+                    ),
+                );
             }
         }
     }
     if report.degraded_rebuilds == 0 {
         report.violations.push(
+            Clause::here(),
             "degraded-tail: the planted trip turned no load into a rebuild — the leg went \
              unexercised"
                 .into(),
@@ -667,6 +696,7 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
 
     if report.storm_during_stream == 0 {
         report.violations.push(
+            Clause::here(),
             "no mutation landed while a sidecar-bearing stream was open — the fuzzy-overlap \
              window went unexercised"
                 .into(),
@@ -674,6 +704,7 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     }
     if report.refused_bindings == 0 {
         report.violations.push(
+            Clause::here(),
             "no rebuild-window binding refusal was ever observed — the mid-write leg went \
              unexercised"
                 .into(),
@@ -681,7 +712,9 @@ fn run_observed(scenario: &SidecarScenario, observer: TraceObserver) -> SidecarR
     }
 
     if report.tree_walks == 0 {
-        report.violations.push("VACUOUS: no index tree's structure was walked".into());
+        report
+            .violations
+            .push(Clause::here(), "VACUOUS: no index tree's structure was walked".into());
     }
     for cell in 0..usize::from(scenario.cells) {
         let ks = node.plane(cell).keyspace();

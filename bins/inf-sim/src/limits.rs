@@ -12,8 +12,8 @@ pub const VIOLATION_TEXT_BYTES_MAX: usize = 2_048;
 
 /// Violation entries a single run prints in raise order (ADR-0195 A1.1). Owner: the
 /// single-seed driver, through `Violations::printed_lines`. Crossing: a
-/// later entry is printed only as the first of its check, and one line
-/// counts the rest by check. The run's list keeps every entry.
+/// later entry is printed only as the first of its check and clause, and one
+/// line counts the rest by check and clause. The run's list keeps every entry.
 pub const VIOLATIONS_PRINTED_FIRST: usize = 5;
 
 /// Bytes of one report's readings, the values beyond its hashes and its

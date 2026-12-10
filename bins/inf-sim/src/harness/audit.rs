@@ -2,7 +2,7 @@
 //! equalization, the round-trip audit, and the planted canary.
 
 use super::*;
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 
 // ---- quiescent audits + content reconciliation (review of 2026-08-30) ---------------
 
@@ -28,10 +28,13 @@ pub(super) fn fold_node_entries(cells: &Cells, now: Nanos, violations: &mut Viol
     for (i, (_, plane)) in cells.iter().enumerate() {
         plane.fold_live_entries(now, |scope, key, value, deadline| {
             if node.insert((scope, key.to_vec()), (value.to_vec(), deadline)).is_some() {
-                violations.push(format!(
-                    "key {:?} on {scope:?} is live on cell {i} and on another cell",
-                    String::from_utf8_lossy(key)
-                ));
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "key {:?} on {scope:?} is live on cell {i} and on another cell",
+                        String::from_utf8_lossy(key)
+                    ),
+                );
             }
         });
     }
@@ -109,17 +112,23 @@ pub(super) fn expired_retained(
     let mut emitted = 0u64;
     let skipped = plane.fold_live_entries(now, |_, _, _, _| emitted += 1);
     if skipped > 0 {
-        violations.push(format!(
-            "VACUOUS: cell {cell}: the expired-retained check cannot run: the fold skipped \
+        violations.push(
+            Clause::here(),
+            format!(
+                "VACUOUS: cell {cell}: the expired-retained check cannot run: the fold skipped \
              {skipped} tiered namespaces"
-        ));
+            ),
+        );
         return;
     }
     if live != emitted {
-        violations.push(format!(
-            "EXPIRED RETAINED: cell {cell}: {live} live records vs {emitted} live entries \
+        violations.push(
+            Clause::here(),
+            format!(
+                "EXPIRED RETAINED: cell {cell}: {live} live records vs {emitted} live entries \
              after the expiry drain (a record outlived its deadline without a reap)"
-        ));
+            ),
+        );
     }
 }
 
@@ -141,10 +150,13 @@ pub(super) fn small_cap_engagement(
         swept += stats.expired_swept;
     }
     if refused == 0 || swept == 0 {
-        violations.push(format!(
-            "VACUOUS: the small-cap expiry run refused {refused} placements and swept \
+        violations.push(
+            Clause::here(),
+            format!(
+                "VACUOUS: the small-cap expiry run refused {refused} placements and swept \
              {swept} records node-wide (both must be > 0)"
-        ));
+            ),
+        );
     }
 }
 
@@ -247,7 +259,7 @@ pub(super) fn run_audit(
     };
     let node = fold_node_entries(cells, now, violations);
     if let Some(violation) = reconcile_entries(&node, &model, label) {
-        violations.push(violation);
+        violations.push(Clause::here(), violation);
     }
     // Served surface per scope — the plane's scatter programs end to end.
     for auditor in auditors.iter_mut() {
@@ -257,9 +269,11 @@ pub(super) fn run_audit(
         {
             match audit_roundtrip(cells, nets, auditor, &bind, watch) {
                 Ok(reply) if reply == b"+OK\r\n" => {}
-                Ok(reply) => violations
-                    .push(format!("{who}: binding refused: {:?}", String::from_utf8_lossy(&reply))),
-                Err(e) => violations.push(format!("{who}: {e}")),
+                Ok(reply) => violations.push(
+                    Clause::here(),
+                    format!("{who}: binding refused: {:?}", String::from_utf8_lossy(&reply)),
+                ),
+                Err(e) => violations.push(Clause::here(), format!("{who}: {e}")),
             }
         }
         auditor.bound = true;
@@ -272,10 +286,11 @@ pub(super) fn run_audit(
                 let want = Reply::Int(expected.len() as i64);
                 let got = parse_reply(&reply);
                 if got != want {
-                    violations.push(format!("{who}: DBSIZE {got:?}, model {want:?}"));
+                    violations
+                        .push(Clause::here(), format!("{who}: DBSIZE {got:?}, model {want:?}"));
                 }
             }
-            Err(e) => violations.push(format!("{who}: {e}")),
+            Err(e) => violations.push(Clause::here(), format!("{who}: {e}")),
         }
         // SCAN: a full walk at a seeded COUNT must enumerate the scope's set.
         let count = [1u64, 7, 50][(rng.next_u64() % 3) as usize];
@@ -292,7 +307,7 @@ pub(super) fn run_audit(
             let reply = match audit_roundtrip(cells, nets, auditor, &encode(&argv), watch) {
                 Ok(reply) => parse_reply(&reply),
                 Err(e) => {
-                    violations.push(format!("{who}: {e}"));
+                    violations.push(Clause::here(), format!("{who}: {e}"));
                     break;
                 }
             };
@@ -312,7 +327,7 @@ pub(super) fn run_audit(
                 | Reply::Array(_) => None,
             };
             let Some((next, keys)) = page else {
-                violations.push(format!("{who}: SCAN answered {reply:?}"));
+                violations.push(Clause::here(), format!("{who}: SCAN answered {reply:?}"));
                 break;
             };
             seen.extend(keys);
@@ -322,19 +337,22 @@ pub(super) fn run_audit(
                 break;
             }
             if pages >= AUDIT_SCAN_PAGES_MAX {
-                violations.push(format!("{who}: SCAN walk did not terminate"));
+                violations.push(Clause::here(), format!("{who}: SCAN walk did not terminate"));
                 break;
             }
         }
         if cursor == 0 && seen != expected {
-            violations.push(format!(
-                "{who}: SCAN COUNT {count} walk enumerated {} keys, model holds {} \
+            violations.push(
+                Clause::here(),
+                format!(
+                    "{who}: SCAN COUNT {count} walk enumerated {} keys, model holds {} \
                  (missing: [{}] extra: [{}])",
-                seen.len(),
-                expected.len(),
-                sample_keys(expected.difference(&seen)),
-                sample_keys(seen.difference(&expected)),
-            ));
+                    seen.len(),
+                    expected.len(),
+                    sample_keys(expected.difference(&seen)),
+                    sample_keys(seen.difference(&expected)),
+                ),
+            );
         }
         // KEYS: a seeded glob over the alphabet.
         let glob = auditor.scope.glob(rng.next_u64() % 10);
@@ -354,13 +372,16 @@ pub(super) fn run_audit(
                 | Reply::Int(_)
                 | Reply::Bulk(_)
                 | Reply::Nil
-                | Reply::Array(_)) => violations.push(format!(
-                    "{who}: KEYS {:?} answered {other:?}, model set has {} keys",
-                    String::from_utf8_lossy(&glob),
-                    want.len()
-                )),
+                | Reply::Array(_)) => violations.push(
+                    Clause::here(),
+                    format!(
+                        "{who}: KEYS {:?} answered {other:?}, model set has {} keys",
+                        String::from_utf8_lossy(&glob),
+                        want.len()
+                    ),
+                ),
             },
-            Err(e) => violations.push(format!("{who}: {e}")),
+            Err(e) => violations.push(Clause::here(), format!("{who}: {e}")),
         }
         // RANDOMKEY: membership (the two-level draw is the recorded deviation).
         match audit_roundtrip(cells, nets, auditor, &encode(&[b"RANDOMKEY".to_vec()]), watch) {
@@ -372,12 +393,15 @@ pub(super) fn run_audit(
                 | Reply::Int(_)
                 | Reply::Bulk(_)
                 | Reply::Nil
-                | Reply::Array(_)) => violations.push(format!(
-                    "{who}: RANDOMKEY answered {other:?} against a {}-key scope",
-                    expected.len()
-                )),
+                | Reply::Array(_)) => violations.push(
+                    Clause::here(),
+                    format!(
+                        "{who}: RANDOMKEY answered {other:?} against a {}-key scope",
+                        expected.len()
+                    ),
+                ),
             },
-            Err(e) => violations.push(format!("{who}: {e}")),
+            Err(e) => violations.push(Clause::here(), format!("{who}: {e}")),
         }
     }
     // A seeded flush, replayed on the model at this quiescent point (the
@@ -410,13 +434,16 @@ pub(super) fn run_audit(
         let expected = expected.finish().into_bytes();
         match audit_roundtrip(cells, nets, auditor, &encode(&argv), watch) {
             Ok(reply) if reply == expected => {}
-            Ok(reply) => violations.push(format!(
-                "{who}: {:?} answered {:?}, model {:?}",
-                String::from_utf8_lossy(&argv[0]),
-                String::from_utf8_lossy(&reply),
-                String::from_utf8_lossy(&expected)
-            )),
-            Err(e) => violations.push(format!("{who}: {e}")),
+            Ok(reply) => violations.push(
+                Clause::here(),
+                format!(
+                    "{who}: {:?} answered {:?}, model {:?}",
+                    String::from_utf8_lossy(&argv[0]),
+                    String::from_utf8_lossy(&reply),
+                    String::from_utf8_lossy(&expected)
+                ),
+            ),
+            Err(e) => violations.push(Clause::here(), format!("{who}: {e}")),
         }
         report.flushes += 1;
         let node = fold_node_entries(cells, now, violations);
@@ -426,7 +453,7 @@ pub(super) fn run_audit(
             &model,
             &format!("{label} after {}", String::from_utf8_lossy(&argv[0])),
         ) {
-            violations.push(violation);
+            violations.push(Clause::here(), violation);
         }
     }
 }

@@ -3,6 +3,7 @@
 //! budget oracles.
 
 use super::*;
+use crate::driver::Clause;
 
 /// The reply a read answers when a value's blob extent cannot be read, as
 /// the wire carries it: the audit holds its own copy, sharing only the wire
@@ -53,7 +54,9 @@ pub(super) fn audit_ledgers(
             &[b"INF.NS", b"USE", class.name()],
         );
         if !matches!(reply, Ok(Some(ref ok)) if ok == b"+OK\r\n") {
-            report.violations.push(format!("audit USE {class:?} answered {reply:?}"));
+            report
+                .violations
+                .push(Clause::here(), format!("audit USE {class:?} answered {reply:?}"));
             return Err(());
         }
         for writer in writers.iter_mut().filter(|w| w.class == class) {
@@ -69,7 +72,9 @@ pub(super) fn audit_ledgers(
                 {
                     Ok(Some(reply)) => reply,
                     other => {
-                        report.violations.push(format!("audit GET {key:?} answered {other:?}"));
+                        report
+                            .violations
+                            .push(Clause::here(), format!("audit GET {key:?} answered {other:?}"));
                         return Err(());
                     }
                 };
@@ -83,7 +88,7 @@ pub(super) fn audit_ledgers(
                     } else {
                         ""
                     };
-                    report.violations.push(format!(
+                    report.violations.push(Clause::here(), format!(
                         "DURABILITY VIOLATION seed {:#x} class {class:?} key {:?}: {loss}recovered \
                          {:?} is outside the admissible set (required op index {required:?}, \
                          {} ops, ledger tail: {:?})",
@@ -339,18 +344,21 @@ pub(super) fn lift_plant_oracle(
         report.lift_plant_lifts += lifted;
         report.lift_plant_sidecars += loaded;
         if lifted == 0 {
-            report.violations.push(format!(
+            report.violations.push(Clause::here(), format!(
                 "LIFT PLANT VACUOUS seed {seed:#x} cell {}: the transition boot lifted no residue \
                  (planted segment {} beyond segment {})",
                 plant.cell, plant.lifted_segment.0, plant.residue_segment.0
             ));
         }
         if loaded == 0 {
-            report.violations.push(format!(
-                "LIFT PLANT VACUOUS seed {seed:#x} cell {}: no index sidecar loaded at the \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "LIFT PLANT VACUOUS seed {seed:#x} cell {}: no index sidecar loaded at the \
                  transition boot (the forced checkpoint carried none)",
-                plant.cell
-            ));
+                    plant.cell
+                ),
+            );
         }
     }
     lift_regime_index_oracle(node, rng, clock, disk, scenario, "after the transition boot", report);
@@ -366,7 +374,7 @@ pub(super) fn lift_plant_oracle(
         let truth = crate::backfill::cell_truth(&ks, ns, &program, key_type, now);
         let hash = ks.hasher().hash(&plant.doc_key);
         if !truth.iter().any(|(_, h)| *h == hash) {
-            report.violations.push(format!(
+            report.violations.push(Clause::here(), format!(
                 "LIFT PLANT VIOLATION seed {seed:#x} cell {}: the lifted document {:?} is not in \
                  the recovered store",
                 plant.cell,
@@ -394,16 +402,19 @@ pub(super) fn lift_plant_oracle(
                 &[b"INF.NS", b"USE", ns_name],
             );
             if !matches!(reply, Ok(Some(ref ok)) if ok == b"+OK\r\n") {
-                report.violations.push(format!(
-                    "lift plant: USE {} answered {reply:?}",
-                    String::from_utf8_lossy(ns_name)
-                ));
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "lift plant: USE {} answered {reply:?}",
+                        String::from_utf8_lossy(ns_name)
+                    ),
+                );
                 return;
             }
             let read: &[u8] = if ns_name == NsClass::Indexed.name() { b"JSON.GET" } else { b"GET" };
             let reply = client.call(node, rng, clock, disk, scenario.step_ns_max, &[read, key]);
             if !matches!(reply, Ok(Some(ref got)) if *got == want) {
-                report.violations.push(format!(
+                report.violations.push(Clause::here(), format!(
                     "LIFT PLANT VIOLATION seed {seed:#x} cell {}: {} {:?} answered {:?}, want {:?}",
                     plant.cell,
                     String::from_utf8_lossy(read),
@@ -444,10 +455,13 @@ pub(super) fn lift_regime_index_oracle(
         .find(|s| s.name == NsClass::Indexed.name())
         .map(|s| s.id)
     else {
-        report.violations.push(format!(
-            "LIFT REGIME VIOLATION seed {:#x}: the idx namespace did not survive the cut",
-            scenario.seed
-        ));
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "LIFT REGIME VIOLATION seed {:#x}: the idx namespace did not survive the cut",
+                scenario.seed
+            ),
+        );
         return;
     };
     let (id, path, key_type) = LIFT_INDEX;
@@ -466,10 +480,13 @@ pub(super) fn lift_regime_index_oracle(
         report.scheduler_steps += 1;
     }
     if !ready {
-        report.violations.push(format!(
-            "LIFT REGIME VIOLATION seed {:#x}: the index never re-converged {context}",
-            scenario.seed
-        ));
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "LIFT REGIME VIOLATION seed {:#x}: the index never re-converged {context}",
+                scenario.seed
+            ),
+        );
         return;
     }
     let program = compile(path.as_bytes()).expect("valid index path");
@@ -480,22 +497,28 @@ pub(super) fn lift_regime_index_oracle(
         let tree = crate::backfill::cell_tree(&ks, ns, id);
         if tree != truth {
             let cell16 = u16::try_from(cell).expect("cell fits u16");
-            report.violations.push(format!(
-                "LIFT REGIME INDEX VIOLATION seed {:#x} cell {cell}: index tree ≠ scan-derived \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "LIFT REGIME INDEX VIOLATION seed {:#x} cell {cell}: index tree ≠ scan-derived \
                  truth {context} ({} tree entries vs {} derived; sidecars loaded {}, stale \
                  slacks lifted {})",
-                scenario.seed,
-                tree.len(),
-                truth.len(),
-                ks.idx_sidecar_info().loaded,
-                node.control.recovery_board().slot(cell16).residue().stale_residue_slacks
-            ));
+                    scenario.seed,
+                    tree.len(),
+                    truth.len(),
+                    ks.idx_sidecar_info().loaded,
+                    node.control.recovery_board().slot(cell16).residue().stale_residue_slacks
+                ),
+            );
         }
         if ks.idx_degraded(ns, id) == Some(true) {
-            report.violations.push(format!(
-                "LIFT REGIME INDEX VIOLATION seed {:#x} cell {cell}: index degraded {context}",
-                scenario.seed
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "LIFT REGIME INDEX VIOLATION seed {:#x} cell {cell}: index degraded {context}",
+                    scenario.seed
+                ),
+            );
         }
     }
 }
@@ -531,23 +554,26 @@ pub(crate) fn survival_audit(
     let census = inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0;
     debug_assert_eq!(scenario.workload, DurableWorkload::KeyValue);
     let data_dir = PathBuf::from("node");
-    let catalog = match load_catalog_from(disk, &data_dir) {
-        Ok(Some(catalog)) => catalog,
-        other => {
-            tally.violations.push(format!(
+    let catalog =
+        match load_catalog_from(disk, &data_dir) {
+            Ok(Some(catalog)) => catalog,
+            other => {
+                tally.violations.push(Clause::here(), format!(
                 "SURVIVAL VIOLATION seed {:#x}: acked DDL lost — catalog unreadable after the \
                  cut ({other:?})",
                 scenario.seed
             ));
-            return;
-        }
-    };
+                return;
+            }
+        };
     let mut ks = Keyspace::new(
         StoreConfig { hasher: node_hasher(scenario.seed), ..Default::default() },
         &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
     );
     if let Err(err) = ks.seed_catalog(&catalog, &census) {
-        tally.violations.push(format!("survival audit: seed_catalog failed: {err:?}"));
+        tally
+            .violations
+            .push(Clause::here(), format!("survival audit: seed_catalog failed: {err:?}"));
         return;
     }
     let now = cut_time;
@@ -556,17 +582,18 @@ pub(crate) fn survival_audit(
     for cell in 0..scenario.cells {
         let shard = data_dir.join(format!("shard-{cell}"));
         let log_dir = shard.join("log");
-        let manifest = match read_manifest(disk, &shard) {
-            Ok(manifest) => manifest,
-            Err(err) => {
-                tally.violations.push(format!(
+        let manifest =
+            match read_manifest(disk, &shard) {
+                Ok(manifest) => manifest,
+                Err(err) => {
+                    tally.violations.push(Clause::here(), format!(
                     "SURVIVAL VIOLATION seed {:#x} cell {cell}: MANIFEST unreadable after the \
                      cut: {err}",
                     scenario.seed
                 ));
-                continue;
-            }
-        };
+                    continue;
+                }
+            };
         if let Some(manifest) = &manifest {
             let ick = shard.join("ckpt").join(ick_file_name(manifest.ckpt_id));
             let loaded = read_ick(disk, &ick, IckReaderConfig::default(), |record| {
@@ -582,11 +609,14 @@ pub(crate) fn survival_audit(
                 .map_err(|e| format!("{e:?}"))
             });
             if let Err(err) = loaded {
-                tally.violations.push(format!(
-                    "SURVIVAL VIOLATION seed {:#x} cell {cell}: the manifest-named checkpoint \
+                tally.violations.push(
+                    Clause::here(),
+                    format!(
+                        "SURVIVAL VIOLATION seed {:#x} cell {cell}: the manifest-named checkpoint \
                      is unreadable (fsync-covered loss): {err:?}",
-                    scenario.seed
-                ));
+                        scenario.seed
+                    ),
+                );
                 continue;
             }
         }
@@ -595,9 +625,10 @@ pub(crate) fn survival_audit(
         let scan = match scan_log_dir_from(disk, &log_dir, floor) {
             Ok(outcome) => outcome.scan,
             Err(err) => {
-                tally
-                    .violations
-                    .push(format!("survival audit: cell {cell} log scan failed: {err:?}"));
+                tally.violations.push(
+                    Clause::here(),
+                    format!("survival audit: cell {cell} log scan failed: {err:?}"),
+                );
                 continue;
             }
         };
@@ -640,14 +671,16 @@ pub(crate) fn survival_audit(
     };
     for class in [NsClass::Always, NsClass::Everysec] {
         let Some(ns) = ns_of(class.name()) else {
-            tally.violations.push(format!(
+            tally.violations.push(Clause::here(), format!(
                 "SURVIVAL VIOLATION seed {:#x}: acked CREATE for {class:?} lost from the catalog",
                 scenario.seed
             ));
             continue;
         };
         let Some(mut store) = ks.ns_store_mut(ns) else {
-            tally.violations.push(format!("survival audit: ns {ns:?} has no store"));
+            tally
+                .violations
+                .push(Clause::here(), format!("survival audit: ns {ns:?} has no store"));
             continue;
         };
         for writer in writers.iter().filter(|w| w.class == class) {
@@ -657,15 +690,18 @@ pub(crate) fn survival_audit(
                 let got = store.get(key, now).map(<[u8]>::to_vec);
                 let admissible = admissible_states(ops, required);
                 if !admissible.contains(&got) {
-                    tally.violations.push(format!(
-                        "SURVIVAL VIOLATION seed {:#x} class {class:?} key {:?}: surviving \
+                    tally.violations.push(
+                        Clause::here(),
+                        format!(
+                            "SURVIVAL VIOLATION seed {:#x} class {class:?} key {:?}: surviving \
                          image holds {:?}, outside the admissible set (required op index \
                          {required:?}, {} ops)",
-                        scenario.seed,
-                        String::from_utf8_lossy(key),
-                        got.as_ref().map(|v| String::from_utf8_lossy(v).into_owned()),
-                        ops.len()
-                    ));
+                            scenario.seed,
+                            String::from_utf8_lossy(key),
+                            got.as_ref().map(|v| String::from_utf8_lossy(v).into_owned()),
+                            ops.len()
+                        ),
+                    );
                 }
             }
         }
@@ -696,11 +732,14 @@ pub(super) fn engagement_checks(
             && stats.records_appended >= 64
             && stats.ckpt_bound_splits == 0
         {
-            report.violations.push(format!(
-                "SECTION-BOUND ARM VACUOUS seed {seed:#x} cell {cell}: {completed} checkpoints \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "SECTION-BOUND ARM VACUOUS seed {seed:#x} cell {cell}: {completed} checkpoints \
                  after {} records under a {bound} B bound, no section sealed for it",
-                stats.records_appended
-            ));
+                    stats.records_appended
+                ),
+            );
         }
         let active = stats.log_frame_bytes >= 4 * u64::from(scenario.segment_bytes);
         // M4.5-S39a: the fill policy holds aligned frames — an active
@@ -711,11 +750,14 @@ pub(super) fn engagement_checks(
             && active
             && stats.frame_waits_fill == 0
         {
-            report.violations.push(format!(
-                "FILL ARM VACUOUS seed {seed:#x} cell {cell}: {} frame bytes on the aligned \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "FILL ARM VACUOUS seed {seed:#x} cell {cell}: {} frame bytes on the aligned \
                      class, the policy never held a frame",
-                stats.log_frame_bytes
-            ));
+                    stats.log_frame_bytes
+                ),
+            );
         }
         // M4.5-S43: the group hold rides packed segments — an active
         // `Buffered` life must have held at least once.
@@ -724,21 +766,27 @@ pub(super) fn engagement_checks(
             && active
             && stats.frame_waits_group == 0
         {
-            report.violations.push(format!(
-                "GROUP-HOLD ARM VACUOUS seed {seed:#x} cell {cell}: {} frame bytes on the \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "GROUP-HOLD ARM VACUOUS seed {seed:#x} cell {cell}: {} frame bytes on the \
                      packed class, the hold never held a frame",
-                stats.log_frame_bytes
-            ));
+                    stats.log_frame_bytes
+                ),
+            );
         }
     }
     // A positive control that never fired proves nothing about the
     // oracle it exists to trip.
     report.plant_fired |= node.nets.iter().any(|net| net.borrow().plant_fired());
     if scenario.plant != Plant::None && !report.plant_fired {
-        report.violations.push(format!(
-            "PLANT VACUOUS seed {seed:#x}: {:?} was requested and never fired",
-            scenario.plant
-        ));
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "PLANT VACUOUS seed {seed:#x}: {:?} was requested and never fired",
+                scenario.plant
+            ),
+        );
     }
 }
 
@@ -758,7 +806,10 @@ pub(super) fn budget_oracles(
     let elapsed_s = now.0.saturating_sub(1) as f64 / 1e9;
     for cell in 0..usize::from(scenario.cells) {
         let Some(stats) = node.plane(cell).durable_stats() else {
-            report.violations.push(format!("cell {cell}: no durable plane in the budget scenario"));
+            report.violations.push(
+                Clause::here(),
+                format!("cell {cell}: no durable plane in the budget scenario"),
+            );
             continue;
         };
         let observed = node.cells[cell].0.driver().observed_io();
@@ -799,20 +850,26 @@ pub(super) fn budget_oracles(
                     let ops_slack = counted.spent_ops.wrapping_sub(seen_ops);
                     let bytes_slack = counted.spent_bytes.wrapping_sub(seen);
                     if counted.spent_bytes < seen || bytes_slack > one_op_bytes(class) {
-                        report.violations.push(format!(
-                            "cell {cell}: io_budget_bytes_{} = {} but the driver saw {seen} \
+                        report.violations.push(
+                            Clause::here(),
+                            format!(
+                                "cell {cell}: io_budget_bytes_{} = {} but the driver saw {seen} \
                              (ADR-0088 D8 accounting identity; slack ≤ one op's bytes)",
-                            class.name(),
-                            counted.spent_bytes
-                        ));
+                                class.name(),
+                                counted.spent_bytes
+                            ),
+                        );
                     }
                     if counted.spent_ops < seen_ops || ops_slack > 3 {
-                        report.violations.push(format!(
-                            "cell {cell}: io_budget_ops_{} = {} but the driver saw {seen_ops} \
+                        report.violations.push(
+                            Clause::here(),
+                            format!(
+                                "cell {cell}: io_budget_ops_{} = {} but the driver saw {seen_ops} \
                              (slack ≤ one LOG step's pushed-unsubmitted ops)",
-                            class.name(),
-                            counted.spent_ops
-                        ));
+                                class.name(),
+                                counted.spent_ops
+                            ),
+                        );
                     }
                 }
             }
@@ -820,10 +877,13 @@ pub(super) fn budget_oracles(
         let reads_counted = stats.io_budget[IoClass::ColdReadForeground.index()].spent_bytes
             + stats.io_budget[IoClass::ColdReadMaintain.index()].spent_bytes;
         if reads_counted < observed.read_bytes || reads_counted - observed.read_bytes > 16 << 10 {
-            report.violations.push(format!(
-                "cell {cell}: cold-read bytes counted {reads_counted} but the driver saw {}",
-                observed.read_bytes
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "cell {cell}: cold-read bytes counted {reads_counted} but the driver saw {}",
+                    observed.read_bytes
+                ),
+            );
         }
         // (b) Rate bound — the budget's contract: background bytes over
         // the run never exceed the share's grant plus two burst horizons
@@ -842,7 +902,7 @@ pub(super) fn budget_oracles(
             .map(|c| stats.io_budget[c.index()].spent_bytes)
             .sum();
         if background as f64 > bound {
-            report.violations.push(format!(
+            report.violations.push(Clause::here(), format!(
                 "cell {cell}: background wrote {background} bytes in {elapsed_s:.3} s against a \
                  share of {} B/s — bound {bound:.0} (ADR-0178 D2 rate bound)",
                 share.write_bytes_per_s
@@ -860,35 +920,44 @@ pub(super) fn budget_oracles(
             .sum();
         if background_deferrals == 0 {
             let ckpt = node.plane(cell).ckpt_stats_for_sim();
-            report.violations.push(format!(
-                "cell {cell}: the budget never deferred a background block — the scenario's \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "cell {cell}: the budget never deferred a background block — the scenario's \
                  offered load did not exceed the share (vacuous regime); ckpts completed {} \
                  aborted {} in_progress {} interval {} records_since_begin {} log_frame_bytes {} \
                  ckpt_bytes {} zero_fill {} rotations_unzeroed {} waits_pace {} \
                  deferrals[zero_fill {} tier_flush {} ckpt {}] frames_in_flight_max {}",
-                ckpt.0,
-                ckpt.1,
-                stats.ckpt_in_progress,
-                stats.ckpt_interval_bytes,
-                stats.ckpt_records_since_begin,
-                stats.log_frame_bytes,
-                stats.ckpt_bytes_total,
-                stats.zero_fill_bytes,
-                stats.rotations_unzeroed,
-                stats.frame_waits_pace,
-                stats.io_budget[IoClass::ZeroFill.index()].deferrals,
-                stats.io_budget[IoClass::TierFlush.index()].deferrals,
-                stats.io_budget[IoClass::Checkpoint.index()].deferrals,
-                stats.frames_in_flight_max,
-            ));
+                    ckpt.0,
+                    ckpt.1,
+                    stats.ckpt_in_progress,
+                    stats.ckpt_interval_bytes,
+                    stats.ckpt_records_since_begin,
+                    stats.log_frame_bytes,
+                    stats.ckpt_bytes_total,
+                    stats.zero_fill_bytes,
+                    stats.rotations_unzeroed,
+                    stats.frame_waits_pace,
+                    stats.io_budget[IoClass::ZeroFill.index()].deferrals,
+                    stats.io_budget[IoClass::TierFlush.index()].deferrals,
+                    stats.io_budget[IoClass::Checkpoint.index()].deferrals,
+                    stats.frames_in_flight_max,
+                ),
+            );
         }
         // (d) Progress: deferrals never starved the classes — a
         // checkpoint published and the zero-fill landed its bytes.
         if stats.io_budget[IoClass::Checkpoint.index()].spent_bytes == 0 {
-            report.violations.push(format!("cell {cell}: no checkpoint bytes reached the device"));
+            report.violations.push(
+                Clause::here(),
+                format!("cell {cell}: no checkpoint bytes reached the device"),
+            );
         }
         if stats.zero_fill_bytes == 0 {
-            report.violations.push(format!("cell {cell}: no zero-fill bytes reached the device"));
+            report.violations.push(
+                Clause::here(),
+                format!("cell {cell}: no zero-fill bytes reached the device"),
+            );
         }
         // (e) Foreground bound (physics, both modes): a frame waits for at
         // most its own transfer and those of the frames ahead of it in the
@@ -907,16 +976,21 @@ pub(super) fn budget_oracles(
             + scenario.step_ns_max as f64 / 1e3
             + 1_000.0;
         if stats.write_stall_max_us as f64 > bound_us {
-            report.violations.push(format!(
-                "cell {cell}: worst frame write latency {} µs exceeds the foreground bound \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "cell {cell}: worst frame write latency {} µs exceeds the foreground bound \
                  {bound_us:.0} µs (ADR-0088 D8)",
-                stats.write_stall_max_us
-            ));
+                    stats.write_stall_max_us
+                ),
+            );
         }
         // Disclosures: the model must be present and the pipeline must
         // have filled, or the scenario measured a different machine.
         if stats.io_budget_model_absent == 1 {
-            report.violations.push(format!("cell {cell}: the budget model is absent"));
+            report
+                .violations
+                .push(Clause::here(), format!("cell {cell}: the budget model is absent"));
         }
     }
 }
@@ -973,23 +1047,27 @@ pub(super) fn overrun_oracles(scenario: &DurableScenario, node: &Node, report: &
             IoClass::ALL.iter().map(|c| stats.io_budget[c.index()].unattainable).sum();
         unattainable_checkpoint += stats.io_budget[IoClass::Checkpoint.index()].unattainable;
         if scenario.ckpt_overrun.is_none() && counted > 0 {
-            report.violations.push(format!(
+            report.violations.push(Clause::here(), format!(
                 "OVERRUN CONTROL seed {seed:#x} cell {cell}: {counted} offers above a class cap \
                  off the arm (ADR-0178 control leg)"
             ));
         }
         let waited = stats.ckpt_block_wait_ns_max;
         if waited as f64 > bound_ns {
-            report.violations.push(format!(
-                "CKPT BLOCK WAIT seed {seed:#x} cell {cell}: a checkpoint block waited \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "CKPT BLOCK WAIT seed {seed:#x} cell {cell}: a checkpoint block waited \
                  {waited} ns, past T_ckpt {bound_ns:.0} ns (ADR-0178 D4, oracle (g))"
-            ));
+                ),
+            );
         }
     }
     if scenario.ckpt_overrun.is_some() && unattainable_checkpoint == 0 {
-        report.violations.push(format!(
-            "OVERRUN ARM VACUOUS seed {seed:#x}: no checkpoint offer above the class cap"
-        ));
+        report.violations.push(
+            Clause::here(),
+            format!("OVERRUN ARM VACUOUS seed {seed:#x}: no checkpoint offer above the class cap"),
+        );
     }
 }
 

@@ -4,6 +4,7 @@
 //! MANIFEST's list against the disk's own table of durable names, where it is
 //! staged and where it is committed.
 
+use crate::driver::Clause;
 use std::path::{Path, PathBuf};
 
 use inf_log::manifest::MANIFEST_STAGING_FILE;
@@ -90,7 +91,10 @@ impl CommitOracle {
                 {
                     report.ckpt_stagings_judged += 1;
                     if let Some(what) = judge_staged(cell, list, disk) {
-                        report.violations.push(format!("CKPT COMMIT seed {:#x} {what}", self.seed));
+                        report.violations.push(
+                            Clause::here(),
+                            format!("CKPT COMMIT seed {:#x} {what}", self.seed),
+                        );
                     }
                 }
                 commits.staged = staged.is_some();
@@ -100,7 +104,9 @@ impl CommitOracle {
             {
                 report.ckpt_commits_judged += 1;
                 if let Some(what) = judge(cell, footer.end, commits.durable, disk) {
-                    report.violations.push(format!("CKPT COMMIT seed {:#x} {what}", self.seed));
+                    report
+                        .violations
+                        .push(Clause::here(), format!("CKPT COMMIT seed {:#x} {what}", self.seed));
                 }
             }
             commits.open &= stats.manifests_published == commits.published;

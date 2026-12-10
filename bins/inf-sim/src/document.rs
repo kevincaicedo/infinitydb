@@ -14,7 +14,7 @@
 //! used here: recovery truncates tails and GCs segments — a mutating
 //! oracle is a heisen-oracle.
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -402,7 +402,7 @@ fn preview(text: &[u8]) -> String {
 
 /// One cell's comparison: every mismatch is a violation that names the
 /// seed, the instant, the cell, the namespace and the key, and each call
-/// site of [`Mismatches::fail`] is its own check.
+/// site of [`Mismatches::fail`] is its own clause.
 struct Mismatches<'a> {
     context: String,
     violations: &'a mut Violations,
@@ -410,12 +410,15 @@ struct Mismatches<'a> {
 
 impl Mismatches<'_> {
     #[track_caller]
-    fn fail(&mut self, key: &[u8], what: String) {
-        self.violations.push(format!(
-            "REPLAY EQUIVALENCE VIOLATION {} key {:?}: {what}",
-            self.context,
-            String::from_utf8_lossy(key)
-        ));
+    fn fail(&mut self, key: &[u8], clause: Clause, what: String) {
+        self.violations.push(
+            clause,
+            format!(
+                "REPLAY EQUIVALENCE VIOLATION {} key {:?}: {what}",
+                self.context,
+                String::from_utf8_lossy(key)
+            ),
+        );
     }
 }
 
@@ -438,13 +441,18 @@ fn compare_documents(
     let mut mismatch = Mismatches { context, violations };
     for (key, live_image) in live {
         let Some(shadow_image) = shadow.get(key) else {
-            mismatch.fail(key, "live document absent from the replayed shadow".to_string());
+            mismatch.fail(
+                key,
+                Clause::here(),
+                "live document absent from the replayed shadow".to_string(),
+            );
             continue;
         };
         stats.documents_compared += 1;
         if live_image.lineage != shadow_image.lineage {
             mismatch.fail(
                 key,
+                Clause::here(),
                 format!(
                     "lineage diverged: live {} vs replayed {}",
                     live_image.lineage, shadow_image.lineage
@@ -454,6 +462,7 @@ fn compare_documents(
         if live_image.version != shadow_image.version {
             mismatch.fail(
                 key,
+                Clause::here(),
                 format!(
                     "version diverged: live {} vs replayed {}",
                     live_image.version, shadow_image.version
@@ -467,6 +476,7 @@ fn compare_documents(
                 if live_text != shadow_text {
                     mismatch.fail(
                         key,
+                        Clause::here(),
                         format!(
                             "canonical serialization diverged: live {} vs replayed {}",
                             preview(&live_text),
@@ -477,19 +487,29 @@ fn compare_documents(
                     // Equal canonical text with unequal frozen bytes would
                     // mean the canonical encoding is not unique — a format
                     // bug, not a replay bug; still a finding.
-                    mismatch
-                        .fail(key, "canonical idoc bytes diverged under equal text".to_string());
+                    mismatch.fail(
+                        key,
+                        Clause::here(),
+                        "canonical idoc bytes diverged under equal text".to_string(),
+                    );
                 }
             }
             (live_text, shadow_text) => {
-                mismatch
-                    .fail(key, format!("undecodable frozen idoc: {live_text:?} / {shadow_text:?}"));
+                mismatch.fail(
+                    key,
+                    Clause::here(),
+                    format!("undecodable frozen idoc: {live_text:?} / {shadow_text:?}"),
+                );
             }
         }
     }
     for key in shadow.keys() {
         if !live.contains_key(key) {
-            mismatch.fail(key, "replayed document absent from the live store".to_string());
+            mismatch.fail(
+                key,
+                Clause::here(),
+                "replayed document absent from the live store".to_string(),
+            );
         }
     }
 }
@@ -511,7 +531,7 @@ pub(crate) fn equivalence_check(
     let catalog = match load_catalog_from(disk, &data_dir) {
         Ok(Some(catalog)) => catalog,
         other => {
-            violations.push(format!(
+            violations.push(Clause::here(), format!(
                 "REPLAY EQUIVALENCE VIOLATION seed {:#x} [{label}]: catalog unreadable ({other:?})",
                 scenario.seed
             ));
@@ -525,30 +545,39 @@ pub(crate) fn equivalence_check(
             &inf_foundation::bounded::CapCensus::new(inf_foundation::CellId(0)).0,
         );
         if let Err(err) = shadow.seed_catalog(&catalog, &census) {
-            violations.push(format!(
-                "REPLAY EQUIVALENCE VIOLATION seed {:#x} [{label}]: seed_catalog: {err:?}",
-                scenario.seed
-            ));
+            violations.push(
+                Clause::here(),
+                format!(
+                    "REPLAY EQUIVALENCE VIOLATION seed {:#x} [{label}]: seed_catalog: {err:?}",
+                    scenario.seed
+                ),
+            );
             return;
         }
         if let Err(err) = replay_shadow(disk, &data_dir, cell, &mut shadow, now, &mut canary) {
-            violations.push(format!(
-                "REPLAY EQUIVALENCE VIOLATION seed {:#x} [{label}]: shadow replay: {err}",
-                scenario.seed
-            ));
+            violations.push(
+                Clause::here(),
+                format!(
+                    "REPLAY EQUIVALENCE VIOLATION seed {:#x} [{label}]: shadow replay: {err}",
+                    scenario.seed
+                ),
+            );
             continue;
         }
         let live = node.plane(cell as usize).keyspace();
         // The whole-state catch-all: canonical idoc + lineage + version
         // per document, values + expiry per string (ADR-0043 D7).
         if live.state_digest(now) != shadow.state_digest(now) {
-            violations.push(format!(
-                "REPLAY EQUIVALENCE VIOLATION seed {:#x} [{label}] cell {cell}: state digest \
+            violations.push(
+                Clause::here(),
+                format!(
+                    "REPLAY EQUIVALENCE VIOLATION seed {:#x} [{label}] cell {cell}: state digest \
                  diverged (live {:?} vs replayed {:?})",
-                scenario.seed,
-                live.state_digest(now),
-                shadow.state_digest(now)
-            ));
+                    scenario.seed,
+                    live.state_digest(now),
+                    shadow.state_digest(now)
+                ),
+            );
         }
         for spec in &catalog.entries {
             let ns: NsId = spec.id;

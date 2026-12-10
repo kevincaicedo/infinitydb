@@ -19,7 +19,7 @@
 
 use inf_server::ConnOwners;
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 
 /// The per-step clauses on one cell's owners, with `clients` the runner's
 /// count of its clients on the cell that hold a slot (`None` where the
@@ -75,7 +75,7 @@ impl OwnersJudge {
         at: &dyn std::fmt::Display,
     ) {
         if let Some(breach) = step_breach(owners, clients) {
-            self.record(cell, &breach, at);
+            self.record(Clause::here(), cell, &breach, at);
         }
     }
 
@@ -83,7 +83,7 @@ impl OwnersJudge {
     /// recorded as [`step`](Self::step)'s.
     pub(crate) fn settled(&mut self, cell: usize, owners: ConnOwners, at: &dyn std::fmt::Display) {
         if let Some(breach) = settled_breach(owners) {
-            self.record(cell, &breach, at);
+            self.record(Clause::here(), cell, &breach, at);
         }
     }
 
@@ -92,13 +92,13 @@ impl OwnersJudge {
         core::mem::take(&mut self.violations)
     }
 
-    /// Records a cell's first breach under its caller's check, so a
+    /// Records a cell's first breach under its caller's clause, so a
     /// per-step and a settled breach each print.
     #[track_caller]
-    fn record(&mut self, cell: usize, breach: &str, at: &dyn std::fmt::Display) {
+    fn record(&mut self, clause: Clause, cell: usize, breach: &str, at: &dyn std::fmt::Display) {
         if !self.breached[cell] {
             self.breached[cell] = true;
-            self.violations.push(format!("O1 {breach} on cell {cell} at {at}"));
+            self.violations.push(clause, format!("O1 {breach} on cell {cell} at {at}"));
         }
     }
 }

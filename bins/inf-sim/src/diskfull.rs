@@ -29,7 +29,7 @@
 //! admission behavior; the device-ENOSPC latch legs live in the
 //! crash-matrix rows, where the fault points are.)
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -168,9 +168,9 @@ impl World {
     }
 
     #[track_caller]
-    fn violation(&mut self, text: String) {
+    fn violation(&mut self, clause: Clause, text: String) {
         if self.report.violations.len() < 16 {
-            self.report.violations.push(text);
+            self.report.violations.push(clause, text);
         }
     }
 
@@ -204,7 +204,10 @@ impl World {
         let used = table.disk_used(tier_bytes);
         self.report.peak_disk_used = self.report.peak_disk_used.max(used);
         if used > DISK_BUDGET {
-            self.violation(format!("cap oracle: disk_used {used} > budget {DISK_BUDGET}"));
+            self.violation(
+                Clause::here(),
+                format!("cap oracle: disk_used {used} > budget {DISK_BUDGET}"),
+            );
         }
         total
     }
@@ -303,7 +306,10 @@ impl World {
                     || table.live_bytes() != live0
                     || table.write_accounting().user_bytes != user0
                 {
-                    self.violation("refusal purity: a DISKFULL refusal mutated state".into());
+                    self.violation(
+                        Clause::here(),
+                        "refusal purity: a DISKFULL refusal mutated state".into(),
+                    );
                 }
                 self.report.refusals += 1;
                 self.fold(0xDF, matches!(cause, DiskFullCause::Device) as u64);
@@ -311,7 +317,7 @@ impl World {
             }
             Err(OpError::OutOfMemory) => Err(()),
             Err(e) => {
-                self.violation(format!("unexpected refusal {e:?}"));
+                self.violation(Clause::here(), format!("unexpected refusal {e:?}"));
                 Ok(false)
             }
         }
@@ -323,7 +329,7 @@ impl World {
         let addr = match self.table().lookup(&key, hash, &[]) {
             TieredLookup::Ram(addr) | TieredLookup::Cold(addr) => addr,
             TieredLookup::Miss => {
-                self.violation("model key missing from the table".into());
+                self.violation(Clause::here(), "model key missing from the table".into());
                 return;
             }
         };
@@ -384,10 +390,13 @@ impl World {
                 self.report.keys_verified += 1;
                 self.fold(0xC0, hash);
             } else {
-                self.violation(format!(
-                    "content oracle: key {:?} lost or corrupt",
-                    String::from_utf8_lossy(&key)
-                ));
+                self.violation(
+                    Clause::here(),
+                    format!(
+                        "content oracle: key {:?} lost or corrupt",
+                        String::from_utf8_lossy(&key)
+                    ),
+                );
             }
         }
     }
@@ -407,20 +416,26 @@ pub fn run_diskfull_scenario(scenario: &DiskfullScenario) -> DiskfullReport {
             Ok(false) => break,
             Err(()) => {
                 if w.maintain_round() == 0 {
-                    w.violation("fill wedged: the memory window never drained".into());
+                    w.violation(
+                        Clause::here(),
+                        "fill wedged: the memory window never drained".into(),
+                    );
                     break;
                 }
             }
         }
         ops += 1;
         if ops > FILL_OP_LIMIT {
-            w.violation("fill never reached the budget".into());
+            w.violation(Clause::here(), "fill never reached the budget".into());
             break;
         }
     }
     let tier_bytes = w.flush.disk_bytes();
     if !w.table().compaction_pressure(tier_bytes) {
-        w.violation("composed pressure inactive at the first refusal (ADR-0063 D3)".into());
+        w.violation(
+            Clause::here(),
+            "composed pressure inactive at the first refusal (ADR-0063 D3)".into(),
+        );
     }
 
     // Phase 2 — churn at the cap: refusals stay pure, deletes apply,
@@ -470,7 +485,10 @@ pub fn run_diskfull_scenario(scenario: &DiskfullScenario) -> DiskfullReport {
         }
     }
     if !reopened {
-        w.violation(format!("relief: admission never reopened within {RELIEF_ROUND_LIMIT} rounds"));
+        w.violation(
+            Clause::here(),
+            format!("relief: admission never reopened within {RELIEF_ROUND_LIMIT} rounds"),
+        );
     } else {
         w.report.reopens += 1;
     }
@@ -479,7 +497,7 @@ pub fn run_diskfull_scenario(scenario: &DiskfullScenario) -> DiskfullReport {
     w.verify_content();
     let refusals = w.report.refusals;
     if refusals == 0 {
-        w.violation("vacuous run: the budget never refused".into());
+        w.violation(Clause::here(), "vacuous run: the budget never refused".into());
     }
     w.fold(0xF1, refusals);
     let keys = w.report.keys_verified;

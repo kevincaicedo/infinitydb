@@ -42,7 +42,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 pub use line::{one_line, write_text};
-pub use violations::Violations;
+pub use violations::{Clause, Violations};
 
 use crate::limits::{FAILING_SEEDS_PRINTED_MAX, READINGS_BYTES_MAX};
 

@@ -34,6 +34,7 @@
 //!   clean-stop replay clause is not this shape's.
 
 use super::*;
+use crate::driver::Clause;
 
 /// The latest the hold lifts after the arming, injected time: well past
 /// the everysec owner's one-second tick, so every dirty cell meets a tick in it.
@@ -233,7 +234,7 @@ impl StopTick {
             })
         };
         if let Some(vacuous) = vacuous {
-            report.violations.push(format!("VACUOUS seed {seed:#x}: {vacuous}"));
+            report.violations.push(Clause::here(), format!("VACUOUS seed {seed:#x}: {vacuous}"));
         }
     }
 }

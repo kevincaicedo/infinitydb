@@ -48,7 +48,7 @@
 //! client completions. Same seed ⇒ byte-identical trace (the determinism
 //! AC); the comparator just memcmps two runs.
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use core::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::fd::RawFd;
@@ -776,8 +776,8 @@ impl PlaneObserver for SharedOracle {
         let mut oracle = self.0.borrow_mut();
         let Oracle { retained, violations, .. } = &mut *oracle;
         retained.on_retained(cell, step, batch, read);
-        for (_, text) in retained.violations.drain(..) {
-            violations.push(text);
+        for (letter, text) in retained.violations.drain(..) {
+            violations.push(Clause::named(letter.name()), text);
         }
     }
 
@@ -879,17 +879,20 @@ impl Oracle {
             argv.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect()
         };
         if expected.model != reply {
-            self.violations.push(format!(
-                "apply divergence on cell {cell} scope {scope:?} {:?}: node {:?} vs model {:?}",
-                argv_text(),
-                String::from_utf8_lossy(reply),
-                String::from_utf8_lossy(&expected.model),
-            ));
+            self.violations.push(
+                Clause::here(),
+                format!(
+                    "apply divergence on cell {cell} scope {scope:?} {:?}: node {:?} vs model {:?}",
+                    argv_text(),
+                    String::from_utf8_lossy(reply),
+                    String::from_utf8_lossy(&expected.model),
+                ),
+            );
         }
         if let Some(shadow_reply) = &expected.shadow
             && shadow_reply != reply
         {
-            self.violations.push(format!(
+            self.violations.push(Clause::here(), format!(
                 "shadow divergence on cell {cell} scope {scope:?} {:?}: node {:?} vs shadow {:?}",
                 argv_text(),
                 String::from_utf8_lossy(reply),
@@ -1202,19 +1205,22 @@ impl SimClient {
             Check::Publish(want) => {
                 let want_wire = format!(":{want}\r\n").into_bytes();
                 if raw != want_wire {
-                    violations.push(format!(
-                        "publisher {}: PUBLISH replied {:?}, planned receiver count {want}",
-                        self.id,
-                        String::from_utf8_lossy(raw)
-                    ));
+                    violations.push(
+                        Clause::here(),
+                        format!(
+                            "publisher {}: PUBLISH replied {:?}, planned receiver count {want}",
+                            self.id,
+                            String::from_utf8_lossy(raw)
+                        ),
+                    );
                 }
             }
             Check::Bind => {
                 if raw != b"+OK\r\n" {
-                    violations.push(format!(
-                        "{who}: scope binding refused: {:?}",
-                        String::from_utf8_lossy(raw)
-                    ));
+                    violations.push(
+                        Clause::here(),
+                        format!("{who}: scope binding refused: {:?}", String::from_utf8_lossy(raw)),
+                    );
                 }
             }
             Check::ScanPage => {
@@ -1233,12 +1239,18 @@ impl SimClient {
                             | Reply::Array(_) => None,
                         };
                         let Some(cursor) = cursor else {
-                            violations.push(format!("{who}: SCAN cursor not numeric: {items:?}"));
+                            violations.push(
+                                Clause::here(),
+                                format!("{who}: SCAN cursor not numeric: {items:?}"),
+                            );
                             self.scan = None;
                             return;
                         };
                         let Reply::Array(keys) = &items[1] else {
-                            violations.push(format!("{who}: SCAN page not an array: {items:?}"));
+                            violations.push(
+                                Clause::here(),
+                                format!("{who}: SCAN page not an array: {items:?}"),
+                            );
                             self.scan = None;
                             return;
                         };
@@ -1250,16 +1262,19 @@ impl SimClient {
                                 | Reply::Int(_)
                                 | Reply::Bulk(_)
                                 | Reply::Nil
-                                | Reply::Array(_)) => violations.push(format!(
-                                    "{who}: SCAN returned a key outside its scope: {other:?}"
-                                )),
+                                | Reply::Array(_)) => violations.push(
+                                    Clause::here(),
+                                    format!(
+                                        "{who}: SCAN returned a key outside its scope: {other:?}"
+                                    ),
+                                ),
                             }
                         }
                         if cursor == 0 {
                             *scan_walks += 1;
                             self.scan = None;
                         } else if pages >= SCAN_WALK_PAGES_MAX {
-                            violations.push(format!(
+                            violations.push(Clause::here(), format!(
                                 "{who}: SCAN walk did not terminate within {SCAN_WALK_PAGES_MAX} \
                                      pages"
                             ));
@@ -1274,30 +1289,34 @@ impl SimClient {
                     | Reply::Bulk(_)
                     | Reply::Nil
                     | Reply::Array(_)) => {
-                        violations.push(format!("{who}: SCAN answered {other:?}"));
+                        violations.push(Clause::here(), format!("{who}: SCAN answered {other:?}"));
                         self.scan = None;
                     }
                 }
             }
-            Check::Keys(glob) => match parse_reply(raw) {
-                Reply::Array(keys) => {
-                    for key in keys {
-                        let in_scope = matches!(&key, Reply::Bulk(key)
+            Check::Keys(glob) => {
+                match parse_reply(raw) {
+                    Reply::Array(keys) => {
+                        for key in keys {
+                            let in_scope = matches!(&key, Reply::Bulk(key)
                                 if self.scope.owns(key) && glob_match(&glob, key, false));
-                        if !in_scope {
-                            violations.push(format!(
+                            if !in_scope {
+                                violations.push(Clause::here(), format!(
                                 "{who}: KEYS {:?} returned {key:?} (out of scope or off-glob)",
                                 String::from_utf8_lossy(&glob)
                             ));
+                            }
                         }
                     }
+                    other @ (Reply::Simple(_)
+                    | Reply::Error(_)
+                    | Reply::Int(_)
+                    | Reply::Bulk(_)
+                    | Reply::Nil) => {
+                        violations.push(Clause::here(), format!("{who}: KEYS answered {other:?}"))
+                    }
                 }
-                other @ (Reply::Simple(_)
-                | Reply::Error(_)
-                | Reply::Int(_)
-                | Reply::Bulk(_)
-                | Reply::Nil) => violations.push(format!("{who}: KEYS answered {other:?}")),
-            },
+            }
             Check::RandomKey => match parse_reply(raw) {
                 Reply::Nil => {}
                 Reply::Bulk(key) if self.scope.owns(&key) => {}
@@ -1306,7 +1325,7 @@ impl SimClient {
                 | Reply::Int(_)
                 | Reply::Bulk(_)
                 | Reply::Array(_)) => {
-                    violations.push(format!("{who}: RANDOMKEY answered {other:?}"))
+                    violations.push(Clause::here(), format!("{who}: RANDOMKEY answered {other:?}"))
                 }
             },
             Check::Dbsize => match parse_reply(raw) {
@@ -1316,7 +1335,9 @@ impl SimClient {
                 | Reply::Int(_)
                 | Reply::Bulk(_)
                 | Reply::Nil
-                | Reply::Array(_)) => violations.push(format!("{who}: DBSIZE answered {other:?}")),
+                | Reply::Array(_)) => {
+                    violations.push(Clause::here(), format!("{who}: DBSIZE answered {other:?}"))
+                }
             },
         }
     }
@@ -1486,11 +1507,14 @@ impl SimSubscriber {
         }
         .unwrap_or(u64::MAX);
         if !self.watches(chan) {
-            violations.push(format!(
-                "subscriber {} got a message for unwatched channel {:?}",
-                self.index,
-                String::from_utf8_lossy(channel)
-            ));
+            violations.push(
+                Clause::here(),
+                format!(
+                    "subscriber {} got a message for unwatched channel {:?}",
+                    self.index,
+                    String::from_utf8_lossy(channel)
+                ),
+            );
             return;
         }
         let parts: Vec<&[u8]> = payload.split(|&b| b == b':').collect();
@@ -1502,20 +1526,26 @@ impl SimSubscriber {
             })
             .flatten();
         let Some((publisher, seq)) = parsed else {
-            violations.push(format!(
-                "subscriber {} got a malformed payload {:?}",
-                self.index,
-                String::from_utf8_lossy(payload)
-            ));
+            violations.push(
+                Clause::here(),
+                format!(
+                    "subscriber {} got a malformed payload {:?}",
+                    self.index,
+                    String::from_utf8_lossy(payload)
+                ),
+            );
             return;
         };
         let last = self.last_seq.entry((chan, publisher)).or_insert(0);
         if seq != *last + 1 {
-            violations.push(format!(
-                "subscriber {} chan {chan} publisher {publisher}: seq {seq} after {} \
+            violations.push(
+                Clause::here(),
+                format!(
+                    "subscriber {} chan {chan} publisher {publisher}: seq {seq} after {} \
                  (loss, dup, or reorder)",
-                self.index, *last
-            ));
+                    self.index, *last
+                ),
+            );
         }
         *last = seq.max(*last);
     }
@@ -1755,7 +1785,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     let cross = match pub_cross::CrossPlan::new(scenario) {
         Some(Ok(plan)) => Some(plan),
         Some(Err(refusal)) => {
-            violations.push(refusal);
+            violations.push(Clause::here(), refusal);
             None
         }
         None => None,
@@ -1832,8 +1862,10 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
                         report.delivered += 1;
                         sub.deliver(&channel, &payload, &mut violations);
                     }
-                    (frame, state) => violations
-                        .push(format!("subscriber {} got {frame:?} in state {state:?}", sub.index)),
+                    (frame, state) => violations.push(
+                        Clause::here(),
+                        format!("subscriber {} got {frame:?} in state {state:?}", sub.index),
+                    ),
                 }
             }
         }
@@ -1854,11 +1886,14 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             // are Redis's refusal frame and nothing else ever follows.
             if client.replied == 0 && client.rx.starts_with(REFUSAL_FRAME) {
                 if client.rx.len() != REFUSAL_FRAME.len() {
-                    violations.push(format!(
-                        "client {}: bytes beside the refusal frame: {:?}",
-                        client.id,
-                        String::from_utf8_lossy(&client.rx)
-                    ));
+                    violations.push(
+                        Clause::here(),
+                        format!(
+                            "client {}: bytes beside the refusal frame: {:?}",
+                            client.id,
+                            String::from_utf8_lossy(&client.rx)
+                        ),
+                    );
                 }
                 client.refused = true;
                 client.closed = true;
@@ -1994,10 +2029,13 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             let share = (scenario.maxclients as usize / usize::from(scenario.cells)).max(1);
             for (i, (_, plane)) in cells.iter().enumerate() {
                 if plane.connections() > share {
-                    violations.push(format!(
-                        "cell {i}: {} live connections over its maxclients share {share}",
-                        plane.connections()
-                    ));
+                    violations.push(
+                        Clause::here(),
+                        format!(
+                            "cell {i}: {} live connections over its maxclients share {share}",
+                            plane.connections()
+                        ),
+                    );
                 }
             }
         }
@@ -2072,10 +2110,13 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
         let streak = plane.fabric_stats().drain_skip_streak_max;
         report.fabric_skip_streak_max = report.fabric_skip_streak_max.max(streak);
         if streak > streak_bound {
-            violations.push(format!(
-                "cell {i}: a peer went unvisited for {streak} consecutive budget-exhausted \
+            violations.push(
+                Clause::here(),
+                format!(
+                    "cell {i}: a peer went unvisited for {streak} consecutive budget-exhausted \
                  drains (bound {streak_bound}) — FABRIC-IN starved it"
-            ));
+                ),
+            );
         }
     }
 
@@ -2085,7 +2126,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     for (i, node) in nodes.iter().enumerate() {
         let legs = node.fabric_reserve_refused_cell.get();
         if legs != 0 {
-            violations.push(format!("RESERVE REFUSED: cell {i}, {legs} legs"));
+            violations.push(Clause::here(), format!("RESERVE REFUSED: cell {i}, {legs} legs"));
         }
     }
 
@@ -2095,7 +2136,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     for (i, node) in nodes.iter().enumerate() {
         let refused = node.fabric_parked_refused.get();
         if refused != 0 {
-            violations.push(format!("PARKED REFUSED: cell {i}, {refused} ops"));
+            violations.push(Clause::here(), format!("PARKED REFUSED: cell {i}, {refused} ops"));
         }
     }
     // The waker's wiring check (ADR-0003 A1.4): every cell's `waker_foreign_ops`, the gauge
@@ -2106,7 +2147,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     for (i, node) in nodes.iter().enumerate() {
         let ops = node.waker_foreign_ops.get();
         if ops != 0 {
-            violations.push(format!(
+            violations.push(Clause::here(), format!(
                 "cell {i}: waker-foreign-ops {ops} on one thread, where every waker operation is \
                  the owner lane's"
             ));
@@ -2127,15 +2168,20 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
         for (i, node) in nodes.iter().enumerate() {
             let counted = node.rejected_connections.get();
             if counted != refused_on[i] {
-                violations.push(format!(
-                    "cell {i}: rejected_connections {counted} vs {} clients refused there",
-                    refused_on[i]
-                ));
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "cell {i}: rejected_connections {counted} vs {} clients refused there",
+                        refused_on[i]
+                    ),
+                );
             }
         }
         if report.refused_clients == 0 {
-            violations
-                .push("admission: no client was refused — the bound was never reached".into());
+            violations.push(
+                Clause::here(),
+                "admission: no client was refused — the bound was never reached".into(),
+            );
         }
         // The hot raise past the boot capacity changed no key on any cell
         // (ADR-0123 A1): the raise's cell read it over the wire, the rest
@@ -2145,19 +2191,25 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             let config = node.config.borrow();
             let (maxclients, maxmemory) = (config.get("maxclients"), config.get("maxmemory"));
             if maxclients != Some(boot.as_str()) || maxmemory != Some("0") {
-                violations.push(format!(
-                    "hot-raise: cell {i} reads maxclients {maxclients:?} and maxmemory \
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "hot-raise: cell {i} reads maxclients {maxclients:?} and maxmemory \
                      {maxmemory:?} after a raise past its boot capacity {boot}"
-                ));
+                    ),
+                );
             }
         }
     }
     if scenario.idle_clients != 0 && !report.stalled {
         if report.idle_closed == 0 {
-            violations.push("idle phase: no plain idle client was reaped".into());
+            violations.push(Clause::here(), "idle phase: no plain idle client was reaped".into());
         }
         if report.idle_survived == 0 {
-            violations.push("idle phase: no idle subscriber outlived the deadline".into());
+            violations.push(
+                Clause::here(),
+                "idle phase: no idle subscriber outlived the deadline".into(),
+            );
         }
     }
 
@@ -2171,11 +2223,14 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             }
             let got = sub.last_seq.get(&(chan, publisher)).copied().unwrap_or(0);
             if got != count {
-                violations.push(format!(
-                    "subscriber {} chan {chan} publisher {publisher}: saw seq {got}, \
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "subscriber {} chan {chan} publisher {publisher}: saw seq {got}, \
                      published {count}",
-                    sub.index
-                ));
+                        sub.index
+                    ),
+                );
             }
         }
     }
@@ -2184,6 +2239,7 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
     report.accept_resumes = nets.iter().map(|net| net.borrow().accept_resumes()).sum();
     if scenario.plant == Plant::AcceptError && report.plant_fired && report.accept_resumes == 0 {
         report.oracle_violations.push(
+            Clause::here(),
             "accept-error plant: accept-never-resumed — the parked accept arm was never \
              resumed (the plane re-arms it from its accept-retry timer)"
                 .to_string(),
@@ -2206,16 +2262,22 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             audit::expired_retained(i, live, plane, final_now, &mut violations);
             let (channels, patterns, bytes) = plane.pubsub_gauges();
             if channels != 0 || patterns != 0 || bytes != 0 {
-                violations.push(format!(
-                    "cell {i}: pub/sub registries not empty at quiescence \
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "cell {i}: pub/sub registries not empty at quiescence \
                      ({channels} channels, {patterns} patterns, {bytes} bytes)"
-                ));
+                    ),
+                );
             }
             if plane.connections() != 0 {
-                violations.push(format!(
-                    "cell {i}: {} server-side connections leaked at quiescence",
-                    plane.connections()
-                ));
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "cell {i}: {} server-side connections leaked at quiescence",
+                        plane.connections()
+                    ),
+                );
             }
             // O1's leak clause (ADR-0177 D2): no `conn` header stays Retired.
             let owners = plane.conn_owners(cells[i].0.executor());
@@ -2227,9 +2289,12 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             audit::drain_model_expiry(&mut oracle.model, final_now);
             let model_live = oracle.model.report().live_records;
             if node_live != model_live {
-                violations.push(format!(
-                    "live-record reconciliation failed: node {node_live} vs model {model_live}"
-                ));
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "live-record reconciliation failed: node {node_live} vs model {model_live}"
+                    ),
+                );
             }
             // Content oracle (review of 2026-08-30, §5.5 Group 0 and
             // F-L19-06): the scalar comparison above is blind to *count
@@ -2246,13 +2311,16 @@ pub fn run_scenario(scenario: &Scenario) -> SimReport {
             let node = fold_node_entries(&cells, final_now, &mut violations);
             let model = fold_model_entries(&mut oracle.model, final_now);
             if let Some(violation) = reconcile_entries(&node, &model, "quiescence") {
-                violations.push(violation);
+                violations.push(Clause::here(), violation);
             } else if let Some((scope, key)) = canary {
-                violations.push(format!(
-                    "canary {:?} on {scope:?} {:?} went unnoticed by the content oracle",
-                    scenario.canary,
-                    String::from_utf8_lossy(&key)
-                ));
+                violations.push(
+                    Clause::here(),
+                    format!(
+                        "canary {:?} on {scope:?} {:?} went unnoticed by the content oracle",
+                        scenario.canary,
+                        String::from_utf8_lossy(&key)
+                    ),
+                );
             }
         }
     }

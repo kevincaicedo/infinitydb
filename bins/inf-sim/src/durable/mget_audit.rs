@@ -18,6 +18,7 @@
 //! what the audits reached; a run in which no writer was answered on its
 //! window's last audit is `Unreached`, which no seed is red for alone.
 
+use crate::driver::Clause;
 use inf_foundation::CellId;
 use inf_store::{SlotRouter, StoreConfig};
 
@@ -371,11 +372,14 @@ pub(crate) fn audit_report(
         ];
         for (name, count) in counters {
             if count == 0 {
-                report.violations.push(format!(
-                    "VACUOUS seed {:#x}: {name} — a writer was answered on every audit shape \
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "VACUOUS seed {:#x}: {name} — a writer was answered on every audit shape \
                      and this counter stayed 0",
-                    scenario.seed
-                ));
+                        scenario.seed
+                    ),
+                );
             }
         }
     }

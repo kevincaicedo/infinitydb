@@ -35,7 +35,7 @@
 //! Its engagement is the stride above one page and a seal step past its
 //! slice, each read on the table, else `VACUOUS`.
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use core::cell::{Cell, RefCell};
 use core::future::Future;
 use core::pin::Pin;
@@ -360,10 +360,13 @@ async fn write_until_done(world: &Rc<RefCell<World>>, key: &[u8], value: &[u8], 
                 if world.now.get() == started_ns {
                     same_instant_retries += 1;
                     if same_instant_retries > SPIN_GUARD {
-                        world.violations.push(format!(
-                            "stall wake/retry spin for {} (gate key outran the release slice)",
-                            String::from_utf8_lossy(key)
-                        ));
+                        world.violations.push(
+                            Clause::here(),
+                            format!(
+                                "stall wake/retry spin for {} (gate key outran the release slice)",
+                                String::from_utf8_lossy(key)
+                            ),
+                        );
                         return;
                     }
                 } else {
@@ -604,9 +607,12 @@ fn run_round(
         report.peak_committed_bytes = report.peak_committed_bytes.max(committed);
         let budget = world.shape.budget;
         if committed > budget + PAGE {
-            report.violations.push(format!(
-                "round {round}: committed {committed} exceeds budget {budget} + slice {PAGE}"
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "round {round}: committed {committed} exceeds budget {budget} + slice {PAGE}"
+                ),
+            );
         }
     }
     let (now, wakers) = {
@@ -667,29 +673,34 @@ fn audit(world: &Rc<RefCell<World>>, fleet: &TierFleet, report: &mut PressureRep
     let world = &mut *world.borrow_mut();
     report.violations.append(&mut world.violations);
     if world.stalls == 0 {
-        report.violations.push("throttled phase produced no stalls".into());
+        report.violations.push(Clause::here(), "throttled phase produced no stalls".into());
     }
     if world.timeouts == 0 {
-        report.violations.push("wedged phase produced no typed timeouts".into());
+        report.violations.push(Clause::here(), "wedged phase produced no typed timeouts".into());
     }
     if world.throttled_progress == 0 {
         report.violations.push(
+            Clause::here(),
             "VACUOUS pressure-progress-unengaged: no stalled write in the throttled phase was \
              woken by the gate"
                 .into(),
         );
     }
     if world.oom_verdicts > 0 {
-        report
-            .violations
-            .push(format!("{} out-of-memory verdicts (must be 0)", world.oom_verdicts));
+        report.violations.push(
+            Clause::here(),
+            format!("{} out-of-memory verdicts (must be 0)", world.oom_verdicts),
+        );
     }
     let counters = world.ks.tiering_counters();
     if counters.tail_alloc_stalls != world.stalls {
-        report.violations.push(format!(
-            "stall tripwire {} disagrees with writer stalls {}",
-            counters.tail_alloc_stalls, world.stalls
-        ));
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "stall tripwire {} disagrees with writer stalls {}",
+                counters.tail_alloc_stalls, world.stalls
+            ),
+        );
     }
     match world.leg {
         PressureLeg::Budget => {}
@@ -704,11 +715,15 @@ fn audit(world: &Rc<RefCell<World>>, fleet: &TierFleet, report: &mut PressureRep
             Some(value) if value == want => {
                 report.trace_hash = hash64(&value, report.trace_hash);
             }
-            Some(_) => report
-                .violations
-                .push(format!("value mismatch for {}", String::from_utf8_lossy(&key))),
+            Some(_) => report.violations.push(
+                Clause::here(),
+                format!("value mismatch for {}", String::from_utf8_lossy(&key)),
+            ),
             None => {
-                report.violations.push(format!("record lost: {}", String::from_utf8_lossy(&key)));
+                report.violations.push(
+                    Clause::here(),
+                    format!("record lost: {}", String::from_utf8_lossy(&key)),
+                );
             }
         }
     }
@@ -742,17 +757,20 @@ fn stride_engagement(
     let stride = world.table().seal_mark_stride_bytes();
     report.seal_mark_stride_bytes = stride;
     if stride <= PAGE {
-        report.violations.push(format!(
+        report.violations.push(Clause::here(), format!(
             "VACUOUS pressure-stride-unengaged: the seal marks' stride is {stride} B, one commit \
              page of {PAGE} B, on a ring of {} pages",
             world.table().space().ring_bytes() / PAGE
         ));
     }
     if sealed_bytes <= slices.saturating_mul(PAGE) {
-        report.violations.push(format!(
-            "VACUOUS pressure-overrun-unengaged: {slices} seal steps sealed {sealed_bytes} B, \
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "VACUOUS pressure-overrun-unengaged: {slices} seal steps sealed {sealed_bytes} B, \
              none past its {PAGE} B slice on the mean"
-        ));
+            ),
+        );
     }
 }
 
@@ -800,7 +818,9 @@ pub fn run_pressure_scenario(scenario: &PressureScenario) -> PressureReport {
     loop {
         round += 1;
         if round > MAX_ROUNDS {
-            report.violations.push("storm did not drain (liveness violation)".into());
+            report
+                .violations
+                .push(Clause::here(), "storm did not drain (liveness violation)".into());
             break;
         }
         run_round(&world, &mut fleet, &mut ex, &mut report, round);

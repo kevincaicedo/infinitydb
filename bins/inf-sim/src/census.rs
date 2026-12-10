@@ -58,7 +58,7 @@
 //! evidence is each site's model test and the DST rows' disk-side oracles.
 //! Each violation's token is whitespace-free, so a canary row can expect it.
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use inf_foundation::bounded::{CapCensus, CapRow, CensusPhase};
 
 /// The reclaim marks' census row, which every cell with a tiered namespace
@@ -128,30 +128,39 @@ impl CensusVerdict {
     /// planes hold (`facts`).
     pub(crate) fn judge(&mut self, cell: usize, census: &CapCensus, facts: CellFacts) {
         if census.phase() == CensusPhase::Assembling {
-            self.violations.push(format!(
-                "CAP CENSUS VIOLATION cell {cell}: census-never-marked — the census its \
+            self.violations.push(
+                Clause::here(),
+                format!(
+                    "CAP CENSUS VIOLATION cell {cell}: census-never-marked — the census its \
                  containers registered with is still assembling after the cell's last iteration"
-            ));
+                ),
+            );
         }
         let assembly = census.cap_assembly_violations();
         if assembly > 0 {
-            self.violations.push(format!(
-                "CAP CENSUS VIOLATION cell {cell}: cap-assembly-violated — {assembly} \
+            self.violations.push(
+                Clause::here(),
+                format!(
+                    "CAP CENSUS VIOLATION cell {cell}: cap-assembly-violated — {assembly} \
                  assembly violation(s) counted"
-            ));
+                ),
+            );
         }
         for row in census.rows() {
             self.judge_row(cell, &row);
         }
         if facts.server_plane && census.row(TIMER_OWNERS_ROW).is_none() {
-            self.violations.push(format!(
-                "CAP CENSUS VIOLATION cell {cell}: cap-row-missing — a server plane and no \
+            self.violations.push(
+                Clause::here(),
+                format!(
+                    "CAP CENSUS VIOLATION cell {cell}: cap-row-missing — a server plane and no \
                  `{TIMER_OWNERS_ROW}` row"
-            ));
+                ),
+            );
         }
         for row in PARKED_ROWS {
             if facts.server_plane && facts.peers > 0 && census.row(row).is_none() {
-                self.violations.push(format!(
+                self.violations.push(Clause::here(), format!(
                     "CAP CENSUS VIOLATION cell {cell}: cap-row-missing — a server plane with {} \
                      peer(s) and no `{row}` row",
                     facts.peers
@@ -161,7 +170,7 @@ impl CensusVerdict {
         let tiered_tables = facts.tiered_tables;
         for row in [EPOCH_MARKS_ROW, SEAL_MARKS_ROW, HOLE_MARKS_ROW] {
             if tiered_tables > 0 && census.row(row).is_none() {
-                self.violations.push(format!(
+                self.violations.push(Clause::here(), format!(
                     "CAP CENSUS VIOLATION cell {cell}: cap-row-missing — {tiered_tables} tiered \
                      namespace(s) and no `{row}` row"
                 ));
@@ -173,13 +182,16 @@ impl CensusVerdict {
         gates_derived(cell, &facts, &mut self.violations);
         let Some(refused) = facts.turn_refused else { return };
         if census.row(EXTENT_WINDOW_ROW).is_none() {
-            self.violations.push(format!(
-                "CAP CENSUS VIOLATION cell {cell}: cap-row-missing — a durable plane and no \
+            self.violations.push(
+                Clause::here(),
+                format!(
+                    "CAP CENSUS VIOLATION cell {cell}: cap-row-missing — a durable plane and no \
                  `{EXTENT_WINDOW_ROW}` row"
-            ));
+                ),
+            );
         }
         if refused > 0 {
-            self.violations.push(format!(
+            self.violations.push(Clause::here(), format!(
                 "EXTENT WINDOW VIOLATION cell {cell}: turn-refused — {refused} turn(s) found the \
                  extent-seal window full: a unit handed out twice"
             ));
@@ -206,32 +218,37 @@ impl CensusVerdict {
 }
 
 /// The marks' derived rule on one row: a crossing is red, under `token`,
-/// recorded under its caller's check, so each row's token prints.
-#[track_caller]
+/// its clause, so each row's token prints.
 fn marks_crossed(
     cell: usize,
     census: &CapCensus,
     row: &str,
-    token: &str,
+    token: &'static str,
     violations: &mut Violations,
 ) {
     let Some(row) = census.row(row) else { return };
     if row.crossings > 0 {
-        violations.push(format!(
-            "CAP CENSUS VIOLATION cell {cell}: {token} — row `{}` crossed {} time(s), derived \
+        violations.push(
+            Clause::named(token),
+            format!(
+                "CAP CENSUS VIOLATION cell {cell}: {token} — row `{}` crossed {} time(s), derived \
              never to occur",
-            row.name, row.crossings
-        ));
+                row.name, row.crossings
+            ),
+        );
     }
 }
 
 /// The MAINTAIN room's rule: a namespace paced for want of room is red.
 fn maint_paced(cell: usize, paced: u64, violations: &mut Violations) {
     if paced > 0 {
-        violations.push(format!(
-            "MAINT ROOM VIOLATION cell {cell}: maint-paced — {paced} namespace(s) left for a \
+        violations.push(
+            Clause::here(),
+            format!(
+                "MAINT ROOM VIOLATION cell {cell}: maint-paced — {paced} namespace(s) left for a \
              later MAINTAIN pass at a task class no simulated run fills"
-        ));
+            ),
+        );
     }
 }
 
@@ -240,52 +257,67 @@ fn gates_derived(cell: usize, facts: &CellFacts, violations: &mut Violations) {
     // Derived never: the fabric gate's holders cover every task's units and
     // the orphans its peers' credits allow (ADR-0177 D4).
     if facts.gate_full > 0 {
-        violations.push(format!(
-            "FABRIC GATE VIOLATION cell {cell}: gate-full — {} reserve(s) found every holder \
+        violations.push(
+            Clause::here(),
+            format!(
+                "FABRIC GATE VIOLATION cell {cell}: gate-full — {} reserve(s) found every holder \
              taken",
-            facts.gate_full
-        ));
+                facts.gate_full
+            ),
+        );
     }
     // Derived never: an Orphaned holder waits for its request's one
     // completion, so no completion finds a later occupant (ADR-0177 D4).
     if facts.gate_stale > 0 {
-        violations.push(format!(
-            "FABRIC GATE VIOLATION cell {cell}: gate-stale — {} completion(s) for no holder \
+        violations.push(
+            Clause::here(),
+            format!(
+                "FABRIC GATE VIOLATION cell {cell}: gate-stale — {} completion(s) for no holder \
              that awaits one",
-            facts.gate_stale
-        ));
+                facts.gate_stale
+            ),
+        );
     }
     // Derived never while the cap is its product, `overflow_cap × (2 + P)`
     // unclamped: every queued read holds one holder and every other is a
     // member's of one of the pool's `P` reads (ADR-0177 D4). A clamped cap
     // can refuse, and that red is the clamp's, not a lost holder.
     if facts.cold_gate_full > 0 {
-        violations.push(format!(
-            "COLD GATE VIOLATION cell {cell}: cold-gate-full — {} read(s) refused for no free \
+        violations.push(
+            Clause::here(),
+            format!(
+                "COLD GATE VIOLATION cell {cell}: cold-gate-full — {} read(s) refused for no free \
              route or holder",
-            facts.cold_gate_full
-        ));
+                facts.cold_gate_full
+            ),
+        );
     }
     // Derived never: the pool holds a node for every task slot, a task holds
     // at most one parked wait, and every list holds its waits' keys from its
     // build (ADR-0177 D5).
     if facts.wait_nodes_full > 0 {
-        violations.push(format!(
-            "WAIT POOL VIOLATION cell {cell}: wait-nodes-full — {} first poll(s) found no node \
+        violations.push(
+            Clause::here(),
+            format!(
+                "WAIT POOL VIOLATION cell {cell}: wait-nodes-full — {} first poll(s) found no node \
              or no key",
-            facts.wait_nodes_full
-        ));
+                facts.wait_nodes_full
+            ),
+        );
     }
 }
 
 /// The cap bound on one row: its high water above its cap is red.
 fn over_cap(cell: usize, row: &CapRow, violations: &mut Violations) {
     if row.high_water > row.entries_max {
-        violations.push(format!(
-            "CAP CENSUS VIOLATION cell {cell}: cap-high-water-over — row `{}` held {} entries, \
+        violations.push(
+            Clause::here(),
+            format!(
+                "CAP CENSUS VIOLATION cell {cell}: cap-high-water-over — row `{}` held {} entries, \
              above its cap of {}",
-            row.name, row.high_water, row.entries_max
-        ));
+                row.name, row.high_water, row.entries_max
+            ),
+        );
     }
 }
 
@@ -296,11 +328,14 @@ fn over_cap(cell: usize, row: &CapRow, violations: &mut Violations) {
 /// `high_water <= entries_max` is the cap bound's, so no row reports twice.
 fn crossed_short(cell: usize, row: &CapRow, violations: &mut Violations) {
     if row.capacity_now > row.high_water {
-        violations.push(format!(
-            "CAP CENSUS VIOLATION cell {cell}: cap-crossed-short — row `{}` crossed {} time(s) \
+        violations.push(
+            Clause::here(),
+            format!(
+                "CAP CENSUS VIOLATION cell {cell}: cap-crossed-short — row `{}` crossed {} time(s) \
              at a high water of {}, below its capacity of {} now (cap {})",
-            row.name, row.crossings, row.high_water, row.capacity_now, row.entries_max
-        ));
+                row.name, row.crossings, row.high_water, row.capacity_now, row.entries_max
+            ),
+        );
     }
 }
 

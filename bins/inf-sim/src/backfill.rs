@@ -19,7 +19,7 @@
 //! cell × index the same way. `--verify-determinism` runs the scenario
 //! twice and requires `trace_hash` identity (L7).
 
-use crate::driver::Violations;
+use crate::driver::{Clause, Violations};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -249,12 +249,15 @@ pub(crate) fn walk_tree(
     cell: usize,
     ns: NsId,
     id: IndexId,
-    context: &str,
+    context: &'static str,
     violations: &mut Violations,
 ) -> u64 {
     let Some(tree) = ks.idx_tree(ns, id) else { return 0 };
     if let Err(fault) = tree.validate() {
-        violations.push(format!("{context}: cell {cell} index {} unsound: {fault:?}", id.0));
+        violations.push(
+            Clause::named(context),
+            format!("{context}: cell {cell} index {} unsound: {fault:?}", id.0),
+        );
     }
     1
 }
@@ -267,7 +270,7 @@ fn verify_cell_index(
     ns: NsId,
     spec: (u32, &str, IndexKeyType),
     now: Nanos,
-    context: &str,
+    context: &'static str,
     report: &mut BackfillReport,
 ) {
     let (id, path, key_type) = spec;
@@ -279,16 +282,22 @@ fn verify_cell_index(
     report.ready_checks += 1;
     report.tree_walks += walk_tree(&ks, cell, ns, id, context, &mut report.violations);
     if tree != truth {
-        report.violations.push(format!(
-            "{context}: cell {cell} index {} tree ≠ scan-derived truth \
+        report.violations.push(
+            Clause::named(context),
+            format!(
+                "{context}: cell {cell} index {} tree ≠ scan-derived truth \
              ({} tree entries vs {} derived)",
-            id.0,
-            tree.len(),
-            truth.len()
-        ));
+                id.0,
+                tree.len(),
+                truth.len()
+            ),
+        );
     }
     if ks.idx_degraded(ns, id) == Some(true) {
-        report.violations.push(format!("{context}: cell {cell} index {} degraded", id.0));
+        report.violations.push(
+            Clause::named(context),
+            format!("{context}: cell {cell} index {} degraded", id.0),
+        );
     }
 }
 
@@ -339,7 +348,7 @@ fn check_serving_contract(
     cells: u16,
     ns: NsId,
     now: Nanos,
-    context: &str,
+    context: &'static str,
     report: &mut BackfillReport,
 ) {
     let mut verify: Vec<(usize, (u32, &'static str, IndexKeyType))> = Vec::new();
@@ -348,15 +357,16 @@ fn check_serving_contract(
         for &(id, path, key_type) in INDEXES {
             let idx = IndexId(id);
             match ks.idx_registry().get_by_id(idx) {
-                None => {
-                    report.violations.push(format!("{context}: cell {cell} lost declaration {id}"))
-                }
+                None => report.violations.push(
+                    Clause::named(context),
+                    format!("{context}: cell {cell} lost declaration {id}"),
+                ),
                 Some(spec) => {
                     if matches!(spec.state, IndexState::Declared | IndexState::Dropping) {
-                        report.violations.push(format!(
-                            "{context}: cell {cell} index {id} seeded {:?}",
-                            spec.state
-                        ));
+                        report.violations.push(
+                            Clause::named(context),
+                            format!("{context}: cell {cell} index {id} seeded {:?}", spec.state),
+                        );
                     }
                     if ks.idx_registry().validate_binding(ns, idx, spec.generation).is_ok() {
                         verify.push((cell, (id, path, key_type)));
@@ -397,13 +407,17 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
                     break;
                 }
                 if let Err(err) = $node.step(&mut rng, &clock, &disk, scenario.step_ns_max) {
-                    report.violations.push(format!("{}: step failed: {err}", $what));
+                    report
+                        .violations
+                        .push(Clause::here(), format!("{}: step failed: {err}", $what));
                     break;
                 }
                 report.scheduler_steps += 1;
             }
             if !done {
-                report.violations.push(format!("{}: stalled before the predicate", $what));
+                report
+                    .violations
+                    .push(Clause::here(), format!("{}: stalled before the predicate", $what));
             }
             done
         }};
@@ -415,7 +429,9 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
             match boot(&base, dir.clone(), &disk, &clock, &observer) {
                 Ok(node) => node,
                 Err(err) => {
-                    report.violations.push(format!("{}: boot failed: {err}", $what));
+                    report
+                        .violations
+                        .push(Clause::here(), format!("{}: boot failed: {err}", $what));
                     report.trace_hash = inf_foundation::hash64(&trace, 0x4501_BACF);
                     return report;
                 }
@@ -434,16 +450,16 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
                     rng: &mut SplitMix64,
                     report: &mut BackfillReport,
                     argv: &[&[u8]],
-                    what: &str|
+                    what: &'static str|
      -> bool {
         match client.call(node, rng, &clock, &disk, scenario.step_ns_max, argv) {
             Ok(Some(reply)) if reply.first() != Some(&b'-') => true,
             Ok(reply) => {
-                report.violations.push(format!("{what}: answered {reply:?}"));
+                report.violations.push(Clause::named(what), format!("{what}: answered {reply:?}"));
                 false
             }
             Err(err) => {
-                report.violations.push(format!("{what}: {err}"));
+                report.violations.push(Clause::named(what), format!("{what}: {err}"));
                 false
             }
         }
@@ -473,7 +489,7 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
     }
     let Some(ns) = node.plane(0).keyspace().ns_iter().find(|s| s.name == b"bf").map(|s| s.id)
     else {
-        report.violations.push("setup: namespace bf missing after DDL".into());
+        report.violations.push(Clause::here(), "setup: namespace bf missing after DDL".into());
         report.trace_hash = inf_foundation::hash64(&trace, 0x4501_BACF);
         return report;
     };
@@ -507,11 +523,11 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
     if let Err(error) =
         crate::harness::declare_indexes(&disk, std::path::Path::new("node"), declared)
     {
-        report.violations.push(format!("setup: the declarations' META: {error}"));
+        report.violations.push(Clause::here(), format!("setup: the declarations' META: {error}"));
     }
     for _ in 0..64 {
         if node.step(&mut rng, &clock, &disk, scenario.step_ns_max).is_err() {
-            report.violations.push("setup: persist drain failed".into());
+            report.violations.push(Clause::here(), "setup: persist drain failed".into());
         }
         report.scheduler_steps += 1;
     }
@@ -636,10 +652,10 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
                     let id = IndexId(id);
                     let generation = ks.idx_registry().get_by_id(id).map_or(0, |s| s.generation);
                     if ks.idx_registry().validate_binding(ns, id, generation).is_err() {
-                        report.violations.push(format!(
-                            "final: cell {cell} index {} refuses a ready binding",
-                            id.0
-                        ));
+                        report.violations.push(
+                            Clause::here(),
+                            format!("final: cell {cell} index {} refuses a ready binding", id.0),
+                        );
                     }
                 }
             }
@@ -665,6 +681,7 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
     }
     if report.refused_bindings == 0 {
         report.violations.push(
+            Clause::here(),
             "no rebuild-window binding refusal was ever observed — the regression \
              path went unexercised"
                 .into(),
@@ -672,7 +689,9 @@ fn run_observed(scenario: &BackfillScenario, observer: TraceObserver) -> Backfil
     }
 
     if report.tree_walks == 0 {
-        report.violations.push("VACUOUS: no index tree's structure was walked".into());
+        report
+            .violations
+            .push(Clause::here(), "VACUOUS: no index tree's structure was walked".into());
     }
 
     trace.extend_from_slice(&report.boots.to_le_bytes());
@@ -706,7 +725,9 @@ fn trim_leg(
         let reply = clients[from].call(node, rng, clock, disk, scenario.step_ns_max, argv);
         let ok = matches!(&reply, Ok(Some(reply)) if reply.first() != Some(&b'-'));
         if !ok {
-            report.violations.push(format!("trim leg: {:?} answered {reply:?}", argv[0]));
+            report
+                .violations
+                .push(Clause::here(), format!("trim leg: {:?} answered {reply:?}", argv[0]));
         }
         ok
     };
@@ -730,7 +751,7 @@ fn trim_leg(
     }
     for _ in 0..256 {
         if node.step(rng, clock, disk, scenario.step_ns_max).is_err() {
-            report.violations.push("trim leg: a step failed".into());
+            report.violations.push(Clause::here(), "trim leg: a step failed".into());
         }
         report.scheduler_steps += 1;
     }
@@ -740,17 +761,20 @@ fn trim_leg(
         let freed = after.trim_allocations - before.trim_allocations;
         // A leaf, an internal and a heap chunk stay.
         if freed == 0 || chunks < 6 || entries == 0 {
-            report.violations.push(format!(
+            report.violations.push(Clause::here(), format!(
                 "trim leg VACUOUS: cell {cell} freed {freed} of {chunks} chunks, {entries} entries \
                  of {keys} documents"
             ));
         }
         if left != 0 || kept > 3 || held >= bytes || after.tree_unsliced_drops != 0 {
-            report.violations.push(format!(
-                "trim leg: cell {cell} holds {left} entries, {kept} chunks, {held} of {bytes} \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "trim leg: cell {cell} holds {left} entries, {kept} chunks, {held} of {bytes} \
                  bytes after a flush, {} chunks dropped at once",
-                after.tree_unsliced_drops
-            ));
+                    after.tree_unsliced_drops
+                ),
+            );
         }
         let ks = node.plane(cell).keyspace();
         report.tree_walks +=
@@ -803,11 +827,14 @@ fn db0_against_truth(
         let truth = cell_truth(&ks, NsId(0), &program, IndexKeyType::Utf8, now);
         let tree = cell_tree(&ks, NsId(0), TRIM_INDEX);
         if tree != truth {
-            report.violations.push(format!(
-                "census leg: {context}: cell {cell} tree ≠ truth ({} missing, {} stale)",
-                truth.difference(&tree).count(),
-                tree.difference(&truth).count()
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "census leg: {context}: cell {cell} tree ≠ truth ({} missing, {} stale)",
+                    truth.difference(&tree).count(),
+                    tree.difference(&truth).count()
+                ),
+            );
         }
         report.tree_walks +=
             walk_tree(&ks, cell, NsId(0), TRIM_INDEX, "census leg", &mut report.violations);
@@ -848,13 +875,15 @@ fn census_leg(
             break;
         }
         if node.step(rng, clock, disk, scenario.step_ns_max).is_err() {
-            report.violations.push("census leg: a step failed".into());
+            report.violations.push(Clause::here(), "census leg: a step failed".into());
             return;
         }
         report.scheduler_steps += 1;
     }
     if !walked(node) {
-        report.violations.push("census leg: db 0's index never finished its walk".into());
+        report
+            .violations
+            .push(Clause::here(), "census leg: db 0's index never finished its walk".into());
         return;
     }
     let mut census = Census {
@@ -874,14 +903,17 @@ fn census_leg(
         let Some(staged) = answered else { return };
         let expected = if entry == Entry::ParseStage { 3 } else { 0 };
         if staged != expected {
-            report.violations.push(format!(
-                "census leg VACUOUS: {name} entry: the parse stage ran {staged} commands, \
+            report.violations.push(
+                Clause::here(),
+                format!(
+                    "census leg VACUOUS: {name} entry: the parse stage ran {staged} commands, \
                  not {expected}"
-            ));
+                ),
+            );
         }
         let after = db0_against_truth(node, scenario.cells, clock.now(), &context, report);
         if after != before + 2 {
-            report.violations.push(format!(
+            report.violations.push(Clause::here(), format!(
                 "census leg VACUOUS: {name} entry: cell 0's truth went from {before} to {after} \
                  entries, not two more"
             ));
@@ -898,9 +930,10 @@ fn no_bracket_lost(node: &Node, cells: u16, context: &str, report: &mut Backfill
     for cell in 0..usize::from(cells) {
         let lost = node.plane(cell).keyspace().idx_counters_total().bracket_lost;
         if lost != 0 {
-            report
-                .violations
-                .push(format!("census leg: {context}: cell {cell} lost {lost} index brackets"));
+            report.violations.push(
+                Clause::here(),
+                format!("census leg: {context}: cell {cell} lost {lost} index brackets"),
+            );
         }
     }
 }
@@ -908,14 +941,17 @@ fn no_bracket_lost(node: &Node, cells: u16, context: &str, report: &mut Backfill
 /// An index state's call its edge does not leave is a defect: debug builds
 /// assert, and a release build counts it. Every cell's count stays 0, read at
 /// each life's check and after the final legs.
-fn no_attach_defects(node: &Node, cells: u16, context: &str, report: &mut BackfillReport) {
+fn no_attach_defects(node: &Node, cells: u16, context: &'static str, report: &mut BackfillReport) {
     for cell in 0..usize::from(cells) {
         let defects = node.plane(cell).keyspace().idx_counters_total().attach_defects;
         if defects != 0 {
-            report.violations.push(format!(
-                "{context}: cell {cell} counted {defects} index state defects, \
+            report.violations.push(
+                Clause::named(context),
+                format!(
+                    "{context}: cell {cell} counted {defects} index state defects, \
                  attach-defects:{defects}"
-            ));
+                ),
+            );
         }
     }
 }
@@ -928,10 +964,13 @@ pub(crate) fn no_removal_degraded(node: &Node, cells: u16, context: &str, report
     for cell in 0..usize::from(cells) {
         let degraded = node.plane(cell).keyspace().idx_counters_total().meter_removal_degraded;
         if degraded != 0 {
-            report.push(format!(
-                "{context}: cell {cell} stopped {degraded} holder removals on their meter, \
+            report.push(
+                Clause::here(),
+                format!(
+                    "{context}: cell {cell} stopped {degraded} holder removals on their meter, \
                  removal-degraded:{degraded}"
-            ));
+                ),
+            );
         }
     }
 }
@@ -979,7 +1018,10 @@ impl Census<'_> {
         if !ok {
             let command = String::from_utf8_lossy(argv[0]);
             let reply = reply.map(|r| r.map(|r| String::from_utf8_lossy(&r).into_owned()));
-            report.violations.push(format!("census leg: {context}: {command} answered {reply:?}"));
+            report.violations.push(
+                Clause::here(),
+                format!("census leg: {context}: {command} answered {reply:?}"),
+            );
         }
         ok
     }
@@ -1046,7 +1088,9 @@ fn alias_leg(
         match client.call(node, rng, clock, disk, scenario.step_ns_max, argv) {
             Ok(Some(reply)) if reply.first() != Some(&b'-') => {}
             other => {
-                report.violations.push(format!("alias leg: {argv:?} answered {other:?}"));
+                report
+                    .violations
+                    .push(Clause::here(), format!("alias leg: {argv:?} answered {other:?}"));
                 return;
             }
         }
@@ -1060,10 +1104,13 @@ fn alias_leg(
         kept += node.plane(cell).keyspace().idx_counters_total().alias_kept;
     }
     if kept != INDEXES.len() as u64 {
-        report.violations.push(format!(
-            "alias leg VACUOUS: {kept} suppressed removals, expected one per index ({})",
-            INDEXES.len()
-        ));
+        report.violations.push(
+            Clause::here(),
+            format!(
+                "alias leg VACUOUS: {kept} suppressed removals, expected one per index ({})",
+                INDEXES.len()
+            ),
+        );
     }
 }
 

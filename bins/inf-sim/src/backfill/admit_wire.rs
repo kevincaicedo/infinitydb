@@ -14,6 +14,7 @@
 //!
 //! [`ServerPlane::idx_rebuild`]: inf_server::ServerPlane::idx_rebuild
 
+use crate::driver::Clause;
 use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::time::Clock;
 use inf_server::BracketPlant;
@@ -72,9 +73,10 @@ impl Wire<'_> {
             other => {
                 let command = String::from_utf8_lossy(argv[0]);
                 let which = PROTOCOLS[proto];
-                report.violations.push(format!(
-                    "admit wire leg: {command} over {which} got no reply: {other:?}"
-                ));
+                report.violations.push(
+                    Clause::here(),
+                    format!("admit wire leg: {command} over {which} got no reply: {other:?}"),
+                );
                 None
             }
         }
@@ -110,12 +112,18 @@ impl Wire<'_> {
             };
             judge(report, row, proto, &reply, want);
             if let Some(clause) = engaged(node, &counted) {
-                report.violations.push(format!("admit wire leg VACUOUS {row}: {which}: {clause}"));
+                report.violations.push(
+                    Clause::here(),
+                    format!("admit wire leg VACUOUS {row}: {which}: {clause}"),
+                );
             }
             if db0(node) != before {
-                report.violations.push(format!(
-                    "admit wire leg {row}: {which}: the refused write changed cell 0's db 0"
-                ));
+                report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "admit wire leg {row}: {which}: the refused write changed cell 0's db 0"
+                    ),
+                );
             }
         }
     }
@@ -134,9 +142,10 @@ fn judge(report: &mut BackfillReport, row: &str, proto: usize, reply: &[u8], wan
     if reply != want {
         let (got, want) = (String::from_utf8_lossy(reply), String::from_utf8_lossy(want));
         let which = PROTOCOLS[proto];
-        report
-            .violations
-            .push(format!("admit wire leg {row}: {which} answered {got:?}, not {want:?}"));
+        report.violations.push(
+            Clause::here(),
+            format!("admit wire leg {row}: {which} answered {got:?}, not {want:?}"),
+        );
     }
 }
 
@@ -223,7 +232,7 @@ fn info(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillReport) -> [O
     if defects != Some(0) {
         let defects = defects.map_or_else(|| "nothing".to_owned(), |count| count.to_string());
         let line = format!("admit wire leg: cell 0's INFO idx_attach_defects:{defects}");
-        report.violations.push(line);
+        report.violations.push(Clause::here(), line);
     }
     COUNTERS.map(read)
 }
@@ -246,7 +255,9 @@ pub(super) fn admit_wire_leg(
     let Some(hello) = wire.call(node, report, 1, &[b"HELLO", b"3"]) else { return };
     if hello.first() != Some(&b'%') {
         let hello = String::from_utf8_lossy(&hello);
-        report.violations.push(format!("admit wire leg: HELLO 3 answered {hello:?}"));
+        report
+            .violations
+            .push(Clause::here(), format!("admit wire leg: HELLO 3 answered {hello:?}"));
         return;
     }
     let before = info(&mut wire, node, report);
@@ -260,9 +271,10 @@ pub(super) fn admit_wire_leg(
         let delta = after[at].zip(before[at]).map(|(after, before)| after.wrapping_sub(before));
         if delta != Some(moved) {
             let name = COUNTERS[at];
-            report.violations.push(format!(
-                "admit wire leg: INFO {name} on cell 0 moved {delta:?}, not by {moved}"
-            ));
+            report.violations.push(
+                Clause::here(),
+                format!("admit wire leg: INFO {name} on cell 0 moved {delta:?}, not by {moved}"),
+            );
         }
     }
 }
@@ -313,10 +325,15 @@ fn lost_and_stuck(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillRep
     judge(report, "lost-bracket", 0, &reply, b"+OK\r\n");
     let lost = node.plane(0).keyspace().idx_counters_total().bracket_lost - lost_before;
     if let Some(clause) = plant_taken(node) {
-        report.violations.push(format!("admit wire leg VACUOUS lost-bracket: {clause}"));
+        report
+            .violations
+            .push(Clause::here(), format!("admit wire leg VACUOUS lost-bracket: {clause}"));
     }
     if lost != 1 {
-        report.violations.push(format!("admit wire leg VACUOUS lost-bracket: {lost} lost, not 1"));
+        report.violations.push(
+            Clause::here(),
+            format!("admit wire leg VACUOUS lost-bracket: {lost} lost, not 1"),
+        );
     }
     let request =
         |node: &Node| node.plane(0).keyspace().idx_rebuild_request(inf_store::NsId(0), TRIM_INDEX);
@@ -330,7 +347,7 @@ fn lost_and_stuck(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillRep
     if request(node) != Some(RebuildRequest::Stuck) || started > 1 {
         let what = format!("{:?} after {started} programs", request(node));
         let line = format!("admit wire leg VACUOUS: the stopped window's request reads {what}");
-        return report.violations.push(line);
+        return report.violations.push(Clause::here(), line);
     }
     let document = br#"{"t":["stopped"]}"#;
     wire.refused(node, report, ("stopped-window", LIMIT), document, |_| {}, stopped_engaged);
@@ -345,7 +362,9 @@ fn walking_rows(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillRepor
     // Both commands reach cell 0 whole at its next reap, so it runs them in
     // that iteration, before its MAINTAIN walks.
     if let Err(refused) = node.plane_mut(0).idx_rebuild(TRIM_INDEX) {
-        report.violations.push(format!("admit wire leg: cell 0's rebuild refused: {refused:?}"));
+        report
+            .violations
+            .push(Clause::here(), format!("admit wire leg: cell 0's rebuild refused: {refused:?}"));
         return false;
     }
     let delivery = node.nets[0].borrow_mut().deliver_whole();
@@ -371,13 +390,17 @@ fn walking_rows(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillRepor
     node.nets[0].borrow_mut().restore_delivery(delivery);
     for (proto, reply) in replies.iter().enumerate() {
         let Some(reply) = reply else {
-            report.violations.push("admit wire leg walking-window: a write stalled".into());
+            report
+                .violations
+                .push(Clause::here(), "admit wire leg walking-window: a write stalled".into());
             return false;
         };
         judge(report, "walking-window", proto, reply, BUSY);
     }
     if db0(node).keys != before {
-        report.violations.push("admit wire leg walking-window: a refused write wrote".into());
+        report
+            .violations
+            .push(Clause::here(), "admit wire leg walking-window: a refused write wrote".into());
     }
     reopened(wire, node, report)
 }
@@ -395,7 +418,9 @@ fn reopened(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillReport) -
         }
     }
     if open(node) {
-        report.violations.push("admit wire leg: cell 0's walk never closed its window".into());
+        report
+            .violations
+            .push(Clause::here(), "admit wire leg: cell 0's walk never closed its window".into());
         return false;
     }
     let key = wire.key("reopened", 0);
@@ -412,7 +437,7 @@ fn reopened(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillReport) -
 /// One scheduler step; `None` with a violation when it failed.
 fn step(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillReport) -> Option<()> {
     if let Err(err) = node.step(wire.rng, wire.clock, wire.disk, wire.step_ns_max) {
-        report.violations.push(format!("admit wire leg: a step failed: {err}"));
+        report.violations.push(Clause::here(), format!("admit wire leg: a step failed: {err}"));
         return None;
     }
     report.scheduler_steps += 1;
@@ -440,14 +465,20 @@ pub(super) fn first_backfill_leg(
     let mut wire = Wire { cells, router, clients, rng, clock, disk, step_ns_max };
     let used = wire.call(node, report, 0, &[b"INF.NS", b"USE", b"bf"]);
     if used.as_deref() != Some(b"+OK\r\n".as_slice()) {
-        report.violations.push(format!("first-backfill: INF.NS USE bf answered {used:?}"));
+        report
+            .violations
+            .push(Clause::here(), format!("first-backfill: INF.NS USE bf answered {used:?}"));
         return;
     }
     let key = (0..scenario.docs).map(super::key_of).find(|k| wire.router.is_local(k, CellId(0)));
-    let Some(key) = key else { return report.violations.push("first-backfill: no key".into()) };
+    let Some(key) = key else {
+        return report.violations.push(Clause::here(), "first-backfill: no key".into());
+    };
     let before = counters(node);
     if let Err(refused) = node.plane_mut(0).idx_rebuild(FIRST_BACKFILL) {
-        return report.violations.push(format!("first-backfill: rebuild refused: {refused:?}"));
+        return report
+            .violations
+            .push(Clause::here(), format!("first-backfill: rebuild refused: {refused:?}"));
     }
     let walking = |node: &Node| {
         let phase = node.plane(0).keyspace().idx_phase(ns, FIRST_BACKFILL);
@@ -459,7 +490,9 @@ pub(super) fn first_backfill_leg(
         }
     }
     if !walking(node) {
-        return report.violations.push("first-backfill VACUOUS: cell 0's walk never began".into());
+        return report
+            .violations
+            .push(Clause::here(), "first-backfill VACUOUS: cell 0's walk never began".into());
     }
     if lost_and_refused(&mut wire, node, &key, report) {
         restarted_and_admitted(&mut wire, node, (ns, &key), &before, report);
@@ -497,17 +530,21 @@ fn lost_and_refused(
     }
     node.nets[0].borrow_mut().restore_delivery(delivery);
     let [lost, probe] = replies.as_slice() else {
-        report.violations.push("first-backfill: a write stalled".into());
+        report.violations.push(Clause::here(), "first-backfill: a write stalled".into());
         return false;
     };
     judge(report, "first-backfill-lost", 0, lost, b"+OK\r\n");
     judge(report, "first-backfill-window", 0, probe, BUSY);
     if counters(node).bracket_lost != lost_before + 1 {
-        report.violations.push("first-backfill VACUOUS: the write lost no bracket".into());
+        report
+            .violations
+            .push(Clause::here(), "first-backfill VACUOUS: the write lost no bracket".into());
     }
     let price = wire.call(node, report, 0, &[b"JSON.GET", key, b"$.price"]);
     if price.as_deref() != Some(b"$3\r\n[7]\r\n".as_slice()) {
-        report.violations.push(format!("first-backfill: the refused write wrote: {price:?}"));
+        report
+            .violations
+            .push(Clause::here(), format!("first-backfill: the refused write wrote: {price:?}"));
     }
     true
 }
@@ -530,15 +567,19 @@ fn restarted_and_admitted(
     }
     if open(node) {
         let never = "first-backfill-reopen: the restart never reopened the index";
-        return report.violations.push(never.into());
+        return report.violations.push(Clause::here(), never.into());
     }
     let restarts = counters(node).cell_restarts.wrapping_sub(before.cell_restarts);
     if restarts != 1 {
-        report.violations.push(format!("first-backfill VACUOUS: {restarts} restarts, not 1"));
+        report
+            .violations
+            .push(Clause::here(), format!("first-backfill VACUOUS: {restarts} restarts, not 1"));
     }
     let state = node.plane(0).keyspace().idx_registry().cell_state(FIRST_BACKFILL);
     if state != Some(inf_store::IndexState::Ready) {
-        report.violations.push(format!("first-backfill: the restarted walk left {state:?}"));
+        report
+            .violations
+            .push(Clause::here(), format!("first-backfill: the restarted walk left {state:?}"));
     }
     let Some(reply) = wire.call(node, report, 0, &[b"JSON.SET", key, b"$.price", b"8"]) else {
         return;
@@ -549,6 +590,9 @@ fn restarted_and_admitted(
     let truth =
         super::cell_truth(&ks, ns, &program, inf_store::IndexKeyType::F64, wire.clock.now());
     if super::cell_tree(&ks, ns, FIRST_BACKFILL) != truth {
-        report.violations.push("first-backfill: the restarted walk's tree is not its truth".into());
+        report.violations.push(
+            Clause::here(),
+            "first-backfill: the restarted walk's tree is not its truth".into(),
+        );
     }
 }

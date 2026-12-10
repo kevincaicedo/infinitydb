@@ -31,6 +31,7 @@
 //! cut where the life stands; the sweep's fold requires each point drawn
 //! often enough to land inside its window somewhere in its shard.
 
+use crate::driver::Clause;
 use std::collections::BTreeSet;
 
 use inf_foundation::CellId;
@@ -216,19 +217,27 @@ fn life(run: &mut Run<'_>, mut node: Node) {
         Stage::AfterSwap | Stage::ApplyLegs | Stage::Reclaim | Stage::Walking => true,
     };
     if moved != durable {
-        run.report.violations.push(format!("{label}: META moved {moved}, the stage's {durable}"));
+        run.report.violations.push(
+            Clause::named(label),
+            format!("{label}: META moved {moved}, the stage's {durable}"),
+        );
     }
     // The verb's reply, if it came, came over a durable delta.
     let answered = client.recv(&mut node);
     if answered.is_some() && !durable {
-        run.report.violations.push(format!("{label}: answered {answered:?} before its swap"));
+        run.report
+            .violations
+            .push(Clause::named(label), format!("{label}: answered {answered:?} before its swap"));
     }
     if durable && stage != Stage::Walking {
         model_verb(run, verb, ns);
     }
     // The book a boot reads: the swap is synced, so the cut keeps it.
     let Some(at_cut) = book(run) else {
-        return run.report.violations.push(format!("{label}: META unreadable at the cut"));
+        return run
+            .report
+            .violations
+            .push(Clause::named(label), format!("{label}: META unreadable at the cut"));
     };
     at_the_cut(run, &node, label, &at_cut);
     note_named(run, &mut named);
@@ -295,7 +304,9 @@ fn load(run: &mut Run<'_>, node: &mut Node, client: &mut MiniClient, corpus: Cor
         for _ in 0..STEPS_MAX {
             while let Some(reply) = client.recv(node) {
                 if reply != b"+OK\r\n" {
-                    run.report.violations.push(format!("prehistory: a load answered {reply:?}"));
+                    run.report
+                        .violations
+                        .push(Clause::here(), format!("prehistory: a load answered {reply:?}"));
                     return None;
                 }
                 replies += 1;
@@ -305,7 +316,7 @@ fn load(run: &mut Run<'_>, node: &mut Node, client: &mut MiniClient, corpus: Cor
             }
         }
         if replies != end - next {
-            run.report.violations.push("prehistory: the load stalled".into());
+            run.report.violations.push(Clause::here(), "prehistory: the load stalled".into());
             return None;
         }
         next = end;
@@ -378,7 +389,9 @@ fn fault_cut(
     client.send(node, &verb_argv(verb));
     for _ in 0..STEPS_MAX {
         if client.recv(node).is_some() {
-            run.report.violations.push(format!("{point}: the verb answered before its cut"));
+            run.report
+                .violations
+                .push(Clause::here(), format!("{point}: the verb answered before its cut"));
             return None;
         }
         run.report.scheduler_steps += 1;
@@ -386,12 +399,12 @@ fn fault_cut(
             Ok(()) => {}
             Err(_) if fault::fired(point) > fired => return Some(Landing::Exact),
             Err(err) => {
-                run.report.violations.push(format!("{point}: step failed: {err}"));
+                run.report.violations.push(Clause::here(), format!("{point}: step failed: {err}"));
                 return None;
             }
         }
     }
-    run.report.violations.push(format!("{point}: the cut never fired"));
+    run.report.violations.push(Clause::here(), format!("{point}: the cut never fired"));
     None
 }
 
@@ -422,7 +435,7 @@ fn window(
             return None;
         }
     }
-    run.report.violations.push("cut: the verb never answered".into());
+    run.report.violations.push(Clause::here(), "cut: the verb never answered".into());
     None
 }
 
@@ -494,7 +507,7 @@ fn walking(
 /// its walk's end durable (ADR-0227 D21 rule 5): the boot keeps it
 /// (`was_ready`) only over that end. The watermark is the durable plane's
 /// own, not the copy the tick hands the keyspace, which this check judges.
-fn at_the_cut(run: &mut Run<'_>, node: &Node, label: &str, book: &IndexCatalog) {
+fn at_the_cut(run: &mut Run<'_>, node: &Node, label: &'static str, book: &IndexCatalog) {
     for spec in book.entries.iter().filter(|spec| spec.state == IndexState::Ready) {
         for cell in 0..usize::from(run.scenario.cells) {
             let durable = node.plane(cell).durable_seq().unwrap_or(0);
@@ -502,11 +515,14 @@ fn at_the_cut(run: &mut Run<'_>, node: &Node, label: &str, book: &IndexCatalog) 
             let same = ks.idx_registry().get_by_id(spec.id).map(|s| s.generation);
             let unsynced = ks.idx_walk_end(spec.ns, spec.id).is_some_and(|end| end > durable);
             if same == Some(spec.generation) && unsynced {
-                run.report.violations.push(format!(
-                    "was-ready-unsynced: {label}: META reads {:?} Ready while cell {cell}'s \
+                run.report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "was-ready-unsynced: {label}: META reads {:?} Ready while cell {cell}'s \
                      walk end is not durable",
-                    String::from_utf8_lossy(&spec.name)
-                ));
+                        String::from_utf8_lossy(&spec.name)
+                    ),
+                );
             }
         }
     }
@@ -516,7 +532,7 @@ fn after_the_boot(
     run: &mut Run<'_>,
     mut node: Node,
     ns: NsId,
-    label: &str,
+    label: &'static str,
     named: &BTreeSet<(u32, u64)>,
 ) {
     let mut c0 = MiniClient::connect(&mut node, 0);
@@ -541,12 +557,18 @@ fn after_the_boot(
         z.map(|spec| (spec.id.0, spec.generation))
     });
     match issued {
-        Some(pair) if named.contains(&pair) => run.report.violations.push(format!(
-            "pair-reused: {label}: z takes id {} at generation {}, a pair META named before",
-            pair.0, pair.1
-        )),
+        Some(pair) if named.contains(&pair) => run.report.violations.push(
+            Clause::here(),
+            format!(
+                "pair-reused: {label}: z takes id {} at generation {}, a pair META named before",
+                pair.0, pair.1
+            ),
+        ),
         Some(_) => {}
-        None => run.report.violations.push(format!("create-after-cut: {label}: META lacks z")),
+        None => run
+            .report
+            .violations
+            .push(Clause::here(), format!("create-after-cut: {label}: META lacks z")),
     }
     if run.red() {
         return;
@@ -557,16 +579,19 @@ fn after_the_boot(
 
 /// At the boot each copy is kept (`was_ready`) exactly where the `META` the
 /// boot read reads `Ready`.
-fn was_ready_at_boot(run: &mut Run<'_>, node: &Node, label: &str, book: &IndexCatalog) {
+fn was_ready_at_boot(run: &mut Run<'_>, node: &Node, label: &'static str, book: &IndexCatalog) {
     for spec in &book.entries {
         for cell in 0..usize::from(run.scenario.cells) {
             let kept = node.plane(cell).keyspace().idx_registry().was_ready(spec.id);
             if kept != Some(spec.state == IndexState::Ready) {
-                run.report.violations.push(format!(
-                    "was-ready: {label}: cell {cell} boots {:?} kept {kept:?}, META {:?}",
-                    String::from_utf8_lossy(&spec.name),
-                    spec.state
-                ));
+                run.report.violations.push(
+                    Clause::here(),
+                    format!(
+                        "was-ready: {label}: cell {cell} boots {:?} kept {kept:?}, META {:?}",
+                        String::from_utf8_lossy(&spec.name),
+                        spec.state
+                    ),
+                );
             }
         }
     }
@@ -586,7 +611,7 @@ fn write_one(
     node: &mut Node,
     c0: &mut MiniClient,
     c1: &mut MiniClient,
-    row: &str,
+    row: &'static str,
 ) {
     let i = run.rng.next_u64() % run.scenario.docs;
     let key = super::key_of(i);
@@ -598,7 +623,9 @@ fn write_one(
         run.call(node, client, &[b"JSON.SET", &key, b"$", &doc])
     };
     if reply.first() == Some(&b'-') {
-        run.report.violations.push(format!("{row}: a write answered {reply:?}"));
+        run.report
+            .violations
+            .push(Clause::named(row), format!("{row}: a write answered {reply:?}"));
     }
 }
 
@@ -607,7 +634,7 @@ type ListRow = (Vec<u8>, i64, i64, Vec<u8>);
 
 /// `LIST`, one element a cell: each cell's rows are the model's indexes,
 /// each `Ready` at its pair, and no cell frees a retired tree at rest.
-fn list_agrees(run: &mut Run<'_>, node: &mut Node, client: &mut MiniClient, row: &str) {
+fn list_agrees(run: &mut Run<'_>, node: &mut Node, client: &mut MiniClient, row: &'static str) {
     let reply = run.call(node, client, &[b"INF.IDX", b"LIST"]);
     let want: BTreeSet<ListRow> = run
         .model
@@ -619,10 +646,13 @@ fn list_agrees(run: &mut Run<'_>, node: &mut Node, client: &mut MiniClient, row:
         })
         .collect();
     let Reply::Array(cells) = parse_reply(&reply) else {
-        return run.report.violations.push(format!("list: {row}: answered {reply:?}"));
+        return run
+            .report
+            .violations
+            .push(Clause::here(), format!("list: {row}: answered {reply:?}"));
     };
     if cells.len() != usize::from(run.scenario.cells) {
-        run.report.violations.push(format!("list: {row}: {} cells", cells.len()));
+        run.report.violations.push(Clause::here(), format!("list: {row}: {} cells", cells.len()));
     }
     for element in &cells {
         let (cell, rows, reclaim) = match element {
@@ -633,17 +663,23 @@ fn list_agrees(run: &mut Run<'_>, node: &mut Node, client: &mut MiniClient, row:
             | Reply::Int(_)
             | Reply::Bulk(_)
             | Reply::Nil) => {
-                return run.report.violations.push(format!("list: {row}: {other:?}"));
+                return run
+                    .report
+                    .violations
+                    .push(Clause::here(), format!("list: {row}: {other:?}"));
             }
         };
         let got = list_rows(rows);
         if got.as_ref() != Some(&want) {
-            run.report
-                .violations
-                .push(format!("list: {row}: cell {cell:?} lists {got:?}, the model {want:?}"));
+            run.report.violations.push(
+                Clause::here(),
+                format!("list: {row}: cell {cell:?} lists {got:?}, the model {want:?}"),
+            );
         }
         if list_field(reclaim, b"entries") != Some(&Reply::Int(0)) {
-            run.report.violations.push(format!("list: {row}: cell {cell:?} reclaims {reclaim:?}"));
+            run.report
+                .violations
+                .push(Clause::here(), format!("list: {row}: cell {cell:?} reclaims {reclaim:?}"));
         }
     }
 }

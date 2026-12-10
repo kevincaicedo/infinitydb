@@ -15,6 +15,7 @@
     deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)
 )]
 
+use crate::driver::Clause;
 use inf_runtime::limits::COLD_IDENTITY_PAIRS_MAX;
 use inf_sim::coldstorm::ColdLeg;
 use inf_sim::driver::{self, Exit, Fold, Shard, Sweep, Verify};
@@ -677,17 +678,18 @@ fn main() {
         // The forced arm is a positive control: it must fire on the seed a
         // single run names. The check is part of the run, so the twin judges
         // it too; a sweep holds the arm to its shard-scope check instead.
-        let forced = |seed: u64| {
-            let mut report = run_one(seed);
-            if plant == Plant::TierReadEio && report.tier_read_faults_fired == 0 {
-                report.violations.push(format!(
+        let forced =
+            |seed: u64| {
+                let mut report = run_one(seed);
+                if plant == Plant::TierReadEio && report.tier_read_faults_fired == 0 {
+                    report.violations.push(Clause::here(), format!(
                     "TIER-READ FAULT ARM VACUOUS seed {seed:#x}: --plant tier-read-eio forced \
                      the arm and the audit consumed no fault (pick a seed whose flush confirmed \
                      before the cut)"
                 ));
-            }
-            report
-        };
+                }
+                report
+            };
         let exit = driver::run_single(seed, determinism, forced, |report| {
             println!(
                 "inf-sim: m4-tiered seed {seed:#x}: {} commands, {} steps, {} keys audited, {} \
