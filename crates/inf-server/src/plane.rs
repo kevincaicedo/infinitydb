@@ -81,6 +81,7 @@ mod credit;
 mod dispatch;
 mod fabric;
 mod guards;
+mod idx_ddl;
 mod ns_ddl;
 mod observer;
 #[cfg(feature = "test-support")]
@@ -727,6 +728,34 @@ pub(super) struct Shared<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'sta
     control: RefCell<Option<Arc<ControlHandle>>>,
     /// DDL pumps parked on catalog persistence (ADR-0015 D3).
     ddl_waiters: WaitList<u8>,
+    /// What this cell's validate leg of the index DDL program under the
+    /// ticket reserved, until its apply or release leg (ADR-0216 D3):
+    /// one program holds the ticket, so one slot.
+    idx_reserved: RefCell<Option<idx_ddl::IdxReserved>>,
+    /// The cell's retry delay for its own rebuild programs (ADR-0216 D6):
+    /// before this instant of the loop's injected clock step (2) starts
+    /// none, whichever request is next. A refused end alone writes it; 0 at
+    /// the start, so a cell never refused waits for nothing. Volatile, as
+    /// the requests are.
+    idx_rebuild_due: Cell<Nanos>,
+    /// The delay a refusal sets `idx_rebuild_due` by: `IDX_REBUILD_RETRY`
+    /// unless a test host set another at or above its floor.
+    #[cfg(feature = "test-support")]
+    idx_rebuild_retry: Cell<Nanos>,
+    /// The index id step (2) last started a program for: the next is the
+    /// first asked after it, wrapping.
+    #[cfg(feature = "doc")]
+    idx_rebuild_after: Cell<Option<inf_store::IndexId>>,
+    /// Whether the cell's one `idx-rebuild` slot holds a task (ADR-0233 D2):
+    /// written by the task's own guard alone, set as its future begins and
+    /// cleared as it ends, so step (2) asks no permit while it runs.
+    idx_rebuild_held: Cell<bool>,
+    /// The ticks step (2) still holds a due start, its two late-start plants'.
+    #[cfg(any(inf_canary_ddl_rebuild_late, inf_canary_ddl_next_starts_late))]
+    idx_rebuild_late: Cell<u8>,
+    /// The `inf_canary_ddl_fan_once` plant's marks read already.
+    #[cfg(inf_canary_ddl_fan_once)]
+    idx_marks_seen: Cell<Vec<(usize, u64)>>,
     /// `INF.CKPT WAIT` pumps parked on checkpoint-board publications
     /// (M2-S20 — the persist-epoch waitlist class).
     ckpt_waiters: WaitList<u8>,
@@ -1385,6 +1414,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 mark_rearms: RefCell::new(Vec::new()),
                 control: RefCell::new(None),
                 ddl_waiters,
+                idx_reserved: RefCell::new(None),
+                idx_rebuild_due: Cell::new(Nanos(0)),
+                #[cfg(feature = "test-support")]
+                idx_rebuild_retry: Cell::new(crate::limits::IDX_REBUILD_RETRY),
+                #[cfg(feature = "doc")]
+                idx_rebuild_after: Cell::new(None),
+                idx_rebuild_held: Cell::new(false),
+                #[cfg(any(inf_canary_ddl_rebuild_late, inf_canary_ddl_next_starts_late))]
+                idx_rebuild_late: Cell::new(if cfg!(inf_canary_ddl_rebuild_late) { 2 } else { 0 }),
+                #[cfg(inf_canary_ddl_fan_once)]
+                idx_marks_seen: Cell::new(Vec::new()),
                 ckpt_waiters,
                 ddl_epoch_seen: Cell::new(0),
                 ddl_gen_seen: Cell::new(0),
@@ -1863,15 +1903,16 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             // the pinned suffix crosses half its cap.
             shadow_reads = tier.shadow_pass(&mut ks, &mut shadow_room);
             // ADR-0189 D9: a dropped namespace's files unlink only once
-            // the catalog swap carrying the drop is durable.
-            let control = self.shared.control.borrow().clone();
+            // the catalog swap carrying the drop is durable. The pass borrows
+            // the node-shared handle: a clone writes its count (L1).
+            let control = self.shared.control.borrow();
             let durable = self.shared.durable.borrow();
             units += tier.retire_walk(
                 cx.now,
                 |epoch| control.as_ref().is_none_or(|control| control.persisted(epoch)),
                 |fence| durable.as_ref().is_none_or(|cell| cell.commit.settled_through(fence)),
             );
-            drop(durable);
+            drop((control, durable));
             tier.arm_retire_role(&mut cx.timers());
             if units > 0 {
                 cx.charge(GroupClass::Maintenance, units);
@@ -2350,6 +2391,27 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
     #[cfg(all(feature = "doc", feature = "test-support"))]
     pub fn index_bracket_planted(&self) -> bool {
         self.shared.bracket_plant.get().is_some()
+    }
+
+    /// Whether this cell holds a validate leg's reservation (ADR-0216 D3):
+    /// none once no program holds the ticket.
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_reservation_held(&self) -> bool {
+        self.shared.idx_reserved.borrow().is_some()
+    }
+
+    /// A `CREATE`'s apply on this cell alone, as its fan reaches the cell at
+    /// any delay after a peer's: the declaration, its empty tree queued. A
+    /// test host's entry: the catalog is not told.
+    ///
+    /// # Errors
+    /// As [`Keyspace::idx_create`](inf_store::Keyspace::idx_create).
+    #[cfg(all(feature = "doc", feature = "test-support"))]
+    pub fn idx_declare_here(
+        &mut self,
+        spec: inf_store::IndexSpec,
+    ) -> Result<(), inf_store::IndexError> {
+        self.shared.store.borrow_mut().idx_create(spec)
     }
 
     /// The rebuild's apply on this cell alone, as the node-wide rebuild's fan

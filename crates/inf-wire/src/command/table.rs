@@ -459,9 +459,67 @@ fn load_raw(name: &[u8]) -> [u64; 2] {
     ]
 }
 
-/// The table. Empty until `INF.IDX` and `INF.QL` enter with their handlers.
+/// One `INF.IDX` form, run on the connection's cell, the program's origin:
+/// no flags, whatever the connection's namespace, and not in RESP2's
+/// subscriber mode.
+const fn idx_form(sub: SubId, arity: i8) -> Form {
+    Form {
+        sub,
+        arity,
+        flags: CmdFlags::NONE,
+        unavailable: WhenUnavailable::Allowed,
+        subscriber: InSubscriberMode::Refused,
+        fan: Fan::Local,
+    }
+}
+
+/// `INF.IDX`'s forms (ADR-0143 A2.1): `CREATE <name> ON <ns> PATH <path>
+/// TYPE <type>`, `DROP <name> ON <ns>`, `LIST` and `REBUILD <name> ON <ns>`.
+const IDX_SUBS: [SubRow; 4] = [
+    SubRow { name: "CREATE", form: idx_form(SubId::IdxCreate, 9) },
+    SubRow { name: "DROP", form: idx_form(SubId::IdxDrop, 5) },
+    SubRow { name: "LIST", form: idx_form(SubId::IdxList, 2) },
+    SubRow { name: "REBUILD", form: idx_form(SubId::IdxRebuild, 5) },
+];
+
+/// `INF.IDX`: index declaration and catalog, a row of sub-rows alone.
+const INF_IDX: CommandRow = CommandRow {
+    id: TableId::InfIdx,
+    name: "INF.IDX",
+    row_flags: CmdFlags::NONE,
+    forms: Forms::Subs { subs: &IDX_SUBS },
+};
+
+/// One table row as `COMMAND` lists it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ListedRow {
+    pub name: &'static str,
+    /// A plain form's or a base's own; a row of sub-rows alone at least its
+    /// name and one word, −2 (ADR-0143 A2.1's `Listed`).
+    pub arity: i8,
+}
+
+/// What [`rows`] lists the table's rows through.
+pub type ListedRows =
+    core::iter::Map<core::slice::Iter<'static, CommandRow>, fn(&'static CommandRow) -> ListedRow>;
+
+/// The shipped table's rows, in their order, as `COMMAND` lists them
+/// (ADR-0143 A2.5's `rows()`): `matrixgen` declares each, as it does the
+/// registry's commands.
+pub fn rows() -> ListedRows {
+    let listed: fn(&'static CommandRow) -> ListedRow = |row| {
+        let arity = match &row.forms {
+            Forms::Plain(form) | Forms::SubsOrOther { base: form, .. } => form.arity,
+            Forms::Subs { .. } => -2,
+        };
+        ListedRow { name: row.name, arity }
+    };
+    ROWS.iter().map(listed)
+}
+
+/// The table. `INF.QL` enters with its handler.
 #[cfg(any(not(feature = "bench-fixture"), inf_canary_bench_fixture_dropped))]
-static ROWS: [CommandRow; 0] = [];
+static ROWS: [CommandRow; 1] = [INF_IDX];
 
 /// The table of a bench build (`bench-fixture`, never a shipping one): one
 /// inert row a bench's liveness leg sends, so that leg reaches the table lane
@@ -472,19 +530,22 @@ static ROWS: [CommandRow; 0] = [];
 /// share a `SubId`), so the fixture lives until a real row can stand in.
 /// Canary: `inf_canary_bench_fixture_dropped` builds the bench table empty.
 #[cfg(all(feature = "bench-fixture", not(inf_canary_bench_fixture_dropped)))]
-static ROWS: [CommandRow; 1] = [CommandRow {
-    id: TableId::InfQl,
-    name: "BENCH_FIXTURE",
-    row_flags: CmdFlags::NONE,
-    forms: Forms::Plain(Form {
-        sub: SubId::Ql,
-        arity: -1,
-        flags: CmdFlags::NONE,
-        unavailable: WhenUnavailable::Allowed,
-        subscriber: InSubscriberMode::Allowed,
-        fan: Fan::Local,
-    }),
-}];
+static ROWS: [CommandRow; 2] = [
+    INF_IDX,
+    CommandRow {
+        id: TableId::InfQl,
+        name: "BENCH_FIXTURE",
+        row_flags: CmdFlags::NONE,
+        forms: Forms::Plain(Form {
+            sub: SubId::Ql,
+            arity: -1,
+            flags: CmdFlags::NONE,
+            unavailable: WhenUnavailable::Allowed,
+            subscriber: InSubscriberMode::Allowed,
+            fan: Fan::Local,
+        }),
+    },
+];
 
 /// Buckets of the table's index: raised, like the legacy table's, when a
 /// new name collides.

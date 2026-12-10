@@ -10,12 +10,17 @@ use inf_runtime::{CellExecutor, ExecutorLayout, TaskAdmission, TaskClass, TaskId
 use super::*;
 use crate::limits::{GATE_UNITS_PER_CONN_TASK, PeerTaskCaps, PlaneTaskCaps};
 
-/// The six classes' handles and their caps, one field of `Shared`.
+/// The seven classes' handles and their caps, one field of `Shared`.
 pub(super) struct PlaneTasks {
     conn: (TaskClass, Cap),
     peers: Option<PeerTasks>,
     compact: (TaskClass, Cap),
     shadow: (TaskClass, Cap),
+    #[cfg_attr(
+        not(feature = "doc"),
+        allow(dead_code, reason = "a build without documents registers the class, spawns none")
+    )]
+    idx_rebuild: (TaskClass, Cap),
 }
 
 /// The three peer pumps' classes, at a cell with peers.
@@ -48,14 +53,14 @@ fn peer_index(cell: CellId, origin: CellId) -> usize {
 }
 
 impl PlaneTasks {
-    /// Registers the six classes on `layout`, each from the function item it runs. Every
+    /// Registers the seven classes on `layout`, each from the function item it runs. Every
     /// class's cap is named, so a class the caps gain is a compile error here until it is
     /// registered.
     pub(super) fn register<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
         layout: &mut ExecutorLayout,
         caps: &PlaneTaskCaps,
     ) -> Result<PlaneTasks, CapError> {
-        let PlaneTaskCaps { conn: conn_cap, peers, compact, shadow } = caps;
+        let PlaneTaskCaps { conn: conn_cap, peers, compact, shadow, idx_rebuild } = caps;
         #[cfg(not(inf_canary_conn_slots_doubled))]
         let conn = layout.class(&pump::<O, F>, *conn_cap)?;
         // Canary: the class is built over `(1 + k) C` slots, `k` from its own stride.
@@ -77,7 +82,9 @@ impl PlaneTasks {
         };
         let compact = (layout.class(&compact_pump::<O, F>, *compact)?, *compact);
         let shadow = (layout.class(&shadow_pump::<O, F>, *shadow)?, *shadow);
-        Ok(PlaneTasks { conn: (conn, *conn_cap), peers, compact, shadow })
+        let idx_rebuild =
+            (layout.class(&idx_ddl::cell_rebuild::<O, F>, *idx_rebuild)?, *idx_rebuild);
+        Ok(PlaneTasks { conn: (conn, *conn_cap), peers, compact, shadow, idx_rebuild })
     }
 
     /// The `conn` tasks held (alive and Retired), the Retired among them, and
@@ -233,6 +240,32 @@ pub(super) fn spawn_shadow<O: PlaneObserver + 'static, F: SegmentFs + Clone + 's
     true
 }
 
+/// Step (2)'s spawn (ADR-0233 D2, D4): the `idx-rebuild` permit and its one
+/// unit, then, under the store's borrow, the next asked request moves
+/// `InFlight`; the program is made and polled once in place after that
+/// borrow ends, since its first step borrows the store. Nothing is made
+/// when the slot is held (the request stays asked, counted waiting) or no
+/// request is asked: the permit and the unit drop with nothing made.
+#[cfg(feature = "doc")]
+pub(super) fn spawn_idx_rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
+    executor: &mut CellExecutor,
+    shared: &Rc<Shared<O, F>>,
+    control: std::sync::Arc<crate::control::ControlHandle>,
+) {
+    let Some(permit) = granted(executor.reserve(shared.tasks.idx_rebuild.0)) else { return };
+    // `gate_units` counts the class's unit at every cell count, one cell too.
+    let Some(units) = shared.gate.borrow().units(crate::limits::GATE_UNITS_PER_IDX_REBUILD_TASK)
+    else {
+        debug_assert!(false, "a granted idx-rebuild permit finds its unit");
+        return;
+    };
+    let begun = shared.store.borrow_mut().idx_rebuild_begin(shared.idx_rebuild_after.get());
+    let Some(start) = begun else { return };
+    shared.idx_rebuild_after.set(Some(start.id));
+    let shared = Rc::clone(shared);
+    let _ = permit.poll_immediate(move || idx_ddl::cell_rebuild(shared, units, (start, control)));
+}
+
 #[cfg(test)]
 mod tests {
     //! The shipped classes' layout (ADR-0194 A1): each class slab at its chunk.
@@ -258,6 +291,7 @@ mod tests {
             ("gated", ExecutorLayout::slot_shape(&gated_pump::<O, F>)),
             ("compact", ExecutorLayout::slot_shape(&compact_pump::<O, F>)),
             ("shadow", ExecutorLayout::slot_shape(&shadow_pump::<O, F>)),
+            ("idx-rebuild", ExecutorLayout::slot_shape(&idx_ddl::cell_rebuild::<O, F>)),
         ];
         for (class, (stride, chunk)) in shapes {
             println!("every_class_registers_at_its_chunk: {class}: {stride} B, c {chunk}");
@@ -369,7 +403,7 @@ mod tests {
             .expect("the default caps");
         // Every class's cap is named, so a class the caps gain is a compile error here until
         // the bill counts it.
-        let PlaneTaskCaps { conn, peers, compact, shadow } = &caps;
+        let PlaneTaskCaps { conn, peers, compact, shadow, idx_rebuild } = &caps;
         let Some(PeerTaskCaps { ns_apply, owner_pub, gated }) = peers else {
             panic!("a cell with peers")
         };
@@ -380,6 +414,7 @@ mod tests {
             (*gated, ExecutorLayout::slot_shape(&gated_pump::<O, F>)),
             (*compact, ExecutorLayout::slot_shape(&compact_pump::<O, F>)),
             (*shadow, ExecutorLayout::slot_shape(&shadow_pump::<O, F>)),
+            (*idx_rebuild, ExecutorLayout::slot_shape(&idx_ddl::cell_rebuild::<O, F>)),
         ];
         let tasks: u64 = classes
             .iter()
@@ -476,10 +511,22 @@ mod tests {
              entries {entries} B a cell; pool and entries {} B a cell",
             pool + entries
         );
+        // The index reclaim queue's slot array (ADR-0216 D9): inline in each cell's keyspace
+        // from boot, in the per-cell remainder beside the pool; the bill's comment names it.
+        let reclaim = inf_store::RECLAIM_QUEUE_RESIDENT_BYTES as u64;
+        println!(
+            "the_idle_bill_and_its_plants_follow_the_strides: reclaim queue {reclaim} B a cell"
+        );
+        assert!((1_000..1_000_000).contains(&reclaim), "the comment's figure has one group");
+        let grouped = format!("{},{:03}", reclaim / 1_000, reclaim % 1_000);
         assert!(
-            pool + entries < REMAINDER_BYTES_CELL,
-            "the pool's {pool} B and its entries' {entries} B a cell pass the per-cell \
-             remainder, {REMAINDER_BYTES_CELL} B"
+            gates.contains(&format!("reclaim queue's slot array, {grouped} B a cell")),
+            "the bill's comment does not name the reclaim queue's {grouped} B a cell"
+        );
+        assert!(
+            pool + entries + reclaim < REMAINDER_BYTES_CELL,
+            "the pool's {pool} B, its entries' {entries} B and the reclaim queue's {reclaim} B \
+             a cell pass the per-cell remainder, {REMAINDER_BYTES_CELL} B"
         );
         // The oversized-pool canary: the pool and its entry array over (1 + k) T, k the fewest
         // counts of T whose node and entry bytes pass ten times the idle-resident tool's

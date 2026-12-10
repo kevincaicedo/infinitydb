@@ -196,8 +196,11 @@ sim-canaries:
 # — the old inline bodies ended in a bare `wait`, whose status is 0
 # whatever the shards did (review 2026-08-30 follow-up). Usage:
 #   just durable-sweep [seeds] [base]
+# The same seeds then run m45-ddl-cut: INF.IDX's programs cut at a stage each
+# seed draws, the boot judged by a lifecycle model (ADR-0216 D3 to D8).
 durable-sweep seeds="10000" base="0xD5EE0000":
     ./scripts/run-sweep.sh m2-durable {{seeds}} {{base}}
+    ./scripts/run-sweep.sh m45-ddl-cut {{seeds}} {{base}}
 
 # M4.5-S36 device-budget sweep (ADR-0088 D8): the m2 durable shape under
 # a tight budget model over a bandwidth-modeled disk — the accounting

@@ -67,6 +67,7 @@ pub mod driver;
 pub mod durable;
 pub mod extent_window;
 pub mod harness;
+pub mod index_ddl;
 // The catalog writer's swap cuts: they arm fault points, so they need the
 // registry `dst` compiles in.
 #[cfg(all(test, feature = "dst"))]
@@ -106,6 +107,7 @@ pub use extent_window::{
 };
 pub use harness::capacity::{CapacityReport, CapacityScenario, CloseLeg, run_capacity_scenario};
 pub use harness::{PubTarget, Scenario, SimReport, run_scenario};
+pub use index_ddl::{DdlReport, DdlScenario, Landing, run_ddl_cut_scenario, run_ddl_scenario};
 pub use nscreate::{NsCreateWindowReport, run_ns_create_window_scenario};
 pub use nsddl::{NsDdlRaceReport, run_ns_ddl_race_scenario};
 pub use nsdrop::{DropCut, NsDropWindowReport, run_ns_drop_window_scenario};
@@ -169,6 +171,8 @@ pub const SCENARIOS: &[ScenarioRow] = &[
     ScenarioRow::sweeps("m4-epoch-marks").with_leg(Leg::EpochMarks),
     ScenarioRow::single("m4-extent-window").with_leg(Leg::ExtentWindow),
     ScenarioRow::single("m45-backfill"),
+    ScenarioRow::single("m45-ddl"),
+    ScenarioRow::sweeps("m45-ddl-cut"),
     ScenarioRow::single("m45-sidecar"),
     ScenarioRow::sweeps("m45-push-order"),
     ScenarioRow::single("m45-request-bytes"),

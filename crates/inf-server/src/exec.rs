@@ -346,6 +346,10 @@ pub struct NodeState {
     /// `INFO stats`, cell scope). A lifetime metric that saturates.
     #[cfg(feature = "doc")]
     pub json_path_walks_refused_cell: Cell<u64>,
+    /// The index this cell's last refusal of its own rebuild named, until its
+    /// program applies: the `inf_canary_ddl_held_refusal_sets_no_delay` plant's.
+    #[cfg(inf_canary_ddl_held_refusal_sets_no_delay)]
+    pub idx_refused_last: Cell<Option<inf_store::IndexId>>,
     /// Durable-plane gauges (M2-S08, flushed by MAINTAIN — the S21
     /// vocabulary for `INFO persistence`).
     pub log_records_appended: Cell<u64>,

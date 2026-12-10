@@ -292,6 +292,14 @@ pub const POOL_SPARE_CHUNKS_KEEP: u32 = 1;
 /// covers, and is refused `OOM` when that is not enough.
 pub const IDX_TRIM_ALLOCATIONS_PER_TICK_MAX: u32 = 16;
 
+/// Retired index trees a cell holds while their chunks are freed (ADR-0216
+/// D9): a fixed array, never grown. Owner: the reclaim queue, which a
+/// `DROP`'s validate leg reads under the DDL ticket. Crossing: the `DROP` is
+/// refused `CapacityBusy(Index)` in its validate fan and nothing changes;
+/// the queue drains by itself. It never parks, which would hold the ticket
+/// across a reclamation.
+pub const IDX_RECLAIM_QUEUE_MAX: usize = 64;
+
 /// Allocations of index trees' backing one write at the limit may free
 /// before its verdict. Keys never spend it; an allocation freed also counts
 /// as one of the inline pass's evictions, a bound a const assertion holds at

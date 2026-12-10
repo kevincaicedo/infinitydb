@@ -27,7 +27,7 @@ mod msg;
 mod ring;
 
 pub use codec::{
-    ApplyArgs, CODEC_VERSION, Chunk, CodecError, ErrCode, MAX_APPLY_ARGS, MAX_BATCH_OPS,
+    ApplyArgs, CODEC_VERSION, Chunk, CodecError, ErrCode, IdxLeg, MAX_APPLY_ARGS, MAX_BATCH_OPS,
     MAX_INLINE_APPLY_ARGS, Op, Outcome, ProgressToken, ReleaseCause, StreamAction, StreamId,
     StreamLength, StreamResult, WriteFlags, decode, encode, encoded_len,
 };

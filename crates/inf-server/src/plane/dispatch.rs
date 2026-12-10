@@ -1439,7 +1439,9 @@ async fn dispatch_one<'u, O: PlaneObserver + 'static, F: SegmentFs + Clone + 'st
                     shared, key, owned, argv, origin, proto, id, db, conn_ns, pending,
                 );
             };
-            let Some(reply) = super::table_lane::dispatch_table(shared, key, row, argv) else {
+            let Some(reply) =
+                super::table_lane::dispatch_table(shared, units, key, row, argv).await
+            else {
                 return false;
             };
             pending.push_back(PendingReply::Done(reply));

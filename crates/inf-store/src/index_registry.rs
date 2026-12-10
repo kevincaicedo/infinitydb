@@ -72,18 +72,33 @@ impl IndexState {
         }
     }
 
-    /// The ADR-0075 D3 edge set. `Ready → Backfilling` is legal only as a rebuild
-    /// (the caller bumps the generation first — asserted in
-    /// [`IndexRegistry::set_catalog_state`]).
+    /// The edge set at both scopes (ADR-0216 D2): no edge leaves `Ready`
+    /// inside a generation; a rebuild is its own function and moves the
+    /// generation ([`IndexRegistry::rebuild`]).
     fn can_transition(self, to: IndexState) -> bool {
         use IndexState::{Backfilling, Declared, Dropping, Ready};
         matches!(
             (self, to),
             (Declared, Backfilling)
                 | (Backfilling, Ready)
-                | (Ready, Backfilling)
                 | (Declared | Backfilling | Ready, Dropping)
         )
+    }
+}
+
+/// A cell's replica of an index's catalog scope (ADR-0216 D1): the
+/// catalog's state as this cell holds it, which only the flip moves to
+/// `Ready`. Constructed by [`IndexRegistry::replica`] alone; the cell
+/// machine's state, the same enum, never converts into it.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct ReplicaState(IndexState);
+
+impl ReplicaState {
+    /// The flip has reached this cell: a loss here asks the node-wide
+    /// rebuild (ADR-0216 D6).
+    #[must_use]
+    pub fn is_ready(self) -> bool {
+        self.0 == IndexState::Ready
     }
 }
 
@@ -106,6 +121,14 @@ pub struct IndexSpec {
     pub program: Vec<u8>,
     pub key_type: IndexKeyType,
     pub state: IndexState,
+}
+
+/// An index name: the namespace-name charset, and not the word `.SCAN`
+/// reads (reserved in any case).
+#[must_use]
+pub fn valid_index_name(name: &[u8]) -> bool {
+    const SCAN_WORD: &[u8] = b"SCAN";
+    valid_ns_name(name) && !name.eq_ignore_ascii_case(SCAN_WORD)
 }
 
 /// Typed registry failures (the command layer maps them to replies).
@@ -131,6 +154,16 @@ pub enum IndexError {
     /// `INF.IDX` on a tiered namespace (ADR-0072 D8a: string-only —
     /// the doc-tiering deferral; checked by the keyspace layer).
     TierRefusesIndexes,
+    /// The allocator refused a `CREATE`'s validate leg the registry's or the
+    /// attach block's room for one entry (ADR-0160:
+    /// `ResourceRefused(Index)`).
+    Reserve,
+    /// A `DROP`'s validate leg found every reclaim slot holding a tree still
+    /// being freed (`CapacityBusy(Index)`: the queue drains by itself).
+    ReclaimFull,
+    /// A rebuild named a generation at or below the current one (ADR-0216
+    /// D2): a generation is never reused.
+    StaleGeneration,
 }
 
 /// Why a cursor/compile binding failed (ADR-0216 D13) — S09's compile
@@ -499,6 +532,10 @@ struct RegEntry {
     /// a was-ready index that ends rebuilt was serving before the crash
     /// and now is not — that downgrade is named loudly in the boot log.
     was_ready: bool,
+    /// "`Ready` at no generation" cleared (ADR-0227 D17, D21 rule 2): set by
+    /// this cell's flip and a boot's `was_ready`, left by a `REBUILD`, gone
+    /// with the entry. Volatile: a boot reads `was_ready` alone.
+    served: bool,
     /// This boot's rebuild-vs-load decision (M4.5-S06, ADR-0078 D6).
     /// `None` until recovery decides (and forever on a fresh cell).
     sidecar_boot: Option<SidecarBootDecision>,
@@ -532,7 +569,24 @@ impl IndexRegistry {
     /// `InvalidName` / `InvalidProgram` / `TooManyIndexes` / `Exists` —
     /// nothing registers on any refusal.
     pub fn create(&mut self, spec: IndexSpec, was_ready: bool) -> Result<(), IndexError> {
-        if !valid_ns_name(&spec.name) {
+        self.check_create(&spec)?;
+        debug_assert!(spec.id.0 >= FIRST_INDEX_ID, "id 0 is reserved");
+        debug_assert!(spec.generation >= FIRST_INDEX_GENERATION, "generation 0 is reserved");
+        let cell_state = spec.state;
+        let served = was_ready;
+        self.entries.push(RegEntry { spec, cell_state, was_ready, served, sidecar_boot: None });
+        self.recompute_flags();
+        self.epoch += 1;
+        Ok(())
+    }
+
+    /// What [`create`](Self::create) refuses, read without registering: a
+    /// `CREATE`'s validate leg and its apply check the one table.
+    ///
+    /// # Errors
+    /// As [`create`](Self::create).
+    pub fn check_create(&self, spec: &IndexSpec) -> Result<(), IndexError> {
+        if !valid_index_name(&spec.name) {
             return Err(IndexError::InvalidName);
         }
         if spec.program.is_empty() || spec.program.len() > INDEX_PROGRAM_MAX {
@@ -548,13 +602,13 @@ impl IndexRegistry {
             debug_assert!(false, "index ids are allocated once and never reused");
             return Err(IndexError::Exists);
         }
-        debug_assert!(spec.id.0 >= FIRST_INDEX_ID, "id 0 is reserved");
-        debug_assert!(spec.generation >= FIRST_INDEX_GENERATION, "generation 0 is reserved");
-        let cell_state = spec.state;
-        self.entries.push(RegEntry { spec, cell_state, was_ready, sidecar_boot: None });
-        self.recompute_flags();
-        self.epoch += 1;
         Ok(())
+    }
+
+    /// Room for one more entry, fallibly (ADR-0160): a `CREATE`'s validate
+    /// leg reserves it, so its apply's `create` cannot fail for memory.
+    pub fn try_reserve_one(&mut self) -> Result<(), std::collections::TryReserveError> {
+        self.entries.try_reserve(1)
     }
 
     /// Removes the entry and its tree (drop completion / `dropping`
@@ -594,27 +648,32 @@ impl IndexRegistry {
             return Err(IndexError::InvalidTransition { from, to });
         }
         entry.spec.state = to;
+        // The flip sets the bit; nothing but the entry's end clears it.
+        entry.served |= to == IndexState::Ready;
         self.epoch += 1;
         Ok(())
     }
 
-    /// Rebuild (S05/S10 consume; the surface is ADR-0075 D3's): `Ready →
-    /// Backfilling` with the fresh generation from the catalog allocator.
-    /// The keyspace resets the owning store's attach tree in the same
-    /// transition (ADR-0139 D1 — custody lives with the store).
+    /// Rebuild: `Backfilling` at the fresh generation from the catalog
+    /// allocator, from every state (ADR-0216 D2). The keyspace resets the
+    /// owning store's attach tree in the same transition (ADR-0139 D1 —
+    /// custody lives with the store).
     ///
     /// # Errors
-    /// `Unknown` / `InvalidTransition` (only `Ready` rebuilds).
+    /// `Unknown`; `StaleGeneration` at or below the current generation.
     pub fn rebuild(&mut self, id: IndexId, new_generation: u64) -> Result<(), IndexError> {
         let entry = self.entry_mut(id).ok_or(IndexError::Unknown)?;
-        let from = entry.spec.state;
-        if from != IndexState::Ready {
-            return Err(IndexError::InvalidTransition { from, to: IndexState::Backfilling });
+        if new_generation <= entry.spec.generation {
+            return Err(IndexError::StaleGeneration);
         }
-        debug_assert!(new_generation > entry.spec.generation, "rebuild bumps the generation");
         entry.spec.generation = new_generation;
         entry.spec.state = IndexState::Backfilling;
         entry.cell_state = IndexState::Backfilling;
+        // A `REBUILD` leaves the bit (ADR-0227 D21 rule 2's reverse case).
+        // The plant: it clears it, and the new generation's stop marks.
+        if cfg!(inf_canary_ddl_rebuild_clears_served) {
+            entry.served = false;
+        }
         self.epoch += 1;
         Ok(())
     }
@@ -675,6 +734,41 @@ impl IndexRegistry {
         self.entries.iter().find(|e| e.spec.id == id).map(|e| e.cell_state)
     }
 
+    /// This cell's replica of `id`'s catalog scope (ADR-0216 D1): the state
+    /// only the flip moves to `Ready` (D7), never the cell machine's. The one
+    /// constructor of [`ReplicaState`], so a loss's settle cannot be handed
+    /// the cell machine where it reads the replica.
+    pub fn replica(&self, id: IndexId) -> Option<ReplicaState> {
+        let entry = self.entries.iter().find(|e| e.spec.id == id)?;
+        // The plant: the settle reads the cell machine, so a copy converged
+        // here before the flip moves a generation where it restarts one walk.
+        if cfg!(inf_canary_ddl_loss_reads_cell_scope) {
+            return Some(ReplicaState(entry.cell_state));
+        }
+        Some(ReplicaState(entry.spec.state))
+    }
+
+    /// The cell's restart of a loss (ADR-0216 D5): the cell machine reads
+    /// `Backfilling` again at the same generation, so it moves `Ready` only
+    /// when the walk the restart queues ends. Not an edge of
+    /// `can_transition`: no generation moves. A machine not `Ready` stays.
+    ///
+    /// # Errors
+    /// `Unknown`.
+    pub fn restart_cell(&mut self, id: IndexId) -> Result<(), IndexError> {
+        let entry = self.entry_mut(id).ok_or(IndexError::Unknown)?;
+        if entry.cell_state == IndexState::Ready {
+            entry.cell_state = IndexState::Backfilling;
+        }
+        Ok(())
+    }
+
+    /// Whether this copy has read `Ready` since the boot, or the boot seeded
+    /// it so (ADR-0227 D21 rule 2): a set bit neither marks nor is parked.
+    pub fn served(&self, id: IndexId) -> Option<bool> {
+        self.entries.iter().find(|e| e.spec.id == id).map(|e| e.served)
+    }
+
     /// The ADR-0216 D8 sidecar-eligibility hint (S06 reads it at boot).
     pub fn was_ready(&self, id: IndexId) -> Option<bool> {
         self.entries.iter().find(|e| e.spec.id == id).map(|e| e.was_ready)
@@ -704,6 +798,13 @@ impl IndexRegistry {
 
     pub fn iter(&self) -> impl Iterator<Item = &IndexSpec> {
         self.entries.iter().map(|e| &e.spec)
+    }
+
+    /// Every declaration with its bit, `served` (ADR-0227 D17): one pass,
+    /// where a [`served`](Self::served) a declaration would search again.
+    #[cfg(feature = "doc")]
+    pub(crate) fn iter_with_served(&self) -> impl Iterator<Item = (&IndexSpec, bool)> {
+        self.entries.iter().map(|e| (&e.spec, e.served))
     }
 
     /// Every declaration with this cell's machine state, in the registry's
@@ -847,8 +948,9 @@ mod tests {
         assert_eq!(reg.epoch(), 7);
     }
 
-    /// Every ADR-0075 D3-legal edge transitions; every illegal edge is the
-    /// explicit typed rejection — at both state scopes.
+    /// Every legal edge transitions; every illegal edge is the explicit typed
+    /// rejection — at both state scopes. No edge leaves `Ready` inside a
+    /// generation (ADR-0216 D2).
     #[test]
     fn lifecycle_edges_are_exactly_the_d3_set() {
         use IndexState::{Backfilling, Declared, Dropping, Ready};
@@ -856,7 +958,6 @@ mod tests {
         let legal = [
             (Declared, Backfilling),
             (Backfilling, Ready),
-            (Ready, Backfilling),
             (Declared, Dropping),
             (Backfilling, Dropping),
             (Ready, Dropping),
@@ -968,8 +1069,11 @@ mod tests {
             reg.validate_binding(NsId(16), IndexId(1), 1),
             Err(IndexBindError::StaleGeneration { bound: 1, current: 9 })
         );
-        // Only Ready rebuilds.
-        assert!(matches!(reg.rebuild(IndexId(1), 10), Err(IndexError::InvalidTransition { .. })));
+        // From every state (ADR-0216 D2), at a generation above the current.
+        assert_eq!(reg.rebuild(IndexId(1), 9), Err(IndexError::StaleGeneration));
+        assert_eq!(reg.rebuild(IndexId(1), 8), Err(IndexError::StaleGeneration));
+        reg.rebuild(IndexId(1), 10).expect("rebuild from backfilling");
+        assert_eq!(reg.get_by_id(IndexId(1)).map(|s| s.generation), Some(10));
     }
 
     #[test]

@@ -130,7 +130,8 @@ fn zero_index_tax(tally: &Cell<u64>) {
 /// A defect of the plane planted in a cell's next numbered-db index bracket:
 /// a test host's entries to the refusals only a defect reaches (ADR-0227
 /// D13, D14), so that a client's write meets them through the wire. The
-/// next write of an indexed database takes the plant, whichever entry runs it.
+/// next write of an indexed database takes the plant, whichever entry runs it;
+/// `TokenLost` is taken by the local pump's named-namespace write too.
 #[cfg(all(feature = "doc", feature = "test-support"))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BracketPlant {
@@ -487,6 +488,26 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
         Ok((span, token))
     }
 
+    /// [`Self::begin_bracket`] for the local pump's named-namespace row
+    /// (ADR-0227 D3 row 2), where a test host's planted `TokenLost` is taken
+    /// as on the numbered path, its token lost at [`Self::end_bracket`].
+    #[cfg(feature = "doc")]
+    pub(super) fn begin_local_ns_bracket(
+        &self,
+        ns: NsId,
+        keys: &[&[u8]],
+        path: Option<&PathMutation>,
+    ) -> Result<Begun<'_>, inf_wire::Refusal> {
+        #[cfg(feature = "test-support")]
+        if self.bracket_plant.get() == Some(BracketPlant::TokenLost) {
+            self.bracket_plant.set(None);
+            let begun = self.begin_bracket(ns, keys, path)?;
+            self.bracket_token_lost.set(true);
+            return Ok(begun);
+        }
+        self.begin_bracket(ns, keys, path)
+    }
+
     /// A named-namespace command's bracket, when it has one.
     #[cfg(feature = "doc")]
     fn begin_ns_bracket(
@@ -501,6 +522,13 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> Shared<O, F> {
     /// guard's exit.
     #[cfg(feature = "doc")]
     pub(super) fn end_bracket(&self, ns: NsId, begun: Option<Begun<'_>>) {
+        #[cfg(feature = "test-support")]
+        if self.bracket_token_lost.replace(false) {
+            if let Some(begun) = begun {
+                lose_token(begun);
+            }
+            return;
+        }
         if let Some((span, token)) = begun {
             self.store.borrow_mut().idx_bracket_commit(ns, token);
             drop(span);

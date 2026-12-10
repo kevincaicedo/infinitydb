@@ -1325,13 +1325,37 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         if self.boot.is_none() {
             let budget = cx.budget(GroupClass::Maintenance);
             let mut store = self.shared.store.borrow_mut();
-            if budget > 0 && !store.idx_registry().is_empty() {
+            if budget > 0 && store.idx_trim_due() {
                 let freed = store.idx_trim_tick(budget, spares);
                 if freed > 0 {
                     cx.charge(GroupClass::Maintenance, freed);
                 }
             }
         }
+    }
+
+    /// Step (1) of the tick (ADR-0227 D21 rule 1): each copy whose generation
+    /// a stop mark on the board names is parked by the lowest marking cell.
+    #[cfg(feature = "doc")]
+    fn read_stop_marks(&self, store: &mut inf_store::Keyspace) {
+        let control = self.shared.control.borrow();
+        let Some(board) = control.as_ref().map(|control| control.index_board()) else { return };
+        let ranks = store.idx_slot_ranks();
+        // The plants: a mark is read once, as a message is delivered once;
+        // the park names the reading cell.
+        #[cfg(inf_canary_ddl_fan_once)]
+        let seen = self.shared.idx_marks_seen.take();
+        store.idx_marks_read(&ranks, |slot, generation| {
+            #[cfg(inf_canary_ddl_fan_once)]
+            if seen.contains(&(slot, generation)) {
+                return None;
+            }
+            let by = board.marked_by(slot, generation)?;
+            let by = if cfg!(inf_canary_ddl_cause_names_reader) { self.shared.cell.0 } else { by };
+            Some(inf_foundation::CellId(by))
+        });
+        #[cfg(inf_canary_ddl_fan_once)]
+        self.shared.idx_marks_seen.set(board.marks_standing(seen));
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:
@@ -1344,6 +1368,18 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
         if self.boot.is_none() {
             let mut store = self.shared.store.borrow_mut();
             if !store.idx_registry().is_empty() {
+                // The cell's log for this tick: a walk that ends now ends at
+                // its last staged seq, and a word waits for the watermark to
+                // reach it (ADR-0227 D21 rule 5).
+                store.idx_note_log(self.idx_log());
+                // Step (1): the board's stop marks, before the restarts and
+                // the pick (ADR-0227 D21 rule 1).
+                self.read_stop_marks(&mut store);
+                // Step (2): its spawn borrows the store, and the program's
+                // first poll too, so this borrow ends first.
+                drop(store);
+                self.start_idx_rebuild(cx);
+                let mut store = self.shared.store.borrow_mut();
                 let budget = cx.budget(GroupClass::Maintenance);
                 if budget > 0 {
                     let slice = inf_store::BackfillBudget {
@@ -1364,13 +1400,21 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 if let Some(control) = self.shared.control.borrow().as_ref() {
                     let board = control.index_board();
                     let cell = self.shared.cell.0;
-                    // Republish every tick (ADR-0216 D7): ≤ 64 relaxed
-                    // stores, and it makes the D17 rank rule self-healing.
-                    // The ranks are derived once for the tick's three reads.
+                    // Step (4): the row as this tick reports it (ADR-0216 D7;
+                    // ADR-0227 D21 rule 1), its words and its stop marks, 0
+                    // where none is reported, each stored only where it
+                    // changed: it makes the D17 rank rule self-healing.
+                    // The ranks are derived once for the tick's reads.
                     let ranks = store.idx_slot_ranks();
+                    let mut words = [0u64; crate::control::INDEX_SLOTS];
+                    let mut marks = [0u64; crate::control::INDEX_SLOTS];
                     for (slot, generation) in store.idx_ready_reports(&ranks) {
-                        board.publish_ready(cell, slot, generation);
+                        words[slot] = generation;
                     }
+                    for (slot, generation) in store.idx_stop_reports(&ranks) {
+                        marks[slot] = generation;
+                    }
+                    board.publish_row(cell, &words, &marks);
                     for (id, slot, generation) in store.idx_fleet_candidates(&ranks) {
                         if board.fleet_ready(slot, generation) {
                             // The ADR-0216 D7 flip: monotone, per cell,
@@ -1395,6 +1439,76 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
                 }
             }
         }
+    }
+
+    /// Step (2) of the tick (ADR-0216 D6; ADR-0233 D2): where the cell
+    /// serves, its one `idx-rebuild` slot holds no task, it has the control
+    /// plane, its retry delay is over (`now` at or past it) and some request
+    /// is asked, the next one's program starts in that slot, over the
+    /// control plane read here. A cell past `Serving` starts none: its
+    /// requests go with the process (ADR-0231 D2's `Quiet` reads connection
+    /// slots, so a stop waits for no program). A held slot asks the class
+    /// for no permit, so its census row counts no pass.
+    #[cfg(feature = "doc")]
+    fn start_idx_rebuild(&self, cx: &mut LoopCx<'_>) {
+        // The plant: a stopping cell starts programs as a serving one does.
+        let stopping =
+            self.stop_phase() != StopPhase::Serving && !cfg!(inf_canary_ddl_stopping_cell_starts);
+        if stopping || self.shared.idx_rebuild_held.get() {
+            // The plant: a start due as the slot frees waits two ticks more.
+            #[cfg(inf_canary_ddl_next_starts_late)]
+            if self.shared.idx_rebuild_held.get() {
+                self.shared.idx_rebuild_late.set(2);
+            }
+            return;
+        }
+        if cx.now < self.shared.idx_rebuild_due.get() {
+            return;
+        }
+        #[cfg(test)]
+        tests::probe((1, 0));
+        // The asked check reads before the clone: a pass with nothing asked
+        // writes no count the node's cells share (L1). The loop borrows the
+        // handle; only the task that outlives the pass holds a clone.
+        if !self.shared.store.borrow().idx_rebuild_any_asked() {
+            // The plant: a slot freed with nothing asked holds no later start.
+            #[cfg(inf_canary_ddl_next_starts_late)]
+            self.shared.idx_rebuild_late.set(0);
+            return;
+        }
+        let Some(control) = self.shared.control.borrow().clone() else { return };
+        #[cfg(test)]
+        tests::probe((0, 1));
+        // The plants: a due start waits out the hold, a tick at a time; under
+        // `rebuild_late` every start is held two ticks past its first.
+        #[cfg(any(inf_canary_ddl_rebuild_late, inf_canary_ddl_next_starts_late))]
+        {
+            let late = self.shared.idx_rebuild_late.get();
+            if late > 0 {
+                self.shared.idx_rebuild_late.set(late - 1);
+                return;
+            }
+            self.shared.idx_rebuild_late.set(if cfg!(inf_canary_ddl_rebuild_late) { 2 } else { 0 });
+        }
+        tasks::spawn_idx_rebuild(cx.executor, &self.shared, control);
+    }
+
+    /// The cell's durable log as this tick reads it: the last staged seq and
+    /// the watermark, 0 and 0 on a cell without a durable plane.
+    #[cfg(feature = "doc")]
+    fn idx_log(&self) -> inf_store::IdxLog {
+        use crate::durable::ack_class::AckClasses;
+        self.shared.durable.borrow().as_ref().map_or(inf_store::IdxLog::default(), |durable| {
+            let staged = durable.staged_seq();
+            // The plant: the tick hands the keyspace its last staged seq as
+            // the watermark, so a word stands before its log's sync.
+            let synced = if cfg!(inf_canary_ddl_log_staged_as_durable) {
+                staged
+            } else {
+                durable.durable_seq()
+            };
+            inf_store::IdxLog { staged, durable: synced }
+        })
     }
 
     /// One MAINTAIN concern of `maintain`, in phase order:
@@ -1864,5 +1978,59 @@ fn release_turn<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>(
     // The plant (I36): the turn's frees reach the iteration's drain.
     if !cfg!(inf_canary_reply_turn_merged) {
         drain_step(shared, RetainedStep::ReleaseTurn, cx.now, queued);
+    }
+}
+
+#[cfg(all(test, feature = "doc"))]
+mod tests {
+    //! Step (2)'s steady state (ADR-0233 D2): the loop borrows the node-shared
+    //! control handle, and only the task that outlives the pass clones it.
+
+    use core::cell::Cell;
+
+    use inf_store::{IndexId, IndexKeyType, IndexSpec, IndexState, NsId, NsMode, NsSpec};
+
+    use crate::plane::wire_rig::Rig;
+
+    thread_local! {
+        /// Step (2)'s passes past its delay and the control handle's clones
+        /// among them, on this test's thread (the rig runs every cell on it).
+        static PROBE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    /// Step (2)'s count: a pass past its delay, or a clone of the handle.
+    pub(super) fn probe((passes, clones): (u64, u64)) {
+        let (p, c) = PROBE.get();
+        PROBE.set((p + passes, c + clones));
+    }
+
+    /// A copy declared on cell 0 of two, nothing asked: cell 1 holds none, so
+    /// it never reads `Ready` and no word reaches the writer. Past its delay at
+    /// every pass, step (2) reads the asked mask and returns before the clone,
+    /// so no pass writes the count every cell shares (L1). Red where the clone
+    /// precedes the check: every pass clones.
+    #[test]
+    fn a_pass_with_nothing_asked_clones_no_control_handle() {
+        let ns = NsId(21);
+        let spec = NsSpec {
+            id: ns,
+            name: b"lane".to_vec(),
+            mode: NsMode::Memory,
+            fsync: None,
+            policy: None,
+            maxmemory: None,
+            tier: None,
+        };
+        PROBE.set((0, 0));
+        let mut rig = Rig::with_control(2, &[spec]);
+        let program = inf_doc::path::compile(b"$.tag").expect("a path").as_bytes().to_vec();
+        let key_type = IndexKeyType::Utf8;
+        let (id, generation, state) = (IndexId(1), 1, IndexState::Declared);
+        let index = IndexSpec { id, generation, ns, name: b"i".to_vec(), program, key_type, state };
+        rig.cells[0].plane.shared.store.borrow_mut().idx_create(index).expect("a declaration");
+        rig.rounds(16);
+        let (passes, clones) = PROBE.get();
+        assert!(passes > 0, "VACUOUS: step (2) never passed its delay");
+        assert_eq!(clones, 0, "{passes} passes with nothing asked cloned the handle");
     }
 }

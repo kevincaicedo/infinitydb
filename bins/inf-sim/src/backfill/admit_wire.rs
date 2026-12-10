@@ -4,8 +4,11 @@
 //! unchanged by it. A flood is the client's own input; the two `Reserve`
 //! classes are their fault points (`idx_reserve_refuse`, `idx_heap_full`);
 //! `NoBracket` and the lost bracket whose window the last two meet are the
-//! plane's planted defects ([`BracketPlant`]); the walking window is the
-//! rebuild's apply on cell 0 ([`ServerPlane::idx_rebuild`]), and its walk's
+//! plane's planted defects ([`BracketPlant`]); the stopped window is the lost
+//! bracket's request stuck, the node's generation counter at its last value
+//! when cell 0's own program asks it for one (ADR-0216 D6); the walking
+//! window is the rebuild's apply on cell 0 ([`ServerPlane::idx_rebuild`]),
+//! which clears the stuck request, and its walk's
 //! end reopens the index. Every row asserts its own engagement, and `INFO`'s
 //! counters on cell 0 move by the leg's refusals.
 //!
@@ -14,7 +17,7 @@
 use inf_foundation::fault::{self, FaultSpec};
 use inf_foundation::time::Clock;
 use inf_server::BracketPlant;
-use inf_store::IdxCounters;
+use inf_store::{IdxCounters, RebuildRequest};
 
 use super::{
     BackfillReport, BackfillScenario, CellId, MiniClient, Node, Rc, SimDisk, SlotRouter,
@@ -283,13 +286,23 @@ fn reserve_rows(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillRepor
 }
 
 /// `NoBracket` by a write the plane runs unbracketed; then a bracket whose
-/// token the plane loses, and the stopped window its guard's exit opens.
+/// token the plane loses on the `Ready` index, and the stopped window: the
+/// node's generation counter at its last value, cell 0's own program for the
+/// rebuild the loss asks ends spent, and its request stuck (ADR-0216 D6).
 fn bracket_rows(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillReport) {
     let document = br#"{"t":["bracket"]}"#;
     let unbracketed =
         |node: &mut Node| node.plane_mut(0).plant_index_bracket(BracketPlant::Unbracketed);
     let taken = |node: &Node, _: &IdxCounters| plant_taken(node);
     wire.refused(node, report, ("no-bracket", BRACKET), document, unbracketed, taken);
+    let spent = inf_store::limits::INDEX_GENERATIONS_EXHAUSTED;
+    let counter = node.control.set_index_generation_counter(spent);
+    lost_and_stuck(wire, node, report);
+    node.control.set_index_generation_counter(counter);
+}
+
+/// The lost bracket, then the stopped window once cell 0's request is stuck.
+fn lost_and_stuck(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillReport) {
     let lost_before = node.plane(0).keyspace().idx_counters_total().bracket_lost;
     node.plane_mut(0).plant_index_bracket(BracketPlant::TokenLost);
     let key = wire.key("lost", 0);
@@ -304,6 +317,20 @@ fn bracket_rows(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillRepor
     }
     if lost != 1 {
         report.violations.push(format!("admit wire leg VACUOUS lost-bracket: {lost} lost, not 1"));
+    }
+    let request =
+        |node: &Node| node.plane(0).keyspace().idx_rebuild_request(inf_store::NsId(0), TRIM_INDEX);
+    let attempts = node.plane(0).keyspace().idx_counters_total().rebuild_attempts;
+    for _ in 0..STEPS_MAX {
+        if request(node) == Some(RebuildRequest::Stuck) || step(wire, node, report).is_none() {
+            break;
+        }
+    }
+    let started = node.plane(0).keyspace().idx_counters_total().rebuild_attempts - attempts;
+    if request(node) != Some(RebuildRequest::Stuck) || started > 1 {
+        let what = format!("{:?} after {started} programs", request(node));
+        let line = format!("admit wire leg VACUOUS: the stopped window's request reads {what}");
+        return report.violations.push(line);
     }
     let document = br#"{"t":["stopped"]}"#;
     wire.refused(node, report, ("stopped-window", LIMIT), document, |_| {}, stopped_engaged);
@@ -390,4 +417,138 @@ fn step(wire: &mut Wire<'_>, node: &mut Node, report: &mut BackfillReport) -> Op
     }
     report.scheduler_steps += 1;
     Some(())
+}
+
+/// A first walk's loss at the wire (ADR-0216 D5; ADR-0227 D13 step 3, D14's
+/// restated rows): cell 0's walk of `$.price` is rebuilt there and,
+/// half done, a bracket on it is lost. The lost write answers `+OK`; a write
+/// that meets the index in the same iteration answers the walking window, the
+/// document unchanged. The cell's next tick restarts the walk at its
+/// generation, once, and a walk begun after the loss ends, reopens the index,
+/// admits the write, and leaves its truth.
+pub(super) fn first_backfill_leg(
+    scenario: &BackfillScenario,
+    node: &mut Node,
+    (rng, clock, disk): (&mut SplitMix64, &Rc<VirtualClock>, &SimDisk),
+    ns: inf_store::NsId,
+    report: &mut BackfillReport,
+) {
+    let clients = [0, 0].map(|cell| MiniClient::connect(node, cell));
+    let router = SlotRouter::new_contiguous(scenario.cells);
+    let step_ns_max = scenario.step_ns_max;
+    let cells = scenario.cells;
+    let mut wire = Wire { cells, router, clients, rng, clock, disk, step_ns_max };
+    let used = wire.call(node, report, 0, &[b"INF.NS", b"USE", b"bf"]);
+    if used.as_deref() != Some(b"+OK\r\n".as_slice()) {
+        report.violations.push(format!("first-backfill: INF.NS USE bf answered {used:?}"));
+        return;
+    }
+    let key = (0..scenario.docs).map(super::key_of).find(|k| wire.router.is_local(k, CellId(0)));
+    let Some(key) = key else { return report.violations.push("first-backfill: no key".into()) };
+    let before = counters(node);
+    if let Err(refused) = node.plane_mut(0).idx_rebuild(FIRST_BACKFILL) {
+        return report.violations.push(format!("first-backfill: rebuild refused: {refused:?}"));
+    }
+    let walking = |node: &Node| {
+        let phase = node.plane(0).keyspace().idx_phase(ns, FIRST_BACKFILL);
+        matches!(phase, Some(inf_store::AttachState::Building(_)))
+    };
+    for _ in 0..STEPS_MAX {
+        if walking(node) || step(&mut wire, node, report).is_none() {
+            break;
+        }
+    }
+    if !walking(node) {
+        return report.violations.push("first-backfill VACUOUS: cell 0's walk never began".into());
+    }
+    if lost_and_refused(&mut wire, node, &key, report) {
+        restarted_and_admitted(&mut wire, node, (ns, &key), &before, report);
+    }
+}
+
+/// The index the first-backfill leg rebuilds on cell 0: `$.price`, `bf`'s.
+const FIRST_BACKFILL: inf_store::IndexId = inf_store::IndexId(1);
+
+/// The lost write and the probe, pipelined on one connection and delivered
+/// whole, so cell 0 runs both in one iteration before its MAINTAIN: `+OK`,
+/// then the walking window, the document as the lost write left it. The
+/// replies wait for the namespace's sync, by which the restart may have
+/// walked: that the interrupted walk reports nothing is the store's row
+/// (`index_prospect`). `false` on a stall.
+fn lost_and_refused(
+    wire: &mut Wire<'_>,
+    node: &mut Node,
+    key: &[u8],
+    report: &mut BackfillReport,
+) -> bool {
+    let lost_before = counters(node).bracket_lost;
+    let delivery = node.nets[0].borrow_mut().deliver_whole();
+    node.plane_mut(0).plant_index_bracket(BracketPlant::TokenLost);
+    wire.clients[0].send(node, &[b"JSON.SET", key, b"$.price", b"7"]);
+    wire.clients[0].send(node, &[b"JSON.SET", key, b"$.price", b"8"]);
+    let mut replies = Vec::new();
+    for _ in 0..STEPS_MAX {
+        while let Some(reply) = wire.clients[0].recv(node) {
+            replies.push(reply);
+        }
+        if replies.len() == 2 || step(wire, node, report).is_none() {
+            break;
+        }
+    }
+    node.nets[0].borrow_mut().restore_delivery(delivery);
+    let [lost, probe] = replies.as_slice() else {
+        report.violations.push("first-backfill: a write stalled".into());
+        return false;
+    };
+    judge(report, "first-backfill-lost", 0, lost, b"+OK\r\n");
+    judge(report, "first-backfill-window", 0, probe, BUSY);
+    if counters(node).bracket_lost != lost_before + 1 {
+        report.violations.push("first-backfill VACUOUS: the write lost no bracket".into());
+    }
+    let price = wire.call(node, report, 0, &[b"JSON.GET", key, b"$.price"]);
+    if price.as_deref() != Some(b"$3\r\n[7]\r\n".as_slice()) {
+        report.violations.push(format!("first-backfill: the refused write wrote: {price:?}"));
+    }
+    true
+}
+
+/// Steps until cell 0's window closes; then one restart was counted, the
+/// cell reads `Ready`, a write that meets the index is admitted, and the tree
+/// equals the derivation off the cell's own documents.
+fn restarted_and_admitted(
+    wire: &mut Wire<'_>,
+    node: &mut Node,
+    (ns, key): (inf_store::NsId, &[u8]),
+    before: &IdxCounters,
+    report: &mut BackfillReport,
+) {
+    let open = |node: &Node| node.plane(0).keyspace().idx_counters_total().lost_rebuilding > 0;
+    for _ in 0..STEPS_MAX {
+        if !open(node) || step(wire, node, report).is_none() {
+            break;
+        }
+    }
+    if open(node) {
+        let never = "first-backfill-reopen: the restart never reopened the index";
+        return report.violations.push(never.into());
+    }
+    let restarts = counters(node).cell_restarts.wrapping_sub(before.cell_restarts);
+    if restarts != 1 {
+        report.violations.push(format!("first-backfill VACUOUS: {restarts} restarts, not 1"));
+    }
+    let state = node.plane(0).keyspace().idx_registry().cell_state(FIRST_BACKFILL);
+    if state != Some(inf_store::IndexState::Ready) {
+        report.violations.push(format!("first-backfill: the restarted walk left {state:?}"));
+    }
+    let Some(reply) = wire.call(node, report, 0, &[b"JSON.SET", key, b"$.price", b"8"]) else {
+        return;
+    };
+    judge(report, "first-backfill-reopened", 0, &reply, b"+OK\r\n");
+    let program = inf_doc::path::compile(b"$.price").expect("a path");
+    let ks = node.plane(0).keyspace();
+    let truth =
+        super::cell_truth(&ks, ns, &program, inf_store::IndexKeyType::F64, wire.clock.now());
+    if super::cell_tree(&ks, ns, FIRST_BACKFILL) != truth {
+        report.violations.push("first-backfill: the restarted walk's tree is not its truth".into());
+    }
 }

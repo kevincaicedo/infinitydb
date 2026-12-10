@@ -37,7 +37,8 @@ pub(super) fn handle_fabric_op<O: PlaneObserver + 'static, F: SegmentFs + Clone 
         | Op::Reply { .. }
         | Op::AdoptConn { .. }
         | Op::StreamStep { .. }
-        | Op::StreamResult { .. }) => {
+        | Op::StreamResult { .. }
+        | Op::IdxLeg { .. }) => {
             handle_fabric_leaf(shared, now, from, leaf, scratch, staged, orphans)
         }
     }
@@ -64,7 +65,8 @@ fn drop_nested_batch<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static>
             | Op::Reply { .. }
             | Op::AdoptConn { .. }
             | Op::StreamStep { .. }
-            | Op::StreamResult { .. } => dropped += 1,
+            | Op::StreamResult { .. }
+            | Op::IdxLeg { .. } => dropped += 1,
         }
     }
     shared.nested_batch_ops_dropped.set(shared.nested_batch_ops_dropped.get() + dropped);
@@ -230,6 +232,10 @@ fn handle_fabric_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static
         // No stream table exists in this build: a progress frame from a peer
         // is a protocol violation, counted and dropped (ADR-0212 D4).
         Op::StreamStep { .. } | Op::StreamResult { .. } => note_stream_unowned(shared),
+        // A leg of an index DDL program (ADR-0216 D3).
+        Op::IdxLeg { token, leg } => {
+            super::idx_ddl::handle_leg(shared, from, token, leg, scratch, staged);
+        }
         Op::AdoptConn { token, fd } => {
             // ADR-0128: a peer's accepted socket becomes this cell's once
             // the drain ends (admission needs the loop context); the ack
@@ -578,7 +584,8 @@ pub(super) fn stage_or_handle<O: PlaneObserver + 'static, F: SegmentFs + Clone +
         | Op::Reply { .. }
         | Op::AdoptConn { .. }
         | Op::StreamStep { .. }
-        | Op::StreamResult { .. }) => stage_or_handle_leaf(
+        | Op::StreamResult { .. }
+        | Op::IdxLeg { .. }) => stage_or_handle_leaf(
             shared,
             now,
             from,
@@ -637,7 +644,8 @@ fn stage_or_handle_leaf<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'stat
         | Op::Reply { .. }
         | Op::AdoptConn { .. }
         | Op::StreamStep { .. }
-        | Op::StreamResult { .. }) => {
+        | Op::StreamResult { .. }
+        | Op::IdxLeg { .. }) => {
             flush_apply_stage(shared, stage, stage_bytes, scratch, staged);
             handle_fabric_leaf(shared, now, from, other, scratch, staged, orphans);
         }

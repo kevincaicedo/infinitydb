@@ -464,6 +464,62 @@ impl DropPersisted {
     }
 }
 
+/// A leg's epoch, once the catalog word covers it (ADR-0189 D4): the
+/// writer answered it, after its `META` write returned. Epoch 0 is never
+/// answered (epochs count from 1).
+fn leg_epoch(epoch: u64, word: &CatalogWord) -> Result<u64, NotDurable> {
+    if epoch == 0 || !word.covers(epoch) {
+        return Err(NotDurable { epoch, word: word.load() });
+    }
+    Ok(epoch)
+}
+
+impl IndexDeclared {
+    /// A peer's receipt for the apply leg of the `Create` of `pair` the
+    /// origin fanned at `epoch` (ADR-0216 D3): as
+    /// [`DropPersisted::from_leg`], the word covers the epoch.
+    ///
+    /// # Errors
+    /// [`NotDurable`] when the word is below `epoch`, or `epoch` is 0.
+    pub fn from_leg(
+        pair: IndexPair,
+        epoch: u64,
+        word: &CatalogWord,
+    ) -> Result<IndexDeclared, NotDurable> {
+        Ok(IndexDeclared { pair, epoch: leg_epoch(epoch, word)? })
+    }
+}
+
+impl IndexRetired {
+    /// A peer's receipt for the apply leg of the `Retire` of `pair`, as
+    /// [`IndexDeclared::from_leg`].
+    ///
+    /// # Errors
+    /// [`NotDurable`] when the word is below `epoch`, or `epoch` is 0.
+    pub fn from_leg(
+        pair: IndexPair,
+        epoch: u64,
+        word: &CatalogWord,
+    ) -> Result<IndexRetired, NotDurable> {
+        Ok(IndexRetired { pair, epoch: leg_epoch(epoch, word)? })
+    }
+}
+
+impl IndexRebuilt {
+    /// A peer's receipt for the apply leg of `rebuild`, as
+    /// [`IndexDeclared::from_leg`].
+    ///
+    /// # Errors
+    /// [`NotDurable`] when the word is below `epoch`, or `epoch` is 0.
+    pub fn from_leg(
+        rebuild: IndexRebuild,
+        epoch: u64,
+        word: &CatalogWord,
+    ) -> Result<IndexRebuilt, NotDurable> {
+        Ok(IndexRebuilt { rebuild, epoch: leg_epoch(epoch, word)? })
+    }
+}
+
 /// What a cell's keyspace held when it applied a `DROP` (ADR-0189 D4,
 /// D5): the namespace it removed, or nothing, which is a peer that never
 /// applied its `CREATE` leg or a rollback whose origin never applied its

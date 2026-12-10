@@ -35,7 +35,10 @@ use inf_store::{
 };
 use inf_wire::{Domain, Refusal};
 
-use super::{CatalogWriter, ControlHandle, ControlMsg, DdlGauges, DdlTicket, IndexBoard, Ordering};
+use super::{
+    CatalogWriter, ControlHandle, ControlMsg, DdlGauges, DdlTicket, INDEX_SLOTS, IndexBoard,
+    Ordering,
+};
 use crate::limits::READINESS_PAIRS_PER_SWAP_MAX;
 
 /// A declaration delta and the writer half of its answer slot: one index
@@ -139,6 +142,17 @@ impl DdlTicket {
 }
 
 impl ControlHandle {
+    /// Stores `next` as the index generation counter a program reads under
+    /// the ticket, answering the value it replaced: a test host's entry to
+    /// the spent counter, [`INDEX_GENERATIONS_EXHAUSTED`], its last value,
+    /// which a data directory reaches only once its last generation is
+    /// declared. The writer's next accepted delta stores its book's value
+    /// over it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_index_generation_counter(&self, next: u64) -> u64 {
+        self.index_counters.generation.swap(next, Ordering::AcqRel)
+    }
+
     /// Asks the writer to declare `declaration` (ADR-0216 D3 step 3); the
     /// token reads the answer. The two reservations prove the program holds
     /// the ticket and that neither counter is spent; they do not bind the
@@ -200,6 +214,79 @@ impl ControlHandle {
 }
 
 impl IndexBoard {
+    pub(super) fn stop_at(&self, cell: u16, slot: usize) -> &AtomicU64 {
+        let _ = self.at(cell, slot);
+        &self.stops[usize::from(cell) * INDEX_SLOTS + slot]
+    }
+
+    /// The tick's step (4) on `cell`'s row (ADR-0216 D7, ADR-0227 D21): each
+    /// slot's word and mark as this tick reports them, 0 where it reports
+    /// none, so a word or a mark no longer reported is cleared. A word is
+    /// stored only where it changed, so the steady state rewrites no line
+    /// the other cells' reads share. Answers the words stored.
+    pub fn publish_row(
+        &self,
+        cell: u16,
+        words: &[u64; INDEX_SLOTS],
+        marks: &[u64; INDEX_SLOTS],
+    ) -> u32 {
+        let mut stored = 0;
+        for slot in 0..INDEX_SLOTS {
+            stored += store_changed(self.at(cell, slot), words[slot]);
+            stored += store_changed(self.stop_at(cell, slot), marks[slot]);
+        }
+        stored
+    }
+
+    /// The stop mark `cell` holds at `slot` (0 = none).
+    #[must_use]
+    pub fn stop_generation(&self, cell: u16, slot: usize) -> u64 {
+        self.stop_at(cell, slot).load(Ordering::Acquire)
+    }
+
+    /// The lowest cell whose stop mark at `slot` names `generation`: a
+    /// generation is never reused (ADR-0216 D4), so a mark names one
+    /// generation of one index on any slot.
+    #[must_use]
+    pub fn marked_by(&self, slot: usize, generation: u64) -> Option<u16> {
+        // The plant: any mark at the slot answers, of whatever generation, so
+        // a copy of another generation parks (ADR-0227 D21 rule 1).
+        let named = |mark: u64| {
+            if cfg!(inf_canary_ddl_fan_ignores_generation) { mark != 0 } else { mark == generation }
+        };
+        (0..self.cells).find(|&cell| named(self.stop_generation(cell, slot)))
+    }
+
+    /// The `inf_canary_ddl_fan_once` plant's memory: `seen` with every
+    /// `(slot, generation)` a mark stands for now.
+    #[cfg(inf_canary_ddl_fan_once)]
+    pub fn marks_standing(&self, mut seen: Vec<(usize, u64)>) -> Vec<(usize, u64)> {
+        for cell in 0..self.cells {
+            for slot in 0..INDEX_SLOTS {
+                let mark = (slot, self.stop_generation(cell, slot));
+                if mark.1 != 0 && !seen.contains(&mark) {
+                    seen.push(mark);
+                }
+            }
+        }
+        seen
+    }
+
+    /// A `DROP`'s or a `REBUILD`'s apply on `cell` (ADR-0227 D21 rule 1):
+    /// a word or a mark goes with its generation, every slot whose
+    /// generation is not `live(slot)`'s; the rest stand until the next tick.
+    pub fn retire_stale(&self, cell: u16, live: impl Fn(usize) -> u64) {
+        for slot in 0..INDEX_SLOTS {
+            let generation = live(slot);
+            if self.cell_ready_generation(cell, slot) != generation {
+                self.at(cell, slot).store(0, Ordering::Release);
+            }
+            if self.stop_generation(cell, slot) != generation {
+                self.stop_at(cell, slot).store(0, Ordering::Release);
+            }
+        }
+    }
+
     /// Every slot's hint from `book`, whole: a slot is a rank, so a record
     /// that leaves moves the ranks after it (ADR-0216 D20).
     fn publish_hints(&self, book: &IndexBook) {
@@ -207,6 +294,16 @@ impl IndexBoard {
             word.store(book.hint(slot), Ordering::Release);
         }
     }
+}
+
+/// Stores `value` in `word` where it differs, answering 1, else 0. A row has
+/// one writer, its cell, so its own last store is what the load reads.
+fn store_changed(word: &AtomicU64, value: u64) -> u32 {
+    if word.load(Ordering::Relaxed) == value {
+        return 0;
+    }
+    word.store(value, Ordering::Release);
+    1
 }
 
 impl DdlGauges {
@@ -405,5 +502,44 @@ impl CatalogWriter {
     /// The hint of the book as `META` now holds it.
     pub(super) fn publish_hints(&self) {
         self.handle.index_board.publish_hints(&self.book);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IndexBoard;
+
+    /// A mark names its generation alone (ADR-0227 D21 rule 1): a copy of
+    /// another generation of the index reads no mark, the lowest marking cell
+    /// answers for its own. Planted, any mark answers
+    /// (`inf_canary_ddl_fan_ignores_generation`).
+    #[test]
+    fn a_stop_mark_names_its_generation_alone() {
+        let board = IndexBoard::new(3);
+        let (slot, stopped) = (5, 7);
+        let mut marks = [0u64; super::INDEX_SLOTS];
+        marks[slot] = stopped;
+        board.publish_row(2, &[0; super::INDEX_SLOTS], &marks);
+        board.publish_row(1, &[0; super::INDEX_SLOTS], &marks);
+        assert_eq!(board.marked_by(slot, stopped), Some(1), "the lowest marking cell answers");
+        assert_eq!(board.marked_by(slot, stopped + 1), None, "a mark parks no other generation");
+        assert_eq!(board.marked_by(slot + 1, stopped), None, "nor another slot");
+    }
+
+    /// A row is stored where it changed (ADR-0227 D21 rule 1): a tick that
+    /// reports what the last reported stores no word, so the steady state
+    /// rewrites no line a reader shares; a word that moves is stored alone.
+    #[test]
+    fn a_row_stores_only_the_words_that_changed() {
+        let board = IndexBoard::new(2);
+        let (mut words, mut marks) = ([0u64; super::INDEX_SLOTS], [0u64; super::INDEX_SLOTS]);
+        words[3] = 9;
+        marks[4] = 8;
+        assert_eq!(board.publish_row(1, &words, &marks), 2, "the first report stores both");
+        assert_eq!(board.publish_row(1, &words, &marks), 0, "the same row stores nothing");
+        words[3] = 0;
+        assert_eq!(board.publish_row(1, &words, &marks), 1, "a word that moves is stored");
+        assert_eq!(board.cell_ready_generation(1, 3), 0, "and reads as stored");
+        assert_eq!(board.marked_by(4, 8), Some(1), "the mark that did not move stands");
     }
 }

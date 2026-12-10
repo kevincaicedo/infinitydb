@@ -634,14 +634,50 @@ const _: () = assert!(
     "the shadow class holds every tiered namespace's reads in flight"
 );
 
-/// The plane's task classes' caps on one cell (ADR-0177 D2): `conn` at the
+/// `idx-rebuild` tasks one cell holds (ADR-0233 D1, D2): one, a const, not
+/// derived. Each runs the cell's own `REBUILD` program for a request its
+/// MAINTAIN found asked, made under a permit and ending with its program;
+/// every index DDL program holds the node's one DDL ticket, so a second slot
+/// would only park a second program on it. Census name `idx-rebuild-tasks`,
+/// filled while serving. Unit: tasks per cell. Owner: MAINTAIN's step (2).
+/// Crossing: pace — step (2) starts nothing, the request stays asked and
+/// answers `CapacityBusy(Index)`, counted in `idx_rebuild_requests_waiting`.
+pub const IDX_REBUILD_TASKS: Cap = Cap::entries::<1>("idx-rebuild-tasks", CapFill::Serving);
+
+/// Gate units one `idx-rebuild` task holds (ADR-0233 D4): one, taken with
+/// its permit in the same step and returned when its program ends; each fan
+/// of the program awaits a leg's reply before it sends the next. Unit: gate
+/// units per task. Owner: the fabric gate. Crossing: pace — a fan sends one
+/// leg at a time.
+pub const GATE_UNITS_PER_IDX_REBUILD_TASK: u32 = 1;
+
+/// The floor of [`IDX_REBUILD_RETRY`]: 100 ms of the loop's injected clock.
+/// No build or test passes a delay below it (a const assertion).
+pub const IDX_REBUILD_RETRY_MIN: Nanos = Nanos::from_millis(100);
+
+/// A cell's retry delay after its own rebuild program was refused (ADR-0216
+/// D6): 1 s of the loop's injected monotonic clock, from the refusal to the
+/// cell's next program, whichever request is next. Unit: nanoseconds per
+/// cell. Owner: MAINTAIN's step (2), which starts no program before it
+/// passes (inclusive). Crossing: pace — the cell's requests wait asked and
+/// answer `CapacityBusy(Index)`; a refusal no retry clears (a spent
+/// generation counter) is `Stuck`, `LimitReached(Index)`.
+pub const IDX_REBUILD_RETRY: Nanos = Nanos::from_millis(1_000);
+
+const _: () = assert!(
+    IDX_REBUILD_RETRY.0 >= IDX_REBUILD_RETRY_MIN.0,
+    "the rebuild retry delay is at least its floor"
+);
+
+/// The plane's task classes' caps on one cell (ADR-0233 D2): `conn` at the
 /// cell's connection share; the three peer pumps' at `cells − 1`, 1 and 1,
-/// none at one cell; `compact` and `shadow` at their consts.
+/// none at one cell; `compact`, `shadow` and `idx-rebuild` at their consts.
 pub(crate) struct PlaneTaskCaps {
     pub(crate) conn: Cap,
     pub(crate) peers: Option<PeerTaskCaps>,
     pub(crate) compact: Cap,
     pub(crate) shadow: Cap,
+    pub(crate) idx_rebuild: Cap,
 }
 
 /// The peer pumps' caps of a cell with peers.
@@ -676,7 +712,13 @@ pub(crate) const fn plane_task_caps(
             Some(PeerTaskCaps { ns_apply, owner_pub: OWNER_PUB_TASKS, gated: GATED_TASKS })
         }
     };
-    Ok(PlaneTaskCaps { conn, peers, compact: COMPACT_TASKS, shadow: SHADOW_TASKS })
+    Ok(PlaneTaskCaps {
+        conn,
+        peers,
+        compact: COMPACT_TASKS,
+        shadow: SHADOW_TASKS,
+        idx_rebuild: IDX_REBUILD_TASKS,
+    })
 }
 
 /// Every task class's ceiling, as one cell of the most cells and the largest share holds them:
@@ -690,14 +732,18 @@ const TASK_CEILINGS: PlaneTaskCaps = PlaneTaskCaps {
     }),
     compact: COMPACT_TASKS,
     shadow: SHADOW_TASKS,
+    idx_rebuild: IDX_REBUILD_TASKS,
 };
 
 /// The task slots of a cell of `caps`: every class's cap, each named, so a class the struct
 /// gains is a compile error here and in [`TASK_CEILINGS`] until it is counted. Each cap is at
 /// most its ceiling, so the sum is at most [`WAIT_NODES_MAX`]'s, which the compiler evaluates.
 const fn task_slots(caps: &PlaneTaskCaps) -> u32 {
-    let PlaneTaskCaps { conn, peers, compact, shadow } = caps;
-    let mut slots = conn.entries_max() + compact.entries_max() + shadow.entries_max();
+    let PlaneTaskCaps { conn, peers, compact, shadow, idx_rebuild } = caps;
+    let mut slots = conn.entries_max()
+        + compact.entries_max()
+        + shadow.entries_max()
+        + idx_rebuild.entries_max();
     if let Some(PeerTaskCaps { ns_apply, owner_pub, gated }) = peers {
         slots += ns_apply.entries_max() + owner_pub.entries_max() + gated.entries_max();
     }
@@ -880,18 +926,21 @@ pub(crate) const TEST_WAIT_NODES: Cap = Cap::entries::<64>("test-wait-nodes", Ca
 /// the next, so a fan wider than this runs in windows.
 pub const GATE_UNITS_PER_CONN_TASK: u32 = 32;
 
-/// The units a cell's fabric gate issues to its tasks (ADR-0177 D2, D4):
-/// `Σ T_j × W_j`, 32 a `conn` slot and `cells − 1` for the `owner-pub`
-/// pump; the other classes send nothing. Every class is named, so a class
-/// the caps gain is a compile error here until its units are counted.
+/// The units a cell's fabric gate issues to its tasks (ADR-0233 D2, D4):
+/// `Σ T_j × W_j`, 32 a `conn` slot, `cells − 1` for the `owner-pub` pump and
+/// one an `idx-rebuild` slot, at every cell count, one cell too, so a granted
+/// permit always finds its unit; the other classes send nothing. Every class
+/// is named, so a class the caps gain is a compile error here until its
+/// units are counted.
 pub(crate) const fn gate_units(caps: &PlaneTaskCaps) -> u32 {
-    let PlaneTaskCaps { conn, peers, compact: _, shadow: _ } = caps;
-    let conn = conn.entries_max() * GATE_UNITS_PER_CONN_TASK;
+    let PlaneTaskCaps { conn, peers, compact: _, shadow: _, idx_rebuild } = caps;
+    let own = conn.entries_max() * GATE_UNITS_PER_CONN_TASK
+        + idx_rebuild.entries_max() * GATE_UNITS_PER_IDX_REBUILD_TASK;
     match peers {
-        None => conn,
+        None => own,
         // The `owner-pub` pump's one unit per peer, its own slots aside: the
         // `ns-apply` class's `cells − 1` slots. `gated` sends nothing.
-        Some(PeerTaskCaps { ns_apply, owner_pub: _, gated: _ }) => conn + ns_apply.entries_max(),
+        Some(PeerTaskCaps { ns_apply, owner_pub: _, gated: _ }) => own + ns_apply.entries_max(),
     }
 }
 

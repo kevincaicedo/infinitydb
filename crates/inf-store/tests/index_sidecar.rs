@@ -676,6 +676,56 @@ fn empty_converged_tree_loads_from_its_final_section() {
     assert_eq!(ks2.idx_sidecar_info().loaded, 4);
 }
 
+/// A copy seeded from a sidecar converges at `commit_ready`, its cell
+/// machine `Ready`, while its replica reads `Backfilling` until the fleet's
+/// flip (ADR-0216 D8): a loss there restarts this cell's walk, at the same
+/// generation, and asks no node-wide rebuild (ADR-0216 D5). Planted, the
+/// settle reads the cell machine (`inf_canary_ddl_loss_reads_cell_scope`).
+#[test]
+fn a_loss_on_a_sidecar_seeded_copy_before_the_flip_restarts_its_walk() {
+    let mut ks1 = durable_keyspace();
+    declare_indexes(&mut ks1);
+    let now = Nanos(1_000_000_000);
+    backfill_to_convergence(&mut ks1, now);
+    let (fs, path) = emit_sidecars(&mut ks1, 7, |_| {}, |meta| meta);
+    let mut ks2 = rebooted(&ks1, &[], now);
+    let mut loader = SidecarLoader::default();
+    load_sections(&mut loader, &mut ks2, &fs, &path);
+    loader.finish_load(&mut ks2);
+    let rows = loader.commit_ready(&mut ks2);
+    assert_eq!(rows.len(), INDEXES.len(), "VACUOUS: a copy was not seeded");
+    for &(id, ..) in INDEXES {
+        let id = IndexId(id);
+        let registry = ks2.idx_registry();
+        assert_eq!(registry.cell_state(id), Some(IndexState::Ready), "VACUOUS: seeded {id:?}");
+        let catalog = registry.get_by_id(id).expect("live").state;
+        assert_eq!(catalog, IndexState::Backfilling, "VACUOUS: unflipped {id:?}");
+    }
+    let doc = parse(r#"{"price":1.5,"name":"a","qty":1,"tags":["x"]}"#);
+    ks2.idx_bracket_enter(NS).expect("the guard is free");
+    let bracket = ks2.idx_bracket_begin(NS, &[b"k"], None).expect("the pre-half admits");
+    let store = ks2.ns_store_mut(NS).expect("registered");
+    let canonical = CanonicalDoc::validate(&doc).expect("canonical fixture");
+    store.json_set(b"k", &canonical, Default::default(), now).expect("set");
+    std::mem::forget(bracket);
+    ks2.idx_bracket_exit(NS);
+    for &(id, ..) in INDEXES {
+        let request = ks2.idx_rebuild_request(NS, IndexId(id));
+        assert_eq!(request, Some(inf_store::RebuildRequest::Restart), "{id}: a restart, no ask");
+    }
+    let born: Vec<u64> = INDEXES
+        .iter()
+        .map(|&(id, ..)| ks2.idx_registry().get_by_id(IndexId(id)).expect("live").generation)
+        .collect();
+    backfill_to_convergence(&mut ks2, now);
+    for (&(id, ..), born) in INDEXES.iter().zip(born) {
+        let registry = ks2.idx_registry();
+        assert_eq!(registry.get_by_id(IndexId(id)).expect("live").generation, born, "{id}");
+        assert_eq!(registry.cell_state(IndexId(id)), Some(IndexState::Ready), "{id} walked");
+    }
+    assert_eq!(ks2.idx_counters_total().cell_restarts, 4, "one restart a copy");
+}
+
 // ---- legs 2–8: the discard vocabulary --------------------------------------
 
 /// Runs a full crash cycle with `rewrite` corrupting index 1's stream

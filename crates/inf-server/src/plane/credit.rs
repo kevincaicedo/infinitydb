@@ -585,7 +585,7 @@ impl PlaneFabric {
 }
 
 /// One data op that costs one credit: built only as an `Apply`, an
-/// `ApplyNs` or an `AdoptConn`, the shapes the plane's general funnels send,
+/// `ApplyNs`, an `AdoptConn` or an `IdxLeg`, the shapes the plane's general funnels send,
 /// never a `Batch` (one credit per member) or a `Reply` (credit-free, sent
 /// through `reply`), so the reserve's guard is one comparison and no cost
 /// is copied here. Its [`PairCharge`] is measured once, as it is built.
@@ -625,6 +625,11 @@ impl<'a> PointOp<'a> {
         PointOp::new(Op::AdoptConn { token, fd })
     }
 
+    /// A leg of an index DDL program (ADR-0216 D3).
+    pub(super) fn idx_leg(token: FabricToken, leg: inf_fabric::IdxLeg<'a>) -> PointOp<'a> {
+        PointOp::new(Op::IdxLeg { token, leg })
+    }
+
     /// The op under `token`, the key of this attempt's holder: a send that
     /// parked for a credit stamps its next key on the op it built once, so
     /// its arguments are never built or copied again. The token is fixed
@@ -633,7 +638,8 @@ impl<'a> PointOp<'a> {
         match &mut self.op {
             Op::Apply { token: at, .. }
             | Op::ApplyNs { token: at, .. }
-            | Op::AdoptConn { token: at, .. } => *at = token,
+            | Op::AdoptConn { token: at, .. }
+            | Op::IdxLeg { token: at, .. } => *at = token,
             Op::Read { .. }
             | Op::Write { .. }
             | Op::Batch { .. }
@@ -833,7 +839,10 @@ const fn pair_capacity(frame_bytes_max: u64) -> u64 {
 /// The token a point op or a fan leg carries.
 fn op_token(op: &Op<'_>) -> FabricToken {
     match op {
-        Op::Apply { token, .. } | Op::ApplyNs { token, .. } | Op::AdoptConn { token, .. } => *token,
+        Op::Apply { token, .. }
+        | Op::ApplyNs { token, .. }
+        | Op::AdoptConn { token, .. }
+        | Op::IdxLeg { token, .. } => *token,
         Op::Read { token, .. } | Op::Write { token, .. } | Op::Reply { token, .. } => *token,
         Op::Batch { .. } | Op::StreamStep { .. } | Op::StreamResult { .. } => {
             debug_assert!(false, "a staged data op is never a batch or a progress op");

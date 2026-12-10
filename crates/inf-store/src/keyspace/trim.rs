@@ -15,6 +15,10 @@ pub struct IdxBacking {
     pub tree_unsliced_drops: u64,
     /// Owned-only draws that found nothing owned: a counter, and a defect.
     pub reserve_short: u64,
+    /// Retired trees in the reclaim queue: a gauge (ADR-0216 D9).
+    pub reclaim_entries: u64,
+    /// Chunks the reclaim queue freed: a counter.
+    pub reclaim_chunks_freed: u64,
     /// Bytes of the suffix heaps' free blocks and spare chunks.
     pub heap_free_bytes: u64,
     /// Bytes of the suffix heaps' spares under a live chunk, which no trim
@@ -76,7 +80,7 @@ impl Keyspace {
     /// those freed, the units to charge. It resumes after the last tree it
     /// trimmed, so every marked tree has its turn before any has a second.
     pub fn idx_trim_tick(&mut self, budget: u32, spares: &mut TrimAllowance) -> u32 {
-        let mut left = budget;
+        let mut left = budget - self.reclaim_steps(budget, spares);
         while let TrimStep::Freed(freed) = self.trim_step(TrimScope::Cell, left, spares) {
             left = left.saturating_sub(freed);
         }
@@ -86,6 +90,23 @@ impl Keyspace {
         #[cfg(debug_assertions)]
         self.walk_next_tree();
         budget - left
+    }
+
+    /// The reclaim queue's head first (ADR-0216 D9): its retired trees share
+    /// the tick's allocations with the marked ones, a step at a time while
+    /// the budget and the allowance last. Answers the allocations freed.
+    fn reclaim_steps(&mut self, budget: u32, spares: &mut TrimAllowance) -> u32 {
+        let mut freed = 0;
+        loop {
+            let step = self.idx_reclaim.step(budget.saturating_sub(freed).min(spares.left));
+            freed += step.freed;
+            spares.left = spares.left.saturating_sub(step.freed);
+            self.trim_allocations += u64::from(step.freed);
+            self.trees.note_unsliced(step.unsliced);
+            if !step.retired {
+                return freed;
+            }
+        }
     }
 
     /// One step of the next marked tree of `scope`, after the last one a
@@ -160,6 +181,8 @@ impl Keyspace {
             trim_allocations: self.trim_allocations,
             tree_unsliced_drops: self.trees.unsliced_drops(),
             reserve_short: self.trees.reserve_shorts(),
+            reclaim_entries: self.idx_reclaim.backlog().0,
+            reclaim_chunks_freed: self.idx_reclaim.chunks_freed(),
             ..IdxBacking::default()
         };
         for (_, tree) in self.all_stores().flat_map(|store| store.idx.trees()) {

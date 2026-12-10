@@ -2,7 +2,8 @@
 #
 # Every night: (1) 12k m2-durable + 4k m2-combined seeds sweep on the
 # stall device (device-stall service time makes the group-commit / everysec
-# pathologies sim-visible), (2) the curated seed corpus replays at full size,
+# pathologies sim-visible), and m2-durable's 12k seeds run m45-ddl-cut (the
+# INF.IDX programs' power cuts), (2) the curated seed corpus replays at full size,
 # (3) a fleet of fresh m0/m1/boot-storm seeds (derived from the run id —
 # recorded in the log, replayable verbatim) runs with determinism
 # verification, (4) seeded 48 h virtual-time expiry campaigns push the
@@ -108,15 +109,16 @@ jobs:
 
   fleet:
     runs-on: ubuntu-24.04
-    # The four sweeps run every seed twice (a sweep always runs its
+    # The five sweeps run every seed twice (a sweep always runs its
     # determinism twin), which doubles their time: one shard of each, timed
     # on one core of a 24-core x86-64 machine, took 77 s (m2-durable), 22 s
-    # (m3-document), 15 s (m2-combined) and 356 s (m4-tiered) twinned. An
+    # (m3-document), 15 s (m2-combined), 356 s (m4-tiered) and 103 s
+    # (m45-ddl-cut, beside other builds) twinned. An
     # estimate, which rests on the runner's vCPU count: eight shards run in
     # waves of one shard per vCPU. GitHub's standard ubuntu runner has 4 vCPUs for a
-    # public repository: two waves, about 16 min for the four sweeps, 31 min
+    # public repository: two waves, about 19 min for the five sweeps, 38 min
     # if its cores are half as fast. Otherwise it has 2: four waves, about
-    # 31 min, 62 min at half speed. Both fit this bound; the job has not yet
+    # 38 min, 76 min at half speed. Both fit this bound; the job has not yet
     # run on a live runner.
     timeout-minutes: 120
     steps:
@@ -127,7 +129,7 @@ jobs:
       - name: build (release)
         run: cargo build --release -p inf-sim --features dst --bin inf-sim
 
-      - name: durability sweep (12k seeds on the stall device)
+      - name: durability sweep (12k seeds on the stall device, then m45-ddl-cut)
         run: |
           base=$(( ${{ github.run_id }} % 0xFFFFFFFF ))
           echo "durable sweep seed base: $base (run id ${{ github.run_id }})" | tee -a /tmp/fleet.log
@@ -151,6 +153,24 @@ jobs:
               fail=1
             }
           done
+          # The same seeds then run m45-ddl-cut, as `just durable-sweep` does:
+          # INF.IDX's programs cut at a stage each seed draws, the boot judged
+          # by a lifecycle model (ADR-0216 D3 to D8). Its manifest discloses
+          # where each drawn cut landed; a shard whose point never landed in
+          # its window reads VACUOUS, a violation.
+          for i in 0 1 2 3 4 5 6 7; do
+            ./target/release/inf-sim --scenario m45-ddl-cut --sweep 12000 --seed "$base" \
+              --shard "$i/8" --out /tmp/ddl-cut-sweep >> /tmp/fleet.log 2>&1 &
+          done
+          wait
+          for i in 0 1 2 3 4 5 6 7; do
+            grep -q " violations=0 " /tmp/ddl-cut-sweep/manifest-shard-$i.txt || {
+              echo "ddl-cut sweep shard $i has violations" | tee -a /tmp/fleet.log
+              grep VIOLATION /tmp/ddl-cut-sweep/results-shard-$i.txt | head -5 >> /tmp/failures.txt || true
+              fail=1
+            }
+          done
+          cat /tmp/ddl-cut-sweep/manifest-shard-*.txt | tee -a /tmp/fleet.log
           exit $fail
 
       - name: document sweep (power cuts + replay-equivalence oracle, ADR-0045)

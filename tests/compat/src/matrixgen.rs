@@ -74,7 +74,8 @@ const fn d(
 }
 
 /// The compatibility declaration, one row per registry command (enforced
-/// 1:1 against `inf_wire::COMMANDS` by [`rows`]).
+/// 1:1 against `inf_wire::COMMANDS` by [`rows`]). A command-table row takes
+/// [`TABLE_ROW`]'s.
 pub static DECLARED: &[Declared] = &[
     d("PING", Status::Full, "M0", ""),
     d("ECHO", Status::Full, "M0", ""),
@@ -772,11 +773,23 @@ pub fn rows() -> Vec<CommandRow> {
     let evidence = classify_corpus(Candidate::new());
     let mut no_evidence: Vec<String> = Vec::new();
     let mut rows = Vec::with_capacity(COMMANDS.len());
-    for meta in &COMMANDS {
-        let declared = DECLARED
+    let commands = COMMANDS.iter().map(|meta| Listed {
+        name: meta.name,
+        arity: meta.arity,
+        flags: meta.flags,
+        declared: DECLARED
             .iter()
             .find(|d| d.name == meta.name)
-            .unwrap_or_else(|| panic!("{} has no compat declaration", meta.name));
+            .unwrap_or_else(|| panic!("{} has no compat declaration", meta.name)),
+    });
+    let table = inf_wire::rows().map(|row| Listed {
+        name: row.name,
+        arity: row.arity,
+        flags: CmdFlags::NONE,
+        declared: &TABLE_ROW,
+    });
+    for meta in commands.chain(table) {
+        let declared = meta.declared;
         let mut compared_cases = 0;
         let mut evidence_cases = 0;
         let mut deviations: Vec<String> = Vec::new();
@@ -863,6 +876,25 @@ pub fn rows() -> Vec<CommandRow> {
     );
     rows
 }
+
+/// A command as the matrix lists it: a registry command's columns, or a
+/// table row's.
+struct Listed {
+    name: &'static str,
+    arity: i8,
+    flags: CmdFlags,
+    declared: &'static Declared,
+}
+
+/// Every command-table row's declaration: the table holds no legacy
+/// command's name (ADR-0143 A2.1), so each is an InfinityDB extension; its
+/// forms and their deviations are the corpus's rows below it.
+static TABLE_ROW: Declared = d(
+    "",
+    Status::Extension,
+    "M4.5",
+    "a command-table row (ADR-0143 A2.1): an InfinityDB extension, its forms' deviations below",
+);
 
 /// Command families not yet implemented, with their owning milestone (the
 /// `absent` half of the matrix — a static table in generator code, still

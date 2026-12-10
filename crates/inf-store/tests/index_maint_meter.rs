@@ -34,7 +34,7 @@ use inf_foundation::CellId;
 use inf_foundation::time::Nanos;
 use inf_store::{
     AttachState, BackfillBudget, BackfillTickStats, COLLISION_KEY_PREFIX, EvictBudget,
-    EvictionPolicy, ExpireCond, ExpiryBudget, FIRST_NAMED_NS_ID, IdxMaintRefusal, IndexId,
+    EvictionPolicy, ExpireCond, ExpiryBudget, FIRST_NAMED_NS_ID, IdxLog, IdxMaintRefusal, IndexId,
     IndexKeyBuf, IndexKeyType, IndexScalar, IndexSpec, IndexState, InternalDeadline,
     JsonSetOptions, KeyHasher, Keyspace, MaintLimits, NsId, NsMode, NsSpec, OpError, OrderedCursor,
     ParkedBy, PathMutation, PkRef, PressureConfig, SCRATCH_RETAIN_ENTRIES, SetExpire, SetOptions,
@@ -624,7 +624,7 @@ fn a_lost_bracket_closes_the_index_its_admit_noted() {
     std::mem::forget(bracket);
     ks.idx_bracket_exit(NS);
     assert_eq!(phase(&ks, 2), AttachState::Parked(ParkedBy::Stop(StopCause::Loss)));
-    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "the holder it measured closes too");
+    assert!(matches!(phase(&ks, 1), AttachState::Vetoed(_)), "the holder it measured closes too");
 }
 
 /// `SET` (one key) and `MSET` (two) of strings over documents the build
@@ -734,7 +734,7 @@ fn the_gate_s_hook_reaches_a_noted_build() {
         });
         assert_eq!(ks.idx_counters_total().alias_walk_over, 1, "VACUOUS: the walk is Over");
         assert_eq!(phase(&ks, 2), over, "the hook's Over spared the noted build");
-        assert_eq!(phase(&ks, 1), AttachState::Vetoed, "the holder stops with it");
+        assert!(matches!(phase(&ks, 1), AttachState::Vetoed(_)), "the holder stops with it");
         let trips = ks.idx_counters(NS, IndexId(2)).expect("attached").degraded_trips;
         assert_eq!(trips, 1, "idx_degraded_trips {trips} for one index (deleted: {delete})");
     }
@@ -1711,7 +1711,10 @@ fn a_hook_sweep_keeps_the_kept_builder_counted() {
     ks.idx_bracket_exit(NS);
     let swept = AttachState::Parked(ParkedBy::Stop(StopCause::Sweep));
     assert_eq!(phase(&ks, 2), swept, "VACUOUS: the hook swept the kept builder");
-    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the holder spent the hook's meter");
+    assert!(
+        matches!(phase(&ks, 1), AttachState::Vetoed(_)),
+        "VACUOUS: the holder spent the hook's meter"
+    );
     let red = "a write the kept builder cannot hold admitted after the hook's sweep";
     assert_eq!(answer, flood(), "{red}");
     ks.db_mut(0).maint_limits_for_test(MaintLimits::SHIPPED);
@@ -1737,7 +1740,7 @@ fn a_hook_shortage_leaves_a_holder_kept() {
     ks.idx_bracket_commit(NS, bracket);
     ks.idx_bracket_exit(NS);
     assert!(fired >= 1, "VACUOUS: no scratch growth was refused");
-    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the hook vetoed the holder");
+    assert!(matches!(phase(&ks, 1), AttachState::Vetoed(_)), "VACUOUS: the hook vetoed the holder");
     let lowered = MaintLimits { insert_entries_max: 1_024, ..MaintLimits::SHIPPED };
     ks.db_mut(0).maint_limits_for_test(lowered);
     let past = format!(r#"{{"h":{}}}"#, array(1_100, "1"));
@@ -1944,7 +1947,10 @@ fn a_kept_stop_in_a_move_leaves_the_build_walking() {
     put(&mut ks, b"s", &format!(r#"{{"x":{},"y":[1,2,3]}}"#, array(1_100, "0")));
     declare(&mut ks, 2, "$.y[*]");
     let passed = walked_past(&mut ks, 2);
-    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the served index waits vetoed");
+    assert!(
+        matches!(phase(&ks, 1), AttachState::Vetoed(_)),
+        "VACUOUS: the served index waits vetoed"
+    );
     assert!(searched(1, 1_100) > MOVE_B, "VACUOUS: the kept index holds `s` past B");
     ks.db_mut(0).maint_limits_for_test(at_b(MOVE_B));
     let moved = renamed(&mut ks, (b"s", passed), NOW);
@@ -2670,7 +2676,8 @@ fn a_mark_replaces_a_loss_alone() {
     let loss = AttachState::Parked(ParkedBy::Stop(StopCause::Loss));
     assert_eq!(phase(&ks, 1), loss, "VACUOUS: the loss parks the walk");
     assert!(mark(&mut ks, 1, 2));
-    assert_eq!(phase(&ks, 1), AttachState::Parked(ParkedBy::Mark(CellId(2))));
+    let by_mark = AttachState::Parked(ParkedBy::Mark(CellId(2)));
+    assert_eq!(phase(&ks, 1), by_mark, "a loss's park the mark replaces");
     // Two marks of one generation: the first stands.
     assert!(mark(&mut ks, 1, 1));
     assert_eq!(phase(&ks, 1), AttachState::Parked(ParkedBy::Mark(CellId(2))));
@@ -2859,8 +2866,10 @@ fn a_walk_sums_a_holders_key_bytes() {
 
 /// A building index pruned from a write and noted at its admit, the bracket
 /// then lost by the test-support drop: the loss parks the noted build too
-/// (D13's lost set), and restarted, it walks again and parks at that
-/// document, which the converged one and it cannot hold together.
+/// (D13's lost set), owing the cell's restart, and restarted by the tick, it
+/// walks again and parks at that document, which the converged one and it
+/// cannot hold together. The holder's replica read `Ready`, so its rebuild is
+/// asked; the test's restart stands in for it.
 #[test]
 fn a_lost_bracket_s_noted_build_walks_again_and_parks_at_its_document() {
     let mut ks = building_beside_holder();
@@ -2875,13 +2884,11 @@ fn a_lost_bracket_s_noted_build_walks_again_and_parks_at_its_document() {
     assert!(replaced, "the document is live");
     std::mem::forget(bracket);
     ks.idx_bracket_exit(NS);
-    settle(&mut ks, &[1, 2], 16);
     let red = "the pruned building index converged over an unseen loss";
-    assert_ne!(phase(&ks, 2), AttachState::Converged, "{red}");
     assert_eq!(phase(&ks, 2), AttachState::Parked(ParkedBy::Stop(StopCause::Loss)), "{red}");
-    for id in [1, 2] {
-        ks.idx_restart(NS, IndexId(id));
-    }
+    let owed = ks.idx_rebuild_request(NS, IndexId(2));
+    assert_eq!(owed, Some(inf_store::RebuildRequest::Restart), "the walk owes the restart");
+    ks.idx_restart(NS, IndexId(1));
     settle(&mut ks, &[1, 2], 64);
     assert_eq!(phase(&ks, 1), AttachState::Converged, "the holder walks again first");
     assert_eq!(phase(&ks, 2), parked_by_own_measure(), "the build parks at that document");
@@ -3239,7 +3246,7 @@ fn a_write_the_waiting_kept_cannot_hold_is_refused() {
     ] {
         let mut ks = kept_waiting(how);
         let waits = phase(&ks, 1);
-        let left = matches!(waits, AttachState::Queued | AttachState::Vetoed);
+        let left = matches!(waits, AttachState::Queued | AttachState::Vetoed(_));
         assert!(left, "VACUOUS: {how:?} leaves it {waits:?}");
         assert_eq!(set_all(&mut ks, &[(b"u", past_b())]), flood(), "{red}");
         let small = r#"{"x":[1]}"#.to_string();
@@ -3253,7 +3260,7 @@ fn a_write_the_waiting_kept_cannot_hold_is_refused() {
 #[test]
 fn an_over_vetoed_served_index_keeps_its_bit() {
     let mut ks = kept_waiting(Waits::Over);
-    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the hook's Over vetoes it");
+    assert!(matches!(phase(&ks, 1), AttachState::Vetoed(_)), "VACUOUS: the hook's Over vetoes it");
     let red = "an Over-vetoed served index's write was admitted";
     assert_eq!(set_all(&mut ks, &[(b"u", past_b())]), flood(), "{red}");
     let small = r#"{"x":[1]}"#.to_string();
@@ -3278,7 +3285,10 @@ fn struck_by_a_walk(parks: bool) -> (Keyspace, Vec<u8>, u64) {
     }
     let t = keys_in_group("t", 1, groups, groups - 1).remove(0);
     put_tripped(&mut ks, &t, r#"{"x":[1]}"#);
-    assert_eq!(phase(&ks, 1), AttachState::Vetoed, "VACUOUS: the trip sweeps the served index");
+    assert!(
+        matches!(phase(&ks, 1), AttachState::Vetoed(_)),
+        "VACUOUS: the trip sweeps the served index"
+    );
     ks.db_mut(0).maint_limits_for_test(KEPT_LOWERED);
     declare(&mut ks, 2, "$.y[*]");
     let first = ks.idx_backfill_tick(NOW, ONE_DOC);
@@ -3796,4 +3806,176 @@ fn a_run_of_deaths_is_one_budget_a_tick() {
     }
     assert!(swept > 0, "VACUOUS: the sweep reaped under a run");
     assert_eq!(ks.db_mut(1).len() + ks.db_mut(0).len(), 0, "every run went on");
+}
+
+/// Two copies of one generation on two cells, each its own keyspace: cell
+/// A's walk parks by its own measure (a key-bytes cap of 800 the holder's
+/// sixty keys and its sixty pass together), its bit clear, so its tick's step
+/// (4) reports the stop mark `(slot, generation)`. Cell B, whose walk would
+/// converge, reads the mark at step (1) before its pick: its copy parks by
+/// the mark, never walks, unkept, and stays parked (ADR-0227 D21 rules 1 to
+/// 3, and its falsifier 14). A third copy that has read `Ready` is
+/// spared, never read against the board. Planted, the stop reports nothing
+/// and B converges (`inf_canary_ddl_stop_reports_nothing`, falsifier 14's
+/// control).
+#[test]
+fn a_stop_mark_parks_every_copy_of_its_generation_that_never_read_ready() {
+    let json = format!(r#"{{"a":{},"b":{}}}"#, array(60, "0"), array(60, "1"));
+    let cell = |capped: bool| {
+        let mut ks = keyspace(&["$.a[*]".to_string()]);
+        if capped {
+            let limits = MaintLimits { key_bytes_max: 800, ..MaintLimits::SHIPPED };
+            ks.db_mut(0).maint_limits_for_test(limits);
+        }
+        set_root(&mut ks, &parse(&json));
+        declare(&mut ks, 2, "$.b[*]");
+        ks
+    };
+    let mut a = cell(true);
+    settle(&mut a, &[1, 2], 16);
+    assert_eq!(phase(&a, 2), parked_by_own_measure(), "VACUOUS: cell A's walk did not stop");
+    let ranks = a.idx_slot_ranks();
+    let marks: Vec<(usize, u64)> = a.idx_stop_reports(&ranks).collect();
+    let slot = ranks.slot(IndexId(2)).expect("a slot");
+    let board = |s: usize, generation: u64| marks.contains(&(s, generation)).then_some(CellId(0));
+    let mut b = cell(false);
+    b.idx_marks_read(&b.idx_slot_ranks(), board);
+    settle(&mut b, &[1, 2], 16);
+    let by_mark = AttachState::Parked(ParkedBy::Mark(CellId(0)));
+    assert_eq!(phase(&b, 2), by_mark, "every copy that never read Ready is parked by the mark");
+    assert_eq!(entries(&b, 2), BTreeSet::new(), "the parked copy never walked");
+    assert_eq!(b.idx_counters_total().stop_parked, 1);
+    assert_eq!(marks, [(slot, 2)], "a copy that stopped on its own marks its generation");
+    assert!(
+        b.idx_stop_reports(&b.idx_slot_ranks()).next().is_none(),
+        "a mark's park marks nothing"
+    );
+    let mut served = cell(false);
+    settle(&mut served, &[1, 2], 16);
+    served.idx_registry_mut().set_catalog_state(IndexId(2), IndexState::Ready).expect("the flip");
+    // The bit is read before the board: a copy that has read `Ready` costs
+    // no board read, every pass, in the steady state.
+    let board_reads = std::cell::Cell::new(0u32);
+    let counted = |s: usize, generation: u64| {
+        board_reads.set(board_reads.get() + u32::from(s == slot));
+        board(s, generation)
+    };
+    for _ in 0..3 {
+        served.idx_marks_read(&served.idx_slot_ranks(), counted);
+    }
+    assert_eq!(phase(&served, 2), AttachState::Converged, "a copy that read Ready is spared");
+    assert_eq!(board_reads.get(), 0, "a copy that read Ready is never read against the board");
+    let stale = |s: usize, generation: u64| (s == slot && generation == 1).then_some(CellId(0));
+    let mut other = cell(false);
+    other.idx_marks_read(&other.idx_slot_ranks(), stale);
+    settle(&mut other, &[1, 2], 16);
+    assert_eq!(phase(&other, 2), AttachState::Converged, "a mark of another generation: nothing");
+}
+
+/// The word waits for the log (ADR-0227 D21 rule 5, I17): a walk that ends
+/// while the cell's last staged seq is past its watermark reports no word
+/// until the watermark reaches the walk's end, and the gauge counts it. A
+/// cell that has staged nothing waits nothing. Planted, the word is reported
+/// before the sync (`inf_canary_ddl_word_before_sync`; D18's residue 2, rule 6).
+#[test]
+fn a_converged_copys_word_waits_for_its_log_through_the_walks_end() {
+    let mut ks = keyspace(&["$.a[*]".to_string()]);
+    set_root(&mut ks, &parse(r#"{"a":[1],"b":[2]}"#));
+    ks.idx_note_log(IdxLog { staged: 40, durable: 31 });
+    declare(&mut ks, 2, "$.b[*]");
+    settle(&mut ks, &[1, 2], 16);
+    assert_eq!(phase(&ks, 2), AttachState::Converged, "VACUOUS: the walk did not converge");
+    let ranks = ks.idx_slot_ranks();
+    let slot = ranks.slot(IndexId(2)).expect("a slot");
+    let reported = |ks: &Keyspace| ks.idx_ready_reports(&ranks).any(|(s, _)| s == slot);
+    assert!(!reported(&ks), "no word before the log is durable through the walk's end");
+    assert_eq!(ks.idx_words_waiting_log(), 1);
+    ks.idx_note_log(IdxLog { staged: 44, durable: 39 });
+    assert!(!reported(&ks), "a sync short of the walk's end publishes nothing");
+    ks.idx_note_log(IdxLog { staged: 44, durable: 40 });
+    assert!(reported(&ks), "the word once the log covers the walk's end");
+    assert_eq!(ks.idx_words_waiting_log(), 0);
+}
+
+/// A degrade of a converged copy (ADR-0216 D6): its word leaves the board at
+/// the veto, and it asks the node-wide rebuild a loss on a `Ready` replica
+/// asks, counted once. Planted, it asks nothing and the vetoed copy waits for
+/// an operator (`inf_canary_ddl_degrade_asks_nothing`), or it keeps its word
+/// (`inf_canary_ddl_word_kept_on_veto`).
+#[test]
+fn a_degrade_of_a_converged_copy_asks_the_rebuild_and_withdraws_its_word() {
+    let mut ks = in_turn(4, &[1], 1024);
+    settle(&mut ks, &[1], 64);
+    assert_eq!(phase(&ks, 1), AttachState::Converged, "VACUOUS: the walk converges");
+    let ranks = ks.idx_slot_ranks();
+    let slot = ranks.slot(IndexId(1)).expect("a slot");
+    let word = |ks: &Keyspace| ks.idx_ready_reports(&ranks).any(|(s, _)| s == slot);
+    assert!(word(&ks), "VACUOUS: the converged copy's word stands");
+    put_tripped(&mut ks, b"t", r#"{"a":[9],"b":9}"#);
+    assert!(
+        matches!(phase(&ks, 1), AttachState::Vetoed(_)),
+        "VACUOUS: the trip vetoes the converged copy"
+    );
+    assert!(!word(&ks), "the word leaves the board at the veto");
+    let asked = ks.idx_rebuild_request(NS, IndexId(1));
+    let red = "a degrade of a converged tree asks the rebuild";
+    assert_eq!(asked, Some(inf_store::RebuildRequest::Asked), "{red}");
+    assert_eq!(ks.idx_counters_total().rebuild_requests, 1, "asked once");
+}
+
+/// A stop mark's park (ADR-0227 D21 rules 1, 3; D18): it takes the copy's
+/// *kept* and drops its request, an asked rebuild (a degrade's) and a
+/// restart owed (a loss's) alike, so no parked copy walks again before a
+/// `REBUILD`. Planted, the park keeps *kept*
+/// (`inf_canary_ddl_fan_keeps_kept`), the asked rebuild
+/// (`inf_canary_ddl_fan_keeps_asked`) or the restart
+/// (`inf_canary_ddl_fan_keeps_restart`).
+#[test]
+fn a_mark_takes_kept_and_every_request_of_the_copy_it_parks() {
+    use inf_store::RebuildRequest;
+    let request = |ks: &Keyspace| ks.idx_rebuild_request(NS, IndexId(1));
+    let mut ks = in_turn(4, &[1], 1024);
+    settle(&mut ks, &[1], 64);
+    put_tripped(&mut ks, b"t", r#"{"a":[9],"b":9}"#);
+    assert_eq!(request(&ks), Some(RebuildRequest::Asked), "VACUOUS: the degrade asks");
+    assert_eq!(ks.idx_kept(NS, IndexId(1)), Some(true), "VACUOUS: the swept copy is kept");
+    assert!(mark(&mut ks, 1, 2));
+    assert_eq!(phase(&ks, 1), AttachState::Parked(ParkedBy::Mark(CellId(2))));
+    assert_eq!(ks.idx_kept(NS, IndexId(1)), Some(false), "the mark's park takes kept");
+    assert_eq!(request(&ks), Some(RebuildRequest::None), "the mark drops the asked rebuild");
+    let mut ks = in_turn(4, &[1], 1024);
+    ks.idx_backfill_tick(NOW, SLICE);
+    lose(&mut ks, b"d0");
+    assert_eq!(request(&ks), Some(RebuildRequest::Restart), "VACUOUS: the loss owes the restart");
+    assert!(mark(&mut ks, 1, 2));
+    assert_eq!(request(&ks), Some(RebuildRequest::None), "the mark drops the restart owed");
+    ks.idx_backfill_tick(NOW, SLICE);
+    let by_mark = AttachState::Parked(ParkedBy::Mark(CellId(2)));
+    assert_eq!(phase(&ks, 1), by_mark, "a copy the mark parked walks again");
+}
+
+/// A copy that has read `Ready` stops alone (ADR-0227 D21 rule 2; OD-A1-4
+/// (c)): a `REBUILD`'s apply leaves its bit, and the rebuilt walk's stop on its
+/// own measure reports no mark. Planted, the apply clears the bit
+/// (`inf_canary_ddl_rebuild_clears_served`), or the reporter ignores it
+/// (`inf_canary_ddl_reporter_ignores_bit`).
+#[test]
+fn a_copy_that_read_ready_stops_alone_and_marks_nothing() {
+    let json = format!(r#"{{"a":{},"b":{}}}"#, array(60, "0"), array(60, "1"));
+    let mut ks = keyspace(&["$.a[*]".to_string()]);
+    set_root(&mut ks, &parse(&json));
+    declare(&mut ks, 2, "$.b[*]");
+    settle(&mut ks, &[1, 2], 16);
+    assert_eq!(phase(&ks, 2), AttachState::Converged, "VACUOUS: the first walk converges");
+    ks.idx_registry_mut().set_catalog_state(IndexId(2), IndexState::Ready).expect("the flip");
+    ks.idx_rebuild(IndexId(2), 3).expect("a ready index rebuilds");
+    let served = ks.idx_registry().served(IndexId(2));
+    assert_eq!(served, Some(true), "a REBUILD's apply leaves the bit");
+    let limits = MaintLimits { key_bytes_max: 800, ..MaintLimits::SHIPPED };
+    ks.db_mut(0).maint_limits_for_test(limits);
+    settle(&mut ks, &[1, 2], 16);
+    assert_eq!(phase(&ks, 2), parked_by_own_measure(), "VACUOUS: the rebuilt walk stops");
+    let marks = ks.idx_stop_reports(&ks.idx_slot_ranks()).count();
+    assert_eq!(marks, 0, "a copy that has read Ready marks nothing");
+    assert_eq!(ks.idx_stop_mark(NS, IndexId(2)), None, "LIST reads no mark");
 }

@@ -472,8 +472,9 @@ fn present(del: usize) -> usize {
 /// connection, beside the `owner-pub` pump's one unit per peer, and never
 /// fills its `H`. The window fills: the connection's cell holds `W` at once
 /// (VACUOUS otherwise). Each cell's `H` is checked against its formula from
-/// the cell's own census, `W × C + (cells − 1) + (cells − 1) × d`: the conn
-/// class's units, the `owner-pub` pump's unit per peer, and an orphan for each
+/// the cell's own census, `W × C + R + (cells − 1) + (cells − 1) × d`: the
+/// conn class's units, the `idx-rebuild` class's `R`, the `owner-pub` pump's
+/// unit per peer, and an orphan for each
 /// op a peer may leave unanswered, `d` its credits (the `ns-applies` cap). A
 /// fan sent whole, every remote leg of the pipeline out before its first
 /// await, holds tens of thousands of holders, past the window and under the
@@ -533,12 +534,15 @@ fn sixty_four_pipelined_dels_answer_exact_counts_within_their_window() {
         let share = cap_row(&census, "conn-tasks").entries_max;
         let owner_pub_units = cap_row(&census, "owner-pub-tasks").entries_max * peers;
         let credits = cap_row(&census, "ns-applies").entries_max;
+        // The `idx-rebuild` class's one task holds its unit (ADR-0233 D4).
+        let rebuild_units = cap_row(&census, "idx-rebuild-tasks").entries_max
+            * u64::from(inf_server::limits::GATE_UNITS_PER_IDX_REBUILD_TASK);
         let row = cap_row(&census, "fabric-gate-holders");
         assert_eq!(
             row.entries_max,
-            window * share + owner_pub_units + peers * credits,
-            "cell {cell}: H for C = {share}, {peers} peers and d = {credits} \
-             (H = W × C + (cells − 1) + (cells − 1) × d, W = {window})"
+            window * share + rebuild_units + owner_pub_units + peers * credits,
+            "cell {cell}: H for C = {share}, R = {rebuild_units}, {peers} peers and d = \
+             {credits} (H = W × C + R + (cells − 1) + (cells − 1) × d, W = {window})"
         );
         // A sanity read: a gate a fan fills parks it before any reply.
         assert_eq!(row.crossings, 0, "cell {cell}: the gate filled ({row:?})");
