@@ -3598,4 +3598,46 @@ mod tests {
         assert_eq!(ks.release_retained_turn().versions_freed, 1, "the body, freed once");
         assert_eq!(ks.db_mut(0).cell().holds().retained_charge_bytes(), 0);
     }
+
+    /// Write access through an `Unheld` for `k`'s record: the proof, owing
+    /// its `Edited` once the bytes are written.
+    #[cfg(feature = "test-support")]
+    fn write_through_unheld(ks: &mut Keyspace) -> super::Unheld {
+        use crate::store::SetOptions;
+
+        let mut store = ks.db_mut(0);
+        store.set(b"k", b"value", SetOptions::default(), Nanos(1)).expect("set");
+        let (addr, len) = store.resolve(b"k", Nanos(1)).expect("stored");
+        let Answer::Unheld(unheld) = store.answer_record(addr) else { panic!("no hold") };
+        store.store.arena.bytes_mut(&unheld, len)[len - 1] = b'w';
+        unheld
+    }
+
+    fn keyspace() -> Keyspace {
+        Keyspace::new(StoreConfig::default(), &CapCensus::new(CellId(0)).0)
+    }
+
+    /// I35's guard: a proof dropped owing the `Edited` of a write through it
+    /// stops a test build, so an in-place lane that skips its edit is red in
+    /// every test that runs it. Green only while the guard stands.
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[should_panic(expected = "logged no Edited")]
+    fn a_write_through_an_unheld_dropped_without_its_edit_stops() {
+        let mut ks = keyspace();
+        let unheld = write_through_unheld(&mut ks);
+        drop(unheld);
+    }
+
+    /// The control: the same write, its `Edited` committed, drops clean.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_write_through_an_unheld_with_its_edit_drops_clean() {
+        let mut ks = keyspace();
+        let unheld = write_through_unheld(&mut ks);
+        let mut store = ks.db_mut(0);
+        let key = store.log_key(b"k");
+        store.lend.edited(&unheld, key, || 5);
+        drop(unheld);
+    }
 }
