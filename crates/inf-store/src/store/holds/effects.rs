@@ -146,8 +146,9 @@ mod imp {
         Opened { owner: EffectOwner, kind: StreamKind, store: Lent, instance: u64 },
         /// `refuse`: what the refused open asked.
         Refused { clause: Refused, references: u32, own_bytes: u64 },
-        /// `link`: the store's live version of a key the open captured.
-        Captured { owner: EffectOwner, version: EffectKey },
+        /// `link`: the store's live version of a key the open captured;
+        /// `key_hash` that key's, which the port books it to.
+        Captured { owner: EffectOwner, version: EffectKey, key_hash: u64 },
         /// `alloc` of own bytes.
         OwnCharged { owner: EffectOwner, bytes: u64 },
         /// `return`: one hold record walked at a stream's end.

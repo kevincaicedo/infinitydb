@@ -956,7 +956,11 @@ impl CellHolds {
     fn capture(&mut self, owner: &StreamOwner, key: VersionKey, reserve: bool) {
         retained!(
             self,
-            RetainedEffect::Captured { owner: EffectOwner::of(owner.id()), version: key.into() }
+            RetainedEffect::Captured {
+                owner: EffectOwner::of(owner.id()),
+                version: key.into(),
+                key_hash: self.effects.key_hash,
+            }
         );
         let table = table_mut(&mut self.table);
         let now_ms = table.order.stall_ms();
@@ -2155,6 +2159,8 @@ impl<'a> StoreMut<'a> {
     /// answers absent and captures nothing for.
     pub fn live_version(&mut self, key: &[u8], now: Nanos) -> Option<VersionKey> {
         let (addr, _) = self.resolve(key, now)?;
+        // The key the open's `Captured` books its version to (ADR-0229 A2).
+        retained_key!(self.lend, self.hash_key(key));
         Some(self.store_key().version(ArenaKind::Record, addr.to_raw()))
     }
 

@@ -1,5 +1,13 @@
 use std::path::Path;
 
+use inf_foundation::CellId;
+use inf_server::RetainedStep;
+use inf_store::{
+    ArenaKind, EffectKey, EffectOwner, FreedBody, Lent, RetainedEffect, RetainedRead, RetiredCause,
+    StreamKind,
+};
+
+use super::adapter::Port;
 use super::oracle::Letter;
 use super::replay;
 use super::trace::Trace;
@@ -96,4 +104,75 @@ fn retained_trace_reader_refuses_a_bad_line() {
     }
     assert!(Trace::read(good.trim_end()).is_err(), "no final LF");
     assert!(Trace::read(&good.replace("verdict green\n", "")).is_err(), "no verdict");
+}
+
+fn at(addr: u64) -> EffectKey {
+    EffectKey { store: Lent::Db(0), instance: 1, arena: ArenaKind::Record, addr }
+}
+
+fn owner(slot: u32) -> EffectOwner {
+    EffectOwner { slot, generation: 1 }
+}
+
+fn opened(slot: u32) -> RetainedEffect {
+    RetainedEffect::Opened {
+        owner: owner(slot),
+        kind: StreamKind::Read,
+        store: Lent::Db(0),
+        instance: 1,
+    }
+}
+
+fn captured(slot: u32, addr: u64, key_hash: u64) -> RetainedEffect {
+    RetainedEffect::Captured { owner: owner(slot), version: at(addr), key_hash }
+}
+
+fn holding(references: u32, expired_keys: u64) -> RetainedRead {
+    RetainedRead {
+        references,
+        expired_keys,
+        cap_bytes: 1 << 20,
+        releases_per_turn: 4,
+        ..Default::default()
+    }
+}
+
+/// §1.4's link (gap 1, ruled (a)): a capture of a key the port books to
+/// another version not yet unlinked is red, a retirement the log missed;
+/// the same version captured twice is not.
+#[test]
+fn a_capture_of_a_key_booked_to_a_live_version_is_red() {
+    let missed = |second: u64| {
+        let mut port = Port::default();
+        let first = [opened(1), captured(1, 100, 7)];
+        port.on_retained(CellId(0), RetainedStep::Command, &first, &holding(1, 0));
+        let again = [opened(2), captured(2, second, 7)];
+        port.on_retained(CellId(0), RetainedStep::Command, &again, &holding(2, 0));
+        port.violations.iter().any(|v| v.contains("a retirement the log missed"))
+    };
+    assert!(missed(200), "a second version of a booked key is red");
+    assert!(!missed(100), "the booked version captured again is green");
+}
+
+/// Gap 3, ruled: a reap inside an open's engine step is a writer's
+/// sub-step by its cause register, and the open's later effects keep the
+/// open's kind.
+#[test]
+fn a_reap_inside_an_open_is_its_own_writer_step_and_the_open_resumes() {
+    let mut port = Port::default();
+    port.deadlines.insert(9, 0);
+    let batch = [
+        opened(1),
+        RetainedEffect::Retired {
+            version: at(900),
+            bytes: 10,
+            held: false,
+            cause: RetiredCause::Expiry,
+            key_hash: 9,
+        },
+        RetainedEffect::Freed { body: FreedBody::Version(at(900)), at: 1 },
+        captured(1, 100, 7),
+    ];
+    port.on_retained(CellId(0), RetainedStep::Command, &batch, &holding(1, 1));
+    assert!(port.violations.is_empty(), "{:?}", port.violations);
 }

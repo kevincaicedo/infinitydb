@@ -803,6 +803,11 @@ impl Oracle {
         self.linked.insert((store.clone(), Atom::Int(vid)), vid);
     }
 
+    /// The step's command, which a reap's sub-step resumes.
+    pub(crate) fn command(&self) -> &[Atom] {
+        &self.command
+    }
+
     /// A refused open's references, which it names and the engine never
     /// captures.
     pub(crate) fn set_pending_refs(&mut self, refs: i64) {
@@ -1573,7 +1578,6 @@ impl Oracle {
         }
     }
 
-    #[cfg(test)]
     /// After every stream ended and MAINTAIN ran dry: nothing charged, nothing kept.
     pub(crate) fn drained(&mut self, cell: &Seen) {
         let ours = [self.total, self.kept, self.holder, self.result, self.reserve];
@@ -1589,7 +1593,6 @@ impl Oracle {
         }
     }
 
-    #[cfg(test)]
     /// The engagement counts above zero, keyed as the trace spells them.
     pub(crate) fn engaged(&self) -> BTreeMap<String, i64> {
         self.stats.iter().filter(|(_, n)| **n != 0).map(|(k, n)| (k.clone(), *n)).collect()

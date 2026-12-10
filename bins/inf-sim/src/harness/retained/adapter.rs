@@ -44,6 +44,9 @@ struct CellPort {
     instances: BTreeMap<u64, Lent>,
     owners: BTreeMap<EffectOwner, Sid>,
     own: BTreeMap<Sid, Vid>,
+    /// A key's live version, the port's `link`: booked at its `Captured`,
+    /// unbooked at that version's `Retired` or its store's drop.
+    links: BTreeMap<(Lent, u64), Vid>,
     next: i64,
     reported: usize,
     evicted: u64,
@@ -57,6 +60,10 @@ pub(crate) struct Port {
     /// The cause a command's retirement of a key carries, by its key hash:
     /// the scenario's ledger, `overwrite`, `delete` or `edit`.
     pub(crate) ledger: BTreeMap<u64, &'static str>,
+    /// Each deadline the scenario set, by key hash, in milliseconds: an
+    /// `Expiry` names a key due at or before its drain's `now`. No
+    /// scenario sets `maxmemory`, so an `Eviction` is red.
+    pub(crate) deadlines: BTreeMap<u64, u64>,
     pub(crate) violations: Vec<String>,
 }
 
@@ -120,10 +127,13 @@ impl CellPort {
             instances: BTreeMap::new(),
             owners: BTreeMap::new(),
             own: BTreeMap::new(),
+            links: BTreeMap::new(),
             next: 0,
             reported: 0,
-            evicted: read.evicted_keys,
-            expired: read.expired_keys,
+            // Armed at the node's build, where both counters read zero: a
+            // first batch's own deaths are its delta.
+            evicted: 0,
+            expired: 0,
         }
     }
 
@@ -189,6 +199,14 @@ struct Open {
     ended: bool,
 }
 
+/// The step a reap cut into: resumed at the first effect past the reap's
+/// sub-step, its kind kept.
+struct Cut {
+    kind: Kind,
+    sid: Option<Sid>,
+    command: Vec<Atom>,
+}
+
 impl Port {
     /// One engine step's batch and the account read at its drain.
     pub(crate) fn on_retained(
@@ -202,6 +220,7 @@ impl Port {
         let now = int(read.stall_ms);
         let mut bad = Vec::new();
         check_causes(port, batch, read, &mut bad);
+        check_deadlines(&self.deadlines, batch, read, &mut bad);
         if step == RetainedStep::Iteration && !batch.is_empty() {
             // A batch no step drained, judged as a writer's and red,
             // as only `m45-reply-retained` arms the log.
@@ -209,16 +228,33 @@ impl Port {
         }
         let pulled = batch.iter().any(|e| matches!(e, RetainedEffect::Pulled { .. }));
         let mut open: Option<Open> = None;
+        let mut cut: Option<Cut> = None;
         let mut ledger_miss = false;
         for (at, effect) in batch.iter().enumerate() {
             let next = boundary(port, step, batch, at, effect, open.as_ref(), now);
             if let Some((kind, command, sid)) = next {
+                // A reap inside another step's kind is a writer's sub-step,
+                // judged by its cause register; that step resumes after it.
+                cut = match open.as_ref() {
+                    Some(o) if is_reap(effect) && o.kind != Kind::Write => {
+                        let command = port.oracle.command().to_vec();
+                        Some(Cut { kind: o.kind, sid: o.sid, command })
+                    }
+                    Some(_) if is_reap(effect) => cut,
+                    Some(_) | None => None,
+                };
                 if open.is_some() {
                     port.oracle.end(None);
                 }
                 if let Some(command) = command {
                     port.oracle.begin(command);
                 }
+                open = Some(Open { kind, sid, ended: false });
+            } else if !matches!(effect, RetainedEffect::Freed { body: FreedBody::Version(_), .. })
+                && let Some(Cut { kind, sid, command }) = cut.take()
+            {
+                port.oracle.end(None);
+                port.oracle.begin(command);
                 open = Some(Open { kind, sid, ended: false });
             }
             let current = open.get_or_insert(Open { kind: Kind::Write, sid: None, ended: false });
@@ -267,6 +303,32 @@ impl Port {
     }
 }
 
+impl Port {
+    /// The run's end (§1.6): the cell's account drained, by the read and
+    /// the books.
+    pub(crate) fn drained(&mut self, cell: CellId, read: &RetainedRead) {
+        let Some(port) = self.cells.get_mut(&cell.0) else { return };
+        let seen = port.seen(read);
+        port.oracle.drained(&seen);
+        for (letter, tick, text) in &port.oracle.violations[port.reported..] {
+            let name = letter.name();
+            self.violations.push(format!("cell {} drained at step {tick}: {name}: {text}", cell.0));
+        }
+        port.reported = port.oracle.violations.len();
+    }
+
+    /// The engagement counts above zero, summed over the cells.
+    pub(crate) fn engaged(&self) -> BTreeMap<String, i64> {
+        let mut engaged = BTreeMap::new();
+        for port in self.cells.values() {
+            for (key, count) in port.oracle.engaged() {
+                *engaged.entry(key).or_insert(0) += count;
+            }
+        }
+        engaged
+    }
+}
+
 impl CellPort {
     fn oracle_violation(&mut self, text: &str) {
         self.oracle.violations.push((
@@ -274,6 +336,45 @@ impl CellPort {
             self.oracle.tick(),
             text.to_owned(),
         ));
+    }
+}
+
+/// An `Expiry` names a key the scenario gave a deadline at or before the
+/// drain's `now`; an `Eviction` is red where no scenario sets `maxmemory`.
+fn check_deadlines(
+    deadlines: &BTreeMap<u64, u64>,
+    batch: &[RetainedEffect],
+    read: &RetainedRead,
+    bad: &mut Vec<String>,
+) {
+    for effect in batch {
+        match effect {
+            RetainedEffect::Retired { cause: RetiredCause::Expiry, key_hash, .. } => {
+                if deadlines.get(key_hash).is_none_or(|&due| due > read.now_ms) {
+                    bad.push(format!(
+                        "an Expiry of key {key_hash:#x} not due at {} ms ({:?})",
+                        read.now_ms,
+                        deadlines.get(key_hash)
+                    ));
+                }
+            }
+            RetainedEffect::Retired { cause: RetiredCause::Eviction, key_hash, .. } => {
+                bad.push(format!("an Eviction of key {key_hash:#x} outside an eviction phase"));
+            }
+            RetainedEffect::Retired { cause: RetiredCause::Step, .. }
+            | RetainedEffect::Freed { .. }
+            | RetainedEffect::Edited { .. }
+            | RetainedEffect::StoreDropped { .. }
+            | RetainedEffect::Opened { .. }
+            | RetainedEffect::Refused { .. }
+            | RetainedEffect::Captured { .. }
+            | RetainedEffect::OwnCharged { .. }
+            | RetainedEffect::Returned { .. }
+            | RetainedEffect::Revoked { .. }
+            | RetainedEffect::Ended { .. }
+            | RetainedEffect::Asked { .. }
+            | RetainedEffect::Pulled { .. } => {}
+        }
     }
 }
 
@@ -407,7 +508,7 @@ fn read_open(
                 own = int(*own_bytes);
             }
             RetainedEffect::Captured { version, .. } => {
-                keys.push(Atom::Int(port.version(*version, 0)))
+                keys.push(Atom::Int(port.version(*version, 0)));
             }
             RetainedEffect::OwnCharged { bytes, .. } => own = int(*bytes),
             RetainedEffect::Retired { .. }
@@ -438,6 +539,14 @@ fn read_open(
         return (None, sid);
     }
     (Some(command), sid)
+}
+
+/// A death the cause register names: a reap or an eviction.
+fn is_reap(effect: &RetainedEffect) -> bool {
+    matches!(
+        effect,
+        RetainedEffect::Retired { cause: RetiredCause::Expiry | RetiredCause::Eviction, .. }
+    )
 }
 
 fn written_store(effect: &RetainedEffect) -> Option<Atom> {
@@ -540,7 +649,12 @@ fn translate(
     match *effect {
         RetainedEffect::Retired { version, bytes, held, cause, key_hash } => {
             let cause = cause_word(cause, ledger.get(&key_hash).copied(), ledger_miss);
-            retired(port, version, bytes, held, cause)
+            let effects = retired(port, version, bytes, held, cause);
+            let vid = port.versions.get(&version).copied();
+            if vid.is_some() && port.links.get(&(version.store, key_hash)).copied() == vid {
+                port.links.remove(&(version.store, key_hash));
+            }
+            effects
         }
         RetainedEffect::Freed { body, at } => freed(port, body, at),
         RetainedEffect::Edited { version, bytes } => {
@@ -554,11 +668,15 @@ fn translate(
                 port.end_epoch(vid);
             }
             port.versions.retain(|key, _| key.instance != instance);
+            port.links.retain(|_, vid| !vids.contains(vid));
             vec![Effect::ArenaDrop { store: atom, vids }]
         }
         RetainedEffect::Opened { owner, .. } => vec![Effect::Admit { sid: sid(port, owner) }],
         RetainedEffect::Refused { .. } => vec![Effect::Refuse { sid: open.sid.unwrap_or(-1) }],
-        RetainedEffect::Captured { .. } => Vec::new(),
+        RetainedEffect::Captured { version, key_hash, .. } => {
+            port.book(version, key_hash);
+            Vec::new()
+        }
         RetainedEffect::OwnCharged { owner, bytes } => {
             let s = sid(port, owner);
             let vid = port.mint();
@@ -588,6 +706,23 @@ fn translate(
 }
 
 impl CellPort {
+    /// A capture's key booked to its version (§1.4): a key booked to
+    /// another version not yet unlinked is a retirement the log missed.
+    fn book(&mut self, version: EffectKey, key_hash: u64) {
+        let vid = self.version(version, 0);
+        let link = (version.store, key_hash);
+        if let Some(&booked) = self.links.get(&link)
+            && booked != vid
+        {
+            let text = format!(
+                "a capture of key {key_hash:#x} names version {vid}, the key booked to {booked} \
+                 not yet unlinked: a retirement the log missed"
+            );
+            self.oracle_violation(&text);
+        }
+        self.links.insert(link, vid);
+    }
+
     /// The store a stream's own bytes lie in: its open's.
     fn oracle_store_of(&self, sid: Sid) -> Atom {
         self.oracle.stream_store(sid).unwrap_or_else(|| Atom::word("cell"))
