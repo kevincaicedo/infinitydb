@@ -49,6 +49,7 @@ inf-query/fuzz_partiql_parse	crates/inf-query/src/partiql/compile.rs	cast,arith	
 inf-query/fuzz_partiql_parse	crates/inf-query/src/partiql/cache.rs	cast,arith	deny
 inf-query/fuzz_partiql_parse	crates/inf-query/src/page.rs	cast,arith	deny
 inf-query/fuzz_predicate_program	crates/inf-query/src/predicate/program.rs	cast,arith	deny
+inf-query/fuzz_query_cursor	crates/inf-query/src/cursor.rs	cast,arith	deny
 inf-query/fuzz_predicate_program	crates/inf-query/src/predicate/vm.rs	cast	deny
 inf-query/fuzz_predicate_program	crates/inf-query/src/predicate/vm.rs	arith	ratchet
 inf-server/command_resolve	crates/inf-wire/src/command/table.rs	cast,arith	deny

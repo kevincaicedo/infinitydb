@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 inf-foundation = { workspace = true }
+# The cursor token's CRC32C trailer: the engine's one CRC32C (ADR-0142 A2).
+inf-simd = { workspace = true }
 inf-doc = { workspace = true }
 # The ADR-0074 truth-table import (compare_i64_f64 — the two-importer
 # rule); default-features = false at the workspace level keeps the doc

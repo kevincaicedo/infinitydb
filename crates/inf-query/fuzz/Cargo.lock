@@ -107,6 +107,7 @@ version = "0.0.0"
 dependencies = [
  "inf-doc",
  "inf-foundation",
+ "inf-simd",
  "inf-store",
 ]
 
@@ -116,6 +117,7 @@ version = "0.0.0"
 dependencies = [
  "inf-doc",
  "inf-query",
+ "inf-simd",
  "inf-store",
  "libfuzzer-sys",
 ]

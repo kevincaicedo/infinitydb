@@ -25,6 +25,25 @@ pub const QL_PREDICATE_FUEL: u64 = 1 << 20;
 /// (ADR-0142 D7, `QL_SCAN_WORK_MAX`), so both legs of a cell cost alike.
 pub const QL_SCAN_QUOTA: u32 = 2_048;
 
+/// Bytes of an `INF.QL` cursor token before base64 (ADR-0142 D4, D7, A2.3)
+/// at its longest, a count drain's: the 24-byte header, `index_id` 4,
+/// `generation` 8, `key_len` 2, a key of `ORDERED_KEY_MAX`, `pk_len` 1, a
+/// pk of `MAX_KEY_LEN`, `cell` 2 and the trailer 4. The encoder's bound and
+/// the decoder's. Owner: the cursor's codec. Crossing: a longer token is
+/// `BadCursor`; nothing truncates.
+pub const QL_CURSOR_BYTES_MAX: usize =
+    24 + 4 + 8 + 2 + inf_store::ORDERED_KEY_MAX + 1 + inf_store::MAX_KEY_LEN + 2 + 4;
+const _: () = assert!(inf_store::ORDERED_KEY_MAX <= u16::MAX as usize, "a key fits key_len");
+const _: () = assert!(inf_store::MAX_KEY_LEN <= u8::MAX as usize, "a pk fits pk_len");
+// A store bound that grows fails the build until an amendment moves the value.
+const _: () = assert!(QL_CURSOR_BYTES_MAX == 1_324, "the cursor's bytes are 1,324");
+
+/// Characters of the longest token's text, base64 padded: the decoder pays
+/// it before a byte is decoded. Owner and crossing: as
+/// [`QL_CURSOR_BYTES_MAX`].
+pub const QL_CURSOR_TEXT_MAX: usize = 4 * QL_CURSOR_BYTES_MAX.div_ceil(3);
+const _: () = assert!(QL_CURSOR_TEXT_MAX == 1_768, "the cursor's text is 1,768 characters");
+
 /// A cache entry count and its checked bucket/payload geometry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StatementCacheCapacity {

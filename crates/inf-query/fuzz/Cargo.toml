@@ -20,6 +20,8 @@ inf-query = { path = ".." }
 inf-doc = { path = "../../inf-doc" }
 # Catalog fixture types for the S09 compiler lane.
 inf-store = { path = "../../inf-store" }
+# The cursor arm seals its frames with the token's CRC32C trailer.
+inf-simd = { path = "../../inf-simd" }
 
 [[bin]]
 name = "fuzz_predicate_program"
@@ -38,6 +40,13 @@ bench = false
 [[bin]]
 name = "fuzz_access_program"
 path = "fuzz_targets/fuzz_access_program.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_query_cursor"
+path = "fuzz_targets/fuzz_query_cursor.rs"
 test = false
 doc = false
 bench = false

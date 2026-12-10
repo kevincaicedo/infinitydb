@@ -1529,10 +1529,18 @@ ordered_rows=(
   # its map filled whole at assembly (ADR-0177 D5). Planted, the build also holds the cell's
   # own id, past the map's cap of `cells - 1`, and the plane's assembly refuses it.
   "inf_canary_credit_waiter_key_extra m0-smoke credit-waiter-keys-full-at-assembly"
+  # The INF.QL cursor's trailer is the engine's CRC32C (ADR-0142 A2.3). Planted, CRC-32 (IEEE):
+  # the known token's text changes.
+  "inf_canary_cursor_crc_ieee crate-test inf-query lib a_known_token_is_its_bytes_and_its_text the known token's text"
   # An index cursor's hint is honoured only by the tree that issued it (ADR-0213 D3). Planted, by
   # any tree at the hint's mutation count.
   "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_across_each_site_that_empties_a_tree the first past the resume"
   "inf_canary_cursor_epoch_only crate-test inf-store lib a_hint_is_void_in_a_tree_that_did_not_issue_it the first pair past the resume pair"
+  # The INF.QL cursor's magic is `QC` little-endian (ADR-0142 A2.2). Planted, big-endian.
+  "inf_canary_cursor_magic_big_endian crate-test inf-query lib a_known_token_is_its_bytes_and_its_text the known token's text"
+  # The INF.QL cursor's text is RFC 4648 section 4 base64 (ADR-0142 A2.3). Planted, the
+  # URL-safe alphabet: the known token's `++//` reads `--__`.
+  "inf_canary_cursor_url_alphabet crate-test inf-query lib a_known_token_is_its_bytes_and_its_text the known token's text"
   # ADR-0216 D6: a REBUILD's apply lowers the veto and leaves the window until
   # the walk it starts ends. Planted, the apply opens the window.
   "inf_canary_ddl_apply_clears_window crate-test inf-store test:index_prospect a_lost_bracket_closes_at_its_exit_and_reopens_when_its_rebuild_walks the apply lowers the veto and leaves the window"

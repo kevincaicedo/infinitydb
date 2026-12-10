@@ -37,8 +37,9 @@ inf-doc = ["inf-foundation", "inf-alloc", "inf-simd"]
 # inf-wire/inf-log/inf-server/inf-fabric: the crate sees no RESP, no
 # sockets, no raw record memory, no log files (L11 proof case #1). The
 # S01 B+-tree leaf-search kernels live in inf-simd and reach inf-store
-# through the existing inf-store -> inf-simd edge (no new edge).
-inf-query = ["inf-foundation", "inf-doc", "inf-store"]
+# through the existing inf-store -> inf-simd edge. inf-query -> inf-simd:
+# the cursor token's CRC32C trailer, the engine's one CRC32C (ADR-0142 A2).
+inf-query = ["inf-foundation", "inf-simd", "inf-doc", "inf-store"]
 inf-vector = ["inf-foundation", "inf-simd", "inf-alloc"]
 inf-compute = ["inf-foundation", "inf-store"]
 inf-replica = ["inf-foundation", "inf-log"]
