@@ -68,6 +68,7 @@ impl BufferPool {
     pub fn new(count: usize, buf_size: usize) -> Self;
     pub fn try_lease(&mut self, kind: LeaseKind) -> Option<BufferId>;
     pub fn release(&mut self, id: BufferId);          // panics on double-release
+                                                      // and on a send in flight
     pub fn bytes(&self, id: BufferId) -> &[u8];
     pub fn bytes_mut(&mut self, id: BufferId) -> &mut [u8];
     pub fn buf_size(&self) -> usize;  pub fn leased(&self) -> usize;
@@ -84,6 +85,13 @@ impl BufferPool {
     pub fn promote_staged(&mut self, id: BufferId);    // Staged → Leased(Recv)
     pub fn unstage(&mut self, id: BufferId);           // Staged → Free
     pub fn staged(&self) -> usize;  pub fn available(&self) -> usize;
+
+    // Send custody (ADR-0229 D4): a send buffer handed to the driver is
+    // InFlight until its op completes, so no release frees bytes the
+    // kernel may still read. Leased(Send) → InFlight → Leased(Send);
+    // every other pair panics.
+    pub fn submit_send(&mut self, id: BufferId);       // Leased(Send) → InFlight
+    pub fn complete_send(&mut self, id: BufferId);     // InFlight → Leased(Send)
 }
 
 // ADR-0161 replaces allocating Arena::new with checked, fallible
@@ -621,7 +629,9 @@ pub struct LoopCx<'a> {            // ops pushed here ride the NEXT single submi
     pub now: Nanos,
     pub pool: &'a mut BufferPool, pub executor: &'a mut CellExecutor,
     // timers(&mut self) -> Timers<'_>: arm, cancel, close, phase, successor, armed_max
-    // push(IoOp) · budget(GroupClass) · charge(GroupClass, units) · note_fabric(msgs)
+    // push(IoOp): a Send's buffer goes InFlight (submit_send) until its
+    //   completion, which the reactor answers with complete_send
+    // budget(GroupClass) · charge(GroupClass, units) · note_fabric(msgs)
     // A private cold turn, both budgets, built at an iteration's first lend.
 }
 pub struct ColdDeliveryBudget { remaining: u32, spent: u32 } // private, non-Copy; no public reset/constructor
@@ -1210,7 +1220,7 @@ sentence as "typed error on every command").
 > when it reads its end of stream; the compatibility matrix's `QUIT` and
 > `CLIENT` rows state the differences (ADR-0196 D6, A1.6).
 
-> **Accepted 2026-12-09, implementation open — ADR-0229 A2:** under
+> **ADR-0229 A2:** under
 > `inf-server`'s `test-support` feature alone, `PlaneObserver` gains
 > `on_retained(&mut self, cell: CellId, step: RetainedStep, batch:
 > &[RetainedEffect], read: &RetainedRead)`, its default body empty, and
@@ -1224,7 +1234,7 @@ sentence as "typed error on every command").
 > and `retained` take the step their call site names and are the only way
 > to the observer. Under the feature each drains the cell's effect log
 > before the event it forwards; without it each forwards with no drain
-> (ADR-0229 A2 rules 1, 3). Not built.
+> (ADR-0229 A2 rules 1, 3).
 
 ```rust
 /// One cell's complete data plane over any BackendDriver (uring in
@@ -1252,6 +1262,19 @@ impl ServerPlane<O> {
 pub trait PlaneObserver {
     fn on_execute(&mut self, cell: CellId, origin: ExecOrigin, scope: ExecScope,
                   argv: &[&[u8]], reply: &[u8], now: Nanos);
+    // A reply answered as a stream (ADR-0229 D2, D4): its Begin in place of
+    // on_execute, its chunks in order, then its End or Abort. Required.
+    fn on_stream(&mut self, cell: CellId, event: StreamEvent<'_>);
+    #[cfg(feature = "test-support")]                      // ADR-0229 A2
+    fn on_retained(&mut self, cell: CellId, step: RetainedStep,
+                   batch: &[RetainedEffect], read: &RetainedRead) {}
+}
+pub enum StreamEvent<'a> {
+    Begin { stream: StreamId, origin: ExecOrigin, scope: ExecScope,
+            argv: &'a [&'a [u8]], length_bytes: u64, now: Nanos },
+    Chunk { stream: StreamId, bytes: &'a [u8] },  // one step's chunk
+    End { stream: StreamId },                     // the frame is whole
+    Abort { stream: StreamId },  // Cancel, source lost, or a cap took its slot
 }
 /// Quiescence content fold (ADR-0105): every live `(scope, key, value,
 /// expiry deadline)` over the numbered dbs and the memory / flat-durable
