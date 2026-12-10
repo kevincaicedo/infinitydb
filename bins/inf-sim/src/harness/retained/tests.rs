@@ -7,7 +7,7 @@ use inf_store::{
     StreamKind,
 };
 
-use super::adapter::Port;
+use super::adapter::{Cause, Port};
 use super::oracle::Letter;
 use super::replay;
 use super::trace::Trace;
@@ -199,4 +199,76 @@ fn a_stream_ended_at_its_last_chunk_is_consumed() {
 
 fn asked(slot: u32) -> RetainedEffect {
     RetainedEffect::Asked { owner: owner(slot) }
+}
+
+fn retired(version: EffectKey, cause: RetiredCause, key_hash: u64) -> [RetainedEffect; 2] {
+    [
+        RetainedEffect::Retired { version, bytes: 10, held: false, cause, key_hash },
+        RetainedEffect::Freed { body: FreedBody::Version(version), at: 1 },
+    ]
+}
+
+fn body(addr: u64) -> EffectKey {
+    EffectKey { arena: ArenaKind::Doc, ..at(addr) }
+}
+
+/// A document's death retires its record, a shell, beside its body: the
+/// shell is judged as a version but engages no pair, so an unheld pair is
+/// reached only by an unheld body. Red when the shell counts.
+#[test]
+fn a_documents_shell_engages_no_retirement_pair() {
+    let mut port = Port::default();
+    port.ledger.insert(7, Some(Cause::Delete));
+    let mut batch = retired(at(100), RetiredCause::Step, 7).to_vec();
+    batch.extend(retired(body(200), RetiredCause::Step, 7));
+    port.on_retained(CellId(0), RetainedStep::Command, &batch, &holding(0, 0));
+    assert!(port.violations.is_empty(), "{:?}", port.violations);
+    assert_eq!(port.engaged().get("[unheld,delete]"), Some(&1), "{:?}", port.engaged());
+    // An inline document's record is its body: no shell.
+    port.ledger.insert(8, Some(Cause::Delete));
+    let alone = retired(at(300), RetiredCause::Step, 8);
+    port.on_retained(CellId(0), RetainedStep::Command, &alone, &holding(0, 0));
+    assert_eq!(port.engaged().get("[unheld,delete]"), Some(&2), "{:?}", port.engaged());
+}
+
+/// A command's retirement takes its cause from the last command that named
+/// the key: a read or no command is red, as is an eviction of a key the
+/// scenario did not keep.
+#[test]
+fn a_retirement_reads_its_cause_from_a_write_of_its_key() {
+    let red = |ledger: Option<Option<Cause>>, cause: RetiredCause, kept: bool| {
+        let mut port = Port::default();
+        if let Some(cause) = ledger {
+            port.ledger.insert(7, cause);
+        }
+        if kept {
+            port.kept.insert(7);
+        }
+        port.eviction_phase = true;
+        let batch = retired(at(100), cause, 7);
+        let evicted = u64::from(cause == RetiredCause::Eviction);
+        let read = RetainedRead { evicted_keys: evicted, ..holding(0, 0) };
+        port.on_retained(CellId(0), RetainedStep::Command, &batch, &read);
+        !port.violations.is_empty()
+    };
+    assert!(!red(Some(Some(Cause::Overwrite)), RetiredCause::Step, true), "a write's");
+    assert!(red(Some(None), RetiredCause::Step, true), "a read's Step retirement");
+    assert!(red(None, RetiredCause::Step, true), "a key no command named");
+    assert!(!red(Some(None), RetiredCause::Eviction, true), "a kept key evicted");
+    assert!(red(Some(None), RetiredCause::Eviction, false), "an unkept key evicted");
+}
+
+/// The books hold the versions that still exist: a version freed and
+/// named by no stream leaves them at its step's end; one a stream still
+/// names stays until its holder returns it.
+#[test]
+fn a_freed_version_leaves_the_books_once_no_stream_names_it() {
+    let mut port = Port::default();
+    port.ledger.insert(7, Some(Cause::Delete));
+    for addr in [100, 200, 300] {
+        let batch = retired(at(addr), RetiredCause::Step, 7);
+        port.on_retained(CellId(0), RetainedStep::Command, &batch, &holding(0, 0));
+    }
+    assert!(port.violations.is_empty(), "{:?}", port.violations);
+    assert_eq!(port.books(), 0, "three versions freed, none left in the books");
 }

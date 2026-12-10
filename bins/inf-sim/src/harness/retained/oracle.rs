@@ -1601,6 +1601,35 @@ impl Oracle {
         }
     }
 
+    /// Forgets a version freed and named by no stream, retained nowhere: its
+    /// per-version books go, so they hold only what still exists. `false`
+    /// while it is present, named, retained or owed a free.
+    pub(crate) fn forget(&mut self, vid: Vid) -> bool {
+        if self.present.contains(&vid)
+            || self.named(vid)
+            || self.retained.contains_key(&vid)
+            || self.own_due.contains_key(&vid)
+        {
+            return false;
+        }
+        self.bytes.remove(&vid);
+        self.kind.remove(&vid);
+        self.owner.remove(&vid);
+        self.store_of.remove(&vid);
+        self.namers.remove(&vid);
+        self.queued_at.remove(&vid);
+        self.fresh.remove(&vid);
+        self.touched.remove(&vid);
+        self.retired_at.remove(&vid);
+        true
+    }
+
+    /// The entries of the per-version books.
+    #[cfg(test)]
+    pub(crate) fn books(&self) -> usize {
+        self.bytes.len() + self.kind.len() + self.store_of.len() + self.touched.len()
+    }
+
     /// The engagement counts above zero, keyed as the trace spells them.
     pub(crate) fn engaged(&self) -> BTreeMap<String, i64> {
         self.stats.iter().filter(|(_, n)| **n != 0).map(|(k, n)| (k.clone(), *n)).collect()

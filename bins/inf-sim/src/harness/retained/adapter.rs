@@ -16,7 +16,7 @@ use inf_store::limits::{
     REPLY_HOLD_REFERENCE_BYTES, REPLY_HOLDER_BYTES_MAX, REPLY_RETAINED_CHARGE_BYTES_MIN,
 };
 use inf_store::{
-    EffectKey, EffectOwner, FreedBody, Lent, MAX_VAL_LEN, RetainedEffect, RetainedRead,
+    ArenaKind, EffectKey, EffectOwner, FreedBody, Lent, MAX_VAL_LEN, RetainedEffect, RetainedRead,
     RetiredCause,
 };
 
@@ -47,6 +47,14 @@ struct CellPort {
     /// A key's live version, the port's `link`: booked at its `Captured`,
     /// unbooked at that version's `Retired` or its store's drop.
     links: BTreeMap<(Lent, u64), Vid>,
+    /// Each stream's captured keys, by hash: whose read a `Released` ends.
+    stream_keys: BTreeMap<Sid, Vec<u64>>,
+    /// Versions whose epoch ended, kept in the books until no stream
+    /// names them; then forgotten, so the books hold what still exists.
+    ended: BTreeSet<Vid>,
+    /// The pairs a document's shell engaged: its record, retired beside its
+    /// body, is no retirement of the body's cause the engagement set reads.
+    shells: BTreeMap<String, i64>,
     next: i64,
     reported: usize,
     evicted: u64,
@@ -58,8 +66,15 @@ struct CellPort {
 pub(crate) struct Port {
     cells: BTreeMap<u16, CellPort>,
     /// The cause a command's retirement of a key carries, by its key hash:
-    /// the scenario's ledger, `overwrite`, `delete` or `edit`.
-    pub(crate) ledger: BTreeMap<u64, &'static str>,
+    /// the scenario's ledger, the last command that named the key; `None`
+    /// for a read, where a `Step` retirement is red.
+    pub(crate) ledger: BTreeMap<u64, Option<Cause>>,
+    /// The keys the scenario wrote and has not deleted, by hash: an
+    /// `Eviction` names one of them.
+    pub(crate) kept: BTreeSet<u64>,
+    /// The keys whose held read the port saw `Released`, by hash: the read's
+    /// client may answer a refusal.
+    pub(crate) released: BTreeSet<u64>,
     /// Each deadline the scenario set, by key hash, in milliseconds: an
     /// `Expiry` names a key due at or before its drain's `now`.
     pub(crate) deadlines: BTreeMap<u64, u64>,
@@ -69,6 +84,28 @@ pub(crate) struct Port {
     /// Each violation with the property it breaks, so a reader keeps each
     /// property's first apart from the rest.
     pub(crate) violations: Vec<(Letter, String)>,
+}
+
+/// A retirement's cause in the model's words: the five it judges.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Cause {
+    Overwrite,
+    Edit,
+    Delete,
+    Expiry,
+    Eviction,
+}
+
+impl Cause {
+    fn word(self) -> &'static str {
+        match self {
+            Cause::Overwrite => "overwrite",
+            Cause::Edit => "edit",
+            Cause::Delete => "delete",
+            Cause::Expiry => "expiry",
+            Cause::Eviction => "eviction",
+        }
+    }
 }
 
 /// What a port step is, for the step-kind table.
@@ -132,6 +169,9 @@ impl CellPort {
             owners: BTreeMap::new(),
             own: BTreeMap::new(),
             links: BTreeMap::new(),
+            stream_keys: BTreeMap::new(),
+            ended: BTreeSet::new(),
+            shells: BTreeMap::new(),
             next: 0,
             reported: 0,
             // Armed at the node's build, where both counters read zero: a
@@ -175,6 +215,21 @@ impl CellPort {
             && self.versions.get(key) == Some(&vid)
         {
             self.versions.remove(key);
+        }
+        self.ended.insert(vid);
+    }
+
+    /// At a step's end: each ended version no stream names leaves the
+    /// books, the oracle's and the adapter's.
+    fn prune(&mut self) {
+        let ended = std::mem::take(&mut self.ended);
+        for vid in ended {
+            if self.oracle.forget(vid) {
+                self.vid_key.remove(&vid);
+                self.own.retain(|_, own| *own != vid);
+            } else {
+                self.ended.insert(vid);
+            }
         }
     }
 
@@ -226,7 +281,8 @@ impl Port {
         let now = int(read.stall_ms);
         let mut bad = Vec::new();
         check_causes(port, batch, read, &mut bad);
-        check_deadlines(&self.deadlines, self.eviction_phase, batch, read, &mut bad);
+        let rules = (&self.deadlines, &self.kept, self.eviction_phase);
+        check_deadlines(rules, batch, read, &mut bad);
         if step == RetainedStep::Iteration && !batch.is_empty() {
             // A batch no step drained, judged as a writer's and red,
             // as only `m45-reply-retained` arms the log.
@@ -237,7 +293,7 @@ impl Port {
         let open = walk(port, step, batch, now, &self.ledger, (&mut bad, &mut ledger_miss));
         if ledger_miss {
             bad.push(
-                "a command's retirement names a key no command of the scenario named".to_owned(),
+                "a command's retirement names a key whose last command wrote nothing".to_owned(),
             );
         }
         if open.is_none() {
@@ -258,9 +314,11 @@ impl Port {
                 cause: Some("released".to_owned()),
             };
             port.oracle.observe(&[released]);
+            self.released.extend(port.stream_keys.remove(&sid).unwrap_or_default());
         }
         let seen = port.seen(read);
         port.oracle.end(Some(&seen));
+        port.prune();
         for text in bad {
             port.oracle_violation(&text);
         }
@@ -288,13 +346,24 @@ impl Port {
     }
 
     /// The engagement counts above zero, summed over the cells.
+    /// The entries of every cell's per-version books, the adapter's and
+    /// the oracle's.
+    #[cfg(test)]
+    pub(crate) fn books(&self) -> usize {
+        self.cells.values().map(|port| port.vid_key.len() + port.oracle.books()).sum()
+    }
+
     pub(crate) fn engaged(&self) -> BTreeMap<String, i64> {
         let mut engaged = BTreeMap::new();
         for port in self.cells.values() {
             for (key, count) in port.oracle.engaged() {
                 *engaged.entry(key).or_insert(0) += count;
             }
+            for (key, count) in &port.shells {
+                *engaged.entry(key.clone()).or_insert(0) -= count;
+            }
         }
+        engaged.retain(|_, count| *count != 0);
         engaged
     }
 }
@@ -307,9 +376,22 @@ fn walk(
     step: RetainedStep,
     batch: &[RetainedEffect],
     now: i64,
-    ledger: &BTreeMap<u64, &'static str>,
+    ledger: &BTreeMap<u64, Option<Cause>>,
     (bad, ledger_miss): (&mut Vec<String>, &mut bool),
 ) -> Option<Open> {
+    // The keys whose document body this batch retires: a record retired
+    // beside one is that document's shell.
+    let bodies: BTreeSet<u64> = batch
+        .iter()
+        .filter_map(|effect| match effect {
+            RetainedEffect::Retired { version, key_hash, .. }
+                if version.arena == ArenaKind::Doc =>
+            {
+                Some(*key_hash)
+            }
+            _ => None,
+        })
+        .collect();
     let mut open: Option<Open> = None;
     let mut cut: Option<Cut> = None;
     for (at, effect) in batch.iter().enumerate() {
@@ -344,9 +426,9 @@ fn walk(
             current.ended = true;
         }
         if !carried(current.kind, effect, current.ended) {
-            bad.push(format!("a {:?} step's batch carries {effect:?}", current.kind));
+            bad.push(format!("a {:?} step's batch carries.{effect:?}", current.kind));
         }
-        let effects = translate(port, effect, current, ledger, ledger_miss);
+        let effects = translate(port, effect, current, (ledger, &bodies), (bad, ledger_miss));
         port.oracle.observe(&effects);
     }
     open
@@ -362,8 +444,7 @@ impl CellPort {
 /// drain's `now`; an `Eviction` is red outside the scenario's eviction
 /// phase, the steps its `maxmemory` is set.
 fn check_deadlines(
-    deadlines: &BTreeMap<u64, u64>,
-    eviction_phase: bool,
+    (deadlines, kept, eviction_phase): (&BTreeMap<u64, u64>, &BTreeSet<u64>, bool),
     batch: &[RetainedEffect],
     read: &RetainedRead,
     bad: &mut Vec<String>,
@@ -382,6 +463,9 @@ fn check_deadlines(
             RetainedEffect::Retired { cause: RetiredCause::Eviction, key_hash, .. } => {
                 if !eviction_phase {
                     bad.push(format!("an Eviction of key {key_hash:#x} outside an eviction phase"));
+                }
+                if !kept.contains(key_hash) {
+                    bad.push(format!("an Eviction of key {key_hash:#x} the scenario did not keep"));
                 }
             }
             RetainedEffect::Retired { cause: RetiredCause::Step, .. }
@@ -611,15 +695,19 @@ fn owner_of(effect: &RetainedEffect) -> Option<EffectOwner> {
 }
 
 /// A retirement's cause, as the model's word: the register's, or for a
-/// command's own retirement the scenario's ledger (a miss is red).
-fn cause_word(cause: RetiredCause, ledger: Option<&'static str>, miss: &mut bool) -> &'static str {
+/// command's own retirement the scenario's ledger, whose last command of
+/// the key overwrote, edited or deleted it; else red.
+fn cause_word(cause: RetiredCause, ledger: Option<Option<Cause>>, miss: &mut bool) -> &'static str {
     match cause {
-        RetiredCause::Expiry => "expiry",
-        RetiredCause::Eviction => "eviction",
-        RetiredCause::Step => ledger.unwrap_or_else(|| {
-            *miss = true;
-            "overwrite"
-        }),
+        RetiredCause::Expiry => Cause::Expiry.word(),
+        RetiredCause::Eviction => Cause::Eviction.word(),
+        RetiredCause::Step => match ledger {
+            Some(Some(cause @ (Cause::Overwrite | Cause::Edit | Cause::Delete))) => cause.word(),
+            Some(Some(Cause::Expiry | Cause::Eviction) | None) | None => {
+                *miss = true;
+                Cause::Overwrite.word()
+            }
+        },
     }
 }
 
@@ -665,13 +753,16 @@ fn translate(
     port: &mut CellPort,
     effect: &RetainedEffect,
     open: &Open,
-    ledger: &BTreeMap<u64, &'static str>,
-    ledger_miss: &mut bool,
+    (ledger, bodies): (&BTreeMap<u64, Option<Cause>>, &BTreeSet<u64>),
+    (bad, ledger_miss): (&mut Vec<String>, &mut bool),
 ) -> Vec<Effect> {
     let sid = |port: &mut CellPort, owner: EffectOwner| port.sid(owner).unwrap_or(-1);
     match *effect {
         RetainedEffect::Retired { version, bytes, held, cause, key_hash } => {
             let cause = cause_word(cause, ledger.get(&key_hash).copied(), ledger_miss);
+            if version.arena == ArenaKind::Record && bodies.contains(&key_hash) {
+                port.shell(key_hash, held, cause, bad);
+            }
             let effects = retired(port, version, bytes, held, cause);
             let vid = port.versions.get(&version).copied();
             if vid.is_some() && port.links.get(&(version.store, key_hash)).copied() == vid {
@@ -696,7 +787,9 @@ fn translate(
         }
         RetainedEffect::Opened { owner, .. } => vec![Effect::Admit { sid: sid(port, owner) }],
         RetainedEffect::Refused { .. } => vec![Effect::Refuse { sid: open.sid.unwrap_or(-1) }],
-        RetainedEffect::Captured { version, key_hash, .. } => {
+        RetainedEffect::Captured { owner, version, key_hash } => {
+            let s = sid(port, owner);
+            port.stream_keys.entry(s).or_default().push(key_hash);
             port.book(version, key_hash);
             Vec::new()
         }
@@ -744,6 +837,17 @@ impl CellPort {
             self.oracle_violation(&text);
         }
         self.links.insert(link, vid);
+    }
+
+    /// A document's shell, its record retired beside its body: judged as a
+    /// version, counted out of the pairs; held, it is red, as no hold
+    /// names a record whose body is apart.
+    fn shell(&mut self, key_hash: u64, held: bool, cause: &str, bad: &mut Vec<String>) {
+        if held {
+            bad.push(format!("the shell of key {key_hash:#x} retired held: no hold names it"));
+        }
+        let pair = format!("[{},{cause}]", if held { "held" } else { "unheld" });
+        *self.shells.entry(pair).or_insert(0) += 1;
     }
 
     /// The store a stream's own bytes lie in: its open's.
