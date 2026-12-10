@@ -1578,6 +1578,10 @@ ordered_rows=(
   # ADR-0227 D21 rule 2 (OD-A1-4 (c)): a mark spares a copy whose bit is set.
   # Planted, the reader ignores its bit and parks a served copy.
   "inf_canary_ddl_fan_parks_served crate-test inf-store test:index_maint_meter a_stop_mark_parks_every_copy_of_its_generation_that_never_read_ready a copy that read Ready is spared"
+  # ADR-0216 D6, I22 (the member's R1): a refusal held on one index delays the cell's next
+  # program each time. Planted, its second refusal in a row sets no delay, and its third
+  # attempt starts at once.
+  "inf_canary_ddl_held_refusal_sets_no_delay m45-ddl own-refused-held:"
   # M4.5-S10 K8: `INF.IDX LIST` is a node fold. The fold answers
   # from its own cell alone, so a peer's declaration is missing from it.
   "inf_canary_ddl_list_one_cell crate-test infinityd test:index_ddl create_reaches_ready_on_every_cell_and_list_folds_them every cell holds the declaration"

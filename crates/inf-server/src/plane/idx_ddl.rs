@@ -418,15 +418,27 @@ pub(super) async fn cell_rebuild<O: PlaneObserver + 'static, F: SegmentFs + Clon
     let source = RebuildSource::Cell(start);
     let end = rebuild_program(&shared, &units, Protocol::Resp2, &control, source).await;
     let unapplied = match end {
-        RebuildEnd::Applied => return,
+        RebuildEnd::Applied => {
+            // The plant forgets a refused index once its program applies.
+            #[cfg(inf_canary_ddl_held_refusal_sets_no_delay)]
+            if shared.idx_refused_last.get() == Some(start.id) {
+                shared.idx_refused_last.set(None);
+            }
+            return;
+        }
         RebuildEnd::Refused(by) => {
             if let RefusedBy::Peer(reply) = by {
                 shared.recycle_reply_buf(reply.into_bytes());
             }
             let due = shared.now.get().0.saturating_add(retry_delay(&shared).0);
-            // The plant: the refusal sets no delay, so the cell's next
-            // program starts at its next tick.
-            if !cfg!(inf_canary_ddl_refused_sets_no_delay) {
+            // The plants: no refusal sets a delay, or only the second refusal
+            // in a row of one index sets none (a held index's), so the cell's
+            // next program starts at its next tick.
+            #[cfg(inf_canary_ddl_held_refusal_sets_no_delay)]
+            let again = shared.idx_refused_last.replace(Some(start.id)) == Some(start.id);
+            #[cfg(not(inf_canary_ddl_held_refusal_sets_no_delay))]
+            let again = false;
+            if !cfg!(inf_canary_ddl_refused_sets_no_delay) && !again {
                 shared.idx_rebuild_due.set(Nanos(due));
             }
             RebuildUnapplied::Refused
