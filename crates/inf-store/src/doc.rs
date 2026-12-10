@@ -740,13 +740,37 @@ impl CellStore {
 
     /// Canonical plain bytes of a resolved document record.
     pub(crate) fn frozen_bytes_of(&self, view: RecordView<'_>) -> Result<Vec<u8>, OpError> {
+        self.docs.frozen_bytes(view)
+    }
+
+    /// Canonical plain idoc length without materializing an uninterned
+    /// image or freezing a tree. This is the exact durable-admission and
+    /// cadence byte axis (ADR-0043 D2/D8).
+    pub(crate) fn json_canonical_len(&self, view: RecordView<'_>) -> u32 {
+        self.docs.canonical_len(view)
+    }
+
+    /// Owned plain canonical tape bytes of an inline/blob record —
+    /// un-interned if the stored form was interned (ADR-0038 D3).
+    fn stored_plain_bytes(&self, view: RecordView<'_>) -> Vec<u8> {
+        self.docs.plain_bytes(view)
+    }
+}
+
+/// A document record's stored bytes, read through the document arena that
+/// holds its body: one place for the store's commands and an index read's
+/// leg, which holds the arena and this store apart.
+#[cfg(feature = "doc")]
+impl DocStore {
+    /// Canonical plain bytes of a resolved document record.
+    pub(crate) fn frozen_bytes(&self, view: RecordView<'_>) -> Result<Vec<u8>, OpError> {
         debug_assert_eq!(view.type_tag(), TypeTag::JsonDoc);
         let value = view.value();
         match value[0] {
-            FORM_INLINE | FORM_TAPE => Ok(self.stored_plain_bytes(view)),
+            FORM_INLINE | FORM_TAPE => Ok(self.plain_bytes(view)),
             FORM_TREE => {
                 let (root, mem, _) = decode_tree_handle(value);
-                ArenaDoc::from_parts(root, mem).freeze(&self.docs.arena).map_err(op_from_doc)
+                ArenaDoc::from_parts(root, mem).freeze(&self.arena).map_err(op_from_doc)
             }
             form => unreachable!("store-written form byte is 0..=2, got {form}"),
         }
@@ -755,14 +779,14 @@ impl CellStore {
     /// Canonical plain idoc length without materializing an uninterned
     /// image or freezing a tree. This is the exact durable-admission and
     /// cadence byte axis (ADR-0043 D2/D8).
-    pub(crate) fn json_canonical_len(&self, view: RecordView<'_>) -> u32 {
+    pub(crate) fn canonical_len(&self, view: RecordView<'_>) -> u32 {
         debug_assert_eq!(view.type_tag(), TypeTag::JsonDoc);
         let value = view.value();
         let stored = match value[0] {
             FORM_INLINE => &value[VALUE_PREFIX_LEN..],
             FORM_TAPE => {
                 let (addr, len) = decode_tape_handle(value);
-                self.docs.arena.bytes(addr, len as usize)
+                self.arena.bytes(addr, len as usize)
             }
             FORM_TREE => return decode_tree_handle(value).2,
             form => unreachable!("store-written form byte is 0..=2, got {form}"),
@@ -777,13 +801,13 @@ impl CellStore {
 
     /// Owned plain canonical tape bytes of an inline/blob record —
     /// un-interned if the stored form was interned (ADR-0038 D3).
-    fn stored_plain_bytes(&self, view: RecordView<'_>) -> Vec<u8> {
+    fn plain_bytes(&self, view: RecordView<'_>) -> Vec<u8> {
         let value = view.value();
         let stored: &[u8] = match value[0] {
             FORM_INLINE => &value[VALUE_PREFIX_LEN..],
             FORM_TAPE => {
                 let (baddr, blen) = decode_tape_handle(value);
-                self.docs.arena.bytes(baddr, blen as usize)
+                self.arena.bytes(baddr, blen as usize)
             }
             form => unreachable!("tape bytes exist only for forms 0/1, got {form}"),
         };

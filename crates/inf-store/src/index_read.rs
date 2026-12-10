@@ -65,6 +65,8 @@ pub struct IndexMember<'a> {
     key: &'a [u8],
     root: MatchValue<'a>,
     expire_at_ms: Option<u64>,
+    /// The record, for [`IndexView::stored_bytes`].
+    addr: ArenaAddr,
 }
 
 impl<'a> IndexMember<'a> {
@@ -181,6 +183,29 @@ impl<'a> IndexView<'a> {
         self.key_type
     }
 
+    /// The ref an entry of `pk` carries: its keyed hash on this cell, so a
+    /// position `(key, pk)` names its entry (ADR-0141 D2).
+    #[must_use]
+    pub fn entry_ref_of(&self, pk: &[u8]) -> PkRef {
+        PkRef::from_key_hash(self.hasher.hash(pk))
+    }
+
+    /// `member`'s canonical plain bytes' length, the leg's allowance axis:
+    /// uninterned, a tree's as frozen, read without building either.
+    #[must_use]
+    pub fn stored_len(&self, member: &IndexMember<'a>) -> u32 {
+        self.docs.canonical_len(record_at(self.arena, member.addr))
+    }
+
+    /// `member`'s canonical plain bytes, as `JSON.GET` reads them: the tape
+    /// copied, uninterned, or a tree frozen.
+    ///
+    /// # Errors
+    /// The store's [`OpError`](crate::OpError) for a tree it cannot freeze.
+    pub fn stored_bytes(&self, member: &IndexMember<'a>) -> Result<Vec<u8>, crate::OpError> {
+        self.docs.frozen_bytes(record_at(self.arena, member.addr))
+    }
+
     /// The finding the gate applies, if this read made one.
     pub(crate) fn finding(&self) -> Option<Finding> {
         self.finding
@@ -253,7 +278,7 @@ impl<'a> IndexView<'a> {
     fn member(&self, addr: ArenaAddr) -> Option<IndexMember<'a>> {
         let record = record_at(self.arena, addr);
         let root = doc_root_at(self.arena, self.docs, addr, record.encoded_len())?;
-        Some(IndexMember { key: record.key(), root, expire_at_ms: record.expire_at_ms() })
+        Some(IndexMember { key: record.key(), root, expire_at_ms: record.expire_at_ms(), addr })
     }
 
     /// Whether the document `root` holds `key` under the index's program,
