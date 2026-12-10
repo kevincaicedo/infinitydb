@@ -1087,13 +1087,13 @@ pub fn encode_page_reply(page: &PageReply<'_>, out: &mut Vec<u8>) {
 /// [`encode_page_reply`]'s layout, which [`decode_page_reply`] reads.
 pub struct PageReplyWriter<'b> {
     out: &'b mut Vec<u8>,
-    /// The gap's first byte in `out`, and its length.
+    /// The gap's first byte in `out`, and the first byte past it.
     base: usize,
-    gap: usize,
+    gap_end: usize,
     items: usize,
-    stubs: usize,
-    /// Where the open inline item's body ends, once its owner wrote it.
-    body_end: Option<usize>,
+    stub: bool,
+    /// The open inline item's body: its first byte and stated length.
+    body: Option<(usize, usize)>,
 }
 
 /// The head did not fit the gap [`PageReplyWriter::begin`] left: the
@@ -1106,8 +1106,10 @@ impl<'b> PageReplyWriter<'b> {
     /// longest head the caller's leg can end with.
     pub fn begin(out: &'b mut Vec<u8>, head_bytes_max: usize) -> PageReplyWriter<'b> {
         let base = out.len();
-        out.resize(base.saturating_add(head_bytes_max), 0);
-        PageReplyWriter { out, base, gap: head_bytes_max, items: 0, stubs: 0, body_end: None }
+        // Saturation is unreachable: `out` is a frame, `head_bytes_max` a head bound.
+        let gap_end = base.saturating_add(head_bytes_max);
+        out.resize(gap_end, 0);
+        PageReplyWriter { out, base, gap_end, items: 0, stub: false, body: None }
     }
 
     /// Opens an inline item at `at` whose stored bytes are `stored_len`
@@ -1118,8 +1120,8 @@ impl<'b> PageReplyWriter<'b> {
         encode_position(at, self.out);
         self.out.push(ITEM_INLINE);
         varint::encode_u64(stored_len as u64, self.out);
-        self.body_end = Some(self.out.len().saturating_add(stored_len));
-        self.items = self.items.saturating_add(1);
+        self.body = Some((self.out.len(), stored_len));
+        self.count();
         self.out
     }
 
@@ -1129,8 +1131,8 @@ impl<'b> PageReplyWriter<'b> {
         encode_position(at, self.out);
         self.out.push(ITEM_STUB);
         self.out.extend_from_slice(&stored_len.to_le_bytes());
-        self.items = self.items.saturating_add(1);
-        self.stubs = self.stubs.saturating_add(1);
+        self.count();
+        self.stub = true;
     }
 
     /// Writes the head right-aligned in the gap and returns the reply's
@@ -1145,13 +1147,13 @@ impl<'b> PageReplyWriter<'b> {
     ) -> Result<usize, HeadOverGap> {
         self.close_body();
         debug_assert_eq!(
-            head_shape(end, frontier.is_some(), self.items, self.stubs),
+            head_shape(end, frontier.is_some(), self.items, usize::from(self.stub)),
             Ok(()),
             "a leg's page has its shape"
         );
         let tail = self.out.len();
         let head_len = page_head_len(frontier, self.items);
-        let start = (self.base.saturating_add(self.gap)).checked_sub(head_len);
+        let start = self.gap_end.checked_sub(head_len);
         let Some(start) = start.filter(|&start| start >= self.base) else {
             return Err(HeadOverGap);
         };
@@ -1176,9 +1178,16 @@ impl<'b> PageReplyWriter<'b> {
     /// The open inline item's body is whole: its owner wrote exactly the
     /// length its prefix states.
     fn close_body(&mut self) {
-        if let Some(end) = self.body_end.take() {
-            debug_assert_eq!(self.out.len(), end, "an item's body is its stated length");
+        if let Some((start, len)) = self.body.take() {
+            let written = self.out.len().checked_sub(start);
+            debug_assert_eq!(written, Some(len), "an item's body is its stated length");
         }
+    }
+
+    /// One more item. Saturation is unreachable: each item is at least a
+    /// byte of a frame.
+    fn count(&mut self) {
+        self.items = self.items.saturating_add(1);
     }
 }
 
