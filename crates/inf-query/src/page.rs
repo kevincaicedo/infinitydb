@@ -113,8 +113,9 @@ pub struct RangePager {
     /// The candidate shown and not yet consumed: a second `peek` shows it
     /// again, and the cursor does not move past it.
     shown: Option<(Vec<u8>, PkRef)>,
-    /// `Some` once the range ended.
-    exhausted: bool,
+    /// The page's end once the range ended (`Exhausted`) or the quota was
+    /// spent (`Budget`): the cursor is not read again.
+    ended: Option<PageEnd>,
     /// `F`: the last consumed pair; `None` while nothing is consumed.
     frontier: Option<PagePosition>,
 }
@@ -173,7 +174,7 @@ impl RangePager {
             matched: 0,
             limit_remaining,
             shown: None,
-            exhausted: false,
+            ended: None,
             frontier: None,
         })
     }
@@ -194,22 +195,31 @@ impl RangePager {
         if let Some((key, entry_ref)) = &self.shown {
             return Ok(Peeked { key: key.clone(), entry_ref: *entry_ref });
         }
-        if self.exhausted {
-            return Err(PageEnd::Exhausted);
+        if let Some(end) = self.ended {
+            return Err(end);
         }
         if self.limit_remaining.is_some_and(|left| self.matched >= left) {
             return Err(PageEnd::Limit);
         }
-        if self.examined >= self.scan_quota {
+        // ADR-0141 D3 step 4: the upper edge before the scan quota, so a
+        // quota spent at the range's last entry ends the range, not the
+        // page. The entry read past the quota is not examined.
+        // The plant: the quota first, so the range's end costs one more page.
+        if cfg!(inf_canary_page_quota_before_edge) && self.examined >= self.scan_quota {
+            self.ended = Some(PageEnd::Budget);
             return Err(PageEnd::Budget);
         }
         let Some((key, entry_ref)) = tree.cursor_next(&mut self.cursor) else {
-            self.exhausted = true;
+            self.ended = Some(PageEnd::Exhausted);
             return Err(PageEnd::Exhausted);
         };
         if !self.hi.admits_from_above(key) {
-            self.exhausted = true;
+            self.ended = Some(PageEnd::Exhausted);
             return Err(PageEnd::Exhausted);
+        }
+        if self.examined >= self.scan_quota {
+            self.ended = Some(PageEnd::Budget);
+            return Err(PageEnd::Budget);
         }
         self.examined += 1;
         let key = key.to_vec();

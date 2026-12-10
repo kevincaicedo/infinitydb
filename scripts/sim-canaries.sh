@@ -2204,6 +2204,9 @@ ordered_rows=(
   # The read gate refuses a copy that does not serve before its tree is read (ADR-0215 D5).
   # Planted, the gate reads no state, and a walking copy serves.
   "inf_canary_page_closed_serves crate-test inf-store test:index_read a_copy_that_does_not_serve_is_refused_before_its_tree_is_read a walking copy refuses"
+  # ADR-0141 D3 step 4: a leg checks its range's upper edge before its scan quota. Planted, the
+  # quota first: a quota spent at the range's last entry ends the page `Budget`.
+  "inf_canary_page_quota_before_edge crate-test inf-query test:count_paging a_quota_spent_at_the_ranges_last_entry_ends_exhausted the range's end, not the quota's"
   # An entry of an alias group is its holder's alone: each member's document is evaluated
   # (ADR-0139 D2 rule 5). Planted, the first hash match is taken, whatever it holds.
   "inf_canary_page_resolver_first_match crate-test inf-store test:index_read two_aliases_of_two_values_resolve_each_to_its_own_holder each entry its holder's"

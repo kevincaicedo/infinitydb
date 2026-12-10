@@ -417,12 +417,34 @@ fn scan_budget_edges_are_exact() {
         docs.insert(&mut tree, pk, pk as i64, true);
     }
     let compiled = compile(b"SELECT * FROM ns WHERE price >= 0", &catalog).expect("compiles");
-    for (budget, scanned, more) in [(1u32, 1u32, true), (2, 2, true), (3, 3, true), (4, 3, false)] {
+    for (budget, scanned, more) in [(1u32, 1u32, true), (2, 2, true), (3, 3, false), (4, 3, false)]
+    {
         let outcome = run_page(&tree, &docs, &compiled, None, budget, None, &mut Vec::new());
         assert_eq!((outcome.scanned, outcome.more), (scanned, more), "budget {budget}");
     }
     let outcome = run_page(&tree, &docs, &compiled, None, u32::MAX, None, &mut Vec::new());
     assert_eq!((outcome.scanned, outcome.matched, outcome.more), (3, 3, false));
+}
+
+/// ADR-0141 D3 step 4: the upper edge is checked before the scan quota, so
+/// a leg whose quota is spent at its range's last entry ends `Exhausted`,
+/// not `Budget`, and no further page is asked to find the range over:
+/// where an entry past the upper edge follows, and where the tree ends.
+#[test]
+fn a_quota_spent_at_the_ranges_last_entry_ends_exhausted() {
+    let mut tree = IndexTree::for_tests(IndexKeyType::I64, InstanceIssuer::new().mint());
+    let mut docs = Docs { docs: HashMap::new() };
+    for pk in 0..5u64 {
+        docs.insert(&mut tree, pk, pk as i64, true);
+    }
+    for (hi, quota) in [(RangeEdge::Included(i64_key(2)), 3u32), (RangeEdge::Unbounded, 5)] {
+        let mut pager =
+            RangePager::new(&RangeEdge::Unbounded, &hi, None, IndexKeyType::I64, quota, None)
+                .expect("a pager over the range");
+        let (served, end) = drain(&mut pager, &tree);
+        assert_eq!(served.len(), quota as usize, "every entry in range is served");
+        assert_eq!(end, PageEnd::Exhausted, "the range's end, not the quota's, at {quota}");
+    }
 }
 
 // ---------------------------------------------------------------------
