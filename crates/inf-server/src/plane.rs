@@ -1881,15 +1881,17 @@ impl<O: PlaneObserver + 'static, F: SegmentFs + Clone + 'static> ServerPlane<O, 
             // the pinned suffix crosses half its cap.
             shadow_reads = tier.shadow_pass(&mut ks, &mut shadow_room);
             // ADR-0189 D9: a dropped namespace's files unlink only once
-            // the catalog swap carrying the drop is durable.
-            let control = self.shared.control.borrow().clone();
+            // the catalog swap carrying the drop is durable. The pass borrows
+            // the node-shared handle: a clone would write its count every
+            // tiered pass (L1).
+            let control = self.shared.control.borrow();
             let durable = self.shared.durable.borrow();
             units += tier.retire_walk(
                 cx.now,
                 |epoch| control.as_ref().is_none_or(|control| control.persisted(epoch)),
                 |fence| durable.as_ref().is_none_or(|cell| cell.commit.settled_through(fence)),
             );
-            drop(durable);
+            drop((control, durable));
             tier.arm_retire_role(&mut cx.timers());
             if units > 0 {
                 cx.charge(GroupClass::Maintenance, units);
