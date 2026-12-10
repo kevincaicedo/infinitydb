@@ -227,46 +227,8 @@ impl Port {
             bad.push("retained_steps_unattributed: a batch no step drained".to_owned());
         }
         let pulled = batch.iter().any(|e| matches!(e, RetainedEffect::Pulled { .. }));
-        let mut open: Option<Open> = None;
-        let mut cut: Option<Cut> = None;
         let mut ledger_miss = false;
-        for (at, effect) in batch.iter().enumerate() {
-            let next = boundary(port, step, batch, at, effect, open.as_ref(), now);
-            if let Some((kind, command, sid)) = next {
-                // A reap inside another step's kind is a writer's sub-step,
-                // judged by its cause register; that step resumes after it.
-                cut = match open.as_ref() {
-                    Some(o) if is_reap(effect) && o.kind != Kind::Write => {
-                        let command = port.oracle.command().to_vec();
-                        Some(Cut { kind: o.kind, sid: o.sid, command })
-                    }
-                    Some(_) if is_reap(effect) => cut,
-                    Some(_) | None => None,
-                };
-                if open.is_some() {
-                    port.oracle.end(None);
-                }
-                if let Some(command) = command {
-                    port.oracle.begin(command);
-                }
-                open = Some(Open { kind, sid, ended: false });
-            } else if !matches!(effect, RetainedEffect::Freed { body: FreedBody::Version(_), .. })
-                && let Some(Cut { kind, sid, command }) = cut.take()
-            {
-                port.oracle.end(None);
-                port.oracle.begin(command);
-                open = Some(Open { kind, sid, ended: false });
-            }
-            let current = open.get_or_insert(Open { kind: Kind::Write, sid: None, ended: false });
-            if matches!(effect, RetainedEffect::Ended { .. }) {
-                current.ended = true;
-            }
-            if !carried(current.kind, effect, current.ended) {
-                bad.push(format!("a {:?} step's batch carries {effect:?}", current.kind));
-            }
-            let effects = translate(port, effect, current, &self.ledger, &mut ledger_miss);
-            port.oracle.observe(&effects);
-        }
+        let open = walk(port, step, batch, now, &self.ledger, (&mut bad, &mut ledger_miss));
         if ledger_miss {
             bad.push(
                 "a command's retirement names a key no command of the scenario named".to_owned(),
@@ -327,6 +289,59 @@ impl Port {
         }
         engaged
     }
+}
+
+/// The batch's effects in order, each in its port step: boundaries begun and
+/// ended, a reap's cut resumed, the step-kind table read. The last step stays
+/// open for the engine step's end.
+fn walk(
+    port: &mut CellPort,
+    step: RetainedStep,
+    batch: &[RetainedEffect],
+    now: i64,
+    ledger: &BTreeMap<u64, &'static str>,
+    (bad, ledger_miss): (&mut Vec<String>, &mut bool),
+) -> Option<Open> {
+    let mut open: Option<Open> = None;
+    let mut cut: Option<Cut> = None;
+    for (at, effect) in batch.iter().enumerate() {
+        let next = boundary(port, step, batch, at, effect, open.as_ref(), now);
+        if let Some((kind, command, sid)) = next {
+            // A reap inside another step's kind is a writer's sub-step,
+            // judged by its cause register; that step resumes after it.
+            cut = match open.as_ref() {
+                Some(o) if is_reap(effect) && o.kind != Kind::Write => {
+                    let command = port.oracle.command().to_vec();
+                    Some(Cut { kind: o.kind, sid: o.sid, command })
+                }
+                Some(_) if is_reap(effect) => cut,
+                Some(_) | None => None,
+            };
+            if open.is_some() {
+                port.oracle.end(None);
+            }
+            if let Some(command) = command {
+                port.oracle.begin(command);
+            }
+            open = Some(Open { kind, sid, ended: false });
+        } else if !matches!(effect, RetainedEffect::Freed { body: FreedBody::Version(_), .. })
+            && let Some(Cut { kind, sid, command }) = cut.take()
+        {
+            port.oracle.end(None);
+            port.oracle.begin(command);
+            open = Some(Open { kind, sid, ended: false });
+        }
+        let current = open.get_or_insert(Open { kind: Kind::Write, sid: None, ended: false });
+        if matches!(effect, RetainedEffect::Ended { .. }) {
+            current.ended = true;
+        }
+        if !carried(current.kind, effect, current.ended) {
+            bad.push(format!("a {:?} step's batch carries {effect:?}", current.kind));
+        }
+        let effects = translate(port, effect, current, ledger, ledger_miss);
+        port.oracle.observe(&effects);
+    }
+    open
 }
 
 impl CellPort {
